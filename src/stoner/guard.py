@@ -30,6 +30,7 @@ _EN = {
     "보호 표시는 사용자만 풀 수 있음": "only the user can lift the guard",
     "외부로 내보내기": "sending data out",
     "되돌리기 어려운 작업": "hard-to-undo action",
+    "터미널에 입력 넣기": "typing into a terminal",
     "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
     "stoner 설정 변경": "changing stoner settings",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
@@ -96,10 +97,79 @@ _OUTBOUND = re.compile(
     r"|\btwine\s+upload\b|\buv\s+publish\b|\bcargo\s+publish\b"
     r"|\b(?:twg|acli)\b[^\n;|&]*\b(?:create|update|transition|delete|comment|link|assign|edit)\b"
     r"|\|\s*(?:ba|z|da)?sh\b|\beval\s", re.I)
-# 디코딩 결과를 명령으로 실행 (명령 자리의 $(…)·`…`, sh·source 에 넘기는 <(…)). 파이프 안에서 내용만 풀어 보는 디코딩은 로컬 변환이라 제외
+# base64 디코딩은 외부 전송 명령을 글자 판정에서 숨기는 대표 수단 → 기본은 확인. 출력이 실행될 수 없는 모양만 통과 (허용 목록):
+#   맨 바깥 파이프 끝에서 출력만 보거나 파일에 씀 (`… | base64 -d`, `| base64 -d | jq …`, `> 파일`).
+#   변수 대입(`x=$(… | base64 -d)`)은 뒤에서 ${x:-}·$($x)·${!y} 처럼 실행될 길이 많아 허용하지 않음
 _DECODE = r"\bbase64\s+(?:-d|--decode|-D)\b"
-_DECODE_EXEC = re.compile(rf"(?:^|[\n;&|(])\s*(?:\$\(|`)[^)`]*{_DECODE}"
-                          rf"|(?:\b(?:ba|z|da)?sh|\bsource|(?:^|[\n;&|(])\s*\.)\s+<\([^)]*{_DECODE}", re.I)
+_DECODE_RE = re.compile(_DECODE, re.I)
+_PLAIN = r"[^\s|;&<>()`$'\"]+"
+_DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|less|more|grep|xxd|od|hexdump|shasum|sha256sum|md5sum"
+                          rf"|md5|file|sort|uniq|tr|cut|tee)\b(?:\s+{_PLAIN})*)*(?:\s*\d?>>?\s*{_PLAIN})?\s*", re.I)
+# 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
+# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
+_TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
+                         r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b", re.I)
+
+
+def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
+    """글자마다 감싼 문맥(' " $( <( ` 의 쌓임)과, 맨 바깥에서 문장을 나누는 자리(; && || & 줄바꿈)."""
+    stack: list[str] = []
+    ctx: list[tuple[str, ...]] = []
+    cuts: list[int] = []
+    i = 0
+    while i < len(cmd):
+        c, top = cmd[i], (stack[-1] if stack else None)
+        ctx.append(tuple(stack))
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            ctx.append(tuple(stack))
+            i += 2
+            continue
+        elif top == '"' and c == '"':
+            stack.pop()
+        elif top == "`" and c == "`":
+            stack.pop()
+        elif c in "$<" and cmd[i + 1:i + 2] == "(":
+            stack.append(c + "(")
+            ctx.append(tuple(stack))
+            i += 2
+            continue
+        elif c == ")" and top in ("$(", "<("):
+            stack.pop()
+        elif top == '"':
+            pass
+        elif c in "'\"`":
+            stack.append(c)
+        elif not stack and (c in ";\n" or (c == "&" and cmd[i + 1:i + 2] != ">" and cmd[i - 1:i] not in (">", "<"))
+                            or (c == "|" and cmd[i + 1:i + 2] == "|")):
+            cuts.append(i)
+        i += 1
+    return ctx, cuts
+
+
+def _segment(cuts: list[int], pos: int, size: int) -> tuple[int, int]:
+    start = max([c + 1 for c in cuts if c < pos], default=0)
+    end = min([c for c in cuts if c >= pos], default=size)
+    return start, end
+
+
+def _decode_runs(cmd: str) -> bool:
+    """디코딩 결과가 실행될 수 있는 모양이면 True (허용 목록 밖은 모두 True)."""
+    ctx, cuts = _shell_marks(cmd)
+    for m in _DECODE_RE.finditer(cmd):
+        here = ctx[m.start()] if m.start() < len(ctx) else ()
+        _, end = _segment(cuts, m.start(), len(cmd))
+        if not here:
+            if not _DECODE_TAIL.fullmatch(cmd[m.end():end]):
+                return True
+            continue
+        return True  # $(…)·<(…)·`…`·따옴표 안: 결과가 명령·인자로 쓰일 수 있음
+    return False
+
+
 _IRREVERSIBLE = re.compile(
     r"\brm\s+(?:-\w*[rR]\w*\s+)+(?:[^\n;|&]*\s)?(?:/|~|\$HOME|\.\.)"
     r"|\bgit\s+(?:reset\s+--hard|branch\s+-D|clean\s+-\w*f|checkout\s+--\s+\.|stash\s+(?:drop|clear)|worktree\s+remove\s+--force)"
@@ -249,9 +319,13 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
-    # shellscan 은 <(…) 를 자리표시로 바꿔서 실행 자리는 원문으로 봄. 디코딩이 실제 실행될 때(메시지 본문 아님)만
-    if m := _OUTBOUND.search(command) or (re.search(_DECODE, command, re.I) and _DECODE_EXEC.search(raw)):
+    # 메시지 본문에만 있는 디코딩은 실행 안 됨 → 실행 글자에 디코딩이 있을 때 원문으로 모양을 봄 (shellscan 은 $(…)·<(…) 를 자리표시로 바꿈)
+    if m := _OUTBOUND.search(command):
         return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+    if (m := _DECODE_RE.search(command)) and _decode_runs(raw):
+        return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+    if m := _TERM_INPUT.search(command):
+        return ASK, f"{t('터미널에 입력 넣기')}: {m.group(0).strip()}"
     if m := _IRREVERSIBLE.search(command):
         return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
     if m := _STONER_RUN.search(command):

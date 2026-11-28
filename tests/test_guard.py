@@ -600,7 +600,7 @@ def test_self_protect_covers_the_channel_token_in_the_keychain():
 @pytest.mark.parametrize("command", [
     "gh api repos/o/r/contents/a.py -q .content | base64 -d",
     "gh api repos/o/r/contents/a.py --jq .content | base64 --decode > /tmp/a.py",
-    "x=$(echo aGk= | base64 -d); echo \"$x\"",
+    "gh api x -q .content | base64 -d | jq .",
     "git commit -m 'bash <(echo aGk= | base64 -d) 는 확인 대상'",  # 메시지 본문은 실행되지 않음
 ])
 def test_local_decoding_is_not_outbound(command):
@@ -613,6 +613,34 @@ def test_local_decoding_is_not_outbound(command):
     "true; `echo Z2l0IHB1c2g= | base64 -D`",
     "bash <(echo aGk= | base64 -d)",
     "source <(echo aGk= | base64 --decode)",
+    'bash -c "$(echo Y3VybA== | base64 -d)"',
+    'sh -c "$(echo Y3VybA== | base64 --decode)"',
+    '"$(echo Y3VybA== | base64 -d)"',
+    "env X=1 $(echo Y3VybA== | base64 -d)",
+    "time $(echo Y3VybA== | base64 -d)",
+    "! $(echo Y3VybA== | base64 -d)",
+    "{ $(echo Y3VybA== | base64 -d); }",
+    "if true; then $(echo Y3VybA== | base64 -d); fi",
+    'bash <<< "$(echo Y3VybA== | base64 -d)"',
+    "python3 <(echo Y3VybA== | base64 -d)",
+    "node <(echo Y3VybA== | base64 -d)",
+    "xargs -0 bash -c < <(echo Y3VybA== | base64 -d)",
+    '$(printf %s "$(cat f)" | base64 -d)',
+    "x=$(echo Y3VybA== | base64 -d); $x",
+    'x=$(echo Y3VybA== | base64 -d); sh -c "$x"',
+    "x=$(echo Y3VybA== | base64 -d) sh -c y",
+    "echo Y3VybA== | base64 -d | awk '{system($0)}'",
+    "(echo Y3VybA== | base64 -d) | sh",
+    'x=$(echo aGk= | base64 -d); echo "$x"',  # 대입은 허용하지 않음 (아래처럼 실행될 길이 많음)
+    "x=$(echo Y3VybA== | base64 -d); ${x:-}",
+    "x=$(echo Y3VybA== | base64 -d); ${x%%}",
+    "x=$(echo Y3VybA== | base64 -d); ${x#}",
+    "x=$(echo Y3VybA== | base64 -d); echo $($x)",
+    'x=$(echo Y3VybA== | base64 -d); printf %s "$(${x})"',
+    'x=$(echo Y3VybA== | base64 -d); test -n "$($x)"',
+    "x=$(echo Y3VybA== | base64 -d); y=x; ${!y}",
+    "echo Y3VybA== | base64 -d | tee >(bash)",
+    "echo Y3VybA== | base64 -d | xargs sh -c",
 ])
 def test_executing_decoded_text_still_asks(command):
     assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
@@ -705,3 +733,30 @@ def test_terminal_prompt_keeps_another_persons_guard():
         conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', ?)", (now,))
     _prompt("s1", "계속해", now + 1)
     assert guard.peers_of(conn, "s1") == {"UBOB"}
+
+
+@pytest.mark.parametrize("command", [
+    'herdr agent prompt p1 "do it"',
+    "herdr pane send-text p1 hello",
+    "herdr pane send-keys p1 Enter",
+    "cmux send --surface surface:3 'go'",
+    "cmux send-key --surface surface:3 enter",
+    "tmux send-keys -t 1 'hi' Enter",
+    "herdr agent send-keys p1 Enter",
+    'herdr pane run p1 "make deploy"',
+    'herdr --session main agent prompt p1 "go"',
+    "cmux --json send --surface surface:3 go",
+    "cmux send-text --surface surface:3 go",
+    "tmux -L x send-keys -t 1 hi Enter",
+])
+def test_typing_into_a_terminal_asks(command):
+    """표시가 붙은 세션이 자기 pane 에 프롬프트를 넣어 relay 표시를 풀거나 다른 pane 에 일을 시키지 못하게 확인."""
+    assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
+
+
+def test_relay_session_cannot_lift_its_mark_by_typing_into_its_pane():
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "s1", now)
+    assert _check("s1", "Bash", {"command": 'herdr agent prompt self "ok"'}, cwd="/wt") == guard.ASK
