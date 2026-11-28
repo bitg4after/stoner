@@ -98,8 +98,8 @@ _OUTBOUND = re.compile(
     r"|\b(?:twg|acli)\b[^\n;|&]*\b(?:create|update|transition|delete|comment|link|assign|edit)\b"
     r"|\|\s*(?:ba|z|da)?sh\b|\beval\s", re.I)
 # base64 디코딩은 외부 전송 명령을 글자 판정에서 숨기는 대표 수단 → 기본은 확인. 출력이 실행될 수 없는 모양만 통과 (허용 목록):
-#   맨 바깥 파이프 끝에서 출력만 보거나 파일에 씀 (`… | base64 -d`, `| base64 -d | jq …`, `> 파일`),
-#   변수 대입만 하는 문장 (`x=$(… | base64 -d)`) 이고 그 변수를 뒤에서 출력 명령(echo·printf·jq·test)의 인자로만 씀
+#   맨 바깥 파이프 끝에서 출력만 보거나 파일에 씀 (`… | base64 -d`, `| base64 -d | jq …`, `> 파일`).
+#   변수 대입(`x=$(… | base64 -d)`)은 뒤에서 ${x:-}·$($x)·${!y} 처럼 실행될 길이 많아 허용하지 않음
 _DECODE = r"\bbase64\s+(?:-d|--decode|-D)\b"
 _DECODE_RE = re.compile(_DECODE, re.I)
 _PLAIN = r"[^\s|;&<>()`$'\"]+"
@@ -107,10 +107,9 @@ _DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|l
                           rf"|md5|file|sort|uniq|tr|cut|tee)\b(?:\s+{_PLAIN})*)*(?:\s*\d?>>?\s*{_PLAIN})?\s*", re.I)
 # 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
 # (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
-_TERM_INPUT = re.compile(r"\bherdr\s+(?:agent\s+prompt|pane\s+send-(?:text|keys?))\b|\bcmux\s+send(?:-key)?\b"
-                         r"|\btmux\s+(?:send-keys|send|paste-buffer)\b|\bscreen\b[^\n;|&]*\s-X\s+stuff\b", re.I)
-_ASSIGN_HEAD = re.compile(r"\s*(?:(?:export|local|readonly|declare)\s+)?([A-Za-z_]\w*)=")
-_PRINT_ONLY = re.compile(r"\s*(?:echo|printf|jq|test|\[\[?)\b[^|;&`<]*(?:\d?>>?\s*[^\s|;&<>()`$]+\s*)?")
+_TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
+                         r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b", re.I)
 
 
 def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
@@ -162,24 +161,12 @@ def _decode_runs(cmd: str) -> bool:
     ctx, cuts = _shell_marks(cmd)
     for m in _DECODE_RE.finditer(cmd):
         here = ctx[m.start()] if m.start() < len(ctx) else ()
-        start, end = _segment(cuts, m.start(), len(cmd))
+        _, end = _segment(cuts, m.start(), len(cmd))
         if not here:
             if not _DECODE_TAIL.fullmatch(cmd[m.end():end]):
                 return True
             continue
-        if here != ("$(",):
-            return True
-        open_at = max(i for i in range(start, m.start()) if cmd[i:i + 2] == "$(" and ctx[i] == ())
-        close_at = next((i for i in range(m.end(), end) if cmd[i] == ")" and ctx[i] == ("$(",) and
-                         (i + 1 >= len(ctx) or ctx[i + 1] == ())), None)
-        head = _ASSIGN_HEAD.fullmatch(cmd[start:open_at])
-        if not head or close_at is None or cmd[close_at + 1:end].strip() or not _DECODE_TAIL.fullmatch(cmd[m.end():close_at]):
-            return True
-        var = re.compile(rf"\$(?:{head.group(1)}\b|\{{{head.group(1)}\}})")
-        later = [c for c in cuts if c >= end]
-        rest = [(a + 1, b) for a, b in zip(later, later[1:] + [len(cmd)])]
-        if any(var.search(cmd[a:b]) and not _PRINT_ONLY.fullmatch(cmd[a:b]) for a, b in rest):
-            return True
+        return True  # $(…)·<(…)·`…`·따옴표 안: 결과가 명령·인자로 쓰일 수 있음
     return False
 
 

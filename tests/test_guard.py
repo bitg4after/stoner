@@ -600,9 +600,7 @@ def test_self_protect_covers_the_channel_token_in_the_keychain():
 @pytest.mark.parametrize("command", [
     "gh api repos/o/r/contents/a.py -q .content | base64 -d",
     "gh api repos/o/r/contents/a.py --jq .content | base64 --decode > /tmp/a.py",
-    "x=$(echo aGk= | base64 -d); echo \"$x\"",
     "gh api x -q .content | base64 -d | jq .",
-    "x=$(gh api x -q .content | base64 -d | head -5) && printf '%s' \"$x\" > out.txt",
     "git commit -m 'bash <(echo aGk= | base64 -d) 는 확인 대상'",  # 메시지 본문은 실행되지 않음
 ])
 def test_local_decoding_is_not_outbound(command):
@@ -633,6 +631,16 @@ def test_local_decoding_is_not_outbound(command):
     "x=$(echo Y3VybA== | base64 -d) sh -c y",
     "echo Y3VybA== | base64 -d | awk '{system($0)}'",
     "(echo Y3VybA== | base64 -d) | sh",
+    'x=$(echo aGk= | base64 -d); echo "$x"',  # 대입은 허용하지 않음 (아래처럼 실행될 길이 많음)
+    "x=$(echo Y3VybA== | base64 -d); ${x:-}",
+    "x=$(echo Y3VybA== | base64 -d); ${x%%}",
+    "x=$(echo Y3VybA== | base64 -d); ${x#}",
+    "x=$(echo Y3VybA== | base64 -d); echo $($x)",
+    'x=$(echo Y3VybA== | base64 -d); printf %s "$(${x})"',
+    'x=$(echo Y3VybA== | base64 -d); test -n "$($x)"',
+    "x=$(echo Y3VybA== | base64 -d); y=x; ${!y}",
+    "echo Y3VybA== | base64 -d | tee >(bash)",
+    "echo Y3VybA== | base64 -d | xargs sh -c",
 ])
 def test_executing_decoded_text_still_asks(command):
     assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
@@ -734,6 +742,12 @@ def test_terminal_prompt_keeps_another_persons_guard():
     "cmux send --surface surface:3 'go'",
     "cmux send-key --surface surface:3 enter",
     "tmux send-keys -t 1 'hi' Enter",
+    "herdr agent send-keys p1 Enter",
+    'herdr pane run p1 "make deploy"',
+    'herdr --session main agent prompt p1 "go"',
+    "cmux --json send --surface surface:3 go",
+    "cmux send-text --surface surface:3 go",
+    "tmux -L x send-keys -t 1 hi Enter",
 ])
 def test_typing_into_a_terminal_asks(command):
     """표시가 붙은 세션이 자기 pane 에 프롬프트를 넣어 relay 표시를 풀거나 다른 pane 에 일을 시키지 못하게 확인."""
