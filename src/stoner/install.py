@@ -28,6 +28,7 @@ _EN = {
     "{path} 없음 → 건너뜀": "{path} not found → skipped",
     "{target} 이미 연결됨": "{target} already linked",
     "{target} 에 다른 파일 있음 → 건너뜀 (직접 확인 필요)": "{target} has a different file → skipped (check manually)",
+    "{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈": "{target} points to an old source ({old}) → relinking to this source",
     "claude: 이미 등록됨": "claude: already registered",
     "claude: 명령 없음 → 건너뜀": "claude: command not found → skipped",
     "Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)":
@@ -244,6 +245,21 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
 
 
+def _old_skill_link(target: Path) -> bool:
+    """다른 위치의 stoner 스킬(…/skills/stoner, SKILL.md 가 stoner 스킬)을 가리키는 링크인지. 그 밖의 파일·링크는 건드리지 않음."""
+    if not target.is_symlink():
+        return False
+    dest = Path(os.readlink(target))
+    if not dest.is_absolute():
+        dest = target.parent / dest
+    if dest.parts[-2:] != ("skills", "stoner"):
+        return False
+    if not dest.exists():  # 예전 소스를 지워 깨진 링크
+        return True
+    skill = dest / "SKILL.md"
+    return skill.is_file() and "\nname: stoner\n" in skill.read_text(errors="replace")[:500]
+
+
 def install_skill(dry_run: bool) -> None:
     for target in SKILL_TARGETS:
         if not target.parent.parent.exists():  # 에이전트 폴더(~/.claude 등) 자체가 없으면 그 에이전트는 안 씀
@@ -252,7 +268,13 @@ def install_skill(dry_run: bool) -> None:
         if target.is_symlink() and target.resolve() == SKILL_SRC:
             print(t("{target} 이미 연결됨", target=target))
             continue
-        if target.exists():
+        if _old_skill_link(target):  # 소스를 옮긴 뒤(다른 checkout·vendored 사본에서 옮김) 남은 링크. 깨진 링크도
+            print(t("{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈", target=target, old=os.readlink(target)))
+            if not dry_run:
+                target.unlink()
+                target.symlink_to(SKILL_SRC)
+            continue
+        if target.exists() or target.is_symlink():
             print(t("{target} 에 다른 파일 있음 → 건너뜀 (직접 확인 필요)", target=target))
             continue
         print(f"{target} → {SKILL_SRC}")
