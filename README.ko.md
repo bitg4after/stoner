@@ -11,6 +11,24 @@
 
 Claude Code 와 Codex 세션 여러 개로 티켓 여러 개를 동시에 진행하다 보니, 일은 빨라졌는데 그 일을 관리하는 것이 오히려 어려워졌음.
 
+일하는 방식을 바꾸지 않아도 stoner 가 따라가며 기록함.
+
+```mermaid
+flowchart LR
+  dev["개발자"]
+  agents["Claude Code · Codex 세션"]
+  stoner[("stoner<br/>SQLite SSOT")]
+  code["git · GitHub · 티켓"]
+  views["top · status · report"]
+  phone["폰<br/>Telegram · Slack"]
+  dev -->|"평소처럼 직접 지시"| agents
+  agents -->|"hook 이 세션·worktree·<br/>PR·메시지 기록"| stoner
+  code -->|sync| stoner
+  stoner --> views
+  stoner <-->|"알림 · 버튼 · 요청"| phone
+  stoner -->|"handoff · dispatcher"| agents
+```
+
 | 문제 | stoner 가 하는 일 |
 |---|---|
 | **뭘 하고 있었는지 헷갈림.** 어떤 티켓이 어디까지 갔는지 (머지? 배포?), 어느 세션이 어떤 티켓·worktree 에서 일하는지 | 에이전트 hook 이 세션·worktree·PR 을 기록하고, `stoner sync` 가 git·GitHub·티켓(Jira 나 GitHub Issues) 상태를 맞춤. 티켓 단위·세션 단위로 `stoner top` / `stoner status` 에서 봄 |
