@@ -7,10 +7,16 @@
 ## [Unreleased]
 
 ### 추가
+- 작업 태그: `stoner tag [add|rm] <태그>… [--ticket KEY]`, MCP `tag`, handoff 에 `send --tag` (받은 세션이 그 뒤 작업한 작업에 붙음). `stoner status --tag`, MCP `status`/`who` 의 tag 로 거르기, status·who·top 에 `#태그` 표시 ([message v1](docs/spec/message-v1.md))
+- Orca 터미널 안 세션도 원격 답변 (버튼·답장): 세션 터미널을 cmux 탭 → herdr pane → Orca 터미널(`ORCA_TERMINAL_HANDLE`) 순으로 찾음. 입력 대기 답은 그 글이 Orca 화면에 보일 때만, `orca terminal send` 는 guard 확인 ([remote-answer v1](docs/spec/remote-answer-v1.md))
+- mise 설정 파일(`mise[.<env>][.local].toml`·`.mise…`, `.mise/`·`mise/`(`~/.config/mise` 포함) 폴더의 `config…toml`)도 `.envrc` 처럼 자동 실행 파일로 봄: `[hooks]`·`[tasks]` 가 폴더에 들어올 때 코드를 실행하므로 쓰기 전에 확인
+- Slack 사용자용 가이드 [docs/guide/slack.ko.md](docs/guide/slack.ko.md)
 - 승인 전용 대화: 승인 글(스크립트 실행·위험 권한 확인)에 `[✅ 실행][❌ 거부]` 버튼 — 코드 입력과 같은 검증 + 그 버튼 글·메모리 1회용 nonce, 위험도 높음은 `[⚠️ 정말 실행]` 2단계, 코드 직접 입력도 그대로, `run_buttons off` 로 끔. 글 머리에 stoner 규칙 요약(무엇·위험도 낮/중/높·영향과 되돌림, 명령 글자로만), 에이전트 요약은 "에이전트 주장 (확인 안 됨)" 으로 표시. 그 다음 별도 글로 AI 참고 설명 (버튼 없음·승인에 영향 없음, 입력은 원문만, 규칙 '높음' 인데 '안전' 이면 경고, 승인된 `summarizer` 필요, `run_ai_explain off` 로 끔) ([user-run](docs/spec/user-run-v1.md#승인-대화-버튼규칙-요약ai-참고-설명))
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내
+- `stoner clean` 탭 닫기: `--command` 로 띄워 cmux tree 에 tty 가 없는 탭은 그 탭에 기록된 세션 프로세스의 tty 로 찾음 (herdr 안 세션·tty 있는 탭에는 기록값을 안 씀). 에이전트와 같은 프로세스 그룹(MCP 서버 등)은 탭을 남길 사유가 아님. workspace 의 마지막 cmux 탭은 workspace 를 닫음 (close-surface 가 거절함)
 - 소스 폴더를 옮긴 뒤 `stoner setup`·`install-skill` 이 옛 소스를 가리키는 스킬 링크를 "다른 파일 있음" 으로 건너뛰고 깨진 링크에서는 실패해서, 에이전트가 계속 옛 스킬을 읽던 문제. 다른 위치의 stoner 스킬(`…/skills/stoner`)을 가리키는 링크와 그 모양의 깨진 링크는 지금 소스로 바꿈. 그 밖의 파일·링크는 그대로
 - 터미널 Claude CLI 만 로그아웃이고 세션(데스크톱 앱 등)은 정상일 때 "로그인 만료" 알림과 "풀림" 이 5분마다 반복되던 문제: 세션 정상 응답으로 풀린 뒤 `claude auth status` 결과가 그대로면 같은 결과로는 다시 알리지 않음. 결과가 바뀌면(다시 로그인 등) 원래대로 판정, 실제 세션 만료는 `StopFailure` hook 으로 잡음 ([규격](docs/spec/account-v1.md#풀림))
 - Slack relay 요청 표시(`peer = relay`)가 세션 전체에 남아, 그 뒤 사용자가 터미널에서 직접 시킨 일도 제한되던 문제 (dispatcher 가 Codex 세션에 일을 못 넘김): 사용자가 직접 입력한 프롬프트(UserPromptSubmit)가 오면 그 세션의 relay 표시를 풂. 그 턴이나 다음에 relay 메시지가 다시 전달되면 다시 붙음. stoner 가 입력창에 넣은 깨우기 알림·채널 답장은 사용자 입력으로 보지 않음 (새 테이블 `typed_prompt`). 다른 사람 요청 표시는 그대로 세션 단위

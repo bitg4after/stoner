@@ -46,15 +46,17 @@ def _under_any(cwd: str | None, paths: list[Path]) -> Path | None:
     return next((w for w in paths if classify.is_under(p, w)), None)
 
 
-def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], set[str], set[str]]:
-    """(세션 → 마지막으로 작업한 worktree 가 paths 안이면 그 worktree, pid → 세션, 답을 기다리는 세션, 끝나지 않은 세션).
+def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], dict[str, int], set[str], set[str]]:
+    """(세션 → 마지막으로 작업한 worktree 가 paths 안이면 그 worktree, pid → 세션, 기록된 cmux surface → pid,
+    답을 기다리는 세션, 끝나지 않은 세션).
     끝나지 않은 세션(SessionEnd 기록 없음)은 쉬고 있어도(dispatcher 등) 그 탭을 닫지 않음 — 상위 폴더에서 떠서
     worktree 를 오가는 세션은 cwd 로 보호되지 않아서, 마지막 작업 worktree 가 지워져도 진행 중일 수 있음."""
     if not store.db_path().exists():
-        return {}, {}, set(), set()
+        return {}, {}, {}, set(), set()
     conn = store.connect()
     rows = conn.execute(
-        "SELECT w.session_id, w.worktree_path, s.pid FROM session_worktree w JOIN agent_session s USING (session_id) "
+        "SELECT w.session_id, w.worktree_path, s.pid, s.cmux_surface FROM session_worktree w "
+        "JOIN agent_session s USING (session_id) "
         "WHERE w.worked_at IS NOT NULL AND w.worked_at = "
         "(SELECT MAX(w2.worked_at) FROM session_worktree w2 WHERE w2.session_id = w.session_id)").fetchall()
     asking = {r[0] for r in conn.execute(
@@ -75,14 +77,16 @@ def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], set[s
             seen.add(cur)
             cur = nxt.get(cur)
     conn.close()
-    by_session, by_pid = {}, {}
-    for sid, path, pid in rows:
+    by_session, by_pid, by_surface = {}, {}, {}
+    for sid, path, pid, surface in rows:
         hit = _under_any(path, paths)
         if hit:
             by_session[sid] = hit
             if pid:
                 by_pid[pid] = sid
-    return by_session, by_pid, asking, live
+                if surface:
+                    by_surface[surface] = pid
+    return by_session, by_pid, by_surface, asking, live
 
 
 # ---------- herdr ----------
@@ -125,9 +129,18 @@ def _herdr_skip(p: dict, sid: str | None, me: str | None, sessions: dict[str, Pa
     # 끝난 세션의 에이전트(idle/done)는 닫아도 됨. 그 밖에 앞에서 도는 프로세스가 있으면 남김
     agent_ok = sid in sessions and p.get("agent_status") in ("idle", "done")
     agent_names = {p.get("agent"), "claude", "codex", "node"}
-    for proc in info.get("foreground_processes") or []:
+    procs = info.get("foreground_processes") or []
+
+    def is_agent(proc: dict) -> bool:  # claude 는 name 이 버전("2.1.323")이고 argv0 이 claude
+        return bool({Path(proc.get("name") or "").name, Path(proc.get("argv0") or "").name} & agent_names)
+
+    # 에이전트가 앞 프로세스 그룹을 이끌면 나머지는 그 자식(MCP 서버 등)이라 같이 닫혀도 됨
+    group = info.get("foreground_process_group_id")
+    if agent_ok and any(proc.get("pid") == group and is_agent(proc) for proc in procs):
+        return None
+    for proc in procs:
         name = proc.get("name") or proc.get("argv0") or "?"
-        if _is_shell(name) or (agent_ok and Path(name).name in agent_names):
+        if _is_shell(name) or (agent_ok and is_agent(proc)):
             continue
         return t("실행 중: {name}", name=name)
     return None
@@ -135,15 +148,25 @@ def _herdr_skip(p: dict, sid: str | None, me: str | None, sessions: dict[str, Pa
 
 # ---------- cmux ----------
 
-def _tty_procs(tty: str) -> list[tuple[int, str, str]]:
-    """tty 의 프로세스 (pid, stat, 이름). stat 에 '+' 가 있으면 앞(foreground) 프로세스 그룹."""
-    out = run(["ps", "-t", tty, "-o", "pid=,stat=,comm="], timeout=5, check=False) or ""
+def _tty_procs(tty: str) -> list[tuple[int, int, str, str]]:
+    """tty 의 프로세스 (pid, pgid, stat, 이름). stat 에 '+' 가 있으면 앞(foreground) 프로세스 그룹."""
+    out = run(["ps", "-t", tty, "-o", "pid=,pgid=,stat=,comm="], timeout=5, check=False) or ""
     procs = []
     for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit():
-            procs.append((int(parts[0]), parts[1], parts[2].strip()))
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+            procs.append((int(parts[0]), int(parts[1]), parts[2], parts[3].strip()))
     return procs
+
+
+def _tty_of(pid: int) -> str | None:
+    tty = (run(["ps", "-o", "tty=", "-p", str(pid)], timeout=5) or "").strip()
+    return tty if tty and "?" not in tty else None
+
+
+def _in_herdr(pid: int) -> bool:
+    """herdr pane 안에서 도는 프로세스인지 (`ps eww`: 명령 인자 뒤에 환경변수가 붙음)."""
+    return "HERDR_ENV=1" in (run(["ps", "eww", "-o", "command=", "-p", str(pid)], timeout=5) or "").split()
 
 
 def _cwds(pids: list[int]) -> dict[int, str]:
@@ -159,8 +182,8 @@ def _cwds(pids: list[int]) -> dict[int, str]:
     return found
 
 
-def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], sessions: dict[str, Path], asking: set[str],
-               live: set[str]) -> list[Tab]:
+def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, int], sessions: dict[str, Path],
+               asking: set[str], live: set[str]) -> list[Tab]:
     exe = adapters.cmux_cli()
     if not exe:
         return []
@@ -177,11 +200,16 @@ def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], sessions: dict[str, Pa
             for pane in ws.get("panes") or []:
                 for s in pane.get("surfaces") or []:
                     tty = s.get("tty")
-                    if not tty or not s.get("id"):  # tty 없는 탭(--command 로 띄운 것 등)은 무엇이 도는지 몰라 건드리지 않음
+                    if not tty and s.get("id") in by_surface and not _in_herdr(by_surface[s["id"]]):
+                        # --command 로 띄운 탭은 cmux tree 에 tty 가 없음 → hook 이 기록한 surface 의 세션 프로세스 tty 를 씀.
+                        # herdr 안 세션과 tty 있는 탭에는 기록값을 안 씀: herdr 안 세션은 바깥 herdr 탭 surface 가
+                        # 기록돼 있어 그 탭을 닫으면 herdr 전체가 닫힘. herdr 세션은 herdr pane 으로 닫음
+                        tty = _tty_of(by_surface[s["id"]])
+                    if not tty or not s.get("id"):  # tty 를 모르는 탭은 무엇이 도는지 몰라 건드리지 않음
                         continue
                     procs = _tty_procs(tty)
-                    sid = next((by_pid[pid] for pid, _, _ in procs if pid in by_pid), None)
-                    cwds = _cwds([pid for pid, _, _ in procs])
+                    sid = next((by_pid[pid] for pid, _, _, _ in procs if pid in by_pid), None)
+                    cwds = _cwds([pid for pid, _, _, _ in procs])
                     wt = sessions.get(sid) or next(filter(None, (_under_any(c, paths) for c in cwds.values())), None)
                     if not wt:
                         continue
@@ -190,7 +218,7 @@ def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], sessions: dict[str, Pa
     return tabs
 
 
-def _cmux_skip(surface: str, tty: str, procs: list[tuple[int, str, str]], sid: str | None, me_tty: str,
+def _cmux_skip(surface: str, tty: str, procs: list[tuple[int, int, str, str]], sid: str | None, me_tty: str,
                me_surface: str | None, asking: set[str], by_pid: dict[int, str], live: set[str] = frozenset(),
                exe: str | None = None) -> str | None:
     if surface == me_surface or (me_tty and tty == me_tty):
@@ -199,11 +227,13 @@ def _cmux_skip(surface: str, tty: str, procs: list[tuple[int, str, str]], sid: s
         return t("권한 요청·입력 대기 중")
     if sid in live:
         return t("살아 있는 세션 (끝난 뒤 닫음)")
+    # 끝난 세션의 에이전트와, 같은 프로세스 그룹에 묶인 그 자식(MCP 서버 등)은 닫아도 됨 (아래 화면 확인 뒤)
+    agent_groups = {pgid for pid, pgid, _, _ in procs if pid in by_pid}
     agent = False
-    for pid, stat, name in procs:
+    for pid, pgid, stat, name in procs:
         if "+" not in stat or _is_shell(name):
             continue
-        if pid in by_pid:  # 끝난 세션의 에이전트 프로세스는 닫아도 됨 (아래 화면 확인 뒤)
+        if pgid in agent_groups:
             agent = True
             continue
         return t("실행 중: {name}", name=Path(name).name)
@@ -222,8 +252,25 @@ def find(paths: list[Path]) -> list[Tab]:
     """paths(지우는 worktree)에 붙은 탭. herdr·cmux 가 없으면 빈 목록."""
     if not paths:
         return []
-    sessions, by_pid, asking, live = _sessions(paths)
-    return _herdr_tabs(paths, sessions, asking, live) + _cmux_tabs(paths, by_pid, sessions, asking, live)
+    sessions, by_pid, by_surface, asking, live = _sessions(paths)
+    return _herdr_tabs(paths, sessions, asking, live) + _cmux_tabs(paths, by_pid, by_surface, sessions, asking, live)
+
+
+def _cmux_close_args(exe: str, surface: str) -> list[str]:
+    """workspace 의 마지막 탭은 close-surface 가 거절함("Cannot close the last surface") → 그 workspace 를 닫음.
+    --command 로 띄운 탭은 보통 workspace 에 탭이 하나뿐. close-workspace 는 프로세스가 돌면 --force 를 요구하는데,
+    닫아도 되는지는 find 의 skip 판정에서 이미 거름."""
+    out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env())
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        data = {}
+    for win in data.get("windows") or []:
+        for ws in win.get("workspaces") or []:
+            ids = [x.get("id") for pane in ws.get("panes") or [] for x in pane.get("surfaces") or []]
+            if ids == [surface] and ws.get("id") and win.get("id"):
+                return ["close-workspace", "--workspace", ws["id"], "--window", win["id"], "--force"]
+    return ["close-surface", "--surface", surface]
 
 
 def close(tab: Tab) -> tuple[bool, str]:
@@ -231,6 +278,6 @@ def close(tab: Tab) -> tuple[bool, str]:
         ok = run(["herdr", "pane", "close", tab.id], timeout=10) is not None
     else:
         exe = adapters.cmux_cli()
-        ok = bool(exe) and run([exe, "close-surface", "--surface", tab.id], timeout=10,
+        ok = bool(exe) and run([exe, *_cmux_close_args(exe, tab.id)], timeout=10,
                                env=adapters._cmux_env()) is not None
     return ok, "" if ok else f"{tab.kind} close failed"
