@@ -4,6 +4,8 @@
 
 `stoner listen` takes what you send on Telegram or Slack into memos or hands it to a dispatcher session, and sends the results back to the same channel. Spec: [ingress v1](spec/ingress-v1.md)
 
+Step-by-step for Slack users (setup, everyday use, messages between people, troubleshooting, admin notes): [Slack guide](guide/slack.md).
+
 Slack has two modes. The default is relay — running `/stoner-link` in Slack shows a `stoner channel link slack <code> …` command, and that one command finishes the link (saves the relay URL and device token, saves a detected `dispatcher_command` if empty, and on macOS keeps listen always on). App mode is the advanced `stoner channel setup slack --mode app`:
 
 | | `app` — your own Slack app | `relay` — shared app + relay server |
