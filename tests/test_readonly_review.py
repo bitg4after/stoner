@@ -254,3 +254,20 @@ def test_worktree_too_large_to_scan_is_not_auto_allowed(home, monkeypatch):
     assert ro("git status", repo)
     monkeypatch.setattr(readonly, "_NESTED_SCAN_LIMIT", 1)
     assert ro("git status", repo) is None
+
+
+# S1. ~- (OLDPWD)·~+ (PWD)·~N·~-N·~+N (디렉터리 스택) 은 셸이 펼치는 폴더를 알 수 없음
+@pytest.mark.parametrize("cmd", [
+    "cd proj && cat ~-/.config/gh/hosts.yml", "cd proj && grep -r oauth_token ~-",
+    "cd proj && cd ~- && grep -r oauth_token .", "cat ~+/x", "ls ~1", "grep -r x ~-2", "grep -r x ~+1",
+    "grep --file=~-/.ssh/id_ed25519 x src", "cat < ~-/.config/gh/hosts.yml",
+])
+def test_directory_stack_tilde_is_not_allowed(home, cmd):
+    assert ro(cmd, home) is None
+    assert ro(cmd, home / "proj") is None
+
+
+def test_plain_tilde_is_still_judged_as_home(home):
+    assert ro("ls -la ~", home / "proj")
+    assert ro("cat ~/proj/src/a.py", home / "proj")
+    assert ro("cat ~/.ssh/id_ed25519", home / "proj") is None
