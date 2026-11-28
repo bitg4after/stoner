@@ -64,6 +64,9 @@ def dump(db: Path, tmp: Path) -> dict:
         "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
             "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
         "guard": sorted(conn.execute("SELECT session_id, peer FROM session_guard")),
+        "message_tags": [r[0] for r in conn.execute("SELECT tags FROM message ORDER BY created_at, rowid")],
+        "work_tag": sorted((r[0], r[1], label.get(r[2].removeprefix("msg:"), r[2]) if r[2] else r[2], t(r[3]))
+                           for r in conn.execute("SELECT work_unit_id, tag, source, removed_at FROM work_tag")),
     }
     conn.close()
     text = json.dumps(out, ensure_ascii=False).replace(str(tmp), "<TMP>")
@@ -241,6 +244,13 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("send empty value", tool("send", body="x", to="session:", session="c1"))
     go("send missing to", tool("send", body="x"))
     go("send body number", tool("send", body=5, to="session:c2", session="c1"))
+    go("send handoff tags", tool("send", body="실험", to="session:c2", kind="handoff", ticket="APP-8",
+                                 tags=["Exp", "#exp", "infra"], session="c1"))
+    go("send empty tags", tool("send", body="빈 태그", to="session:c2", tags=[], session="c1"))
+    go("send event tags", tool("send", body="x", to="session:c2", tags=["exp"], session="c1"))
+    go("tag list", tool("tag"))
+    go("tag add", tool("tag", action="add", tags=["a", "B"], ticket="APP-1"))
+    go("tag remove", tool("tag", action="remove", tags=["a"], ticket="APP-1"))
     go("inbox c2", tool("inbox", session="c2"))
     go("inbox c1 acked 0", tool("inbox", session="c1"))
     go("inbox no session", tool("inbox"))
@@ -285,6 +295,8 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     if full:
         go("status", tool("status"))
         go("status ticket", tool("status", ticket="DP-1"))
+        go("status tag", tool("status", tag="b"))
+        go("who tag", tool("who", tag="b"))
         go("report missing kind", tool("report"))
     return out
 
@@ -343,7 +355,7 @@ def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
     first, second = map(json.loads, r.stdout.splitlines())
-    assert len(first["result"]["tools"]) == 11
+    assert len(first["result"]["tools"]) == 12
     assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
 
 

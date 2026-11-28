@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from stoner import adapters, agents, mailbox, remote, report, shared, store
+from stoner import adapters, agents, mailbox, remote, report, shared, store, tags
 
 PROTOCOL_VERSION = "2025-06-18"
 ROOT = store.work_root()
@@ -23,7 +23,15 @@ def _session(args: dict) -> str | None:
     return args.get("session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
 
 
-def _who(conn, now) -> str:
+def _who(conn, now, tag: str | None = None) -> str:
+    """tag: 실제로 작업한 작업 단위에 이 태그가 붙은 세션만. 세션 줄 끝에 그 태그들을 붙임"""
+    unit_tags = tags.by_unit(conn)
+    worked: dict[str, set[str]] = {}
+    for sid, unit in conn.execute(
+            "SELECT sw.session_id, w.work_unit_id FROM session_worktree sw JOIN worktree w ON w.path = sw.worktree_path "
+            "WHERE sw.worked_at IS NOT NULL AND w.is_base = 0"):
+        worked.setdefault(sid, set()).update(unit_tags.get(unit, []))
+    name = tags.clean(tag) if tag else None
     rows = conn.execute(
         "SELECT s.session_id, s.agent, s.agent_version, s.env_stack, s.pid, s.ended_at, s.last_seen_at, "
         "GROUP_CONCAT(w.worktree_path, ', ') FROM agent_session s "
@@ -32,9 +40,11 @@ def _who(conn, now) -> str:
     ids = store.live_ids(conn, live)
     lines = []
     for sid, agent, version, env, pid, ended, seen, paths in rows:
-        if store.is_live(live, ids, agent, sid, ended, pid):
+        mine = worked.get(sid, set())
+        if store.is_live(live, ids, agent, sid, ended, pid) and (not name or name in mine):
             short = ", ".join(p.removeprefix(ROOT + "/") for p in (paths or "").split(", ") if p)
-            lines.append(f"{sid}  {agent} {version or '?'} ({env or '-'})  {report.ago(seen, now)}  {short}")
+            lines.append(f"{sid}  {agent} {version or '?'} ({env or '-'})  {report.ago(seen, now)}  {short}"
+                         + (f"  {tags.label(sorted(mine))}" if mine else ""))
     return "\n".join(lines) or t("mcp.no_live")
 
 
@@ -43,9 +53,17 @@ def call(name: str, args: dict) -> str:
     now = time.time()
     try:
         if name == "status":
-            return report.status(conn, now, ROOT, args.get("ticket"))
+            return report.status(conn, now, ROOT, args.get("ticket"), tag=args.get("tag"))
         if name == "who":
-            return _who(conn, now)
+            return _who(conn, now, args.get("tag"))
+        if name == "tag":
+            action = args.get("action") or "list"
+            if action == "list":
+                return tags.listing(conn, ROOT) or t("mcp.tag_none")
+            unit = tags.unit_for(conn, args.get("ticket"), os.getcwd())
+            names = (tags.add(conn, unit, args.get("tags") or [], now, source="mcp") if action == "add"
+                     else tags.remove(conn, unit, args.get("tags") or [], now))
+            return f"{unit.removeprefix('untracked:')}  {'+' if action == 'add' else '-'} {tags.label(names)}"
         if name == "send":
             sender = _session(args) or "user"
             kind, to = args.get("kind", "event"), args["to"]
@@ -63,7 +81,8 @@ def call(name: str, args: dict) -> str:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                   subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
-                                                  engine=args.get("engine", "claude"), model=args.get("model"))
+                                                  engine=args.get("engine", "claude"), model=args.get("model"),
+                                                  tags=args.get("tags") or [])
                 return t("mcp.sent", id=msg_id) + "\n" + report
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
@@ -71,7 +90,7 @@ def call(name: str, args: dict) -> str:
             with conn:
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
-                                      refs=args.get("refs", []), reply_to=args.get("reply_to"))
+                                      refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [])
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 pushed = adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
