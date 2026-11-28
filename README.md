@@ -17,9 +17,7 @@ Running several Claude Code and Codex sessions on several tickets at once made t
 | **No cleanup.** PRs are merged but tickets stay open; finished worktrees pile up because checking them is tedious | `stoner clean` removes only worktrees with no local changes or unpushed commits, and flags merged-but-open tickets |
 | **What did I do this week?** Writing it up means digging through commits, PRs and chat logs | `stoner report` sums up the week or day as done / in progress / to do (e.g. HTML, Slack) |
 | **No place to leave notes.** Handing work or a review to another session needs you to relay it; "do this later" has nowhere to go | Sessions send each other messages and handoffs; memos show up again in top, status and report |
-| **Away from the desk.** Sessions stall on a permission prompt or a question while you are out | From your phone (Telegram, Slack): answer prompts with buttons, give work to a dispatcher session that hands it out to working sessions, and approve a script a session prepared with `/run` |
-
-📮 **dispatcher** — the request counter ([role](docs/channels.md#dispatcher-role))
+| **Away from the desk.** Sessions stall on a permission prompt or a question while you are out | From your phone (Telegram, Slack), answer prompts with buttons — or just send a request: the [📮 dispatcher](docs/channels.md#dispatcher-role) session takes it, hands it to the right working session and reports back. A script a session prepared runs once you approve it with `/run` |
 
 ## What stoner is
 
