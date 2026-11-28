@@ -221,6 +221,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         if event in ("UserPromptSubmit", "SessionEnd"):
             from stoner import adapters
             adapters.stop_waiter(conn, session_id)
+        if event == "UserPromptSubmit":
+            from stoner import guard
+            guard.on_prompt(conn, session_id, payload.get("prompt"), now)
         context = []
         # Codex 는 MCP 서버·셸에 자기 세션 ID 를 알려 주지 않아서, 메시지 도구에 넘길 값을 대화에 직접 알려 줌
         if agent == "codex" and event == "SessionStart":

@@ -3,7 +3,8 @@
 대화 기록은 search_index 가 새로 붙은 부분만 이어 읽어 둔 색인에서 찾음 (어떤 글을 담는지는 search_index 참고).
 모든 낱말이 들어 있는 대화만 보여 주고, 어디서 맞았는지로 순서를 정함:
 1. 제목에 모든 낱말  2. 사용자 글 하나에 모든 낱말  3. 제목·사용자 글에 흩어져 있음  4. 답변까지 합쳐야 맞음
-3·4 안에서는 낱말이 가까운 글들에 모여 있는 대화부터(모든 낱말을 담는 가장 짧은 구간), 그다음 최근에 바뀐 순.
+3·4 안에서는 낱말이 가까운 글들에 모여 있는 대화부터(모든 낱말을 담는 가장 짧은 구간), 그다음 마지막 글이 최근인 순.
+최근 여부(정렬·`days`·표시 시각)는 마지막 글 시각으로 봄. 파일 mtime 은 대화 없이 세션을 열기만 해도 바뀌어 쓰지 않음.
 발화가 수천 개인 긴 세션은 낱말이 우연히 흩어져 있기만 해도 3 이 되기 쉬워서, 최근 순만으로는 늘 위로 올라옴.
 붙여 넣은 문서·로그처럼 긴 사용자 글(ONE_PROMPT_MAX 자 초과)은 낱말이 다 들어 있기 쉬워서 2 가 아니라 3 으로 봄.
 분기 세션이 원래 세션에서 물려받은 글로만 맞으면 따로 보여 주지 않고 원래 세션 아래 '분기' 로 붙임.
@@ -17,6 +18,7 @@ import shlex
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from stoner import i18n, report, search_index, store, titles
 
@@ -168,13 +170,14 @@ def _match(idx, words, days, agent, limit, db_titles) -> list[Hit]:
         where, params = where + " AND agent = ?", params + [agent]
     current = os.environ.get("CLAUDE_CODE_SESSION_ID")
     sources = {}
-    for path, ag, sid, mtime, cwd, file_titles, forked_from in idx.execute(
-            f"SELECT path, agent, sid, mtime, cwd, titles, forked_from FROM source WHERE {where}", params):
-        if sid == current:
+    for path, ag, sid, mtime, last_ts, cwd, file_titles, forked_from in idx.execute(
+            f"SELECT path, agent, sid, mtime, last_ts, cwd, titles, forked_from FROM source WHERE {where}", params):
+        last = _epoch(last_ts) or mtime  # mtime 조건은 1차로 넓게 거르는 용도 (마지막 글 시각 ≤ mtime)
+        if sid == current or last < since:
             continue
         title = db_titles.get(sid) or (search_index.claude_title(file_titles) if ag == "claude"
                                        else titles.meta_for(sid, "codex")[0])
-        sources[path] = (Hit(sid, ag, path, mtime, cwd, title), forked_from)
+        sources[path] = (Hit(sid, ag, path, last, cwd, title), forked_from)
     # 낱말이 하나라도 든 글만 가져와서 Python 으로 판정. SQLite lower() 는 ASCII 만 바꾸므로, 검색어에 대소문자가 있는
     # 다른 글자(é·Ü·Я 등)가 있을 때만 Python lower 를 씀 (글마다 Python 을 불러 느려서 한글·영어 검색에는 안 씀)
     texts = defaultdict(list)
@@ -215,6 +218,13 @@ def _match(idx, words, days, agent, limit, db_titles) -> list[Hit]:
             if head and head[0] != h.anchor:
                 h.section = _snippet(head[1], ("",))
     return top
+
+
+def _epoch(iso: str | None) -> float | None:
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
 
 
 def _rank(hit: Hit, words: list[Slot], title: str, rows: list[tuple]) -> int | None:

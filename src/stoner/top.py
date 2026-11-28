@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, titles, updates
+from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, tags, titles, updates
 
 _EN = {
     "새 버전 받음 → 입력이 없으면 다시 실행": "new version installed → restarting when idle",
@@ -578,15 +578,19 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         live.setdefault(sid, {**s, "paths": [], "looked": 0})
     names = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE ended_at IS NULL"))
     roles = dict(conn.execute("SELECT session_id, role FROM session_role"))
+    unit_tags = tags.by_unit(conn)
+    path_unit = {w["path"]: u for u, ws in wts.items() for w in ws if not w["is_base"]}
 
     session_items = []
     for sid, s in sorted(live.items(), key=lambda kv: -kv[1]["seen"])[:limits["세션"]]:
         touched = ", ".join(sorted({p.removeprefix(root) for p in s["paths"]})) or "-"
         if s["looked"]:
             touched += "  " + t("(참고 {n}곳)", n=s["looked"])
+        mine = tags.label(sorted({n for p in s["paths"] for n in unit_tags.get(path_unit.get(p), [])}))
         session_items.append(cell_item([
             (sid[:8], "id"), (s["agent"], f"agent:{s['agent']}"),
-            (fit((f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-"), 36), ""),
+            (fit((f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-") + (f" {mine}" if mine else ""), 36),
+             ""),
             (s["version"] or "?", "muted"),
             (s["env"] or "-", "muted"), (report.ago(s["seen"], now), "time"), (touched, ""),
         ], "session", sid))
@@ -617,7 +621,8 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         work_items.append(cell_item([
             ("●" if live_mark else " ", "live"), (unit["ticket_key"] or t("(티켓없음)"), "accent"),
             (unit["jira_status"] or "-", f"jira:{categories.get(u) or ''}"), (report.ago(last_of(u), now), "time"),
-            (f"wt{len(wts[u])}", "muted"), (tier_text, f"tier:{top_tier}"), (title, ""),
+            (f"wt{len(wts[u])}", "muted"), (tier_text, f"tier:{top_tier}"),
+            (title + (f"  {tags.label(unit_tags[u])}" if unit_tags.get(u) else ""), ""),
             (" ".join(prs[u][-4:]) or "-", "muted"),
         ], "unit", u, bold=live_mark))
 
@@ -758,7 +763,8 @@ def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = fr
     if unit:
         key, title, status, category, parent, ptype = unit
         lines.append(Item("", cells=[(key or t("(티켓없음)"), "accent"), (status or "-", f"jira:{category or ''}"),
-                                     (title or "", ""), (f"({ptype or ''} {parent})" if parent else "", "muted")]))
+                                     (title or "", ""), (f"({ptype or ''} {parent})" if parent else "", "muted"),
+                                     (tags.label(tags.by_unit(conn).get(ref)), "muted")]))
         lines[-1].text = "  ".join(c for c, _ in lines[-1].cells if c)
     # 한 세션이 여러 worktree 를 만지는 경우가 많아서 세션 → worktree 순으로 보여 줌
     wts = {path: (local, tier, reasons) for path, local, tier, reasons in conn.execute(

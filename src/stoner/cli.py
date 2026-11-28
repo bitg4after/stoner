@@ -165,6 +165,9 @@ _EN = {
         "do not ask (also deletes the data folder unless --keep-data)",
     "데이터 폴더(~/.stoner/data)는 남김": "keep the data folder (~/.stoner/data)",
     "받지 않고 새 버전이 있는지만 확인": "only check whether a new version exists, without pulling",
+    "다른 소스로 옮겨 설치 (예: 다른 레포 안 사본 → 독립 레포). URL 이면 --dir(기본 ~/stoner)에 clone":
+        "reinstall from another source (e.g. a copy inside another repo → the standalone repo). A URL is cloned into --dir (default ~/stoner)",
+    "--source 가 URL 일 때 clone 할 폴더 (기본 ~/stoner)": "folder to clone into when --source is a URL (default ~/stoner)",
     "연습용 환경: start 로 만들고, 그 안에서 stoner 명령 실행 (예: practice clean --apply), end 로 지움":
         "practice environment: start builds it, run stoner commands inside it (e.g. practice clean --apply), end removes it",
     "에이전트(Claude·Codex)와 함께 설치부터 report·clean 까지 따라 해 보는 튜토리얼 세션":
@@ -248,6 +251,14 @@ _EN = {
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
     "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
+    "이 태그가 붙은 작업만": "only work with this tag",
+    "작업 태그 (handoff 만, 여러 번). 받은 세션이 작업한 작업에 붙음":
+        "work tag (handoff only, repeatable). Lands on the work the receiving session does",
+    "작업 태그. 인자 없이 태그 목록, add/rm 으로 붙이기·떼기": "work tags. No args lists tags; add/rm attach or detach",
+    "태그 이름 (여러 개)": "tag names (one or more)",
+    "이 작업에 (없으면 지금 worktree 의 작업)": "on this work (default: the current worktree's work)",
+    "태그 없음": "no tags",
+    "붙이거나 뗄 태그 이름 필요": "give the tag names to add or remove",
 }
 t = i18n.translator(_EN)
 
@@ -402,11 +413,28 @@ def cmd_status(args: argparse.Namespace) -> None:
     from stoner import updates
     conn, now = store.connect(), time.time()
     print(report.status(conn, now, str(Path(args.root).expanduser()), args.ticket, args.all,
-                        untracked_only=args.untracked))
+                        untracked_only=args.untracked, tag=args.tag))
     from stoner import stale
     if line := stale.status_line():  # update 뒤에도 옛 코드로 떠 있는 프로세스
         print(f"\n⚠ {line}")
     updates.check_in_background(conn, now)  # 주기 sync 가 없으면 여기서 하루 한 번 확인
+
+
+def cmd_tag(args: argparse.Namespace) -> None:
+    from stoner import tags
+    conn = store.connect()
+    if not args.action:
+        print(tags.listing(conn, store.work_root()) or t("태그 없음"))
+        return
+    if not args.tags:
+        raise SystemExit(t("붙이거나 뗄 태그 이름 필요"))
+    try:
+        unit = tags.unit_for(conn, args.ticket, os.getcwd())
+        names = (tags.add(conn, unit, args.tags, source="cli") if args.action == "add"
+                 else tags.remove(conn, unit, args.tags))
+    except ValueError as e:
+        raise SystemExit(str(e))
+    print(f"{unit.removeprefix('untracked:')}  {'+' if args.action == 'add' else '-'} {tags.label(names)}")
 
 
 def cmd_log(args: argparse.Namespace) -> None:
@@ -452,7 +480,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                                  priority=args.priority, engine=args.engine or "claude", model=args.model)
+                                                  priority=args.priority, engine=args.engine or "claude", model=args.model,
+                                                  tags=args.tag)
             except ValueError as e:
                 raise SystemExit(str(e))
             print(msg_id)
@@ -469,7 +498,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         with conn:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                  reply_to=args.reply, priority=args.priority, attach=r.attach)
+                                  reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
@@ -749,6 +778,7 @@ def main() -> None:
     status_p.add_argument("ticket", nargs="?", help=t("특정 작업 단위 상세 (티켓 키)"))
     status_p.add_argument("--all", action="store_true")
     status_p.add_argument("--untracked", action="store_true", help=t("티켓 없는 작업만 (티켓화 대상)"))
+    status_p.add_argument("--tag", help=t("이 태그가 붙은 작업만"))
     status_p.add_argument("--root")
     log_p = sub.add_parser("log", help=t("이벤트 이력 · 메시지 배달 기록(--msg·--delivery) · stoner 로그(--file)"))
     log_p.add_argument("-n", type=int, default=30)
@@ -868,6 +898,8 @@ def main() -> None:
     send.add_argument("--kind", choices=["event", "handoff"], default="event")
     send.add_argument("--subject")
     send.add_argument("--ticket")
+    send.add_argument("--tag", action="append", default=[],
+                      help=t("작업 태그 (handoff 만, 여러 번). 받은 세션이 작업한 작업에 붙음"))
     send.add_argument("--ref", action="append", default=[])
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
@@ -919,6 +951,9 @@ def main() -> None:
     upd = sub.add_parser("update", help=t("소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)"))
     upd.add_argument("--check", action="store_true", help=t("받지 않고 새 버전이 있는지만 확인"))
     upd.add_argument("--quiet", action="store_true")
+    upd.add_argument("--source", metavar="URL|PATH",
+                     help=t("다른 소스로 옮겨 설치 (예: 다른 레포 안 사본 → 독립 레포). URL 이면 --dir(기본 ~/stoner)에 clone"))
+    upd.add_argument("--dir", help=t("--source 가 URL 일 때 clone 할 폴더 (기본 ~/stoner)"))
     un = sub.add_parser("uninstall", aliases=["remove"],
                         help=t("hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음"))
     un.add_argument("--yes", action="store_true", help=t("묻지 않고 진행 (데이터 폴더도 지움, --keep-data 와 같이 쓰면 남김)"))
@@ -941,6 +976,10 @@ def main() -> None:
     mp.add_argument("--source", metavar="MSG_ID", help=t("근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)"))
     mp.add_argument("--until", metavar="DATE", help=t("이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료"))
     mp.add_argument("--by-kind", action="store_true", help=t("열린 메모를 종류별로 보기 (만료된 승인 표시)"))
+    tg = sub.add_parser("tag", help=t("작업 태그. 인자 없이 태그 목록, add/rm 으로 붙이기·떼기"))
+    tg.add_argument("action", nargs="?", choices=["add", "rm"])
+    tg.add_argument("tags", nargs="*", help=t("태그 이름 (여러 개)"))
+    tg.add_argument("--ticket", help=t("이 작업에 (없으면 지금 worktree 의 작업)"))
     sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
     sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
     sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))
@@ -1073,6 +1112,8 @@ def main() -> None:
                 cmd_prod_branch(argparse.Namespace(repo=None, value=None))
     elif args.command == "memo":
         cmd_memo(args)
+    elif args.command == "tag":
+        cmd_tag(args)
     elif args.command == "search":
         from stoner import search
         print(search.render(search.find(" ".join(args.words), days=args.days, agent=args.agent, limit=args.limit),
@@ -1102,6 +1143,8 @@ def main() -> None:
             from stoner import updates
             raise SystemExit(updates.run_check(args.quiet))
         from stoner import lifecycle
+        if args.source:
+            raise SystemExit(lifecycle.switch_source(args.source, args.dir))
         raise SystemExit(lifecycle.update())
     elif args.command in ("uninstall", "remove"):
         from stoner import lifecycle

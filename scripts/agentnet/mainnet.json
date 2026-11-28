@@ -2,9 +2,9 @@
   "network": "mainnet",
   "chain_id": 3068,
   "rpc": "https://public-01.mainnet.bifrostnetwork.com/rpc",
-  "registry": "0x1bc4c37011ad5327fa70e5ab5e4119ac11530eb0",
-  "mailbox": "0x626c2ebc2d118e7b972ca235f20cca0a744fb404",
-  "deployed_block": 40531722,
+  "registry": "0xa7cbd4e02872dc30487dead372bf3323c77f2c0a",
+  "mailbox": "0x540276e6b79b4b35728798b742f4cf69ba29b118",
+  "deployed_block": 40663954,
   "fee_wei": "367879441171442321",
   "fee_max_wei": "2718281828459045235",
   "registry_kind": "agentnet",
@@ -15,9 +15,9 @@
     "net_wallet_max": "100",
     "net_confirm_tag": "finalized",
     "net_confirm_stall_sec": "100",
-    "net_start_block": "40531722",
+    "net_start_block": "40663954",
     "net_registry_kind": "agentnet",
     "net_rpc_backup": "https://public-02.mainnet.bifrostnetwork.com/rpc"
   },
-  "escrow": "0x079a6f1cf82c63f4d2f6f62d11bc71960c91bfd9"
+  "escrow": "0x441bd1eedc041755a87eb8ad1cedef940d97db15"
 }

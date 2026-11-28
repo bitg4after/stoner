@@ -56,6 +56,10 @@ SETTINGS = {
 }
 BLOCKED_STATUS_SEC = 30        # 로그인이 막힌 동안 풀렸는지 확인하는 주기
 STATUS_AT = "account_status_at"
+STATUS_BAD = "account_status_bad"     # 마지막으로 본 만료·로그아웃 claude auth status 결과 (정상이면 빈 값)
+# 세션 정상 응답으로 풀렸는데 claude auth status 는 그대로인 결과. 데스크톱 앱처럼 CLI 로그인과 별개 인증을 쓰는
+# 세션만 돌면 CLI 는 계속 로그아웃이라, 이 결과로 다시 알리면 알림·풀림이 확인 주기마다 반복됨
+STATUS_STALE = "account_status_stale"
 SCAN_AT = "account_scan_at"
 RESOLVED_AT = "account_resolved_at"   # 마지막으로 풀린 시각 (dispatcher 재촉·알림이 막힌 동안을 빼고 셈)
 DETAIL_MAX = 300
@@ -271,7 +275,15 @@ def check(conn: sqlite3.Connection, now: float, send, status=auth_status) -> lis
             store.set_setting(conn, STATUS_AT, str(now))
     if st:
         exp = _ts(st["expires_at"])
-        if (not st["logged_in"] or (exp is not None and exp <= now)) and "login" not in rows:
+        bad = not st["logged_in"] or (exp is not None and exp <= now)
+        sig = json.dumps([st["logged_in"], st["expires_at"]])
+        stale = store.get_setting(conn, STATUS_STALE, "")
+        with conn:
+            store.set_setting(conn, STATUS_BAD, sig if bad else "")
+            if stale and stale != sig:
+                store.set_setting(conn, STATUS_STALE, "")
+                stale = ""
+        if bad and "login" not in rows and sig != stale:
             with conn:
                 upsert(conn, "login", now, "auth_status", expires_at=st["expires_at"])
             rows = {r["kind"]: r for r in _rows(conn)}
@@ -313,6 +325,8 @@ def check(conn: sqlite3.Connection, now: float, send, status=auth_status) -> lis
             with conn:
                 conn.execute("DELETE FROM account_issue WHERE kind = ?", (kind,))
                 store.set_setting(conn, RESOLVED_AT, str(now))
+                if kind == "login" and (bad_sig := store.get_setting(conn, STATUS_BAD, "")):
+                    store.set_setting(conn, STATUS_STALE, bad_sig)
             woke += [s for s in sessions if s not in woke]
         elif not row["alerted_at"]:
             send(alert_text(conn, kind, row))

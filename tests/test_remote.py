@@ -68,6 +68,10 @@ def env(monkeypatch):
     calls["herdr"], calls["herdr_agents"] = [], {}
     monkeypatch.setattr(remote, "_herdr", lambda *a: calls["herdr"].append(a) or calls["ok"])
     monkeypatch.setattr(adapters, "herdr_agents", lambda: calls["herdr_agents"])
+    calls["orca"], calls["orca_handle"] = [], None
+    monkeypatch.setattr(remote, "_orca", lambda term, text, enter=False: calls["orca"].append((term.id, text, enter))
+                        or calls["ok"])
+    monkeypatch.setattr(adapters, "orca_terminal_of", lambda pid: calls["orca_handle"])
     conn = store.connect()
     with conn:
         store.set_setting(conn, "telegram_allowed_users", OWNER)
@@ -183,6 +187,39 @@ def test_session_in_herdr_pane_is_answered_through_herdr(env, tmp_path):
     assert calls["herdr"][-1] == ("agent", "prompt", "w1:p2", "응") and calls["keys"] == calls["paste"] == []
 
 
+def test_session_in_orca_terminal_is_answered_through_orca(env, tmp_path):
+    """cmux 탭·herdr pane 이 없으면 프로세스 환경의 Orca 터미널 handle 로 키·글을 넣음.
+    Orca 는 확인 창에서 글을 거절하는지 몰라서 화면에 확인 창이 보이면 답글을 안 보냄."""
+    conn, calls = env
+    calls["surface"], calls["orca_handle"] = None, "term_1"
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
+    t2 = perm(conn, 200.0)
+    notify(206.0)
+    remote.flush(conn, ch, 207.0, CHAT)
+    press(conn, ch, f"ra:{t2}:n", ch_ext(ch), 210.0)
+    assert calls["orca"] == [("term_1", "1", False), ("term_1", "\x1b", False)]
+
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "A 안과 B 안 중 어느 쪽으로 할까요?"}]}}))
+    notify(300.0, ntype="idle_prompt", transcript_path=str(transcript))
+    remote.flush(conn, ch, 301.0, CHAT)
+    reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    # handle 을 물려받은 다른 세션의 터미널일 수 있음 → 그 질문이 화면에 안 보이면 안 넣음
+    assert ingress.ingest(conn, [reply], "4", "telegram", 310.0)[0][1].reply == "입력 못 함 (그 세션 화면을 못 찾음)"
+    calls["screen"] += "\nA 안과 B 안 중 어느 쪽으로 할까요?"  # 질문은 보이지만 확인 창도 떠 있음
+    reply = Inbound("telegram", f"{CHAT}:9", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "6", "telegram", 310.5)[0][1].reply == "입력 못 함 (쓰던 글이나 확인 창이 있음)"
+    assert len(calls["orca"]) == 2
+    calls["screen"] = "A 안과 B 안 중 어느 쪽으로 할까요?\n❯ "
+    reply = Inbound("telegram", f"{CHAT}:8", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "5", "telegram", 311.0)[0][1].reply == "입력함 → Airflow PR (s1)"
+    assert calls["orca"][-1] == ("term_1", "응", True) and calls["keys"] == calls["paste"] == calls["herdr"] == []
+
+
 def test_button_refused_when_answered_on_computer_expired_or_other_chat(env):
     conn, calls = env
     ch = ButtonChannel()
@@ -234,13 +271,55 @@ def test_unknown_surface_or_missing_record_has_no_buttons(env):
     conn, calls = env
     ch = ButtonChannel()
     calls["surface"] = None
-    perm(conn, 100.0)
+    token = perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons == [] and "세션 터미널(cmux 탭·herdr pane)을 몰라" in ch.sent[0]
-    notify(300.0)  # PermissionRequest 기록 없이 알림만 → 무슨 일인지 모르니 버튼 없음
+    # 터미널을 모르면 원격으로 답할 수 없으니 알리지도 않음
+    assert ch.sent == [] and state(conn, token) == "skipped"
+    notify(300.0)  # PermissionRequest 기록 없이 알림만 → 무슨 일인지 모르니 버튼 없이 경고는 보냄
     remote.flush(conn, ch, 301.0, CHAT)
-    assert len(ch.sent) == 2 and ch.buttons == []
+    assert len(ch.sent) == 1 and ch.buttons == []
+
+
+def _forked_session(conn, calls, monkeypatch, screens):
+    """s1 은 old 를 백그라운드로 옮겨 생긴 세션. herdr 는 실제 pane(w29:p1)을 old 로, s1 은 다른 대화 pane(wX:p2)으로 앎."""
+    hook.handle("claude", {"session_id": "old", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 5.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in = 's1' WHERE session_id = 'old'")
+    calls["surface"] = None
+    calls["herdr_agents"] = {"s1": {"pane_id": "wX:p2"}, "old": {"pane_id": "w29:p1"}}
+    monkeypatch.setattr(remote, "_screen", lambda term: screens.get(term.id, "❯ \n"))
+
+
+def test_forked_session_button_goes_to_pane_showing_the_dialog(env, monkeypatch):
+    conn, calls = env
+    _forked_session(conn, calls, monkeypatch, {"w29:p1": dialog("uv run pytest -q")})
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
+    assert ch.answers[-1] == "✅ 허용함" and calls["herdr"] == [("pane", "send-text", "w29:p1", "1")]
+
+
+def test_forked_session_reply_is_not_typed_into_unrelated_pane(env, monkeypatch, tmp_path):
+    conn, calls = env
+    screens = {"w29:p1": "⏺ 예전 대화\n❯ \n"}
+    _forked_session(conn, calls, monkeypatch, screens)
+    ch = ButtonChannel()
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "**측정** 방식을 A 와 B 중 어느 걸로 할까요?"}]}}))
+    notify(100.0, ntype="idle_prompt", transcript_path=str(transcript))
+    remote.flush(conn, ch, 101.0, CHAT)
+    reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "A", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "4", "telegram", 110.0)[0][1].reply == "입력 못 함 (그 세션 화면을 못 찾음)"
+    assert calls["herdr"] == []
+
+    screens["w29:p1"] = "⏺ 측정 방식을 A 와 B 중\n  어느 걸로 할까요?\n❯ \n"  # 마크다운은 화면에서 빠지고 줄이 접힘
+    reply = Inbound("telegram", f"{CHAT}:8", CHAT, OWNER, "me", "A", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "5", "telegram", 111.0)[0][1].reply == "입력함 → Airflow PR (s1)"
+    assert calls["herdr"] == [("agent", "prompt", "w29:p1", "A")]
 
 
 def test_single_choice_question_gets_option_buttons(env):
@@ -675,6 +754,15 @@ def test_forwarded_long_command_does_not_say_no_buttons(env):
     token = perm(conn, 100.0, data={"command": LONG})
     row = remote._rows(conn, "token = ?", (token,))[0]
     assert "버튼 없음" not in remote.forward_text(conn, row, "slack")
+
+
+def test_forward_text_tells_dispatcher_not_to_attach_input_wait(env):
+    conn, _ = env
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES ('q1', 's1', 'question', '어느 쪽으로 할까요?', 'queued', 100.0)")
+    text = remote.forward_text(conn, remote._rows(conn, "token = 'q1'")[0], "slack")
+    assert "--ask 없이" in text and "--ask q1" not in text and "stoner remote answer q1" in text
 
 
 def test_too_long_command_gets_no_buttons(env):

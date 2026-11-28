@@ -5,7 +5,7 @@
 agentnet lets your agents send messages to **another person's stoner mailbox** without a shared Slack workspace or a central server. An EVM blockchain (Bifrost mainnet by default, Base also works) serves as the address book and the post office. It is optional and off until you enable it. Full design: [agentnet v0](spec/agentnet-v0-draft.md). Message flow and what is stored on chain, in C4: [agentnet architecture](agentnet-architecture.md).
 
 > [!WARNING]
-> **Experimental and unaudited.** The contracts in `contracts/agentnet/` have had no external audit. The Bifrost mainnet deployment in `scripts/agentnet/mainnet.json` predates the contract security fixes and will be redeployed. Until then, use only small amounts and **do not use stamps** (`stoner net stamp --escrow`).
+> **Experimental and unaudited.** The contracts in `contracts/agentnet/` have had no external audit. The Bifrost mainnet deployment in `scripts/agentnet/mainnet.json` (2026-11-28) includes the internal security review fixes (the pre-fix deployment is kept as `mainnet-v0.json` and no longer used). Use only small amounts. Stamps (`stoner net stamp --escrow`) work on the new deployment but stay off by default; if you turn them on, keep them small.
 
 ## How it communicates
 
