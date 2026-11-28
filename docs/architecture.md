@@ -17,7 +17,7 @@ The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 | Developer | The only user. Reads status, receives channel notices, approves anything destructive or costly |
 | Coding agents | Report to stoner through hooks; use it through MCP tools and the skill; receive messages from it |
 | git, GitHub, Jira | Sources of truth for code, PRs and tickets. stoner copies their state; it never changes PRs or tickets |
-| Telegram / Slack | Optional way to reach stoner when away from the terminal |
+| Channels (e.g. Telegram, Slack) | Optional way to reach stoner when away from the terminal |
 | Terminal tools | Used to open dispatcher and working sessions and to jump to or type into panes |
 | EVM chain | Optional agentnet address book and post office |
 | Another person | Reaches you only through the Slack relay or agentnet, and only after you approve (not drawn) |
@@ -41,7 +41,7 @@ flowchart LR
     listen["listen + watchdog<br/>launchd"]:::box
   end
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["Channels<br/>e.g. Telegram, Slack"]:::ext
 
   agents <-->|"events · wake"| hook --> db
   agents -->|tools| mcp --> db
