@@ -348,6 +348,20 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if continued && event == "UserPromptSubmit" {
         return Err(Fail::Delegate);
     }
+    // relay 표시가 붙은 세션의 프롬프트 → 사용자 입력 턴이면 표시를 푸는 판정은 Python 이 함 (guard.on_prompt)
+    if event == "UserPromptSubmit"
+        && conn
+            .query_row(
+                "SELECT 1 FROM session_guard WHERE peer = 'relay' AND session_id IN \
+                 (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) LIMIT 1",
+                [session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+    {
+        return Err(Fail::Delegate);
+    }
     if event != "SessionEnd"
         && !continued
         && (ended.is_some()
