@@ -1482,3 +1482,12 @@ def test_output_does_not_wait_for_background_children(env, monkeypatch):
     assert execute(env, m, r) == "done"
     assert time.monotonic() - began < 2.5
     assert "before" in env.ch.sent[-1][1] and "after" in env.ch.sent[-1][1]
+
+
+def test_code_message_has_copyable_command_block(env):
+    """모바일: 실행 명령은 명령만 든 코드 블록, 취소는 탭 복사되는 인라인 코드."""
+    from stoner.channels.telegram.bot import render
+    run_id = register(env, script(env))
+    code = announce(env)
+    shown = render(env.ch.sent[-1][1])
+    assert f"<pre>/run {code}</pre>" in shown and f"<code>/run cancel {run_id}</code>" in shown

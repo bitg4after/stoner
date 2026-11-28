@@ -32,8 +32,8 @@ _EN = {
     "위험 분류: {kind}": "Risk: {kind}",
     "실행할 명령 (에이전트 설명은 뺌):": "Command to run (agent description omitted):",
     "명령 (이어서 {i}/{n}):": "Command (continued {i}/{n}):",
-    "위 명령을 확인한 뒤 이 대화에 입력 — 허용: `/run {code}` · 거부: `/run no {code}`":
-        "After checking the command above, type here — allow: `/run {code}` · deny: `/run no {code}`",
+    "위 명령을 확인한 뒤 아래 명령 하나를 복사해 이 대화에 입력": "After checking the command above, copy one command below and send it here",
+    "허용:": "allow:", "거부:": "deny:",
     "만료 {at} · 화면에 그 확인 창이 그대로 있을 때만 키를 넣음":
         "expires {at} · keys are typed only while that prompt is still on screen",
     "위험 확인 코드 무효: {why}": "Risky-prompt code void: {why}",
@@ -222,7 +222,8 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
     parts = split_text(row["command"], userrun.PART) or [""]  # eligible: 가릴 것이 없는 명령만 → 원문 그대로
     posts = ["\n".join([*head, "", t("실행할 명령 (에이전트 설명은 뺌):"), remote._fence(parts[0])])]
     posts += [t("명령 (이어서 {i}/{n}):", i=i, n=len(parts)) + "\n" + remote._fence(p) for i, p in enumerate(parts[1:], 2)]
-    code = "\n".join([t("위 명령을 확인한 뒤 이 대화에 입력 — 허용: `/run {code}` · 거부: `/run no {code}`", code=ask.code),
+    code = "\n".join([t("위 명령을 확인한 뒤 아래 명령 하나를 복사해 이 대화에 입력"),
+                      t("허용:"), userrun.copyable(f"/run {ask.code}"), t("거부:"), userrun.copyable(f"/run no {ask.code}"),
                       t("만료 {at} · 화면에 그 확인 창이 그대로 있을 때만 키를 넣음", at=userrun._clock(ask.expires_at))])
     try:
         for post in posts:
