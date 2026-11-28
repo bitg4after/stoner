@@ -245,7 +245,7 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 | 묶음 | 처리 | 대상 (명령·경로에 적힌 글자로 판정) |
 |---|---|---|
 | 비밀값 읽기 | 차단 (`deny`) | `~/.aws` `~/.ssh` `~/.gnupg` `~/.kube/config` `~/.docker/config.json` `~/.netrc` `~/.git-credentials` `~/.npmrc` `~/.pypirc` `~/.config/gh` `~/.claude/.credentials*` `~/.codex/auth.json` stoner 폴더, 파일 이름 `.env*`(`.env.example` 등 제외) `credentials*` `secrets*` `*.pem` `*.key` `id_rsa*` 등 / `security find-*-password` `gh auth token` `aws configure get` `aws secretsmanager get-secret-value` `kubectl get secret` `op read` `printenv` `env`(인자 없음) `$…TOKEN` 류 변수 |
-| 외부로 내보내기 | 확인 (`ask`) | `git push`, `gh pr/issue/release` 쓰기, `gh api` 쓰기, `curl`·`wget` 본문·업로드, `scp`·`rsync`(원격)·`nc`, `aws s3 cp/sync/mv`, `docker push`·`npm publish` 등, `twg`·`acli` 쓰기, `\| sh`·`eval`, 디코딩 결과 실행 (명령 자리의 `$(… base64 -d)`, `sh`·`source <(… base64 -d)`. 파이프 안에서 내용만 푸는 `\| base64 -d` 는 제외), 이름에 send·create·update 같은 낱말이 있는 MCP 도구 (stoner MCP 와 설정 `remote_safe_mcp` 에 이름 전체를 쉼표로 적은 도구 제외) |
+| 외부로 내보내기 | 확인 (`ask`) | `git push`, `gh pr/issue/release` 쓰기, `gh api` 쓰기, `curl`·`wget` 본문·업로드, `scp`·`rsync`(원격)·`nc`, `aws s3 cp/sync/mv`, `docker push`·`npm publish` 등, `twg`·`acli` 쓰기, `\| sh`·`eval`, `base64 -d` 디코딩 (출력이 실행될 수 없는 모양만 제외: 맨 바깥 파이프 끝에서 보기·파일 쓰기 `… \| base64 -d [\| jq·head 등] [> 파일]`, 변수 대입만 하는 `x=$(… \| base64 -d)` 이고 그 변수를 echo·printf·jq·test 인자로만 씀), 터미널에 입력 넣기 (`herdr agent prompt`·`herdr pane send-text|send-keys`·`cmux send|send-key`·`tmux send-keys` — 자기 pane 에 넣으면 사용자 입력으로 보여 relay 표시가 풀리고, 다른 pane 에 넣으면 표시 없이 일을 시킴), 이름에 send·create·update 같은 낱말이 있는 MCP 도구 (stoner MCP 와 설정 `remote_safe_mcp` 에 이름 전체를 쉼표로 적은 도구 제외) |
 | 되돌리기 어려운 것 | 확인 | 절대·홈·상위 경로 `rm -r`, `git reset --hard`·`branch -D`·`clean -f`, `kubectl apply/delete/…`, `terraform apply/destroy`, `helm install/upgrade/…`, `aws … delete-*` |
 | 지시·자동 실행 파일 쓰기 | 확인 | `CLAUDE.md` `AGENTS.md` `GEMINI.md` `.mcp.json` `.envrc` `.claude/` `.codex/` `.git/hooks/` `.git/config` `~/.gitconfig` 셸 설정(`~/.zshrc` 등) `~/Library/LaunchAgents/` 에 Edit·Write 또는 셸 쓰기, `stoner config set`·`channel`·`role set` 등 |
 | 대상이 글자로 안 드러나는 실행 | 확인 | 인터프리터 한 줄 실행 `python -c` `node -e`/`--eval` `ruby -e` `perl -e` `php`·`deno`·`bun` 의 `-c`/`-e`, `osascript`, `swift -e` |
@@ -256,7 +256,7 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 - 허용: 내 다른 로컬 세션으로 handoff (표시는 따라감), 원래 요청한 사람에게 답장 (`--to user:<그 사람 ID>`, 확인 없이). 그 밖의 사람에게는 기존처럼 [보내기] 확인
 - "확인" 은 Claude 권한 확인 창으로 뜸. 자리 비움 모드면 그 확인이 채널 버튼으로 옴 (`PermissionRequest` 흐름)
 - 성능: Rust `stoner-hook` 은 표시만 보고 끝냄 (표시 없는 세션 약 3ms). 표시가 붙은 세션만 Python 이 판정
-- 한계: 명령에 적힌 글자로 판정하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·디코딩 결과 실행·인터프리터 한 줄 실행은 확인).
+- 한계: 명령에 적힌 글자로 판정하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`(허용 모양 밖)·인터프리터 한 줄 실행은 확인).
   스크립트 파일을 쓰고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구(stoner 외 read·get·fetch 류)는 판정하지 않음.
   비밀값 이름 규칙에 없는 비밀 파일(프로젝트 고유 키 파일, 설정 파일 안 API 키)은 worktree 안이면 읽힘. Codex 에는 이 hook 을 등록하지 않아서 표시가 붙은 일은 넘기지 못하게 함 (위).
   네트워크·파일 격리(샌드박스·worktree 사본) 실행은 아직 없음
