@@ -138,8 +138,10 @@ _EN = {
     "실행 승인은 지정한 승인 전용 대화에서만 받음": "run approvals are accepted only in the dedicated approval conversation",
     "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
         "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
-    "사용법: /run <코드> (실행) · /run (열린 요청) · /run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)":
-        "usage: /run <code> (run) · /run (open requests) · /run cancel <ID> · /run stop (stop the run) · /run off (turn it off)",
+    "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
+    "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)":
+        "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · "
+        "/run cancel <ID> · /run stop (stop the run) · /run off (turn it off)",
     "열린 실행 요청 없음": "no open run requests",
     "#{id} {state} · `{path}` · 만료 {at}": "#{id} {state} · `{path}` · expires {at}",
     "승인 대기": "waiting for approval", "알림 준비 중": "being announced", "실행 중": "running",
@@ -320,6 +322,8 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
+    from stoner import runask
+    runask.reset()
 
 
 def _log(msg: str) -> None:
@@ -641,8 +645,9 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
 
 
 def _new_code() -> str:
+    from stoner import runask
     with _lock:
-        used = {p.code for p in _pins.values()}
+        used = {p.code for p in _pins.values()} | runask.codes()
     while True:
         code = f"{secrets.randbelow(10 ** 6):06d}"
         if code not in used:
@@ -869,9 +874,10 @@ def _refuse(why: str, m: Inbound | None = None) -> Hit:
 def _live_code(text: str) -> bool:
     if not _CODE_RE.fullmatch(text):
         return False
+    from stoner import runask
     digits = re.sub(r"\D", "", text)
     with _lock:
-        return any(hmac.compare_digest(p.code, digits) for p in _pins.values())
+        return any(hmac.compare_digest(c, digits) for c in [*(p.code for p in _pins.values()), *runask.codes()])
 
 
 def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | None:
@@ -885,7 +891,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     chat = store.get_setting(conn, CHAT, "").strip()
     in_chat = not m.private and bool(chat) and chat == f"{m.channel}:{_conversation(m)}"
     arg = (cmd.group(1) or "").strip() if cmd else text
-    live = _live_code(arg)
+    live = _live_code(arg) or _live_code(" ".join(arg.split()[1:]))
     if not (cmd or in_chat or live):
         return None
     from stoner import ingress
@@ -923,16 +929,33 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         return Hit(t("🚫 #{id} 취소함", id=ids[0].lstrip("#")) if done else t("#{id} 열린 요청 아님", id=ids[0].lstrip("#")))
     if word == "stop":
         return Hit(stop())
+    if word in ("no", "deny"):  # 위험 권한 확인 거부 (runask.py)
+        rest = " ".join(arg.split()[1:])
+        if not _CODE_RE.fullmatch(rest):
+            return Hit(_usage())
+        return _claim(conn, m, cfg, re.sub(r"\D", "", rest), now, deny=True)
     if word == "help" or not _CODE_RE.fullmatch(arg):
-        return Hit(t("사용법: /run <코드> (실행) · /run (열린 요청) · /run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)"))
+        return Hit(_usage())
     return _claim(conn, m, cfg, re.sub(r"\D", "", arg), now)
 
 
-def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float) -> Hit:
-    """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함."""
+def _usage() -> str:
+    return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
+             "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)")
+
+
+def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float, deny: bool = False) -> Hit:
+    """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함.
+    위험 권한 확인 코드면 (runask.py) 그 확인 창에 허용·거부 키를 넣음. deny 는 위험 확인 코드에만."""
     global _slot
+    from stoner import runask
+    if ask := runask.take(code):
+        with _lock:
+            _fails.clear()
+        _log(f"risky ask {ask.token} {'거부' if deny else '허용'}: {m.channel}:{m.author_id} ({m.external_id})")
+        return Hit(runask.answer(conn, m.channel, ask, deny, now))
     with _lock:
-        pin = next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
+        pin = None if deny else next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
         if pin is None:
             _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
             if len(_fails) >= MAX_FAILS:
@@ -941,8 +964,9 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
                 ids = list(_pins)
                 for run_id in ids:
                     cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
+                runask.cancel_all(t("코드 {n}번 틀림", n=n))
                 return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
-            return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins)), m)
+            return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
         if pin.expires_at <= now:
             del _pins[pin.id]
             return _refuse(t("#{id} 만료됨 → 다시 등록 필요", id=pin.id), m)
@@ -977,6 +1001,8 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     marks = ",".join("?" * len(OPEN))
     ids |= {r[0] for r in conn.execute(f"SELECT id FROM user_run WHERE state IN ({marks})", OPEN)}
     n = sum(cancel(conn, run_id, now, t("사용자가 채널에서 끔 (/run off)"), tell=True) for run_id in ids)
+    from stoner import runask
+    n += runask.cancel_all(t("사용자가 채널에서 끔 (/run off)"))
     _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
     return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
 
@@ -985,8 +1011,9 @@ def pending_text(conn: sqlite3.Connection) -> str:
     """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
     names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
     rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
-    return "\n".join(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
-                       at=_clock(r["expires_at"])) for r in rows) or t("열린 실행 요청 없음")
+    from stoner import runask
+    return "\n".join([*(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
+                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn)]) or t("열린 실행 요청 없음")
 
 
 def stop() -> str:
