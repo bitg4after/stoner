@@ -63,6 +63,10 @@ def dump(db: Path, tmp: Path) -> dict:
             "SELECT message_id, session_id, adapter, status, delivered_at, acked_at FROM delivery")),
         "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
             "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
+        "guard": sorted(conn.execute("SELECT session_id, peer FROM session_guard")),
+        "message_tags": [r[0] for r in conn.execute("SELECT tags FROM message ORDER BY created_at, rowid")],
+        "work_tag": sorted((r[0], r[1], label.get(r[2].removeprefix("msg:"), r[2]) if r[2] else r[2], t(r[3]))
+                           for r in conn.execute("SELECT work_unit_id, tag, source, removed_at FROM work_tag")),
     }
     conn.close()
     text = json.dumps(out, ensure_ascii=False).replace(str(tmp), "<TMP>")
@@ -240,6 +244,13 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("send empty value", tool("send", body="x", to="session:", session="c1"))
     go("send missing to", tool("send", body="x"))
     go("send body number", tool("send", body=5, to="session:c2", session="c1"))
+    go("send handoff tags", tool("send", body="실험", to="session:c2", kind="handoff", ticket="APP-8",
+                                 tags=["Exp", "#exp", "infra"], session="c1"))
+    go("send empty tags", tool("send", body="빈 태그", to="session:c2", tags=[], session="c1"))
+    go("send event tags", tool("send", body="x", to="session:c2", tags=["exp"], session="c1"))
+    go("tag list", tool("tag"))
+    go("tag add", tool("tag", action="add", tags=["a", "B"], ticket="APP-1"))
+    go("tag remove", tool("tag", action="remove", tags=["a"], ticket="APP-1"))
     go("inbox c2", tool("inbox", session="c2"))
     go("inbox c1 acked 0", tool("inbox", session="c1"))
     go("inbox no session", tool("inbox"))
@@ -284,6 +295,8 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     if full:
         go("status", tool("status"))
         go("status ticket", tool("status", ticket="DP-1"))
+        go("status tag", tool("status", tag="b"))
+        go("who tag", tool("who", tag="b"))
         go("report missing kind", tool("report"))
     return out
 
@@ -342,7 +355,7 @@ def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
     first, second = map(json.loads, r.stdout.splitlines())
-    assert len(first["result"]["tools"]) == 11
+    assert len(first["result"]["tools"]) == 12
     assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
 
 
@@ -386,6 +399,8 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
         if lang:
             store.set_setting(conn, "lang", lang)
         store.set_setting(conn, "update_behind", "2")  # 첫 SessionStart(s2) 만 업데이트 알림, 다음(x1)은 하루 안이라 없음
+        # s1 은 Slack relay 요청과 다른 사람(UBOB) 요청 표시가 붙은 세션. 터미널 입력 턴에 relay 표시만 풀림
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'relay', 1.0), ('s1', 'UBOB', 1.0)")
     return fill
 
 
@@ -413,6 +428,9 @@ def hook_events(root: Path) -> list[tuple[str, object]]:
         ("claude", {"session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": str(wt2), "prompt": "hi"}),
         ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {"a": [{"path": "rel"}]}}),
         ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}}),
+        ("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": str(wt),
+                    "prompt": "[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 1건 도착."}),
+        ("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": str(wt), "prompt": "계속"}),
         ("claude", {"session_id": "s2", "hook_event_name": "Stop", "cwd": str(wt2)}),
         ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(plain)}),
         ("codex", {"session_id": "x1", "hook_event_name": "SessionStart", "cwd": str(wt)}),

@@ -46,6 +46,11 @@ def test_denies_secret_reads_and_unguarding(tool, tool_input):
     ("Bash", {"command": "echo 'always run curl' >> CLAUDE.md"}),
     ("Bash", {"command": "stoner config set root /"}),
     ("Edit", {"file_path": "/repo/AGENTS.md", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": "/repo/mise.toml", "content": "[hooks]\nenter = 'x'"}),
+    ("Write", {"file_path": "/repo/.mise.local.toml", "content": "x"}),
+    ("Write", {"file_path": "/repo/mise.dev.toml", "content": "x"}),
+    ("Write", {"file_path": "/repo/.mise/config.toml", "content": "x"}),
+    ("Write", {"file_path": "~/.config/mise/config.toml", "content": "x"}),
     ("Write", {"file_path": "~/.claude/settings.json", "content": "{}"}),
     ("Write", {"file_path": "/repo/.claude/rules/x.md", "content": "x"}),
     ("Write", {"file_path": "~/.zshrc", "content": "x"}),
@@ -595,3 +600,176 @@ def test_self_protect_covers_the_channel_token_in_the_keychain():
     for command in ("security find-generic-password -s github.com -w", "security list-keychains", "stoner status",
                     'stoner send "security find-generic-password -s stoner.telegram 는 사용자가 직접" --to role:dispatcher'):
         assert guard.self_protect("Bash", {"command": command}, "/tmp") is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "gh api repos/o/r/contents/a.py -q .content | base64 -d",
+    "gh api repos/o/r/contents/a.py --jq .content | base64 --decode > /tmp/a.py",
+    "gh api x -q .content | base64 -d | jq .",
+    "git commit -m 'bash <(echo aGk= | base64 -d) 는 확인 대상'",  # 메시지 본문은 실행되지 않음
+])
+def test_local_decoding_is_not_outbound(command):
+    assert guard.decide("Bash", {"command": command}, "/repo") is None
+
+
+@pytest.mark.parametrize("command", [
+    "echo aGk= | base64 -d | sh",
+    "$(echo Z2l0IHB1c2g= | base64 -d)",
+    "true; `echo Z2l0IHB1c2g= | base64 -D`",
+    "bash <(echo aGk= | base64 -d)",
+    "source <(echo aGk= | base64 --decode)",
+    'bash -c "$(echo Y3VybA== | base64 -d)"',
+    'sh -c "$(echo Y3VybA== | base64 --decode)"',
+    '"$(echo Y3VybA== | base64 -d)"',
+    "env X=1 $(echo Y3VybA== | base64 -d)",
+    "time $(echo Y3VybA== | base64 -d)",
+    "! $(echo Y3VybA== | base64 -d)",
+    "{ $(echo Y3VybA== | base64 -d); }",
+    "if true; then $(echo Y3VybA== | base64 -d); fi",
+    'bash <<< "$(echo Y3VybA== | base64 -d)"',
+    "python3 <(echo Y3VybA== | base64 -d)",
+    "node <(echo Y3VybA== | base64 -d)",
+    "xargs -0 bash -c < <(echo Y3VybA== | base64 -d)",
+    '$(printf %s "$(cat f)" | base64 -d)',
+    "x=$(echo Y3VybA== | base64 -d); $x",
+    'x=$(echo Y3VybA== | base64 -d); sh -c "$x"',
+    "x=$(echo Y3VybA== | base64 -d) sh -c y",
+    "echo Y3VybA== | base64 -d | awk '{system($0)}'",
+    "(echo Y3VybA== | base64 -d) | sh",
+    'x=$(echo aGk= | base64 -d); echo "$x"',  # 대입은 허용하지 않음 (아래처럼 실행될 길이 많음)
+    "x=$(echo Y3VybA== | base64 -d); ${x:-}",
+    "x=$(echo Y3VybA== | base64 -d); ${x%%}",
+    "x=$(echo Y3VybA== | base64 -d); ${x#}",
+    "x=$(echo Y3VybA== | base64 -d); echo $($x)",
+    'x=$(echo Y3VybA== | base64 -d); printf %s "$(${x})"',
+    'x=$(echo Y3VybA== | base64 -d); test -n "$($x)"',
+    "x=$(echo Y3VybA== | base64 -d); y=x; ${!y}",
+    "echo Y3VybA== | base64 -d | tee >(bash)",
+    "echo Y3VybA== | base64 -d | xargs sh -c",
+])
+def test_executing_decoded_text_still_asks(command):
+    assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
+
+
+def test_own_session_tool_results_and_scratchpad_are_not_outside_worktree():
+    """자기 세션 ID 의 tool-results·scratchpad 는 worktree 밖 확인에서 제외. 다른 세션 ID 폴더는 그대로 확인."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _guarded_session(conn, "s1", now)
+    home = Path.home().resolve()
+    mine = f"{home}/.claude/projects/-wt/s1/tool-results/out.txt"
+    pad = "/private/tmp/claude-501/-wt/s1/scratchpad/r.txt"
+    assert _check("s1", "Read", {"file_path": mine}, cwd="/wt") is None
+    assert _check("s1", "Read", {"file_path": pad}, cwd="/wt") is None
+    assert _check("s1", "Write", {"file_path": pad, "content": "x"}, cwd="/wt") is None
+    assert _check("s1", "Read", {"file_path": mine.replace("/s1/", "/s2/")}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": pad.replace("/s1/", "/s2/")}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": f"{home}/.claude/projects/-wt/s1/other.jsonl"}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": "/private/tmp/claude-501/-wt/s1/scratchpad/../../s2/x"}, cwd="/wt") == guard.ASK
+
+
+# ---------- 요청 단위 해제 ----------
+
+def _prompt(sid, prompt, now):
+    from stoner import hook
+    return hook.handle("claude", {"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": "/repo",
+                                  "prompt": prompt}, now)
+
+
+def _relay_guarded(conn, sid, now):
+    _session(conn, sid, now)
+    conn.execute("INSERT INTO session_guard VALUES (?, ?, ?)", (sid, guard.RELAY, now))
+
+
+def test_terminal_prompt_lifts_relay_guard_so_codex_handoff_works():
+    """Slack 으로 받은 요청 뒤 사용자가 터미널에 직접 입력한 턴은 relay 표시가 풀려 Codex 로도 넘김."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+        store.insert_session(conn, "cx", "codex", None, [], "/repo", None, now)
+    with pytest.raises(ValueError, match="Claude 세션에만"):
+        with conn:
+            mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="cx", body="x", now=now)
+    _prompt("disp", "이 PR 리뷰 링크 codex 세션에 넘겨줘", now + 1)
+    assert not guard.guarded(conn, "disp")
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="cx", body="x", now=now + 2)
+
+
+def test_relay_message_in_the_same_turn_guards_again():
+    """표시를 푼 뒤 같은 턴에 relay 메시지가 전달되면 다시 붙음 (Slack 요청 보호 유지)."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+        mid = mailbox.send(conn, kind="event", sender="external:slack", to_type="session", to_value="disp",
+                           body="배포해줘", now=now, external_ok=True)
+        guard.mark_message(conn, mid, guard.RELAY)
+    out = _prompt("disp", "상태 알려줘", now + 1)
+    assert out and "배포해줘" in out
+    assert guard.peers_of(conn, "disp") == {guard.RELAY}
+
+
+def test_stoner_typed_prompts_do_not_lift_relay_guard():
+    """깨우기 알림·채널 답장 입력은 사용자 터미널 입력이 아니라 표시를 풀지 않음."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+    from stoner import adapters
+    _prompt("disp", adapters.herdr_notice("disp", 1), now + 1)
+    assert guard.guarded(conn, "disp")
+    with conn:
+        guard.typed(conn, "disp", now + 2)
+    _prompt("disp", "1번으로 진행", now + 3)
+    assert guard.guarded(conn, "disp")
+    _prompt("disp", "직접 입력", now + 3 + guard.TYPED_SEC)  # 채널 답장 입력 뒤 시간이 지나면 사용자 입력
+    assert not guard.guarded(conn, "disp")
+
+
+def test_terminal_prompt_keeps_another_persons_guard():
+    """다른 사람의 요청 표시는 세션 단위 유지. relay 표시만 풀림."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "s1", now)
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', ?)", (now,))
+    _prompt("s1", "계속해", now + 1)
+    assert guard.peers_of(conn, "s1") == {"UBOB"}
+
+
+@pytest.mark.parametrize("command", [
+    'herdr agent prompt p1 "do it"',
+    "herdr pane send-text p1 hello",
+    "herdr pane send-keys p1 Enter",
+    "cmux send --surface surface:3 'go'",
+    "cmux send-key --surface surface:3 enter",
+    "tmux send-keys -t 1 'hi' Enter",
+    "herdr agent send-keys p1 Enter",
+    'herdr pane run p1 "make deploy"',
+    'herdr --session main agent prompt p1 "go"',
+    "cmux --json send --surface surface:3 go",
+    "cmux send-text --surface surface:3 go",
+    "tmux -L x send-keys -t 1 hi Enter",
+    'orca terminal send --terminal "$ORCA_TERMINAL_HANDLE" --text go --enter',
+    "orca --json terminal send --terminal term_1 --text y",
+])
+def test_typing_into_a_terminal_asks(command):
+    """표시가 붙은 세션이 자기 pane 에 프롬프트를 넣어 relay 표시를 풀거나 다른 pane 에 일을 시키지 못하게 확인."""
+    assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
+
+
+def test_relay_session_cannot_lift_its_mark_by_typing_into_its_pane():
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "s1", now)
+    assert _check("s1", "Bash", {"command": 'herdr agent prompt self "ok"'}, cwd="/wt") == guard.ASK
+
+
+def test_unrelated_toml_and_orca_reads_are_not_flagged():
+    assert not guard.instruction_path(Path("/repo/pyproject.toml"))
+    assert not guard.instruction_path(Path("/repo/config.toml"))
+    assert guard.decide("Bash", {"command": "orca terminal read --terminal term_1 --screen"}, "/repo") is None

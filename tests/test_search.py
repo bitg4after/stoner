@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from stoner import mcp_server, search, search_index, store
 
 _clock = itertools.count()
+_NOW = time.time() - 3600
 
 
 @pytest.fixture
@@ -34,16 +36,18 @@ def append(path: Path, rows, raw: str = ""):
         f.write("".join(map(line, rows)) + raw)
 
 
-def ts() -> str:
-    return f"2026-11-02T01:{next(_clock) % 60:02d}:{next(_clock) % 60:02d}.{next(_clock):06d}Z"  # 세션마다 다른 시각
+def ts(age_days: float = 0) -> str:
+    """부를 때마다 조금씩 늦은 시각. age_days 는 파일 나이와 같이 줘서 마지막 글 시각으로 정렬·거르는 걸 맞춤."""
+    stamp = _NOW - age_days * 86400 + next(_clock) / 1000
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def cl_user(sid, text, cwd="/w/dp/prod", stamp=None, **extra):
     return {"sessionId": sid, "cwd": cwd, "type": "user", "timestamp": stamp or ts(), "message": {"content": text}, **extra}
 
 
-def cl_reply(sid, text):
-    return {"sessionId": sid, "type": "assistant", "timestamp": ts(),
+def cl_reply(sid, text, age_days=0):
+    return {"sessionId": sid, "type": "assistant", "timestamp": ts(age_days),
             "message": {"content": [{"type": "thinking", "thinking": "생각 숨김 낱말"}, {"type": "text", "text": text},
                                     {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "도구 입력 낱말"}}]}}
 
@@ -53,24 +57,24 @@ def claude_path(env, sid) -> Path:
 
 
 def claude(env, sid, prompts, title=None, cwd="/w/dp/prod", age_days=0, replies=()):
-    rows = [cl_user(sid, p, cwd) for p in prompts] + [cl_reply(sid, r) for r in replies]
+    rows = [cl_user(sid, p, cwd, ts(age_days)) for p in prompts] + [cl_reply(sid, r, age_days) for r in replies]
     if title:
         rows.append({"type": "custom-title", "customTitle": title, "sessionId": sid})
     write_jsonl(claude_path(env, sid), rows, age_days)
     return claude_path(env, sid)
 
 
-def cx_msg(role, text):
+def cx_msg(role, text, age_days=0):
     kind = "input_text" if role == "user" else "output_text"
-    return {"timestamp": ts(), "type": "response_item",
+    return {"timestamp": ts(age_days), "type": "response_item",
             "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
 
 
 def codex(env, sid, prompts, cwd="/w/uc/main", age_days=0, meta=None, replies=()):
-    rows = [{"timestamp": ts(), "type": "session_meta", "payload": {"id": sid, "cwd": cwd, **(meta or {})}},
-            cx_msg("user", "# AGENTS.md instructions for /w\n주입 낱말"),
-            cx_msg("user", "<environment_context>주입 낱말</environment_context>"),
-            *(cx_msg("user", p) for p in prompts), *(cx_msg("assistant", r) for r in replies)]
+    rows = [{"timestamp": ts(age_days), "type": "session_meta", "payload": {"id": sid, "cwd": cwd, **(meta or {})}},
+            cx_msg("user", "# AGENTS.md instructions for /w\n주입 낱말", age_days),
+            cx_msg("user", "<environment_context>주입 낱말</environment_context>", age_days),
+            *(cx_msg("user", p, age_days) for p in prompts), *(cx_msg("assistant", r, age_days) for r in replies)]
     path = env / ".codex/sessions/2026/10/14" / f"rollout-2026-10-14T14-29-35-{sid}.jsonl"
     write_jsonl(path, rows, age_days)
     return path
@@ -292,21 +296,31 @@ def test_shows_work_units_the_session_worked_in(env):
     conn = store.connect()
     with conn:
         conn.executemany("INSERT INTO work_unit (id, ticket_key, title, origin, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)",
-                         [("ABC-1", "ABC-1", "알림 주기 단축", "ticket"), ("DP-2", "DP-2", "readiness 보안", "ticket"),
+                         [("ABC-1", "ABC-1", "알림 주기 단축", "ticket"), ("XYZ-2", "XYZ-2", "readiness 보안", "ticket"),
                           ("untracked:/r/tmp", None, None, "untracked"), ("base", None, None, "untracked")])
         conn.executemany("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at, is_base) "
                          "VALUES (?, 'r', ?, ?, 0, 0, ?)",
-                         [("/r/ABC-1", "feature/ABC-1", "ABC-1", 0), ("/r/DP-2", "cicd/DP-2", "DP-2", 0),
+                         [("/r/ABC-1", "feature/ABC-1", "ABC-1", 0), ("/r/XYZ-2", "cicd/XYZ-2", "XYZ-2", 0),
                           ("/r/tmp", "tmp/try", "untracked:/r/tmp", 0), ("/r/prod", "prod", "base", 1)])
         conn.executemany("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
                          "VALUES (?, ?, 0, 0, ?)",
-                         [("s-1", "/r/ABC-1", 3), ("s-1", "/r/DP-2", None),   # DP-2 는 읽기만 함
+                         [("s-1", "/r/ABC-1", 3), ("s-1", "/r/XYZ-2", None),   # XYZ-2 는 읽기만 함
                           ("s-1", "/r/tmp", 2), ("s-1", "/r/prod", 4)])        # 기준 checkout 은 뺌
     conn.close()
     hits = {h.sid: h for h in search.find("태그")}
     assert hits["s-1"].work == ["ABC-1 알림 주기 단축", "tmp/try"] and hits["s-2"].work == []
     assert "작업: ABC-1 알림 주기 단축 · tmp/try" in search.render([hits["s-1"]], time.time())
     assert search.find("readiness") == []  # 작업 단위 제목은 맞춤에 쓰지 않음
+
+
+def test_recency_uses_last_message_time_not_file_mtime(env):
+    old = claude(env, "cl-opened", ["커뮤니티 태그 정리"], age_days=5)
+    claude(env, "cl-talked", ["커뮤니티 태그 정리"], age_days=1)
+    os.utime(old, None)  # 대화 없이 세션을 열었다 닫아 파일만 지금 바뀜
+    hits = search.find("태그")
+    assert [h.sid for h in hits] == ["cl-talked", "cl-opened"]
+    assert 4.9 < (time.time() - hits[1].last) / 86400 < 5.1
+    assert sids("태그", days=3) == ["cl-talked"]
 
 
 def test_render_and_mcp_tool(env):
