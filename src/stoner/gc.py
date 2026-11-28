@@ -52,6 +52,11 @@ _EN = {
     "메모의 일이 끝났는지 확인 → stoner memo --done <ID> 뒤에 정리": "check the memo's work is finished → stoner memo --done <ID>, then clean",
     "메모 {n}개 모두 닫힘 — 끝난 작업일 수 있음 (참고)": "all {n} memos closed — the work may be finished (hint only)",
     "메모": "memo",
+    "[터미널 탭] {n}건 {mode}": "[terminal tabs] {n} {mode}",
+    "→ 닫기 실행": "→ closing",
+    "남김: {msg}": "kept: {msg}",
+    "실패: {msg}": "failed: {msg}",
+    "  결과: 닫음 {done} · 남김 {kept}": "  result: {done} closed · {kept} kept",
     "[만료된 승인 메모] {n}건 → 사용자에게 다시 묻거나 stoner memo --done <ID>":
         "[expired approval memos] {n} → ask the user again or stoner memo --done <ID>",
 }
@@ -198,6 +203,32 @@ def expired_approvals(now: float) -> list[str]:
     return [memo.line(m, now) for m in rows]
 
 
+def close_tabs(paths: list[Path], apply: bool, short) -> None:
+    """지운(dry-run 이면 지울) worktree 에 붙은 herdr pane·cmux surface 를 보여 주고 apply 면 닫음."""
+    from stoner import worktree_tabs as tabs
+    found = tabs.find(paths)
+    if not found:
+        return
+    mode = t("→ 닫기 실행") if apply else t("(dry-run, --apply 로 실행)")
+    print("\n" + t("[터미널 탭] {n}건 {mode}", n=len(found), mode=mode))
+    done = kept = 0
+    for tab in found:
+        line = f"  {tab.kind:<6}{tab.id:<40} {short(tab.worktree):<40} {tab.title}"
+        if tab.skip:
+            kept += 1
+            print(f"{line}\n      → {t('남김: {msg}', msg=tab.skip)}")
+            continue
+        if not apply:
+            print(line)
+            continue
+        ok, msg = tabs.close(tab)
+        done += ok
+        kept += not ok
+        print(f"{line}\n      → {t('완료') if ok else t('실패: {msg}', msg=msg)}")
+    if apply:
+        print(t("  결과: 닫음 {done} · 남김 {kept}", done=done, kept=kept))
+
+
 AI_LABELS = {"delete": "AI: 지워도 됨", "keep": "AI: 남김", "check": "AI: 직접 확인"}
 AI_HINTS = {"delete": "AI 의견. 삭제는 묶음 승인으로", "keep": "이어서 할 작업으로 보임", "check": "근거만으로 판단 어려움"}
 
@@ -223,6 +254,7 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
 
     mode = t("→ 삭제 실행") if apply else t("(dry-run, --apply 로 실행)")
     pruned_repos = set()
+    removed: list[Path] = []
 
     def process(rows: list[Row], title: str, why, summary: str) -> None:
         print(title + " " + t("{n}건 {mode}", n=len(rows), mode=mode))
@@ -240,6 +272,7 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
                     pruned_repos.add(r.wt.common_dir)
             if ok:
                 done += 1
+                removed.append(r.wt.path)
                 _record(r.wt.path, f"{summary} {short(r.wt.path)}", time.time())
             else:
                 failed += 1
@@ -297,8 +330,13 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
             ok, msg = (_git(r.wt.common_dir, *_remove_args(r.wt)) if not r.wt.prunable
                        else _git(r.wt.common_dir, "worktree", "prune"))
             if ok:
+                removed.append(r.wt.path)
                 _record(r.wt.path, f"확인 후 정리 {short(r.wt.path)}", time.time())
             print(f"    {short(r.wt.path)}\n      → {t('완료') if ok else t('실패 (강제 삭제 안 함): {msg}', msg=msg)}")
+
+    # 탭은 --apply 일 때만 닫음 (--interactive 만으로 지운 worktree 의 탭은 보여 주기만)
+    targets = removed + ([] if apply else [r.wt.path for r in auto + picked if r.wt.path not in removed])
+    close_tabs(targets, apply, short)
 
     expired = expired_approvals(snap.now)
     if expired:

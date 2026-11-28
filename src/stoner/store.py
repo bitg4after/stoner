@@ -325,6 +325,11 @@ BEGIN
     SELECT NEW.id, g.peer FROM guard_pending p JOIN session_guard g ON g.session_id = p.session_id
     WHERE p.at >= NEW.created_at - 10;
 END;
+-- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
+CREATE TABLE IF NOT EXISTS typed_prompt (
+    session_id      TEXT PRIMARY KEY,
+    at              REAL NOT NULL
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

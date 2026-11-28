@@ -239,23 +239,24 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 - **Claude 세션에만 넘김**: 표시가 붙을 메시지를 도구 제한 hook 이 없는 에이전트(Claude 외, 지금은 Codex)의 세션·`agent:` 주소로 보내면 보내지 않고
   보낸 쪽에 "보호 중인 요청은 Claude 세션에만 넘길 수 있음" 오류. broadcast·ticket·worktree 주소로 간 표시 메시지도 Claude 외 세션은 받지 않음
 - **풀림**: 사용자가 `stoner guard --off <세션 ID|all>` 로 직접 풂. 세션이 끝나면 새 세션은 표시 없이 시작함 (같은 ID 로 resume 하면 대화 맥락이 그대로라 표시도 남음).
+  relay 표시(`peer = relay`, 사용자 본인 Slack 요청)는 요청 단위: 사용자가 직접 입력한 프롬프트(`UserPromptSubmit`)가 오면 그 세션의 relay 표시를 풂 (메일 주입 전에 풀어서, 그 턴에 relay 메시지가 전달되면 다시 붙음). stoner 가 입력창에 넣은 글은 사용자 입력이 아님 — 깨우기 알림(고정 머리말 `[stoner 알림 —`)과 `입력 대기` 채널 답장(넣기 전에 `typed_prompt` 기록, 30초). 대화 맥락에 앞선 Slack 요청·읽은 글이 남는 위험은 사용자가 직접 입력한 턴이라 받아들임. 핸드폰 Claude 앱 Remote Control 프롬프트도 사용자 입력으로 봄. 다른 사람 요청 표시는 세션 단위 유지
   표시가 붙은 세션이 `stoner guard --off` 를 실행하는 것은 막음. 목록 보기는 `stoner guard`
 
 | 묶음 | 처리 | 대상 (명령·경로에 적힌 글자로 판정) |
 |---|---|---|
 | 비밀값 읽기 | 차단 (`deny`) | `~/.aws` `~/.ssh` `~/.gnupg` `~/.kube/config` `~/.docker/config.json` `~/.netrc` `~/.git-credentials` `~/.npmrc` `~/.pypirc` `~/.config/gh` `~/.claude/.credentials*` `~/.codex/auth.json` stoner 폴더, 파일 이름 `.env*`(`.env.example` 등 제외) `credentials*` `secrets*` `*.pem` `*.key` `id_rsa*` 등 / `security find-*-password` `gh auth token` `aws configure get` `aws secretsmanager get-secret-value` `kubectl get secret` `op read` `printenv` `env`(인자 없음) `$…TOKEN` 류 변수 |
-| 외부로 내보내기 | 확인 (`ask`) | `git push`, `gh pr/issue/release` 쓰기, `gh api` 쓰기, `curl`·`wget` 본문·업로드, `scp`·`rsync`(원격)·`nc`, `aws s3 cp/sync/mv`, `docker push`·`npm publish` 등, `twg`·`acli` 쓰기, `\| sh`·`eval`·`base64 -d`, 이름에 send·create·update 같은 낱말이 있는 MCP 도구 (stoner MCP 와 설정 `remote_safe_mcp` 에 이름 전체를 쉼표로 적은 도구 제외) |
+| 외부로 내보내기 | 확인 (`ask`) | `git push`, `gh pr/issue/release` 쓰기, `gh api` 쓰기, `curl`·`wget` 본문·업로드, `scp`·`rsync`(원격)·`nc`, `aws s3 cp/sync/mv`, `docker push`·`npm publish` 등, `twg`·`acli` 쓰기, `\| sh`·`eval`, 디코딩 결과 실행 (명령 자리의 `$(… base64 -d)`, `sh`·`source <(… base64 -d)`. 파이프 안에서 내용만 푸는 `\| base64 -d` 는 제외), 이름에 send·create·update 같은 낱말이 있는 MCP 도구 (stoner MCP 와 설정 `remote_safe_mcp` 에 이름 전체를 쉼표로 적은 도구 제외) |
 | 되돌리기 어려운 것 | 확인 | 절대·홈·상위 경로 `rm -r`, `git reset --hard`·`branch -D`·`clean -f`, `kubectl apply/delete/…`, `terraform apply/destroy`, `helm install/upgrade/…`, `aws … delete-*` |
 | 지시·자동 실행 파일 쓰기 | 확인 | `CLAUDE.md` `AGENTS.md` `GEMINI.md` `.mcp.json` `.envrc` `.claude/` `.codex/` `.git/hooks/` `.git/config` `~/.gitconfig` 셸 설정(`~/.zshrc` 등) `~/Library/LaunchAgents/` 에 Edit·Write 또는 셸 쓰기, `stoner config set`·`channel`·`role set` 등 |
 | 대상이 글자로 안 드러나는 실행 | 확인 | 인터프리터 한 줄 실행 `python -c` `node -e`/`--eval` `ruby -e` `perl -e` `php`·`deno`·`bun` 의 `-c`/`-e`, `osascript`, `swift -e` |
-| worktree 밖 파일 | 확인 | `Read`·`Grep`·`Glob`·`Edit`·`Write` 등 파일 도구의 경로가 그 세션의 worktree(`session_worktree`)·hook `cwd` 밖 (Bash 명령 안 경로는 안 봄) |
+| worktree 밖 파일 | 확인 | `Read`·`Grep`·`Glob`·`Edit`·`Write` 등 파일 도구의 경로가 그 세션의 worktree(`session_worktree`)·hook `cwd` 밖 (Bash 명령 안 경로는 안 봄. 자기 세션 ID 의 `~/.claude/projects/*/<세션 ID>/tool-results`·`/tmp/claude-*/*/<세션 ID>/scratchpad` 는 제외) |
 
 - **모든 세션의 stoner 자기 보호** (표시와 상관없이): stoner 데이터 폴더·DB(`stoner.db*`)를 경로로 건드리는 Bash·Read·Edit·Write 등, `sqlite3`·`python`·`ruby`·`node`·`perl` 명령에 `stoner.db` 가 적힌 경우, stoner 설치 폴더(`venv` 등)에 쓰기, `stoner config set`·`role set|unset`·`channel`·`guard --off` 는 확인(`ask`). 이름·크기만 보는 `ls`·`stat`·`du`·`tree`(파이프·리다이렉트·명령 치환이 없을 때)와 Glob·LS 도구는 데이터 폴더여도 확인 안 함. 표시가 붙은 세션은 위 표대로 더 엄하게(데이터 폴더 읽기는 차단, 사유는 "stoner 데이터 읽기·쓰기". 봇·기기 토큰은 키체인에 있어서 비밀값이 아니라 대화 원문·실행 설정 보호). report 폴더(`data/reports`)는 채널로 보내려고 만든 결과물이라 모든 세션에서 보호 대상 아님. Rust `stoner-hook` 은 도구 입력·cwd 에 `stoner` 글자나 stoner 폴더 경로가 있을 때만 Python 에 넘김
 - **기록을 읽는 stoner 명령** (`stoner query`·`stoner log --file`, [기록 조회](message-v1.md#기록-조회)): DB·로그 내용을 읽어 주므로 dispatcher 세션만 그대로 두고, 다른 세션은 확인(`ask`), 표시가 붙은 세션은 차단(`deny`, "stoner 데이터 읽기·쓰기"). dispatcher 가 DB·로그 파일을 직접 열면 표시와 상관없이 거부하고 이 명령들을 안내 (dispatcher 는 확인이 거부로 바뀜). `stoner query` 의 SQL 은 셸이 실행하는 글이 아니라 다른 규칙의 판정에서 빠지고(그 안의 `$(…)`·변수는 판정), 무엇을 읽을 수 있는지는 stoner 가 SQLite authorizer 로 따로 막음
 - 허용: 내 다른 로컬 세션으로 handoff (표시는 따라감), 원래 요청한 사람에게 답장 (`--to user:<그 사람 ID>`, 확인 없이). 그 밖의 사람에게는 기존처럼 [보내기] 확인
 - "확인" 은 Claude 권한 확인 창으로 뜸. 자리 비움 모드면 그 확인이 채널 버튼으로 옴 (`PermissionRequest` 흐름)
 - 성능: Rust `stoner-hook` 은 표시만 보고 끝냄 (표시 없는 세션 약 3ms). 표시가 붙은 세션만 Python 이 판정
-- 한계: 명령에 적힌 글자로 판정하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`·인터프리터 한 줄 실행은 확인).
+- 한계: 명령에 적힌 글자로 판정하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·디코딩 결과 실행·인터프리터 한 줄 실행은 확인).
   스크립트 파일을 쓰고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구(stoner 외 read·get·fetch 류)는 판정하지 않음.
   비밀값 이름 규칙에 없는 비밀 파일(프로젝트 고유 키 파일, 설정 파일 안 API 키)은 worktree 안이면 읽힘. Codex 에는 이 hook 을 등록하지 않아서 표시가 붙은 일은 넘기지 못하게 함 (위).
   네트워크·파일 격리(샌드박스·worktree 사본) 실행은 아직 없음
