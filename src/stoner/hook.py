@@ -221,6 +221,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         if event in ("UserPromptSubmit", "SessionEnd"):
             from stoner import adapters
             adapters.stop_waiter(conn, session_id)
+        if event == "UserPromptSubmit":
+            from stoner import guard
+            guard.on_prompt(conn, session_id, payload.get("prompt"), now)
         context = []
         # Codex 는 MCP 서버·셸에 자기 세션 ID 를 알려 주지 않아서, 메시지 도구에 넘길 값을 대화에 직접 알려 줌
         if agent == "codex" and event == "SessionStart":
@@ -247,14 +250,20 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
 def main(agent: str) -> None:
     if os.environ.get("STONER_NO_RECORD"):  # stoner 가 직접 띄운 에이전트(report 요약 등)는 기록하지 않음
         sys.exit(0)
+    started = time.monotonic()
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         output = handle(agent, payload, time.time())
         if output:
             print(output)
+        if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
+            from stoner import incident
+            incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms})
     except Exception:
         import traceback
+        from stoner import incident
         from stoner.channels import redact
+        incident.record_exc("hook")
         log = store.db_path().parent / "hook-errors.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a") as f:

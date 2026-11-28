@@ -10,7 +10,7 @@ Claude ──PermissionRequest hook──▶ remote_ask (recorded: 무슨 도구
        ──Notification hook───────▶ queued   (확인 창이 6초 넘게 그대로 / 입력 대기)
 stoner listen ──flush──▶ (dispatcher 가 살아 있으면) dispatcher 에 넘김     (forwarded, 아래 "dispatcher 중계")
 stoner listen ──flush──▶ Telegram 메시지 + [허용][거부] 또는 보기 버튼        (sent)
-Telegram 버튼 ──▶ listen 확인 ──▶ 세션 터미널(cmux 탭·herdr pane)에 키 입력 ──▶ 메시지를 결과로 바꾸고 버튼 내림 (done)
+Telegram 버튼 ──▶ listen 확인 ──▶ 세션 터미널(cmux 탭·herdr pane·Orca 터미널)에 키 입력 ──▶ 메시지를 결과로 바꾸고 버튼 내림 (done)
 Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·전송 (사용자 말 그대로)              (done)
 ```
 
@@ -32,17 +32,17 @@ Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·�
 
 ## 키 입력
 
-| 답 | cmux | herdr |
-|---|---|---|
-| 화면 읽기 | `cmux read-screen --surface <id> --lines 40` | `herdr pane read <pane> --source visible --lines 40` |
-| 허용 | `cmux send --force --surface <id> 1` | `herdr pane send-text <pane> 1` |
-| 거부 | `cmux send-key --force --surface <id> escape` | `herdr pane send-keys <pane> esc` |
-| 보기 n | `cmux send --force --surface <id> n` | `herdr pane send-text <pane> n` |
-| 답장 | `cmux paste --surface <id> --submit -- <글>` (`--force` 없음: 쓰던 글·확인 창이 있으면 cmux 가 거절) | `herdr agent prompt <pane> <글>` (확인 창(blocked)이면 herdr 가 거절. 쓰던 글은 못 가림) |
+| 답 | cmux | herdr | Orca |
+|---|---|---|---|
+| 화면 읽기 | `cmux read-screen --surface <id> --lines 40` | `herdr pane read <pane> --source visible --lines 40` | `orca terminal read --terminal <handle> --screen --limit 40 --json` |
+| 허용 | `cmux send --force --surface <id> 1` | `herdr pane send-text <pane> 1` | `orca terminal send --terminal <handle> --text 1` |
+| 거부 | `cmux send-key --force --surface <id> escape` | `herdr pane send-keys <pane> esc` | `orca terminal send --terminal <handle> --text $'\x1b'` (`--enter` 없으면 제어 바이트가 그대로 감) |
+| 보기 n | `cmux send --force --surface <id> n` | `herdr pane send-text <pane> n` | `orca terminal send --terminal <handle> --text n` |
+| 답장 | `cmux paste --surface <id> --submit -- <글>` (`--force` 없음: 쓰던 글·확인 창이 있으면 cmux 가 거절) | `herdr agent prompt <pane> <글>` (확인 창(blocked)이면 herdr 가 거절. 쓰던 글은 못 가림) | `orca terminal send --terminal <handle> --text <글> --enter` (Orca 가 확인 창에서 거절하는지 확인 못 해서, 화면에 확인 창이 보이면 stoner 가 안 보냄. handle 은 자식 프로세스에 물려지므로 그 입력 대기 글이 화면에 보일 때만 보냄. 쓰던 글은 못 가림) |
 
 cmux 는 확인 창 안에 넣는 키라 `--force` 가 필요하다 (창이 열려 있으면 기본으로 거절).
 
-터미널 찾기 (`adapters.terminal_of`): 프로세스 tty 와 같은 cmux 탭(`adapters.cmux_surface_of`. `cmux new-workspace --command` 로 띄운 탭은 cmux tree 에 tty 가 없어서, 그 탭에 tty 가 없을 때만 프로세스 환경(`ps eww`)의 `CMUX_SURFACE_ID`. herdr pane 안(`HERDR_ENV=1`)이면 안 씀) → 없으면 `herdr agent list` 에서 세션 ID 로 찾은 pane. herdr 안 세션은 tty 가 herdr pane 것이라 cmux 탭과 맞지 않는다.
+터미널 찾기 (`adapters.terminal_of`): 프로세스 tty 와 같은 cmux 탭(`adapters.cmux_surface_of`. `cmux new-workspace --command` 로 띄운 탭은 cmux tree 에 tty 가 없어서, 그 탭에 tty 가 없을 때만 프로세스 환경(`ps eww`)의 `CMUX_SURFACE_ID`. herdr pane 안(`HERDR_ENV=1`)이면 안 씀) → 없으면 `herdr agent list` 에서 세션 ID 로 찾은 pane, 이어지기 전 옛 세션 ID(`continued_in`)의 pane 도 후보 (`adapters.herdr_panes`). herdr 안 세션은 tty 가 herdr pane 것이라 cmux 탭과 맞지 않는다. 둘 다 없으면 프로세스 환경의 `ORCA_TERMINAL_HANDLE` (`adapters.orca_terminal_of`, `ps eww`). Orca 안에서 띄운 herdr 의 세션은 Orca handle 을 물려받으므로 herdr 를 먼저 본다. 백그라운드로 옮긴 세션(`--fork-session`)은 herdr 가 실제 pane 을 옛 ID 로, 새 ID 를 다른 대화 pane 으로 알 수 있어서, 후보가 여럿이면 답할 때 그 확인 창·보기·입력 대기 글이 화면에 보이는 pane 하나만 고름. 못 고르면 입력 대기 답은 넣지 않음.
 
 cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령은 CLI 가 찾은 비밀번호(`CMUX_SOCKET_PASSWORD` → cmux 설정에 저장한 값)로 붙음. stoner 쪽 설정은 없음. 키체인 저장·확인 절차는 [README](../../README.md#cmux-socket-password-keychain) 참고
 
@@ -55,7 +55,7 @@ cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령�
 - 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간
 - 기록 뒤 그 세션에 hook 활동이 없음 → 있으면 컴퓨터에서 이미 답한 것(`stale`). 답장은 다음 프롬프트가 없었는지로 판정
 - 화면에 확인 창이 보임 (`Do you want`·`Would you like`·`proceed?`, 보기는 보기 글자)
-- 세션 터미널(cmux 탭·herdr pane)을 알아야 함 (모르면 처음부터 버튼 없이 "컴퓨터에서"). hook 이 기록한 `cmux_surface` 는 쓰지 않음 — herdr 안 세션 등에서 바깥 탭 값을 물려받을 수 있음
+- 세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 알아야 함 (모르면 채널로 알리지 않음. 자리 비움(hook 이 답함)·위험 작업 경고는 예외). hook 이 기록한 `cmux_surface` 는 쓰지 않음 — herdr 안 세션 등에서 바깥 탭 값을 물려받을 수 있음
 - 다른 사람이 보낸 말(`peer`, Slack relay 사람 간 메시지)은 답장으로 입력하지 않음
 - 그 확인 창이 기록한 것과 같음: Bash 는 명령 첫 줄 앞 60자가 화면에 있어야 함 (공백·줄바꿈·테두리 `│` 등은 무시하고 비교), 파일 도구는 파일 이름.
   아니면 키를 넣지 않고 `stale` ("화면의 확인 창이 기록한 명령과 다름"). 자리 비움 중 거부(Esc)도 같은 확인을 거침. 그 밖의 도구(MCP·WebFetch·계획 승인)는 확인 창 문구만 봄
@@ -130,7 +130,8 @@ listen 이 3초마다 확인해서 만료되거나(⌛ 만료) 컴퓨터에서 �
 
 ```
 queued ──flush──▶ dispatcher 에 stoner 메시지 (event·wake, "[원격 질문 · 종류] 세션 · token <token>")   (forwarded)
-dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ──▶ 요약 글 + 그 아래 stoner 가 만든 실제 내용·버튼 글 (sent)
+dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ──▶ 요약 글 + 그 아래 stoner 가 만든 실제 내용·버튼 글 (sent)   (권한 확인·질문)
+dispatcher ── stoner send --to channel:<채널> "요약" ──▶ 요약 글만 (forwarded 유지)   (입력 대기)
 사용자 버튼 ──▶ 위 "흐름" 과 같은 확인 (같은 대화·같은 글·1회용·만료·허용 사용자·화면 확인)
 사용자 글 답 ──▶ dispatcher ── stoner remote answer <token> <답> --ref <답 메시지 id> ──▶ 질문·입력 대기에만 입력
 ```
@@ -138,7 +139,7 @@ dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ─�
 - 넘기는 조건: 설정 `remote_via_dispatcher` on(기본) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
 - 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 위험 작업은 채널 글과 같이 내용을 가리고 위험 이름만, 잘린 명령은 "버튼 없음" 표시
 - 되돌림: dispatcher 가 `FORWARD_WAIT`(120초) 안에 안 가져가거나(전달 기록 없음) 넘긴 뒤 dispatcher 가 사라지면 채널로 바로 보냄 (붙이기 전만). 넘긴 메시지는 만료시켜서 늦게 전달되지 않게 함
-- `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 감
+- `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 가지만, 버튼이 없어 dispatcher 요약과 같은 내용이 두 번 보이므로 dispatcher 안내(프롬프트·넘김 메시지)는 입력 대기에 붙이지 말라고 함 → 요약 글만 보내고 사용자 글 답은 `stoner remote answer` 로 넘김
 - `stoner remote answer`: choice·question 만 (권한 확인은 거절). `--ref` 는 질문을 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지여야 함 (전달된 글·다른 사람 말·세션 메시지 안 됨). 입력 대기 답은 그 메시지 안에 있는 말 그대로만 (dispatcher 가 지어낸 말을 세션에 넣지 못하게). 보기는 번호나 이름이고, 그 번호나 이름도 그 메시지 안에 있어야 함. 그 뒤 확인(만료·다음으로 넘어감·화면)·키 입력은 버튼·답장과 같은 함수
 - 붙이지도 답하지도 않으면 버튼과 같은 시간이 지나 만료. 자리 비움 키 입력(away-key)은 넘긴 채로도 위험·잘린 작업은 바로, 답이 없으면 만료 때 Esc(거부)
 - Rust `stoner-mcp` 는 `asks` 가 있으면 Python 으로 넘김
@@ -162,7 +163,7 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 
 | 에이전트 | PermissionRequest hook 결정 | 자리 비움에서 답하는 길 |
 |---|---|---|
-| Claude Code 2.1.319 (대화형) | 읽기는 하지만 **따르지 않음** (allow·deny 모두 확인 창이 그대로) | 바로 보내고 버튼 → 터미널 키 입력. 만료·위험 작업은 listen 이 Esc. cmux 탭 또는 herdr pane 필요 |
+| Claude Code 2.1.319 (대화형) | 읽기는 하지만 **따르지 않음** (allow·deny 모두 확인 창이 그대로) | 바로 보내고 버튼 → 터미널 키 입력. 만료·위험 작업은 listen 이 Esc. cmux 탭·herdr pane·Orca 터미널 중 하나 필요 |
 | Codex 0.166 (TUI) | **따름** (allow → 바로 실행, deny → "Blocked by hook" + 사유) | hook 이 Telegram 답을 기다렸다가 allow/deny 를 돌려줌. 탭 불필요 |
 | Codex (ChatGPT 앱 안) | 같은 바이너리·같은 hooks.json 이라 따를 것으로 봄 (앱 화면은 직접 확인 못 함) | 위와 같음 |
 
@@ -189,7 +190,6 @@ dispatcher 중계: `forwarded_at`·`forward_msg`(dispatcher 에 넘긴 메시지
 
 ## 범위 밖 (v1)
 
-- orca 터미널 (세션과 터미널을 잇는 방법 미확인)
 - 버튼(`send_buttons`)이 없는 채널에는 보내지 않음 (`ingress.remote_flush`)
 - Slack 에서 `/away on|off`: Slack 은 `/` 로 시작하는 글을 slash command 로 보고 막음. 지금은 `stoner config set remote_away on|off`
 - 여러 질문·여러 개 고르기 질문의 버튼

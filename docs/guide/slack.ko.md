@@ -1,0 +1,109 @@
+# Slack 으로 에이전트에게 일 맡기기
+
+[English](slack.md) · **한국어**
+
+자리를 비워도 Slack 에서 봇에게 말하면 내 PC 의 stoner 가 받아서 알맞은 에이전트 세션에 넘기고, 결과를 같은 Slack 스레드로 돌려줌. 규격: [ingress v1](../spec/ingress-v1.md#slack)
+
+## 시작하기 (3단계)
+
+팀에 공유 Slack 앱과 relay 서버가 이미 있다는 전제 (기본 relay 모드). 없으면 [관리자용](#관리자용) 참고.
+
+1. **stoner 설치** — 이미 설치했으면 건너뜀
+
+   ```bash
+   tools/stoner/install.sh
+   ```
+
+2. **Slack 에서 `/stoner-link`** — 아무 대화창에서나 입력. 나에게만 보이는 답장이 옴
+
+   ````text
+   stoner 연결 코드 (10분 안에 한 번만). 이 PC 터미널에서 아래 명령을 그대로 실행:
+   ```
+   stoner channel link slack ABCD-EFGH --server https://<relay 주소>
+   ```
+   ````
+
+   relay 주소는 이 답장에 들어 있어서 따로 알 필요 없음. 코드는 10분 동안 한 번만 쓸 수 있고, 다시 `/stoner-link` 하면 새 코드가 나오고 옛 코드는 무효가 됨
+
+3. **답장의 명령을 터미널에서 그대로 실행** — 이것으로 끝
+
+   ```text
+   $ stoner channel link slack ABCD-EFGH --server https://<relay 주소>
+   연결됨: 홍길동 (U0123456) → 허용 사용자로 등록, 기기 토큰은 키체인 stoner.slack.relay
+   dispatcher_command 자동 저장 (감지: cmux)
+   Slack 메시지 받기 상시 실행 (끄기: stoner install-listen --uninstall)
+   ```
+
+   이 명령 하나가 하는 일:
+   - relay 주소·기기 토큰 저장 (기기 토큰은 macOS 키체인, 화면에 안 나옴)
+   - 연결한 본인을 허용 사용자로 등록
+   - 받은 일을 나눠 줄 dispatcher 세션을 띄우는 명령(`dispatcher_command`)이 비어 있으면, 지금 쓰는 터미널 도구(cmux·herdr·tmux·Ghostty·Terminal.app)를 감지해 저장
+   - macOS 면 `stoner listen --channel slack` 을 launchd 로 상시 실행 (이미 등록돼 있으면 건너뜀)
+
+확인: `stoner doctor` 의 `Slack 채널`·`dispatcher 자동 기동`·`listen 상시 실행` 줄이 모두 ✓
+
+연결 코드와 기기 토큰은 에이전트 채팅에 붙여 넣지 말 것. 명령은 직접 터미널에서 실행 (Claude Code 면 `! stoner channel link slack …`)
+
+## 쓰는 법
+
+- **봇에게 DM** 하거나 **채널에서 봇을 @멘션** 하면 요청으로 받음
+- **요청 하나 = Slack 스레드 하나.** 진행 상황·결과·질문은 그 스레드로 옴
+- **처리 상태는 원 메시지의 반응으로 보임**
+
+  | 반응 | 뜻 |
+  |---|---|
+  | 👀 | stoner 가 받음 |
+  | ✍ | 작업 세션이 맡아서 하는 중 |
+  | 👍 | 끝남 |
+  | 👎 | 실패 또는 거절 |
+
+- **흐름:** Slack → 내 PC 의 `stoner listen` → dispatcher 세션이 알맞은 작업 세션을 골라 넘김 → 작업 세션이 결과를 회신 → dispatcher 가 요약해서 같은 스레드로 답장. 맞는 세션이 없거나 여럿이면 스레드로 되물음
+- **위험한 일은 먼저 확인받음.** 삭제·push·merge·Jira 변경·비용이 드는 일·외부 발행은 실행 전에 스레드로 묻고, 답장으로 승인해야 진행함
+- 휴대폰에서 읽기 좋게 짧게 답함. report 같은 파일은 같은 스레드에 첨부로 옴
+
+## 사람 간 메시지
+
+relay 모드에서 다른 사람의 stoner 로 메시지를 보낼 수 있음.
+
+```bash
+stoner channel allow slack <이름|Slack ID>      # 나에게 보내도 되는 사람 허용 (기본은 모두 거부)
+stoner channel allow slack                      # 허용 목록 보기
+stoner channel allow slack <이름> --remove      # 허용 취소
+stoner send "리뷰 부탁" --to user:<이름|Slack ID>  # 보내기 (받는 사람이 나를 허용해야 함)
+```
+
+받는 쪽에서는 Slack DM 알림으로 오고, dispatcher 에는 "전달된 참고 정보" 로 들어감 (받는 사람의 지시로 취급하지 않음)
+
+## 끄기 · 연결 정리 · 다른 PC
+
+- **받기 끄기:** `stoner install-listen --uninstall` (다시 켜기: `stoner install-listen --channel slack`)
+- **이 PC 의 연결 정보 지우기:** `stoner uninstall` 이 Slack 키체인 항목을 지울지 물어보고, 지우면 Slack 설정도 같이 정리함. relay 서버 쪽 기기 기록은 남음 (relay v1 에 해제 API 없음)
+- **다른 PC 연결:** 그 PC 에서 시작하기 2·3단계를 다시 함 (기기마다 토큰이 따로 나옴). 같은 사람의 요청은 연결된 PC 모두가 받으므로, `stoner listen` 은 한 PC 에서만 켜 둘 것
+
+## 자주 겪는 문제
+
+먼저 `stoner doctor` 로 어디까지 됐는지 확인. 로그는 `~/.stoner/data/listen.log`(받기)·`~/.stoner/data/dispatcher.log`(dispatcher 기동)
+
+| 증상 | 확인할 것 |
+|---|---|
+| 봇이 "이 relay 에 연결된 stoner 가 없음" 이라고 답함 | 아직 연결 안 됨 → 시작하기 2·3단계 |
+| 반응·답장이 전혀 없음 | `listen 상시 실행` 줄이 ✗ 면 `stoner install-listen --channel slack`. ✓ 인데도 없으면 `listen.log` 확인 (PC 가 잠자기·오프라인이었으면 깨어난 뒤 받음. relay 는 하루 동안 보관) |
+| `link` 가 `연결 실패: … code_used` · `code_unknown` · 만료 | 코드는 10분 동안 한 번만 → `/stoner-link` 로 새 코드 |
+| `link` 가 `relay 주소 없음` | 답장의 명령을 `--server` 까지 통째로 복사했는지 확인 |
+| `listen.log` 에 `HTTP 401` | 기기 토큰이 거부됨 → `/stoner-link` 로 다시 연결 |
+| 👀 만 달리고 진행이 없음 | dispatcher 세션이 안 뜬 것. `dispatcher 자동 기동` 줄과 `dispatcher.log` 확인. 비어 있으면 `stoner setup` 을 다시 실행하면 감지한 도구의 명령을 제안함 |
+| cmux 를 다시 켠 뒤 dispatcher 가 안 뜸 | stoner 는 cmux 가 남긴 새 소켓 경로를 찾아 쓰지만, 못 찾으면 `dispatcher.log` 에 `Socket not found` 가 남음 → `stoner install-listen --uninstall` 후 `stoner install-listen --channel slack` 으로 listen 을 새 환경에서 다시 띄움 |
+| `/stoner-link` 가 없는 명령이라고 나옴 | Slack 앱에 slash command 가 아직 없음 → 관리자에게 알리고, 그동안은 봇에게 DM 으로 `link` 를 보내면 같은 답장이 옴 |
+
+## 관리자용
+
+- **relay 서버 운영:** [src/stoner/relay/README.md](../../src/stoner/relay/README.md) (Slack 앱 만들기·실행·환경변수) · 규격 [relay v1](../spec/relay-v1.md). `STONER_RELAY_PUBLIC_URL` 을 주면 `/stoner-link` 답장 명령에 `--server <주소>` 가 실려 사용자가 주소를 입력하지 않음
+- **개인 앱 모드 (`app`, 고급):** relay 없이 각자 Slack 앱을 만들어 이 PC 가 Slack 에 직접 연결
+
+  | | `relay` (기본) | `app` (고급) |
+  |---|---|---|
+  | Slack 앱 | 관리자 한 명이 공유 앱 ([manifest](../../src/stoner/channels/slack/manifest.json)) | 사람마다 자기 앱 (같은 manifest) |
+  | 받는 방식 | relay 가 받고, 이 PC 는 자기 대기열만 롱폴링 | 이 PC 가 Slack 에 직접 연결 (Socket Mode) |
+  | 이 PC 의 비밀값 | 기기 토큰 하나 (키체인, Slack 토큰 없음) | 봇·앱 토큰 (키체인) |
+  | 설정 | `/stoner-link` → 답장 명령 실행 | `stoner channel setup slack --mode app` (토큰은 화면에 안 보이게 입력) → `/stoner-link` 답장의 user_id 로 `stoner config set slack_allowed_users <user_id>` → `stoner install-listen --channel slack` |
+  | 사람 간 메시지 | 됨 | 안 됨 |

@@ -62,6 +62,23 @@ setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 �
 - 예전 uv tool 설치를 지우고 `~/.local/bin/stoner` 링크를 새 설치로 바꿈
 - 작업 폴더·운영 브랜치 등 설정은 DB 에 있어서 그대로 이어짐
 
+## 다른 레포 안 사본(vendored copy)에서 옮기기
+
+다른 레포 안에 복사해 둔 stoner (예: 모노레포의 `tools/stoner` 폴더)로 설치했다면 `stoner update` 만으로는 이 레포로 넘어오지 못함: update 는 그 checkout 이 따라가는 브랜치를 fast-forward 할 뿐이고, 두 이력은 서로 이어지지 않음. 이 경우 `stoner update` 가 안내를 보여 줌. 한 번만 이렇게 옮기면 됨:
+
+```bash
+stoner update --source https://github.com/bitg4after/stoner.git   # ~/stoner 에 clone (다른 곳은 --dir <폴더>)
+stoner update --source ~/stoner                                   # 이미 받아 둔 checkout 을 써도 됨
+```
+
+- 터미널에서만 진행 (다른 소스의 `install.sh` 를 실행하므로 에이전트가 대신 실행할 수 없고, guard 도 확인함). 옛·새 소스를 보여 주고 받기 전에 물은 뒤 clone (이미 있는 폴더는 같은 URL 의 깨끗한 clone 일 때만, 먼저 최신으로 받음), 설치할 커밋을 보여 주고 새 소스의 `install.sh` 실행
+- 이 명령이 생기기 전 사본에는 `--source` 가 없음: `git clone https://github.com/bitg4after/stoner.git ~/stoner && sh ~/stoner/install.sh` 로 같은 일을 함
+- `~/.stoner/venv` 를 새 소스로 다시 설치하고 `~/.stoner/src` 와 스킬 링크(`~/.claude/skills/stoner`·`~/.codex/skills/stoner`)를 새 소스로 바꿈 — 옛 사본을 가리키는 스킬 링크는 깨진 것이어도 바꿈
+- 데이터(`~/.stoner/data`)·설정·hook·MCP·launchd·키체인 항목은 그대로. DB 스키마는 표·열을 더하기만 해서 두 버전 모두 읽을 수 있음
+- 옮긴 뒤 `stoner update` 는 새 checkout 의 `origin/main` 을 따라감. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜
+- 되돌리기: `sh <옛 소스>/install.sh` (옛 경로는 화면에 나오고 설정 `previous_source` 에도 남음)
+- `dispatcher_command` 를 직접 지정해 썼다면 preset 으로 바꿀 것 (`stoner config set dispatcher_command preset:<도구>`). 관리 세션은 기본 실행 틀이 필요함
+
 ## 설치 뒤 바꾸기
 
 - 작업 폴더: `stoner setup --root <폴더>`
@@ -179,7 +196,7 @@ stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--pa
 |---|---|---|---|
 | `stoner-hook` | `stoner hook <agent>` (도구 호출마다) | 이미 기록된 세션의 기록·PR 기록·대기자 내림·대기 메시지 주입 | 첫 기록(ps 로 에이전트 pid·버전 찾음)·끝난 세션 되살림·예상 밖 입력 |
 | `stoner-wait` | `stoner hook-wait claude` (Claude Stop 때 떠서 최대 7일 대기) | 대기·깨우기 전체 | 인자·환경변수가 예상과 다를 때 |
-| `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함), Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
+| `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함)·`bug_draft`, Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
 
 - 세 바이너리 모두 DB 가 없거나 DB 스키마 버전이 빌드할 때와 다르면 Python 에 넘김 → Python 이 DB 를 만들거나 마이그레이션한 뒤부터 Rust 가 처리
 - 문구·MCP 도구 정의의 정본은 `src/stoner/shared/*.json` 하나. Python 은 읽고 Rust 는 빌드할 때 넣음
@@ -201,6 +218,16 @@ stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--pa
 | hook-wait CPU (10초 대기) | 40~50ms | 10ms |
 
 Python 에 넘기는 경로(hook 첫 기록·되살림, MCP `who`·`status`)는 Rust 시작 비용만큼 5~40ms 더 걸림.
+
+## 문제 제보
+
+stoner 는 오류와 느린 처리를 데이터 폴더의 `incidents.jsonl` 에 *사건* 으로 남김 (hook·MCP 도구·listen·처리 못 한 CLI 오류, 느림 = hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상 — `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` 로 조정, 0 이면 끔). `stoner doctor` 에 최근 사건이 보임.
+
+- `stoner bug "무슨 일이 있었나"` — 버전·커밋·설치 방식·OS·Python·Rust native·에이전트·설정 **키 이름**·최근 사건·로그의 오류 줄로 이슈 초안을 만들고, 토큰·설정값·stoner 밖 경로·사용자/호스트 이름·이메일·대화 ID·지갑·티켓 키를 가려 내 레포·폴더·회사 이름(worktree 폴더, `prod_guess` 레포, git 이메일 도메인, `bug_mask_words`)도 가려 `bug-drafts/` 에 저장(최근 30개만)하고 올릴 레포와 본문 전체를 보여 줌. `y` 면 `gh` 로 등록, `e` 면 초안을 먼저 고침. 설정 키는 알려진 키만 이름으로, 동적 키는 개수로(`prod_guess.* (16)`). 에이전트가 `stoner bug` 를 실행하면(`--dry-run`·`--list`·`--clear` 제외) 늘 권한 확인을 받음. 같은 사건의 이슈가 있으면 새로 만들지 않고 댓글을 제안. `gh` 가 없거나 로그인 안 됐으면 칸을 미리 채운 이슈 양식을 브라우저로 엶.
+- `stoner bug --incident <지문>` — `doctor` 에 보이는 사건 하나를 제보. `--dry-run` 은 초안만. 터미널이 아니면(에이전트·스크립트) 초안만 만들고, 등록은 늘 사람이 함.
+- `stoner bug --list [-v]` — 지문별로 묶은 사건, `stoner bug --clear <지문>` — 해결 표시.
+- 텔레그램: `/bug <설명>` 이 올릴 레포와 가린 본문(2,500자까지, 나머지는 `[본문 보기]`, 에이전트 초안은 에이전트가 쓴 설명을 따로 보여 줌)을 `[이슈 올리기] [본문 보기] [취소]` 와 함께 보냄 (등록은 버튼으로만, 같은 사건 이슈가 있으면 `[그 이슈에 댓글]` 로 물음). 초안·gh 는 listen 의 작업 스레드에서, `/bug` 만 보내면 최근 사건 고르기. 에이전트는 MCP `bug_draft` 로 요청하고 올리기는 사용자가 함. `stoner config set incident_notify new` 면 새 사건마다 한 번 `[제보]` 버튼과 함께 알림.
+- 보안 문제로 보이는 설명은 등록하지 않음 — [SECURITY.md](../SECURITY.md) 를 따를 것. `bug_repo` 로 올릴 레포를 바꿈 (기본 `bitg4after/stoner`).
 
 ## 운영체제
 

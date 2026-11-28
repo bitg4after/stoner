@@ -2,7 +2,7 @@
 
 - 봇 회신에 [직접 대화] 버튼 → 그 대화(Slack 스레드, Telegram 1:1 대화 전체)를 세션과 연결
 - 연결된 대화의 말은 dispatcher 대신 그 세션 우편함으로 (from external:<채널> 이라 받는 세션이 사용자 말로 다룸)
-- [중단] 은 그 세션 터미널(cmux 탭·herdr pane)에 Esc. 우편함 전달로는 진행 중인 턴을 끊지 못해서 키 입력을 씀
+- [중단] 은 그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)에 Esc. 우편함 전달로는 진행 중인 턴을 끊지 못해서 키 입력을 씀
 버튼 누른 사람의 허용 여부는 ingress.route 가 먼저 판정함."""
 import json
 

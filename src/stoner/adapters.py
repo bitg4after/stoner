@@ -6,6 +6,7 @@
 """
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -194,20 +195,53 @@ def _process_env(pid: int) -> dict[str, str]:
     return {} if env.get("HERDR_ENV") == "1" else env
 
 
+def orca_terminal_of(pid: int | None) -> str | None:
+    """에이전트 프로세스 환경의 ORCA_TERMINAL_HANDLE (Orca 가 터미널마다 넣어 줌). 없으면 None."""
+    if not pid:
+        return None
+    m = re.search(r"\bORCA_TERMINAL_HANDLE=(term_[\w-]+)", run(["ps", "eww", "-o", "command=", "-p", str(pid)], timeout=5) or "")
+    return m.group(1) if m else None
+
+
 class Term(NamedTuple):
-    """키를 넣을 터미널. kind: 'cmux'(id = surface) | 'herdr'(id = pane)."""
+    """키를 넣을 터미널. kind: 'cmux'(id = surface) | 'herdr'(id = pane) | 'orca'(id = terminal handle)."""
     kind: str
     id: str
 
 
-def terminal_of(pid: int | None, session_id: str) -> Term | None:
-    """세션이 도는 터미널. 프로세스 tty 로 cmux 탭을 먼저 찾고, 없으면 herdr pane (herdr 안 세션은 tty 가
-    herdr pane 것이라 cmux 탭과 안 맞음). 둘 다 못 찾으면 None."""
+def herdr_panes(session_id: str) -> list[str]:
+    """그 세션일 수 있는 herdr pane (세션 ID 자체 → 이어지기 전 옛 ID 순).
+    백그라운드로 옮긴 세션(--fork-session)은 herdr 가 실제 pane 을 옛 ID 로 기억하고, 새 ID 는 다른 대화를 보는
+    pane 에 붙어 있는 일이 있음 → 새 ID 의 pane 이 있어도 옛 ID 의 pane 을 버리지 않음."""
+    agents = herdr_agents()
+    conn = store.connect()
+    try:
+        old = [r[0] for r in conn.execute(
+            "WITH RECURSIVE prev(id) AS (SELECT session_id FROM agent_session WHERE continued_in = ?1 "
+            "UNION SELECT a.session_id FROM agent_session a JOIN prev ON a.continued_in = prev.id) SELECT id FROM prev",
+            (session_id,))]
+    finally:
+        conn.close()
+    panes = [(agents.get(sid) or {}).get("pane_id") for sid in (session_id, *old)]
+    return list(dict.fromkeys(p for p in panes if p))
+
+
+def terminal_of(pid: int | None, session_id: str, pick=None) -> Term | None:
+    """세션이 도는 터미널. 프로세스 tty 로 cmux 탭 → herdr pane (herdr 안 세션은 tty 가 herdr pane 것이라
+    cmux 탭과 안 맞음) → Orca 터미널 순. herdr 를 Orca 보다 먼저 보는 건 Orca 안에서 띄운 herdr 의 세션이
+    Orca 터미널 handle 을 물려받기 때문. 모두 못 찾으면 None.
+    herdr pane 후보가 여럿이고 pick(Term → bool)을 주면 pick 이 맞다는 pane 하나만 (못 고르면 None)."""
     surface = cmux_surface_of(pid)
     if surface:
         return Term("cmux", surface)
-    pane = (herdr_agents().get(session_id) or {}).get("pane_id")
-    return Term("herdr", pane) if pane else None
+    terms = [Term("herdr", pane) for pane in herdr_panes(session_id)]
+    if len(terms) > 1 and pick:
+        terms = [x for x in terms if pick(x)]
+        return terms[0] if len(terms) == 1 else None
+    if terms:
+        return terms[0]
+    handle = orca_terminal_of(pid)
+    return Term("orca", handle) if handle else None
 
 
 def cmux_locate(surface: str) -> dict | None:

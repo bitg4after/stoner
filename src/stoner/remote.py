@@ -3,7 +3,7 @@
 - hook-notify (Claude hook, Python 전용, 결정을 내리지 않고 바로 끝남)
   - PermissionRequest: 무슨 도구·명령인지 기록만 (컴퓨터 화면에는 평소처럼 확인 창)
   - Notification: 확인 창이 6초 넘게 그대로(permission_prompt)거나 입력을 기다리면 채널로 보낼 차례에 넣음
-- stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane)에 키를 넣음
+- stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)에 키를 넣음
   살아 있는 dispatcher 가 있으면 먼저 dispatcher 에 넘기고, dispatcher 가 채널 글에 --ask 로 붙이면 그 글 아래에 버튼을 담
 위험한 명령(삭제·push·권한·비밀값 등)은 버튼을 달지 않고 컴퓨터에서 직접 하라고만 안내함 (내용도 가림)."""
 import json
@@ -50,8 +50,8 @@ _EN = {
     "🔁 {name}: 새 버튼 보냄 — {what}": "🔁 {name}: new buttons sent — {what}",
     "열린 확인 창 없음": "No open permission prompts",
     "{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함": "{old}: buttons had expired — reissued as token {new}",
-    "세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
-        "Session terminal (cmux tab or herdr pane) unknown, so no buttons — please answer on the computer",
+    "세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
+        "Session terminal (cmux tab, herdr pane or Orca terminal) unknown, so no buttons — please answer on the computer",
     "버튼은 {min}분 동안 한 번만 쓸 수 있음": "Buttons work once, for {min} minutes",
     "이 메시지에 답장하면 그 세션 입력창에 넣고 보냄": "Reply to this message to type it into that session",
     "이 스레드에 답글을 달면 그 세션 입력창에 넣고 보냄": "Reply in this thread to type it into that session",
@@ -66,6 +66,7 @@ _EN = {
     "키 입력 실패": "Key input failed",
     "입력함 → {name}": "Typed into {name}",
     "입력 못 함 (쓰던 글이나 확인 창이 있음)": "Could not type (draft or dialog open)",
+    "입력 못 함 (그 세션 화면을 못 찾음)": "Could not type (session screen not found)",
     "계획 승인": "Plan approval",
     "자리 비움 중 — {min}분 안에 답이 없으면 거부": "Away mode — denied if there is no answer within {min} min",
     "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
@@ -98,6 +99,9 @@ _EN = {
         "Only the user's button press approves",
     "→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
         "→ Attach it with `--ask {token}`, or when the user answers in text, `stoner remote answer {token} <answer> --ref <answer message id>`",
+    "→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
+        "→ Summarize it with what the user needs to answer, without --ask; when the user answers in text, "
+        "`stoner remote answer {token} <answer> --ref <answer message id>`",
     "버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)":
         "If the buttons expire while the prompt is still open, the same --ask {token} issues new ones "
         "(the user can also send /pending)",
@@ -490,7 +494,9 @@ def hook_main(agent: str) -> None:
             print(output)
     except Exception:
         import traceback
+        from stoner import incident
         from stoner.channels import redact
+        incident.record_exc("hook-notify")
         log = store.db_path().parent / "hook-errors.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a") as f:
@@ -505,10 +511,24 @@ def _name(conn, sid: str) -> str:
     return f"{row[0]} ({sid[:8]})" if row and row[0] else sid[:8]
 
 
-def _surface(conn, sid: str) -> adapters.Term | None:
-    # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr 로 찾음
+def _surface(conn, sid: str, ask: dict | None = None) -> adapters.Term | None:
+    """ask(remote_ask 행)를 주면 herdr pane 후보가 여럿일 때 그 질문·확인 창이 화면에 보이는 pane 으로 고름."""
+    # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr·Orca 로 찾음
     row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-    return adapters.terminal_of(row[0] if row else None, sid)
+    pick = (lambda term: _on_screen(ask, _screen(term))) if ask else None
+    return adapters.terminal_of(row[0] if row else None, sid, pick)
+
+
+def _on_screen(row: dict, screen: str) -> bool:
+    """그 행의 확인 창·보기·입력 대기 글이 화면에 보이는지. 입력 대기는 기록한 글의 한 줄(마크다운 기호 무시, 앞 30자)."""
+    if row["kind"] == "permission":
+        return _shows(row, screen)
+    if row["kind"] == "choice":
+        options = json.loads(row["options"]) if row["options"] else []
+        return any(o[:20] in screen for o in options if o)
+    seen = _norm_screen(screen)
+    lines = (_norm_screen(re.sub(r"[*`#>]", "", x))[:30] for x in (row["summary"] or "").splitlines())
+    return any(len(x) >= 10 and x in seen for x in lines)
 
 
 def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -> tuple[str, list[list[tuple[str, str]]]]:
@@ -544,7 +564,7 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
     buttons: list[list[tuple[str, str]]] = []
     options = json.loads(row["options"]) if row["options"] else []
     if row.get("mode") != "away" and not _surface(conn, row["session_id"]):  # hook 이 답하면(away) 탭이 필요 없음
-        lines += ["", t("세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
+        lines += ["", t("세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
     elif row["kind"] == "permission":
         buttons = [[(t("허용"), f"ra:{token}:y"), (t("거부"), f"ra:{token}:n")]]
     elif options:
@@ -672,6 +692,9 @@ def forward_text(conn, row: dict, channel: str) -> str:
                        "승인은 사용자가 버튼을 눌러야만 됨", channel=channel, token=row["token"]))
         lines.append(t("버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)",
                        token=row["token"]))
+    elif row["kind"] == "question":  # 입력 대기는 버튼이 없어 --ask 로 붙이면 요약과 같은 내용이 한 번 더 올라감
+        lines.append(t("→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
+                       token=row["token"]))
     else:
         lines.append(t("→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
                        token=row["token"]))
@@ -695,6 +718,11 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
             break
         if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
             runask.offer(conn, ch, row, now, log)
+        # 터미널을 모르면 원격으로 답할 수 없음 → 알리지 않음 (자리 비움은 hook 이 답함, 위험 작업은 경고라 알림)
+        if row.get("mode") != "away" and not row["danger"] and not _surface(conn, row["session_id"]):
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+            continue
         # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
         if disp and row["session_id"] != disp and not row["forwarded_at"]:
             from stoner import ingress
@@ -767,6 +795,12 @@ def _renotify(conn, row: dict) -> bool:
 def _screen(term: adapters.Term) -> str:
     if term.kind == "herdr":
         return run(["herdr", "pane", "read", term.id, "--source", "visible", "--lines", "40"], timeout=5) or ""
+    if term.kind == "orca":
+        out = run(["orca", "terminal", "read", "--terminal", term.id, "--screen", "--limit", "40", "--json"], timeout=5)
+        try:
+            return "\n".join(json.loads(out)["result"]["terminal"]["tail"]) if out else ""
+        except (ValueError, KeyError, TypeError):
+            return ""
     exe = adapters.cmux_cli()
     return (run([exe, "read-screen", "--surface", term.id, "--lines", "40"], timeout=5,
                 env=adapters._cmux_env()) or "") if exe else ""
@@ -781,9 +815,16 @@ def _herdr(*args: str) -> bool:
     return run(["herdr", *args], timeout=10) is not None
 
 
+def _orca(term: adapters.Term, text: str, enter: bool = False) -> bool:
+    return run(["orca", "terminal", "send", "--terminal", term.id, "--text", text, *(["--enter"] if enter else [])],
+               timeout=10) is not None
+
+
 def escape(term: adapters.Term) -> bool:
     if term.kind == "herdr":
         return _herdr("pane", "send-keys", term.id, "esc")
+    if term.kind == "orca":
+        return _orca(term, "\x1b")  # --enter 없이 보내면 제어 바이트가 그대로 감
     return _cmux("send-key", "--force", "--surface", term.id, "escape")
 
 
@@ -802,20 +843,25 @@ def press(term: adapters.Term, kind: str, choice: str) -> bool:
     key = "1" if kind == "permission" else choice
     if term.kind == "herdr":
         return _herdr("pane", "send-text", term.id, key)
+    if term.kind == "orca":
+        return _orca(term, key)
     return _cmux("send", "--force", "--surface", term.id, key)
 
 
 def type_in(term: adapters.Term, text: str) -> bool:
     """입력창에 글을 넣고 보냄. 쓰던 글·확인 창이 있으면 cmux 가 거절 (--force 안 씀),
-    herdr 는 확인 창(blocked)일 때 거절 (쓰던 글은 못 가림)."""
+    herdr 는 확인 창(blocked)일 때 거절. Orca 는 확인 창에서 거절하는지 확인 못 해서 화면에 확인 창이 보이면
+    안 보냄 (herdr·Orca 모두 쓰던 글은 못 가림)."""
     if term.kind == "herdr":
         return _herdr("agent", "prompt", term.id, text)
+    if term.kind == "orca":
+        return not any(m in _screen(term) for m in DIALOG_MARKS) and _orca(term, text, enter=True)
     return _cmux("paste", "--surface", term.id, "--submit", "--", text)
 
 
 def _deny_on_screen(conn, row: dict) -> bool:
     """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 Esc(거부). 했으면 True."""
-    surface = _surface(conn, row["session_id"])
+    surface = _surface(conn, row["session_id"], row)
     if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface)):
         return False
     return press(surface, "permission", "n")
@@ -840,7 +886,7 @@ def _shows(row: dict, screen: str) -> bool:
 
 def _open_on_screen(conn, row: dict) -> bool:
     """기록한 그 창이 아직 그 세션 화면에 떠 있고 그 뒤 활동이 없음. 터미널을 모르면 False."""
-    surface = None if _moved_on(conn, row) else _surface(conn, row["session_id"])
+    surface = None if _moved_on(conn, row) else _surface(conn, row["session_id"], row)
     if not surface:
         return False
     screen = _screen(surface)
@@ -955,7 +1001,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
     if _moved_on(conn, row):
         return close("stale", t("그 세션이 이미 다음으로 넘어감"))
-    surface = _surface(conn, row["session_id"])
+    # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
+    surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
     if not surface:
         return t("세션 터미널을 모름"), None
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
@@ -1007,10 +1054,16 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if last and last[0] and last[0] > row["created_at"] + STALE_SLACK:
         conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ?", (row["token"],))
         return t("그 세션이 이미 다음으로 넘어감")
-    surface = _surface(conn, row["session_id"])
+    surface = _surface(conn, row["session_id"], row)
     if not surface:
-        return t("세션 터미널을 모름")
-    # 사용자 본인 말이라 그대로 입력
+        # 후보 pane 중 그 글이 보이는 곳을 못 고름 → 다른 세션에 넣지 않게 입력 안 함
+        return t("입력 못 함 (그 세션 화면을 못 찾음)") if _surface(conn, row["session_id"]) else t("세션 터미널을 모름")
+    # Orca handle 은 자식 프로세스에 물려져 다른 대화의 터미널일 수 있음 → 그 질문이 화면에 보일 때만 넣음
+    if surface.kind == "orca" and not _on_screen(row, _screen(surface)):
+        return t("입력 못 함 (그 세션 화면을 못 찾음)")
+    # 사용자 본인 말이라 그대로 입력. 채널로 온 글이라 터미널 입력처럼 relay 표시를 풀지 않게 기록
+    from stoner import guard
+    guard.typed(conn, row["session_id"], now)
     if not type_in(surface, text):
         return t("입력 못 함 (쓰던 글이나 확인 창이 있음)")
     conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ?",

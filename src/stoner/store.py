@@ -131,6 +131,16 @@ CREATE TABLE IF NOT EXISTS memo (
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
     -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지)
 );
+-- 작업 태그 (tags.py). 작업 단위 하나에 여러 개. source: 붙인 경로 (cli·mcp·msg:<handoff ID>·이전 작업 단위 ID)
+CREATE TABLE IF NOT EXISTS work_tag (
+    work_unit_id    TEXT NOT NULL,
+    tag             TEXT NOT NULL,
+    source          TEXT,
+    created_at      REAL NOT NULL,
+    removed_at      REAL,               -- 뗀 때 (지우지 않고 남겨서 handoff 태그가 다시 붙지 않게)
+    PRIMARY KEY (work_unit_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_work_tag_tag ON work_tag(tag);
 -- ingress v1 (docs/spec/ingress-v1.md): 외부 채널에서 받은 말. (channel, external_id) 로 중복 수신 방지
 CREATE TABLE IF NOT EXISTS inbound (
     channel         TEXT NOT NULL,
@@ -325,6 +335,11 @@ BEGIN
     SELECT NEW.id, g.peer FROM guard_pending p JOIN session_guard g ON g.session_id = p.session_id
     WHERE p.at >= NEW.created_at - 10;
 END;
+-- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
+CREATE TABLE IF NOT EXISTS typed_prompt (
+    session_id      TEXT PRIMARY KEY,
+    at              REAL NOT NULL
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
@@ -343,7 +358,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "origin_at", "REAL"), ("memo", "kind", "TEXT"), ("memo", "source", "TEXT"),
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
               ("spawned_session", "closed_at", "REAL"), ("spawned_work", "closed_at", "REAL"),
-              ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT")]
+              ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
+              ("message", "tags", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF

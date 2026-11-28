@@ -189,7 +189,7 @@ stoner 가 DB 로 확인해서 붙이는 것만 인정. 본문은 4칸 들여쓰
 | 버튼 | 언제 보임 | 누르면 |
 |---|---|---|
 | `🔗 <세션> 와 직접 대화` | 연결 안 된 대화에 회신이 간 뒤. 작업 세션이 직접 회신했으면 그 세션, dispatcher 회신이면 그 요청을 `--ref '#<요청 id>'` 로 넘긴 세션 (살아 있는 것만, 최대 3개) | 그 대화를 세션과 연결 (`channel_link`). 연결 안내 + `[⏹ 중단][↩ dispatcher 로]` |
-| `⏹ 중단` | 연결된 대화의 회신 뒤 (그 세션 터미널(cmux 탭·herdr pane)을 알 때만) | 그 터미널에 Esc (`cmux send-key --force … escape`, `herdr pane send-keys … esc`). 연결된 세션에만 |
+| `⏹ 중단` | 연결된 대화의 회신 뒤 (그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 알 때만) | 그 터미널에 Esc (`cmux send-key --force … escape`, `herdr pane send-keys … esc`, `orca terminal send … --text $'\x1b'`). 연결된 세션에만 |
 | `↩ dispatcher 로` | 연결된 대화의 회신 뒤 | 연결 해제 |
 
 - 대화 단위: Slack 은 스레드(`채널:스레드ts`), Telegram 은 1:1 대화 전체. 스레드 안 버튼 누름은 `thread_ref` 가 그 스레드 (스레드 부모 글은 채널)

@@ -4,6 +4,8 @@
 
 `stoner listen` 이 Telegram·Slack 으로 받은 말을 메모함에 넣거나 dispatcher 세션에 넘기고, 결과를 같은 채널로 돌려줌. 규격: [ingress v1](spec/ingress-v1.md)
 
+Slack 사용자용 안내 (시작·쓰는 법·사람 간 메시지·자주 겪는 문제·관리자용): [Slack 가이드](guide/slack.ko.md).
+
 Slack 은 두 모드가 있음. 기본은 relay — Slack 에서 `/stoner-link` 를 치면 나오는 `stoner channel link slack <코드> …` 명령 하나로 연결 끝 (relay 주소·기기 토큰 저장, `dispatcher_command` 가 비었으면 감지값 저장, macOS 면 listen 상시 실행 등록). app 모드는 `stoner channel setup slack --mode app` 고급 옵션:
 
 | | `app` — 내 Slack 앱 | `relay` — 공유 앱 + 중계 서버 |

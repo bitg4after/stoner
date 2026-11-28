@@ -30,9 +30,11 @@ _EN = {
     "보호 표시는 사용자만 풀 수 있음": "only the user can lift the guard",
     "외부로 내보내기": "sending data out",
     "되돌리기 어려운 작업": "hard-to-undo action",
+    "터미널에 입력 넣기": "typing into a terminal",
     "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
     "dispatcher 원칙 파일 쓰기": "writing the dispatcher principles file",
     "stoner 설정 변경": "changing stoner settings",
+    "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
     "실행 등록": "registering a run",
@@ -96,14 +98,122 @@ _OUTBOUND = re.compile(
     r"|\baws\s+s3\s+(?:cp|sync|mv)\b|\baws\s+s3api\s+put-object\b|\bdocker\s+push\b|\bnpm\s+publish\b"
     r"|\btwine\s+upload\b|\buv\s+publish\b|\bcargo\s+publish\b"
     r"|\b(?:twg|acli)\b[^\n;|&]*\b(?:create|update|transition|delete|comment|link|assign|edit)\b"
-    r"|\|\s*(?:ba|z|da)?sh\b|\beval\s|\bbase64\s+(?:-d|--decode|-D)\b", re.I)
+    r"|\|\s*(?:ba|z|da)?sh\b|\beval\s", re.I)
+# base64 디코딩은 외부 전송 명령을 글자 판정에서 숨기는 대표 수단 → 기본은 확인. 출력이 실행될 수 없는 모양만 통과 (허용 목록):
+#   맨 바깥 파이프 끝에서 출력만 보거나 파일에 씀 (`… | base64 -d`, `| base64 -d | jq …`, `> 파일`).
+#   변수 대입(`x=$(… | base64 -d)`)은 뒤에서 ${x:-}·$($x)·${!y} 처럼 실행될 길이 많아 허용하지 않음
+_DECODE = r"\bbase64\s+(?:-d|--decode|-D)\b"
+_DECODE_RE = re.compile(_DECODE, re.I)
+_PLAIN = r"[^\s|;&<>()`$'\"]+"
+_DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|less|more|grep|xxd|od|hexdump|shasum|sha256sum|md5sum"
+                          rf"|md5|file|sort|uniq|tr|cut|tee)\b(?:\s+{_PLAIN})*)*(?:\s*\d?>>?\s*{_PLAIN})?\s*", re.I)
+# 터미널 pane·탭에 글·키를 넣는 명령. 표시가 붙은 세션이 자기 pane 에 프롬프트를 넣으면 사용자 입력으로 보여 relay 표시가 풀리고
+# (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
+_TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
+                         r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
+
+
+def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
+    """글자마다 감싼 문맥(' " $( <( ` 의 쌓임)과, 맨 바깥에서 문장을 나누는 자리(; && || & 줄바꿈)."""
+    stack: list[str] = []
+    ctx: list[tuple[str, ...]] = []
+    cuts: list[int] = []
+    i = 0
+    while i < len(cmd):
+        c, top = cmd[i], (stack[-1] if stack else None)
+        ctx.append(tuple(stack))
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            ctx.append(tuple(stack))
+            i += 2
+            continue
+        elif top == '"' and c == '"':
+            stack.pop()
+        elif top == "`" and c == "`":
+            stack.pop()
+        elif c in "$<" and cmd[i + 1:i + 2] == "(":
+            stack.append(c + "(")
+            ctx.append(tuple(stack))
+            i += 2
+            continue
+        elif c == ")" and top in ("$(", "<("):
+            stack.pop()
+        elif top == '"':
+            pass
+        elif c in "'\"`":
+            stack.append(c)
+        elif not stack and (c in ";\n" or (c == "&" and cmd[i + 1:i + 2] != ">" and cmd[i - 1:i] not in (">", "<"))
+                            or (c == "|" and cmd[i + 1:i + 2] == "|")):
+            cuts.append(i)
+        i += 1
+    return ctx, cuts
+
+
+def _segment(cuts: list[int], pos: int, size: int) -> tuple[int, int]:
+    start = max([c + 1 for c in cuts if c < pos], default=0)
+    end = min([c for c in cuts if c >= pos], default=size)
+    return start, end
+
+
+def _decode_runs(cmd: str) -> bool:
+    """디코딩 결과가 실행될 수 있는 모양이면 True (허용 목록 밖은 모두 True)."""
+    ctx, cuts = _shell_marks(cmd)
+    for m in _DECODE_RE.finditer(cmd):
+        here = ctx[m.start()] if m.start() < len(ctx) else ()
+        _, end = _segment(cuts, m.start(), len(cmd))
+        if not here:
+            if not _DECODE_TAIL.fullmatch(cmd[m.end():end]):
+                return True
+            continue
+        return True  # $(…)·<(…)·`…`·따옴표 안: 결과가 명령·인자로 쓰일 수 있음
+    return False
+
+
 _IRREVERSIBLE = re.compile(
     r"\brm\s+(?:-\w*[rR]\w*\s+)+(?:[^\n;|&]*\s)?(?:/|~|\$HOME|\.\.)"
     r"|\bgit\s+(?:reset\s+--hard|branch\s+-D|clean\s+-\w*f|checkout\s+--\s+\.|stash\s+(?:drop|clear)|worktree\s+remove\s+--force)"
     r"|\bkubectl\s+(?:apply|delete|patch|replace|scale|rollout|edit|create|annotate|label)\b"
     r"|\bterraform\s+(?:apply|destroy|import|state\s+(?:rm|mv))\b|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
-_STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset))\b")
+_STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset)"
+                             r"|update\b[^\n;|&]*--source)\b")
+# stoner bug 는 공개 레포에 이슈를 올림. 터미널 확인(isatty)은 pty 로 감싸면 넘을 수 있어 모든 세션에서 사용자 확인.
+# 초안만 만드는 --dry-run·목록 --list/-v·해결 표시 --clear·--help 는 그대로 — 단 실제 인자(따옴표를 푼 낱말)로 볼 때만
+# ("x --dry-run" 처럼 설명 글 속 글자로는 빠지지 않음, bug_file_reason)
+_STONER_BUG = re.compile(r"\bstoner(?:\.entry)?\s+bug\b")
+_BUG_SAFE_OPTS = {"--dry-run", "--list", "--clear", "--help", "-h", "--verbose", "-v"}
+
+
+def bug_file_reason(command: str) -> str | None:
+    """명령에 이슈를 올릴 수 있는 stoner bug 가 있으면 그 부분, 없으면 None. 인자는 셸처럼 나눠 옵션 낱말만 봄."""
+    for m in _STONER_BUG.finditer(command):
+        # 셸처럼: '\'+줄바꿈은 이어지는 줄(합침), 따옴표 밖 줄바꿈은 ; & | 와 같이 명령 경계
+        rest = command[m.end():].replace("\\\n", "")
+        lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        try:
+            args = []
+            for tok in lex:
+                if tok and set(tok) <= set(";&|\n"):
+                    break
+                args.append(tok)
+        except ValueError:  # 따옴표가 안 닫힘 → 판단 못 하면 확인
+            return m.group(0)
+        opts = []
+        for a in args:
+            if a == "--":  # 그 뒤는 모두 설명 글
+                break
+            if a.startswith("-"):
+                opts.append(a.split("=", 1)[0])
+        if not any(o in _BUG_SAFE_OPTS for o in opts):
+            return m.group(0)
+    return None
+
+
 _STONER_UNGUARD = re.compile(r"\bstoner\s+guard\b[^\n;|&]*--off\b")
 # 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
 # 실제 호출 시점이 아니라 hook 이 보는 명령 글자로 막음
@@ -111,7 +221,8 @@ _STONER_RUN = re.compile(r"\bstoner\s+run\s+request\b")
 # 모든 세션에 적용 (표시 없어도): 신뢰 판정(허용 사용자·승인 상태·실행 명령)이 같은 사용자 권한으로 쓸 수 있는 DB 값이라,
 # 세션 하나가 DB·설정을 고치면 권한 확인 창 밖(다른 세션·외부 채널·launchd 의 listen)으로 번짐 (보안 #14)
 _STONER_SELF = re.compile(r"\bstoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
-                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault))\b")  # agentnet: 키·체인·승인을 바꾸는 명령
+                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault)"  # agentnet: 키·체인·승인을 바꾸는 명령
+                          r"|update\b[^\n;|&]*--source)\b")  # 다른 곳의 install.sh 로 stoner 자체를 바꿔 끼움
 _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
 # DB·로그 내용을 읽어 주는 stoner 명령 (query.py·trail.tail). dispatcher 가 아닌 세션: 표시가 붙었으면 차단, 아니면 확인
 _STONER_DATA_READ = re.compile(r"\bstoner\s+(?:query\b|log\b[^\n;|&]*?\s--file\b)")
@@ -133,7 +244,8 @@ _INLINE_CODE = re.compile(r"\b(?:python[\d.]*|node|ruby|perl|php|deno|bun)(?:\s+
 PENDING_SEC = 10  # 표시가 붙은 세션이 stoner 를 부른 뒤 이 안에 생긴 메시지는 발신자와 상관없이 표시 (store guard_on_pending)
 
 # ---------- D. 에이전트 지시·자동 실행 파일 ----------
-_INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc", ".gitconfig",
+_INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc",
+                      "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml", ".gitconfig",
                       ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile"}
 _INSTRUCTION_DIRS = ("/.claude/", "/.codex/", "/.gemini/", "/.git/hooks/", "/Library/LaunchAgents/", "/.config/fish/")
 _WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -214,9 +326,17 @@ def principles_path(conn) -> Path | None:
         return p
 
 
+# mise 가 읽는 설정 ([hooks]·[tasks] 가 폴더에 들어올 때 코드를 실행): mise[.<env>][.local].toml·.mise…,
+# .mise/·mise/ 폴더(~/.config/mise 포함)의 config[.<env>][.local].toml
+_MISE_FILE = re.compile(r"\.?mise(?:\.[\w-]+)?\.toml")
+_MISE_DIR_FILE = re.compile(r"config(?:\.[\w-]+)?\.toml")
+
+
 def instruction_path(path: Path) -> bool:
     s = str(path)
-    return path.name in _INSTRUCTION_NAMES or any(d in s for d in _INSTRUCTION_DIRS) or s.endswith("/.git/config")
+    return (path.name in _INSTRUCTION_NAMES or any(d in s for d in _INSTRUCTION_DIRS) or s.endswith("/.git/config")
+            or bool(_MISE_FILE.fullmatch(path.name))
+            or (path.parent.name in (".mise", "mise") and bool(_MISE_DIR_FILE.fullmatch(path.name))))
 
 
 def _words(command: str) -> list[str]:
@@ -248,7 +368,7 @@ def _spoofs_sender(command: str, session_id: str | None) -> bool:
 def _bash(command: str, cwd: str | None, session_id: str | None = None,
           dispatcher: bool = False) -> tuple[str, str] | None:
     # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
-    command = shellscan.executed(command).text
+    raw, command = command, shellscan.executed(command).text
     if _STONER_UNGUARD.search(command):
         return DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
@@ -260,8 +380,13 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
+    # 메시지 본문에만 있는 디코딩은 실행 안 됨 → 실행 글자에 디코딩이 있을 때 원문으로 모양을 봄 (shellscan 은 $(…)·<(…) 를 자리표시로 바꿈)
     if m := _OUTBOUND.search(command):
         return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+    if (m := _DECODE_RE.search(command)) and _decode_runs(raw):
+        return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+    if m := _TERM_INPUT.search(command):
+        return ASK, f"{t('터미널에 입력 넣기')}: {m.group(0).strip()}"
     if m := _IRREVERSIBLE.search(command):
         return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
     if m := _STONER_RUN.search(command):
@@ -277,6 +402,15 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
 
 def _tool_paths(tool_input: dict) -> list[str]:
     return [v for k in ("file_path", "notebook_path", "path") if isinstance(v := tool_input.get(k), str) and v]
+
+
+def _own_session_dir(path: Path, session_id: str | None) -> bool:
+    """Claude 가 이 세션에 만들어 주는 폴더 (긴 도구 출력 저장·scratchpad). 자기 세션 ID 폴더만이라 다른 세션 출력은 그대로 확인."""
+    if not session_id:
+        return False
+    sid, s = re.escape(session_id), str(path)
+    return bool(re.match(rf"{re.escape(str(_home().resolve()))}/\.claude/projects/[^/]+/{sid}/tool-results(?:/|$)", s)
+                or re.match(rf"/(?:private/)?tmp/claude-\d+/[^/]+/{sid}/scratchpad(?:/|$)", s))
 
 
 def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None = None,
@@ -299,7 +433,8 @@ def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None 
     if tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if instruction_path(p)), None)):
         return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
     if work_dirs and (tool in _READ_TOOLS or tool in _WRITE_TOOLS) and (
-            hit := next((raw for raw, p in paths if not any(_under(p, d) for d in work_dirs)), None)):
+            hit := next((raw for raw, p in paths
+                         if not any(_under(p, d) for d in work_dirs) and not _own_session_dir(p, session_id)), None)):
         return ASK, f"{t('worktree 밖 경로')}: {hit}"
     if tool.startswith("mcp__") and not tool.startswith("mcp__stoner__") and tool not in safe_mcp:
         words = re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", tool.rsplit("__", 1)[-1])
@@ -371,6 +506,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         command = ran.text
         if m := _STONER_UNGUARD.search(command) or _STONER_SELF.search(command):
             return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+        if hit := bug_file_reason(command):
+            return f"{t('GitHub 이슈 올리기')}: {hit}"
         if not dispatcher and (m := _STONER_DATA_READ.search(command)):
             return f"{t('stoner 데이터')}: {m.group(0).strip()}"
         if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
@@ -489,6 +626,30 @@ def check(payload: dict) -> str | None:
 def mark_message(conn, message_id: str, peer: str) -> None:
     """다른 사람의 요청을 담은 메시지 표시. 이 메시지를 받는 세션에 표시가 붙음 (trigger)."""
     conn.execute("INSERT OR IGNORE INTO message_guard (message_id, peer) VALUES (?, ?)", (message_id, peer))
+
+
+TYPED_SEC = 30  # stoner 가 채널 답장을 입력창에 넣은 뒤 이 안에 온 프롬프트는 사용자 입력으로 보지 않음
+# 깨우기 알림(adapters.herdr_notice)의 고정 머리말 (한·영)
+_STONER_NOTICE = ("[stoner 알림 —", "[stoner notice —")
+
+
+def typed(conn, session_id: str, now: float) -> None:
+    """stoner 가 이 세션 입력창에 채널 글을 넣기 직전에 기록. 그 프롬프트로 relay 표시가 풀리지 않게 (on_prompt)."""
+    conn.execute("DELETE FROM typed_prompt WHERE at < ?", (now - TYPED_SEC,))
+    conn.execute("INSERT OR REPLACE INTO typed_prompt (session_id, at) VALUES (?, ?)",
+                 (store.resolve_session(conn, session_id), now))
+
+
+def on_prompt(conn, session_id: str, prompt, now: float) -> None:
+    """UserPromptSubmit: 사용자가 직접 입력한 턴이면 relay 표시를 풂 (표시를 세션 단위 → 요청 단위로).
+    이 턴에 relay 메시지가 다시 전달되면 trigger 로 다시 붙으므로 메일 주입보다 먼저 불러야 함.
+    stoner 가 넣은 프롬프트(깨우기 알림·채널 답장)는 사용자 입력이 아니라 그대로 둠. 다른 사람 요청 표시는 세션 단위 유지."""
+    if isinstance(prompt, str) and prompt.lstrip().startswith(_STONER_NOTICE):
+        return
+    sid = store.resolve_session(conn, session_id)
+    if conn.execute("SELECT 1 FROM typed_prompt WHERE session_id = ? AND at >= ?", (sid, now - TYPED_SEC)).fetchone():
+        return
+    conn.execute("DELETE FROM session_guard WHERE peer = ? AND session_id IN (?, ?)", (RELAY, session_id, sid))
 
 
 def peers_of(conn, session_id: str) -> set[str]:

@@ -33,6 +33,7 @@ stoner 는 에이전트(Claude Code·Codex) 작업 현황을 한곳에 모으는
 8. **(선택) Slack 으로 에이전트에게 일 맡기기** — 원하는 사람만. 목차에는 "선택" 이라고 표시해.
    - 왜: 자리를 비워도 Slack 에서 봇에게 말하면 이 PC 의 `stoner listen` 이 받아서, dispatcher 세션(받은 일을 알맞은 작업 세션에 나눠 주는 세션)이 넘기고 결과를 같은 Slack 스레드로 돌려줘. 처리 상태는 반응으로 보여 (👀 받음 → ✍ 하는 중 → 👍 끝).
    - 먼저 `stoner doctor` 의 `Slack 채널`·`dispatcher 자동 기동`·`listen 상시 실행` 줄로 어디까지 됐는지 짚어 줘.
+   - 사용자용 설명은 [Slack 가이드](../docs/guide/slack.ko.md) (영어 [slack.md](../docs/guide/slack.md)) 에 있어. 막히면 가이드의 "자주 겪는 문제" 표로 같이 짚어 줘.
    - 기본은 relay (팀 공유 Slack 앱 + relay 서버). 따로 설정할 것 없이 연결 명령 하나로 끝나. 내 Slack 앱을 직접 만드는 `app` 모드(토큰 2개)는 원하는 사람만 `stoner channel setup slack --mode app`.
    - 연결 (relay): Slack 에서 `/stoner-link` 를 치면 나만 보이는 답장에 `stoner channel link slack <코드> …` 명령이 와. 사용자가 터미널에서 그대로 실행 (Claude 면 앞에 `! `). 이 명령 하나가 relay 주소·기기 토큰 저장, dispatcher 명령 자동 저장(비어 있을 때), listen 상시 실행(launchd) 등록까지 해. 연결 코드는 채팅에 붙여 넣지 말라고 꼭 말해. `/stoner-link` 가 없다고 나오면 Slack 앱에 slash command 가 아직 없는 거라, 앱 관리자에게 알리고 그동안은 봇에게 DM 으로 `link` 를 보내면 돼.
    - app 모드면: `/stoner-link` 답장의 user_id → `stoner config set slack_allowed_users <user_id>` (설정 변경이라 확인 받고), 받기는 `stoner listen --channel slack` 또는 `stoner install-listen --channel slack` (사용자가 직접).

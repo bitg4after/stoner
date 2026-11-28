@@ -1,0 +1,109 @@
+# Hand work to agents from Slack
+
+**English** · [한국어](slack.ko.md)
+
+Even when you are away, message the bot in Slack and stoner on your PC picks it up, hands it to the right agent session, and sends the result back to the same Slack thread. Spec: [ingress v1](../spec/ingress-v1.md#slack)
+
+## Getting started (3 steps)
+
+This assumes your team already runs a shared Slack app and a relay server (the default relay mode). If not, see [For admins](#for-admins).
+
+1. **Install stoner** — skip if already installed
+
+   ```bash
+   tools/stoner/install.sh
+   ```
+
+2. **Run `/stoner-link` in Slack** — in any conversation. You get a reply only you can see
+
+   ````text
+   stoner 연결 코드 (10분 안에 한 번만). 이 PC 터미널에서 아래 명령을 그대로 실행:
+   ```
+   stoner channel link slack ABCD-EFGH --server https://<relay URL>
+   ```
+   ````
+
+   The relay URL is in the reply, so you do not need to know it. The code works once within 10 minutes; running `/stoner-link` again gives a new code and voids the old one
+
+3. **Run the command from the reply in your terminal as is** — that is all
+
+   ```text
+   $ stoner channel link slack ABCD-EFGH --server https://<relay URL>
+   linked: Jane Doe (U0123456) → registered as the allowed user, device token in keychain stoner.slack.relay
+   saved dispatcher_command (detected: cmux)
+   receiving Slack messages always on (turn off: stoner install-listen --uninstall)
+   ```
+
+   What this one command does:
+   - saves the relay URL and the device token (the token goes to the macOS keychain and is never printed)
+   - registers you as the allowed user
+   - if the command that starts the dispatcher session (`dispatcher_command`) is empty, detects the terminal tool you use (cmux, herdr, tmux, Ghostty, Terminal.app) and saves it
+   - on macOS, keeps `stoner listen --channel slack` always on with launchd (skipped if already registered)
+
+Check: the `Slack channel`, `dispatcher auto-start` and `listen always on` lines of `stoner doctor` are all ✓
+
+Do not paste the link code or device token into an agent chat. Run the command in your terminal yourself (in Claude Code: `! stoner channel link slack …`)
+
+## Using it
+
+- **DM the bot** or **@mention it in a channel** to send a request
+- **One request = one Slack thread.** Progress, results and questions arrive in that thread
+- **The status shows as a reaction on your message**
+
+  | Reaction | Meaning |
+  |---|---|
+  | 👀 | stoner received it |
+  | ✍ | a working session took it and is on it |
+  | 👍 | done |
+  | 👎 | failed or declined |
+
+- **Flow:** Slack → `stoner listen` on your PC → the dispatcher session picks the right working session and hands it over → the working session reports back → the dispatcher summarizes and replies in the same thread. If no session or several fit, it asks you in the thread
+- **Risky work is confirmed first.** Deletes, pushes, merges, Jira changes, anything that costs money and external publishing are asked about in the thread first and only go ahead if you approve in a reply
+- Replies are short to read on a phone. Files such as reports arrive as attachments in the same thread
+
+## Messages between people
+
+In relay mode you can send a message to another person's stoner.
+
+```bash
+stoner channel allow slack <name|Slack ID>       # allow someone to message you (everyone is denied by default)
+stoner channel allow slack                       # list who is allowed
+stoner channel allow slack <name> --remove       # revoke
+stoner send "please review" --to user:<name|Slack ID>  # send (the recipient must have allowed you)
+```
+
+The recipient gets a Slack DM notice, and their dispatcher gets it as forwarded reference info (never treated as the recipient's own instruction)
+
+## Turning off · clearing the link · another PC
+
+- **Stop receiving:** `stoner install-listen --uninstall` (turn back on: `stoner install-listen --channel slack`)
+- **Clear the link on this PC:** `stoner uninstall` asks whether to delete the Slack keychain items and, if so, clears the Slack settings too. The device record on the relay stays (relay v1 has no unlink API)
+- **Link another PC:** repeat steps 2 and 3 on that PC (each device gets its own token). Every linked PC receives the same person's requests, so keep `stoner listen` on for one PC only
+
+## Troubleshooting
+
+Start with `stoner doctor` to see how far you got. Logs: `~/.stoner/data/listen.log` (receiving) and `~/.stoner/data/dispatcher.log` (dispatcher start)
+
+| Symptom | What to check |
+|---|---|
+| The bot answers "이 relay 에 연결된 stoner 가 없음" (no stoner linked) | Not linked yet → steps 2 and 3 |
+| No reaction or reply at all | If `listen always on` is ✗, run `stoner install-listen --channel slack`. If ✓, read `listen.log` (if the PC was asleep or offline it picks up after waking; the relay keeps messages for a day) |
+| `link` fails with `code_used`, `code_unknown` or an expired code | A code works once within 10 minutes → get a new one with `/stoner-link` |
+| `link` says there is no relay URL | Make sure you copied the whole command including `--server` |
+| `HTTP 401` in `listen.log` | The device token was refused → link again with `/stoner-link` |
+| Only 👀 and nothing happens | The dispatcher session did not start. Check the `dispatcher auto-start` line and `dispatcher.log`. If it is empty, run `stoner setup` again and it suggests the command for the detected tool |
+| The dispatcher stops starting after restarting cmux | stoner looks up the new socket path cmux leaves behind; if it cannot, `dispatcher.log` shows `Socket not found` → `stoner install-listen --uninstall` then `stoner install-listen --channel slack` to restart listen in a fresh environment |
+| Slack says `/stoner-link` is not a command | The Slack app has no slash command yet → tell your admin; meanwhile DM the bot `link` to get the same reply |
+
+## For admins
+
+- **Running the relay:** [src/stoner/relay/README.md](../../src/stoner/relay/README.md) (creating the Slack app, running, environment variables) · spec [relay v1](../spec/relay-v1.md). Set `STONER_RELAY_PUBLIC_URL` so the `/stoner-link` reply command carries `--server <url>` and users never type the URL
+- **Personal app mode (`app`, advanced):** each person makes their own Slack app and this PC connects to Slack directly, without a relay
+
+  | | `relay` (default) | `app` (advanced) |
+  |---|---|---|
+  | Slack app | one shared app made by an admin ([manifest](../../src/stoner/channels/slack/manifest.json)) | each person's own app (same manifest) |
+  | How messages arrive | the relay receives them; this PC long-polls only its own queue | this PC connects to Slack directly (Socket Mode) |
+  | Secrets on this PC | one device token (keychain, no Slack token) | bot and app tokens (keychain) |
+  | Setup | `/stoner-link` → run the reply command | `stoner channel setup slack --mode app` (tokens asked hidden) → `stoner config set slack_allowed_users <user_id>` with the user_id from the `/stoner-link` reply → `stoner install-listen --channel slack` |
+  | Messages between people | yes | no |

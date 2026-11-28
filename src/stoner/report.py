@@ -4,7 +4,7 @@ import sqlite3
 import time
 from collections import defaultdict
 
-from stoner import agents, classify, i18n, shared, store
+from stoner import agents, classify, i18n, shared, store, tags
 
 PR_MARK = {"MERGED": "✓", "OPEN": "○", "CLOSED": "✗"}
 
@@ -128,6 +128,8 @@ def _render_unit(conn, unit, unit_wts, unit_prs, unit_sessions, now, root, event
     head = f"{label:<10}{unit['jira_status'] or '-':<10} {(unit['title'] or '')[:50]}"  # 상태가 10자를 넘어도 제목과 붙지 않게
     if unit["parent_key"]:
         head += "  " + t("(상위 {key} {type})", key=unit["parent_key"], type=unit["parent_type"] or "")
+    if unit.get("tags"):
+        head += "  " + tags.label(unit["tags"])
     lines = [f"{head}  " + t("· 마지막 {when}", when=ago(last, now))]
     for w in unit_wts:
         path = w["path"].removeprefix(root)
@@ -145,11 +147,17 @@ def _render_unit(conn, unit, unit_wts, unit_prs, unit_sessions, now, root, event
 
 
 def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None = None,
-           show_all: bool = False, recent_days: int = 7, untracked_only: bool = False) -> str:
+           show_all: bool = False, recent_days: int = 7, untracked_only: bool = False, tag: str | None = None) -> str:
     units, wts, prs, sessions = _load(conn)
     if not units:
         from stoner import updates
         return t("기록 없음 → stoner sync 먼저 실행") + (f"\n↑ {notice}" if (notice := updates.notice(conn)) else "")
+    unit_tags = tags.by_unit(conn)
+    for u, unit in units.items():
+        unit["tags"] = unit_tags.get(u, [])
+    if tag:
+        name = tags.clean(tag)
+        units = {u: unit for u, unit in units.items() if name in unit["tags"]}
     root = root.rstrip("/") + "/"
     out: list[str] = []
 

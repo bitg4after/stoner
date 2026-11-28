@@ -348,6 +348,20 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if continued && event == "UserPromptSubmit" {
         return Err(Fail::Delegate);
     }
+    // relay 표시가 붙은 세션의 프롬프트 → 사용자 입력 턴이면 표시를 푸는 판정은 Python 이 함 (guard.on_prompt)
+    if event == "UserPromptSubmit"
+        && conn
+            .query_row(
+                "SELECT 1 FROM session_guard WHERE peer = 'relay' AND session_id IN \
+                 (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) LIMIT 1",
+                [session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+    {
+        return Err(Fail::Delegate);
+    }
     if event != "SessionEnd"
         && !continued
         && (ended.is_some()
@@ -517,6 +531,11 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
 }
 
 fn log_error(agent: &str, msg: &str) {
+    let mut rec = Map::new();
+    rec.insert("kind".into(), json!("hook-fail"));
+    rec.insert("where".into(), json!("hook-rs"));
+    rec.insert("msg".into(), json!(msg.chars().take(500).collect::<String>()));
+    incident(rec);
     let path = db::db_path()
         .parent()
         .map(|p| p.join("hook-errors.log"))
@@ -545,6 +564,108 @@ fn log_error(agent: &str, msg: &str) {
     {
         let _ = writeln!(f, "--- {ts} {agent} (stoner-hook)\n{msg}");
     }
+}
+
+// ---------------------------------------------------------------- 사건 (stoner/incident.py 와 같은 형식)
+
+const INCIDENT_FILE: &str = "incidents.jsonl";
+const INCIDENT_MAX_BYTES: u64 = 1024 * 1024;
+const SLOW_FLOOR_MS: f64 = 200.0; // 이보다 빠르면 기준값(설정)을 읽지도 않음
+const SLOW_DEFAULT_MS: f64 = 800.0; // incident.SETTINGS["incident_slow_hook_ms"]
+
+/// incidents.jsonl 에 한 줄 append (가리기·지문은 Python 이 읽을 때 함). 실패는 무시.
+/// incident._append 와 같은 방식: flock 을 잡고 크기를 본 뒤 돌리고, 기다리는 동안 다른 프로세스가 돌렸으면 새로 열어 씀.
+/// 한 줄을 write_all 한 번으로 씀 (O_APPEND → 동시에 써도 줄이 섞이지 않음)
+fn incident(mut rec: Map<String, Value>) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    let Some(dir) = db::db_path().parent().map(|p| p.to_path_buf()) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(INCIDENT_FILE);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs_f64() * 1000.0).round() / 1000.0)
+        .unwrap_or(0.0);
+    rec.insert("ts".into(), json!(now));
+    rec.insert("ver".into(), json!(env!("CARGO_PKG_VERSION")));
+    rec.insert("pid".into(), json!(std::process::id()));
+    let line = format!("{}\n", Value::Object(rec));
+    for _ in 0..3 {
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+        else {
+            return;
+        };
+        // SAFETY: 열린 파일의 fd 에 flock 만 부름. 파일을 닫으면 풀림
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return;
+        }
+        let (Ok(open_meta), Ok(path_meta)) = (f.metadata(), std::fs::metadata(&path)) else {
+            continue;
+        };
+        if open_meta.ino() != path_meta.ino() {
+            continue;
+        }
+        if open_meta.len() > INCIDENT_MAX_BYTES {
+            let _ = std::fs::rename(&path, dir.join(format!("{INCIDENT_FILE}.1")));
+            continue;
+        }
+        let _ = f.write_all(line.as_bytes());
+        return;
+    }
+}
+
+/// 느림 기준 (밀리초): 설정 incident_slow_hook_ms → 기본값. 0 이면 끔
+fn slow_limit_ms() -> f64 {
+    let path = db::db_path();
+    let read = || -> Option<f64> {
+        let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        conn.busy_timeout(std::time::Duration::from_millis(200)).ok()?;
+        let raw: rusqlite::types::Value = conn
+            .query_row("SELECT value FROM setting WHERE key = 'incident_slow_hook_ms'", [], |r| r.get(0))
+            .optional()
+            .ok()??;
+        let raw = match raw {
+            rusqlite::types::Value::Text(s) => s,
+            rusqlite::types::Value::Integer(i) => i.to_string(),
+            rusqlite::types::Value::Real(f) => f.to_string(),
+            _ => return None,
+        };
+        if raw.trim().is_empty() {
+            return None;
+        }
+        raw.trim().parse::<f64>().ok().map(|v| v.max(0.0))
+    };
+    read().unwrap_or(SLOW_DEFAULT_MS)
+}
+
+fn check_slow(raw: &[u8], ms: f64) {
+    if ms < SLOW_FLOOR_MS {
+        return;
+    }
+    // 이벤트 이름은 느릴 때만 다시 읽음 (평소 경로에서 큰 payload 를 두 번 파싱하지 않게)
+    let event = serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "?".into());
+    let event = event.as_str();
+    let limit = slow_limit_ms();
+    if limit == 0.0 || ms < limit {
+        return;
+    }
+    let mut rec = Map::new();
+    rec.insert("kind".into(), json!("slow"));
+    rec.insert("where".into(), json!("hook-rs"));
+    rec.insert("ms".into(), json!(ms.round() as i64));
+    rec.insert("limit".into(), json!(limit.round() as i64));
+    rec.insert("stage".into(), json!(event));
+    rec.insert("msg".into(), json!(format!("{event}={}", ms.round() as i64)));
+    incident(rec);
 }
 
 /// `python -I -m stoner.entry <args>` 에 payload 를 stdin 으로 다시 먹임 (None 이면 stdin 을 그대로 물려줌)
@@ -589,7 +710,13 @@ fn main() {
     }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
-    match std::panic::catch_unwind(|| run(agent, &raw)) {
+    let started = std::time::Instant::now();
+    let result = std::panic::catch_unwind(|| run(agent, &raw));
+    if let Ok(Ok(_)) = result {
+        // Python 으로 넘긴 경우는 Python hook 이 따로 잼
+        check_slow(&raw, started.elapsed().as_secs_f64() * 1000.0);
+    }
+    match result {
         Ok(Ok(Some(out))) => println!("{out}"),
         Ok(Ok(None)) => {}
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),

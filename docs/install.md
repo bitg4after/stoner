@@ -62,6 +62,23 @@ If you installed with `uv tool install -e …`, run `~/stoner/install.sh` once a
 - Removes the old uv tool install and repoints `~/.local/bin/stoner` to the new one
 - Settings such as the work folder and production branches live in the DB, so they carry over
 
+## Moving from a vendored copy
+
+If you installed from a copy of stoner kept inside another repo (for example a `tools/stoner` folder in a monorepo), `stoner update` cannot switch to this repo by itself: it only fast-forwards the branch that checkout follows, and the two histories are unrelated. `stoner update` prints a hint when it sees this. Move once with:
+
+```bash
+stoner update --source https://github.com/bitg4after/stoner.git   # clones into ~/stoner (--dir <folder> for another place)
+stoner update --source ~/stoner                                   # or use a checkout you already have
+```
+
+- Runs only in a terminal (it executes another source's `install.sh`, so an agent can't run it for you; the guard also asks). Shows the old and new source and asks before fetching anything, then clones the repo (an existing folder is used only if it is a clean clone of the same URL, and is fast-forwarded first), shows the commit and runs the new source's `install.sh`
+- Copies made before this command existed don't have `--source`: `git clone https://github.com/bitg4after/stoner.git ~/stoner && sh ~/stoner/install.sh` does the same
+- Reinstalls `~/.stoner/venv` from the new source and repoints `~/.stoner/src` and the skill links (`~/.claude/skills/stoner`, `~/.codex/skills/stoner`) — a skill link to the old copy, even a broken one, is replaced
+- Data (`~/.stoner/data`), settings, hooks, MCP, launchd jobs and keychain items stay as they are. The DB schema only adds tables and columns, so both versions can read it
+- After the move, `stoner update` follows `origin/main` of the new checkout. Restart agent sessions to reload the MCP server
+- Roll back: `sh <old source>/install.sh` (the old path is printed and kept in the `previous_source` setting)
+- If you had set a custom `dispatcher_command`, switch it to a preset (`stoner config set dispatcher_command preset:<tool>`); managed sessions need a built-in launch template
+
 ## Changing things later
 
 - Work folder: `stoner setup --root <folder>`
@@ -179,7 +196,7 @@ Three things that stay up or run often in every agent session are handled in Rus
 |---|---|---|---|
 | `stoner-hook` | `stoner hook <agent>` (every tool call) | recording an already-known session, created PRs, dropping the waiter, injecting pending messages | first record (finds the agent pid and version with ps), reviving an ended session, unexpected input |
 | `stoner-wait` | `stoner hook-wait claude` (starts at Claude Stop and waits up to 7 days) | the whole wait and wake | unexpected arguments or environment values |
-| `stoner-mcp` | `stoner mcp` (one per session) | initialize, tools/list, `inbox`, `ack`, `memo`, `memos`, `memo_edit`, `memo_done`, and `send` when no live non-Claude session exists | `who` (session liveness is decided in Python only), `status`, `report`, `search` (reads and updates the conversation search index), `send` that has to notify non-Claude sessions, error paths (missing memo, unknown tool, …) |
+| `stoner-mcp` | `stoner mcp` (one per session) | initialize, tools/list, `inbox`, `ack`, `memo`, `memos`, `memo_edit`, `memo_done`, and `send` when no live non-Claude session exists | `who` (session liveness is decided in Python only), `status`, `report`, `search` (reads and updates the conversation search index), `bug_draft`, `send` that has to notify non-Claude sessions, error paths (missing memo, unknown tool, …) |
 
 - All three pass the request to Python when the DB is missing or its schema version differs from the one they were built with → Python creates or migrates the DB, and Rust takes over from the next request
 - Strings and MCP tool definitions have one source: `src/stoner/shared/*.json`. Python reads them; Rust embeds them at build time
@@ -201,6 +218,16 @@ Measured (Apple M4 Pro macOS, medians):
 | hook-wait CPU (10 s of waiting) | 40–50 ms | 10 ms |
 
 Paths passed to Python (hook first record and revival, MCP `who` and `status`) take 5–40 ms longer, the cost of starting the Rust process first.
+
+## Reporting a problem
+
+stoner records errors and slow paths as *incidents* in `incidents.jsonl` in the data folder (hooks, MCP tools, listen, uncaught CLI errors; slow = hook ≥ 800 ms, MCP tool ≥ 3 s, one listen message or manage round ≥ 5 s — change with `incident_slow_hook_ms`, `incident_slow_mcp_ms`, `incident_slow_listen_ms`, 0 = off). `stoner doctor` lists the recent ones.
+
+- `stoner bug "what happened"` — builds a draft issue (version, commit, install kind, OS, Python, Rust native, agents, setting **names**, recent incidents, error lines from the logs), masks tokens, setting values, paths outside stoner, user/host names, emails, chat ids, wallets and ticket keys, also masks your own repo, folder and company names (worktree folders, `prod_guess` repos, your git email domain, plus `bug_mask_words`), saves it under `bug-drafts/` (last 30 kept) and prints the target repo and the full body. Press `y` to file it with `gh`, `e` to edit the draft first. Setting keys are listed only for known keys; dynamic ones are counted (`prod_guess.* (16)`). Agents running `stoner bug` (anything but `--dry-run`/`--list`/`--clear`) always get a permission prompt. If an issue for the same incident exists you are offered a comment instead. Without `gh` (or not logged in) a prefilled issue form opens in the browser.
+- `stoner bug --incident <fingerprint>` — report one incident shown by `doctor`. `--dry-run` only writes the draft. Outside a terminal (agents, scripts) only the draft is written; filing always needs a person.
+- `stoner bug --list [-v]` — incidents grouped by fingerprint; `stoner bug --clear <fingerprint>` marks one resolved.
+- Telegram: `/bug <text>` sends the masked draft with the target repo and the body (up to 2,500 chars, `[Show body]` for the rest; an agent's own description is shown separately) and `[File issue] [Show body] [Cancel]` (filing only on the button; an existing issue for the same incident is offered as `[Comment there]` instead). Drafts and gh calls run in a background thread of listen, `/bug` alone offers recent incidents. Agents can call the MCP tool `bug_draft`; the user still files. `stoner config set incident_notify new` posts each new incident once with a `[Report]` button.
+- Descriptions that look like a security problem are not filed; follow [SECURITY.md](../SECURITY.md). `bug_repo` changes the target repo (default `bitg4after/stoner`).
 
 ## Operating systems
 
