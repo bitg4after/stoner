@@ -1,8 +1,0 @@
-sequenceDiagram
-  participant C as Claude 세션
-  participant L as listen
-  participant U as 사용자
-  C->>L: 권한 확인 창 (hook 이 기록)
-  L->>U: 확인 내용 + [허용] [거부]
-  U->>L: 누름
-  L->>C: pane 에 키 입력

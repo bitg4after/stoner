@@ -2,7 +2,7 @@
 
 [English](architecture.md) · **한국어**
 
-stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스트, 컨테이너, 컴포넌트, 그리고 코드 수준 메모 몇 가지. 그림 하나는 질문 하나에만 답하고 상자는 아홉 개 안팎으로 둠. 나머지는 그림 밑 표에 있어 글만 읽어도 됨. 그림은 GitHub 가 그려 주는 Mermaid flowchart·sequence 이고 색은 C4 관례를 따름: 짙은 파랑은 사람, 파랑은 stoner 와 그 부품, 회색은 바깥 시스템. 그림 원본은 [docs/diagrams/](diagrams/) 에 한 벌만 있고, 이 문서와 README 에는 `scripts/sync_diagrams.py` 가 복사해 넣음 (원본을 고친 뒤 실행).
+stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스트, 컨테이너, 컴포넌트, 그리고 코드 수준 메모 몇 가지. 그림 하나는 질문 하나에만 답하고 상자는 아홉 개 안팎으로 둠. 나머지는 그림 밑 표에 있어 글만 읽어도 됨. 그림은 GitHub 가 그려 주는 Mermaid flowchart·sequence 이고 색은 C4 관례를 따름: 짙은 파랑은 사람, 파랑은 stoner 와 그 부품, 회색은 바깥 시스템.
 
 근거: `src/stoner`·`native/`·`scanner/`·`contracts/agentnet/` 의 코드와 [docs/spec](spec/) 규격. 이 문서와 규격이 다르면 규격과 코드가 맞음.
 
@@ -10,31 +10,7 @@ stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스�
 
 누가 stoner 를 쓰고, stoner 가 무엇과 이야기하는가. 여기서 stoner 는 상자 하나이고, 그 안은 다음 그림에서 봄.
 
-<!-- diagram:context -->
-```mermaid
-flowchart LR
-  dev["개발자<br/>[사람]"]:::person
-  agents["코딩 에이전트<br/>Claude Code · Codex"]:::ext
-  stoner["<b>stoner</b><br/>에이전트 작업의 로컬 SSOT"]:::sys
-  code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
-  term["터미널 도구<br/>cmux · herdr · tmux …"]:::ext
-  chain["EVM 체인<br/>agentnet, 선택"]:::ext
-
-  dev -->|"CLI · TUI"| stoner
-  dev -.->|"평소처럼 직접 사용"| agents
-  dev -->|대화| chat
-  agents <-->|"hook · MCP"| stoner
-  chat <-->|"요청 · 답"| stoner
-  stoner -->|"상태 읽기"| code
-  stoner -->|"세션 열기"| term
-  stoner <-->|봉투| chain
-  classDef person fill:#08427b,stroke:#052e56,color:#fff
-  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
-  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
-  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
-```
-<!-- /diagram -->
+그림은 README 에 있음: [stoner 는 어떤 시스템인가](../README.ko.md#stoner-는-어떤-시스템인가).
 
 | 요소 | stoner 와의 관계 |
 |---|---|
@@ -51,7 +27,6 @@ flowchart LR
 
 따로 실행되거나 따로 배포되는 단위. 그림이 답하는 질문은 "이 PC 에서 무엇이 돌고, 서로 어디서 만나나" — 전부 SQLite 파일 하나에서 만남. 경계 안은 내 OS 사용자로 돔. 그림에서 뺀 것은 표에 있음: 대기자는 hook 과, watchdog 은 listen 과 한 상자로 그렸고, 스캐너·검색 색인·Slack relay·agentnet 컨트랙트는 그리지 않음.
 
-<!-- diagram:containers -->
 ```mermaid
 flowchart LR
   agents["에이전트 세션<br/>Claude Code · Codex"]:::ext
@@ -77,7 +52,6 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style local fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
-<!-- /diagram -->
 
 | 컨테이너 | 형태 | 띄우는 주체 | 메모 |
 |---|---|---|---|
@@ -121,7 +95,6 @@ flowchart LR
 
 Rust 바이너리와 Python 이 일을 나누는 방식: 자주 도는 경로만 Rust 가 맡고 나머지는 Python 에 넘김 ([6절](#6-코드-수준-메모) 참고).
 
-<!-- diagram:rust -->
 ```mermaid
 flowchart LR
   subgraph native["native/ · Rust"]
@@ -142,13 +115,11 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style native fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
-<!-- /diagram -->
 
 ## 4. 주요 흐름
 
 ### 4.1 다른 세션에 메시지 보내기
 
-<!-- diagram:flow-message -->
 ```mermaid
 sequenceDiagram
   participant A as 세션 A
@@ -161,7 +132,6 @@ sequenceDiagram
   B->>DB: ack accepted … completed
   B->>DB: send --reply
 ```
-<!-- /diagram -->
 
 - 받는 세션은 hook 기록(`session_worktree`)으로 정함. 그래서 `ticket:ABC-1` 은 그 티켓에서 일한 세션에 닿음
 - 일하는 중인 세션은 대기자가 필요 없음: 다음 hook 이 메시지를 컨텍스트로 넣어 줌
@@ -169,7 +139,6 @@ sequenceDiagram
 
 ### 4.2 Telegram·Slack 으로 온 요청
 
-<!-- diagram:flow-request -->
 ```mermaid
 sequenceDiagram
   participant U as 사용자
@@ -184,7 +153,6 @@ sequenceDiagram
   D->>L: 요청에 답장
   L-->>U: 같은 스레드로 답, 👍
 ```
-<!-- /diagram -->
 
 화살표는 전부 stoner.db 를 거침 (요청은 `inbound`, 답은 `outbound` 로 남음). 살아 있는 dispatcher 가 없으면 listen 이 `dispatcher_cwd` 에서 `dispatcher_command` 로 띄움. dispatcher 의 handoff 에는 사용자 원문이 붙고, 새 작업 세션은 같은 터미널 도구로 열림. 규격: [ingress v1](spec/ingress-v1.md).
 
@@ -194,7 +162,6 @@ sequenceDiagram
 
 ### 4.4 권한 확인 원격 답변
 
-<!-- diagram:flow-remote-answer -->
 ```mermaid
 sequenceDiagram
   participant C as Claude 세션
@@ -205,7 +172,6 @@ sequenceDiagram
   U->>L: 누름
   L->>C: pane 에 키 입력
 ```
-<!-- /diagram -->
 
 - `PermissionRequest` hook 이 확인 창을 기록(`remote_ask`)하고, 몇 초 뒤에도 열려 있으면 `Notification` hook 이 줄에 올림
 - dispatcher 가 살아 있으면 요약은 dispatcher 가 쓰고 버튼은 stoner 가 붙임

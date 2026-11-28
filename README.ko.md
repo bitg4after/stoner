@@ -23,7 +23,6 @@ Claude Code 와 Codex 세션 여러 개로 티켓 여러 개를 동시에 진행
 
 stoner 는 내 PC 에서 코딩 에이전트(Claude Code·Codex) **옆에서** 도는 작은 시스템. 따로 서버를 두지 않음. 모든 에이전트 세션이 hook 으로 SQLite DB 하나에 기록을 남기고, CLI·TUI·report·에이전트의 MCP 도구가 모두 같은 DB 를 읽고 씀. 이 DB 가 "무슨 일이 어디서, 어느 세션이, 어디까지 하고 있는가" 의 SSOT(single source of truth).
 
-<!-- diagram:context -->
 ```mermaid
 flowchart LR
   dev["개발자<br/>[사람]"]:::person
@@ -47,7 +46,6 @@ flowchart LR
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
 ```
-<!-- /diagram -->
 
 ### 구성 요소
 
