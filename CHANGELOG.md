@@ -180,6 +180,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
   - Falls back to the previous rule (no end recorded + recorded pid alive) when the files or `ps`/`lsof` are unavailable
 - `stoner scan` without `--json` always crashed with `UnboundLocalError` (a loop variable shadowed the translation function `t`)
 
+### Changed
+- `/run` code messages are easier to copy on a phone: the run, allow and deny commands each go in their own code block holding only the command (Telegram's copy button on the block copies just the command). Still no approval button — the code must be typed or pasted
+
 ## [0.1.1] - 2026-11-06
 
 ### Added

@@ -113,8 +113,10 @@ _EN = {
     "내용 (전체 {n}줄):": "content (all {n} lines):",
     "내용 앞부분 ({shown}/{n}줄) — 전체는 첨부 파일로 확인:": "start of the content ({shown}/{n} lines) — see the attached file for all of it:",
     "내용 (이어서 {i}/{n}):": "content (continued {i}/{n}):",
-    "#{id} 내용을 확인한 뒤 실행하려면 이 대화에 입력:": "#{id} after checking the content, type this here to run it:",
-    "만료 {at} · 취소 `/run cancel {id}`": "expires {at} · cancel `/run cancel {id}`",
+    "#{id} 내용을 확인한 뒤 실행하려면 아래 명령을 복사해 이 대화에 입력:":
+        "#{id} after checking the content, copy the command below and send it here to run it:",
+    "만료 {at}": "expires {at}",
+    "취소: `/run cancel {id}`": "cancel: `/run cancel {id}`",
     "{n}분": "{n} min", "{n}초": "{n}s",
     "#{id} 코드 무효: {why}": "#{id} code void: {why}",
     "만료": "expired", "취소됨": "cancelled",
@@ -575,6 +577,12 @@ def _plain(text: str) -> str:
     return text.replace("`", "'")
 
 
+def copyable(command: str) -> str:
+    """명령 한 줄만 담은 코드 블록. Telegram 은 <pre> 에 복사 버튼을 달고, 눌러도 명령만 복사됨 (Slack 도 블록 하나).
+    코드·ID 처럼 숫자·영문만 넣음 — 보내지는 않으므로 직접 입력 검증은 그대로."""
+    return "```\n" + command + "\n```"
+
+
 def _fence(body: str) -> str:
     return "```\n" + body.replace("```", "`​``") + "\n```"
 
@@ -639,8 +647,9 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
     first = "\n".join([*head, "", bodies[0]])
     # 머리와 첫 토막이 한 글에 안 들어가면 (경로가 아주 긴 경우 등) 머리만 먼저
     posts = [first, *bodies[1:]] if len(first) <= POST_MAX else ["\n".join(head)[:POST_MAX], *bodies]
-    code = "\n".join([t("#{id} 내용을 확인한 뒤 실행하려면 이 대화에 입력:", id=pin.id), f"`/run {pin.code}`",
-                      t("만료 {at} · 취소 `/run cancel {id}`", at=_clock(pin.expires_at), id=pin.id)])
+    code = "\n".join([t("#{id} 내용을 확인한 뒤 실행하려면 아래 명령을 복사해 이 대화에 입력:", id=pin.id),
+                      copyable(f"/run {pin.code}"), t("만료 {at}", at=_clock(pin.expires_at)),
+                      t("취소: `/run cancel {id}`", id=pin.id)])
     return posts, code
 
 
