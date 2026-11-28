@@ -63,7 +63,7 @@ def test_reply_to_a_stoner_message_names_its_id_sender_and_text(conn):
     m = route(conn, reply(1, "응 진행해줘", ext))
     first, rest = m.body.split("\n", 1)
     when = time.strftime("%m-%d %H:%M", time.localtime(500.0))
-    assert first == f'[답장 → #{mid} · dispatcher · {DISP[:8]} 가 {when} 에 보낸 글 "agentnet 으로 Hello, World 를 다시 보낼까요?"]'
+    assert first == f'[답장 → #{mid} · 📮 dispatcher · {DISP[:8]} 가 {when} 에 보낸 글 "agentnet 으로 Hello, World 를 다시 보낼까요?"]'
     assert rest == "응 진행해줘" and m.reply_to == mid and m.sender == "external:telegram"
     # 받는 세션이 보는 글(hook 주입·깨우기)과 MCP inbox 에 그대로 보임
     with conn:
@@ -259,6 +259,6 @@ def test_english_context_has_no_korean(conn, monkeypatch):
     with conn:
         conn.execute("UPDATE remote_ask SET kind = 'permission'")  # 질문 글의 답장은 그 세션 입력창으로 가므로 권한 확인으로
     heads.append(route(conn, reply(2, "why", f"{CHAT}:777")).body.splitlines()[0])
-    assert heads[0].startswith(f"[reply to → #{mid} · sent by dispatcher") and 'quoted "again"]' in heads[0]
+    assert heads[0].startswith(f"[reply to → #{mid} · sent by 📮 dispatcher") and 'quoted "again"]' in heads[0]
     for head in heads:
         assert not re.search("[가-힣]", head), head

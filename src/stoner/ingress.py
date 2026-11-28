@@ -686,9 +686,12 @@ LABEL_MAX = 24
 
 def _sender_label(conn, sender: str) -> str:
     """서명에 쓸 짧은 이름: "<맡은 역할 또는 세션 제목(잘라서)> · <세션 ID 앞 8자>" — 채널에서 어느 세션인지 바로 보이게.
+    dispatcher 역할은 "📮 dispatcher" 로 표시.
     역할·제목이 없으면 ID 앞 8자만, 세션이 아닌 발신자(stoner 등)는 그대로."""
     row = conn.execute("SELECT role FROM session_role WHERE session_id = ? ORDER BY role", (sender,)).fetchone()
     name = row[0] if row else None
+    if name == ROLE:
+        name = f"📮 {ROLE}"  # 처음 보는 사람도 '요청을 받아 나눠 주는 창구' 로 알아보게
     if not name:
         row = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sender,)).fetchone()
         title = " ".join(row[0].split()) if row and row[0] else ""

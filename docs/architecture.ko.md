@@ -17,11 +17,13 @@ stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스�
 | 개발자 | 유일한 사용자. 현황을 보고, 채널 알림을 받고, 지우거나 돈이 드는 일은 직접 승인 |
 | 코딩 에이전트 | hook 으로 stoner 에 기록을 남기고, MCP 도구·스킬로 stoner 를 쓰고, stoner 로부터 메시지를 받음 |
 | git·GitHub·Jira | 코드·PR·티켓의 원천. stoner 는 상태를 복사해 올 뿐 PR·티켓을 바꾸지 않음 |
-| Telegram / Slack | 터미널 앞에 없을 때 stoner 에 닿는 선택 수단 |
+| 채널 (Telegram·Slack …) | 터미널 앞에 없을 때 stoner 에 닿는 선택 수단 |
 | 터미널 도구 | dispatcher·작업 세션을 열고, pane 으로 이동하거나 입력할 때 씀 |
 | EVM 체인 | 선택 기능 agentnet 의 주소록·우체국 |
 | 다른 사람 | Slack relay 나 agentnet 으로만, 그리고 사용자가 승인한 뒤에만 닿음 (그림에 없음) |
 | macOS 서비스 | launchd 가 sync·listen·watchdog·정기 보고서를 돌리고, 키체인이 채널 토큰과 agentnet 키를 보관 (그림에 없음) |
+
+📮 **dispatcher** — 요청 접수창구 ([역할](channels.ko.md#dispatcher-역할))
 
 ## 2. 컨테이너
 
@@ -39,7 +41,7 @@ flowchart LR
     listen["listen + watchdog<br/>launchd"]:::box
   end
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["채널<br/>Telegram · Slack …"]:::ext
 
   agents <-->|"이벤트 · 깨우기"| hook --> db
   agents -->|도구| mcp --> db
