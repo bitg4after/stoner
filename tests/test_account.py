@@ -238,6 +238,27 @@ def test_login_in_another_session_resolves(conn, tmp_path, monkeypatch):
     assert sent and sent[0].startswith("✅")
 
 
+def test_unchanged_logged_out_status_does_not_realert_after_sessions_recover(conn, tmp_path, monkeypatch):
+    # 데스크톱 앱 세션은 정상인데 CLI 만 로그아웃 → 알림·풀림이 확인 주기마다 반복되던 문제
+    st = Status(logged_in=False, expires_at=None)
+    sent, _ = run(conn, 1000.0, st)
+    assert len(sent) == 1 and "[로그인 만료]" in sent[0]
+    other = transcript(tmp_path, "s9", [
+        {"type": "assistant", "timestamp": "1970-01-01T00:20:00Z", "message": {"content": []}}])
+    monkeypatch.setattr(account, "transcript_of", lambda sid: other if sid == "s9" else None)
+    session("s9", now=1100.0)
+    sent, _ = run(conn, 1300.0, st)
+    assert sent and sent[0].startswith("✅") and account.blocked(conn) is None
+    calls = st.calls
+    assert run(conn, 1700.0, st)[0] == [] and st.calls == calls + 1  # 같은 결과로는 다시 안 알림
+    assert account.blocked(conn) is None
+    st.value = {"logged_in": True, "expires_at": FUTURE}  # 다시 로그인
+    run(conn, 2100.0, st)
+    st.value = {"logged_in": False, "expires_at": None}  # 그 뒤 로그아웃은 새로 알림
+    sent, _ = run(conn, 2500.0, st)
+    assert len(sent) == 1 and "[로그인 만료]" in sent[0]
+
+
 def test_dispatcher_alerts_count_from_recovery(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(ingress, "nudge", lambda c, sid, n: "cmux")
     session("disp")

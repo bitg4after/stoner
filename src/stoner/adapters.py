@@ -200,14 +200,35 @@ class Term(NamedTuple):
     id: str
 
 
-def terminal_of(pid: int | None, session_id: str) -> Term | None:
+def herdr_panes(session_id: str) -> list[str]:
+    """그 세션일 수 있는 herdr pane (세션 ID 자체 → 이어지기 전 옛 ID 순).
+    백그라운드로 옮긴 세션(--fork-session)은 herdr 가 실제 pane 을 옛 ID 로 기억하고, 새 ID 는 다른 대화를 보는
+    pane 에 붙어 있는 일이 있음 → 새 ID 의 pane 이 있어도 옛 ID 의 pane 을 버리지 않음."""
+    agents = herdr_agents()
+    conn = store.connect()
+    try:
+        old = [r[0] for r in conn.execute(
+            "WITH RECURSIVE prev(id) AS (SELECT session_id FROM agent_session WHERE continued_in = ?1 "
+            "UNION SELECT a.session_id FROM agent_session a JOIN prev ON a.continued_in = prev.id) SELECT id FROM prev",
+            (session_id,))]
+    finally:
+        conn.close()
+    panes = [(agents.get(sid) or {}).get("pane_id") for sid in (session_id, *old)]
+    return list(dict.fromkeys(p for p in panes if p))
+
+
+def terminal_of(pid: int | None, session_id: str, pick=None) -> Term | None:
     """세션이 도는 터미널. 프로세스 tty 로 cmux 탭을 먼저 찾고, 없으면 herdr pane (herdr 안 세션은 tty 가
-    herdr pane 것이라 cmux 탭과 안 맞음). 둘 다 못 찾으면 None."""
+    herdr pane 것이라 cmux 탭과 안 맞음). 둘 다 못 찾으면 None.
+    herdr pane 후보가 여럿이고 pick(Term → bool)을 주면 pick 이 맞다는 pane 하나만 (못 고르면 None)."""
     surface = cmux_surface_of(pid)
     if surface:
         return Term("cmux", surface)
-    pane = (herdr_agents().get(session_id) or {}).get("pane_id")
-    return Term("herdr", pane) if pane else None
+    terms = [Term("herdr", pane) for pane in herdr_panes(session_id)]
+    if len(terms) > 1 and pick:
+        terms = [x for x in terms if pick(x)]
+        return terms[0] if len(terms) == 1 else None
+    return terms[0] if terms else None
 
 
 def cmux_locate(surface: str) -> dict | None:
