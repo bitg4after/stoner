@@ -154,6 +154,9 @@ _EN = {
         "do not ask (also deletes the data folder unless --keep-data)",
     "데이터 폴더(~/.stoner/data)는 남김": "keep the data folder (~/.stoner/data)",
     "받지 않고 새 버전이 있는지만 확인": "only check whether a new version exists, without pulling",
+    "다른 소스로 옮겨 설치 (예: 다른 레포 안 사본 → 독립 레포). URL 이면 --dir(기본 ~/stoner)에 clone":
+        "reinstall from another source (e.g. a copy inside another repo → the standalone repo). A URL is cloned into --dir (default ~/stoner)",
+    "--source 가 URL 일 때 clone 할 폴더 (기본 ~/stoner)": "folder to clone into when --source is a URL (default ~/stoner)",
     "연습용 환경: start 로 만들고, 그 안에서 stoner 명령 실행 (예: practice clean --apply), end 로 지움":
         "practice environment: start builds it, run stoner commands inside it (e.g. practice clean --apply), end removes it",
     "에이전트(Claude·Codex)와 함께 설치부터 report·clean 까지 따라 해 보는 튜토리얼 세션":
@@ -923,6 +926,9 @@ def main() -> None:
     upd = sub.add_parser("update", help=t("소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)"))
     upd.add_argument("--check", action="store_true", help=t("받지 않고 새 버전이 있는지만 확인"))
     upd.add_argument("--quiet", action="store_true")
+    upd.add_argument("--source", metavar="URL|PATH",
+                     help=t("다른 소스로 옮겨 설치 (예: 다른 레포 안 사본 → 독립 레포). URL 이면 --dir(기본 ~/stoner)에 clone"))
+    upd.add_argument("--dir", help=t("--source 가 URL 일 때 clone 할 폴더 (기본 ~/stoner)"))
     un = sub.add_parser("uninstall", aliases=["remove"],
                         help=t("hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음"))
     un.add_argument("--yes", action="store_true", help=t("묻지 않고 진행 (데이터 폴더도 지움, --keep-data 와 같이 쓰면 남김)"))
@@ -1112,6 +1118,8 @@ def main() -> None:
             from stoner import updates
             raise SystemExit(updates.run_check(args.quiet))
         from stoner import lifecycle
+        if args.source:
+            raise SystemExit(lifecycle.switch_source(args.source, args.dir))
         raise SystemExit(lifecycle.update())
     elif args.command in ("uninstall", "remove"):
         from stoner import lifecycle

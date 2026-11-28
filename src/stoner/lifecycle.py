@@ -63,6 +63,28 @@ _EN = {
     "- Slack 키체인 항목 (있으면 따로 물음)": "- Slack keychain items (asked separately if present)",
     "- {home} (실행 환경·Rust 바이너리·소스 링크, Rust 자체는 남김)": "- {home} (runtime, Rust binaries, source link; Rust itself is kept)",
     "남김 (안에 다른 파일 있음): {path}": "kept (other files inside): {path}",
+    "소스가 다른 레포({top})의 하위 폴더임 → 독립 stoner 레포로 옮기려면: stoner update --source {url}":
+        "the source is a subfolder of another repo ({top}) → to move to the standalone stoner repo: stoner update --source {url}",
+    "{path} 가 이미 있는데 {url} 의 clone 이 아님 → --dir 로 다른 폴더를 주거나 직접 확인":
+        "{path} already exists and is not a clone of {url} → pass another folder with --dir or check it yourself",
+    "{path} 에 커밋 안 한 변경이 있음 → 정리한 뒤 다시 실행": "{path} has uncommitted changes → clean it up and retry",
+    "받기 실패: git clone {url} {path}": "clone failed: git clone {url} {path}",
+    "{path} 는 stoner 소스가 아님 (install.sh·pyproject.toml·src/stoner 필요)":
+        "{path} is not a stoner source (needs install.sh, pyproject.toml and src/stoner)",
+    "이미 이 소스로 설치됨: {path}": "already installed from this source: {path}",
+    "소스 옮기기: {old} → {new}": "switching source: {old} → {new}",
+    "  데이터(~/.stoner/data)·설정·hook·MCP·launchd 는 그대로 쓰고, 실행 환경만 새 소스로 다시 설치함":
+        "  data (~/.stoner/data), settings, hooks, MCP and launchd stay; only the runtime is reinstalled from the new source",
+    "  되돌리기: sh {old}/install.sh": "  to roll back: sh {old}/install.sh",
+    "옮길까? [y/N] ": "Switch? [y/N] ",
+    "--source 는 다른 곳의 install.sh 를 실행함 → 터미널에서 직접 실행해 확인해 주세요":
+        "--source runs install.sh from somewhere else → run it yourself in a terminal to confirm",
+    "  {url} 에서 받음 ({how})": "  fetching from {url} ({how})",
+    "이미 있는 clone 을 최신으로": "updating the existing clone",
+    "새로 clone": "fresh clone",
+    "옮기지 않음": "not switched",
+    "최신으로 받지 못함 (git -C {path} pull --ff-only) → 직접 확인": "could not update (git -C {path} pull --ff-only) → check it yourself",
+    "  설치할 커밋: {commit}": "  installing commit: {commit}",
 }
 t = i18n.translator(_EN)
 
@@ -71,6 +93,9 @@ PLIST_GLOB = "dev.stoner.*.plist"
 # update_channel=release: 이 패턴의 가장 새 태그가 설치된 사본의 서명자 목록으로 SSH 서명 확인될 때만 받음 (보안 #22).
 # 목록은 받기 전 지금 설치된 쪽 파일을 씀 → upstream 이 목록을 같이 바꿔도 통하지 않음
 RELEASE_TAGS = "v*"
+# stoner update --source 의 기본 위치·안내에 쓰는 독립 레포 (다른 레포 안에 복사해 둔 사본에서 옮길 때)
+STANDALONE_URL = "https://github.com/bitg4after/stoner.git"
+PREVIOUS_SOURCE = "previous_source"  # 옮기기 전 소스 경로 (되돌리기 안내용)
 ALLOWED_SIGNERS = "scripts/allowed_signers"
 # 받기 전에 따로 보여 주는 파일: hook 은 모든 도구 호출마다, 설치·Rust 는 update 가 바로 실행함
 SENSITIVE = re.compile(r"^(native|scanner)/|(^|/)(hook[^/]*|install[^/]*)$")
@@ -234,6 +259,9 @@ def update() -> int:
         print(t("{branch} 브랜치에 upstream 이 없음 → git -C {src} branch -u origin/<브랜치> 후 다시 실행", branch=branch, src=SRC))
         return 1
     print(t("소스: {src} ({branch} ← {upstream})", src=SRC, branch=branch, upstream=upstream))
+    if top := vendored_top():
+        print(t("소스가 다른 레포({top})의 하위 폴더임 → 독립 stoner 레포로 옮기려면: stoner update --source {url}",
+                top=top, url=STANDALONE_URL))
     conn = store.connect()
     before, why = fetch_update(conn)
     conn.close()
@@ -276,6 +304,83 @@ def update() -> int:
     subprocess.run([sys.executable, "-c", "from stoner import stale, store\n"
                     "for line in stale.report(store.connect()): print(line)"])
     return 0
+
+
+def vendored_top() -> Path | None:
+    """소스가 다른 레포 안에 복사해 둔 사본(레포 루트가 소스 폴더보다 위)이면 그 레포 루트."""
+    top = _git("rev-parse", "--show-toplevel")
+    return Path(top) if top and Path(top).resolve() != SRC.resolve() else None
+
+
+def _same_url(a: str, b: str) -> bool:
+    def norm(u: str) -> str:
+        u = u.strip().rstrip("/")
+        return u[:-4] if u.endswith(".git") else u
+    return norm(a) == norm(b)
+
+
+def _is_source(path: Path) -> bool:
+    pyproject = path / "pyproject.toml"
+    return ((path / "install.sh").is_file() and (path / "src/stoner/__init__.py").is_file()
+            and pyproject.is_file() and 'name = "stoner"' in pyproject.read_text())
+
+
+def switch_source(source: str, dest: str | None = None) -> int:
+    """다른 소스로 옮겨 설치 (stoner update --source). source 가 로컬 폴더면 그대로, 아니면 git URL 로 보고 dest(기본 ~/stoner)에 clone.
+    dest 가 이미 있으면 같은 URL 의 깨끗한 clone 일 때만 받아(ff) 씀. 새 소스의 install.sh 를 실행해 ~/.stoner/venv 를 다시 설치하고
+    ~/.stoner/src·스킬 링크를 새 소스로 바꿈 (setup). 데이터·설정은 그대로. 옛 소스 경로는 설정 previous_source 에 남김.
+    다른 곳의 코드를 실행하고 stoner(hook·guard) 자체를 바꿔 끼우므로 터미널에서 사람이 확인할 때만 진행 (받기 전에 물음)."""
+    if not sys.stdin.isatty():
+        print(t("--source 는 다른 곳의 install.sh 를 실행함 → 터미널에서 직접 실행해 확인해 주세요"))
+        return 1
+    local = Path(source).expanduser()
+    is_url = not local.is_dir()
+    new = local.resolve() if not is_url else (Path(dest).expanduser() if dest else Path.home() / "stoner").resolve()
+    reuse = False
+    if is_url and new.exists():
+        origin = run(["git", "-C", str(new), "remote", "get-url", "origin"])
+        if not origin or not _same_url(origin, source):
+            print(t("{path} 가 이미 있는데 {url} 의 clone 이 아님 → --dir 로 다른 폴더를 주거나 직접 확인", path=new, url=source))
+            return 1
+        if run(["git", "-C", str(new), "status", "--porcelain"]):
+            print(t("{path} 에 커밋 안 한 변경이 있음 → 정리한 뒤 다시 실행", path=new))
+            return 1
+        reuse = True
+    if not is_url and not _is_source(new):
+        print(t("{path} 는 stoner 소스가 아님 (install.sh·pyproject.toml·src/stoner 필요)", path=new))
+        return 1
+    if new == SRC.resolve():
+        print(t("이미 이 소스로 설치됨: {path}", path=new))
+        return 0
+    print(t("소스 옮기기: {old} → {new}", old=SRC, new=new))
+    if is_url:
+        print(t("  {url} 에서 받음 ({how})", url=source, how=t("이미 있는 clone 을 최신으로") if reuse else t("새로 clone")))
+    print(t("  데이터(~/.stoner/data)·설정·hook·MCP·launchd 는 그대로 쓰고, 실행 환경만 새 소스로 다시 설치함"))
+    print(t("  되돌리기: sh {old}/install.sh", old=SRC))
+    if input(t("옮길까? [y/N] ")).strip().lower() != "y":
+        print(t("옮기지 않음"))
+        return 1
+    if reuse:
+        if subprocess.run(["git", "-C", str(new), "pull", "--ff-only", "--quiet"]).returncode != 0:
+            print(t("최신으로 받지 못함 (git -C {path} pull --ff-only) → 직접 확인", path=new))
+            return 1
+    elif is_url:
+        if subprocess.run(["git", "clone", "--quiet", "--", source, str(new)]).returncode != 0:
+            print(t("받기 실패: git clone {url} {path}", url=source, path=new))
+            return 1
+    if not _is_source(new):
+        print(t("{path} 는 stoner 소스가 아님 (install.sh·pyproject.toml·src/stoner 필요)", path=new))
+        if is_url and not reuse:
+            shutil.rmtree(new)  # 방금 받은 것만 지움
+        return 1
+    commit = run(["git", "-C", str(new), "log", "-1", "--format=%h %s"])
+    if commit:
+        print(t("  설치할 커밋: {commit}", commit=commit))
+    conn = store.connect()
+    store.set_setting(conn, PREVIOUS_SOURCE, str(SRC))
+    conn.commit()
+    conn.close()
+    return subprocess.run(["sh", str(new / "install.sh")]).returncode
 
 
 def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
