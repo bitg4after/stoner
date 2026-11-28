@@ -102,7 +102,8 @@ _IRREVERSIBLE = re.compile(
     r"|\bkubectl\s+(?:apply|delete|patch|replace|scale|rollout|edit|create|annotate|label)\b"
     r"|\bterraform\s+(?:apply|destroy|import|state\s+(?:rm|mv))\b|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
-_STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset))\b")
+_STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset)"
+                             r"|update\b[^\n;|&]*--source)\b")
 _STONER_UNGUARD = re.compile(r"\bstoner\s+guard\b[^\n;|&]*--off\b")
 # 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
 # 실제 호출 시점이 아니라 hook 이 보는 명령 글자로 막음
@@ -110,7 +111,8 @@ _STONER_RUN = re.compile(r"\bstoner\s+run\s+request\b")
 # 모든 세션에 적용 (표시 없어도): 신뢰 판정(허용 사용자·승인 상태·실행 명령)이 같은 사용자 권한으로 쓸 수 있는 DB 값이라,
 # 세션 하나가 DB·설정을 고치면 권한 확인 창 밖(다른 세션·외부 채널·launchd 의 listen)으로 번짐 (보안 #14)
 _STONER_SELF = re.compile(r"\bstoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
-                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault))\b")  # agentnet: 키·체인·승인을 바꾸는 명령
+                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault)"  # agentnet: 키·체인·승인을 바꾸는 명령
+                          r"|update\b[^\n;|&]*--source)\b")  # 다른 곳의 install.sh 로 stoner 자체를 바꿔 끼움
 _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
 # DB·로그 내용을 읽어 주는 stoner 명령 (query.py·trail.tail). dispatcher 가 아닌 세션: 표시가 붙었으면 차단, 아니면 확인
 _STONER_DATA_READ = re.compile(r"\bstoner\s+(?:query\b|log\b[^\n;|&]*?\s--file\b)")

@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from stoner import git_scan, hooks_install, install, lifecycle, setup
 
 
@@ -335,7 +337,16 @@ def _source(path: Path, marker: str = "") -> Path:
     return path
 
 
-def test_switch_source_clones_url_and_runs_its_install(tmp_path, monkeypatch):
+@pytest.fixture
+def tty_yes(monkeypatch):
+    """터미널에서 y 로 답함 (--source 는 터미널에서만 진행)."""
+    answers = []
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answers.pop(0) if answers else "y")
+    return answers
+
+
+def test_switch_source_clones_url_and_runs_its_install(tmp_path, monkeypatch, tty_yes):
     """URL 을 주면 --dir 에 clone 하고 그 install.sh 를 실행, 옛 소스 경로를 previous_source 에 남김."""
     from stoner import store
     upstream = _source(repo(tmp_path / "upstream"), "new")
@@ -350,7 +361,7 @@ def test_switch_source_clones_url_and_runs_its_install(tmp_path, monkeypatch):
     assert store.get_setting(store.connect(), lifecycle.PREVIOUS_SOURCE, "") == str(old)
 
 
-def test_switch_source_refuses_foreign_or_dirty_dest(tmp_path, monkeypatch, capsys):
+def test_switch_source_refuses_foreign_or_dirty_dest(tmp_path, monkeypatch, capsys, tty_yes):
     upstream = _source(repo(tmp_path / "upstream"))
     git("add", ".", cwd=upstream)
     git("commit", "-qm", "i", cwd=upstream)
@@ -367,7 +378,7 @@ def test_switch_source_refuses_foreign_or_dirty_dest(tmp_path, monkeypatch, caps
     assert lifecycle.switch_source(upstream.as_uri(), str(dest)) == 0
 
 
-def test_switch_source_local_folder_checks(tmp_path, monkeypatch):
+def test_switch_source_local_folder_checks(tmp_path, monkeypatch, tty_yes):
     old = _source(tmp_path / "old")
     monkeypatch.setattr(lifecycle, "SRC", old)
     monkeypatch.chdir(tmp_path)
@@ -376,6 +387,58 @@ def test_switch_source_local_folder_checks(tmp_path, monkeypatch):
     assert lifecycle.switch_source(str(old)) == 0 and not (tmp_path / "installed.txt").exists()  # 이미 이 소스
     assert lifecycle.switch_source(str(_source(tmp_path / "new"))) == 0
     assert (tmp_path / "installed.txt").read_text().strip() == "new"
+
+
+def test_switch_source_needs_a_terminal(tmp_path, monkeypatch, capsys):
+    """에이전트 Bash 처럼 터미널이 아니면 받지도 실행하지도 않음 (다른 곳의 install.sh 를 실행하므로)."""
+    monkeypatch.setattr(lifecycle, "SRC", _source(tmp_path / "old"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert lifecycle.switch_source(str(_source(tmp_path / "new"))) == 1
+    assert not (tmp_path / "installed.txt").exists() and "터미널" in capsys.readouterr().out
+
+
+def test_switch_source_asks_before_cloning(tmp_path, monkeypatch, tty_yes):
+    upstream = _source(repo(tmp_path / "upstream"))
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "i", cwd=upstream)
+    monkeypatch.setattr(lifecycle, "SRC", _source(tmp_path / "old"))
+    monkeypatch.chdir(tmp_path)
+    tty_yes.append("n")
+    assert lifecycle.switch_source(upstream.as_uri(), str(tmp_path / "stoner")) == 1
+    assert not (tmp_path / "stoner").exists()  # n 이면 clone 도 안 함
+
+
+def test_switch_source_updates_an_existing_clone(tmp_path, monkeypatch, tty_yes):
+    upstream = _source(repo(tmp_path / "upstream"), "new")
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "i", cwd=upstream)
+    dest = tmp_path / "stoner"
+    git("clone", "-q", upstream.as_uri(), str(dest), cwd=tmp_path)
+    (upstream / "NEWER").write_text("x")
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "newer", cwd=upstream)
+    monkeypatch.setattr(lifecycle, "SRC", _source(tmp_path / "old"))
+    monkeypatch.chdir(tmp_path)
+    assert lifecycle.switch_source(upstream.as_uri(), str(dest)) == 0
+    assert (dest / "NEWER").exists()  # 오래된 clone 을 그대로 설치하지 않고 받아서 씀
+
+
+def test_switch_source_url_is_not_read_as_a_git_option(tmp_path, monkeypatch, tty_yes):
+    monkeypatch.setattr(lifecycle, "SRC", _source(tmp_path / "old"))
+    monkeypatch.chdir(tmp_path)
+    pwn = tmp_path / "pwned"
+    assert lifecycle.switch_source(f"--upload-pack=touch {pwn}", str(tmp_path / "stoner")) == 1
+    assert not pwn.exists()
+
+
+@pytest.mark.parametrize("command", ["stoner update --source https://example.com/x.git",
+                                     "stoner update --dir ~/s --source /tmp/x"])
+def test_guard_asks_for_update_source(command):
+    from stoner import guard
+    assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
+    assert guard.self_protect("Bash", {"command": command}, "/repo")
+    assert guard.self_protect("Bash", {"command": "stoner update"}, "/repo") is None
 
 
 def test_vendored_top_detects_copy_inside_another_repo(tmp_path, monkeypatch):

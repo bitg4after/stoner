@@ -71,7 +71,8 @@ stoner update --source https://github.com/bitg4after/stoner.git   # clones into 
 stoner update --source ~/stoner                                   # or use a checkout you already have
 ```
 
-- Clones the repo (an existing folder is used only if it is a clean clone of the same URL), shows the old and new source and asks first in a terminal, then runs the new source's `install.sh`
+- Runs only in a terminal (it executes another source's `install.sh`, so an agent can't run it for you; the guard also asks). Shows the old and new source and asks before fetching anything, then clones the repo (an existing folder is used only if it is a clean clone of the same URL, and is fast-forwarded first), shows the commit and runs the new source's `install.sh`
+- Copies made before this command existed don't have `--source`: `git clone https://github.com/bitg4after/stoner.git ~/stoner && sh ~/stoner/install.sh` does the same
 - Reinstalls `~/.stoner/venv` from the new source and repoints `~/.stoner/src` and the skill links (`~/.claude/skills/stoner`, `~/.codex/skills/stoner`) — a skill link to the old copy, even a broken one, is replaced
 - Data (`~/.stoner/data`), settings, hooks, MCP, launchd jobs and keychain items stay as they are. The DB schema only adds tables and columns, so both versions can read it
 - After the move, `stoner update` follows `origin/main` of the new checkout. Restart agent sessions to reload the MCP server
