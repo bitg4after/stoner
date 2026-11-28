@@ -701,6 +701,15 @@ def _sender_label(conn, sender: str) -> str:
     return f"{name} · {sender[:8]}" if name else sender[:8]
 
 
+def _footer(conn, sender: str, msg_id: str) -> str:
+    """채널 글 끝 서명 '— <서명 이름> · #<id>'. dispatcher 는 폰에서 한 줄에 들어가게 '— 📮 <ID 앞 8자> · #<id>'
+    (📮 가 dispatcher 를 뜻함). 끝의 '· #<id>' 는 _FOOTER_ID 가 답장 대상을 찾는 데 씀."""
+    label = _sender_label(conn, sender)
+    if label.startswith(f"📮 {ROLE} · "):
+        label = "📮 " + label.removeprefix(f"📮 {ROLE} · ")
+    return f"— {label} · #{msg_id}"
+
+
 def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> int:
     """channel:<채널> 주소 메시지를 채널로 보냄. 실패는 OUTBOUND_MAX_ATTEMPTS 번까지 다음 회차에 다시."""
     rows = conn.execute(
@@ -725,7 +734,7 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
                     notes.append(t("📎 {name} 못 보냄: {err}", name=Path(path).name, err=e))
             try:
                 ext = ch.reply(thread_ref, "\n\n".join([body, *notes]), thread[1] if thread else None,
-                               footer=f"— {_sender_label(conn, sender)} · #{msg_id}", files=files)
+                               footer=_footer(conn, sender, msg_id), files=files)
                 status = "sent"
             except ChannelError as e:
                 err = str(e)
@@ -784,7 +793,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     sent = 0
     resolve = getattr(ch, "resolve_peer", None)
     for msg_id, sender, body, to, prev, attempts, resolved in rows:
-        footer = f"— {_sender_label(conn, sender)} · #{msg_id}"
+        footer = _footer(conn, sender, msg_id)
         status, ext, err = "failed", None, None
         if not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
