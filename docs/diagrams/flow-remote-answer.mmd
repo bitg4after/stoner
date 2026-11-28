@@ -1,8 +1,0 @@
-sequenceDiagram
-  participant C as Claude session
-  participant L as listen
-  participant U as You
-  C->>L: permission prompt (hook records it)
-  L->>U: prompt + [Allow] [Deny]
-  U->>L: press
-  L->>C: key input into the pane

@@ -2,7 +2,7 @@
 
 **English** · [한국어](architecture.ko.md)
 
-This document describes stoner with the [C4 model](https://c4model.com/): system context, containers, components, and a few code-level notes. Each diagram answers one question and keeps to about nine boxes; everything else is in the table under it, so the text stands on its own. Diagrams are Mermaid flowcharts and sequence diagrams (GitHub renders them) colored the C4 way: dark blue for people, blue for stoner and its parts, grey for outside systems. Diagram sources live once in [docs/diagrams/](diagrams/); `scripts/sync_diagrams.py` copies them into this page and the README (run it after editing a source).
+This document describes stoner with the [C4 model](https://c4model.com/): system context, containers, components, and a few code-level notes. Each diagram answers one question and keeps to about nine boxes; everything else is in the table under it, so the text stands on its own. Diagrams are Mermaid flowcharts and sequence diagrams (GitHub renders them) colored the C4 way: dark blue for people, blue for stoner and its parts, grey for outside systems.
 
 Sources: the code in `src/stoner`, `native/`, `scanner/`, `contracts/agentnet/` and the specs in [docs/spec](spec/). Where this document and a spec disagree, the spec and the code win.
 
@@ -10,31 +10,7 @@ Sources: the code in `src/stoner`, `native/`, `scanner/`, `contracts/agentnet/` 
 
 Who uses stoner and what it talks to. stoner is one box here; what is inside it is the next diagram.
 
-<!-- diagram:context -->
-```mermaid
-flowchart LR
-  dev["Developer<br/>[person]"]:::person
-  agents["Coding agents<br/>Claude Code · Codex"]:::ext
-  stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
-  code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
-  term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
-  chain["EVM chain<br/>agentnet, optional"]:::ext
-
-  dev -->|"CLI · TUI"| stoner
-  dev -.->|"uses directly, as usual"| agents
-  dev -->|chats| chat
-  agents <-->|"hooks · MCP"| stoner
-  chat <-->|"requests · replies"| stoner
-  stoner -->|"reads state"| code
-  stoner -->|"opens sessions"| term
-  stoner <-->|envelopes| chain
-  classDef person fill:#08427b,stroke:#052e56,color:#fff
-  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
-  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
-  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
-```
-<!-- /diagram -->
+The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 
 | Element | Relationship to stoner |
 |---|---|
@@ -51,7 +27,6 @@ flowchart LR
 
 The separately running or separately deployed pieces. The diagram answers "what runs on this machine, and how do the parts meet?" — they all meet in one SQLite file. Everything inside the boundary runs as your OS user. Pieces left out of the diagram are in the table: the waiter is drawn together with the hook, the watchdog with listen, and the scanner, the search index, the Slack relay and the agentnet contracts are not drawn.
 
-<!-- diagram:containers -->
 ```mermaid
 flowchart LR
   agents["Agent sessions<br/>Claude Code · Codex"]:::ext
@@ -77,7 +52,6 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style local fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
-<!-- /diagram -->
 
 | Container | Runs as | Started by | Notes |
 |---|---|---|---|
@@ -121,7 +95,6 @@ No diagram here: nearly every module talks only to `store` and the database, so 
 
 How the Rust binaries and Python share the work: Rust takes the frequent paths and hands anything else to Python (see [§6](#6-code-level-notes)).
 
-<!-- diagram:rust -->
 ```mermaid
 flowchart LR
   subgraph native["native/ · Rust"]
@@ -142,13 +115,11 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style native fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
-<!-- /diagram -->
 
 ## 4. Main flows
 
 ### 4.1 A message to another session
 
-<!-- diagram:flow-message -->
 ```mermaid
 sequenceDiagram
   participant A as Session A
@@ -161,7 +132,6 @@ sequenceDiagram
   B->>DB: ack accepted … completed
   B->>DB: send --reply
 ```
-<!-- /diagram -->
 
 - Receivers are resolved from what the hooks recorded (`session_worktree`), so `ticket:ABC-1` reaches whichever sessions worked on that ticket
 - A session that is busy does not need the waiter: the next hook injects the message as context
@@ -169,7 +139,6 @@ sequenceDiagram
 
 ### 4.2 A request from Telegram or Slack
 
-<!-- diagram:flow-request -->
 ```mermaid
 sequenceDiagram
   participant U as You
@@ -184,7 +153,6 @@ sequenceDiagram
   D->>L: reply to the request
   L-->>U: reply in the thread, 👍
 ```
-<!-- /diagram -->
 
 Every arrow goes through stoner.db (the request is stored as `inbound`, the reply as `outbound`). If no dispatcher is alive, listen starts one with `dispatcher_command` in `dispatcher_cwd`. The dispatcher's handoff carries your original words, and the new working session opens in the same terminal tool. Spec: [ingress v1](spec/ingress-v1.md).
 
@@ -194,7 +162,6 @@ Every arrow goes through stoner.db (the request is stored as `inbound`, the repl
 
 ### 4.4 Permission prompt answered remotely
 
-<!-- diagram:flow-remote-answer -->
 ```mermaid
 sequenceDiagram
   participant C as Claude session
@@ -205,7 +172,6 @@ sequenceDiagram
   U->>L: press
   L->>C: key input into the pane
 ```
-<!-- /diagram -->
 
 - The `PermissionRequest` hook records the prompt (`remote_ask`); the `Notification` hook queues it if it is still open a few seconds later
 - With a live dispatcher, the dispatcher writes the summary and stoner attaches the buttons

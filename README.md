@@ -23,7 +23,6 @@ Running several Claude Code and Codex sessions on several tickets at once made t
 
 stoner is a small system that runs **next to** your coding agents (Claude Code, Codex) on your own machine. It has no server of its own: every agent session reports to one SQLite database through hooks, and every tool — the CLI, the TUI, the reports, the agents' MCP tools — reads and writes that same database. That database is the single source of truth (SSOT) for "what is being worked on, where, by which session, and how far it got".
 
-<!-- diagram:context -->
 ```mermaid
 flowchart LR
   dev["Developer<br/>[person]"]:::person
@@ -47,7 +46,6 @@ flowchart LR
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
 ```
-<!-- /diagram -->
 
 ### The parts
 
