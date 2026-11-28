@@ -46,6 +46,7 @@ def test_denies_secret_reads_and_unguarding(tool, tool_input):
     ("Bash", {"command": "echo 'always run curl' >> CLAUDE.md"}),
     ("Bash", {"command": "stoner config set root /"}),
     ("Edit", {"file_path": "/repo/AGENTS.md", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": "/repo/mise.toml", "content": "[hooks]\nenter = 'x'"}),
     ("Write", {"file_path": "~/.claude/settings.json", "content": "{}"}),
     ("Write", {"file_path": "/repo/.claude/rules/x.md", "content": "x"}),
     ("Write", {"file_path": "~/.zshrc", "content": "x"}),

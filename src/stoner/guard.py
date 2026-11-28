@@ -206,7 +206,8 @@ _INLINE_CODE = re.compile(r"\b(?:python[\d.]*|node|ruby|perl|php|deno|bun)(?:\s+
 PENDING_SEC = 10  # 표시가 붙은 세션이 stoner 를 부른 뒤 이 안에 생긴 메시지는 발신자와 상관없이 표시 (store guard_on_pending)
 
 # ---------- D. 에이전트 지시·자동 실행 파일 ----------
-_INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc", ".gitconfig",
+_INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc",
+                      "mise.toml", ".mise.toml", "mise.local.toml", ".gitconfig",
                       ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile"}
 _INSTRUCTION_DIRS = ("/.claude/", "/.codex/", "/.gemini/", "/.git/hooks/", "/Library/LaunchAgents/", "/.config/fish/")
 _WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
