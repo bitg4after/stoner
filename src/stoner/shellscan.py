@@ -43,6 +43,7 @@ class Word:
     value: str = ""
     quoted: bool = False
     vars: list = field(default_factory=list)  # 작은따옴표 밖의 $NAME·${...}
+    glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
 
 
 @dataclass
@@ -56,6 +57,7 @@ class Simple:
 class Executed:
     text: str          # 판정할 글자 (빠진 인자는 '' 또는 그 안의 변수만)
     exec_texts: list   # 셸·인터프리터가 낀 명령의 글자 (stoner.db 를 인터프리터로 여는지 판정)
+    command_text: str = ""  # text 에서 검색 명령의 공백 낀 검색어도 뺀 것 (stoner config set 같은 명령 판정용)
 
 
 def _close(cmd: str, i: int, opener: str = "(", closer: str = ")") -> int:
@@ -258,7 +260,9 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             w.value += m.group()
             i = m.end()
             continue
-        cur().value += c
+        w = cur()
+        w.value += c
+        w.glob = w.glob or c in "*?[{"
         i += 1
     end_word()
     if expect_delim:
@@ -401,6 +405,35 @@ def _message_args(s: Simple) -> set[int]:
     return set()
 
 
+# 검색어 인자가 명령으로 실행되지 않는 검색 명령 (grep "stoner config set" 같은 오탐 방지)
+_SEARCH = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
+_GIT_SEARCH = {"grep", "log", "show", "diff"}
+# 인자를 명령으로 실행하게 만드는 옵션: 하나라도 있으면 검색어를 빼지 않음
+_SEARCH_EXEC_OPT = re.compile(r"--pre\b|--hostname-bin|-O|--open-files-in-pager|--ext-diff|--textconv")
+
+
+def _pattern_args(s: Simple) -> set[int]:
+    """검색 명령(grep·rg·git grep|log|show|diff)의 공백 낀 따옴표 인자 위치. 낱말 하나(argv 하나)라 명령으로 실행될 수 없음.
+    경로(공백 낀 폴더)일 수도 있어 경로 판정용 text 에서는 빼지 않고 command_text 에서만 뺌.
+    git 은 하위 명령이 바로 와야 함 (git -c core.pager=… 처럼 설정으로 실행하게 하는 것 제외)."""
+    words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
+    start = next((k for k, (_, w) in enumerate(words)
+                  if not (not w.quoted and _ASSIGN.match(w.value)) and w.value not in _PREFIX), None)
+    if start is None:
+        return set()
+    name, rest = _name(words[start][1]), words[start + 1:]
+    if name == "git":
+        if not rest or rest[0][1].value not in _GIT_SEARCH:
+            return set()
+        rest = rest[1:]
+    elif name not in _SEARCH:
+        return set()
+    if any(_SEARCH_EXEC_OPT.match(w.value) for _, w in rest):
+        return set()
+    targets = {i for i, w in enumerate(s.words) if i > 0 and isinstance(s.words[i - 1], str)}
+    return {i for i, w in rest if w.quoted and i not in targets and any(ch.isspace() for ch in w.value)}
+
+
 _PLAIN = re.compile(r"[^\s'\"\\;&|<>()`]*")
 
 
@@ -409,8 +442,8 @@ def _q(value: str) -> str:
     return value if value and _PLAIN.fullmatch(value) else shlex.quote(value)
 
 
-def _render(s: Simple, run_all: bool, strict: bool = False) -> str:
-    msg = set() if run_all else _message_args(s)
+def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False) -> str:
+    msg = set() if run_all else _message_args(s) | (_pattern_args(s) if patterns else set())
     parts = []
     for i, w in enumerate(s.words):
         if isinstance(w, str):
@@ -454,19 +487,22 @@ def _sanitize(cmd: str, depth: int, strict: bool = False) -> Executed:
             group = []
     if group:
         groups.append(group)
-    out, exec_texts = [], []
+    out, cmd_out, exec_texts = [], [], []
     for g in groups:
         run_all = any(_is_exec(s) for s in g)  # 셸·인터프리터에 파이프로 넘기면 앞 명령의 글도 코드
         texts = [_render(s, run_all, strict) for s in g]
         if run_all:
             exec_texts.append(" | ".join(texts))
         for s, text in zip(g, texts):
-            out.append(text + (f" {s.sep} " if s.sep and s.sep != "\n" else "\n"))
+            end = f" {s.sep} " if s.sep and s.sep != "\n" else "\n"
+            out.append(text + end)
+            cmd_out.append(_render(s, run_all, strict, patterns=True) + end)
     for inner in subs:
         e = _sanitize(inner, depth + 1, strict)
         out.append(e.text + "\n")
+        cmd_out.append(e.command_text + "\n")
         exec_texts += e.exec_texts
-    return Executed("".join(out).rstrip("\n"), exec_texts)
+    return Executed("".join(out).rstrip("\n"), exec_texts, "".join(cmd_out).rstrip("\n"))
 
 
 def executed(command: str, strict: bool = False) -> Executed:
@@ -475,4 +511,4 @@ def executed(command: str, strict: bool = False) -> Executed:
     try:
         return _sanitize(command, 0, strict)
     except (Unparsed, RecursionError):
-        return Executed(command, [command])
+        return Executed(command, [command], command)
