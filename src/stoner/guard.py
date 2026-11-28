@@ -95,7 +95,11 @@ _OUTBOUND = re.compile(
     r"|\baws\s+s3\s+(?:cp|sync|mv)\b|\baws\s+s3api\s+put-object\b|\bdocker\s+push\b|\bnpm\s+publish\b"
     r"|\btwine\s+upload\b|\buv\s+publish\b|\bcargo\s+publish\b"
     r"|\b(?:twg|acli)\b[^\n;|&]*\b(?:create|update|transition|delete|comment|link|assign|edit)\b"
-    r"|\|\s*(?:ba|z|da)?sh\b|\beval\s|\bbase64\s+(?:-d|--decode|-D)\b", re.I)
+    r"|\|\s*(?:ba|z|da)?sh\b|\beval\s", re.I)
+# 디코딩 결과를 명령으로 실행 (명령 자리의 $(…)·`…`, sh·source 에 넘기는 <(…)). 파이프 안에서 내용만 풀어 보는 디코딩은 로컬 변환이라 제외
+_DECODE = r"\bbase64\s+(?:-d|--decode|-D)\b"
+_DECODE_EXEC = re.compile(rf"(?:^|[\n;&|(])\s*(?:\$\(|`)[^)`]*{_DECODE}"
+                          rf"|(?:\b(?:ba|z|da)?sh|\bsource|(?:^|[\n;&|(])\s*\.)\s+<\([^)]*{_DECODE}", re.I)
 _IRREVERSIBLE = re.compile(
     r"\brm\s+(?:-\w*[rR]\w*\s+)+(?:[^\n;|&]*\s)?(?:/|~|\$HOME|\.\.)"
     r"|\bgit\s+(?:reset\s+--hard|branch\s+-D|clean\s+-\w*f|checkout\s+--\s+\.|stash\s+(?:drop|clear)|worktree\s+remove\s+--force)"
@@ -231,7 +235,7 @@ def _spoofs_sender(command: str, session_id: str | None) -> bool:
 def _bash(command: str, cwd: str | None, session_id: str | None = None,
           dispatcher: bool = False) -> tuple[str, str] | None:
     # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
-    command = shellscan.executed(command).text
+    raw, command = command, shellscan.executed(command).text
     if _STONER_UNGUARD.search(command):
         return DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
@@ -243,7 +247,8 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
-    if m := _OUTBOUND.search(command):
+    # shellscan 은 <(…) 를 자리표시로 바꿔서 실행 자리는 원문으로 봄. 디코딩이 실제 실행될 때(메시지 본문 아님)만
+    if m := _OUTBOUND.search(command) or (re.search(_DECODE, command, re.I) and _DECODE_EXEC.search(raw)):
         return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
     if m := _IRREVERSIBLE.search(command):
         return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
@@ -260,6 +265,15 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
 
 def _tool_paths(tool_input: dict) -> list[str]:
     return [v for k in ("file_path", "notebook_path", "path") if isinstance(v := tool_input.get(k), str) and v]
+
+
+def _own_session_dir(path: Path, session_id: str | None) -> bool:
+    """Claude 가 이 세션에 만들어 주는 폴더 (긴 도구 출력 저장·scratchpad). 자기 세션 ID 폴더만이라 다른 세션 출력은 그대로 확인."""
+    if not session_id:
+        return False
+    sid, s = re.escape(session_id), str(path)
+    return bool(re.match(rf"{re.escape(str(_home().resolve()))}/\.claude/projects/[^/]+/{sid}/tool-results(?:/|$)", s)
+                or re.match(rf"/(?:private/)?tmp/claude-\d+/[^/]+/{sid}/scratchpad(?:/|$)", s))
 
 
 def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None = None,
@@ -282,7 +296,8 @@ def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None 
     if tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if instruction_path(p)), None)):
         return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
     if work_dirs and (tool in _READ_TOOLS or tool in _WRITE_TOOLS) and (
-            hit := next((raw for raw, p in paths if not any(_under(p, d) for d in work_dirs)), None)):
+            hit := next((raw for raw, p in paths
+                         if not any(_under(p, d) for d in work_dirs) and not _own_session_dir(p, session_id)), None)):
         return ASK, f"{t('worktree 밖 경로')}: {hit}"
     if tool.startswith("mcp__") and not tool.startswith("mcp__stoner__") and tool not in safe_mcp:
         words = re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", tool.rsplit("__", 1)[-1])
