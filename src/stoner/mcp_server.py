@@ -65,7 +65,8 @@ def call(name: str, args: dict) -> str:
                 if action == "set":
                     try:
                         task = tasks.update(conn, args.get("id") or "", now, state=args.get("state"),
-                                            next_step=args.get("next"), owner=args.get("owner"), title=args.get("title"))
+                                            next_step=args.get("next"), owner=args.get("owner"), title=args.get("title"),
+                                            caller=_session(args))
                     except KeyError as e:  # KeyError 는 '모르는 도구' 로 보이므로 도구 실패로 바꿈
                         raise ValueError(e.args[0]) from None
                     return f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else "")

@@ -353,8 +353,10 @@ CREATE TABLE IF NOT EXISTS task (
 );
 CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
 CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
--- 사용자 응답을 기다리는 세션 (waittab.py): 권한 확인·질문 창이 뜬 때 기록, 다음 프롬프트·도구 실행·Stop 에 지움.
--- mode: 탭을 어떻게 옮겼는지 (cmux-move | cmux-title | herdr-title | tty-title | none), 지울 때 그대로 되돌림
+-- 사용자 응답을 기다리는 세션 (waittab.py): 권한 확인·질문 창이 뜬 때 기록, 다음 프롬프트·그 도구 실행·Stop 에 풂.
+-- 풀면 cleared_at 만 남김 (답한 뒤 늦게 온 Notification 이 다시 대기로 찍지 않게). 기다리는 중 = cleared_at IS NULL.
+-- mode: 탭을 어떻게 옮겼는지 (pending | cmux-move | cmux-title | herdr-title | tty-title | none), 풀 때 그대로 되돌림.
+-- restore_failures: 탭 되돌리기 실패 횟수 (1~2 면 다음 hook 에서 다시 시도). tool_use_id: 권한 확인한 도구 (그 도구 실행만 풂)
 CREATE TABLE IF NOT EXISTS session_wait (
     session_id      TEXT PRIMARY KEY,
     since           REAL NOT NULL,
@@ -363,7 +365,10 @@ CREATE TABLE IF NOT EXISTS session_wait (
     target          TEXT,
     origin          TEXT,
     origin_index    INTEGER,
-    old_title       TEXT
+    old_title       TEXT,
+    tool_use_id     TEXT,
+    cleared_at      REAL,
+    restore_failures INTEGER NOT NULL DEFAULT 0
 );
 -- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
 CREATE TABLE IF NOT EXISTS typed_prompt (
@@ -700,6 +705,9 @@ def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
         elif sid not in pids and ended is None:
             conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
             counts["session_ended"] += 1
+    # 끝난 세션의 사용자 응답 대기 기록 (권한 창이 뜬 채로 탭을 닫거나 프로세스가 죽으면 지울 hook 이 안 옴) · 하루 지난 푼 기록
+    conn.execute("DELETE FROM session_wait WHERE session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL) "
+                 "OR (cleared_at IS NOT NULL AND cleared_at < ?)", (now - 86400,))
     return {k: v for k, v in counts.items() if v}
 
 

@@ -29,6 +29,8 @@ _EN = {
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
     "바꿀 값 없음 (--state·--next·--owner·--title)": "nothing to change (--state, --next, --owner, --title)",
     "제목 필요": "title required",
+    "이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음": "task #{id} already tracks that source message ({source})",
+    "할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음": "task #{id} can only be changed by its owner session, the dispatcher, or the terminal",
     "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)":
         "mark a task when it and its session have been quiet this many minutes (default 30)",
 }
@@ -104,6 +106,8 @@ def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None =
         raise ValueError(t("모르는 상태: {state} ({states})", state=state, states=" · ".join(STATES)))
     if owner:
         owner = store.resolve_session(conn, store.expand_session(conn, owner))
+    if source_id and (dup := conn.execute("SELECT id FROM task WHERE source_id = ?", (source_id,)).fetchone()):
+        raise ValueError(t("이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음", id=dup[0], source=source_id))
     cur = conn.execute(
         "INSERT INTO task (source_id, handoff_id, channel, title, owner, state, next_step, created_at, updated_at, done_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -111,12 +115,22 @@ def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None =
     return cur.lastrowid
 
 
+def _is_dispatcher(conn, sid: str) -> bool:
+    from stoner import mailbox
+    return conn.execute(f"SELECT 1 FROM ({mailbox.DISPATCHERS}) WHERE session_id IN (?, ?)",
+                        (sid, store.resolve_session(conn, sid))).fetchone() is not None
+
+
 def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str | None = None,
-           next_step: str | None = None, owner: str | None = None, title: str | None = None) -> Task:
-    """`stoner task set`. next_step 빈 글자("")는 지움."""
+           next_step: str | None = None, owner: str | None = None, title: str | None = None,
+           caller: str | None = None) -> Task:
+    """`stoner task set`. next_step 빈 글자("")는 지움.
+    caller: 고치는 세션 (없으면 터미널의 사용자). 세션이면 맡은 세션이나 dispatcher 만 (남의 할 일을 닫지 않게)."""
     task = get(conn, ref)
     if not task:
         raise KeyError(t("할 일 #{id} 없음", id=str(ref).lstrip("#")))
+    if caller and task.owner and store.resolve_session(conn, caller) != task.owner and not _is_dispatcher(conn, caller):
+        raise ValueError(t("할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음", id=task.id))
     if state is None and next_step is None and owner is None and title is None:
         raise ValueError(t("바꿀 값 없음 (--state·--next·--owner·--title)"))
     if state is not None and state not in STATES:
@@ -172,7 +186,7 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         me = store.resolve_session(conn, sender)
         # 넘겨받은 세션이 그 handoff 에 답장 · dispatcher 가 원 채널 요청에 답장
         conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE (handoff_id = ? AND owner IN (?, ?)) "
-                     "OR source_id = ?", (note, now, reply_to, sender, me, reply_to))
+                     "OR (source_id = ? AND ?)", (note, now, reply_to, sender, me, reply_to, _is_dispatcher(conn, sender)))
 
 
 def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: str | None, now: float) -> None:
@@ -181,9 +195,10 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
         return
     me = store.resolve_session(conn, session_id)
     done_at = _finish_fields(mapped, now)
-    cur = conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE handoff_id = ?",
-                       (mapped, done_at, now, message_id))
-    if cur.rowcount:
+    # 넘겨받은 세션의 ack 만 (아무 세션이 handoff ID 로 남의 할 일을 닫지 않게)
+    cur = conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE handoff_id = ? "
+                       "AND (owner IS NULL OR owner IN (?, ?))", (mapped, done_at, now, message_id, session_id, me))
+    if cur.rowcount or conn.execute("SELECT 1 FROM task WHERE handoff_id = ?", (message_id,)).fetchone():
         return
     req = _channel_request(conn, message_id)
     if not req or store.resolve_session(conn, req[1]) != me:
@@ -223,8 +238,9 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
     cols = ", ".join("t." + c for c in COLUMNS)
     marks = ",".join("?" * len(OPEN_STATES))
     rows = conn.execute(
-        f"SELECT {cols}, w.reason, w.since, s.last_seen_at, s.ended_at, s.title FROM task t "
-        f"LEFT JOIN session_wait w ON w.session_id = t.owner LEFT JOIN agent_session s ON s.session_id = t.owner "
+        f"SELECT {cols}, w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid FROM task t "
+        f"LEFT JOIN session_wait w ON w.session_id = t.owner AND w.cleared_at IS NULL "
+        f"LEFT JOIN agent_session s ON s.session_id = t.owner "
         f"WHERE t.state IN ({marks}) OR t.done_at >= ? ORDER BY t.updated_at DESC",
         (*OPEN_STATES, now - RECENT_DONE_SEC)).fetchall()
     quiet_after = stale_sec(conn)
@@ -232,14 +248,17 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
     n = len(COLUMNS)
     for r in rows:
         task = _row(r[:n])
-        reason, since, seen, ended, otitle = r[n:]
+        reason, since, seen, ended, otitle, pid = r[n:]
         if task.state in DONE_STATES:
             done_rows.append(Row(task, task.state, None, None, None, False, otitle))
             continue
+        ended = ended is not None or (pid is not None and pid != 0 and not store._alive(pid))
+        if ended:  # 권한 창이 뜬 채로 끝난 세션은 대기로 보지 않음 (지울 hook 이 안 옴, sync 가 기록을 지움)
+            reason = since = None
         shown = "waiting-user" if reason else task.state
         last = max(task.updated_at, seen or 0)
         quiet = last if shown != "waiting-user" and now - last >= quiet_after else None
-        open_rows.append(Row(task, shown, reason, since, quiet, ended is not None, otitle))
+        open_rows.append(Row(task, shown, reason, since, quiet, ended, otitle))
     open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at))
     return open_rows, done_rows[:RECENT_DONE_MAX]
 

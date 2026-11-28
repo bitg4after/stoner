@@ -229,8 +229,12 @@ def test_mcp_task_and_status_board(conn, monkeypatch):
 def test_cli_status_board_and_task(conn):
     with conn:
         tid = tasks.add(conn, "CLI 로 보는 일", NOW, owner=WORK)
+    import os
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}  # 터미널의 사용자로
+
     def stoner(*args):
-        return subprocess.run([sys.executable, "-m", "stoner.entry", *args], capture_output=True, text=True, timeout=60)
+        return subprocess.run([sys.executable, "-m", "stoner.entry", *args], capture_output=True, text=True, timeout=60,
+                              env=env)
     r = stoner("status", "--board")
     assert r.returncode == 0 and r.stdout.startswith("요청 할 일 1건"), r.stderr
     assert "작업 단위" not in r.stdout
@@ -263,3 +267,51 @@ def test_native_mcp_hands_task_signals_to_python(conn, native_dir):
                        capture_output=True, text=True, env=env, timeout=60)
     assert "completed" in r.stdout, r.stdout
     assert only(conn).state == "done"
+
+
+# ---------- 리뷰 반영 (PR #15) ----------
+
+def test_ack_from_non_owner_does_not_change_task(conn):
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    with conn:
+        mailbox.ack(conn, hid, OTHER, NOW - 400, "completed")
+    assert only(conn).state == "working"
+
+
+def test_set_only_by_owner_dispatcher_or_terminal(conn):
+    with conn:
+        tid = tasks.add(conn, "WORK 의 일", NOW, owner=WORK)
+    with pytest.raises(ValueError):
+        tasks.update(conn, tid, NOW, state="done", caller=OTHER)
+    assert tasks.update(conn, tid, NOW, next_step="a", caller=WORK).next_step == "a"
+    assert tasks.update(conn, tid, NOW, next_step="b", caller=DISP).next_step == "b"
+    assert tasks.update(conn, tid, NOW, state="done").state == "done"  # 터미널의 사용자
+
+
+def test_add_duplicate_source_is_a_clean_error(conn):
+    src = channel_request(conn)
+    handoff(conn, src)
+    with pytest.raises(ValueError, match="#1"):
+        tasks.add(conn, "같은 요청", NOW, source_id=src)
+
+
+def test_reply_to_source_only_from_dispatcher(conn):
+    src = channel_request(conn)
+    handoff(conn, src)
+    with conn:
+        mailbox.send(conn, kind="reply", sender=OTHER, to_type="channel", to_value="telegram", body="남의 답", now=NOW,
+                     reply_to=src)
+    assert only(conn).note is None
+    with conn:
+        mailbox.send(conn, kind="reply", sender=DISP, to_type="channel", to_value="telegram", body="넘겼어요", now=NOW,
+                     reply_to=src)
+    assert only(conn).note == "넘겼어요"
+
+
+def test_status_json_refuses_filters(conn):
+    import os
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+    r = subprocess.run([sys.executable, "-m", "stoner.entry", "status", "--json", "--tag", "x"], capture_output=True,
+                       text=True, timeout=60, env=env)
+    assert r.returncode != 0 and "--json" in r.stderr

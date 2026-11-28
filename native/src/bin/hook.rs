@@ -356,7 +356,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if WAIT_CLEAR_EVENTS.contains(&event)
         && conn
             .query_row(
-                "SELECT 1 FROM session_wait WHERE session_id = ?",
+                // waittab.PENDING_SQL: 기다리는 중이거나 탭 되돌리기를 다시 시도할 기록
+                "SELECT 1 FROM session_wait WHERE session_id = ? \
+                 AND (cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2)",
                 [session_id],
                 |_| Ok(()),
             )

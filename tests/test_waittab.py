@@ -1,5 +1,6 @@
 """사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
 import json
+import os
 
 import pytest
 
@@ -60,7 +61,7 @@ class FakeCmux:
 def conn(monkeypatch):
     c = store.connect()
     with c:
-        store.insert_session(c, SID, "claude", "1", "", "/tmp", 4242, NOW - 100)
+        store.insert_session(c, SID, "claude", "1", "", "/tmp", os.getpid(), NOW - 100)
         c.execute("UPDATE agent_session SET title = '할 일표 작업' WHERE session_id = ?", (SID,))
     yield c
     c.close()
@@ -89,9 +90,10 @@ def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
     assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "stoner-work")
     assert fake.calls[-1][0] == "move-tab-to-new-workspace" and fake.ws["new1"]["title"] == "stoner-wait"
     assert titles(fake, "W") == ["S0", "S2"]
-    assert not waittab.mark(conn, SID, "permission", NOW + 1)  # 이미 기록됨 → 그대로
-    assert waittab.clear(conn, SID)
-    assert row(conn) is None
+    moves = len(fake.calls)
+    assert waittab.mark(conn, SID, "permission", NOW + 1) and len(fake.calls) == moves  # 이미 옮김 → 그대로
+    assert waittab.clear(conn, SID, NOW + 2)
+    assert not waittab.waiting(conn, SID)
     assert titles(fake, "W") == ["S0", "S1", "S2"]  # 원래 순서로
     assert "new1" not in fake.ws  # 빈 대기 workspace 는 닫음
     assert not waittab.clear(conn, SID)
@@ -189,7 +191,7 @@ def test_disabled_still_records_but_does_not_touch_tabs(conn, monkeypatch):
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[:2] == ("permission", None) and fake.calls == []
     waittab.clear(conn, SID)
-    assert row(conn) is None and fake.calls == []
+    assert not waittab.waiting(conn, SID) and fake.calls == []
 
 
 def test_terminal_errors_never_raise(conn, monkeypatch, tmp_path):
@@ -215,20 +217,20 @@ def test_hooks_mark_and_clear(conn, monkeypatch):
     assert row(conn)[0] == "permission"
     assert tasks.board(conn, NOW)[0][0].shown_state == "waiting-user"
     hook.handle("claude", {"session_id": SID, "hook_event_name": "PreToolUse", "tool_name": "Bash"}, NOW + 1)
-    assert row(conn) is not None  # PreToolUse 는 지우지 않음
+    assert waittab.waiting(conn, SID)  # PreToolUse 는 풀지 않음
     hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_name": "Bash"}, NOW + 2)
-    assert row(conn) is None
+    assert not waittab.waiting(conn, SID)
     assert tasks.board(conn, NOW)[0][0].shown_state == "working"
     remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
-                                  "notification_type": "elicitation_dialog", "message": "고르세요"}, NOW + 3)
-    assert row(conn)[0] == "question"
+                                  "notification_type": "elicitation_dialog", "message": "고르세요"}, NOW + 30)
+    assert row(conn)[0] == "question" and waittab.waiting(conn, SID)
     remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
-                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 4)
-    hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "응"}, NOW + 5)
-    assert row(conn) is None
+                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 31)
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "응"}, NOW + 32)
+    assert not waittab.waiting(conn, SID)
     remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
-                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 6)
-    assert row(conn) is None  # 쉬는 중(idle_prompt)은 사용자 응답 대기가 아님
+                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 90)
+    assert not waittab.waiting(conn, SID)  # 쉬는 중(idle_prompt)은 사용자 응답 대기가 아님
 
 
 def test_unknown_session_is_not_recorded(conn):
@@ -238,3 +240,125 @@ def test_unknown_session_is_not_recorded(conn):
 
 def test_clear_events_match():
     assert hook.WAIT_CLEAR_EVENTS == waittab.CLEAR_EVENTS
+
+
+# ---------- 리뷰 반영 (PR #15) ----------
+
+def test_permission_request_only_records_and_notification_moves(conn, monkeypatch):
+    """동기 PermissionRequest 는 기록만 (터미널 조회·이동이 권한 창을 늦추지 않게), 탭 옮기기는 async Notification 에서."""
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    looked = []
+    real = adapters.terminal_of
+    monkeypatch.setattr(adapters, "terminal_of", lambda *a, **k: looked.append(a) or real(*a, **k))
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": "ls"}, "tool_use_id": "toolu_A"}, NOW)
+    assert waittab.waiting(conn, SID) and looked == [] and fake.calls == []
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
+                                  "notification_type": "permission_prompt", "message": "Bash"}, NOW + 0.2)
+    assert len(looked) == 1 and titles(fake, "W") == ["S0"]
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
+                                  "notification_type": "permission_prompt", "message": "Bash"}, NOW + 0.3)
+    assert len(looked) == 1  # 이미 옮김
+
+
+def test_late_notification_after_answer_is_ignored(conn, monkeypatch):
+    """권한을 빨리 답해서 PostToolUse(풂)가 async Notification 보다 먼저 와도 다시 대기로 찍지 않음."""
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW, move=False, tool_use_id="toolu_A")
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse", tool_use_id="toolu_A")
+    assert not waittab.mark(conn, SID, "permission", NOW + 2)
+    assert not waittab.waiting(conn, SID) and fake.calls == []
+    # 새 권한 창(PermissionRequest 가 먼저 옴)은 바로 다시 대기
+    waittab.mark(conn, SID, "permission", NOW + 3, move=False, tool_use_id="toolu_B")
+    assert waittab.mark(conn, SID, "permission", NOW + 3.1) and waittab.waiting(conn, SID)
+    assert titles(fake, "W") == ["S0"]
+
+
+def test_only_the_waited_tool_clears(conn):
+    """병렬 도구 호출: 권한을 기다리는 도구가 아닌 다른 도구가 끝나도 대기는 그대로."""
+    waittab.mark(conn, SID, "permission", NOW, move=False, tool_use_id="toolu_A")
+    assert not waittab.clear(conn, SID, NOW + 1, event="PostToolUse", tool_use_id="toolu_B")
+    assert waittab.waiting(conn, SID)
+    assert waittab.clear(conn, SID, NOW + 2, event="PostToolUse", tool_use_id="toolu_A")
+    assert not waittab.waiting(conn, SID)
+    waittab.mark(conn, SID, "permission", NOW + 30, move=False, tool_use_id="toolu_C")
+    assert waittab.clear(conn, SID, NOW + 31, event="UserPromptSubmit")  # 프롬프트·Stop 은 언제나 풂
+    assert not waittab.waiting(conn, SID)
+
+
+def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    real_run = fake.run
+    broken = {"on": True}
+
+    def flaky(args, timeout=None, env=None):
+        if broken["on"] and args[1] == "move-surface":
+            return None  # cmux 시간 초과 등
+        return real_run(args, timeout, env)
+    monkeypatch.setattr(waittab, "run", flaky)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    assert not waittab.waiting(conn, SID)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+    assert conn.execute(f"SELECT 1 FROM session_wait WHERE {waittab.PENDING_SQL}").fetchone()  # hook 이 다시 넘김
+    broken["on"] = False
+    assert waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
+    assert titles(fake, "W") == ["S0", "S1"]
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert not waittab.clear(conn, SID, NOW + 3, event="Stop")  # 더 할 일 없음
+
+
+def test_restore_gives_up_after_tries(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None:
+                        None if args[1] == "move-surface" else fake.run(args, timeout, env))
+    for i in range(5):
+        waittab.clear(conn, SID, NOW + 1 + i, event="Stop")
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (waittab.RESTORE_TRIES,)
+    assert not conn.execute(f"SELECT 1 FROM session_wait WHERE {waittab.PENDING_SQL}").fetchone()
+
+
+def test_restore_without_index_when_index_is_gone(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S2"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)  # index 2
+    fake.ws["W"]["surfaces"].pop(0)  # 그 사이 탭이 닫혀 index 2 가 범위를 벗어남
+    real_run = fake.run
+
+    def strict(args, timeout=None, env=None):
+        if args[1] == "move-surface" and "--index" in args and int(args[args.index("--index") + 1]) > len(fake.ws["W"]["surfaces"]):
+            return None
+        return real_run(args, timeout, env)
+    monkeypatch.setattr(waittab, "run", strict)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    assert titles(fake, "W") == ["S2", "S1"]
+
+
+def test_restore_follows_tab_the_user_is_looking_at(conn, monkeypatch):
+    """대기 workspace 에서 그 탭을 보며 답했으면 되돌릴 때 화면이 따라감."""
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    fake.selected = "new1"
+    fake.ws["new1"]["surfaces"][0]["selected_in_pane"] = True
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
+    move = next(c for c in fake.calls if c[0] == "move-surface")
+    assert move[move.index("--focus") + 1] == "true"
+
+
+def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
+    from stoner import agents
+    with conn:
+        tasks.add(conn, "멈춘 일", NOW - 50, owner=SID)
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')", (SID, NOW - 40))
+        conn.execute("UPDATE agent_session SET pid = 999999 WHERE session_id = ?", (SID,))  # 죽은 프로세스
+    row_ = tasks.board(conn, NOW)[0][0]
+    assert row_.shown_state == "working" and row_.owner_ended
+    with conn:
+        store.reconcile_sessions(conn, agents.LiveSessions({}, {"claude"}), NOW)
+    assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)

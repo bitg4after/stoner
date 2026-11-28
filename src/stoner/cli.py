@@ -250,6 +250,7 @@ _EN = {
     "붙이거나 뗄 태그 이름 필요": "give the tag names to add or remove",
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
+    "--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)": "--json prints only the request board (not with a ticket, --untracked or --tag)",
     "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가":
         "user request board: no args shows it, set changes state or next step, add creates one by hand",
     "set: 할 일 번호 또는 원 채널 메시지·handoff ID": "set: task number, or the source channel message / handoff ID",
@@ -410,10 +411,12 @@ def cmd_gc(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     from stoner import tasks, updates
     conn, now = store.connect(), time.time()
+    plain = not (args.ticket or args.untracked or args.tag)
     if args.json:
+        if not plain:
+            raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)"))
         print(tasks.as_json(conn, now))
         return
-    plain = not (args.ticket or args.untracked or args.tag)
     if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세·필터를 볼 때는 뺌)
         print(tasks.render(conn, now))
         if args.board:
@@ -434,7 +437,7 @@ def cmd_task(args: argparse.Namespace) -> None:
         with conn:
             if args.action == "set":
                 task = tasks.update(conn, args.id, now, state=args.state, next_step=args.next, owner=args.owner,
-                                    title=args.title)
+                                    title=args.title, caller=_current_session(None))
                 print(f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else ""))
                 return
             if args.action == "add":

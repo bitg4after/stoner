@@ -274,5 +274,7 @@ def test_wait_cleared_by_next_tool_run(env):
     assert rows(db, "SELECT reason FROM session_wait") == [("permission",)]
     r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
     assert r.returncode == 0 and r.stdout == ""
-    assert rows(db, "SELECT COUNT(*) FROM session_wait") == [(0,)]
-    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(2,)]  # 평소 기록도 그대로
+    assert rows(db, "SELECT COUNT(*) FROM session_wait WHERE cleared_at IS NULL") == [(0,)]
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert r.returncode == 0  # 푼 기록만 남으면 Rust 는 다시 넘기지 않음 (평소 경로)
+    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(3,)]  # 평소 기록도 그대로
