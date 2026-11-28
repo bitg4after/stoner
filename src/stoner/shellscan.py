@@ -405,15 +405,24 @@ def _message_args(s: Simple) -> set[int]:
     return set()
 
 
-# 검색어 인자가 명령으로 실행되지 않는 검색 명령 (grep "stoner config set" 같은 오탐 방지)
-_SEARCH = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
-_GIT_SEARCH = {"grep", "log", "show", "diff"}
-# 인자를 명령으로 실행하게 만드는 옵션: 하나라도 있으면 검색어를 빼지 않음
-_SEARCH_EXEC_OPT = re.compile(r"--pre\b|--hostname-bin|-O|--open-files-in-pager|--ext-diff|--textconv")
+# 검색어 인자가 명령으로 실행되지 않는 검색 명령 (grep "stoner config set" 같은 오탐 방지).
+# ag·ack(--pager)·git grep(-O·--open-files-in-pager)은 인자를 셸로 실행할 수 있어 넣지 않음
+_SEARCH = {"grep", "egrep", "fgrep", "rg"}
+_GIT_SEARCH = {"log", "show", "diff"}
+# 인자를 명령으로 실행하게 만드는 긴 옵션. 줄임(--ext → --ext-diff)도 같이 봄. 하나라도 있으면 검색어를 빼지 않음
+_SEARCH_EXEC_LONG = ("--pre", "--hostname-bin", "--ext-diff", "--textconv", "--open-files-in-pager", "--pager",
+                     "--exec")
+
+
+def _exec_opt(value: str) -> bool:
+    name = value.split("=", 1)[0]
+    if not name.startswith("--"):
+        return False
+    return any(name.startswith(full) or (len(name) > 2 and full.startswith(name)) for full in _SEARCH_EXEC_LONG)
 
 
 def _pattern_args(s: Simple) -> set[int]:
-    """검색 명령(grep·rg·git grep|log|show|diff)의 공백 낀 따옴표 인자 위치. 낱말 하나(argv 하나)라 명령으로 실행될 수 없음.
+    """검색 명령(grep·rg·git log|show|diff)의 공백 낀 따옴표 인자 위치. 낱말 하나(argv 하나)라 명령으로 실행될 수 없음.
     경로(공백 낀 폴더)일 수도 있어 경로 판정용 text 에서는 빼지 않고 command_text 에서만 뺌.
     git 은 하위 명령이 바로 와야 함 (git -c core.pager=… 처럼 설정으로 실행하게 하는 것 제외)."""
     words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
@@ -428,7 +437,7 @@ def _pattern_args(s: Simple) -> set[int]:
         rest = rest[1:]
     elif name not in _SEARCH:
         return set()
-    if any(_SEARCH_EXEC_OPT.match(w.value) for _, w in rest):
+    if any(_exec_opt(w.value) for _, w in rest):
         return set()
     targets = {i for i, w in enumerate(s.words) if i > 0 and isinstance(s.words[i - 1], str)}
     return {i for i, w in rest if w.quoted and i not in targets and any(ch.isspace() for ch in w.value)}

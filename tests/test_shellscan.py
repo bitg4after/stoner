@@ -161,7 +161,7 @@ def test_quoted_db_path_after_stoner_word_is_still_judged(data):
     'rg -e "stoner config set fast_read" -e "stoner guard .* --off" .',
     'egrep "stoner role (set|unset)" docs/*.md',
     'git log -S "stoner config set" --oneline',
-    'git grep -n "stoner guard --off all"',
+    'git diff -G "stoner guard --off all"',
     'git show HEAD | grep "stoner config set"',
     'sudo grep -rn "stoner config set" /etc',
     "cat > doc.md <<'EOF'\n풀기: stoner guard --off all\nstoner config set fast_read off\nEOF",
@@ -190,6 +190,7 @@ def test_setting_command_words_as_search_text_or_docs_are_not_judged(command):
     'git diff --ext-diff "stoner config set a b"',
     "rg --pre 'stoner config set a b' x",
     'tmux send-keys "stoner config set a b" Enter',
+    'git grep -n "stoner guard --off all"',  # git grep 은 -O 로 pager 를 실행할 수 있어 검색어를 빼지 않음
     "ssh host 'stoner guard --off all'",
     "python3 - <<'EOF'\nimport os\nos.system('stoner config set a b')\nEOF",
 ])

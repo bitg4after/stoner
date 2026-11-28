@@ -16,10 +16,12 @@ from pathlib import Path
 from stoner import shellscan, store
 
 # 옵션·인자를 따지지 않아도 읽기만 하는 명령 (쓰는 옵션이 없음). 펼친 파일 이름이 옵션으로 읽혀도 해가 없음
-_PLAIN = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "echo", "stat", "du", "df", "file",
-          "readlink", "realpath", "basename", "dirname", "nl", "cut", "tr", "column", "cmp", "strings", "shasum",
-          "md5", "sha256sum", "md5sum", "whoami", "id", "uname", "which", "true", "test", "[", "sleep", "ps", "pgrep",
-          "comm", "rev", "fold", "expand", "od", "hexdump"}
+_PLAIN = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "echo", "stat", "du", "df",
+          "readlink", "realpath", "basename", "dirname", "nl", "cut", "tr", "column", "cmp", "strings", "md5",
+          "whoami", "id", "uname", "which", "true", "test", "[", "sleep", "comm", "rev", "fold", "expand", "od", "hexdump"}
+# ps·pgrep 은 넣지 않음: 다른 프로세스의 인자·환경변수(토큰)를 보여 줌
+_SUMS = {"shasum", "sha256sum", "md5sum"}  # -c·--check 는 목록 파일 속 경로를 읽음 (경로 판정 밖) → 거부
+_JQ_BAD = re.compile(r"\benv\b|\$ENV|\$__loc__|\$__prog|input_filename|\bimport\b|\binclude\b|get_search_list")
 _LISTERS = {"ls", "stat", "du", "pwd", "cd"}  # 이름·크기만 봄 → stoner 데이터 폴더도 됨
 _OPT_RISK = {"rg", "sort", "find", "tree", "git", "sed", "awk", "jq", "diff", "uniq", "date", "printf", "sqlite3",
              "stoner"}  # 펼친 파일 이름이 옵션으로 읽히면 위험할 수 있음 → 셸 펼침 금지
@@ -29,7 +31,7 @@ _GIT_SAFE = {"status", "log", "show", "diff", "rev-parse", "ls-files", "blame", 
 _GIT_BAD_OPT = re.compile(r"^--(?:output|ext-diff|textconv|exec|upload-pack|open-files-in-pager|paginate)|^-p$|^-O")
 # 저장소 설정 중 읽기 명령이 실행하게 만드는 것. 이런 줄이 있는 저장소의 git 은 허용 안 함
 _GIT_EXEC_CONF = re.compile(r"fsmonitor|pager|external|textconv|command|filter|include|\bdriver\b|askpass|"
-                            r"untrackedcache", re.I)
+                            r"untrackedcache|hooks|program", re.I)  # hooks: core.hooksPath · program: gpg.program 등
 _STONER_READ = {"query", "log", "status", "who", "search"}
 _SQLITE_FLAGS = {"-readonly", "-header", "-noheader", "-column", "-csv", "-json", "-line", "-list", "-box",
                  "-markdown", "-table", "-quote", "-tabs", "-ascii", "-bail", "-batch", "-safe"}
@@ -40,7 +42,8 @@ _SQL_BAD = re.compile(r"\b(?:readfile|writefile|edit|fsdir|lsdir|zipfile|sqlar_\
                       re.I)
 _SED_ADDR = r"(?:\d+|\$|/[^/\n]*/)(?:,(?:\d+|\$|/[^/\n]*/|\+\d+))?!?"
 _SED_CMD = re.compile(rf"\s*(?:{_SED_ADDR})?\s*(?:[pdqn=]|s/[^/\n]*/[^/\n]*/[gpiI0-9]*)?\s*")
-_AWK_BAD = re.compile(r"system|getline|[|>]|close|fflush|ENVIRON|-f\b")
+# @: gawk 간접 호출(@f())·@include·@load. 옵션: -f/--file·-i/--include·-E/--exec·-l/--load 는 프로그램·확장을 파일에서 읽음
+_AWK_BAD = re.compile(r"system|getline|[|>]|close|fflush|ENVIRON|@|^-[fiEl]|^--(?:f|in|ex|lo)")
 _SENSITIVE_HOME = (".config", "Library", ".claude", ".codex", ".gemini", ".gitconfig",
                    ".zsh_history", ".bash_history", ".python_history", ".node_repl_history", ".lesshst", ".viminfo")
 
@@ -69,11 +72,14 @@ def _under(p: Path, base: Path) -> bool:
     return s == b or s.startswith(b.rstrip("/") + "/")
 
 
-def _path_ok(raw: str, cwd: Path, lister: bool) -> bool:
-    """낱말 하나를 경로로 보고 읽어도 되는지. 경로가 아닌 낱말(검색어 등)도 cwd 아래 이름으로 보고 같이 따짐 (안전한 쪽)."""
+def _path_ok(raw: str, cwd: Path, lister: bool, recursive: bool = False) -> bool:
+    """낱말 하나를 경로로 보고 읽어도 되는지. 경로가 아닌 낱말(검색어 등)도 cwd 아래 이름으로 보고 같이 따짐 (안전한 쪽).
+    recursive: 하위 폴더까지 이름을 보여 주는 ls -R·du — 보호 폴더를 품은 폴더면 안 됨 (그 안의 이름이 보임)."""
     from stoner import guard
     p = guard._norm(raw, str(cwd))
     if guard._SECRET_NAME.match(p.name) or any(_under(p, d) for d in _sensitive()):
+        return False
+    if recursive and any(_under(d, p) for d in _sensitive()):
         return False
     if not lister and _holds_protected(p):
         return False  # grep -r foo ~ 처럼 보호 폴더를 품은 폴더를 통째로 읽기
@@ -100,8 +106,7 @@ def _git(args: list[str], cwd: Path) -> bool:
     i, repo = 0, cwd
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "-C" and i + 1 < len(args):
-            repo = Path(args[i + 1]).expanduser() if Path(args[i + 1]).expanduser().is_absolute() \
-                else cwd / args[i + 1]
+            repo = repo / Path(args[i + 1]).expanduser()  # git 처럼 앞의 -C 에 이어 붙임 (절대 경로면 바뀜)
             i += 2
         elif args[i] in ("--no-pager", "--no-optional-locks"):
             i += 1
@@ -110,7 +115,7 @@ def _git(args: list[str], cwd: Path) -> bool:
     if i >= len(args) or args[i] not in _GIT_SAFE:
         return False
     sub, rest = args[i], args[i + 1:]
-    if any(_GIT_BAD_OPT.search(a) for a in rest if a.startswith("-")):
+    if any(_GIT_BAD_OPT.search(a) or _git_abbrev(a) for a in rest if a.startswith("-")):
         return False
     if sub == "branch":
         if any(a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy", "--force",
@@ -134,15 +139,47 @@ def _git(args: list[str], cwd: Path) -> bool:
     return _repo_conf_ok(repo)
 
 
+_GIT_BAD_LONG = ("--output", "--ext-diff", "--textconv", "--exec", "--upload-pack", "--open-files-in-pager",
+                 "--paginate")
+
+
+def _abbrev(opt: str, longs: tuple) -> bool:
+    """긴 옵션 줄임도 같은 옵션으로 봄 (git parse-options·getopt_long: --ext → --ext-diff, --out= → --output)."""
+    name = opt.split("=", 1)[0]
+    return name.startswith("--") and len(name) > 2 and any(full.startswith(name) for full in longs)
+
+
+def _git_abbrev(opt: str) -> bool:
+    return _abbrev(opt, _GIT_BAD_LONG)
+
+
+def _short_has(opt: str, letters: str) -> bool:
+    """묶은 짧은 옵션(-uo·-Ro)에 이 글자가 있는지. 값이 붙은 경우(-ofile)도 걸림 (안전한 쪽)."""
+    return opt.startswith("-") and not opt.startswith("--") and any(c in opt[1:] for c in letters)
+
+
+def _hooks_ok(git_dir: Path) -> bool:
+    """.git/hooks 에 .sample 이 아닌 파일이 있으면 git status 등이 실행할 수 있음."""
+    hooks = git_dir / "hooks"
+    try:
+        return not hooks.is_dir() or all(f.name.endswith(".sample") for f in hooks.iterdir())
+    except OSError:
+        return False
+
+
 def _repo_conf_ok(start: Path) -> bool:
-    """저장소 설정(.git/config, worktree 면 공용 config 와 config.worktree)에 실행을 부르는 줄이 없는지.
-    사용자 전역 설정(~/.gitconfig)은 사용자가 쓴 것이라 믿음. 저장소가 아니면 git 이 오류만 냄 → 됨."""
+    """저장소 설정(.git/config, worktree 면 공용 config 와 config.worktree)에 실행을 부르는 줄이 없는지, 훅 파일이 없는지.
+    사용자 전역 설정(~/.gitconfig)은 사용자가 쓴 것이라 믿음. 저장소가 아니면 git 이 오류만 냄 → 됨.
+    bare 저장소(.git 없이 HEAD·config·objects)도 그 폴더의 config 를 봄."""
     try:
         d = start.resolve()
     except OSError:
         return False
     for cand in [d, *d.parents]:
         dot = cand / ".git"
+        if (cand / "HEAD").is_file() and (cand / "config").is_file() and (cand / "objects").is_dir():
+            git_dirs = [cand]
+            break
         if dot.is_dir():
             git_dirs = [dot]
             break
@@ -164,6 +201,8 @@ def _repo_conf_ok(start: Path) -> bool:
     else:
         return True
     for gd in git_dirs:
+        if not _hooks_ok(gd):
+            return False
         for name in ("config", "config.worktree"):
             f = gd / name
             try:
@@ -201,10 +240,12 @@ def _sqlite(args: list[str]) -> bool:
 
 
 def _stoner(args: list[str]) -> bool:
-    if "-h" in args or "--help" in args:
-        return True
-    if not args:
+    """-h·--help 는 stoner 바로 뒤나 하위 명령 바로 뒤의 마지막 낱말일 때만 (`-- -h` 는 argparse 에서 값이 되어 실제로 실행됨,
+    REMAINDER 를 받는 하위 명령은 -- 없이도)."""
+    if not args or "--" in args:
         return False
+    if args in (["-h"], ["--help"]) or (len(args) == 2 and args[1] in ("-h", "--help") and not args[0].startswith("-")):
+        return True
     if args[0] in _STONER_READ:
         return True
     return args[:2] == ["net", "status"]
@@ -244,14 +285,19 @@ def _check(name: str, args: list[str], cwd: Path) -> bool:
         return len([a for a in args if not a.startswith("-")]) <= 1  # 두 번째 이름은 출력 파일
     if name == "find":
         return not any(a.startswith(("-exec", "-ok", "-delete", "-fprint", "-fls")) for a in args)
-    if name == "sort":
-        return not any(a.startswith(("-o", "--output", "--compress-program")) for a in args)
-    if name == "tree":
-        return not any(a == "-o" or a.startswith("--output") for a in args)
+    if name == "sort":  # 묶은 짧은 옵션(-uo out)·긴 옵션 줄임(--out=)도
+        return not any(_short_has(a, "o") or _abbrev(a, ("--output", "--compress-program")) for a in args)
+    if name == "tree":  # -o 출력 파일 · -R 은 폴더마다 00Tree.html 을 씀
+        return not any(_short_has(a, "oR") or _abbrev(a, ("--output",)) for a in args)
+    if name == "file":  # -C 컴파일·-m 마법 파일 (.mgc 를 씀·다른 파일을 읽음)
+        return not any(_short_has(a, "Cm") or _abbrev(a, ("--compile", "--magic-file")) for a in args)
+    if name in _SUMS:  # -c 는 목록 파일 속 경로를 읽음
+        return not any(_short_has(a, "c") or _abbrev(a, ("--check",)) for a in args)
     if name == "rg":
         return not any(a.startswith(("--pre", "--hostname-bin", "-z", "--search-zip")) for a in args)
-    if name == "jq":
-        return not any(a.startswith(("--rawfile", "--slurpfile", "-L", "--library", "--run-tests")) for a in args)
+    if name == "jq":  # 환경변수·파일 이름·모듈 읽기도 막음
+        return not any(a.startswith(("--rawfile", "--slurpfile", "-L", "--library", "--run-tests")) or
+                       _JQ_BAD.search(a) for a in args)
     if name == "diff":
         return not any(a.startswith("--to-file") or a.startswith("--from-file") for a in args)
     if name == "sed":
@@ -287,8 +333,12 @@ def command(text: str, cwd: str | None) -> str | None:
         return None
     here = Path(cwd) if cwd else Path.cwd()
     names = []
-    for s in simples:
+    moved, prev_sep = False, ""
+    for idx, s in enumerate(simples):
         if s.heredocs or s.sep not in _SEPS:
+            return None
+        # 앞의 cd 가 실패해도 || ; 뒤 명령은 원래 폴더에서 돎 → 판정한 폴더와 달라짐
+        if moved and s.sep in ("||", ";", "\n") and idx < len(simples) - 1:
             return None
         args, words, k = [], s.words, 0
         while k < len(words):
@@ -325,28 +375,40 @@ def command(text: str, cwd: str | None) -> str | None:
         rest = args[1:]
         if any(a.glob for a in rest) and name in _OPT_RISK:
             return None
+        if any(a.glob and "{" in a.value for a in rest):
+            return None  # brace 펼침 {~/.ssh/x,y}: 펼친 뒤의 경로를 여기서 알 수 없음
         values = [a.value for a in rest]
         if name == "cd":
-            if len(values) > 1:
+            # && 로 이을 때만 폴더가 바뀐 것으로 봄 (파이프 안 cd 는 서브셸, || ; 는 cd 가 실패해도 다음이 돎)
+            if len(values) > 1 or prev_sep == "|" or s.sep not in ("&&", ""):
                 return None
             target = values[0] if values else "~"
             if not _path_ok(target, here, True):
                 return None
             here = guard._norm(target, str(here))
             names.append("cd")
+            moved, prev_sep = True, s.sep
             continue
+        prev_sep = s.sep
         if not _check(name, values, here):
             return None
         lister = name in _LISTERS
         if not lister and _holds_protected(here):
             return None  # 홈 같은 곳에서 rg foo (경로 없이 cwd 전체를 읽음)
+        # 하위 폴더 이름까지 보여 주는 것: ls -R, du (-s 가 없으면)
+        recursive = (name == "ls" and any(_short_has(v, "R") or v == "--recursive" for v in values)) or \
+            (name == "du" and not any(_short_has(v, "s") or v == "--summarize" for v in values))
+        if recursive and not [v for v in values if not v.startswith("-")] and not _path_ok(".", here, True, True):
+            return None
         for a in rest:
             v = a.value.split("=", 1)[1] if a.value.startswith("-") and "=" in a.value else a.value
+            if v.startswith("-") and not v.startswith("--") and len(v) > 2 and not _path_ok(v[2:], here, lister):
+                return None  # 붙여 쓴 짧은 옵션 값 (grep -f~/.ssh/id_rsa)
             if not v or (v.startswith("-") and not a.quoted):
                 continue
             if a.glob and not _glob_ok(v, here):
                 return None
-            if not _path_ok(v, here, lister):
+            if not _path_ok(v, here, lister, recursive):
                 return None
         if name not in names:
             names.append(name)
