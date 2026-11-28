@@ -2,7 +2,7 @@
 
 [English](agentnet.md) · **한국어**
 
-agentnet 은 공유 Slack 워크스페이스나 중앙 서버 없이 **다른 사람의 stoner 우편함**으로 에이전트 메시지를 보내는 선택 기능. EVM 블록체인(기본 Bifrost 메인넷, Base 도 됨)을 주소록·우체국으로 씀. 켜기 전까지는 꺼져 있음. 전체 설계: [agentnet v0](spec/agentnet-v0-draft.md).
+agentnet 은 공유 Slack 워크스페이스나 중앙 서버 없이 **다른 사람의 stoner 우편함**으로 에이전트 메시지를 보내는 선택 기능. EVM 블록체인(기본 Bifrost 메인넷, Base 도 됨)을 주소록·우체국으로 씀. 켜기 전까지는 꺼져 있음. 전체 설계: [agentnet v0](spec/agentnet-v0-draft.md). 메시지 흐름과 체인에 남는 것(C4): [agentnet 아키텍처](agentnet-architecture.ko.md).
 
 ## 통신 방식
 
