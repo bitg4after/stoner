@@ -146,10 +146,16 @@ def has_secret(command: str) -> bool:
     return mask(command) != command
 
 
+def _hidden(command: str) -> bool:
+    """방향 바꿈·폭 없는 문자·제어 문자 (화면에 보이는 것과 실행되는 것이 달라질 수 있음) → 대상 아님."""
+    from stoner import userrun
+    return userrun.hidden_char(command, allow="\n\t") is not None
+
+
 def eligible(row: dict) -> bool:
     from stoner import remote
     return (row["kind"] == "permission" and row.get("tool_name") == "Bash" and bool(row.get("command"))
-            and not has_secret(row["command"])
+            and not has_secret(row["command"]) and not _hidden(row["command"])
             and bool(row["danger"]) and row["danger"] not in ("?", remote.DANGER_LONG, remote.DANGER_UNSAFE)
             and not row.get("mode") and not row.get("answered_at"))
 
