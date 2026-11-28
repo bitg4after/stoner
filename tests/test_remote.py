@@ -677,6 +677,15 @@ def test_forwarded_long_command_does_not_say_no_buttons(env):
     assert "버튼 없음" not in remote.forward_text(conn, row, "slack")
 
 
+def test_forward_text_tells_dispatcher_not_to_attach_input_wait(env):
+    conn, _ = env
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES ('q1', 's1', 'question', '어느 쪽으로 할까요?', 'queued', 100.0)")
+    text = remote.forward_text(conn, remote._rows(conn, "token = 'q1'")[0], "slack")
+    assert "--ask 없이" in text and "--ask q1" not in text and "stoner remote answer q1" in text
+
+
 def test_too_long_command_gets_no_buttons(env):
     conn, _ = env
     ch = ButtonChannel()

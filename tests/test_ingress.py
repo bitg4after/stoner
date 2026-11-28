@@ -1333,6 +1333,8 @@ def test_notice_without_live_dispatcher_goes_direct(conn):
 def test_prompt_tells_how_to_mediate_asks():
     for prompt in ingress.DISPATCHER_PROMPT.values():
         assert "--ask <token>" in prompt and "stoner remote answer <token>" in prompt
+    assert "입력 대기에는 `--ask` 를 붙이지 않는다" in ingress.DISPATCHER_PROMPT["ko"]
+    assert "Do not attach `--ask` to input waits" in ingress.DISPATCHER_PROMPT["en"]
 
 
 # ---------- send --to new: dispatcher 가 새 작업 세션을 띄워 넘김 ----------

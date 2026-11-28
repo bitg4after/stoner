@@ -130,7 +130,8 @@ listen 이 3초마다 확인해서 만료되거나(⌛ 만료) 컴퓨터에서 �
 
 ```
 queued ──flush──▶ dispatcher 에 stoner 메시지 (event·wake, "[원격 질문 · 종류] 세션 · token <token>")   (forwarded)
-dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ──▶ 요약 글 + 그 아래 stoner 가 만든 실제 내용·버튼 글 (sent)
+dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ──▶ 요약 글 + 그 아래 stoner 가 만든 실제 내용·버튼 글 (sent)   (권한 확인·질문)
+dispatcher ── stoner send --to channel:<채널> "요약" ──▶ 요약 글만 (forwarded 유지)   (입력 대기)
 사용자 버튼 ──▶ 위 "흐름" 과 같은 확인 (같은 대화·같은 글·1회용·만료·허용 사용자·화면 확인)
 사용자 글 답 ──▶ dispatcher ── stoner remote answer <token> <답> --ref <답 메시지 id> ──▶ 질문·입력 대기에만 입력
 ```
@@ -138,7 +139,7 @@ dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ─�
 - 넘기는 조건: 설정 `remote_via_dispatcher` on(기본) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
 - 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 위험 작업은 채널 글과 같이 내용을 가리고 위험 이름만, 잘린 명령은 "버튼 없음" 표시
 - 되돌림: dispatcher 가 `FORWARD_WAIT`(120초) 안에 안 가져가거나(전달 기록 없음) 넘긴 뒤 dispatcher 가 사라지면 채널로 바로 보냄 (붙이기 전만). 넘긴 메시지는 만료시켜서 늦게 전달되지 않게 함
-- `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 감
+- `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 가지만, 버튼이 없어 dispatcher 요약과 같은 내용이 두 번 보이므로 dispatcher 안내(프롬프트·넘김 메시지)는 입력 대기에 붙이지 말라고 함 → 요약 글만 보내고 사용자 글 답은 `stoner remote answer` 로 넘김
 - `stoner remote answer`: choice·question 만 (권한 확인은 거절). `--ref` 는 질문을 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지여야 함 (전달된 글·다른 사람 말·세션 메시지 안 됨). 입력 대기 답은 그 메시지 안에 있는 말 그대로만 (dispatcher 가 지어낸 말을 세션에 넣지 못하게). 보기는 번호나 이름이고, 그 번호나 이름도 그 메시지 안에 있어야 함. 그 뒤 확인(만료·다음으로 넘어감·화면)·키 입력은 버튼·답장과 같은 함수
 - 붙이지도 답하지도 않으면 버튼과 같은 시간이 지나 만료. 자리 비움 키 입력(away-key)은 넘긴 채로도 위험·잘린 작업은 바로, 답이 없으면 만료 때 Esc(거부)
 - Rust `stoner-mcp` 는 `asks` 가 있으면 Python 으로 넘김
