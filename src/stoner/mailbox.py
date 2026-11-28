@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from stoner import i18n, shared, store
+from stoner import tags as tag_mod
 
 KINDS = ("event", "handoff", "reply")
 # role·channel·user 는 ingress v1 (docs/spec/ingress-v1.md). 어느 세션에도 맞지 않음:
@@ -21,6 +22,7 @@ ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 _EN = {"to_value 필요": "to_value required",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
        "첨부는 channel 주소로 보낼 때만": "attachments only go to channel addresses",
+       "태그는 handoff 에만": "tags only go with a handoff",
        "보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)":
            "a guarded request can only be handed to Claude sessions (the recipient has no tool-limit hook)",
        "허용 폴더 밖 ({dirs}, 추가: stoner config set attach_dirs): {path}":
@@ -166,9 +168,10 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
-         attach=()) -> str:
+         attach=(), tags=()) -> str:
     """external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
-    attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하)."""
+    attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
+    tags: handoff 만. ticket_key 가 있으면 그 작업에 바로, 받은 세션이 작업한 작업에는 tags.settle 이 붙임."""
     if kind not in KINDS or to_type not in TO_TYPES:
         raise ValueError(f"kind={kind} to_type={to_type}")
     if to_type != "broadcast" and not to_value:
@@ -178,6 +181,9 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
+    names = tag_mod.clean_all(tags)
+    if names and kind != "handoff":
+        raise ValueError(t("태그는 handoff 에만"))
     msg_id = secrets.token_hex(4)
     if to_type == "role":
         # 역할을 맡은 세션이 있으면 바로 그 세션 주소로. 없으면 role 로 두고 stoner listen 이 나중에 바꿈
@@ -198,6 +204,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
+    if names:
+        conn.execute("UPDATE message SET tags = ? WHERE id = ?", (json.dumps(names, ensure_ascii=False), msg_id))
+        if ticket_key:
+            conn.executemany("INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, ?)",
+                             [(ticket_key, n, f"msg:{msg_id}", now) for n in names])
     return msg_id
 
 

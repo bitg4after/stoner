@@ -20,6 +20,7 @@
 | `to_type` / `to_value` | `session:<id>` · `ticket:<KEY>` · `worktree:<path>` · `agent:<claude\|codex\|gemini>` · `broadcast` · `role:dispatcher` · `channel:<채널>` (뒤 둘은 [ingress v1](ingress-v1.md)). 보낼 때만 `new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 `session:<새 ID>` 로 기록 ([작업 세션 띄우기](ingress-v1.md#작업-세션-띄우기---to-new)) |
 | `ticket_key`, `subject`, `body`(4000자 상한), `refs`(URL·파일 목록) | |
 | `reply_to` | 답장 대상 메시지 ID |
+| `tags` | 작업 태그 JSON 목록 (handoff 만). `ticket_key` 가 있으면 그 작업에 바로, 받은 세션이 이 메시지 뒤에 실제로 작업한 worktree 의 작업에도 붙음 (`work_tag`) |
 | `priority` | `normal` · `wake`(쉬는 세션도 깨우는 어댑터 사용) |
 | `state` | event·reply: `open` / handoff: 아래 상태 |
 | `created_at`, `expires_at` | 기본 만료 3일 |

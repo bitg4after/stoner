@@ -78,9 +78,19 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 사용자가 "메모해 둬", "기억해 둬", "나중에 xxx 해야 한다고 남겨 줘" 라고 하면 stoner 메모로 남김. "메모 뭐 있어", "전에 뭐 하기로 했지" 는 메모에서 찾음.
 
 - MCP: `memo`(body, ticket) · `memos`(ticket, query, include_done) · `memo_edit`(id, body — 통째로 바꾸므로 먼저 memos 로 내용 확인) · `memo_done`(id, undo)
-- CLI: `stoner memo "내용" [--ticket DP-1]` · `stoner memo` (열린 메모) · `stoner memo --show ID` (한 건 전체, 줄바꿈 그대로) · `stoner memo --search 키워드` · `stoner memo --edit ID "새 내용"` · `stoner memo --done ID` · `--all` 끝낸 것까지
+- CLI: `stoner memo "내용" [--ticket APP-1]` · `stoner memo` (열린 메모) · `stoner memo --show ID` (한 건 전체, 줄바꿈 그대로) · `stoner memo --search 키워드` · `stoner memo --edit ID "새 내용"` · `stoner memo --done ID` · `--all` 끝낸 것까지
 - ticket 을 안 주면 지금 위치한 worktree 의 티켓에 붙고, 남긴 세션도 기록됨 (Codex 는 `--session`/`session` 으로 세션 ID 를 넘김)
 - `stoner top` 의 메모 탭·작업 상세·세션 상세에도 보임 (e 로 고치기, x 로 끝냄·되돌림). 메모 탭의 '＋ 새 메모'·n, 작업 상세의 메모 제목 줄·n 으로 top 에서 바로 남김 (화면 가운데 입력 상자: 여러 줄·화살표로 커서 이동, 첫 줄이 목록 제목. 작업 상세에서 남기면 그 작업에 붙음). `stoner status` 끝에 열린 메모가 나옴
+
+## 태그
+
+작업(티켓·티켓 없는 worktree 작업)에 태그를 여러 개 붙여 묶어 봄. 미리 정해 둔 태그 목록은 없음 (아무 이름이나, 공백·쉼표 없이 64자 이하, 소문자로 저장)
+
+- CLI: `stoner tag` (태그별 작업) · `stoner tag add <태그>… [--ticket APP-1]` · `stoner tag rm <태그>… [--ticket APP-1]` (ticket 을 안 주면 지금 worktree 의 작업)
+- MCP: `tag`(action list|add|remove, tags, ticket)
+- handoff 에 `--tag <태그>` (여러 번, MCP send 의 tags): `--ticket` 이 있으면 그 작업에 바로, 없으면 받은 세션이 그 뒤 실제로 작업한 worktree 의 작업에 붙음
+- 보기: `stoner status --tag <태그>` · MCP `status`/`who` 의 tag · `stoner top` 작업·세션 목록과 작업 상세에 `#태그` 표시
+- 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 stoner 메모로 남김
 
 ## 메시지
 
@@ -95,7 +105,7 @@ MCP 서버(`stoner`)가 등록돼 있으면 `status`·`who`·`send`·`inbox`·`a
 
 ```bash
 stoner send "본문" --to ticket:DP-123|session:<id>|worktree:<path>|agent:codex|broadcast \
-  [--kind handoff] [--subject ...] [--ref URL] [--priority wake]
+  [--kind handoff] [--subject ...] [--ref URL] [--priority wake] [--tag <태그>]
 stoner send "답장" --reply <id>
 stoner inbox                 # Claude 는 현재 세션 자동 인식, Codex 는 --session <id>
 stoner ack <id> [--state accepted|working|completed|failed|declined]
