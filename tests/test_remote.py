@@ -234,13 +234,55 @@ def test_unknown_surface_or_missing_record_has_no_buttons(env):
     conn, calls = env
     ch = ButtonChannel()
     calls["surface"] = None
-    perm(conn, 100.0)
+    token = perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons == [] and "세션 터미널(cmux 탭·herdr pane)을 몰라" in ch.sent[0]
-    notify(300.0)  # PermissionRequest 기록 없이 알림만 → 무슨 일인지 모르니 버튼 없음
+    # 터미널을 모르면 원격으로 답할 수 없으니 알리지도 않음
+    assert ch.sent == [] and state(conn, token) == "skipped"
+    notify(300.0)  # PermissionRequest 기록 없이 알림만 → 무슨 일인지 모르니 버튼 없이 경고는 보냄
     remote.flush(conn, ch, 301.0, CHAT)
-    assert len(ch.sent) == 2 and ch.buttons == []
+    assert len(ch.sent) == 1 and ch.buttons == []
+
+
+def _forked_session(conn, calls, monkeypatch, screens):
+    """s1 은 old 를 백그라운드로 옮겨 생긴 세션. herdr 는 실제 pane(w29:p1)을 old 로, s1 은 다른 대화 pane(wX:p2)으로 앎."""
+    hook.handle("claude", {"session_id": "old", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 5.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in = 's1' WHERE session_id = 'old'")
+    calls["surface"] = None
+    calls["herdr_agents"] = {"s1": {"pane_id": "wX:p2"}, "old": {"pane_id": "w29:p1"}}
+    monkeypatch.setattr(remote, "_screen", lambda term: screens.get(term.id, "❯ \n"))
+
+
+def test_forked_session_button_goes_to_pane_showing_the_dialog(env, monkeypatch):
+    conn, calls = env
+    _forked_session(conn, calls, monkeypatch, {"w29:p1": dialog("uv run pytest -q")})
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
+    assert ch.answers[-1] == "✅ 허용함" and calls["herdr"] == [("pane", "send-text", "w29:p1", "1")]
+
+
+def test_forked_session_reply_is_not_typed_into_unrelated_pane(env, monkeypatch, tmp_path):
+    conn, calls = env
+    screens = {"w29:p1": "⏺ 예전 대화\n❯ \n"}
+    _forked_session(conn, calls, monkeypatch, screens)
+    ch = ButtonChannel()
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "**측정** 방식을 A 와 B 중 어느 걸로 할까요?"}]}}))
+    notify(100.0, ntype="idle_prompt", transcript_path=str(transcript))
+    remote.flush(conn, ch, 101.0, CHAT)
+    reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "A", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "4", "telegram", 110.0)[0][1].reply == "입력 못 함 (그 세션 화면을 못 찾음)"
+    assert calls["herdr"] == []
+
+    screens["w29:p1"] = "⏺ 측정 방식을 A 와 B 중\n  어느 걸로 할까요?\n❯ \n"  # 마크다운은 화면에서 빠지고 줄이 접힘
+    reply = Inbound("telegram", f"{CHAT}:8", CHAT, OWNER, "me", "A", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "5", "telegram", 111.0)[0][1].reply == "입력함 → Airflow PR (s1)"
+    assert calls["herdr"] == [("agent", "prompt", "w29:p1", "A")]
 
 
 def test_single_choice_question_gets_option_buttons(env):
