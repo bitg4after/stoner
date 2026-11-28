@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 scanner/target/
+native/target/
 
 # 비밀값 실수 방지
 .env

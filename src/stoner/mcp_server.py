@@ -101,11 +101,11 @@ def call(name: str, args: dict) -> str:
                 from stoner import ingress
                 if args.get("asks"):
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
-                msg_id, report = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
+                msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                   subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
                                                   engine=args.get("engine", "claude"), model=args.get("model"),
                                                   tags=args.get("tags") or [])
-                return t("mcp.sent", id=msg_id) + "\n" + report
+                return t("mcp.sent", id=msg_id) + "\n" + notice
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
@@ -162,6 +162,9 @@ def call(name: str, args: dict) -> str:
             return "\n".join(
                 f"#{m.id} [{m.kind}/{m.state}] {t('mcp.read') if acked else t('mcp.unread')} from {m.sender} · "
                 f"{m.subject or ''}{marks.get(m.id, '')}\n    {m.body}" for m, _, acked in items) or t("mcp.inbox_empty")
+        if name == "bug_draft":
+            from stoner import bugreport
+            return bugreport.agent_draft(args.get("description", ""), args.get("incident"), _session(args))
         if name == "ack":
             sid = _session(args)
             if not sid:
@@ -186,12 +189,18 @@ def handle(req: dict) -> dict | None:
         result = {"tools": tools()}
     elif method == "tools/call":
         params = req.get("params") or {}
-        try:
-            text, is_error = call(params.get("name"), params.get("arguments") or {}), False
+        from stoner import incident
+        name, started = None, time.monotonic()
+        try:  # params 가 dict 가 아니어도 여기서 잡혀 도구 오류로 돌려줌
+            name = params.get("name")
+            text, is_error = call(name, params.get("arguments") or {}), False
         except KeyError as e:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": t("mcp.unknown", e=e)}}
         except Exception as e:  # 도구 실패는 결과로 돌려줌
+            incident.record_exc(f"mcp:{name}")
             text, is_error = t("mcp.error", e=e), True
+        ms = (time.monotonic() - started) * 1000
+        incident.check_slow(f"mcp:{name}", ms, {str(name): ms})
         result = {"content": [{"type": "text", "text": text}], "isError": is_error}
     elif method == "ping":
         result = {}

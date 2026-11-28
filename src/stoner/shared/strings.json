@@ -103,6 +103,14 @@
     "ko": "메모 끝냄 표시 (undo 면 되돌림)",
     "en": "mark a memo done (undo reopens it)"
   },
+  "mcp.bug_draft": {
+    "ko": "stoner 자체의 버그·느림을 겪었을 때 제보 초안 요청. 가린 초안 요약과 [이슈 올리기] 버튼이 사용자 채널로 가고, 올리기는 사용자만 함 (1시간 3개까지)",
+    "en": "request a bug report draft when stoner itself misbehaves or is slow. A masked summary with a [File issue] button goes to the user's channel; only the user can file it (up to 3 per hour)"
+  },
+  "mcp.bug_draft_incident": {
+    "ko": "stoner doctor·stoner bug --list 에 보이는 사건 지문 (선택)",
+    "en": "incident fingerprint shown by stoner doctor or stoner bug --list (optional)"
+  },
   "mcp.inbox": {
     "ko": "내가 받은 메시지 목록",
     "en": "messages I received"
