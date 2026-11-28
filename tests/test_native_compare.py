@@ -63,6 +63,7 @@ def dump(db: Path, tmp: Path) -> dict:
             "SELECT message_id, session_id, adapter, status, delivered_at, acked_at FROM delivery")),
         "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
             "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
+        "guard": sorted(conn.execute("SELECT session_id, peer FROM session_guard")),
     }
     conn.close()
     text = json.dumps(out, ensure_ascii=False).replace(str(tmp), "<TMP>")
@@ -386,6 +387,8 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
         if lang:
             store.set_setting(conn, "lang", lang)
         store.set_setting(conn, "update_behind", "2")  # 첫 SessionStart(s2) 만 업데이트 알림, 다음(x1)은 하루 안이라 없음
+        # s1 은 Slack relay 요청과 다른 사람(UBOB) 요청 표시가 붙은 세션. 터미널 입력 턴에 relay 표시만 풀림
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'relay', 1.0), ('s1', 'UBOB', 1.0)")
     return fill
 
 
@@ -413,6 +416,9 @@ def hook_events(root: Path) -> list[tuple[str, object]]:
         ("claude", {"session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": str(wt2), "prompt": "hi"}),
         ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {"a": [{"path": "rel"}]}}),
         ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}}),
+        ("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": str(wt),
+                    "prompt": "[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 1건 도착."}),
+        ("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": str(wt), "prompt": "계속"}),
         ("claude", {"session_id": "s2", "hook_event_name": "Stop", "cwd": str(wt2)}),
         ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(plain)}),
         ("codex", {"session_id": "x1", "hook_event_name": "SessionStart", "cwd": str(wt)}),

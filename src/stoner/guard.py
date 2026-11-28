@@ -481,6 +481,30 @@ def mark_message(conn, message_id: str, peer: str) -> None:
     conn.execute("INSERT OR IGNORE INTO message_guard (message_id, peer) VALUES (?, ?)", (message_id, peer))
 
 
+TYPED_SEC = 30  # stoner 가 채널 답장을 입력창에 넣은 뒤 이 안에 온 프롬프트는 사용자 입력으로 보지 않음
+# 깨우기 알림(adapters.herdr_notice)의 고정 머리말 (한·영)
+_STONER_NOTICE = ("[stoner 알림 —", "[stoner notice —")
+
+
+def typed(conn, session_id: str, now: float) -> None:
+    """stoner 가 이 세션 입력창에 채널 글을 넣기 직전에 기록. 그 프롬프트로 relay 표시가 풀리지 않게 (on_prompt)."""
+    conn.execute("DELETE FROM typed_prompt WHERE at < ?", (now - TYPED_SEC,))
+    conn.execute("INSERT OR REPLACE INTO typed_prompt (session_id, at) VALUES (?, ?)",
+                 (store.resolve_session(conn, session_id), now))
+
+
+def on_prompt(conn, session_id: str, prompt, now: float) -> None:
+    """UserPromptSubmit: 사용자가 직접 입력한 턴이면 relay 표시를 풂 (표시를 세션 단위 → 요청 단위로).
+    이 턴에 relay 메시지가 다시 전달되면 trigger 로 다시 붙으므로 메일 주입보다 먼저 불러야 함.
+    stoner 가 넣은 프롬프트(깨우기 알림·채널 답장)는 사용자 입력이 아니라 그대로 둠. 다른 사람 요청 표시는 세션 단위 유지."""
+    if isinstance(prompt, str) and prompt.lstrip().startswith(_STONER_NOTICE):
+        return
+    sid = store.resolve_session(conn, session_id)
+    if conn.execute("SELECT 1 FROM typed_prompt WHERE session_id = ? AND at >= ?", (sid, now - TYPED_SEC)).fetchone():
+        return
+    conn.execute("DELETE FROM session_guard WHERE peer = ? AND session_id IN (?, ?)", (RELAY, session_id, sid))
+
+
 def peers_of(conn, session_id: str) -> set[str]:
     return {r[0] for r in conn.execute("SELECT peer FROM session_guard WHERE session_id = ?", (session_id,))}
 
