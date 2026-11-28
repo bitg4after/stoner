@@ -324,3 +324,86 @@ def test_ensure_layout_moves_old_data_and_links(tmp_path, monkeypatch):
     assert (tmp_path / ".local/bin/stoner").resolve() == (home / "venv/bin/stoner").resolve()
     lifecycle.ensure_layout(dry_run=False)  # 다시 실행해도 같음
     assert store.data_dir() == home / "data"
+
+
+def _source(path: Path, marker: str = "") -> Path:
+    """install.sh·pyproject.toml·src/stoner 가 있는 가짜 stoner 소스 (install.sh 는 실행됐다는 표시만 남김)."""
+    (path / "src/stoner").mkdir(parents=True)
+    (path / "src/stoner/__init__.py").write_text("")
+    (path / "pyproject.toml").write_text('[project]\nname = "stoner"\n')
+    (path / "install.sh").write_text(f"echo {marker or path.name} > installed.txt\n")
+    return path
+
+
+def test_switch_source_clones_url_and_runs_its_install(tmp_path, monkeypatch):
+    """URL 을 주면 --dir 에 clone 하고 그 install.sh 를 실행, 옛 소스 경로를 previous_source 에 남김."""
+    from stoner import store
+    upstream = _source(repo(tmp_path / "upstream"), "new")
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "i", cwd=upstream)
+    old = _source(tmp_path / "mono" / "tools" / "stoner")
+    monkeypatch.setattr(lifecycle, "SRC", old)
+    monkeypatch.chdir(tmp_path)
+    dest = tmp_path / "stoner"
+    assert lifecycle.switch_source(str(upstream.as_uri()), str(dest)) == 0
+    assert (dest / "install.sh").exists() and (tmp_path / "installed.txt").read_text().strip() == "new"
+    assert store.get_setting(store.connect(), lifecycle.PREVIOUS_SOURCE, "") == str(old)
+
+
+def test_switch_source_refuses_foreign_or_dirty_dest(tmp_path, monkeypatch, capsys):
+    upstream = _source(repo(tmp_path / "upstream"))
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "i", cwd=upstream)
+    monkeypatch.setattr(lifecycle, "SRC", _source(tmp_path / "old"))
+    monkeypatch.chdir(tmp_path)
+    other = repo(tmp_path / "other")  # 다른 레포가 이미 그 자리에 있음
+    assert lifecycle.switch_source(upstream.as_uri(), str(other)) == 1
+    dest = tmp_path / "stoner"
+    git("clone", "-q", upstream.as_uri(), str(dest), cwd=tmp_path)
+    (dest / "local.txt").write_text("x")  # 같은 URL 의 clone 이지만 커밋 안 한 변경
+    assert lifecycle.switch_source(upstream.as_uri() + "/", str(dest)) == 1
+    assert not (tmp_path / "installed.txt").exists()
+    (dest / "local.txt").unlink()  # 깨끗해지면 기존 clone 을 그대로 씀
+    assert lifecycle.switch_source(upstream.as_uri(), str(dest)) == 0
+
+
+def test_switch_source_local_folder_checks(tmp_path, monkeypatch):
+    old = _source(tmp_path / "old")
+    monkeypatch.setattr(lifecycle, "SRC", old)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notstoner").mkdir()
+    assert lifecycle.switch_source(str(tmp_path / "notstoner")) == 1
+    assert lifecycle.switch_source(str(old)) == 0 and not (tmp_path / "installed.txt").exists()  # 이미 이 소스
+    assert lifecycle.switch_source(str(_source(tmp_path / "new"))) == 0
+    assert (tmp_path / "installed.txt").read_text().strip() == "new"
+
+
+def test_vendored_top_detects_copy_inside_another_repo(tmp_path, monkeypatch):
+    mono = repo(tmp_path / "mono")
+    sub = mono / "tools" / "stoner"
+    sub.mkdir(parents=True)
+    monkeypatch.setattr(lifecycle, "SRC", sub)
+    assert lifecycle.vendored_top().resolve() == mono.resolve()
+    monkeypatch.setattr(lifecycle, "SRC", mono)
+    assert lifecycle.vendored_top() is None
+
+
+def test_install_skill_repoints_old_stoner_link(tmp_path, monkeypatch):
+    """옮기기 전 소스의 스킬 링크(깨진 것 포함)는 지금 소스로 바꾸고, stoner 스킬이 아닌 링크·파일은 그대로."""
+    old_skill = tmp_path / "mono/tools/stoner/skills/stoner"
+    old_skill.mkdir(parents=True)
+    (old_skill / "SKILL.md").write_text("---\nname: stoner\ndescription: x\n---\n")
+    moved, broken, foreign, plain = (tmp_path / f"{n}/skills/stoner" for n in ("a", "b", "c", "d"))
+    for p in (moved, broken, foreign, plain):
+        p.parent.mkdir(parents=True)
+    moved.symlink_to(old_skill)
+    broken.symlink_to(tmp_path / "gone/skills/stoner")
+    other = tmp_path / "x/skills/stoner"
+    other.mkdir(parents=True)
+    (other / "SKILL.md").write_text("---\nname: something-else\n---\n")
+    foreign.symlink_to(other)
+    plain.mkdir()
+    monkeypatch.setattr(install, "SKILL_TARGETS", [moved, broken, foreign, plain])
+    install.install_skill(dry_run=False)
+    assert moved.resolve() == install.SKILL_SRC and broken.resolve() == install.SKILL_SRC
+    assert foreign.resolve() == other.resolve() and plain.is_dir() and not plain.is_symlink()

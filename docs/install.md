@@ -62,6 +62,22 @@ If you installed with `uv tool install -e …`, run `~/stoner/install.sh` once a
 - Removes the old uv tool install and repoints `~/.local/bin/stoner` to the new one
 - Settings such as the work folder and production branches live in the DB, so they carry over
 
+## Moving from a vendored copy
+
+If you installed from a copy of stoner kept inside another repo (for example a `tools/stoner` folder in a monorepo), `stoner update` cannot switch to this repo by itself: it only fast-forwards the branch that checkout follows, and the two histories are unrelated. `stoner update` prints a hint when it sees this. Move once with:
+
+```bash
+stoner update --source https://github.com/bitg4after/stoner.git   # clones into ~/stoner (--dir <folder> for another place)
+stoner update --source ~/stoner                                   # or use a checkout you already have
+```
+
+- Clones the repo (an existing folder is used only if it is a clean clone of the same URL), shows the old and new source and asks first in a terminal, then runs the new source's `install.sh`
+- Reinstalls `~/.stoner/venv` from the new source and repoints `~/.stoner/src` and the skill links (`~/.claude/skills/stoner`, `~/.codex/skills/stoner`) — a skill link to the old copy, even a broken one, is replaced
+- Data (`~/.stoner/data`), settings, hooks, MCP, launchd jobs and keychain items stay as they are. The DB schema only adds tables and columns, so both versions can read it
+- After the move, `stoner update` follows `origin/main` of the new checkout. Restart agent sessions to reload the MCP server
+- Roll back: `sh <old source>/install.sh` (the old path is printed and kept in the `previous_source` setting)
+- If you had set a custom `dispatcher_command`, switch it to a preset (`stoner config set dispatcher_command preset:<tool>`); managed sessions need a built-in launch template
+
 ## Changing things later
 
 - Work folder: `stoner setup --root <folder>`
