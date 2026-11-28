@@ -98,6 +98,9 @@ _EN = {
         "Only the user's button press approves",
     "→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
         "→ Attach it with `--ask {token}`, or when the user answers in text, `stoner remote answer {token} <answer> --ref <answer message id>`",
+    "→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
+        "→ Summarize it with what the user needs to answer, without --ask; when the user answers in text, "
+        "`stoner remote answer {token} <answer> --ref <answer message id>`",
     "버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)":
         "If the buttons expire while the prompt is still open, the same --ask {token} issues new ones "
         "(the user can also send /pending)",
@@ -671,6 +674,9 @@ def forward_text(conn, row: dict, channel: str) -> str:
         lines.append(t("→ 사용자에게 짧게 알리고 `stoner send --to channel:{channel} --ask {token} \"...\"` 로 버튼을 붙일 것. "
                        "승인은 사용자가 버튼을 눌러야만 됨", channel=channel, token=row["token"]))
         lines.append(t("버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)",
+                       token=row["token"]))
+    elif row["kind"] == "question":  # 입력 대기는 버튼이 없어 --ask 로 붙이면 요약과 같은 내용이 한 번 더 올라감
+        lines.append(t("→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
                        token=row["token"]))
     else:
         lines.append(t("→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
