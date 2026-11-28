@@ -66,7 +66,7 @@ flowchart LR
 | failover 감시 | 60초마다 | launchd | DB 리스를 잡은 하나만 판정 |
 | stoner.db | 파일 | — | `~/.stoner/data/stoner.db` (`STONER_DB` 로 바꿈). 스키마 버전은 스키마의 CRC, 다르면 Rust 가 Python 에 넘김 |
 | Slack relay | 서버 | 관리자 | 연결한 PC 와 같은 신뢰 수준으로 운영해야 함 ([relay v1](spec/relay-v1.md)) |
-| agentnet 컨트랙트 | 체인 | 네트워크마다 한 번 배포 | 주소는 `scripts/agentnet/<network>.json` |
+| agentnet 컨트랙트 | 체인 | 네트워크마다 한 번 배포 | 주소는 `scripts/agentnet/<network>.json`. 안쪽: [agentnet 아키텍처](agentnet-architecture.ko.md) |
 
 ## 3. 컴포넌트
 
