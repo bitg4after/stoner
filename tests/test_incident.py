@@ -217,10 +217,10 @@ def test_mcp_bad_params_still_tool_error_and_status_works():
     ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abcdefghijkl", "eyJ", "[가림]"),
     ("db password=hunter2xyz", "hunter2", "password=[가림]"),
     ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG", "wJalr", "[가림]"),
-    ("open file:/Users/zz/PycharmProjects/unni-api/x.db", "unni-api", "file:<path>/x.db"),
-    ("open /Users/x/My Documents/healingpaper/x.py failed", "healingpaper", "<path>/x.py failed"),
+    ("open file:/Users/zz/PycharmProjects/acme-api/x.db", "acme-api", "file:<path>/x.db"),
+    ("open /Users/x/My Documents/acmecorp/x.py failed", "acmecorp", "<path>/x.py failed"),
     ('File "/Users/x/My Docs/proj/y.py", line 3', "My Docs", 'File "<path>/y.py", line 3'),
-    ("at PycharmProjects/unni-cortex/src/a.py", "unni-cortex", "<path>/a.py"),
+    ("at PycharmProjects/acme-core/src/a.py", "acme-core", "<path>/a.py"),
     ("chat -1001234567890 down", "1001234567890", "chat <chat> down"),
 ])
 def test_scrub_more_shapes(raw, leak, want):
