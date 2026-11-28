@@ -475,8 +475,8 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
 }
 
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
-/// 글자·데이터 폴더가 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect)만 Python(guard.py)이 판정함.
-/// 아무것도 쓰지 않음 (기록은 PostToolUse)
+/// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect)만
+/// Python(guard.py)이 판정함. 아무것도 쓰지 않음 (기록은 PostToolUse)
 fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     let Some(session_id) = payload.get("session_id").and_then(Value::as_str) else {
         return Ok(None);
@@ -490,6 +490,18 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         return Err(Fail::Delegate);
     }
     let conn = db::open()?;
+    // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
+    if let Some(raw) = db::get_setting(&conn, "dispatcher_principles")? {
+        let raw = raw.trim();
+        let name = raw.rsplit('/').next().unwrap_or("");
+        if !name.is_empty()
+            && !raw.eq_ignore_ascii_case("off")
+            && !raw.eq_ignore_ascii_case("none")
+            && seen.contains(name)
+        {
+            return Err(Fail::Delegate);
+        }
+    }
     let guarded = conn
         .query_row(
             "SELECT 1 FROM session_guard WHERE session_id IN \
