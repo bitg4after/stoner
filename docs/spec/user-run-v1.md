@@ -82,6 +82,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | 승인 전용 대화 | `/run <코드>` 또는 코드만 | 실행 |
 | | `/run` | 열린 요청 목록 |
 | | `/run cancel <ID>` · `/run stop` | 취소 · 실행 중단 (한 번 더 보내면 강제 종료) |
+| | `/run <코드>` · `/run no <코드>` | 위험 권한 확인 허용 · 거부 ([remote-answer](remote-answer-v1.md#위험-작업--사용자-승인-전용-대화-runaskpy)) |
 | 승인 전용 대화·dispatcher 대화 | `/run off` | 기능 끄기 + 열린 요청 취소 (다시 켜기는 터미널에서) |
 
 실행을 시작하는 CLI·MCP 명령은 없다.
