@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 ### 추가
+- `stoner status` 맨 위에 사용자 요청 할 일표 (`stoner status --board` 는 휴대폰 답장용으로 할 일표만, `--json`, MCP `status` 의 `board`): 채널 요청 한 건 = 한 줄, 맡은 세션·상태(`working`·`review`·`waiting-user`·`waiting-session`·`done`·`failed`·`declined`)·다음 할 일·마지막 회신. 열린 일은 상태별로, 그 아래 하루 안에 끝난 일. 이미 있는 신호로만 만들고 바꿈 — dispatcher 가 확인된 채널 요청을 넘기거나(`send --kind handoff --ref '#<id>'`) 받을 때(`ack --state accepted|working`), 넘겨받은 세션의 ack·답장 — 직접 고치기는 `stoner task set <id> --state … --next "…"`·`stoner task add` (MCP `task`). 할 일표도 주인 세션 hook 활동도 `task_stale_min` 분(기본 30) 없으면 '조용' 표시, 주인 세션이 끝났으면 표시. Rust MCP 서버는 refs 있는 handoff·답장·state 있는 ack 를 Python 에 넘겨 할 일표가 같이 기록됨
+- 사용자 응답을 기다리는 탭 옮기기: 권한 확인·질문 창이 뜨면(`PermissionRequest`, `Notification` permission_prompt·elicitation_dialog) 그 세션을 대기로 기록하고(할 일표에 `waiting-user`) cmux 탭을 `stoner-wait` workspace(`wait_workspace`)로 옮김, 다음 프롬프트·도구 실행·Stop 에 원래 workspace·자리로 되돌림. workspace 에 탭이 하나뿐이거나 사용자가 보고 있는 탭은 옮기지 않음 (하나뿐인 탭은 제목 앞에 `⏳ `). herdr pane 은 이름, 그 밖의 터미널은 창 제목 앞에 `⏳ `. 실패해도 hook 을 막지 않음, 끄기는 `wait_tab off`. Rust hook 은 대기 기록이 있을 때만 그 이벤트를 Python 에 넘김
 - 작업 태그: `stoner tag [add|rm] <태그>… [--ticket KEY]`, MCP `tag`, handoff 에 `send --tag` (받은 세션이 그 뒤 작업한 작업에 붙음). `stoner status --tag`, MCP `status`/`who` 의 tag 로 거르기, status·who·top 에 `#태그` 표시 ([message v1](docs/spec/message-v1.md))
 - Orca 터미널 안 세션도 원격 답변 (버튼·답장): 세션 터미널을 cmux 탭 → herdr pane → Orca 터미널(`ORCA_TERMINAL_HANDLE`) 순으로 찾음. 입력 대기 답은 그 글이 Orca 화면에 보일 때만, `orca terminal send` 는 guard 확인 ([remote-answer v1](docs/spec/remote-answer-v1.md))
 - mise 설정 파일(`mise[.<env>][.local].toml`·`.mise…`, `.mise/`·`mise/`(`~/.config/mise` 포함) 폴더의 `config…toml`)도 `.envrc` 처럼 자동 실행 파일로 봄: `[hooks]`·`[tasks]` 가 폴더에 들어올 때 코드를 실행하므로 쓰기 전에 확인

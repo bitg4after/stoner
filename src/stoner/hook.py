@@ -179,6 +179,10 @@ def _update_notice(conn, now: float) -> str | None:
     return shared.text("hook.update", n=behind)
 
 
+# waittab.CLEAR_EVENTS 와 같음 (native/src/bin/hook.rs WAIT_CLEAR_EVENTS 도)
+WAIT_CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
+
+
 def handle(agent: str, payload: dict, now: float) -> str | None:
     """기록 후, 주입 가능한 이벤트면 대기 메시지를 hook 출력 JSON 으로 반환."""
     session_id = payload.get("session_id")
@@ -240,6 +244,11 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             if pending:
                 mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "hook-inject", now)
                 context.append(mailbox.render(pending, conn))
+    # 사용자가 답함 → 옮긴 탭 되돌림 (Rust stoner-hook 은 기록이 있으면 여기로 넘김). 기록이 있을 때만 waittab 을 불러옴 (hot path)
+    if event in WAIT_CLEAR_EVENTS and conn.execute("SELECT 1 FROM session_wait WHERE session_id = ?",
+                                                   (session_id,)).fetchone():
+        from stoner import waittab
+        waittab.clear(conn, session_id)
     conn.close()
     if not context:
         return None

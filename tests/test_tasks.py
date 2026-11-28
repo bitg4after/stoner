@@ -1,0 +1,265 @@
+"""사용자 요청 할 일표 (tasks.py): 채널 요청 handoff·ack·답장으로 생기고 바뀜, status 맨 위에 보임."""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from stoner import mailbox, mcp_server, store, tasks
+
+DISP = "d" * 8 + "-0000-0000-0000-000000000001"
+WORK = "w" * 8 + "-0000-0000-0000-000000000002"
+OTHER = "o" * 8 + "-0000-0000-0000-000000000003"
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture
+def conn():
+    c = store.connect()
+    with c:
+        for sid in (DISP, WORK, OTHER):
+            store.insert_session(c, sid, "claude", "1", "", "/tmp", None, NOW - 1000)
+        c.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES (?, 1.0)", (DISP,))
+        store.set_setting(c, "telegram_allowed_users", "U1")
+    yield c
+    c.close()
+
+
+def channel_request(conn, text="stoner 할 일표 만들어줘\n자세한 설명", author="U1", now=NOW - 600) -> str:
+    """stoner listen 이 넣는 모양: external:telegram → dispatcher handoff + inbound 기록."""
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
+                           body=text, now=now, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', ?, 'T1', ?, ?, 'routed', ?, ?)", (f"T1:{mid}", author, text, mid, now))
+    return mid
+
+
+def handoff(conn, source, to=WORK, sender=DISP, subject="할 일표", now=NOW - 500) -> str:
+    with conn:
+        return mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=to, body="요약 지시",
+                            now=now, subject=subject, refs=[f"#{source}"])
+
+
+def only(conn) -> tasks.Task:
+    rows = conn.execute("SELECT id FROM task").fetchall()
+    assert len(rows) == 1, rows
+    return tasks.get(conn, rows[0][0])
+
+
+def test_handoff_of_channel_request_creates_task(conn):
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    task = only(conn)
+    assert (task.source_id, task.handoff_id, task.owner, task.state, task.title, task.channel) == \
+        (src, hid, WORK, "working", "할 일표", "telegram")
+    assert tasks.get(conn, f"#{src}").id == tasks.get(conn, hid).id == task.id
+
+
+def test_handoff_without_channel_request_is_ignored(conn):
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="그냥 일", now=NOW)
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="가짜 ref", now=NOW,
+                     refs=["#nothere"])
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_not_allowed_author_or_non_dispatcher_sender_is_ignored(conn):
+    src = channel_request(conn, author="U9")  # 허용 사용자가 아님
+    handoff(conn, src)
+    src2 = channel_request(conn)
+    handoff(conn, src2, sender=OTHER)  # dispatcher 가 아닌 세션이 넘김
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_owner_ack_moves_state(conn):
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    with conn:
+        mailbox.ack(conn, hid, WORK, NOW - 400, "accepted")
+    assert only(conn).state == "working"
+    with conn:
+        mailbox.ack(conn, hid, WORK, NOW - 300, "completed")
+    task = only(conn)
+    assert task.state == "done" and task.done_at == NOW - 300
+
+
+def test_rehandoff_after_decline_takes_new_owner(conn):
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    with conn:
+        mailbox.ack(conn, hid, WORK, NOW - 400, "declined")
+    assert only(conn).state == "declined"
+    hid2 = handoff(conn, src, to=OTHER, now=NOW - 300)
+    task = only(conn)
+    assert (task.handoff_id, task.owner, task.state, task.done_at) == (hid2, OTHER, "working", None)
+
+
+def test_dispatcher_accepting_request_creates_task_and_handoff_reuses_it(conn):
+    src = channel_request(conn)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 550, "accepted")
+    task = only(conn)
+    assert (task.owner, task.state, task.title, task.handoff_id) == (DISP, "working", "stoner 할 일표 만들어줘", None)
+    hid = handoff(conn, src)
+    task = only(conn)
+    assert (task.owner, task.handoff_id) == (WORK, hid)
+    # dispatcher 가 받은 메시지를 completed 로 닫아도 넘긴 일은 그대로 (넘겨받은 세션이 끝내야 끝남)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 450, "completed")
+    assert only(conn).state == "working"
+
+
+def test_dispatcher_handles_request_itself(conn):
+    src = channel_request(conn)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 550, "working")
+        mailbox.ack(conn, src, DISP, NOW - 500, "completed")
+    assert only(conn).state == "done"
+
+
+def test_dispatcher_completed_without_accept_creates_nothing(conn):
+    src = channel_request(conn)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 500, "completed")
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_other_session_cannot_accept_someone_elses_channel_request(conn):
+    src = channel_request(conn)
+    with conn:
+        mailbox.ack(conn, src, OTHER, NOW - 500, "accepted")
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_owner_reply_becomes_note(conn):
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    with conn:
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, body="PR #15 열었음\n자세히",
+                     now=NOW - 100, reply_to=hid)
+    task = only(conn)
+    assert task.note == "PR #15 열었음" and task.updated_at == NOW - 100
+    with conn:  # 주인이 아닌 세션의 답장은 반영 안 함
+        mailbox.send(conn, kind="reply", sender=OTHER, to_type="session", to_value=DISP, body="딴 얘기",
+                     now=NOW - 50, reply_to=hid)
+    assert only(conn).note == "PR #15 열었음"
+
+
+def test_set_and_add(conn):
+    src = channel_request(conn)
+    handoff(conn, src)
+    task = only(conn)
+    with conn:
+        changed = tasks.update(conn, task.id, NOW, state="review", next_step="리뷰 반영 후 회신")
+    assert (changed.state, changed.next_step, changed.updated_at) == ("review", "리뷰 반영 후 회신", NOW)
+    with conn:
+        assert tasks.update(conn, src, NOW + 1, next_step="").next_step is None
+        tid = tasks.add(conn, "직접 넣은 일", NOW, owner=OTHER[:8])
+    assert tasks.get(conn, tid).owner == OTHER
+    with pytest.raises(KeyError):
+        tasks.update(conn, 999, NOW, state="done")
+    with pytest.raises(ValueError):
+        tasks.update(conn, tid, NOW, state="nope")
+    with pytest.raises(ValueError):
+        tasks.update(conn, tid, NOW)
+    with pytest.raises(ValueError):
+        tasks.add(conn, "  ", NOW)
+
+
+def test_board_groups_waiting_stale_and_done(conn):
+    with conn:
+        a = tasks.add(conn, "권한 확인 기다림", NOW - 100, owner=WORK)
+        b = tasks.add(conn, "조용한 일", NOW - 7200, owner=OTHER, next_step="테스트 돌리기")
+        c = tasks.add(conn, "리뷰 중", NOW - 60, owner=DISP, state="review")
+        d = tasks.add(conn, "끝난 일", NOW - 300, state="done")
+        tasks.add(conn, "오래전 끝난 일", NOW - 3 * 86400, state="done")
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')", (WORK, NOW - 180))
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 7200, OTHER))
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 10, DISP))
+    open_rows, done_rows = tasks.board(conn, NOW)
+    assert [(r.task.id, r.shown_state) for r in open_rows] == [(a, "waiting-user"), (b, "working"), (c, "review")]
+    assert open_rows[1].quiet_since == NOW - 7200 and open_rows[0].quiet_since is None
+    assert [r.task.id for r in done_rows] == [d]
+    text = tasks.render(conn, NOW)
+    lines = text.splitlines()
+    assert lines[0] == "요청 할 일 3건 진행 중 · 최근 끝남 1건"
+    assert lines[1] == "[사용자 응답 대기] 1" and f"#{a} 권한 확인 기다림 ({WORK[:8]})" in lines[2] and "권한 확인 대기 3분" in lines[2]
+    assert "⚠ 2시간 조용" in text and "다음: 테스트 돌리기" in text
+    assert f"✓ #{d} 끝난 일" in text and "오래전" not in text
+    data = json.loads(tasks.as_json(conn, NOW))
+    assert [x["id"] for x in data["open"]] == [a, b, c] and data["open"][0]["shown_state"] == "waiting-user"
+
+
+def test_activity_of_owner_session_is_not_stale(conn):
+    with conn:
+        tasks.add(conn, "열심히 하는 중", NOW - 7200, owner=WORK)
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 30, WORK))
+    assert tasks.board(conn, NOW)[0][0].quiet_since is None
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 90, WORK))
+        store.set_setting(conn, tasks.STALE_SETTING, "1")
+    assert tasks.board(conn, NOW)[0][0].quiet_since == NOW - 90
+
+
+def test_ended_owner_is_marked(conn):
+    with conn:
+        tasks.add(conn, "주인 사라짐", NOW - 60, owner=WORK)
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (NOW - 30, WORK))
+    assert "⚠ 세션 끝남" in tasks.render(conn, NOW)
+
+
+def test_empty_board(conn):
+    assert tasks.render(conn, NOW) == "요청 할 일 없음"
+
+
+def test_mcp_task_and_status_board(conn, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", WORK)
+    out = mcp_server.call("task", {"action": "add", "title": "MCP 로 넣은 일", "next": "첫 단계"})
+    tid = int(out.lstrip("#"))
+    assert tasks.get(conn, tid).owner == WORK
+    assert "review" in mcp_server.call("task", {"action": "set", "id": str(tid), "state": "review"})
+    assert "MCP 로 넣은 일" in mcp_server.call("task", {})
+    board = mcp_server.call("status", {"board": True})
+    assert board.startswith("요청 할 일 1건") and "리뷰" in board
+    with pytest.raises(ValueError):  # 없는 할 일은 '모르는 도구'(KeyError)가 아니라 도구 실패
+        mcp_server.call("task", {"action": "set", "id": "999", "state": "done"})
+
+
+def test_cli_status_board_and_task(conn):
+    with conn:
+        tid = tasks.add(conn, "CLI 로 보는 일", NOW, owner=WORK)
+    def stoner(*args):
+        return subprocess.run([sys.executable, "-m", "stoner.entry", *args], capture_output=True, text=True, timeout=60)
+    r = stoner("status", "--board")
+    assert r.returncode == 0 and r.stdout.startswith("요청 할 일 1건"), r.stderr
+    assert "작업 단위" not in r.stdout
+    r = stoner("task", "set", str(tid), "--state", "waiting-session", "--next", "다른 세션 답 기다림")
+    assert r.returncode == 0 and "waiting-session" in r.stdout, r.stderr
+    r = stoner("status", "--json")
+    assert json.loads(r.stdout)["open"][0]["state"] == "waiting-session"
+    r = stoner("task", "add", "손으로", "넣은", "일", "--owner", OTHER)
+    assert r.returncode == 0 and tasks.get(conn, int(r.stdout.strip().lstrip("#"))).title == "손으로 넣은 일"
+    r = stoner("task", "set", "999", "--state", "done")
+    assert r.returncode != 0 and "#999" in r.stderr
+
+
+def test_native_mcp_hands_task_signals_to_python(conn, native_dir):
+    """Rust stoner-mcp 는 refs 있는 handoff·state 있는 ack 를 Python 에 넘겨 할 일표가 같이 기록됨."""
+    import os
+    src = channel_request(conn)
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+                "to": f"session:{WORK}", "kind": "handoff", "body": "요약", "subject": "네이티브로 넘긴 일",
+                "refs": [f"#{src}"], "session": DISP}}}]
+    env = {**os.environ, "STONER_PYTHON": sys.executable, "STONER_LANG": "ko"}
+    r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert json.loads(r.stdout.splitlines()[0])["result"]["isError"] is False, r.stdout
+    task = only(conn)
+    assert (task.title, task.owner) == ("네이티브로 넘긴 일", WORK)
+    reqs = [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ack", "arguments": {
+                "id": task.handoff_id, "state": "completed", "session": WORK}}}]
+    r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert "completed" in r.stdout, r.stdout
+    assert only(conn).state == "done"

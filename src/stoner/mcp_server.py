@@ -53,7 +53,28 @@ def call(name: str, args: dict) -> str:
     now = time.time()
     try:
         if name == "status":
-            return report.status(conn, now, ROOT, args.get("ticket"), tag=args.get("tag"))
+            from stoner import tasks
+            if args.get("ticket") or args.get("tag"):
+                return report.status(conn, now, ROOT, args.get("ticket"), tag=args.get("tag"))
+            board = tasks.render(conn, now)  # 사용자 요청 할 일표가 맨 위
+            return board if args.get("board") else board + "\n\n" + report.status(conn, now, ROOT)
+        if name == "task":
+            from stoner import tasks
+            action = args.get("action") or "list"
+            with conn:
+                if action == "set":
+                    try:
+                        task = tasks.update(conn, args.get("id") or "", now, state=args.get("state"),
+                                            next_step=args.get("next"), owner=args.get("owner"), title=args.get("title"))
+                    except KeyError as e:  # KeyError 는 '모르는 도구' 로 보이므로 도구 실패로 바꿈
+                        raise ValueError(e.args[0]) from None
+                    return f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else "")
+                if action == "add":
+                    tid = tasks.add(conn, args.get("title") or args.get("id") or "", now,
+                                    owner=args.get("owner") or _session(args), state=args.get("state") or "working",
+                                    next_step=args.get("next"), source_id=args.get("source"))
+                    return f"#{tid}"
+            return tasks.render(conn, now)
         if name == "who":
             return _who(conn, now, args.get("tag"))
         if name == "tag":

@@ -444,6 +444,10 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
             # 시작된 경우) 창이 열린 동안 메시지를 '전달됨' 으로 가져가 버려서 감시(watchdog·failover)에서 빠짐 → 내림
             with conn:
                 adapters.stop_waiter(conn, sid)
+            if store.session_exists(conn, sid):  # 사용자 응답 대기 → 할 일표 표시·탭 옮기기 (원격 해소 설정과 무관)
+                from stoner import waittab
+                question = payload.get("tool_name") == "AskUserQuestion" or payload.get("notification_type") == "elicitation_dialog"
+                waittab.mark(conn, sid, "question" if question else "permission", now)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if event == "PermissionRequest" and away(conn) and agent == "claude":

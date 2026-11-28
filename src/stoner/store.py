@@ -335,6 +335,36 @@ BEGIN
     SELECT NEW.id, g.peer FROM guard_pending p JOIN session_guard g ON g.session_id = p.session_id
     WHERE p.at >= NEW.created_at - 10;
 END;
+-- 사용자 요청 할 일표 (tasks.py). 채널 요청 한 건 = 한 줄. source_id: 사용자 채널 메시지(dispatcher 가 받은 것),
+-- handoff_id: 그 요청을 넘긴 마지막 handoff. state: working|review|waiting-user|waiting-session|done|failed|declined
+CREATE TABLE IF NOT EXISTS task (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id       TEXT UNIQUE,
+    handoff_id      TEXT,
+    channel         TEXT,
+    title           TEXT NOT NULL,
+    owner           TEXT,
+    state           TEXT NOT NULL,
+    next_step       TEXT,
+    note            TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    done_at         REAL
+);
+CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
+CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
+-- 사용자 응답을 기다리는 세션 (waittab.py): 권한 확인·질문 창이 뜬 때 기록, 다음 프롬프트·도구 실행·Stop 에 지움.
+-- mode: 탭을 어떻게 옮겼는지 (cmux-move | cmux-title | herdr-title | tty-title | none), 지울 때 그대로 되돌림
+CREATE TABLE IF NOT EXISTS session_wait (
+    session_id      TEXT PRIMARY KEY,
+    since           REAL NOT NULL,
+    reason          TEXT,
+    mode            TEXT,
+    target          TEXT,
+    origin          TEXT,
+    origin_index    INTEGER,
+    old_title       TEXT
+);
 -- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
 CREATE TABLE IF NOT EXISTS typed_prompt (
     session_id      TEXT PRIMARY KEY,

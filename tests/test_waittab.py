@@ -1,0 +1,240 @@
+"""사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
+import json
+
+import pytest
+
+from stoner import adapters, hook, remote, store, tasks, waittab
+
+SID = "s" * 8 + "-0000-0000-0000-000000000001"
+NOW = 1_800_000_000.0
+
+
+class FakeCmux:
+    """cmux tree·move-surface·move-tab-to-new-workspace·rename-tab·close-workspace 만 흉내 냄."""
+
+    def __init__(self, workspaces: dict[str, list[dict]], selected: str | None = None):
+        self.ws = {wid: {"title": title, "surfaces": surfaces} for wid, (title, surfaces) in workspaces.items()}
+        self.selected = selected
+        self.calls: list[list[str]] = []
+        self.n = 0
+
+    def tree(self) -> str:
+        return json.dumps({"windows": [{"id": "win1", "workspaces": [
+            {"id": wid, "title": w["title"], "selected": wid == self.selected,
+             "panes": [{"surfaces": [{**s, "index_in_pane": i} for i, s in enumerate(w["surfaces"])]}] if w["surfaces"] else []}
+            for wid, w in self.ws.items()]}]})
+
+    def _take(self, surface: str) -> dict:
+        for w in self.ws.values():
+            for s in w["surfaces"]:
+                if s["id"] == surface:
+                    w["surfaces"].remove(s)
+                    return s
+        raise AssertionError(surface)
+
+    def run(self, args, timeout=None, env=None):
+        assert args[0] == "cmux"
+        cmd = args[1:]
+        if cmd[:4] == ["--json", "--id-format", "both", "tree"]:
+            return self.tree()
+        self.calls.append(cmd)
+        opt = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd) - 1) if cmd[i].startswith("--")}
+        if cmd[0] == "move-surface":
+            s = self._take(opt["--surface"])
+            target = self.ws[opt["--workspace"]]["surfaces"]
+            target.insert(int(opt.get("--index", len(target))), s)
+        elif cmd[0] == "move-tab-to-new-workspace":
+            self.n += 1
+            self.ws[f"new{self.n}"] = {"title": opt["--title"], "surfaces": [self._take(opt["--surface"])]}
+        elif cmd[0] == "rename-tab":
+            for w in self.ws.values():
+                for s in w["surfaces"]:
+                    if s["id"] == opt["--surface"]:
+                        s["title"] = cmd[-1]
+        elif cmd[0] == "close-workspace":
+            del self.ws[opt["--workspace"]]
+        return "OK"
+
+
+@pytest.fixture
+def conn(monkeypatch):
+    c = store.connect()
+    with c:
+        store.insert_session(c, SID, "claude", "1", "", "/tmp", 4242, NOW - 100)
+        c.execute("UPDATE agent_session SET title = '할 일표 작업' WHERE session_id = ?", (SID,))
+    yield c
+    c.close()
+
+
+def use_cmux(monkeypatch, fake: FakeCmux, surface="S1"):
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("cmux", surface))
+    monkeypatch.setattr(waittab, "run", fake.run)
+
+
+def row(conn):
+    return conn.execute("SELECT reason, mode, target, origin, origin_index, old_title FROM session_wait "
+                        "WHERE session_id = ?", (SID,)).fetchone()
+
+
+def titles(fake, wid):
+    return [s["id"] for s in fake.ws[wid]["surfaces"]]
+
+
+def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0", "title": "a"}, {"id": "S1", "title": "b"},
+                                           {"id": "S2", "title": "c"}])})
+    use_cmux(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "stoner-work")
+    assert fake.calls[-1][0] == "move-tab-to-new-workspace" and fake.ws["new1"]["title"] == "stoner-wait"
+    assert titles(fake, "W") == ["S0", "S2"]
+    assert not waittab.mark(conn, SID, "permission", NOW + 1)  # 이미 기록됨 → 그대로
+    assert waittab.clear(conn, SID)
+    assert row(conn) is None
+    assert titles(fake, "W") == ["S0", "S1", "S2"]  # 원래 순서로
+    assert "new1" not in fake.ws  # 빈 대기 workspace 는 닫음
+    assert not waittab.clear(conn, SID)
+
+
+def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "X"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "question", NOW)
+    assert fake.calls[-1] == ["move-surface", "--surface", "S1", "--workspace", "WAIT", "--focus", "false"]
+    assert titles(fake, "WAIT") == ["X", "S1"]
+    waittab.clear(conn, SID)
+    assert titles(fake, "W") == ["S0", "S1"] and "WAIT" in fake.ws  # 다른 탭이 남은 대기 workspace 는 그대로
+
+
+def test_cmux_custom_wait_workspace_name(conn, monkeypatch):
+    fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        store.set_setting(conn, waittab.WORKSPACE, "답 기다림")
+    waittab.mark(conn, SID, "permission", NOW)
+    assert fake.ws["new1"]["title"] == "답 기다림"
+
+
+def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S1", "title": "디스패처"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1:] == ("cmux-title", "S1", None, None, "디스패처")
+    assert fake.ws["W"]["surfaces"][0]["title"] == "⏳ 디스패처"
+    waittab.clear(conn, SID)
+    assert fake.ws["W"]["surfaces"][0]["title"] == "디스패처"
+
+
+def test_cmux_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1", "selected_in_pane": True}])}, selected="W")
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1] == "none" and fake.calls == []
+    waittab.clear(conn, SID)
+    assert fake.calls == []
+
+
+def test_tab_user_already_moved_is_not_pulled_back(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "MINE": ("내 자리", [])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    fake.run(["cmux", "move-surface", "--surface", "S1", "--workspace", "MINE"])
+    fake.calls.clear()
+    waittab.clear(conn, SID)
+    assert fake.calls == [] and titles(fake, "MINE") == ["S1"]
+
+
+def test_origin_workspace_gone_recreates_it(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    del fake.ws["W"]
+    waittab.clear(conn, SID)
+    assert any(w["title"] == "stoner-work" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
+
+
+def test_herdr_pane_label(conn, monkeypatch):
+    calls = []
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", "w1:p2"))
+    monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None: calls.append(args) or "")
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID)
+    assert calls == [["herdr", "pane", "rename", "w1:p2", "⏳ 할 일표 작업"], ["herdr", "pane", "rename", "w1:p2", "--clear"]]
+
+
+def test_other_terminal_gets_window_title(conn, monkeypatch):
+    written = []
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: "/dev/ttys042")
+    monkeypatch.setattr(waittab, "_write_title", lambda tty, title: written.append((tty, title)))
+    waittab.mark(conn, SID, "question", NOW)
+    waittab.clear(conn, SID)
+    assert written == [("/dev/ttys042", "⏳ 할 일표 작업"), ("/dev/ttys042", "할 일표 작업")]
+
+
+def test_write_title_only_to_tty_devices(tmp_path):
+    victim = tmp_path / "file"
+    victim.write_text("keep")
+    waittab._write_title(str(victim), "x")
+    assert victim.read_text() == "keep"
+    assert waittab.TTY_RE.fullmatch("/dev/ttys003") and not waittab.TTY_RE.fullmatch("/dev/ttys003/../x")
+
+
+def test_disabled_still_records_but_does_not_touch_tabs(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        store.set_setting(conn, waittab.ENABLED, "off")
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[:2] == ("permission", None) and fake.calls == []
+    waittab.clear(conn, SID)
+    assert row(conn) is None and fake.calls == []
+
+
+def test_terminal_errors_never_raise(conn, monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise RuntimeError("cmux broke")
+    monkeypatch.setattr(adapters, "terminal_of", boom)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert (store.db_path().parent / "hook-errors.log").read_text().count("waittab\n") == 1
+    with conn:
+        conn.execute("UPDATE session_wait SET mode = 'cmux-move', target = 'S1'")
+    monkeypatch.setattr(adapters, "cmux_cli", boom)
+    assert waittab.clear(conn, SID)
+
+
+def test_hooks_mark_and_clear(conn, monkeypatch):
+    """hook-notify 의 권한 확인 → 기록, 다음 도구 실행(PostToolUse) → 지움. 할 일표에 사용자 응답 대기로 보임."""
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: None)
+    monkeypatch.setattr(waittab, "_tty", lambda pid: None)
+    with conn:
+        tasks.add(conn, "할 일표", NOW - 50, owner=SID)
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": "ls"}}, NOW)
+    assert row(conn)[0] == "permission"
+    assert tasks.board(conn, NOW)[0][0].shown_state == "waiting-user"
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "PreToolUse", "tool_name": "Bash"}, NOW + 1)
+    assert row(conn) is not None  # PreToolUse 는 지우지 않음
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_name": "Bash"}, NOW + 2)
+    assert row(conn) is None
+    assert tasks.board(conn, NOW)[0][0].shown_state == "working"
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
+                                  "notification_type": "elicitation_dialog", "message": "고르세요"}, NOW + 3)
+    assert row(conn)[0] == "question"
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
+                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 4)
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "응"}, NOW + 5)
+    assert row(conn) is None
+    remote.handle_hook("claude", {"session_id": SID, "hook_event_name": "Notification",
+                                  "notification_type": "idle_prompt", "message": "쉬는 중"}, NOW + 6)
+    assert row(conn) is None  # 쉬는 중(idle_prompt)은 사용자 응답 대기가 아님
+
+
+def test_unknown_session_is_not_recorded(conn):
+    remote.handle_hook("claude", {"session_id": "nobody", "hook_event_name": "PermissionRequest", "tool_name": "Bash"}, NOW)
+    assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone()[0] == 0
+
+
+def test_clear_events_match():
+    assert hook.WAIT_CLEAR_EVENTS == waittab.CLEAR_EVENTS

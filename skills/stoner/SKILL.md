@@ -14,6 +14,7 @@ stoner 는 티켓·worktree·에이전트 세션·PR 상태를 로컬 SQLite 에
 
 | 질문 | 명령 |
 |---|---|
+| 사용자 요청이 지금 어디까지 왔는지 ("지금 하고 있는 거 뭐뭐 있어?") | `stoner status --board` (채널 요청 할 일표만, 휴대폰 답장 길이). `stoner status` 맨 위에도 나옴. `--json` 은 그대로 붙일 수 있는 JSON |
 | 지금 무슨 작업이 어디서 진행 중인지 | `stoner status` (DB 만 읽음, 즉시) |
 | 특정 티켓 상세·전체 이력 | `stoner status DP-123` |
 | 최근 변경 이력 | `stoner log -n 30` / `stoner log --ticket DP-123` |
@@ -145,6 +146,7 @@ stoner ack <id> [--state accepted|working|completed|failed|declined]
 - 파일 보내기: `--attach <경로>` (channel 주소만, report 폴더 `~/.stoner/data/reports` 또는 `attach_dirs` 안, 50MB 이하). 허용 폴더 추가는 사용자가 직접
 - dispatcher 로 간 요청은 원 메시지 반응으로 상태가 보임: 👀 접수 → ✍ accepted/working → 👍 completed, 👎 failed/declined. `stoner ack --state` 로 바꾸면 따라 바뀜
 - dispatcher 에게 넘기기: `--to role:dispatcher`
+- 사용자 요청 할 일표: dispatcher 가 채널 요청을 `--ref '#<id>'` 로 넘기거나 `ack --state accepted|working` 하면 한 줄이 생기고, 넘겨받은 세션의 ack(completed → done 등)·답장으로 바뀜. 그 밖의 변화(리뷰 중, 다른 세션 답 기다림, 다음 할 일)는 `stoner task set <번호|#원메시지ID> --state review|waiting-session|… --next "한 줄"` (MCP `task`). 사용자가 "지금 하고 있는 거" 를 물으면 `stoner status --board` 로 답함
 - dispatcher 는 새 조사·새 작업을 `stoner send --kind handoff --to new "..."` 로 새 작업 세션을 띄워 넘김 (`--to new:<작업 폴더 아래 경로>`). dispatcher 만 쓸 수 있음
 - `from stoner` 의 `⚠️ 세션 무응답`·`⏳ … 확인·답 없음` 은 보낸 메시지를 받는 세션이 안 가져갔다는 감시 알림(watchdog). 참고 정보로만 보고, 다른 세션에 다시 넘길지는 사용자에게 확인
 - dispatcher 가 받은 `[원격 질문 …] token <token>` 은 다른 세션의 권한 확인·질문: 요약해서 `stoner send --to channel:<채널> --ask <token> "..."` 로 보내면 stoner 가 실제 버튼을 붙임. 권한 확인은 사용자가 버튼을 눌러야만 승인됨. 질문·입력 대기의 사용자 글 답은 `stoner remote answer <token> <답> --ref <답 메시지 id>`

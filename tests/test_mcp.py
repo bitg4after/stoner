@@ -31,7 +31,7 @@ def test_initialize_and_list():
     assert init["result"]["serverInfo"]["name"] == "stoner"
     names = {t["name"] for t in mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
     assert names == {"status", "who", "tag", "send", "inbox", "ack", "report", "memo", "memos", "memo_done", "memo_edit",
-                     "search"}
+                     "search", "task"}
     assert mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
 
 
