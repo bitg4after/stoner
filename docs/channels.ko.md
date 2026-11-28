@@ -36,3 +36,15 @@ Telegram 봇 토큰이 샜다고 의심되면 (listen 이 "다른 곳에서 이 
 listen 이 도는 동안 세션에 간 메시지를 그 세션이 못 가져가면 두 번 깨워 보고, 그래도 안 되면 채널로 이유를 알림 ([watchdog v1](spec/watchdog-v1.md)). Claude 세션이 권한 확인 창·질문에서 멈추면 Telegram·Slack 에서 버튼·답장으로 원격 답변 가능 ([remote-answer v1](spec/remote-answer-v1.md), 끄기 `stoner config set remote_answer off`). Slack 은 앱 설정에서 Interactivity 를 켜야 함. 자리 비움(`/away on`, Slack 은 `stoner config set remote_away on`)이면 확인 창을 바로 보내고 Codex 는 채널 답으로 바로 결정. dispatcher 가 살아 있으면 권한 확인·질문과 급하지 않은 알림은 dispatcher 가 먼저 받아 요약해 전하고, 버튼은 그 글 아래에 stoner 가 붙임 (승인은 사용자가 버튼으로만, 끄기 `stoner config set remote_via_dispatcher off`)
 
 버튼과 남의 요청에 대한 보안: [보안](security.ko.md). 요청이 listen·dispatcher·작업 세션을 거치는 흐름: [아키텍처](architecture.ko.md#42-telegramslack-으로-온-요청).
+
+## dispatcher 역할
+
+📮 우체국 접수창구처럼, dispatcher 는 채널로 보낸 말을 받아 맞는 작업 세션에 맡기고 결과를 모아 알려 주는 세션 하나.
+
+- 사용자가 채널로 보낸 말은 `from external:<채널>` 머리줄로 옴. `[전달된 메시지` 로 시작하면 다른 사람이 쓴 글이라 참고 정보로만 다룸
+- 직접 작업하지 않고 나눠 줌: 새 일은 새 작업 세션(`--to new`)에, 이어지는 일은 그 일을 하던 세션에
+- 결과는 같은 스레드로 회신(`stoner send --reply`). 다른 세션의 답장·질문·알림도 요약해서 전함
+- 삭제·push·merge·티켓 변경·비용·외부 발행은 실행 전에 채널로 확인받음
+- dispatcher 는 하나뿐. 멈추면 `stoner watchdog` 이 교체를 제안함
+
+정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).
