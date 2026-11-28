@@ -10,6 +10,7 @@ stoner 보호·Claude Code 권한 판정이 그대로 봄). 틀리면 확인 없
   stoner 데이터는 stoner query·stoner log 로만 읽음 (main 설계: 파일·DB 를 직접 열지 않고 명령으로). 이름만 보는 ls·stat·du 는 예외.
   셸이 펼치는 * ? [ { 는 펼칠 수 있는 폴더가 보호 폴더를 품으면 None.
 명령 글자로만 판정하므로 PATH 에 가짜 ls 를 심는 식은 막지 못함 (에이전트가 그런 파일을 쓰는 단계에서 따로 확인됨)."""
+import os
 import re
 from pathlib import Path
 
@@ -167,6 +168,50 @@ def _hooks_ok(git_dir: Path) -> bool:
         return False
 
 
+_NESTED_SCAN_LIMIT = 20000  # 작업 폴더에서 하위 저장소를 찾을 때 볼 항목 수. 넘으면 자동 허용 안 함
+
+
+def _gitfile_dirs(dot: Path) -> list[Path] | None:
+    """'gitdir: …' 파일이 가리키는 git 폴더 (+ worktree 면 공용 폴더). 못 읽으면 None."""
+    try:
+        m = re.match(r"gitdir:\s*(.+)", dot.read_text().strip())
+        if not m:
+            return None
+        gd = Path(m.group(1))
+        gd = gd if gd.is_absolute() else (dot.parent / gd)
+        dirs = [gd]
+        common = gd / "commondir"
+        if common.is_file():
+            c = Path(common.read_text().strip())
+            dirs.append(c if c.is_absolute() else gd / c)
+        return dirs
+    except OSError:
+        return None
+
+
+def _nested_git_dirs(root: Path) -> list[Path] | None:
+    """작업 폴더 안 하위 저장소의 git 폴더들. 항목이 너무 많거나 못 읽으면 None (보수적으로)."""
+    found, seen = [], 0
+    try:
+        for top, dirs, files in os.walk(root):
+            seen += len(dirs) + len(files)
+            if seen > _NESTED_SCAN_LIMIT:
+                return None
+            if Path(top) != root:
+                if ".git" in dirs:
+                    found.append(Path(top) / ".git")
+                elif ".git" in files:
+                    sub = _gitfile_dirs(Path(top) / ".git")
+                    if sub is None:
+                        return None
+                    found += sub
+            if ".git" in dirs:
+                dirs.remove(".git")
+    except OSError:
+        return None
+    return found
+
+
 def _repo_conf_ok(start: Path) -> bool:
     """저장소 설정(.git/config, worktree 면 공용 config 와 config.worktree)에 실행을 부르는 줄이 없는지, 훅 파일이 없는지.
     사용자 전역 설정(~/.gitconfig)은 사용자가 쓴 것이라 믿음. 저장소가 아니면 git 이 오류만 냄 → 됨.
@@ -184,19 +229,9 @@ def _repo_conf_ok(start: Path) -> bool:
             git_dirs = [dot]
             break
         if dot.is_file():
-            try:
-                m = re.match(r"gitdir:\s*(.+)", dot.read_text().strip())
-            except OSError:
+            git_dirs = _gitfile_dirs(dot)
+            if git_dirs is None:
                 return False
-            if not m:
-                return False
-            gd = Path(m.group(1))
-            gd = gd if gd.is_absolute() else (cand / gd)
-            git_dirs = [gd]
-            common = gd / "commondir"
-            if common.is_file():
-                c = Path(common.read_text().strip())
-                git_dirs.append(c if c.is_absolute() else gd / c)
             break
     else:
         return True
@@ -206,6 +241,12 @@ def _repo_conf_ok(start: Path) -> bool:
                      for c in (gd / "modules").rglob("config") if c.is_file()]
     except OSError:
         return False
+    # 작업 폴더 안의 하위 저장소(sub/.git 폴더·파일)도. bare 저장소는 작업 폴더가 없음
+    if git_dirs[0] != cand:
+        nested = _nested_git_dirs(cand)
+        if nested is None:
+            return False  # 너무 크거나 못 읽음 → 자동 허용 안 함
+        git_dirs += nested
     for gd in git_dirs:
         if not _hooks_ok(gd):
             return False

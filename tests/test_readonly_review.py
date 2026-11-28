@@ -214,3 +214,43 @@ def test_awk_options_other_than_F_and_v(home, cmd):
                                  "awk '{print $1}' a.txt"])
 def test_awk_with_F_and_v_is_allowed(home, cmd):
     assert ro(cmd, home / "proj")
+
+
+# S2. 작업 폴더 안 하위 저장소(sub/.git 폴더 또는 gitdir 파일)의 설정·훅
+@pytest.mark.parametrize("extra, hook", [("[core]\n\tfsmonitor = ./x\n", None), ("", "post-index-change")])
+def test_nested_git_dir_in_worktree_is_checked(home, extra, hook):
+    repo = home / "proj"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    sub = repo / "src/sub"
+    subprocess.run(["git", "init", "-q", str(sub)], check=True)
+    assert ro("git status", repo)
+    if extra:
+        with open(sub / ".git/config", "a") as f:
+            f.write(extra)
+    if hook:
+        (sub / ".git/hooks" / hook).write_text("#!/bin/sh\n")
+    assert ro("git status", repo) is None
+    assert ro("git log -1", repo / "src") is None
+
+
+def test_nested_gitdir_file_pointing_elsewhere_is_checked(home):
+    repo = home / "proj"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    elsewhere = home / "elsewhere"
+    subprocess.run(["git", "init", "-q", "--bare", str(elsewhere)], check=True)
+    (repo / "sub").mkdir()
+    (repo / "sub/.git").write_text(f"gitdir: {elsewhere}\n")
+    assert ro("git status", repo)
+    with open(elsewhere / "config", "a") as f:
+        f.write("[core]\n\tfsmonitor = ./x\n")
+    assert ro("git status", repo) is None
+    (repo / "sub/.git").write_text("not a gitdir line\n")  # 못 읽으면 자동 허용 안 함
+    assert ro("git status", repo) is None
+
+
+def test_worktree_too_large_to_scan_is_not_auto_allowed(home, monkeypatch):
+    repo = home / "proj"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert ro("git status", repo)
+    monkeypatch.setattr(readonly, "_NESTED_SCAN_LIMIT", 1)
+    assert ro("git status", repo) is None
