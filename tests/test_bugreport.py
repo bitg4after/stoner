@@ -1,5 +1,6 @@
 import json
 import re
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -204,3 +205,102 @@ def test_cli_bug_list_and_file(monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["stoner", "bug", "--list"])
     cli.main()
     assert "사건 없음" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 리뷰 반영 (PR #3)
+
+def test_setting_keys_allowlist_hides_dynamic_names(conn):
+    with conn:
+        for k in ("prod_guess.acme-secret-app", "prod_guess.acme-billing", "net_spend@eip155:1:0x1bc4aaaa0eb0",
+                  "account_status_at", "dispatcher_command"):
+            store.set_setting(conn, k, "1")
+    env = bugreport.environment(conn)
+    line = next(x for x in env.splitlines() if x.startswith("- setting keys"))
+    assert "dispatcher_command" in line and "prod_guess.* (2)" in line and "net_spend.* (1)" in line
+    assert "other (" in line
+    for leak in ("acme", "0x1bc4", "account_status_at"):
+        assert leak not in line
+
+
+def test_user_words_masked_company_repo_and_custom(conn, monkeypatch, tmp_path):
+    home = Path.home()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) VALUES ('s','claude',1,1,1)")
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) VALUES (?,?,1,1)",
+                     ("s", str(home / "work/acmecorp-api-DP-1")))
+        store.set_setting(conn, "prod_guess.zebra-portal", "x")
+        store.set_setting(conn, "bug_mask_words", "Globex, Initech")
+    monkeypatch.setattr(bugreport, "_git", lambda *a: "me@acmecorp.co.kr" if a[:2] == ("config", "user.email") else None)
+    text = ("clone https://github.com/acmecorp/zebra-portal failed for AcmeCorp and globex "
+            "with token ghp_" + "a" * 36 + " in acmecorp-api-DP-1; initech too; claude ok")
+    d = bugreport.build(conn, text)
+    body = d.body()
+    for leak in ("acmecorp", "AcmeCorp", "zebra-portal", "globex", "initech", "ghp_"):
+        assert leak.lower() not in body.lower(), leak
+    assert "claude ok" in body  # 일반 낱말은 남김
+    assert "github.com/<name>/<name>" in body
+
+
+def test_user_words_skip_target_repo_and_tmp(conn):
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) VALUES ('s','claude',1,1,1)")
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) VALUES (?,?,1,1)",
+                     ("s", "/private/tmp/scratch-thing"))
+    words = bugreport.mask_words(conn, "bitg4after/stoner")
+    assert "scratch-thing" not in words and "bitg4after" not in words and "stoner" not in words
+
+
+def test_body_and_repo_shown_before_confirm(monkeypatch, capsys, gh):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answers(monkeypatch, "n")
+    assert bugreport.run("느림 문제") == 1
+    out = capsys.readouterr().out
+    shown = out.index("### 환경 (Environment)")
+    assert out.index("올릴 곳: https://github.com/bitg4after/stoner") < shown < out.index("취소함")
+
+
+def test_logs_markup_intact_and_lines_picked_strictly(conn):
+    log = trail.log_path("listen")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("2026-11-28 10:00:00 ⚠️ 설정 변경: run_chat (a → b) failed: no\n"
+                   "2026-11-28 10:00:01 🔔 세션 '비밀 프로젝트 작업' 응답 없음 — error 가능\n"
+                   "2026-11-28 10:00:02 받기 실패: telegram getUpdates: TimeoutError\n"
+                   "2026-11-28 10:00:03 manage error: OperationalError: database is locked\n"
+                   "2026-11-28 10:00:04 사용자 글 " + "가" * 50 + " 한참 뒤에 error: 라는 말이 나옴\n")
+    hook = trail.log_path("hook-errors")
+    hook.write_text("--- x\nTraceback (most recent call last):\n  File \"/Users/q/z.py\", line 1\nValueError: x\n")
+    text, n = bugreport.logs()
+    body = incident.scrub(text)
+    assert "<details><summary>hook-errors.log</summary>" in body and "</details>" in body and "<<path>" not in body
+    assert "받기 실패" in body and "database is locked" in body
+    assert "설정 변경" not in body and "비밀 프로젝트" not in body and "한참 뒤에" not in body
+
+
+def test_drafts_pruned(conn, monkeypatch):
+    monkeypatch.setattr(bugreport, "DRAFT_KEEP", 3)
+    d = bugreport.Draft("t", {"what": "x"})
+    now = time.time()
+    for i in range(6):
+        bugreport.save(d, now + i)
+    assert len(list((store.db_path().parent / "bug-drafts").glob("*.md"))) <= 4  # 남긴 3개 + 방금 만든 것
+
+
+def test_prefilled_url_warns_about_history(monkeypatch, capsys, gh, conn):
+    gh.set(auth=1)
+    bugreport.file("o/r", bugreport.build(conn, "y"))
+    assert "브라우저 기록" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cmd, asked", [
+    ('stoner bug "x"', True),
+    ('echo y | script -q /dev/null stoner bug "x"', True),
+    ("stoner bug --incident abc", True),
+    ('stoner bug --dry-run "x"', False),
+    ("stoner bug --list", False),
+    ("stoner bug -v", False),
+    ("stoner bug --clear abc", False),
+])
+def test_guard_asks_before_filing(cmd, asked):
+    from stoner import guard
+    reason = guard.self_protect("Bash", {"command": cmd}, "/tmp")
+    assert bool(reason and "GitHub" in reason) == asked, reason

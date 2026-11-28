@@ -32,6 +32,7 @@ _EN = {
     "되돌리기 어려운 작업": "hard-to-undo action",
     "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
     "stoner 설정 변경": "changing stoner settings",
+    "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
     "실행 등록": "registering a run",
@@ -103,6 +104,9 @@ _IRREVERSIBLE = re.compile(
     r"|\bterraform\s+(?:apply|destroy|import|state\s+(?:rm|mv))\b|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
 _STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset))\b")
+# stoner bug 는 공개 레포에 이슈를 올림. 터미널 확인(isatty)은 pty 로 감싸면 넘을 수 있어 모든 세션에서 사용자 확인
+# (초안만 만드는 --dry-run·목록 --list/-v·해결 표시 --clear·--help 는 그대로)
+_STONER_BUG_FILE = re.compile(r"\bstoner\s+bug\b(?![^\n;|&]*(?:--dry-run|--list|--clear|--help|--verbose|\s-v\b|\s-h\b))")
 _STONER_UNGUARD = re.compile(r"\bstoner\s+guard\b[^\n;|&]*--off\b")
 # 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
 # 실제 호출 시점이 아니라 hook 이 보는 명령 글자로 막음
@@ -352,6 +356,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         command = ran.text
         if m := _STONER_UNGUARD.search(command) or _STONER_SELF.search(command):
             return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+        if m := _STONER_BUG_FILE.search(command):
+            return f"{t('GitHub 이슈 올리기')}: {m.group(0).strip()}"
         if not dispatcher and (m := _STONER_DATA_READ.search(command)):
             return f"{t('stoner 데이터')}: {m.group(0).strip()}"
         if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만

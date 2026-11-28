@@ -29,8 +29,8 @@ _EN = {
     "초안: {path}": "draft: {path}",
     "제목: {title}": "title: {title}",
     "크기 {size}자 · 사건 {n}개 · 로그 {logs}줄": "{size} chars · {n} incident(s) · {logs} log line(s)",
-    "가린 항목: 토큰·비밀값·경로·사용자/호스트 이름·이메일·대화 ID·지갑·티켓 키 (올리기 전에 초안 파일을 확인하세요)":
-        "masked: tokens, secrets, paths, user/host names, emails, chat ids, wallets, ticket keys (check the draft file before filing)",
+    "가린 항목: 토큰·비밀값·경로·사용자/호스트 이름·레포·회사 이름·이메일·대화 ID·지갑·티켓 키 (더 가릴 낱말: stoner config set bug_mask_words a,b)":
+        "masked: tokens, secrets, paths, user/host names, repo and company names, emails, chat ids, wallets, ticket keys (more words: stoner config set bug_mask_words a,b)",
     "터미널이 아니라 초안만 만듦 — 올리려면 터미널에서 stoner bug 를 실행":
         "not a terminal, draft only — run stoner bug in a terminal to file it",
     "미리보기만 (--dry-run)": "preview only (--dry-run)",
@@ -43,6 +43,11 @@ _EN = {
     "gh 로 올리지 못함 ({why}) → 브라우저에서 미리 채운 양식을 엶": "could not file with gh ({why}) → opening a prefilled form in the browser",
     "브라우저를 못 열면 이 주소로: {url}": "if the browser did not open, use this URL: {url}",
     "본문이 길어 일부만 채움 — 나머지는 초안 파일에서 붙여 넣기": "body too long, only part was prefilled — paste the rest from the draft file",
+    "올릴 곳: {repo}": "target: {repo}",
+    "올릴 곳: https://github.com/{repo} (공개 여부는 그 레포 설정을 따름)":
+        "target: https://github.com/{repo} (visibility follows that repo)",
+    "주소에 본문이 들어 있어 제출하지 않아도 브라우저 기록·GitHub 서버 기록에 남음":
+        "the body is in the URL, so it stays in browser history and GitHub's server logs even if you do not submit",
     "gh 없음": "gh not installed", "gh 로그인 안 됨": "gh not logged in",
     "보안 문제로 보여 공개 이슈로 올리지 않음 (단어: {word}).": "this looks like a security problem, so no issue is filed (matched: {word}).",
     "SECURITY.md 안내대로 비공개로 알려 주세요. 초안: {path}": "please report it privately as SECURITY.md describes. draft: {path}",
@@ -58,7 +63,11 @@ LOG_ERR_LINES = 20
 TRACE_LINES = 25
 INCIDENTS = 5
 LOGS = ("listen", "watchdog", "dispatcher")
-_ERR_LINE = re.compile(r"error|Error|Traceback|Exception|실패|failed|fatal|panic", re.I)
+# 오류 줄: 시각 뒤 앞부분(40자 안)에 'error:'·'실패:'·'failed:' 꼴 표시가 있는 줄, Traceback 줄. 알림 본문·설정 변경 알림처럼
+# 세션 제목·설정값이 담기는 줄은 단어가 들어 있어도 뺌
+_ERR_LINE = re.compile(r"^(?:\d{4}-\d\d-\d\d[ T][\d:]+\s+)?[^\n]{0,40}?(?:error|실패|failed|exception|panic)\s*:|^Traceback \(",
+                       re.I)
+_NOT_ERR = re.compile(r"설정 변경|setting changed|⚠️|🔔|알림 보냄|alert sent")
 # 이 단어가 설명에 있으면 보안 문제로 보고 공개 이슈 대신 비공개 제보 안내
 _SECURITY = re.compile(r"보안|취약|우회|유출|탈취|권한\s*상승|주입|비밀\s*값|토큰\s*(노출|유출)|"
                        r"\b(security|vulnerab\w*|exploit\w*|bypass\w*|injection|leak\w*|cve-\d+|rce|xss|csrf|privilege)\b", re.I)
@@ -83,6 +92,7 @@ class Draft:
     incidents: int = 0
     log_lines: int = 0
     secrets: tuple[str, ...] = field(default_factory=tuple)
+    words: tuple[str, ...] = field(default_factory=tuple)
 
     def body(self) -> str:
         out = []
@@ -105,6 +115,68 @@ def _secrets(conn) -> tuple[str, ...]:
     return tuple(v.strip() for v in vals if v and len(v.strip()) >= 6 and not plain.fullmatch(v.strip()))
 
 
+_GENERIC = {"src", "lib", "app", "apps", "api", "web", "main", "test", "tests", "docs", "work", "home", "users", "user",
+            "stoner", "repos", "repo", "projects", "project", "code", "dev", "tmp", "private", "var", "data", "github",
+            "worktree", "worktrees", "desktop", "documents", "downloads", "library", "local", "share", "base", "master",
+            # stoner·에이전트가 쓰는 낱말과 흔한 영어 낱말 (가리면 본문이 읽히지 않음)
+            "claude", "codex", "gemini", "cmux", "herdr", "agentnet", "dispatcher", "listen", "watchdog", "scanner", "native",
+            "hook", "hooks", "memo", "memos", "inbox", "report", "default", "public", "readme", "contributing", "merge",
+            "task", "tasks", "memories", "scratchpad", "platform", "research", "fast", "crypto", "notes", "fix", "feat",
+            "review", "backup", "temp", "python", "rust", "node", "build", "release", "config", "setup", "tutorial"}
+
+
+def _words_from_path(raw: str) -> list[str]:
+    """경로에서 사용자 고유 낱말: 홈 아래 폴더 이름들과 그 첫 '-'·'_' 조각 (회사·제품 접두어가 흔히 여기 있음)."""
+    home = str(Path.home())
+    if not raw.startswith(home + "/"):  # 임시 폴더(/private/tmp 등)는 사용자 고유 이름이 아님
+        return []
+    rel = raw[len(home):]
+    out = []
+    for part in Path(rel).parts:
+        part = part.strip("/")
+        if not part or part.startswith("."):
+            continue
+        out.append(part)
+        head = re.split(r"[-_]", part)[0]
+        if head != part:
+            out.append(head)
+    return out
+
+
+def mask_words(conn, rep: str | None = None) -> tuple[str, ...]:
+    """공개 본문에서 가릴 사용자 고유 낱말 (대소문자 무시, 낱말 단위): 작업 폴더·세션이 일한 worktree 경로의 폴더 이름,
+    prod_guess.<레포> 의 레포 이름, git 사용자 이메일의 회사 도메인, 설정 bug_mask_words(쉼표). 일반 낱말·짧은 낱말·
+    올릴 레포 자체의 이름은 뺌."""
+    words: list[str] = []
+    try:
+        words += _words_from_path(str(store.work_root()))
+    except Exception:
+        pass
+    try:
+        for (wt,) in conn.execute("SELECT DISTINCT worktree_path FROM session_worktree LIMIT 500"):
+            if wt:
+                words += _words_from_path(wt)
+    except Exception:
+        pass
+    words += [k.split(".", 1)[1] for (k,) in conn.execute("SELECT key FROM setting WHERE key LIKE 'prod_guess.%'")]
+    email = _git("config", "user.email") or ""
+    domain = email.rpartition("@")[2].split(".")[0]
+    if domain and domain not in ("gmail", "users", "icloud", "naver", "outlook", "hotmail", "yahoo", "proton", "kakao"):
+        words.append(domain)
+    words += [w.strip() for w in store.get_setting(conn, "bug_mask_words", "").split(",")]
+    skip = set(_GENERIC) | {x.lower() for x in (rep or REPO).split("/")}
+    out = {w for w in words if len(w) >= 4 and w.lower() not in skip and not w.startswith(".")}
+    return tuple(sorted(out, key=len, reverse=True))
+
+
+def mask(text: str, secrets: tuple[str, ...], words: tuple[str, ...]) -> str:
+    """incident.scrub + 사용자 고유 낱말을 <name> 으로."""
+    text = incident.scrub(text, secrets)
+    for w in words:
+        text = re.sub(rf"(?i)(?<![\w-]){re.escape(w)}(?![\w])", "<name>", text)
+    return text
+
+
 def _git(*args: str) -> str | None:
     from stoner import lifecycle
     if not (lifecycle.SRC / ".git").exists():
@@ -114,6 +186,26 @@ def _git(*args: str) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
+
+
+_DYNAMIC_KEY = re.compile(r"([A-Za-z_]+)[.@:]")
+
+
+def setting_keys(keys: list[str]) -> str:
+    """설정 키 목록. 알려진 고정 키(stoner config 가 보여 주는 키)만 이름으로 보여 주고, 이름에 사용자 데이터가 들어가는
+    동적 키(prod_guess.<레포>·net_spend@<지갑> 등)는 앞부분과 개수로, 그 밖의 내부 상태 키는 개수로만."""
+    from stoner import cli
+    known = set(cli.CONFIG_KEYS)
+    shown, dynamic, other = [], {}, 0
+    for k in keys:
+        if k in known:
+            shown.append(k)
+        elif m := _DYNAMIC_KEY.match(k):
+            dynamic[m.group(1)] = dynamic.get(m.group(1), 0) + 1
+        else:
+            other += 1
+    parts = shown + [f"{p}.* ({n})" for p, n in sorted(dynamic.items())] + ([f"other ({other})"] if other else [])
+    return ", ".join(parts)
 
 
 def _install_kind() -> str:
@@ -138,7 +230,7 @@ def environment(conn) -> str:
         native = "yes" if scanner.native_ready() else "no / older than source"
     except Exception:
         native = "?"
-    keys = [k for (k,) in conn.execute("SELECT key FROM setting ORDER BY key")]
+    keys = setting_keys([k for (k,) in conn.execute("SELECT key FROM setting ORDER BY key")])
     channel = store.get_setting(conn, "update_channel", "") or "main"
     rows = [
         ("stoner", f"{incident._version()}" + (f" ({commit}{', dirty' if dirty else ''})" if commit else "")),
@@ -150,7 +242,7 @@ def environment(conn) -> str:
         ("agents", ", ".join(agents) or "-"),
         ("gh", "yes" if shutil.which("gh") else "no"),
         ("listen (launchd)", "yes" if install.listen_plist_path().exists() else "no"),
-        ("setting keys", ", ".join(keys) or "-"),
+        ("setting keys", keys or "-"),
     ]
     return "\n".join(f"- {k}: {v}" for k, v in rows)
 
@@ -187,7 +279,7 @@ def logs() -> tuple[str, int]:
     for name in LOGS:
         picked, in_trace = [], False
         for line in _tail(trail.log_path(name)):
-            if _ERR_LINE.search(line) or (in_trace and line.startswith((" ", "\t"))):
+            if (_ERR_LINE.search(line) and not _NOT_ERR.search(line)) or (in_trace and line.startswith((" ", "\t"))):
                 picked.append(line)
                 in_trace = "Traceback" in line or (in_trace and line.startswith((" ", "\t")))
             else:
@@ -207,6 +299,7 @@ def build(conn, description: str, fp: str | None = None, now: float | None = Non
     if fp and len(chosen) != 1:
         raise SystemExit(t("모르는 지문: {fp}", fp=fp))
     secrets = _secrets(conn)
+    words = mask_words(conn, repo(conn))
     description = description.strip()
     title_src = description.splitlines()[0] if description else chosen[0].title
     log_text, log_lines = logs()
@@ -216,14 +309,34 @@ def build(conn, description: str, fp: str | None = None, now: float | None = Non
         "incidents": _incident_text(chosen),
         "logs": log_text,
     }
-    sections = {k: incident.scrub(v, secrets) for k, v in sections.items()}
-    title = incident.scrub(title_src, secrets).strip()[:80]
-    return Draft(title, sections, chosen[0].fp if fp else None, None, len(chosen), log_lines, secrets)
+    sections = {k: mask(v, secrets, words) for k, v in sections.items()}
+    title = mask(title_src, secrets, words).strip()[:80]
+    return Draft(title, sections, chosen[0].fp if fp else None, None, len(chosen), log_lines, secrets, words)
+
+
+DRAFT_KEEP = 30                  # 초안은 최근 이만큼만 남김
+DRAFT_DAYS = 30                  # 이보다 오래된 초안은 지움
+
+
+def prune(folder: Path, now: float) -> None:
+    """오래됐거나 DRAFT_KEEP 개를 넘는 초안(과 딸린 표시 파일)을 지움."""
+    try:
+        drafts = sorted(folder.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for i, p in enumerate(drafts):
+        try:
+            if i >= DRAFT_KEEP or now - p.stat().st_mtime > DRAFT_DAYS * 86400:
+                for f in folder.glob(p.stem + ".*"):
+                    f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def save(d: Draft, now: float | None = None) -> Path:
     folder = store.db_path().parent / "bug-drafts"
     folder.mkdir(parents=True, exist_ok=True)
+    prune(folder, time.time() if now is None else now)
     p = folder / time.strftime("%Y%m%d-%H%M%S.md", time.localtime(now))
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -237,8 +350,8 @@ def load(p: Path, d: Draft) -> None:
     text = p.read_text()
     first, _, rest = text.partition("\n")
     if first.startswith("# "):
-        d.title = incident.scrub(first[2:], d.secrets).strip()[:80] or d.title
-    d.sections = {"__raw__": incident.scrub(rest.strip(), d.secrets)}
+        d.title = mask(first[2:], d.secrets, d.words).strip()[:80] or d.title
+    d.sections = {"__raw__": mask(rest.strip(), d.secrets, d.words)}
 
 
 def body_of(d: Draft) -> str:
@@ -337,6 +450,17 @@ def _ask(prompt: str) -> str:
         return ""
 
 
+def show(d: Draft, rep: str) -> None:
+    """올리기 전에 그대로 올라갈 제목·본문 전체와 올릴 곳을 보여 줌."""
+    bar = "─" * 60
+    print(bar)
+    print(t("올릴 곳: https://github.com/{repo} (공개 여부는 그 레포 설정을 따름)", repo=rep))
+    print(t("제목: {title}", title=d.title))
+    print(bar)
+    print(body_of(d))
+    print(bar)
+
+
 def run(description: str, fp: str | None = None, dry_run: bool = False, not_security: bool = False) -> int:
     interactive = sys.stdin.isatty()
     if not description.strip() and not fp:
@@ -353,8 +477,9 @@ def run(description: str, fp: str | None = None, dry_run: bool = False, not_secu
         conn.close()
     path = save(d)
     print(t("제목: {title}", title=d.title))
+    print(t("올릴 곳: {repo}", repo=rep))
     print(t("크기 {size}자 · 사건 {n}개 · 로그 {logs}줄", size=len(d.body()), n=d.incidents, logs=d.log_lines))
-    print(t("가린 항목: 토큰·비밀값·경로·사용자/호스트 이름·이메일·대화 ID·지갑·티켓 키 (올리기 전에 초안 파일을 확인하세요)"))
+    print(t("가린 항목: 토큰·비밀값·경로·사용자/호스트 이름·레포·회사 이름·이메일·대화 ID·지갑·티켓 키 (더 가릴 낱말: stoner config set bug_mask_words a,b)"))
     print(t("초안: {path}", path=path))
     if not not_security and (word := security_word(description)):
         print(t("보안 문제로 보여 공개 이슈로 올리지 않음 (단어: {word}).", word=word))
@@ -367,12 +492,14 @@ def run(description: str, fp: str | None = None, dry_run: bool = False, not_secu
     if not interactive:
         print(t("터미널이 아니라 초안만 만듦 — 올리려면 터미널에서 stoner bug 를 실행"))
         return 0
+    show(d, rep)
     while True:
         answer = _ask(t("[y] 이슈 올리기  [e] 초안 편집  [N] 취소: "))
         if answer == "e":
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
             subprocess.run([*editor.split(), str(path)])
             load(path, d)
+            show(d, rep)
             continue
         if answer != "y":
             print(t("취소함 (초안은 남아 있음)"))
@@ -404,6 +531,7 @@ def file(rep: str, d: Draft) -> int:
     print(t("gh 로 올리지 못함 ({why}) → 브라우저에서 미리 채운 양식을 엶", why=why))
     if cut:
         print(t("본문이 길어 일부만 채움 — 나머지는 초안 파일에서 붙여 넣기"))
+    print(t("주소에 본문이 들어 있어 제출하지 않아도 브라우저 기록·GitHub 서버 기록에 남음"))
     _open(link)
     print(t("브라우저를 못 열면 이 주소로: {url}", url=link))
     return 0
