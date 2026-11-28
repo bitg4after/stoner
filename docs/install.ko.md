@@ -62,6 +62,22 @@ setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 �
 - 예전 uv tool 설치를 지우고 `~/.local/bin/stoner` 링크를 새 설치로 바꿈
 - 작업 폴더·운영 브랜치 등 설정은 DB 에 있어서 그대로 이어짐
 
+## 다른 레포 안 사본(vendored copy)에서 옮기기
+
+다른 레포 안에 복사해 둔 stoner (예: 모노레포의 `tools/stoner` 폴더)로 설치했다면 `stoner update` 만으로는 이 레포로 넘어오지 못함: update 는 그 checkout 이 따라가는 브랜치를 fast-forward 할 뿐이고, 두 이력은 서로 이어지지 않음. 이 경우 `stoner update` 가 안내를 보여 줌. 한 번만 이렇게 옮기면 됨:
+
+```bash
+stoner update --source https://github.com/bitg4after/stoner.git   # ~/stoner 에 clone (다른 곳은 --dir <폴더>)
+stoner update --source ~/stoner                                   # 이미 받아 둔 checkout 을 써도 됨
+```
+
+- 레포를 clone 함 (이미 있는 폴더는 같은 URL 의 깨끗한 clone 일 때만 씀). 옛 소스·새 소스를 보여 주고 터미널이면 먼저 확인받은 뒤 새 소스의 `install.sh` 를 실행
+- `~/.stoner/venv` 를 새 소스로 다시 설치하고 `~/.stoner/src` 와 스킬 링크(`~/.claude/skills/stoner`·`~/.codex/skills/stoner`)를 새 소스로 바꿈 — 옛 사본을 가리키는 스킬 링크는 깨진 것이어도 바꿈
+- 데이터(`~/.stoner/data`)·설정·hook·MCP·launchd·키체인 항목은 그대로. DB 스키마는 표·열을 더하기만 해서 두 버전 모두 읽을 수 있음
+- 옮긴 뒤 `stoner update` 는 새 checkout 의 `origin/main` 을 따라감. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜
+- 되돌리기: `sh <옛 소스>/install.sh` (옛 경로는 화면에 나오고 설정 `previous_source` 에도 남음)
+- `dispatcher_command` 를 직접 지정해 썼다면 preset 으로 바꿀 것 (`stoner config set dispatcher_command preset:<도구>`). 관리 세션은 기본 실행 틀이 필요함
+
 ## 설치 뒤 바꾸기
 
 - 작업 폴더: `stoner setup --root <폴더>`
