@@ -17,11 +17,13 @@ The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 | Developer | The only user. Reads status, receives channel notices, approves anything destructive or costly |
 | Coding agents | Report to stoner through hooks; use it through MCP tools and the skill; receive messages from it |
 | git, GitHub, Jira | Sources of truth for code, PRs and tickets. stoner copies their state; it never changes PRs or tickets |
-| Telegram / Slack | Optional way to reach stoner when away from the terminal |
+| Channels (e.g. Telegram, Slack) | Optional way to reach stoner when away from the terminal |
 | Terminal tools | Used to open dispatcher and working sessions and to jump to or type into panes |
 | EVM chain | Optional agentnet address book and post office |
 | Another person | Reaches you only through the Slack relay or agentnet, and only after you approve (not drawn) |
 | macOS services | launchd runs sync, listen, watchdog and scheduled reports; Keychain holds channel tokens and agentnet keys (not drawn) |
+
+📮 **dispatcher** — the request counter ([role](channels.md#dispatcher-role))
 
 ## 2. Containers
 
@@ -39,7 +41,7 @@ flowchart LR
     listen["listen + watchdog<br/>launchd"]:::box
   end
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["Channels<br/>e.g. Telegram, Slack"]:::ext
 
   agents <-->|"events · wake"| hook --> db
   agents -->|tools| mcp --> db
@@ -66,7 +68,7 @@ flowchart LR
 | Failover watchdog | every 60 s | launchd | Holds a DB lease so only one instance decides |
 | stoner.db | file | — | `~/.stoner/data/stoner.db` (`STONER_DB` overrides). Schema version is a CRC of the schema; Rust delegates on mismatch |
 | Slack relay | server | an admin | Must be run at the same trust level as the PCs that link to it ([relay v1](spec/relay-v1.md)) |
-| agentnet contracts | on chain | deployed once per network | Addresses in `scripts/agentnet/<network>.json` |
+| agentnet contracts | on chain | deployed once per network | Addresses in `scripts/agentnet/<network>.json`. Inside view: [agentnet architecture](agentnet-architecture.md) |
 
 ## 3. Components
 

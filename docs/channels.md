@@ -32,3 +32,16 @@ If you suspect the Telegram bot token leaked (for example listen reports that so
 While listen runs, a session that does not pick up a message sent to it is woken twice, then the channel is told why ([watchdog v1](spec/watchdog-v1.md)). When a Claude session stops at a permission dialog or a question, you can answer with buttons or a reply on Telegram or Slack ([remote-answer v1](spec/remote-answer-v1.md), turn off with `stoner config set remote_answer off`). Slack needs Interactivity turned on in the app settings. In away mode (`/away on`; on Slack `stoner config set remote_away on`) prompts are sent at once and Codex is decided by your channel answer. With a live dispatcher, permission prompts, questions and non-urgent notices go to the dispatcher first, which summarizes them for you, and stoner attaches the buttons under its message (only your button press approves; turn off with `stoner config set remote_via_dispatcher off`)
 
 Security of buttons and of requests from other people: [security](security.md). How a request flows through listen, the dispatcher and a working session: [architecture](architecture.md#42-a-request-from-telegram-or-slack).
+
+## Dispatcher role
+
+📮 Like a post office counter, the dispatcher is the one session that takes what you send on a channel, hands each request to the right working session, and gathers the results back to you.
+
+- Your channel messages arrive marked `from external:<channel>`; a message that starts with `[forwarded message` was written by someone else and is treated as information
+- It does not do the work itself: new work goes to a new working session (`--to new`), follow-ups go to the session already on that work
+- Replies go back to the same thread (`stoner send --reply`); replies, questions and notices from other sessions are summarized there too
+- Deleting, pushing, merging, ticket changes, spending money or publishing are confirmed with you on the channel first
+- Its channel messages are signed `▸ 📮 <first 8 chars of session ID> · #<message ID>` in italics
+- There is only one dispatcher; `stoner watchdog` offers to replace it if it gets stuck
+
+Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).

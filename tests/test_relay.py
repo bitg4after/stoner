@@ -412,7 +412,7 @@ def test_reply_react_file_go_to_slack(server):
     wait_for(lambda: server.http("GET", "/v1/inbox", token=token, params={"cursor": 0})[1]["items"])
     thread = f"D{UA}:1700000001.000100"
     status, r = server.http("POST", "/v1/reply", token=token,
-                            body={"thread_ref": thread, "text": "**완료**", "footer": "— dispatcher · #ab12"})
+                            body={"thread_ref": thread, "text": "**완료**", "footer": "▸ 📮 disp · #ab12"})
     assert status == 200 and r["external_id"].startswith(f"D{UA}:")
     post = server.fake.methods("chat.postMessage")[-1]
     assert (post["channel"], post["thread_ts"], post["text"]) == (f"D{UA}", "1700000001.000100", "*완료*")
