@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import time
 
-from stoner import adapters, i18n, store
+from stoner import adapters, i18n, runask, store
 from stoner.channels import split_text
 from stoner.proc import run
 
@@ -37,6 +37,12 @@ _EN = {
         "{token}: session terminal unknown, so no buttons — answer on the computer",
     "{token}: 화면에 그 창이 없음": "{token}: that prompt is not on screen",
     "내용 모름": "unknown",
+    "⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함":
+        "⚠️ {name}: risky action ({kind}) — answer with the /run code in the approval conversation",
+    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
+    "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것":
+        "⚠️ Risky action ({kind}) — details hidden, no buttons. The details and an approval code went to the user's "
+        "approval conversation (the user allows or denies there with the /run code) — tell the user exactly that",
     "⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만":
         "⚠️ {name}: risky action ({kind}) — cannot be answered remotely. Computer only",
     "⏳ {name}: 곧 버튼 보냄 — {what}": "⏳ {name}: buttons on the way — {what}",
@@ -525,6 +531,8 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         lines += ["", t("⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요", kind=kind) if is_away
                   else t("⚠️ 위험 작업({kind}) — 원격으로는 답할 수 없음 (내용 가림·버튼 없음). 컴퓨터에서 직접 확인해 주세요",
                          kind=kind)]
+        if not is_away and runask.offered(token):
+            lines.append(runask.t("→ 내용·승인 코드는 승인 전용 대화로 보냄 (거기서 /run 코드로 허용·거부)"))
         return "\n".join(lines), []
     if full_shown:
         lines += ["", t("전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것")]
@@ -644,8 +652,12 @@ def forward_text(conn, row: dict, channel: str) -> str:
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
     if row["danger"]:
-        lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
-                       kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+        if runask.offered(row["token"]):  # 코드는 넣지 않음 (승인 전용 대화에만)
+            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
+                           "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것", kind=t(row["danger"])))
+        else:
+            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
+                           kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
     else:
         lines += ["", row["summary"]]
         if row["options"]:
@@ -680,6 +692,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
     for row in _rows(conn, "state = 'queued'"):
         if not thread_ref:
             break
+        if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
+            runask.offer(conn, ch, row, now, log)
         # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
         if disp and row["session_id"] != disp and not row["forwarded_at"]:
             from stoner import ingress
@@ -727,6 +741,10 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
                                   "(컴퓨터에서 답해도 됨)", name=_name(conn, row["session_id"])), None)
             except Exception as e:
                 log(f"remote 만료 알림 실패: {type(e).__name__}: {e}")
+    try:
+        runask.flush(conn, ch, now, log)
+    except Exception as e:  # 여기서 문제가 나도 나머지 정리는 계속
+        log(f"risky ask flush error: {type(e).__name__}: {e}")
     with conn:
         conn.execute("DELETE FROM remote_ask WHERE created_at < ?", (now - 7 * 86400,))
         conn.execute("UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ?",
@@ -877,7 +895,9 @@ def pending(conn, now: float) -> str:
         name = _name(conn, row["session_id"])
         if row["danger"]:
             kind = t(row["danger"]) if row["danger"] != "?" else t("내용 모름")
-            lines.append(t("⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만", name=name, kind=kind))
+            lines.append(t("⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함", name=name, kind=kind)
+                         if runask.offered(row["token"]) else
+                         t("⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만", name=name, kind=kind))
             continue
         what = (row["summary"] or "").strip().splitlines()[0][:60] if row["summary"] else ""
         what = f"{row['tool_name']} · {what}" if row["kind"] == "permission" and row["tool_name"] else what

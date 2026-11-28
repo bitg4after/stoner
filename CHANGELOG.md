@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+- Risky permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the full command (secret-looking values masked) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
+
 ### Fixed
 - guard bypasses (post-merge review): a quoted path after `stoner send` used as another command's argument (`cat stoner send "<path>"`, `cat stoner query "<db path>"`) was treated as message text, letting secret and DB reads through (message commands are now only `stoner` in command position or right after `uv run`/`uvx`/`pipx run`). Abbreviated options (`stoner log --fil listen`, `send --fro x`, `guard --of all`) slipped past checks on option names — the stoner CLI no longer accepts abbreviated options in any subcommand (use full names such as `--file`, `--from`)
 - Channel reply line `[reply to → …]`: replying to a forwarded third-party message, an approved message from another person, or an agentnet message labelled it "sent by the user" and lost the forwarded mark (now e.g. `forwarded by the user (not written by the user)`). Finding the target by the `· #id` signature now needs a post by the bot itself and a record of that message being sent to that channel. Session titles are cleaned of line breaks, brackets and quotes and shortened

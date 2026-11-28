@@ -1,0 +1,280 @@
+"""위험 권한 확인 → 사용자 승인 전용 대화 (runask.py).
+위협별 확인: 일반 대화·dispatcher 로 코드가 새지 않음, 승인 전용 대화의 승인 사용자 직접 입력만, 1회용, 만료, 다른 창 키 입력 방지."""
+import re
+
+import pytest
+
+from stoner import adapters, hook, ingress, remote, runask, store, userrun
+from stoner.channels import Inbound
+
+OWNER, OTHER = "111", "222"
+DM, RUN_CHAT = "55", "-900"
+quiet = lambda *_: None  # noqa: E731
+RISKY = "git push origin main --force"
+
+
+class Channel:
+    name = "telegram"
+
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+        self.buttons, self.edits, self.answers = [], [], []
+        self.members = 2
+        self._next = 900
+
+    def _ext(self, ref):
+        self._next += 1
+        return f"{ref}:{self._next}"
+
+    def reply(self, thread_ref, text, reply_to_ext, footer=None, files=()):
+        self.sent.append((thread_ref, text))
+        return self._ext(thread_ref)
+
+    def send_buttons(self, thread_ref, text, buttons):
+        self.sent.append((thread_ref, text))
+        self.buttons.append(buttons)
+        return self._ext(thread_ref)
+
+    def answer_callback(self, callback_id, text):
+        self.answers.append(text)
+
+    def edit_message(self, thread_ref, external_id, text):
+        self.edits.append((thread_ref, external_id, text))
+
+    def member_count(self, thread_ref):
+        return self.members
+
+    def to(self, ref):
+        return [text for r, text in self.sent if r == ref]
+
+
+def dialog(command: str) -> str:
+    return f"╭────╮\n│ Bash command │\n│   {command} │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. No │\n╰────╯"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_listen():
+    userrun.reset()
+    yield
+    userrun.reset()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    monkeypatch.setattr(remote, "from_channel", lambda conn, sid: True)
+    calls = {"screen": dialog(RISKY), "keys": []}
+    monkeypatch.setattr(remote, "_screen", lambda s: calls["screen"])
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "SURF")
+    monkeypatch.setattr(remote, "_cmux", lambda *a: calls["keys"].append(a) or True)
+    monkeypatch.setattr(remote, "_herdr", lambda *a: True)
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", f"{OWNER},{OTHER}")
+        store.set_setting(conn, "telegram_chat", DM)
+        for key, value in {"run_enabled": "on", "run_chat": f"telegram:{RUN_CHAT}", "run_dirs": str(scripts),
+                           "run_allowed_users": OWNER}.items():
+            store.set_setting(conn, key, value)
+            store.approve_setting(conn, key)
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET cmux_surface = 'SURF', title = 'Airflow PR' WHERE session_id = 's1'")
+    return conn, calls, Channel()
+
+
+def risky(conn, now=100.0, command=RISKY, mode_on=False):
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": command, "description": "배포"}}, now)
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "Notification",
+                                  "notification_type": "permission_prompt", "message": "needs permission"}, now + 6)
+    return conn.execute("SELECT token FROM remote_ask ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+
+
+def flush(conn, ch, now=107.0):
+    remote.flush(conn, ch, now, DM, quiet)
+
+
+def code_of(ch) -> str:
+    return re.search(r"/run (\d{6})", ch.to(RUN_CHAT)[-1]).group(1)
+
+
+def say(conn, ch, text, n=1, chat=RUN_CHAT, author=OWNER, now=120.0, **kw):
+    private = chat == DM
+    m = Inbound("telegram", f"{chat}:{n}", chat, author, "me", text, None, kw.pop("forwarded", False), private, **kw)
+    done = ingress.ingest(conn, [m], str(n), "telegram", now)
+    ingress._reply_direct(ch, done, log=quiet, conn=conn)
+    return done[0][1]
+
+
+def state(conn, token):
+    return conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone()
+
+
+def db_text(conn) -> str:
+    out = []
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"):
+        for r in conn.execute(f"SELECT * FROM \"{name}\""):
+            out.append(" ".join(map(str, r)))
+    return "\n".join(out)
+
+
+def test_risky_prompt_goes_to_approval_chat_with_full_command_and_code(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    general = ch.to(DM)
+    assert len(general) == 1 and "위험 작업(push·merge)" in general[0] and "origin main" not in general[0]
+    assert "승인 전용 대화로 보냄" in general[0] and ch.buttons == []
+    shown = "\n".join(ch.to(RUN_CHAT))
+    assert RISKY in shown and "Airflow PR" in shown and "위험 분류: push·merge" in shown
+    code = code_of(ch)
+    assert f"/run no {code}" in shown
+    assert code not in db_text(conn)  # 코드는 DB 에 없음
+    assert runask.offered(token)
+
+
+def test_code_in_approval_chat_allows_once(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    code = code_of(ch)
+    r = say(conn, ch, f"/run {code}")
+    assert r.status == "command" and "✅ 허용함" in r.reply
+    assert calls["keys"] == [("send", "--force", "--surface", "SURF", "1")]
+    assert state(conn, token) == ("done", "y")
+    assert code not in db_text(conn)  # 받은 글 기록도 가려짐
+    r = say(conn, ch, f"/run {code}", n=2, now=121.0)  # 1회용
+    assert "거부" in r.reply and len(calls["keys"]) == 1
+    flush(conn, ch, 122.0)
+    assert any("✅ 허용함" in e[2] for e in ch.edits)  # 코드 글을 결과로 고침
+
+
+def test_deny_code_presses_escape(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    r = say(conn, ch, f"/run no {code_of(ch)}")
+    assert "🚫 거부함" in r.reply
+    assert calls["keys"] == [("send-key", "--force", "--surface", "SURF", "escape")]
+    assert state(conn, token) == ("done", "n")
+
+
+def test_code_outside_approval_chat_or_from_others_is_refused(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    code = code_of(ch)
+    r = say(conn, ch, f"/run {code}", chat=DM)  # 일반 대화 (dispatcher 쪽)
+    assert "거부" in r.reply and calls["keys"] == []
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE sender LIKE 'external:%'").fetchone()[0] == 0
+    r = say(conn, ch, f"/run {code}", n=2, author=OTHER)  # 승인 사용자 아님
+    assert "승인할 수 있는 사용자가 아님" in r.reply
+    r = say(conn, ch, f"/run {code}", n=3, forwarded=True)  # 전달된 글
+    assert "직접 입력한 글만" in r.reply
+    assert calls["keys"] == [] and code not in db_text(conn)
+    r = say(conn, ch, f"/run {code}", n=4)  # 거부된 시도로 코드가 소모되지 않음
+    assert "✅ 허용함" in r.reply
+
+
+def test_different_dialog_on_screen_gets_no_key(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    calls["screen"] = dialog("rm -rf /")
+    r = say(conn, ch, f"/run {code_of(ch)}")
+    assert "기록한 명령과 다름" in r.reply and calls["keys"] == [] and state(conn, token)[0] == "stale"
+
+
+def test_expired_code_is_dropped_and_message_edited(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    code = code_of(ch)
+    flush(conn, ch, 100.0 + remote.TTL + 1)
+    assert any("코드 무효: 만료" in e[2] for e in ch.edits) and code not in runask.codes()
+    r = say(conn, ch, f"/run {code}", now=100.0 + remote.TTL + 2)
+    assert "맞는 코드 없음" in r.reply and calls["keys"] == []
+
+
+def test_handled_on_computer_drops_code(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = 200 WHERE session_id = 's1'")
+    flush(conn, ch, 201.0)
+    assert any("컴퓨터에서 처리됨" in e[2] for e in ch.edits) and not runask.codes()
+
+
+def test_secret_values_are_masked_in_approval_chat(env):
+    conn, calls, ch = env
+    risky(conn, command="curl -H 'Authorization: Bearer abcdefgh12345678' https://x && export API_KEY=supersecret1")
+    flush(conn, ch)
+    shown = "\n".join(ch.to(RUN_CHAT))
+    assert "abcdefgh12345678" not in shown and "supersecret1" not in shown and "[비밀값 가림]" in shown
+    assert "supersecret1" not in "\n".join(ch.to(DM))
+
+
+@pytest.mark.parametrize("setup", ["off", "crowd", "no_chat"])
+def test_falls_back_to_masked_notice_when_unavailable(env, setup):
+    conn, calls, ch = env
+    with conn:
+        if setup == "off":
+            store.set_setting(conn, "run_enabled", "off")
+        elif setup == "no_chat":
+            store.set_setting(conn, "run_chat", "")
+    if setup == "crowd":
+        ch.members = 3
+    risky(conn)
+    flush(conn, ch)
+    assert ch.to(RUN_CHAT) == [] and not runask.codes()
+    assert "컴퓨터에서 직접 확인" in ch.to(DM)[0] and "승인 전용 대화" not in ch.to(DM)[0]
+
+
+def test_away_mode_keeps_denying(env):
+    conn, calls, ch = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": RISKY}}, 100.0)
+    flush(conn, ch)
+    assert ch.to(RUN_CHAT) == [] and not runask.codes()
+
+
+def test_run_off_cancels_codes(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    code = code_of(ch)
+    r = say(conn, ch, "/run off")
+    assert "1건 취소" in r.reply and code not in runask.codes()
+    flush(conn, ch, 121.0)
+    assert any("코드 무효" in e[2] for e in ch.edits)
+
+
+def test_dispatcher_gets_note_without_code(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    assert runask.offer(conn, ch, row, 107.0)
+    text = remote.forward_text(conn, row, "telegram")
+    assert code_of(ch) not in text and "승인 전용 대화로 보냄" in text and "origin main" not in text
+
+
+def test_run_list_shows_open_risky_prompt_without_code(env):
+    conn, calls, ch = env
+    risky(conn)
+    flush(conn, ch)
+    code = code_of(ch)
+    r = say(conn, ch, "/run")
+    assert "위험 확인 · Airflow PR" in r.reply and code not in r.reply
+
+
+def test_too_long_command_without_full_text_is_not_offered(env):
+    conn, calls, ch = env
+    risky(conn, command="git push origin main " + "x" * (remote.FULL_MAX + 10))
+    flush(conn, ch)
+    assert ch.to(RUN_CHAT) == []
