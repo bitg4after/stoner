@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -146,6 +146,17 @@ _EN = {
     "worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)": "work folder where worktrees are found (guessed from session history and confirmed if omitted)",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
+    "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)": "extra words stoner bug masks in the public body (comma separated: company, product, customer names)",
+    "new 면 처음 보는 사건(오류·느림)을 채널에 한 번 알림 + [제보] 버튼 (기본 끔)": "new = post each never-seen incident (error, slow path) to the channel once with a [Report] button (default off)",
+    "stoner bug 가 이슈를 올릴 GitHub 레포 (owner/name, 기본 bitg4after/stoner)": "GitHub repo stoner bug files issues to (owner/name, default bitg4after/stoner)",
+    "버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기": "report a bug (preview a draft → GitHub issue on confirm) · list recent incidents",
+    "무슨 일이 있었나 (없으면 물어봄)": "what happened (asked if omitted)",
+    "이 사건(지문 앞부분 가능)을 주제로 제보": "report this incident (fingerprint prefix ok)",
+    "초안 파일만 만들고 올리지 않음": "only write the draft file, do not file",
+    "보안 문제처럼 보여도 공개 이슈로 진행": "file a regular issue even if it looks like a security problem",
+    "지문별로 묶은 최근 사건": "recent incidents grouped by fingerprint",
+    "이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임": "mark this fingerprint (prefix ok) resolved — shown as recurred if it happens again",
+    "최근 traceback 끝부분도": "also show the tail of the latest traceback",
     "소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)":
         "pull the source and refresh (git pull --ff-only → reinstall if needed → re-check registration)",
     "hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음":
@@ -624,6 +635,9 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
                "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
+               "bug_repo": "stoner bug 가 이슈를 올릴 GitHub 레포 (owner/name, 기본 bitg4after/stoner)",
+               "bug_mask_words": "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)",
+               "incident_notify": "new 면 처음 보는 사건(오류·느림)을 채널에 한 번 알림 + [제보] 버튼 (기본 끔)",
                "update_channel": "stoner update 가 받는 곳 main(기본: upstream 브랜치)|release(서명 확인한 v* 태그만)",
                **{k: help_ for k, (_, help_) in watchdog.SETTINGS.items()},
                **mailbox.SETTINGS,
@@ -639,6 +653,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED)
@@ -711,7 +726,8 @@ def cmd_config(args: argparse.Namespace) -> None:
         tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
-            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS else t
+            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
+            else incident.t if key in incident.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -916,6 +932,15 @@ def main() -> None:
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
     sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
+    bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
+    bug_p.add_argument("description", nargs="*", help=t("무슨 일이 있었나 (없으면 물어봄)"))
+    bug_p.add_argument("--incident", metavar="FP", help=t("이 사건(지문 앞부분 가능)을 주제로 제보"))
+    bug_p.add_argument("--dry-run", action="store_true", help=t("초안 파일만 만들고 올리지 않음"))
+    bug_p.add_argument("--not-security", action="store_true", help=t("보안 문제처럼 보여도 공개 이슈로 진행"))
+    bug_p.add_argument("--list", action="store_true", help=t("지문별로 묶은 최근 사건"))
+    bug_p.add_argument("--clear", metavar="FP", help=t("이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임"))
+    bug_p.add_argument("--days", type=int, default=7)
+    bug_p.add_argument("-v", "--verbose", action="store_true", help=t("최근 traceback 끝부분도"))
     sc = sub.add_parser("install-scanner", help=t("Rust 바이너리(스캐너 stoner-scan·hook·MCP) 빌드 후 stoner 설치 환경에 넣음 (소스가 그대로면 건너뜀)"))
     sc.add_argument("--dry-run", action="store_true")
     sc.add_argument("--no-rust-install", action="store_true", help=t("Rust 가 없어도 설치를 묻지 않음"))
@@ -1127,6 +1152,17 @@ def main() -> None:
     elif args.command == "doctor":
         from stoner import setup
         raise SystemExit(1 if setup.doctor() else 0)
+    elif args.command == "bug":
+        from stoner import incident
+        if args.clear:
+            ok = incident.clear(args.clear)
+            print(incident.t("지문 {fp} 해결 표시", fp=args.clear) if ok else incident.t("모르는 지문: {fp}", fp=args.clear))
+            raise SystemExit(0 if ok else 1)
+        if args.list or args.verbose:
+            print(incident.list_text(args.days, args.verbose))
+            return
+        from stoner import bugreport
+        raise SystemExit(bugreport.run(" ".join(args.description), args.incident, args.dry_run, args.not_security))
     elif args.command == "config":
         if args.action in ("set", "unset", "approve") and not args.key or args.action == "set" and args.value is None:
             parser.error("config set KEY VALUE / config unset KEY / config approve KEY")

@@ -13,7 +13,12 @@ def main() -> None:
         from stoner import remote  # 권한 확인 창 직전에 돌므로 CLI 전체를 불러오지 않음
         remote.hook_main(sys.argv[2])
     from stoner import cli
-    cli.main()
+    try:
+        cli.main()
+    except Exception:  # 처리 못 한 예외는 사건으로 남기고 그대로 올림 (KeyboardInterrupt·SystemExit 는 Exception 아님)
+        from stoner import incident
+        incident.record_exc(f"cli:{sys.argv[1] if len(sys.argv) > 1 else ''}")
+        raise
 
 
 if __name__ == "__main__":

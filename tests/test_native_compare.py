@@ -355,7 +355,7 @@ def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
     first, second = map(json.loads, r.stdout.splitlines())
-    assert len(first["result"]["tools"]) == 12
+    assert len(first["result"]["tools"]) == 13
     assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
 
 
@@ -476,12 +476,31 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
             r = subprocess.run([*cmd, agent], input=data, capture_output=True, text=True, env=env, timeout=30)
             steps.append((agent, data[:60], r.returncode, r.stdout.replace(str(tmp), "<TMP>"), r.stderr))
         log = tmp / "hook-errors.log"
-        out[impl] = (steps, dump(tmp / "db.sqlite", tmp), log.exists())
+        incidents = [json.loads(x)["kind"] for x in (tmp / "incidents.jsonl").read_text().splitlines()] \
+            if (tmp / "incidents.jsonl").exists() else []
+        out[impl] = (steps, dump(tmp / "db.sqlite", tmp), log.exists(), [k for k in incidents if k != "slow"])
     py, rs = out["py"], out["rs"]
     diffs = [(a, b) for a, b in zip(py[0], rs[0]) if a != b]
     assert not diffs, "\n".join(f"py={a}\nrs={b}" for a, b in diffs[:3])
     assert py[1] == rs[1], first_diff(py[1], rs[1])
     assert py[2] == rs[2]
+    assert py[3] == rs[3]  # 오류 사건도 같음 (잘못된 입력은 둘 다 Python 이 처리. 느림은 실행 환경마다 달라 뺌)
+
+
+def test_hook_failure_recorded_as_incident(native_dir, tmp_path, monkeypatch):
+    """Rust hook 이 남긴 실패도 Python 과 같은 incidents.jsonl 에 들어가고, Python 이 읽어 묶음 (가리기 포함)."""
+    (tmp_path / "home").mkdir()
+    payload = json.dumps({"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)})
+    r = subprocess.run([str(native_dir / "stoner-hook"), "claude"], input=payload, capture_output=True, text=True,
+                       env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
+    assert r.returncode == 0
+    recs = [json.loads(x) for x in (tmp_path / "incidents.jsonl").read_text().splitlines()]
+    assert [(x["kind"], x["where"]) for x in recs] == [("hook-fail", "hook-rs")]
+    assert set(recs[0]) >= {"ts", "kind", "where", "msg", "ver", "pid"}
+    from stoner import incident
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    [g] = incident.summarize()
+    assert g.kind == "hook-fail" and g.count == 1 and "/nonexistent" not in g.title
 
 
 def test_hook_without_db_or_old_schema(native_dir, tmp_path):

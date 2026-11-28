@@ -495,7 +495,9 @@ def hook_main(agent: str) -> None:
             print(output)
     except Exception:
         import traceback
+        from stoner import incident
         from stoner.channels import redact
+        incident.record_exc("hook-notify")
         log = store.db_path().parent / "hook-errors.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a") as f:
