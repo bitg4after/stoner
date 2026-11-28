@@ -21,8 +21,9 @@ def herdr_pane(pane_id, cwd="/r/prod", sid=None, status="idle", agent="claude"):
 class Fake:
     """herdr·cmux·ps·lsof 응답을 흉내 내고, 닫기 호출을 기록."""
 
-    def __init__(self, panes=(), fg=None, surfaces=(), tty_procs=None, cwds=None, current=None):
+    def __init__(self, panes=(), fg=None, surfaces=(), tty_procs=None, cwds=None, current=None, screens=None):
         self.panes, self.fg, self.surfaces = list(panes), fg or {}, list(surfaces)
+        self.screens = screens or {}
         self.tty_procs, self.cwds, self.current = tty_procs or {}, cwds or {}, current
         self.closed = []
 
@@ -35,6 +36,8 @@ class Fake:
             pane = args[-1]
             procs = [{"name": n, "pid": i + 100} for i, n in enumerate(self.fg.get(pane, ["zsh"]))]
             return json.dumps({"result": {"process_info": {"foreground_processes": procs, "shell_pid": 1}}})
+        if "read-screen" in args:
+            return self.screens.get(args[args.index("--surface") + 1], "")
         if args[:3] == ["herdr", "pane", "close"] or "close-surface" in args:
             self.closed.append(args[-1])
             return ""
@@ -63,11 +66,11 @@ def cmux(monkeypatch):
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "/bin/cmux")
 
 
-def add_session(sid, pid, worked: dict[Path, float], ask_state=None):
+def add_session(sid, pid, worked: dict[Path, float], ask_state=None, ended=True):
     conn = store.connect()
     with conn:
-        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) "
-                     "VALUES (?, 'claude', ?, 0, 0)", (sid, pid))
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at, ended_at) "
+                     "VALUES (?, 'claude', ?, 0, 0, ?)", (sid, pid, 1 if ended else None))
         for path, at in worked.items():
             conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
                          "VALUES (?, ?, 0, 0, ?)", (sid, str(path), at))
@@ -136,6 +139,33 @@ def test_cmux_skips_running_process_and_self(fake, cmux, monkeypatch):
     found = by_id(worktree_tabs.find([WT]))
     assert found["S1"].skip == "실행 중: python"
     assert found["S9"].skip == "지금 이 탭"
+
+
+def test_live_idle_session_tab_is_kept_even_if_its_last_worktree_goes(fake, cmux):
+    """상위 폴더(/r)에서 떠서 worktree 를 오가는 살아 있는 세션(쉬는 dispatcher 등)은 마지막 작업 worktree 가 지워져도 탭을 남김."""
+    add_session("s-live-h", 11, {WT: 5}, ended=False)
+    add_session("s-live-c", 21, {WT: 5}, ended=False)
+    fake.panes = [herdr_pane("p1", cwd="/r", sid="s-live-h", status="idle")]
+    fake.fg = {"p1": ["claude"]}
+    fake.surfaces = [{"id": "S1", "tty": "ttys001"}]
+    fake.tty_procs = {"ttys001": [(20, "Ss", "-zsh"), (21, "S+", "claude")]}
+    fake.cwds = {20: "/r", 21: "/r"}
+    found = by_id(worktree_tabs.find([WT]))
+    assert found["p1"].skip == found["S1"].skip == "살아 있는 세션 (끝난 뒤 닫음)"
+
+
+def test_cmux_ended_session_tab_is_kept_while_screen_shows_work_or_draft(fake, cmux):
+    add_session("s-a", 21, {WT: 5})
+    add_session("s-b", 31, {WT: 5})
+    add_session("s-c", 41, {WT: 5})
+    fake.surfaces = [{"id": f"S{n}", "tty": f"ttys00{n}"} for n in (2, 3, 4)]
+    fake.tty_procs = {"ttys002": [(21, "S+", "claude")], "ttys003": [(31, "S+", "claude")], "ttys004": [(41, "S+", "claude")]}
+    fake.cwds = {21: "/r", 31: "/r", 41: "/r"}
+    fake.screens = {"S2": "✻ Thinking… (esc to interrupt)", "S3": "❯ 이거 보내려던 글", "S4": "❯ \n  ? for shortcuts"}
+    found = by_id(worktree_tabs.find([WT]))
+    assert found["S2"].skip == "에이전트 작업 중"
+    assert found["S3"].skip == "입력창에 보내지 않은 글"
+    assert found["S4"].skip is None
 
 
 def test_nothing_without_herdr_or_cmux(fake):
