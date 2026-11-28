@@ -1,0 +1,23 @@
+flowchart LR
+  agents["에이전트 세션<br/>Claude Code · Codex"]:::ext
+  subgraph local["이 PC · ~/.stoner"]
+    hook["hook + 대기자<br/>Rust, 안 되면 Python"]:::box
+    mcp["MCP 서버<br/>세션마다 하나"]:::box
+    cli["CLI · TUI<br/>stoner …"]:::box
+    db[("stoner.db<br/>SQLite SSOT")]:::sys
+    sync["sync<br/>launchd · 10분"]:::box
+    listen["listen + watchdog<br/>launchd"]:::box
+  end
+  code["git · GitHub · Jira"]:::ext
+  chat["Telegram · Slack"]:::ext
+
+  agents <-->|"이벤트 · 깨우기"| hook --> db
+  agents -->|도구| mcp --> db
+  cli --> db
+  code -->|상태| sync --> db
+  chat <--> listen <--> db
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+  style local fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5

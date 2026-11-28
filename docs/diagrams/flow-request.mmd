@@ -1,0 +1,12 @@
+sequenceDiagram
+  participant U as You
+  participant L as listen
+  participant D as Dispatcher
+  participant S as Working session
+  U->>L: message
+  L-->>U: 👀
+  L->>D: to role:dispatcher (starts one if none)
+  D->>S: handoff --to new
+  S->>D: reply
+  D->>L: reply to the request
+  L-->>U: reply in the thread, 👍

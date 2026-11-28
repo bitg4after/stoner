@@ -1,0 +1,21 @@
+flowchart LR
+  dev["Developer<br/>[person]"]:::person
+  agents["Coding agents<br/>Claude Code · Codex"]:::ext
+  stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
+  code["git · GitHub · Jira"]:::ext
+  chat["Telegram · Slack"]:::ext
+  term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
+  chain["EVM chain<br/>agentnet, optional"]:::ext
+
+  dev -->|"CLI · TUI"| stoner
+  dev -.->|"uses directly, as usual"| agents
+  dev -->|chats| chat
+  agents <-->|"hooks · MCP"| stoner
+  chat <-->|"requests · replies"| stoner
+  stoner -->|"reads state"| code
+  stoner -->|"opens sessions"| term
+  stoner <-->|envelopes| chain
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+  classDef box fill:#438dd5,stroke:#2e6295,color:#fff

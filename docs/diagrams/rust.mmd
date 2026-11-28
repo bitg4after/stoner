@@ -1,0 +1,18 @@
+flowchart LR
+  subgraph native["native/ · Rust"]
+    bins["stoner-hook<br/>stoner-wait<br/>stoner-mcp"]:::box
+    lib["shared lib<br/>db · mailbox · strings"]:::box
+  end
+  py["Python stoner<br/>reference"]:::sys
+  scan["stoner-scan<br/>Rust · libgit2"]:::box
+  db[("stoner.db")]:::sys
+
+  bins --> lib -->|rusqlite| db
+  lib -.->|"Delegate<br/>python -I"| py
+  py --> db
+  py -->|"runs, reads JSON"| scan
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+  style native fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
