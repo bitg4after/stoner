@@ -933,10 +933,10 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         rest = " ".join(arg.split()[1:])
         if not _CODE_RE.fullmatch(rest):
             return Hit(_usage())
-        return _claim(conn, m, cfg, re.sub(r"\D", "", rest), now, deny=True)
+        return _claim(conn, m, cfg, re.sub(r"\D", "", rest), now, deny=True, explicit=True)
     if word == "help" or not _CODE_RE.fullmatch(arg):
         return Hit(_usage())
-    return _claim(conn, m, cfg, re.sub(r"\D", "", arg), now)
+    return _claim(conn, m, cfg, re.sub(r"\D", "", arg), now, explicit=bool(cmd))
 
 
 def _usage() -> str:
@@ -944,18 +944,23 @@ def _usage() -> str:
              "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)")
 
 
-def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float, deny: bool = False) -> Hit:
+def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float, deny: bool = False,
+           explicit: bool = True) -> Hit:
     """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함.
     위험 권한 확인 코드면 (runask.py) 그 확인 창에 허용·거부 키를 넣음. deny 는 위험 확인 코드에만."""
     global _slot
     from stoner import runask
+    if why := runask.check(code, now, explicit):  # 코드만 입력·인원 미확인: 코드는 그대로, 실패로 안 셈
+        return _refuse(why, m)
     if ask := runask.take(code):
         with _lock:
             _fails.clear()
         _log(f"risky ask {ask.token} {'거부' if deny else '허용'}: {m.channel}:{m.author_id} ({m.external_id})")
-        return Hit(runask.answer(conn, m.channel, ask, deny, now))
+        return Hit(runask.answer(conn, m.channel, cfg.chat, ask, deny, now))
     with _lock:
         pin = None if deny else next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
+        if pin is None and (why := runask.restart_grace(now)):  # 재시작으로 사라진 옛 위험 확인 코드일 수 있음
+            return _refuse(why, m)
         if pin is None:
             _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
             if len(_fails) >= MAX_FAILS:
