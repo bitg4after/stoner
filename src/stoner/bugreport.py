@@ -145,7 +145,8 @@ def _words_from_path(raw: str) -> list[str]:
 
 def mask_words(conn, rep: str | None = None) -> tuple[str, ...]:
     """공개 본문에서 가릴 사용자 고유 낱말 (대소문자 무시, 낱말 단위): 작업 폴더·세션이 일한 worktree 경로의 폴더 이름,
-    prod_guess.<레포> 의 레포 이름, git 사용자 이메일의 회사 도메인, 설정 bug_mask_words(쉼표). 일반 낱말·짧은 낱말·
+    그 레포들의 git remote owner·레포 이름, prod_guess.<레포> 의 레포 이름, git 커밋 이메일의 회사 도메인(stoner 소스와
+    작업 레포 모두), 설정 bug_mask_words(쉼표 — 한글 제품 이름처럼 다른 데서 알 수 없는 낱말). 일반 낱말·짧은 낱말·
     올릴 레포 자체의 이름은 뺌."""
     words: list[str] = []
     try:
@@ -159,14 +160,64 @@ def mask_words(conn, rep: str | None = None) -> tuple[str, ...]:
     except Exception:
         pass
     words += [k.split(".", 1)[1] for (k,) in conn.execute("SELECT key FROM setting WHERE key LIKE 'prod_guess.%'")]
-    email = _git("config", "user.email") or ""
-    domain = email.rpartition("@")[2].split(".")[0]
-    if domain and domain not in ("gmail", "users", "icloud", "naver", "outlook", "hotmail", "yahoo", "proton", "kakao"):
-        words.append(domain)
+    emails = [_git("config", "user.email") or ""]
+    try:
+        dirs = [p for (p,) in conn.execute("SELECT DISTINCT worktree_path FROM session_worktree "
+                                           "ORDER BY last_seen_at DESC LIMIT 200") if p]
+    except Exception:
+        dirs = []
+    remote_words, more_emails = _repo_identity(tuple(dirs))
+    words += remote_words
+    emails += more_emails
+    for email in emails:
+        domain = email.rpartition("@")[2].split(".")[0]
+        if domain and domain.lower() not in _MAIL_HOSTS:
+            words.append(domain)
     words += [w.strip() for w in store.get_setting(conn, "bug_mask_words", "").split(",")]
+    words += [re.split(r"[-_]", w)[0] for w in list(words) if w]  # 첫 조각 (회사·제품 접두어: <회사>-api·<회사>-web)
     skip = set(_GENERIC) | {x.lower() for x in (rep or REPO).split("/")}
     out = {w for w in words if len(w) >= 4 and w.lower() not in skip and not w.startswith(".")}
     return tuple(sorted(out, key=len, reverse=True))
+
+
+_MAIL_HOSTS = {"gmail", "users", "icloud", "naver", "outlook", "hotmail", "yahoo", "proton", "protonmail", "kakao",
+               "daum", "hanmail", "me", "mac", "live", "noreply"}
+_REMOTE = re.compile(r"[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+REPO_SCAN_MAX = 40               # git remote·이메일을 볼 작업 레포 수
+_identity_cache: dict[tuple, tuple[float, tuple[list[str], list[str]]]] = {}
+
+
+def _repo_identity(dirs: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """작업한 레포들의 git remote owner·레포 이름(과 첫 조각)과 커밋 이메일. 10분 동안 기억 (git 을 여러 번 부름)."""
+    hit = _identity_cache.get(dirs)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    words, emails, seen = [], [], set()
+    for d in dirs:
+        if len(seen) >= REPO_SCAN_MAX or not os.path.isdir(d):
+            continue
+        try:
+            top = subprocess.run(["git", "-C", d, "rev-parse", "--git-common-dir"], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        key = os.path.realpath(os.path.join(d, top)) if top else d
+        if not top or key in seen:
+            continue
+        seen.add(key)
+        for args, sink in ((("remote", "get-url", "origin"), "url"), (("config", "user.email"), "email")):
+            try:
+                out = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=5).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if sink == "email" and out:
+                emails.append(out)
+            elif sink == "url" and (m := _REMOTE.search(out)):
+                owner, name = m.group(1), m.group(2)
+                words += [owner, name, re.split(r"[-_]", name)[0]]
+    result = (words, emails)
+    _identity_cache[dirs] = (time.time(), result)
+    return result
 
 
 def mask(text: str, secrets: tuple[str, ...], words: tuple[str, ...]) -> str:
@@ -377,9 +428,12 @@ def security_word(description: str) -> str | None:
 
 # ---------------------------------------------------------------- 올리기
 
+GH_TIMEOUT = 30
+
+
 def _gh(*args: str, input: str | None = None) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60, input=input)
+        return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=GH_TIMEOUT, input=input)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -528,6 +582,7 @@ def submit(rep: str, d: Draft, confirm_comment) -> tuple[str, str]:
         if url := comment(rep, hit["number"], d):
             incident.mark_reported(d.fp, hit["url"])
             return "commented", url
+        return "failed", "gh issue comment failed"  # 댓글을 고른 사람에게 새 이슈를 만들지 않음
     url, why = create(rep, d)
     if not url:
         return "failed", why
@@ -563,19 +618,25 @@ def file(rep: str, d: Draft) -> int:
 # ---------------------------------------------------------------- 채널(/bug)·에이전트(MCP bug_draft)
 #
 # listen 의 메시지 처리(route)는 DB 쓰기 트랜잭션 안에서 돌아서 git·gh 처럼 오래 걸릴 수 있는 일을 하면 hook 이 DB 를 못 씀.
-# 그래서 route·버튼·MCP 는 요청 파일만 queue/ 에 남기고, listen 관리 루프(flush)가 초안 만들기·gh 올리기를 함.
+# 관리 루프도 회신·원격 승인·dispatcher 관리를 같은 스레드에서 하므로 거기서 gh 를 기다려도 안 됨.
+# 그래서 route·버튼·MCP 는 요청 파일만 queue/ 에 남기고, 관리 루프(flush)는 따로 도는 작업 스레드를 깨우기만 함.
 
-BUTTON = "bg"                      # 버튼 데이터 'bg:<f|v|x>:<초안 id>' 또는 'bg:i:<지문>'
+BUTTON = "bg"                      # 버튼 데이터 'bg:<f|v|x|c>:<초안 id>' 또는 'bg:i:<지문>'
 _DRAFT_ID = re.compile(r"\d{8}-\d{6}(?:-\d+)?")
 _MARK_RE = re.compile(r"<!-- stoner-bug v1 fp:([0-9a-f]+) -->")
 AGENT_PER_HOUR = 3                 # 에이전트가 올리는 초안 알림 상한 (도배 방지)
-FLUSH_MAX = 3                      # 관리 1회차에 처리할 요청 수
+DRAIN_MAX = 10                     # 작업 스레드가 한 번 깨어 처리할 요청 수
 VIEW_MAX = 3500
+PREVIEW_MAX = 2500                 # 초안 알림에 같이 보내는 본문 길이 (텔레그램 글 4096자 안)
 
 _EN.update({
     "🐞 이슈 올리기": "🐞 File issue", "본문 보기": "Show body", "취소": "Cancel",
-    "🐞 버그 제보 초안 — [이슈 올리기] 를 눌러야 올라감": "🐞 Bug report draft — nothing is filed until you press [File issue]",
+    "💬 그 이슈에 댓글": "💬 Comment there",
+    "🐞 버그 제보 초안 — 아래 본문이 그대로 올라감, [이슈 올리기] 를 눌러야 올라감":
+        "🐞 Bug report draft — the body below is what gets filed; nothing is filed until you press [File issue]",
     "에이전트가 만든 초안: {who}": "draft made by an agent: {who}",
+    "에이전트가 쓴 설명 (그대로 올라감):": "description written by the agent (filed as is):",
+    "(본문 일부 — 전체는 [본문 보기])": "(part of the body — [Show body] for all of it)",
     "제보할 사건을 고르세요 (최근 {days}일)": "pick an incident to report (last {days} days)",
     "최근 사건 없음 — /bug 무슨 일이 있었나 로 제보": "no recent incidents — report with /bug what happened",
     "초안 만드는 중…": "building the draft…",
@@ -585,6 +646,8 @@ _EN.update({
     "🐞 제보 취소함": "🐞 report cancelled",
     "🐞 이슈 등록: {url}": "🐞 issue filed: {url}",
     "🐞 기존 이슈에 댓글: {url}": "🐞 commented on the existing issue: {url}",
+    "🐞 같은 사건의 이슈가 이미 있음: #{n} {title}\n{url}\n새로 만들지 않았음 — 이번 환경 정보를 댓글로 붙일까요?":
+        "🐞 an issue for this incident already exists: #{n} {title}\n{url}\nnot filed again — add this report as a comment?",
     "🐞 gh 로 올리지 못함 ({why})\n이 주소에서 올려 주세요 (칸을 미리 채움, 열기만 해도 본문이 브라우저 기록에 남음): {url}":
         "🐞 could not file with gh ({why})\nfile it here (fields prefilled; opening it keeps the body in browser history): {url}",
     "(잘림 — 전체는 초안 파일 {path})": "(cut — the full draft is {path})",
@@ -601,13 +664,13 @@ def _queue() -> Path:
 
 
 def enqueue(req: dict, now: float | None = None) -> Path:
+    import json
     q = _queue()
     q.mkdir(parents=True, exist_ok=True)
     now = time.time() if now is None else now
-    p = q / f"{now:.6f}-{os.getpid()}.json"
+    p = q / f"{now:.6f}-{os.getpid()}-{os.urandom(3).hex()}.json"
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
-        import json
         json.dump({**req, "at": now}, f, ensure_ascii=False)
     return p
 
@@ -621,11 +684,22 @@ def draft_buttons(draft_id: str) -> list[list[tuple[str, str]]]:
              (t("취소"), f"{BUTTON}:x:{draft_id}")]]
 
 
-def summary(d: Draft, path: Path, rep: str) -> str:
-    return "\n".join((t("🐞 버그 제보 초안 — [이슈 올리기] 를 눌러야 올라감"), t("올릴 곳: {repo}", repo=rep),
-                      t("제목: {title}", title=d.title),
-                      t("크기 {size}자 · 사건 {n}개 · 로그 {logs}줄", size=len(body_of(d)), n=d.incidents, logs=d.log_lines),
-                      t("초안: {path}", path=path.name)))
+def summary(d: Draft, path: Path, rep: str, agent: str | None = None, agent_desc: str | None = None) -> str:
+    """초안 알림: 올릴 곳·제목·크기 + 본문(PREVIEW_MAX 까지). 에이전트 초안이면 에이전트가 쓴 설명을 따로 보여 줌.
+    사용자가 [이슈 올리기] 전에 무엇이 공개 레포로 가는지 이 글에서 볼 수 있게."""
+    lines = [t("🐞 버그 제보 초안 — 아래 본문이 그대로 올라감, [이슈 올리기] 를 눌러야 올라감"), t("올릴 곳: {repo}", repo=rep),
+             t("제목: {title}", title=d.title),
+             t("크기 {size}자 · 사건 {n}개 · 로그 {logs}줄", size=len(body_of(d)), n=d.incidents, logs=d.log_lines),
+             t("초안: {path}", path=path.name)]
+    if agent:
+        lines.append(t("에이전트가 만든 초안: {who}", who=agent[:8]))
+        if agent_desc:
+            lines += ["", t("에이전트가 쓴 설명 (그대로 올라감):"), agent_desc[:800]]
+    body = body_of(d)
+    lines += ["", "─" * 20, body[:PREVIEW_MAX]]
+    if len(body) > PREVIEW_MAX:
+        lines.append(t("(본문 일부 — 전체는 [본문 보기])"))
+    return "\n".join(lines)
 
 
 def channel_command(conn, rest: str, thread: str) -> tuple[str, list]:
@@ -664,18 +738,23 @@ def answer_button(data: str, thread: str) -> tuple[str, str | None]:
     if path is None:
         return t("초안 없음"), None
     done = path.with_suffix(".done")
-    if done.exists():
-        return t("이미 처리됨"), None
-    if kind == "x":
-        done.write_text("cancelled")
-        return t("🐞 제보 취소함"), t("🐞 제보 취소함")
+    state = done.read_text().strip() if done.exists() else ""
     if kind == "v":
         enqueue({"action": "view", "id": ref, "thread": thread})
         return t("본문 보기"), None
-    if kind == "f":
+    if kind == "x" and state in ("", "existing"):
+        done.write_text("cancelled")
+        return t("🐞 제보 취소함"), t("🐞 제보 취소함")
+    if kind == "f" and not state:
         done.write_text("filing")  # 두 번 눌러도 한 번만
         enqueue({"action": "file", "id": ref, "thread": thread})
         return t("올리는 중…"), t("올리는 중…")
+    if kind == "c" and state == "existing":  # 같은 사건 이슈가 있다고 알린 뒤 사용자가 댓글을 고름
+        done.write_text("commenting")
+        enqueue({"action": "comment", "id": ref, "thread": thread})
+        return t("올리는 중…"), t("올리는 중…")
+    if kind in ("f", "x", "c"):
+        return t("이미 처리됨"), None
     return t("초안 없음"), None
 
 
@@ -683,15 +762,13 @@ def load_file(path: Path) -> Draft:
     text = path.read_text()
     first, _, rest = text.partition("\n")
     m = _MARK_RE.search(rest)
-    d = Draft(first[2:].strip() if first.startswith("# ") else path.stem, {"__raw__": rest.strip()},
-              fp=m.group(1) if m else None, path=path)
-    return d
+    return Draft(first[2:].strip() if first.startswith("# ") else path.stem, {"__raw__": rest.strip()},
+                 fp=m.group(1) if m else None, path=path)
 
 
 def _agent_recent(now: float) -> int:
-    folder = drafts_dir()
     n = 0
-    for p in folder.glob("*.agent"):
+    for p in drafts_dir().glob("*.agent"):
         try:
             if now - p.stat().st_mtime < 3600:
                 n += 1
@@ -703,21 +780,25 @@ def _agent_recent(now: float) -> int:
 NOTIFY = "incident_notify"          # new 면 처음 보는 사건 지문을 채널에 한 번 알림 (기본 끔)
 NOTIFIED = "incident_notified"      # 알린 지문 (쉼표, 최근 NOTIFIED_MAX 개)
 NOTIFIED_MAX = 200
+NOTIFY_MAX = 3                      # 한 번에 알리는 새 사건 수
 _seen_mtime: dict[str, float] = {}
+
+
+def _notify_due(conn, ch) -> bool:
+    if store.get_setting(conn, NOTIFY, "").strip().lower() != "new":
+        return False
+    try:
+        return _seen_mtime.get(ch.name) != incident.path().stat().st_mtime
+    except OSError:
+        return False
 
 
 def notify_new(conn, ch, now: float) -> None:
     """incident_notify=new: 처음 보는 지문마다 한 번 [제보] 버튼과 함께 알림. 사건 파일이 바뀔 때만 읽음.
     켜기 전에 이미 있던 사건은 알리지 않음 (처음 켰을 때 쏟아지지 않게)."""
-    if store.get_setting(conn, NOTIFY, "").strip().lower() != "new":
+    if not _notify_due(conn, ch):
         return
-    try:
-        mtime = incident.path().stat().st_mtime
-    except OSError:
-        return
-    if _seen_mtime.get(ch.name) == mtime:
-        return
-    _seen_mtime[ch.name] = mtime
+    _seen_mtime[ch.name] = incident.path().stat().st_mtime
     from stoner import direct, ingress
     thread = ingress.default_thread(conn, ch.name)
     send = getattr(ch, "send_buttons", None)
@@ -727,25 +808,86 @@ def notify_new(conn, ch, now: float) -> None:
     fresh = [g for g in groups if g.fp not in seen and not g.reported]
     with conn:
         store.set_setting(conn, NOTIFIED, ",".join((seen + [g.fp for g in fresh])[-NOTIFIED_MAX:]))
-    if raw is None or not thread or not send:  # 처음 켠 회차는 기억만
+    if raw is None or not thread or not send or not fresh:  # 처음 켠 회차는 기억만
         return
-    for g in fresh[:FLUSH_MAX]:
-        text = t("⚠️ 새 사건: {title}", title=g.title)
+    secrets, words = _secrets(conn), mask_words(conn, repo(conn))
+    for g in fresh[:NOTIFY_MAX]:
+        text = t("⚠️ 새 사건: {title}", title=mask(g.title, secrets, words))
         direct.record_post(conn, ch.name, send(thread, text, [[(t("🐞 제보"), f"{BUTTON}:i:{g.fp}")]]), now)
 
 
+_worker = None
+_worker_lock = __import__("threading").Lock()
+
+
 def flush(conn, ch, now: float, log=print) -> None:
-    """listen 관리 루프: 쌓인 요청 처리 (초안 → 요약·버튼 보내기, 본문 보내기, gh 올리기) + 새 사건 알림(켰을 때)."""
-    import json
+    """listen 관리 루프에서 부름: 할 일(쌓인 요청·새 사건 알림)이 있으면 작업 스레드를 띄우고 바로 돌아감.
+    gh·git 을 기다리는 동안에도 회신·원격 승인·dispatcher 관리는 계속 돎."""
+    import threading
+    global _worker
+    q = _queue()
+    pending = q.is_dir() and any(q.glob("*.json"))
+    if not pending and not _notify_due(conn, ch):
+        return
+    with _worker_lock:
+        if _worker is not None and _worker.is_alive():
+            return
+        _worker = threading.Thread(target=_work, args=(ch, log), name="stoner-bug", daemon=True)
+        _worker.start()
+
+
+def wait(timeout: float = 60) -> None:
+    """작업 스레드가 끝날 때까지 (테스트·종료용)."""
+    w = _worker
+    if w is not None:
+        w.join(timeout)
+
+
+def _work(ch, log) -> None:
+    conn = store.connect()
     try:
-        notify_new(conn, ch, now)
-    except Exception as e:
-        log(f"incident notify error: {type(e).__name__}: {e}")
+        try:
+            notify_new(conn, ch, time.time())
+        except Exception as e:
+            log(f"incident notify error: {type(e).__name__}: {e}")
+        drain(conn, ch, time.time(), log)
+    finally:
+        conn.close()
+
+
+def _reply_file_result(conn, ch, thread: str, path: Path, d: Draft, rep: str, kind: str, value) -> None:
+    from stoner import direct
+    send = getattr(ch, "send_buttons", None)
+    if kind == "created":
+        msg = t("🐞 이슈 등록: {url}", url=value)
+    elif kind == "commented":
+        msg = t("🐞 기존 이슈에 댓글: {url}", url=value)
+    elif kind == "existing":
+        hit = value
+        text = t("🐞 같은 사건의 이슈가 이미 있음: #{n} {title}\n{url}\n새로 만들지 않았음 — 이번 환경 정보를 댓글로 붙일까요?",
+                 n=hit["number"], title=hit["title"], url=hit["url"])
+        path.with_suffix(".done").write_text("existing")
+        rows = [[(t("💬 그 이슈에 댓글"), f"{BUTTON}:c:{path.stem}"), (t("취소"), f"{BUTTON}:x:{path.stem}")]]
+        if send:
+            direct.record_post(conn, ch.name, send(thread, text, rows), time.time())
+        else:
+            ch.reply(thread, text, None)
+        return
+    else:
+        msg = t("🐞 gh 로 올리지 못함 ({why})\n이 주소에서 올려 주세요 (칸을 미리 채움, 열기만 해도 본문이 브라우저 기록에 남음): {url}",
+                why=value, url=prefilled_url(rep, d)[0])
+    path.with_suffix(".done").write_text(kind)
+    ch.reply(thread, msg, None)
+
+
+def drain(conn, ch, now: float, log=print) -> None:
+    """쌓인 요청 처리 (초안 → 본문 미리보기·버튼 보내기, 본문 보내기, gh 올리기·댓글). 작업 스레드에서 돎."""
+    import json
     q = _queue()
     if not q.is_dir():
         return
     send = getattr(ch, "send_buttons", None)
-    for req_path in sorted(q.glob("*.json"))[:FLUSH_MAX]:
+    for req_path in sorted(q.glob("*.json"))[:DRAIN_MAX]:
         try:
             req = json.loads(req_path.read_text())
         except (OSError, ValueError):
@@ -761,20 +903,19 @@ def flush(conn, ch, now: float, log=print) -> None:
         action = req.get("action")
         try:
             if action == "draft":
-                if req.get("agent"):
-                    if _agent_recent(now) >= AGENT_PER_HOUR:
-                        log(t("에이전트 초안 알림이 1시간 {n}개를 넘어 건너뜀", n=AGENT_PER_HOUR))
-                        continue
+                agent = req.get("agent")
+                if agent and _agent_recent(now) >= AGENT_PER_HOUR:
+                    log(t("에이전트 초안 알림이 1시간 {n}개를 넘어 건너뜀", n=AGENT_PER_HOUR))
+                    continue
                 try:
                     d = build(conn, req.get("desc", ""), req.get("fp"), now)
                 except SystemExit as e:
                     ch.reply(thread, str(e), None)
                     continue
                 path = save(d, now)
-                head = summary(d, path, repo(conn))
-                if req.get("agent"):
-                    path.with_suffix(".agent").write_text(req["agent"])
-                    head += "\n" + t("에이전트가 만든 초안: {who}", who=req["agent"][:8])
+                if agent:
+                    path.with_suffix(".agent").write_text(agent)
+                head = summary(d, path, repo(conn), agent, d.sections.get("what") if agent else None)
                 if send:
                     direct.record_post(conn, ch.name, send(thread, head, draft_buttons(path.stem)), now)
                 else:
@@ -786,23 +927,19 @@ def flush(conn, ch, now: float, log=print) -> None:
                     if len(body) > VIEW_MAX:
                         body = body[:VIEW_MAX] + "\n" + t("(잘림 — 전체는 초안 파일 {path})", path=path.name)
                     ch.reply(thread, body, None)
-            elif action == "file":
+            elif action in ("file", "comment"):
                 path = _draft_path(req.get("id", ""))
                 if path:
-                    d = load_file(path)
-                    rep = repo(conn)
-                    # 버튼으로 이미 확인받음 → 같은 사건 이슈가 있으면 새로 만들지 않고 댓글
-                    kind, value = submit(rep, d, lambda hit: True)
-                    if kind == "created":
-                        msg = t("🐞 이슈 등록: {url}", url=value)
-                    elif kind in ("commented", "existing"):
-                        msg = t("🐞 기존 이슈에 댓글: {url}", url=value)
-                    else:
-                        msg = t("🐞 gh 로 올리지 못함 ({why})\n이 주소에서 올려 주세요 (칸을 미리 채움, 열기만 해도 본문이 브라우저 기록에 남음): {url}",
-                                why=value, url=prefilled_url(rep, d)[0])
-                    path.with_suffix(".done").write_text(kind)
-                    ch.reply(thread, msg, None)
-        except Exception as e:  # 한 요청이 실패해도 다음 요청·관리 흐름은 계속
+                    d, rep = load_file(path), repo(conn)
+                    # [이슈 올리기]: 같은 사건 이슈가 있으면 올리지 않고 물음. [댓글]: 사용자가 고른 뒤라 바로 댓글
+                    found = {}
+
+                    def confirm(hit, found=found):
+                        found.update(hit)
+                        return action == "comment"
+                    kind, value = submit(rep, d, confirm)
+                    _reply_file_result(conn, ch, thread, path, d, rep, kind, found if kind == "existing" else value)
+        except Exception as e:  # 한 요청이 실패해도 다음 요청은 계속
             incident.record_exc("bug-flush")
             log(f"bug flush error: {type(e).__name__}: {e}")
 

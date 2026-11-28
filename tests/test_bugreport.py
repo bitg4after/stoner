@@ -299,6 +299,15 @@ def test_prefilled_url_warns_about_history(monkeypatch, capsys, gh, conn):
     ("stoner bug --list", False),
     ("stoner bug -v", False),
     ("stoner bug --clear abc", False),
+    # 설명 글 속 옵션 모양 글자로는 확인을 피하지 못함 (재리뷰 N1)
+    ('stoner bug "x --dry-run"', True),
+    ('stoner bug "see -v output"', True),
+    ('echo y | script -q /dev/null stoner bug "foo --list"', True),
+    ("stoner bug -- --dry-run", True),
+    ("stoner bug 'unclosed --dry-run", True),
+    ('stoner bug --dry-run "x" ; stoner bug "y"', True),
+    ('uv run python -m stoner.entry bug "x"', True),
+    ("stoner bug --dry-run=1 x", False),
 ])
 def test_guard_asks_before_filing(cmd, asked):
     from stoner import guard
@@ -323,8 +332,10 @@ def chconn(monkeypatch):
 
 
 def flush(conn, ch):
+    """listen 관리 루프와 같은 경로(작업 스레드)로 처리하고 끝날 때까지 기다림."""
     from stoner import ingress
     ingress.bug_flush(conn, ch, time.time(), log=lambda *_: None)
+    bugreport.wait()
 
 
 def test_channel_bug_draft_view_and_file(chconn, gh):
@@ -361,8 +372,17 @@ def test_channel_bug_pick_incident_and_existing_issue(chconn, gh):
     gh.set(list=[{"number": 7, "title": "locked", "url": "https://github.com/o/r/issues/7"}])
     ingest(chconn, ch, press(3, f"bg:f:{draft_id}", ch.exts[-1]))
     flush(chconn, ch)
+    # 같은 사건 이슈가 있으면 묻지 않고 댓글을 달지 않음 — [댓글] 버튼으로 물음 (재리뷰 N2)
+    _, text, rows = ch.buttons[-1]
+    assert "이미 있음: #7" in text and rows[0][0][1] == f"bg:c:{draft_id}"
+    assert not [c for c in gh.calls() if c["args"][:2] in (["issue", "create"], ["issue", "comment"])]
+    ingest(chconn, ch, press(4, f"bg:c:{draft_id}", ch.exts[-1]))
+    flush(chconn, ch)
     assert "기존 이슈에 댓글" in ch.sent[-1][1]
+    assert len([c for c in gh.calls() if c["args"][:2] == ["issue", "comment"]]) == 1
     assert not [c for c in gh.calls() if c["args"][:2] == ["issue", "create"]]
+    ingest(chconn, ch, press(5, f"bg:c:{draft_id}", ch.exts[-1]))
+    assert ch.toasts[-1] == "이미 처리됨"
 
 
 def test_channel_bug_cancel_security_and_foreign_buttons(chconn, gh):
@@ -442,3 +462,59 @@ def test_summary_shows_target_repo_and_bug_repo_is_watched(chconn, gh):
     ingest(chconn, ch, msg(1, "/bug 느림"))
     flush(chconn, ch)
     assert "올릴 곳: someone/else" in ch.buttons[-1][1]
+
+
+
+# ---------------------------------------------------------------- 재리뷰 반영 (N2·N3·H2)
+
+def test_channel_draft_shows_body_and_agent_description(chconn, gh):
+    from stoner import mcp_server
+    with chconn:
+        store.set_setting(chconn, "telegram_chat", "55")
+    ch = ButtonChannel()
+    mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "bug_draft", "arguments": {"description": "에이전트가 쓴 문장 Q7", "session": "abcdef123456"}}})
+    flush(chconn, ch)
+    text = ch.buttons[-1][1]
+    assert "에이전트가 쓴 설명 (그대로 올라감):\n에이전트가 쓴 문장 Q7" in text
+    assert "### 환경 (Environment)" in text and "올릴 곳: bitg4after/stoner" in text
+
+
+def test_flush_does_not_block_manage_loop(chconn, gh, monkeypatch):
+    from stoner import ingress
+    started = []
+
+    def slow_submit(rep, d, confirm):
+        started.append(1)
+        time.sleep(1.5)
+        return "created", "https://github.com/o/r/issues/1"
+    monkeypatch.setattr(bugreport, "submit", slow_submit)
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug 느림"))
+    flush(chconn, ch)
+    draft_id = ch.buttons[-1][2][0][0][1].split(":")[2]
+    ingest(chconn, ch, press(2, f"bg:f:{draft_id}", ch.exts[-1]))
+    t0 = time.monotonic()
+    ingress.bug_flush(chconn, ch, time.time(), log=lambda *_: None)
+    ingress.bug_flush(chconn, ch, time.time(), log=lambda *_: None)  # 작업 중이면 스레드를 또 띄우지 않음
+    assert time.monotonic() - t0 < 0.5
+    bugreport.wait()
+    assert started == [1] and "issues/1" in ch.sent[-1][1]
+
+
+def test_mask_words_from_git_remote_and_commit_email(conn, tmp_path, monkeypatch):
+    import subprocess
+    repo_dir = tmp_path / "checkout"
+    repo_dir.mkdir()
+    for args in (["init", "-q"], ["remote", "add", "origin", "git@github.com:fakecorp/zeta-svc.git"],
+                 ["config", "user.email", "dev@fakecorp.io"]):
+        subprocess.run(["git", "-C", str(repo_dir), *args], check=True)
+    monkeypatch.setattr(bugreport, "_identity_cache", {})
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) VALUES ('s','claude',1,1,1)")
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) VALUES (?,?,1,1)",
+                     ("s", str(repo_dir)))
+    words = bugreport.mask_words(conn, "bitg4after/stoner")
+    assert {"fakecorp", "zeta-svc", "zeta"} <= set(words)
+    out = bugreport.mask("see https://github.com/fakecorp/zeta-svc and zeta-web at FakeCorp", (), words)
+    assert "fakecorp" not in out.lower() and "zeta" not in out.lower()
