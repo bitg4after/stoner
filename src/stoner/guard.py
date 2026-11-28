@@ -183,13 +183,14 @@ _IRREVERSIBLE = re.compile(
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
 _STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset)"
                              r"|update\b[^\n;|&]*--source)\b")
-_STONER_UNGUARD = re.compile(r"\bstoner\s+guard\b[^\n;|&]*--off\b")
+# _STONER_UNGUARD·_STONER_SELF 는 앞에 \b 를 두지 않음: 옵션에 붙여 쓴 값(git grep -O'stoner config set …')도 잡게
+_STONER_UNGUARD = re.compile(r"stoner\s+guard\b[^\n;|&]*--off\b")
 # 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
 # 실제 호출 시점이 아니라 hook 이 보는 명령 글자로 막음
 _STONER_RUN = re.compile(r"\bstoner\s+run\s+request\b")
 # 모든 세션에 적용 (표시 없어도): 신뢰 판정(허용 사용자·승인 상태·실행 명령)이 같은 사용자 권한으로 쓸 수 있는 DB 값이라,
 # 세션 하나가 DB·설정을 고치면 권한 확인 창 밖(다른 세션·외부 채널·launchd 의 listen)으로 번짐 (보안 #14)
-_STONER_SELF = re.compile(r"\bstoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
+_STONER_SELF = re.compile(r"stoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
                           r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault)"  # agentnet: 키·체인·승인을 바꾸는 명령
                           r"|update\b[^\n;|&]*--source)\b")  # 다른 곳의 install.sh 로 stoner 자체를 바꿔 끼움
 _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
@@ -546,8 +547,12 @@ def check(payload: dict) -> str | None:
     finally:
         conn.close()
     verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
+    # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
+    # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
+    cwd_s = cwd if isinstance(cwd, str) else None
     if not marked and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
-            (rule := readonly.command((tool_input or {}).get("command"), cwd if isinstance(cwd, str) else None)):
+            not self_protect(tool, tool_input, cwd_s, dispatcher=True) and \
+            (rule := readonly.command((tool_input or {}).get("command"), cwd_s)):
         if fast_read == "quiet":
             return None
         _audit(session_id, rule, tool_input.get("command"))
