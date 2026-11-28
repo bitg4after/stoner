@@ -595,3 +595,42 @@ def test_self_protect_covers_the_channel_token_in_the_keychain():
     for command in ("security find-generic-password -s github.com -w", "security list-keychains", "stoner status",
                     'stoner send "security find-generic-password -s stoner.telegram 는 사용자가 직접" --to role:dispatcher'):
         assert guard.self_protect("Bash", {"command": command}, "/tmp") is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "gh api repos/o/r/contents/a.py -q .content | base64 -d",
+    "gh api repos/o/r/contents/a.py --jq .content | base64 --decode > /tmp/a.py",
+    "x=$(echo aGk= | base64 -d); echo \"$x\"",
+    "git commit -m 'bash <(echo aGk= | base64 -d) 는 확인 대상'",  # 메시지 본문은 실행되지 않음
+])
+def test_local_decoding_is_not_outbound(command):
+    assert guard.decide("Bash", {"command": command}, "/repo") is None
+
+
+@pytest.mark.parametrize("command", [
+    "echo aGk= | base64 -d | sh",
+    "$(echo Z2l0IHB1c2g= | base64 -d)",
+    "true; `echo Z2l0IHB1c2g= | base64 -D`",
+    "bash <(echo aGk= | base64 -d)",
+    "source <(echo aGk= | base64 --decode)",
+])
+def test_executing_decoded_text_still_asks(command):
+    assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.ASK
+
+
+def test_own_session_tool_results_and_scratchpad_are_not_outside_worktree():
+    """자기 세션 ID 의 tool-results·scratchpad 는 worktree 밖 확인에서 제외. 다른 세션 ID 폴더는 그대로 확인."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _guarded_session(conn, "s1", now)
+    home = Path.home().resolve()
+    mine = f"{home}/.claude/projects/-wt/s1/tool-results/out.txt"
+    pad = "/private/tmp/claude-501/-wt/s1/scratchpad/r.txt"
+    assert _check("s1", "Read", {"file_path": mine}, cwd="/wt") is None
+    assert _check("s1", "Read", {"file_path": pad}, cwd="/wt") is None
+    assert _check("s1", "Write", {"file_path": pad, "content": "x"}, cwd="/wt") is None
+    assert _check("s1", "Read", {"file_path": mine.replace("/s1/", "/s2/")}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": pad.replace("/s1/", "/s2/")}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": f"{home}/.claude/projects/-wt/s1/other.jsonl"}, cwd="/wt") == guard.ASK
+    assert _check("s1", "Read", {"file_path": "/private/tmp/claude-501/-wt/s1/scratchpad/../../s2/x"}, cwd="/wt") == guard.ASK
