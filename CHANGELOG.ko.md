@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### 추가
+- 사건 기록 (버그 제보 1단계): hook(Python·Rust)·권한 확인 알림 hook·MCP 도구·listen·CLI 의 처리 못 한 예외와 느린 처리(hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상, 단계별 시간 포함)를 데이터 폴더의 `incidents.jsonl` 에 남김 (`database is locked` 도 남도록 DB 가 아닌 파일, 돌릴 때 잠가서 동시에 써도 잃지 않고, 같은 오류가 반복되면 traceback 은 하루 한 번만). 쓸 때 봇·GitHub·Anthropic·OpenAI·AWS 토큰·JWT·Bearer·`password=` 꼴 값·URL 키·stoner 밖 경로(따옴표·`file:`·공백·상대 경로 포함)·사용자·호스트 이름·이메일·대화·그룹 ID·지갑·티켓 키·세션 ID 를 가리고, 읽을 때 지문으로 묶음. `stoner doctor` 에 최근 7일 상위 5개, `stoner bug` 로 목록(`-v` 는 최근 traceback 포함), `stoner bug --clear <지문>` 으로 해결 표시 (다시 나면 재발 표시). 기준: `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` (0 이면 끔). 기존 `hook-errors.log` 는 그대로
 - 작업 태그: `stoner tag [add|rm] <태그>… [--ticket KEY]`, MCP `tag`, handoff 에 `send --tag` (받은 세션이 그 뒤 작업한 작업에 붙음). `stoner status --tag`, MCP `status`/`who` 의 tag 로 거르기, status·who·top 에 `#태그` 표시 ([message v1](docs/spec/message-v1.md))
 - Orca 터미널 안 세션도 원격 답변 (버튼·답장): 세션 터미널을 cmux 탭 → herdr pane → Orca 터미널(`ORCA_TERMINAL_HANDLE`) 순으로 찾음. 입력 대기 답은 그 글이 Orca 화면에 보일 때만, `orca terminal send` 는 guard 확인 ([remote-answer v1](docs/spec/remote-answer-v1.md))
 - mise 설정 파일(`mise[.<env>][.local].toml`·`.mise…`, `.mise/`·`mise/`(`~/.config/mise` 포함) 폴더의 `config…toml`)도 `.envrc` 처럼 자동 실행 파일로 봄: `[hooks]`·`[tasks]` 가 폴더에 들어올 때 코드를 실행하므로 쓰기 전에 확인
@@ -15,6 +16,7 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내
 - `stoner clean` 탭 닫기: `--command` 로 띄워 cmux tree 에 tty 가 없는 탭은 그 탭에 기록된 세션 프로세스의 tty 로 찾음 (herdr 안 세션·tty 있는 탭에는 기록값을 안 씀). 에이전트와 같은 프로세스 그룹(MCP 서버 등)은 탭을 남길 사유가 아님. workspace 의 마지막 cmux 탭은 workspace 를 닫음 (close-surface 가 거절함)
 - 소스 폴더를 옮긴 뒤 `stoner setup`·`install-skill` 이 옛 소스를 가리키는 스킬 링크를 "다른 파일 있음" 으로 건너뛰고 깨진 링크에서는 실패해서, 에이전트가 계속 옛 스킬을 읽던 문제. 다른 위치의 stoner 스킬(`…/skills/stoner`)을 가리키는 링크와 그 모양의 깨진 링크는 지금 소스로 바꿈. 그 밖의 파일·링크는 그대로
