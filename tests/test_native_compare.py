@@ -1,0 +1,631 @@
+"""Python 구현과 Rust 구현(native/: stoner-mcp·stoner-hook·stoner-wait)이 같은 입력에 같은 결과를 내는지 비교.
+같은 시드 DB 를 구현마다 따로 만들어 같은 요청·이벤트를 보내고 응답(바이트)·stdout·stderr·종료 코드·DB 변경을 비교함.
+Rust 바이너리가 없으면 skip (conftest.native_bin_dir). 무작위 메시지 ID·시각·임시 경로는 정규화함.
+Rust 가 처리 못 하는 요청은 Python 으로 넘기므로, 여기 결과는 '넘김 포함 전체 동작'이 같다는 뜻."""
+import json
+import os
+import queue
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from stoner import store
+
+PY = sys.executable
+
+
+def base_env(tmp: Path, **extra) -> dict:
+    """에이전트 안에서 테스트를 돌려도 세션·cmux·herdr 환경이 섞이지 않게 최소 환경으로 실행.
+    PATH 에서 herdr·cmux 를 빼서 adapters.push 가 실제 터미널에 알림을 보내지 않게 함."""
+    return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(tmp / "home"), "STONER_DB": str(tmp / "db.sqlite"),
+            "STONER_HOME": str(tmp / "home/.stoner"), "STONER_NO_UPDATE_CHECK": "1", "STONER_PYTHON": PY, **extra}
+
+
+def seed_db(path: Path, fill) -> None:
+    old = os.environ.get("STONER_DB")
+    os.environ["STONER_DB"] = str(path)
+    try:
+        conn = store.connect()
+        with conn:
+            fill(conn)
+        conn.close()
+    finally:
+        os.environ["STONER_DB"] = old or ""
+
+
+def dump(db: Path, tmp: Path) -> dict:
+    """DB 상태. 시각은 있음/없음만, 메시지 ID 는 만든 순서로 이름 붙임"""
+    if not db.exists():
+        return {}
+    conn = sqlite3.connect(db)
+    label = {mid: f"M{i}" for i, (mid,) in enumerate(conn.execute("SELECT id FROM message ORDER BY created_at, rowid"))}
+
+    def t(x):
+        return None if x is None else "T"
+    out = {
+        "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
+        "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11]) for r in conn.execute(
+            "SELECT session_id, agent, agent_version, env_stack, pid, started_at, last_seen_at, last_prompt_at, ended_at "
+            "IS NOT NULL, waiter_token, messaging_socket, continued_in FROM agent_session ORDER BY session_id")],
+        "worktree": sorted((r[0], r[1], r[2], t(r[3])) for r in conn.execute(
+            "SELECT session_id, worktree_path, touches, worked_at FROM session_worktree")),
+        "pr": sorted(conn.execute("SELECT session_id, url FROM session_pr")),
+        "message": [(label[r[0]], *r[1:9], label.get(r[9], r[9]), r[10], r[11], None if r[13] is None else round(r[13] - r[12], 3)) for r in conn.execute(
+            "SELECT id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, priority, state, "
+            "created_at, expires_at FROM message ORDER BY created_at, rowid")],
+        "delivery": sorted((label.get(r[0], r[0]), r[1], r[2], r[3], t(r[4]), t(r[5])) for r in conn.execute(
+            "SELECT message_id, session_id, adapter, status, delivered_at, acked_at FROM delivery")),
+        "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
+            "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
+    }
+    conn.close()
+    text = json.dumps(out, ensure_ascii=False).replace(str(tmp), "<TMP>")
+    for mid, name in label.items():
+        text = text.replace(mid, name)
+    return json.loads(text)
+
+
+def first_diff(a, b) -> str:
+    for k in a:
+        if a[k] != b.get(k):
+            return f"{k}:\n  py={a[k]!r}\n  rs={b.get(k)!r}"
+    return ""
+
+
+@pytest.fixture(scope="module")
+def sleeper():
+    """살아 있는 pid 로 쓸 프로세스"""
+    p = subprocess.Popen(["sleep", "600"])
+    yield p.pid
+    p.kill()
+
+
+# ---------------------------------------------------------------- MCP
+
+
+def mcp_seed(root: str, sleeper: int, codex: bool, lang_db: str | None, dispatcher: bool = False):
+    def fill(conn):
+        now = time.time()
+        sess = [("c1", "claude", "2.1.0", "cmux>zsh", sleeper, None, now - 35 * 60),
+                ("c2", "claude", None, None, sleeper, None, now - 5.5 * 3600),
+                ("c3", "claude", "2.0.0", "zsh", 999999, None, now - 100),
+                ("c4", "claude", "2.0.0", "zsh", sleeper, now - 50, now - 100)]
+        if codex:
+            sess.append(("x1", "codex", "0.9", "tmux", sleeper, None, now - 600))
+        for sid, agent, ver, env, pid, ended, seen in sess:
+            conn.execute("INSERT INTO agent_session (session_id, agent, agent_version, env_stack, pid, started_at, "
+                         "last_seen_at, ended_at) VALUES (?,?,?,?,?,?,?,?)", (sid, agent, ver, env, pid, 1.0, seen, ended))
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at, ended_at, continued_in) "
+                     "VALUES ('old1', 'claude', ?, 1.0, 2.0, 3.0, 'c2')", (sleeper,))
+        for sid, path in (("c1", f"{root}/DP-1-x"), ("c1", f"{root}/DP-2-y"), ("c2", f"{root}/DP-1-x")):
+            conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) "
+                         "VALUES (?,?,1.0,2.0)", (sid, path))
+        for path, unit, base in ((f"{root}/DP-1-x", "DP-1", 0), (f"{root}/DP-1-x/sub", "DP-9", 0), (f"{root}/base", "DP-3", 1),
+                                 (f"{root}/DP-2-y", "untracked:DP-2-y", 0)):
+            conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at, is_base) "
+                         "VALUES (?, 'r', 'b', ?, 0, ?, ?)", (path, unit, now - 100, base))
+        msgs = [("aaaa0001", "event", "c1", "session", "c2", None, "제목", "본문 하나\n둘째 줄", "[]", "open", now - 3000),
+                ("aaaa0002", "handoff", "c1", "session", "c2", "DP-1", None, "리뷰 부탁", '["x"]', "submitted", now - 2000),
+                ("aaaa0003", "event", "c3", "broadcast", None, None, "s", "b", "[]", "open", now - 1000),
+                ("aaaa0004", "event", "c2", "session", "c1", None, "", "zero ack", "[]", "open", now - 500)]
+        for mid, kind, snd, tt, tv, tk, subj, body, refs, state, created in msgs:
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, "
+                         "priority, state, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?, 'normal', ?, ?, ?)",
+                         (mid, kind, snd, tt, tv, tk, subj, body, refs, state, created, created + 259200))
+        for mid, sid, acked in (("aaaa0001", "c2", None), ("aaaa0002", "c2", now - 100), ("aaaa0003", "c2", None),
+                                ("aaaa0004", "c1", 0.0)):
+            conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at, acked_at) "
+                         "VALUES (?,?, 'hook-inject', 'delivered', ?, ?)", (mid, sid, now - 400, acked))
+        conn.execute("INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at) VALUES "
+                     "('시드 메모\n둘째 줄\r\n셋째 줄', 'c1', 'DP-1', ?, ?)", (f"{root}/DP-1-x", now - 7200))
+        conn.execute("INSERT INTO memo (body, work_unit_id, created_at, done_at) VALUES ('끝난 시드', ?, ?, ?)",
+                     (f"untracked:{root}/DP-2-y", now - 90000, now - 80000))
+        # 사용자 채널 요청(aaaa0005) → dispatcher c1 → c2 에 넘김 (inbox 에 mailbox.user_mark 표시).
+        # 역할(session_role)로 두면 다른 send 가 dispatcher 경유로 바뀌어서 stoner 가 띄운 dispatcher 기록으로
+        conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('c1', 1.0)")
+        store.set_setting(conn, "slack_allowed_users", "U1")
+        for mid, kind, snd, tv, body, refs in (("aaaa0005", "handoff", "external:slack", "c1", "사용자 원문", "[]"),
+                                               ("aaaa0006", "handoff", "c1", "c2", "요약", '["#aaaa0005"]')):
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
+                         "expires_at) VALUES (?,?,?, 'session', ?,?,?, 'normal', 'submitted', ?, ?)",
+                         (mid, kind, snd, tv, body, refs, now - 300, now + 259200))
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+                     "VALUES ('slack', 'D1:1', 'D1', 'U1', '사용자 원문', 'routed', 'aaaa0005', 1.0)")
+        conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
+                     "VALUES ('aaaa0006', 'c2', 'hook-inject', 'delivered', ?)", (now - 200,))
+        if lang_db:
+            store.set_setting(conn, "lang", lang_db)
+        if dispatcher:  # 작업 세션의 send 가 dispatcher 경유로 바뀜 → Rust 는 Python 에 넘김
+            conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'c2', 1.0)")
+    return fill
+
+
+class Mcp:
+    def __init__(self, cmd, tmp: Path, cfg: dict, sleeper: int):
+        self.tmp, self.ids = tmp, {}
+        root = tmp / "root"
+        for d in ("home/.stoner", "root/DP-1-x/sub", "root/DP-2-y", "root/base"):
+            (tmp / d).mkdir(parents=True, exist_ok=True)
+        seed_db(tmp / "db.sqlite", mcp_seed(str(root), sleeper, cfg.get("codex", False), cfg.get("lang_db"),
+                                                    cfg.get("dispatcher", False)))
+        env = base_env(tmp, STONER_ROOT=str(root), **cfg.get("env", {}))
+        cwd = {"wt": root / "DP-1-x/sub", "base": root / "base", "out": tmp}[cfg.get("cwd", "wt")]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                  env=env, cwd=cwd, bufsize=1)
+        self.q = queue.Queue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        for line in self.p.stdout:
+            self.q.put(line.rstrip("\n"))
+
+    def send(self, req, expect=True):
+        self.p.stdin.write((req if isinstance(req, str) else json.dumps(req, ensure_ascii=False)) + "\n")
+        self.p.stdin.flush()
+        if not expect:
+            return None
+        resp = self.q.get(timeout=60)
+        for mid in re.findall(r"#([0-9a-f]{8})", resp):
+            if not mid.startswith("aaaa") and mid not in self.ids:
+                self.ids[mid] = f"<MSG{len(self.ids)}>"
+        out = resp.replace(str(self.tmp), "<TMP>")
+        for mid, name in self.ids.items():
+            out = out.replace(mid, name)
+        return out
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=30)
+
+
+def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
+    n = iter(range(1, 10_000))
+
+    def rpc(method, params=None, **kw):
+        msg = {"jsonrpc": "2.0", "id": next(n), "method": method}
+        if params is not None:
+            msg["params"] = params
+        return msg
+
+    def tool(name, **args):
+        return rpc("tools/call", {"name": name, "arguments": args})
+
+    out = []
+
+    def go(label, req, expect=True):
+        out.append((label, s.send(req, expect)))
+
+    def last_id():
+        return list(s.ids)[-1] if s.ids else "none"
+
+    go("initialize", rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}))
+    go("notification", {"jsonrpc": "2.0", "method": "notifications/initialized"}, expect=False)
+    go("id null", {"jsonrpc": "2.0", "id": None, "method": "ping"}, expect=False)
+    go("ping id string", {"jsonrpc": "2.0", "id": "abc-1", "method": "ping"})
+    go("ping id 0", {"jsonrpc": "2.0", "id": 0, "method": "ping"})
+    go("tools/list", rpc("tools/list"))
+    go("unknown method", rpc("nope/thing"))
+    go("parse error", "{bad json")
+    go("lone surrogate", '{"jsonrpc": "2.0", "id": 77, "method": "ping", "x": "\\ud800"}')
+    go("blank", "   ", expect=False)
+    go("unknown tool", tool("nope"))
+    go("no name", rpc("tools/call", {"arguments": {}}))
+    go("params list", rpc("tools/call", [1]))
+    go("arguments list", rpc("tools/call", {"name": "memos", "arguments": [1]}))
+    go("who", tool("who"))
+    go("send rich", tool("send", body='안녕 "따옴표" \\ \t탭', to="session:c2", session="c1", subject="주제", ticket="DP-5",
+                         refs=["a", "한글", "\U0001f600", 'q"x']))
+    go("send handoff", tool("send", body="리뷰 부탁", to="session:c2", kind="handoff", session="c1"))
+    h = last_id()
+    go("send to merged old session", tool("send", body="옛 ID", to="session:old1", session="c1"))
+    go("send ticket", tool("send", body="티켓", to="ticket:DP-1", ticket="", session="c1"))
+    go("send broadcast no session", tool("send", body="bc", to="broadcast"))
+    go("send broadcast:value", tool("send", body="bc2", to="broadcast:xyz", session="c1"))
+    go("send long body", tool("send", body="가" * 5000, to="session:c2", session="c1"))
+    go("send null refs", tool("send", body="n", to="session:c2", session="c1", refs=None))
+    go("send reply", tool("send", body="LGTM", to="broadcast", reply_to=h, session="c2"))
+    go("send reply missing", tool("send", body="x", to="broadcast", reply_to="deadbeef", session="c2"))
+    go("send reply non-session", tool("send", body="x", to="broadcast", reply_to="aaaa0003", session="c2"))
+    go("send invalid to_type", tool("send", body="x", to="foo:bar", session="c1"))
+    go("send spoof external sender", tool("send", body="x", to="broadcast", session="external:telegram"))
+    go("send to role", tool("send", body="분배", to="role:dispatcher", kind="handoff", session="c1"))
+    go("send to channel", tool("send", body="알림", to="channel:telegram", session="c1"))
+    go("send invalid kind", tool("send", body="x", to="session:c2", kind="weird", session="c1"))
+    go("send empty value", tool("send", body="x", to="session:", session="c1"))
+    go("send missing to", tool("send", body="x"))
+    go("send body number", tool("send", body=5, to="session:c2", session="c1"))
+    go("inbox c2", tool("inbox", session="c2"))
+    go("inbox c1 acked 0", tool("inbox", session="c1"))
+    go("inbox no session", tool("inbox"))
+    go("ack", tool("ack", id="aaaa0001", session="c2"))
+    go("ack state", tool("ack", id="aaaa0002", state="accepted", session="c2"))
+    go("ack invalid state", tool("ack", id="aaaa0003", state="bogus", session="c2"))
+    go("ack submitted", tool("ack", id="aaaa0003", state="submitted", session="c2"))
+    go("ack missing id", tool("ack", session="c2"))
+    go("ack id int", tool("ack", id=5, session="c2"))
+    go("inbox after", tool("inbox", session="c2"))
+    go("memos", tool("memos"))
+    go("memos done", tool("memos", include_done=True))
+    go("memos ticket", tool("memos", ticket="DP-1"))
+    go("memos query %", tool("memos", query="%"))
+    go("memo add", tool("memo", body="  배포 후 확인\n대시보드\r\n  끝 ", session="c1"))
+    go("memo add ticket", tool("memo", body="ADR", ticket="DP-7"))
+    go("memo add blank", tool("memo", body="   "))
+    go("memo add \\x1c", tool("memo", body="\x1cabc\x1d"))
+    go("memo missing body", tool("memo"))
+    go("memo_edit", tool("memo_edit", id=3, body=" 고침\n둘째 "))
+    go("memo_edit str id", tool("memo_edit", id=" 3 ", body="문자열"))
+    go("memo_edit float id", tool("memo_edit", id=3.9, body="실수"))
+    go("memo_edit bad id", tool("memo_edit", id="abc", body="x"))
+    go("memo_edit empty", tool("memo_edit", id=3, body="  "))
+    go("memo_edit missing", tool("memo_edit", id=999, body="x"))
+    go("memo_done", tool("memo_done", id=3))
+    go("memo_done undo truthy", tool("memo_done", id=3, undo="yes"))
+    go("memo_done missing", tool("memo_done", id=999))
+    go("memos after", tool("memos", include_done=True))
+    # 종류·근거·기한이 있는 메모 → Rust 는 Python 에 넘김 (approved 근거 확인·줄 모양이 Python 한 곳)
+    go("memo add kind", tool("memo", body="리뷰 대기", kind="pending", until="2030-01-02"))  # 고정 날짜: 상대 기간은 두 실행이 분 경계를 넘으면 표시가 달라짐
+    go("memo add approved no source", tool("memo", body="배포", kind="approved"))
+    go("memo add approved session msg", tool("memo", body="배포", kind="approved", source="aaaa0006"))
+    go("memo add tagged", tool("memo", body="[PENDING] 머리표"))
+    go("memo add kind null", tool("memo", body="null 종류", kind=None))
+    go("memos with kinds", tool("memos"))
+    go("memos by kind", tool("memos", by_kind=True))
+    go("memos kind filter", tool("memos", kind="pending"))
+    go("memo_edit kind memo", tool("memo_edit", id=6, body="리뷰 대기 (고침)"))
+    go("memo_edit set kind", tool("memo_edit", id=4, body="ADR", kind="done"))
+    go("memo_done kind memo", tool("memo_done", id=6))
+    if full:
+        go("status", tool("status"))
+        go("status ticket", tool("status", ticket="DP-1"))
+        go("report missing kind", tool("report"))
+    return out
+
+
+MCP_CONFIGS = {
+    "ko·worktree": dict(full=True),
+    "ko·base checkout": dict(cwd="base"),
+    "ko·outside": dict(cwd="out", env={"CLAUDE_CODE_SESSION_ID": "c1"}),
+    "en env": dict(env={"STONER_LANG": "en"}),
+    "en DB": dict(lang_db="en"),
+    "codex live (send → Python)": dict(codex=True),
+    "dispatcher (send → Python)": dict(dispatcher=True),
+}
+
+
+@pytest.mark.parametrize("name", list(MCP_CONFIGS))
+def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
+    cfg = MCP_CONFIGS[name]
+    results, dumps = {}, {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        tmp.mkdir()
+        server = Mcp(cmd, tmp, cfg, sleeper)
+        results[impl] = mcp_requests(server, cfg.get("full", False))
+        server.close()
+        dumps[impl] = dump(tmp / "db.sqlite", tmp)
+    diffs = [(label, a, b) for (label, a), (_, b) in zip(results["py"], results["rs"]) if a != b]
+    assert not diffs, "\n".join(f"{label}\n  py={a}\n  rs={b}" for label, a, b in diffs[:5])
+    assert dumps["py"] == dumps["rs"], first_diff(dumps["py"], dumps["rs"])
+
+
+def test_mcp_without_db_or_old_schema(native_dir, tmp_path):
+    """DB 없음·스키마 버전 다름은 Python 이 만들거나 마이그레이션하고 같은 응답을 냄 (그다음 요청부터 Rust)."""
+    for case in ("missing", "old"):
+        results = {}
+        for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+            tmp = tmp_path / case / impl
+            (tmp / "home").mkdir(parents=True)
+            if case == "old":
+                seed_db(tmp / "db.sqlite", lambda c: c.execute("PRAGMA user_version = 1"))
+            reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "memo", "arguments": {"body": "m"}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memos"}}]
+            r = subprocess.run(cmd, input="".join(json.dumps(x) + "\n" for x in reqs), capture_output=True, text=True,
+                               env=base_env(tmp), cwd=tmp, timeout=60)
+            results[impl] = (r.stdout, dump(tmp / "db.sqlite", tmp))
+        assert results["py"] == results["rs"], case
+
+
+def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
+    """Python 을 못 찾으면 Rust 가 처리하는 요청은 그대로 되고, 넘겨야 하는 요청만 JSON-RPC 오류로 알려 줌."""
+    (tmp_path / "home").mkdir()
+    seed_db(tmp_path / "db.sqlite", lambda c: None)
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "status"}}]
+    r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
+                       capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
+    first, second = map(json.loads, r.stdout.splitlines())
+    assert len(first["result"]["tools"]) == 11
+    assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
+
+
+# ---------------------------------------------------------------- hook
+
+
+def hook_seed(root: Path, sleeper: int, lang: str | None):
+    def fill(conn):
+        sessions = [("s1", "claude", sleeper, None, None), ("s2", "claude", sleeper, None, None),
+                    ("dead", "claude", 999999, None, None), ("nopid", "claude", None, None, None),
+                    ("ended", "claude", sleeper, 5.0, None), ("merged", "claude", sleeper, 5.0, "s1"),
+                    ("x1", "codex", sleeper, None, None)]
+        for sid, agent, pid, ended, cont in sessions:
+            conn.execute("INSERT INTO agent_session (session_id, agent, agent_version, env_stack, pid, started_at, "
+                         "last_seen_at, ended_at, continued_in, waiter_token) VALUES (?,?,'1.0','zsh',?,1,1,?,?,'tok')",
+                         (sid, agent, pid, ended, cont))
+        conn.execute("INSERT INTO worktree (path, repo, work_unit_id, first_seen_at, last_seen_at) VALUES (?, 'r', 'DP-77', 1, 1)",
+                     (str(root / "plain"),))
+        now = time.time()
+        msgs = [("m-sess", "session", "s1", "event", "normal", None), ("m-tkA", "ticket", "DP-1", "handoff", "normal", None),
+                ("m-tk77", "ticket", "DP-77", "event", "normal", None), ("m-wt", "worktree", str(root / "DP-2-y"), "event", "normal", None),
+                ("m-agent", "agent", "codex", "event", "normal", None), ("m-bc", "broadcast", None, "reply", "wake", None),
+                ("m-exp", "session", "s1", "event", "normal", -10), ("m-self", "session", "s2", "event", "normal", None),
+                ("m-guard", "broadcast", None, "event", "normal", None)]
+        for i, (mid, tt, tv, kind, prio, exp) in enumerate(msgs):
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, "
+                         "state, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (mid, kind, "s2" if mid == "m-self" else "zz", tt, tv, "DP-1" if tt == "ticket" else None,
+                          "제목" if i % 2 else "", f"본문 {mid}\n둘째 줄\r\n셋째", '["r1", "한"]' if i % 3 == 0 else "[]", prio,
+                          "submitted" if kind == "handoff" else "open", now + i, now + (exp or 3600)))
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES ('m-guard', 'UBOB')")  # codex(x1) 는 안 받음
+        # zz 가 dispatcher 이고 사용자 채널 요청(m-user)을 받아 s2 에 넘김 (m-ref, mailbox.user_mark 표시)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'zz', 1.0)")
+        store.set_setting(conn, "slack_allowed_users", "U1")
+        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]')):
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
+                         "expires_at) VALUES (?, 'handoff', ?, 'session', ?, '요약', ?, 'normal', 'submitted', ?, ?)",
+                         (mid, snd, tv, refs, now - 5, now + 3600))
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+                     "VALUES ('slack', 'D1:1', 'D1', 'U1', '원문 \"하나\"\n둘', 'routed', 'm-user', 1.0)")
+        if lang:
+            store.set_setting(conn, "lang", lang)
+        store.set_setting(conn, "update_behind", "2")  # 첫 SessionStart(s2) 만 업데이트 알림, 다음(x1)은 하루 안이라 없음
+    return fill
+
+
+def hook_events(root: Path) -> list[tuple[str, object]]:
+    wt, wt2, plain = root / "DP-1-x", root / "DP-2-y", root / "plain"
+    gh_out = "Creating pull request\nhttps://github.com/o/r/pull/7\n\nhttps://github.com/o/r/pull/8 \nWarning: x\n"
+    return [
+        ("claude", {"session_id": "s2", "hook_event_name": "SessionStart", "cwd": str(wt)}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt / "src"), "tool_name": "Bash",
+                    "tool_input": {"command": f"cat {wt2}/a.txt ~/x '{plain}/q' \"{wt}/b\"; ls =/Users/none (/tmp/zz)"}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "Edit",
+                    "tool_input": {"file_path": str(wt2 / "new/file.py"), "old_string": "a", "new_string": "b"}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "apply_patch",
+                    "tool_input": {"input": f"*** Begin Patch\n*** Update File: {plain}/x.py\n*** Add File:  rel/y.py \n*** End Patch"}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "Bash",
+                    "tool_input": {"command": "FOO=1 gh pr create --fill"}, "tool_response": {"stdout": gh_out}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "Bash",
+                    "tool_input": {"command": "echo 'gh pr create'"}, "tool_response": {"stdout": "https://github.com/o/r/pull/9"}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "Bash",
+                    "tool_input": {"cmd": ["git push", "gh pr create"]}, "tool_response": "https://github.com/o/r/pull/10"}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt),
+                    "tool_name": "mcp__github__create_pull_request", "tool_input": {"title": "x"},
+                    "tool_response": [{"type": "text", "text": json.dumps({"html_url": "https://github.com/o/r/pull/11"})}]}),
+        ("claude", {"session_id": "s2", "hook_event_name": "CwdChanged", "cwd": str(wt), "old_cwd": str(wt), "new_cwd": str(wt2)}),
+        ("claude", {"session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": str(wt2), "prompt": "hi"}),
+        ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {"a": [{"path": "rel"}]}}),
+        ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}}),
+        ("claude", {"session_id": "s2", "hook_event_name": "Stop", "cwd": str(wt2)}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(plain)}),
+        ("codex", {"session_id": "x1", "hook_event_name": "SessionStart", "cwd": str(wt)}),
+        ("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(wt)}),
+        ("codex", {"session_id": "x1", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("claude", {"session_id": "dead", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("claude", {"session_id": "nopid", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("claude", {"session_id": "nopid", "hook_event_name": "UserPromptSubmit", "cwd": str(wt)}),
+        ("claude", {"session_id": "ended", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("claude", {"session_id": "merged", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("gemini", {"session_id": "g1", "hook_event_name": "SessionStart", "cwd": str(wt)}),
+        ("gemini", {"session_id": "g1", "hook_event_name": "AfterTool", "cwd": str(wt)}),
+        ("claude", {"session_id": "s1", "hook_event_name": "SessionEnd", "cwd": str(wt)}),
+        ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
+        ("claude", {"session_id": "", "hook_event_name": "PostToolUse"}),
+        ("claude", {"hook_event_name": "PostToolUse"}),
+        ("claude", "{not json"),
+        ("claude", "[1, 2]"),
+        ("claude", ""),
+        ("claude", {"session_id": 5, "hook_event_name": "PostToolUse"}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": 7}),
+        ("claude", {"session_id": "s2", "hook_event_name": None, "cwd": str(wt)}),
+        ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt), "new_cwd": 3}),
+    ]
+
+
+@pytest.mark.parametrize("lang", [None, "en"])
+def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
+    out = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
+        tmp = tmp_path / impl
+        root = tmp / "root"
+        for d in ("DP-1-x/src", "DP-2-y", "plain"):
+            (root / d).mkdir(parents=True)
+            (root / d.split("/")[0] / ".git").write_text("gitdir: /x")
+        (tmp / "home").mkdir()
+        seed_db(tmp / "db.sqlite", hook_seed(root, sleeper, lang))
+        env = base_env(tmp, CLAUDE_CODE_EXECPATH="/x/versions/2.1.9/claude", CLAUDE_CODE_MESSAGING_SOCKET="/sock",
+                       CMUX_SURFACE_ID="surf")
+        steps = []
+        for agent, payload in hook_events(root):
+            data = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            r = subprocess.run([*cmd, agent], input=data, capture_output=True, text=True, env=env, timeout=30)
+            steps.append((agent, data[:60], r.returncode, r.stdout.replace(str(tmp), "<TMP>"), r.stderr))
+        log = tmp / "hook-errors.log"
+        out[impl] = (steps, dump(tmp / "db.sqlite", tmp), log.exists())
+    py, rs = out["py"], out["rs"]
+    diffs = [(a, b) for a, b in zip(py[0], rs[0]) if a != b]
+    assert not diffs, "\n".join(f"py={a}\nrs={b}" for a, b in diffs[:3])
+    assert py[1] == rs[1], first_diff(py[1], rs[1])
+    assert py[2] == rs[2]
+
+
+def test_hook_without_db_or_old_schema(native_dir, tmp_path):
+    for case in ("missing", "old"):
+        out = {}
+        for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
+            tmp = tmp_path / case / impl
+            (tmp / "wt/.git").mkdir(parents=True)
+            (tmp / "home").mkdir()
+            if case == "old":
+                seed_db(tmp / "db.sqlite", lambda c: c.execute(
+                    "INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) VALUES ('s', 'claude', ?, 1, 1)",
+                    (os.getpid(),)))
+                conn = sqlite3.connect(tmp / "db.sqlite")
+                conn.execute("PRAGMA user_version = 1")
+                conn.close()
+            payload = json.dumps({"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(tmp / "wt")})
+            r = subprocess.run([*cmd, "claude"], input=payload, capture_output=True, text=True,
+                               env=base_env(tmp, CLAUDE_CODE_EXECPATH="/x/2.0.0/c"), timeout=30)
+            d = dump(tmp / "db.sqlite", tmp)
+            d["session"] = [row[:4] + row[5:] for row in d["session"]]  # 첫 기록의 pid 는 실행 위치마다 다름
+            out[impl] = (r.returncode, r.stdout, d)
+        assert out["py"] == out["rs"], case
+        assert out["rs"][2]["user_version"] == store.SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------- hook-wait
+
+POLL = 0.1
+TIMEOUT = 61  # 61 - 60(여유) = 1초 대기
+PY_WAIT = f"""
+import sys
+from stoner import adapters
+adapters.wait_and_wake.__defaults__ = ({POLL},)
+adapters.hook_wait_main(sys.argv[1], adapters.default_timeout())
+"""
+
+
+def w_msg(conn, id, kind="handoff", sender="x1", to_type="session", to_value="c1", body="본문", priority="normal",
+          ticket_key=None, subject=None, refs="[]", state=None, created=None, expires=None):
+    conn.execute(
+        "INSERT INTO message (id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, priority,"
+        " state, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?,?)",
+        (id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority,
+         state or ("submitted" if kind == "handoff" else "open"), created or time.time(), expires))
+
+
+def w_base(conn, wt="/w/DP-1-x"):
+    now = time.time()
+    for sid, agent in (("c1", "claude"), ("x1", "codex")):
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, owner, host, started_at, last_seen_at) "
+                     "VALUES (?, ?, 1, 'o', 'h', ?, ?)", (sid, agent, now, now))
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) "
+                     "VALUES (?, ?, ?, ?)", (sid, wt, now, now))
+
+
+def w_worktree(conn, unit):
+    conn.execute("INSERT INTO worktree (path, repo, work_unit_id, first_seen_at, last_seen_at) VALUES ('/w/plain','r',?,1,1)",
+                 (unit,))
+
+
+def w_user(conn, ext_id, text, forwarded=0, author="U1", to_value="x1"):
+    """x1 이 dispatcher 이고 Slack 허용 사용자(U1)의 요청 ext_id 를 받은 상태 (mailbox.user_request 대상)"""
+    conn.execute("INSERT OR IGNORE INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'x1', 1.0)")
+    store.set_setting(conn, "slack_allowed_users", "U0, U1")
+    w_msg(conn, ext_id, sender="external:slack", to_value=to_value, body=text, created=1.0)
+    conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, forwarded, status, message_id, "
+                 "received_at) VALUES ('slack', ?, 'D1', ?, ?, ?, 'routed', ?, 1.0)", (f"D1:{ext_id}", author, text, forwarded, ext_id))
+
+
+WAIT = {
+    "메시지 없음 → 0": dict(),
+    "handoff → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa11"))),
+    "wake event → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa12", kind="event", priority="wake"))),
+    "reply → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa13", kind="reply", state="open"))),
+    "일반 event → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "aa14", kind="event"))),
+    "나중에 온 handoff → 2": dict(during=lambda c: w_msg(c, "bb01")),
+    "새 대기자 → 0": dict(during=lambda c: c.execute("UPDATE agent_session SET waiter_token='zzzz' WHERE session_id='c1'")),
+    "세션 재개 → 0": dict(during=lambda c: c.execute("UPDATE agent_session SET waiter_token=NULL WHERE session_id='c1'")),
+    "codex → 0": dict(agent="codex"),
+    "알 수 없는 agent": dict(agent="zzz", cli=True),
+    "복합 본문": dict(setup=lambda c: (w_base(c), w_msg(
+        c, "cc01", ticket_key="DP-9", subject="제목", refs='["a","b 3","한글"]',
+        body="줄1\r\n줄2\n\n줄4\x0b줄5\x0c줄6\x1c줄7\x85줄8 줄9\r줄11\n", created=1.0),
+        w_msg(c, "cc02", kind="reply", sender="c9", body="", state="open", created=2.0),
+        w_msg(c, "cc03", kind="event", priority="wake", ticket_key="", subject="", body="x", refs="null", created=3.0))),
+    "en env": dict(setup=lambda c: (w_base(c), w_msg(c, "dd01", refs='["r"]')), env={"STONER_LANG": "en"}),
+    "en DB": dict(setup=lambda c: (w_base(c), w_msg(c, "dd02"), store.set_setting(c, "lang", "en"))),
+    "ko env > DB en": dict(setup=lambda c: (w_base(c), w_msg(c, "dd03"), store.set_setting(c, "lang", "en")),
+                           env={"STONER_LANG": "ko"}),
+    "ticket 경로 키": dict(setup=lambda c: (w_base(c), w_msg(c, "ee01", to_type="ticket", to_value="DP-1"))),
+    "ticket 불일치 → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "ee02", to_type="ticket", to_value="DP-2"))),
+    "worktree": dict(setup=lambda c: (w_base(c), w_msg(c, "ee03", to_type="worktree", to_value="/w/DP-1-x"))),
+    "agent": dict(setup=lambda c: (w_base(c), w_msg(c, "ee04", to_type="agent", to_value="claude"),
+                                   w_msg(c, "ee05", to_type="agent", to_value="codex"))),
+    "broadcast": dict(setup=lambda c: (w_base(c), w_msg(c, "ee06", to_type="broadcast", to_value=None))),
+    "자기 메시지 → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "ee07", sender="c1"))),
+    "전달됨 → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "ee08"),
+                                      c.execute("INSERT INTO delivery VALUES ('ee08','c1','x','delivered',1.0,NULL)"))),
+    "만료 → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "ee09", expires=1.0))),
+    "worktree 표 work_unit": dict(setup=lambda c: (w_base(c, "/w/plain"), w_worktree(c, "DP-77"),
+                                                   w_msg(c, "ee10", to_type="ticket", to_value="DP-77"))),
+    "untracked → 0": dict(setup=lambda c: (w_base(c, "/w/plain"), w_worktree(c, "untracked:/w/plain"),
+                                          w_msg(c, "ee11", to_type="ticket", to_value="untracked:/w/plain"))),
+    "DB 없음 → Python": dict(nodb=True),
+    "옛 스키마 → Python": dict(setup=lambda c: (w_base(c), w_msg(c, "ff09"), c.execute("PRAGMA user_version = 1"))),
+    "세션 없음": dict(stdin=json.dumps({"session_id": "nope"})),
+    "빈 stdin": dict(stdin=""),
+    "깨진 JSON": dict(stdin="{not json"),
+    "session_id 없음": dict(stdin="{}"),
+    "배열 payload": dict(stdin="[]"),
+    "session_id 숫자": dict(stdin='{"session_id": 5}'),
+    "refs 깨짐 → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "ff01", refs="{bad"))),
+    "timeout ≤ 여유 → 0": dict(timeout="30"),
+    "timeout 이상한 값": dict(timeout="abc", cli=True),
+    "일부만 대상": dict(setup=lambda c: (w_base(c), w_msg(c, "gg01", to_value="x1"), w_msg(c, "gg02", created=5.0),
+                                    w_msg(c, "gg03", kind="event", created=6.0))),
+    "사용자 요청 표시": dict(setup=lambda c: (w_base(c), w_user(c, "us01", '요청 "따옴표"\n\t\x1c끝'),
+                                         w_user(c, "us02", "가" * 501), w_user(c, "us03", "전달", forwarded=1),
+                                         w_user(c, "us04", "남", author="U9"), w_user(c, "us05", "직접", to_value="c9"),
+                                         w_msg(c, "uu01", refs='["#us01"]', created=2.0),
+                                         w_msg(c, "uu02", refs='["zz", "us02"]', created=3.0),
+                                         w_msg(c, "uu03", refs='["#us03", "#us04", "#us05"]', created=4.0),
+                                         w_msg(c, "uu04", sender="c9", refs='["#us01"]', created=5.0),
+                                         w_msg(c, "uu05", kind="event", priority="wake", refs='["#us01"]', created=6.0))),
+    "사용자 요청 표시 en": dict(setup=lambda c: (w_base(c), w_user(c, "us01", "req"),
+                                              w_msg(c, "uu01", refs='["#us01"]', created=2.0)), env={"STONER_LANG": "en"}),
+    "ticket 정규식 경계": dict(setup=lambda c: (w_base(c, "/w/xDP-1/ABC_DP-5/한글DP-8/AB-12c/Z9-3"),
+                                          w_msg(c, "hh01", to_type="ticket", to_value="Z9-3"),
+                                          w_msg(c, "hh02", to_type="ticket", to_value="DP-1"),
+                                          w_msg(c, "hh03", to_type="ticket", to_value="DP-8"),
+                                          w_msg(c, "hh04", to_type="ticket", to_value="AB-12"))),
+}
+
+
+def run_wait(cmd, tmp: Path, scen: dict) -> dict:
+    db = tmp / "db.sqlite"
+    (tmp / "home").mkdir(parents=True)
+    if not scen.get("nodb"):
+        seed_db(db, scen.get("setup", w_base))
+    env = base_env(tmp, STONER_WAIT_TIMEOUT=scen.get("timeout", str(TIMEOUT)), STONER_WAIT_POLL=str(POLL), **scen.get("env", {}))
+    p = subprocess.Popen([*cmd, scen.get("agent", "claude")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, text=True)
+    if "during" in scen:
+        def later():
+            time.sleep(0.5)
+            c = sqlite3.connect(db, timeout=3)
+            with c:
+                scen["during"](c)
+            c.close()
+        threading.Thread(target=later).start()
+    out, err = p.communicate(scen.get("stdin", json.dumps({"session_id": "c1"})), timeout=60)
+    d = dump(db, tmp)
+    return {"rc": p.returncode, "stdout": out, "stderr": err.replace(str(tmp), "<TMP>"),
+            "db": {k: d.get(k) for k in ("user_version", "delivery", "session")}}
+
+
+@pytest.mark.parametrize("name", list(WAIT))
+def test_hook_wait_same_as_python(name, native_dir, tmp_path):
+    scen = WAIT[name]
+    # 인자·환경 오류는 CLI(argparse·default_timeout)가 내므로 Python 쪽도 실제 명령으로 비교
+    py_cmd = [PY, "-m", "stoner.entry", "hook-wait"] if scen.get("cli") else [PY, "-c", PY_WAIT]
+    py = run_wait(py_cmd, tmp_path / "py", scen)
+    rs = run_wait([str(native_dir / "stoner-wait")], tmp_path / "rs", scen)
+    assert py == rs

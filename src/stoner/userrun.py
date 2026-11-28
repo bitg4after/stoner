@@ -1,0 +1,1359 @@
+"""사용자 승인 원격 실행 (user run v1). 규격은 docs/spec/user-run-v1.md.
+
+에이전트가 스크립트를 등록하면(`stoner run request`) stoner listen 이 승인 전용 대화에 경로·sha256·내용(첨부 파일)과
+1회용 코드를 올리고, 승인 사용자가 그 대화에 코드를 입력하면 listen 이 그 스크립트를 실행해 종료 코드와 출력 끝부분을
+회신함. 모델·세션·dispatcher 를 거치지 않음.
+
+지키는 것:
+- 실행은 listen 이 채널에서 직접 받은 입력(ingress.route → channel_command)으로만 시작됨. CLI·MCP·우편함 메시지·DB 값으로는
+  시작되지 않음 (실행을 시작하는 명령이 없고, DB 의 상태 값을 보고 실행하는 흐름도 없음)
+- 코드와 실행할 내용(경로·sha256·바이트)은 알림을 올린 listen 프로세스의 메모리(_pins)에만 있음. DB 의 user_run 은
+  접수·상태·기록용이라 고쳐도 실행 내용·코드가 바뀌지 않음. 코드는 DB·로그에 남기지 않음 (받은 글도 가려서 기록)
+- 사용자에게 보이는 것(글·첨부 파일)과 실행되는 것은 메모리의 같은 바이트. 디스크에 쓴 것을 다시 읽어 보내거나 실행하지 않음:
+  첨부는 바이트로 올리고, 실행은 `#!` 의 실행기를 listen 이 직접 띄워 내용을 파이프로 넘김 (데이터 폴더의 파일은 기록용)
+- 승인 전용 대화에 들어온 말은 전부 여기서 끝나고 우편함·dispatcher 로 넘어가지 않음
+- 켜기·대화·폴더·승인 사용자 설정은 승인 기록이 있는 값일 때만 씀 (store.command_approved). 기본은 꺼짐
+- listen 의 채널 주소·토큰·통신 경로가 환경변수로 바뀌어 있으면 쓰지 않음 (가짜 채널 서버가 코드를 보고 승인도 하게 됨)
+
+막지 못하는 것: 같은 사용자 권한으로 stoner 소스·DB(설정과 승인 기록)·launchd 등록을 고치는 프로세스 (규격의 한계 참고)."""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from stoner import i18n, store
+from stoner.channels import ChannelError, Inbound, redact
+
+_EN = {
+    "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)":
+        "on: enable user-approved remote runs (default off; must be approved in a terminal)",
+    "실행 승인 전용 대화 telegram:<대화 ID> (dispatcher 와 쓰는 대화와 달라야 함, 터미널에서 승인 필요)":
+        "conversation used only for run approvals, telegram:<chat id> (must differ from the dispatcher chat; "
+        "must be approved in a terminal)",
+    "등록할 수 있는 스크립트 폴더 (콜론으로 여럿, 터미널에서 승인 필요)":
+        "folders whose scripts may be registered (colon separated; must be approved in a terminal)",
+    "실행을 승인할 수 있는 채널 user_id (쉼표로 여럿, 채널 허용 목록에도 있어야 함, 터미널에서 승인 필요)":
+        "channel user_ids that may approve runs (comma separated; must also be in the channel allowlist; "
+        "must be approved in a terminal)",
+    "실행 요청 유효 시간 (초, 기본 1800)": "how long a run request stays valid (seconds, default 1800)",
+    "실행 제한 시간 (초, 기본 600. 넘으면 중단)": "run time limit (seconds, default 600; stopped when exceeded)",
+    "꺼져 있음": "off",
+    "{key} 설정 없음": "{key} is not set",
+    "{key} 가 터미널에서 승인한 값과 다름 (터미널에서 stoner config approve {key})":
+        "{key} differs from the value approved in a terminal (run stoner config approve {key} in a terminal)",
+    "run_chat 형식: telegram:<대화 ID>": "run_chat format: telegram:<chat id>",
+    "run_chat 채널({ch})이 listen 채널({channel})과 다름": "run_chat channel ({ch}) differs from the listen channel ({channel})",
+    "run_chat 이 dispatcher 와 쓰는 기본 대화와 같음 → 실행 승인 전용 대화를 따로 지정":
+        "run_chat is the same conversation used with the dispatcher → set a separate conversation for run approvals",
+    "run_dirs 에 있는 폴더가 없음": "none of the run_dirs folders exist",
+    "파일 없음: {path}": "no such file: {path}",
+    "허용 폴더 밖 ({dirs}): {path}": "outside the allowed folders ({dirs}): {path}",
+    "열 수 없음: {path} ({err})": "cannot open: {path} ({err})",
+    "일반 파일이 아님: {path}": "not a regular file: {path}",
+    "소유자가 다른 파일: {path}": "file owned by another user: {path}",
+    "다른 사용자가 고칠 수 있는 파일 (chmod go-w): {path}": "file writable by other users (chmod go-w): {path}",
+    "너무 큼 ({kb}KB > {max}KB): {path}": "too large ({kb}KB > {max}KB): {path}",
+    "첫 줄이 #! 로 시작해야 함 (무엇으로 실행할지)": "the first line must start with #! (what runs it)",
+    "#! 의 실행기가 절대 경로의 실행 파일이 아님: {exe}": "the #! interpreter is not an executable at an absolute path: {exe}",
+    "#! 의 env 가 {name} 을 찾을 수 없음 (실행 PATH: {path}) → 절대 경로로 적을 것":
+        "env in the #! line cannot find {name} (run PATH: {path}) → write an absolute path",
+    "경로에 보이지 않는 문자(U+{code})가 있음: {path}": "the path contains an invisible character (U+{code}): {path}",
+    "내용 {line}번째 줄에 보이지 않는 문자(U+{code})가 있음 (줄바꿈은 LF 만): {path}":
+        "line {line} contains an invisible character (U+{code}) (line breaks must be LF): {path}",
+    "환경변수 {name} 로 채널 주소·토큰·통신 경로가 바뀌어 있음":
+        "environment variable {name} changes the channel address, token or network path",
+    "다른 사람의 요청을 처리 중인 세션이 열려 있는 동안은 실행을 등록할 수 없음 (그 세션이 끝난 뒤 다시 등록)":
+        "no run can be registered while a session handling another person's request is open (register again after it ends)",
+    "TLS 신뢰 파일(CA 묶음)을 root 만 바꿀 수 있는 곳에서 찾지 못함":
+        "no TLS trust file (CA bundle) found in a place only root can change",
+    "이 채널은 대화 인원을 확인할 수 없음": "this channel cannot report how many people are in the conversation",
+    "이 채널은 파일을 내용 그대로 보낼 수 없음": "this channel cannot send the file content as is",
+    "승인 전용 대화에 {n}명이 있음 (봇과 나, {want}명이어야 함)":
+        "the approval conversation has {n} members (must be {want}: the bot and you)",
+    "⚠️ #{id} 승인 요청을 올리지 않음: {why}": "⚠️ approval request #{id} was not posted: {why}",
+    "listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 필요": "listen restarted and the code is gone → register again",
+    "출력은 올리지 않음: {why}": "output not posted: {why}",
+    "사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)":
+        "run after the user's approval: {result}\n(output is not sent to this session: registered with --no-output)",
+    "결과(종료 코드)만 이 세션에 알리고 출력은 보내지 않음 (출력에 비밀값이 나올 수 있을 때)":
+        "tell this session only the result (exit code), not the output (when the output may contain secrets)",
+    "이 값으로 원격 실행 설정을 승인하려면 {number} 입력: ": "To approve this value for remote runs, type {number}: ",
+    "글자 파일(UTF-8)만: {path}": "text files (UTF-8) only: {path}",
+    "원격 실행을 쓸 수 없음: {why}. 사용자가 터미널에서 설정해야 함 (docs/spec/user-run-v1.md)":
+        "remote runs are unavailable: {why}. The user must set it up in a terminal (docs/spec/user-run-v1.md)",
+    "다른 사람의 요청을 처리 중인 세션은 실행을 등록할 수 없음": "a session handling another person's request cannot register a run",
+    "--summary 필요: 무엇을 왜 실행하는지 한 줄": "--summary required: one line on what runs and why",
+    "열린 실행 요청이 이미 {n}건 (최대 {max}) → 먼저 처리되거나 취소돼야 함":
+        "{n} run requests are already open (max {max}) → they must be handled or cancelled first",
+    "🔐 실행 승인 요청 #{id}": "🔐 Run approval request #{id}",
+    "파일: `{path}`": "file: `{path}`",
+    "크기 {size} · {n}줄 · sha256 `{sha}`": "size {size} · {n} lines · sha256 `{sha}`",
+    "등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}": "registered by (self-declared, unverified): {who}",
+    "에이전트가 쓴 요약 (확인 안 된 글): {summary}": "summary written by the agent (unverified): {summary}",
+    "⚠️ 눈에 띄는 패턴: {names}": "⚠️ notable patterns: {names}",
+    "실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}":
+        "runs with `{exe}` · in `{cwd}` · PATH `{path}` · time limit {limit}",
+    "⚠️ 실행기 `{exe}` 는 root 소유가 아니라서 바뀔 수 있음": "⚠️ interpreter `{exe}` is not owned by root, so it can be replaced",
+    "⚙️ 지금 설정 (바뀌었거나 listen 이 다시 뜬 뒤 첫 요청이라 보여 줌) — 허용 폴더: {dirs} · 승인 사용자: {users}":
+        "⚙️ current settings (shown because they changed or this is the first request since listen started) — "
+        "allowed folders: {dirs} · approvers: {users}",
+    "내용 (전체 {n}줄):": "content (all {n} lines):",
+    "내용 앞부분 ({shown}/{n}줄) — 전체는 첨부 파일로 확인:": "start of the content ({shown}/{n} lines) — see the attached file for all of it:",
+    "내용 (이어서 {i}/{n}):": "content (continued {i}/{n}):",
+    "#{id} 내용을 확인한 뒤 실행하려면 이 대화에 입력:": "#{id} after checking the content, type this here to run it:",
+    "만료 {at} · 취소 `/run cancel {id}`": "expires {at} · cancel `/run cancel {id}`",
+    "{n}분": "{n} min", "{n}초": "{n}s",
+    "#{id} 코드 무효: {why}": "#{id} code void: {why}",
+    "만료": "expired", "취소됨": "cancelled",
+    "원격 실행이 꺼짐 ({why})": "remote runs are off ({why})",
+    "등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})": "the file changed after registration (registered sha256 {old} → now {new})",
+    "채널로 승인 요청을 보내지 못함: {err}": "could not send the approval request to the channel: {err}",
+    "[stoner run] #{id} {what}": "[stoner run] #{id} {what}",
+    "실행 안 됨 — 요청 거부: {why}": "not run — request refused: {why}",
+    "실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)": "not run — expired (the user did not enter the code)",
+    "실행 안 됨 — 취소: {why}": "not run — cancelled: {why}",
+    "사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}":
+        "run after the user's approval: {result}\nend of output:\n{tail}\nfull output: {log}",
+    "실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}":
+        "result unknown (listen restarted). output: {log}",
+    "⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 있을 수 있음. 출력: {log}":
+        "⚠️ #{id}: listen restarted, so the run's result is unknown. It may still be running. Output: {log}",
+    "거부: {why}": "refused: {why}",
+    "직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)":
+        "only text you type yourself (no forwards, buttons or other people's messages)",
+    "실행을 승인할 수 있는 사용자가 아님": "you are not allowed to approve runs",
+    "실행 승인은 지정한 승인 전용 대화에서만 받음": "run approvals are accepted only in the dedicated approval conversation",
+    "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
+        "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
+    "사용법: /run <코드> (실행) · /run (열린 요청) · /run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)":
+        "usage: /run <code> (run) · /run (open requests) · /run cancel <ID> · /run stop (stop the run) · /run off (turn it off)",
+    "열린 실행 요청 없음": "no open run requests",
+    "#{id} {state} · `{path}` · 만료 {at}": "#{id} {state} · `{path}` · expires {at}",
+    "승인 대기": "waiting for approval", "알림 준비 중": "being announced", "실행 중": "running",
+    "맞는 코드 없음 (열린 요청 {n}건)": "no matching code ({n} open requests)",
+    "코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요": "{n} wrong codes, so every open request was cancelled → register again",
+    "코드 {n}번 틀림": "{n} wrong codes",
+    "#{id} 만료됨 → 다시 등록 필요": "#{id} expired → register again",
+    "다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)": "another run (#{id}) is in progress → enter it again afterwards (the code stays valid)",
+    "#{id} 는 취소됐거나 이미 처리됨": "#{id} was cancelled or already handled",
+    "▶️ #{id} 실행 시작: `{path}` (sha256 `{sha}`)\n끝나면 결과를 여기로 보냄 · 중단: /run stop":
+        "▶️ #{id} started: `{path}` (sha256 `{sha}`)\nThe result will be posted here · stop: /run stop",
+    "🚫 #{id} 취소함": "🚫 #{id} cancelled", "#{id} 열린 요청 아님": "#{id} is not an open request",
+    "사용자가 채널에서 취소": "cancelled by the user on the channel",
+    "사용법: /run cancel <ID>": "usage: /run cancel <ID>",
+    "⏹ #{id} 중단 신호 보냄 (안 멈추면 /run stop 한 번 더 → 강제 종료)":
+        "⏹ stop signal sent to #{id} (if it keeps running, /run stop once more → force kill)",
+    "실행 중인 것 없음": "nothing is running",
+    "🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on":
+        "🔒 Remote runs turned off. {n} open requests cancelled. Turn back on only in a terminal: stoner config set run_enabled on",
+    "사용자가 채널에서 끔 (/run off)": "turned off by the user on the channel (/run off)",
+    "🚫 #{id} 실행 안 함: {why}": "🚫 #{id} not run: {why}",
+    "⚠️ #{id} 실행 못 함: {why}": "⚠️ #{id} could not run: {why}",
+    "✅ #{id} 끝남 · 종료 코드 0 · {sec}": "✅ #{id} finished · exit code 0 · {sec}",
+    "❌ #{id} 실패 · 종료 코드 {code} · {sec}": "❌ #{id} failed · exit code {code} · {sec}",
+    "⏱ #{id} 제한 시간({limit}) 넘어 중단 · {sec}": "⏱ #{id} stopped at the time limit ({limit}) · {sec}",
+    "⏹ #{id} 사용자가 중단 · {sec}": "⏹ #{id} stopped by the user · {sec}",
+    "실행을 시작하지 못함 (listen 내부 오류) → 다시 등록 필요": "the run could not be started (listen internal error) → register again",
+    "(출력 없음)": "(no output)", "전체 출력: `{log}`": "full output: `{log}`",
+    "원격 실행: 켜짐 · 승인 대화 {chat} · 폴더 {dirs} · 승인 사용자 {users}":
+        "remote runs: on · approval chat {chat} · folders {dirs} · approvers {users}",
+    "원격 실행: 쓸 수 없음 — {why}": "remote runs: unavailable — {why}",
+    "실행 요청 없음": "no run requests",
+    "#{id} 등록함. stoner listen 이 승인 전용 대화에 내용과 코드를 올림 — 실행은 사용자가 그 대화에 코드를 입력해야만 됨 "
+    "(에이전트는 코드를 볼 수 없고 실행을 시작할 수 없음). 결과는 이 세션으로 알려 줌":
+        "#{id} registered. stoner listen posts the content and a code in the approval conversation — it runs only when the "
+        "user types the code there (agents cannot see the code or start the run). The result will be sent to this session",
+    "실행 요청 #{id} 없음": "no run request #{id}",
+    "사용자 승인 원격 실행: 스크립트를 등록하면 사용자가 채널의 승인 전용 대화에 코드를 입력해야 stoner listen 이 실행 (모델을 거치지 않음)":
+        "user-approved remote runs: register a script; stoner listen runs it only after the user types the code in the "
+        "approval conversation on the channel (no model involved)",
+    "스크립트 등록 (실행은 사용자 승인 뒤 listen 이 함)": "register a script (listen runs it after the user approves)",
+    "허용 폴더(run_dirs) 안의 스크립트 경로": "path of a script inside the allowed folders (run_dirs)",
+    "무엇을 왜 실행하는지 한 줄 (채널에 '에이전트가 쓴 요약' 으로 보임)":
+        "one line on what runs and why (shown on the channel as the agent's summary)",
+    "요청 유효 시간 (예: 30m, 설정 run_ttl_sec 보다 길게는 안 됨)": "how long the request is valid (e.g. 30m; never longer than run_ttl_sec)",
+    "등록하는 세션 ID (기본: 현재 세션)": "registering session ID (default: current session)",
+    "실행 요청 목록 (열린 것, --all 은 끝난 것까지)": "list run requests (open ones; --all includes finished)",
+    "끝난 요청까지": "include finished requests",
+    "요청 한 건 상세 (상태·승인·결과·출력 끝부분)": "one request in detail (state, approval, result, end of output)",
+    "열린 요청 취소": "cancel an open request",
+    "세션·CLI 에서 취소": "cancelled from a session or the CLI",
+    "#{id} 취소함": "#{id} cancelled",
+}
+t = i18n.translator(_EN)
+
+ENABLED, CHAT, DIRS, USERS = "run_enabled", "run_chat", "run_dirs", "run_allowed_users"
+TTL_KEY, TIMEOUT_KEY = "run_ttl_sec", "run_timeout_sec"
+# 터미널에서 사람이 승인한 값일 때만 쓰는 설정 (store.command_approved). cli 의 config set·approve 가 같이 봄
+APPROVED = (ENABLED, CHAT, DIRS, USERS)
+SETTINGS = {
+    ENABLED: "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)",
+    CHAT: "실행 승인 전용 대화 telegram:<대화 ID> (dispatcher 와 쓰는 대화와 달라야 함, 터미널에서 승인 필요)",
+    DIRS: "등록할 수 있는 스크립트 폴더 (콜론으로 여럿, 터미널에서 승인 필요)",
+    USERS: "실행을 승인할 수 있는 채널 user_id (쉼표로 여럿, 채널 허용 목록에도 있어야 함, 터미널에서 승인 필요)",
+    TTL_KEY: "실행 요청 유효 시간 (초, 기본 1800)",
+    TIMEOUT_KEY: "실행 제한 시간 (초, 기본 600. 넘으면 중단)",
+}
+WATCHED = tuple(SETTINGS)          # 바뀌면 listen 이 채널로 알림 (ingress.WATCHED_SETTINGS)
+SUPPORTED = ("telegram",)          # Slack relay 는 relay 가 글을 위조할 수 있어 안 받음, Slack app 은 v1 에서 확인 안 함
+# listen 이 이런 환경변수와 함께 떠 있으면 채널 주소·토큰·통신 경로가 바뀔 수 있음 (루프백 가짜 API, 프록시 + 다른 인증서 묶음)
+# → 승인 요청과 코드가 다른 서버로 가고 그 서버가 '사용자 입력' 을 만들어 줄 수 있으므로 기능을 끔
+ENV_BLOCK = ("STONER_TELEGRAM_API", "STONER_TELEGRAM_TOKEN", "STONER_TEST", "HTTPS_PROXY", "https_proxy", "ALL_PROXY",
+             "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
+RUN_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"  # 스크립트에 넘기는 PATH (사용자가 쓸 수 있는 폴더를 넣지 않음. 더 필요하면 스크립트가 정함)
+MEMBERS = 2                        # 승인 전용 대화 인원: 봇과 사용자
+TTL, TTL_MIN, TTL_MAX = 1800.0, 60.0, 86400.0
+TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX = 600.0, 5.0, 14400.0
+MAX_BYTES = 256 * 1024             # 스크립트 크기 상한 (사람이 읽고 승인할 수 있는 크기)
+MAX_PENDING = 5                    # 열린 요청 수 상한 (승인 요청 도배 방지)
+OUTPUT_WAIT = 2.0                  # 실행이 끝난 뒤 파이프에 남은 출력을 기다리는 시간 (백그라운드 자식이 파이프를 쥐고 있으면 그만큼만)
+MAX_FAILS, FAIL_WINDOW = 5, 600.0  # 이 시간 안에 코드를 이만큼 틀리면 열린 요청을 모두 취소
+ANNOUNCE_ATTEMPTS = 3
+SUMMARY_MAX = 200
+INLINE_MAX = 9000                  # 이보다 짧은 내용은 채널 글로 전부 보여 줌 (그보다 길면 앞부분 + 첨부 파일)
+PART = 2500                        # 내용 한 토막. 채널이 글을 나누면 코드 블록이 깨지므로 글 하나를 POST_MAX 안으로
+POST_MAX = 3300
+PREVIEW_LINES = 25
+TAIL_BYTES, TAIL_LINES, TAIL_CHARS = 16 * 1024, 40, 2500
+CLAIM_GRACE = 30.0                 # 코드를 받은 뒤 이 안에 실행 스레드가 안 뜨면 자리를 비움
+KILL_WAIT = 5.0
+OPEN = ("requested", "announced")
+COLUMNS = ("id, path, sha256, size, summary, requester, state, created_at, expires_at, announced_at, boot, channel, "
+           "thread_ref, external_id, attempts, approved_by, approved_at, approved_ext, started_at, finished_at, pid, "
+           "exit_code, output_path, error, tell_output")
+RUN_RE = re.compile(r"^/run(?:@\w+)?(?:\s+(.*))?$", re.S | re.I)
+_CODE_RE = re.compile(r"[\d\s-]+")
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+REDACTED = "/run ••••••"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
+_ODD = re.compile(r"[^\x20-\x7e]")  # 아스키 글자 밖 (보이지 않는 문자 검사 후보)
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cs")  # 제어·서식(방향 바꿈·폭 없는 문자)·줄 구분·사용자 영역 문자
+# 출력 끝부분에서 가리는 흔한 비밀값 모양 (전부는 못 가림 → 규격: 출력은 가려지지 않는다고 볼 것)
+SECRET = "[비밀값 가림]"
+_SECRETS = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S), SECRET),
+    (re.compile(r"\A.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), SECRET),  # 시작 줄이 잘린 키의 나머지
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), SECRET),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*"), SECRET),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 " + SECRET),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})"), SECRET),
+    (re.compile(r"(?i)\b([A-Z0-9_.-]*(?:secret|token|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential)"
+                r"[A-Z0-9_.-]*)(\s*[=:]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s\[]\S*)"), r"\1\2" + SECRET),
+]
+
+
+@dataclass
+class Config:
+    channel: str
+    chat: str               # 승인 전용 대화 (채널 안의 대화 ID)
+    dirs: list[Path]
+    users: set[str]
+    ttl: float
+    timeout: float
+
+
+@dataclass
+class Pin:
+    """알림을 올릴 때 listen 이 메모리에 고정한 실행 내용. 사용자가 본 것과 실행되는 것이 같게 함."""
+    id: str
+    code: str = field(repr=False)
+    path: str
+    sha256: str
+    content: bytes = field(repr=False)
+    snapshot: Path
+    channel: str
+    thread_ref: str
+    expires_at: float
+    requester: str
+    summary: str
+    external_id: str | None = None
+    tell_output: bool = True            # 등록한 세션에 출력 끝부분도 알릴지 (--no-output 이면 결과만)
+
+
+@dataclass
+class Hit:
+    """채널 입력을 여기서 처리했다는 뜻 (우편함·dispatcher 로 안 넘김). claim 이 있으면 그 실행을 시작함."""
+    reply: str
+    claim: Pin | None = None
+
+
+@dataclass
+class _Slot:
+    id: str
+    reserved: float                     # time.monotonic()
+    started: bool = False
+    proc: subprocess.Popen | None = None
+    stopped: bool = False
+
+
+BOOT = uuid.uuid4().hex                 # 이 프로세스 (listen 이 다시 뜨면 바뀜 → 옛 코드는 무효)
+_lock = threading.RLock()
+_pins: dict[str, Pin] = {}
+_claimed: set[str] = set()              # 이 프로세스가 코드를 받아 실행으로 넘긴 요청 (다시 알리지 않음)
+_retired: list[Pin] = []                # 채널에서 닫은 요청: 다음 관리 회차에 코드 글을 '무효' 로 고침
+_fails: list[float] = []
+_slot: _Slot | None = None
+_swept = False
+_shown: str | None = None               # 마지막으로 승인 요청 글에 보여 준 설정 (바뀌면·listen 이 다시 뜨면 다시 보여 줌)
+
+
+def reset() -> None:
+    """메모리 상태를 비움 (listen 을 새로 띄운 것과 같음). 테스트용."""
+    global BOOT, _slot, _swept, _shown
+    with _lock:
+        BOOT = uuid.uuid4().hex
+        _pins.clear()
+        _claimed.clear()
+        _retired.clear()
+        _fails.clear()
+        _slot, _swept, _shown = None, False, None
+
+
+def _log(msg: str) -> None:
+    from stoner import ingress
+    ingress._log(msg)
+
+
+# ---------- 설정 ----------
+
+def _num(conn, key: str, default: float, low: float, high: float) -> float:
+    try:
+        return min(max(float(store.get_setting(conn, key, "") or default), low), high)
+    except ValueError:
+        return default
+
+
+def env_override() -> str | None:
+    """이 프로세스의 채널 주소·토큰·통신 경로를 바꾸는 환경변수가 있으면 그 이름."""
+    return next((name for name in ENV_BLOCK if os.environ.get(name)), None)
+
+
+def load(conn: sqlite3.Connection, channel: str | None = None) -> tuple[Config | None, str | None]:
+    """(쓸 수 있는 설정, None) 또는 (None, 못 쓰는 이유). 켜기·대화·폴더·승인 사용자는 승인 기록이 있는 값이어야 함.
+    channel 을 주면 listen 프로세스의 판정: 그 채널이 맞는지와 환경변수(env_override)도 봄."""
+    if store.get_setting(conn, ENABLED, "").strip().lower() not in ("on", "1", "true", "yes"):
+        return None, t("꺼져 있음")
+    if channel and (name := env_override()):
+        return None, t("환경변수 {name} 로 채널 주소·토큰·통신 경로가 바뀌어 있음", name=name)
+    if channel == "telegram":  # 채널 통신이 사용자가 바꿀 수 있는 CA 묶음을 믿으면 가로챈 서버가 '사용자 입력' 을 만들 수 있음
+        from stoner.channels.telegram import bot
+        if not bot.system_ca():
+            return None, t("TLS 신뢰 파일(CA 묶음)을 root 만 바꿀 수 있는 곳에서 찾지 못함")
+    for key in APPROVED:
+        value = store.get_setting(conn, key, "")
+        if not value.strip():
+            return None, t("{key} 설정 없음", key=key)
+        if not store.command_approved(conn, key, value):
+            return None, t("{key} 가 터미널에서 승인한 값과 다름 (터미널에서 stoner config approve {key})", key=key)
+    ch, _, chat = store.get_setting(conn, CHAT, "").strip().partition(":")
+    if ch not in SUPPORTED or not chat.strip():
+        return None, t("run_chat 형식: telegram:<대화 ID>")
+    if channel and ch != channel:
+        return None, t("run_chat 채널({ch})이 listen 채널({channel})과 다름", ch=ch, channel=channel)
+    if chat == store.get_setting(conn, f"{ch}_chat", "").split(":", 1)[0]:
+        return None, t("run_chat 이 dispatcher 와 쓰는 기본 대화와 같음 → 실행 승인 전용 대화를 따로 지정")
+    dirs = [Path(d.strip()).expanduser().resolve() for d in store.get_setting(conn, DIRS, "").split(":") if d.strip()]
+    dirs = [d for d in dirs if d.is_dir()]
+    if not dirs:
+        return None, t("run_dirs 에 있는 폴더가 없음")
+    users = {u.strip() for u in store.get_setting(conn, USERS, "").replace(" ", ",").split(",") if u.strip()}
+    return Config(ch, chat.strip(), dirs, users, _num(conn, TTL_KEY, TTL, TTL_MIN, TTL_MAX),
+                  _num(conn, TIMEOUT_KEY, TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX)), None
+
+
+def runs_dir() -> Path:
+    return store.db_path().parent / "runs"
+
+
+def _new_file(folder: Path, name: str) -> tuple[int, Path]:
+    """데이터 폴더 안에 사용자 전용 새 파일을 열어 (fd, 경로). 이름 앞에 무작위 값을 붙이고 이미 있으면(링크·FIFO 포함) 실패
+    → 미리 만들어 둔 것에 쓰지 않음. 여기 쓴 것은 기록용이고 listen 이 경로로 다시 읽지 않음."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(f"not a private folder: {folder}")
+    path = folder / f"{secrets.token_hex(4)}-{name}"
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), path
+
+
+# ---------- 파일 확인 ----------
+
+def hidden_char(text: str, allow: str = "") -> tuple[int, str] | None:
+    """보이지 않거나 화면 표시를 바꾸는 첫 문자 (위치, 문자): 제어 문자(ESC·CR·백스페이스 등), 방향 바꿈·폭 없는 문자,
+    줄·문단 구분 문자. 없으면 None. allow: 봐줄 문자 (내용의 줄바꿈·탭)."""
+    for m in _ODD.finditer(text):
+        c = m.group(0)
+        if c not in allow and unicodedata.category(c) in _HIDDEN:
+            return m.start(), c
+    return None
+
+
+def interpreter(data: bytes) -> list[str]:
+    """첫 줄 `#!` → 실행기와 인자 (macOS 처럼 빈칸으로 나눔). 실행기는 절대 경로의 실행 파일. 아니면 ValueError.
+    `#!/usr/bin/env <이름>` 은 RUN_PATH 에서 찾을 수 있어야 함."""
+    first = data.split(b"\n", 1)[0]
+    args = first[2:].decode("utf-8", "replace").split() if first.startswith(b"#!") else []
+    if not args:
+        raise ValueError(t("첫 줄이 #! 로 시작해야 함 (무엇으로 실행할지)"))
+    if not args[0].startswith("/") or not os.path.isfile(args[0]) or not os.access(args[0], os.X_OK):
+        raise ValueError(t("#! 의 실행기가 절대 경로의 실행 파일이 아님: {exe}", exe=_plain(args[0])))
+    if Path(args[0]).name == "env" and len(args) > 1 and not args[1].startswith("-") and "=" not in args[1]:
+        import shutil
+        if not shutil.which(args[1], path=RUN_PATH):
+            raise ValueError(t("#! 의 env 가 {name} 을 찾을 수 없음 (실행 PATH: {path}) → 절대 경로로 적을 것",
+                               name=_plain(args[1]), path=RUN_PATH))
+    return args
+
+
+def runner(args: list[str]) -> tuple[str, bool]:
+    """(실제로 실행될 실행기 경로, root 가 아닌 사용자가 바꿀 수 있는지). 알림에 보여 줌."""
+    exe = args[0]
+    if Path(exe).name == "env" and len(args) > 1 and not args[1].startswith("-") and "=" not in args[1]:
+        import shutil
+        exe = shutil.which(args[1], path=RUN_PATH) or args[1]
+    try:
+        st = os.stat(exe)
+        loose = st.st_uid != 0 or bool(st.st_mode & 0o022)
+    except OSError:
+        loose = True
+    return exe, loose
+
+
+def inspect(cfg: Config, path: str) -> tuple[Path, bytes, str]:
+    """등록·실행할 수 있는 파일이면 (실제 경로, 내용, sha256). 아니면 ValueError(이유).
+    심볼릭 링크를 따라간 실제 경로로 허용 폴더를 확인하고, 그 뒤 마지막 요소가 링크로 바뀌었으면 열지 않음.
+    경로와 내용에 보이지 않는 문자가 있으면 거부 (알림 글에 보이는 것과 실제가 달라짐)."""
+    try:
+        p = Path(path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError(t("파일 없음: {path}", path=_clean(path, 300))) from None
+    if bad := hidden_char(str(p)):
+        raise ValueError(t("경로에 보이지 않는 문자(U+{code})가 있음: {path}", code=f"{ord(bad[1]):04X}", path=_clean(str(p), 300)))
+    if not any(p.is_relative_to(d) for d in cfg.dirs):
+        raise ValueError(t("허용 폴더 밖 ({dirs}): {path}", dirs=", ".join(map(str, cfg.dirs)), path=p))
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise ValueError(t("열 수 없음: {path} ({err})", path=p, err=e.strerror or e)) from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):  # 폴더·FIFO·장치
+        os.close(fd)
+        raise ValueError(t("일반 파일이 아님: {path}", path=p))
+    with os.fdopen(fd, "rb") as f:
+        if st.st_uid != os.getuid():
+            raise ValueError(t("소유자가 다른 파일: {path}", path=p))
+        if st.st_mode & 0o022:
+            raise ValueError(t("다른 사용자가 고칠 수 있는 파일 (chmod go-w): {path}", path=p))
+        data = f.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError(t("너무 큼 ({kb}KB > {max}KB): {path}", kb=max(st.st_size, len(data)) // 1024,
+                           max=MAX_BYTES // 1024, path=p))
+    try:
+        text = data.decode("utf-8")
+    except ValueError:
+        raise ValueError(t("글자 파일(UTF-8)만: {path}", path=p)) from None
+    try:
+        interpreter(data)
+    except ValueError as e:
+        raise ValueError(f"{e}: {p}") from None
+    if bad := hidden_char(text, allow="\n\t"):
+        raise ValueError(t("내용 {line}번째 줄에 보이지 않는 문자(U+{code})가 있음 (줄바꿈은 LF 만): {path}",
+                           line=text.count("\n", 0, bad[0]) + 1, code=f"{ord(bad[1]):04X}", path=p))
+    return p, data, hashlib.sha256(data).hexdigest()
+
+
+# ---------- 등록 (에이전트·CLI) ----------
+
+def _clean(text: str, limit: int = SUMMARY_MAX) -> str:
+    """에이전트가 쓴 글을 한 줄로: 줄바꿈·제어 문자·보이지 않는 문자·서식 문자(`·*)를 없애 stoner 가 쓴 줄처럼 보이지 않게 함."""
+    text = "".join(" " if unicodedata.category(c) in _HIDDEN else c for c in text)
+    text = " ".join(text.replace("`", "'").replace("*", "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _rows(conn: sqlite3.Connection, where: str, args=()) -> list[dict]:
+    names = [c.strip() for c in COLUMNS.split(",")]
+    return [dict(zip(names, r)) for r in conn.execute(f"SELECT {COLUMNS} FROM user_run WHERE {where}", args)]
+
+
+def _event(conn: sqlite3.Connection, now: float, run_id: str, what: str, source: str = "listen", **payload) -> None:
+    """실행 기록 한 줄 (event_log): 접수·알림·승인·닫힘·결과. 코드는 넣지 않음. 커밋은 부른 쪽."""
+    conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'user_run', ?, ?, ?)",
+                 (now, f"run #{run_id} {what}", json.dumps({"id": run_id, **payload}, ensure_ascii=False), source))
+
+
+def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, now: float,
+            ttl: float | None = None, tell_output: bool = True) -> str:
+    """실행 요청을 접수함 (실행하지 않음). 요청 ID. 안 되면 ValueError(이유).
+    requester 는 부른 쪽이 스스로 적는 값이라 확인할 수 없음 (알림에도 그렇게 표시).
+    tell_output: False 면 등록한 세션에는 결과(종료 코드)만 알리고 출력은 보내지 않음."""
+    cfg, why = load(conn)
+    if not cfg:
+        raise ValueError(t("원격 실행을 쓸 수 없음: {why}. 사용자가 터미널에서 설정해야 함 (docs/spec/user-run-v1.md)", why=why))
+    from stoner import mailbox
+    if mailbox._guarded_send(conn, requester, now):  # 다른 사람(Slack relay)의 요청을 받은 세션과 그 뒤를 이은 세션
+        raise ValueError(t("다른 사람의 요청을 처리 중인 세션은 실행을 등록할 수 없음"))
+    # 그런 세션이 열려 있는 동안은 누구 이름으로도 등록 못 함: 등록자(--from)는 스스로 적는 값이라 그 세션이 다른 세션 ID·user 를
+    # 적으면 구별할 수 없음 (재리뷰 2026-11-27 C)
+    if conn.execute("SELECT 1 FROM session_guard g JOIN agent_session s ON s.session_id = g.session_id "
+                    "WHERE s.ended_at IS NULL LIMIT 1").fetchone():
+        raise ValueError(t("다른 사람의 요청을 처리 중인 세션이 열려 있는 동안은 실행을 등록할 수 없음 (그 세션이 끝난 뒤 다시 등록)"))
+    summary = _clean(summary)
+    if not summary:
+        raise ValueError(t("--summary 필요: 무엇을 왜 실행하는지 한 줄"))
+    p, data, sha = inspect(cfg, path)
+    marks = ",".join("?" * len(OPEN))
+    same = conn.execute(f"SELECT id FROM user_run WHERE path = ? AND sha256 = ? AND state IN ({marks}) AND expires_at > ?",
+                        (str(p), sha, *OPEN, now)).fetchone()
+    if same:  # 같은 내용의 열린 요청 → 알림을 또 올리지 않음
+        return same[0]
+    n = conn.execute(f"SELECT COUNT(*) FROM user_run WHERE state IN ({marks}) AND expires_at > ?", (*OPEN, now)).fetchone()[0]
+    if n >= MAX_PENDING:
+        raise ValueError(t("열린 실행 요청이 이미 {n}건 (최대 {max}) → 먼저 처리되거나 취소돼야 함", n=n, max=MAX_PENDING))
+    life = min(max(ttl or cfg.ttl, TTL_MIN), cfg.ttl)
+    while True:
+        run_id = secrets.token_hex(3)
+        if not conn.execute("SELECT 1 FROM user_run WHERE id = ?", (run_id,)).fetchone():
+            break
+    conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, tell_output) "
+                 "VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?)",
+                 (run_id, str(p), sha, len(data), summary, requester, now, now + life, int(tell_output)))
+    _event(conn, now, run_id, "requested", source="cli", path=str(p), sha256=sha, requester=requester)
+    return run_id
+
+
+def cancel(conn: sqlite3.Connection, run_id: str, now: float, why: str | None = None, tell: bool = False,
+           source: str = "listen") -> bool:
+    """열린 요청을 닫음 (누구나: 줄이는 쪽이라 안전). 커밋은 부른 쪽.
+    listen 안에서 부르면 그 코드를 바로 버리고, 다른 프로세스(CLI)에서 부르면 listen 이 다음 회차에 버림.
+    tell: 등록한 세션에 알림 (채널에서 사용자가 닫았을 때)."""
+    run_id = run_id.lstrip("#")
+    why = why or t("세션·CLI 에서 취소")
+    marks = ",".join("?" * len(OPEN))
+    done = conn.execute(f"UPDATE user_run SET state = 'canceled', finished_at = ?, error = ? WHERE id = ? AND state IN ({marks})",
+                        (now, why, run_id, *OPEN)).rowcount == 1
+    with _lock:
+        pin = _pins.pop(run_id, None)
+        if pin:
+            _retired.append(pin)
+    if done:
+        _event(conn, now, run_id, "canceled", source=source, why=why)
+    if done and tell:
+        row = conn.execute("SELECT requester FROM user_run WHERE id = ?", (run_id,)).fetchone()
+        _tell(conn, row[0], run_id, t("실행 안 됨 — 취소: {why}", why=why), now)
+    return done
+
+
+# ---------- 알림 (listen 관리 흐름) ----------
+
+def _dur(sec: float) -> str:
+    return t("{n}분", n=int(sec // 60)) if sec >= 120 else t("{n}초", n=int(sec))
+
+
+def _size(n: int) -> str:
+    return f"{n / 1024:.1f}KB" if n >= 1024 else f"{n}B"
+
+
+def _plain(text: str) -> str:
+    return text.replace("`", "'")
+
+
+def _fence(body: str) -> str:
+    return "```\n" + body.replace("```", "`​``") + "\n```"
+
+
+def _clock(ts: float) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def _parts(text: str, limit: int = PART) -> list[str]:
+    """줄 경계에서 limit 글자 안팎으로 나눔 (한 줄이 더 길면 그 줄을 자름)."""
+    parts, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if len(cur) + len(line) > limit:
+            parts.append(cur)
+            cur = ""
+        cur += line
+    if cur:
+        parts.append(cur)
+    return [p.rstrip("\n") for p in parts]
+
+
+def _settings_shown(cfg: Config) -> str:
+    return "|".join([cfg.channel, cfg.chat, ":".join(map(str, cfg.dirs)), ",".join(sorted(cfg.users))])
+
+
+def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool = False) -> tuple[list[str], str]:
+    """(내용 글들, 코드 글). 코드는 마지막 글 하나에만 둠 (닫힐 때 그 글을 고침).
+    show_settings: 지금 허용 폴더·승인 사용자도 보여 줌 (설정이 바뀌었거나 listen 이 다시 뜬 뒤 첫 요청 — 몰래 넓힌 것을 알게)."""
+    from stoner import ingress, remote
+    text = pin.content.decode("utf-8", "replace")
+    lines = text.splitlines()
+    exe, loose = runner(interpreter(pin.content))
+    head = [t("🔐 실행 승인 요청 #{id}", id=pin.id),
+            t("파일: `{path}`", path=_plain(pin.path)),
+            t("크기 {size} · {n}줄 · sha256 `{sha}`", size=_size(len(pin.content)), n=len(lines), sha=pin.sha256[:16]),
+            t("등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=_clean(ingress._sender_label(conn, pin.requester), 60)),
+            t("에이전트가 쓴 요약 (확인 안 된 글): {summary}", summary=pin.summary)]
+    risks = [remote.t(name) for name, pattern in remote.DANGER if pattern.search(text)]
+    if risks:
+        head.append(t("⚠️ 눈에 띄는 패턴: {names}", names=" · ".join(risks)))
+    head.append(t("실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}", exe=_plain(exe),
+                  cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH, limit=_dur(cfg.timeout)))
+    if loose:
+        head.append(t("⚠️ 실행기 `{exe}` 는 root 소유가 아니라서 바뀔 수 있음", exe=_plain(exe)))
+    if show_settings:
+        head.append(t("⚙️ 지금 설정 (바뀌었거나 listen 이 다시 뜬 뒤 첫 요청이라 보여 줌) — 허용 폴더: {dirs} · 승인 사용자: {users}",
+                      dirs=_plain(", ".join(map(str, cfg.dirs))), users=", ".join(sorted(cfg.users))))
+    if len(text) <= INLINE_MAX:
+        parts = _parts(text) or [""]
+        bodies = [t("내용 (전체 {n}줄):", n=len(lines)) + "\n" + _fence(parts[0])]
+        bodies += [t("내용 (이어서 {i}/{n}):", i=i, n=len(parts)) + "\n" + _fence(p) for i, p in enumerate(parts[1:], 2)]
+    else:
+        shown = lines[:PREVIEW_LINES]
+        bodies = [t("내용 앞부분 ({shown}/{n}줄) — 전체는 첨부 파일로 확인:", shown=len(shown), n=len(lines)) + "\n"
+                  + _fence("\n".join(shown)[:PART])]
+    first = "\n".join([*head, "", bodies[0]])
+    # 머리와 첫 토막이 한 글에 안 들어가면 (경로가 아주 긴 경우 등) 머리만 먼저
+    posts = [first, *bodies[1:]] if len(first) <= POST_MAX else ["\n".join(head)[:POST_MAX], *bodies]
+    code = "\n".join([t("#{id} 내용을 확인한 뒤 실행하려면 이 대화에 입력:", id=pin.id), f"`/run {pin.code}`",
+                      t("만료 {at} · 취소 `/run cancel {id}`", at=_clock(pin.expires_at), id=pin.id)])
+    return posts, code
+
+
+def _new_code() -> str:
+    with _lock:
+        used = {p.code for p in _pins.values()}
+    while True:
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        if code not in used:
+            return code
+
+
+def _tell(conn: sqlite3.Connection, requester: str, run_id: str, what: str, now: float, wake: bool = False) -> None:
+    """등록한 세션에 알림 (세션이 아니면 안 함). 코드는 넣지 않음. 커밋은 부른 쪽."""
+    if not store.session_exists(conn, requester):
+        return
+    from stoner import mailbox
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=requester, now=now,
+                 body=t("[stoner run] #{id} {what}", id=run_id, what=what), priority="wake" if wake else "normal")
+
+
+def _retire(ch, thread_ref: str | None, external_id: str | None, run_id: str, why: str, log) -> None:
+    """코드가 적힌 글을 '무효' 로 바꿈 (못 바꾸는 채널이면 그대로 둠 — 코드는 이미 메모리에서 지워짐)."""
+    edit = getattr(ch, "edit_message", None)
+    if not (edit and thread_ref and external_id):
+        return
+    try:
+        edit(thread_ref, external_id, t("#{id} 코드 무효: {why}", id=run_id, why=why))
+    except ChannelError as e:
+        log(f"run #{run_id}: {e}")
+
+
+def _close(conn: sqlite3.Connection, ch, row: dict, state: str, why: str, told: str, now: float, log,
+           wake: bool = False) -> bool:
+    """열린 요청을 닫음: 상태·기록·코드 버림·코드 글 고침·등록한 세션에 알림."""
+    marks = ",".join("?" * len(OPEN))
+    with conn:
+        n = conn.execute(f"UPDATE user_run SET state = ?, finished_at = ?, error = ? WHERE id = ? AND state IN ({marks})",
+                         (state, now, why, row["id"], *OPEN)).rowcount
+        if n == 1:
+            _event(conn, now, row["id"], state, why=why)
+            _tell(conn, row["requester"], row["id"], told, now, wake)
+    with _lock:
+        pin = _pins.pop(row["id"], None)
+    if n != 1:
+        return False
+    _retire(ch, row["thread_ref"], pin.external_id if pin else row["external_id"], row["id"], why, log)
+    log(f"run #{row['id']} → {state}: {why}")
+    return True
+
+
+def crowd(ch, thread_ref: str) -> str | None:
+    """승인 전용 대화에 봇과 사용자만 있으면 None, 아니면 이유 (내용·코드·출력을 다른 사람이 보게 됨).
+    인원을 알 수 없는 채널도 이유. 채널 호출이 실패하면 ChannelError."""
+    count = getattr(ch, "member_count", None)
+    if count is None:
+        return t("이 채널은 대화 인원을 확인할 수 없음")
+    n = count(thread_ref)
+    return None if n == MEMBERS else t("승인 전용 대화에 {n}명이 있음 (봇과 나, {want}명이어야 함)", n=n, want=MEMBERS)
+
+
+def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, log) -> None:
+    """파일을 다시 읽어 등록한 해시와 맞으면 내용을 메모리에 고정하고, 승인 전용 대화에 내용·코드를 올림.
+    글·첨부 파일·실행은 모두 여기서 고정한 같은 바이트 (첨부는 디스크를 거치지 않고 바이트로 올림)."""
+    global _shown
+
+    def refuse(why) -> None:
+        _close(conn, ch, row, "refused", str(why), t("실행 안 됨 — 요청 거부: {why}", why=why), now, log, wake=True)
+
+    def failed(e: ChannelError) -> None:
+        if row["attempts"] + 1 >= ANNOUNCE_ATTEMPTS:
+            refuse(t("채널로 승인 요청을 보내지 못함: {err}", err=e))
+        else:
+            with conn:
+                conn.execute("UPDATE user_run SET attempts = attempts + 1 WHERE id = ?", (row["id"],))
+
+    send_file = getattr(ch, "send_document", None)
+    if send_file is None:
+        return refuse(t("이 채널은 파일을 내용 그대로 보낼 수 없음"))
+    try:
+        many = crowd(ch, cfg.chat)
+    except ChannelError as e:
+        return failed(e)
+    if many:
+        refuse(many)
+        try:  # 다른 사람이 있는 대화라 경로·내용 없이 이유만
+            ch.reply(cfg.chat, t("⚠️ #{id} 승인 요청을 올리지 않음: {why}", id=row["id"], why=many), None)
+        except ChannelError as e:
+            log(f"run #{row['id']}: {e}")
+        return
+    try:
+        p, data, sha = inspect(cfg, row["path"])
+        if str(p) != row["path"] or not hmac.compare_digest(sha, row["sha256"]):
+            raise ValueError(t("등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})", old=row["sha256"][:16], new=sha[:16]))
+    except ValueError as e:
+        return refuse(e)
+    name = re.sub(r"[^\w.-]", "_", p.name) or "script"
+    try:  # 기록용 사본 (보내거나 실행할 때 다시 읽지 않음)
+        fd, snapshot = _new_file(runs_dir() / row["id"], name)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        return refuse(e)
+    # 만료는 지금 설정의 유효 시간 안으로 (DB 의 만료·등록 시각을 고쳐 늘리지 못하게)
+    expires = min(row["expires_at"], row["created_at"] + cfg.ttl, now + cfg.ttl)
+    pin = Pin(id=row["id"], code=_new_code(), path=str(p), sha256=sha, content=data, snapshot=snapshot,
+              channel=cfg.channel, thread_ref=cfg.chat, expires_at=expires, requester=row["requester"],
+              summary=_clean(row["summary"]), tell_output=bool(row["tell_output"]))
+    shown = _settings_shown(cfg)
+    posts, code = compose(conn, pin, cfg, show_settings=shown != _shown)
+    try:
+        for post in posts:
+            ch.reply(pin.thread_ref, post, None)
+        send_file(pin.thread_ref, name, data)  # 전체 내용. 못 보내면 코드를 올리지 않음
+        pin.external_id = ch.reply(pin.thread_ref, code, None)
+    except ChannelError as e:
+        return failed(e)
+    _shown = shown
+    with conn:
+        n = conn.execute("UPDATE user_run SET state = 'announced', announced_at = ?, boot = ?, channel = ?, thread_ref = ?, "
+                         "external_id = ? WHERE id = ? AND state = 'requested'",
+                         (now, BOOT, pin.channel, pin.thread_ref, pin.external_id, row["id"])).rowcount
+        if n == 1:
+            _event(conn, now, pin.id, "announced", path=pin.path, sha256=pin.sha256, requester=pin.requester,
+                   expires_at=pin.expires_at)
+    if n != 1:  # 보내는 사이 취소됨
+        _retire(ch, pin.thread_ref, pin.external_id, pin.id, t("취소됨"), log)
+        return
+    with _lock:
+        _pins[pin.id] = pin
+    log(f"run #{pin.id} 승인 요청 보냄: {pin.path} sha256 {pin.sha256[:16]}")
+
+
+def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """이전 listen 이 실행하다 끝난 요청: 결과를 모르므로 다시 실행하지 않고 'lost' 로 닫고 알림. 프로세스마다 한 번."""
+    global _swept
+    if _swept:
+        return
+    _swept = True
+    for row in _rows(conn, "state = 'running' AND (boot IS NULL OR boot != ?)", (BOOT,)):
+        with conn:
+            conn.execute("UPDATE user_run SET state = 'lost', finished_at = ? WHERE id = ? AND state = 'running'", (now, row["id"]))
+            _event(conn, now, row["id"], "lost")
+            _tell(conn, row["requester"], row["id"],
+                  t("실행 결과를 확인하지 못함 (listen 이 다시 시작됨). 출력: {log}", log=row["output_path"] or "-"), now, wake=True)
+        log(f"run #{row['id']} → lost")
+        if row["thread_ref"]:
+            try:
+                ch.reply(row["thread_ref"], t("⚠️ #{id}: listen 이 다시 시작돼 실행 결과를 확인하지 못함. 실행 중이었으면 계속 돌고 "
+                                              "있을 수 있음. 출력: {log}", id=row["id"], log=row["output_path"] or "-"), None)
+            except ChannelError as e:
+                log(f"run #{row['id']}: {e}")
+
+
+def _sweep_unstarted(conn: sqlite3.Connection, ch, now: float, log) -> None:
+    """코드는 받았는데 실행 스레드로 넘어가지 못한 요청 (받기 회차가 중간에 실패): 자리를 비우고, 실행하지 않고 닫고 알림.
+    자리를 비운 뒤 늦게 뜬 실행 스레드는 execute 가 DB 상태를 보고 실행하지 않음."""
+    global _slot
+    with _lock:
+        if _slot and not _slot.started and time.monotonic() - _slot.reserved > CLAIM_GRACE:
+            _slot = None
+        holding = _slot.id if _slot else None
+    for row in _rows(conn, "state = 'running' AND boot = ? AND started_at IS NULL", (BOOT,)):
+        if row["id"] == holding:
+            continue
+        why = t("실행을 시작하지 못함 (listen 내부 오류) → 다시 등록 필요")
+        with conn:
+            n = conn.execute("UPDATE user_run SET state = 'error', finished_at = ?, error = ? WHERE id = ? "
+                             "AND state = 'running' AND started_at IS NULL", (now, why, row["id"])).rowcount
+            if n == 1:
+                _event(conn, now, row["id"], "error", why=why)
+                _tell(conn, row["requester"], row["id"], t("실행 안 됨 — 요청 거부: {why}", why=why), now, wake=True)
+        if n == 1 and row["thread_ref"]:
+            log(f"run #{row['id']} → error: {why}")
+            try:
+                ch.reply(row["thread_ref"], t("⚠️ #{id} 실행 못 함: {why}", id=row["id"], why=why), None)
+            except ChannelError as e:
+                log(f"run #{row['id']}: {e}")
+
+
+def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
+    """listen 관리 흐름 한 회차: 새 요청 알림, 만료·취소 정리. 기능이 꺼졌으면 열린 요청을 모두 닫음.
+    알린 요청인데 메모리에 코드가 없으면 (listen 이 다시 뜸) 다시 알리지 않고 닫음 — 다시 알리려면 DB 의 해시를 믿어야 하고,
+    같은 #ID 로 다른 내용이 올라갈 수 있음. 다시 등록하면 새 ID 로 올라감.
+    실행은 하지 않음 (실행은 channel_command 가 받은 코드로만)."""
+    cfg, why = load(conn, ch.name)
+    _sweep_lost(conn, ch, now, log)
+    _sweep_unstarted(conn, ch, now, log)
+    marks = ",".join("?" * len(OPEN))
+    rows = _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)
+    with _lock:
+        claimed = set(_claimed)
+        gone = [p for p in _pins.values() if p.id not in {r["id"] for r in rows} | claimed]
+        for p in gone:  # CLI 로 취소했거나 DB 에서 닫힌 요청 → 코드 버림
+            del _pins[p.id]
+        gone += _retired  # 채널에서 닫은 요청 (코드는 그때 이미 버림)
+        _retired.clear()
+    for p in gone:
+        _retire(ch, p.thread_ref, p.external_id, p.id, t("취소됨"), log)
+    for row in rows:
+        if row["id"] in claimed:
+            continue
+        with _lock:
+            pin = _pins.get(row["id"])
+        if cfg is None:
+            off = t("원격 실행이 꺼짐 ({why})", why=why)
+            _close(conn, ch, row, "canceled", off, t("실행 안 됨 — 취소: {why}", why=off), now, log)
+        elif (pin.expires_at if pin else row["expires_at"]) <= now:
+            _close(conn, ch, row, "expired", t("만료"), t("실행 안 됨 — 만료 (사용자가 코드를 입력하지 않음)"), now, log)
+        elif pin is None and row["state"] == "announced":
+            gone_why = t("listen 이 다시 시작돼 코드가 사라짐 → 다시 등록 필요")
+            _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — 취소: {why}", why=gone_why), now, log, wake=True)
+        elif pin is None:
+            _announce(conn, ch, cfg, row, now, log)
+
+
+# ---------- 채널 입력 (listen 받기 흐름, ingress.route 맨 앞) ----------
+
+def _conversation(m: Inbound) -> str:
+    return (m.home_ref or m.thread_ref).split(":", 1)[0]
+
+
+def _refuse(why: str, m: Inbound | None = None) -> Hit:
+    """실행 없이 이유를 회신. 누가 어디서 왜 거부됐는지 listen 로그에 남김 (코드는 남기지 않음)."""
+    if m is not None:
+        _log(f"run 거부: {m.channel} user {m.author_id} 대화 {_conversation(m)} ({m.external_id}): {why}")
+    return Hit(t("거부: {why}", why=why))
+
+
+def _live_code(text: str) -> bool:
+    if not _CODE_RE.fullmatch(text):
+        return False
+    digits = re.sub(r"\D", "", text)
+    with _lock:
+        return any(hmac.compare_digest(p.code, digits) for p in _pins.values())
+
+
+def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | None:
+    """채널에서 받은 말이 실행 승인 쪽 입력이면 여기서 끝냄 (Hit). 아니면 None → 평소대로 분류.
+    route 의 맨 앞, 우편함·dispatcher 보다 먼저 부름. Hit 이면 그 말은 모델 쪽으로 넘어가지 않음.
+    - 승인 전용 대화의 말: 전부 여기서 처리 (명령이 아니어도)
+    - 다른 대화의 /run·살아 있는 코드: 거부 (코드가 dispatcher 로 넘어가지 않게)
+    검증: 채널 허용 사용자 → 기능 켜짐·승인된 설정 → 승인 전용 대화 → 승인 사용자 → 직접 입력 → 코드·만료·1회용."""
+    text = m.text.strip()
+    cmd = RUN_RE.match(text)
+    chat = store.get_setting(conn, CHAT, "").strip()
+    in_chat = not m.private and bool(chat) and chat == f"{m.channel}:{_conversation(m)}"
+    arg = (cmd.group(1) or "").strip() if cmd else text
+    live = _live_code(arg)
+    if not (cmd or in_chat or live):
+        return None
+    from stoner import ingress
+    if m.author_id not in ingress.allowed_users(conn, m.channel):
+        return None  # 낯선 사람: 평소처럼 거부 (답하지 않음)
+    word = arg.split()[0].lower() if arg else ""
+    direct = not (m.forwarded or m.callback_id)
+    cfg, why = load(conn, m.channel)
+    if m.private and cfg is None and not live and word != "off":
+        return None  # 이 기능을 안 쓰는 환경: /run 으로 시작하는 평소 말은 그대로 dispatcher 로
+    if not cmd or (arg and word not in ("cancel", "stop", "off", "help")):
+        m.text = REDACTED  # 코드일 수 있는 글은 받은 글 기록에 남기지 않음
+    if m.peer or (m.channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay"):
+        return _refuse(t("직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)"), m)
+    if word == "off" and direct and (m.private or in_chat):  # 끄기는 줄이는 쪽이라 승인 설정과 상관없이 받음
+        return _turn_off(conn, m, now)
+    if not in_chat and not m.private and cmd and direct:  # 봇을 넣은 다른 그룹: 승인 전용 대화로 등록할 값을 알려 줌
+        return Hit(t("이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}",
+                     ref=f"{m.channel}:{_conversation(m)}"))
+    if cfg is None:
+        return _refuse(t("원격 실행이 꺼짐 ({why})", why=why), m)
+    if not in_chat:
+        return _refuse(t("실행 승인은 지정한 승인 전용 대화에서만 받음"), m)
+    if not direct:
+        return _refuse(t("직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)"), m)
+    if m.author_id not in cfg.users:
+        return _refuse(t("실행을 승인할 수 있는 사용자가 아님"), m)
+    if not arg:
+        return Hit(pending_text(conn))
+    if word == "cancel":
+        ids = arg.split()[1:]
+        if len(ids) != 1:
+            return Hit(t("사용법: /run cancel <ID>"))
+        done = cancel(conn, ids[0], now, t("사용자가 채널에서 취소"), tell=True)
+        return Hit(t("🚫 #{id} 취소함", id=ids[0].lstrip("#")) if done else t("#{id} 열린 요청 아님", id=ids[0].lstrip("#")))
+    if word == "stop":
+        return Hit(stop())
+    if word == "help" or not _CODE_RE.fullmatch(arg):
+        return Hit(t("사용법: /run <코드> (실행) · /run (열린 요청) · /run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)"))
+    return _claim(conn, m, cfg, re.sub(r"\D", "", arg), now)
+
+
+def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float) -> Hit:
+    """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함."""
+    global _slot
+    with _lock:
+        pin = next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
+        if pin is None:
+            _fails[:] = [f for f in _fails if now - f < FAIL_WINDOW] + [now]
+            if len(_fails) >= MAX_FAILS:
+                n = len(_fails)
+                _fails.clear()
+                ids = list(_pins)
+                for run_id in ids:
+                    cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
+                return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
+            return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins)), m)
+        if pin.expires_at <= now:
+            del _pins[pin.id]
+            return _refuse(t("#{id} 만료됨 → 다시 등록 필요", id=pin.id), m)
+        if pin.channel != m.channel or pin.thread_ref != cfg.chat:  # 알린 뒤 승인 대화 설정이 바뀜
+            del _pins[pin.id]
+            return _refuse(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id), m)
+        if _slot is not None:  # 자리는 실행이 끝나거나 _sweep_unstarted 가 비울 때까지 (시간이 지났다고 둘이 돌지 않게)
+            return _refuse(t("다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)", id=_slot.id), m)
+        approver = f"{m.channel}:{m.author_id}"
+        n = conn.execute("UPDATE user_run SET state = 'running', approved_by = ?, approved_at = ?, approved_ext = ? "
+                         "WHERE id = ? AND state = 'announced'", (approver, now, m.external_id, pin.id)).rowcount
+        del _pins[pin.id]
+        if n != 1:
+            return _refuse(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id), m)
+        # 승인 시점 기록 (받은 글 기록과 같은 트랜잭션): 누가·어느 메시지로·무엇을
+        _event(conn, now, pin.id, "approved", approved_by=approver, approved_ext=m.external_id, path=pin.path,
+               sha256=pin.sha256, requester=pin.requester)
+        _claimed.add(pin.id)
+        _fails.clear()
+        _slot = _Slot(pin.id, time.monotonic())
+    _log(f"run #{pin.id} 승인: {approver} ({m.external_id}) {pin.path} sha256 {pin.sha256[:16]}")
+    return Hit(t("▶️ #{id} 실행 시작: `{path}` (sha256 `{sha}`)\n끝나면 결과를 여기로 보냄 · 중단: /run stop",
+                 id=pin.id, path=_plain(pin.path), sha=pin.sha256[:16]), claim=pin)
+
+
+def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
+    store.set_setting(conn, ENABLED, "off")
+    # 승인 기록도 지움: 남겨 두면 값만 on 으로 되돌려도 (터미널 없이) 예전에 승인한 값과 맞아 다시 켜짐
+    conn.execute("DELETE FROM setting WHERE key = ?", (f"{ENABLED}_approved",))
+    with _lock:
+        ids = set(_pins)
+    marks = ",".join("?" * len(OPEN))
+    ids |= {r[0] for r in conn.execute(f"SELECT id FROM user_run WHERE state IN ({marks})", OPEN)}
+    n = sum(cancel(conn, run_id, now, t("사용자가 채널에서 끔 (/run off)"), tell=True) for run_id in ids)
+    _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
+    return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
+
+
+def pending_text(conn: sqlite3.Connection) -> str:
+    """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
+    names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
+    rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
+    return "\n".join(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
+                       at=_clock(r["expires_at"])) for r in rows) or t("열린 실행 요청 없음")
+
+
+def stop() -> str:
+    """실행 중인 스크립트(프로세스 묶음)에 종료 신호. 이미 보냈는데 안 멈췄으면 강제 종료."""
+    with _lock:
+        slot = _slot
+        if not (slot and slot.proc and slot.proc.poll() is None):
+            return t("실행 중인 것 없음")
+        _kill(slot.proc, signal.SIGKILL if slot.stopped else signal.SIGTERM)
+        slot.stopped = True
+        return t("⏹ #{id} 중단 신호 보냄 (안 멈추면 /run stop 한 번 더 → 강제 종료)", id=slot.id)
+
+
+# ---------- 실행 (listen 프로세스 안, 코드를 받은 뒤) ----------
+
+def _kill(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)  # start_new_session 으로 띄워 pid = 프로세스 묶음
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def child_env(pin: Pin) -> dict[str, str]:
+    """스크립트에 넘길 환경: 넘길 것만 고름 (재리뷰 2026-11-27 A). listen 의 환경은 `launchctl setenv` 로 바꿀 수 있어서
+    BASH_ENV·PYTHONPATH·NODE_OPTIONS 같은 값이 넘어가면 승인 글에 없는 코드가 먼저 실행됨.
+    HOME·USER·LOGNAME·SHELL 은 환경변수가 아니라 계정 정보에서, PATH 는 시스템 폴더로 고정
+    (listen 의 PATH 에는 ~/.local/bin 처럼 사용자가 쓸 수 있는 폴더가 앞에 있어 실행기·명령이 바뀔 수 있음).
+    언어 설정(LANG·LC_*)과 TMPDIR 만 listen 의 값을 씀. 더 필요한 값은 스크립트가 직접 정함 (사용자가 내용에서 봄)."""
+    import pwd
+    me = pwd.getpwuid(os.getuid())
+    env = {k: v for k, v in os.environ.items() if k in ("LANG", "TMPDIR") or k.startswith("LC_")}
+    env.update(HOME=me.pw_dir, USER=me.pw_name, LOGNAME=me.pw_name, SHELL=me.pw_shell or "/bin/sh", PATH=RUN_PATH,
+               STONER_RUN_ID=pin.id, STONER_RUN_SOURCE=pin.path)
+    return env
+
+
+def redact_output(text: str) -> str:
+    """출력에서 채널 토큰과 흔한 비밀값 모양을 가림. 모양이 정해진 것만 가릴 수 있음."""
+    for pattern, shown in _SECRETS:
+        text = pattern.sub(shown, text)
+    return redact(text)
+
+
+def tail_text(data: bytes) -> str:
+    """출력 끝부분: 색·제어 문자를 빼고 비밀값 모양을 가림."""
+    text = data.decode("utf-8", "replace")
+    text = _CONTROL.sub("", _ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n")))
+    text = "".join("" if c not in "\n\t" and unicodedata.category(c) in _HIDDEN else c for c in text)
+    text = "\n".join(redact_output(text).strip("\n").splitlines()[-TAIL_LINES:])
+    return text[-TAIL_CHARS:]
+
+
+def tail(path: Path) -> str:
+    """CLI (stoner run show) 용: 출력 파일의 끝부분."""
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - TAIL_BYTES))
+            return tail_text(f.read())
+    except OSError:
+        return ""
+
+
+def _finish(conn: sqlite3.Connection, pin: Pin, state: str, now: float, exit_code: int | None = None,
+            error: str | None = None, output: Path | None = None) -> None:
+    with conn:
+        conn.execute("UPDATE user_run SET state = ?, finished_at = ?, exit_code = ?, error = ?, "
+                     "output_path = COALESCE(?, output_path) WHERE id = ?",
+                     (state, now, exit_code, error, str(output) if output else None, pin.id))
+        row = conn.execute("SELECT approved_by, approved_ext, started_at FROM user_run WHERE id = ?", (pin.id,)).fetchone()
+        _event(conn, now, pin.id, f"{state}: {pin.path}", path=pin.path, sha256=pin.sha256, state=state, exit_code=exit_code,
+               error=error, requester=pin.requester, approved_by=row[0] if row else None,
+               approved_ext=row[1] if row else None, started_at=row[2] if row else None,
+               output=str(output) if output else None)
+
+
+class _Output:
+    """실행 출력: 실행한 프로세스 묶음만 쓰는 파이프를 listen 이 읽어 기록 파일에 쓰고 끝부분은 메모리에 둠 (재리뷰 2026-11-27 F).
+    기록 파일은 같은 사용자 권한으로 경로로 열어 덧붙일 수 있어서 결과 글의 출력은 파일에서 읽지 않음."""
+
+    def __init__(self, src: int, dst: int):
+        self.src, self.dst = src, dst
+        self.end = bytearray()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._pump, daemon=True)
+        self.thread.start()
+
+    def _pump(self) -> None:
+        try:
+            while chunk := os.read(self.src, 65536):
+                with self.lock:
+                    self.end += chunk
+                    del self.end[:-TAIL_BYTES]
+                view = memoryview(chunk)
+                while view:
+                    try:
+                        view = view[os.write(self.dst, view):]
+                    except OSError:  # 기록 파일에 못 써도 결과 글의 출력은 그대로
+                        break
+        except OSError:
+            pass
+        finally:
+            os.close(self.src)
+            os.close(self.dst)
+
+    def tail(self, wait: float) -> bytes:
+        """지금까지 받은 끝부분. 실행이 끝난 뒤 남은 출력을 wait 초까지 기다림 (백그라운드로 남은 자식이 파이프를 쥐고 있을 수 있음)."""
+        self.thread.join(wait)
+        with self.lock:
+            return bytes(self.end)
+
+
+def _feed(fd: int, data: bytes) -> None:
+    """실행기가 읽을 파이프에 내용을 다 쓰고 닫음. 쓰는 쪽 끝은 listen 만 쥐고 있어 다른 프로세스가 덧붙일 수 없음."""
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except OSError:  # 실행기가 다 읽기 전에 끝남 (제한 시간·중단 포함)
+        pass
+
+
+def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, log=_log, clock=time.time) -> str:
+    """코드를 받은 요청을 실행하고 결과를 승인 전용 대화와 등록한 세션에 알림. 끝난 상태.
+    실행 직전에 원래 파일을 다시 읽어 알림 때 고정한 sha256 과 다르면 실행하지 않음 (등록 뒤 고친 것).
+    실행: `#!` 의 실행기를 직접 띄우고 고정한 바이트를 파이프(/dev/fd/N)로 넘김. 실행할 내용이 파일로 놓이지 않아서
+    확인 뒤·실행 중에 다른 프로세스가 바꾸거나 덧붙일 수 없음."""
+    global _slot
+    with _lock:  # 코드를 받을 때 잡은 자리가 그대로일 때만 (늦게 뜬 스레드가 자리를 비운 뒤 실행하지 않게)
+        slot = _slot if _slot is not None and _slot.id == pin.id and not _slot.started else None
+        if slot:
+            slot.started = True
+    with conn:
+        begun = slot is not None and conn.execute(
+            "UPDATE user_run SET started_at = ? WHERE id = ? AND state = 'running' AND started_at IS NULL",
+            (clock(), pin.id)).rowcount == 1
+    if not begun:
+        log(f"run #{pin.id}: 실행 안 함 (자리가 없거나 이미 닫힌 요청)")
+        with _lock:
+            if slot is not None and _slot is slot:
+                _slot = None
+        return "error"
+    folder = runs_dir() / pin.id
+    out_fd, output = None, None
+
+    def say(text: str) -> None:
+        try:
+            ch.reply(pin.thread_ref, text, reply_to_ext)
+        except ChannelError as e:
+            log(f"run #{pin.id}: {e}")
+
+    def tell(what: str) -> None:
+        with conn:
+            _tell(conn, pin.requester, pin.id, what, clock(), wake=True)
+
+    try:
+        cfg, why = load(conn, pin.channel)
+        try:
+            if cfg is None:
+                raise ValueError(t("원격 실행이 꺼짐 ({why})", why=why))
+            p, _, sha = inspect(cfg, pin.path)
+            if str(p) != pin.path or not hmac.compare_digest(sha, pin.sha256):
+                raise ValueError(t("등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})", old=pin.sha256[:16], new=sha[:16]))
+            if not hmac.compare_digest(hashlib.sha256(pin.content).hexdigest(), pin.sha256):
+                raise ValueError(t("등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})", old=pin.sha256[:16], new="?"))
+            argv = interpreter(pin.content)
+        except ValueError as e:
+            _finish(conn, pin, "refused", clock(), error=str(e))
+            say(t("🚫 #{id} 실행 안 함: {why}", id=pin.id, why=e))
+            tell(t("실행 안 됨 — 요청 거부: {why}", why=e))
+            log(f"run #{pin.id} → refused: {e}")
+            return "refused"
+        started = clock()
+        script_r = feed_w = out_r = out_w = None
+        try:
+            out_fd, output = _new_file(folder, "output.log")
+            script_r, feed_w = os.pipe()
+            out_r, out_w = os.pipe()
+            proc = subprocess.Popen([*argv, f"/dev/fd/{script_r}"], pass_fds=(script_r,), cwd=str(Path(pin.path).parent),
+                                    env=child_env(pin), stdin=subprocess.DEVNULL, stdout=out_w, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        except OSError as e:
+            for fd in (script_r, feed_w, out_r, out_w):
+                if fd is not None:
+                    os.close(fd)
+            _finish(conn, pin, "error", clock(), error=str(e), output=output)
+            say(t("⚠️ #{id} 실행 못 함: {why}", id=pin.id, why=e))
+            tell(t("실행 안 됨 — 요청 거부: {why}", why=e))
+            log(f"run #{pin.id} → error: {e}")
+            return "error"
+        os.close(script_r)
+        os.close(out_w)
+        threading.Thread(target=_feed, args=(feed_w, pin.content), daemon=True).start()
+        captured = _Output(out_r, os.dup(out_fd))
+        with _lock:
+            slot.proc = proc
+        with conn:
+            conn.execute("UPDATE user_run SET pid = ?, output_path = ? WHERE id = ?", (proc.pid, str(output), pin.id))
+        log(f"run #{pin.id} 실행: {pin.path} sha256 {pin.sha256[:16]} pid {proc.pid}")
+        timed_out = False
+        try:
+            code = proc.wait(cfg.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill(proc, signal.SIGTERM)
+            try:
+                proc.wait(KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
+        if timed_out or slot.stopped:  # 멈추게 한 실행: 묶음에 남은 자식까지 끝냄 (스스로 끝난 실행의 자식은 그대로 둠)
+            _kill(proc, signal.SIGKILL)
+            code = proc.wait()
+        elapsed = clock() - started
+        sec = _dur(elapsed) if elapsed >= 120 else f"{elapsed:.1f}s"
+        if timed_out:
+            state, line = "timeout", t("⏱ #{id} 제한 시간({limit}) 넘어 중단 · {sec}", id=pin.id, limit=_dur(cfg.timeout), sec=sec)
+        elif slot.stopped and code != 0:
+            state, line = "stopped", t("⏹ #{id} 사용자가 중단 · {sec}", id=pin.id, sec=sec)
+        elif code == 0:
+            state, line = "done", t("✅ #{id} 끝남 · 종료 코드 0 · {sec}", id=pin.id, sec=sec)
+        else:
+            state, line = "failed", t("❌ #{id} 실패 · 종료 코드 {code} · {sec}", id=pin.id, code=code, sec=sec)
+        _finish(conn, pin, state, clock(), exit_code=code, output=output)
+        # 출력은 listen 이 파이프에서 받은 것 (기록 파일은 다른 프로세스가 덧붙일 수 있어 다시 읽지 않음)
+        shown = tail_text(captured.tail(OUTPUT_WAIT)) or t("(출력 없음)")
+        where = t("전체 출력: `{log}`", log=_plain(str(output)))
+        try:
+            many = crowd(ch, pin.thread_ref)
+        except ChannelError as e:
+            many = str(e)
+        if many:  # 알린 뒤 대화에 다른 사람이 들어옴 → 출력은 올리지 않음
+            say("\n".join([line, t("출력은 올리지 않음: {why}", why=many), where]))
+        else:
+            say("\n".join([line, _fence(shown), where]))
+        if pin.tell_output:
+            tell(t("사용자가 승인해 실행함: {result}\n출력 끝부분:\n{tail}\n전체 출력: {log}", result=line, tail=shown[-1200:],
+                   log=output))
+        else:
+            tell(t("사용자가 승인해 실행함: {result}\n(출력은 이 세션에 보내지 않음: --no-output 으로 등록함)", result=line))
+        log(f"run #{pin.id} → {state} (exit {code})")
+        return state
+    finally:
+        if out_fd is not None:
+            os.close(out_fd)
+        with _lock:
+            if _slot is slot:
+                _slot = None
+
+
+def _run_thread(channel: str, pin: Pin, reply_to_ext: str | None, log) -> None:
+    global _slot
+    try:
+        from stoner import channels
+        conn = store.connect()
+        execute(conn, channels.get(channel, conn), pin, reply_to_ext, log)
+    except Exception as e:  # 실행 스레드가 죽어도 listen 은 계속 돎
+        log(f"run #{pin.id} error: {type(e).__name__}: {e}")
+        with _lock:
+            if _slot and _slot.id == pin.id:
+                _slot = None
+
+
+def start_claimed(channel: str, done, log=_log) -> None:
+    """받기 한 회차(ingress.step) 뒤: 이번에 코드가 맞은 요청을 실행 스레드로 넘김. 넘겨받는 것은 메모리의 Pin 뿐."""
+    for m, r in done:
+        pin = getattr(r, "run", None)
+        if isinstance(pin, Pin):
+            threading.Thread(target=_run_thread, args=(channel, pin, m.external_id, log), daemon=True).start()
+
+
+# ---------- 설정 승인 (터미널) ----------
+
+def at_terminal() -> bool:
+    """입력·출력·오류가 모두 터미널에 붙어 있음 (파이프·파일로 돌린 호출은 아님)."""
+    return all(f is not None and f.isatty() for f in (sys.stdin, sys.stdout, sys.stderr))
+
+
+def confirm(key: str, value: str) -> bool:
+    """run_* 설정 값을 승인 기록으로 남겨도 되는지: 터미널에서 값을 보여 주고 화면의 숫자를 따라 치게 함.
+    터미널이 아니거나 입력이 없거나 틀리면 False.
+    실수와 단순한 주입(파이프·`script` 로 감싼 호출)을 막는 정도임: 같은 사용자 권한으로 pty 를 직접 다루거나 실제 터미널에
+    키를 넣는 프로세스는 통과할 수 있음 (규격의 한계)."""
+    if not at_terminal():
+        return False
+    number = f"{secrets.randbelow(10 ** 4):04d}"
+    print(f"{key} = {value or '-'}")
+    try:
+        typed = input(t("이 값으로 원격 실행 설정을 승인하려면 {number} 입력: ", number=number))
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return hmac.compare_digest(typed.strip().encode(), number.encode())
+
+
+def forget_approval(conn: sqlite3.Connection, key: str) -> None:
+    """승인 기록을 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게). 커밋은 부른 쪽."""
+    conn.execute("DELETE FROM setting WHERE key = ?", (f"{key}_approved",))
+
+
+# ---------- CLI ----------
+
+def status_line(conn: sqlite3.Connection) -> str:
+    cfg, why = load(conn)
+    if cfg is None:
+        return t("원격 실행: 쓸 수 없음 — {why}", why=why)
+    return t("원격 실행: 켜짐 · 승인 대화 {chat} · 폴더 {dirs} · 승인 사용자 {users}", chat=f"{cfg.channel}:{cfg.chat}",
+             dirs=", ".join(map(str, cfg.dirs)), users=", ".join(sorted(cfg.users)))
+
+
+def _line(r: dict) -> str:
+    when = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"]))
+    result = "" if r["exit_code"] is None else f" exit {r['exit_code']}"
+    return f"#{r['id']} {when} [{r['state']}{result}] {r['path']}  sha256 {r['sha256'][:16]}  ← {r['requester'][:8]}"
+
+
+def add_parser(sub, duration) -> None:
+    rn = sub.add_parser("run", help=t("사용자 승인 원격 실행: 스크립트를 등록하면 사용자가 채널의 승인 전용 대화에 코드를 입력해야 "
+                                      "stoner listen 이 실행 (모델을 거치지 않음)"))
+    rs = rn.add_subparsers(dest="run_cmd", required=True)
+    rq = rs.add_parser("request", help=t("스크립트 등록 (실행은 사용자 승인 뒤 listen 이 함)"))
+    rq.add_argument("path", help=t("허용 폴더(run_dirs) 안의 스크립트 경로"))
+    rq.add_argument("--summary", required=True, help=t("무엇을 왜 실행하는지 한 줄 (채널에 '에이전트가 쓴 요약' 으로 보임)"))
+    rq.add_argument("--ttl", type=duration, metavar="30m", help=t("요청 유효 시간 (예: 30m, 설정 run_ttl_sec 보다 길게는 안 됨)"))
+    rq.add_argument("--no-output", action="store_true",
+                    help=t("결과(종료 코드)만 이 세션에 알리고 출력은 보내지 않음 (출력에 비밀값이 나올 수 있을 때)"))
+    rq.add_argument("--from", dest="sender", help=t("등록하는 세션 ID (기본: 현재 세션)"))
+    ls = rs.add_parser("list", help=t("실행 요청 목록 (열린 것, --all 은 끝난 것까지)"))
+    ls.add_argument("--all", action="store_true", help=t("끝난 요청까지"))
+    sh = rs.add_parser("show", help=t("요청 한 건 상세 (상태·승인·결과·출력 끝부분)"))
+    sh.add_argument("id")
+    cn = rs.add_parser("cancel", help=t("열린 요청 취소"))
+    cn.add_argument("id")
+
+
+def main(args) -> None:
+    conn = store.connect()
+    now = time.time()
+    if args.run_cmd == "request":
+        sender = args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID") or "user"
+        try:
+            with conn:
+                run_id = request(conn, args.path, args.summary, sender, now, args.ttl, tell_output=not args.no_output)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        print(t("#{id} 등록함. stoner listen 이 승인 전용 대화에 내용과 코드를 올림 — 실행은 사용자가 그 대화에 코드를 입력해야만 됨 "
+                "(에이전트는 코드를 볼 수 없고 실행을 시작할 수 없음). 결과는 이 세션으로 알려 줌", id=run_id))
+    elif args.run_cmd == "list":
+        print(status_line(conn))
+        rows = _rows(conn, "1 = 1 ORDER BY created_at DESC LIMIT 50" if args.all
+                     else "state IN ('requested', 'announced', 'running') ORDER BY created_at DESC")
+        print("\n".join(map(_line, rows)) or t("실행 요청 없음"))
+    elif args.run_cmd == "show":
+        rows = _rows(conn, "id = ?", (args.id.lstrip("#"),))
+        if not rows:
+            raise SystemExit(t("실행 요청 #{id} 없음", id=args.id.lstrip("#")))
+        r = rows[0]
+        print(_line(r))
+        for key in ("summary", "sha256", "expires_at", "announced_at", "approved_by", "approved_at", "approved_ext",
+                    "started_at", "finished_at", "pid", "exit_code", "error", "output_path"):
+            value = r[key]
+            if value is None:
+                continue
+            if key.endswith("_at"):
+                value = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value))
+            print(f"  {key}: {value}")
+        if r["output_path"] and (shown := tail(Path(r["output_path"]))):
+            print(shown)
+    elif args.run_cmd == "cancel":
+        with conn:
+            done = cancel(conn, args.id, now, source="cli")
+        if not done:
+            raise SystemExit(t("#{id} 열린 요청 아님", id=args.id.lstrip("#")))
+        print(t("#{id} 취소함", id=args.id.lstrip("#")))

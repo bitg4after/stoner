@@ -1,0 +1,215 @@
+"""무응답 세션 감시 (docs/spec/watchdog-v1.md)."""
+import os
+
+import pytest
+
+from stoner import adapters, hook, ingress, mailbox, store, watchdog
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    calls = {"cmux": [], "paste": [], "unhibernate": [], "screen": None, "surface": None}
+    monkeypatch.setattr(adapters, "cmux_message", lambda s, text: calls["cmux"].append((s, text)) or True)
+    monkeypatch.setattr(adapters, "cmux_locate", lambda s: {"window": "w", "workspace": "ws", "title": ""})
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda s, text: calls["paste"].append(s) or True)
+    monkeypatch.setattr(watchdog, "cmux_unhibernate", lambda s: calls["unhibernate"].append(s) or True)
+    monkeypatch.setattr(watchdog, "screen", lambda s: calls["screen"])
+    monkeypatch.setattr(watchdog, "locate_surface", lambda s: calls["surface"])
+    return calls
+
+
+@pytest.fixture
+def conn(calls):
+    return store.connect()
+
+
+def session(conn, sid, now=10.0, alive=True, surface=None, title=None):
+    hook.handle("claude", {"session_id": sid, "hook_event_name": "SessionStart", "cwd": "/tmp"}, now)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, cmux_surface = ?, title = ?, last_seen_at = ? "
+                     "WHERE session_id = ?", (os.getpid() if alive else None, surface, title, now, sid))
+        if not alive:
+            conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
+
+
+def send(conn, to, now, sender="disp", kind="handoff"):
+    with conn:
+        return mailbox.send(conn, kind=kind, sender=sender, to_type="session", to_value=to, body="일해 줘", now=now,
+                            priority="wake")
+
+
+def check(conn, now):
+    return watchdog.check(conn, now)
+
+
+def test_waiter_clears_its_mark_when_time_runs_out(conn):
+    session(conn, "s1")
+    assert adapters.wait_and_wake("s1", timeout_sec=adapters.WAIT_MARGIN_SEC, poll=0.01) == 0
+    assert conn.execute("SELECT waiter_token, waiter_until FROM agent_session WHERE session_id = 's1'").fetchone() \
+        == (None, None)
+
+
+def test_waiter_keeps_a_newer_waiters_mark(conn, monkeypatch):
+    session(conn, "s1")
+    sleeps = []
+
+    def newer_waiter(_):  # 첫 확인 뒤 새 대기자가 표시를 바꿈 → 옛 대기자는 그 표시를 지우면 안 됨
+        sleeps.append(1)
+        with conn:
+            conn.execute("UPDATE agent_session SET waiter_token = 'newer', waiter_until = 1e12 WHERE session_id = 's1'")
+
+    monkeypatch.setattr(adapters.time, "sleep", newer_waiter)
+    assert adapters.wait_and_wake("s1", timeout_sec=3600, poll=0.01) == 0
+    assert sleeps == [1]
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 's1'").fetchone()[0] == "newer"
+
+
+def test_idle_session_without_waiter_is_woken_twice_then_alerted_once(conn, calls):
+    session(conn, "disp")
+    session(conn, "s1", surface="SURF", title="Airflow PR")
+    calls["surface"] = "SURF"
+    mid = send(conn, "s1", 100.0)
+    assert check(conn, 104.0) == []                      # 5초 전: 대기자가 가져갈 시간
+    assert check(conn, 105.0) == [] and len(calls["cmux"]) == 1
+    assert calls["cmux"][0][0] == "SURF" and "stoner inbox" in calls["cmux"][0][1]
+    assert "일해 줘" not in calls["cmux"][0][1]       # 본문은 넣지 않음
+    assert check(conn, 108.0) == [] and len(calls["cmux"]) == 1
+    assert check(conn, 110.0) == [] and len(calls["cmux"]) == 2
+    assert check(conn, 119.0) == []
+    (alert,) = check(conn, 120.0)
+    assert alert.message_id == mid
+    assert "Airflow PR (s1)" in alert.text and "깨울 대기자 없음" in alert.text and f"#{mid}" in alert.text
+    assert "wake_terminal on" in alert.text and calls["paste"] == []
+    told = conn.execute("SELECT kind, sender, priority, body FROM message WHERE to_value = 'disp'").fetchall()
+    assert len(told) == 1 and told[0][:3] == ("event", "stoner", "normal") and "세션 무응답" in told[0][3]
+    assert check(conn, 200.0) == [] and len(calls["cmux"]) == 2  # 한 번만
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "s1", "hook-inject", 210.0)
+    (back,) = check(conn, 211.0)
+    assert "✅ Airflow PR (s1)" in back.text
+    assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 0
+
+
+def test_busy_session_is_not_judged(conn, calls):
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    send(conn, "s1", 100.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = 98 WHERE session_id = 's1'")
+    assert check(conn, 130.0) == [] and calls["cmux"] == []  # 최근 hook 활동 → 다음 hook 에서 받음
+    calls["screen"] = "✻ Thinking… (esc to interrupt)"
+    assert check(conn, 300.0) == [] and calls["cmux"] == []  # 오래 생각 중이어도 화면이 작업 중
+    calls["screen"] = "❯ "
+    check(conn, 301.0)
+    assert len(calls["cmux"]) == 1
+
+
+def test_live_waiter_gets_a_grace_and_ended_session_is_alerted_at_once(conn):
+    session(conn, "s1")
+    with conn:
+        conn.execute("UPDATE agent_session SET waiter_token = 'abc', waiter_until = 1e12 WHERE session_id = 's1'")
+    send(conn, "s1", 100.0)
+    assert check(conn, 103.0) == []
+    session(conn, "gone", alive=False)
+    send(conn, "gone", 100.0)
+    alerts = check(conn, 105.0)
+    assert len(alerts) == 1 and "세션 종료됨" in alerts[0].text and "claude --resume gone" in alerts[0].text
+
+
+def test_ended_session_in_cmux_tab_is_unhibernated_first(conn, calls):
+    session(conn, "s1", alive=False, surface="SURF")
+    send(conn, "s1", 100.0)
+    assert check(conn, 105.0) == [] and calls["unhibernate"] == ["SURF"]
+    assert calls["cmux"] == []
+
+
+def test_missing_surface_is_found_by_tty_and_terminal_wake_is_opt_in(conn, calls):
+    session(conn, "s1")
+    calls["surface"] = "FOUND"
+    with conn:
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "on")
+    send(conn, "s1", 100.0)
+    check(conn, 105.0)
+    assert conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()[0] == "FOUND"
+    assert calls["paste"] == ["FOUND"] and calls["cmux"][0][0] == "FOUND"
+
+
+def test_live_session_is_woken_in_tty_tab_not_recorded_surface(conn, calls):
+    session(conn, "s1", surface="INHERITED")  # herdr 안 세션 등은 바깥 탭 값을 물려받음
+    calls["surface"] = "REAL"
+    send(conn, "s1", 100.0)
+    check(conn, 105.0)
+    assert [s for s, _ in calls["cmux"]] == ["REAL"]
+    assert conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()[0] == "INHERITED"
+
+
+def test_settings_change_timing(conn, calls):
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    with conn:
+        store.set_setting(conn, "watchdog_wake_sec", "1")
+        store.set_setting(conn, "watchdog_alert_sec", "2")
+    send(conn, "s1", 100.0)
+    check(conn, 101.0)
+    check(conn, 102.0)
+    assert len(calls["cmux"]) == 2
+    assert len(check(conn, 104.0)) == 1
+
+
+def test_delivered_handoff_without_ack_or_reply_is_alerted_once(conn):
+    session(conn, "disp")
+    session(conn, "s1")
+    a, b, c = (send(conn, "s1", 100.0) for _ in range(3))
+    with conn:
+        mailbox.mark_delivered(conn, [a, b, c], "s1", "hook-inject", 100.0)
+        mailbox.ack(conn, b, "s1", 200.0)
+        mailbox.send(conn, kind="reply", sender="s1", to_type="session", to_value="disp", body="ok", now=300.0,
+                     reply_to=c)
+    assert check(conn, 100.0 + 1799) == []
+    (alert,) = check(conn, 100.0 + 1800)
+    assert f"#{a}" in alert.text and "30분째" in alert.text
+    assert check(conn, 5000.0) == []
+    with conn:
+        store.set_setting(conn, "watchdog_stall_sec", "0")
+
+
+def test_listen_sends_one_channel_message_per_round_and_skips_dispatcher(conn, monkeypatch):
+    session(conn, "disp")
+    with conn:
+        ingress.assign(conn, "disp", 50.0)
+    session(conn, "gone1", alive=False)
+    session(conn, "gone2", alive=False)
+    send(conn, "gone1", 100.0)
+    send(conn, "gone2", 100.0)
+    send(conn, "disp", 100.0, sender="stoner")
+    sent = []
+    monkeypatch.setattr(ingress, "notify", lambda c, ch, mid, text, log: sent.append(text))
+    ingress.watch(conn, None, 105.0, log=lambda *_: None)
+    # 살아 있는 dispatcher 가 있으면 채널 대신 dispatcher 에 한 건 (사용자에게 요약해 전함)
+    told = [r[0] for r in conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'disp' "
+                                       "AND body LIKE '[stoner 알림%'")]
+    assert sent == [] and len(told) == 1 and "gone1" in told[0] and "gone2" in told[0] and "(disp)" not in told[0]
+    with conn:
+        store.set_setting(conn, "remote_via_dispatcher", "off")
+        conn.execute("DELETE FROM watchdog")
+    ingress.watch(conn, None, 105.0, log=lambda *_: None)
+    assert len(sent) == 1 and "gone1" in sent[0] and "gone2" in sent[0] and "(disp)" not in sent[0]
+
+
+def test_new_message_after_alert_starts_over(conn, calls):
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    send(conn, "s1", 100.0)
+    for now in (105.0, 110.0):
+        check(conn, now)
+    assert len(check(conn, 120.0)) == 1 and len(calls["cmux"]) == 2
+    assert check(conn, 300.0) == []                        # 같은 메시지로는 다시 안 알림
+    send(conn, "s1", 400.0)                                # 옛 메시지가 남은 채로 새 메시지
+    check(conn, 400.0)
+    assert len(calls["cmux"]) == 3                         # 다시 깨움
+    check(conn, 405.0)
+    assert len(calls["cmux"]) == 4
+    (alert,) = check(conn, 415.0)
+    assert "메시지 2건" in alert.text

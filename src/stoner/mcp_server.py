@@ -1,0 +1,172 @@
+"""stoner MCP 서버 (stdio, JSON-RPC 2.0). Claude·Codex 가 공통으로 쓰는 에이전트용 API.
+의존성 없이 MCP 의 최소 메서드(initialize, tools/list, tools/call)만 구현."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from stoner import adapters, agents, mailbox, remote, report, shared, store
+
+PROTOCOL_VERSION = "2025-06-18"
+ROOT = store.work_root()
+
+t = shared.text
+
+
+def tools() -> list[dict]:
+    """도구 정의는 shared/mcp_tools.json (Rust stoner-mcp 와 같은 정본)."""
+    return shared.mcp_tools()
+
+
+def _session(args: dict) -> str | None:
+    return args.get("session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
+def _who(conn, now) -> str:
+    rows = conn.execute(
+        "SELECT s.session_id, s.agent, s.agent_version, s.env_stack, s.pid, s.ended_at, s.last_seen_at, "
+        "GROUP_CONCAT(w.worktree_path, ', ') FROM agent_session s "
+        "LEFT JOIN session_worktree w USING (session_id) GROUP BY s.session_id ORDER BY s.last_seen_at DESC").fetchall()
+    live = agents.live_sessions()
+    ids = store.live_ids(conn, live)
+    lines = []
+    for sid, agent, version, env, pid, ended, seen, paths in rows:
+        if store.is_live(live, ids, agent, sid, ended, pid):
+            short = ", ".join(p.removeprefix(ROOT + "/") for p in (paths or "").split(", ") if p)
+            lines.append(f"{sid}  {agent} {version or '?'} ({env or '-'})  {report.ago(seen, now)}  {short}")
+    return "\n".join(lines) or t("mcp.no_live")
+
+
+def call(name: str, args: dict) -> str:
+    conn = store.connect()
+    now = time.time()
+    try:
+        if name == "status":
+            return report.status(conn, now, ROOT, args.get("ticket"))
+        if name == "who":
+            return _who(conn, now)
+        if name == "send":
+            sender = _session(args) or "user"
+            kind, to = args.get("kind", "event"), args["to"]
+            to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
+            ticket = args.get("ticket")
+            if args.get("reply_to"):
+                target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
+                if not target:
+                    return t("mcp.reply_denied", id=args["reply_to"])
+                kind, (to_type, to_value, orig_ticket) = "reply", target
+                ticket = ticket or orig_ticket
+            if to_type == "new":
+                from stoner import ingress
+                if args.get("asks"):
+                    raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
+                msg_id, report = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
+                                                  subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
+                                                  engine=args.get("engine", "claude"), model=args.get("model"))
+                return t("mcp.sent", id=msg_id) + "\n" + report
+            if "engine" in args or "model" in args:
+                raise ValueError("engine and model require to=new")
+            r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
+            with conn:
+                msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
+                                      body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
+                                      refs=args.get("refs", []), reply_to=args.get("reply_to"))
+                remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
+                pushed = adapters.push(conn, now)
+            return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
+                    + (f"\n{r.notice}" if r.notice else ""))
+        if name == "report":
+            import contextlib
+            import io
+            from datetime import date
+            from pathlib import Path
+            from stoner import digest
+            kind = args["kind"]
+            out = str(store.data_dir() / "reports" / f"{kind}-{{date}}.html")
+            with contextlib.redirect_stdout(io.StringIO()) as printed:  # stdout 은 MCP 통신선이라 막음
+                data = digest.run(kind, date.today(), bool(args.get("prev")), "html", out, False,
+                                  summarize=bool(args.get("summarize")), open_=bool(args.get("open")))
+            path = next((line.split(": ", 1)[1] for line in printed.getvalue().splitlines() if ": /" in line), "")
+            return t("mcp.report_html", path=path) + "\n\n" + digest.render_work_markdown(data)
+        if name in ("memo", "memos", "memo_done", "memo_edit"):
+            from stoner import memo
+            until = memo.parse_until(args["until"], now) if args.get("until") else None
+            fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
+            if name == "memo":
+                mid = memo.add(conn, args["body"], now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
+                               **fields)
+                return t("mcp.memo_saved") + "\n" + memo.line(memo.get(conn, mid), now, ROOT)
+            if name == "memo_edit":
+                return t("mcp.memo_updated") + "\n" + memo.line(
+                    memo.edit(conn, int(args["id"]), args["body"], now=now, **fields), now, ROOT)
+            if name == "memo_done":
+                return memo.line(memo.done(conn, int(args["id"]), now, undo=bool(args.get("undo")),
+                                           source=fields["source"], until=until), now, ROOT)
+            if args.get("by_kind"):
+                return memo.by_kind(conn, now, ROOT, ticket=args.get("ticket"))
+            rows = memo.find(conn, include_done=bool(args.get("include_done")), unit=args.get("ticket"),
+                             query=args.get("query"), kind=args.get("kind") or None)
+            return memo.listing(rows, now, ROOT, indent="      ") or t("mcp.memo_none")
+        if name == "search":
+            from stoner import search
+            hits = search.find(args["query"], days=args.get("days"), agent=args.get("agent"), limit=args.get("limit") or 20)
+            return search.render(hits, now)
+        if name == "inbox":
+            sid = _session(args)
+            if not sid:
+                return t("mcp.session_required")
+            items = mailbox.inbox(conn, sid)
+            marks = {m.id: f"{mk[0]}\n{mk[1]}" for m, _, _ in items if (mk := mailbox.user_mark(conn, m))}
+            return "\n".join(
+                f"#{m.id} [{m.kind}/{m.state}] {t('mcp.read') if acked else t('mcp.unread')} from {m.sender} · "
+                f"{m.subject or ''}{marks.get(m.id, '')}\n    {m.body}" for m, _, acked in items) or t("mcp.inbox_empty")
+        if name == "ack":
+            sid = _session(args)
+            if not sid:
+                return t("mcp.session_required")
+            with conn:
+                mailbox.ack(conn, args["id"], sid, now, args.get("state"))
+            return t("mcp.acked", id=args["id"]) + (f" → {args['state']}" if args.get("state") else "")
+        raise KeyError(name)
+    finally:
+        conn.close()
+
+
+def handle(req: dict) -> dict | None:
+    method, rid = req.get("method"), req.get("id")
+    if rid is None:  # notification (notifications/initialized 등)
+        return None
+    if method == "initialize":
+        result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "stoner", "version": "0.0.1"},
+                  "instructions": t("mcp.instructions")}
+    elif method == "tools/list":
+        result = {"tools": tools()}
+    elif method == "tools/call":
+        params = req.get("params") or {}
+        try:
+            text, is_error = call(params.get("name"), params.get("arguments") or {}), False
+        except KeyError as e:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": t("mcp.unknown", e=e)}}
+        except Exception as e:  # 도구 실패는 결과로 돌려줌
+            text, is_error = t("mcp.error", e=e), True
+        result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+    elif method == "ping":
+        result = {}
+    else:
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": t("mcp.unsupported", method=method)}}
+    return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
+def main() -> None:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            resp = handle(json.loads(line))
+        except json.JSONDecodeError:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()

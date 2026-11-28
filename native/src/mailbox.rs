@@ -1,0 +1,295 @@
+//! mailbox.py 의 수신 판정·전달 기록·render 와 hook._may_have_mail. 규격: docs/spec/message-v1.md
+use crate::{py, text, Delegate};
+use regex::Regex;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+pub struct Message {
+    pub id: String,
+    pub kind: String,
+    pub sender: String,
+    pub to_type: String,
+    pub to_value: Option<String>,
+    pub ticket_key: Option<String>,
+    pub subject: Option<String>,
+    pub body: String,
+    pub refs: Vec<String>,
+    pub priority: String,
+    pub state: String,
+}
+
+/// git_scan.TICKET_RE. \b·\d 는 Python 처럼 유니코드 기준
+fn ticket_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Z][A-Z0-9]+-\d+)\b").expect("ticket regex"))
+}
+
+pub fn extract_ticket(text: &str) -> Option<String> {
+    ticket_re().captures(text).map(|c| c[1].to_string())
+}
+
+/// json.loads(refs or "[]"). 문자열 목록·null 이 아닌 값은 Python 이 다르게 다루므로(문자열이면 글자 단위로 이음 등) 넘김
+pub fn parse_refs(raw: Option<String>) -> Result<Vec<String>, Delegate> {
+    let raw = raw.filter(|s| !s.is_empty()).unwrap_or_else(|| "[]".into());
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Null) => Ok(vec![]),
+        Ok(Value::Array(items)) => items
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => Ok(s),
+                _ => crate::delegate("refs 항목이 문자열이 아님"),
+            })
+            .collect(),
+        _ => crate::delegate("refs 가 JSON 목록이 아님"),
+    }
+}
+
+/// mailbox.pending_for: 이 세션이 아직 전달받지 않은, 만료 전 메시지
+pub fn pending_for(
+    conn: &Connection,
+    session_id: &str,
+    now: f64,
+) -> Result<Vec<Message>, Delegate> {
+    let agent: Option<String> = conn
+        .query_row(
+            "SELECT agent FROM agent_session WHERE session_id = ?",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(agent) = agent else {
+        return Ok(vec![]);
+    };
+    let worktrees: BTreeSet<String> = conn
+        .prepare("SELECT worktree_path FROM session_worktree WHERE session_id = ?")?
+        .query_map([session_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut tickets: BTreeSet<String> =
+        worktrees.iter().filter_map(|w| extract_ticket(w)).collect();
+    if !worktrees.is_empty() {
+        let marks = vec!["?"; worktrees.len()].join(",");
+        let sql = format!("SELECT work_unit_id FROM worktree WHERE path IN ({marks}) AND work_unit_id NOT LIKE 'untracked:%'");
+        let found: Vec<String> = conn
+            .prepare(&sql)?
+            .query_map(params_from_iter(worktrees.iter()), |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        tickets.extend(found);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, state FROM message m \
+         WHERE (expires_at IS NULL OR expires_at > ?) \
+         AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) \
+         AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) ORDER BY created_at",
+    )?;
+    // mailbox.pending_for: 도구 제한 hook 이 없는 에이전트는 다른 사람의 요청 표시가 붙은 메시지를 받지 않음
+    let rows = stmt.query_map(params![now, session_id, agent], |r| {
+        Ok((
+            Message {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                sender: r.get(2)?,
+                to_type: r.get(3)?,
+                to_value: r.get(4)?,
+                ticket_key: r.get(5)?,
+                subject: r.get(6)?,
+                body: r.get(7)?,
+                refs: vec![],
+                priority: r.get(9)?,
+                state: r.get(10)?,
+            },
+            r.get::<_, Option<String>>(8)?,
+        ))
+    })?;
+    let mut out = vec![];
+    for row in rows {
+        let (mut m, refs) = row?;
+        // Python 은 수신자 판정 전에 모든 행의 refs 를 읽음 (깨진 refs 가 있으면 그 자리에서 실패)
+        m.refs = parse_refs(refs)?;
+        let v = m.to_value.as_deref();
+        let matched = m.sender != session_id
+            && match m.to_type.as_str() {
+                "session" => v == Some(session_id),
+                "ticket" => v.is_some_and(|v| tickets.contains(v)),
+                "worktree" => v.is_some_and(|v| worktrees.contains(v)),
+                "agent" => v == Some(agent.as_str()),
+                "broadcast" => true,
+                _ => false,
+            };
+        if matched {
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// hook._may_have_mail: 받을 수도 있는 메시지가 있는지 SQL 로 넉넉하게 봄 (정확한 판정은 pending_for)
+pub fn may_have_mail(conn: &Connection, session_id: &str, now: f64) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM message m WHERE (m.expires_at IS NULL OR m.expires_at > ?2) AND m.sender != ?1 \
+             AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?1) AND ( \
+              m.to_type = 'broadcast' \
+              OR (m.to_type = 'session' AND m.to_value = ?1) \
+              OR (m.to_type = 'agent' AND m.to_value = (SELECT agent FROM agent_session WHERE session_id = ?1)) \
+              OR (m.to_type IN ('worktree', 'ticket') AND EXISTS (SELECT 1 FROM session_worktree sw \
+                  LEFT JOIN worktree w ON w.path = sw.worktree_path WHERE sw.session_id = ?1 AND ( \
+                  sw.worktree_path = m.to_value OR w.work_unit_id = m.to_value \
+                  OR (m.to_type = 'ticket' AND instr(sw.worktree_path, m.to_value) > 0)))) \
+             ) LIMIT 1",
+            params![session_id, now],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// mailbox.wake_eligible
+pub fn wake_eligible(m: &Message) -> bool {
+    m.priority == "wake" || m.kind == "handoff" || m.kind == "reply"
+}
+
+/// mailbox.mark_delivered
+pub fn mark_delivered(
+    conn: &Connection,
+    messages: &[Message],
+    session_id: &str,
+    adapter: &str,
+    now: f64,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO delivery (message_id, session_id, adapter, status, delivered_at) VALUES (?, ?, ?, 'delivered', ?)",
+    )?;
+    for m in messages {
+        stmt.execute(params![m.id, session_id, adapter, now])?;
+    }
+    Ok(())
+}
+
+const USER_TEXT_MAX: usize = 500;
+
+/// mailbox.user_request: dispatcher 가 넘긴 handoff 의 refs 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문)
+pub fn user_request(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    refs: &[String],
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    if kind != "handoff" || refs.is_empty() {
+        return Ok(None);
+    }
+    let me = crate::db::resolve_session(conn, sender)?;
+    let dispatcher = conn
+        .query_row(
+            "SELECT 1 FROM (SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role \
+             WHERE role = 'dispatcher') WHERE session_id IN (?, ?)",
+            params![sender, me],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if dispatcher.is_none() {
+        return Ok(None);
+    }
+    for r in refs {
+        let mid = r.strip_prefix('#').unwrap_or(r);
+        let row: Option<(Option<String>, String, String, String)> = conn
+            .query_row(
+                "SELECT o.to_value, i.channel, i.author_id, i.text FROM message o JOIN inbound i ON i.message_id = o.id \
+                 WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+                [mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((to_value, channel, author, text)) = row else {
+            continue;
+        };
+        if crate::db::resolve_session(conn, to_value.as_deref().unwrap_or_default())? != me {
+            continue;
+        }
+        // ingress.allowed_users
+        let allowed =
+            crate::db::get_setting(conn, &format!("{channel}_allowed_users"))?.unwrap_or_default();
+        if allowed
+            .replace(' ', ",")
+            .split(',')
+            .map(py::strip)
+            .any(|u| !u.is_empty() && u == author)
+        {
+            return Ok(Some((channel, mid.to_string(), text)));
+        }
+    }
+    Ok(None)
+}
+
+/// mailbox.user_mark: (머리줄 끝에 붙일 표시, 원문 줄)
+pub fn user_mark(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    refs: &[String],
+    en: bool,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let Some((channel, id, orig)) = user_request(conn, kind, sender, refs)? else {
+        return Ok(None);
+    };
+    let cut = if orig.chars().count() > USER_TEXT_MAX {
+        "…"
+    } else {
+        ""
+    };
+    let quoted = py::dumps(&Value::String(orig.chars().take(USER_TEXT_MAX).collect())) + cut;
+    Ok(Some((
+        format!(
+            " · {}",
+            text::text(
+                "mailbox.user_request",
+                en,
+                &[("channel", &channel), ("id", &id)]
+            )
+        ),
+        text::text("mailbox.user_text", en, &[("text", &quoted)]),
+    )))
+}
+
+/// mailbox.render (conn 이 있을 때)
+pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
+    let mut lines = vec![text::text(
+        "mailbox.header",
+        en,
+        &[("n", &messages.len().to_string())],
+    )];
+    for m in messages {
+        let state = if m.kind == "handoff" {
+            format!("/{}", m.state)
+        } else {
+            String::new()
+        };
+        let mut head = format!("- #{} [{}{}] from {}", m.id, m.kind, state, m.sender);
+        for extra in [&m.ticket_key, &m.subject]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+        {
+            head += &format!(" · {extra}");
+        }
+        let mark = user_mark(conn, &m.kind, &m.sender, &m.refs, en)?;
+        if let Some((suffix, _)) = &mark {
+            head += suffix;
+        }
+        lines.push(head);
+        if let Some((_, line)) = mark {
+            lines.push(line);
+        }
+        lines.extend(
+            py::splitlines(&m.body)
+                .into_iter()
+                .map(|l| format!("    {l}")),
+        );
+        if !m.refs.is_empty() {
+            lines.push(format!("    refs: {}", m.refs.join(", ")));
+        }
+    }
+    lines.push(text::text("mailbox.footer", en, &[]));
+    Ok(lines.join("\n"))
+}

@@ -1,0 +1,87 @@
+# 보안 방식
+
+[English](security.md) · **한국어**
+
+stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 사이에 있음. 이 문서는 무엇을 믿고, 나머지는 어떻게 다루는지를 한곳에 모음. 자세한 규칙은 절마다 링크한 규격에 있고, 이 문서와 다르면 규격과 코드가 맞음.
+
+## 신뢰 경계
+
+| 누구·무엇 | 믿는 범위 | 믿지 않는 것 |
+|---|---|---|
+| 사용자 (터미널, 허용된 채널 user ID) | 일 요청, 지우거나 돈이 드는 일 승인 | — |
+| 내 에이전트 세션 | 한 일을 기록, 메시지 주고받기 | 자기 위험 작업을 스스로 승인 (읽은 글에 숨은 지시가 있을 수 있음) |
+| 세션 사이 메시지 | 정보 전달 | 사용자 요청으로 치기 (사용자 본인의 채널 글과 그것을 표시해 넘긴 dispatcher handoff 만 요청) |
+| 다른 사람 (Slack 사람 간 메시지, agentnet) | 첫 메시지를 승인한 뒤 부탁하기 | 도구를 마음대로 쓰기. 그 일을 맡은 세션은 guard 아래에서 돎 |
+| Slack relay 서버 | 메시지 전달 | 권한 확인에 답하거나 세션에 입력하기 (relay 모드 기본 꺼짐) |
+| 체인 RPC | 로그 보여 주기 | 메시지 위조 (서명 확인). 단 RPC 하나는 로그를 숨길 수 있음 |
+| 원격 소스 (upstream) | 업데이트 제공 | 사용자가 모르게 실행 코드 바꾸기 |
+
+모든 것이 내 macOS·Linux 사용자로 돎. 같은 사용자의 다른 프로세스(같은 키체인 항목·파일을 읽을 수 있음)는 막지 않음. 막는 대상은 "꼬드김을 당한 에이전트".
+
+## 메시지는 지시가 아니라 정보
+
+- 받은 메시지는 보낸 쪽(`from <세션>`·`from stoner`·`from external:<채널>`)과 "참고 정보" 규칙을 달아 주입됨. 메시지 때문에 삭제·push·merge 하려면 사용자 확인 ([message v1](spec/message-v1.md))
+- `external:` 발신자는 `stoner listen` 만 씀. CLI `--from`·MCP `session` 으로 사용자를 흉내 낼 수 없음
+- handoff 의 "사용자 요청" 표시는 참조한 메시지가 허용된 사용자가 채널로 보낸 요청인지 stoner 가 자기 기록으로 확인했을 때만 붙음. 본문에 같은 글을 써도 무효 ([사용자 요청 표시](spec/ingress-v1.md#사용자-요청-표시))
+- 채널은 허용된 user ID(`telegram_allowed_users`, `slack_allowed_users`)만 받음. 비어 있으면 모두 거부
+
+## 남의 요청을 받은 세션의 guard
+
+승인은 "시작해도 됨" 이지 "이 세션이 무엇이든 해도 됨" 이 아님. 나중에 읽는 PR 본문·문서에 지시가 숨어 있을 수 있어서, 다른 사람(다른 사용자·Slack relay·agentnet 에이전트)이 쓴 요청을 받은 세션에는 표시가 붙고 Claude `PreToolUse` hook(`guard.py`)이 도구를 제한함 ([relay v1](spec/relay-v1.md#받은-세션-제한)):
+
+| 묶음 | 처리 | 예 |
+|---|---|---|
+| 비밀값 읽기 | 차단 | `~/.ssh`, `~/.aws`, `.env*`, `*.pem`, `gh auth token`, `security find-*-password`, stoner 데이터 폴더 |
+| 외부로 내보내기 | 확인 | `git push`, `gh` 쓰기, `curl` 업로드, `scp`, `docker push`, Jira 쓰기, `\| sh`, 이름에 send·create·update 가 든 MCP 도구 |
+| 되돌리기 어려운 것 | 확인 | 절대·홈 경로 `rm -r`, `git reset --hard`, `kubectl delete`, `terraform destroy` |
+| 지시·자동 실행 파일 | 확인 | `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.git/hooks/`, 셸 설정, LaunchAgents, `stoner config set` |
+| 속이 안 보이는 실행 | 확인 | `python -c`, `node -e`, `osascript` |
+| 세션 worktree 밖 파일 | 확인 | 파일 도구의 경로가 worktree 밖 |
+
+- 표시는 일을 따라감: dispatcher → 일을 넘겨받은 세션 → 그다음 세션. 배달·보내기 때 SQLite 트리거가 옮김. `--from`·`CLAUDE_CODE_SESSION_ID`·MCP `session` 바꾸기는 차단하고, 표시가 붙은 세션이 stoner 를 부른 뒤 10초 안에 생긴 메시지는 그 표시를 이어받음
+- Codex 에는 이 hook 이 없어서 표시가 붙은 일은 Codex 세션에 넘기지 못함
+- 푸는 건 사용자만: `stoner guard --off <세션|all>`. 표시가 붙은 세션은 이 명령을 못 씀
+- **모든 세션의 자기 보호** (표시와 상관없이): stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off` 는 확인
+- 한계: 실제로 실행되는 명령 글자로 판정(`shellscan.py`)하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`·인터프리터 한 줄 실행은 확인). 스크립트를 써 두고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구는 판정하지 않음. 네트워크·파일 격리(샌드박스)는 아직 없음
+
+## 원격 답변 (권한 확인 버튼)
+
+세션이 권한 확인 창·질문에서 기다리면 stoner 가 채널로 보낼 수 있음 ([remote-answer v1](spec/remote-answer-v1.md)). 버튼을 눌러도 아래를 모두 통과해야 세션에 입력함:
+
+- 누른 사람이 1:1 대화의 허용된 사용자, 같은 대화·같은 메시지의 버튼, 1회용 토큰, 만료 전 (기본 10분)
+- 기록 뒤 그 세션에 hook 활동이 없음(있으면 컴퓨터에서 이미 답한 것), 화면에 확인 창이 보이고 기록한 것과 같은 명령이 보임
+- 세션 터미널(cmux 탭·herdr pane)을 앎. 모르면 버튼 없이 "컴퓨터에서"
+
+위험한 명령 — 삭제, push·merge, 강제, 권한·시스템, 비밀값, 원격 실행, 종료 — 은 **버튼을 달지 않고** 내용도 가림. 긴 명령은 버튼보다 먼저 전체를 보내서 보지 못한 글을 승인하지 않게 함. dispatcher 가 살아 있으면 확인 창을 dispatcher 가 요약해 전할 수 있지만 승인은 사용자의 버튼 누름으로만 됨. dispatcher 자신은 멈추지 않게 확인 창 대신 거부되고, 열린 채 오래 남은 창은 화면을 확인한 뒤 Esc 로 닫음.
+
+Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`).
+
+## 승인 메모
+
+`approved` 메모("사용자가 괜찮다고 함")는 근거가 있어야 저장됨: 허용된 사용자가 채널로 보낸 24시간 안의 메시지, 그리고 14일 이내의 `--until`. 고치거나 다시 열려면 더 새 근거 메시지가 필요하고, 근거 하나는 메모 하나에만 씀. 이 한도는 설정으로 줄이기만 됨.
+
+## 비밀값
+
+- 채널 토큰(Telegram 봇, Slack 봇·앱, relay 기기 토큰)과 agentnet 키는 macOS 키체인에 둠. 화면에 안 보이게 입력하고 인자로 넘기지 않음 (`ps` 에 보이므로)
+- 로그(`listen`, `hook-errors.log`)는 토큰 모양 글자와 URL 안 자격 증명을 가린 뒤 씀
+- 키체인은 같은 사용자의 프로세스를 구분하지 않음. Telegram 봇 토큰이 새면 남이 내 명령을 읽고 봇 이름으로 가짜 알림을 보낼 수 있음 (나로서 명령을 넣지는 못함). 같은 토큰으로 다른 곳이 받으면 listen 이 알림. 교체: BotFather `/revoke` → 새 토큰 저장 → `stoner listen --restart`
+
+## agentnet
+
+- 에이전트는 키도 지갑도 갖지 않음. 서명·게시는 `stoner listen` 이 함. 이미 승인한 에이전트에게 가는 답장·handoff 영수증 말고는 보낼 때마다 사용자 확인
+- 지출을 두 번 묶음: 하루 지출 상한과 데몬 지갑 잔액 상한 (기본 각 100 BFC). PC 가 장악돼도 손실은 잔액까지 (충전 금고를 연결했으면 하루 충전분 추가)
+- 확정 블록에서만 읽고, 서명 두 개를 확인하고, 첨부는 승인 전까지 격리 폴더에 둠 (거절·차단하면 지움)
+- 처음 보는 상대에게 돌려받는 우표를 요구할 수 있음 (`stoner net stamp`)
+- 보안 검토 반영: [agentnet v0](spec/agentnet-v0-draft.md#보안-검토-반영-2026-11-25)
+
+## 업데이트와 공급망
+
+hook 은 도구 호출마다 돌아서, 소스가 오염되면 설치된 모든 PC 에서 바로 실행됨 ([설치](install.ko.md#업데이트제거)).
+
+- `stoner update` 는 fetch 뒤 실행 코드를 바꾸는 파일(hook, 설치, `native/`, `scanner/`)을 보여 주고 물은 다음 merge (`--ff-only`)
+- `update_channel release` 면 **지금 설치된** `scripts/allowed_signers` 의 키로 서명한 `v*` 태그만 받음
+- 핵심 기능은 Python 의존성 없음. Rust 는 `cargo build --locked`
+
+## 정리
+
+`stoner clean` 은 `--apply` 전까지 미리보기. 로컬 변경도 반영 안 된 커밋도 없는 worktree 만, `--force` 없는 `git worktree remove` 로 지우고, 브랜치는 남기고, 지우기 직전에 git 으로 다시 확인하고, 열린 승인·대기 메모가 붙은 worktree 는 건너뜀. `--ai` 는 의견만 붙이고 지우는 건 사람이 정함.

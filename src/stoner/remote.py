@@ -1,0 +1,1077 @@
+"""권한 확인·질문 대기를 채널(Telegram)에서 원격으로 해소. 규격: docs/spec/remote-answer-v1.md
+
+- hook-notify (Claude hook, Python 전용, 결정을 내리지 않고 바로 끝남)
+  - PermissionRequest: 무슨 도구·명령인지 기록만 (컴퓨터 화면에는 평소처럼 확인 창)
+  - Notification: 확인 창이 6초 넘게 그대로(permission_prompt)거나 입력을 기다리면 채널로 보낼 차례에 넣음
+- stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane)에 키를 넣음
+  살아 있는 dispatcher 가 있으면 먼저 dispatcher 에 넘기고, dispatcher 가 채널 글에 --ask 로 붙이면 그 글 아래에 버튼을 담
+위험한 명령(삭제·push·권한·비밀값 등)은 버튼을 달지 않고 컴퓨터에서 직접 하라고만 안내함 (내용도 가림)."""
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+from stoner import adapters, i18n, store
+from stoner.channels import split_text
+from stoner.proc import run
+
+_EN = {
+    "🔐 {name} 권한 확인": "🔐 {name} needs permission",
+    "❓ {name} 질문": "❓ {name} asks",
+    "💬 {name} 입력 대기": "💬 {name} is waiting for input",
+    "도구: {tool}": "Tool: {tool}",
+    "⚠️ 위험 작업({kind}) — 원격으로는 답할 수 없음 (내용 가림·버튼 없음). 컴퓨터에서 직접 확인해 주세요":
+        "⚠️ Risky action ({kind}) — cannot be answered remotely (details hidden, no buttons). Please answer on the computer",
+    "⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음":
+        "⌛ Expired — send /pending to get new buttons while the prompt is still open",
+    "⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼": "⌛ Expired — prompt still open. /pending for new buttons",
+    "⌛ {name} 확인 버튼 만료 — 창은 아직 열려 있음. /pending 을 보내면 새 버튼을 받음 (컴퓨터에서 답해도 됨)":
+        "⌛ {name}: buttons expired but the prompt is still open. Send /pending for new buttons (or answer on the computer)",
+    "{token}: 위험 작업·긴 명령은 원격으로 답할 수 없음 — 컴퓨터에서만":
+        "{token}: risky actions and long commands cannot be answered remotely — computer only",
+    "{token}: 창이 이미 닫힘 (그 세션이 다음으로 넘어감)": "{token}: the prompt is already closed (the session moved on)",
+    "{token}: 세션 터미널을 몰라 버튼을 줄 수 없음 — 컴퓨터에서 확인":
+        "{token}: session terminal unknown, so no buttons — answer on the computer",
+    "{token}: 화면에 그 창이 없음": "{token}: that prompt is not on screen",
+    "내용 모름": "unknown",
+    "⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만":
+        "⚠️ {name}: risky action ({kind}) — cannot be answered remotely. Computer only",
+    "⏳ {name}: 곧 버튼 보냄 — {what}": "⏳ {name}: buttons on the way — {what}",
+    "⚠️ {name}: {why}": "⚠️ {name}: {why}",
+    "🔁 {name}: 새 버튼 보냄 — {what}": "🔁 {name}: new buttons sent — {what}",
+    "열린 확인 창 없음": "No open permission prompts",
+    "{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함": "{old}: buttons had expired — reissued as token {new}",
+    "세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
+        "Session terminal (cmux tab or herdr pane) unknown, so no buttons — please answer on the computer",
+    "버튼은 {min}분 동안 한 번만 쓸 수 있음": "Buttons work once, for {min} minutes",
+    "이 메시지에 답장하면 그 세션 입력창에 넣고 보냄": "Reply to this message to type it into that session",
+    "이 스레드에 답글을 달면 그 세션 입력창에 넣고 보냄": "Reply in this thread to type it into that session",
+    "허용": "Allow", "거부": "Deny",
+    "✅ 허용함": "✅ Allowed", "🚫 거부함": "🚫 Denied", "✅ 보냄: {label}": "✅ Sent: {label}",
+    "⌛ 만료": "⌛ Expired", "✅ 컴퓨터에서 처리됨": "✅ Handled on the computer",
+    "이미 처리됐거나 만료됨": "Already handled or expired",
+    "다른 대화의 버튼": "Button from another chat",
+    "그 세션이 이미 다음으로 넘어감": "That session has already moved on",
+    "화면에 확인 창이 없음": "No dialog on screen",
+    "세션 터미널을 모름": "Session terminal unknown",
+    "키 입력 실패": "Key input failed",
+    "입력함 → {name}": "Typed into {name}",
+    "입력 못 함 (쓰던 글이나 확인 창이 있음)": "Could not type (draft or dialog open)",
+    "계획 승인": "Plan approval",
+    "자리 비움 중 — {min}분 안에 답이 없으면 거부": "Away mode — denied if there is no answer within {min} min",
+    "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
+        "⚠️ Risky action ({kind}) — denied while away. Ask again when you are back",
+    "자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. 사용자가 돌아온 뒤 다시 요청할 것":
+        "Risky action ({kind}) is not allowed remotely while the user is away. Ask again after they are back",
+    "자리 비움 중 {min}분 동안 답이 없어 거부함": "Denied: no answer within {min} min while the user is away",
+    "사용자가 원격으로 거부함": "The user denied this remotely",
+    "⌛ 답이 없어 거부함": "⌛ No answer — denied",
+    "자리 비움 해제 — 컴퓨터에서 확인": "Away mode off — answer on the computer",
+    "명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요": "Too long to show in full — please answer on the computer",
+    "에이전트 설명: {desc}": "Agent's description: {desc}",
+    "긴 명령": "long command", "허용 목록 밖": "not on the allow list",
+    "화면의 확인 창이 기록한 명령과 다름": "The dialog on screen is not the recorded command",
+    "삭제": "delete", "push·merge": "push·merge", "강제": "force", "권한·시스템": "privilege·system",
+    "비밀값": "secret", "원격 실행": "remote exec", "종료": "kill",
+    "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
+    "[원격 질문 · {kind}] {name} · token {token}": "[remote ask · {kind}] {name} · token {token}",
+    "보기: {options}": "Options: {options}",
+    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것":
+        "⚠️ Risky action ({kind}) — details hidden, no buttons. No way to answer remotely (computer only) — "
+        "tell the user exactly that",
+    "명령이 길어 버튼 없음 (컴퓨터에서 확인)": "Too long, so no buttons (answer on the computer)",
+    "📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐": "📄 {name} full request ({n} chars) — continued in the replies below",
+    "전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것":
+        "The full request is in the message just above (and its replies) — read it before pressing",
+    "→ 사용자에게 짧게 알리고 `stoner send --to channel:{channel} --ask {token} \"...\"` 로 버튼을 붙일 것. "
+    "승인은 사용자가 버튼을 눌러야만 됨":
+        "→ Tell the user briefly and attach the buttons with `stoner send --to channel:{channel} --ask {token} \"...\"`. "
+        "Only the user's button press approves",
+    "→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
+        "→ Attach it with `--ask {token}`, or when the user answers in text, `stoner remote answer {token} <answer> --ref <answer message id>`",
+    "버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)":
+        "If the buttons expire while the prompt is still open, the same --ask {token} issues new ones "
+        "(the user can also send /pending)",
+    "--ask 는 채널로 보내는 글에만": "--ask only works on messages to a channel",
+    "없는 token: {token}": "unknown token: {token}",
+    "{token}: 이미 채널로 보냈거나 처리됨": "{token}: already sent to the channel or handled",
+    "권한 확인은 사용자가 버튼으로만 답함 — --ask 로 버튼을 붙일 것":
+        "Permission prompts are answered only by the user's button — attach buttons with --ask",
+    "--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함":
+        "--ref must be a message the user sent on the channel after the ask was forwarded",
+    "보기 답은 사용자가 고른 번호나 보기 이름이 --ref 메시지 안에 있어야 함":
+        "a choice answer needs the number or option name the user picked in the --ref message",
+    "입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)":
+        "An input-wait answer must be the user's own words (found in the --ref message)",
+}
+t = i18n.translator(_EN)
+
+ENABLED = "remote_answer"           # off 면 채널로 안 보냄
+AWAY = "remote_away"                # on 이면 자리 비움: PermissionRequest hook 이 채널 답을 기다렸다가 결정을 돌려줌
+AWAY_POLICY = "remote_away_policy"  # safe(기본): 자리 비움 중 원격 허용은 safe() 에 맞는 것만 · legacy: 위험 패턴만 거름
+SAFE_COMMANDS = "remote_safe_commands"  # safe() 가 허용할 읽기 전용 명령 추가 (쉼표로, 예: "make lint,npm test")
+AWAY_HOOK_TIMEOUT = 660             # 설치하는 PermissionRequest hook timeout (초). 기다림은 이보다 AWAY_MARGIN 짧게
+AWAY_MARGIN = 30.0
+AWAY_POLL = 1.0
+HOOK_AGENTS = ("claude", "codex")
+TTL_KEY = "remote_answer_ttl_sec"
+TTL = 600.0                         # 버튼 유효 시간
+QUESTION_TTL = 3600.0               # 답장으로 입력할 수 있는 시간
+STALE_SLACK = 1.0                   # 기록 시각과 hook 활동 시각의 오차
+SUMMARY_MAX = 1500
+FULL_MAX = 10000                    # 이보다 길면 전체를 채널로 보내지 않음 (글 여러 개로 도배) → 버튼 없음
+FULL_PART = 2500                    # 전체 내용을 나눠 보낼 때 한 글 크기 (Slack section 상한 3000 아래)
+TRANSCRIPT_TAIL = 256 * 1024
+VIA_DISPATCHER = "remote_via_dispatcher"  # off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·알림)
+FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 안 가져가면 채널로 바로 보냄
+REISSUABLE = ("recorded", "forwarded", "sent", "expired")  # 창이 아직 열려 있으면 버튼을 다시 줄 수 있는 상태
+PENDING_WINDOW = 86400.0            # /pending 이 보는 기간
+
+# 위험 패턴 → 이름. 하나라도 맞으면 버튼 없음·내용 가림
+DANGER = [
+    ("삭제", re.compile(r"(^|[\s;&|(`])(rm|rmdir|unlink|shred|srm)\s|git\s+(clean|branch\s+-D|stash\s+drop)|"
+                       r"\bdrop\s+(table|database|schema)\b|\bdelete\s+from\b|\btruncate\b|-delete\b|\bmkfs|\bdd\s+if=",
+                       re.I)),
+    ("push·merge", re.compile(r"git\s+(push|merge|rebase|reset|checkout\s+--|restore)|gh\s+(pr|repo|release)\s+"
+                              r"(merge|delete|close|create)|gh\s+api\b", re.I)),
+    ("강제", re.compile(r"--force\b|--force-with-lease|--no-verify|--hard\b", re.I)),
+    ("권한·시스템", re.compile(r"(^|[\s;&|(`])(sudo|su|chmod|chown|launchctl|defaults\s+write|security|crontab|"
+                             r"systemctl|diskutil|csrutil)\b", re.I)),
+    ("비밀값", re.compile(r"token|secret|passw|api[_-]?key|private[_-]?key|credential|\.env\b|\.ssh|id_rsa|keychain|"
+                        r"\.pem\b|\.netrc|aws_|bearer", re.I)),
+    ("원격 실행", re.compile(r"(curl|wget)[^|]*\|\s*(ba|z)?sh\b|\beval\b", re.I)),
+    ("종료", re.compile(r"(^|[\s;&|(`])(kill|pkill|killall|shutdown|reboot)\b", re.I)),
+]
+DIALOG_MARKS = ("Do you want", "Would you like", "proceed?")  # Claude 확인 창 문구
+DIALOG_TYPES = ("permission_prompt", "elicitation_dialog")  # 창이 떠 있다는 Notification (idle_prompt 는 쉬는 중이라 아님)
+# 자리 비움 중 원격 허용이 가능한 것 (safe). 위험 패턴(DANGER)이 차단 목록이라 못 잡는 것(python -c, 스크립트 실행, 2단계)을 허용 목록으로 막음
+DANGER_LONG, DANGER_UNSAFE = "긴 명령", "허용 목록 밖"
+SAFE_READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "ExitPlanMode")
+SAFE_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+SAFE_BASH = ("ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "git status", "git diff", "git log", "git show",
+             "pytest", "uv run pytest")
+_SHELL_META = re.compile(r"[;&|<>`\n]|\$\(")
+_SCREEN_NOISE = re.compile(r"[\s│┃╭╮╰╯─━|]+")
+
+
+def away(conn) -> bool:
+    return store.get_setting(conn, AWAY, "").strip().lower() in ("on", "1", "true", "yes")
+
+
+def enabled(conn) -> bool:
+    return store.get_setting(conn, ENABLED, "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def ttl(conn) -> float:
+    try:
+        return max(30.0, float(store.get_setting(conn, TTL_KEY, "") or TTL))
+    except ValueError:
+        return TTL
+
+
+def live_dispatcher(conn, live=None) -> str | None:
+    """권한 확인·질문·알림을 먼저 받을 dispatcher 세션. 설정 off·없음·죽음이면 None.
+    Claude dispatcher 는 Claude 계정이 막혀 있으면 None."""
+    if store.get_setting(conn, VIA_DISPATCHER, "on").strip().lower() in ("off", "0", "false", "no"):
+        return None
+    from stoner import account, ingress
+    role = ingress.get_role(conn)
+    if not role or not ingress.is_alive(conn, role.session_id, live):
+        return None
+    if account.tracks_session(conn, role.session_id) and account.blocked(conn):
+        return None
+    return role.session_id
+
+
+SECRET = "비밀값"
+
+
+def danger(text: str, command: str | None = None) -> str | None:
+    """위험 분류 이름 (맞으면 채널 글의 내용을 가리고 버튼을 달지 않음), 없으면 None.
+    command(Bash 명령)를 주면 행동 계열(삭제·push·강제·권한·원격 실행·종료)은 실제로 실행되는 글자만 봄 (shellscan strict:
+    메시지 본문·따옴표 글·파일로 쓰는 heredoc 글 속 낱말로 가리지 않게). 비밀값은 판정이 아니라 채널로 새지 않게
+    가리는 것이라 늘 전체 글자(명령·설명)로 봄."""
+    acts = text
+    if command is not None:
+        from stoner import shellscan
+        ran = shellscan.executed(command, strict=True)
+        # 셸·인터프리터가 실행하는 글은 따옴표를 벗겨서도 봄 (bash -c 'rm …', echo 'rm …' | sh)
+        acts = "\n".join([ran.text, *(re.sub(r"['\"]", " ", x) for x in ran.exec_texts)])
+    for name, pattern in DANGER:
+        if pattern.search(text if name == SECRET else acts):
+            return name
+    return None
+
+
+def summarize(tool: str, data: dict) -> str:
+    """확인 창에서 보이는 핵심 (Bash 명령, 고칠 파일, 주소 등). Bash 설명은 에이전트가 쓴 글이라 명령 뒤에 구분해 붙임."""
+    if tool == "Bash":
+        cmd = str(data.get("command", ""))
+        desc = data.get("description")
+        return f"{cmd}\n\n{t('에이전트 설명: {desc}', desc=desc)}" if desc else cmd
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Read"):
+        return str(data.get("file_path") or data.get("notebook_path") or "")
+    if tool == "WebFetch":
+        return str(data.get("url", ""))
+    if tool == "WebSearch":
+        return str(data.get("query", ""))
+    if tool == "ExitPlanMode":
+        return str(data.get("plan", ""))
+    return json.dumps(data, ensure_ascii=False)
+
+
+def safe(conn, tool: str, data: dict, work_dirs=()) -> bool:
+    """자리 비움 중 원격으로 허용해도 되는 것: 읽기 도구·계획 승인, work_dirs 안 파일 편집, 메타 문자 없는 단일 읽기 전용 Bash 명령."""
+    if tool in SAFE_READ_TOOLS:
+        return True
+    if tool in SAFE_EDIT_TOOLS:
+        raw = data.get("file_path") or data.get("notebook_path")
+        if not isinstance(raw, str) or not raw:
+            return False
+        p = os.path.realpath(os.path.expanduser(raw))
+        return any(p == d or p.startswith(d.rstrip("/") + "/") for d in map(os.path.realpath, work_dirs))
+    if tool != "Bash":
+        return False
+    cmd = str(data.get("command", "")).strip()
+    if not cmd or _SHELL_META.search(cmd):
+        return False
+    words = cmd.split()
+    extra = [c.strip() for c in store.get_setting(conn, SAFE_COMMANDS, "").split(",") if c.strip()]
+    return any(words[:len(a.split())] == a.split() for a in (*SAFE_BASH, *extra))
+
+
+def _clip(text: str, n: int = SUMMARY_MAX) -> str:
+    text = text.strip()
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+# ---------- hook (Claude → DB) ----------
+
+def record_permission(conn, sid: str, payload: dict, now: float, mode: str | None = None) -> str | None:
+    """PermissionRequest: 확인 창에 뜰 내용을 기록. 평소(state=recorded)는 Notification 이 오면 보낼 차례가 되고,
+    자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued)."""
+    tool = str(payload.get("tool_name") or "")
+    data = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    kind, options, summary = "permission", None, summarize(tool, data)
+    if tool == "AskUserQuestion":
+        qs = data.get("questions") or []
+        kind = "choice"
+        summary = "\n\n".join(str(q.get("question", "")) for q in qs if isinstance(q, dict))
+        # 버튼은 질문 하나·하나만 고르는 경우만 (여러 질문·여러 개 고르기는 화면 이동이 필요)
+        if len(qs) == 1 and isinstance(qs[0], dict) and not qs[0].get("multiSelect"):
+            options = [str(o.get("label", "")) for o in qs[0].get("options") or [] if isinstance(o, dict)]
+    elif tool == "ExitPlanMode":
+        tool = t("계획 승인")
+    command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
+    kind_danger = danger(f"{tool}\n{summary}", command) if kind == "permission" else None
+    # 잘린 뒷부분은 휴대폰에서 안 보이므로, 전체(full_summary)를 버튼 글보다 먼저 보낼 수 있을 때만 버튼을 담 (post)
+    truncated = len(summary.strip()) > SUMMARY_MAX
+    full = summary.strip() if truncated and len(summary.strip()) <= FULL_MAX else None
+    if mode and kind == "permission" and not kind_danger:  # 자리 비움: 원격 허용은 다 보이고 허용 목록에 맞는 것만
+        if truncated:
+            kind_danger = DANGER_LONG
+        elif store.get_setting(conn, AWAY_POLICY, "safe").strip().lower() != "legacy":
+            dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
+            cwd = payload.get("cwd")
+            if not safe(conn, str(payload.get("tool_name") or ""), data, dirs + ([cwd] if isinstance(cwd, str) and cwd else [])):
+                kind_danger = DANGER_UNSAFE
+    token = secrets.token_hex(8)
+    conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
+                 "created_at, mode, truncated, full_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
+                  kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full))
+    return token
+
+
+def last_assistant_text(path: str | None) -> str:
+    """대화 기록(jsonl) 끝에서 마지막 assistant 글."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("type") != "assistant":
+            continue
+        content = (entry.get("message") or {}).get("content")
+        texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"] \
+            if isinstance(content, list) else [content] if isinstance(content, str) else []
+        text = "\n".join(x for x in texts if x).strip()
+        if text:
+            return text
+    return ""
+
+
+def looks_like_question(text: str) -> bool:
+    tail = text.strip()[-300:]
+    return "?" in tail or "？" in tail
+
+
+def from_channel(conn, sid: str) -> bool:
+    """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
+    컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
+    from stoner import ingress
+    ids = (sid, store.resolve_session(conn, sid))
+    role = ingress.get_role(conn)
+    if role and role.session_id in ids:
+        return True
+    dispatchers = "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role"
+    return conn.execute(
+        "SELECT 1 FROM delivery d JOIN message m ON m.id = d.message_id WHERE d.session_id IN (?, ?) "
+        f"AND (m.sender LIKE 'external:%' OR m.sender IN ({dispatchers})) LIMIT 1", ids).fetchone() is not None \
+        or conn.execute(f"SELECT 1 FROM ({dispatchers}) WHERE session_id IN (?, ?)", ids).fetchone() is not None
+
+
+def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
+    """보낼 차례에 넣은 token (없으면 None)."""
+    if not away(conn) and not from_channel(conn, sid):
+        return None
+    ntype = str(payload.get("notification_type") or "")
+    message = str(payload.get("message") or "")
+    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND mode IS NOT NULL AND created_at > ?",
+                    (sid, now - ttl(conn) - AWAY_MARGIN)).fetchone():
+        return None  # 자리 비움으로 이미 보냈거나 결정함
+    if ntype == "permission_prompt" or (not ntype and "permission" in message.lower()):
+        row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind != 'question' "
+                           "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()
+        if row:
+            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row[0],))
+            return row[0]
+        token = secrets.token_hex(8)  # PermissionRequest 기록이 없으면 무슨 일인지 몰라 버튼 없이 알리기만
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at) "
+                     "VALUES (?, ?, 'permission', NULL, ?, '?', 'queued', ?)", (token, sid, _clip(message), now))
+        return token
+    if ntype in ("elicitation_dialog", "agent_needs_input", "idle_prompt"):
+        row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind = 'choice' "
+                           "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()
+        if row:
+            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row[0],))
+            return row[0]
+        text = last_assistant_text(payload.get("transcript_path"))
+        if ntype == "idle_prompt" and not looks_like_question(text):
+            return None  # 그냥 끝난 턴은 알리지 않음
+        last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+        since = last[0] if last and last[0] else 0
+        if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND kind = 'question' AND created_at >= ?",
+                        (sid, since)).fetchone():
+            return None  # 이번 턴은 이미 알림
+        token = secrets.token_hex(8)
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES (?, ?, 'question', ?, 'queued', ?)", (token, sid, _clip(text or message, SUMMARY_MAX), now))
+        return token
+    return None
+
+
+def decision(behavior: str, message: str | None = None, updated_input: dict | None = None) -> str:
+    """PermissionRequest hook 출력 (Claude·Codex 같은 모양)."""
+    d: dict = {"behavior": behavior}
+    if message:
+        d["message"] = message
+    if updated_input is not None:
+        d["updatedInput"] = updated_input
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}}, ensure_ascii=False)
+
+
+def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.sleep, clock=time.time) -> str | None:
+    """자리 비움: 채널 버튼 답을 기다려 결정 JSON 을 돌려줌. 자리 비움을 끄면 결정 없이(평소 확인 창) 돌아감."""
+    minutes = int(ttl(conn) // 60)
+    while True:
+        row = conn.execute("SELECT state, answer, kind, options FROM remote_ask WHERE token = ?", (token,)).fetchone()
+        if not row:
+            return None
+        state, answer, kind, options = row
+        if state == "done":
+            if kind == "choice":
+                labels = json.loads(options) if options else []
+                data = dict(payload.get("tool_input") or {})
+                qs = data.get("questions") or []
+                if not (answer and answer.isdigit() and 1 <= int(answer) <= len(labels) and qs):
+                    return None
+                data["answers"] = {str(qs[0].get("question", "")): labels[int(answer) - 1]}
+                return decision("allow", updated_input=data)
+            if answer == "y":
+                return decision("allow")
+            return decision("deny", t("사용자가 원격으로 거부함"))
+        if state not in ("queued", "forwarded", "sent"):
+            return None
+        if not away(conn):
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = ?", (token,))
+            return None
+        if clock() >= deadline:
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = ?", (token,))
+            return decision("deny", t("자리 비움 중 {min}분 동안 답이 없어 거부함", min=minutes))
+        sleep(AWAY_POLL)
+
+
+def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=time.time) -> str | None:
+    """hook 출력(자리 비움 결정 JSON) 또는 None. 기록만 할 때도 None."""
+    sid = payload.get("session_id")
+    if agent not in HOOK_AGENTS or not sid:
+        return None
+    conn = store.connect()
+    try:
+        event = payload.get("hook_event_name")
+        if event == "StopFailure":  # API 오류로 턴이 끝남 → 로그인 만료·사용 한도면 기록 (account.py, 원격 해소 설정과 무관)
+            from stoner import account
+            account.record_failure(conn, sid, payload, now)
+            return None
+        if event == "PermissionRequest" or (event == "Notification" and payload.get("notification_type") in DIALOG_TYPES):
+            # 확인 창이 떴으면 세션은 쉬는 중이 아님. 지난 Stop 의 깨우기 대기자가 살아 있으면(프롬프트 없이 다음 턴이
+            # 시작된 경우) 창이 열린 동안 메시지를 '전달됨' 으로 가져가 버려서 감시(watchdog·failover)에서 빠짐 → 내림
+            with conn:
+                adapters.stop_waiter(conn, sid)
+        if not enabled(conn) or not store.session_exists(conn, sid):
+            return None
+        if event == "PermissionRequest" and away(conn) and agent == "claude":
+            # Claude 대화형 화면은 PermissionRequest hook 의 결정(allow·deny)을 따르지 않음 (2.1.319 에서 확인) →
+            # 기다리지 않고 바로 보내고, 버튼은 키 입력으로 답함. 답이 없거나 위험 작업이면 listen 이 Esc(거부)
+            with conn:
+                record_permission(conn, sid, payload, now, mode="away-key")
+            return None
+        if event == "PermissionRequest" and away(conn):
+            with conn:
+                token = record_permission(conn, sid, payload, now, mode="away")
+                row = conn.execute("SELECT kind, danger FROM remote_ask WHERE token = ?", (token,)).fetchone()
+            if row[1]:  # 위험 작업은 기다리지 않고 거부 (채널에는 사유만 알림)
+                return decision("deny", t("자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. "
+                                          "사용자가 돌아온 뒤 다시 요청할 것", kind=t(row[1])))
+            opts, truncated = conn.execute("SELECT options, truncated FROM remote_ask WHERE token = ?", (token,)).fetchone()
+            if truncated:  # 잘려서 버튼이 없는 질문 → 답을 받을 수 없음
+                return decision("deny", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요"))
+            if row[0] == "choice" and not opts:
+                return None  # 버튼으로 못 고르는 질문은 평소처럼
+            deadline = now + min(ttl(conn), AWAY_HOOK_TIMEOUT - AWAY_MARGIN)
+            return wait_decision(conn, token, payload, deadline, sleep, clock)
+        if agent != "claude":
+            return None  # Codex 는 자리 비움일 때만 (Notification hook 이 없어 평소 흐름은 Claude 만)
+        with conn:
+            if event == "PermissionRequest":
+                record_permission(conn, sid, payload, now)
+            elif event == "Notification" and not away(conn):
+                on_notification(conn, sid, payload, now)
+        return None
+    finally:
+        conn.close()
+
+
+def hook_main(agent: str) -> None:
+    """자리 비움 결정이 있으면 그 JSON 만 출력. 그 밖에는 출력 없이 끝남 → 결정 없음(평소 확인 창)."""
+    if os.environ.get("STONER_NO_RECORD"):
+        sys.exit(0)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        if os.environ.get("STONER_REMOTE_DEBUG"):  # hook 입력 모양 확인용 (Codex 등)
+            with (store.db_path().parent / "remote-debug.jsonl").open("a") as f:
+                f.write(json.dumps({"agent": agent, "keys": sorted(payload), "tool_name": payload.get("tool_name"),
+                                    "tool_input_keys": sorted(payload.get("tool_input") or {})
+                                    if isinstance(payload.get("tool_input"), dict) else None}) + "\n")
+        output = handle_hook(agent, payload, time.time())
+        if output:
+            print(output)
+    except Exception:
+        import traceback
+        from stoner.channels import redact
+        log = store.db_path().parent / "hook-errors.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(redact(f"{time.strftime('%F %T')} hook-notify\n{traceback.format_exc()}\n"))
+    sys.exit(0)
+
+
+# ---------- listen (DB → 채널, 채널 → 세션) ----------
+
+def _name(conn, sid: str) -> str:
+    row = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return f"{row[0]} ({sid[:8]})" if row and row[0] else sid[:8]
+
+
+def _surface(conn, sid: str) -> adapters.Term | None:
+    # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr 로 찾음
+    row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return adapters.terminal_of(row[0] if row else None, sid)
+
+
+def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -> tuple[str, list[list[tuple[str, str]]]]:
+    """(본문, 버튼 줄). 버튼 데이터: ra:<token>:<y|n|번호>.
+    threaded: 질문 내용·명령을 빼고 머리·버튼·안내만 (내용은 호출 쪽이 detail() 을 그 글의 스레드 답글로 보냄).
+    full_shown: 잘린 요청의 전체 내용을 호출 쪽이 이 글보다 먼저 보냄 (_post_full) → 잘렸어도 버튼을 담."""
+    name, token = _name(conn, row["session_id"]), row["token"]
+    minutes = int(ttl(conn) // 60)
+    if row["kind"] == "question":
+        head = t("💬 {name} 입력 대기", name=name)
+        if threaded:
+            return "\n".join([head, "", t("이 스레드에 답글을 달면 그 세션 입력창에 넣고 보냄")]), []
+        return "\n".join([head, "", row["summary"], "", t("이 메시지에 답장하면 그 세션 입력창에 넣고 보냄")]), []
+    head = t("🔐 {name} 권한 확인", name=name) if row["kind"] == "permission" else t("❓ {name} 질문", name=name)
+    lines = [head]
+    if row["kind"] == "permission" and row["tool_name"]:
+        lines.append(t("도구: {tool}", tool=row["tool_name"]))
+    is_away = bool(row.get("mode"))
+    if row["danger"]:
+        kind = t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]
+        lines += ["", t("⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요", kind=kind) if is_away
+                  else t("⚠️ 위험 작업({kind}) — 원격으로는 답할 수 없음 (내용 가림·버튼 없음). 컴퓨터에서 직접 확인해 주세요",
+                         kind=kind)]
+        return "\n".join(lines), []
+    if full_shown:
+        lines += ["", t("전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것")]
+    elif not threaded:
+        lines += ["", detail(row)]
+    if row.get("truncated") and not full_shown:
+        return "\n".join(lines + ["", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요")]), []
+    buttons: list[list[tuple[str, str]]] = []
+    options = json.loads(row["options"]) if row["options"] else []
+    if row.get("mode") != "away" and not _surface(conn, row["session_id"]):  # hook 이 답하면(away) 탭이 필요 없음
+        lines += ["", t("세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
+    elif row["kind"] == "permission":
+        buttons = [[(t("허용"), f"ra:{token}:y"), (t("거부"), f"ra:{token}:n")]]
+    elif options:
+        buttons = [[(f"{i}. {label}"[:60], f"ra:{token}:{i}")] for i, label in enumerate(options, 1)]
+    if buttons:
+        lines += ["", t("자리 비움 중 — {min}분 안에 답이 없으면 거부", min=minutes) if is_away
+                  else t("버튼은 {min}분 동안 한 번만 쓸 수 있음", min=minutes)]
+    return "\n".join(lines), buttons
+
+
+def detail(row: dict) -> str:
+    """질문 내용·명령. 위험 작업은 내용을 가리므로 보내지 않음 (호출 쪽이 빈 글이면 건너뜀)."""
+    if row["danger"]:
+        return ""
+    body = row["summary"]
+    return _fence(body) if row["kind"] == "permission" and body else body
+
+
+def _fence(body: str) -> str:
+    """코드 블록으로 감쌈. 안에 든 ``` 가 블록을 일찍 닫아 뒷부분이 서식으로 바뀌지 않게 사이에 폭 없는 공백을 넣음."""
+    return "```\n" + body.replace("```", "`\u200b``") + "\n```"
+
+
+def _rows(conn, where: str, args=()) -> list[dict]:
+    cur = conn.execute(f"SELECT * FROM remote_ask WHERE {where}", args)
+    cols = [c[0] for c in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _moved_on(conn, row: dict) -> bool:
+    """기록 뒤 그 세션에 hook 활동이 있었으면(컴퓨터에서 답함·다음 턴) 원격 답은 무효.
+    다시 발급한 버튼은 처음 창이 뜬 시각(origin_at) 기준 (창이 열린 동안은 hook 활동이 없음)."""
+    r = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
+    return bool(r) and r[0] > (row.get("origin_at") or row["created_at"]) + STALE_SLACK
+
+
+def _edit(ch, row: dict, suffix: str, log) -> None:
+    edit = getattr(ch, "edit_message", None)
+    if not edit or not row.get("external_id"):
+        return
+    text, _ = compose_sent(row)
+    try:
+        edit(row["thread_ref"], row["external_id"], f"{text}\n\n{suffix}")
+    except Exception as e:  # 고치기 실패는 알림만 빠짐
+        log(f"remote edit 실패: {type(e).__name__}: {e}")
+
+
+def compose_sent(row: dict) -> tuple[str, list]:
+    """보낸 뒤 고칠 때 쓰는 본문 (버튼 없음). 보낼 때 본문을 그대로 남겨 둠."""
+    return row.get("sent_text") or "", []
+
+
+def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) -> None:
+    """한 질문을 버튼과 함께 채널로 보내고 보낸 글을 기록 (버튼 확인은 이 글 기준)."""
+    full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
+                and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
+    # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
+    body = detail(row) if ch.name == "slack" and not full else ""
+    threaded = bool(body)
+    text, buttons = compose(conn, row, threaded, full)
+    send = getattr(ch, "send_buttons", None)
+    try:
+        ext = send(thread_ref, text, buttons) if send and buttons else ch.reply(thread_ref, text, None)
+    except Exception as e:
+        log(f"remote 보내기 실패: {type(e).__name__}: {e}")
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ?", (row["token"],))
+        return
+    if threaded:
+        try:
+            ch.reply(thread_ref, body, ext)
+        except Exception as e:  # 머리 글은 이미 갔으므로 다시 보내지 않음 (답글 라우팅은 머리 글 기준)
+            log(f"remote 상세 보내기 실패: {type(e).__name__}: {e}")
+    state = "sent" if buttons or row["kind"] == "question" else "done"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ? "
+                     "WHERE token = ?", (state, now, thread_ref, ext, text, row["token"]))
+    if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
+        row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
+        _deny_on_screen(conn, row)
+
+
+def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
+    """잘린 요청의 전체 내용을 버튼 글보다 먼저 보냄: 머리 글 + 그 답글(Slack 스레드)로 나눠서. 다 보냈으면 True.
+    하나라도 실패하면 False → 버튼 없이 보냄 (안 보이는 내용을 승인하지 않게)."""
+    full = row["full_summary"]
+    try:
+        head = ch.reply(thread_ref, t("📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐",
+                                      name=_name(conn, row["session_id"]), n=len(full)), None)
+        for part in split_text(full, FULL_PART):
+            ch.reply(thread_ref, _fence(part) if row["kind"] == "permission" else part, head)
+    except Exception as e:
+        log(f"remote 전체 내용 보내기 실패: {type(e).__name__}: {e}")
+        return False
+    return True
+
+
+KIND_NAMES = {"permission": "권한 확인", "choice": "질문", "question": "입력 대기"}
+
+
+def forward_text(conn, row: dict, channel: str) -> str:
+    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 같이 내용을 가림."""
+    kind = KIND_NAMES.get(row["kind"], row["kind"])
+    lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
+               token=row["token"])]
+    if row["kind"] == "permission" and row["tool_name"]:
+        lines.append(t("도구: {tool}", tool=row["tool_name"]))
+    if row["danger"]:
+        lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
+                       kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+    else:
+        lines += ["", row["summary"]]
+        if row["options"]:
+            lines.append(t("보기: {options}", options=" · ".join(
+                f"{i}. {label}" for i, label in enumerate(json.loads(row["options"]), 1))))
+        if row.get("truncated") and not (row.get("full_summary") and not row.get("mode")):
+            lines.append(t("명령이 길어 버튼 없음 (컴퓨터에서 확인)"))
+    lines.append("")
+    if row["kind"] == "permission":
+        lines.append(t("→ 사용자에게 짧게 알리고 `stoner send --to channel:{channel} --ask {token} \"...\"` 로 버튼을 붙일 것. "
+                       "승인은 사용자가 버튼을 눌러야만 됨", channel=channel, token=row["token"]))
+        lines.append(t("버튼이 만료돼도 창이 아직 열려 있으면 같은 --ask {token} 로 새 버튼이 발급됨 (사용자는 /pending 으로도 받음)",
+                       token=row["token"]))
+    else:
+        lines.append(t("→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
+                       token=row["token"]))
+    return "\n".join(lines)
+
+
+def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> None:
+    """보낼 차례인 것을 dispatcher 에 넘기거나 채널로 보내고, 만료·컴퓨터에서 처리된 것은 버튼을 내림."""
+    disp = None
+    if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') LIMIT 1").fetchone():
+        disp = live_dispatcher(conn)
+    for row in _rows(conn, "state = 'forwarded' AND ask_msg IS NULL"):
+        picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
+        if disp and row["session_id"] != disp and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
+            continue
+        with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
+            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row["token"],))
+            conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now, row["forward_msg"]))
+    for row in _rows(conn, "state = 'queued'"):
+        if not thread_ref:
+            break
+        # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
+        if disp and row["session_id"] != disp and not row["forwarded_at"]:
+            from stoner import ingress
+            with conn:
+                mid = ingress.tell(conn, disp, forward_text(conn, row, ch.name), now)
+                conn.execute("UPDATE remote_ask SET state = 'forwarded', forwarded_at = ?, forward_msg = ? WHERE token = ?",
+                             (now, mid, row["token"]))
+            if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):
+                _deny_on_screen(conn, row)
+            continue
+        post(conn, ch, row, thread_ref, now, log)
+    limit = ttl(conn)
+    for row in _rows(conn, "state IN ('timeout', 'cancelled')"):  # 자리 비움 hook 이 끝낸 것
+        timeout = row["state"] == "timeout"
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?",
+                         ("expired" if timeout else "stale", row["token"]))
+        _edit(ch, row, t("⌛ 답이 없어 거부함") if timeout else t("자리 비움 해제 — 컴퓨터에서 확인"), log)
+    for row in _rows(conn, "state IN ('sent', 'forwarded')"):
+        is_away = row.get("mode") == "away"
+        life = QUESTION_TTL if row["kind"] == "question" else limit + (AWAY_MARGIN * 2 if is_away else 0)
+        if row.get("mode") == "away-key" and now - row["created_at"] > life and not _moved_on(conn, row):
+            denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ?", (row["token"],))
+            _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
+            continue
+        renotify = False
+        if now - row["created_at"] > life:
+            new, suffix = "expired", t("⌛ 만료")
+            renotify = bool(row.get("sent_at")) and _renotify(conn, row)  # 사용자가 버튼을 본 것만
+            if renotify:
+                suffix = t("⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼")
+        elif row["kind"] != "question" and not is_away and _moved_on(conn, row):
+            new, suffix = "stale", t("✅ 컴퓨터에서 처리됨")
+        else:
+            continue
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?", (new, row["token"]))
+        _edit(ch, row, suffix, log)
+        where = row.get("thread_ref") or thread_ref
+        if renotify and where:  # 버튼을 고친 것만으로는 휴대폰에 알림이 안 감 → 새 글 1회 (만료는 한 번만 일어남)
+            try:
+                ch.reply(where, t("⌛ {name} 확인 버튼 만료 — 창은 아직 열려 있음. /pending 을 보내면 새 버튼을 받음 "
+                                  "(컴퓨터에서 답해도 됨)", name=_name(conn, row["session_id"])), None)
+            except Exception as e:
+                log(f"remote 만료 알림 실패: {type(e).__name__}: {e}")
+    with conn:
+        conn.execute("DELETE FROM remote_ask WHERE created_at < ?", (now - 7 * 86400,))
+        conn.execute("UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ?",
+                     (now - QUESTION_TTL,))
+
+
+def _renotify(conn, row: dict) -> bool:
+    """만료된 버튼의 창이 아직 열려 있어 '/pending 으로 새 버튼' 을 알릴지. 다시 줄 수 없는 것(위험·긴 명령·자리 비움)과
+    stoner watchdog 이 곧 자동 거부할 dispatcher 자신의 창(failover_deny_sec)은 알리지 않음."""
+    if row["kind"] == "question" or row.get("mode") or row["danger"] or row.get("truncated"):
+        return False
+    from stoner import failover, ingress
+    role = ingress.get_role(conn)
+    if role and role.session_id == row["session_id"] and failover.setting(conn, "failover_deny_sec") > 0:
+        return False
+    return _open_on_screen(conn, row)
+
+
+def _screen(term: adapters.Term) -> str:
+    if term.kind == "herdr":
+        return run(["herdr", "pane", "read", term.id, "--source", "visible", "--lines", "40"], timeout=5) or ""
+    exe = adapters.cmux_cli()
+    return (run([exe, "read-screen", "--surface", term.id, "--lines", "40"], timeout=5,
+                env=adapters._cmux_env()) or "") if exe else ""
+
+
+def _cmux(*args: str) -> bool:
+    exe = adapters.cmux_cli()
+    return bool(exe) and run([exe, *args], timeout=10, env=adapters._cmux_env()) is not None
+
+
+def _herdr(*args: str) -> bool:
+    return run(["herdr", *args], timeout=10) is not None
+
+
+def escape(term: adapters.Term) -> bool:
+    if term.kind == "herdr":
+        return _herdr("pane", "send-keys", term.id, "esc")
+    return _cmux("send-key", "--force", "--surface", term.id, "escape")
+
+
+def close(term: adapters.Term) -> bool:
+    """그 터미널(cmux 탭·herdr pane)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
+    → 닫아도 되는 세션인지는 부르는 쪽이 확인 (failover.close_old)."""
+    if term.kind == "herdr":
+        return _herdr("pane", "close", term.id)
+    return _cmux("close-surface", "--force", "--surface", term.id)
+
+
+def press(term: adapters.Term, kind: str, choice: str) -> bool:
+    """확인 창에 키 입력. cmux 는 확인 창 안이라 --force 필요 (창이 열려 있으면 기본으로 거절)."""
+    if kind == "permission" and choice == "n":
+        return escape(term)
+    key = "1" if kind == "permission" else choice
+    if term.kind == "herdr":
+        return _herdr("pane", "send-text", term.id, key)
+    return _cmux("send", "--force", "--surface", term.id, key)
+
+
+def type_in(term: adapters.Term, text: str) -> bool:
+    """입력창에 글을 넣고 보냄. 쓰던 글·확인 창이 있으면 cmux 가 거절 (--force 안 씀),
+    herdr 는 확인 창(blocked)일 때 거절 (쓰던 글은 못 가림)."""
+    if term.kind == "herdr":
+        return _herdr("agent", "prompt", term.id, text)
+    return _cmux("paste", "--surface", term.id, "--submit", "--", text)
+
+
+def _deny_on_screen(conn, row: dict) -> bool:
+    """그 세션 화면에 기록한 확인 창이 떠 있고 그 뒤 활동이 없으면 Esc(거부). 했으면 True."""
+    surface = _surface(conn, row["session_id"])
+    if not surface or _moved_on(conn, row) or not _shows(row, _screen(surface)):
+        return False
+    return press(surface, "permission", "n")
+
+
+def _norm_screen(text: str) -> str:
+    return _SCREEN_NOISE.sub("", text)
+
+
+def _shows(row: dict, screen: str) -> bool:
+    """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
+    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만."""
+    if not any(m in screen for m in DIALOG_MARKS):
+        return False
+    tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
+    if tool == "Bash" and summary:
+        return _norm_screen(summary.splitlines()[0][:60]) in _norm_screen(screen)
+    if tool in SAFE_EDIT_TOOLS + ("Read",) and summary:
+        return os.path.basename(summary) in screen
+    return True
+
+
+def _open_on_screen(conn, row: dict) -> bool:
+    """기록한 그 창이 아직 그 세션 화면에 떠 있고 그 뒤 활동이 없음. 터미널을 모르면 False."""
+    surface = None if _moved_on(conn, row) else _surface(conn, row["session_id"])
+    if not surface:
+        return False
+    screen = _screen(surface)
+    if row["kind"] == "permission":
+        return _shows(row, screen)
+    options = json.loads(row["options"]) if row["options"] else []
+    return any(o[:20] in screen for o in options if o)
+
+
+class Closed(ValueError):
+    """다시 발급하려는 창이 이미 닫혔거나 화면에 없음."""
+
+
+def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | None = None) -> str:
+    """버튼이 만료됐어도 그 창이 아직 열려 있으면 같은 질문을 새 token 으로 (버튼 시간을 새로). 옛 token 은 'reissued' 로 닫음.
+    답했거나 닫힌 창·위험 작업·긴 명령·입력 대기(답장으로 답함)·자리 비움은 거절 (ValueError). 승인은 여전히 사용자 버튼으로만.
+    새 행은 forwarded_at 을 채워서 listen 이 dispatcher 에 다시 넘기지 않고 채널로 바로 보냄."""
+    token = row["token"]
+    if row["kind"] not in ("permission", "choice") or row.get("mode") or row["state"] not in REISSUABLE:
+        raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
+    if row["danger"] or row.get("truncated"):
+        raise ValueError(t("{token}: 위험 작업·긴 명령은 원격으로 답할 수 없음 — 컴퓨터에서만", token=token))
+    if _moved_on(conn, row):
+        raise Closed(t("{token}: 창이 이미 닫힘 (그 세션이 다음으로 넘어감)", token=token))
+    if not _surface(conn, row["session_id"]):
+        raise ValueError(t("{token}: 세션 터미널을 몰라 버튼을 줄 수 없음 — 컴퓨터에서 확인", token=token))
+    if not _open_on_screen(conn, row):
+        raise Closed(t("{token}: 화면에 그 창이 없음", token=token))
+    new = secrets.token_hex(8)
+    conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
+                 "forwarded_at, ask_msg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
+                  row.get("origin_at") or row["created_at"], now, ask_msg))
+    conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ?", (token,))
+    return new
+
+
+def pending(conn, now: float) -> str:
+    """채널 고정 명령 /pending (listen 이 처리, LLM 안 거침): 열린 확인 창 목록. 버튼이 만료됐어도 창이 아직 열려 있으면
+    새 버튼을 보낼 차례에 넣음 (다음 flush 가 채널로 바로 보냄)."""
+    states = ("queued", *REISSUABLE)
+    # 위험 작업은 버튼 없이 알리기만 해서 바로 done (답은 없음) → 목록에는 '컴퓨터에서만' 으로 보임
+    rows = _rows(conn, f"kind != 'question' AND (state IN ({','.join('?' * len(states))}) "
+                       "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL)) AND created_at > ? "
+                       "ORDER BY created_at DESC", (*states, now - PENDING_WINDOW))
+    lines, seen = [], set()
+    for row in rows:
+        if row["session_id"] in seen:
+            continue
+        seen.add(row["session_id"])  # 한 세션에 열려 있을 수 있는 창은 마지막 것 하나
+        if row.get("mode") or _moved_on(conn, row):
+            continue
+        name = _name(conn, row["session_id"])
+        if row["danger"]:
+            kind = t(row["danger"]) if row["danger"] != "?" else t("내용 모름")
+            lines.append(t("⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만", name=name, kind=kind))
+            continue
+        what = (row["summary"] or "").strip().splitlines()[0][:60] if row["summary"] else ""
+        what = f"{row['tool_name']} · {what}" if row["kind"] == "permission" and row["tool_name"] else what
+        if row["state"] == "queued":
+            lines.append(t("⏳ {name}: 곧 버튼 보냄 — {what}", name=name, what=what))
+            continue
+        try:
+            reissue(conn, row, now)  # route 가 연 트랜잭션 안 (reissue 는 거절할 때 아무것도 안 씀)
+        except Closed:
+            continue
+        except ValueError as e:
+            lines.append(t("⚠️ {name}: {why}", name=name, why=str(e).partition(": ")[2] or e))
+            continue
+        lines.append(t("🔁 {name}: 새 버튼 보냄 — {what}", name=name, what=what))
+    return "\n".join(lines) if lines else t("열린 확인 창 없음")
+
+
+def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now: float) -> tuple[str, str | None]:
+    """버튼 누름 처리. (누른 사람에게 보일 짧은 글, 버튼 메시지를 바꿀 전체 본문 또는 None)."""
+    try:
+        _, token, choice = data.split(":", 2)
+    except ValueError:
+        return t("이미 처리됐거나 만료됨"), None
+    rows = _rows(conn, "token = ?", (token,))
+    if rows and rows[0]["state"] == "expired" and rows[0]["kind"] != "question":
+        return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
+    if not rows or rows[0]["state"] != "sent" or rows[0]["kind"] == "question":
+        return t("이미 처리됐거나 만료됨"), None
+    row = rows[0]
+    if row["thread_ref"] != thread_ref or (button_ext and row["external_id"] != button_ext):
+        return t("다른 대화의 버튼"), None
+    return _answer(conn, row, choice, now)
+
+
+def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
+    """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함)."""
+    token = row["token"]
+
+    def close(state: str, text: str) -> tuple[str, str]:
+        conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ?",
+                     (state, now, choice, token))
+        return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
+
+    if now - row["created_at"] > ttl(conn):
+        return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
+    options = json.loads(row["options"]) if row["options"] else []
+    if row.get("mode") == "away":  # hook 이 기다리는 중 → 답만 남기면 hook 이 결정을 돌려줌 (키 입력 없음)
+        if row["kind"] == "choice":
+            if not (choice.isdigit() and 1 <= int(choice) <= len(options)):
+                return t("이미 처리됐거나 만료됨"), None
+            return close("done", t("✅ 보냄: {label}", label=options[int(choice) - 1]))
+        if choice not in ("y", "n"):
+            return t("이미 처리됐거나 만료됨"), None
+        return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
+    if _moved_on(conn, row):
+        return close("stale", t("그 세션이 이미 다음으로 넘어감"))
+    surface = _surface(conn, row["session_id"])
+    if not surface:
+        return t("세션 터미널을 모름"), None
+    if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
+        return t("이미 처리됐거나 만료됨"), None
+    screen = _screen(surface)
+    marks = DIALOG_MARKS if row["kind"] == "permission" else tuple(o[:20] for o in options if o)
+    if not any(m in screen for m in marks):
+        return close("stale", t("화면에 확인 창이 없음"))
+    if row["kind"] == "permission" and not _shows(row, screen):
+        return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
+    if not press(surface, row["kind"], choice):
+        return t("키 입력 실패"), None
+    if row["kind"] == "permission":
+        return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
+    return close("done", t("✅ 보냄: {label}", label=options[int(choice) - 1]))
+
+
+def question_for(conn, thread_ref: str, reply_to_ext: str | None):
+    """'입력 대기' 알림에 단 답장이면 그 remote_ask 행, 아니면 None."""
+    if not reply_to_ext:
+        return None
+    # Slack 은 알림 글의 스레드로 답하므로 답장의 thread_ref 가 '채널:알림 ts' (Telegram 은 같은 chat_id)
+    rows = _rows(conn, "kind = 'question' AND thread_ref IN (?, ?) AND external_id = ?",
+                 (thread_ref, thread_ref.partition(":")[0], reply_to_ext))
+    return rows[0] if rows else None
+
+
+def posted_ask(conn, thread_ref: str, external_id: str | None) -> dict | None:
+    """채널에 올린 권한 확인·질문 글(버튼 글)이면 그 remote_ask 행 (가장 최근 것), 아니면 None."""
+    if not external_id:
+        return None
+    rows = _rows(conn, "thread_ref IN (?, ?) AND external_id = ? ORDER BY created_at DESC",
+                 (thread_ref, thread_ref.partition(":")[0], external_id))
+    return rows[0] if rows else None
+
+
+def answer_reply(conn, thread_ref: str, reply_to_ext: str | None, text: str, now: float) -> str | None:
+    """'입력 대기' 알림에 단 답장이면 그 세션 입력창에 넣고 결과 글을, 아니면 None (평소처럼 dispatcher 로)."""
+    row = question_for(conn, thread_ref, reply_to_ext)
+    if not row:
+        return None
+    return _type_answer(conn, row, text, now)
+
+
+def _type_answer(conn, row: dict, text: str, now: float) -> str:
+    if row["state"] not in ("sent", "forwarded") or now - row["created_at"] > QUESTION_TTL:
+        return t("이미 처리됐거나 만료됨")
+    last = conn.execute("SELECT last_prompt_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
+    if last and last[0] and last[0] > row["created_at"] + STALE_SLACK:
+        conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ?", (row["token"],))
+        return t("그 세션이 이미 다음으로 넘어감")
+    surface = _surface(conn, row["session_id"])
+    if not surface:
+        return t("세션 터미널을 모름")
+    # 사용자 본인 말이라 그대로 입력
+    if not type_in(surface, text):
+        return t("입력 못 함 (쓰던 글이나 확인 창이 있음)")
+    conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ?",
+                 (now, text[:200], row["token"]))
+    return t("입력함 → {name}", name=_name(conn, row["session_id"]))
+
+
+# ---------- dispatcher 중계 ----------
+
+def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None = None) -> list[str]:
+    """dispatcher 가 채널로 보내는 글(message_id) 아래에 넘겨받은 질문의 실제 내용·버튼을 달게 함 (flush_outbound → post_asks).
+    버튼 글은 stoner 가 기록에서 만들므로 dispatcher 가 요약을 바꿔 써도 사용자는 실제 명령을 보고 누름.
+    이미 보낸 버튼이 만료됐어도 그 창이 아직 열려 있으면 새 token 으로 다시 발급해서 붙임 (reissue). 붙인 token 목록."""
+    if not tokens:
+        return []
+    if to_type != "channel":
+        raise ValueError(t("--ask 는 채널로 보내는 글에만"))
+    attached = []
+    for token in dict.fromkeys(tokens):
+        rows = _rows(conn, "token = ?", (token,))
+        if not rows:
+            raise ValueError(t("없는 token: {token}", token=token))
+        if rows[0]["state"] == "forwarded":
+            conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ?", (message_id, token))
+            attached.append(token)
+            continue
+        attached.append(reissue(conn, rows[0], time.time() if now is None else now, "forwarded", message_id))
+    return attached
+
+
+def post_asks(conn, ch, message_id: str, thread_ref: str, now: float, log=lambda *_: None) -> None:
+    """dispatcher 글을 보낸 뒤 같은 대화에 --ask 로 붙인 질문마다 버튼 글 하나."""
+    for row in _rows(conn, "ask_msg = ? AND state = 'forwarded'", (message_id,)):
+        post(conn, ch, row, thread_ref, now, log)
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str:
+    """stoner remote answer: dispatcher 가 사용자의 글 답을 질문·입력 대기에 넘김. 권한 확인은 사용자 버튼으로만.
+    ref 는 질문을 dispatcher 에 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지(전달·다른 사람 말 아님).
+    입력 대기는 답이 그 메시지 안에 있어야 함 (dispatcher 가 지어낸 말을 세션에 넣지 못하게). 못 넘기면 ValueError."""
+    from stoner import ingress
+    rows = _rows(conn, "token = ?", (token,))
+    if not rows:
+        raise ValueError(t("없는 token: {token}", token=token))
+    row = rows[0]
+    if row["kind"] == "permission":
+        raise ValueError(t("권한 확인은 사용자가 버튼으로만 답함 — --ask 로 버튼을 붙일 것"))
+    if row["state"] not in ("forwarded", "sent") or not row["forwarded_at"]:
+        raise ValueError(t("이미 처리됐거나 만료됨"))
+    msg = conn.execute("SELECT sender, created_at FROM message WHERE id = ?", (ref.lstrip("#"),)).fetchone()
+    channel = msg[0].removeprefix("external:") if msg and msg[0].startswith("external:") else None
+    src = conn.execute("SELECT author_id, forwarded, text FROM inbound WHERE channel = ? AND message_id = ?",
+                       (channel, ref.lstrip("#"))).fetchone() if channel else None
+    if not src or src[1] or src[0] not in ingress.allowed_users(conn, channel) or msg[1] <= row["forwarded_at"]:
+        raise ValueError(t("--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함"))
+    if channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay" \
+            and store.get_setting(conn, ingress.RELAY_REMOTE, "off") != "on":
+        raise ValueError(ingress.t("relay 모드에서는 꺼져 있음 — 켜기: stoner config set slack_relay_remote on"))
+    if row["kind"] == "question":
+        if not answer.strip() or _norm_text(answer) not in _norm_text(src[2] or ""):
+            raise ValueError(t("입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)"))
+        return _type_answer(conn, row, answer, now)
+    choice = answer.strip()
+    options = json.loads(row["options"]) if row["options"] else []
+    if not choice.isdigit():
+        choice = next((str(i) for i, o in enumerate(options, 1) if o.strip().lower() == choice.lower()), choice)
+    # 보기도 사용자 말에 근거해야 함: 번호(낱말로)나 보기 이름이 --ref 메시지에 있어야 함
+    said = src[2] or ""
+    label = options[int(choice) - 1] if choice.isdigit() and 0 < int(choice) <= len(options) else None
+    if not (re.search(rf"(?<!\d){re.escape(choice)}(?!\d)", said) or (label and _norm_text(label) in _norm_text(said))):
+        raise ValueError(t("보기 답은 사용자가 고른 번호나 보기 이름이 --ref 메시지 안에 있어야 함"))
+    return _answer(conn, row, choice, now)[0]
+
+
+def answer_main(token: str, answer: str, ref: str) -> None:
+    conn = store.connect()
+    try:
+        with conn:
+            print(answer_forwarded(conn, token, answer, ref, time.time()))
+    except ValueError as e:
+        raise SystemExit(str(e))

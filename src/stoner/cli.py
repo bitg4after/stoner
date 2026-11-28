@@ -1,0 +1,1090 @@
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
+from stoner.agentnet import inbox as net_inbox
+from stoner import sync as sync_mod
+
+_EN = {
+    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
+        "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
+    "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
+    "남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만":
+        "when leaving: attach to this ticket (default: the current worktree's) / when listing: only this ticket",
+    "메모 끝냄": "mark a memo done", "메모 내용을 새 내용으로 바꿈": "replace a memo's text", "끝낸 메모 되돌림 (승인 메모는 --source 새 근거 필요)": "reopen a done memo (an approval needs a new --source)", "끝낸 메모도 보기": "include done memos",
+    "메모 한 건 전체를 줄바꿈 그대로 보기": "show one memo in full, line breaks kept",
+    "메모 종류 (볼 때: 이 종류만). approved 는 --source 필수": "memo kind (when listing: only this kind). approved needs --source",
+    "근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)":
+        "source message ID (for approved, a message the user sent on a channel)",
+    "이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료": "valid until (2026-11-22 or 24h·3d); expires after",
+    "열린 메모를 종류별로 보기 (만료된 승인 표시)": "list open memos grouped by kind (marks expired approvals)",
+    "--until 형식: 2026-11-22 또는 24h·3d": "--until format: 2026-11-22 or 24h·3d",
+    "내용으로 찾기": "search by text","남기는 세션 ID (Claude 는 자동, Codex 는 세션 시작 때 받은 ID)":
+        "session leaving the memo (automatic for Claude; for Codex, the ID given at session start)",
+    "지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)": "find past conversation sessions (session title + what the user typed + agent replies)",
+    "찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)": "words to find (only conversations containing all of them, a|b means either)",
+    "최근 며칠 안에 바뀐 대화만": "only conversations changed in the last N days",
+    "운영 기준 저장함": "production rules saved", "  (추정)": "  (guessed)",
+    "새 레포 운영 기준 추정: {repos} → stoner prod-branch 로 확인": "guessed production rule for new repos: {repos} → check with stoner prod-branch",
+    "레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨": "view·edit production rule per repo (↑↓ repo · ←→ value), or pass REPO VALUE",
+    "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
+    "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
+    "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
+    "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
+    "완료 작업 정리 (기본 dry-run)": "clean up finished work (dry-run by default)",
+    "자동정리 대상 삭제 (git worktree remove, --force 없음)": "remove auto-clean targets (git worktree remove, no --force)",
+    "확인필요 대상을 하나씩 물어보고 삭제": "ask about needs-review targets one by one and remove",
+    "판단 필요 대상을 묶음별로 물어보고 삭제": "ask about items that need judgment by group and remove",
+    "판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음":
+        "attach AI opinions to items needing judgment; items the AI says to remove and that lose nothing join the cleanup",
+    "{key} 저장. 터미널이 아니라 실행 전에 확인 필요 → stoner config approve {key}":
+        "saved {key}. Not a terminal, so it must be reviewed before it runs → stoner config approve {key}",
+    "{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}":
+        "saved {key}. Not approved → run stoner config approve {key} in a terminal",
+    "승인할 설정 아님: {key} ({keys})": "not a setting that needs approval: {key} ({keys})",
+    "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
+        "config approve works only in a terminal (so agents and scripts cannot approve)",
+    "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
+    "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
+        "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
+    "AI 판단 중: 판단 필요 {n}건 ({cmd})": "AI judging {n} items ({cmd})",
+    "AI 판단 실패 → 의견 없이 보여 줌": "AI judgment failed → showing without opinions",
+    "작업 현황 (DB 만 읽음, 즉시 응답)": "work status (reads the DB only, instant)",
+    "특정 작업 단위 상세 (티켓 키)": "details for one work unit (ticket key)",
+    "티켓 없는 작업만 (티켓화 대상)": "only work without a ticket (needs a ticket)",
+    "이벤트 이력": "event history",
+    "이벤트 이력 · 메시지 배달 기록(--msg·--delivery) · stoner 로그(--file)": "event history · message delivery records (--msg, --delivery) · stoner logs (--file)",
+    "메시지 한 건의 배달 기록: 받는 세션 상태·배달·확인·깨우기 시도·발송·답장": "delivery record of one message: recipient state, delivery, ack, wake attempts, sending, replies",
+    "최근 메시지의 배달 상태를 한 줄씩 (-n 건)": "delivery state of recent messages, one per line (-n rows)",
+    "--delivery 를 이 세션(ID 앞부분)이 보내거나 받은 것만": "limit --delivery to messages this session (ID prefix) sent or received",
+    "stoner 로그의 마지막 -n 줄 (비밀값 모양은 가림)": "last -n lines of a stoner log (secret-looking values hidden)",
+    "--file 에서 이 글자가 든 줄만": "with --file, only lines containing this text",
+    "메시지·배달 기록을 읽기 전용 SQL 로 조회 (SELECT 한 문장, 허용한 표만: --tables)": "query message and delivery records with read-only SQL (one SELECT, allowed tables only: --tables)",
+    "읽을 수 있는 표와 열 보기": "list the readable tables and columns",
+    "최대 행 수 (기본 200)": "maximum rows (default 200)",
+    "시각 열을 숫자(unix 초) 그대로": "keep time columns as numbers (unix seconds)",
+    "Claude Stop hook(asyncRewake) 대기자: 깨울 메시지가 오면 세션을 깨움": "Claude Stop hook (asyncRewake) waiter: wakes the session when a message arrives",
+    "대기 중인 깨울 메시지를 herdr 로 다시 전달 시도": "retry delivering pending wake messages via herdr",
+    "Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록":
+        "Claude permission/input-wait hook: record what to answer remotely over the channel",
+    "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)": "off: do not send permission prompts or input waits to the channel (default on)",
+    "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)":
+        "off: send permission prompts, questions and notices straight to the channel instead of via the dispatcher (default on)",
+    "dispatcher 가 넘겨받은 질문의 실제 내용·버튼을 이 글 아래에 붙임 (channel 주소만, 여러 번 가능)":
+        "post the real details and buttons of an ask the dispatcher received under this message (channel addresses only, repeatable)",
+    "권한 확인·질문 원격 해소 (dispatcher 용)": "remote answers to permission prompts and questions (for the dispatcher)",
+    "사용자가 글로 한 답을 질문·입력 대기에 넘김 (권한 확인은 안 됨)":
+        "forward the user's text answer to a question or input wait (not permission prompts)",
+    "보기 번호·이름 또는 사용자가 쓴 말 그대로": "option number or name, or the user's exact words",
+    "그 답이 담긴 사용자 채널 메시지 ID": "ID of the user's channel message holding that answer",
+    "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
+    "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
+        "remote approvals while away: safe (default: reads, edits inside the worktree, read-only commands) | legacy (only risky patterns are refused)",
+    "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)":
+        "extra read-only commands that may be approved remotely while away (comma-separated, e.g. make lint)",
+    "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)":
+        "on: away mode, permission prompts are decided by your channel answer (Telegram /away on|off)",
+    "MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API": "MCP server (stdio) — agent API shared by Claude and Codex",
+    "현황 TUI (DB 만 읽음, 주기 갱신)": "status TUI (reads the DB only, refreshes periodically)",
+    "갱신 주기 초 (기본 5)": "refresh interval in seconds (default 5)",
+    "한 화면만 출력하고 종료": "print one screen and exit",
+    "터미널이 보내는 키 확인 (단축키가 안 먹을 때)": "show the keys your terminal sends (when shortcuts do not work)",
+    "--once 출력 폭": "--once output width",
+    "에이전트 hook 진입점 (stdin JSON)": "agent hook entry point (stdin JSON)",
+    "Claude·Codex hook 설정에 stoner 추가 (기존 hook 유지)": "add stoner to the Claude/Codex hook config (existing hooks kept)",
+    "launchd 로 주기 sync 등록 (PR·Jira 이벤트 감지)": "register periodic sync via launchd (detects PR/Jira events)",
+    "초 (기본 600)": "seconds (default 600)",
+    "Claude·Codex 에 stoner MCP 서버 등록": "register the stoner MCP server with Claude and Codex",
+    "stoner 스킬을 ~/.claude/skills, ~/.codex/skills 에 링크": "link the stoner skill into ~/.claude/skills and ~/.codex/skills",
+    "Codex 에서 읽기 전용 도구(status·who·inbox·report)를 승인 없이 쓰게 함":
+        "let Codex use read-only tools (status, who, inbox, report) without approval",
+    "묻지 않고 승인 설정을 건너뜀": "skip the approval setting without asking",
+    "메시지 보내기 (stoner message v1)": "send a message (stoner message v1)",
+    "해당 메시지를 보낸 세션에 답장": "reply to the session that sent this message",
+    "기본: 현재 세션 ID, 없으면 user": "default: current session ID, else user",
+    "받은 메시지 목록": "list received messages",
+    "모든 메시지": "all messages",
+    "이 기간 안에 온 것만 (예: 24h·90m·2d, 숫자만이면 시간). 주면 최대 500건":
+        "only messages within this period (e.g. 24h, 90m, 2d; a bare number means hours). Up to 500 when given",
+    "기간 형식: 24h·90m·2d": "period format: 24h, 90m, 2d",
+    "메시지 확인 처리 (handoff 는 상태 변경 가능)": "acknowledge a message (handoff state can be changed)",
+    "스캔: {root}  worktree {n}개  Jira {jira}": "scan: {root}  {n} worktrees  Jira {jira}",
+    "조회 실패/생략 → 자동정리 판정 안 함": "lookup failed/skipped → no auto-clean verdicts",
+    "PR 조회 실패: {repos} → 해당 레포는 자동정리 판정 안 함": "PR lookup failed: {repos} → no auto-clean verdicts for these repos",
+    "[실행 중 에이전트] {n}": "[running agents] {n}",
+    "[세션이 사용 중인 worktree] {n}  (hook 기록 기준)": "[worktrees in use by sessions] {n}  (from hook records)",
+    "티켓 없는 worktree (기준 브랜치 제외): {n}개 → 티켓화 필요": "worktrees without ticket (excl. base branches): {n} → need tickets",
+    "Jira 조회 실패": "Jira lookup failed",
+    "검색 색인 실패 {err}": "search index failed {err}",
+    "PR 조회 실패 {repos}": "PR lookup failed {repos}",
+    "변경 없음": "no changes",
+    "sync 완료: worktree {n}개 · {summary}": "sync done: {n} worktrees · {summary}",
+    " · 주의: {warn}": " · warning: {warn}",
+    "주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음": "warning: Jira/PR lookup failed → those items are already excluded from auto-clean",
+    "메시지 {id} 없음": "message {id} not found",
+    "보낸 쪽({sender})이 세션이 아니라 답장 불가": "cannot reply: sender ({sender}) is not a session",
+    "세션을 알 수 없음 → --session 또는 --all": "unknown session → use --session or --all",
+    "세션을 알 수 없음 → --session": "unknown session → use --session",
+    "전체": "all",
+    "확인": "acked",
+    "미확인": "unread",
+    "#{id} 확인": "#{id} acked",
+    "작업 폴더": "work folder", "Jira 티켓 주소 앞부분 (…/browse/)": "Jira ticket URL prefix (…/browse/)",
+    "report 를 보낼 Slack webhook": "Slack webhook for reports", "표시 언어 ko|en": "display language ko|en",
+    "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등":
+        "report HTML colors: random (default, picked each time) · sage · latte · tokyonight · whitegithub …",
+    "모르는 팔레트: {v} (random · {names})": "unknown palette: {v} (random · {names})",
+    "처음 설치: 작업 폴더 저장 + hook·MCP·스킬 등록 + 점검 (여러 번 실행해도 됨)":
+        "first-time setup: save work folder + register hooks, MCP, skill + check (safe to re-run)",
+    "worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)": "work folder where worktrees are found (guessed from session history and confirmed if omitted)",
+    "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
+    "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
+    "소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)":
+        "pull the source and refresh (git pull --ff-only → reinstall if needed → re-check registration)",
+    "hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음":
+        "remove hooks, MCP, skill and launchd entries plus the stoner command. Asks separately about the data folder",
+    "묻지 않고 진행 (데이터 폴더도 지움, --keep-data 와 같이 쓰면 남김)":
+        "do not ask (also deletes the data folder unless --keep-data)",
+    "데이터 폴더(~/.stoner/data)는 남김": "keep the data folder (~/.stoner/data)",
+    "받지 않고 새 버전이 있는지만 확인": "only check whether a new version exists, without pulling",
+    "연습용 환경: start 로 만들고, 그 안에서 stoner 명령 실행 (예: practice clean --apply), end 로 지움":
+        "practice environment: start builds it, run stoner commands inside it (e.g. practice clean --apply), end removes it",
+    "에이전트(Claude·Codex)와 함께 설치부터 report·clean 까지 따라 해 보는 튜토리얼 세션":
+        "a tutorial session where an agent (Claude or Codex) walks you through install, report, clean and more",
+    "기본: 설치된 것 중 claude → codex": "default: claude, then codex, whichever is installed",
+    "Rust 바이너리(스캐너 stoner-scan·hook·MCP) 빌드 후 stoner 설치 환경에 넣음 (소스가 그대로면 건너뜀)":
+        "build the Rust binaries (scanner stoner-scan, hook, MCP) into the stoner install (skipped when the source is unchanged)",
+    "Rust 가 없어도 설치를 묻지 않음": "do not offer to install Rust when it is missing",
+    "처음 sync·기록 가져오기 건너뜀": "skip the first sync and history import",
+    "가져올 지난 기록 기간 (기본 14일)": "how far back to import (default 14 days)",
+    "에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)":
+        "import past sessions, worktrees and PRs from agent conversation logs (safe to re-run)",
+    "설정 보기·바꾸기": "show or change settings",
+    "sync 대신 report 자동 생성 등록 (daily 매일, weekly 매주 월요일, 직전 기간)":
+        "register automatic report instead of sync (daily every day, weekly every Monday, previous period)",
+    "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
+    "report 를 Slack 으로도 보냄": "also send the report to Slack",
+    "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
+    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "기준 날짜 YYYY-MM-DD (기본 오늘)": "reference date YYYY-MM-DD (default today)",
+    "직전 기간 (어제·지난주)": "previous period (yesterday / last week)",
+    "파일로 저장 ({date}·{kind} 치환 가능)": "save to file ({date} and {kind} are substituted)",
+    "Slack webhook 으로 보냄": "send via Slack webhook",
+    "HTML 로 저장하고 브라우저로 엶 (저장 위치 기본 ~/.stoner/data/reports)":
+        "save as HTML and open in the browser (default folder ~/.stoner/data/reports)",
+    "work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화": "work: what was done and is in progress (default) · status: state and changes",
+    "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
+        "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
+    "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
+    "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
+    "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)":
+        "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
+    "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)":
+        "fixed folder a new dispatcher starts in ({cwd}; its CLAUDE.md and memory are loaded; empty = work folder)",
+    "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)":
+        "principles file a new dispatcher reads first (relative to dispatcher_cwd; empty = off)",
+    "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)":
+        "extra folders send --attach may send to a channel (besides the report folder, colon separated)",
+    "채널로 보낼 파일 (channel 주소만, report 폴더·attach_dirs 안, 여러 번 가능)":
+        "file to send to the channel (channel addresses only, inside the report folder or attach_dirs, repeatable)",
+    "Slack 채널 설정 안내 (기본 relay 는 channel link 하나로 끝). --mode app: 내 Slack 앱 토큰 (고급)":
+        "Slack channel setup hints (the default relay needs only channel link). --mode app: your own Slack app tokens (advanced)",
+    "relay 연결: Slack 에서 /stoner-link 로 받은 코드": "link to the relay with the code from /stoner-link in Slack",
+    "다른 relay 서버 주소 (/stoner-link 답장 명령에 실려 옴)": "another relay server URL (included in the /stoner-link reply command)",
+    "relay 가 알려 준 계정을 묻지 않고 연결 (터미널이 아닐 때)": "link without confirming the account reported by the relay (when not a terminal)",
+    "사람 간 메시지 받기 정책 (relay, 기본 전체 허용. 인자 없으면 보기)":
+        "who may message you (relay, everyone by default; no options shows it)",
+    "blacklist: 목록에 없는 사람 모두 받음 (기본) · whitelist: 목록에 있는 사람만":
+        "blacklist: accept everyone not listed (default) · whitelist: accept only listed people",
+    "whitelist 에 넣음 (이름|Slack ID)": "add to the whitelist (name|Slack ID)",
+    "blacklist 에 넣음 (이름|Slack ID)": "add to the blacklist (name|Slack ID)",
+    "두 목록에서 모두 뺌": "remove from both lists",
+    "이 Slack 계정에 연결된 기기 보기·끊기 (relay)": "list or revoke devices linked to this Slack account (relay)",
+    "이 기기 연결을 끊음": "revoke this device",
+    "이 기기만 남기고 모두 끊음": "revoke every device except this one",
+    "외부 채널 설정 (Slack)": "set up external channels (Slack)",
+    "relay 서버 주소": "relay server URL",
+    "stoner listen 이 받을 Slack user_id (쉼표로 여럿)": "Slack user_ids stoner listen accepts (comma separated)",
+    "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)": "Slack channel mode app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
+    "Slack relay 서버 주소": "Slack relay server URL",
+    "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)":
+        "on: handle permission buttons, input-wait replies and direct links in relay mode too (default off)",
+    "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)":
+        "off: do not guard sessions that receive commands via the relay (default on)",
+    "외부 채널(Telegram)에서 받은 말을 우편함·메모함에 넣고 dispatcher 에 분배, 회신은 채널로 (ingress v1)":
+        "take messages from an external channel (Telegram) into the mailbox/memos, dispatch them, and send replies back (ingress v1)",
+    "한 회차만 (기다리지 않음)": "one round only (no waiting)",
+    "상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)": "restart the always-on listen (picks up updates)",
+    "세션 역할 보기·맡기·내려놓기 (dispatcher)": "show, assign or release a session role (dispatcher)",
+    "stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)":
+        "close the terminal tab of a session stoner spawned (finished working sessions and old dispatchers, only while idle)",
+    "세션 ID 또는 앞부분 (8자 이상)": "session ID or its prefix (8+ characters)",
+    "닫음: {name} — {text}": "closed: {name} — {text}",
+    "안 닫음: {name} — {text}": "not closed: {name} — {text}",
+    "launchd 로 stoner listen 상시 실행 등록": "register stoner listen to run always via launchd",
+    "디스패처 장애 감시 한 회차: 이상이면 채널 알림, 오래 가면 새 디스패처로 교체 (launchd 가 1분마다)":
+        "one dispatcher watchdog round: alert the channel on trouble, replace the dispatcher if it lasts (launchd, every minute)",
+    "판정만 보여 줌 (알림·교체 안 함)": "only show the verdict (no alert, no replacement)",
+    "launchd 로 디스패처 장애 감시(stoner watchdog) 1분마다 실행 등록":
+        "register the dispatcher watchdog (stoner watchdog) to run every minute via launchd",
+    "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
+    "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
+    "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
+}
+t = i18n.translator(_EN)
+
+TIER_ORDER = [classify.AUTO, classify.ASK, classify.ACTIVE, classify.PROTECT]
+
+
+def _days(ts: float | None, now: float) -> str:
+    return "-" if ts is None else f"{int((now - ts) // 86400)}d"
+
+
+def _pr_summary(prs: list[external.PullRequest]) -> str:
+    mark = {"MERGED": "✓", "OPEN": "○", "CLOSED": "✗"}
+    return " ".join(f"#{p.number}{mark[p.state]}{p.base}" for p in sorted(prs, key=lambda p: p.number)) or "-"
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    snap = snapshot.gather(Path(args.root).expanduser(), args.idle_days, not args.no_pr, not args.no_jira)
+    root, now, jira_ok, pr_failed, running, session_live = (
+        snap.root, snap.now, snap.jira_ok, snap.pr_failed, snap.running, snap.session_live)
+    rows = [(r.wt, r.prs, r.ticket, r.last_active_at, r.verdict) for r in snap.rows]
+
+    if args.json:
+        print(json.dumps([{
+            "tier": v.tier, "reasons": v.reasons, "repo": wt.repo, "path": str(wt.path),
+            "branch": wt.branch, "ticket": wt.ticket_key, "jira_status": t.status if t else None,
+            "local": git_scan.local_state(wt), "prs": [p.url for p in prs], "last_active_at": last,
+        } for wt, prs, t, last, v in rows], ensure_ascii=False, indent=2))
+        return
+
+    print(t("스캔: {root}  worktree {n}개  Jira {jira}", root=root, n=len(rows),
+            jira="OK" if jira_ok else t("조회 실패/생략 → 자동정리 판정 안 함")))
+    if pr_failed:
+        print(t("PR 조회 실패: {repos} → 해당 레포는 자동정리 판정 안 함", repos=", ".join(pr_failed)))
+    print()
+    print(t("[실행 중 에이전트] {n}", n=len(running)))
+    for a in sorted(running, key=lambda a: str(a.cwd)):
+        print(f"  {a.agent:<7}{a.version or '?':<10}{'>'.join(a.env_stack) or '-':<14}"
+              f"{git_scan.extract_ticket(str(a.cwd)) or '-':<10}{a.cwd}")
+    print()
+    print(t("[세션이 사용 중인 worktree] {n}  (hook 기록 기준)", n=len(session_live)))
+    for path, sessions in sorted(session_live.items()):
+        names = ", ".join(f"{agent} {version or '?'}({env or '-'})" for _, agent, version, env in sessions)
+        print(f"  {git_scan.extract_ticket(path) or '-':<10}{path}  ← {names}")
+    print()
+
+    by_tier = defaultdict(list)
+    for row in rows:
+        by_tier[row[4].tier].append(row)
+    for tier in TIER_ORDER:
+        group = sorted(by_tier[tier], key=lambda r: (r[0].ticket_key or "~", str(r[0].path)))
+        print(f"[{classify.tier_label(tier)}] {len(group)}")
+        for wt, prs, ticket, last, v in group:
+            path = wt.path.relative_to(root) if root in wt.path.parents else wt.path
+            print(f"  {wt.ticket_key or '-':<10}{(ticket.status if ticket else '-'):<12}{_days(last, now):>5}  "
+                  f"{str(path):<48} {git_scan.local_state(wt):<16} {_pr_summary(prs)}"
+                  + (f"  ← {i18n.tr('; '.join(v.reasons))}" if v.reasons else ""))
+        print()
+
+    untracked = sum(1 for wt, *_, v in rows if not wt.ticket_key and v.tier != classify.PROTECT)
+    print(t("티켓 없는 worktree (기준 브랜치 제외): {n}개 → 티켓화 필요", n=untracked))
+
+
+def cmd_sync(args: argparse.Namespace) -> None:
+    snap = snapshot.gather(Path(args.root).expanduser(), args.idle_days)
+    conn = store.connect()
+    with conn:
+        counts = sync_mod.sync(conn, snap)
+    if snap.jira_ok:  # 커밋 메시지에서 처음 본 티켓 키를 확인해 두면 report 가 Jira 없이 분류함
+        from stoner import tickets
+        counts.update(tickets.refresh_from_commits(conn))
+        counts.update(tickets.refresh_descriptions(conn))  # report 요약이 티켓 내용까지 보도록
+        counts.update(tickets.refresh_todo(conn))  # report 의 시작해야 할 일
+    if shutil.which("gh"):
+        with conn:  # 기준 checkout·작업 폴더 밖에서 만든 PR (세션 기록으로만 앎). 다른 레포 조회 실패와 상관없이
+            counts.update(sync_mod.session_prs(conn, time.time()))
+    if not snap.pr_failed:
+        from stoner import tickets
+        counts.update(tickets.refresh_pr_details(conn))  # report 요약이 PR 본문·리뷰·바뀐 파일까지 보도록
+    titles.refresh(conn)
+    from stoner import prod
+    with conn:
+        guessed = prod.guess_new(conn)  # 처음 본 레포의 운영 기준 추정 (확인은 stoner prod-branch)
+    _push(conn)
+    from stoner import updates
+    updates.check(conn, time.time())  # 하루 한 번만 실제로 원격을 받아 봄 (주기 sync 가 알림 갱신을 맡음)
+    from stoner import search
+    try:  # 대화 검색 색인을 미리 맞춰 둠 (첫 검색이 대화 기록 원본을 다 읽지 않게). 캐시라 실패해도 sync 는 끝냄
+        search.refresh()
+        index_error = None
+    except Exception as e:  # 실패하면 검색할 때 다시 맞춤
+        index_error = f"{type(e).__name__}: {e}"
+    if not args.quiet:
+        warn = []
+        if index_error:
+            warn.append(t("검색 색인 실패 {err}", err=index_error))
+        if not snap.jira_ok:
+            warn.append(t("Jira 조회 실패"))
+        if snap.pr_failed:
+            warn.append(t("PR 조회 실패 {repos}", repos=",".join(snap.pr_failed)))
+        summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or t("변경 없음")
+        print(t("sync 완료: worktree {n}개 · {summary}", n=len(snap.rows), summary=summary)
+              + (t(" · 주의: {warn}", warn="; ".join(warn)) if warn else ""))
+        if guessed:
+            rules = prod.rules(conn)
+            print(t("새 레포 운영 기준 추정: {repos} → stoner prod-branch 로 확인",
+                    repos=", ".join(f"{r} {prod.label(rules[r])}" for r in guessed)))
+
+
+def cmd_prod_branch(args: argparse.Namespace) -> None:
+    from stoner import prod
+    conn = store.connect()
+    with conn:
+        prod.guess_new(conn)
+    if args.repo:
+        if args.value is None:
+            raise SystemExit("stoner prod-branch REPO VALUE  (VALUE: prod·main … / title / -)")
+        prod.save(conn, {args.repo: prod.TITLE if args.value in ("title", prod.TITLE) else args.value})
+    elif sys.stdin.isatty() and sys.stdout.isatty():
+        if prod.edit(conn):
+            print(t("운영 기준 저장함"))
+            return
+    for repo, rule, fixed, _ in prod.table(conn):
+        print(f"  {repo:<28} {prod.label(rule)}{'' if fixed else t('  (추정)')}")
+
+
+def cmd_gc(args: argparse.Namespace) -> None:
+    root = Path(args.root).expanduser()
+    snap = snapshot.gather(root, args.idle_days)
+    if args.apply and (not snap.jira_ok or snap.pr_failed):
+        print(t("주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음"))
+    opinions = None
+    if args.ai:
+        from stoner import gcjudge, worklog
+        conn = store.connect()
+        command = worklog.summarizer(conn)
+        conn.close()
+        if not command:
+            raise SystemExit(t("summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)"))
+        ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
+        print(t("AI 판단 중: 판단 필요 {n}건 ({cmd})", n=len(ask), cmd=command))
+        opinions = gcjudge.judge(ask, command)
+        if ask and not opinions:
+            print(t("AI 판단 실패 → 의견 없이 보여 줌"))
+        print()
+    gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=args.ai)
+    conn = store.connect()
+    with conn:
+        sync_mod.sync(conn, snapshot.gather(root, args.idle_days) if (args.apply or args.interactive) else snap)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    from stoner import updates
+    conn, now = store.connect(), time.time()
+    print(report.status(conn, now, str(Path(args.root).expanduser()), args.ticket, args.all,
+                        untracked_only=args.untracked))
+    from stoner import stale
+    if line := stale.status_line():  # update 뒤에도 옛 코드로 떠 있는 프로세스
+        print(f"\n⚠ {line}")
+    updates.check_in_background(conn, now)  # 주기 sync 가 없으면 여기서 하루 한 번 확인
+
+
+def cmd_log(args: argparse.Namespace) -> None:
+    conn = store.connect()
+    if args.file:
+        print(trail.tail(args.file, args.n, args.grep))
+    elif args.msg:
+        out = trail.message(conn, args.msg, time.time())
+        if out is None:
+            raise SystemExit(trail.t("메시지 #{id} 없음", id=args.msg.strip().lstrip("#")))
+        print(out)
+    elif args.delivery:
+        print(trail.deliveries(conn, args.n, time.time(), args.session))
+    else:
+        print(report.log(conn, args.n, args.ticket))
+
+
+def _current_session(explicit: str | None) -> str | None:
+    return explicit or os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    conn = store.connect()
+    sender = args.sender or _current_session(None) or "user"
+    kind, to_type, to_value = args.kind, "broadcast", None
+    if args.reply:
+        orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
+        if not orig:
+            raise SystemExit(t("메시지 {id} 없음", id=args.reply))
+        target = mailbox.reply_target(conn, args.reply)
+        if not target:
+            raise SystemExit(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
+        kind, (to_type, to_value, orig_ticket) = "reply", target
+        args.ticket = args.ticket or orig_ticket
+    elif args.to != "broadcast":
+        to_type, _, to_value = args.to.partition(":")
+        if to_type == "new":
+            from stoner import ingress, remote
+            try:
+                if args.attach:
+                    raise ValueError(mailbox.t("첨부는 channel 주소로 보낼 때만"))
+                if args.ask:
+                    raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
+                msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
+                                                  subject=args.subject, ticket_key=args.ticket, refs=args.ref,
+                                                  priority=args.priority, engine=args.engine or "claude", model=args.model)
+            except ValueError as e:
+                raise SystemExit(str(e))
+            print(msg_id)
+            print(report)
+            _push(conn)
+            return
+        if to_type == "worktree":
+            root = hook.worktree_root(Path(to_value).expanduser())
+            to_value = str(root) if root else to_value
+    if args.engine or args.model:
+        raise SystemExit("--engine, --model require --to new")
+    try:
+        r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
+        with conn:
+            msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
+                                  now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
+                                  reply_to=args.reply, priority=args.priority, attach=r.attach)
+            from stoner import remote
+            attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    print(msg_id)
+    for old, new in zip(dict.fromkeys(args.ask or []), attached):
+        if old != new:
+            print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
+    if r.notice:
+        print(r.notice, file=sys.stderr)
+    _push(conn)
+
+
+def _push(conn) -> None:
+    """Claude 외 세션(herdr)에 깨울 메시지 알림. Claude 는 rewake 대기자·hook-inject 가 처리."""
+    with conn:
+        results = adapters.push(conn, time.time())
+    for sid, result in results:
+        print(f"  {sid[:8]}: {result}")
+
+
+def cmd_deliver(args: argparse.Namespace) -> None:
+    _push(store.connect())
+
+
+def _duration(value: str) -> float:
+    """'24h'·'90m'·'2d'·'30s' → 초. 숫자만이면 시간."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", value.lower())
+    if not m:
+        raise argparse.ArgumentTypeError(t("기간 형식: 24h·90m·2d"))
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 3600}[m.group(2)]
+
+
+def _preview(body: str) -> list[str]:
+    """받은 메시지 목록에 보일 줄: 본문 첫 줄. stoner 가 앞에 붙인 안내 줄(`[답장 → …]`·`[전달된 메시지 …]`·`[경유 요청 …]`)이면
+    그 뒤 첫 본문 줄까지 (안내 줄만 보이고 정작 한 말이 가려지지 않게)."""
+    out = []
+    for line in body.splitlines():
+        out.append(line)
+        if not (line.startswith("[") and line.rstrip().endswith("]")) or len(out) >= 3:
+            break
+    return out or [""]
+
+
+def cmd_inbox(args: argparse.Namespace) -> None:
+    session = None if args.all else _current_session(args.session)
+    if not session and not args.all:
+        raise SystemExit(t("세션을 알 수 없음 → --session 또는 --all"))
+    conn = store.connect()
+    since = getattr(args, "since", None)
+    rows = mailbox.inbox(conn, session, 500, time.time() - since) if since else mailbox.inbox(conn, session)
+    for m, delivered, acked in rows:
+        status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
+        when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
+        to = m.to_type + (f":{m.to_value}" if m.to_value else "")
+        mark = mailbox.user_mark(conn, m)
+        sender = m.sender if m.sender.startswith(mailbox.EXTERNAL_PREFIX) else m.sender[:8]  # 채널 요청은 채널 이름까지
+        print(f"#{m.id} {when} [{m.kind}/{m.state}] {status:<4} {sender} → {to}  {m.subject or ''}"
+              + (f"{mark[0]}\n{mark[1]}" if mark else ""))
+        for line in _preview(m.body):
+            print(f"    {line}")
+
+
+def cmd_memo(args: argparse.Namespace) -> None:
+    from stoner import memo
+    conn = store.connect()
+    now = time.time()
+    try:
+        until = memo.parse_until(args.until, now) if args.until else None
+    except ValueError:
+        raise SystemExit(t("--until 형식: 2026-11-22 또는 24h·3d"))
+    if args.done is not None or args.undo is not None:
+        try:
+            m = memo.done(conn, args.done if args.done is not None else args.undo, now, undo=args.undo is not None,
+                          source=args.source, until=until)
+        except (KeyError, ValueError) as e:
+            raise SystemExit(e.args[0])
+        print(memo.line(m, now, store.work_root()))
+        return
+    text = " ".join(args.text).strip()
+    if args.edit is not None:
+        try:
+            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
+        except (KeyError, ValueError) as e:
+            raise SystemExit(e.args[0])
+        print(memo.line(m, now, store.work_root()))
+        return
+    if text:
+        try:
+            mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
+                           kind=args.kind, source=args.source, until=until)
+        except ValueError as e:
+            raise SystemExit(e.args[0])
+        print(memo.line(memo.get(conn, mid), now, store.work_root()))
+        return
+    # 터미널에서 볼 때만 화면 폭에 맞게 접음 (파이프·에이전트는 줄을 그대로 받음)
+    cols = shutil.get_terminal_size().columns if sys.stdout.isatty() else 0
+    if args.show is not None:
+        m = memo.get(conn, args.show)
+        if not m:
+            raise SystemExit(memo.t("메모 #{id} 없음", id=args.show))
+        print(memo.full(m, now, store.work_root(), cols))
+        return
+    if args.by_kind:
+        print(memo.by_kind(conn, now, store.work_root(), ticket=args.ticket, cols=cols))
+        return
+    rows = memo.find(conn, include_done=args.all, unit=args.ticket, query=args.search, kind=args.kind)
+    if rows:
+        print(memo.listing(rows, now, store.work_root(), cols))
+    if not rows:
+        print(t("메모 없음"))
+
+
+def cmd_ack(args: argparse.Namespace) -> None:
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    conn = store.connect()
+    with conn:
+        mailbox.ack(conn, args.id, session, time.time(), args.state)
+    print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
+
+
+CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
+               "lang": "표시 언어 ko|en",
+               "report_palette": "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등",
+               "telegram_allowed_users": "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)",
+               "slack_allowed_users": "stoner listen 이 받을 Slack user_id (쉼표로 여럿)",
+               "slack_mode": "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
+               "slack_relay_url": "Slack relay 서버 주소",
+               "slack_relay_remote": "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)",
+               "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
+               "dispatcher_command": "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)",
+               "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
+               "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)",
+               "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
+               "update_channel": "stoner update 가 받는 곳 main(기본: upstream 브랜치)|release(서명 확인한 v* 태그만)",
+               **{k: help_ for k, (_, help_) in watchdog.SETTINGS.items()},
+               **mailbox.SETTINGS,
+               **net_inbox.SETTINGS,
+               watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
+               "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
+               "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
+               "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
+               "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
+               "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
+               "remote_safe_mcp": "보호 중인 세션에서 외부로 내보내기 확인 없이 쓸 MCP 도구 (쉼표로, 이름 전체 일치)",
+               "remote_via_dispatcher": "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)",
+               **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
+               **userrun.SETTINGS}
+# 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED)
+
+
+def _approve(conn, key: str) -> None:
+    """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
+    if key not in APPROVED_KEYS:
+        raise SystemExit(t("승인할 설정 아님: {key} ({keys})", key=key, keys=" · ".join(APPROVED_KEYS)))
+    if not sys.stdin.isatty():
+        raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
+    value = store.get_setting(conn, key, "")
+    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (userrun.confirm)
+        if not userrun.confirm(key, value):
+            raise SystemExit(t("승인 안 함"))
+        store.approve_setting(conn, key)
+        print(t("{key} 승인", key=key))
+        return
+    print(f"{key} = {value or '-'}")
+    if input(t("이 명령을 실행해도 됨? [y/N] ")).strip().lower() != "y":
+        raise SystemExit(t("승인 안 함"))
+    store.approve_setting(conn, key)
+    print(t("{key} 승인", key=key))
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    conn = store.connect()
+    with conn:
+        if args.action == "set":
+            if args.key == "lang":
+                i18n.set_lang(conn, args.value)
+            elif args.key == "report_palette":
+                from stoner import palettes
+                value = palettes.slug(args.value)
+                if value != "random" and value not in palettes.NAMES:
+                    raise SystemExit(t("모르는 팔레트: {v} (random · {names})", v=args.value, names=" · ".join(palettes.NAMES)))
+                store.set_setting(conn, args.key, value)
+            elif args.key == "update_channel" and args.value not in ("main", "release"):
+                raise SystemExit(t("update_channel: main | release"))
+            else:
+                if args.key in APPROVED_KEYS:
+                    store.init_approvals(conn)
+                store.set_setting(conn, args.key, args.value)
+                if args.key in userrun.APPROVED:
+                    # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
+                    # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨
+                    off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
+                    if not off and userrun.confirm(args.key, args.value):
+                        store.approve_setting(conn, args.key)
+                    else:
+                        userrun.forget_approval(conn, args.key)
+                        if not off:
+                            print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
+                elif args.key in APPROVED_KEYS:
+                    if sys.stdin.isatty():  # 사람이 터미널에서 친 값만 승인 (에이전트·스크립트가 바꾼 값은 실행 전에 확인)
+                        store.approve_setting(conn, args.key)
+                    else:
+                        print(t("{key} 저장. 터미널이 아니라 실행 전에 확인 필요 → stoner config approve {key}", key=args.key))
+        elif args.action == "approve":
+            _approve(conn, args.key)
+        elif args.action == "unset":
+            conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
+            if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
+                userrun.forget_approval(conn, args.key)
+    keys = [args.key] if args.key else list(CONFIG_KEYS)
+    for key in keys:
+        value = store.get_setting(conn, key, "")
+        if key == "slack_webhook" and value:
+            value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
+        tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
+            else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
+            else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
+            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS else t
+        print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
+
+
+class _Parser(argparse.ArgumentParser):
+    """옵션 줄임말(argparse 접두어 허용) 금지. guard 가 옵션 이름 글자로 판정하므로 줄임말이 통하면 우회됨
+    (`stoner log --fil listen` → --file · `stoner send --fro x` → --from · `stoner guard --of all` → --off).
+    add_subparsers 가 parser_class=type(self) 를 써서 하위 명령 파서도 모두 이 클래스."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
+def cmd_close(args: argparse.Namespace) -> None:
+    """stoner close <세션>…: 닫아도 되는지는 tabs.close 가 기록으로 확인. 하나라도 못 닫으면 종료 코드 1."""
+    from stoner import tabs
+    conn = store.connect()
+    failed = False
+    for ref in args.sessions:
+        ok, name, text = tabs.close_ref(conn, ref, time.time())
+        print(t("닫음: {name} — {text}", name=name, text=text) if ok else t("안 닫음: {name} — {text}", name=name, text=text))
+        failed = failed or not ok
+    if failed:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    parser = _Parser(prog="stoner")
+    sub = parser.add_subparsers(dest="command", required=True)
+    scan = sub.add_parser("scan", help=t("worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)"))
+    scan.add_argument("--root")
+    scan.add_argument("--idle-days", type=int, default=14)
+    scan.add_argument("--no-pr", action="store_true")
+    scan.add_argument("--no-jira", action="store_true")
+    scan.add_argument("--json", action="store_true")
+    sync_p = sub.add_parser("sync", help=t("스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림"))
+    sync_p.add_argument("--root")
+    sync_p.add_argument("--idle-days", type=int, default=14)
+    sync_p.add_argument("--quiet", action="store_true")
+    gc_p = sub.add_parser("clean", aliases=["gc"], help=t("완료 작업 정리 (기본 dry-run)"))
+    gc_p.add_argument("--apply", action="store_true", help=t("자동정리 대상 삭제 (git worktree remove, --force 없음)"))
+    gc_p.add_argument("--interactive", action="store_true", help=t("판단 필요 대상을 묶음별로 물어보고 삭제"))
+    gc_p.add_argument("--ai", action="store_true",
+                      help=t("판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음"))
+    gc_p.add_argument("--root")
+    gc_p.add_argument("--idle-days", type=int, default=14)
+    status_p = sub.add_parser("status", help=t("작업 현황 (DB 만 읽음, 즉시 응답)"))
+    status_p.add_argument("ticket", nargs="?", help=t("특정 작업 단위 상세 (티켓 키)"))
+    status_p.add_argument("--all", action="store_true")
+    status_p.add_argument("--untracked", action="store_true", help=t("티켓 없는 작업만 (티켓화 대상)"))
+    status_p.add_argument("--root")
+    log_p = sub.add_parser("log", help=t("이벤트 이력 · 메시지 배달 기록(--msg·--delivery) · stoner 로그(--file)"))
+    log_p.add_argument("-n", type=int, default=30)
+    log_p.add_argument("--ticket")
+    log_p.add_argument("--msg", metavar="MSG_ID", help=t("메시지 한 건의 배달 기록: 받는 세션 상태·배달·확인·깨우기 시도·발송·답장"))
+    log_p.add_argument("--delivery", action="store_true", help=t("최근 메시지의 배달 상태를 한 줄씩 (-n 건)"))
+    log_p.add_argument("--session", help=t("--delivery 를 이 세션(ID 앞부분)이 보내거나 받은 것만"))
+    log_p.add_argument("--file", choices=list(trail.LOGS), help=t("stoner 로그의 마지막 -n 줄 (비밀값 모양은 가림)"))
+    log_p.add_argument("--grep", metavar="TEXT", help=t("--file 에서 이 글자가 든 줄만"))
+    query_p = sub.add_parser("query", help=t("메시지·배달 기록을 읽기 전용 SQL 로 조회 (SELECT 한 문장, 허용한 표만: --tables)"))
+    query_p.add_argument("sql", nargs="?")
+    query_p.add_argument("--tables", action="store_true", help=t("읽을 수 있는 표와 열 보기"))
+    query_p.add_argument("--limit", type=int, default=200, help=t("최대 행 수 (기본 200)"))
+    query_p.add_argument("--json", action="store_true")
+    query_p.add_argument("--raw", action="store_true", help=t("시각 열을 숫자(unix 초) 그대로"))
+    wait_p = sub.add_parser("hook-wait", help=t("Claude Stop hook(asyncRewake) 대기자: 깨울 메시지가 오면 세션을 깨움"))
+    wait_p.add_argument("agent", choices=agents.AGENT_TYPES)
+    notify_p = sub.add_parser("hook-notify", help=t("Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록"))
+    notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
+    sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
+    sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
+    top_p = sub.add_parser("top", help=t("현황 TUI (DB 만 읽음, 주기 갱신)"))
+    top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
+    top_p.add_argument("--once", action="store_true", help=t("한 화면만 출력하고 종료"))
+    top_p.add_argument("--cols", type=int, default=160, help=t("--once 출력 폭"))
+    top_p.add_argument("--root")
+    top_p.add_argument("--keys", action="store_true", help=t("터미널이 보내는 키 확인 (단축키가 안 먹을 때)"))
+    hook_p = sub.add_parser("hook", help=t("에이전트 hook 진입점 (stdin JSON)"))
+    hook_p.add_argument("agent", choices=agents.AGENT_TYPES)
+    install_p = sub.add_parser("install-hooks", help=t("Claude·Codex hook 설정에 stoner 추가 (기존 hook 유지)"))
+    install_p.add_argument("--dry-run", action="store_true")
+    listen_p = sub.add_parser("listen", help=t("외부 채널(Telegram)에서 받은 말을 우편함·메모함에 넣고 dispatcher 에 분배, 회신은 채널로 (ingress v1)"))
+    from stoner import channels
+    listen_p.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
+    listen_p.add_argument("--once", action="store_true", help=t("한 회차만 (기다리지 않음)"))
+    listen_p.add_argument("--restart", action="store_true", help=t("상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)"))
+    role_p = sub.add_parser("role", help=t("세션 역할 보기·맡기·내려놓기 (dispatcher)"))
+    role_p.add_argument("action", nargs="?", choices=["show", "set", "unset"], default="show")
+    role_p.add_argument("role", nargs="?", choices=["dispatcher"], default="dispatcher")
+    role_p.add_argument("--session")
+    role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
+    close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
+    close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
+    gp = sub.add_parser("guard", help=t("다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기"))
+    gp.add_argument("--off", metavar="SESSION|all", help=t("이 세션의 제한을 풂 (사용자가 직접 실행)"))
+    il = sub.add_parser("install-listen", help=t("launchd 로 stoner listen 상시 실행 등록"))
+    il.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
+    il.add_argument("--dry-run", action="store_true")
+    il.add_argument("--uninstall", action="store_true")
+    wd = sub.add_parser("watchdog", help=t("디스패처 장애 감시 한 회차: 이상이면 채널 알림, 오래 가면 새 디스패처로 교체 (launchd 가 1분마다)"))
+    wd.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
+    wd.add_argument("--dry-run", action="store_true", help=t("판정만 보여 줌 (알림·교체 안 함)"))
+    iw = sub.add_parser("install-watchdog", help=t("launchd 로 디스패처 장애 감시(stoner watchdog) 1분마다 실행 등록"))
+    iw.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
+    iw.add_argument("--dry-run", action="store_true")
+    iw.add_argument("--uninstall", action="store_true")
+    chan = sub.add_parser("channel", help=t("외부 채널 설정 (Slack)"))
+    chan_sub = chan.add_subparsers(dest="channel_cmd", required=True)
+    cs = chan_sub.add_parser("setup", help=t("Slack 채널 설정 안내 (기본 relay 는 channel link 하나로 끝). --mode app: 내 Slack 앱 토큰 (고급)"))
+    cs.add_argument("name", choices=["slack"])
+    cs.add_argument("--mode", choices=["app", "relay"])
+    cs.add_argument("--server", help=t("relay 서버 주소"))
+    cl = chan_sub.add_parser("link", help=t("relay 연결: Slack 에서 /stoner-link 로 받은 코드"))
+    cl.add_argument("name", choices=["slack"])
+    cl.add_argument("code")
+    cl.add_argument("--server", help=t("다른 relay 서버 주소 (/stoner-link 답장 명령에 실려 옴)"))
+    cl.add_argument("--yes", action="store_true", help=t("relay 가 알려 준 계정을 묻지 않고 연결 (터미널이 아닐 때)"))
+    cp = chan_sub.add_parser("peers", help=t("사람 간 메시지 받기 정책 (relay, 기본 전체 허용. 인자 없으면 보기)"))
+    cp.add_argument("name", choices=["slack"])
+    cp.add_argument("--mode", choices=["blacklist", "whitelist"],
+                    help=t("blacklist: 목록에 없는 사람 모두 받음 (기본) · whitelist: 목록에 있는 사람만"))
+    cp.add_argument("--allow", nargs="+", default=[], metavar="USER", help=t("whitelist 에 넣음 (이름|Slack ID)"))
+    cp.add_argument("--block", nargs="+", default=[], metavar="USER", help=t("blacklist 에 넣음 (이름|Slack ID)"))
+    cp.add_argument("--remove", nargs="+", default=[], metavar="USER", help=t("두 목록에서 모두 뺌"))
+    cd = chan_sub.add_parser("devices", help=t("이 Slack 계정에 연결된 기기 보기·끊기 (relay)"))
+    cd.add_argument("name", choices=["slack"])
+    cdx = cd.add_mutually_exclusive_group()
+    cdx.add_argument("--revoke", metavar="ID", help=t("이 기기 연결을 끊음"))
+    cdx.add_argument("--revoke-others", action="store_true", help=t("이 기기만 남기고 모두 끊음"))
+    sched = sub.add_parser("install-schedule", help=t("launchd 로 주기 sync 등록 (PR·Jira 이벤트 감지)"))
+    sched.add_argument("--interval", type=int, default=600, help=t("초 (기본 600)"))
+    sched.add_argument("--dry-run", action="store_true")
+    sched.add_argument("--uninstall", action="store_true")
+    sched.add_argument("--report", choices=["daily", "weekly"],
+                       help=t("sync 대신 report 자동 생성 등록 (daily 매일, weekly 매주 월요일, 직전 기간)"))
+    sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
+    sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
+    sched.add_argument("--summarize", action="store_true", help=t("report 에 요약 문단 추가 (summarizer 설정 필요)"))
+    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
+    rep.add_argument("kind", choices=["daily", "weekly"])
+    rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
+    rep.add_argument("--prev", action="store_true", help=t("직전 기간 (어제·지난주)"))
+    rep.add_argument("--format", choices=["text", "md", "html", "json", "slack"], default="text")
+    rep.add_argument("--out", help=t("파일로 저장 ({date}·{kind} 치환 가능)"))
+    rep.add_argument("--slack", action="store_true", help=t("Slack webhook 으로 보냄"))
+    rep.add_argument("--open", action="store_true", dest="open_",
+                     help=t("HTML 로 저장하고 브라우저로 엶 (저장 위치 기본 ~/.stoner/data/reports)"))
+    rep.add_argument("--view", choices=["work", "status"], default="work",
+                     help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
+    rep.add_argument("--summarize", action="store_true",
+                     help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+    mcp_i = sub.add_parser("install-mcp", help=t("Claude·Codex 에 stoner MCP 서버 등록"))
+    mcp_i.add_argument("--dry-run", action="store_true")
+    approve = mcp_i.add_mutually_exclusive_group()
+    approve.add_argument("--codex-approve-readonly", dest="codex_approve", action="store_true", default=None,
+                         help=t("Codex 에서 읽기 전용 도구(status·who·inbox·report)를 승인 없이 쓰게 함"))
+    approve.add_argument("--no-codex-approve", dest="codex_approve", action="store_false",
+                         help=t("묻지 않고 승인 설정을 건너뜀"))
+    skill = sub.add_parser("install-skill", help=t("stoner 스킬을 ~/.claude/skills, ~/.codex/skills 에 링크"))
+    skill.add_argument("--dry-run", action="store_true")
+    send = sub.add_parser("send", help=t("메시지 보내기 (stoner message v1)"))
+    send.add_argument("body")
+    send.add_argument("--to", default="broadcast",
+                      help="session:<id> | ticket:<KEY> | worktree:<path> | agent:<claude|codex> | role:dispatcher | "
+                           "channel:telegram|slack | user:<name|SlackID> (Slack relay) | net:<agentRef> (agentnet) | broadcast | "
+                           "new[:<cwd>] (dispatcher)")
+    send.add_argument("--kind", choices=["event", "handoff"], default="event")
+    send.add_argument("--subject")
+    send.add_argument("--ticket")
+    send.add_argument("--ref", action="append", default=[])
+    send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
+    send.add_argument("--model", help="model selected in the original channel request for --to new")
+    send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
+    send.add_argument("--priority", choices=["normal", "wake"], default="normal")
+    send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))
+    send.add_argument("--attach", action="append", default=[], metavar="PATH",
+                      help=t("채널로 보낼 파일 (channel 주소만, report 폴더·attach_dirs 안, 여러 번 가능)"))
+    send.add_argument("--ask", action="append", default=[], metavar="TOKEN",
+                      help=t("dispatcher 가 넘겨받은 질문의 실제 내용·버튼을 이 글 아래에 붙임 (channel 주소만, 여러 번 가능)"))
+    rem = sub.add_parser("remote", help=t("권한 확인·질문 원격 해소 (dispatcher 용)"))
+    rem_sub = rem.add_subparsers(dest="remote_cmd", required=True)
+    ra = rem_sub.add_parser("answer", help=t("사용자가 글로 한 답을 질문·입력 대기에 넘김 (권한 확인은 안 됨)"))
+    ra.add_argument("token")
+    ra.add_argument("answer", help=t("보기 번호·이름 또는 사용자가 쓴 말 그대로"))
+    ra.add_argument("--ref", required=True, metavar="MSG_ID", help=t("그 답이 담긴 사용자 채널 메시지 ID"))
+    inbox_p = sub.add_parser("inbox", help=t("받은 메시지 목록"))
+    inbox_p.add_argument("--session")
+    inbox_p.add_argument("--all", action="store_true", help=t("모든 메시지"))
+    inbox_p.add_argument("--since", type=_duration, metavar="24h",
+                         help=t("이 기간 안에 온 것만 (예: 24h·90m·2d, 숫자만이면 시간). 주면 최대 500건"))
+    ack_p = sub.add_parser("ack", help=t("메시지 확인 처리 (handoff 는 상태 변경 가능)"))
+    ack_p.add_argument("id")
+    ack_p.add_argument("--state", choices=list(mailbox.HANDOFF_STATES[1:]))
+    ack_p.add_argument("--session")
+    setup_p = sub.add_parser("setup", help=t("처음 설치: 작업 폴더 저장 + hook·MCP·스킬 등록 + 점검 (여러 번 실행해도 됨)"))
+    setup_p.add_argument("--root", dest="setup_root", help=t("worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)"))
+    setup_p.add_argument("--schedule", action="store_true", help=t("10분마다 sync 도 등록 (macOS launchd)"))
+    setup_p.add_argument("--dry-run", action="store_true")
+    setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
+    setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
+    sc = sub.add_parser("install-scanner", help=t("Rust 바이너리(스캐너 stoner-scan·hook·MCP) 빌드 후 stoner 설치 환경에 넣음 (소스가 그대로면 건너뜀)"))
+    sc.add_argument("--dry-run", action="store_true")
+    sc.add_argument("--no-rust-install", action="store_true", help=t("Rust 가 없어도 설치를 묻지 않음"))
+    prac = sub.add_parser("practice", help=t("연습용 환경: start 로 만들고, 그 안에서 stoner 명령 실행 (예: practice clean --apply), end 로 지움"))
+    prac.add_argument("args", nargs=argparse.REMAINDER)
+    tut = sub.add_parser("tutorial", help=t("에이전트(Claude·Codex)와 함께 설치부터 report·clean 까지 따라 해 보는 튜토리얼 세션"))
+    tut.add_argument("agent", nargs="?", choices=["claude", "codex"], help=t("기본: 설치된 것 중 claude → codex"))
+    upd = sub.add_parser("update", help=t("소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)"))
+    upd.add_argument("--check", action="store_true", help=t("받지 않고 새 버전이 있는지만 확인"))
+    upd.add_argument("--quiet", action="store_true")
+    un = sub.add_parser("uninstall", aliases=["remove"],
+                        help=t("hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음"))
+    un.add_argument("--yes", action="store_true", help=t("묻지 않고 진행 (데이터 폴더도 지움, --keep-data 와 같이 쓰면 남김)"))
+    un.add_argument("--keep-data", action="store_true", help=t("데이터 폴더(~/.stoner/data)는 남김"))
+    un.add_argument("--dry-run", action="store_true")
+    imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
+    imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
+    mp.add_argument("--ticket", help=t("남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만"))
+    mp.add_argument("--done", type=int, metavar="ID", help=t("메모 끝냄"))
+    mp.add_argument("--undo", type=int, metavar="ID", help=t("끝낸 메모 되돌림 (승인 메모는 --source 새 근거 필요)"))
+    mp.add_argument("--edit", type=int, metavar="ID", help=t("메모 내용을 새 내용으로 바꿈"))
+    mp.add_argument("--show", type=int, metavar="ID", help=t("메모 한 건 전체를 줄바꿈 그대로 보기"))
+    mp.add_argument("--all", action="store_true", help=t("끝낸 메모도 보기"))
+    mp.add_argument("--search", help=t("내용으로 찾기"))
+    mp.add_argument("--session", help=t("남기는 세션 ID (Claude 는 자동, Codex 는 세션 시작 때 받은 ID)"))
+    mp.add_argument("--kind", choices=["approved", "pending", "done", "note"],
+                    help=t("메모 종류 (볼 때: 이 종류만). approved 는 --source 필수"))
+    mp.add_argument("--source", metavar="MSG_ID", help=t("근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)"))
+    mp.add_argument("--until", metavar="DATE", help=t("이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료"))
+    mp.add_argument("--by-kind", action="store_true", help=t("열린 메모를 종류별로 보기 (만료된 승인 표시)"))
+    sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
+    sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
+    sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))
+    sp.add_argument("--agent", choices=["claude", "codex"])
+    sp.add_argument("--limit", type=int, default=20)
+    pb = sub.add_parser("prod-branch", help=t("레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨"))
+    pb.add_argument("repo", nargs="?")
+    pb.add_argument("value", nargs="?", help=t("prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)"))
+    from stoner.agentnet import cli as net_cli
+    net_cli.add_parser(sub)
+    userrun.add_parser(sub, _duration)
+    config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
+    config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
+    config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
+    config_p.add_argument("value", nargs="?")
+    args = parser.parse_args()
+    if hasattr(args, "root") and not args.root:
+        args.root = store.work_root()
+    if args.command == "scan":
+        cmd_scan(args)
+    elif args.command == "hook":
+        hook.main(args.agent)
+    elif args.command == "hook-wait":
+        adapters.hook_wait_main(args.agent, adapters.default_timeout())
+    elif args.command == "hook-notify":
+        from stoner import remote
+        remote.hook_main(args.agent)
+    elif args.command == "deliver":
+        cmd_deliver(args)
+    elif args.command == "top":
+        from stoner import top
+        root = str(Path(args.root).expanduser())
+        if args.keys:
+            import curses
+            os.environ.setdefault("ESCDELAY", "25")
+            curses.wrapper(top.key_probe)
+        else:
+            from stoner import updates
+            conn = store.connect()
+            updates.check_in_background(conn, time.time())  # 주기 sync 가 없으면 여기서 하루 한 번 확인
+            conn.close()
+            print(top.once(root, args.cols)) if args.once else top.run(root, args.interval)
+    elif args.command == "mcp":
+        from stoner import mcp_server
+        mcp_server.main()
+    elif args.command == "install-hooks":
+        hooks_install.install(args.dry_run)
+    elif args.command == "sync":
+        cmd_sync(args)
+    elif args.command in ("clean", "gc"):
+        cmd_gc(args)
+    elif args.command == "status":
+        cmd_status(args)
+    elif args.command == "log":
+        cmd_log(args)
+    elif args.command == "query":
+        from stoner import query
+        raise SystemExit(query.main(args.sql, args.tables, args.limit, args.json, args.raw))
+    elif args.command == "install-schedule":
+        if args.report:
+            install.install_report_schedule(args.report, args.at, args.slack, args.dry_run, args.uninstall,
+                                            args.summarize)
+        else:
+            install.uninstall_schedule() if args.uninstall else install.install_schedule(args.interval, args.dry_run)
+    elif args.command == "report":
+        from datetime import date
+        from stoner import digest
+        digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
+                   args.out, args.slack, args.view, args.summarize, args.open_)
+    elif args.command == "install-mcp":
+        install.install_mcp(args.dry_run, args.codex_approve)
+    elif args.command == "install-skill":
+        install.install_skill(args.dry_run)
+    elif args.command == "send":
+        cmd_send(args)
+    elif args.command == "remote":
+        from stoner import remote
+        remote.answer_main(args.token, args.answer, args.ref)
+    elif args.command == "run":
+        userrun.main(args)
+    elif args.command == "listen":
+        if args.restart:
+            raise SystemExit(0 if install.restart_listen() else 1)
+        from stoner import ingress
+        ingress.run(args.channel, args.once)
+    elif args.command == "role":
+        from stoner import ingress
+        ingress.role_main(args.action, args.role, args.session, args.force)
+    elif args.command == "close":
+        cmd_close(args)
+    elif args.command == "guard":
+        from stoner import guard
+        guard.main(args.off)
+    elif args.command == "install-listen":
+        install.install_listen(args.channel, args.dry_run, args.uninstall)
+    elif args.command == "watchdog":
+        from stoner import failover
+        raise SystemExit(failover.run(args.channel, args.dry_run))
+    elif args.command == "install-watchdog":
+        install.install_watchdog(args.channel, args.dry_run, args.uninstall)
+    elif args.command == "channel":
+        from stoner.channels.slack import cli as slack_cli
+        if args.channel_cmd == "setup":
+            slack_cli.setup(args.mode, args.server)
+        elif args.channel_cmd == "link":
+            slack_cli.link(args.code, args.server, args.yes)
+        elif args.channel_cmd == "devices":
+            slack_cli.devices(args.revoke, args.revoke_others)
+        else:
+            slack_cli.peers(args.mode, args.allow, args.block, args.remove)
+    elif args.command == "net":
+        from stoner.agentnet import cli as net_cli
+        net_cli.main(args)
+    elif args.command == "inbox":
+        cmd_inbox(args)
+    elif args.command == "ack":
+        cmd_ack(args)
+    elif args.command == "setup":
+        from stoner import setup
+        setup.setup(args.setup_root, args.schedule, args.dry_run)
+        if not args.dry_run and not args.no_import:
+            # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴
+            print()
+            cmd_sync(argparse.Namespace(root=store.work_root(), idle_days=14, quiet=False))
+            from stoner import importer
+            importer.run(args.days)
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                print()
+                input(t("레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) "))
+                cmd_prod_branch(argparse.Namespace(repo=None, value=None))
+    elif args.command == "memo":
+        cmd_memo(args)
+    elif args.command == "search":
+        from stoner import search
+        print(search.render(search.find(" ".join(args.words), days=args.days, agent=args.agent, limit=args.limit),
+                            time.time()))
+    elif args.command == "prod-branch":
+        cmd_prod_branch(args)
+    elif args.command == "import":
+        from stoner import importer
+        importer.run(args.days)
+    elif args.command == "install-scanner":
+        from stoner import scanner
+        scanner.install(ask_rust=not args.no_rust_install, dry_run=args.dry_run)
+        # MCP 등록은 Rust 바이너리 유무로 명령이 달라서 이미 등록된 것만 맞춤 (hook 명령은 셸이 유무를 봄).
+        # 개발용 실행 환경(uv run 등)에서 빌드했을 때 실제 등록을 그 환경으로 바꾸지 않게 ~/.stoner 설치일 때만
+        from stoner import lifecycle
+        if lifecycle.in_home_venv():
+            install.install_mcp(args.dry_run, codex_approve=False, only_update=True)
+    elif args.command == "practice":
+        from stoner import practice
+        raise SystemExit(practice.main(args.args))
+    elif args.command == "tutorial":
+        from stoner import lifecycle
+        script = str(lifecycle.SRC / "tutorial.sh")
+        os.execvp("sh", ["sh", script] + ([args.agent] if args.agent else []))
+    elif args.command == "update":
+        if args.check:
+            from stoner import updates
+            raise SystemExit(updates.run_check(args.quiet))
+        from stoner import lifecycle
+        raise SystemExit(lifecycle.update())
+    elif args.command in ("uninstall", "remove"):
+        from stoner import lifecycle
+        raise SystemExit(lifecycle.uninstall(args.yes, args.keep_data, args.dry_run))
+    elif args.command == "doctor":
+        from stoner import setup
+        raise SystemExit(1 if setup.doctor() else 0)
+    elif args.command == "config":
+        if args.action in ("set", "unset", "approve") and not args.key or args.action == "set" and args.value is None:
+            parser.error("config set KEY VALUE / config unset KEY / config approve KEY")
+        cmd_config(args)

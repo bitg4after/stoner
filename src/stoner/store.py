@@ -1,0 +1,753 @@
+import hashlib
+import hmac
+import os
+import sqlite3
+import zlib
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_session (
+    session_id      TEXT PRIMARY KEY,
+    agent           TEXT NOT NULL,
+    agent_version   TEXT,
+    env_stack       TEXT,
+    start_cwd       TEXT,
+    pid             INTEGER,
+    owner           TEXT,
+    host            TEXT,
+    started_at      REAL NOT NULL,
+    last_seen_at    REAL NOT NULL,
+    last_prompt_at  REAL,
+    ended_at        REAL
+);
+-- hook 이 본 PR 생성 (gh pr create 결과 URL 등). 세션 → 만든 PR
+CREATE TABLE IF NOT EXISTS session_pr (
+    session_id      TEXT NOT NULL,
+    url             TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (session_id, url)
+);
+-- 사용자 설정 (언어·TUI 스타일 등). TUI 설정 탭과 CLI 가 공유
+CREATE TABLE IF NOT EXISTS setting (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_worktree (
+    session_id      TEXT NOT NULL,
+    worktree_path   TEXT NOT NULL,
+    first_seen_at   REAL NOT NULL,
+    last_seen_at    REAL NOT NULL,
+    touches         INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (session_id, worktree_path)
+);
+CREATE INDEX IF NOT EXISTS idx_session_worktree_path ON session_worktree(worktree_path);
+CREATE TABLE IF NOT EXISTS message (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    sender          TEXT NOT NULL,
+    to_type         TEXT NOT NULL,
+    to_value        TEXT,
+    ticket_key      TEXT,
+    subject         TEXT,
+    body            TEXT NOT NULL,
+    refs            TEXT,
+    reply_to        TEXT,
+    priority        TEXT NOT NULL DEFAULT 'normal',
+    state           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    expires_at      REAL
+);
+CREATE TABLE IF NOT EXISTS delivery (
+    message_id      TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    adapter         TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    delivered_at    REAL NOT NULL,
+    acked_at        REAL,
+    PRIMARY KEY (message_id, session_id)
+);
+CREATE TABLE IF NOT EXISTS work_unit (
+    id              TEXT PRIMARY KEY,   -- 티켓 키, 티켓 없으면 'untracked:<worktree path>'
+    ticket_key      TEXT,
+    parent_key      TEXT,
+    parent_type     TEXT,
+    title           TEXT,
+    jira_status     TEXT,
+    jira_category   TEXT,
+    origin          TEXT NOT NULL,      -- ticket | untracked
+    owner           TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    closed_at       REAL
+);
+CREATE TABLE IF NOT EXISTS worktree (
+    path            TEXT PRIMARY KEY,
+    repo            TEXT NOT NULL,
+    branch          TEXT,
+    work_unit_id    TEXT NOT NULL,
+    local_state     TEXT,
+    tier            TEXT,
+    reasons         TEXT,
+    last_active_at  REAL,
+    first_seen_at   REAL NOT NULL,
+    last_seen_at    REAL NOT NULL,
+    removed_at      REAL
+);
+CREATE TABLE IF NOT EXISTS pull_request (
+    url             TEXT PRIMARY KEY,
+    repo            TEXT NOT NULL,
+    number          INTEGER NOT NULL,
+    head            TEXT NOT NULL,
+    base            TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    work_unit_id    TEXT NOT NULL,
+    first_seen_at   REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_log (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts              REAL NOT NULL,
+    work_unit_id    TEXT,
+    kind            TEXT NOT NULL,
+    summary         TEXT NOT NULL,
+    payload         TEXT,
+    source          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_log_unit ON event_log(work_unit_id, ts);
+-- 커밋 메시지에서 본 키를 Jira 에 확인한 결과 (tickets.verify). found=0 은 티켓이 아닌 글자(UTF-8 등)
+CREATE TABLE IF NOT EXISTS ticket_check (
+    key             TEXT PRIMARY KEY,
+    found           INTEGER NOT NULL,
+    checked_at      REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memo (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    body            TEXT NOT NULL,
+    author          TEXT,               -- 남긴 세션 ID (사람이 직접 남기면 NULL)
+    work_unit_id    TEXT,               -- 관련 작업 단위 (티켓 키 등)
+    worktree_path   TEXT,               -- 남길 때 있던 worktree
+    created_at      REAL NOT NULL,
+    done_at         REAL
+    -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
+    -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지)
+);
+-- ingress v1 (docs/spec/ingress-v1.md): 외부 채널에서 받은 말. (channel, external_id) 로 중복 수신 방지
+CREATE TABLE IF NOT EXISTS inbound (
+    channel         TEXT NOT NULL,
+    external_id     TEXT NOT NULL,
+    thread_ref      TEXT NOT NULL,
+    author_id       TEXT NOT NULL,
+    author_name     TEXT,
+    text            TEXT NOT NULL,
+    reply_to_ext    TEXT,
+    forwarded       INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL,      -- routed | memo | command | rejected
+    message_id      TEXT,
+    memo_id         INTEGER,
+    received_at     REAL NOT NULL,
+    PRIMARY KEY (channel, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
+-- 채널로 보낸 stoner 메시지 (to channel:<채널>)
+CREATE TABLE IF NOT EXISTS outbound (
+    message_id      TEXT PRIMARY KEY,
+    channel         TEXT NOT NULL,
+    thread_ref      TEXT,
+    external_id     TEXT,
+    status          TEXT NOT NULL,      -- sent | failed
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    error           TEXT,
+    updated_at      REAL NOT NULL
+);
+-- channel:<채널> 메시지에 붙인 파일 (stoner send --attach). 보낼 때 허용 폴더·크기를 다시 확인
+CREATE TABLE IF NOT EXISTS message_attachment (
+    message_id      TEXT NOT NULL,
+    path            TEXT NOT NULL,
+    PRIMARY KEY (message_id, path)
+);
+CREATE TABLE IF NOT EXISTS channel_cursor (
+    channel         TEXT PRIMARY KEY,
+    cursor          TEXT,
+    updated_at      REAL NOT NULL
+);
+-- stoner listen 이 띄운 dispatcher 세션. 안 살아나서 다른 세션으로 바꾸면 replaced_at,
+-- 그 뒤 늦게 떠서 "역할 없음" 을 알리면 notified_at (listen 이 재시작해도 이어서 봄)
+-- 권한 확인·질문 대기의 원격 해소 (remote.py). state: recorded → queued → (forwarded →) sent → done|stale|expired|failed
+-- forwarded: dispatcher 에 넘김 (forward_msg). dispatcher 가 채널 글(ask_msg)에 붙이면 그 글 뒤에 버튼을 보냄
+CREATE TABLE IF NOT EXISTS remote_ask (
+    token           TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    kind            TEXT NOT NULL,      -- permission | choice | question
+    tool_name       TEXT,
+    summary         TEXT NOT NULL,
+    options         TEXT,               -- choice 보기 JSON
+    danger          TEXT,               -- 위험 패턴 이름 (있으면 버튼 없음·내용 가림)
+    state           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    sent_at         REAL,
+    thread_ref      TEXT,
+    external_id     TEXT,
+    sent_text       TEXT,
+    answered_at     REAL,
+    answer          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_remote_ask_session ON remote_ask(session_id, state);
+-- 무응답 세션 감시 (watchdog.py). wake: ref=세션, 깨우기 횟수·알린 시각 / stall: ref=메시지, 알린 시각
+CREATE TABLE IF NOT EXISTS watchdog (
+    kind            TEXT NOT NULL,
+    ref             TEXT NOT NULL,
+    since           REAL NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    attempt_at      REAL,
+    alerted_at      REAL,
+    tried           TEXT,
+    PRIMARY KEY (kind, ref)
+);
+-- Claude 계정 문제 (account.py). kind: login | limit | expiring, 종류마다 한 건 (계정 공통)
+CREATE TABLE IF NOT EXISTS account_issue (
+    kind            TEXT PRIMARY KEY,
+    error           TEXT,
+    detail          TEXT,
+    since           REAL NOT NULL,
+    last_at         REAL NOT NULL,
+    sessions        TEXT,           -- JSON {session_id: [transcript_path, 그때 크기]}
+    expires_at      TEXT,           -- claude auth status 의 loginExpiresAt (그때 값)
+    alerted_at      REAL
+);
+CREATE TABLE IF NOT EXISTS spawned_session (
+    session_id      TEXT PRIMARY KEY,
+    spawned_at      REAL NOT NULL,
+    replaced_at     REAL,
+    notified_at     REAL
+);
+-- 예약 ID와 Codex가 SessionStart에서 할당한 실제 ID를 연결하기 위한 일회용 예약
+CREATE TABLE IF NOT EXISTS codex_launch (
+    launch_id       TEXT PRIMARY KEY,
+    cwd             TEXT NOT NULL,
+    expires_at      REAL NOT NULL
+);
+-- stoner 가 `--to new` 로 띄운 작업 세션 (tabs.py). 탭을 닫아도 되는 세션인지 볼 때 씀 (spawned_session 은 디스패처만).
+-- closed_at: stoner 가 그 탭을 닫은 시각 (spawned_session 에도 같은 열). 한 번 닫은 세션은 다시 닫지 않음 —
+-- 사용자가 claude --resume 으로 다시 열면 같은 세션 ID 라서, 그 뒤로는 사용자가 연 탭
+CREATE TABLE IF NOT EXISTS spawned_work (
+    session_id      TEXT PRIMARY KEY,
+    spawned_at      REAL NOT NULL,
+    closed_at       REAL
+);
+-- 역할을 맡은 세션 (v1: dispatcher)
+CREATE TABLE IF NOT EXISTS session_role (
+    role            TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    assigned_at     REAL NOT NULL,
+    spawned_at      REAL
+);
+-- 채널 대화 ↔ 세션 직접 연결. 연결된 대화의 말은 dispatcher 대신 그 세션으로
+CREATE TABLE IF NOT EXISTS channel_link (
+    channel         TEXT NOT NULL,
+    thread_ref      TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (channel, thread_ref)
+);
+-- 직접 연결 버튼을 올린 글 (direct.py). 그 글의 버튼 누름만 받음 — 공유 채널에서 남이 만든 버튼 값이 들어오지 않게
+CREATE TABLE IF NOT EXISTS button_post (
+    channel         TEXT NOT NULL,
+    external_id     TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (channel, external_id)
+);
+-- 사용자 승인 원격 실행 (userrun.py, docs/spec/user-run-v1.md): 요청 접수·상태·실행 기록.
+-- 코드와 실행할 내용은 알림을 올린 listen 프로세스의 메모리에만 있음 → 이 표를 고쳐도 실행되거나 실행 내용이 바뀌지 않음
+-- state: requested → announced → running → done|failed|timeout|stopped|error / refused|expired|canceled|lost
+CREATE TABLE IF NOT EXISTS user_run (
+    id              TEXT PRIMARY KEY,
+    path            TEXT NOT NULL,      -- 심볼릭 링크를 따라간 실제 경로
+    sha256          TEXT NOT NULL,      -- 등록할 때 내용
+    size            INTEGER NOT NULL,
+    summary         TEXT NOT NULL,      -- 등록한 쪽이 쓴 한 줄 (확인 안 된 글)
+    requester       TEXT NOT NULL,      -- 등록한 세션 ID (세션 밖이면 user)
+    state           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    expires_at      REAL NOT NULL,
+    announced_at    REAL,
+    boot            TEXT,               -- 알림을 올린(코드를 가진) listen 프로세스
+    channel         TEXT,
+    thread_ref      TEXT,               -- 승인 전용 대화
+    external_id     TEXT,               -- 코드가 적힌 채널 글
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    approved_by     TEXT,               -- 코드를 입력한 채널 사용자 (<채널>:<user_id>)
+    approved_at     REAL,
+    approved_ext    TEXT,               -- 코드를 입력한 채널 메시지
+    started_at      REAL,
+    finished_at     REAL,
+    pid             INTEGER,
+    exit_code       INTEGER,
+    output_path     TEXT,
+    error           TEXT,
+    tell_output     INTEGER NOT NULL DEFAULT 1  -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
+);
+-- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
+-- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨)
+CREATE TABLE IF NOT EXISTS message_guard (
+    message_id      TEXT NOT NULL,
+    peer            TEXT NOT NULL,      -- 원래 요청한 사람 (Slack 사용자 ID)
+    PRIMARY KEY (message_id, peer)
+);
+CREATE TABLE IF NOT EXISTS session_guard (
+    session_id      TEXT NOT NULL,
+    peer            TEXT NOT NULL,
+    since           REAL NOT NULL,
+    PRIMARY KEY (session_id, peer)
+);
+CREATE TRIGGER IF NOT EXISTS guard_on_delivery AFTER INSERT ON delivery
+WHEN EXISTS (SELECT 1 FROM message_guard WHERE message_id = NEW.message_id)
+BEGIN
+    INSERT OR IGNORE INTO session_guard (session_id, peer, since)
+    SELECT NEW.session_id, peer, NEW.delivered_at FROM message_guard WHERE message_id = NEW.message_id;
+END;
+CREATE TRIGGER IF NOT EXISTS guard_on_send AFTER INSERT ON message
+WHEN EXISTS (SELECT 1 FROM session_guard WHERE session_id = NEW.sender)
+BEGIN
+    INSERT OR IGNORE INTO message_guard (message_id, peer)
+    SELECT NEW.id, peer FROM session_guard WHERE session_id = NEW.sender;
+END;
+-- 발신자 값은 세션이 바꿀 수 있음 (--from·환경변수·DB 직접). 표시가 붙은 세션이 stoner 를 부르면 PreToolUse hook 이
+-- guard_pending 에 남기고, 그 뒤 10초(guard.PENDING_SEC) 안에 생긴 메시지는 발신자와 상관없이 그 세션의 표시를 받음
+CREATE TABLE IF NOT EXISTS guard_pending (
+    session_id      TEXT PRIMARY KEY,
+    at              REAL NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS guard_on_pending AFTER INSERT ON message
+WHEN EXISTS (SELECT 1 FROM guard_pending WHERE at >= NEW.created_at - 10)
+BEGIN
+    INSERT OR IGNORE INTO message_guard (message_id, peer)
+    SELECT NEW.id, g.peer FROM guard_pending p JOIN session_guard g ON g.session_id = p.session_id
+    WHERE p.at >= NEW.created_at - 10;
+END;
+"""
+
+# 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
+MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
+              ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
+              ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
+              ("session_worktree", "worked_at", "REAL"), ("work_unit", "parent_title", "TEXT"),
+              ("pull_request", "created_at", "REAL"), ("pull_request", "merged_at", "REAL"),
+              ("work_unit", "description", "TEXT"), ("work_unit", "description_at", "REAL"),
+              ("work_unit", "todo", "INTEGER NOT NULL DEFAULT 0"), ("work_unit", "comments", "TEXT"),
+              ("pull_request", "body", "TEXT"), ("pull_request", "reviews", "TEXT"), ("pull_request", "files", "TEXT"),
+              ("pull_request", "details_at", "REAL"), ("agent_session", "cmux_surface", "TEXT"),
+              ("inbound", "reaction", "TEXT"), ("agent_session", "waiter_until", "REAL"), ("remote_ask", "mode", "TEXT"),
+              ("remote_ask", "truncated", "INTEGER NOT NULL DEFAULT 0"), ("outbound", "resolved_user", "TEXT"),
+              ("remote_ask", "forwarded_at", "REAL"), ("remote_ask", "forward_msg", "TEXT"), ("remote_ask", "ask_msg", "TEXT"),
+              ("remote_ask", "origin_at", "REAL"), ("memo", "kind", "TEXT"), ("memo", "source", "TEXT"),
+              ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
+              ("spawned_session", "closed_at", "REAL"), ("spawned_work", "closed_at", "REAL"),
+              ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1")]
+# 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
+# SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
+SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
+
+
+def _owner() -> str:
+    import getpass
+    return getpass.getuser()
+
+
+def _host() -> str:
+    import socket
+    return socket.gethostname()
+
+
+HOME_MARKER = ".stoner-home"
+
+
+def stoner_home() -> Path:
+    """stoner 설치·데이터를 모두 두는 폴더 (기본 ~/.stoner). venv/·data/·src(소스 링크) 가 들어감.
+    STONER_HOME 으로 다른 곳에 설치했으면 hook 처럼 환경변수 없이 도는 프로세스도 같은 곳을 쓰게
+    실행 환경(…/venv)의 상위 폴더 표시 파일로 찾음."""
+    if os.environ.get("STONER_HOME"):
+        return Path(os.environ["STONER_HOME"]).expanduser()
+    import sys
+    parent = Path(sys.prefix).parent
+    if (parent / HOME_MARKER).exists():
+        return parent
+    return Path.home() / ".stoner"
+
+
+def legacy_data_dir() -> Path:
+    return Path.home() / ".local/share/stoner"
+
+
+def data_dir() -> Path:
+    """DB·report·로그·캐시·설정 백업. 예전 위치(~/.local/share/stoner)에만 데이터가 있으면 setup 이 옮기기 전까지 그곳을 씀
+    (옮기기 전에 새 코드의 hook 이 빈 DB 를 새로 만들어 버리면 옮길 때 충돌하므로)."""
+    new = stoner_home() / "data"
+    if not new.exists() and legacy_data_dir().is_dir():
+        return legacy_data_dir()
+    return new
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("STONER_DB") or data_dir() / "stoner.db")
+
+
+def backup(path: Path) -> None:
+    """에이전트 설정을 고치기 전 사본을 데이터 폴더 backups/ 에 남김 (설정 폴더에 .bak 파일을 흩뿌리지 않으려고).
+    <이름>.orig 는 stoner 가 처음 고치기 전 원본이라 덮어쓰지 않고, <이름>.last 는 바로 전 상태."""
+    if not path.is_file():
+        return
+    import shutil
+    home = Path.home()
+    name = str(path.relative_to(home) if path.is_relative_to(home) else path.name).replace("/", "__")
+    folder = db_path().parent / "backups"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not (folder / f"{name}.orig").exists():
+        shutil.copy2(path, folder / f"{name}.orig")
+    shutil.copy2(path, folder / f"{name}.last")
+
+
+# 이 코드(store.py)를 받은 시각. 스키마 버전이 CRC 라 크기로 신구를 못 가리므로, user_version 을 쓴 코드의 이 값을
+# 설정 schema_code_time 에 같이 남겨 더 옛 코드가 버전을 되돌리지 않게 함 (규격: docs/spec/stale-v1.md)
+CODE_TIME = os.stat(__file__).st_mtime
+SCHEMA_CODE_TIME = "schema_code_time"
+
+
+def _newer_code_owns_schema(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("SELECT value FROM setting WHERE key = ?", (SCHEMA_CODE_TIME,)).fetchone()
+    except sqlite3.OperationalError:  # 표가 아직 없음 (새 DB)
+        return False
+    try:
+        return bool(row) and float(row[0]) > CODE_TIME + 1
+    except ValueError:
+        return False
+
+
+def secure_data_dir() -> int:
+    """데이터 폴더(DB 폴더)를 사용자 전용으로: 폴더·파일의 group·other 권한을 뺌 (실행 비트는 유지). 좁힌 항목 수.
+    채널로 주고받은 메시지 본문·설정이 DB 에 있음 (보안 #21)."""
+    root = db_path().parent
+    n = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for p in [dirpath] + [os.path.join(dirpath, f) for f in files]:
+            st = os.lstat(p)
+            if not os.path.islink(p) and st.st_mode & 0o077:
+                os.chmod(p, st.st_mode & 0o7700)
+                n += 1
+    return n
+
+
+def connect(own_schema: bool = False) -> sqlite3.Connection:
+    """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
+    그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
+    path = db_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not path.exists():  # SQLite 는 -wal·-shm 을 DB 파일과 같은 권한으로 만듦
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    if own_schema:
+        secure_data_dir()
+    # 여러 에이전트 hook 이 동시에 쓰므로 WAL + busy_timeout
+    conn = sqlite3.connect(path, timeout=3)
+    conn.execute("PRAGMA journal_mode=WAL")
+    # 스키마가 지난번과 같으면 테이블 생성·마이그레이션 확인을 건너뜀 (hook 이 자주 열기 때문)
+    if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        # update 전부터 떠 있는 옛 프로세스: 새 코드가 맞춘 스키마를 그대로 씀 (표·열 추가만 하므로 옛 코드도 읽고 쓸 수 있음).
+        # 버전을 되돌리면 Rust hook·MCP 가 계속 Python 으로 넘기고, 새 Python 이 다시 올리는 일이 반복됨
+        if not own_schema and _newer_code_owns_schema(conn):
+            return conn
+        if not own_schema:
+            secure_data_dir()
+        conn.executescript(SCHEMA)
+        for table, column, ctype in MIGRATIONS:
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     (SCHEMA_CODE_TIME, repr(CODE_TIME)))
+        conn.commit()
+    return conn
+
+
+def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
+    conn.execute("DELETE FROM codex_launch WHERE expires_at < ?", (now,))
+    conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + 3600))
+
+
+def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> None:
+    reserved = conn.execute(
+        "DELETE FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ? RETURNING launch_id",
+        (launch_id, str(Path(cwd).resolve()), now),
+    ).fetchone()
+    if not reserved or launch_id == session_id:
+        return
+    conn.execute(
+        "INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, ended_at, continued_in) "
+        "VALUES (?, 'codex', ?, ?, ?, ?)",
+        (launch_id, now, now, now, session_id),
+    )
+    conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (session_id, launch_id))
+    conn.execute("UPDATE session_role SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
+    conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
+    conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
+
+
+def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM agent_session WHERE session_id = ?", (session_id,)).fetchone() is not None
+
+
+def session_state(conn, session_id: str) -> tuple | None:
+    """(ended_at, pid, continued_in). 기록 없으면 None."""
+    return conn.execute("SELECT ended_at, pid, continued_in FROM agent_session WHERE session_id = ?",
+                        (session_id,)).fetchone()
+
+
+def revive_session(conn, session_id: str, pid: int | None) -> None:
+    conn.execute("UPDATE agent_session SET ended_at = NULL, pid = COALESCE(?, pid) WHERE session_id = ?",
+                 (pid, session_id))
+
+
+def reopen_continued(conn, session_id: str, pid: int | None) -> None:
+    """다른 세션으로 이어졌다고 합친 옛 ID 를 사용자가 다시 열어 쓰면 연결을 끊고 살림.
+    이미 새 세션으로 옮긴 기록(worktree·PR·메시지)은 그대로 둠."""
+    conn.execute("UPDATE agent_session SET continued_in = NULL, ended_at = NULL, pid = COALESCE(?, pid) "
+                 "WHERE session_id = ?", (pid, session_id))
+
+
+def insert_session(conn, session_id, agent, version, env_stack, cwd, pid, now) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_session "
+        "(session_id, agent, agent_version, env_stack, start_cwd, pid, owner, host, started_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, agent, version, ">".join(env_stack), cwd, pid, _owner(), _host(), now, now),
+    )
+
+
+def touch_session(conn, session_id, now, prompt=False, ended=False, socket_path=None, cmux_surface=None) -> None:
+    conn.execute(
+        "UPDATE agent_session SET last_seen_at = ?, "
+        "last_prompt_at = CASE WHEN ? THEN ? ELSE last_prompt_at END, "
+        "ended_at = CASE WHEN ? THEN ? ELSE ended_at END, "
+        "messaging_socket = COALESCE(?, messaging_socket), "
+        "cmux_surface = COALESCE(?, cmux_surface) WHERE session_id = ?",
+        (now, prompt, now, ended, now, socket_path, cmux_surface, session_id),
+    )
+
+
+def merge_session(conn, old: str, new: str, when: float) -> bool:
+    """같은 대화가 새 세션 ID 로 이어졌을 때 옛 세션의 기록을 새 세션으로 합침. 새 세션이 아직 기록 전이면 False.
+    옛 세션 행은 continued_in 만 남긴 채 종료로 둠. herdr 가 pane 을 옛 ID 로 알고 있고,
+    옛 ID 로 오는 메시지도 새 세션으로 보내야 해서 연결 정보로 씀."""
+    if not session_exists(conn, new):
+        return False
+    conn.execute(
+        "INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, touches, worked_at) "
+        "SELECT ?, worktree_path, first_seen_at, last_seen_at, touches, worked_at FROM session_worktree WHERE session_id = ? "
+        "ON CONFLICT(session_id, worktree_path) DO UPDATE SET "
+        "first_seen_at = MIN(first_seen_at, excluded.first_seen_at), "
+        "last_seen_at = MAX(last_seen_at, excluded.last_seen_at), touches = touches + excluded.touches, "
+        "worked_at = NULLIF(MAX(COALESCE(worked_at, 0), COALESCE(excluded.worked_at, 0)), 0)", (new, old))
+    conn.execute("INSERT OR IGNORE INTO session_guard (session_id, peer, since) "
+                 "SELECT ?, peer, since FROM session_guard WHERE session_id = ?", (new, old))
+    for table in ("session_pr", "delivery"):  # 새 세션에 같은 행이 이미 있으면 옮기지 않고 아래에서 지움
+        conn.execute(f"UPDATE OR IGNORE {table} SET session_id = ? WHERE session_id = ?", (new, old))
+    for table in ("session_worktree", "session_pr", "delivery"):
+        conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (old,))
+    conn.execute("UPDATE message SET sender = ? WHERE sender = ?", (new, old))
+    conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (new, old))
+    conn.execute(
+        "UPDATE agent_session AS n SET started_at = MIN(n.started_at, o.started_at), "
+        "last_prompt_at = NULLIF(MAX(COALESCE(n.last_prompt_at, 0), COALESCE(o.last_prompt_at, 0)), 0), "
+        "title = COALESCE(n.title, o.title) FROM agent_session AS o WHERE o.session_id = ? AND n.session_id = ?",
+        (old, new))
+    conn.execute("UPDATE agent_session SET continued_in = ?, ended_at = COALESCE(ended_at, ?) WHERE session_id = ?",
+                 (new, when, old))
+    return True
+
+
+SESSION_ID_LEN = 36  # Claude·Codex 세션 ID (UUID) 길이
+SESSION_PREFIX_MIN = 8
+
+
+def expand_session(conn, ref: str) -> str:
+    """세션 ID 앞부분(8자 이상)을 기록된 전체 세션 ID 로 풂. 정확히 있는 ID·맞는 게 없는 값은 그대로.
+    여러 세션과 맞으면 ValueError (어느 세션인지 모르는 채 저장하면 아무도 못 받음)."""
+    if len(ref) < SESSION_PREFIX_MIN or session_exists(conn, ref):
+        return ref
+    rows = conn.execute("SELECT session_id FROM agent_session WHERE substr(session_id, 1, ?) = ? LIMIT 2",
+                        (len(ref), ref)).fetchall()
+    if len(rows) > 1:
+        raise ValueError(f"session prefix {ref} matches several sessions — use the full session ID")
+    return rows[0][0] if rows else ref
+
+
+def resolve_session(conn, session_id: str) -> str:
+    """합쳐진 옛 세션 ID 면 지금 이어지는 세션 ID 로 바꿈."""
+    seen = {session_id}
+    while True:
+        row = conn.execute("SELECT continued_in FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+        if not row or not row[0] or row[0] in seen:
+            return session_id
+        session_id = row[0]
+        seen.add(session_id)
+
+
+def touch_worktrees(conn, session_id, paths, now, worked=()) -> None:
+    """worked: paths 중 실제로 작업한 worktree (hook.work_paths). 나머지는 참고로만 본 것이라 worked_at 을 안 바꿈."""
+    worked = {str(p) for p in worked}
+    conn.executemany(
+        "INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(session_id, worktree_path) DO UPDATE SET last_seen_at = excluded.last_seen_at, "
+        "touches = touches + 1, worked_at = COALESCE(excluded.worked_at, worked_at)",
+        [(session_id, str(p), now, now, now if str(p) in worked else None) for p in paths],
+    )
+
+
+def _alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def live_ids(conn, live) -> dict[str, int]:
+    """프로세스 기준 살아 있는 세션 ID → pid (live: agents.live_sessions 결과). 다른 세션으로 이어진 옛 ID(continued_in)는
+    이어받은 세션 ID 로 바꿈: 백그라운드로 옮긴 뒤에도 옛 대화창 프로세스가 옛 ID 로 남아 있는 경우가 있음.
+    이어받은 세션의 프로세스도 살아 있으면 그 pid 를 씀."""
+    ids: dict[str, int] = {}
+    for sid, pid in live.pids.items():
+        current = resolve_session(conn, sid)
+        if current == sid or current not in ids:
+            ids[current] = pid
+    return ids
+
+
+def is_live(live, ids: dict[str, int], agent: str, session_id: str, ended: float | None, pid: int | None) -> bool:
+    """live 목록을 만든 에이전트는 목록에 있는지만 봄 (오래 쉬어도 활성, 종료 기록이 있어도 프로세스가 있으면 활성).
+    목록을 못 만든 에이전트는 기존 방식(종료 기록 없음 + 기록된 pid 생존)."""
+    if agent in live.agents:
+        return session_id in ids
+    return ended is None and _alive(pid)
+
+
+def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
+    """sync 때 live 목록을 DB 종료 기록에 반영. 목록에 있는데 종료로 남은 세션은 되살리고(pid 도 갱신),
+    목록에 없는데 살아 있는 것으로 남은 세션은 종료 처리. 다른 세션으로 합쳐진 옛 세션은 건드리지 않음."""
+    if not live.agents:
+        return {}
+    pids = live_ids(conn, live)
+    counts = {"session_revived": 0, "session_ended": 0}
+    marks = ",".join("?" * len(live.agents))
+    rows = conn.execute(f"SELECT session_id, ended_at, pid FROM agent_session WHERE continued_in IS NULL "
+                        f"AND agent IN ({marks})", sorted(live.agents)).fetchall()
+    for sid, ended, pid in rows:
+        if sid in pids and (ended is not None or pid != pids[sid]):
+            conn.execute("UPDATE agent_session SET ended_at = NULL, pid = ? WHERE session_id = ?", (pids[sid], sid))
+            counts["session_revived"] += ended is not None
+        elif sid not in pids and ended is None:
+            conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
+            counts["session_ended"] += 1
+    return {k: v for k, v in counts.items() if v}
+
+
+PROTECT_HOURS = 24
+
+
+def worktree_usage(now: float | None = None, live=None) -> tuple[dict[str, float], dict[str, list[tuple]]]:
+    """(worktree → 마지막 사용 시각, worktree → 지금 그 worktree 에서 작업 중인 세션 목록). DB 가 없으면 빈 값.
+    작업 중 = 살아 있는 세션이 PROTECT_HOURS 안에 그 worktree 에서 실제로 작업함(worked_at).
+    참고만 한 worktree 나, 오래전에 작업하고 그대로 떠 있는 세션은 정리를 막지 않음.
+    (Codex 는 대화들이 데몬 pid 하나를 같이 써서 pid 만으로는 계속 살아 있는 것으로 보임)
+    live: agents.live_sessions() 결과. 없으면 여기서 구함."""
+    import time
+    if not db_path().exists():
+        return {}, {}
+    now = now or time.time()
+    if live is None:
+        from stoner import agents
+        live = agents.live_sessions()
+    conn = connect()
+    rows = conn.execute(
+        "SELECT w.worktree_path, w.last_seen_at, w.worked_at, s.session_id, s.agent, s.agent_version, s.env_stack, "
+        "s.pid, s.ended_at FROM session_worktree w JOIN agent_session s USING (session_id)"
+    ).fetchall()
+    ids = live_ids(conn, live)
+    conn.close()
+    last: dict[str, float] = {}
+    used: dict[str, list[tuple]] = {}
+    for path, seen, worked, sid, agent, version, env, pid, ended in rows:
+        last[path] = max(last.get(path, 0), seen)
+        if worked and worked >= now - PROTECT_HOURS * 3600 and is_live(live, ids, agent, sid, ended, pid):
+            used.setdefault(path, []).append((sid, agent, version, env))
+    return last, used
+
+
+# 설정한 root 가 없을 때 쓰는 흔한 작업 폴더 이름. 없으면 홈 폴더 (setup 은 세션 기록으로 먼저 추정함: setup.guess_root)
+COMMON_ROOTS = ("~/code", "~/src", "~/Projects", "~/projects", "~/workspace", "~/dev", "~/Developer", "~/repos",
+                "~/git", "~/PycharmProjects", "~/IdeaProjects")
+
+
+def default_root() -> Path:
+    for d in COMMON_ROOTS:
+        if Path(d).expanduser().is_dir():
+            return Path(d).expanduser()
+    return Path.home()
+
+
+def work_root() -> str:
+    """worktree 를 찾을 작업 폴더. STONER_ROOT > 설정 root(stoner setup) > 흔한 작업 폴더 > 홈."""
+    root = os.environ.get("STONER_ROOT")
+    if not root and db_path().exists():
+        conn = connect()
+        try:
+            root = get_setting(conn, "root", "")
+        finally:
+            conn.close()
+    return str(Path(root).expanduser() if root else default_root())
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str) -> str:
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (key, value))
+
+
+# 셸 명령으로 실행하는 설정. 사람이 확인한 값의 sha256 을 <키>_approved 에 두고, 실행 직전에 지금 값과 맞는지 봄 (보안 #24).
+# 같은 사용자 권한이면 해시도 고칠 수 있어서 완전히 막지는 못하고, 설정값만 바꾸는 주입을 막음
+APPROVED_COMMANDS = ("dispatcher_command", "summarizer")
+APPROVAL_INIT = "command_approval_init"
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def approve_setting(conn: sqlite3.Connection, key: str) -> None:
+    """지금 값을 승인함. 사람이 직접 하는 경로(setup·channel link 의 코드 틀, 터미널의 config set·approve)에서만 부름."""
+    set_setting(conn, f"{key}_approved", _digest(get_setting(conn, key, "")))
+
+
+def init_approvals(conn: sqlite3.Connection) -> None:
+    """한 번만: 이 확인이 생기기 전부터 있던 값은 승인한 것으로 봄 (업데이트 뒤 dispatcher 가 멈추지 않게).
+    config set 은 새 값을 쓰기 전에 불러서, 그 새 값이 여기에 묻어가지 않게 함."""
+    if not get_setting(conn, APPROVAL_INIT, ""):
+        with conn:
+            for k in APPROVED_COMMANDS:
+                if get_setting(conn, k, "") and not get_setting(conn, f"{k}_approved", ""):
+                    approve_setting(conn, k)
+            set_setting(conn, APPROVAL_INIT, "1")
+
+
+def command_approved(conn: sqlite3.Connection, key: str, value: str) -> bool:
+    init_approvals(conn)
+    return hmac.compare_digest(get_setting(conn, f"{key}_approved", ""), _digest(value))

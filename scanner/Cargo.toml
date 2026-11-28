@@ -1,0 +1,24 @@
+[package]
+name = "stoner-scan"
+version = "0.1.1"
+edition = "2021"
+description = "stoner git_scan.scan 의 libgit2 구현 (선택 설치, 없으면 Python 경로로 동작)"
+publish = false
+
+[[bin]]
+name = "stoner-scan"
+path = "src/main.rs"
+
+[dependencies]
+# https·ssh 를 끄면 OpenSSL 없이 vendored libgit2 만 빌드됨 (로컬 저장소 읽기만 하므로 불필요)
+git2 = { version = "0.21", default-features = false }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

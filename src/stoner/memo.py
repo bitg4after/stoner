@@ -1,0 +1,419 @@
+"""메모: 세션·사람이 '나중에 할 일·기억할 것' 을 남겨 두는 곳. CLI·MCP·top·status 가 같이 씀.
+
+남길 때 작업 단위를 붙임: ticket 을 주면 그 티켓, 아니면 지금 위치(cwd)가 속한 worktree 의 작업 단위.
+남긴 세션(author)도 기록해서 top 에서 어느 대화에서 나온 메모인지 볼 수 있음.
+
+종류(kind): approved(사용자가 미리 허락한 범위) · pending(기다리는 일) · done(끝난 일 기록) · note(그 밖).
+종류 칸이 비어 있는 옛 메모는 본문 첫머리 머리표([APPROVED] 등)로 보고, 없으면 note.
+approved 는 근거(source)가 사용자가 채널로 직접 보낸 메시지일 때만 남길 수 있음 (DB 기록으로 확인, 본문 글은 안 봄).
+근거는 받은 지 memo_source_max_age_sec(기본 24시간) 안이어야 하고, 기한(until)이 꼭 있어야 하며 memo_approved_max_sec
+(기본 14일)를 넘지 못함 (두 설정은 줄이는 쪽만 반영). 근거 메시지 하나는 메모 하나에만 쓰임.
+이미 있는 메모를 approved 로 고치거나(본문·종류·근거·기한 무엇이든) 닫힌 승인을 다시 열 때는 그 메모의 마지막 변경
+(changed_at: 고침·닫음·다시 엶, 없으면 남긴 때) 뒤에 받은 사용자 메시지를 새 근거로 붙여야 함 → 세션이 범위를 넓히거나
+기한을 늘리거나 닫힌 승인을 되살리지 못함.
+until_at 이 지난 approved 는 만료 — 다시 물어야 함. stoner clean 은 열린 approved·pending 메모가 붙은 worktree 를
+자동정리하지 않음 (snapshot.gather)."""
+import re
+import time
+import unicodedata
+from dataclasses import dataclass
+
+from stoner import i18n
+
+t = i18n.translator({
+    "메모 #{id} 없음": "memo #{id} not found", "빈 메모": "empty memo",
+    "종류는 {kinds} 중 하나": "kind must be one of {kinds}",
+    "approved 메모는 --source 로 사용자가 채널로 보낸 메시지 ID 를 붙여야 함": (
+        "an approved memo needs --source with the ID of a message the user sent on a channel"),
+    "근거 #{id} 는 사용자가 채널로 직접 보낸 메시지가 아님 (전달·다른 사람·세션 메시지는 안 됨)": (
+        "source #{id} is not a message the user sent on a channel (forwarded, other people's and session messages do not count)"),
+    "근거 #{id} 는 {hours}시간보다 오래된 메시지 — 사용자에게 다시 물어 새 메시지를 근거로": (
+        "source #{id} is older than {hours} hours — ask the user again and use the new message as the source"),
+    "근거 #{id} 는 메모 #{memo} 의 마지막 변경보다 앞선 메시지 — 승인 메모를 고치려면 그 뒤 사용자에게 받은 새 메시지를 근거로": (
+        "source #{id} predates the last change of memo #{memo} — to change an approval, use a newer message from the user"),
+    "근거 #{id} 는 이미 메모 #{memo} 의 근거 — 메시지 하나는 승인 메모 하나에만": (
+        "source #{id} is already the source of memo #{memo} — one message backs one approval only"),
+    "approved 메모는 --until 기한이 필요 (최대 {days}일)": "an approved memo needs --until (at most {days} days)",
+    "approved 기한은 지금부터 {days}일까지": "an approval's --until must be within {days} days from now",
+    "approved 기한이 이미 지남": "the approval's --until is already past",
+    "붙은 작업 없음 — clean 이 지키는 worktree 없음": "no attached work — keeps no worktree from clean",
+    "근거 없음": "no source",
+    "approved 메모 근거(사용자 채널 메시지)로 쓸 수 있는 최대 나이 (초)": (
+        "maximum age of the user's channel message used as an approved memo's source (seconds)"),
+    "approved 메모 기한(--until)의 최대 길이 (초, 남기거나 고친 때부터)": (
+        "maximum length of an approved memo's --until (seconds from when it is saved or changed)"), "⌛ 만료 — 다시 물을 것": "⌛ expired — ask again", "~{date} 까지": "until {date}",
+    "사용자가 미리 허락한 범위": "approved in advance by the user", "기다리는 일": "waiting work",
+    "끝난 일": "finished work", "그 밖의 메모": "other memos", "열린 메모 없음": "no open memos",
+    "열림": "open", "끝남 {ago}": "done {ago}", "남김 {ago}": "left {ago}", "종류 {kind}": "kind {kind}",
+    "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}",
+})
+
+KINDS = ("approved", "pending", "done", "note")
+TAGS = {"approved": "[APPROVED]", "pending": "[PENDING]", "done": "[DONE]", "note": "[NOTE]"}
+# 본문 첫머리 머리표 → 종류 (종류 칸이 빈 옛 메모용). 한글 머리표는 PR #36 이전 dispatcher 메모
+_BODY_TAGS = {"[APPROVED]": "approved", "[PENDING]": "pending", "[DONE]": "done", "[NOTE]": "note",
+              "[승인]": "approved", "[대기]": "pending", "[완료 기록]": "done", "[완료]": "done"}
+TITLES = {"approved": "사용자가 미리 허락한 범위", "pending": "기다리는 일", "done": "끝난 일", "note": "그 밖의 메모"}
+
+# 설정 키 → (기본값, 설명). stoner config 로 줄이기만 됨 (기본값보다 큰 값·0 이하·inf·nan·숫자 아님은 기본값)
+SETTINGS = {
+    "memo_source_max_age_sec": (86400.0, "approved 메모 근거(사용자 채널 메시지)로 쓸 수 있는 최대 나이 (초)"),
+    "memo_approved_max_sec": (14 * 86400.0, "approved 메모 기한(--until)의 최대 길이 (초, 남기거나 고친 때부터)"),
+}
+
+
+def setting(conn, key: str) -> float:
+    """설정값. 상한을 넓히는 값은 받지 않음 (세션이 config 로 승인 규칙을 풀지 못하게)."""
+    from stoner import store
+    default = SETTINGS[key][0]
+    try:
+        value = float(store.get_setting(conn, key, "") or default)
+    except ValueError:
+        return default
+    return value if 0 < value <= default else default  # nan 은 비교가 모두 False → 기본값
+
+
+@dataclass
+class Memo:
+    id: int
+    body: str
+    author: str | None
+    unit: str | None
+    path: str | None
+    created_at: float
+    done_at: float | None
+    stored_kind: str | None = None
+    source: str | None = None
+    until: float | None = None
+    changed_at: float | None = None
+
+    @property
+    def kind(self) -> str:
+        return self.stored_kind or body_kind(self.body) or "note"
+
+    def expired(self, now: float) -> bool:
+        return self.until is not None and self.until <= now and not self.done_at
+
+    @property
+    def special(self) -> bool:
+        """종류·근거·기한이 있거나 머리표로 시작 → 줄 모양이 일반 메모와 다름 (Rust MCP 는 이 경우 Python 에 넘김)."""
+        return bool(self.stored_kind or self.source or self.until is not None or body_kind(self.body))
+
+
+COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
+
+
+def body_kind(body: str) -> str | None:
+    head = (body or "").lstrip()
+    return next((k for tag, k in _BODY_TAGS.items() if head.startswith(tag)), None)
+
+
+def _user_row(conn, source: str) -> tuple[str, float, set[str]] | None:
+    """source 가 사용자가 채널로 직접 보낸 메시지면 (ID, 받은 시각, 같은 메시지를 가리키는 근거 표기들). mailbox.user_request 와 같은 기준:
+    external:<채널> 발신 + stoner listen 기록(inbound)상 그 채널 허용 사용자 본인 + 전달 아님.
+    `<채널>:<채널 메시지 ID>` 꼴은 사용자가 채널 /memo 로 직접 남긴 글 (inbound 기록으로 확인)."""
+    from stoner import ingress
+    mid = (source or "").strip().removeprefix("#")
+    if ":" in mid:
+        channel, ext = mid.split(":", 1)
+        row = conn.execute("SELECT channel, author_id, received_at, external_id, message_id FROM inbound "
+                           "WHERE channel = ? AND external_id = ? AND forwarded = 0", (channel, ext)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT i.channel, i.author_id, i.received_at, i.external_id, i.message_id FROM message o "
+            "JOIN inbound i ON i.message_id = o.id "
+            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND i.forwarded = 0", (mid,)).fetchone()
+    if not row or row[1] not in ingress.allowed_users(conn, row[0]):
+        return None
+    return mid, row[2], {f"{row[0]}:{row[3]}", *([row[4]] if row[4] else [])}  # 메시지 ID 꼴·<채널>:<ID> 꼴
+
+
+def user_message(conn, source: str) -> str | None:
+    """source 가 사용자가 채널로 직접 보낸 메시지면 그 ID (_user_row 참고)."""
+    row = _user_row(conn, source)
+    return row[0] if row else None
+
+
+def _checked(conn, body: str, kind: str | None, source: str | None, until: float | None, now: float,
+             by_user: bool = False, after: tuple[int, float] | None = None
+             ) -> tuple[str | None, str | None, float | None]:
+    """(저장할 종류, 근거, 기한). 종류가 approved(직접 주거나 본문 머리표)면 아니면 ValueError:
+    근거가 사용자 메시지이고 받은 지 memo_source_max_age_sec 안, 기한이 있고 지금부터 memo_approved_max_sec 안.
+    after: (메모 ID, 마지막 변경 시각) — 고칠 때 근거는 그보다 뒤에 받은 메시지여야 함.
+    근거 메시지는 다른 메모(닫힌 것·종류를 바꾼 것 포함)의 근거로 쓰인 적이 없어야 함.
+    by_user: 허용 사용자가 채널에서 직접 쓴 글 (ingress /memo, 수신 기록이 아직 없어 확인을 건너뜀, 기한이 없으면 최대 기한)."""
+    if kind is not None and kind not in KINDS:
+        raise ValueError(t("종류는 {kinds} 중 하나", kinds=", ".join(KINDS)))
+    source = (source or "").strip().removeprefix("#") or None
+    if (kind or body_kind(body)) != "approved":
+        return kind, source, until
+    max_until = setting(conn, "memo_approved_max_sec")
+    days = f"{max_until / 86400:g}"
+    if by_user and source and not after:
+        return kind, source, until if until is not None else now + max_until
+    if not source:
+        raise ValueError(t("approved 메모는 --source 로 사용자가 채널로 보낸 메시지 ID 를 붙여야 함"))
+    row = _user_row(conn, source)
+    if not row:
+        raise ValueError(t("근거 #{id} 는 사용자가 채널로 직접 보낸 메시지가 아님 (전달·다른 사람·세션 메시지는 안 됨)",
+                           id=source))
+    names = sorted(row[2])
+    used = conn.execute(f"SELECT id FROM memo WHERE id != ? AND source IN ({','.join('?' * len(names))}) LIMIT 1",
+                        (after[0] if after else -1, *names)).fetchone()
+    if used:
+        raise ValueError(t("근거 #{id} 는 이미 메모 #{memo} 의 근거 — 메시지 하나는 승인 메모 하나에만", id=source, memo=used[0]))
+    max_age = setting(conn, "memo_source_max_age_sec")
+    if row[1] < now - max_age:
+        raise ValueError(t("근거 #{id} 는 {hours}시간보다 오래된 메시지 — 사용자에게 다시 물어 새 메시지를 근거로",
+                           id=source, hours=f"{max_age / 3600:g}"))
+    if after and row[1] <= after[1]:
+        raise ValueError(t("근거 #{id} 는 메모 #{memo} 의 마지막 변경보다 앞선 메시지 — 승인 메모를 고치려면 그 뒤 "
+                           "사용자에게 받은 새 메시지를 근거로", id=source, memo=after[0]))
+    if until is None:
+        raise ValueError(t("approved 메모는 --until 기한이 필요 (최대 {days}일)", days=days))
+    if until <= now:
+        raise ValueError(t("approved 기한이 이미 지남"))
+    if until > now + max_until:
+        raise ValueError(t("approved 기한은 지금부터 {days}일까지", days=days))
+    return kind, source, until
+
+
+def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
+    """cwd 가 속한 worktree 의 (작업 단위, 경로). 가장 깊은 worktree 를 고름 (기준 checkout 은 작업 단위로 안 봄)."""
+    if not cwd:
+        return None, None
+    best = None
+    for path, uid, is_base in conn.execute("SELECT path, work_unit_id, is_base FROM worktree WHERE removed_at IS NULL"):
+        if (cwd == path or cwd.startswith(path.rstrip("/") + "/")) and (best is None or len(path) > len(best[0])):
+            best = (path, uid, is_base)
+    if not best:
+        return None, None
+    return (None if best[2] else best[1]), best[0]
+
+
+def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
+        cwd: str | None = None, kind: str | None = None, source: str | None = None,
+        until: float | None = None, by_user: bool = False) -> int:
+    """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고)."""
+    now = now or time.time()
+    kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
+    unit, path = _unit_for(conn, cwd)
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.strip(), author, ticket or unit, path, now, kind, source, until))
+    return cur.lastrowid
+
+
+def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
+         query: str | None = None, limit: int = 100, kind: str | None = None) -> list[Memo]:
+    where, params = [], []
+    if not include_done:
+        where.append("done_at IS NULL")
+    if unit:
+        where.append("work_unit_id = ?")
+        params.append(unit)
+    if author:
+        where.append("author = ?")
+        params.append(author)
+    if query:
+        where.append("body LIKE ?")
+        params.append(f"%{query}%")
+    sql = f"SELECT {COLUMNS} FROM memo" + (" WHERE " + " AND ".join(where) if where else "") + \
+        " ORDER BY done_at IS NOT NULL, created_at DESC" + ("" if kind else " LIMIT ?")
+    rows = [Memo(*r) for r in conn.execute(sql, (*params,) if kind else (*params, limit))]
+    return [m for m in rows if m.kind == kind][:limit] if kind else rows
+
+
+def get(conn, memo_id: int) -> Memo | None:
+    r = conn.execute(f"SELECT {COLUMNS} FROM memo WHERE id = ?", (memo_id,)).fetchone()
+    return Memo(*r) if r else None
+
+
+def _last_change(m: Memo) -> tuple[int, float]:
+    return m.id, max(m.created_at, m.changed_at or 0)
+
+
+def done(conn, memo_id: int, now: float | None = None, undo: bool = False, source: str | None = None,
+         until: float | None = None) -> Memo:
+    """끝냄 표시 (undo 면 되돌림, 둘 다 changed_at 을 적음). 없으면 KeyError.
+    닫힌 승인을 다시 열 때는 고치기와 같은 검사 (마지막 변경 뒤에 받은 사용자 메시지 source, 기한) → 아니면 ValueError."""
+    old = get(conn, memo_id)
+    if not old:
+        raise KeyError(t("메모 #{id} 없음", id=memo_id))
+    now = now or time.time()
+    new_source, new_until = old.source, old.until
+    if undo and old.done_at and old.kind == "approved":
+        _, new_source, new_until = _checked(conn, old.body, old.stored_kind, source,
+                                            until if until is not None else old.until, now, after=_last_change(old))
+    with conn:
+        conn.execute("UPDATE memo SET done_at = ?, changed_at = ?, source = ?, until_at = ? WHERE id = ?",
+                     (None if undo else now, now, new_source, new_until, memo_id))
+    return get(conn, memo_id)
+
+
+def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: str | None = None,
+         until: float | None = None, now: float | None = None) -> Memo:
+    """내용·종류·근거·기한 고침 (붙은 작업·남긴 세션은 그대로, 준 것만 바뀜). 없으면 KeyError,
+    고칠 것이 없거나 approved 근거가 맞지 않으면 ValueError. 고친 결과가 approved 면 무엇을 고치든 이 메모의
+    마지막 변경 뒤에 받은 사용자 메시지를 새 근거로 요구 (범위 넓히기·기한 늘리기·종류 바꿨다 되돌리기를 막음).
+    approved 가 아닌 종류로 바꾸는 것(승인 거두기)은 근거 없이 됨."""
+    old = get(conn, memo_id)
+    if not old:
+        raise KeyError(t("메모 #{id} 없음", id=memo_id))
+    body = (body or "").strip()
+    if not body and kind is None and source is None and until is None:
+        raise ValueError(t("빈 메모"))
+    now = now or time.time()
+    new_body = body or old.body
+    new_kind, new_source, new_until = _checked(
+        conn, new_body, kind if kind is not None else old.stored_kind, source if source is not None else old.source,
+        until if until is not None else old.until, now, after=_last_change(old))
+    with conn:
+        conn.execute("UPDATE memo SET body = ?, kind = ?, source = ?, until_at = ?, changed_at = ? WHERE id = ?",
+                     (new_body, new_kind, new_source, new_until, now, memo_id))
+    return get(conn, memo_id)
+
+
+def _char_width(c: str) -> int:
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def _text_width(text: str) -> int:
+    return sum(map(_char_width, text))
+
+
+def wrap(text: str, cols: int, hang: str | None = None) -> list[str]:
+    """한 줄을 표시 폭(한글·전각은 2칸) cols 에 맞게 접음. 되도록 공백에서 끊고, 이어지는 줄은 hang 만큼 들여씀
+    (없으면 첫 줄의 들여쓰기). 폭이 너무 좁으면(들여쓰기 빼고 8칸 미만) 접지 않음."""
+    indent = text[:len(text) - len(text.lstrip())] if hang is None else hang
+    start = _text_width(indent)
+    if cols - start < 8 or _text_width(text) <= cols:
+        return [text]
+    out, cur, used = [], "", 0
+    for ch in text:
+        w = _char_width(ch)
+        if used + w > cols:
+            cut = cur.rfind(" ")
+            if ch == " ":
+                head, cur = cur, indent
+            elif cut > 0 and cur[:cut].strip() and start + _text_width(cur[cut + 1:]) + w <= cols:
+                head, cur = cur[:cut], indent + cur[cut + 1:]  # 공백에서 끊음 (끊은 뒤 조각이 한 줄에 들어갈 때만)
+            else:
+                head, cur = cur, indent
+            out.append(head.rstrip())
+            used = _text_width(cur)
+            if ch == " ":
+                continue
+        cur += ch
+        used += w
+    if cur.strip():
+        out.append(cur)
+    return out
+
+
+def body_lines(m: Memo, indent: str = "", cols: int = 0, skip: int = 0) -> list[str]:
+    """본문을 줄바꿈 그대로 (skip: 앞에서 뺄 줄 수 — 제목 줄을 따로 보여 줄 때 1). cols 가 있으면 그 폭에 맞게 접고,
+    접혀 이어지는 줄은 2칸 더 들여써서 원래 줄의 시작과 구분."""
+    out = []
+    for raw in m.body.splitlines()[skip:]:
+        lead = raw[:len(raw) - len(raw.lstrip())]
+        out += wrap(indent + raw, cols, indent + lead + "  ") if cols else [indent + raw]
+    return out
+
+
+def more_lines(m: Memo) -> str:
+    """첫 줄만 보여 주는 곳에 붙이는 표시: 본문에 줄이 더 있으면 '+N줄', 없으면 빈 글자."""
+    from stoner import shared
+    extra = len(m.body.splitlines()) - 1
+    return shared.text("mcp.memo_more_lines", n=extra) if extra > 0 else ""
+
+
+def line(m: Memo, now: float, root: str = "", more: bool = True) -> str:
+    """목록 한 줄 (본문 첫 줄만). more: 본문에 줄이 더 있으면 '+N줄' 을 붙임 — 아래에 나머지 줄을 같이 보여 주는 곳은 False."""
+    from stoner import report
+    unit = (m.unit or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/") if m.unit else "-"
+    mark = "✓" if m.done_at else "·"
+    first = m.body.splitlines()[0] if m.body else ""
+    if m.stored_kind and not first.startswith(TAGS[m.kind]):
+        first = f"{TAGS[m.kind]} {first}"
+    notes = [more_lines(m)] if more and more_lines(m) else []
+    if m.kind == "approved":
+        notes.append(f"← #{m.source}" if m.source else t("근거 없음"))
+    if m.until is not None:
+        notes.append(t("⌛ 만료 — 다시 물을 것") if m.expired(now)
+                     else t("~{date} 까지", date=time.strftime("%m-%d %H:%M", time.localtime(m.until))))
+    if m.kind in ("approved", "pending") and not m.done_at and not m.unit and not m.path:
+        notes.append(t("붙은 작업 없음 — clean 이 지키는 worktree 없음"))
+    return f"{mark} #{m.id:<4} {report.ago(m.created_at, now):<8} [{unit}] {first}" + \
+        (f"  ({' · '.join(notes)})" if notes else "")
+
+
+def full(m: Memo, now: float, root: str = "", cols: int = 0) -> str:
+    """메모 한 건 전체: 머리줄(ID·상태·종류·작업·남긴 세션·근거·기한) + 빈 줄 + 본문을 줄바꿈 그대로.
+    cols 가 있으면(터미널) 긴 줄을 그 폭에 맞게 접음."""
+    from stoner import report
+    unit = (m.unit or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/") if m.unit else "-"
+    head = [f"#{m.id}", t("끝남 {ago}", ago=report.ago(m.done_at, now)) if m.done_at else t("열림"),
+            t("남김 {ago}", ago=report.ago(m.created_at, now)), t("종류 {kind}", kind=m.kind), t("작업 {unit}", unit=unit)]
+    if m.author:
+        head.append(t("남긴 세션 {sid}", sid=m.author[:8]))
+    if m.kind == "approved":
+        head.append(f"← #{m.source}" if m.source else t("근거 없음"))
+    if m.until is not None:
+        head.append(t("⌛ 만료 — 다시 물을 것") if m.expired(now)
+                    else t("~{date} 까지", date=time.strftime("%m-%d %H:%M", time.localtime(m.until))))
+    return "\n".join([" · ".join(head), "", *body_lines(m, cols=cols)])
+
+
+def listing(rows: list[Memo], now: float, root: str = "", cols: int = 0, indent: str = "        ") -> str:
+    """메모 목록: 한 건마다 머리줄 + 나머지 본문 줄(들여씀). cols 가 있으면(터미널) 긴 줄을 그 폭에 맞게 접고,
+    여러 줄 메모 앞뒤에 빈 줄을 넣어 메모끼리 구분."""
+    out, prev_multi = [], False
+    for m in rows:
+        rest = body_lines(m, indent, cols, skip=1)
+        if cols and out and (rest or prev_multi):
+            out.append("")
+        head = line(m, now, root, more=False)
+        out += (wrap(head, cols, indent) if cols else [head]) + rest
+        prev_multi = bool(rest)
+    return "\n".join(out)
+
+
+def by_kind(conn, now: float, root: str = "", ticket: str | None = None, cols: int = 0) -> str:
+    """열린 메모를 종류별로 (approved → pending → done → note). 만료된 승인은 '다시 물을 것' 표시."""
+    rows = find(conn, unit=ticket, limit=1000)
+    out = []
+    for kind in KINDS:
+        group = [m for m in rows if m.kind == kind]
+        if kind == "approved":  # 만료된 승인은 뒤로
+            group.sort(key=lambda m: m.expired(now))
+        if not group:
+            continue
+        out.append(f"{TAGS[kind]} {t(TITLES[kind])} ({len(group)})")
+        for m in group:
+            head = "  " + line(m, now, root, more=False)
+            out += (wrap(head, cols, "          ") if cols else [head]) + body_lines(m, "          ", cols, skip=1)
+        out.append("")
+    return "\n".join(out).rstrip() or t("열린 메모 없음")
+
+
+_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def parse_until(value: str, now: float | None = None) -> float:
+    """--until: YYYY-MM-DD (그날 끝까지, 현지 시각) 또는 기간(24h·90m·3d, 숫자만이면 시간). 틀리면 ValueError."""
+    value = value.strip()
+    if m := _DATE.match(value):
+        day = time.mktime((int(m[1]), int(m[2]), int(m[3]), 0, 0, 0, 0, 0, -1))
+        return day + 86400 - 1
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", value)
+    if not m:
+        raise ValueError(value)
+    return (now or time.time()) + float(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 3600}[m[2]]
+
+
+def for_worktree(memos: list[Memo], path: str, units: set[str]) -> list[Memo]:
+    """그 worktree 에 붙은 메모: 남길 때 그 worktree 에 있었거나, 작업 단위(티켓 등)가 같음."""
+    return [m for m in memos if m.path == path or (m.unit and m.unit in units)]

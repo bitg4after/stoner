@@ -1,0 +1,139 @@
+<p align="center"><img src="docs/images/logo.png" width="120" alt="stoner logo"></p>
+
+# stoner
+
+**English** · [한국어](README.ko.md)
+
+A local single source of truth for your coding-agent work.
+stoner records tickets, worktrees, agent sessions, PR status and their history in SQLite, and delivers messages between sessions.
+
+## Why
+
+Running several Claude Code and Codex sessions across several tickets at once made the work faster, but keeping track of that work got harder.
+
+**The problems it set out to solve**
+
+1. **Losing track of what I was working on**
+   - Per piece of work: how far each ticket has gone (shipped to dev? waiting for prod review?)
+   - Per session: which of the many open sessions is working on which ticket and worktree
+2. **Things don't get cleaned up after the work is done**
+   - The PR is merged but the Jira ticket is still open
+   - Finished worktrees pile up because checking whether they are safe to delete is tedious
+3. **Hard to tell what I did this week**
+   - Writing it up means digging through commits, PRs and conversation logs again
+4. **Nowhere to leave notes for other agents or for my future self**
+   - Asking another session for a review or handing work over needs a human to relay it
+   - There is no good place to jot down "I need to do this later"
+
+**What stoner does**
+
+1. **Status:** agent hooks record sessions, the worktrees they worked in and the PRs they opened; `stoner sync` brings in git, GitHub and Jira state. See it per piece of work and per session in `stoner top` or `stoner status`
+2. **Cleanup:** `stoner clean` removes only worktrees with no local changes and no unshipped commits, and flags tickets that are merged but still open
+3. **Review:** `stoner report` summarizes the week (or day) into done, in progress and to do, as HTML or Slack
+4. **Messages and memos:** sessions exchange messages and handoffs, and "make a note of this" leaves a memo that shows up again in top, status and report
+
+## What stoner is
+
+stoner is a small system that runs **next to** your coding agents (Claude Code, Codex) on your own machine. It has no server of its own: every agent session reports to one SQLite database through hooks, and every tool — the CLI, the TUI, the reports, the agents' MCP tools — reads and writes that same database. That database is the single source of truth (SSOT) for "what is being worked on, where, by which session, and how far it got".
+
+```mermaid
+flowchart LR
+  dev["Developer<br/>[person]"]:::person
+  agents["Coding agents<br/>Claude Code · Codex"]:::ext
+  stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
+  code["git · GitHub · Jira"]:::ext
+  chat["Telegram · Slack"]:::ext
+  term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
+  chain["EVM chain<br/>agentnet, optional"]:::ext
+
+  dev -->|"CLI · TUI"| stoner
+  dev -->|chats| chat
+  agents <-->|"hooks · MCP"| stoner
+  chat <-->|"requests · replies"| stoner
+  stoner -->|"reads state"| code
+  stoner -->|"opens sessions"| term
+  stoner <-->|envelopes| chain
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+```
+
+### The parts
+
+| Part | What it does | Code (`src/stoner/` unless noted) |
+|---|---|---|
+| **Recording** | Agent hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, …) record each session, the worktrees it touched and the PRs it opened. A session counts as live while its agent process runs | `hook.py`, `native/src/bin/hook.rs` |
+| **Sync** | Collects git, GitHub (`gh`) and Jira (`twg`) state into one snapshot, writes it to the DB and logs what changed as events. Runs every 10 minutes from launchd | `snapshot.py`, `sync.py`, `git_scan.py`, `scanner/` |
+| **Mailbox** | Messages between sessions: `event`, `handoff` (`submitted → accepted → working → completed`), `reply`. Addressed to a session, ticket, worktree, agent, role or channel. Delivered by injecting into the next hook, or by waking an idle session (`stoner-wait` for Claude, herdr for others) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
+| **Memos** | Notes for later — from you, a session or a channel. Kinds `pending`/`done`/`approved`; open ones keep their worktree from being cleaned | `memo.py` |
+| **Channels and dispatcher** | `stoner listen` connects Telegram or Slack to the mailbox. What you send goes to a *dispatcher* session (the `role:dispatcher`), which answers or hands it to a working session it spawns (`--to new`); replies go back to the same thread | `ingress.py`, `channels/`, [ingress v1](docs/spec/ingress-v1.md) |
+| **Remote answers** | When a session stops at a permission prompt or a question, the prompt is sent to your channel with buttons, and your press answers it | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |
+| **Guard** | Sessions that received a request written by someone else (another person, the Slack relay, agentnet) get their tools limited: no reading secrets, confirmation for sending data out or hard-to-undo actions | `guard.py`, `shellscan.py` |
+| **Watchers** | `watchdog` (inside listen) wakes sessions that do not pick up messages and tells you why. `stoner watchdog` (launchd, every minute, independent of listen) detects a stuck dispatcher and offers to replace it. `account` warns when Claude login or usage limits stop sessions | `watchdog.py`, `failover.py`, `account.py` |
+| **agentnet** (optional) | Messages to another person's stoner over a blockchain (address book + post office), signed and encrypted, approved by a person on both sides | `agentnet/`, `contracts/agentnet/`, [agentnet v0](docs/spec/agentnet-v0-draft.md) |
+| **Views** | `status` and `top` (TUI) read only the DB, so they answer at once; `report` builds daily/weekly summaries; `clean` removes finished worktrees; `search` finds past conversations | `report.py`, `top.py`, `digest.py`, `gc.py`, `search.py` |
+
+### Principles
+
+- **Local.** Data stays on this machine in `~/.stoner/data`. There is no stoner service to sign up for; the only server piece is the optional Slack relay, run by an admin for a team
+- **Records, does not decide.** stoner records, delivers and reminds. Agents and you do the work; stoner starts agent sessions only when you set it up to (dispatcher, `--to new`, report summaries)
+- **Never block the agent.** A hook that fails exits 0 and writes `hook-errors.log`; a missing binary falls back to Python
+- **Messages are information, not orders.** A received message is shown with its sender. Deleting, pushing or merging because of a message needs your confirmation; only your own channel messages (`from external:<channel>`) and handoffs the dispatcher marks with your original words count as your requests
+- **Destructive operations are previews first.** `clean` is a dry run until `--apply`, deletes only with `git worktree remove` (no `--force`) and keeps branches
+- **Python is the reference implementation.** Rust replaces only hot paths and hands everything else back to Python ([Python and Rust](docs/architecture.md#5-python-and-rust))
+
+For the C4 diagrams (context, containers, components), the main flows and which parts are in Rust and why, see [docs/architecture.md](docs/architecture.md). The security model is in [docs/security.md](docs/security.md).
+
+## Quick start
+
+Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and Claude Code or Codex. Rust is optional (faster hooks, MCP and scans).
+
+```bash
+git clone https://github.com/bitg4after/stoner.git ~/stoner   # keep it on the main branch
+~/stoner/install.sh                                           # installs into ~/.stoner, then runs stoner setup
+```
+
+New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) opens an agent session that walks you through install, sync, status, top, memos, report and clean. `stoner practice start` builds a fictional sandbox so you can try deleting and messaging safely. Everything else about install, update and settings: [docs/install.md](docs/install.md).
+
+## Usage
+
+| To | Run |
+|---|---|
+| See what is in progress and where | `stoner status` (one ticket: `stoner status ABC-123`) |
+| Keep it open on screen | `stoner top` — sessions, work, events, messages, memos and settings tabs |
+| Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
+| See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
+| Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions) |
+| Leave or list memos | `stoner memo "check lag after deploy"` / `stoner memo` / `stoner memo --show <ID>` (one memo in full) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
+| Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
+| Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
+| See how far a sent message got | `stoner log --msg <id>` (delivery, ack, wake attempts, replies) / `stoner log --delivery` / for agentnet `stoner net status <id>` |
+| Check each repo's production branch | `stoner prod-branch` (↑↓ repo · ←→ value · `i` to type a branch) |
+
+You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
+
+## Documentation
+
+| Topic | Read |
+|---|---|
+| Architecture — C4 context, containers, components, main flows, Python and Rust | [docs/architecture.md](docs/architecture.md) |
+| Feature tour — screenshots of top, status, clean and report | [docs/tour.md](docs/tour.md) |
+| Install and configuration — setup, update, uninstall, required and optional pieces, Rust builds, OS support | [docs/install.md](docs/install.md) |
+| Channels and the dispatcher — Telegram, Slack (app and relay), dispatcher setup, remote answers | [docs/channels.md](docs/channels.md) |
+| agentnet — how messages reach another person's stoner over a chain, and how to use it | [docs/agentnet.md](docs/agentnet.md) |
+| Security — trust boundaries, guard, remote-answer checks, secrets, update safety | [docs/security.md](docs/security.md) |
+| Specs (Korean) — message, ingress, relay, remote answer, watchdog, account, stale, agentnet | [docs/spec/](docs/spec/) |
+| Changes | [CHANGELOG.md](CHANGELOG.md) |
+
+## Where the name comes from
+
+Named after John Williams' novel *Stoner* (1965), not the English slang for a cannabis user.
+
+- The novel follows William Stoner, a Missouri farm boy who spends his whole life teaching English literature at a university
+- He goes unnoticed and suffers a lot of misfortune, yet quietly sees his work through to the end. In his introduction to the reissue, novelist John McGahern called it "a novel about work"
+- This tool aims for the same: stay in the background and keep a steady record of state and history that every piece of work can rely on
+
+## License
+
+Apache-2.0 — [LICENSE](LICENSE)

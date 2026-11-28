@@ -1,0 +1,209 @@
+# 설치와 설정
+
+[English](install.md) · **한국어**
+
+필요한 것: macOS 또는 Linux, Python 3.12 이상, git, [uv](https://docs.astral.sh/uv/), Claude Code 또는 Codex 중 하나 이상.
+(선택) Rust·C 컴파일러 — Rust 스캐너·hook·MCP 빌드용. 없으면 설치 중에 Rust 설치를 물어보고, 거절해도 Python 방식으로 동작함.
+
+## 처음이면: 튜토리얼부터
+
+Claude Code 나 Codex 가 있으면, 에이전트와 함께 설치부터 따라 해 보는 튜토리얼이 제일 쉬움. 설치 여부를 먼저 확인해서 설치돼 있으면 건너뛰고, sync·status·top·메모·report·clean 을 한 단계씩 직접 해 보며 익힘. 지금 쓰는 방식을 보고 worktree 로 일하기 같은 방식도 권해 줌.
+
+```bash
+~/stoner/tutorial.sh                  # 설치 전 (아래처럼 받은 뒤). claude → codex 순으로 찾음
+stoner tutorial                                                        # 설치 후
+```
+
+언어는 stoner 설정(`stoner config set lang en`)·`STONER_LANG`·시스템 언어를 따름. 지우는 명령(`clean --apply`·`uninstall`)은 튜토리얼이 실행하지 않고 안내만 함.
+
+진짜 기록이 아직 적거나 정리·메시지를 실제로 눌러 보고 싶으면 **연습용 환경**을 씀 (튜토리얼이 필요할 때 제안함). 가상 회사 ACME 의 레포·worktree·세션·PR 을 데이터 폴더 `practice/` 에 만들고, 그 안에서만 명령을 돌려서 진짜 레포·데이터·설정은 건드리지 않음.
+
+```bash
+stoner practice start                 # 연습용 환경 만들기
+stoner practice clean --apply         # 그 안에서 실행 (status·report weekly --open·memo·send·top 등)
+stoner practice end                   # 지우기
+```
+
+## 처음 설치
+
+이 레포를 계속 둘 곳에 받아서 **main 브랜치** checkout 에서 `install.sh` 를 실행함. 작업 브랜치 worktree 에서 설치하면 그 worktree 를 지울 때(`stoner clean` 등) stoner 도 같이 깨짐.
+
+```bash
+git clone https://github.com/bitg4after/stoner.git ~/stoner
+~/stoner/install.sh                      # 작업 폴더를 직접 정하려면: ~/stoner/install.sh --root ~/code
+```
+
+`install.sh` 가 하는 일 (여러 번 실행해도 결과가 같음):
+
+1. 설치 위치 표시 — 기본 `~/.stoner`. 다른 곳은 `STONER_HOME=<폴더> ~/stoner/install.sh` (소스 폴더·git 레포·임시 폴더는 막음)
+2. `~/.stoner/venv` 에 실행 환경을 만들고 이 소스를 설치 (`-e` 라 소스를 받기만 하면 코드가 바뀜)
+3. `stoner setup` 실행 — 아래 순서로 진행하고, 묻는 것은 Enter 로 기본값 선택 가능
+   - 예전 설치(uv tool)가 있으면 옮김 (아래 "예전 방식에서 옮기기")
+   - 명령 링크 `~/.local/bin/stoner` 생성
+   - **작업 폴더 확인**: 최근 Claude·Codex 세션이 작업한 레포가 가장 많이 모인 폴더를 추정해 보여 줌 → Enter 로 확정 또는 다른 경로 입력. stoner 는 이 폴더 아래 3단계까지 레포를 찾음 (`app/.bare` + `app/main` 같은 묶음 폴더 포함)
+   - **Rust 바이너리 빌드**(스캐너·hook·MCP) — Rust 가 없으면 rustup 공식 스크립트로 설치할지 물음
+   - Claude·Codex 에 hook·MCP·스킬 등록 — Codex 에서 읽기 전용 stoner 도구를 승인 없이 쓸지 물음. 예전 Python 전용 hook·MCP 명령은 아래 "Rust hook·MCP" 의 명령으로 바꿈
+   - (cmux 설치 시) 에이전트의 cmux 명령 중 읽기·탭 이름 바꾸기·알림/표시를 Claude 에서 자동 승인할지 물음 (`~/.claude/settings.json` `permissions.allow`, `stoner uninstall` 이 stoner 가 넣은 규칙만 뺌). 다른 탭에 입력을 넣는 `send`·`send-key`, `agent`, `--command` 로 아무 명령이나 띄울 수 있는 `new-surface`·`new-workspace`·`new-split`·`new-pane`, 아무 URL 을 여는 `open`, `browser`(eval·cookies 등), `close-*`·`rpc` 등은 계속 확인
+   - (macOS) **10분마다 sync 등록**할지 물음
+   - 점검 결과(`stoner doctor` 와 같음) 출력
+   - 처음 `stoner sync`(worktree·PR·Jira) → 최근 14일 대화 기록 가져오기(세션·worktree·PR) → **레포별 운영 브랜치 확인 화면**
+4. 끝나면 이미 떠 있는 에이전트 세션을 다시 시작 (hook·MCP 가 붙음). `stoner status`·`stoner top` 으로 확인
+
+setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일).
+`~/.local/bin` 이 PATH 에 없으면 점검에서 "stoner 명령 (PATH)" 가 ✗ 로 나옴 → 셸 설정에 추가 필요.
+에이전트 프로세스가 떠 있는 동안은 며칠 쉬어도 살아 있는 세션으로 봄 (가져온 세션 포함). Claude Code 는 `~/.claude/sessions/<pid>.json` 의 pid·시작 시각, Codex 는 실행 중인 `codex` 프로세스가 열어 둔 대화 파일(`~/.codex/sessions/**/rollout-*.jsonl`)로 판정. 이 파일들을 못 읽으면 hook 기록(종료 기록 없음 + 기록된 pid 생존)으로 판정. `stoner sync` 가 결과를 DB 에 반영.
+
+## 예전 방식(uv tool)에서 옮기기
+
+`uv tool install -e …` 로 설치해 쓰던 경우, 위와 같이 `~/stoner/install.sh` 를 한 번 실행하면 됨 (`stoner update` 도 같은 일을 함).
+
+- 데이터 `~/.local/share/stoner` 를 `~/.stoner/data` 로 옮김 (복사가 아니라 이동, 터미널이면 먼저 확인받음)
+- 주기 sync·자동 report 의 로그 경로를 새 위치로 고침
+- 예전 uv tool 설치를 지우고 `~/.local/bin/stoner` 링크를 새 설치로 바꿈
+- 작업 폴더·운영 브랜치 등 설정은 DB 에 있어서 그대로 이어짐
+
+## 설치 뒤 바꾸기
+
+- 작업 폴더: `stoner setup --root <폴더>`
+- 상태 점검: `stoner doctor`
+- Rust 바이너리(스캐너·hook·MCP)만 다시: `stoner install-scanner`
+
+## 설치되는 위치
+
+stoner 것은 모두 `~/.stoner/` 안에 둠 (다른 곳에 두려면 `STONER_HOME`).
+
+```
+~/.stoner/
+├── venv/   실행 환경 (소스를 -e 로 설치) + Rust 바이너리 bin/stoner-scan·stoner-hook·stoner-wait·stoner-mcp
+├── data/   DB·report·로그·요약 캐시·설정 백업(backups/)
+└── src     소스 폴더로 가는 링크
+```
+
+`~/.stoner` 밖에 두는 것은 다른 프로그램이 정한 위치라 옮길 수 없는 것뿐임.
+
+| 위치 | 내용 | 제거 |
+|---|---|---|
+| `~/.local/bin/stoner` | PATH 용 명령 링크 하나 | 지움 |
+| `~/.claude/settings.json`·`~/.codex/hooks.json`·`~/.codex/config.toml` | stoner hook·MCP 항목만 추가 (원본은 `data/backups/`) | stoner 항목만 빼서 원래대로 |
+| `~/.claude/skills/stoner`·`~/.codex/skills/stoner` | 스킬 링크 | 지움 |
+| `~/Library/LaunchAgents/dev.stoner.*.plist` | 주기 sync·자동 report (등록한 경우) | 지움 |
+| 받은 소스 폴더 | 코드. 기준 브랜치 checkout 에 둘 것 — 작업 브랜치·임시 폴더면 setup·doctor 가 경고 | 남김 |
+
+Rust 빌드는 임시 폴더에서 하고 지움. setup 이 설치한 Rust(`~/.cargo`)는 다른 용도로도 쓸 수 있어서 남김.
+
+## 업데이트·제거
+
+```bash
+stoner update        # 소스 폴더에서 받기(fetch → 실행 코드 변경 확인 → merge --ff-only), 의존성이 바뀌면 다시 설치, hook·MCP·스킬·스캐너 다시 확인
+stoner update --check   # 받지 않고 새 버전이 있는지만 확인
+stoner uninstall     # 에이전트 설정의 stoner 항목·launchd·명령 링크·~/.stoner 제거. 데이터(~/.stoner/data) 삭제는 따로 물음
+stoner uninstall --keep-data   # 데이터 폴더는 남김
+stoner uninstall --dry-run     # 지울 항목만 보여 줌
+```
+
+새 버전 알림: 주기 sync(없으면 `top`·`status`)가 하루 한 번 소스 checkout 의 upstream(예: `origin/main`)에 stoner 소스를 바꾼 커밋이 있는지 확인하고, 있으면 `top` 머리줄·`status` 요약·`doctor` 에 `↑ 업데이트 있음 0.1.1 → 0.1.2 · stoner update` 를 보여 줌. 자동으로 받지는 않음.
+
+업데이트 안전: stoner hook 은 모든 도구 호출마다 돌아서 소스가 변조되면 설치된 PC 에서 바로 실행됨.
+- 받기 전에 실행 코드를 바꾸는 파일(hook·설치·`native/`·`scanner/`)을 `!` 로 따로 보여 주고, 터미널이면 `받을까? [y/N]` 을 물음
+- `stoner config set update_channel release`: upstream 브랜치 대신 가장 새 `v*` 태그만 받음. 태그가 SSH 서명돼 있고 그 서명자가 **지금 설치된** `scripts/allowed_signers` 에 있어야 함
+  (upstream 이 목록을 같이 바꿔도 통하지 않음). 서명 없음·모르는 서명자면 받지 않고 이유를 보여 줌. 기본은 `main`(예전처럼 upstream 브랜치) — 서명한 릴리스 태그와 `scripts/allowed_signers` 를 준비한 뒤 바꿀 것
+- 의존성: Python 의존성 없음, Rust 는 `cargo build --locked` (Cargo.lock 고정)
+
+hook 과 주기 sync 는 바로 새 코드로 돎. MCP 서버는 이미 떠 있는 에이전트 세션을 다시 시작해야 바뀜. `uninstall` 은 에이전트 설정에서 stoner 항목만 빼고, 소스 폴더는 그대로 둠.
+
+## 필수와 선택
+
+`stoner doctor` 로 언제든 다시 확인할 수 있음.
+
+| 구분 | 항목 | 없으면 |
+|---|---|---|
+| 필수 | Python 3.12+, git, stoner 명령, Claude Code 또는 Codex, 작업 폴더, hook 등록 | 세션 기록이 안 남음 |
+| 필수 (Codex 사용 시) | `~/.codex/config.toml` 의 `[features] hooks = true` + Codex 에서 stoner hook 신뢰 | Codex 세션 기록이 안 남음 |
+| 선택 | MCP 서버 등록 (`stoner install-mcp`, Codex 에서 읽기 전용 도구를 승인 없이 쓰려면 `--codex-approve-readonly`) | 에이전트가 메시지·메모·report 도구를 못 씀 (CLI 는 됨) |
+| 선택 | 스킬 연결 | 에이전트가 stoner 사용법을 모름 |
+| 선택 | [gh](https://cli.github.com/) | PR 상태·머지 감지·자동정리 판정 안 함, report 가 PR 본문·리뷰·바뀐 파일을 못 봄 |
+| 선택 | twg (Atlassian CLI) | Jira 상태·티켓 제목 안 보임, report 가 티켓 설명·Jira 댓글·Jira 할 일을 못 봄 |
+| 선택 | herdr (에이전트용 터미널 멀티플렉서) | Codex 알림·pane 이동·직접 입력 안 됨 |
+| 선택 | Rust(cargo) + C 컴파일러, 스캐너 `stoner-scan` 빌드용 (아래 "Rust 스캐너") | worktree 스캔이 1.5배쯤 느림 (Python 방식으로 동작) |
+| 선택 | 같은 Rust 로 hook·MCP 바이너리 `stoner-hook`·`stoner-wait`·`stoner-mcp` 빌드 (아래 "Rust hook·MCP") | hook·MCP 가 Python 으로 동작 (도구 호출마다 hook 이 20ms 쯤 더 걸리고, 세션마다 떠 있는 MCP·대기 프로세스가 각각 25~30MB 씀) |
+| 선택 | 주기 sync (`stoner setup --schedule`) | `stoner sync` 를 직접 실행해야 PR·Jira 변경이 반영됨 |
+| 선택 | `stoner config set jira_url https://<site>.atlassian.net/browse/` | `top` 에서 티켓을 브라우저로 못 엶 |
+| 선택 | `stoner config set slack_webhook <URL>` | `report --slack` 못 씀 |
+| 선택 | `stoner config set summarizer 'claude -p --model sonnet'` (`codex exec`·`gemini -p` 등 stdin 을 받는 CLI 면 됨) | `report --summarize` 요약 문단 못 씀 |
+
+설정은 `stoner config` 로 보고 `stoner config set KEY VALUE` 로 바꿈 (`root`, `jira_url`, `slack_webhook`, `summarizer`, `lang`, `report_palette`).
+report HTML 색은 기본으로 만들 때마다 팔레트 20개 중 하나를 무작위로 고름. 고정하려면 `stoner config set report_palette sage`(또는 `tokyonight`·`whitegithub` 등).
+표시 언어는 기본 한국어이고, `stoner config set lang en`(또는 `STONER_LANG=en`)으로 영어로 바꿈.
+
+## cmux 소켓 비밀번호 (키체인)
+
+cmux 기본값(`automation.socketControlMode: "cmuxOnly"`)은 cmux 안에서 띄운 프로세스의 소켓 연결만 받음. 백그라운드 `listen` 을 포함해 stoner 가 비밀번호로 cmux 에 닿게 하려면, 평문인 `cmux.json` 대신 macOS 키체인에 비밀번호를 둠.
+
+stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--password` → `CMUX_SOCKET_PASSWORD` → cmux 설정에 저장된 비밀번호 순으로 찾음.
+
+1. cmux 설정 → Automation 에서 비밀번호 저장 (권장). 또는 값이 어디에도 안 보이게 셸에서:
+   ```bash
+   security add-generic-password -U -s com.cmuxterm.app.socket-control -a local-socket-password -w "$(openssl rand -base64 24)"
+   ```
+   서비스·계정 이름은 cmux 바이너리의 문자열에서 가져옴. 이렇게 만든 항목을 cmux 가 읽는지는 아직 확인 안 됨
+2. `~/.config/cmux/cmux.json` 을 백업하고 `"automation": {"socketControlMode": "password"}` 로 바꾼 뒤 `cmux reload-config`
+3. macOS 가 cmux 의 키체인 항목 사용을 물으면 **항상 허용**. 아니면 백그라운드 호출(listen·watchdog)이 그 창을 기다리며 멈춤
+4. 확인:
+   - `cmux socket-status --json` 이 `"effective_mode": "password"`
+   - `CMUX_SOCKET_PASSWORD` 없이 `cmux identify --json` 이 응답
+   - 값은 출력하지 않고 항목만 확인: `security find-generic-password -s com.cmuxterm.app.socket-control -a local-socket-password`
+
+되돌리려면 백업을 복원(또는 `socketControlMode` 를 `"cmuxOnly"` 로)하고 reload. CLI 가 멈추면 파일을 고치고 cmux 를 다시 시작.
+
+참고:
+- 처음 시도에서 모드를 바꾼 뒤 `cmux reload-config`·`cmux identify` 가 출력 없이 멈췄음. 원인은 확인 안 됨, 키체인 확인 창이 떠 있었을 가능성이 큼
+- 비밀번호 모드는 접근 범위가 넓어짐: 비밀번호를 가진 로컬 프로세스는 누구나 cmux 를 조작할 수 있음
+
+## Rust 스캐너
+
+`sync`·`status`·`top` 이 worktree 를 스캔할 때 git 프로세스를 수백 번 띄우는 대신 Rust(libgit2) 실행 파일 `stoner-scan` 으로 읽음. 결과는 Python 방식과 같고, 없으면 Python 방식으로 동작함.
+
+- `stoner setup` 이 빌드해서 `~/.stoner/venv/bin/stoner-scan` 에 넣음. Rust 가 없으면 rustup 공식 설치 스크립트로 설치할지 물어봄(`~/.cargo`). 거절하면 Python 방식
+- `stoner update` 는 스캐너 소스가 바뀌었을 때만 다시 빌드. 직접 하려면 `stoner install-scanner`
+- 옛 소스로 빌드한 스캐너는 쓰지 않음 (설치할 때 소스 지문을 남기고 비교함)
+- 소스 폴더에서 바로 실행하지 않고 그 폴더로 복사함: macOS 에서 같은 파일이 소스 폴더 안에서는 1.6배쯤 느렸음 (보안 프로그램 영향으로 추정)
+- 실행이 실패(종료코드≠0·120초 초과·JSON 오류)하면 그 호출만 Python 방식으로 넘어감. `STONER_SCAN=python` 이면 끔, `STONER_SCAN_BIN=<경로>` 로 다른 빌드 지정
+- `stoner clean` 이 worktree 를 지우기 직전 다시 확인하는 단계는 항상 git 명령을 씀
+- `stoner uninstall` 은 `stoner-scan` 을 지우고 Rust 자체는 남김
+
+## Rust hook·MCP
+
+에이전트 세션마다 늘 떠 있거나 자주 도는 세 가지를 Rust 로 처리함. 결과는 Python 과 같고(비교 테스트 `tests/test_native_compare.py`), Rust 가 처리 못 하는 요청은 같은 실행 환경의 Python(`~/.stoner/venv/bin/python`)에 그대로 넘김.
+
+| 바이너리 | 대신하는 명령 | Rust 가 직접 처리 | Python 에 넘김 |
+|---|---|---|---|
+| `stoner-hook` | `stoner hook <agent>` (도구 호출마다) | 이미 기록된 세션의 기록·PR 기록·대기자 내림·대기 메시지 주입 | 첫 기록(ps 로 에이전트 pid·버전 찾음)·끝난 세션 되살림·예상 밖 입력 |
+| `stoner-wait` | `stoner hook-wait claude` (Claude Stop 때 떠서 최대 7일 대기) | 대기·깨우기 전체 | 인자·환경변수가 예상과 다를 때 |
+| `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함), Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
+
+- 세 바이너리 모두 DB 가 없거나 DB 스키마 버전이 빌드할 때와 다르면 Python 에 넘김 → Python 이 DB 를 만들거나 마이그레이션한 뒤부터 Rust 가 처리
+- 문구·MCP 도구 정의의 정본은 `src/stoner/shared/*.json` 하나. Python 은 읽고 Rust 는 빌드할 때 넣음
+- hook 등록 명령은 바이너리가 있으면 Rust, 없으면 Python 을 실행함: `[ -x …/stoner-hook ] && exec …/stoner-hook claude || exec …/stoner hook claude`. 바이너리를 지우거나 새로 빌드해도 에이전트 설정을 고칠 필요 없음
+- MCP 등록 명령은 바이너리가 있으면 `~/.stoner/venv/bin/stoner-mcp`, 없으면 `stoner mcp`. `stoner setup`·`update`·`install-scanner` 가 이미 등록된 명령을 지금 상태에 맞게 바꿈 (Claude 는 지우고 다시 등록, Codex 는 `config.toml` 의 command·args 만)
+- 소스·문구 JSON·DB 스키마가 바뀌면 다시 빌드. 다시 빌드를 못 하면(Rust 없음·빌드 실패) 옛 바이너리를 지워 Python 으로 동작
+- Python 을 못 찾으면 hook 은 기록만 건너뛰고(`hook-errors.log`) 에이전트를 막지 않음. MCP 는 넘겨야 하는 요청에 JSON-RPC 오류로 알림
+
+실측 (Apple M4 Pro macOS, 중앙값):
+
+| 항목 | Python | Rust |
+|---|---|---|
+| hook 빠른 경로 (등록 명령 그대로, sh 포함) | 31.8ms · CPU 20.6ms | 11.5ms · CPU 4.9ms |
+| hook 메시지 주입 | 41.4ms · CPU 30.5ms | 3.6ms · CPU 2.8ms |
+| hook 최대 메모리 | 16.7MB | 3.5MB |
+| MCP 시작 (initialize 응답까지) | 51ms | 4.9ms |
+| MCP 대기 메모리 (RSS) | 30.8MB | 5.2MB |
+| hook-wait 대기 메모리 (RSS) | 24.6MB | 4.7MB |
+| hook-wait CPU (10초 대기) | 40~50ms | 10ms |
+
+Python 에 넘기는 경로(hook 첫 기록·되살림, MCP `who`·`status`)는 Rust 시작 비용만큼 5~40ms 더 걸림.
+
+## 운영체제
+
+- 기본 기능(sync·status·top·report·clean·메시지·메모·MCP)은 macOS 와 Linux 에서 동작
+- macOS 에서만 되는 것: 주기 sync·report 자동 생성(launchd), `top` 의 링크 복사(`pbcopy`)·브라우저 열기(`open`). `report --open` 은 Linux 에서 `xdg-open` 으로 엶
+- herdr·cmux 연동은 해당 도구를 쓰는 경우에만

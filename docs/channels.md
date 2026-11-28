@@ -1,0 +1,34 @@
+# Channels and the dispatcher
+
+**English** · [한국어](channels.ko.md)
+
+`stoner listen` takes what you send on Telegram or Slack into memos or hands it to a dispatcher session, and sends the results back to the same channel. Spec: [ingress v1](spec/ingress-v1.md)
+
+Slack has two modes. The default is relay — running `/stoner-link` in Slack shows a `stoner channel link slack <code> …` command, and that one command finishes the link (saves the relay URL and device token, saves a detected `dispatcher_command` if empty, and on macOS keeps listen always on). App mode is the advanced `stoner channel setup slack --mode app`:
+
+| | `app` — your own Slack app | `relay` — shared app + relay server |
+|---|---|---|
+| Who makes the Slack app | each person, from [the manifest](../src/stoner/channels/slack/manifest.json) | one admin, same manifest |
+| How messages arrive | this PC connects to Slack directly (Socket Mode) | the relay receives them; this PC long-polls only its own queue |
+| Secrets on this PC | bot + app tokens in the macOS keychain | one device token in the keychain (no Slack token) |
+| Setup | `stoner channel setup slack --mode app` (tokens are asked hidden), then `stoner config set slack_allowed_users <your user_id>` | Run `/stoner-link` in Slack, then run the `stoner channel link slack <code> [--server <url>]` it shows as is |
+| Messages between people | — | `stoner send "…" --to user:<Slack ID|email|name>` (display names can be changed, so prefer ID or email; the preview shows the real ID); everyone by default; recipients can pick a blacklist or whitelist (`stoner top` settings or `stoner channel peers slack`); sending and receiving are confirmed with Slack DM buttons |
+
+DMs to the bot and @mentions in channels are accepted; each request becomes one Slack thread, and its status shows as a reaction (👀 → ✍ → 👍). In relay mode link also keeps listen always on (turn off: `stoner install-listen --uninstall`). In app mode run `stoner listen --channel slack` (or `stoner install-listen --channel slack`). Received work is handed out by a dispatcher session; the relay link saves the command that starts it for the terminal tool you are in (cmux, herdr, tmux, Orca, Ghostty, Terminal.app; the innermost one when nested), or `stoner setup` lets you pick from the installed tools (`dispatcher_command`, [ingress v1](spec/ingress-v1.md#dispatcher-기동)). New work goes to a new working session the dispatcher spawns with the same tool (`--to new`, not with a custom command), and the receiving session sees the user's original words next to the dispatcher's summary ([user request mark](spec/ingress-v1.md#사용자-요청-표시)). Running a relay: [src/stoner/relay/README.md](../src/stoner/relay/README.md) · spec [relay v1](spec/relay-v1.md)
+
+Dispatcher home folder and principles ([ingress v1](spec/ingress-v1.md#dispatcher-기동)): every new dispatcher (started by listen, by the `stoner watchdog` replacement or by `/dispatcher new`) can start in a fixed folder, so that folder's `CLAUDE.md` and memory load, and read your principles file before anything else. Keep the file inside that folder, so reading it raises no prompt, and outside `~/.stoner`, which the guard protects. Run this once in a terminal (`config set` asks for confirmation inside agent sessions):
+
+```bash
+mkdir -p ~/work/ops/.brief && cp DISPATCHER.md ~/work/ops/.brief/DISPATCHER.md
+grep -qx '.brief/' ~/work/ops/.git/info/exclude || echo '.brief/' >> ~/work/ops/.git/info/exclude   # keep it out of commits
+stoner config set dispatcher_cwd ~/work/ops
+stoner config set dispatcher_principles .brief/DISPATCHER.md   # relative to dispatcher_cwd
+```
+
+Open that folder once with `claude` so it is trusted; a new session would otherwise stop at the trust prompt. If the file or folder is missing, the dispatcher still starts (in the work folder, or without the principles) and the channel gets a warning.
+
+If you suspect the Telegram bot token leaked (for example listen reports that something else is receiving with this bot token): run `/revoke` in BotFather → store the new token with `security add-generic-password -U -s stoner.telegram -a bot -w` → `stoner listen --restart`. Keychain tokens can be read by any process of the same macOS user ([ingress v1](spec/ingress-v1.md#telegram))
+
+While listen runs, a session that does not pick up a message sent to it is woken twice, then the channel is told why ([watchdog v1](spec/watchdog-v1.md)). When a Claude session stops at a permission dialog or a question, you can answer with buttons or a reply on Telegram or Slack ([remote-answer v1](spec/remote-answer-v1.md), turn off with `stoner config set remote_answer off`). Slack needs Interactivity turned on in the app settings. In away mode (`/away on`; on Slack `stoner config set remote_away on`) prompts are sent at once and Codex is decided by your channel answer. With a live dispatcher, permission prompts, questions and non-urgent notices go to the dispatcher first, which summarizes them for you, and stoner attaches the buttons under its message (only your button press approves; turn off with `stoner config set remote_via_dispatcher off`)
+
+Security of buttons and of requests from other people: [security](security.md). How a request flows through listen, the dispatcher and a working session: [architecture](architecture.md#42-a-request-from-telegram-or-slack).

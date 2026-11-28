@@ -1,0 +1,36 @@
+[package]
+name = "stoner-native"
+version = "0.1.1"
+edition = "2021"
+description = "stoner hook·hook-wait·MCP 서버의 Rust 구현 (선택 설치, 없거나 처리 못 하는 요청은 Python 으로 동작)"
+publish = false
+
+[lib]
+name = "stoner_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stoner-hook"
+path = "src/bin/hook.rs"
+
+[[bin]]
+name = "stoner-wait"
+path = "src/bin/wait.rs"
+
+[[bin]]
+name = "stoner-mcp"
+path = "src/bin/mcp.rs"
+
+[dependencies]
+libc = "0.2"
+# 정규식 문법은 Python re 와 같은 뜻으로 쓰는 것만 (\w·\d·\b 는 유니코드 기준이라 unicode-perl 필요)
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+# bundled: 시스템 libsqlite3 유무와 무관하게 동작 (scanner 의 vendored libgit2 와 같은 이유)
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = "1"
+# preserve_order: Python json.dumps 와 같은 키 순서로 내보내려고
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+strip = true

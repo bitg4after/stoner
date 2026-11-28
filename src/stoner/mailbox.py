@@ -1,0 +1,398 @@
+"""stoner message v1 우편함. 규격은 docs/spec/message-v1.md."""
+import json
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from stoner import i18n, shared, store
+
+KINDS = ("event", "handoff", "reply")
+# role·channel·user 는 ingress v1 (docs/spec/ingress-v1.md). 어느 세션에도 맞지 않음:
+# role 은 맡은 세션이 정해지면 session 주소로 바뀌고, channel 은 stoner listen 이 채널로,
+# user 는 stoner listen 이 Slack relay 를 거쳐 다른 사람의 stoner 로 보냄
+TO_TYPES = ("session", "ticket", "worktree", "agent", "broadcast", "role", "channel", "user", "net")
+EXTERNAL_PREFIX = "external:"
+HANDOFF_STATES = ("submitted", "accepted", "working", "completed", "failed", "declined")
+DEFAULT_TTL = 3 * 86400
+BODY_LIMIT = 4000
+ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
+
+_EN = {"to_value 필요": "to_value required",
+       "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
+       "첨부는 channel 주소로 보낼 때만": "attachments only go to channel addresses",
+       "보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)":
+           "a guarded request can only be handed to Claude sessions (the recipient has no tool-limit hook)",
+       "허용 폴더 밖 ({dirs}, 추가: stoner config set attach_dirs): {path}":
+           "outside the allowed folders ({dirs}, add more: stoner config set attach_dirs): {path}",
+       "파일 없음: {path}": "no such file: {path}",
+       "너무 큼 ({mb}MB > {max}MB): {path}": "too large ({mb}MB > {max}MB): {path}",
+       "[경유 요청 → {to}{reply}]": "[relay request → {to}{reply}]",
+       " · 답장 #{id}": " · reply #{id}",
+       "첨부: {paths}": "attachments: {paths}",
+       "받는 세션 {ref} 을 찾을 수 없음 — 전체 세션 ID (36자) 로 보낼 것":
+           "no recorded session {ref} — send to the full session ID (36 chars)",
+       "dispatcher 경유: {to} → role:dispatcher (중계가 요약해 전달)":
+           "via dispatcher: {to} → role:dispatcher (the dispatcher summarizes and forwards)",
+       "길다: {n}자 (> {max}) — 결론·변경 파일·필요한 승인만, 긴 근거는 파일로 남기고 경로만":
+           "long: {n} chars (> {max}) — conclusion, changed files and needed approvals only; put details in a file and send the path",
+       "off 면 작업 세션이 채널·다른 세션으로 바로 보냄 (기본 on: dispatcher 경유)":
+           "off lets working sessions send straight to channels and other sessions (default on: via the dispatcher)",
+       "이 글자 수를 넘는 본문은 보내되 발신 세션에 줄이라고 경고 (기본 600, 0 이면 끔)":
+           "bodies longer than this are sent, but the sender is told to shorten them (default 600, 0 = off)"}
+t = i18n.translator(_EN)
+
+
+# 작업 세션의 발신은 dispatcher 를 거침 (docs/spec/message-v1.md#dispatcher-경유). 안내용이지 보안 경계는 아님
+ROUTE_SETTING = "route_via_dispatcher"
+WARN_SETTING = "message_warn_chars"
+WARN_DEFAULT = 600
+DISPATCHER_ROLE = "dispatcher"
+SETTINGS = {ROUTE_SETTING: "off 면 작업 세션이 채널·다른 세션으로 바로 보냄 (기본 on: dispatcher 경유)",
+            WARN_SETTING: "이 글자 수를 넘는 본문은 보내되 발신 세션에 줄이라고 경고 (기본 600, 0 이면 끔)"}
+
+
+@dataclass
+class Routed:
+    to_type: str
+    to_value: str | None
+    body: str
+    attach: tuple
+    notice: str | None  # 발신 세션에 보여 줄 안내 (리다이렉트·길이 경고)
+
+
+def _dispatcher(conn) -> str | None:
+    row = conn.execute("SELECT session_id FROM session_role WHERE role = ?", (DISPATCHER_ROLE,)).fetchone()
+    return store.resolve_session(conn, row[0]) if row else None
+
+
+def _direct_reply(conn, sender: str, reply_to: str | None) -> bool:
+    """사용자가 채널에서 이 세션으로 바로 보낸 말(직접 대화 연결·/to)에 대한 답장."""
+    if not reply_to:
+        return False
+    row = conn.execute("SELECT sender, to_type, to_value FROM message WHERE id = ?", (reply_to,)).fetchone()
+    return bool(row and row[0].startswith(EXTERNAL_PREFIX) and row[1] == "session"
+                and store.resolve_session(conn, row[2] or "") == sender)
+
+
+def via_dispatcher(conn, sender: str, to_type: str, to_value: str | None, body: str, reply_to: str | None = None,
+                   attach=()) -> Routed:
+    """CLI·MCP send 용. 작업 세션이 채널·사람·다른 세션으로 보내면 role:dispatcher 로 바꾸고 원래 받는 곳을 머리줄에 남김.
+    예외: dispatcher 가 없음(listen 을 안 쓰는 환경), 설정 off, 발신자가 세션이 아님(user·stoner 내부), dispatcher 본인, 받는 곳이 dispatcher·역할·자기 자신,
+    사용자가 채널에서 이 세션에 바로 보낸 말에 대한 답장. 본문이 길면 경고만 붙임."""
+    if to_type == "session" and to_value:
+        to_value = session_target(conn, to_value)
+    notes = []
+    limit = int(store.get_setting(conn, WARN_SETTING, str(WARN_DEFAULT)) or 0)
+    if limit and len(body) > limit:
+        notes.append(t("길다: {n}자 (> {max}) — 결론·변경 파일·필요한 승인만, 긴 근거는 파일로 남기고 경로만",
+                       n=len(body), max=limit))
+    keep = Routed(to_type, to_value, body, tuple(attach), None)
+    disp = _dispatcher(conn)
+    if (not disp or store.get_setting(conn, ROUTE_SETTING, "on") == "off" or sender.startswith(EXTERNAL_PREFIX)
+            or not store.session_exists(conn, sender) or store.resolve_session(conn, sender) == disp
+            or to_type == "role"
+            or (to_type == "session" and to_value and store.resolve_session(conn, to_value) in (disp, sender))
+            or (to_type == "channel" and _direct_reply(conn, sender, reply_to))):
+        keep.notice = "\n".join(notes) or None
+        return keep
+    to = f"{to_type}:{to_value}" if to_value else to_type
+    head = t("[경유 요청 → {to}{reply}]", to=to, reply=t(" · 답장 #{id}", id=reply_to) if reply_to else "")
+    tail = "\n" + t("첨부: {paths}", paths=" ".join(attach)) if attach else ""
+    notes.insert(0, t("dispatcher 경유: {to} → role:dispatcher (중계가 요약해 전달)", to=to))
+    return Routed("role", DISPATCHER_ROLE, f"{head}\n{body}{tail}", (), "\n".join(notes))
+
+
+@dataclass
+class Message:
+    id: str
+    kind: str
+    sender: str
+    to_type: str
+    to_value: str | None
+    ticket_key: str | None
+    subject: str | None
+    body: str
+    refs: list[str]
+    reply_to: str | None
+    priority: str
+    state: str
+    created_at: float
+
+
+COLUMNS = "id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, priority, state, created_at"
+
+
+def session_target(conn, ref: str) -> str:
+    """CLI·MCP 로 받은 세션 주소를 전체 ID 로. 기록에 없는 짧은 값(앞부분 오타·다른 머신 ID 조각)은 거부:
+    그대로 저장하면 오류 없이 아무 세션에도 전달되지 않음. 기록에 없는 전체 길이 ID 는 아직 hook 이 안 돈 세션일 수 있어 허용."""
+    full = store.expand_session(conn, ref)
+    if len(full) < store.SESSION_ID_LEN and not store.session_exists(conn, full):
+        raise ValueError(t("받는 세션 {ref} 을 찾을 수 없음 — 전체 세션 ID (36자) 로 보낼 것", ref=ref))
+    return full
+
+
+def _row(r) -> Message:
+    return Message(*r[:8], json.loads(r[8] or "[]"), *r[9:])
+
+
+def attach_dirs(conn: sqlite3.Connection) -> list[Path]:
+    """첨부를 허용하는 폴더: report 폴더 + attach_dirs 설정 (콜론으로 여럿). 에이전트가 아무 파일(키·설정)이나
+    채널로 내보내지 못하게 함."""
+    extra = store.get_setting(conn, "attach_dirs", "") or ""
+    dirs = [store.data_dir() / "reports"] + [Path(d.strip()).expanduser() for d in extra.split(":") if d.strip()]
+    return [d.resolve() for d in dirs]
+
+
+def check_attachment(conn: sqlite3.Connection, path: str) -> Path:
+    """보낼 수 있으면 실제 경로 (심볼릭 링크를 따라간 뒤 확인). 아니면 ValueError."""
+    p = Path(path).expanduser().resolve()
+    dirs = attach_dirs(conn)
+    if not any(p.is_relative_to(d) for d in dirs):
+        raise ValueError(t("허용 폴더 밖 ({dirs}, 추가: stoner config set attach_dirs): {path}",
+                           dirs=", ".join(map(str, dirs)), path=p))
+    if not p.is_file():
+        raise ValueError(t("파일 없음: {path}", path=p))
+    size = p.stat().st_size
+    if size > ATTACH_MAX:
+        raise ValueError(t("너무 큼 ({mb}MB > {max}MB): {path}", mb=round(size / 2**20, 1), max=ATTACH_MAX // 2**20, path=p))
+    return p
+
+
+def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT path FROM message_attachment WHERE message_id = ? ORDER BY rowid",
+                                       (message_id,))]
+
+
+def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
+         ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
+         attach=()) -> str:
+    """external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
+    attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하)."""
+    if kind not in KINDS or to_type not in TO_TYPES:
+        raise ValueError(f"kind={kind} to_type={to_type}")
+    if to_type != "broadcast" and not to_value:
+        raise ValueError(t("to_value 필요"))
+    if sender.startswith(EXTERNAL_PREFIX) and not external_ok:
+        raise ValueError(t("발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음", sender=sender))
+    if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
+        raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
+    files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
+    msg_id = secrets.token_hex(4)
+    if to_type == "role":
+        # 역할을 맡은 세션이 있으면 바로 그 세션 주소로. 없으면 role 로 두고 stoner listen 이 나중에 바꿈
+        row = conn.execute("SELECT session_id FROM session_role WHERE role = ?", (to_value,)).fetchone()
+        if row:
+            to_type, to_value = "session", row[0]
+    if to_type == "session":
+        # 앞부분(8자)으로 보내도 전체 ID 로 저장 (pending_for 는 전체 ID 로만 맞춤). 합쳐진 옛 세션 ID 면 지금 세션으로
+        to_value = store.resolve_session(conn, store.expand_session(conn, to_value))
+        kind, priority = _dispatcher_wake(conn, kind, sender, to_value, refs, priority)
+    if to_type == "ticket" and not ticket_key:
+        ticket_key = to_value
+    if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now):
+        raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)"))
+    conn.execute(
+        f"INSERT INTO message ({COLUMNS}, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (msg_id, kind, sender, to_type, to_value, ticket_key, subject, body[:BODY_LIMIT], json.dumps(list(refs)),
+         reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
+    )
+    conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
+    return msg_id
+
+
+def _dispatcher_wake(conn, kind: str, sender: str, to_value: str, refs, priority: str) -> tuple[str, str]:
+    """event 는 쉬는 세션을 안 깨움 (wake_eligible). dispatcher 를 오가는 중계에서 kind 를 빠뜨려 요청이 묻히지 않게 보정.
+    - dispatcher 로 가는 event → priority wake
+    - dispatcher 가 handoff 를 ref 로 달아 세션에 넘기는 event → handoff"""
+    if kind != "event":
+        return kind, priority
+    disp = _dispatcher(conn)
+    if not disp:
+        return kind, priority
+    if to_value == disp:
+        return kind, "wake" if priority == "normal" else priority
+    ids = [r.lstrip("#") for r in refs]
+    if ids and store.resolve_session(conn, sender) == disp and conn.execute(
+            f"SELECT 1 FROM message WHERE kind = 'handoff' AND id IN ({','.join('?' * len(ids))})", ids).fetchone():
+        return "handoff", priority
+    return kind, priority
+
+
+def _guarded_send(conn, sender: str, now: float) -> bool:
+    """이 메시지에 다른 사람의 요청 표시가 붙을지 (store 의 guard_on_send·guard_on_pending trigger 와 같은 조건)."""
+    from stoner import guard
+    return conn.execute("SELECT 1 FROM session_guard WHERE session_id = ? UNION ALL "
+                        "SELECT 1 FROM guard_pending WHERE at >= ? LIMIT 1", (sender, now - guard.PENDING_SEC)).fetchone() is not None
+
+
+def _unguardable(conn, to_type: str, to_value: str | None) -> bool:
+    """도구 제한 hook(PreToolUse)이 없는 에이전트(claude 외)로 가는 주소."""
+    if to_type == "agent":
+        return to_value != "claude"
+    if to_type == "session":
+        row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (to_value,)).fetchone()
+        return bool(row) and row[0] != "claude"
+    return False
+
+
+def reply_target(conn: sqlite3.Connection, message_id: str) -> tuple[str, str, str | None] | None:
+    """답장 주소 (to_type, to_value, 원 메시지 티켓). 원 발신자가 세션이면 그 세션, external:<채널> 이면 그 채널.
+    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 등) None."""
+    orig = conn.execute("SELECT sender, ticket_key FROM message WHERE id = ?", (message_id,)).fetchone()
+    if not orig:
+        return None
+    if orig[0] == EXTERNAL_PREFIX + "net":  # agentnet 으로 받아 승인한 메시지 → 보낸 에이전트
+        from stoner.agentnet import inbox
+        ref = inbox.reply_ref(conn, message_id)
+        return ("net", ref, orig[1]) if ref else None
+    if orig[0].startswith(EXTERNAL_PREFIX):
+        return "channel", orig[0].removeprefix(EXTERNAL_PREFIX), orig[1]
+    if store.session_exists(conn, orig[0]):
+        return "session", orig[0], orig[1]
+    return None
+
+
+def _matches(msg: Message, session_id: str, agent: str, worktrees: set[str], tickets: set[str]) -> bool:
+    if msg.sender == session_id:
+        return False
+    match msg.to_type:
+        case "session":
+            return msg.to_value == session_id
+        case "ticket":
+            return msg.to_value in tickets
+        case "worktree":
+            return msg.to_value in worktrees
+        case "agent":
+            return msg.to_value == agent
+        case "broadcast":
+            return True
+    return False
+
+
+def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[Message]:
+    """이 세션이 아직 전달받지 않은, 만료 전 메시지. ticket·worktree 수신자는 세션이 만진 worktree 로 판정
+    (티켓은 worktree 경로의 키 + sync 가 기록한 작업 단위)."""
+    row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+    if not row:
+        return []
+    worktrees = {r[0] for r in conn.execute(
+        "SELECT worktree_path FROM session_worktree WHERE session_id = ?", (session_id,))}
+    from stoner.git_scan import extract_ticket  # git_scan 은 무거워서(스레드 풀 등) 필요할 때만
+    tickets = {t for t in (extract_ticket(w) for w in worktrees) if t}
+    # 경로에 티켓 키가 없어도 sync 가 브랜치명으로 연결한 작업 단위가 있으면 포함
+    if worktrees:
+        marks = ",".join("?" * len(worktrees))
+        tickets |= {r[0] for r in conn.execute(
+            f"SELECT work_unit_id FROM worktree WHERE path IN ({marks}) AND work_unit_id NOT LIKE 'untracked:%'",
+            tuple(worktrees))}
+    rows = conn.execute(
+        f"SELECT {COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
+        # 도구 제한 hook 이 없는 에이전트는 다른 사람의 요청 표시가 붙은 메시지를 받지 않음 (broadcast·ticket 주소 포함)
+        "AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) "
+        "ORDER BY created_at",
+        (now, session_id, row[0]),
+    ).fetchall()
+    return [m for m in map(_row, rows) if _matches(m, session_id, row[0], worktrees, tickets)]
+
+
+def wake_eligible(m: Message) -> bool:
+    """쉬는 세션을 깨울 만한 메시지. 일반 이벤트 알림은 다음 활동 때 hook-inject 로 충분."""
+    return m.priority == "wake" or m.kind in ("handoff", "reply")
+
+
+def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO delivery (message_id, session_id, adapter, status, delivered_at) "
+        "VALUES (?, ?, ?, 'delivered', ?)",
+        [(m, session_id, adapter, now) for m in message_ids],
+    )
+
+
+def ack(conn, message_id, session_id, now, state=None) -> None:
+    conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
+    if state:
+        if state not in HANDOFF_STATES:
+            raise ValueError(state)
+        conn.execute("UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'", (state, message_id))
+
+
+def inbox(conn, session_id: str | None, limit: int = 50,
+          since: float | None = None) -> list[tuple[Message, float | None, float | None]]:
+    """(메시지, 전달 시각, 확인 시각). session_id 가 없으면 전체. since: 이 시각 뒤에 만든 것만."""
+    after = since if since is not None else 0.0
+    if session_id:
+        rows = conn.execute(
+            f"SELECT {', '.join('m.' + c.strip() for c in COLUMNS.split(','))}, d.delivered_at, d.acked_at "
+            "FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? AND m.created_at > ? "
+            "ORDER BY m.created_at DESC LIMIT ?", (session_id, after, limit)).fetchall()
+    else:
+        rows = conn.execute(f"SELECT {COLUMNS}, NULL, NULL FROM message WHERE created_at > ? "
+                            "ORDER BY created_at DESC LIMIT ?", (after, limit)).fetchall()
+    return [(_row(r[:13]), r[13], r[14]) for r in rows]
+
+
+USER_TEXT_MAX = 500
+DISPATCHERS = "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role WHERE role = 'dispatcher'"
+
+
+def user_request(conn: sqlite3.Connection, m: Message) -> tuple[str, str, str] | None:
+    """dispatcher 가 넘긴 handoff 의 refs(`#<id>`) 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문).
+    DB 기록으로만 판정 (본문 글은 안 봄): 보낸 쪽이 dispatcher, 원 메시지가 external:<채널> 발신이고 받은 쪽이 그 dispatcher,
+    stoner listen 기록상 그 채널 허용 사용자가 직접 쓴 말 (전달·다른 사람 요청 아님).
+    Rust(native/src/mailbox.rs user_request)도 같은 판정: 바꾸면 양쪽을 같이 고침."""
+    return verified_channel_request(conn, m.kind, m.sender, m.refs)
+
+
+def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] | None:
+    if kind != "handoff" or not refs:
+        return None
+    me = store.resolve_session(conn, sender)
+    if not conn.execute(f"SELECT 1 FROM ({DISPATCHERS}) WHERE session_id IN (?, ?)", (sender, me)).fetchone():
+        return None
+    from stoner import ingress
+    for ref in refs:
+        mid = ref.removeprefix("#")
+        row = conn.execute(
+            "SELECT o.to_value, i.channel, i.author_id, i.text FROM message o JOIN inbound i ON i.message_id = o.id "
+            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+            (mid,)).fetchone()
+        if row and store.resolve_session(conn, row[0]) == me and row[2] in ingress.allowed_users(conn, row[1]):
+            return row[1], mid, row[3]
+    return None
+
+
+def user_mark(conn: sqlite3.Connection, m: Message) -> tuple[str, str] | None:
+    """user_request 면 (머리줄 끝에 붙일 표시, 원문 줄). 원문 줄은 본문(4칸 들여쓰기)과 구분되게 2칸 들여쓰기 +
+    JSON 문자열 한 줄이라 본문으로 흉내 낼 수 없음."""
+    req = user_request(conn, m)
+    if not req:
+        return None
+    cut = "…" if len(req[2]) > USER_TEXT_MAX else ""  # 따옴표 밖이라 사용자가 쓴 … 와 구분됨
+    return (" · " + shared.text("mailbox.user_request", channel=req[0], id=req[1]),
+            shared.text("mailbox.user_text", text=json.dumps(req[2][:USER_TEXT_MAX], ensure_ascii=False) + cut))
+
+
+def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
+    """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
+    conn 이 있으면 dispatcher 가 넘긴 사용자 채널 요청에 표시와 원문 줄을 붙임 (user_mark).
+    Rust(native/src/mailbox.rs)도 같은 모양으로 만듦: 바꾸면 양쪽을 같이 고치고 tests/test_native_compare.py 로 확인."""
+    lines = [
+        shared.text("mailbox.header", n=len(messages)),
+    ]
+    for m in messages:
+        head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {m.sender}"
+        if m.ticket_key:
+            head += f" · {m.ticket_key}"
+        if m.subject:
+            head += f" · {m.subject}"
+        mark = user_mark(conn, m) if conn is not None else None
+        lines.append(head + mark[0] if mark else head)
+        if mark:
+            lines.append(mark[1])
+        lines.extend(f"    {line}" for line in m.body.splitlines())
+        if m.refs:
+            lines.append(f"    refs: {', '.join(m.refs)}")
+    lines.append(shared.text("mailbox.footer"))
+    return "\n".join(lines)

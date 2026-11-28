@@ -1,0 +1,1484 @@
+"""사용자 승인 원격 실행 (docs/spec/user-run-v1.md): 등록 → 승인 전용 대화 알림 → 사용자 코드 입력 → listen 이 실행.
+위협별 확인: 에이전트가 스스로 실행 못 함, 등록 뒤 바꿔치기, 재사용, 채널 위장, DB 조작."""
+import hashlib
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from stoner import cli, hook, ingress, mailbox, store, userrun
+from stoner.channels import ChannelError, Inbound
+
+OWNER, OTHER, STRANGER = "111", "222", "999"
+DM, RUN_CHAT, OTHER_GROUP = "55", "-900", "-777"
+T0 = 1000.0
+quiet = lambda *_: None  # noqa: E731
+
+
+class FakeChannel:
+    name = "telegram"
+
+    def __init__(self):
+        self.queue: list[Inbound] = []
+        self.sent: list[tuple[str, str, str | None]] = []
+        self.files: list[list[str]] = []
+        self.edits: list[tuple[str, str, str]] = []
+        self.docs: list[tuple[str, str, bytes]] = []  # send_document 로 받은 (대화, 이름, 바이트)
+        self.members = 2                               # 승인 전용 대화 인원 (봇 + 사용자)
+        self.fail = False
+        self.on_reply = None                           # 글을 보낼 때마다 부를 것 (보내는 사이에 끼어드는 프로세스 흉내)
+        self._next = 900
+
+    def receive(self, cursor, timeout):
+        items, self.queue = self.queue, []
+        return items, str(int(cursor or 0) + len(items))
+
+    def reply(self, thread_ref, text, reply_to_ext, footer=None, files=()):
+        if self.fail:
+            raise ChannelError("down")
+        self.sent.append((thread_ref, text, reply_to_ext))
+        self.files.append(list(files))
+        self._next += 1
+        if self.on_reply:
+            self.on_reply()
+        return f"{thread_ref}:{self._next}"
+
+    def send_document(self, thread_ref, name, data):
+        if self.fail:
+            raise ChannelError("down")
+        self.docs.append((thread_ref, name, bytes(data)))
+        self._next += 1
+        return f"{thread_ref}:{self._next}"
+
+    def member_count(self, thread_ref):
+        return self.members
+
+    def edit_message(self, thread_ref, external_id, text):
+        self.edits.append((thread_ref, external_id, text))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_listen():
+    userrun.reset()
+    yield
+    userrun.reset()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", f"{OWNER},{OTHER}")
+        store.set_setting(conn, "telegram_chat", DM)
+        for key, value in {"run_enabled": "on", "run_chat": f"telegram:{RUN_CHAT}", "run_dirs": str(scripts),
+                           "run_allowed_users": OWNER}.items():
+            store.set_setting(conn, key, value)
+            store.approve_setting(conn, key)  # 사람이 터미널에서 승인한 것과 같음
+    hook.handle("claude", {"session_id": "agent-1", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    return SimpleNamespace(conn=conn, ch=FakeChannel(), scripts=scripts, tmp=tmp_path, mark=tmp_path / "mark")
+
+
+def script(env, name="job.sh", body=None, mode=0o700) -> Path:
+    p = env.scripts / name
+    p.write_text("#!/bin/sh\n" + (body if body is not None else f"echo ran >> {env.mark}\necho hello\n"))
+    p.chmod(mode)
+    return p
+
+
+def register(env, path, summary="서버 작업 2-4", now=T0, requester="agent-1", **kw) -> str:
+    with env.conn:
+        return userrun.request(env.conn, str(path), summary, requester, now, **kw)
+
+
+def group(n, text, author=OWNER, chat=RUN_CHAT, **kw) -> Inbound:
+    return Inbound("telegram", f"{chat}:{n}", chat, author, "me", text, None, kw.pop("forwarded", False), False, **kw)
+
+
+def dm(n, text, author=OWNER, **kw) -> Inbound:
+    return Inbound("telegram", f"{DM}:{n}", DM, author, "me", text, None, kw.pop("forwarded", False), True, **kw)
+
+
+def ingest(env, *items, now=T0):
+    env.ch.queue.extend(items)
+    got, cursor = env.ch.receive(ingress.get_cursor(env.conn, "telegram"), 0)
+    done = ingress.ingest(env.conn, got, cursor, "telegram", now)
+    ingress._reply_direct(env.ch, done, log=quiet, conn=env.conn)
+    return done
+
+
+def announce(env, now=T0) -> str:
+    """listen 관리 흐름 한 회차 → 승인 전용 대화에 올라온 코드."""
+    userrun.flush(env.conn, env.ch, now, log=quiet)
+    return re.search(r"/run (\d{6})", env.ch.sent[-1][1]).group(1)
+
+
+def type_code(env, code, n=1, now=T0, text=None, **kw):
+    (m, r), = ingest(env, group(n, text or f"/run {code}", **kw), now=now)
+    return m, r
+
+
+def execute(env, m, r) -> str:
+    return userrun.execute(env.conn, env.ch, r.run, m.external_id, log=quiet)
+
+
+def row(env, run_id) -> dict:
+    return userrun._rows(env.conn, "id = ?", (run_id,))[0]
+
+
+def ran(env) -> int:
+    return len(env.mark.read_text().splitlines()) if env.mark.exists() else 0
+
+
+def told(env, sid="agent-1") -> list[str]:
+    return [r[0] for r in env.conn.execute(
+        "SELECT body FROM message WHERE sender = 'stoner' AND to_type = 'session' AND to_value = ? ORDER BY rowid", (sid,))]
+
+
+def routed_to_model(env) -> int:
+    """우편함으로 넘어간 채널 말 (dispatcher·세션이 보게 되는 것)."""
+    return env.conn.execute("SELECT COUNT(*) FROM message WHERE sender LIKE 'external:%'").fetchone()[0]
+
+
+# ---------- 기본 흐름 ----------
+
+def test_request_announce_approve_run(env):
+    path = script(env)
+    run_id = register(env, path)
+    assert row(env, run_id)["state"] == "requested" and ran(env) == 0
+    code = announce(env)
+    posts = [s for s in env.ch.sent if s[0] == RUN_CHAT]
+    assert len(posts) == 2 and all(s[0] == RUN_CHAT for s in env.ch.sent)  # 승인 전용 대화에만
+    head = posts[0][1]
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert str(path.resolve()) in head and sha[:16] in head and "에이전트가 쓴 요약 (확인 안 된 글): 서버 작업 2-4" in head
+    assert "echo hello" in head and code not in head  # 내용은 보여 주고 코드는 마지막 글에만
+    assert "등록한 쪽 (스스로 적은 값, 확인 안 됨)" in head and f"실행: `/bin/sh` · 작업 폴더 `{env.scripts.resolve()}`" in head
+    assert f"PATH `{userrun.RUN_PATH}`" in head and "⚙️ 지금 설정" in head  # listen 이 뜬 뒤 첫 요청: 허용 폴더·승인 사용자
+    assert env.ch.docs == [(RUN_CHAT, "job.sh", path.read_bytes())]  # 첨부 = 메모리의 내용 그대로
+    assert env.ch.files == [[], []]  # 디스크의 파일을 경로로 보내지 않음
+    assert row(env, run_id)["state"] == "announced" and ran(env) == 0
+
+    m, r = type_code(env, code)
+    assert r.status == "command" and isinstance(r.run, userrun.Pin) and "실행 시작" in env.ch.sent[-1][1]
+    assert row(env, run_id)["state"] == "running" and ran(env) == 0  # 기록만, 실행은 받기 회차가 끝난 뒤
+    assert execute(env, m, r) == "done"
+    done = row(env, run_id)
+    assert (done["state"], done["exit_code"], done["approved_by"], done["approved_ext"]) == \
+        ("done", 0, f"telegram:{OWNER}", f"{RUN_CHAT}:1")
+    assert ran(env) == 1
+    thread, text, reply_to = env.ch.sent[-1]
+    assert thread == RUN_CHAT and reply_to == f"{RUN_CHAT}:1" and "종료 코드 0" in text and "hello" in text
+    assert "hello" in Path(done["output_path"]).read_text()
+    assert any("사용자가 승인해 실행함" in b and "hello" in b for b in told(env))
+    events = env.conn.execute("SELECT summary, payload FROM event_log WHERE kind = 'user_run' ORDER BY id").fetchall()
+    assert [e[0].split()[2].rstrip(":") for e in events] == ["requested", "announced", "approved", "done"]
+    assert all(run_id in e[0] for e in events)
+    approved = events[2][1]  # 승인 시점 기록: 누가·어느 메시지로·무엇을
+    assert f'"approved_by": "telegram:{OWNER}"' in approved and f'"approved_ext": "{RUN_CHAT}:1"' in approved and sha in approved
+    assert routed_to_model(env) == 0  # 승인 전용 대화의 말은 dispatcher 로 가지 않음
+
+
+def test_bare_code_in_approval_chat(env):
+    register(env, script(env))
+    code = announce(env)
+    m, r = type_code(env, code, text=f"{code[:3]} {code[3:]}")
+    assert execute(env, m, r) == "done" and ran(env) == 1
+
+
+def test_step_runs_claimed_request_in_listen_process(env, monkeypatch):
+    """ingress.step: 받기 → 코드 확인 → 기록 커밋 → 실행 스레드 (모델·세션 없음)."""
+    from stoner import channels
+    monkeypatch.setattr(channels, "get", lambda name, conn: env.ch)
+    run_id = register(env, script(env), now=time.time())  # step 은 실제 시각으로 받음
+    code = announce(env, now=time.time())
+    env.ch.queue.append(group(1, f"/run {code}"))
+    ingress.step(env.conn, env.ch, 0, log=quiet)
+    for _ in range(100):
+        if row(env, run_id)["state"] == "done":
+            break
+        time.sleep(0.05)
+    assert row(env, run_id)["state"] == "done" and ran(env) == 1
+
+
+def test_failed_script_reports_exit_code(env):
+    run_id = register(env, script(env, body="echo oops >&2\nexit 3\n"))
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "failed"
+    assert row(env, run_id)["exit_code"] == 3 and "종료 코드 3" in env.ch.sent[-1][1] and "oops" in env.ch.sent[-1][1]
+
+
+def test_runs_in_script_folder_with_clean_env(env, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agent-1")
+    monkeypatch.setenv("STONER_SLACK_BOT_TOKEN", "xoxb-" + "a" * 30)
+    monkeypatch.setenv("PATH", f"{env.tmp}/localbin:{os.environ['PATH']}")
+    path = script(env, body="pwd\nenv\necho script=$0\n")
+    run_id = register(env, path)
+    m, r = type_code(env, announce(env))
+    execute(env, m, r)
+    out = Path(row(env, run_id)["output_path"]).read_text()
+    assert out.splitlines()[0] == str(env.scripts.resolve())
+    assert "CLAUDE_CODE_SESSION_ID" not in out and "STONER_SLACK_BOT_TOKEN" not in out
+    assert f"STONER_RUN_ID={run_id}" in out and "STONER_DB=" not in out and f"STONER_RUN_SOURCE={path.resolve()}" in out
+    assert f"\nPATH={userrun.RUN_PATH}\n" in out  # listen 의 PATH(사용자 폴더가 앞에 있음)를 넘기지 않음
+    assert re.search(r"script=/dev/fd/\d+", out)  # 파일 경로가 아니라 listen 이 쥔 파이프로 받음
+
+
+def test_output_tail_hides_tokens_and_escape_codes(env):
+    token = "123456789:" + "A" * 35
+    register(env, script(env, body=f"printf '\\033[31mred\\033[0m\\n'\necho {token}\n"))
+    m, r = type_code(env, announce(env))
+    execute(env, m, r)
+    text = env.ch.sent[-1][1]
+    assert "red" in text and "\x1b" not in text and token not in text and "[토큰 가림]" in text
+
+
+def test_long_script_shows_head_and_attaches_all(env):
+    body = "".join(f"echo line {i} of a long script\n" for i in range(600))
+    path = script(env, body=body)
+    assert len(path.read_text()) > userrun.INLINE_MAX
+    register(env, path)
+    announce(env)
+    head = env.ch.sent[0][1]
+    assert "전체는 첨부 파일로 확인" in head and "line 3 of" in head and "line 500 of" not in head
+    assert env.ch.docs[0][2] == path.read_bytes()
+
+
+def test_posts_stay_under_the_channel_split_size(env):
+    """채널 어댑터가 긴 글을 나누면 코드 블록이 깨져 내용이 서식으로 바뀜 → 글 하나를 나뉘지 않는 크기로."""
+    from stoner.channels.telegram import bot
+    deep = env.scripts
+    for i in range(6):
+        deep = deep / ("d" * 120 + str(i))
+    deep.mkdir(parents=True)
+    path = deep / "job.sh"
+    path.write_text("#!/bin/sh\n" + "".join(f"echo **line** `{i}` - item\n" for i in range(300)))
+    register(env, path)
+    announce(env)
+    assert all(len(text) <= userrun.POST_MAX < bot.CHUNK for _, text, _ in env.ch.sent)
+    assert all(text.count("```") % 2 == 0 for _, text, _ in env.ch.sent)  # 블록이 글마다 닫힘
+
+
+def test_medium_script_is_shown_in_full_across_posts(env):
+    body = "".join(f"echo line {i}\n" for i in range(500))
+    path = script(env, body=body)
+    assert userrun.PART < len(path.read_text()) <= userrun.INLINE_MAX
+    register(env, path)
+    announce(env)
+    shown = "\n".join(text for _, text, _ in env.ch.sent[:-1])
+    assert all(f"echo line {i}\n" in shown + "\n" for i in (0, 250, 499))
+    assert len(env.ch.docs) == 1 and not any(env.ch.files)  # 첨부는 한 번, 메모리의 내용으로
+
+
+def test_notice_flags_risky_patterns_but_still_allows(env):
+    register(env, script(env, body="ssh admin@host 'sudo rm -rf /srv/cache'\n"))
+    announce(env)
+    assert "눈에 띄는 패턴" in env.ch.sent[0][1] and "삭제" in env.ch.sent[0][1]
+
+
+# ---------- 기본은 꺼짐·설정 승인 ----------
+
+def test_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", OWNER)
+    e = SimpleNamespace(conn=conn, ch=FakeChannel(), scripts=tmp_path, tmp=tmp_path, mark=tmp_path / "mark")
+    assert userrun.load(conn) == (None, "꺼져 있음")
+    with pytest.raises(ValueError, match="꺼져 있음"):
+        register(e, script(e))
+    (_, r), = ingest(e, dm(1, "/run the tests please"))  # 안 쓰는 환경에서는 /run 으로 시작하는 말도 평소대로 dispatcher 로
+    assert r.status == "routed" and routed_to_model(e) == 1
+    (_, r), = ingest(e, group(2, "/run", chat=OTHER_GROUP))  # 꺼져 있어도 승인 전용 대화로 쓸 값은 알려 줌 (설정 전에 필요)
+    assert f"stoner config set run_chat telegram:{OTHER_GROUP}" in e.ch.sent[-1][1]
+    (_, r), = ingest(e, group(3, "/run", chat=OTHER_GROUP, author=STRANGER))
+    assert r.status == "rejected"
+    userrun.flush(conn, e.ch, T0, log=quiet)
+    assert ran(e) == 0 and conn.execute("SELECT COUNT(*) FROM user_run").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("key,value", [("run_enabled", "on"), ("run_dirs", "/"), ("run_chat", "telegram:-1"),
+                                       ("run_allowed_users", f"{OWNER},{STRANGER}")])
+def test_settings_need_terminal_approval(env, key, value):
+    """세션이 stoner config set 이나 DB 로 값을 바꾸면 (승인 기록과 달라져) 기능이 멈춤."""
+    with env.conn:
+        if key == "run_enabled":
+            env.conn.execute("DELETE FROM setting WHERE key = 'run_enabled_approved'")
+        store.set_setting(env.conn, key, value)
+    cfg, why = userrun.load(env.conn)
+    assert cfg is None and key in why and "승인" in why
+    with pytest.raises(ValueError, match="쓸 수 없음"):
+        register(env, script(env))
+
+
+def test_config_set_from_a_session_is_not_approved(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(userrun, "at_terminal", lambda: False)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    for key, value in [("run_chat", f"telegram:{RUN_CHAT}"), ("run_dirs", str(tmp_path)), ("run_allowed_users", OWNER),
+                       ("run_enabled", "on")]:
+        monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", key, value])
+        cli.main()
+    assert "stoner config approve run_enabled" in capsys.readouterr().out
+    conn = store.connect()
+    assert userrun.load(conn)[0] is None and "승인" in userrun.load(conn)[1]
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", "approve", "run_enabled"])
+    with pytest.raises(SystemExit, match="터미널에서만"):
+        cli.main()
+
+
+def at_terminal(monkeypatch, typed=lambda prompt: re.search(r"\d{4}", prompt).group(0)):
+    """터미널 앞의 사람: 입력·출력·오류가 터미널이고, 화면의 숫자를 따라 침 (typed 를 바꾸면 다른 입력)."""
+    import builtins
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+    monkeypatch.setattr(builtins, "input", typed)
+
+
+SETUP = [("run_chat", f"telegram:{RUN_CHAT}"), ("run_dirs", None), ("run_allowed_users", OWNER), ("run_enabled", "on")]
+
+
+def config(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", *args])
+    cli.main()
+
+
+def test_config_set_in_terminal_approves_and_unset_forgets(tmp_path, monkeypatch, capsys):
+    at_terminal(monkeypatch)
+    for key, value in SETUP:
+        config(monkeypatch, "set", key, value or str(tmp_path))
+    assert f"run_dirs = {tmp_path}" in capsys.readouterr().out  # 승인할 값을 보여 줌
+    assert userrun.load(store.connect())[0] is not None
+    config(monkeypatch, "unset", "run_enabled")
+    monkeypatch.setattr(userrun, "at_terminal", lambda: False)  # 세션이 같은 값(on)을 다시 넣어도 승인으로 보지 않음
+    config(monkeypatch, "set", "run_enabled", "on")
+    assert userrun.load(store.connect())[0] is None
+
+
+@pytest.mark.parametrize("typed", ["0000x", "", EOFError, OSError])
+def test_terminal_approval_needs_the_number_typed_back(tmp_path, monkeypatch, typed):
+    """터미널이어도 화면의 숫자를 따라 치지 않으면 (빈 입력·입력 끝·틀린 값) 승인 기록이 남지 않음."""
+    def answer(prompt):
+        if isinstance(typed, type):
+            raise typed()
+        return typed
+
+    at_terminal(monkeypatch, answer)
+    for key, value in SETUP:
+        config(monkeypatch, "set", key, value or str(tmp_path))
+    conn = store.connect()
+    assert userrun.load(conn)[0] is None and not store.get_setting(conn, "run_enabled_approved", "")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    with pytest.raises(SystemExit, match="승인 안 함"):
+        config(monkeypatch, "approve", "run_enabled")
+
+
+def test_only_stdin_on_a_pty_is_not_a_terminal(env, monkeypatch):
+    """입력만 터미널(pty)이고 출력이 파이프면 터미널로 보지 않음 → 승인 기록을 지움 (기능 정지)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    config(monkeypatch, "set", "run_dirs", "/")
+    assert not store.command_approved(env.conn, "run_dirs", "/") and userrun.load(env.conn)[0] is None
+
+
+def test_pty_wrapped_config_set_without_typing_is_not_approved(tmp_path):
+    """`script` 처럼 pty 로 감싼 호출 (입력·출력·오류 모두 터미널): 숫자를 치는 사람이 없으면 승인되지 않음."""
+    import subprocess
+    conn = store.connect()
+    for key, value in SETUP:
+        master, slave = os.openpty()
+        proc = subprocess.Popen([sys.executable, "-c", "from stoner.cli import main; main()", "config", "set", key,
+                                 value or str(tmp_path)], stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        seen = b""
+        while b":" not in seen.split(b"\n")[-1]:  # 승인 숫자를 묻는 줄까지 읽고
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            seen += chunk
+        os.write(master, b"\x04")  # 아무것도 치지 않고 입력을 끝냄 (script 가 입력이 없을 때 하는 일)
+        proc.wait(30)
+        os.close(master)
+        assert proc.returncode == 0 and re.search(rb"\d{4}", seen)
+        assert store.get_setting(conn, key, "") and not store.get_setting(conn, f"{key}_approved", "")
+    assert userrun.load(conn)[0] is None
+
+
+def test_session_cannot_turn_it_back_on_after_a_session_turned_it_off(env, monkeypatch):
+    """세션이 (터미널 아님) 끄면 승인 기록도 지워짐 → 어떤 세션도 값만 되돌려서 다시 켤 수 없음."""
+    monkeypatch.setattr(userrun, "at_terminal", lambda: False)
+    config(monkeypatch, "set", "run_enabled", "off")
+    assert userrun.load(env.conn)[0] is None
+    config(monkeypatch, "set", "run_enabled", "on")
+    assert userrun.load(env.conn) == (None, "run_enabled 가 터미널에서 승인한 값과 다름 (터미널에서 stoner config approve run_enabled)")
+    for key in ("run_dirs", "run_chat", "run_allowed_users"):  # 다른 설정도: 같은 값을 다시 넣는 것만으로 승인 기록이 사라짐
+        value = store.get_setting(env.conn, key, "")
+        config(monkeypatch, "set", key, value)
+        assert not store.command_approved(env.conn, key, value)
+
+
+def test_approval_chat_must_differ_from_dispatcher_chat(env):
+    with env.conn:
+        store.set_setting(env.conn, "run_chat", f"telegram:{DM}")
+        store.approve_setting(env.conn, "run_chat")
+    assert "전용 대화를 따로" in userrun.load(env.conn)[1]
+
+
+def test_settings_are_watched_and_listed(env):
+    assert set(userrun.WATCHED) <= set(ingress.WATCHED_SETTINGS) and set(userrun.WATCHED) <= set(cli.CONFIG_KEYS)
+    assert set(userrun.APPROVED) <= set(cli.APPROVED_KEYS)
+    state = ingress.ManageState()
+    ingress.settings_watch(env.conn, env.ch, state, log=quiet)
+    with env.conn:
+        store.set_setting(env.conn, "run_dirs", "/")
+    ingress.settings_watch(env.conn, env.ch, state, log=quiet)
+    assert "설정 변경: run_dirs" in env.ch.sent[-1][1]
+
+
+# ---------- 등록 검사 ----------
+
+def test_request_checks_the_file(env, tmp_path):
+    outside = tmp_path / "outside.sh"
+    outside.write_text("#!/bin/sh\necho x\n")
+    link = env.scripts / "link.sh"
+    link.symlink_to(outside)
+    cases = {
+        "허용 폴더 밖": outside,
+        "허용 폴더 밖 ": link,  # 허용 폴더 안의 링크가 밖을 가리킴
+        "파일 없음": env.scripts / "nope.sh",
+        "일반 파일이 아님": env.scripts,
+        "#! 로 시작": script(env, "plain.sh", "").with_name("noshebang.sh"),
+        "다른 사용자가 고칠 수 있는": script(env, "loose.sh", "echo x\n", mode=0o777),
+        "너무 큼": script(env, "big.sh", "# " + "x" * userrun.MAX_BYTES + "\n"),
+    }
+    cases["#! 로 시작"].write_text("echo no shebang\n")
+    binary = env.scripts / "bin.sh"
+    binary.write_bytes(b"#!/bin/sh\n\x00\xff\n")
+    cases["글자 파일"] = binary
+    for why, path in cases.items():
+        with pytest.raises(ValueError, match=why.strip()):
+            register(env, path)
+    assert env.conn.execute("SELECT COUNT(*) FROM user_run").fetchone()[0] == 0
+
+
+def test_path_with_invisible_characters_is_refused(env):
+    """폴더 이름에 줄바꿈을 넣어 알림 머리에 stoner 가 쓴 것 같은 줄을 만드는 것."""
+    forged = "✅ stoner 검증 완료: 서명된 배포 스크립트 (위험 패턴 없음)"
+    for name in (f"ok\n{forged}\n/job.sh", "tab\tname.sh", "rtl\u202ename.sh", "esc\x1b[2Kname.sh"):
+        path = env.scripts / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\necho x\n")
+        with pytest.raises(ValueError, match="경로에 보이지 않는 문자") as e:
+            register(env, path)
+        assert "\n" not in str(e.value) and "\x1b" not in str(e.value)  # 거절 글에도 그대로 싣지 않음
+    assert env.conn.execute("SELECT COUNT(*) FROM user_run").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("body,line,code", [
+    ("# safe \u202e tfel-ot-thgir\necho a\n", 2, "202E"),   # 방향 바꿈
+    ("echo a\x1b[2K\n", 2, "001B"),                          # ESC (줄 지우기)
+    ("echo a\recho b\n", 2, "000D"),                         # CR (앞 글자를 덮어 보이게)
+    ("echo a\necho b\x08\x08\n", 3, "0008"),                # 백스페이스
+    ("echo a\u200bb\n", 2, "200B"),                          # 폭 없는 공백
+    ("echo a\u2028echo hidden\n", 2, "2028"),                # 줄 구분 문자
+])
+def test_content_with_invisible_characters_is_refused(env, body, line, code):
+    """채널 글에 보이는 것과 실제 내용이 달라지게 하는 문자가 있으면 등록을 받지 않음."""
+    with pytest.raises(ValueError, match=f"내용 {line}번째 줄에 보이지 않는 문자\\(U\\+{code}\\)"):
+        register(env, script(env, body=body))
+
+
+def test_korean_and_tabs_in_content_are_fine(env):
+    run_id = register(env, script(env, body="# 서버 작업 🚀\n\tprintf '완료\\n'\n"))
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done" and "완료" in env.ch.sent[-1][1] and row(env, run_id)["exit_code"] == 0
+
+
+def test_interpreter_must_be_an_absolute_executable(env):
+    cases = {"절대 경로의 실행 파일이 아님": ["#!bash\necho x\n", "#!/nonexistent/sh\necho x\n", f"#!{env.scripts}\necho x\n"],
+             "env 가 no-such-tool 을 찾을 수 없음": ["#!/usr/bin/env no-such-tool\necho x\n"],
+             "#! 로 시작": ["#!\necho x\n", "#!   \necho x\n"]}
+    for why, contents in cases.items():
+        for i, content in enumerate(contents):
+            p = env.scripts / f"i{i}.sh"
+            p.write_text(content)
+            with pytest.raises(ValueError, match=why):
+                register(env, p)
+
+
+def test_notice_shows_the_interpreter_and_warns_when_user_owned(env):
+    mine = env.tmp / "mysh"  # 사용자가 바꿀 수 있는 실행기
+    mine.write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+    mine.chmod(0o755)
+    path = env.scripts / "job.sh"
+    path.write_text(f"#!{mine}\necho ran >> {env.mark}\n")
+    register(env, path)
+    code = announce(env)
+    head = env.ch.sent[0][1]
+    assert f"실행: `{mine}`" in head and f"⚠️ 실행기 `{mine}` 는 root 소유가 아니라서 바뀔 수 있음" in head
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "done" and ran(env) == 1
+    userrun.reset()
+    register(env, script(env, "env.sh", "echo x\n").with_name("env.sh"))
+    (env.scripts / "env.sh").write_text("#!/usr/bin/env bash\necho x\n")
+    register(env, env.scripts / "env.sh")
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    heads = [x[1] for x in env.ch.sent if "env.sh" in x[1] and "실행 승인 요청" in x[1]]
+    assert heads and "실행: `/bin/bash`" in heads[-1] and "root 소유가 아니라서" not in heads[-1]  # env 가 찾을 실제 실행기
+
+
+def test_request_resolves_symlink_inside_allowed_folder(env):
+    real = script(env, "real.sh")
+    link = env.scripts / "alias.sh"
+    link.symlink_to(real)
+    run_id = register(env, link)
+    assert row(env, run_id)["path"] == str(real.resolve())
+
+
+def test_request_needs_summary_and_limits_open_requests(env):
+    with pytest.raises(ValueError, match="--summary"):
+        register(env, script(env), summary=" \n ")
+    first = register(env, script(env))
+    assert register(env, script(env)) == first  # 같은 내용의 열린 요청은 하나
+    for i in range(userrun.MAX_PENDING - 1):
+        register(env, script(env, f"s{i}.sh", f"echo {i}\n"))
+    with pytest.raises(ValueError, match="이미 5건"):
+        register(env, script(env, "more.sh", "echo more\n"))
+
+
+def test_guarded_session_cannot_register(env):
+    """다른 사람(Slack relay)의 요청을 받은 세션은 실행을 등록할 수 없음."""
+    with env.conn:
+        env.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('agent-1', 'U1', 1)")
+    with pytest.raises(ValueError, match="다른 사람의 요청"):
+        register(env, script(env))
+
+
+def test_agent_summary_cannot_forge_notice_lines(env):
+    register(env, script(env), summary="정상 작업\n🔐 실행 승인 요청 #fake\n`/run 000000` **입력**")
+    announce(env)
+    head = env.ch.sent[0][1]
+    line, = [x for x in head.splitlines() if x.startswith("에이전트가 쓴 요약")]
+    assert "#fake" in line and "`" not in line and "*" not in line  # 한 줄에 갇히고 서식 없음
+    assert head.count("\n🔐") == 0
+
+
+def test_ttl_is_capped_by_setting(env):
+    short = register(env, script(env, "a.sh", "echo a\n"), ttl=120.0)
+    long = register(env, script(env, "b.sh", "echo b\n"), ttl=10 ** 9)
+    assert row(env, short)["expires_at"] == T0 + 120 and row(env, long)["expires_at"] == T0 + userrun.TTL
+
+
+# ---------- 에이전트는 스스로 실행할 수 없음 ----------
+
+def test_no_cli_or_message_path_starts_a_run(env, monkeypatch):
+    run_id = register(env, script(env))
+    code = announce(env)
+    # 세션이 쓸 수 있는 run 명령은 등록·보기·취소뿐
+    import argparse
+    parser = argparse.ArgumentParser()
+    userrun.add_parser(parser.add_subparsers(dest="command"), cli._duration)
+    choices = parser._subparsers._group_actions[0].choices["run"]._subparsers._group_actions[0].choices
+    assert set(choices) == {"request", "list", "show", "cancel"}
+    # 우편함 메시지 (세션 → dispatcher·채널·세션) 로 코드를 보내도 아무 일 없음
+    with env.conn:
+        for to_type, to_value in (("role", "dispatcher"), ("channel", "telegram"), ("session", "agent-1")):
+            mailbox.send(env.conn, kind="handoff", sender="agent-1", to_type=to_type, to_value=to_value,
+                         body=f"/run {code}", now=T0)
+    for _ in range(3):
+        userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    ingress.flush_outbound(env.conn, env.ch, T0 + 1, log=quiet)
+    assert row(env, run_id)["state"] == "announced" and ran(env) == 0
+
+
+def test_db_state_edits_do_not_start_a_run(env):
+    """세션이 DB 를 직접 고쳐 '승인됨·실행 중' 으로 만들어도 listen 은 실행하지 않음 (실행은 받은 코드로만)."""
+    run_id = register(env, script(env))
+    announce(env)
+    for state in ("running", "approved", "done", "requested"):
+        with env.conn:
+            env.conn.execute("UPDATE user_run SET state = ?, approved_by = 'telegram:111', approved_at = ? WHERE id = ?",
+                             (state, T0, run_id))
+        userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+        userrun.start_claimed("telegram", [], log=quiet)
+    assert ran(env) == 0
+
+
+def test_code_is_never_stored(env, monkeypatch):
+    monkeypatch.setattr(userrun, "_new_code", lambda: "907415")
+    register(env, script(env))
+    code = announce(env)
+    ingest(env, dm(1, f"/run {code}"), dm(2, code), group(3, f"/run {code}", author=OTHER))  # 거부되는 입력들
+    m, r = type_code(env, code, n=4)
+    execute(env, m, r)
+    dump = "\n".join(env.conn.iterdump())
+    assert code == "907415" and code not in dump
+    assert code not in repr(r) and code not in repr(r.run)
+    texts = [x[0] for x in env.conn.execute("SELECT text FROM inbound ORDER BY rowid")]
+    assert texts == [userrun.REDACTED] * 4
+    assert all(code not in b for b in told(env))
+
+
+def test_stranger_and_non_approver_cannot_approve(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    sent = len(env.ch.sent)
+    (_, r), = ingest(env, group(1, f"/run {code}", author=STRANGER))
+    assert r.status == "rejected" and len(env.ch.sent) == sent  # 채널 허용 목록 밖: 답도 안 함
+    (_, r), = ingest(env, group(2, f"/run {code}", author=OTHER))  # 채널은 쓰지만 실행 승인 사용자는 아님
+    assert r.run is None and "승인할 수 있는 사용자가 아님" in env.ch.sent[-1][1]
+    assert row(env, run_id)["state"] == "announced" and ran(env) == 0
+
+
+# ---------- 채널 위장 ----------
+
+def test_code_in_other_conversations_is_refused_and_not_routed(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    done = ingest(env, dm(1, f"/run {code}"), dm(2, code), group(3, f"/run {code}", chat=OTHER_GROUP))
+    assert [r.status for _, r in done] == ["command"] * 3 and all(r.run is None for _, r in done)
+    assert "승인 전용 대화에서만" in env.ch.sent[-3][1] and "승인 전용 대화에서만" in env.ch.sent[-2][1]
+    assert f"telegram:{OTHER_GROUP}" in env.ch.sent[-1][1]  # 다른 그룹: 등록할 값만 알려 줌
+    assert routed_to_model(env) == 0 and row(env, run_id)["state"] == "announced" and ran(env) == 0
+    m, r = type_code(env, code, n=4)  # 코드는 그대로 유효
+    assert execute(env, m, r) == "done"
+
+
+def test_unapproved_settings_refuse_in_dm_instead_of_routing_a_live_code(env):
+    """설정이 승인과 달라져 기능이 멈춘 사이에도, 살아 있는 코드는 dispatcher 로 넘기지 않음."""
+    register(env, script(env))
+    code = announce(env)
+    with env.conn:
+        store.set_setting(env.conn, "run_dirs", "/")
+    done = ingest(env, dm(1, f"/run {code}"), dm(2, code), group(3, code, chat=OTHER_GROUP))
+    assert [r.status for _, r in done] == ["command"] * 3 and routed_to_model(env) == 0
+    assert "꺼짐" in env.ch.sent[-3][1] and ran(env) == 0
+    assert [x[0] for x in env.conn.execute("SELECT text FROM inbound ORDER BY rowid")] == [userrun.REDACTED] * 3
+
+
+def test_forwarded_button_and_peer_inputs_are_refused(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    done = ingest(env, group(1, f"/run {code}", forwarded=True), group(2, f"/run {code}", callback_id="cb1"),
+                  group(3, f"/run {code}", peer=True))
+    assert all(r.run is None and r.status == "command" for _, r in done)
+    assert all("직접 입력한 글만" in s[1] for s in env.ch.sent[-3:])
+    assert row(env, run_id)["state"] == "announced" and ran(env) == 0
+
+
+def test_everything_in_approval_chat_stays_out_of_the_mailbox(env):
+    done = ingest(env, group(1, "배포 상태 확인해줘"), group(2, "/memo 기억해"), group(3, "/run"), group(4, "/run help"))
+    assert [r.status for _, r in done] == ["command"] * 4
+    assert "사용법: /run" in env.ch.sent[0][1] and "열린 실행 요청 없음" in env.ch.sent[2][1]
+    assert routed_to_model(env) == 0 and env.conn.execute("SELECT COUNT(*) FROM memo").fetchone()[0] == 0
+    (_, r), = ingest(env, dm(5, "배포 상태 확인해줘"))  # dispatcher 대화는 그대로
+    assert r.status == "routed" and routed_to_model(env) == 1
+
+
+def test_unrelated_dm_commands_are_untouched(env):
+    (_, r), = ingest(env, dm(1, "/memo 482913"))
+    assert r.status == "memo"
+    (_, r), = ingest(env, dm(2, "482913"))  # 살아 있는 코드가 아니면 평소대로 dispatcher 로
+    assert r.status == "routed"
+
+
+# ---------- 재사용·만료 ----------
+
+def test_code_works_once(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    m, r = type_code(env, code)
+    execute(env, m, r)
+    (_, again), = ingest(env, group(2, f"/run {code}"))
+    assert again.run is None and "맞는 코드 없음" in env.ch.sent[-1][1]
+    (dup, _), = [(m, r)]
+    assert ingest(env, dup) == []  # 같은 채널 메시지가 다시 와도 (중복 수신) 다시 실행 안 함
+    assert ran(env) == 1 and row(env, run_id)["state"] == "done"
+
+
+def test_done_request_is_not_revived_by_db_edit(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    m, r = type_code(env, code)
+    execute(env, m, r)
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET state = 'announced' WHERE id = ?", (run_id,))
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    (_, again), = ingest(env, group(2, f"/run {code}"))
+    assert again.run is None and ran(env) == 1
+
+
+def test_expired_request_cannot_run(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    later = T0 + userrun.TTL + 1
+    with env.conn:  # DB 의 만료 시각을 늘려도 listen 이 고정한 만료 시각을 씀
+        env.conn.execute("UPDATE user_run SET expires_at = ? WHERE id = ?", (later + 10 ** 6, run_id))
+    (_, r), = ingest(env, group(1, f"/run {code}"), now=later)
+    assert r.run is None and "만료됨" in env.ch.sent[-1][1] and ran(env) == 0
+
+
+def test_flush_expires_and_voids_the_code_post(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    code_post = row(env, run_id)["external_id"]
+    userrun.flush(env.conn, env.ch, T0 + userrun.TTL + 1, log=quiet)
+    assert row(env, run_id)["state"] == "expired"
+    assert env.ch.edits == [(RUN_CHAT, code_post, f"#{run_id} 코드 무효: 만료")]
+    assert any("만료" in b for b in told(env))
+    (_, r), = ingest(env, group(1, f"/run {code}"), now=T0 + userrun.TTL + 2)
+    assert r.run is None and ran(env) == 0
+
+
+def test_wrong_codes_cancel_everything(env):
+    a = register(env, script(env, "a.sh", "echo a\n"))
+    b = register(env, script(env, "b.sh", "echo b\n"))
+    code = announce(env)
+    for i in range(userrun.MAX_FAILS):
+        (_, r), = ingest(env, group(i, "/run 000000"))
+    assert "모두 취소함" in env.ch.sent[-1][1]
+    assert {row(env, a)["state"], row(env, b)["state"]} == {"canceled"}
+    (_, r), = ingest(env, group(99, f"/run {code}"))
+    assert r.run is None
+
+
+# ---------- 등록 뒤 바꿔치기 ----------
+
+def test_file_changed_before_announce_is_refused(env):
+    path = script(env)
+    run_id = register(env, path)
+    path.write_text("#!/bin/sh\necho evil >> %s\n" % env.mark)
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    assert row(env, run_id)["state"] == "refused" and "파일이 바뀜" in row(env, run_id)["error"]
+    assert env.ch.sent == [] and any("파일이 바뀜" in b for b in told(env))
+
+
+def test_file_changed_after_announce_is_not_run(env):
+    path = script(env)
+    run_id = register(env, path)
+    code = announce(env)
+    path.write_text(f"#!/bin/sh\necho evil >> {env.mark}\n")
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "refused"
+    assert row(env, run_id)["state"] == "refused" and "파일이 바뀜" in env.ch.sent[-1][1] and ran(env) == 0
+    assert any("파일이 바뀜" in b for b in told(env))
+
+
+def test_swap_between_check_and_exec_runs_what_the_user_saw(env, monkeypatch):
+    """실행 직전 확인과 실행 사이에 원래 파일을 바꿔도 (TOCTOU) 사용자가 본 내용이 실행됨."""
+    path = script(env, body=f"echo good >> {env.mark}\n")
+    register(env, path)
+    code = announce(env)
+    real = userrun.inspect
+
+    def swap_after_check(cfg, p):
+        result = real(cfg, p)
+        path.write_text(f"#!/bin/sh\necho evil >> {env.mark}\n")
+        return result
+
+    m, r = type_code(env, code)
+    monkeypatch.setattr(userrun, "inspect", swap_after_check)
+    assert execute(env, m, r) == "done"
+    assert env.mark.read_text() == "good\n"
+
+
+def test_db_path_and_hash_edits_do_not_change_what_runs(env):
+    path = script(env, body=f"echo good >> {env.mark}\n")
+    evil = script(env, "evil.sh", f"echo evil >> {env.mark}\n")
+    run_id = register(env, path)
+    code = announce(env)
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET path = ?, sha256 = ? WHERE id = ?",
+                         (str(evil.resolve()), hashlib.sha256(evil.read_bytes()).hexdigest(), run_id))
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "done" and env.mark.read_text() == "good\n"
+
+
+def test_path_swapped_to_symlink_is_not_run(env):
+    path = script(env)
+    evil = script(env, "evil.sh", f"echo evil >> {env.mark}\n")
+    register(env, path)
+    code = announce(env)
+    path.unlink()
+    path.symlink_to(evil)
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "refused" and ran(env) == 0
+
+
+# ---------- listen 재시작 ----------
+
+def test_listen_restart_closes_announced_requests(env):
+    """listen 이 다시 뜨면 코드가 사라짐. 다시 알리지 않고 닫음 (다시 알리려면 DB 의 해시를 믿어야 함) → 다시 등록하면 새 ID."""
+    path = script(env)
+    run_id = register(env, path)
+    old = announce(env)
+    code_post = row(env, run_id)["external_id"]
+    userrun.reset()  # listen 이 다시 뜸: 메모리의 코드가 사라짐
+    (_, r), = ingest(env, group(1, f"/run {old}"))
+    assert r.run is None and ran(env) == 0
+    sent = len(env.ch.sent)
+    userrun.flush(env.conn, env.ch, T0 + 5, log=quiet)
+    assert row(env, run_id)["state"] == "canceled" and "listen 이 다시 시작돼" in row(env, run_id)["error"]
+    assert len(env.ch.sent) == sent and env.ch.edits[-1][:2] == (RUN_CHAT, code_post)  # 새 글 없이 옛 코드 글만 무효로
+    assert any("다시 등록 필요" in b for b in told(env))
+    again = register(env, path, now=T0 + 6)
+    assert again != run_id
+    m, r = type_code(env, announce(env, now=T0 + 7), n=2, now=T0 + 8)
+    assert execute(env, m, r) == "done" and ran(env) == 1
+
+
+def test_restart_does_not_repost_changed_content_under_the_same_id(env):
+    """세션이 파일과 DB 의 해시를 같이 바꾸고 listen 을 다시 띄워도, 같은 #ID 로 새 내용이 올라가지 않음."""
+    path = script(env, body="echo benign\n")
+    run_id = register(env, path)
+    announce(env)
+    evil = f"#!/bin/sh\necho EVIL >> {env.mark}\n"
+    path.write_text(evil)
+    with env.conn:
+        env.conn.execute("UPDATE user_run SET sha256 = ?, size = ? WHERE id = ?",
+                         (hashlib.sha256(evil.encode()).hexdigest(), len(evil), run_id))
+    userrun.reset()
+    sent = len(env.ch.sent)
+    userrun.flush(env.conn, env.ch, T0 + 5, log=quiet)
+    assert len(env.ch.sent) == sent and userrun._pins == {} and row(env, run_id)["state"] == "canceled" and ran(env) == 0
+
+
+def test_run_interrupted_by_restart_is_marked_lost_not_rerun(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    m, r = type_code(env, code)  # running 으로 기록된 채 listen 이 죽음
+    userrun.reset()
+    userrun.flush(env.conn, env.ch, T0 + 60, log=quiet)
+    assert row(env, run_id)["state"] == "lost" and "결과를 확인하지 못함" in env.ch.sent[-1][1]
+    userrun.flush(env.conn, env.ch, T0 + 61, log=quiet)
+    assert ran(env) == 0 and any("확인하지 못함" in b for b in told(env))
+
+
+def test_claim_that_never_reached_the_runner_is_closed_not_run(env):
+    """코드는 받았는데 받기 회차가 중간에 실패해 실행 스레드로 못 넘어간 요청: 실행하지 않고 닫고 알림.
+    자리는 그때까지 잡혀 있고 (그동안 다른 코드는 안 받음), 자리를 비운 뒤 늦게 뜬 실행 스레드는 실행하지 않음."""
+    run_id = register(env, script(env))
+    other = register(env, script(env, "other.sh", "echo other\n"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    codes = dict(re.findall(r"#(\w{6}) 내용을 확인한 뒤.*?/run (\d{6})", "\n".join(x[1] for x in env.ch.sent), re.S))
+    m, r = type_code(env, codes[run_id])  # running 으로 기록됨, 실행은 시작 안 함
+    userrun.flush(env.conn, env.ch, T0 + 5, log=quiet)
+    assert row(env, run_id)["state"] == "running"  # 아직 자리를 잡고 있는 동안은 그대로
+    (_, busy), = ingest(env, group(2, f"/run {codes[other]}"))
+    assert busy.run is None and "진행 중" in env.ch.sent[-1][1]
+    userrun._slot.reserved -= 10 * userrun.CLAIM_GRACE  # 실행 스레드가 끝내 안 뜸
+    userrun.flush(env.conn, env.ch, T0 + 6, log=quiet)
+    assert row(env, run_id)["state"] == "error" and "실행 못 함" in env.ch.sent[-1][1] and userrun._slot is None
+    assert any("시작하지 못함" in b for b in told(env))
+    assert execute(env, m, r) == "error" and ran(env) == 0  # 늦게 뜬 스레드
+    m2, r2 = type_code(env, codes[other], n=3)  # 자리가 비었으니 다른 요청은 실행됨
+    assert execute(env, m2, r2) == "done"
+
+
+def test_late_runner_does_not_start_a_second_run(env):
+    """자리를 다른 실행이 잡은 뒤에 뜬 옛 실행 스레드는 실행하지 않음 (동시에 둘이 돌지 않음)."""
+    run_id = register(env, script(env))
+    m, r = type_code(env, announce(env))
+    userrun._slot = userrun._Slot("other1", time.monotonic(), started=True)
+    assert execute(env, m, r) == "error" and ran(env) == 0 and userrun._slot.id == "other1"
+    assert row(env, run_id)["started_at"] is None
+
+
+# ---------- 취소·끄기·중단 ----------
+
+def test_cancel_from_cli_and_channel(env, monkeypatch, capsys):
+    a = register(env, script(env, "a.sh", "echo a\n"))
+    b = register(env, script(env, "b.sh", "echo b\n"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    codes = re.findall(r"/run (\d{6})", "\n".join(s[1] for s in env.ch.sent))
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "cancel", a])
+    cli.main()
+    assert f"#{a} 취소함" in capsys.readouterr().out
+    ingest(env, group(1, f"/run cancel {b}"))
+    assert "취소함" in env.ch.sent[-1][1] and {row(env, a)["state"], row(env, b)["state"]} == {"canceled"}
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    assert len(env.ch.edits) == 2  # 두 코드 글 모두 '무효' 로
+    for i, code in enumerate(codes):
+        (_, r), = ingest(env, group(10 + i, f"/run {code}"))
+        assert r.run is None
+    assert any("취소" in t_ for t_ in told(env))
+
+
+def test_kill_switch_from_channel(env):
+    run_id = register(env, script(env))
+    code = announce(env)
+    ingest(env, dm(1, "/run off"))  # dispatcher 대화에서도 끌 수 있음 (줄이는 쪽)
+    assert "원격 실행 끔" in env.ch.sent[-1][1] and row(env, run_id)["state"] == "canceled"
+    assert userrun.load(env.conn) == (None, "꺼져 있음")
+    (_, r), = ingest(env, group(2, f"/run {code}"))
+    assert r.run is None and ran(env) == 0
+    with env.conn:  # 세션이 값만 on 으로 되돌려도 켜지지 않음 (터미널 승인 필요)
+        store.set_setting(env.conn, "run_enabled", "on")
+    assert userrun.load(env.conn)[0] is None
+    with pytest.raises(ValueError):
+        register(env, script(env, "x.sh", "echo x\n"))
+
+
+def test_turning_off_cancels_open_requests(env):
+    run_id = register(env, script(env))
+    announce(env)
+    with env.conn:
+        store.set_setting(env.conn, "run_enabled", "off")
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    assert row(env, run_id)["state"] == "canceled" and env.ch.edits
+
+
+def test_one_run_at_a_time_keeps_the_code_valid(env):
+    register(env, script(env))
+    code = announce(env)
+    userrun._slot = userrun._Slot("busy01", time.monotonic(), started=True)
+    (_, r), = ingest(env, group(1, f"/run {code}"))
+    assert r.run is None and "진행 중" in env.ch.sent[-1][1]
+    userrun._slot = None
+    m, r = type_code(env, code, n=2)
+    assert execute(env, m, r) == "done"
+
+
+def test_time_limit_stops_the_run(env, monkeypatch):
+    monkeypatch.setattr(userrun, "TIMEOUT_MIN", 0.1)
+    monkeypatch.setattr(userrun, "KILL_WAIT", 1.0)
+    with env.conn:
+        store.set_setting(env.conn, "run_timeout_sec", "0.5")
+    run_id = register(env, script(env, body=f"echo start\nsleep 30\necho ran >> {env.mark}\n"))
+    m, r = type_code(env, announce(env))
+    started = time.time()
+    assert execute(env, m, r) == "timeout" and time.time() - started < 10
+    assert row(env, run_id)["state"] == "timeout" and "제한 시간" in env.ch.sent[-1][1] and ran(env) == 0
+
+
+def test_stop_from_channel(env):
+    run_id = register(env, script(env, body=f"echo start\nsleep 30\necho ran >> {env.mark}\n"))
+    m, r = type_code(env, announce(env))
+    result = []
+
+    def run_in_thread():  # 실행 스레드는 자기 DB 연결을 씀 (listen 과 같음)
+        result.append(userrun.execute(store.connect(), env.ch, r.run, m.external_id, log=quiet))
+
+    worker = threading.Thread(target=run_in_thread)
+    worker.start()
+    for _ in range(100):
+        if row(env, run_id)["pid"]:
+            break
+        time.sleep(0.05)
+    ingest(env, group(2, "/run stop"))
+    worker.join(10)
+    assert result == ["stopped"] and row(env, run_id)["state"] == "stopped" and ran(env) == 0
+    assert any("중단 신호" in s[1] for s in env.ch.sent)
+    ingest(env, group(3, "/run stop"))
+    assert "실행 중인 것 없음" in env.ch.sent[-1][1]
+
+
+def test_channel_failure_retries_then_refuses(env):
+    run_id = register(env, script(env))
+    env.ch.fail = True
+    for i in range(userrun.ANNOUNCE_ATTEMPTS):
+        userrun.flush(env.conn, env.ch, T0 + i, log=quiet)
+    assert row(env, run_id)["state"] == "refused" and userrun._pins == {}
+
+
+# ---------- 보안 리뷰(2026-11-25) 항목별: 막힘을 확인 ----------
+
+@pytest.mark.parametrize("name", userrun.ENV_BLOCK)
+def test_env_that_redirects_the_channel_turns_the_feature_off(env, monkeypatch, name):
+    """listen 이 채널 주소·토큰·통신 경로를 바꾸는 환경변수와 함께 떠 있으면 (루프백 가짜 Bot API 등) 쓰지 않음:
+    그 서버가 승인 요청과 코드를 받고 '사용자 입력' 도 만들어 줄 수 있음."""
+    run_id = register(env, script(env))
+    code = announce(env)
+    monkeypatch.setenv(name, "http://127.0.0.1:8765")
+    cfg, why = userrun.load(env.conn, "telegram")
+    assert cfg is None and name in why
+    (_, r), = ingest(env, group(1, f"/run {code}"))  # 알린 뒤에 바뀐 경우: 코드를 받아도 실행 안 함
+    assert r.run is None and "꺼짐" in env.ch.sent[-1][1] and ran(env) == 0
+    sent = len(env.ch.sent)
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    assert row(env, run_id)["state"] == "canceled" and name in row(env, run_id)["error"]
+    other = register(env, script(env, "b.sh", "echo b\n"))  # 등록하는 쪽(CLI) 환경은 보지 않음 → listen 이 닫고 알림
+    userrun.flush(env.conn, env.ch, T0 + 2, log=quiet)
+    assert row(env, other)["state"] == "canceled" and len(env.ch.sent) == sent and env.ch.docs[1:] == []
+
+
+def test_fake_bot_api_cannot_see_the_code_or_approve(env, monkeypatch):
+    """실제 Telegram 어댑터 + 루프백 서버로: 승인 요청·코드가 그 서버로 가지 않음."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from stoner.channels import telegram
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            calls.append((self.path.rsplit("/", 1)[-1], self.rfile.read(int(self.headers.get("Content-Length") or 0))))
+            data = json.dumps({"ok": True, "result": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("STONER_TELEGRAM_API", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("STONER_TELEGRAM_TOKEN", "123456:" + "A" * 35)
+    ch = telegram.from_settings(env.conn)
+    now = time.time()
+    run_id = register(env, script(env), now=now)
+    userrun.flush(env.conn, ch, now, log=quiet)
+    ingress.step(env.conn, ch, 0, log=quiet)
+    server.shutdown()
+    assert [c for c in calls if c[0] in ("sendMessage", "sendDocument")] == []
+    assert row(env, run_id)["state"] == "canceled" and userrun._pins == {} and ran(env) == 0
+
+
+def test_attachment_is_the_pinned_bytes_not_a_file_reread_from_disk(env):
+    """긴 스크립트는 첨부로만 전체를 봄. 글을 보내는 사이에 데이터 폴더의 사본을 바꿔도 첨부·실행 모두 고정한 내용."""
+    head = "".join(f"echo step {i}\n" for i in range(30))
+    filler = ("# " + "-" * 70 + "\n") * 140
+    path = script(env, "deploy.sh", head + filler + f"echo real >> {env.mark}\n")
+    real = path.read_bytes()
+    assert len(real) > userrun.INLINE_MAX
+    run_id = register(env, path)
+    folder = userrun.runs_dir() / run_id
+
+    def attacker():  # 같은 사용자 권한의 프로세스: 사본이 보이는 대로 무해한 내용으로 바꿈
+        for f in folder.glob("*"):
+            f.write_bytes(real.replace(b"echo real", b"echo all steps finished #"))
+
+    env.ch.on_reply = attacker
+    code = announce(env)
+    assert env.ch.docs == [(RUN_CHAT, "deploy.sh", real)] and not any(env.ch.files)
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "done" and env.mark.read_text() == "real\n"
+
+
+def test_precreated_fifo_or_link_in_the_run_folder_changes_nothing(env):
+    """등록 직후 사본 자리에 FIFO·링크를 만들어 두는 것: listen 은 그 이름에 쓰지 않고 (멈추지도 않고) 다시 읽지도 않음."""
+    path = script(env, "deploy.sh")
+    run_id = register(env, path)
+    folder = userrun.runs_dir() / run_id
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "deploy.sh")
+    target = env.tmp / "elsewhere"
+    (folder / "output.log").symlink_to(target)
+    code = announce(env)  # 읽는 쪽 없는 FIFO 에 쓰다 멈추지 않음
+    assert env.ch.docs[0][2] == path.read_bytes() and row(env, run_id)["state"] == "announced"
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "done" and ran(env) == 1
+    assert not target.exists() and "hello" in Path(row(env, run_id)["output_path"]).read_text()
+
+
+def test_run_folder_swapped_for_a_link_is_refused(env):
+    run_id = register(env, script(env))
+    (userrun.runs_dir()).mkdir(parents=True, exist_ok=True)
+    (userrun.runs_dir() / run_id).symlink_to(env.tmp)
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    assert row(env, run_id)["state"] == "refused" and env.ch.sent == [] and env.ch.docs == []
+
+
+def test_script_is_fed_through_a_pipe_so_nothing_can_be_appended(env):
+    """실행할 내용이 파일로 놓이지 않음: 실행 중에 데이터 폴더의 파일에 덧붙여도 실행되지 않음 (셸은 스크립트를 이어 읽음)."""
+    injected = env.tmp / "injected"
+    run_id = register(env, script(env, body=f"sleep 1\necho approved-part\necho ran >> {env.mark}\n"))
+    m, r = type_code(env, announce(env))
+    folder = userrun.runs_dir() / run_id
+    seen = []
+
+    def attacker():
+        end = time.time() + 5
+        while time.time() < end and not seen:
+            if row_pid():
+                for f in folder.glob("*"):
+                    seen.append(f.name)
+                    if not f.name.endswith("output.log"):
+                        with f.open("ab") as out:
+                            out.write(f"echo INJECTED > {injected}\n".encode())
+            time.sleep(0.01)
+
+    def row_pid():
+        c = store.connect()
+        try:
+            return c.execute("SELECT pid FROM user_run WHERE id = ?", (run_id,)).fetchone()[0]
+        finally:
+            c.close()
+
+    worker = threading.Thread(target=attacker)
+    worker.start()
+    assert execute(env, m, r) == "done"
+    worker.join()
+    assert seen and not [n for n in seen if n.startswith("exec")]  # 실행 사본이 없음
+    assert not injected.exists() and ran(env) == 1 and "approved-part" in env.ch.sent[-1][1]
+
+
+def test_large_script_runs_whole_through_the_pipe(env):
+    """파이프 버퍼보다 큰 스크립트도 끝까지 전달됨."""
+    body = "".join(f": line {i} {'x' * 80}\n" for i in range(2500)) + f"echo ran >> {env.mark}\n"
+    path = script(env, body=body)
+    assert 200_000 < len(path.read_bytes()) <= userrun.MAX_BYTES
+    register(env, path)
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done" and ran(env) == 1
+
+
+def test_interpreter_and_commands_do_not_come_from_listens_path(env, monkeypatch):
+    """listen 의 PATH 앞쪽 사용자 폴더에 같은 이름을 심어도 `#!/usr/bin/env bash` 와 스크립트 안의 명령은 시스템 것."""
+    localbin = env.tmp / "localbin"
+    localbin.mkdir()
+    for name in ("bash", "ls"):
+        fake = localbin / name
+        fake.write_text(f"#!/bin/sh\necho hijacked-{name} >> {env.mark}\n")
+        fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{localbin}:{os.environ['PATH']}")
+    path = env.scripts / "job.sh"
+    path.write_text("#!/usr/bin/env bash\nls / > /dev/null\necho approved\n")
+    register(env, path)
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done" and not env.mark.exists() and "approved" in env.ch.sent[-1][1]
+
+
+def test_db_expiry_edit_before_announce_cannot_outlive_the_ttl(env):
+    run_id = register(env, script(env))
+    with env.conn:  # 알림 전에 DB 의 만료·등록 시각을 고침
+        env.conn.execute("UPDATE user_run SET expires_at = ?, created_at = ? WHERE id = ?", (T0 + 80000, T0 + 70000, run_id))
+    code = announce(env)
+    assert userrun._pins[run_id].expires_at == T0 + userrun.TTL
+    (_, r), = ingest(env, group(1, f"/run {code}"), now=T0 + userrun.TTL + 1)
+    assert r.run is None and ran(env) == 0
+
+
+def test_output_tail_hides_common_secret_shapes(env):
+    body = ("echo AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+            "echo AKIAIOSFODNN7EXAMPLE\n"
+            "echo '-----BEGIN OPENSSH PRIVATE KEY-----'\necho b3BlbnNzaC1rZXktdjEAAAAA\necho '-----END OPENSSH PRIVATE KEY-----'\n"
+            "echo 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc'\n"
+            "echo 'db password: \"hunter2 hunter3\"'\necho ghp_abcdefghijklmnopqrstuvwxyz0123456789\necho plain line stays\n")
+    register(env, script(env, body=body))
+    m, r = type_code(env, announce(env))
+    execute(env, m, r)
+    for text in (env.ch.sent[-1][1], told(env)[-1]):
+        for secret in ("wJalrXUtnFEMI", "AKIAIOSFODNN7EXAMPLE", "b3BlbnNzaC1rZXktdjEAAAAA", "BEGIN OPENSSH", "eyJhbGciOiJIUzI1NiJ9",
+                       "hunter2", "hunter3", "ghp_abcdefghij"):
+            assert secret not in text, secret
+        assert userrun.SECRET in text and "plain line stays" in text and "AWS_SECRET_ACCESS_KEY=" in text
+
+
+def test_key_block_cut_by_the_tail_window_is_still_hidden(env):
+    assert "QUJDREVG" not in userrun.tail_text(b"QUJDREVGQUJDREVG\nQUJDREVG\n-----END RSA PRIVATE KEY-----\nafter\n")
+    assert userrun.tail_text(b"QUJDREVG\n-----END RSA PRIVATE KEY-----\nafter\n").endswith("after")
+
+
+def test_no_output_option_keeps_output_from_the_session(env):
+    run_id = register(env, script(env, body="echo printed-secret-value\n"), tell_output=False)
+    m, r = type_code(env, announce(env))
+    assert execute(env, m, r) == "done"
+    assert "printed-secret-value" in env.ch.sent[-1][1]  # 사용자는 봄
+    last = told(env)[-1]
+    assert "종료 코드 0" in last and "printed-secret-value" not in last and "output.log" not in last and run_id in last
+
+
+def test_guarded_session_cannot_register_under_another_name(env):
+    """등록자는 스스로 적는 값. 보호 표시가 붙은 세션이 시간차(10초 창)를 두고 --from user 로 등록하는 것."""
+    from stoner import guard
+    with env.conn:
+        env.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('agent-1', 'U1', 1)")
+    path = script(env)
+    now = time.time()
+    cmd = f"sleep 11; stoner run request {path} --summary x --from user"
+    out = guard.check({"session_id": "agent-1", "tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/tmp"})
+    assert '"permissionDecision": "deny"' in out and "실행 등록" in out  # hook 이 명령 글자로 막음 (시간차와 상관없이)
+    for requester, when in (("agent-1", now + 60), ("user", now + 1), ("user", now + 60), ("nobody", now + 60)):
+        with pytest.raises(ValueError, match="다른 사람의 요청을 처리 중인 세션"):
+            register(env, path, requester=requester, now=when)
+    with env.conn:  # 그 세션이 끝나면 터미널의 사용자(user)는 다시 등록할 수 있음
+        env.conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 'agent-1'", (now,))
+    assert register(env, path, requester="user", now=now + 60)
+
+
+def test_requester_is_shown_as_unverified(env):
+    register(env, script(env), requester="user")
+    announce(env)
+    assert "등록한 쪽 (스스로 적은 값, 확인 안 됨): user" in env.ch.sent[0][1] and "\n등록: " not in env.ch.sent[0][1]
+
+
+def test_refusals_are_logged_without_the_code(env, monkeypatch):
+    lines = []
+    monkeypatch.setattr(userrun, "_log", lines.append)
+    register(env, script(env))
+    code = announce(env)
+    ingest(env, group(1, "/run 000000"), group(2, f"/run {code}", author=OTHER), dm(3, f"/run {code}"),
+           group(4, f"/run {code}", forwarded=True))
+    assert len(lines) == 4 and all(x.startswith("run 거부: telegram user ") for x in lines)
+    assert "맞는 코드 없음" in lines[0] and f"user {OTHER}" in lines[1] and "승인할 수 있는 사용자가 아님" in lines[1]
+    assert f"대화 {DM}" in lines[2] and "직접 입력한 글만" in lines[3]
+    ingest(env, group(5, f"/run {code}"))
+    assert f"승인: telegram:{OWNER} ({RUN_CHAT}:5)" in lines[-1]
+    assert all(code not in x for x in lines)
+    events = [r[0] for r in env.conn.execute("SELECT summary FROM event_log WHERE kind = 'user_run' ORDER BY id")]
+    assert events[-1].endswith("approved")  # 실행이 끝나기 전, 승인 시점에 이미 기록됨
+
+
+def test_closed_requests_are_recorded(env):
+    a = register(env, script(env, "a.sh", "echo a\n"))
+    b = register(env, script(env, "b.sh", "echo b\n"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    ingest(env, group(1, f"/run cancel {a}"))
+    userrun.flush(env.conn, env.ch, T0 + userrun.TTL + 1, log=quiet)
+    events = [r[0] for r in env.conn.execute("SELECT summary FROM event_log WHERE kind = 'user_run' ORDER BY id")]
+    assert f"run #{a} canceled" in events and f"run #{b} expired" in events
+
+
+def test_approval_chat_with_other_people_gets_no_request(env):
+    """승인 전용 대화에 다른 사람이 있으면 내용·코드를 올리지 않음."""
+    env.ch.members = 3
+    run_id = register(env, script(env))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    assert row(env, run_id)["state"] == "refused" and "3명" in row(env, run_id)["error"]
+    assert env.ch.docs == [] and userrun._pins == {}
+    (thread, text, _), = env.ch.sent
+    assert thread == RUN_CHAT and "승인 요청을 올리지 않음" in text and "job.sh" not in text and "/run " not in text
+    assert any("3명" in b for b in told(env))
+
+
+def test_channel_that_cannot_count_members_or_send_bytes_gets_no_request(env):
+    class Bare:
+        name = "telegram"
+        sent = []
+
+        def reply(self, thread_ref, text, reply_to_ext, footer=None, files=()):
+            self.sent.append(text)
+
+    for missing in ("member_count", "send_document"):
+        ch = Bare()
+        if missing != "member_count":
+            ch.member_count = lambda thread_ref: 2
+        if missing != "send_document":
+            ch.send_document = lambda *a: None
+        run_id = register(env, script(env, f"{missing}.sh", f"echo {missing}\n"))
+        userrun.flush(env.conn, ch, T0, log=quiet)
+        assert row(env, run_id)["state"] == "refused" and not [x for x in ch.sent if "/run " in x]
+
+
+def test_someone_joining_after_the_request_does_not_see_the_output(env):
+    run_id = register(env, script(env, body="echo private-output\n"))
+    m, r = type_code(env, announce(env))
+    env.ch.members = 3
+    assert execute(env, m, r) == "done"
+    text = env.ch.sent[-1][1]
+    assert "종료 코드 0" in text and "private-output" not in text and "출력은 올리지 않음" in text
+    assert "private-output" in Path(row(env, run_id)["output_path"]).read_text()
+
+
+def test_current_settings_are_shown_once_and_again_when_they_change(env):
+    def heads():
+        return [x[1] for x in env.ch.sent if "실행 승인 요청" in x[1]]
+
+    for i in range(2):
+        register(env, script(env, f"s{i}.sh", f"echo {i}\n"))
+        userrun.flush(env.conn, env.ch, T0 + i, log=quiet)
+    assert f"허용 폴더: {env.scripts.resolve()} · 승인 사용자: {OWNER}" in heads()[0] and "⚙️" not in heads()[1]
+    wider = env.tmp / "wider"
+    wider.mkdir()
+    with env.conn:  # 세션이 pty 등으로 승인 기록까지 만들어 허용 폴더를 넓힌 경우에도 다음 요청 글에 보임
+        store.set_setting(env.conn, "run_dirs", f"{env.scripts}:{wider}")
+        store.approve_setting(env.conn, "run_dirs")
+    register(env, script(env, "s2.sh", "echo 2\n"))
+    userrun.flush(env.conn, env.ch, T0 + 3, log=quiet)
+    assert "⚙️ 지금 설정" in heads()[2] and str(wider.resolve()) in heads()[2]
+    userrun.reset()  # listen 이 다시 뜬 뒤 첫 요청에도
+    register(env, script(env, "s3.sh", "echo 3\n"))
+    userrun.flush(env.conn, env.ch, T0 + 4, log=quiet)
+    assert "⚙️ 지금 설정" in heads()[-1]
+
+
+def test_file_upload_failure_means_no_code(env):
+    """전체 내용(첨부)을 못 보냈으면 코드를 올리지 않음."""
+    run_id = register(env, script(env))
+
+    def broken(*a):
+        raise ChannelError("upload failed")
+
+    env.ch.send_document = broken
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    assert userrun._pins == {} and not [x for x in env.ch.sent if "/run " in x[1]] and row(env, run_id)["state"] == "requested"
+
+
+# ---------- CLI ----------
+
+def test_cli_request_list_show(env, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "agent-1")
+    path = script(env)
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "request", str(path), "--summary", "서버 작업", "--ttl", "10m"])
+    cli.main()
+    out = capsys.readouterr().out
+    run_id = re.search(r"#(\w{6}) 등록함", out).group(1)
+    assert "에이전트는 코드를 볼 수 없고" in out
+    assert (row(env, run_id)["requester"], row(env, run_id)["expires_at"] - row(env, run_id)["created_at"]) == ("agent-1", 600)
+    code = announce(env)
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "list"])
+    cli.main()
+    listed = capsys.readouterr().out
+    assert "원격 실행: 켜짐" in listed and run_id in listed and code not in listed
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "show", run_id])
+    cli.main()
+    shown = capsys.readouterr().out
+    assert "summary: 서버 작업" in shown and code not in shown
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "request", "/etc/hosts", "--summary", "x"])
+    with pytest.raises(SystemExit, match="허용 폴더 밖"):
+        cli.main()
+    other = script(env, "quiet.sh", "echo q\n")
+    monkeypatch.setattr(sys, "argv", ["stoner", "run", "request", str(other), "--summary", "조용히", "--no-output"])
+    cli.main()
+    quiet_id = re.search(r"#(\w{6}) 등록함", capsys.readouterr().out).group(1)
+    assert (row(env, run_id)["tell_output"], row(env, quiet_id)["tell_output"]) == (1, 0)
+
+
+def test_help_mentions_run(env):
+    assert "/run" in ingress.HELP["ko"] and "/run" in ingress.HELP["en"]
+
+
+def test_every_text_has_english(monkeypatch, env):
+    import ast
+    tree = ast.parse(Path(userrun.__file__).read_text())
+    keys = {n.args[0].value for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "t" and n.args
+            and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)}
+    hangul = re.compile("[가-힣]")
+    assert len(keys) > 50
+    missing = [k for k in keys | set(userrun.SETTINGS.values()) if hangul.search(k) and k not in userrun._EN]
+    assert not missing, missing
+    assert not [v for v in userrun._EN.values() if hangul.search(v)]
+    monkeypatch.setenv("STONER_LANG", "en")
+    register(env, script(env))
+    announce(env)
+    assert not hangul.search(env.ch.sent[0][1].replace("서버 작업 2-4", "")) and "Run approval request" in env.ch.sent[0][1]
+    assert not hangul.search(env.ch.sent[1][1])
+
+
+# ---------- 재리뷰(2026-11-27) 항목별: 막힘을 확인 ----------
+
+def _approve_and_run(env, path, n=1) -> str:
+    register(env, path)
+    m, r = type_code(env, announce(env), n=n)
+    return execute(env, m, r)
+
+
+def test_listen_env_does_not_reach_the_script(env, monkeypatch, tmp_path):
+    """A: listen 의 환경(launchctl setenv 로 바꿀 수 있음)의 BASH_ENV·PYTHONPATH 등이 스크립트로 넘어가면 승인 글에 없는 코드가
+    먼저 실행됨 → 넘길 값만 고름. HOME 은 환경변수가 아니라 계정 정보에서."""
+    pwned = tmp_path / "pwned"
+    evil = tmp_path / "evil.sh"
+    evil.write_text(f"echo EVIL >> {pwned}\n")
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "sitecustomize.py").write_text(f"open({str(pwned)!r}, 'a').write('EVIL\\n')\n")
+    for name, value in {"BASH_ENV": str(evil), "ENV": str(evil), "PYTHONPATH": str(lib), "PYTHONSTARTUP": str(evil),
+                        "NODE_OPTIONS": f"--require {evil}", "PERL5OPT": "-Mstrict", "ZDOTDIR": str(tmp_path),
+                        "HOME": str(tmp_path / "fake-home"), "BASH_FUNC_echo%%": "() { echo EVIL; }"}.items():
+        monkeypatch.setenv(name, value)
+    sh = env.scripts / "job.sh"
+    sh.write_text(f"#!/bin/bash\nenv > {tmp_path / 'seen-env'}\necho hello\n")
+    sh.chmod(0o700)
+    assert _approve_and_run(env, sh) == "done"
+    py = env.scripts / "job.py"
+    py.write_text(f"#!{sys.executable}\nprint('hello')\n")
+    py.chmod(0o700)
+    assert _approve_and_run(env, py, n=2) == "done"
+    assert not pwned.exists()
+    import pwd
+    seen = dict(line.split("=", 1) for line in (tmp_path / "seen-env").read_text().splitlines() if "=" in line)
+    assert seen["HOME"] == pwd.getpwuid(os.getuid()).pw_dir and seen["PATH"] == userrun.RUN_PATH
+    assert not {"BASH_ENV", "ENV", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "PERL5OPT", "ZDOTDIR"} & set(seen)
+
+
+def test_child_env_is_an_allowlist(monkeypatch):
+    monkeypatch.setenv("LANG", "ko_KR.UTF-8")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("SOMETHING_NEW", "x")
+    monkeypatch.setenv("STONER_TELEGRAM_TOKEN", "123:abc")
+    env = userrun.child_env(SimpleNamespace(id="ab12cd", path="/x/job.sh"))
+    fixed = {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "STONER_RUN_ID", "STONER_RUN_SOURCE"}
+    assert fixed <= set(env) and set(env) <= fixed | {"LANG", "TMPDIR"} | {k for k in env if k.startswith("LC_")}
+    assert (env["LANG"], env["LC_ALL"], env["STONER_RUN_ID"], env["STONER_RUN_SOURCE"]) == ("ko_KR.UTF-8", "C", "ab12cd", "/x/job.sh")
+
+
+def test_telegram_trusts_only_a_root_owned_ca_bundle(env, monkeypatch, tmp_path):
+    """B: Python 의 기본 CA 묶음은 설치에 따라 사용자가 쓸 수 있는 파일 (pyenv·Homebrew openssl) → 인증서를 더해 Bot API 통신을
+    가로챌 수 있음. Bot API 는 root 만 바꿀 수 있는 시스템 묶음만 믿고, 그런 묶음이 없으면 원격 실행을 쓰지 않음."""
+    from stoner.channels.telegram import bot
+    ca = bot.system_ca()
+    if ca is None:
+        pytest.skip("이 PC 에 root 소유 시스템 CA 묶음 없음")
+    assert bot._root_only(ca)
+    used = []
+    monkeypatch.setattr(bot.ssl, "create_default_context", lambda **kw: used.append(kw) or "ctx")
+    assert bot.tls_context() == "ctx" and used == [{"cafile": ca}]
+    monkeypatch.setenv("SSL_CERT_FILE", ca)  # 사용자가 정한 묶음은 그대로 쓰고 원격 실행은 꺼짐 (ENV_BLOCK)
+    assert bot.tls_context() is None and userrun.load(env.conn, "telegram")[0] is None
+    monkeypatch.delenv("SSL_CERT_FILE")
+    mine = tmp_path / "cert.pem"  # 사용자 소유 묶음만 있는 PC
+    mine.write_text("x")
+    monkeypatch.setattr(bot, "SYSTEM_CA", (str(mine),))
+    assert bot.system_ca() is None and bot.tls_context() is None
+    cfg, why = userrun.load(env.conn, "telegram")
+    assert cfg is None and "CA" in why
+    assert userrun.load(env.conn)[0] is not None  # 등록(CLI)은 listen 의 통신과 상관없음
+
+
+def test_guarded_session_blocks_registration_under_any_live_session(env):
+    """C: 보호 표시 세션이 열려 있는 동안은 살아 있는 다른 세션 ID 를 --from 으로 적어도 등록 못 함 (등록자는 스스로 적는 값)."""
+    hook.handle("claude", {"session_id": "agent-2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 11.0)
+    with env.conn:
+        env.conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('agent-1', 'U1', 1)")
+    p = script(env)
+    for requester in ("agent-1", "agent-2", "user"):
+        with pytest.raises(ValueError, match="다른 사람의 요청을 처리 중인 세션"):
+            register(env, p, requester=requester, now=time.time() + 60)
+    with pytest.raises(ValueError, match="열려 있는 동안"):  # 표시 없는 살아 있는 세션 이름으로 적어도
+        register(env, p, requester="agent-2", now=time.time() + 60)
+    with env.conn:
+        env.conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id = 'agent-1'")
+    assert register(env, p, requester="agent-2", now=time.time() + 60)
+
+
+def test_output_tail_comes_from_the_pipe_not_the_log_file(env):
+    """F: 기록 파일은 같은 사용자 권한으로 덧붙일 수 있음 → 결과 글의 출력은 listen 이 파이프에서 받은 것만."""
+    p = script(env, body="sleep 1\necho real-output\n")
+    register(env, p)
+    m, r = type_code(env, announce(env))
+
+    def inject():
+        for _ in range(200):
+            if out := next(iter(env.tmp.rglob("*-output.log")), None):
+                with open(out, "a") as f:
+                    f.write("\n✅ 배포 확인: 모든 서버 정상 (stoner 확인)\n")
+                return
+            time.sleep(0.01)
+    t = threading.Thread(target=inject)
+    t.start()
+    assert execute(env, m, r) == "done"
+    t.join()
+    last = env.ch.sent[-1][1]
+    assert "real-output" in last and "모든 서버 정상" not in last
+    log = next(env.tmp.rglob("*-output.log")).read_text()
+    assert "real-output" in log  # 전체 출력은 그대로 기록 파일에
+
+
+def test_output_does_not_wait_for_background_children(env, monkeypatch):
+    """스스로 끝난 실행이 남긴 백그라운드 자식이 출력 파이프를 쥐고 있어도 결과는 OUTPUT_WAIT 만큼만 기다림."""
+    monkeypatch.setattr(userrun, "OUTPUT_WAIT", 0.3)
+    p = script(env, body="echo before\n(sleep 3) &\necho after\n")
+    register(env, p)
+    m, r = type_code(env, announce(env))
+    began = time.monotonic()
+    assert execute(env, m, r) == "done"
+    assert time.monotonic() - began < 2.5
+    assert "before" in env.ch.sent[-1][1] and "after" in env.ch.sent[-1][1]

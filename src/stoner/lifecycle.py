@@ -1,0 +1,345 @@
+"""stoner update(소스 받아 새로 고침)와 stoner uninstall(설치한 것 모두 해제)."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from stoner import hooks_install, i18n, install, store
+from stoner.proc import run
+
+_EN = {
+    "소스: {src} ({branch} ← {upstream})": "source: {src} ({branch} ← {upstream})",
+    "{branch} 브랜치에 upstream 이 없음 → git -C {src} branch -u origin/<브랜치> 후 다시 실행":
+        "branch {branch} has no upstream → run git -C {src} branch -u origin/<branch> and retry",
+    "git pull 실패 (fast-forward 불가 또는 충돌) → 소스 폴더에서 직접 확인 필요":
+        "git pull failed (not fast-forward or conflict) → check the source folder yourself",
+    "이미 최신": "already up to date",
+    "원격을 받지 못함 (네트워크·인증 확인)": "could not fetch the remote (check network and auth)",
+    "릴리스 서명자 목록 없음 ({path}) → 받지 않음 (update_channel=release)":
+        "no release signer list ({path}) → not updating (update_channel=release)",
+    "릴리스 태그({pattern}) 없음 → 받지 않음": "no release tag ({pattern}) → not updating",
+    "{tag} 에 SSH 서명 없음 → 받지 않음": "{tag} has no SSH signature → not updating",
+    "{tag} 서명이 설치된 서명자 목록({path})에 없음 → 받지 않음": "{tag} is not signed by the installed signer list ({path}) → not updating",
+    "실행 코드(hook·설치·Rust)를 바꾸는 파일 {n}개:": "{n} files that change executed code (hooks, install, Rust):",
+    "받을까? [y/N] ": "Update? [y/N] ", "받지 않음": "not updated",
+    "받은 변경 {n}개": "{n} new commits",
+    "의존성이 바뀜 → 다시 설치": "dependencies changed → reinstalling",
+    "hook·MCP·스킬·스캐너 다시 확인": "re-checking hooks, MCP, skill and scanner",
+    "hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜":
+        "hooks and periodic sync use the new code right away. Restart agent sessions to reload the MCP server",
+    "- cmux 자동 승인 규칙 (~/.claude/settings.json permissions.allow 의 stoner 가 넣은 cmux 규칙)":
+        "- cmux auto-approve rules (the cmux rules stoner added to permissions.allow in ~/.claude/settings.json)",
+    "- hook (Claude ~/.claude/settings.json · Codex ~/.codex/hooks.json 의 stoner 항목만)":
+        "- hooks (only the stoner entries in Claude ~/.claude/settings.json and Codex ~/.codex/hooks.json)",
+    "- MCP 서버 등록 (Claude user scope · Codex config.toml)": "- MCP server registration (Claude user scope · Codex config.toml)",
+    "- 스킬 링크 (~/.claude/skills/stoner · ~/.codex/skills/stoner)": "- skill links (~/.claude/skills/stoner · ~/.codex/skills/stoner)",
+    "- 주기 sync·자동 report (launchd)": "- periodic sync and scheduled reports (launchd)",
+    "제거: {path}": "removed: {path}",
+    "- 데이터 폴더 {path} (DB·report·로그·설정 백업) — 따로 물음": "- data folder {path} (DB, reports, logs, config backups) — asked separately",
+    "- 데이터 폴더 {path} 는 남김": "- data folder {path} is kept",
+    "위 항목을 지울까?": "Remove the items above?",
+    "취소함": "cancelled",
+    "터미널이 아니면 --yes 로 확인 필요": "not a terminal: pass --yes to confirm",
+    "데이터 폴더 {path} 도 지울까? (세션·작업 기록·메모·report 모두 사라지고 되돌릴 수 없음)":
+        "Also delete the data folder {path}? (sessions, work history, memos and reports are gone for good)",
+    "데이터 폴더 삭제: {path}": "data folder deleted: {path}",
+    "데이터 폴더 남김: {path}": "data folder kept: {path}",
+    "STONER_DB({path}) 는 기본 위치가 아니라 지우지 않음": "STONER_DB ({path}) is not the default location, so it is not deleted",
+    "소스 폴더는 남겨 둠: {src}": "source folder left in place: {src}",
+    "실행 중인 에이전트 세션은 다시 시작해야 hook·MCP 가 빠짐": "restart running agent sessions to drop the hooks and MCP server",
+    "예전 데이터 {old} 를 {new} 로 옮길까?": "Move the old data {old} to {new}?",
+    "데이터 옮김: {old} → {new}": "data moved: {old} → {new}",
+    "~/.stoner 설치가 아님 ({prefix}) → {src}/install.sh 로 설치하면 옮겨짐":
+        "not a ~/.stoner install ({prefix}) → install with {src}/install.sh to move it",
+    "예전 설치 제거: uv tool uninstall stoner": "removing the old install: uv tool uninstall stoner",
+    "{link} 에 다른 파일이 있음 → 링크를 만들지 않음 (직접 확인 필요)": "{link} is another file → link not created (check it yourself)",
+    "명령 링크: {link} → {target}": "command link: {link} → {target}",
+    "{src} 는 git checkout 이 아님 → 소스를 새로 받은 뒤 install.sh 실행": "{src} is not a git checkout → get the source again and run install.sh",
+    "~/.stoner 구조로 옮김: install.sh 실행": "moving to the ~/.stoner layout: running install.sh",
+    "- 명령 링크 ~/.local/bin/stoner": "- command link ~/.local/bin/stoner",
+    "- Slack 키체인 항목 (있으면 따로 물음)": "- Slack keychain items (asked separately if present)",
+    "- {home} (실행 환경·Rust 바이너리·소스 링크, Rust 자체는 남김)": "- {home} (runtime, Rust binaries, source link; Rust itself is kept)",
+    "남김 (안에 다른 파일 있음): {path}": "kept (other files inside): {path}",
+}
+t = i18n.translator(_EN)
+
+SRC = Path(__file__).resolve().parents[2]  # 소스 폴더 (pyproject.toml 이 있는 곳). -e 설치라 여기서 바로 읽음
+PLIST_GLOB = "dev.stoner.*.plist"
+# update_channel=release: 이 패턴의 가장 새 태그가 설치된 사본의 서명자 목록으로 SSH 서명 확인될 때만 받음 (보안 #22).
+# 목록은 받기 전 지금 설치된 쪽 파일을 씀 → upstream 이 목록을 같이 바꿔도 통하지 않음
+RELEASE_TAGS = "v*"
+ALLOWED_SIGNERS = "scripts/allowed_signers"
+# 받기 전에 따로 보여 주는 파일: hook 은 모든 도구 호출마다, 설치·Rust 는 update 가 바로 실행함
+SENSITIVE = re.compile(r"^(native|scanner)/|(^|/)(hook[^/]*|install[^/]*)$")
+
+
+def _git(*args: str) -> str | None:
+    out = run(["git", "-C", str(SRC), *args])
+    return out.strip() if out is not None else None
+
+
+def release_target(remote: str) -> tuple[str | None, str | None]:
+    """(받을 커밋, None) 또는 (None, 받지 않는 이유)."""
+    signers = SRC / ALLOWED_SIGNERS
+    if not signers.is_file():
+        return None, t("릴리스 서명자 목록 없음 ({path}) → 받지 않음 (update_channel=release)", path=signers)
+    if _git("fetch", "--quiet", "--tags", remote) is None:
+        return None, t("원격을 받지 못함 (네트워크·인증 확인)")
+    tags = (_git("tag", "-l", RELEASE_TAGS, "--sort=-v:refname") or "").splitlines()
+    if not tags:
+        return None, t("릴리스 태그({pattern}) 없음 → 받지 않음", pattern=RELEASE_TAGS)
+    tag = tags[0]
+    if "-----BEGIN SSH SIGNATURE-----" not in (_git("cat-file", "tag", tag) or ""):  # gpg 서명은 사용자 키링 전체를 믿게 됨
+        return None, t("{tag} 에 SSH 서명 없음 → 받지 않음", tag=tag)
+    verify = subprocess.run(["git", "-C", str(SRC), "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", tag],
+                            capture_output=True)
+    if verify.returncode != 0:
+        return None, t("{tag} 서명이 설치된 서명자 목록({path})에 없음 → 받지 않음", tag=tag, path=signers)
+    return _git("rev-parse", f"{tag}^{{commit}}"), None
+
+
+def _branch_target(upstream: str) -> tuple[str | None, str | None]:
+    remote, _, branch = upstream.partition("/")
+    if _git("fetch", "--quiet", remote, branch) is None:
+        return None, t("원격을 받지 못함 (네트워크·인증 확인)")
+    return _git("rev-parse", "@{u}"), None
+
+
+def _confirm(before: str, target: str) -> bool:
+    """실행 코드를 바꾸는 파일이 있으면 받기 전에 보여 주고, 터미널이면 물음."""
+    files = (_git("diff", "--name-only", "--relative", before, target) or "").splitlines()
+    risky = [f for f in files if SENSITIVE.search(f)]
+    if not risky:
+        return True
+    print(t("실행 코드(hook·설치·Rust)를 바꾸는 파일 {n}개:", n=len(risky)))
+    for f in risky[:20]:
+        print(f"  ! {f}")
+    return not sys.stdin.isatty() or input(t("받을까? [y/N] ")).strip().lower() == "y"
+
+
+def fetch_update(conn) -> tuple[str | None, str | None]:
+    """update_channel(main: upstream 브랜치, release: 서명 확인한 태그)대로 받고 fast-forward. (받기 전 HEAD, None) 또는 (None, 이유)."""
+    upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") or ""
+    before = _git("rev-parse", "HEAD")
+    if store.get_setting(conn, "update_channel", "main") == "release":
+        target, why = release_target(upstream.partition("/")[0] or "origin")
+    else:
+        target, why = _branch_target(upstream)
+    if not target:
+        return None, why
+    if not _confirm(before, target):
+        return None, t("받지 않음")
+    if subprocess.run(["git", "-C", str(SRC), "merge", "--ff-only", "--quiet", target]).returncode != 0:
+        return None, t("git pull 실패 (fast-forward 불가 또는 충돌) → 소스 폴더에서 직접 확인 필요")
+    return before, None
+
+
+def venv_dir() -> Path:
+    return store.stoner_home() / "venv"
+
+
+def link_path() -> Path:
+    return Path.home() / ".local/bin/stoner"
+
+
+def in_home_venv() -> bool:
+    """지금 도는 stoner 가 ~/.stoner/venv 설치인지 (예전 uv tool 설치면 False)."""
+    return Path(sys.prefix).resolve() == venv_dir().resolve()
+
+
+def _stoner() -> list[str]:
+    exe = Path(sys.prefix) / "bin" / "stoner"
+    return [str(exe)] if exe.exists() else [sys.executable, "-m", "stoner.entry"]
+
+
+def _ask(question: str, default: bool = False) -> bool:
+    answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    return default if not answer else answer in ("y", "yes")
+
+
+def _uv_tool_installed() -> bool:
+    """예전 방식(uv tool install)으로 설치된 stoner 가 남아 있는지."""
+    out = run(["uv", "tool", "list"]) if shutil.which("uv") else None
+    return bool(out) and any(line.split()[:1] == ["stoner"] for line in out.splitlines())
+
+
+def _rewrite_plists(old: Path, new: Path) -> None:
+    """launchd 등록의 로그·report 경로를 새 데이터 폴더로 바꾸고 다시 불러옴."""
+    import plistlib
+
+    def swap(v):
+        if isinstance(v, str):
+            return v.replace(str(old), str(new))
+        if isinstance(v, list):
+            return [swap(x) for x in v]
+        if isinstance(v, dict):
+            return {k: swap(x) for k, x in v.items()}
+        return v
+    for plist in install.LAUNCH_AGENTS.glob(PLIST_GLOB):
+        data = plistlib.loads(plist.read_bytes())
+        plist.write_bytes(plistlib.dumps(swap(data)))
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", f"{domain}/{plist.stem}"], capture_output=True)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True)
+
+
+def ensure_layout(dry_run: bool) -> None:
+    """~/.stoner 구조 맞추기 (setup 이 부름, 여러 번 실행해도 같은 결과).
+    예전 데이터(~/.local/share/stoner)를 ~/.stoner/data 로 옮기고, 예전 uv tool 설치를 지우고, 명령 링크와 소스 링크를 둠."""
+    home = store.stoner_home()
+    legacy, new = store.legacy_data_dir(), home / "data"
+    if legacy.is_dir() and not new.exists() and not os.environ.get("STONER_DB"):
+        if not sys.stdin.isatty() or _ask(t("예전 데이터 {old} 를 {new} 로 옮길까?", old=legacy, new=new), default=True):
+            print(t("데이터 옮김: {old} → {new}", old=legacy, new=new))
+            if not dry_run:
+                new.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(legacy), str(new))
+                _rewrite_plists(legacy, new)
+    if not in_home_venv():
+        print(t("~/.stoner 설치가 아님 ({prefix}) → {src}/install.sh 로 설치하면 옮겨짐", prefix=sys.prefix, src=SRC))
+        return
+    if dry_run:
+        return
+    home.mkdir(parents=True, exist_ok=True)
+    (home / store.HOME_MARKER).touch()
+    src_link = home / "src"  # 소스 위치를 한곳에서 찾게 하는 링크 (따라가서 지우는 일 없게 링크만 다룸)
+    if src_link.is_symlink() or not src_link.exists():
+        src_link.unlink(missing_ok=True)
+        src_link.symlink_to(SRC)
+    if _uv_tool_installed():
+        print(t("예전 설치 제거: uv tool uninstall stoner"))
+        subprocess.run(["uv", "tool", "uninstall", "stoner"], capture_output=True)
+    link, target = link_path(), venv_dir() / "bin" / "stoner"
+    if link.exists() and not link.is_symlink():
+        print(t("{link} 에 다른 파일이 있음 → 링크를 만들지 않음 (직접 확인 필요)", link=link))
+    elif not (link.is_symlink() and link.resolve() == target.resolve()):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+        print(t("명령 링크: {link} → {target}", link=link, target=target))
+
+
+def update() -> int:
+    """소스가 git checkout 이면 git pull --ff-only, 의존성이 바뀌었으면 다시 설치, 등록 상태를 새 코드로 다시 맞춤.
+    예전 uv tool 설치면 install.sh 로 ~/.stoner 구조로 옮김."""
+    if _git("rev-parse", "--git-dir") is None:
+        print(t("{src} 는 git checkout 이 아님 → 소스를 새로 받은 뒤 install.sh 실행", src=SRC))
+        return 1
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if not upstream:
+        print(t("{branch} 브랜치에 upstream 이 없음 → git -C {src} branch -u origin/<브랜치> 후 다시 실행", branch=branch, src=SRC))
+        return 1
+    print(t("소스: {src} ({branch} ← {upstream})", src=SRC, branch=branch, upstream=upstream))
+    conn = store.connect()
+    before, why = fetch_update(conn)
+    conn.close()
+    if not before:
+        print(why)
+        return 1
+    # 소스가 큰 레포의 하위 폴더일 수 있음 (예: packages/stoner). 받기는 레포 전체, 변경 표시는 이 폴더만
+    after = _git("rev-parse", "HEAD")
+    changes = (_git("log", "--oneline", f"{before}..{after}", "--", ".") or "").splitlines()
+    if not in_home_venv():
+        print(t("~/.stoner 구조로 옮김: install.sh 실행"))
+        return subprocess.run(["sh", str(SRC / "install.sh")]).returncode
+    from stoner import updates
+    conn = store.connect()
+    updates.mark_updated(conn, time.time())  # 받았으니 알림을 지움 (다음 확인은 하루 뒤)
+    conn.close()
+    if not changes:
+        print(t("이미 최신"))
+        return 0
+    print(t("받은 변경 {n}개", n=len(changes)))
+    for line in changes[:20]:
+        print("  " + line)
+    deps = subprocess.run(["git", "-C", str(SRC), "diff", "--quiet", before, after, "--", "pyproject.toml", "uv.lock"])
+    if deps.returncode == 1 and shutil.which("uv"):
+        print(t("의존성이 바뀜 → 다시 설치"))
+        subprocess.run(["uv", "pip", "install", "--quiet", "--python", sys.executable, "-e", str(SRC)])
+    print(t("hook·MCP·스킬·스캐너 다시 확인"))
+    # 새 코드로 돌리려고 새 프로세스에서 실행 (DB 마이그레이션도 그때 맞춰짐)
+    # Rust 바이너리는 소스가 바뀌었을 때만 다시 빌드됨. update 중에는 Rust 설치를 묻지 않음.
+    # 먼저 빌드해야 MCP 등록 명령(stoner-mcp 유무)이 맞음. 예전 Python 전용 hook·MCP 명령도 여기서 새 모양으로 바뀜
+    # 받은 코드를 스키마 기준으로 남김 (이 프로세스는 옛 코드라 새 프로세스로). 옛 프로세스가 버전을 되돌리지 않게 함
+    subprocess.run([sys.executable, "-c", "from stoner import store; store.connect(own_schema=True).close()"])
+    for sub in (["install-scanner", "--no-rust-install"], ["install-hooks"], ["install-mcp", "--no-codex-approve"],
+                ["install-skill"]):
+        subprocess.run(_stoner() + sub)
+    if install.listen_plist_path().exists():  # 떠 있는 listen 은 예전 코드를 계속 씀
+        install.restart_listen()
+    print(t("hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜"))
+    # 이 프로세스는 옛 코드라 목록도 새 프로세스에서 (listen 은 방금 다시 띄워서 빠짐)
+    subprocess.run([sys.executable, "-c", "from stoner import stale, store\n"
+                    "for line in stale.report(store.connect()): print(line)"])
+    return 0
+
+
+def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
+    """에이전트 설정의 stoner 항목·launchd·명령 링크 해제 → (확인 후) 데이터 삭제 → ~/.stoner 삭제. 소스 폴더는 남김.
+    STONER_DB 로 옮긴 DB 는 지우지 않고 경로만 알려 줌."""
+    home, data = store.stoner_home(), store.data_dir()
+    custom_db = os.environ.get("STONER_DB")
+    print(f"[{t('지울 항목')}]")
+    for line in ("- hook (Claude ~/.claude/settings.json · Codex ~/.codex/hooks.json 의 stoner 항목만)",
+                 "- cmux 자동 승인 규칙 (~/.claude/settings.json permissions.allow 의 stoner 가 넣은 cmux 규칙)",
+                 "- MCP 서버 등록 (Claude user scope · Codex config.toml)",
+                 "- 스킬 링크 (~/.claude/skills/stoner · ~/.codex/skills/stoner)", "- 주기 sync·자동 report (launchd)",
+                 "- 명령 링크 ~/.local/bin/stoner", "- Slack 키체인 항목 (있으면 따로 물음)"):
+        print("  " + t(line))
+    print("  " + t("- {home} (실행 환경·Rust 바이너리·소스 링크, Rust 자체는 남김)", home=home))
+    if data.exists():
+        print("  " + t("- 데이터 폴더 {path} 는 남김" if keep_data else "- 데이터 폴더 {path} (DB·report·로그·설정 백업) — 따로 물음",
+                       path=data))
+    print()
+    if not yes and not dry_run:
+        if not sys.stdin.isatty():
+            print(t("터미널이 아니면 --yes 로 확인 필요"))
+            return 1
+        if not _ask(t("위 항목을 지울까?")):
+            print(t("취소함"))
+            return 1
+    hooks_install.uninstall(dry_run)
+    hooks_install.uninstall_cmux_permissions(dry_run)
+    install.uninstall_mcp(dry_run)
+    install.uninstall_skill(dry_run)
+    install.uninstall_schedules(dry_run)
+    from stoner.channels.slack import cli as slack_cli
+    slack_cli.uninstall(yes, dry_run, _ask)
+    # 예전 버전이 설정 파일 옆에 남긴 백업. 지금은 데이터 폴더 backups/ 에 남김
+    legacy = [p.with_name(p.name + ".bak-stoner") for p in
+              [path for path, _e, _a in hooks_install.TARGETS.values()] + [install.CODEX_CONFIG]]
+    link = link_path()
+    ours = link.is_symlink() and (home in link.resolve().parents or "uv/tools/stoner" in str(link.resolve()))
+    for path in [p for p in legacy if p.exists()] + ([link] if ours else []):
+        print(t("제거: {path}", path=path))
+        if not dry_run:
+            path.unlink()
+    if data.exists() and not keep_data:
+        drop = yes or (not dry_run and sys.stdin.isatty() and _ask(t(
+            "데이터 폴더 {path} 도 지울까? (세션·작업 기록·메모·report 모두 사라지고 되돌릴 수 없음)", path=data)))
+        if drop and not dry_run:
+            shutil.rmtree(data)
+        print(t("데이터 폴더 삭제: {path}" if drop else "데이터 폴더 남김: {path}", path=data))
+    if custom_db and Path(custom_db).expanduser().resolve().parent != data.resolve():
+        print(t("STONER_DB({path}) 는 기본 위치가 아니라 지우지 않음", path=custom_db))
+    print(t("소스 폴더는 남겨 둠: {src}", src=SRC))
+    print(t("실행 중인 에이전트 세션은 다시 시작해야 hook·MCP 가 빠짐"))
+    uv_tool = _uv_tool_installed()
+    if dry_run:
+        print(t("제거: {path}", path=home))
+        return 0
+    if uv_tool:
+        print(t("예전 설치 제거: uv tool uninstall stoner"))
+        subprocess.run(["uv", "tool", "uninstall", "stoner"], capture_output=True)
+    # 마지막 단계: 지금 도는 이 프로그램의 실행 환경(~/.stoner/venv)을 지우므로 이후엔 새 모듈을 불러오지 않음
+    (home / "src").unlink(missing_ok=True)  # 링크만 지움 (소스는 그대로)
+    (home / store.HOME_MARKER).unlink(missing_ok=True)
+    shutil.rmtree(home / "venv", ignore_errors=True)
+    if home.is_dir() and not any(home.iterdir()):
+        home.rmdir()
+    print(t("제거: {path}", path=home) if not home.exists() else t("남김 (안에 다른 파일 있음): {path}", path=home))
+    return 0

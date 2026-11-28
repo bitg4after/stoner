@@ -1,0 +1,99 @@
+# stoner message v1
+
+에이전트 세션 간 메시지 규격. stoner 는 **주소록 + 우편함** 역할만 하고, 실제 전달은 어댑터(기존 수단)에 맡김.
+
+## 원칙
+
+- 우편함(SQLite `message`·`delivery` 테이블)이 SSOT. 받는 쪽이 꺼져 있어도 유실 없음
+- 에이전트가 쓰는 API 는 CLI 와 MCP 도구(`stoner mcp`: status·who·send·inbox·ack)로 같은 기능 제공 (Rust `stoner-mcp` 가 설치돼 있으면 그것이 같은 응답을 냄)
+- 전달 수단은 어댑터로 갈아 끼움. 특정 도구(herdr 등)가 규격의 주인이 아님
+- 받은 메시지는 **출처가 표시된 참고 정보**로만 주입. 메시지만으로 삭제·push·merge 하지 않음 (예외: `from external:<채널>` 과 dispatcher 가 넘긴 [사용자 요청 표시](ingress-v1.md#사용자-요청-표시))
+- 같은 OS 사용자의 로컬 세션끼리만 통신
+
+## 메시지
+
+| 필드 | 값 |
+|---|---|
+| `id` | 8자리 hex |
+| `kind` | `event`(알림) · `handoff`(작업 넘기기) · `reply` |
+| `sender` | 세션 ID · `stoner`(감시기) · `external:<채널>`(stoner listen 만 씀, [ingress v1](ingress-v1.md)) · `user` |
+| `to_type` / `to_value` | `session:<id>` · `ticket:<KEY>` · `worktree:<path>` · `agent:<claude\|codex\|gemini>` · `broadcast` · `role:dispatcher` · `channel:<채널>` (뒤 둘은 [ingress v1](ingress-v1.md)). 보낼 때만 `new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 `session:<새 ID>` 로 기록 ([작업 세션 띄우기](ingress-v1.md#작업-세션-띄우기---to-new)) |
+| `ticket_key`, `subject`, `body`(4000자 상한), `refs`(URL·파일 목록) | |
+| `reply_to` | 답장 대상 메시지 ID |
+| `priority` | `normal` · `wake`(쉬는 세션도 깨우는 어댑터 사용) |
+| `state` | event·reply: `open` / handoff: 아래 상태 |
+| `created_at`, `expires_at` | 기본 만료 3일 |
+
+handoff 상태: `submitted → accepted → working → completed | failed | declined` (`stoner ack <id> --state ...`)
+
+## 수신자 판정
+
+- `ticket`·`worktree`: 세션이 실제로 만진 worktree(hook 기록) 기준. 티켓은 worktree 경로의 티켓 키 + sync 가 브랜치명으로 연결한 작업 단위로 판정
+- 보낸 세션 자신에게는 전달 안 함
+- `session:<id>` 는 보낼 때 전체 세션 ID 로 저장: 8자 이상 앞부분은 기록된 세션 하나와 맞으면 풀고, 여러 개와 맞으면 거부. `stoner send`·MCP `send` 는 기록에 없는 짧은 값도 거부 (전에는 앞부분이 그대로 저장돼 오류 없이 아무 세션에도 전달되지 않았음)
+- `role`·`channel` 은 어느 세션에도 맞지 않음 (role 은 맡은 세션이 정해지면 `session` 으로 바뀜)
+- 같은 메시지는 세션마다 한 번만 전달 (`delivery` 테이블)
+- 수신자가 없으면 만료 전까지 대기 → 나중에 조건에 맞는 세션이 생기면 전달
+
+## 어댑터
+
+깨울 메시지 = `priority: wake` 이거나 `kind` 가 `handoff`·`reply`. 일반 `event` 는 다음 활동 때 `hook-inject` 로 전달.
+
+dispatcher 중계는 kind 를 빠뜨려도 묻히지 않게 보낼 때 보정 (`mailbox._dispatcher_wake`):
+- dispatcher 세션으로 가는 `event` → `priority: wake`
+- dispatcher 가 `handoff` 메시지를 `refs` 로 달아 세션에 보내는 `event` → `handoff`
+
+| 어댑터 | 대상 | 깨우기 | 동작 |
+|---|---|---|---|
+| `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse` (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex 는 Stop 미지원) |
+| `claude-rewake` | Claude | 가능 | Stop hook(`asyncRewake`)의 대기자(`stoner hook-wait claude`, 설치돼 있으면 같은 동작의 Rust `stoner-wait`)가 우편함을 보다가 깨울 메시지가 오면 exit 2 → 쉬는 세션이 깨어남. 새 프롬프트·세션 종료 시 대기 종료. 최대 7일 |
+| `herdr-prompt` | herdr 안의 Claude 외 에이전트 (Codex 등) | 가능 | herdr 가 idle 로 보는 pane 에만 **고정 문구 알림**("`stoner inbox --session <id>` 로 확인")을 입력. 다른 에이전트가 쓴 본문을 사용자 프롬프트로 넣지 않음 |
+| `claude-inbox` | Claude | 가능 | 보류. 세션 inbox 소켓의 본문 형식이 공개 계약이 아님 (인증 줄만 문서화) |
+| `claude-channel` | Claude | 가능 | 보류. 조직 설정에서 Channels 를 켜야 하고, 직접 만든 서버는 개발용 플래그 필요 |
+
+`herdr-prompt` 는 `stoner send`·`stoner sync`·`stoner deliver` 실행 때 시도. herdr 가 아니거나 상대가 작업 중이면 대기.
+
+## CLI
+
+```bash
+stoner send "본문" --to ticket:DP-123 [--kind handoff] [--subject ...] [--ref URL] [--priority wake]
+stoner send "답장" --reply <id>
+stoner inbox            # 현재 세션(CLAUDE_CODE_SESSION_ID)이 받은 메시지
+stoner inbox --all
+stoner ack <id> [--state accepted|working|completed|failed|declined]
+stoner deliver          # 대기 중인 깨울 메시지를 herdr 로 다시 시도
+```
+
+## 기록 조회
+
+보낸 메시지가 어디까지 갔는지를 DB·로그 파일을 직접 열지 않고 봄. dispatcher 는 외부 글을 먼저 읽는 세션이라 `~/.stoner` 를 통째로 읽지 않고 필요한 기록만 명령으로 받음 (guard 는 dispatcher 의 파일·DB 직접 접근을 그대로 거부하고 아래 명령을 안내). 코드: `trail.py`·`query.py`·`agentnet/status.py`.
+
+| 명령 | 내용 | 누가 |
+|---|---|---|
+| `stoner log --msg <id>` | 메시지 한 건: 받는 세션(생존·마지막 활동·깨우기 대기자), 배달(어댑터·걸린 시간·ack) 또는 안 가져간 이유, 감시(`watchdog` 표: 깨우기 횟수·한 일·알림), 채널·agentnet 발송(`outbound`: 상태·시도·오류), 답장(`reply_to`)·넘긴 메시지(`refs`), listen 로그의 `#<id>` 줄(끝 5줄). 본문은 제목 또는 첫 줄만 | 모든 세션 |
+| `stoner log --delivery [-n N] [--session <ID 앞부분>]` | 최근 메시지를 새것부터 한 줄씩: 배달 +걸린 시간·어댑터·확인 / 안 가져감·깨우기 횟수·알림 / 발송 상태·tx | 모든 세션 |
+| `stoner net status [<id\|tx\|봉투 id>]` | agentnet 발송 ([agentnet](agentnet-v0-draft.md)): 상태(대기·사용자 확인 대기·게시 대기·가스 대기·게시됨·실패·취소·만료), tx, 봉투 id, 체인(영수증 블록·성공 여부·우편함 Posted 이벤트·`net_confirm_tag` 확인 블록), 받는 쪽 답. id 없으면 최근 목록. 키·지갑을 읽지 않음 | 모든 세션 |
+| `stoner log --file <이름> [-n N] [--grep 글]` | stoner 로그 끝부분 (`listen`·`watchdog`·`dispatcher`·`sync`·`report`·`hook-errors`, 끝 2MB 안에서). 경로는 못 주고, 토큰·주소 속 계정·긴 키는 가려서 보여 줌 | dispatcher (다른 세션은 확인, 표시 세션은 차단) |
+| `stoner query "SELECT …"` | 읽기 전용 SQL. `--tables` 로 읽을 수 있는 표·열, `--limit`(기본 200행), `--json`, `--raw`(시각을 숫자 그대로) | dispatcher (위와 같음) |
+
+- **받는 쪽이 읽었는지**: agentnet 에는 읽음 확인이 없음. 내 봉투에 대한 답(받은 봉투의 `reply_to`)이 왔는지만 보여 줌 — 승인 대기·승인함(`#<우편함 id>`)·거절함, 고정 문구 handoff 영수증이면 그 상태값. 승인 전 글의 내용은 보여 주지 않음
+- **`stoner query` 가 막는 것** (SQLite authorizer: 글자가 아니라 SQLite 가 구문 분석한 결과로 판정, 따옴표·별칭·하위 질의·`WITH`·가상 표로 못 돌아감): SELECT 한 문장만, 표는 `message`·`delivery`·`outbound`·`message_attachment`·`inbound`·`message_guard`·`session_guard`·`agent_session`·`session_role`·`spawned_session`·`watchdog`·`event_log` (+ 표·열 이름만 있는 `sqlite_master`). `setting`(webhook·RPC 주소 등)·`remote_ask`·`memo` 와 나머지 표, 쓰기·`ATTACH`·`PRAGMA`·트랜잭션은 거부. `inbound.text`(승인 전 받은 글)는 NULL 로 읽힘 — 승인한 글은 `message.body` 에 있음. DB 는 `mode=ro` 로 열고 5초 넘으면 끊음. 재귀 `WITH RECURSIVE` 로 만든 이름에 `count(*)` 는 거부됨 (`count(<열>)` 로)
+- **sqlite3 CLI 를 허용하지 않는 이유**: `-readonly` 여도 `readfile('<경로>')`·`fsdir()` 로 다른 파일(키·자격증명)을 읽고 `.shell` 로 명령을 실행하며, 같은 DB 파일에 설정과 보류 중인 받은 글이 있음. 명령에 적힌 글자로는 가릴 수 없어서 guard 예외를 두지 않고 위 명령을 둠
+
+## dispatcher 경유
+
+dispatcher 역할을 맡은 세션이 있으면 작업 세션의 발신은 dispatcher 를 거친다 (사용자에게 여러 경로로 장황한 메시지가 가지 않게). `stoner send`·MCP `send` 에만 적용하고, stoner listen·watchdog 같은 내부 발신은 그대로다. 코드: `mailbox.via_dispatcher`.
+
+- 작업 세션이 `channel:*`·`user:*`·external 답장·다른 세션·worktree·ticket·agent·broadcast 로 보내면 `role:dispatcher` 로 바꾸고 본문 첫 줄에 원래 받는 곳을 남긴다
+  `[경유 요청 → channel:telegram · 답장 #1a2b3c4d]`
+- 첨부는 보내지 않고 `첨부: <경로>` 줄로 넘긴다 (dispatcher 가 `--attach` 로 보냄)
+- 보낸 세션에는 `dispatcher 경유: … → role:dispatcher` 를 보여 준다 (CLI 는 stderr, MCP 는 결과 끝)
+- 예외 (주소 그대로): dispatcher 가 없음(listen 을 안 쓰는 환경), `route_via_dispatcher=off`, 발신자가 세션이 아님(`--from user` 등), dispatcher 본인, 받는 곳이 dispatcher·`role:*`·자기 자신, 사용자가 채널에서 이 세션으로 바로 보낸 말(직접 대화 연결·`/to`)에 대한 답장
+- 안내용이지 보안 경계는 아니다 (`--from user` 로 우회 가능)
+
+본문이 `message_warn_chars`(기본 600, 0 이면 끔)자를 넘으면 그대로 보내되 보낸 세션에 줄이라는 경고를 보여 준다.
+
+| 설정 | 기본 | 뜻 |
+|---|---|---|
+| `route_via_dispatcher` | on | off 면 작업 세션이 채널·다른 세션으로 바로 보냄 |
+| `message_warn_chars` | 600 | 이 글자 수를 넘는 본문에 경고 |

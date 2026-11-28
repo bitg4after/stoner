@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+scanner/target/
+
+# 비밀값 실수 방지
+.env
+.env.*
+*.key
+*.pem
+local.json

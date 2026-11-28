@@ -1,0 +1,444 @@
+"""설치 한 번에 하기(stoner setup)와 설치 상태 점검(stoner doctor).
+필수 항목이 없으면 stoner 가 동작하지 않고, 선택 항목이 없으면 해당 기능만 빠짐."""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from stoner import hooks_install, i18n, install, store
+
+_EN = {
+    "필수": "required", "선택": "optional", "있음": "ok", "없음": "missing",
+    "Python 3.11 이상": "Python 3.11+", "stoner 명령 (PATH)": "stoner command (PATH)",
+    "에이전트 (Claude Code 또는 Codex)": "agent (Claude Code or Codex)",
+    "작업 폴더 (worktree 를 찾을 곳)": "work folder (where worktrees are found)",
+    "hook 등록": "hooks registered", "MCP 서버 등록": "MCP server registered", "스킬 연결": "skill linked",
+    "Codex hook 기능 켜짐 (config.toml [features] hooks = true)": "Codex hooks enabled (config.toml [features] hooks = true)",
+    "gh (GitHub CLI)": "gh (GitHub CLI)", "twg (Jira 조회)": "twg (Jira lookup)", "herdr (터미널 pane 관리)": "herdr (terminal panes)",
+    "Rust 스캐너 (stoner-scan)": "Rust scanner (stoner-scan)",
+    "Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)": "Rust hook·MCP (stoner-hook, stoner-wait, stoner-mcp)",
+    "없거나 소스보다 오래됨 → hook·MCP 가 Python 으로 동작 (느리고 메모리를 더 씀, stoner install-scanner)":
+        "missing or older than the source → hooks and MCP run on Python (slower, more memory; run stoner install-scanner)",
+    "없거나 소스보다 오래됨 → worktree 스캔이 느림 (Python 방식으로 동작, stoner install-scanner)":
+        "missing or older than the source → worktree scans are slower (Python scan is used, run stoner install-scanner)",
+    "주기 sync (launchd)": "periodic sync (launchd)", "Jira 주소 (설정 jira_url)": "Jira URL (setting jira_url)",
+    "Slack webhook (report 발행)": "Slack webhook (report publishing)",
+    "Slack 채널 (stoner listen --channel slack)": "Slack channel (stoner listen --channel slack)",
+    "없으면 세션 기록이 안 남음": "without it no sessions are recorded",
+    "없으면 에이전트가 메시지 도구를 못 씀 (CLI 는 됨)": "without it agents cannot use message tools (CLI still works)",
+    "없으면 에이전트가 stoner 사용법을 모름": "without it agents do not know how to use stoner",
+    "없으면 PR 상태·머지 감지·자동정리 판정 안 함": "without it no PR status, merge detection or auto-clean verdicts",
+    "없으면 Jira 상태·티켓 제목 안 보임": "without it no Jira status or ticket titles",
+    "없으면 Codex 알림·pane 이동·직접 입력 안 됨 (Claude 는 hook 으로 받음)":
+        "without it no Codex notices, pane jump or direct input (Claude still receives via hooks)",
+    "없으면 stoner sync 를 직접 실행해야 PR·Jira 변경이 반영됨": "without it run stoner sync yourself to pick up PR/Jira changes",
+    "없으면 top 에서 티켓을 브라우저로 못 엶": "without it top cannot open tickets in the browser",
+    "없으면 report --slack 못 씀": "without it report --slack is unavailable",
+    "summarizer (report 요약 문단)": "summarizer (report summary paragraph)",
+    "없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')":
+        "without it report --summarize is unavailable (e.g. stoner config set summarizer 'claude -p')",
+    "필수 항목 {n}개 없음 → 위 항목부터 설치 필요": "{n} required items missing → install them first",
+    "필수 항목 모두 있음": "all required items present",
+    "작업 폴더 {root} 없음": "work folder {root} not found",
+    "작업 폴더: {root}": "work folder: {root}",
+    "데이터 폴더 권한을 사용자 전용으로 좁힘 ({n}개): {path}": "narrowed data folder permissions to owner only ({n} items): {path}",
+    "작업 폴더 추정: {root} (세션이 작업한 레포 {n}개)": "work folder guess: {root} ({n} repos your sessions worked in)",
+    "작업 폴더 추정: {root} (세션 기록에서 못 찾아 흔한 폴더로 정함)":
+        "work folder guess: {root} (nothing found in session history, using a common folder)",
+    "Enter 로 확정하거나 다른 경로 입력: ": "press Enter to accept or type another path: ",
+    "{root} 아래 3단계 안에 git 레포가 없음 → 레포들이 모여 있는 폴더를 입력":
+        "no git repos within 3 levels under {root} → enter the folder that holds your repos",
+    "stoner 소스가 임시 폴더에 있음 ({src}) → 지워지면 stoner 가 깨짐. 계속 둘 폴더에 받아서 설치 필요":
+        "the stoner source is in a temp folder ({src}) → stoner breaks when it is removed. Clone it somewhere permanent and reinstall",
+    "stoner 소스가 작업 브랜치({branch}) checkout 에 있음 ({src}) → stoner clean 등으로 지우면 stoner 가 깨짐. 기준 브랜치(prod·main) checkout 에서 설치 권장":
+        "the stoner source is in a work-branch ({branch}) checkout ({src}) → stoner breaks if that checkout is removed (e.g. by stoner clean). Install from a base-branch (prod/main) checkout",
+    "stoner 소스 위치": "stoner source location",
+    "처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄":
+        "new here? stoner tutorial — an agent walks you through sync, top, report and clean",
+    "최신 버전": "latest version",
+    "10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)":
+        "Register stoner sync every 10 minutes? (PR merges and Jira changes show up automatically; stoner uninstall removes it)",
+    "다음 단계": "next steps",
+    "선택 항목은 필요할 때 설치 후 stoner doctor 로 다시 확인": "install optional items when needed, then re-check with stoner doctor",
+    "Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요":
+        "if you use Codex, add hooks = true under [features] in ~/.codex/config.toml and trust the stoner hooks in Codex",
+    "이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음": "restart running agent sessions to pick up hooks and MCP",
+    "Jira 주소 설정: stoner config set jira_url https://<site>.atlassian.net/browse/":
+        "set the Jira URL: stoner config set jira_url https://<site>.atlassian.net/browse/",
+    "dispatcher 자동 기동 (설정 dispatcher_command)": "dispatcher auto-start (setting dispatcher_command)",
+    "없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)":
+        "without it work from Slack/Telegram waits until a session takes the dispatcher role (stoner setup suggests one)",
+    "listen 상시 실행 (launchd)": "listen always on (launchd)",
+    "없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)":
+        "without it keep stoner listen running yourself to get channel messages (stoner install-listen --channel <channel>)",
+    "Slack·Telegram 으로 받은 일은 stoner listen 이 dispatcher 세션을 띄워 나눠 줌. 띄울 도구 (설치된 것):":
+        "stoner listen starts a dispatcher session to hand out work from Slack/Telegram. Tool to start it (installed):",
+    "(감지)": "(detected)",
+    "번호 선택 (Enter = {tool}, n = 건너뜀, 나중에 stoner config set dispatcher_command 로 바꿈): ":
+        "Pick a number (Enter = {tool}, n = skip, change later with stoner config set dispatcher_command): ",
+    "dispatcher_command 저장: preset:{tool}": "saved dispatcher_command: preset:{tool}",
+    "dispatcher 를 띄울 터미널 도구를 못 찾음 → 직접 설정: stoner config set dispatcher_command '<명령>' (docs/spec/ingress-v1.md)":
+        "no terminal tool found to start the dispatcher → set it yourself: stoner config set dispatcher_command '<command>' (docs/spec/ingress-v1.md)",
+    "{channel} 채널 메시지 받기 상시 실행: stoner install-listen --channel {channel}":
+        "keep receiving {channel} messages: stoner install-listen --channel {channel}",
+}
+t = i18n.translator(_EN)
+
+CODEX_CONFIG = Path.home() / ".codex/config.toml"
+
+
+@dataclass
+class Check:
+    name: str
+    required: bool
+    ok: bool
+    detail: str = ""
+    missing_effect: str = ""
+
+
+def _which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def _hooks_installed() -> list[str]:
+    found = []
+    for agent, (path, events, _async) in hooks_install.TARGETS.items():
+        if path.exists():
+            try:
+                config = json.loads(path.read_text())
+            except ValueError:
+                continue
+            if hooks_install.installed(config, agent, events):
+                found.append(agent)
+    return found
+
+
+def _mcp_installed() -> list[str]:
+    found = []
+    if _which("claude") and subprocess.run(["claude", "mcp", "get", "stoner"], capture_output=True).returncode == 0:
+        found.append("claude")
+    if CODEX_CONFIG.exists() and "[mcp_servers.stoner]" in CODEX_CONFIG.read_text():
+        found.append("codex")
+    return found
+
+
+def _codex_hooks_enabled() -> bool:
+    if not CODEX_CONFIG.exists():
+        return False
+    section = None
+    for line in CODEX_CONFIG.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[features]" and line.replace(" ", "") == "hooks=true":
+            return True
+    return False
+
+
+def checks() -> list[Check]:
+    conn = store.connect(own_schema=True)  # setup 은 지금 코드 기준으로 스키마를 맞춤 (더 새 코드 기록이 있어도)
+    try:
+        jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
+        webhook = os.environ.get("STONER_SLACK_WEBHOOK") or store.get_setting(conn, "slack_webhook", "")
+        summarizer = os.environ.get("STONER_SUMMARIZER") or store.get_setting(conn, "summarizer", "")
+        dispatcher = store.get_setting(conn, "dispatcher_command", "")
+        from stoner.channels.slack import cli as slack_cli
+        slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
+    finally:
+        conn.close()
+    from stoner import scanner, updates
+    from stoner.git_scan import scanner_binary  # git_scan 은 무거워서 점검할 때만
+    conn = store.connect()
+    up_to_date, update_text = updates.summary(conn)  # 확인은 주기 sync·top·status 가 하루 한 번 (바로: update --check)
+    conn.close()
+    scan_bin = scanner_binary()
+    agents = [a for a in ("claude", "codex") if _which(a)]
+    sync_plist = install.PLIST if install.PLIST.exists() else None
+    listen_plist = install.listen_plist_path()
+    root = store.work_root()
+    hooks, mcp = _hooks_installed(), _mcp_installed()
+    skills = [str(p) for p in install.SKILL_TARGETS if p.is_symlink() and p.resolve() == install.SKILL_SRC]
+    out = [
+        Check(t("Python 3.11 이상"), True, sys.version_info >= (3, 11), sys.version.split()[0]),
+        Check("git", True, bool(_which("git")), _which("git") or ""),
+        Check(t("stoner 명령 (PATH)"), True, bool(_which("stoner")), _which("stoner") or ""),
+        Check(t("에이전트 (Claude Code 또는 Codex)"), True, bool(agents), ", ".join(agents)),
+        Check(t("작업 폴더 (worktree 를 찾을 곳)"), True, Path(root).is_dir(), root),
+        Check(t("stoner 소스 위치"), False, not (warning := source_warning()), str(Path(__file__).resolve().parents[2]),
+              warning or ""),
+        Check(t("hook 등록"), True, bool(hooks) and set(agents) <= set(hooks), ", ".join(hooks),
+              t("없으면 세션 기록이 안 남음")),
+        Check(t("MCP 서버 등록"), False, bool(mcp), ", ".join(mcp), t("없으면 에이전트가 메시지 도구를 못 씀 (CLI 는 됨)")),
+        Check(t("스킬 연결"), False, bool(skills), ", ".join(skills), t("없으면 에이전트가 stoner 사용법을 모름")),
+        Check(t("gh (GitHub CLI)"), False, bool(_which("gh")), _which("gh") or "",
+              t("없으면 PR 상태·머지 감지·자동정리 판정 안 함")),
+        Check(t("twg (Jira 조회)"), False, bool(_which("twg")), _which("twg") or "", t("없으면 Jira 상태·티켓 제목 안 보임")),
+        Check(t("herdr (터미널 pane 관리)"), False, bool(_which("herdr")), _which("herdr") or "",
+              t("없으면 Codex 알림·pane 이동·직접 입력 안 됨 (Claude 는 hook 으로 받음)")),
+        Check(t("Rust 스캐너 (stoner-scan)"), False, bool(scan_bin), scan_bin or str(scanner.installed_path()),
+              t("없거나 소스보다 오래됨 → worktree 스캔이 느림 (Python 방식으로 동작, stoner install-scanner)")),
+        Check(t("Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)"), False, scanner.native_ready(),
+              str(scanner.bin_dir()),
+              t("없거나 소스보다 오래됨 → hook·MCP 가 Python 으로 동작 (느리고 메모리를 더 씀, stoner install-scanner)")),
+        Check(t("최신 버전"), False, up_to_date, update_text, update_text),
+        Check(t("주기 sync (launchd)"), False, sync_plist is not None, str(sync_plist or ""),
+              t("없으면 stoner sync 를 직접 실행해야 PR·Jira 변경이 반영됨")),
+        Check(t("Jira 주소 (설정 jira_url)"), False, bool(jira_url), jira_url, t("없으면 top 에서 티켓을 브라우저로 못 엶")),
+        Check(t("Slack webhook (report 발행)"), False, bool(webhook), t("있음") if webhook else "",
+              t("없으면 report --slack 못 씀")),
+        Check(t("summarizer (report 요약 문단)"), False, bool(summarizer), summarizer,
+              t("없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')")),
+        Check(t("Slack 채널 (stoner listen --channel slack)"), False, slack_ok, slack_detail,
+              f"{slack_detail} {slack_missing}".strip()),
+        Check(t("dispatcher 자동 기동 (설정 dispatcher_command)"), False, bool(dispatcher), dispatcher,
+              t("없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)")),
+        Check(t("listen 상시 실행 (launchd)"), False, listen_plist.exists(), str(listen_plist),
+              t("없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)")),
+    ]
+    if "codex" in agents:
+        out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
+    return out
+
+
+def _width(text: str) -> int:
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def doctor() -> int:
+    """점검 결과 출력. 없는 필수 항목 수를 반환."""
+    results = checks()
+    width = max(_width(c.name) for c in results)
+    for group, required in ((t("필수"), True), (t("선택"), False)):
+        print(f"[{group}]")
+        for c in (c for c in results if c.required == required):
+            mark = "✓" if c.ok else "✗"
+            note = c.detail if c.ok else (c.missing_effect or t("없음"))
+            print(f"  {mark} {c.name}{' ' * (width - _width(c.name))}  {note}")
+        print()
+    missing = sum(1 for c in results if c.required and not c.ok)
+    print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=missing) if missing else t("필수 항목 모두 있음"))
+    return missing
+
+
+_CWD_RE = re.compile(r'"cwd"\s*:\s*"([^"]+)"')
+# 작업 폴더로 보지 않는 임시 폴더
+_NOT_WORK = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+
+
+def _session_cwds(days: int = 30, limit: int = 300) -> list[Path]:
+    """최근 Claude·Codex 대화 기록의 작업 폴더. 파일 앞부분만 읽음 (cwd 는 첫 줄들에 있음)."""
+    home = Path.home()
+    files = glob.glob(str(home / ".claude/projects/*/*.jsonl")) + glob.glob(str(home / ".codex/sessions/*/*/*/*.jsonl"))
+    since = time.time() - days * 86400
+    files = sorted((f for f in files if os.path.getmtime(f) >= since), key=os.path.getmtime, reverse=True)[:limit]
+    cwds = []
+    for f in files:
+        try:
+            with open(f, errors="ignore") as fh:
+                m = _CWD_RE.search(fh.read(65536))
+        except OSError:
+            continue
+        if m:
+            cwds.append(Path(m.group(1)))
+    return cwds
+
+
+def guess_root(cwds: list[Path] | None = None) -> tuple[Path, int]:
+    """세션이 작업한 레포들이 가장 많이 모인 상위 폴더와 그 레포 수. 못 찾으면 (흔한 작업 폴더, 0).
+    레포 위치는 git common dir 기준이라 다른 곳에 만든 worktree 도 원래 레포 자리로 셈
+    (예: ~/work/app/.bare → ~/work, ~/work/app-DP-1 worktree → ~/work/app/.git → ~/work)."""
+    from stoner import hook
+    from stoner.git_scan import _common_dir
+    home = Path.home()
+    repos: dict[Path, set[Path]] = {}
+    seen: dict[Path, Path | None] = {}
+    for cwd in _session_cwds() if cwds is None else cwds:
+        rel = cwd.relative_to(home).parts if cwd.is_relative_to(home) else ()
+        if any(x in str(cwd) + "/" for x in _NOT_WORK) or any(p.startswith(".") for p in rel):  # 숨은 폴더: ~/.claude/plugins 등
+            continue
+        top = hook.worktree_root(cwd)
+        if not top:
+            continue
+        if top not in seen:
+            seen[top] = _common_dir(top)
+        common = seen[top]
+        if not common:
+            continue
+        repo_dir = common.parent if common.name in (".git", ".bare") else common
+        parent = repo_dir.parent
+        if parent == parent.parent or not parent.is_relative_to(home):
+            continue
+        repos.setdefault(parent, set()).add(common)
+    if not repos:
+        return store.default_root(), 0
+    best = max(repos, key=lambda p: (len(repos[p]), -len(p.parts)))
+    return best, len(repos[best])
+
+
+def _repo_count(path: Path) -> int:
+    from stoner.git_scan import discover_repos
+    return len(discover_repos(path))
+
+
+def _choose_root(dry_run: bool) -> Path:
+    """설정한 root 가 없을 때: 세션 기록으로 추정 → 터미널이면 확인·수정 받음. 레포가 하나도 없는 폴더는 다시 물음."""
+    guess, n = guess_root()
+    print(t("작업 폴더 추정: {root} (세션이 작업한 레포 {n}개)", root=guess, n=n) if n
+          else t("작업 폴더 추정: {root} (세션 기록에서 못 찾아 흔한 폴더로 정함)", root=guess))
+    path = guess
+    if sys.stdin.isatty() and not dry_run:
+        while True:
+            answer = input(t("Enter 로 확정하거나 다른 경로 입력: ")).strip()
+            path = Path(answer).expanduser().resolve() if answer else guess
+            if not path.is_dir():
+                print(t("작업 폴더 {root} 없음", root=path))
+                continue
+            if _repo_count(path) == 0:
+                print(t("{root} 아래 3단계 안에 git 레포가 없음 → 레포들이 모여 있는 폴더를 입력", root=path))
+                continue
+            break
+    return path
+
+
+def source_warning() -> str | None:
+    """stoner 소스가 사라질 수 있는 곳(임시 폴더·작업 브랜치 worktree)에 있으면 경고 문구.
+    -e 설치라 소스 폴더가 지워지면 stoner 명령과 hook 이 같이 깨짐."""
+    from stoner.git_scan import BASE_BRANCHES
+    src = Path(__file__).resolve().parents[2]
+    if any(x in str(src) + "/" for x in _NOT_WORK):
+        return t("stoner 소스가 임시 폴더에 있음 ({src}) → 지워지면 stoner 가 깨짐. 계속 둘 폴더에 받아서 설치 필요", src=src)
+    out = subprocess.run(["git", "-C", str(src), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
+    branch = out.stdout.strip() if out.returncode == 0 else None
+    if branch and branch not in BASE_BRANCHES:
+        return t("stoner 소스가 작업 브랜치({branch}) checkout 에 있음 ({src}) → stoner clean 등으로 지우면 stoner 가 깨짐. "
+                 "기준 브랜치(prod·main) checkout 에서 설치 권장", branch=branch, src=src)
+    return None
+
+
+def linked_channels(conn) -> list[str]:
+    """stoner listen 으로 받을 준비가 된 채널 (토큰·연결이 있음)."""
+    from stoner.channels.slack import cli as slack_cli
+    from stoner.channels.telegram import bot as telegram
+    found = ["slack"] if slack_cli.status(conn)[0] else []
+    if store.get_setting(conn, "telegram_allowed_users", "") and telegram.token():
+        found.append("telegram")
+    return found
+
+
+def _choose_launcher(tools: list[str], default: str) -> str | None:
+    """번호로 고름. Enter 는 default, n 은 건너뜀(None). 터미널이 아니면 묻지 않고 None (install._ask 와 같은 기본값)."""
+    if not sys.stdin.isatty():
+        return None
+    while True:
+        answer = input(t("번호 선택 (Enter = {tool}, n = 건너뜀, 나중에 stoner config set dispatcher_command 로 바꿈): ",
+                         tool=default)).strip().lower()
+        if not answer:
+            return default
+        if answer in ("n", "no"):
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(tools):
+            return tools[int(answer) - 1]
+
+
+def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
+    """dispatcher_command 가 비었으면 설치된 도구 목록에서 고르게 해 preset:<도구> 로 저장 (기본은 지금 환경에서 감지한 도구,
+    터미널이 아니면 묻지 않고 감지값 저장).
+    채널이 연결돼 있고 listen 상시 실행이 없으면 안내만 함. 다음 단계 안내 줄을 반환."""
+    from stoner import ingress
+    notes = []
+    conn = store.connect()
+    try:
+        if not store.get_setting(conn, "dispatcher_command", ""):
+            detected = ingress.detect_launcher()
+            tools = ingress.installed_launchers()
+            if detected and detected not in tools:
+                tools.insert(0, detected)
+            if not tools:
+                notes.append(t("dispatcher 를 띄울 터미널 도구를 못 찾음 → 직접 설정: stoner config set dispatcher_command "
+                               "'<명령>' (docs/spec/ingress-v1.md)"))
+            else:
+                default = detected or tools[0]
+                print(t("Slack·Telegram 으로 받은 일은 stoner listen 이 dispatcher 세션을 띄워 나눠 줌. 띄울 도구 (설치된 것):"))
+                for i, name in enumerate(tools, 1):
+                    print(f"  {i}) {name}" + (f" {t('(감지)')}" if name == detected else ""))
+                # 터미널이 아니면 묻지 않고 감지값
+                tool = None if dry_run else _choose_launcher(tools, default) if interactive else detected
+                if tool:
+                    with conn:  # preset 은 코드에 든 틀을 가리킴 → 틀이 고쳐지면 바로 반영, 승인 불필요
+                        store.set_setting(conn, "dispatcher_command", f"preset:{tool}")
+                    print(t("dispatcher_command 저장: preset:{tool}", tool=tool))
+                    print(f"  {ingress.DISPATCHER_TEMPLATES[tool]}")
+        channels = linked_channels(conn)
+    finally:
+        conn.close()
+    # listen 상시 실행은 묻지 않음: Slack 은 channel link 가 등록, 그 밖의 채널은 안내만
+    if channels and sys.platform == "darwin" and not install.listen_plist_path().exists():
+        channel = channels[0]  # listen 은 DB 하나에 하나만 (ingress v1)
+        notes.append(t("{channel} 채널 메시지 받기 상시 실행: stoner install-listen --channel {channel}", channel=channel))
+    return notes
+
+
+def setup(root: str | None, schedule: bool, dry_run: bool) -> None:
+    """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
+    from stoner import lifecycle
+    lifecycle.ensure_layout(dry_run)  # 예전 데이터 이전·명령 링크가 먼저 있어야 hook 이 새 경로를 씀
+    if not dry_run and (n := store.secure_data_dir()):
+        print(t("데이터 폴더 권한을 사용자 전용으로 좁힘 ({n}개): {path}", n=n, path=store.db_path().parent))
+    conn = store.connect()
+    saved = store.get_setting(conn, "root", "")
+    conn.close()
+    if root:
+        path = Path(root).expanduser().resolve()
+        if not path.is_dir():
+            raise SystemExit(t("작업 폴더 {root} 없음", root=path))
+    elif saved or os.environ.get("STONER_ROOT"):  # 이미 정한 작업 폴더는 그대로 (다시 실행해도 같은 결과)
+        path = Path(store.work_root())
+    else:
+        path = _choose_root(dry_run)
+    if not dry_run and str(path) != saved and not os.environ.get("STONER_ROOT"):
+        conn = store.connect()
+        with conn:
+            store.set_setting(conn, "root", str(path))
+        conn.close()
+    print(t("작업 폴더: {root}", root=path))
+    if _repo_count(path) == 0:
+        print("  ! " + t("{root} 아래 3단계 안에 git 레포가 없음 → 레포들이 모여 있는 폴더를 입력", root=path))
+    warning = source_warning()
+    if warning:
+        print("  ! " + warning)
+    print()
+    # Rust 바이너리를 먼저 빌드: MCP 등록 명령이 stoner-mcp 유무로 달라짐
+    from stoner import scanner
+    scanner.install(ask_rust=True, dry_run=dry_run)
+    hooks_install.install(dry_run)
+    hooks_install.install_cmux_permissions(dry_run, install._ask)
+    install.install_mcp(dry_run)
+    install.install_skill(dry_run)
+    if not schedule and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
+        schedule = install._ask(t("10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)"))
+    if schedule:
+        install.install_schedule(600, dry_run)
+    ingress_notes = setup_ingress(dry_run, sys.stdin.isatty())
+    print()
+    doctor()
+    print()
+    print(f"[{t('다음 단계')}]")
+    print("  - " + t("이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음"))
+    print("  - " + t("처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄"))
+    if _which("codex") and not _codex_hooks_enabled():
+        print("  - " + t("Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요"))
+    conn = store.connect()
+    jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
+    conn.close()
+    if not jira_url:
+        print("  - " + t("Jira 주소 설정: stoner config set jira_url https://<site>.atlassian.net/browse/"))
+    for note in ingress_notes:
+        print("  - " + note)
+    print("  - " + t("선택 항목은 필요할 때 설치 후 stoner doctor 로 다시 확인"))

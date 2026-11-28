@@ -1,0 +1,20 @@
+{
+  "network": "base-sepolia",
+  "chain_id": 84532,
+  "rpc": "https://sepolia.base.org",
+  "registry": "0x2a0514699e150c51eb90c5dc6cc4c0e39aa33848",
+  "mailbox": "0x6fd29a647ab64d50e7874c8f4e1a375472e1a88c",
+  "deployed_block": 62237656,
+  "fee_wei": "3678794411714",
+  "fee_max_wei": "27182818284590",
+  "settings": {
+    "net_symbol": "ETH",
+    "net_max_fee_gwei": "0.05",
+    "net_daily_spend_max": "0.001",
+    "net_wallet_max": "0.001",
+    "net_confirm_tag": "safe",
+    "net_confirm_stall_sec": "900",
+    "net_start_block": "62237656",
+    "net_log_chunk": "150"
+  }
+}

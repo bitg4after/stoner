@@ -1,0 +1,20 @@
+"""stoner 실행 파일의 진입점. hook 은 에이전트 도구 호출마다 실행되므로 CLI 전체(명령 해석·영문 사전·
+모든 모듈)를 불러오지 않고 바로 hook 으로 보냄. 그 밖의 명령은 cli.main."""
+import sys
+
+HOOK_AGENTS = ("claude", "codex", "gemini")  # agents.AGENT_TYPES 와 같음 (agents 를 불러오지 않으려고 따로 둠)
+
+
+def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "hook" and sys.argv[2] in HOOK_AGENTS:
+        from stoner import hook
+        hook.main(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] == "hook-notify" and sys.argv[2] in HOOK_AGENTS:
+        from stoner import remote  # 권한 확인 창 직전에 돌므로 CLI 전체를 불러오지 않음
+        remote.hook_main(sys.argv[2])
+    from stoner import cli
+    cli.main()
+
+
+if __name__ == "__main__":
+    main()

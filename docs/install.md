@@ -1,0 +1,209 @@
+# Install and configuration
+
+**English** · [한국어](install.ko.md)
+
+Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and at least one of Claude Code or Codex.
+Optional: Rust and a C compiler, to build the Rust scanner, hooks and MCP server. If Rust is missing the installer offers to install it; if you decline, the Python versions are used.
+
+## New here? Start with the tutorial
+
+If you have Claude Code or Codex, the easiest start is a tutorial session where the agent walks you through everything, install included. It checks whether stoner is installed (and skips that step if so), then you try sync, status, top, memos, report and clean one step at a time. It also suggests ways of working based on what it sees, such as one git worktree per ticket.
+
+```bash
+~/stoner/tutorial.sh                  # before install (after cloning, see below); looks for claude, then codex
+stoner tutorial                                                        # after install
+```
+
+The language follows the stoner setting (`stoner config set lang en`), `STONER_LANG` or your system language. The tutorial never runs deleting commands (`clean --apply`, `uninstall`); it only shows you how.
+
+If you have little real history yet, or want to actually press clean or send messages, use the **practice environment** (the tutorial offers it when it helps). It builds a fictional company ACME's repos, worktrees, sessions and PRs under the data folder `practice/` and runs commands only there, so your real repos, data and settings are untouched.
+
+```bash
+stoner practice start                 # build the practice environment
+stoner practice clean --apply         # run inside it (status, report weekly --open, memo, send, top, …)
+stoner practice end                   # remove it
+```
+
+## First install
+
+Clone this repo somewhere permanent and run `install.sh` from a checkout of the **main branch**. If you install from a work-branch worktree, stoner breaks when that worktree is removed (e.g. by `stoner clean`).
+
+```bash
+git clone https://github.com/bitg4after/stoner.git ~/stoner
+~/stoner/install.sh                      # to pick the work folder yourself: ~/stoner/install.sh --root ~/code
+```
+
+What `install.sh` does (safe to run again):
+
+1. Shows the install location — `~/.stoner` by default. Use `STONER_HOME=<folder> ~/stoner/install.sh` for another place (the source folder, a git repo or a temp folder is refused)
+2. Creates the runtime in `~/.stoner/venv` and installs this source into it (`-e`, so pulling the source updates the code)
+3. Runs `stoner setup`, in this order; press Enter to take the default at each question
+   - Moves an old (uv tool) install if there is one (see "Moving from the old install" below)
+   - Creates the command link `~/.local/bin/stoner`
+   - **Work folder**: shows the folder holding most of the repos your recent Claude and Codex sessions worked in → press Enter or type another path. stoner looks for repos up to 3 levels under it (including bare-repo folders like `app/.bare` + `app/main`)
+   - **Builds the Rust binaries** (scanner, hooks, MCP) — asks to install Rust with the official rustup script if it is missing
+   - Registers hooks, the MCP server and the skill for Claude and Codex — asks whether Codex may use the read-only stoner tools without approval. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
+   - (when cmux is installed) asks whether Claude may auto-approve the agent's cmux read, tab-rename and notify/status commands (`permissions.allow` in `~/.claude/settings.json`; `stoner uninstall` removes only the rules it added). `send`/`send-key` (typing into other tabs), `agent`, `new-surface`/`new-workspace`/`new-split`/`new-pane` (can run any command via `--command`), `open` (any URL), `browser` (eval, cookies…), `close-*`, `rpc` etc. still ask
+   - (macOS) asks whether to **register sync every 10 minutes**
+   - Prints the check results (same as `stoner doctor`)
+   - First `stoner sync` (worktrees, PRs, Jira) → imports the last 14 days of conversations (sessions, worktrees, PRs) → **opens the production-branch screen per repo**
+4. Restart agent sessions that are already running (to pick up the hooks and MCP), then try `stoner status` or `stoner top`
+
+Arguments passed on to setup: `--root <folder>`, `--schedule` (register the periodic sync without asking), `--no-import` (skip the first sync and import), `--days N` (import window, default 14).
+If `~/.local/bin` is not on your PATH, the check shows "stoner command (PATH)" as ✗ → add it in your shell config.
+A session is live while its agent process runs, even if it has been idle for days (imported sessions too). Claude Code: the pid and start time in `~/.claude/sessions/<pid>.json`. Codex: the conversation file (`~/.codex/sessions/**/rollout-*.jsonl`) a running `codex` process holds open. If those cannot be read, stoner falls back to the hook record (no end recorded and the recorded pid is alive). `stoner sync` writes the result to the DB.
+
+## Moving from the old install (uv tool)
+
+If you installed with `uv tool install -e …`, run `~/stoner/install.sh` once as above (`stoner update` does the same).
+
+- Moves your data from `~/.local/share/stoner` to `~/.stoner/data` (a move, not a copy; asks first in a terminal)
+- Points the periodic sync and scheduled reports at the new log paths
+- Removes the old uv tool install and repoints `~/.local/bin/stoner` to the new one
+- Settings such as the work folder and production branches live in the DB, so they carry over
+
+## Changing things later
+
+- Work folder: `stoner setup --root <folder>`
+- Health check: `stoner doctor`
+- Rebuild only the Rust binaries (scanner, hooks, MCP): `stoner install-scanner`
+
+## Where things go
+
+Everything stoner owns lives in `~/.stoner/` (set `STONER_HOME` to put it elsewhere).
+
+```
+~/.stoner/
+├── venv/   runtime (the source installed with -e) + the Rust binaries bin/stoner-scan, stoner-hook, stoner-wait, stoner-mcp
+├── data/   DB, reports, logs, summary cache, config backups (backups/)
+└── src     link to the source folder
+```
+
+Only things whose location another program decides live outside `~/.stoner`.
+
+| Location | What | On uninstall |
+|---|---|---|
+| `~/.local/bin/stoner` | One command link for PATH | Removed |
+| `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.codex/config.toml` | Only stoner's hook and MCP entries (originals in `data/backups/`) | Only stoner's entries are taken out |
+| `~/.claude/skills/stoner`, `~/.codex/skills/stoner` | Skill links | Removed |
+| `~/Library/LaunchAgents/dev.stoner.*.plist` | Periodic sync and scheduled reports (if registered) | Removed |
+| The source folder you cloned | Code. Keep it on a base-branch checkout — setup and doctor warn if it is a work branch or a temp folder | Kept |
+
+The Rust build runs in a temp folder that is deleted afterwards. Rust itself (`~/.cargo`), if setup installed it, is left in place since other tools may use it.
+
+## Update · remove
+
+```bash
+stoner update        # fetch → review executed-code changes → merge --ff-only in the source folder, reinstall if dependencies changed, re-check hooks·MCP·skill·scanner
+stoner update --check   # only check whether a new version exists, without pulling
+stoner uninstall     # remove stoner's agent entries, launchd jobs, the command link and ~/.stoner; asks before deleting ~/.stoner/data
+stoner uninstall --keep-data   # keep the data folder
+stoner uninstall --dry-run     # show what would be removed
+```
+
+Update notice: once a day the periodic sync (or `top`/`status` without it) checks whether the source checkout's upstream (e.g. `origin/main`) has commits that change the stoner source, and if so shows `↑ update available 0.1.1 → 0.1.2 · stoner update` in the `top` header, the `status` summary and `doctor`. It never pulls on its own.
+
+Update safety: the stoner hook runs on every tool call, so a tampered source would run on every installed PC right away.
+- Before pulling, files that change executed code (hooks, install, `native/`, `scanner/`) are listed with `!`, and in a terminal you are asked `Update? [y/N]`
+- `stoner config set update_channel release`: take only the newest `v*` tag instead of the upstream branch. The tag must carry an SSH signature by a signer in the **currently installed** `scripts/allowed_signers`
+  (changing the list upstream does not help). Unsigned tags or unknown signers are refused with the reason. The default is `main` (the upstream branch, as before) — switch once signed release tags and `scripts/allowed_signers` exist
+- Dependencies: no Python dependencies; Rust builds with `cargo build --locked` (pinned by Cargo.lock)
+
+Hooks and the periodic sync pick up new code right away; restart running agent sessions to reload the MCP server. `uninstall` only removes stoner's own entries from your agent settings and leaves the source folder in place.
+
+## Required and optional
+
+Run `stoner doctor` at any time to check again.
+
+| Kind | Item | Without it |
+|---|---|---|
+| Required | Python 3.12+, git, the stoner command, Claude Code or Codex, a work folder, hooks registered | No session records |
+| Required (with Codex) | `[features] hooks = true` in `~/.codex/config.toml`, and trusting the stoner hook in Codex | No Codex session records |
+| Optional | MCP server (`stoner install-mcp`; add `--codex-approve-readonly` to let Codex use the read-only tools without approval) | Agents cannot use the message·memo·report tools (the CLI still works) |
+| Optional | Skill link | Agents do not know how to use stoner |
+| Optional | [gh](https://cli.github.com/) | No PR status, merge detection or cleanup decisions; reports cannot read PR bodies, reviews or changed files |
+| Optional | twg (Atlassian CLI) | No Jira status or ticket titles; reports cannot read ticket descriptions, Jira comments or your Jira to-do list |
+| Optional | herdr (terminal multiplexer for agents) | No Codex notices, pane jumps or direct input |
+| Optional | Rust (cargo) + C compiler, for the scanner `stoner-scan` (see "Rust scanner" below) | Worktree scans are about 1.5x slower (the Python path is used) |
+| Optional | The same Rust toolchain builds `stoner-hook`, `stoner-wait` and `stoner-mcp` (see "Rust hooks and MCP" below) | Hooks and MCP run on Python (each tool call's hook takes about 20 ms longer, and the MCP server and waiter that stay up per session use 25–30 MB each) |
+| Optional | Periodic sync (`stoner setup --schedule`) | You must run `stoner sync` yourself for PR·Jira changes to show up |
+| Optional | `stoner config set jira_url https://<site>.atlassian.net/browse/` | `top` cannot open tickets in the browser |
+| Optional | `stoner config set slack_webhook <URL>` | No `report --slack` |
+| Optional | `stoner config set summarizer 'claude -p --model sonnet'` (any CLI that reads stdin works, such as `codex exec` or `gemini -p`) | No summary paragraphs in `report --summarize` |
+
+View settings with `stoner config` and change them with `stoner config set KEY VALUE` (`root`, `jira_url`, `slack_webhook`, `summarizer`, `lang`, `report_palette`).
+The report HTML picks one of 20 color palettes at random each time; pin one with `stoner config set report_palette sage` (or `tokyonight`, `whitegithub`, …).
+Output is Korean by default; set `stoner config set lang en` (or `STONER_LANG=en`) for English.
+
+## cmux socket password (Keychain)
+
+By default cmux (`automation.socketControlMode: "cmuxOnly"`) only accepts socket connections from processes started inside cmux. To let stoner, including the background `listen`, reach cmux with a password instead, keep the password in the macOS Keychain rather than in `cmux.json`, which is plain text.
+
+stoner has no setting for this. It always calls the cmux CLI, and the CLI looks for the password in this order: `--password`, then `CMUX_SOCKET_PASSWORD`, then the password saved in cmux Settings.
+
+1. Save the password in cmux Settings → Automation (recommended). Or from a shell, without the value appearing anywhere:
+   ```bash
+   security add-generic-password -U -s com.cmuxterm.app.socket-control -a local-socket-password -w "$(openssl rand -base64 24)"
+   ```
+   The service and account names come from strings in the cmux binary. Whether cmux reads an item created this way is not verified yet.
+2. Back up `~/.config/cmux/cmux.json`, set `"automation": {"socketControlMode": "password"}`, then run `cmux reload-config`.
+3. If macOS asks whether cmux may use the Keychain item, choose **Always Allow**. Otherwise background calls (listen, watchdog) block waiting for the prompt.
+4. Check:
+   - `cmux socket-status --json` shows `"effective_mode": "password"`
+   - `cmux identify --json` returns without `CMUX_SOCKET_PASSWORD` set
+   - the item exists, without printing its value: `security find-generic-password -s com.cmuxterm.app.socket-control -a local-socket-password`
+
+To revert, restore the backup (or set `socketControlMode` back to `"cmuxOnly"`) and reload. If the CLI hangs, edit the file and restart cmux.
+
+Notes:
+- On the first try, after switching modes `cmux reload-config` and `cmux identify` hung with no output. The cause is not confirmed; a pending Keychain prompt is the likely one.
+- Password mode widens access: any local process that has the password can control cmux.
+
+## Rust scanner
+
+`sync`, `status` and `top` scan worktrees with `stoner-scan`, a Rust (libgit2) executable, instead of spawning hundreds of git processes. Results are the same as the Python path; without it the Python path runs.
+
+- `stoner setup` builds it into `~/.stoner/venv/bin/stoner-scan`. If Rust is missing it offers to install it with the official rustup script (`~/.cargo`); if you decline, the Python path is used
+- `stoner update` rebuilds it only when the scanner source changed. `stoner install-scanner` does the same by hand
+- A scanner built from an older source is not used (setup stores a fingerprint of the source and compares it)
+- It is copied there instead of running from the source folder: the same file ran about 1.6x slower from the source folder on macOS (likely endpoint security software)
+- If it fails (non-zero exit, over 120 seconds, bad JSON) only that call falls back to the Python path. `STONER_SCAN=python` turns it off, `STONER_SCAN_BIN=<path>` points at another build
+- The last check before `stoner clean` deletes a worktree always uses git commands
+- `stoner uninstall` removes `stoner-scan` and leaves Rust itself in place
+
+## Rust hooks and MCP
+
+Three things that stay up or run often in every agent session are handled in Rust. Results are the same as Python (comparison tests in `tests/test_native_compare.py`); anything Rust does not handle is passed as is to the Python of the same install (`~/.stoner/venv/bin/python`).
+
+| Binary | Replaces | Handled in Rust | Passed to Python |
+|---|---|---|---|
+| `stoner-hook` | `stoner hook <agent>` (every tool call) | recording an already-known session, created PRs, dropping the waiter, injecting pending messages | first record (finds the agent pid and version with ps), reviving an ended session, unexpected input |
+| `stoner-wait` | `stoner hook-wait claude` (starts at Claude Stop and waits up to 7 days) | the whole wait and wake | unexpected arguments or environment values |
+| `stoner-mcp` | `stoner mcp` (one per session) | initialize, tools/list, `inbox`, `ack`, `memo`, `memos`, `memo_edit`, `memo_done`, and `send` when no live non-Claude session exists | `who` (session liveness is decided in Python only), `status`, `report`, `search` (reads and updates the conversation search index), `send` that has to notify non-Claude sessions, error paths (missing memo, unknown tool, …) |
+
+- All three pass the request to Python when the DB is missing or its schema version differs from the one they were built with → Python creates or migrates the DB, and Rust takes over from the next request
+- Strings and MCP tool definitions have one source: `src/stoner/shared/*.json`. Python reads them; Rust embeds them at build time
+- The hook command runs Rust when the binary exists and Python otherwise: `[ -x …/stoner-hook ] && exec …/stoner-hook claude || exec …/stoner hook claude`. Removing or rebuilding the binaries needs no change to the agent settings
+- The MCP command is `~/.stoner/venv/bin/stoner-mcp` when the binary exists and `stoner mcp` otherwise. `stoner setup`, `update` and `install-scanner` switch an existing registration to match (Claude: remove and add again; Codex: only `command`/`args` in `config.toml`)
+- The binaries are rebuilt when their source, the string JSON or the DB schema changes. If a rebuild is not possible (no Rust, build failure) the old binaries are removed so Python is used
+- If Python cannot be found, the hook skips recording (`hook-errors.log`) without blocking the agent, and the MCP server answers the requests it would pass on with a JSON-RPC error
+
+Measured (Apple M4 Pro macOS, medians):
+
+| | Python | Rust |
+|---|---|---|
+| hook fast path (registered command, including sh) | 31.8 ms · CPU 20.6 ms | 11.5 ms · CPU 4.9 ms |
+| hook with message injection | 41.4 ms · CPU 30.5 ms | 3.6 ms · CPU 2.8 ms |
+| hook peak memory | 16.7 MB | 3.5 MB |
+| MCP start (until the initialize reply) | 51 ms | 4.9 ms |
+| MCP idle memory (RSS) | 30.8 MB | 5.2 MB |
+| hook-wait idle memory (RSS) | 24.6 MB | 4.7 MB |
+| hook-wait CPU (10 s of waiting) | 40–50 ms | 10 ms |
+
+Paths passed to Python (hook first record and revival, MCP `who` and `status`) take 5–40 ms longer, the cost of starting the Rust process first.
+
+## Operating systems
+
+- Core features (sync, status, top, report, clean, messages, memos, MCP) work on macOS and Linux
+- macOS only: periodic sync and scheduled reports (launchd), and copying links (`pbcopy`) and opening the browser (`open`) from `top`. `report --open` uses `xdg-open` on Linux
+- herdr and cmux integration applies only if you use those tools

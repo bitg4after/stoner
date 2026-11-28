@@ -1,0 +1,360 @@
+"""무응답 세션 감시 (stoner listen 관리 흐름에서 돎). 규격: docs/spec/watchdog-v1.md
+
+세션 주소로 간 깨울 메시지(wake·handoff·reply)를 그 세션이 못 가져가면
+① wake_sec 뒤 깨우기, 다시 wake_sec 뒤 한 번 더 ② 그래도 안 가져가면 alert_sec 뒤 채널·보낸 세션에 알림 (한 번).
+바쁜 세션(최근 hook 활동, 화면이 작업 중)은 다음 hook 에서 받으므로 판정하지 않음.
+handoff 를 받고 stall_sec 넘게 확인(ack)·답·상태 변경이 없어도 한 번 알림.
+깨우기는 고정 문구만 씀 (다른 세션이 쓴 본문을 넣지 않음). 터미널 입력은 wake_terminal 설정을 켰을 때만."""
+import json
+import sqlite3
+from dataclasses import dataclass
+
+from stoner import adapters, i18n, mailbox, store
+from stoner.proc import run
+
+_EN = {
+    "깨운 뒤 다시 확인하기까지 기다리는 초": "seconds to wait after a wake attempt before checking again",
+    "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초": "extra seconds after the second wake before alerting",
+    "handoff 를 받고 확인 없이 이만큼 지나면 알림 (초, 0 이면 끔)":
+        "alert when a delivered handoff has no ack for this long (seconds, 0 = off)",
+    "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)":
+        "skip sessions with hook activity within this many seconds (busy)",
+    "on 이면 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음)":
+        "on: type a fixed notice into an idle session's prompt and submit it (skipped over drafts and dialogs)",
+    "세션 종료됨 (프로세스 없음)": "session ended (no process)",
+    "깨울 대기자가 있는데 안 가져감": "a waiter exists but did not pick it up",
+    "쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)":
+        "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
+    "쉬는 중, 알림을 안 읽음": "idle, notice not read",
+    "cmux 탭 찾음": "found cmux tab",
+    "cmux 잠든 탭 깨움": "woke hibernated cmux tab",
+    "cmux 알림": "cmux notice",
+    "터미널 입력": "typed into terminal",
+    "herdr 입력": "herdr prompt",
+    "깨울 수단 없음": "no way to wake",
+    "⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}":
+        "⚠️ Session not responding: {name}\n{n} messages ({ids}) not picked up for {ago}\nReason: {reason}\n"
+        "Tried: {tried}\n{hint}",
+    "할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (자동 입력 허용)":
+        "Options: type anything in that tab · hand it to another session · "
+        "stoner config set wake_terminal on (allow auto typing)",
+    "할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기":
+        "Options: type anything in that tab · hand it to another session",
+    "할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})":
+        "Options: hand it to another session · reopen it (claude --resume {sid})",
+    "✅ {name} 가 메시지를 가져감": "✅ {name} picked up its messages",
+    "⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음": "⏳ {name} got #{id} {min} min ago with no ack or reply",
+    "watchdog: {sid} 깨우기 {n}회차 → {tried}": "watchdog: {sid} wake attempt {n} → {tried}",
+    "{h}시간": "{h}h", "{m}분": "{m}m", "{s}초": "{s}s",
+}
+t = i18n.translator(_EN)
+
+# 설정 키 → (기본값, 설명). stoner config 로 바꿈
+SETTINGS = {
+    "watchdog_wake_sec": (5.0, "깨운 뒤 다시 확인하기까지 기다리는 초"),
+    "watchdog_alert_sec": (10.0, "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초"),
+    "watchdog_stall_sec": (1800.0, "handoff 를 받고 확인 없이 이만큼 지나면 알림 (초, 0 이면 끔)"),
+    "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
+}
+WAKE_TERMINAL = "wake_terminal"
+WAKE_TERMINAL_HELP = "on 이면 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음)"
+WAKES = 2                   # 알리기 전 깨우기 횟수
+WINDOW = 86400              # 이보다 오래된 메시지는 안 봄 (listen 을 오래 껐다 켰을 때 옛 메시지로 알림이 쏟아지지 않게)
+SCREEN_LINES = 15
+BUSY_MARKS = ("esc to interrupt",)  # Claude·Codex 가 작업 중일 때 화면에 보이는 문구
+
+
+def setting(conn: sqlite3.Connection, key: str) -> float:
+    default = SETTINGS[key][0]
+    raw = store.get_setting(conn, key, "")
+    try:
+        return max(0.0, float(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def terminal_on(conn: sqlite3.Connection) -> bool:
+    return store.get_setting(conn, WAKE_TERMINAL, "").strip().lower() in ("1", "on", "true", "yes")
+
+
+@dataclass
+class Session:
+    session_id: str
+    agent: str
+    pid: int | None
+    surface: str | None
+    title: str | None
+    last_seen_at: float
+    ended_at: float | None
+    waiter_token: str | None
+    waiter_until: float | None
+    continued_in: str | None
+
+    @property
+    def name(self) -> str:
+        return f"{self.title} ({self.session_id[:8]})" if self.title else self.session_id[:8]
+
+    def waiter_live(self, now: float) -> bool:
+        return bool(self.waiter_token and self.waiter_until and self.waiter_until > now)
+
+
+@dataclass
+class Alert:
+    text: str
+    message_id: str | None  # 채널 대화를 찾을 메시지 (없으면 기본 대화)
+
+
+def load_session(conn: sqlite3.Connection, sid: str) -> Session | None:
+    row = conn.execute("SELECT session_id, agent, pid, cmux_surface, title, last_seen_at, ended_at, waiter_token, "
+                       "waiter_until, continued_in FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return Session(*row) if row else None
+
+
+def undelivered(conn: sqlite3.Connection, now: float, exclude=frozenset()) -> dict[str, list[tuple[str, float]]]:
+    """세션 → 아직 안 가져간 깨울 메시지 [(id, created_at)] (오래된 순). 자기가 보낸 것은 원래 전달 안 되므로 뺌."""
+    out: dict[str, list[tuple[str, float]]] = {}
+    for mid, sid, created in conn.execute(
+            "SELECT m.id, m.to_value, m.created_at FROM message m WHERE m.to_type = 'session' "
+            "AND m.sender != m.to_value AND (m.expires_at IS NULL OR m.expires_at > ?1) AND m.created_at > ?2 "
+            "AND (m.priority = 'wake' OR m.kind IN ('handoff', 'reply')) "
+            "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = m.to_value) "
+            "ORDER BY m.created_at", (now, now - WINDOW)):
+        if sid not in exclude:
+            out.setdefault(sid, []).append((mid, created))
+    return out
+
+
+# ---------- cmux ----------
+
+def screen(surface: str) -> str | None:
+    exe = adapters.cmux_cli()
+    return run([exe, "read-screen", "--surface", surface, "--lines", str(SCREEN_LINES)], timeout=5,
+               env=adapters._cmux_env()) if exe else None
+
+
+def tty_of(pid: int | None) -> str | None:
+    out = run(["ps", "-o", "tty=", "-p", str(pid)], timeout=5) if pid else None
+    tty = (out or "").strip()
+    return tty if tty and "?" not in tty else None
+
+
+def cmux_surfaces() -> list[dict]:
+    exe = adapters.cmux_cli()
+    out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env()) if exe else None
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        return []
+    return [s for w in data.get("windows") or [] for ws in w.get("workspaces") or []
+            for p in ws.get("panes") or [] for s in p.get("surfaces") or []]
+
+
+def locate_surface(s: Session) -> str | None:
+    """surface 기록이 없는 세션(기록 전에 뜬 세션 등)을 프로세스 tty 로 cmux 탭과 맞춤.
+    같은 tty 탭이 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 모름."""
+    tty = tty_of(s.pid)
+    if not tty:
+        return None
+    found = [x for x in cmux_surfaces() if x.get("tty") == tty and x.get("type", "terminal") == "terminal"]
+    if len(found) > 1 and s.title:
+        found = [x for x in found if x.get("title") == s.title]
+    return found[0].get("id") if len(found) == 1 else None
+
+
+def cmux_paste(surface: str, text: str) -> bool:
+    """입력창에 고정 문구를 넣고 보냄. 사용자가 쓰던 글이 있거나 확인 창이 열려 있으면 cmux 가 거절함 (--force 안 씀)."""
+    exe = adapters.cmux_cli()
+    return bool(exe) and run([exe, "paste", "--surface", surface, "--submit", "--", text], timeout=10,
+                             env=adapters._cmux_env()) is not None
+
+
+def cmux_unhibernate(surface: str) -> bool:
+    exe = adapters.cmux_cli()
+    return bool(exe) and run([exe, "agent-hibernation", "wake", surface], timeout=15,
+                             env=adapters._cmux_env()) is not None
+
+
+# ---------- 판정 ----------
+
+def busy(s: Session, now: float, busy_sec: float, scr: str | None) -> bool:
+    """작업 중이면 다음 hook(도구 사용·턴 끝)에서 메시지를 받으므로 기다림. 대기자가 있으면 턴이 끝난 것."""
+    if not s.waiter_token and now - s.last_seen_at < busy_sec:
+        return True
+    return bool(scr) and any(m in scr for m in BUSY_MARKS)
+
+
+def _ago(sec: float) -> str:
+    if sec >= 3600:
+        return t("{h}시간", h=int(sec // 3600))
+    if sec >= 60:
+        return t("{m}분", m=int(sec // 60))
+    return t("{s}초", s=int(sec))
+
+
+def reason(s: Session, alive: bool, now: float) -> str:
+    if not alive:
+        return t("세션 종료됨 (프로세스 없음)")
+    if s.waiter_live(now):
+        return t("깨울 대기자가 있는데 안 가져감")
+    if s.agent == "claude":
+        return t("쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)",
+                 ago=_ago(now - s.last_seen_at))
+    return t("쉬는 중, 알림을 안 읽음")
+
+
+def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[str]:
+    """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
+    tried = []
+    surface = s.surface
+    if alive:
+        # 기록된 surface 는 물려받은 값일 수 있어 알림 대상으로 믿지 않음 → 프로세스 tty 로 찾은 탭에 보냄
+        surface = locate_surface(s)
+        if surface and not s.surface:
+            with conn:
+                conn.execute("UPDATE agent_session SET cmux_surface = ? WHERE session_id = ?", (surface, s.session_id))
+            s.surface = surface
+            tried.append(t("cmux 탭 찾음"))
+    if not alive:
+        # cmux 가 쉬는 에이전트를 재워(hibernate) 프로세스가 없을 수 있음 → 그 탭에서 다시 살림
+        if surface and adapters.cmux_locate(surface) and cmux_unhibernate(surface):
+            tried.append(t("cmux 잠든 탭 깨움"))
+        return tried
+    notice = adapters.herdr_notice(s.session_id, count)
+    if surface and adapters.cmux_message(surface, notice):
+        tried.append(t("cmux 알림"))
+    if terminal_on(conn):
+        if surface and cmux_paste(surface, notice):
+            tried.append(t("터미널 입력"))
+        else:
+            info = adapters.herdr_agents().get(s.session_id)
+            if info and info.get("agent_status") == "idle" and \
+                    run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None:
+                tried.append(t("herdr 입력"))
+    return tried
+
+
+def _watch(conn, kind: str, ref: str):
+    return conn.execute("SELECT since, attempts, attempt_at, alerted_at, tried FROM watchdog WHERE kind = ? AND ref = ?",
+                        (kind, ref)).fetchone()
+
+
+def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float) -> None:
+    """메시지를 보낸 세션(사람·채널·stoner 말고)에도 알림. 채널 알림과 겹치지 않게 깨우지 않음 (다음 hook 에서 받음)."""
+    marks = ",".join("?" * len(msg_ids))
+    senders = {r[0] for r in conn.execute(
+        f"SELECT DISTINCT m.sender FROM message m JOIN agent_session s ON s.session_id = m.sender "
+        f"WHERE m.id IN ({marks})", msg_ids)} - {target}
+    for sender in sorted(senders):
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sender, body=text, now=now,
+                     reply_to=msg_ids[0])
+
+
+def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), log=lambda *_: None) -> list[Alert]:
+    """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
+    live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
+    wake_sec, alert_sec, stall_sec, busy_sec = (setting(conn, k) for k in SETTINGS)
+    alerts: list[Alert] = []
+    pending = undelivered(conn, now, exclude)
+    for sid, since, alerted_at in conn.execute("SELECT ref, since, alerted_at FROM watchdog WHERE kind = 'wake'").fetchall():
+        if sid in pending or sid in exclude:
+            continue
+        with conn:
+            conn.execute("DELETE FROM watchdog WHERE kind = 'wake' AND ref = ?", (sid,))
+        took = conn.execute("SELECT 1 FROM delivery WHERE session_id = ? AND delivered_at >= ?", (sid, since)).fetchone()
+        if alerted_at and took and (s := load_session(conn, sid)):  # 만료로 빠진 것은 회복이 아님
+            alerts.append(Alert(t("✅ {name} 가 메시지를 가져감", name=s.name), None))
+    ids = None
+    for sid, msgs in pending.items():
+        oldest = msgs[0][1]
+        if now - oldest < wake_sec:
+            continue  # 대기자는 3초마다 봄 → 그 안에 가져가는 게 보통
+        s = load_session(conn, sid)
+        if not s or s.continued_in:
+            continue
+        w = _watch(conn, "wake", sid)
+        if w and w[3]:
+            if msgs[-1][1] <= w[3]:
+                continue  # 이미 알림
+            # 알린 뒤 새 메시지가 옴 → 처음부터 다시 깨우기·알림 (옛 메시지가 남아 있어도 세션 단위로 막지 않음)
+            with conn:
+                conn.execute("UPDATE watchdog SET attempts = 0, attempt_at = NULL, alerted_at = NULL, tried = NULL "
+                             "WHERE kind = 'wake' AND ref = ?", (sid,))
+            w = (w[0], 0, None, None, None)
+        if ids is None:
+            if live is None:
+                from stoner import agents
+                live = agents.live_sessions()
+            ids = store.live_ids(conn, live)
+        alive = store.is_live(live, ids, s.agent, sid, s.ended_at, s.pid)
+        surf = locate_surface(s) if alive else None  # 기록된 surface 는 다른 탭일 수 있음
+        scr = screen(surf) if surf else None
+        if alive and busy(s, now, busy_sec, scr):
+            continue
+        if w is None:
+            with conn:
+                conn.execute("INSERT INTO watchdog (kind, ref, since, attempts) VALUES ('wake', ?, ?, 0)", (sid, oldest))
+            w = (oldest, 0, None, None, None)
+        _, attempts, attempt_at, _, tried = w
+        if attempts < WAKES and (attempts == 0 or now - attempt_at >= wake_sec):
+            done = wake(conn, s, len(msgs), alive)
+            if not alive and not done:
+                attempts = WAKES  # 살릴 수단 없음 → 바로 알림
+            else:
+                attempts += 1
+            seen = (tried or "").split(", ") + done  # 같은 수단을 두 번 써도 한 번만 적음
+            tried = ", ".join(dict.fromkeys(x for x in seen if x)) or None
+            with conn:
+                conn.execute("UPDATE watchdog SET attempts = ?, attempt_at = ?, tried = ? WHERE kind = 'wake' AND ref = ?",
+                             (attempts, now, tried, sid))
+            log(t("watchdog: {sid} 깨우기 {n}회차 → {tried}", sid=sid[:8], n=attempts, tried=", ".join(done) or "-"))
+            attempt_at = now
+            if attempts < WAKES:
+                continue
+        if attempts < WAKES or (alive and now - attempt_at < alert_sec):
+            continue
+        if not alive:
+            hint = t("할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})", sid=sid)
+        elif terminal_on(conn):
+            hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기")
+        else:
+            hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (자동 입력 허용)")
+        text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
+                 name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
+                 reason=reason(s, alive, now), tried=tried or t("깨울 수단 없음"), hint=hint)
+        with conn:
+            conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = 'wake' AND ref = ?", (now, sid))
+            _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
+        alerts.append(Alert(text, msgs[0][0]))
+    if stall_sec > 0:
+        alerts.extend(_stalled(conn, now, stall_sec, exclude))
+    return alerts
+
+
+def _stalled(conn, now: float, stall_sec: float, exclude) -> list[Alert]:
+    """전달됐는데 확인(ack)·답·상태 변경이 없는 handoff. 메시지마다 한 번."""
+    rows = conn.execute(
+        "SELECT m.id, m.to_value, d.delivered_at FROM message m "
+        "JOIN delivery d ON d.message_id = m.id AND d.session_id = m.to_value "
+        "WHERE m.to_type = 'session' AND m.kind = 'handoff' AND m.state = 'submitted' AND d.acked_at IS NULL "
+        "AND d.delivered_at <= ?1 AND m.created_at > ?2 "
+        "AND NOT EXISTS (SELECT 1 FROM message r WHERE r.reply_to = m.id AND r.sender = m.to_value) "
+        "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.kind = 'stall' AND w.ref = m.id)",
+        (now - stall_sec, now - WINDOW)).fetchall()
+    alerts = []
+    for mid, sid, delivered in rows:
+        if sid in exclude:
+            continue
+        s = load_session(conn, sid)
+        text = t("⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음", name=s.name if s else sid[:8], id=mid,
+                 min=int((now - delivered) // 60))
+        with conn:
+            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES ('stall', ?, ?, 0, ?)",
+                         (mid, delivered, now))
+            _tell_senders(conn, [mid], sid, text, now)
+        alerts.append(Alert(text, mid))
+    return alerts
+
+
+def prune(conn: sqlite3.Connection, now: float) -> None:
+    with conn:
+        conn.execute("DELETE FROM watchdog WHERE since < ?", (now - 2 * WINDOW,))

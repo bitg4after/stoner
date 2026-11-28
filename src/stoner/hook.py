@@ -1,0 +1,262 @@
+"""에이전트 hook 진입점. 어떤 오류도 에이전트를 막으면 안 되므로 항상 exit 0. 출력은 대기 메시지 주입 JSON 뿐.
+에이전트 도구 호출마다 실행되므로, 자주 안 쓰는 모듈(agents·adapters·mailbox·subprocess)은 필요할 때만 불러옴."""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+from stoner import store
+
+PATH_KEYS = {"cwd", "workdir", "path", "file_path", "notebook_path", "new_cwd", "old_cwd"}
+ABS_PATH_RE = re.compile(r"(?:(?<=\s)|(?<=^)|(?<=[='\"(]))(~/|/Users/|/private/|/tmp/|/Volumes/)[^\s'\"`;|&<>()]*")
+PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+GH_PR_CREATE_RE =re.compile(r"(?:^|[\n;&|(])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b")
+# hookSpecificOutput.additionalContext 를 받는 이벤트 (각 에이전트 공식 문서 기준). Codex 는 Stop 미지원.
+# Claude Stop 도 주입하지 않음: Stop hook 은 async 라 출력이 대화에 안 들어감. 여기서 '전달됨' 으로 표시하면
+# 턴 끝 무렵 온 메시지를 깨우기 대기자(hook-wait)가 '이미 전달됨' 으로 보고 안 깨움 → 세션이 못 본 채 쉼
+INJECT_EVENTS = {
+    "claude": {"SessionStart", "UserPromptSubmit", "PostToolUse"},
+    "codex": {"SessionStart", "UserPromptSubmit", "PostToolUse"},
+}
+
+
+def worktree_root(path: Path) -> Path | None:
+    """가장 가까운 .git(파일 또는 디렉터리)이 있는 상위 디렉터리. 존재하지 않는 경로(새 파일)는 존재하는 상위부터 탐색."""
+    p = path
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    if p.is_file():
+        p = p.parent
+    home = Path.home()
+    while p != p.parent and p != home:
+        if (p / ".git").exists():
+            return p
+        p = p.parent
+    return None
+
+
+def candidate_paths(payload: dict) -> list[Path]:
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    found: list[Path] = [cwd]
+
+    def add(raw: str) -> None:
+        p = Path(os.path.expanduser(raw))
+        found.append(p if p.is_absolute() else cwd / p)
+
+    def walk(value, key=None) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, key)
+        elif isinstance(value, str):
+            if key in PATH_KEYS and value:
+                add(value)
+            for m in ABS_PATH_RE.finditer(value):
+                add(m.group(0))
+            for m in PATCH_FILE_RE.finditer(value):
+                add(m.group(1).strip())
+
+    walk(payload.get("tool_input"))
+    for key in ("new_cwd", "old_cwd"):
+        if payload.get(key):
+            add(payload[key])
+    return found
+
+
+def work_paths(payload: dict) -> list[Path]:
+    """candidate_paths 중 '그 worktree 에서 작업함' 으로 볼 경로: 작업 위치(cwd), 파일 수정 도구의 대상, patch 대상.
+    명령에 경로가 나오거나 파일을 읽기만 한 것은 참고로만 봄 (다른 작업을 하다 잠깐 들여다본 worktree 를 구분하려고)."""
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    found: list[Path] = [cwd]
+    if payload.get("new_cwd"):
+        found.append(Path(os.path.expanduser(payload["new_cwd"])))
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, dict) and payload.get("tool_name") in WRITE_TOOLS:
+        found += [Path(os.path.expanduser(tool_input[k])) for k in ("file_path", "notebook_path")
+                  if isinstance(tool_input.get(k), str) and tool_input[k]]
+    stack = [tool_input]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack += value.values()
+        elif isinstance(value, list):
+            stack += value
+        elif isinstance(value, str):
+            found += [Path(os.path.expanduser(m.group(1).strip())) for m in PATCH_FILE_RE.finditer(value)]
+    return [p if p.is_absolute() else cwd / p for p in found]
+
+
+def agent_pid(agent: str) -> int | None:
+    """hook 프로세스의 조상 중 에이전트 프로세스를 찾음 (중간에 sh 가 끼어 있음)."""
+    from stoner.proc import run
+    pid = os.getppid()
+    for _ in range(6):
+        out = run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], timeout=3)
+        if not out:
+            return None
+        ppid, _, comm = out.strip().partition(" ")
+        name = Path(comm.strip()).name
+        # Claude 백그라운드 세션은 프로세스 이름이 "claude bg-spare" 처럼 바뀌어 있음
+        if name == agent or name.startswith(agent + " "):
+            return pid
+        pid = int(ppid)
+        if pid <= 1:
+            return None
+    return None
+
+
+def agent_version(agent: str, pid: int | None) -> str | None:
+    from stoner import agents
+    from stoner.proc import run
+    if agent == "claude" and os.environ.get("CLAUDE_CODE_EXECPATH"):
+        m = agents.VERSION_RE.search(os.environ["CLAUDE_CODE_EXECPATH"])
+        if m:
+            return m.group(0)
+    if pid:
+        comm = run(["ps", "-o", "comm=", "-p", str(pid)], timeout=3)
+        if comm:
+            return agents._version(comm.strip())
+    return None
+
+
+def created_prs(payload: dict) -> list[str]:
+    """PR 을 만드는 도구 호출(gh pr create, GitHub MCP create_pull_request)의 결과에서 PR URL 추출."""
+    if payload.get("hook_event_name") != "PostToolUse":
+        return []
+    # 셸 명령에서 실제로 실행되는 위치(줄 처음, && ; | 뒤)의 gh pr create 만 봄.
+    # 파일 내용·스크립트 문자열·grep 패턴에 든 같은 글자는 PR 생성이 아님
+    tool_input = payload.get("tool_input") or {}
+    command = tool_input.get("command") or tool_input.get("cmd") or "" if isinstance(tool_input, dict) else ""
+    command = command if isinstance(command, str) else "\n".join(map(str, command))
+    response = payload.get("tool_response") or ""
+    if "create_pull_request" in (payload.get("tool_name") or ""):
+        return sorted(set(PR_URL_RE.findall(json.dumps(response, ensure_ascii=False))))
+    if not GH_PR_CREATE_RE.search(command):
+        return []
+    # gh pr create 는 만든 PR 주소 한 줄만 따로 찍음. 주소만 있는 줄 중 마지막 하나만 셈
+    # (같은 명령의 다른 출력 — PR 목록·본문에 든 주소 — 은 세지 않음. 대화 기록에는 그 뒤에 안내 줄이 붙기도 함)
+    text = response.get("stdout") or "" if isinstance(response, dict) else str(response)
+    last = next((line.strip() for line in reversed(text.splitlines()) if PR_URL_RE.fullmatch(line.strip())), None)
+    return [last] if last else []
+
+
+def _may_have_mail(conn, session_id: str, now: float) -> bool:
+    """이 세션이 받을 수도 있는 메시지가 있는지. 없으면 mailbox 를 불러오지 않음 (hook 의 대부분이 여기서 끝남).
+    수신자 규칙은 mailbox._matches 와 같게 SQL 로 판정하되, 티켓은 경로에 키가 들어 있는지(LIKE)로 넉넉하게 봄.
+    정확한 판정은 mailbox.pending_for 가 다시 함."""
+    return conn.execute(
+        "SELECT 1 FROM message m WHERE (m.expires_at IS NULL OR m.expires_at > ?2) AND m.sender != ?1 "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?1) AND ("
+        " m.to_type = 'broadcast'"
+        " OR (m.to_type = 'session' AND m.to_value = ?1)"
+        " OR (m.to_type = 'agent' AND m.to_value = (SELECT agent FROM agent_session WHERE session_id = ?1))"
+        " OR (m.to_type IN ('worktree', 'ticket') AND EXISTS (SELECT 1 FROM session_worktree sw"
+        "     LEFT JOIN worktree w ON w.path = sw.worktree_path WHERE sw.session_id = ?1 AND ("
+        "     sw.worktree_path = m.to_value OR w.work_unit_id = m.to_value"
+        "     OR (m.to_type = 'ticket' AND instr(sw.worktree_path, m.to_value) > 0))))"
+        ") LIMIT 1",
+        (session_id, now)).fetchone() is not None
+
+
+RETRY_PID_EVENTS = ("SessionStart", "UserPromptSubmit")
+UPDATE_NOTICE_EVERY = 24 * 3600
+
+
+def _update_notice(conn, now: float) -> str | None:
+    """업데이트가 있으면 세션 시작 때 에이전트에게 알림. 여러 세션에 반복되지 않게 하루 한 번만.
+    hook 은 빨라야 해서 원격은 보지 않고 updates.check 가 저장한 결과만 읽음."""
+    behind = int(store.get_setting(conn, "update_behind", "") or 0)
+    if behind <= 0 or now - int(store.get_setting(conn, "update_notified_at", "") or 0) < UPDATE_NOTICE_EVERY:
+        return None
+    store.set_setting(conn, "update_notified_at", str(int(now)))  # Rust hook 과 같은 모양 (정수 초)
+    from stoner import shared
+    return shared.text("hook.update", n=behind)
+
+
+def handle(agent: str, payload: dict, now: float) -> str | None:
+    """기록 후, 주입 가능한 이벤트면 대기 메시지를 hook 출력 JSON 으로 반환."""
+    session_id = payload.get("session_id")
+    if not session_id:
+        return None
+    event = payload.get("hook_event_name", "")
+    if event == "PreToolUse":  # 도구 제한 판정만 (기록은 PostToolUse 에서)
+        from stoner import guard
+        return guard.check(payload)
+    roots = {r for r in (worktree_root(p) for p in candidate_paths(payload)) if r}
+    worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
+    conn = store.connect()
+    with conn:
+        state = store.session_state(conn, session_id)
+        if state is None:
+            from stoner import agents
+            pid = agent_pid(agent)
+            store.insert_session(
+                conn, session_id, agent, agent_version(agent, pid), agents.env_stack(dict(os.environ)),
+                payload.get("cwd"), pid, now,
+            )
+        elif event != "SessionEnd" and not state[2] and (
+                state[0] is not None or (state[1] and not store._alive(state[1]))
+                or (state[1] is None and event in RETRY_PID_EVENTS)):
+            # 끈 세션을 같은 ID 로 다시 열면(resume) 종료 기록과 옛 pid 가 남아 있어서 되살림.
+            # 다른 세션으로 합쳐진 옛 세션(continued_in)은 되살리지 않음.
+            # 에이전트 프로세스를 못 찾은 세션(pid 없음)은 다시 찾기를 프롬프트·세션 시작 때만 함:
+            # 도구 호출마다 찾으면 그때마다 ps 를 최대 6번 띄움
+            store.revive_session(conn, session_id, agent_pid(agent))
+        elif state[2] and event == "UserPromptSubmit":
+            # 백그라운드로 옮겨 새 ID 로 이어진 뒤 옛 ID 로는 프롬프트가 안 옴 → 오면 옛 ID 를 다시 열어 쓰는 것
+            store.reopen_continued(conn, session_id, agent_pid(agent))
+        store.touch_session(conn, session_id, now, prompt=event == "UserPromptSubmit", ended=event == "SessionEnd",
+                            socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
+                            # cmux 안에서 뜬 에이전트의 surface. top 의 cmux 이동에 씀 (물려받은 값일 수 있어 알림은 adapters.cmux_surface_of)
+                            cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
+        store.touch_worktrees(conn, session_id, roots, now, worked)
+        for url in created_prs(payload):
+            conn.execute("INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)", (session_id, url, now))
+        if event in ("UserPromptSubmit", "SessionEnd"):
+            from stoner import adapters
+            adapters.stop_waiter(conn, session_id)
+        context = []
+        # Codex 는 MCP 서버·셸에 자기 세션 ID 를 알려 주지 않아서, 메시지 도구에 넘길 값을 대화에 직접 알려 줌
+        if agent == "codex" and event == "SessionStart":
+            from stoner import shared
+            launch_id = os.environ.get("STONER_LAUNCH_ID")
+            if launch_id and payload.get("cwd") and payload.get("source", "startup") == "startup":
+                store.claim_codex_launch(conn, launch_id, session_id, payload["cwd"], now)
+            context.append(shared.text("hook.codex_session", session_id=session_id))
+        if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (notice := _update_notice(conn, now)):
+            context.append(notice)
+        if event in INJECT_EVENTS.get(agent, ()) and _may_have_mail(conn, session_id, now):
+            from stoner import mailbox
+            pending = mailbox.pending_for(conn, session_id, now)
+            if pending:
+                mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "hook-inject", now)
+                context.append(mailbox.render(pending, conn))
+    conn.close()
+    if not context:
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n\n".join(context)}},
+                      ensure_ascii=False)
+
+
+def main(agent: str) -> None:
+    if os.environ.get("STONER_NO_RECORD"):  # stoner 가 직접 띄운 에이전트(report 요약 등)는 기록하지 않음
+        sys.exit(0)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        output = handle(agent, payload, time.time())
+        if output:
+            print(output)
+    except Exception:
+        import traceback
+        from stoner.channels import redact
+        log = store.db_path().parent / "hook-errors.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(redact(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {agent}\n{traceback.format_exc()}"))
+    sys.exit(0)

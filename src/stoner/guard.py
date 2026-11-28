@@ -1,0 +1,491 @@
+"""다른 사람이 보낸 요청을 받은 세션의 도구 사용 제한 (규격: docs/spec/relay-v1.md#받은-세션-제한).
+
+사용자가 승인한 peer 요청이 세션에 전달되면 그 세션에 표시(session_guard)가 붙고, 그 세션이 보낸 메시지와
+그 메시지를 받은 세션으로 따라감 (store.SCHEMA 의 guard_* trigger). 표시가 붙은 세션의 도구 호출은 Claude PreToolUse hook 에서:
+비밀값 읽기는 막고(deny), 외부로 내보내기·되돌리기 어려운 일·에이전트 지시·자동 실행 파일 쓰기는 사용자 확인(ask)을 받음.
+표시와 상관없이 모든 세션에는 stoner 자기 보호(self_protect)만 적용: stoner DB·설정, 설치된 코드·실행 파일·launchd 등록을
+건드리거나 listen 을 다시 띄우고 그 환경변수를 바꾸거나 키체인의 채널 토큰(stoner.*)을 다루면 사용자 확인(ask).
+dispatcher 세션은 사람이 원격이라 확인 창을 누를 수 없으므로 ask 대신 deny 와 다른 방법 안내를 돌려줌.
+stoner 데이터 폴더(DB·로그)는 dispatcher 도 직접 못 엶. 대신 기록을 읽는 stoner 명령(stoner query·stoner log --file:
+허용한 표만·비밀값 가림)은 dispatcher 만 확인 없이 쓰고, 다른 세션은 표시가 붙었으면 차단·아니면 확인.
+Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령의 본문·heredoc 글은 빼고 그 안의 $(…)·변수는 남김).
+명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임."""
+import json
+import re
+import shlex
+import time
+from pathlib import Path
+
+from stoner import i18n, shellscan, store
+
+_EN = {
+    "차단 (다른 사람의 요청을 받은 세션): {what}": "Blocked (this session received another person's request): {what}",
+    "비밀값 읽기": "reading secrets",
+    "stoner 데이터 읽기·쓰기": "reading or writing stoner data",
+    "발신자 바꾸기": "changing the sender",
+    "인터프리터 한 줄 실행": "inline interpreter code",
+    "worktree 밖 경로": "path outside the worktree",
+    "사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}":
+        "Needs your confirmation (this session received another person's request): {what}",
+    "보호 표시는 사용자만 풀 수 있음": "only the user can lift the guard",
+    "외부로 내보내기": "sending data out",
+    "되돌리기 어려운 작업": "hard-to-undo action",
+    "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
+    "stoner 설정 변경": "changing stoner settings",
+    "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
+    "stoner 데이터": "stoner data",
+    "실행 등록": "registering a run",
+    "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
+    "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
+    "stoner 설치 코드·실행 파일·launchd 등록": "installed stoner code, launcher or launchd registration",
+    "보호 중인 세션 없음": "no guarded sessions",
+    "보호 중인 세션 (다른 사람의 요청 또는 Slack relay 로 받은 요청):":
+        "Guarded sessions (received another person's request or a request via the Slack relay):",
+    "차단 (Slack relay 로 받은 요청이라 보호 중인 세션): {what}":
+        "Blocked (guarded because this session got its request via the Slack relay): {what}",
+    "사용자 확인 필요 (Slack relay 로 받은 요청이라 보호 중인 세션): {what}":
+        "Needs your confirmation (guarded because this session got its request via the Slack relay): {what}",
+    "풀기: stoner guard --off <세션 ID|all>": "lift: stoner guard --off <session id|all>",
+    "보호 해제: {n}개 세션": "guard lifted: {n} session(s)",
+    "dispatcher 세션이라 확인 창 대신 거부함 (사용자가 원격이라 창을 누를 수 없음). 다른 방법: "
+    "조회는 stoner inbox --all · stoner status · stoner who · stoner search, "
+    "설정·데이터 변경이나 확인이 필요한 일은 채널로 사용자 확인을 받은 뒤 작업 세션에 넘길 것 "
+    "(stoner send --kind handoff --to new). 지시서는 작업 폴더 .brief/ 에.":
+        "Denied instead of a confirmation prompt because this is the dispatcher (the user is remote and cannot answer it). "
+        "Instead: query with stoner inbox --all · stoner status · stoner who · stoner search; for setting or data "
+        "changes or anything needing confirmation, get the user's OK on the channel and hand it to a working session "
+        "(stoner send --kind handoff --to new). Put briefs in the work folder's .brief/.",
+    "stoner 기록은 파일·DB 를 직접 열지 말고 명령으로: stoner log --msg <id> (배달·깨우기·답장) · stoner log --delivery · "
+    "stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
+    "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)":
+        "Read stoner records with commands, not by opening the files or DB: stoner log --msg <id> (delivery, wakes, replies) · "
+        "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx, confirmed block) · "
+        "stoner query \"SELECT …\" (read-only; readable tables: stoner query --tables)",
+}
+t = i18n.translator(_EN)
+
+DENY, ASK = "deny", "ask"
+RELAY = "relay"  # 사람 ID 대신 붙는 표시: relay 로 온 사용자 본인 명령 (relay 응답은 위조될 수 있음, ingress.RELAY_GUARD)
+
+# ---------- A. 비밀값 ----------
+_HOME_SECRETS = (".aws", ".ssh", ".gnupg", ".kube/config", ".docker/config.json", ".netrc", ".git-credentials",
+                 ".npmrc", ".pypirc", ".config/gh", ".claude/.credentials", ".codex/auth.json")
+_SECRET_NAME = re.compile(
+    r"^(?:\.env(?:\.(?!example$|sample$|template$|dist$)[\w.-]+)?"
+    r"|(?:\w+[_.-])?credentials?(?:\.(?:json|ya?ml|toml|txt|csv|ini))?"
+    r"|(?:client_)?secrets?(?:\.(?:json|ya?ml|toml|txt|env|ini))?"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|.+\.(?:pem|key|p12|pfx|keystore|jks))$", re.I)
+_SECRET_CMD = re.compile(
+    r"\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export)\b"
+    r"|\bgh\s+auth\s+(?:token|status\b[^\n;|&]*(?:-t\b|--show-token))"
+    r"|\baws\s+(?:configure\s+(?:get|export-credentials)|secretsmanager\s+get-secret-value"
+    r"|ssm\s+get-parameters?\b[^\n;|&]*--with-decryption|sts\s+get-session-token)"
+    r"|\bkubectl\s+(?:get|describe)\s+secrets?\b|\bop\s+(?:read|item\s+get)\b"
+    r"|(?:^|[\n;&|(]\s*)(?:printenv|env|export\s+-p|set)\s*(?:$|[\n;&|)])"
+    r"|\$\{?\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)\w*")
+
+# ---------- B·C. 외부로 내보내기 · 되돌리기 어려운 일 ----------
+_OUTBOUND = re.compile(
+    r"\bgit\s+push\b|\bgh\s+(?:pr\s+(?:create|merge|comment|review|edit|close|ready)|issue\s+(?:create|comment|edit|close)"
+    r"|release\s+(?:create|upload|edit)|gist\s+create|repo\s+(?:create|delete|edit)|secret\s+set|workflow\s+run)\b"
+    r"|\bgh\s+api\b[^\n;|&]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--field|--raw-field|--input)"
+    r"|\bcurl\b[^\n;|&]*(?:\s-d|\s--data|\s-F\s|\s--form|\s-T\s|\s--upload-file|\s--json|-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s+(?:POST|PUT|PATCH|DELETE))"
+    r"|\bwget\b[^\n;|&]*--(?:post-data|post-file|method|body-data|body-file)"
+    r"|\b(?:scp|sftp|nc|ncat|netcat|socat|ftp)\s|\brsync\b[^\n;|&]*\s[\w.@-]+:"
+    r"|\baws\s+s3\s+(?:cp|sync|mv)\b|\baws\s+s3api\s+put-object\b|\bdocker\s+push\b|\bnpm\s+publish\b"
+    r"|\btwine\s+upload\b|\buv\s+publish\b|\bcargo\s+publish\b"
+    r"|\b(?:twg|acli)\b[^\n;|&]*\b(?:create|update|transition|delete|comment|link|assign|edit)\b"
+    r"|\|\s*(?:ba|z|da)?sh\b|\beval\s|\bbase64\s+(?:-d|--decode|-D)\b", re.I)
+_IRREVERSIBLE = re.compile(
+    r"\brm\s+(?:-\w*[rR]\w*\s+)+(?:[^\n;|&]*\s)?(?:/|~|\$HOME|\.\.)"
+    r"|\bgit\s+(?:reset\s+--hard|branch\s+-D|clean\s+-\w*f|checkout\s+--\s+\.|stash\s+(?:drop|clear)|worktree\s+remove\s+--force)"
+    r"|\bkubectl\s+(?:apply|delete|patch|replace|scale|rollout|edit|create|annotate|label)\b"
+    r"|\bterraform\s+(?:apply|destroy|import|state\s+(?:rm|mv))\b|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b"
+    r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
+_STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset))\b")
+_STONER_UNGUARD = re.compile(r"\bstoner\s+guard\b[^\n;|&]*--off\b")
+# 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
+# 실제 호출 시점이 아니라 hook 이 보는 명령 글자로 막음
+_STONER_RUN = re.compile(r"\bstoner\s+run\s+request\b")
+# 모든 세션에 적용 (표시 없어도): 신뢰 판정(허용 사용자·승인 상태·실행 명령)이 같은 사용자 권한으로 쓸 수 있는 DB 값이라,
+# 세션 하나가 DB·설정을 고치면 권한 확인 창 밖(다른 세션·외부 채널·launchd 의 listen)으로 번짐 (보안 #14)
+_STONER_SELF = re.compile(r"\bstoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
+                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault))\b")  # agentnet: 키·체인·승인을 바꾸는 명령
+_DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
+# DB·로그 내용을 읽어 주는 stoner 명령 (query.py·trail.tail). dispatcher 가 아닌 세션: 표시가 붙었으면 차단, 아니면 확인
+_STONER_DATA_READ = re.compile(r"\bstoner\s+(?:query\b|log\b[^\n;|&]*?\s--file\b)")
+# launchd 로 도는 listen 을 다시 띄우거나 그 환경변수를 바꾸는 것: 파일을 고치지 않고도 listen 이 다른 주소·코드로 뜨게 됨
+# (launchctl setenv 는 그 뒤에 뜨는 모든 launchd 프로세스에 들어감)
+_LISTEN_CONTROL = re.compile(r"\bstoner\s+listen\b[^\n;|&]*--restart\b|\blaunchctl\s+(?:setenv|unsetenv)\b"
+                             r"|\blaunchctl\s+\S+[^\n;|&]*\bdev\.stoner\.")
+# stoner 채널 토큰(키체인 stoner.*)을 읽거나 바꾸는 것: 토큰이 있으면 봇으로 승인 요청 글을 고치거나 다른 봇으로 바꿔 끼울 수 있음
+# (사용자 승인 원격 실행 재리뷰 2026-11-27 G). 키체인 전체를 내보내는 명령도 같음. 표시가 붙은 세션은 _SECRET_CMD 가 이미 막음
+_STONER_KEYCHAIN = re.compile(r"\bsecurity\s+[\w-]+\b[^\n;|&]*\bstoner\.\w|\bsecurity\s+(?:dump-keychain|export)\b")
+LAUNCHD_PREFIX = "dev.stoner."  # install.py 의 launchd 등록 이름 (sync·listen·watchdog)
+# 표시가 붙은 세션의 발신자 바꾸기 (보안 #15): 발신자로 표시를 따라 붙이므로 --from·세션 환경변수를 바꾸면 표시가 끊김
+_STONER_SEND = re.compile(r"\bstoner\s+send\b")
+_SENDER_ENV = re.compile(r"\bCLAUDE_CODE_SESSION_ID\b|\benv\s+(?:-\w*[iu]\b|--ignore-environment|--unset)")
+_FROM = re.compile(r"--from(?:=|\s+)(\S+)")
+# 명령 글자에 대상이 드러나지 않는 코드 실행 (경로·명령 판정을 못 함)
+_INLINE_CODE = re.compile(r"\b(?:python[\d.]*|node|ruby|perl|php|deno|bun)(?:\s+-[A-Za-z]+)*?\s+(?:-[A-Za-z]*[ce]|--eval)\b"
+                          r"|\bosascript\b|\bswift\s+-e\b")
+PENDING_SEC = 10  # 표시가 붙은 세션이 stoner 를 부른 뒤 이 안에 생긴 메시지는 발신자와 상관없이 표시 (store guard_on_pending)
+
+# ---------- D. 에이전트 지시·자동 실행 파일 ----------
+_INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc", ".gitconfig",
+                      ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile"}
+_INSTRUCTION_DIRS = ("/.claude/", "/.codex/", "/.gemini/", "/.git/hooks/", "/Library/LaunchAgents/", "/.config/fish/")
+_WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+_READ_TOOLS = ("Read", "Grep", "Glob", "NotebookRead", "LS")
+_LIST_TOOLS = ("Glob", "LS")  # 파일 이름만 봄
+# 이름·크기만 보는 명령: 파일 내용을 읽거나 쓰지 않아서 stoner 데이터 폴더여도 확인 안 함.
+# 명령 치환·리다이렉트·파이프(`| xargs cat`)·`&` 가 섞이면 내용을 읽거나 쓸 수 있으므로 해당 안 됨. /dev/null·fd 로 보내는 출력은 무시
+_LIST_ONLY = re.compile(r"\s*(?:ls|stat|du|tree)(?:\s|$)")
+_NULL_REDIRECT = re.compile(r"\d?>\s*/dev/null|\d?>&\d")
+_SEGMENT = re.compile(r"&&|\|\||[;\n]")
+_SHELL_WRITE = re.compile(r">|\btee\b|\bsed\s+-i|\b(?:cp|mv|ln|rm|install|touch|truncate|chmod|perl|python3?|ruby|node)\b")
+# MCP 도구 이름의 낱말에 이런 말이 있으면 바깥에 쓰는 도구로 봄 (stoner 자체 MCP 는 stoner 의 받는 사람 정책을 따름)
+_MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "publish", "transition", "add", "upload",
+              "write", "merge", "push", "comment", "share", "schedule", "apply", "execute", "run", "trigger", "invite",
+              "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
+SAFE_MCP = "remote_safe_mcp"  # _MCP_WRITE 판정을 건너뛸 MCP 도구 이름 (쉼표로, 이름 전체 일치. 예: "mcp__x__execute_code")
+
+
+def _home() -> Path:
+    return Path.home()
+
+
+def _norm(raw: str, cwd: str | None) -> Path:
+    raw = raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))
+    p = Path(raw).expanduser()
+    if not p.is_absolute() and cwd:
+        p = Path(cwd) / p
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return p
+
+
+def _protected_dirs() -> list[Path]:
+    home = _home()
+    dirs = [home / s for s in _HOME_SECRETS] + [store.stoner_home(), store.data_dir()]
+    return [d.resolve() if d.exists() else d for d in dirs]
+
+
+def _reports(path: Path) -> bool:
+    """stoner report 폴더: 채널로 보내려고 만든 결과물이라 보호하지 않음 (dispatcher 의 report 저장·첨부)."""
+    d = store.data_dir() / "reports"
+    return _under(path, d.resolve() if d.exists() else d)
+
+
+def secret_path(path: Path) -> bool:
+    return _secret_label(path) is not None
+
+
+def _secret_label(path: Path) -> str | None:
+    """표시 세션이 읽고 쓰면 막을 경로의 사유. stoner 폴더는 비밀값이 아니라(토큰은 키체인) 대화 원문·실행 설정이라 따로 표시."""
+    if _reports(path):
+        return None
+    s = str(path)
+    for d in _protected_dirs():
+        if s == str(d) or s.startswith(str(d) + "/") or (d.name.startswith(".credentials") and s.startswith(str(d))):
+            return t("stoner 데이터 읽기·쓰기") if d in _stoner_dirs() else t("비밀값 읽기")
+    return t("비밀값 읽기") if _SECRET_NAME.match(path.name) else None
+
+
+def _stoner_dirs() -> list[Path]:
+    return [d.resolve() if d.exists() else d for d in (store.stoner_home(), store.data_dir())]
+
+
+def instruction_path(path: Path) -> bool:
+    s = str(path)
+    return path.name in _INSTRUCTION_NAMES or any(d in s for d in _INSTRUCTION_DIRS) or s.endswith("/.git/config")
+
+
+def _words(command: str) -> list[str]:
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()")
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return command.split()
+
+
+def _path_words(command: str) -> list[str]:
+    """명령 안에서 경로처럼 보이는 낱말 (옵션 값 `--x=경로` 도 포함)."""
+    out = []
+    for w in _words(command):
+        w = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+        if w and not w.startswith("-") and ("/" in w or "." in w or w.startswith("~")):
+            out.append(w)
+    return out
+
+
+def _spoofs_sender(command: str, session_id: str | None) -> bool:
+    if not _STONER_SEND.search(command):
+        return False
+    return bool(_SENDER_ENV.search(command)) or any(
+        (f.strip("'\"") != session_id) for f in _FROM.findall(command))
+
+
+def _bash(command: str, cwd: str | None, session_id: str | None = None,
+          dispatcher: bool = False) -> tuple[str, str] | None:
+    # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
+    command = shellscan.executed(command).text
+    if _STONER_UNGUARD.search(command):
+        return DENY, t("보호 표시는 사용자만 풀 수 있음")
+    if _spoofs_sender(command, session_id):
+        return DENY, f"{t('발신자 바꾸기')}: {_STONER_SEND.search(command).group(0)} --from·CLAUDE_CODE_SESSION_ID"
+    paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
+    if hit := next(((w, label) for w, p in paths if (label := _secret_label(p))), None):
+        return DENY, f"{hit[1]}: {hit[0]}"
+    if not dispatcher and (m := _STONER_DATA_READ.search(command)):
+        return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
+    if m := _SECRET_CMD.search(command):
+        return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
+    if m := _OUTBOUND.search(command):
+        return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+    if m := _IRREVERSIBLE.search(command):
+        return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
+    if m := _STONER_RUN.search(command):
+        return DENY, f"{t('실행 등록')}: {m.group(0).strip()}"
+    if m := _STONER_SETTING.search(command):
+        return ASK, f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+    if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if instruction_path(p)), None)):
+        return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
+    if m := _INLINE_CODE.search(command):
+        return ASK, f"{t('인터프리터 한 줄 실행')}: {m.group(0).strip()}"
+    return None
+
+
+def _tool_paths(tool_input: dict) -> list[str]:
+    return [v for k in ("file_path", "notebook_path", "path") if isinstance(v := tool_input.get(k), str) and v]
+
+
+def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None = None,
+           work_dirs: list[Path] | None = None, safe_mcp: frozenset[str] = frozenset(),
+           dispatcher: bool = False) -> tuple[str, str] | None:
+    """(deny|ask, 이유) 또는 None(그대로 둠). session_id: hook 이 아는 실제 세션 (발신자 바꾸기 판정).
+    work_dirs: 주면 파일 도구가 이 폴더들 밖을 읽고 쓸 때 확인. safe_mcp: 외부로 내보내기 판정을 건너뛸 MCP 도구 이름.
+    dispatcher: 기록을 읽는 stoner 명령(stoner query·log --file)을 그대로 둠."""
+    if not isinstance(tool_input, dict):
+        return None
+    if tool == "Bash":
+        command = tool_input.get("command")
+        return _bash(command, cwd, session_id, dispatcher) if isinstance(command, str) else None
+    if tool == "mcp__stoner__send" and session_id and tool_input.get("session") not in (None, "", session_id):
+        return DENY, f"{t('발신자 바꾸기')}: session={tool_input.get('session')}"
+    paths = [(raw, _norm(raw, cwd)) for raw in _tool_paths(tool_input)]
+    if tool in _READ_TOOLS or tool in _WRITE_TOOLS:
+        if hit := next(((raw, label) for raw, p in paths if (label := _secret_label(p))), None):
+            return DENY, f"{hit[1]}: {hit[0]}"
+    if tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if instruction_path(p)), None)):
+        return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
+    if work_dirs and (tool in _READ_TOOLS or tool in _WRITE_TOOLS) and (
+            hit := next((raw for raw, p in paths if not any(_under(p, d) for d in work_dirs)), None)):
+        return ASK, f"{t('worktree 밖 경로')}: {hit}"
+    if tool.startswith("mcp__") and not tool.startswith("mcp__stoner__") and tool not in safe_mcp:
+        words = re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", tool.rsplit("__", 1)[-1])
+        if _MCP_WRITE & {w.lower() for w in words}:
+            return ASK, f"{t('외부로 내보내기')}: {tool}"
+    return None
+
+
+def _under(path: Path, base: Path) -> bool:
+    s, b = str(path), str(base.resolve() if base.exists() else base)
+    return s == b or s.startswith(b + "/")
+
+
+def _self_data(path: Path) -> bool:
+    if _reports(path):
+        return False
+    db = store.db_path()
+    return _under(path, store.data_dir()) or str(path).startswith(str(db.resolve() if db.exists() else db))
+
+
+def _code_dirs() -> list[Path]:
+    """실행 중인 stoner 코드가 있는 곳: 이 패키지 폴더와 설치 폴더의 소스 링크(<stoner_home>/src → 소스 checkout).
+    링크가 보호 폴더 밖(작업 폴더의 checkout)을 가리키므로 따로 봄."""
+    dirs = [Path(__file__).resolve().parent]
+    src = store.stoner_home() / "src"
+    if src.exists():
+        dirs.append(src.resolve() / "src" / "stoner")
+    return dirs
+
+
+def _launchers() -> set[str]:
+    """launchd 가 띄우는 stoner 실행 파일 (install.schedule_plist 와 같은 순서로 찾음)."""
+    import shutil
+    found = {_home() / ".local/bin/stoner"}
+    if exe := shutil.which("stoner"):
+        found.add(Path(exe))
+    return {str(p) for p in found} | {str(p.resolve()) for p in found if p.exists()}
+
+
+def _install_path(path: Path, raw: str = "", cwd: str | None = None) -> bool:
+    """listen·hook 이 실행하는 것을 바꾸는 경로: 설치된 stoner 코드, launchd 가 띄우는 실행 파일, launchd 등록 파일."""
+    if any(_under(path, d) for d in _code_dirs()):
+        return True
+    if path.name.startswith(LAUNCHD_PREFIX) and _under(path, _home() / "Library/LaunchAgents"):
+        return True
+    plain = Path(raw.replace("$HOME", str(_home())).replace("${HOME}", str(_home()))).expanduser() if raw else path
+    if not plain.is_absolute() and cwd:
+        plain = Path(cwd) / plain
+    return bool({str(path), str(plain)} & _launchers())  # 링크를 따라간 경로와 적힌 그대로의 경로 둘 다
+
+
+def _listing_only(segment: str) -> bool:
+    rest = _NULL_REDIRECT.sub(" ", segment)
+    return bool(_LIST_ONLY.match(rest)) and not re.search(r"[<>`|&]|\$\(", rest)
+
+
+def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool = False) -> str | None:
+    """모든 세션: stoner 데이터·설정·설치 코드를 건드리면 이유 (사용자 확인), 아니면 None.
+    dispatcher: 기록을 읽는 stoner 명령(stoner query·log --file)은 그대로 둠 (파일·DB 를 직접 여는 것은 똑같이 확인)."""
+    if not isinstance(tool_input, dict):
+        return None
+    if tool == "Bash":
+        command = tool_input.get("command")
+        if not isinstance(command, str):
+            return None
+        ran = shellscan.executed(command)  # 메시지 본문·heredoc 글 속 낱말로 확인 창을 띄우지 않게
+        command = ran.text
+        if m := _STONER_UNGUARD.search(command) or _STONER_SELF.search(command):
+            return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+        if not dispatcher and (m := _STONER_DATA_READ.search(command)):
+            return f"{t('stoner 데이터')}: {m.group(0).strip()}"
+        if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
+            return f"{t('stoner 데이터')}: stoner.db"
+        if m := _LISTEN_CONTROL.search(command):
+            return f"{t('stoner listen 다시 띄우기·실행 환경 변경')}: {m.group(0).strip()}"
+        if m := _STONER_KEYCHAIN.search(command):
+            return f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
+        command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
+        paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
+        if hit := next((w for w, p in paths if _self_data(p)), None):
+            return f"{t('stoner 데이터')}: {hit}"
+        if _SHELL_WRITE.search(command) and (
+                hit := next((w for w, p in paths if _under(p, store.stoner_home()) and not _reports(p)), None)):
+            return f"{t('stoner 데이터')}: {hit}"
+        if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if _install_path(p, w, cwd)), None)):
+            return f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
+        return None
+    paths = [(raw, _norm(raw, cwd)) for raw in _tool_paths(tool_input)]
+    if (tool in _READ_TOOLS and tool not in _LIST_TOOLS) or tool in _WRITE_TOOLS:
+        if hit := next((raw for raw, p in paths if _self_data(p)), None):
+            return f"{t('stoner 데이터')}: {hit}"
+    if tool in _WRITE_TOOLS and (
+            hit := next((raw for raw, p in paths if _under(p, store.stoner_home()) and not _reports(p)), None)):
+        return f"{t('stoner 데이터')}: {hit}"
+    if tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if _install_path(p, raw, cwd)), None)):
+        return f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
+    return None
+
+
+DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용자가 원격이라 창을 누를 수 없음). 다른 방법: "
+                   "조회는 stoner inbox --all · stoner status · stoner who · stoner search, "
+                   "설정·데이터 변경이나 확인이 필요한 일은 채널로 사용자 확인을 받은 뒤 작업 세션에 넘길 것 "
+                   "(stoner send --kind handoff --to new). 지시서는 작업 폴더 .brief/ 에.")
+
+
+# dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
+READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로: stoner log --msg <id> (배달·깨우기·답장) · stoner log --delivery · "
+             "stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
+             "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)")
+
+
+def is_dispatcher(conn, *session_ids: str) -> bool:
+    marks = ",".join("?" * len(session_ids))
+    return conn.execute(f"SELECT 1 FROM session_role WHERE role = 'dispatcher' AND session_id IN ({marks})",
+                        session_ids).fetchone() is not None
+
+
+def guarded(conn, session_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM session_guard WHERE session_id = ?", (session_id,)).fetchone() is not None
+
+
+def _calls_stoner(tool: str, tool_input) -> bool:
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    return tool == "mcp__stoner__send" or (tool == "Bash" and isinstance(command, str) and "stoner" in command)
+
+
+def check(payload: dict) -> str | None:
+    """PreToolUse hook. 표시가 붙은 세션이면 판정, 모든 세션에 stoner 자기 보호(self_protect). Claude hook 출력 JSON 또는 None.
+    표시가 붙은 세션이 stoner 를 부르면 guard_pending 에 기록 (발신자를 무엇으로 넣든 표시가 따라가게)."""
+    session_id = payload.get("session_id")
+    if not session_id:
+        return None
+    tool, tool_input, cwd = payload.get("tool_name") or "", payload.get("tool_input") or {}, payload.get("cwd")
+    conn = store.connect()
+    try:
+        sid = store.resolve_session(conn, session_id)
+        marked = guarded(conn, sid)
+        dispatcher = is_dispatcher(conn, sid, session_id)
+        work_dirs = None
+        relay_only = False
+        safe_mcp: frozenset[str] = frozenset()
+        if marked:
+            safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
+            relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
+            work_dirs = [Path(r[0]) for r in conn.execute(
+                "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
+            work_dirs += [Path(cwd)] if isinstance(cwd, str) and cwd else []
+            if _calls_stoner(tool, tool_input):
+                now = time.time()
+                with conn:
+                    conn.execute("DELETE FROM guard_pending WHERE at < ?", (now - 60,))
+                    conn.execute("INSERT OR REPLACE INTO guard_pending (session_id, at) VALUES (?, ?)", (sid, now))
+    finally:
+        conn.close()
+    verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
+    if verdict:
+        decision, what = verdict
+        data = what.startswith(t("stoner 데이터 읽기·쓰기"))
+        if relay_only:
+            reason = t("차단 (Slack relay 로 받은 요청이라 보호 중인 세션): {what}", what=what) if decision == DENY \
+                else t("사용자 확인 필요 (Slack relay 로 받은 요청이라 보호 중인 세션): {what}", what=what)
+        else:
+            reason = t("차단 (다른 사람의 요청을 받은 세션): {what}", what=what) if decision == DENY \
+                else t("사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}", what=what)
+    elif what := self_protect(tool, tool_input, cwd if isinstance(cwd, str) else None, dispatcher):
+        decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
+        data = what.startswith(t("stoner 데이터"))
+    else:
+        return None
+    if decision == ASK and dispatcher:
+        # dispatcher 는 사람이 원격이라 확인 창을 누를 수 없음 → 멈추지 않게 거부하고 다른 길을 알려 줌
+        decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
+    if dispatcher and data:
+        reason += "\n" + t(READ_HINT)
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                              "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def mark_message(conn, message_id: str, peer: str) -> None:
+    """다른 사람의 요청을 담은 메시지 표시. 이 메시지를 받는 세션에 표시가 붙음 (trigger)."""
+    conn.execute("INSERT OR IGNORE INTO message_guard (message_id, peer) VALUES (?, ?)", (message_id, peer))
+
+
+def peers_of(conn, session_id: str) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT peer FROM session_guard WHERE session_id = ?", (session_id,))}
+
+
+def main(off: str | None) -> None:
+    conn = store.connect()
+    if off:
+        with conn:
+            n = conn.execute("DELETE FROM session_guard" + ("" if off == "all" else " WHERE session_id = ?"),
+                             () if off == "all" else (store.resolve_session(conn, off),)).rowcount
+        print(t("보호 해제: {n}개 세션", n=n))
+        return
+    rows = conn.execute(
+        "SELECT g.session_id, group_concat(g.peer, ', '), MIN(g.since), s.title, s.ended_at FROM session_guard g "
+        "LEFT JOIN agent_session s ON s.session_id = g.session_id GROUP BY g.session_id ORDER BY MIN(g.since)").fetchall()
+    if not rows:
+        print(t("보호 중인 세션 없음"))
+        return
+    print(t("보호 중인 세션 (다른 사람의 요청 또는 Slack relay 로 받은 요청):"))
+    for sid, peers, since, title, ended in rows:
+        mark = " (ended)" if ended else ""
+        print(f"  {sid}  {time.strftime('%m-%d %H:%M', time.localtime(since))}  ← {peers}  {title or ''}{mark}")
+    print(t("풀기: stoner guard --off <세션 ID|all>"))

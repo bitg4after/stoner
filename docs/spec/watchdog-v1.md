@@ -1,0 +1,103 @@
+# 무응답 세션 감시 v1 (watchdog)
+
+세션에 보낸 깨울 메시지를 그 세션이 못 가져가면 다시 깨워 보고, 그래도 안 되면 사용자에게 알린다.
+`stoner listen` 관리 흐름(3초 주기)에서 돈다. 코드: `src/stoner/watchdog.py`.
+
+## 왜 못 깨어나나
+
+쉬는 Claude 세션을 깨우는 수단은 Stop hook 의 rewake 대기자(`stoner-wait`) 하나다.
+대기자는 hook 시간 제한 때문에 7일 뒤 끝나고, 다음 턴이 와야 다시 뜬다. 그래서 7일 넘게 쉰 세션은 메시지가 와도 아무도 못 깨운다.
+7일은 Claude Code 상한(hook timeout 을 `setTimeout` ms 로 넘김 → 2³¹−1 ms, 약 24.8일. 넘으면 1 ms 로 바뀌어 대기자가 바로 죽음) 안에서 고른 값이다 (이전 8시간).
+`cmux agent message` 도 받는 쪽 hook 이 돌아야 읽히므로 쉬는 세션에서는 대기열에 머문다.
+
+v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 지워서, 그런 세션도 "대기 중" 으로 보였다.
+이제는 끝날 때 지우고, 끝나는 시각(`agent_session.waiter_until`)을 남긴다 (프로세스가 강제로 죽어 못 지워도 만료를 알 수 있게).
+
+## 대상
+
+- 세션 주소(`session:<id>`)로 간 깨울 메시지: `priority=wake` 이거나 `handoff`·`reply`, 만료 전, 24시간 안, 자기가 보낸 것 아님
+- 그 세션 앞으로 전달 기록(`delivery`)이 없음
+- 지금 dispatcher 역할 세션은 뺌 (dispatcher 관리 흐름이 따로 재촉·알림)
+- 다른 세션으로 이어진(`continued_in`) 옛 세션은 뺌
+
+## 판정
+
+| 상태 | 기준 | 처리 |
+|---|---|---|
+| 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음 |
+| 대기자 있음 | `waiter_token` 있고 `waiter_until` 이 미래 | 보통 3초 안에 가져감. 5초 넘으면 아래 흐름 |
+| 대기자 없음 | 쉬는데 대기자 표시가 없거나 만료 | 아래 흐름 |
+| 종료 | 프로세스 없음 | cmux 탭을 알면 재워진 탭 살리기 한 번, 아니면 바로 알림 |
+
+## 흐름 (세션마다)
+
+1. 가장 오래된 메시지가 `watchdog_wake_sec`(기본 5초) 지남 → 깨우기 1회
+2. 다시 `watchdog_wake_sec` 지남 → 깨우기 2회
+3. 다시 `watchdog_alert_sec`(기본 10초) 지남 → 알림 (세션마다 한 번)
+4. 그 세션이 메시지를 가져가면 기록을 지우고, 알렸던 경우 "✅ 가져감" 알림
+
+깨어남 신호는 전달 기록이 생기는 것(대기자·hook 주입) 또는 hook 활동(→ 바쁨으로 판정)이다. 둘 다 1~3초 안에 남는다.
+
+## 깨우기
+
+본문은 넣지 않는다. 고정 문구(`[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 N건 도착. stoner inbox …`)만 쓴다.
+
+1. 살아 있는 세션은 프로세스 tty(`ps -o tty=`)와 `cmux tree` 의 surface tty 를 맞춰 탭을 찾음. 같은 tty 가 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 건너뜀. hook 이 기록한 surface 는 물려받은 값일 수 있어(herdr 안 세션 등) 알림·화면 읽기에 쓰지 않고, 기록이 비었을 때만 찾은 값으로 채움
+2. 탭을 찾으면 `cmux agent message` (Codex 등은 이걸로 읽음, Claude 는 다음 hook 까지 대기열)
+3. `wake_terminal` 이 켜져 있으면(기본 꺼짐) 입력창에 같은 문구를 넣고 보냄
+   - cmux: `cmux paste --surface <id> --submit` — 사용자가 쓰던 글이 있거나 질문·권한 확인 창이 열려 있으면 cmux 가 거절함 (`--force` 안 씀)
+   - herdr: idle pane 에만 `herdr agent prompt`
+   - 사용자가 그 탭에 직접 친 것과 같아서 쉬는 Claude 도 새 턴을 시작한다. 7일 넘게 쉰 세션을 깨우는 유일한 수단
+4. 프로세스가 없고 surface 가 cmux 에 남아 있으면 `cmux agent-hibernation wake <surface>`
+
+깨우기는 메시지를 전달 처리하지 않는다. 세션이 깨어나 hook 으로 받으면 끝난다.
+
+## 알림
+
+한 회차의 알림은 한 메시지로 묶어 listen 이 붙은 채널(Telegram·Slack)에 보낸다. 대화는 첫 메시지의 `reply_to` 를 거슬러 찾고, 없으면 기본 대화.
+메시지를 보낸 쪽이 세션이면 그 세션에도 `event` 로 같은 내용을 보낸다 (깨우지 않음 — 채널 알림과 겹치지 않게).
+
+```
+⚠️ 세션 무응답: <제목> (<id 8자리>)
+메시지 N건 (#id …) <경과>째 안 가져감
+이유: 세션 종료됨 | 쉬는 중인데 깨울 대기자 없음 (마지막 활동 X 전, 대기자는 7일 뒤 끝남) | 깨울 대기자가 있는데 안 가져감 | 쉬는 중, 알림을 안 읽음
+시도: cmux 탭 찾음, cmux 알림, …
+할 수 있는 것: …
+```
+
+## 받고 미착수 (stall)
+
+handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`stoner ack`)·그 세션의 답(`reply_to`)·상태 변경이 없으면 메시지마다 한 번 알린다. 0 이면 끔.
+
+## 설정
+
+| 키 | 기본 | 뜻 |
+|---|---|---|
+| `watchdog_wake_sec` | 5 | 깨운 뒤 다시 확인하기까지 |
+| `watchdog_alert_sec` | 10 | 두 번 깨운 뒤 알리기까지 |
+| `watchdog_stall_sec` | 1800 | 받고 미착수 알림 (0 = 끔) |
+| `watchdog_busy_sec` | 60 | 최근 hook 활동을 바쁨으로 볼 범위 |
+| `wake_terminal` | 꺼짐 | `on` 이면 입력창에 고정 문구 입력 |
+
+## 저장
+
+```sql
+CREATE TABLE watchdog (
+    kind TEXT NOT NULL,   -- wake: ref=세션 / stall: ref=메시지
+    ref TEXT NOT NULL,
+    since REAL NOT NULL,  -- 가장 오래된 메시지 시각 (stall: 전달 시각)
+    attempts INTEGER NOT NULL DEFAULT 0,
+    attempt_at REAL,
+    alerted_at REAL,
+    tried TEXT,           -- 해 본 깨우기 수단
+    PRIMARY KEY (kind, ref)
+);
+-- agent_session.waiter_until REAL: 대기자가 끝나는 시각
+```
+
+listen 이 재시작해도 이어서 본다. 48시간 지난 기록은 지운다.
+
+## 범위 밖 (v1)
+
+- 알림에 화면 마지막 줄 첨부 (화면이 외부로 나가는 문제로 보류)
+- Telegram 에서 바로 재시작·재배정 명령 (지금은 dispatcher 에게 말로 요청)

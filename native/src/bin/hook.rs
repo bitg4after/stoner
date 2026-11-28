@@ -1,0 +1,587 @@
+//! stoner-hook <agent> — `stoner hook <agent>`(src/stoner/hook.py) 의 빠른 경로.
+//!
+//! 이미 기록된 세션의 이벤트(도구 호출마다 오는 가장 잦은 경우)와 대기 메시지 주입은 여기서 처리함.
+//! 아래는 아무것도 쓰기 전에 Python 으로 넘김 (읽은 stdin 을 그대로 다시 먹임):
+//! 첫 기록(에이전트 pid·버전을 ps 로 찾음) · 종료된 세션 되살림 · DB 없음 · 스키마 버전 다름 · 예상 밖 입력 · panic.
+//! PreToolUse 는 도구 제한 표시가 붙은 세션·stoner 글자가 적힌 도구 호출만 Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
+//! 어떤 경우에도 exit 0, stdout 은 대기 메시지 주입 JSON·도구 제한 결정 JSON 뿐 (hook.py 와 같은 약속, tests/test_hook_contract.py).
+use regex::Regex;
+use rusqlite::{params, ErrorCode, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::process::{exit, Stdio};
+use std::sync::OnceLock;
+use stoner_native::py::{self, PPath};
+use stoner_native::{db, mailbox, python, text, Delegate};
+
+const AGENTS: [&str; 3] = ["claude", "codex", "gemini"];
+const PATH_KEYS: [&str; 7] = [
+    "cwd",
+    "workdir",
+    "path",
+    "file_path",
+    "notebook_path",
+    "new_cwd",
+    "old_cwd",
+];
+const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const ABS_PREFIXES: [&str; 5] = ["~/", "/Users/", "/private/", "/tmp/", "/Volumes/"];
+const RETRY_PID_EVENTS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
+
+// Claude Stop 은 주입하지 않음 (hook.py INJECT_EVENTS 참고): async 라 출력이 대화에 안 들어가는데 '전달됨' 으로
+// 표시하면 깨우기 대기자가 그 메시지로 세션을 깨우지 않음
+fn inject_events(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude" => &["SessionStart", "UserPromptSubmit", "PostToolUse"],
+        "codex" => &["SessionStart", "UserPromptSubmit", "PostToolUse"],
+        _ => &[],
+    }
+}
+
+enum Fail {
+    Delegate,
+    /// DB 잠김: Python 에 넘기면 다시 3초를 기다려 hook timeout 을 넘길 수 있어서 기록만 남김
+    Log(String),
+}
+
+impl From<Delegate> for Fail {
+    fn from(_: Delegate) -> Fail {
+        Fail::Delegate
+    }
+}
+
+impl From<rusqlite::Error> for Fail {
+    fn from(e: rusqlite::Error) -> Fail {
+        if let rusqlite::Error::SqliteFailure(f, _) = &e {
+            if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) {
+                return Fail::Log(format!("sqlite busy: {e}"));
+            }
+        }
+        Fail::Delegate
+    }
+}
+
+type R<T> = Result<T, Fail>;
+
+/// hook.py 의 정규식. 컴파일이 hook 한 번 실행 시간의 상당 부분이라 필요한 글자가 있을 때만 컴파일함.
+/// Python 의 \s·\S 는 \x1c-\x1f 도 공백으로 봐서 그 범위를 더함
+fn lazy(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("hook regex"))
+}
+
+/// PATCH_FILE_RE 는 "*** " 가 있는 문자열에만 맞을 수 있음
+fn patch_files(s: &str) -> Vec<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if !s.contains("*** ") {
+        return vec![];
+    }
+    lazy(&RE, r"(?m)^\*\*\* (?:Add|Update|Delete) File: (.+)$")
+        .captures_iter(s)
+        .map(|c| c.get(1).map_or("", |m| m.as_str()))
+        .collect()
+}
+
+fn pr_url() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    lazy(&RE, r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+}
+
+fn pr_url_full() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    lazy(&RE, r"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$")
+}
+
+/// GH_PR_CREATE_RE 는 "gh" 가 있는 명령에만 맞을 수 있음
+fn gh_pr_create(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    command.contains("gh")
+        && lazy(&RE, r"(?:^|[\n;&|(])[\s\x1C-\x1F]*(?:\w+=[^\s\x1C-\x1F]*[\s\x1C-\x1F]+)*gh[\s\x1C-\x1F]+pr[\s\x1C-\x1F]+create\b")
+            .is_match(command)
+}
+
+/// hook.worktree_root: 가장 가까운 .git 이 있는 상위 폴더 (홈에서 멈춤)
+fn worktree_root(path: &PPath, home: &PPath) -> Option<PPath> {
+    let mut p = path.clone();
+    while !p.exists() && !p.is_top() {
+        p = p.parent();
+    }
+    if p.is_file() {
+        p = p.parent();
+    }
+    while !p.is_top() && &p != home {
+        if p.child(".git").exists() {
+            return Some(p);
+        }
+        p = p.parent();
+    }
+    None
+}
+
+/// hook.ABS_PATH_RE 는 lookbehind 가 있어 regex crate 로 못 써서 같은 규칙을 손으로 구현:
+/// 앞 글자가 문자열 처음·공백·`='"(` 이고 `~/ /Users/ /private/ /tmp/ /Volumes/` 로 시작하면 공백·`'"`;|&<>()` 전까지
+fn abs_path_matches(s: &str) -> Vec<&str> {
+    let stop = |c: char| py::isspace(c) || "'\"`;|&<>()".contains(c);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if !s.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let boundary = s[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| py::isspace(c) || "='\"(".contains(c));
+        if boundary {
+            if let Some(pre) = ABS_PREFIXES.iter().find(|p| s[i..].starts_with(**p)) {
+                let tail = &s[i + pre.len()..];
+                let end = i + pre.len() + tail.find(stop).unwrap_or(tail.len());
+                out.push(&s[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn payload_cwd(payload: &Map<String, Value>) -> R<PPath> {
+    match payload.get("cwd") {
+        Some(Value::String(s)) if !s.is_empty() => Ok(PPath::parse(s)),
+        Some(v) if py::truthy(v) => Err(Fail::Delegate),
+        _ => Ok(PPath::parse(
+            &std::env::current_dir()
+                .map_err(|_| Fail::Delegate)?
+                .to_string_lossy(),
+        )),
+    }
+}
+
+fn absolute(p: PPath, cwd: &PPath) -> PPath {
+    if p.abs {
+        p
+    } else {
+        cwd.join(&p)
+    }
+}
+
+/// hook.candidate_paths
+fn candidate_paths(payload: &Map<String, Value>, cwd: &PPath) -> R<Vec<PPath>> {
+    fn walk(v: &Value, key: Option<&str>, found: &mut Vec<PPath>, cwd: &PPath) {
+        let mut add = |raw: &str| found.push(absolute(PPath::parse(&py::expanduser(raw)), cwd));
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, v)| walk(v, Some(k), found, cwd)),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, key, found, cwd)),
+            Value::String(s) => {
+                if key.is_some_and(|k| PATH_KEYS.contains(&k)) && !s.is_empty() {
+                    add(s);
+                }
+                for m in abs_path_matches(s) {
+                    add(m);
+                }
+                for m in patch_files(s) {
+                    add(py::strip(m));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![cwd.clone()];
+    if let Some(ti) = payload.get("tool_input") {
+        walk(ti, None, &mut found, cwd);
+    }
+    for key in ["new_cwd", "old_cwd"] {
+        match payload.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => {
+                found.push(absolute(PPath::parse(&py::expanduser(s)), cwd))
+            }
+            Some(v) if py::truthy(v) => return Err(Fail::Delegate),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// hook.work_paths
+fn work_paths(payload: &Map<String, Value>, cwd: &PPath) -> Vec<PPath> {
+    let mut found = vec![cwd.clone()];
+    if let Some(Value::String(s)) = payload.get("new_cwd") {
+        if !s.is_empty() {
+            found.push(PPath::parse(&py::expanduser(s)));
+        }
+    }
+    let tool_input = payload.get("tool_input");
+    if let (Some(Value::Object(ti)), Some(Value::String(tool))) =
+        (tool_input, payload.get("tool_name"))
+    {
+        if WRITE_TOOLS.contains(&tool.as_str()) {
+            for k in ["file_path", "notebook_path"] {
+                if let Some(Value::String(s)) = ti.get(k) {
+                    if !s.is_empty() {
+                        found.push(PPath::parse(&py::expanduser(s)));
+                    }
+                }
+            }
+        }
+    }
+    let mut stack: Vec<&Value> = tool_input.into_iter().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(m) => stack.extend(m.values()),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::String(s) => found.extend(
+                patch_files(s)
+                    .into_iter()
+                    .map(|m| PPath::parse(&py::expanduser(py::strip(m)))),
+            ),
+            _ => {}
+        }
+    }
+    found.into_iter().map(|p| absolute(p, cwd)).collect()
+}
+
+/// hook.created_prs. Python 이 문자열이 아닌 값을 str()·join 으로 다루는 경우는 넘김
+fn created_prs(payload: &Map<String, Value>, event: &str) -> R<Vec<String>> {
+    if event != "PostToolUse" {
+        return Ok(vec![]);
+    }
+    let command = match payload.get("tool_input") {
+        Some(Value::Object(ti)) => match ti
+            .get("command")
+            .filter(|v| py::truthy(v))
+            .or_else(|| ti.get("cmd").filter(|v| py::truthy(v)))
+        {
+            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(Fail::Delegate)?
+                .join("\n"),
+            Some(_) => return Err(Fail::Delegate),
+        },
+        _ => String::new(),
+    };
+    let empty = Value::String(String::new());
+    let response = payload
+        .get("tool_response")
+        .filter(|v| py::truthy(v))
+        .unwrap_or(&empty);
+    let tool_name = match payload.get("tool_name") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(v) if py::truthy(v) => return Err(Fail::Delegate),
+        _ => "",
+    };
+    if tool_name.contains("create_pull_request") {
+        let dumped = py::dumps(response);
+        return Ok(pr_url()
+            .find_iter(&dumped)
+            .map(|m| m.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect());
+    }
+    if !gh_pr_create(&command) {
+        return Ok(vec![]);
+    }
+    let text = match response {
+        Value::Object(m) => match m.get("stdout") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(v) if py::truthy(v) => return Err(Fail::Delegate),
+            _ => "",
+        },
+        Value::String(s) => s.as_str(),
+        _ => return Err(Fail::Delegate),
+    };
+    let last = py::splitlines(text)
+        .into_iter()
+        .rev()
+        .map(py::strip)
+        .find(|l| pr_url_full().is_match(l));
+    Ok(last.map(|l| vec![l.to_string()]).unwrap_or_default())
+}
+
+/// hook.handle 중 기록·주입 부분. 첫 기록·되살림이면 쓰기 전에 Delegate
+fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<String>> {
+    let session_id = match payload.get("session_id") {
+        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+        Some(v) if py::truthy(v) => return Err(Fail::Delegate),
+        _ => return Ok(None),
+    };
+    let event = match payload.get("hook_event_name") {
+        None => "",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(Fail::Delegate),
+    };
+    if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
+        return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
+    }
+    let home = PPath::parse(&py::home());
+    let cwd = payload_cwd(payload)?;
+    let roots: BTreeSet<PPath> = candidate_paths(payload, &cwd)?
+        .iter()
+        .filter_map(|p| worktree_root(p, &home))
+        .collect();
+    let worked: BTreeSet<PPath> = work_paths(payload, &cwd)
+        .iter()
+        .filter_map(|p| worktree_root(p, &home))
+        .filter(|p| roots.contains(p))
+        .collect();
+    let prs = created_prs(payload, event)?;
+
+    let mut conn = db::open()?;
+    let state: Option<(Option<f64>, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT ended_at, pid, continued_in FROM agent_session WHERE session_id = ?",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((ended, pid, continued)) = state else {
+        return Err(Fail::Delegate);
+    };
+    let continued = continued.is_some_and(|c| !c.is_empty());
+    // 합친 옛 ID 로 프롬프트가 오면 다시 열어 쓰는 것 → 연결 끊기는 Python 이 함 (hook.py reopen_continued)
+    if continued && event == "UserPromptSubmit" {
+        return Err(Fail::Delegate);
+    }
+    if event != "SessionEnd"
+        && !continued
+        && (ended.is_some()
+            || (pid.is_some_and(|p| p != 0) && !db::alive(pid))
+            || (pid.is_none() && RETRY_PID_EVENTS.contains(&event)))
+    {
+        return Err(Fail::Delegate);
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE agent_session SET last_seen_at = ?, \
+         last_prompt_at = CASE WHEN ? THEN ? ELSE last_prompt_at END, \
+         ended_at = CASE WHEN ? THEN ? ELSE ended_at END, \
+         messaging_socket = COALESCE(?, messaging_socket), \
+         cmux_surface = COALESCE(?, cmux_surface) WHERE session_id = ?",
+        params![
+            now,
+            event == "UserPromptSubmit",
+            now,
+            event == "SessionEnd",
+            now,
+            std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok(),
+            db::env_nonempty("CMUX_SURFACE_ID"),
+            session_id
+        ],
+    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(session_id, worktree_path) DO UPDATE SET last_seen_at = excluded.last_seen_at, \
+             touches = touches + 1, worked_at = COALESCE(excluded.worked_at, worked_at)",
+        )?;
+        for p in &roots {
+            stmt.execute(params![
+                session_id,
+                p.to_s(),
+                now,
+                now,
+                worked.contains(p).then_some(now)
+            ])?;
+        }
+    }
+    for url in &prs {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)",
+            params![session_id, url, now],
+        )?;
+    }
+    if event == "UserPromptSubmit" || event == "SessionEnd" {
+        tx.execute(
+            "UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL WHERE session_id = ?",
+            [session_id],
+        )?;
+    }
+    let mut context: Vec<String> = vec![];
+    if agent == "codex" && event == "SessionStart" {
+        context.push(text::text(
+            "hook.codex_session",
+            text::is_en(Some(&tx)),
+            &[("session_id", session_id)],
+        ));
+    }
+    if event == "SessionStart" && inject_events(agent).contains(&event) {
+        if let Some(notice) = update_notice(&tx, now)? {
+            context.push(notice);
+        }
+    }
+    if inject_events(agent).contains(&event) && mailbox::may_have_mail(&tx, session_id, now)? {
+        let pending = mailbox::pending_for(&tx, session_id, now)?;
+        if !pending.is_empty() {
+            mailbox::mark_delivered(&tx, &pending, session_id, "hook-inject", now)?;
+            context.push(mailbox::render(&tx, &pending, text::is_en(Some(&tx)))?);
+        }
+    }
+    tx.commit()?;
+    if context.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(py::dumps(
+        &json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context.join("\n\n")}}),
+    )))
+}
+
+const UPDATE_NOTICE_EVERY: i64 = 24 * 3600;
+
+/// hook.py `_update_notice`: 업데이트가 있으면 하루 한 번 세션 시작 때 알림 (저장된 확인 결과만 읽음).
+/// 숫자가 아닌 값은 Python 이 판정 (int() 실패 → 예외 경로)
+fn update_notice(tx: &rusqlite::Transaction, now: f64) -> R<Option<String>> {
+    let int_setting = |key: &str| -> R<i64> {
+        match db::get_setting(tx, key)?.filter(|v| !v.is_empty()) {
+            None => Ok(0),
+            Some(v) => v.parse::<i64>().map_err(|_| Fail::Delegate),
+        }
+    };
+    let behind = int_setting("update_behind")?;
+    if behind <= 0 || (now - int_setting("update_notified_at")? as f64) < UPDATE_NOTICE_EVERY as f64
+    {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO setting (key, value) VALUES ('update_notified_at', ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [(now as i64).to_string()],
+    )?;
+    Ok(Some(text::text(
+        "hook.update",
+        text::is_en(Some(tx)),
+        &[("n", &behind.to_string())],
+    )))
+}
+
+fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
+    let text = std::str::from_utf8(raw).map_err(|_| Fail::Delegate)?;
+    let payload: Value = serde_json::from_str(if text.is_empty() { "{}" } else { text })
+        .map_err(|_| Fail::Delegate)?;
+    let Value::Object(payload) = payload else {
+        return Err(Fail::Delegate);
+    };
+    if payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        return pre_tool_use(&payload);
+    }
+    handle(agent, &payload, stoner_native::now())
+}
+
+/// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
+/// 글자·데이터 폴더가 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect)만 Python(guard.py)이 판정함.
+/// 아무것도 쓰지 않음 (기록은 PostToolUse)
+fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
+    let Some(session_id) = payload.get("session_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
+    if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+        seen.push_str(cwd);
+    }
+    let homes = [db::stoner_home(), db::data_dir(), db::db_path()];
+    if seen.contains("stoner") || homes.iter().any(|p| seen.contains(&*p.to_string_lossy())) {
+        return Err(Fail::Delegate);
+    }
+    let conn = db::open()?;
+    let guarded = conn
+        .query_row(
+            "SELECT 1 FROM session_guard WHERE session_id IN \
+             (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) LIMIT 1",
+            [session_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    match guarded {
+        Some(()) => Err(Fail::Delegate),
+        None => Ok(None),
+    }
+}
+
+fn log_error(agent: &str, msg: &str) {
+    let path = db::db_path()
+        .parent()
+        .map(|p| p.join("hook-errors.log"))
+        .unwrap_or_else(|| "hook-errors.log".into());
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // SAFETY: 표준 C 시간 함수에 지역 버퍼만 넘김
+    let ts = unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let mut buf = [0u8; 32];
+        let n = libc::strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            c"%Y-%m-%d %H:%M:%S".as_ptr(),
+            &tm,
+        );
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "--- {ts} {agent} (stoner-hook)\n{msg}");
+    }
+}
+
+/// `python -I -m stoner.entry <args>` 에 payload 를 stdin 으로 다시 먹임 (None 이면 stdin 을 그대로 물려줌)
+fn to_python(args: &[&str], payload: Option<&[u8]>) {
+    let agent = args.last().copied().unwrap_or("");
+    let Some(mut cmd) = python::command(&[&["-m", "stoner.entry"], args].concat()) else {
+        log_error(
+            agent,
+            "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
+        );
+        return;
+    };
+    cmd.stdin(if payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    });
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+                let _ = stdin.write_all(data);
+            }
+            let _ = child.wait();
+        }
+        Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let agent = match args.as_slice() {
+        [a] if AGENTS.contains(&a.as_str()) => a.as_str(),
+        _ => {
+            // 인자가 예상과 다르면 Python CLI 가 같은 인자로 오류를 냄
+            let rest: Vec<&str> = args.iter().map(String::as_str).collect();
+            to_python(&[&["hook"], rest.as_slice()].concat(), None);
+            exit(0);
+        }
+    };
+    if db::env_nonempty("STONER_NO_RECORD").is_some() {
+        exit(0);
+    }
+    let mut raw = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut raw);
+    match std::panic::catch_unwind(|| run(agent, &raw)) {
+        Ok(Ok(Some(out))) => println!("{out}"),
+        Ok(Ok(None)) => {}
+        Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
+        Ok(Err(Fail::Log(msg))) => log_error(agent, &msg),
+    }
+    exit(0);
+}

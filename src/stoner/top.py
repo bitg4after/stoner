@@ -1,0 +1,2146 @@
+"""stoner top: DB(SSOT)를 몇 초마다 읽어 보여주는 TUI. 항목을 골라 상세 화면으로 들어가고, 세션 pane 으로 이동.
+상태를 바꾸는 동작은 sync 실행·herdr·cmux 포커스 이동·브라우저 열기·클립보드 복사·세션에 메시지 보내기뿐 (삭제 없음)."""
+import curses
+import json
+import os
+import subprocess
+import sys
+import time
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, titles, updates
+
+_EN = {
+    "새 버전 받음 → 입력이 없으면 다시 실행": "new version installed → restarting when idle",
+    # 목록·요약
+    "(티켓없음)": "(no ticket)", "없음": "none", "참고만": "looked only",
+    "(참고 {n}곳)": "(looked at {n})", "참고 {n}곳": "looked at {n}", "작업한 세션 없는 worktree": "worktrees no session worked in",
+    "작업한 worktree (최근 순)": "worktrees worked in (latest first)", " 외 {n}곳": " and {n} more",
+    "  참고만 한 곳 {n}곳: {paths}": "  looked only at {n}: {paths}",
+    "세션 {n}": "Sessions {n}", "작업 {n}": "Work {n}", "이벤트": "Events", "메시지 {n}": "Messages {n}",
+    "설정": "Settings",
+    "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
+    "최근 이벤트": "Recent events", "메시지": "Messages",
+    "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
+    "세션 {n} ({agents})": "sessions {n} ({agents})", "작업 {n}": "Work {n}", "작업 {n}개": "work {n}",
+    "정리 자동 {auto} / 확인 {ask}": "cleanup auto {auto} / review {ask}",
+    "미전달 메시지 {n}": "undelivered {n}", "마지막 sync {ago}": "last sync {ago}",
+    "대기": "pending", "전달{n}": "sent {n}", "/확인{n}": "/acked {n}",
+    # 표 머리글
+    "ID": "ID", "에이전트": "Agent", "버전": "Version", "환경": "Env", "마지막": "Last",
+    "worktree": "Worktrees", "티켓": "Ticket", "상태": "Status", "정리": "Cleanup", "제목": "Title",
+    "시각": "Time", "작업": "Work", "내용": "Summary", "종류": "Kind", "보낸 쪽": "From", "받는 쪽": "To",
+    "전달": "Delivery", "항목": "Setting", "값": "Value", "설명": "Note",
+    # 설정
+    "언어": "Language", "TUI 스타일": "TUI style", "색상 팔레트": "Color palette",
+    "터미널 기본": "Terminal", "선명": "Vivid", "팔레트: {v}": "Palette: {v}", "p 팔레트": "p palette",
+    "Enter/→ 로 바꾸기 · 어디서든 p 로 다음 팔레트": "Enter/→ to change · press p anywhere for next palette",
+    "한국어": "한국어", "English": "English",
+    "배지": "badge", "패널": "panel", "표": "table",
+    "Enter/→ 로 바꾸기 · 모든 stoner 출력에 적용": "Enter/→ to change · applies to all stoner output",
+    "Enter/→ 로 바꾸기 · 배지: 색 배지 / 패널: 테두리 / 표: 머리글": "Enter/→ to change · badge: colored badges / panel: borders / table: headers",
+    "언어: {v}": "Language: {v}", "TUI 스타일: {v}": "TUI style: {v}",
+    # 상세
+    "(sync 전)": "(not synced)", "세션 · worktree": "sessions · worktrees",
+    "작업 {ref}": "Work {ref}", "세션 {ref}": "Session {ref}", "기록 없음": "no record",
+    "세션 ID      {ref}": "Session ID   {ref}",
+    "에이전트      {agent} {version}  ({env})  pid {pid}": "Agent        {agent} {version}  ({env})  pid {pid}",
+    "시작 위치     {cwd}": "Started in   {cwd}",
+    "시작 · 마지막 {started} · {seen}  (마지막 프롬프트 {prompt})":
+        "Start · last {started} · {seen}  (last prompt {prompt})",
+    "상태          {state}": "State        {state}", "종료": "ended", "활성": "active",
+    "herdr        {where}": "herdr        {where}", "herdr 밖 세션": "outside herdr", "  → g 로 이동": "  → g to focus",
+    "합쳐짐        → {sid}  (같은 대화가 이 세션 ID 로 이어짐, Enter 로 열기)":
+        "Merged into  → {sid}  (same conversation continues under this session ID, Enter to open)",
+    "이전 ID       {ids}  (같은 대화, 기록 합침)": "Earlier IDs  {ids}  (same conversation, records merged)",
+    "{n}회": "{n}x",
+    "PR (hook 기록)": "PRs (seen by hook)",
+    " (추정)": " (guessed)", "메모": "Memos", "메모 {n}": "Memos {n}", "직접": "you", "남긴 곳": "from", "남긴 곳     직접 (top 또는 터미널)": "from        you (top or terminal)",
+    "내용": "text", "작업": "work", "없음 — stoner memo '내용' 또는 에이전트에게 '메모해 둬'":
+        "none — stoner memo '<text>' or ask an agent to note it",
+    "이 세션이 남긴 메모 {n}": "memos left by this session {n}", "메모 #{ref}": "memo #{ref}",
+    "끝남 {ago}": "done {ago}", "열림": "open", "#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림":
+        "#{id}  {state}  ·  left {ago}  — e edit · x done·reopen", "작업        {unit}": "work        {unit}",
+    "worktree    {path}": "worktree    {path}", "남긴 세션   {sid}  (Enter 로 열기)": "left by     {sid}  (Enter to open)",
+    "메모 #{id} 끝냄": "memo #{id} done", "메모 #{id} 되돌림": "memo #{id} reopened",
+    "Enter 메모 열기": "Enter open memo", "＋ 새 메모  — Enter 또는 n": "＋ new memo  — Enter or n",
+    "메모 {n}  — Enter 로 이 작업에 새 메모": "Memos {n}  — Enter for a new memo on this work",
+    "메모 취소": "memo cancelled", "메모 #{id} 고침": "memo #{id} updated", "메모 #{id} 수정": "edit memo #{id}",
+    "e 고치기": "e edit", "빈 메모": "empty memo", "메모 #{id} 남김": "memo #{id} saved",
+    "작업 없음": "no work", "{n}자": "{n} chars", "새 메모": "new memo", "저장": "save", "줄바꿈": "newline",
+    "이동": "move", "취소": "cancel", "작업에 붙이지 않은 메모": "not attached to any work",
+    "첫 줄은 목록에 보이는 제목, 그 아래에 자세한 내용": "first line shows in the list; details below",
+    "Enter 저장 · Shift+Enter 줄바꿈 · ←→↑↓ 이동 · Esc 취소": "Enter save · Shift+Enter newline · ←→↑↓ move · Esc cancel", "Enter/n 새 메모": "Enter/n new memo", "n 새 메모": "n new memo", "x 끝냄·되돌림": "x done·reopen", "x 끝냄": "x done", "↑↓ 선택": "↑↓ select", "‹ 설정으로": "‹ settings", "Enter·← 로 돌아가기": "Enter·← to go back",
+    "설정 › 운영 브랜치": "Settings › production branch", "설정 › 사람 간 메시지": "Settings › messages from people",
+    "사람 간 메시지": "messages from people", "받기 정책": "receive policy",
+    "Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지": "Enter to open · who may message you through stoner",
+    "Enter 로 편집 → ←→ 로 blacklist·whitelist · Esc 로 끝": "Enter to edit → ←→ blacklist/whitelist · Esc to finish",
+    "blacklist: 목록에 없는 사람 모두 받음 (비면 전체 허용)": "blacklist: everyone not listed (empty = everyone)",
+    "whitelist: 목록에 있는 사람만 받음": "whitelist: only listed people",
+    "Enter 로 입력 · 이름이나 Slack ID, 쉼표로 여럿": "Enter to type · names or Slack IDs, comma separated",
+    "relay 서버에서 정책을 못 읽음: {err}": "could not read the policy from the relay: {err}",
+    "받기 정책: {v}": "receive policy: {v}", "이름·ID 입력 (쉼표로)": "type names or IDs (comma separated)", "다시 탐지": "re-detect", "운영 브랜치 설정": "production branch",
+    "레포 {n}개": "{n} repos", " · 추정 {n}": " · {n} guessed",
+    "Enter 로 열기 · 운영 PR(최종 반영)으로 볼 기준": "Enter to open · which PRs count as shipped",
+    "Enter 로 편집 → ←→ 로 고르기 · i 브랜치 이름 입력 · Esc 로 끝": "Enter to edit → ←→ pick · i type branch · Esc done",
+    "실행": "run", "← 설정으로": "← settings", "Enter 열기": "Enter open",
+    "Enter: 정하지 않은 레포를 지금 PR·브랜치로 다시 추정 (새 레포는 sync 때 추가)":
+        "Enter: re-guess repos you have not set, from current PRs·branches (new repos come with sync)",
+    "운영 기준 다시 추정: 레포 {n}개": "re-guessed production rules: {n} repos",
+    "운영 기준 {repo}: {v}": "production {repo}: {v}", "브랜치 이름 입력": "type branch name",
+    "Enter 저장": "Enter save", "←→↑↓ 이동": "←→↑↓ move", "i 브랜치 이름 입력": "i type branch",
+    "{title} {n}/{total}개 · 운영 PR 만  — Enter 로 전체 보기": "{title} {n}/{total} · production only  — Enter for all",
+    "{title} {n}개  — Enter 로 운영 PR 만 보기": "{title} {n}  — Enter for production only",
+    "  없음 (hook 이 PR 생성을 본 적 없음)": "  none (hook has not seen a PR being created)",
+    "같은 브랜치의 다른 PR {n}개 (이 세션 PR 제외)":
+        "{n} other PRs on the same branches (excluding this session's)",
+    "제목          {title}": "Title        {title}",
+    "  — Enter 로 펼치기": "  — Enter to expand", "Enter/→ 펼치기·접기": "Enter/→ expand·collapse",
+    "메시지 (받음·보냄)  — Enter 로 이 세션에 보내기": "Messages (received·sent)  — Enter to send to this session",
+    "보냄": "sent", "받음({adapter})": "received({adapter})", "  없음": "  none",
+    "세션 {ref} · {agent}": "Session {ref} · {agent}", "메시지 #{ref}": "Message #{ref}",
+    "보낸 쪽 {sender}  →  {to}": "From {sender}  →  {to}",
+    "티켓 {ticket}  ·  답장 대상 {reply}": "Ticket {ticket}  ·  reply to {reply}",
+    "생성 {created}  ·  만료 {expires}": "Created {created}  ·  expires {expires}", "제목: {subject}": "Subject: {subject}",
+    "  확인 {ago}": "  acked {ago}", "  미확인": "  not acked", "  아직 전달 안 됨": "  not delivered yet",
+    # 동작 결과
+    "herdr 밖 세션이라 이동 불가": "session is outside herdr, cannot focus",
+    "herdr·cmux 밖 세션이라 이동 불가": "session is outside herdr and cmux, cannot focus",
+    "cmux {where} 로 이동": "focused cmux {where}",
+    "cmux         {where}": "cmux         {where}",
+    "cmux 에서 못 찾음 (창이 닫혔을 수 있음)": "not found in cmux (the tab may be closed)",
+    "위치          herdr·cmux 밖 세션": "location     outside herdr and cmux",
+    "{pane} 로 이동": "focused {pane}", "이동 실패: {err}": "focus failed: {err}",
+    "티켓 없는 작업": "work has no ticket", "열기 {url}": "opened {url}", "열기 실패: {err}": "open failed: {err}",
+    "복사됨 {text}": "copied {text}", "복사 실패: {err}": "copy failed: {err}",
+    "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
+    "#{mid} 보냄 (참고 정보로 전달됨)": "#{mid} sent (delivered as reference info)",
+    "herdr 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기":
+        "session is outside herdr, cannot type into it — press Tab to send as a stoner message",
+    "입력 실패: {err}": "input failed: {err}", "{pane} 에 직접 입력함": "typed into {pane}",
+    "이동할 대상 없음": "nothing to focus", "복사할 대상 없음": "nothing to copy",
+    "stoner 메시지": "stoner message", "직접 입력(herdr)": "type directly (herdr)",
+    "sync 중…": "syncing…",
+    # 하단 키 안내 (키 · 설명)
+    "Esc 뒤로": "Esc back", "↑↓ 이동": "↑↓ move", "PgUp/PgDn 구역 이동": "PgUp/PgDn move by section",
+    "Home/End 처음/끝": "Home/End top/bottom", "q 종료": "q quit",
+    "Enter 전체 ↔ 운영 PR 만": "Enter all ↔ production PRs only",
+    "Enter/g PR 열기": "Enter/g open PR", "c PR 링크 복사": "c copy PR link",
+    "Enter/g 세션 이동": "Enter/g focus session", "c ID 복사": "c copy ID", "g pane 이동": "g focus pane",
+    "g 티켓 열기": "g open ticket", "c URL 복사": "c copy URL", "Enter 보내기": "Enter send",
+    "↑↓ 탭 선택": "↑↓ pick tab", "→/Enter 목록으로": "→/Enter to list", "r 갱신": "r refresh", "s sync": "s sync",
+    "← 탭으로": "← tabs", "↑↓ PgUp/PgDn 선택": "↑↓ PgUp/PgDn select", "→/Enter 상세": "→/Enter details",
+    "g 이동/열기": "g focus/open", "c 복사": "c copy", "→/Enter 바꾸기": "→/Enter change",
+    "Enter 보내기": "Enter send", "Shift+Enter 줄바꿈": "Shift+Enter newline", "⌥⌫ 단어": "⌥⌫ word",
+    "⌘⌫ 줄 삭제": "⌘⌫ line", "Tab 방식 전환(stoner 메시지 ↔ 직접 입력)": "Tab switch (stoner message ↔ direct input)",
+    "Esc 취소": "Esc cancel", "에이전트 작업 현황": "agent work status", "세션": "sessions",
+    "확인 필요": "review", "미전달": "undelivered", "←→ 값 바꾸기": "←→ change value", "Enter/Esc 완료": "Enter/Esc done",
+    "Enter 편집": "Enter edit", "PgUp/PgDn 처음/끝 탭": "PgUp/PgDn first/last tab", "Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p":
+        "Enter to edit → ←→ to change · Esc to finish · p anywhere",
+    "Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝": "Enter to edit → ←→ to change · Esc to finish",
+    "눌러 보기: PgUp PgDn Home End ↑↓←→ (q 종료)": "Press keys: PgUp PgDn Home End ↑↓←→ (q to quit)",
+    "모름": "unknown", "curses 가 못 바꿔서 stoner 가 직접 해석": "curses did not map it, stoner decodes it",
+    "curses 가 바로 인식": "recognised by curses",
+}
+t = i18n.translator(_EN)
+
+# 한글 입력 상태에서 눌린 키(두벌식)를 영문 키로 바꿔서 단축키가 그대로 동작하게 함
+KO_KEYS = dict(zip("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ", "qwertyuiopasdfghjklzxcvbnm"))
+# 세션 상세의 보내기 입력창 방식. stoner: 우편함(받는 쪽은 참고 정보로 받음), herdr: 그 pane 에 사용자 프롬프트로 직접 입력
+COMPOSE_MODES = {"stoner": "stoner 메시지", "herdr": "직접 입력(herdr)", "memo": "메모"}
+# 입력창에서 줄바꿈으로 받는 키 시퀀스. 터미널은 기본적으로 Shift+Enter 를 Enter 와 똑같이 보내서,
+# 입력창이 열려 있는 동안 kitty 키보드 프로토콜(CSI > 1 u)을 켜서 Shift+Enter 를 구분해 받음
+KITTY_ON, KITTY_OFF = b"\x1b[>1u", b"\x1b[<u"
+NEWLINE_SEQS = {"\x1b[13;2u",      # kitty: Shift+Enter
+                "\x1b[27;2;13~",   # xterm modifyOtherKeys: Shift+Enter
+                "\x1b\r", "\x1b\n"}  # Alt(Option)+Enter, 또는 Shift+Enter 를 ESC+Enter 로 보내게 설정한 터미널
+# Option+Backspace: 앞 단어 지우기 (ESC+DEL, kitty Alt+Backspace, Ctrl+W)
+WORD_DELETE_SEQS = {"\x1b\x7f", "\x1b\b", "\x1b[127;3u", "\x17", "\x1b[119;5u"}
+# Cmd+Backspace: 줄 처음까지 지우기 (터미널이 Ctrl+U 로 보내는 경우가 많음, kitty Super+Backspace, kitty Ctrl+U)
+LINE_DELETE_SEQS = {"\x15", "\x1b[127;9u", "\x1b[117;5u"}
+# 터미널·멀티플렉서(herdr 등)가 보내는 형식이 terminfo 와 다르면 curses 가 키로 못 바꾸고 ESC + 글자들로 넘김.
+# 그런 경우를 위해 흔히 쓰는 형식을 직접 키로 바꿈 (normal·application 커서 모드, xterm·rxvt·vt 형식)
+ESC_KEYS = {
+    "\x1b[5~": curses.KEY_PPAGE, "\x1b[6~": curses.KEY_NPAGE,
+    "\x1b[H": curses.KEY_HOME, "\x1bOH": curses.KEY_HOME, "\x1b[1~": curses.KEY_HOME, "\x1b[7~": curses.KEY_HOME,
+    "\x1b[F": curses.KEY_END, "\x1bOF": curses.KEY_END, "\x1b[4~": curses.KEY_END, "\x1b[8~": curses.KEY_END,
+    "\x1b[A": curses.KEY_UP, "\x1bOA": curses.KEY_UP, "\x1b[B": curses.KEY_DOWN, "\x1bOB": curses.KEY_DOWN,
+    "\x1b[C": curses.KEY_RIGHT, "\x1bOC": curses.KEY_RIGHT, "\x1b[D": curses.KEY_LEFT, "\x1bOD": curses.KEY_LEFT,
+    "\x1b[Z": curses.KEY_BTAB,
+}
+# 키보드에 Home/End/PgUp/PgDn 이 없거나 터미널이 가로채는 경우의 대체 키 (less·vim 과 같은 배치)
+KEY_ALIASES = {4: curses.KEY_NPAGE, 21: curses.KEY_PPAGE,  # Ctrl+D / Ctrl+U
+               ord("<"): curses.KEY_HOME, ord(">"): curses.KEY_END}
+CANCEL_SEQS = {"\x1b", "\x1b[27u"}  # Esc (kitty 프로토콜이 켜지면 Esc 는 CSI 27 u 로 옴)
+
+STYLES = ("badge", "panel", "table")
+STYLE_LABELS = {"badge": "배지", "panel": "패널", "table": "표"}
+LANG_LABELS = {"ko": "한국어", "en": "English"}
+LANGS_NEXT = {"ko": "en", "en": "ko"}
+
+# ---------- 색 ----------
+HUES = ("red", "green", "yellow", "blue", "magenta", "cyan", "muted", "orange")
+PALETTE = {hue: n for n, hue in enumerate(HUES, 1)}  # 색 → curses pair 번호 (칩은 +10, 선택 줄 30, 바탕 31)
+# 선명: 데이터 종류마다 색 (이전 방식, 그대로 유지)
+ROLE_VIVID = {
+    "agent:claude": "yellow", "agent:codex": "green", "agent:gemini": "blue",
+    "state:OPEN": "green", "state:MERGED": "magenta", "state:CLOSED": "red",
+    f"tier:{classify.ACTIVE}": "green", f"tier:{classify.ASK}": "yellow",
+    f"tier:{classify.AUTO}": "cyan", f"tier:{classify.PROTECT}": "blue",
+    "jira:done": "green", "jira:indeterminate": "blue", "jira:new": "muted",
+    "msg:handoff": "magenta", "msg:event": "cyan", "msg:reply": "green",
+    "live": "green", "accent": "cyan", "id": "muted", "time": "muted", "muted": "muted",
+    "ok": "green", "warn": "yellow", "brand": "magenta", "badge": "cyan", "key": "cyan",
+}
+# 테마 팔레트 공통 규칙. 같은 색은 팔레트가 달라도 같은 뜻:
+#   초록 = 살아 있음·진행 중·OPEN·완료, 보라 = MERGED·작업 넘기기, 빨강 = CLOSED·실패, 노랑 = 확인 필요,
+#   파랑 = 커서·티켓 키·진행 중 티켓, 회색 = 시각·ID·버전 같은 보조 정보, 보호(할 일 없음)도 회색.
+#   PR 상태는 GitHub 와 같은 색. 에이전트 종류는 가장 중요한 구분이라 claude 주황 / codex 청록 / gemini 파랑
+ROLE_THEMED = {
+    "agent:claude": "orange", "agent:codex": "cyan", "agent:gemini": "blue",
+    "state:OPEN": "green", "state:MERGED": "magenta", "state:CLOSED": "red",
+    f"tier:{classify.ACTIVE}": "green", f"tier:{classify.ASK}": "yellow",
+    f"tier:{classify.AUTO}": "cyan", f"tier:{classify.PROTECT}": "muted",
+    "jira:done": "green", "jira:indeterminate": "blue", "jira:new": "muted",
+    "msg:handoff": "magenta", "msg:event": "cyan", "msg:reply": "green",
+    "live": "green", "accent": "blue", "id": "muted", "time": "muted", "muted": "muted",
+    "ok": "green", "warn": "yellow", "err": "red", "brand": "magenta", "badge": "blue", "key": "blue",
+}
+# 테마 팔레트: 각 테마의 공식 색표에서 바탕(bg)·본문(text)·보조 글자(muted)·선택 줄(sel)·색을 가져옴.
+# 바탕을 직접 칠해서 터미널 테마와 상관없이 대비가 유지됨. 보조 글자는 바탕 대비 4.5:1 이상이 되는 단계를 고름.
+# 터미널 기본·선명은 바탕을 칠하지 않고 터미널 테마의 16색을 씀
+PALETTES = {
+    "terminal": {"label": "터미널 기본", "roles": "themed"},
+    "vivid": {"label": "선명", "roles": "vivid"},
+    "catppuccin": {"label": "Catppuccin Mocha", "roles": "themed", "bg": "#1e1e2e", "text": "#cdd6f4",
+                   "muted": "#a6adc8", "sel": "#45475a", "red": "#f38ba8", "green": "#a6e3a1", "yellow": "#f9e2af",
+                   "blue": "#89b4fa", "magenta": "#cba6f7", "cyan": "#94e2d5", "orange": "#fab387"},
+    "tokyonight": {"label": "Tokyo Night", "roles": "themed", "bg": "#1a1b26", "text": "#c0caf5",
+                   "muted": "#9aa5ce", "sel": "#3b4261", "red": "#f7768e", "green": "#9ece6a", "yellow": "#e0af68",
+                   "blue": "#7aa2f7", "magenta": "#bb9af7", "cyan": "#7dcfff", "orange": "#ff9e64"},
+    "nord": {"label": "Nord", "roles": "themed", "bg": "#242933", "text": "#eceff4", "muted": "#a3abbd",
+             "sel": "#4c566a", "red": "#bf616a", "green": "#a3be8c", "yellow": "#ebcb8b", "blue": "#88c0d0",
+             "magenta": "#b48ead", "cyan": "#8fbcbb", "orange": "#d08770"},
+    "gruvbox": {"label": "Gruvbox Dark", "roles": "themed", "bg": "#282828", "text": "#ebdbb2", "muted": "#bdae93",
+                "sel": "#504945", "red": "#fb4934", "green": "#b8bb26", "yellow": "#fabd2f", "blue": "#83a598",
+                "magenta": "#d3869b", "cyan": "#8ec07c", "orange": "#fe8019"},
+    "github_dark": {"label": "GitHub Dark", "roles": "themed", "bg": "#0d1117", "text": "#e6edf3",
+                    "muted": "#9198a1", "sel": "#1f3a5f", "red": "#ff7b72", "green": "#3fb950", "yellow": "#d29922",
+                    "blue": "#58a6ff", "magenta": "#bc8cff", "cyan": "#39c5cf", "orange": "#ffa657"},
+    "github_light": {"label": "GitHub Light", "roles": "themed", "bg": "#ffffff", "text": "#1f2328",
+                     "muted": "#59636e", "sel": "#ddf4ff", "chip_fg": "#ffffff", "red": "#cf222e", "green": "#1a7f37",
+                     "yellow": "#9a6700", "blue": "#0969da", "magenta": "#8250df", "cyan": "#1b7c83",
+                     "orange": "#bc4c00"},
+}
+PALETTE_ORDER = tuple(PALETTES)
+BADGE_ROLES = ("agent", "state", "tier", "jira", "msg", "badge")  # 배지 스타일에서 칩(색 배경)으로 그리는 역할
+# 터미널 기본·선명의 256색 칩·선택 줄: 어두운 배경 + 밝은 글자를 직접 지정
+CHIP_256 = {"red": (217, 52), "green": (157, 22), "yellow": (229, 58), "blue": (153, 17),
+            "magenta": (219, 53), "cyan": (159, 23), "muted": (250, 238), "orange": (223, 94)}
+SEL_256 = (255, 24)  # 선택 줄: 흰 글자 + 짙은 파랑 배경
+_colors_on = False
+_rich = False  # 256색 사용 가능 (테마 팔레트·칩·선택색)
+_palette = "terminal"
+_screen = None  # 바탕색을 칠할 화면 (curses 실행 중에만)
+
+
+def hex256(code: str) -> int:
+    """#rrggbb → 가장 가까운 xterm 256색 번호 (6×6×6 색 큐브와 회색 24단계 중)."""
+    r, g, b = (int(code[i:i + 2], 16) for i in (1, 3, 5))
+    levels = (0, 95, 135, 175, 215, 255)
+
+    def near(v):
+        return min(range(6), key=lambda i: abs(levels[i] - v))
+    ci = (near(r), near(g), near(b))
+    cube = (levels[ci[0]], levels[ci[1]], levels[ci[2]])
+    gi = max(0, min(23, round((sum((r, g, b)) / 3 - 8) / 10)))
+    gray = 8 + gi * 10
+
+    def dist(c):
+        return (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2
+    if dist((gray, gray, gray)) < dist(cube):
+        return 232 + gi
+    return 16 + 36 * ci[0] + 6 * ci[1] + ci[2]
+
+
+def rgb256(n: int) -> tuple[int, int, int]:
+    """xterm 256색 번호 → 실제로 보이는 RGB (16 이상만)."""
+    if n >= 232:
+        v = 8 + (n - 232) * 10
+        return v, v, v
+    n -= 16
+    levels = (0, 95, 135, 175, 215, 255)
+    return levels[n // 36], levels[n // 6 % 6], levels[n % 6]
+
+
+def contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    """WCAG 대비율 (1~21). 본문 글자는 4.5 이상이면 읽기 편함."""
+    def lum(c):
+        ch = [v / 255 for v in c]
+        ch = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in ch]
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+    la, lb = sorted((lum(a), lum(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def init_colors(screen=None) -> None:
+    global _colors_on, _rich, _screen
+    _screen = screen
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    curses.use_default_colors()
+    _rich = curses.COLORS >= 256 and curses.COLOR_PAIRS >= 32
+    _colors_on = True
+    apply_palette(_palette)
+
+
+def themed(name: str | None = None) -> dict | None:
+    """바탕을 직접 칠하는 테마 팔레트면 그 색표, 아니면 None. 256색이 안 되는 터미널에서는 늘 None."""
+    pal = PALETTES[name or _palette]
+    return pal if "bg" in pal and (_rich or not _colors_on) else None
+
+
+def apply_palette(name: str) -> None:
+    """팔레트 선택. curses 가 켜져 있으면 색 pair 와 바탕을 다시 정의 (화면의 같은 pair 도 바로 바뀜)."""
+    global _palette
+    _palette = name if name in PALETTES else "terminal"
+    if not _colors_on:
+        return
+    theme = themed()
+    base = {"red": curses.COLOR_RED, "green": curses.COLOR_GREEN, "yellow": curses.COLOR_YELLOW,
+            "blue": curses.COLOR_BLUE, "magenta": curses.COLOR_MAGENTA, "cyan": curses.COLOR_CYAN,
+            "orange": curses.COLOR_YELLOW}  # 16색에는 주황이 없어서 노랑으로
+    bg = hex256(theme["bg"]) if theme else -1
+    for hue, n in PALETTE.items():
+        if theme:
+            fg = hex256(theme[hue])
+        else:
+            fg = base.get(hue, 8 if curses.COLORS >= 16 else curses.COLOR_WHITE)  # muted: 밝은 검정(회색)
+        curses.init_pair(n, fg, bg)
+        if _rich:
+            # 테마: 색 칩 + 바탕색 글자 (밝은 테마는 흰 글자). 그 밖: 어두운 칩 + 밝은 글자
+            chip = (hex256(theme.get("chip_fg", theme["bg"])), hex256(theme[hue])) if theme else CHIP_256[hue]
+            curses.init_pair(10 + n, *chip)
+    if _rich:
+        curses.init_pair(30, *((hex256(theme["text"]), hex256(theme["sel"])) if theme else SEL_256))
+    if theme:
+        curses.init_pair(31, hex256(theme["text"]), bg)
+    if _rich:
+        # 떠 있는 상자(메모 입력)의 바탕: 화면 바탕과 글자색을 조금 섞은 색. 테마가 없으면 어두운 회색 카드
+        if theme:
+            surface = hex256(blend(theme["bg"], theme["text"], 0.10))
+            fg = {k: hex256(theme[k]) for k in ("text", "muted", "blue", "cyan", "magenta", "green", "yellow", "red", "orange")}
+        else:
+            surface, fg = 236, {"text": 255, "muted": 246, "blue": 111, "cyan": 117, "magenta": 183, "green": 114,
+                                "yellow": 222, "red": 210, "orange": 216}
+        for i, name in enumerate(("text", "muted", "blue", "cyan", "magenta", "green", "yellow", "red", "orange")):
+            curses.init_pair(40 + i, fg[name], surface)
+    if _screen is not None:
+        _screen.bkgd(" ", curses.color_pair(31) if theme else 0)
+
+
+def wrap_lines(text: str, pos: int, w: int) -> tuple[list[tuple[str, bool]], tuple[int, int]]:
+    """입력 글을 w 칸 폭의 화면 줄로 접음 (띄어쓰기 기준, 공백이 없으면 글자 단위). 한글은 두 칸.
+    반환: [(화면 줄, 첫 줄(제목)의 일부인지)], 커서의 (화면 줄, 칸)."""
+    vis, cur, start = [], (0, 0), 0
+    for n, logical in enumerate(text.split("\n")):
+        segs, i = [], 0
+        while True:
+            j, used = i, 0
+            while j < len(logical) and used + width(logical[j]) <= w:
+                used += width(logical[j])
+                j += 1
+            if j >= len(logical):
+                segs.append((i, len(logical)))
+                break
+            k = logical.rfind(" ", i, j)
+            j = k + 1 if k > i else max(j, i + 1)
+            segs.append((i, j))
+            i = j
+        for a, b in segs:
+            end_here = (a, b) == segs[-1]
+            if start + a <= pos < start + b or (end_here and pos == start + b):
+                cur = (len(vis), width(logical[a:pos - start]))
+            vis.append((logical[a:b], n == 0))
+        start += len(logical) + 1
+    return vis, cur
+
+
+def blend(a: str, b: str, ratio: float) -> str:
+    """#rrggbb 두 색을 ratio 만큼 섞음 (0 = a, 1 = b)."""
+    ca, cb = ([int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in (a, b))
+    return "#" + "".join(f"{round(x + (y - x) * ratio):02x}" for x, y in zip(ca, cb))
+
+
+SURFACE_HUES = ("text", "muted", "blue", "cyan", "magenta", "green", "yellow", "red", "orange")
+
+
+def surface_attr(role: str | None = None, bold: bool = False) -> int:
+    """떠 있는 상자 안 글자: 상자 바탕 + 역할 색. 256색이 안 되면 바탕 없이 역할 색만."""
+    hue = (role_hue(role) if role else None) or "text"
+    if not _rich:
+        return (role_attr(role) if role else curses.A_NORMAL) | (curses.A_BOLD if bold else 0)
+    return curses.color_pair(40 + SURFACE_HUES.index(hue if hue in SURFACE_HUES else "text")) | \
+        (curses.A_BOLD if bold else 0)
+
+
+def role_hue(role: str) -> str | None:
+    table = ROLE_VIVID if PALETTES[_palette]["roles"] == "vivid" else ROLE_THEMED
+    return table.get(role) or table.get(role.split(":")[0])
+
+
+def role_attr(role: str) -> int:
+    color = role_hue(role)
+    if not color:
+        return curses.A_NORMAL
+    if not _colors_on:
+        return curses.A_DIM if color == "muted" else curses.A_NORMAL
+    attr = curses.color_pair(PALETTE[color])
+    if role in ("brand", "key", "accent"):
+        attr |= curses.A_BOLD
+    return attr
+
+
+def chip_attr(role: str) -> int:
+    color = role_hue(role) or "muted"
+    if _rich:
+        return curses.color_pair(10 + PALETTE[color]) | curses.A_BOLD
+    return (curses.color_pair(PALETTE[color]) if _colors_on else 0) | curses.A_REVERSE | curses.A_BOLD
+
+
+def sel_attr() -> int:
+    return (curses.color_pair(30) | curses.A_BOLD) if _rich else (curses.A_REVERSE | curses.A_BOLD)
+
+
+# 왼쪽 탭 아이콘 (세션·작업·이벤트·메시지·설정)
+TAB_ICONS = ("◉", "▤", "◷", "✉", "✎", "⚙")
+
+# 귀여운 요소: 헤더 오른쪽의 돌멩이 마스코트. 상태에 따라 표정이 바뀌고 가끔 눈을 깜빡임
+MASCOT = {"idle": "( •ᴗ• )", "blink": "( -ᴗ- )", "mail": "( °ᴗ°)✉", "happy": "( ˘ᴗ˘ )♪",
+          "sync": ("( •ᴗ•  )", "(  •ᴗ• )")}
+
+
+def mascot(now: float, syncing: bool, pending: int, happy_until: float) -> str:
+    if syncing:
+        return MASCOT["sync"][int(now * 3) % 2]
+    if now < happy_until:
+        return MASCOT["happy"]
+    if pending:
+        return MASCOT["mail"]
+    return MASCOT["blink"] if now % 5 < 0.3 else MASCOT["idle"]
+
+
+def is_badge(role: str) -> bool:
+    return role.split(":")[0] in BADGE_ROLES
+
+
+@dataclass
+class Item:
+    text: str
+    kind: str | None = None  # session | unit | message | setting | pr | compose | None(선택 불가)
+    ref: str | None = None
+    bold: bool = False
+    cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
+
+
+def cell_item(cells: list[tuple[str, str]], kind=None, ref=None, bold=False) -> Item:
+    return Item("  ".join(c for c, _ in cells if c), kind, ref, bold, cells)
+
+
+@dataclass
+class Section:
+    title: str
+    items: list[Item] = field(default_factory=list)
+    selectable: bool = True
+    tab: str = ""  # 왼쪽 탭에 표시할 짧은 이름
+    headers: list[str] | None = None  # 표 스타일의 열 머리글
+    meta: dict = field(default_factory=dict)  # 요약 구역의 숫자들 (상단 배너용)
+
+
+def width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def fit(text: str, cols: int) -> str:
+    """표시 폭 기준으로 자름. 한글·전각 문자는 2칸."""
+    out, used = [], 0
+    for c in text:
+        w = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used + w > cols:
+            break
+        out.append(c)
+        used += w
+    return "".join(out)
+
+
+def pad(text: str, cols: int) -> str:
+    text = fit(text, cols)
+    return text + " " * (cols - width(text))
+
+
+def _live_sessions(sessions) -> dict[str, dict]:
+    live: dict[str, dict] = {}
+    for path, by_sid in sessions.items():
+        for sid, s in by_sid.items():
+            if s["live"]:
+                entry = live.setdefault(sid, {**s, "paths": [], "looked": 0})
+                entry["seen"] = max(entry["seen"], s["seen"])
+                # 실제로 작업한 worktree 만 보여 줌. 읽기만 한 곳은 개수로만
+                if s["worked"]:
+                    entry["paths"].append(path)
+                else:
+                    entry["looked"] += 1
+    return live
+
+
+TIER_ORDER = (classify.ACTIVE, classify.ASK, classify.AUTO, classify.PROTECT)
+
+
+def settings_section(conn, page: str | None = None) -> Section:
+    """설정 탭. page="prod" 면 운영 브랜치 설정 하위 화면 (레포별)."""
+    headers = [t("항목"), t("값"), t("설명")]
+    rules, fixed = prod.rules(conn), prod.confirmed(conn)
+    repos = sorted(prod.repo_paths(conn))
+    if page == "prod":
+        items = [cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:")]
+        for repo in repos:
+            rule = rules.get(repo, prod.NONE)
+            items.append(cell_item([(repo, "accent"),
+                                    (prod.label(rule) + ("" if repo in fixed else t(" (추정)")), "badge"),
+                                    (t("Enter 로 편집 → ←→ 로 고르기 · i 브랜치 이름 입력 · Esc 로 끝"), "muted")],
+                                   "setting", f"prod:{repo}"))
+        items.append(cell_item([(t("다시 탐지"), "accent"), (t("실행"), "badge"),
+                                (t("Enter: 정하지 않은 레포를 지금 PR·브랜치로 다시 추정 (새 레포는 sync 때 추가)"), "muted")],
+                               "setting", "prod_redetect"))
+        return Section(t("설정 › 운영 브랜치"), items, tab=t("설정"), headers=headers)
+    if page == "peer":
+        return _peer_settings(conn, headers)
+    lang = i18n.lang()
+    style = store.get_setting(conn, "tui_style", "badge")
+    palette = store.get_setting(conn, "palette", "terminal")
+    palette = palette if palette in PALETTES else "terminal"
+    items = [
+        cell_item([(t("언어"), "accent"), (t(LANG_LABELS[lang]), "badge"),
+                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "lang"),
+        cell_item([(t("TUI 스타일"), "accent"), (t(STYLE_LABELS[style]), "badge"),
+                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "style"),
+        cell_item([(t("색상 팔레트"), "accent"), (t(PALETTES[palette]["label"]), "badge"),
+                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p"), "muted")], "setting", "palette"),
+    ]
+    # 레포별 운영 기준 (clean·top·report 가 같이 씀). 하위 화면에서 레포마다 고침
+    guessed = sum(1 for repo in repos if repo not in fixed)
+    items.append(cell_item([(t("운영 브랜치 설정"), "accent"),
+                            (t("레포 {n}개", n=len(repos)) + (t(" · 추정 {n}", n=guessed) if guessed else ""), "badge"),
+                            (t("Enter 로 열기 · 운영 PR(최종 반영)으로 볼 기준"), "muted")], "setting", "page:prod"))
+    relay = store.get_setting(conn, "slack_mode", "") == "relay"
+    items.append(cell_item([(t("사람 간 메시지"), "accent"),
+                            (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
+                            (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],
+                           "setting", "page:peer" if relay else "page:"))
+    return Section(t("설정"), items, tab=t("설정"), headers=headers)
+
+
+def _peer_settings(conn, headers) -> Section:
+    """설정 › 사람 간 메시지. 값은 relay 에서 읽어 둔 사본 (열 때·고칠 때 갱신)."""
+    policy = peer.cached(conn) or {"mode": "blacklist", "allow": [], "deny": []}
+    mode = policy.get("mode") or "blacklist"
+    items = [
+        cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:"),
+        cell_item([(t("받기 정책"), "accent"), (f"{mode} · {peer.label(policy)}", "badge"),
+                   (t("Enter 로 편집 → ←→ 로 blacklist·whitelist · Esc 로 끝"), "muted")], "setting", "peer_mode"),
+    ]
+    for which, name, desc in (("deny", "blacklist", t("blacklist: 목록에 없는 사람 모두 받음 (비면 전체 허용)")),
+                              ("allow", "whitelist", t("whitelist: 목록에 있는 사람만 받음"))):
+        active = (which == "allow") == (mode == "whitelist")
+        items.append(cell_item([(name + (" ●" if active else ""), "accent"),
+                                (", ".join(peer.names(policy.get(which) or [])) or "-", "badge"),
+                                (desc + " · " + t("Enter 로 입력 · 이름이나 Slack ID, 쉼표로 여럿"), "muted")],
+                               "setting", f"peer_list:{which}"))
+    return Section(t("설정 › 사람 간 메시지"), items, tab=t("설정"), headers=headers)
+
+
+def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
+          settings_page: str | None = None) -> list[Section]:
+    """목록 화면 구역들. curses 와 --once 출력이 공유."""
+    limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
+    root = root.rstrip("/") + "/"
+    from stoner import agents
+    procs = agents.live_sessions()
+    units, wts, prs, sessions = report._load(conn, procs)
+    categories = dict(conn.execute("SELECT id, jira_category FROM work_unit"))
+    live = _live_sessions(sessions)
+    # worktree 기록이 없는 세션(git 저장소 밖에서 뜬 dispatcher 등)도 살아 있으면 보여 줌
+    for sid, s in report.pathless_live(conn, procs).items():
+        live.setdefault(sid, {**s, "paths": [], "looked": 0})
+    names = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE ended_at IS NULL"))
+    roles = dict(conn.execute("SELECT session_id, role FROM session_role"))
+
+    session_items = []
+    for sid, s in sorted(live.items(), key=lambda kv: -kv[1]["seen"])[:limits["세션"]]:
+        touched = ", ".join(sorted({p.removeprefix(root) for p in s["paths"]})) or "-"
+        if s["looked"]:
+            touched += "  " + t("(참고 {n}곳)", n=s["looked"])
+        session_items.append(cell_item([
+            (sid[:8], "id"), (s["agent"], f"agent:{s['agent']}"),
+            (fit((f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-"), 36), ""),
+            (s["version"] or "?", "muted"),
+            (s["env"] or "-", "muted"), (report.ago(s["seen"], now), "time"), (touched, ""),
+        ], "session", sid))
+
+    def last_of(u):
+        return max((w["last"] or 0 for w in wts[u]), default=0)
+
+    def has_live(u):
+        """참고로만 본 세션·끝난 티켓은 ● 로 안 셈 (report.working_live 와 같은 기준)."""
+        return not report.is_closed(units[u]) and report.working_live(report._unit_sessions(wts[u], sessions))
+
+    def touched_live(u):
+        return any(sid in live for w in wts[u] for sid in sessions.get(w["path"], {}))
+
+    # 작업 단위: 활성 세션이 있거나 7일 내 활동, 기준 checkout 제외. 끝난 티켓은 맨 뒤로
+    active = [u for u in units if wts[u] and not all(w["is_base"] for w in wts[u])
+              and (touched_live(u) or last_of(u) >= now - 7 * 86400)]
+    work_items = []
+    for u in sorted(active, key=lambda u: (report.is_closed(units[u]), not has_live(u), -last_of(u)))[:limits["작업"]]:
+        unit = units[u]
+        tiers = defaultdict(int)
+        for w in wts[u]:
+            tiers[w["tier"]] += 1
+        top_tier = min(tiers, key=lambda x: TIER_ORDER.index(x) if x in TIER_ORDER else 9)
+        tier_text = " ".join(f"{i18n.tr(x)}{n}" for x, n in tiers.items())
+        title = unit["title"] or unit["id"].removeprefix("untracked:").removeprefix(root)
+        live_mark = has_live(u)
+        work_items.append(cell_item([
+            ("●" if live_mark else " ", "live"), (unit["ticket_key"] or t("(티켓없음)"), "accent"),
+            (unit["jira_status"] or "-", f"jira:{categories.get(u) or ''}"), (report.ago(last_of(u), now), "time"),
+            (f"wt{len(wts[u])}", "muted"), (tier_text, f"tier:{top_tier}"), (title, ""),
+            (" ".join(prs[u][-4:]) or "-", "muted"),
+        ], "unit", u, bold=live_mark))
+
+    events = conn.execute("SELECT ts, work_unit_id, summary FROM event_log WHERE source != 'backfill' "
+                          "ORDER BY ts DESC LIMIT ?", (limits["이벤트"],)).fetchall()
+    event_items = [cell_item([
+        (time.strftime('%m-%d %H:%M', time.localtime(ts)), "time"),
+        ((uid or '-').removeprefix('untracked:').removeprefix(root), "accent"), (i18n.tr(summary), ""),
+    ], "unit" if uid in units else None, uid) for ts, uid, summary in events]
+
+    msgs = conn.execute(
+        "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.to_type, m.to_value, m.subject, "
+        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
+        "GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?", (limits["메시지"],)).fetchall()
+    msg_items = []
+    for mid, ts, kind, state, sender, to_type, to_value, subject, delivered, acked in msgs:
+        to = to_type + (f":{to_value[:8] if to_type == 'session' else to_value}" if to_value else "")
+        status = t("대기") if not delivered else t("전달{n}", n=delivered) + (t("/확인{n}", n=acked) if acked else "")
+        msg_items.append(cell_item([
+            (time.strftime('%H:%M', time.localtime(ts)), "time"), (f"#{mid}", "id"),
+            (f"{kind}/{state}", f"msg:{kind}"), (sender[:8], "muted"), (f"→ {to}", ""),
+            (status, "ok" if delivered else "warn"), (subject or "", ""),
+        ], "message", mid))
+
+    session_titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
+    memo_items = [cell_item([(report.ago(m.created_at, now), "time"), (f"#{m.id}", "id"),
+                             (_memo_unit(m, root), "accent"), (_memo_title(m), ""),
+                             (memo_source(m, session_titles), "muted")], "memo", str(m.id))
+                  for m in memo.find(conn, limit=limits.get("메모", 50))]
+
+    tiers_all = defaultdict(int)
+    for u in units:
+        if wts[u] and not all(w["is_base"] for w in wts[u]):
+            for w in wts[u]:
+                tiers_all[w["tier"]] += 1
+    agents = defaultdict(int)
+    for s in live.values():
+        agents[s["agent"]] += 1
+    last_sync = conn.execute("SELECT MAX(last_seen_at) FROM worktree").fetchone()[0]
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
+        "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (now,)).fetchone()[0]
+    summary = cell_item([
+        ("stoner", "brand"),
+        (t("세션 {n} ({agents})", n=len(live), agents=", ".join(f"{a} {n}" for a, n in agents.items()) or "-"), ""),
+        (t("작업 {n}개", n=len(active)), ""),
+        (t("정리 자동 {auto} / 확인 {ask}", auto=tiers_all[classify.AUTO], ask=tiers_all[classify.ASK]),
+         "warn" if tiers_all[classify.ASK] else ""),
+        (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
+        (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
+    ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
+    none = [Item(t("없음"))]
+    return [
+        Section("stoner", [summary], selectable=False, meta={
+            "sessions": len(live), "agents": dict(agents), "work": len(active), "auto": tiers_all[classify.AUTO],
+            "ask": tiers_all[classify.ASK], "pending": pending, "last_sync": last_sync, "now": now}),
+        Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
+                headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")]),
+        Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
+                headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"]),
+        Section(t("최근 이벤트"), event_items or [Item(t("없음 (첫 sync 는 backfill 이라 표시 안 함)"))],
+                tab=t("이벤트"), headers=[t("시각"), t("작업"), t("내용")]),
+        Section(t("메시지"), msg_items or none, tab=t("메시지 {n}", n=len(msg_items)),
+                headers=[t("시각"), t("ID"), t("종류"), t("보낸 쪽"), t("받는 쪽"), t("전달"), t("제목")]),
+        Section(t("메모"), [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")] + memo_items,
+                tab=t("메모 {n}", n=len(memo_items)), headers=[t("시각"), t("ID"), t("작업"), t("내용"), t("남긴 곳")]),
+        settings_section(conn, settings_page),
+    ]
+
+
+def memo_source(m, titles: dict[str, str]) -> str:
+    """남긴 곳: 세션이면 세션 제목(없으면 ID 앞 8자리), top·터미널에서 직접 남겼으면 '직접'."""
+    if not m.author:
+        return t("직접")
+    return fit(titles.get(m.author) or m.author[:8], 24)
+
+
+def _memo_unit(m, root: str) -> str:
+    return (m.unit or "-").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
+
+
+def _memo_title(m) -> str:
+    """목록에 보이는 메모 제목: 본문 첫 줄, 줄이 더 있으면 뒤에 '(+N줄)' (Enter 로 열면 전체)."""
+    first = m.body.splitlines()[0] if m.body else ""
+    return f"{first}  ({more})" if (more := memo.more_lines(m)) else first
+
+
+def memo_lines(memos, now: float) -> list:
+    """상세 화면의 메모 줄. Enter 로 메모 상세, x 로 끝냄."""
+    return [Item(f"  {'✓' if m.done_at else '·'} #{m.id} {report.ago(m.created_at, now)}  {_memo_title(m)}",
+                 "memo", str(m.id)) for m in memos]
+
+
+# ---------- 상세 화면 ----------
+
+def heading(text: str, kind=None, ref=None) -> Item:
+    return Item(text, kind, ref, bold=True)
+
+
+def pr_item(url: str, number: int | None, title: str | None, base: str | None, state: str | None,
+            unit: str | None) -> Item:
+    """[번호] 제목 → 대상브랜치 상태 [티켓]. 선택 후 c 로 PR 링크 복사."""
+    number = number or url.rstrip("/").rsplit("/", 1)[-1]
+    ticket = "-" if not unit or unit.startswith("untracked:") else unit
+    target = [(base, "accent"), (state, f"state:{state}")] if base else [(t("(sync 전)"), "muted")]
+    cells = [("", ""), (f"[{number}]", "id"), (title or "-", ""), ("→", "muted"), *target, (f"[{ticket}]", "accent")]
+    return Item(f"  [{number}] {title or '-'} → {f'{base} {state}' if base else t('(sync 전)')} [{ticket}]",
+                "pr", url, cells=cells)
+
+
+PROD_PR = "prod_pr"  # 상세 화면 PR 구역을 운영 대상 PR 만 보이게 하는 토글 (상세를 옮겨도 유지)
+
+
+def production(conn, prs: list) -> list:
+    """운영 PR 만. 운영 기준은 레포마다 다름 (stoner prod-branch, prod.py)."""
+    rules = prod.rules(conn)
+    repo = dict(conn.execute("SELECT url, repo FROM pull_request"))
+    return [pr for pr in prs if prod.is_prod(rules.get(repo.get(pr[0])), pr[3], pr[2])]
+
+
+def pr_section(conn, title: str, prs: list, expanded: frozenset, empty: str) -> list:
+    """제목 줄(Enter 로 전체 ↔ 운영 PR 만) + PR 줄."""
+    prod_only = PROD_PR in expanded
+    shown = production(conn, prs) if prod_only else prs
+    if prod_only:
+        label = t("{title} {n}/{total}개 · 운영 PR 만  — Enter 로 전체 보기",
+                  title=title, n=len(shown), total=len(prs))
+    else:
+        label = t("{title} {n}개  — Enter 로 운영 PR 만 보기", title=title, n=len(prs))
+    return [heading(label, "fold", PROD_PR)] + ([pr_item(*pr) for pr in shown] or [empty])
+
+
+def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = frozenset()) -> tuple[str, list]:
+    unit = conn.execute("SELECT ticket_key, title, jira_status, jira_category, parent_key, parent_type "
+                        "FROM work_unit WHERE id = ?", (ref,)).fetchone()
+    name = ref.removeprefix("untracked:").removeprefix(root)
+    lines: list = []
+    if unit:
+        key, title, status, category, parent, ptype = unit
+        lines.append(Item("", cells=[(key or t("(티켓없음)"), "accent"), (status or "-", f"jira:{category or ''}"),
+                                     (title or "", ""), (f"({ptype or ''} {parent})" if parent else "", "muted")]))
+        lines[-1].text = "  ".join(c for c, _ in lines[-1].cells if c)
+    # 한 세션이 여러 worktree 를 만지는 경우가 많아서 세션 → worktree 순으로 보여 줌
+    wts = {path: (local, tier, reasons) for path, local, tier, reasons in conn.execute(
+        "SELECT path, local_state, tier, reasons FROM worktree WHERE work_unit_id = ? AND removed_at IS NULL", (ref,))}
+
+    def worktree_item(path: str, label: str, touches: int | None = None) -> Item:
+        local, tier, reasons = wts[path]
+        cells = [(label, "muted"), (path.removeprefix(root), ""), (local or "-", "muted"),
+                 (i18n.tr(tier) or "-", f"tier:{tier}"), (i18n.tr("; ".join(json.loads(reasons or "[]"))), "muted"),
+                 (t("{n}회", n=touches) if touches else "", "muted")]
+        return Item("  ".join(c for c, _ in cells if c), "worktree", path, cells=cells)
+
+    sessions: dict[str, dict] = {}
+    live = agents.live_sessions()
+    ids = store.live_ids(conn, live)
+    for sid, agent, title, pid, ended, path, seen, touches, worked in conn.execute(
+            "SELECT s.session_id, s.agent, s.title, s.pid, s.ended_at, sw.worktree_path, sw.last_seen_at, sw.touches, "
+            "sw.worked_at "
+            "FROM session_worktree sw JOIN agent_session s USING (session_id) JOIN worktree w ON w.path = sw.worktree_path "
+            "WHERE w.work_unit_id = ? AND w.removed_at IS NULL", (ref,)):
+        s = sessions.setdefault(sid, {"agent": agent, "title": title,
+                                      "alive": store.is_live(live, ids, agent, sid, ended, pid),
+                                      "seen": 0, "touches": 0, "paths": [], "worked": False, "looked": 0})
+        s["seen"], s["touches"] = max(s["seen"], seen or 0), s["touches"] + touches
+        s["worked"] = s["worked"] or worked is not None
+        if worked is not None:  # 실제로 작업한 worktree 만 아래에 펼침. 읽기만 한 곳은 개수로만
+            s["paths"].append((seen or 0, path, touches))
+        else:
+            s["looked"] += 1
+    lines += ["", heading(t("세션 · worktree"))]
+    for sid, s in sorted(sessions.items(), key=lambda kv: (not kv[1]["alive"], -kv[1]["seen"])):
+        alive = s["alive"]
+        cells = [("session", "muted"), (sid[:8], "id"), (s["agent"], f"agent:{s['agent']}"), (fit(s["title"] or "-", 36), ""),
+                 (t("활성") if alive else t("종료"), "live" if alive else "muted"),
+                 (report.ago(s["seen"], now), "time"), (t("{n}회", n=s["touches"]), "muted"),
+                 (t("참고만") if not s["worked"] else (t("참고 {n}곳", n=s["looked"]) if s["looked"] else ""), "muted")]
+        lines.append(Item("  ".join(c for c, _ in cells if c), "open_session", sid, bold=alive, cells=cells))
+        lines += [worktree_item(path, "    ㄴ worktree", touches) for _, path, touches in sorted(s["paths"], reverse=True)]
+    if not sessions:
+        lines.append(t("  없음"))
+    untouched = sorted(set(wts) - {path for s in sessions.values() for _, path, _ in s["paths"]})
+    if untouched:
+        lines += ["", heading(t("작업한 세션 없는 worktree"))] + [worktree_item(path, "worktree") for path in untouched]
+    prs = conn.execute("SELECT url, number, title, base, state, work_unit_id FROM pull_request "
+                       "WHERE work_unit_id = ? ORDER BY number DESC", (ref,)).fetchall()
+    lines += [""] + pr_section(conn, "PR", prs, expanded, t("  없음"))
+    memos = memo.find(conn, unit=ref, limit=20)
+    lines += ["", heading(t("메모 {n}  — Enter 로 이 작업에 새 메모", n=len(memos)), "memo_new", ref)] + memo_lines(memos, now)
+    lines += ["", heading(t("최근 이벤트"))]
+    events = conn.execute("SELECT ts, summary FROM event_log WHERE work_unit_id = ? ORDER BY ts DESC LIMIT 50",
+                          (ref,)).fetchall()
+    for ts, summary in events:
+        cells = [("", ""), (time.strftime('%m-%d %H:%M', time.localtime(ts)), "time"), (i18n.tr(summary), "")]
+        lines.append(Item("  ".join(c for c, _ in cells if c), cells=cells))
+    if not events:
+        lines.append(t("  없음"))
+    return t("작업 {ref}", ref=name), lines
+
+
+def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None = None,
+           expanded: frozenset = frozenset(), cmux: dict | None = None, cols: int = 0) -> tuple[str, list]:
+    """(제목, 본문 줄). 줄은 str 또는 Item(PR·세션처럼 동작 대상이 있는 줄, 색 있는 줄). herdr 는 세션 pane 표시용.
+    expanded: 펼친 접이식 구역 이름 (기본은 모두 접힘). cmux: 세션 ID → cmux 위치(adapters.cmux_locate) 표시용.
+    cols: 본문 칸 폭 — 있으면 메모 본문의 긴 줄을 그 폭에 맞게 접음 (없으면 줄 그대로)."""
+    root = root.rstrip("/") + "/"
+    if kind == "unit":
+        return _unit_detail(conn, ref, now, root, expanded)
+    if kind in ("session", "open_session"):
+        row = conn.execute("SELECT agent, agent_version, env_stack, start_cwd, pid, started_at, last_seen_at, "
+                           "last_prompt_at, ended_at, title, continued_in FROM agent_session WHERE session_id = ?",
+                           (ref,)).fetchone()
+        if not row:
+            return t("세션 {ref}", ref=ref[:8]), [t("기록 없음")]
+        agent, version, env, cwd, pid, started, seen, prompt, ended, title, continued = row
+        info = (herdr or {}).get(ref)
+        surface = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (ref,)).fetchone()
+        surface = surface[0] if surface else None
+        if info:  # herdr pane 이 있으면 herdr, 없으면 cmux surface (g 로 이동하는 순서와 같음)
+            place = t("herdr        {where}", where=info['pane_id'] + ' · ' + info.get('agent_status', '?')) \
+                + t("  → g 로 이동")
+        elif surface:
+            found = (cmux or {}).get(ref)
+            place = t("cmux         {where}", where=found["title"]) + t("  → g 로 이동") if found \
+                else t("cmux         {where}", where=t("cmux 에서 못 찾음 (창이 닫혔을 수 있음)"))
+        else:
+            place = t("위치          herdr·cmux 밖 세션")
+        lines = [
+            Item(t("세션 ID      {ref}", ref=ref), "session", ref),
+            t("제목          {title}", title=title or "-"),
+            t("에이전트      {agent} {version}  ({env})  pid {pid}", agent=agent, version=version or "?",
+              env=env or "-", pid=pid or "-"),
+            t("시작 위치     {cwd}", cwd=cwd or "-"),
+            t("시작 · 마지막 {started} · {seen}  (마지막 프롬프트 {prompt})", started=report.ago(started, now),
+              seen=report.ago(seen, now), prompt=report.ago(prompt, now)),
+            t("상태          {state}", state=t("종료") if ended else t("활성")),
+            place,
+        ]
+        # 대화를 백그라운드로 옮기면 같은 대화가 새 세션 ID 로 이어지고, 기록은 새 세션으로 합쳐 둠
+        if continued:
+            lines.append(Item(t("합쳐짐        → {sid}  (같은 대화가 이 세션 ID 로 이어짐, Enter 로 열기)", sid=continued[:8]),
+                              "open_session", continued))
+        previous = [r[0][:8] for r in conn.execute(
+            "SELECT session_id FROM agent_session WHERE continued_in = ? ORDER BY started_at", (ref,))]
+        if previous:
+            lines.append(t("이전 ID       {ids}  (같은 대화, 기록 합침)", ids=", ".join(previous)))
+        lines += ["", heading(t("작업한 worktree (최근 순)"))]
+        looked = []
+        for path, last, touches, worked in conn.execute(
+                "SELECT worktree_path, last_seen_at, touches, worked_at FROM session_worktree WHERE session_id = ? "
+                "ORDER BY COALESCE(worked_at, last_seen_at) DESC", (ref,)):
+            if worked is None:  # 읽기만 한 곳은 아래 한 줄로만
+                looked.append(path.removeprefix(root))
+                continue
+            unit = conn.execute("SELECT work_unit_id FROM worktree WHERE path = ?", (path,)).fetchone()
+            label = unit[0].removeprefix("untracked:").removeprefix(root) if unit else "-"
+            lines.append(f"  {pad(report.ago(worked, now), 9)} {t('{n}회', n=touches):>5}  {path.removeprefix(root)}  [{label}]")
+        if looked:
+            shown = ", ".join(looked[:5]) + (t(" 외 {n}곳", n=len(looked) - 5) if len(looked) > 5 else "")
+            lines.append(t("  참고만 한 곳 {n}곳: {paths}", n=len(looked), paths=shown))
+        made = conn.execute(
+            "SELECT sp.url, p.number, p.title, p.base, p.state, p.work_unit_id FROM session_pr sp "
+            "LEFT JOIN pull_request p ON p.url = sp.url WHERE sp.session_id = ? ORDER BY sp.created_at DESC",
+            (ref,)).fetchall()
+        lines += [""] + pr_section(conn, t("PR (hook 기록)"), made, expanded,
+                                   t("  없음") if made else t("  없음 (hook 이 PR 생성을 본 적 없음)"))
+        related = conn.execute(
+            "SELECT DISTINCT p.url, p.number, p.title, p.base, p.state, p.work_unit_id FROM session_worktree sw "
+            "JOIN worktree w ON w.path = sw.worktree_path AND w.is_base = 0 "
+            "JOIN pull_request p ON p.work_unit_id = w.work_unit_id AND p.head = w.branch "
+            "WHERE sw.session_id = ? AND p.url NOT IN (SELECT url FROM session_pr WHERE session_id = ?) "
+            "ORDER BY p.number DESC", (ref, ref)).fetchall()
+        # 이 세션이 만든 PR 은 위에 있으므로 빼고, 다른 세션·사람이 같은 브랜치에 올린 PR 만. 기본은 접어 둠
+        opened = "related_pr" in expanded
+        title_text = ("▾ " if opened else "▸ ") + t("같은 브랜치의 다른 PR {n}개 (이 세션 PR 제외)",
+                                                     n=len(related)) + ("" if opened else t("  — Enter 로 펼치기"))
+        lines += ["", heading(title_text, "fold", "related_pr")]
+        if PROD_PR in expanded:
+            related = production(conn, related)
+        if opened:
+            lines += [pr_item(*pr) for pr in related] or [t("  없음")]
+        memos = memo.find(conn, author=ref, include_done=True, limit=20)
+        if memos:
+            lines += ["", heading(t("이 세션이 남긴 메모 {n}", n=len(memos)))] + memo_lines(memos, now)
+        lines += ["", heading(t("메시지 (받음·보냄)  — Enter 로 이 세션에 보내기"), "compose", ref)]
+        rows = conn.execute(
+            "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.subject, d.adapter FROM message m "
+            "LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ? "
+            "WHERE d.session_id IS NOT NULL OR m.sender = ? ORDER BY m.created_at DESC LIMIT 30", (ref, ref)).fetchall()
+        for mid, ts, mkind, state, sender, subject, adapter in rows:
+            direction = t("보냄") if sender == ref else t("받음({adapter})", adapter=adapter)
+            lines.append(Item(f"  {time.strftime('%m-%d %H:%M', time.localtime(ts))} #{mid} {mkind}/{state} "
+                              f"{direction}  {subject or ''}", "compose", ref))
+        if not rows:
+            lines.append(Item(t("  없음"), "compose", ref))
+        return t("세션 {ref} · {agent}", ref=ref[:8], agent=agent), lines
+    if kind == "message":
+        row = conn.execute("SELECT kind, state, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, "
+                           "priority, created_at, expires_at FROM message WHERE id = ?", (ref,)).fetchone()
+        if not row:
+            return t("메시지 #{ref}", ref=ref), [t("기록 없음")]
+        mkind, state, sender, to_type, to_value, ticket, subject, body, refs, reply_to, priority, created, expires = row
+        lines = [
+            f"#{ref}  {mkind}/{state}  priority {priority}",
+            t("보낸 쪽 {sender}  →  {to}", sender=sender, to=to_type + (':' + to_value if to_value else '')),
+            t("티켓 {ticket}  ·  답장 대상 {reply}", ticket=ticket or "-", reply=reply_to or "-"),
+            t("생성 {created}  ·  만료 {expires}", created=time.strftime('%m-%d %H:%M', time.localtime(created)),
+              expires=time.strftime('%m-%d %H:%M', time.localtime(expires)) if expires else '-'),
+            "", t("제목: {subject}", subject=subject or "-"), "",
+        ]
+        lines += body.splitlines()
+        if json.loads(refs or "[]"):
+            lines += ["", heading("refs:")] + [f"  {r}" for r in json.loads(refs)]
+        lines += ["", heading(t("전달"))]
+        rows = conn.execute("SELECT session_id, adapter, delivered_at, acked_at FROM delivery WHERE message_id = ?",
+                            (ref,)).fetchall()
+        for sid, adapter, delivered, acked in rows:
+            lines.append(Item(f"  {sid[:8]}  {adapter}  {report.ago(delivered, now)}"
+                              + (t("  확인 {ago}", ago=report.ago(acked, now)) if acked else t("  미확인")),
+                              "session", sid))
+        if not rows:
+            lines.append(t("  아직 전달 안 됨"))
+        return t("메시지 #{ref}", ref=ref), lines
+    if kind == "memo":
+        m = memo.get(conn, int(ref))
+        if not m:
+            return t("메모 #{ref}", ref=ref), [t("기록 없음")]
+        state = t("끝남 {ago}", ago=report.ago(m.done_at, now)) if m.done_at else t("열림")
+        lines = [t("#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림", id=m.id, state=state, ago=report.ago(m.created_at, now)),
+                 t("작업        {unit}", unit=_memo_unit(m, root)),
+                 t("worktree    {path}", path=(m.path or "-").removeprefix(root))]
+        if m.author:
+            lines.append(Item(t("남긴 세션   {sid}  (Enter 로 열기)", sid=m.author), "open_session", m.author))
+        else:
+            lines.append(t("남긴 곳     직접 (top 또는 터미널)"))
+        lines += ["", heading(t("내용"))] + memo.body_lines(m, cols=cols)
+        return t("메모 #{ref}", ref=ref), lines
+    return "?", []
+
+
+def delete_word(text: str) -> str:
+    """끝의 공백과 그 앞 단어를 지움. 지금 줄이 비어 있으면 줄바꿈 하나만 지움."""
+    if text.endswith("\n"):
+        return text[:-1]
+    text = text.rstrip(" \t")
+    i = len(text)
+    while i > 0 and not text[i - 1].isspace():
+        i -= 1
+    return text[:i]
+
+
+def delete_line(text: str) -> str:
+    """지금 줄을 처음까지 지움. 이미 비어 있으면 줄바꿈 하나만 지움."""
+    if text.endswith("\n"):
+        return text[:-1]
+    return text[:text.rfind("\n") + 1]
+
+
+def _blank(line) -> bool:
+    return not (line.text if isinstance(line, Item) else line).strip()
+
+
+def section_bounds(lines: list, i: int) -> tuple[int, int]:
+    """상세 화면에서 i 번 줄이 속한 구역(빈 줄로 나뉜 덩어리)의 (첫 줄, 끝 줄)."""
+    start, end = i, i
+    while start > 0 and not _blank(lines[start - 1]):
+        start -= 1
+    while end < len(lines) - 1 and not _blank(lines[end + 1]):
+        end += 1
+    return start, end
+
+
+def jump_section(lines: list, i: int, direction: int) -> int:
+    """PgDn 은 다음 구역 첫 줄, 마지막 구역에서는 맨 아래 줄.
+    PgUp 은 지금 구역 첫 줄, 이미 첫 줄이면 이전 구역 첫 줄."""
+    start, end = section_bounds(lines, i)
+    if direction < 0 and i != start:
+        return start
+    j = end + 1 if direction > 0 else start - 1
+    while 0 <= j < len(lines) and _blank(lines[j]):
+        j += direction
+    if not 0 <= j < len(lines):
+        return len(lines) - 1 if direction > 0 else i
+    return j if direction > 0 else section_bounds(lines, j)[0]
+
+
+def session_surface(session_id: str) -> str | None:
+    """hook 이 기록한 그 세션의 cmux surface (CMUX_SURFACE_ID). cmux 밖 세션이면 None."""
+    conn = store.connect()
+    try:
+        row = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row and row[0] else None
+
+
+def focus_session(session_id: str, herdr: dict, surface: str | None = None) -> str:
+    """herdr 에 그 세션 pane 이 있으면 herdr, 없고 cmux surface 를 알면 cmux 로 이동."""
+    info = herdr.get(session_id)
+    if info:
+        r = subprocess.run(["herdr", "agent", "focus", info["pane_id"]], capture_output=True, text=True)
+        return t("{pane} 로 이동", pane=info["pane_id"]) if r.returncode == 0 else \
+            t("이동 실패: {err}", err=r.stderr.strip()[:60])
+    if surface:
+        ok, where = adapters.cmux_focus(surface)
+        return t("cmux {where} 로 이동", where=where) if ok else t("이동 실패: {err}", err=where[:60])
+    return t("herdr·cmux 밖 세션이라 이동 불가")
+
+
+def normalize_key(key: int | str) -> int:
+    """get_wch 결과(문자 또는 KEY_* 정수)를 handle 이 쓰는 정수 키로."""
+    if isinstance(key, str):
+        return ord(KO_KEYS.get(key, key)) if len(key) == 1 else -1
+    return key
+
+
+def ticket_url(unit_id: str) -> str | None:
+    """Jira 주소는 STONER_JIRA_URL > 설정 jira_url (예: https://<site>.atlassian.net/browse/). 없으면 열지 않음."""
+    if unit_id.startswith("untracked:"):
+        return None
+    base = os.environ.get("STONER_JIRA_URL")
+    if not base:
+        conn = store.connect()
+        try:
+            base = store.get_setting(conn, "jira_url", "")
+        finally:
+            conn.close()
+    return base.rstrip("/") + "/" + unit_id if base else None
+
+
+def open_ticket(unit_id: str) -> str:
+    url = ticket_url(unit_id)
+    if not url:
+        return t("티켓 없는 작업")
+    return open_url(url)
+
+
+def open_url(url: str) -> str:
+    r = subprocess.run(["open", url], capture_output=True, text=True)
+    return t("열기 {url}", url=url) if r.returncode == 0 else t("열기 실패: {err}", err=r.stderr.strip()[:60])
+
+
+def copy(text: str) -> str:
+    r = subprocess.run(["pbcopy"], input=text, capture_output=True, text=True)
+    return t("복사됨 {text}", text=text) if r.returncode == 0 else t("복사 실패: {err}", err=r.stderr.strip()[:60])
+
+
+# ---------- 그리기 도구 ----------
+
+def put(stdscr, y: int, x: int, text: str, attr: int, maxw: int) -> int:
+    """maxw 칸 안에서 그림. 다음 x 반환."""
+    if maxw <= 0:
+        return x
+    text = fit(text, maxw)
+    if text:
+        stdscr.addstr(y, x, text, attr)
+    return x + width(text)
+
+
+def box(stdscr, y: int, x: int, h: int, w: int, title: str = "", focus: bool = False) -> None:
+    """둥근 테두리. 제목은 위 테두리에. 커서가 있는 패널은 테두리를 강조색으로."""
+    line = role_attr("accent") if focus else role_attr("muted")
+    put(stdscr, y, x, "╭" + "─" * (w - 2) + "╮", line, w)
+    for yy in range(y + 1, y + h - 1):
+        put(stdscr, yy, x, "│", line, 1)
+        put(stdscr, yy, x + w - 1, "│", line, 1)
+    put(stdscr, y + h - 1, x, "╰" + "─" * (w - 2) + "╯", line, w)
+    if title:
+        put(stdscr, y, x + 2, f" {title} ", curses.A_BOLD | (role_attr("accent") if focus else 0), w - 4)
+
+
+def cell_width(text: str, role: str, style: str) -> int:
+    return width(text) + (2 if style == "badge" and is_badge(role) and text.strip() else 0)
+
+
+def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int) -> list[int] | None:
+    """열 너비: 마지막 열 빼고 내용(표 스타일이면 머리글 포함) 중 가장 긴 폭, 최대 32칸."""
+    rows = [it.cells for it in items if it.cells]
+    if not rows:
+        return None
+    n = max(len(r) for r in rows)
+    widths = []
+    for i in range(n - 1):
+        cand = [cell_width(r[i][0], r[i][1], style) for r in rows if i < len(r)]
+        if headers and i < len(headers):
+            cand.append(width(headers[i]))
+        widths.append(min(32, max(cand, default=0)))
+    widths.append(max(1, w - sum(widths) - (n - 1)))
+    return widths
+
+
+def put_cells(stdscr, y, x, w, cells, style, widths=None, sep=" ", base=0, plain=False) -> None:
+    """열 하나씩 역할 색으로 그림. 배지 스타일은 배지 역할을 칩으로. plain 이면(선택 줄) 색 없이 base 만."""
+    if not cells:
+        return
+    end = x + w
+    for i, (text, role) in enumerate(cells):
+        if x >= end:
+            break
+        if widths is None and not text:
+            continue
+        room = end - x
+        if widths is not None:
+            room = min(room, widths[i] if i < len(widths) else room)
+        if style == "badge" and is_badge(role) and text.strip() and not plain:
+            nx = put(stdscr, y, x, f" {text} ", chip_attr(role), room)
+        else:
+            nx = put(stdscr, y, x, text, base | (0 if plain else role_attr(role)), room)
+        if widths is not None:
+            nx = put(stdscr, y, nx, " " * (x + room - nx), base, x + room - nx)
+        if i < len(cells) - 1:
+            x = put(stdscr, y, nx, sep, base | (0 if plain or not sep.strip() else role_attr("muted")), end - nx)
+        else:
+            x = nx
+
+
+def draw_item(stdscr, y, x, w, item: Item, style: str, widths, selected: bool) -> None:
+    """선택 줄은 왼쪽에 강조 막대 + 선택색 배경."""
+    if selected:
+        base = sel_attr()
+        put(stdscr, y, x - 1, "▎", role_attr("accent"), 1)
+        put(stdscr, y, x, " " * w, base, w)
+    else:
+        base = curses.A_BOLD if item.bold else 0
+    if item.cells:
+        put_cells(stdscr, y, x, w, item.cells, style, widths if widths else None, base=base, plain=selected)
+    else:
+        attr = base | (role_attr("accent") if item.bold and not selected else 0)
+        put(stdscr, y, x, item.text, attr, w)
+
+
+def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
+    """두 줄 배너.
+    1줄: ◆ stoner 칩 · 설명 ……… 마스코트 · 시각
+    2줄: 현황 칩들 (값이 있으면 뜻 색, 없으면 회색) + 에이전트별 세션 수"""
+    nx = put(stdscr, y, x, " ◆ stoner ", chip_attr("brand"), w)
+    put(stdscr, y, nx + 2, t("에이전트 작업 현황"), role_attr("muted"), max(0, x + w - nx - 2))
+    clock = time.strftime("%H:%M")
+    right = x + w - width(clock)
+    put(stdscr, y, right, clock, curses.A_BOLD, width(clock))
+    put(stdscr, y, right - 2 - width(face), face, role_attr("brand"), width(face))
+    if not meta:
+        return
+    now = meta.get("now") or time.time()
+    stale = meta.get("last_sync") is None or now - meta["last_sync"] > 1800  # 30분 넘게 sync 안 됨
+    chips = [
+        (f"● {t('세션')} {meta['sessions']}", "ok" if meta["sessions"] else "muted"),
+        (f"▤ {t('작업')} {meta['work']}", "badge" if meta["work"] else "muted"),
+        (f"△ {t('확인 필요')} {meta['ask']}", "warn" if meta["ask"] else "muted"),
+        (f"✉ {t('미전달')} {meta['pending']}", "warn" if meta["pending"] else "muted"),
+        (f"⟳ sync {report.ago(meta['last_sync'], now)}", "warn" if stale else "muted"),
+    ]
+    cx = x
+    for text, role in chips:
+        if cx + width(text) + 2 > x + w:
+            break
+        cx = put(stdscr, y + 1, cx, f" {text} ", chip_attr(role), x + w - cx) + 1
+    # 에이전트별 세션 수는 칩 뒤에 에이전트 색 글자로
+    for agent, n in sorted(meta.get("agents", {}).items(), key=lambda kv: -kv[1]):
+        label = f"{agent} {n}"
+        if cx + width(label) + 2 > x + w:
+            break
+        cx = put(stdscr, y + 1, cx + 1, label, role_attr(f"agent:{agent}") | curses.A_BOLD, x + w - cx - 1)
+
+
+# ---------- 출력 ----------
+
+def render_text(sections: list[Section], cols: int = 160) -> str:
+    out = []
+    for sec in sections:
+        out.append(f"── {sec.title} " + "─" * max(0, cols - width(sec.title) - 4))
+        out.extend(fit(item.text, cols) for item in sec.items)
+    return "\n".join(out)
+
+
+def once(root: str, cols: int) -> str:
+    conn = store.connect()
+    try:
+        return render_text(frame(conn, time.time(), root, {"세션": 12, "작업": 15, "이벤트": 10, "메시지": 8}), cols)
+    finally:
+        conn.close()
+
+
+class App:
+    """왼쪽 탭으로 구역을 고르고, 오른쪽에서 목록 ↔ 상세 화면을 오감. 상세에서 다른 상세로 들어가면 ← 로 되돌아옴."""
+
+    def __init__(self, root: str, interval: int):
+        self.root, self.interval = root, interval
+        self.sections: list[Section] = []
+        self.style = "badge"
+        self.active = 1  # 0 은 요약(선택 불가)
+        self.on_tabs = False  # True 면 커서가 왼쪽 탭에 있음
+        self.cursor = defaultdict(int)
+        self.detail: tuple[str, list, str, str] | None = None  # (제목, 줄, kind, ref)
+        self.history: list[tuple[tuple, int, int]] = []  # 상세 → 상세로 들어갈 때 이전 화면 (detail, dcursor, scroll)
+        self.scroll = 0  # 상세 화면의 첫 표시 줄
+        self.dcursor = 0  # 상세 화면의 선택 줄
+        self.message = ""
+        self.last = 0.0
+        self.syncing: subprocess.Popen | None = None
+        self.herdr: dict = {}
+        self.cmux: dict = {}  # 세션 ID → cmux 위치 (세션 상세를 열 때 조회)
+        self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
+        self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
+        self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
+        self.visible: dict[int, int] = {}  # 구역별로 마지막에 그린 줄 수 (PgUp/PgDn 이동 폭)
+        self.editing: str | None = None  # 편집 중인 설정 키 (lang·style·palette·prod:<레포>)
+        self.typing: str | None = None  # 운영 브랜치 이름 입력 중인 글자
+        self.settings_page: str | None = None  # 설정 탭의 하위 화면 (prod = 운영 브랜치 설정)
+        self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
+        self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
+        self.pending = 0  # 미전달 메시지 수 (마스코트 표정)
+        self.happy_until = 0.0  # 복사·열기·보내기 성공 뒤 잠깐 웃는 얼굴
+        self.expanded: set[str] = set()  # 상세 화면에서 펼친 접이식 구역 (새 상세를 열면 다시 접힘)
+        # stoner update 로 코드가 바뀌면 스스로 다시 실행 (옛 코드로 계속 돌면 DB 스키마·화면이 어긋남)
+        self.code_time = stale.code_mtime()
+        self.last_input = time.time()
+        self.restart = False
+        self._resume()
+
+    RESUME_ENV = "STONER_TOP_RESUME"
+    RESTART_IDLE = 5       # 마지막 입력 뒤 이만큼(초) 지나야 다시 실행
+    RESTART_IDLE_DETAIL = 60  # 상세 화면을 보는 중이면 더 기다림 (다시 실행하면 상세는 닫힘)
+
+    def _resume(self) -> None:
+        """다시 실행 전 탭·선택을 이어받음."""
+        raw = os.environ.pop(self.RESUME_ENV, None)
+        if not raw:
+            return
+        try:
+            state = json.loads(raw)
+            self.active, self.on_tabs = int(state["active"]), bool(state["on_tabs"])
+            self.cursor.update({int(k): int(v) for k, v in state["cursor"].items()})
+            self.settings_page = state.get("settings_page")
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def resume_state(self) -> str:
+        return json.dumps({"active": self.active, "on_tabs": self.on_tabs, "cursor": dict(self.cursor),
+                           "settings_page": self.settings_page})
+
+    def restart_due(self, now: float) -> bool:
+        """코드가 바뀌었고 입력 중이 아니며 한동안 입력이 없음."""
+        if stale.code_mtime() <= self.code_time + 1:
+            return False
+        busy = (self.typing is not None or self.compose is not None or self.editing is not None
+                or (self.syncing is not None and self.syncing.poll() is None))
+        idle = self.RESTART_IDLE_DETAIL if self.detail else self.RESTART_IDLE
+        if busy or now - self.last_input < idle:
+            self.message = t("새 버전 받음 → 입력이 없으면 다시 실행")
+            return False
+        return True
+
+    def reload(self) -> None:
+        conn = store.connect()
+        try:
+            self.style = store.get_setting(conn, "tui_style", "badge")
+            palette = store.get_setting(conn, "palette", "terminal")
+            if palette != _palette:
+                apply_palette(palette)
+            titles.refresh(conn)
+            self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page)
+            self.pending = conn.execute(
+                "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
+                "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
+            if self.detail:
+                _, _, kind, ref = self.detail
+                title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
+                                     self.cmux, self.detail_w)
+                self.detail = (title, lines, kind, ref)
+        finally:
+            conn.close()
+        self.last = time.time()
+
+    def open_detail(self, kind: str, ref: str, push: bool = False) -> None:
+        if kind == "session":
+            self.herdr = adapters.herdr_agents()
+            surface = None if ref in self.herdr else session_surface(ref)
+            self.cmux = {ref: where} if surface and (where := adapters.cmux_locate(surface)) else {}
+        conn = store.connect()
+        try:
+            self.expanded &= {PROD_PR}  # 접이식 구역은 다시 접고, 운영 PR 만 보기는 유지
+            title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
+                                     self.cmux, self.detail_w)
+        finally:
+            conn.close()
+        if push and self.detail:
+            self.history.append((self.detail, self.dcursor, self.scroll))
+        elif not push:
+            self.history = []
+        self.detail, self.scroll, self.dcursor = (title, lines, kind, ref), 0, 0
+
+    def back(self) -> None:
+        if self.history:
+            self.detail, self.dcursor, self.scroll = self.history.pop()
+            self.reload()
+        else:
+            self.detail = None
+
+    def open_selected(self) -> None:
+        item = self.selected()
+        if item and item.kind == "memo_new":
+            self.new_memo(item.ref or None)
+            return
+        if item and item.kind == "setting" and item.ref.startswith("page:"):
+            self.open_settings_page(item.ref.split(":", 1)[1] or None)
+            return
+        if item and item.kind == "setting" and item.ref == "prod_redetect":
+            conn = store.connect()
+            try:
+                self.message = t("운영 기준 다시 추정: 레포 {n}개", n=prod.redetect(conn))
+            finally:
+                conn.close()
+            self.reload()
+            return
+        if item and item.kind == "setting" and item.ref.startswith("peer_list:"):
+            self.editing = item.ref  # 목록은 바로 글자 입력 (지금 목록을 채워 둠)
+            conn = store.connect()
+            try:
+                current = (peer.cached(conn) or {}).get(item.ref.split(":", 1)[1]) or []
+            finally:
+                conn.close()
+            self.typing = ",".join(peer.names(current))
+            return
+        if item and item.kind == "setting":
+            self.editing = item.ref  # 설정 편집: ←→ 로 값 바꾸고 Enter·Esc 로 끝냄
+            return
+        if not item or not item.kind:
+            self.message = t("열 수 없는 항목")
+            return
+        self.open_detail(item.kind, item.ref)
+
+    def open_settings_page(self, page: str | None) -> None:
+        """설정 하위 화면 열기·닫기. 닫으면 커서는 들어갔던 줄로."""
+        previous, self.settings_page = self.settings_page, page
+        if page == "peer":
+            self._peer_call()
+        self.reload()
+        items = self.sections[self.active].items
+        self.cursor[self.active] = 1 if page else next(
+            (i for i, it in enumerate(items) if it.ref == f"page:{previous}"), 0)
+
+    def _peer_call(self, fn=None) -> None:
+        """relay 의 받는 사람 정책 읽기(fn 없음)·고치기. 실패는 아래 줄 알림으로."""
+        from stoner.channels import ChannelError
+        from stoner.channels.slack import relay as slack_relay
+        conn = store.connect()
+        try:
+            ch = slack_relay.from_settings(conn)
+            policy = fn(conn, ch) if fn else peer.sync_policy(conn, ch)
+            if fn:
+                self.message = t("받기 정책: {v}", v=f"{policy['mode']} · {peer.label(policy)}")
+        except (ChannelError, OSError) as e:
+            self.message = t("relay 서버에서 정책을 못 읽음: {err}", err=e)
+        finally:
+            conn.close()
+
+    def change_setting(self, key: str, step: int = 1) -> None:
+        """설정값을 다음(step=1)·이전(step=-1) 값으로. 저장 후 화면 전체를 다시 그림."""
+        def shift(options, current):
+            return options[(options.index(current) + step) % len(options) if current in options else 0]
+
+        conn = store.connect()
+        try:
+            if key == "peer_mode":
+                current = (peer.cached(conn) or {}).get("mode") or "blacklist"
+                self._peer_call(lambda c, ch: peer.sync_policy(c, ch, mode=shift(peer.MODES, current)))
+            elif key.startswith("prod:"):
+                repo = key.split(":", 1)[1]
+                current = prod.rules(conn).get(repo, prod.NONE)
+                value = shift(prod.choices(prod.repo_paths(conn).get(repo, ""), current), current)
+                prod.save(conn, {repo: value})
+                self.message = t("운영 기준 {repo}: {v}", repo=repo, v=prod.label(value))
+            elif key == "lang":
+                value = shift(i18n.LANGS, i18n.lang())
+                i18n.set_lang(conn, value)
+                self.message = t("언어: {v}", v=t(LANG_LABELS[value]))
+            elif key == "palette":
+                value = shift(PALETTE_ORDER, store.get_setting(conn, "palette", "terminal"))
+                with conn:
+                    store.set_setting(conn, "palette", value)
+                self.message = t("팔레트: {v}", v=t(PALETTES[value]["label"]))
+            else:
+                value = shift(STYLES, store.get_setting(conn, "tui_style", "badge"))
+                with conn:
+                    store.set_setting(conn, "tui_style", value)
+                self.message = t("TUI 스타일: {v}", v=t(STYLE_LABELS[value]))
+        finally:
+            conn.close()
+        self.repaint = True
+        self.reload()
+
+    def selected(self) -> Item | None:
+        sec = self.sections[self.active] if self.active < len(self.sections) else None
+        if not sec or not sec.items:
+            return None
+        self.cursor[self.active] = min(self.cursor[self.active], len(sec.items) - 1)
+        return sec.items[self.cursor[self.active]]
+
+    def memo_key(self, raw: int | str) -> None:
+        """메모 레터박스의 키. 커서(pos) 위치에 넣고 지우며, 화살표·Home/End 로 커서를 옮김."""
+        c = self.compose
+        text, pos = c["text"], c.get("pos", len(c["text"]))
+        key = ESC_KEYS.get(raw, raw) if isinstance(raw, str) else raw
+        start = text.rfind("\n", 0, pos) + 1  # 지금 줄의 처음
+        end = text.find("\n", pos)
+        end = len(text) if end < 0 else end
+        if raw in NEWLINE_SEQS:
+            text, pos = text[:pos] + "\n" + text[pos:], pos + 1
+        elif raw in WORD_DELETE_SEQS or raw in LINE_DELETE_SEQS:
+            before = (delete_word if raw in WORD_DELETE_SEQS else delete_line)(text[:pos])
+            text, pos = before + text[pos:], len(before)
+        elif raw in CANCEL_SEQS:
+            self.compose, self.message = None, t("메모 취소")
+            return
+        elif key == curses.KEY_LEFT:
+            pos = max(0, pos - 1)
+        elif key == curses.KEY_RIGHT:
+            pos = min(len(text), pos + 1)
+        elif key == curses.KEY_HOME:
+            pos = start
+        elif key == curses.KEY_END:
+            pos = end
+        elif key in (curses.KEY_UP, curses.KEY_DOWN):  # 같은 칸 위치로 윗줄·아랫줄
+            col = pos - start
+            if key == curses.KEY_UP and start > 0:
+                prev = text.rfind("\n", 0, start - 1) + 1
+                pos = min(prev + col, start - 1)
+            elif key == curses.KEY_DOWN and end < len(text):
+                nxt_end = text.find("\n", end + 1)
+                pos = min(end + 1 + col, len(text) if nxt_end < 0 else nxt_end)
+        elif raw in ("\n", "\r", curses.KEY_ENTER):
+            self.send_compose()
+            return
+        elif raw in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            if pos:
+                text, pos = text[:pos - 1] + text[pos:], pos - 1
+        elif key == curses.KEY_DC or raw == "\x1b[3~":
+            text = text[:pos] + text[pos + 1:]
+        elif isinstance(raw, str) and raw.startswith("\x1b"):
+            pass
+        elif isinstance(raw, str) and raw.isprintable():
+            text, pos = text[:pos] + raw + text[pos:], pos + len(raw)
+        c["text"], c["pos"] = text, pos
+
+    def compose_key(self, raw: int | str) -> None:
+        """입력창이 열려 있을 때의 키. 한글을 그대로 받아야 하므로 normalize_key 를 거치지 않음."""
+        c = self.compose
+        if c["mode"] == "memo":
+            self.memo_key(raw)
+            return
+        if raw in NEWLINE_SEQS:
+            c["text"] += "\n"
+        elif raw in WORD_DELETE_SEQS:
+            c["text"] = delete_word(c["text"])
+        elif raw in LINE_DELETE_SEQS:
+            c["text"] = delete_line(c["text"])
+        elif raw in CANCEL_SEQS:
+            self.compose, self.message = None, t("메모 취소") if c["mode"] == "memo" else t("보내기 취소")
+        elif isinstance(raw, str) and raw.startswith("\x1b"):
+            pass  # 그 밖의 키 시퀀스는 무시
+        elif raw in ("\n", "\r", curses.KEY_ENTER):
+            self.send_compose()
+        elif raw == "\t" and c["mode"] != "memo":
+            c["mode"] = "herdr" if c["mode"] == "stoner" else "stoner"
+        elif raw in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            c["text"] = c["text"][:-1]
+        elif isinstance(raw, str) and raw.isprintable():
+            c["text"] += raw
+
+    def send_compose(self) -> None:
+        c = self.compose
+        text = c["text"].strip()
+        if not text:
+            self.message = t("빈 메모") if c["mode"] == "memo" else t("빈 메시지")
+            return
+        if c["mode"] == "memo":
+            conn = store.connect()
+            try:
+                if c.get("edit"):
+                    mid = memo.edit(conn, c["edit"], text).id
+                else:
+                    mid = memo.add(conn, text, time.time(), ticket=c["unit"])
+            except ValueError as e:  # [APPROVED] 머리표인데 사용자 메시지 근거가 없음 등
+                self.message = str(e)
+                return
+            finally:
+                conn.close()
+            self.message = t("메모 #{id} 고침", id=mid) if c.get("edit") else t("메모 #{id} 남김", id=mid)
+        elif c["mode"] == "stoner":
+            conn = store.connect()
+            try:
+                with conn:
+                    mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=c["sid"],
+                                       body=text, now=time.time(), subject=text[:40], priority="wake")
+                    adapters.push(conn, time.time())  # Codex 등은 herdr 알림, Claude 는 대기 hook 이 깨움
+            finally:
+                conn.close()
+            self.message = t("#{mid} 보냄 (참고 정보로 전달됨)", mid=mid)
+        else:
+            info = adapters.herdr_agents().get(c["sid"])
+            if not info:
+                self.message = t("herdr 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기")
+                return
+            r = subprocess.run(["herdr", "agent", "prompt", info["pane_id"], text], capture_output=True, text=True)
+            if r.returncode != 0:
+                self.message = t("입력 실패: {err}", err=r.stderr.strip()[:60])
+                return
+            self.message = t("{pane} 에 직접 입력함", pane=info["pane_id"])
+        self.compose = None
+        self.cheer()
+        self.reload()
+
+    def target(self) -> tuple[str | None, str | None]:
+        """g·c·Enter 가 적용될 대상: 상세 화면에서 대상이 있는 줄(PR·세션) → 상세 화면 항목 → 목록 선택 항목 순."""
+        line = self.detail_line()
+        if line and line.kind in ("pr", "session", "open_session"):
+            return ("session" if line.kind == "open_session" else line.kind), line.ref
+        if self.detail:
+            return self.detail[2], self.detail[3]
+        item = self.selected()
+        return (item.kind, item.ref) if item else (None, None)
+
+    def detail_line(self) -> Item | None:
+        if not self.detail or not self.detail[1]:
+            return None
+        self.dcursor = min(self.dcursor, len(self.detail[1]) - 1)
+        line = self.detail[1][self.dcursor]
+        return line if isinstance(line, Item) else None
+
+    def cheer(self) -> None:
+        if not any(word in self.message for word in ("실패", "불가", "없음", "failed", "cannot", "nothing")):
+            self.happy_until = time.time() + 2.5
+
+    def go(self) -> None:
+        kind, ref = self.target()
+        if kind == "pr":
+            self.message = open_url(ref)
+        elif kind == "session":
+            self.message = focus_session(ref, adapters.herdr_agents(), session_surface(ref))
+        elif kind == "unit":
+            self.message = open_ticket(ref)
+        else:
+            self.message = t("이동할 대상 없음")
+        self.cheer()
+
+    def copy_target(self) -> None:
+        kind, ref = self.target()
+        if kind in ("pr", "session"):
+            self.message = copy(ref)
+        elif kind == "unit":
+            url = ticket_url(ref)
+            self.message = copy(url) if url else t("티켓 없는 작업")
+        else:
+            self.message = t("복사할 대상 없음")
+        self.cheer()
+
+    def move(self, delta: int) -> None:
+        """한 칸 이동. 구역 끝을 넘으면 옆 구역으로 넘어감 (요약 구역 0 은 건너뜀)."""
+        cur = self.cursor[self.active] + delta
+        if cur >= len(self.sections[self.active].items):
+            if self.active < len(self.sections) - 1:
+                self.active += 1
+                self.cursor[self.active] = 0
+        elif cur < 0:
+            if self.active > 1:
+                self.active -= 1
+                self.cursor[self.active] = len(self.sections[self.active].items) - 1
+        else:
+            self.cursor[self.active] = cur
+
+    def page(self, direction: int, rows: int) -> None:
+        """탭 안에서 한 화면씩. 이미 탭 끝(처음)이면 다음 탭 첫 항목(이전 탭 끝 항목)으로 넘어감 (상세 화면과 같은 방식)."""
+        n = len(self.sections[self.active].items)
+        cur = self.cursor[self.active]
+        if (direction > 0 and cur >= n - 1) or (direction < 0 and cur <= 0):
+            self.move(direction)
+            return
+        step = max(1, self.visible.get(self.active, rows // 2) - 1)
+        self.cursor[self.active] = max(0, min(n - 1, cur + direction * step))
+
+    def handle(self, key: int, rows: int) -> bool:
+        """False 면 종료."""
+        if self.typing is not None:  # 운영 브랜치 이름·사람 간 메시지 목록 직접 입력
+            if key in (10, 13, curses.KEY_ENTER) and self.editing and self.editing.startswith("peer_list:"):
+                which = self.editing.split(":", 1)[1]
+                refs = [r.strip() for r in self.typing.split(",") if r.strip()]
+                self._peer_call(lambda c, ch: peer.set_list(c, ch, which, refs))
+                self.typing = self.editing = None
+                self.reload()
+            elif key in (10, 13, curses.KEY_ENTER):
+                name = self.typing.strip()
+                if name:
+                    conn = store.connect()
+                    try:
+                        repo = self.editing.split(":", 1)[1]
+                        prod.save(conn, {repo: name})
+                        self.message = t("운영 기준 {repo}: {v}", repo=repo, v=name)
+                    finally:
+                        conn.close()
+                    self.reload()
+                self.typing = None
+            elif key == 27:
+                self.typing = None
+                if (self.editing or "").startswith("peer_list:"):
+                    self.editing = None
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                self.typing = self.typing[:-1]
+            elif 32 < key < 127:
+                self.typing += chr(key)
+            return True
+        key = KEY_ALIASES.get(key, key)
+        if self.detail:
+            if key in (27, curses.KEY_LEFT, curses.KEY_BACKSPACE, 127, ord("h")):
+                self.back()
+                return True
+            if key == ord("q"):
+                return False
+            if key == ord("p"):
+                self.change_setting("palette")
+                return True
+            last = max(0, len(self.detail[1]) - 1)
+            line = self.detail_line()
+            if key in (curses.KEY_DOWN, ord("j")):
+                self.dcursor = min(last, self.dcursor + 1)
+            elif key in (curses.KEY_UP, ord("k")):
+                self.dcursor = max(0, self.dcursor - 1)
+            elif key in (curses.KEY_NPAGE, ord(" ")):
+                self.dcursor = jump_section(self.detail[1], self.dcursor, 1)
+            elif key == curses.KEY_PPAGE:
+                self.dcursor = jump_section(self.detail[1], self.dcursor, -1)
+            elif key == curses.KEY_HOME:
+                self.dcursor = 0
+            elif key == curses.KEY_END:
+                self.dcursor = last
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind == "fold":
+                self.expanded ^= {line.ref}
+                self.reload()
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind == "memo":
+                self.open_detail("memo", line.ref, push=True)
+            elif (key in (10, 13, curses.KEY_ENTER) and line and line.kind == "memo_new") or \
+                    (key == ord("n") and self.detail[2] == "unit"):
+                self.new_memo(self.detail[3])
+            elif key == ord("x") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
+                self.toggle_memo(self.detail[3] if self.detail[2] == "memo" else line.ref)
+            elif key == ord("e") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
+                self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind == "open_session":
+                self.open_detail("session", line.ref, push=True)  # 작업 상세의 세션 줄 → 세션 상세 (← 로 복귀)
+            elif key in (10, 13, curses.KEY_ENTER):
+                if line and line.kind in ("pr", "session"):
+                    self.go()
+                elif line and line.kind == "compose":
+                    self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
+            elif key == ord("g"):
+                self.go()
+            elif key == ord("c"):
+                self.copy_target()
+            return True
+        if key == ord("q"):
+            return False
+        if self.editing:
+            if key == ord("i") and self.editing.startswith("prod:"):
+                self.typing = ""
+                return True
+            if key in (curses.KEY_LEFT, ord("h")):
+                self.change_setting(self.editing, -1)
+            elif key in (curses.KEY_RIGHT, ord("l"), ord(" ")):
+                self.change_setting(self.editing, 1)
+            elif key in (27, 10, 13, curses.KEY_ENTER):
+                self.editing = None
+            elif key in (curses.KEY_UP, curses.KEY_DOWN, ord("j"), ord("k")):
+                self.editing = None
+                self.move(1 if key in (curses.KEY_DOWN, ord("j")) else -1)
+            return True
+        last = len(self.sections) - 1
+        if key == ord("p"):
+            self.change_setting("palette")
+        elif key == 9:  # Tab
+            self.active = self.active % last + 1
+        elif key == curses.KEY_BTAB:
+            self.active = (self.active - 2) % last + 1
+        elif self.on_tabs:
+            if key in (curses.KEY_DOWN, ord("j")):
+                self.active = min(last, self.active + 1)
+            elif key in (curses.KEY_UP, ord("k")):
+                self.active = max(1, self.active - 1)
+            elif key in (curses.KEY_NPAGE, curses.KEY_END):  # 탭은 몇 개 안 되므로 PgDn·End 는 마지막 탭
+                self.active = last
+            elif key in (curses.KEY_PPAGE, curses.KEY_HOME):
+                self.active = 1
+            elif key in (curses.KEY_RIGHT, ord("l"), 10, 13, curses.KEY_ENTER):
+                self.on_tabs = False
+        elif key in (curses.KEY_LEFT, ord("h"), 27) and self.settings_page \
+                and self.sections[self.active].tab == t("설정"):
+            self.open_settings_page(None)  # 하위 화면에서는 ←·Esc 가 설정으로
+        elif key in (curses.KEY_LEFT, ord("h")):
+            self.on_tabs = True
+        elif key in (curses.KEY_DOWN, ord("j")):
+            self.move(1)
+        elif key in (curses.KEY_UP, ord("k")):
+            self.move(-1)
+        elif key == curses.KEY_NPAGE:
+            self.page(1, rows)
+        elif key == curses.KEY_PPAGE:
+            self.page(-1, rows)
+        elif key == curses.KEY_HOME:
+            self.cursor[self.active] = 0
+        elif key == curses.KEY_END:
+            self.cursor[self.active] = max(0, len(self.sections[self.active].items) - 1)
+        elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l"), ord(" ")):
+            if key != ord(" ") or (self.selected() and self.selected().kind == "setting"):
+                self.open_selected()
+        elif key == ord("g"):
+            self.go()
+        elif key == ord("c"):
+            self.copy_target()
+        elif key == ord("x") and self.selected() and self.selected().kind == "memo":
+            self.toggle_memo(self.selected().ref)
+        elif key == ord("e") and self.selected() and self.selected().kind == "memo":
+            self.edit_memo(self.selected().ref)
+        elif key == ord("n") and self.sections[self.active].title == t("메모"):
+            self.new_memo(None)
+        return True
+
+    def edit_memo(self, ref: str) -> None:
+        """기존 메모를 같은 입력 상자로 고침 (지금 내용을 채워서 엶, 커서는 끝)."""
+        conn = store.connect()
+        try:
+            m = memo.get(conn, int(ref))
+        finally:
+            conn.close()
+        if m:
+            self.compose = {"sid": None, "text": m.body, "pos": len(m.body), "mode": "memo", "unit": m.unit, "edit": m.id}
+
+    def new_memo(self, unit: str | None) -> None:
+        """메모 입력창 열기. unit 이 있으면 그 작업에 붙음."""
+        self.compose = {"sid": None, "text": "", "mode": "memo", "unit": unit or None}
+
+    def toggle_memo(self, ref: str) -> None:
+        """메모 끝냄 ↔ 되돌림."""
+        conn = store.connect()
+        try:
+            m = memo.get(conn, int(ref))
+            if m:
+                m = memo.done(conn, m.id, undo=m.done_at is not None)
+                self.message = t("메모 #{id} 끝냄", id=m.id) if m.done_at else t("메모 #{id} 되돌림", id=m.id)
+        finally:
+            conn.close()
+        self.reload()
+
+    # ---------- 그리기 ----------
+
+    def keys_hint(self) -> list[str]:
+        if self.compose and self.compose["mode"] == "memo":
+            return [t("Enter 저장"), t("Shift+Enter 줄바꿈"), t("←→↑↓ 이동"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"), t("Esc 취소")]
+        if self.compose:
+            return [t("Enter 보내기"), t("Shift+Enter 줄바꿈"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"),
+                    t("Tab 방식 전환(stoner 메시지 ↔ 직접 입력)"), t("Esc 취소")]
+        if self.detail:
+            line = self.detail_line()
+            extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
+                     "session": [t("Enter/g 세션 이동"), t("c ID 복사")],
+                     "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
+                     "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
+                     "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
+                     "memo_new": [t("Enter/n 새 메모")]}.get(
+                "prod" if line and line.ref == PROD_PR else (line.kind if line else None)) or \
+                {"session": [t("g pane 이동"), t("c ID 복사")], "unit": [t("g 티켓 열기"), t("c URL 복사"), t("n 새 메모")],
+                 "memo": [t("e 고치기"), t("x 끝냄·되돌림")]}.get(
+                    self.detail[2], [])
+            return [t("Esc 뒤로"), t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]
+        if self.on_tabs:
+            return [t("↑↓ 탭 선택"), t("PgUp/PgDn 처음/끝 탭"), t("→/Enter 목록으로"), t("r 갱신"), t("s sync"), t("q 종료")]
+        item = self.selected()
+        if self.typing is not None:
+            what = t("이름·ID 입력 (쉼표로)") if (self.editing or "").startswith("peer_list:") else t("브랜치 이름 입력")
+            return [what, t("Enter 저장"), t("Esc 취소")]
+        if self.editing:
+            extra = [t("i 브랜치 이름 입력")] if self.editing.startswith("prod:") else []
+            return [t("←→ 값 바꾸기"), *extra, t("Enter/Esc 완료"), t("q 종료")]
+        if item and item.kind == "memo_new":
+            return [t("← 탭으로"), t("↑↓ 선택"), t("Enter/n 새 메모"), t("q 종료")]
+        if item and item.kind == "memo":
+            return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("e 고치기"), t("x 끝냄"), t("n 새 메모"), t("q 종료")]
+        if item and item.kind == "setting":
+            back = t("← 설정으로") if self.settings_page else t("← 탭으로")
+            action = t("Enter 열기") if item.ref.startswith("page:") or item.ref == "prod_redetect" else t("Enter 편집")
+            return [back, t("↑↓ 이동"), action, t("q 종료")]
+        return [t("← 탭으로"), t("↑↓ PgUp/PgDn 선택"), t("Home/End 처음/끝"), t("→/Enter 상세"), t("g 이동/열기"), t("c 복사"),
+                t("p 팔레트"), t("r 갱신"), t("s sync"), t("q 종료")]
+
+    def face(self) -> str:
+        return mascot(time.time(), bool(self.syncing and self.syncing.poll() is None), self.pending, self.happy_until)
+
+    def draw(self, stdscr) -> None:
+        """스타일별 틀(요약·탭·내용 영역)을 그린 뒤, 내용(목록 또는 상세)과 하단 키 안내를 그림."""
+        # 화면이 바뀌면(상세 열기·닫기, 탭, 설정 하위 화면, 입력창) 전체를 다시 그림. 부분 갱신만 하면 한글 폭 때문에
+        # curses 가 아는 화면과 터미널 화면이 어긋나 이전 화면 글자가 남는 경우가 있음
+        view = (self.detail[0] if self.detail else None, self.active, self.on_tabs, self.settings_page,
+                self.compose is not None)
+        if self.repaint or view != self.last_view:
+            stdscr.clear()
+            self.repaint = False
+            self.last_view = view
+        else:
+            stdscr.erase()
+        rows, cols = stdscr.getmaxyx()
+        side = max(width(sec.tab) for sec in self.sections[1:]) + 6  # 막대·아이콘·여백
+        panel = self.style == "panel"
+        if panel:
+            box(stdscr, 0, 0, 4, cols)
+            draw_banner(stdscr, 1, 2, cols - 4, self.sections[0].meta, self.face())
+            top = 4
+        else:
+            draw_banner(stdscr, 0, 1, cols - 2, self.sections[0].meta, self.face())
+            top = 3
+        body_h = rows - 1 - top  # 요약 아래부터 상태줄 위까지
+        title = self.detail[0] if self.detail else self.sections[self.active].title
+        content_focus = not self.on_tabs or bool(self.detail)
+        if panel:
+            box(stdscr, top, 0, body_h, side + 1, focus=not content_focus)
+            box(stdscr, top, side + 1, body_h, cols - side - 1, title, focus=content_focus)
+            tab_y, tab_x, tab_w = top + 1, 1, side - 1
+            y0, x0, h, w = top + 1, side + 4, body_h - 2, cols - side - 6
+        else:
+            put(stdscr, 2, 0, "─" * (cols - 1), role_attr("muted"), cols - 1)
+            for y in range(top, rows - 1):
+                put(stdscr, y, side, "│", role_attr("muted"), 1)
+            tab_y, tab_x, tab_w = top, 0, side - 1
+            nx = put(stdscr, top, side + 3, title, curses.A_BOLD, cols - side - 4)
+            put(stdscr, top, nx + 1, "─" * cols, role_attr("muted"), cols - 2 - nx)
+            y0, x0, h, w = top + 1, side + 3, body_h - 1, cols - side - 4
+        for i, sec in enumerate(self.sections[1:], 1):
+            y = tab_y + 2 * (i - 1) + (0 if panel else 1)
+            if y >= top + body_h - (1 if panel else 0):
+                break
+            is_active = i == self.active
+            icon = TAB_ICONS[i - 1] if i - 1 < len(TAB_ICONS) else "·"
+            if is_active and self.on_tabs and not self.detail:
+                put(stdscr, y, tab_x, pad(f" {icon} {sec.tab}", tab_w), sel_attr(), tab_w)
+            elif is_active:
+                put(stdscr, y, tab_x, "▎", role_attr("accent"), 1)
+                nx = put(stdscr, y, tab_x + 1, f"{icon} ", role_attr("accent"), tab_w - 1)
+                put(stdscr, y, nx, sec.tab, curses.A_BOLD | role_attr("accent"), tab_x + tab_w - nx)
+            else:
+                nx = put(stdscr, y, tab_x + 1, f"{icon} ", role_attr("muted"), tab_w - 1)
+                put(stdscr, y, nx, sec.tab, curses.A_NORMAL, tab_x + tab_w - nx)
+        if self.detail:
+            if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
+                self.detail_w = w
+                if self.detail[2] == "memo":
+                    self.rewrap_detail()
+            self.draw_detail(stdscr, y0, x0, h, w)
+        else:
+            self.draw_list(stdscr, y0, x0, h, w)
+        cursor = None
+        if self.compose and self.compose["mode"] == "memo":
+            cursor = self.draw_letterbox(stdscr, rows, cols)
+        elif self.compose:
+            cursor = self.draw_compose(stdscr, rows, cols)
+        self.draw_status(stdscr, rows - 1, cols)
+        try:
+            curses.curs_set(1 if self.compose else 0)
+        except curses.error:  # curses 미초기화(테스트) 또는 커서 표시 미지원 터미널
+            pass
+        if cursor:
+            stdscr.move(*cursor)
+        stdscr.refresh()
+
+    def draw_list(self, stdscr, y0, x0, h, w) -> None:
+        sec = self.sections[self.active]
+        widths = col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w)
+        if self.style == "table" and sec.headers and widths:
+            put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
+            put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)
+            y0, h = y0 + 2, h - 2
+        self.visible[self.active] = h
+        cur = self.cursor[self.active]
+        first = max(0, cur - h + 1)
+        for j, item in enumerate(sec.items[first:first + h]):
+            selected = sec.selectable and first + j == cur and not self.on_tabs
+            if item.kind == "setting" and item.ref == self.editing and item.cells:
+                # 편집 중인 값은 ◀ 값 ▶ 로 표시하고 강조
+                cells = list(item.cells)
+                cells[1] = (f"✎ {self.typing}▏", "warn") if self.typing is not None else (f"◀ {cells[1][0]} ▶", "warn")
+                item = Item(item.text, item.kind, item.ref, item.bold, cells)
+                selected = False
+            draw_item(stdscr, y0 + j, x0, w, item, self.style, widths, selected)
+
+    def rewrap_detail(self) -> None:
+        _, _, kind, ref = self.detail
+        conn = store.connect()
+        try:
+            title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
+                                  self.cmux, self.detail_w)
+        finally:
+            conn.close()
+        self.detail = (title, lines, kind, ref)
+
+    def draw_detail(self, stdscr, y0, x0, h, w) -> None:
+        _, lines, _, _ = self.detail
+        self.dcursor = min(self.dcursor, max(0, len(lines) - 1))
+        # 선택 줄이 화면 안에 있도록 첫 표시 줄 조정
+        self.scroll = min(max(self.scroll, self.dcursor - h + 1), self.dcursor)
+        for i, line in enumerate(lines[self.scroll:self.scroll + h]):
+            item = line if isinstance(line, Item) else Item(line)
+            draw_item(stdscr, y0 + i, x0, w, item, self.style, None, self.scroll + i == self.dcursor)
+
+    def draw_letterbox(self, stdscr, rows, cols) -> tuple[int, int]:
+        """메모 입력 상자: 화면 가운데에 뜬 카드. 머리(배지·대상 작업) / 본문(첫 줄 굵게, 긴 줄은 접음) / 바닥(키 안내·글자 수)."""
+        c = self.compose
+        bw, bh = max(30, min(cols - 6, 92)), max(9, min(rows - 4, 20))
+        x0, y0 = (cols - bw) // 2, max(1, (rows - bh) // 2)
+        pad_x = 3
+        inner_w, body_top, body_h = bw - 2 - pad_x * 2, y0 + 4, bh - 7
+        text, pos = c["text"], c.get("pos", len(c["text"]))
+        vis, cur = wrap_lines(text, pos, inner_w)
+        scroll = max(0, cur[0] - body_h + 1)
+
+        edge, bg = surface_attr("accent", bold=True), surface_attr()
+        inside = bw - 2
+
+        def fill(y):
+            put(stdscr, y, x0, "│", edge, 1)
+            put(stdscr, y, x0 + 1, " " * inside, bg, inside)
+            put(stdscr, y, x0 + bw - 1, "│", edge, 1)
+
+        put(stdscr, y0, x0, "╭" + "─" * inside + "╮", edge, bw)
+        for y in range(y0 + 1, y0 + bh - 1):
+            fill(y)
+        put(stdscr, y0 + bh - 1, x0, "╰" + "─" * inside + "╯", edge, bw)
+        # 머리: ✎ 새 메모 배지 + 대상 작업(키 · 제목)
+        x = x0 + 1 + pad_x
+        badge = f" ✎ {t('메모 #{id} 수정', id=c['edit'])} " if c.get("edit") else f" ✎ {t('새 메모')} "
+        put(stdscr, y0 + 1, x, badge, chip_attr("badge"), inner_w)
+        x += width(badge) + 2
+        unit = c["unit"]
+        if unit:
+            conn = store.connect()
+            try:
+                row_ = conn.execute("SELECT title FROM work_unit WHERE id = ?", (unit,)).fetchone()
+            finally:
+                conn.close()
+            key = unit.removeprefix("untracked:").removeprefix(self.root.rstrip("/") + "/")
+            x = put(stdscr, y0 + 1, x, key, surface_attr("accent", bold=True), x0 + 1 + pad_x + inner_w - x)
+            if row_ and row_[0]:
+                put(stdscr, y0 + 1, x + 2, row_[0], surface_attr("muted"), x0 + 1 + pad_x + inner_w - x - 2)
+        else:
+            put(stdscr, y0 + 1, x, t("작업에 붙이지 않은 메모"), surface_attr("muted"), x0 + 1 + pad_x + inner_w - x)
+        put(stdscr, y0 + 2, x0 + 1 + pad_x, "─" * inner_w, surface_attr("muted"), inner_w)
+        # 본문
+        bx = x0 + 1 + pad_x
+        for k in range(body_h):
+            n = scroll + k
+            if n < len(vis):
+                content, is_title = vis[n]
+                put(stdscr, body_top + k, bx, content, surface_attr(bold=is_title), inner_w)
+        if not text:
+            put(stdscr, body_top, bx, t("첫 줄은 목록에 보이는 제목, 그 아래에 자세한 내용"), surface_attr("muted"), inner_w)
+        if scroll:
+            put(stdscr, body_top - 1, bx + inner_w - 3, "▲", surface_attr("muted"), 3)
+        # 바닥: 키 안내 (키는 강조, 설명은 흐리게) + 글자 수
+        fy = y0 + bh - 2
+        x = bx
+        for key, desc in (("⏎", t("저장")), ("⇧⏎", t("줄바꿈")), ("←→↑↓", t("이동")), ("esc", t("취소"))):
+            x = put(stdscr, fy, x, key, surface_attr("key", bold=True), bx + inner_w - x)
+            x = put(stdscr, fy, x, f" {desc}   ", surface_attr("muted"), bx + inner_w - x)
+        count = t("{n}자", n=len(text))
+        put(stdscr, fy, bx + inner_w - width(count), count, surface_attr("muted"), width(count))
+        return body_top + cur[0] - scroll, bx + cur[1]
+
+    def draw_compose(self, stdscr, rows, cols) -> tuple[int, int]:
+        c = self.compose
+        target = (c["unit"] or t("작업 없음")).removeprefix("untracked:").removeprefix(self.root.rstrip("/") + "/") \
+            if c["mode"] == "memo" else c["sid"][:8]
+        prompt = f" [{t(COMPOSE_MODES[c['mode']])}] → {target}: "
+        room = cols - 2 - width(prompt)
+        shown = c["text"].split("\n")[-6:]  # 최근 6줄까지
+        for n, line in enumerate(shown):
+            while width(line) > room:  # 길면 뒷부분만 보여줌
+                line = line[1:]
+            shown[n] = line
+            head = prompt if n == 0 else " " * width(prompt)
+            put(stdscr, rows - 1 - len(shown) + n, 0, pad(head + line, cols - 1),
+                sel_attr(), cols - 1)
+        return rows - 2, min(cols - 2, width(prompt + shown[-1]))
+
+    def draw_status(self, stdscr, y, cols) -> None:
+        """키 안내: 키는 강조색, 설명은 보통 글자. 오른쪽에 시각·sync 상태·최근 동작 결과."""
+        put(stdscr, y, 0, " " * (cols - 1), curses.A_NORMAL, cols - 1)
+        x = 1
+        for hint in self.keys_hint():
+            key, _, desc = hint.partition(" ")
+            x = put(stdscr, y, x, key, role_attr("key"), cols - 1 - x)
+            x = put(stdscr, y, x, f" {desc}  ", role_attr("muted"), cols - 1 - x)
+        sync_state = f"  {t('sync 중…')}" if self.syncing and self.syncing.poll() is None else ""
+        right = f"{time.strftime('%H:%M:%S', time.localtime(self.last))}{sync_state}"
+        if self.message:
+            right = f"{self.message}  {right}"
+        rx = max(x, cols - 1 - width(right))
+        put(stdscr, y, rx, right, role_attr("warn") if self.message else role_attr("muted"), cols - 1 - rx)
+
+    def read_escape(self, stdscr) -> str:
+        """Esc 뒤에 바로 이어 들어온 문자를 모아 키 시퀀스 하나로. curses 가 모르는 시퀀스는 한 글자씩 오기 때문."""
+        seq = "\x1b"
+        stdscr.timeout(0)
+        try:
+            while True:
+                try:
+                    ch = stdscr.get_wch()
+                except curses.error:
+                    break
+                if not isinstance(ch, str):
+                    break
+                seq += ch
+                if len(seq) == 2 and ch not in "[O":  # ESC + 한 글자 (Alt+키)
+                    break
+                if len(seq) > 2 and (ch.isalpha() or ch == "~"):
+                    break
+        finally:
+            stdscr.timeout(200)
+        return seq
+
+    def run(self, stdscr) -> None:
+        try:
+            self._run(stdscr)
+        finally:
+            if self.kitty:
+                os.write(sys.stdout.fileno(), KITTY_OFF)
+
+    def _run(self, stdscr) -> None:
+        init_colors(stdscr)
+        curses.curs_set(0)
+        stdscr.timeout(200)
+        stdscr.keypad(True)
+        self.reload()
+        self.draw(stdscr)
+        drawn_face = None
+        while True:
+            try:
+                raw = stdscr.get_wch()
+            except curses.error:  # timeout 동안 입력 없음
+                raw = None
+            key = normalize_key(raw) if raw is not None else -1
+            if raw is not None:
+                self.last_input = time.time()
+            if raw == "\x1b" and self.compose is None:
+                seq = self.read_escape(stdscr)
+                key = ESC_KEYS.get(seq, 27 if seq == "\x1b" else -1)  # 모르는 시퀀스는 무시 (Esc 로 오인 안 함)
+            redraw = False
+            if raw is not None and self.compose is not None:
+                self.message = ""
+                self.compose_key(self.read_escape(stdscr) if raw == "\x1b" else raw)
+                redraw = True
+            elif key != -1:
+                self.message = ""
+                if key == ord("s") and self.typing is None and (self.syncing is None or self.syncing.poll() is not None):
+                    self.syncing = subprocess.Popen(["stoner", "sync", "--quiet"], stdout=subprocess.DEVNULL,
+                                                    stderr=subprocess.DEVNULL)
+                elif key == ord("r") and self.typing is None:
+                    self.reload()
+                elif not self.handle(key, stdscr.getmaxyx()[0]):
+                    return
+                redraw = True
+            if time.time() - self.last >= self.interval:
+                if self.restart_due(time.time()):
+                    self.restart = True
+                    return
+                self.reload()
+                redraw = True
+            if (self.compose is not None) != self.kitty:  # 입력창 열고 닫을 때 kitty 프로토콜 켜고 끔
+                self.kitty = self.compose is not None
+                os.write(sys.stdout.fileno(), KITTY_ON if self.kitty else KITTY_OFF)
+            face = self.face()
+            # 바뀐 게 있을 때만 다시 그림 (매 루프마다 그리면 출력이 쌓여 터미널이 막힐 수 있음). 마스코트 표정도 변화로 봄
+            if redraw or face != drawn_face:
+                self.draw(stdscr)
+                drawn_face = face
+
+
+def key_probe(stdscr) -> None:
+    """stoner top --keys: 터미널이 보내는 키를 그대로 보여줌. 단축키가 안 먹을 때 원인 확인용. q 로 종료."""
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    stdscr.timeout(200)
+    names = {v: k for k, v in vars(curses).items() if k.startswith("KEY_") and isinstance(v, int)}
+    seen: list[str] = []
+    probe = App("", 5)
+    while True:
+        stdscr.erase()
+        rows, cols = stdscr.getmaxyx()
+        put(stdscr, 0, 0, t("눌러 보기: PgUp PgDn Home End ↑↓←→ (q 종료)"), curses.A_BOLD, cols - 1)
+        for i, line in enumerate(seen[-(rows - 2):]):
+            put(stdscr, 1 + i, 0, line, curses.A_NORMAL, cols - 1)
+        stdscr.refresh()
+        try:
+            raw = stdscr.get_wch()
+        except curses.error:
+            continue
+        if raw == "q":
+            return
+        if raw == "\x1b":
+            seq = probe.read_escape(stdscr)
+            mapped = ESC_KEYS.get(seq)
+            seen.append(f"{seq!r:<16} → {names.get(mapped, 'ESC' if seq == chr(27) else t('모름'))}  "
+                        f"({t('curses 가 못 바꿔서 stoner 가 직접 해석')})" if mapped else f"{seq!r:<16} → ?")
+        elif isinstance(raw, int):
+            seen.append(f"{names.get(raw, raw)!s:<16} ({t('curses 가 바로 인식')})")
+        else:
+            alias = KEY_ALIASES.get(ord(raw)) if len(raw) == 1 else None
+            seen.append(f"{raw!r:<16}" + (f" → {names.get(alias)}" if alias else ""))
+
+
+def run(root: str, interval: int) -> None:
+    # curses 는 Esc 뒤에 방향키 시퀀스가 오는지 기본 1초 기다림 → 뒤로 가기가 굼떠서 줄임
+    os.environ.setdefault("ESCDELAY", "25")
+    app = App(root, interval)
+    curses.wrapper(app.run)
+    if app.restart:  # curses 를 정리한 뒤 같은 인자로 새 코드 실행
+        os.environ[App.RESUME_ENV] = app.resume_state()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+def default_root() -> str:
+    return store.work_root()

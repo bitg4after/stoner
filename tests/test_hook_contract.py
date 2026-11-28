@@ -1,0 +1,262 @@
+"""hook 약속(contract) 블랙박스 테스트: 실제 명령을 별도 프로세스로 실행해 stdin JSON → DB 기록 → stdout JSON 만 확인.
+Python(`python -m stoner.entry hook <agent>`)과 Rust(stoner-hook, 바이너리가 있을 때) 양쪽으로 같은 테스트를 돌림."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+
+from stoner import mailbox, store
+
+
+from tests.conftest import native_bin_dir
+
+IMPLS = ["python", "rust"]
+HOOK_CMD = {}
+
+
+@pytest.fixture(params=IMPLS)
+def env(request, tmp_path, monkeypatch):
+    if request.param == "rust":
+        native = native_bin_dir()
+        if native is None:
+            pytest.skip("Rust hook·MCP 바이너리 없음")
+        HOOK_CMD["cmd"] = [str(native / "stoner-hook")]
+    else:
+        HOOK_CMD["cmd"] = [sys.executable, "-m", "stoner.entry", "hook"]
+    db = tmp_path / "db.sqlite"
+    monkeypatch.setenv("STONER_DB", str(db))
+    wt = tmp_path / "repo" / "DP-1-x"
+    (wt / "src").mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: /x")
+    # STONER_PYTHON: Rust 가 첫 기록 등을 넘길 Python (설치 환경에서는 바이너리 옆의 python)
+    return {**os.environ, "STONER_DB": str(db), "STONER_LANG": "ko", "STONER_PYTHON": sys.executable}, db, wt
+
+
+def run_hook(env, payload, agent="claude"):
+    data = payload if isinstance(payload, (bytes, str)) else json.dumps(payload)
+    return subprocess.run([*HOOK_CMD["cmd"], agent], input=data, text=True, capture_output=True, env=env, timeout=30)
+
+
+def rows(db, sql, *args):
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+
+def test_records_session_worktree_and_created_pr(env):
+    env, db, wt = env
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt / "src")})
+    assert r.returncode == 0 and r.stdout == ""
+    assert rows(db, "SELECT agent, ended_at FROM agent_session WHERE session_id = 's1'") == [("claude", None)]
+    assert rows(db, "SELECT worktree_path FROM session_worktree WHERE session_id = 's1'") == [(str(wt),)]
+    url = "https://github.com/o/r/pull/12"
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_name": "Bash",
+                       "tool_input": {"command": "gh pr create --base dev"}, "tool_response": {"stdout": url}})
+    assert r.returncode == 0
+    assert rows(db, "SELECT url FROM session_pr WHERE session_id = 's1'") == [(url,)]
+    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(2,)]
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionEnd", "cwd": str(wt)})
+    assert rows(db, "SELECT ended_at IS NOT NULL FROM agent_session WHERE session_id = 's1'") == [(1,)]
+
+
+def test_injects_pending_message_once(env):
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    conn = store.connect()
+    with conn:
+        mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="s1", body="리뷰 부탁",
+                           now=time.time(), subject="리뷰")
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PostToolUse" and "리뷰 부탁" in out["additionalContext"] and mid in out["additionalContext"]
+    assert rows(db, "SELECT adapter FROM delivery WHERE message_id = ?", mid) == [("hook-inject",)]
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert r.stdout == ""                                   # 한 번 전달한 메시지는 다시 안 넣음
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionEnd", "cwd": str(wt)}, agent="codex")
+    assert r.returncode == 0 and r.stdout == ""             # 주입 안 하는 이벤트
+
+
+def test_claude_stop_does_not_take_mail(env):
+    """Claude Stop hook 은 async 라 출력이 대화에 안 들어감 → 주입·전달 표시를 하지 않아야 깨우기 대기자가 깨움."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    conn = store.connect()
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value="s1",
+                           body="html로 정리해줘", now=time.time(), priority="wake", external_ok=True)
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "Stop", "cwd": str(wt)})
+    assert r.returncode == 0 and r.stdout == ""
+    assert rows(db, "SELECT 1 FROM delivery WHERE message_id = ?", mid) == []
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert mid in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]  # 다음 활동 때는 그대로 주입
+
+
+def test_codex_session_start_tells_session_id(env):
+    """Codex 는 자기 세션 ID 를 알 방법이 없어서 시작할 때 알려 줌. Claude 는 환경변수로 알므로 안 넣음."""
+    env, db, wt = env
+    r = run_hook(env, {"session_id": "c1", "hook_event_name": "SessionStart", "cwd": str(wt)}, agent="codex")
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "SessionStart" and "이 세션 ID: c1" in out["additionalContext"]
+    r = run_hook(env, {"session_id": "c1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}},
+                 agent="codex")
+    assert r.stdout == ""
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert r.stdout == ""
+
+
+def test_session_start_tells_update_once_a_day(env):
+    """저장된 업데이트 확인 결과(update_behind)가 있으면 세션 시작 때 알림. 다른 세션이 시작해도 하루 한 번만."""
+    env, db, wt = env
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "update_behind", "3")
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "SessionStart" and "업데이트 있음 (변경 3개)" in out["additionalContext"]
+    assert "stoner update" in out["additionalContext"]
+    notified = int(rows(db, "SELECT value FROM setting WHERE key = 'update_notified_at'")[0][0])
+    assert abs(notified - time.time()) < 60
+    r = run_hook(env, {"session_id": "c1", "hook_event_name": "SessionStart", "cwd": str(wt)}, agent="codex")
+    assert "업데이트" not in r.stdout                        # 하루 안에 다시 알리지 않음
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert r.stdout == ""                                   # 세션 시작 때만
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "update_notified_at", str(notified - 86400))
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert "업데이트 있음 (변경 3개)" in r.stdout              # 하루가 지나면 다시
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "update_behind", "0")       # stoner update 로 받은 뒤
+        store.set_setting(conn, "update_notified_at", "0")
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert r.stdout == ""
+
+
+def test_no_record_env_skips_everything(env):
+    env, db, wt = env
+    r = run_hook({**env, "STONER_NO_RECORD": "1"}, {"session_id": "z1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert r.returncode == 0 and r.stdout == ""
+    assert not db.exists()  # DB 를 열지도 않음
+
+
+def test_never_fails(env):
+    env, db, _ = env
+    r = run_hook(env, "{not json")
+    assert r.returncode == 0 and r.stdout == ""
+    assert (db.parent / "hook-errors.log").exists()
+    r = run_hook(env, {"hook_event_name": "PostToolUse"})   # session_id 없음
+    assert r.returncode == 0 and r.stdout == ""
+
+
+def test_hot_path_skips_heavy_modules(env, request):
+    """이미 등록된 세션의 도구 호출(가장 잦은 경우)은 CLI·mailbox·subprocess 등을 불러오지 않음."""
+    if request.node.callspec.params["env"] == "rust":
+        pytest.skip("Python 구현의 import 약속")
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    # 에이전트 프로세스를 못 찾은 경우(에이전트 밖에서 돌거나 ps 가 늦을 때)도 같은 약속을 지키는지 확인
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = NULL")
+    conn.close()
+    code = (
+        "import io, json, sys; from stoner import entry\n"
+        f"sys.argv = ['stoner', 'hook', 'claude']\n"
+        f"sys.stdin = io.StringIO(json.dumps({{'session_id': 's1', 'hook_event_name': 'PostToolUse', "
+        f"'cwd': {str(wt)!r}, 'tool_input': {{}}}}))\n"
+        "try:\n    entry.main()\nexcept SystemExit:\n    pass\n"
+        "heavy = ['stoner.cli', 'stoner.mailbox', 'stoner.adapters', 'stoner.agents', 'stoner.git_scan', 'stoner.i18n',"
+        " 'argparse', 'subprocess', 'concurrent.futures', 'dataclasses', 'socket', 'getpass']\n"
+        "print(json.dumps([m for m in heavy if m in sys.modules]))\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=30)
+    assert json.loads(r.stdout.strip().splitlines()[-1]) == [], r.stdout + r.stderr
+
+
+def test_mail_precheck_matches_mailbox_rules(env, request):
+    """미리 확인(_may_have_mail)은 mailbox 가 줄 메시지가 있으면 반드시 True (놓치면 안 됨)."""
+    if request.node.callspec.params["env"] == "rust":
+        pytest.skip("Python 함수 단위 확인 (Rust 는 test_native_compare 가 같은 경우를 비교)")
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    from stoner import hook
+    conn = store.connect()
+    now = time.time()
+    cases = [("session", "s1", True), ("session", "other", False), ("agent", "claude", True), ("agent", "codex", False),
+             ("worktree", str(wt), True), ("worktree", "/nope", False), ("ticket", "DP-1", True), ("ticket", "DP-9", False),
+             ("broadcast", None, True)]
+    for to_type, to_value, expected in cases:
+        with conn:
+            conn.execute("DELETE FROM message")
+            mailbox.send(conn, kind="event", sender="x", to_type=to_type, to_value=to_value, body="b", now=now)
+        assert hook._may_have_mail(conn, "s1", now) is expected, (to_type, to_value)
+        assert bool(mailbox.pending_for(conn, "s1", now)) is expected, (to_type, to_value)
+    conn.close()
+
+
+def test_rust_fast_path_runs_without_python(env, request):
+    """이미 기록된 세션의 도구 호출·메시지 주입은 Python 없이 Rust 만으로 처리 (빠른 경로가 실제로 Rust 인지 확인).
+    첫 기록은 Python 에 넘기므로, Python 을 못 찾으면 기록하지 않고 오류 로그만 남김 (에이전트는 막지 않음)."""
+    if request.node.callspec.params["env"] != "rust":
+        pytest.skip("Rust 구현만")
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    no_py = {**env, "STONER_PYTHON": "/nonexistent/python"}
+    conn = store.connect()
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?", (os.getpid(),))
+        mid = mailbox.send(conn, kind="event", sender="user", to_type="ticket", to_value="DP-1", body="b", now=time.time())
+    conn.close()
+    r = run_hook(no_py, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt / "src"), "tool_input": {}})
+    assert r.returncode == 0 and mid in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(2,)]
+    r = run_hook(no_py, {"session_id": "new", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert r.returncode == 0 and r.stdout == ""
+    assert rows(db, "SELECT count(*) FROM agent_session WHERE session_id = 'new'") == [(0,)]
+    assert "Python" in (db.parent / "hook-errors.log").read_text()
+
+
+def test_pre_tool_use_limits_only_guarded_sessions(env):
+    """PreToolUse: 표시 없는 세션은 출력·기록 없음. 다른 사람의 요청을 받은 세션은 비밀값 읽기를 막음."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    payload = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Read",
+               "tool_input": {"file_path": "~/.aws/credentials"}}
+    r = run_hook(env, payload)
+    assert r.returncode == 0 and r.stdout == ""
+    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(1,)]  # 기록 안 함
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', 1.0)")
+    conn.close()
+    out = json.loads(run_hook(env, payload).stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PreToolUse" and out["permissionDecision"] == "deny"
+    r = run_hook(env, {**payload, "tool_input": {"command": "git push"}, "tool_name": "Bash"})
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_pre_tool_use_asks_before_stoner_self_changes_in_any_session(env):
+    """표시 없는 세션도 stoner 데이터·설정을 건드리면 확인 (Rust 는 stoner 글자가 있을 때만 Python 으로 넘김)."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash"}
+    for command in ("stoner config set telegram_allowed_users 1", f"sqlite3 {db} .dump"):
+        r = run_hook(env, {**base, "tool_input": {"command": command}})
+        assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask", command
+    r = run_hook(env, {**base, "tool_name": "Read", "tool_input": {"file_path": str(db)}})
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    for command in ("ls", "git status", "stoner inbox"):
+        r = run_hook(env, {**base, "tool_input": {"command": command}})
+        assert r.returncode == 0 and r.stdout == "", command

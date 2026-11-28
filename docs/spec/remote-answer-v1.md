@@ -1,0 +1,181 @@
+# 권한 확인·질문 대기 원격 해소 v1
+
+Claude 세션이 권한 확인 창이나 질문에서 멈추면 Telegram 으로 알리고, 버튼·답장으로 그 자리에서 답한다.
+코드: `src/stoner/remote.py` (hook·listen 양쪽), 채널: `channels/telegram.py`.
+
+## 흐름
+
+```
+Claude ──PermissionRequest hook──▶ remote_ask (recorded: 무슨 도구·명령인지)
+       ──Notification hook───────▶ queued   (확인 창이 6초 넘게 그대로 / 입력 대기)
+stoner listen ──flush──▶ (dispatcher 가 살아 있으면) dispatcher 에 넘김     (forwarded, 아래 "dispatcher 중계")
+stoner listen ──flush──▶ Telegram 메시지 + [허용][거부] 또는 보기 버튼        (sent)
+Telegram 버튼 ──▶ listen 확인 ──▶ 세션 터미널(cmux 탭·herdr pane)에 키 입력 ──▶ 메시지를 결과로 바꾸고 버튼 내림 (done)
+Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·전송 (사용자 말 그대로)              (done)
+```
+
+- hook 은 Python 전용 `stoner hook-notify claude` (`entry.py` 가 CLI 를 거치지 않고 바로 실행). 출력 없이 끝나므로 결정을 내리지 않음 → 컴퓨터 화면에는 평소처럼 확인 창이 뜨고, 컴퓨터에서 답하면 그것으로 끝
+- `PermissionRequest` 는 동기(timeout 5초), `Notification` 은 async
+- Claude 는 확인 창이 약 6초 응답 없을 때 `permission_prompt` 알림을 냄 → 컴퓨터 앞에서 바로 답하면 Telegram 으로 안 감
+
+## 종류
+
+| kind | 언제 | Telegram |
+|---|---|---|
+| permission | 도구 권한 확인 (Bash·Edit·WebFetch·MCP·계획 승인 등) | 도구·명령 요약 + [허용][거부] |
+| choice | `AskUserQuestion` 질문 하나·하나 고르기 | 질문 + 보기 버튼. 여러 질문·여러 개 고르기는 버튼 없이 알림만 |
+| question | `idle_prompt`(마지막 말에 `?`), `agent_needs_input`, `elicitation_dialog` | 마지막 assistant 말(1500자) + "답장하면 입력" |
+
+`idle_prompt` 는 턴이 끝나고 60초 입력이 없을 때 오는데, 마지막 말이 질문일 때만 보내고 같은 턴에는 한 번만 보낸다.
+
+보내는 세션 (`remote.from_channel`): 채널에서 시작한 작업만 — dispatcher(지금·예전), 채널 메시지(`external:`)나 dispatcher 가 넘긴 일을 받은 세션. 컴퓨터 앞에서 직접 대화하는 세션은 보내지 않음. 자리 비움(`remote_away`) 중이면 모든 세션.
+
+## 키 입력
+
+| 답 | cmux | herdr |
+|---|---|---|
+| 화면 읽기 | `cmux read-screen --surface <id> --lines 40` | `herdr pane read <pane> --source visible --lines 40` |
+| 허용 | `cmux send --force --surface <id> 1` | `herdr pane send-text <pane> 1` |
+| 거부 | `cmux send-key --force --surface <id> escape` | `herdr pane send-keys <pane> esc` |
+| 보기 n | `cmux send --force --surface <id> n` | `herdr pane send-text <pane> n` |
+| 답장 | `cmux paste --surface <id> --submit -- <글>` (`--force` 없음: 쓰던 글·확인 창이 있으면 cmux 가 거절) | `herdr agent prompt <pane> <글>` (확인 창(blocked)이면 herdr 가 거절. 쓰던 글은 못 가림) |
+
+cmux 는 확인 창 안에 넣는 키라 `--force` 가 필요하다 (창이 열려 있으면 기본으로 거절).
+
+터미널 찾기 (`adapters.terminal_of`): 프로세스 tty 와 같은 cmux 탭(`adapters.cmux_surface_of`. `cmux new-workspace --command` 로 띄운 탭은 cmux tree 에 tty 가 없어서, 그 탭에 tty 가 없을 때만 프로세스 환경(`ps eww`)의 `CMUX_SURFACE_ID`. herdr pane 안(`HERDR_ENV=1`)이면 안 씀) → 없으면 `herdr agent list` 에서 세션 ID 로 찾은 pane. herdr 안 세션은 tty 가 herdr pane 것이라 cmux 탭과 맞지 않는다.
+
+cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령은 CLI 가 찾은 비밀번호(`CMUX_SOCKET_PASSWORD` → cmux 설정에 저장한 값)로 붙음. stoner 쪽 설정은 없음. 키체인 저장·확인 절차는 [README](../../README.md#cmux-socket-password-keychain) 참고
+
+## 안전
+
+버튼을 눌러도 아래를 모두 통과해야 키를 넣는다.
+
+- 누른 사람: 허용 user_id, 1:1 대화 (`ingress.route` 의 기존 판정)
+- 같은 대화·같은 메시지의 버튼, 1회용 토큰(16자 hex), 상태가 `sent`
+- 만료 전: 기본 10분 (`remote_answer_ttl_sec`), 답장은 1시간
+- 기록 뒤 그 세션에 hook 활동이 없음 → 있으면 컴퓨터에서 이미 답한 것(`stale`). 답장은 다음 프롬프트가 없었는지로 판정
+- 화면에 확인 창이 보임 (`Do you want`·`Would you like`·`proceed?`, 보기는 보기 글자)
+- 세션 터미널(cmux 탭·herdr pane)을 알아야 함 (모르면 처음부터 버튼 없이 "컴퓨터에서"). hook 이 기록한 `cmux_surface` 는 쓰지 않음 — herdr 안 세션 등에서 바깥 탭 값을 물려받을 수 있음
+- 다른 사람이 보낸 말(`peer`, Slack relay 사람 간 메시지)은 답장으로 입력하지 않음
+- 그 확인 창이 기록한 것과 같음: Bash 는 명령 첫 줄 앞 60자가 화면에 있어야 함 (공백·줄바꿈·테두리 `│` 등은 무시하고 비교), 파일 도구는 파일 이름.
+  아니면 키를 넣지 않고 `stale` ("화면의 확인 창이 기록한 명령과 다름"). 자리 비움 중 거부(Esc)도 같은 확인을 거침. 그 밖의 도구(MCP·WebFetch·계획 승인)는 확인 창 문구만 봄
+
+위험 패턴이면 버튼을 달지 않고 내용도 가린다 (도구 이름과 분류만):
+
+| 분류 | 예 |
+|---|---|
+| 삭제 | `rm`, `rmdir`, `git clean`, `git branch -D`, `drop table`, `delete from`, `-delete` |
+| push·merge | `git push/merge/rebase/reset/restore`, `gh pr merge/create/close`, `gh api` |
+| 강제 | `--force`, `--hard`, `--no-verify` |
+| 권한·시스템 | `sudo`, `chmod`, `chown`, `launchctl`, `security`, `crontab` |
+| 비밀값 | token, secret, password, api key, `.env`, `.ssh`, keychain, `.pem` |
+| 원격 실행 | `curl … \| sh`, `eval` |
+| 종료 | `kill`, `pkill`, `shutdown` |
+
+PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼 없이 알리기만 한다.
+
+- 요약은 1500자에서 자름 (`remote_ask.truncated`). 10000자 이하면 전체를 `remote_ask.full_summary` 에 남기고, 버튼 글보다 먼저 "📄 요청 전체" 글 + 그 답글(2500자씩, Slack 은 스레드)로 전체를 보낸 뒤 버튼을 담 (안 보이는 내용을 승인하지 않게)
+  - 전체 보내기가 하나라도 실패하거나 10000자를 넘으면 지금처럼 버튼 없이 "명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인"
+  - 자리 비움 중(`mode` 있음)·위험 작업은 바뀌지 않음 (자리 비움 중 잘린 권한 확인은 `긴 명령` 으로 거부)
+- Bash 의 `description` 은 에이전트가 쓴 글이라 명령 뒤에 "에이전트 설명: …" 으로 구분해 붙임 (명령이 먼저 보이게)
+
+## Slack
+
+Telegram 과 같은 흐름. 채널 어댑터가 버튼·결과 표시를 Slack 방식으로 바꿈.
+
+| | Telegram | Slack |
+|---|---|---|
+| 버튼 메시지 | `reply_markup.inline_keyboard` | `chat.postMessage` blocks (section + 버튼 줄마다 actions, 값 = `ra:<token>:<답>`) |
+| 버튼 누름 받기 | `callback_query` | `block_actions` — app 모드는 Socket Mode `interactive` envelope, relay 모드는 relay 가 받아(Socket Mode 또는 `POST /slack/interactive`) 누른 사람 대기열로 ([relay v1](relay-v1.md#보내기-대행)) |
+| 누른 사람에게 결과 | `answerCallbackQuery` | `chat.postEphemeral` (그 사람에게만 보임) |
+| 버튼 내리기 | `editMessageText` | `chat.update` (blocks 를 본문 하나로) |
+| 알림 본문 | 머리·내용·버튼·안내를 한 메시지로 | 첫 글은 머리(`💬 입력 대기`·`❓ 질문`·`🔐 권한 확인`)·버튼·안내만, 질문 내용·명령은 그 글의 스레드 답글 (채널·DM 목록에 길게 안 보이게). 위험 작업은 내용을 가리므로 답글 없음. 답글 전송 실패는 로그만 |
+| 입력 대기 답장 | 알림 메시지에 답장 | 알림 글의 스레드에 답글 |
+
+Slack 앱 설정에서 Interactivity 를 켜야 함 ([manifest](../../src/stoner/channels/slack/manifest.json)). 새 스코프는 필요 없음 (`chat:write`). Socket Mode 면 Request URL 불필요, relay 를 Events API 로 띄웠으면 Request URL = `https://<relay>/slack/interactive`.
+누른 사람 판정은 ingress 의 허용 user_id 그대로. relay 는 이 relay 에 연결된 사람이 자기 대화의 버튼을 누른 것만 넘김.
+
+## 버튼 메시지 정리
+
+listen 이 3초마다 확인해서 만료되거나(⌛ 만료) 컴퓨터에서 처리된(✅ 컴퓨터에서 처리됨) 메시지의 버튼을 내린다. 답하면 결과(✅ 허용함 / 🚫 거부함 / ✅ 보냄: 보기)로 바꾼다.
+
+## 만료된 버튼 다시 받기
+
+버튼은 `remote_answer_ttl_sec`(10분) 뒤 만료되지만 화면의 창은 그대로 열려 있을 수 있음. 그 창이 아직 열려 있으면 같은 질문을 새 token 으로 다시 발급한다 (`reissue`).
+
+- 조건: 권한 확인·보기 질문만, 자리 비움(hook 결정) 아님, 위험 작업·잘린 명령 아님, 상태가 `recorded`·`forwarded`·`sent`·`expired` (답함·컴퓨터에서 처리됨·이미 다시 발급함은 거절), 그 뒤 세션 hook 활동 없음, 세션 터미널을 알고 화면에 기록한 그 창이 떠 있음 (버튼 누를 때와 같은 확인)
+- 새 행은 버튼 시간이 새로 시작되고 `origin_at` 에 처음 창이 뜬 시각을 남김 ('다음으로 넘어감' 판정과 디스패처 감시의 창 열린 시간은 처음 시각 기준). 옛 token 은 `reissued` 로 닫혀 옛 버튼은 계속 안 됨. 승인은 여전히 사용자 버튼으로만
+- 받는 법: 채널 `/pending` (listen 이 직접 처리, LLM 안 거침) — 세션마다 마지막 창 하나씩 목록을 보여 주고 다시 발급한 것은 다음 flush 가 dispatcher 를 거치지 않고 채널로 바로 보냄. 위험 작업은 "원격으로 답할 수 없음 · 컴퓨터에서만", 터미널을 모르면 그 이유를 보여 줌. dispatcher 는 같은 `stoner send --ask <옛 token>` 으로 다시 붙이면 됨 (새 token 은 stderr 에 알림)
+- 만료 알림: 채널로 보낸 버튼이 만료될 때 그 창이 아직 화면에 열려 있으면 버튼 글을 "⌛ 만료 — 창은 아직 열려 있음. /pending 으로 새 버튼" 으로 고치고 새 글을 한 번 보냄 (고치기만으로는 휴대폰 알림이 없음. 만료는 한 행에 한 번만 일어나서 중복 없음). dispatcher 자신의 창은 `stoner watchdog` 이 `failover_deny_sec` 에 자동 거부하므로 이 알림을 보내지 않음
+- 만료된 옛 버튼을 누르면 "⌛ 만료 — /pending 을 보내면 …" 으로 답함
+
+## dispatcher 중계
+
+사용자가 dispatcher 하고만 대화하게, 살아 있는 dispatcher 가 있으면 질문을 채널에 바로 올리지 않고 dispatcher 에 먼저 넘김. 승인은 여전히 사용자가 stoner 버튼을 눌러야만 됨.
+
+```
+queued ──flush──▶ dispatcher 에 stoner 메시지 (event·wake, "[원격 질문 · 종류] 세션 · token <token>")   (forwarded)
+dispatcher ── stoner send --to channel:<채널> --ask <token> "요약" ──▶ 요약 글 + 그 아래 stoner 가 만든 실제 내용·버튼 글 (sent)
+사용자 버튼 ──▶ 위 "흐름" 과 같은 확인 (같은 대화·같은 글·1회용·만료·허용 사용자·화면 확인)
+사용자 글 답 ──▶ dispatcher ── stoner remote answer <token> <답> --ref <답 메시지 id> ──▶ 질문·입력 대기에만 입력
+```
+
+- 넘기는 조건: 설정 `remote_via_dispatcher` on(기본) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
+- 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 위험 작업은 채널 글과 같이 내용을 가리고 위험 이름만, 잘린 명령은 "버튼 없음" 표시
+- 되돌림: dispatcher 가 `FORWARD_WAIT`(120초) 안에 안 가져가거나(전달 기록 없음) 넘긴 뒤 dispatcher 가 사라지면 채널로 바로 보냄 (붙이기 전만). 넘긴 메시지는 만료시켜서 늦게 전달되지 않게 함
+- `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 감
+- `stoner remote answer`: choice·question 만 (권한 확인은 거절). `--ref` 는 질문을 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지여야 함 (전달된 글·다른 사람 말·세션 메시지 안 됨). 입력 대기 답은 그 메시지 안에 있는 말 그대로만 (dispatcher 가 지어낸 말을 세션에 넣지 못하게). 보기는 번호나 이름이고, 그 번호나 이름도 그 메시지 안에 있어야 함. 그 뒤 확인(만료·다음으로 넘어감·화면)·키 입력은 버튼·답장과 같은 함수
+- 붙이지도 답하지도 않으면 버튼과 같은 시간이 지나 만료. 자리 비움 키 입력(away-key)은 넘긴 채로도 위험·잘린 작업은 바로, 답이 없으면 만료 때 Esc(거부)
+- Rust `stoner-mcp` 는 `asks` 가 있으면 Python 으로 넘김
+
+## 자리 비움 (`/away on|off`)
+
+Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 즉시 보낸다. 답이 없으면(기본 10분) 거부, 위험 작업은 바로 거부.
+
+위험 패턴은 차단 목록이라 `python -c`, 스크립트 실행, 파일을 쓰고 나중에 실행하는 2단계는 못 잡는다. 그래서 자리 비움 중 원격 허용은 허용 목록(`remote_away_policy=safe`, 기본)에 맞는 것만 버튼을 달고, 나머지는 바로 거부함 (분류 `허용 목록 밖`, 잘린 요약은 `긴 명령`):
+
+| 허용 | 조건 |
+|---|---|
+| 읽기 도구 | `Read`·`Grep`·`Glob`·`LS`·`NotebookRead`, 계획 승인(`ExitPlanMode`) |
+| 파일 편집 | `Edit`·`Write`·`MultiEdit`·`NotebookEdit` 의 경로가 그 세션 worktree(`session_worktree`)·hook `cwd` 안 |
+| Bash | 단일 명령 (`;`·`&`·`\|`·`<`·`>`·`$(`·백틱·줄바꿈 없음) 이고 앞 낱말이 `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `git status|diff|log|show` `pytest` `uv run pytest` 또는 `remote_safe_commands` 에 추가한 것 |
+
+`pytest` 는 저장소 코드(conftest 등)를 실행하므로 worktree 안 편집과 이어지면 결국 코드 실행이 됨 (자주 쓰여서 기본 목록에 둔 편의 쪽 선택). `remote_away_policy=legacy` 면 예전처럼 위험 패턴만 거름 (잘린 요약 거부는 그대로).
+`/away off` 면 바로 평소대로 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로).
+
+에이전트마다 답하는 길이 다르다 (2026-11-10 실제 확인):
+
+| 에이전트 | PermissionRequest hook 결정 | 자리 비움에서 답하는 길 |
+|---|---|---|
+| Claude Code 2.1.319 (대화형) | 읽기는 하지만 **따르지 않음** (allow·deny 모두 확인 창이 그대로) | 바로 보내고 버튼 → 터미널 키 입력. 만료·위험 작업은 listen 이 Esc. cmux 탭 또는 herdr pane 필요 |
+| Codex 0.166 (TUI) | **따름** (allow → 바로 실행, deny → "Blocked by hook" + 사유) | hook 이 Telegram 답을 기다렸다가 allow/deny 를 돌려줌. 탭 불필요 |
+| Codex (ChatGPT 앱 안) | 같은 바이너리·같은 hooks.json 이라 따를 것으로 봄 (앱 화면은 직접 확인 못 함) | 위와 같음 |
+
+- Codex hook 입력은 Claude 와 같은 모양 (`tool_name: "Bash"`, `tool_input.command·description`)
+- Codex 는 Notification hook 이 없어서 자리 비움일 때만 동작한다 (평소에는 기록도 안 함)
+- hook 기다림 상한: 설치 timeout 660초 - 30초 여유, 그리고 `remote_answer_ttl_sec` 중 짧은 쪽
+- 출력: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"|"deny", "message": …, "updatedInput": …}}}`. 질문 하나·하나 고르기(AskUserQuestion)는 allow + `updatedInput.answers`
+
+## 설정
+
+| 키 | 기본 | 뜻 |
+|---|---|---|
+| `remote_answer` | on | off 면 기록·전송 안 함 |
+| `remote_answer_ttl_sec` | 600 | 버튼 유효 시간 (자리 비움에서는 답을 기다리는 시간) |
+| `remote_away` | 꺼짐 | 자리 비움. Telegram `/away on|off` 로 바꿈 |
+| `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
+| `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
+| `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |
+
+## 저장
+
+`remote_ask` 테이블 (`store.py`). state: recorded → queued → (forwarded →) sent → done | stale | expired | failed. 7일 지난 기록은 지운다.
+dispatcher 중계: `forwarded_at`·`forward_msg`(dispatcher 에 넘긴 메시지), `ask_msg`(버튼을 붙일 dispatcher 채널 글).
+
+## 범위 밖 (v1)
+
+- orca 터미널 (세션과 터미널을 잇는 방법 미확인)
+- 버튼(`send_buttons`)이 없는 채널에는 보내지 않음 (`ingress.remote_flush`)
+- Slack 에서 `/away on|off`: Slack 은 `/` 로 시작하는 글을 slash command 로 보고 막음. 지금은 `stoner config set remote_away on|off`
+- 여러 질문·여러 개 고르기 질문의 버튼
+- 자리 비움이 아닐 때의 Codex (Notification hook 이 없음)
