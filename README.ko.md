@@ -112,6 +112,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | agentnet — 체인으로 다른 사람의 stoner 에 닿는 방식과 쓰는 법 | [docs/agentnet.ko.md](docs/agentnet.ko.md) |
 | 보안 — 신뢰 경계, guard, 원격 답변 확인 절차, 비밀값, 업데이트 안전 | [docs/security.ko.md](docs/security.ko.md) |
 | 규격 — message·ingress·relay·remote answer·watchdog·account·stale·agentnet | [docs/spec/](docs/spec/) |
+| 기여하기 — 브랜치·커밋 메시지·테스트·PR | [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md) |
 | 변경 기록 | [CHANGELOG.ko.md](CHANGELOG.ko.md) |
 
 ## 이름 유래
