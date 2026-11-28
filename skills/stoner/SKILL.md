@@ -78,6 +78,7 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 사용자가 "메모해 둬", "기억해 둬", "나중에 xxx 해야 한다고 남겨 줘" 라고 하면 stoner 메모로 남김. "메모 뭐 있어", "전에 뭐 하기로 했지" 는 메모에서 찾음.
 
 - MCP: `memo`(body, ticket) · `memos`(ticket, query, include_done) · `memo_edit`(id, body — 통째로 바꾸므로 먼저 memos 로 내용 확인) · `memo_done`(id, undo)
+- stoner 자체가 오류를 내거나 느리면: MCP `bug_draft`(description, incident) — 가린 초안 요약과 [이슈 올리기] 버튼이 사용자 채널로 감. 이슈는 사용자만 올림 (직접 `gh issue create` 하지 말 것)
 - CLI: `stoner memo "내용" [--ticket DP-1]` · `stoner memo` (열린 메모) · `stoner memo --show ID` (한 건 전체, 줄바꿈 그대로) · `stoner memo --search 키워드` · `stoner memo --edit ID "새 내용"` · `stoner memo --done ID` · `--all` 끝낸 것까지
 - ticket 을 안 주면 지금 위치한 worktree 의 티켓에 붙고, 남긴 세션도 기록됨 (Codex 는 `--session`/`session` 으로 세션 ID 를 넘김)
 - `stoner top` 의 메모 탭·작업 상세·세션 상세에도 보임 (e 로 고치기, x 로 끝냄·되돌림). 메모 탭의 '＋ 새 메모'·n, 작업 상세의 메모 제목 줄·n 으로 top 에서 바로 남김 (화면 가운데 입력 상자: 여러 줄·화살표로 커서 이동, 첫 줄이 목록 제목. 작업 상세에서 남기면 그 작업에 붙음). `stoner status` 끝에 열린 메모가 나옴
