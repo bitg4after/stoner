@@ -60,6 +60,8 @@ Claude 계정 문제로 인한 Telegram 대기 안내와 디스패처 재촉 중
 2. 멈춘 뒤 hook 활동이 있던 다른 Claude 세션(최근 10개, 30초마다)의 transcript 끝 256KB 에서 멈춘 뒤 시각의 같은 줄 — 다른 탭에서 `/login` 하거나 새 세션을 연 경우
 3. (로그인만) `claude auth status` 의 `loginExpiresAt` 이 멈췄을 때 값과 달라지고 미래 — 다시 로그인함. hook 으로 먼저 알게 되면 다음 회차에 바로 그때 값을 남긴다
 
+1·2 로 풀렸는데 `claude auth status` 는 여전히 로그아웃·만료면, 그 결과(`loggedIn`·`loginExpiresAt`)를 기억해 같은 결과로는 다시 알리지 않는다 (`account_status_stale`). 데스크톱 앱처럼 CLI 로그인과 별개 인증을 쓰는 세션은 CLI 가 로그아웃이어도 정상이라, 다시 알리면 확인 주기(5분)마다 알림·풀림이 반복된다. 결과가 바뀌면(다시 로그인 등) 기억을 지우고 원래대로 판정한다. 그동안 실제 세션의 만료는 `StopFailure` hook 으로 잡는다.
+
 풀리면 멈췄던 세션 중 밀린 깨울 메시지가 있는 세션을 watchdog 깨우기로 한 번 깨운다 (`wake_terminal` 이 켜져 있으면 입력창 입력). 그 세션의 watchdog 기록은 지워서 처음부터 다시 본다.
 dispatcher 재촉·"N분째 안 가져감" 알림은 막힌 동안 쌓인 메시지의 나이를 풀린 시각(`account_resolved_at`)부터 센다 (풀리자마자 알림이 나지 않게).
 
