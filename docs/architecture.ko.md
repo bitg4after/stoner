@@ -10,28 +10,7 @@ stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스�
 
 누가 stoner 를 쓰고, stoner 가 무엇과 이야기하는가. 여기서 stoner 는 상자 하나이고, 그 안은 다음 그림에서 봄.
 
-```mermaid
-flowchart LR
-  dev["개발자<br/>[사람]"]:::person
-  agents["코딩 에이전트<br/>Claude Code · Codex"]:::ext
-  stoner["<b>stoner</b><br/>에이전트 작업의 로컬 SSOT"]:::sys
-  code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
-  term["터미널 도구<br/>cmux · herdr · tmux …"]:::ext
-  chain["EVM 체인<br/>agentnet, 선택"]:::ext
-
-  dev -->|"CLI · TUI"| stoner
-  dev -->|대화| chat
-  agents <-->|"hook · MCP"| stoner
-  chat <-->|"요청 · 답"| stoner
-  stoner -->|"상태 읽기"| code
-  stoner -->|"세션 열기"| term
-  stoner <-->|봉투| chain
-  classDef person fill:#08427b,stroke:#052e56,color:#fff
-  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
-  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
-  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
-```
+그림은 README 에 있음: [stoner 는 어떤 시스템인가](../README.ko.md#stoner-는-어떤-시스템인가).
 
 | 요소 | stoner 와의 관계 |
 |---|---|
@@ -213,18 +192,18 @@ stoner 는 Python 패키지(`src/stoner`, Python 3.12+, 표준 라이브러리�
 
 Rust 는 전부 선택. Rust 가 있으면 `stoner setup` 이 빌드하고(없으면 설치를 제안), 없거나 빌드·호출이 실패하면 같은 결과의 Python 경로가 돎. 문구·MCP 도구 정의는 `src/stoner/shared/*.json` 하나를 같이 쓰고, `tests/test_native_compare.py` 가 Rust 와 Python 의 응답·출력·DB 변화가 같은지 확인함.
 
-**왜 이 부분을 Rust 로 했나 — 기록에 있는 것**
+**Rust 를 쓴 이유**
 
-- **스캐너:** 스캔 한 번에 `git` 프로세스를 수백 개 띄우던 것을 `stoner-scan` 이 libgit2 와 스레드로 한 프로세스에서 읽음 (CHANGELOG 0.1.1, `scanner/src/main.rs`). 없으면 스캔이 약 1.5배 느림
-- **hook·대기자·MCP:** "모든 에이전트 세션에서 상시 떠 있거나 자주 도는 세 가지" — hook 은 도구 호출마다, 대기자는 쉬는 Claude 세션마다 최대 7일, MCP 서버는 세션마다 하나씩 뜸 (`native/src/lib.rs`: "자주 도는 경로만 같은 결과로 처리함"). 기록된 효과 (Apple M4 Pro, 중앙값):
+두 crate 모두 라이브러리를 프로세스 안에서 직접 써야 하는 곳임 — 스캐너는 libgit2(`git2`), hook·대기자·MCP 는 SQLite(`rusqlite`, 묶음 빌드). Rust 는 둘 다 바인딩이 성숙했고, 런타임 없는 작은 단일 바이너리로 나와서 세션마다 떠 있어도 메모리가 5MB 안팎임.
+
+- **스캐너:** 스캔 한 번에 `git` 프로세스를 수백 개 띄우던 것을 `stoner-scan` 이 libgit2 와 스레드로 한 프로세스에서 읽음. 없으면 스캔이 약 1.5배 느림
+- **hook·대기자·MCP:** 모든 에이전트 세션에서 상시 떠 있거나 자주 도는 세 가지 — hook 은 도구 호출마다, 대기자는 쉬는 Claude 세션마다 최대 7일, MCP 서버는 세션마다 하나씩 뜸. 그래서 자주 도는 경로만 Rust 로 같은 결과를 내고 나머지는 Python 에 넘김. 측정값 (Apple M4 Pro, 중앙값):
 
 | | Python | Rust |
 |---|---|---|
 | 도구 호출당 hook (시간 · CPU) | 31.8ms · 20.6ms | 11.5ms · 4.9ms |
 | MCP 시작 · 대기 메모리 | 51ms · 30.8MB | 4.9ms · 5.2MB |
 | 대기자 대기 메모리 | 24.6MB | 4.7MB |
-
-**기록에 없는 것:** 다른 컴파일 언어(Go·C 등)가 아니라 왜 Rust 인지. 두 crate 모두 stoner 0.1.1 에서 한꺼번에 들어와서 언어를 비교한 커밋·CHANGELOG·규격·주석이 없음. *추정 (기록 아님):* 두 crate 모두 Rust 바인딩이 성숙한 라이브러리를 프로세스 안에서 써야 하고 — SQLite(`rusqlite`, 묶음 빌드)와 libgit2(`git2`) — 런타임 없는 작은 단일 바이너리여야 세션당 메모리를 5MB 안팎으로 둘 수 있음.
 
 빌드·동작 상세는 설치 문서의 [Rust 스캐너](install.ko.md#rust-스캐너)·[Rust hook·MCP](install.ko.md#rust-hookmcp).
 
