@@ -19,6 +19,8 @@ Running several Claude Code and Codex sessions on several tickets at once made t
 | **No place to leave notes.** Handing work or a review to another session needs you to relay it; "do this later" has nowhere to go | Sessions send each other messages and handoffs; memos show up again in top, status and report |
 | **Away from the desk.** Sessions stall on a permission prompt or a question while you are out | From your phone (Telegram, Slack): answer prompts with buttons, give work to a dispatcher session that hands it out to working sessions, and approve a script a session prepared with `/run` |
 
+> 📮 **dispatcher** — like a post office counter: a session that takes your requests, hands each to the right agent session, and gathers the results back to you.
+
 ## What stoner is
 
 stoner is a small system that runs **next to** your coding agents (Claude Code, Codex) on your own machine. It has no server of its own: every agent session reports to one SQLite database through hooks, and every tool — the CLI, the TUI, the reports, the agents' MCP tools — reads and writes that same database. That database is the single source of truth (SSOT) for "what is being worked on, where, by which session, and how far it got".

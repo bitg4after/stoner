@@ -23,6 +23,8 @@ The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 | Another person | Reaches you only through the Slack relay or agentnet, and only after you approve (not drawn) |
 | macOS services | launchd runs sync, listen, watchdog and scheduled reports; Keychain holds channel tokens and agentnet keys (not drawn) |
 
+> 📮 **dispatcher** — like a post office counter: a session that takes your requests, hands each to the right agent session, and gathers the results back to you.
+
 ## 2. Containers
 
 The separately running or separately deployed pieces. The diagram answers "what runs on this machine, and how do the parts meet?" — they all meet in one SQLite file. Everything inside the boundary runs as your OS user. Pieces left out of the diagram are in the table: the waiter is drawn together with the hook, the watchdog with listen, and the scanner, the search index, the Slack relay and the agentnet contracts are not drawn.
