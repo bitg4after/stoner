@@ -9,28 +9,15 @@ stoner records tickets, worktrees, agent sessions, PR status and their history i
 
 ## Why
 
-Running several Claude Code and Codex sessions across several tickets at once made the work faster, but keeping track of that work got harder.
+Running several Claude Code and Codex sessions on several tickets at once made the work faster, but keeping track of that work got harder.
 
-**The problems it set out to solve**
-
-1. **Losing track of what I was working on**
-   - Per piece of work: how far each ticket has gone (shipped to dev? waiting for prod review?)
-   - Per session: which of the many open sessions is working on which ticket and worktree
-2. **Things don't get cleaned up after the work is done**
-   - The PR is merged but the Jira ticket is still open
-   - Finished worktrees pile up because checking whether they are safe to delete is tedious
-3. **Hard to tell what I did this week**
-   - Writing it up means digging through commits, PRs and conversation logs again
-4. **Nowhere to leave notes for other agents or for my future self**
-   - Asking another session for a review or handing work over needs a human to relay it
-   - There is no good place to jot down "I need to do this later"
-
-**What stoner does**
-
-1. **Status:** agent hooks record sessions, the worktrees they worked in and the PRs they opened; `stoner sync` brings in git, GitHub and Jira state. See it per piece of work and per session in `stoner top` or `stoner status`
-2. **Cleanup:** `stoner clean` removes only worktrees with no local changes and no unshipped commits, and flags tickets that are merged but still open
-3. **Review:** `stoner report` summarizes the week (or day) into done, in progress and to do, as HTML or Slack
-4. **Messages and memos:** sessions exchange messages and handoffs, and "make a note of this" leaves a memo that shows up again in top, status and report
+| Problem | What stoner does |
+|---|---|
+| **Lost track.** Which ticket is how far along (merged? released?), and which open session is on which ticket and worktree | Agent hooks record sessions, worktrees and PRs; `stoner sync` brings in git, GitHub and ticket (Jira or GitHub Issues) state. See it per ticket and per session in `stoner top` / `stoner status` |
+| **No cleanup.** PRs are merged but tickets stay open; finished worktrees pile up because checking them is tedious | `stoner clean` removes only worktrees with no local changes or unpushed commits, and flags merged-but-open tickets |
+| **What did I do this week?** Writing it up means digging through commits, PRs and chat logs | `stoner report` sums up the week or day as done / in progress / to do (e.g. HTML, Slack) |
+| **No place to leave notes.** Handing work or a review to another session needs you to relay it; "do this later" has nowhere to go | Sessions send each other messages and handoffs; memos show up again in top, status and report |
+| **Away from the desk.** Sessions stall on a permission prompt or a question while you are out | From your phone (Telegram, Slack): answer prompts with buttons, give work to a dispatcher session that hands it out to working sessions, and approve a script a session prepared with `/run` |
 
 ## What stoner is
 
@@ -47,6 +34,7 @@ flowchart LR
   chain["EVM chain<br/>agentnet, optional"]:::ext
 
   dev -->|"CLI · TUI"| stoner
+  dev -.->|"uses directly, as usual"| agents
   dev -->|chats| chat
   agents <-->|"hooks · MCP"| stoner
   chat <-->|"requests · replies"| stoner

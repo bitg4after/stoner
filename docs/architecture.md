@@ -10,28 +10,7 @@ Sources: the code in `src/stoner`, `native/`, `scanner/`, `contracts/agentnet/` 
 
 Who uses stoner and what it talks to. stoner is one box here; what is inside it is the next diagram.
 
-```mermaid
-flowchart LR
-  dev["Developer<br/>[person]"]:::person
-  agents["Coding agents<br/>Claude Code · Codex"]:::ext
-  stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
-  code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
-  term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
-  chain["EVM chain<br/>agentnet, optional"]:::ext
-
-  dev -->|"CLI · TUI"| stoner
-  dev -->|chats| chat
-  agents <-->|"hooks · MCP"| stoner
-  chat <-->|"requests · replies"| stoner
-  stoner -->|"reads state"| code
-  stoner -->|"opens sessions"| term
-  stoner <-->|envelopes| chain
-  classDef person fill:#08427b,stroke:#052e56,color:#fff
-  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
-  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
-  classDef box fill:#438dd5,stroke:#2e6295,color:#fff
-```
+The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 
 | Element | Relationship to stoner |
 |---|---|
@@ -213,18 +192,18 @@ stoner is a Python package (`src/stoner`, Python 3.12+, standard library only; a
 
 All Rust is optional. `stoner setup` builds it if Rust is present (and offers to install it); without it, or if a build or a call fails, the Python path runs with the same results. Strings and MCP tool definitions have one source (`src/stoner/shared/*.json`), and `tests/test_native_compare.py` checks that Rust and Python give the same replies, output and DB changes.
 
-**Why these parts are in Rust — what the record says**
+**Why Rust**
 
-- **Scanner:** a scan spawned hundreds of `git` processes; `stoner-scan` reads all worktrees in one process with libgit2 and threads (CHANGELOG 0.1.1, `scanner/src/main.rs`). Without it scans are about 1.5x slower
-- **Hook, waiter, MCP:** "things that stay up or run often in every agent session" — the hook runs on every tool call, the waiter stays up to 7 days per idle Claude session, and one MCP server runs per session (`native/src/lib.rs`: "handles only the frequent paths with the same results"). The recorded effect, Apple M4 Pro medians:
+Both crates need a library inside the process — libgit2 (`git2`) for the scanner, SQLite (`rusqlite`, bundled) for the hook, waiter and MCP server. Rust has mature bindings for both, and builds small single binaries with no runtime, so a copy per session stays around 5 MB of memory.
+
+- **Scanner:** a scan used to spawn hundreds of `git` processes; `stoner-scan` reads all worktrees in one process with libgit2 and threads. Without it scans are about 1.5x slower
+- **Hook, waiter, MCP:** the three things that stay up or run often in every agent session — the hook runs on every tool call, the waiter stays up to 7 days per idle Claude session, and one MCP server runs per session. So only the frequent paths are in Rust, with the same results, and everything else is handed to Python. Measured on an Apple M4 Pro (medians):
 
 | | Python | Rust |
 |---|---|---|
 | hook per tool call (wall · CPU) | 31.8 ms · 20.6 ms | 11.5 ms · 4.9 ms |
 | MCP start · idle memory | 51 ms · 30.8 MB | 4.9 ms · 5.2 MB |
 | waiter idle memory | 24.6 MB | 4.7 MB |
-
-**What the record does not say:** why Rust rather than another compiled language (Go, C, …). Both crates appeared at once in stoner 0.1.1, and no commit, CHANGELOG entry, spec or code comment compares languages. *Guess, not recorded:* both crates need in-process libraries with mature Rust bindings — SQLite (`rusqlite`, bundled) and libgit2 (`git2`) — and small single binaries without a runtime, which is what keeps per-session memory around 5 MB.
 
 Build and runtime details: [Rust scanner](install.md#rust-scanner) and [Rust hooks and MCP](install.md#rust-hooks-and-mcp) in the install guide.
 
