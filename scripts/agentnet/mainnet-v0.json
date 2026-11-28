@@ -1,0 +1,23 @@
+{
+  "network": "mainnet",
+  "chain_id": 3068,
+  "rpc": "https://public-01.mainnet.bifrostnetwork.com/rpc",
+  "registry": "0x1bc4c37011ad5327fa70e5ab5e4119ac11530eb0",
+  "mailbox": "0x626c2ebc2d118e7b972ca235f20cca0a744fb404",
+  "deployed_block": 40531722,
+  "fee_wei": "367879441171442321",
+  "fee_max_wei": "2718281828459045235",
+  "registry_kind": "agentnet",
+  "settings": {
+    "net_symbol": "BFC",
+    "net_max_fee_gwei": "3000",
+    "net_daily_spend_max": "100",
+    "net_wallet_max": "100",
+    "net_confirm_tag": "finalized",
+    "net_confirm_stall_sec": "100",
+    "net_start_block": "40531722",
+    "net_registry_kind": "agentnet",
+    "net_rpc_backup": "https://public-02.mainnet.bifrostnetwork.com/rpc"
+  },
+  "escrow": "0x079a6f1cf82c63f4d2f6f62d11bc71960c91bfd9"
+}

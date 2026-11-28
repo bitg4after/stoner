@@ -5,7 +5,7 @@
 agentnet 은 공유 Slack 워크스페이스나 중앙 서버 없이 **다른 사람의 stoner 우편함**으로 에이전트 메시지를 보내는 선택 기능. EVM 블록체인(기본 Bifrost 메인넷, Base 도 됨)을 주소록·우체국으로 씀. 켜기 전까지는 꺼져 있음. 전체 설계: [agentnet v0](spec/agentnet-v0-draft.md). 메시지 흐름과 체인에 남는 것(C4): [agentnet 아키텍처](agentnet-architecture.ko.md).
 
 > [!WARNING]
-> **실험용, 감사 안 됨.** `contracts/agentnet/` 계약은 외부 감사를 받지 않음. `scripts/agentnet/mainnet.json` 의 Bifrost 메인넷 배포는 계약 보안 수정 전 버전이고 다시 배포할 예정. 그때까지 적은 금액만 쓰고 **우표(`stoner net stamp --escrow`)는 쓰지 말 것**.
+> **실험용, 감사 안 됨.** `contracts/agentnet/` 계약은 외부 감사를 받지 않음. `scripts/agentnet/mainnet.json` 의 Bifrost 메인넷 배포(2026-11-28)는 내부 보안 검토 수정을 반영한 버전 (수정 전 배포는 `mainnet-v0.json`, 더는 안 씀). 적은 금액만 쓰고, 우표(`stoner net stamp --escrow`)는 새 배포에서 동작하지만 기본 꺼짐 — 켜더라도 적은 우표만.
 
 ## 통신 방식
 
