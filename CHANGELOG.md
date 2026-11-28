@@ -7,7 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 ### Added
-- Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, secret-looking values masked, removed after it is handled) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
+- Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, removed after it is handled; commands with secret-looking values are excluded) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### Fixed
 - guard bypasses (post-merge review): a quoted path after `stoner send` used as another command's argument (`cat stoner send "<path>"`, `cat stoner query "<db path>"`) was treated as message text, letting secret and DB reads through (message commands are now only `stoner` in command position or right after `uv run`/`uvx`/`pipx run`). Abbreviated options (`stoner log --fil listen`, `send --fro x`, `guard --of all`) slipped past checks on option names — the stoner CLI no longer accepts abbreviated options in any subcommand (use full names such as `--file`, `--from`)

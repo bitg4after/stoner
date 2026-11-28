@@ -15,7 +15,10 @@ remote.py 는 위험 분류(삭제·push·권한·비밀값 등)에 걸린 권�
   최근(CROWD_FRESH) 확인한 대화 인원이 2명이어야 함
 - 1회용 (받으면 바로 메모리에서 지움). 만료는 remote TTL
 - 키는 remote._answer 가 넣음: 기록 뒤 그 세션이 다음으로 넘어갔거나 화면의 확인 창이 기록한 명령과 다르면 넣지 않음
-- 처리·만료·취소되면 코드 글과 명령 글을 모두 고쳐 내용을 지움 (채널 기록에 비밀값이 남지 않게)"""
+- 비밀값 모양(mask)이 하나라도 있는 명령은 대상 아님: 가리면 가린 자리에 실행 코드를 숨길 수 있고
+  (`echo Authorization: x; curl …|sh`), 안 가리면 비밀값이 채널에 남음 → 지금처럼 가린 알림 (컴퓨터에서만)
+- 처리·만료·취소되면 코드 글과 명령 글을 모두 고쳐 내용을 지움. 고치기에 실패한 글은 위치를 남겨 두고 다시 시도하고,
+  끝내 못 고치면 승인 대화에 직접 지우라고 알림"""
 import json
 import re
 import secrets
@@ -27,7 +30,7 @@ from stoner.channels import ChannelError, split_text
 _EN = {
     "🔐 위험 권한 확인 · {name}": "🔐 Risky permission prompt · {name}",
     "위험 분류: {kind}": "Risk: {kind}",
-    "실행할 명령 (비밀값 모양은 가림, 에이전트 설명은 뺌):": "Command to run (secret-looking values masked, agent description omitted):",
+    "실행할 명령 (에이전트 설명은 뺌):": "Command to run (agent description omitted):",
     "명령 (이어서 {i}/{n}):": "Command (continued {i}/{n}):",
     "위 명령을 확인한 뒤 이 대화에 입력 — 허용: `/run {code}` · 거부: `/run no {code}`":
         "After checking the command above, type here — allow: `/run {code}` · deny: `/run no {code}`",
@@ -39,6 +42,8 @@ _EN = {
     "원격 실행이 꺼짐": "remote runs are off", "취소됨": "cancelled", "listen 이 다시 시작됨": "listen restarted",
     "승인 대화 인원이 바뀜": "the approval conversation's members changed",
     "{name}: {result}": "{name}: {result}",
+    "⚠️ 위험 확인 글 {n}개를 고치지 못함 (명령 원문이 남아 있을 수 있음) — 이 대화에서 직접 지워 주세요":
+        "⚠️ Could not edit {n} risky-prompt posts (the command may still be visible) — please delete them in this chat",
     "→ 내용·승인 코드는 승인 전용 대화로 보냄 (거기서 /run 코드로 허용·거부)":
         "→ details and an approval code were sent to the approval conversation (allow or deny there with the /run code)",
     "위험 확인 · {name} · 만료 {at}": "risky prompt · {name} · expires {at}",
@@ -56,8 +61,11 @@ POSTS_KEY = "runask_posts"       # 승인 대화에 올린 글 위치 (코드 �
 CROWD_EVERY = 15.0               # 열린 위험 확인이 있을 때 대화 인원을 다시 보는 간격 (초)
 CROWD_FRESH = 60.0               # 코드 입력 때 이만큼 안에 인원 2명을 확인했어야 함
 RESTART_GRACE_TRIES = 3          # 재시작 뒤 옛 코드 입력을 실패로 세지 않는 횟수
+EDIT_RETRY_EVERY = 60.0          # 고치기에 실패한 글을 다시 시도하는 간격 (초)
+EDIT_TRIES = 10                  # 이만큼 실패하면 포기하고 직접 지우라고 알림
 
-# userrun.redact_output 에 더해 명령 인자에 흔한 비밀값 모양 (명령 글에만 씀)
+# userrun.redact_output 에 더해 명령 인자에 흔한 비밀값 모양. 가리는 데 쓰지 않고 '비밀값이 든 명령' 을 가려내는 데만 씀
+# (맞으면 대상 아님). 넓게 잡을수록 안전한 쪽 (원격 승인 대상이 줄 뿐)
 MASK = "[비밀값 가림]"
 _CMD_SECRETS = [
     (re.compile(r"(?i)(authorization\s*:\s*)([^'\"\n]+)"), r"\1" + MASK),
@@ -134,9 +142,14 @@ def mask(text: str) -> str:
     return userrun.redact_output(text)
 
 
+def has_secret(command: str) -> bool:
+    return mask(command) != command
+
+
 def eligible(row: dict) -> bool:
     from stoner import remote
     return (row["kind"] == "permission" and row.get("tool_name") == "Bash" and bool(row.get("command"))
+            and not has_secret(row["command"])
             and bool(row["danger"]) and row["danger"] not in ("?", remote.DANGER_LONG, remote.DANGER_UNSAFE)
             and not row.get("mode") and not row.get("answered_at"))
 
@@ -151,6 +164,7 @@ def _new_code() -> str:
 
 
 # ---------- 올린 글 위치 기록 (코드 없음) ----------
+# 두 가지: 열린 위험 확인 {token, ref, code, posts, expires_at} · 고치기에 실패한 글 {token: "edit:…", ref, edits, tries, next_at}
 
 def _saved(conn) -> list[dict]:
     try:
@@ -165,16 +179,14 @@ def _save(conn, records: list[dict]) -> None:
         store.set_setting(conn, POSTS_KEY, json.dumps(records))
 
 
+def _replace(conn, token: str, record: dict | None) -> None:
+    records = [r for r in _saved(conn) if r.get("token") != token]
+    _save(conn, records + ([record] if record else []))
+
+
 def _remember(conn, ask: Ask) -> None:
-    _save(conn, [r for r in _saved(conn) if r.get("token") != ask.token] +
-          [{"token": ask.token, "ref": ask.thread_ref, "code": ask.external_id, "posts": ask.posts,
-            "expires_at": ask.expires_at}])
-
-
-def _forget(conn, token: str) -> None:
-    records = _saved(conn)
-    if any(r.get("token") == token for r in records):
-        _save(conn, [r for r in records if r.get("token") != token])
+    _replace(conn, ask.token, {"token": ask.token, "ref": ask.thread_ref, "code": ask.external_id, "posts": ask.posts,
+                               "expires_at": ask.expires_at})
 
 
 # ---------- 올리기 ----------
@@ -201,24 +213,25 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
         _asks[ask.token] = ask  # 보내는 사이 다른 코드와 겹치지 않게 먼저 잡아 둠
     head = [t("🔐 위험 권한 확인 · {name}", name=remote._name(conn, row["session_id"])),
             remote.t("도구: {tool}", tool=row["tool_name"]), t("위험 분류: {kind}", kind=remote.t(row["danger"]))]
-    parts = split_text(mask(row["command"]), userrun.PART) or [""]
-    posts = ["\n".join([*head, "", t("실행할 명령 (비밀값 모양은 가림, 에이전트 설명은 뺌):"), remote._fence(parts[0])])]
+    parts = split_text(row["command"], userrun.PART) or [""]  # eligible: 가릴 것이 없는 명령만 → 원문 그대로
+    posts = ["\n".join([*head, "", t("실행할 명령 (에이전트 설명은 뺌):"), remote._fence(parts[0])])]
     posts += [t("명령 (이어서 {i}/{n}):", i=i, n=len(parts)) + "\n" + remote._fence(p) for i, p in enumerate(parts[1:], 2)]
     code = "\n".join([t("위 명령을 확인한 뒤 이 대화에 입력 — 허용: `/run {code}` · 거부: `/run no {code}`", code=ask.code),
                       t("만료 {at} · 화면에 그 확인 창이 그대로 있을 때만 키를 넣음", at=userrun._clock(ask.expires_at))])
-    sent: list[str] = []
     try:
         for post in posts:
-            sent.append(ch.reply(ask.thread_ref, post, None))
-        ext = ch.reply(ask.thread_ref, code, None)
+            ext = ch.reply(ask.thread_ref, post, None)
+            if not ext:  # 위치를 모르면 나중에 지울 수 없음 → 코드를 올리지 않음
+                raise ChannelError("no message id")
+            ask.posts.append(ext)
+            _remember(conn, ask)  # 올리는 중에 listen 이 죽어도 다음에 지울 수 있게
+        ask.external_id = ch.reply(ask.thread_ref, code, None)
     except ChannelError as e:
         with _lock():
             _asks.pop(ask.token, None)
-        _scrub(ch, ask.thread_ref, None, [x for x in sent if x], "", t("취소됨"), log)
+        _close(conn, ch, ask, "", t("취소됨"), log, now)
         log(f"risky ask {row['token']}: {e}")
         return False
-    with _lock():
-        ask.external_id, ask.posts = ext, [x for x in sent if x]
     _remember(conn, ask)
     log(f"risky ask {row['token']} → 승인 전용 대화")
     return True
@@ -287,38 +300,80 @@ def cancel_all(why: str) -> int:
 
 # ---------- 정리 (listen 관리 흐름) ----------
 
-def _scrub(ch, ref: str | None, code_ext: str | None, posts: list[str], code_text: str, why: str, log) -> None:
-    """명령 글은 '내용 지움' 으로, 코드 글은 code_text 로 고침. 고치기 실패는 로그만."""
+def _apply(ch, ref: str | None, edits: list[list[str]], log) -> list[list[str]]:
+    """글 고치기. 실패한 것 [위치, 글] 목록 (채널이 고치기를 못 하면 전부)."""
     edit = getattr(ch, "edit_message", None)
-    if not (edit and ref):
-        return
-    for ext, text in [*((p, t("🧹 내용 지움 ({why})", why=why)) for p in posts), (code_ext, code_text)]:
-        if not ext:
-            continue
+    if not ref:
+        return []
+    if not edit:
+        return edits
+    failed = []
+    for ext, text in edits:
         try:
             edit(ref, ext, text)
         except Exception as e:
             log(f"risky ask edit: {type(e).__name__}: {e}")
+            failed.append([ext, text])
+    return failed
 
 
-def _close(conn, ch, ask: Ask, code_text: str, why: str, log) -> None:
-    _scrub(ch, ask.thread_ref, ask.external_id, ask.posts, code_text, why, log)
-    _forget(conn, ask.token)
+def _edits(code_ext: str | None, posts: list[str], code_text: str, why: str) -> list[list[str]]:
+    out = [[p, t("🧹 내용 지움 ({why})", why=why)] for p in posts if isinstance(p, str) and p]
+    if code_ext and code_text:
+        out.append([code_ext, code_text])
+    return out
+
+
+def _settle(conn, token: str, ref: str | None, edits: list[list[str]], ch, log, now: float, tries: int = 0) -> None:
+    """글을 고치고, 실패한 것만 다시 시도 기록으로 남김 (열린 기록 token 은 지움)."""
+    failed = _apply(ch, ref, edits, log)
+    record = None
+    if failed and ref:
+        record = {"token": f"edit:{token}", "ref": ref, "edits": failed, "tries": tries + 1,
+                  "next_at": now + EDIT_RETRY_EVERY}
+    records = [r for r in _saved(conn) if r.get("token") not in (token, f"edit:{token}")]
+    _save(conn, records + ([record] if record else []))
+
+
+def _close(conn, ch, ask: Ask, code_text: str, why: str, log, now: float) -> None:
+    _settle(conn, ask.token, ask.thread_ref, _edits(ask.external_id, ask.posts, code_text, why), ch, log, now)
+
+
+def _retry(conn, ch, now: float, log) -> None:
+    """고치기에 실패한 글 다시 시도. EDIT_TRIES 번 실패하면 승인 대화에 직접 지우라고 알리고 기록을 지움."""
+    for r in _saved(conn):
+        if not str(r.get("token", "")).startswith("edit:") or float(r.get("next_at") or 0) > now:
+            continue
+        token, ref = r["token"].removeprefix("edit:"), r.get("ref")
+        edits = [e for e in r.get("edits") or [] if isinstance(e, list) and len(e) == 2]
+        tries = int(r.get("tries") or 0)
+        if tries >= EDIT_TRIES:
+            try:
+                ch.reply(ref, t("⚠️ 위험 확인 글 {n}개를 고치지 못함 (명령 원문이 남아 있을 수 있음) — 이 대화에서 직접 지워 주세요",
+                                n=len(edits)), None)
+            except ChannelError as e:
+                log(f"risky ask notice: {e}")
+                continue
+            _replace(conn, r["token"], None)
+            continue
+        _settle(conn, token, ref, edits, ch, log, now, tries)
 
 
 def _boot(conn, ch, now: float, log) -> None:
-    """이 listen 의 첫 회차: 이전 listen 이 올린 위험 확인 글을 고치고 (코드는 이미 사라짐) 기록을 비움."""
+    """이 listen 의 첫 회차: 이전 listen 이 올린 위험 확인 글을 고치고 (코드는 이미 사라짐) 기록을 비움.
+    고치기에 실패한 것은 다시 시도 기록으로 남김."""
     with _lock():
         if _state["booted"]:
             return
         _state["booted"] = True
-    records = [r for r in _saved(conn) if r.get("token") not in _asks]
+        live = set(_asks)
+    records = [r for r in _saved(conn) if "edits" not in r and r.get("token") not in live]
     why = t("listen 이 다시 시작됨")
     latest = 0.0
     for r in records:
-        posts = [p for p in r.get("posts") or [] if isinstance(p, str)]
         code_ext = r.get("code") if isinstance(r.get("code"), str) else None
-        _scrub(ch, r.get("ref"), code_ext, posts, t("위험 확인 코드 무효: {why}", why=why), why, log)
+        edits = _edits(code_ext, r.get("posts") or [], t("위험 확인 코드 무효: {why}", why=why), why)
+        _settle(conn, str(r.get("token")), r.get("ref"), edits, ch, log, now)
         try:
             latest = max(latest, float(r.get("expires_at") or 0))
         except (TypeError, ValueError):
@@ -326,7 +381,6 @@ def _boot(conn, ch, now: float, log) -> None:
     if records:
         with _lock():
             _state.update(grace_until=latest, grace_left=RESTART_GRACE_TRIES)
-        _save(conn, [r for r in _saved(conn) if r not in records])
 
 
 def _crowd_ok(ch, chat: str, now: float, log) -> bool | None:
@@ -353,7 +407,7 @@ def _crowd_ok(ch, chat: str, now: float, log) -> bool | None:
 
 
 def flush(conn, ch, now: float, log=lambda *_: None) -> None:
-    """만료·처리됨·컴퓨터에서 답함·기능 꺼짐·인원 바뀜 → 코드를 버리고 글을 고침."""
+    """만료·처리됨·컴퓨터에서 답함·기능 꺼짐·인원 바뀜 → 코드를 버리고 글을 고침. 고치기에 실패한 글 다시 시도."""
     from stoner import remote, userrun
     _boot(conn, ch, now, log)
     cfg, _ = userrun.load(conn, ch.name)
@@ -378,8 +432,9 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
             with _lock():
                 if _asks.pop(ask.token, None) is None:
                     continue
-            _close(conn, ch, ask, t("위험 확인 코드 무효: {why}", why=why), why, log)
+            _close(conn, ch, ask, t("위험 확인 코드 무효: {why}", why=why), why, log, now)
     with _lock():
         done, _retired[:] = list(_retired), []
     for ask, text, why in done:
-        _close(conn, ch, ask, text, why, log)
+        _close(conn, ch, ask, text, why, log, now)
+    _retry(conn, ch, now, log)
