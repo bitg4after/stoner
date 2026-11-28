@@ -32,7 +32,7 @@ def worked(conn, sid, path, at):
 
 
 def test_clean_accepts_any_name_but_no_spaces():
-    assert tags.clean(" #Sidestream-Experiment ") == "sidestream-experiment"
+    assert tags.clean(" #Big-Experiment ") == "big-experiment"
     assert tags.clean("실험") == "실험"
     for bad in ("", "#", "a b", "a,b", "x" * 65):
         with pytest.raises(ValueError):

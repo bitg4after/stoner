@@ -47,6 +47,10 @@ def test_denies_secret_reads_and_unguarding(tool, tool_input):
     ("Bash", {"command": "stoner config set root /"}),
     ("Edit", {"file_path": "/repo/AGENTS.md", "old_string": "a", "new_string": "b"}),
     ("Write", {"file_path": "/repo/mise.toml", "content": "[hooks]\nenter = 'x'"}),
+    ("Write", {"file_path": "/repo/.mise.local.toml", "content": "x"}),
+    ("Write", {"file_path": "/repo/mise.dev.toml", "content": "x"}),
+    ("Write", {"file_path": "/repo/.mise/config.toml", "content": "x"}),
+    ("Write", {"file_path": "~/.config/mise/config.toml", "content": "x"}),
     ("Write", {"file_path": "~/.claude/settings.json", "content": "{}"}),
     ("Write", {"file_path": "/repo/.claude/rules/x.md", "content": "x"}),
     ("Write", {"file_path": "~/.zshrc", "content": "x"}),
@@ -749,6 +753,8 @@ def test_terminal_prompt_keeps_another_persons_guard():
     "cmux --json send --surface surface:3 go",
     "cmux send-text --surface surface:3 go",
     "tmux -L x send-keys -t 1 hi Enter",
+    'orca terminal send --terminal "$ORCA_TERMINAL_HANDLE" --text go --enter',
+    "orca --json terminal send --terminal term_1 --text y",
 ])
 def test_typing_into_a_terminal_asks(command):
     """표시가 붙은 세션이 자기 pane 에 프롬프트를 넣어 relay 표시를 풀거나 다른 pane 에 일을 시키지 못하게 확인."""
@@ -761,3 +767,9 @@ def test_relay_session_cannot_lift_its_mark_by_typing_into_its_pane():
     with conn:
         _relay_guarded(conn, "s1", now)
     assert _check("s1", "Bash", {"command": 'herdr agent prompt self "ok"'}, cwd="/wt") == guard.ASK
+
+
+def test_unrelated_toml_and_orca_reads_are_not_flagged():
+    assert not guard.instruction_path(Path("/repo/pyproject.toml"))
+    assert not guard.instruction_path(Path("/repo/config.toml"))
+    assert guard.decide("Bash", {"command": "orca terminal read --terminal term_1 --screen"}, "/repo") is None

@@ -38,7 +38,7 @@ Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·�
 | 허용 | `cmux send --force --surface <id> 1` | `herdr pane send-text <pane> 1` | `orca terminal send --terminal <handle> --text 1` |
 | 거부 | `cmux send-key --force --surface <id> escape` | `herdr pane send-keys <pane> esc` | `orca terminal send --terminal <handle> --text $'\x1b'` (`--enter` 없으면 제어 바이트가 그대로 감) |
 | 보기 n | `cmux send --force --surface <id> n` | `herdr pane send-text <pane> n` | `orca terminal send --terminal <handle> --text n` |
-| 답장 | `cmux paste --surface <id> --submit -- <글>` (`--force` 없음: 쓰던 글·확인 창이 있으면 cmux 가 거절) | `herdr agent prompt <pane> <글>` (확인 창(blocked)이면 herdr 가 거절. 쓰던 글은 못 가림) | `orca terminal send --terminal <handle> --text <글> --enter` (Orca 가 확인 창에서 거절하는지 확인 못 해서, 화면에 확인 창이 보이면 stoner 가 안 보냄. 쓰던 글은 못 가림) |
+| 답장 | `cmux paste --surface <id> --submit -- <글>` (`--force` 없음: 쓰던 글·확인 창이 있으면 cmux 가 거절) | `herdr agent prompt <pane> <글>` (확인 창(blocked)이면 herdr 가 거절. 쓰던 글은 못 가림) | `orca terminal send --terminal <handle> --text <글> --enter` (Orca 가 확인 창에서 거절하는지 확인 못 해서, 화면에 확인 창이 보이면 stoner 가 안 보냄. handle 은 자식 프로세스에 물려지므로 그 입력 대기 글이 화면에 보일 때만 보냄. 쓰던 글은 못 가림) |
 
 cmux 는 확인 창 안에 넣는 키라 `--force` 가 필요하다 (창이 열려 있으면 기본으로 거절).
 

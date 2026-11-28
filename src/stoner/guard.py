@@ -109,7 +109,7 @@ _DECODE_TAIL = re.compile(rf"(?:\s+{_PLAIN})*(?:\s*\|\s*(?:jq|head|tail|wc|cat|l
 # (on_prompt), 다른 세션 pane 에 넣으면 표시 없이 일을 시킴 → 확인
 _TERM_INPUT = re.compile(r"\bherdr\b[^\n;|&]*\b(?:agent\s+(?:prompt|send-keys?)|pane\s+(?:send-(?:text|keys?)|run))\b"
                          r"|\bcmux\b[^\n;|&]*\bsend(?:-key|-text)?\b|\btmux\b[^\n;|&]*\b(?:send-keys|send|paste-buffer)\b"
-                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b", re.I)
+                         r"|\bscreen\b[^\n;|&]*\s-X\s+stuff\b|\borca\b[^\n;|&]*\bterminal\s+send\b", re.I)
 
 
 def _shell_marks(cmd: str) -> tuple[list[tuple[str, ...]], list[int]]:
@@ -207,7 +207,7 @@ PENDING_SEC = 10  # 표시가 붙은 세션이 stoner 를 부른 뒤 이 안에 
 
 # ---------- D. 에이전트 지시·자동 실행 파일 ----------
 _INSTRUCTION_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".mcp.json", ".envrc",
-                      "mise.toml", ".mise.toml", "mise.local.toml", ".gitconfig",
+                      "mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml", ".gitconfig",
                       ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".profile"}
 _INSTRUCTION_DIRS = ("/.claude/", "/.codex/", "/.gemini/", "/.git/hooks/", "/Library/LaunchAgents/", "/.config/fish/")
 _WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -272,9 +272,17 @@ def _stoner_dirs() -> list[Path]:
     return [d.resolve() if d.exists() else d for d in (store.stoner_home(), store.data_dir())]
 
 
+# mise 가 읽는 설정 ([hooks]·[tasks] 가 폴더에 들어올 때 코드를 실행): mise[.<env>][.local].toml·.mise…,
+# .mise/·mise/ 폴더(~/.config/mise 포함)의 config[.<env>][.local].toml
+_MISE_FILE = re.compile(r"\.?mise(?:\.[\w-]+)?\.toml")
+_MISE_DIR_FILE = re.compile(r"config(?:\.[\w-]+)?\.toml")
+
+
 def instruction_path(path: Path) -> bool:
     s = str(path)
-    return path.name in _INSTRUCTION_NAMES or any(d in s for d in _INSTRUCTION_DIRS) or s.endswith("/.git/config")
+    return (path.name in _INSTRUCTION_NAMES or any(d in s for d in _INSTRUCTION_DIRS) or s.endswith("/.git/config")
+            or bool(_MISE_FILE.fullmatch(path.name))
+            or (path.parent.name in (".mise", "mise") and bool(_MISE_DIR_FILE.fullmatch(path.name))))
 
 
 def _words(command: str) -> list[str]:

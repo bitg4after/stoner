@@ -204,13 +204,17 @@ def test_session_in_orca_terminal_is_answered_through_orca(env, tmp_path):
     assert calls["orca"] == [("term_1", "1", False), ("term_1", "\x1b", False)]
 
     transcript = tmp_path / "t.jsonl"
-    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "A 로 할까요?"}]}}))
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "A 안과 B 안 중 어느 쪽으로 할까요?"}]}}))
     notify(300.0, ntype="idle_prompt", transcript_path=str(transcript))
     remote.flush(conn, ch, 301.0, CHAT)
     reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
-    assert ingress.ingest(conn, [reply], "4", "telegram", 310.0)[0][1].reply == "입력 못 함 (쓰던 글이나 확인 창이 있음)"
+    # handle 을 물려받은 다른 세션의 터미널일 수 있음 → 그 질문이 화면에 안 보이면 안 넣음
+    assert ingress.ingest(conn, [reply], "4", "telegram", 310.0)[0][1].reply == "입력 못 함 (그 세션 화면을 못 찾음)"
+    calls["screen"] += "\nA 안과 B 안 중 어느 쪽으로 할까요?"  # 질문은 보이지만 확인 창도 떠 있음
+    reply = Inbound("telegram", f"{CHAT}:9", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "6", "telegram", 310.5)[0][1].reply == "입력 못 함 (쓰던 글이나 확인 창이 있음)"
     assert len(calls["orca"]) == 2
-    calls["screen"] = "❯ "
+    calls["screen"] = "A 안과 B 안 중 어느 쪽으로 할까요?\n❯ "
     reply = Inbound("telegram", f"{CHAT}:8", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
     assert ingress.ingest(conn, [reply], "5", "telegram", 311.0)[0][1].reply == "입력함 → Airflow PR (s1)"
     assert calls["orca"][-1] == ("term_1", "응", True) and calls["keys"] == calls["paste"] == calls["herdr"] == []

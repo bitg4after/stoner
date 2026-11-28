@@ -1056,6 +1056,9 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
     if not surface:
         # 후보 pane 중 그 글이 보이는 곳을 못 고름 → 다른 세션에 넣지 않게 입력 안 함
         return t("입력 못 함 (그 세션 화면을 못 찾음)") if _surface(conn, row["session_id"]) else t("세션 터미널을 모름")
+    # Orca handle 은 자식 프로세스에 물려져 다른 대화의 터미널일 수 있음 → 그 질문이 화면에 보일 때만 넣음
+    if surface.kind == "orca" and not _on_screen(row, _screen(surface)):
+        return t("입력 못 함 (그 세션 화면을 못 찾음)")
     # 사용자 본인 말이라 그대로 입력. 채널로 온 글이라 터미널 입력처럼 relay 표시를 풀지 않게 기록
     from stoner import guard
     guard.typed(conn, row["session_id"], now)

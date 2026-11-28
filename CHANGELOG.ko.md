@@ -8,8 +8,8 @@
 
 ### 추가
 - 작업 태그: `stoner tag [add|rm] <태그>… [--ticket KEY]`, MCP `tag`, handoff 에 `send --tag` (받은 세션이 그 뒤 작업한 작업에 붙음). `stoner status --tag`, MCP `status`/`who` 의 tag 로 거르기, status·who·top 에 `#태그` 표시 ([message v1](docs/spec/message-v1.md))
-- Orca 터미널 안 세션도 원격 답변 (버튼·답장): 세션 터미널을 cmux 탭 → herdr pane → Orca 터미널(`ORCA_TERMINAL_HANDLE`) 순으로 찾음 ([remote-answer v1](docs/spec/remote-answer-v1.md))
-- mise 설정 파일(`mise.toml`·`.mise.toml`·`mise.local.toml`)도 `.envrc` 처럼 자동 실행 파일로 봄: `[hooks]`·`[tasks]` 가 폴더에 들어올 때 코드를 실행하므로 쓰기 전에 확인
+- Orca 터미널 안 세션도 원격 답변 (버튼·답장): 세션 터미널을 cmux 탭 → herdr pane → Orca 터미널(`ORCA_TERMINAL_HANDLE`) 순으로 찾음. 입력 대기 답은 그 글이 Orca 화면에 보일 때만, `orca terminal send` 는 guard 확인 ([remote-answer v1](docs/spec/remote-answer-v1.md))
+- mise 설정 파일(`mise[.<env>][.local].toml`·`.mise…`, `.mise/`·`mise/`(`~/.config/mise` 포함) 폴더의 `config…toml`)도 `.envrc` 처럼 자동 실행 파일로 봄: `[hooks]`·`[tasks]` 가 폴더에 들어올 때 코드를 실행하므로 쓰기 전에 확인
 - Slack 사용자용 가이드 [docs/guide/slack.ko.md](docs/guide/slack.ko.md)
 - 승인 전용 대화: 승인 글(스크립트 실행·위험 권한 확인)에 `[✅ 실행][❌ 거부]` 버튼 — 코드 입력과 같은 검증 + 그 버튼 글·메모리 1회용 nonce, 위험도 높음은 `[⚠️ 정말 실행]` 2단계, 코드 직접 입력도 그대로, `run_buttons off` 로 끔. 글 머리에 stoner 규칙 요약(무엇·위험도 낮/중/높·영향과 되돌림, 명령 글자로만), 에이전트 요약은 "에이전트 주장 (확인 안 됨)" 으로 표시. 그 다음 별도 글로 AI 참고 설명 (버튼 없음·승인에 영향 없음, 입력은 원문만, 규칙 '높음' 인데 '안전' 이면 경고, 승인된 `summarizer` 필요, `run_ai_explain off` 로 끔) ([user-run](docs/spec/user-run-v1.md#승인-대화-버튼규칙-요약ai-참고-설명))
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
