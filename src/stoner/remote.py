@@ -3,7 +3,7 @@
 - hook-notify (Claude hook, Python 전용, 결정을 내리지 않고 바로 끝남)
   - PermissionRequest: 무슨 도구·명령인지 기록만 (컴퓨터 화면에는 평소처럼 확인 창)
   - Notification: 확인 창이 6초 넘게 그대로(permission_prompt)거나 입력을 기다리면 채널로 보낼 차례에 넣음
-- stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane)에 키를 넣음
+- stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)에 키를 넣음
   살아 있는 dispatcher 가 있으면 먼저 dispatcher 에 넘기고, dispatcher 가 채널 글에 --ask 로 붙이면 그 글 아래에 버튼을 담
 위험한 명령(삭제·push·권한·비밀값 등)은 버튼을 달지 않고 컴퓨터에서 직접 하라고만 안내함 (내용도 가림)."""
 import json
@@ -50,8 +50,8 @@ _EN = {
     "🔁 {name}: 새 버튼 보냄 — {what}": "🔁 {name}: new buttons sent — {what}",
     "열린 확인 창 없음": "No open permission prompts",
     "{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함": "{old}: buttons had expired — reissued as token {new}",
-    "세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
-        "Session terminal (cmux tab or herdr pane) unknown, so no buttons — please answer on the computer",
+    "세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
+        "Session terminal (cmux tab, herdr pane or Orca terminal) unknown, so no buttons — please answer on the computer",
     "버튼은 {min}분 동안 한 번만 쓸 수 있음": "Buttons work once, for {min} minutes",
     "이 메시지에 답장하면 그 세션 입력창에 넣고 보냄": "Reply to this message to type it into that session",
     "이 스레드에 답글을 달면 그 세션 입력창에 넣고 보냄": "Reply in this thread to type it into that session",
@@ -511,7 +511,7 @@ def _name(conn, sid: str) -> str:
 
 def _surface(conn, sid: str, ask: dict | None = None) -> adapters.Term | None:
     """ask(remote_ask 행)를 주면 herdr pane 후보가 여럿일 때 그 질문·확인 창이 화면에 보이는 pane 으로 고름."""
-    # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr 로 찾음
+    # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr·Orca 로 찾음
     row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     pick = (lambda term: _on_screen(ask, _screen(term))) if ask else None
     return adapters.terminal_of(row[0] if row else None, sid, pick)
@@ -562,7 +562,7 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
     buttons: list[list[tuple[str, str]]] = []
     options = json.loads(row["options"]) if row["options"] else []
     if row.get("mode") != "away" and not _surface(conn, row["session_id"]):  # hook 이 답하면(away) 탭이 필요 없음
-        lines += ["", t("세션 터미널(cmux 탭·herdr pane)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
+        lines += ["", t("세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
     elif row["kind"] == "permission":
         buttons = [[(t("허용"), f"ra:{token}:y"), (t("거부"), f"ra:{token}:n")]]
     elif options:
@@ -793,6 +793,12 @@ def _renotify(conn, row: dict) -> bool:
 def _screen(term: adapters.Term) -> str:
     if term.kind == "herdr":
         return run(["herdr", "pane", "read", term.id, "--source", "visible", "--lines", "40"], timeout=5) or ""
+    if term.kind == "orca":
+        out = run(["orca", "terminal", "read", "--terminal", term.id, "--screen", "--limit", "40", "--json"], timeout=5)
+        try:
+            return "\n".join(json.loads(out)["result"]["terminal"]["tail"]) if out else ""
+        except (ValueError, KeyError, TypeError):
+            return ""
     exe = adapters.cmux_cli()
     return (run([exe, "read-screen", "--surface", term.id, "--lines", "40"], timeout=5,
                 env=adapters._cmux_env()) or "") if exe else ""
@@ -807,9 +813,16 @@ def _herdr(*args: str) -> bool:
     return run(["herdr", *args], timeout=10) is not None
 
 
+def _orca(term: adapters.Term, text: str, enter: bool = False) -> bool:
+    return run(["orca", "terminal", "send", "--terminal", term.id, "--text", text, *(["--enter"] if enter else [])],
+               timeout=10) is not None
+
+
 def escape(term: adapters.Term) -> bool:
     if term.kind == "herdr":
         return _herdr("pane", "send-keys", term.id, "esc")
+    if term.kind == "orca":
+        return _orca(term, "\x1b")  # --enter 없이 보내면 제어 바이트가 그대로 감
     return _cmux("send-key", "--force", "--surface", term.id, "escape")
 
 
@@ -828,14 +841,19 @@ def press(term: adapters.Term, kind: str, choice: str) -> bool:
     key = "1" if kind == "permission" else choice
     if term.kind == "herdr":
         return _herdr("pane", "send-text", term.id, key)
+    if term.kind == "orca":
+        return _orca(term, key)
     return _cmux("send", "--force", "--surface", term.id, key)
 
 
 def type_in(term: adapters.Term, text: str) -> bool:
     """입력창에 글을 넣고 보냄. 쓰던 글·확인 창이 있으면 cmux 가 거절 (--force 안 씀),
-    herdr 는 확인 창(blocked)일 때 거절 (쓰던 글은 못 가림)."""
+    herdr 는 확인 창(blocked)일 때 거절. Orca 는 확인 창에서 거절하는지 확인 못 해서 화면에 확인 창이 보이면
+    안 보냄 (herdr·Orca 모두 쓰던 글은 못 가림)."""
     if term.kind == "herdr":
         return _herdr("agent", "prompt", term.id, text)
+    if term.kind == "orca":
+        return not any(m in _screen(term) for m in DIALOG_MARKS) and _orca(term, text, enter=True)
     return _cmux("paste", "--surface", term.id, "--submit", "--", text)
 
 

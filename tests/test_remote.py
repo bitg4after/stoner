@@ -68,6 +68,10 @@ def env(monkeypatch):
     calls["herdr"], calls["herdr_agents"] = [], {}
     monkeypatch.setattr(remote, "_herdr", lambda *a: calls["herdr"].append(a) or calls["ok"])
     monkeypatch.setattr(adapters, "herdr_agents", lambda: calls["herdr_agents"])
+    calls["orca"], calls["orca_handle"] = [], None
+    monkeypatch.setattr(remote, "_orca", lambda term, text, enter=False: calls["orca"].append((term.id, text, enter))
+                        or calls["ok"])
+    monkeypatch.setattr(adapters, "orca_terminal_of", lambda pid: calls["orca_handle"])
     conn = store.connect()
     with conn:
         store.set_setting(conn, "telegram_allowed_users", OWNER)
@@ -181,6 +185,35 @@ def test_session_in_herdr_pane_is_answered_through_herdr(env, tmp_path):
     reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
     assert ingress.ingest(conn, [reply], "4", "telegram", 310.0)[0][1].reply == "입력함 → Airflow PR (s1)"
     assert calls["herdr"][-1] == ("agent", "prompt", "w1:p2", "응") and calls["keys"] == calls["paste"] == []
+
+
+def test_session_in_orca_terminal_is_answered_through_orca(env, tmp_path):
+    """cmux 탭·herdr pane 이 없으면 프로세스 환경의 Orca 터미널 handle 로 키·글을 넣음.
+    Orca 는 확인 창에서 글을 거절하는지 몰라서 화면에 확인 창이 보이면 답글을 안 보냄."""
+    conn, calls = env
+    calls["surface"], calls["orca_handle"] = None, "term_1"
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
+    t2 = perm(conn, 200.0)
+    notify(206.0)
+    remote.flush(conn, ch, 207.0, CHAT)
+    press(conn, ch, f"ra:{t2}:n", ch_ext(ch), 210.0)
+    assert calls["orca"] == [("term_1", "1", False), ("term_1", "\x1b", False)]
+
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "A 로 할까요?"}]}}))
+    notify(300.0, ntype="idle_prompt", transcript_path=str(transcript))
+    remote.flush(conn, ch, 301.0, CHAT)
+    reply = Inbound("telegram", f"{CHAT}:7", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "4", "telegram", 310.0)[0][1].reply == "입력 못 함 (쓰던 글이나 확인 창이 있음)"
+    assert len(calls["orca"]) == 2
+    calls["screen"] = "❯ "
+    reply = Inbound("telegram", f"{CHAT}:8", CHAT, OWNER, "me", "응", ch_ext(ch), False, True)
+    assert ingress.ingest(conn, [reply], "5", "telegram", 311.0)[0][1].reply == "입력함 → Airflow PR (s1)"
+    assert calls["orca"][-1] == ("term_1", "응", True) and calls["keys"] == calls["paste"] == calls["herdr"] == []
 
 
 def test_button_refused_when_answered_on_computer_expired_or_other_chat(env):
