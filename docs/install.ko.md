@@ -71,7 +71,8 @@ stoner update --source https://github.com/bitg4after/stoner.git   # ~/stoner 에
 stoner update --source ~/stoner                                   # 이미 받아 둔 checkout 을 써도 됨
 ```
 
-- 레포를 clone 함 (이미 있는 폴더는 같은 URL 의 깨끗한 clone 일 때만 씀). 옛 소스·새 소스를 보여 주고 터미널이면 먼저 확인받은 뒤 새 소스의 `install.sh` 를 실행
+- 터미널에서만 진행 (다른 소스의 `install.sh` 를 실행하므로 에이전트가 대신 실행할 수 없고, guard 도 확인함). 옛·새 소스를 보여 주고 받기 전에 물은 뒤 clone (이미 있는 폴더는 같은 URL 의 깨끗한 clone 일 때만, 먼저 최신으로 받음), 설치할 커밋을 보여 주고 새 소스의 `install.sh` 실행
+- 이 명령이 생기기 전 사본에는 `--source` 가 없음: `git clone https://github.com/bitg4after/stoner.git ~/stoner && sh ~/stoner/install.sh` 로 같은 일을 함
 - `~/.stoner/venv` 를 새 소스로 다시 설치하고 `~/.stoner/src` 와 스킬 링크(`~/.claude/skills/stoner`·`~/.codex/skills/stoner`)를 새 소스로 바꿈 — 옛 사본을 가리키는 스킬 링크는 깨진 것이어도 바꿈
 - 데이터(`~/.stoner/data`)·설정·hook·MCP·launchd·키체인 항목은 그대로. DB 스키마는 표·열을 더하기만 해서 두 버전 모두 읽을 수 있음
 - 옮긴 뒤 `stoner update` 는 새 checkout 의 `origin/main` 을 따라감. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜

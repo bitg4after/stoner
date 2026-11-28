@@ -77,6 +77,14 @@ _EN = {
         "  data (~/.stoner/data), settings, hooks, MCP and launchd stay; only the runtime is reinstalled from the new source",
     "  되돌리기: sh {old}/install.sh": "  to roll back: sh {old}/install.sh",
     "옮길까? [y/N] ": "Switch? [y/N] ",
+    "--source 는 다른 곳의 install.sh 를 실행함 → 터미널에서 직접 실행해 확인해 주세요":
+        "--source runs install.sh from somewhere else → run it yourself in a terminal to confirm",
+    "  {url} 에서 받음 ({how})": "  fetching from {url} ({how})",
+    "이미 있는 clone 을 최신으로": "updating the existing clone",
+    "새로 clone": "fresh clone",
+    "옮기지 않음": "not switched",
+    "최신으로 받지 못함 (git -C {path} pull --ff-only) → 직접 확인": "could not update (git -C {path} pull --ff-only) → check it yourself",
+    "  설치할 커밋: {commit}": "  installing commit: {commit}",
 }
 t = i18n.translator(_EN)
 
@@ -319,37 +327,55 @@ def _is_source(path: Path) -> bool:
 
 def switch_source(source: str, dest: str | None = None) -> int:
     """다른 소스로 옮겨 설치 (stoner update --source). source 가 로컬 폴더면 그대로, 아니면 git URL 로 보고 dest(기본 ~/stoner)에 clone.
-    dest 가 이미 있으면 같은 URL 의 깨끗한 clone 일 때만 씀. 새 소스의 install.sh 를 실행해 ~/.stoner/venv 를 다시 설치하고
-    ~/.stoner/src·스킬 링크를 새 소스로 바꿈 (setup). 데이터·설정은 그대로. 옛 소스 경로는 설정 previous_source 에 남김."""
+    dest 가 이미 있으면 같은 URL 의 깨끗한 clone 일 때만 받아(ff) 씀. 새 소스의 install.sh 를 실행해 ~/.stoner/venv 를 다시 설치하고
+    ~/.stoner/src·스킬 링크를 새 소스로 바꿈 (setup). 데이터·설정은 그대로. 옛 소스 경로는 설정 previous_source 에 남김.
+    다른 곳의 코드를 실행하고 stoner(hook·guard) 자체를 바꿔 끼우므로 터미널에서 사람이 확인할 때만 진행 (받기 전에 물음)."""
+    if not sys.stdin.isatty():
+        print(t("--source 는 다른 곳의 install.sh 를 실행함 → 터미널에서 직접 실행해 확인해 주세요"))
+        return 1
     local = Path(source).expanduser()
-    if local.is_dir():
-        new = local.resolve()
-    else:
-        new = Path(dest).expanduser() if dest else Path.home() / "stoner"
-        if new.exists():
-            origin = run(["git", "-C", str(new), "remote", "get-url", "origin"])
-            if not origin or not _same_url(origin, source):
-                print(t("{path} 가 이미 있는데 {url} 의 clone 이 아님 → --dir 로 다른 폴더를 주거나 직접 확인", path=new, url=source))
-                return 1
-            if run(["git", "-C", str(new), "status", "--porcelain"]):
-                print(t("{path} 에 커밋 안 한 변경이 있음 → 정리한 뒤 다시 실행", path=new))
-                return 1
-        elif subprocess.run(["git", "clone", "--quiet", source, str(new)]).returncode != 0:
-            print(t("받기 실패: git clone {url} {path}", url=source, path=new))
+    is_url = not local.is_dir()
+    new = local.resolve() if not is_url else (Path(dest).expanduser() if dest else Path.home() / "stoner").resolve()
+    reuse = False
+    if is_url and new.exists():
+        origin = run(["git", "-C", str(new), "remote", "get-url", "origin"])
+        if not origin or not _same_url(origin, source):
+            print(t("{path} 가 이미 있는데 {url} 의 clone 이 아님 → --dir 로 다른 폴더를 주거나 직접 확인", path=new, url=source))
             return 1
-        new = new.resolve()
-    if not _is_source(new):
+        if run(["git", "-C", str(new), "status", "--porcelain"]):
+            print(t("{path} 에 커밋 안 한 변경이 있음 → 정리한 뒤 다시 실행", path=new))
+            return 1
+        reuse = True
+    if not is_url and not _is_source(new):
         print(t("{path} 는 stoner 소스가 아님 (install.sh·pyproject.toml·src/stoner 필요)", path=new))
         return 1
     if new == SRC.resolve():
         print(t("이미 이 소스로 설치됨: {path}", path=new))
         return 0
     print(t("소스 옮기기: {old} → {new}", old=SRC, new=new))
+    if is_url:
+        print(t("  {url} 에서 받음 ({how})", url=source, how=t("이미 있는 clone 을 최신으로") if reuse else t("새로 clone")))
     print(t("  데이터(~/.stoner/data)·설정·hook·MCP·launchd 는 그대로 쓰고, 실행 환경만 새 소스로 다시 설치함"))
     print(t("  되돌리기: sh {old}/install.sh", old=SRC))
-    if sys.stdin.isatty() and input(t("옮길까? [y/N] ")).strip().lower() != "y":
-        print(t("받지 않음"))
+    if input(t("옮길까? [y/N] ")).strip().lower() != "y":
+        print(t("옮기지 않음"))
         return 1
+    if reuse:
+        if subprocess.run(["git", "-C", str(new), "pull", "--ff-only", "--quiet"]).returncode != 0:
+            print(t("최신으로 받지 못함 (git -C {path} pull --ff-only) → 직접 확인", path=new))
+            return 1
+    elif is_url:
+        if subprocess.run(["git", "clone", "--quiet", "--", source, str(new)]).returncode != 0:
+            print(t("받기 실패: git clone {url} {path}", url=source, path=new))
+            return 1
+    if not _is_source(new):
+        print(t("{path} 는 stoner 소스가 아님 (install.sh·pyproject.toml·src/stoner 필요)", path=new))
+        if is_url and not reuse:
+            shutil.rmtree(new)  # 방금 받은 것만 지움
+        return 1
+    commit = run(["git", "-C", str(new), "log", "-1", "--format=%h %s"])
+    if commit:
+        print(t("  설치할 커밋: {commit}", commit=commit))
     conn = store.connect()
     store.set_setting(conn, PREVIOUS_SOURCE, str(SRC))
     conn.commit()
