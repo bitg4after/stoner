@@ -45,6 +45,7 @@ listen 이 도는 동안 세션에 간 메시지를 그 세션이 못 가져가�
 - 직접 작업하지 않고 나눠 줌: 새 일은 새 작업 세션(`--to new`)에, 이어지는 일은 그 일을 하던 세션에
 - 결과는 같은 스레드로 회신(`stoner send --reply`). 다른 세션의 답장·질문·알림도 요약해서 전함
 - 삭제·push·merge·티켓 변경·비용·외부 발행은 실행 전에 채널로 확인받음
+- 채널 글 끝 서명은 기울임체 `▸ 📮 <세션 ID 앞 8자> · #<메시지 ID>`
 - dispatcher 는 하나뿐. 멈추면 `stoner watchdog` 이 교체를 제안함
 
 정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).

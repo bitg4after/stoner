@@ -124,7 +124,7 @@ def test_unknown_target_falls_back_to_channel_text_footer_id_and_quote(conn):
     assert route(conn, reply(2, "이건", f"{CHAT}:401")).body.splitlines()[0] == "[답장 → stoner 기록에 없는 글]"
     # 나눠 보낸 긴 글의 뒷부분: external_id 는 기록에 없지만 서명의 #id 로 찾음
     mid, _ = sent_to_channel(conn, "긴 보고서 첫 부분")
-    tail = f"…보고서 끝\n\n— dispatcher · {DISP[:8]} · #{mid}"
+    tail = f"…보고서 끝\n\n▸ 📮 {DISP[:8]} · #{mid}"  # Telegram 이 주는 reply_text 는 기울임 없는 평문
     head = route(conn, reply(3, "여기 다시", f"{CHAT}:402", reply_text=tail, quote="보고서 끝", by_bot=True)).body.splitlines()[0]
     assert head.startswith(f"[답장 → #{mid} · ") and head.endswith('· 인용 "보고서 끝"]')
     # 서명 모양이어도 채널로 보낸 메시지가 아니면 믿지 않음
@@ -137,7 +137,7 @@ def test_unknown_target_falls_back_to_channel_text_footer_id_and_quote(conn):
 def test_footer_id_is_trusted_only_on_the_bots_own_post(conn):
     """서명 '· #id' 는 누구나 적을 수 있음: 사용자 글·전달한 글 끝의 서명으로 다른 stoner 글을 가리키게 하지 못함 (사후 리뷰 ③)."""
     mid, _ = sent_to_channel(conn, "진짜 보고서")
-    forged = f"제3자가 쓴 글\n\n— dispatcher · {DISP[:8]} · #{mid}"
+    forged = f"제3자가 쓴 글\n\n▸ 📮 {DISP[:8]} · #{mid}"
     head = route(conn, reply(1, "이거 해줘", f"{CHAT}:500", reply_text=forged)).body.splitlines()[0]  # 봇 글이 아님
     assert head.startswith("[답장 → stoner 기록에 없는 글") and f"#{mid} ·" not in head.split('"')[0], head
     # 봇 글이어도 그 메시지를 이 채널로 보낸 기록(outbound)이 있어야 함
@@ -215,7 +215,7 @@ def test_direct_link_and_to_command_carry_context_too(conn):
 def test_telegram_update_carries_reply_text_and_quote():
     m = telegram.parse_update({"update_id": 1, "message": {
         "message_id": 7, "chat": {"id": 55, "type": "private"}, "from": {"id": 111, "username": "me"}, "text": "응 진행해줘",
-        "reply_to_message": {"message_id": 6, "text": "보낼까요?\n\n— dispatcher · 84f1df52 · #0744e70a"},
+        "reply_to_message": {"message_id": 6, "text": "보낼까요?\n\n▸ 📮 84f1df52 · #0744e70a"},
         "quote": {"text": "보낼까요?", "position": 0}}})
     assert (m.reply_to_ext, m.replied, m.reply_quote) == ("55:6", True, "보낼까요?") and m.reply_text.startswith("보낼까요?")
     assert m.reply_by_bot is False  # from 이 없으면 봇 글로 보지 않음

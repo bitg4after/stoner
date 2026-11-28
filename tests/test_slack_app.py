@@ -227,7 +227,7 @@ def test_unconfigured_allowlist_hints_user_id(fake, conn, ch):
 
 
 def test_long_reply_is_split_in_one_thread_with_footer_last(fake, conn, ch):
-    ext = ch.reply(f"{DM}:1700000001.000100", ("가" * 100 + "\n") * 60, None, footer="— dispatcher · #abcd")
+    ext = ch.reply(f"{DM}:1700000001.000100", ("가" * 100 + "\n") * 60, None, footer="▸ 📮 disp · #abcd")
     posts = fake.methods("chat.postMessage")
     assert len(posts) >= 3 and all(p["thread_ts"] == "1700000001.000100" for p in posts)
     assert "blocks" not in posts[0] and "#abcd" in json.loads(posts[-1]["blocks"])[1]["elements"][0]["text"]
