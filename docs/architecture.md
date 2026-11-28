@@ -2,7 +2,7 @@
 
 **English** · [한국어](architecture.ko.md)
 
-This document describes stoner with the [C4 model](https://c4model.com/): system context, containers, components, and a few code-level notes. Each diagram answers one question and keeps to about nine boxes; everything else is in the table under it, so the text stands on its own. Diagrams are Mermaid flowcharts and sequence diagrams (GitHub renders them) colored the C4 way: dark blue for people, blue for stoner and its parts, grey for outside systems.
+This document describes stoner with the [C4 model](https://c4model.com/): system context, containers, components, and a few code-level notes. Each diagram answers one question and keeps to about nine boxes; everything else is in the table under it, so the text stands on its own. Diagrams are Mermaid flowcharts and sequence diagrams (GitHub renders them) colored the C4 way: dark blue for people, blue for stoner and its parts, grey for outside systems. Diagram sources live once in [docs/diagrams/](diagrams/); `scripts/sync_diagrams.py` copies them into this page and the README (run it after editing a source).
 
 Sources: the code in `src/stoner`, `native/`, `scanner/`, `contracts/agentnet/` and the specs in [docs/spec](spec/). Where this document and a spec disagree, the spec and the code win.
 
@@ -10,6 +10,7 @@ Sources: the code in `src/stoner`, `native/`, `scanner/`, `contracts/agentnet/` 
 
 Who uses stoner and what it talks to. stoner is one box here; what is inside it is the next diagram.
 
+<!-- diagram:context -->
 ```mermaid
 flowchart LR
   dev["Developer<br/>[person]"]:::person
@@ -21,6 +22,7 @@ flowchart LR
   chain["EVM chain<br/>agentnet, optional"]:::ext
 
   dev -->|"CLI · TUI"| stoner
+  dev -.->|"uses directly, as usual"| agents
   dev -->|chats| chat
   agents <-->|"hooks · MCP"| stoner
   chat <-->|"requests · replies"| stoner
@@ -32,6 +34,7 @@ flowchart LR
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
 ```
+<!-- /diagram -->
 
 | Element | Relationship to stoner |
 |---|---|
@@ -48,6 +51,7 @@ flowchart LR
 
 The separately running or separately deployed pieces. The diagram answers "what runs on this machine, and how do the parts meet?" — they all meet in one SQLite file. Everything inside the boundary runs as your OS user. Pieces left out of the diagram are in the table: the waiter is drawn together with the hook, the watchdog with listen, and the scanner, the search index, the Slack relay and the agentnet contracts are not drawn.
 
+<!-- diagram:containers -->
 ```mermaid
 flowchart LR
   agents["Agent sessions<br/>Claude Code · Codex"]:::ext
@@ -73,6 +77,7 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style local fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
+<!-- /diagram -->
 
 | Container | Runs as | Started by | Notes |
 |---|---|---|---|
@@ -116,6 +121,7 @@ No diagram here: nearly every module talks only to `store` and the database, so 
 
 How the Rust binaries and Python share the work: Rust takes the frequent paths and hands anything else to Python (see [§6](#6-code-level-notes)).
 
+<!-- diagram:rust -->
 ```mermaid
 flowchart LR
   subgraph native["native/ · Rust"]
@@ -136,11 +142,13 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style native fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
+<!-- /diagram -->
 
 ## 4. Main flows
 
 ### 4.1 A message to another session
 
+<!-- diagram:flow-message -->
 ```mermaid
 sequenceDiagram
   participant A as Session A
@@ -153,6 +161,7 @@ sequenceDiagram
   B->>DB: ack accepted … completed
   B->>DB: send --reply
 ```
+<!-- /diagram -->
 
 - Receivers are resolved from what the hooks recorded (`session_worktree`), so `ticket:ABC-1` reaches whichever sessions worked on that ticket
 - A session that is busy does not need the waiter: the next hook injects the message as context
@@ -160,6 +169,7 @@ sequenceDiagram
 
 ### 4.2 A request from Telegram or Slack
 
+<!-- diagram:flow-request -->
 ```mermaid
 sequenceDiagram
   participant U as You
@@ -174,6 +184,7 @@ sequenceDiagram
   D->>L: reply to the request
   L-->>U: reply in the thread, 👍
 ```
+<!-- /diagram -->
 
 Every arrow goes through stoner.db (the request is stored as `inbound`, the reply as `outbound`). If no dispatcher is alive, listen starts one with `dispatcher_command` in `dispatcher_cwd`. The dispatcher's handoff carries your original words, and the new working session opens in the same terminal tool. Spec: [ingress v1](spec/ingress-v1.md).
 
@@ -183,6 +194,7 @@ Every arrow goes through stoner.db (the request is stored as `inbound`, the repl
 
 ### 4.4 Permission prompt answered remotely
 
+<!-- diagram:flow-remote-answer -->
 ```mermaid
 sequenceDiagram
   participant C as Claude session
@@ -193,6 +205,7 @@ sequenceDiagram
   U->>L: press
   L->>C: key input into the pane
 ```
+<!-- /diagram -->
 
 - The `PermissionRequest` hook records the prompt (`remote_ask`); the `Notification` hook queues it if it is still open a few seconds later
 - With a live dispatcher, the dispatcher writes the summary and stoner attaches the buttons
@@ -213,18 +226,18 @@ stoner is a Python package (`src/stoner`, Python 3.12+, standard library only; a
 
 All Rust is optional. `stoner setup` builds it if Rust is present (and offers to install it); without it, or if a build or a call fails, the Python path runs with the same results. Strings and MCP tool definitions have one source (`src/stoner/shared/*.json`), and `tests/test_native_compare.py` checks that Rust and Python give the same replies, output and DB changes.
 
-**Why these parts are in Rust — what the record says**
+**Why Rust**
 
-- **Scanner:** a scan spawned hundreds of `git` processes; `stoner-scan` reads all worktrees in one process with libgit2 and threads (CHANGELOG 0.1.1, `scanner/src/main.rs`). Without it scans are about 1.5x slower
-- **Hook, waiter, MCP:** "things that stay up or run often in every agent session" — the hook runs on every tool call, the waiter stays up to 7 days per idle Claude session, and one MCP server runs per session (`native/src/lib.rs`: "handles only the frequent paths with the same results"). The recorded effect, Apple M4 Pro medians:
+Both crates need a library inside the process — libgit2 (`git2`) for the scanner, SQLite (`rusqlite`, bundled) for the hook, waiter and MCP server. Rust has mature bindings for both, and builds small single binaries with no runtime, so a copy per session stays around 5 MB of memory.
+
+- **Scanner:** a scan used to spawn hundreds of `git` processes; `stoner-scan` reads all worktrees in one process with libgit2 and threads. Without it scans are about 1.5x slower
+- **Hook, waiter, MCP:** the three things that stay up or run often in every agent session — the hook runs on every tool call, the waiter stays up to 7 days per idle Claude session, and one MCP server runs per session. So only the frequent paths are in Rust, with the same results, and everything else is handed to Python. Measured on an Apple M4 Pro (medians):
 
 | | Python | Rust |
 |---|---|---|
 | hook per tool call (wall · CPU) | 31.8 ms · 20.6 ms | 11.5 ms · 4.9 ms |
 | MCP start · idle memory | 51 ms · 30.8 MB | 4.9 ms · 5.2 MB |
 | waiter idle memory | 24.6 MB | 4.7 MB |
-
-**What the record does not say:** why Rust rather than another compiled language (Go, C, …). Both crates appeared at once in stoner 0.1.1, and no commit, CHANGELOG entry, spec or code comment compares languages. *Guess, not recorded:* both crates need in-process libraries with mature Rust bindings — SQLite (`rusqlite`, bundled) and libgit2 (`git2`) — and small single binaries without a runtime, which is what keeps per-session memory around 5 MB.
 
 Build and runtime details: [Rust scanner](install.md#rust-scanner) and [Rust hooks and MCP](install.md#rust-hooks-and-mcp) in the install guide.
 

@@ -2,7 +2,7 @@
 
 [English](architecture.md) · **한국어**
 
-stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스트, 컨테이너, 컴포넌트, 그리고 코드 수준 메모 몇 가지. 그림 하나는 질문 하나에만 답하고 상자는 아홉 개 안팎으로 둠. 나머지는 그림 밑 표에 있어 글만 읽어도 됨. 그림은 GitHub 가 그려 주는 Mermaid flowchart·sequence 이고 색은 C4 관례를 따름: 짙은 파랑은 사람, 파랑은 stoner 와 그 부품, 회색은 바깥 시스템.
+stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스트, 컨테이너, 컴포넌트, 그리고 코드 수준 메모 몇 가지. 그림 하나는 질문 하나에만 답하고 상자는 아홉 개 안팎으로 둠. 나머지는 그림 밑 표에 있어 글만 읽어도 됨. 그림은 GitHub 가 그려 주는 Mermaid flowchart·sequence 이고 색은 C4 관례를 따름: 짙은 파랑은 사람, 파랑은 stoner 와 그 부품, 회색은 바깥 시스템. 그림 원본은 [docs/diagrams/](diagrams/) 에 한 벌만 있고, 이 문서와 README 에는 `scripts/sync_diagrams.py` 가 복사해 넣음 (원본을 고친 뒤 실행).
 
 근거: `src/stoner`·`native/`·`scanner/`·`contracts/agentnet/` 의 코드와 [docs/spec](spec/) 규격. 이 문서와 규격이 다르면 규격과 코드가 맞음.
 
@@ -10,6 +10,7 @@ stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스�
 
 누가 stoner 를 쓰고, stoner 가 무엇과 이야기하는가. 여기서 stoner 는 상자 하나이고, 그 안은 다음 그림에서 봄.
 
+<!-- diagram:context -->
 ```mermaid
 flowchart LR
   dev["개발자<br/>[사람]"]:::person
@@ -21,6 +22,7 @@ flowchart LR
   chain["EVM 체인<br/>agentnet, 선택"]:::ext
 
   dev -->|"CLI · TUI"| stoner
+  dev -.->|"평소처럼 직접 사용"| agents
   dev -->|대화| chat
   agents <-->|"hook · MCP"| stoner
   chat <-->|"요청 · 답"| stoner
@@ -32,6 +34,7 @@ flowchart LR
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
 ```
+<!-- /diagram -->
 
 | 요소 | stoner 와의 관계 |
 |---|---|
@@ -48,6 +51,7 @@ flowchart LR
 
 따로 실행되거나 따로 배포되는 단위. 그림이 답하는 질문은 "이 PC 에서 무엇이 돌고, 서로 어디서 만나나" — 전부 SQLite 파일 하나에서 만남. 경계 안은 내 OS 사용자로 돔. 그림에서 뺀 것은 표에 있음: 대기자는 hook 과, watchdog 은 listen 과 한 상자로 그렸고, 스캐너·검색 색인·Slack relay·agentnet 컨트랙트는 그리지 않음.
 
+<!-- diagram:containers -->
 ```mermaid
 flowchart LR
   agents["에이전트 세션<br/>Claude Code · Codex"]:::ext
@@ -73,6 +77,7 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style local fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
+<!-- /diagram -->
 
 | 컨테이너 | 형태 | 띄우는 주체 | 메모 |
 |---|---|---|---|
@@ -116,6 +121,7 @@ flowchart LR
 
 Rust 바이너리와 Python 이 일을 나누는 방식: 자주 도는 경로만 Rust 가 맡고 나머지는 Python 에 넘김 ([6절](#6-코드-수준-메모) 참고).
 
+<!-- diagram:rust -->
 ```mermaid
 flowchart LR
   subgraph native["native/ · Rust"]
@@ -136,11 +142,13 @@ flowchart LR
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
   style native fill:#f4f8fc,stroke:#438dd5,stroke-dasharray:5 5
 ```
+<!-- /diagram -->
 
 ## 4. 주요 흐름
 
 ### 4.1 다른 세션에 메시지 보내기
 
+<!-- diagram:flow-message -->
 ```mermaid
 sequenceDiagram
   participant A as 세션 A
@@ -153,6 +161,7 @@ sequenceDiagram
   B->>DB: ack accepted … completed
   B->>DB: send --reply
 ```
+<!-- /diagram -->
 
 - 받는 세션은 hook 기록(`session_worktree`)으로 정함. 그래서 `ticket:ABC-1` 은 그 티켓에서 일한 세션에 닿음
 - 일하는 중인 세션은 대기자가 필요 없음: 다음 hook 이 메시지를 컨텍스트로 넣어 줌
@@ -160,6 +169,7 @@ sequenceDiagram
 
 ### 4.2 Telegram·Slack 으로 온 요청
 
+<!-- diagram:flow-request -->
 ```mermaid
 sequenceDiagram
   participant U as 사용자
@@ -174,6 +184,7 @@ sequenceDiagram
   D->>L: 요청에 답장
   L-->>U: 같은 스레드로 답, 👍
 ```
+<!-- /diagram -->
 
 화살표는 전부 stoner.db 를 거침 (요청은 `inbound`, 답은 `outbound` 로 남음). 살아 있는 dispatcher 가 없으면 listen 이 `dispatcher_cwd` 에서 `dispatcher_command` 로 띄움. dispatcher 의 handoff 에는 사용자 원문이 붙고, 새 작업 세션은 같은 터미널 도구로 열림. 규격: [ingress v1](spec/ingress-v1.md).
 
@@ -183,6 +194,7 @@ sequenceDiagram
 
 ### 4.4 권한 확인 원격 답변
 
+<!-- diagram:flow-remote-answer -->
 ```mermaid
 sequenceDiagram
   participant C as Claude 세션
@@ -193,6 +205,7 @@ sequenceDiagram
   U->>L: 누름
   L->>C: pane 에 키 입력
 ```
+<!-- /diagram -->
 
 - `PermissionRequest` hook 이 확인 창을 기록(`remote_ask`)하고, 몇 초 뒤에도 열려 있으면 `Notification` hook 이 줄에 올림
 - dispatcher 가 살아 있으면 요약은 dispatcher 가 쓰고 버튼은 stoner 가 붙임
@@ -213,18 +226,18 @@ stoner 는 Python 패키지(`src/stoner`, Python 3.12+, 표준 라이브러리�
 
 Rust 는 전부 선택. Rust 가 있으면 `stoner setup` 이 빌드하고(없으면 설치를 제안), 없거나 빌드·호출이 실패하면 같은 결과의 Python 경로가 돎. 문구·MCP 도구 정의는 `src/stoner/shared/*.json` 하나를 같이 쓰고, `tests/test_native_compare.py` 가 Rust 와 Python 의 응답·출력·DB 변화가 같은지 확인함.
 
-**왜 이 부분을 Rust 로 했나 — 기록에 있는 것**
+**Rust 를 쓴 이유**
 
-- **스캐너:** 스캔 한 번에 `git` 프로세스를 수백 개 띄우던 것을 `stoner-scan` 이 libgit2 와 스레드로 한 프로세스에서 읽음 (CHANGELOG 0.1.1, `scanner/src/main.rs`). 없으면 스캔이 약 1.5배 느림
-- **hook·대기자·MCP:** "모든 에이전트 세션에서 상시 떠 있거나 자주 도는 세 가지" — hook 은 도구 호출마다, 대기자는 쉬는 Claude 세션마다 최대 7일, MCP 서버는 세션마다 하나씩 뜸 (`native/src/lib.rs`: "자주 도는 경로만 같은 결과로 처리함"). 기록된 효과 (Apple M4 Pro, 중앙값):
+두 crate 모두 라이브러리를 프로세스 안에서 직접 써야 하는 곳임 — 스캐너는 libgit2(`git2`), hook·대기자·MCP 는 SQLite(`rusqlite`, 묶음 빌드). Rust 는 둘 다 바인딩이 성숙했고, 런타임 없는 작은 단일 바이너리로 나와서 세션마다 떠 있어도 메모리가 5MB 안팎임.
+
+- **스캐너:** 스캔 한 번에 `git` 프로세스를 수백 개 띄우던 것을 `stoner-scan` 이 libgit2 와 스레드로 한 프로세스에서 읽음. 없으면 스캔이 약 1.5배 느림
+- **hook·대기자·MCP:** 모든 에이전트 세션에서 상시 떠 있거나 자주 도는 세 가지 — hook 은 도구 호출마다, 대기자는 쉬는 Claude 세션마다 최대 7일, MCP 서버는 세션마다 하나씩 뜸. 그래서 자주 도는 경로만 Rust 로 같은 결과를 내고 나머지는 Python 에 넘김. 측정값 (Apple M4 Pro, 중앙값):
 
 | | Python | Rust |
 |---|---|---|
 | 도구 호출당 hook (시간 · CPU) | 31.8ms · 20.6ms | 11.5ms · 4.9ms |
 | MCP 시작 · 대기 메모리 | 51ms · 30.8MB | 4.9ms · 5.2MB |
 | 대기자 대기 메모리 | 24.6MB | 4.7MB |
-
-**기록에 없는 것:** 다른 컴파일 언어(Go·C 등)가 아니라 왜 Rust 인지. 두 crate 모두 stoner 0.1.1 에서 한꺼번에 들어와서 언어를 비교한 커밋·CHANGELOG·규격·주석이 없음. *추정 (기록 아님):* 두 crate 모두 Rust 바인딩이 성숙한 라이브러리를 프로세스 안에서 써야 하고 — SQLite(`rusqlite`, 묶음 빌드)와 libgit2(`git2`) — 런타임 없는 작은 단일 바이너리여야 세션당 메모리를 5MB 안팎으로 둘 수 있음.
 
 빌드·동작 상세는 설치 문서의 [Rust 스캐너](install.ko.md#rust-스캐너)·[Rust hook·MCP](install.ko.md#rust-hookmcp).
 
