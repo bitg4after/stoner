@@ -121,6 +121,9 @@ def call(name: str, args: dict) -> str:
             return "\n".join(
                 f"#{m.id} [{m.kind}/{m.state}] {t('mcp.read') if acked else t('mcp.unread')} from {m.sender} · "
                 f"{m.subject or ''}{marks.get(m.id, '')}\n    {m.body}" for m, _, acked in items) or t("mcp.inbox_empty")
+        if name == "bug_draft":
+            from stoner import bugreport
+            return bugreport.agent_draft(args.get("description", ""), args.get("incident"), _session(args))
         if name == "ack":
             sid = _session(args)
             if not sid:

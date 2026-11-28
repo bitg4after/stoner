@@ -333,11 +333,19 @@ def prune(folder: Path, now: float) -> None:
             pass
 
 
+def drafts_dir() -> Path:
+    return store.db_path().parent / "bug-drafts"
+
+
 def save(d: Draft, now: float | None = None) -> Path:
-    folder = store.db_path().parent / "bug-drafts"
+    folder = drafts_dir()
     folder.mkdir(parents=True, exist_ok=True)
     prune(folder, time.time() if now is None else now)
-    p = folder / time.strftime("%Y%m%d-%H%M%S.md", time.localtime(now))
+    stem = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    p, n = folder / f"{stem}.md", 0
+    while p.exists():
+        n += 1
+        p = folder / f"{stem}-{n}.md"
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(f"# {d.title}\n\n{d.body()}\n")
@@ -508,30 +516,302 @@ def run(description: str, fp: str | None = None, dry_run: bool = False, not_secu
     return file(rep, d)
 
 
-def file(rep: str, d: Draft) -> int:
-    """gh 로 올리기 (같은 지문 이슈가 있으면 댓글 제안), 안 되면 미리 채운 양식을 엶."""
+def submit(rep: str, d: Draft, confirm_comment) -> tuple[str, str]:
+    """gh 로 올리기. 같은 지문의 이슈가 있으면 confirm_comment(이슈) 가 True 일 때 댓글.
+    (결과 종류, 주소 또는 이유): created·commented·existing(댓글 안 함)·failed(이유)."""
     why = gh_ready()
-    if why is None:
-        if d.fp and (hit := find_existing(rep, d.fp)):
-            print(t("이미 같은 사건의 이슈가 있음: #{n} {title}\n{url}", n=hit["number"], title=hit["title"], url=hit["url"]))
-            if _ask(t("그 이슈에 이번 환경 정보를 댓글로 붙일까요? [y/N]: ")) == "y":
-                if url := comment(rep, hit["number"], d):
-                    print(t("댓글 붙임: {url}", url=url))
-                    incident.mark_reported(d.fp, hit["url"])
-                    return 0
-            else:
-                return 0
-        url, why = create(rep, d)
-        if url:
-            print(t("이슈 등록: {url}", url=url))
-            if d.fp:
-                incident.mark_reported(d.fp, url)
-            return 0
+    if why is not None:
+        return "failed", why
+    if d.fp and (hit := find_existing(rep, d.fp)):
+        if not confirm_comment(hit):
+            return "existing", hit["url"]
+        if url := comment(rep, hit["number"], d):
+            incident.mark_reported(d.fp, hit["url"])
+            return "commented", url
+    url, why = create(rep, d)
+    if not url:
+        return "failed", why
+    if d.fp:
+        incident.mark_reported(d.fp, url)
+    return "created", url
+
+
+def file(rep: str, d: Draft) -> int:
+    """터미널: gh 로 올리기 (같은 지문 이슈가 있으면 댓글을 물음), 안 되면 미리 채운 양식을 엶."""
+    def confirm(hit: dict) -> bool:
+        print(t("이미 같은 사건의 이슈가 있음: #{n} {title}\n{url}", n=hit["number"], title=hit["title"], url=hit["url"]))
+        return _ask(t("그 이슈에 이번 환경 정보를 댓글로 붙일까요? [y/N]: ")) == "y"
+    kind, value = submit(rep, d, confirm)
+    if kind == "created":
+        print(t("이슈 등록: {url}", url=value))
+        return 0
+    if kind == "commented":
+        print(t("댓글 붙임: {url}", url=value))
+        return 0
+    if kind == "existing":
+        return 0
     link, cut = prefilled_url(rep, d)
-    print(t("gh 로 올리지 못함 ({why}) → 브라우저에서 미리 채운 양식을 엶", why=why))
+    print(t("gh 로 올리지 못함 ({why}) → 브라우저에서 미리 채운 양식을 엶", why=value))
     if cut:
         print(t("본문이 길어 일부만 채움 — 나머지는 초안 파일에서 붙여 넣기"))
     print(t("주소에 본문이 들어 있어 제출하지 않아도 브라우저 기록·GitHub 서버 기록에 남음"))
     _open(link)
     print(t("브라우저를 못 열면 이 주소로: {url}", url=link))
     return 0
+
+
+# ---------------------------------------------------------------- 채널(/bug)·에이전트(MCP bug_draft)
+#
+# listen 의 메시지 처리(route)는 DB 쓰기 트랜잭션 안에서 돌아서 git·gh 처럼 오래 걸릴 수 있는 일을 하면 hook 이 DB 를 못 씀.
+# 그래서 route·버튼·MCP 는 요청 파일만 queue/ 에 남기고, listen 관리 루프(flush)가 초안 만들기·gh 올리기를 함.
+
+BUTTON = "bg"                      # 버튼 데이터 'bg:<f|v|x>:<초안 id>' 또는 'bg:i:<지문>'
+_DRAFT_ID = re.compile(r"\d{8}-\d{6}(?:-\d+)?")
+_MARK_RE = re.compile(r"<!-- stoner-bug v1 fp:([0-9a-f]+) -->")
+AGENT_PER_HOUR = 3                 # 에이전트가 올리는 초안 알림 상한 (도배 방지)
+FLUSH_MAX = 3                      # 관리 1회차에 처리할 요청 수
+VIEW_MAX = 3500
+
+_EN.update({
+    "🐞 이슈 올리기": "🐞 File issue", "본문 보기": "Show body", "취소": "Cancel",
+    "🐞 버그 제보 초안 — [이슈 올리기] 를 눌러야 올라감": "🐞 Bug report draft — nothing is filed until you press [File issue]",
+    "에이전트가 만든 초안: {who}": "draft made by an agent: {who}",
+    "제보할 사건을 고르세요 (최근 {days}일)": "pick an incident to report (last {days} days)",
+    "최근 사건 없음 — /bug 무슨 일이 있었나 로 제보": "no recent incidents — report with /bug what happened",
+    "초안 만드는 중…": "building the draft…",
+    "올리는 중…": "filing…",
+    "이미 처리됨": "already handled",
+    "초안 없음": "draft not found",
+    "🐞 제보 취소함": "🐞 report cancelled",
+    "🐞 이슈 등록: {url}": "🐞 issue filed: {url}",
+    "🐞 기존 이슈에 댓글: {url}": "🐞 commented on the existing issue: {url}",
+    "🐞 gh 로 올리지 못함 ({why})\n이 주소에서 올려 주세요 (칸을 미리 채움, 열기만 해도 본문이 브라우저 기록에 남음): {url}":
+        "🐞 could not file with gh ({why})\nfile it here (fields prefilled; opening it keeps the body in browser history): {url}",
+    "(잘림 — 전체는 초안 파일 {path})": "(cut — the full draft is {path})",
+    "올릴 곳: {repo}": "target: {repo}",
+    "⚠️ 새 사건: {title}": "⚠️ new incident: {title}", "🐞 제보": "🐞 Report",
+    "에이전트 초안 알림이 1시간 {n}개를 넘어 건너뜀": "skipped: more than {n} agent drafts in an hour",
+    "초안 요청을 남김 — 사용자 채널에 요약과 [이슈 올리기] 버튼이 감 (올리기는 사용자만)":
+        "draft requested — the user's channel gets a summary with a [File issue] button (only the user can file)",
+})
+
+
+def _queue() -> Path:
+    return drafts_dir() / "queue"
+
+
+def enqueue(req: dict, now: float | None = None) -> Path:
+    q = _queue()
+    q.mkdir(parents=True, exist_ok=True)
+    now = time.time() if now is None else now
+    p = q / f"{now:.6f}-{os.getpid()}.json"
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        import json
+        json.dump({**req, "at": now}, f, ensure_ascii=False)
+    return p
+
+
+def is_button(data: str) -> bool:
+    return data.partition(":")[0] == BUTTON
+
+
+def draft_buttons(draft_id: str) -> list[list[tuple[str, str]]]:
+    return [[(t("🐞 이슈 올리기"), f"{BUTTON}:f:{draft_id}"), (t("본문 보기"), f"{BUTTON}:v:{draft_id}"),
+             (t("취소"), f"{BUTTON}:x:{draft_id}")]]
+
+
+def summary(d: Draft, path: Path, rep: str) -> str:
+    return "\n".join((t("🐞 버그 제보 초안 — [이슈 올리기] 를 눌러야 올라감"), t("올릴 곳: {repo}", repo=rep),
+                      t("제목: {title}", title=d.title),
+                      t("크기 {size}자 · 사건 {n}개 · 로그 {logs}줄", size=len(body_of(d)), n=d.incidents, logs=d.log_lines),
+                      t("초안: {path}", path=path.name)))
+
+
+def channel_command(conn, rest: str, thread: str) -> tuple[str, list]:
+    """/bug [설명] (route 안, 빠르게 끝내야 함). (답할 글, 버튼)."""
+    rest = rest.strip()
+    if not rest:
+        groups = incident.summarize()[:INCIDENTS]
+        if not groups:
+            return t("최근 사건 없음 — /bug 무슨 일이 있었나 로 제보"), []
+        rows = [[(f"{g.title[:40]} ×{g.count}", f"{BUTTON}:i:{g.fp}")] for g in groups]
+        return t("제보할 사건을 고르세요 (최근 {days}일)", days=incident.DAYS), rows
+    if word := security_word(rest):
+        return "\n".join((t("보안 문제로 보여 공개 이슈로 올리지 않음 (단어: {word}).", word=word),
+                          t("SECURITY.md 안내대로 비공개로 알려 주세요. 초안: {path}", path="-"))), []
+    enqueue({"action": "draft", "desc": rest, "thread": thread})
+    return t("초안 만드는 중…"), []
+
+
+def _draft_path(draft_id: str) -> Path | None:
+    if not _DRAFT_ID.fullmatch(draft_id or ""):
+        return None
+    p = drafts_dir() / f"{draft_id}.md"
+    return p if p.is_file() else None
+
+
+def answer_button(data: str, thread: str) -> tuple[str, str | None]:
+    """버튼 누름 (route 안, 빠르게). (누른 사람에게 보일 짧은 글, 버튼 메시지를 바꿀 본문 또는 None)."""
+    _, _, rest = data.partition(":")
+    kind, _, ref = rest.partition(":")
+    if kind == "i":
+        if not re.fullmatch(r"[0-9a-f]{4,10}", ref):
+            return t("초안 없음"), None
+        enqueue({"action": "draft", "desc": "", "fp": ref, "thread": thread})
+        return t("초안 만드는 중…"), None
+    path = _draft_path(ref)
+    if path is None:
+        return t("초안 없음"), None
+    done = path.with_suffix(".done")
+    if done.exists():
+        return t("이미 처리됨"), None
+    if kind == "x":
+        done.write_text("cancelled")
+        return t("🐞 제보 취소함"), t("🐞 제보 취소함")
+    if kind == "v":
+        enqueue({"action": "view", "id": ref, "thread": thread})
+        return t("본문 보기"), None
+    if kind == "f":
+        done.write_text("filing")  # 두 번 눌러도 한 번만
+        enqueue({"action": "file", "id": ref, "thread": thread})
+        return t("올리는 중…"), t("올리는 중…")
+    return t("초안 없음"), None
+
+
+def load_file(path: Path) -> Draft:
+    text = path.read_text()
+    first, _, rest = text.partition("\n")
+    m = _MARK_RE.search(rest)
+    d = Draft(first[2:].strip() if first.startswith("# ") else path.stem, {"__raw__": rest.strip()},
+              fp=m.group(1) if m else None, path=path)
+    return d
+
+
+def _agent_recent(now: float) -> int:
+    folder = drafts_dir()
+    n = 0
+    for p in folder.glob("*.agent"):
+        try:
+            if now - p.stat().st_mtime < 3600:
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+NOTIFY = "incident_notify"          # new 면 처음 보는 사건 지문을 채널에 한 번 알림 (기본 끔)
+NOTIFIED = "incident_notified"      # 알린 지문 (쉼표, 최근 NOTIFIED_MAX 개)
+NOTIFIED_MAX = 200
+_seen_mtime: dict[str, float] = {}
+
+
+def notify_new(conn, ch, now: float) -> None:
+    """incident_notify=new: 처음 보는 지문마다 한 번 [제보] 버튼과 함께 알림. 사건 파일이 바뀔 때만 읽음.
+    켜기 전에 이미 있던 사건은 알리지 않음 (처음 켰을 때 쏟아지지 않게)."""
+    if store.get_setting(conn, NOTIFY, "").strip().lower() != "new":
+        return
+    try:
+        mtime = incident.path().stat().st_mtime
+    except OSError:
+        return
+    if _seen_mtime.get(ch.name) == mtime:
+        return
+    _seen_mtime[ch.name] = mtime
+    from stoner import direct, ingress
+    thread = ingress.default_thread(conn, ch.name)
+    send = getattr(ch, "send_buttons", None)
+    groups = incident.summarize(now=now)
+    raw = store.get_setting(conn, NOTIFIED, None)
+    seen = raw.split(",") if raw else []
+    fresh = [g for g in groups if g.fp not in seen and not g.reported]
+    with conn:
+        store.set_setting(conn, NOTIFIED, ",".join((seen + [g.fp for g in fresh])[-NOTIFIED_MAX:]))
+    if raw is None or not thread or not send:  # 처음 켠 회차는 기억만
+        return
+    for g in fresh[:FLUSH_MAX]:
+        text = t("⚠️ 새 사건: {title}", title=g.title)
+        direct.record_post(conn, ch.name, send(thread, text, [[(t("🐞 제보"), f"{BUTTON}:i:{g.fp}")]]), now)
+
+
+def flush(conn, ch, now: float, log=print) -> None:
+    """listen 관리 루프: 쌓인 요청 처리 (초안 → 요약·버튼 보내기, 본문 보내기, gh 올리기) + 새 사건 알림(켰을 때)."""
+    import json
+    try:
+        notify_new(conn, ch, now)
+    except Exception as e:
+        log(f"incident notify error: {type(e).__name__}: {e}")
+    q = _queue()
+    if not q.is_dir():
+        return
+    send = getattr(ch, "send_buttons", None)
+    for req_path in sorted(q.glob("*.json"))[:FLUSH_MAX]:
+        try:
+            req = json.loads(req_path.read_text())
+        except (OSError, ValueError):
+            req = {}
+        try:
+            req_path.unlink()
+        except OSError:
+            continue
+        from stoner import direct, ingress
+        thread = req.get("thread") or ingress.default_thread(conn, ch.name)
+        if not thread:
+            continue
+        action = req.get("action")
+        try:
+            if action == "draft":
+                if req.get("agent"):
+                    if _agent_recent(now) >= AGENT_PER_HOUR:
+                        log(t("에이전트 초안 알림이 1시간 {n}개를 넘어 건너뜀", n=AGENT_PER_HOUR))
+                        continue
+                try:
+                    d = build(conn, req.get("desc", ""), req.get("fp"), now)
+                except SystemExit as e:
+                    ch.reply(thread, str(e), None)
+                    continue
+                path = save(d, now)
+                head = summary(d, path, repo(conn))
+                if req.get("agent"):
+                    path.with_suffix(".agent").write_text(req["agent"])
+                    head += "\n" + t("에이전트가 만든 초안: {who}", who=req["agent"][:8])
+                if send:
+                    direct.record_post(conn, ch.name, send(thread, head, draft_buttons(path.stem)), now)
+                else:
+                    ch.reply(thread, head, None)
+            elif action == "view":
+                path = _draft_path(req.get("id", ""))
+                if path:
+                    body = path.read_text()
+                    if len(body) > VIEW_MAX:
+                        body = body[:VIEW_MAX] + "\n" + t("(잘림 — 전체는 초안 파일 {path})", path=path.name)
+                    ch.reply(thread, body, None)
+            elif action == "file":
+                path = _draft_path(req.get("id", ""))
+                if path:
+                    d = load_file(path)
+                    rep = repo(conn)
+                    # 버튼으로 이미 확인받음 → 같은 사건 이슈가 있으면 새로 만들지 않고 댓글
+                    kind, value = submit(rep, d, lambda hit: True)
+                    if kind == "created":
+                        msg = t("🐞 이슈 등록: {url}", url=value)
+                    elif kind in ("commented", "existing"):
+                        msg = t("🐞 기존 이슈에 댓글: {url}", url=value)
+                    else:
+                        msg = t("🐞 gh 로 올리지 못함 ({why})\n이 주소에서 올려 주세요 (칸을 미리 채움, 열기만 해도 본문이 브라우저 기록에 남음): {url}",
+                                why=value, url=prefilled_url(rep, d)[0])
+                    path.with_suffix(".done").write_text(kind)
+                    ch.reply(thread, msg, None)
+        except Exception as e:  # 한 요청이 실패해도 다음 요청·관리 흐름은 계속
+            incident.record_exc("bug-flush")
+            log(f"bug flush error: {type(e).__name__}: {e}")
+
+
+def agent_draft(description: str, fp: str | None, session: str | None) -> str:
+    """MCP bug_draft: 요청만 남김. 실제 초안·알림은 listen 이 만들고, 올리기는 사용자가 버튼으로만."""
+    if not (description or "").strip() and not fp:
+        raise ValueError(t("설명이 필요함: stoner bug \"무슨 일이 있었나\" 또는 --incident <지문>"))
+    if word := security_word(description or ""):
+        return t("보안 문제로 보여 공개 이슈로 올리지 않음 (단어: {word}).", word=word) + " SECURITY.md"
+    enqueue({"action": "draft", "desc": description or "", "fp": fp, "agent": session or "agent"})
+    return t("초안 요청을 남김 — 사용자 채널에 요약과 [이슈 올리기] 버튼이 감 (올리기는 사용자만)")

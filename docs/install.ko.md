@@ -179,7 +179,7 @@ stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--pa
 |---|---|---|---|
 | `stoner-hook` | `stoner hook <agent>` (도구 호출마다) | 이미 기록된 세션의 기록·PR 기록·대기자 내림·대기 메시지 주입 | 첫 기록(ps 로 에이전트 pid·버전 찾음)·끝난 세션 되살림·예상 밖 입력 |
 | `stoner-wait` | `stoner hook-wait claude` (Claude Stop 때 떠서 최대 7일 대기) | 대기·깨우기 전체 | 인자·환경변수가 예상과 다를 때 |
-| `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함), Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
+| `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함)·`bug_draft`, Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
 
 - 세 바이너리 모두 DB 가 없거나 DB 스키마 버전이 빌드할 때와 다르면 Python 에 넘김 → Python 이 DB 를 만들거나 마이그레이션한 뒤부터 Rust 가 처리
 - 문구·MCP 도구 정의의 정본은 `src/stoner/shared/*.json` 하나. Python 은 읽고 Rust 는 빌드할 때 넣음
@@ -209,6 +209,7 @@ stoner 는 오류와 느린 처리를 데이터 폴더의 `incidents.jsonl` 에 
 - `stoner bug "무슨 일이 있었나"` — 버전·커밋·설치 방식·OS·Python·Rust native·에이전트·설정 **키 이름**·최근 사건·로그의 오류 줄로 이슈 초안을 만들고, 토큰·설정값·stoner 밖 경로·사용자/호스트 이름·이메일·대화 ID·지갑·티켓 키를 가려 내 레포·폴더·회사 이름(worktree 폴더, `prod_guess` 레포, git 이메일 도메인, `bug_mask_words`)도 가려 `bug-drafts/` 에 저장(최근 30개만)하고 올릴 레포와 본문 전체를 보여 줌. `y` 면 `gh` 로 등록, `e` 면 초안을 먼저 고침. 설정 키는 알려진 키만 이름으로, 동적 키는 개수로(`prod_guess.* (16)`). 에이전트가 `stoner bug` 를 실행하면(`--dry-run`·`--list`·`--clear` 제외) 늘 권한 확인을 받음. 같은 사건의 이슈가 있으면 새로 만들지 않고 댓글을 제안. `gh` 가 없거나 로그인 안 됐으면 칸을 미리 채운 이슈 양식을 브라우저로 엶.
 - `stoner bug --incident <지문>` — `doctor` 에 보이는 사건 하나를 제보. `--dry-run` 은 초안만. 터미널이 아니면(에이전트·스크립트) 초안만 만들고, 등록은 늘 사람이 함.
 - `stoner bug --list [-v]` — 지문별로 묶은 사건, `stoner bug --clear <지문>` — 해결 표시.
+- 텔레그램: `/bug <설명>` 이 가린 초안 요약과 `[이슈 올리기] [본문 보기] [취소]` 를 보냄 (등록은 버튼으로만), `/bug` 만 보내면 최근 사건 고르기. 에이전트는 MCP `bug_draft` 로 요청하고 올리기는 사용자가 함. `stoner config set incident_notify new` 면 새 사건마다 한 번 `[제보]` 버튼과 함께 알림.
 - 보안 문제로 보이는 설명은 등록하지 않음 — [SECURITY.md](../SECURITY.md) 를 따를 것. `bug_repo` 로 올릴 레포를 바꿈 (기본 `bitg4after/stoner`).
 
 ## 운영체제

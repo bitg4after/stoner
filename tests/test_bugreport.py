@@ -304,3 +304,141 @@ def test_guard_asks_before_filing(cmd, asked):
     from stoner import guard
     reason = guard.self_protect("Bash", {"command": cmd}, "/tmp")
     assert bool(reason and "GitHub" in reason) == asked, reason
+
+
+# ---------------------------------------------------------------- 채널 /bug · 버튼 · MCP bug_draft
+
+from tests.test_ingress import OWNER, ButtonChannel, ingest, msg, press  # noqa: E402
+
+
+@pytest.fixture
+def chconn(monkeypatch):
+    from stoner import hook
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    c = store.connect()
+    with c:
+        store.set_setting(c, "telegram_allowed_users", OWNER)
+    yield c
+    c.close()
+
+
+def flush(conn, ch):
+    from stoner import ingress
+    ingress.bug_flush(conn, ch, time.time(), log=lambda *_: None)
+
+
+def test_channel_bug_draft_view_and_file(chconn, gh):
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug listen 이 자꾸 멈춤"))
+    assert ch.sent[-1][1] == "초안 만드는 중…" and not ch.buttons  # route 안에서는 요청만 남김
+    flush(chconn, ch)
+    thread, text, buttons = ch.buttons[-1]
+    assert thread == "55" and "제목: listen 이 자꾸 멈춤" in text
+    draft_id = buttons[0][0][1].split(":")[2]
+    assert [b[1] for b in buttons[0]] == [f"bg:f:{draft_id}", f"bg:v:{draft_id}", f"bg:x:{draft_id}"]
+    ingest(chconn, ch, press(2, f"bg:v:{draft_id}", ch.exts[-1]))
+    flush(chconn, ch)
+    assert "### 환경 (Environment)" in ch.sent[-1][1]
+    ingest(chconn, ch, press(3, f"bg:f:{draft_id}", ch.exts[-1]))
+    assert ch.toasts[-1] == "올리는 중…"
+    ingest(chconn, ch, press(4, f"bg:f:{draft_id}", ch.exts[-1]))  # 두 번 눌러도 한 번만
+    assert ch.toasts[-1] == "이미 처리됨"
+    flush(chconn, ch)
+    assert ch.sent[-1][1] == "🐞 이슈 등록: https://github.com/o/r/issues/12"
+    assert len([c for c in gh.calls() if c["args"][:2] == ["issue", "create"]]) == 1
+
+
+def test_channel_bug_pick_incident_and_existing_issue(chconn, gh):
+    incident.record_exc("hook", RuntimeError("database is locked"))
+    fp = incident.summarize()[0].fp
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug"))
+    _, text, rows = ch.buttons[-1]
+    assert "제보할 사건" in text and rows[0][0][1] == f"bg:i:{fp}"
+    ingest(chconn, ch, press(2, f"bg:i:{fp}", ch.exts[-1]))  # /bug 답의 버튼도 stoner 가 올린 것으로 기록됨
+    flush(chconn, ch)
+    draft_id = ch.buttons[-1][2][0][0][1].split(":")[2]
+    gh.set(list=[{"number": 7, "title": "locked", "url": "https://github.com/o/r/issues/7"}])
+    ingest(chconn, ch, press(3, f"bg:f:{draft_id}", ch.exts[-1]))
+    flush(chconn, ch)
+    assert "기존 이슈에 댓글" in ch.sent[-1][1]
+    assert not [c for c in gh.calls() if c["args"][:2] == ["issue", "create"]]
+
+
+def test_channel_bug_cancel_security_and_foreign_buttons(chconn, gh):
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug 토큰 유출 같음"))
+    assert "SECURITY.md" in ch.sent[-1][1] and not list(bugreport._queue().glob("*.json"))
+    ingest(chconn, ch, msg(2, "/bug 느림"))
+    flush(chconn, ch)
+    draft_id = ch.buttons[-1][2][0][0][1].split(":")[2]
+    ingest(chconn, ch, press(3, f"bg:x:{draft_id}", ch.exts[-1]))
+    assert ch.toasts[-1] == "🐞 제보 취소함"
+    ingest(chconn, ch, press(4, f"bg:f:{draft_id}", ch.exts[-1]))
+    assert ch.toasts[-1] == "이미 처리됨"
+    ingest(chconn, ch, press(5, "bg:f:../../etc/passwd", ch.exts[-1]))
+    assert ch.toasts[-1] == "초안 없음"
+    ingest(chconn, ch, press(6, f"bg:f:{draft_id}", "55:99999"))  # stoner 가 올리지 않은 글의 버튼
+    assert ch.toasts[-1] == "stoner 가 올린 버튼이 아님"
+    assert gh.calls() == []
+
+
+def test_gh_failure_in_channel_gives_prefilled_link(chconn, gh):
+    gh.set(auth=1)
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug 느림"))
+    flush(chconn, ch)
+    draft_id = ch.buttons[-1][2][0][0][1].split(":")[2]
+    ingest(chconn, ch, press(2, f"bg:f:{draft_id}", ch.exts[-1]))
+    flush(chconn, ch)
+    assert "gh 로그인 안 됨" in ch.sent[-1][1] and "issues/new?template=bug.yml" in ch.sent[-1][1]
+
+
+def test_mcp_bug_draft_goes_to_default_thread_with_rate_limit(chconn, gh):
+    from stoner import mcp_server
+    with chconn:
+        store.set_setting(chconn, "telegram_chat", "55")
+    ch = ButtonChannel()
+    call = lambda body: mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",  # noqa: E731
+                                           "params": {"name": "bug_draft", "arguments": {"description": body,
+                                                                                         "session": "abcdef123456"}}})
+    for i in range(bugreport.AGENT_PER_HOUR + 1):
+        assert "사용자만" in call(f"inbox 가 느림 {i}")["result"]["content"][0]["text"]
+        flush(chconn, ch)
+    assert len(ch.buttons) == bugreport.AGENT_PER_HOUR  # 넘친 것은 알림 안 함
+    assert "에이전트가 만든 초안: abcdef12" in ch.buttons[0][1]
+    assert gh.calls() == []  # 에이전트는 올리지 못함
+    assert "SECURITY.md" in call("guard bypass 발견")["result"]["content"][0]["text"]
+
+
+def test_incident_notify_new_only_when_on(chconn, monkeypatch):
+    monkeypatch.setattr(bugreport, "_seen_mtime", {})
+    with chconn:
+        store.set_setting(chconn, "telegram_chat", "55")
+    ch = ButtonChannel()
+    incident.record_exc("hook", RuntimeError("old one"))
+    flush(chconn, ch)
+    assert not ch.buttons  # 기본 끔
+    with chconn:
+        store.set_setting(chconn, bugreport.NOTIFY, "new")
+    flush(chconn, ch)
+    assert not ch.buttons  # 처음 켠 회차: 이미 있던 사건은 기억만
+    incident.record_exc("mcp:inbox", ValueError("new one"))
+    flush(chconn, ch)
+    [(thread, text, rows)] = ch.buttons
+    assert "new one" in text and rows[0][0][1].startswith("bg:i:")
+    flush(chconn, ch)  # 파일이 안 바뀌면 다시 안 읽음, 같은 지문은 다시 안 알림
+    assert len(ch.buttons) == 1
+    ingest(chconn, ch, press(9, rows[0][0][1], ch.exts[-1]))
+    assert ch.toasts[-1] == "초안 만드는 중…"
+
+
+def test_summary_shows_target_repo_and_bug_repo_is_watched(chconn, gh):
+    from stoner import ingress
+    assert "bug_repo" in ingress.WATCHED_SETTINGS
+    with chconn:
+        store.set_setting(chconn, "bug_repo", "someone/else")
+    ch = ButtonChannel()
+    ingest(chconn, ch, msg(1, "/bug 느림"))
+    flush(chconn, ch)
+    assert "올릴 곳: someone/else" in ch.buttons[-1][1]
