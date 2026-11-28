@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -146,6 +146,10 @@ _EN = {
     "worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)": "work folder where worktrees are found (guessed from session history and confirmed if omitted)",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
+    "최근 사건(오류·hook 실패·느림) 보기 · 해결 표시": "recent incidents (errors, hook failures, slow paths) · mark resolved",
+    "지문별로 묶은 최근 사건 (기본)": "recent incidents grouped by fingerprint (default)",
+    "이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임": "mark this fingerprint (prefix ok) resolved — shown as recurred if it happens again",
+    "최근 traceback 끝부분도": "also show the tail of the latest traceback",
     "소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)":
         "pull the source and refresh (git pull --ff-only → reinstall if needed → re-check registration)",
     "hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음":
@@ -610,6 +614,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED)
@@ -682,7 +687,8 @@ def cmd_config(args: argparse.Namespace) -> None:
         tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
-            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS else t
+            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
+            else incident.t if key in incident.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -884,6 +890,11 @@ def main() -> None:
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
     sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
+    bug_p = sub.add_parser("bug", help=t("최근 사건(오류·hook 실패·느림) 보기 · 해결 표시"))
+    bug_p.add_argument("--list", action="store_true", help=t("지문별로 묶은 최근 사건 (기본)"))
+    bug_p.add_argument("--clear", metavar="FP", help=t("이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임"))
+    bug_p.add_argument("--days", type=int, default=7)
+    bug_p.add_argument("-v", "--verbose", action="store_true", help=t("최근 traceback 끝부분도"))
     sc = sub.add_parser("install-scanner", help=t("Rust 바이너리(스캐너 stoner-scan·hook·MCP) 빌드 후 stoner 설치 환경에 넣음 (소스가 그대로면 건너뜀)"))
     sc.add_argument("--dry-run", action="store_true")
     sc.add_argument("--no-rust-install", action="store_true", help=t("Rust 가 없어도 설치를 묻지 않음"))
@@ -1084,6 +1095,13 @@ def main() -> None:
     elif args.command == "doctor":
         from stoner import setup
         raise SystemExit(1 if setup.doctor() else 0)
+    elif args.command == "bug":
+        from stoner import incident
+        if args.clear:
+            ok = incident.clear(args.clear)
+            print(incident.t("지문 {fp} 해결 표시", fp=args.clear) if ok else incident.t("모르는 지문: {fp}", fp=args.clear))
+            raise SystemExit(0 if ok else 1)
+        print(incident.list_text(args.days, args.verbose))
     elif args.command == "config":
         if args.action in ("set", "unset", "approve") and not args.key or args.action == "set" and args.value is None:
             parser.error("config set KEY VALUE / config unset KEY / config approve KEY")

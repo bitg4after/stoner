@@ -660,7 +660,12 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
             if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?",
                             (m.channel, m.external_id)).fetchone():
                 continue
+            started = time.monotonic()
             r = route(conn, m, now)
+            ms = (time.monotonic() - started) * 1000
+            if ms >= 200:
+                from stoner import incident
+                incident.check_slow("listen", ms, {f"route:{r.status}": ms}, conn)
             conn.execute(
                 "INSERT INTO inbound (channel, external_id, thread_ref, author_id, author_name, text, reply_to_ext, "
                 "forwarded, status, message_id, memo_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1527,25 +1532,24 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
 
 
 def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> None:
-    from stoner import channels
+    from stoner import channels, incident
     conn = store.connect()
     ch = channels.get(channel, conn)
     state = ManageState()
     while not stop.is_set():
         try:
             now = time.time()
-            manage(conn, ch, now, state)
-            settings_watch(conn, ch, state)
-            watch(conn, ch, now)
-            account_watch(conn, ch, now)
-            remote_flush(conn, ch, now)
-            run_flush(conn, ch, now)
-            flush_outbound(conn, ch, now)
-            flush_peer(conn, ch, now)
-            flush_net(conn, ch, now)
-            sync_reactions(conn, ch, now)
-            rotate_token(conn, ch, now)
+            with incident.Timer("listen-manage", conn) as tm:  # 단계별 시간: 기준을 넘으면 느림 사건
+                manage(conn, ch, now, state)
+                tm.stage("manage")
+                settings_watch(conn, ch, state)
+                tm.stage("settings_watch")
+                for fn in (watch, account_watch, remote_flush, run_flush, flush_outbound, flush_peer, flush_net,
+                           sync_reactions, rotate_token):
+                    fn(conn, ch, now)
+                    tm.stage(fn.__name__)
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
+            incident.record_exc("listen-manage")
             _log(f"manage error: {type(e).__name__}: {e}")
         wake.wait(MANAGE_INTERVAL)
         wake.clear()

@@ -7,9 +7,11 @@
 ## [Unreleased]
 
 ### 추가
+- 사건 기록 (버그 제보 1단계): hook(Python·Rust)·권한 확인 알림 hook·MCP 도구·listen·CLI 의 처리 못 한 예외와 느린 처리(hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상, 단계별 시간 포함)를 데이터 폴더의 `incidents.jsonl` 에 남김 (`database is locked` 도 남도록 DB 가 아닌 파일). 쓸 때 토큰·URL 키·stoner 밖 경로·사용자·호스트 이름·이메일·대화 ID·지갑·티켓 키·세션 ID 를 가리고, 읽을 때 지문으로 묶음. `stoner doctor` 에 최근 7일 상위 5개, `stoner bug` 로 목록(`-v` 는 최근 traceback 포함), `stoner bug --clear <지문>` 으로 해결 표시 (다시 나면 재발 표시). 기준: `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` (0 이면 끔). 기존 `hook-errors.log` 는 그대로
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 전체 명령(비밀값 모양 가림)과 1회용 코드를 올리고 `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - guard 우회 막기 (사후 리뷰): `cat stoner send "<경로>"`·`cat stoner query "<DB 경로>"` 처럼 다른 명령의 인자로 나온 `stoner send` 뒤 따옴표 경로를 메시지 글로 빼서 비밀값·DB 직접 읽기가 통과하던 문제 (메시지 명령은 명령 이름 자리의 `stoner` 와 `uv run`·`uvx`·`pipx run` 바로 뒤의 `stoner` 만). `stoner log --fil listen`·`send --fro x`·`guard --of all` 처럼 옵션 줄임말로 옵션 이름 판정을 우회하던 문제 — stoner CLI 의 모든 하위 명령에서 옵션 줄임말을 받지 않음 (`--file`·`--from` 처럼 전체 이름을 써야 함)
 - 채널 답장 줄 `[답장 → …]`: 전달한 제3자 글·승인한 다른 사람의 글·agentnet 으로 받은 글에 답장하면 '사용자가 보낸 글' 로 표시되고 전달 표시가 빠지던 문제 (이제 `사용자가 전달한 글 (원문 작성자는 사용자가 아님)` 등). 서명 `· #id` 로 대상을 찾는 것은 봇이 올린 글이고 그 메시지를 그 채널로 보낸 기록이 있을 때만. 세션 제목은 줄바꿈·괄호·따옴표를 정리하고 줄여서 넣음
 - 문서: agentnet 답장은 [보내기] 확인 없이 바로 체인에 게시됨(건당 ≈ 0.44 BFC, 승인한 그 에이전트에게 받은 세션이 보내는 답장·handoff 영수증)을 docs/agentnet 에 맞게 적고, dispatcher 안내문에 `from external:net` 은 사용자 본인이 아님을 명시
