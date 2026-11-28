@@ -273,11 +273,15 @@ class Telegram:
         """버튼 누른 사람 화면에 짧은 알림 (안 하면 버튼이 계속 로딩 표시)."""
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200]}, 30)
 
-    def edit_message(self, thread_ref: str, external_id: str, text: str) -> None:
-        """보낸 메시지 본문을 바꾸고 버튼을 내림."""
+    def edit_message(self, thread_ref: str, external_id: str, text: str,
+                     buttons: list[list[tuple[str, str]]] | None = None) -> None:
+        """보낸 메시지 본문을 바꾸고 버튼을 내림 (buttons 를 주면 그 버튼으로 바꿈)."""
         payload = {"chat_id": int(thread_ref), "message_id": int(external_id.rsplit(":", 1)[1]),
                    "text": render(text[:TEXT_LIMIT - 100]), "parse_mode": "HTML",
                    "link_preview_options": {"is_disabled": True}}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row]
+                                                           for row in buttons]}
         try:
             self._call("editMessageText", payload, 30)
         except ChannelError as e:
