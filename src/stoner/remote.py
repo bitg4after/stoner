@@ -286,9 +286,10 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 kind_danger = DANGER_UNSAFE
     token = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
-                 "created_at, mode, truncated, full_summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "created_at, mode, truncated, full_summary, command) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
-                  kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full))
+                  kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
+                  command if command is not None and len(command) <= FULL_MAX else None))
     return token
 
 

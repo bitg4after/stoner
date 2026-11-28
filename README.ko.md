@@ -17,7 +17,7 @@ Claude Code 와 Codex 세션 여러 개로 티켓 여러 개를 동시에 진행
 | **끝나도 정리가 안 됨.** PR 은 머지됐는데 티켓은 열려 있고, worktree 는 확인이 번거로워 쌓임 | `stoner clean` 이 로컬 변경도 안 올린 커밋도 없는 worktree 만 정리하고, 머지됐는데 열린 티켓을 알려 줌 |
 | **한 주 동안 뭘 했는지 모름.** 정리하려면 커밋·PR·대화 기록을 다시 뒤져야 함 | `stoner report` 가 한 주(또는 하루)를 완료·진행 중·해야 할 일로 정리 (예: HTML, Slack) |
 | **남길 곳이 없음.** 다른 세션에 리뷰·일을 넘기려면 사람이 옮겨 줘야 하고, "나중에 할 일" 을 둘 데가 없음 | 세션끼리 메시지·handoff 를 주고받고, 메모는 top·status·report 에 다시 보임 |
-| **자리를 비우면 멈춤.** 권한 확인이나 질문에서 세션이 멈춰 기다림 | 폰(Telegram, Slack)에서 버튼으로 권한·질문에 답하고, dispatcher 세션에 일을 맡기면 작업 세션에 나눠 주고, 세션이 준비한 스크립트는 `/run` 으로 승인해 실행 |
+| **자리를 비우면 멈춤.** 권한 확인이나 질문에서 세션이 멈춰 기다림 | 폰(Telegram, Slack)에서 버튼으로 권한·질문에 답하거나 요청을 보내면, [📮 dispatcher](docs/channels.ko.md#dispatcher-역할) 세션이 받아 맞는 작업 세션에 맡기고 결과를 모아 알려 줌. 세션이 준비한 스크립트는 `/run` 으로 승인해 실행 |
 
 ## stoner 는 어떤 시스템인가
 
@@ -29,7 +29,7 @@ flowchart LR
   agents["코딩 에이전트<br/>Claude Code · Codex"]:::ext
   stoner["<b>stoner</b><br/>에이전트 작업의 로컬 SSOT"]:::sys
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["채널<br/>Telegram · Slack …"]:::ext
   term["터미널 도구<br/>cmux · herdr · tmux …"]:::ext
   chain["EVM 체인<br/>agentnet, 선택"]:::ext
 
@@ -45,6 +45,23 @@ flowchart LR
   classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+```
+
+폰에서 보낸 요청 한 건의 흐름:
+
+```mermaid
+%%{init: {"flowchart": {"curve": "linear"}}}%%
+flowchart LR
+  chat["채널<br/>폰에서 요청"]:::ext
+  listen["<b>stoner</b><br/>listen"]:::sys
+  disp["📮 dispatcher<br/>요청 접수"]:::disp
+  work["작업 세션 ×N<br/>Claude Code · Codex"]:::ext
+  sum["📮 dispatcher<br/>결과 요약"]:::disp
+  back["채널<br/>같은 스레드로 회신"]:::ext
+  chat -->|요청| listen -->|전달| disp -->|"handoff<br/>(--to new)"| work -->|결과| sum -->|회신| back
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
+  classDef disp fill:#b45309,stroke:#7c3a06,color:#fff
 ```
 
 ### 구성 요소
