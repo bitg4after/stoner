@@ -168,6 +168,9 @@ def _hooks_ok(git_dir: Path) -> bool:
         return False
 
 
+# ~- (OLDPWD)·~+ (PWD)·~N·~-N·~+N (디렉터리 스택): 셸이 펼치는 폴더를 여기서 알 수 없음 (expanduser 는 못 펼침).
+# 낱말 맨 앞과 = : 뒤 (셸에 따라 --opt=~- 도 펼침)
+_DIR_TILDE = re.compile(r"(?:^|[=:])~(?:[-+]|\d)")
 _NESTED_SCAN_LIMIT = 20000  # 작업 폴더에서 하위 저장소를 찾을 때 볼 항목 수. 넘으면 자동 허용 안 함
 
 
@@ -407,7 +410,7 @@ def command(text: str, cwd: str | None) -> str | None:
             if isinstance(w, str):  # 리다이렉트: 뒤 낱말이 대상
                 core = w.lstrip("0123456789&")
                 target = words[k + 1] if k + 1 < len(words) and isinstance(words[k + 1], shellscan.Word) else None
-                if target is None or target.vars or target.glob:
+                if target is None or target.vars or target.glob or _DIR_TILDE.search(target.value):
                     return None
                 if core in (">", ">>", ">|") and target.value == "/dev/null":
                     pass
@@ -419,7 +422,7 @@ def command(text: str, cwd: str | None) -> str | None:
                     return None
                 k += 2
                 continue
-            if w.vars or "$()" in w.value:
+            if w.vars or "$()" in w.value or _DIR_TILDE.search(w.value):
                 return None
             args.append(w)
             k += 1
