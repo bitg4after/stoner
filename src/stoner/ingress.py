@@ -434,7 +434,7 @@ def _relay_locked(conn, m: Inbound) -> bool:
 
 REPLY_PREVIEW = 120
 NAME_PREVIEW = 40  # [답장 → …] 줄에 넣는 세션 이름·제목의 최대 길이
-_FOOTER_ID = re.compile(r"·\s#([0-9a-f]{8})\s*$")  # flush_outbound 가 채널 글 끝에 붙이는 서명 '— <세션> · #<id>'
+_FOOTER_ID = re.compile(r"·\s#([0-9a-f]{8})\s*$")  # flush_outbound 가 채널 글 끝에 붙이는 서명 '▸ <세션> · #<id>'
 
 
 def _snip(text: str | None, limit: int = REPLY_PREVIEW) -> str:
@@ -702,12 +702,12 @@ def _sender_label(conn, sender: str) -> str:
 
 
 def _footer(conn, sender: str, msg_id: str) -> str:
-    """채널 글 끝 서명 '— <서명 이름> · #<id>'. dispatcher 는 폰에서 한 줄에 들어가게 '— 📮 <ID 앞 8자> · #<id>'
-    (📮 가 dispatcher 를 뜻함). 끝의 '· #<id>' 는 _FOOTER_ID 가 답장 대상을 찾는 데 씀."""
+    """채널 글 끝 서명 '▸ <서명 이름> · #<id>' (채널이 기울임으로 붙임). dispatcher 는 폰에서 한 줄에 들어가게
+    '▸ 📮 <ID 앞 8자> · #<id>' (📮 가 dispatcher 를 뜻함). 끝의 '· #<id>' 는 _FOOTER_ID 가 답장 대상을 찾는 데 씀."""
     label = _sender_label(conn, sender)
     if label.startswith(f"📮 {ROLE} · "):
         label = "📮 " + label.removeprefix(f"📮 {ROLE} · ")
-    return f"— {label} · #{msg_id}"
+    return f"▸ {label} · #{msg_id}"
 
 
 def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> int:
