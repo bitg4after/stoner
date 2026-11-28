@@ -112,6 +112,7 @@ You can also just ask an agent things like "what am I working on", "make a note 
 | agentnet — how messages reach another person's stoner over a chain, and how to use it | [docs/agentnet.md](docs/agentnet.md) |
 | Security — trust boundaries, guard, remote-answer checks, secrets, update safety | [docs/security.md](docs/security.md) |
 | Specs (Korean) — message, ingress, relay, remote answer, watchdog, account, stale, agentnet | [docs/spec/](docs/spec/) |
+| Contributing — branches, commit messages, tests, PRs | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Changes | [CHANGELOG.md](CHANGELOG.md) |
 
 ## Where the name comes from
