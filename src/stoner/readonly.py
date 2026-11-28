@@ -200,6 +200,12 @@ def _repo_conf_ok(start: Path) -> bool:
             break
     else:
         return True
+    # submodule: git status 는 submodule 마다 그 안에서 git 을 다시 돌림 → .git/modules/** 의 config·훅도 같이 봄
+    try:
+        git_dirs += [c.parent for gd in list(git_dirs) if (gd / "modules").is_dir()
+                     for c in (gd / "modules").rglob("config") if c.is_file()]
+    except OSError:
+        return False
     for gd in git_dirs:
         if not _hooks_ok(gd):
             return False
@@ -271,7 +277,21 @@ def _sed(args: list[str]) -> bool:
 
 
 def _awk(args: list[str]) -> bool:
-    return not any(_AWK_BAD.search(a) for a in args)
+    """옵션은 -F·-v 만 (gawk 의 -d·-o·--profile 등은 파일을 씀). 프로그램 글은 _AWK_BAD 로."""
+    if any(_AWK_BAD.search(a) for a in args):
+        return False
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("-F", "-v"):
+            i += 2
+        elif a.startswith(("-F", "-v")):
+            i += 1
+        else:
+            return False
+    return True
 
 
 def _check(name: str, args: list[str], cwd: Path) -> bool:
@@ -383,6 +403,8 @@ def command(text: str, cwd: str | None) -> str | None:
             if len(values) > 1 or prev_sep == "|" or s.sep not in ("&&", ""):
                 return None
             target = values[0] if values else "~"
+            if target.startswith(("-", "+")):
+                return None  # cd - (OLDPWD)·cd -P/-L (옵션, 인자 없으면 HOME)·cd +N/-N (zsh 디렉터리 스택)
             if not _path_ok(target, here, True):
                 return None
             here = guard._norm(target, str(here))

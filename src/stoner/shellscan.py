@@ -345,7 +345,8 @@ def _is_exec(s: Simple) -> bool:
            for w in s.words):
         return True
     name, args = _head(s)
-    return name in _TO_VAR or (name == "printf" and any(w.value.startswith("-v") for w in args))
+    # . (dot) 은 파일을 셸 코드로 읽음 (source 와 같음). 인자 자리의 . 은 폴더라 명령 자리만 봄
+    return name in _TO_VAR or name == "." or (name == "printf" and any(w.value.startswith("-v") for w in args))
 
 
 def _option_texts(args: list[tuple[int, Word]], positional: bool) -> set[int]:
@@ -421,8 +422,23 @@ def _exec_opt(value: str) -> bool:
     return any(name.startswith(full) or (len(name) > 2 and full.startswith(name)) for full in _SEARCH_EXEC_LONG)
 
 
+# 값을 받지 않는 옵션 (패턴 위치를 찾을 때 건너뜀). 여기 없는 옵션이 나오면 그 뒤가 값인지 모르므로 더 찾지 않음
+_GREP_FLAGS = set("rRnicvwlLHhoqsxEFGPzZaIUbTu")
+_RG_FLAGS = set("inclLHhoqsxvwFPSUuzaIbNp")  # rg -r(바꿀 글)·-E(인코딩) 은 값을 받음
+_SEARCH_LONG_FLAGS = {
+    "--recursive", "--line-number", "--ignore-case", "--count", "--files-with-matches", "--files-without-match",
+    "--word-regexp", "--line-regexp", "--fixed-strings", "--invert-match", "--with-filename", "--no-filename",
+    "--only-matching", "--quiet", "--silent", "--extended-regexp", "--perl-regexp", "--no-heading", "--heading",
+    "--hidden", "--no-ignore", "--smart-case", "--case-sensitive", "--multiline", "--follow", "--text", "--null",
+    "--no-messages", "--byte-offset", "--column", "--vimgrep", "--json", "--pretty", "--stats", "--no-line-number",
+    "--unrestricted"}
+_GIT_PATTERN_OPTS = ("-S", "-G", "--grep")
+
+
 def _pattern_args(s: Simple) -> set[int]:
-    """검색 명령(grep·rg·git log|show|diff)의 공백 낀 따옴표 인자 위치. 낱말 하나(argv 하나)라 명령으로 실행될 수 없음.
+    """검색 명령(grep·rg·git log|show|diff)의 검색어 자리에 있는 공백 낀 인자 위치. 검색어는 명령으로 실행되지 않음.
+    검색어 자리만: grep·rg 는 -e/--regexp 값, -e 가 없으면 첫 위치 인자 (rg -r·grep --label 처럼 글을 그대로 출력하는
+    옵션 값은 빼지 않음 — 출력을 파일·셸로 넘겨 실행할 수 있음). git 은 -S·-G·--grep 값.
     경로(공백 낀 폴더)일 수도 있어 경로 판정용 text 에서는 빼지 않고 command_text 에서만 뺌.
     git 은 하위 명령이 바로 와야 함 (git -c core.pager=… 처럼 설정으로 실행하게 하는 것 제외)."""
     words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
@@ -440,7 +456,43 @@ def _pattern_args(s: Simple) -> set[int]:
     if any(_exec_opt(w.value) for _, w in rest):
         return set()
     targets = {i for i, w in enumerate(s.words) if i > 0 and isinstance(s.words[i - 1], str)}
-    return {i for i, w in rest if w.quoted and i not in targets and any(ch.isspace() for ch in w.value)}
+    rest = [(i, w) for i, w in rest if i not in targets]
+    found = set()
+    if name == "git":
+        for k, (i, w) in enumerate(rest):
+            v = w.value
+            if v in _GIT_PATTERN_OPTS and k + 1 < len(rest):
+                found.add(rest[k + 1][0])
+            elif v.startswith(("-S", "-G", "--grep=")) and len(v) > 2:
+                found.add(i)
+    else:
+        flags = _GREP_FLAGS if name in ("grep", "egrep", "fgrep") else _RG_FLAGS
+        by_e, ended, k = False, False, 0
+        while k < len(rest):
+            i, w = rest[k]
+            v = w.value
+            if not ended and v == "--":
+                ended = True
+            elif not ended and v in ("-e", "--regexp"):
+                if k + 1 < len(rest):
+                    found.add(rest[k + 1][0])
+                by_e = True
+                k += 1
+            elif not ended and v.startswith("--regexp="):
+                found.add(i)
+                by_e = True
+            elif not ended and v.startswith("--"):
+                if v not in _SEARCH_LONG_FLAGS:
+                    break  # 값을 받는 옵션일 수 있음 (--label 글 등) → 더 찾지 않음
+            elif not ended and v.startswith("-") and len(v) > 1:
+                if not all(c in flags for c in v[1:]):
+                    break
+            else:
+                if not by_e:
+                    found.add(i)
+                break  # 첫 위치 인자만 검색어, 나머지는 파일 이름
+            k += 1
+    return {i for i, w in rest if i in found and w.quoted and any(ch.isspace() for ch in w.value)}
 
 
 _PLAIN = re.compile(r"[^\s'\"\\;&|<>()`]*")

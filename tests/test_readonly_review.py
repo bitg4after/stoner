@@ -152,3 +152,65 @@ def test_recursive_listing_does_not_show_names_in_protected_folders(home):
         assert ro(cmd, home / "proj") is None, cmd
     assert ro("ls -la ~", home / "proj")
     assert ro("du -sh ~/.stoner/data", home / "proj")
+
+
+# ---------- 재리뷰 ----------
+
+# R1. 검색어로 빼는 것은 패턴 자리(첫 위치 인자, -e/--regexp 값, git log -S/-G/--grep 값)만. 출력하는 옵션 값은 그대로 판정
+@pytest.mark.parametrize("cmd", [
+    "rg -m1 -o -r 'stoner config set summarizer x' '^.' README.md > r.sh; zsh r.sh",
+    "rg -m1 -o --replace 'stoner role set dispatcher' '^.' README.md | . /dev/stdin",
+    "echo hi | grep -H --label='stoner config set summarizer x' hi | cut -d: -f1 > r.sh; sh r.sh",
+    "rg --context-separator 'stoner config set a b' x .",
+    "grep -e x 'stoner config set a b'",  # -e 를 쓰면 위치 인자는 파일 이름
+    "grep -m 1 'stoner config set a b' f",  # 값을 받는 옵션 뒤는 어디까지가 값인지 모름 → 빼지 않음
+    "rg x | . /dev/stdin 'stoner config set a b'",
+    "git log --format='stoner config set a b' -1",
+])
+def test_only_pattern_positions_are_excluded(home, cmd):
+    assert guard.self_protect("Bash", {"command": cmd}, str(home / "proj")), shellscan.executed(cmd).command_text
+
+
+@pytest.mark.parametrize("cmd", [
+    'grep -rn "stoner config set" src', 'grep -rni -- "stoner config set" src', 'rg -e "stoner config set" -e "x y" .',
+    'rg --regexp="stoner config set" .', 'grep --recursive --line-number "stoner guard --off" docs',
+    'git log -S "stoner config set" --oneline', 'git log --grep "stoner config set"', 'git diff -G"stoner guard --off all"',
+])
+def test_pattern_positions_are_still_excluded(home, cmd):
+    assert guard.self_protect("Bash", {"command": cmd}, str(home / "proj")) is None, shellscan.executed(cmd).command_text
+
+
+# R2. cd 옵션·cd -·디렉터리 스택
+@pytest.mark.parametrize("cmd", ["cd proj && cd - && grep -r oauth_token .", "cd -P && grep -r oauth_token .",
+                                 "cd -L && grep -r x .", "cd +1 && grep -r x .", "cd -2 && grep -r x ."])
+def test_cd_options_are_not_followed(home, cmd):
+    assert ro(cmd, home / "proj") is None
+    assert ro(cmd, home) is None
+
+
+# R3. submodule 설정·훅
+def test_submodule_config_and_hooks_are_checked(home):
+    repo = home / "proj"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".git/modules/sub").mkdir(parents=True)
+    (repo / ".git/modules/sub/config").write_text("[core]\n\tbare = false\n")
+    assert ro("git status", repo)
+    (repo / ".git/modules/sub/hooks").mkdir()
+    (repo / ".git/modules/sub/hooks/post-index-change").write_text("#!/bin/sh\n")
+    assert ro("git status", repo) is None
+    (repo / ".git/modules/sub/hooks/post-index-change").unlink()
+    (repo / ".git/modules/sub/config").write_text("[core]\n\tfsmonitor = ./x\n")
+    assert ro("git status", repo) is None
+
+
+# R4. awk 옵션은 -F·-v 만
+@pytest.mark.parametrize("cmd", ["awk --dump-variables 'BEGIN{}'", "awk -d 'BEGIN{}'", "awk --profile=p 'BEGIN{}'",
+                                 "awk -o 'BEGIN{}'", "awk -M 'BEGIN{}'"])
+def test_awk_options_other_than_F_and_v(home, cmd):
+    assert ro(cmd, home / "proj") is None
+
+
+@pytest.mark.parametrize("cmd", ["awk -F: '{print $1}' a.txt", "awk -F , -v n=1 '{print $n}' a.txt",
+                                 "awk '{print $1}' a.txt"])
+def test_awk_with_F_and_v_is_allowed(home, cmd):
+    assert ro(cmd, home / "proj")
