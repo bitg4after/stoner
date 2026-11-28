@@ -276,7 +276,7 @@ def test_unguarded_session_asks_before_touching_stoner_data(monkeypatch, tmp_pat
         ("Bash", {"command": "stoner send --to user:U1 x"}), ("Read", {"file_path": "/repo/packages/stoner/src/stoner/store.py"}),
         ("Bash", {"command": "grep -rn stoner.db src"}),
     ]:
-        assert _check("s1", tool, tool_input) is None, (tool, tool_input)
+        assert _check("s1", tool, tool_input) in (None, "allow"), (tool, tool_input)  # 읽기만 하는 Bash 는 확인 없이 허용
     with conn:  # 표시가 붙은 세션은 기존처럼 더 엄하게 (비밀값 차단)
         conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', 1.0)")
     assert _check("s1", "Read", {"file_path": db}) == guard.DENY
@@ -434,7 +434,7 @@ RECORD_LOOKUPS = ["stoner log --msg ed04de13", "stoner log --delivery -n 20", "s
 
 
 def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path):
-    """stoner query·log --file 은 DB·로그 내용을 읽어 줌 → dispatcher 는 그대로, 다른 세션은 확인(표시가 붙었으면 차단).
+    """stoner query·log --file 은 DB·로그 내용을 읽어 줌 → 표시 없는 세션은 확인 없이 허용(readonly.py), 표시가 붙었으면 차단.
     메시지 한 건의 배달 기록·agentnet 상태(log --msg·--delivery, net status)는 stoner inbox --all 처럼 모든 세션이 봄."""
     monkeypatch.setenv("STONER_HOME", str(tmp_path / ".stoner"))
     monkeypatch.setenv("STONER_DB", str(tmp_path / ".stoner/data/stoner.db"))
@@ -446,13 +446,16 @@ def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path
         conn.execute("INSERT INTO session_guard VALUES ('marked', 'UBOB', ?)", (now,))
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
     for command in DATA_READS:
-        assert _check("disp", "Bash", {"command": command}) is None, command
-        assert _check("work", "Bash", {"command": command}) == guard.ASK, command
+        # uv run 은 작업 폴더의 (고쳤을 수 있는) 코드를 실행 → 확인 없이 허용하지 않음. dispatcher 는 예전처럼 그대로 둠
+        dev = command.startswith("uv run")
+        assert _check("disp", "Bash", {"command": command}) == (None if dev else "allow"), command
+        assert _check("work", "Bash", {"command": command}) == (guard.ASK if dev else "allow"), command
         assert _check("marked", "Bash", {"command": command}) == guard.DENY, command
         assert "stoner 데이터 읽기·쓰기" in _reason("marked", "Bash", {"command": command})
     for command in RECORD_LOOKUPS:
-        for sid in ("disp", "work", "marked"):
-            assert _check(sid, "Bash", {"command": command}) is None, (sid, command)
+        assert _check("marked", "Bash", {"command": command}) is None, command
+        for sid in ("disp", "work"):
+            assert _check(sid, "Bash", {"command": command}) in (None, "allow"), (sid, command)
     with conn:  # 다른 사람의 요청을 받은(표시가 붙은) dispatcher 도 읽기 명령은 씀
         conn.execute("UPDATE session_role SET session_id = 'marked-disp'")
         conn.execute("INSERT INTO session_guard VALUES ('marked-disp', 'UBOB', ?)", (now,))

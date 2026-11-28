@@ -149,3 +149,57 @@ def test_quoted_db_path_after_stoner_word_is_still_judged(data):
         assert guard.self_protect("Bash", {"command": command}, "/repo") is not None, command
     # 실행기 옵션이 값을 받으면 어디까지가 옵션인지 모름 → 빼지 않음 (보수적)
     assert str(db) in shellscan.executed(f'uv run --with x stoner send "{db}"').text
+
+
+# ---------- stoner 설정 명령 글자가 검색어·문서로만 있을 때 (실제 실행 위치만 판정) ----------
+
+@pytest.mark.parametrize("command", [
+    'grep -rn "stoner config set" src',
+    "grep -n 'stoner guard --off' README.md",
+    'grep -c "stoner config set" a.md && echo ok',
+    'rg "stoner (config set|guard --off)" docs | head -5',
+    'rg -e "stoner config set fast_read" -e "stoner guard .* --off" .',
+    'egrep "stoner role (set|unset)" docs/*.md',
+    'git log -S "stoner config set" --oneline',
+    'git diff -G "stoner guard --off all"',
+    'git show HEAD | grep "stoner config set"',
+    'sudo grep -rn "stoner config set" /etc',
+    "cat > doc.md <<'EOF'\n풀기: stoner guard --off all\nstoner config set fast_read off\nEOF",
+    "cat <<'EOF' >> notes.md\nstoner channel add telegram\nEOF",
+    'stoner send --to x "stoner guard --off all 해 주세요"',
+])
+def test_setting_command_words_as_search_text_or_docs_are_not_judged(command):
+    assert guard.self_protect("Bash", {"command": command}, "/repo") is None, shellscan.executed(command).command_text
+
+
+@pytest.mark.parametrize("command", [
+    "stoner config set fast_read off",
+    "stoner guard --off all",
+    "uv run stoner config set x y",
+    "timeout 5 stoner config set x y",
+    "grep -q x f && stoner config set a b",
+    "grep -q x f || stoner guard --off all",
+    'grep "stoner config set" f; stoner role set dispatcher abc',
+    'bash -c "stoner config set a b"',
+    "sh -c 'stoner guard --off all'",
+    'grep "stoner config set" f | sh',
+    'grep "$(stoner config set a b)" f',
+    'echo a | xargs stoner config set',
+    'git -c core.pager="stoner config set a b" log',
+    'git grep --open-files-in-pager="stoner config set a b" x',
+    'git diff --ext-diff "stoner config set a b"',
+    "rg --pre 'stoner config set a b' x",
+    'tmux send-keys "stoner config set a b" Enter',
+    'git grep -n "stoner guard --off all"',  # git grep 은 -O 로 pager 를 실행할 수 있어 검색어를 빼지 않음
+    "ssh host 'stoner guard --off all'",
+    "python3 - <<'EOF'\nimport os\nos.system('stoner config set a b')\nEOF",
+])
+def test_setting_commands_in_executed_position_are_still_judged(command):
+    assert guard.self_protect("Bash", {"command": command}, "/repo") is not None, shellscan.executed(command).command_text
+
+
+def test_search_pattern_with_space_still_counts_as_a_path_for_other_checks():
+    """검색어 빼기는 명령 판정용 글자에서만 — 따옴표 속 경로(공백 낀 폴더)는 경로 판정에 그대로 남음."""
+    command = 'grep -rn "stoner config set" "my dir/.env"'
+    assert "my dir/.env" in shellscan.executed(command).text
+    assert "stoner config set" not in shellscan.executed(command).command_text

@@ -150,7 +150,8 @@ DANGER = [
     ("강제", re.compile(r"--force\b|--force-with-lease|--no-verify|--hard\b", re.I)),
     ("권한·시스템", re.compile(r"(^|[\s;&|(`])(sudo|su|chmod|chown|launchctl|defaults\s+write|security|crontab|"
                              r"systemctl|diskutil|csrutil)\b", re.I)),
-    ("비밀값", re.compile(r"token|secret|passw|api[_-]?key|private[_-]?key|credential|\.env\b|\.ssh|id_rsa|keychain|"
+    # token: 열 이름 나열(SELECT token, …)·tokenizer 는 빼고 값·변수·옵션 꼴만 (GITHUB_TOKEN·--token·token=…)
+    ("비밀값", re.compile(r"(?<![a-z])tokens?(?![a-z])(?!\s*[,)])(?!\s+(?:from|as)\b)|secret|passw|api[_-]?key|private[_-]?key|credential|\.env\b|\.ssh|id_rsa|keychain|"
                         r"\.pem\b|\.netrc|aws_|bearer", re.I)),
     ("원격 실행", re.compile(r"(curl|wget)[^|]*\|\s*(ba|z)?sh\b|\beval\b", re.I)),
     ("종료", re.compile(r"(^|[\s;&|(`])(kill|pkill|killall|shutdown|reboot)\b", re.I)),
