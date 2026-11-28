@@ -68,7 +68,7 @@ flowchart LR
 | Failover watchdog | every 60 s | launchd | Holds a DB lease so only one instance decides |
 | stoner.db | file | — | `~/.stoner/data/stoner.db` (`STONER_DB` overrides). Schema version is a CRC of the schema; Rust delegates on mismatch |
 | Slack relay | server | an admin | Must be run at the same trust level as the PCs that link to it ([relay v1](spec/relay-v1.md)) |
-| agentnet contracts | on chain | deployed once per network | Addresses in `scripts/agentnet/<network>.json` |
+| agentnet contracts | on chain | deployed once per network | Addresses in `scripts/agentnet/<network>.json`. Inside view: [agentnet architecture](agentnet-architecture.md) |
 
 ## 3. Components
 
