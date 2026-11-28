@@ -189,12 +189,15 @@ _BUG_SAFE_OPTS = {"--dry-run", "--list", "--clear", "--help", "-h", "--verbose",
 def bug_file_reason(command: str) -> str | None:
     """명령에 이슈를 올릴 수 있는 stoner bug 가 있으면 그 부분, 없으면 None. 인자는 셸처럼 나눠 옵션 낱말만 봄."""
     for m in _STONER_BUG.finditer(command):
-        lex = shlex.shlex(command[m.end():], posix=True, punctuation_chars=";&|")
+        # 셸처럼: '\'+줄바꿈은 이어지는 줄(합침), 따옴표 밖 줄바꿈은 ; & | 와 같이 명령 경계
+        rest = command[m.end():].replace("\\\n", "")
+        lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace = " \t\r"
         lex.whitespace_split = True
         try:
             args = []
             for tok in lex:
-                if tok and set(tok) <= set(";&|"):
+                if tok and set(tok) <= set(";&|\n"):
                     break
                 args.append(tok)
         except ValueError:  # 따옴표가 안 닫힘 → 판단 못 하면 확인

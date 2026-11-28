@@ -308,6 +308,15 @@ def test_prefilled_url_warns_about_history(monkeypatch, capsys, gh, conn):
     ('stoner bug --dry-run "x" ; stoner bug "y"', True),
     ('uv run python -m stoner.entry bug "x"', True),
     ("stoner bug --dry-run=1 x", False),
+    # 줄바꿈은 셸에서 명령 끝 — 다음 줄의 옵션 글자로 피하지 못함 (재리뷰 2 R1)
+    ("stoner bug x\n--dry-run", True),
+    ("script -q /dev/null stoner bug x\n-v", True),
+    ("stoner bug x\r\n--list", True),
+    # '\'+줄바꿈은 이어지는 줄 → 같은 명령의 실제 옵션
+    ("stoner bug x \\\n--dry-run", False),
+    # 따옴표 안 줄바꿈은 설명 글
+    ('stoner bug "x\n--dry-run"', True),
+    ("stoner bug --dry-run x\nstoner bug y", True),
 ])
 def test_guard_asks_before_filing(cmd, asked):
     from stoner import guard
