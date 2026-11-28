@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n, store
+from stoner import i18n, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
@@ -102,8 +102,23 @@ _EN = {
     "파일: `{path}`": "file: `{path}`",
     "크기 {size} · {n}줄 · sha256 `{sha}`": "size {size} · {n} lines · sha256 `{sha}`",
     "등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}": "registered by (self-declared, unverified): {who}",
-    "에이전트가 쓴 요약 (확인 안 된 글): {summary}": "summary written by the agent (unverified): {summary}",
-    "⚠️ 눈에 띄는 패턴: {names}": "⚠️ notable patterns: {names}",
+    "에이전트 주장 (확인 안 됨): {summary}": "agent's claim (unverified): {summary}",
+    "#{id} 내용·요약을 확인한 뒤 [✅ 실행] 을 누르거나 아래 명령을 복사해 이 대화에 입력:":
+        "#{id} After checking the content and summary, press [✅ Run] or copy the command below and send it here:",
+    "✅ 실행": "✅ Run", "❌ 거부": "❌ Deny", "⚠️ 정말 실행": "⚠️ Really run",
+    "⚠️ 위험도 높음 — 원문·요약을 다시 확인한 뒤 [⚠️ 정말 실행]": "⚠️ High risk — check the original and summary again, then [⚠️ Really run]",
+    "위험도 높음 — 한 번 더 확인": "High risk — confirm once more",
+    "이미 처리됐거나 만료된 버튼": "This button was already handled or has expired",
+    "stoner 가 올린 버튼이 아님": "Not a button posted by stoner",
+    "버튼 승인이 꺼짐 (run_buttons off) — 코드를 입력": "Button approval is off (run_buttons off) — type the code",
+    "승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름": "The approval conversation's members are not confirmed yet — press again shortly",
+    "❌ #{id} 거부함 (버튼)": "❌ #{id} denied (button)",
+    "사용자가 채널에서 거부 (버튼)": "denied by the user in the channel (button)",
+    "승인 대화 인원이 바뀜": "the approval conversation's members changed",
+    "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)":
+        "on: put [✅ Run][❌ Deny] buttons on approval posts in the approval conversation (default on; off = code only)",
+    "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 on, summarizer 가 터미널에서 승인돼 있어야 동작)":
+        "on: add an AI reference note as a separate post after the approval post (default on; needs an approved summarizer)",
     "실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}":
         "runs with `{exe}` · in `{cwd}` · PATH `{path}` · time limit {limit}",
     "⚠️ 실행기 `{exe}` 는 root 소유가 아니라서 바뀔 수 있음": "⚠️ interpreter `{exe}` is not owned by root, so it can be replaced",
@@ -153,6 +168,7 @@ _EN = {
     "#{id} 만료됨 → 다시 등록 필요": "#{id} expired → register again",
     "다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)": "another run (#{id}) is in progress → enter it again afterwards (the code stays valid)",
     "#{id} 는 취소됐거나 이미 처리됨": "#{id} was cancelled or already handled",
+    "▶️ #{id} 실행 시작": "▶️ #{id} started",
     "▶️ #{id} 실행 시작: `{path}` (sha256 `{sha}`)\n끝나면 결과를 여기로 보냄 · 중단: /run stop":
         "▶️ #{id} started: `{path}` (sha256 `{sha}`)\nThe result will be posted here · stop: /run stop",
     "🚫 #{id} 취소함": "🚫 #{id} cancelled", "#{id} 열린 요청 아님": "#{id} is not an open request",
@@ -210,6 +226,8 @@ SETTINGS = {
     USERS: "실행을 승인할 수 있는 채널 user_id (쉼표로 여럿, 채널 허용 목록에도 있어야 함, 터미널에서 승인 필요)",
     TTL_KEY: "실행 요청 유효 시간 (초, 기본 1800)",
     TIMEOUT_KEY: "실행 제한 시간 (초, 기본 600. 넘으면 중단)",
+    "run_buttons": "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)",
+    "run_ai_explain": "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 on, summarizer 가 터미널에서 승인돼 있어야 동작)",
 }
 WATCHED = tuple(SETTINGS)          # 바뀌면 listen 이 채널로 알림 (ingress.WATCHED_SETTINGS)
 SUPPORTED = ("telegram",)          # Slack relay 는 relay 가 글을 위조할 수 있어 안 받음, Slack app 은 v1 에서 확인 안 함
@@ -242,7 +260,9 @@ RUN_RE = re.compile(r"^/run(?:@\w+)?(?:\s+(.*))?$", re.S | re.I)
 _CODE_RE = re.compile(r"[\d\s-]+")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-REDACTED = "/run ••••••"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
+REDACTED = "/run ••••••"
+BUTTON = "rb"                       # 승인 대화 버튼 데이터 'rb:<r|a>:<요청 ID·token>:<1회용 nonce>:<y|Y|n>' (64바이트 안)
+BUTTONS_KEY = "run_buttons"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
 _ODD = re.compile(r"[^\x20-\x7e]")  # 아스키 글자 밖 (보이지 않는 문자 검사 후보)
 _HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cs")  # 제어·서식(방향 바꿈·폭 없는 문자)·줄 구분·사용자 영역 문자
 # 출력 끝부분에서 가리는 흔한 비밀값 모양 (전부는 못 가림 → 규격: 출력은 가려지지 않는다고 볼 것)
@@ -285,13 +305,20 @@ class Pin:
     summary: str
     external_id: str | None = None
     tell_output: bool = True            # 등록한 세션에 출력 끝부분도 알릴지 (--no-output 이면 결과만)
+    nonce: str | None = field(default=None, repr=False)  # 버튼의 1회용 값 (메모리에만, 2단계 확인 때 바뀜)
+    armed: bool = False                 # 위험도 높음: [✅ 실행] 을 한 번 눌러 [⚠️ 정말 실행] 을 기다리는 중
+    level: str = "낮음"                 # runsummary 위험도
+    post: str = field(default="", repr=False)  # 코드 글 본문 (2단계 확인 때 버튼만 바꿔 다시 씀)
 
 
 @dataclass
 class Hit:
     """채널 입력을 여기서 처리했다는 뜻 (우편함·dispatcher 로 안 넘김). claim 이 있으면 그 실행을 시작함."""
-    reply: str
+    reply: str | None
     claim: Pin | None = None
+    callback: str | None = None         # 버튼 누른 사람에게 보일 짧은 글
+    edit: str | None = None             # 누른 버튼 글을 이 본문으로 바꿈 (buttons 가 없으면 버튼을 내림)
+    buttons: list = field(default_factory=list)
 
 
 @dataclass
@@ -324,8 +351,9 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
-    from stoner import runask
+    from stoner import explain, runask
     runask.reset()
+    explain.reset()
 
 
 def _log(msg: str) -> None:
@@ -614,10 +642,47 @@ def _settings_shown(cfg: Config) -> str:
     return "|".join([cfg.channel, cfg.chat, ":".join(map(str, cfg.dirs)), ",".join(sorted(cfg.users))])
 
 
-def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool = False) -> tuple[list[str], str]:
+def summarize(content: bytes) -> "runsummary.Summary":
+    """스크립트 내용의 규칙 요약. #! 실행기가 셸이 아니면 셸 낱말로만 본다고 적고 최소 '중간'."""
+    exe, _ = runner(interpreter(content))
+    name = Path(exe.split()[0]).name if exe else ""
+    shell = re.fullmatch(r"(ba|z|da|k|c|tc)?sh", name) is not None
+    return runsummary.analyze(content.decode("utf-8", "replace"), not_shell=None if shell else (name or "?"))
+
+
+def buttons_on(conn: sqlite3.Connection) -> bool:
+    return store.get_setting(conn, BUTTONS_KEY, "on").strip().lower() != "off"
+
+
+def new_nonce() -> str:
+    return secrets.token_urlsafe(9)
+
+
+def approve_buttons(kind: str, ref: str, nonce: str, armed: bool = False) -> list[list[tuple[str, str]]]:
+    """승인 대화 코드 글의 버튼. armed: 위험도 높음 2단계 ([⚠️ 정말 실행])."""
+    base = f"{BUTTON}:{kind}:{ref}:{nonce}"
+    if armed:
+        return [[(t("⚠️ 정말 실행"), f"{base}:Y"), (t("❌ 거부"), f"{base}:n")]]
+    return [[(t("✅ 실행"), f"{base}:y"), (t("❌ 거부"), f"{base}:n")]]
+
+
+def post_code(ch, thread_ref: str, text: str, buttons: list | None) -> str | None:
+    """코드 글을 올림 (버튼을 달 수 있으면 달고)."""
+    send = getattr(ch, "send_buttons", None)
+    if buttons and send:
+        return send(thread_ref, text, buttons)
+    return ch.reply(thread_ref, text, None)
+
+
+def armed_text(post: str) -> str:
+    return post + "\n\n" + t("⚠️ 위험도 높음 — 원문·요약을 다시 확인한 뒤 [⚠️ 정말 실행]")
+
+
+def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool = False,
+            buttons: bool = False) -> tuple[list[str], str]:
     """(내용 글들, 코드 글). 코드는 마지막 글 하나에만 둠 (닫힐 때 그 글을 고침).
     show_settings: 지금 허용 폴더·승인 사용자도 보여 줌 (설정이 바뀌었거나 listen 이 다시 뜬 뒤 첫 요청 — 몰래 넓힌 것을 알게)."""
-    from stoner import ingress, remote
+    from stoner import ingress
     text = pin.content.decode("utf-8", "replace")
     lines = text.splitlines()
     exe, loose = runner(interpreter(pin.content))
@@ -625,10 +690,8 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
             t("파일: `{path}`", path=_plain(pin.path)),
             t("크기 {size} · {n}줄 · sha256 `{sha}`", size=_size(len(pin.content)), n=len(lines), sha=pin.sha256[:16]),
             t("등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=_clean(ingress._sender_label(conn, pin.requester), 60)),
-            t("에이전트가 쓴 요약 (확인 안 된 글): {summary}", summary=pin.summary)]
-    risks = [remote.t(name) for name, pattern in remote.DANGER if pattern.search(text)]
-    if risks:
-        head.append(t("⚠️ 눈에 띄는 패턴: {names}", names=" · ".join(risks)))
+            t("에이전트 주장 (확인 안 됨): {summary}", summary=pin.summary)]
+    head += runsummary.lines(summarize(pin.content))
     head.append(t("실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}", exe=_plain(exe),
                   cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH, limit=_dur(cfg.timeout)))
     if loose:
@@ -647,7 +710,9 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
     first = "\n".join([*head, "", bodies[0]])
     # 머리와 첫 토막이 한 글에 안 들어가면 (경로가 아주 긴 경우 등) 머리만 먼저
     posts = [first, *bodies[1:]] if len(first) <= POST_MAX else ["\n".join(head)[:POST_MAX], *bodies]
-    code = "\n".join([t("#{id} 내용을 확인한 뒤 실행하려면 아래 명령을 복사해 이 대화에 입력:", id=pin.id),
+    ask = (t("#{id} 내용·요약을 확인한 뒤 [✅ 실행] 을 누르거나 아래 명령을 복사해 이 대화에 입력:", id=pin.id) if buttons
+           else t("#{id} 내용을 확인한 뒤 실행하려면 아래 명령을 복사해 이 대화에 입력:", id=pin.id))
+    code = "\n".join([ask,
                       copyable(f"/run {pin.code}"), t("만료 {at}", at=_clock(pin.expires_at)),
                       t("취소: `/run cancel {id}`", id=pin.id)])
     return posts, code
@@ -760,12 +825,17 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
               channel=cfg.channel, thread_ref=cfg.chat, expires_at=expires, requester=row["requester"],
               summary=_clean(row["summary"]), tell_output=bool(row["tell_output"]))
     shown = _settings_shown(cfg)
-    posts, code = compose(conn, pin, cfg, show_settings=shown != _shown)
+    use_buttons = buttons_on(conn) and bool(getattr(ch, "send_buttons", None))
+    posts, code = compose(conn, pin, cfg, show_settings=shown != _shown, buttons=use_buttons)
+    summary = summarize(data)
+    pin.level, pin.post = summary.level, code
+    if use_buttons:
+        pin.nonce = new_nonce()
     try:
         for post in posts:
             ch.reply(pin.thread_ref, post, None)
         send_file(pin.thread_ref, name, data)  # 전체 내용. 못 보내면 코드를 올리지 않음
-        pin.external_id = ch.reply(pin.thread_ref, code, None)
+        pin.external_id = post_code(ch, pin.thread_ref, code, approve_buttons("r", pin.id, pin.nonce) if pin.nonce else None)
     except ChannelError as e:
         return failed(e)
     _shown = shown
@@ -782,6 +852,8 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
     with _lock:
         _pins[pin.id] = pin
     log(f"run #{pin.id} 승인 요청 보냄: {pin.path} sha256 {pin.sha256[:16]}")
+    from stoner import explain  # 승인 글 다음 별도 글 (다음 관리 회차에 아직 열려 있으면 올림)
+    explain.start(conn, "r", pin.id, data.decode("utf-8", "replace"), runsummary.high(summary), what="script", log=log)
 
 
 def _sweep_lost(conn: sqlite3.Connection, ch, now: float, log) -> None:
@@ -865,6 +937,21 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — 취소: {why}", why=gone_why), now, log, wake=True)
         elif pin is None:
             _announce(conn, ch, cfg, row, now, log)
+    _post_notes(ch, log)
+
+
+def _post_notes(ch, log) -> None:
+    """다 만든 AI 참고 설명을 올림 (그 요청이 아직 열려 있을 때만, 버튼 없음)."""
+    from stoner import explain
+    for run_id, text in explain.take("r"):
+        with _lock:
+            pin = _pins.get(run_id)
+        if pin is None:
+            continue
+        try:
+            ch.reply(pin.thread_ref, text, None)
+        except ChannelError as e:
+            log(f"run #{run_id} ai note: {e}")
 
 
 # ---------- 채널 입력 (listen 받기 흐름, ingress.route 맨 앞) ----------
@@ -901,7 +988,8 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     in_chat = not m.private and bool(chat) and chat == f"{m.channel}:{_conversation(m)}"
     arg = (cmd.group(1) or "").strip() if cmd else text
     live = _live_code(arg) or _live_code(" ".join(arg.split()[1:]))
-    if not (cmd or in_chat or live):
+    button = bool(m.callback_id) and text.partition(":")[0] == BUTTON
+    if not (cmd or in_chat or live or button):
         return None
     from stoner import ingress
     if m.author_id not in ingress.allowed_users(conn, m.channel):
@@ -909,12 +997,14 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     word = arg.split()[0].lower() if arg else ""
     direct = not (m.forwarded or m.callback_id)
     cfg, why = load(conn, m.channel)
-    if m.private and cfg is None and not live and word != "off":
+    if m.private and cfg is None and not live and not button and word != "off":
         return None  # 이 기능을 안 쓰는 환경: /run 으로 시작하는 평소 말은 그대로 dispatcher 로
     if not cmd or (arg and word not in ("cancel", "stop", "off", "help")):
         m.text = REDACTED  # 코드일 수 있는 글은 받은 글 기록에 남기지 않음
     if m.peer or (m.channel == "slack" and store.get_setting(conn, "slack_mode", "") == "relay"):
         return _refuse(t("직접 입력한 글만 받음 (전달·버튼·다른 사람의 메시지는 안 됨)"), m)
+    if button:
+        return _press(conn, m, cfg, why, in_chat, text, now)
     if word == "off" and direct and (m.private or in_chat):  # 끄기는 줄이는 쪽이라 승인 설정과 상관없이 받음
         return _turn_off(conn, m, now)
     if not in_chat and not m.private and cmd and direct:  # 봇을 넣은 다른 그룹: 승인 전용 대화로 등록할 값을 알려 줌
@@ -953,11 +1043,62 @@ def _usage() -> str:
              "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)")
 
 
+def _tap(why: str, m: Inbound) -> Hit:
+    """버튼 누름 거부: 누른 사람에게 짧게만 (대화에 글을 남기지 않음). 로그에는 누가·어디서·왜."""
+    _log(f"run 버튼 거부: {m.channel} user {m.author_id} 대화 {_conversation(m)} ({m.external_id}): {why}")
+    return Hit(None, callback=t("거부: {why}", why=why))
+
+
+def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
+           now: float) -> Hit:
+    """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
+    데이터: rb:<r|a>:<요청 ID·token>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인)."""
+    parts = data.split(":")
+    if len(parts) != 5 or parts[1] not in ("r", "a") or parts[4] not in ("y", "Y", "n"):
+        return _tap(t("stoner 가 올린 버튼이 아님"), m)
+    if cfg is None:
+        return _tap(t("원격 실행이 꺼짐 ({why})", why=off), m)
+    if not in_chat:
+        return _tap(t("실행 승인은 지정한 승인 전용 대화에서만 받음"), m)
+    if m.author_id not in cfg.users:
+        return _tap(t("실행을 승인할 수 있는 사용자가 아님"), m)
+    if not buttons_on(conn):
+        return _tap(t("버튼 승인이 꺼짐 (run_buttons off) — 코드를 입력"), m)
+    _, kind, ref, nonce, act = parts
+    from stoner import runask
+    if kind == "a":
+        return runask.press(conn, m, cfg, ref, nonce, act, now, _tap)
+    with _lock:
+        pin = _pins.get(ref)
+        if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext
+                or m.reply_to_ext != pin.external_id or (act == "Y") != pin.armed and act != "n"):
+            return _tap(t("이미 처리됐거나 만료된 버튼"), m)
+        if act == "n":
+            pin.nonce = None
+    if act == "n":
+        why = t("사용자가 채널에서 거부 (버튼)")
+        cancel(conn, ref, now, why, tell=True)
+        with _lock:  # 이 글은 바로 고침 (flush 가 같은 글을 다시 고치지 않게)
+            _retired[:] = [p for p in _retired if p.id != ref]
+        _log(f"run #{ref} 거부 (버튼): {m.channel}:{m.author_id} ({m.external_id})")
+        return Hit(None, callback=t("❌ #{id} 거부함 (버튼)", id=ref), edit=t("❌ #{id} 거부함 (버튼)", id=ref))
+    if not runask.crowd_fresh(now):
+        return _tap(t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름"), m)
+    if act == "y" and pin.level == runsummary.HIGH:
+        with _lock:
+            pin.nonce, pin.armed = new_nonce(), True
+            buttons = approve_buttons("r", pin.id, pin.nonce, armed=True)
+        return Hit(None, callback=t("위험도 높음 — 한 번 더 확인"), edit=armed_text(pin.post), buttons=buttons)
+    hit = _start(conn, m, cfg, pin, now)
+    if hit.claim is None:
+        return Hit(None, callback=hit.reply)
+    return Hit(None, claim=hit.claim, callback=t("▶️ #{id} 실행 시작", id=pin.id), edit=hit.reply)
+
+
 def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: float, deny: bool = False,
            explicit: bool = True) -> Hit:
     """코드가 맞으면 그 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로). 실행은 start_claimed 가 함.
     위험 권한 확인 코드면 (runask.py) 그 확인 창에 허용·거부 키를 넣음. deny 는 위험 확인 코드에만."""
-    global _slot
     from stoner import runask
     if why := runask.check(code, now, explicit):  # 코드만 입력·인원 미확인: 코드는 그대로, 실패로 안 셈
         return _refuse(why, m)
@@ -981,6 +1122,13 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
                 runask.cancel_all(t("코드 {n}번 틀림", n=n))
                 return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
             return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
+        return _start(conn, m, cfg, pin, now)
+
+
+def _start(conn: sqlite3.Connection, m: Inbound, cfg: Config, pin: Pin, now: float) -> Hit:
+    """코드·버튼이 맞은 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로)."""
+    global _slot
+    with _lock:
         if pin.expires_at <= now:
             del _pins[pin.id]
             return _refuse(t("#{id} 만료됨 → 다시 등록 필요", id=pin.id), m)
@@ -1292,8 +1440,9 @@ def start_claimed(channel: str, done, log=_log) -> None:
     """받기 한 회차(ingress.step) 뒤: 이번에 코드가 맞은 요청을 실행 스레드로 넘김. 넘겨받는 것은 메모리의 Pin 뿐."""
     for m, r in done:
         pin = getattr(r, "run", None)
-        if isinstance(pin, Pin):
-            threading.Thread(target=_run_thread, args=(channel, pin, m.external_id, log), daemon=True).start()
+        if isinstance(pin, Pin):  # 버튼으로 승인했으면 결과를 그 버튼 글에 답장으로
+            reply_to = m.reply_to_ext if m.callback_id else m.external_id
+            threading.Thread(target=_run_thread, args=(channel, pin, reply_to, log), daemon=True).start()
 
 
 # ---------- 설정 승인 (터미널) ----------

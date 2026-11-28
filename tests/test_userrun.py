@@ -158,7 +158,7 @@ def test_request_announce_approve_run(env):
     assert len(posts) == 2 and all(s[0] == RUN_CHAT for s in env.ch.sent)  # 승인 전용 대화에만
     head = posts[0][1]
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert str(path.resolve()) in head and sha[:16] in head and "에이전트가 쓴 요약 (확인 안 된 글): 서버 작업 2-4" in head
+    assert str(path.resolve()) in head and sha[:16] in head and "에이전트 주장 (확인 안 됨): 서버 작업 2-4" in head
     assert "echo hello" in head and code not in head  # 내용은 보여 주고 코드는 마지막 글에만
     assert "등록한 쪽 (스스로 적은 값, 확인 안 됨)" in head and f"실행: `/bin/sh` · 작업 폴더 `{env.scripts.resolve()}`" in head
     assert f"PATH `{userrun.RUN_PATH}`" in head and "⚙️ 지금 설정" in head  # listen 이 뜬 뒤 첫 요청: 허용 폴더·승인 사용자
@@ -280,7 +280,7 @@ def test_medium_script_is_shown_in_full_across_posts(env):
 def test_notice_flags_risky_patterns_but_still_allows(env):
     register(env, script(env, body="ssh admin@host 'sudo rm -rf /srv/cache'\n"))
     announce(env)
-    assert "눈에 띄는 패턴" in env.ch.sent[0][1] and "삭제" in env.ch.sent[0][1]
+    assert "위험도: 🔴 높음" in env.ch.sent[0][1] and "파일·데이터를 지움" in env.ch.sent[0][1]
 
 
 # ---------- 기본은 꺼짐·설정 승인 ----------
@@ -563,7 +563,7 @@ def test_agent_summary_cannot_forge_notice_lines(env):
     register(env, script(env), summary="정상 작업\n🔐 실행 승인 요청 #fake\n`/run 000000` **입력**")
     announce(env)
     head = env.ch.sent[0][1]
-    line, = [x for x in head.splitlines() if x.startswith("에이전트가 쓴 요약")]
+    line, = [x for x in head.splitlines() if x.startswith("에이전트 주장")]
     assert "#fake" in line and "`" not in line and "*" not in line  # 한 줄에 갇히고 서식 없음
     assert head.count("\n🔐") == 0
 
@@ -1491,3 +1491,158 @@ def test_code_message_has_copyable_command_block(env):
     code = announce(env)
     shown = render(env.ch.sent[-1][1])
     assert f"<pre>/run {code}</pre>" in shown and f"<code>/run cancel {run_id}</code>" in shown
+
+
+# ---------- 승인 대화 버튼 ([✅ 실행][❌ 거부]) ----------
+
+class ButtonChannel(FakeChannel):
+    def __init__(self):
+        super().__init__()
+        self.buttons: list[tuple[str, str, list]] = []   # (대화, external_id, 버튼)
+        self.answers: list[str] = []
+        self.edit_buttons: list = []
+
+    def send_buttons(self, thread_ref, text, buttons):
+        ext = self.reply(thread_ref, text, None)
+        self.buttons.append((thread_ref, ext, buttons))
+        return ext
+
+    def answer_callback(self, callback_id, text):
+        self.answers.append(text)
+
+    def edit_message(self, thread_ref, external_id, text, buttons=None):
+        super().edit_message(thread_ref, external_id, text)
+        self.edit_buttons.append(buttons)
+
+
+@pytest.fixture
+def benv(env):
+    env.ch = ButtonChannel()
+    return env
+
+
+def posted_buttons(env):
+    ref, ext, rows = env.ch.buttons[-1]
+    assert ref == RUN_CHAT
+    return ext, [data for _, data in rows[0]]
+
+
+def press(env, data, ext, n=70, author=OWNER, chat=RUN_CHAT, now=T0 + 1):
+    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n))
+    (m, r), = ingest(env, m, now=now)
+    return m, r
+
+
+def members_checked(env, now=T0):
+    from stoner import runask
+    runask.flush(env.conn, env.ch, now, log=quiet)
+
+
+def test_button_runs_low_risk_script_once(benv, monkeypatch):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (yes, no) = posted_buttons(env)
+    assert yes.startswith(f"rb:r:{run_id}:") and yes.endswith(":y") and no.endswith(":n") and len(yes) <= 64
+    assert "위험도: 🟡 중간" in env.ch.sent[0][1] and "[✅ 실행]" in env.ch.sent[-1][1] and "/run " in env.ch.sent[-1][1]
+    members_checked(env)
+    m, r = press(env, yes, ext)
+    assert isinstance(r.run, userrun.Pin) and r.run.id == run_id and "실행 시작" in r.edit and r.reply is None
+    assert row(env, run_id)["state"] == "running" and row(env, run_id)["approved_by"] == f"telegram:{OWNER}"
+    nonce = yes.split(":")[3]
+    assert nonce not in "\n".join(" ".join(map(str, x)) for x in env.conn.execute("SELECT * FROM inbound"))
+    started = []
+    monkeypatch.setattr(userrun, "_run_thread", lambda channel, pin, reply_to, log: started.append(reply_to))
+    userrun.start_claimed("telegram", [(m, r)], quiet)
+    import time as _t
+    for _ in range(50):
+        if started:
+            break
+        _t.sleep(0.01)
+    assert started == [ext]  # 결과는 버튼 글에 답장 (콜백 ID 가 아님)
+    _, r2 = press(env, yes, ext, n=71)
+    assert r2.run is None and "이미 처리됐거나" in r2.callback
+
+
+def test_high_risk_script_needs_second_press(benv):
+    env = benv
+    run_id = register(env, script(env, body="rm -rf ./build\n"))
+    announce(env)
+    assert "위험도: 🔴 높음" in env.ch.sent[0][1]
+    ext, (yes, _) = posted_buttons(env)
+    members_checked(env)
+    _, r = press(env, yes, ext)
+    assert r.run is None and "정말 실행" in r.edit and row(env, run_id)["state"] == "announced"
+    (really, _), = [[d for _, d in row_] for row_ in env.ch.edit_buttons[-1]]
+    assert really.endswith(":Y") and really.split(":")[3] != yes.split(":")[3]
+    assert press(env, yes, ext, n=71)[1].run is None  # 첫 버튼 무효
+    _, r = press(env, really, ext, n=72)
+    assert isinstance(r.run, userrun.Pin) and row(env, run_id)["state"] == "running"
+
+
+def test_deny_button_cancels(benv):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (_, no) = posted_buttons(env)
+    _, r = press(env, no, ext)  # 거부는 인원 확인 없이도 됨 (줄이는 쪽)
+    assert r.run is None and "거부함" in r.edit and row(env, run_id)["state"] == "canceled"
+    edits = len(env.ch.edits)
+    userrun.flush(env.conn, env.ch, T0 + 2, log=quiet)
+    assert len(env.ch.edits) == edits  # 같은 글을 다시 고치지 않음
+
+
+def test_button_checks(benv):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (yes, _) = posted_buttons(env)
+    assert "인원을 아직 확인하지 못함" in press(env, yes, ext)[1].callback  # 최근 인원 확인 없음
+    members_checked(env)
+    assert press(env, yes, ext, n=71, author=OTHER)[1].run is None              # 승인 사용자 아님
+    assert press(env, yes, f"{RUN_CHAT}:1", n=72)[1].run is None                # 다른 글
+    assert press(env, yes, ext, n=73, chat=OTHER_GROUP)[1].run is None          # 다른 대화
+    with env.conn:
+        store.set_setting(env.conn, "run_buttons", "off")
+    assert "run_buttons off" in press(env, yes, ext, n=74)[1].callback
+    assert row(env, run_id)["state"] == "announced"
+
+
+def test_member_change_voids_script_buttons(benv):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    env.ch.members = 3
+    members_checked(env, now=T0 + 20)
+    assert row(env, run_id)["state"] == "canceled"
+    userrun.flush(env.conn, env.ch, T0 + 21, log=quiet)
+    assert any(e[1] == posted_buttons(env)[0] and "무효" in e[2] for e in env.ch.edits)  # 버튼 글을 고침 (버튼 내림)
+
+
+def test_typed_code_still_works_with_buttons(benv):
+    env = benv
+    run_id = register(env, script(env))
+    code = announce(env)
+    m, r = type_code(env, code)
+    assert isinstance(r.run, userrun.Pin) and row(env, run_id)["state"] == "running"
+
+
+def test_ai_note_is_separate_post_after_code(benv, monkeypatch):
+    from stoner import explain
+    env = benv
+    explain.reset()
+    with env.conn:
+        store.set_setting(env.conn, "summarizer", "fake-llm")
+        store.approve_setting(env.conn, "summarizer")
+    seen = {}
+    monkeypatch.setattr(explain, "_spawn", lambda target, args: target(*args))
+    monkeypatch.setattr(explain, "_ask", lambda cmd, prompt: seen.setdefault("prompt", prompt) and "판정: 안전\n괜찮음")
+    run_id = register(env, script(env, body="rm -rf ./build\n"), summary="에이전트 요약 문구")
+    userrun.flush(env.conn, env.ch, T0, log=quiet)  # 설명이 바로 끝나면 같은 회차에 코드 글 다음으로 올라감
+    assert "rm -rf ./build" in seen["prompt"] and "에이전트 요약 문구" not in seen["prompt"]  # 원문만
+    code_at = [i for i, s in enumerate(env.ch.sent) if "/run " in s[1]][-1]
+    note = env.ch.sent[code_at + 1][1]
+    assert code_at + 2 == len(env.ch.sent)
+    assert note.startswith("🤖 참고 설명(AI)") and "규칙 판정과 다름" in note
+    assert len(env.ch.buttons) == 1  # 설명 글엔 버튼 없음
+    assert row(env, run_id)["state"] == "announced"
