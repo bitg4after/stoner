@@ -239,6 +239,7 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 - **Claude 세션에만 넘김**: 표시가 붙을 메시지를 도구 제한 hook 이 없는 에이전트(Claude 외, 지금은 Codex)의 세션·`agent:` 주소로 보내면 보내지 않고
   보낸 쪽에 "보호 중인 요청은 Claude 세션에만 넘길 수 있음" 오류. broadcast·ticket·worktree 주소로 간 표시 메시지도 Claude 외 세션은 받지 않음
 - **풀림**: 사용자가 `stoner guard --off <세션 ID|all>` 로 직접 풂. 세션이 끝나면 새 세션은 표시 없이 시작함 (같은 ID 로 resume 하면 대화 맥락이 그대로라 표시도 남음).
+  relay 표시(`peer = relay`, 사용자 본인 Slack 요청)는 요청 단위: 사용자가 직접 입력한 프롬프트(`UserPromptSubmit`)가 오면 그 세션의 relay 표시를 풂 (메일 주입 전에 풀어서, 그 턴에 relay 메시지가 전달되면 다시 붙음). stoner 가 입력창에 넣은 글은 사용자 입력이 아님 — 깨우기 알림(고정 머리말 `[stoner 알림 —`)과 `입력 대기` 채널 답장(넣기 전에 `typed_prompt` 기록, 30초). 대화 맥락에 앞선 Slack 요청·읽은 글이 남는 위험은 사용자가 직접 입력한 턴이라 받아들임. 핸드폰 Claude 앱 Remote Control 프롬프트도 사용자 입력으로 봄. 다른 사람 요청 표시는 세션 단위 유지
   표시가 붙은 세션이 `stoner guard --off` 를 실행하는 것은 막음. 목록 보기는 `stoner guard`
 
 | 묶음 | 처리 | 대상 (명령·경로에 적힌 글자로 판정) |

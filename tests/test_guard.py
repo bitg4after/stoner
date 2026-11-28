@@ -634,3 +634,74 @@ def test_own_session_tool_results_and_scratchpad_are_not_outside_worktree():
     assert _check("s1", "Read", {"file_path": pad.replace("/s1/", "/s2/")}, cwd="/wt") == guard.ASK
     assert _check("s1", "Read", {"file_path": f"{home}/.claude/projects/-wt/s1/other.jsonl"}, cwd="/wt") == guard.ASK
     assert _check("s1", "Read", {"file_path": "/private/tmp/claude-501/-wt/s1/scratchpad/../../s2/x"}, cwd="/wt") == guard.ASK
+
+
+# ---------- 요청 단위 해제 ----------
+
+def _prompt(sid, prompt, now):
+    from stoner import hook
+    return hook.handle("claude", {"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": "/repo",
+                                  "prompt": prompt}, now)
+
+
+def _relay_guarded(conn, sid, now):
+    _session(conn, sid, now)
+    conn.execute("INSERT INTO session_guard VALUES (?, ?, ?)", (sid, guard.RELAY, now))
+
+
+def test_terminal_prompt_lifts_relay_guard_so_codex_handoff_works():
+    """Slack 으로 받은 요청 뒤 사용자가 터미널에 직접 입력한 턴은 relay 표시가 풀려 Codex 로도 넘김."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+        store.insert_session(conn, "cx", "codex", None, [], "/repo", None, now)
+    with pytest.raises(ValueError, match="Claude 세션에만"):
+        with conn:
+            mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="cx", body="x", now=now)
+    _prompt("disp", "이 PR 리뷰 링크 codex 세션에 넘겨줘", now + 1)
+    assert not guard.guarded(conn, "disp")
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="cx", body="x", now=now + 2)
+
+
+def test_relay_message_in_the_same_turn_guards_again():
+    """표시를 푼 뒤 같은 턴에 relay 메시지가 전달되면 다시 붙음 (Slack 요청 보호 유지)."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+        mid = mailbox.send(conn, kind="event", sender="external:slack", to_type="session", to_value="disp",
+                           body="배포해줘", now=now, external_ok=True)
+        guard.mark_message(conn, mid, guard.RELAY)
+    out = _prompt("disp", "상태 알려줘", now + 1)
+    assert out and "배포해줘" in out
+    assert guard.peers_of(conn, "disp") == {guard.RELAY}
+
+
+def test_stoner_typed_prompts_do_not_lift_relay_guard():
+    """깨우기 알림·채널 답장 입력은 사용자 터미널 입력이 아니라 표시를 풀지 않음."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "disp", now)
+    from stoner import adapters
+    _prompt("disp", adapters.herdr_notice("disp", 1), now + 1)
+    assert guard.guarded(conn, "disp")
+    with conn:
+        guard.typed(conn, "disp", now + 2)
+    _prompt("disp", "1번으로 진행", now + 3)
+    assert guard.guarded(conn, "disp")
+    _prompt("disp", "직접 입력", now + 3 + guard.TYPED_SEC)  # 채널 답장 입력 뒤 시간이 지나면 사용자 입력
+    assert not guard.guarded(conn, "disp")
+
+
+def test_terminal_prompt_keeps_another_persons_guard():
+    """다른 사람의 요청 표시는 세션 단위 유지. relay 표시만 풀림."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        _relay_guarded(conn, "s1", now)
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', ?)", (now,))
+    _prompt("s1", "계속해", now + 1)
+    assert guard.peers_of(conn, "s1") == {"UBOB"}
