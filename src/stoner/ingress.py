@@ -43,6 +43,7 @@ RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
+WATCHED_SETTINGS += ("bug_repo",)  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec",
                      "run_buttons", "run_ai_explain")
 
@@ -155,6 +156,7 @@ HELP = {
           "· 그냥 보내기 → dispatcher 가 맡을 세션을 골라 넘김\n"
           "· /memo [티켓] 내용 → 메모함에 바로 남김\n"
           "· /memos → 열린 메모 목록\n"
+          "· /bug [설명] → 버그 제보 초안 (설명 없으면 최근 사건 고르기), [이슈 올리기] 를 눌러야 GitHub 이슈\n"
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
@@ -165,6 +167,7 @@ HELP = {
           "· plain text → the dispatcher picks a session and hands it off\n"
           "· /memo [ticket] text → saved to memos directly\n"
           "· /memos → open memos\n"
+          "· /bug [text] → bug report draft (no text: pick a recent incident), filed to GitHub only when you press [File issue]\n"
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
@@ -570,6 +573,12 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     if m.callback_id and not m.peer and net_inbox.is_button(m.text):  # agentnet 받은 메시지 승인·보내기 버튼
         toast, edit = net_inbox.answer_button(conn, m.text, now, ROLE, notice=m.reply_to_ext)
         return Routed("command", callback=toast, edit=edit)
+    from stoner import bugreport
+    if m.callback_id and not m.peer and bugreport.is_button(m.text):  # 버그 제보 초안 버튼 (bugreport.py)
+        if not direct.posted(conn, m.channel, m.reply_to_ext):
+            return Routed("command", callback=direct.t("stoner 가 올린 버튼이 아님"))
+        toast, edit = bugreport.answer_button(m.text, m.thread_ref)
+        return Routed("command", callback=toast, edit=edit)
     if m.callback_id and not m.peer and peer.is_button(m.text):  # 사람 간 메시지 승인·보내기 버튼
         toast, edit, block = peer.answer_button(conn, m.channel, m.text, now, ROLE)
         return Routed("command", callback=toast, edit=edit, block=block)
@@ -608,6 +617,9 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             source = f"{m.channel}:{m.external_id}" if memo.body_kind(rest) == "approved" else None
             mid = memo.add(conn, rest, now, author=None, ticket=ticket, source=source, by_user=True)
             return Routed("memo", memo_id=mid, reply=t("메모 #{id} 남김", id=mid))
+        if name == "bug":  # 초안 만들기·gh 올리기는 관리 루프가 (여기는 DB 트랜잭션 안이라 빨리 끝냄)
+            reply, buttons = bugreport.channel_command(conn, rest, m.thread_ref)
+            return Routed("command", reply=reply, buttons=buttons)
         if name == "memos":
             from stoner import memo
             rows = memo.find(conn)
@@ -1430,6 +1442,12 @@ def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> No
         log(f"run flush error: {type(e).__name__}: {e}")
 
 
+def bug_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
+    """채널 /bug·버튼·MCP bug_draft 가 남긴 요청 처리 (초안 만들기·요약 보내기·gh 올리기, bugreport.py)."""
+    from stoner import bugreport
+    bugreport.flush(conn, ch, now, log)
+
+
 def rotate_token(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
     """relay 기기 토큰을 ROTATE_EVERY 마다 새로 받음 (새긴 토큰이 오래 통하지 않게). 처음 보는 회차는 시각만 기록.
     받기 쪽 채널 객체는 옛 토큰이 유예 뒤 401 이 나면 키체인에서 다시 읽음."""
@@ -1529,7 +1547,10 @@ def _reply_direct(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
             send = getattr(ch, "send_buttons", None)
             try:
                 if r.buttons and send:
-                    send(m.thread_ref, r.reply, r.buttons)
+                    ext = send(m.thread_ref, r.reply, r.buttons)
+                    if conn is not None:  # 버튼 누름을 stoner 가 올린 버튼으로 확인하려고 (/bug 사건 고르기 등)
+                        from stoner import direct
+                        direct.record_post(conn, m.channel, ext, time.time())
                 else:
                     ch.reply(m.thread_ref, r.reply, m.external_id)
             except ChannelError as e:
@@ -1563,7 +1584,7 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                 settings_watch(conn, ch, state)
                 tm.stage("settings_watch")
                 for fn in (watch, account_watch, remote_flush, run_flush, flush_outbound, flush_peer, flush_net,
-                           sync_reactions, rotate_token):
+                           sync_reactions, rotate_token, bug_flush):
                     fn(conn, ch, now)
                     tm.stage(fn.__name__)
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
