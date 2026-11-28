@@ -169,7 +169,8 @@ def test_role_resolution_and_reply_goes_back_to_channel(conn, monkeypatch, capsy
     assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 1
     (thread, text, reply_ext), = ch.sent
     assert (thread, text, reply_ext) == ("55", "처리했음", "55:1")
-    assert ch.footers == [f"— 📮 dispatcher · disp · #{reply_id}"]  # 역할 이름 + 세션 ID 앞 8자로 서명
+    assert ch.footers == [f"— 📮 disp · #{reply_id}"]  # 📮(dispatcher) + 세션 ID 앞 8자 — 폰에서 한 줄에 들어가게
+    assert ingress._FOOTER_ID.search(ch.footers[0]).group(1) == reply_id  # 예비 답장 연결이 이 끝부분으로 찾음
     assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 0  # 두 번 보내지 않음
     # 사용자가 봇 답장에 다시 답장하면 같은 줄기로 이어짐
     (_, r2), = ingest(conn, ch, msg(2, "고마워", reply_to=f"55:{ch._next}"))
