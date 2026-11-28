@@ -154,6 +154,19 @@ def test_live_idle_session_tab_is_kept_even_if_its_last_worktree_goes(fake, cmux
     assert found["p1"].skip == found["S1"].skip == "살아 있는 세션 (끝난 뒤 닫음)"
 
 
+def test_herdr_pane_of_a_continued_session_is_kept_while_the_new_session_lives(fake):
+    """이어진 세션은 옛 ID 에 ended_at 이 찍히지만 herdr 는 pane 을 옛 ID 로 기억할 수 있음 → 이어진 세션이 살아 있으면 남김."""
+    add_session("s-old", 11, {WT: 5})
+    add_session("s-new", 12, {}, ended=False)
+    conn = store.connect()
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in = 's-new' WHERE session_id = 's-old'")
+    conn.close()
+    fake.panes = [herdr_pane("p1", cwd="/r", sid="s-old", status="idle")]
+    fake.fg = {"p1": ["claude"]}
+    assert worktree_tabs.find([WT])[0].skip == "살아 있는 세션 (끝난 뒤 닫음)"
+
+
 def test_cmux_ended_session_tab_is_kept_while_screen_shows_work_or_draft(fake, cmux):
     add_session("s-a", 21, {WT: 5})
     add_session("s-b", 31, {WT: 5})

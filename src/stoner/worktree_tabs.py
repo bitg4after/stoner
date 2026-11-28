@@ -60,7 +60,20 @@ def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], set[s
     asking = {r[0] for r in conn.execute(
         f"SELECT DISTINCT session_id FROM remote_ask WHERE state IN ({','.join('?' * len(OPEN_ASK_STATES))})",
         OPEN_ASK_STATES)}
-    live = {r[0] for r in conn.execute("SELECT session_id FROM agent_session WHERE ended_at IS NULL")}
+    # 이어진 세션(--fork-session 등)은 옛 ID 에 ended_at 이 찍히지만 herdr pane 은 옛 ID 를 기억할 수 있음
+    # → continued_in 을 따라가 마지막 세션이 살아 있으면 옛 ID 도 살아 있는 것으로 봄
+    rows_all = conn.execute("SELECT session_id, ended_at, continued_in FROM agent_session").fetchall()
+    nxt = {sid: cont for sid, _, cont in rows_all if cont}
+    open_ = {sid for sid, ended, _ in rows_all if ended is None}
+    live = set()
+    for sid, _, _ in rows_all:
+        cur, seen = sid, set()
+        while cur and cur not in seen:
+            if cur in open_:
+                live.add(sid)
+                break
+            seen.add(cur)
+            cur = nxt.get(cur)
     conn.close()
     by_session, by_pid = {}, {}
     for sid, path, pid in rows:
