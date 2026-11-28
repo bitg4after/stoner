@@ -202,6 +202,15 @@ Measured (Apple M4 Pro macOS, medians):
 
 Paths passed to Python (hook first record and revival, MCP `who` and `status`) take 5–40 ms longer, the cost of starting the Rust process first.
 
+## Reporting a problem
+
+stoner records errors and slow paths as *incidents* in `incidents.jsonl` in the data folder (hooks, MCP tools, listen, uncaught CLI errors; slow = hook ≥ 800 ms, MCP tool ≥ 3 s, one listen message or manage round ≥ 5 s — change with `incident_slow_hook_ms`, `incident_slow_mcp_ms`, `incident_slow_listen_ms`, 0 = off). `stoner doctor` lists the recent ones.
+
+- `stoner bug "what happened"` — builds a draft issue (version, commit, install kind, OS, Python, Rust native, agents, setting **names**, recent incidents, error lines from the logs), masks tokens, setting values, paths outside stoner, user/host names, emails, chat ids, wallets and ticket keys, saves it under `bug-drafts/` and shows a summary. Press `y` to file it with `gh`, `e` to edit the draft first. If an issue for the same incident exists you are offered a comment instead. Without `gh` (or not logged in) a prefilled issue form opens in the browser.
+- `stoner bug --incident <fingerprint>` — report one incident shown by `doctor`. `--dry-run` only writes the draft. Outside a terminal (agents, scripts) only the draft is written; filing always needs a person.
+- `stoner bug --list [-v]` — incidents grouped by fingerprint; `stoner bug --clear <fingerprint>` marks one resolved.
+- Descriptions that look like a security problem are not filed; follow [SECURITY.md](../SECURITY.md). `bug_repo` changes the target repo (default `bitg4after/stoner`).
+
 ## Operating systems
 
 - Core features (sync, status, top, report, clean, messages, memos, MCP) work on macOS and Linux

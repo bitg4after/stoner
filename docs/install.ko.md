@@ -202,6 +202,15 @@ stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--pa
 
 Python 에 넘기는 경로(hook 첫 기록·되살림, MCP `who`·`status`)는 Rust 시작 비용만큼 5~40ms 더 걸림.
 
+## 문제 제보
+
+stoner 는 오류와 느린 처리를 데이터 폴더의 `incidents.jsonl` 에 *사건* 으로 남김 (hook·MCP 도구·listen·처리 못 한 CLI 오류, 느림 = hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상 — `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` 로 조정, 0 이면 끔). `stoner doctor` 에 최근 사건이 보임.
+
+- `stoner bug "무슨 일이 있었나"` — 버전·커밋·설치 방식·OS·Python·Rust native·에이전트·설정 **키 이름**·최근 사건·로그의 오류 줄로 이슈 초안을 만들고, 토큰·설정값·stoner 밖 경로·사용자/호스트 이름·이메일·대화 ID·지갑·티켓 키를 가려 `bug-drafts/` 에 저장한 뒤 요약을 보여 줌. `y` 면 `gh` 로 등록, `e` 면 초안을 먼저 고침. 같은 사건의 이슈가 있으면 새로 만들지 않고 댓글을 제안. `gh` 가 없거나 로그인 안 됐으면 칸을 미리 채운 이슈 양식을 브라우저로 엶.
+- `stoner bug --incident <지문>` — `doctor` 에 보이는 사건 하나를 제보. `--dry-run` 은 초안만. 터미널이 아니면(에이전트·스크립트) 초안만 만들고, 등록은 늘 사람이 함.
+- `stoner bug --list [-v]` — 지문별로 묶은 사건, `stoner bug --clear <지문>` — 해결 표시.
+- 보안 문제로 보이는 설명은 등록하지 않음 — [SECURITY.md](../SECURITY.md) 를 따를 것. `bug_repo` 로 올릴 레포를 바꿈 (기본 `bitg4after/stoner`).
+
 ## 운영체제
 
 - 기본 기능(sync·status·top·report·clean·메시지·메모·MCP)은 macOS 와 Linux 에서 동작

@@ -1,0 +1,41 @@
+# stoner bug 가 만드는 본문 머리글과 아래 label 이 같아야 함 (tests/test_bugreport.py 가 확인)
+# The labels below must match the headings `stoner bug` writes (checked by tests/test_bugreport.py)
+name: 버그 제보 (Bug report)
+description: "가장 쉬운 방법: 터미널에서 stoner bug \"무슨 일\" — 환경·사건·로그를 가려서 채워 줌 / Easiest: run stoner bug \"what happened\""
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `stoner bug "무슨 일이 있었나"` 를 쓰면 아래 칸을 자동으로 채우고 비밀값·경로를 가립니다 (`stoner bug --incident <지문>` 은 `stoner doctor` 에 보이는 사건으로).
+        보안 문제는 여기에 올리지 말고 [SECURITY.md](../blob/main/SECURITY.md) 를 따라 주세요.
+        Running `stoner bug "what happened"` fills these fields with secrets and paths masked. Do not file security problems here — see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: 무슨 일이 있었나 (What happened)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 재현 방법 (Steps to reproduce)
+  - type: textarea
+    id: expected
+    attributes:
+      label: 기대한 동작 (Expected behavior)
+  - type: textarea
+    id: env
+    attributes:
+      label: 환경 (Environment)
+      description: "stoner bug --dry-run 이 만든 초안의 이 칸 / this section of the draft from stoner bug --dry-run"
+  - type: textarea
+    id: incidents
+    attributes:
+      label: 최근 사건 (Recent incidents)
+      description: "stoner bug --list -v"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 로그 (Logs)
+      description: "가린 뒤 붙여 넣기 / paste after masking (stoner log --file hook-errors)"

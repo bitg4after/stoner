@@ -26,12 +26,13 @@ from stoner import i18n, store
 _EN = {
     "[최근 사건 · {days}일]": "[recent incidents · {days} days]",
     "{n}회": "{n}x", "마지막 {ago} 전": "last {ago} ago", "재발": "recurred",
-    "자세히: stoner bug --list · 해결 표시: stoner bug --clear <지문>":
-        "details: stoner bug --list · mark resolved: stoner bug --clear <fingerprint>",
+    "자세히: stoner bug --list · 제보: stoner bug --incident <지문> · 해결 표시: stoner bug --clear <지문>":
+        "details: stoner bug --list · report: stoner bug --incident <fingerprint> · mark resolved: stoner bug --clear <fingerprint>",
     "최근 {days}일 사건 없음": "no incidents in the last {days} days",
     "지문 {fp} 해결 표시": "marked {fp} resolved",
     "모르는 지문: {fp}": "unknown fingerprint: {fp}",
     "처음 {first} · 마지막 {last} · {n}회": "first {first} · last {last} · {n}x",
+    "제보됨 {url}": "reported {url}",
     "느림": "slow", "오류": "error", "hook 실패": "hook failure",
     "hook 1회가 이보다 오래 걸리면 느림 사건으로 기록 (밀리초, 0 이면 끔)":
         "record a slow incident when one hook run takes longer than this (ms, 0 = off)",
@@ -273,6 +274,11 @@ def clear(fp: str, now: float | None = None) -> bool:
     return True
 
 
+def mark_reported(fp: str, url: str, now: float | None = None) -> None:
+    """이 지문을 이슈로 제보함 (doctor·목록에 표시)."""
+    _append({"ts": round(time.time() if now is None else now, 3), "kind": "reported", "fp": fp, "url": url})
+
+
 # ---------------------------------------------------------------- 읽기
 
 _NORM = (
@@ -338,6 +344,7 @@ class Group:
     latest: dict = field(default_factory=dict)
     cleared_at: float = 0.0
     recurred: bool = False
+    reported: str = ""
 
 
 def _title(rec: dict) -> str:
@@ -354,7 +361,11 @@ def summarize(days: float = DAYS, now: float | None = None) -> list[Group]:
     """지문별로 묶음. 해결 표시 뒤에 없던 것은 빠지고, 해결 표시 뒤에 다시 난 것은 recurred. 마지막 시각이 최근인 순."""
     groups: dict[str, Group] = {}
     cleared: dict[str, float] = {}
+    reported: dict[str, str] = {}
     for rec in read(days, now):
+        if rec.get("kind") == "reported":
+            reported[rec.get("fp", "")] = rec.get("url", "")
+            continue
         if rec.get("kind") == "cleared":
             cleared[rec.get("fp", "")] = float(rec["ts"])
             g = groups.get(rec.get("fp", ""))
@@ -370,6 +381,9 @@ def summarize(days: float = DAYS, now: float | None = None) -> list[Group]:
         g.last, g.latest, g.title = ts, rec, _title(rec)
         if fp in cleared:
             g.recurred = True
+    for fp, url in reported.items():
+        if fp in groups:
+            groups[fp].reported = url
     return sorted((g for g in groups.values() if g.count), key=lambda g: g.last, reverse=True)
 
 
@@ -392,10 +406,12 @@ def doctor_lines(days: int = DAYS, limit: int = 5, now: float | None = None) -> 
         tags = [t("{n}회", n=g.count), t("마지막 {ago} 전", ago=_ago(now - g.last))]
         if g.recurred:
             tags.append(t("재발"))
+        if g.reported:
+            tags.append(t("제보됨 {url}", url="#" + g.reported.rsplit("/", 1)[-1]))
         out.append(f"  ✗ {g.title}  ({' · '.join(tags)}) [{g.fp}]")
     if len(groups) > limit:
         out.append(f"  … +{len(groups) - limit}")
-    out.append("  " + t("자세히: stoner bug --list · 해결 표시: stoner bug --clear <지문>"))
+    out.append("  " + t("자세히: stoner bug --list · 제보: stoner bug --incident <지문> · 해결 표시: stoner bug --clear <지문>"))
     return out
 
 
@@ -412,7 +428,8 @@ def list_text(days: int = DAYS, verbose: bool = False, now: float | None = None)
     for g in groups:
         out.append(f"[{g.fp}] {g.title}")
         out.append("    " + t("처음 {first} · 마지막 {last} · {n}회", first=_when(g.first), last=_when(g.last), n=g.count)
-                   + (f" · {t('재발')}" if g.recurred else ""))
+                   + (f" · {t('재발')}" if g.recurred else "")
+                   + (f" · {t('제보됨 {url}', url=g.reported)}" if g.reported else ""))
         if verbose and g.latest.get("trace"):
             out.extend("    " + line for line in scrub(g.latest["trace"]).rstrip().splitlines()[-12:])
     return "\n".join(out)
