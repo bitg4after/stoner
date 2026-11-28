@@ -11,6 +11,24 @@ stoner records tickets, worktrees, agent sessions, PR status and their history i
 
 Running several Claude Code and Codex sessions on several tickets at once made the work faster, but keeping track of that work got harder.
 
+You keep working the way you do — stoner follows along and keeps the record.
+
+```mermaid
+flowchart LR
+  dev["Developer"]
+  agents["Claude Code · Codex sessions"]
+  stoner[("stoner<br/>SQLite SSOT")]
+  code["git · GitHub · tickets"]
+  views["top · status · report"]
+  phone["Phone<br/>Telegram · Slack"]
+  dev -->|"instructs directly, as usual"| agents
+  agents -->|"hooks record sessions,<br/>worktrees, PRs, messages"| stoner
+  code -->|sync| stoner
+  stoner --> views
+  stoner <-->|"notices · buttons · requests"| phone
+  stoner -->|"handoffs · dispatcher"| agents
+```
+
 | Problem | What stoner does |
 |---|---|
 | **Lost track.** Which ticket is how far along (merged? released?), and which open session is on which ticket and worktree | Agent hooks record sessions, worktrees and PRs; `stoner sync` brings in git, GitHub and ticket (Jira or GitHub Issues) state. See it per ticket and per session in `stoner top` / `stoner status` |
