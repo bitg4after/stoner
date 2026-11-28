@@ -48,6 +48,7 @@ FILE = "incidents.jsonl"
 MAX_BYTES = 1024 * 1024
 TRACE_MAX = 4000            # traceback 은 끝부분만 (가장 안쪽 프레임이 끝에 있음)
 MSG_MAX = 500
+SENT_MAX = 500              # 프로세스 안 throttle 기록 상한 (넘으면 지난 것부터 비움)
 THROTTLE_SEC = 60           # 같은 프로세스에서 같은 지문은 이 간격에 한 줄만 (listen·MCP 같은 오래 사는 프로세스의 폭주 방지)
 SLOW_FLOOR_MS = 200         # 이보다 빠르면 기준값(설정)을 읽지도 않음 — hook 의 평소 경로에 비용 0
 DAYS = 7
@@ -78,22 +79,47 @@ _WALLET = re.compile(r"\b0x([0-9a-fA-F]{4})[0-9a-fA-F]{32,}([0-9a-fA-F]{4})\b")
 _UUID = re.compile(r"\b([0-9a-f]{4})[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 # 티켓 키 (회사·프로젝트 이름이 드러남). 표준·인코딩 이름은 남김
 _TICKET = re.compile(r"\b(?!(?:UTF|ISO|SHA|RFC|CVE|TLS|HTTP|X|PEP|GPT|EUC|CP)-)[A-Z][A-Z0-9]{1,9}-\d+\b")
-# chat_id=123, "chat_id": -100123 꼴 (텔레그램 대화·사용자 ID)
+# chat_id=123, "chat_id": -100123 꼴 (텔레그램 대화·사용자 ID) + 단독으로 나온 텔레그램 그룹 ID(-100…)
 _CHAT = re.compile(r"((?:chat|user|from|author)_?id[\s\"':=]{1,4})-?\d{5,}", re.I)
-# 경로: 앞이 단어·점·콜론·슬래시가 아닌 / 로 시작 (URL 경로는 호스트 뒤라 안 걸림)
-_PATH = re.compile(r"(?<![\w.:/~>-])(?:~|/)(?:[^\s'\"<>:,()\[\]{}]+/)*[^\s'\"<>:,()\[\]{}/]+")
+_GROUP_ID = re.compile(r"(?<![\w-])-100\d{8,}\b")
+# channels.redact 가 모르는 토큰 모양: GitHub·Anthropic·OpenAI·AWS 키, JWT, Bearer/Basic, key=value 꼴 비밀값
+_TOKENS = (
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[토큰 가림]"),
+    (re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}"), "[토큰 가림]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[토큰 가림]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[토큰 가림]"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}"), r"\1 [가림]"),
+    (re.compile(r"(?i)(?<![a-z0-9])((?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|password|passwd|"
+                r"pwd|secret|token|authorization|auth)[\"']?\s*[=:]\s*[\"']?)(?!\[)[^\s\"',;&]+"), r"\1[가림]"),
+)
+_SEG = r"[^\s'\"<>:,()\[\]{}]"
+_SEG_NS = r"[^\s'\"<>:,()\[\]{}/]"
+# 따옴표 안 절대 경로 (traceback 의 File "…" 등, 공백이 있어도 통째로)
+_QUOTED_PATH = re.compile(r"([\"'])((?:~|/)[^\"'\n]*/[^\"'\n]*)\1")
+# file: 주소 속 경로
+_FILE_URL = re.compile(r"\bfile:(?://)?((?:~|/)" + _SEG + r"+)")
+# 홈 아래 경로는 공백이 든 폴더 이름도 이어서 봄 (My Documents 등). 뒤 낱말까지 먹어도 남는 건 마지막 조각뿐이라 새지 않음
+_HOME_PATH = re.compile(r"(?<![\w.:/~<>-])(?:~|/Users|/home)/" + _SEG + r"+(?: " + _SEG_NS + r"+)*"
+                        r"(?:/" + _SEG + r"+(?: " + _SEG_NS + r"+)*)*")
+# 경로: 앞이 단어·점·콜론·슬래시·<·> 가 아닌 / 로 시작 (URL 경로는 호스트 뒤, 닫는 태그 </x> 는 < 뒤라 안 걸림)
+_PATH = re.compile(r"(?<![\w.:/~<>-])(?:~|/)(?:" + _SEG + r"+/)*" + _SEG_NS + r"+")
+# 상대 경로 (조각 3개 이상: PycharmProjects/<레포>/src/a.py). stoner/… 는 stoner 안 경로라 남김. URL 은 / 뒤라 안 걸림
+_REL_PATH = re.compile(r"(?<![\w.:/~<>@-])(?!stoner/)[\w.-]+(?:/[\w.-]+){2,}")
+
+
+def _short(raw: str) -> str:
+    p = raw.replace("~", str(Path.home()), 1) if raw.startswith("~") else raw
+    if p.startswith("/"):
+        try:
+            return f"stoner/{Path(p).resolve(strict=False).relative_to(_PKG)}"
+        except (ValueError, OSError, RuntimeError):
+            pass
+    name = raw.rstrip("/").rsplit("/", 1)[-1]
+    return f"<path>/{name}" if name else "<path>"
 
 
 def _short_path(m: re.Match) -> str:
-    raw = m.group(0)
-    p = raw.replace("~", str(Path.home()), 1) if raw.startswith("~") else raw
-    try:
-        rel = Path(p).resolve(strict=False).relative_to(_PKG)
-        return f"stoner/{rel}"
-    except (ValueError, OSError, RuntimeError):
-        pass
-    name = raw.rsplit("/", 1)[-1]
-    return f"<path>/{name}" if name else "<path>"
+    return _short(m.group(0))
 
 
 def _identity() -> list[str]:
@@ -109,17 +135,25 @@ def _identity() -> list[str]:
 
 
 def scrub(text: str, secrets: tuple[str, ...] = ()) -> str:
-    """사건·제보에 넣기 전에 가림: 토큰·URL 속 키(channels.redact), 알려진 비밀값(정확히 일치), 경로(stoner 안은 상대 경로,
-    밖은 파일 이름만), 이메일, 대화·사용자 ID, 지갑·긴 hex, 티켓 키, 세션 UUID, OS 사용자명·호스트명."""
+    """사건·제보에 넣기 전에 가림: 토큰·URL 속 키(channels.redact + GitHub·Anthropic·OpenAI·AWS 키·JWT·Bearer·key=value),
+    알려진 비밀값(정확히 일치), 경로(따옴표 안·file:·공백 든 홈 경로·상대 경로 포함, stoner 안은 상대 경로, 밖은 파일 이름만),
+    이메일, 대화·사용자·그룹 ID, 지갑·긴 hex, 티켓 키, 세션 UUID, OS 사용자명·호스트명."""
     from stoner.channels import redact
     if not text:
         return text
     for s in sorted((s for s in secrets if s and len(s) >= 6), key=len, reverse=True):
         text = text.replace(s, "[가림]")
     text = redact(text)
+    for rx, rep in _TOKENS:
+        text = rx.sub(rep, text)
     text = _EMAIL.sub("<email>", text)
+    text = _QUOTED_PATH.sub(lambda m: m.group(1) + _short(m.group(2)) + m.group(1), text)
+    text = _FILE_URL.sub(lambda m: "file:" + _short(m.group(1)), text)
+    text = _HOME_PATH.sub(_short_path, text)
     text = _PATH.sub(_short_path, text)
+    text = _REL_PATH.sub(_short_path, text)
     text = _CHAT.sub(r"\1<id>", text)
+    text = _GROUP_ID.sub("<chat>", text)
     text = _WALLET.sub(r"0x\1…\2", text)
     text = _UUID.sub(r"\1…", text)
     text = _TICKET.sub("<ticket>", text)
@@ -139,20 +173,29 @@ def _version() -> str:
 
 
 def _append(rec: dict) -> None:
+    """한 줄 append. 파일에 flock 을 잡고 크기를 본 뒤 돌림 → 두 프로세스가 동시에 돌려 .1 을 덮어 기록을 잃지 않음
+    (Rust hook 도 같은 방식). 기다리는 동안 다른 프로세스가 돌렸으면 새 파일을 열어 씀."""
+    import fcntl
     try:
         p = path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if p.stat().st_size > MAX_BYTES:
-                os.replace(p, p.with_name(FILE + ".1"))
-        except FileNotFoundError:
-            pass
-        line = json.dumps(rec, ensure_ascii=False) + "\n"
-        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(fd, line.encode())
-        finally:
-            os.close(fd)
+        line = (json.dumps(rec, ensure_ascii=False) + "\n").encode()
+        for _ in range(3):
+            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    if os.fstat(fd).st_ino != os.stat(p).st_ino:
+                        continue
+                except FileNotFoundError:
+                    continue
+                if os.fstat(fd).st_size > MAX_BYTES:
+                    os.replace(p, p.with_name(FILE + ".1"))
+                    continue  # 잠근 채 돌렸으니 다음 회차에 새 파일을 만들어 씀
+                os.write(fd, line)  # 한 줄을 write 한 번에 (O_APPEND → 줄이 섞이지 않음)
+                return
+            finally:
+                os.close(fd)
     except Exception:
         pass
 
@@ -161,8 +204,28 @@ def _throttled(rec: dict, now: float) -> bool:
     fp = fingerprint(rec)
     if now - _sent.get(fp, 0) < THROTTLE_SEC:
         return True
+    if len(_sent) > SENT_MAX:  # 오래 사는 프로세스(listen·MCP)에서 계속 커지지 않게
+        for k in [k for k, v in _sent.items() if now - v >= THROTTLE_SEC]:
+            del _sent[k]
     _sent[fp] = now
     return False
+
+
+def _first_today(fp: str, now: float) -> bool:
+    """이 지문의 traceback 을 오늘 처음 남기는지 (데이터 폴더의 작은 표시 파일). 매번 실패하는 hook 이 5KB 짜리
+    traceback 으로 파일을 금방 채워 다른 사건을 밀어내지 않게, 같은 지문은 하루 한 번만 traceback 을 남김."""
+    try:
+        mark = path().parent / "incidents.seen" / fp
+        try:
+            if now - mark.stat().st_mtime < 86400:
+                return False
+        except FileNotFoundError:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        os.utime(mark, (now, now))
+        return True
+    except OSError:
+        return True
 
 
 def _frame(tb) -> str:
@@ -188,10 +251,12 @@ def record_exc(where: str, exc: BaseException | None = None, now: float | None =
         now = time.time() if now is None else now
         trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         rec = {"ts": round(now, 3), "kind": "error", "where": where, "type": type(exc).__name__,
-               "frame": _frame(exc.__traceback__), "msg": scrub(str(exc))[:MSG_MAX],
-               "trace": scrub(trace)[-TRACE_MAX:], "ver": _version(), "pid": os.getpid()}
-        if not _throttled(rec, now):
-            _append(rec)
+               "frame": _frame(exc.__traceback__), "msg": scrub(str(exc))[:MSG_MAX], "ver": _version(), "pid": os.getpid()}
+        if _throttled(rec, now):
+            return
+        if _first_today(fingerprint(rec), now):
+            rec["trace"] = scrub(trace)[-TRACE_MAX:]
+        _append(rec)
     except Exception:
         pass
 
@@ -345,6 +410,7 @@ class Group:
     cleared_at: float = 0.0
     recurred: bool = False
     reported: str = ""
+    trace: str = ""             # 가장 최근에 남은 traceback (같은 지문은 하루 한 번만 남김)
 
 
 def _title(rec: dict) -> str:
@@ -379,6 +445,8 @@ def summarize(days: float = DAYS, now: float | None = None) -> list[Group]:
             g.first = ts
         g.count += 1
         g.last, g.latest, g.title = ts, rec, _title(rec)
+        if rec.get("trace"):
+            g.trace = rec["trace"]
         if fp in cleared:
             g.recurred = True
     for fp, url in reported.items():
@@ -430,6 +498,6 @@ def list_text(days: int = DAYS, verbose: bool = False, now: float | None = None)
         out.append("    " + t("처음 {first} · 마지막 {last} · {n}회", first=_when(g.first), last=_when(g.last), n=g.count)
                    + (f" · {t('재발')}" if g.recurred else "")
                    + (f" · {t('제보됨 {url}', url=g.reported)}" if g.reported else ""))
-        if verbose and g.latest.get("trace"):
-            out.extend("    " + line for line in scrub(g.latest["trace"]).rstrip().splitlines()[-12:])
+        if verbose and g.trace:
+            out.extend("    " + line for line in scrub(g.trace).rstrip().splitlines()[-12:])
     return "\n".join(out)

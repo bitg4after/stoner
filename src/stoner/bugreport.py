@@ -161,7 +161,7 @@ def _incident_text(groups: list[incident.Group]) -> str:
         out.append(f"- `{g.fp}` {g.title} — {g.count}x, "
                    f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(g.first))} → "
                    f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(g.last))}" + (" (recurred)" if g.recurred else ""))
-        trace = g.latest.get("trace")
+        trace = g.trace
         if trace:
             lines = incident.scrub(trace).rstrip().splitlines()[-TRACE_LINES:]
             out.append("  ```\n" + "\n".join("  " + x for x in lines) + "\n  ```")
