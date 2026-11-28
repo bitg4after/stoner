@@ -41,6 +41,7 @@ Security of buttons and of requests from other people: [security](security.md). 
 - It does not do the work itself: new work goes to a new working session (`--to new`), follow-ups go to the session already on that work
 - Replies go back to the same thread (`stoner send --reply`); replies, questions and notices from other sessions are summarized there too
 - Deleting, pushing, merging, ticket changes, spending money or publishing are confirmed with you on the channel first
+- Its channel messages are signed `— 📮 <first 8 chars of session ID> · #<message ID>`
 - There is only one dispatcher; `stoner watchdog` offers to replace it if it gets stuck
 
 Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).
