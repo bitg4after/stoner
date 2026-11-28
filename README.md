@@ -26,13 +26,10 @@ stoner is a small system that runs **next to** your coding agents (Claude Code, 
 ```mermaid
 flowchart LR
   dev["Developer<br/>[person]"]:::person
+  agents["Coding agents<br/>Claude Code · Codex"]:::ext
   stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
-  subgraph sessions["Agent sessions"]
-    disp["📮 dispatcher<br/>takes requests in"]:::disp
-    agents["Coding agents<br/>Claude Code · Codex"]:::ext
-  end
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["Channels<br/>e.g. Telegram, Slack"]:::ext
   term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
   chain["EVM chain<br/>agentnet, optional"]:::ext
 
@@ -44,14 +41,27 @@ flowchart LR
   stoner -->|"reads state"| code
   stoner -->|"opens sessions"| term
   stoner <-->|envelopes| chain
-  stoner -->|"forwards requests"| disp
-  disp -->|"hands out work"| agents
   classDef person fill:#08427b,stroke:#052e56,color:#fff
   classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+```
+
+A request sent from your phone:
+
+```mermaid
+%%{init: {"flowchart": {"curve": "linear"}}}%%
+flowchart LR
+  chat["Channel<br/>request from your phone"]:::ext
+  listen["<b>stoner</b><br/>listen"]:::sys
+  disp["📮 dispatcher<br/>takes the request"]:::disp
+  work["Working sessions ×N<br/>Claude Code · Codex"]:::ext
+  sum["📮 dispatcher<br/>sums up the results"]:::disp
+  back["Channel<br/>reply in the same thread"]:::ext
+  chat -->|request| listen -->|forward| disp -->|"handoff<br/>(--to new)"| work -->|results| sum -->|reply| back
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef disp fill:#b45309,stroke:#7c3a06,color:#fff
-  style sessions fill:transparent,stroke:#8a8a8a,stroke-width:1.5px,stroke-dasharray:4 3
 ```
 
 ### The parts

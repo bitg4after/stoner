@@ -26,13 +26,10 @@ stoner 는 내 PC 에서 코딩 에이전트(Claude Code·Codex) **옆에서** �
 ```mermaid
 flowchart LR
   dev["개발자<br/>[사람]"]:::person
+  agents["코딩 에이전트<br/>Claude Code · Codex"]:::ext
   stoner["<b>stoner</b><br/>에이전트 작업의 로컬 SSOT"]:::sys
-  subgraph sessions["에이전트 세션"]
-    disp["📮 dispatcher<br/>요청 접수창구"]:::disp
-    agents["코딩 에이전트<br/>Claude Code · Codex"]:::ext
-  end
   code["git · GitHub · Jira"]:::ext
-  chat["Telegram · Slack"]:::ext
+  chat["채널<br/>Telegram · Slack …"]:::ext
   term["터미널 도구<br/>cmux · herdr · tmux …"]:::ext
   chain["EVM 체인<br/>agentnet, 선택"]:::ext
 
@@ -44,14 +41,27 @@ flowchart LR
   stoner -->|"상태 읽기"| code
   stoner -->|"세션 열기"| term
   stoner <-->|봉투| chain
-  stoner -->|"요청 전달"| disp
-  disp -->|"일 나눠 주기"| agents
   classDef person fill:#08427b,stroke:#052e56,color:#fff
   classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
   classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef box fill:#438dd5,stroke:#2e6295,color:#fff
+```
+
+폰에서 보낸 요청 한 건의 흐름:
+
+```mermaid
+%%{init: {"flowchart": {"curve": "linear"}}}%%
+flowchart LR
+  chat["채널<br/>폰에서 요청"]:::ext
+  listen["<b>stoner</b><br/>listen"]:::sys
+  disp["📮 dispatcher<br/>요청 접수"]:::disp
+  work["작업 세션 ×N<br/>Claude Code · Codex"]:::ext
+  sum["📮 dispatcher<br/>결과 요약"]:::disp
+  back["채널<br/>같은 스레드로 회신"]:::ext
+  chat -->|요청| listen -->|전달| disp -->|"handoff<br/>(--to new)"| work -->|결과| sum -->|회신| back
+  classDef sys fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#8a8a8a,stroke:#6b6b6b,color:#fff
   classDef disp fill:#b45309,stroke:#7c3a06,color:#fff
-  style sessions fill:transparent,stroke:#8a8a8a,stroke-width:1.5px,stroke-dasharray:4 3
 ```
 
 ### 구성 요소
