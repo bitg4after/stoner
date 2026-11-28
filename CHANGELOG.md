@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 ### Added
+- Run approval conversation: approval posts (script runs and risky permission prompts) get `[✅ Run][❌ Deny]` buttons — same checks as typing the code plus the button's own post and a one-time in-memory nonce; high risk needs a second `[⚠️ Really run]` press; typing the code still works; off with `run_buttons off`. A stoner rule summary (what runs, risk low/medium/high, impact and whether it can be undone; from the command text only) heads the post, and the agent's summary is shown as "agent's claim (unverified)". An AI reference note follows as a separate post (no buttons, no effect on approval; input is the raw command only; flags when it calls a high-risk command safe; needs an approved `summarizer`; off with `run_ai_explain off`) ([user-run](docs/spec/user-run-v1.md#승인-대화-버튼규칙-요약ai-참고-설명))
 - Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, removed after it is handled; commands with secret-looking values are excluded) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### Fixed
@@ -181,7 +182,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner scan` without `--json` always crashed with `UnboundLocalError` (a loop variable shadowed the translation function `t`)
 
 ### Changed
-- `/run` code messages are easier to copy on a phone: the run, allow and deny commands each go in their own code block holding only the command (Telegram's copy button on the block copies just the command). Still no approval button — the code must be typed or pasted
+- `/run` code messages are easier to copy on a phone: the run, allow and deny commands each go in their own code block holding only the command (Telegram's copy button on the block copies just the command).
 
 ## [0.1.1] - 2026-11-06
 

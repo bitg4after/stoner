@@ -43,7 +43,8 @@ RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
-WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec")
+WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec",
+                     "run_buttons", "run_ai_explain")
 
 _EN = {
     "agentnet 실패: {err}": "agentnet failed: {err}",
@@ -420,6 +421,7 @@ class Routed:
     callback: str | None = None # 버튼 누른 사람에게 보일 짧은 글
     edit: str | None = None     # 버튼 메시지를 이 본문으로 바꾸고 버튼을 내림
     buttons: list = field(default_factory=list)  # reply 에 달 버튼 줄 (직접 연결·사람 간 메시지 승인 버튼)
+    edit_buttons: list = field(default_factory=list)  # edit 할 때 내리지 않고 바꿔 달 버튼 줄 (승인 대화 2단계 확인, userrun.py)
     block: str | None = None    # relay 받는 사람 정책에서 막을 사람 (사람 간 메시지 [차단])
     run: object | None = None   # 코드가 맞은 사용자 승인 실행 (userrun.Pin). 메모리로만 넘김 → step 이 실행 스레드로
 
@@ -537,7 +539,8 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     from stoner import userrun
     # 사용자 승인 원격 실행 (userrun.py): 다른 분류·우편함·dispatcher 보다 먼저. 여기서 끝난 말은 모델 쪽으로 넘어가지 않음
     if hit := userrun.channel_command(conn, m, now):
-        return Routed("command", reply=hit.reply, run=hit.claim)
+        return Routed("command", reply=hit.reply, run=hit.claim, callback=hit.callback, edit=hit.edit,
+                      edit_buttons=hit.buttons)
     allowed = allowed_users(conn, m.channel)
     # peer: relay 가 받는 사람의 허용 목록으로 이미 확인한 다른 사람의 말. 사용자가 승인하기 전에는 보관만 함 (peer.py)
     if not m.private or (m.author_id not in allowed and not m.peer):
@@ -1496,7 +1499,10 @@ def _reply_direct(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             if r.edit and m.reply_to_ext and (edit := getattr(ch, "edit_message", None)):
                 try:
-                    edit(m.thread_ref, m.reply_to_ext, r.edit)
+                    if r.edit_buttons:
+                        edit(m.thread_ref, m.reply_to_ext, r.edit, buttons=r.edit_buttons)
+                    else:
+                        edit(m.thread_ref, m.reply_to_ext, r.edit)
                 except ChannelError as e:
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             if r.reply:

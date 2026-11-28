@@ -21,10 +21,11 @@ remote.py 는 위험 분류(삭제·push·권한·비밀값 등)에 걸린 권�
   끝내 못 고치면 승인 대화에 직접 지우라고 알림"""
 import json
 import re
+import time
 import secrets
 from dataclasses import dataclass, field
 
-from stoner import i18n, store
+from stoner import i18n, runsummary, store
 from stoner.channels import ChannelError, split_text
 
 _EN = {
@@ -33,6 +34,8 @@ _EN = {
     "실행할 명령 (에이전트 설명은 뺌):": "Command to run (agent description omitted):",
     "명령 (이어서 {i}/{n}):": "Command (continued {i}/{n}):",
     "위 명령을 확인한 뒤 아래 명령 하나를 복사해 이 대화에 입력": "After checking the command above, copy one command below and send it here",
+    "위 명령·요약을 확인한 뒤 [✅ 실행]·[❌ 거부] 를 누르거나 아래 명령 하나를 복사해 이 대화에 입력":
+        "After checking the command and summary above, press [✅ Run] or [❌ Deny], or copy one command below and send it here",
     "허용:": "allow:", "거부:": "deny:",
     "만료 {at} · 화면에 그 확인 창이 그대로 있을 때만 키를 넣음":
         "expires {at} · keys are typed only while that prompt is still on screen",
@@ -85,7 +88,11 @@ class Ask:
     thread_ref: str              # 승인 전용 대화
     expires_at: float
     external_id: str | None = None   # 코드 글
-    posts: list[str] = field(default_factory=list)  # 명령 글들
+    posts: list[str] = field(default_factory=list)  # 명령 글들 (AI 참고 설명 글 포함)
+    nonce: str | None = field(default=None, repr=False)  # 버튼의 1회용 값 (메모리에만, 2단계 확인 때 바뀜)
+    armed: bool = False              # 위험도 높음: [✅ 실행] 을 한 번 눌러 [⚠️ 정말 실행] 을 기다리는 중
+    level: str = runsummary.LOW
+    post: str = field(default="", repr=False)  # 코드 글 본문
 
 
 _asks: dict[str, Ask] = {}       # token → Ask (이 listen 프로세스 메모리에만)
@@ -217,12 +224,19 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
         _state.update(crowd_ok_at=now, crowd_at=now)
         ask = Ask(row["token"], _new_code(), cfg.channel, cfg.chat, row["created_at"] + remote.ttl(conn))
         _asks[ask.token] = ask  # 보내는 사이 다른 코드와 겹치지 않게 먼저 잡아 둠
+    summary = runsummary.analyze(row["command"])
+    ask.level = summary.level
     head = [t("🔐 위험 권한 확인 · {name}", name=remote._name(conn, row["session_id"])),
-            remote.t("도구: {tool}", tool=row["tool_name"]), t("위험 분류: {kind}", kind=remote.t(row["danger"]))]
+            remote.t("도구: {tool}", tool=row["tool_name"]), t("위험 분류: {kind}", kind=remote.t(row["danger"])),
+            *runsummary.lines(summary)]
     parts = split_text(row["command"], userrun.PART) or [""]  # eligible: 가릴 것이 없는 명령만 → 원문 그대로
     posts = ["\n".join([*head, "", t("실행할 명령 (에이전트 설명은 뺌):"), remote._fence(parts[0])])]
     posts += [t("명령 (이어서 {i}/{n}):", i=i, n=len(parts)) + "\n" + remote._fence(p) for i, p in enumerate(parts[1:], 2)]
-    code = "\n".join([t("위 명령을 확인한 뒤 아래 명령 하나를 복사해 이 대화에 입력"),
+    use_buttons = userrun.buttons_on(conn) and bool(getattr(ch, "send_buttons", None))
+    if use_buttons:
+        ask.nonce = userrun.new_nonce()
+    code = "\n".join([t("위 명령·요약을 확인한 뒤 [✅ 실행]·[❌ 거부] 를 누르거나 아래 명령 하나를 복사해 이 대화에 입력") if use_buttons
+                      else t("위 명령을 확인한 뒤 아래 명령 하나를 복사해 이 대화에 입력"),
                       t("허용:"), userrun.copyable(f"/run {ask.code}"), t("거부:"), userrun.copyable(f"/run no {ask.code}"),
                       t("만료 {at} · 화면에 그 확인 창이 그대로 있을 때만 키를 넣음", at=userrun._clock(ask.expires_at))])
     try:
@@ -232,7 +246,9 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
                 raise ChannelError("no message id")
             ask.posts.append(ext)
             _remember(conn, ask)  # 올리는 중에 listen 이 죽어도 다음에 지울 수 있게
-        ask.external_id = ch.reply(ask.thread_ref, code, None)
+        ask.post = code
+        ask.external_id = userrun.post_code(ch, ask.thread_ref, code,
+                                            userrun.approve_buttons("a", ask.token, ask.nonce) if ask.nonce else None)
     except ChannelError as e:
         with _lock():
             _asks.pop(ask.token, None)
@@ -241,6 +257,8 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
         return False
     _remember(conn, ask)
     log(f"risky ask {row['token']} → 승인 전용 대화")
+    from stoner import explain  # 승인 글 다음 별도 글 (다음 flush 에 아직 열려 있으면 올림)
+    explain.start(conn, "a", ask.token, row["command"], runsummary.high(summary), log=log)
     return True
 
 
@@ -257,6 +275,39 @@ def check(code: str, now: float, explicit: bool) -> str | None:
     if ok_at is None or now - ok_at > CROWD_FRESH:
         return t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 입력 (코드는 그대로)")
     return None
+
+
+def crowd_fresh(now: float) -> bool:
+    """최근(CROWD_FRESH) 승인 대화 인원 2명을 확인했는지 (버튼·코드 입력 때)."""
+    with _lock():
+        ok_at = _state["crowd_ok_at"]
+    return ok_at is not None and now - ok_at <= CROWD_FRESH
+
+
+def press(conn, m, cfg, token: str, nonce: str, act: str, now: float, tap):
+    """승인 대화 버튼 (userrun._press 가 사용자·대화 검증을 마친 뒤 부름). userrun.Hit."""
+    import hmac
+    from stoner import userrun
+    with _lock():
+        ask = _asks.get(token)
+        if (ask is None or not ask.nonce or not hmac.compare_digest(ask.nonce, nonce) or not m.reply_to_ext
+                or m.reply_to_ext != ask.external_id or (act == "Y") != ask.armed and act != "n"):
+            return tap(t("이미 처리됐거나 만료된 버튼"), m)
+    if act != "n" and not crowd_fresh(now):
+        return tap(t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름"), m)
+    if act == "y" and ask.level == runsummary.HIGH:
+        with _lock():
+            ask.nonce, ask.armed = userrun.new_nonce(), True
+            buttons = userrun.approve_buttons("a", ask.token, ask.nonce, armed=True)
+        return userrun.Hit(None, callback=t("위험도 높음 — 한 번 더 확인"), edit=userrun.armed_text(ask.post), buttons=buttons)
+    with _lock():
+        if _asks.get(token) is not ask:
+            return tap(t("이미 처리됐거나 만료된 버튼"), m)
+        del _asks[token]
+    deny = act == "n"
+    userrun._log(f"risky ask {ask.token} {'거부' if deny else '허용'} (버튼): {m.channel}:{m.author_id} ({m.external_id})")
+    text = answer(conn, m.channel, cfg.chat, ask, deny, now, edit_code=False)
+    return userrun.Hit(None, callback=text[:200], edit=text)
 
 
 def take(code: str) -> Ask | None:
@@ -278,8 +329,8 @@ def restart_grace(now: float) -> str | None:
     return None
 
 
-def answer(conn, channel: str, chat: str, ask: Ask, deny: bool, now: float) -> str:
-    """꺼낸 코드로 확인 창에 답함. 회신할 글."""
+def answer(conn, channel: str, chat: str, ask: Ask, deny: bool, now: float, edit_code: bool = True) -> str:
+    """꺼낸 코드로 확인 창에 답함. 회신할 글. edit_code=False: 코드 글은 부른 쪽이 바로 고침 (버튼)."""
     from stoner import remote
     rows = remote._rows(conn, "token = ?", (ask.token,))
     row = rows[0] if rows else None
@@ -293,7 +344,7 @@ def answer(conn, channel: str, chat: str, ask: Ask, deny: bool, now: float) -> s
     name = remote._name(conn, row["session_id"]) if row else ask.token[:8]
     text = t("{name}: {result}", name=name, result=result)
     with _lock():
-        _retired.append((ask, text, t("처리됨")))  # 코드 글은 결과로, 명령 글은 지움 (다음 flush)
+        _retired.append((ask, text if edit_code else "", t("처리됨")))  # 코드 글은 결과로, 명령 글은 지움 (다음 flush)
     return text
 
 
@@ -420,7 +471,12 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
     cfg, _ = userrun.load(conn, ch.name)
     with _lock():
         asks = list(_asks.values())
-    crowd = _crowd_ok(ch, cfg.chat, now, log) if cfg and asks else None
+        pins = list(userrun._pins)
+    crowd = _crowd_ok(ch, cfg.chat, now, log) if cfg and (asks or pins) else None
+    if crowd is False:  # 스크립트 실행 승인 요청도 무효 (버튼·코드 모두)
+        for run_id in pins:
+            with conn:
+                userrun.cancel(conn, run_id, now, t("승인 대화 인원이 바뀜"), tell=True)
     for ask in asks:
         rows = remote._rows(conn, "token = ?", (ask.token,))
         row = rows[0] if rows else None
@@ -444,4 +500,28 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
         done, _retired[:] = list(_retired), []
     for ask, text, why in done:
         _close(conn, ch, ask, text, why, log, now)
+    _post_notes(conn, ch, log)
     _retry(conn, ch, now, log)
+
+
+def _post_notes(conn, ch, log) -> None:
+    """다 만든 AI 참고 설명을 올림 (그 위험 확인이 아직 열려 있을 때만, 버튼 없음). 닫힐 때 명령 글과 함께 지움."""
+    from stoner import explain
+    for token, text in explain.take("a"):
+        with _lock():
+            ask = _asks.get(token)
+        if ask is None:
+            continue
+        try:
+            ext = ch.reply(ask.thread_ref, text, None)
+        except ChannelError as e:
+            log(f"risky ask {token} ai note: {e}")
+            continue
+        with _lock():
+            if ext:
+                ask.posts.append(ext)
+            still = _asks.get(token) is ask
+        if still:
+            _remember(conn, ask)
+        elif ext:  # 올리는 사이 닫힘 → 바로 지움
+            _settle(conn, f"note:{token}", ask.thread_ref, _edits(None, [ext], "", t("처리됨")), ch, log, time.time())
