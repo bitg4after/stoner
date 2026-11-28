@@ -9,14 +9,17 @@ dispatcher 세션은 사람이 원격이라 확인 창을 누를 수 없으므�
 stoner 데이터 폴더(DB·로그)는 dispatcher 도 직접 못 엶. 대신 기록을 읽는 stoner 명령(stoner query·stoner log --file:
 허용한 표만·비밀값 가림)은 dispatcher 만 확인 없이 쓰고, 다른 세션은 표시가 붙었으면 차단·아니면 확인.
 Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령의 본문·heredoc 글은 빼고 그 안의 $(…)·변수는 남김).
-명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임."""
+명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임.
+표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
+(설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
+Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
 import json
 import re
 import shlex
 import time
 from pathlib import Path
 
-from stoner import i18n, shellscan, store
+from stoner import i18n, readonly, shellscan, store
 
 _EN = {
     "차단 (다른 사람의 요청을 받은 세션): {what}": "Blocked (this session received another person's request): {what}",
@@ -39,6 +42,7 @@ _EN = {
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
     "stoner 설치 코드·실행 파일·launchd 등록": "installed stoner code, launcher or launchd registration",
+    "읽기 전용 명령 (stoner): {rule}": "Read-only command (stoner): {rule}",
     "보호 중인 세션 없음": "no guarded sessions",
     "보호 중인 세션 (다른 사람의 요청 또는 Slack relay 로 받은 요청):":
         "Guarded sessions (received another person's request or a request via the Slack relay):",
@@ -56,10 +60,11 @@ _EN = {
         "Instead: query with stoner inbox --all · stoner status · stoner who · stoner search; for setting or data "
         "changes or anything needing confirmation, get the user's OK on the channel and hand it to a working session "
         "(stoner send --kind handoff --to new). Put briefs in the work folder's .brief/.",
-    "stoner 기록은 파일·DB 를 직접 열지 말고 명령으로: stoner log --msg <id> (배달·깨우기·답장) · stoner log --delivery · "
-    "stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
+    "stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+    "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
     "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)":
-        "Read stoner records with commands, not by opening the files or DB: stoner log --msg <id> (delivery, wakes, replies) · "
+        "Read stoner records with commands, not by opening the files or DB (no confirmation needed): "
+        "stoner log --msg <id> (delivery, wakes, replies) · "
         "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx, confirmed block) · "
         "stoner query \"SELECT …\" (read-only; readable tables: stoner query --tables)",
 }
@@ -225,6 +230,7 @@ _SHELL_WRITE = re.compile(r">|\btee\b|\bsed\s+-i|\b(?:cp|mv|ln|rm|install|touch|
 _MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "publish", "transition", "add", "upload",
               "write", "merge", "push", "comment", "share", "schedule", "apply", "execute", "run", "trigger", "invite",
               "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
+FAST_READ = "fast_read"  # allow(기본): 읽기만 하는 명령은 확인 없이 허용 · quiet: stoner 확인만 안 띄움 · off: 예전처럼
 SAFE_MCP = "remote_safe_mcp"  # _MCP_WRITE 판정을 건너뛸 MCP 도구 이름 (쉼표로, 이름 전체 일치. 예: "mcp__x__execute_code")
 
 
@@ -450,9 +456,10 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
             return None
         ran = shellscan.executed(command)  # 메시지 본문·heredoc 글 속 낱말로 확인 창을 띄우지 않게
         command = ran.text
-        if m := _STONER_UNGUARD.search(command) or _STONER_SELF.search(command):
+        # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
+        if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
             return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
-        if not dispatcher and (m := _STONER_DATA_READ.search(command)):
+        if not dispatcher and (m := _STONER_DATA_READ.search(ran.command_text)):
             return f"{t('stoner 데이터')}: {m.group(0).strip()}"
         if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
             return f"{t('stoner 데이터')}: stoner.db"
@@ -489,8 +496,8 @@ DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용�
 
 
 # dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
-READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로: stoner log --msg <id> (배달·깨우기·답장) · stoner log --delivery · "
-             "stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
+READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+             "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
              "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)")
 
 
@@ -523,6 +530,7 @@ def check(payload: dict) -> str | None:
         dispatcher = is_dispatcher(conn, sid, session_id)
         work_dirs = None
         relay_only = False
+        fast_read = store.get_setting(conn, FAST_READ, "allow").strip().lower()
         safe_mcp: frozenset[str] = frozenset()
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
@@ -538,6 +546,14 @@ def check(payload: dict) -> str | None:
     finally:
         conn.close()
     verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
+    if not marked and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
+            (rule := readonly.command((tool_input or {}).get("command"), cwd if isinstance(cwd, str) else None)):
+        if fast_read == "quiet":
+            return None
+        _audit(session_id, rule, tool_input.get("command"))
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                                  "permissionDecisionReason": t("읽기 전용 명령 (stoner): {rule}", rule=rule)}},
+                          ensure_ascii=False)
     if verdict:
         decision, what = verdict
         data = what.startswith(t("stoner 데이터 읽기·쓰기"))
@@ -555,10 +571,28 @@ def check(payload: dict) -> str | None:
     if decision == ASK and dispatcher:
         # dispatcher 는 사람이 원격이라 확인 창을 누를 수 없음 → 멈추지 않게 거부하고 다른 길을 알려 줌
         decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
-    if dispatcher and data:
+    if data:  # stoner 기록은 명령으로 읽으면 확인 없이 됨 → 다음부터 그 길로
         reason += "\n" + t(READ_HINT)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _mentions_stoner(tool_input: dict, cwd) -> bool:
+    """Rust hook(native/src/bin/hook.rs pre_tool_use)이 Python 으로 넘기는 호출과 같은 조건. 그 밖의 명령은 Rust 가 판정 없이
+    끝내므로 Python 대체 경로에서도 판정하지 않음 (두 경로가 같은 결과를 내게, tests/test_hook_contract.py)."""
+    seen = json.dumps(tool_input, ensure_ascii=False) + (cwd if isinstance(cwd, str) else "")
+    return "stoner" in seen or any(str(p) in seen for p in (store.stoner_home(), store.data_dir(), store.db_path()))
+
+
+def _audit(session_id: str, rule: str, command) -> None:
+    """확인 없이 허용한 명령 기록 (stoner log --file auto-allow). 실패해도 판정에는 영향 없음."""
+    from stoner.channels import redact
+    try:
+        line = " ".join(str(command or "").split())[:300]
+        with open(store.db_path().parent / "auto-allow.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {str(session_id)[:8]} [{rule}] {redact(line)}\n")
+    except OSError:
+        pass
 
 
 def mark_message(conn, message_id: str, peer: str) -> None:
