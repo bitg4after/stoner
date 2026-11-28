@@ -169,7 +169,8 @@ def test_role_resolution_and_reply_goes_back_to_channel(conn, monkeypatch, capsy
     assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 1
     (thread, text, reply_ext), = ch.sent
     assert (thread, text, reply_ext) == ("55", "처리했음", "55:1")
-    assert ch.footers == [f"— 📮 dispatcher · disp · #{reply_id}"]  # 역할 이름 + 세션 ID 앞 8자로 서명
+    assert ch.footers == [f"▸ 📮 disp · #{reply_id}"]  # 📮(dispatcher) + 세션 ID 앞 8자 — 폰에서 한 줄에 들어가게
+    assert ingress._FOOTER_ID.search(ch.footers[0]).group(1) == reply_id  # 예비 답장 연결이 이 끝부분으로 찾음
     assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 0  # 두 번 보내지 않음
     # 사용자가 봇 답장에 다시 답장하면 같은 줄기로 이어짐
     (_, r2), = ingest(conn, ch, msg(2, "고마워", reply_to=f"55:{ch._next}"))
@@ -424,11 +425,12 @@ def test_telegram_receive_and_reply(monkeypatch):
     ch = telegram.Telegram("123:" + "a" * 35)
     items, cursor = ch.receive("10", 0)
     assert [m.text for m in items] == ["a"] and cursor == "12" and calls[0][1]["offset"] == 10
-    assert ch.reply("55", "x" * 5000, "55:1", footer="— a & b · #1") == "55:99"
+    assert ch.reply("55", "my_var_name " + "x" * 5000, "55:1", footer="▸ 📮 a & b · #1") == "55:99"
     sends = [p for name, p in calls if name == "sendMessage"]
     assert len(sends) == 2 and sends[0]["reply_parameters"]["message_id"] == 1 and "reply_parameters" not in sends[1]
     assert all(p["parse_mode"] == "HTML" for p in sends)
-    assert "<i>" not in sends[0]["text"] and sends[1]["text"].endswith("\n\n<i>— a &amp; b · #1</i>")
+    assert "<i>" not in sends[0]["text"] and "my_var_name" in sends[0]["text"]  # 본문의 _ 는 기울임으로 안 바꿈
+    assert sends[1]["text"].endswith("\n\n<i>▸ 📮 a &amp; b · #1</i>")  # 서명 줄만 기울임
 
 
 def test_telegram_falls_back_to_plain_text(monkeypatch):
@@ -450,8 +452,8 @@ def test_telegram_falls_back_to_plain_text(monkeypatch):
         return Resp(json.dumps({"ok": True, "result": {"message_id": 7}}).encode())
 
     monkeypatch.setattr(telegram.urllib.request, "urlopen", fake_urlopen)
-    assert telegram.Telegram("123:" + "a" * 35).reply("55", "**a", None, footer="— d · #1") == "55:7"
-    assert sends[-1] == {"chat_id": 55, "text": "**a\n\n— d · #1", "link_preview_options": {"is_disabled": True}}
+    assert telegram.Telegram("123:" + "a" * 35).reply("55", "**a", None, footer="▸ 📮 d · #1") == "55:7"
+    assert sends[-1] == {"chat_id": 55, "text": "**a\n\n▸ 📮 d · #1", "link_preview_options": {"is_disabled": True}}
 
 
 def test_render_markdown_subset():
