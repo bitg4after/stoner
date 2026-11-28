@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 ### 추가
-- 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음, 비밀값 모양 가림)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
+- 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
 - guard 우회 막기 (사후 리뷰): `cat stoner send "<경로>"`·`cat stoner query "<DB 경로>"` 처럼 다른 명령의 인자로 나온 `stoner send` 뒤 따옴표 경로를 메시지 글로 빼서 비밀값·DB 직접 읽기가 통과하던 문제 (메시지 명령은 명령 이름 자리의 `stoner` 와 `uv run`·`uvx`·`pipx run` 바로 뒤의 `stoner` 만). `stoner log --fil listen`·`send --fro x`·`guard --of all` 처럼 옵션 줄임말로 옵션 이름 판정을 우회하던 문제 — stoner CLI 의 모든 하위 명령에서 옵션 줄임말을 받지 않음 (`--file`·`--from` 처럼 전체 이름을 써야 함)
