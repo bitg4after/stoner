@@ -23,7 +23,7 @@ The diagram is in the README: [What stoner is](../README.md#what-stoner-is).
 | Another person | Reaches you only through the Slack relay or agentnet, and only after you approve (not drawn) |
 | macOS services | launchd runs sync, listen, watchdog and scheduled reports; Keychain holds channel tokens and agentnet keys (not drawn) |
 
-> 📮 **dispatcher** — like a post office counter: a session that takes your requests, hands each to the right agent session, and gathers the results back to you.
+📮 **dispatcher** — the request counter ([role](channels.md#dispatcher-role))
 
 ## 2. Containers
 

@@ -23,7 +23,7 @@ stoner 를 [C4 모델](https://c4model.com/)로 설명함: 시스템 컨텍스�
 | 다른 사람 | Slack relay 나 agentnet 으로만, 그리고 사용자가 승인한 뒤에만 닿음 (그림에 없음) |
 | macOS 서비스 | launchd 가 sync·listen·watchdog·정기 보고서를 돌리고, 키체인이 채널 토큰과 agentnet 키를 보관 (그림에 없음) |
 
-> 📮 **dispatcher** — 우체국 접수창구처럼 요청을 받아 맞는 에이전트 세션에 맡기고, 결과를 모아 알려 주는 세션.
+📮 **dispatcher** — 요청 접수창구 ([역할](channels.ko.md#dispatcher-역할))
 
 ## 2. 컨테이너
 
