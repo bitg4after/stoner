@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 보안 문제 (Security problem)
+    url: https://github.com/bitg4after/stoner/blob/main/SECURITY.md
+    about: 공개 이슈로 올리지 말고 SECURITY.md 를 따라 주세요 / Please follow SECURITY.md instead of opening a public issue

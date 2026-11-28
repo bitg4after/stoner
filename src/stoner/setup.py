@@ -224,6 +224,10 @@ def doctor() -> int:
         print()
     missing = sum(1 for c in results if c.required and not c.ok)
     print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=missing) if missing else t("필수 항목 모두 있음"))
+    from stoner import incident
+    if lines := incident.doctor_lines():  # 사건은 설치 점검 결과(종료 코드)에 넣지 않음
+        print()
+        print("\n".join(lines))
     return missing
 
 

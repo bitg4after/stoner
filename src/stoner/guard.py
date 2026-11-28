@@ -36,6 +36,7 @@ _EN = {
     "터미널에 입력 넣기": "typing into a terminal",
     "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
     "stoner 설정 변경": "changing stoner settings",
+    "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
     "실행 등록": "registering a run",
@@ -183,6 +184,40 @@ _IRREVERSIBLE = re.compile(
     r"|\baws\s+\S+\s+(?:delete|terminate|remove|put|update)-", re.I)
 _STONER_SETTING = re.compile(r"\bstoner\s+(?:config\s+set|channel|uninstall|remove|install-\w+|setup|role\s+(?:set|unset)"
                              r"|update\b[^\n;|&]*--source)\b")
+# stoner bug 는 공개 레포에 이슈를 올림. 터미널 확인(isatty)은 pty 로 감싸면 넘을 수 있어 모든 세션에서 사용자 확인.
+# 초안만 만드는 --dry-run·목록 --list/-v·해결 표시 --clear·--help 는 그대로 — 단 실제 인자(따옴표를 푼 낱말)로 볼 때만
+# ("x --dry-run" 처럼 설명 글 속 글자로는 빠지지 않음, bug_file_reason)
+_STONER_BUG = re.compile(r"\bstoner(?:\.entry)?\s+bug\b")
+_BUG_SAFE_OPTS = {"--dry-run", "--list", "--clear", "--help", "-h", "--verbose", "-v"}
+
+
+def bug_file_reason(command: str) -> str | None:
+    """명령에 이슈를 올릴 수 있는 stoner bug 가 있으면 그 부분, 없으면 None. 인자는 셸처럼 나눠 옵션 낱말만 봄."""
+    for m in _STONER_BUG.finditer(command):
+        # 셸처럼: '\'+줄바꿈은 이어지는 줄(합침), 따옴표 밖 줄바꿈은 ; & | 와 같이 명령 경계
+        rest = command[m.end():].replace("\\\n", "")
+        lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        try:
+            args = []
+            for tok in lex:
+                if tok and set(tok) <= set(";&|\n"):
+                    break
+                args.append(tok)
+        except ValueError:  # 따옴표가 안 닫힘 → 판단 못 하면 확인
+            return m.group(0)
+        opts = []
+        for a in args:
+            if a == "--":  # 그 뒤는 모두 설명 글
+                break
+            if a.startswith("-"):
+                opts.append(a.split("=", 1)[0])
+        if not any(o in _BUG_SAFE_OPTS for o in opts):
+            return m.group(0)
+    return None
+
+
 # _STONER_UNGUARD·_STONER_SELF 는 앞에 \b 를 두지 않음: 옵션에 붙여 쓴 값(git grep -O'stoner config set …')도 잡게
 _STONER_UNGUARD = re.compile(r"stoner\s+guard\b[^\n;|&]*--off\b")
 # 사용자 승인 원격 실행 등록 (userrun.py): 다른 사람의 요청을 받은 세션은 못 함. 등록자 이름(--from)이나 시간차로 피하지 못하게
@@ -460,6 +495,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
         if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
             return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+        if hit := bug_file_reason(command):
+            return f"{t('GitHub 이슈 올리기')}: {hit}"
         if not dispatcher and (m := _STONER_DATA_READ.search(ran.command_text)):
             return f"{t('stoner 데이터')}: {m.group(0).strip()}"
         if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
