@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 ### 추가
-- 사건 기록 (버그 제보 1단계): hook(Python·Rust)·권한 확인 알림 hook·MCP 도구·listen·CLI 의 처리 못 한 예외와 느린 처리(hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상, 단계별 시간 포함)를 데이터 폴더의 `incidents.jsonl` 에 남김 (`database is locked` 도 남도록 DB 가 아닌 파일). 쓸 때 토큰·URL 키·stoner 밖 경로·사용자·호스트 이름·이메일·대화 ID·지갑·티켓 키·세션 ID 를 가리고, 읽을 때 지문으로 묶음. `stoner doctor` 에 최근 7일 상위 5개, `stoner bug` 로 목록(`-v` 는 최근 traceback 포함), `stoner bug --clear <지문>` 으로 해결 표시 (다시 나면 재발 표시). 기준: `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` (0 이면 끔). 기존 `hook-errors.log` 는 그대로
+- 사건 기록 (버그 제보 1단계): hook(Python·Rust)·권한 확인 알림 hook·MCP 도구·listen·CLI 의 처리 못 한 예외와 느린 처리(hook 800ms·MCP 도구 3초·listen 메시지 1건이나 관리 1회차 5초 이상, 단계별 시간 포함)를 데이터 폴더의 `incidents.jsonl` 에 남김 (`database is locked` 도 남도록 DB 가 아닌 파일, 돌릴 때 잠가서 동시에 써도 잃지 않고, 같은 오류가 반복되면 traceback 은 하루 한 번만). 쓸 때 봇·GitHub·Anthropic·OpenAI·AWS 토큰·JWT·Bearer·`password=` 꼴 값·URL 키·stoner 밖 경로(따옴표·`file:`·공백·상대 경로 포함)·사용자·호스트 이름·이메일·대화·그룹 ID·지갑·티켓 키·세션 ID 를 가리고, 읽을 때 지문으로 묶음. `stoner doctor` 에 최근 7일 상위 5개, `stoner bug` 로 목록(`-v` 는 최근 traceback 포함), `stoner bug --clear <지문>` 으로 해결 표시 (다시 나면 재발 표시). 기준: `incident_slow_hook_ms`·`incident_slow_mcp_ms`·`incident_slow_listen_ms` (0 이면 끔). 기존 `hook-errors.log` 는 그대로
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정

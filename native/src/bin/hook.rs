@@ -547,16 +547,17 @@ const INCIDENT_MAX_BYTES: u64 = 1024 * 1024;
 const SLOW_FLOOR_MS: f64 = 200.0; // 이보다 빠르면 기준값(설정)을 읽지도 않음
 const SLOW_DEFAULT_MS: f64 = 800.0; // incident.SETTINGS["incident_slow_hook_ms"]
 
-/// incidents.jsonl 에 한 줄 append (가리기·지문은 Python 이 읽을 때 함). 실패는 무시
+/// incidents.jsonl 에 한 줄 append (가리기·지문은 Python 이 읽을 때 함). 실패는 무시.
+/// incident._append 와 같은 방식: flock 을 잡고 크기를 본 뒤 돌리고, 기다리는 동안 다른 프로세스가 돌렸으면 새로 열어 씀.
+/// 한 줄을 write_all 한 번으로 씀 (O_APPEND → 동시에 써도 줄이 섞이지 않음)
 fn incident(mut rec: Map<String, Value>) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
     let Some(dir) = db::db_path().parent().map(|p| p.to_path_buf()) else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(INCIDENT_FILE);
-    if std::fs::metadata(&path).map(|m| m.len() > INCIDENT_MAX_BYTES).unwrap_or(false) {
-        let _ = std::fs::rename(&path, dir.join(format!("{INCIDENT_FILE}.1")));
-    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_secs_f64() * 1000.0).round() / 1000.0)
@@ -564,14 +565,32 @@ fn incident(mut rec: Map<String, Value>) {
     rec.insert("ts".into(), json!(now));
     rec.insert("ver".into(), json!(env!("CARGO_PKG_VERSION")));
     rec.insert("pid".into(), json!(std::process::id()));
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-    {
-        let _ = writeln!(f, "{}", Value::Object(rec));
+    let line = format!("{}\n", Value::Object(rec));
+    for _ in 0..3 {
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+        else {
+            return;
+        };
+        // SAFETY: 열린 파일의 fd 에 flock 만 부름. 파일을 닫으면 풀림
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return;
+        }
+        let (Ok(open_meta), Ok(path_meta)) = (f.metadata(), std::fs::metadata(&path)) else {
+            continue;
+        };
+        if open_meta.ino() != path_meta.ino() {
+            continue;
+        }
+        if open_meta.len() > INCIDENT_MAX_BYTES {
+            let _ = std::fs::rename(&path, dir.join(format!("{INCIDENT_FILE}.1")));
+            continue;
+        }
+        let _ = f.write_all(line.as_bytes());
+        return;
     }
 }
 

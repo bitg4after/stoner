@@ -206,3 +206,83 @@ def test_mcp_bad_params_still_tool_error_and_status_works():
     assert resp["result"]["isError"]  # 예전처럼 도구 오류로 돌려줌 (서버가 죽지 않음)
     resp = mcp_server.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "status"}})
     assert not resp["result"]["isError"]  # call() 안 지역 변수 report 가 모듈을 가려 늘 실패하던 문제
+
+
+@pytest.mark.parametrize("raw, leak, want", [
+    ("token ghp_" + "a" * 36, "ghp_", "[토큰 가림]"),
+    ("github_pat_11ABC_" + "x" * 40, "github_pat_", "[토큰 가림]"),
+    ("key sk-ant-api03-" + "Z" * 40, "sk-ant", "[토큰 가림]"),
+    ("key sk-proj-" + "q" * 30, "sk-proj", "[토큰 가림]"),
+    ("aws AKIAABCDEFGHIJKLMNOP", "AKIA", "[토큰 가림]"),
+    ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.abcdefghijkl", "eyJ", "[가림]"),
+    ("db password=hunter2xyz", "hunter2", "password=[가림]"),
+    ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG", "wJalr", "[가림]"),
+    ("open file:/Users/zz/PycharmProjects/unni-api/x.db", "unni-api", "file:<path>/x.db"),
+    ("open /Users/x/My Documents/healingpaper/x.py failed", "healingpaper", "<path>/x.py failed"),
+    ('File "/Users/x/My Docs/proj/y.py", line 3', "My Docs", 'File "<path>/y.py", line 3'),
+    ("at PycharmProjects/unni-cortex/src/a.py", "unni-cortex", "<path>/a.py"),
+    ("chat -1001234567890 down", "1001234567890", "chat <chat> down"),
+])
+def test_scrub_more_shapes(raw, leak, want):
+    out = incident.scrub(raw)
+    assert leak not in out and want in out
+
+
+def test_scrub_keeps_markup_urls_and_stoner_paths():
+    s = incident.scrub
+    assert s("<details><summary>hook-errors.log</summary>\n</details>") == \
+        "<details><summary>hook-errors.log</summary>\n</details>"
+    assert s("https://github.com/a/b/c/d") == "https://github.com/a/b/c/d"
+    assert s("stoner/channels/__init__.py") == "stoner/channels/__init__.py"
+
+
+def _writer(db, n, tag):
+    import os as _os
+    _os.environ["STONER_DB"] = db
+    from stoner import incident as inc
+    inc.MAX_BYTES = 2000
+    for i in range(n):
+        inc._append({"ts": time.time(), "kind": "error", "where": tag, "msg": f"{tag}-{i}-" + "x" * 50})
+
+
+def test_concurrent_rotation_loses_nothing_beyond_two_files():
+    """여러 프로세스가 동시에 쓰고 돌려도 줄이 섞이지 않고, 돌린 직후 .1 을 또 덮어 막 쓴 줄을 잃지 않음."""
+    import multiprocessing as mp
+    import os as _os
+    db = _os.environ["STONER_DB"]
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_writer, args=(db, 15, f"p{k}")) for k in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(30)
+    recs = []
+    for f in (incident.path().with_name("incidents.jsonl.1"), incident.path()):
+        for line in f.read_text().splitlines():
+            recs.append(json.loads(line))  # 깨진 줄(섞인 줄)이 있으면 여기서 실패
+    total = sum(f.stat().st_size for f in (incident.path(), incident.path().with_name("incidents.jsonl.1")))
+    assert total <= 2 * 2000 + 200
+    last = sorted(recs, key=lambda r: r["ts"])[-1]
+    assert last["msg"].endswith("x" * 50)
+
+
+def test_sent_is_capped(monkeypatch):
+    monkeypatch.setattr(incident, "SENT_MAX", 5)
+    now = 1000.0
+    for i in range(20):
+        incident._throttled({"kind": "error", "where": f"w{i}", "msg": "m"}, now + i * 100)
+    assert len(incident._sent) <= 6
+
+
+def test_trace_kept_once_per_day_per_fingerprint(monkeypatch):
+    now = time.time()
+    for i in range(3):
+        monkeypatch.setattr(incident, "_sent", {})
+        incident.record_exc("hook", RuntimeError("same"), now=now + i)
+    recs = lines()
+    assert [bool(r.get("trace")) for r in recs] == [True, False, False]
+    [g] = incident.summarize(now=now + 5)
+    assert g.count == 3 and "RuntimeError: same" in g.trace
+    monkeypatch.setattr(incident, "_sent", {})
+    incident.record_exc("hook", RuntimeError("same"), now=now + 86401)
+    assert lines()[-1].get("trace")
