@@ -188,8 +188,8 @@ _EN = {
         "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
     "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)":
         "fixed folder a new dispatcher starts in ({cwd}; its CLAUDE.md and memory are loaded; empty = work folder)",
-    "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)":
-        "principles file a new dispatcher reads first (relative to dispatcher_cwd; empty = off)",
+    "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)":
+        "your principles file a new dispatcher reads first (relative to dispatcher_cwd; empty = stoner's default principles, off = none)",
     "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)":
         "extra folders send --attach may send to a channel (besides the report folder, colon separated)",
     "채널로 보낼 파일 (channel 주소만, report 폴더·attach_dirs 안, 여러 번 가능)":
@@ -237,6 +237,8 @@ _EN = {
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
     "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
+    "stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)":
+        "print stoner's default dispatcher principles (your own principles file is read right after them)",
 }
 t = i18n.translator(_EN)
 
@@ -593,7 +595,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
                "dispatcher_command": "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
-               "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)",
+               "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
                "update_channel": "stoner update 가 받는 곳 main(기본: upstream 브랜치)|release(서명 확인한 v* 태그만)",
                **{k: help_ for k, (_, help_) in watchdog.SETTINGS.items()},
@@ -774,6 +776,7 @@ def main() -> None:
     role_p.add_argument("role", nargs="?", choices=["dispatcher"], default="dispatcher")
     role_p.add_argument("--session")
     role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
+    role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
     close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     gp = sub.add_parser("guard", help=t("다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기"))
@@ -1003,7 +1006,10 @@ def main() -> None:
         ingress.run(args.channel, args.once)
     elif args.command == "role":
         from stoner import ingress
-        ingress.role_main(args.action, args.role, args.session, args.force)
+        if args.principles:
+            print(ingress.default_principles())
+        else:
+            ingress.role_main(args.action, args.role, args.session, args.force)
     elif args.command == "close":
         cmd_close(args)
     elif args.command == "guard":

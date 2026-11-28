@@ -247,7 +247,8 @@ def test_manage_spawns_in_fixed_folder_and_warns_missing_principles(conn, monkey
     ingest(conn, ch, msg(1, "할 일"))
     ch.sent.clear()
     ingress.manage(conn, ch, 200.0, ingress.ManageState(), log=lambda *_: None)
-    assert spawned == [(str(tmp_path.resolve()), ingress.dispatcher_prompt())]
+    # 지정한 원칙 파일이 없으면 기본 원칙으로 띄우고 채널에 경고
+    assert [c for c, _ in spawned] == [str(tmp_path.resolve())] and ingress.default_principles() in spawned[0][1]
     assert len(ch.sent) == 1 and "원칙 파일 없음" in ch.sent[0][1]
 
 

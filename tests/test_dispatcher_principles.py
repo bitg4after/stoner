@@ -16,9 +16,56 @@ def setv(conn, key, value):
         store.set_setting(conn, key, value)
 
 
-def test_default_is_work_folder_and_plain_prompt(conn, tmp_path):
+def test_default_is_work_folder_and_builtin_principles(conn, tmp_path):
+    """설정이 비었으면 stoner 에 든 기본 원칙이 글 그대로 들어감 (파일을 읽게 하지 않음). 규칙 뒤·시작 순서 앞."""
     cwd, prompt, warn = ingress.dispatcher_start(conn, str(tmp_path))
-    assert cwd == str(tmp_path) and prompt == ingress.dispatcher_prompt() and warn is None
+    base, body = ingress.dispatcher_prompt(), ingress.default_principles()
+    assert cwd == str(tmp_path) and warn is None
+    assert body.startswith("# dispatcher 원칙") and body in prompt and "원칙 파일 `" not in prompt
+    assert prompt.startswith(base.rpartition("\n\n")[0]) and prompt.endswith(base.rpartition("\n\n")[2])
+    assert prompt.index("10.") < prompt.index("stoner 기본 dispatcher 원칙이다") < prompt.index(body) < prompt.index("①")
+    assert "위 규칙과 어긋나면 위 규칙을 따른다" in prompt
+
+
+@pytest.mark.parametrize("off", ["off", "OFF", "none"])
+def test_off_starts_without_principles(conn, tmp_path, off):
+    setv(conn, ingress.DISPATCHER_PRINCIPLES, off)
+    _, prompt, warn = ingress.dispatcher_start(conn, str(tmp_path))
+    assert prompt == ingress.dispatcher_prompt() and warn is None
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_builtin_principles_are_general(monkeypatch, lang):
+    """기본 원칙에는 개인·프로젝트 고유 내용(경로·서버·도구 이름)과 시작 순서 표시가 없음. 두 언어의 구성이 같음."""
+    monkeypatch.setenv("STONER_LANG", lang)
+    body = ingress.default_principles()
+    for word in ("/Users/", "leon", "bfc", "crypto", "SYSTEM.md", "cmux", "Telegram", "텔레그램", "①", "②",
+                 "[APPROVED]", "[승인]"):
+        assert word not in body, word
+    assert body.count("\n## ") == 7 and len(body) < 4000
+    monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
+    other = ingress.default_principles()
+    assert other != body and other.count("\n- ") == body.count("\n- ")
+
+
+def test_user_file_is_read_after_builtin_principles(conn, tmp_path):
+    """내 원칙 파일은 기본 원칙을 대신하지 않고 그 뒤에 더함: 규칙 → 기본 원칙 → 내 파일 → ① 시작 순서."""
+    (tmp_path / "P.md").write_text("x")
+    setv(conn, ingress.DISPATCHER_PRINCIPLES, "P.md")
+    _, prompt, warn = ingress.dispatcher_start(conn, str(tmp_path))
+    body = ingress.default_principles()
+    assert warn is None and body in prompt and "P.md` 를 읽고" in prompt
+    assert prompt.index("10.") < prompt.index(body) < prompt.index("사용자 원칙 파일 `") < prompt.index("①")
+    assert "기본 원칙과 어긋나면 그 파일을, 위 규칙과 어긋나면 위 규칙을 따른다" in prompt
+
+
+def test_role_principles_prints_builtin(monkeypatch, capsys):
+    import sys
+
+    from stoner import cli
+    monkeypatch.setattr(sys, "argv", ["stoner", "role", "--principles"])
+    cli.main()
+    assert capsys.readouterr().out.strip() == ingress.default_principles()
 
 
 def test_fixed_folder_and_principles_are_read_first(conn, tmp_path):
@@ -37,10 +84,12 @@ def test_fixed_folder_and_principles_are_read_first(conn, tmp_path):
     assert prompt.index(str(path)) > prompt.index("10.")
 
 
-def test_missing_principles_file_warns_and_is_left_out(conn, tmp_path):
+def test_missing_principles_file_warns_and_uses_builtin_only(conn, tmp_path):
     setv(conn, ingress.DISPATCHER_PRINCIPLES, str(tmp_path / "nope.md"))
     cwd, prompt, warn = ingress.dispatcher_start(conn, str(tmp_path))
-    assert prompt == ingress.dispatcher_prompt() and "원칙 파일 없음" in warn and "nope.md" in warn
+    # 지정한 파일이 없으면 경고하고 기본 원칙으로
+    assert ingress.default_principles() in prompt and "nope.md" not in prompt
+    assert "원칙 파일 없음" in warn and "nope.md" in warn and "기본 원칙만으로" in warn
 
 
 def test_missing_folder_falls_back_with_warning(conn, tmp_path):
@@ -63,7 +112,12 @@ def test_english_line(conn, tmp_path, monkeypatch):
     (tmp_path / "P.md").write_text("x")
     setv(conn, ingress.DISPATCHER_PRINCIPLES, str(tmp_path / "P.md"))
     _, prompt, _ = ingress.dispatcher_start(conn, str(tmp_path))
-    assert prompt.startswith("You are the stoner dispatcher") and "read the dispatcher principles file" in prompt
+    assert prompt.startswith("You are the stoner dispatcher") and "read the user's principles file" in prompt
+    assert prompt.index("# Dispatcher principles") < prompt.index("read the user's principles file")
+    setv(conn, ingress.DISPATCHER_PRINCIPLES, "")
+    _, prompt, _ = ingress.dispatcher_start(conn, str(tmp_path))
+    assert "Below are stoner's default dispatcher principles" in prompt and "# Dispatcher principles" in prompt
+    assert "dispatcher 원칙" not in prompt
 
 
 @pytest.mark.parametrize("lang", ["ko", "en"])
