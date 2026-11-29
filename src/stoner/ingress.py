@@ -276,10 +276,12 @@ PRINCIPLES_LINE = ("시작하면 가장 먼저 dispatcher 원칙 파일 `{path}`
 WORK_PROMPT = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
+- stoner 가 검증한 채널 사용자 요청은 바로 아래 원문 범위에서 처리한다. 해당 작업 브랜치의 push·PR 생성이 원문에 명시적으로 승인돼 있으면 그 승인을 사용한다. 작업 범위가 빠져 있으면 채널로 확인하고, Codex 권한 확인은 별도로 따른다.
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
 - 결과는 `stoner send --reply <id> "..."` 로 회신""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Check received messages with `stoner inbox` and handle them
+- Act within the original words of a channel request verified by stoner. Use explicit approval in those words to push the task branch or open its PR. Ask on the channel if the scope is missing, and follow Codex permission prompts separately.
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
 - Reply with the result using `stoner send --reply <id> "..."`""",
 }

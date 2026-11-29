@@ -71,6 +71,17 @@ def test_hook_injects_once_per_session(env):
     assert f"#{msg2}" in json.loads(out2)["hookSpecificOutput"]["additionalContext"]
 
 
+def test_codex_delivers_mail_before_a_tool_finishes(env):
+    conn = store.connect()
+    msg = send(conn, to_type="session", to_value="s2", now=41.5)
+    payload = {"session_id": "s2", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+               "tool_input": {"command": "pwd"}, "cwd": str(env["DP-1-x"])}
+    ctx = json.loads(hook.handle("codex", payload, 42.0))["hookSpecificOutput"]
+    assert ctx["hookEventName"] == "PreToolUse"
+    assert f"#{msg}" in ctx["additionalContext"]
+    assert hook.handle("codex", {**payload, "hook_event_name": "PostToolUse"}, 43.0) is None
+
+
 def test_ticket_routing_uses_synced_work_unit(env):
     conn = store.connect()
     # 경로에 티켓 키가 없는 worktree 를 sync 가 DP-9 작업 단위로 연결한 상황

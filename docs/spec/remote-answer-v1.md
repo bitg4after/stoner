@@ -157,7 +157,7 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | Bash | 단일 명령 (`;`·`&`·`\|`·`<`·`>`·`$(`·백틱·줄바꿈 없음) 이고 앞 낱말이 `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `git status|diff|log|show` `pytest` `uv run pytest` 또는 `remote_safe_commands` 에 추가한 것 |
 
 `pytest` 는 저장소 코드(conftest 등)를 실행하므로 worktree 안 편집과 이어지면 결국 코드 실행이 됨 (자주 쓰여서 기본 목록에 둔 편의 쪽 선택). `remote_away_policy=legacy` 면 예전처럼 위험 패턴만 거름 (잘린 요약 거부는 그대로).
-`/away off` 면 바로 평소대로 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로).
+`/away off` 면 전역 자리 비움 모드가 끝남 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로). stoner 가 띄운 Codex 작업 세션에는 아래 기본 동작이 적용됨.
 
 에이전트마다 답하는 길이 다르다 (2026-11-10 실제 확인):
 
@@ -168,9 +168,14 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | Codex (ChatGPT 앱 안) | 같은 바이너리·같은 hooks.json 이라 따를 것으로 봄 (앱 화면은 직접 확인 못 함) | 위와 같음 |
 
 - Codex hook 입력은 Claude 와 같은 모양 (`tool_name: "Bash"`, `tool_input.command·description`)
-- Codex 는 Notification hook 이 없어서 자리 비움일 때만 동작한다 (평소에는 기록도 안 함)
 - hook 기다림 상한: 설치 timeout 660초 - 30초 여유, 그리고 `remote_answer_ttl_sec` 중 짧은 쪽
 - 출력: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"|"deny", "message": …, "updatedInput": …}}}`. 질문 하나·하나 고르기(AskUserQuestion)는 allow + `updatedInput.answers`
+
+## Codex 작업 세션
+
+stoner 가 띄운 Codex 작업 세션은 전역 자리 비움 모드가 꺼져 있어도 신뢰된 `PermissionRequest` 훅에서 권한 확인을 기록한다. 사용할 수 있는 1:1 채널이 설정돼 있으면 dispatcher 를 거치지 않고 채널로 보낸다. 안전 목록과 전체 내용을 보여줄 수 있는 요청에만 버튼을 붙인다. Slack relay 는 기존 원격 응답 허용 설정을 사용한다.
+
+위험하거나 길어서 잘린 작업은 내용을 가리고 Codex 화면에 확인 창을 띄운다. 응답 가능한 작업도 채널 설정이 없거나 버튼 답이 없으면 Codex 화면에서 확인한다. `/pending` 에서 승인 알림 대기, 버튼 사용 가능, 컴퓨터에서 확인을 구분한다. 채널 전달은 기존 `remote_answer off` 설정으로 끌 수 있다.
 
 ## 설정
 

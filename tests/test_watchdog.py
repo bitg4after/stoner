@@ -106,6 +106,25 @@ def test_busy_session_is_not_judged(conn, calls):
     assert len(calls["cmux"]) == 1
 
 
+@pytest.mark.parametrize("delivered", [False, True])
+def test_codex_approval_wait_explains_watchdog_alert(conn, calls, delivered):
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    calls["screen"] = "esc to interrupt"
+    mid = send(conn, "s1", 100.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        if delivered:
+            mailbox.mark_delivered(conn, [mid], "s1", "hook-inject", 101.0)
+    waittab.mark(conn, "s1", "permission", 105.0, move=False)
+    (alert,) = check(conn, 2000.0)
+    assert alert.message_id == mid and "Codex 승인 대기" in alert.text and "/pending" in alert.text
+    assert calls["cmux"] == [] and calls["paste"] == []
+    assert check(conn, 2001.0) == []
+
+
 def test_live_waiter_gets_a_grace_and_ended_session_is_alerted_at_once(conn):
     session(conn, "s1")
     with conn:

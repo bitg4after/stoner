@@ -435,6 +435,8 @@ def hook_events(root: Path) -> list[tuple[str, object]]:
         ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(plain)}),
         ("codex", {"session_id": "x1", "hook_event_name": "SessionStart", "cwd": str(wt)}),
         ("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(wt)}),
+        ("codex", {"session_id": "x1", "hook_event_name": "PreToolUse", "cwd": str(wt),
+                   "tool_name": "Bash", "tool_input": {"command": "pwd"}}),
         ("codex", {"session_id": "x1", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
         ("claude", {"session_id": "dead", "hook_event_name": "PostToolUse", "cwd": str(wt)}),
         ("claude", {"session_id": "nopid", "hook_event_name": "PostToolUse", "cwd": str(wt)}),

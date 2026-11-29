@@ -455,19 +455,28 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         }
     }
     if inject_events(agent).contains(&event) && mailbox::may_have_mail(&tx, session_id, now)? {
-        let pending = mailbox::pending_for(&tx, session_id, now)?;
-        if !pending.is_empty() {
-            mailbox::mark_delivered(&tx, &pending, session_id, "hook-inject", now)?;
-            context.push(mailbox::render(&tx, &pending, text::is_en(Some(&tx)))?);
+        if let Some(mail) = deliver_mail(&tx, session_id, now)? {
+            context.push(mail);
         }
     }
     tx.commit()?;
     if context.is_empty() {
         return Ok(None);
     }
-    Ok(Some(py::dumps(
-        &json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context.join("\n\n")}}),
-    )))
+    Ok(Some(hook_context(event, &context.join("\n\n"))))
+}
+
+fn hook_context(event: &str, context: &str) -> String {
+    py::dumps(&json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}))
+}
+
+fn deliver_mail(tx: &rusqlite::Transaction, session_id: &str, now: f64) -> R<Option<String>> {
+    let pending = mailbox::pending_for(tx, session_id, now)?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    mailbox::mark_delivered(tx, &pending, session_id, "hook-inject", now)?;
+    Ok(Some(mailbox::render(tx, &pending, text::is_en(Some(tx)))?))
 }
 
 const UPDATE_NOTICE_EVERY: i64 = 24 * 3600;
@@ -506,9 +515,26 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         return Err(Fail::Delegate);
     };
     if payload.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        if agent == "codex" {
+            return codex_pre_tool_use(&payload, stoner_native::now());
+        }
         return pre_tool_use(&payload);
     }
     handle(agent, &payload, stoner_native::now())
+}
+
+fn codex_pre_tool_use(payload: &Map<String, Value>, now: f64) -> R<Option<String>> {
+    let Some(session_id) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut conn = db::open()?;
+    if !mailbox::may_have_mail(&conn, session_id, now)? {
+        return Ok(None);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let context = deliver_mail(&tx, session_id, now)?;
+    tx.commit()?;
+    Ok(context.map(|mail| hook_context("PreToolUse", &mail)))
 }
 
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner

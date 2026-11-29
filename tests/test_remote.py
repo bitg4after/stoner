@@ -610,6 +610,57 @@ def test_codex_only_acts_in_away_mode(env):
     assert d == {"behavior": "allow"}
 
 
+@pytest.fixture
+def codex_worker(env):
+    conn, calls = env
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        conn.execute("INSERT INTO spawned_work (session_id, spawned_at) VALUES ('s1', 10)")
+    return conn, calls
+
+
+def test_codex_worker_approval_goes_directly_to_channel(codex_worker, monkeypatch):
+    conn, calls = codex_worker
+    calls["surface"] = None
+    def unexpected_dispatcher_lookup(conn):
+        pytest.fail("worker approvals should go directly to the channel")
+
+    monkeypatch.setattr(remote, "live_dispatcher", unexpected_dispatcher_lookup)
+    d, ch, waited = away_hook(conn, 100.0, answer="y")
+    assert d == {"behavior": "allow"} and waited == 3
+    assert ch.buttons and "uv run pytest -q" in ch.sent[0]
+    assert calls["keys"] == []
+
+
+@pytest.mark.parametrize("command", ["git push origin feature", "echo secret=value", "python project.py"])
+def test_codex_worker_unsafe_approval_is_masked_and_stays_local(codex_worker, command):
+    conn, calls = codex_worker
+    d, ch, waited = away_hook(conn, 100.0, data={"command": command})
+    assert d is None and waited == 0
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert ch.sent and command not in ch.sent[0]
+    assert not ch.buttons and calls["keys"] == []
+    status = remote.pending(conn, 102.0)
+    assert "Codex" in status and "컴퓨터" in status and command not in status
+
+
+def test_codex_worker_no_channel_answer_falls_back_to_local(codex_worker):
+    conn, calls = codex_worker
+    d, _, waited = away_hook(conn, 100.0)
+    assert d is None and waited == remote.TTL
+    assert "Codex" in remote.pending(conn, 100.0 + waited)
+    assert calls["keys"] == []
+
+
+def test_codex_worker_without_approval_channel_keeps_native_prompt(codex_worker):
+    conn, _ = codex_worker
+    with conn:
+        store.set_setting(conn, "telegram_chat", "")
+    d, ch, waited = away_hook(conn, 100.0)
+    assert d is None and waited == 0 and not ch.buttons
+    assert "Codex 승인 대기 — 컴퓨터에서 확인" in remote.pending(conn, 101.0)
+
+
 def test_claude_away_sends_at_once_and_answers_with_keys(away_on):
     """Claude 화면은 hook 결정을 따르지 않아서 기다리지 않고 바로 보내고 키로 답함."""
     conn, calls = away_on

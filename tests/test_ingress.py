@@ -1556,6 +1556,7 @@ def test_codex_worker_binds_the_native_thread_before_delivering_handoff(conn, di
     assert f"#{mid}" in context
     assert store.resolve_session(conn, launch_id) == "actual-codex-thread"
     assert conn.execute("SELECT to_value FROM message WHERE id = ?", (mid,)).fetchone()[0] == "actual-codex-thread"
+    assert conn.execute("SELECT session_id FROM spawned_work").fetchall() == [("actual-codex-thread",)]
 
 
 def test_worker_launch_reports_profile_in_original_telegram_thread(conn, disp, monkeypatch, capsys):
