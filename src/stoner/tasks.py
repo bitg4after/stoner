@@ -1,0 +1,324 @@
+"""사용자 요청 할 일표 (`stoner status` 맨 위 · `stoner task`).
+
+채널로 온 사용자 요청 한 건 = 한 줄. "지금 하고 있는 거 뭐뭐 있어?" 에 dispatcher 가 자기 대화를 뒤지지 않고 답하게 함
+(대화가 줄어들어도 남음). LLM 판단 없이 이미 있는 신호로만 만들고 고침:
+  - 생김: dispatcher 가 채널 요청을 handoff 로 넘길 때 (`send --kind handoff --ref '#<id>'`, mailbox.verified_channel_request 로
+    확인한 사용자 요청만) · dispatcher 가 받은 채널 요청을 accepted·working 으로 ack 할 때
+  - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
+    `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
+  - 사용자 응답 대기: 주인 세션에 권한 확인·질문 창이 떠 있으면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
+  - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시
+"""
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
+
+from stoner import i18n, store
+
+_EN = {
+    "작업 중": "working", "리뷰": "review", "사용자 응답 대기": "waiting for user", "다른 세션 대기": "waiting for session",
+    "끝남": "done", "실패": "failed", "거절됨": "declined",
+    "요청 할 일 {open}건 진행 중 · 최근 끝남 {done}건": "{open} requests open · {done} recently finished",
+    "요청 할 일 없음": "no open requests",
+    "최근 끝남": "recently finished",
+    "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
+    "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
+    "{reason} 대기 {when}": "{reason} wait {when}",
+    "권한 확인": "permission", "질문": "question", "방금": "just now",
+    "할 일 #{id} 없음": "task #{id} not found",
+    "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
+    "바꿀 값 없음 (--state·--next·--owner·--title)": "nothing to change (--state, --next, --owner, --title)",
+    "제목 필요": "title required",
+    "이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음": "task #{id} already tracks that source message ({source})",
+    "할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음": "task #{id} can only be changed by its owner session, the dispatcher, or the terminal",
+    "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)":
+        "mark a task when it and its session have been quiet this many minutes (default 30)",
+}
+t = i18n.translator(_EN)
+
+OPEN_STATES = ("waiting-user", "working", "review", "waiting-session")
+DONE_STATES = ("done", "failed", "declined")
+STATES = OPEN_STATES + DONE_STATES
+LABELS = {"working": "작업 중", "review": "리뷰", "waiting-user": "사용자 응답 대기", "waiting-session": "다른 세션 대기",
+          "done": "끝남", "failed": "실패", "declined": "거절됨"}
+DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
+# handoff ack 상태 → 할 일 상태
+ACK_STATE = {"accepted": "working", "working": "working", "completed": "done", "failed": "failed", "declined": "declined"}
+TITLE_MAX = 48
+NOTE_MAX = 80
+RECENT_DONE_SEC = 24 * 3600
+RECENT_DONE_MAX = 5
+STALE_SETTING = "task_stale_min"
+SETTINGS = {STALE_SETTING: ("30", "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)")}
+COLUMNS = ("id", "source_id", "handoff_id", "channel", "title", "owner", "state", "next_step", "note",
+           "created_at", "updated_at", "done_at")
+
+
+@dataclass
+class Task:
+    id: int
+    source_id: str | None
+    handoff_id: str | None
+    channel: str | None
+    title: str
+    owner: str | None
+    state: str
+    next_step: str | None
+    note: str | None
+    created_at: float
+    updated_at: float
+    done_at: float | None
+
+
+def _one_line(text: str | None, limit: int) -> str:
+    line = next((x.strip() for x in (text or "").splitlines() if x.strip()), "")
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def _row(r) -> Task:
+    return Task(*r)
+
+
+def get(conn: sqlite3.Connection, ref: str | int) -> Task | None:
+    """할 일 번호 · 원 채널 메시지 ID(#…) · handoff 메시지 ID 로 찾음."""
+    cols = ", ".join(COLUMNS)
+    text = str(ref).strip().lstrip("#")
+    if text.isdigit():
+        r = conn.execute(f"SELECT {cols} FROM task WHERE id = ?", (int(text),)).fetchone()
+        if r:
+            return _row(r)
+    r = conn.execute(f"SELECT {cols} FROM task WHERE source_id = ? OR handoff_id = ? ORDER BY id DESC LIMIT 1",
+                     (text, text)).fetchone()
+    return _row(r) if r else None
+
+
+def _finish_fields(state: str, now: float) -> float | None:
+    return now if state in DONE_STATES else None
+
+
+def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None = None, state: str = "working",
+        source_id: str | None = None, handoff_id: str | None = None, channel: str | None = None,
+        next_step: str | None = None) -> int:
+    title = _one_line(title, TITLE_MAX)
+    if not title:
+        raise ValueError(t("제목 필요"))
+    if state not in STATES:
+        raise ValueError(t("모르는 상태: {state} ({states})", state=state, states=" · ".join(STATES)))
+    if owner:
+        owner = store.resolve_session(conn, store.expand_session(conn, owner))
+    if source_id and (dup := conn.execute("SELECT id FROM task WHERE source_id = ?", (source_id,)).fetchone()):
+        raise ValueError(t("이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음", id=dup[0], source=source_id))
+    cur = conn.execute(
+        "INSERT INTO task (source_id, handoff_id, channel, title, owner, state, next_step, created_at, updated_at, done_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (source_id, handoff_id, channel, title, owner, state, next_step, now, now, _finish_fields(state, now)))
+    return cur.lastrowid
+
+
+def _is_dispatcher(conn, sid: str) -> bool:
+    from stoner import mailbox
+    return conn.execute(f"SELECT 1 FROM ({mailbox.DISPATCHERS}) WHERE session_id IN (?, ?)",
+                        (sid, store.resolve_session(conn, sid))).fetchone() is not None
+
+
+def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str | None = None,
+           next_step: str | None = None, owner: str | None = None, title: str | None = None,
+           caller: str | None = None) -> Task:
+    """`stoner task set`. next_step 빈 글자("")는 지움.
+    caller: 고치는 세션 (없으면 터미널의 사용자). 세션이면 맡은 세션이나 dispatcher 만 (남의 할 일을 닫지 않게)."""
+    task = get(conn, ref)
+    if not task:
+        raise KeyError(t("할 일 #{id} 없음", id=str(ref).lstrip("#")))
+    if caller and task.owner and store.resolve_session(conn, caller) != task.owner and not _is_dispatcher(conn, caller):
+        raise ValueError(t("할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음", id=task.id))
+    if state is None and next_step is None and owner is None and title is None:
+        raise ValueError(t("바꿀 값 없음 (--state·--next·--owner·--title)"))
+    if state is not None and state not in STATES:
+        raise ValueError(t("모르는 상태: {state} ({states})", state=state, states=" · ".join(STATES)))
+    if owner:
+        owner = store.resolve_session(conn, store.expand_session(conn, owner))
+    sets, vals = ["updated_at = ?"], [now]
+    if state is not None:
+        sets += ["state = ?", "done_at = ?"]
+        vals += [state, _finish_fields(state, now)]
+    if next_step is not None:
+        sets.append("next_step = ?")
+        vals.append(_one_line(next_step, NOTE_MAX) or None)
+    if owner is not None:
+        sets.append("owner = ?")
+        vals.append(owner or None)
+    if title is not None and _one_line(title, TITLE_MAX):
+        sets.append("title = ?")
+        vals.append(_one_line(title, TITLE_MAX))
+    conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*vals, task.id))
+    return get(conn, task.id)
+
+
+# ---------- 자동 기록 (mailbox.send·ack 에서 부름) ----------
+
+def _channel_request(conn, message_id: str) -> tuple[str, str, str] | None:
+    """사용자가 채널로 보낸 요청 메시지 → (채널, 받은 세션, 원문). stoner listen 이 넣은 것만 (inbound 기록이 있음)."""
+    row = conn.execute(
+        "SELECT i.channel, o.to_value, i.text FROM message o JOIN inbound i ON i.message_id = o.id "
+        "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+        (message_id,)).fetchone()
+    return (row[0], row[1], row[2] or "") if row else None
+
+
+def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to_type: str, to_value: str | None,
+            refs, reply_to: str | None, subject: str | None, body: str, now: float) -> None:
+    if kind == "handoff" and refs:
+        from stoner import mailbox
+        req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
+        if not req:
+            return
+        channel, source_id, text = req
+        owner = to_value if to_type == "session" else None
+        title = subject or _one_line(body, TITLE_MAX) or _one_line(text, TITLE_MAX)
+        row = conn.execute("SELECT id FROM task WHERE source_id = ?", (source_id,)).fetchone()
+        if row:
+            conn.execute("UPDATE task SET handoff_id = ?, owner = ?, state = 'working', done_at = NULL, title = ?, "
+                         "updated_at = ? WHERE id = ?", (msg_id, owner, _one_line(title, TITLE_MAX), now, row[0]))
+        else:
+            add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel)
+    elif kind == "reply" and reply_to:
+        note = _one_line(body, NOTE_MAX)
+        me = store.resolve_session(conn, sender)
+        # 넘겨받은 세션이 그 handoff 에 답장 · dispatcher 가 원 채널 요청에 답장
+        conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE (handoff_id = ? AND owner IN (?, ?)) "
+                     "OR (source_id = ? AND ?)", (note, now, reply_to, sender, me, reply_to, _is_dispatcher(conn, sender)))
+
+
+def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: str | None, now: float) -> None:
+    mapped = ACK_STATE.get(state or "")
+    if not mapped:
+        return
+    me = store.resolve_session(conn, session_id)
+    done_at = _finish_fields(mapped, now)
+    # 넘겨받은 세션의 ack 만 (아무 세션이 handoff ID 로 남의 할 일을 닫지 않게)
+    cur = conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE handoff_id = ? "
+                       "AND (owner IS NULL OR owner IN (?, ?))", (mapped, done_at, now, message_id, session_id, me))
+    if cur.rowcount or conn.execute("SELECT 1 FROM task WHERE handoff_id = ?", (message_id,)).fetchone():
+        return
+    req = _channel_request(conn, message_id)
+    if not req or store.resolve_session(conn, req[1]) != me:
+        return
+    task = get(conn, message_id)
+    if task and task.source_id == message_id:
+        # 다른 세션에 넘긴 요청은 넘겨받은 세션의 ack 로만 끝남 (dispatcher 가 받은 메시지를 completed 로 닫아도 그대로)
+        if task.handoff_id is None:
+            conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
+                         (mapped, done_at, now, task.id))
+    elif mapped == "working":
+        add(conn, req[2], now, owner=me, source_id=message_id, channel=req[0])
+
+
+# ---------- 보기 ----------
+
+@dataclass
+class Row:
+    task: Task
+    shown_state: str          # 주인 세션이 사용자 응답을 기다리면 waiting-user
+    wait_reason: str | None
+    wait_since: float | None
+    quiet_since: float | None  # 오래 조용하면 마지막 활동 시각
+    owner_ended: bool
+    owner_title: str | None
+
+
+def stale_sec(conn) -> float:
+    try:
+        return max(1.0, float(store.get_setting(conn, STALE_SETTING, SETTINGS[STALE_SETTING][0]))) * 60
+    except ValueError:
+        return float(SETTINGS[STALE_SETTING][0]) * 60
+
+
+def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
+    """(열린 할 일, 최근 끝난 할 일)."""
+    cols = ", ".join("t." + c for c in COLUMNS)
+    marks = ",".join("?" * len(OPEN_STATES))
+    rows = conn.execute(
+        f"SELECT {cols}, w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid FROM task t "
+        f"LEFT JOIN session_wait w ON w.session_id = t.owner AND w.cleared_at IS NULL "
+        f"LEFT JOIN agent_session s ON s.session_id = t.owner "
+        f"WHERE t.state IN ({marks}) OR t.done_at >= ? ORDER BY t.updated_at DESC",
+        (*OPEN_STATES, now - RECENT_DONE_SEC)).fetchall()
+    quiet_after = stale_sec(conn)
+    open_rows, done_rows = [], []
+    n = len(COLUMNS)
+    for r in rows:
+        task = _row(r[:n])
+        reason, since, seen, ended, otitle, pid = r[n:]
+        if task.state in DONE_STATES:
+            done_rows.append(Row(task, task.state, None, None, None, False, otitle))
+            continue
+        ended = ended is not None or (pid is not None and pid != 0 and not store._alive(pid))
+        if ended:  # 권한 창이 뜬 채로 끝난 세션은 대기로 보지 않음 (지울 hook 이 안 옴, sync 가 기록을 지움)
+            reason = since = None
+        shown = "waiting-user" if reason else task.state
+        last = max(task.updated_at, seen or 0)
+        quiet = last if shown != "waiting-user" and now - last >= quiet_after else None
+        open_rows.append(Row(task, shown, reason, since, quiet, ended, otitle))
+    open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at))
+    return open_rows, done_rows[:RECENT_DONE_MAX]
+
+
+def _dur(sec: float) -> str:
+    """'3분'·'2시간'·'1일' (얼마 동안). report.ago 는 '… 전' 이라 '대기 3분 전' 처럼 읽혀서 따로."""
+    for ko, en, size in (("{n}일", "{n}d", 86400), ("{n}시간", "{n}h", 3600), ("{n}분", "{n}m", 60)):
+        if sec >= size:
+            return (en if i18n.lang() == "en" else ko).format(n=int(sec // size))
+    return t("방금")
+
+
+def _line(row: Row, now: float) -> str:
+    from stoner import report
+    task = row.task
+    parts = [f"#{task.id} {task.title}"]
+    if task.owner:
+        parts[0] += f" ({task.owner[:8]})"
+    if row.wait_reason:
+        parts.append(t("{reason} 대기 {when}", reason=t(WAIT_LABEL.get(row.wait_reason, row.wait_reason)),
+                       when=_dur(now - (row.wait_since or now))))
+    elif row.quiet_since is None:
+        parts.append(report.ago(task.updated_at, now))
+    if row.owner_ended:
+        parts.append(t("⚠ 세션 끝남"))
+    elif row.quiet_since is not None:
+        parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
+    if task.next_step:
+        parts.append(t("다음: {text}", text=task.next_step))
+    elif task.note:
+        parts.append(t("회신: {text}", text=task.note))
+    return " · ".join(parts)
+
+
+WAIT_LABEL = {"permission": "권한 확인", "question": "질문"}
+
+
+def render(conn: sqlite3.Connection, now: float) -> str:
+    open_rows, done_rows = board(conn, now)
+    if not open_rows and not done_rows:
+        return t("요청 할 일 없음")
+    out = [t("요청 할 일 {open}건 진행 중 · 최근 끝남 {done}건", open=len(open_rows), done=len(done_rows))]
+    for state in OPEN_STATES:
+        group = [r for r in open_rows if r.shown_state == state]
+        if group:
+            out.append(f"[{t(LABELS[state])}] {len(group)}")
+            out += [f"  {_line(r, now)}" for r in group]
+    if done_rows:
+        from stoner import report
+        out.append(f"[{t('최근 끝남')}]")
+        out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title} · {report.ago(r.task.done_at, now)}"
+                for r in done_rows]
+    return "\n".join(out)
+
+
+def as_json(conn: sqlite3.Connection, now: float) -> str:
+    open_rows, done_rows = board(conn, now)
+
+    def item(r: Row) -> dict:
+        return {**asdict(r.task), "shown_state": r.shown_state, "wait_reason": r.wait_reason,
+                "wait_since": r.wait_since, "quiet_since": r.quiet_since, "owner_ended": r.owner_ended}
+    return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
+                       "stale_min": stale_sec(conn) / 60, "now": now}, ensure_ascii=False, indent=1)

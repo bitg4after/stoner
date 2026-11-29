@@ -260,3 +260,21 @@ def test_pre_tool_use_asks_before_stoner_self_changes_in_any_session(env):
     for command in ("ls", "git status", "stoner inbox"):
         r = run_hook(env, {**base, "tool_input": {"command": command}})
         assert r.returncode == 0 and r.stdout == "", command
+
+
+def test_wait_cleared_by_next_tool_run(env):
+    """사용자 응답 대기 기록(session_wait)은 다음 도구 실행에 지워짐. Rust 는 기록이 있으면 Python(waittab)에 넘김."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode) VALUES ('s1', 1.0, 'permission', 'none')")
+    conn.close()
+    run_hook(env, {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_input": {}})
+    assert rows(db, "SELECT reason FROM session_wait") == [("permission",)]
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert r.returncode == 0 and r.stdout == ""
+    assert rows(db, "SELECT COUNT(*) FROM session_wait WHERE cleared_at IS NULL") == [(0,)]
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
+    assert r.returncode == 0  # 푼 기록만 남으면 Rust 는 다시 넘기지 않음 (평소 경로)
+    assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(3,)]  # 평소 기록도 그대로
