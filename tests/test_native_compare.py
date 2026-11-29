@@ -355,7 +355,7 @@ def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
     first, second = map(json.loads, r.stdout.splitlines())
-    assert len(first["result"]["tools"]) == 13
+    assert len(first["result"]["tools"]) == 14
     assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
 
 

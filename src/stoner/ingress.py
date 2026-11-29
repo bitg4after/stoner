@@ -45,7 +45,7 @@ WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principl
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
 WATCHED_SETTINGS += ("bug_repo",)  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec",
-                     "run_buttons", "run_ai_explain")
+                     "run_buttons", "run_ai_explain", "run_explain_command")
 
 _EN = {
     "agentnet 실패: {err}": "agentnet failed: {err}",

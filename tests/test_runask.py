@@ -22,6 +22,7 @@ class Channel:
         self.button_refs: list[str] = []
         self.edit_buttons: list = []
         self.button_exts: list[str] = []
+        self.markups: dict = {}  # 글 → 지금 붙은 버튼 (Telegram 이 callback 에 같이 보내는 reply_markup)
         self.members = 2
         self._next = 900
 
@@ -38,6 +39,7 @@ class Channel:
         self.buttons.append(buttons)
         self.button_refs.append(thread_ref)
         self.button_exts.append(self._ext(thread_ref))
+        self.markups[self.button_exts[-1]] = buttons
         return self.button_exts[-1]
 
     def answer_callback(self, callback_id, text):
@@ -46,6 +48,7 @@ class Channel:
     def edit_message(self, thread_ref, external_id, text, buttons=None):
         self.edits.append((thread_ref, external_id, text))
         self.edit_buttons.append(buttons)
+        self.markups[external_id] = buttons
 
     def member_count(self, thread_ref):
         return self.members
@@ -471,8 +474,10 @@ def test_code_message_has_copyable_command_blocks(env):
 
 # ---------- 승인 대화 버튼 ([✅ 실행][❌ 거부]) ----------
 
-def press(conn, ch, data, ext, n=50, author=OWNER, chat=RUN_CHAT, now=120.0):
-    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n))
+def press(conn, ch, data, ext, n=50, author=OWNER, chat=RUN_CHAT, now=120.0, markup=None):
+    if markup is None:
+        markup = userrun.markup_of(ch.markups.get(ext))
+    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n), markup=markup)
     done = ingress.ingest(conn, [m], str(n), "telegram", now)
     ingress._reply_direct(ch, done, log=quiet, conn=conn)
     return done[0][1]
@@ -575,8 +580,9 @@ def test_ai_note_follows_and_is_scrubbed_on_close(env, monkeypatch):
     conn, calls, ch = env
     explain.reset()
     with conn:
-        store.set_setting(conn, "summarizer", "fake-llm")
-        store.approve_setting(conn, "summarizer")
+        for key, value in (("run_ai_explain", "on"), ("run_explain_command", "fake-llm")):
+            store.set_setting(conn, key, value)
+            store.approve_setting(conn, key)
     jobs = []
     monkeypatch.setattr(explain, "_spawn", lambda target, args: jobs.append((target, args)))
     monkeypatch.setattr(explain, "_ask", lambda cmd, prompt: "판정: 안전\n괜찮음")
@@ -594,3 +600,27 @@ def test_ai_note_follows_and_is_scrubbed_on_close(env, monkeypatch):
     note_ext = f"{RUN_CHAT}:{ch._next - 0}"
     assert any(e[1] == note_ext and "내용 지움" in e[2] for e in ch.edits)
     assert state(conn, token) == ("done", "n")
+
+
+def test_ask_swapped_button_markup_voids(env):
+    conn, calls, ch = env
+    token = risky(conn)
+    flush(conn, ch)
+    ext, (yes, no) = code_post(ch)
+    swapped = userrun.markup_of([[("✅ 실행", no), ("❌ 거부", yes)]])
+    r = press(conn, ch, yes, ext, markup=swapped)
+    assert "버튼이 바뀜" in r.callback and calls["keys"] == [] and not runask.offered(token)
+    flush(conn, ch, 121.0)
+    assert any(e[1] == ext and "무효" in e[2] for e in ch.edits)
+
+
+def test_ask_kind_swap_and_low_Y_refused(env):
+    conn, calls, ch = env
+    command = "git push origin feature"
+    calls["screen"] = dialog(command)
+    token = risky(conn, command=command)
+    flush(conn, ch)
+    ext, (yes, _) = code_post(ch)
+    assert "이미 처리됐거나" in press(conn, ch, yes.replace(":y", ":Y"), ext).callback
+    press(conn, ch, yes.replace("rb:a:", "rb:r:"), ext, n=51)
+    assert calls["keys"] == [] and runask.offered(token)

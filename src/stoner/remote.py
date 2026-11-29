@@ -150,7 +150,8 @@ DANGER = [
     ("강제", re.compile(r"--force\b|--force-with-lease|--no-verify|--hard\b", re.I)),
     ("권한·시스템", re.compile(r"(^|[\s;&|(`])(sudo|su|chmod|chown|launchctl|defaults\s+write|security|crontab|"
                              r"systemctl|diskutil|csrutil)\b", re.I)),
-    ("비밀값", re.compile(r"token|secret|passw|api[_-]?key|private[_-]?key|credential|\.env\b|\.ssh|id_rsa|keychain|"
+    # token: 열 이름 나열(SELECT token, …)·tokenizer 는 빼고 값·변수·옵션 꼴만 (GITHUB_TOKEN·--token·token=…)
+    ("비밀값", re.compile(r"(?<![a-z])tokens?(?![a-z])(?!\s*[,)])(?!\s+(?:from|as)\b)|secret|passw|api[_-]?key|private[_-]?key|credential|\.env\b|\.ssh|id_rsa|keychain|"
                         r"\.pem\b|\.netrc|aws_|bearer", re.I)),
     ("원격 실행", re.compile(r"(curl|wget)[^|]*\|\s*(ba|z)?sh\b|\beval\b", re.I)),
     ("종료", re.compile(r"(^|[\s;&|(`])(kill|pkill|killall|shutdown|reboot)\b", re.I)),
@@ -444,6 +445,12 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
             # 시작된 경우) 창이 열린 동안 메시지를 '전달됨' 으로 가져가 버려서 감시(watchdog·failover)에서 빠짐 → 내림
             with conn:
                 adapters.stop_waiter(conn, sid)
+            if store.session_exists(conn, sid):  # 사용자 응답 대기 → 할 일표 표시·탭 옮기기 (원격 해소 설정과 무관)
+                from stoner import waittab
+                question = payload.get("tool_name") == "AskUserQuestion" or payload.get("notification_type") == "elicitation_dialog"
+                # PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서
+                waittab.mark(conn, sid, "question" if question else "permission", now, move=event == "Notification",
+                             tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if event == "PermissionRequest" and away(conn) and agent == "claude":

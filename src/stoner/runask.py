@@ -93,6 +93,7 @@ class Ask:
     armed: bool = False              # 위험도 높음: [✅ 실행] 을 한 번 눌러 [⚠️ 정말 실행] 을 기다리는 중
     level: str = runsummary.LOW
     post: str = field(default="", repr=False)  # 코드 글 본문
+    shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (userrun.markup_of)
 
 
 _asks: dict[str, Ask] = {}       # token → Ask (이 listen 프로세스 메모리에만)
@@ -247,8 +248,9 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
             ask.posts.append(ext)
             _remember(conn, ask)  # 올리는 중에 listen 이 죽어도 다음에 지울 수 있게
         ask.post = code
-        ask.external_id = userrun.post_code(ch, ask.thread_ref, code,
-                                            userrun.approve_buttons("a", ask.token, ask.nonce) if ask.nonce else None)
+        buttons = userrun.approve_buttons("a", ask.token, ask.nonce) if ask.nonce else None
+        ask.shown = userrun.markup_of(buttons) if buttons else ""
+        ask.external_id = userrun.post_code(ch, ask.thread_ref, code, buttons)
     except ChannelError as e:
         with _lock():
             _asks.pop(ask.token, None)
@@ -284,7 +286,7 @@ def crowd_fresh(now: float) -> bool:
     return ok_at is not None and now - ok_at <= CROWD_FRESH
 
 
-def press(conn, m, cfg, token: str, nonce: str, act: str, now: float, tap):
+def press(conn, m, cfg, token: str, nonce: str, act: str, now: float, tap, data: str = ""):
     """승인 대화 버튼 (userrun._press 가 사용자·대화 검증을 마친 뒤 부름). userrun.Hit."""
     import hmac
     from stoner import userrun
@@ -293,12 +295,19 @@ def press(conn, m, cfg, token: str, nonce: str, act: str, now: float, tap):
         if (ask is None or not ask.nonce or not hmac.compare_digest(ask.nonce, nonce) or not m.reply_to_ext
                 or m.reply_to_ext != ask.external_id or (act == "Y") != ask.armed and act != "n"):
             return tap(t("이미 처리됐거나 만료된 버튼"), m)
+        if not userrun.markup_ok(m, ask.shown, data):  # 버튼이 몰래 바뀜 (봇 토큰 유출 의심) → 무효
+            del _asks[token]
+            why = userrun.t("버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소")
+            _retired.append((ask, t("위험 확인 코드 무효: {why}", why=why), why))
+            userrun._log(f"risky ask {token} 버튼 바뀜 감지: {m.channel}:{m.author_id} ({m.external_id})")
+            return userrun.Hit(None, callback=userrun.t("거부: {why}", why=why))
     if act != "n" and not crowd_fresh(now):
         return tap(t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름"), m)
     if act == "y" and ask.level == runsummary.HIGH:
         with _lock():
             ask.nonce, ask.armed = userrun.new_nonce(), True
             buttons = userrun.approve_buttons("a", ask.token, ask.nonce, armed=True)
+            ask.shown = userrun.markup_of(buttons)
         return userrun.Hit(None, callback=t("위험도 높음 — 한 번 더 확인"), edit=userrun.armed_text(ask.post), buttons=buttons)
     with _lock():
         if _asks.get(token) is not ask:

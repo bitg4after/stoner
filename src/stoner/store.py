@@ -335,6 +335,41 @@ BEGIN
     SELECT NEW.id, g.peer FROM guard_pending p JOIN session_guard g ON g.session_id = p.session_id
     WHERE p.at >= NEW.created_at - 10;
 END;
+-- 사용자 요청 할 일표 (tasks.py). 채널 요청 한 건 = 한 줄. source_id: 사용자 채널 메시지(dispatcher 가 받은 것),
+-- handoff_id: 그 요청을 넘긴 마지막 handoff. state: working|review|waiting-user|waiting-session|done|failed|declined
+CREATE TABLE IF NOT EXISTS task (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id       TEXT UNIQUE,
+    handoff_id      TEXT,
+    channel         TEXT,
+    title           TEXT NOT NULL,
+    owner           TEXT,
+    state           TEXT NOT NULL,
+    next_step       TEXT,
+    note            TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    done_at         REAL
+);
+CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
+CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
+-- 사용자 응답을 기다리는 세션 (waittab.py): 권한 확인·질문 창이 뜬 때 기록, 다음 프롬프트·그 도구 실행·Stop 에 풂.
+-- 풀면 cleared_at 만 남김 (답한 뒤 늦게 온 Notification 이 다시 대기로 찍지 않게). 기다리는 중 = cleared_at IS NULL.
+-- mode: 탭을 어떻게 옮겼는지 (pending | cmux-move | cmux-title | herdr-title | tty-title | none), 풀 때 그대로 되돌림.
+-- restore_failures: 탭 되돌리기 실패 횟수 (1~2 면 다음 hook 에서 다시 시도). tool_use_id: 권한 확인한 도구 (그 도구 실행만 풂)
+CREATE TABLE IF NOT EXISTS session_wait (
+    session_id      TEXT PRIMARY KEY,
+    since           REAL NOT NULL,
+    reason          TEXT,
+    mode            TEXT,
+    target          TEXT,
+    origin          TEXT,
+    origin_index    INTEGER,
+    old_title       TEXT,
+    tool_use_id     TEXT,
+    cleared_at      REAL,
+    restore_failures INTEGER NOT NULL DEFAULT 0
+);
 -- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
 CREATE TABLE IF NOT EXISTS typed_prompt (
     session_id      TEXT PRIMARY KEY,
@@ -359,7 +394,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
               ("spawned_session", "closed_at", "REAL"), ("spawned_work", "closed_at", "REAL"),
               ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
-              ("message", "tags", "TEXT")]
+              ("message", "tags", "TEXT"),
+              ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
+              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
@@ -670,6 +707,9 @@ def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
         elif sid not in pids and ended is None:
             conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
             counts["session_ended"] += 1
+    # 끝난 세션의 사용자 응답 대기 기록 (권한 창이 뜬 채로 탭을 닫거나 프로세스가 죽으면 지울 hook 이 안 옴) · 하루 지난 푼 기록
+    conn.execute("DELETE FROM session_wait WHERE session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL) "
+                 "OR (cleared_at IS NOT NULL AND cleared_at < ?)", (now - 86400,))
     return {k: v for k, v in counts.items() if v}
 
 
@@ -741,7 +781,7 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 
 # 셸 명령으로 실행하는 설정. 사람이 확인한 값의 sha256 을 <키>_approved 에 두고, 실행 직전에 지금 값과 맞는지 봄 (보안 #24).
 # 같은 사용자 권한이면 해시도 고칠 수 있어서 완전히 막지는 못하고, 설정값만 바꾸는 주입을 막음
-APPROVED_COMMANDS = ("dispatcher_command", "summarizer")
+APPROVED_COMMANDS = ("dispatcher_command", "summarizer", "run_ai_explain", "run_explain_command")
 APPROVAL_INIT = "command_approval_init"
 
 

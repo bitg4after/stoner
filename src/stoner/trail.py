@@ -51,7 +51,7 @@ _EN = {
 }
 t = i18n.translator(_EN)
 
-LOGS = ("listen", "watchdog", "dispatcher", "sync", "report", "hook-errors")
+LOGS = ("listen", "watchdog", "dispatcher", "sync", "report", "hook-errors", "auto-allow")
 TAIL_BYTES = 2 * 1024 * 1024    # 로그 끝에서 이만큼만 읽음
 LOG_HITS = 5
 PREVIEW = 80

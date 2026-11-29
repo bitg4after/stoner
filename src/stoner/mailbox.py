@@ -209,6 +209,9 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         if ticket_key:
             conn.executemany("INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, ?)",
                              [(ticket_key, n, f"msg:{msg_id}", now) for n in names])
+    from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
+    tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
+                  reply_to=reply_to, subject=subject, body=body, now=now)
     return msg_id
 
 
@@ -327,6 +330,8 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
         if state not in HANDOFF_STATES:
             raise ValueError(state)
         conn.execute("UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'", (state, message_id))
+        from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
+        tasks.on_ack(conn, message_id, session_id, state, now)
 
 
 def inbox(conn, session_id: str | None, limit: int = 50,
