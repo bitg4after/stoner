@@ -213,6 +213,25 @@ def test_empty_board(conn):
     assert tasks.render(conn, NOW) == "요청 할 일 없음"
 
 
+def test_render_migrates_legacy_session_wait(conn):
+    with conn:
+        conn.execute("DROP TABLE session_wait")
+        conn.execute("CREATE TABLE session_wait (session_id TEXT PRIMARY KEY, since REAL NOT NULL, "
+                     "reason TEXT, mode TEXT, target TEXT, origin TEXT, origin_index INTEGER, old_title TEXT)")
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
+                     (WORK, NOW - 180))
+        # The broken release stamped this version even when the columns were missing.
+        conn.execute("PRAGMA user_version = 287515624")
+        tasks.add(conn, "권한 확인 기다림", NOW - 100, owner=WORK)
+
+    migrated = store.connect()
+    assert "권한 확인 대기 3분" in tasks.render(migrated, NOW)
+    assert migrated.execute("SELECT tool_use_id, cleared_at, restore_failures FROM session_wait WHERE session_id = ?",
+                            (WORK,)).fetchone() == (None, None, 0)
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
+    migrated.close()
+
+
 def test_mcp_task_and_status_board(conn, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", WORK)
     out = mcp_server.call("task", {"action": "add", "title": "MCP 로 넣은 일", "next": "첫 단계"})

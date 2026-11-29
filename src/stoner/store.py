@@ -394,7 +394,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
               ("spawned_session", "closed_at", "REAL"), ("spawned_work", "closed_at", "REAL"),
               ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
-              ("message", "tags", "TEXT")]
+              ("message", "tags", "TEXT"),
+              ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
+              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
