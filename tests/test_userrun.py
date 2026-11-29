@@ -1501,10 +1501,12 @@ class ButtonChannel(FakeChannel):
         self.buttons: list[tuple[str, str, list]] = []   # (대화, external_id, 버튼)
         self.answers: list[str] = []
         self.edit_buttons: list = []
+        self.markups: dict = {}
 
     def send_buttons(self, thread_ref, text, buttons):
         ext = self.reply(thread_ref, text, None)
         self.buttons.append((thread_ref, ext, buttons))
+        self.markups[ext] = buttons
         return ext
 
     def answer_callback(self, callback_id, text):
@@ -1513,6 +1515,7 @@ class ButtonChannel(FakeChannel):
     def edit_message(self, thread_ref, external_id, text, buttons=None):
         super().edit_message(thread_ref, external_id, text)
         self.edit_buttons.append(buttons)
+        self.markups[external_id] = buttons
 
 
 @pytest.fixture
@@ -1527,8 +1530,10 @@ def posted_buttons(env):
     return ext, [data for _, data in rows[0]]
 
 
-def press(env, data, ext, n=70, author=OWNER, chat=RUN_CHAT, now=T0 + 1):
-    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n))
+def press(env, data, ext, n=70, author=OWNER, chat=RUN_CHAT, now=T0 + 1, markup=None):
+    if markup is None:
+        markup = userrun.markup_of(env.ch.markups.get(ext))
+    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n), markup=markup)
     (m, r), = ingest(env, m, now=now)
     return m, r
 
@@ -1632,8 +1637,9 @@ def test_ai_note_is_separate_post_after_code(benv, monkeypatch):
     env = benv
     explain.reset()
     with env.conn:
-        store.set_setting(env.conn, "summarizer", "fake-llm")
-        store.approve_setting(env.conn, "summarizer")
+        for key, value in (("run_ai_explain", "on"), ("run_explain_command", "fake-llm")):
+            store.set_setting(env.conn, key, value)
+            store.approve_setting(env.conn, key)
     seen = {}
     monkeypatch.setattr(explain, "_spawn", lambda target, args: target(*args))
     monkeypatch.setattr(explain, "_ask", lambda cmd, prompt: seen.setdefault("prompt", prompt) and "판정: 안전\n괜찮음")
@@ -1646,3 +1652,79 @@ def test_ai_note_is_separate_post_after_code(benv, monkeypatch):
     assert note.startswith("🤖 참고 설명(AI)") and "규칙 판정과 다름" in note
     assert len(env.ch.buttons) == 1  # 설명 글엔 버튼 없음
     assert row(env, run_id)["state"] == "announced"
+
+
+def test_expired_or_restarted_buttons_are_void(benv):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (yes, _) = posted_buttons(env)
+    members_checked(env)
+    _, r = press(env, yes, ext, now=T0 + 10 ** 6)  # 만료 뒤
+    assert r.run is None and row(env, run_id)["state"] != "running"
+    run2 = register(env, script(env, name="b.sh"), now=T0 + 2)
+    announce(env, now=T0 + 2)
+    ext2, (yes2, _) = posted_buttons(env)
+    userrun.reset()  # listen 재시작 (메모리 비움)
+    members_checked(env, now=T0 + 3)
+    _, r = press(env, yes2, ext2, n=71, now=T0 + 3)
+    assert r.run is None and "이미 처리됐거나" in r.callback and row(env, run2)["state"] == "announced"
+
+
+def test_second_step_data_on_low_risk_or_other_kind_is_refused(benv):
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (yes, _) = posted_buttons(env)
+    members_checked(env)
+    assert press(env, yes.replace(":y", ":Y"), ext)[1].run is None                     # 낮음에 바로 :Y
+    assert press(env, yes.replace("rb:r:", "rb:a:"), ext, n=71)[1].run is None         # 종류 바꿔치기
+    assert row(env, run_id)["state"] == "announced"
+
+
+def test_arm_then_deny(benv):
+    env = benv
+    run_id = register(env, script(env, body="rm -rf ./build\n"))
+    announce(env)
+    ext, (yes, _) = posted_buttons(env)
+    members_checked(env)
+    press(env, yes, ext)
+    (_, no2), = [[d for _, d in row_] for row_ in env.ch.edit_buttons[-1]]
+    _, r = press(env, no2, ext, n=71)
+    assert r.run is None and row(env, run_id)["state"] == "canceled"
+
+
+def test_swapped_button_markup_voids_request(benv):
+    """봇 토큰이 새 [❌ 거부] 이름에 허용 데이터를 붙여도 (editMessageReplyMarkup) 실행 안 됨."""
+    env = benv
+    run_id = register(env, script(env))
+    announce(env)
+    ext, (yes, no) = posted_buttons(env)
+    members_checked(env)
+    swapped = userrun.markup_of([[("✅ 실행", no), ("❌ 거부", yes)]])
+    _, r = press(env, yes, ext, markup=swapped)
+    assert r.run is None and "버튼이 바뀜" in r.callback and row(env, run_id)["state"] == "canceled"
+    run2 = register(env, script(env, name="b.sh"), now=T0 + 2)
+    announce(env, now=T0 + 2)
+    ext2, (yes2, _) = posted_buttons(env)
+    members_checked(env, now=T0 + 2)
+    _, r = press(env, yes2, ext2, n=71, now=T0 + 2, markup="")  # 채널이 버튼을 안 알려 줌
+    assert r.run is None and row(env, run2)["state"] == "canceled"
+
+
+def test_script_ai_note_is_removed_when_closed(benv, monkeypatch):
+    from stoner import explain
+    env = benv
+    with env.conn:
+        for key, value in (("run_ai_explain", "on"), ("run_explain_command", "fake-llm")):
+            store.set_setting(env.conn, key, value)
+            store.approve_setting(env.conn, key)
+    monkeypatch.setattr(explain, "_spawn", lambda target, args: target(*args))
+    monkeypatch.setattr(explain, "_ask", lambda cmd, prompt: "판정: 주의\n설명")
+    run_id = register(env, script(env))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    note_ext = f"{RUN_CHAT}:{env.ch._next}"
+    with env.conn:
+        userrun.cancel(env.conn, run_id, T0 + 1)
+    userrun.flush(env.conn, env.ch, T0 + 2, log=quiet)
+    assert any(e[1] == note_ext and "AI 참고 설명 지움" in e[2] for e in env.ch.edits)
