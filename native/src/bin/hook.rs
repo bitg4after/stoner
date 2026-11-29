@@ -4,7 +4,8 @@
 //! 아래는 아무것도 쓰기 전에 Python 으로 넘김 (읽은 stdin 을 그대로 다시 먹임):
 //! 첫 기록(에이전트 pid·버전을 ps 로 찾음) · 종료된 세션 되살림 · DB 없음 · 스키마 버전 다름 · 예상 밖 입력 · panic ·
 //! 사용자 응답 대기 기록(session_wait)이 있는 세션의 프롬프트·도구 실행·Stop (옮긴 탭 되돌림, waittab.py).
-//! PreToolUse 는 도구 제한 표시가 붙은 세션·stoner 글자가 적힌 도구 호출만 Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
+//! PreToolUse 는 도구 제한 표시가 붙은 세션·'같은 종류 허용'이 살아 있는 세션·stoner 글자가 적힌 도구 호출만
+//! Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
 //! 어떤 경우에도 exit 0, stdout 은 대기 메시지 주입 JSON·도구 제한 결정 JSON 뿐 (hook.py 와 같은 약속, tests/test_hook_contract.py).
 use regex::Regex;
 use rusqlite::{params, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -512,8 +513,9 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
 }
 
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
-/// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect)만
-/// Python(guard.py)이 판정함. 아무것도 쓰지 않음 (기록은 PostToolUse)
+/// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect),
+/// 사용자가 준 '같은 종류 허용'이 살아 있는 세션(grant.py)만 Python(guard.py)이 판정함.
+/// 아무것도 쓰지 않음 (기록은 PostToolUse)
 fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     let Some(session_id) = payload.get("session_id").and_then(Value::as_str) else {
         return Ok(None);
@@ -547,7 +549,20 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
             |_| Ok(()),
         )
         .optional()?;
-    match guarded {
+    if guarded.is_some() {
+        return Err(Fail::Delegate);
+    }
+    // 사용자가 채널 버튼으로 준 '같은 종류 허용'이 살아 있으면 그 판정(종류·위험 분류)은 Python(grant.match)이 함
+    let granted = conn
+        .query_row(
+            "SELECT 1 FROM remote_grant WHERE session_id IN \
+             (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) \
+             AND expires_at > ?2 AND revoked_at IS NULL LIMIT 1",
+            params![session_id, stoner_native::now()],
+            |_| Ok(()),
+        )
+        .optional()?;
+    match granted {
         Some(()) => Err(Fail::Delegate),
         None => Ok(None),
     }

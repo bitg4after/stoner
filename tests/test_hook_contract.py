@@ -305,3 +305,29 @@ def test_wait_cleared_by_next_tool_run(env):
     r = run_hook(env, {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {}})
     assert r.returncode == 0  # 푼 기록만 남으면 Rust 는 다시 넘기지 않음 (평소 경로)
     assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(3,)]  # 평소 기록도 그대로
+
+
+def test_pre_tool_use_allows_same_kind_while_a_grant_is_live(env):
+    """채널 버튼으로 준 '같은 종류 허용'(grant.py): 살아 있으면 Rust 도 Python 으로 넘겨 같은 판정."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
+            "tool_input": {"command": "uv run pytest -q"}}
+    assert run_hook(env, base).stdout == ""
+    now = time.time()
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at) "
+                     "VALUES ('s1', 'Bash: uv run pytest', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
+    conn.close()
+    out = json.loads(run_hook(env, base).stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "allow" and "Bash: uv run pytest" in out["permissionDecisionReason"]
+    for command in ("make build", "uv run pytest -q; rm -rf build"):
+        r = run_hook(env, {**base, "tool_input": {"command": command}})
+        assert r.returncode == 0 and r.stdout == "", command
+    assert "grant#1" in (db.parent / "grant-allow.log").read_text()
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE remote_grant SET expires_at = ?", (now - 1,))
+    conn.close()
+    assert run_hook(env, base).stdout == ""

@@ -250,6 +250,9 @@ _EN = {
         "register the dispatcher watchdog (stoner watchdog) to run every minute via launchd",
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
+    "채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)":
+        "turn off 'allow this kind' grants given with the channel button (list them with /grant or /pending on the channel)",
+    "살아 있는 허용을 끔 (세션을 주면 그 세션만)": "turn off live grants (only that session when given)",
     "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
     "stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)":
         "print stoner's default dispatcher principles (your own principles file is read right after them)",
@@ -884,6 +887,9 @@ def main() -> None:
     close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     gp = sub.add_parser("guard", help=t("다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기"))
     gp.add_argument("--off", metavar="SESSION|all", help=t("이 세션의 제한을 풂 (사용자가 직접 실행)"))
+    grp = sub.add_parser("grant", help=t("채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)"))
+    grp.add_argument("--clear", nargs="?", const="all", metavar="SESSION|all", required=True,
+                     help=t("살아 있는 허용을 끔 (세션을 주면 그 세션만)"))
     il = sub.add_parser("install-listen", help=t("launchd 로 stoner listen 상시 실행 등록"))
     il.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     il.add_argument("--dry-run", action="store_true")
@@ -1140,6 +1146,9 @@ def main() -> None:
     elif args.command == "guard":
         from stoner import guard
         guard.main(args.off)
+    elif args.command == "grant":
+        from stoner import grant
+        grant.main(args.clear)
     elif args.command == "install-listen":
         install.install_listen(args.channel, args.dry_run, args.uninstall)
     elif args.command == "watchdog":

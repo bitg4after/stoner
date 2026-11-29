@@ -74,6 +74,32 @@ cmux 가 비밀번호 모드(`socketControlMode: "password"`)이면 위 명령�
 
 PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼 없이 알리기만 한다.
 
+### 작업 폴더 안 편집 (`confine.py`, `remote.classify`)
+
+`비밀값` 분류는 판정이 아니라 가리기라서 명령·에이전트 설명·파일 경로의 낱말(token·secret 등)만으로도 걸린다.
+걸린 분류가 `비밀값` **하나뿐**이고 하는 일이 그 세션 자신의 작업 폴더 안에서 끝나면 분류를 지워 일반 버튼을 담는다. 모르면 지금처럼 가림.
+
+- 작업 폴더: 그 세션이 기록한 worktree(`session_worktree`)·cwd 의 git 저장소 맨 위 폴더. 설치된 stoner checkout(`<stoner_home>/src` 가 가리키는 곳·지금 도는 stoner 코드의 저장소), stoner 폴더·데이터 폴더(지금·예전 위치), `~/.claude`·`~/.codex`·`~/.gemini`·`~/.config`·`~/Library`(launchd 포함), 비밀값 폴더, 홈 폴더 자체를 품거나 그 안에 있는 저장소는 제외. 경로는 모두 stoner 설정(`store`)에서 얻음
+- 파일 도구(Edit·Write·MultiEdit·NotebookEdit): 대상이 작업 폴더 안(링크는 따라간 실제 경로), `.git` 밖, 에이전트 지시·자동 실행 파일(`CLAUDE.md`·`.envrc`·`.git/hooks` 등)·비밀값 파일(`.env`·`credentials.json`·`*.pem` 등)이 아님
+- Bash: 조각마다 읽기 전용 명령(`readonly.py` 와 같은 판정) 또는 경로가 다 보이는 쓰기 — `cp`·`mv`·`mkdir`·`touch`·`tee`(값 없는 짧은 옵션만), `sed -i`(`w`·`e`·`r`·`-f` 없음), `cat`·`tee` 의 heredoc, `>`·`>>` — 이고 쓰는 곳이 모두 위 조건을 만족. 명령 치환·변수·셸 펼침(`*`)·인터프리터·`uv run`·`pytest` 같은 코드 실행·네트워크·`eval`·백그라운드·모르는 명령은 해당 안 됨
+- 비밀값 모양(`runask.has_secret`: `TOKEN=…` 대입·`Authorization:`·`--token x`·주소 속 비밀번호 등, `redact`: 봇·GitHub 토큰 등)이 실제로 들어 있으면 해당 안 됨 (채널에 보이면 안 되므로)
+- 행동 분류(삭제·push·강제·권한·원격 실행·종료)가 같이 걸리면 그대로 (지우는 것은 `비밀값` 뿐)
+
+### 같은 종류 허용 (`grant.py`)
+
+권한 확인 글에 두 번째 줄 버튼 `[이 세션 30분 같은 종류 허용]` (`ra:<token>:g`). 누르면 그 확인을 허용(키 `1`, 자리 비움은 hook 결정 allow)하고,
+실제로 허용됐을 때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(`guard.check`)이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령, 비밀값 모양은 가림).
+
+- 만드는 길은 사용자 버튼뿐: listen 이 받은 버튼 누름(허용 사용자·peer 아님·relay 잠금·보낸 글·같은 대화·`sent` 상태 — 허용·거부 버튼과 같은 검증) → `remote.answer_button`. 에이전트 명령·MCP 도구로 만들거나 늘리는 길은 없음. 표는 stoner 데이터 보호(`guard.self_protect`) 안이고 `stoner query` 로 읽을 수 있는 표(`query.TABLES`)에 없음. 에이전트가 쓸 수 있는 것은 끄기(`stoner grant --clear [세션]`)뿐
+- 버튼을 달지 않음·받지 않음: 위험 분류(작업 폴더 안 편집 판정 뒤)·잘린 명령, dispatcher 세션, 보호 중인 세션(다른 사람·relay 요청), `remote_grant off`, 종류를 못 정하는 것
+- 종류 (`grant.category`)
+  - Bash: 명령 이름 묶음. `git`·`uv`·`npm`·`cargo`·`make`·`gh`·`docker` 등은 하위 명령까지(`uv run pytest`, `git status`). 파이프 뒤 `grep`·`head`·`tail`·`wc` 같은 읽기 명령과 `cd` 는 뺌. 새 명령의 묶음이 허용한 묶음 안에 들면 같은 종류 (`git diff · git status` 허용은 `git status` 도 덮음)
+  - 파일 편집: 같은 작업 폴더 (위 '작업 폴더 안 편집' 조건 그대로) · WebFetch: 같은 호스트 · MCP: 같은 도구 이름
+  - 줄 수 없음: stoner 를 부르는 명령·stoner 보호에 걸린 것, 셸·인터프리터에 코드를 넘김(`bash -c`·`python`·`xargs`·`| sh`), 앞말(`sudo`·`env`·`nohup`), 삭제·종료·권한 명령, 네트워크·외부로 내보내기(`guard._OUTBOUND`)·터미널 입력·되돌리기 어려운 일, 변수·명령 치환, 경로로 부르는 실행 파일(`./run.sh`), 작업 폴더 밖에 쓰는 리다이렉트, 돈·거래 낱말(trade·order·buy·sell·pay·transfer·wallet 등), `mcp__stoner__*`
+- 쓸 때도 다시 판정: 보호 중인 세션·dispatcher·stoner 보호에 걸림·위험 분류·1500자 넘는 명령이면 허용이 있어도 평소대로 확인
+- Rust hook(`stoner-hook`)은 살아 있는 허용이 있는 세션의 PreToolUse 만 Python 으로 넘김 (`tests/test_hook_contract.py` 에서 두 경로가 같은 결과)
+- 시간: 30분 (`remote_grant_min` 으로 1~30분, 늘릴 수 없음). 끄기: 채널 `/grant clear` · `stoner grant --clear [세션|all]`. 목록: 채널 `/grant`·`/pending`
+
 ### 위험 작업 → 사용자 승인 전용 대화 (`runask.py`)
 [사용자 승인 원격 실행](user-run-v1.md)을 쓸 수 있는 상태(`run_enabled`·`run_chat`·`run_dirs`·`run_allowed_users` 터미널 승인, 환경변수·CA 확인 통과)이고
 승인 전용 대화에 봇과 사용자만 있으면, 평소 모드의 **Bash** 위험 권한 확인은 일반 대화·dispatcher 에는 지금처럼 가린 알림 + "승인 전용 대화로 보냄" 한 줄만,
@@ -182,11 +208,14 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
 | `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |
+| `remote_grant` | on | off 면 '같은 종류 허용' 버튼을 달지 않고 남은 허용도 쓰지 않음 |
+| `remote_grant_min` | 30 | '같은 종류 허용' 시간 (분, 1~30) |
 
 ## 저장
 
 `remote_ask` 테이블 (`store.py`). state: recorded → queued → (forwarded →) sent → done | stale | expired | failed. 7일 지난 기록은 지운다.
 dispatcher 중계: `forwarded_at`·`forward_msg`(dispatcher 에 넘긴 메시지), `ask_msg`(버튼을 붙일 dispatcher 채널 글).
+`grant_kind`: '같은 종류 허용' 버튼을 달 수 있으면 그 종류. `remote_grant`: 사용자가 준 허용 (세션·종류·누른 사람·token·만료·끈 시각).
 
 ## 범위 밖 (v1)
 

@@ -142,7 +142,7 @@ def test_permission_waits_for_notification_then_sends_buttons_and_allow_presses_
     assert notify(106.0) == token
     remote.flush(conn, ch, 107.0, CHAT)
     assert "🔐 Airflow PR (s1) 권한 확인" in ch.sent[0] and "uv run pytest -q" in ch.sent[0] and "도구: Bash" in ch.sent[0]
-    assert ch.buttons[0] == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]
+    assert ch.buttons[0] == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")], [("이 세션 30분 같은 종류 허용", f"ra:{token}:g")]]
     r = press(conn, ch, f"ra:{token}:y", f"{CHAT}:901", 120.0)
     assert r.status == "command" and ch.answers == ["✅ 허용함"]
     assert calls["keys"] == [("send", "--force", "--surface", "SURF", "1")]
@@ -170,7 +170,7 @@ def test_session_in_herdr_pane_is_answered_through_herdr(env, tmp_path):
     token = perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    assert ch.buttons[0] == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]
+    assert ch.buttons[0] == [[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")], [("이 세션 30분 같은 종류 허용", f"ra:{token}:g")]]
     press(conn, ch, f"ra:{token}:y", ch_ext(ch), 110.0)
     t2 = perm(conn, 200.0)
     notify(206.0)
@@ -899,7 +899,7 @@ def test_ask_goes_to_dispatcher_and_ask_attaches_real_buttons(disp, monkeypatch,
     # dispatcher 요약 다음에 stoner 가 기록으로 만든 실제 명령·버튼 글
     assert ch.sent[0] == "Airflow PR 이 테스트 실행 허락을 기다림"
     assert "🔐 Airflow PR (s1) 권한 확인" in ch.sent[1] and "uv run pytest -q" in ch.sent[1]
-    assert ch.buttons == [[[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")]]]
+    assert ch.buttons == [[[("허용", f"ra:{token}:y"), ("거부", f"ra:{token}:n")], [("이 세션 30분 같은 종류 허용", f"ra:{token}:g")]]]
     assert state(conn, token) == "sent"
     r = press(conn, ch, f"ra:{token}:y", ch_ext(ch), 120.0)   # 기존 버튼 확인 그대로
     assert r.status == "command" and ch.answers == ["✅ 허용함"] and calls["keys"] == [("send", "--force", "--surface", "SURF", "1")]
@@ -1201,7 +1201,7 @@ def test_expired_button_renotifies_once_and_pending_reissues(env):
     assert "🔁 Airflow PR (s1)" in reply and "uv run pytest -q" in reply and state(conn, old) == "reissued"
     remote.flush(conn, ch, 801.0, CHAT)
     new = sent_token(conn)
-    assert new != old and ch.buttons[-1] == [[("허용", f"ra:{new}:y"), ("거부", f"ra:{new}:n")]]
+    assert new != old and ch.buttons[-1] == [[("허용", f"ra:{new}:y"), ("거부", f"ra:{new}:n")], [("이 세션 30분 같은 종류 허용", f"ra:{new}:g")]]
     assert conn.execute("SELECT origin_at FROM remote_ask WHERE token = ?", (new,)).fetchone()[0] == 100.0
     press(conn, ch, f"ra:{new}:y", ch_ext(ch), 810.0)                    # 새 버튼은 새 시간 안에서 1회용
     assert ch.answers[-1] == "✅ 허용함" and calls["keys"] == [("send", "--force", "--surface", "SURF", "1")]
@@ -1268,7 +1268,7 @@ def test_ask_reissues_expired_token_while_prompt_is_open(disp, monkeypatch, caps
     assert state(conn, old) == "reissued" and "새 token" in err
     ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None)
     new = sent_token(conn)
-    assert new in err and ch.buttons[-1] == [[("허용", f"ra:{new}:y"), ("거부", f"ra:{new}:n")]]
+    assert new in err and ch.buttons[-1] == [[("허용", f"ra:{new}:y"), ("거부", f"ra:{new}:n")], [("이 세션 30분 같은 종류 허용", f"ra:{new}:g")]]
     press(conn, ch, f"ra:{new}:y", ch_ext(ch), time.time())
     assert ch.answers[-1] == "✅ 허용함"
     for token in (old, new):                                              # 답한 뒤에는 다시 발급 안 됨
