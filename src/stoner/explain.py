@@ -3,13 +3,20 @@
 - 입력은 명령(또는 스크립트) 원문만. 에이전트가 쓴 설명·요약·등록한 쪽 이름은 넘기지 않음
 - 원문 속 글(주석·문자열)이 AI 를 속일 수 있으므로 머리에 그렇게 적고, 판단은 원문·규칙 요약(runsummary)을 기준으로 하라고 둠
 - 규칙 판정이 '높음' 인데 AI 가 '안전' 이라고 하면 '⚠️ 규칙 판정과 다름' 을 붙임
-- 실행: 설정한 summarizer 명령(터미널에서 승인한 값만, store.command_approved)을 별도 스레드에서. 끝나면 결과를 메모리에 두고,
-  listen 관리 흐름(userrun.flush·runask.flush)이 그 요청이 아직 열려 있을 때만 올림. 실패·시간 초과면 아무것도 올리지 않음
-- 끄기: stoner config set run_ai_explain off"""
+- 기본 꺼짐. 켜기는 run_ai_explain=on 과 run_explain_command 둘 다 터미널에서 승인한 값일 때만 (에이전트가 CLI 로 다시 켜지 못하게).
+  report 의 summarizer 는 쓰지 않음 (그 명령은 도구를 쓸 수 있는 에이전트일 수 있음)
+- 실행: 승인 전 원문(공격자가 만들 수 있는 글)을 넣으므로 격리 — 빈 임시 폴더에서, 최소 환경변수로. 명령은 도구 없이
+  (`claude -p --tools "" --strict-mcp-config` 처럼) 정할 것. claude 명령에 `--tools ""` 가 없으면 실행하지 않음
+- 별도 스레드에서 돌고 끝나면 결과를 메모리에 두고, listen 관리 흐름(userrun.flush·runask.flush)이 그 요청이 아직 열려 있을 때만
+  올림. 실패·시간 초과면 아무것도 올리지 않음
+- 본문은 줄마다 '┆ ' 를 붙이고 stoner 요약 흉내(📋·위험도:·🔐·/run) 줄은 뺌
+- 끄기: stoner config set run_ai_explain off (끄는 것은 승인 없이)"""
 import os
 import re
 import secrets
+import shlex
 import subprocess
+import tempfile
 import threading
 import unicodedata
 
@@ -25,7 +32,10 @@ _EN = {
 }
 t = i18n.translator(_EN)
 
-KEY = "run_ai_explain"           # off 면 안 붙임 (기본 on, summarizer 가 승인돼 있을 때만 동작)
+KEY = "run_ai_explain"           # on 이고 터미널에서 승인한 값일 때만 (기본 off)
+COMMAND_KEY = "run_explain_command"  # 설명을 만들 명령 (stdin 프롬프트 → stdout, 터미널 승인 필요)
+ENV_KEEP = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SHELL")
+_FAKE = re.compile(r"^\s*(📋|🔐|🤖|⚠️|✅|❌|위험도\s*[:：]|risk\s*:|무엇\s*[:：]|영향\s*[:：]|AI 판정|/run\b)", re.I)
 TIMEOUT = 120
 MAX_INPUT = 20000                # 넘으면 앞부분만 넘김 (글에 그렇게 적음)
 MAX_LINES, MAX_CHARS = 12, 1200
@@ -70,13 +80,29 @@ def reset() -> None:
 
 
 def command(conn) -> str | None:
-    """쓸 수 있으면 summarizer 명령. 꺼졌거나 summarizer 가 없거나 터미널에서 승인한 값이 아니면 None."""
-    if store.get_setting(conn, KEY, "on").strip().lower() == "off":
+    """쓸 수 있으면 설명 명령. 켜기(run_ai_explain=on)와 명령(run_explain_command)이 모두 터미널에서 승인한 값이어야 함.
+    claude 명령이면 도구를 끈 것(`--tools ""`)만."""
+    on = store.get_setting(conn, KEY, "off").strip()
+    if on.lower() != "on" or not store.command_approved(conn, KEY, on):
         return None
-    cmd = store.get_setting(conn, "summarizer", "").strip()
-    if not cmd or not store.command_approved(conn, "summarizer", cmd):
+    cmd = store.get_setting(conn, COMMAND_KEY, "").strip()
+    if not cmd or not store.command_approved(conn, COMMAND_KEY, cmd):
+        return None
+    if not tools_off(cmd):
         return None
     return cmd
+
+
+def tools_off(cmd: str) -> bool:
+    """claude 명령이면 `--tools ""` (도구 없음)가 있어야 함. 다른 명령은 사용자가 정한 대로."""
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not any(os.path.basename(w) == "claude" for w in words[:3]):
+        return True
+    return any(w == "--tools" and i + 1 < len(words) and words[i + 1] == "" for i, w in enumerate(words)) \
+        or "--tools=" in words
 
 
 def _clean(text: str) -> str:
@@ -84,6 +110,11 @@ def _clean(text: str) -> str:
     out = "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs"))
     lines = [line.rstrip() for line in out.strip().splitlines() if line.strip()][:MAX_LINES]
     return "\n".join(lines)[:MAX_CHARS]
+
+
+def _quote(lines: list[str]) -> list[str]:
+    """stoner 글 흉내(요약·코드 줄)는 빼고, 남은 줄은 '┆ ' 로 시작하게 (AI 가 쓴 글임이 줄마다 보이게)."""
+    return ["┆ " + line.replace("`", "'") for line in lines if not _FAKE.match(line)]
 
 
 def compose(output: str, rule_high: bool) -> str | None:
@@ -100,14 +131,23 @@ def compose(output: str, rule_high: bool) -> str | None:
     if rule_high and verdict == "안전":
         head.append(t("⚠️ 규칙 판정과 다름 (규칙: 🔴 높음 · AI: 안전)"))
     head.append(t("AI 판정: {verdict}", verdict=t(verdict or "(없음)")))
-    return "\n".join([*head, "", *lines]).rstrip()
+    return "\n".join([*head, "", *_quote(lines)]).rstrip()
+
+
+def child_env() -> dict[str, str]:
+    """최소 환경변수 (listen 의 토큰·프록시·다른 설정이 넘어가지 않게). 설명용 실행은 세션으로 기록하지 않음."""
+    env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+    env.update({k: v for k, v in os.environ.items() if k.startswith("ANTHROPIC_API_KEY")})
+    env["STONER_NO_RECORD"] = "1"
+    return env
 
 
 def _ask(cmd: str, prompt: str) -> str | None:
-    env = {**os.environ, "STONER_NO_RECORD": "1"}  # 설명용 에이전트 실행은 세션으로 기록하지 않음
     try:
-        args, shell = command_args(cmd, cmd)
-        r = subprocess.run(args, shell=shell, input=prompt, capture_output=True, text=True, timeout=TIMEOUT, env=env)
+        with tempfile.TemporaryDirectory(prefix="stoner-explain-") as cwd:  # 빈 폴더에서 (프로젝트 파일을 못 보게)
+            args, shell = command_args(cmd, cmd)
+            r = subprocess.run(args, shell=shell, input=prompt, capture_output=True, text=True, timeout=TIMEOUT,
+                               env=child_env(), cwd=cwd)
     except (subprocess.TimeoutExpired, OSError):
         return None
     return r.stdout if r.returncode == 0 else None
