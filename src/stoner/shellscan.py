@@ -43,6 +43,7 @@ class Word:
     value: str = ""
     quoted: bool = False
     vars: list = field(default_factory=list)  # 작은따옴표 밖의 $NAME·${...}
+    glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
 
 
 @dataclass
@@ -56,6 +57,7 @@ class Simple:
 class Executed:
     text: str          # 판정할 글자 (빠진 인자는 '' 또는 그 안의 변수만)
     exec_texts: list   # 셸·인터프리터가 낀 명령의 글자 (stoner.db 를 인터프리터로 여는지 판정)
+    command_text: str = ""  # text 에서 검색 명령의 공백 낀 검색어도 뺀 것 (stoner config set 같은 명령 판정용)
 
 
 def _close(cmd: str, i: int, opener: str = "(", closer: str = ")") -> int:
@@ -258,7 +260,9 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             w.value += m.group()
             i = m.end()
             continue
-        cur().value += c
+        w = cur()
+        w.value += c
+        w.glob = w.glob or c in "*?[{"
         i += 1
     end_word()
     if expect_delim:
@@ -341,7 +345,8 @@ def _is_exec(s: Simple) -> bool:
            for w in s.words):
         return True
     name, args = _head(s)
-    return name in _TO_VAR or (name == "printf" and any(w.value.startswith("-v") for w in args))
+    # . (dot) 은 파일을 셸 코드로 읽음 (source 와 같음). 인자 자리의 . 은 폴더라 명령 자리만 봄
+    return name in _TO_VAR or name == "." or (name == "printf" and any(w.value.startswith("-v") for w in args))
 
 
 def _option_texts(args: list[tuple[int, Word]], positional: bool) -> set[int]:
@@ -401,6 +406,95 @@ def _message_args(s: Simple) -> set[int]:
     return set()
 
 
+# 검색어 인자가 명령으로 실행되지 않는 검색 명령 (grep "stoner config set" 같은 오탐 방지).
+# ag·ack(--pager)·git grep(-O·--open-files-in-pager)은 인자를 셸로 실행할 수 있어 넣지 않음
+_SEARCH = {"grep", "egrep", "fgrep", "rg"}
+_GIT_SEARCH = {"log", "show", "diff"}
+# 인자를 명령으로 실행하게 만드는 긴 옵션. 줄임(--ext → --ext-diff)도 같이 봄. 하나라도 있으면 검색어를 빼지 않음
+_SEARCH_EXEC_LONG = ("--pre", "--hostname-bin", "--ext-diff", "--textconv", "--open-files-in-pager", "--pager",
+                     "--exec")
+
+
+def _exec_opt(value: str) -> bool:
+    name = value.split("=", 1)[0]
+    if not name.startswith("--"):
+        return False
+    return any(name.startswith(full) or (len(name) > 2 and full.startswith(name)) for full in _SEARCH_EXEC_LONG)
+
+
+# 값을 받지 않는 옵션 (패턴 위치를 찾을 때 건너뜀). 여기 없는 옵션이 나오면 그 뒤가 값인지 모르므로 더 찾지 않음
+_GREP_FLAGS = set("rRnicvwlLHhoqsxEFGPzZaIUbTu")
+_RG_FLAGS = set("inclLHhoqsxvwFPSUuzaIbNp")  # rg -r(바꿀 글)·-E(인코딩) 은 값을 받음
+_SEARCH_LONG_FLAGS = {
+    "--recursive", "--line-number", "--ignore-case", "--count", "--files-with-matches", "--files-without-match",
+    "--word-regexp", "--line-regexp", "--fixed-strings", "--invert-match", "--with-filename", "--no-filename",
+    "--only-matching", "--quiet", "--silent", "--extended-regexp", "--perl-regexp", "--no-heading", "--heading",
+    "--hidden", "--no-ignore", "--smart-case", "--case-sensitive", "--multiline", "--follow", "--text", "--null",
+    "--no-messages", "--byte-offset", "--column", "--vimgrep", "--json", "--pretty", "--stats", "--no-line-number",
+    "--unrestricted"}
+_GIT_PATTERN_OPTS = ("-S", "-G", "--grep")
+
+
+def _pattern_args(s: Simple) -> set[int]:
+    """검색 명령(grep·rg·git log|show|diff)의 검색어 자리에 있는 공백 낀 인자 위치. 검색어는 명령으로 실행되지 않음.
+    검색어 자리만: grep·rg 는 -e/--regexp 값, -e 가 없으면 첫 위치 인자 (rg -r·grep --label 처럼 글을 그대로 출력하는
+    옵션 값은 빼지 않음 — 출력을 파일·셸로 넘겨 실행할 수 있음). git 은 -S·-G·--grep 값.
+    경로(공백 낀 폴더)일 수도 있어 경로 판정용 text 에서는 빼지 않고 command_text 에서만 뺌.
+    git 은 하위 명령이 바로 와야 함 (git -c core.pager=… 처럼 설정으로 실행하게 하는 것 제외)."""
+    words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
+    start = next((k for k, (_, w) in enumerate(words)
+                  if not (not w.quoted and _ASSIGN.match(w.value)) and w.value not in _PREFIX), None)
+    if start is None:
+        return set()
+    name, rest = _name(words[start][1]), words[start + 1:]
+    if name == "git":
+        if not rest or rest[0][1].value not in _GIT_SEARCH:
+            return set()
+        rest = rest[1:]
+    elif name not in _SEARCH:
+        return set()
+    if any(_exec_opt(w.value) for _, w in rest):
+        return set()
+    targets = {i for i, w in enumerate(s.words) if i > 0 and isinstance(s.words[i - 1], str)}
+    rest = [(i, w) for i, w in rest if i not in targets]
+    found = set()
+    if name == "git":
+        for k, (i, w) in enumerate(rest):
+            v = w.value
+            if v in _GIT_PATTERN_OPTS and k + 1 < len(rest):
+                found.add(rest[k + 1][0])
+            elif v.startswith(("-S", "-G", "--grep=")) and len(v) > 2:
+                found.add(i)
+    else:
+        flags = _GREP_FLAGS if name in ("grep", "egrep", "fgrep") else _RG_FLAGS
+        by_e, ended, k = False, False, 0
+        while k < len(rest):
+            i, w = rest[k]
+            v = w.value
+            if not ended and v == "--":
+                ended = True
+            elif not ended and v in ("-e", "--regexp"):
+                if k + 1 < len(rest):
+                    found.add(rest[k + 1][0])
+                by_e = True
+                k += 1
+            elif not ended and v.startswith("--regexp="):
+                found.add(i)
+                by_e = True
+            elif not ended and v.startswith("--"):
+                if v not in _SEARCH_LONG_FLAGS:
+                    break  # 값을 받는 옵션일 수 있음 (--label 글 등) → 더 찾지 않음
+            elif not ended and v.startswith("-") and len(v) > 1:
+                if not all(c in flags for c in v[1:]):
+                    break
+            else:
+                if not by_e:
+                    found.add(i)
+                break  # 첫 위치 인자만 검색어, 나머지는 파일 이름
+            k += 1
+    return {i for i, w in rest if i in found and w.quoted and any(ch.isspace() for ch in w.value)}
+
+
 _PLAIN = re.compile(r"[^\s'\"\\;&|<>()`]*")
 
 
@@ -409,8 +503,8 @@ def _q(value: str) -> str:
     return value if value and _PLAIN.fullmatch(value) else shlex.quote(value)
 
 
-def _render(s: Simple, run_all: bool, strict: bool = False) -> str:
-    msg = set() if run_all else _message_args(s)
+def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False) -> str:
+    msg = set() if run_all else _message_args(s) | (_pattern_args(s) if patterns else set())
     parts = []
     for i, w in enumerate(s.words):
         if isinstance(w, str):
@@ -454,19 +548,22 @@ def _sanitize(cmd: str, depth: int, strict: bool = False) -> Executed:
             group = []
     if group:
         groups.append(group)
-    out, exec_texts = [], []
+    out, cmd_out, exec_texts = [], [], []
     for g in groups:
         run_all = any(_is_exec(s) for s in g)  # 셸·인터프리터에 파이프로 넘기면 앞 명령의 글도 코드
         texts = [_render(s, run_all, strict) for s in g]
         if run_all:
             exec_texts.append(" | ".join(texts))
         for s, text in zip(g, texts):
-            out.append(text + (f" {s.sep} " if s.sep and s.sep != "\n" else "\n"))
+            end = f" {s.sep} " if s.sep and s.sep != "\n" else "\n"
+            out.append(text + end)
+            cmd_out.append(_render(s, run_all, strict, patterns=True) + end)
     for inner in subs:
         e = _sanitize(inner, depth + 1, strict)
         out.append(e.text + "\n")
+        cmd_out.append(e.command_text + "\n")
         exec_texts += e.exec_texts
-    return Executed("".join(out).rstrip("\n"), exec_texts)
+    return Executed("".join(out).rstrip("\n"), exec_texts, "".join(cmd_out).rstrip("\n"))
 
 
 def executed(command: str, strict: bool = False) -> Executed:
@@ -475,4 +572,4 @@ def executed(command: str, strict: bool = False) -> Executed:
     try:
         return _sanitize(command, 0, strict)
     except (Unparsed, RecursionError):
-        return Executed(command, [command])
+        return Executed(command, [command], command)
