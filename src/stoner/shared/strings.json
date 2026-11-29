@@ -225,5 +225,33 @@
   },
   "hook.codex_session": {
     "ko": "[stoner] 이 세션 ID: {session_id} (stoner MCP 도구의 session, CLI 의 --from·--session 으로 넘길 것)"
+  },
+  "mcp.status_board": {
+    "ko": "true 면 사용자 요청 할 일표만 (짧게)",
+    "en": "true: only the user request board (short)"
+  },
+  "mcp.task": {
+    "ko": "사용자 요청 할 일표 (채널 요청 한 건 = 한 줄). list: 보기 · set: 상태·다음 할 일 고치기 · add: 직접 추가",
+    "en": "user request board (one row per channel request). list: show · set: change state or next step · add: create by hand"
+  },
+  "mcp.task_action": {
+    "ko": "기본 list",
+    "en": "default list"
+  },
+  "mcp.task_id": {
+    "ko": "set: 할 일 번호 또는 원 채널 메시지·handoff ID / add: 제목",
+    "en": "set: task number, or source channel message / handoff ID · add: title"
+  },
+  "mcp.task_next": {
+    "ko": "다음 할 일 한 줄 (빈 글자면 지움)",
+    "en": "next step, one line (empty clears it)"
+  },
+  "mcp.task_owner": {
+    "ko": "맡은 세션 ID (add 기본: 내 세션)",
+    "en": "owning session ID (add default: my session)"
+  },
+  "mcp.task_source": {
+    "ko": "add: 원 채널 메시지 ID",
+    "en": "add: source channel message ID"
   }
 }

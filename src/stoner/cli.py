@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, mailbox, memo, report, snapshot, store, titles, trail, userrun, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -259,6 +259,16 @@ _EN = {
     "이 작업에 (없으면 지금 worktree 의 작업)": "on this work (default: the current worktree's work)",
     "태그 없음": "no tags",
     "붙이거나 뗄 태그 이름 필요": "give the tag names to add or remove",
+    "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
+    "할 일표를 JSON 으로": "the request board as JSON",
+    "--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)": "--json prints only the request board (not with a ticket, --untracked or --tag)",
+    "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가":
+        "user request board: no args shows it, set changes state or next step, add creates one by hand",
+    "set: 할 일 번호 또는 원 채널 메시지·handoff ID": "set: task number, or the source channel message / handoff ID",
+    "add: 제목": "add: title",
+    "다음 할 일 한 줄 (빈 글자면 지움)": "next step, one line (empty clears it)",
+    "맡은 세션 ID": "owning session ID",
+    "add: 원 채널 메시지 ID": "add: source channel message ID",
 }
 t = i18n.translator(_EN)
 
@@ -410,14 +420,45 @@ def cmd_gc(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    from stoner import updates
+    from stoner import tasks, updates
     conn, now = store.connect(), time.time()
+    plain = not (args.ticket or args.untracked or args.tag)
+    if args.json:
+        if not plain:
+            raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)"))
+        print(tasks.as_json(conn, now))
+        return
+    if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세·필터를 볼 때는 뺌)
+        print(tasks.render(conn, now))
+        if args.board:
+            return
+        print()
     print(report.status(conn, now, str(Path(args.root).expanduser()), args.ticket, args.all,
                         untracked_only=args.untracked, tag=args.tag))
     from stoner import stale
     if line := stale.status_line():  # update 뒤에도 옛 코드로 떠 있는 프로세스
         print(f"\n⚠ {line}")
     updates.check_in_background(conn, now)  # 주기 sync 가 없으면 여기서 하루 한 번 확인
+
+
+def cmd_task(args: argparse.Namespace) -> None:
+    from stoner import tasks
+    conn, now = store.connect(), time.time()
+    try:
+        with conn:
+            if args.action == "set":
+                task = tasks.update(conn, args.id, now, state=args.state, next_step=args.next, owner=args.owner,
+                                    title=args.title, caller=_current_session(None))
+                print(f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else ""))
+                return
+            if args.action == "add":
+                tid = tasks.add(conn, " ".join(args.words), now, owner=args.owner or _current_session(None),
+                                state=args.state or "working", next_step=args.next, source_id=args.source)
+                print(f"#{tid}")
+                return
+    except (KeyError, ValueError) as e:
+        raise SystemExit(e.args[0])
+    print(tasks.as_json(conn, now) if args.json else tasks.render(conn, now))
 
 
 def cmd_tag(args: argparse.Namespace) -> None:
@@ -653,6 +694,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
@@ -726,6 +769,7 @@ def cmd_config(args: argparse.Namespace) -> None:
         tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
+            else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
@@ -780,6 +824,19 @@ def main() -> None:
     status_p.add_argument("--untracked", action="store_true", help=t("티켓 없는 작업만 (티켓화 대상)"))
     status_p.add_argument("--tag", help=t("이 태그가 붙은 작업만"))
     status_p.add_argument("--root")
+    status_p.add_argument("--board", action="store_true", help=t("사용자 요청 할 일표만 (휴대폰 답장용)"))
+    status_p.add_argument("--json", action="store_true", help=t("할 일표를 JSON 으로"))
+    from stoner import tasks as tasks_mod
+    task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가"))
+    task_p.add_argument("action", nargs="?", choices=["list", "set", "add"], default="list")
+    task_p.add_argument("id", nargs="?", help=t("set: 할 일 번호 또는 원 채널 메시지·handoff ID"))
+    task_p.add_argument("words", nargs="*", help=t("add: 제목"))
+    task_p.add_argument("--state", choices=list(tasks_mod.STATES))
+    task_p.add_argument("--next", help=t("다음 할 일 한 줄 (빈 글자면 지움)"))
+    task_p.add_argument("--owner", help=t("맡은 세션 ID"))
+    task_p.add_argument("--title")
+    task_p.add_argument("--source", metavar="MSG_ID", help=t("add: 원 채널 메시지 ID"))
+    task_p.add_argument("--json", action="store_true")
     log_p = sub.add_parser("log", help=t("이벤트 이력 · 메시지 배달 기록(--msg·--delivery) · stoner 로그(--file)"))
     log_p.add_argument("-n", type=int, default=30)
     log_p.add_argument("--ticket")
@@ -1002,6 +1059,10 @@ def main() -> None:
         cmd_scan(args)
     elif args.command == "hook":
         hook.main(args.agent)
+    elif args.command == "task":
+        if args.action == "add" and args.id:
+            args.words = [args.id, *args.words]
+        cmd_task(args)
     elif args.command == "hook-wait":
         adapters.hook_wait_main(args.agent, adapters.default_timeout())
     elif args.command == "hook-notify":

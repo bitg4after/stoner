@@ -2,7 +2,8 @@
 //!
 //! 이미 기록된 세션의 이벤트(도구 호출마다 오는 가장 잦은 경우)와 대기 메시지 주입은 여기서 처리함.
 //! 아래는 아무것도 쓰기 전에 Python 으로 넘김 (읽은 stdin 을 그대로 다시 먹임):
-//! 첫 기록(에이전트 pid·버전을 ps 로 찾음) · 종료된 세션 되살림 · DB 없음 · 스키마 버전 다름 · 예상 밖 입력 · panic.
+//! 첫 기록(에이전트 pid·버전을 ps 로 찾음) · 종료된 세션 되살림 · DB 없음 · 스키마 버전 다름 · 예상 밖 입력 · panic ·
+//! 사용자 응답 대기 기록(session_wait)이 있는 세션의 프롬프트·도구 실행·Stop (옮긴 탭 되돌림, waittab.py).
 //! PreToolUse 는 도구 제한 표시가 붙은 세션·stoner 글자가 적힌 도구 호출만 Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
 //! 어떤 경우에도 exit 0, stdout 은 대기 메시지 주입 JSON·도구 제한 결정 JSON 뿐 (hook.py 와 같은 약속, tests/test_hook_contract.py).
 use regex::Regex;
@@ -28,6 +29,14 @@ const PATH_KEYS: [&str; 7] = [
 const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const ABS_PREFIXES: [&str; 5] = ["~/", "/Users/", "/private/", "/tmp/", "/Volumes/"];
 const RETRY_PID_EVENTS: [&str; 2] = ["SessionStart", "UserPromptSubmit"];
+// waittab.CLEAR_EVENTS: 사용자 응답을 기다리던 세션(session_wait)이면 옮긴 탭 되돌리기는 Python 이 함
+const WAIT_CLEAR_EVENTS: [&str; 5] = [
+    "UserPromptSubmit",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Stop",
+    "SessionEnd",
+];
 
 // Claude Stop 은 주입하지 않음 (hook.py INJECT_EVENTS 참고): async 라 출력이 대화에 안 들어가는데 '전달됨' 으로
 // 표시하면 깨우기 대기자가 그 메시지로 세션을 깨우지 않음
@@ -344,6 +353,20 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         return Err(Fail::Delegate);
     };
     let continued = continued.is_some_and(|c| !c.is_empty());
+    if WAIT_CLEAR_EVENTS.contains(&event)
+        && conn
+            .query_row(
+                // waittab.PENDING_SQL: 기다리는 중이거나 탭 되돌리기를 다시 시도할 기록
+                "SELECT 1 FROM session_wait WHERE session_id = ? \
+                 AND (cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2)",
+                [session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+    {
+        return Err(Fail::Delegate);
+    }
     // 합친 옛 ID 로 프롬프트가 오면 다시 열어 쓰는 것 → 연결 끊기는 Python 이 함 (hook.py reopen_continued)
     if continued && event == "UserPromptSubmit" {
         return Err(Fail::Delegate);
