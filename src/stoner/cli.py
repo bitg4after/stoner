@@ -144,6 +144,7 @@ _EN = {
     "처음 설치: 작업 폴더 저장 + hook·MCP·스킬 등록 + 점검 (여러 번 실행해도 됨)":
         "first-time setup: save work folder + register hooks, MCP, skill + check (safe to re-run)",
     "worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)": "work folder where worktrees are found (guessed from session history and confirmed if omitted)",
+    "Codex sandbox 설정 제안에 명시적으로 동의해 적용": "explicitly approve and apply the proposed Codex sandbox settings",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
     "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)": "extra words stoner bug masks in the public body (comma separated: company, product, customer names)",
@@ -985,6 +986,8 @@ def main() -> None:
     setup_p = sub.add_parser("setup", help=t("처음 설치: 작업 폴더 저장 + hook·MCP·스킬 등록 + 점검 (여러 번 실행해도 됨)"))
     setup_p.add_argument("--root", dest="setup_root", help=t("worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)"))
     setup_p.add_argument("--schedule", action="store_true", help=t("10분마다 sync 도 등록 (macOS launchd)"))
+    setup_p.add_argument("--apply-codex-sandbox", action="store_true",
+                         help=t("Codex sandbox 설정 제안에 명시적으로 동의해 적용"))
     setup_p.add_argument("--dry-run", action="store_true")
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
@@ -1160,7 +1163,8 @@ def main() -> None:
         cmd_ack(args)
     elif args.command == "setup":
         from stoner import setup
-        setup.setup(args.setup_root, args.schedule, args.dry_run)
+        setup.setup(args.setup_root, args.schedule, args.dry_run,
+                    apply_codex_sandbox=args.apply_codex_sandbox)
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴
             print()

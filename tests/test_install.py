@@ -341,3 +341,152 @@ def test_cmux_permissions_skipped_without_cmux_or_on_dry_run(claude_settings, mo
     monkeypatch.setattr(hooks_install.shutil, "which", lambda name: None)
     hooks_install.install_cmux_permissions(False, lambda q: pytest.fail("cmux 가 없으면 묻지 않음"))
     assert not claude_settings.exists()
+
+
+@pytest.fixture
+def codex_sandbox_home(tmp_path, monkeypatch):
+    from stoner import lifecycle, store
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom-codex"))
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "custom-stoner"))
+    monkeypatch.setenv("STONER_DB", str(store.data_dir() / "stoner.db"))
+    checkout = tmp_path / "checkout"
+    install.subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    monkeypatch.setattr(lifecycle, "SRC", checkout)
+    root = tmp_path / "worktrees"
+    root.mkdir()
+    monkeypatch.setenv("STONER_ROOT", str(root))
+    config = tmp_path / "custom-codex/config.toml"
+    return config, [str(p.resolve()) for p in (store.data_dir(), checkout / ".git", root)]
+
+
+def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, monkeypatch, capsys):
+    import tomllib
+    from stoner import codex_sandbox, store
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    original = ('model = "example"\n[sandbox_workspace_write] # keep this\n'
+                'network_access = false # keep this too\n'
+                'writable_roots = [\n  "/existing", # keep this path\n]\n'
+                'exclude_tmpdir_env_var = true\n[other]\nkey = "keep"\n')
+    config.write_text(original)
+
+    def decline(prompt):
+        preview = capsys.readouterr().out
+        assert "-network_access = false" in preview
+        assert "+network_access = true" in preview
+        assert all(root in preview for root in roots)
+        assert "config.toml" in preview
+        return False
+
+    monkeypatch.setattr(install, "_ask", decline)
+    codex_sandbox.offer(roots, dry_run=False, approve=None)
+    assert config.read_text() == original
+    assert not (store.data_dir() / "backups").exists()
+
+    codex_sandbox.offer(roots, dry_run=True, approve=True)
+    assert config.read_text() == original
+
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    updated = config.read_text()
+    before, after = tomllib.loads(original), tomllib.loads(updated)
+    before["sandbox_workspace_write"].update(network_access=True, writable_roots=[*roots, "/existing"])
+    assert after == before
+    assert all(comment in updated for comment in ("# keep this", "# keep this too", "# keep this path"))
+    assert (store.data_dir() / "backups/custom-codex__config.toml.last").read_text() == original
+    assert codex_sandbox.status(roots)[0]
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert config.read_text() == updated
+
+
+def test_codex_sandbox_reports_missing_and_can_create_config(codex_sandbox_home):
+    import stat
+    import tomllib
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    assert codex_sandbox.required_roots() == roots
+    assert not codex_sandbox.status(roots)[0]
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert tomllib.loads(config.read_text())["sandbox_workspace_write"] == {
+        "network_access": True, "writable_roots": roots,
+    }
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("original", [
+    'sandbox_workspace_write = { writable_roots = ["/existing"], exclude_slash_tmp = true }\n',
+    'sandbox_workspace_write.writable_roots = ["/existing"]\nsandbox_workspace_write.exclude_slash_tmp = true\n',
+    '["sandbox_workspace_write"]\n"writable_roots" = ["/existing"]\nexclude_slash_tmp = true\n',
+])
+def test_codex_sandbox_preserves_other_values_across_toml_forms(codex_sandbox_home, original):
+    import tomllib
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text(original)
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    values = tomllib.loads(config.read_text())["sandbox_workspace_write"]
+    assert values == {"network_access": True, "writable_roots": [*roots, "/existing"], "exclude_slash_tmp": True}
+
+
+def test_codex_sandbox_reports_invalid_config_without_writing(codex_sandbox_home):
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text("[incomplete")
+    assert not codex_sandbox.status(roots)[0]
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert config.read_text() == "[incomplete"
+
+
+def test_codex_sandbox_does_not_overwrite_concurrent_edit(codex_sandbox_home, monkeypatch):
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text('model = "old"\n')
+
+    def edit_and_accept(prompt):
+        config.write_text('model = "edited while prompting"\n')
+        return True
+
+    monkeypatch.setattr(install, "_ask", edit_and_accept)
+    codex_sandbox.offer(roots, dry_run=False, approve=None)
+    assert config.read_text() == 'model = "edited while prompting"\n'
+
+
+@pytest.mark.parametrize("installed, flags, applied", [
+    (False, ["--apply-codex-sandbox"], False),
+    (True, [], False),
+    (True, ["--apply-codex-sandbox", "--dry-run"], False),
+    (True, ["--apply-codex-sandbox"], True),
+])
+def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch, capsys, installed, flags, applied):
+    import sys
+    from stoner import cli, hooks_install, lifecycle, scanner, setup
+
+    config, roots = codex_sandbox_home
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(setup, "_which", lambda name: "/bin/codex" if installed and name == "codex" else None)
+    monkeypatch.setattr(setup, "setup_ingress", lambda *args: [])
+    for module, name in ((lifecycle, "ensure_layout"), (scanner, "install"), (hooks_install, "install"),
+                         (hooks_install, "install_cmux_permissions"), (install, "install_mcp"),
+                         (install, "install_skill")):
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import", *flags])
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert ("Codex sandbox settings (workspace-write)" in output) is installed
+    assert ("+network_access = true" in output) is installed
+    assert config.exists() is applied
+    if installed:
+        assert all(root in output for root in roots)
+        assert ("network_access or writable_roots missing" in output) is not applied
