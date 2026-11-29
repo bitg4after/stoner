@@ -115,10 +115,15 @@ _EN = {
     "❌ #{id} 거부함 (버튼)": "❌ #{id} denied (button)",
     "사용자가 채널에서 거부 (버튼)": "denied by the user in the channel (button)",
     "승인 대화 인원이 바뀜": "the approval conversation's members changed",
+    "버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소": "the buttons were changed — bot token may have leaked; request cancelled",
+    "🧹 AI 참고 설명 지움 (요청 닫힘)": "🧹 AI reference note removed (request closed)",
     "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)":
         "on: put [✅ Run][❌ Deny] buttons on approval posts in the approval conversation (default on; off = code only)",
-    "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 on, summarizer 가 터미널에서 승인돼 있어야 동작)":
-        "on: add an AI reference note as a separate post after the approval post (default on; needs an approved summarizer)",
+    "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 off, 켜기는 터미널에서 승인 필요)":
+        "on: add an AI reference note as a separate post after the approval post (default off; turning on needs terminal approval)",
+    "AI 참고 설명 명령 (stdin → stdout, 도구 없이: claude -p --tools \"\" --strict-mcp-config, 터미널 승인 필요)":
+        "command for the AI reference note (stdin → stdout, without tools: claude -p --tools \"\" --strict-mcp-config; "
+        "needs terminal approval)",
     "실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}":
         "runs with `{exe}` · in `{cwd}` · PATH `{path}` · time limit {limit}",
     "⚠️ 실행기 `{exe}` 는 root 소유가 아니라서 바뀔 수 있음": "⚠️ interpreter `{exe}` is not owned by root, so it can be replaced",
@@ -227,7 +232,8 @@ SETTINGS = {
     TTL_KEY: "실행 요청 유효 시간 (초, 기본 1800)",
     TIMEOUT_KEY: "실행 제한 시간 (초, 기본 600. 넘으면 중단)",
     "run_buttons": "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)",
-    "run_ai_explain": "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 on, summarizer 가 터미널에서 승인돼 있어야 동작)",
+    "run_ai_explain": "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 off, 켜기는 터미널에서 승인 필요)",
+    "run_explain_command": "AI 참고 설명 명령 (stdin → stdout, 도구 없이: claude -p --tools \"\" --strict-mcp-config, 터미널 승인 필요)",
 }
 WATCHED = tuple(SETTINGS)          # 바뀌면 listen 이 채널로 알림 (ingress.WATCHED_SETTINGS)
 SUPPORTED = ("telegram",)          # Slack relay 는 relay 가 글을 위조할 수 있어 안 받음, Slack app 은 v1 에서 확인 안 함
@@ -309,6 +315,7 @@ class Pin:
     armed: bool = False                 # 위험도 높음: [✅ 실행] 을 한 번 눌러 [⚠️ 정말 실행] 을 기다리는 중
     level: str = "낮음"                 # runsummary 위험도
     post: str = field(default="", repr=False)  # 코드 글 본문 (2단계 확인 때 버튼만 바꿔 다시 씀)
+    shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
 
 @dataclass
@@ -338,6 +345,7 @@ _retired: list[Pin] = []                # 채널에서 닫은 요청: 다음 관
 _fails: list[float] = []
 _slot: _Slot | None = None
 _swept = False
+_notes: dict[str, tuple[str, str]] = {}  # 요청 ID → (대화, AI 참고 설명 글). 요청이 닫히면 지움
 _shown: str | None = None               # 마지막으로 승인 요청 글에 보여 준 설정 (바뀌면·listen 이 다시 뜨면 다시 보여 줌)
 
 
@@ -347,6 +355,7 @@ def reset() -> None:
     with _lock:
         BOOT = uuid.uuid4().hex
         _pins.clear()
+        _notes.clear()
         _claimed.clear()
         _retired.clear()
         _fails.clear()
@@ -666,6 +675,23 @@ def approve_buttons(kind: str, ref: str, nonce: str, armed: bool = False) -> lis
     return [[(t("✅ 실행"), f"{base}:y"), (t("❌ 거부"), f"{base}:n")]]
 
 
+def markup_of(buttons: list | None) -> str:
+    """버튼 줄 → 비교용 글 (Telegram parse_callback 의 Inbound.markup 과 같은 모양)."""
+    return json.dumps([[[label, data] for label, data in row] for row in buttons or []], ensure_ascii=False)
+
+
+def markup_ok(m: Inbound, shown: str, data: str) -> bool:
+    """누른 글에 지금 붙은 버튼이 stoner 가 단 것과 같고, 누른 데이터가 그 안에 있는지.
+    봇 토큰이 새면 글은 그대로 두고 버튼만 바꿔칠 수 있음 ([❌ 거부] 이름에 허용 데이터) → 다르면 받지 않음."""
+    if not m.markup or not shown or not hmac.compare_digest(m.markup.encode(), shown.encode()):
+        return False
+    try:
+        rows = json.loads(shown)
+    except ValueError:
+        return False
+    return any(len(b) == 2 and b[1] == data for row in rows for b in row)
+
+
 def post_code(ch, thread_ref: str, text: str, buttons: list | None) -> str | None:
     """코드 글을 올림 (버튼을 달 수 있으면 달고)."""
     send = getattr(ch, "send_buttons", None)
@@ -740,6 +766,13 @@ def _tell(conn: sqlite3.Connection, requester: str, run_id: str, what: str, now:
 def _retire(ch, thread_ref: str | None, external_id: str | None, run_id: str, why: str, log) -> None:
     """코드가 적힌 글을 '무효' 로 바꿈 (못 바꾸는 채널이면 그대로 둠 — 코드는 이미 메모리에서 지워짐)."""
     edit = getattr(ch, "edit_message", None)
+    with _lock:
+        note = _notes.pop(run_id, None)
+    if edit and note:
+        try:
+            edit(note[0], note[1], t("🧹 AI 참고 설명 지움 (요청 닫힘)"))
+        except ChannelError as e:
+            log(f"run #{run_id} ai note: {e}")
     if not (edit and thread_ref and external_id):
         return
     try:
@@ -835,7 +868,9 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
         for post in posts:
             ch.reply(pin.thread_ref, post, None)
         send_file(pin.thread_ref, name, data)  # 전체 내용. 못 보내면 코드를 올리지 않음
-        pin.external_id = post_code(ch, pin.thread_ref, code, approve_buttons("r", pin.id, pin.nonce) if pin.nonce else None)
+        buttons = approve_buttons("r", pin.id, pin.nonce) if pin.nonce else None
+        pin.shown = markup_of(buttons) if buttons else ""
+        pin.external_id = post_code(ch, pin.thread_ref, code, buttons)
     except ChannelError as e:
         return failed(e)
     _shown = shown
@@ -949,9 +984,13 @@ def _post_notes(ch, log) -> None:
         if pin is None:
             continue
         try:
-            ch.reply(pin.thread_ref, text, None)
+            ext = ch.reply(pin.thread_ref, text, None)
         except ChannelError as e:
             log(f"run #{run_id} ai note: {e}")
+            continue
+        if ext:
+            with _lock:
+                _notes[run_id] = (pin.thread_ref, ext)
 
 
 # ---------- 채널 입력 (listen 받기 흐름, ingress.route 맨 앞) ----------
@@ -1067,14 +1106,20 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     _, kind, ref, nonce, act = parts
     from stoner import runask
     if kind == "a":
-        return runask.press(conn, m, cfg, ref, nonce, act, now, _tap)
+        return runask.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     with _lock:
         pin = _pins.get(ref)
         if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext
                 or m.reply_to_ext != pin.external_id or (act == "Y") != pin.armed and act != "n"):
             return _tap(t("이미 처리됐거나 만료된 버튼"), m)
-        if act == "n":
+        tampered = not markup_ok(m, pin.shown, data)
+        if act == "n" or tampered:
             pin.nonce = None
+    if tampered:  # 버튼이 몰래 바뀜 (봇 토큰 유출 의심) → 요청을 무효로
+        why = t("버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소")
+        cancel(conn, ref, now, why, tell=True)
+        _log(f"run #{ref} 버튼 바뀜 감지: {m.channel}:{m.author_id} ({m.external_id})")
+        return Hit(None, callback=t("거부: {why}", why=why))
     if act == "n":
         why = t("사용자가 채널에서 거부 (버튼)")
         cancel(conn, ref, now, why, tell=True)
@@ -1088,6 +1133,7 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
         with _lock:
             pin.nonce, pin.armed = new_nonce(), True
             buttons = approve_buttons("r", pin.id, pin.nonce, armed=True)
+            pin.shown = markup_of(buttons)
         return Hit(None, callback=t("위험도 높음 — 한 번 더 확인"), edit=armed_text(pin.post), buttons=buttons)
     hit = _start(conn, m, cfg, pin, now)
     if hit.claim is None:
