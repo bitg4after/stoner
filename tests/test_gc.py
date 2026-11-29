@@ -1,12 +1,74 @@
 import shutil
 import subprocess
+import time
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from stoner import agents, gc, git_scan
+from stoner import agents, cli, external, gc, gcjudge, git_scan, snapshot, store
 from stoner.classify import AUTO, Verdict
 from stoner.snapshot import Row
+
+
+@pytest.mark.parametrize(("jira_cli", "jira_warning"), [
+    (None, "Jira lookup skipped (twg is not installed)"),
+    ("/bin/twg", "Jira lookup failed"),
+])
+def test_gc_lookup_warnings_keep_pr_only_cleanup(tmp_path, monkeypatch, capsys, jira_cli, jira_warning):
+    monkeypatch.setenv("STONER_LANG", "en")
+    now = time.time()
+    worktrees = [
+        git_scan.Worktree("public", tmp_path / "docs", "docs/update", "abc", last_commit_at=now - 4 * 86400),
+        git_scan.Worktree("restricted", tmp_path / "ABC-1", "fix/ABC-1", "def", last_commit_at=now - 4 * 86400),
+        git_scan.Worktree("local", tmp_path / "local", "docs/local", "ghi", last_commit_at=now - 4 * 86400),
+    ]
+    monkeypatch.setattr(git_scan, "scan", lambda root: worktrees)
+    slugs = {worktrees[0].path: "org/public", worktrees[1].path: "org/restricted"}
+    monkeypatch.setattr(git_scan, "github_slug", slugs.get)
+    monkeypatch.setattr(shutil, "which", lambda name: jira_cli)
+    jira_calls = []
+
+    def lookup(keys):
+        jira_calls.append(keys)
+        return None
+
+    monkeypatch.setattr(external, "fetch_tickets", lookup)
+    pr = external.PullRequest(1, "docs/update", "main", "MERGED", "abc", "https://example.com/pr/1")
+    monkeypatch.setattr(external, "fetch_prs", lambda slug, branches: [pr] if slug == "org/public" else None)
+    monkeypatch.setattr(agents, "running_agents", lambda: [])
+    monkeypatch.setattr(agents, "last_activity", lambda: {})
+    monkeypatch.setattr(agents, "live_sessions", lambda: None)
+    monkeypatch.setattr(store, "worktree_usage", lambda **kwargs: ({}, {}))
+
+    snap = snapshot.gather(tmp_path)
+    assert jira_calls == ([["ABC-1"]] if jira_cli else [])
+    assert snap.pr_failed == ["restricted"]
+    assert [r.wt.repo for r in snap.rows if r.verdict.tier == AUTO] == ["public"]
+
+    monkeypatch.setattr(snapshot, "gather", lambda *args: snap)
+    monkeypatch.setattr(cli.sync_mod, "sync", lambda *args: None)
+    cli.cmd_gc(Namespace(root=str(tmp_path), idle_days=14, apply=False, interactive=False, ai=False))
+    output = capsys.readouterr().out
+    assert output.count(jira_warning) == 1
+    assert "PR lookup failed: restricted" in output
+    assert "auto-clean] 1 (dry-run" in output
+
+
+def test_gc_ai_without_summarizer_shows_normal_dry_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    snap = snapshot.Snapshot(tmp_path, [], [], {}, True, True, [], 0.0)
+    monkeypatch.setattr(snapshot, "gather", lambda *args: snap)
+    monkeypatch.setattr(cli.sync_mod, "sync", lambda *args: None)
+    monkeypatch.setattr(gcjudge, "judge", lambda *args: pytest.fail("AI ran without a summarizer"))
+
+    cli.cmd_gc(Namespace(root=str(tmp_path), idle_days=14, apply=False, interactive=False, ai=True))
+
+    output = capsys.readouterr().out
+    assert "stoner config set summarizer" in output
+    assert "dry-run" in output
+    assert "[AI pick" not in output
 
 
 def git(cwd, *args):

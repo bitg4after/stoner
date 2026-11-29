@@ -52,8 +52,8 @@ _EN = {
     "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
         "config approve works only in a terminal (so agents and scripts cannot approve)",
     "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
-    "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
-        "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
+    "summarizer 없음 → AI 판단 생략. 설정: stoner config set summarizer '<명령>' (예: claude -p)":
+        "no summarizer → skipping AI judgment. Configure with stoner config set summarizer '<command>' (e.g. claude -p)",
     "AI 판단 중: 판단 필요 {n}건 ({cmd})": "AI judging {n} items ({cmd})",
     "AI 판단 실패 → 의견 없이 보여 줌": "AI judgment failed → showing without opinions",
     "작업 현황 (DB 만 읽음, 즉시 응답)": "work status (reads the DB only, instant)",
@@ -127,7 +127,12 @@ _EN = {
     "변경 없음": "no changes",
     "sync 완료: worktree {n}개 · {summary}": "sync done: {n} worktrees · {summary}",
     " · 주의: {warn}": " · warning: {warn}",
-    "주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음": "warning: Jira/PR lookup failed → those items are already excluded from auto-clean",
+    "Jira 조회 생략 (twg 미설치) → Jira 상태에 따른 자동정리 판정 생략":
+        "Jira lookup skipped (twg is not installed) → skipping cleanup decisions based on Jira status",
+    "Jira 조회 실패 → Jira 상태에 따른 자동정리 판정 생략":
+        "Jira lookup failed → skipping cleanup decisions based on Jira status",
+    "PR 조회 실패: {repos} → 해당 레포의 PR 기반 자동정리 판정 생략":
+        "PR lookup failed: {repos} → skipping PR-based auto-clean decisions for these repositories",
     "메시지 {id} 없음": "message {id} not found",
     "보낸 쪽({sender})이 세션이 아니라 답장 불가": "cannot reply: sender ({sender}) is not a session",
     "세션을 알 수 없음 → --session 또는 --all": "unknown session → use --session or --all",
@@ -397,23 +402,29 @@ def cmd_prod_branch(args: argparse.Namespace) -> None:
 def cmd_gc(args: argparse.Namespace) -> None:
     root = Path(args.root).expanduser()
     snap = snapshot.gather(root, args.idle_days)
-    if args.apply and (not snap.jira_ok or snap.pr_failed):
-        print(t("주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음"))
+    if snap.jira_cli_missing:
+        print(t("Jira 조회 생략 (twg 미설치) → Jira 상태에 따른 자동정리 판정 생략"))
+    elif not snap.jira_ok:
+        print(t("Jira 조회 실패 → Jira 상태에 따른 자동정리 판정 생략"))
+    if snap.pr_failed:
+        print(t("PR 조회 실패: {repos} → 해당 레포의 PR 기반 자동정리 판정 생략",
+                repos=", ".join(sorted(snap.pr_failed))))
     opinions = None
     if args.ai:
         from stoner import gcjudge, worklog
         conn = store.connect()
         command = worklog.summarizer(conn)
         conn.close()
-        if not command:
-            raise SystemExit(t("summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)"))
-        ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
-        print(t("AI 판단 중: 판단 필요 {n}건 ({cmd})", n=len(ask), cmd=command))
-        opinions = gcjudge.judge(ask, command)
-        if ask and not opinions:
-            print(t("AI 판단 실패 → 의견 없이 보여 줌"))
+        if command:
+            ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
+            print(t("AI 판단 중: 판단 필요 {n}건 ({cmd})", n=len(ask), cmd=command))
+            opinions = gcjudge.judge(ask, command)
+            if ask and not opinions:
+                print(t("AI 판단 실패 → 의견 없이 보여 줌"))
+        else:
+            print(t("summarizer 없음 → AI 판단 생략. 설정: stoner config set summarizer '<명령>' (예: claude -p)"))
         print()
-    gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=args.ai)
+    gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=opinions is not None)
     conn = store.connect()
     with conn:
         sync_mod.sync(conn, snapshot.gather(root, args.idle_days) if (args.apply or args.interactive) else snap)
