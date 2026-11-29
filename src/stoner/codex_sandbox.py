@@ -1,5 +1,6 @@
-"""Preview and optionally apply the workspace-write settings stoner workers use."""
+"""Preview Codex workspace-write settings and optional PR lookup rules."""
 
+import ast
 import difflib
 import fcntl
 import json
@@ -14,6 +15,20 @@ from pathlib import Path
 from stoner import i18n, store
 
 _SECTION = "sandbox_workspace_write"
+_RULES = (
+    "# Managed by stoner setup. The -- ends gh option parsing.\n"
+    'prefix_rule(pattern=["gh", "pr", ["view", "list", "checks", "diff"], "--"], decision="allow")\n'
+)
+_RISKY_PREFIXES = (
+    ("git", "push"),
+    ("git", "merge"),
+    ("gh", "api"),
+    ("gh", "pr", "merge"),
+    ("gh", "repo", "create"),
+    ("gh", "repo", "delete"),
+    ("rm",),
+)
+
 _EN = {
     "설정 완료": "configured",
     "network_access 또는 writable_roots 누락 → stoner setup 에서 변경 제안":
@@ -22,10 +37,20 @@ _EN = {
         "cannot read or safely edit Codex sandbox settings. Check {path}",
     "network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용":
         "network_access = true enables outbound network access from workspace-write, including for git and gh.",
-    "writable_roots: 기존 경로를 유지하고 stoner 데이터, 설치 소스의 Git 메타데이터(있는 경우), 작업 폴더에 쓰기 허용":
-        "writable_roots keeps existing paths and allows writes to stoner data, the install checkout's Git metadata (if present), and the work folder.",
-    "이 설정을 적용하면 Codex 가 stoner DB·로그 등 데이터 폴더의 파일을 직접 수정할 수 있음":
-        "With these settings, Codex can directly modify files in the stoner data directory, including the database and logs.",
+    "writable_roots: 기존 경로를 유지하고 작업 폴더, 설치 checkout 의 Git 메타데이터, 임시 폴더를 추가":
+        "writable_roots keeps existing paths and adds the work folder, the install checkout's Git metadata, and the temp directory.",
+    "Codex PR 조회 규칙이 없음 → stoner setup 에서 변경 제안":
+        "PR lookup rules missing → run stoner setup to review the proposed change",
+    "Codex 규칙을 읽을 수 없거나 다른 내용이 있음. {path} 확인":
+        "cannot read Codex rules or they contain other content. Check {path}",
+    "이 Codex PR 조회 규칙을 적용할까?": "Apply these Codex PR lookup rules?",
+    "Codex PR 조회 규칙 적용: {path}": "Applied Codex PR lookup rules in {path}",
+    "Codex 규칙이 미리보기 이후 바뀜 → 변경을 다시 확인하려면 stoner setup 실행":
+        "Codex rules changed after the preview → run stoner setup to review the new diff",
+    "Codex 규칙 경고: {file} 에서 {commands} 허용 규칙 발견 → 직접 검토":
+        "Codex rules warning: {file} contains allow rules for {commands} → review manually",
+    "Codex 규칙 경고: {file} 의 규칙을 검사할 수 없음":
+        "Codex rules warning: could not inspect rules in {file}",
     "이 Codex sandbox 설정을 적용할까?": "Apply these Codex sandbox settings?",
     "Codex 설정이 미리보기 이후 바뀜 → 변경을 다시 확인하려면 stoner setup 실행":
         "Codex config changed after the preview → run stoner setup to review the new diff",
@@ -43,9 +68,23 @@ def required_roots(work_root: Path | None = None) -> list[str]:
     from stoner import lifecycle
     from stoner.git_scan import _common_dir
 
-    git_dir = _common_dir(lifecycle.SRC)
-    paths = [store.data_dir(), git_dir, work_root or Path(store.work_root())]
-    return list(dict.fromkeys(str(path.resolve()) for path in paths if path is not None))
+    home = Path.home()
+    protected = {
+        (home / ".stoner").resolve(),
+        store.stoner_home().resolve(),
+        store.data_dir().resolve(),
+        (home / ".claude").resolve(),
+        (home / ".codex").resolve(),
+        config_path().parent.resolve(),
+    }
+    paths = (_common_dir(lifecycle.SRC), work_root or Path(store.work_root()), Path(tempfile.gettempdir()))
+    roots = []
+    for path in paths:
+        if path is not None:
+            resolved = path.resolve()
+            if not any(p.is_relative_to(resolved) or resolved.is_relative_to(p) for p in protected):
+                roots.append(str(resolved))
+    return list(dict.fromkeys(roots))
 
 
 def _read(path: Path) -> str | None:
@@ -157,14 +196,9 @@ def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
     if before == after:
         return
 
-    diff = difflib.unified_diff(StringIO(before or "").readlines(), StringIO(after).readlines(),
-                                fromfile=str(path) if before is not None else "/dev/null",
-                                tofile=str(path), n=0)
-    for line in diff:
-        print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+    _print_diff(path, before, after)
     print(t("network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용"))
-    print(t("writable_roots: 기존 경로를 유지하고 stoner 데이터, 설치 소스의 Git 메타데이터(있는 경우), 작업 폴더에 쓰기 허용"))
-    print(t("이 설정을 적용하면 Codex 가 stoner DB·로그 등 데이터 폴더의 파일을 직접 수정할 수 있음"))
+    print(t("writable_roots: 기존 경로를 유지하고 작업 폴더, 설치 checkout 의 Git 메타데이터, 임시 폴더를 추가"))
     if dry_run or not (install._ask(t("이 Codex sandbox 설정을 적용할까?")) if approve is None else approve):
         return
 
@@ -177,6 +211,103 @@ def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
         print(t("Codex sandbox 설정 적용: {path}", path=path))
     else:
         print(t("Codex 설정이 미리보기 이후 바뀜 → 변경을 다시 확인하려면 stoner setup 실행"))
+
+
+def _print_diff(path: Path, before: str | None, after: str) -> None:
+    diff = difflib.unified_diff(StringIO(before or "").readlines(), StringIO(after).readlines(),
+                                fromfile=str(path) if before is not None else "/dev/null",
+                                tofile=str(path), n=0)
+    for line in diff:
+        print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+
+
+def _rules_path() -> Path:
+    return config_path().parent / "rules" / "stoner.rules"
+
+
+def _read_managed_rules(path: Path) -> str | None:
+    if path.is_symlink():
+        raise ValueError(path)
+    current = _read(path)
+    if current not in (None, _RULES):
+        raise ValueError(path)
+    return current
+
+
+def rules_status() -> tuple[bool, str]:
+    path = _rules_path()
+    try:
+        if _read_managed_rules(path) is not None:
+            return True, str(path)
+    except (OSError, ValueError):
+        return False, t("Codex 규칙을 읽을 수 없거나 다른 내용이 있음. {path} 확인", path=path)
+    return False, t("Codex PR 조회 규칙이 없음 → stoner setup 에서 변경 제안")
+
+
+def offer_rules(*, dry_run: bool, approve: bool | None) -> None:
+    from stoner import install
+
+    path = _rules_path()
+    error = t("Codex 규칙을 읽을 수 없거나 다른 내용이 있음. {path} 확인", path=path)
+    try:
+        target = path.resolve()
+        if _read_managed_rules(path) is not None:
+            return
+    except (OSError, ValueError, RuntimeError):
+        print(error)
+        return
+
+    _print_diff(path, None, _RULES)
+    if dry_run or not (install._ask(t("이 Codex PR 조회 규칙을 적용할까?")) if approve is None else approve):
+        return
+    try:
+        applied = _apply(path, target, None, _RULES)
+    except (OSError, ValueError, RuntimeError):
+        print(error)
+        return
+    if applied:
+        print(t("Codex PR 조회 규칙 적용: {path}", path=path))
+    else:
+        print(t("Codex 규칙이 미리보기 이후 바뀜 → 변경을 다시 확인하려면 stoner setup 실행"))
+
+
+def rule_warnings() -> list[str]:
+    """Flag literal allow rules without evaluating user-authored Starlark."""
+    folder = _rules_path().parent
+    warnings = []
+    for path in sorted(folder.glob("*.rules")):
+        try:
+            source = _read(path)
+            commands = _risky_allows(ast.parse(source)) if source is not None else set()
+        except (OSError, ValueError, SyntaxError, RecursionError):
+            warnings.append(t("Codex 규칙 경고: {file} 의 규칙을 검사할 수 없음", file=path.name))
+            continue
+        if commands:
+            warnings.append(t("Codex 규칙 경고: {file} 에서 {commands} 허용 규칙 발견 → 직접 검토",
+                              file=path.name, commands=", ".join(sorted(commands))))
+    return warnings
+
+
+def _risky_allows(tree: ast.Module) -> set[str]:
+    risky = set()
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "prefix_rule"):
+            continue
+        arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+        try:
+            if ast.literal_eval(arguments.get("decision", ast.Constant("allow"))) != "allow":
+                continue
+            pattern = ast.literal_eval(arguments["pattern"] if "pattern" in arguments else call.args[0])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if not isinstance(pattern, list) or not pattern:
+            continue
+        slots = [slot if isinstance(slot, list) else [slot] for slot in pattern]
+        slots[0] = [Path(value).name for value in slots[0] if isinstance(value, str)]
+        for prefix in _RISKY_PREFIXES:
+            if all(token in slot for token, slot in zip(prefix, slots)):
+                risky.add(" ".join(prefix))
+    return risky
 
 
 def _apply(path: Path, target: Path, before: str | None, after: str) -> bool:

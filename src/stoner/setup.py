@@ -19,6 +19,7 @@ _EN = {
     "에이전트 (Claude Code 또는 Codex)": "agent (Claude Code or Codex)",
     "작업 폴더 (worktree 를 찾을 곳)": "work folder (where worktrees are found)",
     "hook 등록": "hooks registered", "MCP 서버 등록": "MCP server registered", "스킬 연결": "skill linked",
+    "Codex PR 조회 규칙": "Codex PR lookup rules",
     "Codex sandbox 설정 (workspace-write)": "Codex sandbox settings (workspace-write)",
     "Codex hook 기능 켜짐 (config.toml [features] hooks = true)": "Codex hooks enabled (config.toml [features] hooks = true)",
     "gh (GitHub CLI)": "gh (GitHub CLI)", "twg (Jira 조회)": "twg (Jira lookup)", "herdr (터미널 pane 관리)": "herdr (terminal panes)",
@@ -206,6 +207,8 @@ def checks() -> list[Check]:
         out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
         ok, detail = codex_sandbox.status(codex_sandbox.required_roots(Path(root)))
         out.append(Check(t("Codex sandbox 설정 (workspace-write)"), False, ok, detail, detail))
+        ok, detail = codex_sandbox.rules_status()
+        out.append(Check(t("Codex PR 조회 규칙"), False, ok, detail, detail))
     return out
 
 
@@ -227,6 +230,9 @@ def doctor() -> int:
         print()
     missing = sum(1 for c in results if c.required and not c.ok)
     print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=missing) if missing else t("필수 항목 모두 있음"))
+    if _which("codex") and (warnings := codex_sandbox.rule_warnings()):
+        for warning in warnings:
+            print(f"  ! {warning}")
     from stoner import incident
     if lines := incident.doctor_lines():  # 사건은 설치 점검 결과(종료 코드)에 넣지 않음
         print()
@@ -392,7 +398,8 @@ def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
     return notes
 
 
-def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False) -> None:
+def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False,
+          apply_codex_rules: bool = False) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
     from stoner import lifecycle
     lifecycle.ensure_layout(dry_run)  # 예전 데이터 이전·명령 링크가 먼저 있어야 hook 이 새 경로를 씀
@@ -431,6 +438,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     if _which("codex"):
         codex_sandbox.offer(codex_sandbox.required_roots(path), dry_run=dry_run,
                             approve=True if apply_codex_sandbox else None)
+        codex_sandbox.offer_rules(dry_run=dry_run, approve=True if apply_codex_rules else None)
     if not schedule and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
         schedule = install._ask(t("10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)"))
     if schedule:

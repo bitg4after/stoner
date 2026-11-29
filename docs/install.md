@@ -44,21 +44,25 @@ What `install.sh` does (safe to run again):
    - **Builds the Rust binaries** (scanner, hooks, MCP) — asks to install Rust with the official rustup script if it is missing
    - Registers hooks, the MCP server and the skill for Claude and Codex — asks whether Codex may use the read-only stoner tools without approval. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
    - (when cmux is installed) asks whether Claude may auto-approve the agent's cmux read, tab-rename and notify/status commands (`permissions.allow` in `~/.claude/settings.json`; `stoner uninstall` removes only the rules it added). `send`/`send-key` (typing into other tabs), `agent`, `new-surface`/`new-workspace`/`new-split`/`new-pane` (can run any command via `--command`), `open` (any URL), `browser` (eval, cookies…), `close-*`, `rpc` etc. still ask
-   - (when Codex is installed) previews missing workspace-write sandbox settings and asks whether to apply them. See [Codex workspace-write sandbox](#codex-workspace-write-sandbox)
+   - (when Codex is installed) previews workspace-write settings and optional PR lookup rules, then asks separately whether to apply each change. See [Codex workspace-write sandbox](#codex-workspace-write-sandbox)
    - (macOS) asks whether to **register sync every 10 minutes**
    - Prints the check results (same as `stoner doctor`)
    - First `stoner sync` (worktrees, PRs, Jira) → imports the last 14 days of conversations (sessions, worktrees, PRs) → **opens the production-branch screen per repo**
 4. Restart agent sessions that are already running (to pick up the hooks and MCP), then try `stoner status` or `stoner top`
 
-Arguments passed on to setup: `--root <folder>`, `--schedule` (register the periodic sync without asking), `--apply-codex-sandbox` (approve the sandbox change), `--no-import` (skip the first sync and import), `--days N` (import window, default 14).
+Arguments passed on to setup: `--root <folder>`, `--schedule` (register the periodic sync without asking), `--apply-codex-sandbox` (approve the sandbox change), `--apply-codex-rules` (approve the PR lookup rules), `--no-import` (skip the first sync and import), `--days N` (import window, default 14).
 If `~/.local/bin` is not on your PATH, the check shows "stoner command (PATH)" as ✗ → add it in your shell config.
 A session is live while its agent process runs, even if it has been idle for days (imported sessions too). Claude Code: the pid and start time in `~/.claude/sessions/<pid>.json`. Codex: the conversation file (`~/.codex/sessions/**/rollout-*.jsonl`) a running `codex` process holds open. If those cannot be read, stoner falls back to the hook record (no end recorded and the recorded pid is alive). `stoner sync` writes the result to the DB.
 
 ## Codex workspace-write sandbox
 
-For Codex workers using `workspace-write`, setup shows the proposed diff for `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). It offers to enable outbound network access for commands such as `git fetch` and `gh`, and to add the stoner data directory, the install checkout's Git metadata when present, and the configured work folder to `writable_roots`. These grants let Codex modify the stoner database and logs directly, as well as write in the listed Git and work folders. Existing writable roots are kept.
+Setup previews workspace-write changes in `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). It offers to enable outbound networking and add the configured work folder, the install checkout’s shared Git directory when present, and the current temporary directory. Existing writable roots are preserved. Setup skips new roots that overlap stoner state or agent configuration. These user-level settings apply to sessions that use this configuration and run in `workspace-write` mode. Git reads and project tests can run in that sandbox subject to the session’s effective policy. Codex CLI 0.172.0 can protect `FETCH_HEAD` in linked worktrees even when the shared Git directory is writable. For a remote-tracking refresh, use `git fetch --no-write-fetch-head origin` in the worktree or `git -C <main-checkout> fetch origin`.
 
-The prompt defaults to No. To give explicit consent for non-interactive installation, pass `--apply-codex-sandbox` to `install.sh` or `stoner setup`. Use `stoner setup --dry-run` to preview the changes. Setup backs up an existing config before applying the change. Run `stoner doctor` to check whether the settings are present, and restart Codex sessions to pick up a change.
+A second preview offers `rules/stoner.rules` in the same Codex home. It allows `gh pr view -- 123`, `gh pr list --`, `gh pr checks -- 123`, and `gh pr diff -- 123` outside the sandbox. Run them from the target checkout with a trusted GitHub CLI configuration. The `--` stops option parsing. For lookups that need flags, use the workspace-write sandbox. Git, test runners and `gh api` have no managed outside-sandbox allow rule.
+
+Both prompts default to No. For non-interactive installation, pass `--apply-codex-sandbox` and/or `--apply-codex-rules` to `install.sh` or `stoner setup`. Use `stoner setup --dry-run` to review both diffs. Setup backs up an existing config before editing it and creates the managed rules file only when its path is free. `stoner doctor` checks both files and flags common risky literal allow prefixes in the user's rules without editing them. Restart Codex sessions to pick up either change.
+
+To disable the GitHub plugin for a worker launch, use `codex -c 'plugins."github@openai-curated".enabled=false'`. This is a per-launch override for that plugin ID. Use the ID shown by your installation if it differs.
 
 ## Moving from the old install (uv tool)
 

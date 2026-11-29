@@ -347,6 +347,9 @@ def test_cmux_permissions_skipped_without_cmux_or_on_dry_run(claude_settings, mo
 def codex_sandbox_home(tmp_path, monkeypatch):
     from stoner import lifecycle, store
 
+    temp_root = tmp_path / "scratch"
+    temp_root.mkdir()
+    monkeypatch.setattr("stoner.codex_sandbox.tempfile.gettempdir", lambda: str(temp_root))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom-codex"))
     monkeypatch.setenv("STONER_HOME", str(tmp_path / "custom-stoner"))
@@ -358,7 +361,7 @@ def codex_sandbox_home(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("STONER_ROOT", str(root))
     config = tmp_path / "custom-codex/config.toml"
-    return config, [str(p.resolve()) for p in (store.data_dir(), checkout / ".git", root)]
+    return config, [str(p.resolve()) for p in (checkout / ".git", root, temp_root)]
 
 
 def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, monkeypatch, capsys):
@@ -460,13 +463,16 @@ def test_codex_sandbox_does_not_overwrite_concurrent_edit(codex_sandbox_home, mo
     assert config.read_text() == 'model = "edited while prompting"\n'
 
 
-@pytest.mark.parametrize("installed, flags, applied", [
-    (False, ["--apply-codex-sandbox"], False),
-    (True, [], False),
-    (True, ["--apply-codex-sandbox", "--dry-run"], False),
-    (True, ["--apply-codex-sandbox"], True),
+@pytest.mark.parametrize("installed, flags, applied, rules_applied", [
+    (False, ["--apply-codex-sandbox", "--apply-codex-rules"], False, False),
+    (True, [], False, False),
+    (True, ["--apply-codex-sandbox", "--apply-codex-rules", "--dry-run"], False, False),
+    (True, ["--apply-codex-sandbox"], True, False),
+    (True, ["--apply-codex-rules"], False, True),
 ])
-def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch, capsys, installed, flags, applied):
+def test_codex_sandbox_through_setup_and_doctor(
+    codex_sandbox_home, monkeypatch, capsys, installed, flags, applied, rules_applied,
+):
     import sys
     from stoner import cli, hooks_install, lifecycle, scanner, setup
 
@@ -487,6 +493,81 @@ def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch,
     assert ("Codex sandbox settings (workspace-write)" in output) is installed
     assert ("+network_access = true" in output) is installed
     assert config.exists() is applied
+    assert (config.parent / "rules/stoner.rules").exists() is rules_applied
+    assert ("PR lookup rules missing" in output) is (installed and not rules_applied)
     if installed:
         assert all(root in output for root in roots)
         assert ("network_access or writable_roots missing" in output) is not applied
+
+
+def test_codex_rules_require_separate_consent(codex_sandbox_home, monkeypatch, capsys):
+    from stoner import codex_sandbox
+
+    config, _ = codex_sandbox_home
+    rules = config.parent / "rules"
+    rules.mkdir(parents=True)
+    user_rules = rules / "default.rules"
+    user_rules.write_text('prefix_rule(pattern=["git", "push"], decision="prompt")\n')
+    managed = rules / "stoner.rules"
+
+    monkeypatch.setattr(install, "_ask", lambda _: False)
+    codex_sandbox.offer_rules(dry_run=False, approve=None)
+    assert "+++ " + str(managed) in capsys.readouterr().out
+    assert not managed.exists()
+    codex_sandbox.offer_rules(dry_run=True, approve=True)
+    assert not managed.exists()
+
+    codex_sandbox.offer_rules(dry_run=False, approve=True)
+    original = managed.read_text()
+    assert '["gh", "pr",' in original
+    assert 'decision="allow"' in original
+    assert user_rules.read_text() == 'prefix_rule(pattern=["git", "push"], decision="prompt")\n'
+    assert codex_sandbox.rules_status()[0]
+    timestamp = managed.stat().st_mtime_ns
+    codex_sandbox.offer_rules(dry_run=False, approve=True)
+    assert managed.stat().st_mtime_ns == timestamp
+
+    managed.write_text("# user-edited rules\n")
+    codex_sandbox.offer_rules(dry_run=False, approve=True)
+    assert managed.read_text() == "# user-edited rules\n"
+    assert not codex_sandbox.rules_status()[0]
+
+
+def test_codex_doctor_reports_risky_existing_rules(codex_sandbox_home, monkeypatch, capsys):
+    from stoner import setup
+
+    config, _ = codex_sandbox_home
+    rules = config.parent / "rules"
+    rules.mkdir(parents=True)
+    default = rules / "default.rules"
+    text = """
+# prefix_rule(pattern=["gh", "pr", "merge"])
+prefix_rule(
+    decision="allow",
+    pattern=['git', ['show', 'push'], 'origin', 'main'],
+)
+prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")
+prefix_rule(pattern=["gh", "repo", "create"])
+prefix_rule(pattern=["gh", "api", "--method", "POST"])
+"""
+    default.write_text(text)
+    other = rules / "custom.rules"
+    other.write_text('prefix_rule(pattern=["/usr/bin/git", "merge"])\n')
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(setup, "_which", lambda command: "/bin/codex" if command == "codex" else None)
+
+    setup.doctor()
+
+    output = capsys.readouterr().out
+    assert "default.rules" in output and "git push" in output and "gh repo create" in output
+    assert "gh api" in output
+    assert "custom.rules" in output and "git merge" in output
+    assert "gh pr merge" not in output
+    assert default.read_text() == text
+
+
+def test_codex_sandbox_does_not_add_roots_covering_agent_state(codex_sandbox_home):
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    assert codex_sandbox.required_roots(config.parent.parent) == [root for root in roots if root != roots[1]]
