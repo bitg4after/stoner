@@ -581,6 +581,12 @@ def reopen_continued(conn, session_id: str, pid: int | None) -> None:
                  "WHERE session_id = ?", (pid, session_id))
 
 
+def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: str | None) -> None:
+    """세션이 도는 터미널 기록(env_stack·cmux_surface)을 지금 값으로. cmux 밖이면 cmux_surface 를 비움."""
+    conn.execute("UPDATE agent_session SET env_stack = ?, cmux_surface = ? WHERE session_id = ?",
+                 (">".join(env_stack), cmux_surface, session_id))
+
+
 def insert_session(conn, session_id, agent, version, env_stack, cwd, pid, now) -> None:
     conn.execute(
         "INSERT OR IGNORE INTO agent_session "
