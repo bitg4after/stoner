@@ -1274,3 +1274,27 @@ def test_ask_reissues_expired_token_while_prompt_is_open(disp, monkeypatch, caps
     for token in (old, new):                                              # 답한 뒤에는 다시 발급 안 됨
         with pytest.raises(SystemExit):
             disp_cli(monkeypatch, "send", "x", "--to", "channel:telegram", "--ask", token)
+
+
+# ---------- 탭 닫기 (remote.close) ----------
+
+def test_cmux_close_names_the_workspace_and_closes_a_lone_tab_by_workspace(monkeypatch):
+    """cmux 밖(launchd 감시기)에서는 workspace 없이 close-surface 를 거절함 → 늘 그 탭의 workspace·창을 붙임.
+    workspace 에 탭이 하나뿐이면 close-surface 가 거절하므로 workspace 를 닫음. 탭을 못 찾으면 닫지 않음."""
+    import json
+    tree = {"windows": [{"id": "WIN", "workspaces": [
+        {"id": "WS-WORK", "panes": [{"surfaces": [{"id": "S-1"}, {"id": "S-2"}]}]},
+        {"id": "WS-ONE", "panes": [{"surfaces": [{"id": "S-3"}]}]}]}]}
+    calls = []
+
+    def fake_run(args, timeout=None, env=None, **kw):
+        calls.append(args[1:])
+        return json.dumps(tree) if "tree" in args else ""
+    monkeypatch.setattr(remote.adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(remote, "run", fake_run)
+    assert remote.close(remote.adapters.Term("cmux", "S-2"))
+    assert calls[-1] == ["close-surface", "--force", "--surface", "S-2", "--workspace", "WS-WORK", "--window", "WIN"]
+    assert remote.close(remote.adapters.Term("cmux", "S-3"))
+    assert calls[-1] == ["close-workspace", "--workspace", "WS-ONE", "--window", "WIN", "--force"]
+    calls.clear()
+    assert not remote.close(remote.adapters.Term("cmux", "GONE")) and all("tree" in c for c in calls)
