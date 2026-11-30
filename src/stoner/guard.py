@@ -563,9 +563,10 @@ READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 
 
 
 def is_dispatcher(conn, *session_ids: str) -> bool:
-    marks = ",".join("?" * len(session_ids))
-    return conn.execute(f"SELECT 1 FROM session_role WHERE role = 'dispatcher' AND session_id IN ({marks})",
-                        session_ids).fetchone() is not None
+    """역할 기록이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher 로 봄."""
+    ids = {store.resolve_session(conn, s) for s in session_ids}
+    return any(store.resolve_session(conn, d) in ids
+               for (d,) in conn.execute("SELECT session_id FROM session_role WHERE role = 'dispatcher'"))
 
 
 def guarded(conn, session_id: str) -> bool:

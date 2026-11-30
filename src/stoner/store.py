@@ -641,6 +641,7 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
         conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (old,))
     # --to new 로 띄운 기록도 이어진 세션으로 (안 옮기면 /clear 등으로 ID 가 바뀐 작업 세션은 stoner close 가 못 닫음)
     conn.execute("UPDATE OR IGNORE spawned_work SET session_id = ? WHERE session_id = ?", (new, old))
+    move_dispatcher_records(conn, old, new)
     conn.execute("UPDATE message SET sender = ? WHERE sender = ?", (new, old))
     conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (new, old))
     conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (new, old))
@@ -652,6 +653,30 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
     conn.execute("UPDATE agent_session SET continued_in = ?, ended_at = COALESCE(ended_at, ?) WHERE session_id = ?",
                  (new, when, old))
     return True
+
+
+DISPATCHER_TABLES = ("session_role", "spawned_session")
+
+
+def move_dispatcher_records(conn, old: str, new: str) -> int:
+    """역할(session_role)·디스패처로 띄운 기록(spawned_session)을 이어진 세션 ID 로.
+    안 옮기면 이어진 dispatcher 를 dispatcher 로 못 알아봄 (guard·확인 창 전달·할 일표)."""
+    return sum(conn.execute(f"UPDATE OR IGNORE {table} SET session_id = ? WHERE session_id = ?", (new, old)).rowcount
+               for table in DISPATCHER_TABLES)
+
+
+def fix_continued_dispatcher_records(conn) -> int:
+    """merge_session 이 역할·띄운 기록을 옮기기 전에 합쳐진 세션의 기록을 지금 이어지는 세션 ID 로 (옮긴 행 수).
+    한 번 옮기면 다음부터는 할 일 없음."""
+    n = 0
+    for table in DISPATCHER_TABLES:
+        rows = conn.execute(f"SELECT t.session_id FROM {table} t JOIN agent_session a ON a.session_id = t.session_id "
+                            "WHERE a.continued_in IS NOT NULL").fetchall()
+        for (old,) in rows:
+            new = resolve_session(conn, old)
+            if new != old:
+                n += move_dispatcher_records(conn, old, new)
+    return n
 
 
 SESSION_ID_LEN = 36  # Claude·Codex 세션 ID (UUID) 길이

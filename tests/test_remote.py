@@ -1397,6 +1397,15 @@ def test_only_channel_sessions_notify_unless_away(monkeypatch):
             conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
                          "VALUES (?, ?, 'hook-inject', 'delivered', ?)", (mid, to, now))
     assert [remote.from_channel(conn, s) for s in ("local", "disp", "worker", "chat")] == [False, True, True, True]
+    with conn:  # 기록이 옛 ID 에 남은 채 dispatcher 가 새 세션 ID 로 이어짐 → 이어진 세션·그 세션이 넘긴 일도 채널 작업
+        for sid in ("disp2", "worker2"):
+            store.insert_session(conn, sid, "claude", None, [], "/repo", None, now)
+        conn.execute("UPDATE agent_session SET continued_in = 'disp2' WHERE session_id = 'disp'")
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at) "
+                     "VALUES ('m3', 'handoff', 'disp2', 'session', 'worker2', 'x', 'normal', 'open', ?)", (now,))
+        conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
+                     "VALUES ('m3', 'worker2', 'hook-inject', 'delivered', ?)", (now,))
+    assert remote.from_channel(conn, "disp2") and remote.from_channel(conn, "worker2")
     note = {"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}
     with conn:
         assert remote.on_notification(conn, "local", note, now) is None
