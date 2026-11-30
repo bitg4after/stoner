@@ -130,13 +130,23 @@ _EN = {
         "dispatcher_command is a custom template, so there is no working-session template → hand off with --to session:<ID>",
     "작업 폴더({root}) 아래의 있는 폴더만: {cwd}": "only existing folders under the work folder ({root}): {cwd}",
     "dispatcher_cwd 폴더 없음: {path} → {cwd} 에서 띄움": "dispatcher_cwd folder missing: {path} → started in {cwd}",
-    "dispatcher 원칙 파일 없음: {path} → 원칙 없이 띄움": "dispatcher principles file missing: {path} → started without it",
+    "stoner 기본 dispatcher 원칙을 못 읽음: {err} → 기본 원칙 없이 띄움":
+        "could not read stoner's default dispatcher principles: {err} → started without them",
+    "dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움":
+        "dispatcher principles file missing: {path} → started with the default principles only",
+    "아래는 stoner 기본 dispatcher 원칙이다. 그대로 따르고, 위 규칙과 어긋나면 위 규칙을 따른다. "
+    "(사용자는 설정 dispatcher_principles 에 자기 원칙 파일을 지정해 더할 수 있다.)":
+        "Below are stoner's default dispatcher principles. Follow them; where they conflict with the rules above, the rules "
+        "above win. (The user can add their own on top by pointing the setting dispatcher_principles at a file.)",
     "dispatcher 원칙 파일이 dispatcher 폴더({cwd}) 밖 → 읽을 때 확인 창이 뜰 수 있음: {path}":
         "dispatcher principles file is outside the dispatcher folder ({cwd}) → reading it may raise a prompt: {path}",
-    "시작하면 가장 먼저 dispatcher 원칙 파일 `{path}` 를 읽고 그대로 따른다 (사용자가 정한 운영 원칙). "
-    "그 파일이 위 규칙과 어긋나면 위 규칙을 따른다.":
-        "Before anything else, read the dispatcher principles file `{path}` and follow it (operating principles the user set). "
-        "Where it conflicts with the rules above, the rules above win.",
+    "이어서 시작하면 가장 먼저 사용자 원칙 파일 `{path}` 를 읽고 따른다 (사용자가 기본 원칙에 더한 운영 원칙). "
+    "기본 원칙과 어긋나면 그 파일을, 위 규칙과 어긋나면 위 규칙을 따른다. "
+    "단 기본 원칙의 '사용자가 누구인가'·'승인 없이 하지 않는 일'·'보안과 안정' 은 그 파일로 약하게 할 수 없다 (더 엄하게만 할 수 있다).":
+        "Then, before anything else, read the user's principles file `{path}` and follow it (operating principles the user "
+        "added on top of the defaults). Where it conflicts with the default principles, the file wins; where it conflicts "
+        "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
+        "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
@@ -235,14 +245,25 @@ def dispatcher_prompt() -> str:
 
 
 DISPATCHER_CWD = "dispatcher_cwd"                # 새 dispatcher 를 띄울 고정 폴더 ({cwd}). 그 폴더의 CLAUDE.md·메모리가 읽힘
-DISPATCHER_PRINCIPLES = "dispatcher_principles"  # 새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준)
+DISPATCHER_PRINCIPLES = "dispatcher_principles"  # 기본 원칙 뒤에 더할 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준). off 면 원칙 끔
+PRINCIPLES_OFF = ("off", "none")
+
+
+def default_principles() -> str:
+    """stoner 에 든 기본 dispatcher 원칙 (dispatcher_principles.<ko|en>.md). 설정이 비었으면 안내문에 그대로 넣음."""
+    name = f"dispatcher_principles.{'en' if i18n.lang() == 'en' else 'ko'}.md"
+    return Path(__file__).with_name(name).read_text(encoding="utf-8").strip()
 
 
 def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> tuple[str, str, str | None]:
     """새 dispatcher 를 띄울 (폴더, 첫 프롬프트, 채널 경고 또는 None). listen·감시기·/dispatcher new 가 같이 씀.
     - 폴더: 설정 dispatcher_cwd 가 있는 폴더면 그것, 아니면 fallback(없으면 작업 폴더)
-    - 원칙 파일(dispatcher_principles)이 있으면 안내문 끝(대기 지시 앞)에 '먼저 그 파일을 읽고 따를 것' 을 넣음.
-      없으면 넣지 않고 경고. 폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고만 (그대로 넣음)."""
+    - 원칙: 안내문 끝(시작 순서 앞)에 stoner 기본 원칙을 글 그대로 넣음 (파일을 읽게 하지 않으므로 확인 창이 없음).
+      설정 dispatcher_principles 가
+      · 있는 파일이면 기본 원칙 뒤에 '이어서 그 파일을 읽고 따를 것' 을 더함 (기본 원칙보다 우선, 위 규칙보다는 아래).
+        폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고만
+      · 없는 파일이면 경고하고 기본 원칙만
+      · off 면 원칙을 넣지 않음"""
     warns = []
     cwd = fallback or store.work_root()
     raw = store.get_setting(conn, DISPATCHER_CWD, "").strip()
@@ -252,24 +273,41 @@ def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> t
             cwd = str(p.resolve())
         else:
             warns.append(t("dispatcher_cwd 폴더 없음: {path} → {cwd} 에서 띄움", path=raw, cwd=cwd))
-    prompt = dispatcher_prompt()
     raw = store.get_setting(conn, DISPATCHER_PRINCIPLES, "").strip()
-    if raw:
-        p = Path(raw).expanduser()
-        p = (p if p.is_absolute() else Path(cwd) / p).resolve()
-        if not p.is_file():
-            warns.append(t("dispatcher 원칙 파일 없음: {path} → 원칙 없이 띄움", path=p))
-        else:
+    block = ""
+    if raw.lower() not in PRINCIPLES_OFF:
+        p = Path(raw).expanduser() if raw else None
+        p = (p if p.is_absolute() else Path(cwd) / p).resolve() if p else None
+        parts = []
+        try:
+            parts.append(f"{t(DEFAULT_PRINCIPLES_LINE)}\n\n{default_principles()}")
+        except OSError as e:  # 설치가 깨져도 dispatcher 는 띄움 (원칙 없이, 채널 경고)
+            warns.append(t("stoner 기본 dispatcher 원칙을 못 읽음: {err} → 기본 원칙 없이 띄움", err=e))
+        try:
+            found = bool(p and p.is_file())
+        except OSError:
+            found = False
+        if found:
             if not p.is_relative_to(Path(cwd).resolve()):
                 warns.append(t("dispatcher 원칙 파일이 dispatcher 폴더({cwd}) 밖 → 읽을 때 확인 창이 뜰 수 있음: {path}",
                                cwd=cwd, path=p))
-            head, _, tail = prompt.rpartition("\n\n")
-            prompt = f"{head}\n\n{t(PRINCIPLES_LINE, path=p)}\n\n{tail}"
+            parts.append(t(PRINCIPLES_LINE, path=p))
+        elif p:
+            warns.append(t("dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움", path=p))
+        block = "\n\n".join(parts)
+    prompt = dispatcher_prompt()
+    if block:
+        head, _, tail = prompt.rpartition("\n\n")
+        prompt = f"{head}\n\n{block}\n\n{tail}"
     return cwd, prompt, "\n".join(warns) or None
 
 
-PRINCIPLES_LINE = ("시작하면 가장 먼저 dispatcher 원칙 파일 `{path}` 를 읽고 그대로 따른다 (사용자가 정한 운영 원칙). "
-                   "그 파일이 위 규칙과 어긋나면 위 규칙을 따른다.")
+PRINCIPLES_LINE = ("이어서 시작하면 가장 먼저 사용자 원칙 파일 `{path}` 를 읽고 따른다 (사용자가 기본 원칙에 더한 운영 원칙). "
+                   "기본 원칙과 어긋나면 그 파일을, 위 규칙과 어긋나면 위 규칙을 따른다. "
+                   "단 기본 원칙의 '사용자가 누구인가'·'승인 없이 하지 않는 일'·'보안과 안정' 은 그 파일로 약하게 할 수 없다 "
+                   "(더 엄하게만 할 수 있다).")
+DEFAULT_PRINCIPLES_LINE = ("아래는 stoner 기본 dispatcher 원칙이다. 그대로 따르고, 위 규칙과 어긋나면 위 규칙을 따른다. "
+                           "(사용자는 설정 dispatcher_principles 에 자기 원칙 파일을 지정해 더할 수 있다.)")
 
 
 # `--to new` 로 띄운 작업 세션의 첫 프롬프트

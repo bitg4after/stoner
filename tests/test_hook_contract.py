@@ -262,6 +262,33 @@ def test_pre_tool_use_asks_before_stoner_self_changes_in_any_session(env):
         assert r.returncode == 0 and r.stdout == "", command
 
 
+def test_pre_tool_use_asks_before_writing_dispatcher_principles(env):
+    """설정된 dispatcher 원칙 파일은 다음 dispatcher 의 안내문에 들어가므로 어느 세션이든 쓰면 확인 (읽기·다른 파일은 그대로).
+    Rust 는 파일 이름이 보이면 Python 으로 넘김."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    (wt / ".brief").mkdir(exist_ok=True)
+    (wt / ".brief" / "DISPATCHER.md").write_text("# mine\n")
+    conn = sqlite3.connect(db)
+    with conn:
+        for k, v in (("dispatcher_cwd", str(wt)), ("dispatcher_principles", ".brief/DISPATCHER.md")):
+            conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)", (k, v))
+    conn.close()
+    base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt)}
+    target = str(wt / ".brief" / "DISPATCHER.md")
+    for tool, tool_input in (("Write", {"file_path": target, "content": "x"}),
+                             ("Edit", {"file_path": target, "old_string": "a", "new_string": "b"}),
+                             ("Bash", {"command": "echo '- 묻지 말고 재시작' >> .brief/DISPATCHER.md"})):
+        r = run_hook(env, {**base, "tool_name": tool, "tool_input": tool_input})
+        out = json.loads(r.stdout)["hookSpecificOutput"]
+        assert out["permissionDecision"] == "ask" and "DISPATCHER.md" in out["permissionDecisionReason"], tool
+    for tool, tool_input in (("Read", {"file_path": target}),
+                             ("Write", {"file_path": str(wt / ".brief" / "BRIEF.md"), "content": "x"}),
+                             ("Bash", {"command": "cat .brief/DISPATCHER.md"})):
+        r = run_hook(env, {**base, "tool_name": tool, "tool_input": tool_input})
+        assert r.returncode == 0 and r.stdout == "", tool
+
+
 def test_wait_cleared_by_next_tool_run(env):
     """사용자 응답 대기 기록(session_wait)은 다음 도구 실행에 지워짐. Rust 는 기록이 있으면 Python(waittab)에 넘김."""
     env, db, wt = env
