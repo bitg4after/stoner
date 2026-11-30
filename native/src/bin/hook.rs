@@ -328,6 +328,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
+    if agent == "codex" && event == "Stop" {
+        return Err(Fail::Delegate); // Codex 깨우기 대기 기록 (hook.py, adapters.codex_queue)
+    }
     let home = PPath::parse(&py::home());
     let cwd = payload_cwd(payload)?;
     let roots: BTreeSet<PPath> = candidate_paths(payload, &cwd)?

@@ -54,6 +54,8 @@ class FakeCmux:
                         s["title"] = cmd[-1]
         elif cmd[0] == "close-workspace":
             del self.ws[opt["--workspace"]]
+        elif cmd[0] == "focus-panel":
+            _ = opt["--panel"]
         return "OK"
 
 
@@ -156,13 +158,143 @@ def test_origin_workspace_gone_recreates_it(conn, monkeypatch):
     assert any(w["title"] == "stoner-work" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
 
 
-def test_herdr_pane_label(conn, monkeypatch):
+class FakeHerdr:
+    """herdr workspace/tab/pane list·pane move·pane rename·tab focus·workspace close 만 흉내 냄.
+    tabs: {workspace: [(tab label, [terminal ids])]}. pane ID 는 옮길 때마다 바뀜 (herdr 와 같음)."""
+
+    def __init__(self, workspaces: dict[str, tuple[str, list[tuple[str, list[str]]]]], focused=None, active=None):
+        self.ws = {wid: {"label": label, "tabs": [{"id": f"{wid}:t{i}", "label": t, "terms": list(terms)}
+                                                 for i, (t, terms) in enumerate(tabs)]}
+                   for wid, (label, tabs) in workspaces.items()}
+        self.focused, self.active = focused, active  # active: 그 workspace 의 보이는 탭 ID
+        self.calls: list[list[str]] = []
+        self.n = 0
+
+    def pane_of(self, term):
+        return f"p-{term}-{self.n}"
+
+    def _find(self, pane):
+        for wid, w in self.ws.items():
+            for tab in w["tabs"]:
+                for term in tab["terms"]:
+                    if self.pane_of(term) == pane:
+                        return wid, tab, term
+        raise AssertionError(pane)
+
+    def result(self, r):
+        return json.dumps({"result": r})
+
+    def run(self, args, timeout=None, env=None):
+        assert args[0] == "herdr"
+        cmd = args[1:]
+        if cmd == ["workspace", "list"]:
+            return self.result({"workspaces": [
+                {"workspace_id": wid, "label": w["label"], "focused": wid == self.focused, "tab_count": len(w["tabs"]),
+                 "active_tab_id": self.active if wid == self.focused else (w["tabs"][0]["id"] if w["tabs"] else None)}
+                for wid, w in self.ws.items()]})
+        if cmd == ["tab", "list"]:
+            return self.result({"tabs": [{"tab_id": t["id"], "workspace_id": wid, "label": t["label"],
+                                          "pane_count": len(t["terms"])} for wid, w in self.ws.items() for t in w["tabs"]]})
+        if cmd == ["pane", "list"]:
+            return self.result({"panes": [{"pane_id": self.pane_of(term), "terminal_id": term, "tab_id": t["id"],
+                                           "workspace_id": wid} for wid, w in self.ws.items() for t in w["tabs"]
+                                          for term in t["terms"]]})
+        self.calls.append(cmd)
+        if cmd[:2] == ["pane", "move"]:
+            wid, tab, term = self._find(cmd[2])
+            opt = {cmd[i]: cmd[i + 1] for i in range(3, len(cmd) - 1) if cmd[i] in ("--workspace", "--label", "--tab-label")}
+            tab["terms"].remove(term)
+            if not tab["terms"]:
+                self.ws[wid]["tabs"].remove(tab)
+            self.n += 1
+            if "--new-workspace" in cmd:
+                dest = f"new{self.n}"
+                self.ws[dest] = {"label": opt["--label"], "tabs": []}
+                label = opt.get("--tab-label", "1")
+            else:
+                dest, label = opt["--workspace"], opt.get("--label", "1")
+            new = {"id": f"{dest}:t{self.n}", "label": label, "terms": [term]}
+            self.ws[dest]["tabs"].append(new)
+            if "--focus" in cmd:
+                self.focused, self.active = dest, new["id"]
+            return self.result({"move_result": {"changed": True}})
+        if cmd[:2] == ["tab", "focus"]:
+            self.active = cmd[2]
+        elif cmd[:2] == ["workspace", "close"]:
+            del self.ws[cmd[2]]
+        return "{}"
+
+    def tabs(self, wid):
+        return [(t["label"], t["terms"]) for t in self.ws[wid]["tabs"]]
+
+
+def use_herdr(monkeypatch, fake: FakeHerdr, term="T1"):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", fake.pane_of(term)))
+    monkeypatch.setattr(waittab, "run", fake.run)
+
+
+def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1:] == ("herdr-move", "T1", "w1", None, "my-work")
+    assert fake.calls[-1][-1] == "--no-focus" and "--new-workspace" in fake.calls[-1]
+    assert fake.tabs("new1") == [("⏳ my-work", ["T1"])] and fake.ws["new1"]["label"] == "stoner-wait"
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 보고 있지 않으면 바로 되돌림
+    assert fake.tabs("w1") == [("schema", ["T0"]), ("my-work", ["T1"])]
+    assert "new1" not in fake.ws and fake.focused == "w9"  # 빈 대기 workspace 는 닫고 화면은 그대로
+
+
+def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    back = fake.calls[-2] if fake.calls[-1][:2] == ["workspace", "close"] else fake.calls[-1]
+    assert "--label" not in back
+
+
+def test_herdr_split_or_lone_tab_gets_pane_label_instead(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("split", ["T0", "T1"]), ("other", ["T2"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    pane = fake.pane_of("T1")
+    assert fake.calls == [["pane", "rename", pane, "⏳ 할 일표 작업"], ["pane", "rename", pane, "--clear"]]
+    fake2 = FakeHerdr({"w1": ("solo", [("only", ["T1"])])})
+    use_herdr(monkeypatch, fake2)
+    waittab.mark(conn, SID, "permission", NOW + 100)
+    assert fake2.calls == [["pane", "rename", fake2.pane_of("T1"), "⏳ 할 일표 작업"]]
+
+
+def test_herdr_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1] == "none" and fake.calls == []
+
+
+def test_herdr_answer_goes_to_next_waiting_tab_and_late_clear_waits(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert fake.tabs("WAIT") == [("⏳ x", ["X"]), ("⏳ b", ["T1"])]
+    fake.focused, fake.active = "WAIT", fake.ws["WAIT"]["tabs"][1]["id"]
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 늦은 권한 풀림 → 보고 있으면 미룸
+    assert fake.tabs("WAIT")[1] == ("⏳ b", ["T1"])
+    waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
+    assert fake.tabs("w1") == [("a", ["T0"]), ("b", ["T1"])] and "--no-focus" in fake.calls[-2]
+    assert fake.calls[-1] == ["tab", "focus", "WAIT:t0"] and fake.focused == "WAIT"
+
+
+def test_orca_terminal_title(conn, monkeypatch):
     calls = []
-    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", "w1:p2"))
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("orca", "term_abc"))
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None: calls.append(args) or "")
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID)
-    assert calls == [["herdr", "pane", "rename", "w1:p2", "⏳ 할 일표 작업"], ["herdr", "pane", "rename", "w1:p2", "--clear"]]
+    assert calls == [["orca", "terminal", "rename", "--terminal", "term_abc", "--title", "⏳ 할 일표 작업"],
+                     ["orca", "terminal", "rename", "--terminal", "term_abc"]]
 
 
 def test_other_terminal_gets_window_title(conn, monkeypatch):
@@ -339,16 +471,93 @@ def test_restore_without_index_when_index_is_gone(conn, monkeypatch):
     assert titles(fake, "W") == ["S2", "S1"]
 
 
-def test_restore_follows_tab_the_user_is_looking_at(conn, monkeypatch):
-    """대기 workspace 에서 그 탭을 보며 답했으면 되돌릴 때 화면이 따라감."""
+def _viewing(fake, wid, surface):
+    """사용자가 wid workspace 에서 surface 탭을 보고 있음."""
+    fake.selected = wid
+    for s in fake.ws[wid]["surfaces"]:
+        s["selected_in_pane"] = s["id"] == surface
+
+
+def _focus(call):
+    return call[call.index("--focus") + 1]
+
+
+def test_restore_follows_tab_when_it_was_the_last_waiting_one(conn, monkeypatch):
+    """대기 workspace 에서 그 탭을 보며 프롬프트로 답했고 남은 대기 탭이 없으면 화면이 되돌린 탭을 따라감."""
     fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
-    fake.selected = "new1"
-    fake.ws["new1"]["surfaces"][0]["selected_in_pane"] = True
+    _viewing(fake, "new1", "S1")
+    waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
+    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
+    assert _focus(move) == "true" and titles(fake, "W") == ["S0", "S1"]
+
+
+def test_answered_question_goes_to_next_waiting_tab(conn, monkeypatch):
+    """기본(next): 질문에 답하면 대기 workspace 의 다음 대기 탭으로."""
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]),
+                     "WAIT": ("stoner-wait", [{"id": "A"}, {"id": "B"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "question", NOW)
+    fake.ws["WAIT"]["surfaces"].insert(1, fake.ws["WAIT"]["surfaces"].pop())  # A, S1, B
+    _viewing(fake, "WAIT", "S1")
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
-    move = next(c for c in fake.calls if c[0] == "move-surface")
-    assert move[move.index("--focus") + 1] == "true"
+    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
+    assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"]
+    assert fake.calls[-1] == ["focus-panel", "--panel", "B", "--workspace", "WAIT"]
+
+
+def test_next_waiting_tab_falls_back_to_previous_one(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)  # A, S1
+    _viewing(fake, "WAIT", "S1")
+    waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
+    assert fake.calls[-1] == ["focus-panel", "--panel", "A", "--workspace", "WAIT"]
+
+
+def test_follow_setting_follows_restored_tab(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        store.set_setting(conn, waittab.AFTER, "follow")
+    waittab.mark(conn, SID, "permission", NOW)
+    _viewing(fake, "WAIT", "S1")
+    waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
+    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
+    assert _focus(move) == "true" and not any(c[0] == "focus-panel" for c in fake.calls)
+
+
+def test_late_permission_clear_does_not_move_tab_user_is_looking_at(conn, monkeypatch):
+    """권한 승인은 도구가 끝날 때(PostToolUse) 풀려 늦을 수 있음 → 보고 있는 탭은 그대로 두고 (화면 안 튐),
+    사용자가 다른 탭으로 가면 다음 hook 에서 화면 이동 없이 되돌림. 미루는 건 실패로 세지 않음."""
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    _viewing(fake, "WAIT", "S1")
+    for i in range(5):
+        waittab.clear(conn, SID, NOW + 1 + i, event="PostToolUse")
+    assert not waittab.waiting(conn, SID)
+    assert titles(fake, "WAIT") == ["A", "S1"] and not any(c[0] == "move-surface" for c in fake.calls[1:])
+    assert conn.execute(f"SELECT 1 FROM session_wait WHERE {waittab.PENDING_SQL}").fetchone()  # hook 이 계속 넘김
+    _viewing(fake, "WAIT", "A")
+    waittab.clear(conn, SID, NOW + 10, event="PostToolUse")
+    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
+    assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"]
+    assert not any(c[0] == "focus-panel" for c in fake.calls)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+
+
+def test_deferred_tab_follows_when_user_then_prompts(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    _viewing(fake, "new1", "S1")
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    assert titles(fake, "new1") == ["S1"]
+    waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
+    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
+    assert _focus(move) == "true" and titles(fake, "W") == ["S0", "S1"]
 
 
 def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
