@@ -492,7 +492,9 @@ def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch,
         assert ("network_access or writable_roots missing" in output) is not applied
 
 
-@pytest.mark.parametrize("folder", ["default", "/", "home", "codex", "claude", "stoner", "symlink", "ancestor"])
+@pytest.mark.parametrize("folder", [
+    "default", "/", "home", "codex", "claude", "stoner", "default-stoner", "default-stoner-alias", "symlink", "ancestor",
+])
 def test_setup_never_grants_protected_work_folder(codex_sandbox_home, monkeypatch, capsys, folder):
     from pathlib import Path
     from stoner import setup, store
@@ -500,11 +502,15 @@ def test_setup_never_grants_protected_work_folder(codex_sandbox_home, monkeypatc
     config, _ = codex_sandbox_home
     dirs = {
         "/": Path("/"), "home": Path.home(), "codex": config.parent, "claude": Path.home() / ".claude",
-        "stoner": store.stoner_home(), "symlink": Path.home() / "link", "ancestor": Path.home().parent,
+        "stoner": store.stoner_home(), "default-stoner": Path.home() / ".stoner",
+        "default-stoner-alias": Path.home() / "stoner-alias", "symlink": Path.home() / "link",
+        "ancestor": Path.home().parent,
     }
     config.parent.mkdir()
     dirs["claude"].mkdir()
     dirs["stoner"].mkdir()
+    dirs["default-stoner"].mkdir()
+    dirs["default-stoner-alias"].symlink_to(dirs["default-stoner"], target_is_directory=True)
     dirs["symlink"].symlink_to(config.parent, target_is_directory=True)
     monkeypatch.delenv("STONER_ROOT")
     monkeypatch.setattr(store, "COMMON_ROOTS", ())
@@ -622,28 +628,53 @@ def test_codex_sandbox_preserves_macos_acl(codex_sandbox_home):
     assert acl() == before
 
 
-def test_setup_with_piped_yes_leaves_codex_config_unchanged(codex_sandbox_home, tmp_path):
+@pytest.fixture
+def codex_cli_env(codex_sandbox_home, tmp_path):
     import os
-    import subprocess
-    import sys
     from pathlib import Path
 
-    config, _ = codex_sandbox_home
-    config.parent.mkdir()
-    original = b'model = "preview-example"\nmcp_servers = {}\n'
-    config.write_bytes(original)
     binaries = tmp_path / "bin"
     binaries.mkdir()
     codex = binaries / "codex"
     codex.write_text("#!/bin/sh\nexit 0\n")
     codex.chmod(0o700)
-    env = dict(os.environ, STONER_LANG="en", PATH=f"{binaries}:/usr/bin:/bin:/usr/sbin:/sbin",
-               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    return dict(os.environ, STONER_LANG="en", PATH=f"{binaries}:/usr/bin:/bin:/usr/sbin:/sbin",
+                PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+
+
+def test_setup_with_piped_yes_leaves_codex_config_unchanged(codex_sandbox_home, codex_cli_env):
+    import subprocess
+    import sys
+
+    config, _ = codex_sandbox_home
+    config.parent.mkdir()
+    original = b'model = "preview-example"\nmcp_servers = {}\n'
+    config.write_bytes(original)
     result = subprocess.run([sys.executable, "-m", "stoner.entry", "setup", "--no-import"],
-                            env=env, input="y\ny\ny\n", capture_output=True, text=True, check=True)
+                            env=codex_cli_env, input="y\ny\ny\n", capture_output=True, text=True, check=True)
     assert "Codex MCP registration change" in result.stdout
     assert "+network_access = true" in result.stdout
     assert config.read_bytes() == original
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_install_mcp_with_no_codex_config(codex_sandbox_home, codex_cli_env, dry_run):
+    import subprocess
+    import sys
+    import tomllib
+
+    config, _ = codex_sandbox_home
+    args = ["install-mcp", "--no-codex-approve", *(["--dry-run"] if dry_run else [])]
+    result = subprocess.run([sys.executable, "-m", "stoner.entry", *args], env=codex_cli_env,
+                            input="", capture_output=True, text=True, check=True)
+    assert "Codex MCP registration change" in result.stdout
+    if dry_run:
+        assert not config.parent.exists()
+    else:
+        parsed = tomllib.loads(config.read_text())
+        assert parsed["mcp_servers"]["stoner"]["command"].endswith("/stoner")
+        assert parsed["mcp_servers"]["stoner"]["args"] == ["mcp"]
+        assert set(parsed) == {"mcp_servers"}
 
 
 def test_inline_codex_mcp_update_preserves_other_settings(tmp_path, monkeypatch):

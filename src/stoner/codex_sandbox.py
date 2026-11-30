@@ -52,7 +52,8 @@ def required_roots(work_root: Path | None = None) -> list[str]:
 
     home = Path.home().resolve()
     stoner_home = Path(os.path.abspath(store.stoner_home()))
-    install_dirs = (stoner_home, stoner_home.resolve())
+    default_stoner_home = home / ".stoner"
+    install_dirs = (stoner_home, stoner_home.resolve(), default_stoner_home, default_stoner_home.resolve())
     config = codex_config.config_path()
     protected = [home / ".codex", home / ".claude", home / ".gemini", config.parent, config]
     protected += [Path(os.environ[name]).expanduser()
