@@ -610,6 +610,137 @@ def test_codex_only_acts_in_away_mode(env):
     assert d == {"behavior": "allow"}
 
 
+@pytest.fixture
+def codex_worker(env):
+    conn, calls = env
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        conn.execute("INSERT INTO spawned_work (session_id, spawned_at) VALUES ('s1', 10)")
+    return conn, calls
+
+
+def test_codex_worker_posts_status_only_and_keeps_native_prompt(codex_worker, monkeypatch):
+    conn, calls = codex_worker
+    calls["surface"] = None
+
+    def unexpected_dispatcher_lookup(conn):
+        pytest.fail("worker notices should go directly to the channel")
+
+    monkeypatch.setattr(remote, "live_dispatcher", unexpected_dispatcher_lookup)
+    d, ch, waited = away_hook(conn, 100.0)
+    assert d is None and waited == 0
+    remote.flush(conn, ch, 101.0, CHAT)
+    remote.flush(conn, ch, 102.0, CHAT)
+    assert len(ch.sent) == 1 and "Codex 승인 대기" in ch.sent[0]
+    assert "uv run pytest -q" not in ch.sent[0] and not ch.buttons
+    assert conn.execute("SELECT summary, command FROM remote_ask").fetchone() == ("", None)
+    assert calls["keys"] == []
+
+
+@pytest.mark.parametrize("command", ["git push origin feature", "echo secret=value", "python project.py"])
+def test_codex_worker_unsafe_approval_is_masked_and_stays_local(codex_worker, command):
+    conn, calls = codex_worker
+    d, ch, waited = away_hook(conn, 100.0, data={"command": command})
+    assert d is None and waited == 0
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert ch.sent and command not in ch.sent[0]
+    assert not ch.buttons and calls["keys"] == []
+    status = remote.pending(conn, 102.0)
+    assert "Codex" in status and "컴퓨터" in status and command not in status
+
+
+def test_codex_worker_no_listener_does_not_delay_native_prompt(codex_worker):
+    conn, calls = codex_worker
+    d, _, waited = away_hook(conn, 100.0)
+    assert d is None and waited == 0
+    assert "Codex" in remote.pending(conn, 100.0 + waited)
+    assert calls["keys"] == []
+
+
+def test_codex_worker_without_approval_channel_keeps_native_prompt(codex_worker):
+    conn, _ = codex_worker
+    with conn:
+        store.set_setting(conn, "telegram_chat", "")
+    d, ch, waited = away_hook(conn, 100.0)
+    assert d is None and waited == 0 and not ch.buttons
+    assert "Codex 승인 대기 — 컴퓨터에서 확인" in remote.pending(conn, 101.0)
+
+
+def test_codex_worker_legacy_button_is_inert(codex_worker):
+    conn, calls = codex_worker
+    ch = ButtonChannel()
+    with conn:
+        token = remote.record_permission(conn, "s1", {"tool_name": "Bash", "tool_input": {"command": "pwd"}},
+                                         100.0, mode=remote.CODEX_WORKER)
+        conn.execute("UPDATE remote_ask SET state = 'sent', thread_ref = ?, external_id = ? WHERE token = ?",
+                     (CHAT, f"{CHAT}:1", token))
+    press(conn, ch, f"ra:{token}:y", f"{CHAT}:1", 101.0)
+    assert conn.execute("SELECT answer FROM remote_ask WHERE token = ?", (token,)).fetchone() == (None,)
+    assert not calls["keys"] and ch.answers == ["이미 처리됐거나 만료됨"]
+
+
+def test_permission_callback_requires_both_message_ids(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(101.0)
+    remote.flush(conn, ch, 102.0, CHAT)
+    external_id = ch_ext(ch)
+    press(conn, ch, f"ra:{token}:y", None, 103.0)
+    assert not calls["keys"]
+    with conn:
+        conn.execute("UPDATE remote_ask SET external_id = NULL WHERE token = ?", (token,))
+    press(conn, ch, f"ra:{token}:y", external_id, 104.0)
+    assert not calls["keys"]
+    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("sent", None)
+
+
+def test_remote_post_without_message_id_is_not_sent(env, monkeypatch):
+    conn, _ = env
+    ch = ButtonChannel()
+    monkeypatch.setattr(ch, "send_buttons", lambda *args: None)
+    token = perm(conn, 100.0)
+    notify(101.0)
+    remote.flush(conn, ch, 102.0, CHAT)
+    assert conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("failed",)
+
+
+def test_codex_worker_listener_lifecycle_drops_queued_notices(codex_worker, monkeypatch):
+    conn, _ = codex_worker
+    _, ch, _ = away_hook(conn, 100.0)
+
+    def run_listener(listener_conn, channel, once):
+        remote.flush(listener_conn, ch, 101.0, CHAT)
+        assert not ch.sent and not ch.buttons
+        away_hook(conn, 101.5)  # pending at shutdown
+
+    monkeypatch.setattr(ingress, "_run_listener", run_listener)
+    ingress.run("telegram")
+    assert conn.execute("SELECT DISTINCT state FROM remote_ask").fetchall() == [("stale",)]
+    assert "Codex 승인 대기" in remote.pending(conn, 102.0)
+    away_hook(conn, 103.0)
+    remote.flush(conn, ch, 104.0, CHAT)
+    assert len(ch.sent) == 1
+
+
+def test_codex_worker_skips_notice_after_native_prompt_is_resolved(codex_worker):
+    conn, _ = codex_worker
+    _, ch, _ = away_hook(conn, 100.0)
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 100.5)
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert not ch.sent and not ch.buttons
+
+
+def test_codex_worker_cancels_notice_when_remote_answer_is_disabled(codex_worker):
+    conn, _ = codex_worker
+    _, ch, _ = away_hook(conn, 100.0)
+    with conn:
+        store.set_setting(conn, remote.ENABLED, "off")
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert not ch.sent and not ch.buttons
+    assert "Codex 승인 대기" in remote.pending(conn, 102.0)
+
+
 def test_claude_away_sends_at_once_and_answers_with_keys(away_on):
     """Claude 화면은 hook 결정을 따르지 않아서 기다리지 않고 바로 보내고 키로 답함."""
     conn, calls = away_on

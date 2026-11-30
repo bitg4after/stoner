@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, tags, titles, updates
+from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, updates
 
 _EN = {
     "새 버전 받음 → 입력이 없으면 다시 실행": "new version installed → restarting when idle",
@@ -22,6 +22,19 @@ _EN = {
     "  참고만 한 곳 {n}곳: {paths}": "  looked only at {n}: {paths}",
     "세션 {n}": "Sessions {n}", "작업 {n}": "Work {n}", "이벤트": "Events", "메시지 {n}": "Messages {n}",
     "설정": "Settings",
+    # 할 일표
+    "할 일 {n}": "Tasks {n}", "요청 할 일 {n}": "Requested tasks {n}", " · 거름: {state}": " · filter: {state}",
+    "이 상태 할 일 없음 — f 로 거르기 바꾸기": "no tasks in this state — f to change filter",
+    "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
+    "할 일 진행 {open} · 응답 대기 {wait}": "tasks open {open} · waiting {wait}", "할 일": "Tasks", "응답 대기": "waiting",
+    "할 일 #{ref}": "Task #{ref}",
+    "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
+    "만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}": "created {created}  ·  updated {updated}  ·  done {done}",
+    "맡은 세션   {title} ({sid})  — Enter 상세 · g 이동": "Owner       {title} ({sid})  — Enter details · g focus",
+    "맡은 세션   없음": "Owner       none", "다음 할 일  {text}": "Next        {text}",
+    "원 요청": "Original request", "마지막 회신": "Last reply",
+    "원 메시지 #{source}  ·  handoff #{handoff}": "source #{source}  ·  handoff #{handoff}",
+    "맡은 세션 없음": "no owner session", "f 거르기": "f filter",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
     "최근 이벤트": "Recent events", "메시지": "Messages",
     "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
@@ -129,7 +142,7 @@ _EN = {
     "Home/End 처음/끝": "Home/End top/bottom", "q 종료": "q quit",
     "Enter 전체 ↔ 운영 PR 만": "Enter all ↔ production PRs only",
     "Enter/g PR 열기": "Enter/g open PR", "c PR 링크 복사": "c copy PR link",
-    "Enter/g 세션 이동": "Enter/g focus session", "c ID 복사": "c copy ID", "g pane 이동": "g focus pane",
+    "Enter/g 세션 이동": "Enter/g focus session", "g 세션 이동": "g focus session", "c ID 복사": "c copy ID", "g pane 이동": "g focus pane",
     "g 티켓 열기": "g open ticket", "c URL 복사": "c copy URL", "Enter 보내기": "Enter send",
     "↑↓ 탭 선택": "↑↓ pick tab", "→/Enter 목록으로": "→/Enter to list", "r 갱신": "r refresh", "s sync": "s sync",
     "← 탭으로": "← tabs", "↑↓ PgUp/PgDn 선택": "↑↓ PgUp/PgDn select", "→/Enter 상세": "→/Enter details",
@@ -563,8 +576,52 @@ def _peer_settings(conn, headers) -> Section:
     return Section(t("설정 › 사람 간 메시지"), items, tab=t("설정"), headers=headers)
 
 
+TASK_FILTERS = (None, *tasks.OPEN_STATES, "done")  # f 로 도는 순서 (None = 전체)
+TASK_ROLE = {"waiting-user": "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
+
+
+def task_section(conn, now: float, state_filter: str | None = None) -> Section:
+    """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
+    open_rows, done_rows = tasks.board(conn, now)
+    groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.OPEN_STATES] + [("done", done_rows)]
+    items = []
+    for state, rows in groups:
+        if state_filter and state != state_filter:
+            continue
+        label = tasks.t("최근 끝남") if state == "done" else tasks.t(tasks.LABELS[state])
+        for i, r in enumerate(rows):
+            task = r.task
+            if r.wait_reason:
+                flag = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)),
+                               when=tasks._dur(now - (r.wait_since or now)))
+            elif r.owner_ended:
+                flag = tasks.t("⚠ 세션 끝남")
+            elif r.quiet_since is not None:
+                flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
+            else:
+                flag = ""
+            nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
+                tasks.t("회신: {text}", text=task.note) if task.note else ""
+            done = state == "done"
+            items.append(cell_item([
+                (f"{label} {len(rows)}" if i == 0 else "", TASK_ROLE[state]),
+                (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
+                (task.title, ""), (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
+                (report.ago(task.done_at if done else task.updated_at, now), "time"),
+                (flag, "warn" if flag else ""), (nxt, ""),
+            ], "task", str(task.id), bold=state == "waiting-user"))
+    if not items:
+        items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
+    shown = tasks.t("최근 끝남") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
+    waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
+    return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else ""),
+                   items, tab=t("할 일 {n}", n=len(open_rows)),
+                   headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시"), t("다음·회신")],
+                   meta={"board": True, "open": len(open_rows), "waiting": waiting})
+
+
 def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
-          settings_page: str | None = None) -> list[Section]:
+          settings_page: str | None = None, task_filter: str | None = None) -> list[Section]:
     """목록 화면 구역들. curses 와 --once 출력이 공유."""
     limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
     root = root.rstrip("/") + "/"
@@ -674,11 +731,17 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
+    board = task_section(conn, now, task_filter)
+    summary.cells.insert(1, (t("할 일 진행 {open} · 응답 대기 {wait}", open=board.meta["open"], wait=board.meta["waiting"]),
+                             "warn" if board.meta["waiting"] else ""))
+    summary.text = "  ".join(c for c, _ in summary.cells if c)
     none = [Item(t("없음"))]
     return [
         Section("stoner", [summary], selectable=False, meta={
             "sessions": len(live), "agents": dict(agents), "work": len(active), "auto": tiers_all[classify.AUTO],
-            "ask": tiers_all[classify.ASK], "pending": pending, "last_sync": last_sync, "now": now}),
+            "ask": tiers_all[classify.ASK], "pending": pending, "last_sync": last_sync, "now": now,
+            "tasks": board.meta["open"], "waiting": board.meta["waiting"]}),
+        board,
         Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
                 headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")]),
         Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
@@ -947,6 +1010,8 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         if not rows:
             lines.append(t("  아직 전달 안 됨"))
         return t("메시지 #{ref}", ref=ref), lines
+    if kind == "task":
+        return _task_detail(conn, ref, now, cols)
     if kind == "memo":
         m = memo.get(conn, int(ref))
         if not m:
@@ -962,6 +1027,35 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         lines += ["", heading(t("내용"))] + memo.body_lines(m, cols=cols)
         return t("메모 #{ref}", ref=ref), lines
     return "?", []
+
+
+def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
+    row = tasks.detail(conn, int(ref), now)
+    if not row:
+        return t("할 일 #{ref}", ref=ref), [t("기록 없음")]
+    task = row.task
+    state = row.shown_state
+    owner_title = row.owner_title
+
+    def body(text: str) -> list[str]:
+        return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
+    lines = [t("#{id}  {state}  ·  채널 {channel}", id=task.id, state=tasks.t(tasks.LABELS[state]), channel=task.channel or "-"),
+             t("만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}", created=report.ago(task.created_at, now),
+               updated=report.ago(task.updated_at, now), done=report.ago(task.done_at, now) if task.done_at else "-")]
+    if task.owner:
+        lines.append(Item(t("맡은 세션   {title} ({sid})  — Enter 상세 · g 이동", title=owner_title or "-", sid=task.owner[:8]),
+                          "open_session", task.owner))
+    else:
+        lines.append(t("맡은 세션   없음"))
+    lines.append(t("다음 할 일  {text}", text=task.next_step or "-"))
+    req = tasks._channel_request(conn, task.source_id) if task.source_id else None
+    origin = req[2] if req else next(iter(conn.execute(
+        "SELECT body FROM message WHERE id IN (?, ?) ORDER BY created_at LIMIT 1", (task.source_id, task.handoff_id))), [None])[0]
+    reply = row.reply
+    lines += ["", heading(t("원 요청"))] + (body(origin) if origin else [t("  없음")])
+    lines += ["", heading(t("마지막 회신"))] + (body(reply) if reply else [t("  없음")])
+    lines += ["", t("원 메시지 #{source}  ·  handoff #{handoff}", source=task.source_id or "-", handoff=task.handoff_id or "-")]
+    return t("할 일 #{ref}", ref=ref) + f" · {task.title}", lines
 
 
 def delete_word(text: str) -> str:
@@ -1170,6 +1264,8 @@ def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
     now = meta.get("now") or time.time()
     stale = meta.get("last_sync") is None or now - meta["last_sync"] > 1800  # 30분 넘게 sync 안 됨
     chips = [
+        (f"☐ {t('할 일')} {meta.get('tasks', 0)}", "badge" if meta.get("tasks") else "muted"),
+        (f"⏸ {t('응답 대기')} {meta.get('waiting', 0)}", "warn" if meta.get("waiting") else "muted"),
         (f"● {t('세션')} {meta['sessions']}", "ok" if meta["sessions"] else "muted"),
         (f"▤ {t('작업')} {meta['work']}", "badge" if meta["work"] else "muted"),
         (f"△ {t('확인 필요')} {meta['ask']}", "warn" if meta["ask"] else "muted"),
@@ -1233,6 +1329,7 @@ class App:
         self.editing: str | None = None  # 편집 중인 설정 키 (lang·style·palette·prod:<레포>)
         self.typing: str | None = None  # 운영 브랜치 이름 입력 중인 글자
         self.settings_page: str | None = None  # 설정 탭의 하위 화면 (prod = 운영 브랜치 설정)
+        self.task_filter: str | None = None  # 할 일 탭에서 f 로 고른 상태 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
         self.pending = 0  # 미전달 메시지 수 (마스코트 표정)
@@ -1285,7 +1382,8 @@ class App:
             if palette != _palette:
                 apply_palette(palette)
             titles.refresh(conn)
-            self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page)
+            self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
+                                  task_filter=self.task_filter)
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
@@ -1542,10 +1640,16 @@ class App:
         line = self.detail_line()
         if line and line.kind in ("pr", "session", "open_session"):
             return ("session" if line.kind == "open_session" else line.kind), line.ref
-        if self.detail:
-            return self.detail[2], self.detail[3]
         item = self.selected()
-        return (item.kind, item.ref) if item else (None, None)
+        kind, ref = self.detail[2:] if self.detail else (item.kind, item.ref) if item else (None, None)
+        if kind == "task":  # 할 일의 g·c 는 맡은 세션 대상
+            conn = store.connect()
+            try:
+                task = tasks.get(conn, int(ref))
+            finally:
+                conn.close()
+            return ("session", task.owner) if task and task.owner else ("task", ref)
+        return kind, ref
 
     def detail_line(self) -> Item | None:
         if not self.detail or not self.detail[1]:
@@ -1566,6 +1670,8 @@ class App:
             self.message = focus_session(ref, adapters.herdr_agents(), session_surface(ref))
         elif kind == "unit":
             self.message = open_ticket(ref)
+        elif kind == "task":
+            self.message = t("맡은 세션 없음")
         else:
             self.message = t("이동할 대상 없음")
         self.cheer()
@@ -1577,6 +1683,8 @@ class App:
         elif kind == "unit":
             url = ticket_url(ref)
             self.message = copy(url) if url else t("티켓 없는 작업")
+        elif kind == "task":
+            self.message = t("맡은 세션 없음")
         else:
             self.message = t("복사할 대상 없음")
         self.cheer()
@@ -1747,6 +1855,10 @@ class App:
             self.edit_memo(self.selected().ref)
         elif key == ord("n") and self.sections[self.active].title == t("메모"):
             self.new_memo(None)
+        elif key == ord("f") and self.sections[self.active].meta.get("board"):
+            self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
+            self.cursor[self.active] = 0
+            self.reload()
         return True
 
     def edit_memo(self, ref: str) -> None:
@@ -1809,6 +1921,9 @@ class App:
             return [t("← 탭으로"), t("↑↓ 선택"), t("Enter/n 새 메모"), t("q 종료")]
         if item and item.kind == "memo":
             return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("e 고치기"), t("x 끝냄"), t("n 새 메모"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("board"):
+            return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
+                    t("r 갱신"), t("q 종료")]
         if item and item.kind == "setting":
             back = t("← 설정으로") if self.settings_page else t("← 탭으로")
             action = t("Enter 열기") if item.ref.startswith("page:") or item.ref == "prod_redetect" else t("Enter 편집")

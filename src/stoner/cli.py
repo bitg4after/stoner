@@ -614,8 +614,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
         mark = mailbox.user_mark(conn, m)
         sender = m.sender if m.sender.startswith(mailbox.EXTERNAL_PREFIX) else m.sender[:8]  # 채널 요청은 채널 이름까지
-        print(f"#{m.id} {when} [{m.kind}/{m.state}] {status:<4} {sender} → {to}  {m.subject or ''}"
+        print(f"#{m.id} {when} [{m.kind}/{m.state}] {status:<4} {mailbox.display_sender(sender)} → {mailbox.display_line(to)}"
               + (f"{mark[0]}\n{mark[1]}" if mark else ""))
+        for line in mailbox.metadata_lines(m.ticket_key, m.subject):
+            print(line)
         for line in _preview(m.body):
             print(f"    {line}")
 

@@ -1,7 +1,7 @@
 """'이 세션 30분 같은 종류 허용' (규격: docs/spec/remote-answer-v1.md#같은-종류-허용).
 
 채널 권한 확인 글의 두 번째 버튼(ra:<token>:g)을 누르면 그 확인을 허용하고 허용(grant)을 남김: (세션, 종류, 만료).
-그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(guard.check)이 확인 창 없이 허용하고 grant-allow.log 에 남김.
+그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 자리 비움 중 Codex 의 PermissionRequest hook 이 확인 창 없이 허용하고 grant-allow.log 에 남김.
 
 지키는 것
 - 만드는 길은 하나: listen 이 확인한 사용자 버튼 누름(remote.answer_button → _answer, 버튼과 같은 검증: 허용 사용자·

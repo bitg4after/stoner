@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from stoner import mailbox, mcp_server, store, tasks
+from stoner import mailbox, mcp_server, store, tasks, top
 
 DISP = "d" * 8 + "-0000-0000-0000-000000000001"
 WORK = "w" * 8 + "-0000-0000-0000-000000000002"
@@ -304,6 +304,17 @@ def test_native_mcp_hands_task_signals_to_python(conn, native_dir):
                        capture_output=True, text=True, env=env, timeout=60)
     assert "completed" in r.stdout, r.stdout
     assert only(conn).state == "done"
+    ack_at = conn.execute("SELECT state_ack_at FROM message WHERE id = ?", (task.handoff_id,)).fetchone()[0]
+    assert ack_at is not None
+    with conn:
+        mailbox.mark_delivered(conn, [task.handoff_id], WORK, "test", ack_at)
+        tasks.update(conn, task.id, ack_at + 1, state="review")
+    del reqs[0]["params"]["arguments"]["state"]
+    r = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(reqs[0]) + "\n",
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert json.loads(r.stdout.splitlines()[0])["result"]["isError"] is False, r.stdout
+    assert conn.execute("SELECT state_ack_at FROM message WHERE id = ?", (task.handoff_id,)).fetchone()[0] == ack_at
+    assert tasks.board(conn, ack_at + 2)[0][0].shown_state == "review"
 
 
 def test_native_mcp_hands_handoff_without_refs_to_python(conn, native_dir):
@@ -324,8 +335,11 @@ def test_ack_from_non_owner_does_not_change_task(conn):
     src = channel_request(conn)
     hid = handoff(conn, src)
     with conn:
+        mailbox.mark_delivered(conn, [hid], WORK, "test", NOW - 480)
+        mailbox.ack(conn, hid, WORK, NOW - 450, "accepted")
         mailbox.ack(conn, hid, OTHER, NOW - 400, "completed")
     assert only(conn).state == "working"
+    assert tasks.board(conn, NOW)[0][0].shown_state == "working"
 
 
 def test_set_only_by_owner_dispatcher_or_terminal(conn):
@@ -382,7 +396,8 @@ def test_add_duplicate_source_is_a_clean_error(conn):
 
 def test_reply_to_source_only_from_dispatcher(conn):
     src = channel_request(conn)
-    handoff(conn, src)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 500, "accepted")
     with conn:
         mailbox.send(conn, kind="reply", sender=OTHER, to_type="channel", to_value="telegram", body="남의 답", now=NOW,
                      reply_to=src)
@@ -399,3 +414,134 @@ def test_status_json_refuses_filters(conn):
     r = subprocess.run([sys.executable, "-m", "stoner.entry", "status", "--json", "--tag", "x"], capture_output=True,
                        text=True, timeout=60, env=env)
     assert r.returncode != 0 and "--json" in r.stderr
+
+
+def test_board_recovers_a_completed_handoff_from_its_recipient_ack(conn):
+    source = channel_request(conn)
+    mid = handoff(conn, source)
+    with conn:
+        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 400)
+        mailbox.ack(conn, mid, WORK, NOW - 300, "completed")
+        # A later reply changes task activity without changing its state.
+        conn.execute("UPDATE task SET state = 'working', done_at = NULL, updated_at = ? WHERE handoff_id = ?",
+                     (NOW - 200, mid))
+
+    opened, done = tasks.board(conn, NOW)
+    assert not opened
+    assert [(row.task.state, row.task.done_at) for row in done] == [("done", NOW - 300)]
+    assert tasks.detail(conn, done[0].task.id, NOW).task == done[0].task
+
+    with conn:
+        tasks.update(conn, source, NOW - 50, state="review")
+        mailbox.ack(conn, mid, WORK, NOW - 30)
+    assert tasks.board(conn, NOW)[0][0].shown_state == "review"
+
+
+def test_board_recovers_legacy_continued_handoff_after_dispatcher_reply(conn):
+    source = channel_request(conn)
+    mid = handoff(conn, source, to=OTHER)
+    with conn:
+        assert store.merge_session(conn, OTHER, WORK, NOW - 450)
+        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 400)
+        conn.execute("UPDATE message SET state = 'completed' WHERE id = ?", (mid,))
+        mailbox.ack(conn, mid, WORK, NOW - 300)
+        conn.execute("UPDATE task SET owner = ?, note = ?, updated_at = ? WHERE handoff_id = ?",
+                     (OTHER, "Later dispatcher reply", NOW - 200, mid))
+
+    opened, done = tasks.board(conn, NOW)
+    assert not opened
+    assert [(row.task.state, row.task.done_at) for row in done] == [("done", NOW - 400)]
+    with conn:
+        tasks.update(conn, source, NOW - 50, state="working")
+        mailbox.ack(conn, mid, WORK, NOW - 30)
+    assert tasks.board(conn, NOW)[0][0].shown_state == "working"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_board_follows_continued_worker_and_accepts_its_completion(conn, agent):
+    launch = "launch00-0000-0000-0000-000000000000"
+    source = channel_request(conn)
+    mid = handoff(conn, source, to=launch)
+    with conn:
+        if agent == "codex":
+            store.reserve_codex_launch(conn, launch, "/tmp", NOW - 450)
+            store.claim_codex_launch(conn, launch, WORK, "/tmp", NOW - 400)
+        else:
+            store.insert_session(conn, launch, agent, "1", "", "/tmp", None, NOW - 450)
+            assert store.merge_session(conn, launch, WORK, NOW - 400)
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'question')",
+                     (WORK, NOW - 100))
+
+    assert conn.execute("SELECT owner FROM task").fetchone()[0] == WORK
+    with conn:
+        # Old databases still have the pre-continuation owner.
+        conn.execute("UPDATE task SET owner = ?", (launch,))
+    row = tasks.board(conn, NOW)[0][0]
+    assert (row.task.owner, row.owner_ended, row.shown_state) == (WORK, False, "waiting-user")
+
+    with conn:
+        mailbox.ack(conn, mid, WORK, NOW - 50, "completed")
+    assert only(conn).state == "done"
+
+
+def test_delegated_board_note_comes_from_current_handoff_thread(conn):
+    source = channel_request(conn)
+    previous = handoff(conn, source, to=OTHER)
+    current = handoff(conn, source, now=NOW - 400)
+    with conn:
+        for target, sender, body, at in (
+            (current, WORK, "Current worker update", NOW - 300),
+            (previous, OTHER, "Previous worker update", NOW - 200),
+            (source, DISP, "Unrelated dispatcher update sent to a reused channel thread", NOW - 100),
+        ):
+            mailbox.send(conn, kind="reply", sender=sender, to_type="session", to_value=DISP,
+                         body=body, now=at, reply_to=target)
+        assert only(conn).note == "Current worker update"
+        # Simulate the dispatcher excerpt cached by an older release.
+        conn.execute("UPDATE task SET note = 'Stale cached reply' WHERE handoff_id = ?", (current,))
+
+    assert tasks.board(conn, NOW)[0][0].task.note == "Current worker update"
+    _, detail = top._task_detail(conn, str(only(conn).id), NOW)
+    assert "  Current worker update" in detail
+    assert not any(isinstance(line, str) and "Unrelated dispatcher update" in line for line in detail)
+
+
+def test_board_uses_question_after_acknowledgement_as_title(conn):
+    question = "추가로 status 기능은 어찌되고있어?"
+    source = channel_request(conn, f"잘하고있어\n{question}")
+    with conn:
+        mailbox.ack(conn, source, DISP, NOW - 550, "accepted")
+    assert tasks.board(conn, NOW)[0][0].task.title == question
+
+    handoff(conn, source, subject=None)
+    assert tasks.board(conn, NOW)[0][0].task.title == question
+
+    with conn:
+        tasks.update(conn, source, NOW, title="요약 지시")
+    assert tasks.board(conn, NOW)[0][0].task.title == "요약 지시"
+
+    with conn:
+        tasks.update(conn, source, NOW, title="Explicit board title")
+    handoff(conn, source, subject=None, now=NOW + 1)
+    assert tasks.board(conn, NOW)[0][0].task.title == "Explicit board title"
+
+
+def test_board_migrates_ack_and_title_provenance_and_indexes_replies(conn):
+    source = channel_request(conn, "Acknowledged\nWhere is the status?")
+    handoff(conn, source, subject="Legacy explicit title")
+    with conn:
+        conn.execute("DROP INDEX idx_message_reply_at")
+        conn.execute("ALTER TABLE message DROP COLUMN state_ack_at")
+        conn.execute("ALTER TABLE task DROP COLUMN manual_state_at")
+        conn.execute("ALTER TABLE task DROP COLUMN title_origin")
+        conn.execute("PRAGMA user_version = 1")
+
+    with store.connect() as migrated:
+        plan = migrated.execute(
+            "EXPLAIN QUERY PLAN SELECT body FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", ("thread", WORK),
+        ).fetchall()
+        assert any("SEARCH message USING INDEX idx_message_reply_at" in row[-1] for row in plan)
+        assert all("TEMP B-TREE" not in row[-1] for row in plan)
+        handoff(migrated, source, subject=None)
+        assert tasks.board(migrated, NOW)[0][0].task.title == "Legacy explicit title"

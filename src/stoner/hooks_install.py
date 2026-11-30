@@ -37,7 +37,7 @@ TARGETS = {
     # Codex 는 async 지원 여부 미확인이라 동기 실행 + 짧은 timeout
     "codex": (
         Path.home() / ".codex" / "hooks.json",
-        ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"],
+        ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
         False,
     ),
 }
@@ -52,7 +52,7 @@ RUST_BINS = {"hook": "stoner-hook", "hook-wait": "stoner-wait"}
 # PermissionRequest 는 결정을 내리지 않고 바로 끝나므로 동기여도 확인 창이 늦지 않음 (결과 출력 없음)
 # StopFailure: API 오류로 턴이 끝남(로그인 만료·사용 한도 등) → account.py. 이때는 Stop(깨우기 대기자)이 안 뜸
 NOTIFY_EVENTS = {"PermissionRequest": False, "Notification": True, "StopFailure": True}
-# Codex 는 Notification hook 이 없어 자리 비움(PermissionRequest 에서 결정을 돌려줌)만
+# Codex approvals go through PermissionRequest, including the default for stoner workers.
 NOTIFY_BY_AGENT = {"claude": NOTIFY_EVENTS, "codex": {"PermissionRequest": False}}
 # 자리 비움이면 PermissionRequest hook 이 채널 답을 기다리므로 넉넉히 (remote.AWAY_HOOK_TIMEOUT 과 같음)
 NOTIFY_TIMEOUT = {"PermissionRequest": 660, "Notification": 5, "StopFailure": 5}

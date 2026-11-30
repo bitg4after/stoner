@@ -106,7 +106,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | To | Run |
 |---|---|
 | See what is in progress and where | `stoner status` (one ticket: `stoner status ABC-123`) |
-| Keep it open on screen | `stoner top` — sessions, work, events, messages, memos and settings tabs |
+| Keep it open on screen | `stoner top` — tasks (request board, opens first), sessions, work, events, messages, memos and settings tabs |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
 | Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions) |

@@ -83,6 +83,8 @@ def test_details(db):
 def test_navigation(db, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
+    assert app.active == 1 and app.sections[1].meta.get("board")  # 처음엔 할 일 탭
+    app.handle(9, 40)                       # Tab → 세션
     assert app.selected().kind == "session"
     app.handle(9, 40)                       # Tab → 작업
     assert app.selected().kind == "unit"
@@ -90,8 +92,8 @@ def test_navigation(db, monkeypatch):
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
-    for _ in range(5):
-        app.handle(9, 40)                   # 작업 → 이벤트 → 메시지 → 메모 → 설정 → 세션 (순환)
+    for _ in range(6):
+        app.handle(9, 40)                   # 작업 → 이벤트 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -102,13 +104,14 @@ def test_navigation(db, monkeypatch):
     app.handle(ord("c"), 40)
     assert calls[-1] == (["pbcopy"], "sess-1")
     app.handle(curses.KEY_DOWN, 40)         # 세션 구역 끝 → 작업 구역 첫 항목
-    assert app.active == 2 and app.selected().ref == "DP-1"
+    assert app.active == 3 and app.selected().ref == "DP-1"
     app.handle(ord("g"), 40)
     assert calls[-1] == (["open", "https://jira.example/browse/DP-1"], None)
     app.handle(ord("c"), 40)
     assert calls[-1] == (["pbcopy"], "https://jira.example/browse/DP-1")
     app.handle(curses.KEY_UP, 40)           # 작업 구역 처음 → 세션 구역 마지막 항목
-    assert app.active == 1 and app.selected().ref == "sess-1"
+    assert app.active == 2 and app.selected().ref == "sess-1"
+    app.handle(curses.KEY_UP, 40)           # 세션 구역 처음 → 할 일 구역
     app.handle(curses.KEY_UP, 40)           # 첫 구역 위로는 안 넘어감
     assert app.active == 1
     assert app.handle(ord("q"), 40) is False
@@ -121,14 +124,15 @@ def test_left_tabs_focus(db):
     assert app.on_tabs
     app.handle(curses.KEY_DOWN, 40)
     app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 3                  # 세션 → 작업 → 이벤트
-    for _ in range(5):
+    assert app.active == 3                  # 할 일 → 세션 → 작업
+    for _ in range(6):
         app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 6                  # 마지막 탭(설정)에서 멈춤
+    assert app.active == 7                  # 마지막 탭(설정)에서 멈춤
     app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_RIGHT, 40)        # → 목록으로
+    app.handle(curses.KEY_UP, 40)
+    app.handle(curses.KEY_RIGHT, 40)        # → 목록으로 (작업)
     assert not app.on_tabs and app.active == 3
     app.handle(curses.KEY_LEFT, 40)
     app.handle(10, 40)                      # Enter 도 목록으로 (상세는 안 엶)
@@ -145,6 +149,7 @@ def test_detail_cursor_copies_pr_link(db, monkeypatch):
                         type("R", (), {"returncode": 0, "stderr": ""})())
     app = top.App("/r", 5)
     app.reload()
+    app.handle(9, 40)
     app.handle(9, 40)
     app.handle(10, 40)                      # 작업 DP-1 상세
     lines = app.detail[1]
@@ -187,6 +192,7 @@ def test_enter_on_session_id_focuses_session(db, monkeypatch):
                         type("R", (), {"returncode": 0, "stderr": ""})())
     app = top.App("/r", 5)
     app.reload()
+    app.active = 2
     app.handle(10, 40)                      # 세션 상세, 커서는 첫 줄(세션 ID)
     assert app.detail[1][0].kind == "session"
     app.handle(10, 40)
@@ -241,25 +247,25 @@ def test_fold_related_prs(db):
 def test_page_keys(db):
     app = top.App("/r", 5)
     app.reload()
-    app.active = 3                          # 이벤트 구역 (항목 10개로 채움)
-    app.sections[3].items = [top.Item(f"e{i}") for i in range(10)]
+    app.active = 4                          # 이벤트 구역 (항목 10개로 채움)
+    app.sections[4].items = [top.Item(f"e{i}") for i in range(10)]
     n = 10
-    app.visible[3] = 4
+    app.visible[4] = 4
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.cursor[3] == min(3, n - 1)
+    assert app.cursor[4] == min(3, n - 1)
     app.handle(curses.KEY_END, 40)
-    assert app.cursor[3] == n - 1 and app.active == 3
+    assert app.cursor[4] == n - 1 and app.active == 4
     app.handle(curses.KEY_HOME, 40)
-    assert app.cursor[3] == 0
+    assert app.cursor[4] == 0
     app.handle(curses.KEY_END, 40)
     app.handle(curses.KEY_PPAGE, 40)
-    assert app.cursor[3] == max(0, n - 4)
+    assert app.cursor[4] == max(0, n - 4)
     app.handle(curses.KEY_END, 40)
     app.handle(curses.KEY_NPAGE, 40)                    # 탭 끝에서 PgDn → 다음 탭(메시지) 첫 항목
-    assert app.active == 4 and app.cursor[4] == 0
+    assert app.active == 5 and app.cursor[5] == 0
     app.handle(curses.KEY_PPAGE, 40)                    # 탭 처음에서 PgUp → 이전 탭(이벤트) 끝 항목
-    assert app.active == 3 and app.cursor[3] == n - 1
-    app.active = 1                                      # 세션 탭에서도 동일
+    assert app.active == 4 and app.cursor[4] == n - 1
+    app.active = 1                                      # 첫 탭(할 일)에서도 동일
     app.handle(curses.KEY_END, 40)
     assert app.cursor[1] == len(app.sections[1].items) - 1
     app.handle(curses.KEY_HOME, 40)
@@ -313,9 +319,12 @@ def test_draw_left_tabs(db):
     app.draw(scr)
     screen = "\n".join(scr.line(y) for y in range(20))
     assert "세션 1" in screen and "작업" in screen and "이벤트" in screen and "메시지 2" in screen
-    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(4)  # 0·1: 배너, 2: 구분선
+    assert "요청 할 일 0" in scr.line(3) and "없음" in scr.line(4)  # 0·1: 배너, 2: 구분선
     assert "◆ stoner" in scr.line(0) and (top.MASCOT["idle"] in scr.line(0) or top.MASCOT["blink"] in scr.line(0))
-    assert "● 세션 1" in scr.line(1) and "확인 필요" in scr.line(1) and "claude 1" in scr.line(1)
+    assert "할 일 0" in scr.line(1) and "● 세션 1" in scr.line(1) and "확인 필요" in scr.line(1)
+    app.handle(9, 20)
+    app.draw(scr)
+    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(4)
     app.handle(9, 20)
     app.draw(scr)
     assert "작업 (● 활성 세션)" in scr.line(3)
@@ -332,6 +341,7 @@ def test_compose_sends_stoner_message_and_herdr_prompt(db, monkeypatch):
                         type("R", (), {"returncode": 0, "stderr": ""})())
     app = top.App("/r", 5)
     app.reload()
+    app.active = 2
     app.handle(10, 40)                                  # 세션 상세
     lines = app.detail[1]
     app.dcursor = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "compose")
@@ -429,6 +439,7 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
     app.handle(9, 40)
+    app.handle(9, 40)
     app.handle(10, 40)                                  # 작업 DP-1 상세
     lines = app.detail[1]
     sess_at = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "open_session")
@@ -449,17 +460,17 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
 def test_settings_tab_switches_language_and_style(db):
     app = top.App("/r", 5)
     app.reload()
-    app.active = 6
-    assert app.sections[6].items[0].ref == "lang" and app.style == "badge"
+    app.active = 7
+    assert app.sections[7].items[0].ref == "lang" and app.style == "badge"
     app.handle(10, 40)                                  # Enter → 언어 편집 시작 (아직 안 바뀜)
     assert app.editing == "lang" and top.i18n.lang() == "ko"
     app.handle(curses.KEY_RIGHT, 40)                    # → 다음 값 = English
-    assert top.i18n.lang() == "en" and app.sections[1].title.startswith("Live sessions")
+    assert top.i18n.lang() == "en" and app.sections[2].title.startswith("Live sessions")
     app.handle(curses.KEY_LEFT, 40)                     # ← 는 탭으로 안 가고 이전 값
     assert top.i18n.lang() == "ko" and not app.on_tabs and app.editing == "lang"
     app.handle(27, 40)                                  # Esc → 편집 끝
     assert app.editing is None
-    app.cursor[6] = 1
+    app.cursor[7] = 1
     app.handle(10, 40)
     app.handle(curses.KEY_RIGHT, 40)                    # 스타일 → panel
     assert app.style == "panel"
@@ -470,7 +481,7 @@ def test_settings_tab_switches_language_and_style(db):
     app.draw(scr)
     assert any("◀" in scr.line(y) and "▶" in scr.line(y) for y in range(24))  # 편집 중 표시
     app.handle(curses.KEY_DOWN, 40)                     # ↓ 는 편집 끝내고 다음 줄로
-    assert app.editing is None and app.cursor[6] == 2
+    assert app.editing is None and app.cursor[7] == 2
     app.handle(curses.KEY_LEFT, 40)                     # 편집 중 아니면 ← 는 탭으로
     assert app.on_tabs
     for style in ("panel", "table", "badge"):
@@ -494,7 +505,7 @@ def test_palettes(db):
     assert top.hex256("#000000") == 16 and top.hex256("#ffffff") == 231 and top.hex256("#808080") == 244
     app = top.App("/r", 5)
     app.reload()
-    assert app.sections[6].items[2].ref == "palette" and top._palette == "terminal"
+    assert app.sections[7].items[2].ref == "palette" and top._palette == "terminal"
     seen = []
     for _ in top.PALETTE_ORDER:
         seen.append(top._palette)
@@ -552,11 +563,11 @@ def test_page_keys_on_left_tabs(db):
     app.reload()
     app.handle(curses.KEY_LEFT, 40)                     # 왼쪽 탭에 커서
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.on_tabs and app.active == 6              # PgDn → 마지막 탭
+    assert app.on_tabs and app.active == 7              # PgDn → 마지막 탭
     app.handle(curses.KEY_PPAGE, 40)
     assert app.on_tabs and app.active == 1              # PgUp → 첫 탭
     app.handle(curses.KEY_END, 40)
-    assert app.active == 6
+    assert app.active == 7
     app.handle(21, 40)                                  # Ctrl+U 도 같음
     assert app.active == 1 and app.on_tabs
 
@@ -841,6 +852,7 @@ def test_session_detail_shows_cmux_place_and_g_uses_it(db, monkeypatch):
     focused = []
     monkeypatch.setattr(top.adapters, "cmux_focus", lambda surface: focused.append(surface) or (True, "stoner-dispatcher"))
     app.detail = None
+    app.active = 2
     app.handle(ord("g"), 40)
     assert focused == ["S-Z"] and "cmux" in app.message
     # cmux 에서 못 찾으면 그렇게 표시
@@ -900,3 +912,60 @@ def test_settings_edit_peer_policy(db, monkeypatch):
     app.handle(curses.KEY_LEFT, 40)           # ← → 설정으로, 커서는 들어갔던 줄
     item = app.sections[tab].items[app.cursor[tab]]
     assert item.ref == "page:peer" and item.cells[1][0] == "whitelist 0명만"
+
+
+def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE agent_session SET title = '할 일 담당' WHERE session_id = 'sess-1'")
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="sess-1",
+                           body="top 에 할 일표 보여 줘\n상태별로 묶어서", now=now - 300, subject="할 일표")
+        a = top.tasks.add(conn, "할 일표", now - 300, owner="sess-1", handoff_id=hid, next_step="설계안 회신")
+        mailbox.send(conn, kind="reply", sender="sess-1", to_type="session", to_value="disp", reply_to=hid,
+                     body="설계안 보냄\n확인 부탁", now=now - 100)
+        top.tasks.add(conn, "권한 기다리는 일", now - 200, owner="sess-1", state="review")
+        c = top.tasks.add(conn, "끝난 일", now - 50, state="done")
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES ('sess-1', ?, 'permission')", (now - 120,))
+    app = top.App("/r", 5)
+    app.reload()
+    sec = app.sections[1]
+    assert app.active == 1 and sec.tab == "할 일 2" and sec.meta["waiting"] == 2
+    rows = [(it.cells[0][0], it.cells[1][0], it.cells[2][0]) for it in sec.items]
+    # 주인 세션에 권한 창이 떠 있으면 둘 다 응답 대기로 묶이고, 묶음 첫 줄에만 상태 이름
+    assert rows[0][0] == "사용자 응답 대기 2" and rows[1][0] == "" and rows[2] == ("최근 끝남 1", f"✓ #{c}", "끝난 일")
+    assert "권한 확인 대기 2분" in sec.items[0].text and "할 일 담당" in sec.items[0].text
+    assert "할 일 진행 2 · 응답 대기 2" in app.sections[0].items[0].text
+    # f: 상태 거르기 (전체 → 응답 대기 → 작업 중 …)
+    app.handle(ord("f"), 40)
+    assert app.task_filter == "waiting-user" and "거름: 사용자 응답 대기" in app.sections[1].title
+    app.handle(ord("f"), 40)
+    assert app.task_filter == "working" and app.sections[1].items[0].kind is None  # 이 상태 없음
+    while app.task_filter is not None:
+        app.handle(ord("f"), 40)
+    # g·c: 맡은 세션으로 이동·ID 복사
+    calls = []
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
+    monkeypatch.setattr(top.subprocess, "run", lambda args, **kw: calls.append((args, kw.get("input"))) or
+                        type("R", (), {"returncode": 0, "stderr": ""})())
+    app.cursor[1] = next(i for i, it in enumerate(app.sections[1].items) if it.ref == str(a))
+    app.handle(ord("g"), 40)
+    assert calls[-1] == (["herdr", "agent", "focus", "w1:p1"], None)
+    app.handle(ord("c"), 40)
+    assert calls[-1] == (["pbcopy"], "sess-1")
+    # Enter: 상세에 원 요청·마지막 회신 전문, 맡은 세션 줄은 세션 상세로
+    app.handle(10, 40)
+    body = text(app.detail[1])
+    assert app.detail[2] == "task" and "top 에 할 일표 보여 줘\n  상태별로 묶어서" in body
+    assert "설계안 보냄\n  확인 부탁" in body and "다음 할 일  설계안 회신" in body
+    app.handle(ord("g"), 40)                # 상세 어디서든 g 는 맡은 세션
+    assert calls[-1] == (["herdr", "agent", "focus", "w1:p1"], None)
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.kind == "open_session")
+    app.handle(10, 40)
+    assert app.detail[2] == "session" and app.detail[3] == "sess-1"
+    # 주인 없는 할 일은 이동 대상 없음
+    app.detail = None
+    app.cursor[1] = next(i for i, it in enumerate(app.sections[1].items) if it.ref == str(c))
+    app.handle(ord("g"), 40)
+    assert app.message == "맡은 세션 없음"
+    app.draw(FakeScreen(20, 120))
