@@ -56,11 +56,29 @@ def test_handoff_of_channel_request_creates_task(conn):
     assert tasks.get(conn, f"#{src}").id == tasks.get(conn, hid).id == task.id
 
 
-def test_handoff_without_channel_request_is_ignored(conn):
+def test_handoff_with_unverified_ref_is_ignored(conn):
     with conn:
-        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="그냥 일", now=NOW)
         mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="가짜 ref", now=NOW,
                      refs=["#nothere"])
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+
+
+def test_dispatcher_handoff_without_refs_creates_task(conn):
+    """터미널로 받은 요청: dispatcher 가 refs 없이 넘겨도 한 줄, 넘겨받은 세션의 ack 로 바뀜."""
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK,
+                           body="터미널 요청: 성능 체크\n자세한 설명", now=NOW)
+    task = only(conn)
+    assert (task.source_id, task.handoff_id, task.owner, task.state, task.title, task.channel) == \
+        (None, hid, WORK, "working", "터미널 요청: 성능 체크", None)
+    with conn:
+        mailbox.ack(conn, hid, WORK, NOW + 10, state="completed")
+    assert only(conn).state == "done"
+
+
+def test_non_dispatcher_handoff_without_refs_is_ignored(conn):
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=OTHER, to_type="session", to_value=WORK, body="그냥 일", now=NOW)
     assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
 
 
@@ -213,6 +231,25 @@ def test_empty_board(conn):
     assert tasks.render(conn, NOW) == "요청 할 일 없음"
 
 
+def test_render_migrates_legacy_session_wait(conn):
+    with conn:
+        conn.execute("DROP TABLE session_wait")
+        conn.execute("CREATE TABLE session_wait (session_id TEXT PRIMARY KEY, since REAL NOT NULL, "
+                     "reason TEXT, mode TEXT, target TEXT, origin TEXT, origin_index INTEGER, old_title TEXT)")
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
+                     (WORK, NOW - 180))
+        # The broken release stamped this version even when the columns were missing.
+        conn.execute("PRAGMA user_version = 287515624")
+        tasks.add(conn, "권한 확인 기다림", NOW - 100, owner=WORK)
+
+    migrated = store.connect()
+    assert "권한 확인 대기 3분" in tasks.render(migrated, NOW)
+    assert migrated.execute("SELECT tool_use_id, cleared_at, restore_failures FROM session_wait WHERE session_id = ?",
+                            (WORK,)).fetchone() == (None, None, 0)
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
+    migrated.close()
+
+
 def test_mcp_task_and_status_board(conn, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", WORK)
     out = mcp_server.call("task", {"action": "add", "title": "MCP 로 넣은 일", "next": "첫 단계"})
@@ -267,6 +304,18 @@ def test_native_mcp_hands_task_signals_to_python(conn, native_dir):
                        capture_output=True, text=True, env=env, timeout=60)
     assert "completed" in r.stdout, r.stdout
     assert only(conn).state == "done"
+
+
+def test_native_mcp_hands_handoff_without_refs_to_python(conn, native_dir):
+    """Rust stoner-mcp 로 dispatcher 가 refs 없이 넘긴 handoff 도 할 일표에 기록됨."""
+    import os
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+                "to": f"session:{WORK}", "kind": "handoff", "body": "터미널 요청", "session": DISP}}}]
+    env = {**os.environ, "STONER_PYTHON": sys.executable, "STONER_LANG": "ko"}
+    r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert json.loads(r.stdout.splitlines()[0])["result"]["isError"] is False, r.stdout
+    assert (only(conn).title, only(conn).owner) == ("터미널 요청", WORK)
 
 
 # ---------- 리뷰 반영 (PR #15) ----------

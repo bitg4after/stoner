@@ -247,16 +247,44 @@ def danger(text: str, command: str | None = None) -> str | None:
     command(Bash 명령)를 주면 행동 계열(삭제·push·강제·권한·원격 실행·종료)은 실제로 실행되는 글자만 봄 (shellscan strict:
     메시지 본문·따옴표 글·파일로 쓰는 heredoc 글 속 낱말로 가리지 않게). 비밀값은 판정이 아니라 채널로 새지 않게
     가리는 것이라 늘 전체 글자(명령·설명)로 봄."""
+    found = dangers(text, command)
+    return found[0] if found else None
+
+
+def dangers(text: str, command: str | None = None) -> list[str]:
+    """맞는 위험 분류 모두 (DANGER 순서)."""
     acts = text
     if command is not None:
         from stoner import shellscan
         ran = shellscan.executed(command, strict=True)
         # 셸·인터프리터가 실행하는 글은 따옴표를 벗겨서도 봄 (bash -c 'rm …', echo 'rm …' | sh)
         acts = "\n".join([ran.text, *(re.sub(r"['\"]", " ", x) for x in ran.exec_texts)])
-    for name, pattern in DANGER:
-        if pattern.search(text if name == SECRET else acts):
-            return name
-    return None
+    return [name for name, pattern in DANGER if pattern.search(text if name == SECRET else acts)]
+
+
+def classify(tool: str, data: dict, cwd: str | None, work, display: str | None = None) -> str | None:
+    """권한 확인의 위험 분류 (record_permission·grant.match 가 같이 씀). danger 에서 걸린 것이 '비밀값' 하나뿐이고
+    하는 일이 세션 자신의 작업 폴더 안에서 끝나면(confine) None → 일반 버튼. 비밀값 모양(토큰·주소 속 비밀번호 등)이
+    실제로 들어 있으면 채널에 보이면 안 되므로 그대로 가림. work: confine.roots 로 구한 그 세션의 작업 폴더들."""
+    data = data if isinstance(data, dict) else {}
+    summary = summarize(tool, data)
+    command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
+    found = dangers(f"{display or tool}\n{summary}", command)
+    if found == [SECRET] and work and _confined(tool, data, summary, cwd, work):
+        return None
+    return found[0] if found else None
+
+
+def _confined(tool: str, data: dict, summary: str, cwd: str | None, work) -> bool:
+    from stoner import confine
+    from stoner.channels import redact
+    if runask.has_secret(summary) or redact(summary) != summary:
+        return False
+    if tool in SAFE_EDIT_TOOLS:
+        return confine.edit(tool, data, cwd, work)
+    if tool == "Bash":
+        return confine.bash(data.get("command"), cwd, work)
+    return False
 
 
 def summarize(tool: str, data: dict) -> str:
@@ -319,7 +347,15 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     elif tool == "ExitPlanMode":
         tool = t("계획 승인")
     command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
-    kind_danger = danger(f"{tool}\n{summary}", command) if kind == "permission" else None
+    real_tool, cwd = str(payload.get("tool_name") or ""), payload.get("cwd")
+    cwd = cwd if isinstance(cwd, str) and cwd else None
+    kind_danger, grant_kind = None, None
+    if kind == "permission":
+        from stoner import confine, grant
+        work = confine.roots(conn, sid, cwd)
+        kind_danger = classify(real_tool, data, cwd, work, display=tool)
+        if not kind_danger and len(summary.strip()) <= SUMMARY_MAX:
+            grant_kind = grant.category(real_tool, data, cwd, work)
     # 잘린 뒷부분은 휴대폰에서 안 보이므로, 전체(full_summary)를 버튼 글보다 먼저 보낼 수 있을 때만 버튼을 담 (post)
     truncated = len(summary.strip()) > SUMMARY_MAX
     full = summary.strip() if truncated and len(summary.strip()) <= FULL_MAX else None
@@ -328,15 +364,16 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
             kind_danger = DANGER_LONG
         elif store.get_setting(conn, AWAY_POLICY, "safe").strip().lower() != "legacy":
             dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
-            cwd = payload.get("cwd")
-            if not safe(conn, str(payload.get("tool_name") or ""), data, dirs + ([cwd] if isinstance(cwd, str) and cwd else [])):
+            if not safe(conn, real_tool, data, dirs + ([cwd] if cwd else [])):
                 kind_danger = DANGER_UNSAFE
     token = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
-                 "created_at, mode, truncated, full_summary, command) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "created_at, mode, truncated, full_summary, command, grant_kind) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
-                  command if command is not None and len(command) <= FULL_MAX else None))
+                  command if command is not None and len(command) <= FULL_MAX else None,
+                  None if kind_danger else grant_kind))
     return token
 
 
@@ -470,6 +507,22 @@ def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.s
         sleep(AWAY_POLL)
 
 
+def _allow_codex_grant(conn, sid: str, payload: dict, now: float) -> bool:
+    from stoner import confine, grant, guard
+
+    tool, data, cwd = payload.get("tool_name"), payload.get("tool_input"), payload.get("cwd")
+    if tool != "Bash" or not isinstance(data, dict) or not isinstance(cwd, str) or not grant.enabled(conn):
+        return False
+    ids = tuple(store.session_chain(conn, sid))
+    if guard.is_dispatcher(conn, *ids) or any(guard.guarded(conn, session) for session in ids):
+        return False
+    grants = grant.live(conn, *ids, now=now)
+    if not grants or guard.self_protect(tool, data, cwd, principles=guard.principles_path(conn)):
+        return False
+    hit = grant.match(grants, tool, data, cwd, confine.roots(conn, sid, cwd))
+    return bool(hit and grant.audit(sid, *hit, tool, data))
+
+
 def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=time.time) -> str | None:
     """hook 출력(자리 비움 결정 JSON) 또는 None. 기록만 할 때도 None."""
     sid = payload.get("session_id")
@@ -478,6 +531,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
     conn = store.connect()
     try:
         event = payload.get("hook_event_name")
+        is_away = event == "PermissionRequest" and away(conn)
         if event == "StopFailure":  # API 오류로 턴이 끝남 → 로그인 만료·사용 한도면 기록 (account.py, 원격 해소 설정과 무관)
             from stoner import account
             account.record_failure(conn, sid, payload, now)
@@ -488,6 +542,8 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
             with conn:
                 adapters.stop_waiter(conn, sid)
             if store.session_exists(conn, sid):  # 사용자 응답 대기 → 할 일표 표시·탭 옮기기 (원격 해소 설정과 무관)
+                if agent == "codex" and is_away and enabled(conn) and _allow_codex_grant(conn, sid, payload, now):
+                    return decision("allow")
                 from stoner import waittab
                 question = payload.get("tool_name") == "AskUserQuestion" or payload.get("notification_type") == "elicitation_dialog"
                 # PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서
@@ -495,13 +551,13 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                              tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
-        if event == "PermissionRequest" and away(conn) and agent == "claude":
+        if is_away and agent == "claude":
             # Claude 대화형 화면은 PermissionRequest hook 의 결정(allow·deny)을 따르지 않음 (2.1.319 에서 확인) →
             # 기다리지 않고 바로 보내고, 버튼은 키 입력으로 답함. 답이 없거나 위험 작업이면 listen 이 Esc(거부)
             with conn:
                 record_permission(conn, sid, payload, now, mode="away-key")
             return None
-        if event == "PermissionRequest" and away(conn):
+        if is_away:
             with conn:
                 token = record_permission(conn, sid, payload, now, mode="away")
                 row = conn.execute("SELECT kind, danger FROM remote_ask WHERE token = ?", (token,)).fetchone()
@@ -618,6 +674,9 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         lines += ["", t("세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
     elif row["kind"] == "permission":
         buttons = [[(t("허용"), f"ra:{token}:y"), (t("거부"), f"ra:{token}:n")]]
+        if _grantable(conn, row):  # 허용 + 같은 세션·같은 종류를 정한 시간 동안 자동 허용 (grant.py)
+            from stoner import grant
+            buttons.append([(grant.label(conn), f"ra:{token}:g")])
     elif options:
         buttons = [[(f"{i}. {label}"[:60], f"ra:{token}:{i}")] for i, label in enumerate(options, 1)]
     if buttons:
@@ -962,7 +1021,8 @@ def _norm_screen(text: str) -> str:
 
 def _shows(row: dict, screen: str) -> bool:
     """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
-    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만."""
+    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만.
+    (화면 글자라 그 창이 채널에 보낸 바로 그 요청이라는 보장은 없음 → '같은 종류 허용' 은 이 길로 주지 않음, _grantable)"""
     if not any(m in screen for m in DIALOG_MARKS):
         return False
     tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
@@ -1006,9 +1066,10 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise Closed(t("{token}: 화면에 그 창이 없음", token=token))
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
-                 "forwarded_at, ask_msg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "forwarded_at, ask_msg, grant_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
-                  row.get("origin_at") or row["created_at"], now, ask_msg))
+                  row.get("origin_at") or row["created_at"], now, ask_msg,
+                  None))  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
     conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ?", (token,))
     return new
 
@@ -1061,26 +1122,59 @@ def pending(conn, now: float) -> str:
             lines.append(t("⚠️ {name}: {why}", name=name, why=str(e).partition(": ")[2] or e))
             continue
         lines.append(t("🔁 {name}: 새 버튼 보냄 — {what}", name=name, what=what))
+    from stoner import grant
+    lines += grant.lines(conn, now)  # 살아 있는 '같은 종류 허용'
     return "\n".join(lines) if lines else t("열린 확인 창 없음")
 
 
-def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now: float) -> tuple[str, str | None]:
-    """버튼 누름 처리. (누른 사람에게 보일 짧은 글, 버튼 메시지를 바꿀 전체 본문 또는 None)."""
+def _grantable(conn, row: dict) -> bool:
+    """이 권한 확인에 '같은 종류 허용' 버튼을 달거나 그 버튼을 받아도 되는지 (grant.py 의 줄 수 없는 것).
+    자리 비움(away) 모드만: hook 이 그 token 을 기다리다 결정을 돌려주므로 누른 버튼이 바로 그 요청에 묶임.
+    터미널 모드는 화면 글자로 창을 고르고 키를 넣어서, 키를 받은 창이 채널 요청과 같다는 런타임 보장이 없음."""
+    if row["kind"] != "permission" or not row.get("grant_kind") or row["danger"] or row.get("truncated"):
+        return False
+    if row.get("mode") != "away":
+        return False
+    from stoner import grant, guard
+    sid = row["session_id"]
+    ids = (sid, store.resolve_session(conn, sid))
+    return grant.enabled(conn) and not guard.is_dispatcher(conn, *ids) and not any(guard.guarded(conn, i) for i in ids)
+
+
+def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now: float,
+                  author: str | None = None) -> tuple[str, str | None]:
+    """버튼 누름 처리. (누른 사람에게 보일 짧은 글, 버튼 메시지를 바꿀 전체 본문 또는 None).
+    author: 누른 사람 (채널:사용자 ID). '같은 종류 허용'(g) 기록에 남김."""
     try:
         _, token, choice = data.split(":", 2)
     except ValueError:
         return t("이미 처리됐거나 만료됨"), None
     rows = _rows(conn, "token = ?", (token,))
-    if rows and rows[0].get("mode") == CODEX_WORKER:
+    if not rows or rows[0].get("mode") == CODEX_WORKER:
         return t("이미 처리됐거나 만료됨"), None
-    if rows and (not button_ext or not rows[0]["external_id"] or rows[0]["external_id"] != button_ext
-                 or rows[0]["thread_ref"] != thread_ref):
+    row = rows[0]
+    if not button_ext or not row["external_id"]:
+        return t("이미 처리됐거나 만료됨"), None
+    if row["external_id"] != button_ext or row["thread_ref"] != thread_ref:
         return t("다른 대화의 버튼"), None
-    if rows and rows[0]["state"] == "expired" and rows[0]["kind"] != "question":
+    if row["state"] == "expired" and row["kind"] != "question":
         return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
-    if not rows or rows[0]["state"] != "sent" or rows[0]["kind"] == "question":
+    if row["state"] != "sent" or row["kind"] == "question":
         return t("이미 처리됐거나 만료됨"), None
-    return _answer(conn, rows[0], choice, now)
+    if choice != "g":
+        return _answer(conn, row, choice, now)
+    # 같은 종류 허용: 이 확인을 허용(y)하고, 실제로 허용됐을 때만 허용(grant)을 남김. 만드는 길은 이 버튼뿐 (grant.py)
+    # 게시한 글 ID·누른 사람이 꼭 있어야 함 (없는 콜백으로는 오래가는 허용을 만들지 않음)
+    if not _grantable(conn, row) or not author:
+        return t("이미 처리됐거나 만료됨"), None
+    toast, edit = _answer(conn, row, "y", now)  # away: 답만 남기고 hook 이 그 요청에 allow 를 돌려줌 (키 입력 없음)
+    if conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] != "done":
+        return toast, edit
+    from stoner import grant
+    until = grant.create(conn, row["session_id"], row["grant_kind"], author or "?", token, now)
+    text = grant.t("✅ 허용함 · {name} 의 '{kind}' 를 {min}분 동안 자동 허용 (끄기: /grant clear)",
+                   name=_name(conn, row["session_id"]), kind=row["grant_kind"], min=int(round((until - now) / 60)))
+    return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
 def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:

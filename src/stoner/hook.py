@@ -250,6 +250,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         if event in ("UserPromptSubmit", "SessionEnd"):
             from stoner import adapters
             adapters.stop_waiter(conn, session_id)
+        if agent == "codex" and event == "Stop":
+            # Codex 는 Claude 의 asyncRewake 가 없음 → 쉬는 중이라고 기록만 하고, 메시지가 오면 listen 이 codex queue 로 전달
+            from stoner import adapters
+            adapters.codex_wait(conn, session_id, now)
         if event == "UserPromptSubmit":
             from stoner import guard
             guard.on_prompt(conn, session_id, payload.get("prompt"), now)

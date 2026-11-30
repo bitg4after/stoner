@@ -415,8 +415,9 @@ def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
     from stoner.channels.slack import cli as slack_cli
     slack_cli.uninstall(yes, dry_run, _ask)
     # 예전 버전이 설정 파일 옆에 남긴 백업. 지금은 데이터 폴더 backups/ 에 남김
+    from stoner import codex_config
     legacy = [p.with_name(p.name + ".bak-stoner") for p in
-              [path for path, _e, _a in hooks_install.TARGETS.values()] + [install.CODEX_CONFIG]]
+              [path for path, _e, _a in hooks_install.TARGETS.values()] + [codex_config.config_path()]]
     link = link_path()
     ours = link.is_symlink() and (home in link.resolve().parents or "uv/tools/stoner" in str(link.resolve()))
     for path in [p for p in legacy if p.exists()] + ([link] if ours else []):

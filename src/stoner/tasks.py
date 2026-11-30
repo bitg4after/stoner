@@ -3,7 +3,8 @@
 채널로 온 사용자 요청 한 건 = 한 줄. "지금 하고 있는 거 뭐뭐 있어?" 에 dispatcher 가 자기 대화를 뒤지지 않고 답하게 함
 (대화가 줄어들어도 남음). LLM 판단 없이 이미 있는 신호로만 만들고 고침:
   - 생김: dispatcher 가 채널 요청을 handoff 로 넘길 때 (`send --kind handoff --ref '#<id>'`, mailbox.verified_channel_request 로
-    확인한 사용자 요청만) · dispatcher 가 받은 채널 요청을 accepted·working 으로 ack 할 때
+    확인한 사용자 요청만) · dispatcher 가 받은 채널 요청을 accepted·working 으로 ack 할 때 ·
+    dispatcher 가 refs 없이 넘긴 handoff (터미널 등 채널 밖에서 받은 요청, 넘긴 dispatcher 를 근거로 함)
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 사용자 응답 대기: 주인 세션에 권한 확인·질문 창이 떠 있으면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
@@ -181,6 +182,9 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
                          "updated_at = ? WHERE id = ?", (msg_id, owner, _one_line(title, TITLE_MAX), now, row[0]))
         else:
             add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel)
+    elif kind == "handoff" and to_type == "session" and _is_dispatcher(conn, sender):
+        # 터미널 등 채널 밖에서 받은 요청: dispatcher 가 넘긴 handoff 만 (다른 세션은 사용자 요청을 만들 수 없게)
+        add(conn, subject or body, now, owner=to_value, handoff_id=msg_id)
     elif kind == "reply" and reply_to:
         note = _one_line(body, NOTE_MAX)
         me = store.resolve_session(conn, sender)

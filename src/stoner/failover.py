@@ -15,7 +15,7 @@
 맥 절전: 감시기가 sleep_gap_sec 넘게 못 돌았으면 자다 깬 것으로 보고 그 뒤 alert_sec 동안은 판정하지 않음 (유예도 다시 셈).
 교체: dispatcher_command 로 새 디스패처를 띄워 역할을 넘기고 밀린 요청을 옮긴 뒤 채널에 알림.
 기존 세션은 끄지 않고 역할만 뗌 (그 세션에는 깨우지 않는 알림 한 건). close_sec 뒤에도 쉬고 있으면 그 탭을 닫음
-(stoner 가 디스패처로 띄운 세션만, close_old).
+(stoner 가 디스패처로 띄운 세션만, close_old). --to new 로 띄운 작업 세션도 일을 끝내고 쉬면 탭을 닫음 (close_done).
 split-brain 방지: DB 리스(failover_lease)를 잡은 감시기 하나만 판정·교체. 교체는 역할이 그대로일 때만(비교 후 교체),
 cooldown_sec 안에는 다시 교체하지 않음."""
 import json
@@ -123,6 +123,7 @@ _EN = {
         "woke the dispatcher — if it becomes active again, [Replace] asks once more",
     "🧹 쉬고 있는 옛 디스패처 탭 닫음": "🧹 Closed idle old dispatcher tabs",
     "다시 열기: {cmd}": "reopen: {cmd}",
+    "🧹 끝난 작업 세션 탭 닫음": "🧹 Closed tabs of finished work sessions",
     "dispatcher_command 미설정": "dispatcher_command not set",
     "dispatcher_command 승인 필요 (터미널에서 stoner config approve dispatcher_command)":
         "dispatcher_command needs approval (stoner config approve dispatcher_command in a terminal)",
@@ -156,6 +157,7 @@ SETTINGS = {
     "failover_ping_sec": (30.0, "교체 전에 옛 디스패처를 깨워 보고 응답을 기다리는 시간 (초, 0 이면 확인 없이 교체)"),
     "failover_sleep_gap_sec": (180.0, "감시기가 이만큼 못 돌았으면 맥이 자다 깬 것으로 보고 failover_alert_sec 동안 판정 안 함 (초, 0 이면 끔)"),
     "failover_close_sec": (600.0, "교체하고 이만큼 지난 뒤 쉬고 있는 옛 디스패처의 탭을 닫음 (초, 0 이면 안 닫음)"),
+    "work_close_sec": (1800.0, "--to new 로 띄운 작업 세션이 일을 끝내고 이만큼 활동이 없으면 그 탭을 닫음 (초, 0 이면 안 닫음)"),
 }
 KIND = "failover"                  # watchdog 표의 사건 기록 (ref = 디스패처 세션, 없으면 "-")
 LEASE_KEY = "failover_lease"       # "<토큰> <만료 시각>"
@@ -471,6 +473,21 @@ def close_old(conn: sqlite3.Connection, ch, now: float, live=None, log=None) -> 
     return closed
 
 
+def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) -> list[str]:
+    """--to new 로 띄운 작업 세션 가운데 일을 끝내고 work_close_sec 넘게 쉬는 세션의 탭을 닫음 (tabs.close_done). 닫은 세션 ID.
+    처음 한 번은 spawned_work 가 없던 버전에서 띄운 세션 기록을 채워 넣음 (tabs.backfill_work)."""
+    from stoner import remote, tabs
+    wait = setting(conn, "work_close_sec")
+    if wait <= 0:
+        return []
+    tabs.backfill_work(conn, now)
+    closed = tabs.close_done(conn, now, wait, live)
+    if closed:
+        _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + "\n".join(
+            f"· {remote._name(conn, sid)} — " + t("다시 열기: {cmd}", cmd=tabs.reopen(conn, sid)) for sid in closed), log or _log)
+    return closed
+
+
 # ---------- 알림 버튼 (누름은 listen 이 처리 — LLM 안 거침) ----------
 
 def _incident(ref: str, since: float) -> str:
@@ -774,6 +791,7 @@ def run(channel: str, dry_run: bool = False, log=_log) -> int:
         auto_deny(conn, ch, now, log)
         check(conn, ch, now, log=log)
         close_old(conn, ch, now, log=log)
+        close_done(conn, ch, now, log=log)
     finally:
         release(conn, token)
     return 0

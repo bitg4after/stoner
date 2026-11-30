@@ -132,13 +132,23 @@ _EN = {
         "dispatcher_command is a custom template, so there is no working-session template → hand off with --to session:<ID>",
     "작업 폴더({root}) 아래의 있는 폴더만: {cwd}": "only existing folders under the work folder ({root}): {cwd}",
     "dispatcher_cwd 폴더 없음: {path} → {cwd} 에서 띄움": "dispatcher_cwd folder missing: {path} → started in {cwd}",
-    "dispatcher 원칙 파일 없음: {path} → 원칙 없이 띄움": "dispatcher principles file missing: {path} → started without it",
+    "stoner 기본 dispatcher 원칙을 못 읽음: {err} → 기본 원칙 없이 띄움":
+        "could not read stoner's default dispatcher principles: {err} → started without them",
+    "dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움":
+        "dispatcher principles file missing: {path} → started with the default principles only",
+    "아래는 stoner 기본 dispatcher 원칙이다. 그대로 따르고, 위 규칙과 어긋나면 위 규칙을 따른다. "
+    "(사용자는 설정 dispatcher_principles 에 자기 원칙 파일을 지정해 더할 수 있다.)":
+        "Below are stoner's default dispatcher principles. Follow them; where they conflict with the rules above, the rules "
+        "above win. (The user can add their own on top by pointing the setting dispatcher_principles at a file.)",
     "dispatcher 원칙 파일이 dispatcher 폴더({cwd}) 밖 → 읽을 때 확인 창이 뜰 수 있음: {path}":
         "dispatcher principles file is outside the dispatcher folder ({cwd}) → reading it may raise a prompt: {path}",
-    "시작하면 가장 먼저 dispatcher 원칙 파일 `{path}` 를 읽고 그대로 따른다 (사용자가 정한 운영 원칙). "
-    "그 파일이 위 규칙과 어긋나면 위 규칙을 따른다.":
-        "Before anything else, read the dispatcher principles file `{path}` and follow it (operating principles the user set). "
-        "Where it conflicts with the rules above, the rules above win.",
+    "이어서 시작하면 가장 먼저 사용자 원칙 파일 `{path}` 를 읽고 따른다 (사용자가 기본 원칙에 더한 운영 원칙). "
+    "기본 원칙과 어긋나면 그 파일을, 위 규칙과 어긋나면 위 규칙을 따른다. "
+    "단 기본 원칙의 '사용자가 누구인가'·'승인 없이 하지 않는 일'·'보안과 안정' 은 그 파일로 약하게 할 수 없다 (더 엄하게만 할 수 있다).":
+        "Then, before anything else, read the user's principles file `{path}` and follow it (operating principles the user "
+        "added on top of the defaults). Where it conflicts with the default principles, the file wins; where it conflicts "
+        "with the rules above, the rules above win. The default sections \"Who the user is\", \"Never without approval\" "
+        "and \"Security and stability\" cannot be weakened by that file (it can only make them stricter).",
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
@@ -162,6 +172,7 @@ HELP = {
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
+          "· /grant → '같은 종류 허용' 목록 · /grant log → 최근 자동 허용 · /grant clear → 모두 끄기\n"
           "· /dispatcher [new|back] → 디스패처 상태 · 새 디스패처로 교체 · 직전 디스패처로 되돌림 (디스패처를 거치지 않음)\n"
           "· /run <코드> → 승인 전용 대화에서만: 등록된 스크립트 실행 승인 (디스패처·모델을 거치지 않음, 기본 꺼짐)\n"
           "· 봇 메시지에 답장하면 같은 일로 이어짐",
@@ -173,6 +184,7 @@ HELP = {
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
+          "· /grant → active 'allow this kind' grants · /grant log → recent auto-allows · /grant clear → turn them all off\n"
           "· /dispatcher [new|back] → dispatcher status · replace with a new one · return to the previous one "
           "(bypasses the dispatcher)\n"
           "· /run <code> → only in the approval conversation: approve running a registered script "
@@ -237,14 +249,25 @@ def dispatcher_prompt() -> str:
 
 
 DISPATCHER_CWD = "dispatcher_cwd"                # 새 dispatcher 를 띄울 고정 폴더 ({cwd}). 그 폴더의 CLAUDE.md·메모리가 읽힘
-DISPATCHER_PRINCIPLES = "dispatcher_principles"  # 새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준)
+DISPATCHER_PRINCIPLES = "dispatcher_principles"  # 기본 원칙 뒤에 더할 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준). off 면 원칙 끔
+PRINCIPLES_OFF = ("off", "none")
+
+
+def default_principles() -> str:
+    """stoner 에 든 기본 dispatcher 원칙 (dispatcher_principles.<ko|en>.md). 설정이 비었으면 안내문에 그대로 넣음."""
+    name = f"dispatcher_principles.{'en' if i18n.lang() == 'en' else 'ko'}.md"
+    return Path(__file__).with_name(name).read_text(encoding="utf-8").strip()
 
 
 def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> tuple[str, str, str | None]:
     """새 dispatcher 를 띄울 (폴더, 첫 프롬프트, 채널 경고 또는 None). listen·감시기·/dispatcher new 가 같이 씀.
     - 폴더: 설정 dispatcher_cwd 가 있는 폴더면 그것, 아니면 fallback(없으면 작업 폴더)
-    - 원칙 파일(dispatcher_principles)이 있으면 안내문 끝(대기 지시 앞)에 '먼저 그 파일을 읽고 따를 것' 을 넣음.
-      없으면 넣지 않고 경고. 폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고만 (그대로 넣음)."""
+    - 원칙: 안내문 끝(시작 순서 앞)에 stoner 기본 원칙을 글 그대로 넣음 (파일을 읽게 하지 않으므로 확인 창이 없음).
+      설정 dispatcher_principles 가
+      · 있는 파일이면 기본 원칙 뒤에 '이어서 그 파일을 읽고 따를 것' 을 더함 (기본 원칙보다 우선, 위 규칙보다는 아래).
+        폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고만
+      · 없는 파일이면 경고하고 기본 원칙만
+      · off 면 원칙을 넣지 않음"""
     warns = []
     cwd = fallback or store.work_root()
     raw = store.get_setting(conn, DISPATCHER_CWD, "").strip()
@@ -254,24 +277,41 @@ def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> t
             cwd = str(p.resolve())
         else:
             warns.append(t("dispatcher_cwd 폴더 없음: {path} → {cwd} 에서 띄움", path=raw, cwd=cwd))
-    prompt = dispatcher_prompt()
     raw = store.get_setting(conn, DISPATCHER_PRINCIPLES, "").strip()
-    if raw:
-        p = Path(raw).expanduser()
-        p = (p if p.is_absolute() else Path(cwd) / p).resolve()
-        if not p.is_file():
-            warns.append(t("dispatcher 원칙 파일 없음: {path} → 원칙 없이 띄움", path=p))
-        else:
+    block = ""
+    if raw.lower() not in PRINCIPLES_OFF:
+        p = Path(raw).expanduser() if raw else None
+        p = (p if p.is_absolute() else Path(cwd) / p).resolve() if p else None
+        parts = []
+        try:
+            parts.append(f"{t(DEFAULT_PRINCIPLES_LINE)}\n\n{default_principles()}")
+        except OSError as e:  # 설치가 깨져도 dispatcher 는 띄움 (원칙 없이, 채널 경고)
+            warns.append(t("stoner 기본 dispatcher 원칙을 못 읽음: {err} → 기본 원칙 없이 띄움", err=e))
+        try:
+            found = bool(p and p.is_file())
+        except OSError:
+            found = False
+        if found:
             if not p.is_relative_to(Path(cwd).resolve()):
                 warns.append(t("dispatcher 원칙 파일이 dispatcher 폴더({cwd}) 밖 → 읽을 때 확인 창이 뜰 수 있음: {path}",
                                cwd=cwd, path=p))
-            head, _, tail = prompt.rpartition("\n\n")
-            prompt = f"{head}\n\n{t(PRINCIPLES_LINE, path=p)}\n\n{tail}"
+            parts.append(t(PRINCIPLES_LINE, path=p))
+        elif p:
+            warns.append(t("dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움", path=p))
+        block = "\n\n".join(parts)
+    prompt = dispatcher_prompt()
+    if block:
+        head, _, tail = prompt.rpartition("\n\n")
+        prompt = f"{head}\n\n{block}\n\n{tail}"
     return cwd, prompt, "\n".join(warns) or None
 
 
-PRINCIPLES_LINE = ("시작하면 가장 먼저 dispatcher 원칙 파일 `{path}` 를 읽고 그대로 따른다 (사용자가 정한 운영 원칙). "
-                   "그 파일이 위 규칙과 어긋나면 위 규칙을 따른다.")
+PRINCIPLES_LINE = ("이어서 시작하면 가장 먼저 사용자 원칙 파일 `{path}` 를 읽고 따른다 (사용자가 기본 원칙에 더한 운영 원칙). "
+                   "기본 원칙과 어긋나면 그 파일을, 위 규칙과 어긋나면 위 규칙을 따른다. "
+                   "단 기본 원칙의 '사용자가 누구인가'·'승인 없이 하지 않는 일'·'보안과 안정' 은 그 파일로 약하게 할 수 없다 "
+                   "(더 엄하게만 할 수 있다).")
+DEFAULT_PRINCIPLES_LINE = ("아래는 stoner 기본 dispatcher 원칙이다. 그대로 따르고, 위 규칙과 어긋나면 위 규칙을 따른다. "
+                           "(사용자는 설정 dispatcher_principles 에 자기 원칙 파일을 지정해 더할 수 있다.)")
 
 
 # `--to new` 로 띄운 작업 세션의 첫 프롬프트
@@ -280,12 +320,20 @@ WORK_PROMPT = {
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
 - stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
-- 결과는 `stoner send --reply <id> "..."` 로 회신""",
+- 결과는 `stoner send --reply <id> "..."` 로 회신
+- 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
+- 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것
+- completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Check received messages with `stoner inbox` and handle them
 - Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
-- Reply with the result using `stoner send --reply <id> "..."`""",
+- Reply with the result using `stoner send --reply <id> "..."`
+- When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
+- If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
+- If a user decision is really needed, do not mark it completed; ask in a reply instead
+- Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
 
 
@@ -589,7 +637,8 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     if m.callback_id and not m.peer:  # 권한 확인·질문 버튼 (remote.py)
         if _relay_locked(conn, m):
             return Routed("command", callback=locked)
-        toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now)
+        toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now,
+                                           author=f"{m.channel}:{m.author_id}")
         return Routed("command", callback=toast, edit=edit)
     text = m.text.strip()
     if not text:
@@ -640,6 +689,9 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
                           else t("자리 비움 꺼짐 — 권한 확인은 컴퓨터 화면에서 (6초 넘게 그대로면 여기로 알림). 켜기: /away on"))
         if name == "pending":  # 열린 확인 창 + 만료된 버튼 다시 받기 (디스패처를 거치지 않음, remote.py)
             return Routed("command", reply=remote.pending(conn, now))
+        if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
+            from stoner import grant
+            return Routed("command", reply=grant.channel_command(conn, rest, now))
         if name == "dispatcher":  # 디스패처가 멈춰도 쓸 수 있게 stoner 가 직접 처리 (failover.py)
             return Routed("command", reply=failover.command(conn, rest, now))
         if name == "to":

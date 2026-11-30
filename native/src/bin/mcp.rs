@@ -2,7 +2,7 @@
 //! 메모리를 적게 쓰는 게 목적.
 //!
 //! 여기서 처리: initialize·tools/list·ping, DB 만 읽고 쓰는 도구(inbox·ack·memo·memos·memo_edit·memo_done)의 정상 경로,
-//! (state 가 있는 ack 와 refs 있는 handoff·답장 send 는 할 일표(tasks.py) 기록 때문에 Python)
+//! (state 가 있는 ack 와 handoff·답장 send 는 할 일표(tasks.py) 기록 때문에 Python)
 //! 살아 있는 Claude 외 세션이 없을 때의 send (있으면 cmux·herdr 알림을 보내야 해서 Python. tags 가 있어도 Python).
 //! 나머지는 요청 한 줄을 그대로 한 번짜리 Python(mcp_server.handle)에 넘겨 그 응답을 돌려줌:
 //! who(세션 생존 판정이 ~/.claude/sessions·ps·lsof 를 봄 → agents.live_sessions 한 곳에서만 판정)·status·report,
@@ -131,8 +131,8 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
             .map_or_else(bad_arg, Ok)?,
         Some(_) => return bad_arg(),
     };
-    // 할 일표: 사용자 채널 요청을 넘긴 handoff(refs)·답장은 Python(tasks.on_send)이 기록
-    if (kind == "handoff" && !refs.is_empty()) || reply_to.is_some() {
+    // 할 일표: dispatcher 가 넘긴 handoff(refs 없어도)·답장은 Python(tasks.on_send)이 기록
+    if kind == "handoff" || reply_to.is_some() {
         return delegate("할 일표 → tasks.on_send");
     }
     // asks: dispatcher 가 넘겨받은 질문에 버튼을 붙임 (remote.attach_asks). 검증·기록은 Python 이 함
