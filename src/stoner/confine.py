@@ -1,0 +1,320 @@
+"""세션 자신의 작업 폴더(git worktree) 안에서만 일어나는 일인지 판정 (규격: docs/spec/remote-answer-v1.md#작업-폴더-안-편집).
+
+원격 권한 알림의 위험 분류(remote.danger) 중 '비밀값' 은 명령·설명·파일 경로 글자에 token·secret 같은 낱말만 있어도 걸려서,
+기능 worktree 안 소스를 고치는 평범한 확인도 '컴퓨터에서만' 이 됨. 실제로 하는 일이 아래 조건을 모두 만족하면
+remote.classify 가 그 분류를 지워 일반 버튼을 담음. 모르는 것이 하나라도 섞이면 False (지금처럼 무거운 길) — 보수적으로.
+
+- 대상 폴더: 에이전트 런타임이 hook 에 넘긴 지금 cwd 의 git 저장소 맨 위 폴더 (작업 이력 기록은 쓰지 않음). 단 설치된 stoner checkout(stoner_home/src 가 가리키는 곳·
+  지금 도는 stoner 코드의 저장소), stoner 폴더·데이터 폴더, 에이전트 설정(~/.claude·~/.codex·~/.gemini)·~/.config·~/Library
+  (launchd 포함), 홈 폴더 자체를 품거나 그 안에 있는 저장소는 제외. 경로는 모두 stoner 설정(store)에서 얻음 (고정 경로 없음).
+- 파일 도구(Edit·Write·MultiEdit·NotebookEdit): 대상 파일이 그 폴더 안, .git 폴더 밖, 에이전트 지시·자동 실행 파일
+  (guard.instruction_path)·비밀값 파일(guard.secret_path)이 아님. 링크는 따라간 실제 경로로 봄.
+- Bash: shellscan.lex 로 읽어서, 조각마다 (a) 읽기 전용 명령(readonly 와 같은 판정) 또는 (b) 경로가 다 보이는 쓰기
+  (cp·mv·mkdir·touch·tee, sed -i, cat·tee 의 heredoc, > >> 리다이렉트)이고 쓰는 곳이 모두 위 조건을 만족.
+  명령 치환·변수·셸 펼침·인터프리터·네트워크·eval·백그라운드·모르는 명령은 False.
+- 쓰는 곳은 그 순간의 실제 대상: 링크를 따라간 경로와 링크 자체(부모만 따라간 경로) 둘 다, 하드링크(링크 수 2 이상)인 기존 파일은
+  밖의 파일과 같은 내용이라 False. cp·mv 대상이 폴더면 그 안의 <폴더>/<이름>, 재귀·링크 옵션(-R·-a·-P·-L·-H)과 폴더 옮기기는 False.
+  sed -i 는 사본(-i.bak)을 만들지 않는 꼴만 (macOS 의 맨 -i 는 다음 낱말을 사본 꼬리로 읽어서 False).
+- cd 는 그 뒤가 실제로 그 폴더에서 돈다고 확정될 때만 따라감 (앞이 || 거나 뒤가 ;·|| 면 False).
+- '같은 종류 허용'(grant.py)도 이 판정(scan)을 그대로 씀 — 따로 경로·cd 를 추적하지 않음. 단 쓰기 효과가 있는 조각은
+  허용 대상이 아님 (여기 검사와 실제 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서, 사람이 매번 보는 일반 버튼에만 씀)."""
+import re
+import sys
+from pathlib import Path
+
+from stoner import shellscan, store
+
+# 쓰기 명령 → 받아 주는 짧은 옵션 글자 (값을 받는 옵션은 없음). 긴 옵션은 받지 않음 (--target-directory 등)
+_WRITERS = {"cp": set("fpnvi"), "mv": set("fnvi"), "mkdir": set("pv"), "touch": set("acm"), "tee": set("ai")}
+_HEREDOC_OK = {"cat", "tee"}  # heredoc 본문을 글로만 씀
+_SED_FLAGS = {"-n", "-E", "-r", "--quiet", "--silent", "-u"}
+
+
+def _under(p: Path, base: Path) -> bool:
+    s, b = str(p), str(base)
+    return s == b or s.startswith(b.rstrip("/") + "/")
+
+
+def _resolve(p: Path) -> Path:
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return p
+
+
+def git_root(path: Path) -> Path | None:
+    """path 를 품은 git 저장소의 맨 위 폴더 (.git 폴더·파일이 있는 곳). 없으면 None."""
+    for cand in [path, *path.parents]:
+        try:
+            if (cand / ".git").exists():
+                return cand
+        except OSError:
+            return None
+    return None
+
+
+def forbidden() -> list[Path]:
+    """worktree 로 보지 않을 곳 (품거나 그 안이면 제외). 모두 stoner 설정에서 얻음."""
+    from stoner import guard, readonly
+    home = Path.home()
+    dirs = [store.stoner_home(), store.data_dir(), store.legacy_data_dir(), *guard._code_dirs(), *readonly._sensitive(),
+            home / ".claude", home / ".codex", home / ".gemini", home / ".config", home / "Library"]
+    src = store.stoner_home() / "src"  # 설치 폴더의 소스 링크 → 설치된 checkout
+    if src.exists():
+        dirs.append(_resolve(src))
+    for d in guard._code_dirs():  # 지금 도는 stoner 코드가 든 저장소 (편집 설치면 그 checkout 전체)
+        if root := git_root(_resolve(d)):
+            dirs.append(root)
+    return [_resolve(d) for d in dirs]
+
+
+def allowed_root(root: Path) -> bool:
+    root = _resolve(root)
+    if root == _resolve(Path.home()) or root == Path("/") or len(root.parts) < 3:
+        return False
+    return not any(_under(root, d) or _under(d, root) for d in forbidden())
+
+
+def roots(conn, session_id: str | None, cwd: str | None) -> list[Path]:
+    """이 세션의 작업 폴더: 에이전트 런타임이 hook 에 넘긴 지금 cwd 의 저장소 맨 위 (제외 폴더면 없음).
+    session_worktree 기록은 쓰지 않음 — 도구 입력 글자(패치 대상처럼 보이는 경로 등)에서 뽑은 이력이라
+    실제로 그곳에서 작업했는지 확인되지 않음. conn·session_id 는 부르는 쪽 호환용."""
+    if not isinstance(cwd, str) or not cwd:
+        return []
+    root = git_root(_resolve(Path(cwd)))
+    return [root] if root and allowed_root(root) else []
+
+
+def _lexical(raw: str, here: Path) -> Path | None:
+    """마지막 이름은 그대로 두고 부모만 따라간 경로 (링크 자체를 바꾸는 쓰기·이름 바꾸기의 대상)."""
+    from stoner import guard
+    p = Path(raw.replace("$HOME", str(Path.home())).replace("${HOME}", str(Path.home()))).expanduser()
+    if not p.is_absolute():
+        p = here / p
+    if p.name in ("", ".", ".."):
+        return None
+    return guard._norm(str(p.parent), None) / p.name
+
+
+def target_ok(path: Path, work: list[Path]) -> bool:
+    """이 경로에 써도 '작업 폴더 안 편집' 인지 (링크를 따라간 실제 경로로 봄)."""
+    from stoner import guard
+    p = _resolve(path)
+    root = next((r for r in work if _under(p, r)), None)
+    if root is None or p == root:
+        return False
+    if ".git" in p.relative_to(root).parts:
+        return False
+    try:
+        if p.is_file() and p.stat().st_nlink > 1:
+            return False  # 하드링크: 밖의 다른 이름과 같은 파일일 수 있음
+    except OSError:
+        return False
+    return not guard.instruction_path(p) and not guard.secret_path(p)
+
+
+def write_ok(raw: str, here: Path, work: list[Path]) -> bool:
+    """명령이 쓰는 경로(raw) 하나: 링크를 따라간 곳과 링크 자체 둘 다 작업 폴더 안이어야 함."""
+    from stoner import guard
+    lex = _lexical(raw, here)
+    return lex is not None and target_ok(guard._norm(raw, str(here)), work) and target_ok(lex, work)
+
+
+def edit(tool: str, data: dict, cwd: str | None, work: list[Path]) -> bool:
+    raw = data.get("file_path") or data.get("notebook_path")
+    if not isinstance(raw, str) or not raw or not work:
+        return False
+    here = Path(cwd) if isinstance(cwd, str) and cwd else None
+    if here is None and not Path(raw).expanduser().is_absolute():
+        return False
+    return write_ok(raw, here or Path("/"), work)
+
+
+def _paths_ok(values: list[str], here: Path, work: list[Path]) -> bool:
+    return all(write_ok(v, here, work) for v in values)
+
+
+def _writer(name: str, values: list[str], here: Path, work: list[Path]) -> bool:
+    from stoner import guard
+    flags, paths, plain = _WRITERS[name], [], False
+    for v in values:
+        if not plain and v == "--":
+            plain = True
+        elif not plain and v.startswith("-") and v != "-":
+            if v.startswith("--") or not set(v[1:]) <= flags:
+                return False
+        else:
+            paths.append(v)
+    if not paths:
+        return name == "tee"  # 파일 없이 화면으로만
+    if name not in ("cp", "mv"):
+        return _paths_ok(paths, here, work)
+    if len(paths) < 2:
+        return False
+    *srcs, dest = paths
+    dest_p = guard._norm(dest, str(here))
+    if dest_p.is_dir():  # 실제로 쓰는 곳은 <폴더>/<원본 이름>
+        names = [Path(src.rstrip("/")).name for src in srcs]
+        if any(n in ("", ".", "..") for n in names):
+            return False
+        targets = [str(dest_p / n) for n in names]
+    elif len(srcs) == 1 and not dest.endswith("/"):
+        targets = [dest]
+    else:
+        return False
+    if not _paths_ok(targets, here, work):
+        return False
+    if name == "mv":  # 원본도 바뀜 (이름이 사라짐). 폴더·링크를 옮기면 안의 것까지 바뀌어 False
+        for src in srcs:
+            lex = _lexical(src, here)
+            if lex is None or lex.is_symlink() or lex.is_dir() or not write_ok(src, here, work):
+                return False
+    return True
+
+
+def _sed_inplace(values: list[str], here: Path, work: list[Path]) -> bool | None:
+    """sed -i 면 판정 (bool), 아니면 None (읽기 전용 sed 판정으로)."""
+    from stoner import readonly
+    rest, inplace, i = [], False, 0
+    while i < len(values):
+        v = values[i]
+        if v == "-i" and i + 1 < len(values) and values[i + 1] == "":  # macOS: sed -i '' … (사본 없음)
+            inplace = True
+            i += 1
+        elif v == "-i" or v == "--in-place":
+            if sys.platform == "darwin":
+                return False  # BSD sed 는 다음 낱말을 사본 꼬리로 읽음 (sed -i -e … → 파일-e 생김)
+            inplace = True
+        elif v.startswith(("-i", "--in-place=")):
+            return False  # -i.bak 등: 사본 파일 (GNU 는 꼬리에 * 와 / 로 다른 폴더에도 씀)
+        else:
+            rest.append(v)
+        i += 1
+    if not inplace:
+        return None
+    scripts, files, i = [], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in _SED_FLAGS:
+            i += 1
+        elif a == "-e" and i + 1 < len(rest):
+            scripts.append(rest[i + 1])
+            i += 2
+        elif a.startswith("-"):
+            return False  # -f·-s·--follow-symlinks 등
+        else:
+            files.append(a)
+            i += 1
+    if not scripts and files:
+        scripts.append(files.pop(0))
+    if not files or not scripts:
+        return False
+    if not all(readonly._SED_CMD.fullmatch(part) for s in scripts for part in s.split(";")):
+        return False  # w·e·r 등 다른 파일을 쓰거나 명령을 실행하는 sed 명령
+    return _paths_ok(files, here, work)
+
+
+def _reads_ok(name: str, rest: list, here: Path) -> bool:
+    """readonly.command 의 인자 경로 판정과 같음 (이 조각은 읽기만 함)."""
+    from stoner import readonly
+    values = [a.value for a in rest]
+    if not readonly._check(name, values, here):
+        return False
+    lister = name in readonly._LISTERS
+    if not lister and readonly._holds_protected(here):
+        return False
+    recursive = name in ("ls", "du", "tree")  # 하위 이름까지 보일 수 있음 → 보수적으로 늘 재귀로 봄
+    for a in rest:
+        v = a.value.split("=", 1)[1] if a.value.startswith("-") and "=" in a.value else a.value
+        if v.startswith("-") and not v.startswith("--") and len(v) > 2 and not readonly._path_ok(v[2:], here, lister):
+            return False
+        if not v or (v.startswith("-") and not a.quoted):
+            continue
+        if not readonly._path_ok(v, here, lister, recursive and lister):
+            return False
+    return True
+
+
+def bash(command: str, cwd: str | None, work: list[Path]) -> bool:
+    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐인지."""
+    return scan(command, cwd, work) is not None
+
+
+def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, list[str], bool]] | None:
+    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐이면 조각마다 (명령 이름, 인자, 쓰기 효과 여부), 아니면 None (cd 는 뺌)."""
+    from stoner import guard, readonly
+    if not work or not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        return None
+    if not isinstance(cwd, str) or not cwd or guard._SECRET_CMD.search(command):
+        return None
+    try:
+        simples, subs = shellscan.lex(command)
+    except (shellscan.Unparsed, ValueError, IndexError):
+        return None
+    if subs or not simples:
+        return None
+    here, moved, prev_sep, out = _resolve(Path(cwd)), False, "", []
+    for idx, s in enumerate(simples):
+        if s.sep not in readonly._SEPS:
+            return None  # & (백그라운드)·;; 등
+        if moved and s.sep in ("||", ";", "\n") and idx < len(simples) - 1:
+            return None  # 앞의 cd 가 실패해도 다음이 원래 폴더에서 돎
+        args, writes, reads, words, k = [], [], [], s.words, 0
+        while k < len(words):
+            w = words[k]
+            if isinstance(w, str):  # 리다이렉트
+                core = w.lstrip("0123456789&")
+                if core in ("<<", "<<-"):  # heredoc: 구분자 낱말은 따로 빠짐, 본문은 s.heredocs
+                    k += 1
+                    continue
+                target = words[k + 1] if k + 1 < len(words) and isinstance(words[k + 1], shellscan.Word) else None
+                if target is None or target.vars or target.glob or readonly._DIR_TILDE.search(target.value):
+                    return None
+                if core in (">", ">>", ">|"):
+                    if target.value != "/dev/null":
+                        writes.append(target.value)
+                elif core in (">&", "<&") and (target.value.isdigit() or target.value == "-"):
+                    pass
+                elif core == "<":
+                    reads.append(target.value)
+                else:
+                    return None  # <<< · <> 등
+                k += 2
+                continue
+            if w.vars or w.glob or "$()" in w.value or readonly._DIR_TILDE.search(w.value):
+                return None  # 펼친 뒤의 값을 여기서 알 수 없음
+            args.append(w)
+            k += 1
+        if not args:
+            return None
+        head = args[0]
+        if (not head.quoted and shellscan._ASSIGN.match(head.value)) or "/" in head.value:
+            return None
+        name, rest = head.value, args[1:]
+        values = [a.value for a in rest]
+        if s.heredocs and name not in _HEREDOC_OK:
+            return None
+        if name == "cd":
+            if len(values) > 1 or prev_sep in ("|", "||") or s.sep not in ("&&", "") or writes or reads:
+                return None
+            target = values[0] if values else "~"
+            if target.startswith(("-", "+")) or not readonly._path_ok(target, here, True):
+                return None
+            here = guard._norm(target, str(here))
+            moved, prev_sep = True, s.sep
+            continue
+        prev_sep = s.sep
+        inplace = _sed_inplace(values, here, work) if name == "sed" else None
+        # 쓰기 효과: 쓰기 명령·sed -i·> 리다이렉트 (tee 는 파일이 없어도 쓰기로 봄 — 보수적으로)
+        out.append((name, values, bool(writes) or name in _WRITERS or inplace is not None))
+        if name in _WRITERS:
+            ok = _writer(name, values, here, work)
+        elif inplace is not None:
+            ok = inplace
+        else:
+            ok = _reads_ok(name, rest, here)
+        if not ok:
+            return None
+        if not _paths_ok(writes, here, work) or not all(readonly._path_ok(r, here, False) for r in reads):
+            return None
+    return out

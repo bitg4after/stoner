@@ -594,6 +594,12 @@ def check(payload: dict) -> str | None:
         relay_only = False
         fast_read = store.get_setting(conn, FAST_READ, "allow").strip().lower()
         safe_mcp: frozenset[str] = frozenset()
+        grants, work = [], []
+        if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
+            grants = _grants(conn, sid, session_id, cwd)
+            if grants:
+                from stoner import confine
+                work = confine.roots(conn, session_id, cwd if isinstance(cwd, str) else None)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -633,6 +639,12 @@ def check(payload: dict) -> str | None:
                                 principles):
         decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
         data = what.startswith(t("stoner 데이터"))
+    elif grants and isinstance(tool_input, dict):
+        from stoner import grant
+        hit = grant.match(grants, tool, tool_input, cwd_s, work)
+        if not hit or not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
+            return None  # 기록을 못 남기면 자동 허용하지 않음 (평소 확인 창)
+        return grant.decision(*hit)
     else:
         return None
     if decision == ASK and dispatcher:
@@ -642,6 +654,17 @@ def check(payload: dict) -> str | None:
         reason += "\n" + t(READ_HINT)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:
+    """이 세션의 살아 있는 '같은 종류 허용'. 표가 없는 옛 DB·설정 off 면 빈 목록."""
+    from stoner import grant
+    try:
+        if not grant.enabled(conn):
+            return []
+        return grant.live(conn, sid, *store.session_chain(conn, session_id))
+    except Exception:  # sqlite3.OperationalError 등 — 판정은 평소대로
+        return []
 
 
 def _mentions_stoner(tool_input: dict, cwd) -> bool:
