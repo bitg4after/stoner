@@ -55,8 +55,10 @@ CREATE TABLE IF NOT EXISTS message (
     priority        TEXT NOT NULL DEFAULT 'normal',
     state           TEXT NOT NULL,
     created_at      REAL NOT NULL,
-    expires_at      REAL
+    expires_at      REAL,
+    state_ack_at    REAL
 );
+CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -364,7 +366,9 @@ CREATE TABLE IF NOT EXISTS task (
     note            TEXT,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL,
-    done_at         REAL
+    done_at         REAL,
+    manual_state_at REAL,
+    title_origin    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
 CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
@@ -412,6 +416,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("message", "tags", "TEXT"),
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
               ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
+              ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT"),
               ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
@@ -570,6 +575,7 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE session_role SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
+    conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
 
 
 def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:
@@ -637,6 +643,7 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
     conn.execute("UPDATE OR IGNORE spawned_work SET session_id = ? WHERE session_id = ?", (new, old))
     conn.execute("UPDATE message SET sender = ? WHERE sender = ?", (new, old))
     conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (new, old))
+    conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (new, old))
     conn.execute(
         "UPDATE agent_session AS n SET started_at = MIN(n.started_at, o.started_at), "
         "last_prompt_at = NULLIF(MAX(COALESCE(n.last_prompt_at, 0), COALESCE(o.last_prompt_at, 0)), 0), "

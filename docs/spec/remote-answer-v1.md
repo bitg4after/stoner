@@ -91,8 +91,8 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 
 채널 답과 '같은 종류 허용' 은 stoner DB 의 행(`remote_ask.answer`·`remote_grant`)으로 hook 에 전해진다. 그런데 작업 세션이 그 DB 파일에 직접 쓸 수 있으면 (Codex workspace-write 의 쓰기 허용 폴더에 `~/.stoner` 가 든 경우 등 — `guard.self_protect` 는 도구 hook 판정이라 파일 쓰기 자체를 막지 못함) 행 하나로 사용자 승인을 꾸밀 수 있다. 그래서 DB 행을 근거로 allow 를 내는 두 길은 `store.approvals_trusted()` 가 True 일 때만 켠다. **지금은 늘 False** (설정도 같은 DB 에 있어 설정으로는 켜지 않음). 작업 세션이 고칠 수 없는 승인 저장소와 hook 실행 경계가 생기면 그것을 확인해 켠다.
 
-- 같은 종류 허용: `grant.enabled` 가 False → 버튼을 달지 않고, 버튼 누름(`g`)도 받지 않고, 남은 `remote_grant` 행도 PreToolUse 에서 쓰지 않음. Rust hook 은 살아 있는 행이 있으면 지금처럼 Python 으로 넘기고 Python 이 무시 (두 구현 같은 결과, `tests/test_hook_contract.py`)
-- Codex 자리 비움(`mode = away`): 기록은 하되 채널 답을 기다리지 않음 → 결정 없이 끝나 Codex 확인 창. 그 기록은 같은 트랜잭션에서 `skipped` 로 닫아(`queued` 가 커밋되는 순간이 없음) listen 이 버튼을 보내거나 dispatcher 에 넘기지 않음. listen 도 예전 버전이 남긴 그런 행은 버튼 없이 `skipped`: `queued`·dispatcher 에 넘긴 `forwarded`(넘긴 메시지도 만료)·dispatcher 글에 붙은 것(`ask_msg`) 모두. 게시 공통 길(`remote.post`)에서도 닫음. 이미 보낸 예전 버튼은 만료 전후 모두 답을 남기지 않음 (`remote._away_deferred`). hook 입력만 보고 정하는 거부(위험 작업·잘린 명령)는 그대로
+- 같은 종류 허용: `grant.enabled` 가 False → 버튼을 달지 않고, 버튼 누름(`g`)도 받지 않고, 남은 `remote_grant` 행도 쓰지 않음. 쓰는 곳 두 군데 모두: PreToolUse(`guard.check`, Rust hook 은 살아 있는 행이 있으면 Python 으로 넘기고 Python 이 무시)와 자리 비움 중 Codex PermissionRequest(`remote._allow_codex_grant`, 이 함수도 `approvals_trusted()` 를 따로 확인). Codex PreToolUse 는 메일 전달만 하고 허용을 내지 않음 (두 구현 같은 결과, `tests/test_hook_contract.py`)
+- Codex 자리 비움(`mode = away`): 기록은 하되 채널 답을 기다리지 않음 → 결정 없이 끝나 Codex 확인 창. 그 기록은 같은 트랜잭션에서 `skipped` 로 닫아(`queued` 가 커밋되는 순간이 없음) listen 이 버튼을 보내거나 dispatcher 에 넘기지 않음. listen 도 예전 버전이 남긴 그런 행은 버튼 없이 `skipped`: `queued`·dispatcher 에 넘긴 `forwarded`(넘긴 메시지도 만료)·dispatcher 글에 붙은 것(`ask_msg`) 모두. 게시 공통 길(`remote.post`)에서도 닫음. 이미 보낸 예전 버튼은 만료 전후 모두 답을 남기지 않음 (`remote._away_deferred`). 답을 기다리는 `remote.wait_decision` 도 들어가자마자 `approvals_trusted()` 를 확인해, 부르는 쪽과 관계없이 DB 답으로 allow 를 내지 않음. hook 입력만 보고 정하는 거부(위험 작업·잘린 명령)는 그대로
 - Claude 자리 비움(`away-key`)·터미널 모드: 답이 DB 행이 아니라 listen 이 확인한 버튼 콜백에서 바로 키 입력으로 가므로 그대로
 
 ### 같은 종류 허용 (`grant.py`)
@@ -100,7 +100,7 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 지금은 꺼져 있음 (위 승인 저장소 신뢰). 아래는 켜졌을 때의 동작.
 
 자리 비움(`mode = away`, hook 이 그 요청 token 을 기다리다 결정을 돌려주는 길 — Codex) 권한 확인 글에만 두 번째 줄 버튼 `[이 세션 30분 같은 종류 허용]` (`ra:<token>:g`). 누르면 그 요청에 hook 결정 allow 를 돌려주고,
-그때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(`guard.check`)이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령. 명령은 도구 입력 원문을 자르지 않고 비밀값 모양만 가려 JSON 글자로 — 줄바꿈·heredoc 본문도 한 줄 안에). **기록을 못 남기면 자동 허용하지 않고** 평소 확인 창으로 감. 사용자는 채널 `/grant log` 로 최근 기록을 봄.
+그때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 자리 비움 중 Codex 의 PermissionRequest hook 이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령. 명령은 도구 입력 원문을 자르지 않고 비밀값 모양만 가려 JSON 글자로 — 줄바꿈·heredoc 본문도 한 줄 안에). **기록을 못 남기면 자동 허용하지 않고** 평소 확인 창으로 감. 사용자는 채널 `/grant log` 로 최근 기록을 봄.
 
 - 만드는 길은 사용자 버튼뿐: listen 이 받은 버튼 누름(허용 사용자·peer 아님·relay 잠금·보낸 글·같은 대화·`sent` 상태 — 허용·거부 버튼과 같은 검증) → `remote.answer_button`. 이 버튼은 게시한 글 ID 와 누른 사람이 꼭 있어야 함
 - 터미널 모드(키 입력으로 답함 — Claude 자리 비움 `away-key` 포함)에는 버튼을 달지 않고 받지도 않음: 화면 글자로 창을 골라 키를 넣어서, 키를 받은 창이 채널에 보낸 바로 그 요청이라는 런타임 보장(요청 ID)이 없음. `/pending` 으로 다시 발급한 버튼(터미널 모드뿐)에도 없음
@@ -199,7 +199,7 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | Bash | 단일 명령 (`;`·`&`·`\|`·`<`·`>`·`$(`·백틱·줄바꿈 없음) 이고 앞 낱말이 `ls` `cat` `head` `tail` `wc` `grep` `rg` `pwd` `git status|diff|log|show` `pytest` `uv run pytest` 또는 `remote_safe_commands` 에 추가한 것 |
 
 `pytest` 는 저장소 코드(conftest 등)를 실행하므로 worktree 안 편집과 이어지면 결국 코드 실행이 됨 (자주 쓰여서 기본 목록에 둔 편의 쪽 선택). `remote_away_policy=legacy` 면 예전처럼 위험 패턴만 거름 (잘린 요약 거부는 그대로).
-`/away off` 면 바로 평소대로 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로).
+`/away off` 면 전역 자리 비움 모드가 끝남 (기다리던 hook 은 결정 없이 끝나 화면 확인 창으로). stoner 가 띄운 Codex 작업 세션에는 아래 기본 동작이 적용됨.
 
 에이전트마다 답하는 길이 다르다 (2026-11-10 실제 확인):
 
@@ -210,9 +210,18 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | Codex (ChatGPT 앱 안) | 같은 바이너리·같은 hooks.json 이라 따를 것으로 봄 (앱 화면은 직접 확인 못 함) | 위와 같음 |
 
 - Codex hook 입력은 Claude 와 같은 모양 (`tool_name: "Bash"`, `tool_input.command·description`)
-- Codex 는 Notification hook 이 없어서 자리 비움일 때만 동작한다 (평소에는 기록도 안 함)
 - hook 기다림 상한: 설치 timeout 660초 - 30초 여유, 그리고 `remote_answer_ttl_sec` 중 짧은 쪽
 - 출력: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"|"deny", "message": …, "updatedInput": …}}}`. 질문 하나·하나 고르기(AskUserQuestion)는 allow + `updatedInput.answers`
+
+## Codex 작업 세션
+
+In the default worker path, a trusted Codex `PermissionRequest` hook records approval-wait status and returns immediately. The listener posts a status-only notice to the configured private conversation. The user reviews and answers the request in the native Codex prompt. `/pending` shows the local wait, and `remote_answer off` stops automatic notices. Listener startup and shutdown discard queued notices and invalidate any buttons from the previous worker implementation. An explicitly enabled global away mode retains its existing behavior.
+
+Worker approval buttons are deferred until the worker sandbox can exclude writes to the stoner data directory.
+
+On SIGTERM, the listener waits for its management thread to finish before invalidating queued worker notices. Startup also invalidates notices left by a forced stop. The direct-link Stop button is unavailable during a Codex approval wait.
+
+Legacy remote approval callbacks require both the posted message ID and the callback's message ID to match in the same conversation.
 
 ## 설정
 

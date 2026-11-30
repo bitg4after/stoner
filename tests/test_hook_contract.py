@@ -344,6 +344,49 @@ def test_pre_tool_use_ignores_grant_rows_written_to_the_db(env):
     assert not (db.parent / "grant-allow.log").exists()
 
 
+def _forge_away_grant(db, wt, agent="codex"):
+    """작업 세션이 DB 에 직접 쓸 수 있는 것: 자리 비움 켜기와 살아 있는 '같은 종류 허용' 행."""
+    now = time.time()
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = ? WHERE session_id = 's1'", (agent,))
+        conn.execute("INSERT OR REPLACE INTO setting (key, value) VALUES ('remote_away', 'on')")
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                     "VALUES ('s1', 'Bash: grep', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt.resolve())))
+    conn.close()
+
+
+def test_codex_pre_tool_use_ignores_forged_grant_rows(env):
+    """#22 의 Codex PreToolUse(메일 전달)도 DB 에 직접 쓴 grant 행·자리 비움으로 허용하지 않음 (두 구현 모두)."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)}, agent="codex")
+    _forge_away_grant(db, wt)
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
+                       "tool_input": {"command": "grep -n old_name src/a.py"}}, agent="codex")
+    assert r.returncode == 0 and '"allow"' not in r.stdout
+    assert not (db.parent / "grant-allow.log").exists()
+
+
+def test_codex_permission_request_ignores_forged_db_approvals(env):
+    """#22 의 Codex PermissionRequest(hook-notify): 자리 비움 중 DB 에 직접 쓴 grant 행으로 허용하지 않고, 채널 답(DB 행)을
+    기다리지도 않음 → 출력 없이 바로 끝나 Codex 확인 창. 위험 작업 거부는 hook 입력만 보고 정해서 그대로.
+    PermissionRequest 는 두 설치 모두 Python hook-notify 가 받음 (Rust 판에는 없음) — 세션 기록은 각 구현의 hook 으로."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)}, agent="codex")
+    _forge_away_grant(db, wt)
+    notify = [sys.executable, "-m", "stoner.entry", "hook-notify", "codex"]
+    payload = {"session_id": "s1", "hook_event_name": "PermissionRequest", "cwd": str(wt), "tool_name": "Bash",
+               "tool_input": {"command": "grep -n old_name src/a.py"}}
+    started = time.time()
+    r = subprocess.run(notify, input=json.dumps(payload), text=True, capture_output=True, env=env, timeout=30)
+    assert r.returncode == 0 and r.stdout == "" and time.time() - started < 15  # 기다리지 않음
+    assert not (db.parent / "grant-allow.log").exists()
+    assert rows(db, "SELECT state, answer FROM remote_ask WHERE mode = 'away'") == [("skipped", None)]
+    risky = {**payload, "tool_input": {"command": "rm -rf build"}}
+    r = subprocess.run(notify, input=json.dumps(risky), text=True, capture_output=True, env=env, timeout=30)
+    assert json.loads(r.stdout)["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+
 def test_pre_tool_use_follows_multi_step_continued_sessions_for_guard(env):
     """보호 표시가 이어진 세션 끝에 있어도 (두 단계 앞 옛 ID 로 불러도) 두 구현 모두 Python 판정으로 감."""
     env, db, wt = env

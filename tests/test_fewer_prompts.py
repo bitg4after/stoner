@@ -375,6 +375,46 @@ def test_grant_button_allows_and_auto_allows_same_kind(wt, env, trusted):
     assert "grep -rn other_name src/b.py" in grant.channel_command(conn, "log", time.time())
 
 
+def test_codex_uses_explicit_grants_at_permission_request(wt, env, trusted):
+    """신뢰할 수 있는 승인 저장소가 생겼다고 칠 때(trusted) Codex PermissionRequest 가 그 grant 로 바로 허용하는 길 (#22)."""
+    conn, _ = env
+    initial, _, _ = _away(conn, wt)
+    assert initial == {"behavior": "allow"}
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        conn.execute("DELETE FROM session_wait WHERE session_id = 's1'")
+    payload = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+               "cwd": str(wt), "tool_input": {"command": "grep -rn other_name src/b.py"}}
+    out = remote.handle_hook("codex", payload, time.time(),
+                             sleep=lambda _: pytest.fail("a matching grant should answer the prompt immediately"))
+    assert json.loads(out)["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert conn.execute("SELECT COUNT(*) FROM remote_ask").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
+
+    with conn:
+        store.set_setting(conn, remote.AWAY, "off")
+    assert remote.handle_hook("codex", payload, time.time()) is None
+
+
+def test_codex_permission_request_ignores_grant_rows_written_to_the_db(wt, env):
+    """기본(승인 저장소를 믿을 수 없음): 작업 세션이 DB 에 직접 쓴 grant 행으로 Codex PermissionRequest 를 허용하지 않음.
+    채널 답도 기다리지 않고(sleep 없음) Codex 확인 창에 맡김 (#22 의 grant 소비 길 + 자리 비움 대기 길)."""
+    conn, _ = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+        store.set_setting(conn, guard.FAST_READ, "off")
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        now = time.time()
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                     "VALUES ('s1', 'Bash: grep', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt)))
+    payload = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+               "cwd": str(wt), "tool_input": {"command": READ}}
+    out = remote.handle_hook("codex", payload, now, sleep=lambda _: pytest.fail("must not wait for a DB answer"))
+    assert out is None
+    assert not (store.db_path().parent / grant.LOG).exists()
+    assert remote._allow_codex_grant(conn, "s1", payload, now) is False
+
+
 def test_no_auto_allow_when_the_audit_log_cannot_be_written(wt, env, trusted):
     conn, calls = env
     _away(conn, wt)
