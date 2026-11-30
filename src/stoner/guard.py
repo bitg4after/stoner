@@ -35,6 +35,7 @@ _EN = {
     "되돌리기 어려운 작업": "hard-to-undo action",
     "터미널에 입력 넣기": "typing into a terminal",
     "에이전트 지시·자동 실행 파일 쓰기": "writing an agent instruction or auto-run file",
+    "dispatcher 원칙 파일 쓰기": "writing the dispatcher principles file",
     "stoner 설정 변경": "changing stoner settings",
     "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
@@ -316,6 +317,22 @@ def _stoner_dirs() -> list[Path]:
     return [d.resolve() if d.exists() else d for d in (store.stoner_home(), store.data_dir())]
 
 
+def principles_path(conn) -> Path | None:
+    """설정된 dispatcher 원칙 파일 (상대 경로는 dispatcher_cwd, 없으면 작업 폴더 기준). 비었거나 off 면 None.
+    다음 dispatcher 의 시작 안내문에 들어가므로 에이전트가 고치면 확인 (self_protect)."""
+    raw = store.get_setting(conn, "dispatcher_principles", "").strip()
+    if not raw or raw.lower() in ("off", "none"):
+        return None
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        base = store.get_setting(conn, "dispatcher_cwd", "").strip()
+        p = (Path(base).expanduser() if base else Path(store.work_root())) / p
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return p
+
+
 # mise 가 읽는 설정 ([hooks]·[tasks] 가 폴더에 들어올 때 코드를 실행): mise[.<env>][.local].toml·.mise…,
 # .mise/·mise/ 폴더(~/.config/mise 포함)의 config[.<env>][.local].toml
 _MISE_FILE = re.compile(r"\.?mise(?:\.[\w-]+)?\.toml")
@@ -481,9 +498,11 @@ def _listing_only(segment: str) -> bool:
     return bool(_LIST_ONLY.match(rest)) and not re.search(r"[<>`|&]|\$\(", rest)
 
 
-def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool = False) -> str | None:
-    """모든 세션: stoner 데이터·설정·설치 코드를 건드리면 이유 (사용자 확인), 아니면 None.
-    dispatcher: 기록을 읽는 stoner 명령(stoner query·log --file)은 그대로 둠 (파일·DB 를 직접 여는 것은 똑같이 확인)."""
+def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool = False,
+                 principles: Path | None = None) -> str | None:
+    """모든 세션: stoner 데이터·설정·설치 코드·dispatcher 원칙 파일을 건드리면 이유 (사용자 확인), 아니면 None.
+    dispatcher: 기록을 읽는 stoner 명령(stoner query·log --file)은 그대로 둠 (파일·DB 를 직접 여는 것은 똑같이 확인).
+    principles: 설정된 dispatcher 원칙 파일 (principles_path). 쓰면 확인 — 다음 dispatcher 의 원칙이 바뀜."""
     if not isinstance(tool_input, dict):
         return None
     if tool == "Bash":
@@ -514,6 +533,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
             return f"{t('stoner 데이터')}: {hit}"
         if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if _install_path(p, w, cwd)), None)):
             return f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
+        if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
+            return f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
         return None
     paths = [(raw, _norm(raw, cwd)) for raw in _tool_paths(tool_input)]
     if (tool in _READ_TOOLS and tool not in _LIST_TOOLS) or tool in _WRITE_TOOLS:
@@ -524,6 +545,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         return f"{t('stoner 데이터')}: {hit}"
     if tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if _install_path(p, raw, cwd)), None)):
         return f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
+    if principles and tool in _WRITE_TOOLS and (hit := next((raw for raw, p in paths if p == principles), None)):
+        return f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
     return None
 
 
@@ -566,6 +589,7 @@ def check(payload: dict) -> str | None:
         sid = store.resolve_session(conn, session_id)
         marked = guarded(conn, sid)
         dispatcher = is_dispatcher(conn, sid, session_id)
+        principles = principles_path(conn)
         work_dirs = None
         relay_only = False
         fast_read = store.get_setting(conn, FAST_READ, "allow").strip().lower()
@@ -605,7 +629,8 @@ def check(payload: dict) -> str | None:
         else:
             reason = t("차단 (다른 사람의 요청을 받은 세션): {what}", what=what) if decision == DENY \
                 else t("사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}", what=what)
-    elif what := self_protect(tool, tool_input, cwd if isinstance(cwd, str) else None, dispatcher):
+    elif what := self_protect(tool, tool_input, cwd if isinstance(cwd, str) else None, dispatcher,
+                                principles):
         decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
         data = what.startswith(t("stoner 데이터"))
     else:

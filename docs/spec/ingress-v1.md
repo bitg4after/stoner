@@ -89,7 +89,8 @@ dispatcher 세션 (Claude 면 rewake 로 깨어남)
 **고정 폴더·원칙 파일** (`ingress.dispatcher_start`, listen·`stoner watchdog` 알림의 [교체] 버튼과 자동 교체·`/dispatcher new` 가 같이 씀):
 
 - `dispatcher_cwd`: 새 dispatcher 의 `{cwd}`·실행 폴더. 있는 폴더면 그 폴더에서 띄워 그 폴더의 `CLAUDE.md`·메모리가 읽힘. 비었으면 작업 폴더(`root`). 없는 폴더면 작업 폴더에서 띄우고 채널에 경고
-- `dispatcher_principles`: 원칙 파일 경로 (상대 경로는 `dispatcher_cwd` 기준). 파일이 있으면 안내문의 규칙 뒤·대기 지시 앞에 "가장 먼저 그 파일을 읽고 따를 것, 위 규칙과 어긋나면 위 규칙" 을 넣음. 없으면 넣지 않고 채널에 경고. dispatcher 폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고 (그대로 넣음)
+- 기본 원칙: stoner 에 든 `src/stoner/dispatcher_principles.<ko|en>.md` (표시 언어에 맞춤, `stoner role --principles` 로 출력). `dispatcher_principles` 가 비었으면 안내문의 규칙 뒤·시작 순서 앞에 "아래는 stoner 기본 원칙, 위 규칙과 어긋나면 위 규칙" 과 함께 글 그대로 넣음. 파일을 읽게 하지 않으므로 설치만 하면 적용되고 확인 창이 없음. 일반 원칙만 담고, 내 시스템 사실은 dispatcher 폴더의 `CLAUDE.md` 에 둠
+- `dispatcher_principles`: 내 원칙 파일 경로 (상대 경로는 `dispatcher_cwd` 기준). 파일이 있으면 기본 원칙 바로 뒤에 "이어서 가장 먼저 그 파일을 읽고 따를 것, 기본 원칙과 어긋나면 그 파일, 위 규칙과 어긋나면 위 규칙" 을 더함 (기본 원칙을 대신하지 않음). 없는 파일이면 기본 원칙만으로 띄우고 채널에 경고. dispatcher 폴더 밖이면 읽을 때 확인 창이 뜰 수 있어 경고 (그대로 넣음). `off`(또는 `none`)면 원칙을 넣지 않음
 - 권장 위치: `<dispatcher_cwd>/.brief/DISPATCHER.md` (dispatcher 폴더 안이라 읽을 때 확인 창이 없고, `~/.stoner` 아래가 아니라 guard 에 걸리지 않음. `.brief/` 는 `.git/info/exclude` 로 커밋에서 뺌)
 - 두 값 모두 민감 설정 변경 알림 대상
 - 안내문 11번: 보낸 메시지가 어디까지 갔는지는 명령으로 봄 (`stoner log --msg`·`--delivery`·`--file listen`, `stoner net status`, `stoner query` — [기록 조회](message-v1.md#기록-조회)). `~/.stoner` 의 DB·로그·설정 파일은 직접 열지 않음 (guard 가 거부하고 명령을 안내)
