@@ -32,6 +32,7 @@
 - Codex 초기 설정에서 기본 stoner 설치 경로와 사용자 지정 설치 경로를 모두 새 쓰기 권한에서 제외. PATH 에 Codex CLI 가 있으면 `stoner install-mcp` 는 없는 Codex 설정 파일을 새로 만듦.
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
+- 과거 인계 기록을 복구할 때 인계 이후 변경된 항목은 저장된 상태를 유지함. 복구한 항목은 `stoner status`와 `stoner top`에 완료 시각의 상한을 표시하므로 며칠 전에 전달한 작업도 최근 완료 목록에 표시될 수 있음.
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내
 - `stoner clean` 탭 닫기: `--command` 로 띄워 cmux tree 에 tty 가 없는 탭은 그 탭에 기록된 세션 프로세스의 tty 로 찾음 (herdr 안 세션·tty 있는 탭에는 기록값을 안 씀). 에이전트와 같은 프로세스 그룹(MCP 서버 등)은 탭을 남길 사유가 아님. workspace 의 마지막 cmux 탭은 workspace 를 닫음 (close-surface 가 거절함)
 - 소스 폴더를 옮긴 뒤 `stoner setup`·`install-skill` 이 옛 소스를 가리키는 스킬 링크를 "다른 파일 있음" 으로 건너뛰고 깨진 링크에서는 실패해서, 에이전트가 계속 옛 스킬을 읽던 문제. 다른 위치의 stoner 스킬(`…/skills/stoner`)을 가리키는 링크와 그 모양의 깨진 링크는 지금 소스로 바꿈. 그 밖의 파일·링크는 그대로

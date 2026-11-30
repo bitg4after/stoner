@@ -607,7 +607,7 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
                 (f"{label} {len(rows)}" if i == 0 else "", TASK_ROLE[state]),
                 (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
                 (task.title, ""), (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
-                (report.ago(task.done_at if done else task.updated_at, now), "time"),
+                (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""), (nxt, ""),
             ], "task", str(task.id), bold=state == "waiting-user"))
     if not items:
@@ -1041,7 +1041,7 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
     lines = [t("#{id}  {state}  ·  채널 {channel}", id=task.id, state=tasks.t(tasks.LABELS[state]), channel=task.channel or "-"),
              t("만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}", created=report.ago(task.created_at, now),
-               updated=report.ago(task.updated_at, now), done=report.ago(task.done_at, now) if task.done_at else "-")]
+               updated=report.ago(task.updated_at, now), done=tasks.completion_label(row, now))]
     if task.owner:
         lines.append(Item(t("맡은 세션   {title} ({sid})  — Enter 상세 · g 이동", title=owner_title or "-", sid=task.owner[:8]),
                           "open_session", task.owner))
