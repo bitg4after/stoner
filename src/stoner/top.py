@@ -121,21 +121,24 @@ _EN = {
     "  확인 {ago}": "  acked {ago}", "  미확인": "  not acked", "  아직 전달 안 됨": "  not delivered yet",
     # 동작 결과
     "herdr 밖 세션이라 이동 불가": "session is outside herdr, cannot focus",
-    "herdr·cmux 밖 세션이라 이동 불가": "session is outside herdr and cmux, cannot focus",
+    "herdr·Orca·cmux 밖 세션이라 이동 불가": "session is outside herdr, Orca and cmux, cannot focus",
+    "Orca {where} 로 이동": "focused Orca {where}",
+    "Orca         {where}": "Orca         {where}",
     "cmux {where} 로 이동": "focused cmux {where}",
     "cmux         {where}": "cmux         {where}",
     "cmux 에서 못 찾음 (창이 닫혔을 수 있음)": "not found in cmux (the tab may be closed)",
-    "위치          herdr·cmux 밖 세션": "location     outside herdr and cmux",
+    "위치          herdr·Orca·cmux 밖 세션": "location     outside herdr, Orca and cmux",
     "{pane} 로 이동": "focused {pane}", "이동 실패: {err}": "focus failed: {err}",
     "티켓 없는 작업": "work has no ticket", "열기 {url}": "opened {url}", "열기 실패: {err}": "open failed: {err}",
     "복사됨 {text}": "copied {text}", "복사 실패: {err}": "copy failed: {err}",
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
     "#{mid} 보냄 (참고 정보로 전달됨)": "#{mid} sent (delivered as reference info)",
-    "herdr 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기":
-        "session is outside herdr, cannot type into it — press Tab to send as a stoner message",
+    "herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기":
+        "session is outside herdr and Orca, cannot type into it — press Tab to send as a stoner message",
+    "Orca 입력 실패 (확인 창이 열려 있을 수 있음)": "Orca input failed (a prompt may be open)",
     "입력 실패: {err}": "input failed: {err}", "{pane} 에 직접 입력함": "typed into {pane}",
     "이동할 대상 없음": "nothing to focus", "복사할 대상 없음": "nothing to copy",
-    "stoner 메시지": "stoner message", "직접 입력(herdr)": "type directly (herdr)",
+    "stoner 메시지": "stoner message", "직접 입력": "type directly",
     "sync 중…": "syncing…",
     # 하단 키 안내 (키 · 설명)
     "Esc 뒤로": "Esc back", "↑↓ 이동": "↑↓ move", "PgUp/PgDn 구역 이동": "PgUp/PgDn move by section",
@@ -162,8 +165,8 @@ t = i18n.translator(_EN)
 
 # 한글 입력 상태에서 눌린 키(두벌식)를 영문 키로 바꿔서 단축키가 그대로 동작하게 함
 KO_KEYS = dict(zip("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ", "qwertyuiopasdfghjklzxcvbnm"))
-# 세션 상세의 보내기 입력창 방식. stoner: 우편함(받는 쪽은 참고 정보로 받음), herdr: 그 pane 에 사용자 프롬프트로 직접 입력
-COMPOSE_MODES = {"stoner": "stoner 메시지", "herdr": "직접 입력(herdr)", "memo": "메모"}
+# 세션 상세의 보내기 입력창 방식. stoner: 우편함(받는 쪽은 참고 정보로 받음), herdr: 그 herdr pane·Orca 터미널에 사용자 프롬프트로 직접 입력
+COMPOSE_MODES = {"stoner": "stoner 메시지", "herdr": "직접 입력", "memo": "메모"}
 # 입력창에서 줄바꿈으로 받는 키 시퀀스. 터미널은 기본적으로 Shift+Enter 를 Enter 와 똑같이 보내서,
 # 입력창이 열려 있는 동안 kitty 키보드 프로토콜(CSI > 1 u)을 켜서 Shift+Enter 를 구분해 받음
 KITTY_ON, KITTY_OFF = b"\x1b[>1u", b"\x1b[<u"
@@ -888,9 +891,11 @@ def _unit_detail(conn, ref: str, now: float, root: str, expanded: frozenset = fr
 
 
 def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None = None,
-           expanded: frozenset = frozenset(), cmux: dict | None = None, cols: int = 0) -> tuple[str, list]:
+           expanded: frozenset = frozenset(), cmux: dict | None = None, cols: int = 0,
+           orca: dict | None = None) -> tuple[str, list]:
     """(제목, 본문 줄). 줄은 str 또는 Item(PR·세션처럼 동작 대상이 있는 줄, 색 있는 줄). herdr 는 세션 pane 표시용.
     expanded: 펼친 접이식 구역 이름 (기본은 모두 접힘). cmux: 세션 ID → cmux 위치(adapters.cmux_locate) 표시용.
+    orca: 세션 ID → Orca 터미널 handle 표시용.
     cols: 본문 칸 폭 — 있으면 메모 본문의 긴 줄을 그 폭에 맞게 접음 (없으면 줄 그대로)."""
     root = root.rstrip("/") + "/"
     if kind == "unit":
@@ -905,15 +910,17 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         info = (herdr or {}).get(ref)
         surface = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (ref,)).fetchone()
         surface = surface[0] if surface else None
-        if info:  # herdr pane 이 있으면 herdr, 없으면 cmux surface (g 로 이동하는 순서와 같음)
+        if info:  # herdr pane → Orca 터미널 → cmux surface 순 (g 로 이동하는 순서와 같음)
             place = t("herdr        {where}", where=info['pane_id'] + ' · ' + info.get('agent_status', '?')) \
                 + t("  → g 로 이동")
+        elif (orca or {}).get(ref):
+            place = t("Orca         {where}", where=orca[ref]) + t("  → g 로 이동")
         elif surface:
             found = (cmux or {}).get(ref)
             place = t("cmux         {where}", where=found["title"]) + t("  → g 로 이동") if found \
                 else t("cmux         {where}", where=t("cmux 에서 못 찾음 (창이 닫혔을 수 있음)"))
         else:
-            place = t("위치          herdr·cmux 밖 세션")
+            place = t("위치          herdr·Orca·cmux 밖 세션")
         lines = [
             Item(t("세션 ID      {ref}", ref=ref), "session", ref),
             t("제목          {title}", title=title or "-"),
@@ -1118,17 +1125,32 @@ def session_surface(session_id: str) -> str | None:
     return row[0] if row and row[0] else None
 
 
-def focus_session(session_id: str, herdr: dict, surface: str | None = None) -> str:
-    """herdr 에 그 세션 pane 이 있으면 herdr, 없고 cmux surface 를 알면 cmux 로 이동."""
+def session_orca(session_id: str) -> str | None:
+    """그 세션 에이전트 프로세스의 Orca 터미널 handle. 프로세스가 없거나 Orca 밖이면 None."""
+    conn = store.connect()
+    try:
+        row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+    finally:
+        conn.close()
+    return adapters.orca_terminal_of(row[0]) if row and row[0] and store._alive(row[0]) else None
+
+
+def focus_session(session_id: str, herdr: dict, surface: str | None = None, orca: str | None = None) -> str:
+    """herdr 에 그 세션 pane 이 있으면 herdr, 없으면 Orca 터미널, 그것도 없고 cmux surface 를 알면 cmux 로 이동.
+    herdr 를 Orca 보다 먼저 보는 건 Orca 안에서 띄운 herdr 의 세션도 Orca handle 을 물려받기 때문."""
     info = herdr.get(session_id)
     if info:
         r = subprocess.run(["herdr", "agent", "focus", info["pane_id"]], capture_output=True, text=True)
         return t("{pane} 로 이동", pane=info["pane_id"]) if r.returncode == 0 else \
             t("이동 실패: {err}", err=r.stderr.strip()[:60])
+    if orca:
+        r = subprocess.run(["orca", "terminal", "switch", "--terminal", orca], capture_output=True, text=True)
+        return t("Orca {where} 로 이동", where=orca) if r.returncode == 0 else \
+            t("이동 실패: {err}", err=r.stderr.strip()[:60])
     if surface:
         ok, where = adapters.cmux_focus(surface)
         return t("cmux {where} 로 이동", where=where) if ok else t("이동 실패: {err}", err=where[:60])
-    return t("herdr·cmux 밖 세션이라 이동 불가")
+    return t("herdr·Orca·cmux 밖 세션이라 이동 불가")
 
 
 def normalize_key(key: int | str) -> int:
@@ -1326,6 +1348,7 @@ class App:
         self.syncing: subprocess.Popen | None = None
         self.herdr: dict = {}
         self.cmux: dict = {}  # 세션 ID → cmux 위치 (세션 상세를 열 때 조회)
+        self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
@@ -1394,7 +1417,7 @@ class App:
             if self.detail:
                 _, _, kind, ref = self.detail
                 title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
-                                     self.cmux, self.detail_w)
+                                     self.cmux, self.detail_w, self.orca)
                 self.detail = (title, lines, kind, ref)
         finally:
             conn.close()
@@ -1403,13 +1426,15 @@ class App:
     def open_detail(self, kind: str, ref: str, push: bool = False) -> None:
         if kind == "session":
             self.herdr = adapters.herdr_agents()
-            surface = None if ref in self.herdr else session_surface(ref)
+            handle = None if ref in self.herdr else session_orca(ref)
+            self.orca = {ref: handle} if handle else {}
+            surface = None if ref in self.herdr or handle else session_surface(ref)
             self.cmux = {ref: where} if surface and (where := adapters.cmux_locate(surface)) else {}
         conn = store.connect()
         try:
             self.expanded &= {PROD_PR}  # 접이식 구역은 다시 접고, 운영 PR 만 보기는 유지
             title, lines = detail(conn, kind, ref, time.time(), self.root, self.herdr, frozenset(self.expanded),
-                                     self.cmux, self.detail_w)
+                                     self.cmux, self.detail_w, self.orca)
         finally:
             conn.close()
         if push and self.detail:
@@ -1627,14 +1652,22 @@ class App:
             self.message = t("#{mid} 보냄 (참고 정보로 전달됨)", mid=mid)
         else:
             info = adapters.herdr_agents().get(c["sid"])
-            if not info:
-                self.message = t("herdr 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기")
+            handle = None if info else session_orca(c["sid"])
+            if handle:  # 확인 창이 화면에 보이면 remote.type_in 이 안 보냄
+                from stoner import remote
+                if not remote.type_in(adapters.Term("orca", handle), text):
+                    self.message = t("Orca 입력 실패 (확인 창이 열려 있을 수 있음)")
+                    return
+                self.message = t("{pane} 에 직접 입력함", pane=handle)
+            elif not info:
+                self.message = t("herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기")
                 return
-            r = subprocess.run(["herdr", "agent", "prompt", info["pane_id"], text], capture_output=True, text=True)
-            if r.returncode != 0:
-                self.message = t("입력 실패: {err}", err=r.stderr.strip()[:60])
-                return
-            self.message = t("{pane} 에 직접 입력함", pane=info["pane_id"])
+            else:
+                r = subprocess.run(["herdr", "agent", "prompt", info["pane_id"], text], capture_output=True, text=True)
+                if r.returncode != 0:
+                    self.message = t("입력 실패: {err}", err=r.stderr.strip()[:60])
+                    return
+                self.message = t("{pane} 에 직접 입력함", pane=info["pane_id"])
         self.compose = None
         self.cheer()
         self.reload()
@@ -1671,7 +1704,8 @@ class App:
         if kind == "pr":
             self.message = open_url(ref)
         elif kind == "session":
-            self.message = focus_session(ref, adapters.herdr_agents(), session_surface(ref))
+            herdr = adapters.herdr_agents()
+            self.message = focus_session(ref, herdr, session_surface(ref), None if ref in herdr else session_orca(ref))
         elif kind == "unit":
             self.message = open_ticket(ref)
         elif kind == "task":

@@ -360,7 +360,7 @@ def test_compose_sends_stoner_message_and_herdr_prompt(db, monkeypatch):
     assert row == ("user", "sess-1", "리뷰 부탁", "wake")
 
     app.handle(10, 40)                                  # 다시 입력창
-    app.compose_key("\t")                              # 직접 입력(herdr)
+    app.compose_key("\t")                              # 직접 입력 (herdr)
     app.compose_key("!ls")
     app.compose_key("\n")
     assert calls[-1] == ["herdr", "agent", "prompt", "w1:p1", "!ls"] and app.compose is None
@@ -373,11 +373,29 @@ def test_compose_sends_stoner_message_and_herdr_prompt(db, monkeypatch):
 
 def test_compose_herdr_outside_session_keeps_box(db, monkeypatch):
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(top, "session_orca", lambda sid: None)
     app = top.App("/r", 5)
     app.reload()
     app.compose = {"sid": "sess-1", "text": "hi", "mode": "herdr"}
     app.compose_key("\n")
-    assert app.compose is not None and "herdr 밖" in app.message
+    assert app.compose is not None and "herdr·Orca 밖" in app.message
+
+
+def test_compose_types_into_orca_terminal(db, monkeypatch):
+    """herdr pane 이 없고 Orca 터미널이면 그 터미널에 입력 (확인 창이 보이면 remote.type_in 이 거절 → 입력창 유지)."""
+    from stoner import remote
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(top, "session_orca", lambda sid: "term_a")
+    typed = []
+    monkeypatch.setattr(remote, "type_in", lambda term, text: typed.append((term, text)) or text != "막힘")
+    app = top.App("/r", 5)
+    app.reload()
+    app.compose = {"sid": "sess-1", "text": "hi", "mode": "herdr"}
+    app.compose_key("\n")
+    assert typed == [(top.adapters.Term("orca", "term_a"), "hi")] and app.compose is None
+    app.compose = {"sid": "sess-1", "text": "막힘", "mode": "herdr"}
+    app.compose_key("\n")
+    assert app.compose is not None and "Orca 입력 실패" in app.message
 
 
 def test_compose_newline_keys(db):
@@ -802,8 +820,11 @@ def test_focus_session_prefers_herdr_then_cmux_then_none(monkeypatch):
     # herdr 에 없으면 cmux
     msg = top.focus_session("s1", {}, "SURF-1")
     assert cmux == ["SURF-1"] and msg == "cmux 작업공간 로 이동"
-    # 둘 다 없음
-    assert top.focus_session("s1", {}, None) == "herdr·cmux 밖 세션이라 이동 불가"
+    # herdr 에 없고 Orca 터미널이 있으면 cmux 보다 Orca
+    msg = top.focus_session("s1", {}, "SURF-1", "term_a")
+    assert calls[-1] == ["orca", "terminal", "switch", "--terminal", "term_a"] and cmux == ["SURF-1"] and "Orca" in msg
+    # 모두 없음
+    assert top.focus_session("s1", {}, None) == "herdr·Orca·cmux 밖 세션이라 이동 불가"
     monkeypatch.setattr(top.adapters, "cmux_focus", lambda surface: (False, "denied"))
     assert "denied" in top.focus_session("s1", {}, "SURF-1")
 
