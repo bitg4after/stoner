@@ -287,10 +287,9 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             String::new()
         };
-        lines.push(format!(
-            "#{id} [{kind}/{state}] {mark} from {sender} · {}{user}\n    {body}",
-            subject.unwrap_or_default()
-        ));
+        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{user}", mailbox::display_sender(&sender)));
+        lines.extend(mailbox::metadata_lines(None, subject.as_deref()));
+        lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
     }
     Ok(if lines.is_empty() {
         text::text("mcp.inbox_empty", en, &[])
@@ -316,15 +315,8 @@ fn ack(conn: &Connection, a: &Args, now: f64, en: bool, states: &[String]) -> R<
         "UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?",
         params![now, id, sid],
     )?;
-    if let Some(state) = state {
-        tx.execute(
-            "UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'",
-            params![state, id],
-        )?;
-    }
     tx.commit()?;
-    Ok(text::text("mcp.acked", en, &[("id", id)])
-        + &state.map_or(String::new(), |s| format!(" → {s}")))
+    Ok(text::text("mcp.acked", en, &[("id", id)]))
 }
 
 // ---------- memo ----------

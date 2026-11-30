@@ -437,7 +437,7 @@ def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: b
             r = subprocess.run(add, capture_output=True, text=True)
             print("  →", t("완료") if r.returncode == 0 else r.stderr.strip())
     path = codex_config.config_path()
-    if (confirm_codex and not shutil.which("codex")) or (not confirm_codex and not path.exists()):
+    if (confirm_codex or not path.exists()) and not shutil.which("codex"):
         return
 
     def confirm(before, after, preview_only):

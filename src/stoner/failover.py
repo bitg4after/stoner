@@ -426,8 +426,8 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     if deny_sec <= 0 or not role:
         return False
     rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND state IN ({','.join('?' * len(OPEN_ASK))}) "
-                              "AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
-                        (role.session_id, *OPEN_ASK, now - deny_sec, now - watchdog.WINDOW))
+                              "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
+                        (role.session_id, *OPEN_ASK, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
     for row in rows[:1]:  # 열려 있을 수 있는 창은 마지막 것 하나
         if not remote._deny_on_screen(conn, row):
             return False
