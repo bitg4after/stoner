@@ -1,4 +1,4 @@
-"""stoner clean 이 지우는 worktree 에 붙은 터미널 탭(herdr pane·cmux surface) 찾기·닫기 (`stoner close` 의 tabs.py 와 별개).
+"""stoner clean 이 지우는 worktree 에 붙은 터미널 탭(herdr pane·cmux surface·Orca 터미널) 찾기·닫기 (`stoner close` 의 tabs.py 와 별개).
 
 붙은 탭 = 셸·프로세스 cwd 가 그 worktree 안이거나, 그 worktree 를 마지막으로 작업한 세션(session_worktree.worked_at)이
 그 탭에서 돌고 있음. 닫지 않는 탭: 지금 이 명령을 실행한 탭, 셸·끝난 세션의 에이전트가 아닌 프로세스가 앞에서 도는 탭,
@@ -6,6 +6,7 @@
 """
 import json
 import os
+import re
 from pathlib import Path
 from typing import NamedTuple
 
@@ -28,7 +29,7 @@ OPEN_ASK_STATES = ("recorded", "queued", "forwarded", "sent")
 
 
 class Tab(NamedTuple):
-    kind: str            # 'herdr'(id = pane) | 'cmux'(id = surface)
+    kind: str            # 'herdr'(id = pane) | 'cmux'(id = surface) | 'orca'(id = terminal handle)
     id: str
     title: str
     worktree: Path
@@ -246,14 +247,66 @@ def _cmux_skip(surface: str, tty: str, procs: list[tuple[int, int, str, str]], s
     return None
 
 
+# ---------- Orca ----------
+
+def _orca_ttys() -> dict[str, str]:
+    """Orca 터미널 handle → 그 터미널 tty. Orca 는 tty 를 알려 주지 않아서 프로세스 환경의 ORCA_TERMINAL_HANDLE 로 찾음:
+    같은 handle 을 가진 프로세스 중 부모가 그 handle 이 아닌 것(터미널이 처음 띄운 셸)의 tty."""
+    out = run(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,tty=,command="], timeout=10, check=False) or ""
+    procs = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        m = re.search(r"\bORCA_TERMINAL_HANDLE=(term_[\w-]+)", parts[3]) if len(parts) == 4 else None
+        if m and parts[0].isdigit() and parts[1].isdigit() and "?" not in parts[2]:
+            procs.append((int(parts[0]), int(parts[1]), parts[2], m.group(1)))
+    holders = {(pid, handle) for pid, _, _, handle in procs}
+    return {handle: tty for _, ppid, tty, handle in procs if (ppid, handle) not in holders}
+
+
+def _orca_tabs(paths: list[Path], by_pid: dict[int, str], sessions: dict[str, Path], asking: set[str],
+               live: set[str]) -> list[Tab]:
+    out = run(["orca", "terminal", "list", "--json"], timeout=5)
+    try:
+        terms = json.loads(out)["result"]["terminals"] if out else []
+    except (ValueError, KeyError, TypeError):
+        return []
+    if not terms:
+        return []
+    ttys = _orca_ttys()
+    me_tty = (run(["ps", "-o", "tty=", "-p", str(os.getpid())], timeout=5) or "").strip()
+    me = os.environ.get("ORCA_TERMINAL_HANDLE")
+    tabs = []
+    for x in terms:
+        handle, tty = x.get("handle"), ttys.get(x.get("handle"))
+        if not handle or not tty:  # tty 를 모르는 터미널은 무엇이 도는지 몰라 건드리지 않음
+            continue
+        procs = _tty_procs(tty)
+        sid = next((by_pid[pid] for pid, _, _, _ in procs if pid in by_pid), None)
+        wt = sessions.get(sid) or _under_any(x.get("worktreePath"), paths) \
+            or next(filter(None, (_under_any(c, paths) for c in _cwds([p for p, _, _, _ in procs]).values())), None)
+        if not wt:
+            continue
+        skip = _cmux_skip(handle, tty, procs, sid, me_tty, me, asking, by_pid, live)
+        if skip is None and sid:  # 기록이 늦을 수 있어 화면으로 한 번 더 (cmux 와 같음)
+            from stoner import remote
+            screen = remote._screen(adapters.Term("orca", handle))
+            if "esc to interrupt" in screen:
+                skip = t("에이전트 작업 중")
+            elif any(line.startswith("❯ ") and line[2:].strip() for line in screen.splitlines()):
+                skip = t("입력창에 보내지 않은 글")
+        tabs.append(Tab("orca", handle, x.get("title") or "", wt, skip))
+    return tabs
+
+
 # ---------- 공개 ----------
 
 def find(paths: list[Path]) -> list[Tab]:
-    """paths(지우는 worktree)에 붙은 탭. herdr·cmux 가 없으면 빈 목록."""
+    """paths(지우는 worktree)에 붙은 탭. herdr·cmux·Orca 가 없으면 빈 목록."""
     if not paths:
         return []
     sessions, by_pid, by_surface, asking, live = _sessions(paths)
-    return _herdr_tabs(paths, sessions, asking, live) + _cmux_tabs(paths, by_pid, by_surface, sessions, asking, live)
+    return (_herdr_tabs(paths, sessions, asking, live) + _cmux_tabs(paths, by_pid, by_surface, sessions, asking, live)
+            + _orca_tabs(paths, by_pid, sessions, asking, live))
 
 
 def _cmux_close_args(exe: str, surface: str) -> list[str]:
@@ -276,6 +329,9 @@ def _cmux_close_args(exe: str, surface: str) -> list[str]:
 def close(tab: Tab) -> tuple[bool, str]:
     if tab.kind == "herdr":
         ok = run(["herdr", "pane", "close", tab.id], timeout=10) is not None
+    elif tab.kind == "orca":
+        from stoner import remote
+        ok = remote.close(adapters.Term("orca", tab.id))
     else:
         exe = adapters.cmux_cli()
         ok = bool(exe) and run([exe, *_cmux_close_args(exe, tab.id)], timeout=10,

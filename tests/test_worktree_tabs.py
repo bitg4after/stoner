@@ -293,3 +293,46 @@ def test_clean_apply_keeps_tabs_when_removal_failed(fake, monkeypatch):
     fake.panes = [herdr_pane("p1", cwd=str(WT))]
     gc.run(snap_with(WT), apply=True, interactive=False, root=Path("/r"))
     assert fake.closed == []
+
+
+def test_orca_terminal_found_by_handle_tty_and_closed_with_remote_close(fake, monkeypatch):
+    """Orca 는 tty 를 안 알려 줘서 ORCA_TERMINAL_HANDLE 을 가진 프로세스 중 맨 위(터미널이 띄운 셸)의 tty 로 찾음.
+    worktreePath·cwd·마지막 작업 세션으로 붙은 탭을 고르고, 판정은 cmux 와 같음 (앞 프로세스·화면)."""
+    from stoner import remote
+    add_session("s-done", 21, {WT: 5})
+    terms = [{"handle": "term_a", "worktreePath": str(WT), "title": "a"},
+             {"handle": "term_b", "worktreePath": "/r", "title": "b"},
+             {"handle": "term_c", "worktreePath": "/r", "title": "c"},
+             {"handle": "term_d", "worktreePath": str(WT), "title": "d"},
+             {"handle": "term_e", "worktreePath": str(WT), "title": "e"}]   # tty 모름 → 안 건드림
+    ps = ["10 1 ttys001 /bin/zsh ORCA_TERMINAL_HANDLE=term_a",
+          "20 1 ttys002 /bin/zsh ORCA_TERMINAL_HANDLE=term_b",
+          "21 20 ttys002 claude ORCA_TERMINAL_HANDLE=term_b",
+          "30 1 ttys003 /bin/zsh ORCA_TERMINAL_HANDLE=term_c",
+          "40 1 ttys004 /bin/zsh ORCA_TERMINAL_HANDLE=term_d",
+          "41 40 ttys004 python ORCA_TERMINAL_HANDLE=term_d",
+          "50 21 ttys009 node ORCA_TERMINAL_HANDLE=term_b"]                    # 물려받은 다른 tty 의 자식
+    base = Fake.__call__
+
+    def call(self, args, timeout=60, env=None, check=True):
+        if args[:3] == ["orca", "terminal", "list"]:
+            return json.dumps({"result": {"terminals": terms}})
+        if args[:2] == ["ps", "-A"]:
+            return "\n".join(ps)
+        return base(self, args, timeout, env, check)
+    monkeypatch.setattr(Fake, "__call__", call)
+    fake.tty_procs = {"ttys001": [(10, 10, "Ss+", "-zsh")], "ttys002": [(20, 20, "Ss", "-zsh"), (21, 21, "S+", "claude")],
+                      "ttys003": [(30, 30, "Ss+", "-zsh")], "ttys004": [(40, 40, "Ss", "-zsh"), (41, 41, "S+", "python")]}
+    fake.cwds = {10: "/r", 20: "/r", 21: "/r", 30: "/r", 40: "/r", 41: "/r"}
+    screens = {"term_b": "❯ \n  ? for shortcuts"}
+    monkeypatch.setattr(remote, "_screen", lambda term: screens.get(term.id, ""))
+    found = by_id(worktree_tabs.find([WT]))
+    assert set(found) == {"term_a", "term_b", "term_d"}
+    assert found["term_a"].skip is None and found["term_b"].skip is None and found["term_a"].kind == "orca"
+    assert found["term_d"].skip == "실행 중: python"
+    screens["term_b"] = "✻ Thinking… (esc to interrupt)"
+    assert by_id(worktree_tabs.find([WT]))["term_b"].skip == "에이전트 작업 중"
+    closed = []
+    monkeypatch.setattr(remote, "close", lambda term: closed.append(term) or True)
+    assert worktree_tabs.close(found["term_a"]) == (True, "")
+    assert closed == [adapters.Term("orca", "term_a")]
