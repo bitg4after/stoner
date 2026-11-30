@@ -659,6 +659,17 @@ def resolve_session(conn, session_id: str) -> str:
         seen.add(session_id)
 
 
+def session_chain(conn, session_id: str) -> list[str]:
+    """session_id 부터 continued_in 을 끝까지 따라간 ID 들 (resolve_session 의 경로 전체, native hook.rs CHAIN 과 같음)."""
+    chain = [session_id]
+    while len(chain) < 65:
+        row = conn.execute("SELECT continued_in FROM agent_session WHERE session_id = ?", (chain[-1],)).fetchone()
+        if not row or not row[0] or row[0] in chain:
+            break
+        chain.append(row[0])
+    return chain
+
+
 def touch_worktrees(conn, session_id, paths, now, worked=()) -> None:
     """worked: paths 중 실제로 작업한 worktree (hook.work_paths). 나머지는 참고로만 본 것이라 worked_at 을 안 바꿈."""
     worked = {str(p) for p in worked}

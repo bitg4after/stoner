@@ -5,26 +5,27 @@
 
 지키는 것
 - 만드는 길은 하나: listen 이 확인한 사용자 버튼 누름(remote.answer_button → _answer, 버튼과 같은 검증: 허용 사용자·
-  보낸 글·대화·1회용 상태). 에이전트 명령·MCP 도구·파일 쓰기로는 못 만듦 (DB 는 stoner 데이터 보호(guard.self_protect)
-  안이고, stoner query 로 읽을 수 있는 표(query.TABLES)에도 없음). 에이전트가 쓸 수 있는 것은 끄기(stoner grant --clear)뿐.
-- 줄 수 없는 것: 위험 분류(remote.classify)에 걸린 것(삭제·push·merge·강제·권한·비밀값·원격 실행·종료)·잘린 명령,
-  stoner 를 부르는 명령·stoner 보호(self_protect)에 걸린 것, 외부로 내보내기(guard._OUTBOUND), 셸·인터프리터에 코드를 넘기는 것
-  (shellscan._is_exec: bash -c·python·xargs 등), 돈·거래 낱말, dispatcher 세션, 다른 사람의 요청을 받아 보호 중인 세션.
-  쓸 때도 같은 판정을 다시 거침 (허용 뒤에 위험해진 명령은 그대로 확인).
+  보낸 글·대화·1회용 상태). 허용 버튼에는 게시한 글 ID·누른 사람이 꼭 있어야 하고, 터미널 화면으로 답하는 경우는 화면의 확인 창이
+  기록한 명령 전체와 맞을 때만 (hook 이 기다리는 away 모드는 그 요청 자체). 에이전트 명령·MCP 도구·파일 쓰기로는 못 만듦
+  (DB 는 stoner 데이터 보호(guard.self_protect) 안이고, stoner query 로 읽을 수 있는 표(query.TABLES)에도 없음).
+  에이전트가 쓸 수 있는 것은 끄기(stoner grant --clear)뿐이고, 자동 허용 사유에도 종류·누른 사람을 싣지 않음.
+- 줄 수 있는 것은 효과를 확정할 수 있는 것뿐 (confine — 2단계와 같은 판정): 작업 폴더 안 파일 편집, 읽기와 작업 폴더 안
+  쓰기뿐인 Bash. 코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·WebFetch·MCP·모르는 명령은 매번 확인.
+- 그 밖에 줄 수 없는 것: 위험 분류(remote.classify)에 걸린 것·잘린 명령, stoner 보호(self_protect)에 걸린 것, 돈·거래 낱말,
+  dispatcher 세션, 다른 사람의 요청을 받아 보호 중인 세션. 쓸 때도 같은 판정을 다시 거침.
+- 자동 허용마다 grant-allow.log 에 한 줄 (못 쓰면 자동 허용하지 않음). 사용자는 채널 /grant log 로 봄.
 - 시간: 최대 30분 (remote_grant_min 으로 줄일 수만 있음). 끄기: stoner grant --clear [세션] · 채널 /grant clear.
 
 종류
-- Bash: 명령 이름 묶음 (git·uv·npm 등은 하위 명령까지: `uv run pytest`). 파이프 뒤 grep·head 같은 읽기 명령과 cd 는 뺌.
-  새 명령의 이름 묶음이 허용한 묶음 안에 들면 같은 종류. 리다이렉트로 쓰는 곳은 그 세션 작업 폴더 안이어야 함 (confine).
-- 파일 편집(Edit·Write·MultiEdit·NotebookEdit): 같은 작업 폴더(git worktree) 안 (confine.edit 조건 그대로).
-- WebFetch: 같은 호스트 · MCP 도구: 같은 도구 이름 (stoner 자체 MCP 제외)."""
+- Bash: 명령 이름 묶음 (git 은 하위 명령까지, sed 는 sed -i 를 따로). 파이프 뒤 grep·head 같은 읽기 명령과 cd 는 뺌.
+  새 명령의 이름 묶음이 허용한 묶음 안에 들고 그 명령도 confine.scan 을 지나면 같은 종류.
+- 파일 편집(Edit·Write·MultiEdit·NotebookEdit): 같은 작업 폴더(git worktree) 안 (confine.edit 조건 그대로)."""
 import json
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlparse
 
-from stoner import i18n, shellscan, store
+from stoner import i18n, store
 
 _EN = {
     "이 세션 30분 같은 종류 허용": "Allow this kind for this session · 30 min",
@@ -35,9 +36,10 @@ _EN = {
         "🔓 {name}: '{kind}' auto-allowed until {at} (granted by {by})",
     "자동 허용 없음": "No active auto-allows",
     "자동 허용 {n}개 끔": "Turned off {n} auto-allow(s)",
-    "사용법: /grant (목록) · /grant clear (모두 끄기)": "usage: /grant (list) · /grant clear (turn all off)",
-    "같은 종류 자동 허용 (stoner): {kind} · {by} 가 {at} 에 허용":
-        "Auto-allowed by grant (stoner): {kind} · granted by {by} at {at}",
+    "사용자가 채널에서 허용함 (stoner)": "Allowed by the user from the channel (stoner)",
+    "자동 허용 기록 없음": "No auto-allows logged",
+    "사용법: /grant (목록) · /grant log (최근 자동 허용) · /grant clear (모두 끄기)":
+        "usage: /grant (list) · /grant log (recent auto-allows) · /grant clear (turn all off)",
 }
 t = i18n.translator(_EN)
 
@@ -47,20 +49,11 @@ MAX_SEC = 1800.0
 LOG = "grant-allow.log"
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
-# 하위 명령까지 봐야 종류가 갈리는 명령 (git status 와 git push 는 다른 종류). run·exec 는 한 낱말 더
-_MULTI = {"git", "uv", "uvx", "npm", "npx", "pnpm", "yarn", "cargo", "go", "make", "docker", "gh", "pip", "pip3",
-          "poetry", "just", "brew", "kubectl", "terraform", "helm", "pytest", "ruff", "mypy", "tox", "nox", "rustup"}
-_RUNNERS = {"run", "exec", "x", "dlx", "tool"}
-# 종류 묶음에서 빼는 것: 읽기만 하는 짧은 명령·이동 (uv run pytest | tail 도 uv run pytest 와 같은 종류)
-# (readonly._check 를 통과할 때만 — sort -o·find -exec 같은 쓰기·실행 옵션이면 줄 수 없음)
-_IGNORE = {"cd", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "echo",
+# 하위 명령까지 봐야 종류가 갈리는 명령 (git diff 와 git log 는 다른 종류). confine.scan 을 지난 명령만 오므로 읽기 git 뿐
+_MULTI = {"git"}
+# 종류 묶음에서 빼는 것: 읽기만 하는 짧은 명령 (sed -i … | head 도 sed -i … 와 같은 종류). 판정은 confine.scan 이 이미 함
+_IGNORE = {"grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "echo",
            "printf", "true", "column", "nl", "jq", "sleep", "pwd", "ls"}
-# 줄 수 없는 명령 이름 (대부분 위험 분류에도 걸리지만 이름으로 한 번 더)
-_NEVER = {"rm", "rmdir", "unlink", "shred", "srm", "kill", "pkill", "killall", "shutdown", "reboot", "sudo", "doas",
-          "su", "chmod", "chown", "launchctl", "defaults", "security", "crontab", "systemctl", "diskutil", "csrutil",
-          "stoner", "ssh", "scp", "sftp", "rsync", "curl", "wget", "nc", "ncat", "netcat", "socat", "ftp", "eval",
-          "exec", "source", ".", "env", "nohup", "open", "dd", "mkfs", "herdr", "cmux", "tmux", "screen", "orca",
-          "claude", "codex", "gemini", "ln", "install", "truncate", "chflags", "xattr", "find", "git config"}
 _MONEY = re.compile(r"(?i)(?<![a-z])(?:trad(?:e|es|ing)|orders?|buy|sell|payments?|pay|payouts?|transfers?|withdraw\w*|"
                     r"deposits?|refunds?|wallets?|broker\w*|invoices?|checkout|charges?|stripe|paypal|exchange)(?![a-z])")
 _SEP = " · "
@@ -85,94 +78,34 @@ def label(conn) -> str:
 
 # ---------- 종류 ----------
 
-def _head_key(name: str, rest: list) -> str | None:
+def _head_key(name: str, values: list[str]) -> str:
+    if name == "sed" and any(v.startswith(("-i", "--in-place")) for v in values):
+        return "sed -i"
     if name not in _MULTI:
         return name
-    words = [w.value for w in rest]
-    subs = [w for w in words if not w.startswith("-")]
-    if not subs:
-        return name
-    key = [name, subs[0]]
-    if subs[0] in _RUNNERS and len(subs) > 1:
-        key.append(subs[1])
-    return " ".join(key)
+    subs = [v for v in values if not v.startswith("-")]
+    return f"{name} {subs[0]}" if subs else name
 
 
 def bash_heads(command: str, cwd: str | None, work: list[Path]) -> set[str] | None:
-    """Bash 명령의 종류 (이름 묶음). 줄 수 없거나 판단 못 하면 None."""
-    from stoner import confine, guard, readonly
-    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+    """Bash 명령의 종류 (이름 묶음). 하는 일이 읽기와 그 세션 작업 폴더 안 쓰기뿐이라고 확정될 때만 (confine.scan —
+    2단계와 같은 판정). 코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·모르는 명령은 None (매번 확인)."""
+    from stoner import confine, guard
+    if not isinstance(command, str) or "stoner" in command or _MONEY.search(command) or guard._OUTBOUND.search(command) \
+            or guard._TERM_INPUT.search(command) or guard._IRREVERSIBLE.search(command):
         return None
-    if guard._OUTBOUND.search(command) or guard._INLINE_CODE.search(command) or guard._SECRET_CMD.search(command) \
-            or guard._TERM_INPUT.search(command) or guard._IRREVERSIBLE.search(command) or _MONEY.search(command):
+    parts = confine.scan(command, cwd, work)
+    if not parts:
         return None
-    try:
-        simples, subs = shellscan.lex(command)
-    except (shellscan.Unparsed, ValueError, IndexError):
-        return None
-    if subs or not simples:
-        return None
-    if guard._SHELL_WRITE.search(command) and any(
-            guard.instruction_path(p) or guard.secret_path(p)
-            for p in (guard._norm(w, cwd if isinstance(cwd, str) else None) for w in guard._path_words(command))):
-        return None  # 에이전트 지시·자동 실행·비밀값 파일을 쓸 수 있는 명령
-    heads: set[str] = set()
-    here = Path(cwd) if isinstance(cwd, str) and cwd else None
-    for s in simples:
-        if s.sep not in ("", "&&", "||", ";", "|", "\n") or shellscan._is_exec(s):
-            return None
-        words, k, args = s.words, 0, []
-        while k < len(words):
-            w = words[k]
-            if isinstance(w, str):
-                core = w.lstrip("0123456789&")
-                if core in ("<<", "<<-"):
-                    k += 1
-                    continue
-                target = words[k + 1] if k + 1 < len(words) and isinstance(words[k + 1], shellscan.Word) else None
-                if target is None or target.vars or target.glob:
-                    return None
-                if core in (">", ">>", ">|") and target.value != "/dev/null":
-                    if here is None or not confine.target_ok(guard._norm(target.value, str(here)), work):
-                        return None  # 작업 폴더 밖에 씀
-                elif core not in (">", ">>", ">|", ">&", "<&", "<"):
-                    return None
-                k += 2
-                continue
-            if w.vars or "$()" in w.value:
-                return None  # 펼친 뒤의 값을 모름 (make $TARGET)
-            args.append(w)
-            k += 1
-        if not args:
-            return None
-        head = args[0]
-        if head.vars or head.glob or "$()" in head.value or "/" in head.value or shellscan._ASSIGN.match(head.value):
-            return None
-        if head.value in _NEVER or head.value in shellscan._PREFIX:
-            return None
-        if s.heredocs and head.value not in ("cat", "tee"):
-            return None
-        name, values = head.value, [a.value for a in args[1:]]
-        if name in confine._WRITERS or (name == "sed" and any(v.startswith(("-i", "--in-place")) for v in values)):
-            # 쓰는 명령은 쓰는 곳이 다 보이고 그 세션 작업 폴더 안이어야 함 (sed 허용이 ~/.zshrc 를 고치지 않게)
-            ok = here is not None and (confine._writer(name, values, here, work) if name in confine._WRITERS
-                                       else bool(confine._sed_inplace(values, here, work)))
-            if not ok:
-                return None
-        elif name in _IGNORE and name != "cd" and (here is None or not readonly._check(name, values, here)):
-            return None
-        if name == "cd" and here is not None and len(values) == 1 and not values[0].startswith(("-", "+")):
-            here = guard._norm(values[0], str(here))
-        key = _head_key(name, args[1:])
-        if key is None or key in _NEVER:
-            return None
-        heads.add(key)
+    heads = {_head_key(name, values) for name, values in parts}
     sig = {h for h in heads if h not in _IGNORE}
     return sig or heads
 
 
 def category(tool: str, data: dict, cwd: str | None, work: list[Path]) -> str | None:
-    """허용을 줄 수 있으면 종류 글 (예: 'Bash: uv run pytest'), 아니면 None. 위험 분류·stoner 보호 판정은 부르는 쪽이 먼저 함."""
+    """허용을 줄 수 있으면 종류 글 (예: 'Bash: sed -i', 'Edit: <작업 폴더>'), 아니면 None.
+    줄 수 있는 것은 효과를 확정할 수 있는 것뿐: 작업 폴더 안 파일 편집과, 읽기·작업 폴더 안 쓰기뿐인 Bash.
+    WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음)·MCP(같은 도구라도 인자마다 효과가 다름)는 매번 확인."""
     from stoner import confine, guard
     if not isinstance(data, dict):
         return None
@@ -187,12 +120,6 @@ def category(tool: str, data: dict, cwd: str | None, work: list[Path]) -> str | 
         p = confine._resolve(guard._norm(str(data.get("file_path") or data.get("notebook_path")), cwd))
         root = next(r for r in work if confine._under(p, r))
         return f"Edit: {root}"
-    if tool == "WebFetch":
-        url = data.get("url")
-        host = urlparse(url).hostname if isinstance(url, str) else None
-        return f"WebFetch: {host}" if host and not _MONEY.search(host) else None
-    if tool.startswith("mcp__") and not tool.startswith("mcp__stoner__"):
-        return None if _MONEY.search(tool.replace("_", " ")) else f"MCP: {tool}"
     return None
 
 
@@ -243,26 +170,38 @@ def match(grants: list[dict], tool: str, data: dict, cwd: str | None, work: list
     return (hit, kind) if hit else None
 
 
-def audit(session_id: str, grant: dict, kind: str, tool: str, data: dict) -> None:
-    """허용으로 자동 허용한 것마다 한 줄 (stoner log --file grant-allow). 실패해도 판정에는 영향 없음."""
+def audit(session_id: str, grant: dict, kind: str, tool: str, data: dict) -> bool:
+    """허용으로 자동 허용한 것마다 한 줄 (채널 /grant log). 명령은 자르지 않음 (비밀값 꼴만 가림).
+    못 쓰면 False — 부르는 쪽(guard.check)은 자동 허용하지 않고 평소 확인 창으로 돌림."""
     from stoner import remote
     from stoner.channels import redact
     what = remote.summarize(tool, data).split("\n\n", 1)[0] if tool == "Bash" else remote.summarize(tool, data)
-    line = " ".join(what.split())[:300]
+    line = " ".join(what.split())
     granted = time.strftime("%m-%d %H:%M:%S", time.localtime(grant["created_at"]))
     try:
         with open(store.db_path().parent / LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {str(session_id)[:8]} grant#{grant['id']} "
                     f"[{kind}] by {grant['granted_by']} at {granted} · {tool}: {redact(line)}\n")
+            f.flush()
     except OSError:
-        pass
+        return False
+    return True
 
 
 def decision(grant: dict, kind: str) -> str:
-    at = time.strftime("%H:%M", time.localtime(grant["created_at"]))
-    reason = t("같은 종류 자동 허용 (stoner): {kind} · {by} 가 {at} 에 허용", kind=kind, by=grant["granted_by"], at=at)
+    """에이전트에게는 허용됐다는 것만 (종류·누른 사람·시각은 grant-allow.log 와 채널에만)."""
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-                                              "permissionDecisionReason": reason}}, ensure_ascii=False)
+                                              "permissionDecisionReason": t("사용자가 채널에서 허용함 (stoner)")}},
+                      ensure_ascii=False)
+
+
+def recent(n: int = 10) -> list[str]:
+    """grant-allow.log 의 마지막 n 줄 (채널 /grant log — 사용자만 봄)."""
+    try:
+        with open(store.db_path().parent / LOG, encoding="utf-8") as f:
+            return [ln.rstrip("\n") for ln in f.readlines()[-n:]]
+    except OSError:
+        return []
 
 
 def clear(conn, session: str | None = None, now: float | None = None) -> int:
@@ -288,8 +227,10 @@ def channel_command(conn, rest: str, now: float) -> str:
     arg = rest.strip().lower()
     if arg in ("clear", "off"):
         return t("자동 허용 {n}개 끔", n=clear(conn, None, now))
+    if arg == "log":
+        return "\n".join(recent()) or t("자동 허용 기록 없음")
     if arg:
-        return t("사용법: /grant (목록) · /grant clear (모두 끄기)")
+        return t("사용법: /grant (목록) · /grant log (최근 자동 허용) · /grant clear (모두 끄기)")
     return "\n".join(lines(conn, now)) or t("자동 허용 없음")
 
 

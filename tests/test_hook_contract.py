@@ -308,26 +308,49 @@ def test_wait_cleared_by_next_tool_run(env):
 
 
 def test_pre_tool_use_allows_same_kind_while_a_grant_is_live(env):
-    """채널 버튼으로 준 '같은 종류 허용'(grant.py): 살아 있으면 Rust 도 Python 으로 넘겨 같은 판정."""
+    """채널 버튼으로 준 '같은 종류 허용'(grant.py): 살아 있으면 Rust 도 Python 으로 넘겨 같은 판정.
+    이어진 세션(continued_in)이 여러 단계여도 (중간 ID 가 남은 이력) 두 구현이 같게."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    sed = "sed -i '' 's/a/b/' src/a.py"
     base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
-            "tool_input": {"command": "uv run pytest -q"}}
+            "tool_input": {"command": sed}}
     assert run_hook(env, base).stdout == ""
     now = time.time()
     conn = sqlite3.connect(db)
     with conn:
         conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at) "
-                     "VALUES ('s1', 'Bash: uv run pytest', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
+                     "VALUES ('s1', 'Bash: sed -i', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
+        for sid, nxt in (("s0", "s0b"), ("s0b", "s1")):
+            conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, continued_in) "
+                         "VALUES (?, 'claude', 1, 1, ?)", (sid, nxt))
     conn.close()
     out = json.loads(run_hook(env, base).stdout)["hookSpecificOutput"]
-    assert out["permissionDecision"] == "allow" and "Bash: uv run pytest" in out["permissionDecisionReason"]
-    for command in ("make build", "uv run pytest -q; rm -rf build"):
+    assert out["permissionDecision"] == "allow" and "sed" not in out["permissionDecisionReason"]
+    out = json.loads(run_hook(env, {**base, "session_id": "s0"}).stdout)["hookSpecificOutput"]  # 두 단계 앞의 옛 ID
+    assert out["permissionDecision"] == "allow"
+    for command in ("uv run pytest -q", "cp src/a.py src/b.py", f"{sed}; rm -rf build", "sed -i '' s/a/b/ /tmp/x"):
         r = run_hook(env, {**base, "tool_input": {"command": command}})
         assert r.returncode == 0 and r.stdout == "", command
-    assert "grant#1" in (db.parent / "grant-allow.log").read_text()
+    assert (db.parent / "grant-allow.log").read_text().count("grant#1") == 2
     conn = sqlite3.connect(db)
     with conn:
         conn.execute("UPDATE remote_grant SET expires_at = ?", (now - 1,))
     conn.close()
     assert run_hook(env, base).stdout == ""
+
+
+def test_pre_tool_use_follows_multi_step_continued_sessions_for_guard(env):
+    """보호 표시가 이어진 세션 끝에 있어도 (두 단계 앞 옛 ID 로 불러도) 두 구현 모두 Python 판정으로 감."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    conn = sqlite3.connect(db)
+    with conn:
+        for sid, nxt in (("s0", "s0b"), ("s0b", "s1")):
+            conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, continued_in) "
+                         "VALUES (?, 'claude', 1, 1, ?)", (sid, nxt))
+        conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', 1.0)")
+    conn.close()
+    r = run_hook(env, {"session_id": "s0", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
+                       "tool_input": {"command": "git push origin main"}})
+    assert r.returncode == 0 and json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] in ("ask", "deny")

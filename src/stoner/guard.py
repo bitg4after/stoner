@@ -642,9 +642,8 @@ def check(payload: dict) -> str | None:
     elif grants and isinstance(tool_input, dict):
         from stoner import grant
         hit = grant.match(grants, tool, tool_input, cwd_s, work)
-        if not hit:
-            return None
-        grant.audit(session_id, hit[0], hit[1], tool, tool_input)
+        if not hit or not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
+            return None  # 기록을 못 남기면 자동 허용하지 않음 (평소 확인 창)
         return grant.decision(*hit)
     else:
         return None
@@ -663,7 +662,7 @@ def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:
     try:
         if not grant.enabled(conn):
             return []
-        return grant.live(conn, sid, session_id)
+        return grant.live(conn, sid, *store.session_chain(conn, session_id))
     except Exception:  # sqlite3.OperationalError 등 — 판정은 평소대로
         return []
 

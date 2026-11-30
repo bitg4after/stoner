@@ -512,6 +512,12 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
     handle(agent, &payload, stoner_native::now())
 }
 
+/// ?1 세션과 continued_in 으로 이어진 세션 전부 (store.resolve_session 처럼 끝까지 따라감 — 중간 ID 가 남은 여러 단계 이력도).
+/// 돌고 도는 기록은 단계 수로 끊음
+const CHAIN: &str = "WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION \
+     SELECT a.continued_in, c.depth + 1 FROM agent_session a JOIN chain c ON a.session_id = c.id \
+     WHERE a.continued_in IS NOT NULL AND c.depth < 64)";
+
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
 /// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect),
 /// 사용자가 준 '같은 종류 허용'이 살아 있는 세션(grant.py)만 Python(guard.py)이 판정함.
@@ -543,8 +549,7 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     }
     let guarded = conn
         .query_row(
-            "SELECT 1 FROM session_guard WHERE session_id IN \
-             (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) LIMIT 1",
+            &format!("{CHAIN} SELECT 1 FROM session_guard WHERE session_id IN (SELECT id FROM chain) LIMIT 1"),
             [session_id],
             |_| Ok(()),
         )
@@ -555,9 +560,10 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     // 사용자가 채널 버튼으로 준 '같은 종류 허용'이 살아 있으면 그 판정(종류·위험 분류)은 Python(grant.match)이 함
     let granted = conn
         .query_row(
-            "SELECT 1 FROM remote_grant WHERE session_id IN \
-             (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) \
-             AND expires_at > ?2 AND revoked_at IS NULL LIMIT 1",
+            &format!(
+                "{CHAIN} SELECT 1 FROM remote_grant WHERE session_id IN (SELECT id FROM chain) \
+                 AND expires_at > ?2 AND revoked_at IS NULL LIMIT 1"
+            ),
             params![session_id, stoner_native::now()],
             |_| Ok(()),
         )

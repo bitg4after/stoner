@@ -81,6 +81,8 @@ _EN = {
     "에이전트 설명: {desc}": "Agent's description: {desc}",
     "긴 명령": "long command", "허용 목록 밖": "not on the allow list",
     "화면의 확인 창이 기록한 명령과 다름": "The dialog on screen is not the recorded command",
+    "화면에서 명령 전체를 확인하지 못해 같은 종류 허용은 줄 수 없음 — 허용 버튼을 쓰세요":
+        "Could not see the whole command on screen, so no grant — use Allow instead",
     "삭제": "delete", "push·merge": "push·merge", "강제": "force", "권한·시스템": "privilege·system",
     "비밀값": "secret", "원격 실행": "remote exec", "종료": "kill",
     "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
@@ -918,12 +920,22 @@ def _norm_screen(text: str) -> str:
     return _SCREEN_NOISE.sub("", text)
 
 
-def _shows(row: dict, screen: str) -> bool:
+def _shows(row: dict, screen: str, exact: bool = False) -> bool:
     """화면에 기록한 그 확인 창이 떠 있는지. 확인 창 문구는 일반 문구라 다른 확인 창과 헷갈리지 않게 명령·파일 이름도 봄.
-    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만."""
+    Bash 는 명령 첫 줄 앞 60자(공백·테두리·줄바꿈 무시), 파일 도구는 파일 이름. 그 밖의 도구는 확인 창 문구만.
+    exact('같은 종류 허용'): Bash 는 명령 전체, 파일 도구는 경로 전체(작업 폴더 기준 상대 경로 포함)가 보여야 함. 그 밖의 도구는 False."""
     if not any(m in screen for m in DIALOG_MARKS):
         return False
     tool, summary = row.get("tool_name"), (row.get("summary") or "").strip()
+    if exact:
+        if tool == "Bash" and summary:
+            cmd = row.get("command") or ""  # 에이전트 설명을 뺀 명령 원문 (없으면 줄 수 없음)
+            return bool(cmd.strip()) and _norm_screen(cmd) in _norm_screen(screen)
+        if tool in SAFE_EDIT_TOOLS and summary:
+            path, root = summary.splitlines()[0].strip(), (row.get("grant_kind") or "").partition(": ")[2]
+            cands = [path] + ([path[len(root):].lstrip("/")] if root and path.startswith(root.rstrip("/") + "/") else [])
+            return any(_norm_screen(c) in _norm_screen(screen) for c in cands if c)
+        return False
     if tool == "Bash" and summary:
         return _norm_screen(summary.splitlines()[0][:60]) in _norm_screen(screen)
     if tool in SAFE_EDIT_TOOLS + ("Read",) and summary:
@@ -1040,9 +1052,10 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     if choice != "g":
         return _answer(conn, row, choice, now)
     # 같은 종류 허용: 이 확인을 허용(y)하고, 실제로 허용됐을 때만 허용(grant)을 남김. 만드는 길은 이 버튼뿐 (grant.py)
-    if not _grantable(conn, row):
+    # 게시한 글 ID·누른 사람이 꼭 있어야 함 (없는 콜백으로는 오래가는 허용을 만들지 않음)
+    if not _grantable(conn, row) or not button_ext or not row.get("external_id") or not author:
         return t("이미 처리됐거나 만료됨"), None
-    toast, edit = _answer(conn, row, "y", now)
+    toast, edit = _answer(conn, row, "y", now, exact=True)
     if conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] != "done":
         return toast, edit
     from stoner import grant
@@ -1052,8 +1065,9 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
-def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
-    """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함)."""
+def _answer(conn, row: dict, choice: str, now: float, exact: bool = False) -> tuple[str, str | None]:
+    """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함).
+    exact: '같은 종류 허용' — 화면의 확인 창이 기록한 명령 전체와 맞아야 누름 (_shows exact)."""
     token = row["token"]
 
     def close(state: str, text: str) -> tuple[str, str]:
@@ -1086,6 +1100,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
         return close("stale", t("화면에 확인 창이 없음"))
     if row["kind"] == "permission" and not _shows(row, screen):
         return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
+    if exact and not _shows(row, screen, exact=True):  # 키는 누르지 않고 그대로 둠 (Allow 버튼은 그대로 씀)
+        return t("화면에서 명령 전체를 확인하지 못해 같은 종류 허용은 줄 수 없음 — 허용 버튼을 쓰세요"), None
     if not press(surface, row["kind"], choice):
         return t("키 입력 실패"), None
     if row["kind"] == "permission":
