@@ -28,6 +28,7 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- 백그라운드로 옮긴 dispatcher(Claude `--fork-session`, 새 세션 ID)를 다음 입력 전까지 못 깨우던 문제: 옛 ID 의 대기자는 옛 ID 앞 메시지만 보고, 새 세션은 다음 턴이 끝나야 대기자가 생김. 이제 `stoner listen` 이 이어진 Claude dispatcher 가 쉬는데 대기자가 없으면 `STALE_SEC` 을 기다리지 않고 재촉하고, 다음 입력 전까지 메시지를 못 받는다고 채널에 알림. `wake_terminal on` 이면 그 세션 화면을 보여 주는 탭(`claude attach <id>` 또는 옛 세션 창)에 고정 알림 문구를 입력
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내

@@ -106,6 +106,9 @@ _EN = {
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
     "보내기 실패: #{id} {err}": "send failed: #{id} {err}",
     "재촉: dispatcher {sid} {result}": "nudge: dispatcher {sid} {result}",
+    "dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 → 다음 입력 전까지 #{id} 를 못 받음":
+        "dispatcher ({sid}) was moved to the background and has had no turn since, so nothing can wake it "
+        "→ #{id} waits until the next input",
     "stoner listen 이 이미 실행 중 ({path}) → 다시 띄우려면 stoner listen --restart":
         "stoner listen is already running ({path}) → stoner listen --restart to restart it",
     "dispatcher 가 이미 살아 있음: {sid} → 넘기려면 --force": "a dispatcher is already live: {sid} → use --force to take over",
@@ -1275,6 +1278,35 @@ def _undelivered(conn, sid: str, now: float) -> list[tuple[str, float]]:
         "ORDER BY created_at", (sid, now)).fetchall()
 
 
+def _stranded_after_move(conn, sid: str, now: float) -> bool:
+    """백그라운드로 옮겨져(--fork-session) 새 ID 로 이어진 Claude 세션이 쉬는데 깨울 대기자가 없음.
+    옛 ID 의 대기자는 옛 ID 앞 메시지만 보고, 새 ID 의 대기자는 다음 턴의 Stop hook 에서야 생겨서 그 사이엔 아무도 못 깨움."""
+    from stoner import watchdog
+    row = conn.execute("SELECT agent, last_seen_at, waiter_token, waiter_until FROM agent_session WHERE session_id = ?",
+                       (sid,)).fetchone()
+    if not row or row[0] != "claude" or (row[2] and row[3] and row[3] > now):
+        return False
+    if now - (row[1] or 0) < watchdog.setting(conn, "watchdog_busy_sec"):
+        return False  # 작업 중이면 다음 hook 에서 받음
+    return conn.execute("SELECT 1 FROM agent_session WHERE continued_in = ?", (sid,)).fetchone() is not None
+
+
+def _viewer_pids(conn, sid: str) -> list[int]:
+    """백그라운드 세션 화면을 보여 주는 터미널 프로세스: `claude attach <id>` 와, 새 세션 화면을 보여 주는 창으로 남은 옛 세션."""
+    from stoner.proc import run
+    pids = []
+    for line in (run(["ps", "-axo", "pid=,command="], timeout=5) or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1].endswith("claude") and parts[2] == "attach" \
+                and len(parts[3]) >= min(8, len(sid)) and sid.startswith(parts[3]):
+            pids.append(int(parts[0]))
+    pids += [r[0] for r in conn.execute(
+        "WITH RECURSIVE prev(id) AS (SELECT session_id FROM agent_session WHERE continued_in = ?1 "
+        "UNION SELECT a.session_id FROM agent_session a JOIN prev ON a.continued_in = prev.id) "
+        "SELECT a.pid FROM agent_session a JOIN prev ON a.session_id = prev.id WHERE a.pid IS NOT NULL", (sid,))]
+    return [p for p in dict.fromkeys(pids) if store._alive(p)]
+
+
 def nudge(conn, sid: str, count: int) -> str:
     """살아 있지만 안 가져가는 dispatcher 에 고정 문구 알림 (프로세스 tty 로 cmux surface 를 찾으면 cmux, 아니면 herdr idle pane).
     cmux 는 쉬는 Claude 도 깨움 (cmux 가 Claude 에 거는 inbox-wait hook)."""
@@ -1293,6 +1325,14 @@ def nudge(conn, sid: str, count: int) -> str:
                     return "cmux-input"
         if adapters.cmux_message(surface, notice):
             return "cmux"
+    if row and row[1] == "claude" and watchdog.terminal_on(conn):
+        # 백그라운드 세션은 cmux 탭이 없고 cmux hook 도 못 닿음 → 그 화면을 보여 주는 탭에 입력하면 세션으로 들어감
+        for pid in _viewer_pids(conn, sid):
+            viewer = adapters.cmux_surface_of(pid)
+            screen = watchdog.screen(viewer) if viewer else None
+            if screen and not any(mark in screen.lower() for mark in watchdog.BUSY_MARKS) \
+                    and watchdog.cmux_paste(viewer, notice):
+                return "cmux-input"
     info = adapters.herdr_agents().get(sid)
     if info and info.get("agent_status") == "idle":
         ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None
@@ -1346,11 +1386,16 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
             # Claude 한도가 풀린 시각부터 지연을 계산한다.
             resumed = account.resolved_at(conn)
         stale = []
+        stranded = _stranded_after_move(conn, role.session_id, now)
         for msg_id, created in _undelivered(conn, role.session_id, now):
             age = now - max(created, resumed)
-            if age >= STALE_SEC and msg_id not in state.nudged:
+            if (age >= STALE_SEC or stranded) and msg_id not in state.nudged:
                 state.nudged.add(msg_id)
                 stale.append(msg_id)
+            if stranded and msg_id not in state.alerted:
+                state.alerted.add(msg_id)
+                notify(conn, ch, msg_id, t("dispatcher({sid}) 는 백그라운드로 옮겨진 뒤 아직 턴이 없어 깨울 대기자가 없음 "
+                                           "→ 다음 입력 전까지 #{id} 를 못 받음", sid=role.session_id[:8], id=msg_id), log)
             if age >= SILENT_ALERT_SEC and msg_id not in state.alerted:
                 state.alerted.add(msg_id)
                 notify(conn, ch, msg_id, t("dispatcher({sid}) 가 {min}분째 #{id} 를 가져가지 않음",
