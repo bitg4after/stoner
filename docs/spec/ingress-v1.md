@@ -158,7 +158,7 @@ dispatcher 가 넘긴 handoff 의 `refs` 에 `#<원 메시지 id>` 가 있고 �
 - 원 메시지가 `external:<채널>` 발신이고 받은 쪽이 그 dispatcher 세션
 - `inbound` 기록상 전달된 메시지가 아니고, 쓴 사람이 지금 `<채널>_allowed_users` 안
 
-stoner 가 DB 로 확인해서 붙이는 것만 인정. 본문은 4칸 들여쓰기라 본문 안의 같은 글은 머리줄·원문 줄로 보이지 않음. 받는 세션은 원문과 맞는 범위에서 사용자 요청으로 처리해도 되고, 삭제·push·merge·Jira 변경·비용·외부 발행은 여전히 `stoner send --reply <id>` (dispatcher 를 거쳐 채널) 로 확인받음.
+The marker identifies a matching channel record. Sender-supplied subjects and ticket labels appear on separate indented lines, along with the body. The quoted original helps establish scope. Protected actions such as pushing, opening a PR, deleting, merging, changing Jira, spending money or publishing externally still require approval through the trusted channel workflow.
 
 ## dispatcher 안내문 (요지)
 

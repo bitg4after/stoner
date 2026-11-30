@@ -173,9 +173,9 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 
 ## Codex 작업 세션
 
-stoner 가 띄운 Codex 작업 세션은 전역 자리 비움 모드가 꺼져 있어도 신뢰된 `PermissionRequest` 훅에서 권한 확인을 기록한다. 사용할 수 있는 1:1 채널이 설정돼 있으면 dispatcher 를 거치지 않고 채널로 보낸다. 안전 목록과 전체 내용을 보여줄 수 있는 요청에만 버튼을 붙인다. Slack relay 는 기존 원격 응답 허용 설정을 사용한다.
+In the default worker path, a trusted Codex `PermissionRequest` hook records approval-wait status and returns immediately. The listener posts a status-only notice to the configured private conversation. The user reviews and answers the request in the native Codex prompt. `/pending` shows the local wait, and `remote_answer off` stops automatic notices. Listener startup and shutdown discard queued notices and invalidate any buttons from the previous worker implementation. An explicitly enabled global away mode retains its existing behavior.
 
-위험하거나 길어서 잘린 작업은 내용을 가리고 Codex 화면에 확인 창을 띄운다. 응답 가능한 작업도 채널 설정이 없거나 버튼 답이 없으면 Codex 화면에서 확인한다. `/pending` 에서 승인 알림 대기, 버튼 사용 가능, 컴퓨터에서 확인을 구분한다. 채널 전달은 기존 `remote_answer off` 설정으로 끌 수 있다.
+Worker approval buttons are deferred until the worker sandbox can exclude writes to the stoner data directory.
 
 ## 설정
 

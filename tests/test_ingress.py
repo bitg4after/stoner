@@ -1,4 +1,5 @@
 """ingress v1 (docs/spec/ingress-v1.md): 채널 → 우편함·메모함 → dispatcher, 채널 주소 메시지 → 채널."""
+import argparse
 import io
 import json
 import os
@@ -1534,6 +1535,24 @@ def test_user_request_mark_only_when_verified(conn, relay_setup):
     with conn:
         store.set_setting(conn, "slack_allowed_users", "U0")
     assert not marked("disp", f"#{r.message_id}", "g"), "허용 목록에서 빠진 사람의 옛 요청"
+
+
+def test_handoff_metadata_is_indented_and_stays_on_one_line(conn, relay_setup, capsys):
+    (_, request), = ingest(conn, relay_setup, slack_msg(1, "원문"))
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="w1",
+                           body="첫 줄\n둘째 줄", subject="제목\n추가", ticket_key="AB-1",
+                           refs=[request.message_id], now=50.0)
+    context = delivered_context(conn)
+    inbox = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "inbox", "arguments": {"session": "w1"}}})["result"]["content"][0]["text"]
+    cli.cmd_inbox(argparse.Namespace(session="w1", all=False, since=None))
+    for output in (context, inbox, capsys.readouterr().out):
+        lines = output.splitlines()
+        index = next(i for i, line in enumerate(lines) if f"#{mid} " in line)
+        assert "제목" not in lines[index]
+        assert lines[index + 1] == '  원문: "원문"'
+        assert any(line.startswith("    ") and "제목 추가" in line for line in lines[index + 2:])
 
 
 def test_managed_worker_defaults_to_opus_medium(conn, monkeypatch, tmp_path):

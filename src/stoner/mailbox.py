@@ -1,5 +1,6 @@
 """stoner message v1 우편함. 규격은 docs/spec/message-v1.md."""
 import json
+import re
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -386,8 +387,29 @@ def user_mark(conn: sqlite3.Connection, m: Message) -> tuple[str, str] | None:
     if not req:
         return None
     cut = "…" if len(req[2]) > USER_TEXT_MAX else ""  # 따옴표 밖이라 사용자가 쓴 … 와 구분됨
+    quoted = _quote_line(req[2][:USER_TEXT_MAX])
     return (" · " + shared.text("mailbox.user_request", channel=req[0], id=req[1]),
-            shared.text("mailbox.user_text", text=json.dumps(req[2][:USER_TEXT_MAX], ensure_ascii=False) + cut))
+            shared.text("mailbox.user_text", text=quoted + cut))
+
+
+def display_line(value: str) -> str:
+    return " ".join(value.splitlines())
+
+
+def _quote_line(value: str) -> str:
+    quoted = json.dumps(value, ensure_ascii=False)
+    for char in "\x85\u2028\u2029":
+        quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+    return quoted
+
+
+def display_sender(sender: str) -> str:
+    return sender if re.fullmatch(r"[A-Za-z0-9_:.@+-]+", sender) else _quote_line(sender)
+
+
+def metadata_lines(ticket_key: str | None, subject: str | None) -> list[str]:
+    return [f"    {label}: {display_line(value)}"
+            for label, value in (("ticket", ticket_key), ("subject", subject)) if value]
 
 
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
@@ -398,17 +420,14 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
         shared.text("mailbox.header", n=len(messages)),
     ]
     for m in messages:
-        head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {m.sender}"
-        if m.ticket_key:
-            head += f" · {m.ticket_key}"
-        if m.subject:
-            head += f" · {m.subject}"
+        head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {display_sender(m.sender)}"
         mark = user_mark(conn, m) if conn is not None else None
         lines.append(head + mark[0] if mark else head)
         if mark:
             lines.append(mark[1])
+        lines.extend(metadata_lines(m.ticket_key, m.subject))
         lines.extend(f"    {line}" for line in m.body.splitlines())
         if m.refs:
-            lines.append(f"    refs: {', '.join(m.refs)}")
+            lines.append(f"    refs: {display_line(', '.join(m.refs))}")
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

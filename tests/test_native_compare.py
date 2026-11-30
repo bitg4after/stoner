@@ -384,7 +384,7 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
             conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, "
                          "state, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (mid, kind, "s2" if mid == "m-self" else "zz", tt, tv, "DP-1" if tt == "ticket" else None,
-                          "제목" if i % 2 else "", f"본문 {mid}\n둘째 줄\r\n셋째", '["r1", "한"]' if i % 3 == 0 else "[]", prio,
+                          "제목\n추가" if i % 2 else "", f"본문 {mid}\n둘째 줄\r\n셋째", '["r1", "한"]' if i % 3 == 0 else "[]", prio,
                           "submitted" if kind == "handoff" else "open", now + i, now + (exp or 3600)))
         conn.execute("INSERT INTO message_guard (message_id, peer) VALUES ('m-guard', 'UBOB')")  # codex(x1) 는 안 받음
         # zz 가 dispatcher 이고 사용자 채널 요청(m-user)을 받아 s2 에 넘김 (m-ref, mailbox.user_mark 표시)
@@ -395,7 +395,7 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
                          "expires_at) VALUES (?, 'handoff', ?, 'session', ?, '요약', ?, 'normal', 'submitted', ?, ?)",
                          (mid, snd, tv, refs, now - 5, now + 3600))
         conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
-                     "VALUES ('slack', 'D1:1', 'D1', 'U1', '원문 \"하나\"\n둘', 'routed', 'm-user', 1.0)")
+                     "VALUES ('slack', 'D1:1', 'D1', 'U1', '원문 \"하나\"\n둘\u2028셋', 'routed', 'm-user', 1.0)")
         if lang:
             store.set_setting(conn, "lang", lang)
         store.set_setting(conn, "update_behind", "2")  # 첫 SessionStart(s2) 만 업데이트 알림, 다음(x1)은 하루 안이라 없음

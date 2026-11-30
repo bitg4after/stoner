@@ -124,6 +124,12 @@ def test_codex_approval_wait_explains_watchdog_alert(conn, calls, delivered):
     assert calls["cmux"] == [] and calls["paste"] == []
     assert check(conn, 2001.0) == []
 
+    if not delivered:
+        waittab.clear(conn, "s1", 2002.0)
+        calls["screen"] = "❯ "
+        assert check(conn, 2003.0) == []
+        assert len(calls["cmux"]) == 1
+
 
 def test_live_waiter_gets_a_grace_and_ended_session_is_alerted_at_once(conn):
     session(conn, "s1")

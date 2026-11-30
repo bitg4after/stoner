@@ -69,14 +69,10 @@ _EN = {
     "입력 못 함 (그 세션 화면을 못 찾음)": "Could not type (session screen not found)",
     "계획 승인": "Plan approval",
     "자리 비움 중 — {min}분 안에 답이 없으면 거부": "Away mode — denied if there is no answer within {min} min",
-    "Codex 작업 세션 — {min}분 안에 답이 없으면 컴퓨터에서 확인":
-        "Codex worker — answer within {min} min or continue on the computer",
-    "⏳ {name}: Codex 승인 대기 — 채널의 승인 버튼 사용":
-        "⏳ {name}: waiting for Codex approval — use the approval buttons sent to your channel",
-    "⏳ {name}: Codex 승인 대기 — 승인 알림 전달 대기":
-        "⏳ {name}: waiting for Codex approval — approval notification queued",
     "⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인":
-        "⏳ {name}: waiting for Codex approval — continue on the computer",
+        "⏳ {name}: waiting for Codex approval — respond in the Codex prompt",
+    "⏳ {name}: Codex 승인 대기":
+        "⏳ {name}: waiting for Codex approval",
     "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
         "⚠️ Risky action ({kind}) — denied while away. Ask again when you are back",
     "자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. 사용자가 돌아온 뒤 다시 요청할 것":
@@ -147,8 +143,7 @@ VIA_DISPATCHER = "remote_via_dispatcher"  # off 면 dispatcher 를 거치지 않
 FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 안 가져가면 채널로 바로 보냄
 REISSUABLE = ("recorded", "forwarded", "sent", "expired")  # 창이 아직 열려 있으면 버튼을 다시 줄 수 있는 상태
 PENDING_WINDOW = 86400.0            # /pending 이 보는 기간
-CODEX_WORKER = "codex-worker"       # default channel approval, with native prompt as fallback
-HOOK_MODES = ("away", CODEX_WORKER)
+CODEX_WORKER = "codex-worker"       # status only, including legacy rows created with this mode
 
 # 위험 패턴 → 이름. 하나라도 맞으면 버튼 없음·내용 가림
 DANGER = [
@@ -188,11 +183,39 @@ def enabled(conn) -> bool:
 
 def _worker_channel(conn, channel: str, thread: str | None) -> bool:
     from stoner import ingress
-    if not thread or not ingress.is_dm(channel, thread) or not ingress.allowed_users(conn, channel):
+    if channel not in ("telegram", "slack") or not thread or not ingress.is_dm(channel, thread):
         return False
-    return channel == "telegram" or (channel == "slack" and (
+    if thread != ingress.default_thread(conn, channel) or not ingress.allowed_users(conn, channel):
+        return False
+    if channel == "telegram":
+        return thread.isascii() and thread.isdecimal()
+    return (
         store.get_setting(conn, "slack_mode", "") != "relay"
-        or store.get_setting(conn, ingress.RELAY_REMOTE, "off") == "on"))
+        or store.get_setting(conn, ingress.RELAY_REMOTE, "off") == "on"
+    )
+
+
+def _queue_worker_notice(conn, sid: str, now: float) -> None:
+    # Launch bookkeeping is only used to suppress unrelated notifications. It grants no approval authority.
+    if not conn.execute(
+            "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM session_guard WHERE session_id = ?1) "
+            "AND NOT EXISTS (SELECT 1 FROM session_role WHERE session_id = ?1)", (sid,)).fetchone():
+        return
+    if not any(_worker_channel(conn, channel, store.get_setting(conn, f"{channel}_chat", ""))
+               for channel in ("telegram", "slack")):
+        return
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
+                     "VALUES (?, ?, 'permission', '', 'queued', ?, ?)",
+                     (secrets.token_hex(8), sid, now, CODEX_WORKER))
+
+
+def cancel_worker_notices(conn) -> None:
+    """Discard queued notices and invalidate any legacy buttons at listener lifecycle boundaries."""
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = CASE WHEN state = 'queued' THEN 'stale' ELSE 'cancelled' END "
+                     "WHERE mode = ? AND state IN ('queued', 'forwarded', 'sent')", (CODEX_WORKER,))
 
 
 def ttl(conn) -> float:
@@ -303,7 +326,7 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     if mode and kind == "permission" and not kind_danger:  # 자리 비움: 원격 허용은 다 보이고 허용 목록에 맞는 것만
         if truncated:
             kind_danger = DANGER_LONG
-        elif mode == CODEX_WORKER or store.get_setting(conn, AWAY_POLICY, "safe").strip().lower() != "legacy":
+        elif store.get_setting(conn, AWAY_POLICY, "safe").strip().lower() != "legacy":
             dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
             cwd = payload.get("cwd")
             if not safe(conn, str(payload.get("tool_name") or ""), data, dirs + ([cwd] if isinstance(cwd, str) and cwd else [])):
@@ -414,8 +437,7 @@ def decision(behavior: str, message: str | None = None, updated_input: dict | No
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}}, ensure_ascii=False)
 
 
-def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.sleep, clock=time.time,
-                  *, worker: bool = False) -> str | None:
+def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.sleep, clock=time.time) -> str | None:
     """자리 비움: 채널 버튼 답을 기다려 결정 JSON 을 돌려줌. 자리 비움을 끄면 결정 없이(평소 확인 창) 돌아감."""
     minutes = int(ttl(conn) // 60)
     while True:
@@ -437,15 +459,14 @@ def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.s
             return decision("deny", t("사용자가 원격으로 거부함"))
         if state not in ("queued", "forwarded", "sent"):
             return None
-        still_enabled = enabled(conn) if worker else away(conn)
-        if not still_enabled or clock() >= deadline:
-            timed_out = still_enabled and not worker
+        if not away(conn):
             with conn:
-                updated = conn.execute("UPDATE remote_ask SET state = ? WHERE token = ? AND state = ?",
-                                       ("timeout" if timed_out else "cancelled", token, state)).rowcount
-            if not updated:
-                continue  # a button or the listener changed the state
-            return decision("deny", t("자리 비움 중 {min}분 동안 답이 없어 거부함", min=minutes)) if timed_out else None
+                conn.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = ?", (token,))
+            return None
+        if clock() >= deadline:
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = ?", (token,))
+            return decision("deny", t("자리 비움 중 {min}분 동안 답이 없어 거부함", min=minutes))
         sleep(AWAY_POLL)
 
 
@@ -474,42 +495,30 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                              tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
-        is_away = event == "PermissionRequest" and away(conn)
-        if is_away and agent == "claude":
+        if event == "PermissionRequest" and away(conn) and agent == "claude":
             # Claude 대화형 화면은 PermissionRequest hook 의 결정(allow·deny)을 따르지 않음 (2.1.319 에서 확인) →
             # 기다리지 않고 바로 보내고, 버튼은 키 입력으로 답함. 답이 없거나 위험 작업이면 listen 이 Esc(거부)
             with conn:
                 record_permission(conn, sid, payload, now, mode="away-key")
             return None
-        worker_default = (
-            not is_away and agent == "codex" and event == "PermissionRequest"
-            and conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid,)).fetchone()
-            is not None
-            and any(_worker_channel(conn, channel, store.get_setting(conn, f"{channel}_chat", ""))
-                    for channel in ("telegram", "slack"))
-        )
-        if is_away or worker_default:
-            # Explicit away mode retains its existing policy. The worker default leaves risky requests to Codex.
-            if worker_default and payload.get("tool_name") == "AskUserQuestion":
-                return None
+        if event == "PermissionRequest" and away(conn):
             with conn:
-                token = record_permission(conn, sid, payload, now, mode=CODEX_WORKER if worker_default else "away")
-                row = conn.execute("SELECT kind, danger, options, truncated FROM remote_ask WHERE token = ?",
-                                   (token,)).fetchone()
-            if worker_default and row[1]:
-                return None  # masked notification is queued; Codex shows the native prompt
+                token = record_permission(conn, sid, payload, now, mode="away")
+                row = conn.execute("SELECT kind, danger FROM remote_ask WHERE token = ?", (token,)).fetchone()
             if row[1]:  # 위험 작업은 기다리지 않고 거부 (채널에는 사유만 알림)
                 return decision("deny", t("자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. "
                                           "사용자가 돌아온 뒤 다시 요청할 것", kind=t(row[1])))
-            opts, truncated = row[2:]
+            opts, truncated = conn.execute("SELECT options, truncated FROM remote_ask WHERE token = ?", (token,)).fetchone()
             if truncated:  # 잘려서 버튼이 없는 질문 → 답을 받을 수 없음
                 return decision("deny", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요"))
             if row[0] == "choice" and not opts:
                 return None  # 버튼으로 못 고르는 질문은 평소처럼
             deadline = now + min(ttl(conn), AWAY_HOOK_TIMEOUT - AWAY_MARGIN)
-            return wait_decision(conn, token, payload, deadline, sleep, clock, worker=worker_default)
+            return wait_decision(conn, token, payload, deadline, sleep, clock)
         if agent != "claude":
-            return None
+            if event == "PermissionRequest" and payload.get("tool_name") != "AskUserQuestion":
+                _queue_worker_notice(conn, sid, now)
+            return None  # Codex retains the native prompt on the default path
         with conn:
             if event == "PermissionRequest":
                 record_permission(conn, sid, payload, now)
@@ -588,8 +597,7 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
     lines = [head]
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
-    is_worker = row.get("mode") == CODEX_WORKER
-    is_away = bool(row.get("mode")) and not is_worker
+    is_away = bool(row.get("mode"))
     if row["danger"]:
         kind = t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]
         lines += ["", t("⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요", kind=kind) if is_away
@@ -606,15 +614,14 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         return "\n".join(lines + ["", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요")]), []
     buttons: list[list[tuple[str, str]]] = []
     options = json.loads(row["options"]) if row["options"] else []
-    if row.get("mode") not in HOOK_MODES and not _surface(conn, row["session_id"]):
+    if row.get("mode") != "away" and not _surface(conn, row["session_id"]):  # hook 이 답하면(away) 탭이 필요 없음
         lines += ["", t("세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요")]
     elif row["kind"] == "permission":
         buttons = [[(t("허용"), f"ra:{token}:y"), (t("거부"), f"ra:{token}:n")]]
     elif options:
         buttons = [[(f"{i}. {label}"[:60], f"ra:{token}:{i}")] for i, label in enumerate(options, 1)]
     if buttons:
-        lines += ["", t("Codex 작업 세션 — {min}분 안에 답이 없으면 컴퓨터에서 확인", min=minutes) if is_worker
-                  else t("자리 비움 중 — {min}분 안에 답이 없으면 거부", min=minutes) if is_away
+        lines += ["", t("자리 비움 중 — {min}분 안에 답이 없으면 거부", min=minutes) if is_away
                   else t("버튼은 {min}분 동안 한 번만 쓸 수 있음", min=minutes)]
     return "\n".join(lines), buttons
 
@@ -663,11 +670,12 @@ def compose_sent(row: dict) -> tuple[str, list]:
 
 def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) -> None:
     """한 질문을 버튼과 함께 채널로 보내고 보낸 글을 기록 (버튼 확인은 이 글 기준)."""
+    if row.get("mode") == CODEX_WORKER:
+        return  # advisory notices never use the button or dispatcher attachment path
     full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
     # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
-    # Keep the complete approval text with the buttons for Codex workers, even on Slack.
-    body = detail(row) if ch.name == "slack" and not full and row.get("mode") != CODEX_WORKER else ""
+    body = detail(row) if ch.name == "slack" and not full else ""
     threaded = bool(body)
     text, buttons = compose(conn, row, threaded, full)
     send = getattr(ch, "send_buttons", None)
@@ -685,15 +693,35 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             log(f"remote 상세 보내기 실패: {type(e).__name__}: {e}")
     state = "sent" if buttons or row["kind"] == "question" else "done"
     with conn:
-        updated = conn.execute(
-            "UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ? "
-            "WHERE token = ? AND (? != ? OR state = 'queued')",
-            (state, now, thread_ref, ext, text, row["token"], row.get("mode") or "", CODEX_WORKER)).rowcount
-    if not updated and buttons:
-        _edit(ch, {**row, "thread_ref": thread_ref, "external_id": ext, "sent_text": text}, t("⌛ 만료"), log)
+        conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ? "
+                     "WHERE token = ?", (state, now, thread_ref, ext, text, row["token"]))
     if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
         row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
         _deny_on_screen(conn, row)
+
+
+def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None, log) -> None:
+    if not _worker_channel(conn, ch.name, thread_ref):
+        return
+    sid = row["session_id"]
+    still_waiting = conn.execute(
+        "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) "
+        "WHERE w.session_id = ? AND w.reason = 'permission' AND w.cleared_at IS NULL AND w.since <= ? "
+        "AND s.ended_at IS NULL AND s.continued_in IS NULL", (sid, row["created_at"]),
+    ).fetchone()
+    state = "done" if still_waiting and enabled(conn) and now - row["created_at"] < ttl(conn) else "stale"
+    with conn:
+        claimed = conn.execute("UPDATE remote_ask SET state = ? WHERE token = ? AND state = 'queued'",
+                               (state, row["token"])).rowcount
+    if state != "done" or not claimed:
+        return
+    name = sid[:8] if re.fullmatch(r"[A-Za-z0-9-]+", sid) else "Codex"
+    try:
+        ch.reply(thread_ref, t("⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인", name=name), None)
+    except Exception as e:
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ?", (row["token"],))
+        log(f"Codex approval notice failed: {type(e).__name__}: {e}")
 
 
 def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
@@ -756,27 +784,27 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
         disp = live_dispatcher(conn)
-    for row in _rows(conn, "state = 'forwarded' AND ask_msg IS NULL"):
+    for row in _rows(conn, "state = 'forwarded' AND ask_msg IS NULL AND mode IS NOT ?", (CODEX_WORKER,)):
         picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
         if disp and row["session_id"] != disp and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
             continue
         with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
             conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row["token"],))
             conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now, row["forward_msg"]))
-    for row in _rows(conn, "state = 'queued'"):
+    for row in _rows(conn, "state = 'queued' AND mode = ?", (CODEX_WORKER,)):
+        _post_worker_notice(conn, ch, row, now, thread_ref, log)
+    for row in _rows(conn, "state = 'queued' AND mode IS NOT ?", (CODEX_WORKER,)):
         if not thread_ref:
             break
-        if row.get("mode") == CODEX_WORKER and not _worker_channel(conn, ch.name, thread_ref):
-            continue
         if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
             runask.offer(conn, ch, row, now, log)
         # 터미널을 모르면 원격으로 답할 수 없음 → 알리지 않음 (자리 비움은 hook 이 답함, 위험 작업은 경고라 알림)
-        if row.get("mode") not in HOOK_MODES and not row["danger"] and not _surface(conn, row["session_id"]):
+        if row.get("mode") != "away" and not row["danger"] and not _surface(conn, row["session_id"]):
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
             continue
         # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
-        if disp and row["session_id"] != disp and not row["forwarded_at"] and row.get("mode") != CODEX_WORKER:
+        if disp and row["session_id"] != disp and not row["forwarded_at"]:
             from stoner import ingress
             with conn:
                 mid = ingress.tell(conn, disp, forward_text(conn, row, ch.name), now)
@@ -792,10 +820,15 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
         with conn:
             conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?",
                          ("expired" if timeout else "stale", row["token"]))
-        _edit(ch, row, t("⌛ 만료") if row.get("mode") == CODEX_WORKER else
-              t("⌛ 답이 없어 거부함") if timeout else t("자리 비움 해제 — 컴퓨터에서 확인"), log)
+        if row.get("mode") == CODEX_WORKER:
+            if row["thread_ref"] == thread_ref and _worker_channel(conn, ch.name, thread_ref):
+                _edit(ch, {**row, "sent_text": ""}, t("⌛ 만료"), log)
+        else:
+            _edit(ch, row, t("⌛ 답이 없어 거부함") if timeout else t("자리 비움 해제 — 컴퓨터에서 확인"), log)
     for row in _rows(conn, "state IN ('sent', 'forwarded')"):
-        is_away = row.get("mode") in HOOK_MODES
+        if row.get("mode") == CODEX_WORKER:
+            continue  # old button rows are inert and cleaned up on listener startup
+        is_away = row.get("mode") == "away"
         life = QUESTION_TTL if row["kind"] == "question" else limit + (AWAY_MARGIN * 2 if is_away else 0)
         if row.get("mode") == "away-key" and now - row["created_at"] > life and not _moved_on(conn, row):
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
@@ -986,21 +1019,18 @@ def pending(conn, now: float) -> str:
                        "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL)) AND created_at > ? "
                        "ORDER BY created_at DESC", (*states, now - PENDING_WINDOW))
     lines, seen = [], set()
-    deadline = now - min(ttl(conn), AWAY_HOOK_TIMEOUT - AWAY_MARGIN)
+    is_away = away(conn)
     for sid, since in conn.execute(
             "SELECT w.session_id, w.since FROM session_wait w JOIN agent_session s USING (session_id) "
             "WHERE w.cleared_at IS NULL AND w.reason = 'permission' AND s.agent = 'codex' "
             "AND s.ended_at IS NULL AND s.continued_in IS NULL AND w.since > ? ORDER BY w.since DESC",
             (now - PENDING_WINDOW,)):
-        active = conn.execute(
-            "SELECT state FROM remote_ask WHERE session_id = ? AND mode IN (?, ?) AND created_at >= ? "
-            "AND created_at > ? AND danger IS NULL AND truncated = 0 AND state IN ('queued', 'forwarded', 'sent') "
-            "ORDER BY created_at DESC LIMIT 1", (sid, *HOOK_MODES, since, deadline),
+        waiting_on_channel = is_away and conn.execute(
+            "SELECT 1 FROM remote_ask WHERE session_id = ? AND mode = 'away' AND created_at >= ? "
+            "AND state IN ('queued', 'forwarded', 'sent') AND danger IS NULL", (sid, since),
         ).fetchone()
-        message = ("⏳ {name}: Codex 승인 대기 — 채널의 승인 버튼 사용" if active and active[0] == "sent" else
-                   "⏳ {name}: Codex 승인 대기 — 승인 알림 전달 대기" if active else
-                   "⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인")
-        lines.append(t(message, name=_name(conn, sid)))
+        status = "⏳ {name}: Codex 승인 대기" if waiting_on_channel else "⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인"
+        lines.append(t(status, name=_name(conn, sid)))
         seen.add(sid)
     for row in rows:
         if row["session_id"] in seen:
@@ -1038,6 +1068,8 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     except ValueError:
         return t("이미 처리됐거나 만료됨"), None
     rows = _rows(conn, "token = ?", (token,))
+    if rows and rows[0].get("mode") == CODEX_WORKER:
+        return t("이미 처리됐거나 만료됨"), None
     if rows and rows[0]["state"] == "expired" and rows[0]["kind"] != "question":
         return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
     if not rows or rows[0]["state"] != "sent" or rows[0]["kind"] == "question":
@@ -1060,13 +1092,7 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     if now - row["created_at"] > ttl(conn):
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
-    if row.get("mode") in HOOK_MODES:  # hook 이 답을 읽어 결정을 돌려줌 (키 입력 없음)
-        if row["danger"] or row.get("truncated") or now - row["created_at"] >= AWAY_HOOK_TIMEOUT - AWAY_MARGIN:
-            return t("이미 처리됐거나 만료됨"), None
-        if row.get("mode") == CODEX_WORKER and (not enabled(conn) or not conn.execute(
-                "SELECT 1 FROM session_wait WHERE session_id = ? AND since <= ? AND cleared_at IS NULL",
-                (row["session_id"], row["created_at"])).fetchone()):
-            return close("stale", t("그 세션이 이미 다음으로 넘어감"))
+    if row.get("mode") == "away":  # hook 이 기다리는 중 → 답만 남기면 hook 이 결정을 돌려줌 (키 입력 없음)
         if row["kind"] == "choice":
             if not (choice.isdigit() and 1 <= int(choice) <= len(options)):
                 return t("이미 처리됐거나 만료됨"), None
@@ -1161,6 +1187,8 @@ def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None =
         rows = _rows(conn, "token = ?", (token,))
         if not rows:
             raise ValueError(t("없는 token: {token}", token=token))
+        if rows[0].get("mode") == CODEX_WORKER:
+            raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
         if rows[0]["state"] == "forwarded":
             conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ?", (message_id, token))
             attached.append(token)
@@ -1188,6 +1216,8 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
     if not rows:
         raise ValueError(t("없는 token: {token}", token=token))
     row = rows[0]
+    if row.get("mode") == CODEX_WORKER:
+        raise ValueError(t("이미 처리됐거나 만료됨"))
     if row["kind"] == "permission":
         raise ValueError(t("권한 확인은 사용자가 버튼으로만 답함 — --ask 로 버튼을 붙일 것"))
     if row["state"] not in ("forwarded", "sent") or not row["forwarded_at"]:
