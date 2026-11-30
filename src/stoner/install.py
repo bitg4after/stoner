@@ -2,11 +2,12 @@
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
-from stoner import i18n, store
+from stoner import codex_config, i18n, store
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
 LABEL = "dev.stoner.sync"
@@ -34,13 +35,10 @@ _EN = {
     "Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)":
         "Let Codex use read-only stoner tools ({tools}) without approval? (send/ack still ask)",
     "codex: 승인 없이 쓰는 도구 추가 → {tools}": "codex: tools allowed without approval → {tools}",
-    "codex: 읽기 전용 도구는 이미 승인 없이 씀": "codex: read-only tools already allowed without approval",
     "완료": "done",
-    "codex: {path} 없음 → 건너뜀": "codex: {path} not found → skipped",
-    "codex: 이미 등록됨": "codex: already registered",
+    "Codex MCP 등록 변경 ({path}): {command}": "Codex MCP registration change ({path}): {command}",
+    "이 Codex MCP 등록을 적용할까?": "Apply this Codex MCP registration?",
     "claude: MCP 명령 갱신 {old} → {new}": "claude: MCP command updated {old} → {new}",
-    "codex: {path} MCP 명령 갱신 {old} → {new}": "codex: MCP command in {path} updated {old} → {new}",
-    "codex: {path} 에 추가{block}": "codex: added to {path}{block}",
     "claude: MCP 서버 제거": "claude: MCP server removed",
     "codex: {path} 에서 stoner MCP 설정 제거": "codex: stoner MCP settings removed from {path}",
     "스킬 링크 제거: {target}": "skill link removed: {target}",
@@ -283,25 +281,46 @@ def install_skill(dry_run: bool) -> None:
             target.symlink_to(SKILL_SRC)
 
 
-CODEX_CONFIG = Path.home() / ".codex/config.toml"
-
-
 # 읽기·파일 생성만 하는 도구. 메시지를 보내거나 상태를 바꾸는 send·ack 는 넣지 않음
 READONLY_TOOLS = ("status", "who", "inbox", "report", "memos")
 
 
-def codex_auto_approve(tools: tuple[str, ...], dry_run: bool) -> list[str]:
-    """Codex 가 stoner MCP 도구를 승인 묻지 않고 쓰게 config.toml 에 도구별 approval_mode 를 추가. 추가한 도구 반환."""
-    if not CODEX_CONFIG.exists():
-        return []
-    text = CODEX_CONFIG.read_text()
-    added = [name for name in tools if f"[mcp_servers.stoner.tools.{name}]" not in text]
-    block = "".join(f'\n[mcp_servers.stoner.tools.{name}]\napproval_mode = "approve"\n' for name in added)
-    if block and not dry_run:
-        store.backup(CODEX_CONFIG)
-        with CODEX_CONFIG.open("a") as f:
-            f.write(block)
-    return added
+def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | None = True) -> list[str]:
+    path = codex_config.config_path()
+    added = []
+
+    def propose(text):
+        if not _codex_server(codex_config.parse(text)):
+            return None
+        for name in tools:
+            expected = codex_config.parse(text)
+            server = _codex_server(expected)
+            had_tools = "tools" in server
+            entries = server.setdefault("tools", {})
+            if not isinstance(entries, dict):
+                raise ValueError("mcp_servers.stoner.tools")
+            if name in entries:
+                continue
+            entries[name] = {"approval_mode": "approve"}
+            block = text + f'\n[mcp_servers.stoner.tools.{name}]\napproval_mode = "approve"\n'
+            if codex_config.matches(block, expected):
+                text = block
+            else:
+                entry = f'{name} = {{ approval_mode = "approve" }}'
+                text = codex_config.add_member(text, entry if had_tools else f"tools = {{ {entry} }}", expected)
+            added.append(name)
+        return text
+
+    def confirm(before, after, preview_only):
+        if preview_only:
+            return False
+        if approve is not None:
+            return approve
+        return _ask(t("Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)",
+                      tools=", ".join(added)))
+
+    changed = codex_config.edit(path, propose, confirm, dry_run=dry_run)
+    return added if changed or dry_run else []
 
 
 def _ask(question: str) -> bool:
@@ -326,41 +345,74 @@ def _claude_registered(out: str) -> str:
     return " ".join(x for x in (fields.get("Command", ""), fields.get("Args", "")) if x)
 
 
-def _codex_registered(text: str) -> str | None:
-    import tomllib
-    try:
-        server = tomllib.loads(text).get("mcp_servers", {}).get("stoner")
-    except tomllib.TOMLDecodeError:
-        return None
-    return " ".join([server.get("command", ""), *server.get("args", [])]) if isinstance(server, dict) else None
+def _codex_server(config: dict) -> dict | None:
+    servers = config.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("mcp_servers")
+    server = servers.get("stoner")
+    if server is not None and not isinstance(server, dict):
+        raise ValueError("mcp_servers.stoner")
+    return server
 
 
-def _codex_block(cmd: list[str]) -> str:
-    # TOML 기본 문자열은 JSON 문자열 이스케이프와 같음
-    return f'\n[mcp_servers.stoner]\ncommand = {json.dumps(cmd[0])}\nargs = {json.dumps(cmd[1:])}\n'
+def _toml_literal(value: str | list[str]) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def set_codex_mcp(text: str, cmd: list[str]) -> str:
-    """config.toml 의 [mcp_servers.stoner] 의 command·args 만 바꿈 (하위 표 tools.* 와 다른 설정은 그대로)."""
-    out, section, done = [], None, False
-    for line in text.splitlines(keepends=True):
-        head = line.strip()
-        if head.startswith("["):
-            section = head.strip("[]").strip()
-        key = head.partition("=")[0].strip()
-        if section == "mcp_servers.stoner" and key in ("command", "args"):
-            if not done:
-                out.append(f"command = {json.dumps(cmd[0])}\nargs = {json.dumps(cmd[1:])}\n")
-                done = True
+def _replace_mcp_value(text: str, key: str, value: str | list[str]) -> str:
+    expected = codex_config.parse(text)
+    server = _codex_server(expected)
+    if key in server and server[key] == value:
+        return text
+    old = server.get(key)
+    server[key] = value
+    literal = _toml_literal(value)
+    if old is None:
+        return codex_config.add_key(text, f"mcp_servers.stoner.{key}", literal, expected)
+
+    # Locate the existing literal (including multiline TOML arrays/strings) and
+    # accept the replacement only if it makes the intended parsed change.
+    pattern = rf"""(?<![\w-])(?:{key}|"{key}"|'{key}')[ \t]*=[ \t]*"""
+    for match in re.finditer(pattern, text):
+        at = match.end()
+        closer = {"[": "]", "'": "'", '"': '"'}.get(text[at:at + 1])
+        if closer is None:
             continue
-        out.append(line)
-    return "".join(out)
+        for end in re.finditer(re.escape(closer), text[at + 1:]):
+            stop = at + 1 + end.end()
+            if codex_config.matches("value = " + text[at:stop], {"value": old}):
+                revised = text[:at] + literal + text[stop:]
+                if codex_config.matches(revised, expected):
+                    return revised
+    raise ValueError(f"mcp_servers.stoner.{key}")
 
 
-def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: bool = False) -> None:
+def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False) -> str | None:
+    """Set the stoner MCP command in TOML while preserving unrelated settings."""
+    expected = codex_config.parse(text)
+    server = _codex_server(expected)
+    if server is not None:
+        if "url" in server:
+            raise ValueError("mcp_servers.stoner.url")
+        return _replace_mcp_value(_replace_mcp_value(text, "command", cmd[0]), "args", cmd[1:])
+    if only_update:
+        return None
+
+    command = _toml_literal(cmd[0])
+    args = _toml_literal(cmd[1:])
+    expected.setdefault("mcp_servers", {})["stoner"] = {"command": cmd[0], "args": cmd[1:]}
+    block = text + f"\n[mcp_servers.stoner]\ncommand = {command}\nargs = {args}\n"
+    if codex_config.matches(block, expected):
+        return block
+    return codex_config.add_member(text, f"stoner = {{ command = {command}, args = {args} }}", expected)
+
+
+def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: bool = False,
+                *, confirm_codex: bool = False) -> None:
     """Claude(user scope)·Codex 에 stoner MCP 서버 등록. 이미 있으면 명령만 지금 모양(mcp_command)으로 맞춤.
     codex_approve: Codex 에서 읽기 전용 도구를 승인 없이 쓰게 할지. None 이면 터미널에서 물음.
-    only_update: 등록돼 있는 것만 맞추고 새로 등록하지 않음 (Rust 바이너리를 새로 빌드·삭제한 뒤)."""
+    only_update: 등록돼 있는 것만 맞추고 새로 등록하지 않음 (Rust 바이너리를 새로 빌드·삭제한 뒤).
+    confirm_codex: setup 에서 Codex TOML 의 MCP 등록 변경에 별도 동의를 받음."""
     cmd = mcp_command()
     want = " ".join(cmd)
     listed = subprocess.run(["claude", "mcp", "get", "stoner"], capture_output=True, text=True) \
@@ -384,41 +436,29 @@ def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: b
         if not dry_run:
             r = subprocess.run(add, capture_output=True, text=True)
             print("  →", t("완료") if r.returncode == 0 else r.stderr.strip())
-    if not CODEX_CONFIG.exists():
-        print(t("codex: {path} 없음 → 건너뜀", path=CODEX_CONFIG))
-    elif "[mcp_servers.stoner]" in (text := CODEX_CONFIG.read_text()):
-        old = _codex_registered(text)
-        if old == want or old is None:  # 못 읽는 파일은 손대지 않음
-            print(t("codex: 이미 등록됨"))
-        else:
-            print(t("codex: {path} MCP 명령 갱신 {old} → {new}", path=CODEX_CONFIG, old=old, new=want))
-            if not dry_run:
-                store.backup(CODEX_CONFIG)
-                CODEX_CONFIG.write_text(set_codex_mcp(text, cmd))
-    elif not only_update:
-        block = _codex_block(cmd)
-        print(t("codex: {path} 에 추가{block}", path=CODEX_CONFIG, block=block))
-        if not dry_run:
-            store.backup(CODEX_CONFIG)
-            with CODEX_CONFIG.open("a") as f:
-                f.write(block)
-    if only_update or not CODEX_CONFIG.exists():
+    path = codex_config.config_path()
+    if (confirm_codex and not shutil.which("codex")) or (not confirm_codex and not path.exists()):
         return
-    text = CODEX_CONFIG.read_text()
-    todo = [n for n in READONLY_TOOLS if f"[mcp_servers.stoner.tools.{n}]" not in text]
-    if todo:
-        if codex_approve is None:
-            codex_approve = _ask(t("Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)",
-                                   tools=", ".join(todo)))
-        if codex_approve:
-            added = codex_auto_approve(tuple(todo), dry_run)
+
+    def confirm(before, after, preview_only):
+        print(t("Codex MCP 등록 변경 ({path}): {command}", path=path, command=want))
+        return not preview_only and (not confirm_codex or _ask(t("이 Codex MCP 등록을 적용할까?")))
+
+    codex_config.edit(path, lambda text: set_codex_mcp(text, cmd, only_update=only_update), confirm, dry_run=dry_run)
+    if not only_update:
+        added = codex_auto_approve(READONLY_TOOLS, dry_run, codex_approve)
+        if added:
             print(t("codex: 승인 없이 쓰는 도구 추가 → {tools}", tools=", ".join(added)))
-    else:
-        print(t("codex: 읽기 전용 도구는 이미 승인 없이 씀"))
 
 
-def strip_codex_mcp(text: str) -> str:
-    """config.toml 에서 [mcp_servers.stoner] 와 그 하위 표([mcp_servers.stoner.tools.*]) 만 뺌."""
+def strip_codex_mcp(text: str) -> str | None:
+    """Remove only the stoner server and its options, including inline entries."""
+    expected = codex_config.parse(text)
+    if _codex_server(expected) is None:
+        return None
+    servers = expected["mcp_servers"]
+    old = servers.pop("stoner")
+    without_parent = {key: value for key, value in expected.items() if key != "mcp_servers"}
     out, skip = [], False
     for line in text.splitlines(keepends=True):
         head = line.strip()
@@ -427,7 +467,25 @@ def strip_codex_mcp(text: str) -> str:
             skip = name == "mcp_servers.stoner" or name.startswith("mcp_servers.stoner.")
         if not skip:
             out.append(line)
-    return "".join(out).rstrip("\n") + "\n" if out else ""
+    revised = "".join(out)
+    if codex_config.matches(revised, expected) or (not servers and codex_config.matches(revised, without_parent)):
+        return revised
+
+    for match in re.finditer(r"""([,{])[ \t]*(?:stoner|"stoner"|'stoner')[ \t]*=[ \t]*(?=\{)""", text):
+        start = match.end()
+        for end in re.finditer(r"\}", text[start:]):
+            stop = start + end.end()
+            if not codex_config.matches("value = " + text[start:stop], {"value": old}):
+                continue
+            following = re.match(r"[ \t]*,", text[stop:])
+            if following:
+                revised = text[:match.start() + 1] + text[stop + following.end():]
+            else:
+                keep = match.start() + 1 if match.group(1) == "{" else match.start()
+                revised = text[:keep] + text[stop:]
+            if codex_config.matches(revised, expected):
+                return revised
+    raise ValueError("mcp_servers.stoner")
 
 
 def uninstall_mcp(dry_run: bool) -> None:
@@ -435,14 +493,13 @@ def uninstall_mcp(dry_run: bool) -> None:
         print(t("claude: MCP 서버 제거"))
         if not dry_run:
             subprocess.run(["claude", "mcp", "remove", "--scope", "user", "stoner"], capture_output=True)
-    if CODEX_CONFIG.exists():
-        text = CODEX_CONFIG.read_text()
-        stripped = strip_codex_mcp(text)
-        if stripped != text:
-            print(t("codex: {path} 에서 stoner MCP 설정 제거", path=CODEX_CONFIG))
-            if not dry_run:
-                store.backup(CODEX_CONFIG)
-                CODEX_CONFIG.write_text(stripped)
+    path = codex_config.config_path()
+
+    def confirm(before, after, preview_only):
+        print(t("codex: {path} 에서 stoner MCP 설정 제거", path=path))
+        return not preview_only
+
+    codex_config.edit(path, strip_codex_mcp, confirm, dry_run=dry_run)
 
 
 def uninstall_skill(dry_run: bool) -> None:
