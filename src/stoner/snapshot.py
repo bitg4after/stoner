@@ -1,5 +1,4 @@
 """git·GitHub·Jira·에이전트 상태를 한 번에 수집해 worktree 별 판정까지 만든 스냅샷. scan·sync·gc 공용."""
-import shutil
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -102,10 +101,9 @@ def gather(root: Path, idle_days: int = 14, with_pr: bool = True, with_jira: boo
     prs_by_repo, pr_failed = _fetch_prs(worktrees) if with_pr else ({}, [])
 
     keys = sorted({wt.ticket_key for wt in worktrees if wt.ticket_key})
-    jira_cli_missing = with_jira and bool(keys) and shutil.which("twg") is None
-    tickets = external.fetch_tickets(keys) if with_jira and not jira_cli_missing else None
-    jira_ok = tickets is not None
-    tickets = tickets or {}
+    jira = external.lookup_tickets(keys) if with_jira else external.TicketLookup(None)
+    jira_ok = jira.tickets is not None
+    tickets = jira.tickets or {}
 
     running = agents.running_agents()
     activity = agents.last_activity()
@@ -142,4 +140,4 @@ def gather(root: Path, idle_days: int = 14, with_pr: bool = True, with_jira: boo
                 row.verdict = shipped
     _apply_memos(rows)
     return Snapshot(root, rows, running, session_live, jira_ok, with_pr and not pr_failed, pr_failed, now, live,
-                    jira_cli_missing=jira_cli_missing)
+                    jira_cli_missing=jira.cli_missing)

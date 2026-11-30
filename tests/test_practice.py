@@ -1,4 +1,6 @@
 """연습용 환경: 진짜 데이터·설정과 섞이지 않고, 지우는 기능도 그 안에서만 동작."""
+import shutil
+
 import pytest
 
 from stoner import practice, store
@@ -11,7 +13,11 @@ def home(tmp_path, monkeypatch):
     return tmp_path / "stoner-home"
 
 
-def test_start_run_and_end_stay_inside_practice(home, capsys):
+def test_start_run_and_end_stay_inside_practice(home, capsys, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", str(bin_dir))
     real_db = store.db_path()
     assert practice.main(["start"]) == 0
     base = practice.home()
