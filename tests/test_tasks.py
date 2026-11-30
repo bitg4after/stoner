@@ -488,6 +488,41 @@ def test_board_includes_legacy_completion_after_old_delivery(conn, legacy_handof
         assert tasks.board(migrated, NOW + tasks.RECENT_DONE_SEC) == ([], [])
 
 
+def test_stateless_reack_does_not_bring_back_old_legacy_completion(conn, legacy_handoff):
+    """Re-reading a legacy handoff finished 25 h ago must not move its completion bound into the recent window."""
+    finished = NOW - tasks.RECENT_DONE_SEC - 3600
+    with conn:
+        conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ?", (finished, legacy_handoff))
+    with store.connect() as migrated:
+        assert tasks.board(migrated, NOW) == ([], [])
+        with migrated:
+            mailbox.ack(migrated, legacy_handoff, WORK, NOW - 50)
+        assert tasks.board(migrated, NOW) == ([], [])
+        assert json.loads(tasks.as_json(migrated, NOW))["recent_done"] == []
+        assert migrated.execute("SELECT acked_at FROM delivery WHERE message_id = ?",
+                                (legacy_handoff,)).fetchone()[0] == finished
+
+
+def test_stateless_ack_keeps_finished_handoff_ack_time(conn):
+    source = channel_request(conn)
+    mid = handoff(conn, source)
+    acked = lambda: conn.execute("SELECT acked_at FROM delivery WHERE message_id = ?", (mid,)).fetchone()[0]  # noqa: E731
+    with conn:
+        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 400)
+        mailbox.ack(conn, mid, WORK, NOW - 300)  # 처음 읽음은 기록
+    assert acked() == NOW - 300
+    with conn:
+        mailbox.ack(conn, mid, WORK, NOW - 250)  # 아직 안 끝난 일은 읽을 때마다 옮김
+    assert acked() == NOW - 250
+    with conn:
+        mailbox.ack(conn, mid, WORK, NOW - 200, "completed")
+        mailbox.ack(conn, mid, WORK, NOW - 100)  # 끝난 뒤 다시 읽어도 완료 시각은 그대로
+    assert acked() == NOW - 200
+    with conn:
+        mailbox.ack(conn, mid, WORK, NOW - 50, "failed")  # 상태를 바꾸는 ack 는 옮김
+    assert acked() == NOW - 50
+
+
 @pytest.mark.parametrize("agent", ["codex", "claude"])
 def test_board_follows_continued_worker_and_accepts_its_completion(conn, agent):
     launch = "launch00-0000-0000-0000-000000000000"

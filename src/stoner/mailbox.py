@@ -325,22 +325,32 @@ def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
     )
 
 
+# 상태 없는 ack 는 끝난 handoff 의 확인 시각을 옮기지 않음: 그 시각이 완료 시각(tabs._done_at)·옛 기록의 완료 상한
+# (tasks._legacy_done_by)이라, 다시 읽었다고 옮기면 오래전에 끝난 일이 최근 완료로 다시 보임. 처음 확인은 기록함
+STATELESS_ACK_SQL = (
+    "UPDATE delivery SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND (acked_at IS NULL OR NOT EXISTS "
+    "(SELECT 1 FROM message WHERE id = ?2 AND kind = 'handoff' AND state IN ('completed', 'failed', 'declined')))"
+)
+
+
 def ack(conn, message_id, session_id, now, state=None) -> None:
+    if not state:
+        conn.execute(STATELESS_ACK_SQL, (now, message_id, session_id))
+        return
     conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
-    if state:
-        if state not in HANDOFF_STATES:
-            raise ValueError(state)
-        # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
-        tracked = conn.execute(
-            "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
-            "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
-        ).fetchone()
-        if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
-            return
-        conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
-                     (state, now, message_id))
-        from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
-        tasks.on_ack(conn, message_id, session_id, state, now)
+    if state not in HANDOFF_STATES:
+        raise ValueError(state)
+    # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
+    tracked = conn.execute(
+        "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
+        "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
+    ).fetchone()
+    if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
+        return
+    conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
+                 (state, now, message_id))
+    from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
+    tasks.on_ack(conn, message_id, session_id, state, now)
 
 
 def inbox(conn, session_id: str | None, limit: int = 50,
