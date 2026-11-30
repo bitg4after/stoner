@@ -1298,3 +1298,35 @@ def test_cmux_close_names_the_workspace_and_closes_a_lone_tab_by_workspace(monke
     assert calls[-1] == ["close-workspace", "--workspace", "WS-ONE", "--window", "WIN", "--force"]
     calls.clear()
     assert not remote.close(remote.adapters.Term("cmux", "GONE")) and all("tree" in c for c in calls)
+
+
+def test_cmux_close_keeps_a_pinned_workspace(monkeypatch):
+    """고정 workspace 의 마지막 탭은 workspace 를 지우게 되므로 닫지 않음."""
+    import json
+    tree = {"windows": [{"id": "WIN", "workspaces": [
+        {"id": "WS-PIN", "pinned": True, "panes": [{"surfaces": [{"id": "S-1"}]}]}]}]}
+    calls = []
+
+    def fake_run(args, timeout=None, env=None, **kw):
+        calls.append(args[1:])
+        return json.dumps(tree) if "tree" in args else ""
+    monkeypatch.setattr(remote.adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(remote, "run", fake_run)
+    assert not remote.close(remote.adapters.Term("cmux", "S-1"))
+    assert all("tree" in c for c in calls)
+
+
+def test_orca_close_closes_the_tab_only_when_it_is_the_tabs_only_terminal(monkeypatch):
+    """Orca 는 orca terminal close. 탭에 터미널이 하나뿐이면 --tab (빈 탭이 남지 않게), 분할 pane 이 있으면 그 pane 만."""
+    import json
+    terms = [{"handle": "term_a", "tabId": "T1"}, {"handle": "term_b", "tabId": "T2"}, {"handle": "term_c", "tabId": "T2"}]
+    calls = []
+
+    def fake_run(args, timeout=None, **kw):
+        calls.append(args)
+        return json.dumps({"result": {"terminals": terms}}) if args[2] == "list" else ""
+    monkeypatch.setattr(remote, "run", fake_run)
+    assert remote.close(remote.adapters.Term("orca", "term_a"))
+    assert calls[-1] == ["orca", "terminal", "close", "--terminal", "term_a", "--tab"]
+    assert remote.close(remote.adapters.Term("orca", "term_b"))
+    assert calls[-1] == ["orca", "terminal", "close", "--terminal", "term_b"]

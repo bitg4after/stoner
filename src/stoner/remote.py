@@ -876,10 +876,12 @@ def escape(term: adapters.Term) -> bool:
 
 
 def close(term: adapters.Term) -> bool:
-    """그 터미널(cmux 탭·herdr pane)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
+    """그 터미널(cmux 탭·herdr pane·Orca 터미널)을 닫음. 거기서 도는 에이전트 프로세스도 같이 끝남 (cmux 는 그래서 --force 필요)
     → 닫아도 되는 세션인지는 부르는 쪽이 확인 (failover.close_old)."""
     if term.kind == "herdr":
         return _herdr("pane", "close", term.id)
+    if term.kind == "orca":
+        return run(["orca", "terminal", "close", "--terminal", term.id, *_orca_tab_flag(term.id)], timeout=10) is not None
     args = _cmux_close_args(term.id)
     return bool(args) and _cmux(*args)
 
@@ -887,7 +889,8 @@ def close(term: adapters.Term) -> bool:
 def _cmux_close_args(surface: str) -> list[str] | None:
     """그 탭을 닫는 cmux 명령 인자. 탭이 있는 workspace·창을 늘 밝힘 — cmux 밖(launchd 감시기)에서는 workspace 를 안 주면
     close-surface 가 거절하고("requires --workspace or --window"), cmux 안에서는 부른 쪽 workspace 로 해석됨.
-    workspace 의 마지막 탭은 close-surface 가 거절해서 그 workspace 를 닫음 (worktree_tabs 와 같음). 탭을 못 찾으면 None."""
+    workspace 의 마지막 탭은 close-surface 가 거절해서 그 workspace 를 닫음 (worktree_tabs 와 같음).
+    고정(pinned) workspace 의 마지막 탭은 workspace 를 지우지 않게 닫지 않음. 탭을 못 찾으면 None."""
     exe = adapters.cmux_cli()
     out = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=adapters._cmux_env()) if exe else None
     try:
@@ -901,9 +904,20 @@ def _cmux_close_args(surface: str) -> list[str] | None:
                 continue
             where = ["--workspace", ws["id"], "--window", win["id"]]
             if ids == [surface]:
-                return ["close-workspace", *where, "--force"]
+                return None if ws.get("pinned") else ["close-workspace", *where, "--force"]
             return ["close-surface", "--force", "--surface", surface, *where]
     return None
+
+
+def _orca_tab_flag(handle: str) -> list[str]:
+    """Orca 탭에 그 터미널 하나뿐이면 탭째 닫음(--tab, 안 붙이면 빈 탭이 남음). 분할된 다른 pane 이 있으면 그 pane 만."""
+    out = run(["orca", "terminal", "list", "--json"], timeout=5)
+    try:
+        terms = json.loads(out)["result"]["terminals"] if out else []
+    except (ValueError, KeyError, TypeError):
+        return []
+    tab = next((x.get("tabId") for x in terms if x.get("handle") == handle), None)
+    return ["--tab"] if tab and sum(x.get("tabId") == tab for x in terms) == 1 else []
 
 
 def press(term: adapters.Term, kind: str, choice: str) -> bool:
