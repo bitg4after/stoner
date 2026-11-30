@@ -51,9 +51,14 @@ def required_roots(work_root: Path | None = None) -> list[str]:
     from stoner.git_scan import _common_dir
 
     home = Path.home().resolve()
-    stoner_home = Path(os.path.abspath(store.stoner_home()))
+    stoner_home = store.stoner_home()
+    lexical_stoner_home = Path(os.path.abspath(stoner_home))
     default_stoner_home = home / ".stoner"
-    install_dirs = (stoner_home, stoner_home.resolve(), default_stoner_home, default_stoner_home.resolve())
+    # Resolve the original path too: a symlink followed by ".." can have a different parent.
+    install_dirs = (
+        lexical_stoner_home, lexical_stoner_home.resolve(), stoner_home.resolve(),
+        default_stoner_home, default_stoner_home.resolve(),
+    )
     config = codex_config.config_path()
     protected = [home / ".codex", home / ".claude", home / ".gemini", config.parent, config]
     protected += [Path(os.environ[name]).expanduser()

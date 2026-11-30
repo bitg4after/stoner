@@ -524,6 +524,33 @@ def test_setup_never_grants_protected_work_folder(codex_sandbox_home, monkeypatc
     assert "+network_access = true" not in output
 
 
+@pytest.mark.parametrize("work_subdir", [".", "venv"])
+def test_setup_protects_active_stoner_home_with_symlink_and_parent(codex_sandbox_home, monkeypatch, capsys, work_subdir):
+    from pathlib import Path
+    from stoner import setup, store
+
+    config, _ = codex_sandbox_home
+    active = Path.home() / "active-stoner"
+    (active / "nested").mkdir(parents=True)
+    (active / "data").mkdir()
+    (active / "venv").mkdir()
+    link = Path.home() / "aliases" / "install-link"
+    link.parent.mkdir()
+    link.symlink_to(active / "nested", target_is_directory=True)
+    monkeypatch.setenv("STONER_HOME", str(link / ".."))
+    monkeypatch.setenv("STONER_DB", str(active / "data/stoner.db"))
+    monkeypatch.delenv("STONER_ROOT")
+    assert store.stoner_home().samefile(active)
+    _isolate_setup(monkeypatch)
+
+    setup.setup(str(active / work_subdir), False, False, apply_codex_sandbox=True)
+
+    assert not config.exists()
+    output = capsys.readouterr().out
+    assert "unsafe Codex sandbox path" in output
+    assert "+network_access = true" not in output
+
+
 def _isolate_setup(monkeypatch, *, interactive=False):
     import sys
     from stoner import hooks_install, lifecycle, scanner, setup
