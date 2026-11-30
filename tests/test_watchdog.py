@@ -17,6 +17,10 @@ def calls(monkeypatch):
     monkeypatch.setattr(watchdog, "cmux_unhibernate", lambda s: calls["unhibernate"].append(s) or True)
     monkeypatch.setattr(watchdog, "screen", lambda s: calls["screen"])
     monkeypatch.setattr(watchdog, "locate_surface", lambda s: calls["surface"])
+    calls.update({"orca": None, "orca_screen": "", "orca_typed": []})
+    monkeypatch.setattr(watchdog, "orca_term", lambda s: calls["orca"] and adapters.Term("orca", calls["orca"]))
+    monkeypatch.setattr(watchdog, "orca_screen", lambda term: calls["orca_screen"])
+    monkeypatch.setattr(watchdog, "orca_type", lambda term, text: calls["orca_typed"].append((term.id, text)) or True)
     return calls
 
 
@@ -134,6 +138,24 @@ def test_missing_surface_is_found_by_tty_and_terminal_wake_is_opt_in(conn, calls
     check(conn, 105.0)
     assert conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()[0] == "FOUND"
     assert calls["paste"] == ["FOUND"] and calls["cmux"][0][0] == "FOUND"
+
+
+def test_orca_session_is_typed_into_only_with_wake_terminal_and_busy_screen_waits(conn, calls):
+    """Orca 세션: cmux 알림이 없어 wake_terminal 을 켰을 때만 그 터미널에 고정 문구 입력. 화면이 작업 중이면 판정 안 함."""
+    session(conn, "s1")
+    calls["orca"] = "term_a"
+    calls["orca_screen"] = "✻ Thinking… (esc to interrupt)"
+    send(conn, "s1", 100.0)
+    check(conn, 105.0)
+    assert calls["orca_typed"] == [] and conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 0
+    calls["orca_screen"] = "❯ "
+    check(conn, 106.0)
+    assert calls["orca_typed"] == []                                     # wake_terminal 꺼짐
+    with conn:
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "on")
+    check(conn, 111.0)
+    assert [h for h, _ in calls["orca_typed"]] == ["term_a"] and "stoner inbox" in calls["orca_typed"][0][1]
+    assert "Orca 입력" in conn.execute("SELECT tried FROM watchdog").fetchone()[0]
 
 
 def test_live_session_is_woken_in_tty_tab_not_recorded_surface(conn, calls):

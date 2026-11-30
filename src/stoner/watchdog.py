@@ -31,7 +31,7 @@ _EN = {
     "cmux 잠든 탭 깨움": "woke hibernated cmux tab",
     "cmux 알림": "cmux notice",
     "터미널 입력": "typed into terminal",
-    "herdr 입력": "herdr prompt",
+    "herdr 입력": "herdr prompt", "Orca 입력": "Orca input",
     "깨울 수단 없음": "no way to wake",
     "⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}":
         "⚠️ Session not responding: {name}\n{n} messages ({ids}) not picked up for {ago}\nReason: {reason}\n"
@@ -175,6 +175,25 @@ def cmux_unhibernate(surface: str) -> bool:
                              env=adapters._cmux_env()) is not None
 
 
+def orca_term(s: Session) -> adapters.Term | None:
+    """Orca 터미널에서 도는 세션의 터미널. herdr 안 세션은 바깥 Orca handle 을 물려받아서 herdr 에 있으면 None."""
+    if s.session_id in adapters.herdr_agents():
+        return None
+    handle = adapters.orca_terminal_of(s.pid)
+    return adapters.Term("orca", handle) if handle else None
+
+
+def orca_screen(term: adapters.Term) -> str:
+    from stoner import remote
+    return remote._screen(term)
+
+
+def orca_type(term: adapters.Term, text: str) -> bool:
+    """입력창에 고정 문구를 넣고 보냄. 확인 창이 화면에 보이면 안 보냄 (remote.type_in)."""
+    from stoner import remote
+    return remote.type_in(term, text)
+
+
 # ---------- 판정 ----------
 
 def busy(s: Session, now: float, busy_sec: float, scr: str | None) -> bool:
@@ -236,6 +255,8 @@ def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[
             if info and info.get("agent_status") == "idle" and \
                     run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None:
                 tried.append(t("herdr 입력"))
+            elif not info and not surface and (term := orca_term(s)) and orca_type(term, notice):
+                tried.append(t("Orca 입력"))
     return tried
 
 
@@ -293,7 +314,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             ids = store.live_ids(conn, live)
         alive = store.is_live(live, ids, s.agent, sid, s.ended_at, s.pid)
         surf = locate_surface(s) if alive else None  # 기록된 surface 는 다른 탭일 수 있음
-        scr = screen(surf) if surf else None
+        scr = screen(surf) if surf else (orca_screen(o) if alive and (o := orca_term(s)) else None)
         if alive and busy(s, now, busy_sec, scr):
             continue
         if w is None:
