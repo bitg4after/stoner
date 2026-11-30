@@ -57,6 +57,14 @@ def waiting(conn, session_id: str) -> bool:
                         (session_id,)).fetchone() is not None
 
 
+def codex_approval_wait(conn, session_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) "
+        "WHERE w.session_id = ? AND w.reason = 'permission' AND w.cleared_at IS NULL AND s.agent = 'codex'",
+        (session_id,),
+    ).fetchone() is not None
+
+
 # ---------- 기록·풂 ----------
 
 LATE_SEC = 10        # 푼 뒤 이 안에 온 Notification 은 이미 답한 창의 늦은 알림으로 봄 (async hook 순서 경쟁)
