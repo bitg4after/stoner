@@ -9,12 +9,14 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -316,6 +318,7 @@ DEFAULT_PRINCIPLES_LINE = ("아래는 stoner 기본 dispatcher 원칙이다. 그
 WORK_PROMPT = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
+- stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
 - 결과는 `stoner send --reply <id> "..."` 로 회신
 - 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
@@ -324,6 +327,7 @@ WORK_PROMPT = {
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Check received messages with `stoner inbox` and handle them
+- Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
 - Reply with the result using `stoner send --reply <id> "..."`
 - When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
@@ -1637,6 +1641,8 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                 tm.stage("settings_watch")
                 for fn in (watch, account_watch, remote_flush, run_flush, flush_outbound, flush_peer, flush_net,
                            sync_reactions, rotate_token, bug_flush):
+                    if stop.is_set():
+                        break
                     fn(conn, ch, now)
                     tm.stage(fn.__name__)
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
@@ -1689,9 +1695,34 @@ def keep_awake() -> subprocess.Popen | None:
 
 
 def run(channel: str, once: bool = False) -> None:
-    from stoner import channels
+    from stoner import remote
+
+    def stop_on_sigterm(_signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
     acquire_lock()
-    conn = store.connect()
+    old_sigterm = None
+    try:
+        if threading.current_thread() is threading.main_thread():
+            old_sigterm = signal.signal(signal.SIGTERM, stop_on_sigterm)
+        with closing(store.connect()) as conn:
+            remote.cancel_worker_notices(conn)
+            try:
+                _run_listener(conn, channel, once)
+            finally:
+                remote.cancel_worker_notices(conn)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_sigterm is not None:
+            signal.signal(signal.SIGTERM, old_sigterm)
+        release_lock()
+
+
+def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
+    from stoner import channels
+
     ch = channels.get(channel, conn)
     if once:
         try:
@@ -1712,9 +1743,9 @@ def run(channel: str, once: bool = False) -> None:
     awake = keep_awake()
     stop, wake = threading.Event(), threading.Event()
     worker = threading.Thread(target=_manage_loop, args=(channel, stop, wake), daemon=True)
-    worker.start()
     backoff = 1
     try:
+        worker.start()
         while True:
             try:
                 if step(conn, ch, POLL_TIMEOUT):
@@ -1726,11 +1757,11 @@ def run(channel: str, once: bool = False) -> None:
                     token_conflict_alert(conn, ch, time.time())
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
-    except KeyboardInterrupt:
-        pass
     finally:
         stop.set()
         wake.set()
+        if worker.ident is not None:
+            worker.join()
         if awake:
             awake.terminate()
 

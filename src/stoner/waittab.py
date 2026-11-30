@@ -45,7 +45,6 @@ SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮
 PREFIX = "⏳ "
 CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 TIMEOUT = 3
-DEFER = "defer"  # 사용자가 보고 있는 탭이라 되돌리기를 미룸 (실패로 세지 않고 다음 hook 에서 다시)
 
 
 def enabled(conn) -> bool:
@@ -55,6 +54,14 @@ def enabled(conn) -> bool:
 def waiting(conn, session_id: str) -> bool:
     return conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL",
                         (session_id,)).fetchone() is not None
+
+
+def codex_approval_wait(conn, session_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) "
+        "WHERE w.session_id = ? AND w.reason = 'permission' AND w.cleared_at IS NULL AND s.agent = 'codex'",
+        (session_id,),
+    ).fetchone() is not None
 
 
 # ---------- 기록·풂 ----------
@@ -115,23 +122,19 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
             conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = ?", (now, session_id))
     ok = True
     if mode and target:
-        reason = conn.execute("SELECT reason FROM session_wait WHERE session_id = ?", (session_id,)).fetchone()[0]
-        # 화면은 사용자가 답한 게 확실할 때만 옮김: 프롬프트·질문 답. 권한 승인은 hook 이 없어 도구가 끝날 때(PostToolUse) 풀려서
-        # 몇 분 늦을 수 있음 → 그때는 화면을 옮기지 않음
-        answered = event == "UserPromptSubmit" or (reason == "question" and event in ("PostToolUse", "PostToolUseFailure"))
         ok = _safe(lambda: _locked(lambda: _restore(conn, session_id, mode, target, origin, index, old_title,
-                                                    answered=answered, event=event)))
+                                                    event=event)))
     with conn:
         conn.execute("UPDATE session_wait SET restore_failures = ? WHERE session_id = ?",
-                     (0 if ok is True else max(failures, 1) if ok == DEFER else failures + 1, session_id))
+                     (0 if ok else failures + 1, session_id))
     return True
 
 
 def _safe(fn) -> bool:
-    """fn 결과(None 이면 True, DEFER 는 그대로). 예외는 hook-errors.log 에 남기고 False."""
+    """fn 결과(None 이면 True). 예외는 hook-errors.log 에 남기고 False."""
     try:
         result = fn()
-        return True if result is None else result if result == DEFER else bool(result)
+        return True if result is None else bool(result)
     except Exception:
         import traceback
         from stoner.channels import redact
@@ -199,11 +202,11 @@ def _move(conn, session_id: str) -> None:
 
 
 def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, index: int | None,
-             old_title: str | None, *, answered: bool = True, event: str | None = None) -> bool | str:
-    """되돌렸거나 되돌릴 게 없으면 True, 다시 시도해야 하면 False, 미루면 DEFER."""
+             old_title: str | None, *, event: str | None = None) -> bool:
+    """되돌렸거나 되돌릴 게 없으면 True, 다시 시도해야 하면 False."""
     if mode == "cmux-move":
-        result = _cmux_back(conn, target, origin, index, old_title, answered=answered)
-        _log(f"back {session_id[:8]} surface={target} origin={origin} event={event} answered={answered} -> {result}")
+        result = _cmux_back(conn, target, origin, index, old_title)
+        _log(f"back {session_id[:8]} surface={target} origin={origin} event={event} -> {result}")
         return result
     elif mode == "cmux-title":
         exe = adapters.cmux_cli()
@@ -212,8 +215,8 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
                 ["tab-action", "--tab", target, "--action", "clear-name"]
             run([exe, *args], timeout=TIMEOUT, env=adapters._cmux_env())
     elif mode == "herdr-move":
-        result = _herdr_back(conn, target, origin, old_title, answered=answered)
-        _log(f"back {session_id[:8]} herdr terminal={target} origin={origin} event={event} answered={answered} -> {result}")
+        result = _herdr_back(conn, target, origin, old_title)
+        _log(f"back {session_id[:8]} herdr terminal={target} origin={origin} event={event} -> {result}")
         return result
     elif mode == "herdr-title":
         run(["herdr", "pane", "rename", target, "--clear"], timeout=TIMEOUT)
@@ -283,8 +286,7 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _cmux(exe, "move-tab-to-new-workspace", "--surface", surface, "--title", name, "--focus", "false")
 
 
-def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin_title: str | None,
-               *, answered: bool = True) -> bool | str:
+def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin_title: str | None) -> bool:
     exe = adapters.cmux_cli()
     if not exe:
         return False
@@ -298,8 +300,6 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
     if here.get("title") != wait_workspace(conn):
         return True  # 사용자가 이미 다른 데로 옮김
     viewing = bool(here.get("selected") and s.get("selected_in_pane"))
-    if viewing and not answered:
-        return DEFER  # 보고 있는 탭을 늦게(도구가 끝날 때) 치우면 화면이 튐 → 사용자가 떠나거나 답할 때까지 둠
     rest = [x for x in _surfaces(here) if x.get("id") != surface]
     # 답한 탭을 보고 있었으면: next 는 대기 workspace 의 다음 탭으로, follow·남은 탭 없음은 되돌린 탭을 따라감
     after = store.get_setting(conn, AFTER, "next").strip().lower()
@@ -392,7 +392,7 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
              "--no-focus"], timeout=TIMEOUT)
 
 
-def _herdr_back(conn, terminal: str, origin: str | None, label: str | None, *, answered: bool = True) -> bool | str:
+def _herdr_back(conn, terminal: str, origin: str | None, label: str | None) -> bool:
     state = _herdr_state()
     if not state:
         return False
@@ -404,8 +404,6 @@ def _herdr_back(conn, terminal: str, origin: str | None, label: str | None, *, a
     if not here or here.get("label") != wait_workspace(conn):
         return True  # 사용자가 이미 다른 데로 옮김
     viewing = _herdr_viewing(here, pane)
-    if viewing and not answered:
-        return DEFER
     order = [x for x in tabs if x.get("workspace_id") == here["workspace_id"]]
     rest = [x for x in order if x.get("tab_id") != pane.get("tab_id")]
     nxt = None
