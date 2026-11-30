@@ -8,8 +8,13 @@ stoner 가 기록으로 확인함 (부르는 세션의 말을 믿지 않음):
   - 작업 세션은 끝났을 때만: 그 세션 앞으로 온 handoff 가 모두 끝난 상태(completed·failed·declined)이고 못 받은 메시지가 없음.
     옛 디스패처는 못 받은 메시지를 지금 디스패처로 옮긴 뒤 닫음
   - 쉬고 있을 때만: 프로세스 목록으로 확인한 그 세션의 터미널 화면에 작업 중·확인 창 표시가 없고 최근 hook 활동이 없음
-닫으면 그 탭의 에이전트 프로세스도 끝남. 대화는 남아서 `claude --resume <ID>` (Codex 는 `codex resume <ID>`) 로 다시 열 수 있음."""
+닫으면 그 탭의 에이전트 프로세스도 끝남. 대화는 남아서 `claude --resume <ID>` (Codex 는 `codex resume <ID>`) 로 다시 열 수 있음.
+끝난 작업 세션은 감시기가 자동으로도 닫음 (close_done, work_close_sec): 위 조건에 더해 끝난 뒤 그만큼 활동이 없고
+응답 대기·마지막 글의 질문·커밋 안 한 변경이 없을 때만."""
+import os
+import re
 import sqlite3
+import subprocess
 
 from stoner import adapters, i18n, store, watchdog
 
@@ -29,6 +34,11 @@ _EN = {
         "not idle, or its screen cannot be checked (working, at a prompt, or active within {sec}s)",
     "터미널 닫기 실패": "closing the terminal failed",
     "닫음 (다시 열기: {cmd})": "closed (reopen: {cmd})",
+    "끝난 일 없음": "no finished work",
+    "끝난 뒤 {sec}초가 안 지남": "less than {sec}s since it finished",
+    "응답 대기 중": "waiting for a response",
+    "마지막 글이 질문으로 끝남": "its last message ends with a question",
+    "커밋 안 한 변경 있음: {path}": "uncommitted changes: {path}",
 }
 t = i18n.translator(_EN)
 
@@ -40,6 +50,31 @@ def record_work(conn: sqlite3.Connection, session_id: str, now: float) -> None:
     """`--to new` 로 띄운 작업 세션 기록 (ingress.handoff_new). 커밋은 부른 쪽."""
     conn.execute("DELETE FROM spawned_work WHERE spawned_at < ?", (now - WORK_KEEP_SEC,))
     conn.execute("INSERT OR REPLACE INTO spawned_work (session_id, spawned_at) VALUES (?, ?)", (session_id, now))
+
+
+BACKFILL_KEY = "spawned_work_backfilled"
+BACKFILL_SEC = 30.0  # handoff 를 만든 뒤 이 안에 시작한 세션만 --to new 로 띄운 것으로 봄
+
+
+def backfill_work(conn: sqlite3.Connection, now: float) -> int:
+    """spawned_work 가 없던 버전에서 --to new 로 띄운 세션을 한 번만 채워 넣음. 넣은 수.
+    dispatcher 가 보낸 handoff 가 그 세션이 시작하기 전에 만들어졌고 BACKFILL_SEC 안에 세션이 시작된 경우만 —
+    아직 없는 세션 주소로 보내는 것은 --to new 뿐이라 사용자가 연 세션은 들어가지 않음."""
+    if store.get_setting(conn, BACKFILL_KEY, ""):
+        return 0
+    from stoner import mailbox
+    # 디스패처 기록은 띄울 때 ID 로 남고 메시지 발신자는 이어진 세션 ID 로 바뀌므로 둘 다 봄
+    ids = {r[0] for r in conn.execute(mailbox.DISPATCHERS)}
+    ids |= {store.resolve_session(conn, sid) for sid in ids}
+    with conn:
+        n = conn.execute(
+            "INSERT OR IGNORE INTO spawned_work (session_id, spawned_at) "
+            "SELECT m.to_value, MIN(m.created_at) FROM message m JOIN agent_session a ON a.session_id = m.to_value "
+            f"WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.sender IN ({','.join('?' * len(ids))}) "
+            "AND a.started_at >= m.created_at AND a.started_at <= m.created_at + ? AND m.created_at >= ? "
+            "GROUP BY m.to_value", (*ids, BACKFILL_SEC, now - WORK_KEEP_SEC)).rowcount
+        store.set_setting(conn, BACKFILL_KEY, repr(now))
+    return n
 
 
 TABLES = {"work": "spawned_work", "dispatcher": "spawned_session"}
@@ -134,3 +169,89 @@ def close_ref(conn: sqlite3.Connection, ref: str, now: float, live=None) -> tupl
         return False, ref, t("세션 ID 앞부분이 여러 세션과 맞음") if found else t("모르는 세션")
     ok, text = close(conn, found[0], now, live)
     return ok, remote._name(conn, found[0]), text
+
+
+FINISHED_STATES = ("completed", "failed", "declined")
+# 마지막 글이 이렇게 끝나면 사용자에게 물은 것으로 봄 (틀려도 안 닫는 쪽으로만 틀림)
+QUESTION_END = re.compile(r"(\?|？|까요)[\s*_.)!]*$")
+
+
+def _done_at(conn: sqlite3.Connection, sid: str) -> float | None:
+    """그 세션에 넘긴 일이 마지막으로 끝난(ack) 시각. 끝난 일이 없으면 None."""
+    row = conn.execute(
+        "SELECT MAX(d.acked_at) FROM message m JOIN delivery d ON d.message_id = m.id AND d.session_id = ?1 "
+        f"WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.to_value = ?1 "
+        f"AND m.state IN ({','.join('?' * len(FINISHED_STATES))})", (sid, *FINISHED_STATES)).fetchone()
+    return row[0] if row else None
+
+
+def _asks(conn: sqlite3.Connection, sid: str) -> bool:
+    """마지막 assistant 글이 질문으로 끝나는지. Claude 대화 기록을 못 읽으면 물은 것으로 봄. Codex 는 기록 형식이 달라 안 봄."""
+    from stoner import account, remote
+    row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if row and row[0] == "codex":
+        return False
+    path = account.transcript_of(sid)
+    if not path:
+        return True
+    return bool(QUESTION_END.search(remote.last_assistant_text(path).strip()))
+
+
+def _git(path: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, timeout=10, check=False)
+
+
+def _dirty(conn: sqlite3.Connection, sid: str) -> str | None:
+    """그 세션이 작업한 worktree·시작 폴더 가운데 커밋 안 한 변경이 있는 곳 (확인 실패도 변경으로 봄). 없으면 None.
+    읽기만 한 worktree(worked_at 없음)·없어진 폴더·작업 폴더가 아닌 곳(bare 저장소 루트 등)은 건너뜀.
+    기준 checkout(worktree.is_base — prod·main 등 여러 세션이 같이 씀)은 추적 안 하는 파일은 안 보고 수정된 추적 파일만 봄."""
+    paths = [r[0] for r in conn.execute(
+        "SELECT worktree_path FROM session_worktree WHERE session_id = ? AND worked_at IS NOT NULL", (sid,))]
+    row = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    paths += [row[0]] if row and row[0] else []
+    for path in dict.fromkeys(paths):
+        if not os.path.isdir(path):
+            continue
+        try:
+            if _git(path, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":  # bare 루트는 0 + false
+                continue
+            base = conn.execute("SELECT is_base FROM worktree WHERE path = ?", (path,)).fetchone()
+            r = _git(path, "status", "--porcelain", *(["--untracked-files=no"] if base and base[0] else []))
+        except (OSError, subprocess.SubprocessError):
+            return path
+        if r.returncode != 0 or r.stdout.strip():
+            return path
+    return None
+
+
+def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | None:
+    """끝난 작업 세션을 자동으로 닫아도 되는지 (close 의 판정 앞에 더 보는 것). 안 되면 이유, 되면 None."""
+    done = _done_at(conn, sid)
+    if done is None:
+        return t("끝난 일 없음")
+    row = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if now - max(done, row[0] if row else 0) < wait:  # 끝난 뒤에 사용자가 이어 쓰면 그때부터 다시 셈
+        return t("끝난 뒤 {sec}초가 안 지남", sec=int(wait))
+    from stoner import waittab
+    if waittab.waiting(conn, sid):
+        return t("응답 대기 중")
+    if _asks(conn, sid):
+        return t("마지막 글이 질문으로 끝남")
+    path = _dirty(conn, sid)
+    if path:
+        return t("커밋 안 한 변경 있음: {path}", path=path)
+    return None
+
+
+def close_done(conn: sqlite3.Connection, now: float, wait: float, live=None) -> list[str]:
+    """끝난 작업 세션(spawned_work) 가운데 wait 초 넘게 쉬고 있는 세션의 탭을 닫음 (감시기 회차, failover.close_done).
+    ready 를 통과한 세션만 close 로 넘김 — 띄운 기록·끝나지 않은 일·못 받은 메시지·쉬는 화면은 close 가 봄. 닫은 세션 ID."""
+    from stoner import agents
+    closed = []
+    for (sid,) in conn.execute("SELECT session_id FROM spawned_work WHERE closed_at IS NULL ORDER BY spawned_at").fetchall():
+        if ready(conn, sid, now, wait) is not None:
+            continue
+        live = agents.live_sessions() if live is None else live
+        if close(conn, sid, now, live)[0]:
+            closed.append(sid)
+    return closed

@@ -620,6 +620,8 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
         conn.execute(f"UPDATE OR IGNORE {table} SET session_id = ? WHERE session_id = ?", (new, old))
     for table in ("session_worktree", "session_pr", "delivery"):
         conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (old,))
+    # --to new 로 띄운 기록도 이어진 세션으로 (안 옮기면 /clear 등으로 ID 가 바뀐 작업 세션은 stoner close 가 못 닫음)
+    conn.execute("UPDATE OR IGNORE spawned_work SET session_id = ? WHERE session_id = ?", (new, old))
     conn.execute("UPDATE message SET sender = ? WHERE sender = ?", (new, old))
     conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (new, old))
     conn.execute(
