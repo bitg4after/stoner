@@ -204,7 +204,7 @@ def expired_approvals(now: float) -> list[str]:
 
 
 def close_tabs(paths: list[Path], apply: bool, short) -> None:
-    """지운(dry-run 이면 지울) worktree 에 붙은 herdr pane·cmux surface 를 보여 주고 apply 면 닫음."""
+    """지운(dry-run 이면 지울) worktree 에 붙은 herdr pane·cmux surface·Orca 터미널을 보여 주고 apply 면 닫음."""
     from stoner import worktree_tabs as tabs
     found = tabs.find(paths)
     if not found:
