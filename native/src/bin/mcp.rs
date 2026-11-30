@@ -315,15 +315,8 @@ fn ack(conn: &Connection, a: &Args, now: f64, en: bool, states: &[String]) -> R<
         "UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?",
         params![now, id, sid],
     )?;
-    if let Some(state) = state {
-        tx.execute(
-            "UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'",
-            params![state, id],
-        )?;
-    }
     tx.commit()?;
-    Ok(text::text("mcp.acked", en, &[("id", id)])
-        + &state.map_or(String::new(), |s| format!(" → {s}")))
+    Ok(text::text("mcp.acked", en, &[("id", id)]))
 }
 
 // ---------- memo ----------
