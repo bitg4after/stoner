@@ -352,6 +352,41 @@ def test_set_only_by_owner_dispatcher_or_terminal(conn):
     assert tasks.update(conn, tid, NOW, state="done").state == "done"  # 터미널의 사용자
 
 
+def continued_dispatcher(conn) -> str:
+    """role 기록은 옛 ID 에 남고 dispatcher 는 이어진 새 세션 ID 로 일함 (fork·resume 으로 합쳐진 경우)."""
+    old, new = "c" * 8 + "-0000-0000-0000-000000000004", "f" * 8 + "-0000-0000-0000-000000000005"
+    with conn:
+        conn.execute("DELETE FROM spawned_session")
+        for sid in (old, new):
+            store.insert_session(conn, sid, "claude", "1", "", "/tmp", None, NOW - 900)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, 1.0)", (old,))
+        store.merge_session(conn, old, new, NOW - 800)
+    return new
+
+
+def test_continued_dispatcher_can_set_and_hand_off(conn):
+    disp = continued_dispatcher(conn)
+    with conn:
+        tid = tasks.add(conn, "WORK 의 일", NOW, owner=WORK)
+    assert tasks.update(conn, tid, NOW, owner=OTHER, caller=disp).owner == OTHER
+    with pytest.raises(ValueError):
+        tasks.update(conn, tid, NOW, state="done", caller=WORK)  # 이제 남의 일
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=disp, to_type="session", to_value=WORK, body="터미널 요청", now=NOW)
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 2
+
+
+def test_continued_dispatcher_channel_handoff_creates_task(conn):
+    disp = continued_dispatcher(conn)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=disp,
+                           body="요청", now=NOW - 600, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', 'T1:x', 'T1', 'U1', '요청', 'routed', ?, ?)", (mid, NOW - 600))
+    handoff(conn, mid, sender=disp)
+    assert only(conn).source_id == mid
+
+
 def test_add_duplicate_source_is_a_clean_error(conn):
     src = channel_request(conn)
     handoff(conn, src)

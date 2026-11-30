@@ -180,15 +180,22 @@ pub fn user_request(
         return Ok(None);
     }
     let me = crate::db::resolve_session(conn, sender)?;
-    let dispatcher = conn
-        .query_row(
-            "SELECT 1 FROM (SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role \
-             WHERE role = 'dispatcher') WHERE session_id IN (?, ?)",
-            params![sender, me],
-            |_| Ok(()),
-        )
-        .optional()?;
-    if dispatcher.is_none() {
+    // 기록이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher (mailbox.is_dispatcher 와 같음)
+    let recorded: Vec<String> = conn
+        .prepare(
+            "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role \
+             WHERE role = 'dispatcher'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut dispatcher = false;
+    for d in &recorded {
+        if crate::db::resolve_session(conn, d)? == me {
+            dispatcher = true;
+            break;
+        }
+    }
+    if !dispatcher {
         return Ok(None);
     }
     for r in refs {

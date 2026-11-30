@@ -362,6 +362,12 @@ USER_TEXT_MAX = 500
 DISPATCHERS = "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role WHERE role = 'dispatcher'"
 
 
+def is_dispatcher(conn, sid: str) -> bool:
+    """기록(spawned_session·session_role)이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher 로 봄."""
+    me = store.resolve_session(conn, sid)
+    return any(store.resolve_session(conn, d) == me for (d,) in conn.execute(DISPATCHERS))
+
+
 def user_request(conn: sqlite3.Connection, m: Message) -> tuple[str, str, str] | None:
     """dispatcher 가 넘긴 handoff 의 refs(`#<id>`) 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문).
     DB 기록으로만 판정 (본문 글은 안 봄): 보낸 쪽이 dispatcher, 원 메시지가 external:<채널> 발신이고 받은 쪽이 그 dispatcher,
@@ -375,7 +381,7 @@ def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] |
     if kind != "handoff" or not refs:
         return None
     me = store.resolve_session(conn, sender)
-    if not conn.execute(f"SELECT 1 FROM ({DISPATCHERS}) WHERE session_id IN (?, ?)", (sender, me)).fetchone():
+    if not is_dispatcher(conn, sender):
         return None
     from stoner import ingress
     for ref in refs:
