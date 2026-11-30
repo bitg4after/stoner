@@ -375,11 +375,14 @@ def from_channel(conn, sid: str) -> bool:
     role = ingress.get_role(conn)
     if role and role.session_id in ids:
         return True
-    dispatchers = "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role"
+    rows = [d for (d,) in conn.execute("SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role")]
+    dispatchers = set(rows) | {store.resolve_session(conn, d) for d in rows}  # 기록이 옛 ID 에 남은 이어진 세션까지
+    if dispatchers & set(ids):
+        return True
     return conn.execute(
         "SELECT 1 FROM delivery d JOIN message m ON m.id = d.message_id WHERE d.session_id IN (?, ?) "
-        f"AND (m.sender LIKE 'external:%' OR m.sender IN ({dispatchers})) LIMIT 1", ids).fetchone() is not None \
-        or conn.execute(f"SELECT 1 FROM ({dispatchers}) WHERE session_id IN (?, ?)", ids).fetchone() is not None
+        f"AND (m.sender LIKE 'external:%' OR m.sender IN ({','.join('?' * len(dispatchers))})) LIMIT 1",
+        (*ids, *dispatchers)).fetchone() is not None
 
 
 def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
