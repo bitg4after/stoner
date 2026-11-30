@@ -26,6 +26,9 @@ _EN = {
     "쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)":
         "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
+    "Codex 승인 대기 — /pending 으로 확인": "waiting for Codex approval — see /pending",
+    "Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음": "Codex is busy — it can pick up messages at the next hook",
+    "⏳ {name}: #{id} · {reason}": "⏳ {name}: #{id} · {reason}",
     "cmux 탭 찾음": "found cmux tab",
     "codex queue": "codex queue",
     "cmux 잠든 탭 깨움": "woke hibernated cmux tab",
@@ -222,6 +225,11 @@ def reason(s: Session, alive: bool, now: float) -> str:
     return t("쉬는 중, 알림을 안 읽음")
 
 
+def codex_approval_wait(conn, sid: str) -> bool:
+    return conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND reason = 'permission' "
+                        "AND cleared_at IS NULL", (sid,)).fetchone() is not None
+
+
 def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[str]:
     """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
@@ -282,11 +290,13 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
     wake_sec, alert_sec, stall_sec, busy_sec = (setting(conn, k) for k in SETTINGS)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)
-    for sid, since, alerted_at in conn.execute("SELECT ref, since, alerted_at FROM watchdog WHERE kind = 'wake'").fetchall():
+    for sid, since, alerted_at in conn.execute(
+            "SELECT ref, MIN(since), MAX(alerted_at) FROM watchdog WHERE kind IN ('wake', 'approval-wait') GROUP BY ref"
+    ).fetchall():
         if sid in pending or sid in exclude:
             continue
         with conn:
-            conn.execute("DELETE FROM watchdog WHERE kind = 'wake' AND ref = ?", (sid,))
+            conn.execute("DELETE FROM watchdog WHERE kind IN ('wake', 'approval-wait') AND ref = ?", (sid,))
         took = conn.execute("SELECT 1 FROM delivery WHERE session_id = ? AND delivered_at >= ?", (sid, since)).fetchone()
         if alerted_at and took and (s := load_session(conn, sid)):  # 만료로 빠진 것은 회복이 아님
             alerts.append(Alert(t("✅ {name} 가 메시지를 가져감", name=s.name), None))
@@ -298,21 +308,34 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         s = load_session(conn, sid)
         if not s or s.continued_in:
             continue
-        w = _watch(conn, "wake", sid)
-        if w and w[3]:
-            if msgs[-1][1] <= w[3]:
-                continue  # 이미 알림
-            # 알린 뒤 새 메시지가 옴 → 처음부터 다시 깨우기·알림 (옛 메시지가 남아 있어도 세션 단위로 막지 않음)
-            with conn:
-                conn.execute("UPDATE watchdog SET attempts = 0, attempt_at = NULL, alerted_at = NULL, tried = NULL "
-                             "WHERE kind = 'wake' AND ref = ?", (sid,))
-            w = (w[0], 0, None, None, None)
         if ids is None:
             if live is None:
                 from stoner import agents
                 live = agents.live_sessions()
             ids = store.live_ids(conn, live)
         alive = store.is_live(live, ids, s.agent, sid, s.ended_at, s.pid)
+        approval = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
+        if approval:
+            prior = _watch(conn, "approval-wait", sid)
+            if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
+                text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
+                         reason=t("Codex 승인 대기 — /pending 으로 확인"))
+                with conn:
+                    conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) "
+                                 "VALUES ('approval-wait', ?, ?, 0, ?) "
+                                 "ON CONFLICT(kind, ref) DO UPDATE SET alerted_at = excluded.alerted_at",
+                                 (sid, oldest, now))
+                    _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
+                alerts.append(Alert(text, msgs[0][0]))
+            continue
+        w = _watch(conn, "wake", sid)
+        if w and w[3] and w[1] >= WAKES:
+            if msgs[-1][1] <= w[3]:
+                continue
+            with conn:
+                conn.execute("UPDATE watchdog SET attempts = 0, attempt_at = NULL, alerted_at = NULL, tried = NULL "
+                             "WHERE kind = 'wake' AND ref = ?", (sid,))
+            w = (w[0], 0, None, None, None)
         surf = locate_surface(s) if alive else None  # 기록된 surface 는 다른 탭일 수 있음
         scr = screen(surf) if surf else (orca_screen(o) if alive and (o := orca_term(s)) else None)
         if alive and busy(s, now, busy_sec, scr):
@@ -353,11 +376,11 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
         alerts.append(Alert(text, msgs[0][0]))
     if stall_sec > 0:
-        alerts.extend(_stalled(conn, now, stall_sec, exclude))
+        alerts.extend(_stalled(conn, now, stall_sec, busy_sec, exclude))
     return alerts
 
 
-def _stalled(conn, now: float, stall_sec: float, exclude) -> list[Alert]:
+def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude) -> list[Alert]:
     """전달됐는데 확인(ack)·답·상태 변경이 없는 handoff. 메시지마다 한 번."""
     rows = conn.execute(
         "SELECT m.id, m.to_value, d.delivered_at FROM message m "
@@ -374,6 +397,14 @@ def _stalled(conn, now: float, stall_sec: float, exclude) -> list[Alert]:
         s = load_session(conn, sid)
         text = t("⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음", name=s.name if s else sid[:8], id=mid,
                  min=int((now - delivered) // 60))
+        if s and s.agent == "codex" and s.ended_at is None and not s.continued_in:
+            if codex_approval_wait(conn, sid):
+                status = t("Codex 승인 대기 — /pending 으로 확인")
+            else:
+                surf = locate_surface(s)
+                status = (t("Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음")
+                          if busy(s, now, busy_sec, screen(surf) if surf else None) else reason(s, True, now))
+            text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=mid, reason=status)
         with conn:
             conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES ('stall', ?, ?, 0, ?)",
                          (mid, delivered, now))

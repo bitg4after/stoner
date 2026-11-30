@@ -299,6 +299,26 @@ def test_grant_button_allows_and_auto_allows_same_kind(wt, env):
     assert "git log -3 src/b.py" in grant.channel_command(conn, "log", time.time())
 
 
+def test_codex_uses_explicit_grants_at_permission_request(wt, env):
+    conn, _ = env
+    initial, _, _ = _away(conn, wt)
+    assert initial == {"behavior": "allow"}
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        conn.execute("DELETE FROM session_wait WHERE session_id = 's1'")
+    payload = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+               "cwd": str(wt), "tool_input": {"command": "git log -3 src/b.py"}}
+    out = remote.handle_hook("codex", payload, time.time(),
+                             sleep=lambda _: pytest.fail("a matching grant should answer the prompt immediately"))
+    assert json.loads(out)["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert conn.execute("SELECT COUNT(*) FROM remote_ask").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)
+
+    with conn:
+        store.set_setting(conn, remote.AWAY, "off")
+    assert remote.handle_hook("codex", payload, time.time()) is None
+
+
 def test_no_auto_allow_when_the_audit_log_cannot_be_written(wt, env):
     conn, calls = env
     _away(conn, wt)

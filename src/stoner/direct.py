@@ -6,7 +6,7 @@
 버튼 누른 사람의 허용 여부는 ingress.route 가 먼저 판정함."""
 import json
 
-from stoner import i18n, mailbox, remote, store
+from stoner import i18n, mailbox, remote, store, waittab
 
 _EN = {
     "🔗 {name} 와 직접 대화": "🔗 Talk to {name} directly",
@@ -22,6 +22,7 @@ _EN = {
     "그 세션이 끝남": "That session has ended",
     "⏹ 중단 키(Esc) 보냄 → {name}": "⏹ Sent stop (Esc) → {name}",
     "중단 키 보냄": "Stop sent",
+    "Codex 승인 대기 — Codex 창에서 응답": "Codex is waiting for approval. Respond in the Codex prompt.",
     "→ {name} (직접 연결)": "→ {name} (direct)",
     "연결된 세션 {name} 이 끝나서 연결을 풀고 dispatcher 로 보냄": "Linked session {name} ended; unlinked and sent to the dispatcher",
     "이 대화 버튼": "Buttons for this conversation",
@@ -94,7 +95,8 @@ def buttons_for(conn, channel: str, thread_ref: str, sender: str, reply_to: str 
     """채널 회신에 붙일 버튼 줄. 연결된 대화면 [중단][dispatcher 로], 아니면 후보 세션마다 [직접 대화]."""
     sid = linked(conn, channel, thread_ref)
     if sid:
-        row = [(t("⏹ 중단"), f"{STOP}:{sid}")] if remote._surface(conn, sid) else []
+        row = ([(t("⏹ 중단"), f"{STOP}:{sid}")]
+               if not waittab.codex_approval_wait(conn, sid) and remote._surface(conn, sid) else [])
         return [row + [(t("↩ dispatcher 로"), f"{UNLINK}:")]]
     return [[(t("🔗 {name} 와 직접 대화", name=remote._name(conn, s))[:60], f"{LINK}:{s}")]
             for s in candidates(conn, sender, reply_to, dispatcher)]
@@ -136,6 +138,8 @@ def answer_button(conn, channel: str, thread_ref: str, data: str, now: float
         surface = remote._surface(conn, sid)
         if not surface:
             return remote.t("세션 터미널을 모름"), None, None, []
+        if waittab.codex_approval_wait(conn, sid):
+            return t("Codex 승인 대기 — Codex 창에서 응답"), None, None, []
         if not remote.escape(surface):
             return remote.t("키 입력 실패"), None, None, []
         return t("중단 키 보냄"), None, t("⏹ 중단 키(Esc) 보냄 → {name}", name=name), []

@@ -917,6 +917,18 @@ def test_auto_deny_still_works_after_listen_expired_the_buttons(env, monkeypatch
     assert failover.auto_deny(env["conn"], env["ch"], T0 + 10 * MIN, log=lambda *_: None) and len(pressed) == 1
 
 
+def test_auto_deny_ignores_worker_status_notice_after_dispatcher_role_change(env, monkeypatch):
+    from stoner import remote
+
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    ask(conn, "disp", T0)
+    with conn:
+        conn.execute("UPDATE remote_ask SET mode = ?", (remote.CODEX_WORKER,))
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda *_: pytest.fail("worker notices must never send Esc"))
+    assert not failover.auto_deny(conn, ch, T0 + 10 * MIN)
+
+
 def test_reissued_prompt_keeps_original_open_time(env):
     """버튼을 다시 발급해도 창이 열린 시각은 처음 시각 (교체 판단이 늦어지지 않게)."""
     conn = env["conn"]

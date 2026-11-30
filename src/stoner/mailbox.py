@@ -1,5 +1,6 @@
 """stoner message v1 우편함. 규격은 docs/spec/message-v1.md."""
 import json
+import re
 import secrets
 import sqlite3
 from dataclasses import dataclass
@@ -329,7 +330,15 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
     if state:
         if state not in HANDOFF_STATES:
             raise ValueError(state)
-        conn.execute("UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'", (state, message_id))
+        # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
+        tracked = conn.execute(
+            "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
+            "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
+        ).fetchone()
+        if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
+            return
+        conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
+                     (state, now, message_id))
         from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
         tasks.on_ack(conn, message_id, session_id, state, now)
 
@@ -362,6 +371,7 @@ def user_request(conn: sqlite3.Connection, m: Message) -> tuple[str, str, str] |
 
 
 def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] | None:
+    """Match a stored channel reference. The sender and references are caller-supplied, not credentials."""
     if kind != "handoff" or not refs:
         return None
     me = store.resolve_session(conn, sender)
@@ -386,8 +396,29 @@ def user_mark(conn: sqlite3.Connection, m: Message) -> tuple[str, str] | None:
     if not req:
         return None
     cut = "…" if len(req[2]) > USER_TEXT_MAX else ""  # 따옴표 밖이라 사용자가 쓴 … 와 구분됨
+    quoted = _quote_line(req[2][:USER_TEXT_MAX])
     return (" · " + shared.text("mailbox.user_request", channel=req[0], id=req[1]),
-            shared.text("mailbox.user_text", text=json.dumps(req[2][:USER_TEXT_MAX], ensure_ascii=False) + cut))
+            shared.text("mailbox.user_text", text=quoted + cut))
+
+
+def display_line(value: str) -> str:
+    return " ".join(value.splitlines())
+
+
+def _quote_line(value: str) -> str:
+    quoted = json.dumps(value, ensure_ascii=False)
+    for char in "\x85\u2028\u2029":
+        quoted = quoted.replace(char, f"\\u{ord(char):04x}")
+    return quoted
+
+
+def display_sender(sender: str) -> str:
+    return sender if re.fullmatch(r"[A-Za-z0-9_:.@+-]+", sender) else _quote_line(sender)
+
+
+def metadata_lines(ticket_key: str | None, subject: str | None) -> list[str]:
+    return [f"    {label}: {display_line(value)}"
+            for label, value in (("ticket", ticket_key), ("subject", subject)) if value]
 
 
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
@@ -398,17 +429,14 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
         shared.text("mailbox.header", n=len(messages)),
     ]
     for m in messages:
-        head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {m.sender}"
-        if m.ticket_key:
-            head += f" · {m.ticket_key}"
-        if m.subject:
-            head += f" · {m.subject}"
+        head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {display_sender(m.sender)}"
         mark = user_mark(conn, m) if conn is not None else None
         lines.append(head + mark[0] if mark else head)
         if mark:
             lines.append(mark[1])
+        lines.extend(metadata_lines(m.ticket_key, m.subject))
         lines.extend(f"    {line}" for line in m.body.splitlines())
         if m.refs:
-            lines.append(f"    refs: {', '.join(m.refs)}")
+            lines.append(f"    refs: {display_line(', '.join(m.refs))}")
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

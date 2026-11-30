@@ -1037,13 +1037,12 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
 
 
 def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
-    task = tasks.get(conn, int(ref))
-    if not task:
+    row = tasks.detail(conn, int(ref), now)
+    if not row:
         return t("할 일 #{ref}", ref=ref), [t("기록 없음")]
-    open_rows, done_rows = tasks.board(conn, now)
-    row = next((r for r in open_rows + done_rows if r.task.id == task.id), None)
-    state = row.shown_state if row else task.state
-    owner_title = row.owner_title if row else None
+    task = row.task
+    state = row.shown_state
+    owner_title = row.owner_title
 
     def body(text: str) -> list[str]:
         return [x for raw in text.splitlines() for x in (memo.wrap("  " + raw, cols, "    ") if cols else ["  " + raw])]
@@ -1056,13 +1055,10 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     else:
         lines.append(t("맡은 세션   없음"))
     lines.append(t("다음 할 일  {text}", text=task.next_step or "-"))
-    # 원 요청: 채널 원문 → handoff 본문. 마지막 회신: 그 요청·handoff 에 온 마지막 답장 전문 (없으면 할 일표의 한 줄)
     req = tasks._channel_request(conn, task.source_id) if task.source_id else None
     origin = req[2] if req else next(iter(conn.execute(
         "SELECT body FROM message WHERE id IN (?, ?) ORDER BY created_at LIMIT 1", (task.source_id, task.handoff_id))), [None])[0]
-    reply = next(iter(conn.execute(
-        "SELECT body FROM message WHERE kind = 'reply' AND reply_to IN (?, ?) ORDER BY created_at DESC LIMIT 1",
-        (task.source_id, task.handoff_id))), [task.note])[0]
+    reply = row.reply
     lines += ["", heading(t("원 요청"))] + (body(origin) if origin else [t("  없음")])
     lines += ["", heading(t("마지막 회신"))] + (body(reply) if reply else [t("  없음")])
     lines += ["", t("원 메시지 #{source}  ·  handoff #{handoff}", source=task.source_id or "-", handoff=task.handoff_id or "-")]

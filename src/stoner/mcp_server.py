@@ -158,10 +158,17 @@ def call(name: str, args: dict) -> str:
             if not sid:
                 return t("mcp.session_required")
             items = mailbox.inbox(conn, sid)
-            marks = {m.id: f"{mk[0]}\n{mk[1]}" for m, _, _ in items if (mk := mailbox.user_mark(conn, m))}
-            return "\n".join(
-                f"#{m.id} [{m.kind}/{m.state}] {t('mcp.read') if acked else t('mcp.unread')} from {m.sender} · "
-                f"{m.subject or ''}{marks.get(m.id, '')}\n    {m.body}" for m, _, acked in items) or t("mcp.inbox_empty")
+            lines = []
+            for m, _, acked in items:
+                state = t("mcp.read") if acked else t("mcp.unread")
+                head = f"#{m.id} [{m.kind}/{m.state}] {state} from {mailbox.display_sender(m.sender)}"
+                mark = mailbox.user_mark(conn, m)
+                lines.append(head + mark[0] if mark else head)
+                if mark:
+                    lines.append(mark[1])
+                lines.extend(mailbox.metadata_lines(None, m.subject))
+                lines.extend(f"    {line}" for line in m.body.splitlines())
+            return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":
             from stoner import bugreport
             return bugreport.agent_draft(args.get("description", ""), args.get("incident"), _session(args))
