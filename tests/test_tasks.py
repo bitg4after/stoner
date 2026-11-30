@@ -437,24 +437,55 @@ def test_board_recovers_a_completed_handoff_from_its_recipient_ack(conn):
     assert tasks.board(conn, NOW)[0][0].shown_state == "review"
 
 
-def test_board_recovers_legacy_continued_handoff_after_dispatcher_reply(conn):
-    source = channel_request(conn)
-    mid = handoff(conn, source, to=OTHER)
+@pytest.fixture
+def legacy_handoff(conn):
+    """Build the records and schema left by the old Codex handoff path."""
+    launch = "legacy-launch"
+    handoff_at = NOW - 3 * tasks.RECENT_DONE_SEC
+    source = channel_request(conn, now=handoff_at - 100)
+    mid = handoff(conn, source, to=launch, now=handoff_at)
     with conn:
-        assert store.merge_session(conn, OTHER, WORK, NOW - 450)
-        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 400)
-        conn.execute("UPDATE message SET state = 'completed' WHERE id = ?", (mid,))
-        mailbox.ack(conn, mid, WORK, NOW - 300)
-        conn.execute("UPDATE task SET owner = ?, note = ?, updated_at = ? WHERE handoff_id = ?",
-                     (OTHER, "Later dispatcher reply", NOW - 200, mid))
+        store.reserve_codex_launch(conn, launch, "/tmp", handoff_at + 1)
+        store.claim_codex_launch(conn, launch, WORK, "/tmp", handoff_at + 2)
+        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 2 * tasks.RECENT_DONE_SEC)
+        mailbox.ack(conn, mid, WORK, NOW - 200, "completed")
+        conn.execute("UPDATE task SET owner = ?, state = 'working', updated_at = ?, done_at = NULL",
+                     (launch, handoff_at))
+        conn.execute("ALTER TABLE message DROP COLUMN state_ack_at")
+        conn.execute("ALTER TABLE task DROP COLUMN manual_state_at")
+        conn.execute("ALTER TABLE task DROP COLUMN title_origin")
+        conn.execute("PRAGMA user_version = 1")
+    return mid
 
-    opened, done = tasks.board(conn, NOW)
-    assert not opened
-    assert [(row.task.state, row.task.done_at) for row in done] == [("done", NOW - 400)]
+
+@pytest.mark.parametrize("later_activity", ["manual reopen", "dispatcher reply"])
+def test_board_preserves_legacy_working_state_after_later_activity(conn, legacy_handoff, later_activity):
     with conn:
-        tasks.update(conn, source, NOW - 50, state="working")
-        mailbox.ack(conn, mid, WORK, NOW - 30)
-    assert tasks.board(conn, NOW)[0][0].shown_state == "working"
+        conn.execute("UPDATE task SET state = 'working', updated_at = ?, note = ?",
+                     (NOW - 100, later_activity if later_activity == "dispatcher reply" else None))
+    with store.connect() as migrated:
+        # An ordinary read after the legacy task changed cannot prove a state transition.
+        mailbox.ack(migrated, legacy_handoff, WORK, NOW - 50)
+        opened, done = tasks.board(migrated, NOW)
+        assert not done
+        assert [row.shown_state for row in opened] == ["working"]
+
+
+def test_board_includes_legacy_completion_after_old_delivery(conn, legacy_handoff):
+    with store.connect() as migrated:
+        opened, done = tasks.board(migrated, NOW)
+        assert not opened
+        [row] = done
+        assert row.task.state == "done"
+        assert row.task.done_at is None
+        assert row.done_by == NOW - 200
+        assert "3분 전까지" in tasks.render(migrated, NOW)
+        assert any("3분 전까지" in item.text for item in top.task_section(migrated, NOW).items)
+        _, detail = top._task_detail(migrated, str(row.task.id), NOW)
+        assert any(isinstance(line, str) and "끝남 3분 전까지" in line for line in detail)
+        [item] = json.loads(tasks.as_json(migrated, NOW))["recent_done"]
+        assert item["done_at"] is None and item["done_by"] == NOW - 200
+        assert tasks.board(migrated, NOW + tasks.RECENT_DONE_SEC) == ([], [])
 
 
 @pytest.mark.parametrize("agent", ["codex", "claude"])
