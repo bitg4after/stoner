@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### 추가
+- `stoner top` 요청 할 일표: 맨 위 탭 "할 일 N" (top 을 켜면 먼저 열림) 에 `stoner task` 할 일표를 상태별(사용자 응답 대기 · 작업 중 · 리뷰 · 다른 세션 대기 · 최근 끝남)로 묶어 보여 줌. 줄마다 번호·제목·맡은 세션·마지막 변경·대기/조용 표시·다음 할 일(없으면 마지막 회신). `f` 상태 거르기, `g` 맡은 세션 탭으로 이동 (세션과 같은 herdr → cmux 경로), `c` 세션 ID 복사, Enter 상세에서 원 요청·마지막 회신 전문. 배너에 진행·응답 대기 수
 - Codex 깨우기 (`codex-queue`): Codex 턴이 끝나면(Stop) 쉬는 중으로 기록하고, 깨울 메시지가 오면 listen 이 `codex queue --thread <세션> --resume` 로 고정 알림 문구를 넣음 (본문은 `stoner inbox` 로 읽게 함). Codex 데몬이 받아 열린 화면이 있으면 거기서, 없으면 데몬에서 새 턴을 시작하고 턴 중이면 끝난 뒤 실행 — 데몬 pid 라 tty·터미널을 못 찾던 세션도 깨움. watchdog 도 Codex 는 같은 방식으로 깨움. cmux 의 codex shim 은 `codex queue` 를 막아서 건너뛰고 실제 codex 를 씀
 - 응답 대기 탭 모으기를 herdr 에도: 그 pane(탭)을 `stoner-wait` workspace 로 옮겼다가 원래 workspace 로 되돌림 (탭 이름 기억, herdr 자동 이름은 고정 안 함, 탭 순서는 원래 workspace 끝으로). 분할된 탭·workspace 에 하나뿐인 탭·보고 있는 탭은 예전처럼 pane 이름 ⏳. Orca 는 터미널을 옮길 수 없어 탭 제목 앞에 ⏳
 - 응답 대기 탭에 답한 뒤 화면: 대기 workspace 에서 보던 탭에 답하면 기본으로 다음 대기 탭으로 넘어감 (`wait_tab_after next`, 남은 대기 탭이 없으면 되돌린 탭을 따라감, `follow` 는 예전처럼 되돌린 탭을 따라감). 화면은 프롬프트·질문 답으로 풀릴 때만 옮김 — 권한 승인은 도구가 끝날 때 풀려 몇 분 늦을 수 있어, 그때 보고 있는 탭이면 되돌리기를 미룸 (화면이 갑자기 튀지 않게). 탭 옮기기·되돌리기 결정은 `waittab.log` 에 남김
