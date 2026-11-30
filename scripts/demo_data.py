@@ -132,14 +132,14 @@ def install_fakes(stage: int = 1) -> None:
                                             title, at(0, 9), merged_ts))
         return out
 
-    def fetch_tickets(keys):
+    def lookup_tickets(keys):
         out = {}
         for key, *_, title, (status, cat), (epic, epic_title), _c in TICKETS:
             if key in keys:
                 out[key] = external.Ticket(key, title, status, cat, epic, "Epic", epic_title)
-        return out
+        return external.TicketLookup(out)
 
-    external.fetch_prs, external.fetch_tickets = fetch_prs, fetch_tickets
+    external.fetch_prs, external.lookup_tickets = fetch_prs, lookup_tickets
 
 
 def build(base: Path) -> None:

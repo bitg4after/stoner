@@ -246,7 +246,8 @@ def run(snap: Snapshot, apply: bool, interactive: bool, root: Path, ai: dict | N
     ai = ai or {}
     auto = [r for r in snap.rows if r.verdict.tier == classify.AUTO]
     ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
-    picked = [r for r in ask if take_likely and likely(r, ai.get(str(r.wt.path)))]
+    picked = [r for r in ask if take_likely and r.wt.repo not in snap.pr_failed
+              and likely(r, ai.get(str(r.wt.path)))]
     ask = [r for r in ask if r not in picked]
 
     def short(p: Path) -> str:

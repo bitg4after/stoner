@@ -1,12 +1,82 @@
 import shutil
 import subprocess
+import time
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from stoner import agents, gc, git_scan
-from stoner.classify import AUTO, Verdict
+from stoner import agents, cli, external, gc, gcjudge, git_scan, snapshot, store
+from stoner.classify import ASK, AUTO, Verdict
 from stoner.snapshot import Row
+
+
+@pytest.mark.parametrize(("jira_cli", "jira_warning"), [
+    (None, "Jira lookup skipped (twg is not installed)"),
+    ("/bin/twg", "Jira lookup failed"),
+])
+def test_gc_lookup_warnings_keep_pr_only_cleanup(tmp_path, monkeypatch, capsys, jira_cli, jira_warning):
+    monkeypatch.setenv("STONER_LANG", "en")
+    now = time.time()
+    worktrees = [
+        git_scan.Worktree("public", tmp_path / "docs", "docs/update", "abc", last_commit_at=now - 4 * 86400),
+        git_scan.Worktree("restricted", tmp_path / "ABC-1", "fix/ABC-1", "def", last_commit_at=now - 4 * 86400),
+        git_scan.Worktree("local", tmp_path / "local", "docs/local", "ghi", last_commit_at=now - 4 * 86400),
+    ]
+    monkeypatch.setattr(git_scan, "scan", lambda root: worktrees)
+    slugs = {worktrees[0].path: "org/public", worktrees[1].path: "org/restricted"}
+    monkeypatch.setattr(git_scan, "github_slug", slugs.get)
+    monkeypatch.setattr(shutil, "which", lambda name: jira_cli)
+    jira_calls = []
+
+    def query(jql, limit):
+        jira_calls.append((jql, limit))
+        return None
+
+    monkeypatch.setattr(external, "_query_tickets", query)
+    pr = external.PullRequest(1, "docs/update", "main", "MERGED", "abc", "https://example.com/pr/1")
+    monkeypatch.setattr(external, "fetch_prs", lambda slug, branches: [pr] if slug == "org/public" else None)
+    monkeypatch.setattr(agents, "running_agents", lambda: [])
+    monkeypatch.setattr(agents, "last_activity", lambda: {})
+    monkeypatch.setattr(agents, "live_sessions", lambda: None)
+    monkeypatch.setattr(store, "worktree_usage", lambda **kwargs: ({}, {}))
+
+    snap = snapshot.gather(tmp_path)
+    assert jira_calls == ([("key in (ABC-1)", 1)] if jira_cli else [])
+    assert snap.pr_failed == ["restricted"]
+    assert [r.wt.repo for r in snap.rows if r.verdict.tier == AUTO] == ["public"]
+
+    monkeypatch.setattr(snapshot, "gather", lambda *args: snap)
+    monkeypatch.setattr(cli.sync_mod, "sync", lambda *args: None)
+    cli.cmd_gc(Namespace(root=str(tmp_path), idle_days=14, apply=False, interactive=False, ai=False))
+    output = capsys.readouterr().out
+    assert output.count(jira_warning) == 1
+    assert "PR lookup failed: restricted" in output
+    assert "auto-clean] 1 (dry-run" in output
+
+
+def test_gc_ai_without_summarizer_shows_normal_dry_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    confirmed = Row(git_scan.Worktree("repo", tmp_path / "confirmed", "fix/confirmed", "abc"),
+                    [], None, None, Verdict(AUTO, ["PR 머지됨"]))
+    review = Row(git_scan.Worktree("repo", tmp_path / "review", "fix/review", "def"),
+                 [], None, None, Verdict(ASK, ["20일간 활동 없음"]))
+    snap = snapshot.Snapshot(tmp_path, [confirmed, review], [], {}, True, True, [], 0.0)
+    monkeypatch.setattr(snapshot, "gather", lambda *args: snap)
+    monkeypatch.setattr(cli.sync_mod, "sync", lambda *args: None)
+    monkeypatch.setattr(gcjudge, "judge", lambda *args: pytest.fail("AI ran without a summarizer"))
+
+    args = Namespace(root=str(tmp_path), idle_days=14, apply=False, interactive=False, ai=False)
+    cli.cmd_gc(args)
+    normal = capsys.readouterr().out
+    assert "auto-clean] 1 (dry-run" in normal and "needs judgment] 1" in normal
+
+    args.ai = True
+    cli.cmd_gc(args)
+    notice, output = capsys.readouterr().out.split("\n\n", 1)
+    assert "stoner config set summarizer" in notice
+    assert output == normal
 
 
 def git(cwd, *args):
@@ -217,25 +287,29 @@ def test_ai_opinions_group_judgment_items(monkeypatch, capsys, tmp_path):
 
 
 def test_take_likely_moves_ai_delete_and_lossless_rows(monkeypatch, capsys):
-    from stoner.classify import ASK
     from stoner.snapshot import Snapshot
     removed = []
     monkeypatch.setattr(gc, "remove", lambda row: removed.append(str(row.wt.path)) or (True, ""))
     monkeypatch.setattr(gc, "_record", lambda *a: None)
 
-    def r(name, **kw):
-        wt = git_scan.Worktree("dp", Path(f"/r/{name}"), f"feature/{name}", "abc", Path("/c"))
+    def r(name, repo="dp", **kw):
+        wt = git_scan.Worktree(repo, Path(f"/r/{name}"), f"feature/{name}", "abc", Path("/c"))
         wt.dirty, wt.kept_ignored = kw.get("dirty", False), kw.get("ignored", [])
         wt.has_submodules = kw.get("sub", False)
         return Row(wt, [], None, None, Verdict(ASK, ["PR 이 머지 없이 닫힘"]))
 
-    rows = [r("ok"), r("dirty", dirty=True), r("ign", ignored=[".envrc.local"]), r("sub", sub=True), r("keep")]
-    ai = {f"/r/{n}": {"decision": "delete", "reason": "끝남"} for n in ("ok", "dirty", "ign", "sub")}
+    rows = [r("ok"), r("dirty", dirty=True), r("ign", ignored=[".envrc.local"]), r("sub", sub=True),
+            r("keep"), r("lookup-failed", repo="restricted")]
+    ai = {f"/r/{n}": {"decision": "delete", "reason": "끝남"}
+          for n in ("ok", "dirty", "ign", "sub", "lookup-failed")}
     ai["/r/keep"] = {"decision": "keep", "reason": "진행 중"}
-    gc.run(Snapshot(Path("/r"), rows, [], {}, True, True, [], 0.0), apply=True, interactive=False, root=Path("/r"),
+    gc.run(Snapshot(Path("/r"), rows, [], {}, True, False, ["restricted"], 0.0),
+           apply=True, interactive=False, root=Path("/r"),
            ai=ai, take_likely=True)
-    assert removed == ["/r/ok"]  # 로컬 변경·남은 무시 파일·submodule 은 AI 가 지우라 해도 AI 추천에서 빠짐
-    assert "AI 추천" in capsys.readouterr().out
+    assert removed == ["/r/ok"]
+    picked, review = capsys.readouterr().out.split("[판단 필요]", 1)
+    assert "AI 추천" in picked and "lookup-failed" not in picked
+    assert "lookup-failed" in review
 
 
 def test_force_only_for_clean_submodule_worktrees():
