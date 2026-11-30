@@ -544,6 +544,7 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE session_role SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
+    conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
 
 
 def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:
@@ -609,6 +610,7 @@ def merge_session(conn, old: str, new: str, when: float) -> bool:
         conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (old,))
     conn.execute("UPDATE message SET sender = ? WHERE sender = ?", (new, old))
     conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (new, old))
+    conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (new, old))
     conn.execute(
         "UPDATE agent_session AS n SET started_at = MIN(n.started_at, o.started_at), "
         "last_prompt_at = NULLIF(MAX(COALESCE(n.last_prompt_at, 0), COALESCE(o.last_prompt_at, 0)), 0), "

@@ -294,8 +294,11 @@ def test_ack_from_non_owner_does_not_change_task(conn):
     src = channel_request(conn)
     hid = handoff(conn, src)
     with conn:
+        mailbox.mark_delivered(conn, [hid], WORK, "test", NOW - 480)
+        mailbox.ack(conn, hid, WORK, NOW - 450, "accepted")
         mailbox.ack(conn, hid, OTHER, NOW - 400, "completed")
     assert only(conn).state == "working"
+    assert tasks.board(conn, NOW)[0][0].shown_state == "working"
 
 
 def test_set_only_by_owner_dispatcher_or_terminal(conn):
@@ -317,7 +320,8 @@ def test_add_duplicate_source_is_a_clean_error(conn):
 
 def test_reply_to_source_only_from_dispatcher(conn):
     src = channel_request(conn)
-    handoff(conn, src)
+    with conn:
+        mailbox.ack(conn, src, DISP, NOW - 500, "accepted")
     with conn:
         mailbox.send(conn, kind="reply", sender=OTHER, to_type="channel", to_value="telegram", body="남의 답", now=NOW,
                      reply_to=src)
@@ -334,3 +338,86 @@ def test_status_json_refuses_filters(conn):
     r = subprocess.run([sys.executable, "-m", "stoner.entry", "status", "--json", "--tag", "x"], capture_output=True,
                        text=True, timeout=60, env=env)
     assert r.returncode != 0 and "--json" in r.stderr
+
+
+def test_board_recovers_a_completed_handoff_from_its_recipient_ack(conn):
+    source = channel_request(conn)
+    mid = handoff(conn, source)
+    with conn:
+        mailbox.mark_delivered(conn, [mid], WORK, "test", NOW - 400)
+        mailbox.ack(conn, mid, WORK, NOW - 300, "completed")
+        # An older release saved the ack but left the task open.
+        conn.execute("UPDATE task SET state = 'working', done_at = NULL, updated_at = ? WHERE handoff_id = ?",
+                     (NOW - 500, mid))
+
+    opened, done = tasks.board(conn, NOW)
+    assert not opened
+    assert [(row.task.state, row.task.done_at) for row in done] == [("done", NOW - 300)]
+
+    with conn:
+        tasks.update(conn, source, NOW - 50, state="review")
+    assert tasks.board(conn, NOW)[0][0].shown_state == "review"
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_board_follows_continued_worker_and_accepts_its_completion(conn, agent):
+    launch = "launch00-0000-0000-0000-000000000000"
+    source = channel_request(conn)
+    mid = handoff(conn, source, to=launch)
+    with conn:
+        if agent == "codex":
+            store.reserve_codex_launch(conn, launch, "/tmp", NOW - 450)
+            store.claim_codex_launch(conn, launch, WORK, "/tmp", NOW - 400)
+        else:
+            store.insert_session(conn, launch, agent, "1", "", "/tmp", None, NOW - 450)
+            assert store.merge_session(conn, launch, WORK, NOW - 400)
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'question')",
+                     (WORK, NOW - 100))
+
+    assert conn.execute("SELECT owner FROM task").fetchone()[0] == WORK
+    with conn:
+        # Old databases still have the pre-continuation owner.
+        conn.execute("UPDATE task SET owner = ?", (launch,))
+    row = tasks.board(conn, NOW)[0][0]
+    assert (row.task.owner, row.owner_ended, row.shown_state) == (WORK, False, "waiting-user")
+
+    with conn:
+        mailbox.ack(conn, mid, WORK, NOW - 50, "completed")
+    assert only(conn).state == "done"
+
+
+def test_delegated_board_note_comes_from_current_handoff_thread(conn):
+    source = channel_request(conn)
+    previous = handoff(conn, source, to=OTHER)
+    current = handoff(conn, source, now=NOW - 400)
+    with conn:
+        for target, sender, body, at in (
+            (current, WORK, "Current worker update", NOW - 300),
+            (previous, OTHER, "Previous worker update", NOW - 200),
+            (source, DISP, "Unrelated dispatcher update sent to a reused channel thread", NOW - 100),
+        ):
+            mailbox.send(conn, kind="reply", sender=sender, to_type="session", to_value=DISP,
+                         body=body, now=at, reply_to=target)
+        assert only(conn).note == "Current worker update"
+        # Simulate the dispatcher excerpt cached by an older release.
+        conn.execute("UPDATE task SET note = 'Stale cached reply' WHERE handoff_id = ?", (current,))
+
+    assert tasks.board(conn, NOW)[0][0].task.note == "Current worker update"
+
+
+def test_board_uses_question_after_acknowledgement_as_title(conn):
+    question = "추가로 status 기능은 어찌되고있어?"
+    source = channel_request(conn, f"잘하고있어\n{question}")
+    with conn:
+        mailbox.ack(conn, source, DISP, NOW - 550, "accepted")
+    assert tasks.board(conn, NOW)[0][0].task.title == question
+
+    handoff(conn, source, subject=None)
+    assert tasks.board(conn, NOW)[0][0].task.title == question
+    with conn:
+        conn.execute("UPDATE task SET title = '요약 지시'")
+    assert tasks.board(conn, NOW)[0][0].task.title == question
+
+    with conn:
+        tasks.update(conn, source, NOW, title="Explicit board title")
+    assert tasks.board(conn, NOW)[0][0].task.title == "Explicit board title"

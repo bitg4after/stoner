@@ -75,8 +75,16 @@ def _one_line(text: str | None, limit: int) -> str:
     return line if len(line) <= limit else line[:limit - 1] + "…"
 
 
-def _row(r) -> Task:
-    return Task(*r)
+def _request_title(text: str | None) -> str:
+    question = next((line for line in (text or "").splitlines() if line.rstrip().endswith(("?", "？"))), None)
+    return _one_line(question or text, TITLE_MAX)
+
+
+def _row(conn, r) -> Task:
+    task = Task(*r)
+    if task.owner:
+        task.owner = store.resolve_session(conn, task.owner)
+    return task
 
 
 def get(conn: sqlite3.Connection, ref: str | int) -> Task | None:
@@ -86,10 +94,10 @@ def get(conn: sqlite3.Connection, ref: str | int) -> Task | None:
     if text.isdigit():
         r = conn.execute(f"SELECT {cols} FROM task WHERE id = ?", (int(text),)).fetchone()
         if r:
-            return _row(r)
+            return _row(conn, r)
     r = conn.execute(f"SELECT {cols} FROM task WHERE source_id = ? OR handoff_id = ? ORDER BY id DESC LIMIT 1",
                      (text, text)).fetchone()
-    return _row(r) if r else None
+    return _row(conn, r) if r else None
 
 
 def _finish_fields(state: str, now: float) -> float | None:
@@ -174,19 +182,22 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
             return
         channel, source_id, text = req
         owner = to_value if to_type == "session" else None
-        title = subject or _one_line(body, TITLE_MAX) or _one_line(text, TITLE_MAX)
+        title = subject or _request_title(text) or _one_line(body, TITLE_MAX)
         row = conn.execute("SELECT id FROM task WHERE source_id = ?", (source_id,)).fetchone()
         if row:
-            conn.execute("UPDATE task SET handoff_id = ?, owner = ?, state = 'working', done_at = NULL, title = ?, "
+            conn.execute("UPDATE task SET handoff_id = ?, owner = ?, state = 'working', done_at = NULL, title = ?, note = NULL, "
                          "updated_at = ? WHERE id = ?", (msg_id, owner, _one_line(title, TITLE_MAX), now, row[0]))
         else:
             add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel)
     elif kind == "reply" and reply_to:
         note = _one_line(body, NOTE_MAX)
         me = store.resolve_session(conn, sender)
-        # 넘겨받은 세션이 그 handoff 에 답장 · dispatcher 가 원 채널 요청에 답장
-        conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE (handoff_id = ? AND owner IN (?, ?)) "
-                     "OR (source_id = ? AND ?)", (note, now, reply_to, sender, me, reply_to, _is_dispatcher(conn, sender)))
+        row = conn.execute("SELECT id, owner FROM task WHERE handoff_id = ?", (reply_to,)).fetchone()
+        if row and row[1] and store.resolve_session(conn, row[1]) == me:
+            conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE id = ?", (note, now, row[0]))
+        elif _is_dispatcher(conn, sender):
+            conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE source_id = ? AND handoff_id IS NULL",
+                         (note, now, reply_to))
 
 
 def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: str | None, now: float) -> None:
@@ -195,10 +206,11 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
         return
     me = store.resolve_session(conn, session_id)
     done_at = _finish_fields(mapped, now)
-    # 넘겨받은 세션의 ack 만 (아무 세션이 handoff ID 로 남의 할 일을 닫지 않게)
-    cur = conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE handoff_id = ? "
-                       "AND (owner IS NULL OR owner IN (?, ?))", (mapped, done_at, now, message_id, session_id, me))
-    if cur.rowcount or conn.execute("SELECT 1 FROM task WHERE handoff_id = ?", (message_id,)).fetchone():
+    row = conn.execute("SELECT id, owner FROM task WHERE handoff_id = ?", (message_id,)).fetchone()
+    if row:
+        if row[1] is None or store.resolve_session(conn, row[1]) == me:
+            conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
+                         (mapped, done_at, now, row[0]))
         return
     req = _channel_request(conn, message_id)
     if not req or store.resolve_session(conn, req[1]) != me:
@@ -210,7 +222,7 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
             conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
                          (mapped, done_at, now, task.id))
     elif mapped == "working":
-        add(conn, req[2], now, owner=me, source_id=message_id, channel=req[0])
+        add(conn, _request_title(req[2]), now, owner=me, source_id=message_id, channel=req[0])
 
 
 # ---------- 보기 ----------
@@ -238,19 +250,45 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
     cols = ", ".join("t." + c for c in COLUMNS)
     marks = ",".join("?" * len(OPEN_STATES))
     rows = conn.execute(
-        f"SELECT {cols}, w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid FROM task t "
-        f"LEFT JOIN session_wait w ON w.session_id = t.owner AND w.cleared_at IS NULL "
-        f"LEFT JOIN agent_session s ON s.session_id = t.owner "
-        f"WHERE t.state IN ({marks}) OR t.done_at >= ? ORDER BY t.updated_at DESC",
+        f"SELECT {cols}, h.state, h.to_type, h.to_value, h.subject, h.body, i.text FROM task t "
+        "LEFT JOIN message h ON h.id = t.handoff_id AND h.kind = 'handoff' "
+        "LEFT JOIN inbound i ON i.message_id = t.source_id "
+        f"WHERE t.state IN ({marks}) OR t.done_at >= ?",
         (*OPEN_STATES, now - RECENT_DONE_SEC)).fetchall()
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
     n = len(COLUMNS)
     for r in rows:
-        task = _row(r[:n])
-        reason, since, seen, ended, otitle, pid = r[n:]
+        task = _row(conn, r[:n])
+        handoff_state, to_type, recipient, subject, body, request_text = r[n:]
+        # Refresh generated titles from older versions, preserving subjects and explicit edits.
+        if not subject and task.title == (_one_line(body, TITLE_MAX) or _one_line(request_text, TITLE_MAX)):
+            task.title = _request_title(request_text) or task.title
+        if task.handoff_id:
+            reply = conn.execute(
+                "SELECT body FROM message WHERE kind = 'reply' AND reply_to = ? AND sender = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task.handoff_id, task.owner),
+            ).fetchone()
+            task.note = _one_line(reply[0], NOTE_MAX) if reply else None
+        mapped = ACK_STATE.get(handoff_state)
+        if task.state in OPEN_STATES and mapped in DONE_STATES and task.owner and to_type == "session":
+            if store.resolve_session(conn, recipient) == task.owner:
+                # Recover terminal acks whose task update was missed before owner resolution.
+                ack = conn.execute("SELECT acked_at FROM delivery WHERE message_id = ? AND session_id = ?",
+                                   (task.handoff_id, task.owner)).fetchone()
+                if ack and ack[0] is not None and ack[0] >= task.updated_at:
+                    task.state = mapped
+                    task.updated_at = task.done_at = ack[0]
+
+        session = conn.execute(
+            "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid FROM agent_session s "
+            "LEFT JOIN session_wait w ON w.session_id = s.session_id AND w.cleared_at IS NULL "
+            "WHERE s.session_id = ?", (task.owner,),
+        ).fetchone()
+        reason, since, seen, ended, otitle, pid = session or (None,) * 6
         if task.state in DONE_STATES:
-            done_rows.append(Row(task, task.state, None, None, None, False, otitle))
+            if task.done_at is not None and task.done_at >= now - RECENT_DONE_SEC:
+                done_rows.append(Row(task, task.state, None, None, None, False, otitle))
             continue
         ended = ended is not None or (pid is not None and pid != 0 and not store._alive(pid))
         if ended:  # 권한 창이 뜬 채로 끝난 세션은 대기로 보지 않음 (지울 hook 이 안 옴, sync 가 기록을 지움)
@@ -259,7 +297,8 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
         last = max(task.updated_at, seen or 0)
         quiet = last if shown != "waiting-user" and now - last >= quiet_after else None
         open_rows.append(Row(task, shown, reason, since, quiet, ended, otitle))
-    open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at))
+    open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at, -x.task.id))
+    done_rows.sort(key=lambda x: (-x.task.updated_at, -x.task.id))
     return open_rows, done_rows[:RECENT_DONE_MAX]
 
 
