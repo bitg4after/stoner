@@ -330,7 +330,15 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
     if state:
         if state not in HANDOFF_STATES:
             raise ValueError(state)
-        conn.execute("UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'", (state, message_id))
+        # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
+        tracked = conn.execute(
+            "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
+            "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
+        ).fetchone()
+        if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
+            return
+        conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
+                     (state, now, message_id))
         from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
         tasks.on_ack(conn, message_id, session_id, state, now)
 
