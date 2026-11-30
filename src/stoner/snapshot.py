@@ -57,6 +57,7 @@ class Snapshot:
     pr_failed: list[str]
     now: float
     live: agents.LiveSessions | None = None  # sync 가 세션 종료 기록을 맞출 때 씀
+    jira_cli_missing: bool = False
 
 
 def _fetch_prs(worktrees: list[git_scan.Worktree]) -> tuple[dict[str, list[external.PullRequest]], list[str]]:
@@ -100,9 +101,9 @@ def gather(root: Path, idle_days: int = 14, with_pr: bool = True, with_jira: boo
     prs_by_repo, pr_failed = _fetch_prs(worktrees) if with_pr else ({}, [])
 
     keys = sorted({wt.ticket_key for wt in worktrees if wt.ticket_key})
-    tickets = external.fetch_tickets(keys) if with_jira else None
-    jira_ok = tickets is not None
-    tickets = tickets or {}
+    jira = external.lookup_tickets(keys) if with_jira else external.TicketLookup(None)
+    jira_ok = jira.tickets is not None
+    tickets = jira.tickets or {}
 
     running = agents.running_agents()
     activity = agents.last_activity()
@@ -138,4 +139,5 @@ def gather(root: Path, idle_days: int = 14, with_pr: bool = True, with_jira: boo
             if shipped:
                 row.verdict = shipped
     _apply_memos(rows)
-    return Snapshot(root, rows, running, session_live, jira_ok, with_pr and not pr_failed, pr_failed, now, live)
+    return Snapshot(root, rows, running, session_live, jira_ok, with_pr and not pr_failed, pr_failed, now, live,
+                    jira_cli_missing=jira.cli_missing)

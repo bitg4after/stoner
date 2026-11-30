@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 from dataclasses import dataclass
 
 from stoner.proc import run
@@ -181,16 +182,29 @@ def _query_tickets(jql: str, limit: int) -> list[Ticket] | None:
     return found
 
 
-def fetch_tickets(keys: list[str]) -> dict[str, Ticket] | None:
-    """조회 실패 시 None. Jira 에 없는 키는 결과에서 빠짐."""
+@dataclass
+class TicketLookup:
+    tickets: dict[str, Ticket] | None
+    cli_missing: bool = False
+
+
+def lookup_tickets(keys: list[str]) -> TicketLookup:
+    """Jira 에 없는 키는 결과에서 빠짐. 조회 실패와 CLI 미설치를 구분함."""
+    if keys and shutil.which("twg") is None:
+        return TicketLookup(None, cli_missing=True)
     tickets: dict[str, Ticket] = {}
     for i in range(0, len(keys), 50):
         chunk = keys[i:i + 50]
         found = _query_tickets(f"key in ({', '.join(chunk)})", len(chunk))
         if found is None:
-            return None
+            return TicketLookup(None)
         tickets.update((x.key, x) for x in found)
-    return tickets
+    return TicketLookup(tickets)
+
+
+def fetch_tickets(keys: list[str]) -> dict[str, Ticket] | None:
+    """조회할 수 없으면 None. Jira 에 없는 키는 결과에서 빠짐."""
+    return lookup_tickets(keys).tickets
 
 
 def fetch_todo(limit: int = 50) -> list[Ticket] | None:
