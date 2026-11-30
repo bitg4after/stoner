@@ -336,7 +336,8 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
         ).fetchone()
         if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
             return
-        conn.execute("UPDATE message SET state = ? WHERE id = ? AND kind = 'handoff'", (state, message_id))
+        conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
+                     (state, now, message_id))
         from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
         tasks.on_ack(conn, message_id, session_id, state, now)
 

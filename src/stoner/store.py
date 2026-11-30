@@ -55,8 +55,10 @@ CREATE TABLE IF NOT EXISTS message (
     priority        TEXT NOT NULL DEFAULT 'normal',
     state           TEXT NOT NULL,
     created_at      REAL NOT NULL,
-    expires_at      REAL
+    expires_at      REAL,
+    state_ack_at    REAL
 );
+CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -362,7 +364,9 @@ CREATE TABLE IF NOT EXISTS task (
     note            TEXT,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL,
-    done_at         REAL
+    done_at         REAL,
+    manual_state_at REAL,
+    title_origin    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_task_handoff ON task(handoff_id);
 CREATE INDEX IF NOT EXISTS idx_task_owner ON task(owner, state);
@@ -409,7 +413,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
               ("message", "tags", "TEXT"),
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
-              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT")]
+              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
+              ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
