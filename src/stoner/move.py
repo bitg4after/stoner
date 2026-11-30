@@ -1,6 +1,6 @@
 """stoner move --to orca <세션>…: cmux 탭·herdr pane 에서 도는 에이전트 세션을 Orca 터미널로 옮김.
 
-입력을 기다리는 세션만 (작업 중·확인 창이면 나중에): 옛 프로세스를 끝내고(SIGTERM) → 같은 폴더에서 Orca 터미널을 열어
+입력을 기다리는 세션만 (작업 중·확인 창·백그라운드 셸·에이전트가 있으면 나중에): 옛 프로세스를 끝내고(SIGTERM) → 같은 폴더에서 Orca 터미널을 열어
 `claude --resume <ID>`(Codex 는 `codex resume <ID>`) → 옛 탭을 닫음. 대화는 그대로 이어지고, 새 터미널 기록은
 resume 때 hook 이 바꿈 (env_stack·cmux_surface).
 """
@@ -22,6 +22,8 @@ _EN = {
     "터미널 세션이 아님": "not a terminal session",
     "옮길 터미널 없음 (cmux·herdr 밖이거나 이미 Orca)": "no terminal to move from (outside cmux/herdr, or already in Orca)",
     "작업 중이거나 확인 창이 열려 있음 — 쉴 때 다시": "working or at a prompt — try again when it is idle",
+    "백그라운드 작업(셸·에이전트)이 돌고 있음 — 옮기면 끊김":
+        "background work (shells or agents) is running — moving would cut it off",
     "Orca 에 등록된 worktree·폴더 없음: {cwd}": "no Orca worktree or folder contains {cwd}",
     "옮길 수 있음: {src} → Orca {wt} · {cmd}": "can move: {src} → Orca {wt} · {cmd}",
     "옛 프로세스가 안 끝남 (Orca 에 안 띄움)": "the old process did not exit (nothing opened in Orca)",
@@ -32,6 +34,8 @@ _EN = {
 t = i18n.translator(_EN)
 
 NON_TERMINAL = ("app-server", "stream-json")  # 화면 없이 도는 세션 (백그라운드·SDK)
+# Claude 하단 줄의 백그라운드 작업 표시 (예: "← 7 agents", "2 background tasks"). 프로세스를 끝내면 같이 끊김
+BACKGROUND = re.compile(r"\b\d+ (?:agents?|background tasks?|shells?)\b")
 KEEP_FLAGS = ("--dangerously-skip-permissions",)
 KEEP_OPTS = ("--model", "--effort", "--permission-mode")
 
@@ -89,6 +93,8 @@ def move(conn: sqlite3.Connection, ref: str, dry_run: bool = False, live=None) -
     scr = remote._screen(term)
     if not scr.strip() or any(m in scr for m in remote.DIALOG_MARKS) or any(m in scr.lower() for m in watchdog.BUSY_MARKS):
         return False, name, t("작업 중이거나 확인 창이 열려 있음 — 쉴 때 다시")
+    if BACKGROUND.search(scr):
+        return False, name, t("백그라운드 작업(셸·에이전트)이 돌고 있음 — 옮기면 끊김")
     wt = orca_worktree(cwd)
     if not wt:
         return False, name, t("Orca 에 등록된 worktree·폴더 없음: {cwd}", cwd=cwd)

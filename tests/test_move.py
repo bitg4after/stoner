@@ -64,6 +64,8 @@ def test_dry_run_changes_nothing(env):
     ({"screen": "✻ Thinking… (esc to interrupt)"}, "작업 중"),
     ({"screen": "Do you want to proceed?"}, "작업 중"),
     ({"screen": ""}, "작업 중"),                                                  # 화면을 못 읽음
+    ({"screen": "❯ \n  ⏵⏵ auto mode on · ← 7 agents"}, "백그라운드"),
+    ({"screen": "❯ \n  2 background tasks"}, "백그라운드"),
     ({"args": "claude -p --output-format stream-json"}, "터미널 세션이 아님"),
     ({"known": set()}, "Orca 에 등록된"),
 ])
