@@ -103,7 +103,9 @@ def _glob_ok(raw: str, cwd: Path) -> bool:
     return not any(_under(d, p) or _under(p, d) for d in _sensitive() + _stoner_data())
 
 
-def _git(args: list[str], cwd: Path) -> bool:
+def git_sub(args: list[str], cwd: Path) -> tuple[int, Path] | None:
+    """git 앞 옵션(-C·--no-pager·--no-optional-locks)을 건너뛴 하위 명령 위치와 저장소 폴더. 그 밖의 앞 옵션이면 None.
+    '같은 종류 허용'의 종류(grant._head_key)도 이것으로 하위 명령을 읽음 (검사와 같은 해석)."""
     i, repo = 0, cwd
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "-C" and i + 1 < len(args):
@@ -112,9 +114,15 @@ def _git(args: list[str], cwd: Path) -> bool:
         elif args[i] in ("--no-pager", "--no-optional-locks"):
             i += 1
         else:
-            return False  # -c·--git-dir·--exec-path·--config-env 등
-    if i >= len(args) or args[i] not in _GIT_SAFE:
+            return None  # -c·--git-dir·--exec-path·--config-env 등
+    return (i, repo) if i < len(args) else None
+
+
+def _git(args: list[str], cwd: Path) -> bool:
+    found = git_sub(args, cwd)
+    if found is None or args[found[0]] not in _GIT_SAFE:
         return False
+    i, repo = found
     sub, rest = args[i], args[i + 1:]
     if any(_GIT_BAD_OPT.search(a) or _git_abbrev(a) for a in rest if a.startswith("-")):
         return False

@@ -118,7 +118,7 @@ def _fake_home(tmp_path, monkeypatch):
     (tmp_path / ".local/bin/stoner").symlink_to(home / "venv/bin/stoner")
     (data / "stoner.db").write_text("")
     monkeypatch.setattr(hooks_install, "TARGETS", {"claude": (claude, [], True), "codex": (codex_hooks, [], False)})
-    monkeypatch.setattr(install, "CODEX_CONFIG", codex_cfg)
+    monkeypatch.setenv("CODEX_HOME", str(codex_cfg.parent))
     monkeypatch.setattr(install, "SKILL_TARGETS", skills)
     monkeypatch.setattr(install, "LAUNCH_AGENTS", tmp_path / "LaunchAgents")
     monkeypatch.setattr(install, "PLIST", tmp_path / "LaunchAgents" / "dev.stoner.sync.plist")

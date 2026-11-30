@@ -34,7 +34,7 @@ From outside: Telegram or Slack through `stoner listen` ([channels](channels.md)
 
 ## 3. Cleanup — removing finished worktrees
 
-`stoner clean --ai`: preview split into confirmed, AI picks (nothing to lose) and needs judgment; `--apply` removes
+`stoner clean --ai` adds AI picks to the preview when a summarizer is configured. Without one, it shows the standard preview. `--apply` removes cleanup candidates.
 ![stoner clean --ai](images/cli-clean.png)
 
 ## 4. Review — what happened this week

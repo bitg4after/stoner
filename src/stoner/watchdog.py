@@ -27,6 +27,7 @@ _EN = {
         "idle with no waiter (last activity {ago} ago; waiters end after 7 days)",
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
     "cmux 탭 찾음": "found cmux tab",
+    "codex queue": "codex queue",
     "cmux 잠든 탭 깨움": "woke hibernated cmux tab",
     "cmux 알림": "cmux notice",
     "터미널 입력": "typed into terminal",
@@ -205,6 +206,11 @@ def reason(s: Session, alive: bool, now: float) -> str:
 def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[str]:
     """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
+    if s.agent == "codex":
+        # Codex 는 대화들이 데몬 하나를 같이 써서 pid·tty 로 터미널을 못 찾을 수 있음 → 데몬에 큐로 넣음 (턴 중이면 끝난 뒤 실행)
+        cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
+        if adapters.codex_queue(s.session_id, adapters.herdr_notice(s.session_id, count), cwd[0] if cwd else None):
+            return [t("codex queue")]
     surface = s.surface
     if alive:
         # 기록된 surface 는 물려받은 값일 수 있어 알림 대상으로 믿지 않음 → 프로세스 tty 로 찾은 탭에 보냄

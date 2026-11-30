@@ -170,6 +170,7 @@ HELP = {
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
+          "· /grant → '같은 종류 허용' 목록 · /grant log → 최근 자동 허용 · /grant clear → 모두 끄기\n"
           "· /dispatcher [new|back] → 디스패처 상태 · 새 디스패처로 교체 · 직전 디스패처로 되돌림 (디스패처를 거치지 않음)\n"
           "· /run <코드> → 승인 전용 대화에서만: 등록된 스크립트 실행 승인 (디스패처·모델을 거치지 않음, 기본 꺼짐)\n"
           "· 봇 메시지에 답장하면 같은 일로 이어짐",
@@ -181,6 +182,7 @@ HELP = {
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
+          "· /grant → active 'allow this kind' grants · /grant log → recent auto-allows · /grant clear → turn them all off\n"
           "· /dispatcher [new|back] → dispatcher status · replace with a new one · return to the previous one "
           "(bypasses the dispatcher)\n"
           "· /run <code> → only in the approval conversation: approve running a registered script "
@@ -315,11 +317,19 @@ WORK_PROMPT = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
-- 결과는 `stoner send --reply <id> "..."` 로 회신""",
+- 결과는 `stoner send --reply <id> "..."` 로 회신
+- 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
+- 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것
+- completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Check received messages with `stoner inbox` and handle them
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
-- Reply with the result using `stoner send --reply <id> "..."`""",
+- Reply with the result using `stoner send --reply <id> "..."`
+- When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
+- If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
+- If a user decision is really needed, do not mark it completed; ask in a reply instead
+- Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
 
 
@@ -623,7 +633,8 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     if m.callback_id and not m.peer:  # 권한 확인·질문 버튼 (remote.py)
         if _relay_locked(conn, m):
             return Routed("command", callback=locked)
-        toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now)
+        toast, edit = remote.answer_button(conn, m.thread_ref, m.reply_to_ext, m.text, now,
+                                           author=f"{m.channel}:{m.author_id}")
         return Routed("command", callback=toast, edit=edit)
     text = m.text.strip()
     if not text:
@@ -674,6 +685,9 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
                           else t("자리 비움 꺼짐 — 권한 확인은 컴퓨터 화면에서 (6초 넘게 그대로면 여기로 알림). 켜기: /away on"))
         if name == "pending":  # 열린 확인 창 + 만료된 버튼 다시 받기 (디스패처를 거치지 않음, remote.py)
             return Routed("command", reply=remote.pending(conn, now))
+        if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
+            from stoner import grant
+            return Routed("command", reply=grant.channel_command(conn, rest, now))
         if name == "dispatcher":  # 디스패처가 멈춰도 쓸 수 있게 stoner 가 직접 처리 (failover.py)
             return Routed("command", reply=failover.command(conn, rest, now))
         if name == "to":

@@ -106,7 +106,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | 하고 싶은 일 | 명령 |
 |---|---|
 | 지금 무슨 작업이 어디서 진행 중인지 | `stoner status` (특정 티켓은 `stoner status ABC-123`) |
-| 계속 띄워 두고 보기 | `stoner top` — 세션·작업·이벤트·메시지·메모·설정 탭 |
+| 계속 띄워 두고 보기 | `stoner top` — 할 일(요청 할 일표, 처음 열림)·세션·작업·이벤트·메시지·메모·설정 탭 |
 | PR·Jira 상태 최신으로 맞추기 | `stoner sync` (주기 sync 를 켜 두면 10분마다 자동) |
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
 | 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지) |

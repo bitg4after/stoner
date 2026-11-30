@@ -3,6 +3,8 @@
 - claude-rewake: Claude Stop hook 에서 asyncRewake 로 뜬 대기 프로세스가 우편함을 보다가 exit 2 로 세션을 깨움
 - herdr-prompt: herdr pane 의 idle 에이전트에 고정 문구 알림만 입력 (본문은 stoner inbox 로 읽게 함)
 - cmux-message: 프로세스 tty 로 cmux surface 를 찾은 Codex·dispatcher 에 cmux agent message 로 같은 고정 문구 알림 (hook 으로 전달, 터미널 입력 아님)
+- codex-queue: Stop hook 이 쉬는 중으로 기록한 Codex 세션에 `codex queue --resume` 로 고정 문구를 넣음. Codex 데몬이 받아
+  열린 화면(TUI)이 있으면 거기서, 없으면 데몬에서 새 턴을 시작함 (턴 중이면 끝난 뒤). 터미널·tty 를 찾지 않아도 됨
 """
 import json
 import os
@@ -29,6 +31,7 @@ _EN = {
     "cmux 로 알림 전달": "notice delivered via cmux",
     "cmux 에서 찾을 수 없음": "not found in cmux",
     "herdr 입력 실패 → 대기": "herdr input failed → waiting",
+    "codex queue 로 전달": "delivered via codex queue",
 }
 t = i18n.translator(_EN)
 
@@ -284,21 +287,63 @@ def cmux_focus(surface: str, where: dict | None = None) -> tuple[bool, str]:
     return True, where["title"]
 
 
+# ---------- codex-queue ----------
+
+CODEX_WAITER = "codex-queue"
+
+
+def codex_wait(conn: sqlite3.Connection, session_id: str, now: float) -> None:
+    """Codex 턴이 끝남(Stop) → 깨우기 대기자로 기록 (Claude 대기자와 같은 칸, 시간도 같음). 프롬프트·종료에 stop_waiter 가 내림."""
+    from stoner.hooks_install import WAIT_TIMEOUT
+    conn.execute("UPDATE agent_session SET waiter_token = ?, waiter_until = ? WHERE session_id = ?",
+                 (CODEX_WAITER, now + WAIT_TIMEOUT, session_id))
+
+
+def codex_cli() -> str | None:
+    """실제 codex 실행 파일. cmux 가 PATH 앞에 넣는 shim 은 `codex queue` 를 막는 옵션을 붙여서 건너뜀."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or "cmux-cli-shims" in d:
+            continue
+        exe = os.path.join(d, "codex")
+        if os.access(exe, os.X_OK) and not os.path.isdir(exe):
+            return exe
+    return None
+
+
+def codex_queue(session_id: str, text: str, cwd: str | None = None) -> bool:
+    exe = codex_cli()
+    if not exe:
+        return False
+    args = [exe, "queue", "--thread", session_id, "--message", text, "--resume"]
+    if cwd and os.path.isdir(cwd):
+        args += ["-C", cwd]  # 데몬이 대화를 다시 열 때 작업 폴더 (안 주면 이 프로세스 폴더일 수 있음)
+    return run(args, timeout=30) is not None
+
+
 def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
     """Claude 가 아닌 살아 있는 세션에 깨울 메시지가 있으면 cmux(프로세스 tty 로 surface 를 찾으면) 또는 herdr 로 알림.
     (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외."""
-    rows = conn.execute("SELECT session_id, agent, pid FROM agent_session WHERE ended_at IS NULL "
-                        "AND agent != 'claude'").fetchall()
+    rows = conn.execute("SELECT session_id, agent, pid, waiter_token, waiter_until, start_cwd FROM agent_session "
+                        "WHERE ended_at IS NULL AND agent != 'claude'").fetchall()
     targets = []
-    for sid, agent, pid in rows:
+    results = []
+    for sid, agent, pid, waiter, until, cwd in rows:
+        if agent == "codex" and waiter == CODEX_WAITER and until and until > now:
+            # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
+            pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
+            if pending and codex_queue(sid, herdr_notice(sid, len(pending)), cwd):
+                with conn:
+                    mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
+                    stop_waiter(conn, sid)
+                results.append((sid, t("codex queue 로 전달")))
+                continue
         if not store._alive(pid):
             continue
         pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
         if pending:
             targets.append((sid, pid, pending))
     if not targets:
-        return []
-    results = []
+        return results
     rest = []
     for sid, pid, pending in targets:
         surface = cmux_surface_of(pid)
