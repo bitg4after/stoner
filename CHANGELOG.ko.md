@@ -30,11 +30,11 @@
 
 ### 수정
 - Codex 초기 설정에서 기본 stoner 설치 경로와 사용자 지정 설치 경로를 모두 새 쓰기 권한에서 제외. PATH 에 Codex CLI 가 있으면 `stoner install-mcp` 는 없는 Codex 설정 파일을 새로 만듦.
-- 백그라운드로 옮긴 dispatcher(Claude `--fork-session`, 새 세션 ID)를 다음 입력 전까지 못 깨우던 문제: 옛 ID 의 대기자는 옛 ID 앞 메시지만 보고, 새 세션은 다음 턴이 끝나야 대기자가 생김. 이제 `stoner listen` 이 이어진 Claude dispatcher 가 쉬는데 대기자가 없으면 `STALE_SEC` 을 기다리지 않고 재촉하고, 다음 입력 전까지 메시지를 못 받는다고 채널에 알림. `wake_terminal on` 이면 그 세션 화면을 보여 주는 탭(`claude attach <id>` 또는 옛 세션 창)에 고정 알림 문구를 입력
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내
 - `stoner clean` 탭 닫기: `--command` 로 띄워 cmux tree 에 tty 가 없는 탭은 그 탭에 기록된 세션 프로세스의 tty 로 찾음 (herdr 안 세션·tty 있는 탭에는 기록값을 안 씀). 에이전트와 같은 프로세스 그룹(MCP 서버 등)은 탭을 남길 사유가 아님. workspace 의 마지막 cmux 탭은 workspace 를 닫음 (close-surface 가 거절함)
+- 백그라운드로 옮긴 dispatcher(Claude `--fork-session`, 새 세션 ID)를 다음 입력 전까지 못 깨우던 문제: 옛 ID 의 대기자는 옛 ID 앞 메시지만 보고, 새 세션은 다음 턴이 끝나야 대기자가 생김. 이제 `stoner listen` 이 이어진 Claude dispatcher 가 쉬는데 대기자가 없으면 `STALE_SEC` 을 기다리지 않고 재촉하고, 다음 입력 전까지 메시지를 못 받는다고 채널에 알림. `wake_terminal on` 이면 그 세션 화면을 보여 주는 탭(`claude attach <id>` 또는 옛 세션 창)에 고정 알림 문구를 입력
 - 소스 폴더를 옮긴 뒤 `stoner setup`·`install-skill` 이 옛 소스를 가리키는 스킬 링크를 "다른 파일 있음" 으로 건너뛰고 깨진 링크에서는 실패해서, 에이전트가 계속 옛 스킬을 읽던 문제. 다른 위치의 stoner 스킬(`…/skills/stoner`)을 가리키는 링크와 그 모양의 깨진 링크는 지금 소스로 바꿈. 그 밖의 파일·링크는 그대로
 - 터미널 Claude CLI 만 로그아웃이고 세션(데스크톱 앱 등)은 정상일 때 "로그인 만료" 알림과 "풀림" 이 5분마다 반복되던 문제: 세션 정상 응답으로 풀린 뒤 `claude auth status` 결과가 그대로면 같은 결과로는 다시 알리지 않음. 결과가 바뀌면(다시 로그인 등) 원래대로 판정, 실제 세션 만료는 `StopFailure` hook 으로 잡음 ([규격](docs/spec/account-v1.md#풀림))
 - Slack relay 요청 표시(`peer = relay`)가 세션 전체에 남아, 그 뒤 사용자가 터미널에서 직접 시킨 일도 제한되던 문제 (dispatcher 가 Codex 세션에 일을 못 넘김): 사용자가 직접 입력한 프롬프트(UserPromptSubmit)가 오면 그 세션의 relay 표시를 풂. 그 턴이나 다음에 relay 메시지가 다시 전달되면 다시 붙음. stoner 가 입력창에 넣은 깨우기 알림·채널 답장은 사용자 입력으로 보지 않음 (새 테이블 `typed_prompt`). 다른 사람 요청 표시는 그대로 세션 단위
