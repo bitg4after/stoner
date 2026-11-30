@@ -126,6 +126,7 @@ def refresh(conn) -> None:
                 conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, sid))
             if successor:
                 store.merge_session(conn, sid, successor[0], successor[1])
+        store.fix_continued_dispatcher_records(conn)  # 예전 merge 가 옛 ID 에 남긴 기록
 
 
 def refresh_all(conn) -> None:
