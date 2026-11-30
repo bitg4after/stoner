@@ -18,7 +18,7 @@ def test_codex_auto_approve_adds_readonly_tools_once(tmp_path, monkeypatch):
     from stoner import install
     config = tmp_path / "config.toml"
     config.write_text('[mcp_servers.stoner]\ncommand = "stoner"\nargs = ["mcp"]\n\n[mcp_servers.stoner.tools.who]\napproval_mode = "approve"\n')
-    monkeypatch.setattr(install, "CODEX_CONFIG", config)
+    monkeypatch.setenv("CODEX_HOME", str(config.parent))
     assert install.codex_auto_approve(install.READONLY_TOOLS, dry_run=True) == ["status", "inbox", "report", "memos"]
     assert "tools.report" not in config.read_text()  # dry-run 은 안 씀
     assert install.codex_auto_approve(install.READONLY_TOOLS, dry_run=False) == ["status", "inbox", "report", "memos"]
@@ -44,7 +44,7 @@ def _fake_claude(tmp_path, monkeypatch, registered: str | None):
         return subprocess.CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(install.subprocess, "run", run)
     monkeypatch.setattr(install.shutil, "which", lambda name: f"/bin/{name}")
-    monkeypatch.setattr(install, "CODEX_CONFIG", tmp_path / "config.toml")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
     from stoner import lifecycle
     monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
@@ -490,3 +490,215 @@ def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch,
     if installed:
         assert all(root in output for root in roots)
         assert ("network_access or writable_roots missing" in output) is not applied
+
+
+@pytest.mark.parametrize("folder", ["default", "/", "home", "codex", "claude", "stoner", "symlink", "ancestor"])
+def test_setup_never_grants_protected_work_folder(codex_sandbox_home, monkeypatch, capsys, folder):
+    from pathlib import Path
+    from stoner import setup, store
+
+    config, _ = codex_sandbox_home
+    dirs = {
+        "/": Path("/"), "home": Path.home(), "codex": config.parent, "claude": Path.home() / ".claude",
+        "stoner": store.stoner_home(), "symlink": Path.home() / "link", "ancestor": Path.home().parent,
+    }
+    config.parent.mkdir()
+    dirs["claude"].mkdir()
+    dirs["stoner"].mkdir()
+    dirs["symlink"].symlink_to(config.parent, target_is_directory=True)
+    monkeypatch.delenv("STONER_ROOT")
+    monkeypatch.setattr(store, "COMMON_ROOTS", ())
+    monkeypatch.setattr(setup, "_repo_count", lambda path: 0)
+    _isolate_setup(monkeypatch)
+    setup.setup(str(dirs[folder]) if folder in dirs else None, False, False, apply_codex_sandbox=True)
+
+    assert not config.exists()
+    output = capsys.readouterr().out
+    assert "stoner setup --root" in output
+    assert "+network_access = true" not in output
+
+
+def _isolate_setup(monkeypatch, *, interactive=False):
+    import sys
+    from stoner import hooks_install, lifecycle, scanner, setup
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(install.shutil, "which", lambda name: "/bin/codex" if name == "codex" else None)
+    monkeypatch.setattr(setup, "setup_ingress", lambda *args: [])
+    for module, name in ((lifecycle, "ensure_layout"), (scanner, "install"), (hooks_install, "install"),
+                         (hooks_install, "install_cmux_permissions"), (install, "install_skill")):
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
+
+
+@pytest.mark.parametrize("original", [
+    b'model = "preview-example"\n',
+    b'mcp_servers = {}\n',
+    b'mcp_servers = { other = { command = "keep" } } # leave this\n',
+    b'[broken',
+    b'\xff',
+])
+@pytest.mark.parametrize("consent", [False, True])
+def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatch, capsys, original, consent):
+    import sys
+    import tomllib
+    from pathlib import Path
+    from stoner import cli, store
+
+    _isolate_setup(monkeypatch, interactive=consent)
+    monkeypatch.delenv("CODEX_HOME")
+    config = Path.home() / ".codex/config.toml"
+    config.parent.mkdir()
+    config.write_bytes(original)
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import"])
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return "y" if "MCP registration" in prompt else ""
+
+    monkeypatch.setattr("builtins.input", answer)
+    cli.main()
+
+    output = capsys.readouterr().out
+    if original in (b'[broken', b'\xff'):
+        assert config.read_bytes() == original
+        assert "cannot read or safely edit Codex" in output
+        assert not (store.data_dir() / "backups").exists()
+    elif consent:
+        before = tomllib.loads(original.decode())
+        after = tomllib.loads(config.read_text())
+        assert after["mcp_servers"].pop("stoner")["command"].endswith("/stoner")
+        before.setdefault("mcp_servers", {})
+        assert after == before
+        assert "# leave this" not in original.decode() or "# leave this" in config.read_text()
+        assert (store.data_dir() / "backups/.codex__config.toml.orig").read_bytes() == original
+        assert prompts[0].endswith("[y/N] ")
+    else:
+        assert config.read_bytes() == original
+        assert not prompts
+        assert not (store.data_dir() / "backups").exists()
+
+
+def test_codex_sandbox_rechecks_after_backup(codex_sandbox_home, monkeypatch):
+    from stoner import codex_sandbox, store
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text('model = "old"\n')
+    backup = store.backup
+
+    def edit_during_backup(path):
+        backup(path)
+        config.write_text('model = "saved during backup"\n')
+
+    monkeypatch.setattr(store, "backup", edit_during_backup)
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert config.read_text() == 'model = "saved during backup"\n'
+
+
+def test_codex_sandbox_preserves_macos_acl(codex_sandbox_home):
+    import getpass
+    import subprocess
+    import sys
+    from stoner import codex_sandbox
+
+    if sys.platform != "darwin":
+        pytest.skip("macOS extended ACLs")
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text('model = "old"\n')
+    config.chmod(0o640)
+    subprocess.run(["/bin/chmod", "+a", f"{getpass.getuser()} deny execute", str(config)], check=True)
+
+    def acl():
+        return subprocess.check_output(["/bin/ls", "-lde", str(config)], text=True).splitlines()[1:]
+
+    before = acl()
+    assert before
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert "network_access = true" in config.read_text()
+    assert _mode(config) == 0o640
+    assert acl() == before
+
+
+def test_setup_with_piped_yes_leaves_codex_config_unchanged(codex_sandbox_home, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    config, _ = codex_sandbox_home
+    config.parent.mkdir()
+    original = b'model = "preview-example"\nmcp_servers = {}\n'
+    config.write_bytes(original)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    codex = binaries / "codex"
+    codex.write_text("#!/bin/sh\nexit 0\n")
+    codex.chmod(0o700)
+    env = dict(os.environ, STONER_LANG="en", PATH=f"{binaries}:/usr/bin:/bin:/usr/sbin:/sbin",
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    result = subprocess.run([sys.executable, "-m", "stoner.entry", "setup", "--no-import"],
+                            env=env, input="y\ny\ny\n", capture_output=True, text=True, check=True)
+    assert "Codex MCP registration change" in result.stdout
+    assert "+network_access = true" in result.stdout
+    assert config.read_bytes() == original
+
+
+def test_inline_codex_mcp_update_preserves_other_settings(tmp_path, monkeypatch):
+    import tomllib
+
+    config = tmp_path / "config.toml"
+    config.write_text('mcp_servers = { other = { command = "keep" }, '
+                      'stoner = { command = "old", args = ["arg"], enabled = true } } # keep\n')
+    monkeypatch.setenv("CODEX_HOME", str(config.parent))
+    monkeypatch.setattr(install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(install, "mcp_command", lambda: ["new", "mcp"])
+    install.install_mcp(dry_run=False, codex_approve=True)
+
+    text = config.read_text()
+    server = tomllib.loads(text)["mcp_servers"]["stoner"]
+    assert server["command"] == "new" and server["args"] == ["mcp"] and server["enabled"] is True
+    assert set(server["tools"]) == set(install.READONLY_TOOLS)
+    assert "# keep" in text
+
+    install.uninstall_mcp(dry_run=False)
+    assert tomllib.loads(config.read_text())["mcp_servers"] == {"other": {"command": "keep"}}
+    assert "# keep" in config.read_text()
+
+
+def test_codex_sandbox_rejects_case_alias_of_protected_directory(codex_sandbox_home):
+    from stoner import codex_sandbox
+
+    config, _ = codex_sandbox_home
+    config.parent.mkdir()
+    alias = config.parent.with_name(config.parent.name.upper())
+    if not alias.exists():
+        pytest.skip("case-sensitive filesystem")
+    with pytest.raises(codex_sandbox.UnsafeRoot):
+        codex_sandbox.required_roots(alias)
+
+
+def test_codex_sandbox_rechecks_symlink_target_after_backup(codex_sandbox_home, monkeypatch):
+    from stoner import codex_sandbox, store
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    original = config.with_name("original.toml")
+    other = config.with_name("other.toml")
+    original.write_text('model = "old"\n')
+    other.write_text('model = "new"\n')
+    config.symlink_to(original)
+    backup = store.backup
+
+    def retarget_during_backup(path):
+        backup(path)
+        path.unlink()
+        path.symlink_to(other)
+
+    monkeypatch.setattr(store, "backup", retarget_during_backup)
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert config.resolve() == other
+    assert original.read_text() == 'model = "old"\n'
+    assert other.read_text() == 'model = "new"\n'

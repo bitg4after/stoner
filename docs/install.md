@@ -42,7 +42,7 @@ What `install.sh` does (safe to run again):
    - Creates the command link `~/.local/bin/stoner`
    - **Work folder**: shows the folder holding most of the repos your recent Claude and Codex sessions worked in → press Enter or type another path. stoner looks for repos up to 3 levels under it (including bare-repo folders like `app/.bare` + `app/main`)
    - **Builds the Rust binaries** (scanner, hooks, MCP) — asks to install Rust with the official rustup script if it is missing
-   - Registers hooks, the MCP server and the skill for Claude and Codex — asks whether Codex may use the read-only stoner tools without approval. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
+   - Registers hooks, the MCP server and the skill for Claude and Codex — asks separately before registering the Codex MCP server in its TOML file and before allowing read-only stoner tools without approval. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
    - (when cmux is installed) asks whether Claude may auto-approve the agent's cmux read, tab-rename and notify/status commands (`permissions.allow` in `~/.claude/settings.json`; `stoner uninstall` removes only the rules it added). `send`/`send-key` (typing into other tabs), `agent`, `new-surface`/`new-workspace`/`new-split`/`new-pane` (can run any command via `--command`), `open` (any URL), `browser` (eval, cookies…), `close-*`, `rpc` etc. still ask
    - (when Codex is installed) previews missing workspace-write sandbox settings and asks whether to apply them. See [Codex workspace-write sandbox](#codex-workspace-write-sandbox)
    - (macOS) asks whether to **register sync every 10 minutes**
@@ -58,7 +58,9 @@ A session is live while its agent process runs, even if it has been idle for day
 
 For Codex workers using `workspace-write`, setup shows the proposed diff for `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). It offers to enable outbound network access for commands such as `git fetch` and `gh`, and to add the stoner data directory, the install checkout's Git metadata when present, and the configured work folder to `writable_roots`. These grants let Codex modify the stoner database and logs directly, as well as write in the listed Git and work folders. Existing writable roots are kept.
 
-The prompt defaults to No. To give explicit consent for non-interactive installation, pass `--apply-codex-sandbox` to `install.sh` or `stoner setup`. Use `stoner setup --dry-run` to preview the changes. Setup backs up an existing config before applying the change. Run `stoner doctor` to check whether the settings are present, and restart Codex sessions to pick up a change.
+Choose a dedicated work folder with `stoner setup --root <folder>`. If you set `STONER_ROOT`, point it at that folder. Setup rejects proposed grants for the filesystem root, home, agent configuration directories, and the entire stoner installation, including aliases that resolve to those locations.
+
+The prompt defaults to No. For non-interactive installation, pass `--apply-codex-sandbox` to `install.sh` or `stoner setup` to approve the sandbox change. To register MCP separately from a script, run `stoner install-mcp`. Use `stoner setup --dry-run` to preview. Setup backs up an existing config and preserves its access controls before applying a change. If the file changes during setup or its access controls cannot be preserved, the proposed edit is skipped. Run `stoner doctor` to check whether the settings are present, and restart Codex sessions to pick up a change.
 
 ## Moving from the old install (uv tool)
 
