@@ -274,15 +274,13 @@ def test_herdr_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
     assert row(conn)[1] == "none" and fake.calls == []
 
 
-def test_herdr_answer_goes_to_next_waiting_tab_and_late_clear_waits(conn, monkeypatch):
+def test_herdr_answer_goes_to_next_waiting_tab(conn, monkeypatch):
     fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert fake.tabs("WAIT") == [("⏳ x", ["X"]), ("⏳ b", ["T1"])]
     fake.focused, fake.active = "WAIT", fake.ws["WAIT"]["tabs"][1]["id"]
-    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 늦은 권한 풀림 → 보고 있으면 미룸
-    assert fake.tabs("WAIT")[1] == ("⏳ b", ["T1"])
-    waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 권한 승인 → 보고 있어도 바로 되돌림
     assert fake.tabs("w1") == [("a", ["T0"]), ("b", ["T1"])] and "--no-focus" in fake.calls[-2]
     assert fake.calls[-1] == ["tab", "focus", "WAIT:t0"] and fake.focused == "WAIT"
 
@@ -528,34 +526,26 @@ def test_follow_setting_follows_restored_tab(conn, monkeypatch):
     assert _focus(move) == "true" and not any(c[0] == "focus-panel" for c in fake.calls)
 
 
-def test_late_permission_clear_does_not_move_tab_user_is_looking_at(conn, monkeypatch):
-    """권한 승인은 도구가 끝날 때(PostToolUse) 풀려 늦을 수 있음 → 보고 있는 탭은 그대로 두고 (화면 안 튐),
-    사용자가 다른 탭으로 가면 다음 hook 에서 화면 이동 없이 되돌림. 미루는 건 실패로 세지 않음."""
+def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypatch):
+    """권한 승인은 도구가 끝날 때(PostToolUse) 풀림 → 보고 있어도 미루지 않고 바로 되돌리고 화면은 다음 대기 탭으로
+    (미루면 세션이 stoner-wait 안에서 계속 일함)."""
     fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "WAIT", "S1")
-    for i in range(5):
-        waittab.clear(conn, SID, NOW + 1 + i, event="PostToolUse")
-    assert not waittab.waiting(conn, SID)
-    assert titles(fake, "WAIT") == ["A", "S1"] and not any(c[0] == "move-surface" for c in fake.calls[1:])
-    assert conn.execute(f"SELECT 1 FROM session_wait WHERE {waittab.PENDING_SQL}").fetchone()  # hook 이 계속 넘김
-    _viewing(fake, "WAIT", "A")
-    waittab.clear(conn, SID, NOW + 10, event="PostToolUse")
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
     move = [c for c in fake.calls if c[0] == "move-surface"][-1]
-    assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"]
-    assert not any(c[0] == "focus-panel" for c in fake.calls)
+    assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"] and titles(fake, "WAIT") == ["A"]
+    assert any(c[0] == "focus-panel" and "A" in c for c in fake.calls)
     assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
 
 
-def test_deferred_tab_follows_when_user_then_prompts(conn, monkeypatch):
+def test_last_waiting_tab_follows_on_stop(conn, monkeypatch):
     fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "new1", "S1")
     waittab.clear(conn, SID, NOW + 1, event="Stop")
-    assert titles(fake, "new1") == ["S1"]
-    waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
     move = [c for c in fake.calls if c[0] == "move-surface"][-1]
     assert _focus(move) == "true" and titles(fake, "W") == ["S0", "S1"]
 
