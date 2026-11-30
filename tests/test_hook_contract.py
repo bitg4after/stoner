@@ -312,24 +312,24 @@ def test_pre_tool_use_allows_same_kind_while_a_grant_is_live(env):
     이어진 세션(continued_in)이 여러 단계여도 (중간 ID 가 남은 이력) 두 구현이 같게."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
-    sed = "sed -i '' 's/a/b/' src/a.py"
+    read = "git log --oneline -3 src/a.py"
     base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
-            "tool_input": {"command": sed}}
+            "tool_input": {"command": read}}
     assert run_hook(env, base).stdout == ""
     now = time.time()
     conn = sqlite3.connect(db)
     with conn:
         conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at) "
-                     "VALUES ('s1', 'Bash: sed -i', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
+                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
         for sid, nxt in (("s0", "s0b"), ("s0b", "s1")):
             conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, continued_in) "
                          "VALUES (?, 'claude', 1, 1, ?)", (sid, nxt))
     conn.close()
     out = json.loads(run_hook(env, base).stdout)["hookSpecificOutput"]
-    assert out["permissionDecision"] == "allow" and "sed" not in out["permissionDecisionReason"]
+    assert out["permissionDecision"] == "allow" and "git" not in out["permissionDecisionReason"]
     out = json.loads(run_hook(env, {**base, "session_id": "s0"}).stdout)["hookSpecificOutput"]  # 두 단계 앞의 옛 ID
     assert out["permissionDecision"] == "allow"
-    for command in ("uv run pytest -q", "cp src/a.py src/b.py", f"{sed}; rm -rf build", "sed -i '' s/a/b/ /tmp/x"):
+    for command in ("uv run pytest -q", "git log > src/out.txt", f"{read}; rm -rf build", "git diff"):
         r = run_hook(env, {**base, "tool_input": {"command": command}})
         assert r.returncode == 0 and r.stdout == "", command
     assert (db.parent / "grant-allow.log").read_text().count("grant#1") == 2

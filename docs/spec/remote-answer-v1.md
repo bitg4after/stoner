@@ -79,7 +79,7 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 `비밀값` 분류는 판정이 아니라 가리기라서 명령·에이전트 설명·파일 경로의 낱말(token·secret 등)만으로도 걸린다.
 걸린 분류가 `비밀값` **하나뿐**이고 하는 일이 그 세션 자신의 작업 폴더 안에서 끝나면 분류를 지워 일반 버튼을 담는다. 모르면 지금처럼 가림.
 
-- 작업 폴더: 그 세션이 실제로 작업한 worktree(`session_worktree.worked_at` 이 있는 것 — 명령·읽기에 나온 참고 경로는 뺌)·지금 cwd 의 git 저장소 맨 위 폴더. 설치된 stoner checkout(`<stoner_home>/src` 가 가리키는 곳·지금 도는 stoner 코드의 저장소), stoner 폴더·데이터 폴더(지금·예전 위치), `~/.claude`·`~/.codex`·`~/.gemini`·`~/.config`·`~/Library`(launchd 포함), 비밀값 폴더, 홈 폴더 자체를 품거나 그 안에 있는 저장소는 제외. 경로는 모두 stoner 설정(`store`)에서 얻음
+- 작업 폴더: 에이전트 런타임이 hook 에 넘긴 지금 cwd 의 git 저장소 맨 위 폴더. 작업 이력(`session_worktree`)은 쓰지 않음 (도구 입력 글자에서 뽑은 경로도 담겨서 실제로 그곳에서 작업했는지 확인되지 않음). 설치된 stoner checkout(`<stoner_home>/src` 가 가리키는 곳·지금 도는 stoner 코드의 저장소), stoner 폴더·데이터 폴더(지금·예전 위치), `~/.claude`·`~/.codex`·`~/.gemini`·`~/.config`·`~/Library`(launchd 포함), 비밀값 폴더, 홈 폴더 자체를 품거나 그 안에 있는 저장소는 제외. 경로는 모두 stoner 설정(`store`)에서 얻음
 - 파일 도구(Edit·Write·MultiEdit·NotebookEdit): 대상이 작업 폴더 안(링크는 따라간 실제 경로), `.git` 밖, 에이전트 지시·자동 실행 파일(`CLAUDE.md`·`.envrc`·`.git/hooks` 등)·비밀값 파일(`.env`·`credentials.json`·`*.pem` 등)이 아님
 - Bash: 조각마다 읽기 전용 명령(`readonly.py` 와 같은 판정) 또는 경로가 다 보이는 쓰기 — `cp`·`mv`(재귀·링크 옵션 없이), `mkdir`·`touch`·`tee`(값 없는 짧은 옵션만), `sed -i`(사본 없이: `-i ''`, macOS 가 아니면 맨 `-i`; `w`·`e`·`r`·`-f` 없음), `cat`·`tee` 의 heredoc, `>`·`>>` — 이고 쓰는 곳이 모두 위 조건을 만족. 명령 치환·변수·셸 펼침(`*`)·인터프리터·`uv run`·`pytest` 같은 코드 실행·네트워크·`eval`·백그라운드·모르는 명령은 해당 안 됨
 - 쓰는 곳은 그 순간의 실제 대상으로 봄: 링크를 따라간 경로와 링크 자체(부모만 따라간 경로) 둘 다 위 조건을 만족해야 하고, 링크 수 2 이상(하드링크)인 기존 파일은 해당 안 됨. `cp`·`mv` 대상이 폴더면 `<폴더>/<원본 이름>` 을 봄. `mv` 는 원본도 봄 (폴더·링크 옮기기는 해당 안 됨)
@@ -89,18 +89,18 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 
 ### 같은 종류 허용 (`grant.py`)
 
-권한 확인 글에 두 번째 줄 버튼 `[이 세션 30분 같은 종류 허용]` (`ra:<token>:g`). 누르면 그 확인을 허용(키 `1`, 자리 비움은 hook 결정 allow)하고,
-실제로 허용됐을 때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(`guard.check`)이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령 전체, 비밀값 모양은 가림). **기록을 못 남기면 자동 허용하지 않고** 평소 확인 창으로 감. 사용자는 채널 `/grant log` 로 최근 기록을 봄.
+자리 비움(`mode = away`, hook 이 그 요청 token 을 기다리다 결정을 돌려주는 길 — Codex) 권한 확인 글에만 두 번째 줄 버튼 `[이 세션 30분 같은 종류 허용]` (`ra:<token>:g`). 누르면 그 요청에 hook 결정 allow 를 돌려주고,
+그때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(`guard.check`)이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령. 명령은 도구 입력 원문을 자르지 않고 비밀값 모양만 가려 JSON 글자로 — 줄바꿈·heredoc 본문도 한 줄 안에). **기록을 못 남기면 자동 허용하지 않고** 평소 확인 창으로 감. 사용자는 채널 `/grant log` 로 최근 기록을 봄.
 
-- 만드는 길은 사용자 버튼뿐: listen 이 받은 버튼 누름(허용 사용자·peer 아님·relay 잠금·보낸 글·같은 대화·`sent` 상태 — 허용·거부 버튼과 같은 검증) → `remote.answer_button`. 이 버튼은 게시한 글 ID 와 누른 사람이 꼭 있어야 함. 터미널 화면으로 답할 때는 화면의 확인 창에 기록한 명령 전체(파일 도구는 경로 전체)가 보일 때만 허용을 만듦 — 못 보면 키를 누르지 않고 허용 버튼을 쓰라고 알림. 자리 비움(hook 이 그 요청을 기다림)은 요청 자체에 답함
+- 만드는 길은 사용자 버튼뿐: listen 이 받은 버튼 누름(허용 사용자·peer 아님·relay 잠금·보낸 글·같은 대화·`sent` 상태 — 허용·거부 버튼과 같은 검증) → `remote.answer_button`. 이 버튼은 게시한 글 ID 와 누른 사람이 꼭 있어야 함
+- 터미널 모드(키 입력으로 답함 — Claude 자리 비움 `away-key` 포함)에는 버튼을 달지 않고 받지도 않음: 화면 글자로 창을 골라 키를 넣어서, 키를 받은 창이 채널에 보낸 바로 그 요청이라는 런타임 보장(요청 ID)이 없음. `/pending` 으로 다시 발급한 버튼(터미널 모드뿐)에도 없음
 - 에이전트 명령·MCP 도구로 만들거나 늘리거나 읽는 길은 없음. 표는 stoner 데이터 보호(`guard.self_protect`) 안이고 `stoner query` 로 읽을 수 있는 표(`query.TABLES`)에 없음. 자동 허용 사유(에이전트에게 보임)에도 종류·누른 사람을 싣지 않음. 에이전트가 쓸 수 있는 것은 끄기(`stoner grant --clear [세션]`)뿐
 - 버튼을 달지 않음·받지 않음: 위험 분류(작업 폴더 안 편집 판정 뒤)·잘린 명령, dispatcher 세션, 보호 중인 세션(다른 사람·relay 요청), `remote_grant off`, 종류를 못 정하는 것
-- 종류 (`grant.category`) — **효과를 확정할 수 있는 것만**, 위 '작업 폴더 안 편집' 과 같은 판정(`confine.scan`·`confine.edit`)을 그대로 씀
-  - Bash: 하는 일이 읽기와 그 세션 작업 폴더 안 쓰기뿐인 명령의 이름 묶음 (`git` 은 하위 명령까지, `sed -i` 는 따로). 파이프 뒤 `grep`·`head` 같은 읽기 명령과 `cd` 는 뺌. 새 명령도 같은 판정을 지나고 묶음이 허용한 묶음 안에 들면 같은 종류 (`git diff · git status` 허용은 `git status` 도 덮음)
-  - 파일 편집: 같은 작업 폴더
-  - 줄 수 없음: 코드를 실행하는 것(`uv run`·`pytest`·`make`·`npm`·인터프리터 — 그 코드가 무엇을 할지 모름), WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음), MCP 도구(같은 도구라도 인자마다 효과가 다름), stoner 를 부르는 명령, 돈·거래 낱말, 그 밖에 '작업 폴더 안 편집' 에 해당 안 되는 것 전부
+- 종류 (`grant.category`) — **쓰기 효과가 없는 Bash 만**, 위 '작업 폴더 안 편집' 과 같은 판정(`confine.scan`)을 지나고 쓰는 조각(쓰기 명령·`sed -i`·`>` 리다이렉트)이 하나도 없을 때
+  - Bash(읽기만): 명령 이름 묶음. `git` 은 하위 명령까지 — 검사(`readonly._git`)와 같은 해석(`readonly.git_sub`: `-C 폴더`·`--no-pager` 를 건너뜀). 파이프 뒤 `grep`·`head` 같은 짧은 읽기 명령과 `cd` 는 뺌. 새 명령도 쓰기 없이 같은 판정을 지나고 묶음이 허용한 묶음 안에 들면 같은 종류 (`git diff · git status` 허용은 `git status` 도 덮음, `git log` 허용은 `git log > f` 를 덮지 않음)
+  - 줄 수 없음: 쓰기 전부(파일 도구 편집·쓰는 Bash — 검사와 실행 사이에 링크·폴더가 바뀌어도 실행 시점에 경로를 강제할 수 없음. 2단계 일반 버튼으로 매번 사람이 봄), 코드를 실행하는 것(`uv run`·`pytest`·`make`·`npm`·인터프리터 — 그 코드가 무엇을 할지 모름), WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음), MCP 도구(같은 도구라도 인자마다 효과가 다름), stoner 를 부르는 명령, 돈·거래 낱말
 - 쓸 때도 다시 판정: 보호 중인 세션·dispatcher·stoner 보호에 걸림·위험 분류·1500자 넘는 명령이면 허용이 있어도 평소대로 확인
-- 이어진 세션: `continued_in` 을 끝까지 따라간 모든 ID 의 허용을 봄 (`store.session_chain`, Rust `CHAIN` 과 같음)
+- 이어진 세션: `continued_in` 을 끝까지 따라간 모든 ID 의 허용을 봄 (`store.session_chain`·Rust `CHAIN` 모두 64단계까지)
 - Rust hook(`stoner-hook`)은 살아 있는 허용·보호 표시가 이어진 세션 어디에든 있으면 PreToolUse 를 Python 으로 넘김 (`tests/test_hook_contract.py` 에서 두 경로가 같은 결과, 여러 단계 이력 포함)
 - 시간: 30분 (`remote_grant_min` 으로 1~30분, 늘릴 수 없음). 끄기: 채널 `/grant clear` · `stoner grant --clear [세션|all]`. 목록: 채널 `/grant`·`/pending`. 최근 자동 허용: 채널 `/grant log`
 

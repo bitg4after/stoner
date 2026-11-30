@@ -5,21 +5,23 @@
 
 지키는 것
 - 만드는 길은 하나: listen 이 확인한 사용자 버튼 누름(remote.answer_button → _answer, 버튼과 같은 검증: 허용 사용자·
-  보낸 글·대화·1회용 상태). 허용 버튼에는 게시한 글 ID·누른 사람이 꼭 있어야 하고, 터미널 화면으로 답하는 경우는 화면의 확인 창이
-  기록한 명령 전체와 맞을 때만 (hook 이 기다리는 away 모드는 그 요청 자체). 에이전트 명령·MCP 도구·파일 쓰기로는 못 만듦
+  보낸 글·대화·1회용 상태). 허용 버튼에는 게시한 글 ID·누른 사람이 꼭 있어야 하고, hook 이 그 요청(token)을 기다리며
+  결정을 돌려주는 자리 비움(away) 모드에서만 — 터미널 화면에 키를 넣는 길은 누른 버튼과 실제 확인 창을 묶을 런타임 요청 ID 가
+  없어서 버튼도 달지 않음. 에이전트 명령·MCP 도구·파일 쓰기로는 못 만듦
   (DB 는 stoner 데이터 보호(guard.self_protect) 안이고, stoner query 로 읽을 수 있는 표(query.TABLES)에도 없음).
   에이전트가 쓸 수 있는 것은 끄기(stoner grant --clear)뿐이고, 자동 허용 사유에도 종류·누른 사람을 싣지 않음.
-- 줄 수 있는 것은 효과를 확정할 수 있는 것뿐 (confine — 2단계와 같은 판정): 작업 폴더 안 파일 편집, 읽기와 작업 폴더 안
-  쓰기뿐인 Bash. 코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·WebFetch·MCP·모르는 명령은 매번 확인.
+- 줄 수 있는 것은 쓰기 효과가 없는 Bash 뿐 (confine.scan — 2단계와 같은 판정을 지나고 쓰는 조각이 없음). 쓰기(파일 도구 편집,
+  cp·mv·tee·sed -i·> 등)는 검사와 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서 매번 확인.
+  코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·WebFetch·MCP·모르는 명령도 매번 확인.
 - 그 밖에 줄 수 없는 것: 위험 분류(remote.classify)에 걸린 것·잘린 명령, stoner 보호(self_protect)에 걸린 것, 돈·거래 낱말,
   dispatcher 세션, 다른 사람의 요청을 받아 보호 중인 세션. 쓸 때도 같은 판정을 다시 거침.
 - 자동 허용마다 grant-allow.log 에 한 줄 (못 쓰면 자동 허용하지 않음). 사용자는 채널 /grant log 로 봄.
 - 시간: 최대 30분 (remote_grant_min 으로 줄일 수만 있음). 끄기: stoner grant --clear [세션] · 채널 /grant clear.
 
 종류
-- Bash: 명령 이름 묶음 (git 은 하위 명령까지, sed 는 sed -i 를 따로). 파이프 뒤 grep·head 같은 읽기 명령과 cd 는 뺌.
-  새 명령의 이름 묶음이 허용한 묶음 안에 들고 그 명령도 confine.scan 을 지나면 같은 종류.
-- 파일 편집(Edit·Write·MultiEdit·NotebookEdit): 같은 작업 폴더(git worktree) 안 (confine.edit 조건 그대로)."""
+- Bash(읽기만): 명령 이름 묶음 (git 은 하위 명령까지 — readonly.git_sub 로 검사와 같게 읽음, -C 폴더는 건너뜀).
+  파이프 뒤 grep·head 같은 짧은 읽기 명령과 cd 는 뺌. 새 명령도 쓰기 없이 confine.scan 을 지나고 이름 묶음이 허용한 묶음 안에
+  들면 같은 종류."""
 import json
 import re
 import time
@@ -47,11 +49,10 @@ ENABLED = "remote_grant"       # on(기본) | off: 버튼을 달지 않고 남�
 MINUTES = "remote_grant_min"   # 허용 시간 (분, 1~30)
 MAX_SEC = 1800.0
 LOG = "grant-allow.log"
-EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 # 하위 명령까지 봐야 종류가 갈리는 명령 (git diff 와 git log 는 다른 종류). confine.scan 을 지난 명령만 오므로 읽기 git 뿐
 _MULTI = {"git"}
-# 종류 묶음에서 빼는 것: 읽기만 하는 짧은 명령 (sed -i … | head 도 sed -i … 와 같은 종류). 판정은 confine.scan 이 이미 함
+# 종류 묶음에서 빼는 것: 짧은 읽기 명령 (git log | head 도 git log 와 같은 종류). 판정은 confine.scan 이 이미 함
 _IGNORE = {"grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "echo",
            "printf", "true", "column", "nl", "jq", "sleep", "pwd", "ls"}
 _MONEY = re.compile(r"(?i)(?<![a-z])(?:trad(?:e|es|ing)|orders?|buy|sell|payments?|pay|payouts?|transfers?|withdraw\w*|"
@@ -78,49 +79,43 @@ def label(conn) -> str:
 
 # ---------- 종류 ----------
 
-def _head_key(name: str, values: list[str]) -> str:
-    if name == "sed" and any(v.startswith(("-i", "--in-place")) for v in values):
-        return "sed -i"
+def _head_key(name: str, values: list[str]) -> str | None:
+    """종류 글의 한 낱말. git 은 검사(readonly._git)와 같은 해석으로 하위 명령을 붙임 (못 읽으면 None)."""
+    from stoner import readonly
     if name not in _MULTI:
         return name
-    subs = [v for v in values if not v.startswith("-")]
-    return f"{name} {subs[0]}" if subs else name
+    found = readonly.git_sub(values, Path("."))
+    return f"{name} {values[found[0]]}" if found else None
 
 
 def bash_heads(command: str, cwd: str | None, work: list[Path]) -> set[str] | None:
-    """Bash 명령의 종류 (이름 묶음). 하는 일이 읽기와 그 세션 작업 폴더 안 쓰기뿐이라고 확정될 때만 (confine.scan —
-    2단계와 같은 판정). 코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·모르는 명령은 None (매번 확인)."""
+    """Bash 명령의 종류 (이름 묶음). 하는 일이 읽기뿐이라고 확정될 때만 (confine.scan 을 지나고 쓰는 조각이 없음).
+    쓰기·코드 실행(테스트·빌드·인터프리터)·네트워크·모르는 명령은 None (매번 확인)."""
     from stoner import confine, guard
     if not isinstance(command, str) or "stoner" in command or _MONEY.search(command) or guard._OUTBOUND.search(command) \
             or guard._TERM_INPUT.search(command) or guard._IRREVERSIBLE.search(command):
         return None
     parts = confine.scan(command, cwd, work)
-    if not parts:
+    if not parts or any(writes for _, _, writes in parts):
+        return None  # 쓰기: 검사와 실행 사이에 링크·폴더가 바뀌어도 막을 수 없음
+    heads = {_head_key(name, values) for name, values, _ in parts}
+    if None in heads:
         return None
-    heads = {_head_key(name, values) for name, values in parts}
     sig = {h for h in heads if h not in _IGNORE}
     return sig or heads
 
 
 def category(tool: str, data: dict, cwd: str | None, work: list[Path]) -> str | None:
-    """허용을 줄 수 있으면 종류 글 (예: 'Bash: sed -i', 'Edit: <작업 폴더>'), 아니면 None.
-    줄 수 있는 것은 효과를 확정할 수 있는 것뿐: 작업 폴더 안 파일 편집과, 읽기·작업 폴더 안 쓰기뿐인 Bash.
-    WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음)·MCP(같은 도구라도 인자마다 효과가 다름)는 매번 확인."""
-    from stoner import confine, guard
-    if not isinstance(data, dict):
+    """허용을 줄 수 있으면 종류 글 (예: 'Bash: git log'), 아니면 None. 줄 수 있는 것은 읽기만 하는 Bash 뿐.
+    파일 편집·쓰는 Bash(실행 시점 경로를 강제할 수 없음), WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음),
+    MCP(같은 도구라도 인자마다 효과가 다름)는 매번 확인."""
+    from stoner import guard
+    if tool != "Bash" or not isinstance(data, dict):
         return None
     if guard.self_protect(tool, data, cwd if isinstance(cwd, str) else None):
         return None
-    if tool == "Bash":
-        heads = bash_heads(data.get("command"), cwd, work)
-        return f"Bash: {_SEP.join(sorted(heads))}" if heads else None
-    if tool in EDIT_TOOLS:
-        if not confine.edit(tool, data, cwd, work):
-            return None
-        p = confine._resolve(guard._norm(str(data.get("file_path") or data.get("notebook_path")), cwd))
-        root = next(r for r in work if confine._under(p, r))
-        return f"Edit: {root}"
-    return None
+    heads = bash_heads(data.get("command"), cwd, work)
+    return f"Bash: {_SEP.join(sorted(heads))}" if heads else None
 
 
 def covers(granted: str, kind: str) -> bool:
@@ -171,17 +166,18 @@ def match(grants: list[dict], tool: str, data: dict, cwd: str | None, work: list
 
 
 def audit(session_id: str, grant: dict, kind: str, tool: str, data: dict) -> bool:
-    """허용으로 자동 허용한 것마다 한 줄 (채널 /grant log). 명령은 자르지 않음 (비밀값 꼴만 가림).
+    """허용으로 자동 허용한 것마다 한 줄 (채널 /grant log). 명령은 도구 입력 원문 그대로 (에이전트 설명 없이, 자르지 않음),
+    비밀값 꼴만 가리고 JSON 글자로 적어 줄바꿈·heredoc 본문도 한 줄 안에 남김.
     못 쓰면 False — 부르는 쪽(guard.check)은 자동 허용하지 않고 평소 확인 창으로 돌림."""
     from stoner import remote
     from stoner.channels import redact
-    what = remote.summarize(tool, data).split("\n\n", 1)[0] if tool == "Bash" else remote.summarize(tool, data)
-    line = " ".join(what.split())
+    what = str(data.get("command", "")) if tool == "Bash" else remote.summarize(tool, data)
     granted = time.strftime("%m-%d %H:%M:%S", time.localtime(grant["created_at"]))
     try:
         with open(store.db_path().parent / LOG, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {str(session_id)[:8]} grant#{grant['id']} "
-                    f"[{kind}] by {grant['granted_by']} at {granted} · {tool}: {redact(line)}\n")
+                    f"[{kind}] by {grant['granted_by']} at {granted} · {tool}: "
+                    f"{json.dumps(redact(what), ensure_ascii=False)}\n")
             f.flush()
     except OSError:
         return False

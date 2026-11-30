@@ -4,7 +4,7 @@
 기능 worktree 안 소스를 고치는 평범한 확인도 '컴퓨터에서만' 이 됨. 실제로 하는 일이 아래 조건을 모두 만족하면
 remote.classify 가 그 분류를 지워 일반 버튼을 담음. 모르는 것이 하나라도 섞이면 False (지금처럼 무거운 길) — 보수적으로.
 
-- 대상 폴더: 이 세션이 실제로 작업한 worktree(session_worktree.worked_at — 참고로 본 경로는 뺌)·지금 cwd 의 git 저장소 맨 위 폴더. 단 설치된 stoner checkout(stoner_home/src 가 가리키는 곳·
+- 대상 폴더: 에이전트 런타임이 hook 에 넘긴 지금 cwd 의 git 저장소 맨 위 폴더 (작업 이력 기록은 쓰지 않음). 단 설치된 stoner checkout(stoner_home/src 가 가리키는 곳·
   지금 도는 stoner 코드의 저장소), stoner 폴더·데이터 폴더, 에이전트 설정(~/.claude·~/.codex·~/.gemini)·~/.config·~/Library
   (launchd 포함), 홈 폴더 자체를 품거나 그 안에 있는 저장소는 제외. 경로는 모두 stoner 설정(store)에서 얻음 (고정 경로 없음).
 - 파일 도구(Edit·Write·MultiEdit·NotebookEdit): 대상 파일이 그 폴더 안, .git 폴더 밖, 에이전트 지시·자동 실행 파일
@@ -16,7 +16,8 @@ remote.classify 가 그 분류를 지워 일반 버튼을 담음. 모르는 것�
   밖의 파일과 같은 내용이라 False. cp·mv 대상이 폴더면 그 안의 <폴더>/<이름>, 재귀·링크 옵션(-R·-a·-P·-L·-H)과 폴더 옮기기는 False.
   sed -i 는 사본(-i.bak)을 만들지 않는 꼴만 (macOS 의 맨 -i 는 다음 낱말을 사본 꼬리로 읽어서 False).
 - cd 는 그 뒤가 실제로 그 폴더에서 돈다고 확정될 때만 따라감 (앞이 || 거나 뒤가 ;·|| 면 False).
-- '같은 종류 허용'(grant.py)도 이 판정(scan)을 그대로 씀 — 따로 경로·cd 를 추적하지 않음."""
+- '같은 종류 허용'(grant.py)도 이 판정(scan)을 그대로 씀 — 따로 경로·cd 를 추적하지 않음. 단 쓰기 효과가 있는 조각은
+  허용 대상이 아님 (여기 검사와 실제 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서, 사람이 매번 보는 일반 버튼에만 씀)."""
 import re
 import sys
 from pathlib import Path
@@ -75,22 +76,13 @@ def allowed_root(root: Path) -> bool:
 
 
 def roots(conn, session_id: str | None, cwd: str | None) -> list[Path]:
-    """이 세션의 작업 폴더들 (실제로 작업한 worktree·cwd 의 저장소 맨 위, 제외 폴더는 뺌)."""
-    cands: list[Path] = []
-    if session_id:
-        sid = store.resolve_session(conn, session_id)
-        # 실제로 작업한 곳만 (hook.work_paths: cwd·파일 수정 대상). 명령·읽기에 나온 참고 경로(worked_at 없음)는 뺌
-        cands += [Path(r[0]) for r in conn.execute(
-            "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?) AND worked_at IS NOT NULL",
-            (session_id, sid))]
-    if isinstance(cwd, str) and cwd:
-        cands.append(Path(cwd))
-    out: list[Path] = []
-    for c in cands:
-        root = git_root(_resolve(c))
-        if root and root not in out and allowed_root(root):
-            out.append(root)
-    return out
+    """이 세션의 작업 폴더: 에이전트 런타임이 hook 에 넘긴 지금 cwd 의 저장소 맨 위 (제외 폴더면 없음).
+    session_worktree 기록은 쓰지 않음 — 도구 입력 글자(패치 대상처럼 보이는 경로 등)에서 뽑은 이력이라
+    실제로 그곳에서 작업했는지 확인되지 않음. conn·session_id 는 부르는 쪽 호환용."""
+    if not isinstance(cwd, str) or not cwd:
+        return []
+    root = git_root(_resolve(Path(cwd)))
+    return [root] if root and allowed_root(root) else []
 
 
 def _lexical(raw: str, here: Path) -> Path | None:
@@ -248,8 +240,8 @@ def bash(command: str, cwd: str | None, work: list[Path]) -> bool:
     return scan(command, cwd, work) is not None
 
 
-def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, list[str]]] | None:
-    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐이면 조각마다 (명령 이름, 인자), 아니면 None (cd 는 뺌)."""
+def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, list[str], bool]] | None:
+    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐이면 조각마다 (명령 이름, 인자, 쓰기 효과 여부), 아니면 None (cd 는 뺌)."""
     from stoner import guard, readonly
     if not work or not isinstance(command, str) or not command.strip() or len(command) > 4000:
         return None
@@ -312,10 +304,12 @@ def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, lis
             moved, prev_sep = True, s.sep
             continue
         prev_sep = s.sep
-        out.append((name, values))
+        inplace = _sed_inplace(values, here, work) if name == "sed" else None
+        # 쓰기 효과: 쓰기 명령·sed -i·> 리다이렉트 (tee 는 파일이 없어도 쓰기로 봄 — 보수적으로)
+        out.append((name, values, bool(writes) or name in _WRITERS or inplace is not None))
         if name in _WRITERS:
             ok = _writer(name, values, here, work)
-        elif name == "sed" and (inplace := _sed_inplace(values, here, work)) is not None:
+        elif inplace is not None:
             ok = inplace
         else:
             ok = _reads_ok(name, rest, here)
