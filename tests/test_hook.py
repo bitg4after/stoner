@@ -142,6 +142,29 @@ def test_resumed_session_is_alive_again(tmp_path, monkeypatch):
     assert conn.execute("SELECT ended_at FROM agent_session").fetchone() == (400.0,)
 
 
+def test_resumed_session_takes_the_new_terminal(tmp_path, monkeypatch):
+    """cmux 에서 끈 세션을 Orca 에서 resume 하면 env_stack·cmux_surface 를 새 터미널 값으로 바꿈 (옛 cmux 값이 남으면
+    who 가 cmux 로 보여 주고 top 이 옛 cmux 탭으로 이동하려 함)."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    monkeypatch.setattr(hook, "agent_version", lambda agent, pid: None)
+    a = make_repo(tmp_path, "A")
+    for k in ("HERDR_ENV", "GHOSTTY_SURFACE_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CMUX_WORKSPACE_ID", "WS")
+    monkeypatch.setenv("CMUX_SURFACE_ID", "S-1")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(a)}, 100.0)
+    conn = store.connect()
+    assert conn.execute("SELECT env_stack, cmux_surface FROM agent_session").fetchone() == ("cmux", "S-1")
+    monkeypatch.delenv("CMUX_WORKSPACE_ID")
+    monkeypatch.delenv("CMUX_SURFACE_ID")
+    monkeypatch.setenv("TERM_PROGRAM", "Orca")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(a)}, 200.0)
+    assert conn.execute("SELECT env_stack, cmux_surface FROM agent_session").fetchone() == ("cmux", "S-1")
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(a)}, 300.0)
+    assert conn.execute("SELECT env_stack, cmux_surface FROM agent_session").fetchone() == ("orca", None)
+
+
 def test_unknown_pid_is_retried_only_on_prompts(tmp_path, monkeypatch):
     """에이전트 프로세스를 못 찾은 세션도 도구 호출마다 ps 로 다시 찾지 않음 (hook 이 가장 자주 도는 경로)."""
     monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))

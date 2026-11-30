@@ -25,6 +25,9 @@ _EN = {
         "Enter a dedicated work folder for the Codex sandbox (Enter to skip): ",
     "Codex hook 기능 켜짐 (config.toml [features] hooks = true)": "Codex hooks enabled (config.toml [features] hooks = true)",
     "gh (GitHub CLI)": "gh (GitHub CLI)", "twg (Jira 조회)": "twg (Jira lookup)", "herdr (터미널 pane 관리)": "herdr (terminal panes)",
+    "Orca CLI (orca)": "Orca CLI (orca)",
+    "Orca 를 쓸 때만 필요: 없으면 Orca 터미널에 버튼 답·이동·닫기·직접 입력 안 됨":
+        "only needed with Orca: without it, Orca terminals get no button answers, focus, closing or direct input",
     "Rust 스캐너 (stoner-scan)": "Rust scanner (stoner-scan)",
     "Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)": "Rust hook·MCP (stoner-hook, stoner-wait, stoner-mcp)",
     "없거나 소스보다 오래됨 → hook·MCP 가 Python 으로 동작 (느리고 메모리를 더 씀, stoner install-scanner)":
@@ -186,6 +189,8 @@ def checks() -> list[Check]:
         Check(t("twg (Jira 조회)"), False, bool(_which("twg")), _which("twg") or "", t("없으면 Jira 상태·티켓 제목 안 보임")),
         Check(t("herdr (터미널 pane 관리)"), False, bool(_which("herdr")), _which("herdr") or "",
               t("없으면 Codex 알림·pane 이동·직접 입력 안 됨 (Claude 는 hook 으로 받음)")),
+        Check(t("Orca CLI (orca)"), False, bool(_which("orca")), _which("orca") or "",
+              t("Orca 를 쓸 때만 필요: 없으면 Orca 터미널에 버튼 답·이동·닫기·직접 입력 안 됨")),
         Check(t("Rust 스캐너 (stoner-scan)"), False, bool(scan_bin), scan_bin or str(scanner.installed_path()),
               t("없거나 소스보다 오래됨 → worktree 스캔이 느림 (Python 방식으로 동작, stoner install-scanner)")),
         Check(t("Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)"), False, scanner.native_ready(),
@@ -236,6 +241,9 @@ def doctor() -> int:
         print()
     missing = sum(1 for c in results if c.required and not c.ok)
     print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=missing) if missing else t("필수 항목 모두 있음"))
+    if _which("codex") and (warnings := codex_sandbox.rule_warnings()):
+        for warning in warnings:
+            print(f"  ! {warning}")
     from stoner import incident
     if lines := incident.doctor_lines():  # 사건은 설치 점검 결과(종료 코드)에 넣지 않음
         print()
@@ -452,10 +460,10 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     # Rust 바이너리를 먼저 빌드: MCP 등록 명령이 stoner-mcp 유무로 달라짐
     from stoner import scanner
     scanner.install(ask_rust=True, dry_run=dry_run)
-    hooks_install.install(dry_run)
+    hooks_install.install(dry_run, confirm_codex=True)
     hooks_install.install_cmux_permissions(dry_run, install._ask)
     install.install_mcp(dry_run, confirm_codex=True)
-    install.install_skill(dry_run)
+    install.install_skill(dry_run, confirm_codex=True)
     if sandbox_roots is not None:
         codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
                             approve=True if apply_codex_sandbox else None)

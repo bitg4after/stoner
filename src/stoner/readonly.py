@@ -196,7 +196,7 @@ def _gitfile_dirs(dot: Path) -> list[Path] | None:
             c = Path(common.read_text().strip())
             dirs.append(c if c.is_absolute() else gd / c)
         return dirs
-    except OSError:
+    except (OSError, ValueError):  # 못 푸는 글자(UnicodeDecodeError)·NUL 이 든 경로도 못 읽음으로 봄
         return None
 
 
@@ -223,29 +223,35 @@ def _nested_git_dirs(root: Path) -> list[Path] | None:
     return found
 
 
+def git_location(start: Path) -> tuple[Path, list[Path]] | None | bool:
+    """git 이 start 에서 찾을 저장소: (작업 트리 맨 위 또는 bare 폴더, git 폴더들 — worktree 면 공용 폴더 포함).
+    저장소가 아니면 False, 못 읽으면 None (_repo_conf_ok 가 씀)."""
+    try:
+        d = start.resolve()
+    except OSError:
+        return None
+    for cand in [d, *d.parents]:
+        dot = cand / ".git"
+        if (cand / "HEAD").is_file() and (cand / "config").is_file() and (cand / "objects").is_dir():
+            return cand, [cand]
+        if dot.is_dir():
+            return cand, [dot]
+        if dot.is_file():
+            dirs = _gitfile_dirs(dot)
+            return None if dirs is None else (cand, dirs)
+    return False
+
+
 def _repo_conf_ok(start: Path) -> bool:
     """저장소 설정(.git/config, worktree 면 공용 config 와 config.worktree)에 실행을 부르는 줄이 없는지, 훅 파일이 없는지.
     사용자 전역 설정(~/.gitconfig)은 사용자가 쓴 것이라 믿음. 저장소가 아니면 git 이 오류만 냄 → 됨.
     bare 저장소(.git 없이 HEAD·config·objects)도 그 폴더의 config 를 봄."""
-    try:
-        d = start.resolve()
-    except OSError:
-        return False
-    for cand in [d, *d.parents]:
-        dot = cand / ".git"
-        if (cand / "HEAD").is_file() and (cand / "config").is_file() and (cand / "objects").is_dir():
-            git_dirs = [cand]
-            break
-        if dot.is_dir():
-            git_dirs = [dot]
-            break
-        if dot.is_file():
-            git_dirs = _gitfile_dirs(dot)
-            if git_dirs is None:
-                return False
-            break
-    else:
+    found = git_location(start)
+    if found is False:
         return True
+    if found is None:
+        return False
+    cand, git_dirs = found
     # submodule: git status 는 submodule 마다 그 안에서 git 을 다시 돌림 → .git/modules/** 의 config·훅도 같이 봄
     try:
         git_dirs += [c.parent for gd in list(git_dirs) if (gd / "modules").is_dir()

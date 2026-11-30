@@ -127,8 +127,7 @@ def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None =
 
 def _is_dispatcher(conn, sid: str) -> bool:
     from stoner import mailbox
-    return conn.execute(f"SELECT 1 FROM ({mailbox.DISPATCHERS}) WHERE session_id IN (?, ?)",
-                        (sid, store.resolve_session(conn, sid))).fetchone() is not None
+    return mailbox.is_dispatcher(conn, sid)
 
 
 def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str | None = None,

@@ -30,7 +30,7 @@ flowchart LR
   stoner["<b>stoner</b><br/>에이전트 작업의 로컬 SSOT"]:::sys
   code["git · GitHub · Jira"]:::ext
   chat["채널<br/>Telegram · Slack …"]:::ext
-  term["터미널 도구<br/>cmux · herdr · tmux …"]:::ext
+  term["터미널 도구<br/>cmux · herdr · Orca · tmux …"]:::ext
   chain["EVM 체인<br/>agentnet, 선택"]:::ext
 
   dev -->|"CLI · TUI"| stoner
@@ -70,7 +70,7 @@ flowchart LR
 |---|---|---|
 | **기록** | 에이전트 hook(`SessionStart`·`UserPromptSubmit`·`PreToolUse`·`PostToolUse`·`Stop` 등)이 세션, 만진 worktree, 만든 PR 을 기록. 세션은 에이전트 프로세스가 떠 있는 동안 살아 있는 것으로 봄 | `hook.py`, `native/src/bin/hook.rs` |
 | **sync** | git·GitHub(`gh`)·Jira(`twg`) 상태를 스냅샷 하나로 모아 DB 에 반영하고 바뀐 점을 이벤트로 남김. launchd 로 10분마다 | `snapshot.py`, `sync.py`, `git_scan.py`, `scanner/` |
-| **우편함** | 세션 사이 메시지: `event`, `handoff`(`submitted → accepted → working → completed`), `reply`. 받는 곳은 세션·티켓·worktree·에이전트·역할·채널. 다음 hook 때 주입하거나, 쉬는 세션을 깨워 전달 (Claude 는 `stoner-wait`, 그 밖은 herdr) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
+| **우편함** | 세션 사이 메시지: `event`, `handoff`(`submitted → accepted → working → completed`), `reply`. 받는 곳은 세션·티켓·worktree·에이전트·역할·채널. 다음 hook 때 주입하거나, 쉬는 세션을 깨워 전달 (Claude 는 `stoner-wait`, 그 밖은 herdr. `wake_terminal` 을 켜면 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구 입력) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
 | **메모** | 나중에 할 일·기억할 것. 사용자·세션·채널이 남김. 종류 `pending`·`done`·`approved`, 열린 메모가 붙은 worktree 는 정리하지 않음 | `memo.py` |
 | **채널과 dispatcher** | `stoner listen` 이 Telegram·Slack 을 우편함에 연결. 보낸 말은 *dispatcher* 세션(`role:dispatcher`)이 받아 직접 답하거나, 새 작업 세션을 띄워 넘김(`--to new`). 결과는 같은 스레드로 돌아옴 | `ingress.py`, `channels/`, [ingress v1](docs/spec/ingress-v1.md) |
 | **원격 답변** | 세션이 권한 확인 창·질문에서 멈추면 채널로 버튼과 함께 보내고, 사용자가 누른 대로 답함 | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |
@@ -114,6 +114,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | 지난 대화 세션 찾기 | `stoner search 로그인 리팩터링` (세션 제목 + 사용자가 쓴 말 + 에이전트 답변, 다시 여는 명령까지) |
 | 다른 세션에 메시지·작업 넘기기 | `stoner send "리뷰 부탁" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
 | 보낸 메시지가 어디까지 갔는지 | `stoner log --msg <id>` (배달·확인·깨우기 시도·답장) / `stoner log --delivery` / agentnet 은 `stoner net status <id>` |
+| 세션을 Orca 로 옮기기 | `stoner move --to orca <ID>` (`--dry-run` 으로 먼저 확인. 입력 대기 중인 세션만 — 옛 프로세스를 끝내고 Orca 터미널에서 대화를 이어 연 뒤 옛 탭을 닫음) |
 | 레포별 운영 브랜치 확인 | `stoner prod-branch` (↑↓ 레포 · ←→ 값 · `i` 브랜치 이름 입력) |
 
 에이전트에게는 "지금 뭐 하고 있지", "메모해 둬", "주간 report 만들어 줘" 처럼 말하면 됨 (스킬·MCP 도구가 위 명령을 대신 씀).

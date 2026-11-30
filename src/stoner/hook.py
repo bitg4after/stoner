@@ -240,6 +240,11 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         elif state[2] and event == "UserPromptSubmit":
             # 백그라운드로 옮겨 새 ID 로 이어진 뒤 옛 ID 로는 프롬프트가 안 옴 → 오면 옛 ID 를 다시 열어 쓰는 것
             store.reopen_continued(conn, session_id, agent_pid(agent))
+        if state is not None and event == "SessionStart":
+            # resume 한 세션은 다른 터미널(cmux → Orca 등)에서 열렸을 수 있음 → 옛 터미널 기록을 지금 값으로 바꿈
+            from stoner import agents
+            store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)),
+                                   os.environ.get("CMUX_SURFACE_ID") or None)
         store.touch_session(conn, session_id, now, prompt=event == "UserPromptSubmit", ended=event == "SessionEnd",
                             socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
                             # cmux 안에서 뜬 에이전트의 surface. top 의 cmux 이동에 씀 (물려받은 값일 수 있어 알림은 adapters.cmux_surface_of)

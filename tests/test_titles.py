@@ -121,3 +121,25 @@ def test_continued_session_is_merged(tmp_path, monkeypatch):
     _, new_lines = top.detail(conn, "session", "new", 2e9, "/")
     assert any(getattr(x, "ref", None) == "new" and "→ new" in x.text for x in old_lines)
     assert any("이전 ID" in str(x) and "old" in str(x) for x in new_lines)
+
+
+def test_merge_moves_dispatcher_records_and_fixes_old_ones(tmp_path, monkeypatch):
+    """대화가 새 세션 ID 로 이어지면 dispatcher 역할·띄운 기록도 따라감. 예전 merge 가 옛 ID 에 남긴 기록은 refresh 가 옮김."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        for sid in ("old", "new", "legacy", "now"):
+            store.insert_session(conn, sid, "claude", None, [], "/tmp", None, 1)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'old', 1)")
+        conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('old', 1)")
+        store.merge_session(conn, "old", "new", 5)
+    assert conn.execute("SELECT session_id FROM session_role").fetchall() == [("new",)]
+    assert conn.execute("SELECT session_id FROM spawned_session").fetchall() == [("new",)]
+    with conn:  # 옮기기 전 코드로 합친 기록: continued_in 만 생기고 역할·띄운 기록은 옛 ID 에 남음
+        conn.execute("UPDATE session_role SET role = 'other', session_id = 'legacy'")
+        conn.execute("UPDATE spawned_session SET session_id = 'legacy'")
+        conn.execute("UPDATE agent_session SET continued_in = 'now' WHERE session_id = 'legacy'")
+    titles.refresh(conn)
+    assert conn.execute("SELECT session_id FROM session_role").fetchall() == [("now",)]
+    assert conn.execute("SELECT session_id FROM spawned_session").fetchall() == [("now",)]
+    assert store.fix_continued_dispatcher_records(conn) == 0  # 한 번 옮기면 할 일 없음

@@ -776,3 +776,16 @@ def test_unrelated_toml_and_orca_reads_are_not_flagged():
     assert not guard.instruction_path(Path("/repo/pyproject.toml"))
     assert not guard.instruction_path(Path("/repo/config.toml"))
     assert guard.decide("Bash", {"command": "orca terminal read --terminal term_1 --screen"}, "/repo") is None
+
+
+def test_continued_dispatcher_is_dispatcher():
+    """역할 기록이 옛 세션 ID 에 남아 있어도 이어진 세션은 dispatcher (확인 창 대신 거부·같은 종류 허용 버튼 안 줌)."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        for sid in ("disp-old", "disp-new", "other"):
+            _session(conn, sid, now)
+        store.merge_session(conn, "disp-old", "disp-new", now)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp-old', ?)", (now,))
+    assert guard.is_dispatcher(conn, "disp-new") and guard.is_dispatcher(conn, "disp-old")
+    assert not guard.is_dispatcher(conn, "other")

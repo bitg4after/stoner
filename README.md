@@ -30,7 +30,7 @@ flowchart LR
   stoner["<b>stoner</b><br/>local SSOT of agent work"]:::sys
   code["git · GitHub · Jira"]:::ext
   chat["Channels<br/>e.g. Telegram, Slack"]:::ext
-  term["Terminal tools<br/>cmux · herdr · tmux …"]:::ext
+  term["Terminal tools<br/>cmux · herdr · Orca · tmux …"]:::ext
   chain["EVM chain<br/>agentnet, optional"]:::ext
 
   dev -->|"CLI · TUI"| stoner
@@ -70,7 +70,7 @@ flowchart LR
 |---|---|---|
 | **Recording** | Agent hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, …) record each session, the worktrees it touched and the PRs it opened. A session counts as live while its agent process runs | `hook.py`, `native/src/bin/hook.rs` |
 | **Sync** | Collects git, GitHub (`gh`) and Jira (`twg`) state into one snapshot, writes it to the DB and logs what changed as events. Runs every 10 minutes from launchd | `snapshot.py`, `sync.py`, `git_scan.py`, `scanner/` |
-| **Mailbox** | Messages between sessions: `event`, `handoff` (`submitted → accepted → working → completed`), `reply`. Addressed to a session, ticket, worktree, agent, role or channel. Delivered by injecting into the next hook, or by waking an idle session (`stoner-wait` for Claude, herdr for others) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
+| **Mailbox** | Messages between sessions: `event`, `handoff` (`submitted → accepted → working → completed`), `reply`. Addressed to a session, ticket, worktree, agent, role or channel. Delivered by injecting into the next hook, or by waking an idle session (`stoner-wait` for Claude, herdr for others; with `wake_terminal` on, a fixed notice is typed into the cmux tab, herdr pane or Orca terminal) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
 | **Memos** | Notes for later — from you, a session or a channel. Kinds `pending`/`done`/`approved`; open ones keep their worktree from being cleaned | `memo.py` |
 | **Channels and dispatcher** | `stoner listen` connects Telegram or Slack to the mailbox. What you send goes to a *dispatcher* session (the `role:dispatcher`), which answers or hands it to a working session it spawns (`--to new`); replies go back to the same thread | `ingress.py`, `channels/`, [ingress v1](docs/spec/ingress-v1.md) |
 | **Remote answers** | When a session stops at a permission prompt or a question, the prompt is sent to your channel with buttons, and your press answers it | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |
@@ -114,6 +114,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
 | Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
 | See how far a sent message got | `stoner log --msg <id>` (delivery, ack, wake attempts, replies) / `stoner log --delivery` / for agentnet `stoner net status <id>` |
+| Move a session into Orca | `stoner move --to orca <ID>` (`--dry-run` to check first; idle sessions only — the old process ends, the conversation resumes in an Orca terminal and the old tab closes) |
 | Check each repo's production branch | `stoner prod-branch` (↑↓ repo · ←→ value · `i` to type a branch) |
 
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.

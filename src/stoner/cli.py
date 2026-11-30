@@ -246,6 +246,9 @@ _EN = {
     "stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)":
         "close the terminal tab of a session stoner spawned (finished working sessions and old dispatchers, only while idle)",
     "세션 ID 또는 앞부분 (8자 이상)": "session ID or its prefix (8+ characters)",
+    "cmux 탭·herdr pane 의 세션을 Orca 터미널로 옮김 (입력 대기 중인 세션만, 대화는 resume 으로 이어짐)":
+        "move a session from a cmux tab or herdr pane to an Orca terminal (idle sessions only; the conversation resumes)",
+    "옮기지 않고 옮길 수 있는지만 보기": "only check whether it can be moved",
     "닫음: {name} — {text}": "closed: {name} — {text}",
     "안 닫음: {name} — {text}": "not closed: {name} — {text}",
     "launchd 로 stoner listen 상시 실행 등록": "register stoner listen to run always via launchd",
@@ -804,6 +807,19 @@ class _Parser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
 
 
+def cmd_move(args: argparse.Namespace) -> None:
+    """stoner move --to orca <세션>…: 하나라도 못 옮기면 종료 코드 1."""
+    from stoner import move
+    conn = store.connect()
+    failed = False
+    for ref in args.sessions:
+        ok, name, text = move.move(conn, ref, args.dry_run)
+        print(f"{name} — {text}")
+        failed = failed or not ok
+    if failed:
+        raise SystemExit(1)
+
+
 def cmd_close(args: argparse.Namespace) -> None:
     """stoner close <세션>…: 닫아도 되는지는 tabs.close 가 기록으로 확인. 하나라도 못 닫으면 종료 코드 1."""
     from stoner import tabs
@@ -899,6 +915,10 @@ def main() -> None:
     role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
     close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
+    mv = sub.add_parser("move", help=t("cmux 탭·herdr pane 의 세션을 Orca 터미널로 옮김 (입력 대기 중인 세션만, 대화는 resume 으로 이어짐)"))
+    mv.add_argument("--to", required=True, choices=["orca"])
+    mv.add_argument("--dry-run", action="store_true", help=t("옮기지 않고 옮길 수 있는지만 보기"))
+    mv.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     gp = sub.add_parser("guard", help=t("다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기"))
     gp.add_argument("--off", metavar="SESSION|all", help=t("이 세션의 제한을 풂 (사용자가 직접 실행)"))
     grp = sub.add_parser("grant", help=t("채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)"))
@@ -1159,6 +1179,8 @@ def main() -> None:
             ingress.role_main(args.action, args.role, args.session, args.force)
     elif args.command == "close":
         cmd_close(args)
+    elif args.command == "move":
+        cmd_move(args)
     elif args.command == "guard":
         from stoner import guard
         guard.main(args.off)

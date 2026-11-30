@@ -347,6 +347,9 @@ def test_cmux_permissions_skipped_without_cmux_or_on_dry_run(claude_settings, mo
 def codex_sandbox_home(tmp_path, monkeypatch):
     from stoner import lifecycle, store
 
+    temp_root = tmp_path / "scratch"
+    temp_root.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp_root))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom-codex"))
     monkeypatch.setenv("STONER_HOME", str(tmp_path / "custom-stoner"))
@@ -358,7 +361,7 @@ def codex_sandbox_home(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("STONER_ROOT", str(root))
     config = tmp_path / "custom-codex/config.toml"
-    return config, [str(p.resolve()) for p in (store.data_dir(), checkout / ".git", root)]
+    return config, [str(p.resolve()) for p in (checkout / ".git", root)]
 
 
 def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, monkeypatch, capsys):
@@ -466,7 +469,9 @@ def test_codex_sandbox_does_not_overwrite_concurrent_edit(codex_sandbox_home, mo
     (True, ["--apply-codex-sandbox", "--dry-run"], False),
     (True, ["--apply-codex-sandbox"], True),
 ])
-def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch, capsys, installed, flags, applied):
+def test_codex_sandbox_through_setup_and_doctor(
+    codex_sandbox_home, monkeypatch, capsys, installed, flags, applied,
+):
     import sys
     from stoner import cli, hooks_install, lifecycle, scanner, setup
 
@@ -487,9 +492,48 @@ def test_codex_sandbox_through_setup_and_doctor(codex_sandbox_home, monkeypatch,
     assert ("Codex sandbox settings (workspace-write)" in output) is installed
     assert ("+network_access = true" in output) is installed
     assert config.exists() is applied
+    assert not (config.parent / "rules").exists()
     if installed:
         assert all(root in output for root in roots)
         assert ("network_access or writable_roots missing" in output) is not applied
+
+
+def test_codex_doctor_reports_risky_existing_rules(codex_sandbox_home, monkeypatch, capsys):
+    from stoner import setup
+
+    config, _ = codex_sandbox_home
+    rules = config.parent / "rules"
+    rules.mkdir(parents=True)
+    default = rules / "default.rules"
+    text = """
+# prefix_rule(pattern=["gh", "pr", "merge"])
+prefix_rule(
+    decision="allow",
+    pattern=['git', ['show', 'push'], 'origin', 'main'],
+)
+prefix_rule(pattern=["gh", "pr", "merge"], decision="prompt")
+prefix_rule(pattern=["gh", "repo", "create"])
+prefix_rule(pattern=["gh", "api", "--method", "POST"])
+"""
+    default.write_text(text)
+    legacy = rules / "stoner.rules"
+    legacy_text = 'prefix_rule(pattern=["gh", "pr", ["view", "list"], "--"])\n'
+    legacy.write_text(legacy_text)
+    other = rules / "custom.rules"
+    other.write_text('prefix_rule(pattern=["/usr/bin/git", "merge"])\n')
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(setup, "_which", lambda command: "/bin/codex" if command == "codex" else None)
+
+    setup.doctor()
+
+    output = capsys.readouterr().out
+    assert "default.rules" in output and "git push" in output and "gh repo create" in output
+    assert "gh api" in output
+    assert "custom.rules" in output and "git merge" in output
+    assert "gh pr merge" not in output
+    assert "stoner.rules" in output and "gh pr view" in output and "gh pr list" in output
+    assert legacy.read_text() == legacy_text
+    assert default.read_text() == text
 
 
 @pytest.mark.parametrize("folder", [
@@ -665,15 +709,19 @@ def codex_cli_env(codex_sandbox_home, tmp_path):
     codex = binaries / "codex"
     codex.write_text("#!/bin/sh\nexit 0\n")
     codex.chmod(0o700)
-    return dict(os.environ, STONER_LANG="en", PATH=f"{binaries}:/usr/bin:/bin:/usr/sbin:/sbin",
+    env = {key: os.environ[key] for key in ("HOME", "TMPDIR", "CODEX_HOME", "STONER_HOME", "STONER_DB", "STONER_ROOT")}
+    return dict(env, STONER_LANG="en", PATH=f"{binaries}:/usr/bin:/bin:/usr/sbin:/sbin",
                 PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
 
 
 def test_setup_with_piped_yes_leaves_codex_config_unchanged(codex_sandbox_home, codex_cli_env):
     import subprocess
     import sys
+    from pathlib import Path
 
     config, _ = codex_sandbox_home
+    codex_home = Path.home() / ".codex"
+    codex_home.mkdir()
     config.parent.mkdir()
     original = b'model = "preview-example"\nmcp_servers = {}\n'
     config.write_bytes(original)
@@ -684,7 +732,11 @@ def test_setup_with_piped_yes_leaves_codex_config_unchanged(codex_sandbox_home, 
     assert config.read_bytes() == original
 
 
+    assert list(codex_home.iterdir()) == []
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
+
 def test_install_mcp_with_no_codex_config(codex_sandbox_home, codex_cli_env, dry_run):
     import subprocess
     import sys
@@ -760,3 +812,89 @@ def test_codex_sandbox_rechecks_symlink_target_after_backup(codex_sandbox_home, 
     assert config.resolve() == other
     assert original.read_text() == 'model = "old"\n'
     assert other.read_text() == 'model = "new"\n'
+
+
+@pytest.mark.parametrize("network", [False, True])
+@pytest.mark.parametrize("kind", ["home", "data", "alias", "relative"])
+def test_codex_current_roots_block_sandbox_changes(codex_sandbox_home, monkeypatch, capsys, network, kind):
+    import json
+    from pathlib import Path
+
+    from stoner import codex_sandbox, store
+
+    config, required = codex_sandbox_home
+    config.parent.mkdir()
+    data = store.data_dir()
+    data.mkdir(parents=True, exist_ok=True)
+    alias = config.parent.parent / "data-alias"
+    alias.symlink_to(data, target_is_directory=True)
+    unsafe = {"home": Path.home(), "data": data, "alias": alias, "relative": Path("..")}[kind]
+    original = (
+        "[sandbox_workspace_write]\n"
+        f"network_access = {str(network).lower()}\n"
+        f"writable_roots = {json.dumps([*required, str(unsafe)])}\n"
+    )
+    config.write_text(original)
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(install, "_ask", lambda _: pytest.fail("unsafe proposal reached the consent prompt"))
+
+    ok, detail = codex_sandbox.status(required)
+    assert not ok and "existing writable_roots" in detail
+    codex_sandbox.offer(required, dry_run=False, approve=True)
+    assert "existing writable_roots" in capsys.readouterr().out
+    assert config.read_text() == original
+
+
+@pytest.mark.parametrize("key", ["exclude_slash_tmp", "exclude_tmpdir_env_var"])
+def test_codex_does_not_add_explicit_temp_roots(codex_sandbox_home, key):
+    import tomllib
+    from stoner import codex_sandbox
+
+    config, _ = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text(f"[sandbox_workspace_write]\n{key} = true\n")
+
+    codex_sandbox.offer(codex_sandbox.required_roots(), dry_run=False, approve=True)
+
+    values = tomllib.loads(config.read_text())["sandbox_workspace_write"]
+    assert values[key] is True
+    assert str(config.parent.parent / "scratch") not in values["writable_roots"]
+
+
+@pytest.mark.parametrize("key", ["exclude_slash_tmp", "exclude_tmpdir_env_var"])
+def test_codex_rejects_a_root_that_reopens_excluded_temp(codex_sandbox_home, key, monkeypatch, capsys):
+    from pathlib import Path
+    from stoner import codex_sandbox
+
+    config, required = codex_sandbox_home
+    config.parent.mkdir()
+    original = f"[sandbox_workspace_write]\n{key} = true\n"
+    config.write_text(original)
+    work = Path("/tmp") if key == "exclude_slash_tmp" else config.parent.parent / "scratch"
+    monkeypatch.setenv("STONER_LANG", "en")
+
+    codex_sandbox.offer([*required, str(work)], dry_run=False, approve=True)
+
+    assert "excluded temporary directory" in capsys.readouterr().out
+    assert config.read_text() == original
+
+
+def test_codex_hook_and_skill_confirm_separately(tmp_path, monkeypatch):
+    from stoner import hooks_install
+
+    home = tmp_path / ".codex"
+    home.mkdir()
+    hook = home / "hooks.json"
+    skill = home / "skills/stoner"
+    monkeypatch.setattr(hooks_install, "TARGETS", {"codex": (hook, ["SessionStart"], False)})
+    monkeypatch.setattr(install, "SKILL_TARGETS", [skill])
+    answers = iter([False, True, True])
+    monkeypatch.setattr(install, "_ask", lambda _: next(answers))
+
+    hooks_install.install(False, confirm_codex=True)
+    install.install_skill(False, confirm_codex=True)
+    assert not hook.exists()
+    assert skill.resolve() == install.SKILL_SRC
+
+    hooks_install.install(False, confirm_codex=True)
+    assert hook.is_file()
