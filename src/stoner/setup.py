@@ -236,6 +236,9 @@ def doctor() -> int:
         print()
     missing = sum(1 for c in results if c.required and not c.ok)
     print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=missing) if missing else t("필수 항목 모두 있음"))
+    if _which("codex") and (warnings := codex_sandbox.rule_warnings()):
+        for warning in warnings:
+            print(f"  ! {warning}")
     from stoner import incident
     if lines := incident.doctor_lines():  # 사건은 설치 점검 결과(종료 코드)에 넣지 않음
         print()
@@ -452,10 +455,10 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     # Rust 바이너리를 먼저 빌드: MCP 등록 명령이 stoner-mcp 유무로 달라짐
     from stoner import scanner
     scanner.install(ask_rust=True, dry_run=dry_run)
-    hooks_install.install(dry_run)
+    hooks_install.install(dry_run, confirm_codex=True)
     hooks_install.install_cmux_permissions(dry_run, install._ask)
     install.install_mcp(dry_run, confirm_codex=True)
-    install.install_skill(dry_run)
+    install.install_skill(dry_run, confirm_codex=True)
     if sandbox_roots is not None:
         codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
                             approve=True if apply_codex_sandbox else None)
