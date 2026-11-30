@@ -1,5 +1,6 @@
-"""Preview and optionally apply the workspace-write settings stoner workers use."""
+"""Preview Codex workspace-write settings and inspect approval rules."""
 
+import ast
 import difflib
 import json
 import os
@@ -10,6 +11,17 @@ from pathlib import Path
 from stoner import codex_config, i18n, store
 
 _SECTION = "sandbox_workspace_write"
+_RISKY_PREFIXES = (
+    ("git", "push"),
+    ("git", "merge"),
+    ("gh", "api"),
+    ("gh", "pr", "merge"),
+    ("gh", "repo", "create"),
+    ("gh", "repo", "delete"),
+    ("rm",),
+)
+_PR_LOOKUPS = ("view", "list", "checks", "diff")
+
 _EN = {
     "설정 완료": "configured",
     "Codex sandbox 에 쓸 수 없는 경로: {path} → stoner setup --root <작업 폴더> 로 별도 작업 폴더 지정":
@@ -18,10 +30,16 @@ _EN = {
         "network_access or writable_roots missing → run stoner setup to review the proposed change",
     "network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용":
         "network_access = true enables outbound network access from workspace-write, including for git and gh.",
-    "writable_roots: 기존 경로를 유지하고 stoner 데이터, 설치 소스의 Git 메타데이터(있는 경우), 작업 폴더에 쓰기 허용":
-        "writable_roots keeps existing paths and allows writes to stoner data, the install checkout's Git metadata (if present), and the work folder.",
-    "이 설정을 적용하면 Codex 가 stoner DB·로그 등 데이터 폴더의 파일을 직접 수정할 수 있음":
-        "With these settings, Codex can directly modify files in the stoner data directory, including the database and logs.",
+    "writable_roots: 기존 경로를 유지하고 작업 폴더와 설치 checkout 의 Git 메타데이터를 추가":
+        "writable_roots keeps existing paths and adds the work folder and the install checkout's Git metadata.",
+    "쓰기 경로 {path} 가 제외된 임시 경로를 포함함 → 별도 작업 폴더 지정":
+        "writable root {path} covers an excluded temporary directory → select a dedicated work folder",
+    "기존 writable_roots 의 {path} 경로를 안전하게 확인할 수 없음 → {config} 에서 직접 검토":
+        "unsafe or ambiguous path {path} in existing writable_roots → review it in {config} before changing sandbox settings",
+    "Codex 규칙 경고: {file} 에서 {commands} 허용 규칙 발견 → 직접 검토":
+        "Codex rules warning: {file} contains allow rules for {commands} → review manually",
+    "Codex 규칙 경고: {file} 의 규칙을 검사할 수 없음":
+        "Codex rules warning: could not inspect rules in {file}",
     "이 Codex sandbox 설정을 적용할까?": "Apply these Codex sandbox settings?",
     "Codex sandbox 설정 적용: {path}": "Applied Codex sandbox settings in {path}",
 }
@@ -46,10 +64,7 @@ def _contains(outer: Path, inner: Path) -> bool:
         return False
 
 
-def required_roots(work_root: Path | None = None) -> list[str]:
-    from stoner import lifecycle
-    from stoner.git_scan import _common_dir
-
+def _protected_roots() -> list[Path]:
     home = Path.home().resolve()
     stoner_home = store.stoner_home()
     lexical_stoner_home = Path(os.path.abspath(stoner_home))
@@ -58,23 +73,39 @@ def required_roots(work_root: Path | None = None) -> list[str]:
     install_dirs = (
         lexical_stoner_home, lexical_stoner_home.resolve(), stoner_home.resolve(),
         default_stoner_home, default_stoner_home.resolve(),
+        store.data_dir().resolve(), store.legacy_data_dir().resolve(), store.db_path().resolve(),
     )
     config = codex_config.config_path()
-    protected = [home / ".codex", home / ".claude", home / ".gemini", config.parent, config]
-    protected += [Path(os.environ[name]).expanduser()
-                  for name in ("CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME") if os.environ.get(name)]
-    protected = [Path(os.path.abspath(path)) for path in protected]
-    protected += [path.resolve() for path in protected]
+    settings = [home / ".codex", home / ".claude", home / ".gemini", config.parent, config]
+    settings += [Path(os.environ[name]).expanduser()
+                 for name in ("CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME") if os.environ.get(name)]
+    return [*install_dirs, *(Path(os.path.abspath(path)) for path in settings), *(path.resolve() for path in settings)]
+
+
+def _unsafe_root(path: Path, protected: list[Path]) -> bool:
+    if not path.is_absolute():
+        return True
+    lexical = Path(os.path.abspath(path))
+    resolved = path.resolve()
+    return _contains(lexical, Path.home().resolve()) or _contains(resolved, Path.home().resolve()) or any(
+        _contains(candidate, folder) or _contains(folder, candidate)
+        for folder in protected for candidate in (lexical, resolved)
+    )
+
+
+def required_roots(work_root: Path | None = None) -> list[str]:
+    from stoner import lifecycle
+    from stoner.git_scan import _common_dir
+
     git_dir = _common_dir(lifecycle.SRC)
-    work = (work_root or Path(store.work_root())).resolve()
-    paths = [store.data_dir().resolve(), *([git_dir.resolve()] if git_dir else []), work]
+    work = (work_root or Path(store.work_root())).expanduser().absolute()
+    paths = [*([git_dir] if git_dir else []), work]
+    protected = _protected_roots()
     for path in paths:
-        if (_contains(path, home) or any(_contains(path, folder) for folder in install_dirs)
-                or any(_contains(path, folder) or _contains(folder, path) for folder in protected)
-                or (path == work and (not path.is_dir() or any(_contains(folder, path) for folder in install_dirs)))):
+        if _unsafe_root(path, protected) or (path == work and not path.is_dir()):
             raise UnsafeRoot(t("Codex sandbox 에 쓸 수 없는 경로: {path} → stoner setup --root <작업 폴더> 로 별도 작업 폴더 지정",
                                path=path))
-    return list(dict.fromkeys(map(str, paths)))
+    return list(dict.fromkeys(str(path.resolve()) for path in paths))
 
 
 def _missing_roots(required: list[str], existing: list[str]) -> list[str]:
@@ -94,6 +125,22 @@ def _proposal(text: str, required: list[str]) -> str:
     if (not isinstance(roots, list) or not all(isinstance(path, str) for path in roots)
             or not isinstance(network, bool)):
         raise ValueError(_SECTION)
+
+    protected = _protected_roots()
+    for root in roots:
+        if _unsafe_root(Path(root), protected):
+            raise UnsafeRoot(t("기존 writable_roots 의 {path} 경로를 안전하게 확인할 수 없음 → {config} 에서 직접 검토",
+                               path=repr(root), config=codex_config.config_path()))
+
+    excluded_temp = []
+    if values.get("exclude_slash_tmp") is True:
+        excluded_temp.append(Path("/tmp").resolve())
+    if values.get("exclude_tmpdir_env_var") is True and (temp := os.environ.get("TMPDIR")):
+        excluded_temp.append(Path(temp).resolve())
+    for root in (*roots, *required):
+        if any(_contains(Path(root).resolve(), excluded) for excluded in excluded_temp):
+            raise UnsafeRoot(t("쓰기 경로 {path} 가 제외된 임시 경로를 포함함 → 별도 작업 폴더 지정",
+                               path=repr(root)))
 
     missing = _missing_roots(required, roots)
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -142,6 +189,8 @@ def status(required: list[str]) -> tuple[bool, str]:
         before = codex_config.read(path) or ""
         if _proposal(before, required) == before:
             return True, t("설정 완료")
+    except UnsafeRoot as exc:
+        return False, str(exc)
     except (OSError, ValueError, RuntimeError):
         return False, codex_config.invalid_message(path)
     return False, t("network_access 또는 writable_roots 누락 → stoner setup 에서 변경 제안")
@@ -152,16 +201,70 @@ def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
 
     path = codex_config.config_path()
 
+    def propose(text):
+        try:
+            return _proposal(text, required)
+        except UnsafeRoot as exc:
+            print(exc)
+            return None
+
     def confirm(before, after, preview_only):
-        diff = difflib.unified_diff(StringIO(before or "").readlines(), StringIO(after).readlines(),
-                                    fromfile=str(path) if before is not None else "/dev/null",
-                                    tofile=str(path), n=0)
-        for line in diff:
-            print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+        _print_diff(path, before, after)
         print(t("network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용"))
-        print(t("writable_roots: 기존 경로를 유지하고 stoner 데이터, 설치 소스의 Git 메타데이터(있는 경우), 작업 폴더에 쓰기 허용"))
-        print(t("이 설정을 적용하면 Codex 가 stoner DB·로그 등 데이터 폴더의 파일을 직접 수정할 수 있음"))
+        print(t("writable_roots: 기존 경로를 유지하고 작업 폴더와 설치 checkout 의 Git 메타데이터를 추가"))
         return not preview_only and (install._ask(t("이 Codex sandbox 설정을 적용할까?")) if approve is None else approve)
 
-    if codex_config.edit(path, lambda text: _proposal(text, required), confirm, dry_run=dry_run):
+    if codex_config.edit(path, propose, confirm, dry_run=dry_run):
         print(t("Codex sandbox 설정 적용: {path}", path=path))
+
+
+def _print_diff(path: Path, before: str | None, after: str) -> None:
+    diff = difflib.unified_diff(StringIO(before or "").readlines(), StringIO(after).readlines(),
+                                fromfile=str(path) if before is not None else "/dev/null",
+                                tofile=str(path), n=0)
+    for line in diff:
+        print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+
+
+def rule_warnings() -> list[str]:
+    """Flag literal allow rules without evaluating user-authored Starlark."""
+    folder = codex_config.config_path().parent / "rules"
+    warnings = []
+    for path in sorted(folder.glob("*.rules")):
+        try:
+            source = codex_config.read(path)
+            commands = _risky_allows(ast.parse(source)) if source is not None else set()
+        except (OSError, ValueError, SyntaxError, RecursionError):
+            warnings.append(t("Codex 규칙 경고: {file} 의 규칙을 검사할 수 없음", file=path.name))
+            continue
+        if commands:
+            warnings.append(t("Codex 규칙 경고: {file} 에서 {commands} 허용 규칙 발견 → 직접 검토",
+                              file=path.name, commands=", ".join(sorted(commands))))
+    return warnings
+
+
+def _risky_allows(tree: ast.Module) -> set[str]:
+    risky = set()
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "prefix_rule"):
+            continue
+        arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+        try:
+            if ast.literal_eval(arguments.get("decision", ast.Constant("allow"))) != "allow":
+                continue
+            pattern = ast.literal_eval(arguments["pattern"] if "pattern" in arguments else call.args[0])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if not isinstance(pattern, list) or not pattern:
+            continue
+        slots = [slot if isinstance(slot, list) else [slot] for slot in pattern]
+        if "gh" in slots[0]:
+            for verb in _PR_LOOKUPS:
+                prefix = ("gh", "pr", verb)
+                if all(token in slot for token, slot in zip(prefix, slots)):
+                    risky.add(" ".join(prefix))
+        slots[0] = [Path(value).name for value in slots[0] if isinstance(value, str)]
+        for prefix in _RISKY_PREFIXES:
+            if all(token in slot for token, slot in zip(prefix, slots)):
+                risky.add(" ".join(prefix))
+    return risky

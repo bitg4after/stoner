@@ -27,6 +27,7 @@ _EN = {
         "installed: {plist} (dispatcher watchdog every {n}s, channel {channel})",
     "매주 월요일 {at}": "every Monday {at}", "매일 {at}": "every day {at}",
     "{path} 없음 → 건너뜀": "{path} not found → skipped",
+    "이 Codex 스킬 연결을 적용할까?": "Apply this Codex skill link?",
     "{target} 이미 연결됨": "{target} already linked",
     "{target} 에 다른 파일 있음 → 건너뜀 (직접 확인 필요)": "{target} has a different file → skipped (check manually)",
     "{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈": "{target} points to an old source ({old}) → relinking to this source",
@@ -258,27 +259,29 @@ def _old_skill_link(target: Path) -> bool:
     return skill.is_file() and "\nname: stoner\n" in skill.read_text(errors="replace")[:500]
 
 
-def install_skill(dry_run: bool) -> None:
+def install_skill(dry_run: bool, *, confirm_codex: bool = False) -> None:
     for target in SKILL_TARGETS:
-        if not target.parent.parent.exists():  # 에이전트 폴더(~/.claude 등) 자체가 없으면 그 에이전트는 안 씀
-            print(t("{path} 없음 → 건너뜀", path=target.parent.parent))
+        agent_dir = target.parent.parent
+        if not agent_dir.exists():
+            print(t("{path} 없음 → 건너뜀", path=agent_dir))
             continue
         if target.is_symlink() and target.resolve() == SKILL_SRC:
             print(t("{target} 이미 연결됨", target=target))
             continue
-        if _old_skill_link(target):  # 소스를 옮긴 뒤(다른 checkout·vendored 사본에서 옮김) 남은 링크. 깨진 링크도
+        relink = _old_skill_link(target)
+        if relink:
             print(t("{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈", target=target, old=os.readlink(target)))
-            if not dry_run:
-                target.unlink()
-                target.symlink_to(SKILL_SRC)
-            continue
-        if target.exists() or target.is_symlink():
+        elif target.exists() or target.is_symlink():
             print(t("{target} 에 다른 파일 있음 → 건너뜀 (직접 확인 필요)", target=target))
             continue
-        print(f"{target} → {SKILL_SRC}")
-        if not dry_run:
-            target.parent.mkdir(exist_ok=True)
-            target.symlink_to(SKILL_SRC)
+        else:
+            print(f"{target} → {SKILL_SRC}")
+        if dry_run or (confirm_codex and agent_dir.name == ".codex" and not _ask(t("이 Codex 스킬 연결을 적용할까?"))):
+            continue
+        if relink:
+            target.unlink()
+        target.parent.mkdir(exist_ok=True)
+        target.symlink_to(SKILL_SRC)
 
 
 # 읽기·파일 생성만 하는 도구. 메시지를 보내거나 상태를 바꾸는 send·ack 는 넣지 않음
