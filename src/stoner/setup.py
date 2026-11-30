@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from stoner import hooks_install, i18n, install, store
+from stoner import codex_config, codex_sandbox, hooks_install, i18n, install, store
 
 _EN = {
     "필수": "required", "선택": "optional", "있음": "ok", "없음": "missing",
@@ -19,6 +19,10 @@ _EN = {
     "에이전트 (Claude Code 또는 Codex)": "agent (Claude Code or Codex)",
     "작업 폴더 (worktree 를 찾을 곳)": "work folder (where worktrees are found)",
     "hook 등록": "hooks registered", "MCP 서버 등록": "MCP server registered", "스킬 연결": "skill linked",
+    "Codex sandbox 설정 (workspace-write)": "Codex sandbox settings (workspace-write)",
+    "STONER_ROOT 를 별도 작업 폴더로 바꾸고 다시 실행": "Set STONER_ROOT to a dedicated work folder and rerun setup.",
+    "Codex sandbox 에 사용할 별도 작업 폴더 입력 (Enter 로 건너뜀): ":
+        "Enter a dedicated work folder for the Codex sandbox (Enter to skip): ",
     "Codex hook 기능 켜짐 (config.toml [features] hooks = true)": "Codex hooks enabled (config.toml [features] hooks = true)",
     "gh (GitHub CLI)": "gh (GitHub CLI)", "twg (Jira 조회)": "twg (Jira lookup)", "herdr (터미널 pane 관리)": "herdr (terminal panes)",
     "Rust 스캐너 (stoner-scan)": "Rust scanner (stoner-scan)",
@@ -93,9 +97,6 @@ _EN = {
 }
 t = i18n.translator(_EN)
 
-CODEX_CONFIG = Path.home() / ".codex/config.toml"
-
-
 @dataclass
 class Check:
     name: str
@@ -126,22 +127,22 @@ def _mcp_installed() -> list[str]:
     found = []
     if _which("claude") and subprocess.run(["claude", "mcp", "get", "stoner"], capture_output=True).returncode == 0:
         found.append("claude")
-    if CODEX_CONFIG.exists() and "[mcp_servers.stoner]" in CODEX_CONFIG.read_text():
+    servers = _codex_settings().get("mcp_servers")
+    if isinstance(servers, dict) and isinstance(servers.get("stoner"), dict):
         found.append("codex")
     return found
 
 
+def _codex_settings() -> dict:
+    try:
+        return codex_config.parse(codex_config.read(codex_config.config_path()) or "")
+    except (OSError, ValueError):
+        return {}
+
+
 def _codex_hooks_enabled() -> bool:
-    if not CODEX_CONFIG.exists():
-        return False
-    section = None
-    for line in CODEX_CONFIG.read_text().splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            section = line
-        elif section == "[features]" and line.replace(" ", "") == "hooks=true":
-            return True
-    return False
+    features = _codex_settings().get("features")
+    return isinstance(features, dict) and features.get("hooks") is True
 
 
 def checks() -> list[Check]:
@@ -209,6 +210,11 @@ def checks() -> list[Check]:
     ]
     if "codex" in agents:
         out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
+        try:
+            ok, detail = codex_sandbox.status(codex_sandbox.required_roots(Path(root)))
+        except codex_sandbox.UnsafeRoot as exc:
+            ok, detail = False, str(exc)
+        out.append(Check(t("Codex sandbox 설정 (workspace-write)"), False, ok, detail, detail))
     return out
 
 
@@ -395,7 +401,7 @@ def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
     return notes
 
 
-def setup(root: str | None, schedule: bool, dry_run: bool) -> None:
+def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
     from stoner import lifecycle
     lifecycle.ensure_layout(dry_run)  # 예전 데이터 이전·명령 링크가 먼저 있어야 hook 이 새 경로를 씀
@@ -412,7 +418,26 @@ def setup(root: str | None, schedule: bool, dry_run: bool) -> None:
         path = Path(store.work_root())
     else:
         path = _choose_root(dry_run)
-    if not dry_run and str(path) != saved and not os.environ.get("STONER_ROOT"):
+    codex_installed = bool(_which("codex"))
+    sandbox_roots = None
+    env_root = os.environ.get("STONER_ROOT")
+    if codex_installed:
+        try:
+            sandbox_roots = codex_sandbox.required_roots(Path(store.work_root()) if env_root else path)
+        except codex_sandbox.UnsafeRoot as exc:
+            print(str(exc))
+            if env_root:
+                print(t("STONER_ROOT 를 별도 작업 폴더로 바꾸고 다시 실행"))
+            elif not dry_run and sys.stdin.isatty():
+                replacement = input(t("Codex sandbox 에 사용할 별도 작업 폴더 입력 (Enter 로 건너뜀): ")).strip()
+                if replacement:
+                    candidate = Path(replacement).expanduser()
+                    try:
+                        sandbox_roots = codex_sandbox.required_roots(candidate)
+                        path = candidate.resolve()
+                    except codex_sandbox.UnsafeRoot as retry_error:
+                        print(str(retry_error))
+    if not dry_run and str(path) != saved and not env_root:
         conn = store.connect()
         with conn:
             store.set_setting(conn, "root", str(path))
@@ -429,8 +454,11 @@ def setup(root: str | None, schedule: bool, dry_run: bool) -> None:
     scanner.install(ask_rust=True, dry_run=dry_run)
     hooks_install.install(dry_run)
     hooks_install.install_cmux_permissions(dry_run, install._ask)
-    install.install_mcp(dry_run)
+    install.install_mcp(dry_run, confirm_codex=True)
     install.install_skill(dry_run)
+    if sandbox_roots is not None:
+        codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
+                            approve=True if apply_codex_sandbox else None)
     if not schedule and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
         schedule = install._ask(t("10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)"))
     if schedule:
@@ -442,7 +470,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool) -> None:
     print(f"[{t('다음 단계')}]")
     print("  - " + t("이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음"))
     print("  - " + t("처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄"))
-    if _which("codex") and not _codex_hooks_enabled():
+    if codex_installed and not _codex_hooks_enabled():
         print("  - " + t("Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요"))
     conn = store.connect()
     jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
