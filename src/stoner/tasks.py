@@ -26,6 +26,7 @@ _EN = {
     "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
     "{reason} 대기 {when}": "{reason} wait {when}",
     "권한 확인": "permission", "질문": "question", "방금": "just now",
+    "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
     "바꿀 값 없음 (--state·--next·--owner·--title)": "nothing to change (--state, --next, --owner, --title)",
@@ -246,6 +247,11 @@ class Row:
     owner_ended: bool
     owner_title: str | None
     reply: str | None
+    done_by: float | None = None
+
+    @property
+    def latest_completion(self) -> float | None:
+        return self.done_by if self.done_by is not None else self.task.done_at
 
 
 def stale_sec(conn) -> float:
@@ -257,7 +263,7 @@ def stale_sec(conn) -> float:
 
 _VIEW_SQL = (
     "SELECT " + ", ".join("t." + c for c in COLUMNS) +
-    ", h.state, h.to_value, h.state_ack_at, t.manual_state_at FROM task t "
+    ", h.state, h.to_value, h.state_ack_at, h.created_at, t.manual_state_at FROM task t "
     "LEFT JOIN message h ON h.id = t.handoff_id AND h.kind = 'handoff' AND h.to_type = 'session' "
 )
 
@@ -282,21 +288,17 @@ def _reply(conn, task: Task) -> str | None:
     return task.note
 
 
-def _terminal_ack_at(conn, task: Task, saved_owner: str | None, ack_at: float | None,
-                     manual_state_at: float | None) -> float | None:
-    if ack_at is not None:
-        return ack_at if manual_state_at is None or ack_at > manual_state_at else None
-    # Legacy records lack a timestamp for the state transition. Recover only the
-    # known missed-update case: a working task still assigned to a continued ID.
-    # Delivery time is a stable lower bound; a later read must not move it forward.
-    if manual_state_at is None and task.state == "working" and saved_owner != task.owner:
-        row = conn.execute(
-            "SELECT delivered_at FROM delivery WHERE message_id = ? AND session_id = ? AND acked_at IS NOT NULL",
-            (task.handoff_id, task.owner),
-        ).fetchone()
-        if row:
-            return row[0]
-    return None
+def _legacy_done_by(conn, task: Task, handoff_at: float) -> float | None:
+    # A legacy edit after assignment could be a manual reopen. Recover only
+    # untouched assignments. A read ACK can put an upper bound on completion.
+    if task.state != "working" or task.updated_at != handoff_at:
+        return None
+    row = conn.execute(
+        "SELECT acked_at FROM delivery WHERE message_id = ? AND session_id = ? "
+        "AND delivered_at >= ? AND acked_at >= delivered_at",
+        (task.handoff_id, task.owner, handoff_at),
+    ).fetchone()
+    return row[0] if row else None
 
 
 def _view_row(conn, record, now: float, quiet_after: float) -> Row:
@@ -305,15 +307,19 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
     saved_owner = task.owner
     if saved_owner:
         task.owner = store.resolve_session(conn, saved_owner)
-    handoff_state, recipient, ack_at, manual_state_at = record[len(COLUMNS):]
+    handoff_state, recipient, ack_at, handoff_at, manual_state_at = record[len(COLUMNS):]
     mapped = ACK_STATE.get(handoff_state)
+    done_by = None
     if (task.state in OPEN_STATES and mapped in DONE_STATES and task.owner and recipient
             and store.resolve_session(conn, recipient) == task.owner):
-        done_at = _terminal_ack_at(conn, task, saved_owner, ack_at, manual_state_at)
-        if done_at is not None:
+        if ack_at is not None and (manual_state_at is None or ack_at > manual_state_at):
             task.state = mapped
-            task.done_at = done_at
-            task.updated_at = max(task.updated_at, done_at)
+            task.done_at = ack_at
+            task.updated_at = max(task.updated_at, ack_at)
+        elif ack_at is None and manual_state_at is None and saved_owner != task.owner:
+            done_by = _legacy_done_by(conn, task, handoff_at)
+            if done_by is not None:
+                task.state = mapped
 
     reply = _reply(conn, task)
     task.note = _one_line(reply, NOTE_MAX) or None
@@ -324,7 +330,7 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
     ).fetchone()
     reason, since, seen, ended, otitle, pid = session or (None,) * 6
     if task.state in DONE_STATES:
-        return Row(task, task.state, None, None, None, False, otitle, reply)
+        return Row(task, task.state, None, None, None, False, otitle, reply, done_by)
     ended = ended is not None or (pid is not None and pid != 0 and not store._alive(pid))
     if ended:
         reason = since = None
@@ -352,10 +358,10 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
         row = _view_row(conn, record, now, quiet_after)
         if row.task.state in OPEN_STATES:
             open_rows.append(row)
-        elif row.task.done_at is not None and row.task.done_at >= cutoff:
+        elif row.latest_completion is not None and row.latest_completion >= cutoff:
             done_rows.append(row)
     open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at, -x.task.id))
-    done_rows.sort(key=lambda x: (-x.task.updated_at, -x.task.id))
+    done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
     return open_rows, done_rows[:RECENT_DONE_MAX]
 
 
@@ -392,6 +398,14 @@ def _line(row: Row, now: float) -> str:
 WAIT_LABEL = {"permission": "권한 확인", "question": "질문"}
 
 
+def completion_label(row: Row, now: float) -> str:
+    from stoner import report
+
+    if row.done_by is not None:
+        return t("{when}까지", when=report.ago(row.done_by, now))
+    return report.ago(row.task.done_at, now) if row.task.done_at is not None else "-"
+
+
 def render(conn: sqlite3.Connection, now: float) -> str:
     open_rows, done_rows = board(conn, now)
     if not open_rows and not done_rows:
@@ -403,9 +417,8 @@ def render(conn: sqlite3.Connection, now: float) -> str:
             out.append(f"[{t(LABELS[state])}] {len(group)}")
             out += [f"  {_line(r, now)}" for r in group]
     if done_rows:
-        from stoner import report
         out.append(f"[{t('최근 끝남')}]")
-        out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title} · {report.ago(r.task.done_at, now)}"
+        out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title} · {completion_label(r, now)}"
                 for r in done_rows]
     return "\n".join(out)
 
@@ -414,7 +427,10 @@ def as_json(conn: sqlite3.Connection, now: float) -> str:
     open_rows, done_rows = board(conn, now)
 
     def item(r: Row) -> dict:
-        return {**asdict(r.task), "shown_state": r.shown_state, "wait_reason": r.wait_reason,
+        data = {**asdict(r.task), "shown_state": r.shown_state, "wait_reason": r.wait_reason,
                 "wait_since": r.wait_since, "quiet_since": r.quiet_since, "owner_ended": r.owner_ended}
+        if r.done_by is not None:
+            data["done_by"] = r.done_by
+        return data
     return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
                        "stale_min": stale_sec(conn) / 60, "now": now}, ensure_ascii=False, indent=1)

@@ -38,6 +38,7 @@
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - 새 세션 ID 로 이어진 dispatcher(fork·resume 으로 `continued_in` 합쳐짐)가 역할·띄운 기록을 잃지 않음: 합칠 때 `session_role`·`spawned_session` 도 새 ID 로 옮기고, 예전에 합쳐져 옛 ID 에 남은 기록은 다음 `stoner sync`·`stoner top` 갱신 때 옮김. guard·확인 창 전달도 이어진 세션을 따라감: 이어진 dispatcher 에 확인 창 대신 거부·'같은 종류 허용' 버튼 안 줌을 적용하고, 그 dispatcher 와 그 dispatcher 가 일을 넘긴 세션의 확인 창이 다시 채널로 감
+- 과거 인계 기록을 복구할 때 인계 이후 변경된 항목은 저장된 상태를 유지함. 복구한 항목은 `stoner status`와 `stoner top`에 완료 시각의 상한을 표시하므로 며칠 전에 전달한 작업도 최근 완료 목록에 표시될 수 있음.
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내
 - `stoner clean` 탭 닫기: `--command` 로 띄워 cmux tree 에 tty 가 없는 탭은 그 탭에 기록된 세션 프로세스의 tty 로 찾음 (herdr 안 세션·tty 있는 탭에는 기록값을 안 씀). 에이전트와 같은 프로세스 그룹(MCP 서버 등)은 탭을 남길 사유가 아님. workspace 의 마지막 cmux 탭은 workspace 를 닫음 (close-surface 가 거절함)
 - 백그라운드로 옮긴 dispatcher(Claude `--fork-session`, 새 세션 ID)를 다음 입력 전까지 못 깨우던 문제: 옛 ID 의 대기자는 옛 ID 앞 메시지만 보고, 새 세션은 다음 턴이 끝나야 대기자가 생김. 이제 `stoner listen` 이 이어진 Claude dispatcher 가 쉬는데 대기자가 없으면 `STALE_SEC` 을 기다리지 않고 재촉하고, 다음 입력 전까지 메시지를 못 받는다고 채널에 알림. `wake_terminal on` 이면 그 세션 화면을 보여 주는 탭(`claude attach <id>` 또는 옛 세션 창)에 고정 알림 문구를 입력
