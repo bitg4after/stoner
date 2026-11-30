@@ -328,6 +328,36 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     assert dumps["py"] == dumps["rs"], first_diff(dumps["py"], dumps["rs"])
 
 
+def test_mcp_stateless_ack_keeps_finished_handoff_ack_time(native_dir, tmp_path):
+    """상태 없는 ack: 끝난 handoff 의 확인 시각은 그대로, 안 끝난 메시지는 옮김 (mailbox.STATELESS_ACK_SQL)"""
+    out = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home/.stoner").mkdir(parents=True)
+
+        def fill(conn):
+            for mid, state in (("aaaa0001", "completed"), ("aaaa0002", "accepted")):
+                conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, "
+                             "created_at) VALUES (?, 'handoff', 'zz', 'session', 'c1', 'b', '[]', 'normal', ?, 1)",
+                             (mid, state))
+                conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at, acked_at) "
+                             "VALUES (?, 'c1', 'test', 'delivered', 2, 3)", (mid,))
+        seed_db(tmp / "db.sqlite", fill)
+        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+        reqs += [{"jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
+                  "params": {"name": "ack", "arguments": {"id": mid, "session": "c1"}}}
+                 for i, mid in enumerate(("aaaa0001", "aaaa0002"))]
+        r = subprocess.run(cmd, input="".join(json.dumps(x) + "\n" for x in reqs), capture_output=True, text=True,
+                           env=base_env(tmp), cwd=tmp, timeout=30)
+        assert r.returncode == 0 and r.stdout.count('"result"') == 3, r.stdout + r.stderr
+        conn = sqlite3.connect(tmp / "db.sqlite")
+        out[impl] = dict(conn.execute("SELECT message_id, acked_at FROM delivery"))
+        conn.close()
+    assert out["py"]["aaaa0001"] == out["rs"]["aaaa0001"] == 3
+    assert out["py"]["aaaa0002"] > 3 and out["rs"]["aaaa0002"] > 3
+
+
 def test_mcp_without_db_or_old_schema(native_dir, tmp_path):
     """DB 없음·스키마 버전 다름은 Python 이 만들거나 마이그레이션하고 같은 응답을 냄 (그다음 요청부터 Rust)."""
     for case in ("missing", "old"):
