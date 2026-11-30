@@ -164,6 +164,15 @@ def _may_have_mail(conn, session_id: str, now: float) -> bool:
         (session_id, now)).fetchone() is not None
 
 
+def _deliver_mail(conn, session_id: str, now: float) -> str | None:
+    from stoner import mailbox
+    pending = mailbox.pending_for(conn, session_id, now)
+    if not pending:
+        return None
+    mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "hook-inject", now)
+    return mailbox.render(pending, conn)
+
+
 RETRY_PID_EVENTS = ("SessionStart", "UserPromptSubmit")
 UPDATE_NOTICE_EVERY = 24 * 3600
 
@@ -190,6 +199,21 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
     if not session_id:
         return None
     event = payload.get("hook_event_name", "")
+    if event == "PreToolUse" and agent == "codex":
+        # Check mail before a potentially long command. Leave tool permissions and wait state to their own hooks.
+        conn = store.connect()
+        try:
+            if not _may_have_mail(conn, session_id, now):
+                return None
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                context = _deliver_mail(conn, session_id, now)
+            if context:
+                return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}},
+                                  ensure_ascii=False)
+            return None
+        finally:
+            conn.close()
     if event == "PreToolUse":  # 도구 제한 판정만 (기록은 PostToolUse 에서)
         from stoner import guard
         return guard.check(payload)
@@ -244,11 +268,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (notice := _update_notice(conn, now)):
             context.append(notice)
         if event in INJECT_EVENTS.get(agent, ()) and _may_have_mail(conn, session_id, now):
-            from stoner import mailbox
-            pending = mailbox.pending_for(conn, session_id, now)
-            if pending:
-                mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "hook-inject", now)
-                context.append(mailbox.render(pending, conn))
+            if mail := _deliver_mail(conn, session_id, now):
+                context.append(mail)
     # 사용자가 답함 → 옮긴 탭 되돌림 (Rust stoner-hook 은 기록이 있으면 여기로 넘김). 기록이 있을 때만 waittab 을 불러옴 (hot path)
     if event in WAIT_CLEAR_EVENTS and conn.execute(
             f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({WAIT_PENDING_SQL})", (session_id,)).fetchone():

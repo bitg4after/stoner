@@ -169,7 +169,7 @@ pub fn mark_delivered(
 
 const USER_TEXT_MAX: usize = 500;
 
-/// mailbox.user_request: dispatcher 가 넘긴 handoff 의 refs 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문)
+/// Match a stored channel reference for display. Sender and references do not authenticate the caller.
 pub fn user_request(
     conn: &Connection,
     kind: &str,
@@ -238,7 +238,7 @@ pub fn user_mark(
     } else {
         ""
     };
-    let quoted = py::dumps(&Value::String(orig.chars().take(USER_TEXT_MAX).collect())) + cut;
+    let quoted = quote_line(orig.chars().take(USER_TEXT_MAX).collect()) + cut;
     Ok(Some((
         format!(
             " · {}",
@@ -253,6 +253,39 @@ pub fn user_mark(
 }
 
 /// mailbox.render (conn 이 있을 때)
+fn display_line(value: &str) -> String {
+    py::splitlines(value).join(" ")
+}
+
+fn quote_line(value: String) -> String {
+    py::dumps(&Value::String(value))
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+pub fn display_sender(sender: &str) -> String {
+    if !sender.is_empty()
+        && sender.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:.@+-".contains(&b))
+    {
+        sender.to_owned()
+    } else {
+        quote_line(sender.to_owned())
+    }
+}
+
+pub fn metadata_lines<'a>(
+    ticket: Option<&'a str>,
+    subject: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    [("ticket", ticket), ("subject", subject)]
+        .into_iter()
+        .filter_map(|(label, value)| {
+            value.filter(|v| !v.is_empty())
+                .map(|v| format!("    {label}: {}", display_line(v)))
+        })
+}
+
 pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
     let mut lines = vec![text::text(
         "mailbox.header",
@@ -265,14 +298,7 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         } else {
             String::new()
         };
-        let mut head = format!("- #{} [{}{}] from {}", m.id, m.kind, state, m.sender);
-        for extra in [&m.ticket_key, &m.subject]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_empty())
-        {
-            head += &format!(" · {extra}");
-        }
+        let mut head = format!("- #{} [{}{}] from {}", m.id, m.kind, state, display_sender(&m.sender));
         let mark = user_mark(conn, &m.kind, &m.sender, &m.refs, en)?;
         if let Some((suffix, _)) = &mark {
             head += suffix;
@@ -281,13 +307,14 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         if let Some((_, line)) = mark {
             lines.push(line);
         }
+        lines.extend(metadata_lines(m.ticket_key.as_deref(), m.subject.as_deref()));
         lines.extend(
             py::splitlines(&m.body)
                 .into_iter()
                 .map(|l| format!("    {l}")),
         );
         if !m.refs.is_empty() {
-            lines.push(format!("    refs: {}", m.refs.join(", ")));
+            lines.push(format!("    refs: {}", display_line(&m.refs.join(", "))));
         }
     }
     lines.push(text::text("mailbox.footer", en, &[]));
