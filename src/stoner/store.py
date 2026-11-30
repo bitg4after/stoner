@@ -260,7 +260,8 @@ CREATE TABLE IF NOT EXISTS codex_launch (
 CREATE TABLE IF NOT EXISTS spawned_work (
     session_id      TEXT PRIMARY KEY,
     spawned_at      REAL NOT NULL,
-    closed_at       REAL
+    closed_at       REAL,
+    title           TEXT
 );
 -- 역할을 맡은 세션 (v1: dispatcher)
 CREATE TABLE IF NOT EXISTS session_role (
@@ -417,7 +418,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
               ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
               ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT"),
-              ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT")]
+              ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
@@ -566,11 +567,17 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     ).fetchone()
     if not reserved or launch_id == session_id:
         return
+    # Codex has no launch-time name option and auto-titles every worker from the same generic prompt,
+    # so the handoff title stoner gave the launch names both the placeholder and the native thread.
+    title = conn.execute("SELECT title FROM spawned_work WHERE session_id = ?", (launch_id,)).fetchone()
+    title = title[0] if title else None
     conn.execute(
-        "INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, ended_at, continued_in) "
-        "VALUES (?, 'codex', ?, ?, ?, ?)",
-        (launch_id, now, now, now, session_id),
+        "INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, ended_at, continued_in, title) "
+        "VALUES (?, 'codex', ?, ?, ?, ?, ?)",
+        (launch_id, now, now, now, session_id, title),
     )
+    if title:
+        conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, session_id))
     conn.execute("UPDATE message SET to_value = ? WHERE to_type = 'session' AND to_value = ?", (session_id, launch_id))
     conn.execute("UPDATE session_role SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
