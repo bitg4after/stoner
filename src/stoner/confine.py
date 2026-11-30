@@ -250,45 +250,50 @@ def _git_env_ok() -> bool:
     return not any(k.startswith("GIT_") for k in os.environ)
 
 
+# git 설정에서 작업 트리·설정 위치를 바꿀 수 있는 줄 (core.worktree, include·includeIf 의 path)
+_GIT_REDIRECT_CONF = re.compile(r"^\s*(worktree|path)\s*=|^\s*\[\s*include", re.I | re.M)
+
+
 def _verified_worktree(root: Path) -> tuple[Path, list[Path]] | None:
-    """작업 폴더가 확인 가능한 git 작업 트리면 (맨 위, git 폴더들). 확인할 수 있는 꼴만:
-    - 일반 저장소: 맨 위에 진짜 .git 폴더 (심볼릭 링크 아님)
-    - 연결 worktree: .git 파일 → <공용>/worktrees/<이름>, 그 폴더의 gitdir 파일이 다시 이 .git 파일을 가리키고
-      commondir 이 그 <공용> 폴더 (git worktree add 가 만드는 양방향 연결)
-    bare 저장소·그 밖의 .git 파일(다른 곳을 가리키기만 함)은 소속을 확인할 수 없어 아님."""
+    """작업 폴더가 유효 경로를 git 을 흉내 내지 않고 확인할 수 있는 저장소면 (맨 위, [.git 폴더]).
+    가장 단순한 꼴만: 맨 위에 진짜 .git 폴더(심볼릭 링크 아님)가 있고, 그 안에 commondir 도 config.worktree 도 없으며,
+    config 에 core.worktree·include 가 없음. 연결 worktree(.git 파일)·bare 저장소·경로를 바꾸는 설정이 있는 저장소,
+    메타데이터를 못 읽거나 못 푸는 저장소는 모두 아님 (그럴 때는 '같은 종류 허용' 대상이 아닐 뿐, 일반 확인은 그대로)."""
     from stoner import readonly
-    found = readonly.git_location(root)
-    if not found:
-        return None
-    top, dirs = found
-    dot = top / ".git"
-    if not _under(_resolve(top), _resolve(root)) or dot.is_symlink():
-        return None  # 작업 폴더가 저장소가 아니면 git 이 바깥 저장소로 올라감
-    if dot.is_dir():
-        return (top, dirs) if [_resolve(d) for d in dirs] == [_resolve(dot)] else None
-    if not dot.is_file() or len(dirs) != 2:
-        return None
-    gd, common = _resolve(dirs[0]), _resolve(dirs[1])
     try:
-        back = Path((gd / "gitdir").read_text().strip())
-    except OSError:
+        found = readonly.git_location(root)
+        if not found:
+            return None
+        top, dirs = found
+        dot = top / ".git"
+        if not _under(_resolve(top), _resolve(root)) or dot.is_symlink() or not dot.is_dir():
+            return None  # 작업 폴더가 저장소가 아니면 git 이 바깥 저장소로 올라감 · .git 파일(연결 worktree)
+        if [_resolve(d) for d in dirs] != [_resolve(dot)]:
+            return None
+        if (dot / "commondir").exists() or (dot / "config.worktree").exists():
+            return None
+        conf = dot / "config"
+        text = conf.read_bytes().decode("utf-8") if conf.exists() else ""
+        if _GIT_REDIRECT_CONF.search(text):
+            return None
+        return top, dirs
+    except (OSError, ValueError):  # UnicodeDecodeError 포함
         return None
-    back = back if back.is_absolute() else gd / back
-    if _resolve(back) != _resolve(dot) or gd.parent.name != "worktrees" or _resolve(gd.parent.parent) != common:
-        return None
-    return top, dirs
 
 
 def _git_same_repo(start: Path, work: list[Path]) -> bool:
-    """git 이 start 에서 찾을 저장소가 작업 폴더(worktree) 자신의 저장소인지 ('같은 종류 허용' 용).
-    계약: 허용 범위는 worktree 안 + 그 worktree 자신의 git 폴더. 연결 worktree 의 공용 git 폴더(commondir)는
-    worktree 밖에 있어도 같은 저장소의 메타데이터라 포함함. 확인할 수 있는 경우로만 제한: git 위치를 바꾸는 환경
-    변수가 없고(_git_env_ok), 작업 폴더의 소속이 확인되며(_verified_worktree), start 에서 찾는 저장소가 바로 그것
-    (바깥 저장소로 올라가거나 하위 저장소·다른 곳을 가리키는 .git 파일이면 아님)."""
+    """git 이 start 에서 찾을 저장소가 작업 폴더 자신의 저장소인지 ('같은 종류 허용' 용).
+    계약: 허용 범위는 작업 폴더 안 (그 안의 .git 폴더 포함). git 을 흉내 내지 않고 확인할 수 있는 경우로만 제한:
+    git 위치를 바꾸는 환경 변수가 없고(_git_env_ok), 작업 폴더가 단순한 일반 저장소이며(_verified_worktree),
+    start 에서 찾는 저장소가 바로 그것 (바깥 저장소로 올라가거나 하위 저장소·.git 파일이면 아님).
+    연결 worktree 는 지금은 대상이 아님 (공용 git 폴더가 밖에 있고 유효 경로를 git 처럼 풀어야 해서)."""
     from stoner import readonly
     if not _git_env_ok():
         return False
-    mine = readonly.git_location(start)
+    try:
+        mine = readonly.git_location(start)
+    except (OSError, ValueError):
+        return False
     if not mine:  # 못 읽음(None) · 저장소 아님(False) → 보수적으로 아님
         return False
     top, dirs = mine

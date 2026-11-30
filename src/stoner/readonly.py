@@ -196,7 +196,7 @@ def _gitfile_dirs(dot: Path) -> list[Path] | None:
             c = Path(common.read_text().strip())
             dirs.append(c if c.is_absolute() else gd / c)
         return dirs
-    except OSError:
+    except (OSError, ValueError):  # 못 푸는 글자(UnicodeDecodeError)·NUL 이 든 경로도 못 읽음으로 봄
         return None
 
 

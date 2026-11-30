@@ -14,17 +14,12 @@ from tests.test_remote import (CHAT, OWNER, ButtonChannel, _all_sessions_from_ch
 
 @pytest.fixture
 def wt(tmp_path, monkeypatch):
-    """임시 홈 아래 기능 worktree (.git 파일 ↔ 공용 git 폴더의 worktrees/feature, git worktree add 와 같은 양방향 연결).
-    설치 폴더·데이터 폴더도 임시 홈 안. git 위치를 바꾸는 GIT_ 환경 변수는 없앰."""
+    """임시 홈 아래 작업 저장소 (맨 위에 .git 폴더 — '같은 종류 허용' 의 git 판정이 받는 유일한 꼴).
+    연결 worktree 는 linked_wt. 설치 폴더·데이터 폴더도 임시 홈 안. git 위치를 바꾸는 GIT_ 환경 변수는 없앰."""
     home = tmp_path / "home"
     repo = home / "code" / "app-wt" / "feature"
     (repo / "src").mkdir(parents=True)
-    common = home / "code" / "app" / ".git"
-    gd = common / "worktrees" / "feature"
-    gd.mkdir(parents=True)
-    (repo / ".git").write_text(f"gitdir: {gd}")
-    (gd / "gitdir").write_text(f"{repo / '.git'}\n")
-    (gd / "commondir").write_text("../..\n")
+    (repo / ".git").mkdir()
     for k in [k for k in os.environ if k.startswith("GIT_")]:
         monkeypatch.delenv(k)
     monkeypatch.setenv("HOME", str(home))
@@ -247,8 +242,7 @@ def test_never_grantable_bash(wt, command):
 
 
 def test_git_grant_checks_where_git_actually_reads(wt, tmp_path):
-    """git 은 이어지는 -C 를 앞의 -C 에 이어 붙이고, 도는 폴더에서 위로 저장소를 찾음 → 그 저장소가 worktree 자신의 것이어야 함.
-    연결 worktree 의 git 폴더(wt fixture: gitdir 이 worktree 밖)는 같은 저장소의 메타데이터라 됨."""
+    """git 은 이어지는 -C 를 앞의 -C 에 이어 붙이고, 도는 폴더에서 위로 저장소를 찾음 → 그 저장소가 작업 폴더 자신의 것이어야 함."""
     assert grant.category("Bash", {"command": "git -C src log -1"}, str(wt), [wt]) == "Bash: git log"
     assert grant.category("Bash", {"command": "git -C src -C ../.. log -1"}, str(wt), [wt]) is None
     # worktree 안 하위 저장소 (.git 파일이 다른 git 폴더를 가리킴)
@@ -278,24 +272,68 @@ def test_git_grant_follows_c_chain_like_git(wt):
         assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
 
 
-def test_git_grant_needs_verifiable_env_and_membership(wt, tmp_path, monkeypatch):
-    """git 이 어디를 읽을지 확정할 수 있을 때만: GIT_ 환경 변수가 없고, worktree 소속이 양방향으로 확인될 때."""
+def _bare_dir(base: Path, name: str) -> Path:
+    """임시 홈 아래 빈 작업 폴더 (.git 은 테스트가 만듦)."""
+    r = base / "home" / "code" / name
+    (r / "src").mkdir(parents=True)
+    return r
+
+
+def test_git_grant_only_for_plain_repo_without_redirects(wt, tmp_path, monkeypatch):
+    """git 을 흉내 내지 않음: 맨 위 진짜 .git 폴더 + commondir·config.worktree 없음 + config 에 core.worktree·include 없음
+    + GIT_ 환경 변수 없음일 때만. 연결 worktree 와 유효 경로를 확인할 수 없는 저장소는 모두 아님."""
     command = {"command": "git log -1"}
     assert grant.category("Bash", command, str(wt), [wt]) == "Bash: git log"
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "other.git"))
     assert grant.category("Bash", command, str(wt), [wt]) is None
     monkeypatch.delenv("GIT_DIR")
-    # .git 파일이 다른 곳을 가리키기만 하고 그쪽에서 되돌아오는 연결이 없음
-    lone = tmp_path / "home" / "code" / "lone"
-    (lone / "src").mkdir(parents=True)
-    (lone / ".git").write_text(f"gitdir: {tmp_path / 'somewhere' / 'worktrees' / 'lone'}")
-    lone = lone.resolve()
-    assert grant.category("Bash", command, str(lone), [lone]) is None
-    # 일반 저장소 (.git 폴더)는 됨
-    plain_repo = tmp_path / "home" / "code" / "plainrepo"
-    (plain_repo / ".git").mkdir(parents=True)
-    plain_repo = plain_repo.resolve()
-    assert grant.category("Bash", command, str(plain_repo), [plain_repo]) == "Bash: git log"
+
+    # 연결 worktree (git worktree add 와 같은 양방향 연결이어도)
+    linked = _bare_dir(tmp_path, "linked")
+    gd = tmp_path / "home" / "code" / "app" / ".git" / "worktrees" / "linked"
+    gd.mkdir(parents=True)
+    (linked / ".git").write_text(f"gitdir: {gd}")
+    (gd / "gitdir").write_text(f"{linked / '.git'}\n")
+    (gd / "commondir").write_text("../..\n")
+    # .git 폴더지만 경로를 바꾸는 것: commondir · config.worktree · core.worktree · include
+    redirected = {
+        "common": lambda d: (d / "commondir").write_text("../../elsewhere/.git\n"),
+        "wtconf": lambda d: (d / "config.worktree").write_text("[core]\n"),
+        "coreworktree": lambda d: (d / "config").write_text("[core]\n\tworktree = /somewhere/else\n"),
+        "include": lambda d: (d / "config").write_text('[includeIf "gitdir:~/"]\n\tpath = ~/x.inc\n'),
+    }
+    cases = [linked]
+    for name, make in redirected.items():
+        r = _bare_dir(tmp_path, name)
+        (r / ".git").mkdir()
+        make(r / ".git")
+        cases.append(r)
+    for r in cases:
+        r = r.resolve()
+        assert grant.category("Bash", command, str(r), [r]) is None, r.name
+    # 평범한 설정은 됨
+    ok = _bare_dir(tmp_path, "ok")
+    (ok / ".git").mkdir()
+    (ok / ".git" / "config").write_text("[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = false\n")
+    ok = ok.resolve()
+    assert grant.category("Bash", command, str(ok), [ok]) == "Bash: git log"
+
+
+def test_undecodable_git_metadata_is_not_grantable_and_request_is_still_recorded(wt, tmp_path, env):
+    """gitdir·commondir·config 를 utf-8 로 못 풀어도 예외로 끝나지 않음: 허용 대상이 아닐 뿐, 일반 권한 요청은 기록됨."""
+    conn, _ = env
+    bad = _bare_dir(tmp_path, "bad")
+    (bad / ".git").write_bytes(b"gitdir: \xff\xfe\n")
+    bad_conf = _bare_dir(tmp_path, "badconf")
+    (bad_conf / ".git").mkdir()
+    (bad_conf / ".git" / "config").write_bytes(b"[core]\n\t\xff = 1\n")
+    for r in (bad.resolve(), bad_conf.resolve()):
+        assert grant.category("Bash", {"command": "git log -1"}, str(r), [r]) is None, r.name
+        with conn:
+            token = remote.record_permission(conn, "s1", {"tool_name": "Bash", "cwd": str(r),
+                                                          "tool_input": {"command": "git log -1"}}, 100.0)
+        assert conn.execute("SELECT state, grant_kind FROM remote_ask WHERE token = ?", (token,)).fetchone() \
+            == ("recorded", None)
 
 
 def test_other_kinds(wt):
