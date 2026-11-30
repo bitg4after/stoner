@@ -489,6 +489,36 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     assert py[3] == rs[3]  # 오류 사건도 같음 (잘못된 입력은 둘 다 Python 이 처리. 느림은 실행 환경마다 달라 뺌)
 
 
+@pytest.mark.parametrize("term", [
+    {"CMUX_WORKSPACE_ID": "w", "CMUX_SURFACE_ID": "surf", "GHOSTTY_SURFACE_ID": "g", "HERDR_ENV": "1"},
+    {"TERM_PROGRAM": "ghostty"},
+    {"TERM_PROGRAM": "WezTerm", "HERDR_ENV": "1"},
+    {"TERM_PROGRAM": "iTerm.app"},
+    {},
+])
+def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleeper):
+    """resume 한 세션의 SessionStart 는 옛 터미널 기록(env_stack·cmux_surface)을 지금 값으로 덮어씀 (store.set_terminal_env)"""
+    out = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+        (tmp / "wt").mkdir()
+
+        def fill(conn):
+            conn.execute("INSERT INTO agent_session (session_id, agent, agent_version, env_stack, pid, started_at, "
+                         "last_seen_at, cmux_surface) VALUES ('s1', 'claude', '1.0', 'zsh', ?, 1, 1, 'old')", (sleeper,))
+        seed_db(tmp / "db.sqlite", fill)
+        data = json.dumps({"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(tmp / "wt")})
+        r = subprocess.run([*cmd, "claude"], input=data, capture_output=True, text=True,
+                           env=base_env(tmp, **term), timeout=30)
+        assert r.returncode == 0, r.stderr
+        conn = sqlite3.connect(tmp / "db.sqlite")
+        out[impl] = conn.execute("SELECT env_stack, cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()
+        conn.close()
+    assert out["py"] == out["rs"]
+    assert out["py"][1] == term.get("CMUX_SURFACE_ID")
+
+
 def test_hook_failure_recorded_as_incident(native_dir, tmp_path, monkeypatch):
     """Rust hook 이 남긴 실패도 Python 과 같은 incidents.jsonl 에 들어가고, Python 이 읽어 묶음 (가리기 포함)."""
     (tmp_path / "home").mkdir()
