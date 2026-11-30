@@ -28,6 +28,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, removed after it is handled; commands with secret-looking values are excluded) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### Fixed
+- Codex setup protects both the default and custom stoner installation paths from new workspace-write grants. With the Codex CLI on PATH, `stoner install-mcp` creates a missing Codex configuration file.
 - `stoner clean` reports when Jira lookup is skipped because `twg` is missing and names repositories whose PR lookup failed. Worktrees in those repositories stay out of AI cleanup candidates. With `--ai` and no summarizer configured, cleanup continues without AI opinions.
 - The Python MCP server's `status` tool always failed with `cannot access local variable 'report'` (a local name hid the module; found by the new incident log). Installs without the Rust MCP were affected
 - The request board follows continued Codex and Claude sessions, recovers missed handoff completions, and shows reply excerpts from the current worker handoff. Titles generated from channel requests prefer the first question.
