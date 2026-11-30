@@ -42,6 +42,7 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 본문은 넣지 않는다. 고정 문구(`[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 N건 도착. stoner inbox …`)만 쓴다.
 
+0. Codex 세션은 먼저 `codex queue --thread <id> --resume` 로 같은 문구를 넣음 (Codex 데몬이 새 턴으로 실행, 턴 중이면 끝난 뒤). 대화들이 데몬 pid 하나를 같이 써서 tty·탭을 못 찾는 경우가 있어서. 성공하면 아래 단계는 건너뜀
 1. 살아 있는 세션은 프로세스 tty(`ps -o tty=`)와 `cmux tree` 의 surface tty 를 맞춰 탭을 찾음. 같은 tty 가 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 건너뜀. hook 이 기록한 surface 는 물려받은 값일 수 있어(herdr 안 세션 등) 알림·화면 읽기에 쓰지 않고, 기록이 비었을 때만 찾은 값으로 채움
 2. 탭을 찾으면 `cmux agent message` (Codex 등은 이걸로 읽음, Claude 는 다음 hook 까지 대기열)
 3. `wake_terminal` 이 켜져 있으면(기본 꺼짐) 입력창에 같은 문구를 넣고 보냄

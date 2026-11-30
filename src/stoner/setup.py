@@ -77,6 +77,9 @@ _EN = {
     "Jira 주소 설정: stoner config set jira_url https://<site>.atlassian.net/browse/":
         "set the Jira URL: stoner config set jira_url https://<site>.atlassian.net/browse/",
     "dispatcher 자동 기동 (설정 dispatcher_command)": "dispatcher auto-start (setting dispatcher_command)",
+    "dispatcher 원칙 (설정 dispatcher_principles)": "dispatcher principles (setting dispatcher_principles)",
+    "stoner 기본 원칙 (stoner role --principles 로 봄)": "stoner's default principles (see them with stoner role --principles)",
+    "off: 원칙 없이 띄움": "off: started without principles",
     "없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)":
         "without it work from Slack/Telegram waits until a session takes the dispatcher role (stoner setup suggests one)",
     "listen 상시 실행 (launchd)": "listen always on (launchd)",
@@ -150,6 +153,7 @@ def checks() -> list[Check]:
         webhook = os.environ.get("STONER_SLACK_WEBHOOK") or store.get_setting(conn, "slack_webhook", "")
         summarizer = os.environ.get("STONER_SUMMARIZER") or store.get_setting(conn, "summarizer", "")
         dispatcher = store.get_setting(conn, "dispatcher_command", "")
+        principles = store.get_setting(conn, "dispatcher_principles", "").strip()
         from stoner.channels.slack import cli as slack_cli
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
     finally:
@@ -200,6 +204,8 @@ def checks() -> list[Check]:
               f"{slack_detail} {slack_missing}".strip()),
         Check(t("dispatcher 자동 기동 (설정 dispatcher_command)"), False, bool(dispatcher), dispatcher,
               t("없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)")),
+        Check(t("dispatcher 원칙 (설정 dispatcher_principles)"), False, principles.lower() not in ("off", "none"),
+              principles or t("stoner 기본 원칙 (stoner role --principles 로 봄)"), t("off: 원칙 없이 띄움")),
         Check(t("listen 상시 실행 (launchd)"), False, listen_plist.exists(), str(listen_plist),
               t("없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)")),
     ]

@@ -34,7 +34,7 @@
 
 ## 3. 정리 — 끝난 worktree 치우기
 
-`stoner clean --ai`: 확정 · AI 추천(잃을 것 없음) · 판단 필요로 나눠 미리보기, `--apply` 로 지움
+`stoner clean --ai`는 summarizer가 설정되어 있으면 미리보기에 AI 추천을 추가함. 설정이 없으면 기본 미리보기를 보여 줌. `--apply`를 붙이면 정리 대상을 지움.
 ![stoner clean --ai](images/cli-clean.png)
 
 ## 4. 회고 — 한 주 동안 한 일

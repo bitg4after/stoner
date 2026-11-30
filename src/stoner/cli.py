@@ -52,8 +52,8 @@ _EN = {
     "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
         "config approve works only in a terminal (so agents and scripts cannot approve)",
     "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
-    "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
-        "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
+    "summarizer 없음 → AI 판단 생략. 설정: stoner config set summarizer '<명령>' (예: claude -p)":
+        "no summarizer → skipping AI judgment. Configure with stoner config set summarizer '<command>' (e.g. claude -p)",
     "AI 판단 중: 판단 필요 {n}건 ({cmd})": "AI judging {n} items ({cmd})",
     "AI 판단 실패 → 의견 없이 보여 줌": "AI judgment failed → showing without opinions",
     "작업 현황 (DB 만 읽음, 즉시 응답)": "work status (reads the DB only, instant)",
@@ -127,7 +127,12 @@ _EN = {
     "변경 없음": "no changes",
     "sync 완료: worktree {n}개 · {summary}": "sync done: {n} worktrees · {summary}",
     " · 주의: {warn}": " · warning: {warn}",
-    "주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음": "warning: Jira/PR lookup failed → those items are already excluded from auto-clean",
+    "Jira 조회 생략 (twg 미설치) → Jira 상태에 따른 자동정리 판정 생략":
+        "Jira lookup skipped (twg is not installed) → skipping cleanup decisions based on Jira status",
+    "Jira 조회 실패 → Jira 상태에 따른 자동정리 판정 생략":
+        "Jira lookup failed → skipping cleanup decisions based on Jira status",
+    "PR 조회 실패: {repos} → 해당 레포의 PR 기반 자동정리 판정 생략":
+        "PR lookup failed: {repos} → skipping PR-based auto-clean decisions for these repositories",
     "메시지 {id} 없음": "message {id} not found",
     "보낸 쪽({sender})이 세션이 아니라 답장 불가": "cannot reply: sender ({sender}) is not a session",
     "세션을 알 수 없음 → --session 또는 --all": "unknown session → use --session or --all",
@@ -204,8 +209,8 @@ _EN = {
         "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
     "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)":
         "fixed folder a new dispatcher starts in ({cwd}; its CLAUDE.md and memory are loaded; empty = work folder)",
-    "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)":
-        "principles file a new dispatcher reads first (relative to dispatcher_cwd; empty = off)",
+    "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)":
+        "your principles file a new dispatcher reads first (relative to dispatcher_cwd; empty = stoner's default principles, off = none)",
     "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)":
         "extra folders send --attach may send to a channel (besides the report folder, colon separated)",
     "채널로 보낼 파일 (channel 주소만, report 폴더·attach_dirs 안, 여러 번 가능)":
@@ -252,7 +257,12 @@ _EN = {
         "register the dispatcher watchdog (stoner watchdog) to run every minute via launchd",
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
+    "채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)":
+        "turn off 'allow this kind' grants given with the channel button (list them with /grant or /pending on the channel)",
+    "살아 있는 허용을 끔 (세션을 주면 그 세션만)": "turn off live grants (only that session when given)",
     "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
+    "stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)":
+        "print stoner's default dispatcher principles (your own principles file is read right after them)",
     "이 태그가 붙은 작업만": "only work with this tag",
     "작업 태그 (handoff 만, 여러 번). 받은 세션이 작업한 작업에 붙음":
         "work tag (handoff only, repeatable). Lands on the work the receiving session does",
@@ -399,23 +409,29 @@ def cmd_prod_branch(args: argparse.Namespace) -> None:
 def cmd_gc(args: argparse.Namespace) -> None:
     root = Path(args.root).expanduser()
     snap = snapshot.gather(root, args.idle_days)
-    if args.apply and (not snap.jira_ok or snap.pr_failed):
-        print(t("주의: Jira/PR 조회 실패 → 해당 항목은 자동정리 대상에서 이미 빠져 있음"))
+    if snap.jira_cli_missing:
+        print(t("Jira 조회 생략 (twg 미설치) → Jira 상태에 따른 자동정리 판정 생략"))
+    elif not snap.jira_ok:
+        print(t("Jira 조회 실패 → Jira 상태에 따른 자동정리 판정 생략"))
+    if snap.pr_failed:
+        print(t("PR 조회 실패: {repos} → 해당 레포의 PR 기반 자동정리 판정 생략",
+                repos=", ".join(sorted(snap.pr_failed))))
     opinions = None
     if args.ai:
         from stoner import gcjudge, worklog
         conn = store.connect()
         command = worklog.summarizer(conn)
         conn.close()
-        if not command:
-            raise SystemExit(t("summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)"))
-        ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
-        print(t("AI 판단 중: 판단 필요 {n}건 ({cmd})", n=len(ask), cmd=command))
-        opinions = gcjudge.judge(ask, command)
-        if ask and not opinions:
-            print(t("AI 판단 실패 → 의견 없이 보여 줌"))
+        if command:
+            ask = [r for r in snap.rows if r.verdict.tier == classify.ASK]
+            print(t("AI 판단 중: 판단 필요 {n}건 ({cmd})", n=len(ask), cmd=command))
+            opinions = gcjudge.judge(ask, command)
+            if ask and not opinions:
+                print(t("AI 판단 실패 → 의견 없이 보여 줌"))
+        else:
+            print(t("summarizer 없음 → AI 판단 생략. 설정: stoner config set summarizer '<명령>' (예: claude -p)"))
         print()
-    gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=args.ai)
+    gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=opinions is not None)
     conn = store.connect()
     with conn:
         sync_mod.sync(conn, snapshot.gather(root, args.idle_days) if (args.apply or args.interactive) else snap)
@@ -676,7 +692,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
                "dispatcher_command": "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
-               "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 원칙 파일 (상대 경로는 dispatcher_cwd 기준, 비우면 끔)",
+               "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
                "bug_repo": "stoner bug 가 이슈를 올릴 GitHub 레포 (owner/name, 기본 bitg4after/stoner)",
                "bug_mask_words": "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)",
@@ -879,10 +895,14 @@ def main() -> None:
     role_p.add_argument("role", nargs="?", choices=["dispatcher"], default="dispatcher")
     role_p.add_argument("--session")
     role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
+    role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
     close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     gp = sub.add_parser("guard", help=t("다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기"))
     gp.add_argument("--off", metavar="SESSION|all", help=t("이 세션의 제한을 풂 (사용자가 직접 실행)"))
+    grp = sub.add_parser("grant", help=t("채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)"))
+    grp.add_argument("--clear", nargs="?", const="all", metavar="SESSION|all", required=True,
+                     help=t("살아 있는 허용을 끔 (세션을 주면 그 세션만)"))
     il = sub.add_parser("install-listen", help=t("launchd 로 stoner listen 상시 실행 등록"))
     il.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     il.add_argument("--dry-run", action="store_true")
@@ -1134,12 +1154,18 @@ def main() -> None:
         ingress.run(args.channel, args.once)
     elif args.command == "role":
         from stoner import ingress
-        ingress.role_main(args.action, args.role, args.session, args.force)
+        if args.principles:
+            print(ingress.default_principles())
+        else:
+            ingress.role_main(args.action, args.role, args.session, args.force)
     elif args.command == "close":
         cmd_close(args)
     elif args.command == "guard":
         from stoner import guard
         guard.main(args.off)
+    elif args.command == "grant":
+        from stoner import grant
+        grant.main(args.clear)
     elif args.command == "install-listen":
         install.install_listen(args.channel, args.dry_run, args.uninstall)
     elif args.command == "watchdog":

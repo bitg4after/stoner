@@ -4,7 +4,8 @@
 //! 아래는 아무것도 쓰기 전에 Python 으로 넘김 (읽은 stdin 을 그대로 다시 먹임):
 //! 첫 기록(에이전트 pid·버전을 ps 로 찾음) · 종료된 세션 되살림 · DB 없음 · 스키마 버전 다름 · 예상 밖 입력 · panic ·
 //! 사용자 응답 대기 기록(session_wait)이 있는 세션의 프롬프트·도구 실행·Stop (옮긴 탭 되돌림, waittab.py).
-//! PreToolUse 는 도구 제한 표시가 붙은 세션·stoner 글자가 적힌 도구 호출만 Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
+//! PreToolUse 는 도구 제한 표시가 붙은 세션·'같은 종류 허용'이 살아 있는 세션·stoner 글자가 적힌 도구 호출만
+//! Python(guard.py)으로 넘기고 나머지는 아무것도 하지 않음.
 //! 어떤 경우에도 exit 0, stdout 은 대기 메시지 주입 JSON·도구 제한 결정 JSON 뿐 (hook.py 와 같은 약속, tests/test_hook_contract.py).
 use regex::Regex;
 use rusqlite::{params, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -328,6 +329,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
+    if agent == "codex" && event == "Stop" {
+        return Err(Fail::Delegate); // Codex 깨우기 대기 기록 (hook.py, adapters.codex_queue)
+    }
     let home = PPath::parse(&py::home());
     let cwd = payload_cwd(payload)?;
     let roots: BTreeSet<PPath> = candidate_paths(payload, &cwd)?
@@ -511,8 +515,15 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
     handle(agent, &payload, stoner_native::now())
 }
 
+/// ?1 세션과 continued_in 으로 이어진 세션 전부 (store.resolve_session 처럼 끝까지 따라감 — 중간 ID 가 남은 여러 단계 이력도).
+/// 돌고 도는 기록은 단계 수로 끊음
+const CHAIN: &str = "WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION \
+     SELECT a.continued_in, c.depth + 1 FROM agent_session a JOIN chain c ON a.session_id = c.id \
+     WHERE a.continued_in IS NOT NULL AND c.depth < 64)";
+
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
-/// 글자·데이터 폴더가 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect)만 Python(guard.py)이 판정함.
+/// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect),
+/// 사용자가 준 '같은 종류 허용'이 살아 있는 세션(grant.py)만 Python(guard.py)이 판정함.
 /// 아무것도 쓰지 않음 (기록은 PostToolUse)
 fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     let Some(session_id) = payload.get("session_id").and_then(Value::as_str) else {
@@ -527,15 +538,40 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         return Err(Fail::Delegate);
     }
     let conn = db::open()?;
+    // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
+    if let Some(raw) = db::get_setting(&conn, "dispatcher_principles")? {
+        let raw = raw.trim();
+        let name = raw.rsplit('/').next().unwrap_or("");
+        if !name.is_empty()
+            && !raw.eq_ignore_ascii_case("off")
+            && !raw.eq_ignore_ascii_case("none")
+            && seen.contains(name)
+        {
+            return Err(Fail::Delegate);
+        }
+    }
     let guarded = conn
         .query_row(
-            "SELECT 1 FROM session_guard WHERE session_id IN \
-             (?1, (SELECT continued_in FROM agent_session WHERE session_id = ?1)) LIMIT 1",
+            &format!("{CHAIN} SELECT 1 FROM session_guard WHERE session_id IN (SELECT id FROM chain) LIMIT 1"),
             [session_id],
             |_| Ok(()),
         )
         .optional()?;
-    match guarded {
+    if guarded.is_some() {
+        return Err(Fail::Delegate);
+    }
+    // 사용자가 채널 버튼으로 준 '같은 종류 허용'이 살아 있으면 그 판정(종류·위험 분류)은 Python(grant.match)이 함
+    let granted = conn
+        .query_row(
+            &format!(
+                "{CHAIN} SELECT 1 FROM remote_grant WHERE session_id IN (SELECT id FROM chain) \
+                 AND expires_at > ?2 AND revoked_at IS NULL LIMIT 1"
+            ),
+            params![session_id, stoner_native::now()],
+            |_| Ok(()),
+        )
+        .optional()?;
+    match granted {
         Some(()) => Err(Fail::Delegate),
         None => Ok(None),
     }

@@ -187,3 +187,149 @@ def test_short_or_ambiguous_prefix_is_refused(env):
     assert tabs.close_ref(conn, WORK[:7], T0, live)[2] == "모르는 세션"  # 8자 미만
     assert "여러 세션" in tabs.close_ref(conn, WORK[:8], T0, live)[2]
     assert env["closed"] == []
+
+
+# ---------- 끝난 작업 세션 자동 닫기 (close_done, failover.close_done) ----------
+
+WAIT = 30 * MIN
+
+
+@pytest.fixture
+def said(env, monkeypatch, tmp_path):
+    """작업 세션의 마지막 assistant 글 (Claude 대화 기록). None 이면 기록을 못 찾음."""
+    import json
+    from stoner import account
+    path = tmp_path / "t.jsonl"
+    text = {"value": "회신·completed 끝."}
+
+    def transcript_of(sid):
+        if text["value"] is None:
+            return None
+        path.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text["value"]}]}}))
+        return str(path)
+    monkeypatch.setattr(account, "transcript_of", transcript_of)
+    return text
+
+
+def test_finished_work_session_closes_after_work_close_sec(env, said):
+    conn = env["conn"]
+    _, live = work(conn)
+    assert tabs.close_done(conn, T0 + WAIT - MIN, WAIT, live) == [] and env["closed"] == []
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK] and env["closed"] == ["surf-7"]
+    assert tabs.close_done(conn, T0 + 2 * WAIT, WAIT, live) == []  # 한 번만
+
+
+def test_activity_after_finishing_restarts_the_wait(env, said):
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:  # 끝난 뒤 사용자가 이어서 씀
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (T0 + 20 * MIN, WORK))
+    assert tabs.ready(conn, WORK, T0 + WAIT, WAIT) and tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    assert tabs.close_done(conn, T0 + 20 * MIN + WAIT, WAIT, live) == [WORK]
+
+
+@pytest.mark.parametrize("state", ["submitted", "accepted", "working"])
+def test_unfinished_work_is_never_auto_closed(env, said, state):
+    conn = env["conn"]
+    _, live = work(conn, state=state)
+    assert tabs.close_done(conn, T0 + 10 * WAIT, WAIT, live) == [] and env["closed"] == []
+
+
+def test_waiting_session_is_not_auto_closed(env, said):
+    from stoner import waittab
+    conn = env["conn"]
+    _, live = work(conn)
+    waittab.mark(conn, WORK, "permission", T0, move=False)
+    assert "응답 대기" in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [] and env["closed"] == []
+
+
+@pytest.mark.parametrize("last", ["다음으로 DP-1 도 정리할까요?", "어느 쪽으로 할지 알려 주세요?**", "Shall I push it?", None])
+def test_session_that_ended_with_a_question_is_not_auto_closed(env, said, last):
+    conn = env["conn"]
+    _, live = work(conn)
+    said["value"] = last  # None: 대화 기록을 못 찾음 → 물은 것으로 봄
+    assert "질문" in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    said["value"] = "제안은 회신에 적음. 끝."
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
+
+
+def test_uncommitted_changes_keep_the_tab(env, said, tmp_path):
+    import subprocess
+    conn = env["conn"]
+    _, live = work(conn)
+    repo = tmp_path / "wt"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.py").write_text("x = 1\n")
+    with conn:
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) "
+                     "VALUES (?, ?, ?, ?)", (WORK, str(repo), T0, T0))
+    assert tabs.ready(conn, WORK, T0 + WAIT, WAIT) is None  # 읽기만 한 worktree 는 안 봄
+    with conn:
+        conn.execute("UPDATE session_worktree SET worked_at = ? WHERE session_id = ?", (T0, WORK))
+    assert str(repo) in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    with conn:  # 기준 checkout 이면 추적 안 하는 파일은 안 봄
+        conn.execute("INSERT INTO worktree (path, repo, work_unit_id, first_seen_at, last_seen_at, is_base) "
+                     "VALUES (?, 'r', 'u', ?, ?, 1)", (str(repo), T0, T0))
+    assert tabs.ready(conn, WORK, T0 + WAIT, WAIT) is None
+    subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)  # 추적 파일 변경은 기준 checkout 에서도 막음
+    assert str(repo) in tabs.ready(conn, WORK, T0 + WAIT, WAIT)
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "--cached", "a.py"], check=True)
+    bare = tmp_path / "bare"  # bare 저장소 루트(작업 폴더 아님)는 건너뜀
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with conn:
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
+                     "VALUES (?, ?, ?, ?, ?)", (WORK, str(bare), T0, T0, T0))
+    (repo / "a.py").unlink()  # 변경이 없어지면 닫음 (git 저장소가 아닌 시작 폴더 /tmp 는 건너뜀)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
+
+
+def test_backfill_records_old_spawned_work_sessions_once(env):
+    conn = env["conn"]
+    session(conn, "disp")
+    session(conn, "mine", T0 - MIN)  # 사용자가 먼저 연 세션에 넘긴 일
+    with conn:
+        ingress.assign(conn, "disp", T0)
+        for sid in ("old-work", "mine", "late"):
+            mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=sid, body="일", now=T0)
+        mailbox.send(conn, kind="handoff", sender="other", to_type="session", to_value="other-work", body="일", now=T0)
+    session(conn, "old-work", T0 + 3)
+    session(conn, "late", T0 + 2 * MIN)
+    session(conn, "other-work", T0 + 3)  # dispatcher 가 보낸 것이 아님
+    assert tabs.backfill_work(conn, T0 + MIN) == 1
+    assert tabs.kind_of(conn, "old-work") == ("work", False)
+    assert [tabs.kind_of(conn, s)[0] for s in ("mine", "late", "other-work")] == [None, None, None]
+    with conn:
+        conn.execute("DELETE FROM spawned_work")
+    assert tabs.backfill_work(conn, T0 + 2 * MIN) == 0 and tabs.kind_of(conn, "old-work")[0] is None  # 한 번만
+
+
+def test_spawn_record_follows_a_continued_session(env):
+    conn = env["conn"]
+    _, live = work(conn)
+    new = "bbbbbbbb-2222-4222-8222-222222222222"
+    session(conn, new, T0)
+    with conn:
+        assert store.merge_session(conn, WORK, new, T0)
+    assert tabs.kind_of(conn, new) == ("work", False) and tabs.kind_of(conn, WORK) == (None, False)
+    live.pids[new] = 8
+    ok, _ = tabs.close(conn, new, T0 + 5 * MIN, live)
+    assert ok and env["closed"] == ["surf-8"]
+
+
+def test_failover_close_done_notifies_and_can_be_turned_off(env, said):
+    from stoner import failover
+    conn = env["conn"]
+    _, live = work(conn)
+    logs = []
+    with conn:
+        store.set_setting(conn, "work_close_sec", "0")
+    assert failover.close_done(conn, None, T0 + 10 * WAIT, live, log=logs.append) == [] and env["closed"] == []
+    with conn:
+        conn.execute("DELETE FROM setting WHERE key = 'work_close_sec'")  # 기본 1800초
+    assert failover.close_done(conn, None, T0 + WAIT - MIN, live, log=logs.append) == []
+    assert failover.close_done(conn, None, T0 + WAIT, live, log=logs.append) == [WORK]
+    assert logs and "끝난 작업 세션 탭 닫음" in logs[-1]

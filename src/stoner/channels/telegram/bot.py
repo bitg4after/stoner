@@ -135,6 +135,9 @@ def parse_callback(cq: dict) -> Inbound | None:
     author = cq.get("from") or {}
     if not cq.get("id") or not chat.get("id"):
         return None
+    rows = (msg.get("reply_markup") or {}).get("inline_keyboard")
+    markup = json.dumps([[[str(b.get("text", "")), str(b.get("callback_data", ""))] for b in row if isinstance(b, dict)]
+                         for row in rows if isinstance(row, list)], ensure_ascii=False) if isinstance(rows, list) else None
     return Inbound(
         channel=NAME,
         external_id=f"cb:{cq['id']}",
@@ -146,6 +149,7 @@ def parse_callback(cq: dict) -> Inbound | None:
         forwarded=False,
         private=chat.get("type") == "private",
         callback_id=str(cq["id"]),
+        markup=markup,
     )
 
 
