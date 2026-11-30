@@ -241,10 +241,31 @@ def bash(command: str, cwd: str | None, work: list[Path]) -> bool:
     return scan(command, cwd, work) is not None
 
 
-def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Path]) -> bool:
+def _git_same_repo(start: Path, work: list[Path]) -> bool:
+    """git 이 start 에서 찾을 저장소가 작업 폴더(worktree) 자신의 저장소인지 ('같은 종류 허용' 용).
+    계약: 허용 범위는 worktree 안 + 그 worktree 자신의 git 폴더. 연결 worktree 의 공용 git 폴더(commondir)는
+    worktree 밖에 있어도 같은 저장소의 메타데이터라 포함함. 바깥 저장소로 올라가 찾거나, 하위 저장소·다른 곳을
+    가리키는 .git 파일로 다른 git 폴더를 읽게 되면 안 됨 (작업 세션이 .git 파일을 쓸 수 있으므로 위치를 비교)."""
+    from stoner import readonly
+    mine = readonly.git_location(start)
+    if not mine:  # 못 읽음(None) · 저장소 아님(False: 위로 찾다 작업 폴더 밖으로 나간 것과 같음) → 보수적으로 아님
+        return False
+    top, dirs = mine
+    for r in work:
+        theirs = readonly.git_location(r)
+        # 저장소 맨 위가 작업 폴더 안이어야 함 (작업 폴더가 저장소가 아니면 git 이 바깥 저장소로 올라감)
+        if theirs and _under(_resolve(top), _resolve(r)) and _resolve(top) == _resolve(theirs[0]) \
+                and [_resolve(d) for d in dirs] == [_resolve(d) for d in theirs[1]]:
+            return True
+    return False
+
+
+def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Path], name: str = "") -> bool:
     """이 조각이 읽을 수 있는 곳이 모두 작업 폴더 안인지 ('같은 종류 허용' 용, 보수적으로).
-    도는 폴더(cd 뒤)·옵션이 아닌 인자·--opt=값 의 값·붙은 짧은 옵션 값(-Cdir)·< 입력을 모두 경로로 봄 (git -C 의 폴더 포함)."""
-    from stoner import guard
+    도는 폴더(cd 뒤)·옵션이 아닌 인자·--opt=값 의 값·붙은 짧은 옵션 값(-Cdir)·< 입력을 모두 경로로 봄.
+    git 은 git 이 실제로 도는 폴더(이어지는 -C 를 git 처럼 앞의 -C 에 이어 붙임, readonly.git_sub)가 작업 폴더 안이고
+    거기서 찾는 저장소가 그 작업 폴더 자신의 것이어야 함 (_git_same_repo)."""
+    from stoner import guard, readonly
 
     def inside(p: Path) -> bool:
         p = _resolve(p)
@@ -252,6 +273,10 @@ def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Pa
 
     if not inside(here):
         return False
+    if name == "git":
+        found = readonly.git_sub(values, here)
+        if found is None or not inside(found[1]) or not _git_same_repo(found[1], work):
+            return False
     for v in [*values, *reads]:
         if v.startswith("--") and "=" in v:
             v = v.split("=", 1)[1]
@@ -332,7 +357,7 @@ def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, lis
         inplace = _sed_inplace(values, here, work) if name == "sed" else None
         # 쓰기 효과: 쓰기 명령·sed -i·> 리다이렉트 (tee 는 파일이 없어도 쓰기로 봄 — 보수적으로)
         out.append((name, values, bool(writes) or name in _WRITERS or inplace is not None,
-                    _reads_inside(here, values, reads, work)))
+                    _reads_inside(here, values, reads, work, name)))
         if name in _WRITERS:
             ok = _writer(name, values, here, work)
         elif inplace is not None:

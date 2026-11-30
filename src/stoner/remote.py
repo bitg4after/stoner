@@ -498,23 +498,20 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 record_permission(conn, sid, payload, now, mode="away-key")
             return None
         if event == "PermissionRequest" and away(conn):
-            with conn:
+            with conn:  # 기록과 skipped 를 한 트랜잭션으로: 그 사이 listen 이 queued 로 읽어 버튼을 보내지 않게
                 token = record_permission(conn, sid, payload, now, mode="away")
-                row = conn.execute("SELECT kind, danger FROM remote_ask WHERE token = ?", (token,)).fetchone()
-            if row[1]:  # 위험 작업은 기다리지 않고 거부 (채널에는 사유만 알림)
+                kind, danger, opts, truncated = conn.execute(
+                    "SELECT kind, danger, options, truncated FROM remote_ask WHERE token = ?", (token,)).fetchone()
+                deferred = _away_deferred({"mode": "away", "danger": danger, "truncated": truncated})
+                if deferred:
+                    conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (token,))
+            if danger:  # 위험 작업은 기다리지 않고 거부 (채널에는 사유만 알림)
                 return decision("deny", t("자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. "
-                                          "사용자가 돌아온 뒤 다시 요청할 것", kind=t(row[1])))
-            opts, truncated = conn.execute("SELECT options, truncated FROM remote_ask WHERE token = ?", (token,)).fetchone()
+                                          "사용자가 돌아온 뒤 다시 요청할 것", kind=t(danger)))
             if truncated:  # 잘려서 버튼이 없는 질문 → 답을 받을 수 없음
                 return decision("deny", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요"))
-            if row[0] == "choice" and not opts:
-                return None  # 버튼으로 못 고르는 질문은 평소처럼
-            if not store.approvals_trusted():
-                # 채널 답은 DB 행(remote_ask.answer)으로 hook 에 옴. 작업 세션이 DB 에 직접 쓸 수 있으면 그 행으로
-                # allow 를 받아 낼 수 있으므로 기다리지 않고 Codex 확인 창에 맡김 (위의 거부는 hook 입력만 보고 정해서 그대로)
-                with conn:
-                    conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (token,))
-                return None
+            if deferred or (kind == "choice" and not opts):
+                return None  # Codex 확인 창에 맡김 (_away_deferred) · 버튼으로 못 고르는 질문은 평소처럼
             deadline = now + min(ttl(conn), AWAY_HOOK_TIMEOUT - AWAY_MARGIN)
             return wait_decision(conn, token, payload, deadline, sleep, clock)
         if agent != "claude":
@@ -773,7 +770,9 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
         if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
             runask.offer(conn, ch, row, now, log)
         # 터미널을 모르면 원격으로 답할 수 없음 → 알리지 않음 (자리 비움은 hook 이 답함, 위험 작업은 경고라 알림)
-        if row.get("mode") != "away" and not row["danger"] and not _surface(conn, row["session_id"]):
+        # hook 이 Codex 확인 창에 맡긴 자리 비움 요청(_away_deferred)도: 예전 hook·늦은 커밋으로 queued 여도 버튼 없음
+        if _away_deferred(row) or (row.get("mode") != "away" and not row["danger"]
+                                   and not _surface(conn, row["session_id"])):
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
             continue
@@ -1020,6 +1019,15 @@ def pending(conn, now: float) -> str:
     return "\n".join(lines) if lines else t("열린 확인 창 없음")
 
 
+def _away_deferred(row: dict) -> bool:
+    """Codex 자리 비움(away) 요청 중 hook 이 채널 답을 기다리지 않고 Codex 확인 창에 맡기는 것.
+    채널 답은 DB 행(remote_ask.answer)으로 hook 에 가는데, 작업 세션이 DB 에 직접 쓸 수 있으면 그 행으로 allow 를
+    받아 낼 수 있음 → store.approvals_trusted() 가 아니면 그런 요청에는 버튼을 만들지도 받지도 않음.
+    위험·잘린 것은 hook 입력만 보고 거부하므로 사유 알림만 그대로 보냄."""
+    return row.get("mode") == "away" and not row.get("danger") and not row.get("truncated") \
+        and not store.approvals_trusted()
+
+
 def _grantable(conn, row: dict) -> bool:
     """이 권한 확인에 '같은 종류 허용' 버튼을 달거나 그 버튼을 받아도 되는지 (grant.py 의 줄 수 없는 것).
     자리 비움(away) 모드만: hook 이 그 token 을 기다리다 결정을 돌려주므로 누른 버튼이 바로 그 요청에 묶임.
@@ -1080,6 +1088,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
     if row.get("mode") == "away":  # hook 이 기다리는 중 → 답만 남기면 hook 이 결정을 돌려줌 (키 입력 없음)
+        if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 답을 남기지 않음
+            return t("이미 처리됐거나 만료됨"), None
         if row["kind"] == "choice":
             if not (choice.isdigit() and 1 <= int(choice) <= len(options)):
                 return t("이미 처리됐거나 만료됨"), None

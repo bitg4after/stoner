@@ -238,6 +238,27 @@ def test_never_grantable_bash(wt, command):
     assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
 
 
+def test_git_grant_checks_where_git_actually_reads(wt, tmp_path):
+    """git 은 이어지는 -C 를 앞의 -C 에 이어 붙이고, 도는 폴더에서 위로 저장소를 찾음 → 그 저장소가 worktree 자신의 것이어야 함.
+    연결 worktree 의 git 폴더(wt fixture: gitdir 이 worktree 밖)는 같은 저장소의 메타데이터라 됨."""
+    assert grant.category("Bash", {"command": "git -C src log -1"}, str(wt), [wt]) == "Bash: git log"
+    assert grant.category("Bash", {"command": "git -C src -C ../.. log -1"}, str(wt), [wt]) is None
+    # worktree 안 하위 저장소 (.git 파일이 다른 git 폴더를 가리킴)
+    sub = wt / "src" / "sub"
+    sub.mkdir()
+    (sub / ".git").write_text(f"gitdir: {tmp_path / 'other.git'}")
+    for command in ("git -C src/sub log -1", "cd src/sub && git log -1", "git -C src -C sub log -1"):
+        assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
+    # 저장소가 아닌 작업 폴더: git 이 위로 올라가 바깥 저장소를 읽음
+    outer = tmp_path / "outer"
+    plain = outer / "plain"
+    (outer / ".git").mkdir(parents=True)
+    plain.mkdir()
+    plain = plain.resolve()
+    assert grant.category("Bash", {"command": "git log -1"}, str(plain), [plain]) is None
+    assert grant.category("Bash", {"command": "grep -n x a.py"}, str(plain), [plain]) == "Bash: grep"
+
+
 def test_other_kinds(wt):
     # 파일 편집은 쓰기 (실행 시점 경로를 강제할 수 없음) → 매번 확인
     assert grant.category("Edit", {"file_path": str(wt / "src/a.py")}, str(wt), [wt]) is None
