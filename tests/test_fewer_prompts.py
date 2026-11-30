@@ -14,11 +14,19 @@ from tests.test_remote import (CHAT, OWNER, ButtonChannel, _all_sessions_from_ch
 
 @pytest.fixture
 def wt(tmp_path, monkeypatch):
-    """임시 홈 아래 기능 worktree (.git 파일). 설치 폴더·데이터 폴더도 임시 홈 안."""
+    """임시 홈 아래 기능 worktree (.git 파일 ↔ 공용 git 폴더의 worktrees/feature, git worktree add 와 같은 양방향 연결).
+    설치 폴더·데이터 폴더도 임시 홈 안. git 위치를 바꾸는 GIT_ 환경 변수는 없앰."""
     home = tmp_path / "home"
     repo = home / "code" / "app-wt" / "feature"
     (repo / "src").mkdir(parents=True)
-    (repo / ".git").write_text("gitdir: /elsewhere/.git/worktrees/feature")
+    common = home / "code" / "app" / ".git"
+    gd = common / "worktrees" / "feature"
+    gd.mkdir(parents=True)
+    (repo / ".git").write_text(f"gitdir: {gd}")
+    (gd / "gitdir").write_text(f"{repo / '.git'}\n")
+    (gd / "commondir").write_text("../..\n")
+    for k in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(k)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("STONER_HOME", str(home / ".stoner"))
     return repo.resolve()
@@ -257,6 +265,37 @@ def test_git_grant_checks_where_git_actually_reads(wt, tmp_path):
     plain = plain.resolve()
     assert grant.category("Bash", {"command": "git log -1"}, str(plain), [plain]) is None
     assert grant.category("Bash", {"command": "grep -n x a.py"}, str(plain), [plain]) == "Bash: grep"
+
+
+def test_git_grant_follows_c_chain_like_git(wt):
+    """-C 값은 앞의 -C 기준, 하위 명령 뒤 경로는 git 이 도는 폴더 기준 (셸 cwd 기준이 아님)."""
+    (wt / "src" / "a.py").write_text("x\n")
+    ok = ("git -C src -C .. log -1", "git -C src log -1 -- a.py", "git -C src -C .. log -1 -- src/a.py")
+    for command in ok:
+        assert grant.category("Bash", {"command": command}, str(wt), [wt]) == "Bash: git log", command
+    # 중간에 밖을 거침 · -C 폴더 기준으로 밖을 가리키는 경로
+    for command in ("git -C .. -C feature log -1", "git -C src log -1 -- ../../x"):
+        assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
+
+
+def test_git_grant_needs_verifiable_env_and_membership(wt, tmp_path, monkeypatch):
+    """git 이 어디를 읽을지 확정할 수 있을 때만: GIT_ 환경 변수가 없고, worktree 소속이 양방향으로 확인될 때."""
+    command = {"command": "git log -1"}
+    assert grant.category("Bash", command, str(wt), [wt]) == "Bash: git log"
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other.git"))
+    assert grant.category("Bash", command, str(wt), [wt]) is None
+    monkeypatch.delenv("GIT_DIR")
+    # .git 파일이 다른 곳을 가리키기만 하고 그쪽에서 되돌아오는 연결이 없음
+    lone = tmp_path / "home" / "code" / "lone"
+    (lone / "src").mkdir(parents=True)
+    (lone / ".git").write_text(f"gitdir: {tmp_path / 'somewhere' / 'worktrees' / 'lone'}")
+    lone = lone.resolve()
+    assert grant.category("Bash", command, str(lone), [lone]) is None
+    # 일반 저장소 (.git 폴더)는 됨
+    plain_repo = tmp_path / "home" / "code" / "plainrepo"
+    (plain_repo / ".git").mkdir(parents=True)
+    plain_repo = plain_repo.resolve()
+    assert grant.category("Bash", command, str(plain_repo), [plain_repo]) == "Bash: git log"
 
 
 def test_other_kinds(wt):

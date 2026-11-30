@@ -19,6 +19,7 @@ remote.classify 가 그 분류를 지워 일반 버튼을 담음. 모르는 것�
 - '같은 종류 허용'(grant.py)도 이 판정(scan)을 그대로 씀 — 따로 경로·cd 를 추적하지 않음. 단 쓰기 효과가 있는 조각은
   허용 대상이 아님 (여기 검사와 실제 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서, 사람이 매번 보는 일반 버튼에만 씀).
   읽기도 작업 폴더 안만 (scan 이 조각마다 알려 줌 — 2단계 일반 버튼은 사람이 보므로 밖 읽기도 됨)."""
+import os
 import re
 import sys
 from pathlib import Path
@@ -241,20 +242,59 @@ def bash(command: str, cwd: str | None, work: list[Path]) -> bool:
     return scan(command, cwd, work) is not None
 
 
+def _git_env_ok() -> bool:
+    """git 이 저장소 위치·설정을 환경 변수(GIT_DIR·GIT_WORK_TREE·GIT_COMMON_DIR·GIT_CONFIG_* 등)로 받지 않는지.
+    hook 은 에이전트의 환경을 물려받고 Bash 도구도 같은 환경에서 돎 → GIT_ 로 시작하는 변수가 하나라도 있으면
+    git 이 어디를 읽을지 이 판정으로 확정할 수 없어 보수적으로 아님. 앞 명령이 셸 안에서 export 한 값은 hook 에
+    안 보이는 한계가 있음 (명령문 안 대입·export 는 scan 이 이미 거절)."""
+    return not any(k.startswith("GIT_") for k in os.environ)
+
+
+def _verified_worktree(root: Path) -> tuple[Path, list[Path]] | None:
+    """작업 폴더가 확인 가능한 git 작업 트리면 (맨 위, git 폴더들). 확인할 수 있는 꼴만:
+    - 일반 저장소: 맨 위에 진짜 .git 폴더 (심볼릭 링크 아님)
+    - 연결 worktree: .git 파일 → <공용>/worktrees/<이름>, 그 폴더의 gitdir 파일이 다시 이 .git 파일을 가리키고
+      commondir 이 그 <공용> 폴더 (git worktree add 가 만드는 양방향 연결)
+    bare 저장소·그 밖의 .git 파일(다른 곳을 가리키기만 함)은 소속을 확인할 수 없어 아님."""
+    from stoner import readonly
+    found = readonly.git_location(root)
+    if not found:
+        return None
+    top, dirs = found
+    dot = top / ".git"
+    if not _under(_resolve(top), _resolve(root)) or dot.is_symlink():
+        return None  # 작업 폴더가 저장소가 아니면 git 이 바깥 저장소로 올라감
+    if dot.is_dir():
+        return (top, dirs) if [_resolve(d) for d in dirs] == [_resolve(dot)] else None
+    if not dot.is_file() or len(dirs) != 2:
+        return None
+    gd, common = _resolve(dirs[0]), _resolve(dirs[1])
+    try:
+        back = Path((gd / "gitdir").read_text().strip())
+    except OSError:
+        return None
+    back = back if back.is_absolute() else gd / back
+    if _resolve(back) != _resolve(dot) or gd.parent.name != "worktrees" or _resolve(gd.parent.parent) != common:
+        return None
+    return top, dirs
+
+
 def _git_same_repo(start: Path, work: list[Path]) -> bool:
     """git 이 start 에서 찾을 저장소가 작업 폴더(worktree) 자신의 저장소인지 ('같은 종류 허용' 용).
     계약: 허용 범위는 worktree 안 + 그 worktree 자신의 git 폴더. 연결 worktree 의 공용 git 폴더(commondir)는
-    worktree 밖에 있어도 같은 저장소의 메타데이터라 포함함. 바깥 저장소로 올라가 찾거나, 하위 저장소·다른 곳을
-    가리키는 .git 파일로 다른 git 폴더를 읽게 되면 안 됨 (작업 세션이 .git 파일을 쓸 수 있으므로 위치를 비교)."""
+    worktree 밖에 있어도 같은 저장소의 메타데이터라 포함함. 확인할 수 있는 경우로만 제한: git 위치를 바꾸는 환경
+    변수가 없고(_git_env_ok), 작업 폴더의 소속이 확인되며(_verified_worktree), start 에서 찾는 저장소가 바로 그것
+    (바깥 저장소로 올라가거나 하위 저장소·다른 곳을 가리키는 .git 파일이면 아님)."""
     from stoner import readonly
+    if not _git_env_ok():
+        return False
     mine = readonly.git_location(start)
-    if not mine:  # 못 읽음(None) · 저장소 아님(False: 위로 찾다 작업 폴더 밖으로 나간 것과 같음) → 보수적으로 아님
+    if not mine:  # 못 읽음(None) · 저장소 아님(False) → 보수적으로 아님
         return False
     top, dirs = mine
     for r in work:
-        theirs = readonly.git_location(r)
-        # 저장소 맨 위가 작업 폴더 안이어야 함 (작업 폴더가 저장소가 아니면 git 이 바깥 저장소로 올라감)
-        if theirs and _under(_resolve(top), _resolve(r)) and _resolve(top) == _resolve(theirs[0]) \
+        theirs = _verified_worktree(r)
+        if theirs and _resolve(top) == _resolve(theirs[0]) \
                 and [_resolve(d) for d in dirs] == [_resolve(d) for d in theirs[1]]:
             return True
     return False
@@ -263,8 +303,8 @@ def _git_same_repo(start: Path, work: list[Path]) -> bool:
 def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Path], name: str = "") -> bool:
     """이 조각이 읽을 수 있는 곳이 모두 작업 폴더 안인지 ('같은 종류 허용' 용, 보수적으로).
     도는 폴더(cd 뒤)·옵션이 아닌 인자·--opt=값 의 값·붙은 짧은 옵션 값(-Cdir)·< 입력을 모두 경로로 봄.
-    git 은 git 이 실제로 도는 폴더(이어지는 -C 를 git 처럼 앞의 -C 에 이어 붙임, readonly.git_sub)가 작업 폴더 안이고
-    거기서 찾는 저장소가 그 작업 폴더 자신의 것이어야 함 (_git_same_repo)."""
+    git 은 -C 를 git 처럼 앞의 -C 에 이어 붙여(readonly.git_sub) 거치는 폴더마다 작업 폴더 안이어야 하고, 거기서 찾는
+    저장소가 그 작업 폴더 자신의 것이어야 함 (_git_same_repo). 하위 명령 뒤 인자는 git 이 도는 그 폴더 기준으로 봄."""
     from stoner import guard, readonly
 
     def inside(p: Path) -> bool:
@@ -273,18 +313,31 @@ def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Pa
 
     if not inside(here):
         return False
+    base, rest = here, values
     if name == "git":
         found = readonly.git_sub(values, here)
-        if found is None or not inside(found[1]) or not _git_same_repo(found[1], work):
+        if found is None:
             return False
-    for v in [*values, *reads]:
+        d, i = here, 0
+        while i < found[0]:  # 앞 옵션: -C 값은 셸 cwd 가 아니라 앞의 -C 기준 (git_sub 와 같은 해석)
+            if values[i] == "-C":
+                d = d / Path(values[i + 1]).expanduser()
+                if not inside(d):
+                    return False
+                i += 2
+            else:
+                i += 1
+        if not _git_same_repo(found[1], work):
+            return False
+        base, rest = found[1], values[found[0]:]
+    for v, at in [*((v, base) for v in rest), *((r, here) for r in reads)]:  # < 입력은 셸이 셸 cwd 기준으로 엶
         if v.startswith("--") and "=" in v:
             v = v.split("=", 1)[1]
         elif v.startswith("-") and len(v) > 2 and not v.startswith("--"):
             v = v[2:]
         elif v.startswith("-"):
             continue
-        if v and not inside(guard._norm(v, str(here))):
+        if v and not inside(guard._norm(v, str(at))):
             return False
     return True
 

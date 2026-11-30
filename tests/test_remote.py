@@ -694,6 +694,24 @@ def test_codex_away_row_left_queued_gets_no_buttons_and_old_buttons_are_refused(
     assert ch.buttons == [] and ch.sent == [] and state(conn, "aaaa") == "skipped"
     press(conn, ch, "ra:bbbb:y", f"{CHAT}:777", 102.0)
     assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = 'bbbb'").fetchone() == ("sent", None)
+    # 만료 직후(flush 가 아직 expired 로 바꾸기 전)에 온 예전 버튼 답도 답으로 남지 않음
+    press(conn, ch, "ra:bbbb:y", f"{CHAT}:777", 100.0 + remote.ttl(conn) + 1)
+    assert conn.execute("SELECT answer, answered_at FROM remote_ask WHERE token = 'bbbb'").fetchone() == (None, None)
+
+
+def test_codex_away_rows_forwarded_by_old_version_post_no_buttons(env):
+    """예전 버전이 dispatcher 에 넘긴(forwarded) 자리 비움 행·dispatcher 글에 붙은(ask_msg) 행: 버튼 없이 닫음."""
+    conn, _ = env
+    with conn:
+        for token, ask_msg in (("cccc", None), ("dddd", "m1")):
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, mode, "
+                         "truncated, forwarded_at, ask_msg) VALUES (?, 's1', 'permission', 'Bash', 'ls', 'forwarded', "
+                         "100.0, 'away', 0, 100.0, ?)", (token, ask_msg))
+    ch = ButtonChannel()
+    remote.post_asks(conn, ch, "m1", CHAT, 101.0)  # dispatcher 글을 보낸 뒤 붙은 질문을 게시하는 길 (공통 post 관문)
+    assert ch.sent == [] and ch.buttons == [] and state(conn, "dddd") == "skipped"
+    remote.flush(conn, ch, 102.0, CHAT)  # dispatcher 가 아직 안 가져간 것도 기다리지 않고 닫음
+    assert ch.sent == [] and ch.buttons == [] and state(conn, "cccc") == "skipped"
 
 
 def test_claude_away_sends_at_once_and_answers_with_keys(away_on):

@@ -670,6 +670,10 @@ def compose_sent(row: dict) -> tuple[str, list]:
 
 def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) -> None:
     """한 질문을 버튼과 함께 채널로 보내고 보낸 글을 기록 (버튼 확인은 이 글 기준)."""
+    if _away_deferred(row):  # 모든 게시 길(queued·dispatcher 가 --ask 로 붙인 것)의 공통 관문: 답할 수 없는 버튼을 만들지 않음
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+        return
     full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
     # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
@@ -757,8 +761,17 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> 
     disp = None
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') LIMIT 1").fetchone():
         disp = live_dispatcher(conn)
-    for row in _rows(conn, "state = 'forwarded' AND ask_msg IS NULL"):
-        picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
+    for row in _rows(conn, "state = 'forwarded'"):
+        if _away_deferred(row):  # 예전 버전이 dispatcher 에 넘긴 것: 답할 길이 없음 → 닫고 넘긴 메시지도 만료
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+                if row["forward_msg"]:
+                    conn.execute("UPDATE message SET expires_at = ? WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)",
+                                 (now, row["forward_msg"], now))
+            continue
+        if row["ask_msg"] is not None:
+            continue
+        picked =conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
         if disp and row["session_id"] != disp and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
             continue
         with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
@@ -1084,12 +1097,12 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
                      (state, now, choice, token))
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
+    if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
+        return t("이미 처리됐거나 만료됨"), None
     if now - row["created_at"] > ttl(conn):
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
     if row.get("mode") == "away":  # hook 이 기다리는 중 → 답만 남기면 hook 이 결정을 돌려줌 (키 입력 없음)
-        if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 답을 남기지 않음
-            return t("이미 처리됐거나 만료됨"), None
         if row["kind"] == "choice":
             if not (choice.isdigit() and 1 <= int(choice) <= len(options)):
                 return t("이미 처리됐거나 만료됨"), None
