@@ -13,6 +13,7 @@ WAIT_TIMEOUT = 7 * 86400
 
 _EN = {
     "{agent}: {path} 없음 → 건너뜀": "{agent}: {path} not found → skipped",
+    "이 Codex hook 등록을 적용할까?": "Apply this Codex hook registration?",
     "{agent}: 이미 설치됨": "{agent}: already installed",
     "{agent}: {path} 에 추가 → {events}": "{agent}: added to {path} → {events}",
     "{agent}: {path} 에서 제거 → {events}": "{agent}: removed from {path} → {events}",
@@ -162,7 +163,8 @@ def installed(config: dict, agent: str, events: list[str]) -> bool:
     return want <= set(present(config, agent))
 
 
-def install(dry_run: bool) -> None:
+def install(dry_run: bool, *, confirm_codex: bool = False) -> None:
+    from stoner.install import _ask
     for agent, (path, events, use_async) in TARGETS.items():
         # 설정 파일이 없어도 에이전트 폴더가 있으면 새로 만듦 (갓 설치한 환경)
         if not path.parent.exists():
@@ -178,7 +180,7 @@ def install(dry_run: bool) -> None:
             print(t("{agent}: {path} 에 추가 → {events}", agent=agent, path=path, events=", ".join(added)))
         if updated := [e for e in changed if e in before]:
             print(t("{agent}: {path} 명령 갱신 → {events}", agent=agent, path=path, events=", ".join(updated)))
-        if dry_run:
+        if dry_run or (confirm_codex and agent == "codex" and not _ask(t("이 Codex hook 등록을 적용할까?"))):
             continue
         store.backup(path)
         path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")

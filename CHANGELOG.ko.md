@@ -8,7 +8,7 @@
 
 ### 추가
 
-- Codex 설치 시 workspace-write의 네트워크와 작업 경로를 미리 보여 주고 GitHub PR 조회 규칙은 별도로 제안함. doctor는 흔한 위험 명령을 허용하는 기존 규칙을 검토할 수 있도록 경고함.
+- Codex 설치 시 hook과 스킬 등록에 각각 동의를 받고 임시 경로 제외를 보존함. 기존 쓰기 경로에 검토가 필요한 항목이 있으면 sandbox 변경을 보류하고 doctor는 흔한 위험 명령을 허용하는 규칙을 경고함.
 - 끝난 작업 세션 탭 자동 닫기: `--to new` 로 띄운 작업 세션이 넘겨받은 일을 모두 끝냈고(completed·failed·declined) 그 뒤 `work_close_sec`(기본 1800초, 0 이면 끔) 동안 활동이 없으면 감시기(`stoner watchdog`)가 `stoner close` 와 같은 판정으로 탭을 닫고 채널에 다시 열기 명령과 함께 알림. 응답 대기 중·마지막 글이 질문(`?`·`까요`)으로 끝남(Claude 대화 기록을 못 읽으면 질문으로 봄)·그 세션이 작업한 worktree·시작 폴더에 커밋 안 한 변경이 있으면 닫지 않음 (기준 checkout 은 추적 파일 수정만 봄). 처음 돌 때 `spawned_work` 기록이 없던 버전에서 띄운 작업 세션(디스패처 handoff 뒤 30초 안에 시작한 세션)을 한 번 채워 넣음. 작업 세션 안내문에 끝나면 completed, 남은 결정이 없으면 선택 질문을 남기지 말 것을 더함. `/clear` 등으로 세션 ID 가 이어진 작업 세션도 띄운 기록을 따라가 `stoner close` 로 닫힘
 - `stoner top` 요청 할 일표: 맨 위 탭 "할 일 N" (top 을 켜면 먼저 열림) 에 `stoner task` 할 일표를 상태별(사용자 응답 대기 · 작업 중 · 리뷰 · 다른 세션 대기 · 최근 끝남)로 묶어 보여 줌. 줄마다 번호·제목·맡은 세션·마지막 변경·대기/조용 표시·다음 할 일(없으면 마지막 회신). `f` 상태 거르기, `g` 맡은 세션 탭으로 이동 (세션과 같은 herdr → cmux 경로), `c` 세션 ID 복사, Enter 상세에서 원 요청·마지막 회신 전문. 배너에 진행·응답 대기 수
 - Codex 깨우기 (`codex-queue`): Codex 턴이 끝나면(Stop) 쉬는 중으로 기록하고, 깨울 메시지가 오면 listen 이 `codex queue --thread <세션> --resume` 로 고정 알림 문구를 넣음 (본문은 `stoner inbox` 로 읽게 함). Codex 데몬이 받아 열린 화면이 있으면 거기서, 없으면 데몬에서 새 턴을 시작하고 턴 중이면 끝난 뒤 실행 — 데몬 pid 라 tty·터미널을 못 찾던 세션도 깨움. watchdog 도 Codex 는 같은 방식으로 깨움. cmux 의 codex shim 은 `codex queue` 를 막아서 건너뛰고 실제 codex 를 씀
@@ -30,6 +30,7 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- Codex 초기 설정에서 기본 stoner 설치 경로와 사용자 지정 설치 경로를 모두 새 쓰기 권한에서 제외. PATH 에 Codex CLI 가 있으면 `stoner install-mcp` 는 없는 Codex 설정 파일을 새로 만듦.
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내

@@ -42,27 +42,27 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner
    - 명령 링크 `~/.local/bin/stoner` 생성
    - **작업 폴더 확인**: 최근 Claude·Codex 세션이 작업한 레포가 가장 많이 모인 폴더를 추정해 보여 줌 → Enter 로 확정 또는 다른 경로 입력. stoner 는 이 폴더 아래 3단계까지 레포를 찾음 (`app/.bare` + `app/main` 같은 묶음 폴더 포함)
    - **Rust 바이너리 빌드**(스캐너·hook·MCP) — Rust 가 없으면 rustup 공식 스크립트로 설치할지 물음
-   - Claude·Codex 에 hook·MCP·스킬 등록 — Codex TOML 에 MCP 서버를 등록할지, 읽기 전용 stoner 도구를 승인 없이 쓸지 각각 물음. 예전 Python 전용 hook·MCP 명령은 아래 "Rust hook·MCP" 의 명령으로 바꿈
+   - Claude·Codex 에 hook·MCP·스킬 등록 — Codex hook 등록, 스킬 연결, MCP 서버 등록, 읽기 전용 stoner 도구 자동 승인은 각각 동의를 받음. 예전 Python 전용 hook·MCP 명령은 아래 "Rust hook·MCP" 의 명령으로 바꿈
    - (cmux 설치 시) 에이전트의 cmux 명령 중 읽기·탭 이름 바꾸기·알림/표시를 Claude 에서 자동 승인할지 물음 (`~/.claude/settings.json` `permissions.allow`, `stoner uninstall` 이 stoner 가 넣은 규칙만 뺌). 다른 탭에 입력을 넣는 `send`·`send-key`, `agent`, `--command` 로 아무 명령이나 띄울 수 있는 `new-surface`·`new-workspace`·`new-split`·`new-pane`, 아무 URL 을 여는 `open`, `browser`(eval·cookies 등), `close-*`·`rpc` 등은 계속 확인
-   - (Codex 가 설치된 경우) workspace-write sandbox 설정과 PR 조회 규칙의 변경 내용을 보여 주고 각각 적용할지 물음
+   - (Codex 가 설치된 경우) workspace-write sandbox 설정의 변경 내용을 보여 주고 적용할지 물음
    - (macOS) **10분마다 sync 등록**할지 물음
    - 점검 결과(`stoner doctor` 와 같음) 출력
    - 처음 `stoner sync`(worktree·PR·Jira) → 최근 14일 대화 기록 가져오기(세션·worktree·PR) → **레포별 운영 브랜치 확인 화면**
 4. 끝나면 이미 떠 있는 에이전트 세션을 다시 시작 (hook·MCP 가 붙음). `stoner status`·`stoner top` 으로 확인
 
-setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--apply-codex-sandbox`(sandbox 설정 적용에 동의), `--apply-codex-rules`(PR 조회 규칙 적용에 동의), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일).
+setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--apply-codex-sandbox`(sandbox 설정 적용에 동의), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일).
 `~/.local/bin` 이 PATH 에 없으면 점검에서 "stoner 명령 (PATH)" 가 ✗ 로 나옴 → 셸 설정에 추가 필요.
 에이전트 프로세스가 떠 있는 동안은 며칠 쉬어도 살아 있는 세션으로 봄 (가져온 세션 포함). Claude Code 는 `~/.claude/sessions/<pid>.json` 의 pid·시작 시각, Codex 는 실행 중인 `codex` 프로세스가 열어 둔 대화 파일(`~/.codex/sessions/**/rollout-*.jsonl`)로 판정. 이 파일들을 못 읽으면 hook 기록(종료 기록 없음 + 기록된 pid 생존)으로 판정. `stoner sync` 가 결과를 DB 에 반영.
 
 ## Codex workspace-write sandbox
 
-setup은 `~/.codex/config.toml` (또는 `$CODEX_HOME/config.toml`)의 workspace-write 변경 내용을 먼저 보여 줌. 외부 네트워크 접근을 열고, 설정한 작업 폴더와 설치 checkout의 공유 Git 디렉터리(있는 경우), 현재 임시 폴더를 쓰기 목록에 추가함. 기존 목록은 보존하고, stoner 상태나 에이전트 설정 위치와 겹치는 신규 경로는 거절함. 같은 설정을 읽는 모든 `workspace-write` 세션에 적용됨. Git 조회와 프로젝트 테스트에는 각 세션에서 유효한 sandbox 정책이 적용됨. Codex CLI 0.172.0에서는 공유 Git 디렉터리에 쓰기 권한이 있어도 linked worktree의 `FETCH_HEAD`가 보호될 수 있음. 원격 추적 브랜치를 갱신하려면 worktree에서 `git fetch --no-write-fetch-head origin`을 쓰거나 `git -C <기준-checkout> fetch origin`을 실행.
+setup은 `~/.codex/config.toml` (또는 `$CODEX_HOME/config.toml`)의 workspace-write 변경 내용을 먼저 보여 줌. 외부 네트워크 접근을 열고, 설정한 작업 폴더와 설치 checkout의 공유 Git 디렉터리(있는 경우)를 쓰기 목록에 추가함. Codex의 임시 경로 제외 설정은 그대로 적용됨. 테스트에 임시 폴더가 필요하면 작업 폴더의 전용 하위 디렉터리를 `TMPDIR`로 지정. 같은 설정을 읽는 모든 `workspace-write` 세션에 적용됨. Git 조회와 프로젝트 테스트에는 각 세션에서 유효한 sandbox 정책이 적용됨. Codex CLI 0.172.0에서는 공유 Git 디렉터리에 쓰기 권한이 있어도 linked worktree의 `FETCH_HEAD`가 보호될 수 있음. 원격 추적 브랜치를 갱신하려면 worktree에서 `git fetch --no-write-fetch-head origin`을 쓰거나 `git -C <기준-checkout> fetch origin`을 실행.
 
-전용 작업 폴더는 `stoner setup --root <폴더>` 로 지정. `STONER_ROOT` 를 설정했다면 그 값을 전용 폴더로 지정. 파일시스템 루트, 홈, 에이전트 설정 폴더, stoner 설치 전체에 대한 신규 권한은 거절하며 같은 경로를 가리키는 심볼릭 링크에도 같은 기준을 적용함.
+전용 작업 폴더는 `stoner setup --root <폴더>` 로 지정. `STONER_ROOT` 를 설정했다면 그 값을 전용 폴더로 지정. 파일시스템 루트, 홈, 에이전트 설정 폴더, 기본 `~/.stoner` 와 실제 stoner 설치 폴더 전체에 대한 신규 권한은 거절하며 같은 경로를 가리키는 심볼릭 링크에도 같은 기준을 적용함. 기존 `writable_roots`에 보호 경로를 포함하거나 상대 경로를 사용한 항목이 있으면 `stoner doctor`가 해당 항목을 표시하고 사용자가 설정을 검토할 때까지 sandbox 변경을 보류함.
 
-별도 미리보기에서 같은 Codex 홈 아래에 `rules/stoner.rules` 생성을 제안함. `gh pr view -- 123`, `gh pr list --`, `gh pr checks -- 123`, `gh pr diff -- 123`을 sandbox 밖에서 허용함. 신뢰하는 GitHub CLI 설정을 사용해 대상 checkout에서 실행하고, 옵션 해석을 끊는 `--`를 넣을 것. 플래그가 필요한 조회는 workspace-write sandbox에서 실행. Git, 테스트 러너, `gh api`에는 sandbox 밖에서 실행하는 관리 규칙을 만들지 않음.
+sandbox 적용 질문의 기본값은 아니오. 비대화형 설치에서 해당 변경에 동의하려면 `install.sh` 또는 `stoner setup`에 `--apply-codex-sandbox`를 넘김. `stoner setup --dry-run`으로 미리 볼 수 있음. 기존 설정은 백업하고 접근 제어를 보존하며, 파일이 도중에 바뀌거나 접근 제어를 보존할 수 없으면 적용을 건너뜀. 스크립트에서 각 기능을 등록하려면 `stoner install-hooks`, `stoner install-skill`, `stoner install-mcp`를 각각 실행. PATH에 Codex CLI가 있으면 `stoner install-mcp`가 필요한 경우 설정 파일을 새로 만듦. 변경 후 Codex를 다시 시작.
 
-두 질문의 기본값은 아니오. 비대화형 설치에서 동의하려면 `install.sh` 또는 `stoner setup`에 `--apply-codex-sandbox`나 `--apply-codex-rules`를 필요한 항목만 넘기면 됨. `stoner setup --dry-run`으로 두 변경을 미리 확인할 수 있음. 기존 설정은 백업하고 접근 제어를 보존할 수 있을 때 적용함. 파일이 도중에 바뀌면 적용을 건너뜀. 관리 규칙 파일은 경로가 비어 있을 때 생성함. 스크립트에서 MCP 등록은 `stoner install-mcp`로 별도 실행. `stoner doctor`는 두 파일을 점검하고 사용자 규칙에서 흔한 위험 명령 허용을 발견하면 경고함. 적용 후 Codex 세션을 다시 시작.
+`gh pr` 조회는 sandbox 안에서 실행. `stoner doctor`는 실행 파일 경로를 지정하지 않은 `gh pr` 조회 등 기존 규칙의 흔한 위험 명령 허용을 검토할 수 있도록 경고함.
 
 작업 세션에서 GitHub 플러그인을 끄려면 `codex -c 'plugins."github@openai-curated".enabled=false'`로 작업 세션을 시작. 해당 플러그인 ID에 실행 단위로 적용하는 옵션이며 설치 환경의 ID가 다르면 그 값을 사용할 것.
 
