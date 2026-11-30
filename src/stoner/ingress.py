@@ -317,11 +317,19 @@ WORK_PROMPT = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
-- 결과는 `stoner send --reply <id> "..."` 로 회신""",
+- 결과는 `stoner send --reply <id> "..."` 로 회신
+- 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
+- 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것
+- completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Check received messages with `stoner inbox` and handle them
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
-- Reply with the result using `stoner send --reply <id> "..."`""",
+- Reply with the result using `stoner send --reply <id> "..."`
+- When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
+- If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
+- If a user decision is really needed, do not mark it completed; ask in a reply instead
+- Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
 
 
