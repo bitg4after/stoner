@@ -325,7 +325,7 @@ def test_pre_tool_use_ignores_grant_rows_written_to_the_db(env):
     이어진 세션(continued_in)이 여러 단계여도 (중간 ID 가 남은 이력) 같게."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
-    read = "git log --oneline -3 src/a.py"
+    read = "grep -n old_name src/a.py"  # 종류를 줄 수 있는 읽기 (git 은 늘 아니라서 이 검사에 쓰지 않음)
     base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash",
             "tool_input": {"command": read}}
     assert run_hook(env, base).stdout == ""
@@ -333,7 +333,7 @@ def test_pre_tool_use_ignores_grant_rows_written_to_the_db(env):
     conn = sqlite3.connect(db)
     with conn:
         conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
-                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt.resolve())))
+                     "VALUES ('s1', 'Bash: grep', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt.resolve())))
         for sid, nxt in (("s0", "s0b"), ("s0b", "s1")):
             conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, continued_in) "
                          "VALUES (?, 'claude', 1, 1, ?)", (sid, nxt))

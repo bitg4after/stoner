@@ -225,7 +225,7 @@ def _nested_git_dirs(root: Path) -> list[Path] | None:
 
 def git_location(start: Path) -> tuple[Path, list[Path]] | None | bool:
     """git 이 start 에서 찾을 저장소: (작업 트리 맨 위 또는 bare 폴더, git 폴더들 — worktree 면 공용 폴더 포함).
-    저장소가 아니면 False, 못 읽으면 None. _repo_conf_ok 와 '같은 종류 허용'의 worktree 검사(confine)가 같이 씀."""
+    저장소가 아니면 False, 못 읽으면 None (_repo_conf_ok 가 씀)."""
     try:
         d = start.resolve()
     except OSError:

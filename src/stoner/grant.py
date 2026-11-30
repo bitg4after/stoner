@@ -14,8 +14,9 @@
   버튼을 달지 않고 남은 행도 쓰지 않음.
 - 줄 수 있는 것은 쓰기 효과가 없는 Bash 뿐 (confine.scan — 2단계와 같은 판정을 지나고 쓰는 조각이 없음). 쓰기(파일 도구 편집,
   cp·mv·tee·sed -i·> 등)는 검사와 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서 매번 확인.
-  색인을 고쳐 쓰는 git(git status 는 --no-optional-locks 꼴만, git diff·describe 는 늘)도 뺌.
-- 읽는 곳도 허용을 준 작업 폴더 안만: cd 뒤 폴더·git -C·인자 경로·< 입력이 모두 그 폴더 안이어야 하고,
+  git 은 늘 뺌: 실제로 읽는 곳(공용 git 폴더·설정의 core.worktree·include 등)과 색인 고쳐 쓰기를 git 을 흉내 내지 않고
+  확정할 수 없음. 신뢰할 수 있는 승인 설계로 다시 켤 때 정할 후속 과제.
+- 읽는 곳도 허용을 준 작업 폴더 안만: cd 뒤 폴더·인자 경로·< 입력이 모두 그 폴더 안이어야 하고,
   허용 행에 그 폴더(root)를 남겨 다른 폴더에서는 덮지 않음.
   코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·WebFetch·MCP·모르는 명령도 매번 확인.
 - 그 밖에 줄 수 없는 것: 위험 분류(remote.classify)에 걸린 것·잘린 명령, stoner 보호(self_protect)에 걸린 것, 돈·거래 낱말,
@@ -24,7 +25,7 @@
 - 시간: 최대 30분 (remote_grant_min 으로 줄일 수만 있음). 끄기: stoner grant --clear [세션] · 채널 /grant clear.
 
 종류
-- Bash(읽기만): 명령 이름 묶음 (git 은 하위 명령까지 — readonly.git_sub 로 검사와 같게 읽음, -C 폴더는 건너뜀).
+- Bash(읽기만): 명령 이름 묶음 (git 은 없음).
   파이프 뒤 grep·head 같은 짧은 읽기 명령과 cd 는 뺌. 새 명령도 쓰기 없이 confine.scan 을 지나고 이름 묶음이 허용한 묶음 안에
   들면 같은 종류."""
 import json
@@ -55,10 +56,8 @@ MINUTES = "remote_grant_min"   # 허용 시간 (분, 1~30)
 MAX_SEC = 1800.0
 LOG = "grant-allow.log"
 
-# 하위 명령까지 봐야 종류가 갈리는 명령 (git diff 와 git log 는 다른 종류). confine.scan 을 지난 명령만 오므로 읽기 git 뿐
-_MULTI = {"git"}
-# 읽기로 분류돼도 색인을 고쳐 쓸 수 있는 git 하위 명령 (--no-optional-locks 를 따르는지 확실하지 않아 늘 뺌)
-_GIT_INDEX_WRITE = {"diff", "describe"}
+# 읽기로 분류돼도 종류로 주지 않는 명령 (_head_key)
+_NEVER = {"git"}
 # 종류 묶음에서 빼는 것: 짧은 읽기 명령 (git log | head 도 git log 와 같은 종류). 판정은 confine.scan 이 이미 함
 _IGNORE = {"grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "echo",
            "printf", "true", "column", "nl", "jq", "sleep", "pwd", "ls"}
@@ -91,19 +90,9 @@ def label(conn) -> str:
 # ---------- 종류 ----------
 
 def _head_key(name: str, values: list[str]) -> str | None:
-    """종류 글의 한 낱말. git 은 검사(readonly._git)와 같은 해석으로 하위 명령을 붙임 (못 읽으면 None)."""
-    from stoner import readonly
-    if name not in _MULTI:
-        return name
-    found = readonly.git_sub(values, Path("."))
-    if not found:
-        return None
-    sub = values[found[0]]
-    if sub in _GIT_INDEX_WRITE:
-        return None  # 저장소 색인(.git/index)의 stat 정보를 고쳐 쓸 수 있음 → 쓰기 효과
-    if sub == "status" and "--no-optional-locks" not in values[:found[0]]:
-        return None  # git status 는 색인을 고쳐 씀. 끄는 꼴(git --no-optional-locks status)만
-    return f"{name} {sub}"
+    """종류 글의 한 낱말 (명령 이름). git 은 늘 None: 실제로 읽는 곳(작업 트리·공용 git 폴더·설정의 core.worktree·include)과
+    색인 고쳐 쓰기를 git 을 흉내 내지 않고 확정할 수 없음. 신뢰할 수 있는 승인 설계로 다시 켤 때 정할 후속 과제."""
+    return None if name in _NEVER else name
 
 
 def bash_heads(command: str, cwd: str | None, work: list[Path]) -> set[str] | None:

@@ -202,16 +202,16 @@ def test_record_permission_gives_buttons_to_worktree_edit(env, wt):
 
 # ---------- 3단계: 같은 종류 허용 ----------
 
-READ = "git log --oneline -5 src/a.py"
+READ = "grep -n old_name src/a.py"  # 자리 비움 허용 목록(remote.SAFE_BASH) 안이고 종류를 줄 수 있는 읽기
 
 
 @pytest.mark.parametrize("command, kind", [
-    (READ, "Bash: git log"),
-    ("git -C src log -3", "Bash: git log"),                                  # -C 폴더는 하위 명령이 아님 (검사와 같은 해석)
-    ("git --no-pager -C src show HEAD", "Bash: git show"),
-    ("git --no-optional-locks status && git log -1", "Bash: git log · git status"),  # 색인을 고쳐 쓰지 않는 꼴만
+    (READ, "Bash: grep"),
+    ("find src -name a.py", "Bash: find"),
+    ("find src -name '*.py' | head -5", "Bash: find"),                       # 짧은 읽기 명령은 종류에서 뺌
+    ("stat src/a.py && wc -l src/a.py", "Bash: stat"),
     ("grep -rn old_name src | head -5", "Bash: grep · head"),
-    ("cd src && git log -1", "Bash: git log"),
+    ("cd src && find . -name a.py", "Bash: find"),
 ])
 def test_bash_kinds(wt, command, kind):
     assert grant.category("Bash", {"command": command}, str(wt), [wt]) == kind
@@ -231,101 +231,33 @@ def test_bash_kinds(wt, command, kind):
     "cp a.txt ~/.zshrc", "find . -name x -exec make {} ;", "git config core.pager less", "ln -s a b",
     "echo x > CLAUDE.md", "grep x src/a.py > /tmp/out", "sort -o ~/.zshrc src/a.py", "cat src/a.py | tee ~/.zshrc",
     "echo x > src/a.py &",
-    # git 색인(.git/index)을 고쳐 쓸 수 있음
-    "git status", "git status --short", "git diff", "git --no-optional-locks diff", "git describe --dirty",
-    # 작업 폴더 밖을 읽음 (cd·git -C·인자 경로·< 입력)
-    "cd .. && git log -1", "git -C .. log -1", "git -C /etc log -1", "cat /etc/hosts", "grep -n x ../other/a.py",
+    # 작업 폴더 밖을 읽음 (cd·인자 경로·< 입력)
+    "cd .. && find . -name x", "find /etc -name hosts", "cat /etc/hosts", "grep -n x ../other/a.py",
     "head -3 < /etc/hosts", "ls ..", "grep --file=/etc/hosts x src/a.py",
 ])
 def test_never_grantable_bash(wt, command):
     assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
 
 
-def test_git_grant_checks_where_git_actually_reads(wt, tmp_path):
-    """git 은 이어지는 -C 를 앞의 -C 에 이어 붙이고, 도는 폴더에서 위로 저장소를 찾음 → 그 저장소가 작업 폴더 자신의 것이어야 함."""
-    assert grant.category("Bash", {"command": "git -C src log -1"}, str(wt), [wt]) == "Bash: git log"
-    assert grant.category("Bash", {"command": "git -C src -C ../.. log -1"}, str(wt), [wt]) is None
-    # worktree 안 하위 저장소 (.git 파일이 다른 git 폴더를 가리킴)
-    sub = wt / "src" / "sub"
-    sub.mkdir()
-    (sub / ".git").write_text(f"gitdir: {tmp_path / 'other.git'}")
-    for command in ("git -C src/sub log -1", "cd src/sub && git log -1", "git -C src -C sub log -1"):
-        assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
-    # 저장소가 아닌 작업 폴더: git 이 위로 올라가 바깥 저장소를 읽음
-    outer = tmp_path / "outer"
-    plain = outer / "plain"
-    (outer / ".git").mkdir(parents=True)
-    plain.mkdir()
-    plain = plain.resolve()
-    assert grant.category("Bash", {"command": "git log -1"}, str(plain), [plain]) is None
-    assert grant.category("Bash", {"command": "grep -n x a.py"}, str(plain), [plain]) == "Bash: grep"
+@pytest.mark.parametrize("command", [
+    "git log --oneline -5 src/a.py", "git -C src log -3", "git --no-pager -C src show HEAD", "git status",
+    "git --no-optional-locks status", "git diff", "git describe --dirty", "cd src && git log -1",
+    "grep -rn x src | head -3 && git log -1", "git branch --list", "git -C src -C .. log -1",
+])
+def test_git_is_never_grant_eligible(wt, command):
+    """git 이 실제로 읽는 곳(공용 git 폴더·설정의 core.worktree·include 등)과 색인 고쳐 쓰기를 git 을 흉내 내지 않고
+    확정할 수 없음 → 읽기 전용 git 도 종류로 주지 않음 (신뢰할 수 있는 승인 설계로 다시 켤 때 정할 후속 과제)."""
+    assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
 
 
-def test_git_grant_follows_c_chain_like_git(wt):
-    """-C 값은 앞의 -C 기준, 하위 명령 뒤 경로는 git 이 도는 폴더 기준 (셸 cwd 기준이 아님)."""
-    (wt / "src" / "a.py").write_text("x\n")
-    ok = ("git -C src -C .. log -1", "git -C src log -1 -- a.py", "git -C src -C .. log -1 -- src/a.py")
-    for command in ok:
-        assert grant.category("Bash", {"command": command}, str(wt), [wt]) == "Bash: git log", command
-    # 중간에 밖을 거침 · -C 폴더 기준으로 밖을 가리키는 경로
-    for command in ("git -C .. -C feature log -1", "git -C src log -1 -- ../../x"):
-        assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
-
-
-def _bare_dir(base: Path, name: str) -> Path:
-    """임시 홈 아래 빈 작업 폴더 (.git 은 테스트가 만듦)."""
-    r = base / "home" / "code" / name
-    (r / "src").mkdir(parents=True)
-    return r
-
-
-def test_git_grant_only_for_plain_repo_without_redirects(wt, tmp_path, monkeypatch):
-    """git 을 흉내 내지 않음: 맨 위 진짜 .git 폴더 + commondir·config.worktree 없음 + config 에 core.worktree·include 없음
-    + GIT_ 환경 변수 없음일 때만. 연결 worktree 와 유효 경로를 확인할 수 없는 저장소는 모두 아님."""
-    command = {"command": "git log -1"}
-    assert grant.category("Bash", command, str(wt), [wt]) == "Bash: git log"
-    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other.git"))
-    assert grant.category("Bash", command, str(wt), [wt]) is None
-    monkeypatch.delenv("GIT_DIR")
-
-    # 연결 worktree (git worktree add 와 같은 양방향 연결이어도)
-    linked = _bare_dir(tmp_path, "linked")
-    gd = tmp_path / "home" / "code" / "app" / ".git" / "worktrees" / "linked"
-    gd.mkdir(parents=True)
-    (linked / ".git").write_text(f"gitdir: {gd}")
-    (gd / "gitdir").write_text(f"{linked / '.git'}\n")
-    (gd / "commondir").write_text("../..\n")
-    # .git 폴더지만 경로를 바꾸는 것: commondir · config.worktree · core.worktree · include
-    redirected = {
-        "common": lambda d: (d / "commondir").write_text("../../elsewhere/.git\n"),
-        "wtconf": lambda d: (d / "config.worktree").write_text("[core]\n"),
-        "coreworktree": lambda d: (d / "config").write_text("[core]\n\tworktree = /somewhere/else\n"),
-        "include": lambda d: (d / "config").write_text('[includeIf "gitdir:~/"]\n\tpath = ~/x.inc\n'),
-    }
-    cases = [linked]
-    for name, make in redirected.items():
-        r = _bare_dir(tmp_path, name)
-        (r / ".git").mkdir()
-        make(r / ".git")
-        cases.append(r)
-    for r in cases:
-        r = r.resolve()
-        assert grant.category("Bash", command, str(r), [r]) is None, r.name
-    # 평범한 설정은 됨
-    ok = _bare_dir(tmp_path, "ok")
-    (ok / ".git").mkdir()
-    (ok / ".git" / "config").write_text("[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = false\n")
-    ok = ok.resolve()
-    assert grant.category("Bash", command, str(ok), [ok]) == "Bash: git log"
-
-
-def test_undecodable_git_metadata_is_not_grantable_and_request_is_still_recorded(wt, tmp_path, env):
-    """gitdir·commondir·config 를 utf-8 로 못 풀어도 예외로 끝나지 않음: 허용 대상이 아닐 뿐, 일반 권한 요청은 기록됨."""
+def test_undecodable_git_metadata_does_not_stop_recording_the_request(wt, tmp_path, env):
+    """.git 파일·설정을 utf-8 로 못 풀어도 예외로 끝나지 않음: 일반 권한 요청은 기록됨."""
     conn, _ = env
-    bad = _bare_dir(tmp_path, "bad")
+    bad = tmp_path / "home" / "code" / "bad"
+    (bad / "src").mkdir(parents=True)
     (bad / ".git").write_bytes(b"gitdir: \xff\xfe\n")
-    bad_conf = _bare_dir(tmp_path, "badconf")
-    (bad_conf / ".git").mkdir()
+    bad_conf = tmp_path / "home" / "code" / "badconf"
+    (bad_conf / ".git").mkdir(parents=True)
     (bad_conf / ".git" / "config").write_bytes(b"[core]\n\t\xff = 1\n")
     for r in (bad.resolve(), bad_conf.resolve()):
         assert grant.category("Bash", {"command": "git log -1"}, str(r), [r]) is None, r.name
@@ -399,9 +331,9 @@ def test_untrusted_store_turns_off_db_based_approvals(wt, env):
     now = time.time()
     with conn:  # 작업 세션이 DB 에 직접 쓴 허용 행
         conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
-                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt)))
+                     "VALUES ('s1', 'Bash: grep', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt)))
     assert _pre(READ, cwd=wt) is None and not grant.enabled(conn)
-    row = {"kind": "permission", "grant_kind": "Bash: git log", "grant_root": str(wt), "danger": None, "truncated": 0,
+    row = {"kind": "permission", "grant_kind": "Bash: grep", "grant_root": str(wt), "danger": None, "truncated": 0,
            "mode": "away", "session_id": "s1"}
     assert not remote._grantable(conn, row)
 
@@ -414,7 +346,7 @@ def test_grant_is_bound_to_the_worktree_it_was_given_in(wt, env, trusted, tmp_pa
     other = _repo(tmp_path / "home" / "code" / "other")
     (other / "src").mkdir()
     assert _pre(READ, cwd=other) is None                                       # 같은 세션·같은 종류라도 다른 저장소
-    assert _pre("git -C .. log -1", cwd=wt) is None                           # 밖을 읽음
+    assert _pre("grep -n old_name ../other/a.py", cwd=wt) is None             # 밖을 읽음
 
 
 def test_grant_button_allows_and_auto_allows_same_kind(wt, env, trusted):
@@ -422,24 +354,25 @@ def test_grant_button_allows_and_auto_allows_same_kind(wt, env, trusted):
     d, ch, token = _away(conn, wt)
     assert d == {"behavior": "allow"} and calls["keys"] == []                # hook 결정으로 그 요청만 허용 (키 입력 없음)
     assert ch.buttons[0][1] == [("이 세션 30분 같은 종류 허용", f"ra:{token}:g")]
-    assert "자동 허용" in ch.answers[0] and "Bash: git log" in ch.answers[0]
+    assert "자동 허용" in ch.answers[0] and "Bash: grep" in ch.answers[0]
     row = conn.execute("SELECT session_id, category, granted_by, token, expires_at - created_at FROM remote_grant").fetchone()
-    assert row == ("s1", "Bash: git log", f"telegram:{OWNER}", token, 1800.0)
-    out = _pre("git log -3 src/b.py | head -3", cwd=wt)
+    assert row == ("s1", "Bash: grep", f"telegram:{OWNER}", token, 1800.0)
+    out = _pre("grep -rn other_name src/b.py", cwd=wt)
     assert out["permissionDecision"] == "allow"
     # 에이전트에게는 종류·누른 사람을 보이지 않음
-    assert "git" not in out["permissionDecisionReason"] and OWNER not in out["permissionDecisionReason"]
-    assert _pre("git log -3 > src/out.txt", cwd=wt) is None                  # 같은 이름이라도 쓰기
-    assert _pre("git diff", cwd=wt) is None                                   # 다른 종류
+    assert "grep" not in out["permissionDecisionReason"] and OWNER not in out["permissionDecisionReason"]
+    assert _pre("grep -n x src/b.py > src/out.txt", cwd=wt) is None          # 같은 이름이라도 쓰기
+    assert _pre("stat src/a.py", cwd=wt) is None                              # 다른 종류
+    assert _pre("git log -1", cwd=wt) is None                                 # git 은 늘 아님
     assert _pre("uv run pytest -q", cwd=wt) is None                           # 코드 실행
-    assert _pre("git log -1; rm -rf /tmp/x", cwd=wt) is None                  # 위험 분류
-    assert _pre("git log -1", sid="s2", cwd=wt) is None                       # 다른 세션
-    multi = "git log -1\n\ngit log -2 src/a.py"                                # 빈 줄이 든 명령
+    assert _pre("grep -n x src/a.py; rm -rf /tmp/x", cwd=wt) is None          # 위험 분류
+    assert _pre("grep -n x src/a.py", sid="s2", cwd=wt) is None               # 다른 세션
+    multi = "grep -n x src/a.py\n\ngrep -c y src/a.py"                         # 빈 줄이 든 명령
     assert _pre(multi, cwd=wt)["permissionDecision"] == "allow"
     log = (store.db_path().parent / grant.LOG).read_text()
-    assert "grant#1" in log and f"by telegram:{OWNER}" in log and "git log -3 src/b.py | head -3" in log
+    assert "grant#1" in log and f"by telegram:{OWNER}" in log and "grep -rn other_name src/b.py" in log
     assert log.count("\n") == 2 and json.dumps(multi) in log                  # 줄바꿈까지 한 줄 안에 그대로
-    assert "git log -3 src/b.py" in grant.channel_command(conn, "log", time.time())
+    assert "grep -rn other_name src/b.py" in grant.channel_command(conn, "log", time.time())
 
 
 def test_no_auto_allow_when_the_audit_log_cannot_be_written(wt, env, trusted):
@@ -521,7 +454,7 @@ def test_channel_grant_command_lists_and_clears(wt, env, trusted):
     _away(conn, wt)
     m = lambda text: ingress.Inbound("telegram", f"m{text}", CHAT, OWNER, "me", text, None, False, True)  # noqa: E731
     done = ingress.ingest(conn, [m("/grant")], "1", "telegram", now + 30)
-    assert "Bash: git log" in done[0][1].reply
+    assert "Bash: grep" in done[0][1].reply
     done = ingress.ingest(conn, [m("/grant clear")], "2", "telegram", now + 31)
     assert "1" in done[0][1].reply and _pre(READ, cwd=wt) is None
 
