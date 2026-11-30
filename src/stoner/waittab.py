@@ -8,7 +8,10 @@
   - cmux: 그 탭(surface)을 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
     탭이 그 workspace 에 하나뿐이면 옮기지 않고 탭 제목 앞에 ⏳ (옮기면 빈 workspace 가 남음).
     사용자가 지금 보고 있는 탭(선택된 workspace 의 보이는 탭)은 건드리지 않음
-  - herdr: pane 이름 앞에 ⏳ (지울 때 이름을 지움)
+  - herdr: cmux 와 같이 그 pane(탭)을 'stoner-wait' workspace 로 옮기고 원래 workspace·탭 이름을 기억해 되돌림
+    (옮기면 pane ID 가 바뀌어 terminal_id 로 찾음, 탭 순서는 되돌리지 못하고 원래 workspace 끝에 붙음).
+    분할된 탭의 pane·workspace 에 하나뿐인 탭·사용자가 보고 있는 탭은 옮기지 않고 pane 이름 앞에 ⏳
+  - Orca: 터미널을 옮길 수 없어 탭 제목 앞에 ⏳ (지울 때 자동 제목으로)
   - 그 밖의 터미널: 그 세션 tty 에 창 제목(OSC 2)을 ⏳ 붙여 씀, 지울 때 세션 제목으로 되돌림
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
@@ -183,9 +186,11 @@ def _move(conn, session_id: str) -> None:
     if term and term.kind == "cmux":
         _cmux_move(conn, session_id, term.id)
     elif term and term.kind == "herdr":
-        label = PREFIX + (title or session_id[:8])
-        _record(conn, session_id, "herdr-title", term.id)
-        run(["herdr", "pane", "rename", term.id, label], timeout=TIMEOUT)
+        _herdr_move(conn, session_id, term.id, title)
+    elif term and term.kind == "orca":  # Orca 는 터미널을 다른 데로 옮길 수 없어 탭 제목만
+        _record(conn, session_id, "orca-title", term.id)
+        run(["orca", "terminal", "rename", "--terminal", term.id, "--title", PREFIX + (title or session_id[:8])],
+            timeout=TIMEOUT)
     elif term is None and (tty := _tty(pid)):
         _record(conn, session_id, "tty-title", tty, old_title=title or "")
         _write_title(tty, PREFIX + (title or session_id[:8]))
@@ -206,8 +211,14 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
             args = ["rename-tab", "--surface", target, "--", old_title] if old_title else \
                 ["tab-action", "--tab", target, "--action", "clear-name"]
             run([exe, *args], timeout=TIMEOUT, env=adapters._cmux_env())
+    elif mode == "herdr-move":
+        result = _herdr_back(conn, target, origin, old_title, answered=answered)
+        _log(f"back {session_id[:8]} herdr terminal={target} origin={origin} event={event} answered={answered} -> {result}")
+        return result
     elif mode == "herdr-title":
         run(["herdr", "pane", "rename", target, "--clear"], timeout=TIMEOUT)
+    elif mode == "orca-title":  # 제목을 빼면 Orca 가 자동 제목으로 되돌림
+        run(["orca", "terminal", "rename", "--terminal", target], timeout=TIMEOUT)
     elif mode == "tty-title":
         _write_title(target, old_title or "")
     return True
@@ -323,6 +334,98 @@ def _log(line: str) -> None:
             f.write(f"{time.strftime('%F %T')} {line}\n")
     except OSError:
         pass
+
+
+# ---------- herdr ----------
+
+HERDR_AUTO_LABEL = re.compile(r"\d+( · |$)")
+
+
+def _herdr(*args: str) -> dict | None:
+    out = run(["herdr", *args], timeout=TIMEOUT)
+    try:
+        return json.loads(out)["result"] if out else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _herdr_state() -> tuple[list[dict], list[dict], list[dict]] | None:
+    """(workspaces, tabs, panes). 조회 실패면 None."""
+    ws, tabs, panes = _herdr("workspace", "list"), _herdr("tab", "list"), _herdr("pane", "list")
+    if not (ws and tabs and panes):
+        return None
+    return ws.get("workspaces") or [], tabs.get("tabs") or [], panes.get("panes") or []
+
+
+def _herdr_viewing(ws: dict | None, pane: dict) -> bool:
+    return bool(ws and ws.get("focused") and ws.get("active_tab_id") == pane.get("tab_id"))
+
+
+def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
+    state = _herdr_state()
+    pane = next((x for x in state[2] if x.get("pane_id") == pane_id), None) if state else None
+    if not pane:
+        _record(conn, session_id, "none", None)
+        return
+    workspaces, tabs, _ = state
+    ws = next((w for w in workspaces if w.get("workspace_id") == pane.get("workspace_id")), None)
+    tab = next((x for x in tabs if x.get("tab_id") == pane.get("tab_id")), None)
+    name = wait_workspace(conn)
+    if not ws or not tab or ws.get("label") == name or _herdr_viewing(ws, pane):
+        _record(conn, session_id, "none", None)  # 이미 모아 둔 곳이거나 사용자가 보고 있는 탭
+        return
+    if tab.get("pane_count", 1) > 1 or ws.get("tab_count", 1) <= 1 or not pane.get("terminal_id"):
+        # 분할을 깨거나 빈 workspace 를 남기지 않게 이름만
+        _record(conn, session_id, "herdr-title", pane_id)
+        run(["herdr", "pane", "rename", pane_id, PREFIX + (title or session_id[:8])], timeout=TIMEOUT)
+        return
+    label = tab.get("label") or ""
+    _record(conn, session_id, "herdr-move", pane["terminal_id"], origin=ws["workspace_id"], old_title=label)
+    _log(f"move {session_id[:8]} herdr pane={pane_id} ({label}) from={ws['workspace_id']} ({ws.get('label') or ''})")
+    target = next((w for w in workspaces if w.get("label") == name), None)
+    tab_label = PREFIX + (label or title or session_id[:8])
+    if target:
+        run(["herdr", "pane", "move", pane_id, "--new-tab", "--workspace", target["workspace_id"], "--label", tab_label,
+             "--no-focus"], timeout=TIMEOUT)
+    else:
+        run(["herdr", "pane", "move", pane_id, "--new-workspace", "--label", name, "--tab-label", tab_label,
+             "--no-focus"], timeout=TIMEOUT)
+
+
+def _herdr_back(conn, terminal: str, origin: str | None, label: str | None, *, answered: bool = True) -> bool | str:
+    state = _herdr_state()
+    if not state:
+        return False
+    workspaces, tabs, panes = state
+    pane = next((x for x in panes if x.get("terminal_id") == terminal), None)
+    if not pane:
+        return True  # 닫힘
+    here = next((w for w in workspaces if w.get("workspace_id") == pane.get("workspace_id")), None)
+    if not here or here.get("label") != wait_workspace(conn):
+        return True  # 사용자가 이미 다른 데로 옮김
+    viewing = _herdr_viewing(here, pane)
+    if viewing and not answered:
+        return DEFER
+    order = [x for x in tabs if x.get("workspace_id") == here["workspace_id"]]
+    rest = [x for x in order if x.get("tab_id") != pane.get("tab_id")]
+    nxt = None
+    if viewing and store.get_setting(conn, AFTER, "next").strip().lower() != "follow" and rest:
+        at = next((i for i, x in enumerate(order) if x.get("tab_id") == pane.get("tab_id")), 0)
+        nxt = next((x for x in order[at + 1:]), rest[-1])
+    focus = "--focus" if viewing and nxt is None else "--no-focus"
+    # herdr 가 붙인 자동 이름("3 · prod › claude › …")은 되돌릴 때 고정하지 않음 (그대로 두면 자동으로 다시 붙음)
+    keep = label if label and not HERDR_AUTO_LABEL.match(label) else None
+    if origin and any(w.get("workspace_id") == origin for w in workspaces):
+        args = ["--new-tab", "--workspace", origin, *(["--label", keep] if keep else [])]
+    else:  # 원래 workspace 가 없어짐 → 새로
+        args = ["--new-workspace", "--label", "stoner", *(["--tab-label", keep] if keep else [])]
+    if not _herdr("pane", "move", pane["pane_id"], *args, focus):
+        return False
+    if not rest:
+        run(["herdr", "workspace", "close", here["workspace_id"]], timeout=TIMEOUT)  # 비었으면 정리
+    elif nxt is not None:
+        run(["herdr", "tab", "focus", nxt["tab_id"]], timeout=TIMEOUT)
+    return True
 
 
 # ---------- 그 밖의 터미널: 창 제목 ----------

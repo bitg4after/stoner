@@ -158,13 +158,143 @@ def test_origin_workspace_gone_recreates_it(conn, monkeypatch):
     assert any(w["title"] == "stoner-work" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
 
 
-def test_herdr_pane_label(conn, monkeypatch):
+class FakeHerdr:
+    """herdr workspace/tab/pane list·pane move·pane rename·tab focus·workspace close 만 흉내 냄.
+    tabs: {workspace: [(tab label, [terminal ids])]}. pane ID 는 옮길 때마다 바뀜 (herdr 와 같음)."""
+
+    def __init__(self, workspaces: dict[str, tuple[str, list[tuple[str, list[str]]]]], focused=None, active=None):
+        self.ws = {wid: {"label": label, "tabs": [{"id": f"{wid}:t{i}", "label": t, "terms": list(terms)}
+                                                 for i, (t, terms) in enumerate(tabs)]}
+                   for wid, (label, tabs) in workspaces.items()}
+        self.focused, self.active = focused, active  # active: 그 workspace 의 보이는 탭 ID
+        self.calls: list[list[str]] = []
+        self.n = 0
+
+    def pane_of(self, term):
+        return f"p-{term}-{self.n}"
+
+    def _find(self, pane):
+        for wid, w in self.ws.items():
+            for tab in w["tabs"]:
+                for term in tab["terms"]:
+                    if self.pane_of(term) == pane:
+                        return wid, tab, term
+        raise AssertionError(pane)
+
+    def result(self, r):
+        return json.dumps({"result": r})
+
+    def run(self, args, timeout=None, env=None):
+        assert args[0] == "herdr"
+        cmd = args[1:]
+        if cmd == ["workspace", "list"]:
+            return self.result({"workspaces": [
+                {"workspace_id": wid, "label": w["label"], "focused": wid == self.focused, "tab_count": len(w["tabs"]),
+                 "active_tab_id": self.active if wid == self.focused else (w["tabs"][0]["id"] if w["tabs"] else None)}
+                for wid, w in self.ws.items()]})
+        if cmd == ["tab", "list"]:
+            return self.result({"tabs": [{"tab_id": t["id"], "workspace_id": wid, "label": t["label"],
+                                          "pane_count": len(t["terms"])} for wid, w in self.ws.items() for t in w["tabs"]]})
+        if cmd == ["pane", "list"]:
+            return self.result({"panes": [{"pane_id": self.pane_of(term), "terminal_id": term, "tab_id": t["id"],
+                                           "workspace_id": wid} for wid, w in self.ws.items() for t in w["tabs"]
+                                          for term in t["terms"]]})
+        self.calls.append(cmd)
+        if cmd[:2] == ["pane", "move"]:
+            wid, tab, term = self._find(cmd[2])
+            opt = {cmd[i]: cmd[i + 1] for i in range(3, len(cmd) - 1) if cmd[i] in ("--workspace", "--label", "--tab-label")}
+            tab["terms"].remove(term)
+            if not tab["terms"]:
+                self.ws[wid]["tabs"].remove(tab)
+            self.n += 1
+            if "--new-workspace" in cmd:
+                dest = f"new{self.n}"
+                self.ws[dest] = {"label": opt["--label"], "tabs": []}
+                label = opt.get("--tab-label", "1")
+            else:
+                dest, label = opt["--workspace"], opt.get("--label", "1")
+            new = {"id": f"{dest}:t{self.n}", "label": label, "terms": [term]}
+            self.ws[dest]["tabs"].append(new)
+            if "--focus" in cmd:
+                self.focused, self.active = dest, new["id"]
+            return self.result({"move_result": {"changed": True}})
+        if cmd[:2] == ["tab", "focus"]:
+            self.active = cmd[2]
+        elif cmd[:2] == ["workspace", "close"]:
+            del self.ws[cmd[2]]
+        return "{}"
+
+    def tabs(self, wid):
+        return [(t["label"], t["terms"]) for t in self.ws[wid]["tabs"]]
+
+
+def use_herdr(monkeypatch, fake: FakeHerdr, term="T1"):
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", fake.pane_of(term)))
+    monkeypatch.setattr(waittab, "run", fake.run)
+
+
+def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1:] == ("herdr-move", "T1", "w1", None, "my-work")
+    assert fake.calls[-1][-1] == "--no-focus" and "--new-workspace" in fake.calls[-1]
+    assert fake.tabs("new1") == [("⏳ my-work", ["T1"])] and fake.ws["new1"]["label"] == "stoner-wait"
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 보고 있지 않으면 바로 되돌림
+    assert fake.tabs("w1") == [("schema", ["T0"]), ("my-work", ["T1"])]
+    assert "new1" not in fake.ws and fake.focused == "w9"  # 빈 대기 workspace 는 닫고 화면은 그대로
+
+
+def test_herdr_auto_tab_label_is_not_pinned(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("1 · prod › claude › 작업", ["T0"]), ("2 · prod › claude › 다른", ["T1"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    back = fake.calls[-2] if fake.calls[-1][:2] == ["workspace", "close"] else fake.calls[-1]
+    assert "--label" not in back
+
+
+def test_herdr_split_or_lone_tab_gets_pane_label_instead(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("split", ["T0", "T1"]), ("other", ["T2"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    pane = fake.pane_of("T1")
+    assert fake.calls == [["pane", "rename", pane, "⏳ 할 일표 작업"], ["pane", "rename", pane, "--clear"]]
+    fake2 = FakeHerdr({"w1": ("solo", [("only", ["T1"])])})
+    use_herdr(monkeypatch, fake2)
+    waittab.mark(conn, SID, "permission", NOW + 100)
+    assert fake2.calls == [["pane", "rename", fake2.pane_of("T1"), "⏳ 할 일표 작업"]]
+
+
+def test_herdr_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])])}, focused="w1", active="w1:t1")
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert row(conn)[1] == "none" and fake.calls == []
+
+
+def test_herdr_answer_goes_to_next_waiting_tab_and_late_clear_waits(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("prod", [("a", ["T0"]), ("b", ["T1"])]), "WAIT": ("stoner-wait", [("⏳ x", ["X"])])})
+    use_herdr(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert fake.tabs("WAIT") == [("⏳ x", ["X"]), ("⏳ b", ["T1"])]
+    fake.focused, fake.active = "WAIT", fake.ws["WAIT"]["tabs"][1]["id"]
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 늦은 권한 풀림 → 보고 있으면 미룸
+    assert fake.tabs("WAIT")[1] == ("⏳ b", ["T1"])
+    waittab.clear(conn, SID, NOW + 2, event="UserPromptSubmit")
+    assert fake.tabs("w1") == [("a", ["T0"]), ("b", ["T1"])] and "--no-focus" in fake.calls[-2]
+    assert fake.calls[-1] == ["tab", "focus", "WAIT:t0"] and fake.focused == "WAIT"
+
+
+def test_orca_terminal_title(conn, monkeypatch):
     calls = []
-    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", "w1:p2"))
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("orca", "term_abc"))
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None: calls.append(args) or "")
     waittab.mark(conn, SID, "permission", NOW)
     waittab.clear(conn, SID)
-    assert calls == [["herdr", "pane", "rename", "w1:p2", "⏳ 할 일표 작업"], ["herdr", "pane", "rename", "w1:p2", "--clear"]]
+    assert calls == [["orca", "terminal", "rename", "--terminal", "term_abc", "--title", "⏳ 할 일표 작업"],
+                     ["orca", "terminal", "rename", "--terminal", "term_abc"]]
 
 
 def test_other_terminal_gets_window_title(conn, monkeypatch):

@@ -99,6 +99,18 @@ def test_claude_stop_does_not_take_mail(env):
     assert mid in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]  # 다음 활동 때는 그대로 주입
 
 
+def test_codex_stop_records_waiter_until_prompt(env):
+    """Codex 는 asyncRewake 가 없어 Stop 에 쉬는 중으로 기록 (listen 이 codex queue 로 깨움), 프롬프트에 내림."""
+    env, db, wt = env
+    run_hook(env, {"session_id": "c1", "hook_event_name": "SessionStart", "cwd": str(wt)}, agent="codex")
+    r = run_hook(env, {"session_id": "c1", "hook_event_name": "Stop", "cwd": str(wt)}, agent="codex")
+    assert r.returncode == 0 and r.stdout == ""
+    [(token, until)] = rows(db, "SELECT waiter_token, waiter_until FROM agent_session WHERE session_id = 'c1'")
+    assert token == "codex-queue" and until > time.time() + 86400
+    run_hook(env, {"session_id": "c1", "hook_event_name": "UserPromptSubmit", "cwd": str(wt)}, agent="codex")
+    assert rows(db, "SELECT waiter_token FROM agent_session WHERE session_id = 'c1'") == [(None,)]
+
+
 def test_codex_session_start_tells_session_id(env):
     """Codex 는 자기 세션 ID 를 알 방법이 없어서 시작할 때 알려 줌. Claude 는 환경변수로 알므로 안 넣음."""
     env, db, wt = env

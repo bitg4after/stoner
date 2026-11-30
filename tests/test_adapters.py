@@ -79,6 +79,47 @@ def test_herdr_push_only_when_idle(db, monkeypatch):
         assert adapters.push(conn, time.time(), {"x1": {"agent_status": "idle", "pane_id": "w1:p1"}}) == []
 
 
+def test_resting_codex_gets_codex_queue(db, monkeypatch):
+    """Codex Stop → 쉬는 중 기록. 메시지가 오면 pid·터미널을 안 보고 codex queue --resume 로 고정 문구만 넣음."""
+    calls = []
+    monkeypatch.setattr(adapters, "codex_cli", lambda: "/bin/codex")
+    monkeypatch.setattr(adapters, "run", lambda args, timeout=0, **kw: calls.append(args) or "Queued")
+    monkeypatch.setattr(store, "_alive", lambda pid: False)  # 데몬 pid 가 죽어 있어도
+    now = time.time()
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, now)
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="비밀 본문")
+    conn = store.connect()
+    with conn:
+        assert adapters.push(conn, time.time(), {}) == [("x1", "codex queue 로 전달")]
+    assert calls[0][:5] == ["/bin/codex", "queue", "--thread", "x1", "--message"]
+    assert calls[0][6:] == ["--resume", "-C", str(db)]
+    assert "stoner inbox --session x1" in calls[0][5] and "비밀 본문" not in calls[0][5]
+    assert conn.execute("SELECT adapter FROM delivery WHERE session_id = 'x1'").fetchone() == ("codex-queue",)
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'x1'").fetchone() == (None,)
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    with conn:
+        assert adapters.push(conn, time.time(), {}) == []  # 대기자를 내렸으니 다음 Stop 까지 안 보냄
+    assert len(calls) == 1
+
+
+def test_codex_waiter_dropped_on_prompt(db):
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, time.time())
+    conn = store.connect()
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'x1'").fetchone() == ("codex-queue",)
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)}, time.time())
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'x1'").fetchone() == (None,)
+
+
+def test_codex_cli_skips_cmux_shim(tmp_path, monkeypatch):
+    shim, real = tmp_path / "cmux-cli-shims" / "S1", tmp_path / "bin"
+    for d in (shim, real):
+        d.mkdir(parents=True)
+        (d / "codex").write_text("#!/bin/sh\n")
+        (d / "codex").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim}{os.pathsep}{real}")
+    assert adapters.codex_cli() == str(real / "codex")
+
+
 def test_push_skips_claude_sessions(db, monkeypatch):
     monkeypatch.setattr(adapters, "run", lambda *a, **k: pytest.fail("claude 는 herdr 로 보내지 않음"))
     send(kind="handoff", sender="x1", to_type="session", to_value="c1")
