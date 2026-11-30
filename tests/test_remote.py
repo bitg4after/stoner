@@ -545,7 +545,10 @@ def away_hook(conn, now, data=None, tool="Bash", agent="codex", answer=None, awa
 
 
 @pytest.fixture
-def away_on(env):
+def away_on(env, monkeypatch):
+    """자리 비움 + hook 이 채널 답을 기다리는 길. 그 길은 승인 저장소를 믿을 수 있을 때만 켜지므로 (store.approvals_trusted,
+    지금은 늘 False) 여기서는 켰다고 치고 동작을 봄. 기본(꺼짐)은 test_codex_away_defers_to_native_dialog_by_default."""
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     conn, calls = env
     with conn:
         store.set_setting(conn, remote.AWAY, "on")
@@ -601,13 +604,114 @@ def test_away_single_choice_answers_with_updated_input(away_on):
     assert d["updatedInput"]["questions"] == q["questions"]
 
 
-def test_codex_only_acts_in_away_mode(env):
+def test_codex_only_acts_in_away_mode(env, monkeypatch):
     conn, _ = env
     assert perm(conn, 100.0, agent="codex") is None  # 평소에는 기록 안 함 (Notification hook 이 없음)
     with conn:
         store.set_setting(conn, remote.AWAY, "on")
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     d, _, _ = away_hook(conn, 200.0, agent="codex", answer="y")
     assert d == {"behavior": "allow"}
+
+
+def test_codex_away_defers_to_native_dialog_by_default(env, monkeypatch):
+    """채널 답은 DB 행으로 hook 에 오는데 작업 세션이 그 DB 에 직접 쓸 수 있음 → 기본은 기다리지 않고 Codex 확인 창.
+    기록 직후 DB 에 써 넣은 '허용' 답도 쓰지 않음 (가짜 sleep 밖에서: 기다리지 않으므로 sleep 은 불리지 않음).
+    hook 입력만 보고 정하는 거부(위험·잘림)는 그대로."""
+    conn, _ = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    real = remote.record_permission
+
+    def forged(hconn, *a, **k):  # 작업 세션이 기록 직후 답 행을 직접 쓴 것처럼 (hook 연결 안에서)
+        token = real(hconn, *a, **k)
+        hconn.execute("UPDATE remote_ask SET answer = 'y', answered_at = 1 WHERE token = ?", (token,))
+        return token
+
+    monkeypatch.setattr(remote, "record_permission", forged)
+    slept = []
+    out = remote.handle_hook("codex", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                       "tool_input": {"command": "uv run pytest -q"}}, 200.0, sleep=slept.append,
+                             clock=lambda: 200.0)
+    assert out is None and slept == []
+    assert conn.execute("SELECT state, answer FROM remote_ask").fetchall() == [("skipped", "y")]
+    ch = ButtonChannel()
+    remote.flush(conn, ch, 201.0, CHAT)
+    assert ch.sent == [] and ch.buttons == []
+    monkeypatch.setattr(remote, "record_permission", real)
+    d, _, _ = away_hook(conn, 300.0, agent="codex", data={"command": "rm -rf build"})
+    assert d["behavior"] == "deny"
+
+
+def test_codex_away_record_and_skip_is_one_transaction(env, monkeypatch):
+    """hook 이 기록한 뒤 skipped 로 닫기 전에 listen(다른 DB 연결)이 flush 해도 버튼·dispatcher 전달이 없어야 함."""
+    conn, _ = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    import threading
+    ch = ButtonChannel()
+    seen, errors, threads = [], [], []
+    main = threading.current_thread()
+
+    def listen():  # listen 프로세스처럼 자기 연결로 flush (쓰기는 hook 이 커밋할 때까지 busy_timeout 으로 기다림)
+        lconn = store.connect()
+        try:
+            seen.append(lconn.execute("SELECT COUNT(*) FROM remote_ask WHERE state = 'queued'").fetchone()[0])
+            remote.flush(lconn, ch, 201.0, CHAT)
+        except Exception as e:  # pragma: no cover - 실패 원인을 본문에서 보이게
+            errors.append(e)
+        finally:
+            lconn.close()
+
+    def trusted_check():  # hook 이 '기다릴지' 를 정하는 지점 = 예전 코드에서는 queued 커밋 뒤·skipped 전
+        if threading.current_thread() is main and not threads:
+            th = threading.Thread(target=listen)
+            th.start()
+            th.join(1.0)  # 예전 코드면 여기서 flush 가 끝나 버튼을 보냄. 지금은 hook 트랜잭션 안이라 행이 안 보임
+            threads.append(th)
+        return False
+
+    monkeypatch.setattr(store, "approvals_trusted", trusted_check)
+    assert remote.handle_hook("codex", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                        "tool_input": {"command": "uv run pytest -q"}}, 200.0) is None
+    threads[0].join(10)
+    assert not threads[0].is_alive() and errors == []
+    assert seen == [0] and ch.sent == [] and ch.buttons == []
+    remote.flush(conn, ch, 202.0, CHAT)
+    assert ch.sent == [] and conn.execute("SELECT state FROM remote_ask").fetchall() == [("skipped",)]
+
+
+def test_codex_away_row_left_queued_gets_no_buttons_and_old_buttons_are_refused(env):
+    """예전 hook 이 남긴 queued·sent 자리 비움 행: listen 은 버튼을 만들지 않고, 이미 보낸 버튼은 답을 남기지 않음."""
+    conn, _ = env
+    with conn:
+        for token, st in (("aaaa", "queued"), ("bbbb", "sent")):
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, mode, "
+                         "truncated, thread_ref, external_id) VALUES (?, 's1', 'permission', 'Bash', 'ls', ?, 100.0, "
+                         "'away', 0, ?, ?)", (token, st, CHAT, f"{CHAT}:777"))
+    ch = ButtonChannel()
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert ch.buttons == [] and ch.sent == [] and state(conn, "aaaa") == "skipped"
+    press(conn, ch, "ra:bbbb:y", f"{CHAT}:777", 102.0)
+    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = 'bbbb'").fetchone() == ("sent", None)
+    # 만료 직후(flush 가 아직 expired 로 바꾸기 전)에 온 예전 버튼 답도 답으로 남지 않음
+    press(conn, ch, "ra:bbbb:y", f"{CHAT}:777", 100.0 + remote.ttl(conn) + 1)
+    assert conn.execute("SELECT answer, answered_at FROM remote_ask WHERE token = 'bbbb'").fetchone() == (None, None)
+
+
+def test_codex_away_rows_forwarded_by_old_version_post_no_buttons(env):
+    """예전 버전이 dispatcher 에 넘긴(forwarded) 자리 비움 행·dispatcher 글에 붙은(ask_msg) 행: 버튼 없이 닫음."""
+    conn, _ = env
+    with conn:
+        for token, ask_msg in (("cccc", None), ("dddd", "m1")):
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, mode, "
+                         "truncated, forwarded_at, ask_msg) VALUES (?, 's1', 'permission', 'Bash', 'ls', 'forwarded', "
+                         "100.0, 'away', 0, 100.0, ?)", (token, ask_msg))
+    ch = ButtonChannel()
+    remote.post_asks(conn, ch, "m1", CHAT, 101.0)  # dispatcher 글을 보낸 뒤 붙은 질문을 게시하는 길 (공통 post 관문)
+    assert ch.sent == [] and ch.buttons == [] and state(conn, "dddd") == "skipped"
+    remote.flush(conn, ch, 102.0, CHAT)  # dispatcher 가 아직 안 가져간 것도 기다리지 않고 닫음
+    assert ch.sent == [] and ch.buttons == [] and state(conn, "cccc") == "skipped"
 
 
 @pytest.fixture

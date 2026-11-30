@@ -17,7 +17,8 @@ remote.classify 가 그 분류를 지워 일반 버튼을 담음. 모르는 것�
   sed -i 는 사본(-i.bak)을 만들지 않는 꼴만 (macOS 의 맨 -i 는 다음 낱말을 사본 꼬리로 읽어서 False).
 - cd 는 그 뒤가 실제로 그 폴더에서 돈다고 확정될 때만 따라감 (앞이 || 거나 뒤가 ;·|| 면 False).
 - '같은 종류 허용'(grant.py)도 이 판정(scan)을 그대로 씀 — 따로 경로·cd 를 추적하지 않음. 단 쓰기 효과가 있는 조각은
-  허용 대상이 아님 (여기 검사와 실제 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서, 사람이 매번 보는 일반 버튼에만 씀)."""
+  허용 대상이 아님 (여기 검사와 실제 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서, 사람이 매번 보는 일반 버튼에만 씀).
+  읽기도 작업 폴더 안만 (scan 이 조각마다 알려 줌 — 2단계 일반 버튼은 사람이 보므로 밖 읽기도 됨)."""
 import re
 import sys
 from pathlib import Path
@@ -240,8 +241,34 @@ def bash(command: str, cwd: str | None, work: list[Path]) -> bool:
     return scan(command, cwd, work) is not None
 
 
-def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, list[str], bool]] | None:
-    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐이면 조각마다 (명령 이름, 인자, 쓰기 효과 여부), 아니면 None (cd 는 뺌)."""
+def _reads_inside(here: Path, values: list[str], reads: list[str], work: list[Path], name: str = "") -> bool:
+    """이 조각이 읽을 수 있는 곳이 모두 작업 폴더 안인지 ('같은 종류 허용' 용, 보수적으로).
+    도는 폴더(cd 뒤)·옵션이 아닌 인자·--opt=값 의 값·붙은 짧은 옵션 값·< 입력을 모두 경로로 봄.
+    git 은 늘 아님: 실제로 읽는 곳(작업 트리·공용 git 폴더·설정의 core.worktree·include 등)을 git 을 흉내 내지 않고
+    확정할 수 없음. 신뢰할 수 있는 승인 설계로 '같은 종류 허용' 을 다시 켤 때 따로 정할 후속 과제."""
+    from stoner import guard
+
+    def inside(p: Path) -> bool:
+        p = _resolve(p)
+        return any(_under(p, r) for r in work)
+
+    if name == "git" or not inside(here):
+        return False
+    for v in [*values, *reads]:
+        if v.startswith("--") and "=" in v:
+            v = v.split("=", 1)[1]
+        elif v.startswith("-") and len(v) > 2 and not v.startswith("--"):
+            v = v[2:]
+        elif v.startswith("-"):
+            continue
+        if v and not inside(guard._norm(v, str(here))):
+            return False
+    return True
+
+
+def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, list[str], bool, bool]] | None:
+    """명령이 하는 일이 읽기와 작업 폴더 안 쓰기뿐이면 조각마다 (명령 이름, 인자, 쓰기 효과 여부, 읽는 곳이 다 작업 폴더 안인지),
+    아니면 None (cd 는 뺌)."""
     from stoner import guard, readonly
     if not work or not isinstance(command, str) or not command.strip() or len(command) > 4000:
         return None
@@ -306,7 +333,8 @@ def scan(command: str, cwd: str | None, work: list[Path]) -> list[tuple[str, lis
         prev_sep = s.sep
         inplace = _sed_inplace(values, here, work) if name == "sed" else None
         # 쓰기 효과: 쓰기 명령·sed -i·> 리다이렉트 (tee 는 파일이 없어도 쓰기로 봄 — 보수적으로)
-        out.append((name, values, bool(writes) or name in _WRITERS or inplace is not None))
+        out.append((name, values, bool(writes) or name in _WRITERS or inplace is not None,
+                    _reads_inside(here, values, reads, work, name)))
         if name in _WRITERS:
             ok = _writer(name, values, here, work)
         elif inplace is not None:
