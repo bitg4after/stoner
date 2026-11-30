@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1588,6 +1589,8 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                 tm.stage("settings_watch")
                 for fn in (watch, account_watch, remote_flush, run_flush, flush_outbound, flush_peer, flush_net,
                            sync_reactions, rotate_token, bug_flush):
+                    if stop.is_set():
+                        break
                     fn(conn, ch, now)
                     tm.stage(fn.__name__)
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
@@ -1642,15 +1645,26 @@ def keep_awake() -> subprocess.Popen | None:
 def run(channel: str, once: bool = False) -> None:
     from stoner import remote
 
+    def stop_on_sigterm(_signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
     acquire_lock()
+    old_sigterm = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            old_sigterm = signal.signal(signal.SIGTERM, stop_on_sigterm)
         with closing(store.connect()) as conn:
             remote.cancel_worker_notices(conn)
             try:
                 _run_listener(conn, channel, once)
             finally:
                 remote.cancel_worker_notices(conn)
+    except KeyboardInterrupt:
+        pass
     finally:
+        if old_sigterm is not None:
+            signal.signal(signal.SIGTERM, old_sigterm)
         release_lock()
 
 
@@ -1677,9 +1691,9 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     awake = keep_awake()
     stop, wake = threading.Event(), threading.Event()
     worker = threading.Thread(target=_manage_loop, args=(channel, stop, wake), daemon=True)
-    worker.start()
     backoff = 1
     try:
+        worker.start()
         while True:
             try:
                 if step(conn, ch, POLL_TIMEOUT):
@@ -1691,11 +1705,11 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
                     token_conflict_alert(conn, ch, time.time())
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
-    except KeyboardInterrupt:
-        pass
     finally:
         stop.set()
         wake.set()
+        if worker.ident is not None:
+            worker.join()
         if awake:
             awake.terminate()
 

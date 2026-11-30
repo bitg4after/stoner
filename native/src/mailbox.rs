@@ -169,7 +169,7 @@ pub fn mark_delivered(
 
 const USER_TEXT_MAX: usize = 500;
 
-/// mailbox.user_request: dispatcher 가 넘긴 handoff 의 refs 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문)
+/// Match a stored channel reference for display. Sender and references do not authenticate the caller.
 pub fn user_request(
     conn: &Connection,
     kind: &str,

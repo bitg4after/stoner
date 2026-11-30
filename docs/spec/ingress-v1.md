@@ -9,7 +9,7 @@
 - 받은 말은 먼저 DB 에 남기고 나서 처리 (재시작해도 중복·유실 없음)
 - 받는 쪽 에이전트를 직접 띄우거나 입력하지 않음. 우편함에 넣으면 기존 어댑터(hook-inject·claude-rewake·herdr·cmux)가 전달
 - 허용 목록에 있는 사용자의 1:1 대화만 받음. 그 외는 기록만 하고 무시
-- 사용자 지시로 다루는 것은 dispatcher 세션 하나뿐. 다른 세션에는 지금처럼 참고 정보로 감 (예외: [사용자 요청 표시](#사용자-요청-표시)가 붙은 handoff)
+- 사용자 지시로 다루는 것은 dispatcher 세션 하나뿐. 다른 세션에는 지금처럼 참고 정보로 감
 - 실행은 사용자가 직접 켬 (`stoner listen`, `stoner install-listen`, Slack relay 는 사용자가 실행한 `stoner channel link` 가 등록). 에이전트가 스스로 켜지 않음
 - **dispatcher 는 하나, `stoner listen` 도 DB 하나에 하나.** 둘이면 dispatcher 를 따로 띄우거나 같은 회신을 두 번 보낼 수 있음
 
@@ -152,13 +152,13 @@ dispatcher 가 새 조사·새 작업을 사용자가 쓰던 세션에 넘기지
 
 ## 사용자 요청 표시
 
-dispatcher 가 넘긴 handoff 의 `refs` 에 `#<원 메시지 id>` 가 있고 아래를 모두 만족하면, 받는 세션에 전달할 때(hook-inject·rewake 머리줄, `stoner inbox`, MCP `inbox`) 머리줄 끝에 `사용자 요청 · <채널> #<id> 경유` 를, 그 아래에 `  원문: "<사용자가 쓴 글 그대로, 500자까지>"` 를 붙임 (`mailbox.user_mark`, Rust 같은 판정). 받는 세션이 dispatcher 요약과 원문을 비교할 수 있게 함.
+dispatcher 가 넘긴 handoff 의 `refs` 에 `#<원 메시지 id>` 가 있고 아래를 모두 만족하면, 받는 세션에 전달할 때(hook-inject·rewake 머리줄, `stoner inbox`, MCP `inbox`) 머리줄 끝에 `채널 원문 참고 · <채널> #<id>` 를, 그 아래에 `  원문: "<사용자가 쓴 글 그대로, 500자까지>"` 를 붙임 (`mailbox.user_mark`, Rust 같은 판정). 받는 세션이 dispatcher 요약과 원문을 비교할 수 있게 함.
 
 - 보낸 쪽이 dispatcher (`session_role` 의 dispatcher 또는 `spawned_session`)
 - 원 메시지가 `external:<채널>` 발신이고 받은 쪽이 그 dispatcher 세션
 - `inbound` 기록상 전달된 메시지가 아니고, 쓴 사람이 지금 `<채널>_allowed_users` 안
 
-The marker identifies a matching channel record. Sender-supplied subjects and ticket labels appear on separate indented lines, along with the body. The quoted original helps establish scope. Protected actions such as pushing, opening a PR, deleting, merging, changing Jira, spending money or publishing externally still require approval through the trusted channel workflow.
+The marker identifies a channel record matched by the sender-supplied reference. Authenticate the caller and confirm the requested scope separately. Sender-supplied subjects and ticket labels appear on separate indented lines, along with the body. The quoted original helps establish scope. Protected actions such as pushing, opening a PR, deleting, merging, changing Jira, spending money or publishing externally still require approval through the trusted channel workflow.
 
 ## dispatcher 안내문 (요지)
 
@@ -188,7 +188,7 @@ The marker identifies a matching channel record. Sender-supplied subjects and ti
 | 버튼 | 언제 보임 | 누르면 |
 |---|---|---|
 | `🔗 <세션> 와 직접 대화` | 연결 안 된 대화에 회신이 간 뒤. 작업 세션이 직접 회신했으면 그 세션, dispatcher 회신이면 그 요청을 `--ref '#<요청 id>'` 로 넘긴 세션 (살아 있는 것만, 최대 3개) | 그 대화를 세션과 연결 (`channel_link`). 연결 안내 + `[⏹ 중단][↩ dispatcher 로]` |
-| `⏹ 중단` | 연결된 대화의 회신 뒤 (그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 알 때만) | 그 터미널에 Esc (`cmux send-key --force … escape`, `herdr pane send-keys … esc`, `orca terminal send … --text $'\x1b'`). 연결된 세션에만 |
+| `⏹ 중단` | 연결된 대화의 회신 뒤 (세션 터미널이 알려져 있고 Codex가 승인 대기 중이 아닐 때만) | 연결된 세션에만 Esc를 보냄. Codex가 승인 대기 중이면 기존 버튼을 눌러도 입력하지 않음 |
 | `↩ dispatcher 로` | 연결된 대화의 회신 뒤 | 연결 해제 |
 
 - 대화 단위: Slack 은 스레드(`채널:스레드ts`), Telegram 은 1:1 대화 전체. 스레드 안 버튼 누름은 `thread_ref` 가 그 스레드 (스레드 부모 글은 채널)

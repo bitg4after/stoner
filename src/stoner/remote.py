@@ -679,8 +679,11 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
     threaded = bool(body)
     text, buttons = compose(conn, row, threaded, full)
     send = getattr(ch, "send_buttons", None)
+    actionable = bool(send and buttons) or row["kind"] == "question"
     try:
         ext = send(thread_ref, text, buttons) if send and buttons else ch.reply(thread_ref, text, None)
+        if actionable and not ext:
+            raise ValueError("channel did not return a message ID")
     except Exception as e:
         log(f"remote 보내기 실패: {type(e).__name__}: {e}")
         with conn:
@@ -691,7 +694,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             ch.reply(thread_ref, body, ext)
         except Exception as e:  # 머리 글은 이미 갔으므로 다시 보내지 않음 (답글 라우팅은 머리 글 기준)
             log(f"remote 상세 보내기 실패: {type(e).__name__}: {e}")
-    state = "sent" if buttons or row["kind"] == "question" else "done"
+    state = "sent" if actionable else "done"
     with conn:
         conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ? "
                      "WHERE token = ?", (state, now, thread_ref, ext, text, row["token"]))
@@ -1070,14 +1073,14 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     rows = _rows(conn, "token = ?", (token,))
     if rows and rows[0].get("mode") == CODEX_WORKER:
         return t("이미 처리됐거나 만료됨"), None
+    if rows and (not button_ext or not rows[0]["external_id"] or rows[0]["external_id"] != button_ext
+                 or rows[0]["thread_ref"] != thread_ref):
+        return t("다른 대화의 버튼"), None
     if rows and rows[0]["state"] == "expired" and rows[0]["kind"] != "question":
         return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
     if not rows or rows[0]["state"] != "sent" or rows[0]["kind"] == "question":
         return t("이미 처리됐거나 만료됨"), None
-    row = rows[0]
-    if row["thread_ref"] != thread_ref or (button_ext and row["external_id"] != button_ext):
-        return t("다른 대화의 버튼"), None
-    return _answer(conn, row, choice, now)
+    return _answer(conn, rows[0], choice, now)
 
 
 def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:

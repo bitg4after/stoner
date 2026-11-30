@@ -177,6 +177,10 @@ In the default worker path, a trusted Codex `PermissionRequest` hook records app
 
 Worker approval buttons are deferred until the worker sandbox can exclude writes to the stoner data directory.
 
+On SIGTERM, the listener waits for its management thread to finish before invalidating queued worker notices. Startup also invalidates notices left by a forced stop. The direct-link Stop button is unavailable during a Codex approval wait.
+
+Legacy remote approval callbacks require both the posted message ID and the callback's message ID to match in the same conversation.
+
 ## 설정
 
 | 키 | 기본 | 뜻 |

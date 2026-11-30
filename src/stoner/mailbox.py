@@ -363,6 +363,7 @@ def user_request(conn: sqlite3.Connection, m: Message) -> tuple[str, str, str] |
 
 
 def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] | None:
+    """Match a stored channel reference. The sender and references are caller-supplied, not credentials."""
     if kind != "handoff" or not refs:
         return None
     me = store.resolve_session(conn, sender)

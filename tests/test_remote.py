@@ -679,6 +679,32 @@ def test_codex_worker_legacy_button_is_inert(codex_worker):
     assert not calls["keys"] and ch.answers == ["이미 처리됐거나 만료됨"]
 
 
+def test_permission_callback_requires_both_message_ids(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = perm(conn, 100.0)
+    notify(101.0)
+    remote.flush(conn, ch, 102.0, CHAT)
+    external_id = ch_ext(ch)
+    press(conn, ch, f"ra:{token}:y", None, 103.0)
+    assert not calls["keys"]
+    with conn:
+        conn.execute("UPDATE remote_ask SET external_id = NULL WHERE token = ?", (token,))
+    press(conn, ch, f"ra:{token}:y", external_id, 104.0)
+    assert not calls["keys"]
+    assert conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("sent", None)
+
+
+def test_remote_post_without_message_id_is_not_sent(env, monkeypatch):
+    conn, _ = env
+    ch = ButtonChannel()
+    monkeypatch.setattr(ch, "send_buttons", lambda *args: None)
+    token = perm(conn, 100.0)
+    notify(101.0)
+    remote.flush(conn, ch, 102.0, CHAT)
+    assert conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("failed",)
+
+
 def test_codex_worker_listener_lifecycle_drops_queued_notices(codex_worker, monkeypatch):
     conn, _ = codex_worker
     _, ch, _ = away_hook(conn, 100.0)
