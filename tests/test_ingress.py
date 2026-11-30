@@ -358,6 +358,68 @@ def test_manage_live_dispatcher_readdresses_and_nudges(conn, monkeypatch):
     assert nudged == ["disp"]
 
 
+def _moved_dispatcher(conn, waiter_until=None, last_seen=10.0):
+    """옛 세션 old 가 백그라운드로 옮겨져 new 로 이어진 dispatcher. new 앞으로 온 깨울 메시지 w1 (created 100)."""
+    start_session("old")
+    _make_live(conn, "new")
+    with conn:
+        store.merge_session(conn, "old", "new", 20.0)
+        ingress.assign(conn, "new", 20.0)
+        store.set_setting(conn, "telegram_chat", "55")
+        conn.execute("UPDATE agent_session SET last_seen_at = ?, waiter_token = ?, waiter_until = ? "
+                     "WHERE session_id = 'new'", (last_seen, "tok" if waiter_until else None, waiter_until))
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at, "
+                     "expires_at) VALUES ('w1', 'handoff', 'external:telegram', 'session', 'new', 'x', 'wake', "
+                     "'submitted', 100, 99999)")
+
+
+def test_moved_dispatcher_without_waiter_is_nudged_and_reported_without_waiting(conn, monkeypatch):
+    """--fork-session 으로 이어진 새 세션은 다음 턴까지 대기자가 없음 → STALE_SEC 을 기다리지 않고 재촉·채널 알림 (DP-1273)."""
+    ch, nudged = FakeChannel(), []
+    _moved_dispatcher(conn)
+    monkeypatch.setattr(ingress, "nudge", lambda c, sid, n: nudged.append(sid) or "none")
+    state = ingress.ManageState()
+    ingress.manage(conn, ch, 105.0, state, log=lambda *_: None)
+    assert nudged == ["new"]
+    assert len(ch.sent) == 1 and "#w1" in ch.sent[0][1] and "백그라운드" in ch.sent[0][1]
+    ingress.manage(conn, ch, 100.0 + ingress.SILENT_ALERT_SEC, state, log=lambda *_: None)
+    assert nudged == ["new"] and len(ch.sent) == 1  # 메시지마다 한 번
+
+
+@pytest.mark.parametrize("waiter_until, last_seen", [(99999.0, 10.0), (None, 100.0)])
+def test_moved_dispatcher_with_waiter_or_busy_waits_as_before(conn, monkeypatch, waiter_until, last_seen):
+    """대기자가 있거나(턴을 한 번 돈 뒤) 작업 중이면 평소대로 STALE_SEC 뒤 재촉."""
+    ch, nudged = FakeChannel(), []
+    _moved_dispatcher(conn, waiter_until, last_seen)
+    monkeypatch.setattr(ingress, "nudge", lambda c, sid, n: nudged.append(sid) or "none")
+    ingress.manage(conn, ch, 105.0, ingress.ManageState(), log=lambda *_: None)
+    assert nudged == [] and ch.sent == []
+
+
+def test_nudge_types_into_the_tab_showing_a_background_claude_only_with_wake_terminal(conn, monkeypatch):
+    """백그라운드 Claude 세션은 cmux 탭이 없음 → wake_terminal on 이면 그 화면을 보여 주는 탭(claude attach)에 입력."""
+    from stoner import watchdog
+    _moved_dispatcher(conn)
+    me = os.getpid()
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = NULL WHERE session_id = 'old'")
+    monkeypatch.setattr("stoner.proc.run", lambda cmd, **kw: f"{me} /usr/local/bin/claude attach new\n"
+                        if cmd[:2] == ["ps", "-axo"] else None)
+    surfaces = {me: "S-view"}
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: None if pid != me else surfaces.get(pid))
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(watchdog, "screen", lambda surface: "> ")
+    pasted = []
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda surface, text: pasted.append(surface) or True)
+    assert ingress._viewer_pids(conn, "new") == [me]
+    with conn:  # new 자체 pid 로는 탭을 못 찾음 (bg-pty-host 의 tty)
+        conn.execute("UPDATE agent_session SET pid = 1 WHERE session_id = 'new'")
+    assert ingress.nudge(conn, "new", 1) == "none" and pasted == []
+    with conn:
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "on")
+    assert ingress.nudge(conn, "new", 1) == "cmux-input" and pasted == ["S-view"]
+
+
 def test_role_cli(conn, monkeypatch, capsys):
     start_session("s-1")
     monkeypatch.setattr(sys, "argv", ["stoner", "role", "set", "dispatcher", "--session", "s-1"])
