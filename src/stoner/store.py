@@ -201,7 +201,8 @@ CREATE TABLE IF NOT EXISTS remote_ask (
     answered_at     REAL,
     answer          TEXT,
     command         TEXT,               -- Bash 명령 원문 (에이전트 설명 없이, FULL_MAX 이하만). 위험 확인을 승인 대화에 보일 때 씀
-    grant_kind      TEXT                -- '같은 종류 허용' 버튼을 달 수 있으면 그 종류 (grant.category)
+    grant_kind      TEXT,               -- '같은 종류 허용' 버튼을 달 수 있으면 그 종류 (grant.category)
+    grant_root      TEXT                -- 그 종류를 판정한 작업 폴더 (허용은 이 폴더 안 읽기에만 씀)
 );
 CREATE INDEX IF NOT EXISTS idx_remote_ask_session ON remote_ask(session_id, state);
 -- '이 세션 30분 같은 종류 허용' (grant.py). 사용자 채널 버튼 누름(remote.answer_button)으로만 생김. stoner query 로 못 읽음
@@ -213,7 +214,8 @@ CREATE TABLE IF NOT EXISTS remote_grant (
     token           TEXT,               -- 그 버튼의 remote_ask token
     created_at      REAL NOT NULL,
     expires_at      REAL NOT NULL,
-    revoked_at      REAL
+    revoked_at      REAL,
+    root            TEXT                -- 허용을 준 작업 폴더 (다른 폴더에서는 덮지 않음)
 );
 CREATE INDEX IF NOT EXISTS idx_remote_grant_session ON remote_grant(session_id, expires_at);
 -- 무응답 세션 감시 (watchdog.py). wake: ref=세션, 깨우기 횟수·알린 시각 / stall: ref=메시지, 알린 시각
@@ -409,7 +411,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
               ("message", "tags", "TEXT"),
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
-              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT")]
+              ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
+              ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
@@ -456,6 +459,16 @@ def data_dir() -> Path:
 
 def db_path() -> Path:
     return Path(os.environ.get("STONER_DB") or data_dir() / "stoner.db")
+
+
+def approvals_trusted() -> bool:
+    """이 DB 의 행을 사용자 승인의 근거로 믿어도 되는지. 지금은 늘 False.
+    작업 세션(특히 Codex workspace-write 의 writable_roots 에 ~/.stoner 가 든 경우)이 DB 파일에 직접 쓸 수 있어서,
+    행 하나로 '같은 종류 허용'(remote_grant)을 만들거나 늘리고, 자리 비움 hook 이 기다리는 요청에 답(remote_ask.answer)을
+    적어 allow 를 받아 낼 수 있음. 그래서 DB 행을 근거로 allow 를 내는 두 길 — '같은 종류 허용'(grant.enabled)과
+    Codex 자리 비움의 채널 답 결정(remote.handle_hook) — 은 이 값이 True 일 때만 켬. 작업 세션이 고칠 수 없는
+    승인 저장소와 hook 실행 경계가 생기면 그것을 확인해 True 를 돌려주게 바꿈. 설정값도 같은 DB 에 있어 설정으로는 켜지 않음."""
+    return False
 
 
 def backup(path: Path) -> None:

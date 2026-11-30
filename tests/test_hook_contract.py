@@ -319,9 +319,10 @@ def test_wait_cleared_by_next_tool_run(env):
     assert rows(db, "SELECT touches FROM session_worktree WHERE session_id = 's1'") == [(3,)]  # 평소 기록도 그대로
 
 
-def test_pre_tool_use_allows_same_kind_while_a_grant_is_live(env):
-    """채널 버튼으로 준 '같은 종류 허용'(grant.py): 살아 있으면 Rust 도 Python 으로 넘겨 같은 판정.
-    이어진 세션(continued_in)이 여러 단계여도 (중간 ID 가 남은 이력) 두 구현이 같게."""
+def test_pre_tool_use_ignores_grant_rows_written_to_the_db(env):
+    """'같은 종류 허용' 행은 작업 세션이 DB 파일에 직접 써서 만들 수 있음 (Codex writable_roots 에 ~/.stoner).
+    승인 저장소를 믿을 수 없는 동안(store.approvals_trusted)은 두 구현 모두 그런 행으로 허용하지 않음.
+    이어진 세션(continued_in)이 여러 단계여도 (중간 ID 가 남은 이력) 같게."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
     read = "git log --oneline -3 src/a.py"
@@ -331,25 +332,16 @@ def test_pre_tool_use_allows_same_kind_while_a_grant_is_live(env):
     now = time.time()
     conn = sqlite3.connect(db)
     with conn:
-        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at) "
-                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?)", (now, now + 600))
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt.resolve())))
         for sid, nxt in (("s0", "s0b"), ("s0b", "s1")):
             conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, continued_in) "
                          "VALUES (?, 'claude', 1, 1, ?)", (sid, nxt))
     conn.close()
-    out = json.loads(run_hook(env, base).stdout)["hookSpecificOutput"]
-    assert out["permissionDecision"] == "allow" and "git" not in out["permissionDecisionReason"]
-    out = json.loads(run_hook(env, {**base, "session_id": "s0"}).stdout)["hookSpecificOutput"]  # 두 단계 앞의 옛 ID
-    assert out["permissionDecision"] == "allow"
-    for command in ("uv run pytest -q", "git log > src/out.txt", f"{read}; rm -rf build", "git diff"):
-        r = run_hook(env, {**base, "tool_input": {"command": command}})
-        assert r.returncode == 0 and r.stdout == "", command
-    assert (db.parent / "grant-allow.log").read_text().count("grant#1") == 2
-    conn = sqlite3.connect(db)
-    with conn:
-        conn.execute("UPDATE remote_grant SET expires_at = ?", (now - 1,))
-    conn.close()
-    assert run_hook(env, base).stdout == ""
+    for payload in (base, {**base, "session_id": "s0"}):  # 두 단계 앞의 옛 ID 로도
+        r = run_hook(env, payload)
+        assert r.returncode == 0 and r.stdout == "", payload["session_id"]
+    assert not (db.parent / "grant-allow.log").exists()
 
 
 def test_pre_tool_use_follows_multi_step_continued_sessions_for_guard(env):

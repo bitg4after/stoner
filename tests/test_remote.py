@@ -545,7 +545,10 @@ def away_hook(conn, now, data=None, tool="Bash", agent="codex", answer=None, awa
 
 
 @pytest.fixture
-def away_on(env):
+def away_on(env, monkeypatch):
+    """자리 비움 + hook 이 채널 답을 기다리는 길. 그 길은 승인 저장소를 믿을 수 있을 때만 켜지므로 (store.approvals_trusted,
+    지금은 늘 False) 여기서는 켰다고 치고 동작을 봄. 기본(꺼짐)은 test_codex_away_defers_to_native_dialog_by_default."""
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     conn, calls = env
     with conn:
         store.set_setting(conn, remote.AWAY, "on")
@@ -601,13 +604,27 @@ def test_away_single_choice_answers_with_updated_input(away_on):
     assert d["updatedInput"]["questions"] == q["questions"]
 
 
-def test_codex_only_acts_in_away_mode(env):
+def test_codex_only_acts_in_away_mode(env, monkeypatch):
     conn, _ = env
     assert perm(conn, 100.0, agent="codex") is None  # 평소에는 기록 안 함 (Notification hook 이 없음)
     with conn:
         store.set_setting(conn, remote.AWAY, "on")
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     d, _, _ = away_hook(conn, 200.0, agent="codex", answer="y")
     assert d == {"behavior": "allow"}
+
+
+def test_codex_away_defers_to_native_dialog_by_default(env):
+    """채널 답은 DB 행으로 hook 에 오는데 작업 세션이 그 DB 에 직접 쓸 수 있음 → 기본은 기다리지 않고 Codex 확인 창.
+    DB 에 미리 써 둔 '허용' 답도 쓰지 않음. hook 입력만 보고 정하는 거부(위험·잘림)는 그대로."""
+    conn, _ = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    d, ch, waited = away_hook(conn, 200.0, agent="codex", answer="y")
+    assert d is None and waited == 0 and ch.buttons == []
+    assert conn.execute("SELECT state FROM remote_ask").fetchall() == [("skipped",)]
+    d, _, _ = away_hook(conn, 300.0, agent="codex", data={"command": "rm -rf build"})
+    assert d["behavior"] == "deny"
 
 
 def test_claude_away_sends_at_once_and_answers_with_keys(away_on):

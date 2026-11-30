@@ -307,13 +307,14 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     command = data.get("command") if tool == "Bash" and isinstance(data.get("command"), str) else None
     real_tool, cwd = str(payload.get("tool_name") or ""), payload.get("cwd")
     cwd = cwd if isinstance(cwd, str) and cwd else None
-    kind_danger, grant_kind = None, None
+    kind_danger, grant_kind, grant_root = None, None, None
     if kind == "permission":
         from stoner import confine, grant
         work = confine.roots(conn, sid, cwd)
         kind_danger = classify(real_tool, data, cwd, work, display=tool)
-        if not kind_danger and len(summary.strip()) <= SUMMARY_MAX:
+        if not kind_danger and len(summary.strip()) <= SUMMARY_MAX and len(work) == 1:
             grant_kind = grant.category(real_tool, data, cwd, work)
+            grant_root = str(work[0]) if grant_kind else None
     # 잘린 뒷부분은 휴대폰에서 안 보이므로, 전체(full_summary)를 버튼 글보다 먼저 보낼 수 있을 때만 버튼을 담 (post)
     truncated = len(summary.strip()) > SUMMARY_MAX
     full = summary.strip() if truncated and len(summary.strip()) <= FULL_MAX else None
@@ -326,12 +327,12 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 kind_danger = DANGER_UNSAFE
     token = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
-                 "created_at, mode, truncated, full_summary, command, grant_kind) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "created_at, mode, truncated, full_summary, command, grant_kind, grant_root) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
-                  None if kind_danger else grant_kind))
+                  None if kind_danger else grant_kind, None if kind_danger else grant_root))
     return token
 
 
@@ -508,6 +509,12 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 return decision("deny", t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요"))
             if row[0] == "choice" and not opts:
                 return None  # 버튼으로 못 고르는 질문은 평소처럼
+            if not store.approvals_trusted():
+                # 채널 답은 DB 행(remote_ask.answer)으로 hook 에 옴. 작업 세션이 DB 에 직접 쓸 수 있으면 그 행으로
+                # allow 를 받아 낼 수 있으므로 기다리지 않고 Codex 확인 창에 맡김 (위의 거부는 hook 입력만 보고 정해서 그대로)
+                with conn:
+                    conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (token,))
+                return None
             deadline = now + min(ttl(conn), AWAY_HOOK_TIMEOUT - AWAY_MARGIN)
             return wait_decision(conn, token, payload, deadline, sleep, clock)
         if agent != "claude":
@@ -1017,7 +1024,8 @@ def _grantable(conn, row: dict) -> bool:
     """이 권한 확인에 '같은 종류 허용' 버튼을 달거나 그 버튼을 받아도 되는지 (grant.py 의 줄 수 없는 것).
     자리 비움(away) 모드만: hook 이 그 token 을 기다리다 결정을 돌려주므로 누른 버튼이 바로 그 요청에 묶임.
     터미널 모드는 화면 글자로 창을 고르고 키를 넣어서, 키를 받은 창이 채널 요청과 같다는 런타임 보장이 없음."""
-    if row["kind"] != "permission" or not row.get("grant_kind") or row["danger"] or row.get("truncated"):
+    if row["kind"] != "permission" or not row.get("grant_kind") or not row.get("grant_root") or row["danger"] \
+            or row.get("truncated"):
         return False
     if row.get("mode") != "away":
         return False
@@ -1053,7 +1061,7 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     if conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] != "done":
         return toast, edit
     from stoner import grant
-    until = grant.create(conn, row["session_id"], row["grant_kind"], author or "?", token, now)
+    until = grant.create(conn, row["session_id"], row["grant_kind"], author or "?", token, now, row["grant_root"])
     text = grant.t("✅ 허용함 · {name} 의 '{kind}' 를 {min}분 동안 자동 허용 (끄기: /grant clear)",
                    name=_name(conn, row["session_id"]), kind=row["grant_kind"], min=int(round((until - now) / 60)))
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()

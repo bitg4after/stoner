@@ -24,6 +24,12 @@ def wt(tmp_path, monkeypatch):
     return repo.resolve()
 
 
+@pytest.fixture
+def trusted(monkeypatch):
+    """작업 세션이 고칠 수 없는 승인 저장소가 생겼다고 치고 (store.approvals_trusted) 꺼 둔 길이 그대로 도는지 봄."""
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
+
+
 def classify(tool, data, cwd, work):
     return remote.classify(tool, data, str(cwd), work)
 
@@ -199,10 +205,10 @@ READ = "git log --oneline -5 src/a.py"
 @pytest.mark.parametrize("command, kind", [
     (READ, "Bash: git log"),
     ("git -C src log -3", "Bash: git log"),                                  # -C 폴더는 하위 명령이 아님 (검사와 같은 해석)
-    ("git --no-pager -C src diff", "Bash: git diff"),
-    ("git status && git diff", "Bash: git diff · git status"),
+    ("git --no-pager -C src show HEAD", "Bash: git show"),
+    ("git --no-optional-locks status && git log -1", "Bash: git log · git status"),  # 색인을 고쳐 쓰지 않는 꼴만
     ("grep -rn old_name src | head -5", "Bash: grep · head"),
-    ("cd src && git diff", "Bash: git diff"),
+    ("cd src && git log -1", "Bash: git log"),
 ])
 def test_bash_kinds(wt, command, kind):
     assert grant.category("Bash", {"command": command}, str(wt), [wt]) == kind
@@ -222,6 +228,11 @@ def test_bash_kinds(wt, command, kind):
     "cp a.txt ~/.zshrc", "find . -name x -exec make {} ;", "git config core.pager less", "ln -s a b",
     "echo x > CLAUDE.md", "grep x src/a.py > /tmp/out", "sort -o ~/.zshrc src/a.py", "cat src/a.py | tee ~/.zshrc",
     "echo x > src/a.py &",
+    # git 색인(.git/index)을 고쳐 쓸 수 있음
+    "git status", "git status --short", "git diff", "git --no-optional-locks diff", "git describe --dirty",
+    # 작업 폴더 밖을 읽음 (cd·git -C·인자 경로·< 입력)
+    "cd .. && git log -1", "git -C .. log -1", "git -C /etc log -1", "cat /etc/hosts", "grep -n x ../other/a.py",
+    "head -3 < /etc/hosts", "ls ..", "grep --file=/etc/hosts x src/a.py",
 ])
 def test_never_grantable_bash(wt, command):
     assert grant.category("Bash", {"command": command}, str(wt), [wt]) is None, command
@@ -255,6 +266,8 @@ def _away(conn, wt, command=READ, presses=(("g", True, CHAT),), agent="codex"):
     (hook 결정, 채널, token). presses: (고른 것, 게시 글 ID 를 붙일지, 대화)."""
     with conn:
         store.set_setting(conn, remote.AWAY, "on")
+        # 기존 읽기 전용 자동 허용(임시 경로에 'stoner' 가 들면 켜짐)이 grant 판정을 가리지 않게
+        store.set_setting(conn, guard.FAST_READ, "off")
     now = time.time()
     clock, ch, seen = [now], ButtonChannel(), {}
 
@@ -274,7 +287,39 @@ def _away(conn, wt, command=READ, presses=(("g", True, CHAT),), agent="codex"):
     return (json.loads(out)["hookSpecificOutput"]["decision"] if out else None), ch, seen.get("token")
 
 
-def test_grant_button_allows_and_auto_allows_same_kind(wt, env):
+def test_untrusted_store_turns_off_db_based_approvals(wt, env):
+    """기본(store.approvals_trusted False): Codex 자리 비움은 채널 답(DB 행)을 기다리지 않고 Codex 확인 창에 맡기고,
+    '같은 종류 허용' 버튼도 없고, DB 에 직접 쓴 허용 행도 쓰지 않음. hook 입력만 보고 정하는 거부는 그대로."""
+    conn, calls = env
+    assert not store.approvals_trusted()
+    d, ch, _ = _away(conn, wt)
+    assert d is None and ch.sent == [] and ch.buttons == []                     # 기다리지 않음 · 채널에 버튼 없음
+    assert conn.execute("SELECT state FROM remote_ask").fetchall() == [("skipped",)]
+    assert conn.execute("SELECT count(*) FROM remote_grant").fetchone() == (0,)
+    d, _, _ = _away(conn, wt, command="rm -rf build")
+    assert d["behavior"] == "deny"                                             # 위험 작업 거부는 그대로
+    now = time.time()
+    with conn:  # 작업 세션이 DB 에 직접 쓴 허용 행
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                     "VALUES ('s1', 'Bash: git log', 'telegram:1', 'tok', ?, ?, ?)", (now, now + 600, str(wt)))
+    assert _pre(READ, cwd=wt) is None and not grant.enabled(conn)
+    row = {"kind": "permission", "grant_kind": "Bash: git log", "grant_root": str(wt), "danger": None, "truncated": 0,
+           "mode": "away", "session_id": "s1"}
+    assert not remote._grantable(conn, row)
+
+
+def test_grant_is_bound_to_the_worktree_it_was_given_in(wt, env, trusted, tmp_path):
+    conn, calls = env
+    _away(conn, wt)
+    assert conn.execute("SELECT root FROM remote_grant").fetchone() == (str(wt),)
+    assert _pre(READ, cwd=wt)["permissionDecision"] == "allow"
+    other = _repo(tmp_path / "home" / "code" / "other")
+    (other / "src").mkdir()
+    assert _pre(READ, cwd=other) is None                                       # 같은 세션·같은 종류라도 다른 저장소
+    assert _pre("git -C .. log -1", cwd=wt) is None                           # 밖을 읽음
+
+
+def test_grant_button_allows_and_auto_allows_same_kind(wt, env, trusted):
     conn, calls = env
     d, ch, token = _away(conn, wt)
     assert d == {"behavior": "allow"} and calls["keys"] == []                # hook 결정으로 그 요청만 허용 (키 입력 없음)
@@ -299,14 +344,14 @@ def test_grant_button_allows_and_auto_allows_same_kind(wt, env):
     assert "git log -3 src/b.py" in grant.channel_command(conn, "log", time.time())
 
 
-def test_no_auto_allow_when_the_audit_log_cannot_be_written(wt, env):
+def test_no_auto_allow_when_the_audit_log_cannot_be_written(wt, env, trusted):
     conn, calls = env
     _away(conn, wt)
     (store.db_path().parent / grant.LOG).mkdir()                              # 쓸 수 없게
     assert _pre(READ, cwd=wt) is None
 
 
-def test_terminal_mode_never_offers_or_accepts_a_grant(wt, env):
+def test_terminal_mode_never_offers_or_accepts_a_grant(wt, env, trusted):
     """터미널 모드는 화면 글자로 창을 고르고 키를 넣음 → 그 창이 채널 요청과 같다는 런타임 보장이 없어 grant 없음."""
     conn, calls = env
     calls["screen"] = dialog(READ)
@@ -337,7 +382,7 @@ def test_reissued_button_has_no_grant_row(wt, env):
     assert conn.execute("SELECT grant_kind FROM remote_ask WHERE token = ?", (new,)).fetchone() == (None,)
 
 
-def test_grant_needs_posted_message_id(wt, env):
+def test_grant_needs_posted_message_id(wt, env, trusted):
     conn, calls = env
     d, ch, _ = _away(conn, wt, presses=(("g", False, CHAT), ("y", True, CHAT)))
     assert ch.answers[0] == "이미 처리됐거나 만료됨"                         # 게시한 글 ID 없는 콜백
@@ -345,7 +390,7 @@ def test_grant_needs_posted_message_id(wt, env):
     assert conn.execute("SELECT count(*) FROM remote_grant").fetchone() == (0,)
 
 
-def test_grant_expires_and_can_be_cleared(wt, env, capsys, monkeypatch):
+def test_grant_expires_and_can_be_cleared(wt, env, capsys, monkeypatch, trusted):
     conn, calls = env
     now = time.time()
     _away(conn, wt)
@@ -361,7 +406,7 @@ def test_grant_expires_and_can_be_cleared(wt, env, capsys, monkeypatch):
     assert _pre(READ, cwd=wt) is None
 
 
-def test_grant_follows_multi_step_continued_sessions(wt, env):
+def test_grant_follows_multi_step_continued_sessions(wt, env, trusted):
     conn, calls = env
     _away(conn, wt)
     with conn:  # s0 → s0b → s1 (중간 ID 가 남은 두 단계 이력)
@@ -372,7 +417,7 @@ def test_grant_follows_multi_step_continued_sessions(wt, env):
     assert _pre(READ, sid="s0", cwd=wt)["permissionDecision"] == "allow"
 
 
-def test_channel_grant_command_lists_and_clears(wt, env):
+def test_channel_grant_command_lists_and_clears(wt, env, trusted):
     conn, calls = env
     now = time.time()
     _away(conn, wt)
@@ -383,11 +428,12 @@ def test_channel_grant_command_lists_and_clears(wt, env):
     assert "1" in done[0][1].reply and _pre(READ, cwd=wt) is None
 
 
-def test_grantable_only_in_away_mode_and_not_for_dispatcher_guarded_or_off(env):
+def test_grantable_only_in_away_mode_and_not_for_dispatcher_guarded_or_off(env, trusted):
     conn, _ = env
-    row = {"kind": "permission", "grant_kind": "Bash: git log", "danger": None, "truncated": 0, "mode": "away",
-           "session_id": "s1"}
+    row = {"kind": "permission", "grant_kind": "Bash: git log", "grant_root": "/w", "danger": None, "truncated": 0,
+           "mode": "away", "session_id": "s1"}
     assert remote._grantable(conn, row)
+    assert not remote._grantable(conn, {**row, "grant_root": None})            # 판정한 작업 폴더가 없음
     for mode in (None, "away-key"):                                           # 터미널 키 입력 (Claude 자리 비움 포함)
         assert not remote._grantable(conn, {**row, "mode": mode})
     with conn:
@@ -413,7 +459,7 @@ def test_code_running_prompt_has_no_grant_button(env):
                                                     (token,)).fetchone() == (None,)
 
 
-def test_guarded_or_dispatcher_session_ignores_live_grant(wt, env):
+def test_guarded_or_dispatcher_session_ignores_live_grant(wt, env, trusted):
     conn, calls = env
     _away(conn, wt)
     with conn:
@@ -425,7 +471,7 @@ def test_guarded_or_dispatcher_session_ignores_live_grant(wt, env):
     assert _pre(READ, cwd=wt) is None
 
 
-def test_grant_button_from_other_chat_makes_no_grant(wt, env):
+def test_grant_button_from_other_chat_makes_no_grant(wt, env, trusted):
     conn, calls = env
     _away(conn, wt, presses=(("g", True, "999"), ("y", True, CHAT)))
     assert conn.execute("SELECT count(*) FROM remote_grant").fetchone() == (0,)

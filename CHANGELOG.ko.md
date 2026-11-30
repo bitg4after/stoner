@@ -28,6 +28,7 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- 작업 세션이 쓸 수 있는 행으로 승인하지 않음: Codex workspace-write 의 쓰기 허용 폴더에 `~/.stoner` 가 들 수 있어서, 에이전트가 stoner DB 에 허용 행이나 '허용' 답을 직접 써 넣을 수 있었음. 작업 세션이 고칠 수 없는 승인 저장소가 생기기 전까지(`store.approvals_trusted`, 지금은 꺼짐. 설정도 같은 DB 라 설정으로는 못 켬) `[이 세션 같은 종류 허용]` 버튼을 달지 않고, 남은 허용 행은 Python·Rust hook 모두 쓰지 않음. Codex 자리 비움도 채널 답을 기다리지 않고 Codex 확인 창으로 감. hook 입력만 보고 정하는 거부(위험·잘림)는 그대로. 다시 켜질 때를 위해 허용은 준 worktree 안 읽기만 덮음 — `cd`·`git -C`·인자 경로·`<` 입력이 그 밖이면 빼고, 허용 행에 그 폴더를 남김. 색인을 고쳐 쓸 수 있는 git 도 뺌: `git status` 는 `git --no-optional-locks status` 꼴만, `git diff`·`git describe` 는 늘 ([remote-answer](docs/spec/remote-answer-v1.md#승인-저장소-신뢰-storeapprovals_trusted))
 - `stoner clean`은 `twg` 미설치로 Jira 조회를 건너뛴 경우를 안내하고, PR 조회에 실패한 레포 이름을 표시함. 해당 레포의 worktree는 AI 정리 후보에서 제외함. `--ai`를 요청했는데 summarizer 설정이 없으면 AI 의견 없이 정리를 계속함.
 - Python MCP 서버의 `status` 도구가 늘 `cannot access local variable 'report'` 로 실패하던 문제 (지역 변수가 모듈 이름을 가림, 새 사건 기록으로 발견). Rust MCP 없이 설치한 경우 해당
 - `stoner search`: 표시 시각·최근 순·`--days` 를 마지막 대화 글 시각으로 판정 (세션을 열기만 해도 바뀌는 파일 mtime 때문에 오래된 대화가 최근으로 보이던 문제). 스킬 설명에 지난 세션 찾기 안내

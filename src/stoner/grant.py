@@ -10,8 +10,13 @@
   없어서 버튼도 달지 않음. 에이전트 명령·MCP 도구·파일 쓰기로는 못 만듦
   (DB 는 stoner 데이터 보호(guard.self_protect) 안이고, stoner query 로 읽을 수 있는 표(query.TABLES)에도 없음).
   에이전트가 쓸 수 있는 것은 끄기(stoner grant --clear)뿐이고, 자동 허용 사유에도 종류·누른 사람을 싣지 않음.
+- 지금은 꺼져 있음 (store.approvals_trusted): 작업 세션이 DB 파일에 직접 써서 허용 행을 만들 수 있는 동안은
+  버튼을 달지 않고 남은 행도 쓰지 않음.
 - 줄 수 있는 것은 쓰기 효과가 없는 Bash 뿐 (confine.scan — 2단계와 같은 판정을 지나고 쓰는 조각이 없음). 쓰기(파일 도구 편집,
   cp·mv·tee·sed -i·> 등)는 검사와 실행 사이에 링크·폴더가 바뀌어도 막을 수 없어서 매번 확인.
+  색인을 고쳐 쓰는 git(git status 는 --no-optional-locks 꼴만, git diff·describe 는 늘)도 뺌.
+- 읽는 곳도 허용을 준 작업 폴더 안만: cd 뒤 폴더·git -C·인자 경로·< 입력이 모두 그 폴더 안이어야 하고,
+  허용 행에 그 폴더(root)를 남겨 다른 폴더에서는 덮지 않음.
   코드를 실행하는 것(테스트·빌드·인터프리터)·네트워크·WebFetch·MCP·모르는 명령도 매번 확인.
 - 그 밖에 줄 수 없는 것: 위험 분류(remote.classify)에 걸린 것·잘린 명령, stoner 보호(self_protect)에 걸린 것, 돈·거래 낱말,
   dispatcher 세션, 다른 사람의 요청을 받아 보호 중인 세션. 쓸 때도 같은 판정을 다시 거침.
@@ -52,6 +57,8 @@ LOG = "grant-allow.log"
 
 # 하위 명령까지 봐야 종류가 갈리는 명령 (git diff 와 git log 는 다른 종류). confine.scan 을 지난 명령만 오므로 읽기 git 뿐
 _MULTI = {"git"}
+# 읽기로 분류돼도 색인을 고쳐 쓸 수 있는 git 하위 명령 (--no-optional-locks 를 따르는지 확실하지 않아 늘 뺌)
+_GIT_INDEX_WRITE = {"diff", "describe"}
 # 종류 묶음에서 빼는 것: 짧은 읽기 명령 (git log | head 도 git log 와 같은 종류). 판정은 confine.scan 이 이미 함
 _IGNORE = {"grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "echo",
            "printf", "true", "column", "nl", "jq", "sleep", "pwd", "ls"}
@@ -61,6 +68,10 @@ _SEP = " · "
 
 
 def enabled(conn) -> bool:
+    """버튼을 달고 남은 허용을 쓰는지. 허용 행은 작업 세션이 DB 에 직접 써서 만들 수 있으므로
+    승인 저장소를 믿을 수 있을 때만 (store.approvals_trusted — 지금은 늘 꺼짐)."""
+    if not store.approvals_trusted():
+        return False
     return store.get_setting(conn, ENABLED, "on").strip().lower() not in ("off", "0", "false", "no")
 
 
@@ -85,7 +96,14 @@ def _head_key(name: str, values: list[str]) -> str | None:
     if name not in _MULTI:
         return name
     found = readonly.git_sub(values, Path("."))
-    return f"{name} {values[found[0]]}" if found else None
+    if not found:
+        return None
+    sub = values[found[0]]
+    if sub in _GIT_INDEX_WRITE:
+        return None  # 저장소 색인(.git/index)의 stat 정보를 고쳐 쓸 수 있음 → 쓰기 효과
+    if sub == "status" and "--no-optional-locks" not in values[:found[0]]:
+        return None  # git status 는 색인을 고쳐 씀. 끄는 꼴(git --no-optional-locks status)만
+    return f"{name} {sub}"
 
 
 def bash_heads(command: str, cwd: str | None, work: list[Path]) -> set[str] | None:
@@ -96,9 +114,11 @@ def bash_heads(command: str, cwd: str | None, work: list[Path]) -> set[str] | No
             or guard._TERM_INPUT.search(command) or guard._IRREVERSIBLE.search(command):
         return None
     parts = confine.scan(command, cwd, work)
-    if not parts or any(writes for _, _, writes in parts):
+    if not parts or any(writes for _, _, writes, _ in parts):
         return None  # 쓰기: 검사와 실행 사이에 링크·폴더가 바뀌어도 막을 수 없음
-    heads = {_head_key(name, values) for name, values, _ in parts}
+    if not all(inside for _, _, _, inside in parts):
+        return None  # 작업 폴더 밖(cd·git -C·인자 경로·< 입력)을 읽음
+    heads = {_head_key(name, values) for name, values, _, _ in parts}
     if None in heads:
         return None
     sig = {h for h in heads if h not in _IGNORE}
@@ -131,11 +151,12 @@ def covers(granted: str, kind: str) -> bool:
 
 # ---------- 저장·쓰기 ----------
 
-def create(conn, session_id: str, kind: str, granted_by: str, token: str, now: float) -> float:
-    """사용자 버튼 누름(remote._answer)에서만 부름. 만료 시각."""
+def create(conn, session_id: str, kind: str, granted_by: str, token: str, now: float, root: str) -> float:
+    """사용자 버튼 누름(remote._answer)에서만 부름. root: 그 종류를 판정한 작업 폴더. 만료 시각."""
     until = now + seconds(conn)
-    conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at) "
-                 "VALUES (?, ?, ?, ?, ?, ?)", (store.resolve_session(conn, session_id), kind, granted_by, token, now, until))
+    conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (store.resolve_session(conn, session_id), kind, granted_by, token, now, until, root))
     return until
 
 
@@ -145,7 +166,7 @@ def live(conn, *session_ids: str, now: float | None = None) -> list[dict]:
     if not ids:
         return []
     marks = ",".join("?" * len(ids))
-    cur = conn.execute(f"SELECT id, session_id, category, granted_by, created_at, expires_at FROM remote_grant "
+    cur = conn.execute(f"SELECT id, session_id, category, granted_by, created_at, expires_at, root FROM remote_grant "
                        f"WHERE session_id IN ({marks}) AND expires_at > ? AND revoked_at IS NULL ORDER BY id", (*ids, now))
     cols = [c[0] for c in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -159,9 +180,10 @@ def match(grants: list[dict], tool: str, data: dict, cwd: str | None, work: list
     if tool == "Bash" and len(str(data.get("command", "")).strip()) > remote.SUMMARY_MAX:
         return None  # 원격 확인 글에서 잘리는 길이 (종류 판정 밖)
     kind = category(tool, data, cwd, work)
-    if not kind:
+    if not kind or len(work) != 1:
         return None
-    hit = next((g for g in grants if covers(g["category"], kind)), None)
+    here = str(work[0])  # 허용을 준 작업 폴더에서만 (같은 세션이 다른 저장소로 옮겨 가면 덮지 않음)
+    hit = next((g for g in grants if g.get("root") == here and covers(g["category"], kind)), None)
     return (hit, kind) if hit else None
 
 

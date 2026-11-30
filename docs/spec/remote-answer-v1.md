@@ -87,7 +87,17 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 - 비밀값 모양(`runask.has_secret`: `TOKEN=…` 대입·`Authorization:`·`--token x`·주소 속 비밀번호 등, `redact`: 봇·GitHub 토큰 등)이 실제로 들어 있으면 해당 안 됨 (채널에 보이면 안 되므로)
 - 행동 분류(삭제·push·강제·권한·원격 실행·종료)가 같이 걸리면 그대로 (지우는 것은 `비밀값` 뿐)
 
+### 승인 저장소 신뢰 (`store.approvals_trusted`)
+
+채널 답과 '같은 종류 허용' 은 stoner DB 의 행(`remote_ask.answer`·`remote_grant`)으로 hook 에 전해진다. 그런데 작업 세션이 그 DB 파일에 직접 쓸 수 있으면 (Codex workspace-write 의 쓰기 허용 폴더에 `~/.stoner` 가 든 경우 등 — `guard.self_protect` 는 도구 hook 판정이라 파일 쓰기 자체를 막지 못함) 행 하나로 사용자 승인을 꾸밀 수 있다. 그래서 DB 행을 근거로 allow 를 내는 두 길은 `store.approvals_trusted()` 가 True 일 때만 켠다. **지금은 늘 False** (설정도 같은 DB 에 있어 설정으로는 켜지 않음). 작업 세션이 고칠 수 없는 승인 저장소와 hook 실행 경계가 생기면 그것을 확인해 켠다.
+
+- 같은 종류 허용: `grant.enabled` 가 False → 버튼을 달지 않고, 버튼 누름(`g`)도 받지 않고, 남은 `remote_grant` 행도 PreToolUse 에서 쓰지 않음. Rust hook 은 살아 있는 행이 있으면 지금처럼 Python 으로 넘기고 Python 이 무시 (두 구현 같은 결과, `tests/test_hook_contract.py`)
+- Codex 자리 비움(`mode = away`): 기록은 하되 채널 답을 기다리지 않음 → 결정 없이 끝나 Codex 확인 창. 그 기록은 `skipped` 로 닫아 채널에 버튼을 보내지 않음. hook 입력만 보고 정하는 거부(위험 작업·잘린 명령)는 그대로
+- Claude 자리 비움(`away-key`)·터미널 모드: 답이 DB 행이 아니라 listen 이 확인한 버튼 콜백에서 바로 키 입력으로 가므로 그대로
+
 ### 같은 종류 허용 (`grant.py`)
+
+지금은 꺼져 있음 (위 승인 저장소 신뢰). 아래는 켜졌을 때의 동작.
 
 자리 비움(`mode = away`, hook 이 그 요청 token 을 기다리다 결정을 돌려주는 길 — Codex) 권한 확인 글에만 두 번째 줄 버튼 `[이 세션 30분 같은 종류 허용]` (`ra:<token>:g`). 누르면 그 요청에 hook 결정 allow 를 돌려주고,
 그때만 `remote_grant` 에 (세션, 종류, 누른 사람, 만료)를 남긴다. 그 뒤 같은 세션의 같은 종류 도구 호출은 만료까지 PreToolUse hook(`guard.check`)이 확인 창 없이 허용하고 데이터 폴더 `grant-allow.log` 에 한 줄씩 남김 (시각·세션·grant 번호·종류·누른 사람·허용 시각·명령. 명령은 도구 입력 원문을 자르지 않고 비밀값 모양만 가려 JSON 글자로 — 줄바꿈·heredoc 본문도 한 줄 안에). **기록을 못 남기면 자동 허용하지 않고** 평소 확인 창으로 감. 사용자는 채널 `/grant log` 로 최근 기록을 봄.
@@ -97,7 +107,9 @@ PermissionRequest 기록 없이 알림만 오면(무슨 일인지 모름) 버튼
 - 에이전트 명령·MCP 도구로 만들거나 늘리거나 읽는 길은 없음. 표는 stoner 데이터 보호(`guard.self_protect`) 안이고 `stoner query` 로 읽을 수 있는 표(`query.TABLES`)에 없음. 자동 허용 사유(에이전트에게 보임)에도 종류·누른 사람을 싣지 않음. 에이전트가 쓸 수 있는 것은 끄기(`stoner grant --clear [세션]`)뿐
 - 버튼을 달지 않음·받지 않음: 위험 분류(작업 폴더 안 편집 판정 뒤)·잘린 명령, dispatcher 세션, 보호 중인 세션(다른 사람·relay 요청), `remote_grant off`, 종류를 못 정하는 것
 - 종류 (`grant.category`) — **쓰기 효과가 없는 Bash 만**, 위 '작업 폴더 안 편집' 과 같은 판정(`confine.scan`)을 지나고 쓰는 조각(쓰기 명령·`sed -i`·`>` 리다이렉트)이 하나도 없을 때
-  - Bash(읽기만): 명령 이름 묶음. `git` 은 하위 명령까지 — 검사(`readonly._git`)와 같은 해석(`readonly.git_sub`: `-C 폴더`·`--no-pager` 를 건너뜀). 파이프 뒤 `grep`·`head` 같은 짧은 읽기 명령과 `cd` 는 뺌. 새 명령도 쓰기 없이 같은 판정을 지나고 묶음이 허용한 묶음 안에 들면 같은 종류 (`git diff · git status` 허용은 `git status` 도 덮음, `git log` 허용은 `git log > f` 를 덮지 않음)
+  - Bash(읽기만): 명령 이름 묶음. `git` 은 하위 명령까지 — 검사(`readonly._git`)와 같은 해석(`readonly.git_sub`: `-C 폴더`·`--no-pager` 를 건너뜀). 파이프 뒤 `grep`·`head` 같은 짧은 읽기 명령과 `cd` 는 뺌. 새 명령도 쓰기 없이 같은 판정을 지나고 묶음이 허용한 묶음 안에 들면 같은 종류 (`git log · git show` 허용은 `git show` 도 덮음, `git log` 허용은 `git log > f` 를 덮지 않음)
+  - 읽는 곳도 그 worktree 안만: 도는 폴더(`cd` 뒤)·`git -C` 폴더·옵션이 아닌 인자·`--opt=값`·`<` 입력이 모두 그 안 (`confine.scan` 이 조각마다 알려 줌. 2단계 일반 버튼은 사람이 보므로 밖 읽기도 됨). 허용 행에 판정한 worktree(`remote_grant.root`, 확인 기록은 `remote_ask.grant_root`)를 남기고, 쓸 때 지금 cwd 의 worktree 가 같아야 덮음
+  - git 색인(`.git/index`)을 고쳐 쓸 수 있는 것은 뺌: `git status` 는 `git --no-optional-locks status` 꼴만, `git diff`·`git describe` 는 늘 (선택 잠금을 따르는지 확실하지 않음)
   - 줄 수 없음: 쓰기 전부(파일 도구 편집·쓰는 Bash — 검사와 실행 사이에 링크·폴더가 바뀌어도 실행 시점에 경로를 강제할 수 없음. 2단계 일반 버튼으로 매번 사람이 봄), 코드를 실행하는 것(`uv run`·`pytest`·`make`·`npm`·인터프리터 — 그 코드가 무엇을 할지 모름), WebFetch(같은 호스트라도 경로·질의로 내보낼 수 있음), MCP 도구(같은 도구라도 인자마다 효과가 다름), stoner 를 부르는 명령, 돈·거래 낱말
 - 쓸 때도 다시 판정: 보호 중인 세션·dispatcher·stoner 보호에 걸림·위험 분류·1500자 넘는 명령이면 허용이 있어도 평소대로 확인
 - 이어진 세션: `continued_in` 을 끝까지 따라간 모든 ID 의 허용을 봄 (`store.session_chain`·Rust `CHAIN` 모두 64단계까지)
@@ -194,7 +206,7 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | 에이전트 | PermissionRequest hook 결정 | 자리 비움에서 답하는 길 |
 |---|---|---|
 | Claude Code 2.1.319 (대화형) | 읽기는 하지만 **따르지 않음** (allow·deny 모두 확인 창이 그대로) | 바로 보내고 버튼 → 터미널 키 입력. 만료·위험 작업은 listen 이 Esc. cmux 탭·herdr pane·Orca 터미널 중 하나 필요 |
-| Codex 0.166 (TUI) | **따름** (allow → 바로 실행, deny → "Blocked by hook" + 사유) | hook 이 Telegram 답을 기다렸다가 allow/deny 를 돌려줌. 탭 불필요 |
+| Codex 0.166 (TUI) | **따름** (allow → 바로 실행, deny → "Blocked by hook" + 사유) | hook 이 Telegram 답을 기다렸다가 allow/deny 를 돌려줌. 탭 불필요. **지금은 꺼짐** — 승인 저장소를 믿을 수 있을 때만 (위 승인 저장소 신뢰), 그 전에는 위험·잘림 거부만 하고 Codex 확인 창 |
 | Codex (ChatGPT 앱 안) | 같은 바이너리·같은 hooks.json 이라 따를 것으로 봄 (앱 화면은 직접 확인 못 함) | 위와 같음 |
 
 - Codex hook 입력은 Claude 와 같은 모양 (`tool_name: "Bash"`, `tool_input.command·description`)
@@ -212,14 +224,14 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
 | `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |
-| `remote_grant` | on | off 면 '같은 종류 허용' 버튼을 달지 않고 남은 허용도 쓰지 않음 |
+| `remote_grant` | on | off 면 '같은 종류 허용' 버튼을 달지 않고 남은 허용도 쓰지 않음 (지금은 승인 저장소 신뢰가 꺼져 있어 on 이어도 꺼짐) |
 | `remote_grant_min` | 30 | '같은 종류 허용' 시간 (분, 1~30) |
 
 ## 저장
 
 `remote_ask` 테이블 (`store.py`). state: recorded → queued → (forwarded →) sent → done | stale | expired | failed. 7일 지난 기록은 지운다.
 dispatcher 중계: `forwarded_at`·`forward_msg`(dispatcher 에 넘긴 메시지), `ask_msg`(버튼을 붙일 dispatcher 채널 글).
-`grant_kind`: '같은 종류 허용' 버튼을 달 수 있으면 그 종류. `remote_grant`: 사용자가 준 허용 (세션·종류·누른 사람·token·만료·끈 시각).
+`grant_kind`·`grant_root`: '같은 종류 허용' 버튼을 달 수 있으면 그 종류와 판정한 worktree. `remote_grant`: 사용자가 준 허용 (세션·종류·누른 사람·token·만료·끈 시각·worktree).
 
 ## 범위 밖 (v1)
 
