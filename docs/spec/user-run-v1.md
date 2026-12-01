@@ -62,10 +62,14 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 
 승인 글 머리에 stoner 가 명령 글자만 보고 만든 요약을 붙인다. 에이전트가 쓴 설명·요약은 쓰지 않는다 (승인을 받으려는 쪽이 쓴 글).
 
-- 무엇: `shellscan` 으로 실제 실행되는 부분(메시지 본문·따옴표 글·파일로 쓰는 heredoc 제외)의 명령 이름 (`git push`·`rm`·`sudo` …, 8개까지)
-- 영향: `remote.DANGER` 분류 전부 + 네트워크·파일 쓰기·다른 셸/언어 실행. 항목마다 되돌릴 수 있는지 한 줄
-- 위험도: 영향 중 가장 높은 것 — 🔴 높음(삭제·강제·권한·설정 변경·인터넷 코드 실행·다른 셸/언어 실행·이름을 알 수 없는 명령) · 🟡 중간(push·비밀값·종료·네트워크·파일 쓰기, 그리고 읽기 전용 목록 밖의 모르는 명령) · 🟢 낮음(확실한 읽기 전용만). `#!` 실행기가 셸이 아니면 셸 낱말로만 본다고 적고 최소 중간
-- 우회 대비: 경로를 붙인 명령은 끝 이름으로(`/bin/rm` → `rm`), `\rm`·`r''m` 처럼 따옴표·역슬래시를 벗긴 낱말로도 판정. 명령 자리에 변수·`$'…'`·`$(…)`·`` ` `` 가 오면 "명령 이름을 글자로 알 수 없음" (높음). 셸·인터프리터 이름(`bash`·`dash`·`fish`·`python3`·`node`·`npx`·`uvx`·`make`·`pytest`·`source` …)이 명령 자리에 오면 인자·stdin·heredoc 과 상관없이 "다른 셸·언어 실행" (높음). `trash`·`docker … prune/rm`·`kubectl delete`·SQL `update … set`·`find -exec/-delete` 는 삭제, `stoner config set`·`git config` 는 설정 변경
+- 무엇: `shellscan.lex` 로 나눈 실제 명령의 이름 (`git push`·`rm`·`sudo` …, 8개까지). 주석·echo/printf 글·파일로 쓰는 heredoc 글·셸 내장과 문법 낱말(`set`·`export`·`for`·`case`·`[ ]` …)·변수 대입·검색어(`grep rm` 의 `rm`)는 명령이 아님
+- 영향: `remote.DANGER` 분류 + 네트워크·파일 쓰기·다른 셸/언어 실행 등. 항목마다 되돌릴 수 있는지 한 줄
+- 위험도: 영향 중 가장 높은 것. 늘 높음이면 아무도 안 읽으므로 높음은 정말 위험한 것만
+  - 🔴 높음: 임시 폴더(`/tmp`·`/private/tmp`·`$TMPDIR`) 밖 삭제 · force push·`--hard`·`--no-verify`·이력 덮어쓰기(`filter-repo` 등) · `gh pr merge`·저장소 관리(`gh repo edit/delete`·secret …) · sudo·launchctl·crontab 등 시스템 · `~/.stoner`·`~/.ssh`·`~/.claude`·`~/.codex`·LaunchAgents·셸 rc 같은 중요 파일 쓰기 · `stoner config set`·`guard --off`·`install` · 비밀값 · 받은 코드 실행(`curl | sh`·`npx`) · 안을 못 보는 셸·다른 언어 실행 · 이름을 알 수 없는 명령 · 운영 서버 ssh · 거래·출금·송금
+  - 🟡 중간: 보통 쓰기·push · 네트워크 · nohup·`&` · 안이 보이는 `sh -c '…'` · 테스트·빌드(`pytest`·`uv run`·`make`) · `cmux send`·탭 닫기 · `stoner update`·`send`·`close` 등 · chmod · 임시 폴더 안 삭제 · 규칙 목록에 없는 프로그램 (이것만으로는 높음이 아님)
+  - 🟢 낮음: 읽기 전용 (git·gh 조회 포함) · `cmux read-screen`·`send-key` 승인 묶음 · `stoner status`·`inbox`·`update --check` 같은 조회
+  - `#!` 실행기가 셸이 아니면 셸 낱말로만 본다고 적고 최소 중간
+- 우회 대비: 경로를 붙인 명령은 끝 이름으로(`/bin/rm` → `rm`), `\rm`·`r''m` 처럼 따옴표·역슬래시를 벗긴 낱말로도 판정. 명령 자리에 변수·`$'…'`·`$(…)`·`` ` `` 가 오면 "명령 이름을 글자로 알 수 없음" (높음). `sh -c '…'`·`bash <<EOF` 처럼 셸 코드가 글자로 보이면 그 안의 명령을 나눠 같은 규칙으로 판정 (중간 이상). 셸이 파일·표준 입력·변수로 코드를 받거나(`bash x.sh`·`./x.sh`·`curl | sh`·`sh -s`) 다른 언어(`python3`·`node`·`npx`·`uvx`·`source`·`xargs` …)가 명령 자리에 오면 "다른 셸·언어 실행" (높음). `trash`·`docker … prune/rm`·`kubectl delete`·SQL `update … set`·`find -exec/-delete` 는 삭제, `stoner config set`·`git config` 는 설정 변경. 따옴표 대입·배열·here-string·산술이 있어도 파싱을 포기하지 않음 (예전엔 원문 전체를 판정해 주석까지 걸림)
 - 규칙이라 빠진 것이 있을 수 있다고 글에 적고("규칙에 걸린 것 없음 — 규칙은 일부만 봄"), 원문은 늘 함께 보여 준다
 
 ### 버튼 (`run_buttons`, 기본 on)

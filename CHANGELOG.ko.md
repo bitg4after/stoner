@@ -33,6 +33,8 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- `/run`·권한 승인 카드의 위험도가 거의 늘 '높음'이던 것을 의미 있게 고침. 높음은 정말 위험한 것만: 임시 폴더 밖 삭제·force push·`reset --hard`·이력 덮어쓰기·PR merge·저장소 관리·sudo·launchd·stoner·ssh·에이전트 설정·launchd 파일 쓰기·비밀값·받은 코드 실행·안을 못 보는 셸·다른 언어 실행·이름을 알 수 없는 명령·운영 서버 ssh·거래·송금. 중간은 보통 쓰기·네트워크·뒤에서 도는 작업·안이 보이는 `sh -c`·테스트 실행·`cmux send`·`stoner update`·`send`·`close`. 낮음은 읽기만 하는 것과 cmux 키 누르기 승인 묶음. 모르는 프로그램은 그대로 알리고 설명하지만 그것만으로는 중간. 명령 낱말은 셸 파서로 나눠서 주석·echo/printf 글·파일로 쓰는 heredoc 글·셸 내장(`set`·`export`·`for`·`[ ]` …)·변수 대입·검색어를 명령으로 세지 않음
+- 셸 파싱(`shellscan`)이 따옴표 대입(`LOG="$HOME/x"`)·배열(`A=(…)`)·here-string(`<<<"$x"`)·산술(`$((…))`) 하나 때문에 읽기를 포기하지 않음. 예전엔 그때 주석·파일로 쓰는 글까지 원문 전체를 판정해서, 주석이나 쓰는 파일에만 있는 `~/.stoner`·`stoner query` 로 guard 가 확인을 물었음. 인터프리터가 실행하는 코드는 그대로 전부 판정
 - `stoner install-mcp --codex-approve` (`--codex-approve-readonly` 의 새 이름, 옛 이름도 됨)가 stoner 가 이미 등록돼 있어도 빠진 Codex 도구 승인(MCP 작업 세션 변경 뒤의 `send`·`ack`)만 더함. 여러 번 실행해도 같고 `--dry-run` 도 됨. 플래그 없이 터미널이 아닌 곳(`/run` 등)에서 돌리면 전에는 승인 질문을 조용히 건너뛰었는데, 이제 빠진 도구와 추가하는 플래그를 알려 줌
 - 턴 중인 Codex 세션에 온 답장이 묻히지 않음. 전에는 cmux agent 알림으로 보내고 '전달됨' 으로 기록했는데 Codex 는 그 알림을 읽지 않아서 `PostToolUse` 주입도 턴 끝의 `codex queue` 도 그 메시지를 건너뜀. 이제 프롬프트 hook 이 도는 Codex 는 그런 메시지를 그대로 두고, Codex `Stop` hook 이 바로 `stoner deliver` 를 띄워 턴이 끝나면 `codex queue` 로 전달
 - 넘겨받은 일이 열려 있는 작업 세션이 터미널에 질문을 남기고 턴을 끝내면 (Codex `Stop` 의 `last_assistant_message` 가 `?`·`까요` 로 끝남) 그 질문(끝 400자)을 handoff 발신자에게 회신으로 보냄. 같은 턴에 그 발신자에게 이미 회신했으면 보내지 않음

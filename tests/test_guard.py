@@ -789,3 +789,21 @@ def test_continued_dispatcher_is_dispatcher():
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp-old', ?)", (now,))
     assert guard.is_dispatcher(conn, "disp-new") and guard.is_dispatcher(conn, "disp-old")
     assert not guard.is_dispatcher(conn, "other")
+
+
+def test_self_protect_ignores_stoner_words_in_comments_and_written_text(monkeypatch, tmp_path):
+    """주석·heredoc 으로 파일에 쓰는 글 속 ~/.stoner·stoner query 는 실행되지 않음 → 확인 안 함.
+    예전에는 따옴표 대입(LOG="…")·here-string(<<<)·산술($((…))) 하나만 있어도 shellscan 이 읽기를 포기하고
+    원문 전체(주석·글 포함)를 판정해서 소스 편집이 몇 시간씩 확인 창에 멈춤. 인터프리터가 실행하는 글은 그대로 판정."""
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / ".stoner"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / ".stoner/data/stoner.db"))
+    store.connect().close()
+    home = store.stoner_home()
+    script = (f'LOG="/private/tmp/x-$(date +%s).log"  # {home} 는 건드리지 않음 (stoner query 도 안 씀)\n'
+              f'n=$(( 1 + 2 ))\nread -r a b <<<"$LOG"\n'
+              f"cat > /private/tmp/notes.md <<'EOF'\n{home}/stoner.db 는 stoner query 로만 읽음\nEOF\n"
+              f'echo "done: {home}" >> "$LOG"')
+    assert guard.self_protect("Bash", {"command": script}, "/private/tmp") is None
+    for command in [script + f"\ncat {home}/stoner.db", f"python3 - <<'EOF'\nopen('{home}/stoner.db')\nEOF",
+                    f'X="ok"; sqlite3 {home}/data/stoner.db "select 1"']:
+        assert guard.self_protect("Bash", {"command": command}, "/private/tmp"), command

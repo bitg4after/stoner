@@ -203,3 +203,28 @@ def test_search_pattern_with_space_still_counts_as_a_path_for_other_checks():
     command = 'grep -rn "stoner config set" "my dir/.env"'
     assert "my dir/.env" in shellscan.executed(command).text
     assert "stoner config set" not in shellscan.executed(command).command_text
+
+
+# --- 대입·배열·here-string·산술: 읽지 못해 전체를 판정하던 것 (주석·echo 글까지 걸림) ---
+
+def _text(command):
+    return shellscan.executed(command, strict=True).text
+
+
+def test_quoted_assignment_is_an_assignment_not_a_command():
+    text = _text('LOG="$HOME/x-$(date +%s).log"  # stoner query 를 쓰지 않음\necho "stoner config set 은 안 함: $LOG"')
+    assert "stoner query" not in text and "config set" not in text and "date" in text
+    assert _text('"X"=1 ls').startswith("X=1")  # 이름이 따옴표면 대입 아님 (명령 이름)
+    assert "rm -rf y" in _text('X="$(rm -rf y)"')  # 값 속 명령 치환은 실행됨
+
+
+def test_array_assignment_and_here_string():
+    text = _text('A=("a|b" "$(rm -rf y)")\nfor r in "${A[@]}"; do\n  IFS="|" read -r x z <<<"$r"\n'
+                 '  echo "stoner query 는 안 씀 $x"\ndone\nls')
+    assert "rm -rf y" in text and "\nls\n" in text  # here-string 뒤 줄을 heredoc 본문으로 먹지 않음
+    assert "stoner query" not in text and "a|b" not in text  # echo 글·배열 값은 명령이 아님
+
+
+def test_arithmetic_is_a_value_not_a_command():
+    assert "rm" in _text("n=$(( $(rm -rf y | wc -l) + 1 ))")
+    assert shellscan.executed("echo $((a / 1024))").exec_texts == []
