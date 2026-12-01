@@ -1769,6 +1769,7 @@ def test_batch_approves_low_and_medium_and_runs_scripts_one_by_one(benv, monkeyp
     m, r = press(env, data, ext)
     assert isinstance(r.run, userrun.Pin) and r.run.id == a and "줄 섬" in r.edit and "따로 승인" in r.edit
     assert [row(env, x)["state"] for x in (a, b, h)] == ["running", "announced", "announced"]
+    assert "2건" in r.callback  # 시작 1 + 줄 섬 1 (높음은 안 셈)
     audit = [json.loads(p) for (p,) in env.conn.execute("SELECT payload FROM event_log WHERE kind = 'approval_batch'")]
     assert sorted(e["ref"] for e in audit) == sorted([a, b, h]) and {e["approved_by"] for e in audit} == {f"telegram:{OWNER}"}
     assert press(env, data, ext, n=71)[1].run is None  # 1회용
@@ -1871,9 +1872,30 @@ def test_batch_includes_channel_permission_buttons(benv, monkeypatch):
         return "✅ 허용함", "원래 글\n\n✅ 허용함"
     monkeypatch.setattr(remote, "_answer", fake_answer)
     _, r = press(env, data, ext)
-    assert calls == [("tok1", "y")] and "허용함" in r.edit
+    assert calls == [("tok1", "y")] and "허용함" in r.edit and "2건" in r.callback
     batch_flush(env, now=T0 + 2)
     assert (DM, f"{DM}:5", "원래 글\n\n✅ 허용함") in env.ch.edits  # 개별 버튼 글도 고침
+
+
+def test_batch_count_excludes_prompts_not_actually_answered(benv, monkeypatch):
+    from stoner import remote
+    env = benv
+    register(env, script(env, "a.sh"))
+    with env.conn:
+        env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
+                         "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
+                         "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+
+    def no_dialog(conn, row, choice, now):  # 화면에 창이 없어 키를 안 넣음
+        conn.execute("UPDATE remote_ask SET state = 'stale', answer = ? WHERE token = ?", (choice, row["token"]))
+        return "화면에 확인 창이 없음", "원래 글\n\n화면에 확인 창이 없음"
+    monkeypatch.setattr(remote, "_answer", no_dialog)
+    _, r = press(env, data, ext)
+    assert "1건" in r.callback and "화면에 확인 창이 없음" in r.edit
 
 
 def test_pending_reposts_batch_card(benv):

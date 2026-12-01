@@ -126,7 +126,10 @@ def items(conn, cfg, now: float) -> list[Item]:
                 and p.channel == cfg.channel and p.thread_ref == cfg.chat]
         asks = [a for a in runask._asks.values()
                 if a.external_id and a.expires_at > now and a.channel == cfg.channel and a.thread_ref == cfg.chat]
-    for p in sorted(pins, key=lambda p: p.id):
+    created = {r[0]: (r[1], r[2]) for r in conn.execute(
+        f"SELECT id, created_at, rowid FROM user_run WHERE id IN ({','.join('?' * len(pins))})", [p.id for p in pins])}
+    # 등록 순서 = 실행 순서 (같은 시각이면 넣은 순서 rowid)
+    for p in sorted(pins, key=lambda p: created.get(p.id, (float("inf"), 0))):
         level = runsummary.HIGH if p.armed else p.level
         out.append(Item("run", p.id, level, f"#{p.id} `{userrun._plain(p.path)}`"))
     for a in asks:
@@ -256,12 +259,14 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
     userrun._log(f"batch {card.id} 승인: {approver} ({m.external_id}) {len(card.items)}건")
     claim, lines, done = None, [], 0
     for item in card.items:
+        ok = False  # 실제로 시작·줄 세움·허용됨 (결과 글의 '처리' 개수)
         if item.level == runsummary.HIGH:
             result = t("⏭ 높음 — 따로 승인")
         elif item.kind == "run":
             result = _run(conn, m, cfg, card, item, approver, now)
             if isinstance(result, userrun.Pin):
                 claim, result = result, t("▶️ 실행 시작")
+            ok = not result.startswith("⏭")
         elif item.kind == "risky":
             with _lock():
                 ask = runask._asks.pop(item.ref, None)
@@ -278,8 +283,10 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
                 if edit and row.get("external_id") and row.get("thread_ref"):
                     with _lock():
                         _edits.append((row["thread_ref"], row["external_id"], edit))
-        if not result.startswith("⏭"):
-            done += 1
+        if item.kind in ("risky", "ask") and not result.startswith("⏭"):
+            got = conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (item.ref,)).fetchone()
+            ok = bool(got) and tuple(got) == ("done", "y")  # 화면에 창 없음·키 입력 실패·만료는 처리로 안 셈
+        done += ok
         _audit(conn, now, card, item, approver, m.external_id, result)
         lines.append(f"{t(_ICON[item.level])} · {item.label} — {result}")
     text = "\n".join([t("📦 묶음 승인 결과 ({who})", who=approver), "", *lines])
@@ -289,21 +296,22 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
 def _run(conn, m, cfg, card: Card, item: Item, approver: str, now: float):
     """실행 요청 하나: 자리가 비었으면 바로 시작 (Pin 을 돌려줌), 아니면 줄 세움. 못 하면 이유 글."""
     from stoner import userrun
+    # 자리 확인과 시작을 한 잠금 안에서 (userrun._lock 은 RLock, begin 도 같은 잠금): 그 사이 다른 실행이 끼어들어
+    # '진행 중' 으로 건너뛰는 일 없이, 자리가 차 있으면 늘 줄에 섬
     with _lock():
         pin = userrun._pins.get(item.ref)
         if pin is None or pin.expires_at <= now or pin.armed:
             return t("⏭ 이미 처리됐거나 만료됨")
-        busy = userrun._slot is not None
-        if busy:
+        if userrun._slot is not None:
             _queue.append((pin.id, approver, m.external_id, card.id))
             if pin.external_id:
                 _edits.append((pin.thread_ref, pin.external_id, t("📦 묶음 승인 — 차례를 기다림 (앞 실행이 끝나면 시작)")))
             pin.nonce = None  # 개별 버튼은 내림 (코드 입력은 그대로 받음)
             return t("⏳ 줄 섬 — 앞 실행이 끝나면 시작")
-    if why := userrun.begin(conn, pin, m.channel, cfg.chat, approver, m.external_id, now, via="batch", batch=card.id):
-        return f"⏭ {why}"
-    if pin.external_id:
-        with _lock():
+        if why := userrun.begin(conn, pin, m.channel, cfg.chat, approver, m.external_id, now, via="batch",
+                                batch=card.id):
+            return f"⏭ {why}"
+        if pin.external_id:
             _edits.append((pin.thread_ref, pin.external_id, t("📦 묶음 승인으로 처리됨: {result}", result=t("▶️ 실행 시작"))))
     return pin
 
