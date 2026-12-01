@@ -557,7 +557,7 @@ def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
         conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')", (SID, NOW - 40))
         conn.execute("UPDATE agent_session SET pid = 999999 WHERE session_id = ?", (SID,))  # 죽은 프로세스
     row_ = tasks.board(conn, NOW)[0][0]
-    assert row_.shown_state == "working" and row_.owner_ended
+    assert row_.shown_state == tasks.OWNER_ENDED and row_.owner_ended
     with conn:
         store.reconcile_sessions(conn, agents.LiveSessions({}, {"claude"}), NOW)
     assert conn.execute("SELECT COUNT(*) FROM session_wait").fetchone() == (0,)

@@ -284,6 +284,7 @@ _EN = {
     "다음 할 일 한 줄 (빈 글자면 지움)": "next step, one line (empty clears it)",
     "맡은 세션 ID": "owning session ID",
     "add: 원 채널 메시지 ID": "add: source channel message ID",
+    "이 handoff 의 ack·답장을 따라가게 연결 (add 기본 맡은 세션: 받은 세션)": "follow this handoff's acks and replies (add default owner: its recipient)",
 }
 t = i18n.translator(_EN)
 
@@ -469,12 +470,13 @@ def cmd_task(args: argparse.Namespace) -> None:
         with conn:
             if args.action == "set":
                 task = tasks.update(conn, args.id, now, state=args.state, next_step=args.next, owner=args.owner,
-                                    title=args.title, caller=_current_session(None))
+                                    title=args.title, caller=_current_session(None), handoff=args.handoff)
                 print(f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else ""))
                 return
             if args.action == "add":
                 tid = tasks.add(conn, " ".join(args.words), now, owner=args.owner or _current_session(None),
-                                state=args.state or "working", next_step=args.next, source_id=args.source)
+                                state=args.state or "working", next_step=args.next, source_id=args.source,
+                                handoff_id=args.handoff)
                 print(f"#{tid}")
                 return
     except (KeyError, ValueError) as e:
@@ -872,6 +874,7 @@ def main() -> None:
     task_p.add_argument("--owner", help=t("맡은 세션 ID"))
     task_p.add_argument("--title")
     task_p.add_argument("--source", metavar="MSG_ID", help=t("add: 원 채널 메시지 ID"))
+    task_p.add_argument("--handoff", metavar="MSG_ID", help=t("이 handoff 의 ack·답장을 따라가게 연결 (add 기본 맡은 세션: 받은 세션)"))
     task_p.add_argument("--json", action="store_true")
     log_p = sub.add_parser("log", help=t("이벤트 이력 · 메시지 배달 기록(--msg·--delivery) · stoner 로그(--file)"))
     log_p.add_argument("-n", type=int, default=30)

@@ -578,14 +578,14 @@ def _peer_settings(conn, headers) -> Section:
     return Section(t("설정 › 사람 간 메시지"), items, tab=t("설정"), headers=headers)
 
 
-TASK_FILTERS = (None, *tasks.OPEN_STATES, "done")  # f 로 도는 순서 (None = 전체)
-TASK_ROLE = {"waiting-user": "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
+TASK_FILTERS = (None, *tasks.VIEW_STATES, "done")  # f 로 도는 순서 (None = 전체)
+TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
 
 
 def task_section(conn, now: float, state_filter: str | None = None) -> Section:
     """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
     open_rows, done_rows = tasks.board(conn, now)
-    groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.OPEN_STATES] + [("done", done_rows)]
+    groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.VIEW_STATES] + [("done", done_rows)]
     items = []
     for state, rows in groups:
         if state_filter and state != state_filter:

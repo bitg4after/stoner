@@ -253,5 +253,9 @@
   "mcp.task_source": {
     "ko": "add: 원 채널 메시지 ID",
     "en": "add: source channel message ID"
+  },
+  "mcp.task_handoff": {
+    "ko": "이 handoff 의 ack·답장을 따라가게 연결 (add 기본 맡은 세션: 받은 세션)",
+    "en": "follow this handoff's acks and replies (add default owner: its recipient)"
   }
 }
