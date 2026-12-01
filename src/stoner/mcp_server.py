@@ -51,10 +51,42 @@ def _tag_new_notice(conn, spec: str | None) -> str:
     return "\n" + tags.new_notice(conn, tags.parse_new(spec)[0]) if spec else ""
 
 
+ROUTINE_FIELDS = {
+    "send": {"body", "to", "reply_to", "kind", "subject", "ticket", "refs", "tags"},
+    "memo": {"body", "kind", "ticket"},
+    "memo_edit": {"id", "body", "kind"},
+    "memo_done": {"id", "undo"},
+    "tag": {"action", "tags", "ticket", "task", "name"},
+    "goal": {"action", "name", "key_result", "evidence"},
+}
+
+
+def _routine_operation(conn, request: dict) -> tuple[str, dict]:
+    operation = request.get("operation")
+    arguments = request.get("arguments", {})
+    sender = _session(request)
+    if not sender or not store.session_exists(conn, sender):
+        raise ValueError(t("mcp.session_required"))
+    if not isinstance(operation, str) or operation not in ROUTINE_FIELDS or not isinstance(arguments, dict):
+        raise ValueError(t("mcp.routine_restricted"))
+    if arguments.keys() - ROUTINE_FIELDS[operation]:
+        raise ValueError(t("mcp.routine_restricted"))
+    action = arguments.get("action") or "list"
+    if (operation == "tag" and action not in ("list", "show", "add", "remove")) or (
+            operation == "goal" and action not in ("list", "show", "check")):
+        raise ValueError(t("mcp.routine_restricted"))
+    if operation.startswith("memo") and arguments.get("kind") not in (None, "note", "pending", "done"):
+        raise ValueError(t("mcp.routine_restricted"))
+    return operation, {**arguments, "session": sender}
+
+
 def call(name: str, args: dict) -> str:
     conn = store.connect()
     now = time.time()
     try:
+        routine = name == "routine"
+        if routine:
+            name, args = _routine_operation(conn, args)
         if name == "status":
             from stoner import tasks
             if args.get("ticket"):
@@ -103,7 +135,7 @@ def call(name: str, args: dict) -> str:
                                  evidence=args.get("evidence"))
         if name == "send":
             sender = _session(args) or "user"
-            kind, to = args.get("kind", "event"), args["to"]
+            kind, to = args.get("kind", "event"), args.get("to", "") if routine else args["to"]
             to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
             ticket = args.get("ticket")
             if args.get("reply_to"):
@@ -112,6 +144,8 @@ def call(name: str, args: dict) -> str:
                     return t("mcp.reply_denied", id=args["reply_to"])
                 kind, (to_type, to_value, orig_ticket) = "reply", target
                 ticket = ticket or orig_ticket
+            if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
+                raise ValueError(t("mcp.routine_restricted"))
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -147,6 +181,12 @@ def call(name: str, args: dict) -> str:
             return t("mcp.report_html", path=path) + "\n\n" + digest.render_work_markdown(data)
         if name in ("memo", "memos", "memo_done", "memo_edit"):
             from stoner import memo
+            if routine and name in ("memo_edit", "memo_done"):
+                # Keep the check and the existing memo mutation in the same transaction.
+                conn.execute("BEGIN IMMEDIATE")
+                old = memo.get(conn, int(args["id"]))
+                if old and old.kind == "approved":
+                    raise ValueError(t("mcp.routine_restricted"))
             until = memo.parse_until(args["until"], now) if args.get("until") else None
             fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
             if name == "memo":

@@ -312,6 +312,20 @@ def _stoner(args: list[str]) -> bool:
         return True
     if args[0] in _STONER_READ:
         return True
+    sub, *rest = args
+    if sub == "task":
+        return rest in ([], ["list"], ["--json"], ["list", "--json"], ["--json", "list"])
+    if sub in ("tag", "goal"):
+        return not rest or (len(rest) == 2 and rest[0] == "show" and not rest[1].startswith("-"))
+    if sub == "memo":
+        # Any positional text adds a memo. Consume only values of known read filters.
+        values = iter(rest)
+        for option in values:
+            if option in ("--all", "--by-kind"):
+                continue
+            if option not in ("--search", "--show", "--ticket", "--kind") or next(values, "-").startswith("-"):
+                return False
+        return True
     return args[:2] == ["net", "status"]
 
 

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import store
+from stoner import shared, store
 
 PY = sys.executable
 
@@ -249,6 +249,10 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
                                  tags=["Exp", "#exp", "infra"], session="c1"))
     go("send empty tags", tool("send", body="빈 태그", to="session:c2", tags=[], session="c1"))
     go("send event tags", tool("send", body="x", to="session:c2", tags=["exp"], session="c1"))
+    go("routine internal send", tool("routine", operation="send", session="c1",
+                                     arguments={"body": "internal", "to": "session:c2"}))
+    go("routine external denial", tool("routine", operation="send", session="c1",
+                                       arguments={"body": "blocked", "reply_to": "aaaa0005"}))
     go("tag list", tool("tag"))
     go("tag add", tool("tag", action="add", tags=["a", "B"], ticket="APP-1"))
     go("tag remove", tool("tag", action="remove", tags=["a"], ticket="APP-1"))
@@ -386,7 +390,7 @@ def test_mcp_without_python_reports_clear_error(native_dir, tmp_path):
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=base_env(tmp_path, STONER_PYTHON="/nonexistent/python"), timeout=30)
     first, second = map(json.loads, r.stdout.splitlines())
-    assert len(first["result"]["tools"]) == 14
+    assert [tool["name"] for tool in first["result"]["tools"]] == [tool["name"] for tool in shared.mcp_tools()]
     assert second["error"]["code"] == -32603 and "Python" in second["error"]["message"]
 
 

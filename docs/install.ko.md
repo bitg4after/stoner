@@ -57,7 +57,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner
    - 명령 링크 `~/.local/bin/stoner` 생성
    - **작업 폴더 확인**: 최근 Claude·Codex 세션이 작업한 레포가 가장 많이 모인 폴더를 추정해 보여 줌 → Enter 로 확정 또는 다른 경로 입력. stoner 는 이 폴더 아래 3단계까지 레포를 찾음 (`app/.bare` + `app/main` 같은 묶음 폴더 포함)
    - **Rust 바이너리 빌드**(스캐너·hook·MCP) — Rust 가 없으면 rustup 공식 스크립트로 설치할지 물음
-   - Claude·Codex 에 hook·MCP·스킬 등록 — Codex hook 등록, 스킬 연결, MCP 서버 등록, 읽기 전용 stoner 도구 자동 승인은 각각 동의를 받음. 예전 Python 전용 hook·MCP 명령은 아래 "Rust hook·MCP" 의 명령으로 바꿈
+   - Claude·Codex 에 hook·MCP·스킬 등록 — Codex hook 등록, 스킬 연결, MCP 서버 등록은 각각 동의를 받음. 두 에이전트의 [일상 MCP 권한](#codex-mcp-일상-도구)은 첫 등록 때 적용 대상을 보여 줌. 예전 Python 전용 hook·MCP 명령은 아래 "Rust hook·MCP" 의 명령으로 바꿈
    - (cmux 설치 시) 에이전트의 cmux 명령 중 읽기·탭 이름 바꾸기·알림/표시를 Claude 에서 자동 승인할지 물음 (`~/.claude/settings.json` `permissions.allow`, `stoner uninstall` 이 stoner 가 넣은 규칙만 뺌). 다른 탭에 입력을 넣는 `send`·`send-key`, `agent`, `--command` 로 아무 명령이나 띄울 수 있는 `new-surface`·`new-workspace`·`new-split`·`new-pane`, 아무 URL 을 여는 `open`, `browser`(eval·cookies 등), `close-*`·`rpc` 등은 계속 확인
    - (Codex 가 설치된 경우) workspace-write sandbox 설정의 변경 내용을 보여 주고 적용할지 물음
    - (macOS) **10분마다 sync 등록**할지 물음
@@ -65,9 +65,23 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner
    - 처음 `stoner sync`(worktree·PR·Jira) → 최근 14일 대화 기록 가져오기(세션·worktree·PR) → **레포별 운영 브랜치 확인 화면**
 4. 끝나면 이미 떠 있는 에이전트 세션을 다시 시작 (hook·MCP 가 붙음). `stoner status`·`stoner top` 으로 확인
 
-setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--apply-codex-sandbox`(sandbox 설정 적용에 동의), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일).
+setup 으로 넘길 수 있는 인자: `--root <폴더>`, `--schedule`(묻지 않고 주기 sync 등록), `--apply-codex-sandbox`(sandbox 설정 적용에 동의), `--no-codex-approve`(Codex MCP 최초 등록에서 일상 도구 기본 승인 생략), `--no-claude-approve`(Claude hook 등록 시 일상 도구 승인 생략), `--no-import`(처음 sync·기록 가져오기 건너뜀), `--days N`(가져올 기간, 기본 14일).
 `~/.local/bin` 이 PATH 에 없으면 점검에서 "stoner 명령 (PATH)" 가 ✗ 로 나옴 → 셸 설정에 추가 필요.
 에이전트 프로세스가 떠 있는 동안은 며칠 쉬어도 살아 있는 세션으로 봄 (가져온 세션 포함). Claude Code 는 `~/.claude/sessions/<pid>.json` 의 pid·시작 시각, Codex 는 실행 중인 `codex` 프로세스가 열어 둔 대화 파일(`~/.codex/sessions/**/rollout-*.jsonl`)로 판정. 이 파일들을 못 읽으면 hook 기록(종료 기록 없음 + 기록된 pid 생존)으로 판정. `stoner sync` 가 결과를 DB 에 반영.
+
+## Codex MCP 일상 도구
+
+MCP 최초 등록 화면에는 `status`, `inbox`, `who`, `search`, `memos`, `task`, `ack`, `routine`이 표시됨. 등록에 동의하면 도구별 승인도 한 번에 저장함. 기본 승인을 건너뛰려면 `stoner setup --no-codex-approve`를 사용. 이미 서버가 등록된 경우 setup을 다시 실행해도 승인 설정은 유지함. 새 등록을 읽으려면 Codex를 재시작.
+
+`routine`에는 현재 세션 ID와 작업을 전달함. 세션이나 dispatcher로 내부 메시지·회신(`send`), 일반 메모(`memo`, `memo_edit`, `memo_done`), 태그 조회·붙이기·떼기(`tag`), 목표 조회·근거 체크(`goal`)를 지원함. 외부 메시지, 새 세션 실행, 승인 메모 변경, 태그 정의, 목표 관리는 각각 전용 도구의 기존 승인 흐름을 따름. ACK는 handoff 상태를 갱신하며 연결된 채널의 반응에도 반영될 수 있음.
+
+Codex에서 진단 기록은 기존 셸 정책에 따라 `stoner log`와 `stoner query`로 확인함. 쓰기 작업과 보호 요청은 기존 권한 확인을 따름.
+
+## Claude MCP와 CLI 권한
+
+Claude `PreToolUse` hook 최초 등록 때도 일상 MCP 도구 8개를 보여 주고 동의를 받음. 동의하면 보호 표시가 없고 `fast_read=allow`인 세션에서 hook이 자동 승인함. `stoner setup --no-claude-approve`로 제안을 생략할 수 있음. 기존 Stoner hook의 선택과 Claude의 사용자·관리형 ask/deny 규칙은 그대로 적용됨.
+
+Claude의 `fast_read`는 기존 status·search·log·query 외에 지원되는 할 일·태그·목표·메모 CLI 조회 형태도 인식함. 일상 업데이트와 내부 회신은 MCP를 사용. 보호된 CLI 작업에는 기존 Claude 권한이 적용됨.
 
 ## Codex workspace-write sandbox
 

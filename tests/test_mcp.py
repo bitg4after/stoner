@@ -31,7 +31,7 @@ def test_initialize_and_list():
     assert init["result"]["serverInfo"]["name"] == "stoner"
     names = {t["name"] for t in mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]}
     assert names == {"status", "who", "tag", "goal", "send", "inbox", "ack", "report", "memo", "memos", "memo_done", "memo_edit",
-                     "search", "task", "bug_draft"}
+                     "search", "task", "bug_draft", "routine"}
     assert mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
 
 
@@ -54,6 +54,87 @@ def test_handoff_roundtrip(db):
 def test_unknown_tool_is_error():
     resp = mcp_server.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "nope"}})
     assert resp["error"]["code"] == -32602
+
+
+def routine(operation, **arguments):
+    return mcp_server.handle({"id": 1, "method": "tools/call", "params": {
+        "name": "routine", "arguments": {"operation": operation, "arguments": arguments, "session": "c1"},
+    }})["result"]
+
+
+def test_routine_internal_send_and_reply(db):
+    sent = routine("send", to="session:c2", body="internal")
+    assert not sent["isError"]
+    message_id = sent["content"][0]["text"].split("#")[1].split()[0]
+    response = mcp_server.call("routine", {"operation": "send", "session": "c2",
+                                          "arguments": {"reply_to": message_id, "body": "internal reply"}})
+    assert response.startswith("보냄")
+    with store.connect() as conn:
+        assert conn.execute("SELECT to_type, to_value, body FROM message WHERE reply_to = ?", (message_id,)).fetchone() == (
+            "session", "c1", "internal reply")
+
+
+@pytest.mark.parametrize("to", ["channel:telegram", "user:someone", "net:external", "new", "broadcast"])
+def test_routine_send_denies_noninternal_destinations(db, to):
+    assert routine("send", to=to, body="blocked")["isError"]
+    with store.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM message WHERE body = 'blocked'").fetchone()
+
+
+def test_routine_send_denies_reply_to_external_channel(db):
+    from stoner import mailbox
+
+    with store.connect() as conn:
+        external = mailbox.send(conn, kind="event", sender="external:telegram", to_type="session", to_value="c1",
+                                body="request", now=10.0, external_ok=True)
+    assert routine("send", to="session:c2", reply_to=external, body="blocked")["isError"]
+    with store.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM message WHERE reply_to = ?", (external,)).fetchone()
+
+
+def test_routine_reuses_tag_assignment_and_goal_check(db):
+    from stoner import goals, tasks
+
+    with store.connect() as conn:
+        goals.add(conn, "rollout-checklist", "Ship the release", "2099-12-31", ["Verify tests"], 10.0)
+        task = str(tasks.add(conn, "Release work", 10.0, owner="c1"))
+
+    assert not routine("tag", action="list")["isError"]
+    assert not routine("tag", action="show", name="rollout-checklist")["isError"]
+    assert not routine("tag", action="add", tags=["rollout-checklist"], task=task)["isError"]
+    assert not routine("tag", action="remove", tags=["rollout-checklist"], task=task)["isError"]
+    assert not routine("goal", action="show", name="rollout-checklist")["isError"]
+    assert not routine("goal", action="check", name="rollout-checklist", key_result=1, evidence="Test output")["isError"]
+    with store.connect() as conn:
+        goal = goals.get(conn, "rollout-checklist")
+        assert goal["state"] == "open"
+        assert goal["krs"][0]["evidence"] == "Test output"
+
+
+def test_routine_memo_only_changes_ordinary_memos(db):
+    saved = routine("memo", body="ordinary memo", kind="pending")
+    assert not saved["isError"]
+    memo_id = int(saved["content"][0]["text"].split("#")[1].split()[0])
+    assert not routine("memo_edit", id=memo_id, body="updated")["isError"]
+    assert not routine("memo_done", id=memo_id)["isError"]
+    assert not routine("memo_done", id=memo_id, undo=True)["isError"]
+    with store.connect() as conn:
+        conn.execute("UPDATE memo SET kind = 'approved' WHERE id = ?", (memo_id,))
+    assert routine("memo", body="approval attempt", kind="approved")["isError"]
+    assert routine("memo_edit", id=memo_id, body="blocked", kind="note")["isError"]
+    assert routine("memo_done", id=memo_id)["isError"]
+    with store.connect() as conn:
+        assert conn.execute("SELECT body, kind, done_at FROM memo WHERE id = ?", (memo_id,)).fetchone() == (
+            "updated", "approved", None)
+
+
+@pytest.mark.parametrize(("operation", "action"), [
+    ("tag", "define"), ("tag", "merge"), ("tag", "retire"),
+    ("goal", "add"), ("goal", "set"), ("goal", "done"), ("goal", "drop"),
+    ("report", None), ("query", None),
+])
+def test_routine_rejects_protected_and_unknown_operations(db, operation, action):
+    assert routine(operation, action=action)["isError"]
 
 
 def test_stdio_process(tmp_path):

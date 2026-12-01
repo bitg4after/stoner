@@ -14,14 +14,16 @@ Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령
 (설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
 Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
 import json
+import os
 import re
 import shlex
 import time
 from pathlib import Path
 
-from stoner import i18n, readonly, shellscan, store
+from stoner import i18n, readonly, shared, shellscan, store
 
 _EN = {
+    "일상 stoner MCP 도구": "Routine Stoner MCP tool",
     "차단 (다른 사람의 요청을 받은 세션): {what}": "Blocked (this session received another person's request): {what}",
     "비밀값 읽기": "reading secrets",
     "stoner 데이터 읽기·쓰기": "reading or writing stoner data",
@@ -437,7 +439,7 @@ def decide(tool: str, tool_input: dict, cwd: str | None, session_id: str | None 
     if tool == "Bash":
         command = tool_input.get("command")
         return _bash(command, cwd, session_id, dispatcher) if isinstance(command, str) else None
-    if tool == "mcp__stoner__send" and session_id and tool_input.get("session") not in (None, "", session_id):
+    if tool in _STONER_SEND_TOOLS and session_id and tool_input.get("session") not in (None, "", session_id):
         return DENY, f"{t('발신자 바꾸기')}: session={tool_input.get('session')}"
     paths = [(raw, _norm(raw, cwd)) for raw in _tool_paths(tool_input)]
     if tool in _READ_TOOLS or tool in _WRITE_TOOLS:
@@ -579,9 +581,13 @@ def guarded(conn, session_id: str) -> bool:
     return conn.execute("SELECT 1 FROM session_guard WHERE session_id = ?", (session_id,)).fetchone() is not None
 
 
+_STONER_SEND_TOOLS = {"mcp__stoner__send", "mcp__stoner__routine"}
+_ROUTINE_MCP_TOOLS = {f"mcp__stoner__{name}" for name in shared.ROUTINE_MCP_TOOLS}
+
+
 def _calls_stoner(tool: str, tool_input) -> bool:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    return tool == "mcp__stoner__send" or (tool == "Bash" and isinstance(command, str) and "stoner" in command)
+    return tool in _STONER_SEND_TOOLS or (tool == "Bash" and isinstance(command, str) and "stoner" in command)
 
 
 def check(payload: dict) -> str | None:
@@ -646,6 +652,9 @@ def check(payload: dict) -> str | None:
                                 principles):
         decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
         data = what.startswith(t("stoner 데이터"))
+    elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
+          and tool in _ROUTINE_MCP_TOOLS):
+        decision, reason, data = "allow", t("일상 stoner MCP 도구"), False
     elif grants and isinstance(tool_input, dict):
         from stoner import grant
         hit = grant.match(grants, tool, tool_input, cwd_s, work)

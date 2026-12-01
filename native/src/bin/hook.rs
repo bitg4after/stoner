@@ -589,6 +589,14 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     let Some(session_id) = payload.get("session_id").and_then(Value::as_str) else {
         return Ok(None);
     };
+    if std::env::var("STONER_CLAUDE_ROUTINE").as_deref() == Ok("1")
+        && payload
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.starts_with("mcp__stoner__"))
+    {
+        return Err(Fail::Delegate);
+    }
     let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
         seen.push_str(cwd);

@@ -57,7 +57,7 @@ What `install.sh` does (safe to run again):
    - Creates the command link `~/.local/bin/stoner`
    - **Work folder**: shows the folder holding most of the repos your recent Claude and Codex sessions worked in → press Enter or type another path. stoner looks for repos up to 3 levels under it (including bare-repo folders like `app/.bare` + `app/main`)
    - **Builds the Rust binaries** (scanner, hooks, MCP) — asks to install Rust with the official rustup script if it is missing
-   - Registers hooks, the MCP server and the skill for Claude and Codex — asks separately before changing Codex hooks, linking the Codex skill, registering its MCP server, or allowing read-only stoner tools without approval. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
+   - Registers hooks, the MCP server and the skill for Claude and Codex — asks separately before changing Codex hooks, linking the Codex skill, registering its MCP server. Setup shows the [routine MCP permissions](#codex-mcp-routine-tools) for both agents on first registration. Older Python-only hook and MCP commands are switched to the commands described in "Rust hooks and MCP" below
    - (when cmux is installed) asks whether Claude may auto-approve the agent's cmux read, tab-rename and notify/status commands (`permissions.allow` in `~/.claude/settings.json`; `stoner uninstall` removes only the rules it added). `send`/`send-key` (typing into other tabs), `agent`, `new-surface`/`new-workspace`/`new-split`/`new-pane` (can run any command via `--command`), `open` (any URL), `browser` (eval, cookies…), `close-*`, `rpc` etc. still ask
    - (when Codex is installed) previews workspace-write settings and asks whether to apply them. See [Codex workspace-write sandbox](#codex-workspace-write-sandbox)
    - (macOS) asks whether to **register sync every 10 minutes**
@@ -65,9 +65,23 @@ What `install.sh` does (safe to run again):
    - First `stoner sync` (worktrees, PRs, Jira) → imports the last 14 days of conversations (sessions, worktrees, PRs) → **opens the production-branch screen per repo**
 4. Restart agent sessions that are already running (to pick up the hooks and MCP), then try `stoner status` or `stoner top`
 
-Arguments passed on to setup: `--root <folder>`, `--schedule` (register the periodic sync without asking), `--apply-codex-sandbox` (approve the sandbox change), `--no-import` (skip the first sync and import), `--days N` (import window, default 14).
+Arguments passed on to setup: `--root <folder>`, `--schedule` (register the periodic sync without asking), `--apply-codex-sandbox` (approve the sandbox change), `--no-codex-approve` (omit routine approvals on first Codex MCP registration), `--no-claude-approve` (skip the routine approvals when registering the Claude hook), `--no-import` (skip the first sync and import), `--days N` (import window, default 14).
 If `~/.local/bin` is not on your PATH, the check shows "stoner command (PATH)" as ✗ → add it in your shell config.
 A session is live while its agent process runs, even if it has been idle for days (imported sessions too). Claude Code: the pid and start time in `~/.claude/sessions/<pid>.json`. Codex: the conversation file (`~/.codex/sessions/**/rollout-*.jsonl`) a running `codex` process holds open. If those cannot be read, stoner falls back to the hook record (no end recorded and the recorded pid is alive). `stoner sync` writes the result to the DB.
+
+## Codex MCP routine tools
+
+The first MCP registration preview lists `status`, `inbox`, `who`, `search`, `memos`, `task`, `ack`, and `routine`. Confirming registration saves these per-tool approvals in the same edit. Run `stoner setup --no-codex-approve` to skip the defaults. Repeat setup preserves the approval settings of an already registered server. Restart Codex to load a new registration.
+
+Use `routine` with the current session ID and an operation. It supports internal messages or replies to a session or the dispatcher (`send`), ordinary notes (`memo`, `memo_edit`, `memo_done`), tag reads or assignments (`tag`), and goal reads or evidence checks (`goal`). External messages, new session launches, approval memo changes, tag definitions and goal management stay on their dedicated tools. Normal registration previews leave those tool approval settings alone. An acknowledgment can update a handoff's state and the corresponding channel reaction.
+
+For Codex CLI diagnostics, use `stoner log` or `stoner query` under the existing shell policy. Stoner writes and protected requests go through their existing approval checks.
+
+## Claude MCP and CLI permissions
+
+The first Claude `PreToolUse` hook registration offers the same eight routine MCP tools and lists them before asking for consent. Acceptance enables automatic approval through the hook only in unguarded sessions with `fast_read=allow`. `stoner setup --no-claude-approve` skips the offer. Existing Stoner hooks retain their choice, and Claude permission rules and managed ask/deny controls still apply.
+
+Claude's `fast_read` also recognizes supported task, tag, goal and memo CLI lookups in addition to status, search, log and query. Use MCP for routine updates and internal replies. Protected CLI operations keep Claude's normal permissions.
 
 ## Codex workspace-write sandbox
 
