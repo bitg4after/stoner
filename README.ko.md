@@ -70,7 +70,7 @@ flowchart LR
 |---|---|---|
 | **기록** | 에이전트 hook(`SessionStart`·`UserPromptSubmit`·`PreToolUse`·`PostToolUse`·`Stop` 등)이 세션, 만진 worktree, 만든 PR 을 기록. 세션은 에이전트 프로세스가 떠 있는 동안 살아 있는 것으로 봄 | `hook.py`, `native/src/bin/hook.rs` |
 | **sync** | git·GitHub(`gh`)·Jira(`twg`) 상태를 스냅샷 하나로 모아 DB 에 반영하고 바뀐 점을 이벤트로 남김. launchd 로 10분마다 | `snapshot.py`, `sync.py`, `git_scan.py`, `scanner/` |
-| **우편함** | 세션 사이 메시지: `event`, `handoff`(`submitted → accepted → working → completed`), `reply`. 받는 곳은 세션·티켓·worktree·에이전트·역할·채널. 다음 hook 때 주입하거나, 쉬는 세션을 깨워 전달 (Claude 는 `stoner-wait`, 그 밖은 herdr. `wake_terminal` 을 켜면 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구 입력) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
+| **우편함** | 세션 사이 메시지: `event`, `handoff`(`submitted → accepted → working → completed`), `reply`. 받는 곳은 세션·티켓·worktree·에이전트·역할·채널. 다음 hook 때 주입하거나, 쉬는 세션을 깨워 전달 (Claude 는 `stoner-wait`, 그 밖은 herdr. `wake_terminal`(기본 켜짐)으로 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구 입력, 끄려면 `stoner config set wake_terminal off`) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
 | **메모** | 나중에 할 일·기억할 것. 사용자·세션·채널이 남김. 종류 `pending`·`done`·`approved`, 열린 메모가 붙은 worktree 는 정리하지 않음 | `memo.py` |
 | **채널과 dispatcher** | `stoner listen` 이 Telegram·Slack 을 우편함에 연결. 보낸 말은 *dispatcher* 세션(`role:dispatcher`)이 받아 직접 답하거나, 새 작업 세션을 띄워 넘김(`--to new`). 결과는 같은 스레드로 돌아옴 | `ingress.py`, `channels/`, [ingress v1](docs/spec/ingress-v1.md) |
 | **원격 답변** | 세션이 권한 확인 창·질문에서 멈추면 채널로 버튼과 함께 보내고, 사용자가 누른 대로 답함 | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |

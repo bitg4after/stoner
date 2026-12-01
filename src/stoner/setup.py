@@ -85,6 +85,11 @@ _EN = {
     "없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)":
         "without it work from Slack/Telegram waits until a session takes the dispatcher role (stoner setup suggests one)",
     "listen 상시 실행 (launchd)": "listen always on (launchd)",
+    "쉬는 세션 자동 깨우기 (터미널 자동 입력)": "wake idle sessions (auto typing into the terminal)",
+    "켜짐 · 끄려면 stoner config set wake_terminal off": "on · to turn it off: stoner config set wake_terminal off",
+    "꺼짐: 깨울 대기자가 없는 쉬는 세션은 다음 입력까지 메시지를 못 받음 (켜려면 stoner config set wake_terminal on)":
+        "off: an idle session with no waiter gets messages only at its next input "
+        "(to turn it on: stoner config set wake_terminal on)",
     "없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)":
         "without it keep stoner listen running yourself to get channel messages (stoner install-listen --channel <channel>)",
     "Slack·Telegram 으로 받은 일은 stoner listen 이 dispatcher 세션을 띄워 나눠 줌. 띄울 도구 (설치된 것):":
@@ -156,6 +161,8 @@ def checks() -> list[Check]:
         summarizer = os.environ.get("STONER_SUMMARIZER") or store.get_setting(conn, "summarizer", "")
         dispatcher = store.get_setting(conn, "dispatcher_command", "")
         principles = store.get_setting(conn, "dispatcher_principles", "").strip()
+        from stoner import watchdog
+        wake_terminal = watchdog.terminal_on(conn)
         from stoner.channels.slack import cli as slack_cli
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
     finally:
@@ -212,6 +219,9 @@ def checks() -> list[Check]:
               principles or t("stoner 기본 원칙 (stoner role --principles 로 봄)"), t("off: 원칙 없이 띄움")),
         Check(t("listen 상시 실행 (launchd)"), False, listen_plist.exists(), str(listen_plist),
               t("없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)")),
+        Check(t("쉬는 세션 자동 깨우기 (터미널 자동 입력)"), False, wake_terminal,
+              t("켜짐 · 끄려면 stoner config set wake_terminal off"),
+              t("꺼짐: 깨울 대기자가 없는 쉬는 세션은 다음 입력까지 메시지를 못 받음 (켜려면 stoner config set wake_terminal on)")),
     ]
     if "codex" in agents:
         out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
