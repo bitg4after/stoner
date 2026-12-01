@@ -314,6 +314,27 @@ fn created_prs(payload: &Map<String, Value>, event: &str) -> R<Vec<String>> {
     Ok(last.map(|l| vec![l.to_string()]).unwrap_or_default())
 }
 
+/// agents.env_stack 을 ">" 로 이은 것 (바깥 → 안쪽). cmux 안에서도 GHOSTTY_* 가 잡혀서 cmux 를 먼저 판정
+fn env_stack() -> String {
+    let mut stack: Vec<String> = vec![];
+    if db::env_nonempty("CMUX_WORKSPACE_ID").is_some() {
+        stack.push("cmux".into());
+    } else if db::env_nonempty("GHOSTTY_SURFACE_ID").is_some()
+        || std::env::var("TERM_PROGRAM").is_ok_and(|v| v == "ghostty")
+    {
+        stack.push("ghostty".into());
+    }
+    if std::env::var("HERDR_ENV").is_ok_and(|v| v == "1") {
+        stack.push("herdr".into());
+    }
+    if stack.is_empty() {
+        if let Some(term) = db::env_nonempty("TERM_PROGRAM") {
+            stack.push(term.to_lowercase());
+        }
+    }
+    stack.join(">")
+}
+
 /// hook.handle 중 기록·주입 부분. 첫 기록·되살림이면 쓰기 전에 Delegate
 fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<String>> {
     let session_id = match payload.get("session_id") {
@@ -399,6 +420,13 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if event == "SessionStart" {
+        // store.set_terminal_env: resume 한 세션은 다른 터미널(cmux → Orca 등)에서 열렸을 수 있음 → 지금 값으로 덮어씀
+        tx.execute(
+            "UPDATE agent_session SET env_stack = ?, cmux_surface = ? WHERE session_id = ?",
+            params![env_stack(), db::env_nonempty("CMUX_SURFACE_ID"), session_id],
+        )?;
+    }
     tx.execute(
         "UPDATE agent_session SET last_seen_at = ?, \
          last_prompt_at = CASE WHEN ? THEN ? ELSE last_prompt_at END, \

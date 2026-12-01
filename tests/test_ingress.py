@@ -974,8 +974,8 @@ def test_launcher_names_session_and_cmux_tab(tmp_path, monkeypatch, cmux_tab):
     out = tmp_path / "out"
     subprocess.run(["sh", str(script)], check=True, env={**os.environ, "OUT": str(out), "CMUX_SURFACE_ID": "SURF-1"})
     lines = out.read_text().splitlines()
-    claude = f"claude|--model|opus|--effort|medium|--session-id|abc|--name|it's \"탭\" $HOME|안내"
-    assert lines == ([f"cmux|rename-tab|--surface|SURF-1|--|it's \"탭\" $HOME", claude] if cmux_tab else [claude])
+    claude = "claude|--model|opus|--effort|medium|--session-id|abc|--name|it's \"탭\" $HOME|안내"
+    assert lines == (["cmux|rename-tab|--surface|SURF-1|--|it's \"탭\" $HOME", claude] if cmux_tab else [claude])
 
 
 def test_spawn_passes_name_to_tab_and_claude(tmp_path, monkeypatch):
@@ -1707,6 +1707,41 @@ def test_codex_worker_binds_the_native_thread_before_delivering_handoff(conn, di
     assert store.resolve_session(conn, launch_id) == "actual-codex-thread"
     assert conn.execute("SELECT to_value FROM message WHERE id = ?", (mid,)).fetchone()[0] == "actual-codex-thread"
     assert conn.execute("SELECT session_id FROM spawned_work").fetchall() == [("actual-codex-thread",)]
+
+
+def test_codex_worker_is_named_after_the_handoff_not_codex_auto_title(conn, disp, monkeypatch, capsys, tmp_path):
+    root, spawned = disp
+    send_cli(monkeypatch, capsys, "PR #22 리뷰 반영\n자세한 내용", "--kind", "handoff", "--to", "new", "--engine", "codex")
+    launch_id = spawned[0][1]
+    assert spawned[0][3].startswith("작업: PR #22 리뷰 반영\n\n")  # Codex 자동 제목도 일마다 달라지게
+    prompt = spawned[0][3]
+    assert "MCP `inbox`" in prompt and "`send`(reply_to=" in prompt and "`stoner ack" not in prompt
+    assert "stoner send --reply" not in prompt  # CLI 는 sandbox 안에서 DB 를 써야 해서 Codex 에는 MCP 만
+    assert spawned[0][4] == "PR #22 리뷰 반영"
+    monkeypatch.setenv("STONER_LAUNCH_ID", launch_id)
+    hook.handle("codex", {"session_id": "native-thread", "hook_event_name": "SessionStart",
+                          "cwd": str(root), "source": "startup"}, time.time())
+    title = lambda sid: conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()[0]
+    assert title(launch_id) == title("native-thread") == "PR #22 리뷰 반영"
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex/session_index.jsonl").write_text(
+        json.dumps({"id": "native-thread", "thread_name": "Stoner 작업 세션 처리"}) + "\n"
+        + json.dumps({"id": "user-thread", "thread_name": "사용자가 연 세션"}) + "\n")
+    monkeypatch.setenv("HOME", str(home))
+    with conn:
+        store.insert_session(conn, "user-thread", "codex", None, [], str(root), None, time.time())
+    from stoner import titles
+    monkeypatch.setattr(titles, "_codex", (0.0, {}))
+    titles.refresh(conn)
+    assert title("native-thread") == "PR #22 리뷰 반영"
+    assert title("user-thread") == "사용자가 연 세션"
+
+
+def test_claude_worker_prompt_is_unchanged(conn, disp, monkeypatch, capsys):
+    send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new")
+    assert disp[1][0][3] == ingress.work_prompt()
+    assert conn.execute("SELECT title FROM spawned_work").fetchone()[0] == "조사"
 
 
 def test_worker_launch_reports_profile_in_original_telegram_thread(conn, disp, monkeypatch, capsys):

@@ -1,7 +1,6 @@
 """메시지 배달·깨우기 기록 조회 (trail.py: stoner log --msg · --delivery · --file) 와 로그 비밀값 가림."""
 import re
 import sys
-import time
 
 import pytest
 

@@ -90,13 +90,17 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 - CLI: `stoner tag` (태그별 작업) · `stoner tag add <태그>… [--ticket APP-1]` · `stoner tag rm <태그>… [--ticket APP-1]` (ticket 을 안 주면 지금 worktree 의 작업)
 - MCP: `tag`(action list|add|remove, tags, ticket)
-- handoff 에 `--tag <태그>` (여러 번, MCP send 의 tags): `--ticket` 이 있으면 그 작업에 바로, 없으면 받은 세션이 그 뒤 실제로 작업한 worktree 의 작업에 붙음
+- handoff 에 `--tag <태그>` (여러 번, MCP send 의 tags): `--ticket` 이 있으면 그 작업에 바로, 없으면 받은 세션이 그 뒤 실제로 작업한 worktree 의 작업에 붙음 (그 세션이 다음 handoff 를 받은 뒤 처음 손댄 worktree 는 제외)
+- 자동 태그 (`--tag` 없이도): sync 가 worktree 작업에 레포·브랜치 종류(feat·fix…)·브랜치 주제 앞 두 낱말·PR 번호(`pr-28`), handoff 는 받는 worktree·티켓의 레포, 글·refs 에 나온 레포 이름·GitHub URL·PR 번호, 티켓 키를 붙임. 손으로 준 태그가 앞이고 버리지 않음. 자동 태그는 5개까지, 뗀 태그는 다시 안 붙음
+- dispatcher 는 handoff 마다 주제 태그(`arb`·`report`·`review` 등)를 `--tag` 로 줌
 - 보기: `stoner status --tag <태그>` · MCP `status`/`who` 의 tag · `stoner top` 작업·세션 목록과 작업 상세에 `#태그` 표시
 - 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 stoner 메모로 남김
 
 ## 메시지
 
 MCP 서버(`stoner`)가 등록돼 있으면 `status`·`who`·`send`·`inbox`·`ack` 도구를 써도 됨 (CLI 와 같은 기능). handoff 대상은 `who` 로 찾음.
+
+Codex 는 메시지(`inbox`·`ack`·`send`)를 CLI 대신 MCP 도구로 씀: MCP 서버는 Codex sandbox 밖에서 돌고 이 도구들은 승인 없이 쓰게 등록됨. CLI 는 sandbox 안에서 stoner DB 를 써야 해서 확인 창이 뜰 수 있음. 질문·확인 요청은 터미널에만 쓰지 말고 `send` 회신으로 (dispatcher 는 터미널 글을 못 봄).
 
 받는 사람 정하기:
 - 사용자가 "백오피스 세션", "DP-12 하는 세션" 처럼 말하면 `who`(또는 `stoner status`)로 살아 있는 세션을 보고, 제목·worktree 로 골라 **전체 세션 ID** 로 보냄

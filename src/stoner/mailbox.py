@@ -205,11 +205,16 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
+    if kind == "handoff":  # --tag 를 안 줘도 레포·PR·티켓 태그는 붙음 (손으로 준 태그가 앞, 버리지 않음)
+        names = tag_mod.merge(names, tag_mod.for_message(conn, to_type, to_value, ticket_key, subject, body, refs))
     if names:
         conn.execute("UPDATE message SET tags = ? WHERE id = ?", (json.dumps(names, ensure_ascii=False), msg_id))
-        if ticket_key:
-            conn.executemany("INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, ?)",
-                             [(ticket_key, n, f"msg:{msg_id}", now) for n in names])
+        units = [ticket_key] if ticket_key else []
+        if to_type == "worktree":  # 받는 worktree 가 정해져 있으면 그 작업에도 바로 (기준 checkout 은 작업 단위가 아님)
+            units += [r[0] for r in conn.execute(
+                "SELECT work_unit_id FROM worktree WHERE path = ? AND is_base = 0", (to_value,))]
+        for unit in dict.fromkeys(units):
+            tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
     from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now)
@@ -325,22 +330,32 @@ def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
     )
 
 
+# 상태 없는 ack 는 끝난 handoff 의 확인 시각을 옮기지 않음: 그 시각이 완료 시각(tabs._done_at)·옛 기록의 완료 상한
+# (tasks._legacy_done_by)이라, 다시 읽었다고 옮기면 오래전에 끝난 일이 최근 완료로 다시 보임. 처음 확인은 기록함
+STATELESS_ACK_SQL = (
+    "UPDATE delivery SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND (acked_at IS NULL OR NOT EXISTS "
+    "(SELECT 1 FROM message WHERE id = ?2 AND kind = 'handoff' AND state IN ('completed', 'failed', 'declined')))"
+)
+
+
 def ack(conn, message_id, session_id, now, state=None) -> None:
+    if not state:
+        conn.execute(STATELESS_ACK_SQL, (now, message_id, session_id))
+        return
     conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
-    if state:
-        if state not in HANDOFF_STATES:
-            raise ValueError(state)
-        # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
-        tracked = conn.execute(
-            "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
-            "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
-        ).fetchone()
-        if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
-            return
-        conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
-                     (state, now, message_id))
-        from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
-        tasks.on_ack(conn, message_id, session_id, state, now)
+    if state not in HANDOFF_STATES:
+        raise ValueError(state)
+    # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
+    tracked = conn.execute(
+        "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
+        "AND EXISTS (SELECT 1 FROM task WHERE handoff_id = message.id)", (message_id,),
+    ).fetchone()
+    if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
+        return
+    conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
+                 (state, now, message_id))
+    from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
+    tasks.on_ack(conn, message_id, session_id, state, now)
 
 
 def inbox(conn, session_id: str | None, limit: int = 50,

@@ -131,10 +131,6 @@ class Rpc:
             return 0
         return decode(["uint256"], out)[0] if len(out) == 32 else 0
 
-    def estimate_gas(self, sender: str, to: str, data: bytes, value: int) -> int:
-        return int(self.call("eth_estimateGas", [{"from": sender, "to": to, "value": hex(value),
-                                                  "data": "0x" + data.hex()}]), 16)
-
     def base_fee(self) -> int:
         b = self.call("eth_getBlockByNumber", ["latest", False])
         return int(b.get("baseFeePerGas") or "0x0", 16)

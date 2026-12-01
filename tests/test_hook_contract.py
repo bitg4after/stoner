@@ -2,10 +2,13 @@
 Python(`python -m stoner.entry hook <agent>`)과 Rust(stoner-hook, 바이너리가 있을 때) 양쪽으로 같은 테스트를 돌림."""
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -29,7 +32,11 @@ def env(request, tmp_path, monkeypatch):
         HOOK_CMD["cmd"] = [sys.executable, "-m", "stoner.entry", "hook"]
     db = tmp_path / "db.sqlite"
     monkeypatch.setenv("STONER_DB", str(db))
-    wt = tmp_path / "repo" / "DP-1-x"
+    # cwd 에 "stoner" 가 보이면 hook 이 stoner 호출로 보고 읽기 전용 명령을 바로 허용함 (guard._mentions_stoner) →
+    # TMPDIR 가 stoner-… 처럼 이름에 stoner 가 있으면 결과가 바뀌므로, worktree 는 이름에 stoner 가 없는 임시 폴더에 만듦
+    base = Path(tempfile.mkdtemp(prefix="hook-contract-", dir="/tmp")).resolve()
+    request.addfinalizer(lambda: shutil.rmtree(base, ignore_errors=True))
+    wt = base / "repo" / "DP-1-x"
     (wt / "src").mkdir(parents=True)
     (wt / ".git").write_text("gitdir: /x")
     # STONER_PYTHON: Rust 가 첫 기록 등을 넘길 Python (설치 환경에서는 바이너리 옆의 python)

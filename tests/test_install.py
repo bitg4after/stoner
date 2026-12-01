@@ -770,7 +770,7 @@ def test_inline_codex_mcp_update_preserves_other_settings(tmp_path, monkeypatch)
     text = config.read_text()
     server = tomllib.loads(text)["mcp_servers"]["stoner"]
     assert server["command"] == "new" and server["args"] == ["mcp"] and server["enabled"] is True
-    assert set(server["tools"]) == set(install.READONLY_TOOLS)
+    assert set(server["tools"]) == set(install.CODEX_TOOLS)
     assert "# keep" in text
 
     install.uninstall_mcp(dry_run=False)
@@ -898,3 +898,55 @@ def test_codex_hook_and_skill_confirm_separately(tmp_path, monkeypatch):
 
     hooks_install.install(False, confirm_codex=True)
     assert hook.is_file()
+
+
+def test_codex_auto_approves_worker_send_and_ack():
+    """Codex 작업 세션은 MCP send·ack·inbox 로 handoff 를 받고 회신 → 확인 창 없이 (~/.stoner 쓰기 허용 없이도)."""
+    assert {"send", "ack", "inbox"} <= set(install.CODEX_TOOLS)
+    assert not {"send", "ack"} & set(install.READONLY_TOOLS)
+
+
+def _registered_codex(tmp_path, monkeypatch):
+    """stoner 가 이미 등록돼 있고 읽기 도구만 승인된 Codex 설정 (send·ack 가 생기기 전 버전으로 설치한 상태)."""
+    config = tmp_path / "config.toml"
+    tools = "".join(f'\n[mcp_servers.stoner.tools.{n}]\napproval_mode = "approve"\n' for n in install.READONLY_TOOLS)
+    config.write_text('model = "m"\n\n[mcp_servers.stoner]\ncommand = "stoner"\nargs = ["mcp"]\n' + tools)
+    monkeypatch.setenv("CODEX_HOME", str(config.parent))
+    monkeypatch.setattr(install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(install, "mcp_command", lambda: ["stoner", "mcp"])
+    return config
+
+
+def test_install_mcp_codex_approve_upserts_missing_tools_when_already_registered(tmp_path, monkeypatch, capsys):
+    import tomllib
+
+    config = _registered_codex(tmp_path, monkeypatch)
+    before = config.read_text()
+    install.install_mcp(dry_run=True, codex_approve=True)
+    assert config.read_text() == before and "send, ack" in capsys.readouterr().out  # dry-run 은 보여 주기만
+    install.install_mcp(dry_run=False, codex_approve=True)
+    text = config.read_text()
+    assert text.startswith(before)  # 기존 내용은 그대로, 빠진 도구만 뒤에 더함
+    assert set(tomllib.loads(text)["mcp_servers"]["stoner"]["tools"]) == set(install.CODEX_TOOLS)
+    install.install_mcp(dry_run=False, codex_approve=True)
+    assert config.read_text() == text  # 두 번째는 바뀌지 않음
+
+
+def test_install_mcp_without_terminal_says_why_tools_were_skipped(tmp_path, monkeypatch, capsys):
+    config = _registered_codex(tmp_path, monkeypatch)
+    before = config.read_text()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    install.install_mcp(dry_run=False)
+    assert config.read_text() == before
+    assert "--codex-approve" in capsys.readouterr().out
+
+
+def test_install_mcp_cli_accepts_codex_approve_and_old_name(monkeypatch):
+    import sys
+    from stoner import cli
+    seen = []
+    monkeypatch.setattr(install, "install_mcp", lambda dry_run, approve: seen.append((dry_run, approve)))
+    for flag in ("--codex-approve", "--codex-approve-readonly"):
+        monkeypatch.setattr(sys, "argv", ["stoner", "install-mcp", "--dry-run", flag])
+        cli.main()
+    assert seen == [(True, True), (True, True)]

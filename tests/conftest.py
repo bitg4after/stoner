@@ -11,10 +11,23 @@ def _isolated_db(tmp_path, monkeypatch):
     # 테스트가 STONER_HOME 을 빈 임시 폴더로 바꾸면 예전 위치(실제 ~/.local/share/stoner)를 가리켜 거기에 파일을 남김.
     # 실제 홈의 그 두 폴더로 갈 때만 임시 폴더로 돌리고, 테스트가 HOME·STONER_HOME 을 임시 폴더로 바꾼 경우는 그대로 따라감.
     # 설치 폴더 판정(store.stoner_home)은 그대로 둠 (보호 경로 테스트가 ~/.stoner 를 씀)
+    import os
     from pathlib import Path
 
     from stoner import store
     real_home = Path.home()
+    # 테스트가 실제 claude·codex 를 실행해 실제 홈(~/.claude.json, ~/.codex)에 쓰지 않게: HOME 을 임시 폴더로,
+    # PATH 맨 앞에 바로 실패하는 claude·codex 를 둠. 이 둘을 보는 테스트는 직접 가짜를 끼움
+    home = tmp_path / "_home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    stubs = tmp_path / "agent-stubs"
+    stubs.mkdir(exist_ok=True)
+    for name in ("claude", "codex"):
+        stub = stubs / name
+        stub.write_text(f"#!/bin/sh\necho 'tests must not run the real {name}' >&2\nexit 127\n")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}")
     real = (real_home / ".stoner", real_home / ".local/share/stoner")
     real_data_dir, real_legacy = store.data_dir, store.legacy_data_dir
 
@@ -69,3 +82,12 @@ def native_dir():
     if found is None:
         pytest.skip("Rust hook·MCP 바이너리 없음 (stoner install-scanner 또는 STONER_NATIVE_DIR)")
     return found
+
+
+@pytest.fixture(autouse=True)
+def _no_detached_deliver(monkeypatch):
+    """Codex Stop hook 이 띄우는 `stoner deliver`(adapters.deliver_later)를 테스트에서는 실제로 띄우지 않고 기록만."""
+    from stoner import adapters
+    calls = []
+    monkeypatch.setattr(adapters, "deliver_later", lambda: calls.append(True), raising=False)
+    return calls
