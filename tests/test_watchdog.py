@@ -71,6 +71,8 @@ def test_waiter_keeps_a_newer_waiters_mark(conn, monkeypatch):
 
 
 def test_idle_session_without_waiter_is_woken_twice_then_alerted_once(conn, calls):
+    with conn:  # 터미널 입력을 끈 사용자: 알림에 다시 켜는 방법 안내
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
     session(conn, "disp")
     session(conn, "s1", surface="SURF", title="Airflow PR")
     calls["surface"] = "SURF"
@@ -85,7 +87,7 @@ def test_idle_session_without_waiter_is_woken_twice_then_alerted_once(conn, call
     (alert,) = check(conn, 120.0)
     assert alert.message_id == mid
     assert "Airflow PR (s1)" in alert.text and "깨울 대기자 없음" in alert.text and f"#{mid}" in alert.text
-    assert "wake_terminal on" in alert.text and calls["paste"] == []
+    assert "wake_terminal on (꺼 둔 자동 입력 다시 켜기)" in alert.text and calls["paste"] == []
     told = conn.execute("SELECT kind, sender, priority, body FROM message WHERE to_value = 'disp'").fetchall()
     assert len(told) == 1 and told[0][:3] == ("event", "stoner", "normal") and "세션 무응답" in told[0][3]
     assert check(conn, 200.0) == [] and len(calls["cmux"]) == 2  # 한 번만
@@ -154,19 +156,39 @@ def test_ended_session_in_cmux_tab_is_unhibernated_first(conn, calls):
     assert calls["cmux"] == []
 
 
-def test_missing_surface_is_found_by_tty_and_terminal_wake_is_opt_in(conn, calls):
+def test_missing_surface_is_found_by_tty_and_terminal_wake_is_on_by_default(conn, calls):
     session(conn, "s1")
     calls["surface"] = "FOUND"
-    with conn:
-        store.set_setting(conn, watchdog.WAKE_TERMINAL, "on")
     send(conn, "s1", 100.0)
     check(conn, 105.0)
     assert conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()[0] == "FOUND"
     assert calls["paste"] == ["FOUND"] and calls["cmux"][0][0] == "FOUND"
 
 
+@pytest.mark.parametrize("value, on", [(None, True), ("", True), ("on", True), ("off", False), ("OFF", False),
+                                       ("no", False), ("0", False)])
+def test_terminal_wake_is_on_by_default_and_explicit_off_is_kept(conn, value, on):
+    if value is not None:
+        with conn:
+            store.set_setting(conn, watchdog.WAKE_TERMINAL, value)
+    assert watchdog.terminal_on(conn) is on
+
+
+def test_alert_with_default_terminal_wake_does_not_suggest_turning_it_on(conn, calls):
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    send(conn, "s1", 100.0)
+    for now in (105.0, 110.0):
+        check(conn, now)
+    assert calls["paste"] == ["SURF", "SURF"]
+    (alert,) = check(conn, 120.0)
+    assert "wake_terminal" not in alert.text and "다른 세션에 넘기기" in alert.text
+
+
 def test_orca_session_is_typed_into_only_with_wake_terminal_and_busy_screen_waits(conn, calls):
-    """Orca 세션: cmux 알림이 없어 wake_terminal 을 켰을 때만 그 터미널에 고정 문구 입력. 화면이 작업 중이면 판정 안 함."""
+    """Orca 세션: cmux 알림이 없어 wake_terminal 이 켜졌을 때만 그 터미널에 고정 문구 입력. 화면이 작업 중이면 판정 안 함."""
+    with conn:
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
     session(conn, "s1")
     calls["orca"] = "term_a"
     calls["orca_screen"] = "✻ Thinking… (esc to interrupt)"

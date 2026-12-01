@@ -46,7 +46,7 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 0. Codex 세션은 먼저 `codex queue --thread <id> --resume` 로 같은 문구를 넣음 (Codex 데몬이 새 턴으로 실행, 턴 중이면 끝난 뒤). 대화들이 데몬 pid 하나를 같이 써서 tty·탭을 못 찾는 경우가 있어서. 성공하면 아래 단계는 건너뜀
 1. 살아 있는 세션은 프로세스 tty(`ps -o tty=`)와 `cmux tree` 의 surface tty 를 맞춰 탭을 찾음. 같은 tty 가 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 건너뜀. hook 이 기록한 surface 는 물려받은 값일 수 있어(herdr 안 세션 등) 알림·화면 읽기에 쓰지 않고, 기록이 비었을 때만 찾은 값으로 채움
 2. 탭을 찾으면 `cmux agent message` (Codex 등은 이걸로 읽음, Claude 는 다음 hook 까지 대기열)
-3. `wake_terminal` 이 켜져 있으면(기본 꺼짐) 입력창에 같은 문구를 넣고 보냄
+3. `wake_terminal` 이 켜져 있으면(기본 켜짐) 입력창에 같은 문구를 넣고 보냄
    - cmux: `cmux paste --surface <id> --submit` — 사용자가 쓰던 글이 있거나 질문·권한 확인 창이 열려 있으면 cmux 가 거절함 (`--force` 안 씀)
    - herdr: idle pane 에만 `herdr agent prompt`
    - 사용자가 그 탭에 직접 친 것과 같아서 쉬는 Claude 도 새 턴을 시작한다. 7일 넘게 쉰 세션을 깨우는 유일한 수단
@@ -79,7 +79,7 @@ handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`
 | `watchdog_alert_sec` | 10 | 두 번 깨운 뒤 알리기까지 |
 | `watchdog_stall_sec` | 1800 | 받고 미착수 알림 (0 = 끔) |
 | `watchdog_busy_sec` | 60 | 최근 hook 활동을 바쁨으로 볼 범위 |
-| `wake_terminal` | 꺼짐 | `on` 이면 입력창에 고정 문구 입력 |
+| `wake_terminal` | 켜짐 | 입력창에 고정 문구 입력. 설정이 없거나 비었으면 켜짐, `off` 로 직접 끈 값은 유지 |
 
 ## 저장
 

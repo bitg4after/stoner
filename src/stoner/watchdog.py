@@ -4,7 +4,7 @@
 ① wake_sec 뒤 깨우기, 다시 wake_sec 뒤 한 번 더 ② 그래도 안 가져가면 alert_sec 뒤 채널·보낸 세션에 알림 (한 번).
 바쁜 세션(최근 hook 활동, 화면이 작업 중)은 다음 hook 에서 받으므로 판정하지 않음.
 handoff 를 받고 stall_sec 넘게 확인(ack)·답·상태 변경이 없어도 한 번 알림.
-깨우기는 고정 문구만 씀 (다른 세션이 쓴 본문을 넣지 않음). 터미널 입력은 wake_terminal 설정을 켰을 때만."""
+깨우기는 고정 문구만 씀 (다른 세션이 쓴 본문을 넣지 않음). 터미널 입력은 wake_terminal 설정이 켜졌을 때만 (기본 켜짐, off 로 끔)."""
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -19,8 +19,9 @@ _EN = {
         "alert when a delivered handoff has no ack for this long (seconds, 0 = off)",
     "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)":
         "skip sessions with hook activity within this many seconds (busy)",
-    "on 이면 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음)":
-        "on: type a fixed notice into an idle session's prompt and submit it (skipped over drafts and dialogs)",
+    "기본 on: 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음). off 면 끔":
+        "default on: type a fixed notice into an idle session's prompt and submit it (skipped over drafts and dialogs). "
+        "off turns it off",
     "세션 종료됨 (프로세스 없음)": "session ended (no process)",
     "깨울 대기자가 있는데 안 가져감": "a waiter exists but did not pick it up",
     "쉬는 중인데 깨울 대기자 없음 (마지막 활동 {ago} 전, 대기자는 7일 뒤 끝남)":
@@ -39,9 +40,9 @@ _EN = {
     "⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}":
         "⚠️ Session not responding: {name}\n{n} messages ({ids}) not picked up for {ago}\nReason: {reason}\n"
         "Tried: {tried}\n{hint}",
-    "할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (자동 입력 허용)":
+    "할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (꺼 둔 자동 입력 다시 켜기)":
         "Options: type anything in that tab · hand it to another session · "
-        "stoner config set wake_terminal on (allow auto typing)",
+        "stoner config set wake_terminal on (turn auto typing back on)",
     "할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기":
         "Options: type anything in that tab · hand it to another session",
     "할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})":
@@ -61,7 +62,7 @@ SETTINGS = {
     "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
 }
 WAKE_TERMINAL = "wake_terminal"
-WAKE_TERMINAL_HELP = "on 이면 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음)"
+WAKE_TERMINAL_HELP = "기본 on: 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음). off 면 끔"
 WAKES = 2                   # 알리기 전 깨우기 횟수
 WINDOW = 86400              # 이보다 오래된 메시지는 안 봄 (listen 을 오래 껐다 켰을 때 옛 메시지로 알림이 쏟아지지 않게)
 SCREEN_LINES = 15
@@ -78,7 +79,8 @@ def setting(conn: sqlite3.Connection, key: str) -> float:
 
 
 def terminal_on(conn: sqlite3.Connection) -> bool:
-    return store.get_setting(conn, WAKE_TERMINAL, "").strip().lower() in ("1", "on", "true", "yes")
+    """기본 켜짐. 설정이 없거나 비었으면 on, off 등으로 직접 끈 값은 그대로 꺼짐."""
+    return (store.get_setting(conn, WAKE_TERMINAL, "").strip().lower() or "on") in ("1", "on", "true", "yes")
 
 
 @dataclass
@@ -367,7 +369,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         elif terminal_on(conn):
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기")
         else:
-            hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (자동 입력 허용)")
+            hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (꺼 둔 자동 입력 다시 켜기)")
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
                  reason=reason(s, alive, now), tried=tried or t("깨울 수단 없음"), hint=hint)

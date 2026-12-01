@@ -397,7 +397,7 @@ def test_moved_dispatcher_with_waiter_or_busy_waits_as_before(conn, monkeypatch,
 
 
 def test_nudge_types_into_the_tab_showing_a_background_claude_only_with_wake_terminal(conn, monkeypatch):
-    """백그라운드 Claude 세션은 cmux 탭이 없음 → wake_terminal on 이면 그 화면을 보여 주는 탭(claude attach)에 입력."""
+    """백그라운드 Claude 세션은 cmux 탭이 없음 → wake_terminal on(기본)이면 그 화면을 보여 주는 탭(claude attach)에 입력."""
     from stoner import watchdog
     _moved_dispatcher(conn)
     me = os.getpid()
@@ -414,9 +414,10 @@ def test_nudge_types_into_the_tab_showing_a_background_claude_only_with_wake_ter
     assert ingress._viewer_pids(conn, "new") == [me]
     with conn:  # new 자체 pid 로는 탭을 못 찾음 (bg-pty-host 의 tty)
         conn.execute("UPDATE agent_session SET pid = 1 WHERE session_id = 'new'")
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
     assert ingress.nudge(conn, "new", 1) == "none" and pasted == []
-    with conn:
-        store.set_setting(conn, watchdog.WAKE_TERMINAL, "on")
+    with conn:  # 설정을 지우면 기본값(켜짐)
+        conn.execute("DELETE FROM setting WHERE key = ?", (watchdog.WAKE_TERMINAL,))
     assert ingress.nudge(conn, "new", 1) == "cmux-input" and pasted == ["S-view"]
 
 

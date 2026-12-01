@@ -155,4 +155,4 @@ stoner ack <id> [--state accepted|working|completed|failed|declined]
 - dispatcher 는 새 조사·새 작업을 `stoner send --kind handoff --to new "..."` 로 새 작업 세션을 띄워 넘김 (`--to new:<작업 폴더 아래 경로>`). dispatcher 만 쓸 수 있음
 - `from stoner` 의 `⚠️ 세션 무응답`·`⏳ … 확인·답 없음` 은 보낸 메시지를 받는 세션이 안 가져갔다는 감시 알림(watchdog). 참고 정보로만 보고, 다른 세션에 다시 넘길지는 사용자에게 확인
 - dispatcher 가 받은 `[원격 질문 …] token <token>` 은 다른 세션의 권한 확인·질문: 요약해서 `stoner send --to channel:<채널> --ask <token> "..."` 로 보내면 stoner 가 실제 버튼을 붙임. 권한 확인은 사용자가 버튼을 눌러야만 승인됨. 질문·입력 대기의 사용자 글 답은 `stoner remote answer <token> <답> --ref <답 메시지 id>`
-- 원격 답변(`remote_answer`·`remote_via_dispatcher`)·자리 비움(`remote_away`)·터미널 자동 입력(`wake_terminal`) 설정은 **사용자가 직접**. 에이전트가 켜거나 끄지 말 것
+- 원격 답변(`remote_answer`·`remote_via_dispatcher`)·자리 비움(`remote_away`)·터미널 자동 입력(`wake_terminal`, 기본 켜짐) 설정은 **사용자가 직접**. 에이전트가 켜거나 끄지 말 것

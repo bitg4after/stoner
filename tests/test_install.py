@@ -223,6 +223,17 @@ def test_doctor_shows_dispatcher_and_listen_lines(ingress_setup):
     assert rows["listen 상시 실행 (launchd)"].ok
 
 
+def test_doctor_tells_terminal_wake_is_on_and_how_to_turn_it_off(ingress_setup):
+    from stoner import setup, store, watchdog
+    row = {c.name: c for c in setup.checks()}["쉬는 세션 자동 깨우기 (터미널 자동 입력)"]
+    assert row.ok and row.detail == "켜짐 · 끄려면 stoner config set wake_terminal off"
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
+    row = {c.name: c for c in setup.checks()}["쉬는 세션 자동 깨우기 (터미널 자동 입력)"]
+    assert not row.ok and "stoner config set wake_terminal on" in row.missing_effect
+
+
 # ---------- 데이터 파일 권한 (보안 #21) ----------
 
 def _mode(path) -> int:
