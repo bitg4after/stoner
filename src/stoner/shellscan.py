@@ -24,6 +24,12 @@ _EXEC = re.compile(r"(?:(?:ba|da|tc|[ckz])?sh|fish|eval|source|ssh|su|watch|xarg
 _PREFIX = {"!", "{", "do", "then", "else", "elif", "if", "while", "until", "time", "nohup", "command", "builtin",
            "exec", "env", "sudo", "doas", "nice"}
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+_ARRAY = re.compile(r"[A-Za-z_]\w*\+?=")
+
+
+def is_assign(w) -> bool:
+    """변수 대입 낱말인지 (A=1 · A="글" · A=(…)). "A"=1 처럼 이름이 따옴표면 대입이 아니라 명령 이름."""
+    return w.assign or (not w.quoted and bool(_ASSIGN.match(w.value)))
 # 값이 메시지 글인 옵션
 _MSG_OPTS = {"-m", "--message", "--body", "-b", "--title", "-t", "--subject", "--notes", "-n"}
 _SHORT_MSG = re.compile(r"-[A-Za-z]*[mbt]")
@@ -44,6 +50,7 @@ class Word:
     quoted: bool = False
     vars: list = field(default_factory=list)  # 작은따옴표 밖의 $NAME·${...}
     glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
+    assign: bool = False  # 따옴표 밖 NAME= 로 시작 (값은 따옴표여도 대입: LOG="$HOME/x" · A=(…))
 
 
 @dataclass
@@ -123,7 +130,11 @@ def _subs_in(text: str) -> list[str]:
     """따옴표 없는 heredoc 본문 안의 명령 치환 (본문은 글이어도 이것은 실행됨)."""
     out, i = [], 0
     while i < len(text):
-        if text.startswith("$(", i):
+        if text.startswith("$((", i):  # 산술 확장
+            j = _close(text, i + 3)
+            out.extend(_subs_in(text[i + 3:j]))
+            i = j + 1
+        elif text.startswith("$(", i):
             j = _close(text, i + 2)
             out.append(text[i + 2:j])
             i = j + 1
@@ -136,6 +147,18 @@ def _subs_in(text: str) -> list[str]:
         else:
             i += 1
     return out
+
+
+def _arith(cmd: str, i: int, w: "Word", subs: list[str]) -> int:
+    """cmd[i:] 가 $(( 로 시작: 산술 확장 끝 다음 위치. 값 자리라 변수로 남기고, 안의 명령 치환은 subs 로."""
+    j = _close(cmd, i + 3)  # 안쪽 ( 의 짝
+    if not cmd.startswith(")", j + 1):
+        raise Unparsed("$((")
+    inner = cmd[i + 3:j]
+    subs.extend(_subs_in(inner))
+    w.vars.extend(m.group() for m in _VAR.finditer(inner))
+    w.value += "$(())"
+    return j + 2
 
 
 def lex(cmd: str) -> tuple[list[Simple], list[str]]:
@@ -204,8 +227,14 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             op = m.group()
             simples[-1].words.append(op)
             i = m.end()
-            if op.endswith(("<<", "<<-")):
+            if op in ("<<", "<<-"):  # <<< 는 here-string (뒤 낱말이 입력 글, heredoc 아님)
                 expect_delim = "<<-" if op.endswith("<<-") else "<<"
+            continue
+        if c == "(" and word is not None and word.assign and _ARRAY.fullmatch(word.value):  # 배열 대입 A=(…)
+            j = _close(cmd, i + 1)
+            subs.extend(_subs_in(cmd[i + 1:j]))
+            word.value += "()"
+            i = j + 1
             continue
         if c in ";&|()\n":
             end_word()
@@ -242,6 +271,9 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             w.quoted = True
             i = _read_dq(cmd, i + 1, w, subs)
             continue
+        if cmd.startswith("$((", i):  # 산술 확장: 값 (명령 치환 아님). 안의 $(…) 는 실행됨
+            i = _arith(cmd, i, cur(), subs)
+            continue
         if cmd.startswith("$(", i):
             j = _close(cmd, i + 2)
             subs.append(cmd[i + 2:j])
@@ -261,6 +293,8 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             i = m.end()
             continue
         w = cur()
+        if c == "=" and not w.quoted and not w.vars and re.fullmatch(r"[A-Za-z_]\w*\+?", w.value):
+            w.assign = True
         w.value += c
         w.glob = w.glob or c in "*?[{"
         i += 1
@@ -283,6 +317,9 @@ def _read_dq(cmd: str, i: int, w: Word, subs: list[str]) -> int:
             continue
         if c == '"':
             return i + 1
+        if cmd.startswith("$((", i):
+            i = _arith(cmd, i, w, subs)
+            continue
         if cmd.startswith("$(", i):
             j = _close(cmd, i + 2)
             subs.append(cmd[i + 2:j])
@@ -336,7 +373,7 @@ def _head(s: Simple) -> tuple[str | None, list]:
     """(명령 이름, 그 뒤 낱말들). 앞의 변수 지정·sudo 같은 앞말은 건너뜀."""
     words = [w for w in s.words if isinstance(w, Word)]
     start = next((k for k, w in enumerate(words)
-                  if not (not w.quoted and _ASSIGN.match(w.value)) and w.value not in _PREFIX), None)
+                  if not is_assign(w) and w.value not in _PREFIX), None)
     return (None, []) if start is None else (_name(words[start]), words[start + 1:])
 
 
@@ -390,7 +427,7 @@ def _stoner_at(words: list[tuple[int, Word]], start: int) -> int | None:
 def _message_args(s: Simple) -> set[int]:
     words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
     start = next((k for k, (_, w) in enumerate(words)
-                  if not (not w.quoted and _ASSIGN.match(w.value)) and w.value not in _PREFIX), None)
+                  if not is_assign(w) and w.value not in _PREFIX), None)
     if start is None:
         return set()
     if (k := _stoner_at(words, start)) is not None and k + 1 < len(words) and words[k + 1][1].value in _STONER_TEXT:
@@ -435,15 +472,16 @@ _SEARCH_LONG_FLAGS = {
 _GIT_PATTERN_OPTS = ("-S", "-G", "--grep")
 
 
-def _pattern_args(s: Simple) -> set[int]:
+def _pattern_args(s: Simple, any_word: bool = False) -> set[int]:
     """검색 명령(grep·rg·git log|show|diff)의 검색어 자리에 있는 공백 낀 인자 위치. 검색어는 명령으로 실행되지 않음.
     검색어 자리만: grep·rg 는 -e/--regexp 값, -e 가 없으면 첫 위치 인자 (rg -r·grep --label 처럼 글을 그대로 출력하는
     옵션 값은 빼지 않음 — 출력을 파일·셸로 넘겨 실행할 수 있음). git 은 -S·-G·--grep 값.
     경로(공백 낀 폴더)일 수도 있어 경로 판정용 text 에서는 빼지 않고 command_text 에서만 뺌.
+    any_word: 공백 없는 검색어도 (runsummary 의 명령 낱말용 — grep rm 의 rm 은 명령이 아님).
     git 은 하위 명령이 바로 와야 함 (git -c core.pager=… 처럼 설정으로 실행하게 하는 것 제외)."""
     words = [(i, w) for i, w in enumerate(s.words) if isinstance(w, Word)]
     start = next((k for k, (_, w) in enumerate(words)
-                  if not (not w.quoted and _ASSIGN.match(w.value)) and w.value not in _PREFIX), None)
+                  if not is_assign(w) and w.value not in _PREFIX), None)
     if start is None:
         return set()
     name, rest = _name(words[start][1]), words[start + 1:]
@@ -492,7 +530,7 @@ def _pattern_args(s: Simple) -> set[int]:
                     found.add(i)
                 break  # 첫 위치 인자만 검색어, 나머지는 파일 이름
             k += 1
-    return {i for i, w in rest if i in found and w.quoted and any(ch.isspace() for ch in w.value)}
+    return {i for i, w in rest if i in found and (any_word or (w.quoted and any(ch.isspace() for ch in w.value)))}
 
 
 _PLAIN = re.compile(r"[^\s'\"\\;&|<>()`]*")
@@ -528,7 +566,7 @@ def _dynamic(s: Simple) -> bool:
     for w in s.words:
         if isinstance(w, str):
             return False
-        if (not w.quoted and _ASSIGN.match(w.value)) or w.value in _PREFIX:
+        if is_assign(w) or w.value in _PREFIX:
             continue
         return bool(w.vars) or "$()" in w.value
     return False
