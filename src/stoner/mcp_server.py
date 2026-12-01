@@ -65,14 +65,15 @@ def call(name: str, args: dict) -> str:
                     try:
                         task = tasks.update(conn, args.get("id") or "", now, state=args.get("state"),
                                             next_step=args.get("next"), owner=args.get("owner"), title=args.get("title"),
-                                            caller=_session(args))
+                                            caller=_session(args), handoff=args.get("handoff"))
                     except KeyError as e:  # KeyError 는 '모르는 도구' 로 보이므로 도구 실패로 바꿈
                         raise ValueError(e.args[0]) from None
                     return f"#{task.id} {task.title} · {task.state}" + (f" · {task.next_step}" if task.next_step else "")
                 if action == "add":
                     tid = tasks.add(conn, args.get("title") or args.get("id") or "", now,
                                     owner=args.get("owner") or _session(args), state=args.get("state") or "working",
-                                    next_step=args.get("next"), source_id=args.get("source"))
+                                    next_step=args.get("next"), source_id=args.get("source"),
+                                    handoff_id=args.get("handoff"))
                     return f"#{tid}"
             return tasks.render(conn, now)
         if name == "who":

@@ -220,11 +220,110 @@ def test_activity_of_owner_session_is_not_stale(conn):
     assert tasks.board(conn, NOW)[0][0].quiet_since == NOW - 90
 
 
-def test_ended_owner_is_marked(conn):
+def test_ended_owner_is_grouped_apart_from_saved_state(conn):
+    # 손으로 waiting-user 로 둔 줄도 주인 세션이 끝났으면 '응답 대기' 가 아니라 따로 묶음
     with conn:
-        tasks.add(conn, "주인 사라짐", NOW - 60, owner=WORK)
+        a = tasks.add(conn, "주인 사라짐", NOW - 60, owner=WORK, state="waiting-user")
+        b = tasks.add(conn, "살아 있음", NOW - 60, owner=OTHER, state="waiting-user")
         conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (NOW - 30, WORK))
-    assert "⚠ 세션 끝남" in tasks.render(conn, NOW)
+    open_rows, _ = tasks.board(conn, NOW)
+    assert [(r.task.id, r.shown_state, r.owner_ended) for r in open_rows] == \
+        [(b, "waiting-user", False), (a, tasks.OWNER_ENDED, True)]
+    out = tasks.render(conn, NOW)
+    assert "[세션 끝남 · 확인 필요] 1" in out and "[사용자 응답 대기] 1" in out
+    section = top.task_section(conn, NOW, tasks.OWNER_ENDED)
+    assert section.meta["waiting"] == 1 and len(section.items) == 1
+
+
+def test_saved_waiting_user_gets_quiet_mark(conn):
+    # 권한·질문 창 없이 저장 상태만 waiting-user 인 줄도 오래 조용하면 표시, 창이 떠 있으면 안 함
+    with conn:
+        tid = tasks.add(conn, "결정 기다림", NOW - 7200, owner=WORK, state="waiting-user")
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (NOW - 7200, WORK))
+    row = tasks.detail(conn, tid, NOW)
+    assert (row.shown_state, row.quiet_since) == ("waiting-user", NOW - 7200)
+    assert "조용" in tasks.render(conn, NOW)
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
+                     (WORK, NOW - 60))
+    assert tasks.detail(conn, tid, NOW).quiet_since is None
+
+
+def test_codex_owner_ignores_shared_daemon_pid(conn):
+    # Codex 대화들은 app-server 데몬 pid 하나를 같이 씀: pid 생존으로 끝남을 판정하지 않고 종료 기록만 봄
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', pid = 999999 WHERE session_id = ?", (WORK,))
+        tid = tasks.add(conn, "codex 일", NOW - 60, owner=WORK)
+    assert tasks.detail(conn, tid, NOW).owner_ended is False
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (NOW - 30, WORK))
+    assert tasks.detail(conn, tid, NOW).shown_state == tasks.OWNER_ENDED
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'claude', ended_at = NULL WHERE session_id = ?", (WORK,))
+    assert tasks.detail(conn, tid, NOW).owner_ended is True  # claude 는 pid 가 죽었으면 끝남
+
+
+def plain_handoff(conn, to=WORK, sender=DISP, subject="터미널 요청", now=NOW - 500, refs=None) -> str:
+    with conn:
+        return mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=to, body="지시",
+                            now=now, subject=subject, refs=refs or [])
+
+
+def test_task_add_and_set_link_a_handoff(conn):
+    hid = plain_handoff(conn, sender=OTHER)  # dispatcher 가 아니라 자동 줄은 안 생김
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 0
+    with conn:
+        a = tasks.add(conn, "손으로 넣은 일", NOW - 400, handoff_id=f"#{hid}")
+    assert (tasks.get(conn, a).owner, tasks.get(conn, a).handoff_id) == (WORK, hid)
+    with conn, pytest.raises(ValueError, match="이미 할 일"):
+        tasks.add(conn, "또", NOW - 300, handoff_id=hid)
+    with conn, pytest.raises(ValueError, match="없음"):
+        tasks.add(conn, "없는 handoff", NOW - 300, handoff_id="nope0000")
+    with conn:
+        mailbox.ack(conn, hid, WORK, NOW - 200, state="completed")
+    assert tasks.get(conn, a).state == "done"
+
+    hid2 = plain_handoff(conn, sender=OTHER, to=OTHER, now=NOW - 100)
+    with conn:
+        b = tasks.add(conn, "나중에 이을 일", NOW - 90, owner=WORK)
+        c = tasks.add(conn, "주인 없는 일", NOW - 90)
+        tasks.update(conn, b, NOW - 80, handoff=hid2)
+    assert (tasks.get(conn, b).handoff_id, tasks.get(conn, b).owner) == (hid2, WORK)  # 이미 주인이 있으면 그대로
+    hid3 = plain_handoff(conn, sender=OTHER, to=OTHER, now=NOW - 70)
+    with conn:
+        tasks.update(conn, c, NOW - 60, handoff=hid3)
+    assert tasks.get(conn, c).owner == OTHER  # 주인이 없으면 받은 세션
+
+
+def test_backfill_handoffs_once(conn):
+    # dispatcher 를 못 알아보던 동안 줄이 안 생긴 handoff (자동 기록을 끈 채로 보냄)
+    src = channel_request(conn)
+    with conn:
+        conn.execute("DELETE FROM spawned_session")
+    done = plain_handoff(conn, subject="끝난 일", now=NOW - 5000)
+    open_ = plain_handoff(conn, to=OTHER, subject="안 끝난 일", now=NOW - 4000)
+    linked = plain_handoff(conn, to=OTHER, subject="손으로 넣은 줄의 일", now=NOW - 3500)
+    follow = plain_handoff(conn, subject="추가 단서", now=NOW - 3400, refs=[f"#{done}"])
+    old = plain_handoff(conn, subject="오래된 일", now=NOW - (tasks.BACKFILL_HOURS + 1) * 3600)
+    by_req = handoff(conn, src, now=NOW - 3300)
+    with conn:
+        req_task = tasks.add(conn, "채널 요청", NOW - 3300, owner=DISP, source_id=src)
+        manual = tasks.add(conn, "손으로 넣은 줄", NOW - 3000, owner=OTHER, state="waiting-user")
+        mailbox.ack(conn, done, WORK, NOW - 4500, state="completed")
+        conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES (?, 1.0)", (DISP,))
+    assert conn.execute("SELECT COUNT(*) FROM task WHERE handoff_id IS NOT NULL").fetchone()[0] == 0
+
+    with conn:
+        assert tasks.backfill_handoffs(conn, NOW) == 4
+    by_handoff = {r[0]: r[1:] for r in conn.execute("SELECT handoff_id, id, state, owner, title FROM task")}
+    assert set(by_handoff) == {done, open_, linked, by_req}
+    assert by_handoff[done][1:3] == ("done", WORK)
+    assert by_handoff[open_][1:] == ("working", OTHER, "안 끝난 일")
+    assert by_handoff[linked][0] == manual
+    assert by_handoff[by_req][0] == req_task and tasks.get(conn, req_task).owner == WORK
+    assert follow not in by_handoff and old not in by_handoff
+    with conn:
+        assert tasks.backfill_handoffs(conn, NOW) == 0  # 한 번만
 
 
 def test_empty_board(conn):

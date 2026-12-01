@@ -8,7 +8,9 @@
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
   - 사용자 응답 대기: 주인 세션에 권한 확인·질문 창이 떠 있으면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
-  - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시
+  - 세션 끝남 · 확인 필요: 주인 세션이 끝났는데 안 닫힌 줄 (저장 상태와 따로 묶어 보임)
+  - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시 (권한·질문 창이 떠 있을 때만 빼고)
+  - 보충: 업데이트 뒤 한 번, 줄이 안 생긴 최근 dispatcher handoff 를 채움 (backfill_handoffs)
 """
 import json
 import sqlite3
@@ -24,12 +26,15 @@ _EN = {
     "최근 끝남": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
     "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
+    "세션 끝남 · 확인 필요": "session ended · check",
+    "handoff {id} 없음": "handoff {id} not found",
+    "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
     "{reason} 대기 {when}": "{reason} wait {when}",
     "권한 확인": "permission", "질문": "question", "방금": "just now",
     "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
-    "바꿀 값 없음 (--state·--next·--owner·--title)": "nothing to change (--state, --next, --owner, --title)",
+    "바꿀 값 없음 (--state·--next·--owner·--title·--handoff)": "nothing to change (--state, --next, --owner, --title, --handoff)",
     "제목 필요": "title required",
     "이미 할 일 #{id} 가 그 원 메시지({source})를 맡고 있음": "task #{id} already tracks that source message ({source})",
     "할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음": "task #{id} can only be changed by its owner session, the dispatcher, or the terminal",
@@ -39,9 +44,12 @@ _EN = {
 t = i18n.translator(_EN)
 
 OPEN_STATES = ("waiting-user", "working", "review", "waiting-session")
+OWNER_ENDED = "owner-ended"  # 보기 전용: 주인 세션이 끝났는데 안 닫힌 줄 (저장하지 않음)
+VIEW_STATES = ("waiting-user", OWNER_ENDED, "working", "review", "waiting-session")
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
 LABELS = {"working": "작업 중", "review": "리뷰", "waiting-user": "사용자 응답 대기", "waiting-session": "다른 세션 대기",
+          OWNER_ENDED: "세션 끝남 · 확인 필요",
           "done": "끝남", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
 # handoff ack 상태 → 할 일 상태
@@ -50,6 +58,8 @@ TITLE_MAX = 48
 NOTE_MAX = 80
 RECENT_DONE_SEC = 24 * 3600
 RECENT_DONE_MAX = 5
+BACKFILL_HOURS = 72
+BACKFILL_SETTING = "task_handoff_backfill"  # 보충을 끝낸 표시 (한 번만)
 STALE_SETTING = "task_stale_min"
 SETTINGS = {STALE_SETTING: ("30", "할 일표에서 아무 변화 없이 이 분 동안 조용하면 표시 (기본 30)")}
 COLUMNS = ("id", "source_id", "handoff_id", "channel", "title", "owner", "state", "next_step", "note",
@@ -109,11 +119,15 @@ def _finish_fields(state: str, now: float) -> float | None:
 def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None = None, state: str = "working",
         source_id: str | None = None, handoff_id: str | None = None, channel: str | None = None,
         next_step: str | None = None, title_origin: str = "manual") -> int:
+    """handoff_id 를 주면 그 handoff 의 ack·답장을 따라감 (owner 를 안 주면 handoff 받은 세션)."""
     title = _one_line(title, TITLE_MAX)
     if not title:
         raise ValueError(t("제목 필요"))
     if state not in STATES:
         raise ValueError(t("모르는 상태: {state} ({states})", state=state, states=" · ".join(STATES)))
+    if handoff_id:
+        handoff_id, to = _check_handoff(conn, handoff_id)
+        owner = owner or to
     if owner:
         owner = store.resolve_session(conn, store.expand_session(conn, owner))
     if source_id and (dup := conn.execute("SELECT id FROM task WHERE source_id = ?", (source_id,)).fetchone()):
@@ -125,6 +139,19 @@ def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None =
     return cur.lastrowid
 
 
+def _check_handoff(conn, ref: str, task_id: int | None = None) -> tuple[str, str]:
+    """연결할 handoff → (ID, 받은 세션). 세션 앞 handoff 만, 다른 할 일이 이미 맡은 handoff 는 안 됨."""
+    mid = ref.strip().lstrip("#")
+    row = conn.execute("SELECT id, to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session'",
+                       (mid,)).fetchone()
+    if not row:
+        raise ValueError(t("handoff {id} 없음", id=mid))
+    dup = conn.execute("SELECT id FROM task WHERE handoff_id = ? AND id IS NOT ?", (mid, task_id)).fetchone()
+    if dup:
+        raise ValueError(t("이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음", id=dup[0], handoff=mid))
+    return row[0], row[1]
+
+
 def _is_dispatcher(conn, sid: str) -> bool:
     from stoner import mailbox
     return mailbox.is_dispatcher(conn, sid)
@@ -132,21 +159,27 @@ def _is_dispatcher(conn, sid: str) -> bool:
 
 def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str | None = None,
            next_step: str | None = None, owner: str | None = None, title: str | None = None,
-           caller: str | None = None) -> Task:
-    """`stoner task set`. next_step 빈 글자("")는 지움.
+           caller: str | None = None, handoff: str | None = None) -> Task:
+    """`stoner task set`. next_step 빈 글자("")는 지움. handoff: 이 handoff 의 ack·답장을 따라가게 연결.
     caller: 고치는 세션 (없으면 터미널의 사용자). 세션이면 맡은 세션이나 dispatcher 만 (남의 할 일을 닫지 않게)."""
     task = get(conn, ref)
     if not task:
         raise KeyError(t("할 일 #{id} 없음", id=str(ref).lstrip("#")))
     if caller and task.owner and store.resolve_session(conn, caller) != task.owner and not _is_dispatcher(conn, caller):
         raise ValueError(t("할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음", id=task.id))
-    if state is None and next_step is None and owner is None and title is None:
-        raise ValueError(t("바꿀 값 없음 (--state·--next·--owner·--title)"))
+    if state is None and next_step is None and owner is None and title is None and not handoff:
+        raise ValueError(t("바꿀 값 없음 (--state·--next·--owner·--title·--handoff)"))
     if state is not None and state not in STATES:
         raise ValueError(t("모르는 상태: {state} ({states})", state=state, states=" · ".join(STATES)))
     if owner:
         owner = store.resolve_session(conn, store.expand_session(conn, owner))
     sets, vals = ["updated_at = ?"], [now]
+    if handoff:
+        handoff_id, to = _check_handoff(conn, handoff, task.id)
+        sets.append("handoff_id = ?")
+        vals.append(handoff_id)
+        if not owner and not task.owner:
+            owner = store.resolve_session(conn, to)
     if state is not None:
         sets += ["state = ?", "done_at = ?", "manual_state_at = ?"]
         vals += [state, _finish_fields(state, now), now]
@@ -235,12 +268,67 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
         add(conn, _request_title(req[2]), now, owner=me, source_id=message_id, channel=req[0], title_origin="auto")
 
 
+def backfill_handoffs(conn: sqlite3.Connection, now: float) -> int:
+    """업데이트 뒤 한 번: 최근 BACKFILL_HOURS 동안 dispatcher 가 넘겼는데 할 일 줄에 안 이어진 handoff 를 채움 (채운 수).
+    dispatcher 판정이 이어진 세션을 못 알아보던 동안(#30·#33 이전) on_send 가 건너뛴 것.
+      - 채널 요청 refs 가 있으면 on_send 와 같이 원 요청 줄에 이음 (그 줄에 아직 handoff 가 없을 때만)
+      - 손으로 넣은 줄(handoff·원 메시지 없음)이 같은 세션 앞이면 그 줄보다 먼저 넘긴 가장 늦은 handoff 를 그 줄에 이음
+      - 나머지는 새 줄 (ack 상태를 따름)
+    판정은 지금 기록 기준 (그 사이 dispatcher 가 바뀌었으면 지금 dispatcher 로 이어진 세션만)."""
+    if store.get_setting(conn, BACKFILL_SETTING, ""):
+        return 0
+    from stoner import mailbox
+    rows = conn.execute(
+        "SELECT m.id, m.sender, m.to_value, m.refs, m.subject, m.body, m.created_at, m.state, m.state_ack_at "
+        "FROM message m WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.created_at >= ? "
+        "AND NOT EXISTS (SELECT 1 FROM task t WHERE t.handoff_id = m.id) ORDER BY m.created_at, m.rowid",
+        (now - BACKFILL_HOURS * 3600,)).fetchall()
+    manual = conn.execute("SELECT id, owner, created_at FROM task WHERE handoff_id IS NULL AND source_id IS NULL "
+                          "AND owner IS NOT NULL").fetchall()
+    filled = 0
+    pending = []
+    for mid, sender, to, refs, subject, body, created, state, ack_at in rows:
+        if not _is_dispatcher(conn, sender):
+            continue
+        refs = json.loads(refs or "[]")
+        if refs:
+            req = mailbox.verified_channel_request(conn, "handoff", sender, refs)
+            if req:
+                cur = conn.execute("UPDATE task SET handoff_id = ?, owner = ?, updated_at = MAX(updated_at, ?) "
+                                   "WHERE source_id = ? AND handoff_id IS NULL", (mid, to, created, req[1]))
+                filled += cur.rowcount
+            continue  # 원 요청이 없거나 다른 handoff 를 잇는 후속 지시: 새 줄을 안 만듦 (on_send 와 같음)
+        pending.append((mid, store.resolve_session(conn, to), subject, body, created, state, ack_at))
+    linked = set()
+    for tid, owner, task_at in manual:
+        owner = store.resolve_session(conn, owner)
+        before = [p for p in pending if p[1] == owner and p[4] <= task_at and p[0] not in linked]
+        if before:
+            mid = before[-1][0]
+            conn.execute("UPDATE task SET handoff_id = ? WHERE id = ?", (mid, tid))
+            linked.add(mid)
+            filled += 1
+    for mid, owner, subject, body, created, state, ack_at in pending:
+        if mid in linked:
+            continue
+        mapped = ACK_STATE.get(state or "", "working")
+        tid = add(conn, subject or body, created, owner=owner, handoff_id=mid,
+                  title_origin="subject" if subject else "auto")
+        if mapped != "working":
+            at = ack_at or created
+            conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
+                         (mapped, _finish_fields(mapped, at), at, tid))
+        filled += 1
+    store.set_setting(conn, BACKFILL_SETTING, str(now))
+    return filled
+
+
 # ---------- 보기 ----------
 
 @dataclass
 class Row:
     task: Task
-    shown_state: str          # 주인 세션이 사용자 응답을 기다리면 waiting-user
+    shown_state: str          # 주인 세션이 사용자 응답을 기다리면 waiting-user, 끝났으면 owner-ended
     wait_reason: str | None
     wait_since: float | None
     quiet_since: float | None  # 오래 조용하면 마지막 활동 시각
@@ -324,19 +412,24 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
     reply = _reply(conn, task)
     task.note = _one_line(reply, NOTE_MAX) or None
     session = conn.execute(
-        "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid FROM agent_session s "
+        "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent FROM agent_session s "
         "LEFT JOIN session_wait w ON w.session_id = s.session_id AND w.cleared_at IS NULL "
         "WHERE s.session_id = ?", (task.owner,),
     ).fetchone()
-    reason, since, seen, ended, otitle, pid = session or (None,) * 6
+    reason, since, seen, ended, otitle, pid, agent = session or (None,) * 7
     if task.state in DONE_STATES:
         return Row(task, task.state, None, None, None, False, otitle, reply, done_by)
-    ended = ended is not None or (pid is not None and pid != 0 and not store._alive(pid))
+    # Codex 대화들은 app-server 데몬 pid 하나를 같이 씀 → pid 로는 못 봄. sync 가 열린 rollout 파일로 남긴 종료 기록만
+    pid_dead = agent != "codex" and pid is not None and pid != 0 and not store._alive(pid)
+    ended = ended is not None or pid_dead
     if ended:
         reason = since = None
-    shown = "waiting-user" if reason else task.state
+        shown = OWNER_ENDED
+    else:
+        shown = "waiting-user" if reason else task.state
     last = max(task.updated_at, seen or 0)
-    quiet = last if shown != "waiting-user" and now - last >= quiet_after else None
+    # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
+    quiet = last if not reason and not ended and now - last >= quiet_after else None
     return Row(task, shown, reason, since, quiet, ended, otitle, reply)
 
 
@@ -360,7 +453,7 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
             open_rows.append(row)
         elif row.latest_completion is not None and row.latest_completion >= cutoff:
             done_rows.append(row)
-    open_rows.sort(key=lambda x: (OPEN_STATES.index(x.shown_state), -x.task.updated_at, -x.task.id))
+    open_rows.sort(key=lambda x: (VIEW_STATES.index(x.shown_state), -x.task.updated_at, -x.task.id))
     done_rows.sort(key=lambda x: (-(x.done_by if x.done_by is not None else x.task.updated_at), -x.task.id))
     return open_rows, done_rows[:RECENT_DONE_MAX]
 
@@ -384,9 +477,7 @@ def _line(row: Row, now: float) -> str:
                        when=_dur(now - (row.wait_since or now))))
     elif row.quiet_since is None:
         parts.append(report.ago(task.updated_at, now))
-    if row.owner_ended:
-        parts.append(t("⚠ 세션 끝남"))
-    elif row.quiet_since is not None:
+    if row.quiet_since is not None:
         parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
     if task.next_step:
         parts.append(t("다음: {text}", text=task.next_step))
@@ -411,7 +502,7 @@ def render(conn: sqlite3.Connection, now: float) -> str:
     if not open_rows and not done_rows:
         return t("요청 할 일 없음")
     out = [t("요청 할 일 {open}건 진행 중 · 최근 끝남 {done}건", open=len(open_rows), done=len(done_rows))]
-    for state in OPEN_STATES:
+    for state in VIEW_STATES:
         group = [r for r in open_rows if r.shown_state == state]
         if group:
             out.append(f"[{t(LABELS[state])}] {len(group)}")

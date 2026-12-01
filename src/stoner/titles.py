@@ -9,10 +9,11 @@
 import glob
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
-from stoner import store
+from stoner import store, tasks
 
 CLAUDE_KEYS = (("custom-title", "customTitle"), ("agent-name", "agentName"), ("ai-title", "aiTitle"))
 TAIL_BYTES = 2 << 20
@@ -141,6 +142,7 @@ def refresh(conn) -> None:
             if successor:
                 store.merge_session(conn, sid, successor[0], successor[1])
         store.fix_continued_dispatcher_records(conn)  # 예전 merge 가 옛 ID 에 남긴 기록
+        tasks.backfill_handoffs(conn, time.time())  # 그동안 dispatcher 를 못 알아봐 빠진 할 일 줄 (한 번만)
 
 
 def refresh_all(conn) -> None:
