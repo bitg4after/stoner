@@ -176,24 +176,6 @@ def pack_blobs(items: list[tuple[str, bytes]], limit: int) -> str | None:
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
 
-def pack_files(paths: list[str], limit: int) -> str | None:
-    """첨부 파일들 → 봉투 files 필드. 합계가 limit 바이트를 넘으면 NetError."""
-    import base64
-    import hashlib
-    from pathlib import Path
-    if not paths:
-        return None
-    out, total = [], 0
-    for p in paths:
-        data = Path(p).read_bytes()
-        total += len(data)
-        if total > limit:
-            raise NetError(f"첨부 합계 {total // 1024}KB > 상한 {limit // 1024}KB")
-        out.append({"name": Path(p).name, "sha256": hashlib.sha256(data).hexdigest(),
-                    "data": base64.b64encode(data).decode()})
-    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
-
-
 RECV_FILES_MAX = 16          # 받는 쪽 첨부 개수 상한
 RECV_BYTES_MAX = 1024 * 1024  # 받는 쪽 첨부 합계 상한 (보내는 쪽 설정과 무관하게)
 

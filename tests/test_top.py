@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from stoner import hook, mailbox, store, top
+from stoner import hook, mailbox, palettes, store, top
 from stoner.sync import sync
 from tests.test_sync import row, snap
 
@@ -545,15 +545,15 @@ def test_themed_palettes_are_readable():
         if "bg" not in pal:
             continue
         def rgb(key):
-            return top.rgb256(top.hex256(pal[key]))
+            return palettes.rgb256(top.hex256(pal[key]))
         bg = rgb("bg")
-        assert top.contrast(rgb("text"), bg) >= 7, name
-        assert top.contrast(rgb("muted"), bg) >= 4.5, name
-        assert top.contrast(rgb("text"), rgb("sel")) >= 4.5, name
+        assert palettes.contrast(rgb("text"), bg) >= 7, name
+        assert palettes.contrast(rgb("muted"), bg) >= 4.5, name
+        assert palettes.contrast(rgb("text"), rgb("sel")) >= 4.5, name
         for hue in ("red", "green", "yellow", "blue", "magenta", "cyan", "orange"):
-            assert top.contrast(rgb(hue), bg) >= 3, (name, hue)
-            chip_fg = top.rgb256(top.hex256(pal.get("chip_fg", pal["bg"])))
-            assert top.contrast(chip_fg, rgb(hue)) >= 3, (name, hue, "chip")
+            assert palettes.contrast(rgb(hue), bg) >= 3, (name, hue)
+            chip_fg = palettes.rgb256(top.hex256(pal.get("chip_fg", pal["bg"])))
+            assert palettes.contrast(chip_fg, rgb(hue)) >= 3, (name, hue, "chip")
 
 
 def test_raw_escape_sequences_and_aliases(db):
