@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from stoner import adapters, hook, remote, store, tasks, waittab
+from stoner import adapters, hook, ingress, remote, store, tasks, waittab
 
 SID = "s" * 8 + "-0000-0000-0000-000000000001"
 NOW = 1_800_000_000.0
@@ -125,6 +125,74 @@ def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
     assert titles(fake, "W") == ["S0", "S1"] and "WAIT" in fake.ws  # 다른 탭이 남은 대기 workspace 는 그대로
 
 
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("reason", ["permission", "question"])
+def test_dispatcher_hook_records_wait_without_moving_cmux_tab(conn, monkeypatch, agent, reason):
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = ? WHERE session_id = ?", (agent, SID))
+        ingress.assign(conn, SID, NOW - 1)
+        store.set_setting(conn, "lane_tabs", "off")
+    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    remote.handle_hook(agent, {
+        "session_id": SID,
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash" if reason == "permission" else "AskUserQuestion",
+        "tool_use_id": "toolu_dispatcher",
+    }, NOW)
+    if agent == "claude":
+        remote.handle_hook(agent, {
+            "session_id": SID,
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt" if reason == "permission" else "elicitation_dialog",
+        }, NOW + 0.2)
+        assert conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND state = 'queued'",
+                            (SID,)).fetchone()
+
+    assert waittab.waiting(conn, SID)
+    assert row(conn)[0] == reason
+    assert waittab.codex_approval_wait(conn, SID) == (agent == "codex" and reason == "permission")
+    assert fake.calls == [] and titles(fake, "W") == ["S0", "S1"]
+
+    hook.handle(agent, {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "Continue"}, NOW + 1)
+    assert not waittab.waiting(conn, SID)
+    assert fake.calls == []
+
+
+def test_dispatcher_input_notification_does_not_move_cmux_tab(conn, monkeypatch):
+    with conn:
+        ingress.assign(conn, SID, NOW - 1)
+    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    remote.handle_hook("claude", {
+        "session_id": SID,
+        "hook_event_name": "Notification",
+        "notification_type": "agent_needs_input",
+        "message": "Choose a workspace",
+    }, NOW)
+    assert conn.execute("SELECT summary FROM remote_ask WHERE session_id = ? AND state = 'queued'",
+                        (SID,)).fetchone() == ("Choose a workspace",)
+    assert fake.calls == [] and titles(fake, "W") == ["S0", "S1"]
+
+
+def test_former_dispatcher_can_move_and_restore_during_same_wait(conn, monkeypatch):
+    with conn:
+        ingress.assign(conn, SID, NOW - 1)
+    fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S0"}, {"id": "S1"}]),
+                     "WAIT": ("stoner-wait", [{"id": "X"}])})
+    use_cmux(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert fake.calls == []
+
+    with conn:
+        store.insert_session(conn, "new-dispatcher", "codex", "1", "", "/tmp", os.getpid(), NOW)
+        ingress.assign(conn, "new-dispatcher", NOW + 1)
+    assert waittab.mark(conn, SID, "permission", NOW + 2)
+    assert titles(fake, "WAIT") == ["X", "S1"]
+    assert waittab.clear(conn, SID, NOW + 3)
+    assert titles(fake, "W") == ["S0", "S1"]
+
+
 def test_cmux_custom_wait_workspace_name(conn, monkeypatch):
     fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
@@ -135,6 +203,8 @@ def test_cmux_custom_wait_workspace_name(conn, monkeypatch):
 
 
 def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
+    with conn:
+        ingress.assign(conn, SID, NOW - 1)
     fake = FakeCmux({"W": ("stoner-dispatcher", [{"id": "S1", "title": "디스패처"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)

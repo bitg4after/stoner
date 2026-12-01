@@ -173,7 +173,7 @@ def _locked(fn, wait: float = 5.0):
         f.close()
 
 
-def _record(conn, session_id: str, mode: str, target: str | None, origin: str | None = None,
+def _record(conn, session_id: str, mode: str | None, target: str | None, origin: str | None = None,
             index: int | None = None, old_title: str | None = None) -> None:
     """옮기기 전에 되돌릴 정보를 먼저 남김 (옮기는 중에 hook 이 끊겨도 되돌릴 수 있게)."""
     with conn:
@@ -278,6 +278,12 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         old = s.get("title") or ""
         _record(conn, session_id, "cmux-title", surface, old_title=old)
         _cmux(exe, "rename-tab", "--surface", surface, "--", PREFIX + (old or session_id[:8]))
+        return
+    from stoner import ingress
+    role = ingress.get_role(conn)
+    if role and role.session_id == store.resolve_session(conn, session_id):
+        # 대기 기록은 유지하고 이동 예약만 해제. 역할이 넘어가면 다음 알림에서 옮길 수 있음.
+        _record(conn, session_id, None, None)
         return
     index = s.get("index_in_pane", s.get("index"))
     _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title"))
