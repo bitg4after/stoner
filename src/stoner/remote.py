@@ -205,9 +205,13 @@ def _queue_worker_notice(conn, sid: str, now: float) -> None:
     if not any(_worker_channel(conn, channel, store.get_setting(conn, f"{channel}_chat", ""))
                for channel in ("telegram", "slack")):
         return
+    # 대기 하나에 알림 하나: Codex 는 병렬 도구 호출마다 PermissionRequest 를 따로 보내서(수 ms 차이) 같은 대기에 두 번 옴.
+    # 한 문장(INSERT ... WHERE NOT EXISTS)이라 동시에 뜬 두 hook 도 하나만 넣음
     with conn:
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
-                     "VALUES (?, ?, 'permission', '', 'queued', ?, ?)",
+                     "SELECT ?1, ?2, 'permission', '', 'queued', ?3, ?4 WHERE NOT EXISTS ("
+                     "SELECT 1 FROM remote_ask r JOIN session_wait w USING (session_id) WHERE r.session_id = ?2 "
+                     "AND r.mode = ?4 AND r.state IN ('queued', 'done') AND w.cleared_at IS NULL AND r.created_at >= w.since)",
                      (secrets.token_hex(8), sid, now, CODEX_WORKER))
 
 
@@ -559,8 +563,10 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                     return decision("allow")
                 from stoner import waittab
                 question = payload.get("tool_name") == "AskUserQuestion" or payload.get("notification_type") == "elicitation_dialog"
-                # PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서
-                waittab.mark(conn, sid, "question" if question else "permission", now, move=event == "Notification",
+                # Claude: PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서.
+                # Codex 는 Notification hook 이 없어서 PermissionRequest 에서 바로 옮김 (창은 그 뒤에 뜨므로 되돌리기와 겹치지 않음)
+                move = event == "Notification" or (agent == "codex" and event == "PermissionRequest")
+                waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
                              tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
