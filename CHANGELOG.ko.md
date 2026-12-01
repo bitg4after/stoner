@@ -40,6 +40,7 @@
 - 요청 할 일표가 실제 상황과 어긋나던 것: 주인 세션이 끝난 줄은 저장 상태(손으로 둔 `waiting-user` 등)와 상관없이 "세션 끝남 · 확인 필요" 로 따로 묶음 (`stoner top` `f` 거르기에도). '조용' 표시는 권한·질문 창이 떠 있을 때만 빼고 판정해서, 손으로 `waiting-user` 로 둔 줄도 오래 그대로면 표시됨. Codex 주인은 대화들이 같이 쓰는 app-server 데몬 pid 대신 sync 의 종료 기록으로 끝남을 판정
 - `stoner task add|set --handoff <id>` (MCP `task` 의 `handoff`): 손으로 넣은 줄을 handoff 에 이어 넘겨받은 세션의 ack·답장을 따라가게 함 (add 는 맡은 세션을 안 주면 받은 세션)
 - 업데이트 뒤 한 번, 이어진 dispatcher 를 못 알아보던 동안 줄이 안 생긴 최근 72시간 dispatcher handoff 를 할 일표에 채움: 채널 요청 refs 가 있으면 원 요청 줄에, 같은 세션 앞 손으로 넣은 줄이 있으면 그 줄에 잇고, 나머지는 ack 상태를 따른 새 줄
+- worktree 가 티켓 작업이 된 뒤 `stoner tag` 목록에 같은 작업이 티켓·옛 경로로 두 번 나오던 문제 수정
 - `stoner install-mcp --codex-approve` (`--codex-approve-readonly` 의 새 이름, 옛 이름도 됨)가 stoner 가 이미 등록돼 있어도 빠진 Codex 도구 승인(MCP 작업 세션 변경 뒤의 `send`·`ack`)만 더함. 여러 번 실행해도 같고 `--dry-run` 도 됨. 플래그 없이 터미널이 아닌 곳(`/run` 등)에서 돌리면 전에는 승인 질문을 조용히 건너뛰었는데, 이제 빠진 도구와 추가하는 플래그를 알려 줌
 - 턴 중인 Codex 세션에 온 답장이 묻히지 않음. 전에는 cmux agent 알림으로 보내고 '전달됨' 으로 기록했는데 Codex 는 그 알림을 읽지 않아서 `PostToolUse` 주입도 턴 끝의 `codex queue` 도 그 메시지를 건너뜀. 이제 프롬프트 hook 이 도는 Codex 는 그런 메시지를 그대로 두고, Codex `Stop` hook 이 바로 `stoner deliver` 를 띄워 턴이 끝나면 `codex queue` 로 전달
 - 넘겨받은 일이 열려 있는 작업 세션이 터미널에 질문을 남기고 턴을 끝내면 (Codex `Stop` 의 `last_assistant_message` 가 `?`·`까요` 로 끝남) 그 질문(끝 400자)을 handoff 발신자에게 회신으로 보냄. 같은 턴에 그 발신자에게 이미 회신했으면 보내지 않음
