@@ -1728,3 +1728,186 @@ def test_script_ai_note_is_removed_when_closed(benv, monkeypatch):
         userrun.cancel(env.conn, run_id, T0 + 1)
     userrun.flush(env.conn, env.ch, T0 + 2, log=quiet)
     assert any(e[1] == note_ext and "AI 참고 설명 지움" in e[2] for e in env.ch.edits)
+
+
+# ---------- 묶음 승인 (batch.py) ----------
+
+def batch_card(env):
+    """마지막으로 올린 묶음 글 (글 ID, 버튼 데이터). 없으면 None."""
+    for _, ext, rows in reversed(env.ch.buttons):
+        if rows and rows[0][0][1].startswith("rb:b:"):
+            return ext, rows[0][0][1]
+    return None
+
+
+def batch_flush(env, now=T0):
+    from stoner import batch
+    batch.flush(env.conn, env.ch, now, log=quiet)
+
+
+def wait_for(cond):
+    for _ in range(100):
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_batch_approves_low_and_medium_and_runs_scripts_one_by_one(benv, monkeypatch):
+    import json
+    env = benv
+    a = register(env, script(env, "a.sh"))
+    b = register(env, script(env, "b.sh"))
+    h = register(env, script(env, "h.sh", body="rm -rf ./build\n"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    text = env.ch.sent[-1][1]
+    assert "승인 대기 3건" in text and "🔴 높음" in text and "높음은 따로 승인" in text and "2건 모두 승인" in str(env.ch.buttons[-1])
+    assert data.startswith("rb:b:") and data.endswith(":y") and len(data) <= 64
+    m, r = press(env, data, ext)
+    assert isinstance(r.run, userrun.Pin) and r.run.id == a and "줄 섬" in r.edit and "따로 승인" in r.edit
+    assert [row(env, x)["state"] for x in (a, b, h)] == ["running", "announced", "announced"]
+    assert "2건" in r.callback  # 시작 1 + 줄 섬 1 (높음은 안 셈)
+    audit = [json.loads(p) for (p,) in env.conn.execute("SELECT payload FROM event_log WHERE kind = 'approval_batch'")]
+    assert sorted(e["ref"] for e in audit) == sorted([a, b, h]) and {e["approved_by"] for e in audit} == {f"telegram:{OWNER}"}
+    assert press(env, data, ext, n=71)[1].run is None  # 1회용
+    started = []
+    monkeypatch.setattr(userrun, "_run_thread", lambda channel, pin, reply_to, log: started.append(pin.id))
+    batch_flush(env, now=T0 + 2)
+    assert started == [] and row(env, b)["state"] == "announced"  # 앞 실행이 아직 돎
+    assert batch_card(env)[0] == ext  # 남은 것은 높음 1건 → 새 묶음 글 없음
+    with userrun._lock:
+        userrun._slot = None  # 앞 실행이 끝남
+    batch_flush(env, now=T0 + 3)
+    assert wait_for(lambda: started == [b]) and row(env, b)["state"] == "running" and row(env, h)["state"] == "announced"
+    approved = [json.loads(p) for (p,) in env.conn.execute(
+        "SELECT payload FROM event_log WHERE kind = 'user_run' AND summary LIKE '%approved'")]
+    assert {e["id"] for e in approved if e.get("via") == "batch"} == {a, b}
+
+
+def test_batch_needs_two_items_and_a_non_high_one(benv):
+    env = benv
+    register(env, script(env, "a.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    assert batch_card(env) is None
+    register(env, script(env, "h1.sh", body="rm -rf ./x\n"))
+    userrun.cancel(env.conn, userrun._rows(env.conn, "path LIKE '%a.sh'")[0]["id"], T0)
+    register(env, script(env, "h2.sh", body="rm -rf ./y\n"))
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    batch_flush(env, now=T0 + 1)
+    assert batch_card(env) is None  # 높음뿐
+
+
+def test_batch_button_checks_and_changes(benv):
+    env = benv
+    a = register(env, script(env, "a.sh"))
+    register(env, script(env, "b.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    _, r = press(env, data, ext)
+    assert r.run is None and "인원" in r.callback  # 최근 인원 확인 전
+    members_checked(env)
+    _, r = press(env, data, ext, n=72, author=OTHER)  # 승인 사용자가 아님
+    assert r.run is None and "승인할 수 있는 사용자가 아님" in r.callback
+    m = Inbound("telegram", "cb:76", OTHER_GROUP, OWNER, "me", data, ext, False, False, callback_id="76",
+                markup=userrun.markup_of(env.ch.markups.get(ext)))
+    assert all(r.run is None for _, r in ingest(env, m, now=T0 + 1))  # 다른 대화
+    _, r = press(env, data.replace(data.split(":")[3], "x" * 12), ext, n=73)
+    assert r.run is None and "이미 처리됐거나 바뀐" in r.callback
+    c = register(env, script(env, "c.sh"), now=T0 + 1)  # 항목이 바뀜 → 새 글, 옛 버튼 무효
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    batch_flush(env, now=T0 + 1)
+    ext2, data2 = batch_card(env)
+    assert ext2 != ext and any(e[1] == ext and "바뀜" in e[2] for e in env.ch.edits)
+    _, r = press(env, data, ext, n=74, now=T0 + 2)
+    assert r.run is None and row(env, a)["state"] == "announced"
+    swapped = userrun.markup_of([[("❌ 거부", data2)]])
+    _, r = press(env, data2, ext2, n=75, now=T0 + 2, markup=swapped)
+    assert r.run is None and "버튼이 바뀜" in r.callback and row(env, c)["state"] == "announced"
+    batch_flush(env, now=T0 + 3)  # 버튼을 바꿔친 묶음은 버리고 새로 올림
+    ext3, data3 = batch_card(env)
+    assert ext3 not in (ext, ext2)
+
+
+def test_batch_skips_items_that_expired_or_were_handled(benv):
+    env = benv
+    a = register(env, script(env, "a.sh"))
+    b = register(env, script(env, "b.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    with userrun._lock:
+        userrun._pins[a].expires_at = T0  # 누르기 전에 만료
+    with env.conn:
+        userrun.cancel(env.conn, b, T0)
+    _, r = press(env, data, ext)
+    assert r.run is None and r.edit.count("이미 처리됐거나 만료됨") + r.edit.count("만료됨") >= 2
+    assert row(env, a)["state"] != "running" and row(env, b)["state"] == "canceled"
+
+
+def test_batch_includes_channel_permission_buttons(benv, monkeypatch):
+    from stoner import remote
+    env = benv
+    register(env, script(env, "a.sh"))
+    with env.conn:
+        env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
+                         "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
+                         "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    assert "권한 확인" in env.ch.sent[-1][1] and "git status" in env.ch.sent[-1][1]
+    calls = []
+
+    def fake_answer(conn, row, choice, now):
+        calls.append((row["token"], choice))
+        conn.execute("UPDATE remote_ask SET state = 'done', answer = ? WHERE token = ?", (choice, row["token"]))
+        return "✅ 허용함", "원래 글\n\n✅ 허용함"
+    monkeypatch.setattr(remote, "_answer", fake_answer)
+    _, r = press(env, data, ext)
+    assert calls == [("tok1", "y")] and "허용함" in r.edit and "2건" in r.callback
+    batch_flush(env, now=T0 + 2)
+    assert (DM, f"{DM}:5", "원래 글\n\n✅ 허용함") in env.ch.edits  # 개별 버튼 글도 고침
+
+
+def test_batch_count_excludes_prompts_not_actually_answered(benv, monkeypatch):
+    from stoner import remote
+    env = benv
+    register(env, script(env, "a.sh"))
+    with env.conn:
+        env.conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, "
+                         "sent_at, thread_ref, external_id, command) VALUES ('tok1', 'agent-1', 'permission', 'Bash', "
+                         "'git status', 'sent', ?, ?, ?, ?, 'git status')", (T0, T0, DM, f"{DM}:5"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, data = batch_card(env)
+
+    def no_dialog(conn, row, choice, now):  # 화면에 창이 없어 키를 안 넣음
+        conn.execute("UPDATE remote_ask SET state = 'stale', answer = ? WHERE token = ?", (choice, row["token"]))
+        return "화면에 확인 창이 없음", "원래 글\n\n화면에 확인 창이 없음"
+    monkeypatch.setattr(remote, "_answer", no_dialog)
+    _, r = press(env, data, ext)
+    assert "1건" in r.callback and "화면에 확인 창이 없음" in r.edit
+
+
+def test_pending_reposts_batch_card(benv):
+    env = benv
+    register(env, script(env, "a.sh"))
+    register(env, script(env, "b.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    members_checked(env)
+    batch_flush(env)
+    ext, _ = batch_card(env)
+    batch_flush(env, now=T0 + 1)
+    assert batch_card(env)[0] == ext  # 바뀐 것 없으면 그대로
+    ingest(env, dm(9, "/pending"), now=T0 + 1)
+    batch_flush(env, now=T0 + 2)
+    assert batch_card(env)[0] != ext

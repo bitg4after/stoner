@@ -624,3 +624,25 @@ def test_ask_kind_swap_and_low_Y_refused(env):
     assert "이미 처리됐거나" in press(conn, ch, yes.replace(":y", ":Y"), ext).callback
     press(conn, ch, yes.replace("rb:a:", "rb:r:"), ext, n=51)
     assert calls["keys"] == [] and runask.offered(token)
+
+
+def test_batch_card_answers_medium_risky_prompt_with_screen_check(env):
+    """묶음 승인 (batch.py): 위험 확인도 낮음·중간이면 묶음 버튼으로 — 키는 하나씩과 같이 화면 대조 뒤에만."""
+    from stoner import batch
+    conn, calls, ch = env
+    command = "git push origin feature"
+    calls["screen"] = dialog(command)
+    token = risky(conn, command=command)
+    flush(conn, ch)
+    with conn:  # 다른 세션의 일반 권한 확인 버튼 (묶음이 되려면 2건)
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, sent_at, "
+                     "thread_ref, external_id) VALUES ('t2', 's2', 'permission', 'Edit', 'a.py', 'sent', 106, 106, ?, ?)",
+                     (DM, f"{DM}:5"))
+    batch.flush(conn, ch, 107.0, log=quiet)
+    data, ext = ch.buttons[-1][0][0][1], ch.button_exts[-1]
+    assert data.startswith("rb:b:") and "위험 확인" in ch.to(RUN_CHAT)[-1] and command in ch.to(RUN_CHAT)[-1]
+    m = Inbound("telegram", "cb:9", RUN_CHAT, OWNER, "me", data, ext, False, False, callback_id="9",
+                markup=userrun.markup_of(ch.markups[ext]))
+    (_, r), = ingress.ingest(conn, [m], "9", "telegram", 120.0)
+    assert state(conn, token) == ("done", "y") and calls["keys"] and "허용함" in r.edit
+    assert not runask.offered(token)

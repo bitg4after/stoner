@@ -360,9 +360,10 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
-    from stoner import explain, runask
+    from stoner import batch, explain, runask
     runask.reset()
     explain.reset()
+    batch.reset()
 
 
 def _log(msg: str) -> None:
@@ -1058,6 +1059,8 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
     if m.author_id not in cfg.users:
         return _refuse(t("실행을 승인할 수 있는 사용자가 아님"), m)
     if not arg:
+        from stoner import batch
+        batch.repost()  # 묶음 승인 글도 맨 아래에 다시 (다음 관리 회차)
         return Hit(pending_text(conn))
     if word == "cancel":
         ids = arg.split()[1:]
@@ -1091,9 +1094,9 @@ def _tap(why: str, m: Inbound) -> Hit:
 def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
            now: float) -> Hit:
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
-    데이터: rb:<r|a>:<요청 ID·token>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인)."""
+    데이터: rb:<r|a|b>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인)."""
     parts = data.split(":")
-    if len(parts) != 5 or parts[1] not in ("r", "a") or parts[4] not in ("y", "Y", "n"):
+    if len(parts) != 5 or parts[1] not in ("r", "a", "b") or parts[4] not in ("y", "Y", "n"):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
         return _tap(t("원격 실행이 꺼짐 ({why})", why=off), m)
@@ -1107,6 +1110,9 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     from stoner import runask
     if kind == "a":
         return runask.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
+    if kind == "b":
+        from stoner import batch
+        return batch.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     with _lock:
         pin = _pins.get(ref)
         if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext
@@ -1173,31 +1179,42 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
 
 def _start(conn: sqlite3.Connection, m: Inbound, cfg: Config, pin: Pin, now: float) -> Hit:
     """코드·버튼이 맞은 요청을 1회용으로 가져감 (메모리에서 지우고 DB 를 running 으로)."""
+    if why := begin(conn, pin, m.channel, cfg.chat, f"{m.channel}:{m.author_id}", m.external_id, now):
+        return _refuse(why, m)
+    return Hit(t("▶️ #{id} 실행 시작: `{path}` (sha256 `{sha}`)\n끝나면 결과를 여기로 보냄 · 중단: /run stop",
+                 id=pin.id, path=_plain(pin.path), sha=pin.sha256[:16]), claim=pin)
+
+
+def begin(conn: sqlite3.Connection, pin: Pin, channel: str, chat: str, approver: str, approved_ext: str | None,
+          now: float, **audit) -> str | None:
+    """승인된 요청을 1회용으로 가져가 실행 자리를 잡음 (메모리에서 지우고 DB 를 running 으로). 못 하면 이유.
+    _start(코드·버튼)와 batch(묶음 승인 줄)가 같이 씀. audit: 승인 기록(event_log)에 더할 값 (via='batch' 등)."""
     global _slot
     with _lock:
+        if _pins.get(pin.id) is not pin:
+            return t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id)
         if pin.expires_at <= now:
             del _pins[pin.id]
-            return _refuse(t("#{id} 만료됨 → 다시 등록 필요", id=pin.id), m)
-        if pin.channel != m.channel or pin.thread_ref != cfg.chat:  # 알린 뒤 승인 대화 설정이 바뀜
+            return t("#{id} 만료됨 → 다시 등록 필요", id=pin.id)
+        if pin.channel != channel or pin.thread_ref != chat:  # 알린 뒤 승인 대화 설정이 바뀜
             del _pins[pin.id]
-            return _refuse(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id), m)
+            return t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id)
         if _slot is not None:  # 자리는 실행이 끝나거나 _sweep_unstarted 가 비울 때까지 (시간이 지났다고 둘이 돌지 않게)
-            return _refuse(t("다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)", id=_slot.id), m)
-        approver = f"{m.channel}:{m.author_id}"
+            return t("다른 실행(#{id})이 진행 중 → 끝난 뒤 다시 입력 (코드는 그대로)", id=_slot.id)
         n = conn.execute("UPDATE user_run SET state = 'running', approved_by = ?, approved_at = ?, approved_ext = ? "
-                         "WHERE id = ? AND state = 'announced'", (approver, now, m.external_id, pin.id)).rowcount
+                         "WHERE id = ? AND state = 'announced'", (approver, now, approved_ext, pin.id)).rowcount
         del _pins[pin.id]
         if n != 1:
-            return _refuse(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id), m)
+            return t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id)
         # 승인 시점 기록 (받은 글 기록과 같은 트랜잭션): 누가·어느 메시지로·무엇을
-        _event(conn, now, pin.id, "approved", approved_by=approver, approved_ext=m.external_id, path=pin.path,
-               sha256=pin.sha256, requester=pin.requester)
+        _event(conn, now, pin.id, "approved", approved_by=approver, approved_ext=approved_ext, path=pin.path,
+               sha256=pin.sha256, requester=pin.requester, **audit)
         _claimed.add(pin.id)
         _fails.clear()
         _slot = _Slot(pin.id, time.monotonic())
-    _log(f"run #{pin.id} 승인: {approver} ({m.external_id}) {pin.path} sha256 {pin.sha256[:16]}")
-    return Hit(t("▶️ #{id} 실행 시작: `{path}` (sha256 `{sha}`)\n끝나면 결과를 여기로 보냄 · 중단: /run stop",
-                 id=pin.id, path=_plain(pin.path), sha=pin.sha256[:16]), claim=pin)
+    _log(f"run #{pin.id} 승인: {approver} ({approved_ext}) {pin.path} sha256 {pin.sha256[:16]}"
+         + (f" {audit}" if audit else ""))
+    return None
 
 
 def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
