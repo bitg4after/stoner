@@ -188,6 +188,8 @@ def _update_notice(conn, now: float) -> str | None:
     return shared.text("hook.update", n=behind)
 
 
+# 턴이 끝난 이벤트 → agent_session.turn_ended_at (lanes.py). native/src/bin/hook.rs TURN_END_EVENTS 와 같음
+TURN_END_EVENTS = ("Stop", "SessionEnd")
 # waittab.CLEAR_EVENTS 와 같음 (native/src/bin/hook.rs WAIT_CLEAR_EVENTS 도)
 WAIT_CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 WAIT_PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"  # waittab.PENDING_SQL
@@ -246,6 +248,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)),
                                    os.environ.get("CMUX_SURFACE_ID") or None)
         store.touch_session(conn, session_id, now, prompt=event == "UserPromptSubmit", ended=event == "SessionEnd",
+                            turn_end=event in TURN_END_EVENTS,
                             socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
                             # cmux 안에서 뜬 에이전트의 surface. top 의 cmux 이동에 씀 (물려받은 값일 수 있어 알림은 adapters.cmux_surface_of)
                             cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)

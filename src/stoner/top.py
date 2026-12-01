@@ -25,7 +25,8 @@ _EN = {
     "할 일 {n}": "Tasks {n}", "요청 할 일 {n}": "Requested tasks {n}", " · 거름: {state}": " · filter: {state}",
     "이 상태 할 일 없음 — f 로 거르기 바꾸기": "no tasks in this state — f to change filter",
     "번호": "No.", "맡은 세션": "Owner", "표시": "Flags", "다음·회신": "Next / reply",
-    "할 일 진행 {open} · 응답 대기 {wait}": "tasks open {open} · waiting {wait}", "할 일": "Tasks", "응답 대기": "waiting",
+    "할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}": "tasks open {open} · waiting {wait} · idle {idle}",
+    "할 일": "Tasks", "선택 대기": "waiting",
     "할 일 #{ref}": "Task #{ref}",
     "#{id}  {state}  ·  채널 {channel}": "#{id}  {state}  ·  channel {channel}",
     "만듦 {created}  ·  마지막 변경 {updated}  ·  끝남 {done}": "created {created}  ·  updated {updated}  ·  done {done}",
@@ -579,7 +580,7 @@ def _peer_settings(conn, headers) -> Section:
 
 
 TASK_FILTERS = (None, *tasks.VIEW_STATES, "done")  # f 로 도는 순서 (None = 전체)
-TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
+TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
 
 
 def task_section(conn, now: float, state_filter: str | None = None) -> Section:
@@ -590,7 +591,7 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
     for state, rows in groups:
         if state_filter and state != state_filter:
             continue
-        label = tasks.t("최근 끝남") if state == "done" else tasks.t(tasks.LABELS[state])
+        label = tasks.t("최근 완료") if state == "done" else tasks.t(tasks.LABELS[state])
         for i, r in enumerate(rows):
             task = r.task
             if r.wait_reason:
@@ -614,12 +615,13 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
             ], "task", str(task.id), bold=state == "waiting-user"))
     if not items:
         items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
-    shown = tasks.t("최근 끝남") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
+    shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else ""),
                    items, tab=t("할 일 {n}", n=len(open_rows)),
                    headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시"), t("다음·회신")],
-                   meta={"board": True, "open": len(open_rows), "waiting": waiting})
+                   meta={"board": True, "open": len(open_rows), "waiting": waiting,
+                         "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
 
 
 def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
@@ -734,7 +736,8 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter)
-    summary.cells.insert(1, (t("할 일 진행 {open} · 응답 대기 {wait}", open=board.meta["open"], wait=board.meta["waiting"]),
+    summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
+                               wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
     summary.text = "  ".join(c for c, _ in summary.cells if c)
     none = [Item(t("없음"))]
@@ -1286,7 +1289,7 @@ def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
     stale = meta.get("last_sync") is None or now - meta["last_sync"] > 1800  # 30분 넘게 sync 안 됨
     chips = [
         (f"☐ {t('할 일')} {meta.get('tasks', 0)}", "badge" if meta.get("tasks") else "muted"),
-        (f"⏸ {t('응답 대기')} {meta.get('waiting', 0)}", "warn" if meta.get("waiting") else "muted"),
+        (f"⏸ {t('선택 대기')} {meta.get('waiting', 0)}", "warn" if meta.get("waiting") else "muted"),
         (f"● {t('세션')} {meta['sessions']}", "ok" if meta["sessions"] else "muted"),
         (f"▤ {t('작업')} {meta['work']}", "badge" if meta["work"] else "muted"),
         (f"△ {t('확인 필요')} {meta['ask']}", "warn" if meta["ask"] else "muted"),

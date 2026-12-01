@@ -7,7 +7,8 @@
     dispatcher 가 refs 없이 넘긴 handoff (터미널 등 채널 밖에서 받은 요청, 넘긴 dispatcher 를 근거로 함)
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
-  - 사용자 응답 대기: 주인 세션에 권한 확인·질문 창이 떠 있으면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
+  - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
+  - 유휴: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
   - 세션 끝남 · 확인 필요: 주인 세션이 끝났는데 안 닫힌 줄 (저장 상태와 따로 묶어 보임)
   - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시 (권한·질문 창이 떠 있을 때만 빼고)
   - 보충: 업데이트 뒤 한 번, 줄이 안 생긴 최근 dispatcher handoff 를 채움 (backfill_handoffs)
@@ -16,21 +17,21 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass
 
-from stoner import i18n, store
+from stoner import i18n, lanes, store
 
 _EN = {
-    "작업 중": "working", "리뷰": "review", "사용자 응답 대기": "waiting for user", "다른 세션 대기": "waiting for session",
-    "끝남": "done", "실패": "failed", "거절됨": "declined",
-    "요청 할 일 {open}건 진행 중 · 최근 끝남 {done}건": "{open} requests open · {done} recently finished",
+    "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
+    "완료": "done", "실패": "failed", "거절됨": "declined",
+    "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "요청 할 일 없음": "no open requests",
-    "최근 끝남": "recently finished",
+    "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
     "⚠ {when} 조용": "⚠ quiet {when}", "⚠ 세션 끝남": "⚠ session ended",
     "세션 끝남 · 확인 필요": "session ended · check",
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
     "{reason} 대기 {when}": "{reason} wait {when}",
-    "권한 확인": "permission", "질문": "question", "방금": "just now",
+    "권한 확인": "permission", "질문": "question", "질문 글": "question text", "방금": "just now",
     "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
@@ -45,12 +46,14 @@ t = i18n.translator(_EN)
 
 OPEN_STATES = ("waiting-user", "working", "review", "waiting-session")
 OWNER_ENDED = "owner-ended"  # 보기 전용: 주인 세션이 끝났는데 안 닫힌 줄 (저장하지 않음)
-VIEW_STATES = ("waiting-user", OWNER_ENDED, "working", "review", "waiting-session")
+IDLE = "idle"  # 보기 전용: working 인데 주인 세션이 턴을 끝내고 쉼 (저장하지 않음, lanes.view_state)
+VIEW_STATES = ("waiting-user", OWNER_ENDED, IDLE, "working", "review", "waiting-session")
 DONE_STATES = ("done", "failed", "declined")
 STATES = OPEN_STATES + DONE_STATES
-LABELS = {"working": "작업 중", "review": "리뷰", "waiting-user": "사용자 응답 대기", "waiting-session": "다른 세션 대기",
+# 작업 세션 상태 이름(lanes.LABELS: 선택 대기·진행 중·유휴·완료)과 맞춤
+LABELS = {"working": "진행 중", "review": "리뷰", "waiting-user": "선택 대기", IDLE: "유휴", "waiting-session": "다른 세션 대기",
           OWNER_ENDED: "세션 끝남 · 확인 필요",
-          "done": "끝남", "failed": "실패", "declined": "거절됨"}
+          "done": "완료", "failed": "실패", "declined": "거절됨"}
 DONE_MARK = {"done": "✓", "failed": "✗", "declined": "–"}
 # handoff ack 상태 → 할 일 상태
 ACK_STATE = {"accepted": "working", "working": "working", "completed": "done", "failed": "failed", "declined": "declined"}
@@ -427,6 +430,8 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
         shown = OWNER_ENDED
     else:
         shown = "waiting-user" if reason else task.state
+        if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
+            shown = IDLE
     last = max(task.updated_at, seen or 0)
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
     quiet = last if not reason and not ended and now - last >= quiet_after else None
@@ -486,7 +491,7 @@ def _line(row: Row, now: float) -> str:
     return " · ".join(parts)
 
 
-WAIT_LABEL = {"permission": "권한 확인", "question": "질문"}
+WAIT_LABEL = {"permission": "권한 확인", "question": "질문", lanes.ASK_REASON: "질문 글"}
 
 
 def completion_label(row: Row, now: float) -> str:
@@ -501,14 +506,14 @@ def render(conn: sqlite3.Connection, now: float) -> str:
     open_rows, done_rows = board(conn, now)
     if not open_rows and not done_rows:
         return t("요청 할 일 없음")
-    out = [t("요청 할 일 {open}건 진행 중 · 최근 끝남 {done}건", open=len(open_rows), done=len(done_rows))]
+    out = [t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows))]
     for state in VIEW_STATES:
         group = [r for r in open_rows if r.shown_state == state]
         if group:
             out.append(f"[{t(LABELS[state])}] {len(group)}")
             out += [f"  {_line(r, now)}" for r in group]
     if done_rows:
-        out.append(f"[{t('최근 끝남')}]")
+        out.append(f"[{t('최근 완료')}]")
         out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title} · {completion_label(r, now)}"
                 for r in done_rows]
     return "\n".join(out)

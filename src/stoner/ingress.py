@@ -1106,7 +1106,7 @@ def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: s
 
 
 def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                  profile: LaunchProfile = DEFAULT_LAUNCH) -> str:
+                  profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> str:
     """Quote template bindings and use one launch profile for inline and script-based launchers."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     title = name or "stoner-work"
@@ -1120,13 +1120,13 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
     if inline:
         template = template.replace(inline, "{agent_argv}")
     values = {"{session_id}": session_id, "{prompt}": prompt, "{cwd}": cwd, "{claude}": agent,
-              "{script}": str(launcher_path(session_id)), "{name}": title}
-    return re.sub(r"\{session_id\}|\{prompt\}|\{cwd\}|\{claude\}|\{script\}|\{name\}|\{agent_argv\}",
+              "{script}": str(launcher_path(session_id)), "{name}": title, "{workspace}": workspace}
+    return re.sub(r"\{session_id\}|\{prompt\}|\{cwd\}|\{claude\}|\{script\}|\{name\}|\{agent_argv\}|\{workspace\}",
                   lambda match: agent if match[0] == "{agent_argv}" else shlex.quote(values[match[0]]), template)
 
 
 def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-          profile: LaunchProfile = DEFAULT_LAUNCH) -> None:
+          profile: LaunchProfile = DEFAULT_LAUNCH, workspace: str = "stoner-running") -> None:
     """Start the terminal launcher using a Stoner-controlled command line."""
     if template not in (*DISPATCHER_TEMPLATES.values(), *WORK_TEMPLATES.values()):
         raise OSError(t("관리 세션은 기본 실행 틀이 필요함 (dispatcher_command = preset:<도구>)"))
@@ -1143,13 +1143,14 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
                                 profile=profile)
     from stoner.proc import command_args
-    command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile)
+    command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
     log = store.db_path().parent / "dispatcher.log"
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("ab") as out:
-            shown = spawn_command(rendered_template, session_id, cwd, prompt=f"<안내문 {len(prompt)}자>", name=name, profile=profile)
+            shown = spawn_command(rendered_template, session_id, cwd, prompt=f"<안내문 {len(prompt)}자>", name=name, profile=profile,
+                                  workspace=workspace)
             label = profile.report(session_id, worker=template in WORK_TEMPLATES.values())
             out.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {'sh -c' if shell else 'exec'}: {shown} · {label}\n".encode())
             out.flush()
@@ -1196,14 +1197,15 @@ WORK_TEMPLATES = {k: v.replace("-s stoner-dispatcher", "-s stoner-work-{session_
                   .replace("--session-id {session_id} {prompt}", "--session-id {session_id} --name {name} {prompt}")
                   .replace("stoner-dispatcher", "stoner-work")
                   for k, v in DISPATCHER_TEMPLATES.items()}
-# cmux 는 작업 세션마다 workspace 를 새로 만들지 않고, 있는 stoner-work workspace 에 탭(surface)을 더함 (없을 때만 새로).
+# cmux 는 작업 세션마다 workspace 를 새로 만들지 않고, 있는 {workspace} 에 탭(surface)을 더함 (없을 때만 새로).
+# {workspace}: lanes.spawn_workspace — 레인을 켜면 진행 중 workspace(stoner-running), 끄면 예전처럼 stoner-work.
 # new-surface 는 --command 를 셸에 입력하므로 짧은 {script} (두 갈래 모두: 안 쓴 {script} 파일이 남지 않게).
 # new-surface 는 제목 옵션이 없어서 탭 이름은 {script} 가 자기 탭(CMUX_SURFACE_ID)을 rename-tab 으로 바꿈 (write_launcher)
 WORK_TEMPLATES["cmux"] = (
     "ws=$(cmux --json tree --all | python3 -c 'import json,sys; print(next((w[\"id\"] for win in json.load(sys.stdin)"
-    "[\"windows\"] for w in win[\"workspaces\"] if w[\"title\"] == \"stoner-work\"), \"\"))'); "
+    "[\"windows\"] for w in win[\"workspaces\"] if w[\"title\"] == sys.argv[1]), \"\"))' {workspace}); "
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
-    "else cmux new-workspace --name stoner-work --cwd {cwd} --focus false --command {script}; fi")
+    "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
 
 def work_template(conn: sqlite3.Connection) -> str:
@@ -1261,8 +1263,9 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                              now=now, reply_to=request[1])
             launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
             name = work_title(subject, body)
+            from stoner import lanes
             spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(), name=name,
-                  **launch_options)
+                  workspace=lanes.spawn_workspace(conn), **launch_options)
             from stoner import tabs
             tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
     except OSError as e:

@@ -1,0 +1,259 @@
+"""작업 세션 상태 4가지와 탭 모으기 (lanes.py) · 선택 대기에서 풀린 탭을 레인으로 되돌리기 (waittab.py)."""
+import os
+
+import pytest
+
+from stoner import adapters, hook, lanes, mailbox, store, tasks, waittab
+from tests.test_waittab import FakeCmux, FakeHerdr
+
+SID = "a" * 8 + "-0000-0000-0000-000000000001"
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture
+def conn():
+    c = store.connect()
+    with c:
+        store.insert_session(c, SID, "claude", "1", "", "/tmp", os.getpid(), NOW - 1000)
+        c.execute("UPDATE agent_session SET title = '레인 작업' WHERE session_id = ?", (SID,))
+    yield c
+    c.close()
+
+
+def turn(conn, start=None, end=None, seen=None):
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ?, last_seen_at = ? WHERE session_id = ?",
+                     (start, end, seen if seen is not None else max(x for x in (start, end, NOW - 1000) if x), SID))
+
+
+def handoff(conn, state: str) -> str:
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, body="일", now=NOW - 900)
+        conn.execute("UPDATE message SET state = ? WHERE id = ?", (state, mid))
+    return mid
+
+
+def use_cmux(monkeypatch, fake: FakeCmux, surface="S1"):
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("cmux", surface))
+    monkeypatch.setattr(waittab, "run", fake.run)
+    monkeypatch.setattr(lanes, "run", fake.run)
+    monkeypatch.setattr(lanes, "surface_sessions", lambda conn, tree, ids: {surface: SID})
+    monkeypatch.setattr(lanes, "_busy", lambda surface: lambda: False)
+
+
+def where(fake, surface="S1") -> str:
+    return next(w["title"] for w in fake.ws.values() if any(s["id"] == surface for s in w["surfaces"]))
+
+
+def reconcile(conn, now):
+    return lanes.reconcile(conn, now, live=type("L", (), {"pids": {SID: os.getpid()}, "agents": {"claude"}})())
+
+
+# ---------- 상태 ----------
+
+@pytest.mark.parametrize("start, end, wait, ho, want", [
+    (NOW - 5, None, False, None, lanes.RUNNING),               # 턴 진행 중
+    (NOW - 100, NOW - 50, False, None, lanes.IDLE),            # 턴 끝, handoff 없음 (직접 연 세션)
+    (NOW - 100, NOW - 50, False, "working", lanes.IDLE),       # 넘겨받은 일이 안 끝남
+    (NOW - 100, NOW - 50, False, "completed", lanes.DONE),
+    (NOW - 5, None, False, "completed", lanes.RUNNING),        # 완료 뒤 다시 지시 → 진행 중
+    (NOW - 5, None, True, None, lanes.WAIT),                   # 권한 창은 턴 안에서 떠도 대기가 이김
+])
+def test_state_priority(conn, start, end, wait, ho, want):
+    turn(conn, start, end)
+    if ho:
+        handoff(conn, ho)
+    if wait:
+        with conn:
+            conn.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')", (SID, NOW))
+    assert lanes.lane_for(conn, SID, NOW) == want
+
+
+def test_open_turn_without_stop_ends_after_stuck_sec_unless_screen_busy(conn):
+    turn(conn, NOW - 700, None, seen=NOW - 650)  # Esc 로 끊어 Stop 이 안 옴
+    assert lanes.lane_for(conn, SID, NOW) == lanes.IDLE
+    assert lanes.lane_for(conn, SID, NOW, busy=lambda: True) == lanes.RUNNING  # 오래 도는 도구
+    turn(conn, NOW - 700, None, seen=NOW - 100)
+    assert lanes.lane_for(conn, SID, NOW) == lanes.RUNNING
+
+
+def test_timers_damp_running_idle_flapping(conn):
+    turn(conn, NOW - 100, NOW - 29)
+    assert lanes.lane_for(conn, SID, NOW, current=lanes.RUNNING) == lanes.RUNNING  # 끝난 지 29초 → 그대로
+    turn(conn, NOW - 100, NOW - 31)
+    assert lanes.lane_for(conn, SID, NOW, current=lanes.RUNNING) == lanes.IDLE
+    turn(conn, NOW - 9, NOW - 31)
+    assert lanes.lane_for(conn, SID, NOW, current=lanes.IDLE) == lanes.IDLE        # 짧은 턴은 안 옮김
+    turn(conn, NOW - 11, NOW - 31)
+    assert lanes.lane_for(conn, SID, NOW, current=lanes.IDLE) == lanes.RUNNING
+    with conn:
+        store.set_setting(conn, "lane_idle_after_sec", "0")
+    turn(conn, NOW - 100, NOW - 1)
+    assert lanes.lane_for(conn, SID, NOW, current=lanes.RUNNING) == lanes.IDLE
+
+
+def test_hook_records_turn_end_on_stop(conn):
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "x"}, NOW)
+    assert lanes.lane_for(conn, SID, NOW + 1) == lanes.RUNNING
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + 2)
+    assert conn.execute("SELECT turn_ended_at FROM agent_session WHERE session_id = ?", (SID,)).fetchone()[0] == NOW + 2
+    assert lanes.lane_for(conn, SID, NOW + 3) == lanes.IDLE
+
+
+# ---------- 오늘 문제: 답한 뒤 원래 자리(stoner-work)로 돌아가 섞임 ----------
+
+@pytest.mark.parametrize("origin", ["stoner-work", "stoner-idle"])
+def test_answered_tab_goes_to_running_lane_not_back_to_origin(conn, monkeypatch, origin):
+    fake = FakeCmux({"W": (origin, [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}, {"id": "S2"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 5, None)
+    waittab.mark(conn, SID, "permission", NOW)
+    assert where(fake) == "stoner-wait"
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")  # 답함 → 턴은 계속
+    assert where(fake) == "stoner-running"
+    assert any(w["title"] == "stoner-wait" for w in fake.ws.values())  # 빈 대기 workspace 도 남김 (고정)
+
+
+def test_answered_after_turn_end_goes_to_idle_lane(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 50, NOW - 40)
+    waittab.mark(conn, SID, "question", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="Stop")
+    assert where(fake) == "stoner-idle"
+
+
+def test_user_workspace_tab_still_goes_back_to_origin(conn, monkeypatch):
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}, {"id": "S2"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 5, None)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
+    assert [s["id"] for s in fake.ws["W"]["surfaces"]] == ["S0", "S1", "S2"]
+
+
+def test_lane_tabs_off_keeps_origin_restore(conn, monkeypatch):
+    with conn:
+        store.set_setting(conn, "lane_tabs", "off")
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1)
+    assert where(fake) == "stoner-work"
+    assert lanes.reconcile(conn, NOW + 2) == []
+
+
+def test_herdr_answered_tab_goes_to_lane_workspace(conn, monkeypatch):
+    fake = FakeHerdr({"w1": ("stoner-idle", [("a", ["T0"]), ("레인 작업", ["T1"])])}, focused="w9")
+    monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("herdr", fake.pane_of("T1")))
+    monkeypatch.setattr(waittab, "run", fake.run)
+    turn(conn, NOW - 5, None)
+    waittab.mark(conn, SID, "permission", NOW)
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
+    assert [w["label"] for w in fake.ws.values() if any("T1" in t["terms"] for t in w["tabs"])] == ["stoner-running"]
+    assert any(w["label"] == "stoner-wait" for w in fake.ws.values())  # 빈 대기 workspace 를 안 닫음
+
+
+# ---------- 감시기 회차 ----------
+
+def test_reconcile_renames_legacy_pins_and_moves(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    assert reconcile(conn, NOW) == [(SID, lanes.RUNNING)]
+    titles = {w["title"]: w for w in fake.ws.values()}
+    assert set(titles) == {"stoner-idle", "stoner-running", "stoner-wait"}  # stoner-work → stoner-idle
+    assert all(w["pinned"] for w in titles.values())
+    assert [s["id"] for s in titles["stoner-idle"]["surfaces"]][0] == "S0"  # 남은 탭 + 빈 셸
+    assert len(titles["stoner-idle"]["surfaces"]) == 2
+    assert where(fake) == "stoner-running"
+    assert all(c[-2:] == ["--focus", "false"] for c in fake.calls if c[0] in ("move-surface", "new-workspace", "new-surface"))
+    # 턴 끝 → 30초 지나야 유휴로, 완료면 ✓
+    with conn:
+        conn.execute("UPDATE agent_session SET turn_ended_at = ? WHERE session_id = ?", (NOW + 10, SID))
+    handoff(conn, "completed")
+    assert reconcile(conn, NOW + 20) == []
+    assert reconcile(conn, NOW + 41) == [(SID, lanes.DONE)]
+    s1 = next(s for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
+    assert where(fake) == "stoner-idle" and s1["title"] == "✓ 레인 작업"
+    # 다시 지시 → 10초 넘게 이어지면 진행 중, ✓ 뗌
+    with conn:
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, last_seen_at = ? WHERE session_id = ?",
+                     (NOW + 100, NOW + 100, SID))
+    assert reconcile(conn, NOW + 105) == []
+    assert reconcile(conn, NOW + 111) == [(SID, lanes.RUNNING)]
+    assert where(fake) == "stoner-running" and s1["title"] == "레인 작업"
+
+
+def test_reconcile_skips_tab_user_is_viewing_and_user_workspaces(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S1", "selected_in_pane": True}, {"id": "S0"}])}, selected="W")
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    assert reconcile(conn, NOW) == [] and where(fake) == "stoner-idle"
+    fake2 = FakeCmux({"M": ("내 작업", [{"id": "S1"}, {"id": "S0"}])})
+    use_cmux(monkeypatch, fake2)
+    assert reconcile(conn, NOW) == [] and where(fake2) == "내 작업"
+
+
+def test_reconcile_places_new_spawned_work_once(conn, monkeypatch):
+    from stoner import tabs
+    with conn:
+        tabs.record_work(conn, SID, NOW - 100, "레인 작업")
+    fake = FakeCmux({"M": ("어딘가", [{"id": "S1"}, {"id": "S0"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    assert reconcile(conn, NOW) == [(SID, lanes.RUNNING)]
+    # 사용자가 다른 데로 옮기면 그 뒤로는 안 건드림
+    fake.run(["cmux", "move-surface", "--surface", "S1", "--workspace", "M"])
+    assert reconcile(conn, NOW + 1) == [] and where(fake) == "어딘가"
+
+
+def test_reconcile_respects_move_max(conn, monkeypatch):
+    with conn:
+        store.set_setting(conn, "lane_move_max", "0")
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    turn(conn, NOW - 60, None)
+    assert reconcile(conn, NOW) == [] and where(fake) == "stoner-idle"
+
+
+def test_ask_text_marks_wait_once_per_turn(conn, monkeypatch, tmp_path):
+    from stoner import account, remote
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        conn.execute("INSERT INTO session_lane (session_id, lane, at) VALUES (?, 'idle', ?)", (SID, NOW - 100))
+    text = {"v": "이렇게 진행할까요?"}
+    monkeypatch.setattr(account, "transcript_of", lambda sid: str(tmp_path / "t.jsonl"))
+    monkeypatch.setattr(remote, "last_assistant_text", lambda path: text["v"])
+    turn(conn, NOW - 100, NOW - 10)
+    assert not lanes.ask_text(conn, SID, NOW)          # 턴 끝난 지 30초 전
+    assert lanes.ask_text(conn, SID, NOW + 25)
+    assert waittab.waiting(conn, SID) and where(fake) == "stoner-wait"
+    assert tasks.WAIT_LABEL[lanes.ASK_REASON] == "질문 글"
+    waittab.clear(conn, SID, NOW + 30, event="UserPromptSubmit")
+    assert not lanes.ask_text(conn, SID, NOW + 60)     # 같은 턴은 다시 안 찍음
+    text["v"] = "끝냈음."
+    turn(conn, NOW + 100, NOW + 110)
+    assert not lanes.ask_text(conn, SID, NOW + 200)
+
+
+def test_ask_text_ignores_unmanaged_and_unreadable(conn, monkeypatch):
+    from stoner import account
+    turn(conn, NOW - 100, NOW - 50)
+    assert not lanes.ask_text(conn, SID, NOW)  # 레인이 관리하지 않는 세션
+    with conn:
+        conn.execute("INSERT INTO session_lane (session_id, lane, at) VALUES (?, 'idle', ?)", (SID, NOW - 100))
+    monkeypatch.setattr(account, "transcript_of", lambda sid: None)
+    assert not lanes.ask_text(conn, SID, NOW)  # 대화 기록을 못 읽으면 안 물은 것으로
+
+
+def test_task_board_shows_idle_when_owner_stopped(conn):
+    with conn:
+        tid = tasks.add(conn, "멈춘 일", NOW - 500, owner=SID)
+    turn(conn, NOW - 100, NOW - 60)
+    assert tasks.detail(conn, tid, NOW).shown_state == tasks.IDLE
+    assert "[유휴] 1" in tasks.render(conn, NOW)
+    turn(conn, NOW - 5, NOW - 60)
+    assert tasks.detail(conn, tid, NOW).shown_state == "working"

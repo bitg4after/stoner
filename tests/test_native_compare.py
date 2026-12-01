@@ -50,9 +50,10 @@ def dump(db: Path, tmp: Path) -> dict:
         return None if x is None else "T"
     out = {
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
-        "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11]) for r in conn.execute(
+        "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11], t(r[12]))
+                    for r in conn.execute(
             "SELECT session_id, agent, agent_version, env_stack, pid, started_at, last_seen_at, last_prompt_at, ended_at "
-            "IS NOT NULL, waiter_token, messaging_socket, continued_in FROM agent_session ORDER BY session_id")],
+            "IS NOT NULL, waiter_token, messaging_socket, continued_in, turn_ended_at FROM agent_session ORDER BY session_id")],
         "worktree": sorted((r[0], r[1], r[2], t(r[3])) for r in conn.execute(
             "SELECT session_id, worktree_path, touches, worked_at FROM session_worktree")),
         "pr": sorted(conn.execute("SELECT session_id, url FROM session_pr")),
