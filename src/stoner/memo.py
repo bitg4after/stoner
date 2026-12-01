@@ -207,9 +207,12 @@ def add(conn, body: str, now: float | None = None, author: str | None = None, ti
 
 
 def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
-         query: str | None = None, limit: int = 100, kind: str | None = None) -> list[Memo]:
+         query: str | None = None, limit: int = 100, kind: str | None = None, *,
+         done_only: bool = False, literal_query: bool = False) -> list[Memo]:
     where, params = [], []
-    if not include_done:
+    if done_only:
+        where.append("done_at IS NOT NULL")
+    elif not include_done:
         where.append("done_at IS NULL")
     if unit:
         where.append("work_unit_id = ?")
@@ -218,8 +221,12 @@ def find(conn, include_done: bool = False, unit: str | None = None, author: str 
         where.append("author = ?")
         params.append(author)
     if query:
-        where.append("body LIKE ?")
-        params.append(f"%{query}%")
+        if literal_query:
+            where.append("instr(lower(body), lower(?)) > 0")
+            params.append(query)
+        else:
+            where.append("body LIKE ?")
+            params.append(f"%{query}%")
     sql = f"SELECT {COLUMNS} FROM memo" + (" WHERE " + " AND ".join(where) if where else "") + \
         " ORDER BY done_at IS NOT NULL, created_at DESC" + ("" if kind else " LIMIT ?")
     rows = [Memo(*r) for r in conn.execute(sql, (*params,) if kind else (*params, limit))]

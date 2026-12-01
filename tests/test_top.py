@@ -1090,3 +1090,71 @@ def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, la
     app.handle(10, 22)
     assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
     assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
+
+
+@pytest.mark.parametrize(("lang", "expired", "approved", "done"), [
+    ("ko", "만료", "승인", "완료"), ("en", "expired", "Approval", "done"),
+])
+def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired, approved, done):
+    from stoner import memo
+
+    conn, source = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        approved_id = conn.execute(
+            "INSERT INTO memo (body, created_at, kind, source, until_at) VALUES (?, ?, ?, ?, ?)",
+            ("Release review", now, "approved", source, now - 20),
+        ).lastrowid
+        closed = memo.add(conn, "[완료 기록] 배포 기록", now - 10)
+        memo.done(conn, closed, now)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 6
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    preview = next((screen.line(y) for y in range(22) if "Release" in screen.line(y)), "")
+    assert expired in preview and approved in preview
+    app.handle(curses.KEY_DOWN, 22)
+    app.handle(10, 22)
+    assert app.detail[3] == str(approved_id)
+    assert source in text(app.detail[1]) and expired in text(app.detail[1])
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, approved_id).done_at is not None
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, approved_id).done_at is not None and app.message
+    app.draw(screen)
+    assert app.message in screen.line(21)
+    app.handle(27, 22)
+    app.handle(ord("f"), 22)
+    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(closed), str(approved_id)}
+    assert any(it.text.startswith(done) for it in app.sections[6].items)
+
+
+def test_memo_search_full_body_unicode_and_literal_punctuation(db):
+    from stoner import memo
+
+    conn, _ = db
+    found = memo.add(conn, "검색 결과\n한국어 100%")
+    memo.add(conn, "다른 검색\n한국어 100x")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 6
+    app.handle(ord("/"), 22)
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    assert any("메모 검색" in screen.line(y) for y in range(22))
+    for char in "한국어 100%x":
+        app.compose_key(char)
+    app.compose_key("\x7f")
+    app.compose_key("\r")
+    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(found)}
+    assert app.selected().ref == str(found)
+    app.handle(ord("/"), 22)
+    app.compose_key("x")
+    app.compose_key("\x1b")
+    assert app.memo_query == "한국어 100%"
+    app.handle(ord("/"), 22)
+    app.compose_key("\x15")
+    app.compose_key("\r")
+    assert len([it for it in app.sections[6].items if it.kind == "memo"]) == 2
