@@ -219,7 +219,6 @@ def test_channel_memo_by_the_user_can_be_an_approval(conn):
     done = ingest(conn, FakeChannel(), msg(7, "/memo [APPROVED] 오늘 배포까지"), msg(8, "/memo 그냥 메모"))
     first, second = (memo.get(conn, r.memo_id) for _, r in done)
     assert first.kind == "approved" and first.source == "telegram:55:7"
-    assert memo.user_message(conn, first.source) == "telegram:55:7"  # 나중에 고칠 때도 채널 기록으로 확인됨
     assert second.kind == "note" and second.source is None
     assert ingress is not None
 

@@ -128,12 +128,6 @@ def _user_row(conn, source: str) -> tuple[str, float, set[str]] | None:
     return mid, row[2], {f"{row[0]}:{row[3]}", *([row[4]] if row[4] else [])}  # 메시지 ID 꼴·<채널>:<ID> 꼴
 
 
-def user_message(conn, source: str) -> str | None:
-    """source 가 사용자가 채널로 직접 보낸 메시지면 그 ID (_user_row 참고)."""
-    row = _user_row(conn, source)
-    return row[0] if row else None
-
-
 def _checked(conn, body: str, kind: str | None, source: str | None, until: float | None, now: float,
              by_user: bool = False, after: tuple[int, float] | None = None
              ) -> tuple[str | None, str | None, float | None]:

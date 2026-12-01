@@ -849,7 +849,7 @@ def test_attachment_split_across_txs(pair, tmp_path):
 
 def test_attachment_limit_and_bad_files():
     with pytest.raises(NetError, match="상한"):
-        seal.pack_files([__file__], 10)
+        seal.pack_blobs([("report.bin", b"x" * 11)], 10)
     with pytest.raises(NetError, match="sha256"):
         seal.unpack_files('[{"name":"x","sha256":"00","data":"aGk="}]')
     assert seal.unpack_files('[{"name":"../../etc/passwd","sha256":"' +

@@ -123,3 +123,23 @@ def pick(conn, rng=random) -> tuple[str, str]:
         return "Sage", ""
     name, _, dark, colors = next(p for p in PALETTES if slug(p[0]) == want)
     return name, skin_css(dark, colors)
+
+
+def rgb256(n: int) -> tuple[int, int, int]:
+    """xterm 256색 번호 → 실제로 보이는 RGB (16 이상만)."""
+    if n >= 232:
+        v = 8 + (n - 232) * 10
+        return v, v, v
+    n -= 16
+    levels = (0, 95, 135, 175, 215, 255)
+    return levels[n // 36], levels[n // 6 % 6], levels[n % 6]
+
+
+def contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    """WCAG 대비율 (1~21). 본문 글자는 4.5 이상이면 읽기 편함."""
+    def lum(c):
+        ch = [v / 255 for v in c]
+        ch = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in ch]
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+    la, lb = sorted((lum(a), lum(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
