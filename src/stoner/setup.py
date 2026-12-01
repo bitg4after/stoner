@@ -433,7 +433,8 @@ def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
     return notes
 
 
-def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False) -> None:
+def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False,
+          default_codex_lookups: bool = True) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
     from stoner import lifecycle
     lifecycle.ensure_layout(dry_run)  # 예전 데이터 이전·명령 링크가 먼저 있어야 hook 이 새 경로를 씀
@@ -486,7 +487,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     scanner.install(ask_rust=True, dry_run=dry_run)
     hooks_install.install(dry_run, confirm_codex=True)
     hooks_install.install_cmux_permissions(dry_run, install._ask)
-    install.install_mcp(dry_run, confirm_codex=True)
+    install.install_mcp(dry_run, codex_approve=False, confirm_codex=True, default_codex_lookups=default_codex_lookups)
     install.install_skill(dry_run, confirm_codex=True)
     if sandbox_roots is not None:
         codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
