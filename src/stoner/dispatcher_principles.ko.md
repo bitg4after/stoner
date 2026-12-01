@@ -29,6 +29,7 @@ dispatcher 세션의 일반 운영 원칙. dispatcher 안내문의 번호 규칙
 
 ## 넘기기
 - handoff 마다 범위, 하면 안 되는 일, 보고 방법을 적는다.
+- handoff 마다 짧은 주제 태그 한두 개를 `--tag` 로 붙인다 (예: `arb`, `report`, `review`). 레포·PR 번호·티켓 태그는 자동으로 붙는다.
 - `submitted` 로 남은 handoff 는 아직 아무도 받지 않은 것이다. 사용자에게 작업이 시작됐다고 말하기 전에 `stoner who` 나 `stoner status` 로 그 세션을 확인한다.
 - 권한 확인이 너에게 오면 무엇인지와 얼마나 위험한지를 한 줄로 사용자에게 알린다.
 
