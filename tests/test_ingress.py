@@ -1787,6 +1787,71 @@ def test_codex_dispatcher_succession_keeps_engine_and_routes_to_native_thread(co
     assert ingress.get_role(conn).session_id == "native"
 
 
+@pytest.mark.parametrize(("after_review", "hook_summary"), [
+    ("session-start", "1 hook is new or changed."),
+    ("closed", "2 hooks are new or changed."),
+])
+def test_codex_dispatcher_waits_for_hook_review(conn, monkeypatch, tmp_path, after_review, hook_summary):
+    from stoner import proc
+
+    ch = FakeChannel()
+    launched = []
+    monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    reads = []
+    prompt = f"  Hooks need review\n  {hook_summary}\n"
+    surfaces = [{"id": "dispatcher-surface", "type": "terminal"}]
+
+    def cmux(args, **kwargs):
+        assert args[0] == "cmux"
+        if "tree" in args:
+            name = launched[0][launched[0].index("--name") + 1]
+            return json.dumps({"windows": [{"workspaces": [
+                {"title": "unrelated", "panes": [{"surfaces": [{"id": "wrong-surface", "type": "terminal"}]}]},
+                {"title": name, "panes": [{"surfaces": surfaces}]},
+            ]}]})
+        assert args == ["cmux", "read-screen", "--surface", "dispatcher-surface"]
+        reads.append(args[-1])
+        return prompt
+
+    monkeypatch.setattr(proc, "run", cmux)
+    with conn:
+        store.insert_session(conn, "previous", "codex", None, [], str(tmp_path), None, 10)
+        ingress.assign(conn, "previous", 20)
+        store.set_setting(conn, "dispatcher_cwd", str(tmp_path))
+        store.set_setting(conn, "dispatcher_command", "preset:cmux")
+    (_, request), = ingest(conn, ch, msg(83, "조사"), now=100)
+    state = ingress.ManageState()
+    log = lambda *_: None
+    ingress.manage(conn, ch, 200, state, log=log)
+    launch_id = ingress.get_role(conn).session_id
+    assert launched[0][launched[0].index("--name") + 1] == f"stoner-dispatcher-{launch_id}"
+
+    for now in [201, 321, 3700, 3900]:
+        ingress.manage(conn, ch, now, state, log=log)
+    assert len(launched) == 1
+    assert reads
+    assert sum("Hooks need review" in reply for _, reply, _ in ch.sent) == 1
+    assert conn.execute("SELECT to_value FROM message WHERE id = ?", (request.message_id,)).fetchone() == (launch_id,)
+    assert conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (request.message_id,)).fetchone() is None
+
+    if after_review == "session-start":
+        prompt = "Codex ready"
+        # The startup screen can disappear before the SessionStart hook has registered the thread.
+        ingress.manage(conn, ch, 3901, ingress.ManageState(), log=log)
+        assert len(launched) == 1
+        monkeypatch.setenv("STONER_LAUNCH_ID", launch_id)
+        out = hook.handle("codex", {"session_id": "native", "hook_event_name": "SessionStart",
+                                    "cwd": str(tmp_path)}, 3902)
+        assert f"#{request.message_id}" in json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        assert ingress.get_role(conn).session_id == "native"
+    else:
+        surfaces.clear()
+        ingress.manage(conn, ch, 3900 + ingress.SPAWN_GRACE + 1, state, log=log)
+        assert len(launched) == 2
+        assert ingress.get_role(conn).session_id != launch_id
+
+
 def test_authenticated_dispatcher_command_can_explicitly_select_model(conn, monkeypatch):
     ch = FakeChannel()
     calls = []
