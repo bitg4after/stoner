@@ -33,6 +33,10 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 수정
+- 턴 중인 Codex 세션에 온 답장이 묻히지 않음. 전에는 cmux agent 알림으로 보내고 '전달됨' 으로 기록했는데 Codex 는 그 알림을 읽지 않아서 `PostToolUse` 주입도 턴 끝의 `codex queue` 도 그 메시지를 건너뜀. 이제 프롬프트 hook 이 도는 Codex 는 그런 메시지를 그대로 두고, Codex `Stop` hook 이 바로 `stoner deliver` 를 띄워 턴이 끝나면 `codex queue` 로 전달
+- 넘겨받은 일이 열려 있는 작업 세션이 터미널에 질문을 남기고 턴을 끝내면 (Codex `Stop` 의 `last_assistant_message` 가 `?`·`까요` 로 끝남) 그 질문(끝 400자)을 handoff 발신자에게 회신으로 보냄. 같은 턴에 그 발신자에게 이미 회신했으면 보내지 않음
+- stoner 가 띄운 Codex 작업 세션이 Codex 확인 창에서 멈추면 dispatcher 에도 깨우는 알림 하나 (대기 하나에 하나, 병렬 도구 호출이어도). 전에는 사용자 채널에만 알림
+- Codex 작업 세션은 CLI 대신 stoner MCP 도구(`inbox`·`ack`·`send`, `session` 지정)를 쓰고, `stoner install-mcp` 가 읽기 도구와 함께 `send`·`ack` 도 Codex 에서 승인 없이 쓰게 등록. MCP 서버는 Codex sandbox 밖에서 돌아서 나중에 `~/.stoner` 를 Codex 쓰기 허용 폴더에서 빼도 확인 창이 늘지 않음. 기존 Codex 설정에는 `stoner install-mcp`(또는 `stoner setup`)를 다시 실행하면 두 도구가 추가됨
 - `send --to new --engine codex` 로 띄운 Codex 작업 세션 이름이 넘긴 일의 제목(subject, 없으면 첫 줄)으로 나옴. 전에는 모든 작업 세션이 같은 안내문에서 지은 Codex 자동 제목("Stoner 작업 세션 처리")이었음. 이름은 `spawned_work.title` 에 남겨 기동 자리표시와 실제 스레드에 옮기고, 제목 갱신에서 `session_index.jsonl` 보다 먼저 쓰며, Codex 안내문 첫 줄에도 넣어 Codex 자체 목록에서도 구분됨. Claude 작업 세션은 `--name` 그대로, 안내문도 그대로
 - Codex 확인 창이 떠 있는 동안 탭이 대기 workspace 로 옮겨짐. 탭 옮기기가 Codex 에 없는 `Notification` hook 에서만 돌아서 Codex 대기는 기록만 되고 옮겨지지 않았음. 이제 Codex 는 확인 창이 뜨기 전 `PermissionRequest` hook 에서 옮김
 - "Codex 승인 대기" 알림이 대기 하나에 하나만 감. Codex 는 병렬 도구 호출마다 수 ms 간격으로 `PermissionRequest` 를 보내서 한 대기에 알림이 두 번 갔음. 같은 대기에 보낼·보낸 알림이 있으면 다음 것은 넣지 않음 (만료·실패한 것은 세지 않음)

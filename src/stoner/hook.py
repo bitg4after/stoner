@@ -280,6 +280,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({WAIT_PENDING_SQL})", (session_id,)).fetchone():
         from stoner import waittab
         waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"))
+    if agent == "codex" and event == "Stop":
+        from stoner import adapters
+        adapters.codex_turn_end(conn, session_id, payload, now)
     conn.close()
     if not context:
         return None

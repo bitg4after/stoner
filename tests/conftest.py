@@ -82,3 +82,12 @@ def native_dir():
     if found is None:
         pytest.skip("Rust hook·MCP 바이너리 없음 (stoner install-scanner 또는 STONER_NATIVE_DIR)")
     return found
+
+
+@pytest.fixture(autouse=True)
+def _no_detached_deliver(monkeypatch):
+    """Codex Stop hook 이 띄우는 `stoner deliver`(adapters.deliver_later)를 테스트에서는 실제로 띄우지 않고 기록만."""
+    from stoner import adapters
+    calls = []
+    monkeypatch.setattr(adapters, "deliver_later", lambda: calls.append(True), raising=False)
+    return calls
