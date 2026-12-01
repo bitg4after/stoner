@@ -2,7 +2,7 @@
 
 **English** · [한국어](install.ko.md)
 
-Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and at least one of Claude Code or Codex.
+For a **Git checkout**, requirements are macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and at least one of Claude Code or Codex.
 Optional: Rust and a C compiler, to build the Rust scanner, hooks and MCP server. If Rust is missing the installer offers to install it; if you decline, the Python versions are used.
 
 ## New here? Start with the tutorial
@@ -24,7 +24,22 @@ stoner practice clean --apply         # run inside it (status, report weekly --o
 stoner practice end                   # remove it
 ```
 
-## First install
+## Install with Homebrew
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup                             # optionally: --root ~/code
+```
+
+Setup registers agent hooks, MCP and skills and asks before applying Codex integration changes. Run `stoner setup --dry-run` to preview integrations before applying them. Setup's preview can initialize stoner's local database. The formula includes the Python scanner, hook and MCP implementations. Use the Git checkout install if you need the optional Rust binaries or agentnet Python extras.
+
+Use `brew update` to refresh tap metadata, `brew outdated bitg4after/tap/stoner` to check, and `brew upgrade bitg4after/tap/stoner` to upgrade. Hooks, MCP, launchd jobs and skills registered by Homebrew's `stoner setup` use stable paths across upgrades. Restart running agent sessions to reload MCP. If you use a persistent listener, run `stoner listen --restart` after an upgrade.
+
+When switching from a Git checkout, put Homebrew's bin directory first on your PATH and run the Homebrew copy of `stoner setup` with the same work folder. Re-register any launchd jobs you previously set up so they use the Homebrew executable.
+
+To remove the Homebrew installation, first run `stoner uninstall --keep-data` to remove agent integrations and launchd jobs. Then run `brew uninstall bitg4after/tap/stoner`.
+
+## Install from a Git checkout
 
 Clone this repo somewhere permanent and run `install.sh` from a checkout of the **main branch**. If you install from a work-branch worktree, stoner breaks when that worktree is removed (e.g. by `stoner clean`).
 

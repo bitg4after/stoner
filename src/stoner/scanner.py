@@ -25,6 +25,7 @@ from pathlib import Path
 from stoner import i18n
 
 _EN = {
+    "Homebrew 패키지에는 Python 실행 환경이 제공됨": "The Homebrew package uses the Python implementations",
     "Rust 스캐너": "Rust scanner", "Rust hook·MCP": "Rust hook·MCP",
     "{label} 소스 {path} 없음 → 건너뜀 (Python 으로 동작)": "{label} source {path} not found → skipped (Python is used)",
     "{label}: 이미 최신 ({path})": "{label}: up to date ({path})",
@@ -185,6 +186,10 @@ def install(ask_rust: bool, dry_run: bool = False) -> bool:
     """스캐너·hook·MCP 바이너리를 빌드해 stoner 설치 환경의 bin 에 넣음. 이미 최신이면 건너뜀.
     모두 설치(또는 최신 확인)되면 True. ask_rust: cargo 가 없을 때 터미널에서 rustup 설치를 물을지
     (update 처럼 묻지 않을 곳은 False). 빌드 못 한 hook·MCP 바이너리가 소스보다 오래됐으면 지움."""
+    from stoner import distribution
+    if distribution.brew_prefix():
+        print(t("Homebrew 패키지에는 Python 실행 환경이 제공됨"))
+        return False
     todo = []
     for crate in crates():
         if fingerprint(crate) is None:

@@ -197,7 +197,7 @@ def test_hook_commands_prefer_rust_and_fall_back_to_python(tmp_path, monkeypatch
     """등록 명령은 Rust 바이너리가 있으면 그것을, 없으면 Python stoner 를 실행 (셸이 파일 유무를 봄)."""
     from stoner import hooks_install
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
-    monkeypatch.setattr(hooks_install, "_exe", lambda: "/x/bin/stoner")
+    monkeypatch.setattr(hooks_install.distribution, "command", lambda: "/x/bin/stoner")
     config = {}
     merge(config, "claude", ["PostToolUse"], True)
     cmd = config["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
@@ -209,7 +209,7 @@ def test_hook_commands_prefer_rust_and_fall_back_to_python(tmp_path, monkeypatch
     fake_py = tmp_path / "py-stoner"
     fake_py.write_text("#!/bin/sh\necho python \"$@\"\n")
     fake_py.chmod(0o755)
-    monkeypatch.setattr(hooks_install, "_exe", lambda: str(fake_py))
+    monkeypatch.setattr(hooks_install.distribution, "command", lambda: str(fake_py))
     cmd = hooks_install._command("claude")
     assert subprocess.run(["sh", "-c", cmd], capture_output=True, text=True).stdout == "python hook claude\n"
     rust.parent.mkdir(parents=True)

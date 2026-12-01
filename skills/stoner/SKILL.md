@@ -56,9 +56,10 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 ## 설치·설정
 
-- 처음 설치는 소스 폴더의 `install.sh` (~/.stoner 에 실행 환경을 만들고 `stoner setup` 실행. setup 은 작업 폴더를 세션 기록으로 추정해서 확인받음, `--root <폴더>` 로 지정 가능. 처음 sync + 최근 14일 대화 기록 가져오기까지 함), 상태 점검은 `stoner doctor` (필수·선택 항목과 없을 때 빠지는 기능 표시)
+- Homebrew로 설치할 때는 `brew install bitg4after/tap/stoner` 후 `stoner setup`. 업데이트는 `brew upgrade bitg4after/tap/stoner`
+- Git checkout 설치는 소스 폴더의 `install.sh` (~/.stoner 에 실행 환경을 만들고 `stoner setup` 실행. setup 은 작업 폴더를 세션 기록으로 추정해서 확인받음, `--root <폴더>` 로 지정 가능. 처음 sync + 최근 14일 대화 기록 가져오기까지 함), 상태 점검은 `stoner doctor` (필수·선택 항목과 없을 때 빠지는 기능 표시)
 - 세션 시작 때 `[stoner] stoner 업데이트 있음` 이 들어오면 사용자에게 한 줄로 알림 (하루 한 번만 옴)
-- 업데이트는 `stoner update` (상시 실행 listen 도 다시 띄움, 따로 다시 띄우려면 `stoner listen --restart`), 완전 제거는 `stoner uninstall` — 둘 다 사용자 설정·설치를 바꾸므로 **사용자가 직접 실행**하도록 안내 (uninstall 은 데이터 삭제를 물어봄)
+- Git checkout 업데이트는 `stoner update` (상시 실행 listen 도 다시 띄움, 따로 다시 띄우려면 `stoner listen --restart`), 완전 제거는 `stoner uninstall` — 둘 다 사용자 설정·설치를 바꾸므로 **사용자가 직접 실행**하도록 안내 (uninstall 은 데이터 삭제를 물어봄)
 - 지난 기록을 더 가져오려면 `stoner import --days 30` (여러 번 실행해도 중복 없음)
 - 설정 보기 `stoner config`, 바꾸기 `stoner config set KEY VALUE` (root·jira_url·slack_webhook·lang)
 

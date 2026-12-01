@@ -92,7 +92,14 @@ For the C4 diagrams (context, containers, components), the main flows and which 
 
 ## Quick start
 
-Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and Claude Code or Codex. Rust is optional (faster hooks, MCP and scans).
+With Homebrew and Claude Code or Codex:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+**Git checkout:** Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and Claude Code or Codex. Rust is optional (faster hooks, MCP and scans).
 
 ```bash
 git clone https://github.com/bitg4after/stoner.git ~/stoner   # keep it on the main branch

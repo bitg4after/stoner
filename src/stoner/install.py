@@ -7,12 +7,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from stoner import codex_config, i18n, store
+from stoner import codex_config, distribution, i18n, store
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
 LABEL = "dev.stoner.sync"
 PLIST = LAUNCH_AGENTS / f"{LABEL}.plist"
-SKILL_SRC = Path(__file__).resolve().parents[2] / "skills" / "stoner"
+SKILL_SRC = distribution.source_tree() / "skills" / "stoner"
 SKILL_TARGETS = [Path.home() / ".claude/skills/stoner", Path.home() / ".codex/skills/stoner"]
 # launchd 는 로그인 셸 PATH 를 모르므로 sync 가 부르는 도구(git·gh·twg·herdr)의 위치를 설치 시점에 고정
 TOOLS = ("git", "gh", "twg", "herdr", "claude", "codex", "gemini")  # 에이전트 CLI 는 report 요약(summarizer)용
@@ -56,7 +56,7 @@ t = i18n.translator(_EN)
 
 
 def schedule_plist(interval_sec: int) -> dict:
-    exe = shutil.which("stoner") or str(Path.home() / ".local/bin/stoner")
+    exe = distribution.command()
     dirs = []
     for d in [str(Path(exe).parent)] + [str(Path(p).parent) for t in TOOLS if (p := shutil.which(t))] + [
             "/usr/bin", "/bin", "/usr/sbin", "/sbin"]:
@@ -263,13 +263,22 @@ def _old_skill_link(target: Path) -> bool:
     return skill.is_file() and "\nname: stoner\n" in skill.read_text(errors="replace")[:500]
 
 
+def skill_linked(target: Path) -> bool:
+    if not target.is_symlink():
+        return False
+    if distribution.brew_prefix():
+        # Keep the opt path in the symlink so it survives cleanup of an older keg.
+        return target.parent / target.readlink() == SKILL_SRC
+    return target.resolve() == SKILL_SRC
+
+
 def install_skill(dry_run: bool, *, confirm_codex: bool = False) -> None:
     for target in SKILL_TARGETS:
         agent_dir = target.parent.parent
         if not agent_dir.exists():
             print(t("{path} 없음 → 건너뜀", path=agent_dir))
             continue
-        if target.is_symlink() and target.resolve() == SKILL_SRC:
+        if skill_linked(target):
             print(t("{target} 이미 연결됨", target=target))
             continue
         relink = _old_skill_link(target)
@@ -352,7 +361,7 @@ def mcp_command() -> list[str]:
     from stoner import lifecycle, scanner
     if lifecycle.in_home_venv() and scanner.native_ready():
         return [str(scanner.installed_path(scanner.NATIVE, "stoner-mcp"))]
-    return [shutil.which("stoner") or str(Path.home() / ".local/bin/stoner"), "mcp"]
+    return [distribution.command(), "mcp"]
 
 
 def _claude_registered(out: str) -> str:
