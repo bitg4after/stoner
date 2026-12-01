@@ -1283,10 +1283,15 @@ def main() -> None:
         from stoner import lifecycle
         from stoner import distribution
         script = str(lifecycle.SRC / "tutorial.sh")
-        env = {**os.environ, "STONER_TUTORIAL_PYTHON": sys.executable}
+        command = ["sh", script] + ([args.agent] if args.agent else [])
         if prefix := distribution.brew_prefix():
-            env["PATH"] = f"{prefix / 'bin'}{os.pathsep}{env.get('PATH', os.defpath)}"
-        os.execvpe("sh", ["sh", script] + ([args.agent] if args.agent else []), env)
+            env = {
+                **os.environ,
+                "STONER_TUTORIAL_PYTHON": sys.executable,
+                "PATH": f"{prefix / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            }
+            os.execvpe("sh", command, env)
+        os.execvp("sh", command)
     elif args.command == "update":
         if args.check:
             from stoner import updates
