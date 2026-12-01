@@ -149,7 +149,7 @@ hook 과 주기 sync 는 바로 새 코드로 돎. MCP 서버는 이미 떠 있�
 |---|---|---|
 | 필수 | Python 3.12+, git, stoner 명령, Claude Code 또는 Codex, 작업 폴더, hook 등록 | 세션 기록이 안 남음 |
 | 필수 (Codex 사용 시) | `~/.codex/config.toml` 의 `[features] hooks = true` + Codex 에서 stoner hook 신뢰 | Codex 세션 기록이 안 남음 |
-| 선택 | MCP 서버 등록 (`stoner install-mcp`, Codex 에서 읽기 전용 도구를 승인 없이 쓰려면 `--codex-approve-readonly`) | 에이전트가 메시지·메모·report 도구를 못 씀 (CLI 는 됨) |
+| 선택 | MCP 서버 등록 (`stoner install-mcp`, Codex 에서 stoner 도구(읽기 도구 + 작업 세션의 send·ack)를 승인 없이 쓰려면 `--codex-approve`, 이미 등록돼 있어도 빠진 도구만 더함) | 에이전트가 메시지·메모·report 도구를 못 씀 (CLI 는 됨) |
 | 선택 | 스킬 연결 | 에이전트가 stoner 사용법을 모름 |
 | 선택 | [gh](https://cli.github.com/) | PR 상태·머지 감지·자동정리 판정 안 함, report 가 PR 본문·리뷰·바뀐 파일을 못 봄 |
 | 선택 | twg (Atlassian CLI) | Jira 상태·티켓 제목 안 보임, report 가 티켓 설명·Jira 댓글·Jira 할 일을 못 봄 |
