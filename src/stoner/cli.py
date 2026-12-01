@@ -159,6 +159,7 @@ _EN = {
         "skip default routine-tool approvals when registering the Claude hook for the first time",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
+    "연동 상태와 확인할 항목만 표시": "show integration status and items that need attention",
     "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)": "extra words stoner bug masks in the public body (comma separated: company, product, customer names)",
     "new 면 처음 보는 사건(오류·느림)을 채널에 한 번 알림 + [제보] 버튼 (기본 끔)": "new = post each never-seen incident (error, slow path) to the channel once with a [Report] button (default off)",
     "stoner bug 가 이슈를 올릴 GitHub 레포 (owner/name, 기본 bitg4after/stoner)": "GitHub repo stoner bug files issues to (owner/name, default bitg4after/stoner)",
@@ -190,6 +191,7 @@ _EN = {
         "build the Rust binaries (scanner stoner-scan, hook, MCP) into the stoner install (skipped when the source is unchanged)",
     "Rust 가 없어도 설치를 묻지 않음": "do not offer to install Rust when it is missing",
     "처음 sync·기록 가져오기 건너뜀": "skip the first sync and history import",
+    "미리보기에서 전체 변경 내역과 점검 결과 표시": "show full changes and diagnostics in the preview",
     "가져올 지난 기록 기간 (기본 14일)": "how far back to import (default 14 days)",
     "에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)":
         "import past sessions, worktrees and PRs from agent conversation logs (safe to re-run)",
@@ -1094,9 +1096,11 @@ def main() -> None:
     setup_p.add_argument("--no-claude-approve", action="store_true",
                          help=t("새 Claude hook에 일상 도구 기본 승인을 추가하지 않음"))
     setup_p.add_argument("--dry-run", action="store_true")
+    setup_p.add_argument("--verbose", action="store_true", help=t("미리보기에서 전체 변경 내역과 점검 결과 표시"))
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
-    sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
+    doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
+    doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
     bug_p.add_argument("description", nargs="*", help=t("무슨 일이 있었나 (없으면 물어봄)"))
     bug_p.add_argument("--incident", metavar="FP", help=t("이 사건(지문 앞부분 가능)을 주제로 제보"))
@@ -1293,7 +1297,7 @@ def main() -> None:
         from stoner import setup
         setup.setup(args.setup_root, args.schedule, args.dry_run,
                     apply_codex_sandbox=args.apply_codex_sandbox, default_codex_tools=not args.no_codex_approve,
-                    default_claude_routine=not args.no_claude_approve)
+                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose)
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴
             print()
@@ -1356,7 +1360,7 @@ def main() -> None:
         raise SystemExit(lifecycle.uninstall(args.yes, args.keep_data, args.dry_run))
     elif args.command == "doctor":
         from stoner import setup
-        raise SystemExit(1 if setup.doctor() else 0)
+        raise SystemExit(1 if setup.doctor(compact=args.compact) else 0)
     elif args.command == "bug":
         from stoner import incident
         if args.clear:

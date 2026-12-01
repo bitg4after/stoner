@@ -249,7 +249,7 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
 
 
-def _old_skill_link(target: Path) -> bool:
+def skill_needs_relink(target: Path) -> bool:
     """다른 위치의 stoner 스킬(…/skills/stoner, SKILL.md 가 stoner 스킬)을 가리키는 링크인지. 그 밖의 파일·링크는 건드리지 않음."""
     if not target.is_symlink():
         return False
@@ -282,7 +282,7 @@ def install_skill(dry_run: bool, *, confirm_codex: bool = False) -> None:
         if skill_linked(target):
             print(t("{target} 이미 연결됨", target=target))
             continue
-        relink = _old_skill_link(target)
+        relink = skill_needs_relink(target)
         if relink:
             print(t("{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈", target=target, old=os.readlink(target)))
         elif target.exists() or target.is_symlink():

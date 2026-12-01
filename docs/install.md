@@ -31,7 +31,7 @@ brew install bitg4after/tap/stoner
 stoner setup                             # optionally: --root ~/code
 ```
 
-Setup registers agent hooks, MCP and skills and asks before applying Codex integration changes. Run `stoner setup --dry-run` to preview integrations before applying them. Setup's preview can initialize stoner's local database. The formula includes the Python scanner, hook and MCP implementations. Use the Git checkout install if you need the optional Rust binaries or agentnet Python extras.
+Setup registers agent hooks, MCP and skills and asks before applying Codex integration changes. Run `stoner setup --dry-run` for a short preview or `stoner setup --dry-run --verbose` for the full diff and diagnostics. Setup's preview can initialize stoner's local database. The formula includes the Python scanner, hook and MCP implementations. Use the Git checkout install if you need the optional Rust binaries or agentnet Python extras.
 
 Use `brew update` to refresh tap metadata, `brew outdated bitg4after/tap/stoner` to check, and `brew upgrade bitg4after/tap/stoner` to upgrade. Hooks, MCP, launchd jobs and skills registered by Homebrew's `stoner setup` use stable paths across upgrades. Restart running agent sessions to reload MCP. If you use a persistent listener, run `stoner listen --restart` after an upgrade.
 

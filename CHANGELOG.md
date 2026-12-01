@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 ### Added
+- `stoner setup` shows a terminal banner that adapts to the window width. `setup --dry-run` shows a concise preview, `--verbose` shows the full changes, and `doctor --compact` shows the same integration diagnostics.
 - Initial Codex MCP registration previews and applies per-tool approvals for routine Stoner work. The new `routine` tool limits sends to internal recipients and provides ordinary memo, tag and goal operations. `stoner setup --no-codex-approve` skips the defaults, and repeat setup preserves existing approval settings.
 - First-time Claude setup offers the same routine MCP allowances through the trusted hook for unguarded sessions. `--no-claude-approve` skips the offer, while existing hook choices and ask/deny policies are preserved. Claude `fast_read` also covers supported CLI task, tag, goal and memo lookups.
 - Homebrew installs and upgrades the Python CLI from the `bitg4after/tap` tap. Run `stoner setup` after installation to register hooks, MCP and skills. The Git checkout installer also offers optional Rust binaries.

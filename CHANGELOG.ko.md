@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### 추가
+- `stoner setup`에 터미널 폭에 맞춰 배치하는 배너를 추가함. `setup --dry-run`은 요약을, `--verbose`는 전체 변경 내역을 보여 줌. `doctor --compact`로 연동 상태와 확인할 항목만 볼 수 있음.
 - Codex MCP를 처음 등록할 때 일상 도구의 기본 승인을 미리 보여 주고 등록 동의와 함께 적용함. 새 `routine` 도구는 내부 발송, 일반 메모, 태그·목표의 일상 작업을 지원함. `stoner setup --no-codex-approve`로 기본 승인을 생략할 수 있으며 재실행 시 기존 도구 승인은 유지함.
 - Claude 최초 setup에도 일상 MCP 도구 승인 선택을 추가함. 동의하면 보호 표시가 없는 세션에서 hook이 적용하며, `--no-claude-approve`로 건너뜀. 기존 hook의 선택과 ask/deny 정책을 유지하고, `fast_read`가 지원되는 할 일·태그·목표·메모 CLI 조회도 처리함.
 - Homebrew의 `bitg4after/tap`에서 Python CLI를 설치하고 업데이트할 수 있음. 설치 후 `stoner setup`으로 훅·MCP·스킬을 등록. 선택 기능인 Rust 바이너리는 Git checkout 설치에서 제공.
