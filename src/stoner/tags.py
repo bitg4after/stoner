@@ -421,6 +421,8 @@ def new_notice(conn, name: str) -> str:
 
 def retire(conn, name: str, now: float) -> str:
     name = clean(name)
+    from stoner import goals
+    goals.before_retire(conn, name)  # 열린 목표의 태그는 목표를 닫은 뒤에
     if not conn.execute("UPDATE tag_def SET retired_at = ? WHERE name = ? AND retired_at IS NULL", (now, name)).rowcount:
         raise ValueError(t("#{name} 는 정의 안 된 태그", name=name))
     return name
@@ -434,6 +436,8 @@ def merge_tag(conn, old: str, new: str, now: float) -> tuple[str, str]:
         raise ValueError(t("#{name} 는 정의 안 된 태그", name=new))
     if old == new or not conn.execute("SELECT 1 FROM tag_def WHERE name = ? AND merged_into IS NULL", (old,)).fetchone():
         raise ValueError(t("#{name} 는 정의 안 된 태그", name=old))
+    from stoner import goals
+    goals.before_merge(conn, old, new)  # 둘 다 목표면 거부
     for table, key in (("work_tag", "work_unit_id"), ("task_tag", "task_id")):
         conn.execute(f"INSERT OR IGNORE INTO {table} ({key}, tag, source, created_at, removed_at) "
                      f"SELECT {key}, ?, source, created_at, removed_at FROM {table} WHERE tag = ?", (new, old))
@@ -441,6 +445,7 @@ def merge_tag(conn, old: str, new: str, now: float) -> tuple[str, str]:
     conn.execute("UPDATE tag_def SET merged_into = ?, retired_at = COALESCE(retired_at, ?), updated_at = ? WHERE name = ?",
                  (new, now, now, old))
     conn.execute("UPDATE tag_def SET merged_into = ? WHERE merged_into = ?", (new, old))
+    goals.after_merge(conn, old, new)  # old 만 목표였으면 목표가 새 이름을 따라감
     return old, new
 
 

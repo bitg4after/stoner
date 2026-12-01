@@ -36,3 +36,4 @@ select = ["F"]
 [tool.ruff.lint.per-file-ignores]
 # test_remote 의 pytest fixture(env)를 import 해서 인자로 받는 패턴
 "tests/test_fewer_prompts.py" = ["F811"]
+"tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀

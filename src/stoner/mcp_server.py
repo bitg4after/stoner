@@ -94,6 +94,13 @@ def call(name: str, args: dict) -> str:
             return tags.command(conn, action, words, now, caller=_session(args), root=ROOT, cwd=os.getcwd(),
                                 ticket=args.get("ticket"), task_refs=[args["task"]] if args.get("task") else [],
                                 edit=bool(args.get("edit")), via="mcp")
+        if name == "goal":
+            from stoner import goals
+            return goals.command(conn, args.get("action") or "list", args.get("name"), now, caller=_session(args),
+                                 root=ROOT, desired=args.get("desired_state"), due=args.get("due"),
+                                 krs=args.get("key_results") or [], epic=args.get("epic"),
+                                 kr_rm=args.get("remove_key_results") or [], seq=args.get("key_result"),
+                                 evidence=args.get("evidence"))
         if name == "send":
             sender = _session(args) or "user"
             kind, to = args.get("kind", "event"), args["to"]

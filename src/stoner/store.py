@@ -167,6 +167,32 @@ CREATE TABLE IF NOT EXISTS task_tag (
     PRIMARY KEY (task_id, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_task_tag_tag ON task_tag(tag);
+-- 목표 (goals.py): 정의된 태그 하나에 바라는 상태·기한·핵심 결과를 붙인 것. name = tag_def.name (rename·merge 때 따라감).
+-- epic_key: Jira 에픽 (선택). state: open·done·dropped (done·dropped 해도 태그는 남음). decided_via: dispatcher·terminal
+CREATE TABLE IF NOT EXISTS goal (
+    name            TEXT PRIMARY KEY,
+    desired_state   TEXT NOT NULL,
+    due_at          REAL NOT NULL,
+    epic_key        TEXT,
+    state           TEXT NOT NULL DEFAULT 'open',
+    created_by      TEXT,
+    decided_via     TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    closed_at       REAL
+);
+-- 목표의 핵심 결과. 체크하면 done_at·evidence(필수)·by_session. 고쳐 쓴 옛 줄은 지우지 않고 removed_at
+CREATE TABLE IF NOT EXISTS goal_key_result (
+    goal            TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    text            TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    done_at         REAL,
+    evidence        TEXT,
+    by_session      TEXT,
+    removed_at      REAL,
+    PRIMARY KEY (goal, seq)
+);
 -- ingress v1 (docs/spec/ingress-v1.md): 외부 채널에서 받은 말. (channel, external_id) 로 중복 수신 방지
 CREATE TABLE IF NOT EXISTS inbound (
     channel         TEXT NOT NULL,
