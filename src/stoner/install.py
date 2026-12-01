@@ -35,6 +35,10 @@ _EN = {
     "claude: 명령 없음 → 건너뜀": "claude: command not found → skipped",
     "Codex 에서 stoner 도구({tools})를 승인 없이 쓰게 할까? (작업 세션이 handoff 를 받고 회신하는 send·ack 포함)":
         "Let Codex use stoner tools ({tools}) without approval? (includes send/ack, which working sessions use to take and answer handoffs)",
+    "codex: 승인 없이 쓰는 도구 {tools} 가 빠져 있음 — 터미널이 아니라 묻지 않고 건너뜀. "
+    "추가하려면 stoner install-mcp --codex-approve":
+        "codex: stoner tools {tools} are not approved yet; skipped because there is no terminal to ask. "
+        "Add them with stoner install-mcp --codex-approve",
     "codex: 승인 없이 쓰는 도구 추가 → {tools}": "codex: tools allowed without approval → {tools}",
     "완료": "done",
     "Codex MCP 등록 변경 ({path}): {command}": "Codex MCP registration change ({path}): {command}",
@@ -323,6 +327,11 @@ def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | No
             return False
         if approve is not None:
             return approve
+        import sys
+        if not sys.stdin.isatty():  # 물을 수 없음 → 기본값(아니오)인데, 조용히 넘기면 빠진 도구가 왜 안 들어갔는지 모름
+            print(t("codex: 승인 없이 쓰는 도구 {tools} 가 빠져 있음 — 터미널이 아니라 묻지 않고 건너뜀. "
+                    "추가하려면 stoner install-mcp --codex-approve", tools=", ".join(added)))
+            return False
         return _ask(t("Codex 에서 stoner 도구({tools})를 승인 없이 쓰게 할까? (작업 세션이 handoff 를 받고 회신하는 send·ack 포함)",
                       tools=", ".join(added)))
 
