@@ -37,6 +37,8 @@ _EN = {
     "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
+    "만료": "expired", "확인 {n}/{total}": "ack {n}/{total}", "전달 {n}": "sent {n}",
+    "보낸 쪽 → 받는 쪽": "From → To", "제목 없음": "Untitled",
     "최근 이벤트": "Recent events", "메시지": "Messages",
     "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
     "세션 {n} ({agents})": "sessions {n} ({agents})", "작업 {n}개": "work {n}",
@@ -475,6 +477,7 @@ class Section:
     selectable: bool = True
     tab: str = ""  # 왼쪽 탭에 표시할 짧은 이름
     headers: list[str] | None = None  # 표 스타일의 열 머리글
+    priority_columns: bool = False  # 상태와 본문을 우선하고 보조 열은 공간이 남을 때 표시
     meta: dict = field(default_factory=dict)  # 요약 구역의 숫자들 (상단 배너용)
 
 
@@ -704,19 +707,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         ((uid or '-').removeprefix('untracked:').removeprefix(root), "accent"), (i18n.tr(summary), ""),
     ], "unit" if uid in units else None, uid) for ts, uid, summary in events]
 
-    msgs = conn.execute(
-        "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.to_type, m.to_value, m.subject, "
-        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
-        "GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?", (limits["메시지"],)).fetchall()
-    msg_items = []
-    for mid, ts, kind, state, sender, to_type, to_value, subject, delivered, acked in msgs:
-        to = to_type + (f":{to_value[:8] if to_type == 'session' else to_value}" if to_value else "")
-        status = t("대기") if not delivered else t("전달{n}", n=delivered) + (t("/확인{n}", n=acked) if acked else "")
-        msg_items.append(cell_item([
-            (time.strftime('%H:%M', time.localtime(ts)), "time"), (f"#{mid}", "id"),
-            (f"{kind}/{state}", f"msg:{kind}"), (sender[:8], "muted"), (f"→ {to}", ""),
-            (status, "ok" if delivered else "warn"), (subject or "", ""),
-        ], "message", mid))
+    msg_items = message_items(conn, now, limits["메시지"])
 
     session_titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
     memo_items = [cell_item([(report.ago(m.created_at, now), "time"), (f"#{m.id}", "id"),
@@ -764,11 +755,44 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         Section(t("최근 이벤트"), event_items or [Item(t("없음 (첫 sync 는 backfill 이라 표시 안 함)"))],
                 tab=t("이벤트"), headers=[t("시각"), t("작업"), t("내용")]),
         Section(t("메시지"), msg_items or none, tab=t("메시지 {n}", n=len(msg_items)),
-                headers=[t("시각"), t("ID"), t("종류"), t("보낸 쪽"), t("받는 쪽"), t("전달"), t("제목")]),
+                headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("시각"), t("종류")],
+                priority_columns=True),
         Section(t("메모"), [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")] + memo_items,
                 tab=t("메모 {n}", n=len(memo_items)), headers=[t("시각"), t("ID"), t("작업"), t("내용"), t("남긴 곳")]),
         settings_section(conn, settings_page),
     ]
+
+
+def message_title(subject: str | None, body: str) -> str:
+    for text in (subject or "", body):
+        for line in text.splitlines():
+            if title := " ".join(line.split()):
+                return title
+    return t("제목 없음")
+
+
+def message_items(conn, now: float, limit: int) -> list[Item]:
+    rows = conn.execute(
+        "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.body, m.expires_at, "
+        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
+        "GROUP BY m.id ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,))
+    items = []
+    for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked in rows:
+        to = (to_value[:8] if to_type == "session" else to_value) or to_type
+        if acked:
+            status, role = t("확인 {n}/{total}", n=acked, total=delivered), "ok"
+        elif delivered:
+            status, role = t("전달 {n}", n=delivered), "accent"
+        elif expires is not None and expires <= now:
+            status, role = t("만료"), "muted"
+        else:
+            status, role = t("대기"), "warn"
+        items.append(cell_item([
+            (status, role), (message_title(subject, body), ""),
+            (f"{mailbox.display_sender(sender)} → {to}", "muted"),
+            (time.strftime("%H:%M", time.localtime(ts)), "time"), (kind, f"msg:{kind}"),
+        ], "message", mid))
+    return items
 
 
 def memo_source(m, titles: dict[str, str]) -> str:
@@ -992,13 +1016,13 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             lines += ["", heading(t("이 세션이 남긴 메모 {n}", n=len(memos)))] + memo_lines(memos, now)
         lines += ["", heading(t("메시지 (받음·보냄)  — Enter 로 이 세션에 보내기"), "compose", ref)]
         rows = conn.execute(
-            "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.subject, d.adapter FROM message m "
+            "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.subject, m.body, d.adapter FROM message m "
             "LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ? "
             "WHERE d.session_id IS NOT NULL OR m.sender = ? ORDER BY m.created_at DESC LIMIT 30", (ref, ref)).fetchall()
-        for mid, ts, mkind, state, sender, subject, adapter in rows:
+        for mid, ts, mkind, state, sender, subject, body, adapter in rows:
             direction = t("보냄") if sender == ref else t("받음({adapter})", adapter=adapter)
             lines.append(Item(f"  {time.strftime('%m-%d %H:%M', time.localtime(ts))} #{mid} {mkind}/{state} "
-                              f"{direction}  {subject or ''}", "compose", ref))
+                              f"{direction}  {message_title(subject, body)}", "compose", ref))
         if not rows:
             lines.append(Item(t("  없음"), "compose", ref))
         return t("세션 {ref} · {agent}", ref=ref[:8], agent=agent), lines
@@ -1016,7 +1040,7 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
               expires=time.strftime('%m-%d %H:%M', time.localtime(expires)) if expires else '-'),
             "", t("제목: {subject}", subject=subject or "-"), "",
         ]
-        lines += body.splitlines()
+        lines += [line for raw in body.splitlines() for line in memo.wrap(raw, cols)]
         if json.loads(refs or "[]"):
             lines += ["", heading("refs:")] + [f"  {r}" for r in json.loads(refs)]
         lines += ["", heading(t("전달"))]
@@ -1245,6 +1269,28 @@ def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int)
     return widths
 
 
+def priority_widths(section: Section, style: str, w: int) -> list[int] | None:
+    """Give the main text the remaining width, adding metadata while it leaves room for a preview."""
+    rows = [item.cells for item in section.items if item.cells]
+    if not rows or w < 2:
+        return None
+    widths = []
+    for i, header in enumerate(section.headers):
+        natural = max(cell_width(*row[i], style) for row in rows)
+        if style == "table":
+            natural = max(natural, width(header))
+        widths.append(min(32, natural))
+    lead = min(widths[0], max(1, w // 2))
+    preview = w - lead - 1
+    trailing = []
+    for size in widths[2:]:
+        if preview - size - 1 < 24:
+            break
+        trailing.append(size)
+        preview -= size + 1
+    return [lead, preview, *trailing]
+
+
 def put_cells(stdscr, y, x, w, cells, style, widths=None, sep=" ", base=0, plain=False) -> None:
     """열 하나씩 역할 색으로 그림. 배지 스타일은 배지 역할을 칩으로. plain 이면(선택 줄) 색 없이 base 만."""
     if not cells:
@@ -1412,7 +1458,7 @@ class App:
             return False
         return True
 
-    def reload(self) -> None:
+    def reload(self, reset_cursor: bool = False) -> None:
         conn = store.connect()
         try:
             self.style = store.get_setting(conn, "tui_style", "badge")
@@ -1420,8 +1466,19 @@ class App:
             if palette != _palette:
                 apply_palette(palette)
             titles.refresh(conn)
+            previous = self.sections
             self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
                                   task_filter=self.task_filter, task_tag=self.task_tag)
+            for index, before in enumerate(previous):
+                if not before.priority_columns or (reset_cursor and index == self.active):
+                    continue
+                old_index = min(self.cursor[index], len(before.items) - 1)
+                selected = before.items[old_index]
+                items = self.sections[index].items
+                self.cursor[index] = next(
+                    (i for i, item in enumerate(items) if item.kind == selected.kind and item.ref == selected.ref),
+                    min(old_index, len(items) - 1),
+                )
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
@@ -2048,7 +2105,7 @@ class App:
         if self.detail:
             if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
                 self.detail_w = w
-                if self.detail[2] == "memo":
+                if self.detail[2] in {"memo", "message"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:
@@ -2069,7 +2126,8 @@ class App:
 
     def draw_list(self, stdscr, y0, x0, h, w) -> None:
         sec = self.sections[self.active]
-        widths = col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w)
+        widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
+                  col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w))
         if self.style == "table" and sec.headers and widths:
             put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
             put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)

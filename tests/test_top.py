@@ -1000,3 +1000,51 @@ def test_english_table_headers_keep_their_capitalized_translation(monkeypatch):
     # 같은 한국어 키가 사전에 두 번 있으면 뒤 값이 앞 값을 덮어 머리글이 'work'·'text' 로 나왔음
     monkeypatch.setenv("STONER_LANG", "en")
     assert [top.t(k) for k in ("시각", "작업", "내용")] == ["Time", "Work", "Text"]
+
+
+@pytest.mark.parametrize(("lang", "pending", "expired"), [
+    ("ko", "대기", "만료"), ("en", "pending", "expired"),
+])
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+def test_message_status_and_body_fit_narrow_list(db, monkeypatch, lang, pending, expired, style):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        reply = mailbox.send(conn, kind="reply", sender="worker", to_type="session", to_value="reviewer",
+                             subject=" ", body="\n  배포 로그 확인\nsecond line", reply_to=mid, now=now)
+        old = mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="reviewer",
+                           body="Old message", now=now - 1)
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now - 0.1, old))
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 5
+    app.style = style
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    reply_row = next((screen.line(y) for y in range(22) if "배포 로그" in screen.line(y)), "")
+    assert pending in reply_row and reply_row.index(pending) < reply_row.index("배포 로그")
+    assert expired in next(screen.line(y) for y in range(22) if "Old message" in screen.line(y))
+    assert app.selected().ref == reply
+    app.handle(10, 22)
+    app.draw(screen)
+    assert app.detail[3] == reply and "second line" in text(app.detail[1])
+
+
+def test_message_keeps_selected_id_after_refresh_and_bounds_after_removal(db):
+    conn, mid = db
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 5
+    app.cursor[5] = next(i for i, item in enumerate(app.sections[5].items) if item.ref == mid)
+    with conn:
+        mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="reviewer",
+                     body="New message", now=time.time())
+    app.reload()
+    assert app.selected().ref == mid
+    app.handle(10, 22)
+    with conn:
+        conn.execute("DELETE FROM message WHERE id = ?", (mid,))
+    app.reload()
+    app.handle(27, 22)
+    assert app.selected().ref and app.selected().ref != mid
