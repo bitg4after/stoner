@@ -18,6 +18,7 @@ pub struct Message {
     pub refs: Vec<String>,
     pub priority: String,
     pub state: String,
+    pub tags: Vec<String>,
 }
 
 /// git_scan.TICKET_RE. \b·\d 는 Python 처럼 유니코드 기준
@@ -78,7 +79,7 @@ pub fn pending_for(
         tickets.extend(found);
     }
     let mut stmt = conn.prepare(
-        "SELECT id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, state FROM message m \
+        "SELECT id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, state, tags FROM message m \
          WHERE (expires_at IS NULL OR expires_at > ?) \
          AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) \
          AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) ORDER BY created_at",
@@ -98,15 +99,18 @@ pub fn pending_for(
                 refs: vec![],
                 priority: r.get(9)?,
                 state: r.get(10)?,
+                tags: vec![],
             },
             r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(11)?,
         ))
     })?;
     let mut out = vec![];
     for row in rows {
-        let (mut m, refs) = row?;
-        // Python 은 수신자 판정 전에 모든 행의 refs 를 읽음 (깨진 refs 가 있으면 그 자리에서 실패)
+        let (mut m, refs, tags) = row?;
+        // Python 은 수신자 판정 전에 모든 행의 refs·tags 를 읽음 (깨진 값이 있으면 그 자리에서 실패)
         m.refs = parse_refs(refs)?;
+        m.tags = parse_refs(tags)?;
         let v = m.to_value.as_deref();
         let matched = m.sender != session_id
             && match m.to_type.as_str() {
@@ -281,16 +285,17 @@ pub fn display_sender(sender: &str) -> String {
     }
 }
 
-pub fn metadata_lines<'a>(
-    ticket: Option<&'a str>,
-    subject: Option<&'a str>,
-) -> impl Iterator<Item = String> + 'a {
-    [("ticket", ticket), ("subject", subject)]
+/// mailbox.metadata_lines. tags: handoff 의 작업 태그 → `tags: #a #b` (tags.label)
+pub fn metadata_lines(ticket: Option<&str>, subject: Option<&str>, tags: &[String]) -> Vec<String> {
+    let label = tags.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" ");
+    [("ticket", ticket), ("subject", subject), ("tags", Some(label.as_str()))]
         .into_iter()
-        .filter_map(|(label, value)| {
-            value.filter(|v| !v.is_empty())
-                .map(|v| format!("    {label}: {}", display_line(v)))
+        .filter_map(|(name, value)| {
+            value
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("    {name}: {}", display_line(v)))
         })
+        .collect()
 }
 
 pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
@@ -314,7 +319,7 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         if let Some((_, line)) = mark {
             lines.push(line);
         }
-        lines.extend(metadata_lines(m.ticket_key.as_deref(), m.subject.as_deref()));
+        lines.extend(metadata_lines(m.ticket_key.as_deref(), m.subject.as_deref(), &m.tags));
         lines.extend(
             py::splitlines(&m.body)
                 .into_iter()

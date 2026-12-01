@@ -45,7 +45,7 @@ def reply(n, text, to_ext, reply_text=None, quote=None, forwarded=False, by_bot=
 
 def route(conn, m, now=1000.0) -> mailbox.Message:
     done = ingress.ingest(conn, [m], None, "telegram", now)
-    row = conn.execute(f"SELECT {mailbox.COLUMNS} FROM message WHERE id = ?", (done[0][1].message_id,)).fetchone()
+    row = conn.execute(f"SELECT {mailbox.READ_COLUMNS} FROM message WHERE id = ?", (done[0][1].message_id,)).fetchone()
     return mailbox._row(row)
 
 

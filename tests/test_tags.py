@@ -88,6 +88,21 @@ def test_handoff_tags_land_on_work_done_after_it(conn):
     assert tags.by_unit(conn) == {"APP-2": ["exp"]}
 
 
+def test_inbox_and_notice_show_handoff_tags(conn):
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=time.time(),
+                     subject="일", tags=["exp", "infra"])
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="y", now=time.time())
+    tagged, plain = sorted(mailbox.pending_for(conn, "s1", time.time()), key=lambda m: m.body)
+    assert tagged.tags == ["exp", "infra"] and plain.tags == []
+    out = mailbox.render([tagged, plain])
+    assert "    subject: 일\n    tags: #exp #infra\n    x" in out
+    assert out.count("tags:") == 1  # 태그 없는 메시지엔 줄 없음
+    with conn:
+        mailbox.mark_delivered(conn, [tagged.id], "s1", "test", time.time())
+    assert "    tags: #exp #infra" in mcp_server.call("inbox", {"session": "s1"})
+
+
 def test_tags_only_with_handoff(conn):
     with pytest.raises(ValueError):
         mailbox.send(conn, kind="event", sender="d", to_type="session", to_value="s1", body="x", now=1.0, tags=["exp"])

@@ -93,7 +93,7 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 - handoff 에 `--tag <태그>` (여러 번, MCP send 의 tags): `--ticket` 이 있으면 그 작업에 바로, 없으면 받은 세션이 그 뒤 실제로 작업한 worktree 의 작업에 붙음 (그 세션이 다음 handoff 를 받은 뒤 처음 손댄 worktree 는 제외)
 - 자동 태그 (`--tag` 없이도): sync 가 worktree 작업에 레포·브랜치 종류(feat·fix…)·브랜치 주제 앞 두 낱말·PR 번호(`pr-28`), handoff 는 받는 worktree·티켓의 레포, 글·refs 에 나온 레포 이름·GitHub URL·PR 번호, 티켓 키를 붙임. 손으로 준 태그가 앞이고 버리지 않음. 자동 태그는 5개까지, 뗀 태그는 다시 안 붙음
 - dispatcher 는 handoff 마다 주제 태그(`arb`·`report`·`review` 등)를 `--tag` 로 줌
-- 보기: `stoner status --tag <태그>` · MCP `status`/`who` 의 tag · `stoner top` 작업·세션 목록과 작업 상세에 `#태그` 표시
+- 보기: 받은 handoff 는 inbox·새 메시지 알림의 `tags:` 줄 · `stoner status --tag <태그>` · MCP `status`/`who` 의 tag · `stoner top` 작업·세션 목록과 작업 상세에 `#태그` 표시
 - 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 stoner 메모로 남김
 
 ## 메시지

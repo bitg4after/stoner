@@ -3,7 +3,7 @@ import json
 import re
 import secrets
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from stoner import i18n, shared, store
@@ -121,9 +121,11 @@ class Message:
     priority: str
     state: str
     created_at: float
+    tags: list[str] = field(default_factory=list)
 
 
 COLUMNS = "id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, priority, state, created_at"
+READ_COLUMNS = COLUMNS + ", tags"  # 읽을 때만 (tags 는 보낸 뒤 자동 태그를 합쳐 UPDATE 로 씀)
 
 
 def session_target(conn, ref: str) -> str:
@@ -136,7 +138,7 @@ def session_target(conn, ref: str) -> str:
 
 
 def _row(r) -> Message:
-    return Message(*r[:8], json.loads(r[8] or "[]"), *r[9:])
+    return Message(*r[:8], json.loads(r[8] or "[]"), *r[9:13], json.loads(r[13] or "[]"))
 
 
 def attach_dirs(conn: sqlite3.Connection) -> list[Path]:
@@ -307,7 +309,7 @@ def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[M
             f"SELECT work_unit_id FROM worktree WHERE path IN ({marks}) AND work_unit_id NOT LIKE 'untracked:%'",
             tuple(worktrees))}
     rows = conn.execute(
-        f"SELECT {COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
+        f"SELECT {READ_COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
         # 도구 제한 hook 이 없는 에이전트는 다른 사람의 요청 표시가 붙은 메시지를 받지 않음 (broadcast·ticket 주소 포함)
         "AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) "
@@ -364,13 +366,13 @@ def inbox(conn, session_id: str | None, limit: int = 50,
     after = since if since is not None else 0.0
     if session_id:
         rows = conn.execute(
-            f"SELECT {', '.join('m.' + c.strip() for c in COLUMNS.split(','))}, d.delivered_at, d.acked_at "
+            f"SELECT {', '.join('m.' + c.strip() for c in READ_COLUMNS.split(','))}, d.delivered_at, d.acked_at "
             "FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? AND m.created_at > ? "
             "ORDER BY m.created_at DESC LIMIT ?", (session_id, after, limit)).fetchall()
     else:
-        rows = conn.execute(f"SELECT {COLUMNS}, NULL, NULL FROM message WHERE created_at > ? "
+        rows = conn.execute(f"SELECT {READ_COLUMNS}, NULL, NULL FROM message WHERE created_at > ? "
                             "ORDER BY created_at DESC LIMIT ?", (after, limit)).fetchall()
-    return [(_row(r[:13]), r[13], r[14]) for r in rows]
+    return [(_row(r[:14]), r[14], r[15]) for r in rows]
 
 
 USER_TEXT_MAX = 500
@@ -437,9 +439,10 @@ def display_sender(sender: str) -> str:
     return sender if re.fullmatch(r"[A-Za-z0-9_:.@+-]+", sender) else _quote_line(sender)
 
 
-def metadata_lines(ticket_key: str | None, subject: str | None) -> list[str]:
+def metadata_lines(ticket_key: str | None, subject: str | None, tags=()) -> list[str]:
+    """tags: handoff 의 작업 태그 (손으로 준 --tag + 자동 태그). 받는 쪽이 어떤 묶음의 일인지 보게 함"""
     return [f"    {label}: {display_line(value)}"
-            for label, value in (("ticket", ticket_key), ("subject", subject)) if value]
+            for label, value in (("ticket", ticket_key), ("subject", subject), ("tags", tag_mod.label(tags))) if value]
 
 
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
@@ -455,7 +458,7 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
         lines.append(head + mark[0] if mark else head)
         if mark:
             lines.append(mark[1])
-        lines.extend(metadata_lines(m.ticket_key, m.subject))
+        lines.extend(metadata_lines(m.ticket_key, m.subject, m.tags))
         lines.extend(f"    {line}" for line in m.body.splitlines())
         if m.refs:
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")

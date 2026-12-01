@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 ### Added
+- Inbox, MCP `inbox` and the new-message notice show a handoff's tags as a `tags: #a #b` line under the subject
 - Automatic work tags: sync tags each worktree's work with its repo, branch kind (`feat`, `fix`…), a short branch topic and PR numbers (`pr-28`); handoffs get repo, PR and ticket tags from the target worktree or ticket, refs, subject and body, merged after any `--tag` values (manual tags first and never dropped, at most 5 automatic ones, removed tags are not re-added). A handoff's tags no longer spill onto worktrees the session first touched after its next handoff. The dispatcher principles ask for one or two topic tags per handoff
 - Codex setup asks separately before writing hooks or linking the skill, preserves temporary-path exclusions, and blocks sandbox changes when an existing writable root requires review. Doctor reports common risky allow rules.
 - Codex workers launched by stoner send approval-wait status to the configured private channel by default. Approvals stay in the native Codex prompt. `/pending` and watchdog show when Codex is waiting, and watchdog resumes waking the session when the wait clears. Trusted Codex hooks check the inbox at `PreToolUse`. Handoff titles display separately from the matched channel reference.
