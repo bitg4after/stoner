@@ -45,9 +45,13 @@ class FakeCmux:
             s = self._take(opt["--surface"])
             target = self.ws[opt["--workspace"]]["surfaces"]
             target.insert(int(opt.get("--index", len(target))), s)
+            if opt.get("--focus") == "true":
+                _viewing(self, opt["--workspace"], s["id"])
         elif cmd[0] == "move-tab-to-new-workspace":
             self.n += 1
             self.ws[f"new{self.n}"] = {"title": opt["--title"], "surfaces": [self._take(opt["--surface"])], "pinned": False}
+            if opt.get("--focus") == "true":
+                _viewing(self, f"new{self.n}", opt["--surface"])
         elif cmd[0] == "new-workspace":  # 빈 셸 탭 하나로 시작
             self.n += 1
             self.ws[f"new{self.n}"] = {"title": opt["--name"], "surfaces": [{"id": f"shell{self.n}"}], "pinned": False}
@@ -66,7 +70,7 @@ class FakeCmux:
         elif cmd[0] == "close-workspace":
             del self.ws[opt["--workspace"]]
         elif cmd[0] == "focus-panel":
-            _ = opt["--panel"]
+            _viewing(self, opt["--workspace"], opt["--panel"])
         return "OK"
 
 
@@ -505,21 +509,50 @@ def _focus(call):
     return call[call.index("--focus") + 1]
 
 
-def test_restore_follows_tab_when_it_was_the_last_waiting_one(conn, monkeypatch):
-    """대기 workspace 에서 그 탭을 보며 프롬프트로 답했고 남은 대기 탭이 없으면 화면이 되돌린 탭을 따라감."""
+@pytest.mark.parametrize("after", ["next", "follow"])
+def test_cmux_restore_preserves_a_user_switch_after_the_tree_read(conn, monkeypatch, after):
+    fake = FakeCmux({
+        "W": ("original", [{"id": "S0"}, {"id": "S1"}]),
+        "WAIT": ("stoner-wait", [{"id": "A"}]),
+        "OTHER": ("my current work", [{"id": "B"}, {"id": "C"}]),
+    })
+    use_cmux(monkeypatch, fake)
+    with conn:
+        store.set_setting(conn, waittab.AFTER, after)
+    waittab.mark(conn, SID, "permission", NOW)
+    _viewing(fake, "WAIT", "S1")
+    read_tree = fake.tree
+
+    def switch_after_snapshot():
+        snapshot = read_tree()
+        _viewing(fake, "OTHER", "B")
+        monkeypatch.setattr(fake, "tree", read_tree)
+        return snapshot
+
+    monkeypatch.setattr(fake, "tree", switch_after_snapshot)
+    fake.calls.clear()
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
+    assert titles(fake, "W") == ["S0", "S1"]
+    assert fake.selected == "OTHER"
+    assert fake.ws["OTHER"]["surfaces"][0]["selected_in_pane"]
+    assert fake.calls == [["move-surface", "--surface", "S1", "--workspace", "W", "--index", "1", "--focus", "false"]]
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+def test_restore_last_waiting_tab_without_requesting_focus(conn, monkeypatch, event):
     with conn:
         store.set_setting(conn, lanes.ENABLED, "off")
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "new1", "S1")
-    waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
+    waittab.clear(conn, SID, NOW + 1, event=event)
     move = [c for c in fake.calls if c[0] == "move-surface"][-1]
-    assert _focus(move) == "true" and titles(fake, "W") == ["S0", "S1"]
+    assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"]
+    assert "new1" not in fake.ws
 
 
-def test_answered_question_goes_to_next_waiting_tab(conn, monkeypatch):
-    """기본(next): 질문에 답하면 대기 workspace 의 다음 대기 탭으로."""
+def test_answered_question_leaves_waiting_tabs_in_order_without_refocusing(conn, monkeypatch):
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "A"}, {"id": "B"}])})
     use_cmux(monkeypatch, fake)
@@ -529,33 +562,26 @@ def test_answered_question_goes_to_next_waiting_tab(conn, monkeypatch):
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
     move = [c for c in fake.calls if c[0] == "move-surface"][-1]
     assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"]
-    assert fake.calls[-1] == ["focus-panel", "--panel", "B", "--workspace", "WAIT"]
+    assert titles(fake, "WAIT") == ["A", "B"]
+    assert not any(c[0] == "focus-panel" for c in fake.calls)
 
 
-def test_next_waiting_tab_falls_back_to_previous_one(conn, monkeypatch):
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
-    use_cmux(monkeypatch, fake)
-    waittab.mark(conn, SID, "permission", NOW)  # A, S1
-    _viewing(fake, "WAIT", "S1")
-    waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
-    assert fake.calls[-1] == ["focus-panel", "--panel", "A", "--workspace", "WAIT"]
-
-
-def test_follow_setting_follows_restored_tab(conn, monkeypatch):
+def test_restore_to_new_workspace_without_requesting_focus(conn, monkeypatch):
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.AFTER, "follow")
     waittab.mark(conn, SID, "permission", NOW)
+    del fake.ws["W"]
     _viewing(fake, "WAIT", "S1")
+    fake.calls.clear()
     waittab.clear(conn, SID, NOW + 1, event="UserPromptSubmit")
-    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
-    assert _focus(move) == "true" and not any(c[0] == "focus-panel" for c in fake.calls)
+    assert fake.calls == [["move-tab-to-new-workspace", "--surface", "S1", "--title", "내 작업", "--focus", "false"]]
+    assert titles(fake, "new1") == ["S1"] and fake.selected == "WAIT"
 
 
 def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypatch):
-    """권한 승인은 도구가 끝날 때(PostToolUse) 풀림 → 보고 있어도 미루지 않고 바로 되돌리고 화면은 다음 대기 탭으로
-    (미루면 세션이 stoner-wait 안에서 계속 일함)."""
+    """권한 승인은 도구가 끝날 때 풀림. 보고 있는 탭도 포커스 전환 없이 바로 되돌림."""
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
@@ -563,20 +589,8 @@ def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypa
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
     move = [c for c in fake.calls if c[0] == "move-surface"][-1]
     assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"] and titles(fake, "WAIT") == ["A"]
-    assert any(c[0] == "focus-panel" and "A" in c for c in fake.calls)
+    assert not any(c[0] == "focus-panel" for c in fake.calls)
     assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
-
-
-def test_last_waiting_tab_follows_on_stop(conn, monkeypatch):
-    with conn:
-        store.set_setting(conn, lanes.ENABLED, "off")
-    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
-    use_cmux(monkeypatch, fake)
-    waittab.mark(conn, SID, "permission", NOW)
-    _viewing(fake, "new1", "S1")
-    waittab.clear(conn, SID, NOW + 1, event="Stop")
-    move = [c for c in fake.calls if c[0] == "move-surface"][-1]
-    assert _focus(move) == "true" and titles(fake, "W") == ["S0", "S1"]
 
 
 def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):

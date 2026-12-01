@@ -7,7 +7,7 @@
 탭 옮기기 (wait_tab=on, 기본):
   - cmux: 그 탭(surface)을 'stoner-wait' workspace(wait_workspace)로 옮기고 원래 workspace·순서를 기억해 두었다가 되돌림.
     탭이 그 workspace 에 하나뿐이면 옮기지 않고 탭 제목 앞에 ⏳ (옮기면 빈 workspace 가 남음).
-    사용자가 지금 보고 있는 탭(선택된 workspace 의 보이는 탭)은 건드리지 않음
+    보고 있는 탭은 대기 workspace 로 보내지 않음. 답한 탭은 되돌리되 cmux 에 포커스 전환을 요청하지 않음.
   - herdr: cmux 와 같이 그 pane(탭)을 'stoner-wait' workspace 로 옮기고 원래 workspace·탭 이름을 기억해 되돌림
     (옮기면 pane ID 가 바뀌어 terminal_id 로 찾음, 탭 순서는 되돌리지 못하고 원래 workspace 끝에 붙음).
     분할된 탭의 pane·workspace 에 하나뿐인 탭·사용자가 보고 있는 탭은 옮기지 않고 pane 이름 앞에 ⏳
@@ -32,8 +32,8 @@ _EN = {
         "off: do not move tabs waiting for the user or prefix their title with ⏳ (default on)",
     "사용자 응답을 기다리는 cmux 탭을 모을 workspace 이름 (기본 stoner-wait)":
         "name of the cmux workspace that collects tabs waiting for the user (default stoner-wait)",
-    "답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), follow = 되돌린 탭을 따라감 (기본 next)":
-        "screen after answering: next = the next waiting tab in the wait workspace (else the restored tab), "
+    "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), follow = 되돌린 탭을 따라감 (기본 next)":
+        "herdr screen after answering: next = the next waiting tab in the wait workspace (else the restored tab), "
         "follow = follow the restored tab (default next)",
 }
 t = i18n.translator(_EN)
@@ -44,7 +44,8 @@ DEFAULT_WORKSPACE = "stoner-wait"
 AFTER = "wait_tab_after"
 SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on)"),
             WORKSPACE: (DEFAULT_WORKSPACE, "사용자 응답을 기다리는 cmux 탭을 모을 workspace 이름 (기본 stoner-wait)"),
-            AFTER: ("next", "답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), follow = 되돌린 탭을 따라감 (기본 next)")}
+            AFTER: ("next", "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), "
+                            "follow = 되돌린 탭을 따라감 (기본 next)")}
 PREFIX = "⏳ "
 CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 TIMEOUT = 3
@@ -314,41 +315,31 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
     found = locate(workspaces, surface)
     if not found:
         return True  # 탭이 닫힘
-    here, s = found
+    here, _ = found
     if here.get("title") != wait_workspace(conn):
         return True  # 사용자가 이미 다른 데로 옮김
-    viewing = bool(here.get("selected") and s.get("selected_in_pane"))
-    rest = [x for x in _surfaces(here) if x.get("id") != surface]
-    # 답한 탭을 보고 있었으면: next 는 대기 workspace 의 다음 탭으로, follow·남은 탭 없음은 되돌린 탭을 따라감
-    after = store.get_setting(conn, AFTER, "next").strip().lower()
-    nxt = None
-    if viewing and after != "follow" and rest:
-        at = s.get("index_in_pane", s.get("index")) or 0
-        nxt = next((x for x in _surfaces(here)[at + 1:] if x.get("id") != surface), rest[-1])
-    focus = "true" if viewing and nxt is None else "false"
     lane = lanes.restore_workspace(conn, session_id, origin_title, time.time()) if session_id else None
     if lane:
         workspaces = lanes.ensure(conn, exe, workspaces)
         dest = next((w for w in workspaces if w.get("title") == lane), None)
-        tries = [["move-surface", "--surface", surface, "--workspace", dest["id"], "--focus", focus]] if dest else \
-            [["move-tab-to-new-workspace", "--surface", surface, "--title", lane, "--focus", focus]]
+        tries = [["move-surface", "--surface", surface, "--workspace", dest["id"]]] if dest else \
+            [["move-tab-to-new-workspace", "--surface", surface, "--title", lane]]
     elif origin and any(w.get("id") == origin for w in workspaces):
-        base = ["move-surface", "--surface", surface, "--workspace", origin, "--focus", focus]
+        base = ["move-surface", "--surface", surface, "--workspace", origin]
         tries = [base + ["--index", str(index)], base] if index is not None else [base]
     else:  # 원래 workspace 가 없어짐 → 같은 이름으로 새로
-        tries = [["move-tab-to-new-workspace", "--surface", surface, "--title", origin_title or "stoner", "--focus", focus]]
+        tries = [["move-tab-to-new-workspace", "--surface", surface, "--title", origin_title or "stoner"]]
     for args in tries:  # --index 가 그 사이 줄어든 탭 수보다 크면 실패할 수 있어 없이 한 번 더
         if session_id and ingress.is_active_dispatcher(conn, session_id):
             return True
-        _cmux(exe, *args)
+        # The user may have switched tabs since the snapshot. Let cmux keep its current selection.
+        _cmux(exe, *args, "--focus", "false")
         now_tree = _tree(exe)
         after_move = locate(now_tree, surface)
         if after_move and after_move[0].get("id") != here.get("id"):
             left = next((w for w in now_tree if w.get("id") == here.get("id")), None)
             if left is not None and not _surfaces(left) and not lanes.enabled(conn):
                 _cmux(exe, "close-workspace", "--workspace", here["id"])  # 비었으면 정리 (실행 중 프로세스가 있으면 cmux 가 거부)
-            elif nxt is not None:
-                _cmux(exe, "focus-panel", "--panel", nxt["id"], "--workspace", here["id"])
             return True
     return False
 
