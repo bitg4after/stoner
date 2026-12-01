@@ -155,6 +155,7 @@ _EN = {
     "dispatcher 띄움 경고: {warn}": "dispatcher spawn warning: {warn}",
     "새 작업 세션 띄우기 실패: {err}": "failed to spawn a working session: {err}",
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
+    "작업": "Task",
     "디스패처 기동 요청 ({sid})": "dispatcher launch requested ({sid})",
     "지원하는 엔진: claude, codex": "supported engines: claude, codex",
     "모델 ID 형식이 잘못됨": "invalid model ID",
@@ -340,8 +341,11 @@ WORK_PROMPT = {
 }
 
 
-def work_prompt() -> str:
-    return WORK_PROMPT["en" if i18n.lang() == "en" else "ko"]
+def work_prompt(title: str | None = None) -> str:
+    """작업 세션 안내문. title 이 있으면 첫 줄에 넣음 — Codex 는 이름을 줄 실행 옵션이 없고 첫 입력으로 자동 제목을 지어서,
+    안내문만 주면 작업 세션마다 'Stoner 작업 세션 처리' 같은 같은 이름이 됨."""
+    prompt = WORK_PROMPT["en" if i18n.lang() == "en" else "ko"]
+    return f"{t('작업')}: {title}\n\n{prompt}" if title else prompt
 
 
 WORK_TITLE_MAX = 40
@@ -1226,9 +1230,11 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])
             launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
-            spawn(template, sid, str(path), work_prompt(), name=work_title(subject, body), **launch_options)
+            name = work_title(subject, body)
+            spawn(template, sid, str(path), work_prompt(name if engine == "codex" else None), name=name,
+                  **launch_options)
             from stoner import tabs
-            tabs.record_work(conn, sid, now)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
+            tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
     return msg_id, report

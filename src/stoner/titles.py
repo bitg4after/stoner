@@ -3,7 +3,8 @@
 - Claude 제목: 대화 기록(~/.claude/projects/*/<id>.jsonl)의 custom-title(/rename) > agent-name > ai-title(자동 요약)
 - Claude 이어진 세션: 대화를 백그라운드로 옮기면 새 세션 ID 로 이어지고, 옛 대화 기록 끝에 continued-in 줄이 붙음.
   이때 옛 세션의 프로세스는 새 세션 화면을 보여 주는 창으로 남아서 종료 hook 이 오지 않음
-- Codex 제목: ~/.codex/session_index.jsonl 의 thread_name
+- Codex 제목: stoner 가 --to new 로 띄운 작업 세션은 넘긴 일의 제목(spawned_work.title), 그 밖은
+  ~/.codex/session_index.jsonl 의 thread_name (Codex 자동 제목은 작업 세션마다 같은 안내문에서 지어져 구분이 안 됨)
 대화 기록은 수백 MB 까지 커지므로 파일이 바뀐 경우에만 끝부분을 읽음. 제목 줄은 계속 다시 붙으므로 대개 끝부분에 있음."""
 import glob
 import json
@@ -115,13 +116,26 @@ def meta_for(session_id: str, agent: str) -> tuple[str | None, tuple[str, float]
     return title, successor
 
 
+def _work_titles(conn) -> dict[str, str]:
+    """stoner 가 띄운 작업 세션 ID → 넘긴 일의 제목."""
+    return dict(conn.execute("SELECT session_id, title FROM spawned_work WHERE title IS NOT NULL AND title != ''"))
+
+
+def _title_for(sid: str, agent: str, work: dict[str, str]) -> tuple[str | None, tuple[str, float] | None]:
+    title, successor = meta_for(sid, agent)
+    if agent == "codex" and sid in work:
+        title = work[sid]
+    return title, successor
+
+
 def refresh(conn) -> None:
     """살아 있는 세션의 제목을 갱신하고, 다른 세션으로 이어진 세션은 새 세션으로 합침.
     바뀐 파일만 읽으므로 자주 불러도 됨."""
     rows = conn.execute("SELECT session_id, agent, title FROM agent_session WHERE ended_at IS NULL").fetchall()
+    work = _work_titles(conn)
     with conn:
         for sid, agent, old in rows:
-            title, successor = meta_for(sid, agent)
+            title, successor = _title_for(sid, agent, work)
             if title and title != old:
                 conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, sid))
             if successor:
@@ -133,8 +147,9 @@ def refresh_all(conn) -> None:
     """종료된 세션까지 포함해 제목이 없는 세션의 제목을 채우고, 이어진 대화를 합침 (stoner import 용).
     살아 있는 세션만 보는 refresh 와 달리 한 번만 도는 작업이라 모든 Claude·Codex 세션을 봄."""
     rows = conn.execute("SELECT session_id, agent, title FROM agent_session WHERE continued_in IS NULL").fetchall()
+    work = _work_titles(conn)
     for sid, agent, old in rows:
-        title, successor = meta_for(sid, agent)
+        title, successor = _title_for(sid, agent, work)
         if title and not old:
             conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, sid))
         if successor:
