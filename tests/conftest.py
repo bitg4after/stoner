@@ -16,14 +16,14 @@ def _isolated_db(tmp_path, monkeypatch):
 
     from stoner import store
     real_home = Path.home()
-    # 테스트가 실제 claude·codex 를 실행해 실제 홈(~/.claude.json, ~/.codex)에 쓰지 않게: HOME 을 임시 폴더로,
-    # PATH 맨 앞에 바로 실패하는 claude·codex 를 둠. 이 둘을 보는 테스트는 직접 가짜를 끼움
+    # 실제 에이전트와 cmux 를 실행하지 않게 HOME 을 임시 폴더로 두고 PATH 앞에 실패하는 실행 파일을 둠.
+    # 이 도구들의 동작을 보는 테스트는 직접 가짜를 끼움.
     home = tmp_path / "_home"
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
     stubs = tmp_path / "agent-stubs"
     stubs.mkdir(exist_ok=True)
-    for name in ("claude", "codex"):
+    for name in ("claude", "codex", "cmux"):
         stub = stubs / name
         stub.write_text(f"#!/bin/sh\necho 'tests must not run the real {name}' >&2\nexit 127\n")
         stub.chmod(0o755)
@@ -43,6 +43,8 @@ def _isolated_db(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("STONER_LANG", raising=False)
     monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    monkeypatch.delenv("CMUX_BUNDLED_CLI_PATH", raising=False)
+    monkeypatch.delenv("CMUX_SOCKET_PATH", raising=False)
     monkeypatch.delenv("CMUX_SURFACE_ID", raising=False)
     monkeypatch.setenv("STONER_NO_UPDATE_CHECK", "1")  # 테스트 중 실제 소스 레포로 git fetch 하지 않게  # cmux 안에서 테스트를 돌려도 세션에 surface 가 붙지 않게
     # 개발 PC 의 실제 에이전트 프로세스·세션 파일이 판정에 섞이지 않게 기본은 기존 pid 판정(폴백)으로 둠.
