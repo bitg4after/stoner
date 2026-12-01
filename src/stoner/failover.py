@@ -286,8 +286,9 @@ def diagnose(conn: sqlite3.Connection, now: float, live=None) -> Diagnosis | Non
     sid = role.session_id if role else None
     if account.tracks_session(conn, sid) and account.blocked(conn):
         return None
-    if role and role.spawned_at and now - role.spawned_at < ingress.SPAWN_GRACE and not store.session_exists(conn, sid):
-        return None
+    if role and role.spawned_at and not store.session_exists(conn, sid):
+        if now - role.spawned_at < ingress.SPAWN_GRACE or ingress.dispatcher_hook_review_waiting(conn, sid, now):
+            return None
     s = watchdog.load_session(conn, sid) if sid else None
     alive = bool(s) and ingress.is_alive(conn, sid, live)
     pending = pending_external(conn, sid, now)
@@ -588,15 +589,17 @@ def status_text(conn: sqlite3.Connection, now: float) -> str:
     from stoner import ingress
     role = ingress.get_role(conn)
     d = diagnose(conn, now)
+    hook_review = role and ingress.dispatcher_hook_review_waiting(conn, role.session_id, now)
     lines = []
     if role:
         s = watchdog.load_session(conn, role.session_id)
         alive = ingress.is_alive(conn, role.session_id)
-        lines.append(t("디스패처: {name} ({state})", name=s.name if s else role.session_id[:8],
-                       state=t("살아 있음") if alive else t("종료됨")))
+        state = "Hooks need review" if hook_review else t("살아 있음") if alive else t("종료됨")
+        lines.append(t("디스패처: {name} ({state})", name=s.name if s else role.session_id[:8], state=state))
     else:
         lines.append(t("디스패처 세션 없음"))
-    lines.append(t("판정: {verdict}", verdict="; ".join(d.reasons) if d and d.abnormal else t("정상")))
+    if not hook_review:
+        lines.append(t("판정: {verdict}", verdict="; ".join(d.reasons) if d and d.abnormal else t("정상")))
     pending = pending_external(conn, role.session_id if role else None, now)
     if pending:
         lines.append(t("확인 안 된 요청: {ids}", ids=_ids([m for m, _ in pending])))
@@ -688,6 +691,15 @@ def _log(msg: str) -> None:
 
 def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: str | None = None) -> str:
     """한 회차. 한 일: ok | skip | alert | wait | replaced | failed."""
+    from stoner import ingress
+
+    role = ingress.get_role(conn)
+    if role and role.spawned_at and not store.session_exists(conn, role.session_id):
+        template, approved = ingress.dispatcher_template(conn)
+        if approved and template == ingress.DISPATCHER_TEMPLATES["cmux"]:
+            pending = pending_external(conn, role.session_id, now)
+            if ingress.check_dispatcher_hook_review(conn, role, now, ch, pending[0][0] if pending else None, log):
+                return "wait"
     d = diagnose(conn, now, live)
     if d is None:
         return "skip"
@@ -746,7 +758,6 @@ def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: s
         nxt = t("못 본 채 쉬는 요청을 다시 깨워 보냄: {ids}", ids=_ids(woken)) + "\n" + nxt
     if d.idle and d.sid and setting(conn, "failover_ping_sec") > 0:
         # 교체 전 통신 확인: 알릴 때마다 고정 문구로 깨워 봄. 그 뒤 hook 활동이 생기면 교체하지 않음 (responded)
-        from stoner import ingress
         if ingress.nudge(conn, d.sid, max(1, len(d.stuck))) in ("cmux", "cmux-input", "herdr"):
             pinged = now
             nxt = t("디스패처를 깨워 봄 — 다시 움직이면 [교체] 를 눌러도 한 번 더 물음") + "\n" + nxt

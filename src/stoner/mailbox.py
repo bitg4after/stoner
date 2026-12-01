@@ -171,8 +171,9 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
-         attach=(), tags=(), tag_new=None) -> str:
+         attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT) -> str:
     """external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
+    body_limit: 본문 최대 글자 수. None 이면 본문 전체 저장.
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
     받은 세션이 작업한 작업에는 tags.settle 이 붙임. tag_new: '이름=설명' 새 태그를 만들어 같이 붙임 (dispatcher·터미널만,
@@ -216,7 +217,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)"))
     conn.execute(
         f"INSERT INTO message ({COLUMNS}, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (msg_id, kind, sender, to_type, to_value, ticket_key, subject, body[:BODY_LIMIT], json.dumps(list(refs)),
+        (msg_id, kind, sender, to_type, to_value, ticket_key, subject, body[:body_limit], json.dumps(list(refs)),
          reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])

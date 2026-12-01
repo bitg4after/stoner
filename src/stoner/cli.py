@@ -281,6 +281,16 @@ _EN = {
     "add/rm: 할 일 줄에 (여러 번)": "add/rm: on this request row (repeatable)",
     "def: 이미 있는 태그의 설명 고침": "def: change an existing tag's description",
     "태그 없음": "no tags",
+    "목표: 태그 + 바라는 상태·핵심 결과·기한. 인자 없이 목록, add(기존 태그는 목표로 올림)·set·show·check·done·drop":
+        "goals: a tag plus desired state, key results and due date. No args lists them; add (promotes an existing tag), "
+        "set, show, check, done, drop",
+    "목표 이름 (= 태그 이름)": "goal name (= tag name)",
+    "add·set: 바라는 상태 한 문장 · check: 핵심 결과 번호": "add/set: one-sentence desired state · check: key result number",
+    "기한 YYYY-MM-DD (add 에서 필수)": "due date YYYY-MM-DD (required for add)",
+    "핵심 결과 (여러 번, 1~5개, 3~5개 권장). set 에서는 더하기": "key result (repeatable, 1–5, 3–5 recommended). Adds on set",
+    "set: 이 번호의 핵심 결과 빼기 (여러 번)": "set: drop the key result with this number (repeatable)",
+    "Jira 에픽 키 (선택, set 에서 \"\" 면 뗌)": "Jira epic key (optional; \"\" on set removes it)",
+    "check: 근거 (PR URL·명령 결과·메모, 필수)": "check: evidence (PR URL, command output or note; required)",
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
     "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
@@ -501,6 +511,19 @@ def cmd_tag(args: argparse.Namespace) -> None:
         print(tags.command(conn, args.action, args.tags, time.time(), caller=_current_session(None),
                            root=store.work_root(), cwd=os.getcwd(), ticket=args.ticket, task_refs=args.task,
                            edit=args.edit))
+    except ValueError as e:
+        raise SystemExit(str(e))
+
+
+def cmd_goal(args: argparse.Namespace) -> None:
+    from stoner import goals
+    conn = store.connect()
+    text = " ".join(args.text) if args.text else None
+    try:
+        print(goals.command(conn, args.action, args.name, time.time(), caller=_current_session(None),
+                            root=store.work_root(), desired=None if args.action == "check" else text, due=args.due,
+                            krs=args.kr, epic=args.epic, kr_rm=args.kr_rm, seq=text if args.action == "check" else None,
+                            evidence=args.evidence))
     except ValueError as e:
         raise SystemExit(str(e))
 
@@ -1109,6 +1132,15 @@ def main() -> None:
     tg.add_argument("--ticket", help=t("이 작업에 (없으면 지금 worktree 의 작업)"))
     tg.add_argument("--task", action="append", default=[], metavar="ID", help=t("add/rm: 할 일 줄에 (여러 번)"))
     tg.add_argument("--edit", action="store_true", help=t("def: 이미 있는 태그의 설명 고침"))
+    gp = sub.add_parser("goal", help=t("목표: 태그 + 바라는 상태·핵심 결과·기한. 인자 없이 목록, add(기존 태그는 목표로 올림)·set·show·check·done·drop"))
+    gp.add_argument("action", nargs="?", choices=["add", "set", "show", "check", "done", "drop"])
+    gp.add_argument("name", nargs="?", help=t("목표 이름 (= 태그 이름)"))
+    gp.add_argument("text", nargs="*", help=t("add·set: 바라는 상태 한 문장 · check: 핵심 결과 번호"))
+    gp.add_argument("--due", help=t("기한 YYYY-MM-DD (add 에서 필수)"))
+    gp.add_argument("--kr", action="append", default=[], help=t("핵심 결과 (여러 번, 1~5개, 3~5개 권장). set 에서는 더하기"))
+    gp.add_argument("--kr-rm", action="append", default=[], metavar="N", help=t("set: 이 번호의 핵심 결과 빼기 (여러 번)"))
+    gp.add_argument("--epic", help=t("Jira 에픽 키 (선택, set 에서 \"\" 면 뗌)"))
+    gp.add_argument("--evidence", help=t("check: 근거 (PR URL·명령 결과·메모, 필수)"))
     sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
     sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
     sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))
@@ -1259,6 +1291,8 @@ def main() -> None:
         cmd_memo(args)
     elif args.command == "tag":
         cmd_tag(args)
+    elif args.command == "goal":
+        cmd_goal(args)
     elif args.command == "search":
         from stoner import search
         print(search.render(search.find(" ".join(args.words), days=args.days, agent=args.agent, limit=args.limit),
