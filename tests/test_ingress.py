@@ -421,18 +421,27 @@ def test_nudge_types_into_the_tab_showing_a_background_claude_only_with_wake_ter
     assert ingress.nudge(conn, "new", 1) == "cmux-input" and pasted == ["S-view"]
 
 
-def test_role_cli(conn, monkeypatch, capsys):
+def test_role_cli(conn, monkeypatch, capsys, tmp_path):
+    principles = tmp_path / "DISPATCHER.md"
+    principles.write_text("# Dispatcher\n", encoding="utf-8")
+    with conn:
+        store.set_setting(conn, ingress.DISPATCHER_CWD, str(tmp_path))
+        store.set_setting(conn, ingress.DISPATCHER_PRINCIPLES, principles.name)
+    _, prompt, warn = ingress.dispatcher_start(conn)
+    assert warn is None and len(prompt) > mailbox.BODY_LIMIT
+    assert prompt.index(ingress.default_principles()) < prompt.index(str(principles)) < prompt.index("①")
+
     start_session("s-1")
     monkeypatch.setattr(sys, "argv", ["stoner", "role", "set", "dispatcher", "--session", "s-1"])
     cli.main()
     out = capsys.readouterr().out
     assert "dispatcher 맡음: s-1" in out and "s-1 에 보냄" in out  # 다른 세션에 맡김 → 안내문은 그 세션으로
-    sent = conn.execute("SELECT sender, priority, body FROM message WHERE to_value = 's-1'").fetchone()
-    assert sent[:2] == ("stoner", "wake") and "from external:<채널>" in sent[2]
+    sent, = mailbox.pending_for(conn, "s-1", time.time())
+    assert (sent.sender, sent.priority, sent.body) == ("stoner", "wake", prompt)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")  # 자기 세션이면 화면에 출력
     monkeypatch.setattr(sys, "argv", ["stoner", "role", "set"])
     cli.main()
-    assert "from external:<채널>" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"dispatcher 맡음: s-1\n\n{prompt}\n"
     assert ingress.get_role(conn).session_id == "s-1"
     monkeypatch.setattr(sys, "argv", ["stoner", "role", "unset"])
     cli.main()
