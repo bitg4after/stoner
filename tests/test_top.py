@@ -1048,3 +1048,45 @@ def test_message_keeps_selected_id_after_refresh_and_bounds_after_removal(db):
     app.reload()
     app.handle(27, 22)
     assert app.selected().ref and app.selected().ref != mid
+
+
+@pytest.mark.parametrize(("lang", "change", "system"), [
+    ("ko", "변경", "시스템"), ("en", "Change", "System"),
+])
+def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, lang, change, system):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        conn.executemany(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, source) VALUES (?, ?, ?, ?, ?)",
+            [(390, "DP-1", "jira_status_changed", "Jira open → closed", "sync"),
+             (399, None, "user_run", "Scheduled sync finished", "listen"),
+             (399, None, "user_run", "Scheduled sync finished", "listen"),
+             (400, "DP-1", "pr_merged", "Hidden first sync", "backfill")],
+        )
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 4
+    events = app.sections[4].items
+    assert events[0].text.startswith(change) and "Jira open" in events[0].text
+    assert events[-1].text.startswith(system) and events[-2].ref != events[-1].ref
+    assert "Hidden first sync" not in text(events)
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    assert any("Jira open" in screen.line(y) for y in range(22))
+    source = app.selected().ref
+    app.handle(10, 22)
+    assert app.detail[2:] == ("event", source) and "Jira open → closed" in text(app.detail[1])
+    app.handle(10, 22)
+    assert app.detail[2:] == ("unit", "DP-1")
+    app.handle(27, 22)
+    assert app.detail[2:] == ("event", source)
+    app.handle(27, 22)
+    assert app.selected().ref == source
+    app.handle(ord("f"), 22)
+    assert all(item.text.startswith(change) for item in app.sections[4].items)
+    app.handle(ord("f"), 22)
+    assert [item.text.startswith(system) for item in app.sections[4].items] == [True, True]
+    app.handle(10, 22)
+    assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
+    assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
