@@ -31,6 +31,8 @@ ALLOWED = [
     'stoner query "SELECT id FROM message WHERE created_at > 5"', "stoner query --tables",
     "stoner log --file listen -n 20 | tail -3", "stoner log --msg ab12", "stoner net status", "stoner status",
     "stoner who", "stoner send --help", "ls ~/.stoner/data | head", "du -sh ~/.stoner/data",
+    "stoner task list --json", "stoner tag show infra", "stoner goal show release",
+    "stoner memo --by-kind", "stoner memo --all --ticket APP-1", "stoner memo --show 3", "stoner memo --search example",
     "sqlite3 -readonly other.db 'SELECT count(*) FROM t'", "sqlite3 -readonly other.db '.schema t'",
     "echo ---; date; ls", "wc -l src/*.py",
 ]
@@ -43,6 +45,8 @@ REJECTED = [
     # 변수 지정·env 앞붙이기·다른 실행기
     "FOO=1 ls", "GIT_EXTERNAL_DIFF=x git diff", "env ls", "env -i ls", "exec ls", "command ls", "nohup ls",
     "sudo ls", "uv run stoner query 'SELECT 1'", "python3 -c 'print(1)'", "bash -c ls", "./ls", "/tmp/ls",
+    "stoner task set 3 --state done", "stoner tag retire infra", "stoner goal done release",
+    "stoner memo --by-kind ordinary", "stoner memo --by-kind --done 3", "stoner memo --ed 3 edited",
     # 리다이렉트
     "ls > out", "ls >> out", "ls 2> err", "echo x >| f", "ls &> out",
     # 명령별 함정

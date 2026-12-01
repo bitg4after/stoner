@@ -120,7 +120,7 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 MCP 서버(`stoner`)가 등록돼 있으면 `status`·`who`·`send`·`inbox`·`ack` 도구를 써도 됨 (CLI 와 같은 기능). handoff 대상은 `who` 로 찾음.
 
-Codex 는 메시지(`inbox`·`ack`·`send`)를 CLI 대신 MCP 도구로 씀: MCP 서버는 Codex sandbox 밖에서 돌고 이 도구들은 승인 없이 쓰게 등록됨. CLI 는 sandbox 안에서 stoner DB 를 써야 해서 확인 창이 뜰 수 있음. 질문·확인 요청은 터미널에만 쓰지 말고 `send` 회신으로 (dispatcher 는 터미널 글을 못 봄).
+Codex 는 받은편지함과 ACK에 MCP `inbox`·`ack`를 쓰고, 내부 세션과 dispatcher에게는 `routine`의 `send` 작업으로 회신함. `routine`의 `session`에 내 세션 ID를 넣고 `arguments`에는 기존 발송 인자(`body`·`reply_to` 또는 `to`)를 넣음. 신규 setup의 Codex 등록에 동의하면 세 도구의 호출별 확인을 생략하며, 기존 설치는 기존 승인 설정을 따름. 외부 회신은 기존 `send`와 사용자 승인 흐름을 사용. 질문·확인 요청은 터미널에만 쓰지 말고 dispatcher에게 회신.
 
 받는 사람 정하기:
 - 사용자가 "백오피스 세션", "DP-12 하는 세션" 처럼 말하면 `who`(또는 `stoner status`)로 살아 있는 세션을 보고, 제목·worktree 로 골라 **전체 세션 ID** 로 보냄

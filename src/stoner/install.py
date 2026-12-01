@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from stoner import codex_config, distribution, i18n, store
+from stoner import codex_config, distribution, i18n, shared, store
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
 LABEL = "dev.stoner.sync"
@@ -42,7 +42,7 @@ _EN = {
     "codex: 승인 없이 쓰는 도구 추가 → {tools}": "codex: tools allowed without approval → {tools}",
     "완료": "done",
     "Codex MCP 등록 변경 ({path}): {command}": "Codex MCP registration change ({path}): {command}",
-    "Codex MCP 기본 조회 도구 승인: {tools}": "Codex MCP lookup tools allowed by default: {tools}",
+    "Codex MCP 일상 도구 기본 승인: {tools}": "Codex MCP routine tools allowed by default: {tools}",
     "이 Codex MCP 등록을 적용할까?": "Apply this Codex MCP registration?",
     "claude: MCP 명령 갱신 {old} → {new}": "claude: MCP command updated {old} → {new}",
     "claude: MCP 서버 제거": "claude: MCP server removed",
@@ -298,8 +298,6 @@ def install_skill(dry_run: bool, *, confirm_codex: bool = False) -> None:
         target.symlink_to(SKILL_SRC)
 
 
-CODEX_LOOKUP_TOOLS = ("status", "inbox", "who", "search")
-
 # 읽기·파일 생성만 하는 도구
 READONLY_TOOLS = ("status", "who", "inbox", "report", "memos")
 # Codex 에서 승인 없이 쓰는 도구: 읽기 도구 + 작업 세션이 handoff 를 받고 회신하는 send·ack.
@@ -423,7 +421,7 @@ def _replace_mcp_value(text: str, key: str, value: str | list[str]) -> str:
 
 
 def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False,
-                  lookup_defaults: tuple[str, ...] = ()) -> str | None:
+                  tool_defaults: tuple[str, ...] = ()) -> str | None:
     """Set the stoner MCP command in TOML while preserving unrelated settings."""
     expected = codex_config.parse(text)
     server = _codex_server(expected)
@@ -440,16 +438,16 @@ def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False,
     block = text + f"\n[mcp_servers.stoner]\ncommand = {command}\nargs = {args}\n"
     if not codex_config.matches(block, expected):
         block = codex_config.add_member(text, f"stoner = {{ command = {command}, args = {args} }}", expected)
-    return _add_codex_tool_approvals(block, lookup_defaults)[0]
+    return _add_codex_tool_approvals(block, tool_defaults)[0]
 
 
 def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: bool = False,
-                *, confirm_codex: bool = False, default_codex_lookups: bool = False) -> None:
+                *, confirm_codex: bool = False, default_codex_tools: bool = False) -> None:
     """Claude(user scope)·Codex 에 stoner MCP 서버 등록. 이미 있으면 명령만 지금 모양(mcp_command)으로 맞춤.
     codex_approve: Codex 에서 읽기 전용 도구를 승인 없이 쓰게 할지. None 이면 터미널에서 물음.
     only_update: 등록돼 있는 것만 맞추고 새로 등록하지 않음 (Rust 바이너리를 새로 빌드·삭제한 뒤).
     confirm_codex: setup 에서 Codex TOML 의 MCP 등록 변경에 별도 동의를 받음.
-    default_codex_lookups: 새 Codex 서버 등록에만 조회 도구 승인을 포함."""
+    default_codex_tools: 새 Codex 서버 등록에만 일상 도구 승인을 포함."""
     cmd = mcp_command()
     want = " ".join(cmd)
     listed = subprocess.run(["claude", "mcp", "get", "stoner"], capture_output=True, text=True) \
@@ -477,16 +475,16 @@ def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: b
     if (confirm_codex or not path.exists()) and not shutil.which("codex"):
         return
 
-    lookup_defaults = CODEX_LOOKUP_TOOLS if default_codex_lookups else ()
+    tool_defaults = shared.ROUTINE_MCP_TOOLS if default_codex_tools else ()
 
     def confirm(before, after, preview_only):
         print(t("Codex MCP 등록 변경 ({path}): {command}", path=path, command=want))
-        if lookup_defaults and _codex_server(codex_config.parse(before or "")) is None:
-            print(t("Codex MCP 기본 조회 도구 승인: {tools}", tools=", ".join(lookup_defaults)))
+        if tool_defaults and _codex_server(codex_config.parse(before or "")) is None:
+            print(t("Codex MCP 일상 도구 기본 승인: {tools}", tools=", ".join(tool_defaults)))
         return not preview_only and (not confirm_codex or _ask(t("이 Codex MCP 등록을 적용할까?")))
 
     codex_config.edit(path, lambda text: set_codex_mcp(text, cmd, only_update=only_update,
-                                                      lookup_defaults=lookup_defaults), confirm, dry_run=dry_run)
+                                                      tool_defaults=tool_defaults), confirm, dry_run=dry_run)
     if not only_update and codex_approve is not False:
         added = codex_auto_approve(CODEX_TOOLS, dry_run, codex_approve)
         if added:

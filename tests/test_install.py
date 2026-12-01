@@ -346,6 +346,50 @@ def test_cmux_rules_cover_json_flag_and_skip_input_commands():
         assert not any(r.startswith((f"Bash(cmux {risky}", f"Bash(cmux --json {risky}")) for r in rules)
 
 
+@pytest.mark.parametrize("choice", ["accept", "decline", "opt-out", "dry-run"])
+def test_first_claude_hook_previews_and_preserves_routine_approval_choice(claude_settings, monkeypatch, capsys, choice):
+    import sys
+    from stoner import hooks_install
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(hooks_install, "TARGETS", {"claude": (claude_settings, ["PreToolUse"], True)})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "y" if choice == "accept" else "n")
+    permissions = {"allow": ["Bash(ls:*)"], "ask": ["mcp__stoner__ack"], "deny": ["mcp__stoner__send"]}
+    original = json.dumps({"permissions": permissions})
+    claude_settings.write_text(original)
+
+    hooks_install.install(choice == "dry-run", default_claude_routine=choice != "opt-out")
+    output = capsys.readouterr().out
+    assert ("status, inbox, who, search, memos, task, ack, routine" in output) == (choice != "opt-out")
+    if choice == "dry-run":
+        assert claude_settings.read_text() == original
+        return
+    saved = claude_settings.read_text()
+    assert json.loads(saved)["permissions"] == permissions
+    assert ("STONER_CLAUDE_ROUTINE=1" in saved) == (choice == "accept")
+    hooks_install.install(False, default_claude_routine=True)
+    assert claude_settings.read_text() == saved
+    assert "routine tools" not in capsys.readouterr().out
+
+
+def test_claude_routine_consent_preserves_settings_edited_during_preview(claude_settings, monkeypatch):
+    import sys
+    from stoner import hooks_install
+
+    monkeypatch.setattr(hooks_install, "TARGETS", {"claude": (claude_settings, ["PreToolUse"], True)})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    latest = '{"permissions": {"deny": ["mcp__stoner__routine"]}}'
+
+    def accept_after_edit(_):
+        claude_settings.write_text(latest)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", accept_after_edit)
+    hooks_install.install(False, default_claude_routine=True)
+    assert claude_settings.read_text() == latest
+
+
 def test_cmux_permissions_added_only_after_yes_and_kept_with_user_rules(claude_settings):
     from stoner import hooks_install
     claude_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)", "Bash(cmux tree:*)"]}, "model": "x"}))
@@ -710,10 +754,10 @@ def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatc
         after = tomllib.loads(config.read_text())
         server = after["mcp_servers"].pop("stoner")
         assert server["command"].endswith("/stoner")
-        expected_tools = {} if opt_out else dict.fromkeys(("status", "inbox", "who", "search"),
+        expected_tools = {} if opt_out else dict.fromkeys(("status", "inbox", "who", "search", "memos", "task", "ack", "routine"),
                                                         {"approval_mode": "approve"})
         assert server.get("tools", {}) == expected_tools
-        assert ("status, inbox, who, search" in output) is not opt_out
+        assert ("status, inbox, who, search, memos, task, ack, routine" in output) is not opt_out
         assert not any("handoffs" in prompt for prompt in prompts)
         before.setdefault("mcp_servers", {})
         assert after == before
