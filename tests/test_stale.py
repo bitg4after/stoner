@@ -1,13 +1,14 @@
 """update 뒤 옛 코드 프로세스: 찾기(stale.py), 스키마 버전 되돌림 방지(store.connect), top 자기 재실행."""
 import os
 import time
+from pathlib import Path
 
 import pytest
 
 from stoner import stale, store, top
 
 # ps -axo pid=,ppid=,lstart=,command= (TZ=UTC, LC_ALL=C) 모양
-HOME = str(store.stoner_home())
+HOME = "/Users/me/.stoner"  # 설치 폴더를 고정 (conftest 가 HOME 을 테스트마다 임시 폴더로 바꿈)
 PS = f"""\
   605     1 Thu Nov 12 01:47:40 2026 {HOME}/venv/bin/python /Users/me/.local/bin/stoner listen --channel telegram
 38782 38700 Sun Nov  8 13:09:44 2026 {HOME}/venv/bin/python /Users/me/.local/bin/stoner top
@@ -17,6 +18,11 @@ PS = f"""\
 70000 69999 Thu Nov 12 02:00:00 2026 /usr/bin/python3 -m pytest
 70001 69999 Thu Nov 12 02:00:00 2026 /usr/bin/python3 -m stoner hook-wait claude
 """
+
+
+@pytest.fixture(autouse=True)
+def _install_home(monkeypatch):
+    monkeypatch.setattr(store, "stoner_home", lambda: Path(HOME))
 
 
 def test_scan_classifies_stoner_processes():

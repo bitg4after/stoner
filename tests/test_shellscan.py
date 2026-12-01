@@ -13,12 +13,12 @@ DB = "~/.stoner/data/stoner.db"
 @pytest.mark.parametrize("command", [
     f'stoner send --to role:dispatcher "sqlite3 {DB} 로 보지 말 것"',
     f"stoner send --reply abc 'python3 -c 로 {DB} 열면 확인 창'",
-    f'uv run stoner memo "sqlite3 와 stoner.db 메모"',
-    f'git commit -m "guard: sqlite3 + stoner.db 오탐 수정"',
+    'uv run stoner memo "sqlite3 와 stoner.db 메모"',
+    'git commit -m "guard: sqlite3 + stoner.db 오탐 수정"',
     f'gh pr create --title "x" --body "sqlite3 {DB}"',
     f'echo "sqlite3 {DB}"',
     f"cat > /tmp/brief.md <<'EOF'\nsqlite3 {DB} 금지\nstoner config set x y\nEOF",
-    f'grep -rn "sqlite3 .*stoner.db" src',
+    'grep -rn "sqlite3 .*stoner.db" src',
     'stoner send --to role:dispatcher "stoner config set wake_terminal on 해 주세요"',
 ])
 def test_text_is_not_judged(command):
