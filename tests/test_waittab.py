@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from stoner import adapters, hook, remote, store, tasks, waittab
+from stoner import adapters, hook, lanes, remote, store, tasks, waittab
 
 SID = "s" * 8 + "-0000-0000-0000-000000000001"
 NOW = 1_800_000_000.0
@@ -84,6 +84,7 @@ def use_cmux(monkeypatch, fake: FakeCmux, surface="S1"):
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
     monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("cmux", surface))
     monkeypatch.setattr(waittab, "run", fake.run)
+    monkeypatch.setattr(lanes, "run", fake.run)
 
 
 def row(conn):
@@ -125,13 +126,21 @@ def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
     assert titles(fake, "W") == ["S0", "S1"] and "WAIT" in fake.ws  # 다른 탭이 남은 대기 workspace 는 그대로
 
 
-def test_cmux_custom_wait_workspace_name(conn, monkeypatch):
+def test_cmux_custom_wait_workspace_is_created_and_pinned_by_the_fake(conn, monkeypatch):
     fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.WORKSPACE, "답 기다림")
     waittab.mark(conn, SID, "permission", NOW)
-    assert fake.ws["new1"]["title"] == "답 기다림"
+    workspaces = {ws["title"]: ws for ws in fake.ws.values()}
+    assert set(workspaces) == {"work", "stoner-running", "답 기다림", "stoner-idle"}
+    wait = workspaces["답 기다림"]
+    assert wait["pinned"]
+    assert len(wait["surfaces"]) == 2 and wait["surfaces"][-1]["id"] == "S1"
+    assert titles(fake, "W") == ["S0"]
+    calls = list(fake.calls)
+    assert waittab.mark(conn, SID, "permission", NOW + 1)
+    assert fake.calls == calls
 
 
 def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
@@ -498,6 +507,8 @@ def _focus(call):
 
 def test_restore_follows_tab_when_it_was_the_last_waiting_one(conn, monkeypatch):
     """대기 workspace 에서 그 탭을 보며 프롬프트로 답했고 남은 대기 탭이 없으면 화면이 되돌린 탭을 따라감."""
+    with conn:
+        store.set_setting(conn, lanes.ENABLED, "off")
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
@@ -557,6 +568,8 @@ def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypa
 
 
 def test_last_waiting_tab_follows_on_stop(conn, monkeypatch):
+    with conn:
+        store.set_setting(conn, lanes.ENABLED, "off")
     fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
