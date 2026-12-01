@@ -33,8 +33,8 @@ _EN = {
     "{target} 이 예전 소스({old})를 가리킴 → 지금 소스로 바꿈": "{target} points to an old source ({old}) → relinking to this source",
     "claude: 이미 등록됨": "claude: already registered",
     "claude: 명령 없음 → 건너뜀": "claude: command not found → skipped",
-    "Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)":
-        "Let Codex use read-only stoner tools ({tools}) without approval? (send/ack still ask)",
+    "Codex 에서 stoner 도구({tools})를 승인 없이 쓰게 할까? (작업 세션이 handoff 를 받고 회신하는 send·ack 포함)":
+        "Let Codex use stoner tools ({tools}) without approval? (includes send/ack, which working sessions use to take and answer handoffs)",
     "codex: 승인 없이 쓰는 도구 추가 → {tools}": "codex: tools allowed without approval → {tools}",
     "완료": "done",
     "Codex MCP 등록 변경 ({path}): {command}": "Codex MCP registration change ({path}): {command}",
@@ -284,8 +284,12 @@ def install_skill(dry_run: bool, *, confirm_codex: bool = False) -> None:
         target.symlink_to(SKILL_SRC)
 
 
-# 읽기·파일 생성만 하는 도구. 메시지를 보내거나 상태를 바꾸는 send·ack 는 넣지 않음
+# 읽기·파일 생성만 하는 도구
 READONLY_TOOLS = ("status", "who", "inbox", "report", "memos")
+# Codex 에서 승인 없이 쓰는 도구: 읽기 도구 + 작업 세션이 handoff 를 받고 회신하는 send·ack.
+# MCP 서버는 Codex sandbox 밖에서 돌아서, 작업 세션 안내문(WORK_PROMPT_CODEX)이 CLI 대신 이 도구를 쓰면
+# ~/.stoner 를 Codex 쓰기 허용 폴더에서 빼도 확인 창이 늘지 않음 (지금도 쓰기 허용이면 CLI 로 같은 일을 승인 없이 함)
+CODEX_TOOLS = (*READONLY_TOOLS, "send", "ack")
 
 
 def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | None = True) -> list[str]:
@@ -319,7 +323,7 @@ def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | No
             return False
         if approve is not None:
             return approve
-        return _ask(t("Codex 에서 읽기 전용 stoner 도구({tools})를 승인 없이 쓰게 할까? (send·ack 는 계속 물음)",
+        return _ask(t("Codex 에서 stoner 도구({tools})를 승인 없이 쓰게 할까? (작업 세션이 handoff 를 받고 회신하는 send·ack 포함)",
                       tools=", ".join(added)))
 
     changed = codex_config.edit(path, propose, confirm, dry_run=dry_run)
@@ -449,7 +453,7 @@ def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: b
 
     codex_config.edit(path, lambda text: set_codex_mcp(text, cmd, only_update=only_update), confirm, dry_run=dry_run)
     if not only_update:
-        added = codex_auto_approve(READONLY_TOOLS, dry_run, codex_approve)
+        added = codex_auto_approve(CODEX_TOOLS, dry_run, codex_approve)
         if added:
             print(t("codex: 승인 없이 쓰는 도구 추가 → {tools}", tools=", ".join(added)))
 

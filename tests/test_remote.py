@@ -878,6 +878,42 @@ def test_permission_request_moves_codex_tab_but_leaves_claude_to_notification(en
     assert seen == (["s1"] if moved else [])  # 같은 대기의 두 번째 요청은 다시 옮기지 않음
 
 
+def _with_dispatcher(conn):
+    hook.handle("claude", {"session_id": "disp", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    with conn:
+        ingress.assign(conn, "disp", 11.0)
+
+
+def _wait_notices(conn):
+    return conn.execute("SELECT to_value, kind, priority, body FROM message WHERE sender = 's1' AND subject = ?",
+                        (remote.WAIT_SUBJECT,)).fetchall()
+
+
+def test_codex_worker_wait_notifies_dispatcher_once_per_wait(codex_worker):
+    """사용자 채널 알림만으로는 dispatcher 가 Codex 확인 창 대기를 몰랐음 → 대기 하나에 dispatcher 알림 하나."""
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    req = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+           "tool_input": {"command": "ls"}}
+    remote.handle_hook("codex", req, 100.0)
+    remote.handle_hook("codex", req, 100.01)  # 병렬 도구 호출의 두 번째 요청
+    (to, kind, priority, body), = _wait_notices(conn)
+    assert (to, kind, priority) == ("disp", "event", "wake") and "Codex 확인 창" in body and "Airflow PR" in body
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 101.0)
+    remote.handle_hook("codex", req, 120.0)
+    assert len(_wait_notices(conn)) == 2
+
+
+def test_wait_notice_only_for_stoner_workers(env):
+    conn, _ = env
+    _with_dispatcher(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+    remote.handle_hook("codex", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                 "tool_input": {"command": "ls"}}, 100.0)
+    assert _wait_notices(conn) == []
+
+
 def test_claude_away_sends_at_once_and_answers_with_keys(away_on):
     """Claude 화면은 hook 결정을 따르지 않아서 기다리지 않고 바로 보내고 키로 답함."""
     conn, calls = away_on

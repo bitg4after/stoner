@@ -770,7 +770,7 @@ def test_inline_codex_mcp_update_preserves_other_settings(tmp_path, monkeypatch)
     text = config.read_text()
     server = tomllib.loads(text)["mcp_servers"]["stoner"]
     assert server["command"] == "new" and server["args"] == ["mcp"] and server["enabled"] is True
-    assert set(server["tools"]) == set(install.READONLY_TOOLS)
+    assert set(server["tools"]) == set(install.CODEX_TOOLS)
     assert "# keep" in text
 
     install.uninstall_mcp(dry_run=False)
@@ -898,3 +898,9 @@ def test_codex_hook_and_skill_confirm_separately(tmp_path, monkeypatch):
 
     hooks_install.install(False, confirm_codex=True)
     assert hook.is_file()
+
+
+def test_codex_auto_approves_worker_send_and_ack():
+    """Codex 작업 세션은 MCP send·ack·inbox 로 handoff 를 받고 회신 → 확인 창 없이 (~/.stoner 쓰기 허용 없이도)."""
+    assert {"send", "ack", "inbox"} <= set(install.CODEX_TOOLS)
+    assert not {"send", "ack"} & set(install.READONLY_TOOLS)

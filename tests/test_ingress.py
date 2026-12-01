@@ -1714,6 +1714,9 @@ def test_codex_worker_is_named_after_the_handoff_not_codex_auto_title(conn, disp
     send_cli(monkeypatch, capsys, "PR #22 리뷰 반영\n자세한 내용", "--kind", "handoff", "--to", "new", "--engine", "codex")
     launch_id = spawned[0][1]
     assert spawned[0][3].startswith("작업: PR #22 리뷰 반영\n\n")  # Codex 자동 제목도 일마다 달라지게
+    prompt = spawned[0][3]
+    assert "MCP `inbox`" in prompt and "`send`(reply_to=" in prompt and "`stoner ack" not in prompt
+    assert "stoner send --reply" not in prompt  # CLI 는 sandbox 안에서 DB 를 써야 해서 Codex 에는 MCP 만
     assert spawned[0][4] == "PR #22 리뷰 반영"
     monkeypatch.setenv("STONER_LAUNCH_ID", launch_id)
     hook.handle("codex", {"session_id": "native-thread", "hook_event_name": "SessionStart",

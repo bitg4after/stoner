@@ -71,6 +71,9 @@ _EN = {
     "자리 비움 중 — {min}분 안에 답이 없으면 거부": "Away mode — denied if there is no answer within {min} min",
     "⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인":
         "⏳ {name}: waiting for Codex approval — respond in the Codex prompt",
+    "⏳ {name}: Codex 확인 창에서 승인 대기 — 사용자가 컴퓨터에서 답해야 함 (stoner 로는 답할 수 없음, 상태는 /pending)":
+        "⏳ {name}: waiting in a Codex approval prompt — the user must answer at the computer "
+        "(it cannot be answered through stoner; see /pending)",
     "⏳ {name}: Codex 승인 대기":
         "⏳ {name}: waiting for Codex approval",
     "⚠️ 위험 작업({kind}) — 자리 비움 중이라 거부함. 돌아와서 다시 요청해 주세요":
@@ -213,6 +216,40 @@ def _queue_worker_notice(conn, sid: str, now: float) -> None:
                      "SELECT 1 FROM remote_ask r JOIN session_wait w USING (session_id) WHERE r.session_id = ?2 "
                      "AND r.mode = ?4 AND r.state IN ('queued', 'done') AND w.cleared_at IS NULL AND r.created_at >= w.since)",
                      (secrets.token_hex(8), sid, now, CODEX_WORKER))
+
+
+WAIT_SUBJECT = "codex-approval-wait"
+WAIT_NOTICE_TTL = 6 * 3600
+
+
+def notify_dispatcher_of_wait(conn, sid: str, now: float) -> str | None:
+    """stoner 가 띄운 Codex 작업 세션이 Codex 확인 창에서 멈춤 → dispatcher 에 한 줄 알림 (대기 하나에 하나).
+    채널 알림(_queue_worker_notice)은 사용자에게만 가서, dispatcher 는 감시기의 '확인 없음' 이나 화면 긁기로만 알았음.
+    Codex 는 병렬 도구 호출마다 PermissionRequest 를 보내므로 쓰기 잠금을 먼저 잡고 확인·기록. 보낸 메시지 ID 또는 None."""
+    from stoner import ingress, mailbox
+    role = ingress.get_role(conn)
+    if not role or role.session_id in store.session_chain(conn, sid):
+        return None
+    if not conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid,)).fetchone():
+        return None
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute(
+                "SELECT 1 FROM message m JOIN session_wait w ON w.session_id = m.sender WHERE m.sender = ? "
+                "AND m.subject = ? AND w.cleared_at IS NULL AND m.created_at >= w.since", (sid, WAIT_SUBJECT)).fetchone():
+            conn.rollback()
+            return None
+        msg_id = mailbox.send(conn, kind="event", sender=sid, to_type="session", to_value=role.session_id, now=now,
+                              subject=WAIT_SUBJECT, ttl=WAIT_NOTICE_TTL,
+                              body=t("⏳ {name}: Codex 확인 창에서 승인 대기 — 사용자가 컴퓨터에서 답해야 함 "
+                                     "(stoner 로는 답할 수 없음, 상태는 /pending)", name=_name(conn, sid)))
+        conn.commit()
+        return msg_id
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def cancel_worker_notices(conn) -> None:
@@ -568,6 +605,8 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 move = event == "Notification" or (agent == "codex" and event == "PermissionRequest")
                 waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
                              tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
+                if agent == "codex" and event == "PermissionRequest" and not question:
+                    notify_dispatcher_of_wait(conn, sid, now)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if is_away and agent == "claude":
