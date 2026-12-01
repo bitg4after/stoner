@@ -261,5 +261,25 @@
   "mcp.task_handoff": {
     "ko": "이 handoff 의 ack·답장을 따라가게 연결 (add 기본 맡은 세션: 받은 세션)",
     "en": "follow this handoff's acks and replies (add default owner: its recipient)"
+  },
+  "mcp.goal": {
+    "ko": "목표 = 태그 + 바라는 상태·핵심 결과(1~5)·기한. action list(기본): 열린 목표 진척. add: name·desired_state·due·key_results (기존 태그는 목표로 올림, 없으면 태그도 만듦). set: desired_state·due·epic·key_results(더하기)·remove_key_results. show: name 자세히. check: key_result 번호 + evidence(필수), 어느 세션이나. done·drop: 사용자 확인 후. add·set·done·drop 은 dispatcher·터미널만",
+    "en": "goal = a tag plus desired state, key results (1–5) and due date. action list (default): open goals' progress. add: name, desired_state, due, key_results (promotes an existing tag, otherwise creates it). set: desired_state, due, epic, key_results (added), remove_key_results. show: one goal in detail. check: key_result number + evidence (required), any session. done/drop: after the user confirms. add, set, done and drop are dispatcher or terminal only"
+  },
+  "mcp.goal_due": {
+    "ko": "YYYY-MM-DD (add 에서 필수)",
+    "en": "YYYY-MM-DD (required for add)"
+  },
+  "mcp.goal_krs": {
+    "ko": "핵심 결과 문장 (add: 1~5개, 3~5개 권장 · set: 더하기)",
+    "en": "key result sentences (add: 1–5, 3–5 recommended · set: added)"
+  },
+  "mcp.goal_epic": {
+    "ko": "Jira 에픽 키 (선택, set 에서 빈 글자면 뗌)",
+    "en": "Jira epic key (optional; empty on set removes it)"
+  },
+  "mcp.goal_evidence": {
+    "ko": "check 근거: PR URL·명령 결과·메모",
+    "en": "check evidence: PR URL, command output or note"
   }
 }
