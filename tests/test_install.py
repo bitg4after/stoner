@@ -346,6 +346,50 @@ def test_cmux_rules_cover_json_flag_and_skip_input_commands():
         assert not any(r.startswith((f"Bash(cmux {risky}", f"Bash(cmux --json {risky}")) for r in rules)
 
 
+@pytest.mark.parametrize("choice", ["accept", "decline", "opt-out", "dry-run"])
+def test_first_claude_hook_previews_and_preserves_routine_approval_choice(claude_settings, monkeypatch, capsys, choice):
+    import sys
+    from stoner import hooks_install
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(hooks_install, "TARGETS", {"claude": (claude_settings, ["PreToolUse"], True)})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "y" if choice == "accept" else "n")
+    permissions = {"allow": ["Bash(ls:*)"], "ask": ["mcp__stoner__ack"], "deny": ["mcp__stoner__send"]}
+    original = json.dumps({"permissions": permissions})
+    claude_settings.write_text(original)
+
+    hooks_install.install(choice == "dry-run", default_claude_routine=choice != "opt-out")
+    output = capsys.readouterr().out
+    assert ("status, inbox, who, search, memos, task, ack, routine" in output) == (choice != "opt-out")
+    if choice == "dry-run":
+        assert claude_settings.read_text() == original
+        return
+    saved = claude_settings.read_text()
+    assert json.loads(saved)["permissions"] == permissions
+    assert ("STONER_CLAUDE_ROUTINE=1" in saved) == (choice == "accept")
+    hooks_install.install(False, default_claude_routine=True)
+    assert claude_settings.read_text() == saved
+    assert "routine tools" not in capsys.readouterr().out
+
+
+def test_claude_routine_consent_preserves_settings_edited_during_preview(claude_settings, monkeypatch):
+    import sys
+    from stoner import hooks_install
+
+    monkeypatch.setattr(hooks_install, "TARGETS", {"claude": (claude_settings, ["PreToolUse"], True)})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    latest = '{"permissions": {"deny": ["mcp__stoner__routine"]}}'
+
+    def accept_after_edit(_):
+        claude_settings.write_text(latest)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", accept_after_edit)
+    hooks_install.install(False, default_claude_routine=True)
+    assert claude_settings.read_text() == latest
+
+
 def test_cmux_permissions_added_only_after_yes_and_kept_with_user_rules(claude_settings):
     from stoner import hooks_install
     claude_settings.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)", "Bash(cmux tree:*)"]}, "model": "x"}))
@@ -669,6 +713,7 @@ def test_setup_uses_fast_read_default_and_preserves_opt_out(codex_sandbox_home, 
 
 
 @pytest.mark.parametrize("original", [
+    None,
     b'model = "preview-example"\n',
     b'mcp_servers = {}\n',
     b'mcp_servers = { other = { command = "keep" } } # leave this\n',
@@ -676,7 +721,8 @@ def test_setup_uses_fast_read_default_and_preserves_opt_out(codex_sandbox_home, 
     b'\xff',
 ])
 @pytest.mark.parametrize("consent", [False, True])
-def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatch, capsys, original, consent):
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatch, capsys, original, consent, opt_out):
     import sys
     import tomllib
     from pathlib import Path
@@ -686,8 +732,9 @@ def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatc
     monkeypatch.delenv("CODEX_HOME")
     config = Path.home() / ".codex/config.toml"
     config.parent.mkdir()
-    config.write_bytes(original)
-    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import"])
+    if original is not None:
+        config.write_bytes(original)
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import", *(["--no-codex-approve"] if opt_out else [])])
     prompts = []
 
     def answer(prompt):
@@ -703,18 +750,49 @@ def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatc
         assert "cannot read or safely edit Codex" in output
         assert not (store.data_dir() / "backups").exists()
     elif consent:
-        before = tomllib.loads(original.decode())
+        before = tomllib.loads(original.decode()) if original is not None else {}
         after = tomllib.loads(config.read_text())
-        assert after["mcp_servers"].pop("stoner")["command"].endswith("/stoner")
+        server = after["mcp_servers"].pop("stoner")
+        assert server["command"].endswith("/stoner")
+        expected_tools = {} if opt_out else dict.fromkeys(("status", "inbox", "who", "search", "memos", "task", "ack", "routine"),
+                                                        {"approval_mode": "approve"})
+        assert server.get("tools", {}) == expected_tools
+        assert ("status, inbox, who, search, memos, task, ack, routine" in output) is not opt_out
+        assert not any("handoffs" in prompt for prompt in prompts)
         before.setdefault("mcp_servers", {})
         assert after == before
-        assert "# leave this" not in original.decode() or "# leave this" in config.read_text()
-        assert (store.data_dir() / "backups/.codex__config.toml.orig").read_bytes() == original
+        backup = store.data_dir() / "backups/.codex__config.toml.orig"
+        if original is not None:
+            assert "# leave this" not in original.decode() or "# leave this" in config.read_text()
+            assert backup.read_bytes() == original
+        else:
+            assert not backup.exists()
         assert prompts[0].endswith("[y/N] ")
     else:
-        assert config.read_bytes() == original
+        assert (config.read_bytes() if config.exists() else None) == original
         assert not prompts
         assert not (store.data_dir() / "backups").exists()
+
+
+def test_setup_preserves_existing_codex_mcp_policy(codex_sandbox_home, monkeypatch):
+    from stoner import setup
+
+    config, (_, work) = codex_sandbox_home
+    _isolate_setup(monkeypatch, interactive=True)
+    monkeypatch.setattr(install, "_ask", lambda _: True)
+    original = ('[mcp_servers.stoner]\ncommand = "stoner"\nargs = ["mcp"]\n'
+                'default_tools_approval_mode = "prompt"\n'
+                '[mcp_servers.stoner.tools.status]\napproval_mode = "prompt"\n'
+                '[mcp_servers.stoner.tools.send]\napproval_mode = "approve"\n')
+    config.parent.mkdir()
+    config.write_text(original)
+    monkeypatch.setattr(install, "PLIST", config)
+    monkeypatch.setattr(install, "mcp_command", lambda: ["stoner", "mcp"])
+    monkeypatch.setattr(setup.codex_sandbox, "offer", lambda *args, **kwargs: None)
+
+    setup.setup(str(work), False, False)
+
+    assert config.read_text() == original
 
 
 def test_codex_sandbox_rechecks_after_backup(codex_sandbox_home, monkeypatch):

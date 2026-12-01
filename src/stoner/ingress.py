@@ -352,7 +352,7 @@ WORK_PROMPT_CODEX = {
 - 받은 메시지는 MCP `inbox` 로 확인해서 처리
 - stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
 - 수락은 MCP `ack`(id, state=accepted), 끝나면 `ack`(id, state=completed)
-- 결과는 MCP `send`(reply_to=<id>, body="...") 로 회신
+- 내부 결과는 MCP `routine`(operation=send, arguments={reply_to, body}) 으로 회신. 기존 설치는 `send`(reply_to=<id>, body="...") 사용 가능. 외부 회신은 사용자 승인 범위를 확인한 뒤 `send` 사용
 - 일이 끝나면 회신한 뒤 반드시 `ack`(id, state=completed) (못 하게 됐으면 failed, 안 맡으면 declined)
 - 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
@@ -363,7 +363,7 @@ WORK_PROMPT_CODEX = {
 - Check received messages with the MCP `inbox` tool and handle them
 - Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
 - Accept with MCP `ack` (id, state=accepted), and when done `ack` (id, state=completed)
-- Reply with the result using MCP `send` (reply_to=<id>, body="...")
+- Reply internally with MCP `routine` (operation=send, arguments={reply_to, body}). Existing installations can use `send` (reply_to=<id>, body="..."). For an external reply, use `send` after checking the user's authorization.
 - When the work is done, reply and then always `ack` (id, state=completed) (failed if you could not do it, declined if you do not take it)
 - Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
@@ -408,6 +408,11 @@ class Role:
 def get_role(conn: sqlite3.Connection, role: str = ROLE) -> Role | None:
     row = conn.execute("SELECT session_id, assigned_at, spawned_at FROM session_role WHERE role = ?", (role,)).fetchone()
     return Role(store.resolve_session(conn, row[0]), row[1], row[2]) if row else None
+
+
+def is_active_dispatcher(conn: sqlite3.Connection, session_id: str) -> bool:
+    role = get_role(conn)
+    return role is not None and role.session_id == store.resolve_session(conn, session_id)
 
 
 def readdress(conn: sqlite3.Connection, new_sid: str, now: float, old_sid: str | None = None, role: str = ROLE,

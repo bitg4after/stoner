@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from stoner import distribution, i18n, store
+from stoner import distribution, i18n, shared, store
 
 # Claude 깨우기 대기자(Stop hook asyncRewake)가 머무는 시간. 이보다 오래 쉰 세션은 hook 으로 못 깨움
 # Claude Code 는 hook timeout 을 setTimeout(ms) 에 그대로 넘겨서 2³¹−1 ms(약 24.8일)를 넘으면 1 ms 로 바뀌어 바로 죽음
@@ -14,6 +14,10 @@ WAIT_TIMEOUT = 7 * 86400
 _EN = {
     "{agent}: {path} 없음 → 건너뜀": "{agent}: {path} not found → skipped",
     "이 Codex hook 등록을 적용할까?": "Apply this Codex hook registration?",
+    "Claude MCP 일상 도구 기본 승인 ({path}): {tools}": "Claude MCP routine tools allowed by default ({path}): {tools}",
+    "보호 표시가 없는 세션에서 이 도구들의 자동 승인을 켤까?":
+        "Enable automatic approval for these tools in unguarded sessions?",
+    "Claude 설정이 미리보기 이후 바뀜 → stoner setup을 다시 실행": "Claude settings changed after the preview; run stoner setup again",
     "{agent}: 이미 설치됨": "{agent}: already installed",
     "{agent}: {path} 에 추가 → {events}": "{agent}: added to {path} → {events}",
     "{agent}: {path} 에서 제거 → {events}": "{agent}: removed from {path} → {events}",
@@ -55,6 +59,7 @@ NOTIFY_BY_AGENT = {"claude": NOTIFY_EVENTS, "codex": {"PermissionRequest": False
 NOTIFY_TIMEOUT = {"PermissionRequest": 660, "Notification": 5, "StopFailure": 5}
 # 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 결정(deny·ask)을 돌려줘야 하므로 async 로 두지 않음
 SYNC_EVENTS = {"PreToolUse"}
+_CLAUDE_ROUTINE_PREFIX = f"export {shared.CLAUDE_ROUTINE_ENV}=1; "
 
 
 def rust_path(sub: str) -> Path:
@@ -89,10 +94,14 @@ def _ensure(entries: list, sub: str, agent: str, make) -> bool:
     if not found:
         entries.append(make(cmd))
         return True
-    stale = [h for h in found if h.get("command") != cmd]
-    for h in stale:
-        h["command"] = cmd
-    return bool(stale)
+    changed = False
+    for hook in found:
+        old = hook["command"]
+        desired = _CLAUDE_ROUTINE_PREFIX + cmd if old.startswith(_CLAUDE_ROUTINE_PREFIX) else cmd
+        if desired != old:
+            hook["command"] = desired
+            changed = True
+    return changed
 
 
 def merge(config: dict, agent: str, events: list[str], use_async: bool) -> list[str]:
@@ -159,14 +168,15 @@ def installed(config: dict, agent: str, events: list[str]) -> bool:
     return want <= set(present(config, agent))
 
 
-def install(dry_run: bool, *, confirm_codex: bool = False) -> None:
+def install(dry_run: bool, *, confirm_codex: bool = False, default_claude_routine: bool = False) -> None:
     from stoner.install import _ask
     for agent, (path, events, use_async) in TARGETS.items():
         # 설정 파일이 없어도 에이전트 폴더가 있으면 새로 만듦 (갓 설치한 환경)
         if not path.parent.exists():
             print(t("{agent}: {path} 없음 → 건너뜀", agent=agent, path=path.parent))
             continue
-        config = json.loads(path.read_text()) if path.exists() else {}
+        original = path.read_text() if path.exists() else None
+        config = json.loads(original) if original is not None else {}
         before = set(present(config, agent))
         changed = merge(config, agent, events, use_async)
         if not changed:
@@ -176,6 +186,16 @@ def install(dry_run: bool, *, confirm_codex: bool = False) -> None:
             print(t("{agent}: {path} 에 추가 → {events}", agent=agent, path=path, events=", ".join(added)))
         if updated := [e for e in changed if e in before]:
             print(t("{agent}: {path} 명령 갱신 → {events}", agent=agent, path=path, events=", ".join(updated)))
+        if agent == "claude" and default_claude_routine and "PreToolUse" in changed and "PreToolUse" not in before:
+            print(t("Claude MCP 일상 도구 기본 승인 ({path}): {tools}", path=path,
+                    tools=", ".join(shared.ROUTINE_MCP_TOOLS)))
+            enable = not dry_run and _ask(t("보호 표시가 없는 세션에서 이 도구들의 자동 승인을 켤까?"))
+            if (path.read_text() if path.exists() else None) != original:
+                print(t("Claude 설정이 미리보기 이후 바뀜 → stoner setup을 다시 실행"))
+                continue
+            if enable:
+                for hook in _find(config["hooks"]["PreToolUse"], "hook", agent):
+                    hook["command"] = _CLAUDE_ROUTINE_PREFIX + hook["command"]
         if dry_run or (confirm_codex and agent == "codex" and not _ask(t("이 Codex hook 등록을 적용할까?"))):
             continue
         store.backup(path)

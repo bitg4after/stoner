@@ -281,6 +281,20 @@ def test_pre_tool_use_asks_before_stoner_self_changes_in_any_session(env):
         assert r.returncode == 0 and r.stdout == "", command
 
 
+def test_claude_routine_hook_leaves_guarded_requests_unapproved(env):
+    env, db, wt = env
+    run_hook(env, {"session_id": "routine-test", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    payload = {"session_id": "routine-test", "hook_event_name": "PreToolUse", "cwd": str(wt),
+               "tool_name": "mcp__stoner__routine", "tool_input": {"operation": "memo", "arguments": {"body": "note"}}}
+    assert run_hook(env, payload).stdout == ""
+    enabled = {**env, "STONER_CLAUDE_ROUTINE": "1"}
+    out = json.loads(run_hook(enabled, payload).stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "allow"
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO session_guard VALUES ('routine-test', 'UBOB', 1.0)")
+    assert run_hook(enabled, payload).stdout == ""
+
+
 def test_pre_tool_use_asks_before_writing_dispatcher_principles(env):
     """설정된 dispatcher 원칙 파일은 다음 dispatcher 의 안내문에 들어가므로 어느 세션이든 쓰면 확인 (읽기·다른 파일은 그대로).
     Rust 는 파일 이름이 보이면 Python 으로 넘김."""

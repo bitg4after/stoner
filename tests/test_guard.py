@@ -337,6 +337,9 @@ def test_guarded_session_cannot_change_sender():
                     "env -u CLAUDE_CODE_SESSION_ID stoner send --to session:x a"]:
         assert _check("s1", "Bash", {"command": command}) == guard.DENY, command
     assert _check("s1", "mcp__stoner__send", {"to": "session:x", "body": "a", "session": "other"}) == guard.DENY
+    routine = {"operation": "send", "arguments": {"to": "session:x", "body": "a"}}
+    assert _check("s1", "mcp__stoner__routine", {**routine, "session": "other"}) == guard.DENY
+    assert _check("s1", "mcp__stoner__routine", {**routine, "session": "s1"}) is None
     # 자기 세션 ID 를 그대로 쓰거나 발신자를 안 바꾸면 그대로
     assert _check("s1", "Bash", {"command": "stoner send --from s1 --to session:x a"}) is None
     assert _check("s1", "Bash", {"command": "stoner send --to session:x a"}) is None
@@ -344,6 +347,22 @@ def test_guarded_session_cannot_change_sender():
     assert _check("s1", "mcp__stoner__send", {"to": "session:x", "body": "a"}) is None
     # 표시 없는 세션은 --from 을 그대로 씀 (dispatcher 경유 예외 --from user)
     assert _check("x", "Bash", {"command": "stoner send --from user --to session:s1 a"}) is None
+
+
+def test_claude_routine_approval_requires_opt_in_and_unmarked_session(monkeypatch):
+    conn = store.connect()
+    with conn:
+        _guarded_session(conn, "marked", time.time())
+        _session(conn, "work", time.time())
+    call = {"operation": "memo", "session": "work", "arguments": {"body": "note"}}
+    assert _check("work", "mcp__stoner__routine", call) is None
+    monkeypatch.setenv("STONER_CLAUDE_ROUTINE", "1")
+    assert _check("work", "mcp__stoner__routine", call) == "allow"
+    assert _check("work", "mcp__stoner__send", {"to": "channel:telegram"}) is None
+    assert _check("marked", "mcp__stoner__routine", {**call, "session": "marked"}) is None
+    with conn:
+        store.set_setting(conn, "fast_read", "off")
+    assert _check("work", "mcp__stoner__routine", call) is None
 
 
 def test_handoff_without_from_still_carries_the_mark():

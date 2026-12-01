@@ -8,6 +8,8 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parent
 STRINGS: dict[str, dict[str, str]] = json.loads((DIR / "strings.json").read_text())
+ROUTINE_MCP_TOOLS = ("status", "inbox", "who", "search", "memos", "task", "ack", "routine")
+CLAUDE_ROUTINE_ENV = "STONER_CLAUDE_ROUTINE"
 
 
 def text(key: str, **kw) -> str:

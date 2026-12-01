@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from stoner import codex_config, distribution, i18n, store
+from stoner import codex_config, distribution, i18n, shared, store
 
 LAUNCH_AGENTS = Path.home() / "Library/LaunchAgents"
 LABEL = "dev.stoner.sync"
@@ -42,6 +42,7 @@ _EN = {
     "codex: 승인 없이 쓰는 도구 추가 → {tools}": "codex: tools allowed without approval → {tools}",
     "완료": "done",
     "Codex MCP 등록 변경 ({path}): {command}": "Codex MCP registration change ({path}): {command}",
+    "Codex MCP 일상 도구 기본 승인: {tools}": "Codex MCP routine tools allowed by default: {tools}",
     "이 Codex MCP 등록을 적용할까?": "Apply this Codex MCP registration?",
     "claude: MCP 명령 갱신 {old} → {new}": "claude: MCP command updated {old} → {new}",
     "claude: MCP 서버 제거": "claude: MCP server removed",
@@ -305,31 +306,38 @@ READONLY_TOOLS = ("status", "who", "inbox", "report", "memos")
 CODEX_TOOLS = (*READONLY_TOOLS, "send", "ack")
 
 
+def _add_codex_tool_approvals(text: str, tools: tuple[str, ...]) -> tuple[str, list[str]]:
+    added = []
+    for name in tools:
+        expected = codex_config.parse(text)
+        server = _codex_server(expected)
+        had_tools = "tools" in server
+        entries = server.setdefault("tools", {})
+        if not isinstance(entries, dict):
+            raise ValueError("mcp_servers.stoner.tools")
+        if name in entries:
+            continue
+        entries[name] = {"approval_mode": "approve"}
+        block = text + f'\n[mcp_servers.stoner.tools.{name}]\napproval_mode = "approve"\n'
+        if codex_config.matches(block, expected):
+            text = block
+        else:
+            entry = f'{name} = {{ approval_mode = "approve" }}'
+            text = codex_config.add_member(text, entry if had_tools else f"tools = {{ {entry} }}", expected)
+        added.append(name)
+    return text, added
+
+
 def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | None = True) -> list[str]:
     path = codex_config.config_path()
     added = []
 
     def propose(text):
-        if not _codex_server(codex_config.parse(text)):
+        if _codex_server(codex_config.parse(text)) is None:
             return None
-        for name in tools:
-            expected = codex_config.parse(text)
-            server = _codex_server(expected)
-            had_tools = "tools" in server
-            entries = server.setdefault("tools", {})
-            if not isinstance(entries, dict):
-                raise ValueError("mcp_servers.stoner.tools")
-            if name in entries:
-                continue
-            entries[name] = {"approval_mode": "approve"}
-            block = text + f'\n[mcp_servers.stoner.tools.{name}]\napproval_mode = "approve"\n'
-            if codex_config.matches(block, expected):
-                text = block
-            else:
-                entry = f'{name} = {{ approval_mode = "approve" }}'
-                text = codex_config.add_member(text, entry if had_tools else f"tools = {{ {entry} }}", expected)
-            added.append(name)
-        return text
+        updated, names = _add_codex_tool_approvals(text, tools)
+        added.extend(names)
+        return updated
 
     def confirm(before, after, preview_only):
         if preview_only:
@@ -412,7 +420,8 @@ def _replace_mcp_value(text: str, key: str, value: str | list[str]) -> str:
     raise ValueError(f"mcp_servers.stoner.{key}")
 
 
-def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False) -> str | None:
+def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False,
+                  tool_defaults: tuple[str, ...] = ()) -> str | None:
     """Set the stoner MCP command in TOML while preserving unrelated settings."""
     expected = codex_config.parse(text)
     server = _codex_server(expected)
@@ -427,17 +436,18 @@ def set_codex_mcp(text: str, cmd: list[str], *, only_update: bool = False) -> st
     args = _toml_literal(cmd[1:])
     expected.setdefault("mcp_servers", {})["stoner"] = {"command": cmd[0], "args": cmd[1:]}
     block = text + f"\n[mcp_servers.stoner]\ncommand = {command}\nargs = {args}\n"
-    if codex_config.matches(block, expected):
-        return block
-    return codex_config.add_member(text, f"stoner = {{ command = {command}, args = {args} }}", expected)
+    if not codex_config.matches(block, expected):
+        block = codex_config.add_member(text, f"stoner = {{ command = {command}, args = {args} }}", expected)
+    return _add_codex_tool_approvals(block, tool_defaults)[0]
 
 
 def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: bool = False,
-                *, confirm_codex: bool = False) -> None:
+                *, confirm_codex: bool = False, default_codex_tools: bool = False) -> None:
     """Claude(user scope)·Codex 에 stoner MCP 서버 등록. 이미 있으면 명령만 지금 모양(mcp_command)으로 맞춤.
     codex_approve: Codex 에서 읽기 전용 도구를 승인 없이 쓰게 할지. None 이면 터미널에서 물음.
     only_update: 등록돼 있는 것만 맞추고 새로 등록하지 않음 (Rust 바이너리를 새로 빌드·삭제한 뒤).
-    confirm_codex: setup 에서 Codex TOML 의 MCP 등록 변경에 별도 동의를 받음."""
+    confirm_codex: setup 에서 Codex TOML 의 MCP 등록 변경에 별도 동의를 받음.
+    default_codex_tools: 새 Codex 서버 등록에만 일상 도구 승인을 포함."""
     cmd = mcp_command()
     want = " ".join(cmd)
     listed = subprocess.run(["claude", "mcp", "get", "stoner"], capture_output=True, text=True) \
@@ -465,12 +475,17 @@ def install_mcp(dry_run: bool, codex_approve: bool | None = None, only_update: b
     if (confirm_codex or not path.exists()) and not shutil.which("codex"):
         return
 
+    tool_defaults = shared.ROUTINE_MCP_TOOLS if default_codex_tools else ()
+
     def confirm(before, after, preview_only):
         print(t("Codex MCP 등록 변경 ({path}): {command}", path=path, command=want))
+        if tool_defaults and _codex_server(codex_config.parse(before or "")) is None:
+            print(t("Codex MCP 일상 도구 기본 승인: {tools}", tools=", ".join(tool_defaults)))
         return not preview_only and (not confirm_codex or _ask(t("이 Codex MCP 등록을 적용할까?")))
 
-    codex_config.edit(path, lambda text: set_codex_mcp(text, cmd, only_update=only_update), confirm, dry_run=dry_run)
-    if not only_update:
+    codex_config.edit(path, lambda text: set_codex_mcp(text, cmd, only_update=only_update,
+                                                      tool_defaults=tool_defaults), confirm, dry_run=dry_run)
+    if not only_update and codex_approve is not False:
         added = codex_auto_approve(CODEX_TOOLS, dry_run, codex_approve)
         if added:
             print(t("codex: 승인 없이 쓰는 도구 추가 → {tools}", tools=", ".join(added)))
