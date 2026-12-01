@@ -185,7 +185,11 @@ def settle(conn) -> None:
 def by_unit(conn) -> dict[str, list[str]]:
     settle(conn)
     out: dict[str, list[str]] = {}
-    for unit, name in conn.execute("SELECT work_unit_id, tag FROM work_tag WHERE removed_at IS NULL ORDER BY tag"):
+    # 티켓 작업이 된 worktree 의 옛 untracked 작업은 settle 이 태그를 옮겼으니 뺌 (목록에 두 번 나오지 않게)
+    for unit, name in conn.execute(
+            "SELECT g.work_unit_id, g.tag FROM work_tag g WHERE g.removed_at IS NULL AND NOT EXISTS ("
+            "SELECT 1 FROM worktree w WHERE 'untracked:' || w.path = g.work_unit_id AND w.work_unit_id <> g.work_unit_id) "
+            "ORDER BY g.tag"):
         out.setdefault(unit, []).append(name)
     return out
 

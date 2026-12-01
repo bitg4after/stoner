@@ -65,6 +65,8 @@ def test_untracked_tag_moves_when_worktree_gets_ticket(conn):
     with conn:
         conn.execute("UPDATE worktree SET work_unit_id = 'APP-3' WHERE path = '/w/scratch'")
     assert tags.by_unit(conn)["APP-3"] == ["exp"]
+    assert "untracked:/w/scratch" not in tags.by_unit(conn)  # 옛 작업 이름으로 목록에 한 번 더 나오지 않음
+    assert tags.listing(conn, "/w") == "#exp  1  APP-3"
 
 
 def test_handoff_with_ticket_tags_at_once(conn):
