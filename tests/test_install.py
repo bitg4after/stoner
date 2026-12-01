@@ -513,7 +513,7 @@ def test_codex_sandbox_does_not_overwrite_concurrent_edit(codex_sandbox_home, mo
 @pytest.mark.parametrize("installed, flags, applied", [
     (False, ["--apply-codex-sandbox"], False),
     (True, [], False),
-    (True, ["--apply-codex-sandbox", "--dry-run"], False),
+    (True, ["--apply-codex-sandbox", "--dry-run", "--verbose"], False),
     (True, ["--apply-codex-sandbox"], True),
 ])
 def test_codex_sandbox_through_setup_and_doctor(
@@ -1010,3 +1010,130 @@ def test_install_mcp_cli_accepts_codex_approve_and_old_name(monkeypatch):
         monkeypatch.setattr(sys, "argv", ["stoner", "install-mcp", "--dry-run", flag])
         cli.main()
     assert seen == [(True, True), (True, True)]
+
+
+@pytest.mark.parametrize("tty, columns, dry_run, lang, title", [
+    (True, 80, True, "en", "Setup preview"),
+    (True, 80, False, "en", "Setup"),
+    (True, 80, True, "ko", "설정 미리보기"),
+    (True, 50, True, "en", "Setup preview"),
+    (True, 32, True, "en", "Setup preview"),
+    (True, 20, True, "en", "Setup preview"),
+    (True, 15, True, "en", "Setup preview"),
+    (False, 80, True, "en", "Setup preview"),
+])
+def test_setup_output_labels_mode_and_shows_rock_in_terminal(tmp_path, monkeypatch, capsys, tty, columns, dry_run, lang, title):
+    import os
+    import sys
+
+    from stoner import setup
+
+    _isolate_setup(monkeypatch)
+    monkeypatch.setenv("STONER_LANG", lang)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    monkeypatch.setattr(setup.shutil, "get_terminal_size", lambda: os.terminal_size((columns, 24)))
+    setup.setup(str(tmp_path), False, dry_run)
+
+    output = capsys.readouterr().out
+    header = output.partition("\n\n")[0]
+    if tty and columns >= 20:
+        assert output.startswith("\n") and not output.startswith("\n\n")
+        header, separator, _ = output.removeprefix("\n").partition(f"\n\n{title}\n\n")
+        assert separator
+    if tty and columns == 80:
+        lines = header.splitlines()
+        assert lines[5].startswith("⣿⣿⣿⣿⣿⣿⣿⠁⠀⢙")
+        assert len(lines[5]) > 60
+        assert len(lines) == 11
+    elif tty and columns in (50, 32, 20):
+        lines = header.splitlines()
+        assert max(map(len, lines)) <= columns
+        if columns == 50:
+            assert lines[5].lstrip(" ").startswith("⣿⣿⣿⣿⣿⣿⣿⠁⠀⢙")
+            assert lines[11] == ""
+            assert lines[12].startswith("⠀⣿⣿⣿⣿")
+        else:
+            assert lines[-1] == "[Stoner]" and "⣿" in lines[0]
+    else:
+        assert header == f"[Stoner] {title}"
+        assert not output.startswith("\n")
+    assert "\x1b" not in header
+    if lang == "en" and dry_run:
+        assert "stoner setup --dry-run --verbose" in output
+        assert "[optional]" not in output and "[Integrations]" not in output
+    elif lang == "en":
+        assert output.index("[Integrations]") < output.index("[Environment checks]") < output.index("[next steps]")
+        assert "restart running agent sessions" in output
+
+
+
+def test_compact_setup_preview_reports_sandbox_proposal_without_diff(codex_sandbox_home, monkeypatch, capsys):
+    import sys
+
+    from stoner import cli
+
+    config, _ = codex_sandbox_home
+    _isolate_setup(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--dry-run", "--apply-codex-sandbox"])
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert "network_access or writable_roots missing" in output
+    assert "+network_access = true" not in output
+    assert "[optional]" not in output
+    assert not config.exists()
+
+
+def test_compact_setup_preview_shows_both_agent_integrations(tmp_path, monkeypatch, capsys):
+    from stoner import install, setup
+
+    _isolate_setup(monkeypatch)
+    monkeypatch.setattr(setup, "_which", lambda name: f"/bin/{name}" if name in ("claude", "codex") else None)
+    monkeypatch.setattr(setup, "_hooks_installed", lambda: ["claude", "codex"])
+    monkeypatch.setattr(setup, "_mcp_installed", lambda: ["claude"])
+    current = tmp_path / "current/skills/stoner"
+    old = tmp_path / "old/skills/stoner"
+    current.mkdir(parents=True)
+    old.mkdir(parents=True)
+    (old / "SKILL.md").write_text("---\nname: stoner\n---\n")
+    claude = tmp_path / ".claude/skills/stoner"
+    codex = tmp_path / ".codex/skills/stoner"
+    for target, source in ((claude, current), (codex, old)):
+        target.parent.mkdir(parents=True)
+        target.symlink_to(source)
+    monkeypatch.setattr(install, "SKILL_SRC", current)
+    monkeypatch.setattr(install, "SKILL_TARGETS", [claude, codex])
+
+    setup.setup(str(tmp_path), False, True)
+
+    output = capsys.readouterr().out
+    assert "Claude Code: hooks ✓ · MCP ✓ · skill ✓" in output
+    assert "Codex: hooks ✓ · MCP ✗ · skill relink" in output
+    assert codex.readlink() == old
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_doctor_compact_cli_preserves_required_exit_status(monkeypatch, capsys, ok):
+    import sys
+
+    from stoner import cli, setup
+
+    _isolate_setup(monkeypatch)
+    monkeypatch.setattr(setup, "_hooks_installed", lambda: ["codex"])
+    monkeypatch.setattr(setup, "_mcp_installed", lambda: ["codex"])
+    monkeypatch.setattr(setup, "checks", lambda **kwargs: [
+        setup.Check("required example", True, ok),
+        setup.Check("optional example", False, False),
+    ])
+    monkeypatch.setattr(sys, "argv", ["stoner", "doctor", "--compact"])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == (0 if ok else 1)
+    output = capsys.readouterr().out
+    assert "Codex: hooks ✓ · MCP ✓" in output
+    assert ("required example" in output) is not ok
+    assert "optional example" not in output
+    assert "[optional]" not in output

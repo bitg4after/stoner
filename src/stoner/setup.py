@@ -14,6 +14,17 @@ from pathlib import Path
 from stoner import codex_config, codex_sandbox, guard, hooks_install, i18n, install, store
 
 _EN = {
+    "설정": "Setup",
+    "설정 미리보기": "Setup preview",
+    "연동 설정": "Integrations",
+    "환경 점검": "Environment checks",
+    "{agent}: 훅 {hooks} · MCP {mcp} · 스킬 {skill}": "{agent}: hooks {hooks} · MCP {mcp} · skill {skill}",
+    "다시 연결": "relink",
+    "Codex 권한 규칙 확인 필요 → stoner doctor": "Codex permission rules need review → stoner doctor",
+    "주기 sync 등록 예정 (launchd)": "would schedule periodic sync (launchd)",
+    "전체 미리보기: stoner setup --dry-run --verbose": "full preview: stoner setup --dry-run --verbose",
+    "연동을 설정하려면 같은 명령에서 --dry-run 을 빼고 실행":
+        "run the same command without --dry-run to configure integrations",
     "Claude 읽기 전용 자동 허용 (fast_read)": "Claude read-only auto-allow (fast_read)",
     "allow · 끄려면 stoner config set fast_read off": "allow · disable with stoner config set fast_read off",
     "{mode} · 켜려면 stoner config set fast_read allow": "{mode} · enable with stoner config set fast_read allow",
@@ -116,6 +127,14 @@ class Check:
     ok: bool
     detail: str = ""
     missing_effect: str = ""
+    compact_label: str = ""
+
+
+@dataclass
+class _Integrations:
+    hooks: list[str]
+    mcp: list[str]
+    skills: list[Path]
 
 
 def _which(name: str) -> str | None:
@@ -157,7 +176,11 @@ def _codex_hooks_enabled() -> bool:
     return isinstance(features, dict) and features.get("hooks") is True
 
 
-def checks() -> list[Check]:
+def _integrations() -> _Integrations:
+    return _Integrations(_hooks_installed(), _mcp_installed(), [p for p in install.SKILL_TARGETS if install.skill_linked(p)])
+
+
+def checks(*, root: str | None = None, integrations: _Integrations | None = None) -> list[Check]:
     conn = store.connect(own_schema=True)  # setup 은 지금 코드 기준으로 스키마를 맞춤 (더 새 코드 기록이 있어도)
     try:
         jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
@@ -182,9 +205,10 @@ def checks() -> list[Check]:
     agents = [a for a in ("claude", "codex") if _which(a)]
     sync_plist = install.PLIST if install.PLIST.exists() else None
     listen_plist = install.listen_plist_path()
-    root = store.work_root()
-    hooks, mcp = _hooks_installed(), _mcp_installed()
-    skills = [str(p) for p in install.SKILL_TARGETS if install.skill_linked(p)]
+    root = root if root is not None else store.work_root()
+    integrations = integrations or _integrations()
+    hooks, mcp = integrations.hooks, integrations.mcp
+    skills = [str(p) for p in integrations.skills]
     out = [
         Check(t("Python 3.11 이상"), True, sys.version_info >= (3, 11), sys.version.split()[0]),
         Check("git", True, bool(_which("git")), _which("git") or ""),
@@ -237,10 +261,11 @@ def checks() -> list[Check]:
     if "codex" in agents:
         out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
         try:
-            ok, detail = codex_sandbox.status(codex_sandbox.required_roots(Path(root)))
+            sandbox_root = store.work_root() if os.environ.get("STONER_ROOT") else root
+            ok, detail = codex_sandbox.status(codex_sandbox.required_roots(Path(sandbox_root)))
         except codex_sandbox.UnsafeRoot as exc:
             ok, detail = False, str(exc)
-        out.append(Check(t("Codex sandbox 설정 (workspace-write)"), False, ok, detail, detail))
+        out.append(Check(t("Codex sandbox 설정 (workspace-write)"), False, ok, detail, detail, compact_label="Codex sandbox"))
     return out
 
 
@@ -249,9 +274,12 @@ def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
-def doctor() -> int:
+def doctor(*, root: str | None = None, compact: bool = False) -> int:
     """점검 결과 출력. 없는 필수 항목 수를 반환."""
-    results = checks()
+    integrations = _integrations()
+    results = checks(root=root, integrations=integrations)
+    if compact:
+        return _compact_doctor(results, integrations)
     width = max(_width(c.name) for c in results)
     for group, required in ((t("필수"), True), (t("선택"), False)):
         print(f"[{group}]")
@@ -433,9 +461,93 @@ def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
     return notes
 
 
-def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False) -> None:
+_SETUP_ROCK = """\
+⠀⠀⠀⠀⠀⠀⣀⣤⣶⣶⣾⣿⣿⣿⣿⣷⣶⣶⣤⣀
+⠀⠀⠀⣠⣶⣿⣿⡿⡟⢟⠻⡛⢟⠻⣿⣿⣿⣿⣿⣿⣿⣿⣦⣀
+⠀⢀⣾⣿⡿⢏⢢⣵⣼⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀
+⢠⣿⣿⣿⣮⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⡀
+⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣇
+⣿⣿⣿⣿⣿⣿⣿⠁⠀⢙⣿⣿⣿⣿⣿⠁⠀⠙⣿⣿⣿⣿⣿⣿⣿⣿
+⢻⣿⣿⣿⣿⣿⣿⣦⣤⣾⣿⣿⣿⣿⣿⣦⣤⣾⣿⣿⣿⣿⣿⣿⣿⡿
+⠀⢻⣿⣿⣿⣿⣿⣿⣿⣧⡈⠙⠛⠉⣠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠃
+⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠋
+⠀⠀⠀⠘⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠋
+⠀⠀⠀⠀⠀⠈⠙⠛⠿⠿⣿⣿⣿⣿⣿⣿⠿⠿⠛⠋⠁""".splitlines()
+_SETUP_NAME = """\
+⠀⣿⣿⣿⣿⠀⠀⣿⣿⣿⣿⣿⠀⠀⠀⣿⣿⣿⠀⠀⠀⣿⠀⠀⠀⣿⠀⠀⣿⣿⣿⣿⣿⠀⠀⣿⣿⣿⣿
+⣿⠀⠀⠀⠀⠀⠀⠀⠀⣿⠀⠀⠀⠀⣿⠀⠀⠀⣿⠀⠀⣿⣿⠀⠀⣿⠀⠀⣿⠀⠀⠀⠀⠀⠀⣿⠀⠀⠀⣿
+⠀⣿⣿⣿⠀⠀⠀⠀⠀⣿⠀⠀⠀⠀⣿⠀⠀⠀⣿⠀⠀⣿⠀⣿⠀⣿⠀⠀⣿⣿⣿⣿⠀⠀⠀⣿⣿⣿⣿
+⠀⠀⠀⠀⣿⠀⠀⠀⠀⣿⠀⠀⠀⠀⣿⠀⠀⠀⣿⠀⠀⣿⠀⠀⣿⣿⠀⠀⣿⠀⠀⠀⠀⠀⠀⣿⠀⠀⣿
+⣿⣿⣿⣿⠀⠀⠀⠀⠀⣿⠀⠀⠀⠀⠀⣿⣿⣿⠀⠀⠀⣿⠀⠀⠀⣿⠀⠀⣿⣿⣿⣿⣿⠀⠀⣿⠀⠀⠀⣿""".splitlines()
+_SETUP_SMALL_ROCK = """\
+⠀⠀⠀⣠⣤⣶⣾⣿⣿⣿⣿⣷⣶⣤⣀
+⠀⣰⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣄
+⣸⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣆
+⣿⣿⣿⣿⣟⠉⢙⣿⣿⣿⡋⠉⣻⣿⣿⣿⣿⣿
+⠹⣿⣿⣿⣿⣿⣿⣟⠛⠿⠛⣻⣿⣿⣿⣿⣿⣿⡟
+⠀⠙⢿⣿⣿⣿⣿⣿⣶⣿⣿⣿⣿⣿⣿⣿⠟
+⠀⠀⠀⠙⠻⠿⢿⣿⣿⣿⣿⡿⠿⠟⠋⠁""".splitlines()
+
+
+def _setup_banner(title: str) -> None:
+    columns = shutil.get_terminal_size().columns if sys.stdout.isatty() else 0
+    rock_width = max(map(len, _SETUP_ROCK))
+    name_width = max(map(len, _SETUP_NAME))
+    if columns < max(map(len, _SETUP_SMALL_ROCK)):
+        print(f"[Stoner] {title}")
+        return
+
+    print()
+    if columns >= rock_width + 4 + name_width:
+        for n, line in enumerate(_SETUP_ROCK):
+            print(line.ljust(rock_width + 4, "⠀") + _SETUP_NAME[n - 3] if 3 <= n < 8 else line)
+    elif columns >= name_width:
+        indent = " " * ((name_width - rock_width) // 2)
+        print("\n".join(indent + line for line in _SETUP_ROCK))
+        print()
+        print("\n".join(_SETUP_NAME))
+    elif columns >= rock_width:
+        print("\n".join(_SETUP_ROCK))
+        print("[Stoner]")
+    else:
+        print("\n".join(_SETUP_SMALL_ROCK))
+        print("[Stoner]")
+    print(f"\n{title}")
+
+
+def _compact_doctor(results: list[Check], integrations: _Integrations) -> int:
+    targets = {target.parent.parent.name.removeprefix("."): target for target in install.SKILL_TARGETS}
+    for agent, label in (("claude", "Claude Code"), ("codex", "Codex")):
+        if not _which(agent):
+            continue
+        target = targets.get(agent)
+        skill = "✓" if target in integrations.skills else "✗"
+        if skill == "✗" and target is not None and install.skill_needs_relink(target):
+            skill = t("다시 연결")
+        print(t("{agent}: 훅 {hooks} · MCP {mcp} · 스킬 {skill}", agent=label,
+                hooks="✓" if agent in integrations.hooks else "✗", mcp="✓" if agent in integrations.mcp else "✗", skill=skill))
+    for check in results:
+        if not check.ok and check.compact_label:
+            print(f"{check.compact_label}: {check.detail}")
+    missing = [check.name for check in results if check.required and not check.ok]
+    if missing:
+        print(t("필수 항목 {n}개 없음 → 위 항목부터 설치 필요", n=len(missing)))
+        for name in missing:
+            print(f"  ✗ {name}")
+    else:
+        print(f"✓ {t('필수 항목 모두 있음')}")
+    if _which("codex") and codex_sandbox.rule_warnings():
+        print(f"  ! {t('Codex 권한 규칙 확인 필요 → stoner doctor')}")
+    return len(missing)
+
+
+def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False, verbose: bool = False) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
     from stoner import lifecycle
+
+    _setup_banner(t("설정 미리보기" if dry_run else "설정"))
+    print()
+
     lifecycle.ensure_layout(dry_run)  # 예전 데이터 이전·명령 링크가 먼저 있어야 hook 이 새 경로를 씀
     if not dry_run and (n := store.secure_data_dir()):
         print(t("데이터 폴더 권한을 사용자 전용으로 좁힘 ({n}개): {path}", n=n, path=store.db_path().parent))
@@ -453,7 +565,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     codex_installed = bool(_which("codex"))
     sandbox_roots = None
     env_root = os.environ.get("STONER_ROOT")
-    if codex_installed:
+    if codex_installed and (not dry_run or verbose):
         try:
             sandbox_roots = codex_sandbox.required_roots(Path(store.work_root()) if env_root else path)
         except codex_sandbox.UnsafeRoot as exc:
@@ -475,12 +587,19 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
             store.set_setting(conn, "root", str(path))
         conn.close()
     print(t("작업 폴더: {root}", root=path))
+    if dry_run and not verbose:
+        doctor(root=str(path), compact=True)
+        if schedule and sys.platform == "darwin":
+            print(t("주기 sync 등록 예정 (launchd)"))
+        print()
+        print(t("전체 미리보기: stoner setup --dry-run --verbose"))
+        return
     if _repo_count(path) == 0:
         print("  ! " + t("{root} 아래 3단계 안에 git 레포가 없음 → 레포들이 모여 있는 폴더를 입력", root=path))
     warning = source_warning()
     if warning:
         print("  ! " + warning)
-    print()
+    print(f"\n[{t('연동 설정')}]")
     # Rust 바이너리를 먼저 빌드: MCP 등록 명령이 stoner-mcp 유무로 달라짐
     from stoner import scanner
     scanner.install(ask_rust=True, dry_run=dry_run)
@@ -496,11 +615,14 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     if schedule:
         install.install_schedule(600, dry_run)
     ingress_notes = setup_ingress(dry_run, sys.stdin.isatty())
-    print()
-    doctor()
+    print(f"\n[{t('환경 점검')}]")
+    doctor(root=str(path))
     print()
     print(f"[{t('다음 단계')}]")
-    print("  - " + t("이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음"))
+    if dry_run:
+        print("  - " + t("연동을 설정하려면 같은 명령에서 --dry-run 을 빼고 실행"))
+    else:
+        print("  - " + t("이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음"))
     print("  - " + t("처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄"))
     if codex_installed and not _codex_hooks_enabled():
         print("  - " + t("Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요"))
