@@ -328,6 +328,36 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     assert dumps["py"] == dumps["rs"], first_diff(dumps["py"], dumps["rs"])
 
 
+def test_mcp_stateless_ack_keeps_finished_handoff_ack_time(native_dir, tmp_path):
+    """상태 없는 ack: 끝난 handoff 의 확인 시각은 그대로, 안 끝난 메시지는 옮김 (mailbox.STATELESS_ACK_SQL)"""
+    out = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home/.stoner").mkdir(parents=True)
+
+        def fill(conn):
+            for mid, state in (("aaaa0001", "completed"), ("aaaa0002", "accepted")):
+                conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, "
+                             "created_at) VALUES (?, 'handoff', 'zz', 'session', 'c1', 'b', '[]', 'normal', ?, 1)",
+                             (mid, state))
+                conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at, acked_at) "
+                             "VALUES (?, 'c1', 'test', 'delivered', 2, 3)", (mid,))
+        seed_db(tmp / "db.sqlite", fill)
+        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+        reqs += [{"jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
+                  "params": {"name": "ack", "arguments": {"id": mid, "session": "c1"}}}
+                 for i, mid in enumerate(("aaaa0001", "aaaa0002"))]
+        r = subprocess.run(cmd, input="".join(json.dumps(x) + "\n" for x in reqs), capture_output=True, text=True,
+                           env=base_env(tmp), cwd=tmp, timeout=30)
+        assert r.returncode == 0 and r.stdout.count('"result"') == 3, r.stdout + r.stderr
+        conn = sqlite3.connect(tmp / "db.sqlite")
+        out[impl] = dict(conn.execute("SELECT message_id, acked_at FROM delivery"))
+        conn.close()
+    assert out["py"]["aaaa0001"] == out["rs"]["aaaa0001"] == 3
+    assert out["py"]["aaaa0002"] > 3 and out["rs"]["aaaa0002"] > 3
+
+
 def test_mcp_without_db_or_old_schema(native_dir, tmp_path):
     """DB 없음·스키마 버전 다름은 Python 이 만들거나 마이그레이션하고 같은 응답을 냄 (그다음 요청부터 Rust)."""
     for case in ("missing", "old"):
@@ -487,6 +517,36 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     assert py[1] == rs[1], first_diff(py[1], rs[1])
     assert py[2] == rs[2]
     assert py[3] == rs[3]  # 오류 사건도 같음 (잘못된 입력은 둘 다 Python 이 처리. 느림은 실행 환경마다 달라 뺌)
+
+
+@pytest.mark.parametrize("term", [
+    {"CMUX_WORKSPACE_ID": "w", "CMUX_SURFACE_ID": "surf", "GHOSTTY_SURFACE_ID": "g", "HERDR_ENV": "1"},
+    {"TERM_PROGRAM": "ghostty"},
+    {"TERM_PROGRAM": "WezTerm", "HERDR_ENV": "1"},
+    {"TERM_PROGRAM": "iTerm.app"},
+    {},
+])
+def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleeper):
+    """resume 한 세션의 SessionStart 는 옛 터미널 기록(env_stack·cmux_surface)을 지금 값으로 덮어씀 (store.set_terminal_env)"""
+    out = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+        (tmp / "wt").mkdir()
+
+        def fill(conn):
+            conn.execute("INSERT INTO agent_session (session_id, agent, agent_version, env_stack, pid, started_at, "
+                         "last_seen_at, cmux_surface) VALUES ('s1', 'claude', '1.0', 'zsh', ?, 1, 1, 'old')", (sleeper,))
+        seed_db(tmp / "db.sqlite", fill)
+        data = json.dumps({"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(tmp / "wt")})
+        r = subprocess.run([*cmd, "claude"], input=data, capture_output=True, text=True,
+                           env=base_env(tmp, **term), timeout=30)
+        assert r.returncode == 0, r.stderr
+        conn = sqlite3.connect(tmp / "db.sqlite")
+        out[impl] = conn.execute("SELECT env_stack, cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()
+        conn.close()
+    assert out["py"] == out["rs"]
+    assert out["py"][1] == term.get("CMUX_SURFACE_ID")
 
 
 def test_hook_failure_recorded_as_incident(native_dir, tmp_path, monkeypatch):
