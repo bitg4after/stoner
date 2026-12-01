@@ -15,7 +15,7 @@
 """
 import json
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 from stoner import i18n, lanes, store
 
@@ -339,6 +339,7 @@ class Row:
     owner_title: str | None
     reply: str | None
     done_by: float | None = None
+    tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
 
     @property
     def latest_completion(self) -> float | None:
@@ -439,12 +440,20 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
 
 
 def detail(conn: sqlite3.Connection, task_id: int, now: float) -> Row | None:
+    from stoner import tags as tag_mod
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
-    return _view_row(conn, record, now, stale_sec(conn)) if record else None
+    if not record:
+        return None
+    row = _view_row(conn, record, now, stale_sec(conn))
+    row.tags = tag_mod.by_task(conn).get(task_id, [])
+    return row
 
 
-def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
-    """Return open and recently finished requests."""
+def board(conn: sqlite3.Connection, now: float, tag: str | None = None) -> tuple[list[Row], list[Row]]:
+    """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만."""
+    from stoner import tags as tag_mod
+    name = tag_mod.clean(tag) if tag else None
+    task_tags = tag_mod.by_task(conn)
     marks = ",".join("?" * len(OPEN_STATES))
     cutoff = now - RECENT_DONE_SEC
     rows = conn.execute(
@@ -454,6 +463,9 @@ def board(conn: sqlite3.Connection, now: float) -> tuple[list[Row], list[Row]]:
     open_rows, done_rows = [], []
     for record in rows:
         row = _view_row(conn, record, now, quiet_after)
+        row.tags = task_tags.get(row.task.id, [])
+        if name and name not in row.tags:
+            continue
         if row.task.state in OPEN_STATES:
             open_rows.append(row)
         elif row.latest_completion is not None and row.latest_completion >= cutoff:
@@ -471,12 +483,19 @@ def _dur(sec: float) -> str:
     return t("방금")
 
 
+def _tag_label(row: Row) -> str:
+    from stoner import tags as tag_mod
+    return tag_mod.label(row.tags)
+
+
 def _line(row: Row, now: float) -> str:
     from stoner import report
     task = row.task
     parts = [f"#{task.id} {task.title}"]
     if task.owner:
         parts[0] += f" ({task.owner[:8]})"
+    if row.tags:
+        parts[0] += " " + _tag_label(row)
     if row.wait_reason:
         parts.append(t("{reason} 대기 {when}", reason=t(WAIT_LABEL.get(row.wait_reason, row.wait_reason)),
                        when=_dur(now - (row.wait_since or now))))
@@ -502,8 +521,8 @@ def completion_label(row: Row, now: float) -> str:
     return report.ago(row.task.done_at, now) if row.task.done_at is not None else "-"
 
 
-def render(conn: sqlite3.Connection, now: float) -> str:
-    open_rows, done_rows = board(conn, now)
+def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
+    open_rows, done_rows = board(conn, now, tag)
     if not open_rows and not done_rows:
         return t("요청 할 일 없음")
     out = [t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows))]
@@ -514,17 +533,19 @@ def render(conn: sqlite3.Connection, now: float) -> str:
             out += [f"  {_line(r, now)}" for r in group]
     if done_rows:
         out.append(f"[{t('최근 완료')}]")
-        out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title} · {completion_label(r, now)}"
+        out += [f"  {DONE_MARK[r.task.state]} #{r.task.id} {r.task.title}"
+                + (f" {_tag_label(r)}" if r.tags else "") + f" · {completion_label(r, now)}"
                 for r in done_rows]
     return "\n".join(out)
 
 
-def as_json(conn: sqlite3.Connection, now: float) -> str:
-    open_rows, done_rows = board(conn, now)
+def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
+    open_rows, done_rows = board(conn, now, tag)
 
     def item(r: Row) -> dict:
         data = {**asdict(r.task), "shown_state": r.shown_state, "wait_reason": r.wait_reason,
-                "wait_since": r.wait_since, "quiet_since": r.quiet_since, "owner_ended": r.owner_ended}
+                "wait_since": r.wait_since, "quiet_since": r.quiet_since, "owner_ended": r.owner_ended,
+                "tags": r.tags}
         if r.done_by is not None:
             data["done_by"] = r.done_by
         return data

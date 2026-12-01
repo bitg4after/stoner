@@ -510,7 +510,7 @@ def test_reply_to_source_only_from_dispatcher(conn):
 def test_status_json_refuses_filters(conn):
     import os
     env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
-    r = subprocess.run([sys.executable, "-m", "stoner.entry", "status", "--json", "--tag", "x"], capture_output=True,
+    r = subprocess.run([sys.executable, "-m", "stoner.entry", "status", "APP-1", "--json"], capture_output=True,
                        text=True, timeout=60, env=env)
     assert r.returncode != 0 and "--json" in r.stderr
 

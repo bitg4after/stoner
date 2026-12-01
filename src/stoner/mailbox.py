@@ -171,10 +171,12 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
-         attach=(), tags=()) -> str:
+         attach=(), tags=(), tag_new=None) -> str:
     """external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
-    tags: handoff 만. ticket_key 가 있으면 그 작업에 바로, 받은 세션이 작업한 작업에는 tags.settle 이 붙임."""
+    tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
+    받은 세션이 작업한 작업에는 tags.settle 이 붙임. tag_new: '이름=설명' 새 태그를 만들어 같이 붙임 (dispatcher·터미널만,
+    tags.new_notice 로 알림)."""
     if kind not in KINDS or to_type not in TO_TYPES:
         raise ValueError(f"kind={kind} to_type={to_type}")
     if to_type != "broadcast" and not to_value:
@@ -187,6 +189,17 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     names = tag_mod.clean_all(tags)
     if names and kind != "handoff":
         raise ValueError(t("태그는 handoff 에만"))
+    if tag_new:
+        if kind != "handoff":
+            raise ValueError(t("태그는 handoff 에만"))
+        tag_mod.may_define(conn, None if sender == "user" else sender)
+        new_name, new_desc = tag_mod.parse_new(tag_new)
+        tag_mod.define(conn, new_name, new_desc, now, by=None if sender == "user" else sender)
+        names = list(dict.fromkeys(names + [new_name]))
+    tag_mod.require_defined(conn, names)
+    if ticket_key and kind == "handoff":  # Jira 에 없다고 확인된 키면 막음 (조회는 안 함)
+        tag_mod.check_ticket(conn, ticket_key, now)
+    manual = names
     msg_id = secrets.token_hex(4)
     if to_type == "role":
         # 역할을 맡은 세션이 있으면 바로 그 세션 주소로. 없으면 role 로 두고 stoner listen 이 나중에 바꿈
@@ -220,6 +233,9 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now)
+    if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
+        for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
+            tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")
     return msg_id
 
 
