@@ -167,7 +167,7 @@ def checks() -> list[Check]:
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
     finally:
         conn.close()
-    from stoner import scanner, updates
+    from stoner import distribution, scanner, updates
     from stoner.git_scan import scanner_binary  # git_scan 은 무거워서 점검할 때만
     conn = store.connect()
     up_to_date, update_text = updates.summary(conn)  # 확인은 주기 sync·top·status 가 하루 한 번 (바로: update --check)
@@ -178,14 +178,14 @@ def checks() -> list[Check]:
     listen_plist = install.listen_plist_path()
     root = store.work_root()
     hooks, mcp = _hooks_installed(), _mcp_installed()
-    skills = [str(p) for p in install.SKILL_TARGETS if p.is_symlink() and p.resolve() == install.SKILL_SRC]
+    skills = [str(p) for p in install.SKILL_TARGETS if install.skill_linked(p)]
     out = [
         Check(t("Python 3.11 이상"), True, sys.version_info >= (3, 11), sys.version.split()[0]),
         Check("git", True, bool(_which("git")), _which("git") or ""),
         Check(t("stoner 명령 (PATH)"), True, bool(_which("stoner")), _which("stoner") or ""),
         Check(t("에이전트 (Claude Code 또는 Codex)"), True, bool(agents), ", ".join(agents)),
         Check(t("작업 폴더 (worktree 를 찾을 곳)"), True, Path(root).is_dir(), root),
-        Check(t("stoner 소스 위치"), False, not (warning := source_warning()), str(Path(__file__).resolve().parents[2]),
+        Check(t("stoner 소스 위치"), False, not (warning := source_warning()), str(distribution.source_tree()),
               warning or ""),
         Check(t("hook 등록"), True, bool(hooks) and set(agents) <= set(hooks), ", ".join(hooks),
               t("없으면 세션 기록이 안 남음")),
@@ -344,7 +344,10 @@ def _choose_root(dry_run: bool) -> Path:
 def source_warning() -> str | None:
     """stoner 소스가 사라질 수 있는 곳(임시 폴더·작업 브랜치 worktree)에 있으면 경고 문구.
     -e 설치라 소스 폴더가 지워지면 stoner 명령과 hook 이 같이 깨짐."""
+    from stoner import distribution
     from stoner.git_scan import BASE_BRANCHES
+    if distribution.brew_prefix():
+        return None
     src = Path(__file__).resolve().parents[2]
     if any(x in str(src) + "/" for x in _NOT_WORK):
         return t("stoner 소스가 임시 폴더에 있음 ({src}) → 지워지면 stoner 가 깨짐. 계속 둘 폴더에 받아서 설치 필요", src=src)

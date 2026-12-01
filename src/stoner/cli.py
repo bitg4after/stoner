@@ -1281,8 +1281,12 @@ def main() -> None:
         raise SystemExit(practice.main(args.args))
     elif args.command == "tutorial":
         from stoner import lifecycle
+        from stoner import distribution
         script = str(lifecycle.SRC / "tutorial.sh")
-        os.execvp("sh", ["sh", script] + ([args.agent] if args.agent else []))
+        env = {**os.environ, "STONER_TUTORIAL_PYTHON": sys.executable}
+        if prefix := distribution.brew_prefix():
+            env["PATH"] = f"{prefix / 'bin'}{os.pathsep}{env.get('PATH', os.defpath)}"
+        os.execvpe("sh", ["sh", script] + ([args.agent] if args.agent else []), env)
     elif args.command == "update":
         if args.check:
             from stoner import updates

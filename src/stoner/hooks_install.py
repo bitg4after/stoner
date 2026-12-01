@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from stoner import i18n, store
+from stoner import distribution, i18n, store
 
 # Claude 깨우기 대기자(Stop hook asyncRewake)가 머무는 시간. 이보다 오래 쉰 세션은 hook 으로 못 깨움
 # Claude Code 는 hook timeout 을 setTimeout(ms) 에 그대로 넘겨서 2³¹−1 ms(약 24.8일)를 넘으면 1 ms 로 바뀌어 바로 죽음
@@ -44,10 +44,6 @@ TARGETS = {
 }
 
 
-def _exe() -> str:
-    return shutil.which("stoner") or str(Path.home() / ".local/bin/stoner")
-
-
 RUST_BINS = {"hook": "stoner-hook", "hook-wait": "stoner-wait"}
 # Claude 권한 확인·입력 대기 → 채널 원격 해소 (remote.py, Python 전용). 이벤트 → async 여부.
 # PermissionRequest 는 결정을 내리지 않고 바로 끝나므로 동기여도 확인 창이 늦지 않음 (결과 출력 없음)
@@ -70,8 +66,8 @@ def _command(agent: str, sub: str = "hook") -> str:
     """Rust 바이너리가 있으면 그것을, 없으면 Python stoner 를 실행하는 셸 명령.
     바이너리를 나중에 설치하거나 지워도(scanner.install) 에이전트 설정을 다시 고칠 필요 없음.
     Claude·Codex 모두 hook 명령을 셸로 실행함 (cmux·orca 가 등록한 hook 도 셸 문법을 씀)."""
-    exe = shlex.quote(_exe())
-    if sub not in RUST_BINS:
+    exe = shlex.quote(distribution.command())
+    if distribution.brew_prefix() or sub not in RUST_BINS:
         return f"exec {exe} {sub} {agent}"
     rust = shlex.quote(str(rust_path(sub)))
     return f"[ -x {rust} ] && exec {rust} {agent} || exec {exe} {sub} {agent}"

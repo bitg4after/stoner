@@ -470,3 +470,53 @@ def test_install_skill_repoints_old_stoner_link(tmp_path, monkeypatch):
     install.install_skill(dry_run=False)
     assert moved.resolve() == install.SKILL_SRC and broken.resolve() == install.SKILL_SRC
     assert foreign.resolve() == other.resolve() and plain.is_dir() and not plain.is_symlink()
+
+
+def test_homebrew_update_setup_and_commands(tmp_path, monkeypatch, capsys):
+    from stoner import cli, scanner, store, updates
+
+    prefix = tmp_path / "Cellar/stoner/0.1.1/libexec"
+    prefix.mkdir(parents=True)
+    opt = tmp_path / "opt/stoner"
+    (prefix / ".stoner-homebrew").write_text(f"{opt}\n")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(lifecycle, "_git", lambda *_: pytest.fail("Homebrew must not run git to update"))
+    monkeypatch.setattr(updates, "_git", lifecycle._git)
+    monkeypatch.setattr(scanner, "cargo", lambda: pytest.fail("Homebrew must not build Rust at setup"))
+    monkeypatch.setattr(lifecycle, "_uv_tool_installed", lambda: pytest.fail("Homebrew must not modify uv installs"))
+    lifecycle.ensure_layout(False)
+    assert not lifecycle.link_path().exists()
+    assert setup.source_warning() is None
+    assert not scanner.install(ask_rust=True)
+    assert install.mcp_command() == [str(opt / "bin/stoner"), "mcp"]
+    assert install.schedule_plist(600)["ProgramArguments"][0] == str(opt / "bin/stoner")
+    assert hooks_install._command("codex") == f"exec {opt}/bin/stoner hook codex"
+    with pytest.raises(SystemExit) as rejected:
+        monkeypatch.setattr(sys, "argv", ["stoner", "update", "--source", "example"])
+        cli.main()
+    assert rejected.value.code == 1
+    assert lifecycle.update() == updates.run_check(quiet=False) == 0
+    assert capsys.readouterr().out.count("brew upgrade bitg4after/tap/stoner") == 3
+    with store.connect() as conn:
+        store.set_setting(conn, "update_behind", "2")
+        assert updates.notice(conn) is None
+
+
+def test_homebrew_skill_link_replaces_versioned_link(tmp_path, monkeypatch):
+    from stoner import distribution
+
+    keg = tmp_path / "Cellar/stoner/0.1.1"
+    source = keg / "share/stoner/skills/stoner"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text("---\nname: stoner\n---\n")
+    opt = tmp_path / "opt"
+    opt.symlink_to(keg)
+    agent = tmp_path / ".claude/skills/stoner"
+    agent.parent.mkdir(parents=True)
+    agent.symlink_to(source)
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: opt)
+    monkeypatch.setattr(install, "SKILL_SRC", opt / "share/stoner/skills/stoner")
+    monkeypatch.setattr(install, "SKILL_TARGETS", [agent])
+    install.install_skill(False)
+    assert agent.readlink() == install.SKILL_SRC
