@@ -117,6 +117,8 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Move a session into Orca | `stoner move --to orca <ID>` (`--dry-run` to check first; idle sessions only — the old process ends, the conversation resumes in an Orca terminal and the old tab closes) |
 | Check each repo's production branch | `stoner prod-branch` (↑↓ repo · ←→ value · `i` to type a branch) |
 
+In `stoner top`, Messages shows delivery status and uses the first nonempty body line when a message has no title. In Events, `f` cycles all recent events, work changes, and system events. Press Enter for details and Enter on the linked work to open it. In Memos, `f` cycles open, done, and all memos. Press `/` to search memo bodies in the current view, Enter on an empty search to clear it, and Esc to cancel. Approval memo details show the source and expiry.
+
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
 
 ## Documentation

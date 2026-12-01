@@ -38,6 +38,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, removed after it is handled; commands with secret-looking values are excluded) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### Changed
+- `stoner top` puts message delivery and previews first and keeps the selection by ID on refresh. Events lists recent work changes first, with a system-event filter and links to work details. Memos shows state and kind, provides a state filter and body search, and shows approval sources and expiry in details.
 - `wake_terminal` is now on by default: an idle session with no waiter is woken by typing the fixed notice into its cmux tab, herdr pane or Orca terminal (fixed text only; cmux refuses over a draft or dialog, herdr only for idle panes). An explicit `off` stays off. `stoner setup` and `stoner doctor` show that it is on and how to turn it off (`stoner config set wake_terminal off`). The session-not-responding alert suggests turning it back on only when it is off
 
 ### Fixed
