@@ -149,7 +149,7 @@ Run `stoner doctor` at any time to check again.
 |---|---|---|
 | Required | Python 3.12+, git, the stoner command, Claude Code or Codex, a work folder, hooks registered | No session records |
 | Required (with Codex) | `[features] hooks = true` in `~/.codex/config.toml`, and trusting the stoner hook in Codex | No Codex session records |
-| Optional | MCP server (`stoner install-mcp`; add `--codex-approve-readonly` to let Codex use the read-only tools without approval) | Agents cannot use the message·memo·report tools (the CLI still works) |
+| Optional | MCP server (`stoner install-mcp`; add `--codex-approve` to let Codex use the stoner tools (read-only tools plus send/ack for working sessions) without approval; it adds only missing tools, also when stoner is already registered) | Agents cannot use the message·memo·report tools (the CLI still works) |
 | Optional | Skill link | Agents do not know how to use stoner |
 | Optional | [gh](https://cli.github.com/) | No PR status, merge detection or cleanup decisions; reports cannot read PR bodies, reviews or changed files |
 | Optional | twg (Atlassian CLI) | No Jira status or ticket titles; reports cannot read ticket descriptions, Jira comments or your Jira to-do list |

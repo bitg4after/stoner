@@ -103,8 +103,9 @@ _EN = {
     "초 (기본 600)": "seconds (default 600)",
     "Claude·Codex 에 stoner MCP 서버 등록": "register the stoner MCP server with Claude and Codex",
     "stoner 스킬을 ~/.claude/skills, ~/.codex/skills 에 링크": "link the stoner skill into ~/.claude/skills and ~/.codex/skills",
-    "Codex 에서 읽기 전용 도구(status·who·inbox·report)를 승인 없이 쓰게 함":
-        "let Codex use read-only tools (status, who, inbox, report) without approval",
+    "Codex 에서 stoner 도구(읽기 도구 + 작업 세션의 send·ack)를 승인 없이 쓰게 함. 이미 등록돼 있어도 빠진 도구만 더함":
+        "let Codex use stoner tools (read-only tools plus send/ack for working sessions) without approval; "
+        "adds only the missing ones, also when stoner is already registered",
     "묻지 않고 승인 설정을 건너뜀": "skip the approval setting without asking",
     "메시지 보내기 (stoner message v1)": "send a message (stoner message v1)",
     "해당 메시지를 보낸 세션에 답장": "reply to the session that sent this message",
@@ -983,8 +984,9 @@ def main() -> None:
     mcp_i = sub.add_parser("install-mcp", help=t("Claude·Codex 에 stoner MCP 서버 등록"))
     mcp_i.add_argument("--dry-run", action="store_true")
     approve = mcp_i.add_mutually_exclusive_group()
-    approve.add_argument("--codex-approve-readonly", dest="codex_approve", action="store_true", default=None,
-                         help=t("Codex 에서 읽기 전용 도구(status·who·inbox·report)를 승인 없이 쓰게 함"))
+    approve.add_argument("--codex-approve", "--codex-approve-readonly", dest="codex_approve", action="store_true",
+                         default=None, help=t("Codex 에서 stoner 도구(읽기 도구 + 작업 세션의 send·ack)를 승인 없이 쓰게 함. "
+                                              "이미 등록돼 있어도 빠진 도구만 더함"))
     approve.add_argument("--no-codex-approve", dest="codex_approve", action="store_false",
                          help=t("묻지 않고 승인 설정을 건너뜀"))
     skill = sub.add_parser("install-skill", help=t("stoner 스킬을 ~/.claude/skills, ~/.codex/skills 에 링크"))
