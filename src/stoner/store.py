@@ -144,6 +144,29 @@ CREATE TABLE IF NOT EXISTS work_tag (
     PRIMARY KEY (work_unit_id, tag)
 );
 CREATE INDEX IF NOT EXISTS idx_work_tag_tag ON work_tag(tag);
+-- 정의된 태그 (tags.py): 손으로 붙이는 주제 태그 목록. description: 범위·그 태그의 규칙. decided_via: 만든 경로
+-- (dispatcher·terminal·seed). retired_at: 더는 못 붙임. merged_into: 이 이름을 합친 태그 (rename·merge, 옛 이름은 별칭)
+-- 자동 태그(레포·브랜치 종류·PR·티켓 키)는 여기 없음
+CREATE TABLE IF NOT EXISTS tag_def (
+    name            TEXT PRIMARY KEY,
+    description     TEXT NOT NULL,
+    created_by      TEXT,
+    decided_via     TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    retired_at      REAL,
+    merged_into     TEXT
+);
+-- 할 일 줄(task) 태그. 손 태그만 (자동 태그는 작업 단위에만). source: msg:<handoff ID>·cli·mcp
+CREATE TABLE IF NOT EXISTS task_tag (
+    task_id         INTEGER NOT NULL,
+    tag             TEXT NOT NULL,
+    source          TEXT,
+    created_at      REAL NOT NULL,
+    removed_at      REAL,
+    PRIMARY KEY (task_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_task_tag_tag ON task_tag(tag);
 -- ingress v1 (docs/spec/ingress-v1.md): 외부 채널에서 받은 말. (channel, external_id) 로 중복 수신 방지
 CREATE TABLE IF NOT EXISTS inbound (
     channel         TEXT NOT NULL,

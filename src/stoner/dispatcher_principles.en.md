@@ -29,7 +29,9 @@ General operating principles for the dispatcher session. They add to the numbere
 
 ## Handoffs
 - Put in every handoff: the scope, what is not allowed, and how to report back.
-- Give every handoff one or two short topic tags with `--tag` (e.g. `arb`, `report`, `review`). Repo, PR number and ticket tags are added automatically.
+- Give every handoff one or two topic tags with `--tag`, picked from `stoner tag`; follow any rule a tag's description states. Repo, PR and ticket tags are automatic.
+- If none fits, do not ask: create one with `--tag-new 'name=description'` (a topic, lowercase-hyphen) and pass the 'new tag … undo: …' line on to the user. If similar tags are listed, consider `stoner tag merge`.
+- Give `--ticket` only a key you have checked, never a guess.
 - A handoff that stays `submitted` has not been picked up. Check the session with `stoner who` or `stoner status` before telling the user that work has started.
 - When a permission prompt reaches you, tell the user in one line what it is and how risky it is.
 

@@ -34,7 +34,8 @@ _EN = {
     "맡은 세션   없음": "Owner       none", "다음 할 일  {text}": "Next        {text}",
     "원 요청": "Original request", "마지막 회신": "Last reply",
     "원 메시지 #{source}  ·  handoff #{handoff}": "source #{source}  ·  handoff #{handoff}",
-    "맡은 세션 없음": "no owner session", "f 거르기": "f filter",
+    "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
+    "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
     "최근 이벤트": "Recent events", "메시지": "Messages",
     "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
@@ -583,9 +584,15 @@ TASK_FILTERS = (None, *tasks.VIEW_STATES, "done")  # f 로 도는 순서 (None =
 TASK_ROLE = {"waiting-user": "warn", tasks.OWNER_ENDED: "warn", tasks.IDLE: "warn", "working": "ok", "review": "badge", "waiting-session": "muted", "done": "muted"}
 
 
-def task_section(conn, now: float, state_filter: str | None = None) -> Section:
-    """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
+def task_tags(conn, now: float) -> list[str]:
+    """할 일 탭 t 로 도는 태그: 지금 보드 줄에 붙은 태그"""
     open_rows, done_rows = tasks.board(conn, now)
+    return sorted({n for r in open_rows + done_rows for n in r.tags})
+
+
+def task_section(conn, now: float, state_filter: str | None = None, tag_filter: str | None = None) -> Section:
+    """요청 할 일표 (tasks.board). 상태별로 묶고, 묶음 첫 줄에만 상태 이름을 보여 줌 (모든 줄이 선택 가능하게)."""
+    open_rows, done_rows = tasks.board(conn, now, tag_filter)
     groups = [(s, [r for r in open_rows if r.shown_state == s]) for s in tasks.VIEW_STATES] + [("done", done_rows)]
     items = []
     for state, rows in groups:
@@ -609,7 +616,8 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
             items.append(cell_item([
                 (f"{label} {len(rows)}" if i == 0 else "", TASK_ROLE[state]),
                 (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
-                (task.title, ""), (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
+                (task.title + (f"  {tasks._tag_label(r)}" if r.tags else ""), ""),
+                (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
                 (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
                 (flag, "warn" if flag else ""), (nxt, ""),
             ], "task", str(task.id), bold=state == "waiting-user"))
@@ -617,7 +625,8 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
         items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
     waiting = sum(r.shown_state == "waiting-user" for r in open_rows)
-    return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else ""),
+    return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")
+                   + (f" · #{tag_filter}" if tag_filter else ""),
                    items, tab=t("할 일 {n}", n=len(open_rows)),
                    headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시"), t("다음·회신")],
                    meta={"board": True, "open": len(open_rows), "waiting": waiting,
@@ -625,7 +634,8 @@ def task_section(conn, now: float, state_filter: str | None = None) -> Section:
 
 
 def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
-          settings_page: str | None = None, task_filter: str | None = None) -> list[Section]:
+          settings_page: str | None = None, task_filter: str | None = None,
+          task_tag: str | None = None) -> list[Section]:
     """목록 화면 구역들. curses 와 --once 출력이 공유."""
     limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
     root = root.rstrip("/") + "/"
@@ -735,7 +745,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
     ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
-    board = task_section(conn, now, task_filter)
+    board = task_section(conn, now, task_filter, task_tag)
     summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
@@ -1057,6 +1067,8 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     else:
         lines.append(t("맡은 세션   없음"))
     lines.append(t("다음 할 일  {text}", text=task.next_step or "-"))
+    if row.tags:
+        lines.append(t("태그        {tags}", tags=tasks._tag_label(row)))
     req = tasks._channel_request(conn, task.source_id) if task.source_id else None
     origin = req[2] if req else next(iter(conn.execute(
         "SELECT body FROM message WHERE id IN (?, ?) ORDER BY created_at LIMIT 1", (task.source_id, task.handoff_id))), [None])[0]
@@ -1355,6 +1367,7 @@ class App:
         self.typing: str | None = None  # 운영 브랜치 이름 입력 중인 글자
         self.settings_page: str | None = None  # 설정 탭의 하위 화면 (prod = 운영 브랜치 설정)
         self.task_filter: str | None = None  # 할 일 탭에서 f 로 고른 상태 (None = 전체)
+        self.task_tag: str | None = None  # 할 일 탭에서 t 로 고른 태그 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
         self.pending = 0  # 미전달 메시지 수 (마스코트 표정)
@@ -1408,7 +1421,7 @@ class App:
                 apply_palette(palette)
             titles.refresh(conn)
             self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
-                                  task_filter=self.task_filter)
+                                  task_filter=self.task_filter, task_tag=self.task_tag)
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
@@ -1895,6 +1908,15 @@ class App:
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0
             self.reload()
+        elif key == ord("t") and self.sections[self.active].meta.get("board"):
+            conn = store.connect()
+            try:
+                names = [None, *task_tags(conn, time.time())]
+            finally:
+                conn.close()
+            self.task_tag = names[(names.index(self.task_tag) + 1) % len(names)] if self.task_tag in names else None
+            self.cursor[self.active] = 0
+            self.reload()
         return True
 
     def edit_memo(self, ref: str) -> None:
@@ -1958,7 +1980,7 @@ class App:
         if item and item.kind == "memo":
             return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("e 고치기"), t("x 끝냄"), t("n 새 메모"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
-            return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
+            return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"), t("t 태그"),
                     t("r 갱신"), t("q 종료")]
         if item and item.kind == "setting":
             back = t("← 설정으로") if self.settings_page else t("← 탭으로")

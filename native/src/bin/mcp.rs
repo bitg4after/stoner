@@ -139,8 +139,8 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if a.get("asks").is_some_and(|v| !v.is_null()) {
         return delegate("asks → remote.attach_asks");
     }
-    // tags: 이름 정리·handoff 검사·work_tag 기록은 Python 한 곳 (tags.clean_all)
-    if a.get("tags").is_some_and(py::truthy) {
+    // tags·tag_new: 이름 정리·정의 검사·handoff 검사·태그 기록은 Python 한 곳 (tags.py)
+    if a.get("tags").is_some_and(py::truthy) || a.get("tag_new").is_some_and(py::truthy) {
         return delegate("tags → mailbox.send");
     }
     if has_live_non_claude(conn)? {

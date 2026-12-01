@@ -268,17 +268,22 @@ _EN = {
     "살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)": "take over even if a dispatcher is live (the old session is told)",
     "stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)":
         "print stoner's default dispatcher principles (your own principles file is read right after them)",
-    "이 태그가 붙은 작업만": "only work with this tag",
-    "작업 태그 (handoff 만, 여러 번). 받은 세션이 작업한 작업에 붙음":
-        "work tag (handoff only, repeatable). Lands on the work the receiving session does",
-    "작업 태그. 인자 없이 태그 목록, add/rm 으로 붙이기·떼기": "work tags. No args lists tags; add/rm attach or detach",
-    "태그 이름 (여러 개)": "tag names (one or more)",
+    "이 태그가 붙은 작업·할 일만": "only work and requests with this tag",
+    "작업 태그 (handoff 만, 여러 번, 정의된 태그만). 할 일 줄과 받은 세션이 작업한 작업에 붙음":
+        "tag (handoff only, repeatable, defined tags only). Lands on the request row and the work the receiving session does",
+    "맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'":
+        "when no tag fits, create one and attach it (handoff only, dispatcher or terminal): 'name=description'",
+    "작업·할 일 태그. 인자 없이 태그 목록, add/rm 붙이기·떼기, def/show 정의·보기, rename/merge/retire 되돌리기":
+        "work and request tags. No args lists tags; add/rm attach or detach, def/show define or view, rename/merge/retire undo",
+    "add/rm: 태그 이름들 · def: 이름 설명… · rename/merge: 옛 이름 새 이름":
+        "add/rm: tag names · def: name description… · rename/merge: old name new name",
     "이 작업에 (없으면 지금 worktree 의 작업)": "on this work (default: the current worktree's work)",
+    "add/rm: 할 일 줄에 (여러 번)": "add/rm: on this request row (repeatable)",
+    "def: 이미 있는 태그의 설명 고침": "def: change an existing tag's description",
     "태그 없음": "no tags",
-    "붙이거나 뗄 태그 이름 필요": "give the tag names to add or remove",
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
-    "--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)": "--json prints only the request board (not with a ticket, --untracked or --tag)",
+    "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
     "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가":
         "user request board: no args shows it, set changes state or next step, add creates one by hand",
     "set: 할 일 번호 또는 원 채널 메시지·handoff ID": "set: task number, or the source channel message / handoff ID",
@@ -446,14 +451,14 @@ def cmd_gc(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     from stoner import tasks, updates
     conn, now = store.connect(), time.time()
-    plain = not (args.ticket or args.untracked or args.tag)
+    plain = not (args.ticket or args.untracked)
     if args.json:
         if not plain:
-            raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked·--tag 와 같이 못 씀)"))
-        print(tasks.as_json(conn, now))
+            raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)"))
+        print(tasks.as_json(conn, now, args.tag))
         return
-    if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세·필터를 볼 때는 뺌)
-        print(tasks.render(conn, now))
+    if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세를 볼 때는 뺌). --tag 면 그 태그가 붙은 할 일만
+        print(tasks.render(conn, now, args.tag))
         if args.board:
             return
         print()
@@ -492,15 +497,12 @@ def cmd_tag(args: argparse.Namespace) -> None:
     if not args.action:
         print(tags.listing(conn, store.work_root()) or t("태그 없음"))
         return
-    if not args.tags:
-        raise SystemExit(t("붙이거나 뗄 태그 이름 필요"))
     try:
-        unit = tags.unit_for(conn, args.ticket, os.getcwd())
-        names = (tags.add(conn, unit, args.tags, source="cli") if args.action == "add"
-                 else tags.remove(conn, unit, args.tags))
+        print(tags.command(conn, args.action, args.tags, time.time(), caller=_current_session(None),
+                           root=store.work_root(), cwd=os.getcwd(), ticket=args.ticket, task_refs=args.task,
+                           edit=args.edit))
     except ValueError as e:
         raise SystemExit(str(e))
-    print(f"{unit.removeprefix('untracked:')}  {'+' if args.action == 'add' else '-'} {tags.label(names)}")
 
 
 def cmd_log(args: argparse.Namespace) -> None:
@@ -520,6 +522,12 @@ def cmd_log(args: argparse.Namespace) -> None:
 
 def _current_session(explicit: str | None) -> str | None:
     return explicit or os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
+def _tag_new_notice(conn, spec: str | None) -> None:
+    if spec:  # 새로 만든 태그 한 줄 알림 (dispatcher 가 사용자 응답에 붙임)
+        from stoner import tags
+        print(tags.new_notice(conn, tags.parse_new(spec)[0]))
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -547,11 +555,12 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
-                                                  tags=args.tag)
+                                                  tags=args.tag, tag_new=args.tag_new)
             except ValueError as e:
                 raise SystemExit(str(e))
             print(msg_id)
             print(report)
+            _tag_new_notice(conn, args.tag_new)
             _push(conn)
             return
         if to_type == "worktree":
@@ -564,12 +573,14 @@ def cmd_send(args: argparse.Namespace) -> None:
         with conn:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                  reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag)
+                                  reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
+                                  tag_new=args.tag_new)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
         raise SystemExit(str(e))
     print(msg_id)
+    _tag_new_notice(conn, args.tag_new)
     for old, new in zip(dict.fromkeys(args.ask or []), attached):
         if old != new:
             print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
@@ -864,7 +875,7 @@ def main() -> None:
     status_p.add_argument("ticket", nargs="?", help=t("특정 작업 단위 상세 (티켓 키)"))
     status_p.add_argument("--all", action="store_true")
     status_p.add_argument("--untracked", action="store_true", help=t("티켓 없는 작업만 (티켓화 대상)"))
-    status_p.add_argument("--tag", help=t("이 태그가 붙은 작업만"))
+    status_p.add_argument("--tag", help=t("이 태그가 붙은 작업·할 일만"))
     status_p.add_argument("--root")
     status_p.add_argument("--board", action="store_true", help=t("사용자 요청 할 일표만 (휴대폰 답장용)"))
     status_p.add_argument("--json", action="store_true", help=t("할 일표를 JSON 으로"))
@@ -1010,7 +1021,9 @@ def main() -> None:
     send.add_argument("--subject")
     send.add_argument("--ticket")
     send.add_argument("--tag", action="append", default=[],
-                      help=t("작업 태그 (handoff 만, 여러 번). 받은 세션이 작업한 작업에 붙음"))
+                      help=t("작업 태그 (handoff 만, 여러 번, 정의된 태그만). 할 일 줄과 받은 세션이 작업한 작업에 붙음"))
+    send.add_argument("--tag-new", metavar="NAME=DESC",
+                      help=t("맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'"))
     send.add_argument("--ref", action="append", default=[])
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
@@ -1089,10 +1102,13 @@ def main() -> None:
     mp.add_argument("--source", metavar="MSG_ID", help=t("근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)"))
     mp.add_argument("--until", metavar="DATE", help=t("이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료"))
     mp.add_argument("--by-kind", action="store_true", help=t("열린 메모를 종류별로 보기 (만료된 승인 표시)"))
-    tg = sub.add_parser("tag", help=t("작업 태그. 인자 없이 태그 목록, add/rm 으로 붙이기·떼기"))
-    tg.add_argument("action", nargs="?", choices=["add", "rm"])
-    tg.add_argument("tags", nargs="*", help=t("태그 이름 (여러 개)"))
+    tg = sub.add_parser("tag", help=t("작업·할 일 태그. 인자 없이 태그 목록, add/rm 붙이기·떼기, def/show 정의·보기, "
+                                      "rename/merge/retire 되돌리기"))
+    tg.add_argument("action", nargs="?", choices=["add", "rm", "def", "show", "retire", "rename", "merge"])
+    tg.add_argument("tags", nargs="*", help=t("add/rm: 태그 이름들 · def: 이름 설명… · rename/merge: 옛 이름 새 이름"))
     tg.add_argument("--ticket", help=t("이 작업에 (없으면 지금 worktree 의 작업)"))
+    tg.add_argument("--task", action="append", default=[], metavar="ID", help=t("add/rm: 할 일 줄에 (여러 번)"))
+    tg.add_argument("--edit", action="store_true", help=t("def: 이미 있는 태그의 설명 고침"))
     sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
     sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
     sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))

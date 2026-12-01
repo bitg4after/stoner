@@ -12,20 +12,24 @@
     "en": "live agent sessions and the worktrees each one touched. For finding a handoff target"
   },
   "mcp.tag": {
-    "ko": "작업 태그. action list(기본): 태그별 작업, add·remove: tags 를 ticket(없으면 지금 worktree 의 작업)에 붙이기·떼기",
-    "en": "work tags. action list (default): work per tag; add/remove: attach or detach tags on ticket (default: the current worktree's work)"
+    "ko": "작업·할 일 태그. action list(기본): 태그별 작업·할 일·설명. add·remove: tags 를 task(할 일 번호) 또는 ticket(없으면 지금 worktree 의 작업)에 붙이기·떼기 (붙일 땐 정의된 태그만). define: name·description 으로 새 태그 (edit 면 설명 고침, dispatcher·터미널만). show: name 하나 자세히. rename·merge: name → to (합친 옛 이름은 별칭). retire: name 그만 씀",
+    "en": "work and request tags. action list (default): work, requests and description per tag. add/remove: attach or detach tags on task (request number) or ticket (default: the current worktree's work); attaching takes defined tags only. define: new tag from name and description (edit changes the description; dispatcher or terminal only). show: one tag in detail. rename/merge: name → to (the old name stays as an alias). retire: stop using name"
   },
   "mcp.tag_none": {
     "ko": "태그 없음",
     "en": "no tags"
   },
   "mcp.tag_filter": {
-    "ko": "이 태그가 붙은 작업만",
-    "en": "only work with this tag"
+    "ko": "이 태그가 붙은 작업·할 일만",
+    "en": "only work and requests with this tag"
   },
   "mcp.send_tags": {
-    "ko": "작업 태그 (handoff 만). ticket 이 있으면 그 작업에, 없으면 받은 세션이 작업한 작업에 붙음",
-    "en": "work tags (handoff only). Land on ticket if given, otherwise on the work the receiving session does"
+    "ko": "태그 (handoff 만, 정의된 태그만). 이 handoff 의 할 일 줄과, ticket 이 있으면 그 작업에, 받은 세션이 작업한 작업에 붙음",
+    "en": "tags (handoff only, defined tags only). Land on this handoff's request row, on ticket if given, and on the work the receiving session does"
+  },
+  "mcp.send_tag_new": {
+    "ko": "맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'. 결과의 '새 태그' 한 줄을 사용자 응답에 붙일 것",
+    "en": "when no tag fits, create one and attach it (handoff only, dispatcher or terminal): 'name=description'. Pass the 'new tag' line in the result on to the user"
   },
   "mcp.send": {
     "ko": "메시지 보내기 (stoner message v1). handoff 는 받는 세션을 깨움",

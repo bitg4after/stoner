@@ -47,15 +47,21 @@ def _who(conn, now, tag: str | None = None) -> str:
     return "\n".join(lines) or t("mcp.no_live")
 
 
+def _tag_new_notice(conn, spec: str | None) -> str:
+    return "\n" + tags.new_notice(conn, tags.parse_new(spec)[0]) if spec else ""
+
+
 def call(name: str, args: dict) -> str:
     conn = store.connect()
     now = time.time()
     try:
         if name == "status":
             from stoner import tasks
-            if args.get("ticket") or args.get("tag"):
-                return report.status(conn, now, ROOT, args.get("ticket"), tag=args.get("tag"))
-            board = tasks.render(conn, now)  # 사용자 요청 할 일표가 맨 위
+            if args.get("ticket"):
+                return report.status(conn, now, ROOT, args.get("ticket"))
+            board = tasks.render(conn, now, args.get("tag"))  # 사용자 요청 할 일표가 맨 위 (tag 면 그 태그 할 일만)
+            if args.get("tag") and not args.get("board"):
+                return board + "\n\n" + report.status(conn, now, ROOT, tag=args.get("tag"))
             return board if args.get("board") else board + "\n\n" + report.status(conn, now, ROOT)
         if name == "task":
             from stoner import tasks
@@ -82,10 +88,12 @@ def call(name: str, args: dict) -> str:
             action = args.get("action") or "list"
             if action == "list":
                 return tags.listing(conn, ROOT) or t("mcp.tag_none")
-            unit = tags.unit_for(conn, args.get("ticket"), os.getcwd())
-            names = (tags.add(conn, unit, args.get("tags") or [], now, source="mcp") if action == "add"
-                     else tags.remove(conn, unit, args.get("tags") or [], now))
-            return f"{unit.removeprefix('untracked:')}  {'+' if action == 'add' else '-'} {tags.label(names)}"
+            words = {"define": [args.get("name"), args.get("description")], "show": [args.get("name")],
+                     "retire": [args.get("name")], "rename": [args.get("name"), args.get("to")],
+                     "merge": [args.get("name"), args.get("to")]}.get(action, args.get("tags") or [])
+            return tags.command(conn, action, words, now, caller=_session(args), root=ROOT, cwd=os.getcwd(),
+                                ticket=args.get("ticket"), task_refs=[args["task"]] if args.get("task") else [],
+                                edit=bool(args.get("edit")), via="mcp")
         if name == "send":
             sender = _session(args) or "user"
             kind, to = args.get("kind", "event"), args["to"]
@@ -104,19 +112,20 @@ def call(name: str, args: dict) -> str:
                 msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                   subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
                                                   engine=args.get("engine", "claude"), model=args.get("model"),
-                                                  tags=args.get("tags") or [])
-                return t("mcp.sent", id=msg_id) + "\n" + notice
+                                                  tags=args.get("tags") or [], tag_new=args.get("tag_new"))
+                return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
             with conn:
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
-                                      refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [])
+                                      refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
+                                      tag_new=args.get("tag_new"))
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 pushed = adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
-                    + (f"\n{r.notice}" if r.notice else ""))
+                    + (f"\n{r.notice}" if r.notice else "") + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":
             import contextlib
             import io

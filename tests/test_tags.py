@@ -26,6 +26,13 @@ def conn(tmp_path, monkeypatch):
     c.close()
 
 
+def defined(conn, *names):
+    """손 태그는 정의된 이름만 붙음 → 테스트에서 쓸 태그를 먼저 정의"""
+    with conn:
+        for n in names:
+            tags.define(conn, n, f"{n} 설명", 1.0)
+
+
 def worked(conn, sid, path, at):
     with conn:
         conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
@@ -44,7 +51,7 @@ def test_add_remove_and_listing(conn):
     assert tags.add(conn, "APP-1", ["exp", "#EXP", "infra"]) == ["exp", "infra"]
     tags.add(conn, "APP-2", ["exp"])
     assert tags.by_unit(conn) == {"APP-1": ["exp", "infra"], "APP-2": ["exp"]}
-    assert tags.listing(conn, "/w") == "#exp  2  APP-1, APP-2\n#infra  1  APP-1"
+    assert tags.listing(conn, "/w") == "#exp  2  APP-1, APP-2  — (설명 필요)\n#infra  1  APP-1  — (설명 필요)"  # 처음 볼 때 기존 태그를 정의 목록에 옮김
     tags.remove(conn, "APP-1", ["exp"])
     assert tags.by_unit(conn) == {"APP-1": ["infra"], "APP-2": ["exp"]}
     tags.add(conn, "APP-1", ["exp"])
@@ -61,15 +68,17 @@ def test_unit_for_cwd_and_ticket(conn):
 
 
 def test_untracked_tag_moves_when_worktree_gets_ticket(conn):
+    defined(conn, "exp")
     tags.add(conn, "untracked:/w/scratch", ["exp"])
     with conn:
         conn.execute("UPDATE worktree SET work_unit_id = 'APP-3' WHERE path = '/w/scratch'")
     assert tags.by_unit(conn)["APP-3"] == ["exp"]
     assert "untracked:/w/scratch" not in tags.by_unit(conn)  # 옛 작업 이름으로 목록에 한 번 더 나오지 않음
-    assert tags.listing(conn, "/w") == "#exp  1  APP-3"
+    assert tags.listing(conn, "/w") == "#exp  1  APP-3  — exp 설명"
 
 
 def test_handoff_with_ticket_tags_at_once(conn):
+    defined(conn, "exp")
     with conn:
         mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=10.0,
                      ticket_key="APP-7", tags=["Exp"])
@@ -78,6 +87,7 @@ def test_handoff_with_ticket_tags_at_once(conn):
 
 def test_handoff_tags_land_on_work_done_after_it(conn):
     worked(conn, "s1", "/w/APP-1-a", 5.0)  # 메시지 전에 한 작업
+    defined(conn, "exp", "infra")
     with conn:
         mid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=10.0,
                            tags=["exp", "infra"])
@@ -91,6 +101,7 @@ def test_handoff_tags_land_on_work_done_after_it(conn):
 
 
 def test_inbox_and_notice_show_handoff_tags(conn):
+    defined(conn, "exp", "infra")
     with conn:
         mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=time.time(),
                      subject="일", tags=["exp", "infra"])
@@ -128,8 +139,9 @@ def test_mcp_tag_tool_and_who_filter(conn, monkeypatch):
         return resp["result"]["content"][0]["text"]
 
     assert call("tag") == "태그 없음"
-    assert call("tag", action="add", tags=["exp"], ticket="APP-2") == "APP-2  + #exp"
-    assert call("tag") == "#exp  1  APP-2"
+    defined(conn, "exp")
+    assert call("tag", action="add", tags=["exp"], ticket="APP-2") == "APP-2 title APP-2  + #exp"
+    assert call("tag") == "#exp  1  APP-2  — exp 설명"
     worked(conn, "s1", "/w/APP-2-b", 1.0)
     monkeypatch.setattr(mcp_server.agents, "live_sessions", lambda: {})
     monkeypatch.setattr(mcp_server.store, "live_ids", lambda *a: set())
@@ -142,11 +154,12 @@ def test_mcp_tag_tool_and_who_filter(conn, monkeypatch):
 def test_cli_tag_add_and_list(conn, monkeypatch, capsys):
     from stoner import cli
     monkeypatch.chdir("/")
+    defined(conn, "exp")
     monkeypatch.setattr("sys.argv", ["stoner", "tag", "add", "Exp", "--ticket", "APP-1"])
     cli.main()
     monkeypatch.setattr("sys.argv", ["stoner", "tag"])
     cli.main()
-    assert capsys.readouterr().out.splitlines() == ["APP-1  + #exp", "#exp  1  APP-1"]
+    assert capsys.readouterr().out.splitlines() == ["APP-1 title APP-1  + #exp", "#exp  1  APP-1  — exp 설명"]
     monkeypatch.setattr("sys.argv", ["stoner", "tag", "add", "x"])
     with pytest.raises(SystemExit):  # worktree 밖 + --ticket 없음
         cli.main()
@@ -163,7 +176,7 @@ def test_for_branch_repo_kind_and_short_topic():
 
 
 def test_handoff_gets_repo_pr_and_ticket_tags_without_tag_flag(conn):
-    with conn:
+    with conn:  # review 는 브랜치 종류라 자동 태그 이름 → 정의 없이 붙음
         conn.execute("UPDATE worktree SET repo = 'stoner' WHERE path = '/w/APP-1-a'")
         mid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", now=10.0,
                            subject="stoner PR #28 리뷰", body="https://github.com/o/crypto_arbitrage/pull/7 도 봐 줘",
@@ -188,6 +201,7 @@ def test_handoff_to_worktree_tags_its_work_at_once(conn):
 
 
 def test_handoff_tags_stop_at_the_next_handoff(conn):
+    defined(conn, "first", "second")
     with conn:
         mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=10.0,
                      tags=["first"])
@@ -224,3 +238,160 @@ def test_sync_tags_worktree_units_from_repo_branch_and_prs(conn, tmp_path):
     assert f"untracked:{tmp_path / 'main'}" not in got  # 기준 checkout 은 작업 단위가 아님
     out = report.status(conn, 100.0, str(tmp_path), tag="stoner")
     assert "#auto-tagging #feat #pr-28 #stoner" in out and "APP-1" not in out
+
+
+# ---------- 정의된 태그·할 일 태그 ----------
+
+def dispatcher(conn, sid="disp"):
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at) VALUES (?, 'claude', 1, 1)",
+                     (sid,))
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, 1.0)", (sid,))
+    return sid
+
+
+def test_seed_moves_hand_tags_once_and_skips_automatic_ones(conn):
+    with conn:
+        for unit, tag, src in (("APP-1", "exp", "msg:m1"), ("APP-1", "feat", "branch"), ("APP-1", "login-page", "branch"),
+                               ("APP-1", "pr-3", "msg:m1"), ("APP-1", "r", "msg:m1"), ("APP-2", "app-9", "msg:m2")):
+            conn.execute("INSERT INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, 1)", (unit, tag, src))
+    tags.require_defined(conn, ["exp"])  # 옮긴 태그는 바로 통과
+    assert conn.execute("SELECT name, description, decided_via FROM tag_def").fetchall() == [("exp", "", "seed")]
+    tags.add(conn, "APP-2", ["later"])  # 한 번만: 옮긴 뒤에 붙은 손 태그는 정의 목록에 안 들어감
+    with pytest.raises(ValueError):
+        tags.require_defined(conn, ["later"])
+
+
+def test_undefined_tag_is_refused_with_similar_names(conn):
+    defined(conn, "pii-sweep")
+    with pytest.raises(ValueError) as e:
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=1.0, tags=["pii"])
+    assert "#pii" in str(e.value) and "#pii-sweep" in str(e.value) and "--tag-new" in str(e.value)
+    with pytest.raises(ValueError):
+        tags.command(conn, "add", ["sweep"], 1.0, caller=None, root="/w", cwd=None, ticket="APP-1")
+    # 자동 태그 이름(레포·브랜치 종류·pr-N·티켓 키)은 정의 없이
+    tags.require_defined(conn, ["r", "fix", "pr-12", "app-3"])
+
+
+def test_new_tag_name_checks(conn):
+    defined(conn, "mwaa")
+    for name, desc in (("mwaaa", "오타"), ("feat", "브랜치 종류"), ("pr-1", "PR"), ("mwaa", "이미 있음"), ("new", "")):
+        with pytest.raises(ValueError):
+            tags.define(conn, name, desc, 2.0)
+    with conn:
+        tags.define(conn, "mwaa", "MWAA 이전", 2.0, edit=True)
+    assert tags.definitions(conn)["mwaa"] == "MWAA 이전"
+
+
+def test_only_terminal_or_dispatcher_defines(conn):
+    disp = dispatcher(conn)
+    assert tags.command(conn, "def", ["rds", "RDS", "업그레이드"], 1.0, caller=disp, root="/w", cwd=None).startswith(
+        "새 태그 #rds 만듦")
+    assert conn.execute("SELECT description, created_by, decided_via FROM tag_def WHERE name = 'rds'").fetchone() == (
+        "RDS 업그레이드", disp, "dispatcher")
+    with pytest.raises(ValueError):
+        tags.command(conn, "def", ["other", "x"], 1.0, caller="s1", root="/w", cwd=None)
+    with pytest.raises(ValueError):  # 작업 세션은 send --tag-new 도 못 씀
+        mailbox.send(conn, kind="handoff", sender="s1", to_type="session", to_value="disp", body="x", now=1.0,
+                     tag_new="other=x")
+
+
+def test_handoff_tags_land_on_the_request_row_and_tag_new_creates_one(conn):
+    from stoner import tasks
+    disp = dispatcher(conn)
+    defined(conn, "pii")
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender=disp, to_type="session", to_value="s1", body="RDS 올려 줘",
+                           now=10.0, tags=["pii"], tag_new="rds-upgrade=RDS 버전 올리기")
+    task = tasks.get(conn, mid)
+    assert tags.by_task(conn) == {task.id: ["pii", "rds-upgrade"]}
+    assert conn.execute("SELECT decided_via FROM tag_def WHERE name = 'rds-upgrade'").fetchone() == ("dispatcher",)
+    assert "#pii #rds-upgrade" in tasks.render(conn, 20.0)
+    assert "RDS 올려" not in tasks.render(conn, 20.0, tag="other")
+    assert json.loads(tasks.as_json(conn, 20.0, tag="#PII"))["open"][0]["tags"] == ["pii", "rds-upgrade"]
+    notice = tags.new_notice(conn, "rds-upgrade")
+    assert notice.startswith("새 태그 #rds-upgrade 만듦") and "merge rds-upgrade" in notice
+    worked(conn, "s1", "/w/APP-1-a", 20.0)  # 받은 세션이 그 뒤 만진 작업에도
+    assert tags.by_unit(conn)["APP-1"] == ["pii", "rds-upgrade"]
+
+
+def test_task_tag_added_later_reaches_the_work_done_for_it(conn):
+    from stoner import tasks
+    disp = dispatcher(conn)
+    defined(conn, "exp")
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender=disp, to_type="session", to_value="s1", body="조사", now=10.0)
+    tid = tasks.get(conn, mid).id
+    worked(conn, "s1", "/w/APP-2-b", 20.0)
+    assert "exp" not in tags.by_unit(conn).get("APP-2", [])
+    assert tags.command(conn, "add", ["exp"], 30.0, caller=None, root="/w", cwd=None, task_refs=[str(tid)]) == \
+        f"#{tid}  + #exp"
+    assert "exp" in tags.by_unit(conn)["APP-2"]
+    tags.command(conn, "rm", ["exp"], 31.0, caller=None, root="/w", cwd=None, task_refs=[str(tid)])
+    assert tags.by_task(conn) == {}
+    with pytest.raises(ValueError):
+        tags.command(conn, "add", ["exp"], 32.0, caller=None, root="/w", cwd=None, task_refs=["999"])
+
+
+def test_merge_and_rename_move_tags_and_keep_the_old_name_as_alias(conn):
+    from stoner import tasks
+    disp = dispatcher(conn)
+    defined(conn, "rds", "aurora")
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender=disp, to_type="session", to_value="s1", body="x", now=10.0,
+                           tags=["aurora"])
+    tid = tasks.get(conn, mid).id
+    worked(conn, "s1", "/w/APP-1-a", 20.0)
+    assert tags.by_unit(conn)["APP-1"] == ["aurora"]
+    assert tags.command(conn, "merge", ["aurora", "rds"], 30.0, caller=None, root="/w", cwd=None) == "#aurora  → #rds 로 합침"
+    assert tags.by_unit(conn)["APP-1"] == ["rds"]  # handoff 메시지에 남은 옛 이름도 settle 이 새 이름으로
+    assert tags.by_task(conn) == {tid: ["rds"]}
+    with pytest.raises(ValueError) as e:
+        tags.require_defined(conn, ["aurora"])
+    assert "#aurora → #rds" in str(e.value)
+    tags.command(conn, "rename", ["rds", "rds-upgrade"], 40.0, caller=None, root="/w", cwd=None)
+    assert tags.by_unit(conn)["APP-1"] == ["rds-upgrade"] and tags.by_task(conn) == {tid: ["rds-upgrade"]}
+    assert tags.aliases(conn) == {"aurora": "rds-upgrade", "rds": "rds-upgrade"}
+    assert tags.definitions(conn) == {"rds-upgrade": "rds 설명"}
+    assert tags.show(conn, "aurora", "/w", 50.0) == "#aurora  → #rds-upgrade 로 합침"
+    with conn:
+        tags.retire(conn, "rds-upgrade", 60.0)
+    with pytest.raises(ValueError):
+        tags.require_defined(conn, ["rds-upgrade"])
+
+
+def test_ticket_checks(conn, monkeypatch):
+    from stoner import tickets
+    defined(conn, "exp")
+    with conn:
+        conn.execute("INSERT INTO ticket_check (key, found, checked_at) VALUES ('APP-404', 0, 1)")
+    with pytest.raises(ValueError):  # Jira 에 없다고 확인된 키는 handoff 에서도 막음 (조회는 안 함)
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=1.0,
+                     ticket_key="APP-404")
+    asked = []
+
+    def verify(c, keys, now):
+        asked.extend(keys)
+        c.execute("INSERT INTO ticket_check (key, found, checked_at) VALUES (?, 0, ?)", (next(iter(keys)), now))
+    monkeypatch.setattr(tickets, "verify", verify)
+    with pytest.raises(ValueError):  # tag add --ticket 은 모르는 키를 Jira 에 물어봄
+        tags.command(conn, "add", ["exp"], 2.0, caller=None, root="/w", cwd=None, ticket="APP-500")
+    assert asked == ["APP-500"]
+    assert tags.command(conn, "add", ["exp"], 3.0, caller=None, root="/w", cwd=None, ticket="APP-1") == \
+        "APP-1 title APP-1  + #exp"
+    monkeypatch.setattr(tickets, "verify", lambda *a: None)  # 조회 실패: 붙이고 경고
+    assert tags.command(conn, "add", ["exp"], 4.0, caller=None, root="/w", cwd=None, ticket="APP-600").endswith(
+        "(stoner 가 모르는 티켓 — 키 확인)")
+
+
+def test_listing_and_show_include_tasks_and_descriptions(conn):
+    from stoner import tasks
+    defined(conn, "exp", "idle")
+    with conn:
+        tid = tasks.add(conn, "요청", 1.0, owner="s1")
+    tags.command(conn, "add", ["exp"], 2.0, caller=None, root="/w", cwd=None, task_refs=[str(tid)])
+    tags.add(conn, "APP-1", ["exp"])
+    assert tags.listing(conn, "/w").splitlines() == [
+        f"#exp  1  APP-1  할 일 #{tid}  — exp 설명", "#idle  0  — idle 설명"]
+    out = tags.show(conn, "exp", "/w", 10.0)
+    assert out.splitlines()[1:] == ["exp 설명", f"할 일: #{tid} 요청 (working)", "작업: APP-1"]

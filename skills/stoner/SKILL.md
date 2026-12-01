@@ -88,13 +88,19 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 작업(티켓·티켓 없는 worktree 작업)에 태그를 여러 개 붙여 묶어 봄. 미리 정해 둔 태그 목록은 없음 (아무 이름이나, 공백·쉼표 없이 64자 이하, 소문자로 저장)
 
-- CLI: `stoner tag` (태그별 작업) · `stoner tag add <태그>… [--ticket APP-1]` · `stoner tag rm <태그>… [--ticket APP-1]` (ticket 을 안 주면 지금 worktree 의 작업)
-- MCP: `tag`(action list|add|remove, tags, ticket)
+- 손으로 붙이는 주제 태그는 **정의된 태그만** (오타로 갈라지지 않게). 정의 안 된 이름은 비슷한 태그와 함께 거부됨. 레포·브랜치 종류·`pr-N`·티켓 키 모양 이름은 정의 없이 씀
+- 할 일 태그: 할 일표 줄(요청 하나)에도 태그가 붙음 → worktree 없이 끝난 조사·확인도 태그를 가짐. `send --tag` 가 그 handoff 의 할 일 줄에 같이 붙이고, 할 일 태그는 그 handoff 를 받은 세션이 만진 작업으로 전파 (떼기는 전파 안 함)
+- CLI: `stoner tag` (태그별 작업·할 일·설명) · `stoner tag show <태그>` · `stoner tag add <태그>… [--ticket APP-1 | --task <할 일>]` · `stoner tag rm <태그>… [--ticket APP-1 | --task <할 일>]` (둘 다 안 주면 지금 worktree 의 작업)
+- 정의 (dispatcher·터미널만, 작업 세션은 고르기만): `stoner tag def <이름> <설명…>` (`--edit` 면 설명 고침) · handoff 와 한 번에 `send --tag-new '이름=설명'`. 사용자 사전 수락 없이 만들고 결과 한 줄('새 태그 #이름 만듦 · 취소: …')로 알림
+- 되돌리기: `stoner tag rename <옛> <새>` · `stoner tag merge <옛> <기존>` (붙은 작업·할 일 태그를 옮기고 옛 이름은 별칭으로 남음) · `stoner tag retire <이름>`
+- `--ticket` 확인: Jira 에 없다고 확인된 키는 handoff·`tag add` 모두 거부. `tag add --ticket` 은 모르는 키를 Jira 에 한 번 물어보고 결과에 티켓 제목을 같이 보임
+- 처음 쓸 때 이미 쓰던 손 태그를 설명 없이 정의 목록에 옮김 (`stoner tag` 에 '(설명 필요)')
+- MCP: `tag`(action list|add|remove|define|show|rename|merge|retire, tags, ticket, task, name, description, to, edit) · `send` 의 `tag_new`
 - handoff 에 `--tag <태그>` (여러 번, MCP send 의 tags): `--ticket` 이 있으면 그 작업에 바로, 없으면 받은 세션이 그 뒤 실제로 작업한 worktree 의 작업에 붙음 (그 세션이 다음 handoff 를 받은 뒤 처음 손댄 worktree 는 제외)
 - 자동 태그 (`--tag` 없이도): sync 가 worktree 작업에 레포·브랜치 종류(feat·fix…)·브랜치 주제 앞 두 낱말·PR 번호(`pr-28`), handoff 는 받는 worktree·티켓의 레포, 글·refs 에 나온 레포 이름·GitHub URL·PR 번호, 티켓 키를 붙임. 손으로 준 태그가 앞이고 버리지 않음. 자동 태그는 5개까지, 뗀 태그는 다시 안 붙음
-- dispatcher 는 handoff 마다 주제 태그(`arb`·`report`·`review` 등)를 `--tag` 로 줌
-- 보기: 받은 handoff 는 inbox·새 메시지 알림의 `tags:` 줄 · `stoner status --tag <태그>` · MCP `status`/`who` 의 tag · `stoner top` 작업·세션 목록과 작업 상세에 `#태그` 표시
-- 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 stoner 메모로 남김
+- dispatcher 는 handoff 마다 정의된 주제 태그를 `--tag` 로 줌. 태그별 규칙(범위·제목 머리표·에픽)은 태그 설명에 적음
+- 보기: 받은 handoff 는 inbox·새 메시지 알림의 `tags:` 줄 · `stoner status --tag <태그>` (할 일표도 그 태그만, `--board`·`--json` 과 같이 씀) · MCP `status`/`who` 의 tag · `stoner top` 할 일 탭(줄·상세에 `#태그`, `t` 로 태그 거르기)·작업·세션 목록에 `#태그` 표시
+- 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 그 태그 설명에 남김 (`stoner tag def <이름> --edit <설명>`)
 
 ## 메시지
 
@@ -111,7 +117,7 @@ Codex 는 메시지(`inbox`·`ack`·`send`)를 CLI 대신 MCP 도구로 씀: MCP
 
 ```bash
 stoner send "본문" --to ticket:DP-123|session:<id>|worktree:<path>|agent:codex|broadcast \
-  [--kind handoff] [--subject ...] [--ref URL] [--priority wake] [--tag <태그>]
+  [--kind handoff] [--subject ...] [--ref URL] [--priority wake] [--tag <태그>] [--tag-new '이름=설명']
 stoner send "답장" --reply <id>
 stoner inbox                 # Claude 는 현재 세션 자동 인식, Codex 는 --session <id>
 stoner ack <id> [--state accepted|working|completed|failed|declined]
