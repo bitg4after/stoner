@@ -410,6 +410,11 @@ def get_role(conn: sqlite3.Connection, role: str = ROLE) -> Role | None:
     return Role(store.resolve_session(conn, row[0]), row[1], row[2]) if row else None
 
 
+def is_active_dispatcher(conn: sqlite3.Connection, session_id: str) -> bool:
+    role = get_role(conn)
+    return role is not None and role.session_id == store.resolve_session(conn, session_id)
+
+
 def readdress(conn: sqlite3.Connection, new_sid: str, now: float, old_sid: str | None = None, role: str = ROLE,
               only_external: bool = False) -> int:
     """기다리는 role 메시지를 맡은 세션 주소로. old_sid 가 있으면 옛 세션이 아직 못 받은 메시지도 옮김 (승계).

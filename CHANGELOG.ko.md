@@ -42,6 +42,7 @@
 - `wake_terminal` 기본값을 켜짐으로 바꿈: 깨울 대기자가 없는 쉬는 세션도 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구를 넣어 깨움 (고정 문구만, cmux 는 쓰던 글·확인 창이 있으면 거절, herdr 는 idle pane 만). 직접 `off` 로 둔 설정은 그대로 꺼짐. `stoner setup`·`stoner doctor` 에 켜짐과 끄는 방법(`stoner config set wake_terminal off`) 표시. 세션 무응답 알림은 꺼 둔 경우에만 다시 켜는 방법을 안내
 
 ### 수정
+- Claude·Codex의 활성 dispatcher는 cmux·herdr에서 대기, 복귀, 레인 재분류 중에도 현재 workspace에 머무름.
 - cmux에서 띄운 Codex 디스패처가 시작 시 훅 검토를 기다리면 채널에 workspace를 알리고 자동 교체를 보류함. 원래 세션이 등록되면 대기 요청을 그 세션으로 보냄.
 - `/run`·권한 승인 카드의 위험도가 거의 늘 '높음'이던 것을 의미 있게 고침. 높음은 정말 위험한 것만: 임시 폴더 밖 삭제·force push·`reset --hard`·이력 덮어쓰기·PR merge·저장소 관리·sudo·launchd·stoner·ssh·에이전트 설정·launchd 파일 쓰기·비밀값·받은 코드 실행·안을 못 보는 셸·다른 언어 실행·이름을 알 수 없는 명령·운영 서버 ssh·거래·송금. 중간은 보통 쓰기·네트워크·뒤에서 도는 작업·안이 보이는 `sh -c`·테스트 실행·`cmux send`·`stoner update`·`send`·`close`. 낮음은 읽기만 하는 것과 cmux 키 누르기 승인 묶음. 모르는 프로그램은 그대로 알리고 설명하지만 그것만으로는 중간. 명령 낱말은 셸 파서로 나눠서 주석·echo/printf 글·파일로 쓰는 heredoc 글·셸 내장(`set`·`export`·`for`·`[ ]` …)·변수 대입·검색어를 명령으로 세지 않음
 - 셸 파싱(`shellscan`)이 따옴표 대입(`LOG="$HOME/x"`)·배열(`A=(…)`)·here-string(`<<<"$x"`)·산술(`$((…))`) 하나 때문에 읽기를 포기하지 않음. 예전엔 그때 주석·파일로 쓰는 글까지 원문 전체를 판정해서, 주석이나 쓰는 파일에만 있는 `~/.stoner`·`stoner query` 로 guard 가 확인을 물었음. 인터프리터가 실행하는 코드는 그대로 전부 판정

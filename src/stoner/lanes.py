@@ -24,7 +24,7 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass
 
-from stoner import adapters, i18n, store, waittab
+from stoner import adapters, i18n, ingress, store, waittab
 from stoner.proc import run
 
 _EN = {
@@ -255,7 +255,7 @@ def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str
     """감시기 회차: 질문 글 기록, 탭을 상태 레인으로 옮기고 이름 표시. 옮긴 (세션 ID, 상태)."""
     if not enabled(conn):
         return []
-    from stoner import agents, ingress
+    from stoner import agents
     live = agents.live_sessions() if live is None else live
     ids = {sid: pid for sid, pid in store.live_ids(conn, live).items() if pid}
     role = ingress.get_role(conn)
@@ -391,6 +391,8 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
                     continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
+                if ingress.is_active_dispatcher(conn, sid):
+                    continue
                 _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
                 budget -= 1
                 selected_moved |= bool(ws.get("selected"))
@@ -450,6 +452,8 @@ def _herdr(conn, sid: str, pane_id: str, state: str, base: str, now: float, move
     if label != target and tab.get("pane_count", 1) <= 1 and not waittab._herdr_viewing(ws, pane):
         dest = next((w for w in workspaces if w.get("label") == target), None)
         args = ["--new-tab", "--workspace", dest["workspace_id"]] if dest else ["--new-workspace", "--label", target]
+        if ingress.is_active_dispatcher(conn, sid):
+            return
         run(["herdr", "pane", "move", pane_id, *args, "--no-focus"], timeout=TIMEOUT)
         moved.append((sid, state))
         waittab._log(f"lane {sid[:8]} herdr pane={pane_id} {label} -> {target} ({state})")

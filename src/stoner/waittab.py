@@ -24,7 +24,7 @@ import re
 import sqlite3
 import time
 
-from stoner import adapters, i18n, store
+from stoner import adapters, i18n, ingress, store
 from stoner.proc import run
 
 _EN = {
@@ -173,7 +173,7 @@ def _locked(fn, wait: float = 5.0):
         f.close()
 
 
-def _record(conn, session_id: str, mode: str, target: str | None, origin: str | None = None,
+def _record(conn, session_id: str, mode: str | None, target: str | None, origin: str | None = None,
             index: int | None = None, old_title: str | None = None) -> None:
     """옮기기 전에 되돌릴 정보를 먼저 남김 (옮기는 중에 hook 이 끊겨도 되돌릴 수 있게)."""
     with conn:
@@ -207,6 +207,8 @@ def _move(conn, session_id: str) -> None:
 def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, index: int | None,
              old_title: str | None, *, event: str | None = None) -> bool:
     """되돌렸거나 되돌릴 게 없으면 True, 다시 시도해야 하면 False."""
+    if mode in ("cmux-move", "herdr-move") and ingress.is_active_dispatcher(conn, session_id):
+        return True  # 역할이 넘어오기 전에 옮긴 탭도 현재 workspace 에 둠
     if mode == "cmux-move":
         result = _cmux_back(conn, target, origin, index, old_title, session_id)
         _log(f"back {session_id[:8]} surface={target} origin={origin} event={event} -> {result}")
@@ -279,12 +281,19 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _record(conn, session_id, "cmux-title", surface, old_title=old)
         _cmux(exe, "rename-tab", "--surface", surface, "--", PREFIX + (old or session_id[:8]))
         return
-    index = s.get("index_in_pane", s.get("index"))
-    _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title"))
-    _log(f"move {session_id[:8]} surface={surface} ({s.get('title') or ''}) from={ws.get('id')} ({ws.get('title') or ''})")
+    if ingress.is_active_dispatcher(conn, session_id):
+        # 대기 기록은 유지하고 이동 예약만 해제. 역할이 넘어가면 다음 알림에서 옮길 수 있음.
+        _record(conn, session_id, None, None)
+        return
     from stoner import lanes
     if lanes.enabled(conn) and not any(w.get("title") == name for w in workspaces):
         workspaces = lanes.ensure(conn, exe, workspaces)  # 대기 workspace 를 미리 만들어 고정 (비어도 남게)
+        if ingress.is_active_dispatcher(conn, session_id):
+            _record(conn, session_id, None, None)
+            return
+    index = s.get("index_in_pane", s.get("index"))
+    _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title"))
+    _log(f"move {session_id[:8]} surface={surface} ({s.get('title') or ''}) from={ws.get('id')} ({ws.get('title') or ''})")
     target = next((w for w in workspaces if w.get("title") == name), None)
     if target:
         _cmux(exe, "move-surface", "--surface", surface, "--workspace", target["id"], "--focus", "false")
@@ -329,6 +338,8 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
     else:  # 원래 workspace 가 없어짐 → 같은 이름으로 새로
         tries = [["move-tab-to-new-workspace", "--surface", surface, "--title", origin_title or "stoner", "--focus", focus]]
     for args in tries:  # --index 가 그 사이 줄어든 탭 수보다 크면 실패할 수 있어 없이 한 번 더
+        if session_id and ingress.is_active_dispatcher(conn, session_id):
+            return True
         _cmux(exe, *args)
         now_tree = _tree(exe)
         after_move = locate(now_tree, surface)
@@ -394,6 +405,9 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
         _record(conn, session_id, "herdr-title", pane_id)
         run(["herdr", "pane", "rename", pane_id, PREFIX + (title or session_id[:8])], timeout=TIMEOUT)
         return
+    if ingress.is_active_dispatcher(conn, session_id):
+        _record(conn, session_id, None, None)
+        return
     label = tab.get("label") or ""
     _record(conn, session_id, "herdr-move", pane["terminal_id"], origin=ws["workspace_id"], old_title=label)
     _log(f"move {session_id[:8]} herdr pane={pane_id} ({label}) from={ws['workspace_id']} ({ws.get('label') or ''})")
@@ -441,6 +455,8 @@ def _herdr_back(conn, terminal: str, origin: str | None, label: str | None, sess
         args = ["--new-tab", "--workspace", origin, *(["--label", keep] if keep else [])]
     else:  # 원래 workspace 가 없어짐 → 새로
         args = ["--new-workspace", "--label", "stoner", *(["--tab-label", keep] if keep else [])]
+    if session_id and ingress.is_active_dispatcher(conn, session_id):
+        return True
     if not _herdr("pane", "move", pane["pane_id"], *args, focus):
         return False
     if not rest and not lanes.enabled(conn):
