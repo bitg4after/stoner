@@ -234,6 +234,42 @@ def test_doctor_tells_terminal_wake_is_on_and_how_to_turn_it_off(ingress_setup):
     assert not row.ok and "stoner config set wake_terminal on" in row.missing_effect
 
 
+@pytest.mark.parametrize(("value", "allowed", "effective"), [
+    (None, True, "allow"), ("quiet", False, "quiet"), ("off", False, "off"),
+    ("invalid", False, "off"),
+])
+def test_doctor_and_config_show_effective_fast_read(ingress_setup, capsys, value, allowed, effective):
+    from stoner import cli, setup, store
+
+    if value is not None:
+        with store.connect() as conn:
+            store.set_setting(conn, "fast_read", value)
+    row = next(c for c in setup.checks() if "fast_read" in c.name)
+    assert row.ok is allowed
+    assert effective in (row.detail if row.ok else row.missing_effect)
+    args = cli.argparse.Namespace(action="get", key="fast_read", value=None)
+    cli.cmd_config(args)
+    assert capsys.readouterr().out.split()[:2] == ["fast_read", effective]
+
+
+def test_config_fast_read_opt_out_and_one_shot_enable(ingress_setup, capsys, monkeypatch):
+    import sys
+
+    from stoner import cli
+
+    def config(*args):
+        monkeypatch.setattr(sys, "argv", ["stoner", "config", *args])
+        cli.main()
+
+    for value in ("off", "quiet", "allow"):
+        config("set", "fast_read", value)
+        assert capsys.readouterr().out.split()[:2] == ["fast_read", value]
+    with pytest.raises(SystemExit, match="allow.*quiet.*off"):
+        config("set", "fast_read", "typo")
+    config("get", "fast_read")
+    assert capsys.readouterr().out.split()[:2] == ["fast_read", "allow"]
+
+
 # ---------- 데이터 파일 권한 (보안 #21) ----------
 
 def _mode(path) -> int:
@@ -617,6 +653,19 @@ def _isolate_setup(monkeypatch, *, interactive=False):
                          (hooks_install, "install_cmux_permissions"), (install, "install_skill")):
         monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
+
+
+def test_setup_uses_fast_read_default_and_preserves_opt_out(codex_sandbox_home, monkeypatch, capsys):
+    from stoner import setup, store
+
+    _, (_, work) = codex_sandbox_home
+    _isolate_setup(monkeypatch)
+    setup.setup(str(work), False, False)
+    assert "allow · disable with stoner config set fast_read off" in capsys.readouterr().out
+    with store.connect() as conn:
+        store.set_setting(conn, "fast_read", "off")
+    setup.setup(str(work), False, False)
+    assert "off · enable with stoner config set fast_read allow" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("original", [

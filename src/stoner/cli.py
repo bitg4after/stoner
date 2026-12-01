@@ -8,11 +8,13 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
 _EN = {
+    "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)":
+        "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
         "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
@@ -745,6 +747,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **mailbox.SETTINGS,
                **net_inbox.SETTINGS,
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
+               guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
                "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
@@ -790,6 +793,11 @@ def cmd_config(args: argparse.Namespace) -> None:
         if args.action == "set":
             if args.key == "lang":
                 i18n.set_lang(conn, args.value)
+            elif args.key == guard.FAST_READ:
+                value = (args.value or "").strip().lower()
+                if value not in guard.FAST_READ_MODES:
+                    raise SystemExit(f"{guard.FAST_READ}: {' | '.join(guard.FAST_READ_MODES)}")
+                store.set_setting(conn, guard.FAST_READ, value)
             elif args.key == "report_palette":
                 from stoner import palettes
                 value = palettes.slug(args.value)
@@ -825,7 +833,7 @@ def cmd_config(args: argparse.Namespace) -> None:
                 userrun.forget_approval(conn, args.key)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
     for key in keys:
-        value = store.get_setting(conn, key, "")
+        value = guard.fast_read_mode(conn) if key == guard.FAST_READ else store.get_setting(conn, key, "")
         if key == "slack_webhook" and value:
             value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
         tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \

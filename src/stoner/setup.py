@@ -11,9 +11,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from stoner import codex_config, codex_sandbox, hooks_install, i18n, install, store
+from stoner import codex_config, codex_sandbox, guard, hooks_install, i18n, install, store
 
 _EN = {
+    "Claude 읽기 전용 자동 허용 (fast_read)": "Claude read-only auto-allow (fast_read)",
+    "allow · 끄려면 stoner config set fast_read off": "allow · disable with stoner config set fast_read off",
+    "{mode} · 켜려면 stoner config set fast_read allow": "{mode} · enable with stoner config set fast_read allow",
     "패키지 업데이트": "package updates",
     "필수": "required", "선택": "optional", "있음": "ok", "없음": "missing",
     "Python 3.11 이상": "Python 3.11+", "stoner 명령 (PATH)": "stoner command (PATH)",
@@ -164,6 +167,7 @@ def checks() -> list[Check]:
         principles = store.get_setting(conn, "dispatcher_principles", "").strip()
         from stoner import watchdog
         wake_terminal = watchdog.terminal_on(conn)
+        fast_read = guard.fast_read_mode(conn)
         from stoner.channels.slack import cli as slack_cli
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
     finally:
@@ -226,6 +230,9 @@ def checks() -> list[Check]:
         Check(t("쉬는 세션 자동 깨우기 (터미널 자동 입력)"), False, wake_terminal,
               t("켜짐 · 끄려면 stoner config set wake_terminal off"),
               t("꺼짐: 깨울 대기자가 없는 쉬는 세션은 다음 입력까지 메시지를 못 받음 (켜려면 stoner config set wake_terminal on)")),
+        Check(t("Claude 읽기 전용 자동 허용 (fast_read)"), False, fast_read == "allow",
+              t("allow · 끄려면 stoner config set fast_read off"),
+              t("{mode} · 켜려면 stoner config set fast_read allow", mode=fast_read)),
     ]
     if "codex" in agents:
         out.insert(6, Check(t("Codex hook 기능 켜짐 (config.toml [features] hooks = true)"), True, _codex_hooks_enabled()))
