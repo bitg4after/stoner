@@ -954,14 +954,16 @@ def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     assert app.active == 1 and sec.tab == "할 일 2" and sec.meta["waiting"] == 2
     rows = [(it.cells[0][0], it.cells[1][0], it.cells[2][0]) for it in sec.items]
     # 주인 세션에 권한 창이 떠 있으면 둘 다 응답 대기로 묶이고, 묶음 첫 줄에만 상태 이름
-    assert rows[0][0] == "사용자 응답 대기 2" and rows[1][0] == "" and rows[2] == ("최근 끝남 1", f"✓ #{c}", "끝난 일")
+    assert rows[0][0] == "선택 대기 2" and rows[1][0] == "" and rows[2] == ("최근 완료 1", f"✓ #{c}", "끝난 일")
     assert "권한 확인 대기 2분" in sec.items[0].text and "할 일 담당" in sec.items[0].text
-    assert "할 일 진행 2 · 응답 대기 2" in app.sections[0].items[0].text
-    # f: 상태 거르기 (전체 → 응답 대기 → 세션 끝남 → 작업 중 …)
+    assert "할 일 진행 2 · 선택 대기 2 · 유휴 0" in app.sections[0].items[0].text
+    # f: 상태 거르기 (전체 → 선택 대기 → 세션 끝남 → 유휴 → 진행 중 …)
     app.handle(ord("f"), 40)
-    assert app.task_filter == "waiting-user" and "거름: 사용자 응답 대기" in app.sections[1].title
+    assert app.task_filter == "waiting-user" and "거름: 선택 대기" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == top.tasks.OWNER_ENDED and "거름: 세션 끝남 · 확인 필요" in app.sections[1].title
+    app.handle(ord("f"), 40)
+    assert app.task_filter == top.tasks.IDLE and "거름: 유휴" in app.sections[1].title
     app.handle(ord("f"), 40)
     assert app.task_filter == "working" and app.sections[1].items[0].kind is None  # 이 상태 없음
     while app.task_filter is not None:

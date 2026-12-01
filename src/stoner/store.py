@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS agent_session (
     started_at      REAL NOT NULL,
     last_seen_at    REAL NOT NULL,
     last_prompt_at  REAL,
-    ended_at        REAL
+    ended_at        REAL,
+    turn_ended_at   REAL
 );
 -- hook 이 본 PR 생성 (gh pr create 결과 URL 등). 세션 → 만든 PR
 CREATE TABLE IF NOT EXISTS session_pr (
@@ -390,6 +391,12 @@ CREATE TABLE IF NOT EXISTS session_wait (
     cleared_at      REAL,
     restore_failures INTEGER NOT NULL DEFAULT 0
 );
+-- 작업 세션 탭을 마지막으로 둔 레인 (lanes.py): running | idle | done. 처음 자리 잡기·이름 표시를 한 번만 하려고 씀
+CREATE TABLE IF NOT EXISTS session_lane (
+    session_id      TEXT PRIMARY KEY,
+    lane            TEXT NOT NULL,
+    at              REAL NOT NULL
+);
 -- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
 CREATE TABLE IF NOT EXISTS typed_prompt (
     session_id      TEXT PRIMARY KEY,
@@ -418,7 +425,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
               ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
               ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT"),
-              ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT")]
+              ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT"),
+              ("agent_session", "turn_ended_at", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
@@ -622,14 +630,17 @@ def insert_session(conn, session_id, agent, version, env_stack, cwd, pid, now) -
     )
 
 
-def touch_session(conn, session_id, now, prompt=False, ended=False, socket_path=None, cmux_surface=None) -> None:
+def touch_session(conn, session_id, now, prompt=False, ended=False, socket_path=None, cmux_surface=None,
+                  turn_end=False) -> None:
+    """turn_end: 턴이 끝남 (Stop·SessionEnd) → turn_ended_at. 턴 시작은 last_prompt_at (lanes.py 가 둘을 비교)."""
     conn.execute(
         "UPDATE agent_session SET last_seen_at = ?, "
         "last_prompt_at = CASE WHEN ? THEN ? ELSE last_prompt_at END, "
         "ended_at = CASE WHEN ? THEN ? ELSE ended_at END, "
+        "turn_ended_at = CASE WHEN ? THEN ? ELSE turn_ended_at END, "
         "messaging_socket = COALESCE(?, messaging_socket), "
         "cmux_surface = COALESCE(?, cmux_surface) WHERE session_id = ?",
-        (now, prompt, now, ended, now, socket_path, cmux_surface, session_id),
+        (now, prompt, now, ended, now, turn_end, now, socket_path, cmux_surface, session_id),
     )
 
 

@@ -1124,12 +1124,12 @@ def test_orca_template_opens_tab_in_workspace_holding_cwd(tmp_path):
 
 
 @pytest.mark.parametrize("titles, want", [
-    (["stoner-dispatcher", "stoner-work", "stoner-work"],
+    (["stoner-dispatcher", "stoner-running", "stoner-running"],
      "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
-    (["stoner-dispatcher"], "new-workspace|--name|stoner-work|--cwd|/w|--focus|false|--command|{script}|"),
+    (["stoner-dispatcher", "stoner-work"], "new-workspace|--name|stoner-running|--cwd|/w|--focus|false|--command|{script}|"),
 ])
 def test_cmux_work_template_adds_tab_to_existing_stoner_work(tmp_path, titles, want):
-    """가짜 cmux 로: stoner-work workspace 가 있으면 첫 것에 탭 추가, 없으면 새 workspace."""
+    """가짜 cmux 로: 진행 중 workspace(stoner-running)가 있으면 첫 것에 탭 추가, 없으면 새 workspace."""
     import subprocess
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -1521,7 +1521,7 @@ def test_to_new_spawns_working_session_with_message_addressed_to_it(conn, disp, 
         store.set_setting(conn, "dispatcher_command", ingress.DISPATCHER_TEMPLATES["cmux"])
         store.approve_setting(conn, "dispatcher_command")
     send_cli(monkeypatch, capsys, "x", "--kind", "handoff", "--to", f"new:{root / 'repo'}", "--subject", "탭 이름 고치기")
-    assert spawned[-1][0] == ingress.WORK_TEMPLATES["cmux"] and "--name stoner-work " in spawned[-1][0]
+    assert spawned[-1][0] == ingress.WORK_TEMPLATES["cmux"] and "--name {workspace} " in spawned[-1][0]
     assert spawned[-1][4] == "탭 이름 고치기"  # --subject 가 본문 첫 줄보다 먼저
     assert spawned[-1][2] == str((root / "repo").resolve())
     # MCP send 도 같은 to 값
@@ -1554,7 +1554,7 @@ def test_to_new_refusals_leave_no_message(conn, disp, monkeypatch, capsys):
 
 
 def test_to_new_spawn_failure_rolls_back_message(conn, disp, monkeypatch, capsys):
-    def boom(tpl, sid, cwd, prompt=None, name=None):
+    def boom(tpl, sid, cwd, prompt=None, name=None, **kw):
         raise OSError("no such tool")
     monkeypatch.setattr(ingress, "spawn", boom)
     err = send_cli_fails(monkeypatch, capsys, "x", "--kind", "handoff", "--to", "new")

@@ -39,6 +39,9 @@ const WAIT_CLEAR_EVENTS: [&str; 5] = [
     "SessionEnd",
 ];
 
+// hook.py TURN_END_EVENTS: 턴이 끝난 이벤트 → agent_session.turn_ended_at (lanes.py)
+const TURN_END_EVENTS: [&str; 2] = ["Stop", "SessionEnd"];
+
 // Claude Stop 은 주입하지 않음 (hook.py INJECT_EVENTS 참고): async 라 출력이 대화에 안 들어가는데 '전달됨' 으로
 // 표시하면 깨우기 대기자가 그 메시지로 세션을 깨우지 않음
 fn inject_events(agent: &str) -> &'static [&'static str] {
@@ -431,6 +434,7 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         "UPDATE agent_session SET last_seen_at = ?, \
          last_prompt_at = CASE WHEN ? THEN ? ELSE last_prompt_at END, \
          ended_at = CASE WHEN ? THEN ? ELSE ended_at END, \
+         turn_ended_at = CASE WHEN ? THEN ? ELSE turn_ended_at END, \
          messaging_socket = COALESCE(?, messaging_socket), \
          cmux_surface = COALESCE(?, cmux_surface) WHERE session_id = ?",
         params![
@@ -438,6 +442,8 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             event == "UserPromptSubmit",
             now,
             event == "SessionEnd",
+            now,
+            TURN_END_EVENTS.contains(&event),
             now,
             std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok(),
             db::env_nonempty("CMUX_SURFACE_ID"),

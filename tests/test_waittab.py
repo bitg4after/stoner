@@ -11,17 +11,18 @@ NOW = 1_800_000_000.0
 
 
 class FakeCmux:
-    """cmux tree·move-surface·move-tab-to-new-workspace·rename-tab·close-workspace 만 흉내 냄."""
+    """cmux tree·move-surface·move-tab-to-new-workspace·rename-tab·close-workspace 와
+    레인용 new-workspace·rename-workspace·workspace-action pin·new-surface 만 흉내 냄."""
 
     def __init__(self, workspaces: dict[str, list[dict]], selected: str | None = None):
-        self.ws = {wid: {"title": title, "surfaces": surfaces} for wid, (title, surfaces) in workspaces.items()}
+        self.ws = {wid: {"title": title, "surfaces": surfaces, "pinned": False} for wid, (title, surfaces) in workspaces.items()}
         self.selected = selected
         self.calls: list[list[str]] = []
         self.n = 0
 
     def tree(self) -> str:
         return json.dumps({"windows": [{"id": "win1", "workspaces": [
-            {"id": wid, "title": w["title"], "selected": wid == self.selected,
+            {"id": wid, "title": w["title"], "selected": wid == self.selected, "pinned": w["pinned"],
              "panes": [{"surfaces": [{**s, "index_in_pane": i} for i, s in enumerate(w["surfaces"])]}] if w["surfaces"] else []}
             for wid, w in self.ws.items()]}]})
 
@@ -46,7 +47,17 @@ class FakeCmux:
             target.insert(int(opt.get("--index", len(target))), s)
         elif cmd[0] == "move-tab-to-new-workspace":
             self.n += 1
-            self.ws[f"new{self.n}"] = {"title": opt["--title"], "surfaces": [self._take(opt["--surface"])]}
+            self.ws[f"new{self.n}"] = {"title": opt["--title"], "surfaces": [self._take(opt["--surface"])], "pinned": False}
+        elif cmd[0] == "new-workspace":  # 빈 셸 탭 하나로 시작
+            self.n += 1
+            self.ws[f"new{self.n}"] = {"title": opt["--name"], "surfaces": [{"id": f"shell{self.n}"}], "pinned": False}
+        elif cmd[0] == "rename-workspace":
+            self.ws[opt["--workspace"]]["title"] = cmd[-1]
+        elif cmd[0] == "workspace-action" and opt["--action"] == "pin":
+            self.ws[opt["--workspace"]]["pinned"] = True
+        elif cmd[0] == "new-surface":
+            self.n += 1
+            self.ws[opt["--workspace"]]["surfaces"].append({"id": f"shell{self.n}"})
         elif cmd[0] == "rename-tab":
             for w in self.ws.values():
                 for s in w["surfaces"]:
@@ -85,11 +96,14 @@ def titles(fake, wid):
 
 
 def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0", "title": "a"}, {"id": "S1", "title": "b"},
+    """레인을 끈 예전 흐름: 대기 workspace 를 탭으로 만들고, 비면 닫음."""
+    with conn:
+        store.set_setting(conn, "lane_tabs", "off")
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0", "title": "a"}, {"id": "S1", "title": "b"},
                                            {"id": "S2", "title": "c"}])})
     use_cmux(monkeypatch, fake)
     assert waittab.mark(conn, SID, "permission", NOW)
-    assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "stoner-work")
+    assert row(conn) == ("permission", "cmux-move", "S1", "W", 1, "내 작업")
     assert fake.calls[-1][0] == "move-tab-to-new-workspace" and fake.ws["new1"]["title"] == "stoner-wait"
     assert titles(fake, "W") == ["S0", "S2"]
     moves = len(fake.calls)
@@ -102,7 +116,7 @@ def test_cmux_tab_moves_to_new_wait_workspace_and_back(conn, monkeypatch):
 
 
 def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "X"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "X"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "question", NOW)
     assert fake.calls[-1] == ["move-surface", "--surface", "S1", "--workspace", "WAIT", "--focus", "false"]
@@ -131,7 +145,7 @@ def test_cmux_only_tab_gets_title_prefix_instead(conn, monkeypatch):
 
 
 def test_cmux_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1", "selected_in_pane": True}])}, selected="W")
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1", "selected_in_pane": True}])}, selected="W")
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     assert row(conn)[1] == "none" and fake.calls == []
@@ -140,7 +154,7 @@ def test_cmux_tab_user_is_looking_at_is_left_alone(conn, monkeypatch):
 
 
 def test_tab_user_already_moved_is_not_pulled_back(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "MINE": ("내 자리", [])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "MINE": ("내 자리", [])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     fake.run(["cmux", "move-surface", "--surface", "S1", "--workspace", "MINE"])
@@ -150,12 +164,12 @@ def test_tab_user_already_moved_is_not_pulled_back(conn, monkeypatch):
 
 
 def test_origin_workspace_gone_recreates_it(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     del fake.ws["W"]
     waittab.clear(conn, SID)
-    assert any(w["title"] == "stoner-work" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
+    assert any(w["title"] == "내 작업" and [s["id"] for s in w["surfaces"]] == ["S1"] for w in fake.ws.values())
 
 
 class FakeHerdr:
@@ -234,6 +248,8 @@ def use_herdr(monkeypatch, fake: FakeHerdr, term="T1"):
 
 
 def test_herdr_tab_moves_to_wait_workspace_and_back(conn, monkeypatch):
+    with conn:
+        store.set_setting(conn, "lane_tabs", "off")  # 레인을 켜면 빈 대기 workspace 를 안 닫음 (test_lanes)
     fake = FakeHerdr({"w1": ("prod", [("schema", ["T0"]), ("my-work", ["T1"])])}, focused="w9")
     use_herdr(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
@@ -314,7 +330,7 @@ def test_write_title_only_to_tty_devices(tmp_path):
 
 
 def test_disabled_still_records_but_does_not_touch_tabs(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.ENABLED, "off")
@@ -376,7 +392,7 @@ def test_clear_events_match():
 
 def test_permission_request_only_records_and_notification_moves(conn, monkeypatch):
     """동기 PermissionRequest 는 기록만 (터미널 조회·이동이 권한 창을 늦추지 않게), 탭 옮기기는 async Notification 에서."""
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     looked = []
     real = adapters.terminal_of
@@ -394,7 +410,7 @@ def test_permission_request_only_records_and_notification_moves(conn, monkeypatc
 
 def test_late_notification_after_answer_is_ignored(conn, monkeypatch):
     """권한을 빨리 답해서 PostToolUse(풂)가 async Notification 보다 먼저 와도 다시 대기로 찍지 않음."""
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW, move=False, tool_use_id="toolu_A")
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse", tool_use_id="toolu_A")
@@ -419,7 +435,7 @@ def test_only_the_waited_tool_clears(conn):
 
 
 def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     real_run = fake.run
@@ -442,7 +458,7 @@ def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
 
 
 def test_restore_gives_up_after_tries(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None:
@@ -454,7 +470,7 @@ def test_restore_gives_up_after_tries(conn, monkeypatch):
 
 
 def test_restore_without_index_when_index_is_gone(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S2"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S2"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)  # index 2
     fake.ws["W"]["surfaces"].pop(0)  # 그 사이 탭이 닫혀 index 2 가 범위를 벗어남
@@ -482,7 +498,7 @@ def _focus(call):
 
 def test_restore_follows_tab_when_it_was_the_last_waiting_one(conn, monkeypatch):
     """대기 workspace 에서 그 탭을 보며 프롬프트로 답했고 남은 대기 탭이 없으면 화면이 되돌린 탭을 따라감."""
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "new1", "S1")
@@ -493,7 +509,7 @@ def test_restore_follows_tab_when_it_was_the_last_waiting_one(conn, monkeypatch)
 
 def test_answered_question_goes_to_next_waiting_tab(conn, monkeypatch):
     """기본(next): 질문에 답하면 대기 workspace 의 다음 대기 탭으로."""
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]),
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]),
                      "WAIT": ("stoner-wait", [{"id": "A"}, {"id": "B"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "question", NOW)
@@ -506,7 +522,7 @@ def test_answered_question_goes_to_next_waiting_tab(conn, monkeypatch):
 
 
 def test_next_waiting_tab_falls_back_to_previous_one(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)  # A, S1
     _viewing(fake, "WAIT", "S1")
@@ -515,7 +531,7 @@ def test_next_waiting_tab_falls_back_to_previous_one(conn, monkeypatch):
 
 
 def test_follow_setting_follows_restored_tab(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     with conn:
         store.set_setting(conn, waittab.AFTER, "follow")
@@ -529,7 +545,7 @@ def test_follow_setting_follows_restored_tab(conn, monkeypatch):
 def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypatch):
     """권한 승인은 도구가 끝날 때(PostToolUse) 풀림 → 보고 있어도 미루지 않고 바로 되돌리고 화면은 다음 대기 탭으로
     (미루면 세션이 stoner-wait 안에서 계속 일함)."""
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "WAIT", "S1")
@@ -541,7 +557,7 @@ def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypa
 
 
 def test_last_waiting_tab_follows_on_stop(conn, monkeypatch):
-    fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1"}])})
+    fake = FakeCmux({"W": ("내 작업", [{"id": "S0"}, {"id": "S1"}])})
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     _viewing(fake, "new1", "S1")

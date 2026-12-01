@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -244,6 +244,8 @@ _EN = {
     "한 회차만 (기다리지 않음)": "one round only (no waiting)",
     "상시 실행 중인 listen 을 다시 띄움 (업데이트 반영)": "restart the always-on listen (picks up updates)",
     "세션 역할 보기·맡기·내려놓기 (dispatcher)": "show, assign or release a session role (dispatcher)",
+    "작업 세션 상태 (선택 대기·진행 중·유휴·완료) 와 탭 레인 보기": "show working-session states (waiting, running, idle, done) and tab lanes",
+    "세션마다 판단층 입력(signals)과 결과를 JSON 으로": "print each session's judge input (signals) and result as JSON",
     "stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)":
         "close the terminal tab of a session stoner spawned (finished working sessions and old dispatchers, only while idle)",
     "세션 ID 또는 앞부분 (8자 이상)": "session ID or its prefix (8+ characters)",
@@ -721,6 +723,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
@@ -795,6 +798,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
+            else lanes.t if key in lanes.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
@@ -917,6 +921,8 @@ def main() -> None:
     role_p.add_argument("--session")
     role_p.add_argument("--force", action="store_true", help=t("살아 있는 dispatcher 가 있어도 넘겨받음 (옛 세션에 알림)"))
     role_p.add_argument("--principles", action="store_true", help=t("stoner 기본 dispatcher 원칙을 출력 (내 원칙 파일은 이 뒤에 이어 읽힘)"))
+    lanes_p = sub.add_parser("lanes", help=t("작업 세션 상태 (선택 대기·진행 중·유휴·완료) 와 탭 레인 보기"))
+    lanes_p.add_argument("--json", action="store_true", help=t("세션마다 판단층 입력(signals)과 결과를 JSON 으로"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
     close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     mv = sub.add_parser("move", help=t("cmux 탭·herdr pane 의 세션을 Orca 터미널로 옮김 (입력 대기 중인 세션만, 대화는 resume 으로 이어짐)"))
@@ -1184,6 +1190,9 @@ def main() -> None:
             ingress.role_main(args.action, args.role, args.session, args.force)
     elif args.command == "close":
         cmd_close(args)
+    elif args.command == "lanes":
+        conn = store.connect()
+        print(lanes.signals_json(conn, time.time()) if args.json else lanes.render(conn, time.time()))
     elif args.command == "move":
         cmd_move(args)
     elif args.command == "guard":

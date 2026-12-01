@@ -1,0 +1,151 @@
+# 작업 세션 상태 4가지와 탭 레인 v1 (lanes)
+
+작업 세션을 **선택 대기 · 진행 중 · 유휴 · 완료** 네 상태로 나누고, cmux 탭을 상태별 workspace 에 모은다.
+코드: `src/stoner/lanes.py`, `waittab.py`(선택 대기 탭), `failover.run`(감시기 회차), `tasks.py`·`top.py`(표시).
+
+## 왜
+
+2026-12-01 에 `stoner-work` 하나에 탭이 31개까지 쌓였다. 끝난 Q&A, 사용자가 직접 연 탭, 질문으로 끝나 자동 닫기에서 빠진 탭이 한데 섞였다.
+게다가 `stoner-wait` 로 옮긴 탭은 답한 뒤 **원래 자리(stoner-work)** 로 돌아가서 다시 섞였다 (`waittab._cmux_back` 이 옮기기 전 workspace 로만 되돌림).
+탭 위치로는 지금 일하는 중인지, 끝났는지, 다음 지시를 기다리는지 알 수 없었다.
+
+## 상태
+
+| 상태 | 코드 | 판단 근거 | cmux workspace |
+|---|---|---|---|
+| 선택 대기 | `wait` | 권한·질문 창(`session_wait` 열림) 또는 턴이 질문으로 끝난 글(`reason=ask-text`) | `stoner-wait` |
+| 진행 중 | `running` | 턴 진행 중: `last_prompt_at > turn_ended_at` | `stoner-running` |
+| 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `) |
+| 유휴 | `idle` | 그 밖. handoff 없이 직접 연 세션은 완료를 몰라서 늘 유휴 | `stoner-idle` |
+
+- 겹치면 위가 이김. 권한 창은 턴 안에서 뜨므로 선택 대기가 진행 중보다 위
+- 완료 보고 뒤 사용자가 그 탭에 다시 지시하면 진행 중 → 턴이 끝나면 다시 완료 (handoff 상태는 그대로라)
+- 완료 탭 닫기는 그대로 `work_close_sec` 뒤 `tabs.close_done`
+
+### 턴 기록
+
+- 시작: `UserPromptSubmit` → `agent_session.last_prompt_at` (전부터 있던 열). `--to new` 로 띄운 세션의 첫 프롬프트가 기록되기 전이면 `started_at`
+- 끝: `Stop`·`SessionEnd` → `agent_session.turn_ended_at` (새 열). Python `hook.py`·Rust `hook.rs` 모두 같은 UPDATE 에서 씀 (추가 쿼리 없음)
+- Esc 로 끊거나 API 오류(`StopFailure`)로 끝나면 Stop 이 안 옴 → 턴이 열린 채 `lane_stuck_sec`(600초) 동안 hook 이 없고 화면에 `esc to interrupt` 가 없으면 끝난 턴으로 봄. 오래 도는 도구는 화면으로 진행 중 유지
+
+### 질문으로 끝난 글 (`ask-text`)
+
+- 감시기 회차가, 턴이 끝나고 `lane_idle_after_sec` 동안 새 턴이 없고 마지막 assistant 글이 `?`·`？`·`까요` 로 끝나면 `waittab.mark(reason="ask-text")` — 탭은 waittab 이 `stoner-wait` 로 옮김
+- 레인이 관리하는 Claude 세션만 (Codex 는 대화 기록 형식이 달라 안 봄), 같은 턴에 한 번만 (그 턴 끝 뒤에 기록된 대기가 있으면 안 찍음)
+- 대화 기록을 못 읽으면 안 물은 것으로 봄. 풀림은 다른 대기와 같음 (`UserPromptSubmit` 등)
+- 할 일표 표시: `질문 글 대기`. 끄기: `lane_ask_text off`
+
+## 옮기기
+
+| 언제 | 누가 | 무엇 |
+|---|---|---|
+| 권한·질문 창이 뜸 | hook (`waittab.mark`, async Notification) | 바로 `stoner-wait` 로 |
+| 답함 | hook (`waittab.clear`) | 원래 자리가 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`)면 **원래 자리 대신 그때 상태의 레인으로** (턴이 열려 있으면 진행 중, 아니면 유휴·완료). 사용자 workspace 에서 온 탭은 예전처럼 원래 자리·순서로 |
+| 진행 중 ↔ 유휴·완료, ✓ 표시, 질문 글 | 감시기 회차 (`lanes.reconcile`, launchd 60초, `failover.run` 의 `close_done` 앞) | 아래 타이머 |
+
+출렁임 막기:
+
+- 진행 중 → 유휴: 턴이 끝나고 `lane_idle_after_sec`(30초) 동안 새 턴이 없을 때. 회차가 60초라 실제로는 30~90초 뒤
+- 유휴 → 진행 중: 턴이 `lane_running_after_sec`(10초) 넘게 이어질 때 — 짧은 한 턴은 안 옮김
+
+### 대상
+
+- 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`) 안 탭의 세션 (사용자가 그 안에서 직접 연 탭 포함)
+- 처음 자리 잡는 `--to new` 작업 세션 (`spawned_work`, `session_lane` 기록 없음). 한 번 자리 잡은 뒤 사용자가 다른 데로 옮기면 그 뒤로는 안 건드림
+- 지금 디스패처, `stoner-wait` 안 탭(waittab 이 맡음), 사용자 workspace 의 탭은 안 건드림
+- `session_lane(session_id, lane, at)`: 마지막으로 둔 상태 — 처음 자리 잡기·이름 표시를 한 번만 하려고 씀
+
+### workspace 고정
+
+- 회차마다 `stoner-running`·`stoner-wait`·`stoner-idle` 이 없으면 `new-workspace --focus false` 로 만들고 `workspace-action pin` 으로 고정 (사이드바 순서가 안 바뀌게)
+- 옛 `stoner-work` 가 있고 `stoner-idle` 이 없으면 이름만 `stoner-idle` 로 바꿈 → 안의 탭은 그 자리에서 유휴로 시작하고 진행 중인 것만 빠져나감
+- 직접 만든 게 아닌 workspace(이름을 바꾼 것·작업 세션 틀이 만든 것)는 처음 고정할 때 빈 셸 탭을 하나 더함 → 마지막 작업 탭이 나가도 workspace 가 안 사라짐
+- 레인을 켜면 빈 `stoner-wait` 도 닫지 않음 (cmux·herdr)
+- 새 작업 세션은 `stoner-running` 에 열림 (`ingress.WORK_TEMPLATES["cmux"]` 의 `{workspace}` = `lanes.spawn_workspace`, 레인을 끄면 예전처럼 `stoner-work`)
+
+## 판단층 (확장 자리)
+
+상태 판단은 나중에 가벼운 plugin 이나 외부 프로그램으로 바꿀 수 있게 따로 떼어 둠.
+
+```
+신호 모으기 signals()  ──Signals(값만, JSON 가능)──▶  판단 JUDGE(Signals) → "wait"|"running"|"idle"|"done"
+  DB·화면을 읽음                                       DB·터미널·시계를 안 봄 (기본: judge)
+마지막 글 ──▶ 질문 판단 ASKS(글) → bool (기본: asks_question)
+```
+
+- 쓰는 쪽(탭 옮기기·waittab 되돌리기·할 일표·`stoner lanes`)은 모두 `lanes.lane_for` → `JUDGE` 를 거침 → 판단만 바꾸면 전부 따라감
+- 판단기가 모르는 값을 내면 유휴로 봄 (탭이 엉뚱한 데로 안 가게). 옮기기·포커스·보고 있는 탭 보호는 판단층 밖에 있어서 판단기를 바꿔도 그대로
+- `stoner lanes --json`: 관리하는 세션마다 `signals`·`state` — 다른 판단기를 만들거나 기본 판단과 견줄 때 씀
+- 이번에 안 한 것: 설정으로 판단기를 고르는 로더 (예: `lane_judge = cmd:<프로그램>` 에 Signals JSON 을 stdin 으로 주고 상태 한 줄을 받음, 시간 넘김·오류면 기본 판단). 붙일 때 이 계약을 그대로 씀
+
+`Signals` v1 (`SIGNALS_VERSION`, 필드를 바꾸면 올림):
+
+| 필드 | 뜻 |
+|---|---|
+| `v` | 신호 버전 (1) |
+| `now` | 판단 시각 (epoch 초, 이하 시각 모두 같음) |
+| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`, 없으면 null |
+| `turn_started_at` | 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작), 없으면 null |
+| `turn_ended_at` | 마지막 Stop·SessionEnd, 없으면 null |
+| `last_seen_at` | 마지막 hook |
+| `handoff` | 넘겨받은 handoff: `open` · `completed`(모두 끝, 하나라도 completed) · `failed`(모두 실패·거절) · null(없음) |
+| `current` | 지금 레인 `running`·`idle`·`done`, 처음이거나 모르면 null (타이머 안 씀) |
+| `screen_busy` | 턴이 열린 채 `stuck_sec` 넘게 조용할 때만 본 화면의 작업 중 표시, 그 밖 null |
+| `idle_after_sec` · `running_after_sec` · `stuck_sec` | 설정값 |
+
+## 터미널별
+
+| 터미널 | 선택 대기 | 진행 중·유휴 | 완료 |
+|---|---|---|---|
+| cmux | `stoner-wait` 로 (전부터) | `move-surface --focus false` 로 레인 workspace 에 | `rename-tab` 으로 이름 앞 `✓ `/`✗ ` (다른 상태로 가면 뗌) |
+| herdr | 전부터 pane move. 답하면 원래 workspace 가 레인이면 레인으로 | `pane move --new-tab --workspace … --no-focus` (없으면 `--new-workspace --label`). 분할된 탭·보고 있는 탭은 안 옮김. 고정은 안 함 | `pane rename` 으로 `✓ `/`✗ ` |
+| Orca | 이름 앞 `⏳ ` (전부터) | 옮길 수 없음 → 진행 중이면 이름 앞 `▶ ` | `✓ `/`✗ ` |
+| 그 밖 (tty) | 창 제목 `⏳ ` (전부터) | 진행 중이면 `▶ ` | `✓ `/`✗ ` |
+
+- herdr·Orca·tty 는 cmux 밖에 있는 `spawned_work` 세션과 레인이 자리 잡은 세션만 봄
+
+## 표시 이름
+
+| 곳 | 전 | 후 |
+|---|---|---|
+| 할 일표 라벨 | 작업 중 · 사용자 응답 대기 · 끝남 · 최근 끝남 | **진행 중 · 선택 대기 · 완료 · 최근 완료**, 보기 전용 **유휴** 추가 |
+| 할 일 보기 상태 | 저장 상태 그대로 | `working` 인데 주인 세션 턴이 끝나고 조용하면 `idle` 로 보임 (일은 안 끝났는데 멈춘 세션). 턴 기록이 없는 세션은 그대로 |
+| 묶음 순서 | 선택 대기, 세션 끝남, 진행 중, … | 선택 대기, 세션 끝남, **유휴**, 진행 중, 리뷰, 다른 세션 대기 |
+| `stoner top` 배너 | 할 일 진행 n · 응답 대기 n | 할 일 진행 n · 선택 대기 n · 유휴 n |
+| `stoner lanes` (새) | - | 레인이 관리하는 살아 있는 세션의 상태 표 (`--json`: 판단층 입력과 결과) |
+
+- 저장값(`working`·`waiting-user`·`done`)·handoff 상태·JSON 키는 그대로. `shown_state` 에 `idle` 값이 더해짐
+
+## 설정 (`stoner config`)
+
+| 키 | 기본 | 뜻 |
+|---|---|---|
+| `lane_tabs` | `on` | off 면 진행 중·유휴 옮기기·✓ 표시·질문 글 안 함, 답한 탭은 원래 자리로, 새 작업 세션은 `stoner-work` 에 |
+| `lane_running_workspace` | `stoner-running` | 진행 중 탭 workspace |
+| `lane_idle_workspace` | `stoner-idle` | 유휴·완료 탭 workspace |
+| `wait_workspace` | `stoner-wait` | 그대로 |
+| `lane_idle_after_sec` | `30` | 턴이 끝나고 이만큼 새 턴이 없으면 유휴로 |
+| `lane_running_after_sec` | `10` | 유휴 탭의 턴이 이만큼 이어지면 진행 중으로 |
+| `lane_stuck_sec` | `600` | 턴이 열린 채 hook 이 이만큼 없고 화면도 작업 중이 아니면 끝난 턴 |
+| `lane_ask_text` | `on` | 질문으로 끝난 글을 선택 대기로 |
+| `lane_move_max` | `8` | 한 회차에 옮기는 탭 최대 수 |
+
+## 위험과 대책
+
+| 위험 | 대책 |
+|---|---|
+| 입력 중인 탭이 옮겨짐 | 보고 있는 탭(선택된 workspace 의 선택된 탭)은 안 옮김 — 다음 회차에 |
+| 포커스 뺏김 | 이동·workspace 만들기·셸 탭 더하기 모두 `--focus false` (테스트로 고정) |
+| 보던 workspace 의 탭 목록이 한꺼번에 바뀜 | 선택된 workspace 에서는 한 회차에 하나만, 전체는 `lane_move_max` |
+| hook 지연 | 턴 끝 기록은 기존 UPDATE 에 열 하나. 옮기기는 감시기에서만 (선택 대기는 전처럼 async hook) |
+| hook 과 감시기가 같은 탭을 동시에 옮김 | 둘 다 `waittab.lock`. 감시기는 대기 중인 세션·`stoner-wait` 안 탭을 건너뜀 |
+| 질문 글 오판 | 다음 프롬프트에 풀림. `lane_ask_text off` |
+| 직접 연 세션이 유휴에 쌓임 | 이번엔 표시만 (자동 닫기 안 함) |
+| 감시기가 안 돎 | 선택 대기는 hook 이라 영향 없음, 다음 회차에 따라잡음. `stoner lanes` 로 확인 |
+
+## 테스트
+
+- `tests/test_lanes.py`: 상태 우선순위 표, Esc 로 끊긴 턴, 타이머, hook 의 턴 끝 기록, **답한 탭이 원래 자리(stoner-work·stoner-idle) 대신 진행 중 레인으로 감** (이 변경 전 코드에서 실패하는 재현 테스트), 사용자 workspace 탭은 원래 자리로, `lane_tabs off`, herdr, 옛 workspace 이름 바꾸기·고정·셸 탭·`--focus false`, 진행 중 → 완료(✓) → 다시 진행 중, 보고 있는 탭·사용자 workspace 건너뜀, 처음 자리 잡기 한 번, `lane_move_max`, 질문 글 한 턴 한 번·못 읽으면 안 찍음, 할 일표 유휴
+- 판단층: `judge` 표 테스트 (DB 없이), Signals JSON 왕복, `JUDGE`·`ASKS` 교체, 모르는 결과는 유휴, 화면은 오래 조용한 열린 턴에서만 읽음
+- `tests/test_native_compare.py`: Rust·Python hook 의 `turn_ended_at` 기록 비교
+- 기존 `test_waittab.py` 의 원래 자리 되돌리기 테스트는 사용자 workspace(`내 작업`) 기준으로, 빈 대기 workspace 닫기는 `lane_tabs off` 로

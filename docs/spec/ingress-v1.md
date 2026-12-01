@@ -145,7 +145,7 @@ dispatcher 가 새 조사·새 작업을 사용자가 쓰던 세션에 넘기지
 
 - `stoner send --kind handoff --to new "..."` · `--to new:<cwd>` (MCP `send` 의 `to` 도 같은 값). 지금 dispatcher 역할을 맡은 세션만, `handoff` 만
 - stoner 가 새 세션 ID(UUID)를 만들고 메시지를 `session:<새 ID>` 로 기록한 같은 트랜잭션에서 작업 세션을 띄움. 띄우기 실패(OSError)면 기록도 되돌리고 오류. 출력에 기동 ID와 모델 정보
-- 틀: `dispatcher_command` 가 `preset:<도구>` 이거나 [기본 틀](#dispatcher-기동) 과 똑같으면 그 도구의 작업 세션 틀 (`stoner-dispatcher` → `stoner-work`, tmux 는 세션 이름이 겹치지 않게 `stoner-work-{session_id}`. cmux 는 `stoner-work` workspace 가 있으면 첫 것에 `cmux new-surface --workspace <id> --working-directory {cwd} --command {script} --focus false` 로 탭을 더하고, 없을 때만 `new-workspace --name stoner-work`). 사용자가 직접 쓴 틀이면 오류 (작업 세션 틀을 정할 수 없음 → `session:<ID>` 로 넘김). 승인 안 된 값·미설정도 오류
+- 틀: `dispatcher_command` 가 `preset:<도구>` 이거나 [기본 틀](#dispatcher-기동) 과 똑같으면 그 도구의 작업 세션 틀 (`stoner-dispatcher` → `stoner-work`, tmux 는 세션 이름이 겹치지 않게 `stoner-work-{session_id}`. cmux 는 `{workspace}` workspace 가 있으면 첫 것에 `cmux new-surface --workspace <id> --working-directory {cwd} --command {script} --focus false` 로 탭을 더하고, 없을 때만 `new-workspace --name {workspace}`. `{workspace}` 는 [레인](session-lanes-v1.md)을 켜면 `stoner-running`, 끄면 `stoner-work`). 사용자가 직접 쓴 틀이면 오류 (작업 세션 틀을 정할 수 없음 → `session:<ID>` 로 넘김). 승인 안 된 값·미설정도 오류
 - 첫 프롬프트는 짧은 작업 세션 안내 (`stoner inbox` 로 받은 메시지 처리, `stoner ack`, `stoner send --reply <id>` 로 회신)
 - 세션·탭 이름 = 넘긴 일: `--subject`, 없으면 본문 첫 줄 (40자에서 자름). `claude --name <이름>` (세션 목록·터미널 제목, 대화 기록 custom-title → `stoner status`·`who` 제목). 탭: herdr `--label`·Orca `--title` 은 `{name}`, cmux 는 `{script}` 가 자기 탭(`CMUX_SURFACE_ID`)을 `cmux rename-tab` (new-surface 에 제목 옵션이 없음). 안내문이 모든 작업 세션에 같아서 자동 제목이 다 'stoner handoff 작업 세션' 처럼 나오던 것을 막음
 - cwd 기본값은 작업 폴더(`store.work_root()`). `new:<cwd>` 는 작업 폴더 아래의 있는 폴더만

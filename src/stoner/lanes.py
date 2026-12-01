@@ -1,0 +1,494 @@
+"""작업 세션 상태 4가지와 탭 모으기 (lanes). 규격: docs/spec/session-lanes-v1.md
+
+상태 (위가 이김):
+  - 선택 대기 wait: 권한·질문 창이 떠 있거나 턴이 질문으로 끝난 글 (session_wait, waittab.py)
+  - 진행 중 running: 턴 진행 중 (last_prompt_at > turn_ended_at). Esc 로 끊어 Stop 이 안 오면
+    lane_stuck_sec 동안 hook 이 없고 화면도 작업 중이 아닐 때 끝난 턴으로 봄
+  - 완료 done: 턴 끝남 + 넘겨받은 handoff 가 모두 끝남 (completed·failed·declined)
+  - 유휴 idle: 그 밖 (handoff 없이 직접 연 세션은 완료를 몰라서 늘 여기)
+
+탭 자리 (lane_tabs=on): 진행 중 → stoner-running, 유휴·완료 → stoner-idle (완료는 탭 이름 앞 ✓, 실패만이면 ✗),
+선택 대기 → stoner-wait (waittab 이 hook 에서 바로 옮기고, 풀면 그때 상태 레인으로 되돌림).
+running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
+유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
+대상: 레인 workspace(옛 stoner-work 포함) 안 탭 + 처음 자리 잡는 --to new 작업 세션. 사용자가 다른 데로 옮긴 탭은 안 건드림.
+레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
+보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
+
+판단층은 따로 떼어 둠 (나중에 가벼운 plugin·외부 프로그램으로 바꿀 수 있게):
+  신호 모으기 signals() — DB·화면을 읽어 값만 든 Signals (JSON 으로 바꿀 수 있음, 버전 v)
+  판단 judge(Signals) → 상태 이름 — DB·터미널·시계를 안 보는 순수 함수. 쓰는 쪽은 모두 JUDGE 를 거침
+  질문 글 판단 asks_question(글) → bool — 같은 이유로 ASKS 를 거침
+"""
+import re
+import sqlite3
+from dataclasses import asdict, dataclass
+
+from stoner import adapters, i18n, store, waittab
+from stoner.proc import run
+
+_EN = {
+    "선택 대기": "waiting", "진행 중": "running", "유휴": "idle", "완료": "done",
+    "off 면 작업 세션 탭을 상태별 workspace 로 옮기지 않음 (기본 on)":
+        "off: do not move working-session tabs into per-state workspaces (default on)",
+    "진행 중 탭을 모을 workspace 이름 (기본 stoner-running)":
+        "workspace that collects running tabs (default stoner-running)",
+    "유휴·완료 탭을 모을 workspace 이름 (기본 stoner-idle)":
+        "workspace that collects idle and done tabs (default stoner-idle)",
+    "턴이 끝나고 이만큼 새 턴이 없으면 유휴로 옮김 (초, 기본 30)":
+        "move to idle when no new turn starts this many seconds after a turn ends (default 30)",
+    "유휴 탭의 턴이 이만큼 이어지면 진행 중으로 옮김 (초, 기본 10)":
+        "move an idle tab to running once its turn lasts this many seconds (default 10)",
+    "턴이 열린 채 hook 이 이만큼 없고 화면도 작업 중이 아니면 끝난 턴으로 봄 (초, 기본 600)":
+        "treat an open turn as ended after this many seconds without hooks when the screen is not busy (default 600)",
+    "off 면 질문으로 끝난 글을 선택 대기로 보지 않음 (기본 on)":
+        "off: do not treat a turn that ends with a question as waiting (default on)",
+    "한 회차에 옮기는 탭 최대 수 (기본 8)": "most tabs moved per round (default 8)",
+}
+t = i18n.translator(_EN)
+
+WAIT, RUNNING, IDLE, DONE = "wait", "running", "idle", "done"
+LABELS = {WAIT: "선택 대기", RUNNING: "진행 중", IDLE: "유휴", DONE: "완료"}
+ENABLED = "lane_tabs"
+RUNNING_WS, IDLE_WS = "lane_running_workspace", "lane_idle_workspace"
+SETTINGS = {
+    ENABLED: ("on", "off 면 작업 세션 탭을 상태별 workspace 로 옮기지 않음 (기본 on)"),
+    RUNNING_WS: ("stoner-running", "진행 중 탭을 모을 workspace 이름 (기본 stoner-running)"),
+    IDLE_WS: ("stoner-idle", "유휴·완료 탭을 모을 workspace 이름 (기본 stoner-idle)"),
+    "lane_idle_after_sec": ("30", "턴이 끝나고 이만큼 새 턴이 없으면 유휴로 옮김 (초, 기본 30)"),
+    "lane_running_after_sec": ("10", "유휴 탭의 턴이 이만큼 이어지면 진행 중으로 옮김 (초, 기본 10)"),
+    "lane_stuck_sec": ("600", "턴이 열린 채 hook 이 이만큼 없고 화면도 작업 중이 아니면 끝난 턴으로 봄 (초, 기본 600)"),
+    "lane_ask_text": ("on", "off 면 질문으로 끝난 글을 선택 대기로 보지 않음 (기본 on)"),
+    "lane_move_max": ("8", "한 회차에 옮기는 탭 최대 수 (기본 8)"),
+}
+LEGACY = "stoner-work"  # 예전 작업 세션 workspace → 처음 회차에 유휴 workspace 이름으로 바꿈
+DONE_MARK, FAILED_MARK, RUNNING_MARK = "✓ ", "✗ ", "▶ "
+MARKS = (DONE_MARK, FAILED_MARK, RUNNING_MARK)
+OPEN_STATES = ("submitted", "accepted", "working")
+ASK_REASON = "ask-text"
+QUESTION_END = re.compile(r"(\?|？|까요)[\s*_.)!]*$")  # tabs.QUESTION_END 와 같음
+TIMEOUT = 3
+
+
+def _on(conn, key: str) -> bool:
+    return store.get_setting(conn, key, SETTINGS[key][0]).strip().lower() not in ("off", "0", "false", "no")
+
+
+def enabled(conn) -> bool:
+    return _on(conn, ENABLED)
+
+
+def _num(conn, key: str) -> float:
+    raw = store.get_setting(conn, key, "")
+    try:
+        return max(0.0, float(raw)) if raw.strip() else float(SETTINGS[key][0])
+    except ValueError:
+        return float(SETTINGS[key][0])
+
+
+def names(conn) -> dict[str, str]:
+    """레인 → workspace 이름 (유휴·완료는 같은 곳)."""
+    run_ws = store.get_setting(conn, RUNNING_WS, "").strip() or SETTINGS[RUNNING_WS][0]
+    idle_ws = store.get_setting(conn, IDLE_WS, "").strip() or SETTINGS[IDLE_WS][0]
+    return {RUNNING: run_ws, IDLE: idle_ws, DONE: idle_ws}
+
+
+def spawn_workspace(conn) -> str:
+    """--to new 작업 세션을 열 cmux workspace (ingress.WORK_TEMPLATES)."""
+    return names(conn)[RUNNING] if enabled(conn) else LEGACY
+
+
+# ---------- 판단층 (순수 함수: 입력은 Signals 값뿐) ----------
+
+SIGNALS_VERSION = 1
+
+
+@dataclass(frozen=True)
+class Signals:
+    """판단층 입력. 값만 담아 asdict → JSON 으로 외부 판단기에 넘길 수 있음 (시각은 epoch 초).
+    필드를 바꾸면 SIGNALS_VERSION 을 올리고 docs/spec/session-lanes-v1.md 의 표도 고칠 것."""
+    v: int
+    now: float
+    wait_reason: str | None        # 열린 session_wait 의 reason (permission·question·ask-text), 없으면 None
+    turn_started_at: float | None  # 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작)
+    turn_ended_at: float | None    # 마지막 Stop·SessionEnd
+    last_seen_at: float            # 마지막 hook
+    handoff: str | None            # 넘겨받은 handoff: open | completed(모두 끝, 하나라도 completed) | failed(모두 실패·거절) | None(없음)
+    current: str | None            # 지금 레인 (running·idle·done), 모르거나 처음이면 None → 타이머 안 씀
+    screen_busy: bool | None       # 턴이 열린 채 stuck_sec 넘게 조용할 때만 본 화면 (작업 중 표시), 그 밖 None
+    idle_after_sec: float
+    running_after_sec: float
+    stuck_sec: float
+
+
+def judge(s: Signals) -> str:
+    """기본 판단: 선택 대기 > 진행 중 > 완료 > 유휴, 진행 중 ↔ 유휴는 타이머로 출렁임 막기."""
+    if s.wait_reason:
+        return WAIT
+    start, end = s.turn_started_at, s.turn_ended_at
+    if start and start > (end or 0) and (s.now - s.last_seen_at < s.stuck_sec or s.screen_busy):
+        if s.current in (IDLE, DONE) and s.now - start < s.running_after_sec:
+            return s.current
+        return RUNNING
+    if s.current == RUNNING:
+        ended = end if end and start and end >= start else s.last_seen_at  # Stop 이 안 온 턴은 마지막 hook 부터 셈
+        if s.now - ended < s.idle_after_sec:
+            return RUNNING
+    return DONE if s.handoff in ("completed", "failed") else IDLE
+
+
+def asks_question(text: str) -> bool:
+    """마지막 assistant 글이 사용자에게 묻는 글인지 (기본: ?·？·까요 로 끝남)."""
+    return bool(QUESTION_END.search(text.strip()))
+
+
+# 판단층 교체 자리: 같은 모양의 함수로 바꾸면 탭 옮기기·할 일표·stoner lanes 가 모두 그 판단을 씀
+JUDGE = judge
+ASKS = asks_question
+
+
+# ---------- 신호 모으기 ----------
+
+def _turn(conn, sid: str) -> tuple[float | None, float | None, float]:
+    """(턴 시작, 턴 끝, 마지막 hook). 띄운 작업 세션의 첫 프롬프트가 기록 전이면 시작 시각을 턴 시작으로."""
+    row = conn.execute(
+        "SELECT COALESCE(s.last_prompt_at, CASE WHEN w.session_id IS NOT NULL THEN s.started_at END), "
+        "s.turn_ended_at, s.last_seen_at FROM agent_session s LEFT JOIN spawned_work w USING (session_id) "
+        "WHERE s.session_id = ?", (sid,)).fetchone()
+    return (row[0], row[1], row[2] or 0.0) if row else (None, None, 0.0)
+
+
+def _handoff(conn, sid: str) -> str | None:
+    states = [r[0] for r in conn.execute(
+        "SELECT state FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?", (sid,))]
+    if not states:
+        return None
+    if any(s in OPEN_STATES for s in states):
+        return "open"
+    return "completed" if "completed" in states else "failed"
+
+
+def handoff_end(conn, sid: str) -> str | None:
+    """넘겨받은 handoff 가 모두 끝났으면 DONE_MARK(하나라도 completed) 또는 FAILED_MARK, 아니면 None."""
+    return {"completed": DONE_MARK, "failed": FAILED_MARK}.get(_handoff(conn, sid) or "")
+
+
+def signals(conn, sid: str, now: float, current: str | None = None, busy=None) -> Signals:
+    """판단층 입력을 모음. busy: 화면이 작업 중인지 보는 함수 — 턴이 열린 채 stuck_sec 넘게 조용할 때만 부름."""
+    row = conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
+    start, end, seen = _turn(conn, sid)
+    stuck = _num(conn, "lane_stuck_sec")
+    screen = bool(busy()) if busy is not None and start and start > (end or 0) and now - seen >= stuck else None
+    return Signals(v=SIGNALS_VERSION, now=now, wait_reason=(row[0] or "wait") if row else None,
+                   turn_started_at=start, turn_ended_at=end, last_seen_at=seen, handoff=_handoff(conn, sid),
+                   current=current, screen_busy=screen, idle_after_sec=_num(conn, "lane_idle_after_sec"),
+                   running_after_sec=_num(conn, "lane_running_after_sec"), stuck_sec=stuck)
+
+
+def lane_for(conn, sid: str, now: float, current: str | None = None, busy=None) -> str:
+    """그 세션 탭이 있어야 할 상태 (signals → JUDGE). current(지금 레인)를 주면 출렁임 막기 타이머를 적용.
+    판단기가 모르는 값을 내면 유휴로 봄 (탭을 엉뚱한 데로 옮기지 않게)."""
+    state = JUDGE(signals(conn, sid, now, current, busy))
+    return state if state in LABELS else IDLE
+
+
+def view_state(conn, sid: str | None, now: float) -> str | None:
+    """할 일표·top 용 상태 (화면은 안 봄, 타이머는 진행 중에서 나가는 쪽만). 턴 기록이 없으면 None (모르면 그대로 둠)."""
+    if not sid or not _turn(conn, sid)[0]:
+        return None
+    return lane_for(conn, sid, now, current=RUNNING)
+
+
+def restore_workspace(conn, sid: str, origin_title: str | None, now: float) -> str | None:
+    """선택 대기가 풀린 탭을 되돌릴 레인 workspace 이름. 원래 자리가 레인(옛 stoner-work 포함)이 아니면 None (원래 자리로)."""
+    if not enabled(conn):
+        return None
+    lanes = names(conn)
+    if origin_title not in (*lanes.values(), LEGACY):
+        return None
+    state = lane_for(conn, sid, now)
+    return lanes[state if state in lanes else IDLE]
+
+
+# ---------- 탭 이름 표시 ----------
+
+def strip_mark(title: str) -> str:
+    for mark in MARKS:
+        if title.startswith(mark):
+            return title[len(mark):]
+    return title
+
+
+def marked(conn, sid: str, title: str, state: str) -> str:
+    """레인 workspace 안 탭 이름: 완료면 ✓/✗ 를 붙이고 아니면 뗌."""
+    base = strip_mark(title)
+    mark = handoff_end(conn, sid) if state == DONE else None
+    return (mark or "") + base if base else title
+
+
+# ---------- 회차 ----------
+
+def _managed(conn, sid: str) -> bool:
+    """레인이 관리하는 세션: 이미 자리 잡은 적 있음 또는 아직 안 닫은 --to new 작업 세션."""
+    return conn.execute("SELECT 1 FROM session_lane WHERE session_id = ? UNION ALL "
+                        "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid, sid)).fetchone() is not None
+
+
+def _first(conn, sid: str) -> bool:
+    return conn.execute("SELECT 1 FROM spawned_work w WHERE session_id = ? AND closed_at IS NULL AND NOT EXISTS "
+                        "(SELECT 1 FROM session_lane l WHERE l.session_id = w.session_id)", (sid,)).fetchone() is not None
+
+
+def _note(conn, sid: str, lane: str, now: float) -> None:
+    with conn:
+        conn.execute("INSERT INTO session_lane (session_id, lane, at) VALUES (?, ?, ?) ON CONFLICT(session_id) "
+                     "DO UPDATE SET lane = excluded.lane, at = CASE WHEN lane = excluded.lane THEN at ELSE excluded.at END",
+                     (sid, lane, now))
+
+
+def _last(conn, sid: str) -> str | None:
+    row = conn.execute("SELECT lane FROM session_lane WHERE session_id = ?", (sid,)).fetchone()
+    return row[0] if row else None
+
+
+def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str, str]]:
+    """감시기 회차: 질문 글 기록, 탭을 상태 레인으로 옮기고 이름 표시. 옮긴 (세션 ID, 상태)."""
+    if not enabled(conn):
+        return []
+    from stoner import agents, ingress
+    live = agents.live_sessions() if live is None else live
+    ids = {sid: pid for sid, pid in store.live_ids(conn, live).items() if pid}
+    role = ingress.get_role(conn)
+    if role:
+        ids.pop(role.session_id, None)
+    if _on(conn, "lane_ask_text"):
+        for sid in ids:
+            waittab._safe(lambda sid=sid: ask_text(conn, sid, now))
+    moved: list[tuple[str, str]] = []
+    done: set[str] = set()
+    waittab._safe(lambda: waittab._locked(lambda: _cmux(conn, now, ids, moved, done)))
+    for sid, pid in ids.items():
+        if sid not in done and _managed(conn, sid):
+            waittab._safe(lambda sid=sid, pid=pid: _other(conn, sid, pid, now, moved))
+    return moved
+
+
+def ask_text(conn, sid: str, now: float) -> bool:
+    """턴이 질문으로 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 선택 대기(ask-text)로 기록 (탭 옮기기는 waittab).
+    레인이 관리하는 Claude 세션만, 같은 턴에 한 번만. 대화 기록을 못 읽으면 묻지 않은 것으로 봄 (탭이 옮겨지는 쪽만 틀리게)."""
+    from stoner import account, remote
+    start, end, _ = _turn(conn, sid)
+    if not end or (start and start > end) or now - end < _num(conn, "lane_idle_after_sec") or not _managed(conn, sid):
+        return False
+    row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if not row or row[0] != "claude":
+        return False
+    if conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND (cleared_at IS NULL OR since >= ?)",
+                    (sid, end)).fetchone():
+        return False
+    path = account.transcript_of(sid)
+    if not path or not ASKS(remote.last_assistant_text(path)):
+        return False
+    return waittab.mark(conn, sid, ASK_REASON, now)
+
+
+# ---------- cmux ----------
+
+def _cmux_run(exe: str, *args: str) -> str | None:
+    return run([exe, *args], timeout=TIMEOUT, env=adapters._cmux_env())
+
+
+def ensure(conn, exe: str, tree: list[dict]) -> list[dict]:
+    """레인·대기 workspace 를 미리 만들고 고정(pin). 옛 stoner-work 는 유휴 workspace 이름으로 바꿈.
+    직접 만든 게 아닌 workspace 는 처음 고정할 때 빈 셸 탭을 하나 더함 (마지막 탭이 나가도 workspace 가 남게)."""
+    lanes = names(conn)
+    wanted = list(dict.fromkeys([lanes[RUNNING], waittab.wait_workspace(conn), lanes[IDLE]]))
+    titles = {w.get("title") for w in tree}
+    created = set()
+    legacy = next((w for w in tree if w.get("title") == LEGACY), None)
+    renamed = bool(lanes[IDLE] not in titles and legacy and LEGACY not in wanted)
+    if renamed:
+        _cmux_run(exe, "rename-workspace", "--workspace", legacy["id"], lanes[IDLE])
+    changed = renamed
+    for name in wanted:
+        if name not in titles and not (renamed and name == lanes[IDLE]):
+            _cmux_run(exe, "new-workspace", "--name", name, "--focus", "false")
+            created.add(name)
+            changed = True
+    if changed:
+        tree = waittab._tree(exe) or tree
+    for name in wanted:
+        ws = next((w for w in tree if w.get("title") == name), None)
+        if ws and not ws.get("pinned"):
+            _cmux_run(exe, "workspace-action", "--workspace", ws["id"], "--action", "pin")
+            if name not in created:
+                _cmux_run(exe, "new-surface", "--workspace", ws["id"], "--focus", "false")
+            changed = True
+    return (waittab._tree(exe) or tree) if changed else tree
+
+
+def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, str]:
+    """cmux surface ID → 세션 ID. 프로세스 tty 로 맞추고 (adapters.cmux_surface_of 와 같은 기준),
+    tty 가 없는 탭(--command 로 띄운 탭)은 기록된 surface 가 그 탭인 세션만 프로세스 환경으로 확인."""
+    surfaces = [s for ws in tree for s in waittab._surfaces(ws)]
+    by_pid = {pid: sid for sid, pid in ids.items()}
+    out = run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in by_pid)], timeout=5) if by_pid else ""
+    tty_sid = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in by_pid and not parts[1].startswith("?"):
+            tty_sid[parts[1]] = by_pid[int(parts[0])]
+    found = {s["id"]: tty_sid[s["tty"]] for s in surfaces if s.get("id") and s.get("tty") in tty_sid}
+    bare = {s["id"] for s in surfaces if s.get("id") and not s.get("tty")}
+    for sid, pid in ids.items():
+        row = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+        surface = row[0] if row else None
+        if surface in bare and sid not in found.values() and adapters._process_env(pid).get("CMUX_SURFACE_ID") == surface:
+            found[surface] = sid
+    return found
+
+
+def _busy(surface: str):
+    def check() -> bool:
+        from stoner import remote, watchdog
+        scr = remote._screen(adapters.Term("cmux", surface)).lower()
+        return any(m in scr for m in watchdog.BUSY_MARKS)
+    return check
+
+
+def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None:
+    exe = adapters.cmux_cli()
+    tree = waittab._tree(exe) if exe else []
+    if not tree:
+        return
+    tree = ensure(conn, exe, tree)
+    owner = surface_sessions(conn, tree, ids)
+    lanes = names(conn)
+    at_lane = {lanes[RUNNING]: RUNNING, lanes[IDLE]: IDLE, LEGACY: IDLE}
+    ws_id = {w.get("title"): w["id"] for w in reversed(tree)}  # 같은 이름이 여럿이면 첫 것
+    wait_ws = waittab.wait_workspace(conn)
+    budget = int(_num(conn, "lane_move_max"))
+    selected_moved = False
+    for ws in tree:
+        title = ws.get("title")
+        for s in waittab._surfaces(ws):
+            sid = owner.get(s.get("id"))
+            if not sid:
+                continue
+            done.add(sid)
+            if title == wait_ws or waittab.waiting(conn, sid):
+                continue  # 선택 대기는 waittab 이 맡음
+            current = at_lane.get(title)
+            if current is None and not _first(conn, sid):
+                continue  # 사용자가 다른 데로 옮긴 탭·사용자 workspace 의 탭
+            last = _last(conn, sid)
+            state = lane_for(conn, sid, now, current=last if current == IDLE and last in (IDLE, DONE) else current,
+                             busy=_busy(s["id"]))
+            if state == WAIT:
+                continue
+            target = lanes[state]
+            if title != target:
+                viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
+                if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
+                    continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
+                _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
+                budget -= 1
+                selected_moved |= bool(ws.get("selected"))
+                moved.append((sid, state))
+                waittab._log(f"lane {sid[:8]} surface={s['id']} {title} -> {target} ({state})")
+            name = s.get("title") or ""
+            want = marked(conn, sid, name, state)
+            if want != name:
+                _cmux_run(exe, "rename-tab", "--surface", s["id"], "--", want)
+            _note(conn, sid, state, now)
+
+
+# ---------- herdr · Orca · 그 밖 ----------
+
+def _other(conn, sid: str, pid: int, now: float, moved: list) -> None:
+    """cmux 밖 세션: herdr 는 workspace 로 옮기고, Orca·tty 는 옮길 수 없어 이름 앞 표시만 (▶ 진행 중 · ✓/✗ 완료)."""
+    if waittab.waiting(conn, sid):
+        return  # 이름 표시는 waittab 이 맡음
+    term = adapters.terminal_of(pid, sid)
+    if term and term.kind == "cmux":
+        return
+    last = _last(conn, sid)
+    state = lane_for(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None)
+    if state == WAIT:
+        return
+    title = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    base = (title[0] if title else None) or sid[:8]
+    if term and term.kind == "herdr":
+        _herdr(conn, sid, term.id, state, base, now, moved)
+        return
+    if state == last:
+        return
+    mark = RUNNING_MARK if state == RUNNING else handoff_end(conn, sid) if state == DONE else ""
+    if term and term.kind == "orca":
+        run(["orca", "terminal", "rename", "--terminal", term.id, *(["--title", mark + base] if mark else [])],
+            timeout=TIMEOUT)
+    elif term is None and (tty := waittab._tty(pid)):
+        waittab._write_title(tty, mark + base)
+    _note(conn, sid, state, now)
+
+
+def _herdr(conn, sid: str, pane_id: str, state: str, base: str, now: float, moved: list) -> None:
+    hstate = waittab._herdr_state()
+    pane = next((x for x in hstate[2] if x.get("pane_id") == pane_id), None) if hstate else None
+    if not pane:
+        return
+    workspaces, tabs, _ = hstate
+    ws = next((w for w in workspaces if w.get("workspace_id") == pane.get("workspace_id")), None)
+    tab = next((x for x in tabs if x.get("tab_id") == pane.get("tab_id")), None)
+    lanes = names(conn)
+    label = ws.get("label") if ws else None
+    if not ws or not tab or label == waittab.wait_workspace(conn):
+        return
+    if label not in (lanes[RUNNING], lanes[IDLE], LEGACY) and not _first(conn, sid):
+        return
+    target = lanes[state]
+    if label != target and tab.get("pane_count", 1) <= 1 and not waittab._herdr_viewing(ws, pane):
+        dest = next((w for w in workspaces if w.get("label") == target), None)
+        args = ["--new-tab", "--workspace", dest["workspace_id"]] if dest else ["--new-workspace", "--label", target]
+        run(["herdr", "pane", "move", pane_id, *args, "--no-focus"], timeout=TIMEOUT)
+        moved.append((sid, state))
+        waittab._log(f"lane {sid[:8]} herdr pane={pane_id} {label} -> {target} ({state})")
+    if state != _last(conn, sid):
+        mark = handoff_end(conn, sid) if state == DONE else None
+        # 옮기면 pane ID 가 바뀔 수 있어 terminal_id 로 다시 찾음
+        fresh = waittab._herdr_state()
+        now_pane = next((x for x in fresh[2] if x.get("terminal_id") == pane.get("terminal_id")), None) if fresh else None
+        target_pane = (now_pane or pane)["pane_id"]
+        run(["herdr", "pane", "rename", target_pane, *([mark + base] if mark else ["--clear"])], timeout=TIMEOUT)
+    _note(conn, sid, state, now)
+
+
+# ---------- stoner lanes ----------
+
+def rows(conn, now: float, live=None) -> list[tuple[str, str, str]]:
+    """(세션 ID, 이름, 상태) — 살아 있는 세션 가운데 레인이 관리하는 것 (stoner lanes)."""
+    from stoner import agents
+    live = agents.live_sessions() if live is None else live
+    out = []
+    for sid in store.live_ids(conn, live):
+        if _managed(conn, sid):
+            title = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+            out.append((sid, (title[0] if title else None) or "", lane_for(conn, sid, now, current=_last(conn, sid))))
+    order = (WAIT, RUNNING, IDLE, DONE)
+    return sorted(out, key=lambda r: (order.index(r[2]), r[1]))
+
+
+def signals_json(conn, now: float, live=None) -> str:
+    """stoner lanes --json: 관리하는 세션마다 판단층 입력(Signals)과 판단 결과 — 다른 판단기를 만들거나 견줄 때 씀."""
+    import json
+    out = []
+    for sid, title, state in rows(conn, now, live):
+        last = _last(conn, sid)
+        out.append({"session_id": sid, "title": title, "state": state,
+                    "signals": asdict(signals(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None))})
+    return json.dumps(out, ensure_ascii=False, indent=1)
+
+
+def render(conn, now: float, live=None) -> str:
+    lines = [f"{t(LABELS[state]):<6} {sid[:8]}  {title}" for sid, title, state in rows(conn, now, live)]
+    return "\n".join(lines) if lines else "-"

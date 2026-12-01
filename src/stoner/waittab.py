@@ -13,6 +13,9 @@
     분할된 탭의 pane·workspace 에 하나뿐인 탭·사용자가 보고 있는 탭은 옮기지 않고 pane 이름 앞에 ⏳
   - Orca: 터미널을 옮길 수 없어 탭 제목 앞에 ⏳ (지울 때 자동 제목으로)
   - 그 밖의 터미널: 그 세션 tty 에 창 제목(OSC 2)을 ⏳ 붙여 씀, 지울 때 세션 제목으로 되돌림
+레인(lanes.py, lane_tabs=on): 원래 자리가 레인 workspace(stoner-running·stoner-idle, 옛 stoner-work)면 원래 자리 대신
+그때 상태의 레인으로 되돌림 (답한 뒤 진행 중 탭이 유휴 탭과 섞이지 않게). 대기 workspace 는 미리 만들어 고정하고 비어도 안 닫음.
+질문으로 끝난 글(reason=ask-text)도 감시기 회차가 여기로 기록함 (lanes.ask_text).
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
 import json
@@ -205,7 +208,7 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
              old_title: str | None, *, event: str | None = None) -> bool:
     """되돌렸거나 되돌릴 게 없으면 True, 다시 시도해야 하면 False."""
     if mode == "cmux-move":
-        result = _cmux_back(conn, target, origin, index, old_title)
+        result = _cmux_back(conn, target, origin, index, old_title, session_id)
         _log(f"back {session_id[:8]} surface={target} origin={origin} event={event} -> {result}")
         return result
     elif mode == "cmux-title":
@@ -215,7 +218,7 @@ def _restore(conn, session_id: str, mode: str, target: str, origin: str | None, 
                 ["tab-action", "--tab", target, "--action", "clear-name"]
             run([exe, *args], timeout=TIMEOUT, env=adapters._cmux_env())
     elif mode == "herdr-move":
-        result = _herdr_back(conn, target, origin, old_title)
+        result = _herdr_back(conn, target, origin, old_title, session_id)
         _log(f"back {session_id[:8]} herdr terminal={target} origin={origin} event={event} -> {result}")
         return result
     elif mode == "herdr-title":
@@ -279,6 +282,9 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
     index = s.get("index_in_pane", s.get("index"))
     _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title"))
     _log(f"move {session_id[:8]} surface={surface} ({s.get('title') or ''}) from={ws.get('id')} ({ws.get('title') or ''})")
+    from stoner import lanes
+    if lanes.enabled(conn) and not any(w.get("title") == name for w in workspaces):
+        workspaces = lanes.ensure(conn, exe, workspaces)  # 대기 workspace 를 미리 만들어 고정 (비어도 남게)
     target = next((w for w in workspaces if w.get("title") == name), None)
     if target:
         _cmux(exe, "move-surface", "--surface", surface, "--workspace", target["id"], "--focus", "false")
@@ -286,7 +292,10 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _cmux(exe, "move-tab-to-new-workspace", "--surface", surface, "--title", name, "--focus", "false")
 
 
-def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin_title: str | None) -> bool:
+def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin_title: str | None,
+               session_id: str | None = None) -> bool:
+    """원래 자리가 레인 workspace(옛 stoner-work 포함)면 원래 자리 대신 지금 상태의 레인으로 (lanes.restore_workspace)."""
+    from stoner import lanes
     exe = adapters.cmux_cli()
     if not exe:
         return False
@@ -308,7 +317,13 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
         at = s.get("index_in_pane", s.get("index")) or 0
         nxt = next((x for x in _surfaces(here)[at + 1:] if x.get("id") != surface), rest[-1])
     focus = "true" if viewing and nxt is None else "false"
-    if origin and any(w.get("id") == origin for w in workspaces):
+    lane = lanes.restore_workspace(conn, session_id, origin_title, time.time()) if session_id else None
+    if lane:
+        workspaces = lanes.ensure(conn, exe, workspaces)
+        dest = next((w for w in workspaces if w.get("title") == lane), None)
+        tries = [["move-surface", "--surface", surface, "--workspace", dest["id"], "--focus", focus]] if dest else \
+            [["move-tab-to-new-workspace", "--surface", surface, "--title", lane, "--focus", focus]]
+    elif origin and any(w.get("id") == origin for w in workspaces):
         base = ["move-surface", "--surface", surface, "--workspace", origin, "--focus", focus]
         tries = [base + ["--index", str(index)], base] if index is not None else [base]
     else:  # 원래 workspace 가 없어짐 → 같은 이름으로 새로
@@ -319,7 +334,7 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
         after_move = locate(now_tree, surface)
         if after_move and after_move[0].get("id") != here.get("id"):
             left = next((w for w in now_tree if w.get("id") == here.get("id")), None)
-            if left is not None and not _surfaces(left):
+            if left is not None and not _surfaces(left) and not lanes.enabled(conn):
                 _cmux(exe, "close-workspace", "--workspace", here["id"])  # 비었으면 정리 (실행 중 프로세스가 있으면 cmux 가 거부)
             elif nxt is not None:
                 _cmux(exe, "focus-panel", "--panel", nxt["id"], "--workspace", here["id"])
@@ -392,7 +407,9 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
              "--no-focus"], timeout=TIMEOUT)
 
 
-def _herdr_back(conn, terminal: str, origin: str | None, label: str | None) -> bool:
+def _herdr_back(conn, terminal: str, origin: str | None, label: str | None, session_id: str | None = None) -> bool:
+    """원래 workspace 가 레인 workspace 면 원래 자리 대신 지금 상태의 레인으로 (lanes.restore_workspace)."""
+    from stoner import lanes
     state = _herdr_state()
     if not state:
         return False
@@ -413,13 +430,20 @@ def _herdr_back(conn, terminal: str, origin: str | None, label: str | None) -> b
     focus = "--focus" if viewing and nxt is None else "--no-focus"
     # herdr 가 붙인 자동 이름("3 · prod › claude › …")은 되돌릴 때 고정하지 않음 (그대로 두면 자동으로 다시 붙음)
     keep = label if label and not HERDR_AUTO_LABEL.match(label) else None
-    if origin and any(w.get("workspace_id") == origin for w in workspaces):
+    origin_label = next((w.get("label") for w in workspaces if w.get("workspace_id") == origin), None)
+    lane = lanes.restore_workspace(conn, session_id, origin_label, time.time()) if session_id else None
+    dest = next((w for w in workspaces if w.get("label") == lane), None) if lane else None
+    if lane and dest:
+        args = ["--new-tab", "--workspace", dest["workspace_id"], *(["--label", keep] if keep else [])]
+    elif lane:
+        args = ["--new-workspace", "--label", lane, *(["--tab-label", keep] if keep else [])]
+    elif origin and any(w.get("workspace_id") == origin for w in workspaces):
         args = ["--new-tab", "--workspace", origin, *(["--label", keep] if keep else [])]
     else:  # 원래 workspace 가 없어짐 → 새로
         args = ["--new-workspace", "--label", "stoner", *(["--tab-label", keep] if keep else [])]
     if not _herdr("pane", "move", pane["pane_id"], *args, focus):
         return False
-    if not rest:
+    if not rest and not lanes.enabled(conn):
         run(["herdr", "workspace", "close", here["workspace_id"]], timeout=TIMEOUT)  # 비었으면 정리
     elif nxt is not None:
         run(["herdr", "tab", "focus", nxt["tab_id"]], timeout=TIMEOUT)
