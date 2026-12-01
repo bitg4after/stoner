@@ -4,7 +4,7 @@ import getpass
 import json
 import sqlite3
 
-from stoner import i18n, mailbox, store
+from stoner import i18n, mailbox, store, tags
 from stoner.classify import BASE_BRANCHES
 from stoner.git_scan import local_state
 from stoner.snapshot import Row, Snapshot
@@ -94,6 +94,9 @@ def sync(conn: sqlite3.Connection, snap: Snapshot) -> dict[str, int]:
                 "last_seen_at = excluded.last_seen_at, is_base = excluded.is_base, removed_at = NULL",
                 (*values, path, now))
             event(uid, "worktree_added", f"worktree 생성 {wt.repo}:{wt.branch or wt.path.name}", {"path": path})
+        if not is_base:  # 자동 태그: 레포·브랜치 종류·주제·PR 번호. 없을 때만 붙고 뗀 태그는 다시 안 붙음
+            tags.add_auto(conn, uid, tags.for_branch(wt.repo, wt.branch, wt.ticket_key)
+                          + tags.for_prs(pr.number for pr in row.prs), now, "branch")
 
         for pr in row.prs:
             old = prev_prs.get(pr.url)
