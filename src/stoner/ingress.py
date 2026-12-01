@@ -723,6 +723,8 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
                                              "위험 작업은 바로 거부). 끄기: /away off", min=minutes) if on
                           else t("자리 비움 꺼짐 — 권한 확인은 컴퓨터 화면에서 (6초 넘게 그대로면 여기로 알림). 켜기: /away on"))
         if name == "pending":  # 열린 확인 창 + 만료된 버튼 다시 받기 (디스패처를 거치지 않음, remote.py)
+            from stoner import batch
+            batch.repost()  # 2건 이상이면 묶음 승인 글도 승인 전용 대화 맨 아래에 다시 (batch.py)
             return Routed("command", reply=remote.pending(conn, now))
         if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
             from stoner import grant
@@ -1575,6 +1577,11 @@ def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> No
         userrun.flush(conn, ch, now, log)
     except Exception as e:  # 여기서 문제가 나도 회신·감시는 계속
         log(f"run flush error: {type(e).__name__}: {e}")
+    from stoner import batch
+    try:  # 묶음 승인: 줄 선 실행 시작·처리한 항목 글 고치기·묶음 글 (batch.py)
+        batch.flush(conn, ch, now, log)
+    except Exception as e:
+        log(f"batch flush error: {type(e).__name__}: {e}")
 
 
 def bug_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
