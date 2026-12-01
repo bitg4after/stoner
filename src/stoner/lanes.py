@@ -14,9 +14,15 @@ running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 
 대상: 레인 workspace(옛 stoner-work 포함) 안 탭 + 처음 자리 잡는 --to new 작업 세션. 사용자가 다른 데로 옮긴 탭은 안 건드림.
 레인 workspace 는 미리 만들어 고정(pin)하고 빈 셸 탭을 하나 두어 비어도 없어지지 않게 함.
 보고 있는 탭은 옮기지 않음, 이동은 모두 포커스 없이. 실패는 무시 (다음 회차에 다시).
+
+판단층은 따로 떼어 둠 (나중에 가벼운 plugin·외부 프로그램으로 바꿀 수 있게):
+  신호 모으기 signals() — DB·화면을 읽어 값만 든 Signals (JSON 으로 바꿀 수 있음, 버전 v)
+  판단 judge(Signals) → 상태 이름 — DB·터미널·시계를 안 보는 순수 함수. 쓰는 쪽은 모두 JUDGE 를 거침
+  질문 글 판단 asks_question(글) → bool — 같은 이유로 ASKS 를 거침
 """
 import re
 import sqlite3
+from dataclasses import asdict, dataclass
 
 from stoner import adapters, i18n, store, waittab
 from stoner.proc import run
@@ -92,7 +98,56 @@ def spawn_workspace(conn) -> str:
     return names(conn)[RUNNING] if enabled(conn) else LEGACY
 
 
-# ---------- 상태 ----------
+# ---------- 판단층 (순수 함수: 입력은 Signals 값뿐) ----------
+
+SIGNALS_VERSION = 1
+
+
+@dataclass(frozen=True)
+class Signals:
+    """판단층 입력. 값만 담아 asdict → JSON 으로 외부 판단기에 넘길 수 있음 (시각은 epoch 초).
+    필드를 바꾸면 SIGNALS_VERSION 을 올리고 docs/spec/session-lanes-v1.md 의 표도 고칠 것."""
+    v: int
+    now: float
+    wait_reason: str | None        # 열린 session_wait 의 reason (permission·question·ask-text), 없으면 None
+    turn_started_at: float | None  # 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작)
+    turn_ended_at: float | None    # 마지막 Stop·SessionEnd
+    last_seen_at: float            # 마지막 hook
+    handoff: str | None            # 넘겨받은 handoff: open | completed(모두 끝, 하나라도 completed) | failed(모두 실패·거절) | None(없음)
+    current: str | None            # 지금 레인 (running·idle·done), 모르거나 처음이면 None → 타이머 안 씀
+    screen_busy: bool | None       # 턴이 열린 채 stuck_sec 넘게 조용할 때만 본 화면 (작업 중 표시), 그 밖 None
+    idle_after_sec: float
+    running_after_sec: float
+    stuck_sec: float
+
+
+def judge(s: Signals) -> str:
+    """기본 판단: 선택 대기 > 진행 중 > 완료 > 유휴, 진행 중 ↔ 유휴는 타이머로 출렁임 막기."""
+    if s.wait_reason:
+        return WAIT
+    start, end = s.turn_started_at, s.turn_ended_at
+    if start and start > (end or 0) and (s.now - s.last_seen_at < s.stuck_sec or s.screen_busy):
+        if s.current in (IDLE, DONE) and s.now - start < s.running_after_sec:
+            return s.current
+        return RUNNING
+    if s.current == RUNNING:
+        ended = end if end and start and end >= start else s.last_seen_at  # Stop 이 안 온 턴은 마지막 hook 부터 셈
+        if s.now - ended < s.idle_after_sec:
+            return RUNNING
+    return DONE if s.handoff in ("completed", "failed") else IDLE
+
+
+def asks_question(text: str) -> bool:
+    """마지막 assistant 글이 사용자에게 묻는 글인지 (기본: ?·？·까요 로 끝남)."""
+    return bool(QUESTION_END.search(text.strip()))
+
+
+# 판단층 교체 자리: 같은 모양의 함수로 바꾸면 탭 옮기기·할 일표·stoner lanes 가 모두 그 판단을 씀
+JUDGE = judge
+ASKS = asks_question
+
+
+# ---------- 신호 모으기 ----------
 
 def _turn(conn, sid: str) -> tuple[float | None, float | None, float]:
     """(턴 시작, 턴 끝, 마지막 hook). 띄운 작업 세션의 첫 프롬프트가 기록 전이면 시작 시각을 턴 시작으로."""
@@ -103,30 +158,38 @@ def _turn(conn, sid: str) -> tuple[float | None, float | None, float]:
     return (row[0], row[1], row[2] or 0.0) if row else (None, None, 0.0)
 
 
-def handoff_end(conn, sid: str) -> str | None:
-    """넘겨받은 handoff 가 모두 끝났으면 DONE_MARK(하나라도 completed) 또는 FAILED_MARK, 아니면 None."""
+def _handoff(conn, sid: str) -> str | None:
     states = [r[0] for r in conn.execute(
         "SELECT state FROM message WHERE kind = 'handoff' AND to_type = 'session' AND to_value = ?", (sid,))]
-    if not states or any(s in OPEN_STATES for s in states):
+    if not states:
         return None
-    return DONE_MARK if "completed" in states else FAILED_MARK
+    if any(s in OPEN_STATES for s in states):
+        return "open"
+    return "completed" if "completed" in states else "failed"
+
+
+def handoff_end(conn, sid: str) -> str | None:
+    """넘겨받은 handoff 가 모두 끝났으면 DONE_MARK(하나라도 completed) 또는 FAILED_MARK, 아니면 None."""
+    return {"completed": DONE_MARK, "failed": FAILED_MARK}.get(_handoff(conn, sid) or "")
+
+
+def signals(conn, sid: str, now: float, current: str | None = None, busy=None) -> Signals:
+    """판단층 입력을 모음. busy: 화면이 작업 중인지 보는 함수 — 턴이 열린 채 stuck_sec 넘게 조용할 때만 부름."""
+    row = conn.execute("SELECT reason FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
+    start, end, seen = _turn(conn, sid)
+    stuck = _num(conn, "lane_stuck_sec")
+    screen = bool(busy()) if busy is not None and start and start > (end or 0) and now - seen >= stuck else None
+    return Signals(v=SIGNALS_VERSION, now=now, wait_reason=(row[0] or "wait") if row else None,
+                   turn_started_at=start, turn_ended_at=end, last_seen_at=seen, handoff=_handoff(conn, sid),
+                   current=current, screen_busy=screen, idle_after_sec=_num(conn, "lane_idle_after_sec"),
+                   running_after_sec=_num(conn, "lane_running_after_sec"), stuck_sec=stuck)
 
 
 def lane_for(conn, sid: str, now: float, current: str | None = None, busy=None) -> str:
-    """그 세션 탭이 있어야 할 상태. current(지금 레인 RUNNING·IDLE·DONE)를 주면 출렁임 막기 타이머를 적용.
-    busy: 화면이 작업 중인지 보는 함수 (턴이 열린 채 오래 조용할 때만 부름)."""
-    if waittab.waiting(conn, sid):
-        return WAIT
-    start, end, seen = _turn(conn, sid)
-    if start and start > (end or 0) and (now - seen < _num(conn, "lane_stuck_sec") or (busy is not None and busy())):
-        if current in (IDLE, DONE) and now - start < _num(conn, "lane_running_after_sec"):
-            return current
-        return RUNNING
-    if current == RUNNING:
-        ended = end if end and start and end >= start else seen  # Stop 이 안 온 턴은 마지막 hook 부터 셈
-        if now - ended < _num(conn, "lane_idle_after_sec"):
-            return RUNNING
-    return DONE if handoff_end(conn, sid) else IDLE
+    """그 세션 탭이 있어야 할 상태 (signals → JUDGE). current(지금 레인)를 주면 출렁임 막기 타이머를 적용.
+    판단기가 모르는 값을 내면 유휴로 봄 (탭을 엉뚱한 데로 옮기지 않게)."""
+    state = JUDGE(signals(conn, sid, now, current, busy))
+    return state if state in LABELS else IDLE
 
 
 def view_state(conn, sid: str | None, now: float) -> str | None:
@@ -224,7 +287,7 @@ def ask_text(conn, sid: str, now: float) -> bool:
                     (sid, end)).fetchone():
         return False
     path = account.transcript_of(sid)
-    if not path or not QUESTION_END.search(remote.last_assistant_text(path).strip()):
+    if not path or not ASKS(remote.last_assistant_text(path)):
         return False
     return waittab.mark(conn, sid, ASK_REASON, now)
 
@@ -413,6 +476,17 @@ def rows(conn, now: float, live=None) -> list[tuple[str, str, str]]:
             out.append((sid, (title[0] if title else None) or "", lane_for(conn, sid, now, current=_last(conn, sid))))
     order = (WAIT, RUNNING, IDLE, DONE)
     return sorted(out, key=lambda r: (order.index(r[2]), r[1]))
+
+
+def signals_json(conn, now: float, live=None) -> str:
+    """stoner lanes --json: 관리하는 세션마다 판단층 입력(Signals)과 판단 결과 — 다른 판단기를 만들거나 견줄 때 씀."""
+    import json
+    out = []
+    for sid, title, state in rows(conn, now, live):
+        last = _last(conn, sid)
+        out.append({"session_id": sid, "title": title, "state": state,
+                    "signals": asdict(signals(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None))})
+    return json.dumps(out, ensure_ascii=False, indent=1)
 
 
 def render(conn, now: float, live=None) -> str:

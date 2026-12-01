@@ -63,6 +63,36 @@
 - 레인을 켜면 빈 `stoner-wait` 도 닫지 않음 (cmux·herdr)
 - 새 작업 세션은 `stoner-running` 에 열림 (`ingress.WORK_TEMPLATES["cmux"]` 의 `{workspace}` = `lanes.spawn_workspace`, 레인을 끄면 예전처럼 `stoner-work`)
 
+## 판단층 (확장 자리)
+
+상태 판단은 나중에 가벼운 plugin 이나 외부 프로그램으로 바꿀 수 있게 따로 떼어 둠.
+
+```
+신호 모으기 signals()  ──Signals(값만, JSON 가능)──▶  판단 JUDGE(Signals) → "wait"|"running"|"idle"|"done"
+  DB·화면을 읽음                                       DB·터미널·시계를 안 봄 (기본: judge)
+마지막 글 ──▶ 질문 판단 ASKS(글) → bool (기본: asks_question)
+```
+
+- 쓰는 쪽(탭 옮기기·waittab 되돌리기·할 일표·`stoner lanes`)은 모두 `lanes.lane_for` → `JUDGE` 를 거침 → 판단만 바꾸면 전부 따라감
+- 판단기가 모르는 값을 내면 유휴로 봄 (탭이 엉뚱한 데로 안 가게). 옮기기·포커스·보고 있는 탭 보호는 판단층 밖에 있어서 판단기를 바꿔도 그대로
+- `stoner lanes --json`: 관리하는 세션마다 `signals`·`state` — 다른 판단기를 만들거나 기본 판단과 견줄 때 씀
+- 이번에 안 한 것: 설정으로 판단기를 고르는 로더 (예: `lane_judge = cmd:<프로그램>` 에 Signals JSON 을 stdin 으로 주고 상태 한 줄을 받음, 시간 넘김·오류면 기본 판단). 붙일 때 이 계약을 그대로 씀
+
+`Signals` v1 (`SIGNALS_VERSION`, 필드를 바꾸면 올림):
+
+| 필드 | 뜻 |
+|---|---|
+| `v` | 신호 버전 (1) |
+| `now` | 판단 시각 (epoch 초, 이하 시각 모두 같음) |
+| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`, 없으면 null |
+| `turn_started_at` | 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작), 없으면 null |
+| `turn_ended_at` | 마지막 Stop·SessionEnd, 없으면 null |
+| `last_seen_at` | 마지막 hook |
+| `handoff` | 넘겨받은 handoff: `open` · `completed`(모두 끝, 하나라도 completed) · `failed`(모두 실패·거절) · null(없음) |
+| `current` | 지금 레인 `running`·`idle`·`done`, 처음이거나 모르면 null (타이머 안 씀) |
+| `screen_busy` | 턴이 열린 채 `stuck_sec` 넘게 조용할 때만 본 화면의 작업 중 표시, 그 밖 null |
+| `idle_after_sec` · `running_after_sec` · `stuck_sec` | 설정값 |
+
 ## 터미널별
 
 | 터미널 | 선택 대기 | 진행 중·유휴 | 완료 |
@@ -82,7 +112,7 @@
 | 할 일 보기 상태 | 저장 상태 그대로 | `working` 인데 주인 세션 턴이 끝나고 조용하면 `idle` 로 보임 (일은 안 끝났는데 멈춘 세션). 턴 기록이 없는 세션은 그대로 |
 | 묶음 순서 | 선택 대기, 세션 끝남, 진행 중, … | 선택 대기, 세션 끝남, **유휴**, 진행 중, 리뷰, 다른 세션 대기 |
 | `stoner top` 배너 | 할 일 진행 n · 응답 대기 n | 할 일 진행 n · 선택 대기 n · 유휴 n |
-| `stoner lanes` (새) | - | 레인이 관리하는 살아 있는 세션의 상태 표 |
+| `stoner lanes` (새) | - | 레인이 관리하는 살아 있는 세션의 상태 표 (`--json`: 판단층 입력과 결과) |
 
 - 저장값(`working`·`waiting-user`·`done`)·handoff 상태·JSON 키는 그대로. `shown_state` 에 `idle` 값이 더해짐
 
@@ -116,5 +146,6 @@
 ## 테스트
 
 - `tests/test_lanes.py`: 상태 우선순위 표, Esc 로 끊긴 턴, 타이머, hook 의 턴 끝 기록, **답한 탭이 원래 자리(stoner-work·stoner-idle) 대신 진행 중 레인으로 감** (이 변경 전 코드에서 실패하는 재현 테스트), 사용자 workspace 탭은 원래 자리로, `lane_tabs off`, herdr, 옛 workspace 이름 바꾸기·고정·셸 탭·`--focus false`, 진행 중 → 완료(✓) → 다시 진행 중, 보고 있는 탭·사용자 workspace 건너뜀, 처음 자리 잡기 한 번, `lane_move_max`, 질문 글 한 턴 한 번·못 읽으면 안 찍음, 할 일표 유휴
+- 판단층: `judge` 표 테스트 (DB 없이), Signals JSON 왕복, `JUDGE`·`ASKS` 교체, 모르는 결과는 유휴, 화면은 오래 조용한 열린 턴에서만 읽음
 - `tests/test_native_compare.py`: Rust·Python hook 의 `turn_ended_at` 기록 비교
 - 기존 `test_waittab.py` 의 원래 자리 되돌리기 테스트는 사용자 workspace(`내 작업`) 기준으로, 빈 대기 workspace 닫기는 `lane_tabs off` 로

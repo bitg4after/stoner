@@ -257,3 +257,64 @@ def test_task_board_shows_idle_when_owner_stopped(conn):
     assert "[유휴] 1" in tasks.render(conn, NOW)
     turn(conn, NOW - 5, NOW - 60)
     assert tasks.detail(conn, tid, NOW).shown_state == "working"
+
+
+# ---------- 판단층 (순수 함수 · 교체 자리) ----------
+
+def sig(**kw) -> lanes.Signals:
+    base = dict(v=lanes.SIGNALS_VERSION, now=NOW, wait_reason=None, turn_started_at=NOW - 100, turn_ended_at=NOW - 50,
+                last_seen_at=NOW - 50, handoff=None, current=None, screen_busy=None,
+                idle_after_sec=30.0, running_after_sec=10.0, stuck_sec=600.0)
+    return lanes.Signals(**{**base, **kw})
+
+
+@pytest.mark.parametrize("kw, want", [
+    ({}, lanes.IDLE),
+    ({"handoff": "open"}, lanes.IDLE),
+    ({"handoff": "completed"}, lanes.DONE),
+    ({"handoff": "failed"}, lanes.DONE),
+    ({"turn_started_at": NOW - 5, "last_seen_at": NOW - 5}, lanes.RUNNING),
+    ({"turn_started_at": NOW - 5, "wait_reason": "permission"}, lanes.WAIT),
+    ({"turn_started_at": NOW - 700, "turn_ended_at": None, "last_seen_at": NOW - 650}, lanes.IDLE),
+    ({"turn_started_at": NOW - 700, "turn_ended_at": None, "last_seen_at": NOW - 650, "screen_busy": True}, lanes.RUNNING),
+    ({"turn_ended_at": NOW - 20, "current": lanes.RUNNING}, lanes.RUNNING),
+    ({"turn_started_at": NOW - 5, "last_seen_at": NOW - 5, "current": lanes.DONE}, lanes.DONE),
+])
+def test_judge_is_pure_table(kw, want):
+    assert lanes.judge(sig(**kw)) == want
+
+
+def test_signals_are_json_and_judge_can_be_swapped(conn, monkeypatch):
+    import dataclasses
+    import json
+    turn(conn, NOW - 5, None)
+    s = lanes.signals(conn, SID, NOW)
+    assert lanes.judge(lanes.Signals(**json.loads(json.dumps(dataclasses.asdict(s))))) == lanes.RUNNING
+    seen = []
+    monkeypatch.setattr(lanes, "JUDGE", lambda s: seen.append(s) or lanes.DONE)
+    assert lanes.lane_for(conn, SID, NOW) == lanes.DONE and seen[0].v == lanes.SIGNALS_VERSION
+    monkeypatch.setattr(lanes, "JUDGE", lambda s: "모르는 값")
+    assert lanes.lane_for(conn, SID, NOW) == lanes.IDLE  # 모르는 결과는 유휴로
+
+
+def test_busy_screen_is_read_only_for_long_quiet_open_turn(conn):
+    calls = []
+    busy = lambda: calls.append(1) or True  # noqa: E731
+    turn(conn, NOW - 5, None)
+    assert lanes.signals(conn, SID, NOW, busy=busy).screen_busy is None and calls == []
+    turn(conn, NOW - 700, None, seen=NOW - 650)
+    assert lanes.signals(conn, SID, NOW, busy=busy).screen_busy is True and calls == [1]
+
+
+def test_question_judge_can_be_swapped(conn, monkeypatch, tmp_path):
+    from stoner import account, remote
+    assert lanes.asks_question("이렇게 할까요? ") and not lanes.asks_question("끝냈음.")
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        conn.execute("INSERT INTO session_lane (session_id, lane, at) VALUES (?, 'idle', ?)", (SID, NOW - 100))
+    monkeypatch.setattr(account, "transcript_of", lambda sid: str(tmp_path / "t.jsonl"))
+    monkeypatch.setattr(remote, "last_assistant_text", lambda path: "확인 부탁")
+    monkeypatch.setattr(lanes, "ASKS", lambda text: text.endswith("부탁"))
+    turn(conn, NOW - 100, NOW - 60)
+    assert lanes.ask_text(conn, SID, NOW)
