@@ -164,7 +164,7 @@ def call(name: str, args: dict) -> str:
                 lines.append(head + mark[0] if mark else head)
                 if mark:
                     lines.append(mark[1])
-                lines.extend(mailbox.metadata_lines(None, m.subject))
+                lines.extend(mailbox.metadata_lines(None, m.subject, m.tags))
                 lines.extend(f"    {line}" for line in m.body.splitlines())
             return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":

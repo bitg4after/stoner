@@ -156,10 +156,10 @@ def _related(conn, m: mailbox.Message) -> list[str]:
 def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | None:
     """메시지 한 건의 배달 기록. 없으면 None."""
     mid = ref.strip().lstrip("#")
-    row = conn.execute(f"SELECT {mailbox.COLUMNS}, expires_at FROM message WHERE id = ?", (mid,)).fetchone()
+    row = conn.execute(f"SELECT {mailbox.READ_COLUMNS}, expires_at FROM message WHERE id = ?", (mid,)).fetchone()
     if not row:
         return None
-    m, expires = mailbox._row(row[:13]), row[13]
+    m, expires = mailbox._row(row[:14]), row[14]
     head = f"#{m.id} [{m.kind}/{m.state}] {_who(m.sender)} → {_addr(m.to_type, m.to_value, full=True)}  {_when(m.created_at, True)}"
     if m.priority == "wake":
         head += " · wake"

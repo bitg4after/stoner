@@ -240,7 +240,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         return delegate("session 없음");
     };
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.kind, m.sender, m.subject, m.body, m.state, m.refs, d.acked_at \
+        "SELECT m.id, m.kind, m.sender, m.subject, m.body, m.state, m.refs, d.acked_at, m.tags \
          FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? ORDER BY m.created_at DESC LIMIT ?",
     )?;
     type Row = (
@@ -252,6 +252,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         String,
         Option<String>,
         Option<f64>,
+        Option<String>,
     );
     let rows = stmt
         .query_map(params![sid, 50], |r| {
@@ -264,11 +265,12 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<Result<Vec<Row>, _>>()?;
     let mut lines = Vec::new();
-    for (id, kind, sender, subject, body, state, refs, acked) in rows {
+    for (id, kind, sender, subject, body, state, refs, acked, tags) in rows {
         // mailbox.inbox 가 refs 를 json.loads 함: 깨진 refs 면 Python 오류 문구로
         if serde_json::from_str::<Value>(refs.as_deref().filter(|s| !s.is_empty()).unwrap_or("[]"))
             .is_err()
@@ -288,7 +290,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
             String::new()
         };
         lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{user}", mailbox::display_sender(&sender)));
-        lines.extend(mailbox::metadata_lines(None, subject.as_deref()));
+        lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
     }
     Ok(if lines.is_empty() {
