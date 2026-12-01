@@ -1,0 +1,423 @@
+"""목표(goal): 태그 하나에 바라는 상태·핵심 결과(1~5)·기한을 붙인 것. 개념은 목표와 태그 둘뿐.
+
+목표 이름 = 정의된 태그 이름(tag_def.name). 작업 묶기는 태그 경로 그대로(send --tag → task_tag·work_tag) — 목표 전용 묶기 없음.
+`goal add` 는 이미 있는 태그면 그 태그를 목표로 올리고(이미 묶인 작업이 그대로 따라옴), 없으면 태그도 같이 만들고 알림.
+`goal drop` 은 목표 정보만 내리고 태그·작업은 남김. 에픽 키는 선택 (비어 있는 게 기본, 묶는 단위로 안 씀).
+
+진척: 목표는 핵심 결과 체크 n/m (체크할 때 근거 필수), 작업량은 보조. 목표 없는 태그는 작업량만 (비율 없음).
+만들기·고치기·닫기는 터미널이나 dispatcher 만 (사용자 확인 후), 체크는 어느 세션이나. LLM 판단 없음 — 기록만으로 셈."""
+import re
+from datetime import datetime
+
+from stoner import i18n, tags
+
+t = i18n.translator({
+    "목표 이름 필요": "goal name required",
+    "바라는 상태 필요": "desired state required",
+    "기한 필요 (--due 2026-12-31)": "due date required (--due 2026-12-31)",
+    "기한 형식: YYYY-MM-DD": "due date format: YYYY-MM-DD",
+    "핵심 결과 1~{max}개 필요 (--kr, 3~5개 권장)": "1–{max} key results required (--kr, 3–5 recommended)",
+    "#{name} 는 이미 열린 목표": "#{name} is already an open goal",
+    "#{name} 는 목표 아님": "#{name} is not a goal",
+    "#{name} 는 열린 목표 아님 ({state})": "#{name} is not an open goal ({state})",
+    "#{name} 는 그만 쓰는 태그 — 다시 쓰려면 stoner tag def": "#{name} is a retired tag — define it again with stoner tag def",
+    "핵심 결과 {n} 없음": "key result {n} not found",
+    "근거 필요 (--evidence PR URL·명령 결과·메모)": "evidence required (--evidence PR URL, command output or note)",
+    "목표 만들기·고치기·닫기는 터미널이나 dispatcher 만 (사용자 확인 후)": (
+        "only the terminal or the dispatcher can create, change or close goals (after the user confirms)"),
+    "바꿀 것 없음": "nothing to change",
+    "목표 #{name} 만듦": "goal #{name} created",
+    "기존 태그를 목표로 올림 — 작업 {units} · 할 일 {tasks} 가 따라옴": (
+        "promoted the existing tag — {units} work and {tasks} requests come along"),
+    "목표 #{name} 고침": "goal #{name} updated",
+    "목표 #{name} 달성": "goal #{name} done",
+    "목표 #{name} 내림 (태그 #{name} 는 남음)": "goal #{name} dropped (tag #{name} stays)",
+    "목표 #{name} · 핵심 결과 {n} 체크": "goal #{name} · key result {n} checked",
+    "모든 핵심 결과 체크됨 → 달성 후보 (사용자 확인 후 stoner goal done {name})": (
+        "all key results checked → done candidate (after the user confirms: stoner goal done {name})"),
+    "목표 #{name} · 핵심 결과 {done}/{total} · {due}": "goal #{name} · key results {done}/{total} · {due}",
+    "바라는 상태: {text}": "desired state: {text}",
+    "근거: {text}": "evidence: {text}",
+    "보조: {text}": "also: {text}",
+    "에픽 {key}": "epic {key}",
+    "작업 {n}": "work {n}",
+    "PR {n}(머지 {merged})": "PR {n} ({merged} merged)",
+    "끝난 할 일 {n}": "done requests {n}",
+    "마지막 활동 {when}": "last activity {when}",
+    "활동 없음": "no activity",
+    "태그 (목표 없음)": "tags (no goal)",
+    "목표 없음 — stoner goal add 이름 \"바라는 상태\" --due 날짜 --kr …": (
+        "no goals — stoner goal add name \"desired state\" --due date --kr …"),
+    "[목표] 열린 것 {n}": "[goals] {n} open",
+    "#{old} 와 #{new} 둘 다 목표 — 하나를 stoner goal drop 한 뒤 합침": (
+        "#{old} and #{new} are both goals — stoner goal drop one before merging"),
+    "#{name} 는 열린 목표의 태그 — stoner goal done·drop 뒤에 그만 씀": (
+        "#{name} is an open goal's tag — retire it after stoner goal done or drop"),
+    "열림": "open",
+    "달성": "done",
+    "내림": "dropped",
+    "할 일": "requests",
+    "작업": "work",
+})
+MAX_KR = 5
+STATES = ("open", "done", "dropped")
+STATE_LABEL = {"open": "열림", "done": "달성", "dropped": "내림"}
+
+
+# ---------- 읽기 ----------
+
+def _resolve(conn, name: str) -> str:
+    """합친 옛 이름이면 지금 이름으로"""
+    name = tags.clean(name)
+    return tags.aliases(conn).get(name, name)
+
+
+def get(conn, name: str) -> dict | None:
+    row = conn.execute("SELECT name, desired_state, due_at, epic_key, state, created_at, closed_at FROM goal WHERE name = ?",
+                       (_resolve(conn, name),)).fetchone()
+    if not row:
+        return None
+    keys = ("name", "desired_state", "due_at", "epic_key", "state", "created_at", "closed_at")
+    goal = dict(zip(keys, row))
+    goal["krs"] = [dict(zip(("seq", "text", "done_at", "evidence", "by_session"), r)) for r in conn.execute(
+        "SELECT seq, text, done_at, evidence, by_session FROM goal_key_result WHERE goal = ? AND removed_at IS NULL "
+        "ORDER BY seq", (goal["name"],))]
+    return goal
+
+
+def names(conn, state: str | None = "open") -> list[str]:
+    q, args = "SELECT name FROM goal", ()
+    if state:
+        q, args = q + " WHERE state = ?", (state,)
+    return [r[0] for r in conn.execute(q + " ORDER BY due_at, name", args)]
+
+
+def workload(conn, name: str, units: list[str], since: float | None = None, until: float | None = None) -> dict:
+    """태그가 붙은 작업량: 작업 수 · PR 수(머지) · 끝난 할 일 수 · 마지막 활동. since 를 주면 그 기간 안 것만 셈."""
+    lo, hi = since or 0, until or 1e18
+    q = ",".join("?" * len(units))
+    last_by_unit = dict(conn.execute(
+        f"SELECT w.work_unit_id, MAX(COALESCE(sw.worked_at, 0), COALESCE(w.last_active_at, 0)) FROM worktree w "
+        f"LEFT JOIN session_worktree sw ON sw.worktree_path = w.path WHERE w.work_unit_id IN ({q}) "
+        f"GROUP BY w.work_unit_id", units).fetchall()) if units else {}
+    prs = conn.execute(f"SELECT state, COALESCE(created_at, first_seen_at), merged_at FROM pull_request "
+                       f"WHERE work_unit_id IN ({q})", units).fetchall() if units else []
+    task_rows = conn.execute(
+        "SELECT k.state, k.done_at, k.updated_at FROM task_tag g JOIN task k ON k.id = g.task_id "
+        "WHERE g.tag = ? AND g.removed_at IS NULL", (name,)).fetchall()
+    in_range = lambda ts: ts is not None and lo <= ts < hi  # noqa: E731
+    active_units = [u for u in units if since is None or in_range(last_by_unit.get(u))]
+    pr_rows = [p for p in prs if since is None or in_range(p[1]) or in_range(p[2])]
+    done_tasks = [k for k in task_rows if k[0] == "done" and (since is None or in_range(k[1]))]
+    stamps = [v for v in last_by_unit.values() if v] + [p[2] or p[1] for p in prs if p[2] or p[1]] + [
+        k[2] for k in task_rows if k[2]]
+    return {"units": len(active_units), "prs": len(pr_rows),
+            "merged": sum(1 for p in pr_rows if (p[0] == "MERGED" if since is None else in_range(p[2]))),
+            "done_tasks": len(done_tasks), "last": max(stamps, default=None)}
+
+
+def _units_by_tag(conn) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for unit, names_ in tags.by_unit(conn).items():
+        for n in names_:
+            out.setdefault(n, []).append(unit)
+    return out
+
+
+def _work_text(w: dict, now: float) -> str:
+    from stoner import report
+    parts = [t("작업 {n}", n=w["units"])]
+    if w["prs"]:
+        parts.append(t("PR {n}(머지 {merged})", n=w["prs"], merged=w["merged"]))
+    if w["done_tasks"]:
+        parts.append(t("끝난 할 일 {n}", n=w["done_tasks"]))
+    parts.append(t("마지막 활동 {when}", when=report.ago(w["last"], now)) if w["last"] else t("활동 없음"))
+    return " · ".join(parts)
+
+
+def _due_text(due_at: float | None, now: float) -> str:
+    if not due_at:
+        return "-"
+    days = (datetime.fromtimestamp(due_at).date() - datetime.fromtimestamp(now).date()).days
+    return f"D-{days}" if days > 0 else ("D-day" if days == 0 else f"D+{-days}")
+
+
+def render(conn, goal: dict, now: float, work: dict | None = None) -> list[str]:
+    done = sum(1 for k in goal["krs"] if k["done_at"])
+    head = t("목표 #{name} · 핵심 결과 {done}/{total} · {due}", name=goal["name"], done=done, total=len(goal["krs"]),
+             due=_due_text(goal["due_at"], now))
+    if goal["state"] != "open":
+        head += f" · {t(STATE_LABEL[goal['state']])}"
+    out = [head, "  " + t("바라는 상태: {text}", text=goal["desired_state"])]
+    for k in goal["krs"]:
+        mark = "✓" if k["done_at"] else "·"
+        line = f"  {mark} {k['seq']}. {k['text']}"
+        if k["done_at"]:
+            line += "    " + t("근거: {text}", text=_first_line(k["evidence"]))
+        out.append(line)
+    extra = [_work_text(work, now)] if work else []
+    if goal["epic_key"]:
+        extra.append(t("에픽 {key}", key=goal["epic_key"]))
+    if extra:
+        out.append("  " + t("보조: {text}", text=" · ".join(extra)))
+    return out
+
+
+def _first_line(text: str | None) -> str:
+    return next((x.strip() for x in (text or "").splitlines() if x.strip()), "")
+
+
+def block(conn, now: float, since: float | None = None, until: float | None = None) -> list[str]:
+    """status·report 의 목표 블록: 열린 목표마다 핵심 결과 n/m + 작업량(보조), 그 아래 목표 없는 정의된 태그의 작업량.
+    since 가 없으면(status) 작업량은 누적, 태그 줄은 최근 7일 안에 활동한 것만. since 가 있으면(report) 그 기간 것만."""
+    tags.seed(conn)
+    by_tag = _units_by_tag(conn)
+    out: list[str] = []
+    for name in names(conn):
+        goal = get(conn, name)
+        out += render(conn, goal, now, workload(conn, name, by_tag.get(name, []), since, until))
+    goal_names = set(names(conn, None))
+    lo = since if since is not None else now - 7 * 86400
+    rows = []
+    for name in tags.definitions(conn):
+        if name in goal_names:
+            continue
+        units = by_tag.get(name, [])
+        w = workload(conn, name, units, since, until)
+        if not w["last"] or w["last"] < lo or (since is not None and not (w["units"] or w["prs"] or w["done_tasks"])):
+            continue
+        rows.append((w["last"], name, w))
+    if rows:
+        if out:
+            out.append("")
+        out.append(t("태그 (목표 없음)"))
+        width = max(len(n) for _, n, _ in rows) + 1
+        out += [f"  #{name:<{width}}  {_work_text(w, now)}" for _, name, w in sorted(rows, key=lambda r: -r[0])]
+    return out
+
+
+def listing(conn, now: float) -> str:
+    """`stoner goal`: 열린 목표 전체 + 닫힌 목표 이름 한 줄씩"""
+    by_tag = _units_by_tag(conn)
+    out: list[str] = []
+    for name in names(conn):
+        if out:
+            out.append("")
+        out += render(conn, get(conn, name), now, workload(conn, name, by_tag.get(name, [])))
+    closed = [g for g in (get(conn, n) for n in names(conn, None)) if g["state"] != "open"]
+    if closed:
+        out += [""] * bool(out) + [f"#{g['name']}  {t(STATE_LABEL[g['state']])} · {g['desired_state']}" for g in closed]
+    return "\n".join(out) or t("목표 없음 — stoner goal add 이름 \"바라는 상태\" --due 날짜 --kr …")
+
+
+def show(conn, name: str, root: str, now: float) -> str:
+    """목표 하나: 블록 + 핵심 결과 근거 전체 + 묶인 할 일·작업 (태그 show 와 같은 목록)"""
+    goal = _require(conn, name)
+    by_tag = _units_by_tag(conn)
+    out = render(conn, goal, now, workload(conn, goal["name"], by_tag.get(goal["name"], [])))
+    for k in goal["krs"]:
+        if k["done_at"] and "\n" in (k["evidence"] or ""):
+            out.append(f"  {k['seq']}. " + t("근거: {text}", text=k["evidence"].strip()))
+    tag_lines = tags.show(conn, goal["name"], root, now).splitlines()[2:]  # 첫 두 줄(정의·설명)은 빼고 할 일·작업만
+    return "\n".join(out + tag_lines)
+
+
+# ---------- 쓰기 ----------
+
+def _require(conn, name: str) -> dict:
+    goal = get(conn, name)
+    if not goal:
+        raise ValueError(t("#{name} 는 목표 아님", name=tags.clean(name)))
+    return goal
+
+
+def _require_open(conn, name: str) -> dict:
+    goal = _require(conn, name)
+    if goal["state"] != "open":
+        raise ValueError(t("#{name} 는 열린 목표 아님 ({state})", name=goal["name"], state=t(STATE_LABEL[goal["state"]])))
+    return goal
+
+
+def may_change(conn, caller: str | None) -> None:
+    """만들기·고치기·닫기는 터미널(세션 아님)이나 dispatcher 만."""
+    if caller is None:
+        return
+    from stoner import tasks
+    if not tasks._is_dispatcher(conn, caller):
+        raise ValueError(t("목표 만들기·고치기·닫기는 터미널이나 dispatcher 만 (사용자 확인 후)"))
+
+
+def parse_due(text: str | None) -> float:
+    if not (text or "").strip():
+        raise ValueError(t("기한 필요 (--due 2026-12-31)"))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text.strip()):
+        raise ValueError(t("기한 형식: YYYY-MM-DD"))
+    try:  # 그날 끝까지
+        return datetime.strptime(text.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59).timestamp()
+    except ValueError:
+        raise ValueError(t("기한 형식: YYYY-MM-DD")) from None
+
+
+def _clean_krs(krs) -> list[str]:
+    return [k.strip() for k in krs or () if k and k.strip()]
+
+
+def add(conn, name: str, desired: str, due: str | None, krs, now: float, *, epic: str | None = None,
+        by: str | None = None) -> str:
+    """목표 만들기. 정의된 태그면 그 태그를 올림, 없으면 바라는 상태를 설명으로 태그도 같이 만듦. commit 은 부르는 쪽."""
+    if not (name or "").strip():
+        raise ValueError(t("목표 이름 필요"))
+    name = _resolve(conn, name)
+    desired = (desired or "").strip()
+    if not desired:
+        raise ValueError(t("바라는 상태 필요"))
+    due_at = parse_due(due)
+    krs = _clean_krs(krs)
+    if not 1 <= len(krs) <= MAX_KR:
+        raise ValueError(t("핵심 결과 1~{max}개 필요 (--kr, 3~5개 권장)", max=MAX_KR))
+    old = conn.execute("SELECT state FROM goal WHERE name = ?", (name,)).fetchone()
+    if old and old[0] == "open":
+        raise ValueError(t("#{name} 는 이미 열린 목표", name=name))
+    tags.seed(conn)
+    row = conn.execute("SELECT retired_at FROM tag_def WHERE name = ?", (name,)).fetchone()
+    notes = []
+    if row and row[0]:
+        raise ValueError(t("#{name} 는 그만 쓰는 태그 — 다시 쓰려면 stoner tag def", name=name))
+    if row:
+        units = sum(1 for names_ in tags.by_unit(conn).values() if name in names_)
+        n_tasks = conn.execute("SELECT COUNT(*) FROM task_tag WHERE tag = ? AND removed_at IS NULL", (name,)).fetchone()[0]
+        notes.append(t("기존 태그를 목표로 올림 — 작업 {units} · 할 일 {tasks} 가 따라옴", units=units, tasks=n_tasks))
+    else:
+        tags.define(conn, name, desired, now, by=by)
+        notes.append(tags.new_notice(conn, name))
+    conn.execute(
+        "INSERT INTO goal (name, desired_state, due_at, epic_key, state, created_by, decided_via, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET desired_state = excluded.desired_state, "
+        "due_at = excluded.due_at, epic_key = excluded.epic_key, state = 'open', created_by = excluded.created_by, "
+        "decided_via = excluded.decided_via, updated_at = excluded.updated_at, closed_at = NULL",
+        (name, desired, due_at, _epic(epic), by, "dispatcher" if by else "terminal", now, now))
+    conn.execute("UPDATE goal_key_result SET removed_at = ? WHERE goal = ? AND removed_at IS NULL", (now, name))
+    start = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM goal_key_result WHERE goal = ?", (name,)).fetchone()[0]
+    # 다시 만든 목표는 번호를 1부터 새로 (옛 줄은 removed_at 으로 남기고 seq 만 뒤로 밀어 둠)
+    conn.execute("UPDATE goal_key_result SET seq = seq + ? WHERE goal = ? AND removed_at IS NOT NULL",
+                 (start + len(krs), name))
+    conn.executemany("INSERT INTO goal_key_result (goal, seq, text, created_at) VALUES (?, ?, ?, ?)",
+                     [(name, i, k, now) for i, k in enumerate(krs, 1)])
+    return "\n".join([t("목표 #{name} 만듦", name=name)] + notes)
+
+
+def _epic(epic: str | None) -> str | None:
+    return (epic or "").strip().upper() or None
+
+
+def update(conn, name: str, now: float, *, desired: str | None = None, due: str | None = None,
+           epic: str | None = None, kr_add=(), kr_rm=()) -> str:
+    """목표 고치기. epic 빈 글자("")는 뗌. kr_rm: 핵심 결과 번호 (지우지 않고 removed_at). commit 은 부르는 쪽."""
+    goal = _require_open(conn, name)
+    name = goal["name"]
+    kr_add = _clean_krs(kr_add)
+    if desired is None and due is None and epic is None and not kr_add and not kr_rm:
+        raise ValueError(t("바꿀 것 없음"))
+    live = {k["seq"] for k in goal["krs"]}
+    rm = set()
+    for n in kr_rm:
+        try:
+            seq = int(str(n).strip().lstrip("#"))
+        except ValueError:
+            raise ValueError(t("핵심 결과 {n} 없음", n=n)) from None
+        if seq not in live:
+            raise ValueError(t("핵심 결과 {n} 없음", n=n))
+        rm.add(seq)
+    if not 1 <= len(live - rm) + len(kr_add) <= MAX_KR:
+        raise ValueError(t("핵심 결과 1~{max}개 필요 (--kr, 3~5개 권장)", max=MAX_KR))
+    sets, args = ["updated_at = ?"], [now]
+    if desired is not None:
+        if not desired.strip():
+            raise ValueError(t("바라는 상태 필요"))
+        sets.append("desired_state = ?")
+        args.append(desired.strip())
+    if due is not None:
+        sets.append("due_at = ?")
+        args.append(parse_due(due))
+    if epic is not None:
+        sets.append("epic_key = ?")
+        args.append(_epic(epic))
+    conn.execute(f"UPDATE goal SET {', '.join(sets)} WHERE name = ?", (*args, name))
+    conn.executemany("UPDATE goal_key_result SET removed_at = ? WHERE goal = ? AND seq = ?", [(now, name, s) for s in rm])
+    top = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM goal_key_result WHERE goal = ?", (name,)).fetchone()[0]
+    conn.executemany("INSERT INTO goal_key_result (goal, seq, text, created_at) VALUES (?, ?, ?, ?)",
+                     [(name, top + i, k, now) for i, k in enumerate(kr_add, 1)])
+    return t("목표 #{name} 고침", name=name)
+
+
+def check(conn, name: str, seq, evidence: str | None, now: float, session: str | None = None) -> str:
+    """핵심 결과 체크 (어느 세션이나, 근거 필수). 전부 체크되면 달성 후보 안내 — 닫기는 사용자 확인 후 goal done."""
+    goal = _require_open(conn, name)
+    if not (evidence or "").strip():
+        raise ValueError(t("근거 필요 (--evidence PR URL·명령 결과·메모)"))
+    try:
+        seq = int(str(seq).strip().lstrip("#"))
+    except ValueError:
+        raise ValueError(t("핵심 결과 {n} 없음", n=seq)) from None
+    if seq not in {k["seq"] for k in goal["krs"]}:
+        raise ValueError(t("핵심 결과 {n} 없음", n=seq))
+    conn.execute("UPDATE goal_key_result SET done_at = ?, evidence = ?, by_session = ? WHERE goal = ? AND seq = ? "
+                 "AND removed_at IS NULL", (now, evidence.strip(), session, goal["name"], seq))
+    conn.execute("UPDATE goal SET updated_at = ? WHERE name = ?", (now, goal["name"]))
+    out = t("목표 #{name} · 핵심 결과 {n} 체크", name=goal["name"], n=seq)
+    if all(k["done_at"] or k["seq"] == seq for k in goal["krs"]):
+        out += "\n" + t("모든 핵심 결과 체크됨 → 달성 후보 (사용자 확인 후 stoner goal done {name})", name=goal["name"])
+    return out
+
+
+def close(conn, name: str, state: str, now: float) -> str:
+    """done·dropped. 태그·작업은 그대로 남음. commit 은 부르는 쪽."""
+    goal = _require_open(conn, name)
+    conn.execute("UPDATE goal SET state = ?, closed_at = ?, updated_at = ? WHERE name = ?", (state, now, now, goal["name"]))
+    return (t("목표 #{name} 달성", name=goal["name"]) if state == "done"
+            else t("목표 #{name} 내림 (태그 #{name} 는 남음)", name=goal["name"]))
+
+
+# ---------- 태그 조작과 맞추기 (tags.merge_tag·retire 가 부름) ----------
+
+def before_merge(conn, old: str, new: str) -> None:
+    """old → new 합치기 전: 둘 다 목표면 거부 (핵심 결과를 기계적으로 못 합침)."""
+    both = conn.execute("SELECT COUNT(*) FROM goal WHERE name IN (?, ?)", (old, new)).fetchone()[0]
+    if both == 2:
+        raise ValueError(t("#{old} 와 #{new} 둘 다 목표 — 하나를 stoner goal drop 한 뒤 합침", old=old, new=new))
+
+
+def after_merge(conn, old: str, new: str) -> None:
+    """old 만 목표였으면 목표가 새 이름을 따라감 (rename)"""
+    conn.execute("UPDATE goal SET name = ? WHERE name = ?", (new, old))
+    conn.execute("UPDATE goal_key_result SET goal = ? WHERE goal = ?", (new, old))
+
+
+def before_retire(conn, name: str) -> None:
+    if conn.execute("SELECT 1 FROM goal WHERE name = ? AND state = 'open'", (name,)).fetchone():
+        raise ValueError(t("#{name} 는 열린 목표의 태그 — stoner goal done·drop 뒤에 그만 씀", name=name))
+
+
+# ---------- 명령 (CLI `stoner goal`·MCP goal 도구 공통) ----------
+
+def command(conn, action: str | None, name: str | None, now: float, *, caller: str | None, root: str,
+            desired: str | None = None, due: str | None = None, krs=(), epic: str | None = None, kr_rm=(),
+            seq=None, evidence: str | None = None) -> str:
+    """잘못된 입력은 ValueError. add·set·done·drop 은 터미널·dispatcher 만, check 는 어느 세션이나."""
+    if not action or action == "list":
+        return listing(conn, now)
+    if not (name or "").strip():
+        raise ValueError(t("목표 이름 필요"))
+    if action == "show":
+        return show(conn, name, root, now)
+    with conn:
+        if action == "check":
+            return check(conn, name, seq, evidence, now, caller)
+        may_change(conn, caller)
+        if action == "add":
+            return add(conn, name, desired, due, krs, now, epic=epic, by=caller)
+        if action == "set":
+            return update(conn, name, now, desired=desired, due=due, epic=epic, kr_add=krs, kr_rm=kr_rm)
+        if action in ("done", "drop"):
+            return close(conn, name, "done" if action == "done" else "dropped", now)
+    raise ValueError(action)

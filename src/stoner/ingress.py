@@ -26,6 +26,7 @@ from stoner.channels import Channel, ChannelError, Inbound, TokenConflict, redac
 ROLE = "dispatcher"
 POLL_TIMEOUT = 25            # long poll 한 번의 최대 대기 (초)
 MANAGE_INTERVAL = 3          # 관리 흐름 주기 (초)
+HOOK_REVIEW = "dispatcher-hook-review"
 SPAWN_GRACE = 120            # 띄운 뒤 hook 기록이 생길 때까지 기다리는 시간
 STALE_SEC = 120              # 살아 있는 dispatcher 가 깨울 메시지를 이만큼 안 가져가면 herdr·cmux 로 재촉
 SILENT_ALERT_SEC = 600       # 이만큼 그대로면 채널로 알림
@@ -87,6 +88,8 @@ _EN = {
         "no dispatcher (dispatcher_command not set) → #{id} is waiting. Run stoner role set dispatcher in a session to deliver it",
     "dispatcher({sid}) 가 {min}분째 #{id} 를 가져가지 않음": "dispatcher ({sid}) has not picked up #{id} for {min} min",
     "dispatcher 를 띄웠지만 세션이 생기지 않음 → {log} 확인": "spawned a dispatcher but no session appeared → check {log}",
+    "⚠️ Codex 훅 검토 대기 중 (Hooks need review). cmux의 {workspace}에서 훅을 직접 검토해 주세요.":
+        "⚠️ Codex dispatcher is waiting at Hooks need review. Review the hooks in cmux workspace {workspace}.",
     "dispatcher 띄우기 실패: {err}": "failed to spawn dispatcher: {err}",
     "⚠️ dispatcher 띄우기 실패: {err} → #{id} 등 {n}건 대기 중. 같은 이유면 다시 알리지 않고 재시도함":
         "⚠️ Failed to spawn the dispatcher: {err} → {n} waiting, starting with #{id}. Retrying without repeating this alert for the same reason",
@@ -264,7 +267,7 @@ def default_principles() -> str:
 
 
 def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> tuple[str, str, str | None]:
-    """새 dispatcher 를 띄울 (폴더, 첫 프롬프트, 채널 경고 또는 None). listen·감시기·/dispatcher new 가 같이 씀.
+    """dispatcher 시작에 쓸 (폴더, 첫 프롬프트, 경고 또는 None). 자동 기동과 수동 역할 지정에서 함께 사용.
     - 폴더: 설정 dispatcher_cwd 가 있는 폴더면 그것, 아니면 fallback(없으면 작업 폴더)
     - 원칙: 안내문 끝(시작 순서 앞)에 stoner 기본 원칙을 글 그대로 넣음 (파일을 읽게 하지 않으므로 확인 창이 없음).
       설정 dispatcher_principles 가
@@ -1138,7 +1141,12 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
     script = None
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
-    rendered_template = template.replace("{claude}", "{script}") if template == DISPATCHER_TEMPLATES["cmux"] else template
+    rendered_template = template
+    if template == DISPATCHER_TEMPLATES["cmux"]:
+        rendered_template = template.replace("{claude}", "{script}")
+        if profile.engine == "codex":
+            rendered_template = rendered_template.replace("--name stoner-dispatcher", "--name {workspace}")
+            workspace = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
                                 profile=profile)
@@ -1160,6 +1168,40 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
         if script:
             script.unlink(missing_ok=True)
         raise
+
+
+def _codex_dispatcher_workspace(launch_id: str) -> str:
+    return f"stoner-dispatcher-{launch_id}"
+
+
+def _codex_hook_review_visible(launch_id: str) -> bool:
+    from stoner import adapters
+    from stoner.proc import run
+
+    exe = adapters.cmux_cli()
+    if not exe:
+        return False
+    env = adapters._cmux_env()
+    tree = run([exe, "--json", "--id-format", "both", "tree", "--all"], timeout=5, env=env)
+    try:
+        data = json.loads(tree) if tree else {}
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    name = _codex_dispatcher_workspace(launch_id)
+    surfaces = [s["id"] for window in data.get("windows") or [] for ws in window.get("workspaces") or []
+                if ws.get("title") == name for pane in ws.get("panes") or [] for s in pane.get("surfaces") or []
+                if s.get("id") and s.get("type") == "terminal"]
+    if len(surfaces) != 1:
+        return False
+    # The visible viewport excludes stale prompts in scrollback.
+    screen = run([exe, "read-screen", "--surface", surfaces[0]], timeout=5, env=env)
+    lines = [line.strip() for line in (screen or "").splitlines()]
+    return "Hooks need review" in lines and any(
+        re.fullmatch(r"(?:1 hook is|[0-9]+ hooks are) new or changed\.", line)
+        for line in lines
+    )
 
 
 def dispatcher_template(conn: sqlite3.Connection) -> tuple[str, bool]:
@@ -1413,6 +1455,45 @@ def _check_orphans(conn, role: Role | None, now: float, live, log) -> None:
             log(t("늦게 뜬 dispatcher 후보 {sid} 에 역할 없음 알림", sid=sid[:8]))
 
 
+def dispatcher_hook_review_waiting(conn: sqlite3.Connection, sid: str, now: float) -> bool:
+    """A shared grace period after the last confirmed startup prompt."""
+    return conn.execute(
+        "SELECT 1 FROM watchdog w JOIN codex_launch l ON l.launch_id = w.ref "
+        "WHERE w.kind = ? AND w.ref = ? AND w.since > ?", (HOOK_REVIEW, sid, now - SPAWN_GRACE),
+    ).fetchone() is not None
+
+
+def check_dispatcher_hook_review(conn: sqlite3.Connection, role: Role, now: float, ch: Channel | None,
+                                 message_id: str | None, log) -> bool:
+    """Hold the current cmux launch and notify once across listen and the standalone watchdog."""
+    sid = role.session_id
+    if not conn.execute("SELECT 1 FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone():
+        return False
+    if not _codex_hook_review_visible(sid):
+        return dispatcher_hook_review_waiting(conn, sid, now)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if get_role(conn) != role:
+            return False
+        conn.execute(
+            "INSERT INTO watchdog (kind, ref, since) VALUES (?, ?, ?) "
+            "ON CONFLICT(kind, ref) DO UPDATE SET since = MAX(watchdog.since, excluded.since)",
+            (HOOK_REVIEW, sid, now),
+        )
+        # Allow the same launch to be claimed by SessionStart after a long manual review.
+        conn.execute("UPDATE codex_launch SET expires_at = ? WHERE launch_id = ? AND expires_at < ?",
+                     (now + store.CODEX_LAUNCH_TTL, sid, now + 2 * SPAWN_GRACE))
+        if ch is None:
+            return True
+        first = conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = ? AND ref = ? AND alerted_at IS NULL",
+                             (now, HOOK_REVIEW, sid)).rowcount
+    if first:
+        notify(conn, ch, message_id,
+               t("⚠️ Codex 훅 검토 대기 중 (Hooks need review). cmux의 {workspace}에서 훅을 직접 검토해 주세요.",
+                 workspace=_codex_dispatcher_workspace(sid)), log)
+    return True
+
+
 def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState, live=None, log=_log) -> None:
     """dispatcher 확인 → (살아 있음) 기다리는 메시지 주소 바꿈·재촉 / (없음·죽음) 띄우기 또는 알림."""
     from stoner import account
@@ -1448,13 +1529,16 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
             log(t("재촉: dispatcher {sid} {result}", sid=role.session_id[:8],
                   result=nudge(conn, role.session_id, len(stale))))
         return
-    if role and role.spawned_at and now - role.spawned_at < SPAWN_GRACE \
-            and not store.session_exists(conn, role.session_id):
-        return  # 띄웠는데 아직 hook 기록 전
     stuck = waiting + (_undelivered(conn, role.session_id, now) if role else [])
     if not stuck:
         return
     template, approved = dispatcher_template(conn)
+    if role and role.spawned_at and not store.session_exists(conn, role.session_id):
+        if approved and template == DISPATCHER_TEMPLATES["cmux"] \
+                and check_dispatcher_hook_review(conn, role, now, ch, stuck[0][0], log):
+            return
+        if now - role.spawned_at < SPAWN_GRACE:
+            return  # Waiting for SessionStart to register.
     if not approved:
         if state.unapproved != template:
             state.unapproved = template
@@ -1907,14 +1991,18 @@ def role_main(action: str, role: str, session: str | None, force: bool = False) 
                  t("dispatcher 역할이 {new} 로 넘어감. 이미 받은 요청만 마무리하고 새 요청은 받지 말 것.", new=sid), now)
     print(t("{role} 맡음: {sid}", role=role, sid=sid))
     if role == ROLE:
+        _, prompt, warn = dispatcher_start(conn)
+        if warn:
+            print(warn, file=sys.stderr)
         if sid != os.environ.get("CLAUDE_CODE_SESSION_ID"):
             # 다른 세션에 맡김 → 안내문은 그 세션이 받아야 함 (쉬고 있어도 깨움)
             with conn:
-                mid = tell(conn, sid, dispatcher_prompt(), now)
+                mid = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid,
+                                   body=prompt, now=now, priority="wake", body_limit=None)
             print(t("안내문을 #{id} 로 {sid} 에 보냄", id=mid, sid=sid[:8]))
         else:
             print()
-            print(dispatcher_prompt())
+            print(prompt)
     sys.stdout.flush()
 
 

@@ -92,7 +92,14 @@ C4 다이어그램(Context·Container·Component), 주요 흐름, 어느 부분�
 
 ## 빠른 시작
 
-필요한 것: macOS 또는 Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), Claude Code 나 Codex. Rust 는 선택 (hook·MCP·스캔이 빨라짐).
+Homebrew와 Claude Code 또는 Codex를 사용하는 경우:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+**Git checkout 설치.** 필요한 것: macOS 또는 Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), Claude Code 나 Codex. Rust 는 선택 (hook·MCP·스캔이 빨라짐).
 
 ```bash
 git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 checkout 으로 둘 것

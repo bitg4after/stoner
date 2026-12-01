@@ -147,7 +147,7 @@ BUILTINS = {"set", "export", "local", "declare", "typeset", "readonly", "unset",
             ":", "break", "continue", "getopts", "shopt", "umask", "alias", "unalias", "hash", "ulimit", "trap", "true",
             "false", "test", "[", "echo", "printf", "let", "disown", "jobs", "fg", "bg", "type", "caller"}
 # stoner 하위 명령: 쓰기지만 보통 일 (중간). 갱신은 따로. 설정·권한을 바꾸는 것은 MORE 의 권한·시스템 (높음)
-STONER_WRITE = {"send", "ack", "memo", "tag", "task", "close", "move", "deliver", "sync", "role", "clean", "gc", "listen",
+STONER_WRITE = {"send", "ack", "memo", "tag", "goal", "task", "close", "move", "deliver", "sync", "role", "clean", "gc", "listen",
                 "watchdog", "hook-wait", "hook-notify", "import", "practice", "tutorial", "bug", "net", "prod-branch"}
 # 프로젝트 코드를 실행 (테스트·빌드): 중간. uv run python … 처럼 뒤가 인터프리터면 그대로 높음
 PROJECT_RUN = {"pytest", "make", "just", "uv run", "npm run", "npm test", "pnpm run", "pnpm test", "yarn run", "yarn test",

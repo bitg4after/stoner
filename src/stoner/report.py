@@ -196,6 +196,10 @@ def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None =
     if (notice := updates.notice(conn)):
         out.append("↑ " + notice)
     out.append("")
+    if not tag:  # 목표 n/m + 목표 없는 태그의 최근 7일 작업량
+        from stoner import goals
+        if lines := goals.block(conn, now):
+            out += lines + [""]
 
     def last_of(u):
         return max((w["last"] for w in wts[u] if w["last"]), default=0)

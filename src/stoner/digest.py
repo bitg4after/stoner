@@ -29,7 +29,7 @@ _EN = {
     "보낸 메시지 {n}": "{n} messages sent", "받은 handoff {n}": "{n} handoffs received", "이 기간의 세션": "sessions in this period",
     "티켓": "tickets", "메모": "memos",
     "일간 report": "Daily report", "주간 report": "Weekly report",
-    "요약": "Summary", "작업별 진행": "Progress by work", "세션": "Sessions", "메시지": "Messages",
+    "목표": "Goals", "요약": "Summary", "작업별 진행": "Progress by work", "세션": "Sessions", "메시지": "Messages",
     "남은 일": "Open items",
     "PR 머지 {n}": "PRs merged {n}", "PR 새로 염 {n}": "PRs opened {n}", "Jira 상태 변경 {n}": "Jira changes {n}",
     "작업한 세션 {n}": "Sessions worked {n}", "정리한 worktree {n}": "Worktrees cleaned {n}", "작업한 티켓 {n}": "Tickets worked {n}",
@@ -333,6 +333,8 @@ def render_work_markdown(data: dict) -> str:
     out = [f"# {_title(data)}", ""]
     if data.get("summary"):
         out += [f"- {x}" for x in _summary_lines(data)] + [""]
+    if data.get("goals"):
+        out += [f"## {t('목표')}", "", "```", *data["goals"], "```", ""]
     b, themes = buckets(data), _themes(data)
     for title, rows in ((t("완료한 일"), b["done"]), (t("진행 중인 일"), b["doing"])):
         out += [f"## {title} {len(rows)}", ""]
@@ -369,6 +371,8 @@ def render_work_slack(data: dict) -> str:
     b = buckets(data)
     out = [f"*{_title(data)}*", ""]
     out += [f"• {x}" for x in _summary_lines(data)]
+    if data.get("goals"):
+        out += ["", f"*{t('목표')}*", "```", *data["goals"], "```"]
     for title, rows in ((t("완료한 일"), b["done"]), (t("진행 중인 일"), b["doing"])):
         out += ["", f"*{title} {len(rows)}*"]
         out += [f"• {_name(w)} — {w['stage']}" for w in rows] or [f"• {t('없음')}"]
@@ -918,6 +922,15 @@ def _checks(data: dict, items: list) -> str:
     return f'<div class="alert" role="note">{"".join(parts)}</div>' if parts else ""
 
 
+def _goals_html(data: dict) -> str:
+    """목표 블록: 터미널과 같은 글을 그대로 (진척 n/m·근거·작업량)"""
+    if not data.get("goals"):
+        return ""
+    return (f'<section class="goals"><h2>{html.escape(t("목표"))}</h2>'
+            f'<pre style="white-space:pre-wrap;font:13px/1.6 var(--mono, ui-monospace, monospace);margin:0">'
+            f'{html.escape(chr(10).join(data["goals"]))}</pre></section>')
+
+
 def render_work_html(data: dict) -> str:
     """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 상태별 티켓 목록이고 줄을 누르면 펼침."""
     e = html.escape
@@ -976,6 +989,7 @@ def render_work_html(data: dict) -> str:
 <h1>{e(heading)}</h1>{lead}
 <div class="stats">{"".join(f'<div><b>{v}</b>{e(k)}</div>' for v, k in stats)}</div></header>
 {day_strip}
+{_goals_html(data)}
 {_checks(data, items)}
 <div>{views}</div>
 {"".join(blocks)}
@@ -1014,6 +1028,8 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
                 if d["groups"] or d["talks"]:
                     days.append(d)
         data["days"] = days
+        from stoner import goals  # 목표 n/m + 기간 안에 활동한 목표 없는 태그의 작업량
+        data["goals"] = goals.block(conn, now, start, end)
         if summarize:
             command = worklog.summarizer(conn)
             if not command:

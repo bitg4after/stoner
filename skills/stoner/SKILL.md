@@ -56,9 +56,10 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 
 ## 설치·설정
 
-- 처음 설치는 소스 폴더의 `install.sh` (~/.stoner 에 실행 환경을 만들고 `stoner setup` 실행. setup 은 작업 폴더를 세션 기록으로 추정해서 확인받음, `--root <폴더>` 로 지정 가능. 처음 sync + 최근 14일 대화 기록 가져오기까지 함), 상태 점검은 `stoner doctor` (필수·선택 항목과 없을 때 빠지는 기능 표시)
+- Homebrew로 설치할 때는 `brew install bitg4after/tap/stoner` 후 `stoner setup`. 업데이트는 `brew upgrade bitg4after/tap/stoner`
+- Git checkout 설치는 소스 폴더의 `install.sh` (~/.stoner 에 실행 환경을 만들고 `stoner setup` 실행. setup 은 작업 폴더를 세션 기록으로 추정해서 확인받음, `--root <폴더>` 로 지정 가능. 처음 sync + 최근 14일 대화 기록 가져오기까지 함), 상태 점검은 `stoner doctor` (필수·선택 항목과 없을 때 빠지는 기능 표시)
 - 세션 시작 때 `[stoner] stoner 업데이트 있음` 이 들어오면 사용자에게 한 줄로 알림 (하루 한 번만 옴)
-- 업데이트는 `stoner update` (상시 실행 listen 도 다시 띄움, 따로 다시 띄우려면 `stoner listen --restart`), 완전 제거는 `stoner uninstall` — 둘 다 사용자 설정·설치를 바꾸므로 **사용자가 직접 실행**하도록 안내 (uninstall 은 데이터 삭제를 물어봄)
+- Git checkout 업데이트는 `stoner update` (상시 실행 listen 도 다시 띄움, 따로 다시 띄우려면 `stoner listen --restart`), 완전 제거는 `stoner uninstall` — 둘 다 사용자 설정·설치를 바꾸므로 **사용자가 직접 실행**하도록 안내 (uninstall 은 데이터 삭제를 물어봄)
 - 지난 기록을 더 가져오려면 `stoner import --days 30` (여러 번 실행해도 중복 없음)
 - 설정 보기 `stoner config`, 바꾸기 `stoner config set KEY VALUE` (root·jira_url·slack_webhook·lang)
 
@@ -101,6 +102,19 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 - dispatcher 는 handoff 마다 정의된 주제 태그를 `--tag` 로 줌. 태그별 규칙(범위·제목 머리표·에픽)은 태그 설명에 적음
 - 보기: 받은 handoff 는 inbox·새 메시지 알림의 `tags:` 줄 · `stoner status --tag <태그>` (할 일표도 그 태그만, `--board`·`--json` 과 같이 씀) · MCP `status`/`who` 의 tag · `stoner top` 할 일 탭(줄·상세에 `#태그`, `t` 로 태그 거르기)·작업·세션 목록에 `#태그` 표시
 - 태그를 붙이는 규칙(어떤 작업에 무슨 태그)은 그 태그 설명에 남김 (`stoner tag def <이름> --edit <설명>`)
+
+## 목표
+
+목표 = 태그 하나 + 바라는 상태 한 문장 + 핵심 결과 1~5개(3~5개 권장) + 기한. 개념은 목표와 태그 둘뿐 — 작업 묶기는 태그 그대로(`send --tag <목표 이름>`), 에픽은 선택 속성
+
+- `stoner goal` (열린 목표 진척) · `stoner goal show <이름>` (근거·묶인 할 일·작업)
+- 만들기 (dispatcher·터미널만, 사용자 확인 후): `stoner goal add <이름> "바라는 상태" --due 2026-12-31 --kr "…" --kr "…" [--epic DP-1]`. 정의된 태그면 그 태그를 목표로 올림(이미 묶인 작업이 따라옴), 없으면 바라는 상태를 설명으로 태그도 만들고 알림
+- 고치기: `stoner goal set <이름> [바라는 상태] [--due …] [--epic …|""] [--kr 더할 것] [--kr-rm 번호]`
+- 체크 (어느 세션이나, 근거 필수): `stoner goal check <이름> <번호> --evidence <PR URL|명령 결과|메모>`. 전부 체크되면 '달성 후보' 안내만, 자동으로 안 닫음
+- 닫기 (사용자 확인 후): `stoner goal done <이름>` · `stoner goal drop <이름>` (목표 정보만 내리고 태그·작업은 남음, 다시 `goal add` 하면 핵심 결과를 1번부터 새로)
+- 태그 조작과 같이: `tag rename` 은 목표가 따라감, 목표 아닌 태그를 목표 태그로 `merge` 하면 그 작업이 목표로 들어옴, 둘 다 목표면 merge 거부, 열린 목표의 태그는 retire 거부
+- 진척: `stoner status`·`stoner report` 위쪽 목표 블록에 핵심 결과 n/m·근거·D-n·작업량(보조, 에픽 있으면 에픽 키). 목표 없는 정의된 태그는 작업량만 (status 는 최근 7일 안에 활동한 태그, report 는 그 기간). 비율 없음
+- MCP: `goal`(action list|add|set|show|check|done|drop, name, desired_state, due, key_results, remove_key_results, epic, key_result, evidence)
 
 ## 메시지
 

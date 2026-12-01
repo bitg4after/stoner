@@ -86,6 +86,8 @@ dispatcher 세션 (Claude 면 rewake 로 깨어남)
 
 다시 띄우기 간격은 120초에서 실패할 때마다 2배 (최대 1시간). 두 번째 실패 때 채널에 알림.
 
+cmux에서 띄운 Codex 디스패처의 기동 화면에 `Hooks need review`가 보이면 `listen`과 독립 `stoner watchdog`이 자동 교체를 보류하고 채널에 `stoner-dispatcher-<기동 ID>` workspace를 한 번 알린다. `/dispatcher`에서도 검토 대기를 확인할 수 있다. 사용자가 Codex 화면에서 훅을 검토하고 세션이 등록되면 대기 메시지가 그 세션으로 전달된다. 화면이 사라지고 120초 동안 세션이 등록되지 않으면 기존 재시도 정책을 이어간다.
+
 **고정 폴더·원칙 파일** (`ingress.dispatcher_start`, listen·`stoner watchdog` 알림의 [교체] 버튼과 자동 교체·`/dispatcher new` 가 같이 씀):
 
 - `dispatcher_cwd`: 새 dispatcher 의 `{cwd}`·실행 폴더. 있는 폴더면 그 폴더에서 띄워 그 폴더의 `CLAUDE.md`·메모리가 읽힘. 비었으면 작업 폴더(`root`). 없는 폴더면 작업 폴더에서 띄우고 채널에 경고

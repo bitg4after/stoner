@@ -94,10 +94,10 @@ def _unsafe_root(path: Path, protected: list[Path]) -> bool:
 
 
 def required_roots(work_root: Path | None = None) -> list[str]:
-    from stoner import lifecycle
+    from stoner import distribution, lifecycle
     from stoner.git_scan import _common_dir
 
-    git_dir = _common_dir(lifecycle.SRC)
+    git_dir = None if distribution.brew_prefix() else _common_dir(lifecycle.SRC)
     work = (work_root or Path(store.work_root())).expanduser().absolute()
     paths = [*([git_dir] if git_dir else []), work]
     protected = _protected_roots()

@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 ### 추가
+- Homebrew의 `bitg4after/tap`에서 Python CLI를 설치하고 업데이트할 수 있음. 설치 후 `stoner setup`으로 훅·MCP·스킬을 등록. 선택 기능인 Rust 바이너리는 Git checkout 설치에서 제공.
+- 목표: `stoner goal`·MCP `goal` — 태그 하나에 바라는 상태·핵심 결과(1~5)·기한을 붙임. `goal add` 는 정의된 태그면 목표로 올리고(이미 묶인 작업이 따라옴) 없으면 태그도 만듦. 핵심 결과는 근거와 함께 `goal check` (어느 세션이나), 만들기·고치기·`done`·`drop` 은 dispatcher·터미널만, `drop` 해도 태그는 남음. 에픽 키는 선택. `tag rename` 은 목표가 따라가고, 둘 다 목표인 merge·열린 목표 태그의 retire 는 거부. `status`·`report` 위쪽에 목표 블록(핵심 결과 n/m·근거·D-n·작업량)과 목표 없는 태그의 작업량 줄. dispatcher 원칙에 목표 정하기 절차를 더함
 - 작업 세션 상태 4가지와 탭 레인 (`lane_tabs`, 기본 on): 선택 대기·진행 중·유휴·완료. cmux 탭을 `stoner-wait`·`stoner-running`·`stoner-idle` workspace 에 모음 (완료는 유휴 안에서 탭 이름 앞 `✓ `, 실패만이면 `✗ `). 진행 중 ↔ 유휴는 감시기 회차가 맞춤 — 턴이 끝나고 `lane_idle_after_sec`(30초) 조용하면 유휴로, 유휴 탭의 턴이 `lane_running_after_sec`(10초) 넘으면 진행 중으로. 선택 대기에서 풀린 탭은 원래 자리가 레인(옛 `stoner-work` 포함)이면 원래 자리 대신 그때 상태의 레인으로 감 (답한 뒤 다시 섞이던 문제). 턴이 질문으로 끝난 글도 선택 대기로 봄 (`ask-text`, `lane_ask_text`). 레인 workspace 는 미리 만들어 고정하고 비어도 안 닫음, 옛 `stoner-work` 는 `stoner-idle` 로 이름을 바꿈, 새 작업 세션은 `stoner-running` 에 열림. herdr 는 pane 을 옮기고 Orca·그 밖 터미널은 이름 앞 `▶ `·`✓ `. 보고 있는 탭은 안 옮기고 모든 이동은 포커스 없이. 턴 끝(`Stop`·`SessionEnd`)을 `agent_session.turn_ended_at` 에 기록 (Python·Rust hook). 할 일표·`stoner top` 이름을 진행 중·선택 대기·유휴·완료로 맞추고, 진행 중인데 주인 세션이 멈춘 줄은 유휴로 보임. 판단층(신호 → 상태)은 순수 함수로 떼어 나중에 plugin·외부 프로그램으로 바꿀 수 있게 함, `stoner lanes --json` 으로 신호·결과 확인 ([session-lanes](docs/spec/session-lanes-v1.md))
 - `stoner inbox`·MCP `inbox`·새 메시지 알림에 handoff 태그를 제목 아래 `tags: #a #b` 줄로 표시
 - 묶음 승인: 열린 승인이 2건 이상이면 승인 전용 대화에 항목마다 위험도를 단 글 하나와 `[✅ 낮음·중간 N건 모두 승인]` 버튼을 올림. `/run` 스크립트·승인 대화의 위험 확인·일반 대화의 권한 확인 버튼이 대상이고, 높음은 늘 따로. 버튼 검증은 하나씩 승인과 같음 (승인 사용자·승인 전용 대화·1회용 nonce·버튼 모양·최근 인원 확인). 누를 때 항목마다 다시 확인해 만료·처리됨·화면의 창이 바뀐 것은 건너뜀. 스크립트는 줄을 세워 하나씩. 항목마다 `approval_batch` 기록을 남기고 개별 글은 고쳐 버튼을 내림. `/pending`·`/run` 을 보내면 묶음 글을 다시 올림 ([user-run](docs/spec/user-run-v1.md#묶음-승인-batchpy))
@@ -40,6 +42,7 @@
 - `wake_terminal` 기본값을 켜짐으로 바꿈: 깨울 대기자가 없는 쉬는 세션도 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구를 넣어 깨움 (고정 문구만, cmux 는 쓰던 글·확인 창이 있으면 거절, herdr 는 idle pane 만). 직접 `off` 로 둔 설정은 그대로 꺼짐. `stoner setup`·`stoner doctor` 에 켜짐과 끄는 방법(`stoner config set wake_terminal off`) 표시. 세션 무응답 알림은 꺼 둔 경우에만 다시 켜는 방법을 안내
 
 ### 수정
+- cmux에서 띄운 Codex 디스패처가 시작 시 훅 검토를 기다리면 채널에 workspace를 알리고 자동 교체를 보류함. 원래 세션이 등록되면 대기 요청을 그 세션으로 보냄.
 - `/run`·권한 승인 카드의 위험도가 거의 늘 '높음'이던 것을 의미 있게 고침. 높음은 정말 위험한 것만: 임시 폴더 밖 삭제·force push·`reset --hard`·이력 덮어쓰기·PR merge·저장소 관리·sudo·launchd·stoner·ssh·에이전트 설정·launchd 파일 쓰기·비밀값·받은 코드 실행·안을 못 보는 셸·다른 언어 실행·이름을 알 수 없는 명령·운영 서버 ssh·거래·송금. 중간은 보통 쓰기·네트워크·뒤에서 도는 작업·안이 보이는 `sh -c`·테스트 실행·`cmux send`·`stoner update`·`send`·`close`. 낮음은 읽기만 하는 것과 cmux 키 누르기 승인 묶음. 모르는 프로그램은 그대로 알리고 설명하지만 그것만으로는 중간. 명령 낱말은 셸 파서로 나눠서 주석·echo/printf 글·파일로 쓰는 heredoc 글·셸 내장(`set`·`export`·`for`·`[ ]` …)·변수 대입·검색어를 명령으로 세지 않음
 - 셸 파싱(`shellscan`)이 따옴표 대입(`LOG="$HOME/x"`)·배열(`A=(…)`)·here-string(`<<<"$x"`)·산술(`$((…))`) 하나 때문에 읽기를 포기하지 않음. 예전엔 그때 주석·파일로 쓰는 글까지 원문 전체를 판정해서, 주석이나 쓰는 파일에만 있는 `~/.stoner`·`stoner query` 로 guard 가 확인을 물었음. 인터프리터가 실행하는 코드는 그대로 전부 판정
 - 요청 할 일표가 실제 상황과 어긋나던 것: 주인 세션이 끝난 줄은 저장 상태(손으로 둔 `waiting-user` 등)와 상관없이 "세션 끝남 · 확인 필요" 로 따로 묶음 (`stoner top` `f` 거르기에도). '조용' 표시는 권한·질문 창이 떠 있을 때만 빼고 판정해서, 손으로 `waiting-user` 로 둔 줄도 오래 그대로면 표시됨. Codex 주인은 대화들이 같이 쓰는 app-server 데몬 pid 대신 sync 의 종료 기록으로 끝남을 판정

@@ -24,7 +24,10 @@ build-backend = "hatchling.build"
 packages = ["src/stoner"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.17.6",
+]
 
 [tool.ruff]
 line-length = 140  # E501 은 아직 켜지 않음 (기존 긴 줄이 많음). select 에 넣을 때 기준
@@ -36,3 +39,4 @@ select = ["F"]
 [tool.ruff.lint.per-file-ignores]
 # test_remote 의 pytest fixture(env)를 import 해서 인자로 받는 패턴
 "tests/test_fewer_prompts.py" = ["F811"]
+"tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀

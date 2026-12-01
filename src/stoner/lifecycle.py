@@ -7,10 +7,11 @@ import sys
 import time
 from pathlib import Path
 
-from stoner import hooks_install, i18n, install, store
+from stoner import distribution, hooks_install, i18n, install, store
 from stoner.proc import run
 
 _EN = {
+    "Homebrew 패키지 제거: {command}": "Remove the Homebrew package with {command}",
     "소스: {src} ({branch} ← {upstream})": "source: {src} ({branch} ← {upstream})",
     "{branch} 브랜치에 upstream 이 없음 → git -C {src} branch -u origin/<브랜치> 후 다시 실행":
         "branch {branch} has no upstream → run git -C {src} branch -u origin/<branch> and retry",
@@ -88,7 +89,7 @@ _EN = {
 }
 t = i18n.translator(_EN)
 
-SRC = Path(__file__).resolve().parents[2]  # 소스 폴더 (pyproject.toml 이 있는 곳). -e 설치라 여기서 바로 읽음
+SRC = distribution.source_tree()
 PLIST_GLOB = "dev.stoner.*.plist"
 # update_channel=release: 이 패턴의 가장 새 태그가 설치된 사본의 서명자 목록으로 SSH 서명 확인될 때만 받음 (보안 #22).
 # 목록은 받기 전 지금 설치된 쪽 파일을 씀 → upstream 이 목록을 같이 바꿔도 통하지 않음
@@ -223,6 +224,8 @@ def ensure_layout(dry_run: bool) -> None:
                 new.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(legacy), str(new))
                 _rewrite_plists(legacy, new)
+    if distribution.brew_prefix():
+        return
     if not in_home_venv():
         print(t("~/.stoner 설치가 아님 ({prefix}) → {src}/install.sh 로 설치하면 옮겨짐", prefix=sys.prefix, src=SRC))
         return
@@ -250,6 +253,10 @@ def ensure_layout(dry_run: bool) -> None:
 def update() -> int:
     """소스가 git checkout 이면 git pull --ff-only, 의존성이 바뀌었으면 다시 설치, 등록 상태를 새 코드로 다시 맞춤.
     예전 uv tool 설치면 install.sh 로 ~/.stoner 구조로 옮김."""
+    if distribution.brew_prefix():
+        from stoner import updates
+        print(updates.brew_update_message())
+        return 0
     if _git("rev-parse", "--git-dir") is None:
         print(t("{src} 는 git checkout 이 아님 → 소스를 새로 받은 뒤 install.sh 실행", src=SRC))
         return 1
@@ -330,6 +337,10 @@ def switch_source(source: str, dest: str | None = None) -> int:
     dest 가 이미 있으면 같은 URL 의 깨끗한 clone 일 때만 받아(ff) 씀. 새 소스의 install.sh 를 실행해 ~/.stoner/venv 를 다시 설치하고
     ~/.stoner/src·스킬 링크를 새 소스로 바꿈 (setup). 데이터·설정은 그대로. 옛 소스 경로는 설정 previous_source 에 남김.
     다른 곳의 코드를 실행하고 stoner(hook·guard) 자체를 바꿔 끼우므로 터미널에서 사람이 확인할 때만 진행 (받기 전에 물음)."""
+    if distribution.brew_prefix():
+        from stoner import updates
+        print(updates.brew_update_message())
+        return 1
     if not sys.stdin.isatty():
         print(t("--source 는 다른 곳의 install.sh 를 실행함 → 터미널에서 직접 실행해 확인해 주세요"))
         return 1
@@ -388,14 +399,17 @@ def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
     STONER_DB 로 옮긴 DB 는 지우지 않고 경로만 알려 줌."""
     home, data = store.stoner_home(), store.data_dir()
     custom_db = os.environ.get("STONER_DB")
+    brewed = distribution.brew_prefix() is not None
     print(f"[{t('지울 항목')}]")
     for line in ("- hook (Claude ~/.claude/settings.json · Codex ~/.codex/hooks.json 의 stoner 항목만)",
                  "- cmux 자동 승인 규칙 (~/.claude/settings.json permissions.allow 의 stoner 가 넣은 cmux 규칙)",
                  "- MCP 서버 등록 (Claude user scope · Codex config.toml)",
                  "- 스킬 링크 (~/.claude/skills/stoner · ~/.codex/skills/stoner)", "- 주기 sync·자동 report (launchd)",
-                 "- 명령 링크 ~/.local/bin/stoner", "- Slack 키체인 항목 (있으면 따로 물음)"):
+                 "- Slack 키체인 항목 (있으면 따로 물음)"):
         print("  " + t(line))
-    print("  " + t("- {home} (실행 환경·Rust 바이너리·소스 링크, Rust 자체는 남김)", home=home))
+    if not brewed:
+        print("  " + t("- 명령 링크 ~/.local/bin/stoner"))
+        print("  " + t("- {home} (실행 환경·Rust 바이너리·소스 링크, Rust 자체는 남김)", home=home))
     if data.exists():
         print("  " + t("- 데이터 폴더 {path} 는 남김" if keep_data else "- 데이터 폴더 {path} (DB·report·로그·설정 백업) — 따로 물음",
                        path=data))
@@ -419,7 +433,7 @@ def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
     legacy = [p.with_name(p.name + ".bak-stoner") for p in
               [path for path, _e, _a in hooks_install.TARGETS.values()] + [codex_config.config_path()]]
     link = link_path()
-    ours = link.is_symlink() and (home in link.resolve().parents or "uv/tools/stoner" in str(link.resolve()))
+    ours = not brewed and link.is_symlink() and (home in link.resolve().parents or "uv/tools/stoner" in str(link.resolve()))
     for path in [p for p in legacy if p.exists()] + ([link] if ours else []):
         print(t("제거: {path}", path=path))
         if not dry_run:
@@ -432,8 +446,11 @@ def uninstall(yes: bool, keep_data: bool, dry_run: bool) -> int:
         print(t("데이터 폴더 삭제: {path}" if drop else "데이터 폴더 남김: {path}", path=data))
     if custom_db and Path(custom_db).expanduser().resolve().parent != data.resolve():
         print(t("STONER_DB({path}) 는 기본 위치가 아니라 지우지 않음", path=custom_db))
-    print(t("소스 폴더는 남겨 둠: {src}", src=SRC))
     print(t("실행 중인 에이전트 세션은 다시 시작해야 hook·MCP 가 빠짐"))
+    if brewed:
+        print(t("Homebrew 패키지 제거: {command}", command=f"brew uninstall {distribution.BREW_FORMULA}"))
+        return 0
+    print(t("소스 폴더는 남겨 둠: {src}", src=SRC))
     uv_tool = _uv_tool_installed()
     if dry_run:
         print(t("제거: {path}", path=home))

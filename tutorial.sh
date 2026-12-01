@@ -28,5 +28,5 @@ if [ "$AGENT" = claude ]; then
   exec claude --append-system-prompt "$PROMPT" "$START"
 fi
 # Codex: -c 값은 TOML 로 읽으므로 JSON 문자열로 감쌈 (TOML 기본 문자열과 호환, 여러 줄·따옴표 그대로)
-VALUE=$(printf '%s' "$PROMPT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read(), ensure_ascii=False))')
+VALUE=$(printf '%s' "$PROMPT" | "${STONER_TUTORIAL_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(sys.stdin.read(), ensure_ascii=False))')
 exec codex -c "developer_instructions=$VALUE" "$START"

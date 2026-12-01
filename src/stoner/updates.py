@@ -8,10 +8,12 @@ import subprocess
 import sys
 import time
 
-from stoner import i18n, store
+from stoner import distribution, i18n, store
 from stoner.proc import run
 
 _EN = {
+    "Homebrew 설치 · 확인: {check} · 업데이트: {upgrade}":
+        "Homebrew install · check: {check} · update: {upgrade}",
     "업데이트 있음 {cur} → {new} · stoner update": "update available {cur} → {new} · stoner update",
     "업데이트 있음 (변경 {n}개) · stoner update": "update available ({n} changes) · stoner update",
     "최신 ({version}, {branch})": "up to date ({version}, {branch})",
@@ -24,6 +26,11 @@ t = i18n.translator(_EN)
 
 CHECK_EVERY = 24 * 3600
 KEYS = ("update_checked_at", "update_behind", "update_version", "update_branch", "update_error")
+
+
+def brew_update_message() -> str:
+    return t("Homebrew 설치 · 확인: {check} · 업데이트: {upgrade}",
+             check=f"brew outdated {distribution.BREW_FORMULA}", upgrade=distribution.BREW_UPGRADE)
 
 
 def _src():
@@ -48,6 +55,8 @@ def current_version() -> str | None:
 
 def check(conn: sqlite3.Connection, now: float, force: bool = False) -> dict:
     """마지막 확인이 하루 안이면 저장된 결과만 돌려줌. force 면 바로 확인. 실패해도 예외 없이 이유만 남김."""
+    if distribution.brew_prefix():
+        return {"checked_at": now, "behind": 0, "version": current_version(), "branch": None, "error": None}
     saved = state(conn)
     if os.environ.get("STONER_NO_UPDATE_CHECK") or (not force and now - saved["checked_at"] < CHECK_EVERY):
         return saved
@@ -99,6 +108,8 @@ def mark_updated(conn: sqlite3.Connection, now: float) -> None:
 
 def notice(conn: sqlite3.Connection) -> str | None:
     """업데이트가 있으면 한 줄 알림 (top·status 용). 없거나 확인 못 했으면 None."""
+    if distribution.brew_prefix():
+        return None
     s = state(conn)
     if not s["behind"]:
         return None
@@ -110,6 +121,8 @@ def notice(conn: sqlite3.Connection) -> str | None:
 
 def summary(conn: sqlite3.Connection) -> tuple[bool, str]:
     """doctor 용 (최신인지, 설명)."""
+    if distribution.brew_prefix():
+        return True, brew_update_message()
     s = state(conn)
     if s["error"]:
         return False, t("확인 못 함: {why}", why=t(s["error"]))
@@ -119,7 +132,7 @@ def summary(conn: sqlite3.Connection) -> tuple[bool, str]:
 
 def check_in_background(conn: sqlite3.Connection, now: float) -> None:
     """마지막 확인이 하루를 넘었으면 따로 떠서 확인 (top·status 가 기다리지 않게). 주기 sync 가 없는 사람용."""
-    if now - state(conn)["checked_at"] < CHECK_EVERY or os.environ.get("STONER_NO_UPDATE_CHECK"):
+    if distribution.brew_prefix() or now - state(conn)["checked_at"] < CHECK_EVERY or os.environ.get("STONER_NO_UPDATE_CHECK"):
         return
     with conn:  # 동시에 여러 번 뜨지 않게 먼저 시각을 남김
         store.set_setting(conn, "update_checked_at", str(now - CHECK_EVERY + 3600))
@@ -129,6 +142,10 @@ def check_in_background(conn: sqlite3.Connection, now: float) -> None:
 
 
 def run_check(quiet: bool) -> int:
+    if distribution.brew_prefix():
+        if not quiet:
+            print(brew_update_message())
+        return 0
     conn = store.connect()
     result = check(conn, time.time(), force=True)
     if not quiet:

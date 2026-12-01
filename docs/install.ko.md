@@ -2,7 +2,7 @@
 
 [English](install.md) · **한국어**
 
-필요한 것: macOS 또는 Linux, Python 3.12 이상, git, [uv](https://docs.astral.sh/uv/), Claude Code 또는 Codex 중 하나 이상.
+Git checkout 설치에 필요한 것: macOS 또는 Linux, Python 3.12 이상, git, [uv](https://docs.astral.sh/uv/), Claude Code 또는 Codex 중 하나 이상.
 (선택) Rust·C 컴파일러 — Rust 스캐너·hook·MCP 빌드용. 없으면 설치 중에 Rust 설치를 물어보고, 거절해도 Python 방식으로 동작함.
 
 ## 처음이면: 튜토리얼부터
@@ -24,7 +24,22 @@ stoner practice clean --apply         # 그 안에서 실행 (status·report wee
 stoner practice end                   # 지우기
 ```
 
-## 처음 설치
+## Homebrew로 설치
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup                             # 작업 폴더를 직접 정하려면: --root ~/code
+```
+
+setup에서 에이전트 훅·MCP·스킬을 등록함. Codex 설정을 적용하기 전에는 각각 동의를 받음. `stoner setup --dry-run`으로 적용할 설정을 미리 볼 수 있고, 이 과정에서 stoner의 로컬 DB가 초기화될 수 있음. Formula는 Python 스캐너·훅·MCP를 제공함. 선택 기능인 Rust 바이너리나 agentnet Python extras가 필요하면 Git checkout 방식으로 설치.
+
+`brew update`로 tap 정보를 갱신하고, `brew outdated bitg4after/tap/stoner`로 확인하고, `brew upgrade bitg4after/tap/stoner`로 업데이트. Homebrew의 `stoner setup`으로 등록한 훅·MCP·launchd 작업·스킬은 업그레이드 후에도 같은 경로를 사용함. 실행 중인 에이전트 세션은 MCP를 다시 불러오도록 재시작. 상시 listen을 쓰면 업그레이드 후 `stoner listen --restart`를 실행.
+
+Git checkout에서 전환할 때는 PATH에 Homebrew의 bin 디렉터리를 먼저 두고 기존 작업 폴더로 Homebrew 버전의 `stoner setup`을 실행. 이전에 등록한 launchd 작업은 Homebrew 실행 파일을 쓰도록 다시 등록.
+
+제거할 때는 먼저 `stoner uninstall --keep-data`로 에이전트 설정과 launchd 등록을 해제하고, `brew uninstall bitg4after/tap/stoner`를 실행.
+
+## Git checkout에서 설치
 
 이 레포를 계속 둘 곳에 받아서 **main 브랜치** checkout 에서 `install.sh` 를 실행함. 작업 브랜치 worktree 에서 설치하면 그 worktree 를 지울 때(`stoner clean` 등) stoner 도 같이 깨짐.
 
