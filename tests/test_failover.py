@@ -114,6 +114,27 @@ def test_unacked_request_alerts_then_replaces(env, auto):
     assert conn.execute("SELECT 1 FROM spawned_session WHERE session_id = ?", (new,)).fetchone()
 
 
+def test_hook_review_holds_auto_failover_and_shows_in_status(env, auto, monkeypatch):
+    conn = env["conn"]
+    sid = "launch"
+    with conn:
+        store.set_setting(conn, "dispatcher_command", "preset:cmux")
+        store.reserve_codex_launch(conn, sid, "/tmp", T0)
+        ingress.assign(conn, sid, T0, spawned=True)
+    request(conn, T0)
+    monkeypatch.setattr(ingress, "_codex_hook_review_visible", lambda launch_id: launch_id == sid)
+    assert failover.check(conn, None, T0 + 5 * MIN, log=lambda *_: None) == "wait"
+    assert not env["ch"].sent
+    assert run(env, T0 + 5 * MIN) == "wait"
+    assert "Hooks need review" in env["ch"].sent[0]
+    # listen and standalone watchdog share the same hold and notice.
+    ingress.manage(conn, env["ch"], T0 + 5 * MIN + 1, ingress.ManageState(), log=lambda *_: None)
+    assert run(env, T0 + 20 * MIN) == "wait"
+    assert len(env["ch"].sent) == 1
+    assert "Hooks need review" in failover.status_text(conn, T0 + 20 * MIN)
+    assert role_sid(conn) == sid and not env["spawned"]
+
+
 def test_unseen_delivery_is_rewoken_and_replacement_cancelled_on_ack(env, auto):
     """11-23 사례: 턴 끝(마지막 활동과 같은 때)에 '전달됨' 이 됐지만 세션은 못 본 채 쉼 → 교체 대신 먼저 다시 깨움.
     유예 안에 ack 하면 교체하지 않음."""

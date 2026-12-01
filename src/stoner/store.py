@@ -586,9 +586,12 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
     return conn
 
 
+CODEX_LAUNCH_TTL = 3600
+
+
 def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
     conn.execute("DELETE FROM codex_launch WHERE expires_at < ?", (now,))
-    conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + 3600))
+    conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + CODEX_LAUNCH_TTL))
 
 
 def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> None:
