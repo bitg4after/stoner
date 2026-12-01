@@ -268,6 +268,12 @@ _MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "p
               "write", "merge", "push", "comment", "share", "schedule", "apply", "execute", "run", "trigger", "invite",
               "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
 FAST_READ = "fast_read"  # allow(기본): 읽기만 하는 명령은 확인 없이 허용 · quiet: stoner 확인만 안 띄움 · off: 예전처럼
+FAST_READ_MODES = ("allow", "quiet", "off")
+
+
+def fast_read_mode(conn) -> str:
+    value = store.get_setting(conn, FAST_READ, "allow").strip().lower()
+    return value if value in FAST_READ_MODES else "off"
 SAFE_MCP = "remote_safe_mcp"  # _MCP_WRITE 판정을 건너뛸 MCP 도구 이름 (쉼표로, 이름 전체 일치. 예: "mcp__x__execute_code")
 
 
@@ -593,7 +599,7 @@ def check(payload: dict) -> str | None:
         principles = principles_path(conn)
         work_dirs = None
         relay_only = False
-        fast_read = store.get_setting(conn, FAST_READ, "allow").strip().lower()
+        fast_read = fast_read_mode(conn)
         safe_mcp: frozenset[str] = frozenset()
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음

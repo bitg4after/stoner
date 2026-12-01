@@ -374,6 +374,22 @@ def test_codex_pre_tool_use_ignores_forged_grant_rows(env):
     assert not (db.parent / "grant-allow.log").exists()
 
 
+def test_fast_read_does_not_approve_codex_escalation(env):
+    env, db, wt = env
+    payload = {"session_id": "s1", "cwd": str(wt), "tool_name": "Bash",
+               "tool_input": {"command": "stoner query 'SELECT 1'"}}
+    run_hook(env, {**payload, "hook_event_name": "SessionStart"}, agent="codex")
+    with store.connect() as conn:
+        store.set_setting(conn, "fast_read", "allow")
+    result = run_hook(env, {**payload, "hook_event_name": "PreToolUse"}, agent="codex")
+    assert result.returncode == 0 and result.stdout == ""
+    result = subprocess.run([sys.executable, "-m", "stoner.entry", "hook-notify", "codex"],
+                            input=json.dumps({**payload, "hook_event_name": "PermissionRequest"}),
+                            text=True, capture_output=True, env=env, timeout=30)
+    assert result.returncode == 0 and result.stdout == ""
+    assert not (db.parent / "auto-allow.log").exists()
+
+
 def test_codex_permission_request_ignores_forged_db_approvals(env):
     """#22 의 Codex PermissionRequest(hook-notify): 자리 비움 중 DB 에 직접 쓴 grant 행으로 허용하지 않고, 채널 답(DB 행)을
     기다리지도 않음 → 출력 없이 바로 끝나 Codex 확인 창. 위험 작업 거부는 hook 입력만 보고 정해서 그대로.
