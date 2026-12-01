@@ -267,7 +267,7 @@ def default_principles() -> str:
 
 
 def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> tuple[str, str, str | None]:
-    """새 dispatcher 를 띄울 (폴더, 첫 프롬프트, 채널 경고 또는 None). listen·감시기·/dispatcher new 가 같이 씀.
+    """dispatcher 시작에 쓸 (폴더, 첫 프롬프트, 경고 또는 None). 자동 기동과 수동 역할 지정에서 함께 사용.
     - 폴더: 설정 dispatcher_cwd 가 있는 폴더면 그것, 아니면 fallback(없으면 작업 폴더)
     - 원칙: 안내문 끝(시작 순서 앞)에 stoner 기본 원칙을 글 그대로 넣음 (파일을 읽게 하지 않으므로 확인 창이 없음).
       설정 dispatcher_principles 가
@@ -1991,14 +1991,18 @@ def role_main(action: str, role: str, session: str | None, force: bool = False) 
                  t("dispatcher 역할이 {new} 로 넘어감. 이미 받은 요청만 마무리하고 새 요청은 받지 말 것.", new=sid), now)
     print(t("{role} 맡음: {sid}", role=role, sid=sid))
     if role == ROLE:
+        _, prompt, warn = dispatcher_start(conn)
+        if warn:
+            print(warn, file=sys.stderr)
         if sid != os.environ.get("CLAUDE_CODE_SESSION_ID"):
             # 다른 세션에 맡김 → 안내문은 그 세션이 받아야 함 (쉬고 있어도 깨움)
             with conn:
-                mid = tell(conn, sid, dispatcher_prompt(), now)
+                mid = mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sid,
+                                   body=prompt, now=now, priority="wake", body_limit=None)
             print(t("안내문을 #{id} 로 {sid} 에 보냄", id=mid, sid=sid[:8]))
         else:
             print()
-            print(dispatcher_prompt())
+            print(prompt)
     sys.stdout.flush()
 
 
