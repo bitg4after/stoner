@@ -341,10 +341,38 @@ WORK_PROMPT = {
 }
 
 
-def work_prompt(title: str | None = None) -> str:
+# Codex 작업 세션: stoner 기록은 MCP 도구로 (stoner MCP 서버는 Codex sandbox 밖에서 돌고 send·ack·inbox 는 승인 없이 씀 →
+# ~/.stoner 를 Codex 쓰기 허용 폴더에서 빼도 확인 창이 늘지 않음). CLI 는 sandbox 안에서 DB 를 써야 해서 쓰지 않게 함
+WORK_PROMPT_CODEX = {
+    "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
+- stoner 는 셸 명령(`stoner ...`) 대신 stoner MCP 도구로 씀. 모든 도구에 `session` 으로 세션 시작 때 받은 이 세션 ID 를 넘김
+- 받은 메시지는 MCP `inbox` 로 확인해서 처리
+- stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
+- 수락은 MCP `ack`(id, state=accepted), 끝나면 `ack`(id, state=completed)
+- 결과는 MCP `send`(reply_to=<id>, body="...") 로 회신
+- 일이 끝나면 회신한 뒤 반드시 `ack`(id, state=completed) (못 하게 됐으면 failed, 안 맡으면 declined)
+- 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
+- 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
+- 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것
+- completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
+    "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
+- Use the stoner MCP tools, not shell commands (`stoner ...`). Pass this session's ID, given at session start, as `session` to every tool
+- Check received messages with the MCP `inbox` tool and handle them
+- Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
+- Accept with MCP `ack` (id, state=accepted), and when done `ack` (id, state=completed)
+- Reply with the result using MCP `send` (reply_to=<id>, body="...")
+- When the work is done, reply and then always `ack` (id, state=completed) (failed if you could not do it, declined if you do not take it)
+- Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
+- If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
+- If a user decision is really needed, do not mark it completed; ask in a reply instead
+- Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
+}
+
+
+def work_prompt(title: str | None = None, engine: str = "claude") -> str:
     """작업 세션 안내문. title 이 있으면 첫 줄에 넣음 — Codex 는 이름을 줄 실행 옵션이 없고 첫 입력으로 자동 제목을 지어서,
     안내문만 주면 작업 세션마다 'Stoner 작업 세션 처리' 같은 같은 이름이 됨."""
-    prompt = WORK_PROMPT["en" if i18n.lang() == "en" else "ko"]
+    prompt = (WORK_PROMPT_CODEX if engine == "codex" else WORK_PROMPT)["en" if i18n.lang() == "en" else "ko"]
     return f"{t('작업')}: {title}\n\n{prompt}" if title else prompt
 
 
@@ -1231,7 +1259,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                              now=now, reply_to=request[1])
             launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
             name = work_title(subject, body)
-            spawn(template, sid, str(path), work_prompt(name if engine == "codex" else None), name=name,
+            spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(), name=name,
                   **launch_options)
             from stoner import tabs
             tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)

@@ -261,3 +261,89 @@ def test_cmux_calls_use_current_socket_when_inherited_one_is_gone(tmp_path, monk
     adapters.cmux_message("S", "hi")
     adapters.cmux_focus("S", {"window": "w", "workspace": "ws", "title": "t"})
     assert envs == [None] * 4
+
+
+def test_busy_codex_keeps_message_for_turn_end_instead_of_cmux(db, monkeypatch, _no_detached_deliver):
+    """턴 중인 Codex 에 온 답장을 cmux 알림으로 '전달됨' 처리하면 턴 끝의 codex queue 도 PostToolUse 주입도 건너뜀 (#193c4550).
+    그대로 두고, Stop 에서 바로 deliver 를 띄워 codex queue 로 보냄."""
+    calls = []
+    monkeypatch.setattr(adapters, "run", fake_cmux(calls))
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "/bin/cmux")
+    cwd = str(db)
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": cwd}, time.time())
+    mid = send(kind="reply", sender="c1", to_type="session", to_value="x1", body="답")
+    conn = store.connect()
+    with conn:
+        assert adapters.push(conn, time.time(), {}) == [("x1", "작업 중 → 턴 끝에 codex queue 로 전달")]
+    assert not [c for c in calls if c[1:3] == ["agent", "message"]]
+    assert conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (mid,)).fetchone() is None
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": cwd}, time.time())
+    assert _no_detached_deliver == [True]
+    queued = []
+    monkeypatch.setattr(adapters, "codex_cli", lambda: "/bin/codex")
+    monkeypatch.setattr(adapters, "run", lambda args, timeout=0, **kw: queued.append(args) or "Queued")
+    with conn:
+        assert adapters.push(conn, time.time(), {}) == [("x1", "codex queue 로 전달")]
+    assert conn.execute("SELECT adapter FROM delivery WHERE message_id = ?", (mid,)).fetchone() == ("codex-queue",)
+
+
+def test_codex_without_hook_prompts_still_gets_cmux(db, monkeypatch):
+    """프롬프트 hook 기록이 없는 Codex(예: hook 미설치)는 예전처럼 cmux 알림."""
+    calls = []
+    monkeypatch.setattr(adapters, "run", fake_cmux(calls))
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "/bin/cmux")
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    conn = store.connect()
+    with conn:
+        assert adapters.push(conn, time.time(), {}) == [("x1", "cmux 로 알림 전달")]
+
+
+def test_codex_stop_without_pending_does_not_spawn_deliver(db, _no_detached_deliver):
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, time.time())
+    assert _no_detached_deliver == []
+
+
+def _handoff_to_x1(db, state="accepted"):
+    mid = send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="일")
+    conn = store.connect()
+    with conn:
+        conn.execute("UPDATE message SET state = ? WHERE id = ?", (state, mid))
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)}, time.time())
+    return conn, mid
+
+
+def _forwarded(conn):
+    return conn.execute("SELECT to_value, reply_to, kind, body FROM message WHERE sender = 'x1'").fetchall()
+
+
+def test_codex_question_left_in_terminal_is_forwarded_to_handoff_sender(db):
+    conn, mid = _handoff_to_x1(db)
+    text = "PR 을 머지해야 하나요? 앞서 머지 금지 지시가 있어서 확인이 필요합니다. 진행해도 될까요?"
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db),
+                          "last_assistant_message": text}, time.time())
+    (to, reply_to, kind, body), = _forwarded(conn)
+    assert (to, reply_to, kind) == ("c1", mid, "reply") and body.endswith(text) and "자동 전달" in body
+
+
+@pytest.mark.parametrize("text, state, replied", [
+    ("PR #38 머지 준비 완료. head abc123.", "accepted", False),  # 질문 아님
+    ("진행해도 될까요?", "completed", False),                      # 이미 끝낸 일
+    ("진행해도 될까요?", "accepted", True),                        # 이번 턴에 회신으로 이미 물음
+])
+def test_codex_turn_end_does_not_forward(db, text, state, replied):
+    conn, mid = _handoff_to_x1(db, state)
+    if replied:
+        send(kind="reply", sender="x1", to_type="session", to_value="c1", reply_to=mid, body="질문")
+    before = len(_forwarded(conn))
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db),
+                          "last_assistant_message": text}, time.time())
+    assert len(_forwarded(conn)) == before
+
+
+def test_long_question_is_trimmed_to_its_end(db):
+    conn, _ = _handoff_to_x1(db)
+    text = "가" * 1000 + " 진행할까요?"
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db),
+                          "last_assistant_message": text}, time.time())
+    body = _forwarded(conn)[0][3]
+    assert body.endswith("진행할까요?") and len(body) < 600 and "…" in body
