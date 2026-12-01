@@ -1,8 +1,9 @@
+import json
 import time
 
 import pytest
 
-from stoner import mailbox, mcp_server, report, store, tags
+from stoner import classify, external, mailbox, mcp_server, report, store, tags
 
 
 @pytest.fixture
@@ -132,3 +133,77 @@ def test_cli_tag_add_and_list(conn, monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["stoner", "tag", "add", "x"])
     with pytest.raises(SystemExit):  # worktree 밖 + --ticket 없음
         cli.main()
+
+
+def test_for_branch_repo_kind_and_short_topic():
+    assert tags.for_branch("stoner", "feat/auto-tagging") == ["stoner", "feat", "auto-tagging"]
+    assert tags.for_branch("app", "fix/board-stale-items") == ["app", "fix", "board-stale"]
+    assert tags.for_branch("app", "APP-12-login-page", "APP-12") == ["app", "login-page"]
+    assert tags.for_branch("app", "codex/fix-login") == ["app", "fix", "login"]
+    assert tags.for_branch("app", "feature/APP-9", "APP-9") == ["app", "feat"]
+    assert tags.for_branch("My Repo", None) == []  # 태그로 못 쓰는 이름은 버림
+    assert tags.for_prs([28, 3, 28, 31, 40]) == ["pr-40", "pr-31", "pr-28"]
+
+
+def test_handoff_gets_repo_pr_and_ticket_tags_without_tag_flag(conn):
+    with conn:
+        conn.execute("UPDATE worktree SET repo = 'stoner' WHERE path = '/w/APP-1-a'")
+        mid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", now=10.0,
+                           subject="stoner PR #28 리뷰", body="https://github.com/o/crypto_arbitrage/pull/7 도 봐 줘",
+                           refs=["#092c4d34"], tags=["Review"])
+    stored = conn.execute("SELECT tags FROM message WHERE id = ?", (mid,)).fetchone()[0]
+    assert json.loads(stored) == ["review", "crypto_arbitrage", "stoner", "pr-28", "pr-7"]  # 손으로 준 게 앞
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="d", to_type="ticket", to_value="APP-2", body="x", now=11.0)
+    assert json.loads(conn.execute("SELECT tags FROM message WHERE id = ?", (mid,)).fetchone()[0]) == ["r", "app-2"]
+    assert "app-2" not in tags.by_unit(conn).get("APP-2", [])  # 자기 티켓 키는 그 작업에 안 붙임
+    with conn:  # 태그로 쓸 게 없으면 NULL 그대로
+        mid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="일반 요청", now=12.0)
+    assert conn.execute("SELECT tags FROM message WHERE id = ?", (mid,)).fetchone()[0] is None
+
+
+def test_handoff_to_worktree_tags_its_work_at_once(conn):
+    with conn:
+        conn.execute("UPDATE worktree SET repo = 'stoner' WHERE path = '/w/scratch'")
+        mailbox.send(conn, kind="handoff", sender="d", to_type="worktree", to_value="/w/scratch", body="x", now=1.0)
+        mailbox.send(conn, kind="handoff", sender="d", to_type="worktree", to_value="/w/base", body="x", now=2.0)
+    assert tags.by_unit(conn) == {"untracked:/w/scratch": ["stoner"]}
+
+
+def test_handoff_tags_stop_at_the_next_handoff(conn):
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="x", now=10.0,
+                     tags=["first"])
+        mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="s1", body="y", now=30.0,
+                     tags=["second"])
+    worked(conn, "s1", "/w/APP-1-a", 20.0)  # 첫 일
+    worked(conn, "s1", "/w/APP-2-b", 40.0)  # 두 번째 handoff 뒤에 처음 손댄 일
+    assert tags.by_unit(conn) == {"APP-1": ["first"], "APP-2": ["second"]}
+
+
+def test_manual_tags_kept_and_removed_auto_tags_stay_removed(conn):
+    tags.add(conn, "APP-1", ["stoner"], source="cli")
+    with conn:
+        tags.add_auto(conn, "APP-1", ["stoner", "feat"], 5.0, "branch")
+    assert conn.execute("SELECT source FROM work_tag WHERE tag = 'stoner'").fetchone()[0] == "cli"
+    tags.remove(conn, "APP-1", ["feat"])
+    with conn:
+        tags.add_auto(conn, "APP-1", ["feat"], 6.0, "branch")
+    assert tags.by_unit(conn) == {"APP-1": ["stoner"]}
+
+
+def test_sync_tags_worktree_units_from_repo_branch_and_prs(conn, tmp_path):
+    from stoner import sync
+    from stoner.git_scan import Worktree
+    from stoner.snapshot import Row, Snapshot
+    keep = classify.Verdict(classify.PROTECT, [])
+    pr = external.PullRequest(28, "feat/auto-tagging", "main", "OPEN", None, "u28")
+    rows = [Row(Worktree("stoner", tmp_path / "auto", "feat/auto-tagging", "h"), [pr], None, 1.0, keep),
+            Row(Worktree("stoner", tmp_path / "main", "main", "h", is_main=True), [], None, 1.0, keep)]
+    with conn:
+        sync.sync(conn, Snapshot(tmp_path, rows, [], {}, False, True, [], 100.0))
+    got = tags.by_unit(conn)
+    assert got[f"untracked:{tmp_path / 'auto'}"] == ["auto-tagging", "feat", "pr-28", "stoner"]
+    assert f"untracked:{tmp_path / 'main'}" not in got  # 기준 checkout 은 작업 단위가 아님
+    out = report.status(conn, 100.0, str(tmp_path), tag="stoner")
+    assert "#auto-tagging #feat #pr-28 #stoner" in out and "APP-1" not in out
