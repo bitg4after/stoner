@@ -990,3 +990,9 @@ def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     app.handle(ord("g"), 40)
     assert app.message == "맡은 세션 없음"
     app.draw(FakeScreen(20, 120))
+
+
+def test_english_table_headers_keep_their_capitalized_translation(monkeypatch):
+    # 같은 한국어 키가 사전에 두 번 있으면 뒤 값이 앞 값을 덮어 머리글이 'work'·'text' 로 나왔음
+    monkeypatch.setenv("STONER_LANG", "en")
+    assert [top.t(k) for k in ("시각", "작업", "내용")] == ["Time", "Work", "Text"]

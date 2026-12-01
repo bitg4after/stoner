@@ -8,7 +8,6 @@
     export STONER_DB=/tmp/stoner-demo/stoner.db STONER_ROOT=/tmp/stoner-demo/code
     stoner top          # 예시 데이터로 보기
 """
-import json
 import os
 import shutil
 import subprocess
@@ -150,7 +149,7 @@ def build(base: Path) -> None:
     os.environ["STONER_DB"] = str(base / "stoner.db")
     os.environ["STONER_ROOT"] = str(code)
     os.environ["STONER_LANG"] = os.environ.get("STONER_LANG", "en")
-    from stoner import external, git_scan, store, sync as sync_mod
+    from stoner import store, sync as sync_mod
 
     # 1. 레포·기준 브랜치·티켓 브랜치·worktree
     paths = {}

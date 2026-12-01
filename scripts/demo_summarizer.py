@@ -3,7 +3,6 @@
     stoner config set summarizer 'python3 scripts/demo_summarizer.py'   (STONER_DB 를 예시 DB 로 둔 상태에서)
 clean --ai 의 판단 프롬프트가 오면 worktree 마다 의견을 돌려줌."""
 import json
-import re
 import sys
 
 ITEMS = {

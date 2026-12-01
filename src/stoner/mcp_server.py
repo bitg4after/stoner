@@ -4,7 +4,6 @@ import json
 import os
 import sys
 import time
-from pathlib import Path
 
 from stoner import adapters, agents, mailbox, remote, report, shared, store, tags
 
@@ -121,7 +120,6 @@ def call(name: str, args: dict) -> str:
             import contextlib
             import io
             from datetime import date
-            from pathlib import Path
             from stoner import digest
             kind = args["kind"]
             out = str(store.data_dir() / "reports" / f"{kind}-{{date}}.html")

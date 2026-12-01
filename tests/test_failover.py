@@ -766,7 +766,7 @@ def test_sleep_does_not_announce_recovery_or_use_up_the_grace(env, auto):
 
 
 def test_sleep_gap_check_can_be_turned_off(env):
-    conn, ch = env["conn"], env["ch"]
+    conn = env["conn"]
     with conn:
         store.set_setting(conn, "failover_sleep_gap_sec", "0")
     dispatcher(conn)
