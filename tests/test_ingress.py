@@ -974,8 +974,8 @@ def test_launcher_names_session_and_cmux_tab(tmp_path, monkeypatch, cmux_tab):
     out = tmp_path / "out"
     subprocess.run(["sh", str(script)], check=True, env={**os.environ, "OUT": str(out), "CMUX_SURFACE_ID": "SURF-1"})
     lines = out.read_text().splitlines()
-    claude = f"claude|--model|opus|--effort|medium|--session-id|abc|--name|it's \"탭\" $HOME|안내"
-    assert lines == ([f"cmux|rename-tab|--surface|SURF-1|--|it's \"탭\" $HOME", claude] if cmux_tab else [claude])
+    claude = "claude|--model|opus|--effort|medium|--session-id|abc|--name|it's \"탭\" $HOME|안내"
+    assert lines == (["cmux|rename-tab|--surface|SURF-1|--|it's \"탭\" $HOME", claude] if cmux_tab else [claude])
 
 
 def test_spawn_passes_name_to_tab_and_claude(tmp_path, monkeypatch):

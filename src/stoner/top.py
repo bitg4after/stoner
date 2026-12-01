@@ -9,7 +9,6 @@ import time
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, updates
 
@@ -38,14 +37,14 @@ _EN = {
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
     "최근 이벤트": "Recent events", "메시지": "Messages",
     "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
-    "세션 {n} ({agents})": "sessions {n} ({agents})", "작업 {n}": "Work {n}", "작업 {n}개": "work {n}",
+    "세션 {n} ({agents})": "sessions {n} ({agents})", "작업 {n}개": "work {n}",
     "정리 자동 {auto} / 확인 {ask}": "cleanup auto {auto} / review {ask}",
     "미전달 메시지 {n}": "undelivered {n}", "마지막 sync {ago}": "last sync {ago}",
     "대기": "pending", "전달{n}": "sent {n}", "/확인{n}": "/acked {n}",
     # 표 머리글
     "ID": "ID", "에이전트": "Agent", "버전": "Version", "환경": "Env", "마지막": "Last",
     "worktree": "Worktrees", "티켓": "Ticket", "상태": "Status", "정리": "Cleanup", "제목": "Title",
-    "시각": "Time", "작업": "Work", "내용": "Summary", "종류": "Kind", "보낸 쪽": "From", "받는 쪽": "To",
+    "시각": "Time", "작업": "Work", "내용": "Text", "종류": "Kind", "보낸 쪽": "From", "받는 쪽": "To",
     "전달": "Delivery", "항목": "Setting", "값": "Value", "설명": "Note",
     # 설정
     "언어": "Language", "TUI 스타일": "TUI style", "색상 팔레트": "Color palette",
@@ -72,7 +71,7 @@ _EN = {
     "{n}회": "{n}x",
     "PR (hook 기록)": "PRs (seen by hook)",
     " (추정)": " (guessed)", "메모": "Memos", "메모 {n}": "Memos {n}", "직접": "you", "남긴 곳": "from", "남긴 곳     직접 (top 또는 터미널)": "from        you (top or terminal)",
-    "내용": "text", "작업": "work", "없음 — stoner memo '내용' 또는 에이전트에게 '메모해 둬'":
+    "없음 — stoner memo '내용' 또는 에이전트에게 '메모해 둬'":
         "none — stoner memo '<text>' or ask an agent to note it",
     "이 세션이 남긴 메모 {n}": "memos left by this session {n}", "메모 #{ref}": "memo #{ref}",
     "끝남 {ago}": "done {ago}", "열림": "open", "#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림":
@@ -150,7 +149,7 @@ _EN = {
     "↑↓ 탭 선택": "↑↓ pick tab", "→/Enter 목록으로": "→/Enter to list", "r 갱신": "r refresh", "s sync": "s sync",
     "← 탭으로": "← tabs", "↑↓ PgUp/PgDn 선택": "↑↓ PgUp/PgDn select", "→/Enter 상세": "→/Enter details",
     "g 이동/열기": "g focus/open", "c 복사": "c copy", "→/Enter 바꾸기": "→/Enter change",
-    "Enter 보내기": "Enter send", "Shift+Enter 줄바꿈": "Shift+Enter newline", "⌥⌫ 단어": "⌥⌫ word",
+    "Shift+Enter 줄바꿈": "Shift+Enter newline", "⌥⌫ 단어": "⌥⌫ word",
     "⌘⌫ 줄 삭제": "⌘⌫ line", "Tab 방식 전환(stoner 메시지 ↔ 직접 입력)": "Tab switch (stoner message ↔ direct input)",
     "Esc 취소": "Esc cancel", "에이전트 작업 현황": "agent work status", "세션": "sessions",
     "확인 필요": "review", "미전달": "undelivered", "←→ 값 바꾸기": "←→ change value", "Enter/Esc 완료": "Enter/Esc done",

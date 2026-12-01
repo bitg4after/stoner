@@ -381,11 +381,6 @@ def render_work_slack(data: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def _to_slack(md: str) -> str:
-    md = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"<\2|\1>", md).replace("**", "*")
-    return re.sub(r"^#+ (.*)$", r"*\1*", md, flags=re.M)
-
-
 def _to_text(md: str) -> str:
     md = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", md).replace("**", "").replace("`", "")
     return re.sub(r"^#+ ", "", md, flags=re.M)
@@ -945,7 +940,7 @@ def render_work_html(data: dict) -> str:
         for wd in range(7):
             n = per_day[wd]
             date_ = time.localtime(data["start"] + wd * 86400)
-            cells.append(f'<button type="button"' + (f' data-period="{ids[wd]}"' if wd in ids else " disabled")
+            cells.append('<button type="button"' + (f' data-period="{ids[wd]}"' if wd in ids else " disabled")
                          + f'><i style="height:{max(3, round(40 * n / peak)) if n else 2}px"></i>'
                          f'<span>{labels[wd]} {date_.tm_mon}/{date_.tm_mday}<small>{n}</small></span></button>')
         day_strip = f'<nav class="days" aria-label="{e(t("기간"))}">{"".join(cells)}</nav>'

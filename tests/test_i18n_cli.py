@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import adapters, agents, classify, gc, git_scan, hooks_install, install, mailbox, mcp_server, report, store
+from stoner import adapters, agents, classify, gc, hooks_install, install, mailbox, mcp_server, report, store
 from stoner.classify import ACTIVE, ASK, AUTO, PROTECT, Verdict, classify as classify_wt
 from stoner.external import PullRequest, Ticket
 from stoner.git_scan import Worktree
