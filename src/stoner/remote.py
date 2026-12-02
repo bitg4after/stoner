@@ -105,8 +105,13 @@ _EN = {
     "승인은 사용자가 버튼을 눌러야만 됨":
         "→ Tell the user briefly and attach the buttons with `stoner send --to channel:{channel} --ask {token} \"...\"`. "
         "Only the user's button press approves",
-    "→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
-        "→ Attach it with `--ask {token}`, or when the user answers in text, `stoner remote answer {token} <answer> --ref <answer message id>`",
+    "→ `--ask {token}` 로 질문을 붙일 것. 사용자가 그 질문 글에 답장하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
+        "→ Attach the question with `--ask {token}`. If the user replies to that question message, "
+        "use `stoner remote answer {token} <answer> --ref <answer message id>`",
+    "보기 답은 같은 대화에서 해당 질문 글에 답장한 메시지여야 함":
+        "A choice answer must reply to that question message in the same conversation",
+    "글로 답하려면 이 질문에 보기 번호 또는 이름만 답장해 주세요":
+        "To answer in text, reply to this question with just the option number or label",
     "→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`":
         "→ Summarize it with what the user needs to answer, without --ask; when the user answers in text, "
         "`stoner remote answer {token} <answer> --ref <answer message id>`",
@@ -120,8 +125,8 @@ _EN = {
         "Permission prompts are answered only by the user's button — attach buttons with --ask",
     "--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함":
         "--ref must be a message the user sent on the channel after the ask was forwarded",
-    "보기 답은 사용자가 고른 번호나 보기 이름이 --ref 메시지 안에 있어야 함":
-        "a choice answer needs the number or option name the user picked in the --ref message",
+    "보기 답은 --ref 메시지에 적힌 하나의 보기 번호 또는 이름과 같아야 함":
+        "The answer must match the single option number or label in the --ref message",
     "입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)":
         "An input-wait answer must be the user's own words (found in the --ref message)",
 }
@@ -729,7 +734,8 @@ def _on_screen(row: dict, screen: str) -> bool:
         return _shows(row, screen)
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
-        return any(o[:20] in screen for o in options if o)
+        prompt = _norm_screen(row.get("full_summary") or row["summary"] or "")
+        return bool(prompt and prompt in _norm_screen(screen) and any(o[:20] in screen for o in options if o))
     seen = _norm_screen(screen)
     lines = (_norm_screen(re.sub(r"[*`#>]", "", x))[:30] for x in (row["summary"] or "").splitlines())
     return any(len(x) >= 10 and x in seen for x in lines)
@@ -776,6 +782,8 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
             buttons.append([(grant.label(conn), f"ra:{token}:g")])
     elif options:
         buttons = [[(f"{i}. {label}"[:60], f"ra:{token}:{i}")] for i, label in enumerate(options, 1)]
+        if row["forwarded_at"]:
+            lines += ["", t("글로 답하려면 이 질문에 보기 번호 또는 이름만 답장해 주세요")]
     if buttons:
         lines += ["", t("자리 비움 중 — {min}분 안에 답이 없으면 거부", min=minutes) if is_away
                   else t("버튼은 {min}분 동안 한 번만 쓸 수 있음", min=minutes)]
@@ -978,7 +986,8 @@ def forward_text(conn, row: dict, channel: str) -> str:
         lines.append(t("→ --ask 없이 답에 필요한 내용까지 요약해 알리고, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
                        token=row["token"]))
     else:
-        lines.append(t("→ `--ask {token}` 로 붙이거나, 사용자가 글로 답하면 `stoner remote answer {token} <답> --ref <답 메시지 id>`",
+        lines.append(t("→ `--ask {token}` 로 질문을 붙일 것. 사용자가 그 질문 글에 답장하면 "
+                       "`stoner remote answer {token} <답> --ref <답 메시지 id>`",
                        token=row["token"]))
     return "\n".join(lines)
 
@@ -1270,10 +1279,7 @@ def _open_on_screen(conn, row: dict) -> bool:
     if not surface:
         return False
     screen = _screen(surface)
-    if row["kind"] == "permission":
-        return _shows(row, screen)
-    options = json.loads(row["options"]) if row["options"] else []
-    return any(o[:20] in screen for o in options if o)
+    return _on_screen(row, screen)
 
 
 class Closed(ValueError):
@@ -1444,6 +1450,11 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
         return t("이미 처리됐거나 만료됨"), None
+    if row["kind"] == "choice":
+        # Serialize button and text answers that read the same open row before either sent the key.
+        claim = conn.execute("UPDATE remote_ask SET state = state WHERE token = ? AND state = 'sent'", (token,))
+        if not claim.rowcount:
+            return t("이미 처리됐거나 만료됨"), None
     if now - row["created_at"] > ttl(conn):
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
@@ -1464,8 +1475,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
         return t("이미 처리됐거나 만료됨"), None
     screen = _screen(surface)
-    marks = DIALOG_MARKS if row["kind"] == "permission" else tuple(o[:20] for o in options if o)
-    if not any(m in screen for m in marks):
+    visible = _on_screen(row, screen) if row["kind"] == "choice" else any(m in screen for m in DIALOG_MARKS)
+    if not visible:
         return close("stale", t("화면에 확인 창이 없음"))
     if row["kind"] == "permission" and not _shows(row, screen):
         return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
@@ -1579,7 +1590,8 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
         raise ValueError(t("이미 처리됐거나 만료됨"))
     msg = conn.execute("SELECT sender, created_at FROM message WHERE id = ?", (ref.lstrip("#"),)).fetchone()
     channel = msg[0].removeprefix("external:") if msg and msg[0].startswith("external:") else None
-    src = conn.execute("SELECT author_id, forwarded, text FROM inbound WHERE channel = ? AND message_id = ?",
+    src = conn.execute("SELECT author_id, forwarded, text, thread_ref, reply_to_ext FROM inbound "
+                       "WHERE channel = ? AND message_id = ?",
                        (channel, ref.lstrip("#"))).fetchone() if channel else None
     if not src or src[1] or src[0] not in ingress.allowed_users(conn, channel) or msg[1] <= row["forwarded_at"]:
         raise ValueError(t("--ref 는 질문을 넘긴 뒤 사용자가 채널로 직접 보낸 메시지여야 함"))
@@ -1590,16 +1602,16 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
         if not answer.strip() or _norm_text(answer) not in _norm_text(src[2] or ""):
             raise ValueError(t("입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)"))
         return _type_answer(conn, row, answer, now)
-    choice = answer.strip()
+    target = posted_ask(conn, src[3], src[4])
+    if row["state"] != "sent" or not target or target["token"] != token:
+        raise ValueError(t("보기 답은 같은 대화에서 해당 질문 글에 답장한 메시지여야 함"))
+    choice, said = _norm_text(answer), _norm_text(src[2] or "")
     options = json.loads(row["options"]) if row["options"] else []
-    if not choice.isdigit():
-        choice = next((str(i) for i, o in enumerate(options, 1) if o.strip().lower() == choice.lower()), choice)
-    # 보기도 사용자 말에 근거해야 함: 번호(낱말로)나 보기 이름이 --ref 메시지에 있어야 함
-    said = src[2] or ""
-    label = options[int(choice) - 1] if choice.isdigit() and 0 < int(choice) <= len(options) else None
-    if not (re.search(rf"(?<!\d){re.escape(choice)}(?!\d)", said) or (label and _norm_text(label) in _norm_text(said))):
-        raise ValueError(t("보기 답은 사용자가 고른 번호나 보기 이름이 --ref 메시지 안에 있어야 함"))
-    return _answer(conn, row, choice, now)[0]
+    labels = [(str(i), _norm_text(label)) for i, label in enumerate(options, 1)]
+    selected = [(number, label) for number, label in labels if said and said in (number, f"{number}번", label)]
+    if len(selected) != 1 or choice not in selected[0]:
+        raise ValueError(t("보기 답은 --ref 메시지에 적힌 하나의 보기 번호 또는 이름과 같아야 함"))
+    return _answer(conn, row, selected[0][0], now)[0]
 
 
 def answer_main(token: str, answer: str, ref: str) -> None:

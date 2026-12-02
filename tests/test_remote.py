@@ -1419,8 +1419,9 @@ def disp_cli(monkeypatch, *args):
     cli.main()
 
 
-def user_says(conn, n, text, now, forwarded_=False, author=OWNER):
-    m = Inbound("telegram", f"{CHAT}:u{n}", CHAT, author, "me", text, None, forwarded_, True)
+def user_says(conn, n, text, now, forwarded_=False, author=OWNER, *, chat=CHAT, reply_to=None):
+    m = Inbound("telegram", f"{chat}:u{n}", chat, author, "me", text, reply_to, forwarded_, True,
+                replied=bool(reply_to))
     return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1].message_id
 
 
@@ -1602,20 +1603,45 @@ def choice_token(conn):
 
 def test_remote_answer_forwards_choice_only_with_later_user_message(disp, monkeypatch, capsys):
     conn, calls = disp
-    early = user_says(conn, 1, "2번", 105.0)              # 넘기기 전 메시지
+    ch = ButtonChannel()
+    original_chat = "56"
+    request = user_says(conn, 1, "프론트엔드 작업을 시작해줘", 95.0, chat=original_chat)
     token = choice_token(conn)
-    remote.flush(conn, ButtonChannel(), 107.0, CHAT)
+    remote.flush(conn, ch, 107.0, CHAT)
     assert "보기: 1. React · 2. Vue" in forwarded(conn)[0]
+    with monkeypatch.context() as m:
+        m.setattr(remote.time, "time", lambda: 108.0)
+        disp_cli(monkeypatch, "send", "프론트엔드 방식을 골라 주세요", "--reply", request, "--ask", token)
+    capsys.readouterr()
+    assert ingress.flush_outbound(conn, ch, 109.0, log=lambda *_: None) == 1
+    assert ch.buttons == [[[("1. React", f"ra:{token}:1")], [("2. Vue", f"ra:{token}:2")]]]
+    question = f"{original_chat}:902"
+    assert conn.execute("SELECT thread_ref, external_id FROM remote_ask WHERE token = ?", (token,)).fetchone() == (
+        original_chat, question)
+
     calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
-    fwd = user_says(conn, 2, "2번", 110.0, forwarded_=True)  # 전달된 글
+    press(conn, ch, f"ra:{token}:2", question, 109.5, author="222", chat=original_chat)
+    press(conn, ch, f"ra:{token}:2", f"{CHAT}:902", 109.6)
+    early = user_says(conn, 2, "2번", 105.0)
+    fwd = user_says(conn, 3, "2번", 110.0, forwarded_=True, chat=original_chat, reply_to=question)
     with conn:
         conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at, "
                      "expires_at) VALUES ('stn1', 'event', 's1', 'session', 'disp', '2', 'normal', 'open', 111, 99999)")
     for bad in (early, fwd, "stn1", "nope"):
         with pytest.raises(ValueError, match="--ref"):
             remote.answer_forwarded(conn, token, "2", bad, 112.0)
+
+    unrelated = user_says(conn, 4, "Vue 로", 112.1, chat=original_chat)
+    other_chat = user_says(conn, 5, "Vue 로", 112.2, reply_to=f"{CHAT}:902")
+    other_message = user_says(conn, 6, "Vue 로", 112.3, chat=original_chat, reply_to=f"{original_chat}:901")
+    for bad in (unrelated, other_chat, other_message):
+        with pytest.raises(ValueError, match="질문 글"):
+            remote.answer_forwarded(conn, token, "2", bad, 112.9)
     assert calls["keys"] == []
-    ok = user_says(conn, 3, "Vue 로", 113.0)
+    ambiguous = user_says(conn, 7, "React와 Vue 중 아직 고민 중", 112.95, chat=original_chat, reply_to=question)
+    with pytest.raises(ValueError, match="보기 답"):
+        remote.answer_forwarded(conn, token, "2", ambiguous, 112.99)
+    ok = user_says(conn, 8, "Vue", 113.0, chat=original_chat, reply_to=question)
     for wrong in ("1", "React"):                             # 사용자 말에 없는 보기는 못 고름
         with pytest.raises(ValueError, match="보기 답"):
             remote.answer_forwarded(conn, token, wrong, ok, 113.5)
@@ -1627,6 +1653,32 @@ def test_remote_answer_forwards_choice_only_with_later_user_message(disp, monkey
     assert calls["keys"] == [("send", "--force", "--surface", "SURF", "2")] and state(conn, token) == "done"
     with pytest.raises(ValueError, match="이미 처리"):        # 1회용
         remote.answer_forwarded(conn, token, "2", ok, 114.0)
+    press(conn, ch, f"ra:{token}:2", question, 115.0, chat=original_chat)
+    assert len(calls["keys"]) == 1
+
+
+def test_choice_stays_local_when_screen_shows_a_different_question(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = choice_token(conn)
+    remote.flush(conn, ch, 107.0, CHAT)
+    calls["screen"] = "문서 예제에는 어떤 걸 넣을까요?\n❯ 1. React\n  2. Vue"
+    press(conn, ch, f"ra:{token}:2", ch_ext(ch), 110.0)
+    assert calls["keys"] == [] and state(conn, token) == "stale"
+
+
+def test_choice_with_a_stale_snapshot_is_not_sent_twice(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = choice_token(conn)
+    remote.flush(conn, ch, 107.0, CHAT)
+    calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
+    row, = remote._rows(conn, "token = ?", (token,))
+    press(conn, ch, f"ra:{token}:2", ch_ext(ch), 110.0)
+    with conn:
+        result, _ = remote._answer(conn, row, "2", 110.0)
+    assert result == "이미 처리됐거나 만료됨"
+    assert len(calls["keys"]) == 1
 
 
 def test_remote_answer_types_input_wait_only_with_users_words(disp, tmp_path):
