@@ -288,21 +288,23 @@ class Telegram:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200]}, 30)
 
     def edit_message(self, thread_ref: str, external_id: str, text: str,
-                     buttons: list[list[tuple[str, str]]] | None = None) -> None:
+                     buttons: list[list[tuple[str, str]]] | None = None, *, plain_text: bool = False) -> None:
         """보낸 메시지 본문을 바꾸고 버튼을 내림 (buttons 를 주면 그 버튼으로 바꿈)."""
+        body = text[:TEXT_LIMIT - 100]
         payload = {"chat_id": int(thread_ref), "message_id": int(external_id.rsplit(":", 1)[1]),
-                   "text": render(text[:TEXT_LIMIT - 100]), "parse_mode": "HTML",
-                   "link_preview_options": {"is_disabled": True}}
-        if buttons:
+                   "text": body, "link_preview_options": {"is_disabled": True}}
+        if not plain_text:
+            payload.update(text=render(body), parse_mode="HTML")
+        if buttons is not None or plain_text:
             payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row]
-                                                           for row in buttons]}
+                                                           for row in buttons or []]}
         try:
             self._call("editMessageText", payload, 30)
         except ChannelError as e:
-            if "parse entities" not in str(e):
+            if plain_text or "parse entities" not in str(e):
                 raise
             del payload["parse_mode"]
-            payload["text"] = text[:TEXT_LIMIT - 100]
+            payload["text"] = body
             self._call("editMessageText", payload, 30)
 
     def reply(self, thread_ref: str, text: str, reply_to_ext: str | None, footer: str | None = None,

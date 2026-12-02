@@ -15,6 +15,7 @@ CWD = "/work/repo"
 class Bot:
     def __init__(self):
         self.cards = []
+        self.edits = []
         self.fail = False
 
     def send_buttons(self, chat, text, buttons, *, plain_text):
@@ -23,6 +24,10 @@ class Bot:
             raise ChannelError("send failed")
         self.cards.append((chat, text, buttons))
         return f"{chat}:{len(self.cards)}"
+
+    def edit_message(self, chat, message_id, text, *, plain_text):
+        assert plain_text
+        self.edits.append((chat, message_id, text))
 
     def answer_callback(self, callback_id, text):
         assert callback_id == 'callback'
@@ -137,6 +142,8 @@ def test_turn_waits_for_authoritative_completion(bridge):
         ("click", lambda: bot.callback()),
         ("rpc", {"method": "serverRequest/resolved", "params": {"threadId": "thread", "requestId": 0}}),
         ("rpc", {"method": "item/completed", "params": {"threadId": "thread", "turnId": "turn",
+                 "item": {"id": "item", "type": "commandExecution", "status": "completed"}}}),
+        ("rpc", {"method": "item/completed", "params": {"threadId": "thread", "turnId": "turn",
                  "item": {"type": "agentMessage", "text": "Finished."}}}),
         ("rpc", {"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn",
                                                                                    "status": "completed"}}}),
@@ -151,6 +158,10 @@ def test_turn_waits_for_authoritative_completion(bridge):
         "initialize", "initialized", "thread/start", "turn/start", "decision",
     ]
     assert json.loads(output[0]) == "Finished."
+    assert [edit[2].splitlines()[0] for edit in bot.edits] == [
+        "Approval sent · awaiting command result", "✅ Command completed",
+    ]
+    assert all(edit[:2] == ("11", "11:1") for edit in bot.edits)
 
 
 @pytest.mark.parametrize("choices, expected", [
@@ -216,6 +227,8 @@ send(id=42, method="item/commandExecution/requestApproval",
 assert json.loads(sys.stdin.readline()) == {"id": 42, "result": {"decision": "decline"}}
 send(method="serverRequest/resolved", params={"threadId": "thread", "requestId": 42})
 send(method="item/completed", params={"threadId": "thread", "turnId": "turn",
+     "item": {"id": "item", "type": "commandExecution", "status": "declined"}})
+send(method="item/completed", params={"threadId": "thread", "turnId": "turn",
      "item": {"type": "agentMessage", "text": "Declined."}})
 send(method="turn/completed", params={"threadId": "thread", "turn": {"id": "turn", "status": "completed"}})
 """)
@@ -235,8 +248,12 @@ send(method="turn/completed", params={"threadId": "thread", "turn": {"id": "turn
             except Empty:
                 return [], cursor
 
-    assert codex_telegram._run_process(str(script), MockPollingBot(), str(11), str(tmp_path.resolve()), "Task") == 0
+    telegram = MockPollingBot()
+    assert codex_telegram._run_process(str(script), telegram, "11", str(tmp_path.resolve()), "Task") == 0
     assert json.loads(capsys.readouterr().out) == "Declined."
+    assert [edit[2].splitlines()[0] for edit in telegram.edits] == [
+        "Decline sent · awaiting command result", "🚫 Command declined",
+    ]
 
 
 def test_operator_cli_does_not_pass_bot_token_to_codex(monkeypatch, capsys):
@@ -336,3 +353,30 @@ def test_app_server_cancel_is_a_supported_one_shot_negative_decision(bridge):
     clock[0] = 1000
     app.expire()
     assert sent[-1] == {"id": 1, "result": {"decision": "cancel"}}
+
+
+def test_closed_card_buttons_are_explicitly_removed(monkeypatch):
+    from stoner.channels.telegram.bot import Telegram
+
+    bot = Telegram("mock")
+    requests = []
+    monkeypatch.setattr(bot, "_call", lambda method, payload, timeout: requests.append((method, payload)))
+    bot.edit_message("11", "11:2", "✅ Command completed\nCommand: `true`", plain_text=True)
+    assert requests[0][0] == "editMessageText"
+    payload = requests[0][1]
+    assert payload["text"] == "✅ Command completed\nCommand: `true`"
+    assert payload["reply_markup"] == {"inline_keyboard": []}
+    assert "parse_mode" not in payload
+
+
+def test_click_is_not_replayed_if_telegram_cannot_edit_card(bridge, monkeypatch):
+    app, bot, sent, _ = bridge
+    app.offer(approval(), "thread", "turn")
+
+    def fail(*args, **kwargs):
+        raise ChannelError("edit failed")
+
+    monkeypatch.setattr(bot, "edit_message", fail)
+    assert app.click(bot.callback())
+    assert not app.click(bot.callback())
+    assert sent == [{"id": 0, "result": {"decision": "accept"}}]

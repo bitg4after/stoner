@@ -59,6 +59,14 @@ class Card:
     buttons: str
     deadline: float
     negative: str
+    item_id: str
+
+
+COMMAND_RESULTS = {
+    "completed": "✅ Command completed",
+    "failed": "❌ Command failed",
+    "declined": "🚫 Command declined",
+}
 
 
 def negative_decision(choices):
@@ -80,6 +88,7 @@ class Approvals:
         self.clock = clock
         self.note = note
         self.pending: dict[str, Card] = {}
+        self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
 
     def offer(self, request, thread, turn):
@@ -107,7 +116,7 @@ class Approvals:
             self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
             self._answer(request_id, negative)
             return
-        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative)
+        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _preview(self, request, thread, turn):
@@ -160,11 +169,39 @@ class Approvals:
                 or not userrun.markup_ok(inbound, card.buttons, inbound.text)):
             return False
         del self.pending[token]
+        self.responded[card.request_id] = card
         self._answer(card.request_id, decision)
+        verb = {"accept": "Approval", "cancel": "Cancellation", "decline": "Decline"}[decision]
+        self._edit(card, f"{verb} sent · awaiting command result")
         return True
 
+    def _edit(self, card, status):
+        details = card.text.replace(f" (expires in {TTL // 60} min)", "", 1)
+        try:
+            self.channel.edit_message(self.user, card.message_id, f"{status}\n\n{details}", plain_text=True)
+        except ChannelError:
+            self.note("Telegram could not update the approval card.")
+
     def resolved(self, request_id):
-        self.pending = {token: card for token, card in self.pending.items() if card.request_id != request_id}
+        for token, card in list(self.pending.items()):
+            if card.request_id == request_id:
+                del self.pending[token]
+                self._edit(card, "Request closed in Codex")
+
+    def command_finished(self, item_id, status):
+        label = COMMAND_RESULTS.get(status, "Command result unavailable")
+        for request_id, card in list(self.responded.items()):
+            if card.item_id == item_id:
+                del self.responded[request_id]
+                self._edit(card, label)
+
+    def close(self):
+        for card in self.pending.values():
+            self._edit(card, "Request closed")
+        self.pending.clear()
+        for card in self.responded.values():
+            self._edit(card, "Final command result unavailable")
+        self.responded.clear()
 
     def next_deadline(self):
         return min((card.deadline for card in self.pending.values()), default=None)
@@ -173,7 +210,10 @@ class Approvals:
         for token, card in list(self.pending.items()):
             if self.clock() >= card.deadline:
                 del self.pending[token]
+                self.responded[card.request_id] = card
                 self._answer(card.request_id, card.negative)
+                del self.responded[card.request_id]
+                self._edit(card, "⌛ Approval expired")
                 self.note("Telegram approval expired. Codex was sent a refusal.")
 
 
@@ -181,7 +221,7 @@ def run_turn(approvals, prompt, read, output):
     try:
         return _run_turn(approvals, prompt, read, output)
     finally:
-        approvals.pending.clear()
+        approvals.close()
 
 
 def _run_turn(approvals, prompt, read, output):
@@ -256,7 +296,9 @@ def _run_turn(approvals, prompt, read, output):
             approvals.resolved(params.get("requestId"))
         elif method == "item/completed" and params.get("turnId") == turn:
             item = params.get("item", {})
-            if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+            if item.get("type") == "commandExecution":
+                approvals.command_finished(item.get("id"), item.get("status"))
+            elif item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
                 rendered = json.dumps(item["text"], ensure_ascii=False)
                 output("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in rendered))
         elif method == "turn/completed" and params.get("turn", {}).get("id") == turn:
