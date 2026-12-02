@@ -102,12 +102,13 @@ def sync(conn: sqlite3.Connection, snap: Snapshot) -> dict[str, int]:
             old = prev_prs.get(pr.url)
             conn.execute(
                 "INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at, "
-                "title, created_at, merged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
+                "title, created_at, merged_at, github_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
                 "state = excluded.state, base = excluded.base, work_unit_id = excluded.work_unit_id, "
                 "updated_at = excluded.updated_at, title = excluded.title, "
-                "created_at = COALESCE(excluded.created_at, created_at), merged_at = COALESCE(excluded.merged_at, merged_at)",
+                "created_at = COALESCE(excluded.created_at, created_at), merged_at = COALESCE(excluded.merged_at, merged_at), "
+                "github_updated_at = COALESCE(excluded.github_updated_at, github_updated_at)",
                 (pr.url, wt.repo, pr.number, pr.head, pr.base, pr.state, uid, now, now, pr.title, pr.created_at,
-                 pr.merged_at))
+                 pr.merged_at, pr.github_updated_at))
             prev_prs[pr.url] = pr.state
             if old is None:
                 event(uid, "pr_opened", f"PR #{pr.number} → {pr.base} ({pr.state})", {"url": pr.url})
@@ -130,7 +131,7 @@ SESSION_PR_DAYS = 14  # 이보다 오래전에 본 세션 PR 은 다시 조회�
 
 def gh_pr(url: str) -> dict | None:
     from stoner.proc import run
-    out = run(["gh", "pr", "view", url, "--json", "number,title,state,baseRefName,headRefName,createdAt,mergedAt"],
+    out = run(["gh", "pr", "view", url, "--json", "number,title,state,baseRefName,headRefName,createdAt,mergedAt,updatedAt"],
               timeout=30)
     try:
         return json.loads(out) if out else None
@@ -163,11 +164,12 @@ def session_prs(conn: sqlite3.Connection, now: float, fetch=gh_pr) -> dict[str, 
         uid = branch_unit.get((repo, pr["headRefName"])) or f"repo:{repo}"
         conn.execute(
             "INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at, "
-            "title, created_at, merged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
+            "title, created_at, merged_at, github_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "
             "state = excluded.state, base = excluded.base, title = excluded.title, updated_at = excluded.updated_at, "
-            "merged_at = COALESCE(excluded.merged_at, merged_at)",
+            "merged_at = COALESCE(excluded.merged_at, merged_at), "
+            "github_updated_at = COALESCE(excluded.github_updated_at, github_updated_at)",
             (url, repo, pr["number"], pr["headRefName"], pr["baseRefName"], pr["state"], uid, now, now, pr["title"],
-             _ts(pr.get("createdAt")), _ts(pr.get("mergedAt"))))
+             _ts(pr.get("createdAt")), _ts(pr.get("mergedAt")), _ts(pr.get("updatedAt"))))
         if old is None:
             _event(conn, now, uid, "pr_opened", f"PR #{pr['number']} → {pr['baseRefName']} ({pr['state']})", "sync",
                    {"url": url})
