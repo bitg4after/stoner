@@ -331,6 +331,47 @@ def test_recovery_checks_latest_source_after_spare_creation(conn, orphan, monkey
     assert not any(call[0] == "move-surface" for call in orphan.calls)
 
 
+@pytest.mark.parametrize("change", ["new_turn", "session_end", "new_approval", "surface_changed", "worker_closed",
+                                    "owner_lost", "selected_during_owner_check"])
+def test_recovery_rechecks_worker_and_selection_before_moving(conn, orphan, monkeypatch, change):
+    wait = orphan.ws["WAIT"]
+    wait["pinned"] = True
+    wait["surfaces"].pop()
+    run = lanes.run
+    spare_created = False
+
+    def change_worker_during_spare_creation(args, **kwargs):
+        nonlocal spare_created
+        if args[0] == "ps" and spare_created:
+            if change == "owner_lost":
+                return ""
+            if change == "selected_during_owner_check":
+                orphan.selected = "WAIT"
+                wait["surfaces"][0]["selected_in_pane"] = True
+        result = run(args, **kwargs)
+        if args[1:4] == ["new-surface", "--workspace", "WAIT"]:
+            spare_created = True
+            if change in ("new_turn", "session_end"):
+                event = "UserPromptSubmit" if change == "new_turn" else "SessionEnd"
+                hook.handle("claude", {"session_id": SID, "hook_event_name": event}, NOW + 1801)
+            elif change == "new_approval":
+                waittab.mark(conn, SID, "permission", NOW + 1801, move=False)
+            elif change == "surface_changed":
+                with conn:
+                    conn.execute("UPDATE agent_session SET cmux_surface = 'S0' WHERE session_id = ?", (SID,))
+            elif change == "worker_closed":
+                with conn:
+                    conn.execute("UPDATE spawned_work SET closed_at = ? WHERE session_id = ?", (NOW + 1801, SID))
+        return result
+
+    monkeypatch.setattr(lanes, "run", change_worker_during_spare_creation)
+    assert reconcile(conn, NOW + 1800) == []
+    assert where(orphan) == "stoner-wait"
+    assert not any(call[0] == "move-surface" for call in orphan.calls)
+    if change == "session_end":
+        assert reconcile(conn, NOW + 3601) == []
+
+
 @pytest.mark.parametrize(("mode", "target", "cleared", "failures", "moves"), [
     ("none", None, True, 0, True),
     ("none", None, False, 0, False),

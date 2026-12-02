@@ -362,15 +362,17 @@ def _busy(surface: str):
 
 def _completed_wait_tab(conn, sid: str, surface: str, now: float) -> bool:
     """Check recovery eligibility for a worker whose surface was matched to a live process."""
-    from stoner import failover, remote, tabs, watchdog
+    from stoner import failover, tabs
+    # A prior process scan can mark a worker ended without a hook. A fresh owner
+    # match can recover that worker, but a SessionEnd updates last_seen_at as well.
     row = conn.execute(
         "SELECT 1 FROM spawned_work w JOIN agent_session s USING (session_id) "
         "WHERE s.session_id = ? AND w.closed_at IS NULL AND s.cmux_surface = ? "
-        "AND s.continued_in IS NULL "
+        "AND s.continued_in IS NULL AND (s.ended_at IS NULL OR (s.ended_at > s.last_seen_at AND s.ended_at <= ?)) "
         "AND NOT EXISTS (SELECT 1 FROM session_wait WHERE session_id = s.session_id "
         "AND (cleared_at IS NULL OR (mode NOT IN ('', 'none', 'pending') AND target != '' "
         "AND NOT (mode = 'cmux-move' AND target = s.cmux_surface AND restore_failures >= ?))))",
-        (sid, surface, waittab.RESTORE_TRIES),
+        (sid, surface, now, waittab.RESTORE_TRIES),
     ).fetchone()
     if not row or _handoff(conn, sid) != "completed":
         return False
@@ -380,27 +382,35 @@ def _completed_wait_tab(conn, sid: str, surface: str, now: float) -> bool:
         return False
     if now - max(acked, end, seen) < failover.setting(conn, "work_close_sec"):
         return False
-    if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
-                    "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone():
-        return False
+    return not conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
+                            "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone()
+
+
+def _wait_tab_screen_idle(surface: str) -> bool:
+    from stoner import remote, watchdog
     screen = remote._screen(adapters.Term("cmux", surface)).lower()
     return (bool(screen.strip()) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
             and not any(mark.lower() in screen for mark in (*remote.DIALOG_MARKS, *watchdog.BUSY_MARKS)))
 
 
-def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str) -> bool:
+def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str,
+                      now: float, ids: dict[str, int]) -> bool:
     sid_surface = surface["id"]
-    found = waittab.locate(waittab._tree(exe), sid_surface)
+    if not _wait_tab_screen_idle(sid_surface):
+        return False
+    tree = waittab._tree(exe)
+    found = waittab.locate(tree, sid_surface)
     if not found or ws.get("title") != waittab.wait_workspace(conn) or not waittab.same_background_surface(ws, surface, found):
         return False
     here, _ = found
     if len(waittab._surfaces(here)) == 1:
         _cmux_run(exe, "new-surface", "--workspace", here["id"], "--focus", "false")
-        fresh = waittab.locate(waittab._tree(exe), sid_surface)
-        if (not fresh or not waittab.same_background_surface(ws, surface, fresh)
-                or len(waittab._surfaces(fresh[0])) <= 1):
-            return False
-    if ingress.is_active_dispatcher(conn, sid) or waittab.waiting(conn, sid):
+    if surface_sessions(conn, tree, ids).get(sid_surface) != sid:
+        return False
+    fresh = waittab.locate(waittab._tree(exe), sid_surface)
+    if not fresh or not waittab.same_background_surface(ws, surface, fresh) or len(waittab._surfaces(fresh[0])) <= 1:
+        return False
+    if ingress.is_active_dispatcher(conn, sid) or not _completed_wait_tab(conn, sid, sid_surface, now):
         return False
     _cmux_run(exe, "move-surface", "--surface", sid_surface, "--workspace", target, "--focus", "false")
     after = waittab.locate(waittab._tree(exe), sid_surface)
@@ -449,7 +459,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
                     continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
                 if recovering:
-                    if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target]):
+                    if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target], now, ids):
                         continue
                     with conn:
                         conn.execute(
