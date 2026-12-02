@@ -5,7 +5,7 @@
 - PR: 기간 안에 열리거나 머지된 PR 의 제목, 지금 열린 PR
 - 세션: 기간 안에 파일을 고친 세션의 제목, 코드 변경 없이 대화만 한 세션의 제목(조사·검토)
 - 기준 checkout(레포 원래 폴더)·작업 폴더 밖 레포: 그 레포 작업(repo:<이름>)으로 묶음. 커밋·PR 이 없어도
-  그 폴더에서 일한 세션과 기간 안에 바뀐(커밋 안 한) 파일로 보여 줌
+  기간 안에 바뀐 파일이 있으면 작업으로 표시
 요약 문장은 설정한 summarizer 명령(아무 에이전트 CLI)이 있을 때만 붙임."""
 import json
 import os
@@ -14,7 +14,7 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import i18n, memo, prod, store, tickets
+from stoner import goals, i18n, memo, prod, store, tags, tasks, tickets
 from stoner.proc import command_args, run
 
 _EN = {"커밋 안 한 변경: 파일 {n}개": "uncommitted changes: {n} files",
@@ -24,7 +24,7 @@ _EN = {"커밋 안 한 변경: 파일 {n}개": "uncommitted changes: {n} files",
        "운영 PR 리뷰·머지": "get the production PR reviewed·merged", "운영 반영 PR 올리기": "open the production PR",
        "PR 올리기": "open a PR","상위 에픽 없음": "no parent epic", "티켓 없는 작업": "work without a ticket", "prod 리뷰 대기": "awaiting prod review",
        "prod 반영": "in prod", "리뷰 대기": "awaiting review", "dev 반영": "in dev", "진행 중": "in progress",
-       "머지됨": "merged"}
+       "머지됨": "merged", "확인 필요": "needs you", "멈춤": "stalled", "완료": "done", "다른 세션 대기": "waiting on another session"}
 t = i18n.translator(_EN)
 
 KEY_RE = tickets.KEY_RE
@@ -133,6 +133,8 @@ def commits(conn, start: float, end: float, units: dict) -> list[dict]:
                    f"--until=@{int(end)}", "--format=%H%x1f%ct%x1f%s"]) or ""
         for line in log.splitlines():
             sha, ts, subject = line.split("\x1f", 2)
+            if not start <= float(ts) < end:
+                continue
             uid = next(iter(judge.keys(subject)), None)
             if not uid:
                 refs = (run(["git", "-C", path, "for-each-ref", "--contains", sha, "--format=%(refname:short)",
@@ -250,18 +252,165 @@ def _sessions(conn, start: float, end: float, work: dict, units: dict, pr_info: 
     return sorted(out, key=lambda s: -s["last"])
 
 
-def build(conn, kind: str, start: float, end: float, label: str, now: float) -> dict:
+# 지금 상태: 할 일표 상태가 먼저, 할 일이 없으면 최근 활동·PR 로. 묶음 안에서 이 순서로 보임
+NOW_ORDER = ("ask", "doing", "review", "waiting", "stalled", "done")
+NOW_LABEL = {"ask": "확인 필요", "doing": "진행 중", "review": "리뷰 대기", "stalled": "멈춤", "done": "완료",
+             "waiting": "다른 세션 대기"}
+TASK_NOW = {"waiting-user": "ask", "working": "doing", "waiting-session": "waiting", "review": "review",
+            "idle": "stalled", "owner-ended": "stalled"}
+RECENT_SEC = 3 * 86400       # 할 일이 없는 작업: 기간 끝(또는 지금)에서 이만큼 안에 활동이 있으면 진행 중, 아니면 멈춤
+OPEN_PR_MAX_AGE = 7 * 86400  # 열린 PR 의 마지막 기록에서 점검 기준까지
+
+
+def _tasks(conn, start: float, end: float, now: float) -> list[dict]:
+    """기간에 걸친 할 일 줄 (기간 끝 전에 만들었고 기간 시작 전에 끝나지 않은 것, 실패·거절 제외)과 그 할 일 작업.
+    작업 = 맡은 세션이 할 일을 만든 뒤 일한 worktree 의 작업 단위 (같은 세션을 다른 일에 다시 쓴 경우를 거름).
+    현재 기간은 할 일표 보기 상태, 지난 기간은 완료 시각 기준."""
+    task_tags = tags.by_task(conn)
+    out = []
+    for tid, title, owner, state, next_step, created, done_at in conn.execute(
+            "SELECT id, title, owner, state, next_step, created_at, done_at FROM task WHERE created_at < ? "
+            "AND state NOT IN ('failed', 'declined') AND (done_at IS NULL OR done_at >= ?) ORDER BY id", (end, start)):
+        if end > now:
+            row = tasks.detail(conn, tid, now)
+            state, owner, done_at = row.shown_state, row.task.owner, row.latest_completion
+            next_step = row.task.next_step
+            if state in ("failed", "declined") or (done_at is not None and done_at < start):
+                continue
+        else:
+            state = "done" if done_at is not None and done_at < end else None
+            owner = store.resolve_session(conn, owner) if owner else None
+            next_step = None
+        units = [r[0] for r in conn.execute(
+            "SELECT DISTINCT w.work_unit_id FROM session_worktree sw JOIN worktree w ON w.path = sw.worktree_path "
+            "WHERE sw.session_id = ? AND sw.worked_at >= ? AND sw.first_seen_at < ? AND w.is_base = 0 "
+            "AND w.work_unit_id IS NOT NULL ORDER BY w.work_unit_id",
+            (owner, created, min(end, done_at) if done_at is not None else end))] if owner else []
+        if state == "done" and not (done_at is not None and start <= done_at < end):
+            continue
+        out.append({"id": tid, "title": title, "state": state, "next_step": next_step, "units": units,
+                    "tags": task_tags.get(tid, []), "created": created,
+                    "finished": done_at is not None and start <= done_at < end})
+    return out
+
+
+def _unit_tags(conn) -> dict[str, list[str]]:
+    """작업 단위 → 태그 (손으로 붙인 것·handoff 로 온 것을 먼저, 자동 branch 태그는 뒤, 같으면 붙인 순)."""
+    listed = tags.by_unit(conn)
+    meta = {(u, n): (src == "branch", at or 0) for u, n, src, at in conn.execute(
+        "SELECT work_unit_id, tag, source, created_at FROM work_tag WHERE removed_at IS NULL")}
+    return {u: sorted(names, key=lambda n: meta.get((u, n), (True, 0))) for u, names in listed.items()}
+
+
+def now_state(w: dict, ref: float) -> str:
+    """Jira 완료, 할 일표, 리뷰 대기, 최근 활동으로 작업 상태 판정."""
+    if w["closed"]:
+        return "done"
+    live = [TASK_NOW[k["state"]] for k in w["tasks"] if k["state"] not in (None, "done")]
+    if live:
+        return min(live, key=NOW_ORDER.index)
+    if w["tasks"] and all(k["state"] == "done" for k in w["tasks"]):
+        return "done"
+    if w["open_now"]:
+        return "review"
+    return "doing" if any(at >= ref - RECENT_SEC for at in w["acts"]) else "stalled"
+
+
+def _fold_dev_pairs(work: dict, unit_tags: dict) -> dict:
+    """dev·prod 를 따로 뜬 티켓 없는 worktree 쌍 (…/x 와 …/x-dev) 을 한 항목으로."""
+    aliases = {}
+    for uid in [u for u in work if u.startswith("untracked:") and u.endswith("-dev")]:
+        base = uid.removesuffix("-dev")
+        if base not in work:
+            continue
+        aliases[uid] = base
+        w, dev = work[base], work.pop(uid)
+        unit_tags[base] = list(dict.fromkeys(unit_tags.get(base, []) + unit_tags.get(uid, [])))
+        for k in ("commits", "merged", "open_now", "files", "tasks", "acts"):
+            w[k] += [x for x in dev[k] if x not in w[k]]
+        w["sessions"] += [x for x in dev["sessions"] if x not in w["sessions"]]
+        sessions = {x["id"]: x for x in w["session_list"]}
+        for x in dev["session_list"]:
+            if x["id"] in sessions:
+                prs = sessions[x["id"]]["prs"]
+                prs.extend(p for p in x["prs"] if p not in prs)
+            else:
+                w["session_list"].append(x)
+    return aliases
+
+
+def _groups(conn, work: dict, unit_tags: dict, now: float, start: float, end: float, empty_goals: bool) -> list[dict]:
+    """목표 → 태그 → 에픽 → 기타 순으로 항목마다 한 묶음."""
+    defined = tags.definitions(conn)
+    goal_data = {}
+    for name in goals.names(conn, None):
+        goal = goals.get(conn, name)
+        if goal["created_at"] >= end or (goal["closed_at"] is not None and goal["closed_at"] < start):
+            continue
+        if goal["closed_at"] is not None and goal["closed_at"] >= end:
+            goal["state"] = "open"
+        for kr in goal["krs"]:
+            if kr["done_at"] is not None and kr["done_at"] >= end:
+                kr["done_at"] = None
+        goal_data[name] = goal
+
+    groups: dict[str, dict] = {}
+
+    def group(gid, name, kind):
+        return groups.setdefault(gid, {"id": gid, "name": name, "kind": kind, "head": [], "items": [], "about": None})
+
+    for name in goal_data if empty_goals else ():
+        group(f"goal:{name}", f"#{name}", "goal")
+    for w in work.values():
+        names = unit_tags.get(w["id"], []) + [n for k in w["tasks"] for n in k["tags"]]
+        names = [n for n in dict.fromkeys(names) if n in defined]
+        w["tags"] = names
+        goal = next((n for n in names if n in goal_data), None)
+        if goal:
+            g = group(f"goal:{goal}", f"#{goal}", "goal")
+        elif names:
+            g = group(f"tag:{names[0]}", f"#{names[0]}", "tag")
+        elif w["ticket"]:
+            g = group(w["epic"] or "-", w["epic_title"] or (w["epic"] or t("상위 에픽 없음")), "epic")
+        else:
+            g = group("untracked", t("티켓 없는 작업"), "other")
+        g["items"].append(w)
+    for g in groups.values():
+        name = g["name"].removeprefix("#")
+        if g["kind"] in ("goal", "tag"):
+            rows = g["items"]
+            merged = {p["url"] for w in rows for p in w["merged"]}
+            prs = merged | {p["url"] for w in rows for p in w["open_now"]}
+            completed = {k["id"] for w in rows for k in w["tasks"] if k["state"] == "done"}
+            load = {"units": len(rows), "prs": len(prs), "merged": len(merged), "done_tasks": len(completed),
+                    "last": max((at for w in rows for at in w["acts"]), default=None)}
+            if g["kind"] == "goal":
+                goal = goal_data[name]
+                g["key_results"] = {"done": sum(bool(k["done_at"]) for k in goal["krs"]), "total": len(goal["krs"])}
+                g["head"] = goals.render(conn, goal, min(end, now), load)
+                g["goal_text"] = g["head"][1:2 + len(goal["krs"])]
+            else:
+                g["head"] = [goals._work_text(load, min(end, now))]
+        g["items"].sort(key=lambda w: NOW_ORDER.index(w["now"]))  # 안정 정렬 → 같은 상태 안에서는 최근 순 그대로
+    rank = {"goal": 0, "tag": 1, "epic": 2, "other": 3}
+    return sorted(groups.values(), key=lambda g: (rank[g["kind"]], g["id"] == "-",
+                                                  g["name"] if g["kind"] == "goal" else "", -len(g["items"])))
+
+
+def build(conn, kind: str, start: float, end: float, label: str, now: float, empty_goals: bool = True) -> dict:
     units = {r[0]: dict(zip(("id", "ticket", "title", "status", "category", "epic", "epic_title", "description",
-                             "comments"), r))
+                             "comments", "closed_at"), r))
              for r in conn.execute("SELECT id, ticket_key, title, jira_status, jira_category, parent_key, parent_title, "
-                                   "description, comments FROM work_unit")}
+                                   "description, comments, closed_at FROM work_unit")}
     rules = prod.rules(conn)
     pr_info = {url: dict(number=n, repo=repo, base=base, state=state, title=title, unit=uid, body=body, reviews=reviews,
-                         files=files,
+                         files=files, created=created, github_updated=github_updated,
                          # 기준이 아직 없는 레포는 prod 대상만 (main 은 인프라 레포에서 dev 설정도 받음)
                          prod=prod.is_prod(rules[repo], base, title) if repo in rules else base == "prod")
-               for url, n, repo, base, state, title, uid, body, reviews, files in conn.execute(
-                   "SELECT url, number, repo, base, state, title, work_unit_id, body, reviews, files FROM pull_request")}
+               for url, n, repo, base, state, title, uid, body, reviews, files, created, github_updated in conn.execute(
+                   "SELECT url, number, repo, base, state, title, work_unit_id, body, reviews, files, COALESCE(created_at, NULLIF(first_seen_at, 0)), "
+                   "github_updated_at "
+                   "FROM pull_request")}
     work: dict[str, dict] = {}
 
     def entry(uid: str) -> dict:
@@ -269,10 +418,11 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
             u = units.get(uid, {})
             ticket = u.get("ticket") or (uid if KEY_RE.fullmatch(uid) else None)  # worktree 를 지운 티켓도 키는 앎
             work[uid] = {"id": uid, "ticket": ticket, "title": u.get("title"), "status": u.get("status"),
-                         "closed": u.get("category") == "done", "epic": u.get("epic"), "epic_title": u.get("epic_title"),
+                         "closed": u.get("category") == "done" and (u.get("closed_at") is None or u["closed_at"] < end),
+                         "epic": u.get("epic"), "epic_title": u.get("epic_title"),
                          "description": u.get("description"), "comments": u.get("comments"),
                          "commits": [], "merged": [], "open_now": [], "sessions": [], "session_list": [], "what": None,
-                         "files": []}
+                         "files": [], "tasks": [], "acts": [], "tags": []}
         return work[uid]
 
     for c in commits(conn, start, end, units):
@@ -280,13 +430,22 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
             entry(c["unit"])["commits"].append({**c, "text": clean(c["subject"])})
     # 머지 시각은 GitHub 의 mergedAt 이 있으면 그걸 씀 (처음 sync 로 들어온 PR 도 정확함). 없으면 sync 가 본 머지 이벤트 시각
     merged_at = {url: ts for url, ts in conn.execute("SELECT url, merged_at FROM pull_request WHERE merged_at IS NOT NULL")}
+    pr_activity = defaultdict(list)
+    closed_prs = {}
     for ts, ekind, payload in conn.execute(
-            "SELECT ts, kind, payload FROM event_log WHERE source != 'backfill' AND kind IN ('pr_merged', 'pr_opened') "
+            "SELECT ts, kind, payload FROM event_log WHERE source != 'backfill' AND kind IN ('pr_merged', 'pr_opened', 'pr_closed') "
             "ORDER BY ts"):
         url = (json.loads(payload) if payload else {}).get("url")
         # sync 사이에 열리고 머지까지 된 PR 은 처음 볼 때(pr_opened) 이미 MERGED
-        if url and (ekind == "pr_merged" or (pr_info.get(url) or {}).get("state") == "MERGED"):
+        if url and (ekind == "pr_merged" or (ekind == "pr_opened" and (pr_info.get(url) or {}).get("state") == "MERGED")):
             merged_at.setdefault(url, ts)
+        if url and ekind == "pr_closed":
+            closed_prs[url] = ts
+        if url and ekind == "pr_opened" and not (pr_info.get(url) or {}).get("created"):
+            pr_activity[url].append(ts)
+    for url, at in conn.execute("SELECT url, created_at FROM session_pr WHERE created_at >= ? AND created_at < ?",
+                                (start, end)):
+        pr_activity[url].append(at)
     for url, ts in sorted(merged_at.items(), key=lambda kv: kv[1]):
         pr = pr_info.get(url)
         if not (start <= ts < end) or not pr or not pr["unit"] or NOISE_RE.search(clean(pr["title"])):
@@ -298,9 +457,52 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
         "SELECT DISTINCT s.session_id, s.agent, s.title, w.work_unit_id FROM session_worktree sw JOIN agent_session s "
         "USING (session_id) JOIN worktree w ON w.path = sw.worktree_path "
         "WHERE sw.worked_at >= ? AND sw.worked_at < ? AND w.is_base = 0", (start, end)).fetchall()
+    activity = dict(conn.execute(
+        "SELECT w.work_unit_id, MAX(sw.worked_at) FROM session_worktree sw JOIN worktree w ON w.path = sw.worktree_path "
+        "WHERE sw.worked_at >= ? AND sw.worked_at < ? AND w.is_base = 0 GROUP BY w.work_unit_id", (start, end)))
+    for uid, at in activity.items():
+        if uid:
+            entry(uid)["acts"].append(at)
+    completed_requests = []
+    for k in _tasks(conn, start, end, now):
+        uids = [u for u in k["units"] if u in work or KEY_RE.fullmatch(u)]
+        if (end <= now or not empty_goals) and k["created"] < start and not k["finished"] and not any(
+                u in work for u in uids):
+            continue
+        if not uids and k["state"] == "done" and not k["tags"]:
+            completed_requests.append({"id": k["id"], "title": k["title"]})
+            continue
+        if not uids:
+            w = entry(f"task:{k['id']}")
+            w["title"] = k["title"]
+            uids = [w["id"]]
+        for u in uids:
+            entry(u)["tasks"].append(k)
+
+    stale, closed_open = {}, []
+    ref = min(end, now)
     for url, pr in pr_info.items():
-        if pr["state"] == "OPEN" and pr["unit"] in work and not NOISE_RE.search(clean(pr["title"])):
-            work[pr["unit"]]["open_now"].append({**pr, "url": url, "text": clean(pr["title"])})
+        uid = pr["unit"]
+        closed_after_period = (merged_at.get(url, 0) >= end if pr["state"] == "MERGED" else closed_prs.get(url, 0) >= end)
+        if (pr["state"] != "OPEN" and not closed_after_period) or not uid or NOISE_RE.search(clean(pr["title"])):
+            continue
+        dates = pr_activity[url] + [at for at in (pr["created"], pr["github_updated"]) if at is not None]
+        seen = max((at for at in dates if at < end and at <= now), default=None)
+        unit = units.get(uid, {})
+        closed_at = unit.get("closed_at")
+        closed = unit.get("category") == "done" and (closed_at is None or closed_at < end)
+        if seen is not None and start <= seen and not closed:
+            w = entry(uid)
+            w["open_now"].append({**pr, "state": "OPEN", "url": url, "text": clean(pr["title"])})
+            w["acts"].append(seen)
+        elif closed and seen is not None and (start <= seen or (closed_at is not None and start <= closed_at < end)):
+            closed_open.append({"url": url, "number": pr["number"], "title": pr["title"]})
+        elif seen is not None and seen + OPEN_PR_MAX_AGE <= ref:
+            repo = url.split("/pull/")[0]
+            key = (repo, " ".join(clean(pr["title"]).casefold().split()) or url)
+            if key not in stale or stale[key]["last_activity"] < seen:
+                stale[key] = {"url": url, "number": pr["number"], "title": pr["title"], "last_activity": seen,
+                              "new": start <= seen + OPEN_PR_MAX_AGE < end}
 
     # 기준 checkout·작업 폴더 밖 레포에서 일한 세션: 커밋·PR 이 없어도 그 레포 작업으로 보이게 (+ 커밋 안 한 변경 파일)
     worked_sids = set()
@@ -335,25 +537,53 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
             talks.append({"id": sid, "agent": agent, "title": title})
 
     sessions = _sessions(conn, start, end, work, units, pr_info)
+    tags.seed(conn)
+    unit_tags = _unit_tags(conn)
+    aliases = _fold_dev_pairs(work, unit_tags)
+    for session in sessions:
+        unique = {}
+        for item in session["tickets"]:
+            uid = aliases.get(item["id"], item["id"])
+            unique[uid] = item if uid == item["id"] else {
+                **item, "id": uid, "title": units.get(uid, {}).get("title") or uid.split("/")[-1]}
+        session["tickets"] = list(unique.values())
+    # 기준 checkout·밖 레포에서 대화만 한 세션: 커밋·PR·변경 파일이 없으면 작업이 아니라 세션 탭에만
+    for uid in [u for u in work if u.startswith("repo:")]:
+        w = work[uid]
+        if not (w["commits"] or w["merged"] or w["open_now"] or w["files"]):
+            del work[uid]
 
-    groups: dict[str, dict] = {}
+    for session in sessions:
+        for item in session["tickets"]:
+            if item["id"].startswith("repo:") and item["id"] in work:
+                work[item["id"]]["acts"].append(session["last"])
+    origins = {repo: run(["git", "-C", path, "remote", "get-url", "origin"])
+               for repo, path in _git_paths(conn, start, end)}
+    ordered_work = {}
     for w in sorted(work.values(), key=lambda w: -max([c["ts"] for c in w["commits"]] +
-                                                      [p["ts"] for p in w["merged"]] + [0])):
+                                                      [p["ts"] for p in w["merged"]] + w["acts"] + [0])):
+        w["acts"] += [c["ts"] for c in w["commits"]] + [p["ts"] for p in w["merged"]]
         w["stage"], w["stage_kind"] = stage(w)
+        w["now"] = now_state(w, ref)
+        w["now_label"] = t(NOW_LABEL[w["now"]])
         if w["ticket"] and not w["title"]:  # 작업 단위가 없는 티켓은 첫 커밋 내용을 제목 대신 씀
             w["title"] = (w["commits"] or w["merged"] or [{"text": w["ticket"]}])[0]["text"]
-        if w["ticket"]:
-            gid, name = w["epic"] or "-", w["epic_title"] or (w["epic"] or t("상위 에픽 없음"))
-        else:
-            gid, name = "untracked", t("티켓 없는 작업")
+        if not w["ticket"] and not w["id"].startswith("task:"):
             w["title"] = w["id"].split("/")[-1].removeprefix("repo:")
-        groups.setdefault(gid, {"id": gid, "name": name, "items": [], "about": None})["items"].append(w)
-    ordered = sorted(groups.values(), key=lambda g: (g["id"] == "untracked", g["id"] == "-", -len(g["items"])))
+            if w["id"] in ("repo:.bare", "repo:repo") and (origin := origins.get(w["title"])):
+                name = origin.strip().rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+                w["title"] = name or w["title"]
+        ordered_work[w["id"]] = w
+    ordered = _groups(conn, ordered_work, unit_tags, now, start, end, empty_goals)
     ongoing = [w for w in work.values() if not w["closed"] and w["open_now"]]
-    local_repos = {repo for repo, path in _git_paths(conn, start, end)
-                   if run(["git", "-C", path, "remote", "get-url", "origin"]) is None}
+    local_repos = {repo for repo, origin in origins.items() if origin is None}
     for w in work.values():
         w["done"], w["doing"], w["todo"] = progress(w, local_repos)
+        if w["now"] == "done":
+            w["todo"] = []
+        else:
+            steps = [k["next_step"] for k in w["tasks"] if k["next_step"] and k["state"] != "done"]
+            w["todo"] = list(dict.fromkeys(steps + w["todo"]))
     # 시작해야 할 일: 나에게 할당된 Jira 할 일 중 아직 손대지 않은 것 (PR·worktree·이 기간 활동 없음)
     todo_tickets = [dict(zip(("ticket", "title", "status", "epic_title"), r)) for r in conn.execute(
         "SELECT id, title, jira_status, parent_title FROM work_unit u WHERE todo = 1 "
@@ -363,7 +593,8 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
     return {
         "view": "work", "kind": kind, "label": label, "start": start, "end": end, "generated_at": now,
         "groups": ordered, "talks": talks, "ongoing": ongoing, "summary": None, "todo_tickets": todo_tickets,
-        "sessions": sessions,
+        "sessions": sessions, "stale_prs": list(stale.values()), "closed_open_prs": closed_open,
+        "completed_requests": completed_requests,
         # 해야 할 일의 '열린 메모' (기간과 상관없이 아직 끝내지 않은 것)
         "memos": [{"id": m.id, "body": m.body, "unit": m.unit, "created_at": m.created_at}
                   for m in memo.find(conn, limit=50)],
@@ -375,7 +606,8 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
 
 PROMPT = """아래 JSON 은 한 사람의 {label} 작업 기록임 (커밋·PR·에이전트 세션 제목, 티켓·에픽 제목, 일부 티켓 설명·댓글,
 PR 본문·리뷰·바뀐 파일).
-이 기간에 '어떤 일을 했고, 어떤 일을 하고 있고, 무엇이 남았는지' 를 사람이 읽기 좋게 정리할 것.
+요약은 목표 핵심 결과 진척 → 완료한 일 → 확인 필요·멈춤 순. 해당하는 기록만 쓰고 총 5줄 이내.
+진행 여부는 now 와 할 일 상태·next_step 을 따를 것. stage 는 반영 단계로만 표시.
 
 다음 형식의 JSON 하나만 출력 (코드 블록·설명 없이):
 {{"summary": ["기간 전체 요약을 개조식 3~5줄. 한 줄 = 한 가지 일, 무엇을 어디까지 했는지"],
@@ -389,9 +621,9 @@ PR 본문·리뷰·바뀐 파일).
 - ticket_description(티켓 설명)이 있으면 왜 하는 일인지·무엇이 바뀌는지 파악에 씀. 실제로 한 일은 커밋·PR 기준으로 쓰고,
   설명에만 있고 커밋·PR 에 없는 계획은 한 일로 쓰지 말 것
 - done·doing: progress 값(PR·커밋으로 미리 나눈 것)을 바탕으로 사람이 읽는 말로 다시 씀.
-  done = 머지된 PR·끝난 변경, doing = 열린 PR·PR 없는 최근 커밋
+  done = 머지된 PR·끝난 변경, doing = now 가 진행 중인 항목의 활동 또는 리뷰 대기 항목의 열린 PR
 - todo_extra: progress.todo(남은 반영 단계)는 stoner 가 그대로 붙이므로 다시 쓰지 말 것. 티켓 설명의 액션·결과물이나
-  리뷰 요청 중 커밋·PR 에 아직 안 보이는 것만 넣음. 근거가 없거나 끝난 일(prod 반영·머지됨)이면 빈 목록. Jira 상태 옮기기는 넣지 말 것
+  리뷰 요청 중 커밋·PR 에 아직 안 보이는 것만 넣음. 근거가 없거나 끝난 일(now=done)이면 빈 목록. Jira 상태 옮기기는 넣지 말 것
 - 커밋·PR 번호, 커밋 메시지 그대로 옮기기 금지. JSON 에 없는 내용 추측 금지
 - 문장은 {style}
 
@@ -426,8 +658,11 @@ def _pr_details(w: dict) -> list[dict]:
 
 def _slim(data: dict) -> dict:
     return {"label": data["label"], "groups": [
-        {"id": g["id"], "epic": g["name"], "items": [
+        {"id": g["id"], "group": g["name"], "kind": g["kind"],
+         "key_results": g.get("key_results"), "goal": g.get("goal_text", []), "items": [
             {"id": w["id"], "ticket": w["ticket"], "title": w["title"], "stage": w["stage"],
+             "now": w["now"], "tags": w["tags"],
+             "tasks": [{k: task[k] for k in ("id", "state", "next_step")} for task in w["tasks"]],
              "commits": [c["text"] for c in w["commits"]][:30], "merged_prs": [f"{p['base']}: {p['text']}" for p in w["merged"]],
              "open_prs": [f"{p['base']}: {p['text']}" for p in w["open_now"]], "sessions": w["sessions"],
              **({"uncommitted_files": w["files"][:20]} if w.get("files") else {}),
@@ -436,6 +671,7 @@ def _slim(data: dict) -> dict:
              **({"ticket_comments": w["comments"][-COMMENT_LIMIT:]} if w.get("comments") else {}),
              **({"pr_details": _pr_details(w)} if _pr_details(w) else {})}
             for w in g["items"]]} for g in data["groups"]],
+        "completed_requests": len(data["completed_requests"]),
         "research_sessions": [s["title"] for s in data["talks"]]}
 
 
@@ -454,9 +690,16 @@ def _cache_file(data: dict, command: str):
 
 
 def _signature(data: dict) -> str:
-    """요약을 다시 쓸지 정하는 구성: 티켓마다 단계와 PR 목록. 커밋 하나 늘어난 것으로는 바뀌지 않음."""
-    return _digest(sorted((w["id"], w["stage"], sorted(p["url"] for p in w["merged"]), sorted(p["url"] for p in w["open_now"]))
-                          for g in data["groups"] for w in g["items"]))
+    """요약 캐시 기준으로 목표 진척, 묶음, 작업 상태와 PR 사용."""
+    groups = [
+        (g["id"], g.get("key_results"), g.get("goal_text"),
+         sorted((w["id"], w["now"], w["stage"], w["tags"],
+                 [(k["id"], k["state"], k["next_step"]) for k in w["tasks"]],
+                 sorted(p["url"] for p in w["merged"]), sorted(p["url"] for p in w["open_now"]))
+                for w in g["items"]))
+        for g in data["groups"]
+    ]
+    return _digest([groups, len(data["completed_requests"])])
 
 
 def _lines(value, limit: int) -> list[str]:
@@ -525,7 +768,7 @@ def summarize(data: dict, command: str, timeout: int = 300) -> bool:
         w["what"] = str(x["what"]).strip() if x.get("what") else None
         for k in ("done", "doing"):
             w[k] = _lines(x.get(k), LIMITS[k]) or w[k]
-        if w["stage_kind"] != "done":
+        if w["now"] != "done":
             extra = [v for v in _lines(x.get("todo_extra") or x.get("todo"), LIMITS["todo_extra"]) if v not in w["todo"]]
             w["todo"] = w["todo"] + extra
     return True

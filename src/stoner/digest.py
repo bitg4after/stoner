@@ -29,7 +29,9 @@ _EN = {
     "보낸 메시지 {n}": "{n} messages sent", "받은 handoff {n}": "{n} handoffs received", "이 기간의 세션": "sessions in this period",
     "티켓": "tickets", "메모": "memos",
     "일간 report": "Daily report", "주간 report": "Weekly report",
-    "목표": "Goals", "요약": "Summary", "작업별 진행": "Progress by work", "세션": "Sessions", "메시지": "Messages",
+    "목표": "Goals", "할 일": "Requests", "이전부터 열린 PR {n}건": "{n} previously long-open PRs",
+    "완료 티켓에 열린 PR {n}건": "{n} open PRs on closed tickets",
+    "그 밖의 완료 요청 {n}건": "{n} other completed requests", "요약": "Summary", "작업별 진행": "Progress by work", "세션": "Sessions", "메시지": "Messages",
     "남은 일": "Open items",
     "PR 머지 {n}": "PRs merged {n}", "PR 새로 염 {n}": "PRs opened {n}", "Jira 상태 변경 {n}": "Jira changes {n}",
     "작업한 세션 {n}": "Sessions worked {n}", "정리한 worktree {n}": "Worktrees cleaned {n}", "작업한 티켓 {n}": "Tickets worked {n}",
@@ -288,17 +290,12 @@ def _summary_lines(data: dict) -> list[str]:
 
 
 def buckets(data: dict) -> dict:
-    """완료한 일 / 진행 중인 일(리뷰 대기 먼저) / 해야 할 일(열린 메모 · 진행 중인 티켓의 다음 할 일 · Jira 백로그)."""
+    """작업 상태와 해야 할 일 목록."""
     items = [w for g in data["groups"] for w in g["items"]]
-    doing = sorted((w for w in items if w["stage_kind"] != "done"), key=lambda w: w["stage_kind"] != "wait")
-    return {"done": [w for w in items if w["stage_kind"] == "done"], "doing": doing,
-            "memos": data.get("memos") or [], "next": [w for w in doing if w.get("todo")],
+    active = [w for w in items if w["now"] in ("ask", "doing", "review", "waiting")]
+    return {"done": [w for w in items if w["now"] == "done"], "doing": active,
+            "memos": data.get("memos") or [], "next": [w for w in active if w.get("todo")],
             "todo_tickets": data.get("todo_tickets") or []}
-
-
-def _themes(data: dict) -> dict[str, str]:
-    """티켓 id → 주제 이름 (요약이 묶은 주제, 없으면 에픽)."""
-    return {w["id"]: g["name"] for g in data["groups"] for w in g["items"]}
 
 
 def _unit_key(unit: str | None) -> str:
@@ -309,12 +306,25 @@ def _name(w: dict) -> str:
     return f"`{w['ticket']}` {w['title'] or ''}" if w["ticket"] else (w["title"] or "")
 
 
-def _md_ticket(w: dict, theme: str | None) -> list[str]:
-    out = [f"### {_name(w)} — {w['stage']}" + (f"  · {theme}" if theme else "")]
+def _delivery(w: dict) -> str:
+    return f" · {w['stage']}" if w["stage_kind"] != "doing" or w["stage"] != t("진행 중") else ""
+
+
+def _task_text(w: dict) -> str:
+    return " · ".join(f"#{k['id']} {k['title']}" for k in w["tasks"])
+
+
+def _md_ticket(w: dict, group: dict) -> list[str]:
+    out = [f"### {_name(w)} — {w['now_label']}{_delivery(w)}"]
+    other_tags = [f"#{tag}" for tag in w["tags"] if f"#{tag}" != group["name"]]
+    if other_tags:
+        out.append(" ".join(other_tags))
+    if w["tasks"]:
+        out.append(f"- {t('할 일')}: {_task_text(w)}")
     if w.get("what"):
         out.append(w["what"])
     for label, k in ((t("완료"), "done"), (t("진행 중"), "doing"), (t("해야 할 것"), "todo")):
-        if w.get(k) and not (k == "todo" and w["stage_kind"] == "done"):
+        if w.get(k) and not (k == "todo" and w["now"] == "done"):
             out.append(f"- {label}: " + "; ".join(w[k]))
     prs = w["merged"] + w["open_now"]
     if prs:
@@ -329,19 +339,20 @@ def _md_ticket(w: dict, theme: str | None) -> list[str]:
 
 
 def render_work_markdown(data: dict) -> str:
-    """요약 → 완료한 일 → 진행 중인 일 → 시작해야 할 일 → 세션. 티켓마다 완료·진행·할 것과 PR·세션."""
+    """요약, 목표·태그별 작업, 해야 할 일, 세션."""
     out = [f"# {_title(data)}", ""]
     if data.get("summary"):
         out += [f"- {x}" for x in _summary_lines(data)] + [""]
-    if data.get("goals"):
-        out += [f"## {t('목표')}", "", "```", *data["goals"], "```", ""]
-    b, themes = buckets(data), _themes(data)
-    for title, rows in ((t("완료한 일"), b["done"]), (t("진행 중인 일"), b["doing"])):
-        out += [f"## {title} {len(rows)}", ""]
-        for w in rows:
-            out += _md_ticket(w, themes.get(w["id"]))
-        if not rows:
-            out += [f"- {t('없음')}", ""]
+    b = buckets(data)
+    for g in data["groups"]:
+        out += [f"## {g['name']} {len(g['items'])}", ""]
+        if g["head"]:
+            out += [*g["head"], ""]
+        for w in g["items"]:
+            out += _md_ticket(w, g)
+    if requests := data["completed_requests"]:
+        out += [f"## {t('그 밖의 완료 요청 {n}건', n=len(requests))}", "",
+                *[f"- #{k['id']} {k['title']}" for k in requests], ""]
     out += [f"## {t('해야 할 일')}", "", f"### {t('열린 메모')} {len(b['memos'])}"]
     out += [f"- #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + m["body"].splitlines()[0]
             for m in b["memos"]] or [f"- {t('없음')}"]
@@ -366,16 +377,18 @@ def render_work_markdown(data: dict) -> str:
 
 
 def render_work_slack(data: dict) -> str:
-    """Slack 용 짧은 판 (mrkdwn): 요약 → 완료한 일·진행 중인 일(티켓 한 줄) → 해야 할 일(메모·다음 할 일, 백로그는 수만).
-    자세한 내용은 HTML 로 보게 하고, 메시지는 한 화면 안에 들어오게 함."""
+    """Slack 용 요약과 묶음별 작업 한 줄."""
     b = buckets(data)
     out = [f"*{_title(data)}*", ""]
     out += [f"• {x}" for x in _summary_lines(data)]
-    if data.get("goals"):
-        out += ["", f"*{t('목표')}*", "```", *data["goals"], "```"]
-    for title, rows in ((t("완료한 일"), b["done"]), (t("진행 중인 일"), b["doing"])):
-        out += ["", f"*{title} {len(rows)}*"]
-        out += [f"• {_name(w)} — {w['stage']}" for w in rows] or [f"• {t('없음')}"]
+    for g in data["groups"]:
+        out += ["", f"*{g['name']} {len(g['items'])}*"]
+        if g["head"]:
+            out.append(g["head"][0])
+        out += [f"• [{w['now_label']}] {_name(w)}" +
+                (f" — {w['stage']}" if _delivery(w) else "") for w in g["items"]]
+    if requests := data["completed_requests"]:
+        out += ["", t("그 밖의 완료 요청 {n}건", n=len(requests))]
     out += ["", f"*{t('해야 할 일')}*", f"_{t('열린 메모')} {len(b['memos'])}_"]
     out += [f"• #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + m["body"].splitlines()[0]
             for m in b["memos"]] or [f"• {t('없음')}"]
@@ -513,7 +526,7 @@ h1 { font-size:clamp(26px, 4vw, 34px); line-height:1.2; letter-spacing:-.01em; m
 .group { display:grid; gap:8px; }
 .group > h2 { margin:6px 0 0; font-size:15px; display:flex; align-items:center; gap:8px; }
 .group > h2::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--line); }
-.group.done > h2::before { background:var(--accent); } .group.doing > h2::before { background:var(--open); }
+.group.doing > h2::before { background:var(--open); }
 .group.next > h2::before { background:var(--wait); }
 .group > h2 .n { font:500 12px var(--mono); color:var(--faint); }
 .list { margin:0; padding:0; list-style:none; background:var(--surface); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
@@ -529,6 +542,12 @@ h1 { font-size:clamp(26px, 4vw, 34px); line-height:1.2; letter-spacing:-.01em; m
 .key { font-size:12px; color:var(--muted); }
 .title { font-weight:500; min-width:0; }
 .title .theme { display:inline-block; margin-left:8px; font-size:12px; font-weight:400; color:var(--faint); }
+.group-notes { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 0 10px; font:13px/1.6 var(--mono); }
+.badges { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
+.now { font-size:12px; font-weight:600; color:var(--muted); }
+.now.doing { color:var(--open); }
+.now.ask, .now.review { color:var(--wait); }
+.now.done { color:var(--accent); }
 .stage { justify-self:end; font-size:12px; padding:1px 9px; border-radius:999px; white-space:nowrap;
   background:var(--sunken); color:var(--muted); border:1px solid var(--line); }
 .stage.done { color:var(--accent); background:var(--accent-soft); border-color:transparent; }
@@ -759,14 +778,14 @@ def _when_span(a: float, b: float) -> str:
     return one(a) if abs(b - a) < 60 else f"{one(a)} → {one(b)}"
 
 
-def _ticket(w: dict, theme: str | None) -> str:
+def _ticket(w: dict, group: dict) -> str:
     """티켓 한 줄 (접힘): 키 · 제목(주제) · 단계 / 다음 할 일 · PR 수 · 세션 수. 펼치면 한 일·완료·진행·할 것·PR·세션·커밋."""
     e = html.escape
     merged = len({p["url"] for p in w["merged"]})
     opened = len({p["url"] for p in w["open_now"]})
     sess = w.get("session_list") or []
     sub = []
-    todo = [] if w["stage_kind"] == "done" else (w.get("todo") or [])
+    todo = w.get("todo") or []
     if todo:
         sub.append(f'<span class="next" title="{e(t("다음 할 일"))}">{e(todo[0])}</span>')
     if merged or opened:
@@ -774,12 +793,15 @@ def _ticket(w: dict, theme: str | None) -> str:
                    + (f'<span class="o">○{opened}</span>' if opened else "") + "</span>")
     if sess:
         sub.append(f'<span>{e(t("세션 {n}", n=len(sess)))} · {e(_agents(sess))}</span>')
+    other_tags = "".join(f'<span class="theme">#{e(tag)}</span>' for tag in w["tags"] if f"#{tag}" != group["name"])
+    stage = f'<span class="stage {w["stage_kind"]}">{e(w["stage"])}</span>' if _delivery(w) else ""
     head = (f'<summary><span class="key">{e(w["ticket"] or "")}</span>'
-            f'<span class="title">{e(w["title"] or "")}'
-            + (f'<span class="theme">{e(theme)}</span>' if theme else "") + "</span>"
-            f'<span class="stage {w["stage_kind"]}">{e(w["stage"])}</span>'
+            f'<span class="title">{e(w["title"] or "")}{other_tags}</span>'
+            f'<span class="badges"><span class="now {w["now"]}">{e(w["now_label"])}</span>{stage}</span>'
             + (f'<span class="sub">{"".join(sub)}</span>' if sub else "") + "</summary>")
     body = [f"<p>{e(w['what'])}</p>"] if w.get("what") else []
+    if w["tasks"]:
+        body.append(f'<p><span class="label">{e(t("할 일"))}</span> {e(_task_text(w))}</p>')
     cols = [(t("완료"), "done", w.get("done") or []), (t("진행 중"), "doing", w.get("doing") or []),
             (t("해야 할 것"), "todo", todo)]
     if any(items for _, _, items in cols):
@@ -808,16 +830,18 @@ def _ticket(w: dict, theme: str | None) -> str:
 
 def _work_html(data: dict) -> str:
     e = html.escape
-    b, themes = buckets(data), _themes(data)
-    none = f'<li class="none">{e(t("없음"))}</li>'
-
-    def group(title, rows, cls, body=None):
-        inner = body if body is not None else ("".join(_ticket(w, themes.get(w["id"])) for w in rows) or none)
-        return (f'<section class="group {cls}"><h2>{e(title)} <span class="n">{len(rows)}</span></h2>'
-                f'<ul class="list">{inner}</ul></section>')
-
-    return (group(t("진행 중인 일"), b["doing"], "doing") + group(t("완료한 일"), b["done"], "done")
-            + _todo_html(b))
+    blocks = []
+    for g in data["groups"]:
+        notes = (f'<pre class="group-notes">{e(chr(10).join(g["head"]))}</pre>' if g["head"] else "")
+        rows = "".join(_ticket(w, g) for w in g["items"])
+        blocks.append(f'<section class="group"><h2>{e(g["name"])} <span class="n">{len(g["items"])}</span></h2>'
+                      f'{notes}' + (f'<ul class="list">{rows}</ul>' if rows else "") + "</section>")
+    if requests := data["completed_requests"]:
+        rows = "".join(f'<li class="plain"><span class="key">#{k["id"]}</span>{e(k["title"])}</li>' for k in requests)
+        label = e(t("그 밖의 완료 요청 {n}건", n=len(requests)))
+        blocks.append(f'<section class="group"><details class="fold"><summary><h3>{label}</h3></summary>'
+                      f'<ul class="list">{rows}</ul></details></section>')
+    return "".join(blocks) + _todo_html(buckets(data))
 
 
 def _todo_html(b: dict) -> str:
@@ -902,37 +926,30 @@ def _checks(data: dict, items: list) -> str:
     """확인이 필요한 것만 한 줄 알림으로 (없으면 안 보임)."""
     e = html.escape
     st = data.get("status") or {}
-    if not st:
-        return ""
     mismatch = [w for w in items if w["ticket"] and w["stage_kind"] == "done" and not w["closed"]]
-    ids = {w["id"] for w in items}
-    stale = [p for p in st.get("open_prs", []) if p["unit"] not in ids]
+    stale = data.get("stale_prs", [])
+    new_stale = [p for p in stale if p["new"]]
     left = st.get("closed_with_worktree") or []
     parts = []
     if mismatch:
         parts.append(f'<details><summary><b>{e(t("Jira 상태가 실제와 다름 {n}", n=len(mismatch)))}</b></summary><ul>'
                      + "".join(f"<li>{e(w['ticket'])} {e(w['title'] or '')} — {e(w['stage'])}, Jira {e(w['status'] or '-')}</li>"
                                for w in mismatch) + "</ul></details>")
-    if stale:
-        parts.append(f'<details><summary><b>{e(t("오래 열린 PR {n}건", n=len(stale)))}</b></summary><ul>'
-                     + "".join(f'<li><a href="{e(p["url"])}">#{p["number"]}</a> {e(p.get("title") or "")}</li>' for p in stale)
-                     + "</ul></details>")
+    for label, rows in (("오래 열린 PR {n}건", new_stale),
+                        ("완료 티켓에 열린 PR {n}건", data.get("closed_open_prs", []))):
+        if rows:
+            links = "".join(f'<li><a href="{e(p["url"])}">#{p["number"]}</a> {e(p.get("title") or "")}</li>'
+                            for p in rows)
+            parts.append(f'<details><summary><b>{e(t(label, n=len(rows)))}</b></summary><ul>{links}</ul></details>')
+    if len(stale) > len(new_stale):
+        parts.append(f'<span>{e(t("이전부터 열린 PR {n}건", n=len(stale) - len(new_stale)))}</span>')
     if left:
         parts.append(f'<span><b>{e(t("티켓은 끝났는데 worktree 남음 {n}개", n=len(left)))}</b> · <code>stoner clean</code></span>')
     return f'<div class="alert" role="note">{"".join(parts)}</div>' if parts else ""
 
 
-def _goals_html(data: dict) -> str:
-    """목표 블록: 터미널과 같은 글을 그대로 (진척 n/m·근거·작업량)"""
-    if not data.get("goals"):
-        return ""
-    return (f'<section class="goals"><h2>{html.escape(t("목표"))}</h2>'
-            f'<pre style="white-space:pre-wrap;font:13px/1.6 var(--mono, ui-monospace, monospace);margin:0">'
-            f'{html.escape(chr(10).join(data["goals"]))}</pre></section>')
-
-
 def render_work_html(data: dict) -> str:
-    """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 상태별 티켓 목록이고 줄을 누르면 펼침."""
+    """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 목표·태그별 목록으로 표시."""
     e = html.escape
     items = [w for g in data["groups"] for w in g["items"]]
     days = data.get("days") or []
@@ -989,7 +1006,6 @@ def render_work_html(data: dict) -> str:
 <h1>{e(heading)}</h1>{lead}
 <div class="stats">{"".join(f'<div><b>{v}</b>{e(k)}</div>' for v, k in stats)}</div></header>
 {day_strip}
-{_goals_html(data)}
 {_checks(data, items)}
 <div>{views}</div>
 {"".join(blocks)}
@@ -1024,12 +1040,10 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
                 ds = start + i * 86400
                 if ds >= min(end, now):
                     break
-                d = worklog.build(conn, "daily", ds, ds + 86400, period("daily", date.fromtimestamp(ds), False)[2], now)
+                d = worklog.build(conn, "daily", ds, ds + 86400, period("daily", date.fromtimestamp(ds), False)[2], now, empty_goals=False)
                 if d["groups"] or d["talks"]:
                     days.append(d)
         data["days"] = days
-        from stoner import goals  # 목표 n/m + 기간 안에 활동한 목표 없는 태그의 작업량
-        data["goals"] = goals.block(conn, now, start, end)
         if summarize:
             command = worklog.summarizer(conn)
             if not command:

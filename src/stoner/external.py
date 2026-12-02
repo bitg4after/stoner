@@ -17,6 +17,7 @@ class PullRequest:
     title: str = ""
     created_at: float | None = None
     merged_at: float | None = None
+    github_updated_at: float | None = None
 
 
 @dataclass
@@ -43,7 +44,7 @@ def fetch_prs(slug: str, branches: list[str]) -> list[PullRequest] | None:
         chunk = branches[i:i + 40]
         fields = " ".join(
             f"b{j}: pullRequests(headRefName: {json.dumps(b)}, first: 20) "
-            "{ nodes { number headRefName baseRefName state headRefOid url title createdAt mergedAt } }"
+            "{ nodes { number headRefName baseRefName state headRefOid url title createdAt mergedAt updatedAt } }"
             for j, b in enumerate(chunk)
         )
         query = f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {fields} }} }}"
@@ -53,7 +54,7 @@ def fetch_prs(slug: str, branches: list[str]) -> list[PullRequest] | None:
         for conn in json.loads(out)["data"]["repository"].values():
             prs.extend(
                 PullRequest(p["number"], p["headRefName"], p["baseRefName"], p["state"], p["headRefOid"], p["url"],
-                            p["title"], _iso(p.get("createdAt")), _iso(p.get("mergedAt")))
+                            p["title"], _iso(p.get("createdAt")), _iso(p.get("mergedAt")), _iso(p.get("updatedAt")))
                 for p in conn["nodes"]
             )
     return prs

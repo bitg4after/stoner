@@ -77,7 +77,7 @@ def test_build_groups_commits_by_owning_branch(conn, tmp_path):
     assert items["DP-2"]["merged"] == [] and [p["number"] for p in items["DP-2"]["open_now"]] == [2]
     assert [s["title"] for s in data["talks"]] == ["lag 급증 원인 확인"]
     md = digest.render_work_markdown(data)
-    assert "### `DP-1` 문서 보강 — dev 반영  · 실시간 로그" in md and "#3" not in md  # 주제는 줄 끝 표시로
+    assert "### `DP-1` 문서 보강 — 진행 중 · dev 반영" in md and "#3" not in md
     html = digest.render_work_html(data)
     assert html.startswith("<!doctype html>") and 'rel="icon" type="image/svg+xml" href="data:image/svg+xml,' in html
     assert '<button type="button" class="stone" data-mood="0"' in html and "const MSG" in html  # 돌 이스터에그
@@ -134,9 +134,9 @@ def test_status_and_ticket_views_with_progress_and_todo(conn, tmp_path):
     b = digest.buckets(data)
     assert b["done"] == [] and {w["id"] for w in b["doing"]} == {"DP-1", "DP-2", "repo:repo"}
     md = digest.render_work_markdown(data)
-    # 완료 → 진행 중 → 시작해야 할 일 순, 티켓은 한 번만 나오고 그 안에 완료·진행·할 것
+    # 주제별 작업 다음에 해야 할 일 표시
     # 해야 할 일: 열린 메모 → 진행 중인 티켓의 다음 할 일 → Jira 백로그
-    assert md.index("## 완료한 일") < md.index("## 진행 중인 일") < md.index("## 해야 할 일")
+    assert md.index("## 실시간 로그 2") < md.index("## 티켓 없는 작업 1") < md.index("## 해야 할 일")
     assert md.index("### 열린 메모") < md.index("### 진행 중인 티켓의 다음 할 일") < md.index("### Jira 백로그")
     assert "- `DP-1` 문서 보강: 운영 반영 PR 올리기" in md and "- `DP-9` 새 작업" in md
     assert "- 해야 할 것: 운영 PR 리뷰·머지" in md
@@ -237,8 +237,8 @@ def test_slack_version_is_short_and_fixed(conn, tmp_path):
     data = worklog.build(conn, "weekly", now - 3600, now + 60, "이번 주", now)
     text = digest.render_work_slack(data)
     assert text.startswith("*주간 report · 이번 주*")
-    assert text.index("*완료한 일 0*") < text.index("*진행 중인 일 3*") < text.index("*해야 할 일*")
-    assert "• `DP-2` 조회 API — prod 리뷰 대기" in text and "_Jira 백로그 0_" in text
+    assert text.index("*실시간 로그 2*") < text.index("*티켓 없는 작업 1*") < text.index("*해야 할 일*")
+    assert "• [리뷰 대기] `DP-2` 조회 API — prod 리뷰 대기" in text and "_Jira 백로그 0_" in text
     assert "커밋" not in text  # 커밋·PR 목록은 넣지 않음 (자세한 건 HTML)
 
 
@@ -300,7 +300,7 @@ def test_session_prs_fill_missing_and_follow_open(conn):
         calls.append(url)
         n = int(url.rsplit("/", 1)[1])
         return {"number": n, "title": f"PR {n}", "state": states[url], "baseRefName": "main",
-                "headRefName": "feature/DP-2" if n == 2 else "fix/y", "createdAt": None, "mergedAt": None}
+                "headRefName": "feature/DP-2" if n == 2 else "fix/y", "createdAt": None, "mergedAt": None, "updatedAt": "2026-01-01T00:00:00Z"}
 
     with conn:
         conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at) "
@@ -311,6 +311,7 @@ def test_session_prs_fill_missing_and_follow_open(conn):
         assert sync.session_prs(conn, now, fetch) == {"session_pr": 2}  # 오래된 #9 는 조회 안 함
     rows = dict(conn.execute("SELECT number, work_unit_id FROM pull_request").fetchall())
     assert rows == {1: "repo:r", 2: "DP-2"}  # 브랜치가 worktree 에 있으면 그 작업 단위
+    assert conn.execute("SELECT DISTINCT github_updated_at FROM pull_request").fetchall() == [(1767225600,)]
     calls.clear()
     states["https://github.com/o/r/pull/1"] = "MERGED"
     with conn:
@@ -320,3 +321,219 @@ def test_session_prs_fill_missing_and_follow_open(conn):
     with conn:
         assert sync.session_prs(conn, now, fetch) == {}
     assert calls == []  # 끝난 PR 은 다시 안 봄
+
+
+# ---------- 묶음(목표·태그·에픽)과 지금 상태(할 일표 우선) ----------
+
+DAY = 86400
+
+
+def unit(conn, uid, title, *, epic=None, category="indeterminate", path=None, worked=None, sid=None, branch=None):
+    """작업 단위 + (path 를 주면) worktree + (worked 를 주면) 그 시각에 거기서 일한 세션."""
+    ticket = None if uid.startswith(("untracked:", "repo:")) else uid
+    conn.execute("INSERT INTO work_unit (id, ticket_key, title, jira_status, jira_category, parent_key, parent_title, "
+                 "origin, created_at, updated_at) VALUES (?, ?, ?, '-', ?, ?, ?, ?, 0, 0)",
+                 (uid, ticket, title, category, epic, epic and f"에픽 {epic}", "ticket" if ticket else "untracked"))
+    if path:
+        conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at) "
+                     "VALUES (?, 'r', ?, ?, 0, 0)", (path, branch or uid, uid))
+    if worked is not None:
+        sid = sid or f"s-{uid}"
+        conn.execute("INSERT OR IGNORE INTO agent_session (session_id, agent, title, started_at, last_seen_at) "
+                     "VALUES (?, 'claude', ?, ?, ?)", (sid, f"{title} 작업", worked - 60, worked))
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
+                     "VALUES (?, ?, ?, ?, ?)", (sid, path, worked - 60, worked, worked))
+
+
+def pr(conn, uid, n, base, state, created, merged=None):
+    url = f"https://gh/r/pull/{n}"
+    conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, "
+                 "updated_at, title, created_at, merged_at) VALUES (?, 'r', ?, 'h', ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (url, n, base, state, uid, created, created, f"PR {n}", created, merged))
+
+
+def items_of(data):
+    return {w["id"]: w for g in data["groups"] for w in g["items"]}
+
+
+def test_now_state_follows_task_board_and_recent_activity(conn):
+    from stoner import tasks
+    now = time.time()
+    start, end = now - 6 * DAY, now + 60
+    with conn:
+        unit(conn, "DP-10", "결정 대기", path="/w/10", worked=now - 5 * DAY, sid="a")
+        unit(conn, "DP-11", "커밋 없는 새 작업", path="/w/11", worked=now - 3600, sid="b")
+        unit(conn, "DP-12", "dev 반영 후 조용함", path="/w/12")
+        pr(conn, "DP-12", 12, "dev", "MERGED", now - 5 * DAY, merged=now - 5 * DAY)
+        unit(conn, "DP-13", "리뷰 대기", path="/w/13")
+        pr(conn, "DP-13", 13, "main", "OPEN", now - 4 * DAY)
+        pr(conn, "DP-13", 14, "dev", "MERGED", now - 4 * DAY, merged=now - 4 * DAY)
+        unit(conn, "DP-14", "방금 커밋", path="/w/14", worked=now - 600)
+        pr(conn, "DP-14", 15, "prod", "MERGED", now - 600, merged=now - 600)
+        tasks.add(conn, "#10 결정 받기", now - 6 * DAY, owner="a", state="waiting-user", next_step="배포일 확정")
+        tasks.add(conn, "새 작업 시작", now - 2 * DAY, owner="b")
+        tasks.add(conn, "RDS binlog 켜기", now - DAY, owner="c", state="waiting-user")  # 작업한 worktree 없음
+        tasks.add(conn, "끝난 옛 일", now - 30 * DAY, owner="d", state="done")
+        conn.execute("UPDATE task SET done_at = ? WHERE title = '끝난 옛 일'", (now - 20 * DAY,))
+    data = worklog.build(conn, "weekly", start, end, "이번 주", now)
+    items = items_of(data)
+    got = {u: items[u]["now"] for u in ("DP-10", "DP-11", "DP-12", "DP-13", "DP-14")}
+    assert got == {"DP-10": "ask", "DP-11": "doing", "DP-12": "stalled", "DP-13": "review", "DP-14": "doing"}
+    # 커밋·PR 없이 할 일만 있는 작업도 나옴 (할 일 줄 → 그 세션이 만진 작업, 없으면 할 일 자체가 항목)
+    assert [k["next_step"] for k in items["DP-10"]["tasks"]] == ["배포일 확정"]
+    alone = [w for w in items.values() if w["id"].startswith("task:")]
+    assert [(w["title"], w["now"]) for w in alone] == [("RDS binlog 켜기", "ask")]
+    assert not any(w["title"] == "끝난 옛 일" for w in items.values())  # 기간 전에 끝난 할 일은 빠짐
+    assert items["DP-12"]["stage"] == "dev 반영"  # 반영 단계는 배지로 그대로
+
+
+def test_task_links_only_work_after_it_was_made(conn):
+    """같은 세션을 다른 일에 다시 쓴 경우: 할 일을 만들기 전에 만진 worktree 는 그 할 일 작업이 아님."""
+    from stoner import tasks
+    now = time.time()
+    with conn:
+        unit(conn, "DP-20", "예전 작업", path="/w/20", worked=now - 3 * DAY - 1, sid="a")
+        pr(conn, "DP-20", 20, "dev", "MERGED", now - 3 * DAY - 1, merged=now - 3 * DAY - 1)
+        tasks.add(conn, "새 요청", now - DAY, owner="a", state="waiting-user")
+    items = items_of(worklog.build(conn, "weekly", now - 6 * DAY, now + 60, "이번 주", now))
+    assert items["DP-20"]["tasks"] == [] and items["DP-20"]["now"] == "stalled"
+    assert [w["title"] for w in items.values() if w["id"].startswith("task:")] == ["새 요청"]
+
+
+def test_closed_ticket_is_done_and_old_open_pr_is_left_for_checks(conn):
+    now = time.time()
+    with conn:
+        unit(conn, "DSCI-1", "Jira 완료", path="/w/d1", category="done")
+        pr(conn, "DSCI-1", 31, "main", "OPEN", now - 20 * DAY)
+        pr(conn, "DSCI-1", 32, "dev", "MERGED", now - DAY, merged=now - DAY)
+        unit(conn, "DP-30", "오래 열린 PR", path="/w/30")
+        pr(conn, "DP-30", 33, "main", "OPEN", now - 30 * DAY)
+        pr(conn, "DP-30", 34, "dev", "MERGED", now - 2 * DAY, merged=now - 2 * DAY)
+    data = worklog.build(conn, "weekly", now - 6 * DAY, now + 60, "이번 주", now)
+    items = items_of(data)
+    assert items["DSCI-1"]["now"] == "done" and items["DSCI-1"]["open_now"] == []
+    assert items["DP-30"]["open_now"] == [] and items["DP-30"]["stage"] == "dev 반영"  # 30일 된 PR 은 안 붙임
+    assert "이전부터 열린 PR 2건" in digest.render_work_html(data)
+
+
+def test_weekly_pr_activity_uses_github_time_and_deduplicates_checks(conn):
+    now = time.time()
+    with conn:
+        unit(conn, "DP-21", "이번 주 리뷰 재개", path="/w/21")
+        pr(conn, "DP-21", 21, "main", "OPEN", now - 30 * DAY)
+        conn.execute("UPDATE pull_request SET github_updated_at = ? WHERE number = 21", (now - DAY,))
+        pr(conn, "DP-21", 22, "main", "OPEN", now - 8 * DAY)
+        pr(conn, "DP-21", 23, "main", "OPEN", now - 30 * DAY)
+        conn.execute("UPDATE pull_request SET title = '같은 PR' WHERE number IN (22, 23)")
+        conn.execute("UPDATE pull_request SET updated_at = ?", (now,))
+        pr(conn, "DP-21", 24, "main", "MERGED", now - 9 * DAY, merged=now - DAY)
+    data = worklog.build(conn, "weekly", now - 6 * DAY, now + 60, "이번 주", now)
+    w = items_of(data)["DP-21"]
+    assert w["now"] == "review" and [p["number"] for p in w["open_now"]] == [21]
+    assert [(p["number"], p["new"]) for p in data["stale_prs"]] == [(22, True)]
+    assert "오래 열린 PR 1건" in digest.render_work_html(data)
+    past = worklog.build(conn, "weekly", now - 13 * DAY, now - 6 * DAY, "지난주", now)
+    assert [p["number"] for p in items_of(past)["DP-21"]["open_now"]] == [22, 24]
+    assert not any(p["number"] == 21 for w in items_of(past).values() for p in w["open_now"])
+
+
+def test_weekly_task_board_lanes_and_summary_signature(conn):
+    from stoner import tasks
+    now = time.time()
+    start, end = now - 6 * DAY, now + 60
+    with conn:
+        unit(conn, "DP-31", "다음 일 대기", path="/w/31", worked=now - DAY, sid="lane")
+        tid = tasks.add(conn, "레인 확인", now - 2 * DAY, owner="lane")
+        conn.execute("UPDATE agent_session SET last_prompt_at = ?, turn_ended_at = ? WHERE session_id = 'lane'",
+                     (now - 6000, now - 5000))
+    data = worklog.build(conn, "weekly", start, end, "이번 주", now)
+    assert items_of(data)["DP-31"]["now"] == "stalled"
+    with conn:
+        tasks.update(conn, tid, now, state="waiting-session", next_step="회신 확인")
+    changed = worklog.build(conn, "weekly", start, end, "이번 주", now)
+    assert items_of(changed)["DP-31"]["now"] == "waiting"
+    assert items_of(changed)["DP-31"]["todo"][0] == "회신 확인"
+    assert worklog._signature(data) != worklog._signature(changed)
+
+
+def test_completed_requests_keep_tags_and_fold_other_rows(conn):
+    from stoner import tags, tasks
+    now = time.time()
+    with conn:
+        tags.define(conn, "infra", "인프라", now)
+        tagged = tasks.add(conn, "태그 있는 완료 요청", now - 600, state="done")
+        plain = tasks.add(conn, "기타 완료 요청", now - 610, state="done")
+        tags.add_task(conn, tagged, ["infra"], now, "cli")
+    data = worklog.build(conn, "weekly", now - DAY, now + 60, "이번 주", now)
+    assert items_of(data)[f"task:{tagged}"]["now"] == "done"
+    assert data["completed_requests"] == [{"id": plain, "title": "기타 완료 요청"}]
+    assert 'class="fold"><summary><h3>그 밖의 완료 요청 1건' in digest.render_work_html(data)
+    assert "그 밖의 완료 요청 1건" in digest.render_work_slack(data)
+
+
+def test_noise_repo_items_and_dev_pairs(conn):
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at, is_base) "
+                     "VALUES ('/w/.bare', '.bare', 'main', 'untracked:/w/.bare', 0, 0, 1)")
+        conn.execute("INSERT INTO agent_session (session_id, agent, title, started_at, last_seen_at, last_prompt_at) "
+                     "VALUES ('s9', 'claude', '기준 checkout 대화', ?, ?, ?)", (now - 600, now, now))
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, worked_at) "
+                     "VALUES ('s9', '/w/.bare', ?, ?, ?)", (now - 600, now, now - 60))
+        unit(conn, "untracked:/w/stoner-tag", "stoner-tag", path="/w/stoner-tag", worked=now - 600, branch="feat/tag")
+        unit(conn, "untracked:/w/stoner-tag-dev", "stoner-tag-dev", path="/w/stoner-tag-dev", worked=now - 300,
+             branch="feat/tag-dev")
+        pr(conn, "untracked:/w/stoner-tag", 41, "main", "MERGED", now - 600, merged=now - 500)
+        pr(conn, "untracked:/w/stoner-tag-dev", 42, "dev", "MERGED", now - 300, merged=now - 200)
+    data = worklog.build(conn, "weekly", now - 6 * DAY, now + 60, "이번 주", now)
+    items = items_of(data)
+    assert "repo:.bare" not in items  # 커밋·PR·변경 파일 없는 레포 항목은 빼고 세션에만
+    assert "s9" in {x["id"] for x in data["sessions"]}
+    assert "untracked:/w/stoner-tag-dev" not in items  # dev 짝 worktree 는 한 항목으로
+    assert sorted(p["number"] for p in items["untracked:/w/stoner-tag"]["merged"]) == [41, 42]
+
+
+def test_groups_goal_then_tag_then_epic(conn):
+    from stoner import goals, tags, tasks
+    now = time.time()
+    with conn:
+        for name in ("sentinel", "infra", "idle-topic"):
+            tags.define(conn, name, f"{name} 설명", now)
+        goals.add(conn, "sentinel", "태그 이벤트가 prod 에서 돈다", "2099-01-01", ["prod 배포", "모니터 확인"], now)
+        goals.add(conn, "idle-topic", "이번 주 손 안 댄 목표", "2099-01-01", ["무언가"], now)
+        unit(conn, "DP-1", "이벤트 발행", epic="E-1", path="/w/1", worked=now - 600)
+        unit(conn, "DP-2", "인프라 정리", epic="E-1", path="/w/2", worked=now - 600)
+        unit(conn, "DP-3", "에픽만", epic="E-1", path="/w/3", worked=now - 600)
+        unit(conn, "untracked:/w/x", "x", path="/w/x", worked=now - 600)
+        for uid, n in (("DP-1", 1), ("DP-2", 2), ("DP-3", 3), ("untracked:/w/x", 4)):
+            pr(conn, uid, n, "dev", "MERGED", now - 600, merged=now - 500)
+        # 묶음은 하나만: 열린 목표의 태그가 먼저, 그다음 손 태그 (자동 branch 태그는 정의 안 된 이름이라 묶음 안 됨)
+        for uid, tag, source, at in (("DP-1", "sentinel", "cli", 1), ("DP-2", "r", "branch", 0),
+                                     ("DP-2", "infra", "cli", 1), ("DP-2", "sentinel", "msg:x", 2)):
+            conn.execute("INSERT INTO work_tag (work_unit_id, tag, source, created_at) VALUES (?, ?, ?, ?)",
+                         (uid, tag, source, at))
+        k = tasks.add(conn, "알림 채널 정하기", now - 600, owner="nobody", state="waiting-user")
+        tags.add_task(conn, k, ["infra"], now, "cli")
+    data = worklog.build(conn, "weekly", now - 6 * DAY, now + 60, "이번 주", now)
+    got = [(g["kind"], g["name"], [w["id"] for w in g["items"]]) for g in data["groups"]]
+    assert got[0] == ("goal", "#idle-topic", []) and got[1][:2] == ("goal", "#sentinel")
+    assert sorted(got[1][2]) == ["DP-1", "DP-2"]  # DP-2 는 #infra 도 있지만 목표 묶음 하나에만
+    assert got[2][:2] == ("tag", "#infra") and len(got[2][2]) == 1 and got[2][2][0].startswith("task:")
+    assert got[3] == ("epic", "에픽 E-1", ["DP-3"]) and got[4][0] == "other"
+    goal_head = "\n".join(data["groups"][1]["head"])
+    assert "핵심 결과 0/2" in goal_head and "바라는 상태: 태그 이벤트가 prod 에서 돈다" in goal_head
+    assert "작업 1" in data["groups"][2]["head"][0]  # 태그 묶음 머리는 작업량
+    assert data["groups"][2]["items"][0]["now"] == "ask"  # 묶음 안은 확인 필요가 먼저
+    # 요일 보기처럼 빈 목표를 빼고 만들 수도 있음
+    lean = worklog.build(conn, "daily", now - 6 * DAY, now + 60, "오늘", now, empty_goals=False)
+    assert "#idle-topic" not in [g["name"] for g in lean["groups"]]
+    md = digest.render_work_markdown(data)
+    assert md.index("## #sentinel 2") < md.index("## #infra 1") < md.index("## 에픽 E-1 1")
+    assert "### `DP-1` 이벤트 발행 — 진행 중 · dev 반영" in md and "- 할 일: #" in md
+    html = digest.render_work_html(data)
+    assert 'class="now ask"' in html and "핵심 결과 0/2" in html
+    slack = digest.render_work_slack(data)
+    assert slack.index("*#sentinel 2*") < slack.index("*#infra 1*") and "• [진행 중] `DP-1` 이벤트 발행 — dev 반영" in slack
+    slim = worklog._slim(data)
+    assert slim["groups"][1]["group"] == "#sentinel" and slim["groups"][1]["kind"] == "goal"
+    assert {it["now"] for g in slim["groups"] for it in g["items"]} >= {"doing", "ask"}

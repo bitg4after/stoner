@@ -459,6 +459,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
               ("session_worktree", "worked_at", "REAL"), ("work_unit", "parent_title", "TEXT"),
               ("pull_request", "created_at", "REAL"), ("pull_request", "merged_at", "REAL"),
+              ("pull_request", "github_updated_at", "REAL"),
               ("work_unit", "description", "TEXT"), ("work_unit", "description_at", "REAL"),
               ("work_unit", "todo", "INTEGER NOT NULL DEFAULT 0"), ("work_unit", "comments", "TEXT"),
               ("pull_request", "body", "TEXT"), ("pull_request", "reviews", "TEXT"), ("pull_request", "files", "TEXT"),
