@@ -53,3 +53,15 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 - dispatcher 는 하나뿐. 멈추면 `stoner watchdog` 이 교체를 제안함
 
 정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).
+
+## Telegram에서 Codex App Server 승인
+
+설치된 Codex CLI(0.172.0에서 확인)와 운영자만 토큰을 아는 전용 Telegram 봇을 사용합니다. 먼저 그 봇의 개인 채팅을 열고, 프로젝트 디렉터리의 신뢰할 수 있는 터미널에서 Codex 턴을 하나 시작합니다.
+
+```sh
+stoner codex-telegram --telegram-user <본인의-숫자-user-id> '이 변경 검토해줘'
+```
+
+화면에 표시되지 않는 입력창에 봇 토큰을 넣고 프로세스를 켜 둡니다. 봇마다 프로세스 하나만 실행하고, 기존 Stoner listener는 별도 봇을 사용합니다. 기존 Codex 샌드박스와 사용자 승인 정책을 따릅니다.
+
+같은 디렉터리에서 지원되는 로컬 셸 명령의 승인이 필요하면, 봇이 전체 명령과 **Allow once**(이번만 허용), **Decline**(거절)을 표시합니다. 카드는 2분 뒤 만료됩니다. 추가 권한, 네트워크, 파일 변경 등 안전하게 보여 줄 수 없는 승인 요청은 거절합니다. Telegram이나 App Server 연결이 끊기면 턴을 종료합니다. 이미 열려 있는 일반 터미널 세션은 기존 확인 창을 사용합니다.

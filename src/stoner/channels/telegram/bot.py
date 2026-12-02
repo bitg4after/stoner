@@ -150,6 +150,8 @@ def parse_callback(cq: dict) -> Inbound | None:
         private=chat.get("type") == "private",
         callback_id=str(cq["id"]),
         markup=markup,
+        reply_text=msg.get("text"),
+        reply_by_bot=bool((msg.get("from") or {}).get("is_bot")),
     )
 
 
@@ -244,19 +246,23 @@ class Telegram:
         self._call("setMessageReaction", {"chat_id": int(thread_ref), "message_id": int(external_id.rsplit(":", 1)[1]),
                                           "reaction": [{"type": "emoji", "emoji": emoji}]}, 30)
 
-    def send_buttons(self, thread_ref: str, text: str, buttons: list[list[tuple[str, str]]]) -> str | None:
+    def send_buttons(self, thread_ref: str, text: str, buttons: list[list[tuple[str, str]]],
+                     *, plain_text: bool = False) -> str | None:
         """인라인 버튼 달린 메시지 하나 (버튼: [(글, 데이터)] 줄 목록). 보낸 메시지의 external_id."""
-        payload = {"chat_id": int(thread_ref), "text": render(text[:TEXT_LIMIT - 200]), "parse_mode": "HTML",
+        body = text[:TEXT_LIMIT - 200]
+        payload = {"chat_id": int(thread_ref), "text": body,
                    "link_preview_options": {"is_disabled": True},
                    "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row]
                                                         for row in buttons]}}
+        if not plain_text:
+            payload.update(text=render(body), parse_mode="HTML")
         try:
             result = self._call("sendMessage", payload, 30)
         except ChannelError as e:
-            if "parse entities" not in str(e):
+            if plain_text or "parse entities" not in str(e):
                 raise
             del payload["parse_mode"]
-            payload["text"] = text[:TEXT_LIMIT - 200]
+            payload["text"] = body
             result = self._call("sendMessage", payload, 30)
         return f"{thread_ref}:{result.get('message_id')}" if isinstance(result, dict) else None
 
