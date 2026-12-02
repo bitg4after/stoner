@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from stoner import adapters, hook, lanes, mailbox, store, tasks, waittab
+from stoner import adapters, agents, hook, lanes, mailbox, remote, store, tabs, tasks, waittab
 from tests.test_waittab import FakeCmux, FakeHerdr
 
 SID = "a" * 8 + "-0000-0000-0000-000000000001"
@@ -216,6 +216,144 @@ def test_reconcile_respects_move_max(conn, monkeypatch):
     use_cmux(monkeypatch, fake)
     turn(conn, NOW - 60, None)
     assert reconcile(conn, NOW) == [] and where(fake) == "stoner-idle"
+
+
+@pytest.fixture
+def orphan(conn, monkeypatch):
+    pid = os.getpid()
+    fake = FakeCmux({"WAIT": ("stoner-wait", [{"id": "S1", "tty": "ttys002", "title": "작업"},
+                                            {"id": "S0", "title": "일반 탭"}])})
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    monkeypatch.setattr(waittab, "run", fake.run)
+    monkeypatch.setattr(lanes, "run", lambda args, **kw: f"{pid} ttys002\n" if args[0] == "ps" else fake.run(args, **kw))
+    monkeypatch.setattr(remote, "_screen", lambda term: "❯ \n  ? for shortcuts")
+    with conn:
+        tabs.record_work(conn, SID, NOW - 1000)
+        conn.execute("UPDATE agent_session SET cmux_surface = 'S1' WHERE session_id = ?", (SID,))
+        mid = handoff(conn, "accepted")
+        mailbox.mark_delivered(conn, [mid], SID, "hook", NOW - 900)
+        mailbox.ack(conn, mid, SID, NOW - 30, "completed")
+    turn(conn, NOW - 100, NOW)
+    return fake
+
+
+def test_reconcile_recovers_completed_tab_without_wait_record(conn, orphan):
+    assert reconcile(conn, NOW + 1799) == []
+    assert where(orphan) == "stoner-wait"
+    missing = agents.LiveSessions({}, {"claude"})
+    with conn:
+        assert store.reconcile_sessions(conn, missing, NOW + 1800) == {"session_ended": 1}
+    assert lanes.reconcile(conn, NOW + 1800, live=missing) == []
+    assert reconcile(conn, NOW + 1800) == [(SID, lanes.DONE)]
+    assert where(orphan) == "stoner-idle" and where(orphan, "S0") == "stoner-wait"
+    assert [c for c in orphan.calls if c[0] == "move-surface"] == [
+        ["move-surface", "--surface", "S1", "--workspace",
+         next(wid for wid, ws in orphan.ws.items() if ws["title"] == "stoner-idle"), "--focus", "false"]]
+    assert reconcile(conn, NOW + 1801) == []
+
+
+def test_reconcile_retries_failed_move_and_keeps_wait_workspace(conn, monkeypatch, orphan):
+    orphan.ws["WAIT"]["pinned"] = True
+    orphan.ws["WAIT"]["surfaces"].pop()
+    run = lanes.run
+    monkeypatch.setattr(lanes, "run", lambda args, **kw: None if args[1:2] == ["move-surface"] else run(args, **kw))
+    assert reconcile(conn, NOW + 1800) == []
+    assert where(orphan) == "stoner-wait" and lanes._last(conn, SID) is None
+    monkeypatch.setattr(lanes, "run", run)
+    assert reconcile(conn, NOW + 1801) == [(SID, lanes.DONE)]
+    assert where(orphan) == "stoner-idle" and len(orphan.ws["WAIT"]["surfaces"]) == 1
+    assert all(call[-2:] == ["--focus", "false"] for call in orphan.calls if call[0] in ("new-surface", "move-surface"))
+
+
+@pytest.mark.parametrize("pid_known", [True, False])
+def test_sync_keeps_moved_approval_on_temporary_process_miss(conn, orphan, monkeypatch, pid_known):
+    with conn:
+        if not pid_known:
+            conn.execute("UPDATE agent_session SET pid = NULL WHERE session_id = ?", (SID,))
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, origin, old_title, tool_use_id) "
+                     "VALUES (?, ?, 'permission', 'cmux-move', 'S1', 'ORIGIN', 'my work', 'tool_A')", (SID, NOW))
+        store.reconcile_sessions(conn, agents.LiveSessions({}, {"claude"}), NOW + 1800)
+    assert waittab.waiting(conn, SID)
+    assert lanes.reconcile(conn, NOW + 1800, live=agents.LiveSessions({}, {"claude"})) == []
+    with conn:
+        store.reconcile_sessions(conn, agents.LiveSessions({SID: os.getpid()}, {"claude"}), NOW + 1801)
+    assert reconcile(conn, NOW + 1801) == []
+    assert waittab.waiting(conn, SID) and where(orphan) == "stoner-wait"
+    use_cmux(monkeypatch, orphan)
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_use_id": "tool_A"}, NOW + 1802)
+    assert where(orphan) == "my work"
+
+
+@pytest.mark.parametrize("changed", ["selection", "tty", "title"])
+def test_recovery_checks_latest_source_after_spare_creation(conn, orphan, monkeypatch, changed):
+    wait = orphan.ws["WAIT"]
+    wait["pinned"] = True
+    wait["surfaces"].pop()
+    run = lanes.run
+
+    def change_source(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[1:4] == ["new-surface", "--workspace", "WAIT"]:
+            if changed == "selection":
+                orphan.selected = "WAIT"
+                wait["surfaces"][0]["selected_in_pane"] = True
+            elif changed == "tty":
+                wait["surfaces"][0]["tty"] = "ttys003"
+            else:
+                wait["title"] = "my workspace"
+        return result
+
+    monkeypatch.setattr(lanes, "run", change_source)
+    assert reconcile(conn, NOW + 1800) == []
+    assert wait["surfaces"][0]["id"] == "S1"
+    assert not any(call[0] == "move-surface" for call in orphan.calls)
+
+
+@pytest.mark.parametrize(("mode", "target", "cleared", "moves"), [
+    ("none", None, True, True),
+    ("none", None, False, False),
+    ("cmux-move", "S1", True, False),
+])
+def test_recovery_respects_active_approval_and_restore_target(conn, orphan, mode, target, cleared, moves):
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, cleared_at) "
+                     "VALUES (?, ?, 'permission', ?, ?, ?)", (SID, NOW - 40, mode, target, NOW - 30 if cleared else None))
+    assert reconcile(conn, NOW + 1799) == []
+    assert reconcile(conn, NOW + 1800) == ([(SID, lanes.DONE)] if moves else [])
+    assert where(orphan) == ("stoner-idle" if moves else "stoner-wait")
+
+
+@pytest.mark.parametrize("blocked", ["screen", "choice", "unreadable", "remote-ask", "unknown", "ordinary", "dispatcher",
+                                     "ambiguous", "missing", "viewing", "open-turn", "open-handoff"])
+def test_reconcile_leaves_unsafe_wait_tab(conn, monkeypatch, orphan, blocked):
+    pids = {SID: os.getpid()}
+    with conn:
+        if blocked in ("screen", "choice", "unreadable"):
+            screen = {"screen": "Would you like to run the following command?",
+                      "choice": "Choose an option\n  › 1. Allow\n    2. Deny", "unreadable": ""}[blocked]
+            monkeypatch.setattr(remote, "_screen", lambda term: screen)
+        elif blocked == "remote-ask":
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                         "VALUES ('approval', ?, 'permission', '', 'sent', ?)", (SID, NOW + 1))
+        elif blocked == "unknown":
+            conn.execute("UPDATE agent_session SET cmux_surface = 'S0' WHERE session_id = ?", (SID,))
+        elif blocked == "ordinary":
+            conn.execute("DELETE FROM spawned_work WHERE session_id = ?", (SID,))
+        elif blocked == "dispatcher":
+            conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, ?)", (SID, NOW))
+        elif blocked == "ambiguous":
+            pids["another-live-session"] = os.getpid()
+        elif blocked == "missing":
+            pids.clear()
+        elif blocked == "viewing":
+            orphan.selected = "WAIT"
+            orphan.ws["WAIT"]["surfaces"][0]["selected_in_pane"] = True
+        elif blocked == "open-turn":
+            turn(conn, NOW + 1, NOW)
+        elif blocked == "open-handoff":
+            handoff(conn, "working")
+    assert lanes.reconcile(conn, NOW + 2000, live=agents.LiveSessions(pids, {"claude"})) == []
+    assert where(orphan) == "stoner-wait"
 
 
 def test_ask_text_marks_wait_once_per_turn(conn, monkeypatch, tmp_path):

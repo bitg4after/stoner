@@ -856,9 +856,17 @@ def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
         elif sid not in pids and ended is None:
             conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
             counts["session_ended"] += 1
-    # 끝난 세션의 사용자 응답 대기 기록 (권한 창이 뜬 채로 탭을 닫거나 프로세스가 죽으면 지울 hook 이 안 옴) · 하루 지난 푼 기록
-    conn.execute("DELETE FROM session_wait WHERE session_id IN (SELECT session_id FROM agent_session WHERE ended_at IS NOT NULL) "
-                 "OR (cleared_at IS NOT NULL AND cleared_at < ?)", (now - 86400,))
+    # 목록에서 잠시 빠져도 PID 가 미상이거나 프로세스가 남아 있으면 관리 워커의 cmux 복귀 기록을 보존한다.
+    # PID 생존은 삭제를 미루는 데만 쓰고 탭 소유 확인에는 쓰지 않는다.
+    waits = conn.execute(
+        "SELECT w.session_id, s.pid, w.mode = 'cmux-move' AND w.target IS NOT NULL "
+        "AND b.session_id IS NOT NULL AND b.closed_at IS NULL FROM session_wait w "
+        "JOIN agent_session s USING (session_id) LEFT JOIN spawned_work b USING (session_id) "
+        "WHERE s.ended_at IS NOT NULL",
+    ).fetchall()
+    conn.executemany("DELETE FROM session_wait WHERE session_id = ?",
+                     [(sid,) for sid, pid, moved_worker in waits if not moved_worker or (pid and not _alive(pid))])
+    conn.execute("DELETE FROM session_wait WHERE cleared_at < ?", (now - 86400,))
     return {k: v for k, v in counts.items() if v}
 
 

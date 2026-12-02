@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from stoner import adapters, hook, lanes, remote, store, tasks, waittab
+from stoner import adapters, hook, lanes, remote, store, tabs, tasks, waittab
 
 SID = "s" * 8 + "-0000-0000-0000-000000000001"
 NOW = 1_800_000_000.0
@@ -622,6 +622,143 @@ def test_permission_clear_moves_tab_user_is_looking_at_right_away(conn, monkeypa
     assert _focus(move) == "false" and titles(fake, "W") == ["S0", "S1"] and titles(fake, "WAIT") == ["A"]
     assert not any(c[0] == "focus-panel" for c in fake.calls)
     assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_last_tab_enters_pinned_wait_workspace_only_for_managed_worker(conn, monkeypatch, managed):
+    fake = FakeCmux({
+        "W": ("stoner-running", [{"id": "S1", "title": "work"}]),
+        "WAIT": ("stoner-wait", [{"id": "shell"}]),
+        "IDLE": ("stoner-idle", [{"id": "idle-shell"}]),
+        "OTHER": ("current work", [{"id": "my-tab", "selected_in_pane": True}]),
+    }, selected="OTHER")
+    for key in ("W", "WAIT", "IDLE"):
+        fake.ws[key]["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    if managed:
+        with conn:
+            tabs.record_work(conn, SID, NOW - 100)
+
+    assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="toolu_A")
+    assert titles(fake, "WAIT") == (["shell", "S1"] if managed else ["shell"])
+    assert len(titles(fake, "W")) == 1
+    assert ("S1" not in titles(fake, "W")) == managed
+    assert fake.selected == "OTHER"
+    if managed:
+        assert all(_focus(call) == "false" for call in fake.calls)
+    else:
+        assert all(call[0] == "rename-tab" for call in fake.calls)
+
+
+def test_restore_retries_when_cmux_tree_temporarily_omits_wait_workspace(conn, monkeypatch):
+    fake = FakeCmux({"W": ("my work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "shell"}])})
+    use_cmux(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="tool_A")
+    assert titles(fake, "WAIT") == ["shell", "S1"]
+    tree = waittab._tree
+    with monkeypatch.context() as patch:
+        patch.setattr(waittab, "_tree", lambda exe: [ws for ws in tree(exe) if ws["id"] != "WAIT"])
+        hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_use_id": "tool_A"}, NOW + 1)
+    assert not waittab.waiting(conn, SID)
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + 2)
+    assert titles(fake, "W") == ["S0", "S1"]
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+
+
+def test_permission_wait_keeps_last_tab_selected_during_spare_creation(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-running", [{"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "shell"}])})
+    fake.ws["W"]["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    with conn:
+        tabs.record_work(conn, SID, NOW - 100)
+
+    def select_during_spare(args, **kwargs):
+        result = fake.run(args, **kwargs)
+        if args[1] == "new-surface":
+            _viewing(fake, "W", "S1")
+        return result
+
+    monkeypatch.setattr(waittab, "run", select_during_spare)
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert waittab.waiting(conn, SID)
+    assert "S1" in titles(fake, "W")
+    assert fake.selected == "W"
+
+
+@pytest.mark.parametrize(("title", "pinned", "dispatcher", "selected"), [
+    ("my work", True, False, None),
+    ("stoner-running", False, False, None),
+    ("stoner-running", True, True, None),
+    ("stoner-running", True, False, "W"),
+])
+def test_last_tab_moves_only_from_background_pinned_worker_lane(conn, monkeypatch, title, pinned, dispatcher, selected):
+    from stoner import ingress
+
+    fake = FakeCmux({"W": (title, [{"id": "S1", "title": "work", "selected_in_pane": True}])}, selected=selected)
+    fake.ws["W"]["pinned"] = pinned
+    use_cmux(monkeypatch, fake)
+    with conn:
+        tabs.record_work(conn, SID, NOW - 100)
+    if dispatcher:
+        with conn:
+            ingress.assign(conn, SID, NOW)
+
+    assert waittab.mark(conn, SID, "permission", NOW)
+    assert titles(fake, "W") == ["S1"]
+    assert all(call[0] == "rename-tab" for call in fake.calls)
+    assert fake.selected == selected
+
+
+@pytest.mark.parametrize("spare_fails_once", [False, True])
+def test_approval_clear_restores_last_tab_in_pinned_wait_workspace(conn, monkeypatch, spare_fails_once):
+    fake = FakeCmux({
+        "W": ("stoner-running", [{"id": "running-shell"}, {"id": "S1"}]),
+        "WAIT": ("stoner-wait", [{"id": "shell"}]),
+        "IDLE": ("stoner-idle", [{"id": "idle-shell"}]),
+    })
+    for key in ("W", "WAIT", "IDLE"):
+        fake.ws[key]["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="toolu_A")
+    fake.ws["WAIT"]["surfaces"].pop(0)  # The user closed the spare shell during the approval.
+    _viewing(fake, "WAIT", "S1")
+    run = fake.run
+
+    def reject_last_surface_move(args, **kwargs):
+        if args[1] == "new-surface" and spare_fails_once:
+            return None
+        if args[1] == "move-surface" and titles(fake, "WAIT") == ["S1"]:
+            return None
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(waittab, "run", reject_last_surface_move)
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_use_id": "toolu_A"}, NOW + 1)
+    if spare_fails_once:
+        assert titles(fake, "WAIT") == ["S1"]
+        assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (1,)
+        spare_fails_once = False
+        hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + 2)
+    assert not waittab.waiting(conn, SID) and titles(fake, "IDLE") == ["idle-shell", "S1"]
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
+    assert fake.ws["WAIT"]["pinned"] and len(titles(fake, "WAIT")) == 1
+    assert fake.selected == "WAIT"
+    assert all(_focus(call) == "false" for call in fake.calls)
+
+
+def test_queued_notification_move_does_not_run_after_approval_clears(conn, monkeypatch):
+    fake = FakeCmux({"W": ("work", [{"id": "S0"}, {"id": "S1"}]), "WAIT": ("stoner-wait", [{"id": "A"}])})
+    use_cmux(monkeypatch, fake)
+    queued = []
+    locked = waittab._locked
+    monkeypatch.setattr(waittab, "_locked", queued.append)
+    waittab.mark(conn, SID, "permission", NOW, tool_use_id="toolu_A")
+    monkeypatch.setattr(waittab, "_locked", locked)
+
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse", "tool_use_id": "toolu_A"}, NOW + 1)
+    queued[0]()
+    assert not waittab.waiting(conn, SID)
+    assert titles(fake, "W") == ["S0", "S1"] and fake.calls == []
 
 
 def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):
