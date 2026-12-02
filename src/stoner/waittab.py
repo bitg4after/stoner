@@ -24,7 +24,7 @@ import re
 import sqlite3
 import time
 
-from stoner import adapters, i18n, ingress, store
+from stoner import adapters, i18n, ingress, store, timing
 from stoner.proc import run
 
 _EN = {
@@ -167,15 +167,16 @@ def _locked(fn, wait: float = 5.0):
     except OSError:
         return fn()
     try:
-        deadline = time.time() + wait
-        while True:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.time() >= deadline:
+        with timing.measure("waittab_lock"):
+            deadline = time.time() + wait
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                time.sleep(0.05)
+                except OSError:
+                    if time.time() >= deadline:
+                        break
+                    time.sleep(0.05)
         return fn()
     finally:
         f.close()
@@ -326,21 +327,34 @@ def _cmux_back(conn, surface: str, origin: str | None, index: int | None, origin
     if here.get("title") != wait_workspace(conn):
         return True  # 사용자가 이미 다른 데로 옮김
     lane = lanes.restore_workspace(conn, session_id, origin_title, time.time()) if session_id else None
+    destination = None
     if lane:
         workspaces = lanes.ensure(conn, exe, workspaces)
         dest = next((w for w in workspaces if w.get("title") == lane), None)
-        tries = [["move-surface", "--surface", surface, "--workspace", dest["id"]]] if dest else \
+        destination = dest["id"] if dest else None
+        tries = [["move-surface", "--surface", surface, "--workspace", destination]] if destination else \
             [["move-tab-to-new-workspace", "--surface", surface, "--title", lane]]
     elif origin and any(w.get("id") == origin for w in workspaces):
+        destination = origin
         base = ["move-surface", "--surface", surface, "--workspace", origin]
         tries = [base + ["--index", str(index)], base] if index is not None else [base]
     else:  # 원래 workspace 가 없어짐 → 같은 이름으로 새로
         tries = [["move-tab-to-new-workspace", "--surface", surface, "--title", origin_title or "stoner"]]
+    # With lanes enabled, the wait workspace is kept even when the last tab leaves.
+    confirm_from_reply = bool(destination and destination != here.get("id") and lanes.enabled(conn))
+    output_flags = ("--json", "--id-format", "both") if confirm_from_reply else ()
     for args in tries:  # --index 가 그 사이 줄어든 탭 수보다 크면 실패할 수 있어 없이 한 번 더
         if session_id and ingress.is_active_dispatcher(conn, session_id):
             return True
         # The user may have switched tabs since the snapshot. Let cmux keep its current selection.
-        _cmux(exe, *args, "--focus", "false")
+        reply = _cmux(exe, *output_flags, *args, "--focus", "false")
+        if confirm_from_reply and reply:
+            try:
+                moved = json.loads(reply)
+            except ValueError:
+                moved = None
+            if isinstance(moved, dict) and moved.get("surface_id") == surface and moved.get("workspace_id") == destination:
+                return True
         now_tree = _tree(exe)
         after_move = locate(now_tree, surface)
         if after_move and after_move[0].get("id") != here.get("id"):

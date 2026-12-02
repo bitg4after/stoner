@@ -333,6 +333,6 @@ def test_direct_linked_codex_session_still_woken_while_claude_blocked(conn, monk
     with conn:
         mailbox.send(conn, kind="handoff", sender="cx", to_type="session", to_value="cl", body="리뷰", now=101.0)
     woken = []
-    monkeypatch.setattr(watchdog, "wake", lambda c, s, n, alive: woken.append(s.session_id) or [])
+    monkeypatch.setattr(watchdog, "wake", lambda c, s, n, alive, **_: woken.append(s.session_id) or [])
     ingress.watch(conn, FakeChannel(), 101.0 + watchdog.setting(conn, "watchdog_wake_sec") + 1, log=lambda *_: None)
     assert woken == ["cx"]

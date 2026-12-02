@@ -34,6 +34,8 @@ _EN = {
     "처음 {first} · 마지막 {last} · {n}회": "first {first} · last {last} · {n}x",
     "제보됨 {url}": "reported {url}",
     "느림": "slow", "오류": "error", "hook 실패": "hook failure",
+    "단계별 시간 (ms)": "stage timings (ms)",
+    "세부 시간 (ms, 일부 중첩)": "detailed timings (ms, some overlap)",
     "hook 1회가 이보다 오래 걸리면 느림 사건으로 기록 (밀리초, 0 이면 끔)":
         "record a slow incident when one hook run takes longer than this (ms, 0 = off)",
     "MCP 도구 1회가 이보다 오래 걸리면 느림 사건 (밀리초, 0 이면 끔)":
@@ -285,7 +287,7 @@ def slow_ms(where: str, conn: sqlite3.Connection | None = None) -> float:
 
 
 def check_slow(where: str, ms: float, stages: dict[str, float] | None = None, conn: sqlite3.Connection | None = None,
-               now: float | None = None) -> bool:
+               now: float | None = None, *, timings: dict[str, float] | None = None) -> bool:
     """ms 가 기준을 넘으면 slow 사건으로 남기고 True. 기준 아래 SLOW_FLOOR_MS 면 설정을 읽지도 않음."""
     try:
         if ms < SLOW_FLOOR_MS:
@@ -299,6 +301,8 @@ def check_slow(where: str, ms: float, stages: dict[str, float] | None = None, co
         detail = " ".join(f"{k}={v}" for k, v in stages.items())
         rec = {"ts": round(now, 3), "kind": "slow", "where": where, "ms": round(ms), "limit": round(limit),
                "stage": top, "msg": scrub(detail)[:MSG_MAX], "ver": _version(), "pid": os.getpid()}
+        if timings:
+            rec["timings_ms"] = {name: round(value) for name, value in timings.items()}
         if not _throttled(rec, now):
             _append(rec)
         return True
@@ -313,6 +317,7 @@ class Timer:
     where: str
     conn: sqlite3.Connection | None = None
     stages: dict[str, float] = field(default_factory=dict)
+    timings: dict[str, float] = field(default_factory=dict)
     _t0: float = 0.0
     _last: float = 0.0
 
@@ -327,7 +332,7 @@ class Timer:
         self._last = now
 
     def __exit__(self, *exc) -> None:
-        check_slow(self.where, (time.monotonic() - self._t0) * 1000, self.stages, self.conn)
+        check_slow(self.where, (time.monotonic() - self._t0) * 1000, self.stages, self.conn, timings=self.timings)
 
 
 def clear(fp: str, now: float | None = None) -> bool:
@@ -500,4 +505,12 @@ def list_text(days: int = DAYS, verbose: bool = False, now: float | None = None)
                    + (f" · {t('제보됨 {url}', url=g.reported)}" if g.reported else ""))
         if verbose and g.trace:
             out.extend("    " + line for line in scrub(g.trace).rstrip().splitlines()[-12:])
+        if verbose and g.kind == "slow":
+            if detail := g.latest.get("msg"):
+                out.append(f"    {t('단계별 시간 (ms)')} · {scrub(detail)}")
+            if isinstance(timings := g.latest.get("timings_ms"), dict):
+                detail = " ".join(f"{k}={v}" for k, v in timings.items() if re.fullmatch(r"[a-z_]+", k)
+                                  and type(v) is int)
+                if detail:
+                    out.append(f"    {t('세부 시간 (ms, 일부 중첩)')} · {detail}")
     return "\n".join(out)

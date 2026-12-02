@@ -20,7 +20,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n, mailbox, store
+from stoner import i18n, mailbox, store, timing
 from stoner.channels import Channel, ChannelError, Inbound, TokenConflict, redact
 
 ROLE = "dispatcher"
@@ -457,8 +457,9 @@ def is_alive(conn: sqlite3.Connection, session_id: str, live=None) -> bool:
     row = conn.execute("SELECT agent, ended_at, pid FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
     if not row:
         return False
-    live = agents.live_sessions() if live is None else live
-    return store.is_live(live, store.live_ids(conn, live), row[0], session_id, row[1], row[2])
+    with timing.measure("session_liveness"):
+        live = agents.live_sessions() if live is None else live
+        return store.is_live(live, store.live_ids(conn, live), row[0], session_id, row[1], row[2])
 
 
 # ---------- 대화 찾기 ----------
@@ -997,12 +998,15 @@ def notify(conn: sqlite3.Connection, ch: Channel, message_id: str | None, text: 
     if buttons and (send := getattr(ch, "send_buttons", None)):
         from stoner import direct
         try:  # 올린 글을 기록해 둠 → route 가 그 글의 버튼 누름만 받음
-            direct.record_post(conn, ch.name, send(thread_ref, text, buttons), time.time())
+            with timing.measure("channel_notify"):
+                external_id = send(thread_ref, text, buttons)
+            direct.record_post(conn, ch.name, external_id, time.time())
             return
         except ChannelError as e:
             log(t("보내기 실패: #{id} {err}", id=message_id or "-", err=e))
     try:
-        ch.reply(thread_ref, text, thread[1] if thread else None)
+        with timing.measure("channel_notify"):
+            ch.reply(thread_ref, text, thread[1] if thread else None)
     except ChannelError as e:
         log(t("보내기 실패: #{id} {err}", id=message_id or "-", err=e))
 
@@ -1444,8 +1448,10 @@ def tell(conn: sqlite3.Connection, session_id: str, body: str, now: float) -> st
 def _check_orphans(conn, role: Role | None, now: float, live, log) -> None:
     """띄웠다가 안 살아나서 다른 세션으로 바꾼(replaced_at) 세션이 늦게 뜨면 "역할 없음" 을 한 번 알림.
     기록이 DB(spawned_session)에 있어서 stoner listen 이 재시작해도 이어서 봄. 강제로 끄지는 않음."""
-    with conn:
-        conn.execute("DELETE FROM spawned_session WHERE spawned_at < ?", (now - SPAWN_RECORD_KEEP_SEC,))
+    cutoff = now - SPAWN_RECORD_KEEP_SEC
+    if conn.execute("SELECT 1 FROM spawned_session WHERE spawned_at < ? LIMIT 1", (cutoff,)).fetchone():
+        with timing.measure("db_orphan_prune"), conn:
+            conn.execute("DELETE FROM spawned_session WHERE spawned_at < ?", (cutoff,))
     rows = conn.execute("SELECT session_id FROM spawned_session WHERE replaced_at IS NOT NULL "
                         "AND notified_at IS NULL AND spawned_at >= ?", (now - ORPHAN_WATCH_SEC,)).fetchall()
     for (sid,) in rows:
@@ -1504,11 +1510,11 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     from stoner import account
     role = get_role(conn)
     _check_orphans(conn, role, now, live, log)
-    waiting = _waiting(conn, now)
     if role and is_alive(conn, role.session_id, live):
         state.spawn_failures = 0
-        with conn:
-            readdress(conn, role.session_id, now)
+        if _waiting(conn, now):
+            with timing.measure("db_readdress"), conn:
+                readdress(conn, role.session_id, now)
         resumed = 0.0
         if account.tracks_session(conn, role.session_id):
             if account.blocked(conn):
@@ -1534,7 +1540,7 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
             log(t("재촉: dispatcher {sid} {result}", sid=role.session_id[:8],
                   result=nudge(conn, role.session_id, len(stale))))
         return
-    stuck = waiting + (_undelivered(conn, role.session_id, now) if role else [])
+    stuck = _waiting(conn, now) + (_undelivered(conn, role.session_id, now) if role else [])
     if not stuck:
         return
     template, approved = dispatcher_template(conn)
@@ -1572,10 +1578,12 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
     profile = dispatcher_launch_profile(conn, role.session_id if role else None)
     try:
         with conn:
-            conn.execute("BEGIN IMMEDIATE")
+            with timing.measure("db_spawn_begin"):
+                conn.execute("BEGIN IMMEDIATE")
             if get_role(conn) != role:
                 return
-            report = spawn_dispatcher(conn, template, sid, cwd, prompt, now, profile, (mid for mid, _ in stuck))
+            with timing.measure("dispatcher_spawn"):
+                report = spawn_dispatcher(conn, template, sid, cwd, prompt, now, profile, (mid for mid, _ in stuck))
             conn.execute("INSERT OR REPLACE INTO spawned_session (session_id, spawned_at) VALUES (?, ?)", (sid, now))
             assign(conn, sid, now, spawned=True)
     except OSError as e:
@@ -1590,6 +1598,9 @@ def manage(conn: sqlite3.Connection, ch: Channel, now: float, state: ManageState
                 text += "\n" + t("Claude 디스패처로 띄우기: /dispatcher new claude")
             notify(conn, ch, stuck[0][0], text, log)
         return
+    from stoner.agents import LiveSessionSnapshot
+    if isinstance(live, LiveSessionSnapshot):
+        live.invalidate()
     state.spawn_error = None
     log(report)
     if warn:
@@ -1657,12 +1668,12 @@ def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, 
         send(account.t("밀린 메시지가 있는 세션 깨움: {who}", who=", ".join(done)))
 
 
-def remote_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
+def remote_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log, *, live=None) -> None:
     """권한 확인·질문 알림 보내기, 만료·컴퓨터에서 처리된 버튼 내리기 (remote.py)."""
     from stoner import remote
     # 버튼을 못 다는 채널(Slack)에는 보내지 않음. 만료 정리는 그대로
     thread = default_thread(conn, ch.name) if getattr(ch, "send_buttons", None) else None
-    remote.flush(conn, ch, now, thread, log)
+    remote.flush(conn, ch, now, thread, log, live=live)
 
 
 def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
@@ -1809,15 +1820,17 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
 
 
 def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> None:
-    from stoner import channels, incident
+    from stoner import agents, channels, incident
     conn = store.connect()
     ch = channels.get(channel, conn)
     state = ManageState()
     while not stop.is_set():
         try:
             now = time.time()
-            with incident.Timer("listen-manage", conn) as tm:  # 단계별 시간: 기준을 넘으면 느림 사건
-                manage(conn, ch, now, state)
+            live = agents.LiveSessionSnapshot()
+            with incident.Timer("listen-manage", conn) as tm, timing.capture() as timings:
+                tm.timings = timings
+                manage(conn, ch, now, state, live=live)
                 tm.stage("manage")
                 settings_watch(conn, ch, state)
                 tm.stage("settings_watch")
@@ -1825,7 +1838,10 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
                            sync_reactions, rotate_token, bug_flush):
                     if stop.is_set():
                         break
-                    fn(conn, ch, now)
+                    if fn in (watch, account_watch, remote_flush):
+                        fn(conn, ch, now, live=live)
+                    else:
+                        fn(conn, ch, now)
                     tm.stage(fn.__name__)
         except Exception as e:  # 관리 흐름이 죽으면 회신이 멈추므로 기록만 하고 계속
             incident.record_exc("listen-manage")
@@ -1903,7 +1919,7 @@ def run(channel: str, once: bool = False) -> None:
 
 
 def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
-    from stoner import channels
+    from stoner import agents, channels
 
     ch = channels.get(channel, conn)
     if once:
@@ -1912,10 +1928,11 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         except ChannelError as e:
             raise SystemExit(t("받기 실패: {err}", err=e))
         now = time.time()
-        manage(conn, ch, now, ManageState())
-        watch(conn, ch, now)
-        account_watch(conn, ch, now)
-        remote_flush(conn, ch, now)
+        live = agents.LiveSessionSnapshot()
+        manage(conn, ch, now, ManageState(), live=live)
+        watch(conn, ch, now, live=live)
+        account_watch(conn, ch, now, live=live)
+        remote_flush(conn, ch, now, live=live)
         flush_outbound(conn, ch, now)
         flush_peer(conn, ch, now)
         flush_net(conn, ch, now)

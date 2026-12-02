@@ -8,6 +8,7 @@ handoff 를 받고 stall_sec 넘게 확인(ack)·답·상태 변경이 없어도
 import json
 import sqlite3
 from dataclasses import dataclass
+from functools import cache
 
 from stoner import adapters, i18n, mailbox, store
 from stoner.proc import run
@@ -156,13 +157,14 @@ def cmux_surfaces() -> list[dict]:
             for p in ws.get("panes") or [] for s in p.get("surfaces") or []]
 
 
-def locate_surface(s: Session) -> str | None:
+def locate_surface(s: Session, *, surfaces=None) -> str | None:
     """surface 기록이 없는 세션(기록 전에 뜬 세션 등)을 프로세스 tty 로 cmux 탭과 맞춤.
     같은 tty 탭이 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 모름."""
     tty = tty_of(s.pid)
     if not tty:
         return None
-    found = [x for x in cmux_surfaces() if x.get("tty") == tty and x.get("type", "terminal") == "terminal"]
+    tabs = (surfaces or cmux_surfaces)()
+    found = [x for x in tabs if x.get("tty") == tty and x.get("type", "terminal") == "terminal"]
     if len(found) > 1 and s.title:
         found = [x for x in found if x.get("title") == s.title]
     return found[0].get("id") if len(found) == 1 else None
@@ -233,7 +235,7 @@ def codex_approval_wait(conn, sid: str) -> bool:
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
 
 
-def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[str]:
+def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locate=None) -> list[str]:
     """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
     if s.agent == "codex":
@@ -244,7 +246,7 @@ def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool) -> list[
     surface = s.surface
     if alive:
         # 기록된 surface 는 물려받은 값일 수 있어 알림 대상으로 믿지 않음 → 프로세스 tty 로 찾은 탭에 보냄
-        surface = locate_surface(s)
+        surface = (locate or locate_surface)(s)
         if surface and not s.surface:
             with conn:
                 conn.execute("UPDATE agent_session SET cmux_surface = ? WHERE session_id = ?", (surface, s.session_id))
@@ -300,6 +302,15 @@ def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float, 
 def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), log=lambda *_: None) -> list[Alert]:
     """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
     live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
+    # Reuse tab identities only for this check; screen reads still reflect the current state.
+    surfaces = cache(cmux_surfaces)
+    by_session: dict[str, str | None] = {}
+
+    def locate(s: Session) -> str | None:
+        if s.session_id not in by_session:
+            by_session[s.session_id] = locate_surface(s, surfaces=surfaces)
+        return by_session[s.session_id]
+
     wake_sec, alert_sec, stall_sec, busy_sec = (setting(conn, k) for k in SETTINGS)
     from stoner import remote
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
@@ -352,7 +363,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 conn.execute("UPDATE watchdog SET attempts = 0, attempt_at = NULL, alerted_at = NULL, tried = NULL "
                              "WHERE kind = 'wake' AND ref = ?", (sid,))
             w = (w[0], 0, None, None, None)
-        surf = locate_surface(s) if alive else None  # 기록된 surface 는 다른 탭일 수 있음
+        if alive and busy(s, now, busy_sec, None):
+            continue
+        surf = locate(s) if alive else None  # 기록된 surface 는 다른 탭일 수 있음
         scr = screen(surf) if surf else (orca_screen(o) if alive and (o := orca_term(s)) else None)
         if alive and busy(s, now, busy_sec, scr):
             continue
@@ -362,7 +375,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             w = (oldest, 0, None, None, None)
         _, attempts, attempt_at, _, tried = w
         if attempts < WAKES and (attempts == 0 or now - attempt_at >= wake_sec):
-            done = wake(conn, s, len(msgs), alive)
+            done = wake(conn, s, len(msgs), alive, locate=locate)
             if not alive and not done:
                 attempts = WAKES  # 살릴 수단 없음 → 바로 알림
             else:
@@ -392,11 +405,11 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
         alerts.append(Alert(text, msgs[0][0]))
     if stall_sec > 0:
-        alerts.extend(_stalled(conn, now, stall_sec, busy_sec, exclude))
+        alerts.extend(_stalled(conn, now, stall_sec, busy_sec, exclude, locate))
     return alerts
 
 
-def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude) -> list[Alert]:
+def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locate) -> list[Alert]:
     """전달됐는데 확인(ack)·답·상태 변경이 없는 handoff. 메시지마다 한 번."""
     rows = conn.execute(
         "SELECT m.id, m.to_value, d.delivered_at FROM message m "
@@ -419,7 +432,7 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude) -> li
             if approval:
                 status = t("Codex 승인 대기 — /pending 으로 확인")
             else:
-                surf = locate_surface(s)
+                surf = locate(s)
                 status = (t("Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음")
                           if busy(s, now, busy_sec, screen(surf) if surf else None) else reason(s, True, now))
             text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=mid, reason=status)
@@ -433,5 +446,7 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude) -> li
 
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
-    with conn:
-        conn.execute("DELETE FROM watchdog WHERE since < ?", (now - 2 * WINDOW,))
+    cutoff = now - 2 * WINDOW
+    if conn.execute("SELECT 1 FROM watchdog WHERE since < ? LIMIT 1", (cutoff,)).fetchone():
+        with conn:
+            conn.execute("DELETE FROM watchdog WHERE since < ?", (cutoff,))
