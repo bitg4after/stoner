@@ -484,8 +484,11 @@ def close_done(conn: sqlite3.Connection, ch, now: float, live=None, log=None) ->
     tabs.backfill_work(conn, now)
     closed = tabs.close_done(conn, now, wait, live)
     if closed:
+        log = log or _log
+        for sid in closed:
+            log(f"worker-close {sid}")
         _notify(conn, ch, None, t("🧹 끝난 작업 세션 탭 닫음") + "\n" + "\n".join(
-            f"· {remote._name(conn, sid)} — " + t("다시 열기: {cmd}", cmd=tabs.reopen(conn, sid)) for sid in closed), log or _log)
+            f"· {remote._name(conn, sid)} — " + t("다시 열기: {cmd}", cmd=tabs.reopen(conn, sid)) for sid in closed), log)
     return closed
 
 

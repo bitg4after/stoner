@@ -333,3 +333,26 @@ def test_failover_close_done_notifies_and_can_be_turned_off(env, said):
     assert failover.close_done(conn, None, T0 + WAIT - MIN, live, log=logs.append) == []
     assert failover.close_done(conn, None, T0 + WAIT, live, log=logs.append) == [WORK]
     assert logs and "끝난 작업 세션 탭 닫음" in logs[-1]
+
+
+def test_watchdog_closes_worker_after_idle_threshold_and_logs_its_id(env, said, monkeypatch):
+    from types import SimpleNamespace
+
+    from stoner import channels, failover
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(channels, "get", lambda *_: None)
+    clock = SimpleNamespace(time=lambda: T0 + WAIT - MIN)
+    monkeypatch.setattr(failover, "time", clock)
+    logs = []
+
+    assert failover.run("telegram", log=logs.append) == 0
+    assert env["closed"] == [] and tabs.kind_of(conn, WORK) == ("work", False)
+    clock.time = lambda: T0 + WAIT
+    assert failover.run("telegram", log=logs.append) == 0
+    assert env["closed"] == ["surf-7"] and tabs.kind_of(conn, WORK) == ("work", True)
+    assert f"worker-close {WORK}" in logs
+    clock.time = lambda: T0 + WAIT + MIN
+    assert failover.run("telegram", log=logs.append) == 0
+    assert env["closed"] == ["surf-7"] and logs.count(f"worker-close {WORK}") == 1

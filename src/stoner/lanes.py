@@ -22,6 +22,7 @@ running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 
 """
 import re
 import sqlite3
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 
 from stoner import adapters, i18n, ingress, store, waittab
@@ -259,15 +260,14 @@ def reconcile(conn: sqlite3.Connection, now: float, live=None) -> list[tuple[str
     live = agents.live_sessions() if live is None else live
     ids = {sid: pid for sid, pid in store.live_ids(conn, live).items() if pid}
     role = ingress.get_role(conn)
-    if role:
-        ids.pop(role.session_id, None)
+    workers = {sid: pid for sid, pid in ids.items() if not role or sid != role.session_id}
     if _on(conn, "lane_ask_text"):
-        for sid in ids:
+        for sid in workers:
             waittab._safe(lambda sid=sid: ask_text(conn, sid, now))
     moved: list[tuple[str, str]] = []
     done: set[str] = set()
     waittab._safe(lambda: waittab._locked(lambda: _cmux(conn, now, ids, moved, done)))
-    for sid, pid in ids.items():
+    for sid, pid in workers.items():
         if sid not in done and _managed(conn, sid):
             waittab._safe(lambda sid=sid, pid=pid: _other(conn, sid, pid, now, moved))
     return moved
@@ -329,23 +329,27 @@ def ensure(conn, exe: str, tree: list[dict]) -> list[dict]:
 
 def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, str]:
     """cmux surface ID → 세션 ID. 프로세스 tty 로 맞추고 (adapters.cmux_surface_of 와 같은 기준),
-    tty 가 없는 탭(--command 로 띄운 탭)은 기록된 surface 가 그 탭인 세션만 프로세스 환경으로 확인."""
+    tty 가 없는 탭(--command 로 띄운 탭)은 기록된 surface 가 그 탭인 세션만 프로세스 환경으로 확인.
+    하나의 탭에 여러 세션이 맞으면 소유를 확정할 수 없다."""
     surfaces = [s for ws in tree for s in waittab._surfaces(ws)]
-    by_pid = {pid: sid for sid, pid in ids.items()}
+    by_pid = defaultdict(set)
+    for sid, pid in ids.items():
+        by_pid[pid].add(sid)
     out = run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in by_pid)], timeout=5) if by_pid else ""
-    tty_sid = {}
+    by_tty = defaultdict(set)
     for line in (out or "").splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in by_pid and not parts[1].startswith("?"):
-            tty_sid[parts[1]] = by_pid[int(parts[0])]
-    found = {s["id"]: tty_sid[s["tty"]] for s in surfaces if s.get("id") and s.get("tty") in tty_sid}
+            by_tty[parts[1]].update(by_pid[int(parts[0])])
+    owners = {s["id"]: by_tty[s["tty"]] for s in surfaces if s.get("id") and s.get("tty") in by_tty}
+    tty_owners = set().union(*owners.values())
     bare = {s["id"] for s in surfaces if s.get("id") and not s.get("tty")}
     for sid, pid in ids.items():
         row = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
         surface = row[0] if row else None
-        if surface in bare and sid not in found.values() and adapters._process_env(pid).get("CMUX_SURFACE_ID") == surface:
-            found[surface] = sid
-    return found
+        if surface in bare and sid not in tty_owners and adapters._process_env(pid).get("CMUX_SURFACE_ID") == surface:
+            owners.setdefault(surface, set()).update(by_pid[pid])
+    return {surface: next(iter(sids)) for surface, sids in owners.items() if len(sids) == 1}
 
 
 def _busy(surface: str):
@@ -354,6 +358,63 @@ def _busy(surface: str):
         scr = remote._screen(adapters.Term("cmux", surface)).lower()
         return any(m in scr for m in watchdog.BUSY_MARKS)
     return check
+
+
+def _completed_wait_tab(conn, sid: str, surface: str, now: float) -> bool:
+    """Check recovery eligibility for a worker whose surface was matched to a live process."""
+    from stoner import failover, tabs
+    # A prior process scan can mark a worker ended without a hook. A fresh owner
+    # match can recover that worker, but a SessionEnd updates last_seen_at as well.
+    row = conn.execute(
+        "SELECT 1 FROM spawned_work w JOIN agent_session s USING (session_id) "
+        "WHERE s.session_id = ? AND w.closed_at IS NULL AND s.cmux_surface = ? "
+        "AND s.continued_in IS NULL AND (s.ended_at IS NULL OR (s.ended_at > s.last_seen_at AND s.ended_at <= ?)) "
+        "AND NOT EXISTS (SELECT 1 FROM session_wait WHERE session_id = s.session_id "
+        "AND (cleared_at IS NULL OR (mode NOT IN ('', 'none', 'pending') AND target != '' "
+        "AND NOT (mode = 'cmux-move' AND target = s.cmux_surface AND restore_failures >= ?))))",
+        (sid, surface, now, waittab.RESTORE_TRIES),
+    ).fetchone()
+    if not row or _handoff(conn, sid) != "completed":
+        return False
+    acked = tabs._done_at(conn, sid)
+    start, end, seen = _turn(conn, sid)
+    if acked is None or end is None or end < max(start or 0, acked):
+        return False
+    if now - max(acked, end, seen) < failover.setting(conn, "work_close_sec"):
+        return False
+    return not conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
+                            "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone()
+
+
+def _wait_tab_screen_idle(surface: str) -> bool:
+    from stoner import remote, watchdog
+    screen = remote._screen(adapters.Term("cmux", surface)).lower()
+    return (bool(screen.strip()) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
+            and not any(mark.lower() in screen for mark in (*remote.DIALOG_MARKS, *watchdog.BUSY_MARKS)))
+
+
+def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str,
+                      now: float, ids: dict[str, int]) -> bool:
+    sid_surface = surface["id"]
+    if not _wait_tab_screen_idle(sid_surface):
+        return False
+    tree = waittab._tree(exe)
+    found = waittab.locate(tree, sid_surface)
+    if not found or ws.get("title") != waittab.wait_workspace(conn) or not waittab.same_background_surface(ws, surface, found):
+        return False
+    here, _ = found
+    if len(waittab._surfaces(here)) == 1:
+        _cmux_run(exe, "new-surface", "--workspace", here["id"], "--focus", "false")
+    if surface_sessions(conn, tree, ids).get(sid_surface) != sid:
+        return False
+    fresh = waittab.locate(waittab._tree(exe), sid_surface)
+    if not fresh or not waittab.same_background_surface(ws, surface, fresh) or len(waittab._surfaces(fresh[0])) <= 1:
+        return False
+    if ingress.is_active_dispatcher(conn, sid) or not _completed_wait_tab(conn, sid, sid_surface, now):
+        return False
+    _cmux_run(exe, "move-surface", "--surface", sid_surface, "--workspace", target, "--focus", "false")
+    after = waittab.locate(waittab._tree(exe), sid_surface)
+    return bool(after and after[0]["id"] == target)
 
 
 def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None:
@@ -373,17 +434,23 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
         title = ws.get("title")
         for s in waittab._surfaces(ws):
             sid = owner.get(s.get("id"))
-            if not sid:
+            if not sid or ingress.is_active_dispatcher(conn, sid):
                 continue
             done.add(sid)
-            if title == wait_ws or waittab.waiting(conn, sid):
+            if waittab.waiting(conn, sid):
                 continue  # 선택 대기는 waittab 이 맡음
             current = at_lane.get(title)
-            if current is None and not _first(conn, sid):
+            recovering = title == wait_ws
+            if recovering:
+                if title == lanes[DONE] or not _completed_wait_tab(conn, sid, s["id"], now):
+                    continue
+                state = DONE
+            elif current is None and not _first(conn, sid):
                 continue  # 사용자가 다른 데로 옮긴 탭·사용자 workspace 의 탭
-            last = _last(conn, sid)
-            state = lane_for(conn, sid, now, current=last if current == IDLE and last in (IDLE, DONE) else current,
-                             busy=_busy(s["id"]))
+            else:
+                last = _last(conn, sid)
+                state = lane_for(conn, sid, now, current=last if current == IDLE and last in (IDLE, DONE) else current,
+                                 busy=_busy(s["id"]))
             if state == WAIT:
                 continue
             target = lanes[state]
@@ -391,9 +458,20 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
                     continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
-                if ingress.is_active_dispatcher(conn, sid):
-                    continue
-                _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
+                if recovering:
+                    if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target], now, ids):
+                        continue
+                    with conn:
+                        conn.execute(
+                            "UPDATE session_wait SET mode = NULL, target = NULL, origin = NULL, origin_index = NULL, "
+                            "old_title = NULL, restore_failures = 0 WHERE session_id = ? AND cleared_at IS NOT NULL "
+                            "AND mode = 'cmux-move' AND target = ? AND restore_failures >= ?",
+                            (sid, s["id"], waittab.RESTORE_TRIES),
+                        )
+                else:
+                    if ingress.is_active_dispatcher(conn, sid):
+                        continue
+                    _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
                 budget -= 1
                 selected_moved |= bool(ws.get("selected"))
                 moved.append((sid, state))
