@@ -256,6 +256,7 @@ def test_operator_cli_does_not_pass_bot_token_to_codex(monkeypatch, capsys):
         calls.append((executable, user, cwd, prompt))
 
     monkeypatch.setattr(codex_telegram, "_run_process", run)
+    monkeypatch.setattr(codex_telegram, "check_telegram_chat", lambda channel, user: None)
     codex_telegram.main(SimpleNamespace(telegram_user="11", prompt="Task"))
     assert calls[0][0:2] == ("/installed/bin/codex", "11")
     assert calls[0][-1] == "Task"
@@ -272,3 +273,53 @@ def test_operator_cli_rejects_channel_override_before_reading_token(monkeypatch)
     monkeypatch.setattr(codex_telegram.getpass, "getpass", lambda prompt: pytest.fail("token was requested"))
     with pytest.raises(SystemExit, match="official API"):
         codex_telegram.main(SimpleNamespace(telegram_user="11", prompt="Task"))
+
+
+def test_operator_can_read_korean_without_terminal_control_codes(bridge):
+    app, _, _, _ = bridge
+    frames = iter([
+        {"id": "initialize", "result": {}},
+        {"id": "thread", "result": {"thread": {"id": "thread"}, "cwd": CWD,
+                                    "sandbox": {"type": "readOnly"}, "approvalPolicy": "on-request",
+                                    "approvalsReviewer": "user"}},
+        {"id": "turn", "result": {"turn": {"id": "turn"}}},
+        {"method": "item/completed", "params": {"threadId": "thread", "turnId": "turn",
+         "item": {"type": "agentMessage", "text": "승인 대기\x1b[31m\u202e"}}},
+        {"method": "turn/completed", "params": {"threadId": "thread", "turn": {"id": "turn",
+                                                                             "status": "completed"}}},
+    ])
+    output = []
+    assert codex_telegram.run_turn(app, "Task", lambda _: ("rpc", next(frames)), output.append) == 0
+    assert "승인 대기" in output[0]
+    assert "\x1b" not in output[0]
+    assert "\u202e" not in output[0]
+
+
+@pytest.mark.parametrize("error, message", [
+    (ChannelError("telegram getChat: HTTP 401 unauthorized"), "token"),
+    (ChannelError("telegram getChat: HTTP 400 chat not found"), "Start"),
+    (ChannelError("telegram getChat: other error"), "network"),
+])
+def test_telegram_startup_error_has_a_safe_actionable_message(error, message):
+    from stoner.channels.telegram.bot import Telegram
+
+    channel = Telegram("mock")
+
+    def fail(*args):
+        raise error
+
+    channel._call = fail
+    with pytest.raises(codex_telegram.ApprovalError, match=message):
+        codex_telegram.check_telegram_chat(channel, "11")
+
+
+def test_telegram_chat_must_be_the_selected_private_chat():
+    from stoner.channels.telegram.bot import Telegram
+
+    channel = Telegram("mock")
+    channel._call = lambda *args: {"id": 11, "type": "group"}
+    with pytest.raises(codex_telegram.ApprovalError, match="private chat"):
+        codex_telegram.check_telegram_chat(channel, "11")
+
+    channel._call = lambda *args: {"id": 11, "type": "private"}
+    codex_telegram.check_telegram_chat(channel, "11")

@@ -15,7 +15,7 @@ from time import monotonic
 import warnings
 
 from stoner import guard, remote, runask, userrun
-from stoner.channels import ChannelError, redact
+from stoner.channels import ChannelError, TokenConflict, redact
 from stoner.channels.telegram import bot
 
 APPROVAL = "item/commandExecution/requestApproval"
@@ -26,6 +26,29 @@ OTHER_APPROVAL = {
     "item/fileChange/requestApproval": {"decision": "decline"},
     "item/permissions/requestApproval": {"permissions": {}},
 }
+
+
+class ApprovalError(OSError):
+    """An operator-facing error with no raw service text or credentials."""
+
+
+def check_telegram_chat(channel, user):
+    try:
+        private = channel.is_private_chat(user)
+    except ChannelError as exc:
+        status = re.match(r"telegram getChat: HTTP (\d{3})(?: |$)", str(exc))
+        status = status[1] if status else None
+        if status in ("401", "404"):
+            raise ApprovalError("Telegram rejected this bot token. Check the dedicated bot token in BotFather.") from None
+        if status in ("400", "403"):
+            raise ApprovalError("Telegram could not reach this user ID. Open the dedicated bot's private chat and press Start.") from None
+        raise ApprovalError("Telegram chat check failed. Check the network and dedicated bot setup.") from None
+    if not private:
+        raise ApprovalError("This user ID does not identify the bot's private chat.")
+
+
+def operator_note(message):
+    print(message, file=sys.stderr, flush=True)
 
 
 @dataclass(frozen=True)
@@ -40,12 +63,13 @@ class Card:
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
-    def __init__(self, channel, user, cwd, send, clock=monotonic):
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None):
         self.channel = channel
         self.user = user
         self.cwd = cwd
         self.send = send
         self.clock = clock
+        self.note = note
         self.pending: dict[str, Card] = {}
         self.seen: set[str | int] = set()
 
@@ -56,6 +80,7 @@ class Approvals:
         self.seen.add(request_id)
         text = self._preview(request, thread, turn)
         if text is None or len(self.pending) >= MAX_CARDS:
+            self.note("Codex approval request declined without a Telegram card. The request was out of scope or the queue is full.")
             self._decline(request)
             return
         token = secrets.token_urlsafe(18)
@@ -66,9 +91,11 @@ class Approvals:
         except ChannelError:
             message_id = None
         if not message_id or not re.fullmatch(rf"{self.user}:\d+", message_id):
+            self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
             self._answer(request_id, "decline")
             return
         self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline)
+        self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _preview(self, request, thread, turn):
         params = request.get("params")
@@ -139,6 +166,7 @@ class Approvals:
             if self.clock() >= card.deadline:
                 del self.pending[token]
                 self._answer(card.request_id, "decline")
+                self.note("Telegram approval expired. Codex was sent a refusal.")
 
 
 def run_turn(approvals, prompt, read, output):
@@ -164,13 +192,13 @@ def _run_turn(approvals, prompt, read, output):
         deadline = approvals.next_deadline()
         if stage:
             if approvals.clock() >= stage_deadline:
-                raise OSError(f"App Server timed out during {stage}")
+                raise ApprovalError(f"App Server timed out during {stage}.")
             deadline = min(deadline, stage_deadline) if deadline is not None else stage_deadline
         kind, message = read(None if deadline is None else max(0, deadline - approvals.clock()))
         if kind == "timeout":
             continue
         if kind == "closed":
-            raise OSError(message)
+            raise ApprovalError(message)
         if kind == "click":
             if approvals.click(message):
                 try:
@@ -191,7 +219,7 @@ def _run_turn(approvals, prompt, read, output):
         if stage and request_id == stage:
             result = message.get("result")
             if not isinstance(result, dict):
-                raise OSError(f"App Server rejected {stage}")
+                raise ApprovalError(f"App Server rejected {stage}. Check Codex login and configuration.")
             if stage == "initialize":
                 approvals.send({"method": "initialized", "params": {}})
                 ask("thread/start", "thread", {"cwd": approvals.cwd, "ephemeral": True})
@@ -203,14 +231,14 @@ def _run_turn(approvals, prompt, read, output):
                         or result.get("sandbox", {}).get("type") not in ("workspaceWrite", "readOnly")
                         or result.get("approvalPolicy") == "never" or not result.get("approvalPolicy")
                         or result.get("approvalsReviewer") != "user"):
-                    raise OSError("App Server requires a sandboxed thread with user approvals")
+                    raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
                 ask("turn/start", "turn", {"threadId": thread, "input": [{"type": "text", "text": prompt}]})
                 stage = "turn"
                 stage_deadline = approvals.clock() + 30
             else:
                 turn = result.get("turn", {}).get("id")
                 if not isinstance(turn, str) or not turn:
-                    raise OSError("App Server did not return a turn ID")
+                    raise ApprovalError("App Server did not return a turn ID.")
                 stage = None
             continue
         params = message.get("params", {})
@@ -221,11 +249,15 @@ def _run_turn(approvals, prompt, read, output):
         elif method == "item/completed" and params.get("turnId") == turn:
             item = params.get("item", {})
             if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
-                output(json.dumps(item["text"], ensure_ascii=True))
+                rendered = json.dumps(item["text"], ensure_ascii=False)
+                output("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in rendered))
         elif method == "turn/completed" and params.get("turn", {}).get("id") == turn:
             status = params["turn"].get("status")
+            if not approvals.seen:
+                approvals.note("Codex did not emit a command approval request. No Telegram card was sent.")
             if status != "completed":
-                raise OSError("Codex did not complete the turn")
+                status = status if status in ("failed", "interrupted") else "unknown"
+                raise ApprovalError(f"Codex ended the turn with status: {status}.")
             return 0
 
 
@@ -252,8 +284,10 @@ def _run_process(executable, channel, user, cwd, prompt):
                 for message in messages:
                     if message.callback_id and message.author_id == user and message.thread_ref == user:
                         events.put(("click", message))
+        except TokenConflict:
+            events.put(("closed", "Telegram polling conflict. Stop any other listener or webhook using this bot."))
         except ChannelError:
-            events.put(("closed", "Telegram connection closed"))
+            events.put(("closed", "Telegram polling failed. Check the dedicated bot and network."))
 
     with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True) as server:
@@ -270,7 +304,7 @@ def _run_process(executable, channel, user, cwd, prompt):
         Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
         Thread(target=callbacks, daemon=True).start()
         try:
-            return run_turn(Approvals(channel, user, cwd, send), prompt, read, print)
+            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print)
         finally:
             stopped.set()
             if server.poll() is None:
@@ -298,7 +332,12 @@ def main(args):
             raise SystemExit("Could not read the approval bot token securely.") from None
     if not bot.TOKEN_RE.fullmatch(token):
         raise SystemExit("Invalid Telegram bot token.")
+    channel = bot.Telegram(token)
     try:
-        _run_process(executable, bot.Telegram(token), args.telegram_user, str(cwd), args.prompt)
-    except (OSError, ChannelError):
-        raise SystemExit("Codex App Server or Telegram could not complete the turn. Check the local process and bot setup.") from None
+        check_telegram_chat(channel, args.telegram_user)
+        operator_note("Telegram private chat verified. Starting Codex App Server.")
+        _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt)
+    except ApprovalError as exc:
+        raise SystemExit(str(exc)) from None
+    except OSError:
+        raise SystemExit("App Server transport failed. Check that the installed Codex process can start.") from None

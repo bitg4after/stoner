@@ -272,6 +272,10 @@ class Telegram:
         result = self._call("sendDocument", {"chat_id": int(thread_ref)}, 120, file=("document", (name, data)))
         return f"{thread_ref}:{result.get('message_id')}" if isinstance(result, dict) else None
 
+    def is_private_chat(self, thread_ref: str) -> bool:
+        chat = self._call("getChat", {"chat_id": int(thread_ref)}, 10)
+        return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == thread_ref
+
     def member_count(self, thread_ref: str) -> int:
         """대화 인원 (봇 포함). 사용자 승인 원격 실행이 승인 전용 대화에 다른 사람이 없는지 볼 때 씀."""
         result = self._call("getChatMemberCount", {"chat_id": int(thread_ref)}, 30)
