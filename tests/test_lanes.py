@@ -265,6 +265,28 @@ def test_reconcile_retries_failed_move_and_keeps_wait_workspace(conn, monkeypatc
     assert all(call[-2:] == ["--focus", "false"] for call in orphan.calls if call[0] in ("new-surface", "move-surface"))
 
 
+def test_watchdog_recovers_pinned_last_worker_after_exhausted_restore(conn, orphan, monkeypatch):
+    orphan.ws["WAIT"]["pinned"] = True
+    orphan.ws["WAIT"]["surfaces"].pop()
+    with conn:
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, origin, old_title) "
+                     "VALUES (?, ?, 'permission', 'cmux-move', 'S1', 'ORIGIN', 'stoner-running')", (SID, NOW - 50))
+    with monkeypatch.context() as cmux_unavailable:
+        cmux_unavailable.setattr(waittab, "_tree", lambda exe: [])
+        for n in range(waittab.RESTORE_TRIES):
+            hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + n)
+    assert conn.execute("SELECT restore_failures FROM session_wait WHERE session_id = ?", (SID,)).fetchone() == (3,)
+    monkeypatch.setattr(remote, "run", orphan.run)
+    assert remote._cmux_close_args("S1") is None  # Normal cleanup preserves the pinned workspace.
+    assert reconcile(conn, NOW + 1801) == []
+    assert where(orphan) == "stoner-wait"
+    assert reconcile(conn, NOW + 1802) == [(SID, lanes.DONE)]
+    assert where(orphan) == "stoner-idle"
+    assert conn.execute("SELECT mode, target, restore_failures FROM session_wait").fetchone() == (None, None, 0)
+    assert orphan.ws["WAIT"]["pinned"] and len(orphan.ws["WAIT"]["surfaces"]) == 1
+    assert reconcile(conn, NOW + 1803) == []
+
+
 @pytest.mark.parametrize("pid_known", [True, False])
 def test_sync_keeps_moved_approval_on_temporary_process_miss(conn, orphan, monkeypatch, pid_known):
     with conn:
@@ -309,15 +331,19 @@ def test_recovery_checks_latest_source_after_spare_creation(conn, orphan, monkey
     assert not any(call[0] == "move-surface" for call in orphan.calls)
 
 
-@pytest.mark.parametrize(("mode", "target", "cleared", "moves"), [
-    ("none", None, True, True),
-    ("none", None, False, False),
-    ("cmux-move", "S1", True, False),
+@pytest.mark.parametrize(("mode", "target", "cleared", "failures", "moves"), [
+    ("none", None, True, 0, True),
+    ("none", None, False, 0, False),
+    ("cmux-move", "S1", True, 0, False),
+    ("cmux-move", "S1", True, waittab.RESTORE_TRIES - 1, False),
+    ("cmux-move", "S1", False, waittab.RESTORE_TRIES, False),
+    ("cmux-move", "S0", True, waittab.RESTORE_TRIES, False),
 ])
-def test_recovery_respects_active_approval_and_restore_target(conn, orphan, mode, target, cleared, moves):
+def test_recovery_respects_active_approval_and_restore_target(conn, orphan, mode, target, cleared, failures, moves):
     with conn:
-        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, cleared_at) "
-                     "VALUES (?, ?, 'permission', ?, ?, ?)", (SID, NOW - 40, mode, target, NOW - 30 if cleared else None))
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, cleared_at, restore_failures) "
+                     "VALUES (?, ?, 'permission', ?, ?, ?, ?)",
+                     (SID, NOW - 40, mode, target, NOW - 30 if cleared else None, failures))
     assert reconcile(conn, NOW + 1799) == []
     assert reconcile(conn, NOW + 1800) == ([(SID, lanes.DONE)] if moves else [])
     assert where(orphan) == ("stoner-idle" if moves else "stoner-wait")

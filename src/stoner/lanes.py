@@ -368,8 +368,9 @@ def _completed_wait_tab(conn, sid: str, surface: str, now: float) -> bool:
         "WHERE s.session_id = ? AND w.closed_at IS NULL AND s.cmux_surface = ? "
         "AND s.continued_in IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM session_wait WHERE session_id = s.session_id "
-        "AND (cleared_at IS NULL OR (mode NOT IN ('', 'none', 'pending') AND target != '')))",
-        (sid, surface),
+        "AND (cleared_at IS NULL OR (mode NOT IN ('', 'none', 'pending') AND target != '' "
+        "AND NOT (mode = 'cmux-move' AND target = s.cmux_surface AND restore_failures >= ?))))",
+        (sid, surface, waittab.RESTORE_TRIES),
     ).fetchone()
     if not row or _handoff(conn, sid) != "completed":
         return False
@@ -450,6 +451,13 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 if recovering:
                     if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target]):
                         continue
+                    with conn:
+                        conn.execute(
+                            "UPDATE session_wait SET mode = NULL, target = NULL, origin = NULL, origin_index = NULL, "
+                            "old_title = NULL, restore_failures = 0 WHERE session_id = ? AND cleared_at IS NOT NULL "
+                            "AND mode = 'cmux-move' AND target = ? AND restore_failures >= ?",
+                            (sid, s["id"], waittab.RESTORE_TRIES),
+                        )
                 else:
                     if ingress.is_active_dispatcher(conn, sid):
                         continue

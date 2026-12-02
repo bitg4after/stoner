@@ -1,4 +1,5 @@
 """사용자 응답 대기 탭 옮기기 (waittab.py): 권한 확인·질문 창이 뜨면 기록·탭 옮김, 답하면 지우고 되돌림."""
+import fcntl
 import json
 import os
 
@@ -759,6 +760,56 @@ def test_queued_notification_move_does_not_run_after_approval_clears(conn, monke
     queued[0]()
     assert not waittab.waiting(conn, SID)
     assert titles(fake, "W") == ["S0", "S1"] and fake.calls == []
+
+
+def test_clear_during_flock_timeout_does_not_strand_late_move(conn, monkeypatch):
+    fake = FakeCmux({"ORIGIN": ("my work", [{"id": "S0"}, {"id": "S1"}]),
+                     "WAIT": ("stoner-wait", [{"id": "shell"}])})
+    use_cmux(monkeypatch, fake)
+    lock = waittab._locked
+
+    def terminal(*args, **kwargs):
+        # A move holds the lock and stalls in terminal discovery past another hook's deadline.
+        with monkeypatch.context() as while_move_paused:
+            def busy_flock(*args):
+                raise BlockingIOError("other hook still holds the flock")
+
+            while_move_paused.setattr(fcntl, "flock", busy_flock)
+            while_move_paused.setattr(waittab, "_locked", lambda fn: lock(fn, wait=0))
+            hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
+                                   "tool_use_id": "tool_A"}, NOW + 6)
+        return adapters.Term("cmux", "S1")
+
+    monkeypatch.setattr(adapters, "terminal_of", terminal)
+    assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="tool_A")
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "Stop"}, NOW + 7)
+    assert titles(fake, "ORIGIN") == ["S0", "S1"]
+
+
+@pytest.mark.parametrize("matching_tool", [True, False])
+def test_clear_during_move_rpc_restores_after_it_finishes(conn, monkeypatch, matching_tool):
+    fake = FakeCmux({"ORIGIN": ("my work", [{"id": "S0"}, {"id": "S1"}]),
+                     "WAIT": ("stoner-wait", [{"id": "shell"}])})
+    use_cmux(monkeypatch, fake)
+    lock = waittab._locked
+
+    def run(args, **kwargs):
+        if args[1:6] == ["move-surface", "--surface", "S1", "--workspace", "WAIT"]:
+            with monkeypatch.context() as paused:
+                paused.setattr(waittab, "_locked", lambda fn, wait=0: lock(fn, wait=0))
+                hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
+                                       "tool_use_id": "tool_A" if matching_tool else "tool_B"}, NOW + 1)
+            assert waittab.waiting(conn, SID) is not matching_tool
+        return fake.run(args, **kwargs)
+
+    monkeypatch.setattr(waittab, "run", run)
+    assert waittab.mark(conn, SID, "permission", NOW, tool_use_id="tool_A")
+    if not matching_tool:
+        assert titles(fake, "WAIT") == ["shell", "S1"]
+        hook.handle("claude", {"session_id": SID, "hook_event_name": "PostToolUse",
+                               "tool_use_id": "tool_A"}, NOW + 2)
+    assert titles(fake, "ORIGIN") == ["S0", "S1"]
+    assert conn.execute("SELECT restore_failures FROM session_wait WHERE session_id = ?", (SID,)).fetchone() == (0,)
 
 
 def test_ended_session_wait_is_pruned_and_not_shown(conn, monkeypatch):

@@ -108,7 +108,19 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",
             (session_id,)).rowcount
     if claimed:
-        _safe(lambda: _locked(lambda: _move(conn, session_id)))
+        claimed_since = now if cleared_at is not None else since
+
+        def move_claimed():
+            try:
+                _move(conn, session_id)
+            finally:
+                _clear(conn, session_id, now, None, None, retry_only=True)
+            return True
+
+        if not _safe(lambda: _locked(move_claimed) is not None):
+            with conn:
+                conn.execute("UPDATE session_wait SET mode = NULL WHERE session_id = ? AND since = ? "
+                             "AND mode = 'pending' AND cleared_at IS NULL", (session_id, claimed_since))
     return True
 
 
@@ -118,16 +130,34 @@ def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *
     권한 확인한 도구가 기록돼 있으면 PostToolUse 는 그 도구 것만 풂 (병렬 도구 호출 중 다른 도구가 먼저 끝나도 그대로)."""
     now = time.time() if now is None else now
     # Read the restore record under the same lock as the asynchronous move.
-    return _locked(lambda: _clear(conn, session_id, now, event, tool_use_id))
+    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id))
+    if result is not None:
+        return result
+    # A move may still be in flight. Clear the approval without racing its terminal command.
+    matched_tool = tool_use_id if event in ("PostToolUse", "PostToolUseFailure") else None
+    with conn:
+        row = conn.execute(
+            "UPDATE session_wait SET cleared_at = ?, restore_failures = CASE WHEN target != '' THEN 1 ELSE 0 END "
+            "WHERE session_id = ? AND cleared_at IS NULL AND (? IS NULL OR tool_use_id IS NULL "
+            "OR tool_use_id = '' OR tool_use_id = ?) RETURNING restore_failures",
+            (now, session_id, matched_tool or None, matched_tool),
+        ).fetchone()
+    if row and row[0]:
+        # The mover may have finished while the database update was being written.
+        _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True), wait=0)
+    return row is not None
 
 
-def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None) -> bool:
-    row = conn.execute("SELECT mode, target, origin, origin_index, old_title, cleared_at, restore_failures, tool_use_id "
+def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None, *,
+           retry_only: bool = False) -> bool:
+    row = conn.execute("SELECT mode, target, origin, origin_index, old_title, cleared_at, restore_failures, tool_use_id, since "
                        "FROM session_wait WHERE session_id = ?", (session_id,)).fetchone()
     if not row:
         return False
-    mode, target, origin, index, old_title, cleared_at, failures, waited_tool = row
+    mode, target, origin, index, old_title, cleared_at, failures, waited_tool, since = row
     active = cleared_at is None
+    if active and retry_only:
+        return False
     if not active and not 1 <= failures < RESTORE_TRIES:
         return False
     if active and event in ("PostToolUse", "PostToolUseFailure") and waited_tool and tool_use_id \
@@ -135,13 +165,20 @@ def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: st
         return False
     if active:
         with conn:
-            conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = ?", (now, session_id))
+            released = conn.execute(
+                "UPDATE session_wait SET cleared_at = ?, restore_failures = ? "
+                "WHERE session_id = ? AND since = ? AND cleared_at IS NULL",
+                (now, int(bool(mode and target)), session_id, since),
+            ).rowcount
+        if not released:
+            return False
+        cleared_at = now
     ok = True
     if mode and target:
         ok = _safe(lambda: _restore(conn, session_id, mode, target, origin, index, old_title, event=event))
     with conn:
-        conn.execute("UPDATE session_wait SET restore_failures = ? WHERE session_id = ?",
-                     (0 if ok else failures + 1, session_id))
+        conn.execute("UPDATE session_wait SET restore_failures = ? WHERE session_id = ? AND since = ? AND cleared_at = ?",
+                     (0 if ok else failures + 1, session_id, since, cleared_at))
     return True
 
 
@@ -163,23 +200,23 @@ def _safe(fn) -> bool:
 
 
 def _locked(fn, wait: float = 5.0):
-    """탭 옮기기·되돌리기를 한 번에 하나씩 (두 세션이 동시에 대기 workspace 를 만들지 않게). 못 잡으면 그냥 진행."""
+    """탭 옮기기·되돌리기를 한 번에 하나씩. 잠금을 못 잡으면 콜백 없이 None."""
     import fcntl
     path = store.db_path().parent / "waittab.lock"
     try:
         f = open(path, "a")
     except OSError:
-        return fn()
+        return None
     try:
         with timing.measure("waittab_lock"):
-            deadline = time.time() + wait
+            deadline = time.monotonic() + wait
             while True:
                 try:
                     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError:
-                    if time.time() >= deadline:
-                        break
+                    if time.monotonic() >= deadline:
+                        return None
                     time.sleep(0.05)
         return fn()
     finally:
@@ -187,11 +224,14 @@ def _locked(fn, wait: float = 5.0):
 
 
 def _record(conn, session_id: str, mode: str | None, target: str | None, origin: str | None = None,
-            index: int | None = None, old_title: str | None = None) -> None:
+            index: int | None = None, old_title: str | None = None) -> bool:
     """옮기기 전에 되돌릴 정보를 먼저 남김 (옮기는 중에 hook 이 끊겨도 되돌릴 수 있게)."""
     with conn:
-        conn.execute("UPDATE session_wait SET mode = ?, target = ?, origin = ?, origin_index = ?, old_title = ? "
-                     "WHERE session_id = ?", (mode, target, origin, index, old_title, session_id))
+        return bool(conn.execute(
+            "UPDATE session_wait SET mode = ?, target = ?, origin = ?, origin_index = ?, old_title = ? "
+            "WHERE session_id = ? AND mode = 'pending' AND cleared_at IS NULL",
+            (mode, target, origin, index, old_title, session_id),
+        ).rowcount)
 
 
 def _session(conn, session_id: str) -> tuple[int | None, str | None]:
@@ -210,12 +250,12 @@ def _move(conn, session_id: str) -> None:
     elif term and term.kind == "herdr":
         _herdr_move(conn, session_id, term.id, title)
     elif term and term.kind == "orca":  # Orca 는 터미널을 다른 데로 옮길 수 없어 탭 제목만
-        _record(conn, session_id, "orca-title", term.id)
-        run(["orca", "terminal", "rename", "--terminal", term.id, "--title", PREFIX + (title or session_id[:8])],
-            timeout=TIMEOUT)
+        if _record(conn, session_id, "orca-title", term.id):
+            run(["orca", "terminal", "rename", "--terminal", term.id, "--title", PREFIX + (title or session_id[:8])],
+                timeout=TIMEOUT)
     elif term is None and (tty := _tty(pid)):
-        _record(conn, session_id, "tty-title", tty, old_title=title or "")
-        _write_title(tty, PREFIX + (title or session_id[:8]))
+        if _record(conn, session_id, "tty-title", tty, old_title=title or ""):
+            _write_title(tty, PREFIX + (title or session_id[:8]))
     else:
         _record(conn, session_id, "none", None)
 
@@ -318,8 +358,8 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         ws, s = fresh
     if len(_surfaces(ws)) <= 1:
         old = s.get("title") or ""
-        _record(conn, session_id, "cmux-title", surface, old_title=old)
-        _cmux(exe, "rename-tab", "--surface", surface, "--", PREFIX + (old or session_id[:8]))
+        if _record(conn, session_id, "cmux-title", surface, old_title=old):
+            _cmux(exe, "rename-tab", "--surface", surface, "--", PREFIX + (old or session_id[:8]))
         return
     if ingress.is_active_dispatcher(conn, session_id):
         # 대기 기록은 유지하고 이동 예약만 해제. 역할이 넘어가면 다음 알림에서 옮길 수 있음.
@@ -331,7 +371,8 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
             _record(conn, session_id, None, None)
             return
     index = s.get("index_in_pane", s.get("index"))
-    _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title"))
+    if not _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title")):
+        return
     _log(f"move {session_id[:8]} surface={surface} ({s.get('title') or ''}) from={ws.get('id')} ({ws.get('title') or ''})")
     target = next((w for w in workspaces if w.get("title") == name), None)
     if target:
@@ -448,14 +489,15 @@ def _herdr_move(conn, session_id: str, pane_id: str, title: str | None) -> None:
         return
     if tab.get("pane_count", 1) > 1 or ws.get("tab_count", 1) <= 1 or not pane.get("terminal_id"):
         # 분할을 깨거나 빈 workspace 를 남기지 않게 이름만
-        _record(conn, session_id, "herdr-title", pane_id)
-        run(["herdr", "pane", "rename", pane_id, PREFIX + (title or session_id[:8])], timeout=TIMEOUT)
+        if _record(conn, session_id, "herdr-title", pane_id):
+            run(["herdr", "pane", "rename", pane_id, PREFIX + (title or session_id[:8])], timeout=TIMEOUT)
         return
     if ingress.is_active_dispatcher(conn, session_id):
         _record(conn, session_id, None, None)
         return
     label = tab.get("label") or ""
-    _record(conn, session_id, "herdr-move", pane["terminal_id"], origin=ws["workspace_id"], old_title=label)
+    if not _record(conn, session_id, "herdr-move", pane["terminal_id"], origin=ws["workspace_id"], old_title=label):
+        return
     _log(f"move {session_id[:8]} herdr pane={pane_id} ({label}) from={ws['workspace_id']} ({ws.get('label') or ''})")
     target = next((w for w in workspaces if w.get("label") == name), None)
     tab_label = PREFIX + (label or title or session_id[:8])
