@@ -1399,8 +1399,8 @@ def posted_ask(conn, thread_ref: str, external_id: str | None) -> dict | None:
     """채널에 올린 권한 확인·질문 글(버튼 글)이면 그 remote_ask 행 (가장 최근 것), 아니면 None."""
     if not external_id:
         return None
-    rows = _rows(conn, "thread_ref IN (?, ?) AND external_id = ? ORDER BY created_at DESC",
-                 (thread_ref, thread_ref.partition(":")[0], external_id))
+    rows = _rows(conn, "thread_ref IN (?, ?) AND external_id = ? AND mode IS NOT ? ORDER BY created_at DESC",
+                 (thread_ref, thread_ref.partition(":")[0], external_id, CODEX_WORKER))
     return rows[0] if rows else None
 
 

@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from stoner import cli, hook, ingress, mailbox, mcp_server, store
+from stoner import cli, hook, ingress, mailbox, mcp_server, remote, store
 from stoner.channels import Inbound
 from stoner.channels.telegram import bot as telegram
 
@@ -113,6 +113,24 @@ def test_reply_to_ask_message_and_button_post_carry_the_token(conn):
         conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = 'tok123'", (mid,))
     head = route(conn, reply(3, "보류해", ext)).body.splitlines()[0]
     assert head.startswith(f"[답장 → #{mid} · ") and head.endswith("· 원격 질문 token tok123]")
+
+
+def test_reply_to_codex_worker_status_uses_channel_text(conn):
+    sid = "work-codex"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, [], "/repo", None, 10.0)
+        conn.execute("INSERT INTO spawned_work (session_id, spawned_at) VALUES (?, 10)", (sid,))
+    remote.handle_hook("codex", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "turn_id": "turn", "tool_input": {"command": "ls"}}, 500.0)
+    ch = FakeChannel()
+    remote.flush(conn, ch, 501.0, CHAT)
+    (_, text, _, _), = ch.sent
+    ext = f"{CHAT}:901"
+
+    m = route(conn, reply(1, "어떤 상태야?", ext, reply_text=text, by_bot=True))
+
+    assert m.body == f'[답장 → stoner 기록에 없는 글 "{text}"]\n어떤 상태야?'
+    assert remote.posted_ask(conn, CHAT, ext) is None
 
 
 def test_unknown_target_falls_back_to_channel_text_footer_id_and_quote(conn):
