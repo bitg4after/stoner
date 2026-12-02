@@ -34,6 +34,20 @@ def test_off_starts_without_principles(conn, tmp_path, off):
     assert prompt == ingress.dispatcher_prompt() and warn is None
 
 
+@pytest.mark.parametrize(("lang", "reference_rule"), [
+    ("ko", "읽기만 하는 중복·오래된 참고 알림에는 건별 `ack` 를 호출하지 말 것."),
+    ("en", "Skip individual `ack` calls for duplicate or old reference notifications you only read."),
+])
+def test_dispatcher_skips_ack_for_read_only_reference_notifications(conn, monkeypatch, lang, reference_rule):
+    monkeypatch.setenv("STONER_LANG", lang)
+    setv(conn, ingress.DISPATCHER_PRINCIPLES, "off")
+    _, prompt, _ = ingress.dispatcher_start(conn)
+    handoff_rule = next(line for line in prompt.splitlines() if line.startswith("6. "))
+    assert reference_rule in handoff_rule
+    assert "`stoner ack <id> --state accepted`" in handoff_rule and "`completed`" in handoff_rule
+    assert reference_rule in ingress.default_principles()
+
+
 @pytest.mark.parametrize("lang", ["ko", "en"])
 def test_builtin_principles_are_general(monkeypatch, lang):
     """기본 원칙에는 개인·프로젝트 고유 내용(경로·서버·도구 이름)과 시작 순서 표시가 없음. 두 언어의 구성이 같음."""
@@ -45,7 +59,7 @@ def test_builtin_principles_are_general(monkeypatch, lang):
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", body)
     for word in ("cmux", "Telegram", "텔레그램", "Slack", "①", "②", "[승인]"):
         assert word not in body, word
-    assert body.count("\n## ") == 7 and len(body) < 4000
+    assert body.count("\n## ") == 7 and len(body) < 4200
     monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
     other = ingress.default_principles()
     assert other != body and other.count("\n- ") == body.count("\n- ")
