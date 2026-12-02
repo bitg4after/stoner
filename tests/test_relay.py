@@ -320,7 +320,8 @@ def test_new_device_alert_button_revokes_only_for_owner(server):
     assert server.http("GET", "/v1/me", token=token)[0] == 200  # 다른 사람이 누르면 무시
     server.fake.sock.push_action(UA, f"D{UA}", "1700000900.000100", value, envelope_id="env-dv-a")
     wait_for(lambda: server.http("GET", "/v1/me", token=token)[0] == 401)
-    assert "끊음" in server.fake.methods("chat.update")[-1]["text"]
+    updates = wait_for(lambda: server.fake.methods("chat.update"))
+    assert "끊음" in updates[-1]["text"]
 
 
 def test_idle_device_token_expires(fake, tmp_path):
@@ -470,7 +471,8 @@ def test_person_to_person_held_until_recipient_approves(server):
     item, = wait_for(lambda: server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"])
     assert (item["author_id"], item["peer"], item["approved"], item["text"], item["home_ref"]) == (
         UA, True, True, "<!channel> 리뷰 부탁 <@UCAROL>", f"D{UB}")
-    assert server.fake.methods("chat.update")[-1]["text"].startswith("✅ 승인함")
+    updates = wait_for(lambda: server.fake.methods("chat.update"))
+    assert updates[-1]["text"].startswith("✅ 승인함")
     server.fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id="env-b2")  # 두 번 눌러도 한 번만
     time.sleep(0.3)
     assert len(server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"]) == 1
