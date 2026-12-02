@@ -760,7 +760,7 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         if name == "pending":  # 열린 확인 창 + 만료된 버튼 다시 받기 (디스패처를 거치지 않음, remote.py)
             from stoner import batch
             batch.repost()  # 2건 이상이면 묶음 승인 글도 승인 전용 대화 맨 아래에 다시 (batch.py)
-            return Routed("command", reply=remote.pending(conn, now))
+            return Routed("command", reply=remote.pending(conn, now, m.thread_ref, f"{m.channel}:{m.author_id}"))
         if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
             from stoner import grant
             return Routed("command", reply=grant.channel_command(conn, rest, now))
@@ -913,11 +913,6 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
                 status = "sent"
             except ChannelError as e:
                 err = str(e)
-            if status == "sent":
-                if getattr(ch, "send_buttons", None):  # dispatcher 가 --ask 로 붙인 질문의 버튼 (remote.py)
-                    from stoner import remote
-                    remote.post_asks(conn, ch, msg_id, thread_ref, now, log)
-                _send_direct_buttons(conn, ch, thread_ref, sender, reply_to, log)
         with conn:
             conn.execute(
                 "INSERT INTO outbound (message_id, channel, thread_ref, external_id, status, attempts, error, updated_at) "
@@ -926,6 +921,10 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
                 "error = excluded.error, updated_at = excluded.updated_at",
                 (msg_id, ch.name, thread_ref, ext, status, attempts + 1, err, now))
         if status == "sent":
+            if getattr(ch, "send_buttons", None):
+                from stoner import remote
+                remote.post_asks(conn, ch, msg_id, thread_ref, now, log)
+            _send_direct_buttons(conn, ch, thread_ref, sender, reply_to, log)
             sent += 1
             log(t("보냄: #{id} → {channel}", id=msg_id, channel=ch.name))
         else:

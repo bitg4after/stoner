@@ -740,6 +740,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
               ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
               ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT"),
+              ("remote_ask", "choice_author", "TEXT"), ("remote_ask", "choice_request", "TEXT"),
               ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT"),
               ("agent_session", "turn_ended_at", "REAL"), ("session_wait", "dispatcher_wait_key", "TEXT"),
               ("session_wait", "dispatcher_wait_since", "REAL"), ("remote_ask", "worker_wait_key", "TEXT"),

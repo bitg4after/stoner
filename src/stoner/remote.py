@@ -50,6 +50,8 @@ _EN = {
     "⚠️ {name}: {why}": "⚠️ {name}: {why}",
     "🔁 {name}: 새 버튼 보냄 — {what}": "🔁 {name}: new buttons sent — {what}",
     "열린 확인 창 없음": "No open permission prompts",
+    "화면에서 같은 질문과 보기를 확인할 수 없음 — 컴퓨터에서 답해 주세요":
+        "Could not verify the same question and options on screen — answer on the computer",
     "{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함": "{old}: buttons had expired — reissued as token {new}",
     "세션 터미널(cmux 탭·herdr pane·Orca 터미널)을 몰라 버튼 없음 — 컴퓨터에서 확인해 주세요":
         "Session terminal (cmux tab, herdr pane or Orca terminal) unknown, so no buttons — please answer on the computer",
@@ -181,6 +183,7 @@ SAFE_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 SAFE_BASH = ("ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "git status", "git diff", "git log", "git show",
              "pytest", "uv run pytest")
 _SHELL_META = re.compile(r"[;&|<>`\n]|\$\(")
+_NUMBERED_CHOICE = re.compile(r"^(?:(❯|›)\s*)?([1-9][0-9]*)\.\s+(.+)$")
 _SCREEN_NOISE = re.compile(r"[\s│┃╭╮╰╯─━|]+")
 
 
@@ -443,13 +446,28 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 kind_danger = DANGER_UNSAFE
     from stoner import waittab
     token = secrets.token_hex(8)
+    request = owner = chat = None
+    if kind == "choice" and not mode:
+        handoff = conn.execute(
+            "SELECT m.id FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ?1 "
+            "AND d.delivered_at <= ?2 WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.to_value = ?1 "
+            "AND m.created_at <= ?2 ORDER BY d.delivered_at DESC, m.created_at DESC, m.rowid DESC LIMIT 1",
+            (sid, now),
+        ).fetchone()
+        if handoff:
+            request = handoff[0]
+            origin = _choice_origin(conn, {"choice_request": request, "created_at": now})
+            if origin and origin[0] == "telegram":
+                channel, chat, user = origin
+                owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
-                 "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key, "
+                 "choice_request, choice_author, thread_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
-                  None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload)))
+                  None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload),
+                  request, owner, chat))
     _ledger(conn, now, token)
     return token
 
@@ -734,8 +752,35 @@ def _on_screen(row: dict, screen: str) -> bool:
         return _shows(row, screen)
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
-        prompt = _norm_screen(row.get("full_summary") or row["summary"] or "")
-        return bool(prompt and prompt in _norm_screen(screen) and any(o[:20] in screen for o in options if o))
+        prompt = " ".join((row.get("full_summary") or row["summary"] or "").split())
+        lines = [line.strip(" │┃|") for line in screen.splitlines()]
+        numbered = [_NUMBERED_CHOICE.fullmatch(line) for line in lines]
+        # Use the last focused menu, keeping its prompt separate from scrollback.
+        active = next((i for i in reversed(range(len(lines))) if numbered[i] and numbered[i][1]), None)
+        if active is None or not prompt or not options:
+            return False
+        start = active
+        while start and numbered[start - 1]:
+            start -= 1
+        end = active + 1
+        while end < len(lines) and numbered[end]:
+            end += 1
+        menu = numbered[start:end]
+        actual = [(m[2], " ".join(m[3].split())) for m in menu]
+        expected = [(str(i), " ".join(label.split())) for i, label in enumerate(options, 1)]
+        if actual != expected or sum(bool(m[1]) for m in menu) != 1:
+            return False
+        heading = []
+        for line in reversed(lines[:start]):
+            if not line:
+                if heading:
+                    break
+                continue
+            heading.insert(0, line)
+            visible_prompt = " ".join(" ".join(heading).split())
+            if len(visible_prompt) >= len(prompt):
+                return visible_prompt == prompt
+        return False
     seen = _norm_screen(screen)
     lines = (_norm_screen(re.sub(r"[*`#>]", "", x))[:30] for x in (row["summary"] or "").splitlines())
     return any(len(x) >= 10 and x in seen for x in lines)
@@ -847,6 +892,43 @@ def compose_sent(row: dict) -> tuple[str, list]:
     return row.get("sent_text") or "", []
 
 
+def _choice_origin(conn, row: dict, attachment: str | None = None) -> tuple[str, str, str] | None:
+    """Find the channel identity behind the handoff, before looking at the attachment reply."""
+    from stoner import ingress, mailbox
+
+    def source(mid):
+        seen = set()
+        while mid and mid not in seen and len(seen) < 50:
+            seen.add(mid)
+            msg = conn.execute("SELECT kind, sender, refs, reply_to, created_at FROM message WHERE id = ?",
+                               (mid,)).fetchone()
+            if not msg:
+                return None
+            kind, sender, refs, reply_to, created = msg
+            if sender.startswith("external:") and created <= (row.get("origin_at") or row["created_at"]):
+                channel = sender.removeprefix("external:")
+                inbound = conn.execute("SELECT thread_ref, author_id FROM inbound "
+                                       "WHERE channel = ? AND message_id = ? AND forwarded = 0",
+                                       (channel, mid)).fetchone()
+                if inbound and inbound[1] in ingress.allowed_users(conn, channel):
+                    return channel, *inbound
+                return None
+            verified = mailbox.verified_channel_request(conn, kind, sender, json.loads(refs or "[]"))
+            mid = verified[1] if verified else reply_to
+        return None
+
+    return source(row["choice_request"] or attachment)
+
+
+def _normal_choice(row: dict) -> bool:
+    return row["kind"] == "choice" and not row.get("mode")
+
+
+def _choice_owner(row: dict, thread_ref: str, author: str | None) -> bool:
+    owner = row.get("choice_author")
+    return bool(owner and owner == author and row["thread_ref"] == thread_ref)
+
+
 def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) -> None:
     """한 질문을 버튼과 함께 채널로 보내고 보낸 글을 기록 (버튼 확인은 이 글 기준)."""
     if row.get("mode") == CODEX_WORKER:
@@ -856,6 +938,38 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
             _ledger(conn, now, row["token"])
         return
+    telegram_choice = _normal_choice(row) and ch.name == "telegram"
+    if _normal_choice(row):
+        origin = _choice_origin(conn, row, row["ask_msg"]) if not row["choice_author"] else None
+        owner = row["choice_author"]
+        if owner:
+            if owner.split(":", 1)[0] != ch.name:
+                return
+            thread_ref = row["thread_ref"]
+        elif origin:
+            channel, thread_ref, author = origin
+            if channel != ch.name:
+                return
+            owner = f"{channel}:{author}"
+        elif telegram_choice:
+            from stoner import ingress
+            allowed = ingress.allowed_users(conn, ch.name)
+            if len(allowed) != 1 or row["ask_msg"] or row["choice_request"]:
+                return
+            owner = f"{ch.name}:{next(iter(allowed))}"
+        if telegram_choice:
+            from stoner import ingress
+            if owner.split(":", 1)[1] not in ingress.allowed_users(conn, ch.name):
+                return
+            # Commit before the network request. A crash or an unconfirmed post never retries this token.
+            with conn:
+                claimed = conn.execute(
+                    "UPDATE remote_ask SET state = 'posting', sent_at = ?, thread_ref = ?, choice_author = ? "
+                    "WHERE token = ? AND state = ? AND ask_msg IS ?",
+                    (now, thread_ref, owner, row["token"], row["state"], row["ask_msg"]),
+                ).rowcount
+            if not claimed:
+                return
     full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
     # Slack 은 질문 전문(표·확인 항목)·명령이 채널·DM 목록에 길게 보이지 않게 머리 글 + 스레드 답글로 나눔
@@ -1012,19 +1126,29 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                                  (now, row["forward_msg"], now))
             continue
         if row["ask_msg"] is not None:
+            if _normal_choice(row):
+                sent = conn.execute("SELECT channel, thread_ref FROM outbound WHERE message_id = ? AND status = 'sent'",
+                                    (row["ask_msg"],)).fetchone()
+                if sent and sent[1]:
+                    origin = _choice_origin(conn, row, row["ask_msg"])
+                    if ch.name == (origin[0] if origin else sent[0]):
+                        post(conn, ch, row, sent[1], now, log)
             continue
         picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
         if disp and row["session_id"] != disp and (picked or now - row["forwarded_at"] < FORWARD_WAIT):
             continue
         with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
-            conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row["token"],))
-            _ledger(conn, now, row["token"])
-            conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now, row["forward_msg"]))
+            queued = conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ? AND state = 'forwarded' "
+                                  "AND ask_msg IS NULL", (row["token"],)).rowcount
+            if queued:
+                _ledger(conn, now, row["token"])
+                conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now, row["forward_msg"]))
     for row in _rows(conn, "state = 'queued' AND mode = ?", (CODEX_WORKER,)):
         _post_worker_notice(conn, ch, row, now, thread_ref, log)
     for row in _rows(conn, "state = 'queued' AND mode IS NOT ?", (CODEX_WORKER,)):
-        if not thread_ref:
-            break
+        target_thread = thread_ref or (row["thread_ref"] if row["choice_author"] else None)
+        if not target_thread:
+            continue
         if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
             runask.offer(conn, ch, row, now, log)
         # 터미널을 모르면 원격으로 답할 수 없음 → 알리지 않음 (자리 비움은 hook 이 답함, 위험 작업은 경고라 알림)
@@ -1040,13 +1164,14 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             from stoner import ingress
             with conn:
                 mid = ingress.tell(conn, disp, forward_text(conn, row, ch.name), now)
-                conn.execute("UPDATE remote_ask SET state = 'forwarded', forwarded_at = ?, forward_msg = ? WHERE token = ?",
-                             (now, mid, row["token"]))
-                _ledger(conn, now, row["token"])
+                forwarded = conn.execute("UPDATE remote_ask SET state = 'forwarded', forwarded_at = ?, forward_msg = ? "
+                                         "WHERE token = ? AND state = 'queued'", (now, mid, row["token"])).rowcount
+                if forwarded:
+                    _ledger(conn, now, row["token"])
             if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):
                 _deny_on_screen(conn, row)
             continue
-        post(conn, ch, row, thread_ref, now, log)
+        post(conn, ch, row, target_thread, now, log)
     limit = ttl(conn)
     try:
         remind = float(store.get_setting(conn, "remote_remind_sec", "600"))
@@ -1080,6 +1205,8 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         else:
             _edit(ch, row, t("⌛ 답이 없어 거부함") if timeout else t("자리 비움 해제 — 컴퓨터에서 확인"), log)
     for row in _rows(conn, "state IN ('sent', 'forwarded')"):
+        if row.get("choice_author") and row["choice_author"].split(":", 1)[0] != ch.name:
+            continue
         if row.get("mode") == CODEX_WORKER:
             continue  # old button rows are inert and cleaned up on listener startup
         is_away = row.get("mode") == "away"
@@ -1092,7 +1219,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
             continue
         renotify = False
-        if now - row["created_at"] > life:
+        if now - row["created_at"] >= life:
             new, suffix = "expired", t("⌛ 만료")
             renotify = bool(row.get("sent_at")) and _renotify(conn, row)  # 사용자가 버튼을 본 것만
             if renotify:
@@ -1102,8 +1229,12 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         else:
             continue
         with conn:
-            conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?", (new, row["token"]))
-            _ledger(conn, now, row["token"])
+            changed = conn.execute("UPDATE remote_ask SET state = ? WHERE token = ? AND state = ?",
+                                   (new, row["token"], row["state"])).rowcount
+            if changed:
+                _ledger(conn, now, row["token"])
+        if not changed:
+            continue
         _edit(ch, row, suffix, log)
         where = row.get("thread_ref") or thread_ref
         if renotify and where:  # 버튼을 고친 것만으로는 휴대폰에 알림이 안 감 → 새 글 1회 (만료는 한 번만 일어남)
@@ -1224,16 +1355,19 @@ def _orca_tab_flag(handle: str) -> list[str]:
     return ["--tab"] if tab and sum(x.get("tabId") == tab for x in terms) == 1 else []
 
 
-def press(term: adapters.Term, kind: str, choice: str) -> bool:
+def press(term: adapters.Term, kind: str, choice: str) -> bool | None:
     """확인 창에 키 입력. cmux 는 확인 창 안이라 --force 필요 (창이 열려 있으면 기본으로 거절)."""
     if kind == "permission" and choice == "n":
         return escape(term)
     key = "1" if kind == "permission" else choice
     if term.kind == "herdr":
-        return _herdr("pane", "send-text", term.id, key)
-    if term.kind == "orca":
-        return _orca(term, key)
-    return _cmux("send", "--force", "--surface", term.id, key)
+        sent = _herdr("pane", "send-text", term.id, key)
+    elif term.kind == "orca":
+        sent = _orca(term, key)
+    else:
+        sent = _cmux("send", "--force", "--surface", term.id, key)
+    # Adapter failures include timeouts after delivery. Only a known non-delivery can be retried.
+    return sent if sent or kind != "choice" else None
 
 
 def type_in(term: adapters.Term, text: str) -> bool:
@@ -1291,7 +1425,9 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
     답했거나 닫힌 창·위험 작업·긴 명령·입력 대기(답장으로 답함)·자리 비움은 거절 (ValueError). 승인은 여전히 사용자 버튼으로만.
     새 행은 forwarded_at 을 채워서 listen 이 dispatcher 에 다시 넘기지 않고 채널로 바로 보냄."""
     token = row["token"]
-    if row["kind"] not in ("permission", "choice") or row.get("mode") or row["state"] not in REISSUABLE:
+    recover_post = row["choice_author"] and (row["state"] == "failed" or
+                   (row["state"] == "posting" and now - row["sent_at"] > ttl(conn)))
+    if row["kind"] not in ("permission", "choice") or row.get("mode") or not (row["state"] in REISSUABLE or recover_post):
         raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     if row["danger"] or row.get("truncated"):
         raise ValueError(t("{token}: 위험 작업·긴 명령은 원격으로 답할 수 없음 — 컴퓨터에서만", token=token))
@@ -1306,23 +1442,26 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise Closed(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
-                 "forwarded_at, ask_msg, grant_kind, wait_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "forwarded_at, ask_msg, grant_kind, wait_key, choice_author, thread_ref, choice_request) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None,  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
-                  row.get("wait_key")))
+                  row.get("wait_key"),
+                  row["choice_author"], row["thread_ref"] if row["choice_author"] else None, row["choice_request"]))
     _ledger(conn, now, token, new)
     return new
 
 
-def pending(conn, now: float) -> str:
+def pending(conn, now: float, thread_ref: str | None = None, author: str | None = None) -> str:
     """채널 고정 명령 /pending (listen 이 처리, LLM 안 거침): 열린 확인 창 목록. 버튼이 만료됐어도 창이 아직 열려 있으면
     새 버튼을 보낼 차례에 넣음 (다음 flush 가 채널로 바로 보냄)."""
     states = ("queued", *REISSUABLE)
     # 위험 작업은 버튼 없이 알리기만 해서 바로 done (답은 없음) → 목록에는 '컴퓨터에서만' 으로 보임
     rows = _rows(conn, f"kind != 'question' AND (state IN ({','.join('?' * len(states))}) "
-                       "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL)) AND created_at > ? "
-                       "ORDER BY created_at DESC", (*states, now - PENDING_WINDOW))
+                       "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL) "
+                       "OR (choice_author IS NOT NULL AND (state = 'failed' OR (state = 'posting' AND sent_at < ?)))) "
+                       "AND created_at > ? ORDER BY created_at DESC", (*states, now - ttl(conn), now - PENDING_WINDOW))
     lines, seen = [], set()
     from stoner import approval
     # M2c: with the remote source shown from the ledger, the open asks are listed from its rows in inbox order (the
@@ -1347,9 +1486,27 @@ def pending(conn, now: float) -> str:
         lines.append(t(status, name=_name(conn, sid)))
         seen.add(sid)
     for row in rows:
+        if _normal_choice(row) and author is not None:
+            if row["choice_author"] and not _choice_owner(row, thread_ref, author):
+                continue
+            if not row["choice_author"] and (origin := _choice_origin(conn, row, row["ask_msg"])):
+                channel, chat, user = origin
+                if (thread_ref, author) != (chat, f"{channel}:{user}"):
+                    continue
+            elif not row["choice_author"] and author.startswith("telegram:"):
+                from stoner import ingress
+                allowed = ingress.allowed_users(conn, "telegram")
+                if (row["ask_msg"] or row["choice_request"] or len(allowed) != 1
+                        or (row["thread_ref"] and row["thread_ref"] != thread_ref)):
+                    continue
+            if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND kind = 'choice' "
+                            "AND mode IS NULL AND created_at > ?", (row["session_id"], row["created_at"])).fetchone():
+                continue
         if row["session_id"] in seen:
             continue
         seen.add(row["session_id"])  # 한 세션에 열려 있을 수 있는 창은 마지막 것 하나
+        if row["choice_author"] and row["state"] == "sent" and now - row["created_at"] < ttl(conn):
+            continue
         if row.get("mode") or _moved_on(conn, row):
             continue
         name = _name(conn, row["session_id"])
@@ -1418,6 +1575,9 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
         return t("이미 처리됐거나 만료됨"), None
     if row["external_id"] != button_ext or row["thread_ref"] != thread_ref:
         return t("다른 대화의 버튼"), None
+    if _normal_choice(row) and (row["choice_author"] or (author or "").startswith("telegram:")):
+        if not _choice_owner(row, thread_ref, author):
+            return t("다른 대화의 버튼"), None
     if row["state"] == "expired" and row["kind"] != "question":
         return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
     if row["state"] != "sent" or row["kind"] == "question":
@@ -1443,18 +1603,24 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     token = row["token"]
 
     def close(state: str, text: str) -> tuple[str, str]:
-        conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ?",
-                     (state, now, choice, token))
+        expected = "sending" if durable_choice and state == "done" else row["state"]
+        if not conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ? AND state = ?",
+                            (state, now, choice, token, expected)).rowcount:
+            return t("이미 처리됐거나 만료됨"), None
         _ledger(conn, now, token)
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
         return t("이미 처리됐거나 만료됨"), None
-    if row["kind"] == "choice":
-        # Serialize button and text answers that read the same open row before either sent the key.
+    durable_choice = _normal_choice(row) and bool(row.get("choice_author"))
+    if row["kind"] == "choice" and not durable_choice:
         claim = conn.execute("UPDATE remote_ask SET state = state WHERE token = ? AND state = 'sent'", (token,))
         if not claim.rowcount:
             return t("이미 처리됐거나 만료됨"), None
+    if durable_choice and not conn.execute(
+        "SELECT 1 FROM remote_ask WHERE token = ? AND state = 'sent'", (token,),
+    ).fetchone():
+        return t("이미 처리됐거나 만료됨"), None
     if now - row["created_at"] > ttl(conn):
         return close("expired", t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"))
     options = json.loads(row["options"]) if row["options"] else []
@@ -1477,10 +1643,21 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     screen = _screen(surface)
     visible = _on_screen(row, screen) if row["kind"] == "choice" else any(m in screen for m in DIALOG_MARKS)
     if not visible:
-        return close("stale", t("화면에 확인 창이 없음"))
+        text = "화면에서 같은 질문과 보기를 확인할 수 없음 — 컴퓨터에서 답해 주세요" if row["kind"] == "choice" else "화면에 확인 창이 없음"
+        return close("stale", t(text))
     if row["kind"] == "permission" and not _shows(row, screen):
         return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
-    if not press(surface, row["kind"], choice):
+    if durable_choice:
+        # A result rollback must not make the original button usable again.
+        if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = 'sent'",
+                            (token,)).rowcount:
+            return t("이미 처리됐거나 만료됨"), None
+        conn.commit()
+    delivered = press(surface, row["kind"], choice)
+    if not delivered:
+        if durable_choice and delivered is False:
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ? AND state = 'sending'", (token,))
         return t("키 입력 실패"), None
     if row["kind"] == "permission":
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
@@ -1556,7 +1733,11 @@ def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None =
         if rows[0].get("mode") == CODEX_WORKER:
             raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
         if rows[0]["state"] == "forwarded":
-            conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ?", (message_id, token))
+            row = rows[0]
+            unattached = " AND ask_msg IS NULL" if _normal_choice(row) else ""
+            if not conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ? AND state = 'forwarded'" + unattached,
+                                (message_id, token)).rowcount:
+                raise Closed(t("이미 처리됐거나 만료됨"))
             attached.append(token)
             continue
         attached.append(reissue(conn, rows[0], time.time() if now is None else now, "forwarded", message_id))
@@ -1603,7 +1784,10 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
             raise ValueError(t("입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)"))
         return _type_answer(conn, row, answer, now)
     target = posted_ask(conn, src[3], src[4])
-    if row["state"] != "sent" or not target or target["token"] != token:
+    if row["state"] != "sent" or not target or target["token"] != token or (
+        _normal_choice(row) and (row["choice_author"] or channel == "telegram")
+        and not _choice_owner(row, src[3], f"{channel}:{src[0]}")
+    ):
         raise ValueError(t("보기 답은 같은 대화에서 해당 질문 글에 답장한 메시지여야 함"))
     choice, said = _norm_text(answer), _norm_text(src[2] or "")
     options = json.loads(row["options"]) if row["options"] else []

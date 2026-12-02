@@ -1774,8 +1774,8 @@ def test_only_channel_sessions_notify_unless_away(monkeypatch):
 
 # ---------- 만료된 버튼: 창이 아직 열려 있으면 다시 받기 ----------
 
-def command(conn, n, text, now):
-    m = Inbound("telegram", f"{CHAT}:c{n}", CHAT, OWNER, "me", text, None, False, True)
+def command(conn, n, text, now, *, chat=CHAT, author=OWNER):
+    m = Inbound("telegram", f"{chat}:c{n}", chat, author, "me", text, None, False, True)
     return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1].reply
 
 
