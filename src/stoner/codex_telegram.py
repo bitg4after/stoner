@@ -1,8 +1,10 @@
 """Run one Codex App Server turn with Telegram approvals and choice questions."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import getpass
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -149,6 +151,7 @@ class Approvals:
         self.pending: dict[str, Card] = {}
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
+        self.refused = False
 
     def offer(self, request, thread, turn):
         request_id = request["id"]
@@ -172,8 +175,10 @@ class Approvals:
             self._answer(request_id, negative)
             return
         message_id, deadline = posted
-        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
+        card = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
+        self.pending[token] = card
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
+        return card
 
     def _post(self, text, buttons):
         deadline = self.clock() + TTL
@@ -235,6 +240,7 @@ class Approvals:
         return text if len(text) <= bot.CHUNK else None
 
     def _decline(self, request):
+        self.refused = True
         params = request.get("params")
         choices = params.get("availableDecisions") if isinstance(params, dict) else None
         if negative := negative_decision(choices):
@@ -243,6 +249,8 @@ class Approvals:
             self.send({"id": request["id"], "error": {"code": -32602, "message": "No supported negative decision"}})
 
     def _answer(self, request_id, decision):
+        if decision != "accept":
+            self.refused = True
         self.send({"id": request_id, "result": {"decision": decision}})
 
     def click(self, inbound):
@@ -328,18 +336,68 @@ class Approvals:
                     self.note("Telegram approval expired. Codex was sent a refusal.")
 
 
-def run_turn(approvals, prompt, read, output, *, plan=False):
+@contextmanager
+def worker_receipt(path, cwd, prompt, follow_up):
+    """Append a private, exclusive receipt. This client never reads it back."""
+    requested = Path(path).expanduser()
     try:
-        return _run_turn(approvals, prompt, read, output, plan=plan)
+        parent = requested.parent.resolve(strict=True)
+        state_path = parent / requested.name
+        if state_path.is_relative_to(Path(cwd).resolve()):
+            raise ApprovalError("Keep the worker receipt outside the Codex workspace.")
+        fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise ApprovalError("Worker receipt already exists. Review it before starting a new worker.") from None
+    except ApprovalError:
+        raise
+    except OSError:
+        raise ApprovalError("Could not create the private worker receipt.") from None
+
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        def record(event, **details):
+            stream.write(json.dumps({"event": event, **details}) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        record("queued", prompts=[prompt, follow_up])
+        directory = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        yield record
+
+
+def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, record=None):
+    if (follow_up is None) != (record is None):
+        raise ApprovalError("The opt-in worker requires a follow-up prompt and a receipt.")
+    try:
+        return _run_turn(approvals, prompt, read, output, plan=plan, follow_up=follow_up, record=record)
+    except (OSError, KeyboardInterrupt):
+        if record is not None:
+            record("stopped")
+        raise
     finally:
         approvals.close()
 
 
-def _run_turn(approvals, prompt, read, output, *, plan):
+def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
     def ask(method, request_id, params):
         approvals.send({"method": method, "id": request_id, "params": params})
 
-    thread = turn = None
+    thread = turn = model = None
+    slot = 1
+
+    def start_turn(text):
+        request_id = "turn" if slot == 1 else f"turn:{slot}"
+        params = {"threadId": thread, "input": [{"type": "text", "text": text}]}
+        if plan:
+            params["collaborationMode"] = {"mode": "plan", "settings": {"model": model}}
+        if record is not None:
+            record("dispatching", slot=slot, thread=thread)
+        ask("turn/start", request_id, params)
+        return request_id
+
     ask("initialize", "initialize", {
         "clientInfo": {"name": "stoner", "title": "Stoner Telegram", "version": "1"},
         "capabilities": {"experimentalApi": True},  # expose requested additional permissions so we can decline them
@@ -370,12 +428,17 @@ def _run_turn(approvals, prompt, read, output, *, plan):
         request_id = message.get("id")
         if method and request_id is not None:
             if method == APPROVAL:
-                approvals.offer(message, thread, turn)
+                card = approvals.offer(message, thread, turn)
+                if card is not None and record is not None:
+                    record("card_posted", slot=slot, thread=thread, turn=turn,
+                           request_id=card.request_id, message_id=card.message_id)
             elif method == QUESTION:
                 approvals.offer_question(message, thread, turn)
             elif method in OTHER_APPROVAL:
+                approvals.refused = True
                 approvals.send({"id": request_id, "result": OTHER_APPROVAL[method]})
             else:
+                approvals.refused = True
                 approvals.send({"id": request_id, "error": {"code": -32601, "message": "Unsupported approval request"}})
             continue
         if stage and request_id == stage:
@@ -394,19 +457,18 @@ def _run_turn(approvals, prompt, read, output, *, plan):
                         or result.get("approvalPolicy") == "never" or not result.get("approvalPolicy")
                         or result.get("approvalsReviewer") != "user"):
                     raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
-                params = {"threadId": thread, "input": [{"type": "text", "text": prompt}]}
                 if plan:
                     model = result.get("model")
                     if not isinstance(model, str) or not model:
                         raise ApprovalError("App Server did not return a model for Plan mode.")
-                    params["collaborationMode"] = {"mode": "plan", "settings": {"model": model}}
-                ask("turn/start", "turn", params)
-                stage = "turn"
+                stage = start_turn(prompt)
                 stage_deadline = approvals.clock() + 30
             else:
                 turn = result.get("turn", {}).get("id")
                 if not isinstance(turn, str) or not turn:
                     raise ApprovalError("App Server did not return a turn ID.")
+                if record is not None:
+                    record("started", slot=slot, thread=thread, turn=turn)
                 stage = None
             continue
         params = message.get("params", {})
@@ -429,10 +491,21 @@ def _run_turn(approvals, prompt, read, output, *, plan):
             if status != "completed":
                 status = status if status in ("failed", "interrupted") else "unknown"
                 raise ApprovalError(f"Codex ended the turn with status: {status}.")
+            if record is not None and (approvals.refused or approvals.pending):
+                raise ApprovalError("The worker stopped at an unanswered or declined approval. Review its receipt.")
+            if record is not None:
+                record("completed", slot=slot, thread=thread, turn=turn)
+            if slot == 1 and follow_up is not None:
+                approvals.close()
+                slot = 2
+                turn = None
+                stage = start_turn(follow_up)
+                stage_deadline = approvals.clock() + 30
+                continue
             return 0
 
 
-def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
+def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_up=None, record=None):
     events = Queue()
     stopped = Event()
 
@@ -475,7 +548,8 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
         Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
         Thread(target=callbacks, daemon=True).start()
         try:
-            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print, plan=plan)
+            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print,
+                            plan=plan, follow_up=follow_up, record=record)
         finally:
             stopped.set()
             if server.poll() is None:
@@ -491,6 +565,10 @@ def main(args):
         raise SystemExit("Run from a trusted terminal with a positive Telegram user ID.")
     if userrun.env_override() or not bot.system_ca():
         raise SystemExit("Telegram approval requires the official API and a system CA without environment overrides.")
+    follow_up = getattr(args, "follow_up", None)
+    receipt = getattr(args, "worker_receipt", None)
+    if (follow_up is None) != (receipt is None) or (follow_up is not None and not follow_up.strip()):
+        raise SystemExit("Use --follow-up and --worker-receipt together for a new opt-in worker.")
     cwd = Path.cwd().resolve()
     executable = shutil.which("codex")
     if not executable or not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(cwd):
@@ -507,7 +585,12 @@ def main(args):
     try:
         check_telegram_chat(channel, args.telegram_user)
         operator_note("Telegram private chat verified. Starting Codex App Server.")
-        _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, plan=args.plan)
+        if receipt is None:
+            _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, plan=args.plan)
+        else:
+            with worker_receipt(receipt, str(cwd), args.prompt, follow_up) as record:
+                _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt,
+                             plan=args.plan, follow_up=follow_up, record=record)
     except ApprovalError as exc:
         raise SystemExit(str(exc)) from None
     except OSError:
