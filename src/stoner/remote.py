@@ -198,7 +198,7 @@ def _worker_channel(conn, channel: str, thread: str | None) -> bool:
     )
 
 
-def _queue_worker_notice(conn, sid: str, now: float) -> None:
+def _queue_worker_notice(conn, sid: str, now: float, wait_key: str | None) -> None:
     # Launch bookkeeping is only used to suppress unrelated notifications. It grants no approval authority.
     if not conn.execute(
             "SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL "
@@ -210,12 +210,16 @@ def _queue_worker_notice(conn, sid: str, now: float) -> None:
         return
     # 대기 하나에 알림 하나: Codex 는 병렬 도구 호출마다 PermissionRequest 를 따로 보내서(수 ms 차이) 같은 대기에 두 번 옴.
     # 한 문장(INSERT ... WHERE NOT EXISTS)이라 동시에 뜬 두 hook 도 하나만 넣음
+    # 동일 키가 10초 안에 다시 열렸으면 waittab 이 보존한 시작 시각부터 확인된 발송만 재사용.
     with conn:
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
                      "SELECT ?1, ?2, 'permission', '', 'queued', ?3, ?4 WHERE NOT EXISTS ("
                      "SELECT 1 FROM remote_ask r JOIN session_wait w USING (session_id) WHERE r.session_id = ?2 "
-                     "AND r.mode = ?4 AND r.state IN ('queued', 'done') AND w.cleared_at IS NULL AND r.created_at >= w.since)",
-                     (secrets.token_hex(8), sid, now, CODEX_WORKER))
+                     "AND r.mode = ?4 AND w.cleared_at IS NULL AND ("
+                     "(r.created_at >= w.since AND r.state IN ('queued', 'done')) OR "
+                     "(w.dispatcher_wait_key = ?5 AND r.created_at >= w.dispatcher_wait_since AND r.created_at < w.since "
+                     "AND r.state = 'done' AND r.sent_at IS NOT NULL)))",
+                     (secrets.token_hex(8), sid, now, CODEX_WORKER, wait_key))
 
 
 WAIT_SUBJECT = "codex-approval-wait"
@@ -598,6 +602,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
         event = payload.get("hook_event_name")
         is_away = event == "PermissionRequest" and away(conn)
         codex_request = agent == "codex" and event == "PermissionRequest"
+        wait_key = None
         if event == "StopFailure":  # API 오류로 턴이 끝남 → 로그인 만료·사용 한도면 기록 (account.py, 원격 해소 설정과 무관)
             from stoner import account
             account.record_failure(conn, sid, payload, now)
@@ -615,10 +620,10 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 # Claude: PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서.
                 # Codex 는 Notification hook 이 없어서 PermissionRequest 에서 바로 옮김 (창은 그 뒤에 뜨므로 되돌리기와 겹치지 않음)
                 move = event == "Notification" or codex_request
-                dispatcher_key = _codex_wait_key(payload) if codex_request and not question else None
+                wait_key = _codex_wait_key(payload) if codex_request and not question else None
                 waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
                              tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None,
-                             dispatcher_key=dispatcher_key)
+                             dispatcher_key=wait_key)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if is_away and agent == "claude":
@@ -646,7 +651,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
             return wait_decision(conn, token, payload, deadline, sleep, clock)
         if agent != "claude":
             if event == "PermissionRequest" and payload.get("tool_name") != "AskUserQuestion":
-                _queue_worker_notice(conn, sid, now)
+                _queue_worker_notice(conn, sid, now, wait_key)
             return None  # Codex retains the native prompt on the default path
         with conn:
             if event == "PermissionRequest":
@@ -856,11 +861,16 @@ def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None,
         return
     name = sid[:8] if re.fullmatch(r"[A-Za-z0-9-]+", sid) else "Codex"
     try:
-        ch.reply(thread_ref, t("⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인", name=name), None)
+        external_id = ch.reply(thread_ref, t("⏳ {name}: Codex 승인 대기 — 컴퓨터에서 확인", name=name), None)
+        if not external_id:
+            raise ValueError("channel did not return a message ID")
     except Exception as e:
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ?", (row["token"],))
         log(f"Codex approval notice failed: {type(e).__name__}: {e}")
+        return
+    with conn:
+        conn.execute("UPDATE remote_ask SET sent_at = ? WHERE token = ?", (now, row["token"]))
 
 
 def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:
