@@ -58,6 +58,15 @@ class Card:
     text: str
     buttons: str
     deadline: float
+    negative: str
+
+
+def negative_decision(choices):
+    if choices is None or (isinstance(choices, list) and "decline" in choices):
+        return "decline"
+    if isinstance(choices, list) and "cancel" in choices:
+        return "cancel"
+    return None
 
 
 class Approvals:
@@ -79,12 +88,16 @@ class Approvals:
             return
         self.seen.add(request_id)
         text = self._preview(request, thread, turn)
-        if text is None or len(self.pending) >= MAX_CARDS:
+        params = request.get("params")
+        choices = params.get("availableDecisions") if isinstance(params, dict) else None
+        negative = negative_decision(choices)
+        can_accept = choices is None or (isinstance(choices, list) and "accept" in choices)
+        if text is None or negative is None or not can_accept or len(self.pending) >= MAX_CARDS:
             self.note("Codex approval request declined without a Telegram card. The request was out of scope or the queue is full.")
             self._decline(request)
             return
         token = secrets.token_urlsafe(18)
-        buttons = [[("Allow once", f"cas:{token}:accept"), ("Decline", f"cas:{token}:decline")]]
+        buttons = [[("Allow once", f"cas:{token}:accept"), (negative.capitalize(), f"cas:{token}:{negative}")]]
         deadline = self.clock() + TTL
         try:
             message_id = self.channel.send_buttons(self.user, text, buttons, plain_text=True)
@@ -92,9 +105,9 @@ class Approvals:
             message_id = None
         if not message_id or not re.fullmatch(rf"{self.user}:\d+", message_id):
             self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
-            self._answer(request_id, "decline")
+            self._answer(request_id, negative)
             return
-        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline)
+        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative)
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _preview(self, request, thread, turn):
@@ -111,9 +124,6 @@ class Approvals:
             "approvalId", "networkApprovalContext", "additionalPermissions", "proposedNetworkPolicyAmendments",
         )):
             return None
-        choices = params.get("availableDecisions")
-        if choices is not None and (not isinstance(choices, list) or not all(c in choices for c in ("accept", "decline"))):
-            return None
         command = params.get("command")
         if not isinstance(command, str) or not command.strip() or len(command) > bot.CHUNK:
             return None
@@ -128,10 +138,8 @@ class Approvals:
     def _decline(self, request):
         params = request.get("params")
         choices = params.get("availableDecisions") if isinstance(params, dict) else None
-        if choices is None or (isinstance(choices, list) and "decline" in choices):
-            self._answer(request["id"], "decline")
-        elif isinstance(choices, list) and "cancel" in choices:
-            self._answer(request["id"], "cancel")
+        if negative := negative_decision(choices):
+            self._answer(request["id"], negative)
         else:
             self.send({"id": request["id"], "error": {"code": -32602, "message": "No supported negative decision"}})
 
@@ -144,7 +152,7 @@ class Approvals:
             return False
         _, token, decision = parts
         card = self.pending.get(token)
-        if not card or self.clock() >= card.deadline or decision not in ("accept", "decline"):
+        if not card or self.clock() >= card.deadline or decision not in ("accept", card.negative):
             return False
         if (inbound.channel != bot.NAME or not inbound.callback_id or not inbound.private or not inbound.reply_by_bot
                 or inbound.author_id != self.user or inbound.thread_ref != self.user
@@ -165,7 +173,7 @@ class Approvals:
         for token, card in list(self.pending.items()):
             if self.clock() >= card.deadline:
                 del self.pending[token]
-                self._answer(card.request_id, "decline")
+                self._answer(card.request_id, card.negative)
                 self.note("Telegram approval expired. Codex was sent a refusal.")
 
 

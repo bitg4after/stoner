@@ -323,3 +323,16 @@ def test_telegram_chat_must_be_the_selected_private_chat():
 
     channel._call = lambda *args: {"id": 11, "type": "private"}
     codex_telegram.check_telegram_chat(channel, "11")
+
+
+def test_app_server_cancel_is_a_supported_one_shot_negative_decision(bridge):
+    app, bot, sent, clock = bridge
+    choices = ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["/usr/bin/true"]}}, "cancel"]
+    app.offer(approval(0, availableDecisions=choices), "thread", "turn")
+    assert [button[0] for button in bot.cards[0][2][0]] == ["Allow once", "Cancel"]
+    assert app.click(bot.callback(choice=1))
+    assert sent == [{"id": 0, "result": {"decision": "cancel"}}]
+    app.offer(approval(1, availableDecisions=choices), "thread", "turn")
+    clock[0] = 1000
+    app.expire()
+    assert sent[-1] == {"id": 1, "result": {"decision": "cancel"}}
