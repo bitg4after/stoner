@@ -1806,10 +1806,15 @@ def _reply_direct(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                 log(t("보내기 실패: #{id} {err}", id=r.message_id or "-", err=e))
 
 
-def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[tuple[Inbound, Routed]]:
+def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log, *,
+         codex_callbacks=None) -> list[tuple[Inbound, Routed]]:
     """받기 한 회차."""
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
+    if codex_callbacks is not None:
+        if codex_callbacks.user not in allowed_users(conn, ch.name):
+            codex_callbacks.close()
+        items = [item for item in items if not codex_callbacks.route(item)]
     done = ingest(conn, items, new_cursor, ch.name, time.time())
     from stoner import userrun
     try:
@@ -1819,10 +1824,10 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
     return done
 
 
-def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> None:
+def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event, channel_client=None) -> None:
     from stoner import agents, channels, incident
     conn = store.connect()
-    ch = channels.get(channel, conn)
+    ch = channel_client if channel_client is not None else channels.get(channel, conn)
     state = ManageState()
     while not stop.is_set():
         try:
@@ -1892,22 +1897,32 @@ def keep_awake() -> subprocess.Popen | None:
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run(channel: str, once: bool = False) -> None:
+def run(channel: str, once: bool = False, *, channel_client=None, codex_callbacks=None,
+        start_codex_worker=None) -> None:
     from stoner import remote
 
     def stop_on_sigterm(_signum, _frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise KeyboardInterrupt
 
+    if not (channel_client is None and codex_callbacks is None and start_codex_worker is None):
+        if channel_client is None or codex_callbacks is None or start_codex_worker is None:
+            raise ValueError("Shared listen requires a channel, callback registration and worker launch.")
     acquire_lock()
     old_sigterm = None
     try:
         if threading.current_thread() is threading.main_thread():
             old_sigterm = signal.signal(signal.SIGTERM, stop_on_sigterm)
         with closing(store.connect()) as conn:
+            if codex_callbacks is not None:
+                _check_codex_listener(conn, channel, once, channel_client, codex_callbacks)
             remote.cancel_worker_notices(conn)
             try:
-                _run_listener(conn, channel, once)
+                if channel_client is None:
+                    _run_listener(conn, channel, once)
+                else:
+                    _run_listener(conn, channel, once, channel_client=channel_client,
+                                  codex_callbacks=codex_callbacks, start_codex_worker=start_codex_worker)
             finally:
                 remote.cancel_worker_notices(conn)
     except KeyboardInterrupt:
@@ -1918,10 +1933,18 @@ def run(channel: str, once: bool = False) -> None:
         release_lock()
 
 
-def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
+def _check_codex_listener(conn, channel, once, ch, callbacks):
+    user = callbacks.user
+    if (once or channel != "telegram" or ch.name != channel
+            or user not in allowed_users(conn, channel) or default_thread(conn, channel) != user):
+        raise SystemExit("The opt-in Codex worker requires the operator's configured Telegram private chat.")
+
+
+def _run_listener(conn: sqlite3.Connection, channel: str, once: bool, *, channel_client=None,
+                  codex_callbacks=None, start_codex_worker=None) -> None:
     from stoner import agents, channels
 
-    ch = channels.get(channel, conn)
+    ch = channel_client if channel_client is not None else channels.get(channel, conn)
     if once:
         try:
             step(conn, ch, 0)
@@ -1941,24 +1964,36 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     _log(t("listen 시작: {channel}", channel=channel))
     awake = keep_awake()
     stop, wake = threading.Event(), threading.Event()
-    worker = threading.Thread(target=_manage_loop, args=(channel, stop, wake), daemon=True)
+    manage_args = (channel, stop, wake) if channel_client is None else (channel, stop, wake, channel_client)
+    worker = threading.Thread(target=_manage_loop, args=manage_args, daemon=True)
+    codex_worker = None
+    step_options = {} if codex_callbacks is None else {"codex_callbacks": codex_callbacks}
     backoff = 1
     try:
         worker.start()
+        if codex_callbacks is not None:
+            codex_worker = threading.Thread(target=start_codex_worker, daemon=True)
+            codex_worker.start()
         while True:
             try:
-                if step(conn, ch, POLL_TIMEOUT):
+                if step(conn, ch, POLL_TIMEOUT, **step_options):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
                 backoff = 1
             except ChannelError as e:
                 _log(t("받기 실패: {err}", err=e))
                 if isinstance(e, TokenConflict):
+                    if codex_callbacks is not None:
+                        codex_callbacks.close()
                     token_conflict_alert(conn, ch, time.time())
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
     finally:
+        if codex_callbacks is not None:
+            codex_callbacks.close()
         stop.set()
         wake.set()
+        if codex_worker is not None and codex_worker.ident is not None:
+            codex_worker.join()
         if worker.ident is not None:
             worker.join()
         if awake:

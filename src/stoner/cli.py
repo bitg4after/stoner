@@ -1175,6 +1175,8 @@ def main() -> None:
     codex_telegram_p = sub.add_parser("codex-telegram", help="Run a Codex App Server turn with Telegram command approvals")
     codex_telegram_p.add_argument("--telegram-user", required=True, help="Telegram user ID in the bot’s private chat")
     codex_telegram_p.add_argument("--plan", action="store_true", help="Start a Plan mode turn with choice questions")
+    codex_telegram_p.add_argument("--shared-listen", action="store_true",
+                                  help="Run one opt-in worker with the Stoner Telegram listener")
     codex_telegram_p.add_argument("--follow-up", help="Explicit second prompt on the same dedicated worker")
     codex_telegram_p.add_argument("--worker-receipt", help="New private receipt file outside the workspace")
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")

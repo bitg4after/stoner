@@ -1,6 +1,6 @@
 """Run one Codex App Server turn with Telegram approvals and choice questions."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import getpass
 import json
@@ -12,7 +12,7 @@ import secrets
 import shutil
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from unicodedata import normalize
 import warnings
@@ -506,7 +506,55 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
             return 0
 
 
-def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_up=None, record=None):
+class ListenerCallbacks:
+    """Opt-in, in-process callback handoff owned by the trusted listener."""
+
+    def __init__(self, user):
+        self.user = user
+        self._events = None
+        self._stopped = Event()
+        self._lock = Lock()
+
+    @property
+    def closed(self):
+        return self._stopped.is_set()
+
+    @contextmanager
+    def register(self, events):
+        with self._lock:
+            if self.closed:
+                raise ApprovalError("Telegram listener is closed.")
+            if self._events is not None:
+                raise ApprovalError("An App Server worker is already registered.")
+            self._events = events
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._events = None
+
+    def route(self, inbound):
+        if inbound.channel != bot.NAME or not inbound.callback_id or not inbound.text.startswith(("cas:", "cqi:")):
+            return False
+        with self._lock:
+            if (self._events is not None and inbound.private and inbound.reply_by_bot
+                    and not inbound.peer and not inbound.forwarded
+                    and inbound.author_id == self.user and inbound.thread_ref == self.user):
+                self._events.put(("click", inbound))
+        return True
+
+    def close(self):
+        with self._lock:
+            self._stopped.set()
+            if self._events is not None:
+                self._events.put(("closed", "Telegram listener closed"))
+                self._events = None
+
+
+def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_up=None, record=None,
+                 listener_callbacks=None):
+    if listener_callbacks is not None and (channel.name != bot.NAME or listener_callbacks.user != user):
+        raise ApprovalError("App Server worker does not match the registered Telegram chat.")
     events = Queue()
     stopped = Event()
 
@@ -534,21 +582,30 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
         except ChannelError:
             events.put(("closed", "Telegram polling failed. Check the dedicated bot and network."))
 
-    with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True) as server:
+    registration = listener_callbacks.register(events) if listener_callbacks is not None else nullcontext()
+    with registration, subprocess.Popen(
+        [executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True,
+    ) as server:
         def read(timeout):
             try:
-                return events.get(timeout=timeout)
+                event = events.get(timeout=timeout)
             except Empty:
-                return "timeout", None
+                event = "timeout", None
+            if listener_callbacks is not None and listener_callbacks.closed:
+                return "closed", "Telegram listener closed"
+            return event
 
         def send(frame):
+            if listener_callbacks is not None and listener_callbacks.closed:
+                raise BrokenPipeError("Telegram listener closed")
             server.stdin.write(json.dumps(frame) + "\n")
             server.stdin.flush()
 
-        Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
-        Thread(target=callbacks, daemon=True).start()
         try:
+            Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
+            if listener_callbacks is None:
+                Thread(target=callbacks, daemon=True).start()
             return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print,
                             plan=plan, follow_up=follow_up, record=record)
         finally:
@@ -571,27 +628,61 @@ def main(args):
     if (follow_up is None) != (receipt is None) or (follow_up is not None and not follow_up.strip()):
         raise SystemExit("Use --follow-up and --worker-receipt together for a new opt-in worker.")
     cwd = Path.cwd().resolve()
-    executable = shutil.which("codex")
+    shared = getattr(args, "shared_listen", False)
+    if shared:
+        from stoner.adapters import codex_cli
+
+        executable = codex_cli()
+    else:
+        executable = shutil.which("codex")
     if not executable or not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(cwd):
         raise SystemExit("Use an installed Codex executable outside this workspace.")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
         try:
-            token = getpass.getpass("Dedicated Telegram approval bot token: ")
+            token = getpass.getpass("Existing Stoner Telegram bot token: " if shared
+                                    else "Dedicated Telegram approval bot token: ")
         except (EOFError, getpass.GetPassWarning):
             raise SystemExit("Could not read the approval bot token securely.") from None
     if not bot.TOKEN_RE.fullmatch(token):
         raise SystemExit("Invalid Telegram bot token.")
+    if shared:
+        configured_token = bot.token()
+        if not configured_token or not secrets.compare_digest(configured_token, token):
+            raise SystemExit("Use the existing Stoner Telegram bot token for shared listen.")
     channel = bot.Telegram(token)
-    try:
-        check_telegram_chat(channel, args.telegram_user)
-        operator_note("Telegram private chat verified. Starting Codex App Server.")
+
+    def run_worker(listener_callbacks=None):
+        options = {"plan": args.plan}
+        if listener_callbacks is not None:
+            options["listener_callbacks"] = listener_callbacks
         if receipt is None:
-            _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, plan=args.plan)
+            _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, **options)
         else:
             with worker_receipt(receipt, str(cwd)) as record:
                 _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt,
-                             plan=args.plan, follow_up=follow_up, record=record)
+                             follow_up=follow_up, record=record, **options)
+
+    try:
+        check_telegram_chat(channel, args.telegram_user)
+        operator_note("Telegram private chat verified. Starting Codex App Server.")
+        if shared:
+            from stoner import ingress
+
+            listener = ListenerCallbacks(args.telegram_user)
+
+            def start_codex_worker():
+                try:
+                    run_worker(listener)
+                except ApprovalError as exc:
+                    operator_note(str(exc))
+                except OSError:
+                    operator_note("App Server transport failed. Check that the installed Codex process can start.")
+
+            ingress.run("telegram", channel_client=channel, codex_callbacks=listener,
+                        start_codex_worker=start_codex_worker)
+        else:
+            run_worker()
     except ApprovalError as exc:
         raise SystemExit(str(exc)) from None
     except OSError:
