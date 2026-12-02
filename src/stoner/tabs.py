@@ -10,7 +10,7 @@ stoner 가 기록으로 확인함 (부르는 세션의 말을 믿지 않음):
   - 쉬고 있을 때만: 프로세스 목록으로 확인한 그 세션의 터미널 화면에 작업 중·확인 창 표시가 없고 최근 hook 활동이 없음
 닫으면 그 탭의 에이전트 프로세스도 끝남. 대화는 남아서 `claude --resume <ID>` (Codex 는 `codex resume <ID>`) 로 다시 열 수 있음.
 끝난 작업 세션은 감시기가 자동으로도 닫음 (close_done, work_close_sec): 위 조건에 더해 끝난 뒤 그만큼 활동이 없고
-응답 대기·마지막 글의 질문·커밋 안 한 변경이 없을 때만."""
+응답 대기·마지막 글의 질문·커밋 안 한 변경·미해결 담당 요청·닫힘을 확인하지 못한 작성 PR 이 없을 때만."""
 import os
 import re
 import sqlite3
@@ -39,6 +39,8 @@ _EN = {
     "응답 대기 중": "waiting for a response",
     "마지막 글이 질문으로 끝남": "its last message ends with a question",
     "커밋 안 한 변경 있음: {path}": "uncommitted changes: {path}",
+    "맡은 요청이 아직 열려 있음": "an assigned request is still open",
+    "작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}": "created PR is open or its status is unknown: {url}",
 }
 t = i18n.translator(_EN)
 
@@ -233,11 +235,20 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | 
     row = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if now - max(done, row[0] if row else 0) < wait:  # 끝난 뒤에 사용자가 이어 쓰면 그때부터 다시 셈
         return t("끝난 뒤 {sec}초가 안 지남", sec=int(wait))
-    from stoner import waittab
+    from stoner import tasks, waittab
     if waittab.waiting(conn, sid):
         return t("응답 대기 중")
     if _asks(conn, sid):
         return t("마지막 글이 질문으로 끝남")
+    if tasks.has_open_for_session(conn, sid):
+        return t("맡은 요청이 아직 열려 있음")
+    # session_pr records observed creation. Links in messages and worktree visits do not assign ownership.
+    pr = conn.execute(
+        "SELECT sp.url FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
+        "WHERE sp.session_id = ? AND (p.state IS NULL OR p.state NOT IN ('CLOSED', 'MERGED')) LIMIT 1", (sid,),
+    ).fetchone()
+    if pr:
+        return t("작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}", url=pr[0])
     path = _dirty(conn, sid)
     if path:
         return t("커밋 안 한 변경 있음: {path}", path=path)

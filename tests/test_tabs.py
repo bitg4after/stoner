@@ -219,6 +219,65 @@ def test_finished_work_session_closes_after_work_close_sec(env, said):
     assert tabs.close_done(conn, T0 + 2 * WAIT, WAIT, live) == []  # 한 번만
 
 
+PR_URL = "https://github.com/example/project/pull/56"
+
+
+@pytest.mark.parametrize("state, protected", [(None, True), ("OPEN", True), ("CLOSED", False), ("MERGED", False)])
+def test_pr_creator_is_protected_until_pr_is_closed(env, said, state, protected):
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:
+        conn.execute("INSERT INTO session_pr VALUES (?, ?, ?)", (WORK, PR_URL, T0))
+        if state:
+            conn.execute(
+                "INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                "VALUES (?, 'project', 56, 'feature', 'main', ?, 'u', ?, ?)", (PR_URL, state, T0, T0))
+
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == ([] if protected else [WORK])
+    if protected:
+        assert env["closed"] == []
+
+
+def test_unassigned_worker_can_close_after_reporting_an_open_pr(env, said):
+    from stoner import tasks
+    conn = env["conn"]
+    mid, live = work(conn)
+    with conn:
+        conn.execute(
+            "INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+            "VALUES (?, 'project', 56, 'feature', 'main', 'OPEN', 'u', ?, ?)", (PR_URL, T0, T0))
+        conn.execute("INSERT INTO session_pr VALUES ('author', ?, ?)", (PR_URL, T0))
+        conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at) "
+                     "VALUES ('/report-only', 'project', 'feature', 'u', ?, ?)", (T0, T0))
+        store.touch_worktrees(conn, WORK, ["/report-only"], T0, worked=["/report-only"])
+        tasks.add(conn, f"리뷰: {PR_URL}", T0, state="review", owner="author")
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value="disp",
+                     body=f"조회 결과: {PR_URL} OPEN", reply_to=mid, now=T0)
+
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
+
+
+@pytest.mark.parametrize("state", ["working", "review", "waiting-user", "waiting-session"])
+def test_unresolved_request_keeps_completed_handoff_worker_open(env, said, state):
+    from stoner import tasks
+    conn = env["conn"]
+    mid, live = work(conn)
+    with conn:
+        tasks.update(conn, mid, T0 + 1, state=state)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [] and env["closed"] == []
+    with conn:
+        tasks.update(conn, mid, T0 + WAIT, state="done")
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
+
+
+def test_legacy_request_with_completed_handoff_does_not_keep_worker_open(env, said):
+    conn = env["conn"]
+    mid, live = work(conn)
+    with conn:
+        conn.execute("UPDATE task SET state = 'working', done_at = NULL WHERE handoff_id = ?", (mid,))
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == [WORK]
+
+
 def test_activity_after_finishing_restarts_the_wait(env, said):
     conn = env["conn"]
     _, live = work(conn)
