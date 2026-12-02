@@ -1,0 +1,393 @@
+"""Run one Codex App Server turn with explicit, one-shot Telegram approvals."""
+
+from dataclasses import dataclass
+import getpass
+import json
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from threading import Event, Thread
+from time import monotonic
+import warnings
+
+from stoner import guard, remote, runask, userrun
+from stoner.channels import ChannelError, TokenConflict, redact
+from stoner.channels.telegram import bot
+
+APPROVAL = "item/commandExecution/requestApproval"
+TTL = 120
+MAX_CARDS = 5
+# The client cannot show or grant these request types as ordinary shell commands.
+OTHER_APPROVAL = {
+    "item/fileChange/requestApproval": {"decision": "decline"},
+    "item/permissions/requestApproval": {"permissions": {}},
+}
+
+
+class ApprovalError(OSError):
+    """An operator-facing error with no raw service text or credentials."""
+
+
+def check_telegram_chat(channel, user):
+    try:
+        private = channel.is_private_chat(user)
+    except ChannelError as exc:
+        status = re.match(r"telegram getChat: HTTP (\d{3})(?: |$)", str(exc))
+        status = status[1] if status else None
+        if status in ("401", "404"):
+            raise ApprovalError("Telegram rejected this bot token. Check the dedicated bot token in BotFather.") from None
+        if status in ("400", "403"):
+            raise ApprovalError("Telegram could not reach this user ID. Open the dedicated bot's private chat and press Start.") from None
+        raise ApprovalError("Telegram chat check failed. Check the network and dedicated bot setup.") from None
+    if not private:
+        raise ApprovalError("This user ID does not identify the bot's private chat.")
+
+
+def operator_note(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+@dataclass(frozen=True)
+class Card:
+    request_id: str | int
+    message_id: str
+    text: str
+    buttons: str
+    deadline: float
+    negative: str
+    item_id: str
+
+
+COMMAND_RESULTS = {
+    "completed": "✅ Command completed",
+    "failed": "❌ Command failed",
+    "declined": "🚫 Command declined",
+}
+
+
+def negative_decision(choices):
+    if choices is None or (isinstance(choices, list) and "decline" in choices):
+        return "decline"
+    if isinstance(choices, list) and "cancel" in choices:
+        return "cancel"
+    return None
+
+
+class Approvals:
+    """Route authenticated callbacks on one private App Server connection."""
+
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None):
+        self.channel = channel
+        self.user = user
+        self.cwd = cwd
+        self.send = send
+        self.clock = clock
+        self.note = note
+        self.pending: dict[str, Card] = {}
+        self.responded: dict[str | int, Card] = {}
+        self.seen: set[str | int] = set()
+
+    def offer(self, request, thread, turn):
+        request_id = request["id"]
+        if type(request_id) not in (int, str) or request_id in self.seen:
+            return
+        self.seen.add(request_id)
+        text = self._preview(request, thread, turn)
+        params = request.get("params")
+        choices = params.get("availableDecisions") if isinstance(params, dict) else None
+        negative = negative_decision(choices)
+        can_accept = choices is None or (isinstance(choices, list) and "accept" in choices)
+        if text is None or negative is None or not can_accept or len(self.pending) >= MAX_CARDS:
+            self.note("Codex approval request declined without a Telegram card. The request was out of scope or the queue is full.")
+            self._decline(request)
+            return
+        token = secrets.token_urlsafe(18)
+        buttons = [[("Allow once", f"cas:{token}:accept"), (negative.capitalize(), f"cas:{token}:{negative}")]]
+        deadline = self.clock() + TTL
+        try:
+            message_id = self.channel.send_buttons(self.user, text, buttons, plain_text=True)
+        except ChannelError:
+            message_id = None
+        if not message_id or not re.fullmatch(rf"{self.user}:\d+", message_id):
+            self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
+            self._answer(request_id, negative)
+            return
+        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
+        self.note("Telegram approval card sent. Check the dedicated bot chat.")
+
+    def _preview(self, request, thread, turn):
+        params = request.get("params")
+        if request.get("method") != APPROVAL or not isinstance(params, dict):
+            return None
+        if not turn or (params.get("threadId"), params.get("turnId")) != (thread, turn):
+            return None
+        if params.get("kind") != "command" or not isinstance(params.get("itemId"), str) or not params["itemId"]:
+            return None
+        if params.get("environmentId") != "local" or params.get("cwd") != self.cwd:
+            return None
+        if any(params.get(key) is not None for key in (
+            "approvalId", "networkApprovalContext", "additionalPermissions", "proposedNetworkPolicyAmendments",
+        )):
+            return None
+        command = params.get("command")
+        if not isinstance(command, str) or not command.strip() or len(command) > bot.CHUNK:
+            return None
+        data = {"command": command}
+        if (runask.has_secret(command) or redact(self.cwd) != self.cwd
+                or remote.classify("Bash", data, self.cwd, ()) or guard.self_protect("Bash", data, self.cwd)):
+            return None
+        # JSON quoting preserves spaces and exposes newlines, bidi controls, and invisible characters.
+        text = f"Codex command approval (expires in {TTL // 60} min)\nDirectory: {json.dumps(self.cwd)}\nCommand: {json.dumps(command)}"
+        return text if len(text) <= bot.CHUNK else None
+
+    def _decline(self, request):
+        params = request.get("params")
+        choices = params.get("availableDecisions") if isinstance(params, dict) else None
+        if negative := negative_decision(choices):
+            self._answer(request["id"], negative)
+        else:
+            self.send({"id": request["id"], "error": {"code": -32602, "message": "No supported negative decision"}})
+
+    def _answer(self, request_id, decision):
+        self.send({"id": request_id, "result": {"decision": decision}})
+
+    def click(self, inbound):
+        parts = inbound.text.split(":")
+        if len(parts) != 3 or parts[0] != "cas":
+            return False
+        _, token, decision = parts
+        card = self.pending.get(token)
+        if not card or self.clock() >= card.deadline or decision not in ("accept", card.negative):
+            return False
+        if (inbound.channel != bot.NAME or not inbound.callback_id or not inbound.private or not inbound.reply_by_bot
+                or inbound.author_id != self.user or inbound.thread_ref != self.user
+                or inbound.reply_to_ext != card.message_id or inbound.reply_text != card.text
+                or not userrun.markup_ok(inbound, card.buttons, inbound.text)):
+            return False
+        del self.pending[token]
+        self.responded[card.request_id] = card
+        self._answer(card.request_id, decision)
+        verb = {"accept": "Approval", "cancel": "Cancellation", "decline": "Decline"}[decision]
+        self._edit(card, f"{verb} sent · awaiting command result")
+        return True
+
+    def _edit(self, card, status):
+        details = card.text.replace(f" (expires in {TTL // 60} min)", "", 1)
+        try:
+            self.channel.edit_message(self.user, card.message_id, f"{status}\n\n{details}", plain_text=True)
+        except ChannelError:
+            self.note("Telegram could not update the approval card.")
+
+    def resolved(self, request_id):
+        for token, card in list(self.pending.items()):
+            if card.request_id == request_id:
+                del self.pending[token]
+                self._edit(card, "Request closed in Codex")
+
+    def command_finished(self, item_id, status):
+        label = COMMAND_RESULTS.get(status, "Command result unavailable")
+        for request_id, card in list(self.responded.items()):
+            if card.item_id == item_id:
+                del self.responded[request_id]
+                self._edit(card, label)
+
+    def close(self):
+        for card in self.pending.values():
+            self._edit(card, "Request closed")
+        self.pending.clear()
+        for card in self.responded.values():
+            self._edit(card, "Final command result unavailable")
+        self.responded.clear()
+
+    def next_deadline(self):
+        return min((card.deadline for card in self.pending.values()), default=None)
+
+    def expire(self):
+        for token, card in list(self.pending.items()):
+            if self.clock() >= card.deadline:
+                del self.pending[token]
+                self.responded[card.request_id] = card
+                self._answer(card.request_id, card.negative)
+                del self.responded[card.request_id]
+                self._edit(card, "⌛ Approval expired")
+                self.note("Telegram approval expired. Codex was sent a refusal.")
+
+
+def run_turn(approvals, prompt, read, output):
+    try:
+        return _run_turn(approvals, prompt, read, output)
+    finally:
+        approvals.close()
+
+
+def _run_turn(approvals, prompt, read, output):
+    def ask(method, request_id, params):
+        approvals.send({"method": method, "id": request_id, "params": params})
+
+    thread = turn = None
+    ask("initialize", "initialize", {
+        "clientInfo": {"name": "stoner", "title": "Stoner Telegram", "version": "1"},
+        "capabilities": {"experimentalApi": True},  # expose requested additional permissions so we can decline them
+    })
+    stage = "initialize"
+    stage_deadline = approvals.clock() + 30
+    while True:
+        approvals.expire()
+        deadline = approvals.next_deadline()
+        if stage:
+            if approvals.clock() >= stage_deadline:
+                raise ApprovalError(f"App Server timed out during {stage}.")
+            deadline = min(deadline, stage_deadline) if deadline is not None else stage_deadline
+        kind, message = read(None if deadline is None else max(0, deadline - approvals.clock()))
+        if kind == "timeout":
+            continue
+        if kind == "closed":
+            raise ApprovalError(message)
+        if kind == "click":
+            if approvals.click(message):
+                try:
+                    approvals.channel.answer_callback(message.callback_id, "Decision sent to Codex")
+                except ChannelError:
+                    pass  # App Server already received the response
+            continue
+        method = message.get("method")
+        request_id = message.get("id")
+        if method and request_id is not None:
+            if method == APPROVAL:
+                approvals.offer(message, thread, turn)
+            elif method in OTHER_APPROVAL:
+                approvals.send({"id": request_id, "result": OTHER_APPROVAL[method]})
+            else:
+                approvals.send({"id": request_id, "error": {"code": -32601, "message": "Unsupported approval request"}})
+            continue
+        if stage and request_id == stage:
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise ApprovalError(f"App Server rejected {stage}. Check Codex login and configuration.")
+            if stage == "initialize":
+                approvals.send({"method": "initialized", "params": {}})
+                ask("thread/start", "thread", {"cwd": approvals.cwd, "ephemeral": True})
+                stage = "thread"
+                stage_deadline = approvals.clock() + 30
+            elif stage == "thread":
+                thread = result.get("thread", {}).get("id")
+                if (not isinstance(thread, str) or not thread or result.get("cwd") != approvals.cwd
+                        or result.get("sandbox", {}).get("type") not in ("workspaceWrite", "readOnly")
+                        or result.get("approvalPolicy") == "never" or not result.get("approvalPolicy")
+                        or result.get("approvalsReviewer") != "user"):
+                    raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
+                ask("turn/start", "turn", {"threadId": thread, "input": [{"type": "text", "text": prompt}]})
+                stage = "turn"
+                stage_deadline = approvals.clock() + 30
+            else:
+                turn = result.get("turn", {}).get("id")
+                if not isinstance(turn, str) or not turn:
+                    raise ApprovalError("App Server did not return a turn ID.")
+                stage = None
+            continue
+        params = message.get("params", {})
+        if not turn or not isinstance(params, dict) or params.get("threadId") != thread:
+            continue
+        if method == "serverRequest/resolved":
+            approvals.resolved(params.get("requestId"))
+        elif method == "item/completed" and params.get("turnId") == turn:
+            item = params.get("item", {})
+            if item.get("type") == "commandExecution":
+                approvals.command_finished(item.get("id"), item.get("status"))
+            elif item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                rendered = json.dumps(item["text"], ensure_ascii=False)
+                output("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in rendered))
+        elif method == "turn/completed" and params.get("turn", {}).get("id") == turn:
+            status = params["turn"].get("status")
+            if not approvals.seen:
+                approvals.note("Codex did not emit a command approval request. No Telegram card was sent.")
+            if status != "completed":
+                status = status if status in ("failed", "interrupted") else "unknown"
+                raise ApprovalError(f"Codex ended the turn with status: {status}.")
+            return 0
+
+
+def _run_process(executable, channel, user, cwd, prompt):
+    events = Queue()
+    stopped = Event()
+
+    def rpc_frames(stream):
+        try:
+            for line in stream:
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    break
+                events.put(("rpc", message))
+        except (OSError, ValueError):
+            pass
+        events.put(("closed", "App Server connection closed"))
+
+    def callbacks():
+        cursor = None
+        try:
+            while not stopped.is_set():
+                messages, cursor = channel.receive(cursor, 1)
+                for message in messages:
+                    if message.callback_id and message.author_id == user and message.thread_ref == user:
+                        events.put(("click", message))
+        except TokenConflict:
+            events.put(("closed", "Telegram polling conflict. Stop any other listener or webhook using this bot."))
+        except ChannelError:
+            events.put(("closed", "Telegram polling failed. Check the dedicated bot and network."))
+
+    with subprocess.Popen([executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True) as server:
+        def read(timeout):
+            try:
+                return events.get(timeout=timeout)
+            except Empty:
+                return "timeout", None
+
+        def send(frame):
+            server.stdin.write(json.dumps(frame) + "\n")
+            server.stdin.flush()
+
+        Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
+        Thread(target=callbacks, daemon=True).start()
+        try:
+            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print)
+        finally:
+            stopped.set()
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+
+
+def main(args):
+    if not sys.stdin.isatty() or not re.fullmatch(r"[1-9][0-9]{0,19}", args.telegram_user):
+        raise SystemExit("Run from a trusted terminal with a positive Telegram user ID.")
+    if userrun.env_override() or not bot.system_ca():
+        raise SystemExit("Telegram approval requires the official API and a system CA without environment overrides.")
+    cwd = Path.cwd().resolve()
+    executable = shutil.which("codex")
+    if not executable or not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(cwd):
+        raise SystemExit("Use an installed Codex executable outside this workspace.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            token = getpass.getpass("Dedicated Telegram approval bot token: ")
+        except (EOFError, getpass.GetPassWarning):
+            raise SystemExit("Could not read the approval bot token securely.") from None
+    if not bot.TOKEN_RE.fullmatch(token):
+        raise SystemExit("Invalid Telegram bot token.")
+    channel = bot.Telegram(token)
+    try:
+        check_telegram_chat(channel, args.telegram_user)
+        operator_note("Telegram private chat verified. Starting Codex App Server.")
+        _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt)
+    except ApprovalError as exc:
+        raise SystemExit(str(exc)) from None
+    except OSError:
+        raise SystemExit("App Server transport failed. Check that the installed Codex process can start.") from None

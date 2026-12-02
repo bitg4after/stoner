@@ -150,6 +150,8 @@ def parse_callback(cq: dict) -> Inbound | None:
         private=chat.get("type") == "private",
         callback_id=str(cq["id"]),
         markup=markup,
+        reply_text=msg.get("text"),
+        reply_by_bot=bool((msg.get("from") or {}).get("is_bot")),
     )
 
 
@@ -244,19 +246,23 @@ class Telegram:
         self._call("setMessageReaction", {"chat_id": int(thread_ref), "message_id": int(external_id.rsplit(":", 1)[1]),
                                           "reaction": [{"type": "emoji", "emoji": emoji}]}, 30)
 
-    def send_buttons(self, thread_ref: str, text: str, buttons: list[list[tuple[str, str]]]) -> str | None:
+    def send_buttons(self, thread_ref: str, text: str, buttons: list[list[tuple[str, str]]],
+                     *, plain_text: bool = False) -> str | None:
         """인라인 버튼 달린 메시지 하나 (버튼: [(글, 데이터)] 줄 목록). 보낸 메시지의 external_id."""
-        payload = {"chat_id": int(thread_ref), "text": render(text[:TEXT_LIMIT - 200]), "parse_mode": "HTML",
+        body = text[:TEXT_LIMIT - 200]
+        payload = {"chat_id": int(thread_ref), "text": body,
                    "link_preview_options": {"is_disabled": True},
                    "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row]
                                                         for row in buttons]}}
+        if not plain_text:
+            payload.update(text=render(body), parse_mode="HTML")
         try:
             result = self._call("sendMessage", payload, 30)
         except ChannelError as e:
-            if "parse entities" not in str(e):
+            if plain_text or "parse entities" not in str(e):
                 raise
             del payload["parse_mode"]
-            payload["text"] = text[:TEXT_LIMIT - 200]
+            payload["text"] = body
             result = self._call("sendMessage", payload, 30)
         return f"{thread_ref}:{result.get('message_id')}" if isinstance(result, dict) else None
 
@@ -265,6 +271,10 @@ class Telegram:
         사용자 승인 원격 실행(userrun.py)의 내용 첨부용."""
         result = self._call("sendDocument", {"chat_id": int(thread_ref)}, 120, file=("document", (name, data)))
         return f"{thread_ref}:{result.get('message_id')}" if isinstance(result, dict) else None
+
+    def is_private_chat(self, thread_ref: str) -> bool:
+        chat = self._call("getChat", {"chat_id": int(thread_ref)}, 10)
+        return isinstance(chat, dict) and chat.get("type") == "private" and str(chat.get("id")) == thread_ref
 
     def member_count(self, thread_ref: str) -> int:
         """대화 인원 (봇 포함). 사용자 승인 원격 실행이 승인 전용 대화에 다른 사람이 없는지 볼 때 씀."""
@@ -278,21 +288,23 @@ class Telegram:
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200]}, 30)
 
     def edit_message(self, thread_ref: str, external_id: str, text: str,
-                     buttons: list[list[tuple[str, str]]] | None = None) -> None:
+                     buttons: list[list[tuple[str, str]]] | None = None, *, plain_text: bool = False) -> None:
         """보낸 메시지 본문을 바꾸고 버튼을 내림 (buttons 를 주면 그 버튼으로 바꿈)."""
+        body = text[:TEXT_LIMIT - 100]
         payload = {"chat_id": int(thread_ref), "message_id": int(external_id.rsplit(":", 1)[1]),
-                   "text": render(text[:TEXT_LIMIT - 100]), "parse_mode": "HTML",
-                   "link_preview_options": {"is_disabled": True}}
-        if buttons:
+                   "text": body, "link_preview_options": {"is_disabled": True}}
+        if not plain_text:
+            payload.update(text=render(body), parse_mode="HTML")
+        if buttons is not None or plain_text:
             payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row]
-                                                           for row in buttons]}
+                                                           for row in buttons or []]}
         try:
             self._call("editMessageText", payload, 30)
         except ChannelError as e:
-            if "parse entities" not in str(e):
+            if plain_text or "parse entities" not in str(e):
                 raise
             del payload["parse_mode"]
-            payload["text"] = text[:TEXT_LIMIT - 100]
+            payload["text"] = body
             self._call("editMessageText", payload, 30)
 
     def reply(self, thread_ref: str, text: str, reply_to_ext: str | None, footer: str | None = None,

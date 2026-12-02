@@ -49,3 +49,15 @@ Security of buttons and of requests from other people: [security](security.md). 
 - There is only one dispatcher; `stoner watchdog` offers to replace it if it gets stuck
 
 Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).
+
+## Codex App Server approvals in Telegram
+
+Use an installed Codex CLI (tested against 0.172.0) and a dedicated Telegram bot whose token only the operator controls. Open a private chat with that bot first. From a trusted terminal in the project directory, start a single Codex turn.
+
+```sh
+stoner codex-telegram --telegram-user <your-numeric-user-id> 'Review this change'
+```
+
+Enter the bot token at the hidden prompt. Keep this process running and use one process per bot. The existing Stoner listener uses its own bot. The command uses the project's effective Codex sandbox and requires user approvals.
+
+When Codex asks for a supported local shell command in this directory, the bot shows the full command with **Allow once** and either **Decline** or **Cancel**, according to the request. Pressing a button removes both buttons and marks the decision as sent. The card then shows the command result reported by Codex. The card expires after two minutes. The client declines requests it cannot present safely, including additional permissions, network and file approvals. A Telegram or App Server disconnect ends the turn. Existing terminal sessions continue using their own approval prompts.
