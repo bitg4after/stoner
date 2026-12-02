@@ -890,9 +890,118 @@ def _wait_notices(conn):
                         (remote.WAIT_SUBJECT,)).fetchall()
 
 
-def _codex_request(now, sid="s1", command="ls", **extra):
+def _codex_request(now, sid="s1", command="ls", turn_id="turn", **extra):
     return remote.handle_hook("codex", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash",
-                                        "turn_id": "turn", "tool_input": {"command": command}, **extra}, now)
+                                        "turn_id": turn_id, "tool_input": {"command": command}, **extra}, now)
+
+
+@pytest.mark.parametrize("command, turn_id, gap, expected", [
+    ("ls", "turn", 1, 1),
+    ("pwd", "turn", 1, 2),
+    ("ls", "next-turn", 1, 2),
+    ("ls", "turn", 10, 2),
+])
+def test_codex_worker_channel_notice_after_wait_reopens(codex_worker, command, turn_id, gap, expected):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0, tool_use_id="first")
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert len(ch.sent) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_use_id": "first"}, 104.0)
+    _codex_request(104.0 + gap, command=command, turn_id=turn_id, tool_use_id="retry")
+    remote.flush(conn, ch, 105.0 + gap, CHAT)
+    assert len(ch.sent) == expected
+    assert "Codex 승인 대기" in remote.pending(conn, 106.0 + gap)
+    assert not ch.buttons
+
+
+def test_codex_worker_new_parallel_request_posts_after_suppressed_reopen(codex_worker):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    remote.flush(conn, ch, 101.0, CHAT)
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    _codex_request(105.0)
+    _codex_request(107.0, command="pwd")
+    _codex_request(107.5, command="rg --files")
+    remote.flush(conn, ch, 108.0, CHAT)
+    assert len(ch.sent) == 2
+
+
+def test_codex_worker_other_request_delivery_does_not_suppress_retry(codex_worker, monkeypatch):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(ch, "reply", lambda *args: None)
+        remote.flush(conn, ch, 101.0, CHAT)
+    _codex_request(102.0, command="pwd")
+    remote.flush(conn, ch, 103.0, CHAT)
+    assert len(ch.sent) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    _codex_request(105.0)
+    remote.flush(conn, ch, 106.0, CHAT)
+    assert len(ch.sent) == 2
+
+
+@pytest.mark.parametrize("change_before_hook", [True, False])
+def test_codex_worker_notice_follows_changed_telegram_dm(codex_worker, change_before_hook):
+    conn, _ = codex_worker
+    old_dm, new_dm = ButtonChannel(), ButtonChannel()
+    _codex_request(100.0)
+    remote.flush(conn, old_dm, 101.0, CHAT)
+    assert len(old_dm.sent) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    if not change_before_hook:
+        _codex_request(105.0)
+    with conn:
+        store.set_setting(conn, "telegram_chat", "56")
+    if change_before_hook:
+        _codex_request(105.0)
+    remote.flush(conn, new_dm, 106.0, "56")
+    assert len(new_dm.sent) == 1
+
+
+@pytest.mark.parametrize("previous", ["queued", "restart", "failed", "no-message-id", "legacy"])
+def test_codex_worker_reopened_wait_posts_if_previous_delivery_unconfirmed(codex_worker, monkeypatch, previous):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    if previous == "restart":
+        remote.cancel_worker_notices(conn)  # listener startup discards notices that never reached the channel
+    elif previous in ("failed", "no-message-id"):
+        def unconfirmed_reply(*args):
+            if previous == "failed":
+                raise OSError("channel unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ch, "reply", unconfirmed_reply)
+            remote.flush(conn, ch, 101.0, CHAT)
+        assert conn.execute("SELECT state, sent_at FROM remote_ask").fetchone() == ("failed", None)
+    elif previous == "legacy":
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'done', sent_at = 101")  # no request or destination receipt
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    _codex_request(105.0)
+    remote.flush(conn, ch, 106.0, CHAT)
+    assert len(ch.sent) == 1
+
+
+@pytest.mark.parametrize("previous", ["legacy", "interrupted"])
+def test_codex_worker_retries_unconfirmed_send_in_same_wait(codex_worker, previous):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = ?", ("done" if previous == "legacy" else "posting",))
+    remote.cancel_worker_notices(conn)
+    _codex_request(102.0)
+    remote.flush(conn, ch, 103.0, CHAT)
+    assert len(ch.sent) == 1
 
 
 def test_codex_worker_short_wait_only_sends_channel_notice(codex_worker):
