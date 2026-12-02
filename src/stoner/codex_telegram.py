@@ -81,6 +81,13 @@ def negative_decision(choices):
     return None
 
 
+def _question_stop(reason):
+    # A server-request error can be interpreted as an empty answer by Codex.
+    return ApprovalError(
+        f"{reason} Stopped this turn. Review the prompt and start a new turn in interactive Codex."
+    )
+
+
 def question_text(value, limit, *, optional=False):
     return (
         isinstance(value, str) and len(value) <= limit
@@ -185,26 +192,22 @@ class Approvals:
         self.seen.add(request_id)
         params = request.get("params")
         preview = question_preview(params, thread, turn) if request.get("method") == QUESTION else None
-        if preview is None or len(self.pending) >= MAX_CARDS:
-            self._question_unavailable(request_id)
-            return
+        if preview is None:
+            raise _question_stop("Telegram does not support this Codex question.")
+        if len(self.pending) >= MAX_CARDS:
+            raise _question_stop("The Telegram card queue is full.")
         question_id, text, labels = preview
         token = secrets.token_urlsafe(18)
         buttons = [[(str(index + 1), f"cqi:{token}:{index}") for index, _ in enumerate(labels)]]
         posted = self._post(text, buttons)
         if posted is None:
-            self._question_unavailable(request_id)
-            return
+            raise _question_stop("Telegram could not deliver the question card.")
         message_id, deadline = posted
         self.pending[token] = Card(
             request_id, message_id, text, userrun.markup_of(buttons), deadline,
             None, params["itemId"], question_id, labels,
         )
         self.note("Telegram question card sent. Check the dedicated bot chat.")
-
-    def _question_unavailable(self, request_id):
-        self.note("This question could not be answered on Telegram. Use interactive Codex for unsupported questions.")
-        self.send({"id": request_id, "error": {"code": -32602, "message": "Question cannot be answered on Telegram"}})
 
     def _preview(self, request, thread, turn):
         params = request.get("params")
@@ -315,8 +318,8 @@ class Approvals:
             if self.clock() >= card.deadline:
                 del self.pending[token]
                 if card.question_id is not None:
-                    self._question_unavailable(card.request_id)
-                    self._edit(card, "⌛ Question expired")
+                    self._edit(card, "⌛ Question expired · turn stopped")
+                    raise _question_stop("The Telegram question card expired.")
                 else:
                     self.responded[card.request_id] = card
                     self._answer(card.request_id, card.negative)

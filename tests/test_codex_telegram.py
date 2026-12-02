@@ -426,21 +426,23 @@ def test_question_and_approval_have_distinct_responses(bridge):
 def test_question_lifecycle_never_supplies_an_answer(bridge, event):
     app, bot, sent, clock = bridge
     bot.fail = event == "failed_delivery"
-    app.offer_question(question(), "thread", "turn")
+    if event == "failed_delivery":
+        with pytest.raises(codex_telegram.ApprovalError, match="start a new turn in interactive Codex"):
+            app.offer_question(question(), "thread", "turn")
+    else:
+        app.offer_question(question(), "thread", "turn")
     if event == "resolved":
         app.resolved(42)
     elif event == "closed":
         app.close()
     elif event == "expired":
         clock[0] = 1000
-        app.expire()
+        with pytest.raises(codex_telegram.ApprovalError, match="start a new turn in interactive Codex"):
+            app.expire()
     if bot.cards:
         assert not app.click(bot.callback())
     assert app.next_deadline() is None
-    if event in ("expired", "failed_delivery"):
-        assert sent == [{"id": 42, "error": {"code": -32602, "message": "Question cannot be answered on Telegram"}}]
-    else:
-        assert sent == []
+    assert sent == []
 
 
 @pytest.mark.parametrize("params, details", [
@@ -459,9 +461,10 @@ def test_unsupported_question_is_not_exposed(bridge, params, details):
     req = question(**params)
     if details:
         req["params"]["questions"][0].update(details)
-    app.offer_question(req, "thread", "turn")
+    with pytest.raises(codex_telegram.ApprovalError, match="start a new turn in interactive Codex"):
+        app.offer_question(req, "thread", "turn")
     assert bot.cards == []
-    assert "result" not in sent[0]
+    assert sent == []
 
 
 def test_replacement_connection_does_not_accept_previous_card(bridge):
@@ -496,3 +499,94 @@ def test_plan_turn_routes_user_input(bridge):
     assert codex_telegram.run_turn(app, "Ask a question", read, print, plan=True) == 0
     assert sent[3]["params"]["collaborationMode"] == {"mode": "plan", "settings": {"model": "model"}}
     assert sent[4] == {"id": 42, "result": {"answers": {"color": {"answers": ["초록"]}}}}
+
+
+@pytest.mark.parametrize("event", ["unsupported", "expired", "failed_delivery"])
+def test_turn_failure_does_not_send_a_question_response_or_restart(bridge, event):
+    app, bot, sent, clock = bridge
+    request = question()
+    if event == "unsupported":
+        request["params"]["questions"][0]["isSecret"] = True
+    if event == "failed_delivery":
+        bot.fail = True
+    frames = iter([
+        {"id": "initialize", "result": {}},
+        {"id": "thread", "result": {"thread": {"id": "thread"}, "cwd": CWD,
+                                    "sandbox": {"type": "readOnly"}, "approvalPolicy": "on-request",
+                                    "approvalsReviewer": "user"}},
+        {"id": "turn", "result": {"turn": {"id": "turn"}}},
+        request,
+    ])
+
+    def read(_):
+        frame = next(frames, None)
+        if frame is not None:
+            return "rpc", frame
+        if event == "expired" and clock[0] == 0:
+            clock[0] = 1000
+            return "timeout", None
+        pytest.fail("client continued reading after the question failure")
+
+    with pytest.raises(codex_telegram.ApprovalError, match="start a new turn in interactive Codex"):
+        codex_telegram.run_turn(app, "Ask a question", read, print)
+
+    assert [frame["method"] for frame in sent] == ["initialize", "initialized", "thread/start", "turn/start"]
+    assert app.next_deadline() is None
+
+
+def test_private_stdio_terminates_without_answering_unsupported_question(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from threading import Event
+
+    script = tmp_path / "fake-codex"
+    script.write_text(f"#!{sys.executable}\n" + """
+import json
+from pathlib import Path
+import sys
+
+def read_id():
+    return json.loads(sys.stdin.readline())["id"]
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+send(id=read_id(), result={})
+sys.stdin.readline()
+send(id=read_id(), result={"thread": {"id": "thread"}, "cwd": str(Path.cwd()),
+                          "sandbox": {"type": "readOnly"}, "approvalPolicy": "on-request",
+                          "approvalsReviewer": "user"})
+send(id=read_id(), result={"turn": {"id": "turn"}})
+send(id=42, method="item/tool/requestUserInput", params={
+    "threadId": "thread", "turnId": "turn", "itemId": "question", "isBlocking": True,
+    "questions": [{"id": "secret", "isSecret": True}],
+})
+if reply := sys.stdin.readline():
+    Path("continued").write_text(reply)
+    send(method="turn/completed", params={"threadId": "thread",
+                                         "turn": {"id": "turn", "status": "completed"}})
+""")
+    script.chmod(0o700)
+    children = []
+    popen = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(codex_telegram.subprocess, "Popen", spawn)
+
+    class MockPollingBot(Bot):
+        def receive(self, cursor, timeout):
+            Event().wait(timeout)
+            return [], cursor
+
+    bot = MockPollingBot()
+    with pytest.raises(codex_telegram.ApprovalError, match="start a new turn in interactive Codex"):
+        codex_telegram._run_process(str(script), bot, "11", str(tmp_path.resolve()), "Task")
+
+    assert len(children) == 1
+    assert children[0].returncode is not None
+    assert not (tmp_path / "continued").exists()
+    assert bot.cards == []
