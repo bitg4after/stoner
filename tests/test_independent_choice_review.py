@@ -209,8 +209,9 @@ def test_dispatcher_attachment_uses_actual_request_chat(disp, monkeypatch):
     original = user_says(conn, 1, "original request", 95.0, chat="56")
     unrelated = user_says(conn, 2, "unrelated request", 96.0, chat="57")
     with conn:
-        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
-                     body="do the original request", now=97.0, reply_to=original)
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
+                               body="do the original request", now=97.0, reply_to=original)
+        mailbox.mark_delivered(conn, [handoff], "s1", "fake", 97.5)
     token = choice_token(conn)
     with conn:
         # A later write cannot change the request captured with the question.

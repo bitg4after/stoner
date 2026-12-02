@@ -448,14 +448,8 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     token = secrets.token_hex(8)
     request = owner = chat = None
     if kind == "choice" and not mode:
-        handoff = conn.execute(
-            "SELECT m.id FROM message m LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ?1 "
-            "AND d.delivered_at <= ?2 WHERE m.kind = 'handoff' AND m.to_type = 'session' AND m.to_value = ?1 "
-            "AND m.created_at <= ?2 ORDER BY d.delivered_at DESC, m.created_at DESC, m.rowid DESC LIMIT 1",
-            (sid, now),
-        ).fetchone()
-        if handoff:
-            request = handoff[0]
+        request = _choice_handoff(conn, sid, now)
+        if request:
             origin = _choice_origin(conn, {"choice_request": request, "created_at": now})
             if origin and origin[0] == "telegram":
                 channel, chat, user = origin
@@ -544,7 +538,8 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
         return token
     if ntype in ("elicitation_dialog", "agent_needs_input", "idle_prompt"):
         row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind = 'choice' "
-                           "AND created_at > ? ORDER BY created_at DESC LIMIT 1", (sid, now - ttl(conn))).fetchone()
+                           "AND created_at > ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                           (sid, now - ttl(conn))).fetchone()
         if row:
             conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row[0],))
             return row[0]
@@ -755,7 +750,7 @@ def _on_screen(row: dict, screen: str) -> bool:
         prompt = " ".join((row.get("full_summary") or row["summary"] or "").split())
         lines = [line.strip(" │┃|") for line in screen.splitlines()]
         numbered = [_NUMBERED_CHOICE.fullmatch(line) for line in lines]
-        # Use the last focused menu, keeping its prompt separate from scrollback.
+        # Keep the prompt separate from scrollback. For ordinary choices require the menu at the bottom.
         active = next((i for i in reversed(range(len(lines))) if numbered[i] and numbered[i][1]), None)
         if active is None or not prompt or not options:
             return False
@@ -765,6 +760,8 @@ def _on_screen(row: dict, screen: str) -> bool:
         end = active + 1
         while end < len(lines) and numbered[end]:
             end += 1
+        if _normal_choice(row) and any(line.strip("╰╯└┘─━ ") for line in lines[end:]):
+            return False
         menu = numbered[start:end]
         actual = [(m[2], " ".join(m[3].split())) for m in menu]
         expected = [(str(i), " ".join(label.split())) for i, label in enumerate(options, 1)]
@@ -862,8 +859,10 @@ def _moved_on(conn, row: dict) -> bool:
     예외는 그 대기가 바로 이 창의 것(키 wait_key 가 같고 창보다 먼저 열림)이고 세션이 살아 있을 때만:
     풀리지 않고 남은 앞 창의 대기나 끝난 세션은 근거가 되지 않음."""
     origin = row.get("origin_at") or row["created_at"]
-    r = conn.execute("SELECT last_seen_at, ended_at, continued_in FROM agent_session WHERE session_id = ?",
+    r = conn.execute("SELECT last_seen_at, ended_at, continued_in, last_prompt_at FROM agent_session WHERE session_id = ?",
                      (row["session_id"],)).fetchone()
+    if _normal_choice(row) and (_choice_closed(conn, row) or (r and (r[3] or 0) > origin)):
+        return True  # 보기 창: 다음 메뉴가 떴거나 사용자가 새 프롬프트를 보냄
     if r and (r[1] is not None and r[1] >= origin or r[2]):
         return True  # 창이 뜬 뒤 세션이 끝났거나 다른 세션으로 이어짐 (시간 허용치와 관계없이)
     if not (r and r[0] > origin + STALE_SLACK):
@@ -892,6 +891,49 @@ def compose_sent(row: dict) -> tuple[str, list]:
     return row.get("sent_text") or "", []
 
 
+def _choice_handoff(conn, sid: str, now: float) -> str | None:
+    """Return the current delivery's handoff ID, '' for unclear ownership, or None for local work."""
+    from stoner import mailbox
+
+    deliveries = conn.execute(
+        "SELECT m.id, m.state, d.delivered_at >= COALESCE(s.turn_ended_at, 0) "
+        "FROM delivery d JOIN message m ON m.id = d.message_id JOIN agent_session s USING (session_id) "
+        "WHERE d.session_id = ? AND d.status = 'delivered' AND d.delivered_at <= ? AND m.kind = 'handoff'",
+        (sid, now),
+    ).fetchall()
+    active = [mid for mid, state, current_turn in deliveries
+              if current_turn and state in ("submitted", "accepted", "working")]
+    if len(active) == 1:
+        return active[0]
+    if deliveries or any(m.kind == "handoff" and m.created_at <= now
+                         and m.state in ("submitted", "accepted", "working")
+                         for m in mailbox.pending_for(conn, sid, now)):
+        return ""
+    return None
+
+
+# Compare original questions only. A reissued token keeps its original timestamp.
+# rowid breaks ties when two records have the same hook timestamp.
+_NEWER_CHOICE = (
+    "SELECT 1 FROM remote_ask newer WHERE newer.session_id = remote_ask.session_id AND newer.kind = 'choice' "
+    "AND newer.mode IS NULL AND newer.origin_at IS NULL AND "
+    "(newer.created_at > COALESCE(remote_ask.origin_at, remote_ask.created_at) OR "
+    "(newer.created_at = COALESCE(remote_ask.origin_at, remote_ask.created_at) AND newer.rowid > remote_ask.rowid))"
+)
+
+
+def _choice_closed(conn, row: dict) -> bool:
+    """Check the captured handoff and the original question generation."""
+    request = row["choice_request"]
+    if request is not None and (not request or request != _choice_handoff(
+        conn, row["session_id"], row.get("origin_at") or row["created_at"],
+    )):
+        return True
+    return conn.execute(
+        f"SELECT 1 FROM remote_ask WHERE token = ? AND EXISTS ({_NEWER_CHOICE})", (row["token"],),
+    ).fetchone() is not None
+
+
 def _choice_origin(conn, row: dict, attachment: str | None = None) -> tuple[str, str, str] | None:
     """Find the channel identity behind the handoff, before looking at the attachment reply."""
     from stoner import ingress, mailbox
@@ -917,7 +959,8 @@ def _choice_origin(conn, row: dict, attachment: str | None = None) -> tuple[str,
             mid = verified[1] if verified else reply_to
         return None
 
-    return source(row["choice_request"] or attachment)
+    request = row["choice_request"]
+    return source(attachment if request is None else request)
 
 
 def _normal_choice(row: dict) -> bool:
@@ -940,6 +983,8 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
         return
     telegram_choice = _normal_choice(row) and ch.name == "telegram"
     if _normal_choice(row):
+        if _choice_closed(conn, row):
+            return
         origin = _choice_origin(conn, row, row["ask_msg"]) if not row["choice_author"] else None
         owner = row["choice_author"]
         if owner:
@@ -965,7 +1010,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             with conn:
                 claimed = conn.execute(
                     "UPDATE remote_ask SET state = 'posting', sent_at = ?, thread_ref = ?, choice_author = ? "
-                    "WHERE token = ? AND state = ? AND ask_msg IS ?",
+                    f"WHERE token = ? AND state = ? AND ask_msg IS ? AND NOT EXISTS ({_NEWER_CHOICE})",
                     (now, thread_ref, owner, row["token"], row["state"], row["ask_msg"]),
                 ).rowcount
             if not claimed:
@@ -1126,12 +1171,15 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                                  (now, row["forward_msg"], now))
             continue
         if row["ask_msg"] is not None:
-            if _normal_choice(row):
+            if getattr(ch, "send_buttons", None):
                 sent = conn.execute("SELECT channel, thread_ref FROM outbound WHERE message_id = ? AND status = 'sent'",
                                     (row["ask_msg"],)).fetchone()
                 if sent and sent[1]:
-                    origin = _choice_origin(conn, row, row["ask_msg"])
-                    if ch.name == (origin[0] if origin else sent[0]):
+                    channel = sent[0]
+                    if _normal_choice(row):
+                        origin = _choice_origin(conn, row, row["ask_msg"])
+                        channel = origin[0] if origin else channel
+                    if ch.name == channel and not _moved_on(conn, row) and now - row["created_at"] < ttl(conn):
                         post(conn, ch, row, sent[1], now, log)
             continue
         picked = conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (row["forward_msg"],)).fetchone()
@@ -1437,7 +1485,8 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise ValueError(t("{token}: 세션 터미널을 몰라 버튼을 줄 수 없음 — 컴퓨터에서 확인", token=token))
     if not _open_on_screen(conn, row):
         raise Closed(t("{token}: 화면에 그 창이 없음", token=token))
-    if not conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ? AND state = ?",
+    current = f" AND NOT EXISTS ({_NEWER_CHOICE})" if _normal_choice(row) else ""
+    if not conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ? AND state = ?" + current,
                         (token, row["state"])).rowcount:
         raise Closed(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     new = secrets.token_hex(8)
@@ -1499,8 +1548,7 @@ def pending(conn, now: float, thread_ref: str | None = None, author: str | None 
                 if (row["ask_msg"] or row["choice_request"] or len(allowed) != 1
                         or (row["thread_ref"] and row["thread_ref"] != thread_ref)):
                     continue
-            if conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? AND kind = 'choice' "
-                            "AND mode IS NULL AND created_at > ?", (row["session_id"], row["created_at"])).fetchone():
+            if _choice_closed(conn, row):
                 continue
         if row["session_id"] in seen:
             continue
@@ -1649,7 +1697,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
         return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
     if durable_choice:
         # A result rollback must not make the original button usable again.
-        if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = 'sent'",
+        if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = 'sent' "
+                            f"AND NOT EXISTS ({_NEWER_CHOICE})",
                             (token,)).rowcount:
             return t("이미 처리됐거나 만료됨"), None
         conn.commit()
@@ -1734,6 +1783,8 @@ def attach_asks(conn, message_id: str, tokens, to_type: str, now: float | None =
             raise ValueError(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
         if rows[0]["state"] == "forwarded":
             row = rows[0]
+            if _normal_choice(row) and _choice_closed(conn, row):
+                raise Closed(t("이미 처리됐거나 만료됨"))
             unattached = " AND ask_msg IS NULL" if _normal_choice(row) else ""
             if not conn.execute("UPDATE remote_ask SET ask_msg = ? WHERE token = ? AND state = 'forwarded'" + unattached,
                                 (message_id, token)).rowcount:
