@@ -25,7 +25,7 @@ def env(monkeypatch):
     monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
     monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
     screen = {"text": None}
-    monkeypatch.setattr(watchdog, "locate_surface", lambda s: "surf" if screen["text"] else None)
+    monkeypatch.setattr(watchdog, "locate_surface", lambda s, **_: "surf" if screen["text"] else None)
     monkeypatch.setattr(watchdog, "screen", lambda s: screen["text"])
     spawned, launches = [], []
 

@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from stoner import store
+from stoner import store, timing
 
 PATH_KEYS = {"cwd", "workdir", "path", "file_path", "notebook_path", "new_cwd", "old_cwd"}
 ABS_PATH_RE = re.compile(r"(?:(?<=\s)|(?<=^)|(?<=[='\"(]))(~/|/Users/|/private/|/tmp/|/Volumes/)[^\s'\"`;|&<>()]*")
@@ -203,11 +203,12 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
     event = payload.get("hook_event_name", "")
     if event == "PreToolUse" and agent == "codex":
         # Check mail before a potentially long command. Leave tool permissions and wait state to their own hooks.
-        conn = store.connect()
+        with timing.measure("db_open"):
+            conn = store.connect()
         try:
             if not _may_have_mail(conn, session_id, now):
                 return None
-            with conn:
+            with timing.measure("db_transaction"), conn:
                 conn.execute("BEGIN IMMEDIATE")
                 context = _deliver_mail(conn, session_id, now)
             if context:
@@ -219,10 +220,12 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
     if event == "PreToolUse":  # 도구 제한 판정만 (기록은 PostToolUse 에서)
         from stoner import guard
         return guard.check(payload)
-    roots = {r for r in (worktree_root(p) for p in candidate_paths(payload)) if r}
-    worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
-    conn = store.connect()
-    with conn:
+    with timing.measure("worktree_paths"):
+        roots = {r for r in (worktree_root(p) for p in candidate_paths(payload)) if r}
+        worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
+    with timing.measure("db_open"):
+        conn = store.connect()
+    with timing.measure("db_transaction"), conn:
         state = store.session_state(conn, session_id)
         if state is None:
             from stoner import agents
@@ -247,12 +250,13 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             from stoner import agents
             store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)),
                                    os.environ.get("CMUX_SURFACE_ID") or None)
-        store.touch_session(conn, session_id, now, prompt=event == "UserPromptSubmit", ended=event == "SessionEnd",
-                            turn_end=event in TURN_END_EVENTS,
-                            socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
-                            # cmux 안에서 뜬 에이전트의 surface. top 의 cmux 이동에 씀 (물려받은 값일 수 있어 알림은 adapters.cmux_surface_of)
-                            cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
-        store.touch_worktrees(conn, session_id, roots, now, worked)
+        with timing.measure("db_session_touch"):
+            store.touch_session(conn, session_id, now, prompt=event == "UserPromptSubmit", ended=event == "SessionEnd",
+                                turn_end=event in TURN_END_EVENTS,
+                                socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
+                                # top 의 cmux 이동에 씀 (알림은 adapters.cmux_surface_of)
+                                cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
+            store.touch_worktrees(conn, session_id, roots, now, worked)
         for url in created_prs(payload):
             conn.execute("INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)", (session_id, url, now))
         if event in ("UserPromptSubmit", "SessionEnd"):
@@ -275,14 +279,16 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             context.append(shared.text("hook.codex_session", session_id=session_id))
         if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (notice := _update_notice(conn, now)):
             context.append(notice)
-        if event in INJECT_EVENTS.get(agent, ()) and _may_have_mail(conn, session_id, now):
-            if mail := _deliver_mail(conn, session_id, now):
-                context.append(mail)
+        if event in INJECT_EVENTS.get(agent, ()):
+            with timing.measure("mailbox"):
+                if _may_have_mail(conn, session_id, now) and (mail := _deliver_mail(conn, session_id, now)):
+                    context.append(mail)
     # 사용자가 답함 → 옮긴 탭 되돌림 (Rust stoner-hook 은 기록이 있으면 여기로 넘김). 기록이 있을 때만 waittab 을 불러옴 (hot path)
     if event in WAIT_CLEAR_EVENTS and conn.execute(
             f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({WAIT_PENDING_SQL})", (session_id,)).fetchone():
-        from stoner import waittab
-        waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"))
+        with timing.measure("waittab_clear"):
+            from stoner import waittab
+            waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"))
     if agent == "codex" and event == "Stop":
         from stoner import adapters
         adapters.codex_turn_end(conn, session_id, payload, now)
@@ -298,13 +304,15 @@ def main(agent: str) -> None:
         sys.exit(0)
     started = time.monotonic()
     try:
-        payload = json.loads(sys.stdin.read() or "{}")
-        output = handle(agent, payload, time.time())
-        if output:
-            print(output)
+        with timing.capture() as timings:
+            with timing.measure("read_payload"):
+                payload = json.loads(sys.stdin.read() or "{}")
+            output = handle(agent, payload, time.time())
+            if output:
+                print(output)
         if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
             from stoner import incident
-            incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms})
+            incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms}, timings=timings)
     except Exception:
         import traceback
         from stoner import incident

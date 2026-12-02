@@ -214,6 +214,8 @@ def test_manage_without_command_notifies_once(conn):
 
 
 def test_manage_spawns_and_succession(conn, monkeypatch):
+    from stoner import agents
+
     ch = FakeChannel()
     spawned = []
     monkeypatch.setattr(ingress, "spawn", lambda tpl, sid, cwd, prompt=None:spawned.append(sid))
@@ -221,7 +223,10 @@ def test_manage_spawns_and_succession(conn, monkeypatch):
         store.set_setting(conn, "dispatcher_command", "true {session_id}")
     (_, r), = ingest(conn, ch, msg(1, "할 일"))
     state = ingress.ManageState()
-    ingress.manage(conn, ch, 200.0, state, log=lambda *_: None)
+    live = agents.LiveSessionSnapshot()
+    before_spawn = live.pids
+    ingress.manage(conn, ch, 200.0, state, live=live, log=lambda *_: None)
+    assert live.pids is not before_spawn
     assert len(spawned) == 1
     new = spawned[0]
     assert conn.execute("SELECT to_type, to_value FROM message WHERE id = ?", (r.message_id,)).fetchone() == \
@@ -356,6 +361,33 @@ def test_manage_live_dispatcher_readdresses_and_nudges(conn, monkeypatch):
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC, state, log=lambda *_: None)
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC + 5, state, log=lambda *_: None)
     assert nudged == ["disp"]
+
+
+def test_idle_manage_and_watch_leave_sqlite_read_only(conn):
+    from stoner import watchdog
+
+    ch = FakeChannel()
+    now = 1_800_000_000.0
+    _make_live(conn, "disp")
+    with conn:
+        ingress.assign(conn, "disp", now)
+        conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('old', ?)", (now - 8 * 86400,))
+        conn.execute("INSERT INTO watchdog (kind, ref, since) VALUES ('stall', 'old', ?)", (now - 2 * watchdog.WINDOW - 1,))
+    state = ingress.ManageState()
+    ingress.manage(conn, ch, now, state)
+    ingress.watch(conn, ch, now)
+    assert conn.execute("SELECT COUNT(*) FROM spawned_session").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone() == (0,)
+
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        ingress.manage(conn, ch, now + 1, state)
+        ingress.watch(conn, ch, now + 1)
+    finally:
+        conn.set_trace_callback(None)
+    assert statements
+    assert all(sql.startswith("SELECT ") for sql in statements)
 
 
 def _moved_dispatcher(conn, waiter_until=None, last_seen=10.0):
@@ -809,6 +841,55 @@ def test_listen_runs_only_once(conn):
         ingress.release_lock()
     ingress.acquire_lock()  # 풀린 뒤에는 다시 잡힘
     ingress.release_lock()
+
+
+def test_listener_reuses_live_lookup_and_refreshes_next_round(conn, monkeypatch):
+    from threading import Event
+
+    from stoner import agents, channels
+
+    scans = []
+    snapshots = []
+    before_first_use = []
+    monkeypatch.setattr(channels, "get", lambda *_: FakeChannel())
+
+    def scan():
+        snapshot = agents.LiveSessions({}, set())
+        scans.append(snapshot)
+        return snapshot
+
+    def manage(_conn, _ch, _now, _state, *, live):
+        before_first_use.append(len(scans))
+        _ = live.pids
+
+    def use_live(_conn, _ch, _now, *, live):
+        snapshots.append((live, live.pids))
+
+    monkeypatch.setattr(agents, "live_sessions", scan)
+    monkeypatch.setattr(ingress, "manage", manage)
+    monkeypatch.setattr(ingress, "watch", use_live)
+    monkeypatch.setattr(ingress, "account_watch", lambda *_, **kw: None)
+    monkeypatch.setattr(ingress, "remote_flush", use_live)
+    for name in ("settings_watch", "run_flush", "flush_outbound", "flush_peer", "flush_net",
+                 "sync_reactions", "rotate_token", "bug_flush"):
+        monkeypatch.setattr(ingress, name, lambda *_: None)
+    stop = Event()
+    wake = Event()
+    completed = []
+
+    def wait(_timeout):
+        completed.append(True)
+        if len(completed) == 2:
+            stop.set()
+
+    monkeypatch.setattr(wake, "wait", wait)
+    ingress._manage_loop("telegram", stop, wake)
+    assert before_first_use == [0, 1] and len(scans) == 2
+    assert len(snapshots) == 4
+    for first, second, scan in ((snapshots[0], snapshots[1], scans[0]), (snapshots[2], snapshots[3], scans[1])):
+        assert first[0] is second[0]
+        assert first[1] is second[1] is scan.pids
+    assert snapshots[0][0] is not snapshots[2][0]
 
 
 def test_role_set_refuses_when_live_dispatcher_and_force_tells_old(conn, monkeypatch, capsys):

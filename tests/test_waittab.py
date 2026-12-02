@@ -10,6 +10,10 @@ SID = "s" * 8 + "-0000-0000-0000-000000000001"
 NOW = 1_800_000_000.0
 
 
+def cmux_command(args):
+    return args[4:] if args[1:4] == ["--json", "--id-format", "both"] else args[1:]
+
+
 class FakeCmux:
     """cmux tree·move-surface·move-tab-to-new-workspace·rename-tab·close-workspace 와
     레인용 new-workspace·rename-workspace·workspace-action pin·new-surface 만 흉내 냄."""
@@ -18,6 +22,7 @@ class FakeCmux:
         self.ws = {wid: {"title": title, "surfaces": surfaces, "pinned": False} for wid, (title, surfaces) in workspaces.items()}
         self.selected = selected
         self.calls: list[list[str]] = []
+        self.tree_reads = 0
         self.n = 0
 
     def tree(self) -> str:
@@ -36,8 +41,9 @@ class FakeCmux:
 
     def run(self, args, timeout=None, env=None):
         assert args[0] == "cmux"
-        cmd = args[1:]
-        if cmd[:4] == ["--json", "--id-format", "both", "tree"]:
+        cmd = cmux_command(args)
+        if cmd[0] == "tree":
+            self.tree_reads += 1
             return self.tree()
         self.calls.append(cmd)
         opt = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd) - 1) if cmd[i].startswith("--")}
@@ -47,6 +53,8 @@ class FakeCmux:
             target.insert(int(opt.get("--index", len(target))), s)
             if opt.get("--focus") == "true":
                 _viewing(self, opt["--workspace"], s["id"])
+            if args[1] == "--json":
+                return json.dumps({"surface_id": s["id"], "workspace_id": opt["--workspace"]})
         elif cmd[0] == "move-tab-to-new-workspace":
             self.n += 1
             self.ws[f"new{self.n}"] = {"title": opt["--title"], "surfaces": [self._take(opt["--surface"])], "pinned": False}
@@ -455,7 +463,7 @@ def test_failed_restore_is_retried_on_next_hook(conn, monkeypatch):
     broken = {"on": True}
 
     def flaky(args, timeout=None, env=None):
-        if broken["on"] and args[1] == "move-surface":
+        if broken["on"] and cmux_command(args)[0] == "move-surface":
             return None  # cmux 시간 초과 등
         return real_run(args, timeout, env)
     monkeypatch.setattr(waittab, "run", flaky)
@@ -475,7 +483,7 @@ def test_restore_gives_up_after_tries(conn, monkeypatch):
     use_cmux(monkeypatch, fake)
     waittab.mark(conn, SID, "permission", NOW)
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None:
-                        None if args[1] == "move-surface" else fake.run(args, timeout, env))
+                        None if cmux_command(args)[0] == "move-surface" else fake.run(args, timeout, env))
     for i in range(5):
         waittab.clear(conn, SID, NOW + 1 + i, event="Stop")
     assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (waittab.RESTORE_TRIES,)
@@ -490,7 +498,7 @@ def test_restore_without_index_when_index_is_gone(conn, monkeypatch):
     real_run = fake.run
 
     def strict(args, timeout=None, env=None):
-        if args[1] == "move-surface" and "--index" in args and int(args[args.index("--index") + 1]) > len(fake.ws["W"]["surfaces"]):
+        if cmux_command(args)[0] == "move-surface" and "--index" in args and int(args[args.index("--index") + 1]) > len(fake.ws["W"]["surfaces"]):
             return None
         return real_run(args, timeout, env)
     monkeypatch.setattr(waittab, "run", strict)
@@ -531,11 +539,34 @@ def test_cmux_restore_preserves_a_user_switch_after_the_tree_read(conn, monkeypa
 
     monkeypatch.setattr(fake, "tree", switch_after_snapshot)
     fake.calls.clear()
+    tree_reads = fake.tree_reads
     waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
     assert titles(fake, "W") == ["S0", "S1"]
     assert fake.selected == "OTHER"
     assert fake.ws["OTHER"]["surfaces"][0]["selected_in_pane"]
     assert fake.calls == [["move-surface", "--surface", "S1", "--workspace", "W", "--index", "1", "--focus", "false"]]
+    assert fake.tree_reads - tree_reads == 1
+
+
+@pytest.mark.parametrize("reply", ["OK", '{"surface_id":"S1","workspace_id":"WAIT"}'])
+def test_restore_checks_tree_when_move_reply_does_not_confirm_destination(conn, monkeypatch, reply):
+    fake = FakeCmux({
+        "W": ("original", [{"id": "S0"}, {"id": "S1"}]),
+        "WAIT": ("stoner-wait", [{"id": "A"}]),
+    })
+    use_cmux(monkeypatch, fake)
+    waittab.mark(conn, SID, "permission", NOW)
+
+    def uncertain(args, timeout=None, env=None):
+        result = fake.run(args, timeout, env)
+        return reply if cmux_command(args)[0] == "move-surface" else result
+
+    monkeypatch.setattr(waittab, "run", uncertain)
+    tree_reads = fake.tree_reads
+    waittab.clear(conn, SID, NOW + 1, event="PostToolUse")
+    assert fake.tree_reads - tree_reads == 2
+    assert titles(fake, "W") == ["S0", "S1"]
+    assert conn.execute("SELECT restore_failures FROM session_wait").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])

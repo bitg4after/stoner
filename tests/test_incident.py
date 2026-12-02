@@ -93,8 +93,11 @@ def test_timer_stages(conn, monkeypatch):
     with incident.Timer("listen-manage", conn) as tm:
         tm.stage("manage")
         tm.stage("watch")
+        tm.timings["proc_cmux"] = 5100
     [rec] = lines()
     assert rec["stage"] == "watch" and rec["ms"] == 7000 and "manage=1000 watch=6000" == rec["msg"]
+    assert rec["timings_ms"] == {"proc_cmux": 5100}
+    assert "proc_cmux=5100" in incident.list_text(verbose=True)
 
 
 def test_rotation(monkeypatch):
@@ -172,6 +175,7 @@ def test_hook_main_records_slow(monkeypatch):
         hook.main("claude")
     [rec] = lines()
     assert rec["kind"] == "slow" and rec["where"] == "hook" and rec["stage"] == "Stop"
+    assert set(rec["timings_ms"]) == {"thread_cpu", "read_payload"}
 
 
 def test_mcp_tool_error_recorded(monkeypatch):

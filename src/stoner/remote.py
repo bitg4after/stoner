@@ -904,12 +904,12 @@ def forward_text(conn, row: dict, channel: str) -> str:
     return "\n".join(lines)
 
 
-def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None) -> None:
+def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, live=None) -> None:
     """보낼 차례인 것을 dispatcher 에 넘기거나 채널로 보내고, 만료·컴퓨터에서 처리된 것은 버튼을 내림."""
     disp = None
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
-        disp = live_dispatcher(conn)
+        disp = live_dispatcher(conn, live)
     for row in _rows(conn, "state = 'forwarded' AND mode IS NOT ?", (CODEX_WORKER,)):
         if _away_deferred(row):  # 예전 버전이 dispatcher 에 넘긴 것: 답할 길이 없음 → 닫고 넘긴 메시지도 만료
             with conn:

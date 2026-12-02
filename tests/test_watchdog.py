@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from stoner import adapters, hook, ingress, mailbox, store, watchdog
+from stoner import adapters, agents, hook, ingress, mailbox, store, watchdog
 
 
 @pytest.fixture
@@ -16,7 +16,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(watchdog, "cmux_paste", lambda s, text: calls["paste"].append(s) or True)
     monkeypatch.setattr(watchdog, "cmux_unhibernate", lambda s: calls["unhibernate"].append(s) or True)
     monkeypatch.setattr(watchdog, "screen", lambda s: calls["screen"])
-    monkeypatch.setattr(watchdog, "locate_surface", lambda s: calls["surface"])
+    monkeypatch.setattr(watchdog, "locate_surface", lambda s, **_: calls["surface"])
     calls.update({"orca": None, "orca_screen": "", "orca_typed": []})
     monkeypatch.setattr(watchdog, "orca_term", lambda s: calls["orca"] and adapters.Term("orca", calls["orca"]))
     monkeypatch.setattr(watchdog, "orca_screen", lambda term: calls["orca_screen"])
@@ -46,6 +46,34 @@ def send(conn, to, now, sender="disp", kind="handoff"):
 
 def check(conn, now):
     return watchdog.check(conn, now)
+
+
+def test_check_reuses_surface_lookups_only_within_one_round(monkeypatch):
+    pids = {"s1": 101, "s2": 102}
+    tree_calls, tty_calls, screen_calls, notices = [], [], [], []
+    live = agents.LiveSessions(pids, {"claude"})
+
+    def surfaces():
+        tree_calls.append(True)
+        return [{"tty": f"tty{pid}", "id": sid} for sid, pid in pids.items()]
+
+    monkeypatch.setattr(watchdog, "cmux_surfaces", surfaces)
+    monkeypatch.setattr(watchdog, "tty_of", lambda pid: tty_calls.append(pid) or f"tty{pid}")
+    monkeypatch.setattr(watchdog, "screen", lambda surface: screen_calls.append(surface) or "❯ ")
+    monkeypatch.setattr(adapters, "cmux_message", lambda surface, _: notices.append(surface) or True)
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda *_: True)
+    conn = store.connect()
+    for sid, pid in pids.items():
+        with conn:
+            store.insert_session(conn, sid, "claude", None, "cmux", "/tmp", pid, 10.0)
+        send(conn, sid, 100.0)
+
+    for now in (105.0, 110.0):
+        assert watchdog.check(conn, now, live=live) == []
+
+    assert len(tree_calls) == 2
+    assert tty_calls == [101, 102, 101, 102]
+    assert screen_calls == notices == ["s1", "s2", "s1", "s2"]
 
 
 def test_waiter_clears_its_mark_when_time_runs_out(conn):
@@ -98,13 +126,15 @@ def test_idle_session_without_waiter_is_woken_twice_then_alerted_once(conn, call
     assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 0
 
 
-def test_busy_session_is_not_judged(conn, calls):
+def test_busy_session_is_not_judged(conn, calls, monkeypatch):
     session(conn, "s1", surface="SURF")
     calls["surface"] = "SURF"
     send(conn, "s1", 100.0)
     with conn:
         conn.execute("UPDATE agent_session SET last_seen_at = 98 WHERE session_id = 's1'")
-    assert check(conn, 130.0) == [] and calls["cmux"] == []  # 최근 hook 활동 → 다음 hook 에서 받음
+    with monkeypatch.context() as mp:
+        mp.setattr(watchdog, "locate_surface", lambda *a, **kw: pytest.fail("recent hook activity already indicates busy"))
+        assert check(conn, 130.0) == [] and calls["cmux"] == []
     calls["screen"] = "✻ Thinking… (esc to interrupt)"
     assert check(conn, 300.0) == [] and calls["cmux"] == []  # 오래 생각 중이어도 화면이 작업 중
     calls["screen"] = "❯ "

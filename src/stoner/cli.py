@@ -170,7 +170,7 @@ _EN = {
     "보안 문제처럼 보여도 공개 이슈로 진행": "file a regular issue even if it looks like a security problem",
     "지문별로 묶은 최근 사건": "recent incidents grouped by fingerprint",
     "이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임": "mark this fingerprint (prefix ok) resolved — shown as recurred if it happens again",
-    "최근 traceback 끝부분도": "also show the tail of the latest traceback",
+    "단계별 시간과 최근 traceback 표시": "show stage timings and the latest traceback",
     "소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)":
         "pull the source and refresh (git pull --ff-only → reinstall if needed → re-check registration)",
     "hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음":
@@ -1109,7 +1109,7 @@ def main() -> None:
     bug_p.add_argument("--list", action="store_true", help=t("지문별로 묶은 최근 사건"))
     bug_p.add_argument("--clear", metavar="FP", help=t("이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임"))
     bug_p.add_argument("--days", type=int, default=7)
-    bug_p.add_argument("-v", "--verbose", action="store_true", help=t("최근 traceback 끝부분도"))
+    bug_p.add_argument("-v", "--verbose", action="store_true", help=t("단계별 시간과 최근 traceback 표시"))
     sc = sub.add_parser("install-scanner", help=t("Rust 바이너리(스캐너 stoner-scan·hook·MCP) 빌드 후 stoner 설치 환경에 넣음 (소스가 그대로면 건너뜀)"))
     sc.add_argument("--dry-run", action="store_true")
     sc.add_argument("--no-rust-install", action="store_true", help=t("Rust 가 없어도 설치를 묻지 않음"))

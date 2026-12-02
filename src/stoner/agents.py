@@ -2,7 +2,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 
 from stoner.proc import run
@@ -181,6 +181,25 @@ def live_sessions() -> LiveSessions:
             pids.update(found)
             known.add(agent)
     return LiveSessions(pids, known)
+
+
+class LiveSessionSnapshot:
+    """Collect process state on first use and reuse it within one listener round."""
+
+    @cached_property
+    def _live(self) -> LiveSessions:
+        return live_sessions()
+
+    @property
+    def pids(self) -> dict[str, int]:
+        return self._live.pids
+
+    @property
+    def agents(self) -> set[str]:
+        return self._live.agents
+
+    def invalidate(self) -> None:
+        self.__dict__.pop("_live", None)
 
 
 def _first_cwd(path: Path, max_lines: int = 20) -> str | None:
