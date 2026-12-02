@@ -3,7 +3,7 @@ from threading import Barrier
 
 import pytest
 
-from stoner import ingress, remote, store
+from stoner import hook, ingress, mailbox, remote, store
 from tests.test_remote import (
     ButtonChannel, CHAT, ch_ext, choice_token, disp, disp_cli, env, press,
     state, user_says, _all_sessions_from_channel, command,
@@ -202,31 +202,40 @@ def test_result_rollback_after_key_does_not_allow_another_key(env):
     assert len(calls["keys"]) == 1
 
 
-def test_dispatcher_attachment_uses_actual_request_chat(disp, monkeypatch):
-    from stoner import mailbox
-
+def test_launched_worker_attachment_uses_actual_request_chat(disp, monkeypatch, tmp_path):
     conn, calls = disp
-    original = user_says(conn, 1, "original request", 95.0, chat="56")
-    unrelated = user_says(conn, 2, "unrelated request", 96.0, chat="57")
+    original = user_says(conn, 1, "original request", 80.0, chat="56")
+    unrelated = user_says(conn, 2, "unrelated request", 81.0, chat="57")
     with conn:
-        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
-                               body="do the original request", now=97.0, reply_to=original)
-        mailbox.mark_delivered(conn, [handoff], "s1", "fake", 97.5)
-    token = choice_token(conn)
+        store.set_setting(conn, "dispatcher_command", "preset:tmux")
+    monkeypatch.setenv("STONER_ROOT", str(tmp_path))
+    spawned = []
+    monkeypatch.setattr(ingress, "spawn", lambda _, sid, cwd, prompt, **opts: spawned.append((sid, cwd, prompt)))
+    handoff, _ = ingress.handoff_new(conn, "disp", "", "do the original request", 82.0, refs=(f"#{original}",))
+    (sid, cwd, prompt), = spawned
+    assert handoff in hook.handle("claude", {"session_id": sid, "hook_event_name": "SessionStart", "cwd": cwd}, 83.0)
+    hook.handle("claude", {"session_id": sid, "hook_event_name": "UserPromptSubmit", "prompt": prompt, "cwd": cwd}, 84.0)
     with conn:
-        # A later write cannot change the request captured with the question.
-        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
-                     body="update a separate request", now=98.0, reply_to=unrelated)
+        conn.execute("UPDATE agent_session SET cmux_surface = 'SURF' WHERE session_id = ?", (sid,))
+        later = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=sid,
+                             body="update a separate request", now=85.0, refs=(f"#{unrelated}",))
+    assert later in hook.handle("claude", {"session_id": sid, "hook_event_name": "PostToolUse", "cwd": cwd}, 86.0)
+
+    token = choice_token(conn, session_id=sid)
     channel = ButtonChannel()
     remote.flush(conn, channel, 107.0, CHAT)
     with monkeypatch.context() as context:
         context.setattr(remote.time, "time", lambda: 108.0)
         disp_cli(monkeypatch, "send", "Choose", "--reply", unrelated, "--ask", token)
-    assert ingress.flush_outbound(conn, channel, 109.0) == 1
-    chat, = conn.execute("SELECT thread_ref FROM remote_ask WHERE token = ?", (token,)).fetchone()
-    assert chat == "56"
-    toast, _ = remote.answer_button(conn, chat, f"{chat}:{channel._next}", f"ra:{token}:1", 110.0, "slack:111")
+    assert ingress.flush_outbound(conn, channel, 109.0) == 2  # launch report and dispatcher reply
+    chat, ext = conn.execute("SELECT thread_ref, external_id FROM remote_ask WHERE token = ?", (token,)).fetchone()
+    assert chat == "56" and ext == f"56:{channel._next}"
+    assert channel.buttons
+    calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
+    toast, _ = remote.answer_button(conn, chat, ext, f"ra:{token}:1", 110.0, "slack:111")
     assert toast == "다른 대화의 버튼" and not calls["keys"]
+    press(conn, channel, f"ra:{token}:1", ext, 111.0, chat=chat)
+    assert state(conn, token) == "done" and len(calls["keys"]) == 1
 
 
 @pytest.mark.parametrize("question_count, multi_select", [(2, False), (1, True)])

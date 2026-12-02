@@ -356,6 +356,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
+    if agent == "claude" && event == "UserPromptSubmit" {
+        return Err(Fail::Delegate); // Python checks the managed launch prompt before recording its handoff.
+    }
     if agent == "codex" && event == "Stop" {
         return Err(Fail::Delegate); // Codex 깨우기 대기 기록 (hook.py, adapters.codex_queue)
     }
@@ -496,10 +499,19 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             params![session_id, url, now],
         )?;
     }
-    if event == "UserPromptSubmit" || event == "SessionEnd" {
+    if event == "UserPromptSubmit"
+        || event == "SessionEnd"
+        || (agent == "claude" && event == "SessionStart")
+    {
         tx.execute(
             "UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL WHERE session_id = ?",
             [session_id],
+        )?;
+    }
+    if agent == "claude" && (event == "SessionStart" || TURN_END_EVENTS.contains(&event)) {
+        tx.execute(
+            "UPDATE agent_session SET choice_turn_request = NULL, claude_stop_pending = ? WHERE session_id = ?",
+            params![event == "Stop", session_id],
         )?;
     }
     let mut context: Vec<String> = vec![];

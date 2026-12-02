@@ -241,3 +241,21 @@ def test_merge_upgrades_old_python_commands_and_remove_knows_both(tmp_path, monk
     assert merge(old, "claude", ["PostToolUse"], True) == []
     assert set(hooks_install.remove(old, "claude")) == {"PostToolUse", "Stop", "PermissionRequest", "Notification", "StopFailure"}
     assert old == {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}
+
+
+def test_claude_turn_boundaries_upgrade_to_synchronous_hooks():
+    from stoner import hooks_install
+
+    events = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"]
+    config = {}
+    merge(config, "claude", events, use_async=True)
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        registered, = hooks_install._find(config["hooks"][event], "hook", "claude")
+        assert not registered.get("async")
+        registered["async"] = True  # previous installation
+
+    assert set(merge(config, "claude", events, use_async=True)) == {"SessionStart", "UserPromptSubmit", "Stop"}
+    assert not merge(config, "claude", events, use_async=True)
+    assert config["hooks"]["PostToolUse"][0]["hooks"][0]["async"] is True
+    waiter, = hooks_install._find(config["hooks"]["Stop"], "hook-wait", "claude")
+    assert waiter["asyncRewake"] is True

@@ -451,7 +451,9 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
         request = _choice_handoff(conn, sid, now)
         if request:
             origin = _choice_origin(conn, {"choice_request": request, "created_at": now})
-            if origin and origin[0] == "telegram":
+            if not origin:
+                request = ""
+            elif origin[0] == "telegram":
                 channel, chat, user = origin
                 owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
@@ -892,22 +894,23 @@ def compose_sent(row: dict) -> tuple[str, list]:
 
 
 def _choice_handoff(conn, sid: str, now: float) -> str | None:
-    """Return the current delivery's handoff ID, '' for unclear ownership, or None for local work."""
+    """Return the turn's recorded handoff, '' for unclear ownership, or None with no handoff."""
     from stoner import mailbox
 
-    deliveries = conn.execute(
-        "SELECT m.id, m.state, d.delivered_at >= COALESCE(s.turn_ended_at, 0) "
-        "FROM delivery d JOIN message m ON m.id = d.message_id JOIN agent_session s USING (session_id) "
-        "WHERE d.session_id = ? AND d.status = 'delivered' AND d.delivered_at <= ? AND m.kind = 'handoff'",
+    bound = conn.execute(
+        "SELECT m.id FROM agent_session s JOIN message m ON m.id = s.choice_turn_request "
+        "JOIN delivery d ON d.message_id = m.id AND d.session_id = s.session_id "
+        "WHERE s.session_id = ? AND s.ended_at IS NULL AND m.kind = 'handoff' AND d.status = 'delivered' "
+        "AND d.delivered_at <= ? AND m.state IN ('submitted', 'accepted', 'working')",
         (sid, now),
-    ).fetchall()
-    active = [mid for mid, state, current_turn in deliveries
-              if current_turn and state in ("submitted", "accepted", "working")]
-    if len(active) == 1:
-        return active[0]
-    if deliveries or any(m.kind == "handoff" and m.created_at <= now
-                         and m.state in ("submitted", "accepted", "working")
-                         for m in mailbox.pending_for(conn, sid, now)):
+    ).fetchone()
+    if bound:
+        return bound[0]
+    if conn.execute(
+        "SELECT 1 FROM delivery d JOIN message m ON m.id = d.message_id "
+        "WHERE d.session_id = ? AND d.status = 'delivered' AND m.kind = 'handoff' LIMIT 1", (sid,),
+    ).fetchone() or any(m.kind == "handoff" and m.state in ("submitted", "accepted", "working")
+                        for m in mailbox.pending_for(conn, sid, now)):
         return ""
     return None
 
@@ -925,9 +928,9 @@ _NEWER_CHOICE = (
 def _choice_closed(conn, row: dict) -> bool:
     """Check the captured handoff and the original question generation."""
     request = row["choice_request"]
-    if request is not None and (not request or request != _choice_handoff(
-        conn, row["session_id"], row.get("origin_at") or row["created_at"],
-    )):
+    if request == "" or request != _choice_handoff(conn, row["session_id"], row.get("origin_at") or row["created_at"]):
+        return True
+    if request and not _choice_origin(conn, row):
         return True
     return conn.execute(
         f"SELECT 1 FROM remote_ask WHERE token = ? AND EXISTS ({_NEWER_CHOICE})", (row["token"],),
@@ -983,7 +986,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
         return
     telegram_choice = _normal_choice(row) and ch.name == "telegram"
     if _normal_choice(row):
-        if _choice_closed(conn, row):
+        if _moved_on(conn, row):
             return
         origin = _choice_origin(conn, row, row["ask_msg"]) if not row["choice_author"] else None
         owner = row["choice_author"]
@@ -1008,6 +1011,10 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
                 return
             # Commit before the network request. A crash or an unconfirmed post never retries this token.
             with conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if _moved_on(conn, row):
+                    return
                 claimed = conn.execute(
                     "UPDATE remote_ask SET state = 'posting', sent_at = ?, thread_ref = ?, choice_author = ? "
                     f"WHERE token = ? AND state = ? AND ask_msg IS ? AND NOT EXISTS ({_NEWER_CHOICE})",
@@ -1194,6 +1201,11 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
     for row in _rows(conn, "state = 'queued' AND mode = ?", (CODEX_WORKER,)):
         _post_worker_notice(conn, ch, row, now, thread_ref, log)
     for row in _rows(conn, "state = 'queued' AND mode IS NOT ?", (CODEX_WORKER,)):
+        if _normal_choice(row) and _moved_on(conn, row):
+            with conn:
+                conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ? AND state = 'queued'",
+                             (row["token"],))
+            continue
         target_thread = thread_ref or (row["thread_ref"] if row["choice_author"] else None)
         if not target_thread:
             continue
@@ -1696,6 +1708,11 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     if row["kind"] == "permission" and not _shows(row, screen):
         return close("stale", t("화면의 확인 창이 기록한 명령과 다름"))
     if durable_choice:
+        # Recheck turn ownership after reading the terminal and before claiming the keypress.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if _moved_on(conn, row):
+            return close("stale", t("그 세션이 이미 다음으로 넘어감"))
         # A result rollback must not make the original button usable again.
         if not conn.execute("UPDATE remote_ask SET state = 'sending' WHERE token = ? AND state = 'sent' "
                             f"AND NOT EXISTS ({_NEWER_CHOICE})",

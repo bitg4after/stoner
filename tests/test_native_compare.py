@@ -51,10 +51,12 @@ def dump(db: Path, tmp: Path) -> dict:
         return None if x is None else "T"
     out = {
         "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
-        "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11], t(r[12]))
+        "session": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8], t(r[9]), r[10], r[11], t(r[12]),
+                     label.get(r[13], r[13]), r[14])
                     for r in conn.execute(
             "SELECT session_id, agent, agent_version, env_stack, pid, started_at, last_seen_at, last_prompt_at, ended_at "
-            "IS NOT NULL, waiter_token, messaging_socket, continued_in, turn_ended_at FROM agent_session ORDER BY session_id")],
+            "IS NOT NULL, waiter_token, messaging_socket, continued_in, turn_ended_at, choice_turn_request, claude_stop_pending "
+            "FROM agent_session ORDER BY session_id")],
         "worktree": sorted((r[0], r[1], r[2], t(r[3])) for r in conn.execute(
             "SELECT session_id, worktree_path, touches, worked_at FROM session_worktree")),
         "pr": sorted(conn.execute("SELECT session_id, url FROM session_pr")),
@@ -812,11 +814,11 @@ def w_msg(conn, id, kind="handoff", sender="x1", to_type="session", to_value="c1
          state or ("submitted" if kind == "handoff" else "open"), created or time.time(), expires))
 
 
-def w_base(conn, wt="/w/DP-1-x"):
+def w_base(conn, wt="/w/DP-1-x", *, stopped=True):
     now = time.time()
     for sid, agent in (("c1", "claude"), ("x1", "codex")):
-        conn.execute("INSERT INTO agent_session (session_id, agent, pid, owner, host, started_at, last_seen_at) "
-                     "VALUES (?, ?, 1, 'o', 'h', ?, ?)", (sid, agent, now, now))
+        conn.execute("INSERT INTO agent_session (session_id, agent, pid, owner, host, started_at, last_seen_at, claude_stop_pending) "
+                     "VALUES (?, ?, 1, 'o', 'h', ?, ?, ?)", (sid, agent, now, now, stopped and agent == "claude"))
         conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at) "
                      "VALUES (?, ?, ?, ?)", (sid, wt, now, now))
 
@@ -843,6 +845,8 @@ WAIT = {
         c.execute("CREATE TRIGGER reject_wake BEFORE INSERT ON event_log "
                   "WHEN NEW.kind = 'health.v1.wake_attempt' BEGIN SELECT RAISE(ABORT, 'fixture'); END")),
         health_unavailable=True),
+    "running turn keeps no handoff origin": dict(setup=lambda c: (
+        w_base(c, stopped=False), w_msg(c, "aa11"))),
     "wake event → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa12", kind="event", priority="wake"))),
     "reply → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa13", kind="reply", state="open"))),
     "일반 event → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "aa14", kind="event"))),
@@ -973,3 +977,69 @@ def test_mcp_binds_reserved_codex_launch_like_python(native_dir, tmp_path):
         assert r.returncode == 0 and r.stdout.count("조사") == 2, r.stdout + r.stderr
         results[impl] = (re.sub(r"#[0-9a-f]{8}", "#ID", r.stdout), dump(tmp / "db.sqlite", tmp))
     assert results["py"] == results["rs"]
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stop-first", "waiter-first"])
+def test_claude_stop_and_waiter_preserve_rewake_origin(request, tmp_path, engine, stop_first):
+    if engine == "rust":
+        binaries = request.getfixturevalue("native_dir")
+        hook_cmd = [str(binaries / "stoner-hook")]
+        wait_cmd = [str(binaries / "stoner-wait")]
+    else:
+        hook_cmd = [PY, "-m", "stoner.entry", "hook"]
+        wait_cmd = [PY, "-c", PY_WAIT]
+
+    db = tmp_path / "db.sqlite"
+    (tmp_path / "home").mkdir()
+    seed_db(db, lambda conn: w_base(conn, stopped=False))
+    env = base_env(tmp_path, STONER_WAIT_TIMEOUT="65", STONER_WAIT_POLL=str(POLL))
+    payload = {"session_id": "c1", "hook_event_name": "Stop", "cwd": str(tmp_path)}
+
+    def stop():
+        result = subprocess.run([*hook_cmd, "claude"], input=json.dumps(payload), env=env,
+                                capture_output=True, text=True, timeout=5, check=True)
+        assert not result.stdout
+
+    with sqlite3.connect(db) as conn:
+        w_msg(conn, "first-handoff")
+    stop()
+    first = subprocess.run([*wait_cmd, "claude"], input=json.dumps(payload), env=env,
+                           capture_output=True, text=True, timeout=5)
+    assert first.returncode == 2 and "#first-handoff" in first.stderr
+
+    # A rewake starts the next turn without UserPromptSubmit. The previous Stop
+    # must not authorize another delivery while that turn is still running.
+    with sqlite3.connect(db) as conn:
+        w_msg(conn, "next-handoff")
+    if stop_first:
+        stop()
+    with subprocess.Popen([*wait_cmd, "claude"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, text=True) as waiter:
+        try:
+            waiter.stdin.write(json.dumps(payload))
+            waiter.stdin.close()
+            waiter.stdin = None
+            if not stop_first:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'c1'").fetchone()[0]:
+                        break
+                    assert waiter.poll() is None, "Waiter delivered before Stop"
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("Waiter did not register")
+                with pytest.raises(subprocess.TimeoutExpired):
+                    waiter.wait(timeout=3 * POLL)
+                assert conn.execute("SELECT choice_turn_request FROM agent_session WHERE session_id = 'c1'").fetchone() == (
+                    "first-handoff",)
+                stop()
+            _, stderr = waiter.communicate(timeout=5)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+    assert waiter.returncode == 2 and "#next-handoff" in stderr
+    assert conn.execute("SELECT choice_turn_request FROM agent_session WHERE session_id = 'c1'").fetchone() == (
+        "next-handoff",)
+    assert conn.execute("SELECT adapter FROM delivery WHERE message_id = 'next-handoff'").fetchall() == [("claude-rewake",)]
+    conn.close()

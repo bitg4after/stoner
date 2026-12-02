@@ -1,27 +1,33 @@
 import pytest
 
-from stoner import ingress, mailbox, remote, store
+from stoner import adapters, hook, ingress, mailbox, remote, store
 from tests.test_remote import _all_sessions_from_channel as _all_sessions_from_channel
 from tests.test_remote import (
     ButtonChannel, CHAT, ch_ext, choice_token, disp, disp_cli, env, notify, perm, press, state, user_says,
 )
 
 
-def test_delivered_worktree_handoff_owns_the_current_question(disp, monkeypatch):
-    conn, _ = disp
+def test_rewake_from_worktree_handoff_owns_the_current_question(disp, monkeypatch, tmp_path):
+    conn, calls = disp
+    (tmp_path / ".git").mkdir()
+    cwd = str(tmp_path.resolve())
     with conn:
         store.set_setting(conn, "telegram_allowed_users", "111,222")
     old = user_says(conn, 1, "previous request", 80.0, chat="56")
     current = user_says(conn, 2, "current request", 90.0, chat="57", author="222")
+    payload = {"session_id": "s1", "cwd": cwd}
     with conn:
         previous = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
-                                body="previous work", now=81.0, reply_to=old)
-        mailbox.mark_delivered(conn, [previous], "s1", "fake", 82.0)
+                                body="previous work", now=81.0, refs=(f"#{old}",))
+    assert previous in hook.handle("claude", {**payload, "hook_event_name": "UserPromptSubmit"}, 82.0)
+    with conn:
         mailbox.ack(conn, previous, "s1", 85.0, state="completed")
-        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="worktree", to_value="/tmp",
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="worktree", to_value=cwd,
                                body="current work", now=91.0, reply_to=current)
-        mailbox.mark_delivered(conn, [handoff], "s1", "fake", 92.0)
-        conn.execute("UPDATE agent_session SET last_prompt_at = 93.0 WHERE session_id = 's1'")
+    hook.handle("claude", {**payload, "hook_event_name": "Stop"}, 92.0)
+    with monkeypatch.context() as wake:
+        wake.setattr(adapters.time, "time", lambda: 93.0)
+        assert adapters.wait_and_wake("s1", timeout_sec=120) == 2
     token = choice_token(conn)
     channel = ButtonChannel()
     remote.flush(conn, channel, 107.0, CHAT)
@@ -29,8 +35,12 @@ def test_delivered_worktree_handoff_owns_the_current_question(disp, monkeypatch)
         context.setattr(remote.time, "time", lambda: 108.0)
         disp_cli(monkeypatch, "send", "Choose", "--reply", current, "--ask", token)
     assert ingress.flush_outbound(conn, channel, 109.0, log=lambda *_: None) == 1
-    assert conn.execute("SELECT thread_ref, choice_author FROM remote_ask WHERE token = ?", (token,)).fetchone() == (
-        "57", "telegram:222")
+    assert conn.execute(
+        "SELECT thread_ref, choice_author, choice_request FROM remote_ask WHERE token = ?", (token,),
+    ).fetchone() == ("57", "telegram:222", handoff)
+    calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
+    press(conn, channel, f"ra:{token}:2", f"57:{channel._next}", 111.0, author="222", chat="57")
+    assert state(conn, token) == "done" and len(calls["keys"]) == 1
 
 
 @pytest.mark.parametrize("deliver", [False, True])

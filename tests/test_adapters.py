@@ -27,6 +27,7 @@ def send(**kw):
 
 
 def test_waiter_wakes_on_handoff(db, capsys):
+    hook.handle("claude", {"session_id": "c1", "hook_event_name": "Stop", "cwd": str(db)}, time.time())
     threading.Timer(0.2, lambda: send(kind="handoff", sender="x1", to_type="session", to_value="c1")).start()
     assert adapters.wait_and_wake("c1", timeout_sec=3, poll=0.05) == 2
     assert "[handoff/submitted]" in capsys.readouterr().err
@@ -47,6 +48,7 @@ def test_message_arriving_at_turn_end_still_wakes(db, capsys):
 
 
 def test_waiter_ignores_normal_event(db):
+    hook.handle("claude", {"session_id": "c1", "hook_event_name": "Stop", "cwd": str(db)}, time.time())
     send(to_type="session", to_value="c1")  # 일반 이벤트 → 다음 활동 때 hook-inject
     assert adapters.wait_and_wake("c1", timeout_sec=1, poll=0.05) == 0
 

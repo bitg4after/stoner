@@ -83,17 +83,34 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC) -> 
                      (token, deadline, session_id))
     try:
         while time.time() < deadline:
-            row = conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+            row = conn.execute("SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = ?",
+                               (session_id,)).fetchone()
             if not row or row[0] != token:
                 return 0
+            # Claude runs the Stop hooks in parallel. Wait for the turn boundary to commit.
+            if not row[1]:
+                time.sleep(poll)
+                continue
             now = time.time()
             pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
             if pending:
                 with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    current = conn.execute("SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = ?",
+                                           (session_id,)).fetchone()
+                    if not current or current[0] != token:
+                        return 0
+                    if not current[1]:
+                        continue
+                    pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
+                    if not pending:
+                        continue
+                    request = pending[0].id if len(pending) == 1 and pending[0].kind == "handoff" else None
                     mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "claude-rewake", now)
-                    conn.execute("UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL "
-                                 "WHERE session_id = ?", (session_id,))
-                print(mailbox.render(pending, conn), file=sys.stderr)
+                    conn.execute("UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL, "
+                                 "choice_turn_request = ?, claude_stop_pending = 0 WHERE session_id = ?", (request, session_id))
+                    context = mailbox.render(pending, conn)
+                print(context, file=sys.stderr)
                 from stoner import health
                 health.record_wake(conn, session_id, "claude", ["claude-rewake"], "delivered", None, now,
                                    source="wait", event_id=f"claude-rewake:{session_id}:{pending[0].id}")

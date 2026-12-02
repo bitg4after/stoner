@@ -764,7 +764,10 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
               ("assignment", "verified_dispatcher_handoff_id", "TEXT"),
               # 1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 (top 의 사용자 메모)
-              ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0")]
+              ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0"),
+              # 텔레그램 보기 답을 그 Claude 턴을 연 handoff 에만 묶음 (remote._choice_origin)
+              ("agent_session", "choice_turn_request", "TEXT"), ("spawned_work", "handoff_id", "TEXT"),
+              ("agent_session", "claude_stop_pending", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
