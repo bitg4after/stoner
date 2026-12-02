@@ -1,9 +1,10 @@
 """권한 확인·질문 대기의 원격 해소 (docs/spec/remote-answer-v1.md)."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from stoner import adapters, hook, ingress, remote, store
+from stoner import adapters, agents, hook, ingress, mailbox, remote, store, watchdog
 from stoner.channels import Inbound
 from stoner.channels.telegram import bot as telegram
 
@@ -889,19 +890,114 @@ def _wait_notices(conn):
                         (remote.WAIT_SUBJECT,)).fetchall()
 
 
-def test_codex_worker_wait_notifies_dispatcher_once_per_wait(codex_worker):
-    """사용자 채널 알림만으로는 dispatcher 가 Codex 확인 창 대기를 몰랐음 → 대기 하나에 dispatcher 알림 하나."""
+def _codex_request(now, sid="s1", command="ls", **extra):
+    return remote.handle_hook("codex", {"session_id": sid, "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                        "turn_id": "turn", "tool_input": {"command": command}, **extra}, now)
+
+
+def test_codex_worker_short_wait_only_sends_channel_notice(codex_worker):
     conn, _ = codex_worker
     _with_dispatcher(conn)
-    req = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
-           "tool_input": {"command": "ls"}}
-    remote.handle_hook("codex", req, 100.0)
-    remote.handle_hook("codex", req, 100.01)  # 병렬 도구 호출의 두 번째 요청
+    assert _codex_request(100.0) is None
+    ch = ButtonChannel()
+    ingress.watch(conn, ch, 101.0)
+    remote.flush(conn, ch, 101.0, CHAT)
+    assert len(ch.sent) == 1 and not ch.buttons
+    assert not _wait_notices(conn)
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    ingress.watch(conn, ch, 115.0)
+    assert not _wait_notices(conn)
+    assert len(ch.sent) == 1
+
+
+@pytest.mark.parametrize("tool_id", ["first", None])
+def test_codex_worker_wait_notifies_dispatcher_once_per_wait(codex_worker, tool_id):
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    ch = ButtonChannel()
+    _codex_request(100.0, tool_use_id=tool_id)
+    _codex_request(100.01, command="pwd", tool_use_id="parallel" if tool_id else None)
+    ingress.watch(conn, ch, 114.99)
+    assert not _wait_notices(conn)
+    ingress.watch(conn, ch, 115.0)
     (to, kind, priority, body), = _wait_notices(conn)
     assert (to, kind, priority) == ("disp", "event", "wake") and "Codex 확인 창" in body and "Airflow PR" in body
-    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 101.0)
-    remote.handle_hook("codex", req, 120.0)
+    assert not ch.sent
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_use_id": tool_id}, 120.0)
+    _codex_request(121.0, tool_use_id="retry" if tool_id else None)
+    assert "Codex 승인 대기" in remote.pending(conn, 122.0)
+    ingress.watch(conn, ch, 136.0)
+    assert len(_wait_notices(conn)) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 137.0)
+    _codex_request(138.0, command="pwd")
+    ingress.watch(conn, ch, 153.0)
+    ingress.watch(conn, ch, 160.0)
     assert len(_wait_notices(conn)) == 2
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 161.0)
+    _codex_request(180.0, command="pwd")
+    ingress.watch(conn, ch, 195.0)
+    assert len(_wait_notices(conn)) == 3
+
+
+def test_codex_reopened_unalerted_wait_uses_new_start(codex_worker):
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    _codex_request(100.0)
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 105.0)
+    _codex_request(106.0)
+    watchdog.check(conn, 115.0)
+    assert not _wait_notices(conn)
+    watchdog.check(conn, 121.0)
+    assert len(_wait_notices(conn)) == 1
+
+
+def test_codex_parallel_workers_and_watchdog_checks_get_one_notice_each(codex_worker):
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    hook.handle("codex", {"session_id": "s2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    with conn:
+        conn.execute("INSERT INTO spawned_work (session_id, spawned_at) VALUES ('s2', 10)")
+
+    def check_wait(_):
+        check_conn = store.connect()
+        try:
+            watchdog.check(check_conn, 116.0)
+        finally:
+            check_conn.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        calls = [(sid, i) for sid in ("s1", "s2") for i in range(8)]
+        assert all(result is None for result in pool.map(
+            lambda call: _codex_request(100.0, sid=call[0], command=f"ls {call[1]}"), calls))
+        assert not _wait_notices(conn)
+        list(pool.map(check_wait, range(8)))
+
+    assert conn.execute("SELECT sender FROM message WHERE subject = ? ORDER BY sender",
+                        (remote.WAIT_SUBJECT,)).fetchall() == [("s1",), ("s2",)]
+
+
+@pytest.mark.parametrize("dispatcher_live", [True, False])
+def test_codex_approval_watchdog_does_not_send_duplicate_to_dispatcher(codex_worker, dispatcher_live):
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1", now=80.0, body="task")
+    _codex_request(100.0)
+    live = agents.LiveSessions({"s1": 1, "disp": 2} if dispatcher_live else {"s1": 1}, {"codex", "claude"})
+    ch = ButtonChannel()
+
+    ingress.watch(conn, ch, 101.0, live=live)
+    assert not conn.execute("SELECT 1 FROM message WHERE to_value = 'disp'").fetchone()
+    if dispatcher_live:
+        assert not ch.sent
+    else:
+        assert len(ch.sent) == 1 and mid in ch.sent[0]
+
+    ingress.watch(conn, ch, 115.0, live=live)
+    assert conn.execute("SELECT subject FROM message WHERE to_value = 'disp'").fetchall() == [(remote.WAIT_SUBJECT,)]
 
 
 def test_wait_notice_only_for_stoner_workers(env):
@@ -911,6 +1007,7 @@ def test_wait_notice_only_for_stoner_workers(env):
         conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
     remote.handle_hook("codex", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
                                  "tool_input": {"command": "ls"}}, 100.0)
+    watchdog.check(conn, 115.0)
     assert _wait_notices(conn) == []
 
 

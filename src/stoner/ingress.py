@@ -1617,16 +1617,19 @@ def settings_watch(conn: sqlite3.Connection, ch: Channel, state: ManageState, lo
 def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log) -> None:
     """무응답 세션 감시 (watchdog.py). 한 회차의 알림을 한 메시지로 묶어 채널에 보냄.
     dispatcher 는 manage 가 따로 보므로 뺌."""
-    from stoner import account, watchdog
+    from stoner import account, remote, watchdog
     watchdog.prune(conn, now)
     role = get_role(conn)
     exclude = {role.session_id} if role else set()
     if account.blocked(conn):
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
+    for a in alerts:
+        log(a.text.splitlines()[0])
+    if any(a.managed_approval for a in alerts) and remote.live_dispatcher(conn, live):
+        # dispatcher 는 별도 지연 알림을 받음. dispatcher 가 없으면 기존 채널 알림 사용.
+        alerts = [a for a in alerts if not a.managed_approval]
     if alerts:
-        for a in alerts:
-            log(a.text.splitlines()[0])
         notice(conn, ch, next((a.message_id for a in alerts if a.message_id), None),
                "\n\n".join(a.text for a in alerts), now, log, live)
 
