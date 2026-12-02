@@ -6,6 +6,7 @@
 - stoner listen: 보낼 차례인 것을 버튼과 함께 채널로 보내고, 버튼·답장을 받으면 확인 뒤 그 세션 터미널(cmux 탭·herdr pane·Orca 터미널)에 키를 넣음
   살아 있는 dispatcher 가 있으면 먼저 dispatcher 에 넘기고, dispatcher 가 채널 글에 --ask 로 붙이면 그 글 아래에 버튼을 담
 위험한 명령(삭제·push·권한·비밀값 등)은 버튼을 달지 않고 컴퓨터에서 직접 하라고만 안내함 (내용도 가림)."""
+import hashlib
 import json
 import os
 import re
@@ -221,34 +222,45 @@ WAIT_SUBJECT = "codex-approval-wait"
 WAIT_NOTICE_TTL = 6 * 3600
 
 
-def notify_dispatcher_of_wait(conn, sid: str, now: float) -> str | None:
-    """stoner 가 띄운 Codex 작업 세션이 Codex 확인 창에서 멈춤 → dispatcher 에 한 줄 알림 (대기 하나에 하나).
-    채널 알림(_queue_worker_notice)은 사용자에게만 가서, dispatcher 는 감시기의 '확인 없음' 이나 화면 긁기로만 알았음.
-    Codex 는 병렬 도구 호출마다 PermissionRequest 를 보내므로 쓰기 잠금을 먼저 잡고 확인·기록. 보낸 메시지 ID 또는 None."""
+def _codex_wait_key(payload: dict) -> str:
+    # 재시도 때 바뀌는 호출 ID·설명은 빼고 같은 턴에서 같은 요청인지 확인. 원문은 저장하지 않음.
+    tool = payload.get("tool_name")
+    data = payload.get("tool_input", payload.get("tool_use_id"))
+    if tool in ("Bash", "apply_patch") and isinstance(data, dict) and "command" in data:
+        data = {name: value for name, value in data.items() if name != "description"}
+    key = [payload.get("turn_id"), payload.get("cwd"), tool, data]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def notify_dispatcher_of_waits(conn, now: float, delay: float, window: float) -> None:
+    """지연 기준을 넘긴 Codex 작업 세션의 열린 승인 대기를 dispatcher 에 한 번 알림."""
     from stoner import ingress, mailbox
-    role = ingress.get_role(conn)
-    if not role or role.session_id in store.session_chain(conn, sid):
-        return None
-    if not conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (sid,)).fetchone():
-        return None
-    if conn.in_transaction:
-        conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        if conn.execute(
-                "SELECT 1 FROM message m JOIN session_wait w ON w.session_id = m.sender WHERE m.sender = ? "
-                "AND m.subject = ? AND w.cleared_at IS NULL AND m.created_at >= w.since", (sid, WAIT_SUBJECT)).fetchone():
-            conn.rollback()
-            return None
-        msg_id = mailbox.send(conn, kind="event", sender=sid, to_type="session", to_value=role.session_id, now=now,
-                              subject=WAIT_SUBJECT, ttl=WAIT_NOTICE_TTL,
-                              body=t("⏳ {name}: Codex 확인 창에서 승인 대기 — 사용자가 컴퓨터에서 답해야 함 "
-                                     "(stoner 로는 답할 수 없음, 상태는 /pending)", name=_name(conn, sid)))
-        conn.commit()
-        return msg_id
-    except Exception:
-        conn.rollback()
-        raise
+
+    candidates = (
+        "SELECT w.session_id FROM session_wait w JOIN agent_session s USING (session_id) "
+        "JOIN spawned_work sw USING (session_id) WHERE s.agent = 'codex' AND s.ended_at IS NULL "
+        "AND s.continued_in IS NULL AND sw.closed_at IS NULL AND w.reason = 'permission' AND w.cleared_at IS NULL "
+        "AND w.since <= ?1 AND w.since > ?2 AND NOT EXISTS (SELECT 1 FROM message m WHERE m.sender = w.session_id "
+        "AND m.subject = ?3 AND m.created_at >= coalesce(w.dispatcher_wait_since, w.since))"
+    )
+    params = (now - delay, now - window, WAIT_SUBJECT)
+    if not conn.execute(candidates, params).fetchone():
+        return
+    # 잠금을 잡고 열린 대기와 이전 알림을 다시 확인. 여러 listen 회차와 대기를 푸는 훅 간 순서 경쟁 방지.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        role = ingress.get_role(conn)
+        if not role:
+            return
+        for (sid,) in conn.execute(candidates, params).fetchall():
+            if role.session_id in store.session_chain(conn, sid):
+                continue
+            if mailbox._unguardable(conn, "session", role.session_id) and mailbox._guarded_send(conn, sid, now):
+                continue
+            mailbox.send(conn, kind="event", sender=sid, to_type="session", to_value=role.session_id, now=now,
+                         subject=WAIT_SUBJECT, ttl=WAIT_NOTICE_TTL,
+                         body=t("⏳ {name}: Codex 확인 창에서 승인 대기 — 사용자가 컴퓨터에서 답해야 함 "
+                                "(stoner 로는 답할 수 없음, 상태는 /pending)", name=_name(conn, sid)))
 
 
 def cancel_worker_notices(conn) -> None:
@@ -585,6 +597,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
     try:
         event = payload.get("hook_event_name")
         is_away = event == "PermissionRequest" and away(conn)
+        codex_request = agent == "codex" and event == "PermissionRequest"
         if event == "StopFailure":  # API 오류로 턴이 끝남 → 로그인 만료·사용 한도면 기록 (account.py, 원격 해소 설정과 무관)
             from stoner import account
             account.record_failure(conn, sid, payload, now)
@@ -595,17 +608,17 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
             with conn:
                 adapters.stop_waiter(conn, sid)
             if store.session_exists(conn, sid):  # 사용자 응답 대기 → 할 일표 표시·탭 옮기기 (원격 해소 설정과 무관)
-                if agent == "codex" and is_away and enabled(conn) and _allow_codex_grant(conn, sid, payload, now):
+                if codex_request and is_away and enabled(conn) and _allow_codex_grant(conn, sid, payload, now):
                     return decision("allow")
                 from stoner import waittab
                 question = payload.get("tool_name") == "AskUserQuestion" or payload.get("notification_type") == "elicitation_dialog"
                 # Claude: PermissionRequest 는 동기(창이 hook 뒤에 뜸) → 기록만. 탭 옮기기는 async Notification 에서.
                 # Codex 는 Notification hook 이 없어서 PermissionRequest 에서 바로 옮김 (창은 그 뒤에 뜨므로 되돌리기와 겹치지 않음)
-                move = event == "Notification" or (agent == "codex" and event == "PermissionRequest")
+                move = event == "Notification" or codex_request
+                dispatcher_key = _codex_wait_key(payload) if codex_request and not question else None
                 waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
-                             tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None)
-                if agent == "codex" and event == "PermissionRequest" and not question:
-                    notify_dispatcher_of_wait(conn, sid, now)
+                             tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None,
+                             dispatcher_key=dispatcher_key)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if is_away and agent == "claude":

@@ -77,25 +77,32 @@ PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"
 
 
 def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, move: bool = True,
-         tool_use_id: str | None = None) -> bool:
+         tool_use_id: str | None = None, dispatcher_key: str | None = None) -> bool:
     """기다림 기록, move 면 탭 옮기기도. 기록만은 동기 PermissionRequest hook(창이 뜨기 전)에서,
     탭 옮기기는 async Notification hook 에서 (터미널 조회·이동이 권한 창을 늦추지 않게).
     방금 푼 기록에 늦게 온 Notification 이면 아무것도 안 함 (False)."""
     with conn:
-        row = conn.execute("SELECT cleared_at, restore_failures, tool_use_id FROM session_wait WHERE session_id = ?",
-                           (session_id,)).fetchone()
-        if row and row[0] is not None and move and not tool_use_id and now - row[0] < LATE_SEC:
-            return False
-        if not row:
-            conn.execute("INSERT INTO session_wait (session_id, since, reason, tool_use_id) VALUES (?, ?, ?, ?)",
-                         (session_id, now, reason, tool_use_id))
-        elif row[0] is not None:  # 새 대기. 되돌리지 못한 탭이면(아직 대기 workspace 에 있음) 되돌릴 정보를 그대로 씀
-            keep = row[1] > 0
+        # 병렬 훅이 같은 대기를 열 때도 첫 기록만 쓰도록 INSERT 부터 실행.
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, tool_use_id, dispatcher_wait_key) "
+                     "VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO NOTHING",
+                     (session_id, now, reason, tool_use_id, dispatcher_key))
+        since, cleared_at, failures, waited_tool, prior_key, dispatcher_since = conn.execute(
+            "SELECT since, cleared_at, restore_failures, tool_use_id, dispatcher_wait_key, dispatcher_wait_since "
+            "FROM session_wait WHERE session_id = ?", (session_id,)).fetchone()
+        if cleared_at is not None:
+            if move and not tool_use_id and dispatcher_key is None and now - cleared_at < LATE_SEC:
+                return False  # 늦게 온 Claude Notification
+            if dispatcher_key is not None and dispatcher_key == prior_key and 0 <= now - cleared_at < LATE_SEC:
+                # 같은 요청이 짧게 다시 열리면 이미 보낸 알림만 재사용. 지연은 새 since 부터 계산.
+                dispatcher_since = since if dispatcher_since is None else dispatcher_since
+            else:
+                dispatcher_since = None
             conn.execute("UPDATE session_wait SET since = ?, reason = ?, tool_use_id = ?, cleared_at = NULL, "
-                         "restore_failures = 0" + ("" if keep else ", mode = NULL, target = NULL, origin = NULL, "
-                                                   "origin_index = NULL, old_title = NULL") + " WHERE session_id = ?",
-                         (now, reason, tool_use_id, session_id))
-        elif tool_use_id and not row[2]:
+                         "dispatcher_wait_key = ?, dispatcher_wait_since = ?, restore_failures = 0"
+                         + ("" if failures else ", mode = NULL, target = NULL, origin = NULL, "
+                            "origin_index = NULL, old_title = NULL") + " WHERE session_id = ?",
+                         (now, reason, tool_use_id, dispatcher_key, dispatcher_since, session_id))
+        elif tool_use_id and not waited_tool:
             conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ?", (tool_use_id, session_id))
         claimed = move and enabled(conn) and conn.execute(
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",

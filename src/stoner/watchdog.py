@@ -108,6 +108,7 @@ class Session:
 class Alert:
     text: str
     message_id: str | None  # 채널 대화를 찾을 메시지 (없으면 기본 대화)
+    managed_approval: bool = False
 
 
 def load_session(conn: sqlite3.Connection, sid: str) -> Session | None:
@@ -275,12 +276,22 @@ def _watch(conn, kind: str, ref: str):
                         (kind, ref)).fetchone()
 
 
-def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float) -> None:
+def _managed_worker(conn, sid: str) -> bool:
+    return conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL",
+                        (sid,)).fetchone() is not None
+
+
+def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float, *, managed_approval=False) -> None:
     """메시지를 보낸 세션(사람·채널·stoner 말고)에도 알림. 채널 알림과 겹치지 않게 깨우지 않음 (다음 hook 에서 받음)."""
     marks = ",".join("?" * len(msg_ids))
     senders = {r[0] for r in conn.execute(
         f"SELECT DISTINCT m.sender FROM message m JOIN agent_session s ON s.session_id = m.sender "
         f"WHERE m.id IN ({marks})", msg_ids)} - {target}
+    if managed_approval:
+        # 작업 세션의 승인 대기는 별도 지연 알림으로 dispatcher 에 전달.
+        from stoner import ingress
+        if role := ingress.get_role(conn):
+            senders = {sid for sid in senders if store.resolve_session(conn, sid) != role.session_id}
     for sender in sorted(senders):
         mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sender, body=text, now=now,
                      reply_to=msg_ids[0])
@@ -290,6 +301,8 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
     """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
     live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
     wake_sec, alert_sec, stall_sec, busy_sec = (setting(conn, k) for k in SETTINGS)
+    from stoner import remote
+    remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)
     for sid, since, alerted_at in conn.execute(
@@ -322,13 +335,14 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
                          reason=t("Codex 승인 대기 — /pending 으로 확인"))
+                managed = _managed_worker(conn, sid)
                 with conn:
                     conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) "
                                  "VALUES ('approval-wait', ?, ?, 0, ?) "
                                  "ON CONFLICT(kind, ref) DO UPDATE SET alerted_at = excluded.alerted_at",
                                  (sid, oldest, now))
-                    _tell_senders(conn, [m for m, _ in msgs], sid, text, now)
-                alerts.append(Alert(text, msgs[0][0]))
+                    _tell_senders(conn, [m for m, _ in msgs], sid, text, now, managed_approval=managed)
+                alerts.append(Alert(text, msgs[0][0], managed))
             continue
         w = _watch(conn, "wake", sid)
         if w and w[3] and w[1] >= WAKES:
@@ -399,19 +413,22 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude) -> li
         s = load_session(conn, sid)
         text = t("⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음", name=s.name if s else sid[:8], id=mid,
                  min=int((now - delivered) // 60))
+        approval = False
         if s and s.agent == "codex" and s.ended_at is None and not s.continued_in:
-            if codex_approval_wait(conn, sid):
+            approval = codex_approval_wait(conn, sid)
+            if approval:
                 status = t("Codex 승인 대기 — /pending 으로 확인")
             else:
                 surf = locate_surface(s)
                 status = (t("Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음")
                           if busy(s, now, busy_sec, screen(surf) if surf else None) else reason(s, True, now))
             text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=mid, reason=status)
+        managed = approval and _managed_worker(conn, sid)
         with conn:
             conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES ('stall', ?, ?, 0, ?)",
                          (mid, delivered, now))
-            _tell_senders(conn, [mid], sid, text, now)
-        alerts.append(Alert(text, mid))
+            _tell_senders(conn, [mid], sid, text, now, managed_approval=managed)
+        alerts.append(Alert(text, mid, managed))
     return alerts
 
 
