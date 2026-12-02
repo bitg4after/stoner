@@ -34,7 +34,7 @@ def run(frames, tmp_path, bot, *, clock=None):
         return kind, payload() if callable(payload) else payload
 
     with codex_telegram.worker_receipt(
-        tmp_path / "worker.jsonl", CWD, "First work", "Follow-up work",
+        tmp_path / "worker.jsonl", CWD,
     ) as record:
         app = codex_telegram.Approvals(bot, "11", CWD, sent.append, clock or (lambda: 0))
         try:
@@ -77,7 +77,7 @@ def test_opt_in_two_turns_reuse_binding_and_record_only_posted_cards(tmp_path):
     assert [e["turn"] for e in events if e["event"] == "completed"] == ["turn-one", "turn-two"]
 
 
-@pytest.mark.parametrize("outcome", ["closed", "delivery", "decline", "expired"])
+@pytest.mark.parametrize("outcome", ["closed", "delivery", "decline", "expired", "resolved"])
 def test_failed_first_turn_leaves_followup_unstarted(tmp_path, outcome):
     bot = Bot()
     clock = [0]
@@ -90,6 +90,14 @@ def test_failed_first_turn_leaves_followup_unstarted(tmp_path, outcome):
         frames += [("rpc", mark), finish("turn-one")]
     elif outcome == "decline":
         frames += [("rpc", mark), ("click", lambda: bot.callback(choice=1)), finish("turn-one")]
+    elif outcome == "resolved":
+        frames += [
+            ("rpc", mark),
+            ("rpc", {"method": "serverRequest/resolved",
+                     "params": {"threadId": "worker-thread", "requestId": 7}}),
+            ("click", lambda: bot.callback()),
+            finish("turn-one"),
+        ]
     else:
         def advance():
             clock[0] = 1000
@@ -99,19 +107,21 @@ def test_failed_first_turn_leaves_followup_unstarted(tmp_path, outcome):
     status, sent, events = run(frames, tmp_path, bot, clock=lambda: clock[0])
     assert isinstance(status, str)
     assert sum(frame.get("method") == "turn/start" for frame in sent) == 1
-    assert events[0]["prompts"] == ["First work", "Follow-up work"]
+    assert events[0] == {"event": "queued", "slots": 2}
+    assert "First work" not in json.dumps(events)
+    assert "Follow-up work" not in json.dumps(events)
     assert not any(event.get("slot") == 2 for event in events)
-    assert any(event["event"] == "card_posted" for event in events) == (outcome in ("decline", "expired"))
+    assert any(event["event"] == "card_posted" for event in events) == (outcome in ("decline", "expired", "resolved"))
     assert events[-1]["event"] == "stopped"
 
 
 def test_receipt_is_private_and_cannot_be_reopened_for_replay(tmp_path):
     state = tmp_path / "worker.jsonl"
-    with codex_telegram.worker_receipt(state, CWD, "first", "follow"):
+    with codex_telegram.worker_receipt(state, CWD):
         assert stat.S_IMODE(state.stat().st_mode) == 0o600
     before = state.read_bytes()
     with pytest.raises(codex_telegram.ApprovalError):
-        with codex_telegram.worker_receipt(state, CWD, "unexpected", "retry"):
+        with codex_telegram.worker_receipt(state, CWD):
             pytest.fail("existing receipt should never be reused")
     assert state.read_bytes() == before
 
@@ -119,7 +129,7 @@ def test_receipt_is_private_and_cannot_be_reopened_for_replay(tmp_path):
 def test_receipt_is_kept_outside_the_workspace(tmp_path):
     state = tmp_path / "worker.jsonl"
     with pytest.raises(codex_telegram.ApprovalError):
-        with codex_telegram.worker_receipt(state, str(tmp_path), "first", "follow"):
+        with codex_telegram.worker_receipt(state, str(tmp_path)):
             pytest.fail("receipt may not be written inside the workspace")
     assert not state.exists()
 

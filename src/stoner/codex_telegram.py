@@ -151,7 +151,7 @@ class Approvals:
         self.pending: dict[str, Card] = {}
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
-        self.refused = False
+        self.approval_blocked = False
 
     def offer(self, request, thread, turn):
         request_id = request["id"]
@@ -240,7 +240,7 @@ class Approvals:
         return text if len(text) <= bot.CHUNK else None
 
     def _decline(self, request):
-        self.refused = True
+        self.approval_blocked = True
         params = request.get("params")
         choices = params.get("availableDecisions") if isinstance(params, dict) else None
         if negative := negative_decision(choices):
@@ -250,7 +250,7 @@ class Approvals:
 
     def _answer(self, request_id, decision):
         if decision != "accept":
-            self.refused = True
+            self.approval_blocked = True
         self.send({"id": request_id, "result": {"decision": decision}})
 
     def click(self, inbound):
@@ -297,6 +297,7 @@ class Approvals:
         for token, card in list(self.pending.items()):
             if card.request_id == request_id:
                 del self.pending[token]
+                self.approval_blocked = True
                 self._edit(card, "Request closed in Codex")
         card = self.responded.get(request_id)
         if card is not None and card.question_id is not None:
@@ -337,7 +338,7 @@ class Approvals:
 
 
 @contextmanager
-def worker_receipt(path, cwd, prompt, follow_up):
+def worker_receipt(path, cwd):
     """Append a private, exclusive receipt. This client never reads it back."""
     requested = Path(path).expanduser()
     try:
@@ -359,7 +360,7 @@ def worker_receipt(path, cwd, prompt, follow_up):
             stream.flush()
             os.fsync(stream.fileno())
 
-        record("queued", prompts=[prompt, follow_up])
+        record("queued", slots=2)
         directory = os.open(parent, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -435,10 +436,10 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
             elif method == QUESTION:
                 approvals.offer_question(message, thread, turn)
             elif method in OTHER_APPROVAL:
-                approvals.refused = True
+                approvals.approval_blocked = True
                 approvals.send({"id": request_id, "result": OTHER_APPROVAL[method]})
             else:
-                approvals.refused = True
+                approvals.approval_blocked = True
                 approvals.send({"id": request_id, "error": {"code": -32601, "message": "Unsupported approval request"}})
             continue
         if stage and request_id == stage:
@@ -491,7 +492,7 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
             if status != "completed":
                 status = status if status in ("failed", "interrupted") else "unknown"
                 raise ApprovalError(f"Codex ended the turn with status: {status}.")
-            if record is not None and (approvals.refused or approvals.pending):
+            if record is not None and (approvals.approval_blocked or approvals.pending):
                 raise ApprovalError("The worker stopped at an unanswered or declined approval. Review its receipt.")
             if record is not None:
                 record("completed", slot=slot, thread=thread, turn=turn)
@@ -588,7 +589,7 @@ def main(args):
         if receipt is None:
             _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, plan=args.plan)
         else:
-            with worker_receipt(receipt, str(cwd), args.prompt, follow_up) as record:
+            with worker_receipt(receipt, str(cwd)) as record:
                 _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt,
                              plan=args.plan, follow_up=follow_up, record=record)
     except ApprovalError as exc:
