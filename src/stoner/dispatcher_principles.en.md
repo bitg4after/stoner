@@ -23,6 +23,7 @@ General principles for the dispatcher session, added to the numbered rules of th
 
 ## Replies
 - Reply in the language of the user's message, whatever language these principles are in.
+- Skip individual `ack` calls for duplicate or old reference notifications you only read. Use `ack` to record acceptance and completion of received handoffs.
 - Answer a channel request first within 5 minutes; if work takes long, say it is in progress.
 - Conclusion first, then numbers. If a decision is needed, list the options.
 - Never pass on a doubtful number from a working session as is; say it is doubtful and why.
