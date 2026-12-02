@@ -210,15 +210,15 @@ def _queue_worker_notice(conn, sid: str, now: float, wait_key: str | None) -> No
         return
     # 대기 하나에 알림 하나: Codex 는 병렬 도구 호출마다 PermissionRequest 를 따로 보내서(수 ms 차이) 같은 대기에 두 번 옴.
     # 한 문장(INSERT ... WHERE NOT EXISTS)이라 동시에 뜬 두 hook 도 하나만 넣음
-    # 동일 키가 10초 안에 다시 열렸으면 waittab 이 보존한 시작 시각부터 확인된 발송만 재사용.
+    # 빠른 재열림은 수신처에서 기존 발송을 확인하므로, 같은 대기에 들어온 새 키도 확인할 수 있게 큐에 남김.
     with conn:
-        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
-                     "SELECT ?1, ?2, 'permission', '', 'queued', ?3, ?4 WHERE NOT EXISTS ("
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode, worker_wait_key) "
+                     "SELECT ?1, ?2, 'permission', '', 'queued', ?3, ?4, ?5 WHERE NOT EXISTS ("
                      "SELECT 1 FROM remote_ask r JOIN session_wait w USING (session_id) WHERE r.session_id = ?2 "
-                     "AND r.mode = ?4 AND w.cleared_at IS NULL AND ("
-                     "(r.created_at >= w.since AND r.state IN ('queued', 'done')) OR "
-                     "(w.dispatcher_wait_key = ?5 AND r.created_at >= w.dispatcher_wait_since AND r.created_at < w.since "
-                     "AND r.state = 'done' AND r.sent_at IS NOT NULL)))",
+                     "AND r.mode = ?4 AND w.cleared_at IS NULL AND r.created_at >= w.since "
+                     "AND (r.state = 'posting' OR (r.state = 'done' AND r.worker_notice_channel IS NOT NULL) "
+                     "OR (r.state = 'queued' "
+                     "AND (w.dispatcher_wait_since IS NULL OR r.worker_wait_key IS ?5))))",
                      (secrets.token_hex(8), sid, now, CODEX_WORKER, wait_key))
 
 
@@ -270,8 +270,9 @@ def notify_dispatcher_of_waits(conn, now: float, delay: float, window: float) ->
 def cancel_worker_notices(conn) -> None:
     """Discard queued notices and invalidate any legacy buttons at listener lifecycle boundaries."""
     with conn:
-        conn.execute("UPDATE remote_ask SET state = CASE WHEN state = 'queued' THEN 'stale' ELSE 'cancelled' END "
-                     "WHERE mode = ? AND state IN ('queued', 'forwarded', 'sent')", (CODEX_WORKER,))
+        conn.execute("UPDATE remote_ask SET state = CASE WHEN state IN ('queued', 'posting') THEN 'stale' "
+                     "ELSE 'cancelled' END WHERE mode = ? AND state IN ('queued', 'posting', 'forwarded', 'sent')",
+                     (CODEX_WORKER,))
 
 
 def ttl(conn) -> float:
@@ -848,16 +849,34 @@ def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None,
     if not _worker_channel(conn, ch.name, thread_ref):
         return
     sid = row["session_id"]
-    still_waiting = conn.execute(
-        "SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id) "
-        "WHERE w.session_id = ? AND w.reason = 'permission' AND w.cleared_at IS NULL AND w.since <= ? "
-        "AND s.ended_at IS NULL AND s.continued_in IS NULL", (sid, row["created_at"]),
-    ).fetchone()
-    state = "done" if still_waiting and enabled(conn) and now - row["created_at"] < ttl(conn) else "stale"
+    eligible = enabled(conn) and now - row["created_at"] < ttl(conn)
+    # 실제 발송할 채널과 대화가 정해진 뒤, 같은 키의 이전 발송 영수증을 확인하고 원자적으로 발송을 선점.
     with conn:
-        claimed = conn.execute("UPDATE remote_ask SET state = ? WHERE token = ? AND state = 'queued'",
-                               (state, row["token"])).rowcount
-    if state != "done" or not claimed:
+        claimed = conn.execute(
+            """
+            UPDATE remote_ask SET state = CASE WHEN ? AND EXISTS (
+                SELECT 1 FROM session_wait w JOIN agent_session s USING (session_id)
+                WHERE w.session_id = remote_ask.session_id
+                  AND w.reason = 'permission' AND w.cleared_at IS NULL AND w.since <= remote_ask.created_at
+                  AND s.ended_at IS NULL AND s.continued_in IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM remote_ask r WHERE r.session_id = w.session_id AND r.mode = remote_ask.mode
+                      AND r.created_at >= w.since
+                      AND (r.state = 'posting' OR (r.state = 'done' AND r.worker_notice_channel IS NOT NULL))
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM remote_ask r WHERE r.session_id = w.session_id AND r.mode = remote_ask.mode
+                      AND r.created_at >= w.dispatcher_wait_since AND r.created_at < w.since
+                      AND r.worker_wait_key = w.dispatcher_wait_key AND r.worker_wait_key = remote_ask.worker_wait_key
+                      AND r.state = 'done' AND r.worker_notice_channel = ? AND r.thread_ref = ?
+                      AND r.sent_at IS NOT NULL AND r.external_id IS NOT NULL
+                  )
+            ) THEN 'posting' ELSE 'stale' END
+            WHERE token = ? AND state = 'queued' RETURNING state
+            """,
+            (eligible, ch.name, thread_ref, row["token"]),
+        ).fetchone()
+    if claimed != ("posting",):
         return
     name = sid[:8] if re.fullmatch(r"[A-Za-z0-9-]+", sid) else "Codex"
     try:
@@ -866,11 +885,12 @@ def _post_worker_notice(conn, ch, row: dict, now: float, thread_ref: str | None,
             raise ValueError("channel did not return a message ID")
     except Exception as e:
         with conn:
-            conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ?", (row["token"],))
+            conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ? AND state = 'posting'", (row["token"],))
         log(f"Codex approval notice failed: {type(e).__name__}: {e}")
         return
     with conn:
-        conn.execute("UPDATE remote_ask SET sent_at = ? WHERE token = ?", (now, row["token"]))
+        conn.execute("UPDATE remote_ask SET state = 'done', sent_at = ?, worker_notice_channel = ?, thread_ref = ?, external_id = ? "
+                     "WHERE token = ? AND state = 'posting'", (now, ch.name, thread_ref, external_id, row["token"]))
 
 
 def _post_full(conn, ch, row: dict, thread_ref: str, log) -> bool:

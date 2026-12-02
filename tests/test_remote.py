@@ -923,15 +923,49 @@ def test_codex_worker_new_parallel_request_posts_after_suppressed_reopen(codex_w
     remote.flush(conn, ch, 101.0, CHAT)
     hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
     _codex_request(105.0)
-    remote.flush(conn, ch, 106.0, CHAT)
-    assert len(ch.sent) == 1
-
     _codex_request(107.0, command="pwd")
+    _codex_request(107.5, command="rg --files")
     remote.flush(conn, ch, 108.0, CHAT)
     assert len(ch.sent) == 2
 
 
-@pytest.mark.parametrize("previous", ["queued", "restart", "failed", "no-message-id", "unconfirmed"])
+def test_codex_worker_other_request_delivery_does_not_suppress_retry(codex_worker, monkeypatch):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(ch, "reply", lambda *args: None)
+        remote.flush(conn, ch, 101.0, CHAT)
+    _codex_request(102.0, command="pwd")
+    remote.flush(conn, ch, 103.0, CHAT)
+    assert len(ch.sent) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    _codex_request(105.0)
+    remote.flush(conn, ch, 106.0, CHAT)
+    assert len(ch.sent) == 2
+
+
+@pytest.mark.parametrize("change_before_hook", [True, False])
+def test_codex_worker_notice_follows_changed_telegram_dm(codex_worker, change_before_hook):
+    conn, _ = codex_worker
+    old_dm, new_dm = ButtonChannel(), ButtonChannel()
+    _codex_request(100.0)
+    remote.flush(conn, old_dm, 101.0, CHAT)
+    assert len(old_dm.sent) == 1
+
+    hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
+    if not change_before_hook:
+        _codex_request(105.0)
+    with conn:
+        store.set_setting(conn, "telegram_chat", "56")
+    if change_before_hook:
+        _codex_request(105.0)
+    remote.flush(conn, new_dm, 106.0, "56")
+    assert len(new_dm.sent) == 1
+
+
+@pytest.mark.parametrize("previous", ["queued", "restart", "failed", "no-message-id", "legacy"])
 def test_codex_worker_reopened_wait_posts_if_previous_delivery_unconfirmed(codex_worker, monkeypatch, previous):
     conn, _ = codex_worker
     ch = ButtonChannel()
@@ -947,13 +981,26 @@ def test_codex_worker_reopened_wait_posts_if_previous_delivery_unconfirmed(codex
             patch.setattr(ch, "reply", unconfirmed_reply)
             remote.flush(conn, ch, 101.0, CHAT)
         assert conn.execute("SELECT state, sent_at FROM remote_ask").fetchone() == ("failed", None)
-    elif previous == "unconfirmed":
+    elif previous == "legacy":
         with conn:
-            conn.execute("UPDATE remote_ask SET state = 'done'")  # legacy or interrupted send
+            conn.execute("UPDATE remote_ask SET state = 'done', sent_at = 101")  # no request or destination receipt
 
     hook.handle("codex", {"session_id": "s1", "hook_event_name": "PostToolUse"}, 104.0)
     _codex_request(105.0)
     remote.flush(conn, ch, 106.0, CHAT)
+    assert len(ch.sent) == 1
+
+
+@pytest.mark.parametrize("previous", ["legacy", "interrupted"])
+def test_codex_worker_retries_unconfirmed_send_in_same_wait(codex_worker, previous):
+    conn, _ = codex_worker
+    ch = ButtonChannel()
+    _codex_request(100.0)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = ?", ("done" if previous == "legacy" else "posting",))
+    remote.cancel_worker_notices(conn)
+    _codex_request(102.0)
+    remote.flush(conn, ch, 103.0, CHAT)
     assert len(ch.sent) == 1
 
 
