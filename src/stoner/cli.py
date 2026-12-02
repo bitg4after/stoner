@@ -1174,6 +1174,7 @@ def main() -> None:
     userrun.add_parser(sub, _duration)
     codex_telegram_p = sub.add_parser("codex-telegram", help="Run a Codex App Server turn with Telegram command approvals")
     codex_telegram_p.add_argument("--telegram-user", required=True, help="Telegram user ID in the bot’s private chat")
+    codex_telegram_p.add_argument("--plan", action="store_true", help="Start a Plan mode turn with choice questions")
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")
     config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
     config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
