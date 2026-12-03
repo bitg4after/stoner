@@ -59,7 +59,7 @@ def test_builtin_principles_are_general(monkeypatch, lang):
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", body)
     for word in ("cmux", "Telegram", "텔레그램", "Slack", "①", "②", "[승인]"):
         assert word not in body, word
-    assert body.count("\n## ") == 7 and len(body) < 4200
+    assert body.count("\n## ") == 7 and len(body) < 5000
     monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
     other = ingress.default_principles()
     assert other != body and other.count("\n- ") == body.count("\n- ")
@@ -224,3 +224,17 @@ def test_unreadable_builtin_principles_still_start(conn, tmp_path, monkeypatch):
     setv(conn, ingress.DISPATCHER_PRINCIPLES, "P.md")
     _, prompt, warn = ingress.dispatcher_start(conn, str(tmp_path))
     assert "P.md` 를 읽고" in prompt and "기본 원칙 없이" in warn
+
+
+@pytest.mark.parametrize(("lang", "rules"), [
+    ("ko", ("사용자가 다른 세션에서 직접 시작한 작업을 함께 담는다", "원금(또는 들어간 자본), 수수료를 뺀 순수익, 기간",
+            "그 PR 의 현재 상태와 head 를 확인", "리뷰 메시지에 `--reply` 하면 리뷰 세션으로 간다")),
+    ("en", ("work the user started directly in other sessions", "the principal or capital used, the net amount after fees",
+            "check the PR's current state and head", "`--reply` to a review message goes to the reviewer")),
+])
+def test_builtin_principles_carry_shared_dispatcher_lessons(monkeypatch, lang, rules):
+    """런타임(Claude·Codex) 메모리에만 있던 공통 운영 규칙이 기본 원칙에 들어 있어 두 dispatcher 가 같이 받음."""
+    monkeypatch.setenv("STONER_LANG", lang)
+    body = ingress.default_principles()
+    for rule in rules:
+        assert rule in body, rule
