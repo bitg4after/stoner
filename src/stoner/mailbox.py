@@ -430,16 +430,33 @@ def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] |
     return None
 
 
-def user_mark(conn: sqlite3.Connection, m: Message) -> tuple[str, str] | None:
-    """user_request 면 (머리줄 끝에 붙일 표시, 원문 줄). 원문 줄은 본문(4칸 들여쓰기)과 구분되게 2칸 들여쓰기 +
-    JSON 문자열 한 줄이라 본문으로 흉내 낼 수 없음."""
-    req = user_request(conn, m)
-    if not req:
+def verified_terminal_request(conn, kind, sender, refs) -> tuple[str, str] | None:
+    """dispatcher 가 넘긴 handoff 의 refs(`#<id>`) 중 그 dispatcher 터미널에 사용자가 직접 입력한 프롬프트 → (ID, 원문).
+    DB 기록으로만 판정: terminal_prompt 는 UserPromptSubmit hook 만 씀 (guard.record_prompt).
+    Rust(native/src/mailbox.rs user_request)도 같은 판정: 바꾸면 양쪽을 같이 고침."""
+    if kind != "handoff" or not refs or not is_dispatcher(conn, sender):
         return None
-    cut = "…" if len(req[2]) > USER_TEXT_MAX else ""  # 따옴표 밖이라 사용자가 쓴 … 와 구분됨
-    quoted = _quote_line(req[2][:USER_TEXT_MAX])
-    return (" · " + shared.text("mailbox.user_request", channel=req[0], id=req[1]),
-            shared.text("mailbox.user_text", text=quoted + cut))
+    me = store.resolve_session(conn, sender)
+    for ref in refs:
+        pid = ref.removeprefix("#")
+        row = conn.execute("SELECT session_id, text FROM terminal_prompt WHERE id = ?", (pid,)).fetchone()
+        if row and store.resolve_session(conn, row[0]) == me:
+            return pid, row[1]
+    return None
+
+
+def user_mark(conn: sqlite3.Connection, m: Message) -> tuple[str, str] | None:
+    """user_request 또는 verified_terminal_request 면 (머리줄 끝에 붙일 표시, 원문 줄). 원문 줄은 본문(4칸 들여쓰기)과
+    구분되게 2칸 들여쓰기 + JSON 문자열 한 줄이라 본문으로 흉내 낼 수 없음."""
+    if req := user_request(conn, m):
+        mark, text = shared.text("mailbox.user_request", channel=req[0], id=req[1]), req[2]
+    elif req := verified_terminal_request(conn, m.kind, m.sender, m.refs):
+        mark, text = shared.text("mailbox.user_prompt", id=req[0]), req[1]
+    else:
+        return None
+    cut = "…" if len(text) > USER_TEXT_MAX else ""  # 따옴표 밖이라 사용자가 쓴 … 와 구분됨
+    quoted = _quote_line(text[:USER_TEXT_MAX])
+    return " · " + mark, shared.text("mailbox.user_text", text=quoted + cut)
 
 
 def display_line(value: str) -> str:

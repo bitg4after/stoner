@@ -161,6 +161,12 @@ dispatcher 가 넘긴 handoff 의 `refs` 에 `#<원 메시지 id>` 가 있고 �
 - 원 메시지가 `external:<채널>` 발신이고 받은 쪽이 그 dispatcher 세션
 - `inbound` 기록상 전달된 메시지가 아니고, 쓴 사람이 지금 `<채널>_allowed_users` 안
 
+dispatcher 터미널에서 받은 요청도 같은 방식으로 붙임: dispatcher 세션에 사용자가 직접 입력한 프롬프트는 UserPromptSubmit hook 이 `terminal_prompt` 에 기록하고(`guard.record_prompt`) 그 턴에 `[stoner] 이 입력의 원문 ID: #<id>` 를 알려 줌. dispatcher 가 handoff 에 `--ref '#<id>'` 를 붙이면 머리줄 끝에 `사용자 원문 참고 · 터미널 #<id>`, 그 아래에 같은 `  원문:` 줄을 붙임 (`mailbox.verified_terminal_request`, Rust 같은 판정). 할 일표에는 refs 없이 넘긴 handoff 처럼 한 줄이 생김.
+
+- 보낸 쪽이 dispatcher 이고 기록의 세션이 그 dispatcher (이어진 세션 포함)
+- 기록하지 않는 입력: stoner 깨우기 알림, stoner 가 입력창에 넣은 채널 글(`typed_prompt`, 30초), 보호 표시(`session_guard`)가 붙은 dispatcher 의 입력
+- 기록은 hook 만 씀. `stoner query` 로 읽을 수 없고, 30일 지나면 지움
+
 The marker identifies a channel record matched by the sender-supplied reference. Authenticate the caller and confirm the requested scope separately. Sender-supplied subjects and ticket labels appear on separate indented lines, along with the body. The quoted original helps establish scope. Protected actions such as pushing, opening a PR, deleting, merging, changing Jira, spending money or publishing externally still require approval through the trusted channel workflow.
 
 ## dispatcher 안내문 (요지)

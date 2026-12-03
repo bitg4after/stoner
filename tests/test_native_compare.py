@@ -425,7 +425,10 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
         # zz 가 dispatcher 이고 사용자 채널 요청(m-user)을 받아 s2 에 넘김 (m-ref, mailbox.user_mark 표시)
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'zz', 1.0)")
         store.set_setting(conn, "slack_allowed_users", "U1")
-        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]')):
+        # zz 터미널 입력(p0000001)을 근거로 단 handoff (m-term, 사용자 원문 참고 · 터미널 표시)
+        conn.execute("INSERT INTO terminal_prompt VALUES ('p0000001', 'zz', '터미널 \"원문\"\n둘째', 1.0)")
+        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]'),
+                                   ("m-term", "zz", "s2", '["#p0000001"]')):
             conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
                          "expires_at) VALUES (?, 'handoff', ?, 'session', ?, '요약', ?, 'normal', 'submitted', ?, ?)",
                          (mid, snd, tv, refs, now - 5, now + 3600))

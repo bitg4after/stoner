@@ -451,6 +451,14 @@ CREATE TABLE IF NOT EXISTS typed_prompt (
     session_id      TEXT PRIMARY KEY,
     at              REAL NOT NULL
 );
+-- dispatcher 터미널에서 사용자가 직접 입력한 프롬프트 (guard.record_prompt, UserPromptSubmit hook 만 씀).
+-- dispatcher 가 handoff 에 --ref '#<id>' 로 붙이면 받는 세션에 원문을 보임 (mailbox.verified_terminal_request). stoner query 로 못 읽음
+CREATE TABLE IF NOT EXISTS terminal_prompt (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    at              REAL NOT NULL
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

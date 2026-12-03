@@ -276,10 +276,15 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             # Codex 는 Claude 의 asyncRewake 가 없음 → 쉬는 중이라고 기록만 하고, 메시지가 오면 listen 이 codex queue 로 전달
             from stoner import adapters
             adapters.codex_wait(conn, session_id, now)
+        prompt_id = None
         if event == "UserPromptSubmit":
             from stoner import guard
             guard.on_prompt(conn, session_id, payload.get("prompt"), now)
+            prompt_id = guard.record_prompt(conn, session_id, payload.get("prompt"), now)
         context = []
+        if event == "UserPromptSubmit" and prompt_id:
+            from stoner import shared
+            context.append(shared.text("hook.terminal_prompt", id=prompt_id))
         # Codex 는 MCP 서버·셸에 자기 세션 ID 를 알려 주지 않아서, 메시지 도구에 넘길 값을 대화에 직접 알려 줌
         if agent == "codex" and event == "SessionStart":
             from stoner import shared
