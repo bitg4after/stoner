@@ -202,3 +202,25 @@ def test_via_dispatcher_expands_and_rejects(env):
     assert r.to_value == FULL
     with pytest.raises(ValueError):
         mailbox.via_dispatcher(conn, "user", "session", "deadbeef", "b")
+
+
+def test_cli_inbox_puts_channel_requests_first_and_folds_repeated_events(env, capsys):
+    """반복 event 가 쌓여도 안 읽은 채널 요청이 맨 위에 보이고, 같은 발신·제목의 event 는 한 줄로 접힘."""
+    import argparse
+    from stoner import cli
+    conn = store.connect()
+    req = send(conn, kind="handoff", sender="external:slack", to_type="session", to_value="s1", body="그만보내",
+               external_ok=True, now=20.0)
+    waits = [send(conn, sender="w1", to_type="session", to_value="s1", subject="codex-approval-wait",
+                  body=f"승인 대기 {i}", now=21.0 + i) for i in range(12)]
+    other = send(conn, sender="w2", to_type="session", to_value="s1", subject="done", now=40.0)
+    with conn:
+        mailbox.mark_delivered(conn, [req, *waits, other], "s1", "test", 50.0)
+    cli.cmd_inbox(argparse.Namespace(session="s1", all=False, since=None))
+    lines = capsys.readouterr().out.splitlines()
+    heads = [line.split()[0] for line in lines if line.startswith("#")]
+    assert heads == [f"#{req}", f"#{other}", f"#{waits[-1]}"]
+    folded = next(line for line in lines if "같은 알림" in line)
+    assert "11건" in folded and f"#{waits[0]}" not in folded and folded.endswith("…")
+    cli.cmd_inbox(argparse.Namespace(session="s1", all=True, since=None))  # --all 은 그대로 전부
+    assert sum(line.startswith("#") for line in capsys.readouterr().out.splitlines()) == 14
