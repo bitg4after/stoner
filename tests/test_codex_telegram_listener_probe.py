@@ -7,7 +7,8 @@ from stoner.channels import Inbound
 from stoner.codex_telegram import Approvals
 
 from .test_codex_telegram import Bot, CWD, approval
-from .test_ingress import FakeChannel, conn  # use the regular isolated listener fixture
+from .test_ingress import FakeChannel
+from .test_ingress import conn as conn  # use the regular isolated listener fixture
 
 
 class SharedBotProbe(Bot, FakeChannel):

@@ -454,7 +454,7 @@ CREATE TABLE IF NOT EXISTS typed_prompt (
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
-MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
+MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("agent_session", "app_server_pid", "INTEGER"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
               ("session_worktree", "worked_at", "REAL"), ("work_unit", "parent_title", "TEXT"),
@@ -818,6 +818,11 @@ def _alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def app_server_owned(conn, session_id: str) -> bool:
+    row = conn.execute("SELECT app_server_pid FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+    return bool(row and _alive(row[0]))
 
 
 def live_ids(conn, live) -> dict[str, int]:

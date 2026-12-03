@@ -163,7 +163,7 @@ def _codex_live() -> dict[str, int] | None:
     out = run(["lsof", "-p", ",".join(pids), "-Fpn"], timeout=10, check=False)
     if not out or not out.startswith("p"):
         return None
-    sessions = str(Path.home() / ".codex" / "sessions") + "/"
+    sessions = str((Path.home() / ".codex" / "sessions").resolve()) + "/"
     live, pid = {}, 0
     for line in out.splitlines():
         if line.startswith("p"):

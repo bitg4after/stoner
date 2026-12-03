@@ -146,14 +146,15 @@ def call(name: str, args: dict) -> str:
                 ticket = ticket or orig_ticket
             if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
                 raise ValueError(t("mcp.routine_restricted"))
-            if to_type == "new":
+            if to_type in ("new", "new-app-server"):
                 from stoner import ingress
                 if args.get("asks"):
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                   subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
-                                                  engine=args.get("engine", "claude"), model=args.get("model"),
-                                                  tags=args.get("tags") or [], tag_new=args.get("tag_new"))
+                                                  engine=args.get("engine", "codex" if to_type == "new-app-server" else "claude"),
+                                                  model=args.get("model"), tags=args.get("tags") or [],
+                                                  tag_new=args.get("tag_new"), app_server=to_type == "new-app-server")
                 return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")

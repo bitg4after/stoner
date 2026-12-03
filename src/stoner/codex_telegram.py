@@ -385,12 +385,12 @@ def worker_receipt(path, cwd):
 
 
 def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, record=None,
-             resume_thread=None, persistent=False):
+             resume_thread=None, persistent=False, handoff=None, server_pid=None):
     if (follow_up is None) != (record is None):
         raise ApprovalError("The opt-in worker requires a follow-up prompt and a receipt.")
     try:
         return _run_turn(approvals, prompt, read, output, plan=plan, follow_up=follow_up, record=record,
-                         resume_thread=resume_thread, persistent=persistent)
+                         resume_thread=resume_thread, persistent=persistent, handoff=handoff, server_pid=server_pid)
     except (OSError, KeyboardInterrupt):
         if record is not None:
             record("stopped")
@@ -399,11 +399,12 @@ def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, rec
         approvals.close()
 
 
-def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resume_thread, persistent):
+def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resume_thread, persistent, handoff, server_pid):
     def ask(method, request_id, params):
         approvals.send({"method": method, "id": request_id, "params": params})
 
     thread = turn = model = None
+    last_reply = None
     slot = 1
 
     def start_turn(text):
@@ -498,12 +499,16 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resum
                 if persistent:
                     approvals.note("Codex thread " + json.dumps(thread) + " is ready in "
                                    + json.dumps(approvals.cwd) + ".")
+                if handoff is not None:
+                    prompt = handoff.prepare(thread, server_pid)
                 stage = start_turn(prompt)
                 stage_deadline = approvals.clock() + 30
             else:
                 turn = result.get("turn", {}).get("id")
                 if not isinstance(turn, str) or not turn:
                     raise ApprovalError("App Server did not return a turn ID.")
+                if handoff is not None:
+                    handoff.accept()
                 if record is not None:
                     record("started", slot=slot, thread=thread, turn=turn)
                 stage = None
@@ -518,7 +523,8 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resum
             if item.get("type") == "commandExecution":
                 approvals.command_finished(item.get("id"), item.get("status"))
             elif item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
-                rendered = json.dumps(item["text"], ensure_ascii=False)
+                last_reply = item["text"]
+                rendered = json.dumps(last_reply, ensure_ascii=False)
                 output("".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in rendered))
         elif method == "turn/completed" and params.get("turn", {}).get("id") == turn:
             status = params["turn"].get("status")
@@ -530,6 +536,8 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resum
                 raise ApprovalError(f"Codex ended the turn with status: {status}.")
             if record is not None and (approvals.approval_blocked or approvals.pending):
                 raise ApprovalError("The worker stopped at an unanswered or declined approval. Review its receipt.")
+            if handoff is not None:
+                handoff.reply(redact(last_reply) if last_reply else None)
             if record is not None:
                 record("completed", slot=slot, thread=thread, turn=turn)
             if slot == 1 and follow_up is not None:
@@ -621,7 +629,7 @@ class ListenerCallbacks:
 
 
 def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_up=None, record=None,
-                 listener_callbacks=None, resume_thread=None):
+                 listener_callbacks=None, resume_thread=None, handoff=None):
     if listener_callbacks is not None and (channel.name != bot.NAME or listener_callbacks.user != user):
         raise ApprovalError("App Server worker does not match the registered Telegram chat.")
     events = Queue()
@@ -653,9 +661,16 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
 
     registration = (listener_callbacks.register(events, resume_thread=resume_thread)
                     if listener_callbacks is not None else nullcontext())
+    if handoff is not None:
+        handoff.preflight()
+    elif resume_thread is not None:
+        from stoner.codex_worker import require_unowned_thread
+
+        require_unowned_thread(resume_thread)
+    child_env = {"env": {k: v for k, v in os.environ.items() if k != "STONER_LAUNCH_ID"}} if handoff is not None else {}
     with registration as cards, subprocess.Popen(
         [executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True,
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True, **child_env,
     ) as server:
         def read(timeout):
             try:
@@ -673,12 +688,14 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
             server.stdin.flush()
 
         try:
+            if handoff is not None:
+                handoff.claim_resume(server.pid)
             Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
             if listener_callbacks is None:
                 Thread(target=callbacks, daemon=True).start()
             return run_turn(Approvals(channel, user, cwd, send, note=operator_note, cards=cards), prompt, read, print,
                             plan=plan, follow_up=follow_up, record=record, resume_thread=resume_thread,
-                            persistent=listener_callbacks is not None)
+                            persistent=listener_callbacks is not None, handoff=handoff, server_pid=server.pid)
         finally:
             stopped.set()
             if server.poll() is None:
@@ -687,6 +704,11 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
                     server.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     server.kill()
+                    server.wait(timeout=3)
+            if handoff is not None:
+                handoff.close()
+                if handoff.prepared and not handoff.accepted:
+                    operator_note("The handoff was dispatched without a confirmed turn. Check the saved thread before retrying.")
 
 
 def _validate_thread_id(thread):
@@ -712,6 +734,22 @@ def main(args):
     if not shared and (resume_thread is not None or peer is not None):
         raise SystemExit("Use --shared-listen for resume or a second worker.")
     _validate_thread_id(resume_thread)
+    handoff_id = getattr(args, "handoff_id", None)
+    if handoff_id is not None:
+        handoff_id = handoff_id.removeprefix("#")
+        if not re.fullmatch(r"[0-9a-f]{8}", handoff_id) or not shared or args.prompt is not None or follow_up or peer:
+            raise SystemExit("Select one Stoner handoff with --shared-listen and --handoff-id, without a manual prompt.")
+        from stoner.codex_worker import MailboxHandoff
+
+        handoff = MailboxHandoff(handoff_id, str(cwd), resume_thread)
+        try:
+            handoff.preflight()
+        except ApprovalError as exc:
+            raise SystemExit(str(exc)) from None
+    elif args.prompt is None:
+        raise SystemExit("Supply a prompt or select a Stoner handoff with --handoff-id.")
+    else:
+        handoff = None
     if peer is not None:
         peer_dir, peer_thread, peer_prompt = peer
         peer_cwd = Path(peer_dir).expanduser().resolve()
@@ -751,6 +789,8 @@ def main(args):
         options = {"plan": args.plan}
         if listener_callbacks is not None:
             options.update(listener_callbacks=listener_callbacks, resume_thread=resume_thread)
+        if handoff is not None:
+            options["handoff"] = handoff
         if receipt is None:
             _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, **options)
         else:

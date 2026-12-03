@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from stoner import adapters, codex_telegram, ingress, store
+from stoner import adapters, agents, codex_telegram, ingress, store
 from stoner.channels import Inbound
 from stoner.codex_telegram import Approvals
 
@@ -230,6 +230,7 @@ send(method="turn/completed", params={"threadId": thread, "turn": {"id": "turn",
         store.set_setting(conn, "telegram_chat", "11")
     monkeypatch.setattr(ingress, "keep_awake", lambda: None)
     monkeypatch.setattr(ingress, "_manage_loop", lambda *_: None)
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({}, {"codex"}))
 
     def run(cwd, prompt, resume_thread=None):
         try:

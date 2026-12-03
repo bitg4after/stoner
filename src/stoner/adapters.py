@@ -376,11 +376,13 @@ def codex_turn_end(conn: sqlite3.Connection, session_id: str, payload: dict, now
 def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
     """Claude 가 아닌 살아 있는 세션에 깨울 메시지가 있으면 cmux(프로세스 tty 로 surface 를 찾으면) 또는 herdr 로 알림.
     (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외."""
-    rows = conn.execute("SELECT session_id, agent, pid, waiter_token, waiter_until, start_cwd, last_prompt_at "
+    rows = conn.execute("SELECT session_id, agent, pid, waiter_token, waiter_until, start_cwd, last_prompt_at, app_server_pid "
                         "FROM agent_session WHERE ended_at IS NULL AND agent != 'claude'").fetchall()
     targets = []
     results = []
-    for sid, agent, pid, waiter, until, cwd, prompted in rows:
+    for sid, agent, pid, waiter, until, cwd, prompted, app_server_pid in rows:
+        if agent == "codex" and store._alive(app_server_pid):
+            continue
         if agent == "codex" and waiter == CODEX_WAITER and until and until > now:
             # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
             pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]

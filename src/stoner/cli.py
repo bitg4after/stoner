@@ -576,7 +576,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         args.ticket = args.ticket or orig_ticket
     elif args.to != "broadcast":
         to_type, _, to_value = args.to.partition(":")
-        if to_type == "new":
+        if to_type in ("new", "new-app-server"):
             from stoner import ingress, remote
             try:
                 if args.attach:
@@ -585,8 +585,9 @@ def cmd_send(args: argparse.Namespace) -> None:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                                  priority=args.priority, engine=args.engine or "claude", model=args.model,
-                                                  tags=args.tag, tag_new=args.tag_new)
+                                                  priority=args.priority, model=args.model,
+                                                  engine=args.engine or ("codex" if to_type == "new-app-server" else "claude"),
+                                                  tags=args.tag, tag_new=args.tag_new, app_server=to_type == "new-app-server")
             except ValueError as e:
                 raise SystemExit(str(e))
             print(msg_id)
@@ -1183,7 +1184,8 @@ def main() -> None:
                                   help="Run a second opt-in worker on the same listener")
     codex_telegram_p.add_argument("--follow-up", help="Explicit second prompt on the same dedicated worker")
     codex_telegram_p.add_argument("--worker-receipt", help="New private receipt file outside the workspace")
-    codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")
+    codex_telegram_p.add_argument("--handoff-id", help="Run one explicitly selected Stoner handoff from the mailbox")
+    codex_telegram_p.add_argument("prompt", nargs="?", help="Prompt for this Codex turn when no handoff is selected")
     config_p = sub.add_parser("config", help=t("설정 보기·바꾸기"))
     config_p.add_argument("action", nargs="?", choices=["get", "set", "unset", "approve"], default="get")
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))

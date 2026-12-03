@@ -1276,7 +1276,7 @@ def work_template(conn: sqlite3.Connection) -> str:
 
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine="claude",
-                model=None, tags=(), tag_new=None) -> tuple[str, str]:
+                model=None, tags=(), tag_new=None, app_server=False) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     메시지를 session:<새 ID> 로 기록한 같은 트랜잭션 안에서 띄움 → 띄우기 실패면 기록도 되돌려 받을 세션 없는 메시지가 남지 않음."""
     role = get_role(conn)
@@ -1284,7 +1284,9 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         raise ValueError(t("--to new 는 dispatcher 세션만 쓸 수 있음"))
     if kind != "handoff":
         raise ValueError(t("--to new 는 --kind handoff 로만 보낼 수 있음"))
-    template = work_template(conn)
+    if app_server and (engine != "codex" or model is not None):
+        raise ValueError("The opt-in App Server worker uses the installed Codex configuration.")
+    template = None if app_server else work_template(conn)
     root = Path(store.work_root()).resolve()
     path = Path(cwd).expanduser().resolve() if cwd else root
     if not path.is_dir() or not path.is_relative_to(root):
@@ -1300,7 +1302,10 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         if selection not in (f"모델: {profile.model}", f"model: {profile.model}"):
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     sid = str(uuid.uuid4())
-    report = profile.report(sid, worker=True)
+    if app_server:
+        sid = "app-server-" + sid
+    report = ("Queued for an operator-selected Codex App Server worker" if app_server
+              else profile.report(sid, worker=True))
     try:
         with conn:
             if engine == "codex":
@@ -1313,11 +1318,12 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             if request:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])
-            launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
             name = work_title(subject, body)
-            from stoner import lanes
-            spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(), name=name,
-                  workspace=lanes.spawn_workspace(conn), **launch_options)
+            if not app_server:
+                launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
+                from stoner import lanes
+                spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(),
+                      name=name, workspace=lanes.spawn_workspace(conn), **launch_options)
             from stoner import tabs
             tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
     except OSError as e:

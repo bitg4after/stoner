@@ -239,6 +239,8 @@ def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locat
     """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
     if s.agent == "codex":
+        if store.app_server_owned(conn, s.session_id):
+            return tried
         # Codex 는 대화들이 데몬 하나를 같이 써서 pid·tty 로 터미널을 못 찾을 수 있음 → 데몬에 큐로 넣음 (턴 중이면 끝난 뒤 실행)
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
         if adapters.codex_queue(s.session_id, adapters.herdr_notice(s.session_id, count), cwd[0] if cwd else None):
@@ -332,7 +334,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         if now - oldest < wake_sec:
             continue  # 대기자는 3초마다 봄 → 그 안에 가져가는 게 보통
         s = load_session(conn, sid)
-        if not s or s.continued_in:
+        if not s or s.continued_in or (s.agent == "codex" and store.app_server_owned(conn, sid)):
             continue
         if ids is None:
             if live is None:
