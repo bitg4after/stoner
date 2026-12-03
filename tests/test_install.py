@@ -469,6 +469,11 @@ def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, 
 
     def decline(prompt):
         preview = capsys.readouterr().out
+        if codex_sandbox.RULES_NAME in preview:
+            assert '+prefix_rule(pattern = ["git", "push"], decision = "prompt",' in preview
+            return False
+        assert '+sandbox_mode = "workspace-write"' in preview
+        assert '+approval_policy = "on-request"' in preview
         assert "-network_access = false" in preview
         assert "+network_access = true" in preview
         assert all(root in preview for root in roots)
@@ -487,7 +492,9 @@ def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, 
     updated = config.read_text()
     before, after = tomllib.loads(original), tomllib.loads(updated)
     before["sandbox_workspace_write"].update(network_access=True, writable_roots=[*roots, "/existing"])
+    before.update(sandbox_mode="workspace-write", approval_policy="on-request")
     assert after == before
+    assert codex_sandbox.rules_path().read_text() == codex_sandbox.CONFIRM_RULES
     assert all(comment in updated for comment in ("# keep this", "# keep this too", "# keep this path"))
     assert (store.data_dir() / "backups/custom-codex__config.toml.last").read_text() == original
     assert codex_sandbox.status(roots)[0]
@@ -504,10 +511,47 @@ def test_codex_sandbox_reports_missing_and_can_create_config(codex_sandbox_home)
     assert codex_sandbox.required_roots() == roots
     assert not codex_sandbox.status(roots)[0]
     codex_sandbox.offer(roots, dry_run=False, approve=True)
-    assert tomllib.loads(config.read_text())["sandbox_workspace_write"] == {
-        "network_access": True, "writable_roots": roots,
+    assert tomllib.loads(config.read_text()) == {
+        "sandbox_mode": "workspace-write", "approval_policy": "on-request",
+        "sandbox_workspace_write": {"network_access": True, "writable_roots": roots},
     }
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    assert codex_sandbox.status(roots)[0]
+
+
+def test_codex_sandbox_top_level_values_respect_user_choices(codex_sandbox_home):
+    import tomllib
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    config.parent.mkdir()
+    config.write_text("sandbox_mode = 'read-only' # keep\napprovals_reviewer = \"auto_review\"\n")
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    text = config.read_text()
+    values = tomllib.loads(text)
+    assert values["sandbox_mode"] == "workspace-write" and "# keep" in text
+    assert values["approval_policy"] == "on-request" and values["approvals_reviewer"] == "auto_review"
+
+    # A broader choice the user already made stays as it is.
+    config.write_text('sandbox_mode = "danger-full-access"\napproval_policy = "never"\n')
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    values = tomllib.loads(config.read_text())
+    assert (values["sandbox_mode"], values["approval_policy"]) == ("danger-full-access", "never")
+
+
+def test_codex_confirm_rules_are_reported_and_backed_up(codex_sandbox_home):
+    from stoner import codex_sandbox, store
+
+    config, roots = codex_sandbox_home
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    rules = codex_sandbox.rules_path()
+    rules.write_text("# edited by hand\n")
+    ok, detail = codex_sandbox.status(roots)
+    assert not ok and codex_sandbox.RULES_NAME in detail
+    codex_sandbox.offer(roots, dry_run=False, approve=True)
+    assert rules.read_text() == codex_sandbox.CONFIRM_RULES
+    assert (store.data_dir() / f"backups/custom-codex__rules__{codex_sandbox.RULES_NAME}.last").read_text() == "# edited by hand\n"
+    assert codex_sandbox.status(roots)[0]
 
 
 @pytest.mark.parametrize("original", [
@@ -564,7 +608,7 @@ def test_codex_sandbox_through_setup_and_doctor(
     codex_sandbox_home, monkeypatch, capsys, installed, flags, applied,
 ):
     import sys
-    from stoner import cli, hooks_install, lifecycle, scanner, setup
+    from stoner import cli, codex_sandbox, hooks_install, lifecycle, scanner, setup
 
     config, roots = codex_sandbox_home
     monkeypatch.setenv("STONER_LANG", "en")
@@ -583,10 +627,33 @@ def test_codex_sandbox_through_setup_and_doctor(
     assert ("Codex sandbox settings (workspace-write)" in output) is installed
     assert ("+network_access = true" in output) is installed
     assert config.exists() is applied
-    assert not (config.parent / "rules").exists()
+    assert (config.parent / "rules" / codex_sandbox.RULES_NAME).exists() is applied
     if installed:
         assert all(root in output for root in roots)
-        assert ("network_access or writable_roots missing" in output) is not applied
+        assert ("sandbox_mode, approval_policy, network_access or writable_roots missing" in output) is not applied
+
+
+def test_setup_can_skip_codex_sandbox_proposal(codex_sandbox_home, monkeypatch, capsys):
+    import sys
+    from stoner import cli, hooks_install, lifecycle, scanner, setup
+
+    config, _ = codex_sandbox_home
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.setattr(setup, "_which", lambda name: "/bin/codex" if name == "codex" else None)
+    monkeypatch.setattr(setup, "setup_ingress", lambda *args: [])
+    for module, name in ((lifecycle, "ensure_layout"), (scanner, "install"), (hooks_install, "install"),
+                         (hooks_install, "install_cmux_permissions"), (install, "install_mcp"),
+                         (install, "install_skill")):
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import", "--no-codex-sandbox", "--apply-codex-sandbox"])
+
+    cli.main()
+
+    output = capsys.readouterr().out
+    assert "+network_access = true" not in output
+    assert not config.exists() and not (config.parent / "rules").exists()
+    assert "Codex sandbox settings (workspace-write)" in output
 
 
 def test_codex_doctor_reports_risky_existing_rules(codex_sandbox_home, monkeypatch, capsys):

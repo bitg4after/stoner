@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 ### Added
+- Fewer Codex approval prompts: setup also proposes `sandbox_mode = "workspace-write"` and `approval_policy = "on-request"`, and separately proposes `rules/stoner-confirm.rules` so push, merge, delete and secret lookups keep asking. Existing files are diffed and backed up before replacement. `stoner doctor` reports missing values and rules, and `--no-codex-sandbox` skips the proposals.
 - `stoner setup` shows a terminal banner that adapts to the window width. `setup --dry-run` shows a concise preview, `--verbose` shows the full changes, and `doctor --compact` shows the same integration diagnostics.
 - Initial Codex MCP registration previews and applies per-tool approvals for routine Stoner work. The new `routine` tool limits sends to internal recipients and provides ordinary memo, tag and goal operations. `stoner setup --no-codex-approve` skips the defaults, and repeat setup preserves existing approval settings.
 - First-time Claude setup offers the same routine MCP allowances through the trusted hook for unguarded sessions. `--no-claude-approve` skips the offer, while existing hook choices and ask/deny policies are preserved. Claude `fast_read` also covers supported CLI task, tag, goal and memo lookups.

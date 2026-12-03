@@ -79,7 +79,7 @@ def invalid_message(path: Path) -> str:
     return t("Codex 설정을 읽거나 안전하게 수정할 수 없음. {path} 확인", path=path)
 
 
-def edit(path: Path, propose, confirm, *, dry_run: bool) -> bool:
+def edit(path: Path, propose, confirm, *, dry_run: bool, validate=parse) -> bool:
     """Propose and validate one authorized change, then apply it to that same snapshot."""
     try:
         target = path.resolve()
@@ -88,7 +88,7 @@ def edit(path: Path, propose, confirm, *, dry_run: bool) -> bool:
         after = propose(before or "")
         if after is None or before == after:
             return False
-        parse(after)
+        validate(after)
         # Show the proposal even in dry-run, without asking for approval then.
         if not confirm(before, after, dry_run) or dry_run:
             return False
