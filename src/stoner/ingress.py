@@ -1362,9 +1362,11 @@ def _waiting(conn, now: float, role: str = ROLE) -> list[tuple[str, float]]:
 def _undelivered(conn, sid: str, now: float) -> list[tuple[str, float]]:
     """그 세션 주소인데 아직 전달 안 된 깨울 메시지 (id, created_at). 자기가 보낸 것은 원래 전달 안 되므로 뺌
     (세션 합치기 뒤 발신·수신이 같은 세션이 된 옛 메시지 등)."""
+    agent = "COALESCE((SELECT agent FROM agent_session WHERE session_id = ?1), 'claude')"
     return conn.execute(
         "SELECT id, created_at FROM message m WHERE to_type = 'session' AND to_value = ?1 AND sender != ?1 "
         "AND (expires_at IS NULL OR expires_at > ?2) AND (priority = 'wake' OR kind IN ('handoff', 'reply')) "
+        f"AND {mailbox.GUARD_DELIVERY_SQL.format(agent=agent)} "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?1) "
         "ORDER BY created_at", (sid, now)).fetchall()
 

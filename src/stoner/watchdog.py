@@ -119,10 +119,12 @@ def load_session(conn: sqlite3.Connection, sid: str) -> Session | None:
 def undelivered(conn: sqlite3.Connection, now: float, exclude=frozenset()) -> dict[str, list[tuple[str, float]]]:
     """세션 → 아직 안 가져간 깨울 메시지 [(id, created_at)] (오래된 순). 자기가 보낸 것은 원래 전달 안 되므로 뺌."""
     out: dict[str, list[tuple[str, float]]] = {}
+    agent = "COALESCE((SELECT agent FROM agent_session WHERE session_id = m.to_value), 'claude')"
     for mid, sid, created in conn.execute(
             "SELECT m.id, m.to_value, m.created_at FROM message m WHERE m.to_type = 'session' "
             "AND m.sender != m.to_value AND (m.expires_at IS NULL OR m.expires_at > ?1) AND m.created_at > ?2 "
             "AND (m.priority = 'wake' OR m.kind IN ('handoff', 'reply')) "
+            f"AND {mailbox.GUARD_DELIVERY_SQL.format(agent=agent)} "
             "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = m.to_value) "
             "ORDER BY m.created_at", (now, now - WINDOW)):
         if sid not in exclude:

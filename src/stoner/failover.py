@@ -233,14 +233,19 @@ class Diagnosis:
         return bool(self.reasons)
 
 
-def pending_external(conn: sqlite3.Connection, sid: str | None, now: float) -> list[tuple[str, float]]:
+def pending_external(conn: sqlite3.Connection, sid: str | None, now: float, *,
+                     deliverable_only: bool = False) -> list[tuple[str, float]]:
     """디스패처(역할 주소 또는 그 세션 주소)로 온 사용자 채널 요청 중 ack·상태 변경·그 세션의 답장이 없는 것.
-    전달됐는지는 보지 않음 (확인 창에 멈춘 동안 Stop hook 주입으로 '전달됨' 이 될 수 있음)."""
+    전달됐는지는 보지 않음 (확인 창에 멈춘 동안 Stop hook 주입으로 '전달됨' 이 될 수 있음).
+    감시는 현재 세션에 전달 가능한 요청만 집계하고, 역할 승계는 모든 미처리 요청을 유지."""
     from stoner import ingress
+    agent = "COALESCE((SELECT agent FROM agent_session WHERE session_id = ?4), 'claude')"
+    guard_filter = f"AND {mailbox.GUARD_DELIVERY_SQL.format(agent=agent)} " if deliverable_only else ""
     return conn.execute(
         "SELECT m.id, m.created_at FROM message m WHERE m.sender LIKE 'external:%' AND m.kind = 'handoff' "
         "AND m.state = 'submitted' AND (m.expires_at IS NULL OR m.expires_at > ?1) AND m.created_at > ?2 "
         "AND ((m.to_type = 'role' AND m.to_value = ?3) OR (m.to_type = 'session' AND m.to_value = ?4)) "
+        f"{guard_filter}"
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.acked_at IS NOT NULL) "
         "AND NOT EXISTS (SELECT 1 FROM message r WHERE r.reply_to = m.id AND r.sender = ?4) "
         "ORDER BY m.created_at", (now, now - watchdog.WINDOW, ingress.ROLE, sid or "")).fetchall()
@@ -291,7 +296,7 @@ def diagnose(conn: sqlite3.Connection, now: float, live=None) -> Diagnosis | Non
             return None
     s = watchdog.load_session(conn, sid) if sid else None
     alive = bool(s) and ingress.is_alive(conn, sid, live)
-    pending = pending_external(conn, sid, now)
+    pending = pending_external(conn, sid, now, deliverable_only=True)
     late = [c for _, c in pending if now - c >= setting(conn, "failover_alert_sec")]
     reasons, idle = [], False
     if s and alive and (d := open_dialog(conn, s, now)) and now - d[0] >= setting(conn, "failover_dialog_sec"):
@@ -600,7 +605,7 @@ def status_text(conn: sqlite3.Connection, now: float) -> str:
         lines.append(t("디스패처 세션 없음"))
     if not hook_review:
         lines.append(t("판정: {verdict}", verdict="; ".join(d.reasons) if d and d.abnormal else t("정상")))
-    pending = pending_external(conn, role.session_id if role else None, now)
+    pending = pending_external(conn, role.session_id if role else None, now, deliverable_only=True)
     if pending:
         lines.append(t("확인 안 된 요청: {ids}", ids=_ids([m for m, _ in pending])))
     try:
@@ -697,7 +702,7 @@ def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: s
     if role and role.spawned_at and not store.session_exists(conn, role.session_id):
         template, approved = ingress.dispatcher_template(conn)
         if approved and template == ingress.DISPATCHER_TEMPLATES["cmux"]:
-            pending = pending_external(conn, role.session_id, now)
+            pending = pending_external(conn, role.session_id, now, deliverable_only=True)
             if ingress.check_dispatcher_hook_review(conn, role, now, ch, pending[0][0] if pending else None, log):
                 return "wait"
     d = diagnose(conn, now, live)

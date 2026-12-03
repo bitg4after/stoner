@@ -126,6 +126,8 @@ class Message:
 
 COLUMNS = "id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, priority, state, created_at"
 READ_COLUMNS = COLUMNS + ", tags"  # 읽을 때만 (tags 는 보낸 뒤 자동 태그를 합쳐 UPDATE 로 씀)
+# 도구 제한 훅이 있는 Claude 세션에만 보호 메시지 전달 가능.
+GUARD_DELIVERY_SQL = "({agent} = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id))"
 
 
 def session_target(conn, ref: str) -> str:
@@ -328,8 +330,7 @@ def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[M
     rows = conn.execute(
         f"SELECT {READ_COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
-        # 도구 제한 hook 이 없는 에이전트는 다른 사람의 요청 표시가 붙은 메시지를 받지 않음 (broadcast·ticket 주소 포함)
-        "AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) "
+        f"AND {GUARD_DELIVERY_SQL.format(agent='?')} "
         "ORDER BY created_at",
         (now, session_id, row[0]),
     ).fetchall()
