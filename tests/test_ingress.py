@@ -1800,6 +1800,24 @@ def test_codex_worker_binds_the_native_thread_before_delivering_handoff(conn, di
     assert conn.execute("SELECT session_id FROM spawned_work").fetchall() == [("actual-codex-thread",)]
 
 
+def test_codex_worker_binds_on_first_mcp_call_when_session_start_hook_did_not_run(conn, disp, monkeypatch, capsys):
+    """Codex 가 hook 검토 대기 등으로 SessionStart hook 을 안 돌려도, 작업 세션의 첫 MCP 호출에서 예약 ID 를 실제 ID 로 이음.
+    안 이으면 넘긴 handoff 가 예약 ID 에 남아 inbox 가 비고 ack·회신을 못 함 (12-02 #9aed12d8)."""
+    root, spawned = disp
+    mid = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new", "--engine", "codex")[0]
+    launch_id = spawned[0][1]
+    monkeypatch.setenv("STONER_LAUNCH_ID", launch_id)
+    call = lambda sid, cwd: mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "inbox", "arguments": {"session": sid}}})["result"]["content"][0]["text"]
+    monkeypatch.chdir(root.parent)  # 다른 폴더에서 부르면 잇지 않음
+    assert f"#{mid}" not in call("actual-codex-thread", root.parent)
+    monkeypatch.chdir(root)
+    assert f"#{mid}" in call("actual-codex-thread", root)
+    assert store.resolve_session(conn, launch_id) == "actual-codex-thread"
+    assert conn.execute("SELECT session_id FROM spawned_work").fetchall() == [("actual-codex-thread",)]
+    assert f"#{mid}" not in call("someone-else", root)  # 예약은 한 번만 쓰임
+
+
 def test_codex_worker_is_named_after_the_handoff_not_codex_auto_title(conn, disp, monkeypatch, capsys, tmp_path):
     root, spawned = disp
     send_cli(monkeypatch, capsys, "PR #22 리뷰 반영\n자세한 내용", "--kind", "handoff", "--to", "new", "--engine", "codex")

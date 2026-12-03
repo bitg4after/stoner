@@ -580,6 +580,15 @@ impl Server {
         states: &[String],
     ) -> R<String> {
         let now = stoner_native::now();
+        // stoner 가 띄운 Codex 작업 세션의 예약 ID 가 아직 실제 ID 와 안 이어졌으면 Python 이 이음 (mcp_server.call)
+        if let Some(launch) = db::env_nonempty("STONER_LAUNCH_ID") {
+            let reserved: Option<i64> = conn
+                .query_row("SELECT 1 FROM codex_launch WHERE launch_id = ?", params![launch], |r| r.get(0))
+                .optional()?;
+            if reserved.is_some() {
+                return delegate("Codex 예약 ID 연결");
+            }
+        }
         match name {
             "send" => send(conn, a, now, en),
             "inbox" => inbox(conn, a, en),

@@ -623,13 +623,14 @@ def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
     conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + CODEX_LAUNCH_TTL))
 
 
-def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> None:
+def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> bool:
+    """예약 ID 를 실제 Codex 세션 ID 로 이음. 이었으면 True."""
     reserved = conn.execute(
         "DELETE FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ? RETURNING launch_id",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
     if not reserved or launch_id == session_id:
-        return
+        return False
     # Codex has no launch-time name option and auto-titles every worker from the same generic prompt,
     # so the handoff title stoner gave the launch names both the placeholder and the native thread.
     title = conn.execute("SELECT title FROM spawned_work WHERE session_id = ?", (launch_id,)).fetchone()
@@ -646,6 +647,7 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
+    return True
 
 
 def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:
