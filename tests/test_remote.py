@@ -845,6 +845,38 @@ def test_codex_worker_cancels_notice_when_remote_answer_is_disabled(codex_worker
     assert "Codex 승인 대기" in remote.pending(conn, 102.0)
 
 
+def test_codex_worker_does_not_queue_slack_notice_when_muted(codex_worker):
+    conn, calls = codex_worker
+    with conn:
+        store.set_setting(conn, "telegram_chat", "")
+        store.set_setting(conn, "slack_chat", "DSLACK")
+        store.set_setting(conn, "slack_allowed_users", "U1")
+        store.set_setting(conn, "slack_mode", "relay")
+        store.set_setting(conn, "slack_relay_remote", "on")
+        store.set_setting(conn, "slack_codex_approval_notices", "off")
+    decision, _, waited = away_hook(conn, 100.0)
+    assert decision is None and waited == 0 and not calls["keys"]
+    assert conn.execute("SELECT 1 FROM remote_ask WHERE mode = ?", (remote.CODEX_WORKER,)).fetchone() is None
+    assert "Codex 승인 대기" in remote.pending(conn, 101.0)
+
+
+def test_codex_worker_mutes_already_queued_slack_notice_but_keeps_telegram(codex_worker):
+    conn, _ = codex_worker
+    with conn:
+        store.set_setting(conn, "slack_chat", "DSLACK")
+        store.set_setting(conn, "slack_allowed_users", "U1")
+        store.set_setting(conn, "slack_mode", "relay")
+        store.set_setting(conn, "slack_relay_remote", "on")
+    _, telegram_channel, _ = away_hook(conn, 100.0)
+    with conn:
+        store.set_setting(conn, "slack_codex_approval_notices", "off")
+    slack_channel = SlackChannel()
+    remote.flush(conn, slack_channel, 101.0, "DSLACK")
+    remote.flush(conn, telegram_channel, 101.0, CHAT)
+    assert not slack_channel.sent
+    assert len(telegram_channel.sent) == 1 and "Codex 승인 대기" in telegram_channel.sent[0]
+
+
 def test_codex_worker_gets_one_notice_per_wait(codex_worker):
     """Codex 는 병렬 도구 호출마다 PermissionRequest 를 보냄 → 같은 대기에는 알림 하나, 답한 뒤 새 대기에는 다시 하나."""
     conn, _ = codex_worker
@@ -1008,6 +1040,7 @@ def test_relay_remote_on_keeps_buttons_and_replies(relay_env):
     conn, calls = relay_env
     with conn:
         store.set_setting(conn, "slack_relay_remote", "on")
+        store.set_setting(conn, "slack_codex_approval_notices", "off")
     ch = SlackChannel()
     token = perm(conn, 100.0)
     notify(106.0)

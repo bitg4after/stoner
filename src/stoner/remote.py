@@ -191,6 +191,8 @@ def _worker_channel(conn, channel: str, thread: str | None) -> bool:
         return False
     if channel == "telegram":
         return thread.isascii() and thread.isdecimal()
+    if store.get_setting(conn, "slack_codex_approval_notices", "on").strip().lower() in ("off", "0", "false", "no"):
+        return False
     return (
         store.get_setting(conn, "slack_mode", "") != "relay"
         or store.get_setting(conn, ingress.RELAY_REMOTE, "off") == "on"
