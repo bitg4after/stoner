@@ -36,6 +36,10 @@ class ApprovalError(OSError):
     """An operator-facing error with no raw service text or credentials."""
 
 
+class ResumeUnavailable(ApprovalError):
+    """Restoration failed before a new turn could be requested."""
+
+
 def check_telegram_chat(channel, user):
     try:
         private = channel.is_private_chat(user)
@@ -141,13 +145,14 @@ def question_preview(params, thread, turn):
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
-    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None):
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, *, cards=None):
         self.channel = channel
         self.user = user
         self.cwd = cwd
         self.send = send
         self.clock = clock
         self.note = note
+        self.cards = cards
         self.pending: dict[str, Card] = {}
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
@@ -169,7 +174,7 @@ class Approvals:
             return
         token = secrets.token_urlsafe(18)
         buttons = [[("Allow once", f"cas:{token}:accept"), (negative.capitalize(), f"cas:{token}:{negative}")]]
-        posted = self._post(text, buttons)
+        posted = self._post(token, text, buttons)
         if posted is None:
             self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
             self._answer(request_id, negative)
@@ -180,15 +185,25 @@ class Approvals:
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
         return card
 
-    def _post(self, text, buttons):
+    def _post(self, token, text, buttons):
         deadline = self.clock() + TTL
+        # Register before publishing so an immediate click enters the owning queue.
+        if self.cards is not None:
+            self.cards.bind(token)
         try:
             message_id = self.channel.send_buttons(self.user, text, buttons, plain_text=True)
+            if message_id and re.fullmatch(rf"{self.user}:\d+", message_id):
+                return message_id, deadline
         except ChannelError:
-            return None
-        if message_id and re.fullmatch(rf"{self.user}:\d+", message_id):
-            return message_id, deadline
+            pass
+        if self.cards is not None:
+            self.cards.unbind(token)
         return None
+
+    def _drop(self, token):
+        del self.pending[token]
+        if self.cards is not None:
+            self.cards.unbind(token)
 
     def offer_question(self, request, thread, turn):
         request_id = request["id"]
@@ -204,7 +219,7 @@ class Approvals:
         question_id, text, labels = preview
         token = secrets.token_urlsafe(18)
         buttons = [[(str(index + 1), f"cqi:{token}:{index}") for index, _ in enumerate(labels)]]
-        posted = self._post(text, buttons)
+        posted = self._post(token, text, buttons)
         if posted is None:
             raise _question_stop("Telegram could not deliver the question card.")
         message_id, deadline = posted
@@ -271,7 +286,7 @@ class Approvals:
         if card.question_id is not None:
             if decision not in ("0", "1", "2") or int(decision) >= len(card.labels):
                 return False
-            del self.pending[token]
+            self._drop(token)
             self.responded[card.request_id] = card
             answers = {card.question_id: {"answers": [card.labels[int(decision)]]}}
             self.send({"id": card.request_id, "result": {"answers": answers}})
@@ -279,7 +294,7 @@ class Approvals:
             return True
         if decision not in ("accept", card.negative):
             return False
-        del self.pending[token]
+        self._drop(token)
         self.responded[card.request_id] = card
         self._answer(card.request_id, decision)
         verb = {"accept": "Approval", "cancel": "Cancellation", "decline": "Decline"}[decision]
@@ -296,7 +311,7 @@ class Approvals:
     def resolved(self, request_id):
         for token, card in list(self.pending.items()):
             if card.request_id == request_id:
-                del self.pending[token]
+                self._drop(token)
                 self.approval_blocked = True
                 self._edit(card, "Request closed in Codex")
         card = self.responded.get(request_id)
@@ -312,9 +327,9 @@ class Approvals:
                 self._edit(card, label)
 
     def close(self):
-        for card in self.pending.values():
+        for token, card in list(self.pending.items()):
+            self._drop(token)
             self._edit(card, "Request closed")
-        self.pending.clear()
         for card in self.responded.values():
             self._edit(card, "Question closed" if card.question_id is not None else "Final command result unavailable")
         self.responded.clear()
@@ -325,7 +340,7 @@ class Approvals:
     def expire(self):
         for token, card in list(self.pending.items()):
             if self.clock() >= card.deadline:
-                del self.pending[token]
+                self._drop(token)
                 if card.question_id is not None:
                     self._edit(card, "⌛ Question expired · turn stopped")
                     raise _question_stop("The Telegram question card expired.")
@@ -369,11 +384,13 @@ def worker_receipt(path, cwd):
         yield record
 
 
-def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, record=None):
+def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, record=None,
+             resume_thread=None, persistent=False):
     if (follow_up is None) != (record is None):
         raise ApprovalError("The opt-in worker requires a follow-up prompt and a receipt.")
     try:
-        return _run_turn(approvals, prompt, read, output, plan=plan, follow_up=follow_up, record=record)
+        return _run_turn(approvals, prompt, read, output, plan=plan, follow_up=follow_up, record=record,
+                         resume_thread=resume_thread, persistent=persistent)
     except (OSError, KeyboardInterrupt):
         if record is not None:
             record("stopped")
@@ -382,7 +399,7 @@ def run_turn(approvals, prompt, read, output, *, plan=False, follow_up=None, rec
         approvals.close()
 
 
-def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
+def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record, resume_thread, persistent):
     def ask(method, request_id, params):
         approvals.send({"method": method, "id": request_id, "params": params})
 
@@ -408,15 +425,16 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
     while True:
         approvals.expire()
         deadline = approvals.next_deadline()
+        setup_error = ResumeUnavailable if resume_thread is not None and stage in ("initialize", "thread") else ApprovalError
         if stage:
             if approvals.clock() >= stage_deadline:
-                raise ApprovalError(f"App Server timed out during {stage}.")
+                raise setup_error(f"App Server timed out during {stage}.")
             deadline = min(deadline, stage_deadline) if deadline is not None else stage_deadline
         kind, message = read(None if deadline is None else max(0, deadline - approvals.clock()))
         if kind == "timeout":
             continue
         if kind == "closed":
-            raise ApprovalError(message)
+            raise setup_error(message)
         if kind == "click":
             if approvals.click(message):
                 try:
@@ -445,23 +463,41 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
         if stage and request_id == stage:
             result = message.get("result")
             if not isinstance(result, dict):
-                raise ApprovalError(f"App Server rejected {stage}. Check Codex login and configuration.")
+                if stage == "thread" and resume_thread is not None:
+                    raise ResumeUnavailable("App Server could not load the saved thread.")
+                raise setup_error(f"App Server rejected {stage}. Check Codex login and configuration.")
             if stage == "initialize":
                 approvals.send({"method": "initialized", "params": {}})
-                ask("thread/start", "thread", {"cwd": approvals.cwd, "ephemeral": True})
+                if resume_thread is None:
+                    ask("thread/start", "thread", {"cwd": approvals.cwd, "ephemeral": not persistent})
+                else:
+                    # Keep the saved context and let the server apply its existing policy.
+                    ask("thread/resume", "thread", {"threadId": resume_thread})
                 stage = "thread"
                 stage_deadline = approvals.clock() + 30
             elif stage == "thread":
-                thread = result.get("thread", {}).get("id")
+                restored = result.get("thread", {})
+                thread = restored.get("id") if isinstance(restored, dict) else None
+                if resume_thread is not None and (
+                    thread != resume_thread or restored.get("status") != {"type": "idle"}
+                ):
+                    raise ResumeUnavailable("App Server did not restore the requested idle thread.")
+                sandbox = result.get("sandbox")
                 if (not isinstance(thread, str) or not thread or result.get("cwd") != approvals.cwd
-                        or result.get("sandbox", {}).get("type") not in ("workspaceWrite", "readOnly")
+                        or not isinstance(sandbox, dict) or sandbox.get("type") not in ("workspaceWrite", "readOnly")
                         or result.get("approvalPolicy") == "never" or not result.get("approvalPolicy")
                         or result.get("approvalsReviewer") != "user"):
-                    raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
+                    failure = ResumeUnavailable if resume_thread is not None else ApprovalError
+                    raise failure("App Server requires the expected directory and a sandboxed thread with user approvals.")
+                if approvals.cards is not None:
+                    approvals.cards.claim_thread(thread)
                 if plan:
                     model = result.get("model")
                     if not isinstance(model, str) or not model:
-                        raise ApprovalError("App Server did not return a model for Plan mode.")
+                        raise setup_error("App Server did not return a model for Plan mode.")
+                if persistent:
+                    approvals.note("Codex thread " + json.dumps(thread) + " is ready in "
+                                   + json.dumps(approvals.cwd) + ".")
                 stage = start_turn(prompt)
                 stage_deadline = approvals.clock() + 30
             else:
@@ -506,12 +542,40 @@ def _run_turn(approvals, prompt, read, output, *, plan, follow_up, record):
             return 0
 
 
+class _ConnectionCards:
+    def __init__(self, listener, events):
+        self.listener = listener
+        self.events = events
+
+    def claim_thread(self, thread):
+        with self.listener._lock:
+            if self.listener.closed or self.events not in self.listener._workers:
+                raise ApprovalError("Telegram listener is closed.")
+            if any(owner is not self.events and saved == thread for owner, saved in self.listener._workers.items()):
+                raise ResumeUnavailable("The saved thread is already owned by a worker in this listener.")
+            self.listener._workers[self.events] = thread
+
+    def bind(self, token):
+        with self.listener._lock:
+            if self.listener.closed or self.events not in self.listener._workers:
+                raise ApprovalError("Telegram listener is closed.")
+            if token in self.listener._cards:
+                raise ApprovalError("Telegram card token is already registered.")
+            self.listener._cards[token] = self.events
+
+    def unbind(self, token):
+        with self.listener._lock:
+            if self.listener._cards.get(token) is self.events:
+                del self.listener._cards[token]
+
+
 class ListenerCallbacks:
-    """Opt-in, in-process callback handoff owned by the trusted listener."""
+    """Route a private Telegram card only to its owning App Server connection."""
 
     def __init__(self, user):
         self.user = user
-        self._events = None
+        self._workers = {}
+        self._cards = {}
         self._stopped = Event()
         self._lock = Lock()
 
@@ -520,39 +584,44 @@ class ListenerCallbacks:
         return self._stopped.is_set()
 
     @contextmanager
-    def register(self, events):
+    def register(self, events, *, resume_thread=None):
         with self._lock:
             if self.closed:
                 raise ApprovalError("Telegram listener is closed.")
-            if self._events is not None:
-                raise ApprovalError("An App Server worker is already registered.")
-            self._events = events
+            if resume_thread is not None and resume_thread in self._workers.values():
+                raise ResumeUnavailable("The saved thread is already owned by a worker in this listener.")
+            self._workers[events] = resume_thread
         try:
-            yield
+            yield _ConnectionCards(self, events)
         finally:
             with self._lock:
-                self._events = None
+                self._workers.pop(events, None)
+                self._cards = {token: queue for token, queue in self._cards.items() if queue is not events}
 
     def route(self, inbound):
         if inbound.channel != bot.NAME or not inbound.callback_id or not inbound.text.startswith(("cas:", "cqi:")):
             return False
-        with self._lock:
-            if (self._events is not None and inbound.private and inbound.reply_by_bot
-                    and not inbound.peer and not inbound.forwarded
-                    and inbound.author_id == self.user and inbound.thread_ref == self.user):
-                self._events.put(("click", inbound))
+        _, _, suffix = inbound.text.partition(":")
+        token, _, decision = suffix.partition(":")
+        if (decision and inbound.private and inbound.reply_by_bot and not inbound.peer and not inbound.forwarded
+                and inbound.author_id == self.user and inbound.thread_ref == self.user):
+            with self._lock:
+                events = self._cards.get(token)
+                if events is not None:
+                    events.put(("click", inbound))
         return True
 
     def close(self):
         with self._lock:
             self._stopped.set()
-            if self._events is not None:
-                self._events.put(("closed", "Telegram listener closed"))
-                self._events = None
+            self._cards.clear()
+            for events in self._workers:
+                events.put(("closed", "Telegram listener closed"))
+            self._workers.clear()
 
 
 def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_up=None, record=None,
-                 listener_callbacks=None):
+                 listener_callbacks=None, resume_thread=None):
     if listener_callbacks is not None and (channel.name != bot.NAME or listener_callbacks.user != user):
         raise ApprovalError("App Server worker does not match the registered Telegram chat.")
     events = Queue()
@@ -582,8 +651,9 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
         except ChannelError:
             events.put(("closed", "Telegram polling failed. Check the dedicated bot and network."))
 
-    registration = listener_callbacks.register(events) if listener_callbacks is not None else nullcontext()
-    with registration, subprocess.Popen(
+    registration = (listener_callbacks.register(events, resume_thread=resume_thread)
+                    if listener_callbacks is not None else nullcontext())
+    with registration as cards, subprocess.Popen(
         [executable, "app-server", "--listen", "stdio://"], cwd=cwd, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True,
     ) as server:
@@ -606,8 +676,9 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
             Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
             if listener_callbacks is None:
                 Thread(target=callbacks, daemon=True).start()
-            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print,
-                            plan=plan, follow_up=follow_up, record=record)
+            return run_turn(Approvals(channel, user, cwd, send, note=operator_note, cards=cards), prompt, read, print,
+                            plan=plan, follow_up=follow_up, record=record, resume_thread=resume_thread,
+                            persistent=listener_callbacks is not None)
         finally:
             stopped.set()
             if server.poll() is None:
@@ -616,6 +687,13 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False, follow_u
                     server.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     server.kill()
+
+
+def _validate_thread_id(thread):
+    if thread is not None and not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread,
+    ):
+        raise SystemExit("Specify a Codex thread UUID.")
 
 
 def main(args):
@@ -629,13 +707,30 @@ def main(args):
         raise SystemExit("Use --follow-up and --worker-receipt together for a new opt-in worker.")
     cwd = Path.cwd().resolve()
     shared = getattr(args, "shared_listen", False)
+    resume_thread = getattr(args, "resume_thread", None)
+    peer = getattr(args, "peer", None)
+    if not shared and (resume_thread is not None or peer is not None):
+        raise SystemExit("Use --shared-listen for resume or a second worker.")
+    _validate_thread_id(resume_thread)
+    if peer is not None:
+        peer_dir, peer_thread, peer_prompt = peer
+        peer_cwd = Path(peer_dir).expanduser().resolve()
+        peer_thread = None if peer_thread == "new" else peer_thread
+        _validate_thread_id(peer_thread)
+        if not peer_cwd.is_dir() or not peer_prompt.strip():
+            raise SystemExit("The second worker requires an existing directory and a prompt.")
+        if resume_thread is not None and peer_thread == resume_thread:
+            raise SystemExit("Select different Codex threads for the two workers.")
     if shared:
         from stoner.adapters import codex_cli
 
         executable = codex_cli()
     else:
         executable = shutil.which("codex")
-    if not executable or not Path(executable).is_absolute() or Path(executable).resolve().is_relative_to(cwd):
+    workspaces = (cwd, peer_cwd) if peer is not None else (cwd,)
+    if not executable or not Path(executable).is_absolute() or any(
+        Path(executable).resolve().is_relative_to(path) for path in workspaces
+    ):
         raise SystemExit("Use an installed Codex executable outside this workspace.")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
@@ -655,7 +750,7 @@ def main(args):
     def run_worker(listener_callbacks=None):
         options = {"plan": args.plan}
         if listener_callbacks is not None:
-            options["listener_callbacks"] = listener_callbacks
+            options.update(listener_callbacks=listener_callbacks, resume_thread=resume_thread)
         if receipt is None:
             _run_process(executable, channel, args.telegram_user, str(cwd), args.prompt, **options)
         else:
@@ -671,13 +766,33 @@ def main(args):
 
             listener = ListenerCallbacks(args.telegram_user)
 
-            def start_codex_worker():
+            def report_worker_result(action, saved_thread):
                 try:
-                    run_worker(listener)
+                    action()
+                except ResumeUnavailable as exc:
+                    operator_note(str(exc))
+                    if saved_thread is not None:
+                        operator_note(f"No new turn was submitted. To return to the local UI, run codex resume {saved_thread} "
+                                      "after verifying the saved worker is idle.")
                 except ApprovalError as exc:
                     operator_note(str(exc))
                 except OSError:
-                    operator_note("App Server transport failed. Check that the installed Codex process can start.")
+                    operator_note("App Server transport failed. Review the saved thread before retrying its work.")
+
+            def start_codex_worker():
+                other = None
+                if peer is not None:
+                    def run_peer():
+                        _run_process(executable, channel, args.telegram_user, str(peer_cwd), peer_prompt,
+                                     plan=args.plan, resume_thread=peer_thread, listener_callbacks=listener)
+
+                    other = Thread(target=report_worker_result, args=(run_peer, peer_thread))
+                    other.start()
+                try:
+                    report_worker_result(lambda: run_worker(listener), resume_thread)
+                finally:
+                    if other is not None:
+                        other.join()
 
             ingress.run("telegram", channel_client=channel, codex_callbacks=listener,
                         start_codex_worker=start_codex_worker)

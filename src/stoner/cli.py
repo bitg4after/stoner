@@ -1176,7 +1176,11 @@ def main() -> None:
     codex_telegram_p.add_argument("--telegram-user", required=True, help="Telegram user ID in the bot’s private chat")
     codex_telegram_p.add_argument("--plan", action="store_true", help="Start a Plan mode turn with choice questions")
     codex_telegram_p.add_argument("--shared-listen", action="store_true",
-                                  help="Run one opt-in worker with the Stoner Telegram listener")
+                                  help="Run opt-in workers with the Stoner Telegram listener")
+    codex_telegram_p.add_argument("--resume-thread", metavar="UUID",
+                                  help="Resume a saved idle thread after closing its previous Codex client")
+    codex_telegram_p.add_argument("--peer", nargs=3, metavar=("CWD", "THREAD_OR_NEW", "PROMPT"),
+                                  help="Run a second opt-in worker on the same listener")
     codex_telegram_p.add_argument("--follow-up", help="Explicit second prompt on the same dedicated worker")
     codex_telegram_p.add_argument("--worker-receipt", help="New private receipt file outside the workspace")
     codex_telegram_p.add_argument("prompt", help="Prompt for this Codex turn")

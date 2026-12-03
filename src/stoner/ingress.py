@@ -1812,7 +1812,8 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log, *,
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
     if codex_callbacks is not None:
-        if codex_callbacks.user not in allowed_users(conn, ch.name):
+        if (codex_callbacks.user not in allowed_users(conn, ch.name)
+                or default_thread(conn, ch.name) != codex_callbacks.user):
             codex_callbacks.close()
         items = [item for item in items if not codex_callbacks.route(item)]
     done = ingest(conn, items, new_cursor, ch.name, time.time())

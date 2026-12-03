@@ -145,3 +145,47 @@ def test_cli_requires_both_worker_options_before_requesting_bot_token(monkeypatc
     args = SimpleNamespace(telegram_user="11", prompt="First", plan=False, follow_up="Second")
     with pytest.raises(SystemExit, match="Use --follow-up and --worker-receipt together"):
         codex_telegram.main(args)
+
+
+@pytest.mark.parametrize("issue", [None, "missing", "different", "active", "cwd", "policy", "closed", "timeout"])
+def test_resume_verifies_saved_identity_before_sending_the_prompt(issue):
+    frames = initial_frames()
+    result = frames[1][1]["result"]
+    result["thread"]["status"] = {"type": "idle"}
+    clock = [0]
+    if issue == "closed":
+        frames[1] = ("closed", "App Server connection closed")
+    if issue == "timeout":
+        frames[1] = ("timeout", None)
+    if issue == "missing":
+        frames[1] = ("rpc", {"id": "thread", "error": {"code": -32602}})
+    if issue == "different":
+        result["thread"]["id"] = "different-thread"
+    if issue == "active":
+        result["thread"]["status"] = {"type": "active"}
+    if issue == "cwd":
+        result["cwd"] = "/other"
+    if issue == "policy":
+        result["approvalsReviewer"] = "guardian"
+    frames += [finish("turn-one")]
+    sent = []
+    app = codex_telegram.Approvals(Bot(), "11", CWD, sent.append, clock=lambda: clock[0])
+    stream = iter(frames)
+
+    def read(_):
+        frame = next(stream)
+        if frame[0] == "timeout":
+            clock[0] += 31
+        return frame
+
+    kwargs = {"resume_thread": "worker-thread"}
+    if issue is None:
+        assert codex_telegram.run_turn(app, "Fresh work", read, print, **kwargs) == 0
+    else:
+        with pytest.raises(codex_telegram.ResumeUnavailable):
+            codex_telegram.run_turn(app, "Fresh work", read, print, **kwargs)
+    assert [request["params"] for request in sent if request["method"] == "thread/resume"] == [
+        {"threadId": "worker-thread"},
+    ]
+    assert not any(request["method"] == "thread/start" for request in sent)
+    assert any(request["method"] == "turn/start" for request in sent) is (issue is None)
