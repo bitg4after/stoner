@@ -21,13 +21,50 @@ _RISKY_PREFIXES = (
     ("rm",),
 )
 _PR_LOOKUPS = ("view", "list", "checks", "diff")
+# Top-level keys: (key, recommended value, existing values replaced by the recommendation)
+_TOP_LEVEL = (
+    ("sandbox_mode", "workspace-write", ("read-only",)),
+    ("approval_policy", "on-request", ()),
+)
+RULES_NAME = "stoner-confirm.rules"
+# Codex applies the strictest matching rule, so these prompts win over broader allow rules.
+CONFIRM_RULES = """\
+# Written by stoner setup. Commands that push, merge, delete or read secrets
+# still ask even when another rules file allows a broader prefix.
+prefix_rule(pattern = ["git", "push"], decision = "prompt",
+            match = ["git push origin main"], not_match = ["git status"])
+prefix_rule(pattern = ["git", "reset", "--hard"], decision = "prompt")
+prefix_rule(pattern = ["git", "clean"], decision = "prompt")
+prefix_rule(pattern = ["git", "branch", ["-D", "--delete"]], decision = "prompt")
+prefix_rule(pattern = ["git", "worktree", "remove"], decision = "prompt")
+prefix_rule(pattern = ["gh", "pr", ["merge", "close"]], decision = "prompt",
+            match = ["gh pr merge 67"], not_match = ["gh pr view 67"])
+prefix_rule(pattern = ["gh", "repo", ["delete", "archive"]], decision = "prompt")
+prefix_rule(pattern = ["gh", "release", ["create", "delete"]], decision = "prompt")
+prefix_rule(pattern = ["rm", ["-r", "-R", "-rf", "-fr", "-Rf", "-fR"]], decision = "prompt",
+            match = ["rm -rf build"], not_match = ["rm build.log"])
+prefix_rule(pattern = ["aws", "s3", ["rm", "rb"]], decision = "prompt")
+prefix_rule(pattern = ["kubectl", "delete"], decision = "prompt")
+prefix_rule(pattern = ["security", ["find-generic-password", "find-internet-password", "dump-keychain"]],
+            decision = "prompt")
+"""
 
 _EN = {
     "설정 완료": "configured",
     "Codex sandbox 에 쓸 수 없는 경로: {path} → stoner setup --root <작업 폴더> 로 별도 작업 폴더 지정":
         "unsafe Codex sandbox path: {path} → choose a dedicated work folder with stoner setup --root <folder>",
-    "network_access 또는 writable_roots 누락 → stoner setup 에서 변경 제안":
-        "network_access or writable_roots missing → run stoner setup to review the proposed change",
+    "sandbox_mode·approval_policy·network_access·writable_roots 중 빠진 값 있음 → stoner setup 에서 변경 제안":
+        "sandbox_mode, approval_policy, network_access or writable_roots missing → run stoner setup to review the proposed change",
+    "위험 명령 확인 규칙({file}) 없음 → stoner setup 에서 추가 제안":
+        "confirmation rules for risky commands ({file}) missing → run stoner setup to review the proposed file",
+    "sandbox_mode = workspace-write: 작업 폴더 안 쓰기와 명령은 확인 없이 실행, 그 밖은 확인":
+        "sandbox_mode = workspace-write runs commands and writes inside the writable roots without asking; anything else asks.",
+    "approval_policy = on-request: sandbox 밖이 필요할 때만 확인 (approvals_reviewer 는 그대로)":
+        "approval_policy = on-request asks only when a command needs to leave the sandbox (approvals_reviewer is kept).",
+    "확인 규칙: push·merge·삭제·비밀값 조회는 다른 규칙이 허용해도 계속 확인":
+        "Confirmation rules: push, merge, delete and secret lookups keep asking even if another rule allows them.",
+    "이 Codex 확인 규칙을 추가할까?": "Add these Codex confirmation rules?",
+    "Codex 확인 규칙 적용: {path}": "Applied Codex confirmation rules in {path}",
     "network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용":
         "network_access = true enables outbound network access from workspace-write, including for git and gh.",
     "writable_roots: 기존 경로를 유지하고 작업 폴더와 설치 checkout 의 Git 메타데이터를 추가":
@@ -115,7 +152,38 @@ def _missing_roots(required: list[str], existing: list[str]) -> list[str]:
     return [path for path in required if path not in absolute]
 
 
+def rules_path() -> Path:
+    return codex_config.config_path().parent / "rules" / RULES_NAME
+
+
 def _proposal(text: str, required: list[str]) -> str:
+    return _top_level(_section_proposal(text, required))
+
+
+def _top_level(text: str) -> str:
+    # Insert in reverse so the first key ends up first at the top of the file.
+    for key, value, replaced in reversed(_TOP_LEVEL):
+        expected = codex_config.parse(text)
+        current = expected.get(key)
+        literal = json.dumps(value)
+        if current is None:
+            expected[key] = value
+            text = codex_config.add_key(text, key, literal, expected)
+        elif not isinstance(current, str):
+            raise ValueError(key)
+        elif current in replaced:
+            expected[key] = value
+            for match in re.finditer(rf"=[ \t]*([\"']){re.escape(current)}\1", text):
+                revised = text[:match.start()] + "= " + literal + text[match.end():]
+                if codex_config.matches(revised, expected):
+                    text = revised
+                    break
+            else:
+                raise ValueError(key)
+    return text
+
+
+def _section_proposal(text: str, required: list[str]) -> str:
     original = codex_config.parse(text)
     values = original.get(_SECTION, {})
     if not isinstance(values, dict):
@@ -187,13 +255,16 @@ def status(required: list[str]) -> tuple[bool, str]:
     path = codex_config.config_path()
     try:
         before = codex_config.read(path) or ""
-        if _proposal(before, required) == before:
-            return True, t("설정 완료")
+        if _proposal(before, required) != before:
+            return False, t("sandbox_mode·approval_policy·network_access·writable_roots 중 빠진 값 있음 → stoner setup 에서 변경 제안")
+        rules_ok = codex_config.read(rules_path()) == CONFIRM_RULES
     except UnsafeRoot as exc:
         return False, str(exc)
     except (OSError, ValueError, RuntimeError):
         return False, codex_config.invalid_message(path)
-    return False, t("network_access 또는 writable_roots 누락 → stoner setup 에서 변경 제안")
+    if not rules_ok:
+        return False, t("위험 명령 확인 규칙({file}) 없음 → stoner setup 에서 추가 제안", file=RULES_NAME)
+    return True, t("설정 완료")
 
 
 def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
@@ -210,12 +281,29 @@ def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
 
     def confirm(before, after, preview_only):
         _print_diff(path, before, after)
+        print(t("sandbox_mode = workspace-write: 작업 폴더 안 쓰기와 명령은 확인 없이 실행, 그 밖은 확인"))
+        print(t("approval_policy = on-request: sandbox 밖이 필요할 때만 확인 (approvals_reviewer 는 그대로)"))
         print(t("network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용"))
         print(t("writable_roots: 기존 경로를 유지하고 작업 폴더와 설치 checkout 의 Git 메타데이터를 추가"))
         return not preview_only and (install._ask(t("이 Codex sandbox 설정을 적용할까?")) if approve is None else approve)
 
     if codex_config.edit(path, propose, confirm, dry_run=dry_run):
         print(t("Codex sandbox 설정 적용: {path}", path=path))
+    _offer_rules(dry_run=dry_run, approve=approve)
+
+
+def _offer_rules(*, dry_run: bool, approve: bool | None) -> None:
+    from stoner import install
+
+    path = rules_path()
+
+    def confirm(before, after, preview_only):
+        _print_diff(path, before, after)
+        print(t("확인 규칙: push·merge·삭제·비밀값 조회는 다른 규칙이 허용해도 계속 확인"))
+        return not preview_only and (install._ask(t("이 Codex 확인 규칙을 추가할까?")) if approve is None else approve)
+
+    if codex_config.edit(path, lambda _: CONFIRM_RULES, confirm, dry_run=dry_run, validate=lambda _: None):
+        print(t("Codex 확인 규칙 적용: {path}", path=path))
 
 
 def _print_diff(path: Path, before: str | None, after: str) -> None:

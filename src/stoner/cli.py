@@ -153,6 +153,7 @@ _EN = {
         "first-time setup: save work folder + register hooks, MCP, skill + check (safe to re-run)",
     "worktree 를 찾을 작업 폴더 (없으면 세션 기록으로 추정해서 물음)": "work folder where worktrees are found (guessed from session history and confirmed if omitted)",
     "Codex sandbox 설정 제안에 명시적으로 동의해 적용": "explicitly approve and apply the proposed Codex sandbox settings",
+    "Codex sandbox·확인 규칙 제안을 건너뜀": "skip the Codex sandbox and confirmation rule proposals",
     "새 Codex MCP 등록에 일상 도구 기본 승인을 추가하지 않음":
         "skip default routine-tool approvals when registering Codex MCP for the first time",
     "새 Claude hook에 일상 도구 기본 승인을 추가하지 않음":
@@ -1091,6 +1092,8 @@ def main() -> None:
     setup_p.add_argument("--schedule", action="store_true", help=t("10분마다 sync 도 등록 (macOS launchd)"))
     setup_p.add_argument("--apply-codex-sandbox", action="store_true",
                          help=t("Codex sandbox 설정 제안에 명시적으로 동의해 적용"))
+    setup_p.add_argument("--no-codex-sandbox", action="store_true",
+                         help=t("Codex sandbox·확인 규칙 제안을 건너뜀"))
     setup_p.add_argument("--no-codex-approve", action="store_true",
                          help=t("새 Codex MCP 등록에 일상 도구 기본 승인을 추가하지 않음"))
     setup_p.add_argument("--no-claude-approve", action="store_true",
@@ -1303,7 +1306,8 @@ def main() -> None:
     elif args.command == "setup":
         from stoner import setup
         setup.setup(args.setup_root, args.schedule, args.dry_run,
-                    apply_codex_sandbox=args.apply_codex_sandbox, default_codex_tools=not args.no_codex_approve,
+                    apply_codex_sandbox=args.apply_codex_sandbox,
+                    offer_codex_sandbox=not args.no_codex_sandbox, default_codex_tools=not args.no_codex_approve,
                     default_claude_routine=not args.no_claude_approve, verbose=args.verbose)
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴

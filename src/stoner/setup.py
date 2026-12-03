@@ -542,7 +542,7 @@ def _compact_doctor(results: list[Check], integrations: _Integrations) -> int:
 
 
 def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False,
-          default_codex_tools: bool = True, default_claude_routine: bool = True, verbose: bool = False) -> None:
+          offer_codex_sandbox: bool = True, default_codex_tools: bool = True, default_claude_routine: bool = True, verbose: bool = False) -> None:
     """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
     from stoner import lifecycle
 
@@ -608,7 +608,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     hooks_install.install_cmux_permissions(dry_run, install._ask)
     install.install_mcp(dry_run, codex_approve=False, confirm_codex=True, default_codex_tools=default_codex_tools)
     install.install_skill(dry_run, confirm_codex=True)
-    if sandbox_roots is not None:
+    if sandbox_roots is not None and offer_codex_sandbox:
         codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
                             approve=True if apply_codex_sandbox else None)
     if not schedule and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
