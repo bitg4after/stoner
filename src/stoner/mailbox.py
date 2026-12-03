@@ -215,7 +215,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         kind, priority = _dispatcher_wake(conn, kind, sender, to_value, refs, priority)
     if to_type == "ticket" and not ticket_key:
         ticket_key = to_value
-    if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now):
+    if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now, refs, reply_to):
         raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)"))
     conn.execute(
         f"INSERT INTO message ({COLUMNS}, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -260,11 +260,21 @@ def _dispatcher_wake(conn, kind: str, sender: str, to_value: str, refs, priority
     return kind, priority
 
 
-def _guarded_send(conn, sender: str, now: float) -> bool:
-    """이 메시지에 다른 사람의 요청 표시가 붙을지 (store 의 guard_on_send·guard_on_pending trigger 와 같은 조건)."""
+def _guarded_send(conn, sender: str, now: float, refs=(), reply_to=None) -> bool:
+    """이 메시지에 다른 사람의 요청 표시가 붙을지 (store 의 guard_on_send·guard_on_pending·guard_on_ref trigger 와 같은 조건).
+    dispatcher 의 표시는 따라가지 않음 (guard_on_send 와 같이 역할 기록·그 다음 이어진 ID 만 봄)."""
     from stoner import guard
-    return conn.execute("SELECT 1 FROM session_guard WHERE session_id = ? UNION ALL "
-                        "SELECT 1 FROM guard_pending WHERE at >= ? LIMIT 1", (sender, now - guard.PENDING_SEC)).fetchone() is not None
+    ids = [r.removeprefix("#") for r in refs if isinstance(r, str) and r.startswith("#")] + ([reply_to] if reply_to else [])
+    if ids and conn.execute(f"SELECT 1 FROM message_guard WHERE message_id IN ({','.join('?' * len(ids))})",
+                            ids).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM guard_pending WHERE at >= ?", (now - guard.PENDING_SEC,)).fetchone():
+        return True
+    return conn.execute(
+        "SELECT 1 FROM session_guard WHERE session_id = ? AND ? NOT IN (SELECT session_id FROM session_role "
+        "WHERE role = 'dispatcher' UNION SELECT a.continued_in FROM agent_session a JOIN session_role r "
+        "ON r.session_id = a.session_id WHERE r.role = 'dispatcher' AND a.continued_in IS NOT NULL)",
+        (sender, sender)).fetchone() is not None
 
 
 def _unguardable(conn, to_type: str, to_value: str | None) -> bool:

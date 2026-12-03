@@ -601,8 +601,9 @@ def check(payload: dict) -> str | None:
     conn = store.connect()
     try:
         sid = store.resolve_session(conn, session_id)
-        marked = guarded(conn, sid)
         dispatcher = is_dispatcher(conn, sid, session_id)
+        # dispatcher 는 표시와 상관없이 제한하지 않음 (사용자가 직접 쓰는 세션). 보호 요청은 넘겨받은 세션에만 붙음 (store guard_on_ref)
+        marked = guarded(conn, sid) and not dispatcher
         principles = principles_path(conn)
         work_dirs = None
         relay_only = False
@@ -744,13 +745,12 @@ PROMPT_KEEP_SEC = 30 * 86400
 def record_prompt(conn, session_id: str, prompt, now: float) -> str | None:
     """UserPromptSubmit: dispatcher 터미널에 사용자가 직접 입력한 프롬프트를 기록하고 그 ID (아니면 None).
     hook 이 받은 입력만 기록 — dispatcher 가 handoff 에 --ref '#<ID>' 로 붙이면 받는 세션에 원문이 보임
-    (mailbox.verified_terminal_request). 다른 사람 요청 표시가 붙은 dispatcher 는 기록하지 않음."""
+    (mailbox.verified_terminal_request)."""
     from stoner import mailbox
     if not isinstance(prompt, str) or not prompt.strip() or not mailbox.is_dispatcher(conn, session_id):
         return None
     sid = store.resolve_session(conn, session_id)
-    if not _typed_by_user(conn, session_id, prompt, now) or conn.execute(
-            "SELECT 1 FROM session_guard WHERE session_id IN (?, ?)", (session_id, sid)).fetchone():
+    if not _typed_by_user(conn, session_id, prompt, now):
         return None
     conn.execute("DELETE FROM terminal_prompt WHERE at < ?", (now - PROMPT_KEEP_SEC,))
     pid = secrets.token_hex(4)

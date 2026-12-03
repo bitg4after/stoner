@@ -1793,11 +1793,6 @@ def test_terminal_prompt_mark_only_when_verified(conn, relay_setup):
         guard.typed(conn, "disp", 46.0)
     assert prompt(conn, "disp", "채널 답장을 넣은 글", now=47.0) is None, "stoner 가 입력창에 넣은 글"
     with conn:
-        conn.execute("DELETE FROM typed_prompt")
-        conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('disp', 'U9', 1.0)")
-    assert prompt(conn, "disp", "다른 사람 요청을 받은 뒤") is None, "보호 표시가 붙은 dispatcher"
-    with conn:
-        conn.execute("DELETE FROM session_guard")
         conn.execute("INSERT INTO terminal_prompt VALUES ('0000beef', 'w5', '다른 세션 기록', 1.0)")
 
     def marked(sender, ref, to, body="요약") -> bool:

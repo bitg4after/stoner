@@ -175,6 +175,17 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if guarded_send.is_some() {
         return delegate("보호 표시가 붙을 메시지");
     }
+    // store guard_on_ref: refs 가 표시 메시지를 가리키면 표시가 따라감 → 받는 쪽 판정은 Python 이 함
+    for r in &refs {
+        if let Some(id) = r.strip_prefix('#') {
+            let hit: Option<i64> = conn
+                .query_row("SELECT 1 FROM message_guard WHERE message_id = ?", [id], |r| r.get(0))
+                .optional()?;
+            if hit.is_some() {
+                return delegate("보호 표시가 붙을 메시지");
+            }
+        }
+    }
     let (mut to_type, mut to_value) = match to {
         "broadcast" => ("broadcast", None),
         _ => match to.split_once(':') {

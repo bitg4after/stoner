@@ -230,8 +230,12 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
 승인은 "이 요청을 시작해도 됨" 이지 "이 세션이 무엇이든 해도 됨" 이 아님. 승인한 뒤 읽는 PR 본문·문서에 숨은 지시까지는 승인할 때 볼 수 없어서,
 다른 사람의 요청을 받은 세션은 도구 사용을 제한함 (`guard.py`, Claude `PreToolUse` hook).
 
-- **표시가 붙는 세션**: 승인한 peer 요청 메시지를 받은 세션(보통 dispatcher), 그 세션이 보낸 메시지를 받은 세션(handoff), 다시 그 다음 세션 …
+- **표시가 붙는 세션**: 승인한 peer 요청 메시지를 받은 세션, 그 세션이 보낸 메시지를 받은 세션(handoff), 다시 그 다음 세션 …
   (로컬 DB `message_guard`·`session_guard` 와 trigger 로 따라감. 대화가 새 세션 ID 로 이어져도 따라감)
+- **dispatcher 예외**: dispatcher 세션(`session_role` 의 dispatcher 와 그 다음 이어진 ID)은 표시를 받지 않고, 보낸 메시지에 자기 표시를 물려주지 않음.
+  표시가 남아 있어도 도구 제한을 받지 않음 (사용자가 직접 쓰는 세션). 대신 메시지의 `refs`(`#<id>`)·`reply_to` 가 표시 메시지를 가리키면
+  그 표시가 메시지에 따라붙음 (`guard_on_ref`, 발신자와 상관없이) → dispatcher 가 보호 요청을 `--ref` 로 넘긴 세션만 제한됨.
+  `--ref` 없이 요약만 넘기면 받은 세션에 표시가 붙지 않으므로, dispatcher 는 보호 요청을 넘길 때 원 메시지를 ref 로 붙여야 함
 - **발신자 바꾸기 막기**: 발신자 값(`--from`·`CLAUDE_CODE_SESSION_ID`·MCP `session`)은 세션이 바꿀 수 있어서, 표시가 붙은 세션이 `stoner send` 에
   `--from <다른 값>`·`CLAUDE_CODE_SESSION_ID` 바꾸기·`env -u`/`-i` 를 쓰거나 MCP `send` 의 `session` 이 hook 이 아는 세션과 다르면 차단(`deny`).
   또 표시가 붙은 세션이 stoner 를 부르면(`stoner …` 명령·MCP `send`) hook 이 `guard_pending` 에 남기고, 그 뒤 10초 안에 생긴 메시지는 발신자와 상관없이
