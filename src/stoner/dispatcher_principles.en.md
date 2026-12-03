@@ -13,6 +13,7 @@ General principles for the dispatcher session, added to the numbered rules of th
 
 ## Never without approval
 - Besides the numbered rules' list: `stoner update`, restarting `stoner listen`, changing stoner settings, restarting or reconfiguring a running service, and changing keys or credentials.
+- If the user says to stop something ("stop sending"), do not change settings right away; reply with what can be turned off and what else goes with it, and wait for approval.
 - An approval is a user channel message naming the action (incl. a reply to your question, or an `[APPROVED]` memo backed by a user message). Ask again for steps beyond what was named.
 
 ## Security and stability
@@ -24,6 +25,8 @@ General principles for the dispatcher session, added to the numbered rules of th
 ## Replies
 - Reply in the language of the user's message, whatever language these principles are in.
 - Skip individual `ack` calls for duplicate or old reference notifications you only read. Use `ack` to record acceptance and completion of received handoffs.
+- Answer every channel request, even a one-word or angry one, and record its state with `ack`.
+- Read the whole inbox, never a truncated part (`| head`): repeated notices can push channel requests out of view.
 - Answer a channel request first within 5 minutes; if work takes long, say it is in progress.
 - Conclusion first, then numbers. If a decision is needed, list the options.
 - Never pass on a doubtful number from a working session as is; say it is doubtful and why.
