@@ -162,6 +162,10 @@ def test_adapters_texts_english(conn):
     notice = adapters.herdr_notice("abc", 2)
     assert "2 new messages" in notice and "stoner inbox --session abc" in notice
     no_hangul(notice)
+    assert "handoff" not in notice
+    notice = adapters.herdr_notice("abc", 2, 1)
+    assert "For the 1 handoff(s)" in notice and "accepted or declined" in notice
+    no_hangul(notice)
     with conn:
         conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) VALUES "
                      "('x1', 'codex', ?, 1, 1)", (os.getpid(),))
