@@ -13,7 +13,7 @@
 
 | 상태 | 코드 | 판단 근거 | cmux workspace |
 |---|---|---|---|
-| 선택 대기 | `wait` | 권한·질문 창(`session_wait` 열림) 또는 턴이 질문으로 끝난 글(`reason=ask-text`) | `stoner-wait` |
+| 선택 대기 | `wait` | 권한·질문 창(`session_wait` 열림) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
 | 진행 중 | `running` | 턴 진행 중: `last_prompt_at > turn_ended_at` | `stoner-running` |
 | 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `) |
 | 유휴 | `idle` | 그 밖. handoff 없이 직접 연 세션은 완료를 몰라서 늘 유휴 | `stoner-idle` |
@@ -36,6 +36,13 @@
 - 레인이 관리하는 Claude 세션만 (Codex 는 대화 기록 형식이 달라 안 봄), 같은 턴에 한 번만 (그 턴 끝 뒤에 기록된 대기가 있으면 안 찍음)
 - 대화 기록을 못 읽으면 안 물은 것으로 봄. 풀림은 다른 대기와 같음 (`UserPromptSubmit` 등)
 - 할 일표 표시: `질문 글 대기`. 끄기: `lane_ask_text off`
+
+### 질문으로 끝난 handoff 회신 (`ask-reply`)
+
+- 감시기 회차(`failover.run`, `lanes.reconcile` 앞)가 `lanes.ask_replies` 로: 받은 handoff(아직 안 끝남)에 그 세션이 보낸 마지막 회신이 `?`·`？`·`까요` 로 끝나고, 그 회신이 마지막 턴 안에 있고, 턴이 끝난 뒤 `lane_idle_after_sec` 동안 새 턴이 없으면 `waittab.mark(reason="ask-reply")`
+- 레인 설정(`lane_tabs`·`lane_ask_text`)과 상관없이 늘 함 (할 일표 상태 전환은 코어 기능). Claude·Codex 모두 (대화 기록이 아니라 stoner 메시지를 봄). dispatcher 는 뺌, 같은 턴에 한 번만
+- 풀림은 다른 대기와 같음: 답이 들어가 새 턴이 시작되면(`UserPromptSubmit`) 풀리고 할 일표는 다시 진행 중. 탭 옮기기는 `wait_tab` 을 따름
+- 할 일표 표시: `회신 질문 대기`
 
 ## 옮기기
 
@@ -86,7 +93,7 @@
 |---|---|
 | `v` | 신호 버전 (1) |
 | `now` | 판단 시각 (epoch 초, 이하 시각 모두 같음) |
-| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`, 없으면 null |
+| `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`·`ask-reply`, 없으면 null |
 | `turn_started_at` | 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작), 없으면 null |
 | `turn_ended_at` | 마지막 Stop·SessionEnd, 없으면 null |
 | `last_seen_at` | 마지막 hook |

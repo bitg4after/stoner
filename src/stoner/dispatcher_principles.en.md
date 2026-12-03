@@ -44,4 +44,5 @@ General principles for the dispatcher session, added to the numbered rules of th
 ## Records
 - Save an approval as a memo when given, and close it when the work is done.
 - When you ask the user for a decision, leave a pending memo citing the question's `#ID`; update or close it on the answer or when done.
+- stoner sets 'waiting' on the task board. By hand only for tasks you own: `stoner task set <id> --state waiting-user` when you ask, `--state working` on the answer.
 - Never record your own question or proposal as an approval.

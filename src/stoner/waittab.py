@@ -11,11 +11,12 @@
   - herdr: cmux 와 같이 그 pane(탭)을 'stoner-wait' workspace 로 옮기고 원래 workspace·탭 이름을 기억해 되돌림
     (옮기면 pane ID 가 바뀌어 terminal_id 로 찾음, 탭 순서는 되돌리지 못하고 원래 workspace 끝에 붙음).
     분할된 탭의 pane·workspace 에 하나뿐인 탭·사용자가 보고 있는 탭은 옮기지 않고 pane 이름 앞에 ⏳
-  - Orca: 터미널을 옮길 수 없어 탭 제목 앞에 ⏳ (지울 때 자동 제목으로)
+  - Orca: 터미널을 옮길 수 없어 탭 제목 앞에 ⏳ (지울 때 자동 제목으로). 기본은 안 함 — wait_tab 을 on 으로 직접 켰을 때만
   - 그 밖의 터미널: 그 세션 tty 에 창 제목(OSC 2)을 ⏳ 붙여 씀, 지울 때 세션 제목으로 되돌림
 레인(lanes.py, lane_tabs=on): 원래 자리가 레인 workspace(stoner-running·stoner-idle, 옛 stoner-work)면 원래 자리 대신
 그때 상태의 레인으로 되돌림 (답한 뒤 진행 중 탭이 유휴 탭과 섞이지 않게). 대기 workspace 는 미리 만들어 고정하고 비어도 안 닫음.
-질문으로 끝난 글(reason=ask-text)도 감시기 회차가 여기로 기록함 (lanes.ask_text).
+질문으로 끝난 글(reason=ask-text)·질문으로 끝난 handoff 회신(reason=ask-reply)도 감시기 회차가 여기로 기록함
+(lanes.ask_text·ask_replies).
 어디서든 실패는 무시함 (hook 을 막거나 세션을 실패시키지 않음). cmux 가 없으면 다른 방법으로 넘어감.
 """
 import json
@@ -28,8 +29,8 @@ from stoner import adapters, i18n, ingress, store, timing
 from stoner.proc import run
 
 _EN = {
-    "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on)":
-        "off: do not move tabs waiting for the user or prefix their title with ⏳ (default on)",
+    "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on, Orca 는 on 으로 직접 켰을 때만)":
+        "off: do not move tabs waiting for the user or prefix their title with ⏳ (default on; Orca only when set to on)",
     "사용자 응답을 기다리는 cmux 탭을 모을 workspace 이름 (기본 stoner-wait)":
         "name of the cmux workspace that collects tabs waiting for the user (default stoner-wait)",
     "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), follow = 되돌린 탭을 따라감 (기본 next)":
@@ -42,7 +43,7 @@ ENABLED = "wait_tab"
 WORKSPACE = "wait_workspace"
 DEFAULT_WORKSPACE = "stoner-wait"
 AFTER = "wait_tab_after"
-SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on)"),
+SETTINGS = {ENABLED: ("on", "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on, Orca 는 on 으로 직접 켰을 때만)"),
             WORKSPACE: (DEFAULT_WORKSPACE, "사용자 응답을 기다리는 cmux 탭을 모을 workspace 이름 (기본 stoner-wait)"),
             AFTER: ("next", "herdr 에서 답한 뒤 화면: next = 대기 workspace 의 다음 대기 탭 (없으면 되돌린 탭), "
                             "follow = 되돌린 탭을 따라감 (기본 next)")}
@@ -53,6 +54,11 @@ TIMEOUT = 3
 
 def enabled(conn) -> bool:
     return store.get_setting(conn, ENABLED, "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def _set_on(conn) -> bool:
+    """wait_tab 을 직접 on 으로 둠 (Orca 처럼 기본은 안 하는 터미널도 함)."""
+    return store.get_setting(conn, ENABLED, "").strip().lower() in ("on", "1", "true", "yes")
 
 
 def waiting(conn, session_id: str) -> bool:
@@ -249,6 +255,8 @@ def _move(conn, session_id: str) -> None:
         _cmux_move(conn, session_id, term.id)
     elif term and term.kind == "herdr":
         _herdr_move(conn, session_id, term.id, title)
+    elif term and term.kind == "orca" and not _set_on(conn):  # Orca 는 기본 안 함 (wait_tab 을 직접 on 으로 켜야 함)
+        _record(conn, session_id, "none", None)
     elif term and term.kind == "orca":  # Orca 는 터미널을 다른 데로 옮길 수 없어 탭 제목만
         if _record(conn, session_id, "orca-title", term.id):
             run(["orca", "terminal", "rename", "--terminal", term.id, "--title", PREFIX + (title or session_id[:8])],

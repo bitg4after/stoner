@@ -100,6 +100,13 @@ _EN = {
     "없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)":
         "without it work from Slack/Telegram waits until a session takes the dispatcher role (stoner setup suggests one)",
     "listen 상시 실행 (launchd)": "listen always on (launchd)",
+    "사용자 응답 대기 탭 옮기기 (wait_tab)": "move tabs waiting for the user (wait_tab)",
+    "켜짐: 답을 기다리는 작업 세션 탭을 {ws} workspace 로 옮김 (못 옮기는 터미널은 제목 앞 ⏳, Orca 는 기본 안 함) · "
+    "끄려면 stoner config set wait_tab off":
+        "on: tabs of working sessions waiting for your answer move to the {ws} workspace (a ⏳ title prefix where tabs "
+        "cannot move, nothing in Orca by default) · to turn it off: stoner config set wait_tab off",
+    "꺼짐: 답을 기다리는 탭을 옮기지 않음 (켜려면 stoner config set wait_tab on)":
+        "off: tabs waiting for your answer stay where they are (to turn it on: stoner config set wait_tab on)",
     "쉬는 세션 자동 깨우기 (터미널 자동 입력)": "wake idle sessions (auto typing into the terminal)",
     "켜짐 · 끄려면 stoner config set wake_terminal off": "on · to turn it off: stoner config set wake_terminal off",
     "꺼짐: 깨울 대기자가 없는 쉬는 세션은 다음 입력까지 메시지를 못 받음 (켜려면 stoner config set wake_terminal on)":
@@ -190,6 +197,8 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         principles = store.get_setting(conn, "dispatcher_principles", "").strip()
         from stoner import watchdog
         wake_terminal = watchdog.terminal_on(conn)
+        from stoner import waittab
+        wait_tab, wait_ws = waittab.enabled(conn), waittab.wait_workspace(conn)
         fast_read = guard.fast_read_mode(conn)
         from stoner.channels.slack import cli as slack_cli
         slack_ok, slack_detail, slack_missing = slack_cli.status(conn)
@@ -254,6 +263,10 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         Check(t("쉬는 세션 자동 깨우기 (터미널 자동 입력)"), False, wake_terminal,
               t("켜짐 · 끄려면 stoner config set wake_terminal off"),
               t("꺼짐: 깨울 대기자가 없는 쉬는 세션은 다음 입력까지 메시지를 못 받음 (켜려면 stoner config set wake_terminal on)")),
+        Check(t("사용자 응답 대기 탭 옮기기 (wait_tab)"), False, wait_tab,
+              t("켜짐: 답을 기다리는 작업 세션 탭을 {ws} workspace 로 옮김 (못 옮기는 터미널은 제목 앞 ⏳, Orca 는 기본 안 함) · "
+                "끄려면 stoner config set wait_tab off", ws=wait_ws),
+              t("꺼짐: 답을 기다리는 탭을 옮기지 않음 (켜려면 stoner config set wait_tab on)")),
         Check(t("Claude 읽기 전용 자동 허용 (fast_read)"), False, fast_read == "allow",
               t("allow · 끄려면 stoner config set fast_read off"),
               t("{mode} · 켜려면 stoner config set fast_read allow", mode=fast_read)),

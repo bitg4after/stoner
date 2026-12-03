@@ -7,7 +7,8 @@
     dispatcher 가 refs 없이 넘긴 handoff (터미널 등 채널 밖에서 받은 요청, 넘긴 dispatcher 를 근거로 함)
   - 바뀜: 넘겨받은 세션의 ack (accepted·working → working, completed → done, failed, declined) · 그 handoff 에 대한 답장(note) ·
     `stoner task set` (MCP task) 으로 상태·다음 할 일 직접 지정
-  - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임
+  - 선택 대기: 주인 세션에 권한 확인·질문 창이 떠 있거나 질문으로 끝난 글·회신이면 (session_wait, waittab.py) 보일 때 waiting-user 로 바꿔 보임.
+    답이 들어가 주인 세션의 새 턴이 시작되면 풀려서 다시 진행 중 (lanes.ask_replies, 감시기 회차가 기록)
   - 유휴: 진행 중(working)인데 주인 세션의 턴이 끝나고 조용하면 (lanes.view_state) 보일 때 idle 로 바꿔 보임 — 일은 안 끝났는데 멈춘 세션
   - 세션 끝남 · 확인 필요: 주인 세션이 끝났는데 안 닫힌 줄 (저장 상태와 따로 묶어 보임)
   - 오래 조용함: 할 일표도 주인 세션 hook 활동도 N분(task_stale_min) 없으면 표시 (권한·질문 창이 떠 있을 때만 빼고)
@@ -31,7 +32,7 @@ _EN = {
     "handoff {id} 없음": "handoff {id} not found",
     "이미 할 일 #{id} 가 그 handoff({handoff})를 맡고 있음": "task #{id} already tracks that handoff ({handoff})",
     "{reason} 대기 {when}": "{reason} wait {when}",
-    "권한 확인": "permission", "질문": "question", "질문 글": "question text", "방금": "just now",
+    "권한 확인": "permission", "질문": "question", "질문 글": "question text", "회신 질문": "question in reply", "방금": "just now",
     "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
@@ -521,7 +522,7 @@ def _line(row: Row, now: float) -> str:
     return " · ".join(parts)
 
 
-WAIT_LABEL = {"permission": "권한 확인", "question": "질문", lanes.ASK_REASON: "질문 글"}
+WAIT_LABEL = {"permission": "권한 확인", "question": "질문", lanes.ASK_REASON: "질문 글", lanes.REPLY_REASON: "회신 질문"}
 
 
 def completion_label(row: Row, now: float) -> str:

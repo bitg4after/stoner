@@ -172,6 +172,7 @@ stoner ack <id> [--state accepted|working|completed|failed|declined]
 - dispatcher 로 간 요청은 원 메시지 반응으로 상태가 보임: 👀 접수 → ✍ accepted/working → 👍 completed, 👎 failed/declined. `stoner ack --state` 로 바꾸면 따라 바뀜
 - dispatcher 에게 넘기기: `--to role:dispatcher`
 - 사용자 요청 할 일표: dispatcher 가 채널 요청을 `--ref '#<id>'` 로 넘기거나 `ack --state accepted|working` 하면, 또 터미널에서 받은 요청을 refs 없이 handoff 로 넘기면 한 줄이 생기고, 넘겨받은 세션의 ack(completed → done 등)·답장으로 바뀜. 그 밖의 변화(리뷰 중, 다른 세션 답 기다림, 다음 할 일)는 `stoner task set <번호|#원메시지ID> --state review|waiting-session|… --next "한 줄"` (MCP `task`). 손으로 넣은 줄은 `--handoff <id>` 로 handoff 에 이으면 그 뒤 ack·답장을 따라감. 주인 세션이 끝난 줄은 "세션 끝남 · 확인 필요" 로 따로 묶임 → 확인해서 닫거나 다시 넘김. 사용자가 "지금 하고 있는 거" 를 물으면 `stoner status --board` 로 답함
+- 할 일표 '선택 대기' 는 stoner 가 자동으로 맞춤: 주인 세션에 권한 확인·질문 창이 뜨거나, 넘겨받은 handoff 에 질문(`?`·`까요` 로 끝남)으로 끝나는 회신을 보내고 턴을 마치면 '선택 대기' (감시기 회차, 1~2분 안), 그 세션에 답이 들어가 새 턴이 시작되면 다시 진행 중. 작업 세션은 결정을 물을 때 질문을 회신 끝에 두고 멈출 것. 손으로 `--state waiting-user`/`working` 을 바꾸는 건 dispatcher 가 직접 맡은 할 일(주인이 dispatcher)뿐
 - dispatcher 는 새 조사·새 작업을 `stoner send --kind handoff --to new "..."` 로 새 작업 세션을 띄워 넘김 (`--to new:<작업 폴더 아래 경로>`). dispatcher 만 쓸 수 있음
 - `from stoner` 의 `⚠️ 세션 무응답`·`⏳ … 확인·답 없음` 은 보낸 메시지를 받는 세션이 안 가져갔다는 감시 알림(watchdog). 참고 정보로만 보고, 다른 세션에 다시 넘길지는 사용자에게 확인
 - dispatcher 가 받은 `[원격 질문 …] token <token>` 은 다른 세션의 권한 확인·질문: 요약해서 `stoner send --to channel:<채널> --ask <token> "..."` 로 보내면 stoner 가 실제 버튼을 붙임. 권한 확인은 사용자가 버튼을 눌러야만 승인됨. 질문·입력 대기의 사용자 글 답은 `stoner remote answer <token> <답> --ref <답 메시지 id>`
