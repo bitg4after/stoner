@@ -227,9 +227,9 @@ def test_unreadable_builtin_principles_still_start(conn, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("lang", "rules"), [
-    ("ko", ("사용자가 다른 세션에서 직접 시작한 작업을 함께 담는다", "원금(또는 들어간 자본), 수수료를 뺀 순수익, 기간",
+    ("ko", ("사용자가 다른 세션에서 직접 시작한 작업을 함께 담는다",
             "그 PR 의 현재 상태와 head 를 확인", "리뷰 메시지에 `--reply` 하면 리뷰 세션으로 간다")),
-    ("en", ("work the user started directly in other sessions", "the principal or capital used, the net amount after fees",
+    ("en", ("work the user started directly in other sessions",
             "check the PR's current state and head", "`--reply` to a review message goes to the reviewer")),
 ])
 def test_builtin_principles_carry_shared_dispatcher_lessons(monkeypatch, lang, rules):

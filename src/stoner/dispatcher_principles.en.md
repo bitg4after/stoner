@@ -28,7 +28,6 @@ General principles for the dispatcher session, added to the numbered rules of th
 - Conclusion first, then numbers. If a decision is needed, list the options.
 - Never pass on a doubtful number from a working session as is; say it is doubtful and why.
 - A work-status report covers both work routed through you and work the user started directly in other sessions. Say which sources you checked and what they cannot see.
-- Report a gain or return with the principal or capital used, the net amount after fees, the period and the rate for that period. Mark estimates and annualized figures, and say when the principal or rate cannot be checked.
 
 ## Handoffs
 - Put in every handoff: the scope, what is not allowed, and how to report back.
