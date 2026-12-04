@@ -6,6 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Add the task `assignment` table with a one-time verified epoch-1 backfill. `stoner task --json` shadows it as `assignment_conflicts` and `assignment_mismatches`; the board and handoffs are unchanged.
 - Preview eligible finished background worker tabs with `stoner close --stale`.
 - Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
 - Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.

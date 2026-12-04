@@ -570,5 +570,9 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
         if r.done_by is not None:
             data["done_by"] = r.done_by
         return data
+    from stoner import assignment
+    # M1a 그림자 비교: 검증 못 한 handoff 연결과 배정·주인 차이. 보기만 하고 고치지 않음 (docs/design/m1.md)
     return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
-                       "stale_min": stale_sec(conn) / 60, "now": now}, ensure_ascii=False, indent=1)
+                       "stale_min": stale_sec(conn) / 60, "now": now,
+                       "assignment_conflicts": assignment.conflicts(conn),
+                       "assignment_mismatches": assignment.mismatches(conn)}, ensure_ascii=False, indent=1)

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - `stoner close --stale`로 완료되어 닫기 가능한 백그라운드 작업 탭을 미리 봅니다.
 - 두 엔진의 작업 안내문과 데이터 보호 메시지가 stoner 명령·MCP 조회 경로와 `stoner query --tables`를 안내합니다.
 - 낮음·중간 위험 실행 요청을 설정한 시간 동안 모아 검토하고 묶음에서 개별 거부할 수 있습니다. 실행 승인 기본 유효 시간은 30분입니다.
