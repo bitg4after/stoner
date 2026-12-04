@@ -47,6 +47,24 @@ def only(conn) -> tasks.Task:
     return tasks.get(conn, rows[0][0])
 
 
+def test_three_day_decisions_lead_board_and_daily_digest(conn, capsys):
+    from datetime import date
+    from unittest.mock import patch
+    from stoner import digest, memo
+    day = 86400
+    tasks.add(conn, "choose version", NOW - 4 * day, state="waiting-user")
+    memo.add(conn, "confirm venue", NOW - 5 * day, kind="pending")
+    memo.add(conn, "new question", NOW - 3 * day, kind="pending")
+    conn.commit()
+    text = tasks.render(conn, NOW).splitlines()
+    assert "5일째 대기" in text[0] and "confirm venue" in text[0]
+    assert "4일째 대기" in text[1] and "choose version" in text[1]
+    assert "3일째 대기" not in "\n".join(text)
+    with patch("time.time", return_value=NOW):
+        digest.run("daily", date.fromtimestamp(NOW), False, "md", None, False)
+    assert "5일째 대기" in capsys.readouterr().out
+
+
 def test_handoff_of_channel_request_creates_task(conn):
     src = channel_request(conn)
     hid = handoff(conn, src)

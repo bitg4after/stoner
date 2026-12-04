@@ -165,7 +165,7 @@ def _when(ts: float, kind: str) -> str:
 
 
 def render_markdown(data: dict) -> str:
-    out = [f"# {_title(data)}", "", f"## {t('요약')}"] + [f"- {x}" for x in _summary_items(data["summary"])]
+    out = [f"# {_title(data)}", "", *data.get("overdue_decisions", []), f"## {t('요약')}"] + [f"- {x}" for x in _summary_items(data["summary"])]
     out += ["", f"## {t('작업별 진행')}"]
     if not data["work"]:
         out.append(f"- {t('기간 안의 기록 없음')}")
@@ -242,6 +242,7 @@ ul {{ margin:0; padding-left:18px; }} table {{ border-collapse:collapse; width:1
 td {{ border-top:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }}
 </style></head><body><main>
 <h1>{e(_title(data))}</h1>
+{"".join(f"<p>{e(line)}</p>" for line in data.get("overdue_decisions", []))}
 <div class="cards">{cards}</div>
 <h2>{e(t("작업별 진행"))}</h2>{"".join(rows) or empty}
 <h2>{e(t("세션"))}</h2>{f"<table>{sess}</table>" if sess else empty}
@@ -340,7 +341,7 @@ def _md_ticket(w: dict, group: dict) -> list[str]:
 
 def render_work_markdown(data: dict) -> str:
     """요약, 목표·태그별 작업, 해야 할 일, 세션."""
-    out = [f"# {_title(data)}", ""]
+    out = [f"# {_title(data)}", "", *data.get("overdue_decisions", [])]
     if data.get("summary"):
         out += [f"- {x}" for x in _summary_lines(data)] + [""]
     b = buckets(data)
@@ -379,7 +380,7 @@ def render_work_markdown(data: dict) -> str:
 def render_work_slack(data: dict) -> str:
     """Slack 용 요약과 묶음별 작업 한 줄."""
     b = buckets(data)
-    out = [f"*{_title(data)}*", ""]
+    out = [f"*{_title(data)}*", "", *data.get("overdue_decisions", [])]
     out += [f"• {x}" for x in _summary_lines(data)]
     for g in data["groups"]:
         out += ["", f"*{g['name']} {len(g['items'])}*"]
@@ -930,7 +931,7 @@ def _checks(data: dict, items: list) -> str:
     stale = data.get("stale_prs", [])
     new_stale = [p for p in stale if p["new"]]
     left = st.get("closed_with_worktree") or []
-    parts = []
+    parts = [f"<span>{e(line)}</span>" for line in data.get("overdue_decisions", [])]
     if mismatch:
         parts.append(f'<details><summary><b>{e(t("Jira 상태가 실제와 다름 {n}", n=len(mismatch)))}</b></summary><ul>'
                      + "".join(f"<li>{e(w['ticket'])} {e(w['title'] or '')} — {e(w['stage'])}, Jira {e(w['status'] or '-')}</li>"
@@ -1062,10 +1063,13 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
             from stoner import palettes
             name, css = palettes.pick(conn)
             data["palette"] = {"name": name, "css": css}
-        text = RENDER_WORK[fmt](data)
     else:
         data = build(conn, kind, start, end, label, time.time())
-        text = RENDER[fmt](data)
+    now = time.time()
+    if kind == "daily" and start <= now < end:
+        from stoner import tasks
+        data["overdue_decisions"] = tasks.overdue_decisions(conn, now)
+    text = (RENDER_WORK if view == "work" else RENDER)[fmt](data)
     if out:
         path = Path(out.format(date=label.split(" ")[0], kind=kind)).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
