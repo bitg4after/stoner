@@ -4,9 +4,10 @@ Regression tests pin what the CLI and MCP do today. Tests marked xfail(strict=Tr
 must fail until it exists. M1c (leases, heartbeats, launch intents) is out of scope here.
 
 Names fixed by these tests for the implementation:
-- `stoner task --json` key `held_replies`, items with `task_id`, `epoch`, `reply_to`, `session_id`.
-- A stale write names the current epoch as "epoch <n>" in the CLI output, MCP result or MCP error.
-- Delivery metadata of a task handoff names "task #<id>" and "epoch <n>" in `stoner inbox` and MCP inbox.
+- `stoner task --json` key `held_replies`, items with `task_id`, `epoch`, `reply_to`, `session_id`, `body`.
+- A stale write names the current epoch as "epoch <n>" in the CLI output, MCP result or MCP error. In the CLI a
+  rejected ACK, a rejected `task set` and a held reply all exit non-zero.
+- Delivery metadata of a task handoff names "task #<id>" and "epoch <n>" in `stoner inbox` and in both MCP inboxes.
 """
 import json
 import os
@@ -233,6 +234,18 @@ def test_superseded_ack_is_rejected_with_current_epoch(conn, monkeypatch, capsys
 
 
 @M1B
+def test_superseded_reaccept_and_task_set_name_current_epoch(conn, monkeypatch, capsys):
+    tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "accepted")
+    assert code != 0 and "epoch 2" in out, out
+    code, out = run(monkeypatch, capsys, WORK, "task", "set", str(tid), "--next", "retry")
+    assert code != 0 and "epoch 2" in out, out
+    task = tasks.get(conn, tid)
+    assert (task.owner, task.state, task.next_step) == (OTHER, "working", None)
+    assert active(conn, tid) == [(2, OTHER, hid2)]
+
+
+@M1B
 def test_superseded_ack_via_python_mcp_is_rejected(conn, monkeypatch, capsys):
     tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
     out = mcp("ack", id=hid, session=WORK, state="completed")
@@ -246,12 +259,14 @@ def test_late_reply_is_held_once_and_not_delivered(conn, monkeypatch, capsys):
     tid, hid, _ = reassigned(conn, monkeypatch, capsys)
     for _ in range(2):  # a retried late reply keeps one held copy
         code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "late result")
-        assert "epoch 2" in out, out
+        # Held, not delivered: a zero exit would read as a delivered reply to scripts and hooks.
+        assert code != 0 and "epoch 2" in out, out
     assert replies_from(conn, WORK) == []
     assert not [m for m in mailbox.pending_for(conn, DISP, NOW) + mailbox.pending_for(conn, OTHER, NOW)
                 if m.sender == WORK]
     held = board(monkeypatch, capsys)["held_replies"]
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"]) for h in held] == [(tid, 1, hid, WORK)]
+    assert held[0]["body"] == "late result"  # the dispatcher reviews the held text itself
     assert tasks.get(conn, tid).note is None
 
 
@@ -266,21 +281,33 @@ def test_late_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"]) for h in held] == [(tid, 1, hid, WORK)]
 
 
-@M1B
-def test_late_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, native_dir, tmp_path):
+def native_mcp(native_dir, tmp_path, *calls: tuple[str, dict]) -> list[str]:
+    """Run the Rust stoner-mcp on the ledger the test seeded: one result text per tools/call."""
     from tests.test_native_compare import base_env
-    tid, hid, _ = reassigned(conn, monkeypatch, capsys)
-    env = base_env(tmp_path, STONER_LANG="en", STONER_DB=os.environ["STONER_DB"])  # the ledger seeded above
+    env = base_env(tmp_path, STONER_LANG="en", STONER_DB=os.environ["STONER_DB"])
     (tmp_path / "home/.stoner").mkdir(parents=True, exist_ok=True)
     reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"}]
-    reqs += [{"jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
-              "params": {"name": "send", "arguments": {"to": f"session:{DISP}", "reply_to": hid, "body": "late result",
-                                                        "session": WORK}}} for i in range(2)]
+    reqs += [{"jsonrpc": "2.0", "id": i + 2, "method": "tools/call", "params": {"name": name, "arguments": args}}
+             for i, (name, args) in enumerate(calls)]
     r = subprocess.run([str(native_dir / "stoner-mcp")], input="".join(json.dumps(x) + "\n" for x in reqs),
                        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("epoch 2") == 2, r.stdout
+    by_id = {}
+    for line in r.stdout.splitlines():
+        resp = json.loads(line)
+        if resp.get("id", 1) != 1:
+            body = resp.get("result") or resp.get("error") or {}
+            by_id[resp["id"]] = "".join(c.get("text", "") for c in body.get("content", [])) or body.get("message", "")
+    return [by_id.get(i + 2, "") for i in range(len(calls))]
+
+
+@M1B
+def test_late_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, native_dir, tmp_path):
+    tid, hid, _ = reassigned(conn, monkeypatch, capsys)
+    send = ("send", {"to": f"session:{DISP}", "reply_to": hid, "body": "late result", "session": WORK})
+    outs = native_mcp(native_dir, tmp_path, send, send)
+    assert all("epoch 2" in out for out in outs), outs
     assert replies_from(conn, WORK) == []
     held = board(monkeypatch, capsys)["held_replies"]
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"]) for h in held] == [(tid, 1, hid, WORK)]
@@ -296,6 +323,19 @@ def test_delivery_metadata_names_task_and_epoch(conn, monkeypatch, capsys):
     code, out = run(monkeypatch, capsys, WORK, "inbox")
     assert code == 0 and f"task #{tid}" in out and "epoch 1" in out, out
     out = mcp("inbox", session=WORK)
+    assert f"task #{tid}" in out and "epoch 1" in out, out
+
+
+@M1B
+def test_native_mcp_inbox_names_task_and_epoch(conn, native_dir, tmp_path):
+    """The Rust stoner-mcp answers inbox itself (no Python hand-off), so it must carry the metadata too."""
+    src = channel_request(conn)
+    hid = handoff(conn, src)
+    tid = only(conn).id
+    with conn:
+        mailbox.mark_delivered(conn, [hid], WORK, "test", NOW - 400)
+    [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": WORK}))
+    assert hid in out, out  # the handoff itself is listed, so a miss below is the metadata
     assert f"task #{tid}" in out and "epoch 1" in out, out
 
 
