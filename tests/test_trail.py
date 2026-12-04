@@ -41,6 +41,13 @@ def test_delivered_and_acked_message_shows_adapter_lag_ack_and_reply(conn):
     assert f"답장  #{reply}" in out and f"넘김  #{passed}" in out
 
 
+def test_legacy_missing_session_warns_only_when_no_delivery(conn):
+    mid = _send(conn, "session", "unknown-session")
+    assert "받는 이 0명" in trail.message(conn, mid, NOW)
+    known = _send(conn, "session", WORK)
+    assert "받는 이 0명" not in trail.message(conn, known, NOW)
+
+
 def test_undelivered_message_explains_why_and_shows_wake_attempts(conn):
     mid = _send(conn, "session", WORK, at=NOW - 120)
     with conn:

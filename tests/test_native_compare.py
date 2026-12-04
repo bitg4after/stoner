@@ -229,6 +229,8 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("send handoff", tool("send", body="리뷰 부탁", to="session:c2", kind="handoff", session="c1"))
     h = last_id()
     go("send to merged old session", tool("send", body="옛 ID", to="session:old1", session="c1"))
+    go("send unknown full ID", tool("send", body="missing", to="session:" + "0" * 36, session="c1"))
+    go("send ambiguous prefix", tool("send", body="ambiguous", to="session:c", session="c1"))
     go("send ticket", tool("send", body="티켓", to="ticket:DP-1", ticket="", session="c1"))
     go("send broadcast no session", tool("send", body="bc", to="broadcast"))
     go("send broadcast:value", tool("send", body="bc2", to="broadcast:xyz", session="c1"))

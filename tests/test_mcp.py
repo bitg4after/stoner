@@ -52,7 +52,7 @@ def test_handoff_roundtrip(db):
 
 
 @pytest.mark.parametrize(("args", "cli_args", "reason"), [
-    ({"to": "session:missing"}, ["--to", "session:missing"], "missing"),
+    ({"to": "session:deadbeefmissing"}, ["--to", "session:deadbeefmissing"], "missing"),
     ({"to": "session:c2", "kind": "handoff", "tags": ["undefined-tag"]},
      ["--to", "session:c2", "--kind", "handoff", "--tag", "undefined-tag"], "undefined-tag"),
     ({"to": "broadcast", "reply_to": "absent"}, ["--reply", "absent"], "absent"),
