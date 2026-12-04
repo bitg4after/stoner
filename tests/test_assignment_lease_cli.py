@@ -62,9 +62,6 @@ ALIAS = "a" * 8 + "-0000-0000-0000-000000000005"
 NOW = 1_800_000_000.0
 LEASE = 600
 
-m1c = pytest.mark.xfail(strict=True, reason="M1c: active-time leases, heartbeats, reassignment and launch intents")
-
-
 @pytest.fixture
 def conn(monkeypatch):
     monkeypatch.setenv("STONER_LANG", "en")
@@ -239,7 +236,6 @@ def test_dispatcher_rehandoff_still_reassigns_without_a_lease_check(conn, monkey
 
 # ---------------------------------------------------------------- M1c contract: the active-time clock
 
-@m1c
 def test_new_assignment_gets_a_lease_from_the_active_clock(conn, monkeypatch, capsys):
     lease(conn)
     Listener(conn).run(120)
@@ -248,7 +244,6 @@ def test_new_assignment_gets_a_lease_from_the_active_clock(conn, monkeypatch, ca
     assert lease_until(conn, tid, 1) == 120 + LEASE
 
 
-@m1c
 def test_default_lease_covers_a_long_build_without_tool_calls(conn, monkeypatch, capsys):
     Listener(conn)
     tid, _ = accepted(conn, monkeypatch, capsys)
@@ -256,7 +251,6 @@ def test_default_lease_covers_a_long_build_without_tool_calls(conn, monkeypatch,
     assert issued is not None and issued - assignment.active_clock(conn) >= 3600
 
 
-@m1c
 def test_clock_advances_only_between_healthy_samples(conn):
     with conn:
         store.set_setting(conn, "failover_sleep_gap_sec", "180")
@@ -270,7 +264,6 @@ def test_clock_advances_only_between_healthy_samples(conn):
     assert assignment.active_clock(conn) == 330
 
 
-@m1c
 def test_clock_runs_when_failover_sleep_check_is_off(conn):
     """failover_sleep_gap_sec=0 turns failover's sleep check off; the clock keeps the default gap, not a frozen clock."""
     with conn:
@@ -280,7 +273,6 @@ def test_clock_runs_when_failover_sleep_check_is_off(conn):
     assert assignment.tick(conn, NOW + 60 + 8 * 3600) == 60  # a night's sleep still does not count
 
 
-@m1c
 def test_turning_leases_off_unlocks_already_issued_ones(conn, monkeypatch, capsys):
     """Rollback rehearsal: leases issued, one expired, then assignment_lease_sec=0. The current owner keeps writing."""
     lease(conn)
@@ -296,7 +288,6 @@ def test_turning_leases_off_unlocks_already_issued_ones(conn, monkeypatch, capsy
     assert tasks.get(conn, tid).state == "done"
 
 
-@m1c
 def test_clock_survives_a_listener_restart(conn):
     Listener(conn).run(300)
     with closing(store.connect()) as restarted:  # a new listener process
@@ -306,7 +297,6 @@ def test_clock_survives_a_listener_restart(conn):
         assert assignment.tick(restarted, NOW + 300 + 3660) == 360
 
 
-@m1c
 def test_waking_from_sleep_expires_no_lease(conn, monkeypatch, capsys):
     """One sleeping host with many live leases: the wake alone expires none of them."""
     lease(conn)
@@ -325,7 +315,6 @@ def test_waking_from_sleep_expires_no_lease(conn, monkeypatch, capsys):
 
 # ---------------------------------------------------------------- M1c contract: expiry makes the old session read-only
 
-@m1c
 def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -347,7 +336,6 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     assert tasks.get(conn, tid).state == "working"
 
 
-@m1c
 def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys):
     """A long-running job outlives its lease without a heartbeat: its completion lands in the holding inbox."""
     lease(conn)
@@ -368,7 +356,6 @@ def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys
     assert lease_until(conn, tid, 1) == LEASE  # a held reply renews nothing
 
 
-@m1c
 def test_expired_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -384,7 +371,6 @@ def test_expired_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"]) for h in held] == [(tid, 1, hid, WORK)]
 
 
-@m1c
 def test_expired_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, native_dir, tmp_path):
     lease(conn)
     clock = Listener(conn)
@@ -400,7 +386,6 @@ def test_expired_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, na
 
 # ---------------------------------------------------------------- M1c contract: renewal
 
-@m1c
 def test_heartbeat_renews_only_the_named_assignment(conn, monkeypatch, capsys):
     """One session with two tasks: a task heartbeat renews only that task's assignment."""
     lease(conn)
@@ -419,7 +404,6 @@ def test_heartbeat_renews_only_the_named_assignment(conn, monkeypatch, capsys):
     assert run(monkeypatch, capsys, WORK, "task", "set", str(first), "--next", "still going")[0] == 0
 
 
-@m1c
 def test_heartbeat_via_python_mcp_renews(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -430,7 +414,6 @@ def test_heartbeat_via_python_mcp_renews(conn, monkeypatch, capsys):
     assert lease_until(conn, tid, 1) == 200 + LEASE
 
 
-@m1c
 def test_heartbeat_for_a_superseded_epoch_names_the_current_one(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -446,7 +429,6 @@ def test_heartbeat_for_a_superseded_epoch_names_the_current_one(conn, monkeypatc
     assert lease_until(conn, tid, 2) == 60 + LEASE
 
 
-@m1c
 def test_resumed_alias_renews_its_assignment(conn, monkeypatch, capsys):
     """The worker's session was resumed under a new ID: the alias holds the same assignment."""
     lease(conn)
@@ -460,7 +442,6 @@ def test_resumed_alias_renews_its_assignment(conn, monkeypatch, capsys):
     assert lease_until(conn, tid, 1) == 300 + LEASE
 
 
-@m1c
 def test_accepted_task_reply_renews_the_lease(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -471,7 +452,6 @@ def test_accepted_task_reply_renews_the_lease(conn, monkeypatch, capsys):
     assert lease_until(conn, tid, 1) == 500 + LEASE
 
 
-@m1c
 def test_post_tool_use_renews_the_only_active_assignment(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -481,7 +461,6 @@ def test_post_tool_use_renews_the_only_active_assignment(conn, monkeypatch, caps
     assert lease_until(conn, tid, 1) == 400 + LEASE
 
 
-@m1c
 def test_session_activity_without_a_task_signal_renews_nothing(conn, monkeypatch, capsys):
     """Two active assignments: a tool call cannot say which task it served, and prompts or last_seen never renew."""
     lease(conn)
@@ -499,7 +478,6 @@ def test_session_activity_without_a_task_signal_renews_nothing(conn, monkeypatch
     assert (lease_until(conn, first, 1), lease_until(conn, second, 1)) == (LEASE, 400 + LEASE)
 
 
-@m1c
 def test_native_post_tool_use_renews_the_only_active_assignment(conn, monkeypatch, capsys, native_dir, tmp_path):
     from tests.test_native_compare import base_env
     lease(conn)
@@ -523,7 +501,6 @@ def test_native_post_tool_use_renews_the_only_active_assignment(conn, monkeypatc
 
 # ---------------------------------------------------------------- M1c contract: reassignment and launch intents
 
-@m1c
 def test_reassignment_is_a_compare_and_swap_on_the_old_epoch(conn, monkeypatch, capsys):
     """Two connections race to replace the same epoch: one wins, the other gets Stale, one row stays active."""
     lease(conn)
@@ -555,7 +532,6 @@ def test_reassignment_is_a_compare_and_swap_on_the_old_epoch(conn, monkeypatch, 
     assert [e for e, *_ in history(conn, tid)] == [1, 2]
 
 
-@m1c
 def test_renewal_racing_reassignment_leaves_one_active_assignment(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -593,7 +569,6 @@ def test_renewal_racing_reassignment_leaves_one_active_assignment(conn, monkeypa
     assert code != 0 and "epoch 2" in out, out
 
 
-@m1c
 def test_after_expiry_reassignment_the_winner_completes_and_late_reply_stays_epoch_one(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -612,7 +587,6 @@ def test_after_expiry_reassignment_the_winner_completes_and_late_reply_stays_epo
     assert (task.owner, task.state, task.note) == (OTHER, "done", "fixed in #12")
 
 
-@m1c
 def test_replacement_handoff_carries_request_replies_and_sources(conn, monkeypatch, capsys):
     lease(conn)
     clock = Listener(conn)
@@ -637,7 +611,6 @@ def test_replacement_handoff_carries_request_replies_and_sources(conn, monkeypat
     assert "from external:" not in out, out
 
 
-@m1c
 def test_launch_intent_is_bound_once_per_task_epoch(conn, monkeypatch, capsys):
     """Crash after the intent and before the spawn receipt: the retry finds the intent instead of launching twice."""
     lease(conn)

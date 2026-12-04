@@ -267,6 +267,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
                                 # top 의 cmux 이동에 씀 (알림은 adapters.cmux_surface_of)
                                 cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
             store.touch_worktrees(conn, session_id, roots, now, worked)
+        if event == "PostToolUse":  # M1c: renew the lease only when one active assignment can be inferred
+            from stoner import assignment
+            assignment.renew_on_tool_use(conn, session_id)
         for url in created_prs(payload):
             conn.execute("INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)", (session_id, url, now))
         if event in ("UserPromptSubmit", "SessionEnd"):

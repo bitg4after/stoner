@@ -531,6 +531,24 @@ CREATE TABLE IF NOT EXISTS held_reply (
     held_at         REAL NOT NULL,
     PRIMARY KEY (reply_to, task_id, epoch, session_id, body_hash)
 );
+-- M1c 활성 시간 시계 (assignment.tick). 행 하나: stoner listen 이 깨어 있던 누적 초와 마지막 표본 시각.
+-- 표본 사이가 failover_sleep_gap_sec 이하일 때만 더함 (맥 절전·listen 정지·시계 되돌림은 안 셈). lease 는 이 값 기준
+CREATE TABLE IF NOT EXISTS active_clock (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    active          REAL NOT NULL,
+    sampled_at      REAL NOT NULL
+);
+-- M1c 띄우기 의도 (assignment.intend_launch). 새 세션을 띄우기 전에 (할 일, epoch) 하나에 한 줄.
+-- 다시 시도할 때 이 줄을 먼저 보고 두 번 띄우지 않음. state: pending → launched | failed
+CREATE TABLE IF NOT EXISTS launch_intent (
+    id              TEXT PRIMARY KEY,
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    state           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    UNIQUE (task_id, epoch)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

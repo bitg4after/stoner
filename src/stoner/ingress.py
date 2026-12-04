@@ -1835,6 +1835,11 @@ def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> 
     while not stop.is_set():
         try:
             now = time.time()
+            try:  # M1c: the active-time clock that leases are measured in (assignment.tick)
+                from stoner import assignment
+                assignment.tick(conn, now)
+            except Exception:  # 시계가 실패해도 관리 흐름은 계속 (시계가 멈추면 lease 도 만료 안 됨)
+                incident.record_exc("listen-clock")
             live = agents.LiveSessionSnapshot()
             with incident.Timer("listen-manage", conn) as tm, timing.capture() as timings:
                 tm.timings = timings

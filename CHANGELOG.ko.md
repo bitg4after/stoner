@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 할 일 배정에 listener 가 깨어 있던 시간으로 재는 lease 가 붙습니다 (설정 `assignment_lease_sec`, 기본 2시간. 맥이 잠든 시간·listen 이 멈춘 시간은 세지 않음). lease 가 끝나면 그 세션은 해당 할 일에 읽기만 할 수 있습니다. ACK·`stoner task set`·heartbeat 은 만료된 `epoch N` 을 알리고 0이 아닌 코드로 끝나며, 늦은 회신은 `held_replies` 에 보류됩니다. `stoner task heartbeat <id> --epoch <n>` (MCP `task` 도구의 `heartbeat` 동작)이 할 일 하나를 갱신하고, 받아들여진 ACK·회신과 배정이 딱 하나인 세션의 도구 호출도 갱신합니다. 만료된 lease 는 무엇으로도 되살아나지 않습니다. lease 를 0으로 두면 lease 가 꺼지고 이미 준 lease 도 만료되지 않습니다. 재배정(옛 epoch 에 대한 compare-and-swap)은 새 세션에 원 요청과 최근 회신을 자료로 인용한 `stoner` handoff 를 보내며, 그 handoff 에 대한 회신은 dispatcher 로 갑니다. `stoner task --json` 에 `launch_intents` 가, `stoner health` 에 거부된 지난·만료 배정 쓰기와 보류 회신 수가 붙습니다.
 - 읽기 전용 `stoner who [--tag <태그>]` 명령을 추가합니다. MCP `who` 도구와 같은 살아 있는 세션 목록을 보여 주므로, 이미 `stoner who` 를 안내하던 send 오류·guard 안내·dispatcher 원칙 문서가 실제 명령을 가리킵니다. guard 는 계속 확인창 없이 허용합니다.
 
 - handoff 깨우기 알림에 accepted 로 맡았으면 같은 턴에서 바로 작업을 시작하라는 안내를 더합니다. Codex 세션이 handoff 를 accepted 로 맡은 턴을 상태 그대로, 넘긴 쪽에 보낸 메시지 없이 끝내면 넘긴 쪽에 그 handoff 에 대한 자동 회신을 한 번 보내 작업이 시작되지 않았을 수 있다고 알립니다 (#244).
