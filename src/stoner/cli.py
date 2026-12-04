@@ -40,6 +40,7 @@ _EN = {
     "레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨": "view·edit production rule per repo (↑↓ repo · ←→ value), or pass REPO VALUE",
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
+    "전송 실패: {reason}": "send failed: {reason}",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
     "완료 작업 정리 (기본 dry-run)": "clean up finished work (dry-run by default)",
@@ -88,6 +89,7 @@ _EN = {
         "forward the user's text answer to a question or input wait (not permission prompts)",
     "보기 번호·이름 또는 사용자가 쓴 말 그대로": "option number or name, or the user's exact words",
     "그 답이 담긴 사용자 채널 메시지 ID": "ID of the user's channel message holding that answer",
+    "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
         "remote approvals while away: safe (default: reads, edits inside the worktree, read-only commands) | legacy (only risky patterns are refused)",
@@ -570,16 +572,19 @@ def _tag_new_notice(conn, spec: str | None) -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
+    def failed(reason: str) -> SystemExit:
+        return SystemExit(t("전송 실패: {reason}", reason=reason))
+
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
         if not orig:
-            raise SystemExit(t("메시지 {id} 없음", id=args.reply))
+            raise failed(t("메시지 {id} 없음", id=args.reply))
         target = mailbox.reply_target(conn, args.reply)
         if not target:
-            raise SystemExit(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
+            raise failed(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
         kind, (to_type, to_value, orig_ticket) = "reply", target
         args.ticket = args.ticket or orig_ticket
     elif args.to != "broadcast":
@@ -596,7 +601,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
                                                   tags=args.tag, tag_new=args.tag_new)
             except ValueError as e:
-                raise SystemExit(str(e))
+                raise failed(str(e))
             print(msg_id)
             print(report)
             _tag_new_notice(conn, args.tag_new)
@@ -606,7 +611,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             root = hook.worktree_root(Path(to_value).expanduser())
             to_value = str(root) if root else to_value
     if args.engine or args.model:
-        raise SystemExit("--engine, --model require --to new")
+        raise failed("--engine, --model require --to new")
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
         with conn:
@@ -617,7 +622,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
-        raise SystemExit(str(e))
+        raise failed(str(e))
     print(msg_id)
     _tag_new_notice(conn, args.tag_new)
     for old, new in zip(dict.fromkeys(args.ask or []), attached):
@@ -792,6 +797,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
                guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
+               "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
                "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
                "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
