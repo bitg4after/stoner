@@ -489,7 +489,7 @@ def _reason(sid, tool, tool_input, cwd="/repo"):
     return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else None
 
 
-DATA_READS = ['stoner query "SELECT id, state FROM message"', "stoner query --tables", "uv run stoner query 'SELECT 1'",
+DATA_READS = ['stoner query "SELECT id, state FROM message"', "uv run stoner query 'SELECT 1'",
               "stoner log --file listen -n 50", "stoner log -n 50 --file listen --grep 실패"]
 RECORD_LOOKUPS = ["stoner log --msg ed04de13", "stoner log --delivery -n 20", "stoner log -n 30", "stoner net status ed04de13",
                   "stoner inbox --all --since 24h"]
@@ -503,6 +503,17 @@ def test_guarded_search_for_command_names(needle):
         conn.execute("INSERT INTO session_guard VALUES ('worker', 'peer', 10)")
     for command in (f"rg -F '{needle}' README.md", f"cat <<'TEXT'\n{needle}\nTEXT"):
         assert _check("worker", "Bash", {"command": command}) is None
+
+
+@pytest.mark.parametrize("case", json.loads((Path(__file__).parent / "guard_corpus/records.json").read_text()),
+                         ids=lambda case: case["case"])
+def test_record_policy_corpus(case):
+    conn = store.connect()
+    with conn:
+        _session(conn, "worker", 10)
+        if case["marked"]:
+            conn.execute("INSERT INTO session_guard VALUES ('worker', 'peer', 10)")
+    assert _check("worker", "Bash", {"command": case["command"]}) == case["expected"]
 
 
 def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path):
@@ -525,7 +536,8 @@ def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path
         assert _check("marked", "Bash", {"command": command}) == guard.DENY, command
         assert "stoner 데이터 읽기·쓰기" in _reason("marked", "Bash", {"command": command})
     for command in RECORD_LOOKUPS:
-        assert _check("marked", "Bash", {"command": command}) is None, command
+        expected = "allow" if command == "stoner log -n 30" else None
+        assert _check("marked", "Bash", {"command": command}) == expected, command
         for sid in ("disp", "work"):
             assert _check(sid, "Bash", {"command": command}) in (None, "allow"), (sid, command)
     # 다른 사람의 요청 표시가 남아 있는 dispatcher 도 표시 없는 dispatcher 와 같게 판정 (dispatcher 는 제한하지 않음)

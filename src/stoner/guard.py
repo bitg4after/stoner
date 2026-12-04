@@ -234,6 +234,8 @@ _STONER_SELF = re.compile(r"stoner\s+(?:config\s+set|role\s+(?:set|unset)|channe
                           r"|update\b[^\n;|&]*--source)\b")  # 다른 곳의 install.sh 로 stoner 자체를 바꿔 끼움
 _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
 # DB·로그 내용을 읽어 주는 stoner 명령 (query.py·trail.tail). dispatcher 가 아닌 세션: 표시가 붙었으면 차단, 아니면 확인
+# Only these complete commands are public fast reads for a marked session.
+_PUBLIC_LOOKUP = re.compile(r"stoner[ \t]+(?:query[ \t]+--tables|status(?:[ \t]+--board)?|log(?:[ \t]+-n[ \t]+[0-9]+)?)")
 _STONER_DATA_READ = re.compile(r"\bstoner\s+(?:query\b|log\b[^\n;|&]*?\s--file\b)")
 # launchd 로 도는 listen 을 다시 띄우거나 그 환경변수를 바꾸는 것: 파일을 고치지 않고도 listen 이 다른 주소·코드로 뜨게 됨
 # (launchctl setenv 는 그 뒤에 뜨는 모든 launchd 프로세스에 들어감)
@@ -393,7 +395,7 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
     paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
     if hit := next(((w, label) for w, p in paths if (label := _secret_label(p))), None):
         return DENY, f"{hit[1]}: {hit[0]}"
-    if not dispatcher and (m := _STONER_DATA_READ.search(ran.command_text)):
+    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
@@ -526,7 +528,7 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
             return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
         if hit := bug_file_reason(command):
             return f"{t('GitHub 이슈 올리기')}: {hit}"
-        if not dispatcher and (m := _STONER_DATA_READ.search(ran.command_text)):
+        if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(tool_input["command"].strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
             return f"{t('stoner 데이터')}: {m.group(0).strip()}"
         if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
             return f"{t('stoner 데이터')}: stoner.db"
@@ -633,7 +635,9 @@ def check(payload: dict) -> str | None:
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     cwd_s = cwd if isinstance(cwd, str) else None
-    if not marked and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())
+    if not verdict and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
             not self_protect(tool, tool_input, cwd_s, dispatcher=True) and \
             (rule := readonly.command((tool_input or {}).get("command"), cwd_s)):
         if fast_read == "quiet":
