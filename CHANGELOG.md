@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - Send validation failures lead with their cause and exit 1. MCP also reports an unaddressable reply as a tool error.
+- Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
 
 ## [0.1.2] - 2026-12-04
 
