@@ -663,11 +663,11 @@ def secure_data_dir() -> int:
     return n
 
 
-def _enable_wal(conn: sqlite3.Connection) -> None:
+def _enable_wal(conn: sqlite3.Connection, timeout: float = 3) -> None:
     """옛 형식(rollback journal) DB 를 두 프로세스가 같이 열면 WAL 전환이 교착 회피로 busy_timeout 을 안 기다리고
     바로 locked 를 냄. 이미 WAL 이면 바로 끝남."""
     import time
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + timeout
     while True:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -701,9 +701,10 @@ def _import_approvals(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE approval_import")
 
 
-def connect(own_schema: bool = False) -> sqlite3.Connection:
+def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
-    그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
+    그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함).
+    timeout: 잠금 대기 상한(초). 그림자 기록처럼 늦으면 건너뛰는 편이 나은 곳은 짧게 줌."""
     path = db_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():  # SQLite 는 -wal·-shm 을 DB 파일과 같은 권한으로 만듦
@@ -711,8 +712,8 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
     if own_schema:
         secure_data_dir()
     # 여러 에이전트 hook 이 동시에 쓰므로 WAL + busy_timeout
-    conn = sqlite3.connect(path, timeout=3)
-    _enable_wal(conn)
+    conn = sqlite3.connect(path, timeout=timeout)
+    _enable_wal(conn, timeout)
     # 스키마가 지난번과 같으면 테이블 생성·마이그레이션 확인을 건너뜀 (hook 이 자주 열기 때문)
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         # update 전부터 떠 있는 옛 프로세스: 새 코드가 맞춘 스키마를 그대로 씀 (표·열 추가만 하므로 옛 코드도 읽고 쓸 수 있음).
