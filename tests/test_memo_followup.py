@@ -160,6 +160,12 @@ def test_single_command_word_is_not_saved(conn, monkeypatch, word):
     assert memo.find(conn, include_done=True) == []
 
 
+def test_explicit_text_saves_command_word(conn, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--text", "LIST"])
+    cli.main()
+    assert [m.body for m in memo.find(conn)] == ["LIST"]
+
+
 def test_sentence_with_command_word_is_saved(conn, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "list", "정리하기"])
     cli.main()

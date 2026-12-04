@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- `stoner memo list` 오입력 안내에 `--text` 사용법이 표시되며 `stoner memo --text list`로 해당 낱말을 그대로 저장할 수 있습니다.
+
 ## [0.1.2] - 2026-12-04
 
 ### 추가

@@ -40,6 +40,8 @@ _EN = {
     "레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨": "view·edit production rule per repo (↑↓ repo · ←→ value), or pass REPO VALUE",
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
+    "하위 명령처럼 보이는 낱말도 메모로 저장": "save literal memo text, including a subcommand word",
+    "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
     "완료 작업 정리 (기본 dry-run)": "clean up finished work (dry-run by default)",
@@ -717,7 +719,10 @@ def cmd_memo(args: argparse.Namespace) -> None:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
         return
-    text = " ".join(args.text).strip()
+    literal = getattr(args, "literal", None)
+    if literal is not None and args.text:
+        raise SystemExit(t("--text 와 위치 인자 중 하나로 메모 내용 지정"))
+    text = literal.strip() if literal is not None else " ".join(args.text).strip()
     if args.edit is not None:
         try:
             m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
@@ -725,11 +730,11 @@ def cmd_memo(args: argparse.Namespace) -> None:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
         return
-    if text and memo.command_word(text):
+    if literal is None and text and memo.command_word(text):
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
-                                "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말 그대로 남기려면 문장으로",
+                                "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
-    if text:
+    if text or literal is not None:
         try:
             mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
                            kind=args.kind, source=args.source, until=until)
@@ -1177,6 +1182,7 @@ def main() -> None:
     imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
     mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
     mp.add_argument("--ticket", help=t("남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만"))
     mp.add_argument("--done", type=int, metavar="ID", help=t("메모 끝냄"))

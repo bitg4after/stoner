@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Save a literal subcommand word with `stoner memo --text list`. The typo diagnostic now shows this option.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
