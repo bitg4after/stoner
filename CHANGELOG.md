@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Run registration checks literal command dependencies, supported Python syntax, fixed `/dev/fd` operands and pipefail/head pipelines. Pending runs get a five-minute expiry reminder.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

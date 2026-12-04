@@ -442,6 +442,37 @@ def test_settings_are_watched_and_listed(env):
 
 # ---------- 등록 검사 ----------
 
+@pytest.mark.parametrize(("body", "reason"), [
+    ("missing-in-run-path hello", "missing-in-run-path"),
+    ("cat /dev/fd/99", "/dev/fd"),
+    ("set -o pipefail\ncat input | head -n 1", "SIGPIPE"),
+])
+def test_preflight_rejects_before_registration(env, body, reason):
+    with pytest.raises(ValueError, match=reason):
+        register(env, script(env, body=body))
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+def test_preflight_checks_python_syntax_without_running_the_script(env):
+    path = script(env)
+    path.write_text(f"#!{sys.executable}\nif:\n")
+    with pytest.raises(ValueError, match="Python"):
+        register(env, path)
+    path.write_text(f"#!{sys.executable}\nraise RuntimeError('must not run')\n")
+    assert register(env, path)
+
+
+def test_expiry_warning_is_once_in_approval_chat(env):
+    rid = register(env, script(env), ttl=600)
+    announce(env)
+    count = len(env.ch.sent)
+    for delta in (299, 300, 301):
+        userrun.flush(env.conn, env.ch, T0 + delta)
+    assert len(env.ch.sent) == count + 1
+    thread, text, _ = env.ch.sent[-1]
+    assert thread == RUN_CHAT and rid in text and "5분" in text and "/run " not in text
+
+
 def test_request_checks_the_file(env, tmp_path):
     outside = tmp_path / "outside.sh"
     outside.write_text("#!/bin/sh\necho x\n")
