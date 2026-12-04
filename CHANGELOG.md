@@ -7,6 +7,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - `stoner health [--date|--prev] [--format text|json]` reports one local-calendar week of handoff first acceptance, run expiry and execution failure, approval decision time and open age, reassignments, wake failures and guard prompts with raw counts; unrecorded history shows as unmeasured, and the weekly JSON/HTML report embeds the same result.
+- `send --to session:` accepts exact IDs of sessions waiting for their first hook. Abbreviations require at least eight characters and ambiguous prefixes show the matching IDs. `log --msg` warns about undelivered messages addressed to unknown sessions.
+- Show tasks and pending memos waiting on decisions for more than three days at the top of status and in the current daily report.
 - Run registration checks literal command dependencies, supported Python syntax, fixed `/dev/fd` operands and pipefail/head pipelines. A timed-out probe reports a registration error. Pending runs get a five-minute expiry reminder.
 - Save a literal subcommand word with `stoner memo --text list`. The typo diagnostic shows this option. Empty or whitespace-only literal text is rejected.
 - Preview eligible finished background worker tabs with `stoner close --stale`.
