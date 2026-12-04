@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
