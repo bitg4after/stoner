@@ -8,6 +8,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Run registration checks literal command dependencies, supported Python syntax, fixed `/dev/fd` operands and pipefail/head pipelines. A timed-out probe reports a registration error. Pending runs get a five-minute expiry reminder.
 
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
+- Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
