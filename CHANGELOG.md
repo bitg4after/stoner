@@ -6,6 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.
 - Send validation failures lead with their cause and exit 1. MCP also reports an unaddressable reply as a tool error.
 
 - Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
