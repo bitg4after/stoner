@@ -285,7 +285,7 @@ def offer(required: list[str], *, dry_run: bool, approve: bool | None) -> None:
         print(t("approval_policy = on-request: sandbox 밖이 필요할 때만 확인 (approvals_reviewer 는 그대로)"))
         print(t("network_access = true: workspace-write 에서 git·gh 등의 외부 네트워크 접근 허용"))
         print(t("writable_roots: 기존 경로를 유지하고 작업 폴더와 설치 checkout 의 Git 메타데이터를 추가"))
-        return not preview_only and (install._ask(t("이 Codex sandbox 설정을 적용할까?")) if approve is None else approve)
+        return not preview_only and (install._ask(t("이 Codex sandbox 설정을 적용할까?"), default=True) if approve is None else approve)
 
     if codex_config.edit(path, propose, confirm, dry_run=dry_run):
         print(t("Codex sandbox 설정 적용: {path}", path=path))
@@ -300,7 +300,7 @@ def _offer_rules(*, dry_run: bool, approve: bool | None) -> None:
     def confirm(before, after, preview_only):
         _print_diff(path, before, after)
         print(t("확인 규칙: push·merge·삭제·비밀값 조회는 다른 규칙이 허용해도 계속 확인"))
-        return not preview_only and (install._ask(t("이 Codex 확인 규칙을 추가할까?")) if approve is None else approve)
+        return not preview_only and (install._ask(t("이 Codex 확인 규칙을 추가할까?"), default=True) if approve is None else approve)
 
     if codex_config.edit(path, lambda _: CONFIRM_RULES, confirm, dry_run=dry_run, validate=lambda _: None):
         print(t("Codex 확인 규칙 적용: {path}", path=path))

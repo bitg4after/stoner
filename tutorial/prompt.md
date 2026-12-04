@@ -59,7 +59,7 @@ status·doctor 결과에서 보이는 것만 근거로, 강요하지 말고 이�
 - 브랜치·worktree 이름에 티켓 키가 없으면 → `feature/DP-123` 처럼 키를 넣기 (stoner 가 티켓·PR·Jira 상태를 연결함)
 - 레포가 작업 폴더 밖에 있어서 안 보이면 → `stoner setup --root <폴더>`
 - (macOS) 자동 sync 가 없으면 → `stoner setup --schedule`
-- Codex 를 쓰는데 doctor 의 `Codex sandbox` 줄이 ✗ 이면 → `stoner setup` 을 다시 실행해 sandbox 설정과 위험 명령 확인 규칙 제안을 보게 함 (작업 폴더 안 일상 작업은 승인 창 없이, push·삭제·비밀값은 계속 확인). 적용은 사용자가 diff 를 보고 고름
+- Codex 를 쓰는데 doctor 의 `Codex sandbox` 줄이 ✗ 이면 → `stoner setup` 을 다시 실행해 sandbox 설정과 위험 명령 확인 규칙 제안을 보게 함 (작업 폴더 안 일상 작업은 승인 창 없이, push·삭제·비밀값은 계속 확인). 질문 기본값은 예라서 diff 를 보고 Enter 면 적용, 원치 않으면 n 또는 `--no-codex-sandbox`
 - gh·twg 가 없으면 → 있으면 PR·Jira 상태가 보인다는 정도로
 - **특정 터미널·멀티플렉서·ADE 제품(herdr·cmux·tmux 등)은 권하지 마.** 이미 쓰고 있어서 사용자가 물어볼 때만 답해.
 
