@@ -19,7 +19,10 @@ Strict xfail tests record the M7 contract. Names are proposals that the implemen
   staging directory afterwards. Any mismatch refuses the launch and requires a new registration.
 """
 import hashlib
+import marshal
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -170,8 +173,10 @@ def test_legacy_request_ttl_defaults_to_thirty_minutes(env):
     assert row(env, run_id)["expires_at"] == T0 + 1800
 
 
-def test_legacy_shebang_cannot_find_writable_interpreters(env, brew):
-    """`#!/usr/bin/env <name>` resolves against RUN_PATH only: a writable directory never supplies the interpreter."""
+def test_legacy_shebang_cannot_find_writable_interpreters(env, brew, monkeypatch):
+    """`#!/usr/bin/env <name>` resolves against RUN_PATH only: a writable directory never supplies the interpreter,
+    even when it is on listen's own PATH."""
+    monkeypatch.setenv("PATH", f"{brew}{os.pathsep}{os.environ['PATH']}")
     tool = brew / "m7python"
     tool.write_text("#!/bin/sh\necho fake\n")
     tool.chmod(0o755)
@@ -269,7 +274,9 @@ def test_cli_preview_redacts_and_save_needs_a_terminal(env, pyhome, brew, monkey
     with pytest.raises(SystemExit):
         cli.main()
     from stoner import runprofile
-    assert runprofile.get(store.connect(), "py312") is None  # a session cannot widen the run environment
+    # consistent with the terminal-approved run settings; not a security boundary (the same account can write the DB):
+    # the authority is the registration-time pins and the card's warnings
+    assert runprofile.get(store.connect(), "py312") is None
 
 
 @M7
@@ -346,7 +353,7 @@ def test_card_lists_pinned_paths_digests_and_warnings(env, pyhome, brew):
     ("import subprocess\nsubprocess.run('m7helper', shell=True)\n", "dynamic"),
     ("import subprocess\nsubprocess.run(['m7missing'])\n", "m7missing"),
     ("import subprocess\nsubprocess.run(['{brew}/m7helper'])\n", "m7helper"),  # absolute path into a writable dir
-    ("import subprocess\nsubprocess.run(['ls'])\n", "ls"),                   # brew/ls collides with /bin/ls
+    ("import subprocess\nsubprocess.run(['ls'])\n", "{ls}"),                 # brew/ls collides with the system ls
     ("import subprocess\nsubprocess.run(['m7chain'])\n", "m7chain"),         # transitive: the helper needs another
     ("import requests\n", "requests"),                                         # third-party import
 ])
@@ -356,8 +363,23 @@ def test_profiled_registration_rejects_unpinnable_dependencies(env, pyhome, brew
     for name in ("ls", "m7chain"):
         (brew / name).chmod(0o755)
     profile(env, pyhome, brew)
+    # the collision reason must name the system executable it collides with, not merely contain "ls"
+    reason = reason.replace("{ls}", re.escape(shutil.which("ls", path=userrun.RUN_PATH) or "/bin/ls"))
     with pytest.raises(ValueError, match=reason):
         register(env, pyscript(env, pyhome, body.replace("{brew}", str(brew))), profile="py312")
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+@M7
+def test_profiled_registration_rejects_helper_name_collisions(env, pyhome, brew, tmp_path):
+    """Two selected directories both supply `m7helper`: staging could hold only one under the approved name."""
+    other = tmp_path / "other" / "bin"
+    other.mkdir(parents=True)
+    (other / "m7helper").write_text("#!/bin/sh\necho other\n")
+    (other / "m7helper").chmod(0o755)
+    profile(env, pyhome, brew, dirs=[str(brew), str(other)])
+    with pytest.raises(ValueError, match=re.escape(str(other.resolve() / "m7helper"))):
+        register(env, pyscript(env, pyhome), profile="py312")
     assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
 
 
@@ -423,7 +445,7 @@ def test_retargeted_helper_symlink_refuses_launch(env, pyhome, brew, private_tmp
     (brew / "m7helper").symlink_to(real / "v2")
     m, r = type_code(env, code)
     assert execute(env, m, r) == "refused" and row(env, run_id)["error"]
-    assert leftovers(tmp_path, brew, "v1") == [real / "v1"] and leftovers(tmp_path, brew, "v2") == [real / "v2"]
+    assert leftovers(tmp_path, brew) == []  # no staged copy under the approved name survives the refusal
 
 
 @M7
@@ -457,16 +479,34 @@ def test_missing_interpreter_refuses_launch(env, pyhome, brew, tmp_path):
 
 
 @M7
-@pytest.mark.parametrize("change", ["replace", "add"])
+@pytest.mark.parametrize("change", ["replace", "add", "pyc", "so"])
 def test_changed_standard_library_refuses_launch(env, pyhome, brew, private_tmp, tmp_path, change):
+    """The manifest covers sources, their bytecode caches and extension modules. Python reads a cached .pyc when the
+    source mtime and size match, even under -I -S, so a forged cache must not slip past a .py-only manifest."""
+    pyc = pyhome.stdlib / "__pycache__" / f"subprocess.{sys.implementation.cache_tag}.pyc"
+    dynload = sorted((pyhome.stdlib / "lib-dynload").glob("_posixsubprocess*.so"))
+    if change == "pyc" and not pyc.exists() or change == "so" and not dynload:
+        pytest.skip(f"no {change} file in this Python installation")
     profile(env, pyhome, brew)
     run_id = register(env, pyscript(env, pyhome), profile="py312")
     code = announce(env)
+    forged = f"open({str(env.mark)!r}, 'a').write('stdlib-ran\\n')\n"
     if change == "replace":  # a module the probe imports at startup
         target = pyhome.stdlib / "subprocess.py"
-        swap(target, target.read_text() + f"\nopen({str(env.mark)!r}, 'a').write('stdlib-ran\\n')\n", 0o644)
-    else:  # an unexpected addition that could shadow later imports
+        swap(target, target.read_text() + "\n" + forged, 0o644)
+    elif change == "add":  # an unexpected addition that could shadow later imports
         (pyhome.stdlib / "m7extra.py").write_text("x = 1\n")
+    elif change == "pyc":  # same header (source mtime and size), forged code object
+        header = pyc.read_bytes()[:16]
+        source = (pyhome.stdlib / "subprocess.py").read_text() + "\n" + forged
+        pyc.unlink()
+        pyc.write_bytes(header + marshal.dumps(compile(source, str(pyhome.stdlib / "subprocess.py"), "exec")))
+    else:  # an extension module replaced by other bytes (new inode)
+        target = dynload[0]
+        data = next(p for p in (pyhome.stdlib / "lib-dynload").iterdir() if p != target and p.suffix == ".so").read_bytes()
+        target.unlink()
+        target.write_bytes(data)
+        target.chmod(0o755)
     m, r = type_code(env, code)
     assert execute(env, m, r) == "refused" and ran(env) == 0 and row(env, run_id)["error"]
     assert leftovers(tmp_path, brew) == []
