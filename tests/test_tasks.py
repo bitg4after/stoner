@@ -47,6 +47,18 @@ def only(conn) -> tasks.Task:
     return tasks.get(conn, rows[0][0])
 
 
+def test_overdue_decisions_stay_above_the_approval_line(conn):
+    tasks.add(conn, "choose version", NOW - 4 * 86400, state="waiting-user")
+    conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                 "VALUES ('tok', 'abcdef0123456789', 'permission', 'Bash', 'ls', 'sent', ?)", (NOW - 60,))
+    conn.commit()
+    text = tasks.render(conn, NOW).splitlines()
+    assert "4일째 대기" in text[0] and "choose version" in text[0]
+    assert text[1] == "[승인 대기] abcdef01"
+    assert "승인 대기" not in tasks.render(conn, NOW, tag="stoner")
+
+
+
 def test_three_day_decisions_lead_board_and_daily_digest(conn, capsys):
     from datetime import date
     from unittest.mock import patch

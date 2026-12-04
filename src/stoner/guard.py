@@ -65,10 +65,10 @@ _EN = {
         "Instead: query with stoner inbox --all · stoner status · stoner who · stoner search; for setting or data "
         "changes or anything needing confirmation, get the user's OK on the channel and hand it to a working session "
         "(stoner send --kind handoff --to new). Put briefs in the work folder's .brief/.",
-    "stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+    "stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
     "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
     "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)":
-        "Read stoner records with commands, not by opening the files or DB (no confirmation needed): "
+        "Read stoner records through commands or MCP: "
         "stoner log --msg <id> (delivery, wakes, replies) · "
         "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx, confirmed block) · "
         "stoner query \"SELECT …\" (read-only; readable tables: stoner query --tables)",
@@ -569,7 +569,7 @@ DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용�
 
 
 # dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
-READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+READ_HINT = ("stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
              "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
              "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)")
 

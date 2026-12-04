@@ -26,6 +26,7 @@ _EN = {
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
     "{days}일째 대기": "waiting for {days} days",
     "메모": "memo", "할 일": "task",
+    "승인 대기": "awaiting approval",
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
@@ -558,6 +559,11 @@ def overdue_decisions(conn, now: float, rows=None, *, include_memos=True) -> lis
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     open_rows, done_rows = board(conn, now, tag)
     out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
+    approvals = [] if tag else conn.execute(
+        "SELECT DISTINCT session_id FROM remote_ask WHERE state = 'sent' AND kind = 'permission' ORDER BY session_id"
+    ).fetchall()
+    if approvals:
+        out.append(f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
