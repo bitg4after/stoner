@@ -6,6 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Run registration checks literal command dependencies, supported Python syntax, fixed `/dev/fd` operands and pipefail/head pipelines. A timed-out probe reports a registration error. Pending runs get a five-minute expiry reminder.
 - Save a literal subcommand word with `stoner memo --text list`. The typo diagnostic shows this option. Empty or whitespace-only literal text is rejected.
 - Preview eligible finished background worker tabs with `stoner close --stale`.
 - Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
