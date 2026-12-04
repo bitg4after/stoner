@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `stoner journal`이 dispatcher 의 열린 약속(교훈·결정·handoff·승인 범위 참조)을 원본 기록을 가리키는 항목으로 보관합니다. 원본이 아직 열린 검토된 항목은 첫 시작·자동 교체·승격 때 원칙 아래 '열린 약속'에 인용으로 한 번씩 들어가며, 개수 제한을 넘으면 생략 수를 표시합니다. 에이전트 세션이 넣은 항목은 터미널에서 검토하기 전까지 unverified 로 빠지고, `check`는 원본을 다시 읽으며 저널 항목은 어떤 권한도 주지 않습니다. `import --preview/--select`로 기존 메모의 고른 줄을 파일을 바꾸지 않고 가져오고, `export --json`으로 모든 항목을 내보내며, `stoner config set dispatcher_journal off`로 이전 안내문으로 바로 돌아갑니다.
 - `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.

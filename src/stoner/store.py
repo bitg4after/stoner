@@ -493,6 +493,21 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- dispatcher 저널 (journal.py, docs/design/m5.md). 원본 기록(handoff·memo·grant)을 가리키는 포인터와 짧은 요약만.
+-- 상태는 원본이 정하고 렌더·check 때마다 다시 읽음. 검토된(reviewed) 현재 항목은 종류·출처마다 하나. 옛 코드는 무시하고 지우지 않음
+CREATE TABLE IF NOT EXISTS journal_entry (
+    id              INTEGER PRIMARY KEY,
+    kind            TEXT NOT NULL,      -- lesson | decision | handoff | scope
+    source          TEXT NOT NULL,      -- <종류>:<ID> (handoff:ab12cd34 · memo:12 · grant:3 · note:<이름> · import:<해시>)
+    summary         TEXT NOT NULL,      -- 비밀값을 가린 한 줄
+    status          TEXT NOT NULL,      -- unverified | reviewed | superseded | archived
+    author          TEXT,               -- 남긴 에이전트 세션 ID (터미널이면 NULL)
+    created_at      REAL NOT NULL,
+    reviewed_at     REAL,
+    closed_at       REAL,
+    supersedes_id   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_journal_current ON journal_entry(kind, source) WHERE status = 'reviewed';
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

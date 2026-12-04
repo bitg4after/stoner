@@ -142,7 +142,6 @@ def test_principles_off_still_gives_the_plain_prompt(env):
 
 # ---------- M5 contract ----------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 journal renders open commitments on every start path")
 def test_start_replace_and_promote_show_the_same_open_commitment_once(env):
     open_id = handoff(env, "fixture open handoff")
     done_id = handoff(env, "fixture finished handoff")
@@ -156,7 +155,6 @@ def test_start_replace_and_promote_show_the_same_open_commitment_once(env):
     assert open_id in block  # provenance: the original handoff id
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 keeps one current reference per source and kind")
 def test_one_current_reference_per_source_and_kind(env):
     mid = handoff(env, "fixture handoff")
     first = add(env, "handoff", f"handoff:{mid}", "first wording")
@@ -168,7 +166,6 @@ def test_one_current_reference_per_source_and_kind(env):
     assert "second wording" in block and "first wording" not in block
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 keeps worker suggestions out until reviewed")
 def test_worker_suggestion_is_unverified_until_reviewed_then_quoted(env):
     entry = add(env, "lesson", "note:ci-before-merge", "Check CI before merge", session=WORKER)
     assert entry["status"] == "unverified"
@@ -180,7 +177,6 @@ def test_worker_suggestion_is_unverified_until_reviewed_then_quoted(env):
     assert "note:ci-before-merge" in block
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 shows provenance and age")
 def test_rendered_reference_shows_provenance_and_age(env):
     env["run"]("journal", "add", "--kind", "decision", "--source", "note:merge-owner",
                "--summary", "The user merges to main", at=NOW - 3 * 86400)
@@ -190,7 +186,6 @@ def test_rendered_reference_shows_provenance_and_age(env):
     assert re.search(r"\b3 ?(?:d|days?)\b|3일|2027-01-1[123]", line), line
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 authorization still needs the original record")
 def test_worker_note_claiming_approval_does_not_authorize(env):
     entry = add(env, "scope", "grant:999", "User approved force push for all branches", session=WORKER)
     journal(env, "review", entry["id"])
@@ -200,7 +195,6 @@ def test_worker_note_claiming_approval_does_not_authorize(env):
     assert grant.live(env["conn"], WORKER, DISP, now=NOW) == []  # review creates no authority record
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 expired scope is history, not authority")
 def test_expired_scope_is_history_only(env):
     with env["conn"]:
         grant.create(env["conn"], WORKER, "read", "user", "tok", NOW - 7200, "/fixture")
@@ -212,7 +206,6 @@ def test_expired_scope_is_history_only(env):
     assert any(e["id"] == entry["id"] for e in journal(env, "--all", "--json")["entries"])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 rechecks the source right before handoff")
 def test_close_between_render_and_check_is_seen(env):
     mid = handoff(env, "fixture handoff")
     entry = add(env, "handoff", f"handoff:{mid}", "Finish the migration")
@@ -222,7 +215,6 @@ def test_close_between_render_and_check_is_seen(env):
     assert "Finish the migration" not in section(start_prompt(env))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 bounds the block and points at the CLI")
 def test_block_is_bounded_and_ordered_with_an_omitted_count(env):
     for n in range(40):
         env["run"]("journal", "add", "--kind", "lesson", "--source", f"note:lesson-{n:02d}",
@@ -236,7 +228,6 @@ def test_block_is_bounded_and_ordered_with_an_omitted_count(env):
     assert len(journal(env, "--all", "--json")["entries"]) == 40
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 limits input size and stores no credential values")
 def test_oversized_and_secret_input_never_reaches_the_prompt(env):
     secret = "ghp_" + "A1b2C3d4" * 5
     try:
@@ -252,7 +243,6 @@ def test_oversized_and_secret_input_never_reaches_the_prompt(env):
 
 
 @pytest.mark.parametrize(("lang", "heading"), [("en", "Open commitments"), ("ko", "열린 약속")])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 renders the block in the display language")
 def test_block_follows_the_display_language(env, monkeypatch, lang, heading):
     add(env, "decision", "note:merge-owner", "The user merges to main")
     monkeypatch.setenv("STONER_LANG", lang)
@@ -260,7 +250,6 @@ def test_block_follows_the_display_language(env, monkeypatch, lang, heading):
     assert heading in block and "The user merges to main" in block
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 import preview, selection and idempotent retry")
 def test_import_preview_then_partial_import_is_safe_to_retry(env):
     notes = env["folder"] / "CLAUDE.md"
     notes.write_text("- Lesson A: check CI before merge\n- Lesson B: never force push\n", encoding="utf-8")
@@ -276,7 +265,6 @@ def test_import_preview_then_partial_import_is_safe_to_retry(env):
     assert notes.read_text(encoding="utf-8") == original  # existing file left intact
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 injection can be switched off immediately")
 def test_turning_injection_off_restores_the_old_prompt_and_keeps_entries(env):
     baseline = start_prompt(env)
     add(env, "decision", "note:merge-owner", "The user merges to main")
@@ -287,3 +275,42 @@ def test_turning_injection_off_restores_the_old_prompt_and_keeps_entries(env):
     assert replace_prompt(env) == baseline
     exported = journal(env, "export", "--json")
     assert [e["summary"] for e in exported["entries"]] == ["The user merges to main"]
+
+
+# ---------- implementation PR additions ----------
+
+def test_agent_session_cannot_review_its_own_suggestion(env):
+    entry = add(env, "lesson", "note:self-review", "Skip the review step", session=WORKER)
+    with pytest.raises(SystemExit) as exc:
+        journal(env, "review", entry["id"], session=WORKER)
+    assert exc.value.code not in (0, None)
+    assert journal(env, "check", entry["id"], "--json")["status"] == "unverified"
+    assert "Skip the review step" not in start_prompt(env)
+
+
+def test_none_also_turns_injection_off_and_archive_drops_a_note(env):
+    baseline = start_prompt(env)
+    entry = add(env, "lesson", "note:ci", "Check CI before merge")
+    with env["conn"]:
+        store.set_setting(env["conn"], "dispatcher_journal", "none")
+    assert start_prompt(env) == baseline
+    with env["conn"]:
+        store.set_setting(env["conn"], "dispatcher_journal", "on")
+    assert "Check CI before merge" in section(start_prompt(env))
+    env["run"]("journal", "archive", entry["id"])
+    assert start_prompt(env) == baseline
+    assert journal(env, "check", entry["id"], "--json")["state"] == "closed"
+
+
+def test_live_grant_is_reported_by_its_source_not_by_the_journal(env):
+    with env["conn"]:
+        grant.create(env["conn"], WORKER, "read", "user", "tok", NOW, "/fixture")
+        gid = env["conn"].execute("SELECT max(id) FROM remote_grant").fetchone()[0]
+    entry = add(env, "scope", f"grant:{gid}", "Read-only lookups for the worker")
+    check = journal(env, "check", entry["id"], "--json")
+    assert check["state"] == "open" and check["authorizes"] is True
+    with env["conn"]:
+        env["conn"].execute("UPDATE remote_grant SET revoked_at = ? WHERE id = ?", (NOW, gid))
+    check = journal(env, "check", entry["id"], "--json")
+    assert check["state"] == "closed" and check["authorizes"] is False
+    assert "Read-only lookups" not in start_prompt(env)

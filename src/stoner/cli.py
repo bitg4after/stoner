@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -310,6 +310,16 @@ _EN = {
         "goals: a tag plus desired state, key results and due date. No args lists them; add (promotes an existing tag), "
         "set, show, check, done, drop",
     "목표 이름 (= 태그 이름)": "goal name (= tag name)",
+    "dispatcher 저널: 시작 안내문에 넣을 열린 약속. 인자 없이 목록, add·review·archive·check·import·export":
+        "dispatcher journal: open commitments for the startup prompt. No args lists them; "
+        "add, review, archive, check, import, export",
+    "review·archive·check: 항목 번호 · import: 파일": "review/archive/check: entry number · import: file",
+    "add·import: 종류 (import 기본 lesson)": "add/import: kind (import default lesson)",
+    "add: 원본 기록 <종류>:<ID> (handoff·memo·grant·note)": "add: source record <kind>:<id> (handoff, memo, grant, note)",
+    "add: 한 줄 요약 (비밀값은 가려짐)": "add: one-line summary (secret values are masked)",
+    "대체·보관된 항목까지": "include superseded and archived entries",
+    "import: 고를 줄 번호만 보기 (아무것도 안 씀)": "import: only list numbered lines (writes nothing)",
+    "import: 이 번호의 줄만 가져오기": "import: import only these line numbers",
     "add·set: 바라는 상태 한 문장 · check: 핵심 결과 번호": "add/set: one-sentence desired state · check: key result number",
     "기한 YYYY-MM-DD (add 에서 필수)": "due date YYYY-MM-DD (required for add)",
     "핵심 결과 (여러 번, 1~5개, 3~5개 권장). set 에서는 더하기": "key result (repeatable, 1–5, 3–5 recommended). Adds on set",
@@ -826,6 +836,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED)
@@ -912,7 +923,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
             else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
-            else incident.t if key in incident.SETTINGS else t
+            else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -1243,6 +1254,17 @@ def main() -> None:
     gp.add_argument("--kr-rm", action="append", default=[], metavar="N", help=t("set: 이 번호의 핵심 결과 빼기 (여러 번)"))
     gp.add_argument("--epic", help=t("Jira 에픽 키 (선택, set 에서 \"\" 면 뗌)"))
     gp.add_argument("--evidence", help=t("check: 근거 (PR URL·명령 결과·메모, 필수)"))
+    jp = sub.add_parser("journal", help=t("dispatcher 저널: 시작 안내문에 넣을 열린 약속. 인자 없이 목록, "
+                                          "add·review·archive·check·import·export"))
+    jp.add_argument("action", nargs="?", choices=["add", "review", "archive", "check", "import", "export"])
+    jp.add_argument("target", nargs="?", help=t("review·archive·check: 항목 번호 · import: 파일"))
+    jp.add_argument("--kind", choices=list(journal.KINDS), help=t("add·import: 종류 (import 기본 lesson)"))
+    jp.add_argument("--source", help=t("add: 원본 기록 <종류>:<ID> (handoff·memo·grant·note)"))
+    jp.add_argument("--summary", help=t("add: 한 줄 요약 (비밀값은 가려짐)"))
+    jp.add_argument("--all", action="store_true", help=t("대체·보관된 항목까지"))
+    jp.add_argument("--json", action="store_true")
+    jp.add_argument("--preview", action="store_true", help=t("import: 고를 줄 번호만 보기 (아무것도 안 씀)"))
+    jp.add_argument("--select", metavar="N[,N]", help=t("import: 이 번호의 줄만 가져오기"))
     sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
     sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
     sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))
@@ -1408,6 +1430,10 @@ def main() -> None:
         cmd_tag(args)
     elif args.command == "goal":
         cmd_goal(args)
+    elif args.command == "journal":
+        if args.action == "add" and not (args.kind and args.source and args.summary):
+            parser.error("journal add --kind KIND --source KIND:ID --summary TEXT")
+        journal.main(store.connect(), args, _current_session(None))
     elif args.command == "search":
         from stoner import search
         print(search.render(search.find(" ".join(args.words), days=args.days, agent=args.agent, limit=args.limit),
