@@ -8,6 +8,9 @@
 
 - 읽기 전용 `stoner who [--tag <태그>]` 명령을 추가합니다. MCP `who` 도구와 같은 살아 있는 세션 목록을 보여 주므로, 이미 `stoner who` 를 안내하던 send 오류·guard 안내·dispatcher 원칙 문서가 실제 명령을 가리킵니다. guard 는 계속 확인창 없이 허용합니다.
 
+- handoff 깨우기 알림에 accepted 로 맡았으면 같은 턴에서 바로 작업을 시작하라는 안내를 더합니다. Codex 세션이 handoff 를 accepted 로 맡은 턴을 상태 그대로, 넘긴 쪽에 보낸 메시지 없이 끝내면 넘긴 쪽에 그 handoff 에 대한 자동 회신을 한 번 보내 작업이 시작되지 않았을 수 있다고 알립니다 (#244).
+
+- M2a 승인 읽기 모델을 추가합니다. `approval`·추가 전용 `approval_transition` 표가 실행 요청과 원격 권한 확인을 같은 상태 어휘로 투영하며, 업그레이드 때 한 번 가져오고 이후 기존 기록과 함께 씁니다. `stoner approval [--json]`은 목록과 지금의 원본 차이를 보여 주고 동기화하거나 쓰지 않습니다. 원장 행은 어떤 권한도 만들지 않으며 /pending·run 목록·할 일표는 그대로입니다.
 - `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - 할 일을 넘기고, 다시 넘기고, 담당을 바꾸고, 끝낼 때마다 배정도 함께 기록하며, 마지막 epoch의 세션만 할 일을 바꿀 수 있습니다. 밀려난 세션의 handoff ACK와 `stoner task set`은 아무것도 바꾸지 않고 지금 epoch(`epoch N`)을 알리며 0이 아닌 코드로 끝납니다. 그 세션의 늦은 회신은 전달하지 않고 본문이 다른 것마다 한 건씩 `stoner task --json`의 `held_replies`에 남겨 dispatcher가 검토하며, 전송도 0이 아닌 코드로 끝납니다. `stoner inbox`, 두 MCP inbox, hook 전달의 handoff에 `task #<id> · epoch <n>`이 붙습니다. 옛 할 일 여러 개에 이어진 handoff나 여러 할 일에 이어진 후속 메시지에 대한 회신은 거부합니다. 관계없는 메일은 그대로입니다.
