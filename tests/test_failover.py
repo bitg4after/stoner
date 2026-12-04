@@ -90,6 +90,33 @@ def role_sid(conn):
 
 # ---------- (c) 무응답 ----------
 
+@pytest.mark.parametrize("to_type,to_value", [("session", "disp"), ("role", "dispatcher")])
+def test_guarded_request_does_not_report_codex_dispatcher_unresponsive(env, to_type, to_value):
+    conn = env["conn"]
+    dispatcher(conn, agent="codex")
+    with conn:
+        guarded = mailbox.send(conn, kind="handoff", sender="external:slack", to_type=to_type, to_value=to_value,
+                               body="forwarded request", now=T0, external_ok=True)
+        conn.execute("INSERT INTO message_guard (message_id, peer) VALUES (?, 'U1')", (guarded,))
+    now = T0 + 5 * MIN
+    assert run(env, now) == "ok" and not env["ch"].sent
+    assert failover.pending_external(conn, "disp", now) == [(guarded, T0)]
+
+    ordinary = request(conn, T0 + 1)
+    assert failover.pending_external(conn, "disp", now + 1, deliverable_only=True) == [(ordinary, T0 + 1)]
+    with conn:
+        ingress.readdress(conn, "disp", now)
+    assert [m.id for m in mailbox.pending_for(conn, "disp", now)] == [ordinary]
+    assert ingress._undelivered(conn, "disp", now) == [(ordinary, T0 + 1)]
+    assert watchdog.undelivered(conn, now) == {"disp": [(ordinary, T0 + 1)]}
+
+    dispatcher(conn, sid="claude-disp", now=now)
+    assert [m.id for m in mailbox.pending_for(conn, "claude-disp", now)] == [guarded, ordinary]
+    assert failover.pending_external(conn, "claude-disp", now, deliverable_only=True) == [
+        (guarded, T0), (ordinary, T0 + 1),
+    ]
+
+
 def test_unacked_request_alerts_then_replaces(env, auto):
     conn, ch = env["conn"], env["ch"]
     dispatcher(conn)
