@@ -8,6 +8,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Save a literal subcommand word with `stoner memo --text list`. The typo diagnostic shows this option. Empty or whitespace-only literal text is rejected.
 
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
+- Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
