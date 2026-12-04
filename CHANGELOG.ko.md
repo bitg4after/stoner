@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `stoner memo list` 오입력 안내에 `--text` 사용법이 표시되며 `stoner memo --text list`로 해당 낱말을 그대로 저장할 수 있습니다. 빈 값과 공백만 있는 값은 거부합니다.
 - `stoner close --stale`로 완료되어 닫기 가능한 백그라운드 작업 탭을 미리 봅니다.
 - 두 엔진의 작업 안내문과 데이터 보호 메시지가 stoner 명령·MCP 조회 경로와 `stoner query --tables`를 안내합니다.
 - 낮음·중간 위험 실행 요청을 설정한 시간 동안 모아 검토하고 묶음에서 개별 거부할 수 있습니다. 실행 승인 기본 유효 시간은 30분입니다.
