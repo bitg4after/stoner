@@ -27,6 +27,8 @@ from stoner import i18n, runsummary
 from stoner.channels import ChannelError
 
 _EN = {
+    "{n}번만 거부": "Decline item {n} only",
+    "사용자가 묶음에서 거부함": "declined by the user in the batch",
     "📦 승인 대기 {n}건 · 한 번에 승인": "📦 {n} approvals waiting · approve together",
     "🟢 낮음": "🟢 low", "🟡 중간": "🟡 medium", "🔴 높음": "🔴 high",
     "실행": "run", "위험 확인": "risky prompt", "권한 확인": "permission",
@@ -64,6 +66,8 @@ class Item:
     ref: str        # 실행 요청 ID · 권한 확인 token
     level: str
     label: str
+    created_at: float
+    expires_at: float
 
 
 @dataclass
@@ -130,13 +134,17 @@ def items(conn, cfg, now: float) -> list[Item]:
         f"SELECT id, created_at, rowid FROM user_run WHERE id IN ({','.join('?' * len(pins))})", [p.id for p in pins])}
     # 등록 순서 = 실행 순서 (같은 시각이면 넣은 순서 rowid)
     for p in sorted(pins, key=lambda p: created.get(p.id, (float("inf"), 0))):
+        if p.id not in created:
+            continue
         level = runsummary.HIGH if p.armed else p.level
-        out.append(Item("run", p.id, level, f"#{p.id} `{userrun._plain(p.path)}`"))
+        out.append(Item("run", p.id, level, f"#{p.id} `{userrun._plain(p.path)}` · {_short(p.summary)}",
+                        created[p.id][0], p.expires_at))
     for a in asks:
         rows = remote._rows(conn, "token = ?", (a.token,))
         what = _short(rows[0]["command"] or "", 50) if rows else ""
         out.append(Item("risky", a.token, runsummary.HIGH if a.armed else a.level,
-                        f"{remote._name(conn, rows[0]['session_id']) if rows else a.token[:8]} · `{what}`"))
+                        f"{remote._name(conn, rows[0]['session_id']) if rows else a.token[:8]} · `{what}`",
+                        rows[0]["created_at"] if rows else now, a.expires_at))
     offered = {a.token for a in asks}
     for row in remote._rows(conn, "state = 'sent' AND kind = 'permission' AND danger IS NULL AND external_id IS NOT NULL "
                                   "AND thread_ref IS NOT NULL AND created_at > ? ORDER BY created_at",
@@ -146,14 +154,15 @@ def items(conn, cfg, now: float) -> list[Item]:
         what = row["command"] if row.get("command") else (row["summary"] or "").strip().splitlines()[0:1]
         what = what if isinstance(what, str) else (what[0] if what else "")
         out.append(Item("ask", row["token"], _ask_level(row),
-                        f"{remote._name(conn, row['session_id'])} · {row['tool_name'] or ''} `{_short(what, 50)}`"))
+                        f"{remote._name(conn, row['session_id'])} · {row['tool_name'] or ''} `{_short(what, 50)}`",
+                        row["created_at"], row["created_at"] + remote.ttl(conn)))
     return out
 
 
 def _text(its: list[Item]) -> str:
     ok = [i for i in its if i.level != runsummary.HIGH]
     lines = [t("📦 승인 대기 {n}건 · 한 번에 승인", n=len(its)), ""]
-    lines += [f"{t(_ICON[i.level])} · {t(_KIND[i.kind])} · {i.label}" for i in its]
+    lines += [f"{n}. {t(_ICON[i.level])} · {t(_KIND[i.kind])} · {i.label}" for n, i in enumerate(its, 1)]
     lines += [""]
     if len(ok) != len(its):
         lines.append(t("높음은 따로 승인 (각 글의 버튼·코드)"))
@@ -192,10 +201,13 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
     usable = cfg is not None and userrun.buttons_on(conn) and bool(getattr(ch, "send_buttons", None))
     its = items(conn, cfg, now) if usable else []
     show = len(its) >= MIN_ITEMS and any(i.level != runsummary.HIGH for i in its)
-    key = tuple((i.kind, i.ref, i.level) for i in its)
+    window = userrun._num(conn, "run_batch_window_sec", 120, 0, 600)
+    key = tuple((i.kind, i.ref, i.level, i.expires_at) for i in its)
     with _lock():
         old, again = _card, _state["repost"]
         _state["repost"] = False
+        if show and not again and old is None:
+            show = now >= min(i.created_at for i in its if i.level != runsummary.HIGH) + window
         if old is not None and old.key == key and show and not again:
             return
         _card = None
@@ -213,6 +225,8 @@ def flush(conn, ch, now: float, log=lambda *_: None) -> None:
     card = Card(secrets.token_hex(4), userrun.new_nonce(), its, cfg.channel, cfg.chat, key=key)
     n = sum(1 for i in its if i.level != runsummary.HIGH)
     buttons = [[(t("✅ 낮음·중간 {n}건 모두 승인", n=n), f"{userrun.BUTTON}:b:{card.id}:{card.nonce}:y")]]
+    buttons += [[(t("{n}번만 거부", n=index + 1), f"{userrun.BUTTON}:b:{card.id}:{card.nonce}:n{index}")]
+                for index, item in enumerate(its) if item.level != runsummary.HIGH]
     card.shown = userrun.markup_of(buttons)
     try:
         card.external_id = userrun.post_code(ch, card.thread_ref, _text(its), buttons)
@@ -240,10 +254,16 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
     from stoner import remote, runask, userrun
     with _lock():
         card = _card
-        if (card is None or act != "y" or card.id != ref or not hmac.compare_digest(card.nonce, nonce)
+        if (card is None or min(i.expires_at for i in card.items) <= now or card.id != ref or not hmac.compare_digest(card.nonce, nonce)
                 or not m.reply_to_ext or m.reply_to_ext != card.external_id or m.channel != card.channel
                 or cfg.chat != card.thread_ref):
             return tap(t("이미 처리됐거나 바뀐 묶음 버튼"), m)
+        decline = act != "y"
+        if decline:
+            index = int(act[1:]) if act.startswith("n") and act[1:].isdigit() else -1
+            if not 0 <= index < len(card.items) or card.items[index].level == runsummary.HIGH:
+                return tap(t("이미 처리됐거나 바뀐 묶음 버튼"), m)
+        selected = [card.items[index]] if decline else card.items
         if not userrun.markup_ok(m, card.shown, data):  # 버튼이 몰래 바뀜 (봇 토큰 유출 의심) → 묶음 무효
             _card = None
             why = t("버튼이 바뀜 — 봇 토큰 유출 의심, 묶음 취소")
@@ -258,10 +278,14 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
     approver = f"{m.channel}:{m.author_id}"
     userrun._log(f"batch {card.id} 승인: {approver} ({m.external_id}) {len(card.items)}건")
     claim, lines, done = None, [], 0
-    for item in card.items:
+    for item in selected:
         ok = False  # 실제로 시작·줄 세움·허용됨 (결과 글의 '처리' 개수)
         if item.level == runsummary.HIGH:
             result = t("⏭ 높음 — 따로 승인")
+        elif item.kind == "run" and decline:
+            why = t("사용자가 묶음에서 거부함")
+            ok = userrun.cancel(conn, item.ref, now, why, tell=True)
+            result = why if ok else t("⏭ 이미 처리됐거나 만료됨")
         elif item.kind == "run":
             result = _run(conn, m, cfg, card, item, approver, now)
             if isinstance(result, userrun.Pin):
@@ -270,7 +294,7 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
         elif item.kind == "risky":
             with _lock():
                 ask = runask._asks.pop(item.ref, None)
-            result = (runask.answer(conn, m.channel, cfg.chat, ask, False, now).partition(": ")[2] or "?") if ask \
+            result = (runask.answer(conn, m.channel, cfg.chat, ask, decline, now).partition(": ")[2] or "?") if ask \
                 else t("⏭ 이미 처리됐거나 만료됨")
         else:
             rows = remote._rows(conn, "token = ?", (item.ref,))
@@ -279,13 +303,13 @@ def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: s
                     or _ask_level(row) == runsummary.HIGH:
                 result = t("⏭ 이미 처리됐거나 만료됨")
             else:
-                result, edit = remote._answer(conn, row, "y", now)
+                result, edit = remote._answer(conn, row, "n" if decline else "y", now)
                 if edit and row.get("external_id") and row.get("thread_ref"):
                     with _lock():
                         _edits.append((row["thread_ref"], row["external_id"], edit))
         if item.kind in ("risky", "ask") and not result.startswith("⏭"):
             got = conn.execute("SELECT state, answer FROM remote_ask WHERE token = ?", (item.ref,)).fetchone()
-            ok = bool(got) and tuple(got) == ("done", "y")  # 화면에 창 없음·키 입력 실패·만료는 처리로 안 셈
+            ok = bool(got) and tuple(got) == ("done", "n" if decline else "y")  # 화면에 창 없음·키 입력 실패·만료는 처리로 안 셈
         done += ok
         _audit(conn, now, card, item, approver, m.external_id, result)
         lines.append(f"{t(_ICON[item.level])} · {item.label} — {result}")

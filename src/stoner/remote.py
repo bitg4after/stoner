@@ -19,6 +19,7 @@ from stoner.channels import split_text
 from stoner.proc import run
 
 _EN = {
+    "새 확인 버튼을 보냄": "A fresh confirmation button follows",
     "🔐 {name} 권한 확인": "🔐 {name} needs permission",
     "❓ {name} 질문": "❓ {name} asks",
     "💬 {name} 입력 대기": "💬 {name} is waiting for input",
@@ -840,8 +841,8 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
             log(f"remote 상세 보내기 실패: {type(e).__name__}: {e}")
     state = "sent" if actionable else "done"
     with conn:
-        conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ? "
-                     "WHERE token = ?", (state, now, thread_ref, ext, text, row["token"]))
+        conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ?, sent_channel = ? "
+                     "WHERE token = ?", (state, now, thread_ref, ext, text, ch.name, row["token"]))
     if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
         row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
         _deny_on_screen(conn, row)
@@ -997,6 +998,25 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             continue
         post(conn, ch, row, thread_ref, now, log)
     limit = ttl(conn)
+    try:
+        remind = float(store.get_setting(conn, "remote_remind_sec", "600"))
+    except ValueError:
+        remind = 600
+    if remind > 0 and thread_ref and enabled(conn):
+        # The default button TTL may expire just before the first reminder is due.
+        for row in _rows(conn, "state IN ('sent', 'expired') AND kind IN ('permission', 'choice') AND mode IS NULL "
+                         "AND sent_channel = ? AND thread_ref = ? AND origin_at IS NULL AND sent_at <= ? "
+                         "AND created_at > ? AND danger IS NULL AND truncated = 0",
+                         (ch.name, thread_ref, now - remind, now - PENDING_WINDOW)):
+            if not _renotify(conn, row):
+                continue
+            try:
+                with conn:
+                    token = reissue(conn, row, now, state="recorded")
+            except ValueError:
+                continue
+            _edit(ch, row, t("새 확인 버튼을 보냄"), log)
+            post(conn, ch, _rows(conn, "token = ?", (token,))[0], thread_ref, now, log)
     for row in _rows(conn, "state IN ('timeout', 'cancelled')"):  # 자리 비움 hook 이 끝낸 것
         timeout = row["state"] == "timeout"
         with conn:
@@ -1221,13 +1241,15 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise ValueError(t("{token}: 세션 터미널을 몰라 버튼을 줄 수 없음 — 컴퓨터에서 확인", token=token))
     if not _open_on_screen(conn, row):
         raise Closed(t("{token}: 화면에 그 창이 없음", token=token))
+    if not conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ? AND state = ?",
+                        (token, row["state"])).rowcount:
+        raise Closed(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
                  "forwarded_at, ask_msg, grant_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None))  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
-    conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = ?", (token,))
     return new
 
 

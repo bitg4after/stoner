@@ -7,6 +7,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - `send --to session:` accepts exact IDs of sessions waiting for their first hook. Abbreviations require at least eight characters and ambiguous prefixes show the matching IDs. `log --msg` warns about undelivered messages addressed to unknown sessions.
+- Show tasks and pending memos waiting on decisions for more than three days at the top of status and in the current daily report.
+- Run registration checks literal command dependencies, supported Python syntax, fixed `/dev/fd` operands and pipefail/head pipelines. A timed-out probe reports a registration error. Pending runs get a five-minute expiry reminder.
+- Save a literal subcommand word with `stoner memo --text list`. The typo diagnostic shows this option. Empty or whitespace-only literal text is rejected.
+- Preview eligible finished background worker tabs with `stoner close --stale`.
+- Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
+- Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.
+- Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.
+- Send validation failures lead with their cause and exit 1. MCP also reports an unaddressable reply as a tool error.
 
 - Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
 

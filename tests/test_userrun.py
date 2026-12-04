@@ -442,6 +442,52 @@ def test_settings_are_watched_and_listed(env):
 
 # ---------- 등록 검사 ----------
 
+@pytest.mark.parametrize(("body", "reason"), [
+    ("missing-in-run-path hello", "missing-in-run-path"),
+    ("cat /dev/fd/99", "/dev/fd"),
+    ("set -o pipefail\ncat input | head -n 1", "SIGPIPE"),
+])
+def test_preflight_rejects_before_registration(env, body, reason):
+    with pytest.raises(ValueError, match=reason):
+        register(env, script(env, body=body))
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+@pytest.mark.parametrize("interpreter", ["/usr/bin/python3", "/bin/sh"])
+def test_preflight_timeout_rejects_registration(env, monkeypatch, interpreter):
+    path = script(env)
+    path.write_text(f"#!{interpreter}\ntrue\n")
+    monkeypatch.setattr(sys, "executable", "/unused/stoner-test-python")
+
+    def timeout(args, **kwargs):
+        raise userrun.subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(userrun.subprocess, "run", timeout)
+    with pytest.raises(ValueError, match="검사 시간 초과"):
+        register(env, path)
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+def test_preflight_checks_python_syntax_without_running_the_script(env):
+    path = script(env)
+    path.write_text(f"#!{sys.executable}\nif:\n")
+    with pytest.raises(ValueError, match="Python"):
+        register(env, path)
+    path.write_text(f"#!{sys.executable}\nraise RuntimeError('must not run')\n")
+    assert register(env, path)
+
+
+def test_expiry_warning_is_once_in_approval_chat(env):
+    rid = register(env, script(env), ttl=600)
+    announce(env)
+    count = len(env.ch.sent)
+    for delta in (299, 300, 301):
+        userrun.flush(env.conn, env.ch, T0 + delta)
+    assert len(env.ch.sent) == count + 1
+    thread, text, _ = env.ch.sent[-1]
+    assert thread == RUN_CHAT and rid in text and "5분" in text and "/run " not in text
+
+
 def test_request_checks_the_file(env, tmp_path):
     outside = tmp_path / "outside.sh"
     outside.write_text("#!/bin/sh\necho x\n")
@@ -1520,6 +1566,8 @@ class ButtonChannel(FakeChannel):
 
 @pytest.fixture
 def benv(env):
+    with env.conn:
+        store.set_setting(env.conn, "run_batch_window_sec", "0")  # exercise callback paths immediately
     env.ch = ButtonChannel()
     return env
 
@@ -1785,6 +1833,37 @@ def test_batch_approves_low_and_medium_and_runs_scripts_one_by_one(benv, monkeyp
     approved = [json.loads(p) for (p,) in env.conn.execute(
         "SELECT payload FROM event_log WHERE kind = 'user_run' AND summary LIKE '%approved'")]
     assert {e["id"] for e in approved if e.get("via") == "batch"} == {a, b}
+
+
+def test_batch_window_and_single_item_denial(benv):
+    env = benv
+    with env.conn:
+        env.conn.execute("DELETE FROM setting WHERE key = 'run_batch_window_sec'")
+    a = register(env, script(env, "a.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    b = register(env, script(env, "b.sh"), now=T0 + 90)
+    userrun.flush(env.conn, env.ch, T0 + 90, log=quiet)
+    batch_flush(env, T0 + 90)
+    assert batch_card(env) is None
+    members_checked(env, T0 + 120)
+    batch_flush(env, T0 + 120)
+    ext, _ = batch_card(env)
+    deny_first = env.ch.buttons[-1][2][1][0][1]
+    _, hit = press(env, deny_first, ext, now=T0 + 121)
+    assert hit.run is None and row(env, a)["state"] == "canceled" and row(env, b)["state"] == "announced"
+    assert row(env, b)["expires_at"] == T0 + 90 + 30 * 60
+
+
+def test_batch_expires_with_first_item(benv):
+    env = benv
+    register(env, script(env, "a.sh"), ttl=60)
+    b = register(env, script(env, "b.sh"), ttl=600)
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    members_checked(env, T0 + 60)
+    _, hit = press(env, data, ext, now=T0 + 60)
+    assert hit.run is None and row(env, b)["state"] == "announced"
 
 
 def test_batch_needs_two_items_and_a_non_high_one(benv):

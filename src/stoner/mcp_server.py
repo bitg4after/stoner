@@ -154,7 +154,7 @@ def call(name: str, args: dict) -> str:
             if args.get("reply_to"):
                 target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
                 if not target:
-                    return t("mcp.reply_denied", id=args["reply_to"])
+                    raise ValueError(t("mcp.reply_denied", id=args["reply_to"]))
                 kind, (to_type, to_value, orig_ticket) = "reply", target
                 ticket = ticket or orig_ticket
             if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):

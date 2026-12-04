@@ -39,6 +39,24 @@ def work(conn, sid=WORK, state="completed"):
     return mid, agents.LiveSessions({"disp": 1, sid: 7}, {"claude"})
 
 
+def test_stale_preview_checks_idle_work_without_closing(env, said, monkeypatch, capsys):
+    import sys
+    from stoner import waittab
+    conn = env["conn"]
+    _, live = work(conn)
+    monkeypatch.setattr(agents, "live_sessions", lambda: live)
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "cmux")
+    surface = {"id": "surf-7", "selected_in_pane": False}
+    monkeypatch.setattr(waittab, "_tree", lambda _: [{"selected": True, "panes": [{"surfaces": [surface]}]}])
+    monkeypatch.setattr(sys, "argv", ["stoner", "close", "--stale"])
+    cli.main()
+    assert WORK in capsys.readouterr().out and env["closed"] == []
+    surface["selected_in_pane"] = True
+    cli.main()
+    assert WORK not in capsys.readouterr().out and env["closed"] == []
+    assert tabs.kind_of(conn, WORK) == ("work", False)
+
+
 def test_finished_idle_work_session_tab_is_closed(env):
     conn = env["conn"]
     _, live = work(conn)

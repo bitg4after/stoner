@@ -1734,8 +1734,50 @@ def sent_token(conn, sid="s1"):
                         "ORDER BY created_at DESC", (sid,)).fetchone()[0]
 
 
+def test_open_permission_button_reposted_once_on_the_original_channel(env):
+    from stoner import tasks
+    conn, calls = env
+    ch = ButtonChannel()
+    old = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    assert "승인 대기" in tasks.render(conn, 108.0)
+    with conn:
+        store.set_setting(conn, "remote_remind_sec", "90")
+    remote.flush(conn, ch, 190.0, CHAT)
+    assert state(conn, old) == "sent"
+    other = ButtonChannel()
+    other.name = "slack"
+    remote.flush(conn, other, 198.0, CHAT)
+    assert not other.buttons and state(conn, old) == "sent"
+    remote.flush(conn, ch, 198.0, CHAT)
+    new = sent_token(conn)
+    assert new != old and state(conn, old) == "reissued"
+    remote.flush(conn, ch, 400.0, CHAT)
+    assert len(ch.buttons) == 2 and not calls["keys"]
+    press(conn, ch, f"ra:{new}:n", ch_ext(ch), 401.0)
+    assert "승인 대기" not in tasks.render(conn, 402.0)
+
+
+def test_default_reminder_replaces_expired_original_once(env):
+    conn, _ = env
+    ch = ButtonChannel()
+    old = perm(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    remote.flush(conn, ch, 701.0, CHAT)
+    remote.flush(conn, ch, 707.0, CHAT)
+    new = sent_token(conn)
+    assert old != new and len(ch.buttons) == 2
+    remote.flush(conn, ch, 1400.0, CHAT)
+    remote.flush(conn, ch, 1410.0, CHAT)
+    assert len(ch.buttons) == 2
+
+
 def test_expired_button_renotifies_once_and_pending_reissues(env):
     conn, calls = env
+    with conn:
+        store.set_setting(conn, "remote_remind_sec", "0")
     ch = ButtonChannel()
     old = perm(conn, 100.0)
     notify(106.0)
