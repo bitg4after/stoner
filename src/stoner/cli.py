@@ -145,6 +145,7 @@ _EN = {
     "전체": "all",
     "확인": "acked",
     "미확인": "unread",
+    "같은 알림 {n}건 더: {ids}": "{n} more of the same notice: {ids}",
     "#{id} 확인": "#{id} acked",
     "작업 폴더": "work folder", "Jira 티켓 주소 앞부분 (…/browse/)": "Jira ticket URL prefix (…/browse/)",
     "report 를 보낼 Slack webhook": "Slack webhook for reports", "표시 언어 ko|en": "display language ko|en",
@@ -658,6 +659,23 @@ def _preview(body: str) -> list[str]:
     return out or [""]
 
 
+def _inbox_order(rows: list) -> list[tuple]:
+    """받은 메시지 목록 순서: 안 읽은 채널 요청 → 안 읽은 나머지 → 읽은 것 (같은 묶음 안은 최신 순).
+    같은 발신·제목의 event 는 최신 한 건만 남기고 나머지 ID 를 붙임 (반복 알림이 채널 요청을 밀어내지 않게).
+    (메시지, 전달 시각, 확인 시각, 접힌 ID 목록) 목록."""
+    rank = lambda r: 2 if r[2] else 0 if r[0].sender.startswith(mailbox.EXTERNAL_PREFIX) else 1
+    out, kept = [], {}
+    for m, delivered, acked in sorted(rows, key=rank):
+        key = (m.sender, m.subject or m.body.split("\n", 1)[0], bool(acked)) if m.kind == "event" else None
+        if key in kept:
+            kept[key].append(m.id)
+            continue
+        out.append((m, delivered, acked, []))
+        if key:
+            kept[key] = out[-1][3]
+    return out
+
+
 def cmd_inbox(args: argparse.Namespace) -> None:
     session = None if args.all else _current_session(args.session)
     if not session and not args.all:
@@ -665,7 +683,8 @@ def cmd_inbox(args: argparse.Namespace) -> None:
     conn = store.connect()
     since = getattr(args, "since", None)
     rows = mailbox.inbox(conn, session, 500, time.time() - since) if since else mailbox.inbox(conn, session)
-    for m, delivered, acked in rows:
+    rows = [(*r, []) for r in rows] if args.all else _inbox_order(rows)
+    for m, delivered, acked, folded in rows:
         status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
         when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
@@ -677,6 +696,9 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             print(line)
         for line in _preview(m.body):
             print(f"    {line}")
+        if folded:
+            print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
+                              ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
 
 
 def cmd_memo(args: argparse.Namespace) -> None:

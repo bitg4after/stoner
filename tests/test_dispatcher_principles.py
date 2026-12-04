@@ -59,7 +59,7 @@ def test_builtin_principles_are_general(monkeypatch, lang):
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", body)
     for word in ("cmux", "Telegram", "텔레그램", "Slack", "①", "②", "[승인]"):
         assert word not in body, word
-    assert body.count("\n## ") == 7 and len(body) < 5000
+    assert body.count("\n## ") == 7 and len(body) < 5400
     monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
     other = ingress.default_principles()
     assert other != body and other.count("\n- ") == body.count("\n- ")
@@ -234,6 +234,18 @@ def test_unreadable_builtin_principles_still_start(conn, tmp_path, monkeypatch):
 ])
 def test_builtin_principles_carry_shared_dispatcher_lessons(monkeypatch, lang, rules):
     """런타임(Claude·Codex) 메모리에만 있던 공통 운영 규칙이 기본 원칙에 들어 있어 두 dispatcher 가 같이 받음."""
+    monkeypatch.setenv("STONER_LANG", lang)
+    body = ingress.default_principles()
+    for rule in rules:
+        assert rule in body, rule
+
+
+@pytest.mark.parametrize(("lang", "rules"), [
+    ("ko", ("설정을 바로 바꾸지 않는다", "짧은 말·불만이라도 답하고 `ack`", "inbox 는 잘라 읽지 않는다")),
+    ("en", ("do not change settings right away", "even a one-word or angry one", "never a truncated part")),
+])
+def test_builtin_principles_cover_channel_reply_and_stop_requests(monkeypatch, lang, rules):
+    """12-02 사례: '그만보내' 에 회신 없이 설정을 바꿈, 잘라 읽은 inbox 에서 채널 요청을 놓침."""
     monkeypatch.setenv("STONER_LANG", lang)
     body = ingress.default_principles()
     for rule in rules:

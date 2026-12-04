@@ -73,7 +73,7 @@ def test_herdr_push_only_when_idle(db, monkeypatch):
     assert done == [("x1", "알림 전달")]
     prompt = calls[0][-1]
     assert calls[0][:4] == ["herdr", "agent", "prompt", "w1:p1"]
-    assert "stoner inbox --session x1" in prompt and "비밀 본문" not in prompt
+    assert "stoner inbox --session x1" in prompt and "비밀 본문" not in prompt and "handoff 1건" in prompt
     # 전달 후에는 다시 보내지 않음
     with conn:
         assert adapters.push(conn, time.time(), {"x1": {"agent_status": "idle", "pane_id": "w1:p1"}}) == []
@@ -94,6 +94,7 @@ def test_resting_codex_gets_codex_queue(db, monkeypatch):
     assert calls[0][:5] == ["/bin/codex", "queue", "--thread", "x1", "--message"]
     assert calls[0][6:] == ["--resume", "-C", str(db)]
     assert "stoner inbox --session x1" in calls[0][5] and "비밀 본문" not in calls[0][5]
+    assert "handoff 1건은 맡을지 정해 ack 상태 accepted 또는 declined" in calls[0][5]  # 읽고 수락·거절 없이 끝내지 않게
     assert conn.execute("SELECT adapter FROM delivery WHERE session_id = 'x1'").fetchone() == ("codex-queue",)
     assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'x1'").fetchone() == (None,)
     send(kind="handoff", sender="c1", to_type="session", to_value="x1")

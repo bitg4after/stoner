@@ -84,6 +84,17 @@ def call(name: str, args: dict) -> str:
     conn = store.connect()
     now = time.time()
     try:
+        # stoner 가 띄운 Codex 작업 세션: SessionStart hook 이 안 돌면(hook 검토 대기 등) 예약 ID 가 실제 ID 와 안 이어져
+        # 넘긴 handoff 가 inbox 에 안 보임 → 첫 도구 호출에서 이음 (hook.py 와 같은 조건: 예약된 ID·같은 폴더·유효 기간 안)
+        launch, sid = os.environ.get("STONER_LAUNCH_ID"), _session(args)
+        if launch and sid and launch != sid:
+            with conn:
+                if not store.session_exists(conn, sid) and conn.execute(
+                        "SELECT 1 FROM codex_launch WHERE launch_id = ?", (launch,)).fetchone():
+                    store.insert_session(conn, sid, "codex", None, [], os.getcwd(), None, now)  # hook 이 남겼을 기록
+                if store.claim_codex_launch(conn, launch, sid, os.getcwd(), now):
+                    # hook 이 했을 전달을 여기서: 밀린 메시지를 전달 처리해야 inbox 에 보임
+                    mailbox.mark_delivered(conn, [m.id for m in mailbox.pending_for(conn, sid, now)], sid, "mcp-claim", now)
         routine = name == "routine"
         if routine:
             name, args = _routine_operation(conn, args)

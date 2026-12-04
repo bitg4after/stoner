@@ -217,6 +217,10 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         from stoner import mailbox
         req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
         if not req:
+            if to_type == "session" and mailbox.verified_terminal_request(conn, kind, sender, list(refs)):
+                # dispatcher 터미널 입력을 근거로 단 handoff: refs 없이 넘긴 것과 같이 새 줄
+                add(conn, subject or body, now, owner=to_value, handoff_id=msg_id,
+                    title_origin="subject" if subject else "auto")
             return
         channel, source_id, text = req
         owner = to_value if to_type == "session" else None

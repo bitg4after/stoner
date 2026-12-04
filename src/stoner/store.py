@@ -366,7 +366,8 @@ CREATE TABLE IF NOT EXISTS user_run (
     tell_output     INTEGER NOT NULL DEFAULT 1  -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
 );
 -- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
--- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨)
+-- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨).
+-- dispatcher 는 예외 (아래 guard_on_delivery)
 CREATE TABLE IF NOT EXISTS message_guard (
     message_id      TEXT NOT NULL,
     peer            TEXT NOT NULL,      -- 원래 요청한 사람 (Slack 사용자 ID)
@@ -378,17 +379,34 @@ CREATE TABLE IF NOT EXISTS session_guard (
     since           REAL NOT NULL,
     PRIMARY KEY (session_id, peer)
 );
-CREATE TRIGGER IF NOT EXISTS guard_on_delivery AFTER INSERT ON delivery
+-- dispatcher 세션(역할 기록과 그 다음 이어진 ID)은 표시를 받지도 넘기지도 않음. 보호 요청은 dispatcher 가 넘긴 메시지의
+-- refs(`#<id>`)·reply_to 가 표시 메시지를 가리킬 때만 따라감 (guard_on_ref). 스키마가 바뀔 때만 돌아서 옛 정의를 지우고 다시 만듦
+DROP TRIGGER IF EXISTS guard_on_delivery;
+CREATE TRIGGER guard_on_delivery AFTER INSERT ON delivery
 WHEN EXISTS (SELECT 1 FROM message_guard WHERE message_id = NEW.message_id)
+ AND NEW.session_id NOT IN (SELECT session_id FROM session_role WHERE role = 'dispatcher' UNION
+     SELECT a.continued_in FROM agent_session a JOIN session_role r ON r.session_id = a.session_id
+     WHERE r.role = 'dispatcher' AND a.continued_in IS NOT NULL)
 BEGIN
     INSERT OR IGNORE INTO session_guard (session_id, peer, since)
     SELECT NEW.session_id, peer, NEW.delivered_at FROM message_guard WHERE message_id = NEW.message_id;
 END;
-CREATE TRIGGER IF NOT EXISTS guard_on_send AFTER INSERT ON message
+DROP TRIGGER IF EXISTS guard_on_send;
+CREATE TRIGGER guard_on_send AFTER INSERT ON message
 WHEN EXISTS (SELECT 1 FROM session_guard WHERE session_id = NEW.sender)
+ AND NEW.sender NOT IN (SELECT session_id FROM session_role WHERE role = 'dispatcher' UNION
+     SELECT a.continued_in FROM agent_session a JOIN session_role r ON r.session_id = a.session_id
+     WHERE r.role = 'dispatcher' AND a.continued_in IS NOT NULL)
 BEGIN
     INSERT OR IGNORE INTO message_guard (message_id, peer)
     SELECT NEW.id, peer FROM session_guard WHERE session_id = NEW.sender;
+END;
+CREATE TRIGGER IF NOT EXISTS guard_on_ref AFTER INSERT ON message
+WHEN NEW.reply_to IS NOT NULL OR NEW.refs LIKE '%#%'
+BEGIN
+    INSERT OR IGNORE INTO message_guard (message_id, peer)
+    SELECT NEW.id, g.peer FROM message_guard g WHERE g.message_id = NEW.reply_to OR g.message_id IN
+        (SELECT ltrim(value, '#') FROM json_each(CASE WHEN json_valid(NEW.refs) THEN NEW.refs ELSE '[]' END));
 END;
 -- 발신자 값은 세션이 바꿀 수 있음 (--from·환경변수·DB 직접). 표시가 붙은 세션이 stoner 를 부르면 PreToolUse hook 이
 -- guard_pending 에 남기고, 그 뒤 10초(guard.PENDING_SEC) 안에 생긴 메시지는 발신자와 상관없이 그 세션의 표시를 받음
@@ -449,6 +467,14 @@ CREATE TABLE IF NOT EXISTS session_lane (
 -- stoner 가 세션 입력창에 채널 답장을 넣은 시각 (guard.typed). 그 프롬프트를 사용자 터미널 입력으로 보지 않게 (guard.on_prompt)
 CREATE TABLE IF NOT EXISTS typed_prompt (
     session_id      TEXT PRIMARY KEY,
+    at              REAL NOT NULL
+);
+-- dispatcher 터미널에서 사용자가 직접 입력한 프롬프트 (guard.record_prompt, UserPromptSubmit hook 만 씀).
+-- dispatcher 가 handoff 에 --ref '#<id>' 로 붙이면 받는 세션에 원문을 보임 (mailbox.verified_terminal_request). stoner query 로 못 읽음
+CREATE TABLE IF NOT EXISTS terminal_prompt (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    text            TEXT NOT NULL,
     at              REAL NOT NULL
 );
 """
@@ -623,13 +649,14 @@ def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
     conn.execute("INSERT INTO codex_launch VALUES (?, ?, ?)", (launch_id, str(Path(cwd).resolve()), now + CODEX_LAUNCH_TTL))
 
 
-def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> None:
+def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> bool:
+    """예약 ID 를 실제 Codex 세션 ID 로 이음. 이었으면 True."""
     reserved = conn.execute(
         "DELETE FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ? RETURNING launch_id",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
     if not reserved or launch_id == session_id:
-        return
+        return False
     # Codex has no launch-time name option and auto-titles every worker from the same generic prompt,
     # so the handoff title stoner gave the launch names both the placeholder and the native thread.
     title = conn.execute("SELECT title FROM spawned_work WHERE session_id = ?", (launch_id,)).fetchone()
@@ -646,6 +673,7 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
+    return True
 
 
 def session_exists(conn: sqlite3.Connection, session_id: str) -> bool:

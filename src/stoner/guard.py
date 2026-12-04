@@ -16,6 +16,7 @@ Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 �
 import json
 import os
 import re
+import secrets
 import shlex
 import time
 from pathlib import Path
@@ -600,8 +601,9 @@ def check(payload: dict) -> str | None:
     conn = store.connect()
     try:
         sid = store.resolve_session(conn, session_id)
-        marked = guarded(conn, sid)
         dispatcher = is_dispatcher(conn, sid, session_id)
+        # dispatcher 는 표시와 상관없이 제한하지 않음 (사용자가 직접 쓰는 세션). 보호 요청은 넘겨받은 세션에만 붙음 (store guard_on_ref)
+        marked = guarded(conn, sid) and not dispatcher
         principles = principles_path(conn)
         work_dirs = None
         relay_only = False
@@ -722,12 +724,39 @@ def on_prompt(conn, session_id: str, prompt, now: float) -> None:
     """UserPromptSubmit: 사용자가 직접 입력한 턴이면 relay 표시를 풂 (표시를 세션 단위 → 요청 단위로).
     이 턴에 relay 메시지가 다시 전달되면 trigger 로 다시 붙으므로 메일 주입보다 먼저 불러야 함.
     stoner 가 넣은 프롬프트(깨우기 알림·채널 답장)는 사용자 입력이 아니라 그대로 둠. 다른 사람 요청 표시는 세션 단위 유지."""
-    if isinstance(prompt, str) and prompt.lstrip().startswith(_STONER_NOTICE):
+    if not _typed_by_user(conn, session_id, prompt, now):
         return
     sid = store.resolve_session(conn, session_id)
-    if conn.execute("SELECT 1 FROM typed_prompt WHERE session_id = ? AND at >= ?", (sid, now - TYPED_SEC)).fetchone():
-        return
     conn.execute("DELETE FROM session_guard WHERE peer = ? AND session_id IN (?, ?)", (RELAY, session_id, sid))
+
+
+def _typed_by_user(conn, session_id: str, prompt, now: float) -> bool:
+    """stoner 가 넣은 프롬프트(깨우기 알림·채널 답장)가 아니면 True."""
+    if isinstance(prompt, str) and prompt.lstrip().startswith(_STONER_NOTICE):
+        return False
+    sid = store.resolve_session(conn, session_id)
+    return not conn.execute("SELECT 1 FROM typed_prompt WHERE session_id = ? AND at >= ?",
+                            (sid, now - TYPED_SEC)).fetchone()
+
+
+PROMPT_KEEP_SEC = 3 * 86400
+
+
+def record_prompt(conn, session_id: str, prompt, now: float) -> str | None:
+    """UserPromptSubmit: dispatcher 터미널에 사용자가 직접 입력한 프롬프트를 기록하고 그 ID (아니면 None).
+    hook 이 받은 입력만 기록 — dispatcher 가 handoff 에 --ref '#<ID>' 로 붙이면 받는 세션에 원문이 보임
+    (mailbox.verified_terminal_request). 원문이 다른 세션 컨텍스트로 퍼지므로 비밀값 모양은 가린 뒤 저장 (runask.mask)."""
+    from stoner import mailbox, runask
+    if not isinstance(prompt, str) or not prompt.strip() or not mailbox.is_dispatcher(conn, session_id):
+        return None
+    sid = store.resolve_session(conn, session_id)
+    if not _typed_by_user(conn, session_id, prompt, now):
+        return None
+    conn.execute("DELETE FROM terminal_prompt WHERE at < ?", (now - PROMPT_KEEP_SEC,))
+    pid = secrets.token_hex(4)
+    conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES (?, ?, ?, ?)",
+                 (pid, sid, runask.mask(prompt), now))
+    return pid
 
 
 def peers_of(conn, session_id: str) -> set[str]:

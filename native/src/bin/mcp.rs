@@ -175,6 +175,17 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if guarded_send.is_some() {
         return delegate("보호 표시가 붙을 메시지");
     }
+    // store guard_on_ref: refs 가 표시 메시지를 가리키면 표시가 따라감 → 받는 쪽 판정은 Python 이 함
+    for r in &refs {
+        if let Some(id) = r.strip_prefix('#') {
+            let hit: Option<i64> = conn
+                .query_row("SELECT 1 FROM message_guard WHERE message_id = ?", [id], |r| r.get(0))
+                .optional()?;
+            if hit.is_some() {
+                return delegate("보호 표시가 붙을 메시지");
+            }
+        }
+    }
     let (mut to_type, mut to_value) = match to {
         "broadcast" => ("broadcast", None),
         _ => match to.split_once(':') {
@@ -580,6 +591,15 @@ impl Server {
         states: &[String],
     ) -> R<String> {
         let now = stoner_native::now();
+        // stoner 가 띄운 Codex 작업 세션의 예약 ID 가 아직 실제 ID 와 안 이어졌으면 Python 이 이음 (mcp_server.call)
+        if let Some(launch) = db::env_nonempty("STONER_LAUNCH_ID") {
+            let reserved: Option<i64> = conn
+                .query_row("SELECT 1 FROM codex_launch WHERE launch_id = ?", params![launch], |r| r.get(0))
+                .optional()?;
+            if reserved.is_some() {
+                return delegate("Codex 예약 ID 연결");
+            }
+        }
         match name {
             "send" => send(conn, a, now, en),
             "inbox" => inbox(conn, a, en),

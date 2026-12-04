@@ -173,6 +173,24 @@ pub fn mark_delivered(
 
 const USER_TEXT_MAX: usize = 500;
 
+/// 기록이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher (mailbox.is_dispatcher 와 같음)
+pub fn is_dispatcher(conn: &Connection, sid: &str) -> rusqlite::Result<bool> {
+    let me = crate::db::resolve_session(conn, sid)?;
+    let recorded: Vec<String> = conn
+        .prepare(
+            "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role \
+             WHERE role = 'dispatcher'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for d in &recorded {
+        if crate::db::resolve_session(conn, d)? == me {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Match a stored channel reference for display. Sender and references do not authenticate the caller.
 pub fn user_request(
     conn: &Connection,
@@ -184,22 +202,7 @@ pub fn user_request(
         return Ok(None);
     }
     let me = crate::db::resolve_session(conn, sender)?;
-    // 기록이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher (mailbox.is_dispatcher 와 같음)
-    let recorded: Vec<String> = conn
-        .prepare(
-            "SELECT session_id FROM spawned_session UNION SELECT session_id FROM session_role \
-             WHERE role = 'dispatcher'",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut dispatcher = false;
-    for d in &recorded {
-        if crate::db::resolve_session(conn, d)? == me {
-            dispatcher = true;
-            break;
-        }
-    }
-    if !dispatcher {
+    if !is_dispatcher(conn, sender)? {
         return Ok(None);
     }
     for r in refs {
@@ -241,7 +244,14 @@ pub fn user_mark(
     refs: &[String],
     en: bool,
 ) -> rusqlite::Result<Option<(String, String)>> {
-    let Some((channel, id, orig)) = user_request(conn, kind, sender, refs)? else {
+    let (mark, orig) = if let Some((channel, id, orig)) = user_request(conn, kind, sender, refs)? {
+        (
+            text::text("mailbox.user_request", en, &[("channel", &channel), ("id", &id)]),
+            orig,
+        )
+    } else if let Some((id, orig)) = terminal_request(conn, kind, sender, refs)? {
+        (text::text("mailbox.user_prompt", en, &[("id", &id)]), orig)
+    } else {
         return Ok(None);
     };
     let cut = if orig.chars().count() > USER_TEXT_MAX {
@@ -251,16 +261,38 @@ pub fn user_mark(
     };
     let quoted = quote_line(orig.chars().take(USER_TEXT_MAX).collect()) + cut;
     Ok(Some((
-        format!(
-            " · {}",
-            text::text(
-                "mailbox.user_request",
-                en,
-                &[("channel", &channel), ("id", &id)]
-            )
-        ),
+        format!(" · {mark}"),
         text::text("mailbox.user_text", en, &[("text", &quoted)]),
     )))
+}
+
+/// mailbox.verified_terminal_request: dispatcher 터미널에 사용자가 직접 입력한 프롬프트 → (ID, 원문)
+fn terminal_request(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    refs: &[String],
+) -> rusqlite::Result<Option<(String, String)>> {
+    if kind != "handoff" || refs.is_empty() || !is_dispatcher(conn, sender)? {
+        return Ok(None);
+    }
+    let me = crate::db::resolve_session(conn, sender)?;
+    for r in refs {
+        let pid = r.strip_prefix('#').unwrap_or(r);
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT session_id, text FROM terminal_prompt WHERE id = ?",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sid, text)) = row {
+            if crate::db::resolve_session(conn, &sid)? == me {
+                return Ok(Some((pid.to_string(), text)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// mailbox.render (conn 이 있을 때)

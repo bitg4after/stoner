@@ -425,7 +425,10 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
         # zz 가 dispatcher 이고 사용자 채널 요청(m-user)을 받아 s2 에 넘김 (m-ref, mailbox.user_mark 표시)
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'zz', 1.0)")
         store.set_setting(conn, "slack_allowed_users", "U1")
-        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]')):
+        # zz 터미널 입력(p0000001)을 근거로 단 handoff (m-term, 사용자 원문 참고 · 터미널 표시)
+        conn.execute("INSERT INTO terminal_prompt VALUES ('p0000001', 'zz', '터미널 \"원문\"\n둘째', 1.0)")
+        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]'),
+                                   ("m-term", "zz", "s2", '["#p0000001"]')):
             conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
                          "expires_at) VALUES (?, 'handoff', ?, 'session', ?, '요약', ?, 'normal', 'submitted', ?, ?)",
                          (mid, snd, tv, refs, now - 5, now + 3600))
@@ -733,3 +736,28 @@ def test_hook_wait_same_as_python(name, native_dir, tmp_path):
     py = run_wait(py_cmd, tmp_path / "py", scen)
     rs = run_wait([str(native_dir / "stoner-wait")], tmp_path / "rs", scen)
     assert py == rs
+
+
+def test_mcp_binds_reserved_codex_launch_like_python(native_dir, tmp_path):
+    """stoner 가 띄운 Codex 작업 세션(STONER_LAUNCH_ID)의 첫 MCP 호출: Rust 는 Python 에 넘겨 예약 ID 를 실제 ID 로 잇고,
+    넘겨 둔 handoff 가 inbox 에 보임. 이은 뒤에는 예약이 없어 Rust 가 처리 (같은 결과)."""
+    from stoner import mailbox
+    results = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+        work = (tmp / "work").resolve()
+        work.mkdir()
+
+        def fill(c, work=work):
+            store.reserve_codex_launch(c, "launch-1", str(work), time.time())
+            mailbox.send(c, kind="handoff", sender="disp", to_type="session", to_value="launch-1", body="조사",
+                         now=time.time())
+        seed_db(tmp / "db.sqlite", fill)
+        reqs = [{"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                 "params": {"name": "inbox", "arguments": {"session": "native-1"}}} for i in (1, 2)]
+        r = subprocess.run(cmd, input="".join(json.dumps(x) + "\n" for x in reqs), capture_output=True, text=True,
+                           env=base_env(tmp, STONER_LAUNCH_ID="launch-1"), cwd=work, timeout=60)
+        assert r.returncode == 0 and r.stdout.count("조사") == 2, r.stdout + r.stderr
+        results[impl] = (re.sub(r"#[0-9a-f]{8}", "#ID", r.stdout), dump(tmp / "db.sqlite", tmp))
+    assert results["py"] == results["rs"]

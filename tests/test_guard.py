@@ -110,6 +110,49 @@ def test_guard_follows_approved_request_through_handoffs():
     assert not guard.guarded(conn, "worker2") and guard.guarded(conn, "disp")
 
 
+def test_dispatcher_neither_gets_nor_passes_on_the_guard():
+    """dispatcher 는 보호 표시를 받지 않고, 넘긴 세션에도 물려주지 않음.
+    넘긴 handoff 의 refs·reply_to 가 보호 요청을 가리킬 때만 받은 세션에 표시가 붙음."""
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        for sid in ("disp-old", "disp", "w-plain", "w-ref", "w-reply", "w-next", "codex1"):
+            _session(conn, sid, now)
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 'codex1'")
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp-old', ?)", (now,))
+        store.merge_session(conn, "disp-old", "disp", now)  # 역할 기록은 옛 ID, 지금은 이어진 ID 로 일함
+        conn.execute("INSERT INTO session_guard VALUES ('disp', 'UOLD', ?)", (now,))  # 바꾸기 전에 붙은 표시
+        req = peer.deliver_approved(conn, "slack", "bob", "UBOB", "리뷰 부탁", now, "dispatcher")
+        mailbox.mark_delivered(conn, [req], "disp", "hook-inject", now)
+
+        def handoff(to, **kw):
+            mid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=to, body="일", now=now, **kw)
+            mailbox.mark_delivered(conn, [mid], to, "hook-inject", now)
+            return mid
+
+        handoff("w-plain")
+        handoff("w-ref", refs=[f"#{req}"])
+        handoff("w-reply", reply_to=req)
+        nxt = mailbox.send(conn, kind="handoff", sender="w-ref", to_type="session", to_value="w-next", body="이어서",
+                           now=now)
+        mailbox.mark_delivered(conn, [nxt], "w-next", "hook-inject", now)
+    assert guard.peers_of(conn, "disp") == {"UOLD"}, "dispatcher 는 새 표시를 받지 않음"
+    assert not guard.guarded(conn, "w-plain"), "dispatcher 의 표시가 따라가지 않음"
+    assert guard.peers_of(conn, "w-ref") == guard.peers_of(conn, "w-reply") == {"UBOB"}
+    assert guard.peers_of(conn, "w-next") == {"UBOB"}, "보호 요청을 받은 작업 세션이 넘긴 세션은 지금처럼 따라감"
+    with pytest.raises(ValueError):  # 보호 요청은 도구 제한 hook 이 있는 Claude 세션에만
+        with conn:
+            mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="codex1", body="일", now=now,
+                         refs=[f"#{req}"])
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="codex1", body="일", now=now)
+    # 표시가 남은 dispatcher 도 도구 제한을 받지 않음
+    payload = {"session_id": "disp", "hook_event_name": "PreToolUse", "tool_name": "Read",
+               "tool_input": {"file_path": "~/.aws/credentials"}, "cwd": "/repo"}
+    assert guard.check(payload) is None
+    assert json.loads(guard.check({**payload, "session_id": "w-ref"}))["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
 def test_check_returns_decision_only_for_guarded_sessions():
     conn = store.connect()
     now = time.time()
@@ -475,15 +518,16 @@ def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path
         assert _check("marked", "Bash", {"command": command}) is None, command
         for sid in ("disp", "work"):
             assert _check(sid, "Bash", {"command": command}) in (None, "allow"), (sid, command)
-    with conn:  # 다른 사람의 요청을 받은(표시가 붙은) dispatcher 도 읽기 명령은 씀
+    # 다른 사람의 요청 표시가 남아 있는 dispatcher 도 표시 없는 dispatcher 와 같게 판정 (dispatcher 는 제한하지 않음)
+    commands = DATA_READS + RECORD_LOOKUPS + [
+        "stoner query \"SELECT id FROM message WHERE body LIKE '%git push%'\"",
+        'stoner query "SELECT \'$(cat ~/.ssh/id_ed25519)\'"', "git push origin HEAD"]
+    expected = [_check("disp", "Bash", {"command": c}) for c in commands]
+    with conn:
         conn.execute("UPDATE session_role SET session_id = 'marked-disp'")
         conn.execute("INSERT INTO session_guard VALUES ('marked-disp', 'UBOB', ?)", (now,))
-    for command in DATA_READS + RECORD_LOOKUPS:
-        assert _check("marked-disp", "Bash", {"command": command}) is None, command
-    # SQL 은 셸이 실행하는 글이 아님 → 그 안의 낱말로 다른 규칙이 걸리지 않음. 명령 치환·변수는 그대로 판정
-    assert _check("marked-disp", "Bash", {"command": "stoner query \"SELECT id FROM message WHERE body LIKE '%git push%'\""}) is None
-    assert _check("marked-disp", "Bash", {"command": 'stoner query "SELECT \'$(cat ~/.ssh/id_ed25519)\'"'}) == guard.DENY
-    assert _check("marked-disp", "Bash", {"command": 'stoner query "SELECT \'$GITHUB_TOKEN\'"'}) == guard.DENY
+    assert [_check("marked-disp", "Bash", {"command": c}) for c in commands] == expected
+    # stoner 자기 보호는 그대로 (dispatcher 는 확인 대신 거부)
     assert _check("marked-disp", "Bash", {"command": "stoner query 'SELECT 1' && stoner config set root /"}) == guard.DENY
 
 

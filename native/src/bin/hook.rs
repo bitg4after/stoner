@@ -395,6 +395,10 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     {
         return Err(Fail::Delegate);
     }
+    // dispatcher 터미널 입력 기록·원문 ID 안내는 Python 이 함 (guard.record_prompt)
+    if event == "UserPromptSubmit" && mailbox::is_dispatcher(&conn, session_id)? {
+        return Err(Fail::Delegate);
+    }
     // 합친 옛 ID 로 프롬프트가 오면 다시 열어 쓰는 것 → 연결 끊기는 Python 이 함 (hook.py reopen_continued)
     if continued && event == "UserPromptSubmit" {
         return Err(Fail::Delegate);
