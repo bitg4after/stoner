@@ -40,6 +40,7 @@ _EN = {
     "레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨": "view·edit production rule per repo (↑↓ repo · ←→ value), or pass REPO VALUE",
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
+    "전송 실패: {reason}": "send failed: {reason}",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
     "완료 작업 정리 (기본 dry-run)": "clean up finished work (dry-run by default)",
@@ -571,16 +572,19 @@ def _tag_new_notice(conn, spec: str | None) -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
+    def failed(reason: str) -> SystemExit:
+        return SystemExit(t("전송 실패: {reason}", reason=reason))
+
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
         if not orig:
-            raise SystemExit(t("메시지 {id} 없음", id=args.reply))
+            raise failed(t("메시지 {id} 없음", id=args.reply))
         target = mailbox.reply_target(conn, args.reply)
         if not target:
-            raise SystemExit(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
+            raise failed(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
         kind, (to_type, to_value, orig_ticket) = "reply", target
         args.ticket = args.ticket or orig_ticket
     elif args.to != "broadcast":
@@ -597,7 +601,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
                                                   tags=args.tag, tag_new=args.tag_new)
             except ValueError as e:
-                raise SystemExit(str(e))
+                raise failed(str(e))
             print(msg_id)
             print(report)
             _tag_new_notice(conn, args.tag_new)
@@ -607,7 +611,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             root = hook.worktree_root(Path(to_value).expanduser())
             to_value = str(root) if root else to_value
     if args.engine or args.model:
-        raise SystemExit("--engine, --model require --to new")
+        raise failed("--engine, --model require --to new")
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
         with conn:
@@ -618,7 +622,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
-        raise SystemExit(str(e))
+        raise failed(str(e))
     print(msg_id)
     _tag_new_notice(conn, args.tag_new)
     for old, new in zip(dict.fromkeys(args.ask or []), attached):
