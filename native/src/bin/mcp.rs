@@ -306,6 +306,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{user}", mailbox::display_sender(&sender)));
         lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
+        lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
     }
     Ok(if lines.is_empty() {
         text::text("mcp.inbox_empty", en, &[])

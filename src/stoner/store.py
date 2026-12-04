@@ -478,8 +478,8 @@ CREATE TABLE IF NOT EXISTS terminal_prompt (
     text            TEXT NOT NULL,
     at              REAL NOT NULL
 );
--- 할 일 배정 (assignment.py, docs/design/m1.md). 시도마다 epoch 하나. M1a 는 backfill·그림자 비교만 하고 task.owner 가
--- 여전히 기준. 끝난 행(ended_at)도 남김. 진행 중 배정은 할 일마다 하나, handoff 하나는 한 배정에만
+-- 할 일 배정 (assignment.py, docs/design/m1.md). 시도마다 epoch 하나. M1b 부터 task.owner 와 같이 씀(dual-write)·
+-- ACK·완료·task set·회신을 지금 배정으로 막음(fencing). 끝난 행(ended_at)도 남김. 진행 중 배정은 할 일마다 하나, handoff 하나는 한 배정에만
 CREATE TABLE IF NOT EXISTS assignment (
     task_id         INTEGER NOT NULL,
     epoch           INTEGER NOT NULL,
@@ -493,6 +493,18 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- 지난 배정 세션의 늦은 회신 (assignment.hold). 전달·할 일 반영 없이 dispatcher 검토용으로만 보관 (stoner task --json held_replies).
+-- 같은 원 메시지·할 일·epoch·세션·본문의 재전송은 한 건만 (본문이 다르면 각각 남김: body_hash = sha256(body))
+CREATE TABLE IF NOT EXISTS held_reply (
+    reply_to        TEXT NOT NULL,
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    session_id      TEXT NOT NULL,
+    body_hash       TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    held_at         REAL NOT NULL,
+    PRIMARY KEY (reply_to, task_id, epoch, session_id, body_hash)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

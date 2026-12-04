@@ -682,11 +682,13 @@ def test_board_follows_continued_worker_and_accepts_its_completion(conn, agent):
 def test_delegated_board_note_comes_from_current_handoff_thread(conn):
     source = channel_request(conn)
     previous = handoff(conn, source, to=OTHER)
+    with conn:  # the previous worker's (newer-stamped) reply, stored while it still held the task: M1b holds it after
+        mailbox.send(conn, kind="reply", sender=OTHER, to_type="session", to_value=DISP,
+                     body="Previous worker update", now=NOW - 200, reply_to=previous)
     current = handoff(conn, source, now=NOW - 400)
     with conn:
         for target, sender, body, at in (
             (current, WORK, "Current worker update", NOW - 300),
-            (previous, OTHER, "Previous worker update", NOW - 200),
             (source, DISP, "Unrelated dispatcher update sent to a reused channel thread", NOW - 100),
         ):
             mailbox.send(conn, kind="reply", sender=sender, to_type="session", to_value=DISP,
