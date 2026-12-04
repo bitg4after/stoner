@@ -11,9 +11,12 @@ Decisions these tests fix (recommended options from the design):
 - `self.pending` stays authoritative. The producer publishes after the source acted: a decision is published only
   after the answer reached the App Server and before the card shows it. Expiry is published after the refusal.
 - Out-of-scope or undeliverable requests (auto-declined, no card) and Codex questions are not approvals and publish
-  nothing (M2a leaves AskUserQuestion choices out the same way).
+  nothing (M2a leaves AskUserQuestion choices out the same way). This is stoner's own refusal, not a runtime
+  classifier denial (decision 2: advisory display); adding auto-declines as advisory items later means changing
+  test_requests_without_a_card_and_questions_publish_nothing.
+- Event times (shown_at, expires_at, decided_at) are wall-clock, independent of the bridge's monotonic deadline.
 - Orphaned presentations reconcile by evidence: open card at disconnect → expired (no answer was ever sent);
-  approved but no command result at disconnect → execution-unknown; resolved in Codex while still open (decided
+  approved but no command result at disconnect → execution-unknown; declined stays declined; resolved in Codex while still open (decided
   elsewhere) → execution-unknown; a presented row past its deadline (producer killed) → expired by `approval.sync`,
   marked as a sync catch-up.
 - The ledger never holds the callback nonce or the command text, and no ledger row authorizes anything.
@@ -170,7 +173,29 @@ def test_offer_publishes_presented_after_the_card_is_posted():
     assert token_of(h.bot) not in json.dumps(event)
     assert COMMAND not in json.dumps(event)  # redacted subject and a target digest only
     assert event["event_id"]
+    assert event["subject"] and event["scope"]  # a short redacted subject and a target digest
     assert event["expires_at"] - event["shown_at"] == pytest.approx(codex_telegram.TTL, abs=1)
+
+
+@M2B
+def test_event_times_are_wall_clock_and_a_fresh_card_survives_sync():
+    """The card deadline runs on the bridge's monotonic clock (here 0), but the ledger is compared with wall time:
+    shown_at/expires_at must be wall-clock, or a production sync would expire a card that can still be clicked."""
+    h = Harness()
+    h.offer()
+    (event,) = h.events
+    now = time.time()
+    assert event["shown_at"] == pytest.approx(now, abs=60)
+    assert event["expires_at"] == pytest.approx(now + codex_telegram.TTL, abs=60)
+    conn = store.connect()
+    with conn:
+        approval_model.record(conn, event)
+        approval_model.sync(conn, time.time())
+    assert ledger_rows(conn)[0]["state"] == "presented"
+    assert approval_model.caught_by_sync(conn) == []
+    assert approval_model.mismatches(conn) == []  # an open codex item is not drift either
+    assert h.app.click(h.bot.callback())  # and the card is still live at the source
+    conn.close()
 
 
 @M2B
@@ -246,20 +271,23 @@ def test_codex_side_resolution_of_an_open_card_is_execution_unknown():
 @M2B
 def test_disconnect_reconciles_each_card_by_evidence():
     """Open card → expired (no answer was sent). Approved, command finished → stays approved (the receipt is not an
-    approval state). Approved, no command result → execution-unknown."""
+    approval state). Approved, no command result → execution-unknown. Declined, no command result → stays declined
+    (nothing ran, so there is no execution to be unknown about)."""
     h = Harness()
-    for request_id in range(3):
+    for request_id in range(4):
         h.offer(request_id, itemId=f"item-{request_id}")
     assert h.app.click(h.bot.callback(card=0))
     assert h.app.click(h.bot.callback(card=1))
+    assert h.app.click(h.bot.callback(card=3, choice=1))
     h.app.command_finished("item-0", "completed")
     h.app.close()
     final = {}
     for e in h.events:
         final[e["source_id"]] = e["state"]
     ids = [e["source_id"] for e in h.events if e["state"] == "presented"]
-    assert [final[i] for i in ids] == ["approved", "execution-unknown", "expired"]
-    assert h.sent == [{"id": 0, "result": {"decision": "accept"}}, {"id": 1, "result": {"decision": "accept"}}]
+    assert [final[i] for i in ids] == ["approved", "execution-unknown", "expired", "declined"]
+    assert h.sent == [{"id": 0, "result": {"decision": "accept"}}, {"id": 1, "result": {"decision": "accept"}},
+                      {"id": 3, "result": {"decision": "decline"}}]
 
 
 @M2B
