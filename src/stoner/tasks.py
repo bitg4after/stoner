@@ -143,6 +143,8 @@ def add(conn: sqlite3.Connection, title: str, now: float, *, owner: str | None =
         "INSERT INTO task (source_id, handoff_id, channel, title, owner, state, next_step, created_at, updated_at, "
         "done_at, title_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (source_id, handoff_id, channel, title, owner, state, next_step, now, now, _finish_fields(state, now), title_origin))
+    from stoner import assignment
+    assignment.sync(conn, cur.lastrowid, now, handoff_id=handoff_id)  # M1b dual-write: handoff 가 있으면 epoch 1
     return cur.lastrowid
 
 
@@ -168,12 +170,17 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
            next_step: str | None = None, owner: str | None = None, title: str | None = None,
            caller: str | None = None, handoff: str | None = None) -> Task:
     """`stoner task set`. next_step 빈 글자("")는 지움. handoff: 이 handoff 의 ack·답장을 따라가게 연결.
-    caller: 고치는 세션 (없으면 터미널의 사용자). 세션이면 맡은 세션이나 dispatcher 만 (남의 할 일을 닫지 않게)."""
+    caller: 고치는 세션 (없으면 터미널의 사용자). 세션이면 맡은 세션이나 dispatcher 만 (남의 할 일을 닫지 않게).
+    M1b: 배정 기록이 있는 할 일은 마지막 epoch 의 세션만 (지난 배정 세션이면 지금 epoch 를 알리고 거부, assignment.Stale)."""
+    from stoner import assignment
+    assignment.begin(conn)  # 확인과 쓰기 사이에 다른 프로세스가 배정을 바꾸지 않게
     task = get(conn, ref)
     if not task:
         raise KeyError(t("할 일 #{id} 없음", id=str(ref).lstrip("#")))
-    if caller and task.owner and store.resolve_session(conn, caller) != task.owner and not _is_dispatcher(conn, caller):
-        raise ValueError(t("할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음", id=task.id))
+    if caller and not _is_dispatcher(conn, caller):
+        assignment.fence_task_write(conn, task.id, caller)
+        if task.owner and store.resolve_session(conn, caller) != task.owner:
+            raise ValueError(t("할 일 #{id} 는 맡은 세션·dispatcher·터미널에서만 고칠 수 있음", id=task.id))
     if state is None and next_step is None and owner is None and title is None and not handoff:
         raise ValueError(t("바꿀 값 없음 (--state·--next·--owner·--title·--handoff)"))
     if state is not None and state not in STATES:
@@ -200,8 +207,11 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
         sets.extend(["title = ?", "title_origin = 'manual'"])
         vals.append(_one_line(title, TITLE_MAX))
     conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*vals, task.id))
-    if owner and task.owner and owner != store.resolve_session(conn, task.owner):
+    moved = bool(owner and task.owner and owner != store.resolve_session(conn, task.owner))
+    if moved:
         _owner_changed(conn, task.id, task.owner, owner, now)
+    assignment.sync(conn, task.id, now, handoff_id=handoff_id if handoff else None,
+                    reason="owner-changed" if moved else "reassigned")
     return get(conn, task.id)
 
 
@@ -248,6 +258,8 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
                          (msg_id, owner, _one_line(title, TITLE_MAX), title_origin, now, task_id))
             if owner and saved_owner and store.resolve_session(conn, owner) != store.resolve_session(conn, saved_owner):
                 _owner_changed(conn, task_id, saved_owner, owner, now)
+            from stoner import assignment  # M1b dual-write: 다시 넘긴 handoff → 지난 epoch 끝내고 다음 epoch
+            assignment.sync(conn, task_id, now, handoff_id=msg_id)
         else:
             add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel,
                 title_origin=title_origin)
@@ -269,6 +281,7 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
     mapped = ACK_STATE.get(state or "")
     if not mapped:
         return
+    from stoner import assignment
     me = store.resolve_session(conn, session_id)
     done_at = _finish_fields(mapped, now)
     row = conn.execute("SELECT id, owner FROM task WHERE handoff_id = ?", (message_id,)).fetchone()
@@ -276,6 +289,7 @@ def on_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: st
         if row[1] is None or store.resolve_session(conn, row[1]) == me:
             conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
                          (mapped, done_at, now, row[0]))
+            assignment.sync(conn, row[0], now)  # 완료·실패·거절 → 배정 끝냄, 끝난 일을 다시 받으면 새 epoch
         return
     req = _channel_request(conn, message_id)
     if not req or store.resolve_session(conn, req[1]) != me:
@@ -340,6 +354,8 @@ def backfill_handoffs(conn: sqlite3.Connection, now: float) -> int:
             at = ack_at or created
             conn.execute("UPDATE task SET state = ?, done_at = ?, updated_at = ? WHERE id = ?",
                          (mapped, _finish_fields(mapped, at), at, tid))
+            from stoner import assignment
+            assignment.sync(conn, tid, at)
         filled += 1
     store.set_setting(conn, BACKFILL_SETTING, str(now))
     return filled
@@ -603,7 +619,9 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
         return data
     from stoner import assignment
     # M1a 그림자 비교: 검증 못 한 handoff 연결과 배정·주인 차이. 보기만 하고 고치지 않음 (docs/design/m1.md)
+    # M1b: 지난 배정 세션의 늦은 회신 (전달 안 함, dispatcher 검토용)
     return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
                        "stale_min": stale_sec(conn) / 60, "now": now,
                        "assignment_conflicts": assignment.conflicts(conn),
-                       "assignment_mismatches": assignment.mismatches(conn)}, ensure_ascii=False, indent=1)
+                       "assignment_mismatches": assignment.mismatches(conn),
+                       "held_replies": assignment.held(conn)}, ensure_ascii=False, indent=1)

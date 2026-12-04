@@ -1,6 +1,12 @@
-"""Run one Codex App Server turn with Telegram approvals and choice questions."""
+"""Run one Codex App Server turn with Telegram approvals and choice questions.
 
-from dataclasses import dataclass
+M2b (docs/design/m2.md): `Approvals` also produces redacted approval events (`publish`) for the display-only ledger
+in approval.py. `self.pending` stays the only authority; an event is published after the source acted (card posted,
+answer sent to the App Server, refusal sent) and before the card shows a decision. Questions and requests declined
+without a card publish nothing. A failing publisher never blocks the answer to Codex.
+"""
+
+from dataclasses import dataclass, replace
 import getpass
 import json
 from pathlib import Path
@@ -11,11 +17,11 @@ import shutil
 import subprocess
 import sys
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time as wall_time
 from unicodedata import normalize
 import warnings
 
-from stoner import guard, remote, runask, userrun
+from stoner import approval, guard, remote, runask, userrun
 from stoner.channels import ChannelError, TokenConflict, redact
 from stoner.channels.telegram import bot
 
@@ -23,6 +29,8 @@ APPROVAL = "item/commandExecution/requestApproval"
 QUESTION = "item/tool/requestUserInput"
 TTL = 120
 MAX_CARDS = 5
+# Ledger events kept for retry after a failed write (a turn shows at most a few cards; this only bounds memory)
+MAX_BACKLOG = 200
 # The client cannot show or grant these request types as ordinary shell commands.
 OTHER_APPROVAL = {
     "item/fileChange/requestApproval": {"decision": "decline"},
@@ -64,6 +72,9 @@ class Card:
     item_id: str
     question_id: str | None = None
     labels: tuple[str, ...] = ()
+    # M2b ledger event base (approval cards only): IDs, redacted subject/scope and wall-clock times. Never the token.
+    ledger: dict | None = None
+    decision: str | None = None  # the answer sent to the App Server, once responded
 
 
 COMMAND_RESULTS = {
@@ -139,16 +150,80 @@ def question_preview(params, thread, turn):
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
-    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None):
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, publish=None, scope_key=None,
+                 publish_final=None):
         self.channel = channel
         self.user = user
         self.cwd = cwd
         self.send = send
         self.clock = clock
         self.note = note
+        self.publish = publish
+        # close() drains what is still queued with this one (a longer lock wait: the turn is over), else publish
+        self.publish_final = publish_final
+        # Key for the ledger's target digest (approval.scope_key: per install). Without one, a key for this
+        # connection only: still unguessable, not comparable across runs, and marked ephemeral so nothing groups it.
+        self.scope_ephemeral = scope_key is None
+        self.scope_key = scope_key or secrets.token_bytes(32)
+        # Producer instance: a replacement connection reuses App Server request IDs, so ledger items key on it too.
+        self.instance = secrets.token_hex(8)
+        self._publish_failed = False
+        # Events a failed write left behind, oldest first. Retried in order before the next event and at close(),
+        # so a skipped decision is not lost (sync would otherwise show an answered card as expired).
+        self.backlog: list[dict] = []
+        # events: published; deferred: not written on their own call (queued); failed_writes: failed attempts;
+        # dropped: never written (queue overflow or still queued at close). Written late = deferred - dropped.
+        self.ledger_stats = {"events": 0, "deferred": 0, "failed_writes": 0, "dropped": 0}
         self.pending: dict[str, Card] = {}
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
+
+    def _ledger_base(self, request_id, thread, turn, command):
+        shown = wall_time()  # wall clock: the ledger is compared with time.time(), not the monotonic card deadline
+        return {"source_kind": "codex", "source_id": f"{self.instance}:{thread}:{turn}:{request_id}",
+                "subject": "command",
+                "scope": approval.scope_digest(self.scope_key, self.cwd, command, ephemeral=self.scope_ephemeral),
+                "risk": None, "requested_by": thread, "created_at": shown, "shown_at": shown,
+                "expires_at": shown + TTL}
+
+    def _publish(self, card, state, *, decided=False):
+        """Shadow write of one transition. Display only: any failure is swallowed and never blocks the source."""
+        if self.publish is None or card.ledger is None:
+            return
+        at = wall_time()
+        event = {**card.ledger, "event_id": f"{card.ledger['source_id']}#{state}", "state": state, "at": at,
+                 "decided_at": at if decided else None,
+                 "actor_ref": f"telegram:{self.user}" if decided else None,
+                 "receipt_ref": card.message_id if decided else None}
+        self.ledger_stats["events"] += 1
+        if len(self.backlog) >= MAX_BACKLOG:
+            self.backlog.pop(0)
+            self.ledger_stats["dropped"] += 1
+        self.backlog.append(event)
+        self._drain(self.publish)
+        if self.backlog:  # this event (and any queued before it) waits for the next chance
+            self.ledger_stats["deferred"] += 1
+
+    def _drain(self, publish):
+        """Write queued events in order; stop at the first failure and keep the rest for the next chance."""
+        while self.backlog:
+            event = self.backlog[0]
+            try:
+                publish(event)
+            except Exception:  # noqa: BLE001 — the ledger is a shadow; the answer to Codex already went out
+                self.ledger_stats["failed_writes"] += 1
+                if not self._publish_failed:
+                    self._publish_failed = True
+                    self.note("Approval ledger write failed. Telegram approvals continue; `stoner approval` may lag.")
+                return
+            self.backlog.pop(0)
+
+    def flush_ledger(self):
+        """End of the turn: one last drain with publish_final. Whatever is still queued counts as dropped."""
+        if self.publish is not None and self.backlog:
+            self._drain(self.publish_final or self.publish)
+        self.ledger_stats["dropped"] += len(self.backlog)
+        self.backlog.clear()
 
     def offer(self, request, thread, turn):
         request_id = request["id"]
@@ -172,7 +247,10 @@ class Approvals:
             self._answer(request_id, negative)
             return
         message_id, deadline = posted
-        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
+        card = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"],
+                    ledger=self._ledger_base(request_id, thread, turn, params["command"]))
+        self.pending[token] = card
+        self._publish(card, "presented")
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _post(self, text, buttons):
@@ -272,8 +350,11 @@ class Approvals:
         if decision not in ("accept", card.negative):
             return False
         del self.pending[token]
+        card = replace(card, decision=decision)
         self.responded[card.request_id] = card
         self._answer(card.request_id, decision)
+        # recorded after the App Server has the answer, before the card shows it
+        self._publish(card, "approved" if decision == "accept" else "declined", decided=True)
         verb = {"accept": "Approval", "cancel": "Cancellation", "decline": "Decline"}[decision]
         self._edit(card, f"{verb} sent · awaiting command result")
         return True
@@ -289,6 +370,7 @@ class Approvals:
         for token, card in list(self.pending.items()):
             if card.request_id == request_id:
                 del self.pending[token]
+                self._publish(card, "execution-unknown")  # decided elsewhere; neither decision nor outcome observed
                 self._edit(card, "Request closed in Codex")
         card = self.responded.get(request_id)
         if card is not None and card.question_id is not None:
@@ -303,12 +385,18 @@ class Approvals:
                 self._edit(card, label)
 
     def close(self):
+        # Reconcile by evidence: an open card was never answered (expired); an approval with no command result is
+        # execution-unknown; a decline ran nothing and stays declined.
         for card in self.pending.values():
+            self._publish(card, "expired")
             self._edit(card, "Request closed")
         self.pending.clear()
         for card in self.responded.values():
+            if card.decision == "accept":
+                self._publish(card, "execution-unknown")
             self._edit(card, "Question closed" if card.question_id is not None else "Final command result unavailable")
         self.responded.clear()
+        self.flush_ledger()
 
     def next_deadline(self):
         return min((card.deadline for card in self.pending.values()), default=None)
@@ -324,6 +412,7 @@ class Approvals:
                     self.responded[card.request_id] = card
                     self._answer(card.request_id, card.negative)
                     del self.responded[card.request_id]
+                    self._publish(card, "expired")
                     self._edit(card, "⌛ Approval expired")
                     self.note("Telegram approval expired. Codex was sent a refusal.")
 
@@ -432,6 +521,62 @@ def _run_turn(approvals, prompt, read, output, *, plan):
             return 0
 
 
+# Lock wait cap for ledger writes. They run on the bridge's event loop after the answer to Codex, so a busy DB
+# must cost a skipped shadow row, not seconds of delay before the card edit and the next App Server frame.
+LEDGER_TIMEOUT = 0.25
+# At close() the turn is over: queued events get the store's usual lock wait once
+LEDGER_FINAL_TIMEOUT = 3
+
+
+def record_event(event, timeout=LEDGER_TIMEOUT):
+    """M2b publisher: write one producer event into the display-only approval ledger (its own short transaction).
+    Gives up after `timeout` on a locked DB; the bridge queues the event and retries it."""
+    from stoner import store
+    conn = store.connect(timeout=timeout)
+    try:
+        with conn:
+            approval.record(conn, event)
+    finally:
+        conn.close()
+
+
+def record_event_final(event):
+    record_event(event, LEDGER_FINAL_TIMEOUT)
+
+
+def record_ledger_health(approvals):
+    """M6 observation for one managed turn's ledger writes: events, deferred (queued after a failed write),
+    failed write attempts and events given up. Counts only, no IDs beyond the producer instance. Never raises."""
+    stats = approvals.ledger_stats
+    if not stats["events"]:
+        return
+    from stoner import health, store
+    try:
+        conn = store.connect(timeout=LEDGER_FINAL_TIMEOUT)
+        try:
+            with conn:
+                health.observe(conn, health.APPROVAL_LEDGER_WRITE,
+                               {"id": approvals.instance, "producer": "codex", **stats}, wall_time())
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — measurement must never fail the turn
+        pass
+
+
+def ledger_scope_key():
+    """This install's scope key, or None (the bridge then uses a per-connection key) if the DB is busy or broken."""
+    from stoner import store
+    try:
+        conn = store.connect(timeout=LEDGER_TIMEOUT)
+        try:
+            with conn:
+                return approval.scope_key(conn)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — shadow data must never stop the bridge
+        return None
+
+
 def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
     events = Queue()
     stopped = Event()
@@ -474,9 +619,12 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
 
         Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
         Thread(target=callbacks, daemon=True).start()
+        approvals = Approvals(channel, user, cwd, send, note=operator_note, publish=record_event,
+                              scope_key=ledger_scope_key(), publish_final=record_event_final)
         try:
-            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print, plan=plan)
+            return run_turn(approvals, prompt, read, print, plan=plan)
         finally:
+            record_ledger_health(approvals)
             stopped.set()
             if server.poll() is None:
                 server.terminate()
