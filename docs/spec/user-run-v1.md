@@ -161,7 +161,7 @@ Bot API 통신은 root 만 바꿀 수 있는 시스템 CA 묶음(`/etc/ssl/cert.
 | `run_dirs` | 없음 | 등록할 수 있는 폴더 (콜론으로 여럿) |
 | `run_allowed_users` | 없음 | 승인할 수 있는 채널 user_id (채널 허용 목록에도 있어야 함) |
 | `run_batch_window_sec` | 120 | 낮음·중간 승인 모으기 시간 (초). /pending은 바로 표시 |
-| `run_ttl_sec` | 7200 | 요청 유효 시간 (60~86400) |
+| `run_ttl_sec` | 1800 | 요청 유효 시간 (60~86400) |
 | `run_timeout_sec` | 600 | 실행 제한 시간 (5~14400) |
 | `run_buttons` | on | 승인 대화 코드 글에 `[✅ 실행][❌ 거부]` 버튼 (off 면 코드 입력만) |
 | `run_ai_explain` | off | 승인 글 다음에 AI 참고 설명 글. 켜기는 터미널 승인 필요 (끄기는 자유) |

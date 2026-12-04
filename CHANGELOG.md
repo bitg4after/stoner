@@ -6,7 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
-- Collect eligible run approvals for a configurable window and decline individual requests from the batch.
+- Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.
 
 ## [0.1.2] - 2026-12-04
 

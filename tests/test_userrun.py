@@ -1805,7 +1805,7 @@ def test_batch_window_and_single_item_denial(benv):
     deny_first = env.ch.buttons[-1][2][1][0][1]
     _, hit = press(env, deny_first, ext, now=T0 + 121)
     assert hit.run is None and row(env, a)["state"] == "canceled" and row(env, b)["state"] == "announced"
-    assert row(env, b)["expires_at"] == T0 + 90 + 7200
+    assert row(env, b)["expires_at"] == T0 + 90 + 30 * 60
 
 
 def test_batch_expires_with_first_item(benv):
