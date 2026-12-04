@@ -1784,6 +1784,25 @@ def test_dispatcher_terminal_prompt_quoted_in_handoff(conn, relay_setup):
     assert "terminal_prompt" not in query.TABLES
 
 
+def test_terminal_prompt_masks_secrets_before_storing(conn, relay_setup):
+    pid = prompt(conn, "disp", "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 후 push")
+    stored, = conn.execute("SELECT text FROM terminal_prompt WHERE id = ?", (pid,)).fetchone()
+    assert "ghp_" not in stored and "GITHUB_TOKEN=[비밀값 가림]" in stored
+    handoff(conn, "disp", f"#{pid}", body="push")
+    context = delivered_context(conn)
+    assert "ghp_" not in context and "[비밀값 가림]" in context
+
+
+def test_terminal_prompt_kept_three_days(conn, relay_setup):
+    day = 86400
+    assert guard.PROMPT_KEEP_SEC == 3 * day
+    old = prompt(conn, "disp", "오래된 입력", now=45.0)
+    recent = prompt(conn, "disp", "최근 입력", now=45.0 + 2 * day)
+    prompt(conn, "disp", "새 입력", now=46.0 + 3 * day)
+    ids = {r[0] for r in conn.execute("SELECT id FROM terminal_prompt")}
+    assert old not in ids and recent in ids
+
+
 def test_terminal_prompt_mark_only_when_verified(conn, relay_setup):
     pid = prompt(conn, "disp", "진짜 입력")
     start_session("w5")

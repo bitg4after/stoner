@@ -739,14 +739,14 @@ def _typed_by_user(conn, session_id: str, prompt, now: float) -> bool:
                             (sid, now - TYPED_SEC)).fetchone()
 
 
-PROMPT_KEEP_SEC = 30 * 86400
+PROMPT_KEEP_SEC = 3 * 86400
 
 
 def record_prompt(conn, session_id: str, prompt, now: float) -> str | None:
     """UserPromptSubmit: dispatcher 터미널에 사용자가 직접 입력한 프롬프트를 기록하고 그 ID (아니면 None).
     hook 이 받은 입력만 기록 — dispatcher 가 handoff 에 --ref '#<ID>' 로 붙이면 받는 세션에 원문이 보임
-    (mailbox.verified_terminal_request)."""
-    from stoner import mailbox
+    (mailbox.verified_terminal_request). 원문이 다른 세션 컨텍스트로 퍼지므로 비밀값 모양은 가린 뒤 저장 (runask.mask)."""
+    from stoner import mailbox, runask
     if not isinstance(prompt, str) or not prompt.strip() or not mailbox.is_dispatcher(conn, session_id):
         return None
     sid = store.resolve_session(conn, session_id)
@@ -754,7 +754,8 @@ def record_prompt(conn, session_id: str, prompt, now: float) -> str | None:
         return None
     conn.execute("DELETE FROM terminal_prompt WHERE at < ?", (now - PROMPT_KEEP_SEC,))
     pid = secrets.token_hex(4)
-    conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES (?, ?, ?, ?)", (pid, sid, prompt, now))
+    conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES (?, ?, ?, ?)",
+                 (pid, sid, runask.mask(prompt), now))
     return pid
 
 
