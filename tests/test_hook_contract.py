@@ -163,6 +163,21 @@ def test_session_start_tells_update_once_a_day(env):
     assert r.stdout == ""
 
 
+def test_session_start_suggests_weekly_report_once(env):
+    """주간 report 권유: 정한 요일·시각이 지난 첫 세션 시작 때 한 번. Rust 는 다음 확인 시각이 지났으면 Python 에 넘김."""
+    env, db, wt = env
+    env = {k: v for k, v in env.items() if k != "STONER_NO_REPORT_NUDGE"}
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "report_nudge_day", ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[time.localtime().tm_wday])
+    conn.close()
+    r = run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert "stoner report weekly --prev" in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert int(rows(db, "SELECT value FROM setting WHERE key = 'report_nudge_next_at'")[0][0]) > time.time() + 6 * 86400
+    r = run_hook(env, {"session_id": "s2", "hook_event_name": "SessionStart", "cwd": str(wt)})
+    assert r.stdout == ""                                   # 이번 주는 한 번만
+
+
 def test_no_record_env_skips_everything(env):
     env, db, wt = env
     r = run_hook({**env, "STONER_NO_RECORD": "1"}, {"session_id": "z1", "hook_event_name": "SessionStart", "cwd": str(wt)})

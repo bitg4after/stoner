@@ -1029,6 +1029,9 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
         out = out or str(store.data_dir() / "reports" / "{kind}-{date}.html")
     conn = store.connect()
     start, end, label = period(kind, day, prev)
+    if kind == "weekly":  # 주간 report 권유(nudge)가 이번 주에 다시 권하지 않게
+        from stoner import nudge
+        nudge.mark_made(conn, start)
     if view == "work":
         from stoner import worklog
         now = time.time()

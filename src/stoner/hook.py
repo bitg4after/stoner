@@ -188,6 +188,16 @@ def _update_notice(conn, now: float) -> str | None:
     return shared.text("hook.update", n=behind)
 
 
+def _report_nudge(conn, now: float) -> str | None:
+    """주간 report 권유 (nudge.weekly). 다음 확인 시각 전에는 모듈도 불러오지 않음 (hot path).
+    Rust hook 도 같은 시각만 보고, 지났거나 비었으면 여기로 넘김."""
+    next_at = store.get_setting(conn, "report_nudge_next_at", "")
+    if next_at.isdigit() and now < int(next_at):
+        return None
+    from stoner import nudge
+    return nudge.weekly(conn, now)
+
+
 # 턴이 끝난 이벤트 → agent_session.turn_ended_at (lanes.py). native/src/bin/hook.rs TURN_END_EVENTS 와 같음
 TURN_END_EVENTS = ("Stop", "SessionEnd")
 # waittab.CLEAR_EVENTS 와 같음 (native/src/bin/hook.rs WAIT_CLEAR_EVENTS 도)
@@ -279,6 +289,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             context.append(shared.text("hook.codex_session", session_id=session_id))
         if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (notice := _update_notice(conn, now)):
             context.append(notice)
+        if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (nudge := _report_nudge(conn, now)):
+            context.append(nudge)
         if event in INJECT_EVENTS.get(agent, ()):
             with timing.measure("mailbox"):
                 if _may_have_mail(conn, session_id, now) and (mail := _deliver_mail(conn, session_id, now)):

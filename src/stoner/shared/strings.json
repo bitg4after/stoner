@@ -230,6 +230,10 @@
     "ko": "[stoner] stoner 업데이트 있음 (변경 {n}개). 사용자에게 알리고, 받으려면 사용자가 `stoner update` 를 직접 실행하도록 안내할 것",
     "en": "[stoner] stoner update available ({n} changes). Tell the user; to get it, they run `stoner update` themselves"
   },
+  "hook.report_nudge": {
+    "ko": "[stoner] 지난주 report 만들어 볼까요? `stoner report weekly --prev --open`. 사용자에게 한 줄로 권하기만 하고 만들지는 사용자가 정하게 할 것 (끄기: `stoner config set report_nudge off`)",
+    "en": "[stoner] Make last week's report? `stoner report weekly --prev --open`. Suggest it to the user in one line; they decide whether to make it (turn off: `stoner config set report_nudge off`)"
+  },
   "hook.codex_session": {
     "ko": "[stoner] 이 세션 ID: {session_id} (stoner MCP 도구의 session, CLI 의 --from·--session 으로 넘길 것)"
   },

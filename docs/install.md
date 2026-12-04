@@ -196,6 +196,7 @@ Run `stoner doctor` at any time to check again.
 
 View settings with `stoner config` and change them with `stoner config set KEY VALUE` (`root`, `jira_url`, `slack_webhook`, `summarizer`, `lang`, `report_palette`).
 The report HTML picks one of 20 color palettes at random each time; pin one with `stoner config set report_palette sage` (or `tokyonight`, `whitegithub`, …).
+Weekly report reminder: on Mondays, the first agent session that starts gets one line suggesting `stoner report weekly --prev --open`, and the agent passes it on to you. It never makes the report itself. Nothing is shown if last week's report was already made, if `install-schedule --report weekly` is registered, or on any other day. Turn it off with `stoner config set report_nudge off`; change the day and time with `report_nudge_day` (`mon`–`sun`) and `report_nudge_at` (`HH:MM`, shown at the first session start after that time; default `00:00`).
 Output is Korean by default; set `stoner config set lang en` (or `STONER_LANG=en`) for English.
 
 ## cmux socket password (Keychain)
@@ -240,7 +241,7 @@ Three things that stay up or run often in every agent session are handled in Rus
 
 | Binary | Replaces | Handled in Rust | Passed to Python |
 |---|---|---|---|
-| `stoner-hook` | `stoner hook <agent>` (every tool call) | recording an already-known session, created PRs, dropping the waiter, injecting pending messages | first record (finds the agent pid and version with ps), reviving an ended session, unexpected input |
+| `stoner-hook` | `stoner hook <agent>` (every tool call) | recording an already-known session, created PRs, dropping the waiter, injecting pending messages | first record (finds the agent pid and version with ps), reviving an ended session, the weekly report reminder check (only once its next check time has passed, about once a week), unexpected input |
 | `stoner-wait` | `stoner hook-wait claude` (starts at Claude Stop and waits up to 7 days) | the whole wait and wake | unexpected arguments or environment values |
 | `stoner-mcp` | `stoner mcp` (one per session) | initialize, tools/list, `inbox`, `ack`, `memo`, `memos`, `memo_edit`, `memo_done`, and `send` when no live non-Claude session exists | `who` (session liveness is decided in Python only), `status`, `report`, `search` (reads and updates the conversation search index), `bug_draft`, `send` that has to notify non-Claude sessions, error paths (missing memo, unknown tool, …) |
 
