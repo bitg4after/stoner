@@ -1000,3 +1000,161 @@ def test_english_table_headers_keep_their_capitalized_translation(monkeypatch):
     # 같은 한국어 키가 사전에 두 번 있으면 뒤 값이 앞 값을 덮어 머리글이 'work'·'text' 로 나왔음
     monkeypatch.setenv("STONER_LANG", "en")
     assert [top.t(k) for k in ("시각", "작업", "내용")] == ["Time", "Work", "Text"]
+
+
+@pytest.mark.parametrize(("lang", "pending", "expired"), [
+    ("ko", "대기", "만료"), ("en", "pending", "expired"),
+])
+@pytest.mark.parametrize("style", ["badge", "panel", "table"])
+def test_message_status_and_body_fit_narrow_list(db, monkeypatch, lang, pending, expired, style):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        reply = mailbox.send(conn, kind="reply", sender="worker", to_type="session", to_value="reviewer",
+                             subject=" ", body="\n  배포 로그 확인\nsecond line", reply_to=mid, now=now)
+        old = mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="reviewer",
+                           body="Old message", now=now - 1)
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now - 0.1, old))
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 5
+    app.style = style
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    reply_row = next((screen.line(y) for y in range(22) if "배포 로그" in screen.line(y)), "")
+    assert pending in reply_row and reply_row.index(pending) < reply_row.index("배포 로그")
+    assert expired in next(screen.line(y) for y in range(22) if "Old message" in screen.line(y))
+    assert app.selected().ref == reply
+    app.handle(10, 22)
+    app.draw(screen)
+    assert app.detail[3] == reply and "second line" in text(app.detail[1])
+
+
+def test_message_keeps_selected_id_after_refresh_and_bounds_after_removal(db):
+    conn, mid = db
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 5
+    app.cursor[5] = next(i for i, item in enumerate(app.sections[5].items) if item.ref == mid)
+    with conn:
+        mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="reviewer",
+                     body="New message", now=time.time())
+    app.reload()
+    assert app.selected().ref == mid
+    app.handle(10, 22)
+    with conn:
+        conn.execute("DELETE FROM message WHERE id = ?", (mid,))
+    app.reload()
+    app.handle(27, 22)
+    assert app.selected().ref and app.selected().ref != mid
+
+
+@pytest.mark.parametrize(("lang", "change", "system"), [
+    ("ko", "변경", "시스템"), ("en", "Change", "System"),
+])
+def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, lang, change, system):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        conn.executemany(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, source) VALUES (?, ?, ?, ?, ?)",
+            [(390, "DP-1", "jira_status_changed", "Jira open → closed", "sync"),
+             (399, None, "user_run", "Scheduled sync finished", "listen"),
+             (399, None, "user_run", "Scheduled sync finished", "listen"),
+             (400, "DP-1", "pr_merged", "Hidden first sync", "backfill")],
+        )
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 4
+    events = app.sections[4].items
+    assert events[0].text.startswith(change) and "Jira open" in events[0].text
+    assert events[-1].text.startswith(system) and events[-2].ref != events[-1].ref
+    assert "Hidden first sync" not in text(events)
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    assert any("Jira open" in screen.line(y) for y in range(22))
+    source = app.selected().ref
+    app.handle(10, 22)
+    assert app.detail[2:] == ("event", source) and "Jira open → closed" in text(app.detail[1])
+    app.handle(10, 22)
+    assert app.detail[2:] == ("unit", "DP-1")
+    app.handle(27, 22)
+    assert app.detail[2:] == ("event", source)
+    app.handle(27, 22)
+    assert app.selected().ref == source
+    app.handle(ord("f"), 22)
+    assert all(item.text.startswith(change) for item in app.sections[4].items)
+    app.handle(ord("f"), 22)
+    assert [item.text.startswith(system) for item in app.sections[4].items] == [True, True]
+    app.handle(10, 22)
+    assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
+    assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
+
+
+@pytest.mark.parametrize(("lang", "expired", "approved", "done"), [
+    ("ko", "만료", "승인", "완료"), ("en", "expired", "Approval", "done"),
+])
+def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired, approved, done):
+    from stoner import memo
+
+    conn, source = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        approved_id = conn.execute(
+            "INSERT INTO memo (body, created_at, kind, source, until_at) VALUES (?, ?, ?, ?, ?)",
+            ("Release review", now, "approved", source, now - 20),
+        ).lastrowid
+        closed = memo.add(conn, "[완료 기록] 배포 기록", now - 10)
+        memo.done(conn, closed, now)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 6
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    preview = next((screen.line(y) for y in range(22) if "Release" in screen.line(y)), "")
+    assert expired in preview and approved in preview
+    app.handle(curses.KEY_DOWN, 22)
+    app.handle(10, 22)
+    assert app.detail[3] == str(approved_id)
+    assert source in text(app.detail[1]) and expired in text(app.detail[1])
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, approved_id).done_at is not None
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, approved_id).done_at is not None and app.message
+    app.draw(screen)
+    assert app.message in screen.line(21)
+    app.handle(27, 22)
+    app.handle(ord("f"), 22)
+    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(closed), str(approved_id)}
+    assert any(it.text.startswith(done) for it in app.sections[6].items)
+
+
+def test_memo_search_full_body_unicode_and_literal_punctuation(db):
+    from stoner import memo
+
+    conn, _ = db
+    found = memo.add(conn, "검색 결과\n한국어 100%")
+    memo.add(conn, "다른 검색\n한국어 100x")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 6
+    app.handle(ord("/"), 22)
+    screen = FakeScreen(22, 48)
+    app.draw(screen)
+    assert any("메모 검색" in screen.line(y) for y in range(22))
+    for char in "한국어 100%x":
+        app.compose_key(char)
+    app.compose_key("\x7f")
+    app.compose_key("\r")
+    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(found)}
+    assert app.selected().ref == str(found)
+    app.handle(ord("/"), 22)
+    app.compose_key("x")
+    app.compose_key("\x1b")
+    assert app.memo_query == "한국어 100%"
+    app.handle(ord("/"), 22)
+    app.compose_key("\x15")
+    app.compose_key("\r")
+    assert len([it for it in app.sections[6].items if it.kind == "memo"]) == 2

@@ -37,6 +37,19 @@ _EN = {
     "맡은 세션 없음": "no owner session", "f 거르기": "f filter", "t 태그": "t tag",
     "태그        {tags}": "tags        {tags}",
     "살아 있는 세션 {n}": "Live sessions {n}", "작업 (● 활성 세션) {n}": "Work (● live session) {n}",
+    "완료": "done", "승인": "Approval", "완료 기록": "Record", "기록": "Note", "대기 작업": "Pending",
+    "완료만": "Done only", "모든 상태": "All states", "상태·종류": "State · Kind",
+    "승인 근거 {source}": "Approval source {source}", "만료 시각 {date}": "Expires {date}",
+    "만료됨 {date}": "expired {date}", "기한 기록 없음": "No expiry recorded",
+    "메모 검색": "Search memos", "본문에서 찾을 단어": "Find text in memo bodies",
+    "메모 검색 취소": "Memo search cancelled", "/ 검색": "/ search", "f 상태": "f state",
+    "새 승인 근거가 필요합니다": "New approval source needed",
+    "Enter 검색": "Enter search", "검색": "search", "검색 결과 없음": "No matching memos",
+    "만료": "expired", "확인 {n}/{total}": "ack {n}/{total}", "전달 {n}": "sent {n}",
+    "보낸 쪽 → 받는 쪽": "From → To", "제목 없음": "Untitled",
+    "변경": "Change", "시스템": "System", "변경만": "Changes", "시스템만": "System",
+    "이벤트 #{ref}": "Event #{ref}", "출처 {source} · 종류 {kind}": "Source {source} · type {kind}",
+    "→/Enter 작업 {unit} 열기": "→/Enter open work {unit}", "→/Enter 작업 상세": "→/Enter work details",
     "최근 이벤트": "Recent events", "메시지": "Messages",
     "없음 (첫 sync 는 backfill 이라 표시 안 함)": "none (the first sync is a backfill and is hidden)",
     "세션 {n} ({agents})": "sessions {n} ({agents})", "작업 {n}개": "work {n}",
@@ -455,6 +468,7 @@ class Section:
     selectable: bool = True
     tab: str = ""  # 왼쪽 탭에 표시할 짧은 이름
     headers: list[str] | None = None  # 표 스타일의 열 머리글
+    priority_columns: bool = False  # 상태와 본문을 우선하고 보조 열은 공간이 남을 때 표시
     meta: dict = field(default_factory=dict)  # 요약 구역의 숫자들 (상단 배너용)
 
 
@@ -615,7 +629,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
 
 def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
           settings_page: str | None = None, task_filter: str | None = None,
-          task_tag: str | None = None) -> list[Section]:
+          task_tag: str | None = None, event_filter: bool | None = None,
+          memo_filter: str = "open", memo_query: str = "") -> list[Section]:
     """목록 화면 구역들. curses 와 --once 출력이 공유."""
     limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
     root = root.rstrip("/") + "/"
@@ -677,32 +692,10 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
             (" ".join(prs[u][-4:]) or "-", "muted"),
         ], "unit", u, bold=live_mark))
 
-    events = conn.execute("SELECT ts, work_unit_id, summary FROM event_log WHERE source != 'backfill' "
-                          "ORDER BY ts DESC LIMIT ?", (limits["이벤트"],)).fetchall()
-    event_items = [cell_item([
-        (time.strftime('%m-%d %H:%M', time.localtime(ts)), "time"),
-        ((uid or '-').removeprefix('untracked:').removeprefix(root), "accent"), (i18n.tr(summary), ""),
-    ], "unit" if uid in units else None, uid) for ts, uid, summary in events]
+    events = event_section(conn, root, limits["이벤트"], event_filter)
+    msg_items = message_items(conn, now, limits["메시지"])
 
-    msgs = conn.execute(
-        "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.to_type, m.to_value, m.subject, "
-        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
-        "GROUP BY m.id ORDER BY m.created_at DESC LIMIT ?", (limits["메시지"],)).fetchall()
-    msg_items = []
-    for mid, ts, kind, state, sender, to_type, to_value, subject, delivered, acked in msgs:
-        to = to_type + (f":{to_value[:8] if to_type == 'session' else to_value}" if to_value else "")
-        status = t("대기") if not delivered else t("전달{n}", n=delivered) + (t("/확인{n}", n=acked) if acked else "")
-        msg_items.append(cell_item([
-            (time.strftime('%H:%M', time.localtime(ts)), "time"), (f"#{mid}", "id"),
-            (f"{kind}/{state}", f"msg:{kind}"), (sender[:8], "muted"), (f"→ {to}", ""),
-            (status, "ok" if delivered else "warn"), (subject or "", ""),
-        ], "message", mid))
-
-    session_titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
-    memo_items = [cell_item([(report.ago(m.created_at, now), "time"), (f"#{m.id}", "id"),
-                             (_memo_unit(m, root), "accent"), (_memo_title(m), ""),
-                             (memo_source(m, session_titles), "muted")], "memo", str(m.id))
-                  for m in memo.find(conn, limit=limits.get("메모", 50))]
+    memos = memo_section(conn, now, root, limits.get("메모", 50), memo_filter, memo_query)
 
     tiers_all = defaultdict(int)
     for u in units:
@@ -741,14 +734,130 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
                 headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")]),
         Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
                 headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"]),
-        Section(t("최근 이벤트"), event_items or [Item(t("없음 (첫 sync 는 backfill 이라 표시 안 함)"))],
-                tab=t("이벤트"), headers=[t("시각"), t("작업"), t("내용")]),
+        events,
         Section(t("메시지"), msg_items or none, tab=t("메시지 {n}", n=len(msg_items)),
-                headers=[t("시각"), t("ID"), t("종류"), t("보낸 쪽"), t("받는 쪽"), t("전달"), t("제목")]),
-        Section(t("메모"), [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")] + memo_items,
-                tab=t("메모 {n}", n=len(memo_items)), headers=[t("시각"), t("ID"), t("작업"), t("내용"), t("남긴 곳")]),
+                headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("시각"), t("종류")],
+                priority_columns=True),
+        memos,
         settings_section(conn, settings_page),
     ]
+
+
+WORK_CHANGE_EVENTS = ("jira_status_changed", "pr_opened", "pr_merged", "pr_closed", "pr_state_changed",
+                      "worktree_removed", "worktree_gc")
+EVENT_FILTERS = (None, True, False)
+
+
+def event_section(conn, root: str, limit: int, event_filter: bool | None) -> Section:
+    placeholders = ", ".join("?" for _ in WORK_CHANGE_EVENTS)
+    rows = conn.execute(
+        f"""WITH classified AS (
+            SELECT id, ts, work_unit_id, summary, kind IN ({placeholders}) AS is_change
+            FROM event_log WHERE source != 'backfill'
+        ), recent AS (
+            SELECT * FROM classified WHERE ? IS NULL OR is_change = ?
+            ORDER BY ts DESC, id DESC LIMIT ?
+        )
+        SELECT * FROM recent ORDER BY is_change DESC, ts DESC, id DESC""",
+        (*WORK_CHANGE_EVENTS, event_filter, event_filter, limit),
+    )
+    items = [cell_item([
+        (t("변경") if changed else t("시스템"), "accent" if changed else "muted"),
+        (i18n.tr(summary), ""),
+        ((uid or "-").removeprefix("untracked:").removeprefix(root), "accent"),
+        (time.strftime("%m-%d %H:%M", time.localtime(ts)), "time"),
+    ], "event", str(eid)) for eid, ts, uid, summary, changed in rows]
+    title = t("최근 이벤트")
+    if event_filter is not None:
+        title += " · " + t("변경만" if event_filter else "시스템만")
+    return Section(title, items or [Item(t("없음"))], tab=t("이벤트"), priority_columns=True,
+                   headers=[t("종류"), t("내용"), t("작업"), t("시각")], meta={"events": True})
+
+
+def event_detail(conn, ref: str, root: str, cols: int) -> tuple[str, list]:
+    title = t("이벤트 #{ref}", ref=ref)
+    row = conn.execute(
+        "SELECT e.ts, e.kind, e.summary, e.source, u.id FROM event_log e "
+        "LEFT JOIN work_unit u ON u.id = e.work_unit_id WHERE e.id = ?", (ref,),
+    ).fetchone()
+    if not row:
+        return title, [t("기록 없음")]
+    ts, kind, summary, source, uid = row
+    lines = []
+    if uid:
+        name = uid.removeprefix("untracked:").removeprefix(root)
+        lines.append(Item(t("→/Enter 작업 {unit} 열기", unit=name), "open_unit", uid))
+    lines += [heading(t("내용")), *memo.wrap(i18n.tr(summary), cols), "",
+              time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
+              t("출처 {source} · 종류 {kind}", source=source, kind=kind)]
+    return title, lines
+
+
+def message_title(subject: str | None, body: str) -> str:
+    for text in (subject or "", body):
+        for line in text.splitlines():
+            if title := " ".join(line.split()):
+                return title
+    return t("제목 없음")
+
+
+def message_items(conn, now: float, limit: int) -> list[Item]:
+    rows = conn.execute(
+        "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.body, m.expires_at, "
+        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
+        "GROUP BY m.id ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,))
+    items = []
+    for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked in rows:
+        to = to_value or to_type
+        if to_type == "session":
+            to = to[:8]
+        if acked:
+            status, role = t("확인 {n}/{total}", n=acked, total=delivered), "ok"
+        elif delivered:
+            status, role = t("전달 {n}", n=delivered), "accent"
+        elif expires is not None and expires <= now:
+            status, role = t("만료"), "muted"
+        else:
+            status, role = t("대기"), "warn"
+        items.append(cell_item([
+            (status, role), (message_title(subject, body), ""),
+            (f"{mailbox.display_sender(sender)[:12]} → {to}", "muted"),
+            (time.strftime("%H:%M", time.localtime(ts)), "time"), (kind, f"msg:{kind}"),
+        ], "message", mid))
+    return items
+
+
+MEMO_FILTERS = ("open", "done", "all")
+MEMO_KINDS = {"approved": "승인", "pending": "대기 작업", "done": "완료 기록", "note": "기록"}
+
+
+def memo_section(conn, now: float, root: str, limit: int, state: str, query: str) -> Section:
+    titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
+    rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
+                     query=query, literal_query=True, limit=limit)
+    items = [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
+    for m in rows:
+        if m.done_at is not None:
+            status, role = t("완료"), "muted"
+        elif m.kind == "approved" and m.expired(now):
+            status, role = t("만료"), "warn"
+        else:
+            status, role = t("열림"), "accent"
+        items.append(cell_item([
+            (f"{status} {t(MEMO_KINDS.get(m.kind, m.kind))}", role), (_memo_title(m), ""),
+            (_memo_unit(m, root), "accent"), (f"#{m.id}", "id"),
+            (report.ago(m.created_at, now), "time"), (memo_source(m, titles), "muted"),
+        ], "memo", str(m.id)))
+    if not rows:
+        items.append(Item(t("검색 결과 없음" if query else "없음")))
+    title = t("메모")
+    if state != "open":
+        title += " · " + t("완료만" if state == "done" else "모든 상태")
+    if query:
+        title += f" · /{query}"
+    return Section(title, items, tab=t("메모 {n}", n=len(rows)), priority_columns=True,
+                   headers=[t("상태·종류"), t("내용"), t("작업"), t("ID"), t("시각"), t("남긴 곳")],
+                   meta={"memos": True})
 
 
 def memo_source(m, titles: dict[str, str]) -> str:
@@ -972,16 +1081,18 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             lines += ["", heading(t("이 세션이 남긴 메모 {n}", n=len(memos)))] + memo_lines(memos, now)
         lines += ["", heading(t("메시지 (받음·보냄)  — Enter 로 이 세션에 보내기"), "compose", ref)]
         rows = conn.execute(
-            "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.subject, d.adapter FROM message m "
+            "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.subject, m.body, d.adapter FROM message m "
             "LEFT JOIN delivery d ON d.message_id = m.id AND d.session_id = ? "
             "WHERE d.session_id IS NOT NULL OR m.sender = ? ORDER BY m.created_at DESC LIMIT 30", (ref, ref)).fetchall()
-        for mid, ts, mkind, state, sender, subject, adapter in rows:
+        for mid, ts, mkind, state, sender, subject, body, adapter in rows:
             direction = t("보냄") if sender == ref else t("받음({adapter})", adapter=adapter)
             lines.append(Item(f"  {time.strftime('%m-%d %H:%M', time.localtime(ts))} #{mid} {mkind}/{state} "
-                              f"{direction}  {subject or ''}", "compose", ref))
+                              f"{direction}  {message_title(subject, body)}", "compose", ref))
         if not rows:
             lines.append(Item(t("  없음"), "compose", ref))
         return t("세션 {ref} · {agent}", ref=ref[:8], agent=agent), lines
+    if kind == "event":
+        return event_detail(conn, ref, root, cols)
     if kind == "message":
         row = conn.execute("SELECT kind, state, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, "
                            "priority, created_at, expires_at FROM message WHERE id = ?", (ref,)).fetchone()
@@ -996,7 +1107,7 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
               expires=time.strftime('%m-%d %H:%M', time.localtime(expires)) if expires else '-'),
             "", t("제목: {subject}", subject=subject or "-"), "",
         ]
-        lines += body.splitlines()
+        lines += [line for raw in body.splitlines() for line in memo.wrap(raw, cols)]
         if json.loads(refs or "[]"):
             lines += ["", heading("refs:")] + [f"  {r}" for r in json.loads(refs)]
         lines += ["", heading(t("전달"))]
@@ -1016,9 +1127,21 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         if not m:
             return t("메모 #{ref}", ref=ref), [t("기록 없음")]
         state = t("끝남 {ago}", ago=report.ago(m.done_at, now)) if m.done_at else t("열림")
-        lines = [t("#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림", id=m.id, state=state, ago=report.ago(m.created_at, now)),
-                 t("작업        {unit}", unit=_memo_unit(m, root)),
-                 t("worktree    {path}", path=(m.path or "-").removeprefix(root))]
+        lines = [
+            t("#{id}  {state}  ·  남김 {ago}  — e 고치기 · x 끝냄·되돌림", id=m.id, state=state,
+              ago=report.ago(m.created_at, now)),
+            f"{t('종류')} · {t(MEMO_KINDS.get(m.kind, m.kind))}",
+        ]
+        if m.kind == "approved":
+            source = f"#{m.source}" if m.source else memo.t("근거 없음")
+            lines.append(t("승인 근거 {source}", source=source))
+            if m.until is None:
+                lines.append(t("기한 기록 없음"))
+            else:
+                date = time.strftime("%Y-%m-%d %H:%M", time.localtime(m.until))
+                lines.append(t("만료됨 {date}" if m.expired(now) else "만료 시각 {date}", date=date))
+        lines += [t("작업        {unit}", unit=_memo_unit(m, root)),
+                  t("worktree    {path}", path=(m.path or "-").removeprefix(root))]
         if m.author:
             lines.append(Item(t("남긴 세션   {sid}  (Enter 로 열기)", sid=m.author), "open_session", m.author))
         else:
@@ -1225,6 +1348,29 @@ def col_widths(items: list[Item], headers: list[str] | None, style: str, w: int)
     return widths
 
 
+def priority_widths(section: Section, style: str, w: int) -> list[int] | None:
+    """Give the main text the remaining width, adding metadata while it leaves room for a preview."""
+    rows = [item.cells for item in section.items if item.cells]
+    if not rows or w < 2:
+        return None
+    def natural_width(i: int) -> int:
+        natural = max(cell_width(*row[i], style) for row in rows)
+        if style == "table":
+            natural = max(natural, width(section.headers[i]))
+        return min(32, natural)
+
+    lead = min(natural_width(0), max(1, w - 10))
+    preview = w - lead - 1
+    trailing = []
+    for i in range(2, len(section.headers)):
+        size = natural_width(i)
+        if preview - size - 1 < 24:
+            break
+        trailing.append(size)
+        preview -= size + 1
+    return [lead, preview, *trailing]
+
+
 def put_cells(stdscr, y, x, w, cells, style, widths=None, sep=" ", base=0, plain=False) -> None:
     """열 하나씩 역할 색으로 그림. 배지 스타일은 배지 역할을 칩으로. plain 이면(선택 줄) 색 없이 base 만."""
     if not cells:
@@ -1347,6 +1493,9 @@ class App:
         self.typing: str | None = None  # 운영 브랜치 이름 입력 중인 글자
         self.settings_page: str | None = None  # 설정 탭의 하위 화면 (prod = 운영 브랜치 설정)
         self.task_filter: str | None = None  # 할 일 탭에서 f 로 고른 상태 (None = 전체)
+        self.event_filter: bool | None = None
+        self.memo_filter = "open"
+        self.memo_query = ""
         self.task_tag: str | None = None  # 할 일 탭에서 t 로 고른 태그 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
@@ -1392,7 +1541,7 @@ class App:
             return False
         return True
 
-    def reload(self) -> None:
+    def reload(self, reset_cursor: bool = False) -> None:
         conn = store.connect()
         try:
             self.style = store.get_setting(conn, "tui_style", "badge")
@@ -1400,8 +1549,20 @@ class App:
             if palette != _palette:
                 apply_palette(palette)
             titles.refresh(conn)
+            previous = self.sections
             self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
-                                  task_filter=self.task_filter, task_tag=self.task_tag)
+                                  task_filter=self.task_filter, task_tag=self.task_tag, event_filter=self.event_filter,
+                                  memo_filter=self.memo_filter, memo_query=self.memo_query)
+            for index, before in enumerate(previous):
+                if not before.priority_columns or (reset_cursor and index == self.active):
+                    continue
+                old_index = min(self.cursor[index], len(before.items) - 1)
+                selected = before.items[old_index]
+                items = self.sections[index].items
+                self.cursor[index] = next(
+                    (i for i, item in enumerate(items) if item.kind == selected.kind and item.ref == selected.ref),
+                    min(old_index, len(items) - 1),
+                )
             self.pending = conn.execute(
                 "SELECT COUNT(*) FROM message m WHERE (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS "
                 "(SELECT 1 FROM delivery d WHERE d.message_id = m.id)", (time.time(),)).fetchone()[0]
@@ -1550,12 +1711,14 @@ class App:
         end = text.find("\n", pos)
         end = len(text) if end < 0 else end
         if raw in NEWLINE_SEQS:
-            text, pos = text[:pos] + "\n" + text[pos:], pos + 1
+            if c["mode"] == "memo":
+                text, pos = text[:pos] + "\n" + text[pos:], pos + 1
         elif raw in WORD_DELETE_SEQS or raw in LINE_DELETE_SEQS:
             before = (delete_word if raw in WORD_DELETE_SEQS else delete_line)(text[:pos])
             text, pos = before + text[pos:], len(before)
         elif raw in CANCEL_SEQS:
-            self.compose, self.message = None, t("메모 취소")
+            self.compose = None
+            self.message = t("메모 검색 취소" if c["mode"] == "memo_search" else "메모 취소")
             return
         elif key == curses.KEY_LEFT:
             pos = max(0, pos - 1)
@@ -1590,7 +1753,7 @@ class App:
     def compose_key(self, raw: int | str) -> None:
         """입력창이 열려 있을 때의 키. 한글을 그대로 받아야 하므로 normalize_key 를 거치지 않음."""
         c = self.compose
-        if c["mode"] == "memo":
+        if c["mode"] in {"memo", "memo_search"}:
             self.memo_key(raw)
             return
         if raw in NEWLINE_SEQS:
@@ -1615,6 +1778,13 @@ class App:
     def send_compose(self) -> None:
         c = self.compose
         text = c["text"].strip()
+        if c["mode"] == "memo_search":
+            self.memo_query, self.compose = text, None
+            self.cursor[self.active] = 0
+            self.reload(reset_cursor=True)
+            if self.sections[self.active].items[1].kind == "memo":
+                self.cursor[self.active] = 1
+            return
         if not text:
             self.message = t("빈 메모") if c["mode"] == "memo" else t("빈 메시지")
             return
@@ -1808,8 +1978,8 @@ class App:
                 self.toggle_memo(self.detail[3] if self.detail[2] == "memo" else line.ref)
             elif key == ord("e") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
-            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind == "open_session":
-                self.open_detail("session", line.ref, push=True)  # 작업 상세의 세션 줄 → 세션 상세 (← 로 복귀)
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit"):
+                self.open_detail(line.kind.removeprefix("open_"), line.ref, push=True)
             elif key in (10, 13, curses.KEY_ENTER):
                 if line and line.kind in ("pr", "session"):
                     self.go()
@@ -1882,8 +2052,18 @@ class App:
             self.toggle_memo(self.selected().ref)
         elif key == ord("e") and self.selected() and self.selected().kind == "memo":
             self.edit_memo(self.selected().ref)
-        elif key == ord("n") and self.sections[self.active].title == t("메모"):
+        elif key == ord("n") and self.sections[self.active].meta.get("memos"):
             self.new_memo(None)
+        elif key == ord("/") and self.sections[self.active].meta.get("memos"):
+            self.compose = {"text": self.memo_query, "mode": "memo_search"}
+        elif key == ord("f") and self.sections[self.active].meta.get("memos"):
+            self.memo_filter = MEMO_FILTERS[(MEMO_FILTERS.index(self.memo_filter) + 1) % len(MEMO_FILTERS)]
+            self.cursor[self.active] = 0
+            self.reload(reset_cursor=True)
+        elif key == ord("f") and self.sections[self.active].meta.get("events"):
+            self.event_filter = EVENT_FILTERS[(EVENT_FILTERS.index(self.event_filter) + 1) % len(EVENT_FILTERS)]
+            self.cursor[self.active] = 0
+            self.reload(reset_cursor=True)
         elif key == ord("f") and self.sections[self.active].meta.get("board"):
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0
@@ -1921,6 +2101,8 @@ class App:
             if m:
                 m = memo.done(conn, m.id, undo=m.done_at is not None)
                 self.message = t("메모 #{id} 끝냄", id=m.id) if m.done_at else t("메모 #{id} 되돌림", id=m.id)
+        except ValueError:
+            self.message = t("새 승인 근거가 필요합니다")
         finally:
             conn.close()
         self.reload()
@@ -1928,6 +2110,8 @@ class App:
     # ---------- 그리기 ----------
 
     def keys_hint(self) -> list[str]:
+        if self.compose and self.compose["mode"] == "memo_search":
+            return [t("Enter 검색"), t("Esc 취소")]
         if self.compose and self.compose["mode"] == "memo":
             return [t("Enter 저장"), t("Shift+Enter 줄바꿈"), t("←→↑↓ 이동"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"), t("Esc 취소")]
         if self.compose:
@@ -1937,6 +2121,7 @@ class App:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
                      "session": [t("Enter/g 세션 이동"), t("c ID 복사")],
+                     "open_unit": [t("→/Enter 작업 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
                      "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
@@ -1955,10 +2140,11 @@ class App:
         if self.editing:
             extra = [t("i 브랜치 이름 입력")] if self.editing.startswith("prod:") else []
             return [t("←→ 값 바꾸기"), *extra, t("Enter/Esc 완료"), t("q 종료")]
-        if item and item.kind == "memo_new":
-            return [t("← 탭으로"), t("↑↓ 선택"), t("Enter/n 새 메모"), t("q 종료")]
-        if item and item.kind == "memo":
-            return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("e 고치기"), t("x 끝냄"), t("n 새 메모"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("events"):
+            return [t("f 거르기"), t("→/Enter 상세"), t("↑↓ 이동"), t("← 탭으로"), t("r 갱신"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("memos"):
+            extra = [t("→/Enter 상세"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
+            return [t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("← 탭으로"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
             return [t("← 탭으로"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"), t("t 태그"),
                     t("r 갱신"), t("q 종료")]
@@ -2028,13 +2214,13 @@ class App:
         if self.detail:
             if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
                 self.detail_w = w
-                if self.detail[2] == "memo":
+                if self.detail[2] in {"memo", "message", "event"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:
             self.draw_list(stdscr, y0, x0, h, w)
         cursor = None
-        if self.compose and self.compose["mode"] == "memo":
+        if self.compose and self.compose["mode"] in {"memo", "memo_search"}:
             cursor = self.draw_letterbox(stdscr, rows, cols)
         elif self.compose:
             cursor = self.draw_compose(stdscr, rows, cols)
@@ -2049,7 +2235,8 @@ class App:
 
     def draw_list(self, stdscr, y0, x0, h, w) -> None:
         sec = self.sections[self.active]
-        widths = col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w)
+        widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
+                  col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w))
         if self.style == "table" and sec.headers and widths:
             put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
             put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)
@@ -2089,7 +2276,8 @@ class App:
     def draw_letterbox(self, stdscr, rows, cols) -> tuple[int, int]:
         """메모 입력 상자: 화면 가운데에 뜬 카드. 머리(배지·대상 작업) / 본문(첫 줄 굵게, 긴 줄은 접음) / 바닥(키 안내·글자 수)."""
         c = self.compose
-        bw, bh = max(30, min(cols - 6, 92)), max(9, min(rows - 4, 20))
+        searching = c["mode"] == "memo_search"
+        bw, bh = max(30, min(cols - 6, 92)), 9 if searching else max(9, min(rows - 4, 20))
         x0, y0 = (cols - bw) // 2, max(1, (rows - bh) // 2)
         pad_x = 3
         inner_w, body_top, body_h = bw - 2 - pad_x * 2, y0 + 4, bh - 7
@@ -2111,10 +2299,15 @@ class App:
         put(stdscr, y0 + bh - 1, x0, "╰" + "─" * inside + "╯", edge, bw)
         # 머리: ✎ 새 메모 배지 + 대상 작업(키 · 제목)
         x = x0 + 1 + pad_x
-        badge = f" ✎ {t('메모 #{id} 수정', id=c['edit'])} " if c.get("edit") else f" ✎ {t('새 메모')} "
+        if searching:
+            badge = f" / {t('메모 검색')} "
+        elif c.get("edit"):
+            badge = f" ✎ {t('메모 #{id} 수정', id=c['edit'])} "
+        else:
+            badge = f" ✎ {t('새 메모')} "
         put(stdscr, y0 + 1, x, badge, chip_attr("badge"), inner_w)
         x += width(badge) + 2
-        unit = c["unit"]
+        unit = c.get("unit")
         if unit:
             conn = store.connect()
             try:
@@ -2125,7 +2318,7 @@ class App:
             x = put(stdscr, y0 + 1, x, key, surface_attr("accent", bold=True), x0 + 1 + pad_x + inner_w - x)
             if row_ and row_[0]:
                 put(stdscr, y0 + 1, x + 2, row_[0], surface_attr("muted"), x0 + 1 + pad_x + inner_w - x - 2)
-        else:
+        elif not searching:
             put(stdscr, y0 + 1, x, t("작업에 붙이지 않은 메모"), surface_attr("muted"), x0 + 1 + pad_x + inner_w - x)
         put(stdscr, y0 + 2, x0 + 1 + pad_x, "─" * inner_w, surface_attr("muted"), inner_w)
         # 본문
@@ -2136,15 +2329,18 @@ class App:
                 content, is_title = vis[n]
                 put(stdscr, body_top + k, bx, content, surface_attr(bold=is_title), inner_w)
         if not text:
-            put(stdscr, body_top, bx, t("첫 줄은 목록에 보이는 제목, 그 아래에 자세한 내용"), surface_attr("muted"), inner_w)
+            prompt = t("본문에서 찾을 단어" if searching else "첫 줄은 목록에 보이는 제목, 그 아래에 자세한 내용")
+            put(stdscr, body_top, bx, prompt, surface_attr("muted"), inner_w)
         if scroll:
             put(stdscr, body_top - 1, bx + inner_w - 3, "▲", surface_attr("muted"), 3)
         # 바닥: 키 안내 (키는 강조, 설명은 흐리게) + 글자 수
         fy = y0 + bh - 2
         x = bx
-        for key, desc in (("⏎", t("저장")), ("⇧⏎", t("줄바꿈")), ("←→↑↓", t("이동")), ("esc", t("취소"))):
+        hints = ([("⏎", "검색"), ("esc", "취소")] if searching else
+                 [("⏎", "저장"), ("⇧⏎", "줄바꿈"), ("←→↑↓", "이동"), ("esc", "취소")])
+        for key, desc in hints:
             x = put(stdscr, fy, x, key, surface_attr("key", bold=True), bx + inner_w - x)
-            x = put(stdscr, fy, x, f" {desc}   ", surface_attr("muted"), bx + inner_w - x)
+            x = put(stdscr, fy, x, f" {t(desc)}   ", surface_attr("muted"), bx + inner_w - x)
         count = t("{n}자", n=len(text))
         put(stdscr, fy, bx + inner_w - width(count), count, surface_attr("muted"), width(count))
         return body_top + cur[0] - scroll, bx + cur[1]
@@ -2169,16 +2365,22 @@ class App:
         """키 안내: 키는 강조색, 설명은 보통 글자. 오른쪽에 시각·sync 상태·최근 동작 결과."""
         put(stdscr, y, 0, " " * (cols - 1), curses.A_NORMAL, cols - 1)
         x = 1
+        is_memo_view = self.detail[2] == "memo" if self.detail else self.sections[self.active].meta.get("memos")
+        if self.message and is_memo_view:
+            x = put(stdscr, y, x, self.message + "  ", role_attr("warn"), cols - 1 - x)
+            message = ""
+        else:
+            message = self.message
         for hint in self.keys_hint():
             key, _, desc = hint.partition(" ")
             x = put(stdscr, y, x, key, role_attr("key"), cols - 1 - x)
             x = put(stdscr, y, x, f" {desc}  ", role_attr("muted"), cols - 1 - x)
         sync_state = f"  {t('sync 중…')}" if self.syncing and self.syncing.poll() is None else ""
         right = f"{time.strftime('%H:%M:%S', time.localtime(self.last))}{sync_state}"
-        if self.message:
-            right = f"{self.message}  {right}"
+        if message:
+            right = f"{message}  {right}"
         rx = max(x, cols - 1 - width(right))
-        put(stdscr, y, rx, right, role_attr("warn") if self.message else role_attr("muted"), cols - 1 - rx)
+        put(stdscr, y, rx, right, role_attr("warn") if message else role_attr("muted"), cols - 1 - rx)
 
     def read_escape(self, stdscr) -> str:
         """Esc 뒤에 바로 이어 들어온 문자를 모아 키 시퀀스 하나로. curses 가 모르는 시퀀스는 한 글자씩 오기 때문."""
