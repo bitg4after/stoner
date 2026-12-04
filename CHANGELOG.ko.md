@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 ### 추가
+- 주간 report 권유: 월요일에 처음 시작하는 에이전트 세션에 지난주 report(`stoner report weekly --prev --open`)를 권하는 한 줄을 넣고, 에이전트가 사용자에게 전함. report 를 직접 만들지는 않고, 지난주 report 를 이미 만들었거나 `install-schedule --report weekly` 를 등록했거나 그 주에 이미 알렸으면 안 보냄. 기본 켬, `stoner config set report_nudge off` 로 끄고 `report_nudge_day`(`mon`~`sun`)·`report_nudge_at`(`HH:MM`)로 때를 바꿈. Rust hook 은 다음 확인 시각만 보고, 지났을 때 확인을 Python 에 넘김
 - Codex 승인 창 줄이기: setup 이 `sandbox_mode = "workspace-write"`·`approval_policy = "on-request"` 를 함께 제안하고, push·merge·삭제·비밀값 조회는 계속 확인받도록 `rules/stoner-confirm.rules` 를 따로 제안함. 기존 파일은 덮어쓰기 전에 차이를 보여 주고 백업함. `stoner doctor` 가 빠진 값과 규칙을 표시하고, 질문 기본값은 예(대화형), `--no-codex-sandbox` 로 제안을 건너뜀.
 - 할 일표 '선택 대기' 자동 전환: 작업 세션이 넘겨받은 handoff 에 질문으로 끝나는 회신을 보내고 턴을 마치면 감시기 회차가 선택 대기(`ask-reply`)로 기록 → 할 일표에 `회신 질문 대기`, 대기 탭 옮기기도 같이. 답이 들어가 새 턴이 시작되면 다시 진행 중. 레인 설정과 상관없이 늘 켜짐 (Claude·Codex). 작업 세션 안내문·dispatcher 원칙·스킬에 규칙을 더함 (손으로 바꾸는 건 dispatcher 가 직접 맡은 할 일뿐)
 - 대기 탭 옮기기(`wait_tab`)를 `stoner setup`·`doctor` 에 한 줄로 보이고 끄는 법을 안내, tutorial 에도 안내. Orca 는 기본으로 안 함 (`wait_tab on` 으로 직접 켜면 예전처럼 제목 앞 ⏳)

@@ -196,6 +196,7 @@ hook 과 주기 sync 는 바로 새 코드로 돎. MCP 서버는 이미 떠 있�
 
 설정은 `stoner config` 로 보고 `stoner config set KEY VALUE` 로 바꿈 (`root`, `jira_url`, `slack_webhook`, `summarizer`, `lang`, `report_palette`).
 report HTML 색은 기본으로 만들 때마다 팔레트 20개 중 하나를 무작위로 고름. 고정하려면 `stoner config set report_palette sage`(또는 `tokyonight`·`whitegithub` 등).
+주간 report 권유: 월요일에 처음 시작하는 에이전트 세션에 `stoner report weekly --prev --open` 을 권하는 한 줄을 넣고, 에이전트가 사용자에게 전함. report 를 직접 만들지는 않음. 지난주 report 를 이미 만들었거나, `install-schedule --report weekly` 를 등록했거나, 다른 요일이면 안 보냄. 끄려면 `stoner config set report_nudge off`, 요일·시각은 `report_nudge_day`(`mon`~`sun`)·`report_nudge_at`(`HH:MM`, 그 시각 이후 첫 세션 시작 때 알림, 기본 `00:00`)로 바꿈.
 표시 언어는 기본 한국어이고, `stoner config set lang en`(또는 `STONER_LANG=en`)으로 영어로 바꿈.
 
 ## cmux 소켓 비밀번호 (키체인)
@@ -240,7 +241,7 @@ stoner 에는 이 설정이 없음. 항상 cmux CLI 를 부르고, CLI 가 `--pa
 
 | 바이너리 | 대신하는 명령 | Rust 가 직접 처리 | Python 에 넘김 |
 |---|---|---|---|
-| `stoner-hook` | `stoner hook <agent>` (도구 호출마다) | 이미 기록된 세션의 기록·PR 기록·대기자 내림·대기 메시지 주입 | 첫 기록(ps 로 에이전트 pid·버전 찾음)·끝난 세션 되살림·예상 밖 입력 |
+| `stoner-hook` | `stoner hook <agent>` (도구 호출마다) | 이미 기록된 세션의 기록·PR 기록·대기자 내림·대기 메시지 주입 | 첫 기록(ps 로 에이전트 pid·버전 찾음)·끝난 세션 되살림·주간 report 권유 확인(다음 확인 시각이 지났을 때만, 한 주에 한 번 정도)·예상 밖 입력 |
 | `stoner-wait` | `stoner hook-wait claude` (Claude Stop 때 떠서 최대 7일 대기) | 대기·깨우기 전체 | 인자·환경변수가 예상과 다를 때 |
 | `stoner-mcp` | `stoner mcp` (세션마다 하나) | initialize·tools/list, `inbox`·`ack`·`memo`·`memos`·`memo_edit`·`memo_done`, `send`(살아 있는 Claude 외 세션이 없을 때) | `who`(세션 생존 판정은 Python 한 곳에서만)·`status`·`report`·`search`(대화 검색 색인을 읽고 갱신함)·`bug_draft`, Claude 외 세션에 알림이 필요한 `send`, 오류 경로(없는 메모·알 수 없는 도구 등) |
 

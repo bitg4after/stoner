@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -782,6 +782,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
@@ -827,6 +828,10 @@ def cmd_config(args: argparse.Namespace) -> None:
                 store.set_setting(conn, args.key, value)
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
+            elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
+                raise SystemExit(f"{nudge.DAY}: {' | '.join(nudge.DAYS)}")
+            elif args.key == nudge.AT and not nudge.parse_at(args.value):
+                raise SystemExit(f"{nudge.AT}: HH:MM")
             else:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
@@ -852,6 +857,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
             if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
+        if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
+            nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
     for key in keys:
         value = guard.fast_read_mode(conn) if key == guard.FAST_READ else store.get_setting(conn, key, "")
@@ -861,7 +868,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
-            else lanes.t if key in lanes.SETTINGS \
+            else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")

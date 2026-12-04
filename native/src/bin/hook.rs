@@ -488,6 +488,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         ));
     }
     if event == "SessionStart" && inject_events(agent).contains(&event) {
+        if report_nudge_due(&tx, now)? {
+            return Err(Fail::Delegate);
+        }
         if let Some(notice) = update_notice(&tx, now)? {
             context.push(notice);
         }
@@ -515,6 +518,17 @@ fn deliver_mail(tx: &rusqlite::Transaction, session_id: &str, now: f64) -> R<Opt
     }
     mailbox::mark_delivered(tx, &pending, session_id, "hook-inject", now)?;
     Ok(Some(mailbox::render(tx, &pending, text::is_en(Some(tx)))?))
+}
+
+/// hook.py `_report_nudge`: 주간 report 권유를 확인할 때인지. 요일·시각 계산은 Python(nudge.py) 한 곳에서만 하고,
+/// 여기서는 그것이 남긴 다음 확인 시각만 봄. 비었거나 지났으면 Python 에 넘김 (한 주에 한 번 정도)
+fn report_nudge_due(tx: &rusqlite::Transaction, now: f64) -> R<bool> {
+    match db::get_setting(tx, "report_nudge_next_at")? {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(now >= v.parse::<f64>().map_err(|_| Fail::Delegate)?)
+        }
+        _ => Ok(true),
+    }
 }
 
 const UPDATE_NOTICE_EVERY: i64 = 24 * 3600;

@@ -47,6 +47,7 @@ def _isolated_db(tmp_path, monkeypatch):
     monkeypatch.delenv("CMUX_SOCKET_PATH", raising=False)
     monkeypatch.delenv("CMUX_SURFACE_ID", raising=False)
     monkeypatch.setenv("STONER_NO_UPDATE_CHECK", "1")  # 테스트 중 실제 소스 레포로 git fetch 하지 않게  # cmux 안에서 테스트를 돌려도 세션에 surface 가 붙지 않게
+    monkeypatch.setenv("STONER_NO_REPORT_NUDGE", "1")  # 월요일에 돌려도 세션 시작 hook 출력이 바뀌지 않게 (test_nudge 가 직접 확인)
     # 개발 PC 의 실제 에이전트 프로세스·세션 파일이 판정에 섞이지 않게 기본은 기존 pid 판정(폴백)으로 둠.
     # 프로세스 기준 판정은 test_liveness 가 직접 확인
     monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({}, set()))
