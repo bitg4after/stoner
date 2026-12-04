@@ -9,6 +9,7 @@
 
 탭 자리 (lane_tabs=on): 진행 중 → stoner-running, 유휴·완료 → stoner-idle (완료는 탭 이름 앞 ✓, 실패만이면 ✗),
 선택 대기 → stoner-wait (waittab 이 hook 에서 바로 옮기고, 풀면 그때 상태 레인으로 되돌림).
+stoner-wait 안인데 기다리는 게 아닌 탭(손으로 넣음·되돌리기 실패)은 감시기 회차가 상태 레인으로 꺼냄.
 running ↔ idle 는 감시기 회차(failover.run, 60초)에서 맞춤: 턴이 끝나고 lane_idle_after_sec 동안 새 턴이 없으면 유휴로,
 유휴 탭의 턴이 lane_running_after_sec 넘게 이어지면 진행 중으로 (짧은 턴마다 출렁이지 않게).
 대상: 레인 workspace(옛 stoner-work 포함) 안 탭 + 처음 자리 잡는 --to new 작업 세션. 사용자가 다른 데로 옮긴 탭은 안 건드림.
@@ -360,43 +361,42 @@ def _busy(surface: str):
     return check
 
 
-def _completed_wait_tab(conn, sid: str, surface: str, now: float) -> bool:
-    """Check recovery eligibility for a worker whose surface was matched to a live process."""
-    from stoner import failover, tabs
-    # A prior process scan can mark a worker ended without a hook. A fresh owner
-    # match can recover that worker, but a SessionEnd updates last_seen_at as well.
+def _wait_tab_state(conn, sid: str, surface: str, now: float) -> str | None:
+    """stoner-wait 안 탭의 세션이 가야 할 상태 레인. 기다리는 중·waittab 이 되돌리는 중·곧 질문 글로 다시 기다릴 수
+    있는 때·원격 승인이 남은 때는 None (그대로 둠). 손으로 넣은 탭·되돌리기가 끝났거나 포기된 탭도 여기서 맡음."""
+    # A prior process scan can mark a session ended without a hook. A fresh owner
+    # match can recover that session, but a SessionEnd updates last_seen_at as well.
     row = conn.execute(
-        "SELECT 1 FROM spawned_work w JOIN agent_session s USING (session_id) "
-        "WHERE s.session_id = ? AND w.closed_at IS NULL AND s.cmux_surface = ? "
-        "AND s.continued_in IS NULL AND (s.ended_at IS NULL OR (s.ended_at > s.last_seen_at AND s.ended_at <= ?)) "
-        "AND NOT EXISTS (SELECT 1 FROM session_wait WHERE session_id = s.session_id "
-        "AND (cleared_at IS NULL OR (mode NOT IN ('', 'none', 'pending') AND target != '' "
-        "AND NOT (mode = 'cmux-move' AND target = s.cmux_surface AND restore_failures >= ?))))",
-        (sid, surface, now, waittab.RESTORE_TRIES),
+        "SELECT 1 FROM agent_session s WHERE s.session_id = ? AND s.cmux_surface = ? AND s.continued_in IS NULL "
+        "AND (s.ended_at IS NULL OR (s.ended_at > s.last_seen_at AND s.ended_at <= ?)) "
+        f"AND NOT EXISTS (SELECT 1 FROM session_wait WHERE session_id = s.session_id AND ({waittab.PENDING_SQL}))",
+        (sid, surface, now),
     ).fetchone()
-    if not row or _handoff(conn, sid) != "completed":
-        return False
-    acked = tabs._done_at(conn, sid)
-    start, end, seen = _turn(conn, sid)
-    if acked is None or end is None or end < max(start or 0, acked):
-        return False
-    if now - max(acked, end, seen) < failover.setting(conn, "work_close_sec"):
-        return False
-    return not conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
-                            "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone()
+    if not row or conn.execute("SELECT 1 FROM remote_ask WHERE session_id = ? "
+                               "AND state IN ('recorded', 'queued', 'forwarded', 'sent')", (sid,)).fetchone():
+        return None
+    state = lane_for(conn, sid, now, busy=_busy(surface))
+    if state == WAIT:
+        return None
+    _, end, _ = _turn(conn, sid)
+    if state != RUNNING and end and now - end < _num(conn, "lane_idle_after_sec"):
+        return None  # 질문 글 판단(ask_text) 전 — 꺼냈다가 바로 다시 들어오지 않게
+    return state
 
 
-def _wait_tab_screen_idle(surface: str) -> bool:
+def _wait_tab_screen_ok(surface: str, state: str) -> bool:
+    """화면에 확인 창·선택지가 없고 (hook 이 놓친 대기), 유휴·완료로 보낼 탭은 작업 중 표시도 없음."""
     from stoner import remote, watchdog
     screen = remote._screen(adapters.Term("cmux", surface)).lower()
+    marks = (*remote.DIALOG_MARKS, *(() if state == RUNNING else watchdog.BUSY_MARKS))
     return (bool(screen.strip()) and not re.search(r"^\s*[❯›>]\s*\d+[.)]\s", screen, re.MULTILINE)
-            and not any(mark.lower() in screen for mark in (*remote.DIALOG_MARKS, *watchdog.BUSY_MARKS)))
+            and not any(mark.lower() in screen for mark in marks))
 
 
-def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str,
+def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target: str, state: str,
                       now: float, ids: dict[str, int]) -> bool:
     sid_surface = surface["id"]
-    if not _wait_tab_screen_idle(sid_surface):
+    if not _wait_tab_screen_ok(sid_surface, state):
         return False
     tree = waittab._tree(exe)
     found = waittab.locate(tree, sid_surface)
@@ -410,7 +410,7 @@ def _recover_cmux_tab(conn, exe: str, sid: str, ws: dict, surface: dict, target:
     fresh = waittab.locate(waittab._tree(exe), sid_surface)
     if not fresh or not waittab.same_background_surface(ws, surface, fresh) or len(waittab._surfaces(fresh[0])) <= 1:
         return False
-    if ingress.is_active_dispatcher(conn, sid) or not _completed_wait_tab(conn, sid, sid_surface, now):
+    if ingress.is_active_dispatcher(conn, sid) or _wait_tab_state(conn, sid, sid_surface, now) != state:
         return False
     _cmux_run(exe, "move-surface", "--surface", sid_surface, "--workspace", target, "--focus", "false")
     after = waittab.locate(waittab._tree(exe), sid_surface)
@@ -442,9 +442,8 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
             current = at_lane.get(title)
             recovering = title == wait_ws
             if recovering:
-                if title == lanes[DONE] or not _completed_wait_tab(conn, sid, s["id"], now):
+                if title == lanes[DONE] or not (state := _wait_tab_state(conn, sid, s["id"], now)):
                     continue
-                state = DONE
             elif current is None and not _first(conn, sid):
                 continue  # 사용자가 다른 데로 옮긴 탭·사용자 workspace 의 탭
             else:
@@ -459,7 +458,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
                     continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
                 if recovering:
-                    if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target], now, ids):
+                    if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target], state, now, ids):
                         continue
                     with conn:
                         conn.execute(

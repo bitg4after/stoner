@@ -238,7 +238,7 @@ def orphan(conn, monkeypatch):
 
 
 def test_reconcile_recovers_completed_tab_without_wait_record(conn, orphan):
-    assert reconcile(conn, NOW + 1799) == []
+    assert reconcile(conn, NOW + 29) == []  # 질문 글 판단(lane_idle_after_sec) 전에는 안 꺼냄
     assert where(orphan) == "stoner-wait"
     missing = agents.LiveSessions({}, {"claude"})
     with conn:
@@ -278,9 +278,10 @@ def test_watchdog_recovers_pinned_last_worker_after_exhausted_restore(conn, orph
     assert conn.execute("SELECT restore_failures FROM session_wait WHERE session_id = ?", (SID,)).fetchone() == (3,)
     monkeypatch.setattr(remote, "run", orphan.run)
     assert remote._cmux_close_args("S1") is None  # Normal cleanup preserves the pinned workspace.
-    assert reconcile(conn, NOW + 1801) == []
+    end = lanes._turn(conn, SID)[1]
+    assert reconcile(conn, end + 29) == []
     assert where(orphan) == "stoner-wait"
-    assert reconcile(conn, NOW + 1802) == [(SID, lanes.DONE)]
+    assert reconcile(conn, end + 30) == [(SID, lanes.DONE)]
     assert where(orphan) == "stoner-idle"
     assert conn.execute("SELECT mode, target, restore_failures FROM session_wait").fetchone() == (None, None, 0)
     assert orphan.ws["WAIT"]["pinned"] and len(orphan.ws["WAIT"]["surfaces"]) == 1
@@ -331,7 +332,7 @@ def test_recovery_checks_latest_source_after_spare_creation(conn, orphan, monkey
     assert not any(call[0] == "move-surface" for call in orphan.calls)
 
 
-@pytest.mark.parametrize("change", ["new_turn", "session_end", "new_approval", "surface_changed", "worker_closed",
+@pytest.mark.parametrize("change", ["new_turn", "session_end", "new_approval", "surface_changed",
                                     "owner_lost", "selected_during_owner_check"])
 def test_recovery_rechecks_worker_and_selection_before_moving(conn, orphan, monkeypatch, change):
     wait = orphan.ws["WAIT"]
@@ -359,9 +360,6 @@ def test_recovery_rechecks_worker_and_selection_before_moving(conn, orphan, monk
             elif change == "surface_changed":
                 with conn:
                     conn.execute("UPDATE agent_session SET cmux_surface = 'S0' WHERE session_id = ?", (SID,))
-            elif change == "worker_closed":
-                with conn:
-                    conn.execute("UPDATE spawned_work SET closed_at = ? WHERE session_id = ?", (NOW + 1801, SID))
         return result
 
     monkeypatch.setattr(lanes, "run", change_worker_during_spare_creation)
@@ -375,23 +373,24 @@ def test_recovery_rechecks_worker_and_selection_before_moving(conn, orphan, monk
 @pytest.mark.parametrize(("mode", "target", "cleared", "failures", "moves"), [
     ("none", None, True, 0, True),
     ("none", None, False, 0, False),
-    ("cmux-move", "S1", True, 0, False),
+    ("cmux-move", "S1", True, 0, True),                             # 되돌리기 끝난 뒤 다시 들어온 탭
+    ("cmux-move", "S1", True, 1, False),                            # waittab 이 되돌리는 중
     ("cmux-move", "S1", True, waittab.RESTORE_TRIES - 1, False),
     ("cmux-move", "S1", False, waittab.RESTORE_TRIES, False),
-    ("cmux-move", "S0", True, waittab.RESTORE_TRIES, False),
+    ("cmux-move", "S0", True, waittab.RESTORE_TRIES, True),         # 되돌리기 포기
 ])
 def test_recovery_respects_active_approval_and_restore_target(conn, orphan, mode, target, cleared, failures, moves):
     with conn:
         conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target, cleared_at, restore_failures) "
                      "VALUES (?, ?, 'permission', ?, ?, ?, ?)",
                      (SID, NOW - 40, mode, target, NOW - 30 if cleared else None, failures))
-    assert reconcile(conn, NOW + 1799) == []
-    assert reconcile(conn, NOW + 1800) == ([(SID, lanes.DONE)] if moves else [])
+    assert reconcile(conn, NOW + 29) == []
+    assert reconcile(conn, NOW + 30) == ([(SID, lanes.DONE)] if moves else [])
     assert where(orphan) == ("stoner-idle" if moves else "stoner-wait")
 
 
-@pytest.mark.parametrize("blocked", ["screen", "choice", "unreadable", "remote-ask", "unknown", "ordinary", "dispatcher",
-                                     "ambiguous", "missing", "viewing", "open-turn", "open-handoff"])
+@pytest.mark.parametrize("blocked", ["screen", "choice", "unreadable", "busy", "remote-ask", "unknown", "dispatcher",
+                                     "ambiguous", "missing", "viewing"])
 def test_reconcile_leaves_unsafe_wait_tab(conn, monkeypatch, orphan, blocked):
     pids = {SID: os.getpid()}
     with conn:
@@ -399,13 +398,14 @@ def test_reconcile_leaves_unsafe_wait_tab(conn, monkeypatch, orphan, blocked):
             screen = {"screen": "Would you like to run the following command?",
                       "choice": "Choose an option\n  › 1. Allow\n    2. Deny", "unreadable": ""}[blocked]
             monkeypatch.setattr(remote, "_screen", lambda term: screen)
+        elif blocked == "busy":  # 판단은 완료인데 화면은 작업 중
+            screen = "✻ Working… (esc to interrupt)"
+            monkeypatch.setattr(remote, "_screen", lambda term: screen)
         elif blocked == "remote-ask":
             conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
                          "VALUES ('approval', ?, 'permission', '', 'sent', ?)", (SID, NOW + 1))
         elif blocked == "unknown":
             conn.execute("UPDATE agent_session SET cmux_surface = 'S0' WHERE session_id = ?", (SID,))
-        elif blocked == "ordinary":
-            conn.execute("DELETE FROM spawned_work WHERE session_id = ?", (SID,))
         elif blocked == "dispatcher":
             conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, ?)", (SID, NOW))
         elif blocked == "ambiguous":
@@ -415,10 +415,6 @@ def test_reconcile_leaves_unsafe_wait_tab(conn, monkeypatch, orphan, blocked):
         elif blocked == "viewing":
             orphan.selected = "WAIT"
             orphan.ws["WAIT"]["surfaces"][0]["selected_in_pane"] = True
-        elif blocked == "open-turn":
-            turn(conn, NOW + 1, NOW)
-        elif blocked == "open-handoff":
-            handoff(conn, "working")
     assert lanes.reconcile(conn, NOW + 2000, live=agents.LiveSessions(pids, {"claude"})) == []
     assert where(orphan) == "stoner-wait"
 
@@ -523,3 +519,29 @@ def test_question_judge_can_be_swapped(conn, monkeypatch, tmp_path):
     monkeypatch.setattr(lanes, "ASKS", lambda text: text.endswith("부탁"))
     turn(conn, NOW - 100, NOW - 60)
     assert lanes.ask_text(conn, SID, NOW)
+
+
+@pytest.mark.parametrize(("case", "lane", "label"), [
+    ("done", lanes.DONE, "stoner-idle"),
+    ("open-handoff", lanes.IDLE, "stoner-idle"),
+    ("direct", lanes.IDLE, "stoner-idle"),        # handoff·작업 세션 기록 없이 손으로 넣은 탭
+    ("running", lanes.RUNNING, "stoner-running"),  # 기다림이 풀려 다시 진행 중인 탭 (화면 작업 중 표시 있어도)
+])
+def test_reconcile_moves_any_wait_tab_to_state_lane(conn, monkeypatch, orphan, case, lane, label):
+    """stoner-wait 안 탭은 완료만이 아니라 기다리는 게 아니면 모두 상태 레인으로 꺼냄."""
+    now = NOW + 100
+    with conn:
+        if case == "open-handoff":
+            handoff(conn, "working")
+        elif case == "direct":
+            conn.execute("DELETE FROM spawned_work WHERE session_id = ?", (SID,))
+            conn.execute("DELETE FROM message")
+        elif case == "running":
+            turn(conn, now - 20, NOW, seen=now - 1)
+            monkeypatch.setattr(remote, "_screen", lambda term: "✻ Working… (esc to interrupt)")
+    assert reconcile(conn, now) == [(SID, lane)]
+    assert where(orphan) == label and where(orphan, "S0") == "stoner-wait"
+    title = next(s["title"] for w in orphan.ws.values() for s in w["surfaces"] if s["id"] == "S1")
+    assert title == ("✓ 작업" if lane == lanes.DONE else "작업")
+    assert lanes._last(conn, SID) == lane
+    assert reconcile(conn, now + 1) == []
