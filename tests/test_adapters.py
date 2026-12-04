@@ -348,3 +348,59 @@ def test_long_question_is_trimmed_to_its_end(db):
                           "last_assistant_message": text}, time.time())
     body = _forwarded(conn)[0][3]
     assert body.endswith("진행할까요?") and len(body) < 600 and "…" in body
+
+
+IDLE = "accepted 로 맡은 뒤 회신·완료 없이 턴을 끝냄"
+
+
+def _accept_this_turn(db):
+    """x1 이 이번 턴에 handoff 를 accepted 로 맡음 (#244)."""
+    mid = send(kind="handoff", sender="c1", to_type="session", to_value="x1", body="일")
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)}, time.time())
+    conn = store.connect()
+    with conn:
+        mailbox.ack(conn, mid, "x1", time.time(), state="accepted")
+    return conn, mid
+
+
+def test_codex_accept_then_idle_turn_end_notifies_sender(db):
+    """handoff 를 accepted 로 맡고 작업 없이 턴을 끝냄 → 넘긴 쪽(dispatcher)에 회신으로 알림 (#244)."""
+    conn, mid = _accept_this_turn(db)
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db),
+                          "last_assistant_message": "맡았습니다."}, time.time())
+    (to, reply_to, kind, body), = _forwarded(conn)
+    assert (to, reply_to, kind) == ("c1", mid, "reply") and IDLE in body
+    # 다음 턴에도 그대로 쉬면 같은 handoff 로 다시 알리지 않음
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)}, time.time())
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, time.time())
+    assert len(_forwarded(conn)) == 1
+
+
+@pytest.mark.parametrize("case", ["working", "completed", "replied", "earlier_turn", "question"])
+def test_codex_accept_turn_end_no_idle_notice(db, case):
+    conn, mid = _accept_this_turn(db)
+    if case in ("working", "completed"):  # 이번 턴에 진행·완료를 남김
+        with conn:
+            mailbox.ack(conn, mid, "x1", time.time(), state=case)
+    elif case == "replied":
+        send(kind="reply", sender="x1", to_type="session", to_value="c1", reply_to=mid, body="시작합니다")
+    elif case == "earlier_turn":  # 지난 턴에 맡고 이번 턴은 다른 일
+        hook.handle("codex", {"session_id": "x1", "hook_event_name": "UserPromptSubmit", "cwd": str(db)},
+                    time.time() + 1)
+    before = len(_forwarded(conn))
+    text = "진행해도 될까요?" if case == "question" else "끝."
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db),
+                          "last_assistant_message": text}, time.time() + 2)
+    bodies = [b for *_, b in _forwarded(conn)[before:]]
+    assert not any(IDLE in b for b in bodies)
+    if case == "question":  # 질문은 기존 자동 전달 하나만
+        assert len(bodies) == 1 and "자동 전달" in bodies[0]
+    else:
+        assert bodies == []
+
+
+def test_handoff_notice_says_start_work_after_accepting(monkeypatch):
+    monkeypatch.setenv("STONER_LANG", "ko")
+    assert "accepted 로 맡았으면 이번 턴에서 바로 작업을 시작" in adapters.herdr_notice("x1", 1, 1)
+    monkeypatch.setenv("STONER_LANG", "en")
+    assert "If you accept, start the work in this same turn" in adapters.herdr_notice("x1", 1, 1)
