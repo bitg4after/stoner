@@ -137,6 +137,22 @@ def test_who_and_status_follow_process_list(conn, monkeypatch):
         "idle-claude": True, "closed-codex": False, "gemini-1": True}
 
 
+@pytest.mark.parametrize("extra", [[], ["--tag", "infra"]])
+def test_cli_who_prints_same_as_mcp_who(conn, monkeypatch, capsys, extra):
+    """`stoner who` (안내 문구·원칙 문서가 가리키는 CLI) 는 MCP who 와 같은 출력, 읽기 전용."""
+    from stoner import cli
+    with conn:
+        add_session(conn, "live-claude", seen=1.0)
+        conn.execute("INSERT INTO session_worktree (session_id, worktree_path, first_seen_at, last_seen_at, "
+                     "worked_at) VALUES ('live-claude', '/r/DP-1-x', 1, 1, 1)")
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"live-claude": 4242}, {"claude"}))
+    monkeypatch.setattr("sys.argv", ["stoner", "who", *extra])
+    cli.main()
+    out = capsys.readouterr().out.rstrip("\n")
+    assert out == mcp_server._who(conn, time.time(), extra[1] if extra else None)
+    assert ("live-claude" in out) is (not extra)
+
+
 def test_continued_session_resolves_to_successor(conn, monkeypatch):
     """백그라운드로 옮겨 ID 가 바뀐 대화: 옛 ID 프로세스만 남아 있어도 이어받은 세션을 활성으로 봄. 옛 행은 그대로 종료."""
     with conn:

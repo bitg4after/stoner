@@ -617,6 +617,9 @@ def _event(conn: sqlite3.Connection, now: float, run_id: str, what: str, source:
     """실행 기록 한 줄 (event_log): 접수·알림·승인·닫힘·결과. 코드는 넣지 않음. 커밋은 부른 쪽."""
     conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'user_run', ?, ?, ?)",
                  (now, f"run #{run_id} {what}", json.dumps({"id": run_id, **payload}, ensure_ascii=False), source))
+    # M2a dual-write: every state change writes this record, so the approval read model follows here (display only)
+    from stoner import approval
+    approval.follow(conn, approval.RUN, [run_id], now)
 
 
 def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, now: float,

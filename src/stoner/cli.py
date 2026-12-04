@@ -65,6 +65,8 @@ _EN = {
     "AI 판단 중: 판단 필요 {n}건 ({cmd})": "AI judging {n} items ({cmd})",
     "AI 판단 실패 → 의견 없이 보여 줌": "AI judgment failed → showing without opinions",
     "작업 현황 (DB 만 읽음, 즉시 응답)": "work status (reads the DB only, instant)",
+    "살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)": "live agent sessions (same as MCP who, read only)",
+    "이 태그가 붙은 작업 단위에서 작업한 세션만": "only sessions that worked on a work unit with this tag",
     "특정 작업 단위 상세 (티켓 키)": "details for one work unit (ticket key)",
     "티켓 없는 작업만 (티켓화 대상)": "only work without a ticket (needs a ticket)",
     "이벤트 이력": "event history",
@@ -214,6 +216,8 @@ _EN = {
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
     "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
     "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
+        "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
         "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
     "지난주": "previous week",
@@ -638,6 +642,9 @@ def cmd_send(args: argparse.Namespace) -> None:
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
+        from stoner import assignment
+        if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
+            raise SystemExit(str(e))
         note = ""
         if (isinstance(e, mailbox.OutsideAttachDirs) and r.to_type == "channel" and len(args.attach or ()) == 1
                 and not (args.reply or args.ask or args.tag_new)):  # S9: 첨부 하나만, 채널 기본 대화로
@@ -724,6 +731,8 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             print(line)
         for line in _preview(m.body):
             print(f"    {line}")
+        if task_line := mailbox.assignment_line(conn, m):
+            print(task_line)
         if folded:
             print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
@@ -796,8 +805,11 @@ def cmd_ack(args: argparse.Namespace) -> None:
     if not session:
         raise SystemExit(t("세션을 알 수 없음 → --session"))
     conn = store.connect()
-    with conn:
-        mailbox.ack(conn, args.id, session, time.time(), args.state)
+    try:
+        with conn:
+            mailbox.ack(conn, args.id, session, time.time(), args.state)
+    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous) — 아무것도 안 바뀜
+        raise SystemExit(str(e))
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
@@ -1002,6 +1014,8 @@ def main() -> None:
     status_p.add_argument("--root")
     status_p.add_argument("--board", action="store_true", help=t("사용자 요청 할 일표만 (휴대폰 답장용)"))
     status_p.add_argument("--json", action="store_true", help=t("할 일표를 JSON 으로"))
+    who_p = sub.add_parser("who", help=t("살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)"))
+    who_p.add_argument("--tag", help=t("이 태그가 붙은 작업 단위에서 작업한 세션만"))
     from stoner import tasks as tasks_mod
     task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가"))
     task_p.add_argument("action", nargs="?", choices=["list", "set", "add"], default="list")
@@ -1125,6 +1139,8 @@ def main() -> None:
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
                      help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+    ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
+    ap.add_argument("--json", action="store_true")
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1321,6 +1337,13 @@ def main() -> None:
         cmd_gc(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "who":
+        from stoner import mcp_server  # 안내 문구·원칙 문서가 가리키는 `stoner who`: MCP who 와 같은 출력
+        conn = store.connect()
+        try:
+            print(mcp_server._who(conn, time.time(), args.tag))
+        finally:
+            conn.close()
     elif args.command == "log":
         cmd_log(args)
     elif args.command == "query":
@@ -1337,6 +1360,9 @@ def main() -> None:
         from stoner import digest
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
+    elif args.command == "approval":
+        from stoner import approval
+        approval.main(args.json)
     elif args.command == "health":
         from datetime import date
         from stoner import health

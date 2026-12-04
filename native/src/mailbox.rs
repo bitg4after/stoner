@@ -330,6 +330,21 @@ pub fn metadata_lines(ticket: Option<&str>, subject: Option<&str>, tags: &[Strin
         .collect()
 }
 
+/// mailbox.assignment_line (assignment.delivery_line): 할 일 handoff 의 `    task #<id> · epoch <n>` (M1b)
+pub fn assignment_line(conn: &Connection, kind: &str, id: &str) -> rusqlite::Result<Option<String>> {
+    if kind != "handoff" {
+        return Ok(None);
+    }
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT task_id, epoch FROM assignment WHERE handoff_id = ?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(task, epoch)| format!("    task #{task} · epoch {epoch}")))
+}
+
 pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
     let mut lines = vec![text::text(
         "mailbox.header",
@@ -360,6 +375,7 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         if !m.refs.is_empty() {
             lines.push(format!("    refs: {}", display_line(&m.refs.join(", "))));
         }
+        lines.extend(assignment_line(conn, &m.kind, &m.id)?);
     }
     lines.push(text::text("mailbox.footer", en, &[]));
     Ok(lines.join("\n"))

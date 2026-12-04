@@ -19,6 +19,9 @@ WAKE_ATTEMPT = PREFIX + "wake_attempt"
 OWNER_TRANSITION = PREFIX + "owner_transition"
 GUARD_PROMPT = PREFIX + "guard_prompt"
 GUARD_LABEL = PREFIX + "guard_label"
+# M2b: one row per managed Codex turn with ledger write counts (events, deferred, failed_writes, dropped).
+# The missing-event rate M2c compares for the codex source; not yet shown by `stoner health`.
+APPROVAL_LEDGER_WRITE = PREFIX + "approval_ledger_write"
 # metric → observation kinds whose earliest row also proves collection was on
 METRICS = {"handoffs": (FIRST_ACCEPTANCE,), "wake": (WAKE_ATTEMPT,), "reassignments": (OWNER_TRANSITION,),
            "guard": (GUARD_PROMPT, GUARD_LABEL)}

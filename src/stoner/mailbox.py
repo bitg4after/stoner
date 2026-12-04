@@ -215,6 +215,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if ticket_key and kind == "handoff":  # Jira 에 없다고 확인된 키면 막음 (조회는 안 함)
         tag_mod.check_ticket(conn, ticket_key, now)
     manual = names
+    if kind == "reply" and reply_to:
+        # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
+        from stoner import assignment
+        assignment.begin(conn)
+        assignment.fence_reply(conn, reply_to, sender, body, now)
     msg_id = secrets.token_hex(4)
     if to_type == "role":
         # 역할을 맡은 세션이 있으면 바로 그 세션 주소로. 없으면 role 로 두고 stoner listen 이 나중에 바꿈
@@ -384,9 +389,16 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
     if not state:
         conn.execute(STATELESS_ACK_SQL, (now, message_id, session_id))
         return
-    conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
     if state not in HANDOFF_STATES:
         raise ValueError(state)
+    # M1b: 받은 세션의 상태 ACK 는 그 할 일의 지금 배정에서만 (지난 epoch 면 assignment.Stale, 아무것도 안 바꿈)
+    from stoner import assignment
+    assignment.begin(conn)
+    recipient = conn.execute("SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session'",
+                             (message_id,)).fetchone()
+    if recipient and store.resolve_session(conn, recipient[0]) == store.resolve_session(conn, session_id):
+        assignment.fence_ack(conn, message_id, session_id)
+    conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
     # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
     tracked = conn.execute(
         "SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session' "
@@ -506,6 +518,14 @@ def metadata_lines(ticket_key: str | None, subject: str | None, tags=()) -> list
             for label, value in (("ticket", ticket_key), ("subject", subject), ("tags", tag_mod.label(tags))) if value]
 
 
+def assignment_line(conn: sqlite3.Connection, m: Message) -> str | None:
+    """M1b delivery metadata: a task handoff names its task and epoch ('    task #<id> · epoch <n>')."""
+    if m.kind != "handoff":
+        return None
+    from stoner import assignment
+    return assignment.delivery_line(conn, m.id)
+
+
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
     """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
     conn 이 있으면 dispatcher 가 넘긴 사용자 채널 요청에 표시와 원문 줄을 붙임 (user_mark).
@@ -523,5 +543,7 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
         lines.extend(f"    {line}" for line in m.body.splitlines())
         if m.refs:
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")
+        if conn is not None and (task_line := assignment_line(conn, m)):  # 메시지 묶음 끝 (원문 줄·본문 순서 유지)
+            lines.append(task_line)
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)

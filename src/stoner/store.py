@@ -502,8 +502,8 @@ CREATE TABLE IF NOT EXISTS terminal_prompt (
     text            TEXT NOT NULL,
     at              REAL NOT NULL
 );
--- 할 일 배정 (assignment.py, docs/design/m1.md). 시도마다 epoch 하나. M1a 는 backfill·그림자 비교만 하고 task.owner 가
--- 여전히 기준. 끝난 행(ended_at)도 남김. 진행 중 배정은 할 일마다 하나, handoff 하나는 한 배정에만
+-- 할 일 배정 (assignment.py, docs/design/m1.md). 시도마다 epoch 하나. M1b 부터 task.owner 와 같이 씀(dual-write)·
+-- ACK·완료·task set·회신을 지금 배정으로 막음(fencing). 끝난 행(ended_at)도 남김. 진행 중 배정은 할 일마다 하나, handoff 하나는 한 배정에만
 CREATE TABLE IF NOT EXISTS assignment (
     task_id         INTEGER NOT NULL,
     epoch           INTEGER NOT NULL,
@@ -517,6 +517,44 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- 승인 읽기 모델 (approval.py, docs/design/m2.md). M2a: user_run·remote_ask 를 같은 상태 어휘로 투영한 표시·감사용 그림자.
+-- 이 표를 읽어 실행·응답·허용을 하는 곳은 없음 (권한은 listen 메모리와 원본 행 확인에만). 코드·명령·카드 글은 넣지 않음
+CREATE TABLE IF NOT EXISTS approval (
+    id              INTEGER PRIMARY KEY,
+    source_kind     TEXT NOT NULL,      -- run | remote
+    source_id       TEXT NOT NULL,      -- user_run.id | remote_ask.token (식별자일 뿐 권한 증표 아님)
+    subject         TEXT,
+    scope           TEXT,               -- 대상 digest
+    risk            TEXT,
+    requested_by    TEXT,
+    created_at      REAL,
+    shown_at        REAL,
+    expires_at      REAL,
+    state           TEXT NOT NULL,      -- requested|presented|approved|declined|expired|revoked|execution-unknown
+    decided_at      REAL,
+    actor_ref       TEXT,
+    receipt_ref     TEXT,
+    UNIQUE (source_kind, source_id)
+);
+CREATE TABLE IF NOT EXISTS approval_transition (
+    approval_id     INTEGER NOT NULL,
+    source_event_id TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    at              REAL NOT NULL,      -- 원본 시각 (없으면 기록한 시각)
+    UNIQUE (approval_id, source_event_id)
+);
+-- 지난 배정 세션의 늦은 회신 (assignment.hold). 전달·할 일 반영 없이 dispatcher 검토용으로만 보관 (stoner task --json held_replies).
+-- 같은 원 메시지·할 일·epoch·세션·본문의 재전송은 한 건만 (본문이 다르면 각각 남김: body_hash = sha256(body))
+CREATE TABLE IF NOT EXISTS held_reply (
+    reply_to        TEXT NOT NULL,
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    session_id      TEXT NOT NULL,
+    body_hash       TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    held_at         REAL NOT NULL,
+    PRIMARY KEY (reply_to, task_id, epoch, session_id, body_hash)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
@@ -649,11 +687,11 @@ def secure_data_dir() -> int:
     return n
 
 
-def _enable_wal(conn: sqlite3.Connection) -> None:
+def _enable_wal(conn: sqlite3.Connection, timeout: float = 3) -> None:
     """옛 형식(rollback journal) DB 를 두 프로세스가 같이 열면 WAL 전환이 교착 회피로 busy_timeout 을 안 기다리고
     바로 locked 를 냄. 이미 WAL 이면 바로 끝남."""
     import time
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + timeout
     while True:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -676,9 +714,21 @@ def _backfill_assignments(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE assignment_backfill")
 
 
-def connect(own_schema: bool = False) -> sqlite3.Connection:
+def _import_approvals(conn: sqlite3.Connection) -> None:
+    """M2a 승인 읽기 모델 가져오기 (approval.sync). 원본 ID 마다 한 번, 다시 돌려도 같음. 그림자라 실패해도 막지 않음."""
+    from stoner import approval
+    conn.execute("SAVEPOINT approval_import")
+    try:
+        approval.sync(conn, time.time(), origin="import")
+    except Exception:  # noqa: BLE001 — shadow data must never block connect
+        conn.execute("ROLLBACK TO approval_import")
+    conn.execute("RELEASE approval_import")
+
+
+def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
-    그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
+    그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함).
+    timeout: 잠금 대기 상한(초). 그림자 기록처럼 늦으면 건너뛰는 편이 나은 곳은 짧게 줌."""
     path = db_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():  # SQLite 는 -wal·-shm 을 DB 파일과 같은 권한으로 만듦
@@ -686,8 +736,8 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
     if own_schema:
         secure_data_dir()
     # 여러 에이전트 hook 이 동시에 쓰므로 WAL + busy_timeout
-    conn = sqlite3.connect(path, timeout=3)
-    _enable_wal(conn)
+    conn = sqlite3.connect(path, timeout=timeout)
+    _enable_wal(conn, timeout)
     # 스키마가 지난번과 같으면 테이블 생성·마이그레이션 확인을 건너뜀 (hook 이 자주 열기 때문)
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         # update 전부터 떠 있는 옛 프로세스: 새 코드가 맞춘 스키마를 그대로 씀 (표·열 추가만 하므로 옛 코드도 읽고 쓸 수 있음).
@@ -703,6 +753,7 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
         _backfill_assignments(conn)
+        _import_approvals(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (SCHEMA_CODE_TIME, repr(CODE_TIME)))

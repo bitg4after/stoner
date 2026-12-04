@@ -442,6 +442,7 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = 'n' WHERE token = ?",
                          (now, row["token"]))
+            remote._ledger(conn, now, row["token"])
             ingress.tell(conn, role.session_id, t("[stoner failover] 확인 창이 {ago} 동안 열려 있어 자동 거부함 ({what}). "
                                                   "확인이 필요한 일은 직접 하지 말고 채널로 사용자 확인을 받은 뒤 작업 세션에 "
                                                   "넘길 것.", ago=ago, what=what), now)
