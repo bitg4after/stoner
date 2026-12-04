@@ -789,10 +789,10 @@ def fix_continued_dispatcher_records(conn) -> int:
 SESSION_PREFIX_MIN = 8
 
 
-def expand_session(conn, ref: str, *, min_prefix: int = SESSION_PREFIX_MIN) -> str:
+def expand_session(conn, ref: str) -> str:
     """세션 ID 앞부분(8자 이상)을 기록된 전체 세션 ID 로 풂. 정확히 있는 ID·맞는 게 없는 값은 그대로.
     여러 세션과 맞으면 ValueError (어느 세션인지 모르는 채 저장하면 아무도 못 받음)."""
-    if len(ref) < min_prefix or session_exists(conn, ref):
+    if len(ref) < SESSION_PREFIX_MIN or session_exists(conn, ref):
         return ref
     rows = conn.execute("SELECT session_id FROM agent_session WHERE substr(session_id, 1, ?) = ? ORDER BY session_id LIMIT 2",
                         (len(ref), ref)).fetchall()

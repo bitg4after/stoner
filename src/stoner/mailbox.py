@@ -33,6 +33,7 @@ _EN = {"to_value 필요": "to_value required",
        "[경유 요청 → {to}{reply}]": "[relay request → {to}{reply}]",
        " · 답장 #{id}": " · reply #{id}",
        "첨부: {paths}": "attachments: {paths}",
+       "세션 ID 앞부분이 너무 짧음 (최소 {n}자)": "session ID prefix too short (at least {n} characters)",
        "받는 세션 {ref} 을 찾을 수 없음 — stoner who 로 ID 확인":
            "no recorded session {ref} — check the ID with stoner who",
        "dispatcher 경유: {to} → role:dispatcher (중계가 요약해 전달)":
@@ -132,8 +133,12 @@ GUARD_DELIVERY_SQL = "({agent} = 'claude' OR NOT EXISTS (SELECT 1 FROM message_g
 
 def session_target(conn, ref: str) -> str:
     """Resolve an explicitly addressed session before routing or storing the message."""
-    full = store.expand_session(conn, ref, min_prefix=1)
+    if conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL", (ref,)).fetchone():
+        return ref
+    full = store.expand_session(conn, ref)
     if not store.session_exists(conn, full):
+        if len(ref) < store.SESSION_PREFIX_MIN:
+            raise ValueError(t("세션 ID 앞부분이 너무 짧음 (최소 {n}자)", n=store.SESSION_PREFIX_MIN))
         raise ValueError(t("받는 세션 {ref} 을 찾을 수 없음 — stoner who 로 ID 확인", ref=ref))
     return full
 

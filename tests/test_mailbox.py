@@ -188,13 +188,33 @@ def test_session_prefix_ambiguous_is_rejected(env):
 def test_session_target_rejects_unregistered_ids(env):
     _register(FULL)
     conn = store.connect()
-    assert mailbox.session_target(conn, FULL[:4]) == FULL
+    for prefix in (FULL[:1], FULL[:7]):
+        with pytest.raises(ValueError, match="앞부분이 너무 짧음"):
+            mailbox.via_dispatcher(conn, "user", "session", prefix, "test")
     assert mailbox.session_target(conn, FULL[:12]) == FULL
     assert mailbox.session_target(conn, "s1") == "s1"
     with pytest.raises(ValueError):
         mailbox.session_target(conn, "deadbeef")
     with pytest.raises(ValueError):
         mailbox.session_target(conn, "0" * 36)
+
+
+def test_send_to_spawn_waiting_for_first_hook(env):
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO spawned_work(session_id, spawned_at) VALUES (?, ?)", (FULL, 10))
+    target = mailbox.via_dispatcher(conn, "user", "session", FULL, "test")
+    mid = send(conn, to_type=target.to_type, to_value=target.to_value)
+    context = hook.handle("claude", {"session_id": FULL, "hook_event_name": "SessionStart"}, 30.0)
+    assert mid in context
+
+
+def test_closed_launch_without_session_is_rejected(env):
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO spawned_work(session_id, spawned_at, closed_at) VALUES (?, 10, 20)", (FULL,))
+    with pytest.raises(ValueError, match="찾을 수 없음"):
+        mailbox.via_dispatcher(conn, "user", "session", FULL, "test")
 
 
 def test_via_dispatcher_expands_and_rejects(env):
