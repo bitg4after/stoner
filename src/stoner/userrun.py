@@ -38,6 +38,7 @@ from stoner import i18n, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
+    "묶음 승인 모으기 시간 (초, 기본 120)": "batch approval collection window (seconds, default 120)",
     "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)":
         "on: enable user-approved remote runs (default off; must be approved in a terminal)",
     "실행 승인 전용 대화 telegram:<대화 ID> (dispatcher 와 쓰는 대화와 달라야 함, 터미널에서 승인 필요)":
@@ -48,7 +49,7 @@ _EN = {
     "실행을 승인할 수 있는 채널 user_id (쉼표로 여럿, 채널 허용 목록에도 있어야 함, 터미널에서 승인 필요)":
         "channel user_ids that may approve runs (comma separated; must also be in the channel allowlist; "
         "must be approved in a terminal)",
-    "실행 요청 유효 시간 (초, 기본 1800)": "how long a run request stays valid (seconds, default 1800)",
+    "실행 요청 유효 시간 (초, 기본 7200)": "how long a run request stays valid (seconds, default 7200)",
     "실행 제한 시간 (초, 기본 600. 넘으면 중단)": "run time limit (seconds, default 600; stopped when exceeded)",
     "꺼져 있음": "off",
     "{key} 설정 없음": "{key} is not set",
@@ -229,7 +230,8 @@ SETTINGS = {
     CHAT: "실행 승인 전용 대화 telegram:<대화 ID> (dispatcher 와 쓰는 대화와 달라야 함, 터미널에서 승인 필요)",
     DIRS: "등록할 수 있는 스크립트 폴더 (콜론으로 여럿, 터미널에서 승인 필요)",
     USERS: "실행을 승인할 수 있는 채널 user_id (쉼표로 여럿, 채널 허용 목록에도 있어야 함, 터미널에서 승인 필요)",
-    TTL_KEY: "실행 요청 유효 시간 (초, 기본 1800)",
+    "run_batch_window_sec": "묶음 승인 모으기 시간 (초, 기본 120)",
+    TTL_KEY: "실행 요청 유효 시간 (초, 기본 7200)",
     TIMEOUT_KEY: "실행 제한 시간 (초, 기본 600. 넘으면 중단)",
     "run_buttons": "on 이면 승인 대화의 실행 승인 글에 [✅ 실행][❌ 거부] 버튼을 닮 (기본 on, 끄면 코드 입력만)",
     "run_ai_explain": "on 이면 승인 글 다음에 AI 참고 설명을 별도 글로 붙임 (기본 off, 켜기는 터미널에서 승인 필요)",
@@ -243,7 +245,7 @@ ENV_BLOCK = ("STONER_TELEGRAM_API", "STONER_TELEGRAM_TOKEN", "STONER_TEST", "HTT
              "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
 RUN_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"  # 스크립트에 넘기는 PATH (사용자가 쓸 수 있는 폴더를 넣지 않음. 더 필요하면 스크립트가 정함)
 MEMBERS = 2                        # 승인 전용 대화 인원: 봇과 사용자
-TTL, TTL_MIN, TTL_MAX = 1800.0, 60.0, 86400.0
+TTL, TTL_MIN, TTL_MAX = 7200.0, 60.0, 86400.0
 TIMEOUT, TIMEOUT_MIN, TIMEOUT_MAX = 600.0, 5.0, 14400.0
 MAX_BYTES = 256 * 1024             # 스크립트 크기 상한 (사람이 읽고 승인할 수 있는 크기)
 MAX_PENDING = 5                    # 열린 요청 수 상한 (승인 요청 도배 방지)
@@ -1096,7 +1098,8 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
     데이터: rb:<r|a|b>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인)."""
     parts = data.split(":")
-    if len(parts) != 5 or parts[1] not in ("r", "a", "b") or parts[4] not in ("y", "Y", "n"):
+    if len(parts) != 5 or parts[1] not in ("r", "a", "b") or (
+            parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
         return _tap(t("원격 실행이 꺼짐 ({why})", why=off), m)

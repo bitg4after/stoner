@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Collect eligible run approvals for a configurable window and decline individual requests from the batch.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
