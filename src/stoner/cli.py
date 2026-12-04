@@ -631,6 +631,9 @@ def cmd_send(args: argparse.Namespace) -> None:
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
+        from stoner import assignment
+        if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
+            raise SystemExit(str(e))
         raise failed(str(e))
     print(msg_id)
     _tag_new_notice(conn, args.tag_new)
@@ -710,6 +713,8 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             print(line)
         for line in _preview(m.body):
             print(f"    {line}")
+        if task_line := mailbox.assignment_line(conn, m):
+            print(task_line)
         if folded:
             print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
@@ -782,8 +787,11 @@ def cmd_ack(args: argparse.Namespace) -> None:
     if not session:
         raise SystemExit(t("세션을 알 수 없음 → --session"))
     conn = store.connect()
-    with conn:
-        mailbox.ack(conn, args.id, session, time.time(), args.state)
+    try:
+        with conn:
+            mailbox.ack(conn, args.id, session, time.time(), args.state)
+    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous) — 아무것도 안 바뀜
+        raise SystemExit(str(e))
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
