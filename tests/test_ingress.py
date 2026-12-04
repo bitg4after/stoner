@@ -1631,7 +1631,12 @@ def test_to_new_refusals_leave_no_message(conn, disp, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "disp")
     assert "--kind handoff" in send_cli_fails(monkeypatch, capsys, "x", "--to", "new")
     for target in ("/tmp", str(root / "nope"), f"{root}/../"):  # 작업 폴더 밖·없는 폴더
-        assert "작업 폴더" in send_cli_fails(monkeypatch, capsys, "x", "--kind", "handoff", "--to", f"new:{target}")
+        first = send_cli_fails(monkeypatch, capsys, "x", "--kind", "handoff", "--to", f"new:{target}").splitlines()[0]
+        assert first.startswith("전송 실패") and "작업 폴더" in first
+        result = mcp_server.handle({"id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {
+            "session": "disp", "body": "x", "kind": "handoff", "to": f"new:{target}",
+        }}})["result"]
+        assert result["isError"] and "작업 폴더" in result["content"][0]["text"].splitlines()[0]
     with conn:  # 사용자가 직접 쓴(승인된) 틀 → 작업 세션 틀을 모름
         store.set_setting(conn, "dispatcher_command", "my-term --run {claude}")
         store.approve_setting(conn, "dispatcher_command")
