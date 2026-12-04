@@ -155,13 +155,21 @@ def attach_dirs(conn: sqlite3.Connection) -> list[Path]:
     return [d.resolve() for d in dirs]
 
 
+class OutsideAttachDirs(ValueError):
+    """첨부가 허용 폴더 밖 (S9 일회 승인 요청을 만들 수 있는 거부)."""
+
+    def __init__(self, message: str, path: Path):
+        super().__init__(message)
+        self.path = path
+
+
 def check_attachment(conn: sqlite3.Connection, path: str) -> Path:
     """보낼 수 있으면 실제 경로 (심볼릭 링크를 따라간 뒤 확인). 아니면 ValueError."""
     p = Path(path).expanduser().resolve()
     dirs = attach_dirs(conn)
     if not any(p.is_relative_to(d) for d in dirs):
-        raise ValueError(t("허용 폴더 밖 ({dirs}, 추가: stoner config set attach_dirs): {path}",
-                           dirs=", ".join(map(str, dirs)), path=p))
+        raise OutsideAttachDirs(t("허용 폴더 밖 ({dirs}, 추가: stoner config set attach_dirs): {path}",
+                                  dirs=", ".join(map(str, dirs)), path=p), p)
     if not p.is_file():
         raise ValueError(t("파일 없음: {path}", path=p))
     size = p.stat().st_size

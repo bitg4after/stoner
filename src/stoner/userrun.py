@@ -371,10 +371,11 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
-    from stoner import batch, explain, runask
+    from stoner import batch, explain, oprequest, runask
     runask.reset()
     explain.reset()
     batch.reset()
+    oprequest.reset()
 
 
 def _log(msg: str) -> None:
@@ -826,9 +827,9 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
 
 
 def _new_code() -> str:
-    from stoner import runask
+    from stoner import oprequest, runask
     with _lock:
-        used = {p.code for p in _pins.values()} | runask.codes()
+        used = {p.code for p in _pins.values()} | runask.codes() | oprequest.codes()
     while True:
         code = f"{secrets.randbelow(10 ** 6):06d}"
         if code not in used:
@@ -1058,6 +1059,11 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
                 ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
                 pin.expiry_warned = True
     _post_notes(ch, log)
+    from stoner import oprequest  # S9 일회 승인: 실행·만료·카드 (실패해도 run 관리는 계속)
+    try:
+        oprequest.flush(conn, ch, now, log)
+    except Exception as e:
+        log(f"operation flush error: {type(e).__name__}: {e}")
 
 
 def _post_notes(ch, log) -> None:
@@ -1094,10 +1100,11 @@ def _refuse(why: str, m: Inbound | None = None) -> Hit:
 def _live_code(text: str) -> bool:
     if not _CODE_RE.fullmatch(text):
         return False
-    from stoner import runask
+    from stoner import oprequest, runask
     digits = re.sub(r"\D", "", text)
     with _lock:
-        return any(hmac.compare_digest(c, digits) for c in [*(p.code for p in _pins.values()), *runask.codes()])
+        return any(hmac.compare_digest(c, digits)
+                   for c in [*(p.code for p in _pins.values()), *runask.codes(), *oprequest.codes()])
 
 
 def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | None:
@@ -1244,6 +1251,11 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
             _fails.clear()
         _log(f"risky ask {ask.token} {'거부' if deny else '허용'}: {m.channel}:{m.author_id} ({m.external_id})")
         return Hit(runask.answer(conn, m.channel, cfg.chat, ask, deny, now))
+    from stoner import oprequest  # S9 일회 승인 (거부된 첨부·launch)
+    if op := oprequest.take(conn, m, cfg, code, now, deny):
+        with _lock:
+            _fails.clear()
+        return op
     with _lock:
         pin = None if deny else next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
         if pin is None and (why := runask.restart_grace(now)):  # 재시작으로 사라진 옛 위험 확인 코드일 수 있음
@@ -1257,6 +1269,7 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
                 for run_id in ids:
                     cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
                 runask.cancel_all(t("코드 {n}번 틀림", n=n))
+                oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
                 return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
             return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
         return _start(conn, m, cfg, pin, now)
@@ -1313,6 +1326,8 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     n = sum(cancel(conn, run_id, now, t("사용자가 채널에서 끔 (/run off)"), tell=True) for run_id in ids)
     from stoner import runask
     n += runask.cancel_all(t("사용자가 채널에서 끔 (/run off)"))
+    from stoner import oprequest
+    n += oprequest.revoke_all(conn, t("사용자가 채널에서 끔 (/run off)"), now)
     _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
     return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
 
@@ -1321,9 +1336,10 @@ def pending_text(conn: sqlite3.Connection) -> str:
     """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
     names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
     rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
-    from stoner import runask
+    from stoner import oprequest, runask
     return "\n".join([*(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
-                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn)]) or t("열린 실행 요청 없음")
+                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn),
+                      *oprequest.open_lines(conn)]) or t("열린 실행 요청 없음")
 
 
 def stop() -> str:

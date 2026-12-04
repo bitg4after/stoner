@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 실행 승인이 켜져 있으면 허용 폴더 밖이라 거부된 첨부와 작업 폴더 밖이라 거부된 `--to new:` 띄우기가 일회 승인 요청이 됩니다. 거부 줄 끝에 요청 ID가 붙고, 승인 전용 대화에 전체 경로·크기·SHA-256·보낼 곳·비밀값을 가린 미리 보기가 올라갑니다. 10분 안에 `/run <코드>`를 입력하면 바이트·폴더 identity·보낼 곳·승인 대화를 다시 확인한 뒤 그 대상만 한 번 실행합니다. 비밀 파일은 요청이 되지 않고, 보내다 끊긴 것은 `execution-unknown`으로 남기고 다시 보내지 않습니다.
 - `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.

@@ -1,0 +1,639 @@
+"""S9 일회 승인: 거부된 동작 하나를 사용자 승인 전용 대화(userrun 의 run_chat)에서 한 번만 허락받음 (docs/design/s9-approval-path.md).
+
+지금 연결된 동작 (close 는 후속):
+- attachment: `send --attach` 가 허용 폴더(report 폴더·attach_dirs) 밖이라 거부한 파일 하나를 채널 기본 대화로 보냄
+- launch: `send --to new:<폴더>` 가 작업 폴더 밖이라 거부한 새 작업 세션 띄우기
+
+지키는 것:
+- 요청은 사용자 승인 원격 실행이 켜져 있을 때(userrun.load)만 만듦. 꺼져 있으면 지금처럼 거부만 (원래 거부 문구는 그대로,
+  같은 줄 끝에 요청 ID 만 붙임). 비밀 파일·보호 폴더·다른 사람 요청을 처리 중인 세션은 요청을 만들지 않음 (fail closed)
+- operation_request 행은 표시·감사용. 코드·실행할 대상(파일 바이트·폴더 identity·보낼 곳)은 카드를 올린 listen 메모리(_pins)에만
+  고정하고, DB 행을 고쳐도 승인·보낼 곳·만료가 바뀌지 않음. 코드는 DB·로그·다른 대화에 남기지 않음
+- 코드 입력은 userrun.channel_command 의 검증(허용 사용자 → 설정 승인 → 승인 전용 대화 → 직접 입력 → 승인 사용자)을 거친 것만.
+  1회용(받으면 바로 메모리에서 지움), 유효 10분(누를 때와 실행 직전 모두 확인). 같은 코드를 다시 넣으면 이미 처리된 결과만 알림
+- 실행 직전 다시 확인: 승인 대화 설정·인원, 파일 실제 경로·바이트 sha256, 보낼 곳, 폴더 identity. 하나라도 다르면 실행하지 않음
+- 실행 중 채널 오류·listen 재시작은 execution-unknown 으로 닫고 다시 보내지 않음 (애매한 첨부·띄우기는 재실행 안 함)
+
+상태 (M2 원장 이름): requested → presented → approved(result_ref 가 있으면 완료) / declined(사용자 거절) /
+expired(만료·listen 재시작) / revoked(재확인 실패·설정 꺼짐·카드에 다 안 들어감 등 stoner 가 거둠) / execution-unknown"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from stoner import i18n, store
+from stoner.channels import ChannelError
+
+_EN = {
+    "일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)":
+        "one-time approval request #{id} (runs once if the user approves it in the approval conversation within 10 minutes)",
+    "📎 일회 승인 요청 #{id} — 허용 폴더 밖 첨부를 한 번 보냄": "📎 One-time approval #{id} — send one attachment from outside the allowed folders",
+    "🚀 일회 승인 요청 #{id} — 작업 폴더 밖에서 새 작업 세션을 한 번 띄움":
+        "🚀 One-time approval #{id} — launch one worker session outside the work folder",
+    "파일: `{path}`": "File: `{path}`",
+    "폴더: `{path}`": "Folder: `{path}`",
+    "크기 {size}바이트 · sha256 `{sha}`": "Size {size} bytes · sha256 `{sha}`",
+    "넘길 일 sha256 `{sha}` · 엔진 {engine}": "Handoff sha256 `{sha}` · engine {engine}",
+    "보낼 곳: {dest}": "Destination: {dest}",
+    "요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}": "Requested by (self-reported, unverified): {who}",
+    "함께 보낼 글 (에이전트가 씀): {body}": "Accompanying text (written by the agent): {body}",
+    "미리 보기 (앞 {shown}줄 / 전체 {n}줄, 비밀값 모양은 가림):": "Preview (first {shown} of {n} lines, secret-looking values masked):",
+    "… 나머지 {more}줄 생략 (전체 {n}줄)": "… {more} more lines omitted ({n} in total)",
+    "이진 파일 — 미리 보기 없음": "binary file — no preview",
+    "넘길 일 (앞 {shown}줄 / 전체 {n}줄):": "Handoff (first {shown} of {n} lines):",
+    "승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):":
+        "Approving runs this exact target once. Copy the command below into this conversation (expires {at}):",
+    "거절: `/run no {code}`": "Decline: `/run no {code}`",
+    "#{id} 코드 무효: {why}": "#{id} code void: {why}",
+    "✅ #{id} 승인 — 실행 직전 대상을 다시 확인한 뒤 결과를 여기로 알림":
+        "✅ #{id} approved — the target is rechecked right before running and the result is posted here",
+    "❌ #{id} 거절함": "❌ #{id} declined",
+    "#{id} 는 이미 처리됨 ({state})": "#{id} was already handled ({state})",
+    "#{id} 만료됨": "#{id} expired",
+    "#{id} 는 취소됐거나 이미 처리됨": "#{id} was canceled or already handled",
+    "📎 #{id} 보냄: {dest}": "📎 #{id} sent: {dest}",
+    "🚀 #{id} 새 작업 세션 띄움: {sid}": "🚀 #{id} launched a worker session: {sid}",
+    "⚠️ #{id} 실행 안 함: {why}": "⚠️ #{id} not run: {why}",
+    "⚠️ #{id} 결과 모름 (다시 시도하지 않음): {err}": "⚠️ #{id} outcome unknown (not retried): {err}",
+    "[stoner 일회 승인] #{id} {what}": "[stoner one-time approval] #{id} {what}",
+    "만료": "expired",
+    "요청 닫힘": "request closed",
+    "사용자가 거절": "declined by the user",
+    "원격 실행이 꺼짐 ({why})": "remote run is off ({why})",
+    "listen 이 다시 시작돼 코드가 사라짐": "listen restarted and the code is gone",
+    "listen 이 다시 시작돼 결과를 모름": "listen restarted and the outcome is unknown",
+    "요청 행이 listen 밖에서 바뀜": "the request row was changed outside listen",
+    "승인 카드 한 글에 대상 설명이 다 들어가지 않음 (자르지 않고 거둠)":
+        "the target descriptor does not fit in one approval post (withdrawn rather than truncated)",
+    "경로에 보이지 않는 문자·백틱이 있음": "the path has invisible characters or backticks",
+    "승인 대화 설정이 바뀜": "the approval conversation setting changed",
+    "승인 대화 인원이 맞지 않음: {why}": "approval conversation membership is wrong: {why}",
+    "보낼 곳이 바뀜 ({old} → {new})": "the destination changed ({old} → {new})",
+    "파일이 바뀜 (sha256 {old} → {new})": "the file changed (sha256 {old} → {new})",
+    "파일 실제 경로가 바뀜: {path}": "the file's real path changed: {path}",
+    "파일을 읽을 수 없음: {err}": "cannot read the file: {err}",
+    "비밀 파일·보호 폴더": "secret file or protected folder",
+    "폴더가 바뀜: {path}": "the folder changed: {path}",
+    "넘길 일 내용이 기록과 다름": "the handoff content differs from the record",
+    "채널이 다름 ({channel})": "different channel ({channel})",
+    "승인 요청을 올리지 못함: {err}": "could not post the approval request: {err}",
+}
+t = i18n.translator(_EN)
+
+TTL = 600.0                       # 일회 승인 10분 (등록한 run 의 기본 30분과 별개)
+MAX_OPEN = 5                      # 열린 요청 수 상한 (승인 대화 도배 방지)
+PREVIEW_LINES, PREVIEW_CHARS = 3, 120
+BODY_CHARS = 300
+POST_ATTEMPTS = 3
+OPEN = ("requested", "presented")
+FINAL = ("approved", "declined", "expired", "revoked", "execution-unknown")
+COLUMNS = ("id", "kind", "requester", "canonical_subject", "destination", "payload_digest", "created_at", "expires_at",
+           "state", "source_message", "result_ref", "payload", "boot", "thread_ref", "external_id", "attempts",
+           "decided_by", "decided_at", "error")
+
+
+@dataclass
+class Pin:
+    """카드를 올릴 때 listen 이 메모리에 고정한 대상. 사람이 본 것 = 실행되는 것."""
+    id: str
+    kind: str
+    code: str = field(repr=False)
+    subject: str                   # 실제 경로 (파일·폴더)
+    digest: str                    # 파일 바이트 또는 넘길 일의 sha256
+    destination: str
+    channel: str
+    thread_ref: str                # 승인 전용 대화
+    expires_at: float
+    requester: str
+    payload: dict = field(repr=False)
+    data: bytes = field(default=b"", repr=False)   # attachment: 보낼 바이트
+    identity: tuple = ()           # launch: (st_dev, st_ino)
+    external_id: str | None = None
+
+
+_pins: dict[str, Pin] = {}         # 요청 ID → Pin (이 listen 프로세스 메모리에만)
+_ready: list[tuple[Pin, str]] = []  # 코드가 맞아 다음 관리 회차에 실행할 것 (Pin, 승인한 사람)
+_used: dict[str, tuple[str, float]] = {}  # 쓴 코드 → (요청 ID, 잊을 시각): 다시 입력하면 결과만 알림
+_retired: list[Pin] = []           # 닫힌 카드: 다음 회차에 코드 글을 '무효' 로 고침
+_state = {"boot": None}
+
+
+def _lock():
+    from stoner import userrun
+    return userrun._lock
+
+
+def reset() -> None:
+    with _lock():
+        _pins.clear()
+        _ready.clear()
+        _used.clear()
+        _retired.clear()
+        _state["boot"] = None
+
+
+def codes() -> set[str]:
+    with _lock():
+        return {p.code for p in _pins.values()}
+
+
+def _boot() -> str:
+    from stoner import userrun
+    return userrun.BOOT
+
+
+# ---------- 대상 판정 ----------
+
+def sensitive(p: Path) -> bool:
+    """비밀 파일 이름 또는 보호 폴더(비밀값·에이전트 설정·stoner 데이터) 안·그 자체."""
+    from stoner import guard, readonly
+    if guard._SECRET_NAME.match(p.name):
+        return True
+    return any(readonly._under(p, d) or readonly._under(d, p) and p.is_dir()
+               for d in readonly._sensitive() + readonly._stoner_data())
+
+
+def _bad_path(p: Path) -> bool:
+    from stoner import userrun
+    return "`" in str(p) or userrun.hidden_char(str(p)) is not None
+
+
+def _destination(conn, channel: str) -> str | None:
+    thread = store.get_setting(conn, f"{channel}_chat", "").strip()
+    return f"{channel}:{thread}" if thread else None
+
+
+def _identity(p: Path) -> list[int]:
+    st = os.stat(p)
+    return [st.st_dev, st.st_ino]
+
+
+def _launch_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _read(path: str) -> bytes:
+    """링크를 따라가지 않고 일반 파일만 읽음. 아니면 OSError·ValueError."""
+    from stoner import mailbox
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        data = f.read(mailbox.ATTACH_MAX + 1)
+    if len(data) > mailbox.ATTACH_MAX:
+        raise ValueError("too large")
+    return data
+
+
+# ---------- 요청 (에이전트 CLI: 거부 직후) ----------
+
+def _may_request(conn, requester: str, now: float) -> bool:
+    from stoner import mailbox, userrun
+    cfg, _ = userrun.load(conn)
+    if cfg is None or mailbox._guarded_send(conn, requester, now):
+        return False
+    if conn.execute("SELECT 1 FROM session_guard g JOIN agent_session s ON s.session_id = g.session_id "
+                    "WHERE s.ended_at IS NULL LIMIT 1").fetchone():
+        return False  # 다른 사람의 요청을 처리 중인 세션이 있는 동안은 (userrun.request 와 같은 이유)
+    marks = ",".join("?" * len(OPEN))
+    n = conn.execute(f"SELECT COUNT(*) FROM operation_request WHERE state IN ({marks}) AND expires_at > ?",
+                     (*OPEN, now)).fetchone()[0]
+    return n < MAX_OPEN
+
+
+def _insert(conn, kind: str, requester: str, subject: str, destination: str, digest: str, payload: dict,
+            now: float, source: str | None) -> str:
+    marks = ",".join("?" * len(OPEN))
+    same = conn.execute(f"SELECT id FROM operation_request WHERE kind = ? AND requester = ? AND canonical_subject = ? "
+                        f"AND destination = ? AND payload_digest = ? AND state IN ({marks}) AND expires_at > ?",
+                        (kind, requester, subject, destination, digest, *OPEN, now)).fetchone()
+    if same:
+        return same[0]
+    while True:
+        rid = secrets.token_hex(3)
+        if not conn.execute("SELECT 1 FROM operation_request WHERE id = ?", (rid,)).fetchone():
+            break
+    conn.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest, "
+                 "created_at, expires_at, state, source_message, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)",
+                 (rid, kind, requester, subject, destination, digest, now, now + TTL, source,
+                  json.dumps(payload, ensure_ascii=False)))
+    _event(conn, now, rid, "requested", source="cli", kind=kind, subject=subject, destination=destination,
+           digest=digest, requester=requester)
+    return rid
+
+
+def request_attachment(conn, requester: str, to_value: str, path: str, body: str, now: float,
+                       source: str | None = None) -> str | None:
+    """허용 폴더 밖이라 거부된 첨부 하나 → 요청 ID. 요청을 만들 수 없으면 None (원래 거부만)."""
+    from stoner import mailbox
+    try:
+        p = Path(path).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    channel = (to_value or "").strip()
+    if ":" in channel or sensitive(p) or _bad_path(p) or not _may_request(conn, requester, now):
+        return None
+    from stoner import userrun
+    cfg, _ = userrun.load(conn)
+    destination = _destination(conn, channel)
+    if cfg is None or channel != cfg.channel or not destination or destination == f"{cfg.channel}:{cfg.chat}":
+        return None
+    try:
+        data = _read(str(p))
+    except (OSError, ValueError):
+        return None
+    if len(data) > mailbox.ATTACH_MAX:
+        return None
+    payload = {"v": 1, "to": channel, "size": len(data), "body": body[:2000]}
+    with conn:
+        return _insert(conn, "attachment", requester, str(p), destination, hashlib.sha256(data).hexdigest(), payload,
+                       now, source)
+
+
+def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, subject=None, ticket_key=None, refs=(),
+                   priority="normal", engine="claude", model=None, tags=()) -> str | None:
+    """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None."""
+    try:
+        p = Path(cwd).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not p.is_dir() or sensitive(p) or _bad_path(p) or not _may_request(conn, requester, now):
+        return None
+    payload = {"v": 1, "dir": str(p), "identity": _identity(p), "body": body, "subject": subject,
+               "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
+               "tags": list(tags)}
+    with conn:
+        return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
+                       refs[0].lstrip("#") if refs else None)
+
+
+def refusal_note(rid: str | None) -> str:
+    return " · " + t("일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)", id=rid) if rid else ""
+
+
+# ---------- 기록 ----------
+
+def _event(conn, now: float, rid: str, what: str, source: str = "listen", **payload) -> None:
+    """기록 한 줄 (event_log). 코드·파일 내용은 넣지 않음. 커밋은 부른 쪽."""
+    conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'operation_request', ?, ?, ?)",
+                 (now, f"operation #{rid} {what}", json.dumps({"id": rid, **payload}, ensure_ascii=False), source))
+
+
+def _rows(conn, where: str, args=()) -> list[dict]:
+    cols = ", ".join(COLUMNS)
+    return [dict(zip(COLUMNS, r)) for r in conn.execute(f"SELECT {cols} FROM operation_request WHERE {where}", args)]
+
+
+def _tell(conn, requester: str, rid: str, what: str, now: float) -> None:
+    if not store.session_exists(conn, requester):
+        return
+    from stoner import mailbox
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=requester, now=now,
+                 body=t("[stoner 일회 승인] #{id} {what}", id=rid, what=what))
+
+
+def _set(conn, rid: str, state: str, now: float, why: str | None = None, only=OPEN, tell: str | None = None,
+         **cols) -> bool:
+    """상태를 바꿈 (only 상태일 때만). 바꿨으면 True."""
+    sets = ", ".join(["state = ?", "error = COALESCE(?, error)", *(f"{k} = ?" for k in cols)])
+    marks = ",".join("?" * len(only))
+    with conn:
+        n = conn.execute(f"UPDATE operation_request SET {sets} WHERE id = ? AND state IN ({marks})",
+                         (state, why, *cols.values(), rid, *only)).rowcount
+        if n == 1:
+            _event(conn, now, rid, state, why=why)
+            row = conn.execute("SELECT requester FROM operation_request WHERE id = ?", (rid,)).fetchone()
+            if row and tell:
+                _tell(conn, row[0], rid, tell, now)
+    return n == 1
+
+
+def _drop(rid: str) -> Pin | None:
+    with _lock():
+        pin = _pins.pop(rid, None)
+        if pin:
+            _retired.append(pin)
+    return pin
+
+
+def _close(conn, rid: str, state: str, why: str, now: float) -> bool:
+    _drop(rid)
+    return _set(conn, rid, state, now, why, tell=f"{state}: {why}")
+
+
+# ---------- 카드 (listen 관리 흐름) ----------
+
+def _preview(data: bytes) -> list[str]:
+    from stoner import userrun
+    if b"\x00" in data[:8192]:
+        return [t("이진 파일 — 미리 보기 없음")]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [t("이진 파일 — 미리 보기 없음")]
+    lines = text.splitlines()
+    shown = [userrun._clean(userrun.redact_output(line), PREVIEW_CHARS) for line in lines[:PREVIEW_LINES]]
+    out = [t("미리 보기 (앞 {shown}줄 / 전체 {n}줄, 비밀값 모양은 가림):", shown=len(shown), n=len(lines)),
+           userrun._fence("\n".join(shown))]
+    if len(lines) > PREVIEW_LINES:
+        out.append(t("… 나머지 {more}줄 생략 (전체 {n}줄)", more=len(lines) - PREVIEW_LINES, n=len(lines)))
+    return out
+
+
+def compose(conn, pin: Pin) -> str:
+    """카드 한 글: 대상 전체 설명 + 코드. 경로·digest·보낼 곳은 자르지 않음 (안 들어가면 부른 쪽이 거둠)."""
+    from stoner import ingress, userrun
+    who = userrun._clean(ingress._sender_label(conn, pin.requester), 60)
+    if pin.kind == "attachment":
+        head = [t("📎 일회 승인 요청 #{id} — 허용 폴더 밖 첨부를 한 번 보냄", id=pin.id),
+                t("파일: `{path}`", path=pin.subject),
+                t("크기 {size}바이트 · sha256 `{sha}`", size=len(pin.data), sha=pin.digest),
+                t("보낼 곳: {dest}", dest=pin.destination),
+                t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who)]
+        if body := userrun._clean(pin.payload.get("body") or "", BODY_CHARS):
+            head.append(t("함께 보낼 글 (에이전트가 씀): {body}", body=body))
+        head += _preview(pin.data)
+    else:
+        lines = (pin.payload.get("body") or "").splitlines()
+        shown = [userrun._clean(userrun.redact_output(line), PREVIEW_CHARS) for line in lines[:PREVIEW_LINES]]
+        head = [t("🚀 일회 승인 요청 #{id} — 작업 폴더 밖에서 새 작업 세션을 한 번 띄움", id=pin.id),
+                t("폴더: `{path}`", path=pin.subject),
+                t("넘길 일 sha256 `{sha}` · 엔진 {engine}", sha=pin.digest, engine=pin.payload.get("engine") or "claude"),
+                t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who),
+                t("넘길 일 (앞 {shown}줄 / 전체 {n}줄):", shown=len(shown), n=len(lines)),
+                userrun._fence("\n".join(shown))]
+    head += ["", t("승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):", at=userrun._clock(pin.expires_at)),
+             userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
+    return "\n".join(head)
+
+
+def _verify_attachment(conn, subject: str, digest: str, destination: str, to: str) -> tuple[bytes, str | None]:
+    """(지금 바이트, 문제) — 실제 경로·바이트·보낼 곳이 기록과 같은지."""
+    p = Path(subject)
+    try:
+        real = p.resolve(strict=True)
+    except (OSError, RuntimeError) as e:
+        return b"", t("파일을 읽을 수 없음: {err}", err=e)
+    if str(real) != subject:
+        return b"", t("파일 실제 경로가 바뀜: {path}", path=real)
+    if sensitive(real):
+        return b"", t("비밀 파일·보호 폴더")
+    try:
+        data = _read(subject)
+    except (OSError, ValueError) as e:
+        return b"", t("파일을 읽을 수 없음: {err}", err=e)
+    sha = hashlib.sha256(data).hexdigest()
+    if not hmac.compare_digest(sha, digest):
+        return b"", t("파일이 바뀜 (sha256 {old} → {new})", old=digest[:16], new=sha[:16])
+    now_dest = _destination(conn, to)
+    if now_dest != destination:
+        return b"", t("보낼 곳이 바뀜 ({old} → {new})", old=destination, new=now_dest or "-")
+    return data, None
+
+
+def _verify_launch(subject: str, identity) -> str | None:
+    p = Path(subject)
+    try:
+        real = p.resolve(strict=True)
+        ident = _identity(real)
+    except (OSError, RuntimeError):
+        return t("폴더가 바뀜: {path}", path=subject)
+    if str(real) != subject or not real.is_dir() or list(ident) != list(identity) or sensitive(real):
+        return t("폴더가 바뀜: {path}", path=subject)
+    return None
+
+
+def _present(conn, ch, cfg, row: dict, now: float, log) -> None:
+    from stoner import userrun
+
+    def revoke(why: str) -> None:
+        _close(conn, row["id"], "revoked", why, now)
+        log(f"operation #{row['id']} → revoked: {why}")
+
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except ValueError:
+        payload = {}
+    try:
+        many = userrun.crowd(ch, cfg.chat)
+    except ChannelError as e:
+        log(f"operation #{row['id']}: {e}")
+        return
+    if many:
+        return revoke(t("승인 대화 인원이 맞지 않음: {why}", why=many))
+    if _bad_path(Path(row["canonical_subject"])):
+        return revoke(t("경로에 보이지 않는 문자·백틱이 있음"))
+    data, identity = b"", ()
+    if row["kind"] == "attachment":
+        to = str(payload.get("to") or "")
+        if to != ch.name:
+            return revoke(t("채널이 다름 ({channel})", channel=to or "-"))
+        data, why = _verify_attachment(conn, row["canonical_subject"], row["payload_digest"], row["destination"], to)
+        if why:
+            return revoke(why)
+    elif row["kind"] == "launch":
+        identity = tuple(payload.get("identity") or ())
+        if payload.get("dir") != row["canonical_subject"] or _launch_digest(payload) != row["payload_digest"]:
+            return revoke(t("넘길 일 내용이 기록과 다름"))
+        if why := _verify_launch(row["canonical_subject"], identity):
+            return revoke(why)
+    else:
+        return revoke(f"unknown kind {row['kind']}")
+    expires = min(row["expires_at"], row["created_at"] + TTL, now + TTL)
+    pin = Pin(id=row["id"], kind=row["kind"], code=userrun._new_code(), subject=row["canonical_subject"],
+              digest=row["payload_digest"], destination=row["destination"], channel=cfg.channel, thread_ref=cfg.chat,
+              expires_at=expires, requester=row["requester"], payload=payload, data=data, identity=identity)
+    card = compose(conn, pin)
+    if len(card) > userrun.POST_MAX:
+        return revoke(t("승인 카드 한 글에 대상 설명이 다 들어가지 않음 (자르지 않고 거둠)"))
+    try:
+        pin.external_id = ch.reply(pin.thread_ref, card, None)
+    except ChannelError as e:
+        if (row["attempts"] or 0) + 1 >= POST_ATTEMPTS:
+            return revoke(t("승인 요청을 올리지 못함: {err}", err=e))
+        with conn:
+            conn.execute("UPDATE operation_request SET attempts = attempts + 1 WHERE id = ?", (row["id"],))
+        return
+    if not _set(conn, row["id"], "presented", now, only=("requested",), boot=_boot(), thread_ref=pin.thread_ref,
+                external_id=pin.external_id):
+        with _lock():
+            _retired.append(pin)
+        return
+    with _lock():
+        _pins[pin.id] = pin
+    log(f"operation #{pin.id} 승인 요청 보냄: {pin.kind} {pin.subject} sha256 {pin.digest[:16]}")
+
+
+def _retire_posts(ch, log) -> None:
+    edit = getattr(ch, "edit_message", None)
+    with _lock():
+        gone, _retired[:] = list(_retired), []
+    for pin in gone:
+        if edit and pin.external_id:
+            try:
+                edit(pin.thread_ref, pin.external_id, t("#{id} 코드 무효: {why}", id=pin.id, why=t("요청 닫힘")))
+            except ChannelError as e:
+                log(f"operation #{pin.id}: {e}")
+
+
+# ---------- 코드 입력 (userrun._claim 이 부름) ----------
+
+def take(conn, m, cfg, code: str, now: float, deny: bool):
+    """코드가 이 모듈 것이면 userrun.Hit, 아니면 None. 맞으면 1회용으로 가져가 실행 줄에 넣음 (실행은 다음 관리 회차)."""
+    from stoner import userrun
+    with _lock():
+        for used, (rid, until) in list(_used.items()):
+            if until <= now:
+                del _used[used]
+        pin = next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
+        seen = None if pin else next((rid for c, (rid, _) in _used.items() if hmac.compare_digest(c, code)), None)
+        if pin:
+            del _pins[pin.id]
+            _used[pin.code] = (pin.id, pin.expires_at)
+            _retired.append(pin)
+    if seen:
+        row = conn.execute("SELECT state, result_ref FROM operation_request WHERE id = ?", (seen,)).fetchone()
+        return userrun.Hit(t("#{id} 는 이미 처리됨 ({state})", id=seen, state=row[0] if row else "-"))
+    if pin is None:
+        return None
+    who = f"{m.channel}:{m.author_id}"
+    if pin.expires_at <= now:
+        _set(conn, pin.id, "expired", now, t("만료"), tell=t("만료"))
+        return userrun.Hit(t("#{id} 만료됨", id=pin.id))
+    if pin.channel != m.channel or pin.thread_ref != cfg.chat:
+        _set(conn, pin.id, "revoked", now, t("승인 대화 설정이 바뀜"), tell=t("승인 대화 설정이 바뀜"))
+        return userrun.Hit(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id))
+    if deny:
+        _set(conn, pin.id, "declined", now, t("사용자가 거절"), tell=t("사용자가 거절"), decided_by=who, decided_at=now)
+        userrun._log(f"operation #{pin.id} 거절: {who} ({m.external_id})")
+        return userrun.Hit(t("❌ #{id} 거절함", id=pin.id))
+    if not _set(conn, pin.id, "approved", now, only=("presented",), decided_by=who, decided_at=now, boot=_boot()):
+        return userrun.Hit(t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id))
+    with _lock():
+        _ready.append((pin, who))
+    userrun._log(f"operation #{pin.id} 승인: {who} ({m.external_id}) {pin.kind} {pin.subject} sha256 {pin.digest[:16]}")
+    return userrun.Hit(t("✅ #{id} 승인 — 실행 직전 대상을 다시 확인한 뒤 결과를 여기로 알림", id=pin.id))
+
+
+def revoke_all(conn, why: str, now: float) -> int:
+    """열린 요청을 모두 거둠 (/run off·코드 여러 번 틀림)."""
+    with _lock():
+        ids = set(_pins)
+    marks = ",".join("?" * len(OPEN))
+    ids |= {r[0] for r in conn.execute(f"SELECT id FROM operation_request WHERE state IN ({marks})", OPEN)}
+    return sum(_close(conn, rid, "revoked", why, now) for rid in ids)
+
+
+def open_lines(conn) -> list[str]:
+    from stoner import userrun
+    marks = ",".join("?" * len(OPEN))
+    return [f"#{r['id']} {r['kind']} · `{userrun._plain(r['canonical_subject'])}` · {userrun._clock(r['expires_at'])}"
+            for r in _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)]
+
+
+# ---------- 실행 (listen 관리 흐름) ----------
+
+def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
+    from stoner import ingress, userrun
+
+    def say(text: str) -> None:
+        try:
+            ch.reply(pin.thread_ref, text, pin.external_id)
+        except ChannelError as e:
+            log(f"operation #{pin.id}: {e}")
+
+    def refuse(why: str) -> None:
+        _set(conn, pin.id, "revoked", now, why, only=("approved",), tell=why)
+        log(f"operation #{pin.id} → revoked: {why}")
+        say(t("⚠️ #{id} 실행 안 함: {why}", id=pin.id, why=why))
+
+    cfg, off = userrun.load(conn, ch.name)
+    if cfg is None:
+        return refuse(t("원격 실행이 꺼짐 ({why})", why=off))
+    if cfg.channel != pin.channel or cfg.chat != pin.thread_ref or ch.name != pin.channel:
+        return refuse(t("승인 대화 설정이 바뀜"))
+    if pin.expires_at <= now:
+        return refuse(t("만료"))
+    try:
+        many = userrun.crowd(ch, pin.thread_ref)
+    except ChannelError as e:
+        many = str(e)
+    if many:
+        return refuse(t("승인 대화 인원이 맞지 않음: {why}", why=many))
+    if pin.kind == "attachment":
+        data, why = _verify_attachment(conn, pin.subject, pin.digest, pin.destination, str(pin.payload.get("to")))
+        if why or data != pin.data:
+            return refuse(why or t("파일이 바뀜 (sha256 {old} → {new})", old=pin.digest[:16], new="?"))
+        thread = pin.destination.split(":", 1)[1]
+        name = re.sub(r"[^\w.-]", "_", Path(pin.subject).name) or "attachment"
+        try:
+            if body := (pin.payload.get("body") or "").strip():
+                ch.reply(thread, body, None)
+            ext = ch.send_document(thread, name, pin.data)
+        except ChannelError as e:
+            _set(conn, pin.id, "execution-unknown", now, str(e), only=("approved",), tell=str(e))
+            log(f"operation #{pin.id} → execution-unknown: {e}")
+            return say(t("⚠️ #{id} 결과 모름 (다시 시도하지 않음): {err}", id=pin.id, err=e))
+        _set(conn, pin.id, "approved", now, only=("approved",), result_ref=ext or f"{thread}:sent",
+             tell=t("📎 #{id} 보냄: {dest}", id=pin.id, dest=pin.destination))
+        log(f"operation #{pin.id} 보냄: {pin.destination}")
+        return say(t("📎 #{id} 보냄: {dest}", id=pin.id, dest=pin.destination))
+    if why := _verify_launch(pin.subject, pin.identity):
+        return refuse(why)
+    p = pin.payload
+    try:
+        msg_id, _ = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
+                                        ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
+                                        priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
+                                        model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject)
+    except ValueError as e:
+        return refuse(str(e))
+    sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
+    _set(conn, pin.id, "approved", now, only=("approved",), result_ref=msg_id,
+         tell=t("🚀 #{id} 새 작업 세션 띄움: {sid}", id=pin.id, sid=sid[0] if sid else "-"))
+    log(f"operation #{pin.id} 띄움: {pin.subject}")
+    say(t("🚀 #{id} 새 작업 세션 띄움: {sid}", id=pin.id, sid=sid[0] if sid else "-"))
+
+
+def flush(conn, ch, now: float, log=lambda *_: None) -> None:
+    """관리 회차: 재시작 정리 → 승인된 것 실행 → 만료·거둠 → 새 요청 카드 → 닫힌 카드 고침."""
+    from stoner import userrun
+    if _state["boot"] != _boot():  # 이 listen 의 첫 회차: 이전 listen 이 실행하다 끝난 것은 결과를 모름 (다시 하지 않음)
+        _state["boot"] = _boot()
+        for row in _rows(conn, "state = 'approved' AND result_ref IS NULL AND (boot IS NULL OR boot != ?)", (_boot(),)):
+            _set(conn, row["id"], "execution-unknown", now, t("listen 이 다시 시작돼 결과를 모름"), only=("approved",),
+                 tell=t("listen 이 다시 시작돼 결과를 모름"))
+    while True:
+        with _lock():
+            if not _ready:
+                break
+            pin, who = _ready.pop(0)
+        _execute(conn, ch, pin, who, now, log)
+    cfg, why = userrun.load(conn, ch.name)
+    marks = ",".join("?" * len(OPEN))
+    rows = _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)
+    open_ids = {r["id"] for r in rows}
+    with _lock():
+        stray = [p for p in _pins.values() if p.id not in open_ids]
+    for p in stray:  # 메모리에는 있는데 DB 행이 열린 상태가 아님: listen 밖에서 고친 행 → 거둠
+        _drop(p.id)
+        _set(conn, p.id, "revoked", now, t("요청 행이 listen 밖에서 바뀜"), only=("approved",) + OPEN,
+             tell=t("요청 행이 listen 밖에서 바뀜"))
+    for row in rows:
+        with _lock():
+            pin = _pins.get(row["id"])
+        if cfg is None:
+            _close(conn, row["id"], "revoked", t("원격 실행이 꺼짐 ({why})", why=why), now)
+        elif (pin.expires_at if pin else min(row["expires_at"], row["created_at"] + TTL)) <= now:
+            _close(conn, row["id"], "expired", t("만료"), now)
+        elif pin is None and row["state"] == "presented":
+            _close(conn, row["id"], "expired", t("listen 이 다시 시작돼 코드가 사라짐"), now)
+        elif pin is None:
+            _present(conn, ch, cfg, row, now, log)
+    _retire_posts(ch, log)
