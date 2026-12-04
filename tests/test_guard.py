@@ -577,6 +577,7 @@ def test_dispatcher_still_cannot_open_stoner_files_and_is_pointed_to_the_command
         for tool, tool_input in direct:
             assert _check("disp", tool, tool_input) == guard.DENY, (marked, tool, tool_input)
             reason = _reason("disp", tool, tool_input)
+            assert "MCP" in reason and "stoner query --tables" in reason
             assert "stoner log --msg" in reason and "stoner query" in reason and "stoner net status" in reason, reason
         with conn:
             conn.execute("INSERT OR IGNORE INTO session_guard VALUES ('disp', 'UBOB', ?)", (now,))
