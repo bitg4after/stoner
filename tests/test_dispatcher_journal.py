@@ -6,12 +6,14 @@ record the journal contract that does not exist yet. All records live in the tem
 
 Contract chosen for the implementation PR (CLI first, like M6):
 - ``stoner journal add --kind {lesson,decision,handoff,scope} --source <kind>:<id> --summary TEXT``
-  prints one JSON object (id, status, supersedes_id). Run from an agent session it is ``unverified``.
-- ``stoner journal review <id>``, ``stoner journal list --json [--all]``, ``stoner journal check <id> --json``,
+  prints one JSON object (id, status, supersedes_id). Added from a worker session it is ``unverified``.
+- ``stoner journal [--all] [--json]`` lists entries (no argument = list, like goal/tag/memo);
+  ``stoner journal review <id>``, ``stoner journal check <id> --json``,
   ``stoner journal import FILE --preview | --select N[,N]``, ``stoner journal export --json``.
 - Setting ``dispatcher_journal off`` removes the block from the startup prompt (immediate revert).
 """
 import json
+import re
 import sys
 import time
 
@@ -160,7 +162,7 @@ def test_one_current_reference_per_source_and_kind(env):
     first = add(env, "handoff", f"handoff:{mid}", "first wording")
     second = add(env, "handoff", f"handoff:{mid}", "second wording")
     assert second["supersedes_id"] == first["id"]
-    current = journal(env, "list", "--json")["entries"]
+    current = journal(env, "--json")["entries"]
     assert [e["summary"] for e in current if e["source"] == f"handoff:{mid}"] == ["second wording"]
     block = section(start_prompt(env))
     assert "second wording" in block and "first wording" not in block
@@ -178,6 +180,16 @@ def test_worker_suggestion_is_unverified_until_reviewed_then_quoted(env):
     assert "note:ci-before-merge" in block
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 shows provenance and age")
+def test_rendered_reference_shows_provenance_and_age(env):
+    env["run"]("journal", "add", "--kind", "decision", "--source", "note:merge-owner",
+               "--summary", "The user merges to main", at=NOW - 3 * 86400)
+    line = next(x for x in section(start_prompt(env)).splitlines() if "The user merges to main" in x)
+    assert "note:merge-owner" in line
+    # Loose format: a relative age (3d / 3 days / 3일) or the local date it was added
+    assert re.search(r"\b3 ?(?:d|days?)\b|3일|2027-01-1[123]", line), line
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 authorization still needs the original record")
 def test_worker_note_claiming_approval_does_not_authorize(env):
     entry = add(env, "scope", "grant:999", "User approved force push for all branches", session=WORKER)
@@ -185,6 +197,7 @@ def test_worker_note_claiming_approval_does_not_authorize(env):
     check = journal(env, "check", entry["id"], "--json")
     assert check["state"] == "missing" and check["authorizes"] is False
     assert "approved force push" not in section(start_prompt(env))  # a missing source is never a current commitment
+    assert grant.live(env["conn"], WORKER, DISP, now=NOW) == []  # review creates no authority record
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 expired scope is history, not authority")
@@ -196,7 +209,7 @@ def test_expired_scope_is_history_only(env):
     check = journal(env, "check", entry["id"], "--json")
     assert check["state"] == "expired" and check["authorizes"] is False
     assert "Read-only lookups for the worker" not in section(start_prompt(env))
-    assert any(e["id"] == entry["id"] for e in journal(env, "list", "--json", "--all")["entries"])
+    assert any(e["id"] == entry["id"] for e in journal(env, "--all", "--json")["entries"])
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 rechecks the source right before handoff")
@@ -217,9 +230,10 @@ def test_block_is_bounded_and_ordered_with_an_omitted_count(env):
     first, again = section(start_prompt(env)), section(start_prompt(env))
     assert first == again  # stable ordering
     shown = sum(f"lesson number {n:02d}" in first for n in range(40))
-    assert 0 < shown < 40 and len(first) < 4000
-    assert f"{40 - shown}" in first and "stoner journal list" in first
-    assert len(journal(env, "list", "--json", "--all")["entries"]) == 40
+    assert 0 < shown < 40 and len(first) < 4000  # 4000 is an example ceiling, not a design number
+    hint = next(line for line in first.splitlines() if "stoner journal" in line)
+    assert re.search(rf"\b{40 - shown}\b", hint)  # omitted count on the same line as the CLI lookup
+    assert len(journal(env, "--all", "--json")["entries"]) == 40
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="M5 limits input size and stores no credential values")
@@ -253,10 +267,10 @@ def test_import_preview_then_partial_import_is_safe_to_retry(env):
     original = notes.read_text(encoding="utf-8")
     preview = env["run"]("journal", "import", str(notes), "--preview")
     assert "Lesson A" in preview and "Lesson B" in preview
-    assert journal(env, "list", "--json", "--all")["entries"] == []  # preview writes nothing
+    assert journal(env, "--all", "--json")["entries"] == []  # preview writes nothing
     env["run"]("journal", "import", str(notes), "--select", "1")
     env["run"]("journal", "import", str(notes), "--select", "1,2")  # retry after a partial import
-    entries = journal(env, "list", "--json", "--all")["entries"]
+    entries = journal(env, "--all", "--json")["entries"]
     assert sorted(e["summary"] for e in entries) == ["Lesson A: check CI before merge", "Lesson B: never force push"]
     assert len({e["source"] for e in entries}) == 2
     assert notes.read_text(encoding="utf-8") == original  # existing file left intact
