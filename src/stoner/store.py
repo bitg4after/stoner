@@ -639,8 +639,15 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (SCHEMA_CODE_TIME, repr(CODE_TIME)))
         conn.commit()
-    from stoner import health  # M6: 이 코드가 DB 를 처음 연 때부터 계측 (스키마가 그대로인 기존 DB 도, 첫 관측과 별개)
-    health.ensure_started(conn, time.time())
+    # M6: 이 코드가 DB 를 처음 연 때부터 계측 (스키마가 그대로인 기존 DB 도, 첫 관측과 별개).
+    # hook 이 자주 열어서 기본 키 한 줄만 보고, 표시가 없을 때만 health 를 불러옴
+    try:
+        started = conn.execute("SELECT 1 FROM setting WHERE key = 'health_v1_started'").fetchone()
+    except sqlite3.Error:
+        started = True
+    if not started:
+        from stoner import health
+        health.ensure_started(conn, time.time())
     return conn
 
 

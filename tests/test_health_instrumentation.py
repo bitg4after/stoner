@@ -131,3 +131,8 @@ def test_weekly_html_shows_the_health_summary(monkeypatch, capsys):
     cli.main()
     page = capsys.readouterr().out
     assert '<details class="health">' in page and "handoffs  submitted 0" in page
+
+
+def test_start_setting_key_matches_the_store_fast_path():
+    import inspect
+    assert f"key = '{health.STARTED_SETTING}'" in inspect.getsource(store.connect)
