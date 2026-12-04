@@ -6,11 +6,40 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
 ### Added
 - Weekly report reminder: on Mondays the first agent session that starts gets one line suggesting last week's report (`stoner report weekly --prev --open`), which the agent passes on to you. It never makes the report itself, and stays quiet if last week's report was already made, if `install-schedule --report weekly` is registered, or once it has been shown that week. On by default; `stoner config set report_nudge off` turns it off, `report_nudge_day` (`mon`–`sun`) and `report_nudge_at` (`HH:MM`) change when. The Rust hook only reads the next check time and passes the check to Python once it has passed
 - Fewer Codex approval prompts: setup also proposes `sandbox_mode = "workspace-write"` and `approval_policy = "on-request"`, and separately proposes `rules/stoner-confirm.rules` so push, merge, delete and secret lookups keep asking. Existing files are diffed and backed up before replacement. `stoner doctor` reports missing values and rules, the prompts default to Yes in interactive setup, and `--no-codex-sandbox` skips the proposals.
 - Task board 'waiting' switches on its own: when a working session sends a reply to its handoff that ends in a question and ends its turn, the watchdog round records a wait (`ask-reply`) — the board shows `question in reply wait` and the waiting tab moves like other waits. Once an answer reaches the session and a new turn starts, it is running again. Always on, regardless of lane settings (Claude and Codex). The working-session prompt, dispatcher principles and skill describe the rule (only tasks the dispatcher owns are changed by hand)
 - `stoner setup`/`doctor` show moving waiting tabs (`wait_tab`) as a line with how to turn it off, and the tutorial mentions it. Orca is left alone by default (`wait_tab on` brings back the ⏳ title prefix)
+- `stoner codex-telegram` (opt-in) runs one Codex App Server turn and sends its local shell-command approvals to a Telegram DM card with one-time approve and the server's decline/cancel choices. Only the designated user in the private chat can answer, on the original card; the buttons are removed once a decision is sent and the card shows the command result. `--plan` relays one blocking choice question (two or three options) and sends the chosen label back; the turn stops instead of guessing when the question cannot be shown safely, the card expires or delivery fails (#69, #72)
+- Pending memos that wait on the user: the `stoner status` and MCP status board add a "waiting on the user" block (oldest first, expired questions marked) for PENDING memos tied to a channel question, plus a count of PENDING memos untouched for 7+ days. `stoner memo --stale [DAYS]` lists them. The watchdog tells the dispatcher once when a linked question expired a day ago without a quoted reply (14-day window). `stoner memo list` and other one-word subcommands print a hint instead of saving a memo. The dispatcher principles ask to note the question `#ID` in PENDING memos and close them when answered (#83)
+- `slack_codex_approval_notices` (default on): `off` stops Codex approval-wait notices in Slack threads; Telegram is unaffected (#81)
+- Requests the user types in the dispatcher terminal are recorded by the `UserPromptSubmit` hook (`terminal_prompt`) with an ID. A handoff with `--ref '#<id>'` shows the receiving session `user's original · terminal #<id>` and the original line, judged the same way as channel originals (Python and Rust) (#76)
+
+### Changed
+- `stoner top` puts message delivery and previews first and keeps the selection by ID on refresh. Events lists recent work changes first, with a system-event filter and links to work details. Memos shows state and kind, provides a state filter and body search, and shows approval sources and expiry in details.
+- The watchdog round now sorts every tab in `stoner-wait` that is not waiting, not only completed workers: a tab dropped there by hand, or one whose wait ended but stayed, moves to the lane for its state (running, idle or done) ([session-lanes](docs/spec/session-lanes-v1.md)). Tabs still waiting, tabs waittab is about to restore, tabs with a dialog, choice list or pending remote approval on screen, the dispatcher and the tab you are looking at stay; idle and done tabs wait until `lane_idle_after_sec` after the turn so a question turn is not pulled out and back in. Tabs you keep by hand belong in `stoner-dispatcher` or your own workspace, which lanes never touch
+- Dispatcher principles take over the runtime-independent rules that lived only in the Claude dispatcher's memory, so Codex dispatchers get them too: status reports cover work handed off and work done directly, naming the sources read and what is not visible; review fixes go to the authoring session (a `--reply` to the review message reaches the reviewer) after checking the PR's state and head (#75)
+- Dispatcher principles: read-only duplicate or stale reference notifications no longer need a per-message `ack`; handoff accept/complete acks stay (#66)
+- A Codex worker's approval prompt left open past the watchdog delay (15 s by default) notifies the dispatcher once; parallel hooks and brief retries of the same approval are coalesced (#68)
+- Auto-close keeps a finished worker's tab while it still owns an open request on the task board (working, review, waiting-user, waiting-session) or a PR it created that is not closed or merged (an unknown PR state also keeps it) (#78)
+- Faster listen rounds and cmux tab restores: fewer repeated cmux and process lookups, no SQLite write in empty manage rounds. `stoner bug --list -v` shows per-stage times (thread CPU, DB, external processes, channel) (#67)
+- `stoner inbox` puts unread channel requests first and folds repeated events from the same sender and subject into one line with `N more of the same` and their IDs; `--all` is unchanged. A wake message that carries a handoff asks the session to ack it accepted or declined (#76)
+- Guard: the dispatcher no longer receives, passes on or is restricted by the protected mark. A receiving session gets the mark only when the message's refs or reply-to point at a protected message (`guard_on_ref` trigger). Handing protected requests to Codex is still refused. Dispatcher principles: answer and ack every channel request, even short ones or complaints; do not change settings right away on a stop request; do not read the inbox truncated (#76)
+
+### Fixed
+- A direct Codex approval-wait notice was sent twice when the same request reopened within 10 s; replies to status-only notices are handled as channel text instead of a remote answer (#70)
+- Completed workers could stay stranded in `stoner-wait`: queued moves are cancelled when the approval clears, the tab is restored after an in-flight move, and the watchdog recovers a completed managed worker after three failed hook restores (#73)
+- Dispatcher wake monitoring kept counting guarded requests that cannot be delivered to non-Claude sessions as unconfirmed; it now counts deliverable requests only, while role takeover still carries all pending requests (#80)
+- Codex working sessions whose SessionStart hook did not run are linked from their reserved ID (`STONER_LAUNCH_ID`) to the real session ID on the first MCP call, so pending messages are delivered at once (the Rust MCP hands this to Python) (#76)
+
+## [0.1.1] - 2026-12-02
+
+First tagged release, published to GitHub Releases and the Homebrew tap on 2026-12-02. It ships everything below down to [0.1.0]; the list under "Version set on 2026-11-06" is what was recorded when the version number was raised.
+
+### Added
 - `stoner setup` shows a terminal banner that adapts to the window width. `setup --dry-run` shows a concise preview, `--verbose` shows the full changes, and `doctor --compact` shows the same integration diagnostics.
 - Initial Codex MCP registration previews and applies per-tool approvals for routine Stoner work. The new `routine` tool limits sends to internal recipients and provides ordinary memo, tag and goal operations. `stoner setup --no-codex-approve` skips the defaults, and repeat setup preserves existing approval settings.
 - First-time Claude setup offers the same routine MCP allowances through the trusted hook for unguarded sessions. `--no-claude-approve` skips the offer, while existing hook choices and ask/deny policies are preserved. Claude `fast_read` also covers supported CLI task, tag, goal and memo lookups.
@@ -46,8 +75,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Risky Bash permission prompts (delete, push, privilege, secrets, …) can now be answered in the run approval conversation (`run_chat`): the raw command (no agent description, removed after it is handled; commands with secret-looking values are excluded) and a one-time code are posted there, and `/run <code>` allows / `/run no <code>` denies. The general chat and the dispatcher still get only the masked notice. Unchanged when remote runs are off or no approval conversation is set ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### Changed
-- `stoner top` puts message delivery and previews first and keeps the selection by ID on refresh. Events lists recent work changes first, with a system-event filter and links to work details. Memos shows state and kind, provides a state filter and body search, and shows approval sources and expiry in details.
-- The watchdog round now sorts every tab in `stoner-wait` that is not waiting, not only completed workers: a tab dropped there by hand, or one whose wait ended but stayed, moves to the lane for its state (running, idle or done) ([session-lanes](docs/spec/session-lanes-v1.md)). Tabs still waiting, tabs waittab is about to restore, tabs with a dialog, choice list or pending remote approval on screen, the dispatcher and the tab you are looking at stay; idle and done tabs wait until `lane_idle_after_sec` after the turn so a question turn is not pulled out and back in. Tabs you keep by hand belong in `stoner-dispatcher` or your own workspace, which lanes never touch
 - `wake_terminal` is now on by default: an idle session with no waiter is woken by typing the fixed notice into its cmux tab, herdr pane or Orca terminal (fixed text only; cmux refuses over a draft or dialog, herdr only for idle panes). An explicit `off` stays off. `stoner setup` and `stoner doctor` show that it is on and how to turn it off (`stoner config set wake_terminal off`). The session-not-responding alert suggests turning it back on only when it is off
 
 ### Fixed
@@ -267,9 +294,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 - `/run` code messages are easier to copy on a phone: the run, allow and deny commands each go in their own code block holding only the command (Telegram's copy button on the block copies just the command).
 
-## [0.1.1] - 2026-11-06
+### Version set on 2026-11-06
 
-### Added
+#### Added
 - Rust scanner `stoner-scan` (libgit2): scans worktrees in one process instead of hundreds of git processes
   - `stoner setup` and `update` build it into `~/.stoner/venv/bin`. Run `stoner install-scanner` to do it by hand
   - Offers to install Rust with the official rustup script when it is missing. Without it, or if it fails, the Python scan runs (same results)
@@ -286,7 +313,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Message notices to Codex inside cmux via `cmux agent message`
 - README logo, English screenshots of each stage (fictional sample data) and the capture scripts
 
-### Changed
+#### Changed
 - Everything stoner owns now lives in `~/.stoner/` (`venv/` runtime + scanner, `data/` DB, reports, logs and config backups, `src` link to the source). Only the `~/.local/bin/stoner` link lives outside
   - Old installs (uv tool + `~/.local/share/stoner`) are moved on `setup` or `update`: data is moved, launchd log paths are fixed and the uv tool install is removed
 - Worktree discovery goes up to 3 levels under the work folder (including bare-repo folders and a work folder that is itself a repo)
@@ -296,7 +323,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Report stone easter egg: after one outburst it calms down and does not get angry again however much you click
 - English report labels cleaned up (capitalization, counts, label width in expanded rows)
 
-### Fixed
+#### Fixed
 - `stoner clean`: unpushed commits that only touched non-ASCII (e.g. Korean) file names were judged "already landed", so the worktree could be marked safe to delete (git output is now read with `-z`)
 - Hook: sessions whose agent process was not found ran `ps` up to 6 times on every tool call (re-detection now only on session start and prompt submit)
 - An empty `"hooks"` key and the `~/.codex/hooks.json` created by stoner were left behind after uninstall

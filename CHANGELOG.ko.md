@@ -6,11 +6,40 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
 ### 추가
 - 주간 report 권유: 월요일에 처음 시작하는 에이전트 세션에 지난주 report(`stoner report weekly --prev --open`)를 권하는 한 줄을 넣고, 에이전트가 사용자에게 전함. report 를 직접 만들지는 않고, 지난주 report 를 이미 만들었거나 `install-schedule --report weekly` 를 등록했거나 그 주에 이미 알렸으면 안 보냄. 기본 켬, `stoner config set report_nudge off` 로 끄고 `report_nudge_day`(`mon`~`sun`)·`report_nudge_at`(`HH:MM`)로 때를 바꿈. Rust hook 은 다음 확인 시각만 보고, 지났을 때 확인을 Python 에 넘김
 - Codex 승인 창 줄이기: setup 이 `sandbox_mode = "workspace-write"`·`approval_policy = "on-request"` 를 함께 제안하고, push·merge·삭제·비밀값 조회는 계속 확인받도록 `rules/stoner-confirm.rules` 를 따로 제안함. 기존 파일은 덮어쓰기 전에 차이를 보여 주고 백업함. `stoner doctor` 가 빠진 값과 규칙을 표시하고, 질문 기본값은 예(대화형), `--no-codex-sandbox` 로 제안을 건너뜀.
 - 할 일표 '선택 대기' 자동 전환: 작업 세션이 넘겨받은 handoff 에 질문으로 끝나는 회신을 보내고 턴을 마치면 감시기 회차가 선택 대기(`ask-reply`)로 기록 → 할 일표에 `회신 질문 대기`, 대기 탭 옮기기도 같이. 답이 들어가 새 턴이 시작되면 다시 진행 중. 레인 설정과 상관없이 늘 켜짐 (Claude·Codex). 작업 세션 안내문·dispatcher 원칙·스킬에 규칙을 더함 (손으로 바꾸는 건 dispatcher 가 직접 맡은 할 일뿐)
 - 대기 탭 옮기기(`wait_tab`)를 `stoner setup`·`doctor` 에 한 줄로 보이고 끄는 법을 안내, tutorial 에도 안내. Orca 는 기본으로 안 함 (`wait_tab on` 으로 직접 켜면 예전처럼 제목 앞 ⏳)
+- `stoner codex-telegram`(직접 켜서 씀): Codex App Server 턴 하나를 돌리며 로컬 셸 명령 승인 요청을 Telegram DM 카드로 보내 1회 승인·서버가 주는 거절/취소로 답함. 지정 사용자·개인 대화·원래 카드에서만 받고, 결정을 보내면 버튼을 지우고 카드에 명령 결과를 표시. `--plan` 은 막고 기다리는 선택 질문 하나(선택지 2~3개)를 보내 고른 선택지를 그대로 돌려줌. 질문을 안전하게 못 보이거나 카드가 만료되거나 전달이 실패하면 추측하지 않고 턴을 멈춤 (#69, #72)
+- 사용자 답을 기다리는 PENDING 메모 드러내기: `stoner status`·MCP status 보드에 "사용자 답 대기" 블록(오래된 순, 만료된 질문 표시)과 7일 넘게 그대로인 PENDING 메모 개수. `stoner memo --stale [일수]` 로 목록. 연결된 채널 질문이 인용 답장 없이 만료되고 하루 지나면 watchdog 이 dispatcher 에 한 번 알림 (14일 범위). `stoner memo list` 처럼 한 단어 하위 명령은 메모로 저장하지 않고 안내만. dispatcher 원칙: PENDING 메모에 질문 `#ID` 를 적고 답이 오면 닫기 (#83)
+- `slack_codex_approval_notices` 설정(기본 켜짐): `off` 면 Slack 스레드로 Codex 승인 대기 알림을 보내지 않음. Telegram 은 그대로 (#81)
+- dispatcher 터미널에 사용자가 직접 입력한 요청을 `UserPromptSubmit` hook 이 `terminal_prompt` 에 ID 와 함께 기록. handoff 에 `--ref '#<id>'` 를 붙이면 받는 세션에 `사용자 원문 참고 · 터미널 #<id>` 와 원문 줄을 보임. 채널 원문과 같은 방식으로 판정 (Python·Rust) (#76)
+
+### 변경
+- `stoner top` 메시지 탭에서 전달 상태와 미리보기를 먼저 표시하고 갱신 시 선택한 메시지를 유지합니다. 이벤트 탭은 최근 작업 변경을 먼저 보여 주고 시스템 이벤트 필터와 연결 작업 상세를 제공합니다. 메모 탭은 상태와 종류를 표시하고 상태 필터와 본문 검색을 제공하며, 승인 메모 상세에 근거와 만료 시각을 표시합니다.
+- 감시기 회차가 `stoner-wait` 안 탭 중 완료된 작업 세션만이 아니라 기다리는 게 아닌 탭을 모두 상태 레인(진행 중·유휴·완료)으로 꺼냄 — 손으로 넣은 탭, 기다림이 풀렸는데 남은 탭 포함 ([session-lanes](docs/spec/session-lanes-v1.md)). 아직 기다리는 탭, waittab 이 되돌릴 탭, 화면에 확인 창·선택지가 있거나 원격 승인이 남은 탭, 디스패처, 보고 있는 탭은 그대로. 유휴·완료로 보낼 탭은 턴이 끝나고 `lane_idle_after_sec` 이 지난 뒤에 꺼냄 (질문 글로 다시 들어오지 않게). 손으로 둘 탭은 레인이 안 건드리는 `stoner-dispatcher`·사용자 workspace 에 둘 것
+- Claude dispatcher 메모리에만 있던 런타임 무관 규칙을 dispatcher 기본 원칙으로 옮겨 Codex dispatcher 도 받음: 현황 보고는 넘긴 일과 직접 한 일을 함께, 조회한 출처와 안 보이는 범위를 밝힘. 리뷰 지적 수정은 PR 상태·head 를 확인한 뒤 작성 세션으로 (리뷰 메시지에 `--reply` 하면 리뷰 세션으로 감) (#75)
+- dispatcher 원칙: 읽기만 하는 중복·오래된 참고 알림은 건별 `ack` 생략. 받은 handoff 의 수락·완료 ack 는 그대로 (#66)
+- Codex 작업 세션의 승인 창이 watchdog 지연(기본 15초)을 넘겨 열려 있으면 dispatcher 에 한 번 알림. 같은 승인의 병렬 hook·짧은 재시도는 묶음 (#68)
+- 자동 닫기가 끝난 작업 세션이라도 할 일표에 열린 요청(working·review·waiting-user·waiting-session)이 있거나 직접 만든 PR 이 닫히거나 머지되지 않았으면 탭을 남김 (PR 상태를 모르면 남김) (#78)
+- listen 관리 회차와 cmux 탭 복귀가 빨라짐: cmux·프로세스 조회 중복을 줄이고 빈 관리 회차의 SQLite 쓰기 생략. `stoner bug --list -v` 에 단계별 시간(스레드 CPU·DB·외부 프로세스·채널) 표시 (#67)
+- `stoner inbox` 가 안 읽은 채널 요청을 맨 위에 두고, 같은 발신자·제목의 반복 event 는 `같은 알림 N건 더` 와 ID 를 붙여 한 줄로 접음. `--all` 은 그대로. 깨운 메시지에 handoff 가 있으면 accepted·declined 를 남기라는 한 줄 추가 (#76)
+- guard: dispatcher 는 보호 표시를 받지도 넘기지도 않고 도구 제한도 받지 않음. 메시지의 refs·reply_to 가 보호 메시지를 가리킬 때만 받은 세션에 표시가 붙음 (`guard_on_ref` trigger). 보호 요청을 Codex 로 넘기는 것은 계속 거부. dispatcher 원칙: 채널 요청은 짧은 말·불만이라도 답하고 ack, 멈춤 요청에 설정을 바로 바꾸지 않음, inbox 를 잘라 읽지 않음 (#76)
+
+### 수정
+- 같은 승인 요청이 10초 안에 다시 열리면 Codex 승인 대기 직접 알림이 두 번 가던 문제. 상태 알림에 단 답장은 원격 답이 아니라 채널 글로 처리 (#70)
+- 완료된 작업 세션이 `stoner-wait` 에 남아 있던 문제: 승인이 풀리면 대기 중인 이동을 취소하고 진행 중이던 이동이 끝나면 탭을 되돌림. hook 복귀가 세 번 실패하면 watchdog 이 완료된 관리 세션을 꺼냄 (#73)
+- dispatcher 깨우기 감시가 Claude 가 아닌 세션에 전달할 수 없는 guard 요청까지 '확인 안 된 요청'으로 세던 문제. 이제 전달 가능한 요청만 셈 (역할 승계는 미처리 요청 전부 유지) (#80)
+- SessionStart hook 이 안 돈 Codex 작업 세션도 첫 MCP 호출 때 예약 ID(`STONER_LAUNCH_ID`)를 실제 세션 ID 와 이어 밀린 메시지를 바로 배달 (Rust MCP 는 Python 에 넘김) (#76)
+
+## [0.1.1] - 2026-12-02
+
+처음 태그를 붙인 릴리스로 2026-12-02 GitHub Release·Homebrew tap 에 게시함. 아래 [0.1.0] 전까지의 내용이 모두 들어 있음. "2026-11-06 버전 올림" 아래는 버전 번호를 올릴 때 적은 목록.
+
+### 추가
 - `stoner setup`에 터미널 폭에 맞춰 배치하는 배너를 추가함. `setup --dry-run`은 요약을, `--verbose`는 전체 변경 내역을 보여 줌. `doctor --compact`로 연동 상태와 확인할 항목만 볼 수 있음.
 - Codex MCP를 처음 등록할 때 일상 도구의 기본 승인을 미리 보여 주고 등록 동의와 함께 적용함. 새 `routine` 도구는 내부 발송, 일반 메모, 태그·목표의 일상 작업을 지원함. `stoner setup --no-codex-approve`로 기본 승인을 생략할 수 있으며 재실행 시 기존 도구 승인은 유지함.
 - Claude 최초 setup에도 일상 MCP 도구 승인 선택을 추가함. 동의하면 보호 표시가 없는 세션에서 hook이 적용하며, `--no-claude-approve`로 건너뜀. 기존 hook의 선택과 ask/deny 정책을 유지하고, `fast_read`가 지원되는 할 일·태그·목표·메모 CLI 조회도 처리함.
@@ -46,8 +75,6 @@
 - 위험 분류(삭제·push·권한·비밀값 등)에 걸린 Bash 권한 확인을 사용자 승인 전용 대화(`run_chat`)로: 명령 원문(에이전트 설명 없음)과 1회용 코드를 올리고 (처리·만료 뒤 글 내용은 지움, 비밀값 모양이 든 명령은 대상 아님) `/run <코드>`(허용)·`/run no <코드>`(거부)로 답함. 일반 대화·dispatcher 에는 지금처럼 가린 알림만. 원격 실행이 꺼져 있거나 승인 전용 대화가 없으면 지금 동작 그대로 ([remote-answer](docs/spec/remote-answer-v1.md))
 
 ### 변경
-- `stoner top` 메시지 탭에서 전달 상태와 미리보기를 먼저 표시하고 갱신 시 선택한 메시지를 유지합니다. 이벤트 탭은 최근 작업 변경을 먼저 보여 주고 시스템 이벤트 필터와 연결 작업 상세를 제공합니다. 메모 탭은 상태와 종류를 표시하고 상태 필터와 본문 검색을 제공하며, 승인 메모 상세에 근거와 만료 시각을 표시합니다.
-- 감시기 회차가 `stoner-wait` 안 탭 중 완료된 작업 세션만이 아니라 기다리는 게 아닌 탭을 모두 상태 레인(진행 중·유휴·완료)으로 꺼냄 — 손으로 넣은 탭, 기다림이 풀렸는데 남은 탭 포함 ([session-lanes](docs/spec/session-lanes-v1.md)). 아직 기다리는 탭, waittab 이 되돌릴 탭, 화면에 확인 창·선택지가 있거나 원격 승인이 남은 탭, 디스패처, 보고 있는 탭은 그대로. 유휴·완료로 보낼 탭은 턴이 끝나고 `lane_idle_after_sec` 이 지난 뒤에 꺼냄 (질문 글로 다시 들어오지 않게). 손으로 둘 탭은 레인이 안 건드리는 `stoner-dispatcher`·사용자 workspace 에 둘 것
 - `wake_terminal` 기본값을 켜짐으로 바꿈: 깨울 대기자가 없는 쉬는 세션도 cmux 탭·herdr pane·Orca 터미널에 고정 알림 문구를 넣어 깨움 (고정 문구만, cmux 는 쓰던 글·확인 창이 있으면 거절, herdr 는 idle pane 만). 직접 `off` 로 둔 설정은 그대로 꺼짐. `stoner setup`·`stoner doctor` 에 켜짐과 끄는 방법(`stoner config set wake_terminal off`) 표시. 세션 무응답 알림은 꺼 둔 경우에만 다시 켜는 방법을 안내
 
 ### 수정
@@ -266,9 +293,9 @@
 ### 바뀜
 - `/run` 코드 글을 모바일에서 복사하기 쉽게: 실행·위험 확인 허용·거부 명령을 명령만 든 코드 블록으로 따로 보냄 (Telegram 은 블록의 복사 버튼으로 명령만 복사).
 
-## [0.1.1] - 2026-11-06
+### 2026-11-06 버전 올림
 
-### 추가
+#### 추가
 - Rust 스캐너 `stoner-scan` (libgit2): worktree 스캔을 git 프로세스 수백 번 대신 한 프로세스로 처리
   - `stoner setup`·`update` 가 빌드해 `~/.stoner/venv/bin` 에 설치. 따로 하려면 `stoner install-scanner`
   - Rust 가 없으면 rustup 공식 설치를 물어봄. 없거나 실패하면 Python 방식으로 동작 (결과 같음)
@@ -285,7 +312,7 @@
 - cmux 안의 Codex 에 `cmux agent message` 로 메시지 알림
 - README 로고, 활동 단계별 영문 스크린샷(가상 예시 데이터)과 캡처 스크립트
 
-### 변경
+#### 변경
 - 설치 구조를 `~/.stoner/` 한곳으로 모음 (`venv/` 실행 환경 + 스캐너, `data/` DB·report·로그·설정 백업, `src` 소스 링크). 밖에는 `~/.local/bin/stoner` 링크 하나
   - 예전 설치(uv tool + `~/.local/share/stoner`)는 setup·update 때 데이터를 옮기고 launchd 로그 경로를 고치고 uv tool 설치를 지움
 - worktree 탐색: 작업 폴더 아래 3단계까지 내려가며 레포를 찾음 (bare 레포 묶음 폴더, 작업 폴더 자체가 레포인 경우 포함)
@@ -295,7 +322,7 @@
 - report 돌 이스터에그: 한 번 화내면 차분하게 가라앉고, 그 뒤로는 계속 눌러도 다시 화내지 않음
 - 영문 report 라벨 정리 (대문자, 개수 표기, 펼친 줄 라벨 폭)
 
-### 수정
+#### 수정
 - `stoner clean`: 한글 등 비ASCII 파일명만 바꾼 미푸시 커밋을 "이미 반영됨" 으로 잘못 판정해 지워도 된다고 볼 수 있던 문제 (git 출력을 `-z` 로 받음)
 - hook: 에이전트 프로세스를 못 찾은 세션이 도구 호출마다 `ps` 를 최대 6번 띄우던 문제 (다시 찾기는 세션 시작·프롬프트 입력 때만)
 - uninstall 뒤 빈 `"hooks"` 키·stoner 가 만든 `~/.codex/hooks.json` 이 남던 문제
