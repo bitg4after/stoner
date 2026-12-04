@@ -7,6 +7,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.
+
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
 - Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
 
 ## [0.1.2] - 2026-12-04
