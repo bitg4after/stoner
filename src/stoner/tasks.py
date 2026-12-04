@@ -198,7 +198,16 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
         sets.extend(["title = ?", "title_origin = 'manual'"])
         vals.append(_one_line(title, TITLE_MAX))
     conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*vals, task.id))
+    if owner and task.owner and owner != task.owner:
+        _owner_changed(conn, task.id, task.owner, owner, now)
     return get(conn, task.id)
+
+
+def _owner_changed(conn, task_id: int, before: str, after: str, now: float) -> None:
+    """M6: 이미 맡은 세션이 있는 할 일의 담당이 다른 세션으로 바뀜 (처음 배정·같은 담당 재지정은 아님)."""
+    from stoner import health
+    health.observe(conn, health.OWNER_TRANSITION,
+                   {"id": f"task:{task_id}@{now!r}", "task": task_id, "from": before, "to": after}, now)
 
 
 # ---------- 자동 기록 (mailbox.send·ack 에서 부름) ----------
@@ -227,14 +236,16 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         owner = to_value if to_type == "session" else None
         title = subject or _request_title(text) or _one_line(body, TITLE_MAX)
         title_origin = "subject" if subject else "auto"
-        row = conn.execute("SELECT id, title, title_origin FROM task WHERE source_id = ?", (source_id,)).fetchone()
+        row = conn.execute("SELECT id, title, title_origin, owner FROM task WHERE source_id = ?", (source_id,)).fetchone()
         if row:
-            task_id, saved_title, saved_origin = row
+            task_id, saved_title, saved_origin, saved_owner = row
             if saved_origin in (None, "manual") or (saved_origin == "subject" and not subject):
                 title, title_origin = saved_title, saved_origin
             conn.execute("UPDATE task SET handoff_id = ?, owner = ?, state = 'working', done_at = NULL, "
                          "manual_state_at = NULL, title = ?, title_origin = ?, note = NULL, updated_at = ? WHERE id = ?",
                          (msg_id, owner, _one_line(title, TITLE_MAX), title_origin, now, task_id))
+            if owner and saved_owner and store.resolve_session(conn, owner) != store.resolve_session(conn, saved_owner):
+                _owner_changed(conn, task_id, saved_owner, owner, now)
         else:
             add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel,
                 title_origin=title_origin)

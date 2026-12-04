@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import os
 import sqlite3
+import time
 import zlib
 from pathlib import Path
 
@@ -635,6 +636,8 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        from stoner import health  # M6: 이 코드로 스키마를 맞춘 때부터 계측 (첫 관측과 별개)
+        health.mark_started(conn, time.time())
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (SCHEMA_CODE_TIME, repr(CODE_TIME)))
         conn.commit()

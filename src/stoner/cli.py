@@ -214,6 +214,9 @@ _EN = {
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
     "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
     "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
+        "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
+    "지난주": "previous week",
     "기준 날짜 YYYY-MM-DD (기본 오늘)": "reference date YYYY-MM-DD (default today)",
     "직전 기간 (어제·지난주)": "previous period (yesterday / last week)",
     "파일로 저장 ({date}·{kind} 치환 가능)": "save to file ({date} and {kind} are substituted)",
@@ -1108,6 +1111,10 @@ def main() -> None:
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
                      help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+    hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
+    hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
+    hl.add_argument("--prev", action="store_true", help=t("지난주"))
+    hl.add_argument("--format", choices=["text", "json"], default="text")
     mcp_i = sub.add_parser("install-mcp", help=t("Claude·Codex 에 stoner MCP 서버 등록"))
     mcp_i.add_argument("--dry-run", action="store_true")
     approve = mcp_i.add_mutually_exclusive_group()
@@ -1316,6 +1323,10 @@ def main() -> None:
         from stoner import digest
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
+    elif args.command == "health":
+        from datetime import date
+        from stoner import health
+        health.run(date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format)
     elif args.command == "install-mcp":
         install.install_mcp(args.dry_run, args.codex_approve)
     elif args.command == "install-skill":

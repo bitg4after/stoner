@@ -88,7 +88,6 @@ def test_weekly_report_still_exposes_work_days_and_status(invoke):
     assert weekly["status"]["summary"]["handoffs"] == weekly["status"]["summary"]["messages"] == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 first-acceptance observations and local week")
 def test_health_counts_first_acceptance_once_in_local_week(invoke):
     submit(invoke, START - 1)
     first = submit(invoke, START)
@@ -110,7 +109,6 @@ def test_health_counts_first_acceptance_once_in_local_week(invoke):
     assert (delay["samples"], delay["median"], delay["max"]) == (2, 5, 10)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 separate run failure and expiry cohorts")
 def test_run_rates_include_raw_counts_and_exclude_unstarted_failures(invoke):
     rows = [("expired", None, None), ("announced", None, None), ("failed", None, None),
             ("done", START + 10, 0), ("failed", START + 20, 1)]
@@ -130,7 +128,6 @@ def test_run_rates_include_raw_counts_and_exclude_unstarted_failures(invoke):
     assert runs["failure_rate"] == pytest.approx(1 / 2)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 separates decision latency and open age")
 def test_open_permission_is_not_a_completed_decision(invoke):
     with store.connect() as conn:
         conn.executemany(
@@ -148,7 +145,6 @@ def test_open_permission_is_not_a_completed_decision(invoke):
     assert approvals["open_count"] == 1 and approvals["oldest_open_seconds"] == 60
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 counts owner changes once")
 def test_first_assignment_and_repeated_same_owner_are_not_reassignments(invoke):
     other = "second-worker-12345678"
     with store.connect() as conn:
@@ -160,7 +156,6 @@ def test_first_assignment_and_repeated_same_owner_are_not_reassignments(invoke):
     assert json.loads(invoke(*HEALTH))["reassignments"]["count"] == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 labels missing historical observations")
 def test_legacy_snapshots_do_not_invent_health_history(invoke):
     with store.connect() as conn:
         conn.execute("INSERT INTO watchdog(kind, ref, since, attempts) VALUES ('wake', ?, ?, 5)", (WORKER, START))
@@ -176,7 +171,6 @@ def test_legacy_snapshots_do_not_invent_health_history(invoke):
         assert data[name]["coverage"] == "unmeasured"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 weekly report shares standalone health metrics")
 def test_weekly_and_health_report_the_same_handoff_cohort(invoke):
     mid = submit(invoke, END - 5)
     ack(invoke, mid, END - 2, "accepted")
@@ -187,7 +181,6 @@ def test_weekly_and_health_report_the_same_handoff_cohort(invoke):
     assert standalone["handoffs"]["first_acceptance_seconds"]["median"] == 3
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 counts distinct observed wake outcomes and labels")
 def test_health_reports_replayed_observations_once(invoke):
     # A synthetic, versioned history readable through stoner query. The consumer
     # must still handle duplicates from mixed-version producers during rollout.
@@ -214,7 +207,6 @@ def test_health_reports_replayed_observations_once(invoke):
     assert (data["guard"]["prompts"], data["guard"]["false_positives"]) == (2, 1)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 separates run approvals from remote permissions")
 def test_registered_runs_without_starts_have_no_execution_rate(invoke):
     with store.connect() as conn:
         conn.executemany(
@@ -231,7 +223,6 @@ def test_registered_runs_without_starts_have_no_execution_rate(invoke):
     assert run["open_count"] == 1 and run["oldest_open_seconds"] == 20
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 displays first instrumentation separately from samples")
 def test_first_instrumented_date_can_precede_the_reporting_week(invoke):
     # The earliest start marker for this source was a Sunday in the local timezone.
     with store.connect() as conn:
@@ -246,7 +237,6 @@ def test_first_instrumented_date_can_precede_the_reporting_week(invoke):
     assert wake["attempts"] == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 collection failure must preserve send and acceptance")
 def test_observation_write_failure_does_not_block_delivery(invoke):
     healthy = submit(invoke, START)
     ack(invoke, healthy, START + 10, "accepted")
@@ -262,7 +252,6 @@ def test_observation_write_failure_does_not_block_delivery(invoke):
     assert handoffs["first_acceptance_seconds"]["median"] == 10
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 windows cover registration, presentation and wake")
 def test_run_permission_and_wake_use_half_open_local_week(invoke):
     with store.connect() as conn:
         for i, (at, inside) in enumerate([(START - 1, False), (START, True), (END - 20, True), (END, False)]):

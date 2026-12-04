@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - `stoner memo list` 오입력 안내에 `--text` 사용법이 표시되며 `stoner memo --text list`로 해당 낱말을 그대로 저장할 수 있습니다. 빈 값과 공백만 있는 값은 거부합니다.
 - `stoner close --stale`로 완료되어 닫기 가능한 백그라운드 작업 탭을 미리 봅니다.
 - 두 엔진의 작업 안내문과 데이터 보호 메시지가 stoner 명령·MCP 조회 경로와 `stoner query --tables`를 안내합니다.

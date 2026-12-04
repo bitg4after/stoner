@@ -87,7 +87,7 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
     units, wts, prs, sessions = report._load(conn)
     events = conn.execute(
         "SELECT ts, work_unit_id, kind, summary, payload FROM event_log "
-        "WHERE source != 'backfill' AND ts >= ? AND ts < ? ORDER BY ts", (start, end)).fetchall()
+        "WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' AND ts >= ? AND ts < ? ORDER BY ts", (start, end)).fetchall()
     by_unit: dict[str, list] = defaultdict(list)
     for ts, uid, ekind, summary, payload in events:
         if ekind in CLEANUP:  # 정리는 진행이 아니라서 요약 숫자로만 셈
@@ -1058,6 +1058,9 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
                 print(t("요약 실패 → 요약 없이 냄"), file=sys.stderr)
         if fmt in ("html", "json"):  # 상태·변화 탭용
             data["status"] = build(conn, kind, start, end, label, time.time())
+        if kind == "weekly" and fmt in ("html", "json"):  # stoner health 와 같은 함수·같은 구간
+            from stoner import health
+            data["health"] = health.build(conn, start, end, label, now)
         if fmt == "html":  # 색 팔레트 (설정 report_palette, 기본은 만들 때마다 무작위)
             from stoner import palettes
             name, css = palettes.pick(conn)

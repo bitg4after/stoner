@@ -251,7 +251,7 @@ def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None =
 
 
 def log(conn: sqlite3.Connection, limit: int, ticket: str | None = None) -> str:
-    query = "SELECT ts, work_unit_id, kind, summary FROM event_log WHERE source != 'backfill'"
+    query = "SELECT ts, work_unit_id, kind, summary FROM event_log WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%'"
     params: list = []
     if ticket:
         query += " AND work_unit_id = ?"
