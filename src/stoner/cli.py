@@ -40,6 +40,9 @@ _EN = {
     "레포별 운영 기준 보기·고치기 (↑↓ 레포 · ←→ 값). 인자로 바로 지정도 됨": "view·edit production rule per repo (↑↓ repo · ←→ value), or pass REPO VALUE",
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
+    "하위 명령처럼 보이는 낱말도 메모로 저장": "save literal memo text, including a subcommand word",
+    "메모 내용이 비어 있음": "memo text is empty",
+    "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
@@ -89,6 +92,9 @@ _EN = {
         "forward the user's text answer to a question or input wait (not permission prompts)",
     "보기 번호·이름 또는 사용자가 쓴 말 그대로": "option number or name, or the user's exact words",
     "그 답이 담긴 사용자 채널 메시지 ID": "ID of the user's channel message holding that answer",
+    "--stale 또는 세션 ID 중 하나만 지정": "provide --stale or session IDs",
+    "끝난 탭의 닫기 후보만 미리보기": "preview eligible finished tabs",
+    "닫기 후보 미리보기 ({n}개)": "Preview of eligible tabs ({n})",
     "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
@@ -722,7 +728,12 @@ def cmd_memo(args: argparse.Namespace) -> None:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
         return
-    text = " ".join(args.text).strip()
+    literal = getattr(args, "literal", None)
+    if literal is not None and args.text:
+        raise SystemExit(t("--text 와 위치 인자 중 하나로 메모 내용 지정"))
+    text = literal.strip() if literal is not None else " ".join(args.text).strip()
+    if literal is not None and not text:
+        raise SystemExit(t("메모 내용이 비어 있음"))
     if args.edit is not None:
         try:
             m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
@@ -730,9 +741,9 @@ def cmd_memo(args: argparse.Namespace) -> None:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
         return
-    if text and memo.command_word(text):
+    if literal is None and text and memo.command_word(text):
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
-                                "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말 그대로 남기려면 문장으로",
+                                "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
     if text:
         try:
@@ -929,6 +940,14 @@ def cmd_close(args: argparse.Namespace) -> None:
     """stoner close <세션>…: 닫아도 되는지는 tabs.close 가 기록으로 확인. 하나라도 못 닫으면 종료 코드 1."""
     from stoner import tabs
     conn = store.connect()
+    if args.stale:
+        if args.sessions:
+            raise SystemExit(t("--stale 또는 세션 ID 중 하나만 지정"))
+        candidates = tabs.stale_preview(conn, time.time())
+        print(t("닫기 후보 미리보기 ({n}개)", n=len(candidates)), *candidates, sep="\n")
+        return
+    if not args.sessions:
+        raise SystemExit(t("--stale 또는 세션 ID 중 하나만 지정"))
     failed = False
     for ref in args.sessions:
         ok, name, text = tabs.close_ref(conn, ref, time.time())
@@ -1022,7 +1041,8 @@ def main() -> None:
     lanes_p = sub.add_parser("lanes", help=t("작업 세션 상태 (선택 대기·진행 중·유휴·완료) 와 탭 레인 보기"))
     lanes_p.add_argument("--json", action="store_true", help=t("세션마다 판단층 입력(signals)과 결과를 JSON 으로"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
-    close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
+    close_p.add_argument("--stale", action="store_true", help=t("끝난 탭의 닫기 후보만 미리보기"))
+    close_p.add_argument("sessions", nargs="*", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     mv = sub.add_parser("move", help=t("cmux 탭·herdr pane 의 세션을 Orca 터미널로 옮김 (입력 대기 중인 세션만, 대화는 resume 으로 이어짐)"))
     mv.add_argument("--to", required=True, choices=["orca"])
     mv.add_argument("--dry-run", action="store_true", help=t("옮기지 않고 옮길 수 있는지만 보기"))
@@ -1183,6 +1203,7 @@ def main() -> None:
     imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
     mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
     mp.add_argument("--ticket", help=t("남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만"))
     mp.add_argument("--done", type=int, metavar="ID", help=t("메모 끝냄"))
