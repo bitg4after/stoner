@@ -6,6 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Preview eligible finished background worker tabs with `stoner close --stale`.
 - Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
 - Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.
 - Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.

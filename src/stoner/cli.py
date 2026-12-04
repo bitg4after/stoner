@@ -89,6 +89,9 @@ _EN = {
         "forward the user's text answer to a question or input wait (not permission prompts)",
     "보기 번호·이름 또는 사용자가 쓴 말 그대로": "option number or name, or the user's exact words",
     "그 답이 담긴 사용자 채널 메시지 ID": "ID of the user's channel message holding that answer",
+    "--stale 또는 세션 ID 중 하나만 지정": "provide --stale or session IDs",
+    "끝난 탭의 닫기 후보만 미리보기": "preview eligible finished tabs",
+    "닫기 후보 미리보기 ({n}개)": "Preview of eligible tabs ({n})",
     "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
@@ -929,6 +932,14 @@ def cmd_close(args: argparse.Namespace) -> None:
     """stoner close <세션>…: 닫아도 되는지는 tabs.close 가 기록으로 확인. 하나라도 못 닫으면 종료 코드 1."""
     from stoner import tabs
     conn = store.connect()
+    if args.stale:
+        if args.sessions:
+            raise SystemExit(t("--stale 또는 세션 ID 중 하나만 지정"))
+        candidates = tabs.stale_preview(conn, time.time())
+        print(t("닫기 후보 미리보기 ({n}개)", n=len(candidates)), *candidates, sep="\n")
+        return
+    if not args.sessions:
+        raise SystemExit(t("--stale 또는 세션 ID 중 하나만 지정"))
     failed = False
     for ref in args.sessions:
         ok, name, text = tabs.close_ref(conn, ref, time.time())
@@ -1022,7 +1033,8 @@ def main() -> None:
     lanes_p = sub.add_parser("lanes", help=t("작업 세션 상태 (선택 대기·진행 중·유휴·완료) 와 탭 레인 보기"))
     lanes_p.add_argument("--json", action="store_true", help=t("세션마다 판단층 입력(signals)과 결과를 JSON 으로"))
     close_p = sub.add_parser("close", help=t("stoner 가 띄운 세션의 터미널 탭 닫기 (끝난 작업 세션·옛 dispatcher, 쉬는 중일 때만)"))
-    close_p.add_argument("sessions", nargs="+", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
+    close_p.add_argument("--stale", action="store_true", help=t("끝난 탭의 닫기 후보만 미리보기"))
+    close_p.add_argument("sessions", nargs="*", metavar="SESSION", help=t("세션 ID 또는 앞부분 (8자 이상)"))
     mv = sub.add_parser("move", help=t("cmux 탭·herdr pane 의 세션을 Orca 터미널로 옮김 (입력 대기 중인 세션만, 대화는 resume 으로 이어짐)"))
     mv.add_argument("--to", required=True, choices=["orca"])
     mv.add_argument("--dry-run", action="store_true", help=t("옮기지 않고 옮길 수 있는지만 보기"))

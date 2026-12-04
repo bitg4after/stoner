@@ -120,7 +120,22 @@ def idle_terminal(s: watchdog.Session, pid: int, now: float, idle_sec: float) ->
     return term
 
 
-def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None) -> tuple[bool, str]:
+def _background(term: adapters.Term) -> bool:
+    from stoner import waittab
+    if term.kind == "cmux" and (exe := adapters.cmux_cli()):
+        pair = waittab.locate(waittab._tree(exe), term.id)
+        if pair:
+            ws, surface = pair
+            return ws.get("selected") is False or surface.get("selected_in_pane") is False
+    if term.kind == "herdr" and (state := waittab._herdr_state()):
+        pane = next((p for p in state[2] if p.get("pane_id") == term.id), None)
+        ws = next((w for w in state[0] if pane and w.get("workspace_id") == pane.get("workspace_id")), None)
+        if ws and "focused" in ws and ws.get("active_tab_id"):
+            return not waittab._herdr_viewing(ws, pane)
+    return False
+
+
+def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None, *, preview=False) -> tuple[bool, str]:
     """그 세션의 터미널 탭을 닫음. (닫았는지, 결과 또는 닫지 않은 이유). idle_sec: 이만큼 hook 활동이 없어야 쉬는 것으로 봄
     (기본 watchdog_busy_sec)."""
     from stoner import agents, ingress, remote
@@ -154,6 +169,8 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     term = idle_terminal(s, pid, now, idle_sec)
     if not term:
         return False, t("쉬는 중이 아니거나 화면을 확인 못 함 (작업 중·확인 창·최근 {sec}초 안 활동)", sec=int(idle_sec))
+    if preview:
+        return _background(term), sid
     if kind == "dispatcher" and role:
         with conn:
             ingress.readdress(conn, role.session_id, now, old_sid=sid)
@@ -253,6 +270,14 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | 
     if path:
         return t("커밋 안 한 변경 있음: {path}", path=path)
     return None
+
+
+def stale_preview(conn, now: float) -> list[str]:
+    from stoner import agents, failover
+    wait = failover.setting(conn, "work_close_sec")
+    live = agents.live_sessions()
+    return [sid for sid, in conn.execute("SELECT session_id FROM spawned_work WHERE closed_at IS NULL ORDER BY spawned_at")
+            if ready(conn, sid, now, wait) is None and close(conn, sid, now, live, preview=True)[0]]
 
 
 def close_done(conn: sqlite3.Connection, now: float, wait: float, live=None) -> list[str]:
