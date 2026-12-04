@@ -88,15 +88,17 @@ def call(name: str, args: dict) -> str:
         if routine:
             name, args = _routine_operation(conn, args)
         if name == "status":
-            from stoner import tasks
+            from stoner import memo, tasks
             if args.get("ticket"):
                 return report.status(conn, now, ROOT, args.get("ticket"))
             board = tasks.render(conn, now, args.get("tag"))  # 사용자 요청 할 일표가 맨 위 (tag 면 그 태그 할 일만)
+            if not args.get("tag") and (waits := memo.waiting_section(conn, now)):  # 메모에만 남은 결정 대기
+                board += "\n\n" + waits
             if args.get("tag") and not args.get("board"):
                 return board + "\n\n" + report.status(conn, now, ROOT, tag=args.get("tag"))
             return board if args.get("board") else board + "\n\n" + report.status(conn, now, ROOT)
         if name == "task":
-            from stoner import tasks
+            from stoner import memo, tasks
             action = args.get("action") or "list"
             with conn:
                 if action == "set":
