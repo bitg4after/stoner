@@ -9,6 +9,7 @@
 - M2a 승인 읽기 모델을 추가합니다. `approval`·추가 전용 `approval_transition` 표가 실행 요청과 원격 권한 확인을 같은 상태 어휘로 투영하며, 업그레이드 때 한 번 가져오고 이후 기존 기록과 함께 씁니다. `stoner approval [--json]`은 목록과 지금의 원본 차이를 보여 주고 동기화하거나 쓰지 않습니다. 원장 행은 어떤 권한도 만들지 않으며 /pending·run 목록·할 일표는 그대로입니다.
 - `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
+- 할 일을 넘기고, 다시 넘기고, 담당을 바꾸고, 끝낼 때마다 배정도 함께 기록하며, 마지막 epoch의 세션만 할 일을 바꿀 수 있습니다. 밀려난 세션의 handoff ACK와 `stoner task set`은 아무것도 바꾸지 않고 지금 epoch(`epoch N`)을 알리며 0이 아닌 코드로 끝납니다. 그 세션의 늦은 회신은 전달하지 않고 본문이 다른 것마다 한 건씩 `stoner task --json`의 `held_replies`에 남겨 dispatcher가 검토하며, 전송도 0이 아닌 코드로 끝납니다. `stoner inbox`, 두 MCP inbox, hook 전달의 handoff에 `task #<id> · epoch <n>`이 붙습니다. 옛 할 일 여러 개에 이어진 handoff나 여러 할 일에 이어진 후속 메시지에 대한 회신은 거부합니다. 관계없는 메일은 그대로입니다.
 - `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.
 - 3일 넘게 기다리는 선택 대기 작업과 PENDING 메모를 `status` 맨 위와 당일 보고서에 오래된 순으로 표시합니다.
 - `run` 등록 전 최소 PATH의 정적 명령·지원 Python 구문·고정 `/dev/fd`·pipefail/head 조합을 검사하고, 검사 시간 초과는 등록 오류로 알립니다. 승인 대화에 만료 5분 전 알림을 보냅니다.

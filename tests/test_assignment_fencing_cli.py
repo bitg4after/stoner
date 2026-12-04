@@ -1,7 +1,7 @@
 """M1b contract (docs/design/m1.md): dual-write assignments, fence task writes, hold late task-linked replies.
 
-Regression tests pin what the CLI and MCP do today. Tests marked xfail(strict=True) record the M1b contract and
-must fail until it exists. M1c (leases, heartbeats, launch intents) is out of scope here.
+Regression tests pin the CLI and MCP behavior from before M1b; the tests under "M1b contract" pin M1b itself.
+M1c (leases, heartbeats, launch intents) is out of scope here.
 
 Names fixed by these tests for the implementation:
 - `stoner task --json` key `held_replies`, items with `task_id`, `epoch`, `reply_to`, `session_id`, `body`.
@@ -27,8 +27,6 @@ WORK = "w" * 8 + "-0000-0000-0000-000000000002"
 OTHER = "o" * 8 + "-0000-0000-0000-000000000003"
 THIRD = "t" * 8 + "-0000-0000-0000-000000000004"
 NOW = 1_800_000_000.0
-
-M1B = pytest.mark.xfail(strict=True, reason="M1b fencing/dual-write not implemented")
 
 
 @pytest.fixture
@@ -188,7 +186,6 @@ def test_legacy_unique_handoff_ack_still_completes(conn, monkeypatch, capsys):
 
 # ---------------------------------------------------------------- M1b contract
 
-@M1B
 def test_dispatcher_handoff_dual_writes_epoch_one(conn):
     src = channel_request(conn)
     hid = handoff(conn, src)
@@ -197,14 +194,12 @@ def test_dispatcher_handoff_dual_writes_epoch_one(conn):
     assert task.owner == WORK
 
 
-@M1B
 def test_rehandoff_ends_old_epoch_and_binds_the_next(conn, monkeypatch, capsys):
     tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
     assert history(conn, tid) == [(1, WORK, hid, 1), (2, OTHER, hid2, 0)]
     assert board(monkeypatch, capsys)["assignment_mismatches"] == []
 
 
-@M1B
 def test_dispatcher_owner_change_moves_the_assignment(conn, monkeypatch, capsys):
     src = channel_request(conn)
     handoff(conn, src)
@@ -215,7 +210,6 @@ def test_dispatcher_owner_change_moves_the_assignment(conn, monkeypatch, capsys)
     assert board(monkeypatch, capsys)["assignment_mismatches"] == []
 
 
-@M1B
 def test_completion_ends_the_active_assignment(conn, monkeypatch, capsys):
     src = channel_request(conn)
     hid = handoff(conn, src)
@@ -224,7 +218,6 @@ def test_completion_ends_the_active_assignment(conn, monkeypatch, capsys):
     assert history(conn, tid) == [(1, WORK, hid, 1)]
 
 
-@M1B
 def test_superseded_ack_is_rejected_with_current_epoch(conn, monkeypatch, capsys):
     tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
     code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
@@ -233,7 +226,6 @@ def test_superseded_ack_is_rejected_with_current_epoch(conn, monkeypatch, capsys
     assert (tasks.get(conn, tid).state, active(conn, tid)) == ("working", [(2, OTHER, hid2)])
 
 
-@M1B
 def test_superseded_reaccept_and_task_set_name_current_epoch(conn, monkeypatch, capsys):
     tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
     code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "accepted")
@@ -245,7 +237,6 @@ def test_superseded_reaccept_and_task_set_name_current_epoch(conn, monkeypatch, 
     assert active(conn, tid) == [(2, OTHER, hid2)]
 
 
-@M1B
 def test_superseded_ack_via_python_mcp_is_rejected(conn, monkeypatch, capsys):
     tid, hid, hid2 = reassigned(conn, monkeypatch, capsys)
     out = mcp("ack", id=hid, session=WORK, state="completed")
@@ -254,7 +245,6 @@ def test_superseded_ack_via_python_mcp_is_rejected(conn, monkeypatch, capsys):
     assert (tasks.get(conn, tid).state, active(conn, tid)) == ("working", [(2, OTHER, hid2)])
 
 
-@M1B
 def test_late_reply_is_held_once_and_not_delivered(conn, monkeypatch, capsys):
     tid, hid, _ = reassigned(conn, monkeypatch, capsys)
     for _ in range(2):  # a retried late reply keeps one held copy
@@ -270,7 +260,6 @@ def test_late_reply_is_held_once_and_not_delivered(conn, monkeypatch, capsys):
     assert tasks.get(conn, tid).note is None
 
 
-@M1B
 def test_late_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
     tid, hid, _ = reassigned(conn, monkeypatch, capsys)
     for _ in range(2):
@@ -302,7 +291,6 @@ def native_mcp(native_dir, tmp_path, *calls: tuple[str, dict]) -> list[str]:
     return [by_id.get(i + 2, "") for i in range(len(calls))]
 
 
-@M1B
 def test_late_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, native_dir, tmp_path):
     tid, hid, _ = reassigned(conn, monkeypatch, capsys)
     send = ("send", {"to": f"session:{DISP}", "reply_to": hid, "body": "late result", "session": WORK})
@@ -313,7 +301,6 @@ def test_late_reply_via_native_mcp_is_held_once(conn, monkeypatch, capsys, nativ
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"]) for h in held] == [(tid, 1, hid, WORK)]
 
 
-@M1B
 def test_delivery_metadata_names_task_and_epoch(conn, monkeypatch, capsys):
     src = channel_request(conn)
     hid = handoff(conn, src)
@@ -326,7 +313,6 @@ def test_delivery_metadata_names_task_and_epoch(conn, monkeypatch, capsys):
     assert f"task #{tid}" in out and "epoch 1" in out, out
 
 
-@M1B
 def test_native_mcp_inbox_names_task_and_epoch(conn, native_dir, tmp_path):
     """The Rust stoner-mcp answers inbox itself (no Python hand-off), so it must carry the metadata too."""
     src = channel_request(conn)
@@ -339,7 +325,6 @@ def test_native_mcp_inbox_names_task_and_epoch(conn, native_dir, tmp_path):
     assert f"task #{tid}" in out and "epoch 1" in out, out
 
 
-@M1B
 def test_ambiguous_legacy_ack_is_refused(conn, monkeypatch, capsys):
     """Two legacy tasks (no assignment rows) share one handoff: the ACK cannot infer an epoch, so nothing moves."""
     with conn:
@@ -354,7 +339,6 @@ def test_ambiguous_legacy_ack_is_refused(conn, monkeypatch, capsys):
     assert [r[0] for r in conn.execute("SELECT state FROM task ORDER BY id")] == ["working", "working"]
 
 
-@M1B
 def test_racing_rehandoffs_leave_one_active_assignment(conn):
     src = channel_request(conn)
     handoff(conn, src)
@@ -384,3 +368,102 @@ def test_racing_rehandoffs_leave_one_active_assignment(conn):
         with conn:
             conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at) VALUES (?, 9, ?, ?)",
                          (tid, WORK, NOW))
+
+
+# ---------------------------------------------------------------- ambiguously bound reply_to (assignment.py)
+
+def followup(conn, to, *refs, now=NOW - 100) -> str:
+    """A dispatcher event about a task: not a handoff, bound to the task only through its refs."""
+    with conn:
+        return mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=to, body="any update?",
+                            now=now, refs=[f"#{r}" for r in refs])
+
+
+def test_late_reply_to_a_task_followup_is_held(conn, monkeypatch, capsys):
+    tid, hid, _ = reassigned(conn, monkeypatch, capsys)
+    note = followup(conn, WORK, hid)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "still on it")
+    assert code != 0 and "epoch 2" in out, out
+    assert replies_from(conn, WORK) == []
+    held = board(monkeypatch, capsys)["held_replies"]
+    assert [(h["task_id"], h["epoch"], h["reply_to"], h["body"]) for h in held] == [(tid, 1, note, "still on it")]
+
+
+def test_followup_reply_from_current_or_unassigned_session_is_mail(conn, monkeypatch, capsys):
+    tid, _, hid2 = reassigned(conn, monkeypatch, capsys)
+    for who in (OTHER, THIRD):  # the current assignment, and a session that never held this task
+        note = followup(conn, who, hid2)
+        code, out = run(monkeypatch, capsys, who, "send", "--reply", note, "ack")
+        assert code == 0, out
+        assert [r[1:] for r in replies_from(conn, who)] == [(DISP, note)]
+    assert board(monkeypatch, capsys)["held_replies"] == []
+    assert tasks.get(conn, tid).note is None  # a follow-up reply is mail, not the task's reply
+
+
+def test_reply_bound_to_two_tasks_is_mail_while_current_in_both(conn, monkeypatch, capsys):
+    first = handoff(conn, channel_request(conn, "first job"))
+    second = handoff(conn, channel_request(conn, "second job", now=NOW - 550))
+    note = followup(conn, WORK, first, second)  # the dispatcher asks one worker about both of its tasks
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "both on track")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, note)]
+
+
+def test_reply_bound_to_two_tasks_is_refused_once_one_moved_on(conn, monkeypatch, capsys):
+    first = handoff(conn, channel_request(conn, "first job"))
+    src2 = channel_request(conn, "second job", now=NOW - 550)
+    second = handoff(conn, src2)
+    note = followup(conn, WORK, first, second)
+    handoff(conn, src2, to=OTHER, now=NOW - 50)  # task #2 moves to OTHER after the follow-up
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "which one?")
+    assert code != 0 and "#1" in out and "#2" in out, out
+    assert replies_from(conn, WORK) == []
+    assert board(monkeypatch, capsys)["held_replies"] == []
+
+
+def test_late_replies_with_different_text_are_each_held(conn, monkeypatch, capsys):
+    tid, hid, _ = reassigned(conn, monkeypatch, capsys)
+    for body in ("progress 50%", "FINAL RESULT", "FINAL RESULT"):  # a resend of the same text adds nothing
+        code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, body)
+        assert code != 0 and "epoch 2" in out, out
+    held = board(monkeypatch, capsys)["held_replies"]
+    assert [(h["task_id"], h["epoch"], h["reply_to"], h["body"]) for h in held] == [
+        (tid, 1, hid, "progress 50%"), (tid, 1, hid, "FINAL RESULT")]
+
+
+def test_two_hop_followup_reply_stays_mail(conn, monkeypatch, capsys):
+    """Binding is one hop: a follow-up of a follow-up is not task-linked, even from a superseded session."""
+    _, hid, _ = reassigned(conn, monkeypatch, capsys)
+    first = followup(conn, WORK, hid)
+    second = followup(conn, WORK, first, now=NOW - 50)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", second, "fyi")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, second)]
+    assert board(monkeypatch, capsys)["held_replies"] == []
+
+
+def test_followup_naming_no_task_handoff_stays_mail(conn, monkeypatch, capsys):
+    reassigned(conn, monkeypatch, capsys)
+    with conn:
+        unrelated = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="note",
+                                 now=NOW - 80)
+    note = followup(conn, WORK, unrelated, now=NOW - 50)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "ok")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, note)]
+    assert board(monkeypatch, capsys)["held_replies"] == []
+
+
+def test_legacy_handoff_shared_by_two_tasks_refuses_the_reply(conn, monkeypatch, capsys):
+    with conn:
+        # a session sender, so the reply has somewhere to go and only the binding can refuse it
+        hid = mailbox.send(conn, kind="handoff", sender=THIRD, to_type="session", to_value=WORK, body="legacy",
+                           now=NOW - 400)
+        for title in ("first", "second"):
+            conn.execute("INSERT INTO task (handoff_id, title, owner, state, created_at, updated_at) "
+                         "VALUES (?, ?, ?, 'working', ?, ?)", (hid, title, WORK, NOW - 400, NOW - 400))
+        conn.execute("DELETE FROM assignment")
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "done")
+    assert code != 0 and "#1" in out and "#2" in out, out
+    assert replies_from(conn, WORK) == []
+    assert [r[0] for r in conn.execute("SELECT note FROM task ORDER BY id")] == [None, None]
