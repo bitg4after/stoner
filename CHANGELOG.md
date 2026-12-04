@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Add the read-only `stoner who [--tag <tag>]` command. It prints the same live-session list as the MCP `who` tool, so the send error, guard hint and dispatcher principles that already point to `stoner who` now name a real command. The guard keeps allowing it without a prompt.
+
 - `stoner health [--date|--prev] [--format text|json]` reports one local-calendar week of handoff first acceptance, run expiry and execution failure, approval decision time and open age, reassignments, wake failures and guard prompts with raw counts; unrecorded history shows as unmeasured, and the weekly JSON/HTML report embeds the same result.
 - Add the task `assignment` table with a one-time verified epoch-1 backfill. `stoner task --json` shadows it as `assignment_conflicts` and `assignment_mismatches`; the board and handoffs are unchanged.
 - Task assignments are now written with every task handoff, re-handoff, owner change and completion, and only the latest epoch's session can change the task. A superseded session's handoff ACK or `stoner task set` changes nothing, names the current epoch (`epoch N`) and exits non-zero. Its late task-linked replies are not delivered: each different text is kept once in `stoner task --json` `held_replies` for dispatcher review and the send exits non-zero. Handoff deliveries in `stoner inbox`, both MCP inboxes and hook delivery show `task #<id> · epoch <n>`. A handoff linked to several legacy tasks, or a follow-up linked to several tasks, is refused. Unrelated mail is unchanged.

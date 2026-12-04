@@ -65,6 +65,8 @@ _EN = {
     "AI 판단 중: 판단 필요 {n}건 ({cmd})": "AI judging {n} items ({cmd})",
     "AI 판단 실패 → 의견 없이 보여 줌": "AI judgment failed → showing without opinions",
     "작업 현황 (DB 만 읽음, 즉시 응답)": "work status (reads the DB only, instant)",
+    "살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)": "live agent sessions (same as MCP who, read only)",
+    "이 태그가 붙은 작업 단위에서 작업한 세션만": "only sessions that worked on a work unit with this tag",
     "특정 작업 단위 상세 (티켓 키)": "details for one work unit (ticket key)",
     "티켓 없는 작업만 (티켓화 대상)": "only work without a ticket (needs a ticket)",
     "이벤트 이력": "event history",
@@ -996,6 +998,8 @@ def main() -> None:
     status_p.add_argument("--root")
     status_p.add_argument("--board", action="store_true", help=t("사용자 요청 할 일표만 (휴대폰 답장용)"))
     status_p.add_argument("--json", action="store_true", help=t("할 일표를 JSON 으로"))
+    who_p = sub.add_parser("who", help=t("살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)"))
+    who_p.add_argument("--tag", help=t("이 태그가 붙은 작업 단위에서 작업한 세션만"))
     from stoner import tasks as tasks_mod
     task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가"))
     task_p.add_argument("action", nargs="?", choices=["list", "set", "add"], default="list")
@@ -1315,6 +1319,13 @@ def main() -> None:
         cmd_gc(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "who":
+        from stoner import mcp_server  # 안내 문구·원칙 문서가 가리키는 `stoner who`: MCP who 와 같은 출력
+        conn = store.connect()
+        try:
+            print(mcp_server._who(conn, time.time(), args.tag))
+        finally:
+            conn.close()
     elif args.command == "log":
         cmd_log(args)
     elif args.command == "query":
