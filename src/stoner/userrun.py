@@ -38,6 +38,13 @@ from stoner import i18n, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
+    "실행 환경 검사 시간 초과": "run environment preflight timed out",
+    "시스템 Python 버전을 확인할 수 없음": "could not determine the system Python version",
+    "Python {version} 구문 오류 (줄 {line})": "Python {version} syntax error (line {line})",
+    "pipefail 과 head 파이프라인은 SIGPIPE 로 실패할 수 있음": "head in a pipefail pipeline may fail with SIGPIPE",
+    "고정 /dev/fd 경로는 실행 환경에서 달라질 수 있음": "a fixed /dev/fd path may differ in the run environment",
+    "실행 PATH에서 찾을 수 없는 명령: {names}": "commands missing from the run PATH: {names}",
+    "실행 요청 #{id}이 5분 이내 만료됩니다": "Run request #{id} expires in five minutes or less",
     "묶음 승인 모으기 시간 (초, 기본 120)": "batch approval collection window (seconds, default 120)",
     "on 이면 사용자 승인 원격 실행을 씀 (기본 off, 터미널에서 승인 필요)":
         "on: enable user-approved remote runs (default off; must be approved in a terminal)",
@@ -319,6 +326,8 @@ class Pin:
     post: str = field(default="", repr=False)  # 코드 글 본문 (2단계 확인 때 버튼만 바꿔 다시 씀)
     shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
+    expiry_warned: bool = False
+
 
 @dataclass
 class Hit:
@@ -523,6 +532,74 @@ def inspect(cfg: Config, path: str) -> tuple[Path, bytes, str]:
 
 # ---------- 등록 (에이전트·CLI) ----------
 
+def _probe(argv: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, cwd="/", env={"PATH": RUN_PATH}, capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(t("실행 환경 검사 시간 초과")) from exc
+
+
+def preflight(data: bytes) -> None:
+    """Check literal dependencies using the minimal run environment. Never execute the submitted file."""
+    import ast
+    from stoner import shellscan
+
+    exe, _ = runner(interpreter(data))
+    name = Path(exe).name
+    source = data.decode("utf-8")
+    if name.startswith("python"):
+        # Probe only the system interpreter or use the version of this process.
+        # A user-supplied executable may perform arbitrary work even for --version.
+        if Path(exe).resolve() == Path(sys.executable).resolve():
+            version = sys.version_info[:2]
+        elif exe == "/usr/bin/python3":
+            result = _probe([exe, "-I", "-S", "--version"])
+            match = re.fullmatch(r"Python (3)\.(\d+)\.\d+.*", result.stdout.strip())
+            if not match:
+                raise ValueError(t("시스템 Python 버전을 확인할 수 없음"))
+            version = tuple(map(int, match.groups()))
+        else:
+            return
+        try:
+            ast.parse(source, feature_version=min(version, sys.version_info[:2]))
+        except SyntaxError as exc:
+            raise ValueError(t("Python {version} 구문 오류 (줄 {line})",
+                               version=".".join(map(str, version)), line=exc.lineno)) from None
+        return
+    if name not in ("sh", "bash", "zsh", "dash"):
+        return
+    try:
+        commands, _ = shellscan.lex(source)
+    except shellscan.Unparsed:
+        return
+    names = set()
+    piped = pipefail = False
+    # A script can define functions, source another file or set its own PATH.
+    # Only reject missing external names while command lookup is known statically.
+    known_path = not re.search(r"(?:\bPATH=|\bfunction\s|\w+\s*\(\s*\)|^\s*(?:source|\.)\s)", source, re.M)
+    for command in commands:
+        words = [w.value for w in command.words if isinstance(w, shellscan.Word)]
+        if not words:
+            continue
+        first = words[0]
+        if first == "set" and "pipefail" in words:
+            pipefail = "+o" not in words
+        if pipefail and piped and Path(first).name == "head":
+            raise ValueError(t("pipefail 과 head 파이프라인은 SIGPIPE 로 실패할 수 있음"))
+        piped = command.sep == "|"
+        if first not in ("echo", "printf") and any(w.startswith("/dev/fd/") for w in words):
+            raise ValueError(t("고정 /dev/fd 경로는 실행 환경에서 달라질 수 있음"))
+        if known_path and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.+-]*", first):
+            names.add(first)
+    # Query the OS-provided shell, with a fixed program and names supplied only as positional args.
+    shell = "/bin/" + name
+    if names and os.path.isfile(shell):
+        query = 'for name do command -v "$name" >/dev/null || printf "%s\\n" "$name"; done'
+        result = _probe([shell, "-c", query, "preflight", *sorted(names)])
+        if result.stdout.strip():
+            raise ValueError(t("실행 PATH에서 찾을 수 없는 명령: {names}", names=", ".join(result.stdout.splitlines())))
+
+
 def _clean(text: str, limit: int = SUMMARY_MAX) -> str:
     """에이전트가 쓴 글을 한 줄로: 줄바꿈·제어 문자·보이지 않는 문자·서식 문자(`·*)를 없애 stoner 가 쓴 줄처럼 보이지 않게 함."""
     text = "".join(" " if unicodedata.category(c) in _HIDDEN else c for c in text)
@@ -561,6 +638,7 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
     if not summary:
         raise ValueError(t("--summary 필요: 무엇을 왜 실행하는지 한 줄"))
     p, data, sha = inspect(cfg, path)
+    preflight(data)
     marks = ",".join("?" * len(OPEN))
     same = conn.execute(f"SELECT id FROM user_run WHERE path = ? AND sha256 = ? AND state IN ({marks}) AND expires_at > ?",
                         (str(p), sha, *OPEN, now)).fetchone()
@@ -975,6 +1053,10 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
             _close(conn, ch, row, "canceled", gone_why, t("실행 안 됨 — 취소: {why}", why=gone_why), now, log, wake=True)
         elif pin is None:
             _announce(conn, ch, cfg, row, now, log)
+        elif not pin.expiry_warned and pin.expires_at - now <= 300 and pin.thread_ref == cfg.chat:
+            if pin.channel == ch.name and not crowd(ch, pin.thread_ref):
+                ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
+                pin.expiry_warned = True
     _post_notes(ch, log)
 
 
