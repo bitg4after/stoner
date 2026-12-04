@@ -7,6 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.
+- Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
 
 ## [0.1.2] - 2026-12-04
 
