@@ -27,6 +27,7 @@ _EN = {
     "{days}일째 대기": "waiting for {days} days",
     "메모": "memo", "할 일": "task",
     "승인 대기": "awaiting approval",
+    "lease 만료 (재인계 필요)": "lease expired (hand off again)",
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
@@ -613,6 +614,13 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     ).fetchall()
     if approvals:
         out.append(f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals))
+    # M1c: nothing reassigns an expired assignment yet, so the dispatcher re-hands it off from here
+    from stoner import assignment
+    shown = {r.task.id for r in open_rows}
+    expired = [e for e in assignment.expired_assignments(conn) if not tag or e["task_id"] in shown]
+    if expired:
+        out.append(f"[{t('lease 만료 (재인계 필요)')}] "
+                   + ", ".join(f"#{e['task_id']} epoch {e['epoch']} ({e['session_id'][:8]})" for e in expired))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
@@ -647,4 +655,6 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
                        "assignment_conflicts": assignment.conflicts(conn),
                        "assignment_mismatches": assignment.mismatches(conn),
                        "held_replies": assignment.held(conn),
+                       # M1c: expired, not yet handed off again (no automatic reassignment)
+                       "expired_assignments": assignment.expired_assignments(conn),
                        "launch_intents": assignment.launch_intents(conn, now)}, ensure_ascii=False, indent=1)

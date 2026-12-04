@@ -63,9 +63,11 @@ _EN = {
     "메시지 {id} 가 할 일 여러 개({tasks})에 이어져 어느 배정인지 알 수 없음 — 반영하지 않음 (dispatcher 에게 확인)":
         "message {id} is linked to several tasks ({tasks}), so the assignment is ambiguous; not applied "
         "(ask the dispatcher)",
-    "할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 이 세션은 이제 읽기만, 쓰기는 반영하지 않음 (dispatcher 가 재배정)":
+    "할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 이 세션은 이제 읽기만, 쓰기는 반영하지 않음. "
+    "자동 재배정은 없음: 계속하려면 일반 메시지(stoner send --to role:dispatcher)로 알려 dispatcher 가 handoff 로 다시 맡겨야 함":
         "task #{id} epoch {epoch} ({owner}): lease expired; this session is read-only now and the write was not "
-        "applied (the dispatcher reassigns the task)",
+        "applied. Nothing reassigns it automatically: to continue, tell the dispatcher with a general message "
+        "(stoner send --to role:dispatcher) so it hands the task off again",
     "회신 보류: 할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 전달하지 않고 dispatcher 검토로 남김 "
     "(stoner task --json held_replies). 다른 주소로 다시 보내지 말 것":
         "reply held: task #{id} epoch {epoch} ({owner}): lease expired; not delivered, kept for dispatcher review "
@@ -119,7 +121,9 @@ class Expired(Stale):
     def __init__(self, task_id: int, epoch: int, owner: str, writer: str | None = None):
         self.task_id, self.epoch, self.owner, self.writer = task_id, epoch, owner, writer
         ValueError.__init__(self, t("할 일 #{id} epoch {epoch} ({owner}) 의 lease 가 만료됨 — 이 세션은 이제 읽기만, "
-                                    "쓰기는 반영하지 않음 (dispatcher 가 재배정)", id=task_id, epoch=epoch, owner=owner[:8]))
+                                    "쓰기는 반영하지 않음. 자동 재배정은 없음: 계속하려면 일반 메시지(stoner send --to "
+                                    "role:dispatcher)로 알려 dispatcher 가 handoff 로 다시 맡겨야 함",
+                                    id=task_id, epoch=epoch, owner=owner[:8]))
 
 
 class Held(ValueError):
@@ -458,6 +462,22 @@ def _expired(conn, task_id: int, epoch: int) -> bool:
     """The exact boundary is expired. With leases off nothing expires, and a row without a lease never does."""
     until = _lease_of(conn, task_id, epoch)
     return until is not None and lease_sec(conn) > 0 and until <= active_clock(conn)
+
+
+def expired_assignments(conn: sqlite3.Connection) -> list[dict]:
+    """For the task board: active rows whose lease ran out and that nobody has handed off again yet. Nothing
+    reassigns them automatically (failover is not wired to `reassign`), so the dispatcher has to see them."""
+    try:
+        if lease_sec(conn) <= 0:
+            return []
+        clock = active_clock(conn)
+        rows = conn.execute("SELECT task_id, epoch, session_id, lease_until_active_tick FROM assignment "
+                            "WHERE ended_at IS NULL AND lease_until_active_tick IS NOT NULL "
+                            "AND lease_until_active_tick <= ? ORDER BY task_id", (clock,)).fetchall()
+    except sqlite3.OperationalError:  # ledger not upgraded yet
+        return []
+    return [dict(zip(("task_id", "epoch", "session_id", "lease_until_active_tick"), r), active_clock=clock)
+            for r in rows]
 
 
 def _renew(conn, task_id: int) -> float | None:

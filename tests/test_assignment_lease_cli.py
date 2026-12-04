@@ -336,6 +336,28 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     assert tasks.get(conn, tid).state == "working"
 
 
+def test_expired_assignment_shows_on_the_board_until_handed_off_again(conn, monkeypatch, capsys):
+    """Nothing reassigns an expired assignment yet (failover is not wired), so the dispatcher must see it on the
+    board and the worker is told to ask for a new handoff instead of waiting for one."""
+    lease(conn)
+    clock = Listener(conn)
+    tid, hid = accepted(conn, monkeypatch, capsys)
+    assert board(monkeypatch, capsys)["expired_assignments"] == []
+    clock.run(LEASE)
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    assert code != 0 and "role:dispatcher" in out and "reassigns the task" not in out, out
+    expired = board(monkeypatch, capsys)["expired_assignments"]
+    assert [(e["task_id"], e["epoch"], e["session_id"], e["lease_until_active_tick"], e["active_clock"])
+            for e in expired] == [(tid, 1, WORK, LEASE, LEASE)]
+    code, out = run(monkeypatch, capsys, None, "task")
+    assert code == 0 and "lease expired" in out and f"#{tid} epoch 1 ({WORK[:8]})" in out, out
+    src = json.loads(conn.execute("SELECT refs FROM message WHERE id = ?", (hid,)).fetchone()[0])[0].removeprefix("#")
+    handoff(conn, src, to=OTHER, now=NOW - 300)  # the dispatcher hands it off again
+    assert board(monkeypatch, capsys)["expired_assignments"] == []
+    code, out = run(monkeypatch, capsys, None, "task")
+    assert code == 0 and "lease expired" not in out, out
+
+
 def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys):
     """A long-running job outlives its lease without a heartbeat: its completion lands in the holding inbox."""
     lease(conn)
