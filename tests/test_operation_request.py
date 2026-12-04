@@ -179,7 +179,12 @@ def test_sensitive_files_are_never_offered_or_previewed(env, monkeypatch):
         assert refuse_attach(env, monkeypatch, secret).startswith("전송 실패")
     cycle(env, T0 + 1)
     shown = "\n".join(text for _, text, _ in env.ch.sent) + "".join(d.decode("latin-1") for _, _, d in env.ch.docs)
-    assert "hunter2" not in shown and delivered(env) == []
+    run_chat = "\n".join(text for thread, text, _ in env.ch.sent if thread == RUN_CHAT)
+    # Fail closed before offering: no card means no code to type. Any code that does appear must still send nothing.
+    for n, code in enumerate(CODE.findall(run_chat), 1):
+        type_in(env, group(n, code), T0 + 10 + n)
+    assert not CODE.search(run_chat)
+    assert "hunter2" not in shown and delivered(env) == [] and not leaked(env, "hunter2")
     assert all(r["state"] != "approved" for r in requests(env))
 
 
@@ -210,12 +215,13 @@ def test_refused_attachment_records_one_request_with_frozen_identity(env, monkey
     assert req["canonical_subject"] == str(env.report.resolve())
     assert req["destination"] and "telegram" in req["destination"]
     assert req["expires_at"] - req["created_at"] == TTL
-    assert req["id"] in first or req["id"] in refuse_attach(env, monkeypatch)  # agents learn the request ID
+    assert req["id"] in first  # agents learn the request ID from the refusal itself
     assert not leaked(env, "quarterly numbers")
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 shows the full target descriptor in the run chat only")
 def test_card_shows_full_descriptor_and_the_code_stays_in_the_run_chat(env, monkeypatch):
+    env.report.write_bytes(b"x" * 12345)
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
     shown, data = card(env), env.report.read_bytes()
@@ -237,6 +243,7 @@ def test_large_text_preview_is_bounded_and_redacted(env, monkeypatch):
     assert hashlib.sha256(big.read_bytes()).hexdigest() in shown
     assert "sk-" + "a" * 32 not in shown
     assert sum(f"line-{i:04d}" in shown for i in range(1, 400)) <= 2  # three lines in total, the first one redacted
+    assert "line-0399" not in shown and ("400" in shown or "…" in shown or "..." in shown)  # truncation is shown
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 labels binary attachments instead of previewing bytes")
@@ -264,6 +271,7 @@ def test_approved_attachment_sends_frozen_bytes_once(env, monkeypatch):
     type_in(env, group(2, code), T0 + 40)  # a second press gets the existing result
     cycle(env, T0 + 50)
     assert len(delivered(env)) == 1
+    assert not leaked(env, code.split()[-1])
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 reuses run_chat account, chat and forward checks")
@@ -361,3 +369,103 @@ def test_replaced_launch_directory_fails_closed(env, launcher, monkeypatch):
     type_in(env, group(1, code), T0 + 30)
     assert launcher == []
     assert only(env)["state"] != "approved"
+
+
+def fail_deliveries(env, thread=DM, during=None):
+    """Make sends to one conversation raise (an ambiguous send) or run `during` while the first one is in flight."""
+    from stoner.channels import ChannelError
+    reply, upload = env.ch.reply, env.ch.send_document
+
+    def hit():
+        if during is None:
+            raise ChannelError("timed out after the request left")
+        callback, env.ch._during = during, None
+        if callback:
+            callback()
+
+    env.ch._during = during
+
+    def guarded_reply(thread_ref, text, reply_to_ext, footer=None, files=()):
+        if thread_ref == thread and files:
+            if during is None:
+                hit()
+            out = reply(thread_ref, text, reply_to_ext, footer, files)
+            if during is not None:
+                hit()
+            return out
+        return reply(thread_ref, text, reply_to_ext, footer, files)
+
+    def guarded_upload(thread_ref, name, data):
+        if thread_ref == thread:
+            if during is None:
+                hit()
+            out = upload(thread_ref, name, data)
+            if during is not None:
+                hit()
+            return out
+        return upload(thread_ref, name, data)
+
+    env.ch.reply, env.ch.send_document = guarded_reply, guarded_upload
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 marks interrupted sends execution-unknown")
+def test_restart_during_send_marks_execution_unknown_and_never_resends(env, monkeypatch):
+    refuse_attach(env, monkeypatch)
+    cycle(env, T0 + 1)
+    code = code_of(env)
+    reply, upload = env.ch.reply, env.ch.send_document
+    fail_deliveries(env)
+    type_in(env, group(1, code), T0 + 30)  # claimed, then the send ends without a receipt
+    env.ch.reply, env.ch.send_document = reply, upload
+    userrun.reset()  # the listener restarts with the outcome unknown
+    cycle(env, T0 + 31)
+    assert only(env)["state"] == "execution-unknown"
+    type_in(env, group(2, code), T0 + 40)
+    cycle(env, T0 + TTL + 5)
+    assert delivered(env) == [] and only(env)["state"] == "execution-unknown"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rechecks the destination at execution time")
+def test_changed_destination_after_the_card_fails_closed(env, monkeypatch):
+    refuse_attach(env, monkeypatch)
+    cycle(env, T0 + 1)
+    code = code_of(env)
+    with env.conn:
+        store.set_setting(env.conn, "telegram_chat", OTHER_GROUP)
+        store.approve_setting(env.conn, "telegram_chat")
+    type_in(env, group(1, code), T0 + 30)
+    cycle(env, T0 + 31)
+    assert delivered(env) == [] and delivered(env, OTHER_GROUP) == []
+    assert only(env)["state"] != "approved"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 consumes a pin atomically under concurrent presses")
+def test_concurrent_presses_consume_the_approval_once(env, monkeypatch):
+    refuse_attach(env, monkeypatch)
+    cycle(env, T0 + 1)
+    code = code_of(env)
+    fail_deliveries(env, during=lambda: type_in(env, group(2, code), T0 + 30))  # same code arrives mid-send
+    type_in(env, group(1, code), T0 + 30)
+    cycle(env, T0 + 31)
+    assert len(delivered(env)) == 1
+    assert only(env)["state"] == "approved"
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rejects descriptors that cannot fit one approval post")
+def test_oversized_target_descriptor_is_rejected_not_truncated(env, monkeypatch):
+    monkeypatch.setattr(userrun, "POST_MAX", 400)
+    monkeypatch.setattr(userrun, "PART", 300)
+    deep = env.outside
+    for i in range(6):
+        deep = deep / (f"d{i}-" + "x" * 70)
+    deep.mkdir(parents=True)
+    target = deep / "report.txt"
+    target.write_bytes(b"fits nowhere\n")
+    refuse_attach(env, monkeypatch, target)
+    cycle(env, T0 + 1)
+    run_chat = "\n".join(text for thread, text, _ in env.ch.sent if thread == RUN_CHAT)
+    assert not CODE.search(run_chat)  # nothing to approve
+    assert only(env)["state"] in ("declined", "revoked", "expired")
+    full, digest = str(target.resolve()), hashlib.sha256(target.read_bytes()).hexdigest()
+    assert (full in run_chat or "x" * 70 not in run_chat) and (digest in run_chat or digest[:16] not in run_chat)
+    assert delivered(env) == []
