@@ -13,16 +13,21 @@ Activation decision recorded by these tests (design "M1c activation decision"):
   which is also the rollback switch ("disable new lease issuance").
 
 Names fixed by these tests for the implementation:
-- Setting `assignment_lease_sec`: lease length in listener-active seconds. "0" issues no lease (M1b behavior).
+- Setting `assignment_lease_sec`: lease length in listener-active seconds. "0" issues no lease (M1b behavior) and,
+  as the rollback switch, also stops expiring leases already issued, so the current owner is never locked out.
 - `assignment.tick(conn, now) -> float`: the listener's heartbeat checkpoint; returns the accumulated active seconds.
   It advances by `now - previous sample` only when that gap is positive and at most `failover_sleep_gap_sec` (the
-  existing failover sleep classification). The first sample, a sleep-sized gap or a wall clock that went backwards
-  resumes from the last checkpoint without advancing. The value is persisted, so a restarted listener continues it.
+  existing failover sleep classification; when that setting is 0, i.e. failover's sleep check is off, the clock
+  uses the setting's default instead of never advancing). The first sample, a sleep-sized gap or a wall clock that
+  went backwards resumes from the last checkpoint without advancing. The value is persisted, so a restarted listener
+  continues it.
 - `assignment.active_clock(conn) -> float`: the last persisted value, without sampling.
 - A new assignment row gets `lease_until_active_tick = active_clock + lease`. It is expired once
   `lease_until_active_tick <= active_clock` (the exact boundary is expired), before and after any reassignment.
 - An expired session is read-only: ACK, `task set` and heartbeat exit non-zero naming "expired" and "epoch <n>"
-  (the current epoch); a task-linked reply is held (M1b `held_replies`) and exits non-zero.
+  (the current epoch); a task-linked reply is held (M1b `held_replies`) and exits non-zero. Nothing revives an
+  expired lease: not a PostToolUse hook (Python or native), not a held reply, not a heartbeat.
+- `assignment.Stale.epoch` is the task's current (latest) epoch, as in M1b.
 - `assignment.heartbeat(conn, task_id, epoch, session_id) -> float`: renews the named current, unexpired assignment
   to `active_clock + lease` and returns the new `lease_until_active_tick`; otherwise raises `assignment.Stale`.
   An accepted task-linked operation of the current session (ACK accepted, a reply to the task's handoff) renews too.
@@ -30,7 +35,8 @@ Names fixed by these tests for the implementation:
 - `assignment.reassign(conn, task_id, expected_epoch, session_id, now) -> (epoch, handoff_id)`: compare-and-swap on
   the old epoch; raises `assignment.Stale` when `expected_epoch` is no longer the latest. It ends the old row and
   sends the new session a handoff bound to the new epoch that carries the original request, the latest task-linked
-  reply and the source message ID.
+  reply and the source message ID. The quoted request is data: the handoff's sender is never `external:*`, so the
+  new session does not inherit the channel user's request authority.
 - `assignment.intend_launch(conn, task_id, epoch, now) -> (intent_id, created)`: the durable launch intent for
   `(task_id, epoch)`, recorded before spawning. A second call for the same pair returns the same ID with
   `created=False` (reconcile instead of launching twice); a non-current epoch raises `assignment.Stale`.
@@ -265,6 +271,32 @@ def test_clock_advances_only_between_healthy_samples(conn):
 
 
 @m1c
+def test_clock_runs_when_failover_sleep_check_is_off(conn):
+    """failover_sleep_gap_sec=0 turns failover's sleep check off; the clock keeps the default gap, not a frozen clock."""
+    with conn:
+        store.set_setting(conn, "failover_sleep_gap_sec", "0")
+    assignment.tick(conn, NOW)
+    assert assignment.tick(conn, NOW + 60) == 60
+    assert assignment.tick(conn, NOW + 60 + 8 * 3600) == 60  # a night's sleep still does not count
+
+
+@m1c
+def test_turning_leases_off_unlocks_already_issued_ones(conn, monkeypatch, capsys):
+    """Rollback rehearsal: leases issued, one expired, then assignment_lease_sec=0. The current owner keeps writing."""
+    lease(conn)
+    clock = Listener(conn)
+    tid, hid = accepted(conn, monkeypatch, capsys)
+    clock.run(LEASE)
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    assert code != 0 and "expired" in out, out  # leases are really on before the switch
+    lease(conn, 0)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "PR opened")
+    assert code == 0, out
+    assert run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")[0] == 0
+    assert tasks.get(conn, tid).state == "done"
+
+
+@m1c
 def test_clock_survives_a_listener_restart(conn):
     Listener(conn).run(300)
     with closing(store.connect()) as restarted:  # a new listener process
@@ -307,6 +339,12 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     assert (task.state, task.next_step) == ("working", None)
     assert lease_until(conn, tid, 1) == LEASE  # a refused renewal leaves the lease as it was
     assert [(e, s) for e, s, _ in active(conn, tid)] == [(1, WORK)]  # expired, retained, not yet reassigned
+    # The only active assignment of the session, but expired: a tool call must not bring it back (decision 6).
+    post_tool_use(WORK)
+    assert lease_until(conn, tid, 1) == LEASE
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    assert code != 0 and "expired" in out, out
+    assert tasks.get(conn, tid).state == "working"
 
 
 @m1c
@@ -327,6 +365,7 @@ def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys
         (tid, 1, hid, WORK, "build finished: PR #12")]
     task = tasks.get(conn, tid)
     assert (task.state, task.note) == ("working", None)
+    assert lease_until(conn, tid, 1) == LEASE  # a held reply renews nothing
 
 
 @m1c
@@ -474,6 +513,12 @@ def test_native_post_tool_use_renews_the_only_active_assignment(conn, monkeypatc
                        env=base_env(tmp_path, STONER_LANG="en", STONER_DB=os.environ["STONER_DB"]), timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     assert lease_until(conn, tid, 1) == 400 + LEASE
+    # Once expired, the native hook must not revive it either (decision 6).
+    clock.run(LEASE)
+    r = subprocess.run([str(native_dir / "stoner-hook"), "claude"], input=payload, capture_output=True, text=True,
+                       env=base_env(tmp_path, STONER_LANG="en", STONER_DB=os.environ["STONER_DB"]), timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lease_until(conn, tid, 1) == 400 + LEASE
 
 
 # ---------------------------------------------------------------- M1c contract: reassignment and launch intents
@@ -578,9 +623,10 @@ def test_replacement_handoff_carries_request_replies_and_sources(conn, monkeypat
     tid = task_of(conn, hid).id
     clock.run(LEASE)
     _, hid2 = assignment.reassign(conn, tid, 1, OTHER, NOW)
-    (to_value, body, refs) = conn.execute("SELECT to_value, body, refs FROM message WHERE id = ? AND kind = 'handoff'",
-                                          (hid2,)).fetchone()
+    (sender, to_value, body, refs) = conn.execute(
+        "SELECT sender, to_value, body, refs FROM message WHERE id = ? AND kind = 'handoff'", (hid2,)).fetchone()
     assert to_value == OTHER
+    assert not sender.startswith("external:"), sender  # quoted request is data; no inherited channel authority
     text = body + (refs or "")
     assert "fix the release script for arm64" in text and "found the bug in build.sh" in text, text
     assert src in text, text
@@ -588,6 +634,7 @@ def test_replacement_handoff_carries_request_replies_and_sources(conn, monkeypat
         mailbox.mark_delivered(conn, [hid2], OTHER, "test", NOW)
     code, out = run(monkeypatch, capsys, OTHER, "inbox")
     assert code == 0 and f"task #{tid}" in out and "epoch 2" in out, out
+    assert "from external:" not in out, out
 
 
 @m1c
