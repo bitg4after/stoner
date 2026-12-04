@@ -78,9 +78,14 @@ def test_pickup_does_not_accept_handoff_and_explicit_ack_updates_trail(invoke):
 def test_weekly_report_still_exposes_work_days_and_status(invoke):
     mid = submit(invoke, START)
     ack(invoke, mid, START + 1, "accepted")
+    with store.connect() as conn:
+        conn.execute("UPDATE agent_session SET title='Fixture review', last_prompt_at=? WHERE session_id=?",
+                     (START + 1, WORKER))
     weekly = json.loads(invoke(*WEEKLY))
-    assert isinstance(weekly["days"], list)
-    assert isinstance(weekly["status"], dict)
+    assert (weekly["start"], weekly["end"]) == (START, END)
+    assert [day["label"] for day in weekly["days"]] == ["2026-03-02"]
+    assert weekly["days"][0]["talks"] == [{"id": WORKER, "agent": "claude", "title": "Fixture review"}]
+    assert weekly["status"]["summary"]["handoffs"] == weekly["status"]["summary"]["messages"] == 1
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 first-acceptance observations and local week")
@@ -207,3 +212,72 @@ def test_health_reports_replayed_observations_once(invoke):
     wake = data["wake"]
     assert (wake["failed"], wake["attempts"], wake["failure_rate"]) == (1, 2, 0.5)
     assert (data["guard"]["prompts"], data["guard"]["false_positives"]) == (2, 1)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 separates run approvals from remote permissions")
+def test_registered_runs_without_starts_have_no_execution_rate(invoke):
+    with store.connect() as conn:
+        conn.executemany(
+            "INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at,"
+            "announced_at,approved_at,approved_by) VALUES (?, '/fixture', 'test', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [("approved", PRIVATE, WORKER, "failed", START, START + 1800, START + 60, START + 70, "fixture-human"),
+             ("pending", PRIVATE, WORKER, "announced", START, START + 1800, START + 80, None, None)],
+        )
+    data = json.loads(invoke(*HEALTH, at=START + 100))
+    assert data["runs"]["registered"] == 2 and data["runs"]["started"] == 0
+    assert data["runs"]["expiry_rate"] == 0 and data["runs"]["failure_rate"] is None
+    run = data["approvals"]["user_run"]
+    assert run["decision_seconds"]["samples"] == 1 and run["decision_seconds"]["median"] == 10
+    assert run["open_count"] == 1 and run["oldest_open_seconds"] == 20
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 displays first instrumentation separately from samples")
+def test_first_instrumented_date_can_precede_the_reporting_week(invoke):
+    # The earliest start marker for this source was a Sunday in the local timezone.
+    with store.connect() as conn:
+        conn.executemany(
+            "INSERT INTO event_log(ts,kind,summary,payload,source) VALUES (?,?,'fixture',?,'watchdog')",
+            [(START - 1, "health.v1.collection_started", '{"id":"boot1","metric":"wake"}'),
+             (START + 1, "health.v1.collection_started", '{"id":"boot2","metric":"wake"}'),
+             (START + 100, "health.v1.wake_attempt", '{"id":"w1","adapter":"test","outcome":"delivered"}')],
+        )
+    wake = json.loads(invoke(*HEALTH))["wake"]
+    assert wake["first_instrumented_date"] == "2026-03-01"
+    assert wake["attempts"] == 1
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 collection failure must preserve send and acceptance")
+def test_observation_write_failure_does_not_block_delivery(invoke):
+    healthy = submit(invoke, START)
+    ack(invoke, healthy, START + 10, "accepted")
+    with store.connect() as conn:
+        conn.execute("CREATE TRIGGER reject_health BEFORE INSERT ON event_log "
+                     "WHEN NEW.kind LIKE 'health.v1.%' BEGIN SELECT RAISE(ABORT, 'fixture collection outage'); END")
+    affected = submit(invoke, START + 100)
+    ack(invoke, affected, START + 160, "accepted")
+    assert "[handoff/accepted]" in invoke("log", "--msg", affected)
+    handoffs = json.loads(invoke(*HEALTH))["handoffs"]
+    assert handoffs["submitted"] == 2
+    assert handoffs["first_acceptance_seconds"]["samples"] == 1
+    assert handoffs["first_acceptance_seconds"]["median"] == 10
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M6 windows cover registration, presentation and wake")
+def test_run_permission_and_wake_use_half_open_local_week(invoke):
+    with store.connect() as conn:
+        for i, (at, inside) in enumerate([(START - 1, False), (START, True), (END - 20, True), (END, False)]):
+            conn.execute("INSERT INTO user_run(id,path,sha256,size,summary,requester,state,created_at,expires_at) "
+                         "VALUES (?, '/fixture', 'test', 1, ?, ?, ?, ?, ?)",
+                         (str(i), PRIVATE, WORKER, "expired" if inside else "canceled", at, at + 10))
+            # Queue time can precede the week; latency cohorts use first presentation.
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at,sent_at,"
+                         "answered_at,answer) VALUES (?,?,'permission',?,'done',?,?,?,'allow')",
+                         (str(i), WORKER, PRIVATE, at - 60, at, at + (2 if inside else 12)))
+            payload = {"id": str(i), "adapter": "test", "outcome": "delivered" if inside else "failed"}
+            conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) "
+                         "VALUES (?, 'health.v1.wake_attempt', ?, ?, 'fixture')", (at, PRIVATE, json.dumps(payload)))
+    data = json.loads(invoke(*HEALTH, at=END + 20))
+    assert (data["runs"]["registered"], data["runs"]["expired"]) == (2, 2)
+    permission = data["approvals"]["remote_ask"]["decision_seconds"]
+    assert (permission["samples"], permission["max"]) == (2, 2)
+    assert (data["wake"]["attempts"], data["wake"]["failed"]) == (2, 0)
