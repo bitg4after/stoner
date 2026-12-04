@@ -495,6 +495,16 @@ RECORD_LOOKUPS = ["stoner log --msg ed04de13", "stoner log --delivery -n 20", "s
                   "stoner inbox --all --since 24h"]
 
 
+@pytest.mark.parametrize("needle", ["stoner query", "stoner config set"])
+def test_guarded_search_for_command_names(needle):
+    conn = store.connect()
+    with conn:
+        _session(conn, "worker", 10)
+        conn.execute("INSERT INTO session_guard VALUES ('worker', 'peer', 10)")
+    for command in (f"rg -F '{needle}' README.md", f"cat <<'TEXT'\n{needle}\nTEXT"):
+        assert _check("worker", "Bash", {"command": command}) is None
+
+
 @pytest.mark.parametrize("case", json.loads((Path(__file__).parent / "guard_corpus/records.json").read_text()),
                          ids=lambda case: case["case"])
 def test_record_policy_corpus(case):
