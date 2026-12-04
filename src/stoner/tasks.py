@@ -393,7 +393,7 @@ def _legacy_done_by(conn, task: Task, handoff_at: float) -> float | None:
     return row[0] if row else None
 
 
-def _view_row(conn, record, now: float, quiet_after: float) -> Row:
+def _effective_task(conn, record) -> tuple[Task, float | None]:
     values = record[:len(COLUMNS)]
     task = Task(*values)
     saved_owner = task.owner
@@ -412,7 +412,18 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
             done_by = _legacy_done_by(conn, task, handoff_at)
             if done_by is not None:
                 task.state = mapped
+    return task, done_by
 
+
+def has_open_for_session(conn: sqlite3.Connection, sid: str) -> bool:
+    """Check assigned requests with the same ACK and manual-state rules as the board."""
+    marks = ",".join("?" * len(OPEN_STATES))
+    rows = conn.execute(_VIEW_SQL + f"WHERE t.owner = ? AND t.state IN ({marks})", (sid, *OPEN_STATES))
+    return any(_effective_task(conn, record)[0].state in OPEN_STATES for record in rows)
+
+
+def _view_row(conn, record, now: float, quiet_after: float) -> Row:
+    task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task)
     task.note = _one_line(reply, NOTE_MAX) or None
     session = conn.execute(
