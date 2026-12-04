@@ -37,7 +37,6 @@ from tests.test_userrun import (  # noqa: F401  (env and _fresh_listen are fixtu
     T0, _fresh_listen, announce, env, execute, ingest, group, ran, register, row, type_code,
 )
 
-M7 = pytest.mark.xfail(strict=True, reason="M7 run profiles are not implemented")
 VER = f"python{sys.version_info[0]}.{sys.version_info[1]}"
 SECRET = "sk-live-M7-SECRET-0077"
 # The child reports what it got: PATH, the staging directory mode, interpreter flags, locale and the helper's output.
@@ -189,7 +188,6 @@ def test_legacy_shebang_cannot_find_writable_interpreters(env, brew, monkeypatch
 
 # ---------- profile: save, validation, preview ----------
 
-@M7
 def test_profile_save_assigns_revisions_and_digests(env, pyhome, brew):
     first = profile(env, pyhome, brew)
     assert (first.name, first.revision) == ("py312", 1) and len(first.digest) == 64
@@ -198,13 +196,11 @@ def test_profile_save_assigns_revisions_and_digests(env, pyhome, brew):
     assert second.revision == 2 and second.digest != first.digest
 
 
-@M7
 def test_profile_normalizes_search_dirs(env, pyhome, brew):
     saved = profile(env, pyhome, brew, dirs=[f"{brew}/", "", "relative/bin", f"{brew}/../bin", str(brew)])
     assert saved.dirs == [str(brew.resolve())]  # absolute, normalized, no empty or relative components, no repeats
 
 
-@M7
 def test_profile_rejects_venv_uv_missing_and_non_python_interpreters(env, pyhome, brew, tmp_path):
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)
@@ -224,7 +220,6 @@ def test_profile_rejects_venv_uv_missing_and_non_python_interpreters(env, pyhome
     assert runprofile.get(env.conn, "py312") is None
 
 
-@M7
 @pytest.mark.parametrize("name", ["PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD",
                                   "BASH_ENV", "ENV", "PROMPT_COMMAND", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL",
                                   "UV_INDEX_URL", "PATH", "HOME"])
@@ -234,14 +229,12 @@ def test_profile_rejects_loader_hooks_index_credentials_and_injection(env, pyhom
     assert name in str(e.value) and SECRET not in str(e.value)  # diagnostics name the variable, never its value
 
 
-@M7
 def test_profile_rejects_unsupported_platforms(env, pyhome, brew, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(ValueError):
         profile(env, pyhome, brew)
 
 
-@M7
 def test_preview_reads_the_given_environment_without_a_shell(brew, monkeypatch):
     from stoner import runprofile
 
@@ -260,7 +253,6 @@ def test_preview_reads_the_given_environment_without_a_shell(brew, monkeypatch):
     assert {"PYTHONPATH", "PIP_INDEX_URL", "BASH_ENV"} <= set(shown["excluded"]) and SECRET not in repr(shown)
 
 
-@M7
 def test_cli_preview_redacts_and_save_needs_a_terminal(env, pyhome, brew, monkeypatch, capsys):
     monkeypatch.setenv("PATH", f"{brew}:/usr/bin")
     monkeypatch.setenv("PIP_INDEX_URL", f"https://u:{SECRET}@index.example")
@@ -279,7 +271,6 @@ def test_cli_preview_redacts_and_save_needs_a_terminal(env, pyhome, brew, monkey
     assert runprofile.get(store.connect(), "py312") is None
 
 
-@M7
 def test_concurrent_profile_saves_get_distinct_revisions(env, pyhome, brew):
     from stoner import runprofile
     revisions, errors = [], []
@@ -303,7 +294,6 @@ def test_concurrent_profile_saves_get_distinct_revisions(env, pyhome, brew):
 
 # ---------- registration: pins and the approval card ----------
 
-@M7
 def test_profiled_request_persists_profile_revision_and_digest(env, pyhome, brew):
     saved = profile(env, pyhome, brew)
     p = env.scripts / "a.sh"
@@ -320,7 +310,6 @@ def test_profiled_request_persists_profile_revision_and_digest(env, pyhome, brew
     assert row(env, run_id)["expires_at"] == T0 + 1800  # the agreed 30-minute TTL applies to profiled requests too
 
 
-@M7
 def test_cli_request_accepts_a_profile(env, pyhome, brew, monkeypatch, capsys):
     profile(env, pyhome, brew)
     path = pyscript(env, pyhome)
@@ -330,7 +319,6 @@ def test_cli_request_accepts_a_profile(env, pyhome, brew, monkeypatch, capsys):
     assert env.conn.execute("SELECT run_env FROM user_run").fetchone()[0] == "py312"
 
 
-@M7
 def test_card_lists_pinned_paths_digests_and_warnings(env, pyhome, brew):
     profile(env, pyhome, brew)
     register(env, pyscript(env, pyhome), profile="py312")
@@ -346,7 +334,6 @@ def test_card_lists_pinned_paths_digests_and_warnings(env, pyhome, brew):
     assert f"PATH `{userrun.RUN_PATH}`" not in card  # the card must describe the profiled PATH, not the legacy one
 
 
-@M7
 @pytest.mark.parametrize(("body", "reason"), [
     ("import subprocess\nname = 'm7helper'\nsubprocess.run([name])\n", "dynamic"),
     ("import os\nos.system('m7helper')\n", "dynamic"),
@@ -370,7 +357,6 @@ def test_profiled_registration_rejects_unpinnable_dependencies(env, pyhome, brew
     assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
 
 
-@M7
 def test_profiled_registration_rejects_helper_name_collisions(env, pyhome, brew, tmp_path):
     """Two selected directories both supply `m7helper`: staging could hold only one under the approved name."""
     other = tmp_path / "other" / "bin"
@@ -383,7 +369,6 @@ def test_profiled_registration_rejects_helper_name_collisions(env, pyhome, brew,
     assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
 
 
-@M7
 def test_profiled_registration_rejects_non_profile_interpreters(env, pyhome, brew):
     profile(env, pyhome, brew)
     shell = env.scripts / "job.sh"
@@ -399,7 +384,6 @@ def test_profiled_registration_rejects_non_profile_interpreters(env, pyhome, bre
 
 # ---------- launch: staging, verification, cleanup ----------
 
-@M7
 def test_profiled_launch_stages_pinned_helpers_privately(env, pyhome, brew, private_tmp, monkeypatch, tmp_path):
     monkeypatch.setenv("LANG", "C")  # listen's locale is not the profile's
     profile(env, pyhome, brew)
@@ -415,7 +399,6 @@ def test_profiled_launch_stages_pinned_helpers_privately(env, pyhome, brew, priv
     assert not staging.exists() and leftovers(tmp_path, brew) == []  # removed after exit
 
 
-@M7
 def test_replaced_helper_refuses_launch(env, pyhome, brew, private_tmp, tmp_path):
     profile(env, pyhome, brew)
     run_id = register(env, pyscript(env, pyhome), profile="py312")
@@ -428,7 +411,6 @@ def test_replaced_helper_refuses_launch(env, pyhome, brew, private_tmp, tmp_path
     assert leftovers(tmp_path, brew) == []  # an aborted launch leaves no staging behind
 
 
-@M7
 def test_retargeted_helper_symlink_refuses_launch(env, pyhome, brew, private_tmp, tmp_path):
     real = tmp_path / "cellar"
     real.mkdir()
@@ -448,7 +430,6 @@ def test_retargeted_helper_symlink_refuses_launch(env, pyhome, brew, private_tmp
     assert leftovers(tmp_path, brew) == []  # no staged copy under the approved name survives the refusal
 
 
-@M7
 def test_switched_interpreter_refuses_launch(env, pyhome, brew, tmp_path):
     link = tmp_path / "pylink" / "python3.12"
     link.parent.mkdir()
@@ -465,7 +446,6 @@ def test_switched_interpreter_refuses_launch(env, pyhome, brew, tmp_path):
     assert execute(env, m, r) == "refused" and ran(env) == 0
 
 
-@M7
 def test_missing_interpreter_refuses_launch(env, pyhome, brew, tmp_path):
     link = tmp_path / "pylink" / "python3.12"
     link.parent.mkdir()
@@ -478,7 +458,6 @@ def test_missing_interpreter_refuses_launch(env, pyhome, brew, tmp_path):
     assert execute(env, m, r) == "refused" and row(env, run_id)["error"]
 
 
-@M7
 @pytest.mark.parametrize("change", ["replace", "add", "pyc", "so"])
 def test_changed_standard_library_refuses_launch(env, pyhome, brew, private_tmp, tmp_path, change):
     """The manifest covers sources, their bytecode caches and extension modules. Python reads a cached .pyc when the
@@ -512,7 +491,6 @@ def test_changed_standard_library_refuses_launch(env, pyhome, brew, private_tmp,
     assert leftovers(tmp_path, brew) == []
 
 
-@M7
 def test_shadowing_helper_added_after_registration_never_runs(env, pyhome, brew, private_tmp, tmp_path):
     """PATH ordering changes between approval and launch: a same-named tool in an earlier selected directory."""
     early = tmp_path / "early" / "bin"
@@ -529,7 +507,6 @@ def test_shadowing_helper_added_after_registration_never_runs(env, pyhome, brew,
     assert state == "refused" or (state == "done" and "helper-v1" in out)
 
 
-@M7
 def test_source_replaced_after_staging_keeps_staged_bytes(env, pyhome, brew, private_tmp):
     source = brew / "m7helper"
     body = ("import os, subprocess\n"
@@ -544,7 +521,6 @@ def test_source_replaced_after_staging_keeps_staged_bytes(env, pyhome, brew, pri
     assert state == "done" and "helper-v1" in out and "helper-v2" not in out
 
 
-@M7
 def test_staging_is_removed_after_a_failed_run(env, pyhome, brew, private_tmp, tmp_path):
     body = PROBE + "raise SystemExit(3)\n"
     profile(env, pyhome, brew)
@@ -555,7 +531,6 @@ def test_staging_is_removed_after_a_failed_run(env, pyhome, brew, private_tmp, t
     assert not staging.exists() and leftovers(tmp_path, brew) == []
 
 
-@M7
 def test_profile_revised_after_registration_needs_a_new_registration(env, pyhome, brew):
     profile(env, pyhome, brew)
     run_id = register(env, pyscript(env, pyhome), profile="py312")
@@ -565,7 +540,6 @@ def test_profile_revised_after_registration_needs_a_new_registration(env, pyhome
     assert execute(env, m, r) == "refused" and "py312" in row(env, run_id)["error"]
 
 
-@M7
 def test_expired_profiled_request_cannot_run(env, pyhome, brew):
     profile(env, pyhome, brew)
     run_id = register(env, pyscript(env, pyhome), profile="py312")
@@ -579,7 +553,6 @@ def test_expired_profiled_request_cannot_run(env, pyhome, brew):
 
 # ---------- migration and rollback ----------
 
-@M7
 def test_profiled_row_is_never_run_with_the_legacy_environment(env):
     """A row bound to a profile this runner cannot honor (unknown name or revision, e.g. after a downgrade and
     re-upgrade) is refused, never executed with RUN_PATH."""
@@ -598,7 +571,6 @@ def test_profiled_row_is_never_run_with_the_legacy_environment(env):
     assert ran(env) == 0 and row(env, run_id)["state"] != "done"
 
 
-@M7
 def test_drain_closes_open_profiled_requests_before_rollback(env, pyhome, brew, monkeypatch, capsys):
     profile(env, pyhome, brew)
     profiled = register(env, pyscript(env, pyhome), profile="py312")

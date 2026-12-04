@@ -364,7 +364,23 @@ CREATE TABLE IF NOT EXISTS user_run (
     exit_code       INTEGER,
     output_path     TEXT,
     error           TEXT,
-    tell_output     INTEGER NOT NULL DEFAULT 1  -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
+    tell_output     INTEGER NOT NULL DEFAULT 1, -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
+    -- M7 실행 프로필 (runprofile.py, docs/design/m7.md). 프로필 없이 등록한 요청은 모두 NULL (기존 최소 환경 그대로)
+    run_env         TEXT,               -- 프로필 이름
+    run_env_revision INTEGER,           -- 등록 때 마지막 개정 (실행 때도 마지막 개정이어야 함)
+    run_env_digest  TEXT,               -- 그 개정의 내용 해시
+    run_env_pins    TEXT                -- 등록 때 고정한 실행기·도우미·표준 라이브러리 해시 (JSON, 알림 때 다시 만들어 비교)
+);
+-- M7 실행 프로필: 이름·개정마다 한 줄 (앞 개정도 남김). 저장은 터미널에서만 (stoner run profile save)
+CREATE TABLE IF NOT EXISTS run_profile (
+    name            TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    python          TEXT NOT NULL,      -- Python 3.12 실행기의 실제 경로
+    dirs            TEXT NOT NULL,      -- 도우미를 찾을 폴더 (JSON 목록, 절대·실제 경로)
+    locale          TEXT NOT NULL,      -- 넘길 언어 설정 (JSON)
+    digest          TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (name, revision)
 );
 -- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
 -- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨).
@@ -558,7 +574,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT"),
               ("agent_session", "turn_ended_at", "REAL"), ("session_wait", "dispatcher_wait_key", "TEXT"),
               ("session_wait", "dispatcher_wait_since", "REAL"), ("remote_ask", "worker_wait_key", "TEXT"),
-              ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT")]
+              ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
+              ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
+              ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
