@@ -675,6 +675,8 @@ def check(payload: dict) -> str | None:
         decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
     if data:  # stoner 기록은 명령으로 읽으면 확인 없이 됨 → 다음부터 그 길로
         reason += "\n" + t(READ_HINT)
+    if decision == ASK:
+        _observe_prompt(payload, session_id)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
 
@@ -695,6 +697,24 @@ def _mentions_stoner(tool_input: dict, cwd) -> bool:
     끝내므로 Python 대체 경로에서도 판정하지 않음 (두 경로가 같은 결과를 내게, tests/test_hook_contract.py)."""
     seen = json.dumps(tool_input, ensure_ascii=False) + (cwd if isinstance(cwd, str) else "")
     return "stoner" in seen or any(str(p) in seen for p in (store.stoner_home(), store.data_dir(), store.db_path()))
+
+
+def _observe_prompt(payload: dict, session_id: str) -> None:
+    """M6: 사람에게 띄운 guard 확인창 한 번. 식별자만 남기고 명령은 남기지 않음. 실패해도 판정에는 영향 없음."""
+    from stoner import health
+    prompt_id = payload.get("tool_use_id") or f"{session_id}@{time.time()!r}"
+    try:
+        conn = store.connect()
+    except Exception:  # noqa: BLE001 — 계측은 판정을 막지 않음
+        return
+    try:
+        with conn:
+            health.observe(conn, health.GUARD_PROMPT, {"id": str(prompt_id), "session": session_id}, time.time(),
+                           source="guard")
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        conn.close()
 
 
 def _audit(session_id: str, rule: str, command) -> None:

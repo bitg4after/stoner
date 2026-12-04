@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `stoner health [--date|--prev] [--format text|json]`가 지역 달력 한 주의 handoff 첫 수락, 실행 만료·실패, 승인 결정 시간·열린 나이, 담당 변경, 깨우기 실패, guard 확인창을 원래 건수와 함께 보여 줍니다. 기록이 없던 기간은 측정 안 됨으로 표시하고, 주간 JSON·HTML 보고서에도 같은 결과가 들어갑니다.
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.
 - 3일 넘게 기다리는 선택 대기 작업과 PENDING 메모를 `status` 맨 위와 당일 보고서에 오래된 순으로 표시합니다.

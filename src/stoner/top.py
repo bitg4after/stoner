@@ -753,7 +753,7 @@ def event_section(conn, root: str, limit: int, event_filter: bool | None) -> Sec
     rows = conn.execute(
         f"""WITH classified AS (
             SELECT id, ts, work_unit_id, summary, kind IN ({placeholders}) AS is_change
-            FROM event_log WHERE source != 'backfill'
+            FROM event_log WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%'
         ), recent AS (
             SELECT * FROM classified WHERE ? IS NULL OR is_change = ?
             ORDER BY ts DESC, id DESC LIMIT ?

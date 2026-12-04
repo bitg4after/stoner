@@ -381,6 +381,11 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         _, attempts, attempt_at, _, tried = w
         if attempts < WAKES and (attempts == 0 or now - attempt_at >= wake_sec):
             done = wake(conn, s, len(msgs), alive, locate=locate)
+            from stoner import health  # M6: 실제 깨우기 시도와 결과 (watchdog.attempts 는 되돌려짐)
+            with conn:
+                health.observe(conn, health.WAKE_ATTEMPT, {"id": f"{sid}@{now!r}", "session": sid,
+                                                           "adapter": s.agent, "outcome": "delivered" if done else "failed"},
+                               now, source="watchdog")
             if not alive and not done:
                 attempts = WAKES  # 살릴 수단 없음 → 바로 알림
             else:

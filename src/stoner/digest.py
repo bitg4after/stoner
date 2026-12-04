@@ -64,6 +64,7 @@ _EN = {
     "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
         "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
     "요약 실패 → 요약 없이 냄": "summary failed → report sent without it",
+    "건강 지표": "health",
 }
 t = i18n.translator(_EN)
 CLEANUP = {"worktree_gc", "worktree_removed"}
@@ -87,7 +88,7 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float) -> 
     units, wts, prs, sessions = report._load(conn)
     events = conn.execute(
         "SELECT ts, work_unit_id, kind, summary, payload FROM event_log "
-        "WHERE source != 'backfill' AND ts >= ? AND ts < ? ORDER BY ts", (start, end)).fetchall()
+        "WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' AND ts >= ? AND ts < ? ORDER BY ts", (start, end)).fetchall()
     by_unit: dict[str, list] = defaultdict(list)
     for ts, uid, ekind, summary, payload in events:
         if ekind in CLEANUP:  # 정리는 진행이 아니라서 요약 숫자로만 셈
@@ -949,6 +950,15 @@ def _checks(data: dict, items: list) -> str:
     return f'<div class="alert" role="note">{"".join(parts)}</div>' if parts else ""
 
 
+def _health_html(data: dict) -> str:
+    """주간 report 의 stoner health 결과 (같은 함수·같은 구간). 없으면 안 보임."""
+    if not data.get("health"):
+        return ""
+    from stoner import health
+    return (f'<details class="health"><summary><b>{html.escape(t("건강 지표"))}</b></summary>'
+            f'<pre>{html.escape(health.render_text(data["health"]))}</pre></details>')
+
+
 def render_work_html(data: dict) -> str:
     """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 목표·태그별 목록으로 표시."""
     e = html.escape
@@ -1010,6 +1020,7 @@ def render_work_html(data: dict) -> str:
 {_checks(data, items)}
 <div>{views}</div>
 {"".join(blocks)}
+{_health_html(data)}
 <p class="foot">{e(t("{gen} 생성 · 커밋 {c} · PR 머지 {m} · 티켓 {n}", gen=gen, c=c["commits"], m=c["merged"], n=c["tickets"]))}
 {e(t(" · 요약 문장은 summarizer 가 작성")) if data.get("summary") else ""}{e(t(" · 색 {name}", name=data["palette"]["name"])) if data.get("palette") else ""}</p>
 </main><script>{WORK_JS}</script></body></html>
@@ -1059,6 +1070,9 @@ def run(kind: str, day: date, prev: bool, fmt: str, out: str | None, slack: bool
                 print(t("요약 실패 → 요약 없이 냄"), file=sys.stderr)
         if fmt in ("html", "json"):  # 상태·변화 탭용
             data["status"] = build(conn, kind, start, end, label, time.time())
+        if kind == "weekly" and fmt in ("html", "json"):  # stoner health 와 같은 함수·같은 구간
+            from stoner import health
+            data["health"] = health.build(conn, start, end, label, now)
         if fmt == "html":  # 색 팔레트 (설정 report_palette, 기본은 만들 때마다 무작위)
             from stoner import palettes
             name, css = palettes.pick(conn)

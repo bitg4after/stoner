@@ -386,8 +386,12 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
     ).fetchone()
     if tracked and store.resolve_session(conn, tracked[0]) != store.resolve_session(conn, session_id):
         return
+    before = conn.execute("SELECT state FROM message WHERE id = ? AND kind = 'handoff'", (message_id,)).fetchone()
     conn.execute("UPDATE message SET state = ?, state_ack_at = ? WHERE id = ? AND kind = 'handoff'",
                  (state, now, message_id))
+    if before and before[0] == "submitted" and state == "accepted":  # M6: 첫 수락 (state_ack_at 은 덮어써짐)
+        from stoner import health
+        health.observe(conn, health.FIRST_ACCEPTANCE, {"id": message_id}, now)
     from stoner import tasks  # Rust stoner-mcp 는 state 가 있는 ack 를 Python 에 넘김
     tasks.on_ack(conn, message_id, session_id, state, now)
 
