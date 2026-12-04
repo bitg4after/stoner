@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- `run` 등록 전 최소 PATH의 정적 명령·지원 Python 구문·고정 `/dev/fd`·pipefail/head 조합을 검사하고, 승인 대화에 만료 5분 전 알림을 보냅니다.
+- `run` 등록 전 최소 PATH의 정적 명령·지원 Python 구문·고정 `/dev/fd`·pipefail/head 조합을 검사하고, 검사 시간 초과는 등록 오류로 알립니다. 승인 대화에 만료 5분 전 알림을 보냅니다.
 
 ## [0.1.2] - 2026-12-04
 

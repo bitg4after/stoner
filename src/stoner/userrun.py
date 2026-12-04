@@ -38,6 +38,7 @@ from stoner import i18n, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
+    "실행 환경 검사 시간 초과": "run environment preflight timed out",
     "시스템 Python 버전을 확인할 수 없음": "could not determine the system Python version",
     "Python {version} 구문 오류 (줄 {line})": "Python {version} syntax error (line {line})",
     "pipefail 과 head 파이프라인은 SIGPIPE 로 실패할 수 있음": "head in a pipefail pipeline may fail with SIGPIPE",
@@ -529,6 +530,13 @@ def inspect(cfg: Config, path: str) -> tuple[Path, bytes, str]:
 
 # ---------- 등록 (에이전트·CLI) ----------
 
+def _probe(argv: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, cwd="/", env={"PATH": RUN_PATH}, capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(t("실행 환경 검사 시간 초과")) from exc
+
+
 def preflight(data: bytes) -> None:
     """Check literal dependencies using the minimal run environment. Never execute the submitted file."""
     import ast
@@ -543,8 +551,7 @@ def preflight(data: bytes) -> None:
         if Path(exe).resolve() == Path(sys.executable).resolve():
             version = sys.version_info[:2]
         elif exe == "/usr/bin/python3":
-            result = subprocess.run([exe, "-I", "-S", "--version"], cwd="/", env={"PATH": RUN_PATH},
-                                    capture_output=True, text=True, timeout=5)
+            result = _probe([exe, "-I", "-S", "--version"])
             match = re.fullmatch(r"Python (3)\.(\d+)\.\d+.*", result.stdout.strip())
             if not match:
                 raise ValueError(t("시스템 Python 버전을 확인할 수 없음"))
@@ -586,8 +593,7 @@ def preflight(data: bytes) -> None:
     shell = "/bin/" + name
     if names and os.path.isfile(shell):
         query = 'for name do command -v "$name" >/dev/null || printf "%s\\n" "$name"; done'
-        result = subprocess.run([shell, "-c", query, "preflight", *sorted(names)], cwd="/", env={"PATH": RUN_PATH},
-                                capture_output=True, text=True, timeout=5)
+        result = _probe([shell, "-c", query, "preflight", *sorted(names)])
         if result.stdout.strip():
             raise ValueError(t("실행 PATH에서 찾을 수 없는 명령: {names}", names=", ".join(result.stdout.splitlines())))
 

@@ -453,6 +453,21 @@ def test_preflight_rejects_before_registration(env, body, reason):
     assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
 
 
+@pytest.mark.parametrize("interpreter", ["/usr/bin/python3", "/bin/sh"])
+def test_preflight_timeout_rejects_registration(env, monkeypatch, interpreter):
+    path = script(env)
+    path.write_text(f"#!{interpreter}\ntrue\n")
+    monkeypatch.setattr(sys, "executable", "/unused/stoner-test-python")
+
+    def timeout(args, **kwargs):
+        raise userrun.subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(userrun.subprocess, "run", timeout)
+    with pytest.raises(ValueError, match="검사 시간 초과"):
+        register(env, path)
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
 def test_preflight_checks_python_syntax_without_running_the_script(env):
     path = script(env)
     path.write_text(f"#!{sys.executable}\nif:\n")
