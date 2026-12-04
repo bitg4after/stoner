@@ -587,11 +587,59 @@ def stoner_home() -> Path:
     parent = Path(sys.prefix).parent
     if (parent / HOME_MARKER).exists():
         return parent
-    return Path.home() / ".stoner"
+    return _default_stoner_home(Path.home())
+
+
+def _default_stoner_home(home: Path) -> Path:
+    return home / ".stoner"
+
+
+def _legacy_data_dir(home: Path) -> Path:
+    return home / ".local/share/stoner"
 
 
 def legacy_data_dir() -> Path:
-    return Path.home() / ".local/share/stoner"
+    return _legacy_data_dir(Path.home())
+
+
+class RealDBInTest(RuntimeError):
+    """테스트 중에 실제 사용자 데이터 폴더의 DB 를 열려고 함 (격리 fixture 가 빠진 테스트·probe)."""
+
+
+def real_home() -> Path:
+    """HOME 환경 변수와 무관한 이 사용자의 실제 홈 (테스트가 HOME 을 바꿔도 그대로)."""
+    import pwd
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _in_test() -> bool:
+    """pytest 안(또는 pytest 가 띄운 하위 프로세스)인지. 운영 프로세스는 pytest 를 import 하지 않음."""
+    import sys
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "_pytest" in sys.modules
+
+
+def real_data_dirs() -> list[Path]:
+    """격리 없이 열면 실제 사용자 데이터가 되는 폴더: 실제 홈의 기본·예전 위치와, 설치 표시 파일로 찾은 설치 폴더.
+    경로 계산은 stoner_home·legacy_data_dir 와 같은 함수를 실제 홈으로 부름."""
+    import sys
+    home = real_home()
+    dirs = [_default_stoner_home(home), _legacy_data_dir(home)]
+    installed = Path(sys.prefix).parent
+    if (installed / HOME_MARKER).exists():
+        dirs.append(installed)
+    return dirs
+
+
+def refuse_real_db_in_tests(path: Path) -> None:
+    """테스트 중에 실제 데이터 폴더 안의 DB 를 열려 하면 RealDBInTest. 2026-12 사고: probe 테스트가 conftest 의
+    격리 fixture 없이 돌아 실제 DB 의 설정을 덮음. 심볼릭 링크·상대 경로도 실제 위치로 풀어 비교."""
+    if not _in_test():
+        return
+    target = Path(os.path.realpath(path))
+    for d in real_data_dirs():
+        if target.is_relative_to(os.path.realpath(d)) or Path(path).is_relative_to(d):
+            raise RealDBInTest(f"refusing to open the real stoner DB during tests: {path} "
+                               "(isolate STONER_DB, STONER_HOME and HOME, e.g. the tests/conftest.py fixture)")
 
 
 def data_dir() -> Path:
@@ -705,6 +753,7 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
     그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
     path = db_path()
+    refuse_real_db_in_tests(path)  # 폴더·파일을 만들기 전에
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():  # SQLite 는 -wal·-shm 을 DB 파일과 같은 권한으로 만듦
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))

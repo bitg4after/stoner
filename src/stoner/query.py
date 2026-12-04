@@ -64,6 +64,7 @@ def _authorize(action, arg1, arg2, _db, _source) -> int:
 
 def _open() -> sqlite3.Connection:
     path = store.db_path()
+    store.refuse_real_db_in_tests(path)
     if not path.exists():
         raise QueryError(t("DB 없음: {path}", path=path))
     return sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=3)
