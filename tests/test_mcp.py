@@ -51,6 +51,26 @@ def test_handoff_roundtrip(db):
     assert row == ("reply", "session", "c1")
 
 
+@pytest.mark.parametrize(("args", "cli_args", "reason"), [
+    ({"to": "session:missing"}, ["--to", "session:missing"], "missing"),
+    ({"to": "session:c2", "kind": "handoff", "tags": ["undefined-tag"]},
+     ["--to", "session:c2", "--kind", "handoff", "--tag", "undefined-tag"], "undefined-tag"),
+    ({"to": "broadcast", "reply_to": "absent"}, ["--reply", "absent"], "absent"),
+])
+def test_send_failure_precedes_any_success_output(db, args, cli_args, reason):
+    proc = subprocess.run([sys.executable, "-m", "stoner.entry", "send", *cli_args, "body"],
+                          capture_output=True, text=True)
+    assert proc.returncode == 1 and not proc.stdout
+    assert proc.stderr.splitlines()[0].startswith("전송 실패")
+    assert reason in proc.stderr.splitlines()[0]
+    result = mcp_server.handle({"id": 1, "method": "tools/call", "params": {
+        "name": "send", "arguments": {**args, "body": "body"},
+    }})["result"]
+    assert result["isError"] and reason in result["content"][0]["text"].splitlines()[0]
+    with store.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM message WHERE body = 'body'").fetchone()
+
+
 def test_unknown_tool_is_error():
     resp = mcp_server.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "nope"}})
     assert resp["error"]["code"] == -32602

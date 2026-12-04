@@ -1566,6 +1566,8 @@ class ButtonChannel(FakeChannel):
 
 @pytest.fixture
 def benv(env):
+    with env.conn:
+        store.set_setting(env.conn, "run_batch_window_sec", "0")  # exercise callback paths immediately
     env.ch = ButtonChannel()
     return env
 
@@ -1831,6 +1833,37 @@ def test_batch_approves_low_and_medium_and_runs_scripts_one_by_one(benv, monkeyp
     approved = [json.loads(p) for (p,) in env.conn.execute(
         "SELECT payload FROM event_log WHERE kind = 'user_run' AND summary LIKE '%approved'")]
     assert {e["id"] for e in approved if e.get("via") == "batch"} == {a, b}
+
+
+def test_batch_window_and_single_item_denial(benv):
+    env = benv
+    with env.conn:
+        env.conn.execute("DELETE FROM setting WHERE key = 'run_batch_window_sec'")
+    a = register(env, script(env, "a.sh"))
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    b = register(env, script(env, "b.sh"), now=T0 + 90)
+    userrun.flush(env.conn, env.ch, T0 + 90, log=quiet)
+    batch_flush(env, T0 + 90)
+    assert batch_card(env) is None
+    members_checked(env, T0 + 120)
+    batch_flush(env, T0 + 120)
+    ext, _ = batch_card(env)
+    deny_first = env.ch.buttons[-1][2][1][0][1]
+    _, hit = press(env, deny_first, ext, now=T0 + 121)
+    assert hit.run is None and row(env, a)["state"] == "canceled" and row(env, b)["state"] == "announced"
+    assert row(env, b)["expires_at"] == T0 + 90 + 30 * 60
+
+
+def test_batch_expires_with_first_item(benv):
+    env = benv
+    register(env, script(env, "a.sh"), ttl=60)
+    b = register(env, script(env, "b.sh"), ttl=600)
+    userrun.flush(env.conn, env.ch, T0, log=quiet)
+    batch_flush(env)
+    ext, data = batch_card(env)
+    members_checked(env, T0 + 60)
+    _, hit = press(env, data, ext, now=T0 + 60)
+    assert hit.run is None and row(env, b)["state"] == "announced"
 
 
 def test_batch_needs_two_items_and_a_non_high_one(benv):
