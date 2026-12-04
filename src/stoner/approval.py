@@ -68,14 +68,20 @@ SCOPE_KEY = "approval_scope_key"
 def scope_key(conn: sqlite3.Connection) -> bytes:
     """This install's scope key, created once (32 random bytes). Concurrent first calls agree. Commit is the caller's."""
     import secrets
-    conn.execute("INSERT OR IGNORE INTO setting (key, value) VALUES (?, ?)", (SCOPE_KEY, secrets.token_hex(32)))
-    return bytes.fromhex(conn.execute("SELECT value FROM setting WHERE key = ?", (SCOPE_KEY,)).fetchone()[0])
+    sql = "SELECT value FROM setting WHERE key = ?"
+    row = conn.execute(sql, (SCOPE_KEY,)).fetchone()  # usually there: a read takes no write lock
+    if row is None:
+        conn.execute("INSERT OR IGNORE INTO setting (key, value) VALUES (?, ?)", (SCOPE_KEY, secrets.token_hex(32)))
+        row = conn.execute(sql, (SCOPE_KEY,)).fetchone()
+    return bytes.fromhex(row[0])
 
 
-def scope_digest(key: bytes, *parts) -> str:
-    """Keyed target digest (HMAC-SHA256): equal for the same target under one install's key, unguessable without it."""
+def scope_digest(key: bytes, *parts, ephemeral: bool = False) -> str:
+    """Keyed target digest (HMAC-SHA256): equal for the same target under one install's key, unguessable without it.
+    ephemeral: a one-connection key (the install key was unavailable); its prefix tells readers not to group it."""
     import hmac
-    return "hmac-sha256:" + hmac.new(key, "\0".join(str(p or "") for p in parts).encode(), hashlib.sha256).hexdigest()
+    prefix = "hmac-sha256-ephemeral:" if ephemeral else "hmac-sha256:"
+    return prefix + hmac.new(key, "\0".join(str(p or "") for p in parts).encode(), hashlib.sha256).hexdigest()
 
 
 def _run_item(r) -> dict:

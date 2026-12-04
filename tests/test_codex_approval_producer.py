@@ -458,6 +458,7 @@ def test_scope_digest_is_keyed_and_never_the_plain_hash():
     assert scope(key) == scope(key)  # the same target groups under one install's key
     assert scope(key) != scope(b"j" * 32)
     assert scope(None) != scope(None)  # no install key: a per-connection key, still unguessable
+    assert scope(None).startswith("hmac-sha256-ephemeral:")  # and marked so nothing groups it with install digests
     plain = hashlib.sha256(f"{CWD}\0ls build".encode()).hexdigest()
     assert plain not in scope(key) and scope(key).startswith("hmac-sha256:")
     assert scope(key) == approval_model.scope_digest(key, CWD, "ls build")
@@ -502,6 +503,71 @@ def test_locked_store_skips_the_ledger_write_quickly():
     assert bot.edits and bot.edits[-1][2].startswith("Approval sent")
     assert elapsed < 4 * codex_telegram.LEDGER_TIMEOUT + 0.5  # two writes; the default timeout would take ≥ 6 s
     assert sum(LEDGER_NOTE in n for n in notes) == 1
+    assert [e["state"] for e in app.backlog] == ["presented", "approved"]  # queued for the next chance, in order
+
+
+@pytest.mark.parametrize("choice, state", [(0, "approved"), (1, "declined")])
+def test_decision_made_while_locked_is_written_at_the_next_event_and_never_expires(choice, state):
+    """The DB is locked while the card is shown and decided. The next event (another card) writes the queue in
+    order, so the item ends as the decision, and a later sync past the deadline does not turn it into expired."""
+    holder = store.connect()
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        app, bot, sent, _ = bridge(codex_telegram.record_event)
+        app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+        assert app.click(bot.callback(choice=choice))
+    finally:
+        holder.rollback()
+        holder.close()
+    app.offer(approval(1, command=COMMAND, itemId="item-1"), "thread", "turn")
+    assert app.backlog == []
     conn = store.connect()
-    assert ledger_rows(conn) == []  # skipped, not queued: the shadow just misses these events
+    first = f"{app.instance}:thread:turn:0"
+    assert ledger_states(conn, first) == ["presented", state]
+    with conn:
+        approval_model.sync(conn, time.time() + codex_telegram.TTL + 60)
+    assert {r["source_id"]: r["state"] for r in ledger_rows(conn)}[first] == state
+    assert [c["source_id"] for c in approval_model.caught_by_sync(conn)] == [f"{app.instance}:thread:turn:1"]
     conn.close()
+    assert app.ledger_stats == {"events": 3, "deferred": 2, "failed_writes": 2, "dropped": 0}
+
+
+def test_close_drains_the_queue_and_records_the_counts_for_health():
+    """Still queued at the end of the turn: close() writes it with the longer final wait, and the turn's
+    counts go to an M6 observation (the codex missing-event rate for M2c)."""
+    from stoner import health
+
+    calls = []
+
+    def flaky(event):  # the short-wait publisher stays locked out for the whole turn
+        calls.append(event["state"])
+        raise RuntimeError("database is locked")
+
+    app, bot, sent, _ = bridge(flaky)
+    app.publish_final = codex_telegram.record_event_final
+    app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+    assert app.click(bot.callback())
+    assert [e["state"] for e in app.backlog] == ["presented", "approved"]
+    app.close()  # approved without a command result → execution-unknown, then the final drain
+    assert app.backlog == [] and calls == ["presented", "presented", "presented"]
+    conn = store.connect()
+    assert ledger_states(conn, f"{app.instance}:thread:turn:0") == ["presented", "approved", "execution-unknown"]
+    conn.close()
+    codex_telegram.record_ledger_health(app)
+    conn = store.connect()
+    rows = [json.loads(p) for (p,) in conn.execute("SELECT payload FROM event_log WHERE kind = ?",
+                                                   (health.APPROVAL_LEDGER_WRITE,))]
+    conn.close()
+    assert rows == [{"id": app.instance, "producer": "codex", "events": 3, "deferred": 3, "failed_writes": 3,
+                     "dropped": 0}]
+
+
+def test_events_still_queued_at_close_count_as_dropped():
+    def fail(event):
+        raise RuntimeError("database is locked")
+
+    app, bot, *_ = bridge(fail)
+    app.offer(approval(0, command=COMMAND), "thread", "turn")
+    app.close()  # open card → expired, both events fail
+    assert app.backlog == []
+    assert app.ledger_stats == {"events": 2, "deferred": 2, "failed_writes": 3, "dropped": 2}
