@@ -65,10 +65,10 @@ _EN = {
         "Instead: query with stoner inbox --all · stoner status · stoner who · stoner search; for setting or data "
         "changes or anything needing confirmation, get the user's OK on the channel and hand it to a working session "
         "(stoner send --kind handoff --to new). Put briefs in the work folder's .brief/.",
-    "stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+    "stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
     "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
     "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)":
-        "Read stoner records with commands, not by opening the files or DB (no confirmation needed): "
+        "Read stoner records through commands or MCP: "
         "stoner log --msg <id> (delivery, wakes, replies) · "
         "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx, confirmed block) · "
         "stoner query \"SELECT …\" (read-only; readable tables: stoner query --tables)",
@@ -386,7 +386,8 @@ def _spoofs_sender(command: str, session_id: str | None) -> bool:
 def _bash(command: str, cwd: str | None, session_id: str | None = None,
           dispatcher: bool = False) -> tuple[str, str] | None:
     # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
-    raw, command = command, shellscan.executed(command).text
+    ran = shellscan.executed(command)
+    raw, command = command, ran.text
     if _STONER_UNGUARD.search(command):
         return DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
@@ -394,7 +395,7 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
     paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
     if hit := next(((w, label) for w, p in paths if (label := _secret_label(p))), None):
         return DENY, f"{hit[1]}: {hit[0]}"
-    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(command)):
+    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
@@ -409,7 +410,7 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
         return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
     if m := _STONER_RUN.search(command):
         return DENY, f"{t('실행 등록')}: {m.group(0).strip()}"
-    if m := _STONER_SETTING.search(command):
+    if m := _STONER_SETTING.search(ran.command_text):
         return ASK, f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
     if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if instruction_path(p)), None)):
         return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
@@ -568,7 +569,7 @@ DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용�
 
 
 # dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
-READ_HINT = ("stoner 기록은 파일·DB 를 직접 열지 말고 명령으로 (확인 창 없이 됨): stoner log --msg <id> (배달·깨우기·답장) · "
+READ_HINT = ("stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
              "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
              "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)")
 

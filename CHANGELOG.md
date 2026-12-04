@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
+- Collect eligible run approvals for a configurable window and decline individual requests from the batch. The default run approval deadline remains 30 minutes.
+- Open approval prompts receive one reminder card in the original conversation after ten minutes. The status board lists sessions awaiting approval.
+- Send validation failures lead with their cause and exit 1. MCP also reports an unaddressable reply as a tool error.
+
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
 - Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
 
 ## [0.1.2] - 2026-12-04

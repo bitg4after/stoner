@@ -635,6 +635,7 @@ def test_batch_card_answers_medium_risky_prompt_with_screen_check(env):
     token = risky(conn, command=command)
     flush(conn, ch)
     with conn:  # 다른 세션의 일반 권한 확인 버튼 (묶음이 되려면 2건)
+        store.set_setting(conn, "run_batch_window_sec", "0")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, sent_at, "
                      "thread_ref, external_id) VALUES ('t2', 's2', 'permission', 'Edit', 'a.py', 'sent', 106, 106, ?, ?)",
                      (DM, f"{DM}:5"))
