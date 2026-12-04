@@ -477,6 +477,21 @@ CREATE TABLE IF NOT EXISTS terminal_prompt (
     text            TEXT NOT NULL,
     at              REAL NOT NULL
 );
+-- 할 일 배정 (assignment.py, docs/design/m1.md). 시도마다 epoch 하나. M1a 는 backfill·그림자 비교만 하고 task.owner 가
+-- 여전히 기준. 끝난 행(ended_at)도 남김. 진행 중 배정은 할 일마다 하나, handoff 하나는 한 배정에만
+CREATE TABLE IF NOT EXISTS assignment (
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    session_id      TEXT NOT NULL,
+    handoff_id      TEXT,
+    assigned_at     REAL NOT NULL,
+    lease_until_active_tick REAL,
+    ended_at        REAL,
+    reason          TEXT,
+    PRIMARY KEY (task_id, epoch)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
@@ -609,6 +624,33 @@ def secure_data_dir() -> int:
     return n
 
 
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """옛 형식(rollback journal) DB 를 두 프로세스가 같이 열면 WAL 전환이 교착 회피로 busy_timeout 을 안 기다리고
+    바로 locked 를 냄. 이미 WAL 이면 바로 끝남."""
+    import time
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _backfill_assignments(conn: sqlite3.Connection) -> None:
+    """M1a 그림자 배정 채우기 (assignment.backfill). 그림자일 뿐이라 실패해도 스키마 올리기·hook 은 막지 않음
+    (다음 스키마 변경 때 다시 시도)."""
+    from stoner import assignment
+    conn.execute("SAVEPOINT assignment_backfill")
+    try:
+        assignment.backfill(conn)
+    except Exception:  # noqa: BLE001 — shadow data must never block connect
+        conn.execute("ROLLBACK TO assignment_backfill")
+    conn.execute("RELEASE assignment_backfill")
+
+
 def connect(own_schema: bool = False) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
     그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
@@ -620,7 +662,7 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
         secure_data_dir()
     # 여러 에이전트 hook 이 동시에 쓰므로 WAL + busy_timeout
     conn = sqlite3.connect(path, timeout=3)
-    conn.execute("PRAGMA journal_mode=WAL")
+    _enable_wal(conn)
     # 스키마가 지난번과 같으면 테이블 생성·마이그레이션 확인을 건너뜀 (hook 이 자주 열기 때문)
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         # update 전부터 떠 있는 옛 프로세스: 새 코드가 맞춘 스키마를 그대로 씀 (표·열 추가만 하므로 옛 코드도 읽고 쓸 수 있음).
@@ -629,11 +671,13 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
             return conn
         if not own_schema:
             secure_data_dir()
-        conn.executescript(SCHEMA)
+        # 여러 프로세스가 같이 올려도 열 추가·backfill 이 한 번씩만 되게 쓰기 잠금 안에서 함 (executescript 는 끝에 commit 안 함)
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         for table, column, ctype in MIGRATIONS:
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+        _backfill_assignments(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (SCHEMA_CODE_TIME, repr(CODE_TIME)))

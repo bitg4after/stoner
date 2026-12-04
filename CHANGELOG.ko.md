@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
 - `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.
 - 3일 넘게 기다리는 선택 대기 작업과 PENDING 메모를 `status` 맨 위와 당일 보고서에 오래된 순으로 표시합니다.
 - `run` 등록 전 최소 PATH의 정적 명령·지원 Python 구문·고정 `/dev/fd`·pipefail/head 조합을 검사하고, 검사 시간 초과는 등록 오류로 알립니다. 승인 대화에 만료 5분 전 알림을 보냅니다.

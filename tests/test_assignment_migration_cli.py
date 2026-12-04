@@ -1,6 +1,9 @@
 """M1a compatibility using a synthetic copy of the pre-assignment ledger."""
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -121,14 +124,48 @@ def rerun_migration(path: Path):
         db.execute("PRAGMA user_version = 1")
 
 
-def as_old_cli(monkeypatch):
-    """Run the CLI as a pre-M1a binary would: its schema version differs and it is older than the stamp.
+# Last main commit before M1a (#110). Its src is the pre-assignment code an operator rolls back to.
+OLD_REF = "8a5fb30"
+NEW_KEYS = ("assignment_conflicts", "assignment_mismatches")
+_OLD_RUN = """
+import json, sys, time
+time.time = lambda: {now}
+from stoner import cli, store
+if sys.argv[1] == "version":
+    print(store.SCHEMA_VERSION)
+else:
+    sys.argv = ["stoner", "task", "--json"]
+    cli.main()
+"""
 
-    store.connect then reuses an upgraded ledger as-is, which is the path an old process takes after
-    a newer one upgraded the file.
-    """
-    monkeypatch.setattr(store, "SCHEMA_VERSION", 7)
-    monkeypatch.setattr(store, "CODE_TIME", 0.0)
+
+@pytest.fixture(scope="module")
+def old_src(tmp_path_factory):
+    """src/ of OLD_REF, extracted with git archive. The CLI runs it in a subprocess, so no M1a code is loaded."""
+    repo = Path(__file__).resolve().parents[1]
+    if not shutil.which("git") or subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{OLD_REF}^{{commit}}"],
+                                                 capture_output=True).returncode:
+        pytest.skip(f"pre-M1a commit {OLD_REF} is not available")
+    dest = tmp_path_factory.mktemp("pre-m1a")
+    archive = subprocess.run(["git", "-C", str(repo), "archive", OLD_REF, "src"], capture_output=True, check=True)
+    subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, check=True)
+    src = dest / "src"
+    assert not (src / "stoner" / "assignment.py").exists()
+    # Older than the code under test, so it respects the newer schema stamp as a pre-update process would.
+    os.utime(src / "stoner" / "store.py", (0, 0))
+    return src
+
+
+def old_cli(src: Path, what: str = "task"):
+    """Run the pre-M1a code on $STONER_DB: its task board as JSON, or its schema version."""
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    out = subprocess.run([sys.executable, "-c", _OLD_RUN.format(now=NOW), what], env=env, capture_output=True,
+                         text=True, check=True).stdout
+    return json.loads(out)
+
+
+def legacy_view(result: dict) -> dict:
+    return {k: v for k, v in result.items() if k not in NEW_KEYS}
 
 
 def user_version(path: Path) -> int:
@@ -144,7 +181,6 @@ def test_old_board_preserves_unassigned_and_effectively_completed_tasks(old_copy
     assert owners(working) == owners(original)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a verified backfill is idempotent")
 def test_only_verified_open_pairs_get_epoch_one_across_reopens(old_copy, monkeypatch, capsys):
     _, working = old_copy
     board(monkeypatch, capsys)
@@ -154,7 +190,6 @@ def test_only_verified_open_pairs_get_epoch_one_across_reopens(old_copy, monkeyp
     assert all_assignments(working) == [(1, 1, OWNER, "aaaa0001", None)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a surfaces conflicting historical links")
 def test_conflict_is_visible_with_original_recipient_and_no_new_owner(old_copy, monkeypatch, capsys):
     original, working = old_copy
     result = board(monkeypatch, capsys)
@@ -166,28 +201,29 @@ def test_conflict_is_visible_with_original_recipient_and_no_new_owner(old_copy, 
     assert owners(original) == owners(working)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a additive upgrade preserves downgrade compatibility")
-def test_shadow_upgrade_and_restore_preserve_legacy_ledger(old_copy, monkeypatch, capsys):
+def test_shadow_upgrade_and_restore_preserve_legacy_ledger(old_copy, old_src, monkeypatch, capsys):
     original, working = old_copy
     before = owners(original)
     upgraded = board(monkeypatch, capsys)
     assert assignments(working) == [(1, 1, OWNER, "aaaa0001")]
     upgraded_version = user_version(working)
-    with monkeypatch.context() as old:
-        # An old binary reads the upgraded ledger without down-migrating or touching assignments.
-        as_old_cli(old)
-        assert board(monkeypatch, capsys) == upgraded
-        assert user_version(working) == upgraded_version
-        assert assignments(working) == [(1, 1, OWNER, "aaaa0001")]
-        assert owners(working) == before
-        # Operator rollback: restore the backup over the working copy, then run the old CLI on it.
-        with closing(sqlite3.connect(original)) as src, closing(sqlite3.connect(working)) as dst:
-            src.backup(dst)
-        restored = board(monkeypatch, capsys)
-        assert restored == upgraded
-        assert owners(working) == before
-        # The old CLI really ran its own migration path on the restored file.
-        assert user_version(working) == 7
+    # The pre-M1a CLI reads the upgraded ledger as-is: no down-migration, assignments untouched, no new keys.
+    old = old_cli(old_src)
+    assert not set(NEW_KEYS) & old.keys()
+    assert old == legacy_view(upgraded)
+    assert user_version(working) == upgraded_version
+    assert assignments(working) == [(1, 1, OWNER, "aaaa0001")]
+    assert owners(working) == before
+    # Operator rollback: restore the backup over the working copy, then run the old CLI on it.
+    with closing(sqlite3.connect(original)) as src, closing(sqlite3.connect(working)) as dst:
+        src.backup(dst)
+    restored = old_cli(old_src)
+    assert restored == legacy_view(upgraded)
+    assert owners(working) == before
+    # The old CLI ran its own migration path: its version stamp, and no assignment storage.
+    assert user_version(working) == old_cli(old_src, "version") != upgraded_version
+    with closing(sqlite3.connect(f"{working.as_uri()}?mode=ro", uri=True)) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE '%assignment%'").fetchone()
     assert user_version(original) == 1
     assert owners(original) == before
     # Upgrading again after the rollback backfills the same single assignment.
@@ -195,7 +231,6 @@ def test_shadow_upgrade_and_restore_preserve_legacy_ledger(old_copy, monkeypatch
     assert all_assignments(working) == [(1, 1, OWNER, "aaaa0001", None)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a never chooses a winner for a shared handoff")
 def test_duplicate_handoff_is_left_for_review(old_copy, monkeypatch, capsys):
     _, working = old_copy
     with closing(sqlite3.connect(working)) as legacy, legacy:
@@ -216,7 +251,6 @@ def effective_open_owners(path: Path):
         return result
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a shadow-compares assignments with _effective_task")
 def test_shadow_comparison_matches_effective_task_and_reports_drift(old_copy, monkeypatch, capsys):
     _, working = old_copy
     result = board(monkeypatch, capsys)
@@ -238,7 +272,6 @@ def test_shadow_comparison_matches_effective_task_and_reports_drift(old_copy, mo
     assert assignments(working) == [(1, 1, OWNER, "aaaa0001")]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a creates assignment storage on a new install")
 def test_fresh_install_has_empty_assignment_storage(tmp_path, monkeypatch, capsys):
     fresh = tmp_path / "fresh-install.sqlite"
     monkeypatch.setenv("STONER_DB", str(fresh))
@@ -252,7 +285,6 @@ def test_fresh_install_has_empty_assignment_storage(tmp_path, monkeypatch, capsy
         assert all_assignments(fresh) == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a backfill resumes after an interruption")
 def test_interrupted_backfill_resumes_without_duplicates(old_copy, monkeypatch, capsys):
     _, working = old_copy
     add_legacy(working, 6, "aaaa0006", OWNER, message=(OWNER, "accepted"))
@@ -266,7 +298,6 @@ def test_interrupted_backfill_resumes_without_duplicates(old_copy, monkeypatch, 
     assert all_assignments(working) == [(1, 1, OWNER, "aaaa0001", None), (6, 1, OWNER, "aaaa0006", None)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a backfill never rewrites an existing epoch")
 def test_backfill_keeps_existing_epochs(old_copy, monkeypatch, capsys):
     _, working = old_copy
     board(monkeypatch, capsys)
@@ -284,7 +315,6 @@ def test_backfill_keeps_existing_epochs(old_copy, monkeypatch, capsys):
         assert db.execute("SELECT * FROM assignment ORDER BY task_id, epoch").fetchall() == rows
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a backfill is safe under concurrent upgrades")
 def test_concurrent_upgrades_backfill_one_row(old_copy):
     _, working = old_copy
     start, errors = threading.Barrier(2), []
@@ -310,7 +340,6 @@ def test_concurrent_upgrades_backfill_one_row(old_copy):
     assert errors == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a leaves dangling and declined links unassigned")
 def test_dangling_and_declined_links_get_no_assignment(old_copy, monkeypatch, capsys):
     _, working = old_copy
     add_legacy(working, 6, "aaaa0099", OWNER)  # handoff message no longer exists
@@ -333,7 +362,6 @@ def table_info(path: Path, table: str):
         return db.execute(f"PRAGMA table_info({table})").fetchall()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M1a is additive: legacy tables keep their columns")
 def test_upgrade_keeps_legacy_columns(old_copy, monkeypatch, capsys):
     original, working = old_copy
     board(monkeypatch, capsys)
