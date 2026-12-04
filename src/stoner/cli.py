@@ -248,6 +248,8 @@ _EN = {
     "Slack relay 서버 주소": "Slack relay server URL",
     "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)":
         "on: handle permission buttons, input-wait replies and direct links in relay mode too (default off)",
+    "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)":
+        "off: mute Codex approval-wait status notices in Slack (default on)",
     "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)":
         "off: do not guard sessions that receive commands via the relay (default on)",
     "외부 채널(Telegram)에서 받은 말을 우편함·메모함에 넣고 dispatcher 에 분배, 회신은 채널로 (ingress v1)":
@@ -752,6 +754,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_mode": "Slack 채널 모드 app|relay (relay: stoner channel link, app: stoner channel setup slack --mode app)",
                "slack_relay_url": "Slack relay 서버 주소",
                "slack_relay_remote": "on 이면 relay 모드에서도 권한 확인 버튼·입력 대기 답장·직접 연결을 처리 (기본 off)",
+               "slack_codex_approval_notices": "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)",
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
                "dispatcher_command": "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
