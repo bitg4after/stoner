@@ -1,9 +1,10 @@
 """M2a: run/remote approval read model and shadow comparison (docs/design/m2.md).
 
 Regression tests pin what the legacy run and remote-ask records show today. Strict xfail tests record the M2a
-contract: an `approval` ledger plus an append-only `approval_transition` log, imported once per native source ID,
-projected again by `approval.sync`, compared by `approval.mismatches` and shown read-only by
-`stoner approvals --json`. Every ledger row is a display and audit projection: authority stays with the source
+contract: an `approval` ledger plus an append-only `approval_transition` log, imported once per native source ID
+at upgrade, written alongside each legacy run/remote transition (dual-write), reconciled by `approval.sync`,
+compared by `approval.mismatches` and shown by `stoner approval [--json]`, which never syncs or writes. Only
+permission asks are approvals: AskUserQuestion choices/questions and Codex status-only notices stay out. Every ledger row is a display and audit projection: authority stays with the source
 process (listen memory for run codes, the button check for remote asks). M2b (managed Codex producer) and M2c
 (inbox switch-over) are out of scope; the user-facing /pending, run list and task board stay as they are.
 """
@@ -49,11 +50,16 @@ REMOTES = [
     ("tok-no", "done", "n", None),
     ("tok-danger", "done", None, "rm"),
     ("tok-exp", "expired", None, None),
+    ("tok-grant", "done", "y", None),  # 'same kind' button: stored as y (remote.answer_button) plus a remote_grant row
 ]
 RUN_STATES = {"run-req": "requested", "run-ann": "presented", "run-done": "approved", "run-fail": "approved",
               "run-exp": "expired", "run-cancel": "revoked", "run-lost": "execution-unknown"}
 REMOTE_STATES = {"tok-queued": "requested", "tok-sent": "presented", "tok-yes": "approved", "tok-no": "declined",
-                 "tok-exp": "expired"}
+                 "tok-exp": "expired", "tok-grant": "approved",
+                 # a button-less danger notice closed with no answer: nothing observed, so neither approved nor declined
+                 "tok-danger": "execution-unknown"}
+# remote_ask rows that are not approvals: AskUserQuestion choices/questions and Codex status-only notices (M2b)
+NOT_APPROVALS = ["tok-choice", "tok-question", "tok-codex"]
 STATE_VOCABULARY = {"requested", "presented", "approved", "declined", "expired", "revoked", "execution-unknown"}
 
 
@@ -90,8 +96,25 @@ def ledger(monkeypatch):
             add_run(conn, *run)
         for token, state, answer, danger in REMOTES:
             add_remote(conn, token, state, answer, danger)
+        conn.execute("INSERT INTO remote_grant (session_id, category, granted_by, token, created_at, expires_at, root) "
+                     "VALUES (?, 'Bash: uv run pytest', ?, 'tok-grant', ?, ?, '/repo')",
+                     (WORKER, f"telegram:{OWNER}", NOW - 20, NOW + 1780))
     yield conn
     conn.close()
+
+
+def add_non_approvals(conn):
+    """remote_ask rows the read model must leave out: AskUserQuestion answers and Codex status-only notices."""
+    add_remote(conn, "tok-choice", "done", "2")
+    add_remote(conn, "tok-question", "sent")
+    add_remote(conn, "tok-codex", "sent")
+    conn.execute("UPDATE remote_ask SET kind = 'choice', options = '[\"a\", \"b\"]' WHERE token = 'tok-choice'")
+    conn.execute("UPDATE remote_ask SET kind = 'question', tool_name = NULL WHERE token = 'tok-question'")
+    conn.execute("UPDATE remote_ask SET session_id = ?, mode = ?, tool_name = NULL WHERE token = 'tok-codex'",
+                 (CODEX, remote.CODEX_WORKER))
+
+
+APPROVAL_KEYS = {("run", r[0]) for r in RUNS} | {("remote", r[0]) for r in REMOTES}
 
 
 def sources(conn):
@@ -130,10 +153,19 @@ def all_text(conn) -> str:
     return json.dumps(rows, default=str)
 
 
-def approvals_cli(monkeypatch, capsys) -> dict:
-    monkeypatch.setattr(sys, "argv", ["stoner", "approvals", "--json"])
+def approval_cli(monkeypatch, capsys, *args) -> str:
+    """`stoner approval` (singular, lists with no arguments, like task/memo/tag/goal)."""
+    monkeypatch.setattr(sys, "argv", ["stoner", "approval", *args])
     cli.main()
-    return json.loads(capsys.readouterr().out)
+    return capsys.readouterr().out
+
+
+def approvals_cli(monkeypatch, capsys) -> dict:
+    return json.loads(approval_cli(monkeypatch, capsys, "--json"))
+
+
+def ledger_counts(conn) -> tuple[int, int]:
+    return (conn.execute("SELECT COUNT(*) FROM approval").fetchone()[0], len(transitions(conn)))
 
 
 def views(conn) -> tuple[str, str]:
@@ -143,13 +175,13 @@ def views(conn) -> tuple[str, str]:
 
 # ---------- regression: what the legacy records show today ----------
 
-def test_run_list_shows_open_requests_without_codes(ledger, monkeypatch):
+def test_run_list_shows_open_requests_by_id_and_state(ledger, monkeypatch):
     monkeypatch.setenv("STONER_LANG", "en")
     text = userrun.pending_text(ledger)
     lines = text.splitlines()
     assert [line.split()[0] for line in lines] == ["#run-req", "#run-ann"]
     assert "being announced" in lines[0] and "waiting for approval" in lines[1]
-    assert SECRET not in text
+    assert "/scripts/run-ann.sh" in lines[1]
 
 
 def test_task_board_lists_sessions_with_sent_permission_buttons(ledger, monkeypatch):
@@ -171,9 +203,10 @@ def test_pending_lists_queued_and_dangerous_asks_without_command_text(ledger, mo
         before = sources(ledger)
         text = remote.pending(ledger, NOW)
     lines = text.splitlines()
-    assert len(lines) == 2 and SECRET not in text and "deploy" not in text
+    assert len(lines) == 3 and SECRET not in text and "deploy" not in text
     assert lines[0].startswith("⏳") and "Bash · ask tok-queued" in lines[0]
     assert lines[1].startswith("⚠️")
+    assert lines[2].startswith("🔓") and "'Bash: uv run pytest'" in lines[2]  # the active grant from tok-grant
     assert sources(ledger) == before
 
 
@@ -206,9 +239,11 @@ def test_fresh_install_has_empty_ledger_with_unique_source_and_event_keys(tmp_pa
 
 @M2A
 def test_upgrade_imports_each_run_and_remote_once_with_native_source_id(ledger):
+    with ledger:
+        add_non_approvals(ledger)
     conn = rerun_migration(ledger)
     rows = approvals(conn)
-    assert set(rows) == {("run", r[0]) for r in RUNS} | {("remote", r[0]) for r in REMOTES}
+    assert set(rows) == APPROVAL_KEYS  # choices, questions and Codex notices are not approvals
     count = len(transitions(conn))
     assert count >= len(rows)  # every imported item has at least its current state recorded
     conn = rerun_migration(conn)
@@ -238,6 +273,9 @@ def test_remote_states_map_to_shared_vocabulary(ledger):
     rows = approvals(rerun_migration(ledger))
     assert {tok: rows[("remote", tok)]["state"] for tok in REMOTE_STATES} == REMOTE_STATES
     assert rows[("remote", "tok-yes")]["decided_at"] == NOW - 20
+    # remote_ask records no presser, so the actor stays unknown even for a pressed button (the grant row's
+    # granted_by is the grant's record, not evidence the ledger copies)
+    assert {tok: rows[("remote", tok)]["actor_ref"] for tok in REMOTE_STATES} == dict.fromkeys(REMOTE_STATES)
 
 
 @M2A
@@ -253,6 +291,8 @@ def test_actor_and_deadlines_come_from_the_source_row(ledger):
     rows = approvals(rerun_migration(ledger))
     done = rows[("run", "run-done")]
     assert (done["actor_ref"], done["decided_at"]) == (f"telegram:{OWNER}", NOW - 30)
+    lost = rows[("run", "run-lost")]  # approved, only the outcome is unknown
+    assert (lost["state"], lost["actor_ref"], lost["decided_at"]) == ("execution-unknown", f"telegram:{OWNER}", NOW - 40)
     for run_id, *_ in RUNS:  # display never extends a member deadline
         src = ledger.execute("SELECT created_at, expires_at, requester FROM user_run WHERE id = ?", (run_id,)).fetchone()
         item = rows[("run", run_id)]
@@ -268,14 +308,22 @@ def test_ledger_keeps_no_codes_commands_or_card_text(ledger):
 
 
 @M2A
-def test_only_run_and_remote_sources_are_projected(ledger):
-    """Codex prompts (M2b) and classifier denials (advisory, no observer yet) are not imported as approvals."""
+def test_codex_notices_and_question_answers_are_not_projected(ledger):
+    """Codex status-only remote_ask rows (mode codex-worker, M2b) and AskUserQuestion choice/question rows are not
+    approvals; neither import nor sync puts them in the ledger, whatever their state or answer."""
     from stoner import approval
     with ledger:
+        add_non_approvals(ledger)
         ledger.execute("INSERT INTO session_wait (session_id, since, reason) VALUES (?, ?, 'permission')",
                        (CODEX, NOW - 60))
         approval.sync(ledger, NOW)
-    assert {kind for kind, _ in approvals(ledger)} == {"run", "remote"}
+        ledger.execute("UPDATE remote_ask SET state = 'done', answer = 'y', answered_at = ? "
+                       "WHERE token IN ('tok-question', 'tok-codex')", (NOW,))
+        approval.sync(ledger, NOW + 1)
+    rows = approvals(ledger)
+    assert set(rows) == APPROVAL_KEYS
+    assert not {tok for _, tok in rows} & set(NOT_APPROVALS)
+    assert approval.mismatches(ledger) == []  # left out on purpose, so not reported as missing either
 
 
 # ---------- M2a: projection and append-only history ----------
@@ -287,7 +335,7 @@ def test_sync_is_idempotent_and_appends_one_transition_per_source_change(ledger)
         approval.sync(ledger, NOW)
         approval.sync(ledger, NOW)
     first = transitions(ledger)
-    assert set(approvals(ledger)) == {("run", r[0]) for r in RUNS} | {("remote", r[0]) for r in REMOTES}
+    assert set(approvals(ledger)) == APPROVAL_KEYS
     with ledger:
         ledger.execute("UPDATE user_run SET state = 'expired' WHERE id = 'run-ann'")
         approval.sync(ledger, NOW + 5)
@@ -340,15 +388,119 @@ def test_shadow_comparison_reports_drift_and_fixes_nothing(ledger):
 
 
 @M2A
-def test_approvals_cli_is_read_only_and_redacted(ledger, monkeypatch, capsys):
-    before, shown = sources(ledger), views(ledger)
+def test_approval_cli_reports_without_syncing_and_writes_nothing(ledger, monkeypatch, capsys):
+    """`stoner approval --json` shows the ledger and the current shadow differences as they are. It never syncs:
+    a CLI that re-projected first would always report an empty comparison, leaving M2c nothing to compare."""
+    conn = rerun_migration(ledger)  # the upgrade imports the existing rows
+    before, shown, counts = sources(conn), views(conn), ledger_counts(conn)
     out = approvals_cli(monkeypatch, capsys)
     assert {"items", "mismatches"} <= out.keys() and out["mismatches"] == []
-    assert {(i["source_kind"], i["source_id"]) for i in out["items"]} == \
-        {("run", r[0]) for r in RUNS} | {("remote", r[0]) for r in REMOTES}
+    assert {(i["source_kind"], i["source_id"]) for i in out["items"]} == APPROVAL_KEYS
     assert SECRET not in json.dumps(out)
+    # A legacy write the ledger missed (no dual-write ran): the CLI reports it and leaves both sides alone.
+    with conn:
+        conn.execute("UPDATE user_run SET state = 'expired' WHERE id = 'run-ann'")
+    drifted = sources(conn)
+    out = approvals_cli(monkeypatch, capsys)
+    assert [(m["source_kind"], m["source_id"], m["ledger_state"], m["source_state"]) for m in out["mismatches"]] == [
+        ("run", "run-ann", "presented", "expired")]
+    assert ledger_counts(conn) == counts and approvals(conn)[("run", "run-ann")]["state"] == "presented"
+    assert sources(conn) == drifted
+    listing = approval_cli(monkeypatch, capsys)  # no arguments: a readable list, same redaction
+    assert "run-ann" in listing and SECRET not in listing
+    assert ledger_counts(conn) == counts
+    with conn:
+        conn.execute("UPDATE user_run SET state = 'announced' WHERE id = 'run-ann'")
+    assert views(conn) == shown and sources(conn) == before
+
+
+# ---------- M2a: the ledger follows the real source paths (dual-write, no explicit sync) ----------
+
+def ledger_states(conn, kind, source_id) -> list[str]:
+    """States the transition log recorded for one item, oldest first."""
+    item = approvals(conn)[(kind, source_id)]
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(approval_transition)")]
+    return [dict(zip(cols, r))["state"] for r in conn.execute(
+        "SELECT * FROM approval_transition WHERE approval_id = ? ORDER BY rowid", (item["id"],))]
+
+
+@M2A
+def test_run_path_writes_ledger_at_each_legacy_transition(env):  # noqa: F811 (fixture)
+    run_id = register(env, script(env))
+    assert approvals(env.conn)[("run", run_id)]["state"] == "requested"
+    code = announce(env)
+    assert approvals(env.conn)[("run", run_id)]["state"] == "presented"
+    m, r = type_code(env, code)
+    assert execute(env, m, r) == "done"
+    item = approvals(env.conn)[("run", run_id)]
+    assert (item["state"], item["actor_ref"]) == ("approved", f"telegram:{OWNER}")
+    assert ledger_states(env.conn, "run", run_id) == ["requested", "presented", "approved"]
+    from stoner import approval
+    assert approval.mismatches(env.conn) == []
+    assert code not in all_text(env.conn)
+
+
+class _ButtonChannel:
+    name = "telegram"
+
+    def __init__(self):
+        self.sent, self.answers, self._next = [], [], 900
+
+    def _ext(self, thread_ref):
+        self._next += 1
+        return f"{thread_ref}:{self._next}"
+
+    def reply(self, thread_ref, text, reply_to_ext, footer=None, files=()):
+        self.sent.append(text)
+        return self._ext(thread_ref)
+
+    def send_buttons(self, thread_ref, text, buttons):
+        self.sent.append(text)
+        return self._ext(thread_ref)
+
+    def answer_callback(self, callback_id, text):
+        self.answers.append(text)
+
+    def edit_message(self, thread_ref, external_id, text):
+        pass
+
+
+@M2A
+def test_remote_path_writes_ledger_when_recorded_sent_and_answered(monkeypatch):
+    """Same flow as test_remote's allow button: PermissionRequest → notification → buttons → press."""
+    from stoner import adapters, approval, hook, ingress
+    from stoner.channels import Inbound
+    chat = "55"
+    monkeypatch.setattr(remote, "from_channel", lambda conn, sid: True)
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    from tests.test_remote import dialog
+    monkeypatch.setattr(remote, "_screen", lambda s: dialog("uv run pytest -q"))
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "SURF")
+    monkeypatch.setattr(remote, "_cmux", lambda *a: True)
     conn = store.connect()
-    assert sources(conn) == before and views(conn) == shown
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", OWNER)
+        store.set_setting(conn, "telegram_chat", chat)
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET cmux_surface = 'SURF' WHERE session_id = 's1'")
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": "uv run pytest -q", "description": "test"}}, 100.0)
+    token, = [r[0] for r in conn.execute("SELECT token FROM remote_ask")]
+    assert approvals(conn)[("remote", token)]["state"] == "requested"
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "Notification",
+                                  "notification_type": "permission_prompt", "message": "needs permission"}, 106.0)
+    ch = _ButtonChannel()
+    remote.flush(conn, ch, 107.0, chat)
+    assert approvals(conn)[("remote", token)]["state"] == "presented"
+    m = Inbound("telegram", "cb:120", chat, OWNER, "me", f"ra:{token}:y", f"{chat}:901", False, True, callback_id="1")
+    ingress._reply_direct(ch, ingress.ingest(conn, [m], "1", "telegram", 120.0), log=lambda *_: None, conn=conn)
+    assert conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] == "done"
+    item = approvals(conn)[("remote", token)]
+    # Live press: the actor may be recorded from the verified press (unlike imported rows), never anyone else.
+    assert (item["state"], item["decided_at"]) == ("approved", 120.0) and item["actor_ref"] in (None, f"telegram:{OWNER}")
+    assert ledger_states(conn, "remote", token) == ["requested", "presented", "approved"]
+    assert approval.mismatches(conn) == []
 
 
 # ---------- M2a: a ledger row grants nothing ----------
