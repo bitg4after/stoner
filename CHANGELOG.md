@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Send validation failures lead with their cause and exit 1. MCP also reports an unaddressable reply as a tool error.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
