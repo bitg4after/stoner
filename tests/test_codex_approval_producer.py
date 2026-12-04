@@ -407,3 +407,101 @@ def test_managed_turn_records_its_decision_in_the_ledger(tmp_path, monkeypatch, 
     out = json.loads(capsys.readouterr().out)
     assert [(i["source_kind"], i["state"]) for i in out["items"]] == [("codex", "declined")]
     assert out["mismatches"] == []
+
+
+# ---------- M2b follow-up: ledger hardening ----------
+
+LEDGER_NOTE = "Approval ledger write failed"
+
+
+def bridge(publish, *, note=None, scope_key=None, clock=None):
+    bot, sent, clock = Bot(), [], clock if clock is not None else [0]
+    app = codex_telegram.Approvals(bot, USER, CWD, sent.append, lambda: clock[0],
+                                   note=note or (lambda _: None), publish=publish, scope_key=scope_key)
+    return app, bot, sent, clock
+
+
+def test_ledger_failures_note_once_per_bridge():
+    """Every publish fails (offer ×2, click, expiry, disconnect): the operator is told once, Codex gets every answer."""
+    notes = []
+
+    def fail(event):
+        raise RuntimeError("ledger unavailable")
+
+    app, bot, sent, clock = bridge(fail, note=notes.append)
+    app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+    app.offer(approval(1, command=COMMAND, itemId="item-1"), "thread", "turn")
+    assert app.click(bot.callback(card=0))
+    clock[0] = codex_telegram.TTL + 1
+    app.expire()
+    app.close()
+    assert sent == [{"id": 0, "result": {"decision": "accept"}}, {"id": 1, "result": {"decision": "decline"}}]
+    assert sum(LEDGER_NOTE in n for n in notes) == 1
+    # a new bridge (next managed turn) tells the operator again
+    later = []
+    app2, *_ = bridge(fail, note=later.append)
+    app2.offer(approval(0, command=COMMAND), "thread", "turn")
+    assert sum(LEDGER_NOTE in n for n in later) == 1
+
+
+def test_scope_digest_is_keyed_and_never_the_plain_hash():
+    """A plain sha256 of a short command is recoverable by hashing guesses; the scope is an HMAC under a key."""
+    import hashlib
+
+    def scope(key):
+        events = []
+        app, *_ = bridge(events.append, scope_key=key)
+        app.offer(approval(0, command="ls build"), "thread", "turn")
+        return events[0]["scope"]
+
+    key = b"k" * 32
+    assert scope(key) == scope(key)  # the same target groups under one install's key
+    assert scope(key) != scope(b"j" * 32)
+    assert scope(None) != scope(None)  # no install key: a per-connection key, still unguessable
+    plain = hashlib.sha256(f"{CWD}\0ls build".encode()).hexdigest()
+    assert plain not in scope(key) and scope(key).startswith("hmac-sha256:")
+    assert scope(key) == approval_model.scope_digest(key, CWD, "ls build")
+
+
+def test_install_scope_key_is_created_once_and_kept_out_of_the_ledger(tmp_path, capsys):
+    conn = store.connect()
+    with conn:
+        key = approval_model.scope_key(conn)
+    conn.close()
+    conn = store.connect()
+    with conn:
+        assert approval_model.scope_key(conn) == key and len(key) == 32
+    conn.close()
+    from tests.test_codex_telegram import test_private_stdio_process_routes_a_mock_telegram_click as stdio
+    stdio(tmp_path, capsys)  # _run_process loads the install key for its bridge
+    conn = store.connect()
+    (row,) = ledger_rows(conn)
+    assert row["scope"] == approval_model.scope_digest(key, str(tmp_path.resolve()), "/usr/bin/true")
+    ledger = "\n".join(line for line in conn.iterdump() if line.startswith('INSERT INTO "approval'))
+    assert ledger
+    assert key.hex() not in ledger
+    conn.close()
+
+
+def test_locked_store_skips_the_ledger_write_quickly():
+    """Another writer holds the DB: each ledger write gives up after LEDGER_TIMEOUT instead of the 3 s default,
+    the answer and card edit go ahead, and the operator is told once."""
+    holder = store.connect()
+    holder.execute("BEGIN IMMEDIATE")
+    notes = []
+    try:
+        app, bot, sent, _ = bridge(codex_telegram.record_event, note=notes.append)
+        started = time.monotonic()
+        app.offer(approval(0, command=COMMAND), "thread", "turn")
+        assert app.click(bot.callback())
+        elapsed = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert sent == [{"id": 0, "result": {"decision": "accept"}}]
+    assert bot.edits and bot.edits[-1][2].startswith("Approval sent")
+    assert elapsed < 4 * codex_telegram.LEDGER_TIMEOUT + 0.5  # two writes; the default timeout would take ≥ 6 s
+    assert sum(LEDGER_NOTE in n for n in notes) == 1
+    conn = store.connect()
+    assert ledger_rows(conn) == []  # skipped, not queued: the shadow just misses these events
+    conn.close()

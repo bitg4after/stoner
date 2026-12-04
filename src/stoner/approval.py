@@ -58,6 +58,26 @@ def _digest(*parts) -> str:
     return "sha256:" + hashlib.sha256("\0".join(str(p or "") for p in parts).encode()).hexdigest()
 
 
+# Per-install secret for codex scope digests (the existing `setting` table; bug reports list only its keys and mask
+# its values). Keyed so a short command (`git push`, `rm -rf build`) cannot be recovered from a ledger row, a
+# `stoner approval --json` export or a report by hashing guesses. Someone who can read this key from the same DB
+# can still test guesses: the digest only groups identical targets, it is not access control.
+SCOPE_KEY = "approval_scope_key"
+
+
+def scope_key(conn: sqlite3.Connection) -> bytes:
+    """This install's scope key, created once (32 random bytes). Concurrent first calls agree. Commit is the caller's."""
+    import secrets
+    conn.execute("INSERT OR IGNORE INTO setting (key, value) VALUES (?, ?)", (SCOPE_KEY, secrets.token_hex(32)))
+    return bytes.fromhex(conn.execute("SELECT value FROM setting WHERE key = ?", (SCOPE_KEY,)).fetchone()[0])
+
+
+def scope_digest(key: bytes, *parts) -> str:
+    """Keyed target digest (HMAC-SHA256): equal for the same target under one install's key, unguessable without it."""
+    import hmac
+    return "hmac-sha256:" + hmac.new(key, "\0".join(str(p or "") for p in parts).encode(), hashlib.sha256).hexdigest()
+
+
 def _run_item(r) -> dict:
     (run_id, path, sha, requester, state, created, expires, announced, approved_by, approved_at, approved_ext,
      finished) = r

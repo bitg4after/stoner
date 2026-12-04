@@ -8,7 +8,6 @@ without a card publish nothing. A failing publisher never blocks the answer to C
 
 from dataclasses import dataclass, replace
 import getpass
-import hashlib
 import json
 from pathlib import Path
 from queue import Empty, Queue
@@ -22,7 +21,7 @@ from time import monotonic, time as wall_time
 from unicodedata import normalize
 import warnings
 
-from stoner import guard, remote, runask, userrun
+from stoner import approval, guard, remote, runask, userrun
 from stoner.channels import ChannelError, TokenConflict, redact
 from stoner.channels.telegram import bot
 
@@ -149,7 +148,7 @@ def question_preview(params, thread, turn):
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
-    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, publish=None):
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, publish=None, scope_key=None):
         self.channel = channel
         self.user = user
         self.cwd = cwd
@@ -157,6 +156,9 @@ class Approvals:
         self.clock = clock
         self.note = note
         self.publish = publish
+        # Key for the ledger's target digest (approval.scope_key: per install). Without one, a key for this
+        # connection only: still unguessable, just not comparable across runs.
+        self.scope_key = scope_key or secrets.token_bytes(32)
         # Producer instance: a replacement connection reuses App Server request IDs, so ledger items key on it too.
         self.instance = secrets.token_hex(8)
         self._publish_failed = False
@@ -168,7 +170,7 @@ class Approvals:
         shown = wall_time()  # wall clock: the ledger is compared with time.time(), not the monotonic card deadline
         return {"source_kind": "codex", "source_id": f"{self.instance}:{thread}:{turn}:{request_id}",
                 "subject": "command",
-                "scope": "sha256:" + hashlib.sha256(f"{self.cwd}\0{command}".encode()).hexdigest(),
+                "scope": approval.scope_digest(self.scope_key, self.cwd, command),
                 "risk": None, "requested_by": thread, "created_at": shown, "shown_at": shown,
                 "expires_at": shown + TTL}
 
@@ -483,15 +485,35 @@ def _run_turn(approvals, prompt, read, output, *, plan):
             return 0
 
 
+# Lock wait cap for ledger writes. They run on the bridge's event loop after the answer to Codex, so a busy DB
+# must cost a skipped shadow row, not seconds of delay before the card edit and the next App Server frame.
+LEDGER_TIMEOUT = 0.25
+
+
 def record_event(event):
-    """M2b publisher: write one producer event into the display-only approval ledger (its own short transaction)."""
-    from stoner import approval, store
-    conn = store.connect()
+    """M2b publisher: write one producer event into the display-only approval ledger (its own short transaction).
+    Gives up after LEDGER_TIMEOUT on a locked DB; the caller swallows the error."""
+    from stoner import store
+    conn = store.connect(timeout=LEDGER_TIMEOUT)
     try:
         with conn:
             approval.record(conn, event)
     finally:
         conn.close()
+
+
+def ledger_scope_key():
+    """This install's scope key, or None (the bridge then uses a per-connection key) if the DB is busy or broken."""
+    from stoner import store
+    try:
+        conn = store.connect(timeout=LEDGER_TIMEOUT)
+        try:
+            with conn:
+                return approval.scope_key(conn)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — shadow data must never stop the bridge
+        return None
 
 
 def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
@@ -537,7 +559,8 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
         Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
         Thread(target=callbacks, daemon=True).start()
         try:
-            approvals = Approvals(channel, user, cwd, send, note=operator_note, publish=record_event)
+            approvals = Approvals(channel, user, cwd, send, note=operator_note, publish=record_event,
+                                  scope_key=ledger_scope_key())
             return run_turn(approvals, prompt, read, print, plan=plan)
         finally:
             stopped.set()
