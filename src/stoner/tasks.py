@@ -24,6 +24,8 @@ _EN = {
     "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
     "완료": "done", "실패": "failed", "거절됨": "declined",
     "요청 할 일 {open}건 진행 중 · 최근 완료 {done}건": "{open} requests open · {done} recently finished",
+    "{days}일째 대기": "waiting for {days} days",
+    "메모": "memo", "할 일": "task",
     "승인 대기": "awaiting approval",
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
@@ -448,6 +450,8 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
         shown = OWNER_ENDED
     else:
         shown = "waiting-user" if reason else task.state
+        if not reason and shown == "waiting-user":
+            since = record[-1] or task.created_at  # manual_state_at
         if shown == "working" and lanes.view_state(conn, task.owner, now) in (lanes.IDLE, lanes.DONE):
             shown = IDLE
     last = max(task.updated_at, seen or 0)
@@ -538,12 +542,28 @@ def completion_label(row: Row, now: float) -> str:
     return report.ago(row.task.done_at, now) if row.task.done_at is not None else "-"
 
 
+def overdue_decisions(conn, now: float, rows=None, *, include_memos=True) -> list[str]:
+    from stoner import memo
+    day = 86400
+    if rows is None:
+        rows, _ = board(conn, now)
+    waits = [(r.wait_since, t("할 일"), r.task.id, r.task.title) for r in rows
+             if r.shown_state == "waiting-user" and r.wait_since is not None and now - r.wait_since > 3 * day]
+    if include_memos:
+        waits.extend((m.changed_at or m.created_at, t("메모"), m.id, _one_line(m.body, TITLE_MAX))
+                     for m in memo.stale(conn, now, days=3))
+    return [f"⏳ {t('{days}일째 대기', days=int((now - since) // day))} · {kind} #{ref} {title}"
+            for since, kind, ref, title in sorted(waits)]
+
+
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     open_rows, done_rows = board(conn, now, tag)
+    out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
     approvals = [] if tag else conn.execute(
         "SELECT DISTINCT session_id FROM remote_ask WHERE state = 'sent' AND kind = 'permission' ORDER BY session_id"
     ).fetchall()
-    out = [f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals)] if approvals else []
+    if approvals:
+        out.append(f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
