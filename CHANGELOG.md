@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

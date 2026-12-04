@@ -495,6 +495,16 @@ RECORD_LOOKUPS = ["stoner log --msg ed04de13", "stoner log --delivery -n 20", "s
                   "stoner inbox --all --since 24h"]
 
 
+@pytest.mark.parametrize("needle", ["stoner query", "stoner config set"])
+def test_guarded_search_for_command_names(needle):
+    conn = store.connect()
+    with conn:
+        _session(conn, "worker", 10)
+        conn.execute("INSERT INTO session_guard VALUES ('worker', 'peer', 10)")
+    for command in (f"rg -F '{needle}' README.md", f"cat <<'TEXT'\n{needle}\nTEXT"):
+        assert _check("worker", "Bash", {"command": command}) is None
+
+
 def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path):
     """stoner query·log --file 은 DB·로그 내용을 읽어 줌 → 표시 없는 세션은 확인 없이 허용(readonly.py), 표시가 붙었으면 차단.
     메시지 한 건의 배달 기록·agentnet 상태(log --msg·--delivery, net status)는 stoner inbox --all 처럼 모든 세션이 봄."""
