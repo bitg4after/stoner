@@ -41,6 +41,7 @@ _EN = {
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
     "하위 명령처럼 보이는 낱말도 메모로 저장": "save literal memo text, including a subcommand word",
+    "메모 내용이 비어 있음": "memo text is empty",
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
@@ -723,6 +724,8 @@ def cmd_memo(args: argparse.Namespace) -> None:
     if literal is not None and args.text:
         raise SystemExit(t("--text 와 위치 인자 중 하나로 메모 내용 지정"))
     text = literal.strip() if literal is not None else " ".join(args.text).strip()
+    if literal is not None and not text:
+        raise SystemExit(t("메모 내용이 비어 있음"))
     if args.edit is not None:
         try:
             m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
@@ -734,7 +737,7 @@ def cmd_memo(args: argparse.Namespace) -> None:
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
-    if text or literal is not None:
+    if text:
         try:
             mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
                            kind=args.kind, source=args.source, until=until)
