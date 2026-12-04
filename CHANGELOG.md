@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Claude and Codex worker prompts and the data guard explain supported record lookups and point to `stoner query --tables`.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

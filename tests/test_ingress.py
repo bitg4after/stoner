@@ -19,6 +19,15 @@ from stoner.channels.telegram import bot as telegram
 OWNER = "111"
 
 
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_worker_prompt_explains_record_access(monkeypatch, engine, lang):
+    monkeypatch.setenv("STONER_LANG", lang)
+    prompt = ingress.work_prompt("worker", engine)
+    for term in ("~/.stoner/data", "DB", "MCP", "stoner query --tables"):
+        assert term in prompt
+
+
 class FakeChannel:
     name = "telegram"
 

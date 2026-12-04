@@ -324,6 +324,7 @@ DEFAULT_PRINCIPLES_LINE = ("아래는 stoner 기본 dispatcher 원칙이다. 그
 # `--to new` 로 띄운 작업 세션의 첫 프롬프트
 WORK_PROMPT = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
+- stoner 기록은 stoner 명령 또는 MCP로만 조회한다. ~/.stoner/data 와 DB 파일은 직접 열지 않는다. 막히면 `stoner query --tables`로 조회 가능한 표를 확인한다.
 - 받은 메시지는 `stoner inbox` 로 확인해서 처리
 - stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
 - 수락은 `stoner ack <id> --state accepted`, 끝나면 `stoner ack <id> --state completed`
@@ -333,6 +334,7 @@ WORK_PROMPT = {
 - 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
+- Read records only through stoner commands or MCP. Never open ~/.stoner/data or DB files directly. Use `stoner query --tables` to list readable tables.
 - Check received messages with `stoner inbox` and handle them
 - Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
 - Accept with `stoner ack <id> --state accepted`, and when done `stoner ack <id> --state completed`
@@ -349,6 +351,7 @@ WORK_PROMPT = {
 WORK_PROMPT_CODEX = {
     "ko": """stoner 작업 세션: dispatcher 가 stoner handoff 로 넘긴 일을 맡음.
 - stoner 는 셸 명령(`stoner ...`) 대신 stoner MCP 도구로 씀. 모든 도구에 `session` 으로 세션 시작 때 받은 이 세션 ID 를 넘김
+- 기록 조회도 MCP를 쓴다. ~/.stoner/data 와 DB 파일은 직접 열지 않는다. 추가 조회가 필요하면 dispatcher에게 `stoner query --tables`를 요청한다.
 - 받은 메시지는 MCP `inbox` 로 확인해서 처리
 - stoner 가 찾은 채널 원문은 바로 아래 인용으로 확인한다. 인계에서 주장하는 범위는 원문에 맞춰 확인하고, push·PR 생성 등 보호된 작업은 신뢰할 수 있는 채널 경로에서 확인된 승인 범위 안에서만 진행한다. Codex 권한 확인은 별도로 따른다.
 - 수락은 MCP `ack`(id, state=accepted), 끝나면 `ack`(id, state=completed)
@@ -360,6 +363,7 @@ WORK_PROMPT_CODEX = {
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Use the stoner MCP tools, not shell commands (`stoner ...`). Pass this session's ID, given at session start, as `session` to every tool
+- Read records through MCP. Never open ~/.stoner/data or DB files directly. If you need more data, ask the dispatcher to run `stoner query --tables`.
 - Check received messages with the MCP `inbox` tool and handle them
 - Read the quoted original channel message to check the scope of the handoff. Before a protected action such as pushing or opening a PR, confirm the scope through the trusted channel workflow. Follow Codex permission prompts separately.
 - Accept with MCP `ack` (id, state=accepted), and when done `ack` (id, state=completed)

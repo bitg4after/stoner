@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 두 엔진의 작업 안내문과 데이터 보호 메시지가 stoner 명령·MCP 조회 경로와 `stoner query --tables`를 안내합니다.
+
 ## [0.1.2] - 2026-12-04
 
 ### 추가
