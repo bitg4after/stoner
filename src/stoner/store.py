@@ -695,7 +695,7 @@ def _import_approvals(conn: sqlite3.Connection) -> None:
     from stoner import approval
     conn.execute("SAVEPOINT approval_import")
     try:
-        approval.sync(conn, time.time())
+        approval.sync(conn, time.time(), origin="import")
     except Exception:  # noqa: BLE001 — shadow data must never block connect
         conn.execute("ROLLBACK TO approval_import")
     conn.execute("RELEASE approval_import")

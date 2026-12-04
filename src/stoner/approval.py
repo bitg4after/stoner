@@ -118,8 +118,10 @@ _FIELDS = ("subject", "scope", "risk", "requested_by", "created_at", "shown_at",
            "actor_ref", "receipt_ref")
 
 
-def _apply(conn, item: dict, now: float) -> bool:
-    """Bring one ledger row in line with its source item. Appends a transition only when the state changes."""
+def _apply(conn, item: dict, now: float, origin: str = "") -> bool:
+    """Bring one ledger row in line with its source item. Appends a transition only when the state changes.
+    origin prefixes the transition's source_event_id: '' for dual-write, 'sync' for a catch-up (a write the
+    dual-write missed, see caught_by_sync), 'import' for the upgrade."""
     row = conn.execute("SELECT id, state FROM approval WHERE source_kind = ? AND source_id = ?",
                        (item["source_kind"], item["source_id"])).fetchone()
     values = [item[f] for f in _FIELDS]
@@ -140,34 +142,54 @@ def _apply(conn, item: dict, now: float) -> bool:
         seq = conn.execute("SELECT COUNT(*) FROM approval_transition WHERE approval_id = ?", (approval_id,)).fetchone()[0]
         conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "
                      "VALUES (?, ?, ?, ?)",
-                     (approval_id, f"{seq + 1}:{item['state']}", item["state"], item["at"] if item["at"] is not None
-                      else now))
+                     (approval_id, f"{origin + ':' if origin else ''}{seq + 1}:{item['state']}", item["state"],
+                      item["at"] if item["at"] is not None else now))
     return changed
+
+
+def _guarded(conn, name: str, fn) -> int:
+    """Run a shadow write in a savepoint. Any failure rolls back only the shadow write, never the legacy one."""
+    conn.execute(f"SAVEPOINT {name}")
+    try:
+        n = fn()
+    except Exception:  # noqa: BLE001 — shadow data must never block the source path
+        conn.execute(f"ROLLBACK TO {name}")
+        n = 0
+    conn.execute(f"RELEASE {name}")
+    return n
 
 
 def follow(conn: sqlite3.Connection, kind: str, ids, now: float | None = None) -> int:
     """Dual-write: project these source rows right after a legacy write (same transaction, commit is the caller's).
-    Shadow data only: a failure here never blocks the legacy write. Returns the transitions appended."""
+    Shadow data only: any failure here is swallowed and never blocks the legacy write. Returns transitions appended."""
     now = time.time() if now is None else now
-    conn.execute("SAVEPOINT approval_follow")
-    try:
-        n = sum(_apply(conn, item, now) for item in _source_items(conn, kind, ids))
-    except sqlite3.Error:  # e.g. an older schema without the ledger: shadow data must never block the source path
-        conn.execute("ROLLBACK TO approval_follow")
-        n = 0
-    conn.execute("RELEASE approval_follow")
-    return n
+    return _guarded(conn, "approval_follow",
+                    lambda: sum(_apply(conn, item, now) for item in _source_items(conn, kind, ids)))
 
 
-def sync(conn: sqlite3.Connection, now: float, kind: str | None = None) -> int:
-    """Project every source row (or one kind). Idempotent: unchanged rows append nothing. Commit is the caller's.
-    Never deletes a ledger row, so history survives the source's own clean-up."""
-    return sum(_apply(conn, item, now) for item in _source_items(conn, kind))
+def catch_up(conn: sqlite3.Connection, kind: str, ids, now: float) -> int:
+    """After a pass that should already have dual-written these rows: project them again, guarded, marking any
+    transition it has to add as 'sync' so the miss stays visible in caught_by_sync instead of vanishing."""
+    return _guarded(conn, "approval_catch_up", lambda: sync(conn, now, kind, ids))
+
+
+def sync(conn: sqlite3.Connection, now: float, kind: str | None = None, ids=None, origin: str = "sync") -> int:
+    """Project every source row (or one kind, or these IDs). Idempotent: unchanged rows append nothing.
+    Commit is the caller's. Never deletes a ledger row, so history survives the source's own clean-up."""
+    return sum(_apply(conn, item, now, origin) for item in _source_items(conn, kind, ids))
+
+
+def caught_by_sync(conn: sqlite3.Connection) -> list[dict]:
+    """Transitions a catch-up sync had to add: legacy writes the dual-write missed (M2c's missing-event rate)."""
+    return [{"source_kind": k, "source_id": s, "state": state, "at": at} for k, s, state, at in conn.execute(
+        "SELECT a.source_kind, a.source_id, t.state, t.at FROM approval_transition t JOIN approval a "
+        "ON a.id = t.approval_id WHERE t.source_event_id LIKE 'sync:%' ORDER BY t.rowid")]
 
 
 def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]:
     """Shadow comparison: items whose ledger state differs from what the source shows now. Reads only.
-    A missing side is None. Remote rows the legacy clean-up deleted after REMOTE_RETENTION are not drift."""
+    A missing side is None. A closed remote item whose source the legacy clean-up deleted after REMOTE_RETENTION
+    is not drift; one still open in the ledger is (its closing write was missed)."""
     now = time.time() if now is None else now
     source = {(i["source_kind"], i["source_id"]): i["state"] for i in _source_items(conn)}
     ledger = {(k, s): (state, created) for k, s, state, created in
@@ -177,7 +199,8 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
         have, (want, created) = source.get(key), ledger.get(key, (None, None))
         if have == want:
             continue
-        if have is None and key[0] == REMOTE and created is not None and created < now - REMOTE_RETENTION:
+        if (have is None and key[0] == REMOTE and want not in (REQUESTED, PRESENTED) and created is not None
+                and created < now - REMOTE_RETENTION):
             continue
         found.append({"source_kind": key[0], "source_id": key[1], "ledger_state": want, "source_state": have})
     return found
@@ -185,7 +208,8 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
 
 _ORDER = {s: i for i, s in enumerate(STATES)}
 _EN = {"승인 원장 비어 있음": "approval ledger is empty",
-       "원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):": "{n} items differ from their source (the ledger is not fixed):"}
+       "원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):": "{n} items differ from their source (the ledger is not fixed):",
+       "이중 기록이 놓쳐 sync 가 메운 전이 {n}건:": "{n} transitions the dual-write missed and a sync filled in:"}
 
 
 def items(conn: sqlite3.Connection) -> list[dict]:
@@ -204,11 +228,12 @@ def main(as_json: bool) -> None:
     t = i18n.translator(_EN)
     conn = store.connect()
     try:
-        listed, diff = items(conn), mismatches(conn)
+        listed, diff, caught = items(conn), mismatches(conn), caught_by_sync(conn)
     finally:
         conn.close()
     if as_json:
-        print(json.dumps({"items": listed, "mismatches": diff}, ensure_ascii=False, indent=2))
+        print(json.dumps({"items": listed, "mismatches": diff, "caught_by_sync": caught}, ensure_ascii=False,
+                         indent=2))
         return
     if not listed:
         print(t("승인 원장 비어 있음"))
@@ -218,3 +243,7 @@ def main(as_json: bool) -> None:
         print(t("원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):", n=len(diff)))
         for m in diff:
             print(f"  {m['source_kind']:<6} {m['source_id']:<16} {m['ledger_state'] or '-'} → {m['source_state'] or '-'}")
+    if caught:
+        print(t("이중 기록이 놓쳐 sync 가 메운 전이 {n}건:", n=len(caught)))
+        for c in caught:
+            print(f"  {c['source_kind']:<6} {c['source_id']:<16} {c['state']}")

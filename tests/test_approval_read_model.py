@@ -527,6 +527,54 @@ def test_forged_ledger_row_does_not_answer_a_remote_ask_or_grant(ledger, monkeyp
     assert asked == ("sent", None, None)
 
 
+# ---------- M2a: the shadow never blocks the source path, and misses stay visible ----------
+
+def test_failing_shadow_write_does_not_stop_flush_or_its_clean_up(ledger, monkeypatch):
+    """A ledger failure (any exception) rolls back only the shadow write: flush still applies its legacy writes,
+    deletes rows past retention and returns, so the rest of the listen pass runs."""
+    from stoner import approval
+
+    def broken(*a, **k):
+        raise RuntimeError("shadow broke")
+    monkeypatch.setattr(approval, "_apply", broken)
+    with ledger:
+        add_remote(ledger, "tok-old", "done", "y", created=NOW - 9 * 86400)
+        ledger.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = 'tok-sent'")
+    remote.flush(ledger, _ButtonChannel(), NOW, None)
+    assert ledger.execute("SELECT 1 FROM remote_ask WHERE token = 'tok-old'").fetchone() is None
+    assert ledger.execute("SELECT state FROM remote_ask WHERE token = 'tok-sent'").fetchone()[0] == "stale"
+
+
+def test_missed_dual_write_stays_visible_after_flush(ledger, monkeypatch, capsys):
+    """flush catches up only the rows of its own pass, and marks what it had to fill as 'sync': a write the
+    dual-write missed is reported (caught_by_sync), never silently absorbed. A miss outside the pass stays a mismatch."""
+    from stoner import approval
+    with ledger:
+        approval.sync(ledger, NOW, origin="import")
+    monkeypatch.setattr(remote, "_ledger", lambda *a, **k: None)  # a legacy write path without its dual-write
+    with ledger:
+        ledger.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = 'tok-sent'")  # flush turns it stale
+        ledger.execute("UPDATE remote_ask SET answer = 'n' WHERE token = 'tok-yes'")  # not part of any flush pass
+    remote.flush(ledger, _ButtonChannel(), NOW, None)
+    out = approvals_cli(monkeypatch, capsys)
+    assert [(c["source_kind"], c["source_id"], c["state"]) for c in out["caught_by_sync"]] == [
+        ("remote", "tok-sent", "execution-unknown")]
+    assert [(m["source_id"], m["ledger_state"], m["source_state"]) for m in out["mismatches"]] == [
+        ("tok-yes", "approved", "declined")]
+
+
+def test_retention_exception_covers_only_closed_items(ledger):
+    """A remote source the 7-day clean-up deleted is history when its item was closed, drift when still open."""
+    from stoner import approval
+    with ledger:
+        approval.sync(ledger, NOW)
+        ledger.execute("UPDATE approval SET created_at = ? WHERE source_id IN ('tok-sent', 'tok-exp')",
+                       (NOW - 8 * 86400,))
+        ledger.execute("DELETE FROM remote_ask WHERE token IN ('tok-sent', 'tok-exp')")
+    found = {m["source_id"]: (m["ledger_state"], m["source_state"]) for m in approval.mismatches(ledger, NOW)}
+    assert found == {"tok-sent": ("presented", None)}
+
+
 # ---------- M2a: mixed-version readers and rollback ----------
 
 # Last main commit before M2a. Its src is what an operator rolls back to.
