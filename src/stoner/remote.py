@@ -384,6 +384,13 @@ def safe(conn, tool: str, data: dict, work_dirs=()) -> bool:
     return any(words[:len(a.split())] == a.split() for a in (*SAFE_BASH, *extra))
 
 
+def _ledger(conn, now: float | None, *tokens) -> None:
+    """M2a dual-write: the approval read model follows these remote_ask rows (display and audit only; nothing reads
+    it to answer or grant). Same transaction as the legacy write."""
+    from stoner import approval
+    approval.follow(conn, approval.REMOTE, tokens, now)
+
+
 def _clip(text: str, n: int = SUMMARY_MAX) -> str:
     text = text.strip()
     return text if len(text) <= n else text[: n - 1] + "…"
@@ -435,6 +442,7 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root))
+    _ledger(conn, now, token)
     return token
 
 
@@ -506,6 +514,7 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
         token = secrets.token_hex(8)  # PermissionRequest 기록이 없으면 무슨 일인지 몰라 버튼 없이 알리기만
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at) "
                      "VALUES (?, ?, 'permission', NULL, ?, '?', 'queued', ?)", (token, sid, _clip(message), now))
+        _ledger(conn, now, token)
         return token
     if ntype in ("elicitation_dialog", "agent_needs_input", "idle_prompt"):
         row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind = 'choice' "
@@ -567,10 +576,12 @@ def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.s
         if not away(conn):
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = ?", (token,))
+                _ledger(conn, clock(), token)
             return None
         if clock() >= deadline:
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = ?", (token,))
+                _ledger(conn, clock(), token)
             return decision("deny", t("자리 비움 중 {min}분 동안 답이 없어 거부함", min=minutes))
         sleep(AWAY_POLL)
 
@@ -843,6 +854,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
     with conn:
         conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ?, sent_channel = ? "
                      "WHERE token = ?", (state, now, thread_ref, ext, text, ch.name, row["token"]))
+        _ledger(conn, now, row["token"])
     if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
         row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
         _deny_on_screen(conn, row)
@@ -1066,6 +1078,10 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         conn.execute("DELETE FROM remote_ask WHERE created_at < ?", (now - 7 * 86400,))
         conn.execute("UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ?",
                      (now - QUESTION_TTL,))
+        # M2a dual-write for this pass's other writes (forwarded, skipped, failed, expired, stale, reissued).
+        # Never deletes ledger rows: the 7-day clean-up above is not drift (approval.mismatches)
+        from stoner import approval
+        approval.sync(conn, now, approval.REMOTE)
 
 
 def _renotify(conn, row: dict) -> bool:
@@ -1250,6 +1266,7 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None))  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
+    _ledger(conn, now, token, new)
     return new
 
 
@@ -1373,6 +1390,7 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     def close(state: str, text: str) -> tuple[str, str]:
         conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ?",
                      (state, now, choice, token))
+        _ledger(conn, now, token)
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음

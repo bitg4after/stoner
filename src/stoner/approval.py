@@ -1,0 +1,220 @@
+"""Approval read model, M2a shadow stage (docs/design/m2.md).
+
+The `approval` table (store.SCHEMA) projects run requests (`user_run`) and remote permission asks (`remote_ask`)
+into one state vocabulary, one row per native source ID, with an append-only `approval_transition` log. It is
+filled once by the upgrade (`store.connect` migration) and then written alongside each legacy transition
+(dual-write: `userrun._event`, the remote record/post/answer paths and the end of `remote.flush`).
+`stoner approval [--json]` shows the ledger and `mismatches`, the current shadow differences, without syncing.
+
+Every row here is a display and audit projection. Authority stays with the source process: run codes live in
+listen memory and remote buttons are checked against the current pending `remote_ask` row. Nothing reads this
+table to run, answer or grant anything, so a forged or deleted row changes nothing but what this report shows.
+Codes, commands, card text and channel content stay with their owners: the ledger keeps a short subject, a
+target digest, times and the source's actor and receipt references.
+
+Only permission asks are approvals. AskUserQuestion choices/questions and Codex status-only notices
+(`remote.CODEX_WORKER`, M2b) are left out. M2c (inbox switch-over) changes presentation; until then the
+/pending, run list and task board read the legacy tables as before.
+
+Rollback: the change is additive. A pre-M2a binary reads the upgraded ledger as-is and ignores both tables.
+To remove them, run DROP_SQL or restore the pre-upgrade backup; the next newer binary imports the same rows again.
+"""
+import hashlib
+import sqlite3
+import time
+
+DROP_SQL = """
+DROP TABLE IF EXISTS approval_transition;
+DROP TABLE IF EXISTS approval;
+DELETE FROM setting WHERE key = 'schema_code_time';
+PRAGMA user_version = 0;
+"""
+
+RUN, REMOTE = "run", "remote"
+REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
+EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
+STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
+# remote.flush deletes remote_ask rows older than this: a ledger row whose source aged out is history, not drift
+REMOTE_RETENTION = 7 * 86400
+
+_RUN_RAN = ("running", "done", "failed", "timeout", "stopped", "lost")
+_REMOTE_OPEN = {"recorded": REQUESTED, "queued": REQUESTED, "posting": REQUESTED, "forwarded": REQUESTED,
+                "sent": PRESENTED}
+_REMOTE_CLOSED = {"expired": EXPIRED, "timeout": EXPIRED, "reissued": REVOKED}
+
+_RUN_SQL = ("SELECT id, path, sha256, requester, state, created_at, expires_at, announced_at, approved_by, approved_at, "
+            "approved_ext, finished_at FROM user_run")
+# Only permission asks. Codex status-only notices are M2b; choices and questions are not approvals.
+_REMOTE_SQL = ("SELECT token, session_id, tool_name, danger, state, created_at, sent_at, answered_at, answer, command, "
+               "full_summary, summary FROM remote_ask WHERE kind = 'permission' AND mode IS NOT 'codex-worker'")
+
+
+def _digest(*parts) -> str:
+    return "sha256:" + hashlib.sha256("\0".join(str(p or "") for p in parts).encode()).hexdigest()
+
+
+def _run_item(r) -> dict:
+    (run_id, path, sha, requester, state, created, expires, announced, approved_by, approved_at, approved_ext,
+     finished) = r
+    actor, decided, receipt = None, None, None
+    if state in ("requested",):
+        mapped, at = REQUESTED, created
+    elif state == "announced":
+        mapped, at = PRESENTED, announced or created
+    elif state == "expired":
+        mapped, at = EXPIRED, finished
+    elif approved_by and approved_at is not None and state in _RUN_RAN + ("refused", "error"):
+        # The code was typed: approved. Only `lost` leaves the outcome unknown; the approval itself stands.
+        mapped, at = (UNKNOWN, finished) if state == "lost" else (APPROVED, approved_at)
+        actor, decided, receipt = approved_by, approved_at, approved_ext
+    elif state in _RUN_RAN:
+        mapped, at = UNKNOWN, finished  # ran or finished with no recorded approver: consent is never inferred
+    else:  # canceled, and refused/error before any approval: the request was withdrawn
+        mapped, at = REVOKED, finished
+    return {"source_kind": RUN, "source_id": run_id, "subject": path, "scope": f"sha256:{sha}", "risk": None,
+            "requested_by": requester, "created_at": created, "shown_at": announced, "expires_at": expires,
+            "state": mapped, "decided_at": decided, "actor_ref": actor, "receipt_ref": receipt, "at": at}
+
+
+def _remote_item(r) -> dict:
+    token, sid, tool, danger, state, created, sent, answered, answer, command, full, summary = r
+    decided = None
+    if state in _REMOTE_OPEN:
+        mapped = _REMOTE_OPEN[state]
+        at = sent if mapped == PRESENTED and sent is not None else created
+    elif state == "done" and answer in ("y", "n"):
+        mapped, at, decided = (APPROVED if answer == "y" else DECLINED), answered, answered
+    elif state in _REMOTE_CLOSED:
+        mapped, at = _REMOTE_CLOSED[state], None
+    else:
+        # done without a y/n answer (button-less danger notice), handled at the terminal (stale), withdrawn from the
+        # channel (cancelled, skipped) or never delivered (failed): no decision was observed
+        mapped, at = UNKNOWN, None
+    # remote_ask records no presser, so the actor stays unknown
+    return {"source_kind": REMOTE, "source_id": token, "subject": tool or "permission",
+            "scope": _digest(tool, command or full or summary), "risk": danger, "requested_by": sid,
+            "created_at": created, "shown_at": sent, "expires_at": None, "state": mapped, "decided_at": decided,
+            "actor_ref": None, "receipt_ref": None, "at": at}
+
+
+def _source_items(conn, kind: str | None = None, ids=None) -> list[dict]:
+    items = []
+    for k, sql, key, build in ((RUN, _RUN_SQL, "id", _run_item), (REMOTE, _REMOTE_SQL, "token", _remote_item)):
+        if kind and kind != k:
+            continue
+        if ids is None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            ids = list(ids)
+            if not ids:
+                continue
+            glue = " AND " if " WHERE " in sql else " WHERE "
+            rows = conn.execute(f"{sql}{glue}{key} IN ({','.join('?' * len(ids))})", ids).fetchall()
+        items += [build(r) for r in rows]
+    return items
+
+
+_FIELDS = ("subject", "scope", "risk", "requested_by", "created_at", "shown_at", "expires_at", "state", "decided_at",
+           "actor_ref", "receipt_ref")
+
+
+def _apply(conn, item: dict, now: float) -> bool:
+    """Bring one ledger row in line with its source item. Appends a transition only when the state changes."""
+    row = conn.execute("SELECT id, state FROM approval WHERE source_kind = ? AND source_id = ?",
+                       (item["source_kind"], item["source_id"])).fetchone()
+    values = [item[f] for f in _FIELDS]
+    if row is None:
+        approval_id = conn.execute(
+            f"INSERT INTO approval (source_kind, source_id, {', '.join(_FIELDS)}) "
+            f"VALUES (?, ?, {', '.join('?' * len(_FIELDS))})",
+            (item["source_kind"], item["source_id"], *values)).lastrowid
+        changed = True
+    else:
+        approval_id, changed = row[0], row[1] != item["state"]
+        current = conn.execute(f"SELECT {', '.join(_FIELDS)} FROM approval WHERE id = ?", (approval_id,)).fetchone()
+        if tuple(current) == tuple(values):
+            return False
+        conn.execute(f"UPDATE approval SET {', '.join(f + ' = ?' for f in _FIELDS)} WHERE id = ?",
+                     (*values, approval_id))
+    if changed:
+        seq = conn.execute("SELECT COUNT(*) FROM approval_transition WHERE approval_id = ?", (approval_id,)).fetchone()[0]
+        conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "
+                     "VALUES (?, ?, ?, ?)",
+                     (approval_id, f"{seq + 1}:{item['state']}", item["state"], item["at"] if item["at"] is not None
+                      else now))
+    return changed
+
+
+def follow(conn: sqlite3.Connection, kind: str, ids, now: float | None = None) -> int:
+    """Dual-write: project these source rows right after a legacy write (same transaction, commit is the caller's).
+    Shadow data only: a failure here never blocks the legacy write. Returns the transitions appended."""
+    now = time.time() if now is None else now
+    conn.execute("SAVEPOINT approval_follow")
+    try:
+        n = sum(_apply(conn, item, now) for item in _source_items(conn, kind, ids))
+    except sqlite3.Error:  # e.g. an older schema without the ledger: shadow data must never block the source path
+        conn.execute("ROLLBACK TO approval_follow")
+        n = 0
+    conn.execute("RELEASE approval_follow")
+    return n
+
+
+def sync(conn: sqlite3.Connection, now: float, kind: str | None = None) -> int:
+    """Project every source row (or one kind). Idempotent: unchanged rows append nothing. Commit is the caller's.
+    Never deletes a ledger row, so history survives the source's own clean-up."""
+    return sum(_apply(conn, item, now) for item in _source_items(conn, kind))
+
+
+def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]:
+    """Shadow comparison: items whose ledger state differs from what the source shows now. Reads only.
+    A missing side is None. Remote rows the legacy clean-up deleted after REMOTE_RETENTION are not drift."""
+    now = time.time() if now is None else now
+    source = {(i["source_kind"], i["source_id"]): i["state"] for i in _source_items(conn)}
+    ledger = {(k, s): (state, created) for k, s, state, created in
+              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval")}
+    found = []
+    for key in sorted(source.keys() | ledger.keys()):
+        have, (want, created) = source.get(key), ledger.get(key, (None, None))
+        if have == want:
+            continue
+        if have is None and key[0] == REMOTE and created is not None and created < now - REMOTE_RETENTION:
+            continue
+        found.append({"source_kind": key[0], "source_id": key[1], "ledger_state": want, "source_state": have})
+    return found
+
+
+_ORDER = {s: i for i, s in enumerate(STATES)}
+_EN = {"승인 원장 비어 있음": "approval ledger is empty",
+       "원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):": "{n} items differ from their source (the ledger is not fixed):"}
+
+
+def items(conn: sqlite3.Connection) -> list[dict]:
+    cur = conn.execute("SELECT id, source_kind, source_id, subject, scope, risk, requested_by, created_at, shown_at, "
+                       "expires_at, state, decided_at, actor_ref, receipt_ref FROM approval")
+    names = [d[0] for d in cur.description]
+    rows = [dict(zip(names, r)) for r in cur.fetchall()]
+    return sorted(rows, key=lambda r: (_ORDER.get(r["state"], len(STATES)), -(r["created_at"] or 0)))
+
+
+def main(as_json: bool) -> None:
+    """`stoner approval [--json]`: the ledger and the current shadow differences. Never syncs or writes:
+    a report that re-projected first would always compare clean."""
+    import json
+    from stoner import i18n, store
+    t = i18n.translator(_EN)
+    conn = store.connect()
+    try:
+        listed, diff = items(conn), mismatches(conn)
+    finally:
+        conn.close()
+    if as_json:
+        print(json.dumps({"items": listed, "mismatches": diff}, ensure_ascii=False, indent=2))
+        return
+    if not listed:
+        print(t("승인 원장 비어 있음"))
+    for r in listed:
+        print(f"{r['source_kind']:<6} {r['source_id']:<16} {r['state']:<17} {r['subject'] or '-'}")
+    if diff:
+        print(t("원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):", n=len(diff)))
+        for m in diff:
+            print(f"  {m['source_kind']:<6} {m['source_id']:<16} {m['ledger_state'] or '-'} → {m['source_state'] or '-'}")

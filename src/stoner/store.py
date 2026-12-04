@@ -493,6 +493,32 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- 승인 읽기 모델 (approval.py, docs/design/m2.md). M2a: user_run·remote_ask 를 같은 상태 어휘로 투영한 표시·감사용 그림자.
+-- 이 표를 읽어 실행·응답·허용을 하는 곳은 없음 (권한은 listen 메모리와 원본 행 확인에만). 코드·명령·카드 글은 넣지 않음
+CREATE TABLE IF NOT EXISTS approval (
+    id              INTEGER PRIMARY KEY,
+    source_kind     TEXT NOT NULL,      -- run | remote
+    source_id       TEXT NOT NULL,      -- user_run.id | remote_ask.token (식별자일 뿐 권한 증표 아님)
+    subject         TEXT,
+    scope           TEXT,               -- 대상 digest
+    risk            TEXT,
+    requested_by    TEXT,
+    created_at      REAL,
+    shown_at        REAL,
+    expires_at      REAL,
+    state           TEXT NOT NULL,      -- requested|presented|approved|declined|expired|revoked|execution-unknown
+    decided_at      REAL,
+    actor_ref       TEXT,
+    receipt_ref     TEXT,
+    UNIQUE (source_kind, source_id)
+);
+CREATE TABLE IF NOT EXISTS approval_transition (
+    approval_id     INTEGER NOT NULL,
+    source_event_id TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    at              REAL NOT NULL,      -- 원본 시각 (없으면 기록한 시각)
+    UNIQUE (approval_id, source_event_id)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
@@ -652,6 +678,17 @@ def _backfill_assignments(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE assignment_backfill")
 
 
+def _import_approvals(conn: sqlite3.Connection) -> None:
+    """M2a 승인 읽기 모델 가져오기 (approval.sync). 원본 ID 마다 한 번, 다시 돌려도 같음. 그림자라 실패해도 막지 않음."""
+    from stoner import approval
+    conn.execute("SAVEPOINT approval_import")
+    try:
+        approval.sync(conn, time.time())
+    except Exception:  # noqa: BLE001 — shadow data must never block connect
+        conn.execute("ROLLBACK TO approval_import")
+    conn.execute("RELEASE approval_import")
+
+
 def connect(own_schema: bool = False) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
     그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함)."""
@@ -679,6 +716,7 @@ def connect(own_schema: bool = False) -> sqlite3.Connection:
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
         _backfill_assignments(conn)
+        _import_approvals(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (SCHEMA_CODE_TIME, repr(CODE_TIME)))

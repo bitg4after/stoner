@@ -6,6 +6,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Add the M2a approval read model: `approval` and append-only `approval_transition` tables project run requests and remote permission asks into one state vocabulary, imported once at upgrade and written alongside each legacy transition. `stoner approval [--json]` lists them with the current shadow differences and never syncs or writes. Ledger rows grant nothing; /pending, the run list and the task board are unchanged.
 - `stoner health [--date|--prev] [--format text|json]` reports one local-calendar week of handoff first acceptance, run expiry and execution failure, approval decision time and open age, reassignments, wake failures and guard prompts with raw counts; unrecorded history shows as unmeasured, and the weekly JSON/HTML report embeds the same result.
 - Add the task `assignment` table with a one-time verified epoch-1 backfill. `stoner task --json` shadows it as `assignment_conflicts` and `assignment_mismatches`; the board and handoffs are unchanged.
 - `send --to session:` accepts exact IDs of sessions waiting for their first hook. Abbreviations require at least eight characters and ambiguous prefixes show the matching IDs. `log --msg` warns about undelivered messages addressed to unknown sessions.
