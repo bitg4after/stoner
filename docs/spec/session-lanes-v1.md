@@ -54,7 +54,13 @@
 
 - 레인 workspace(`stoner-running`·`stoner-idle`·옛 `stoner-work`) 안 탭의 세션 (사용자가 그 안에서 직접 연 탭 포함)
 - 처음 자리 잡는 `--to new` 작업 세션 (`spawned_work`, `session_lane` 기록 없음). 한 번 자리 잡은 뒤 사용자가 다른 데로 옮기면 그 뒤로는 안 건드림
-- 지금 디스패처, `stoner-wait` 안 탭(waittab 이 맡음), 사용자 workspace 의 탭은 안 건드림
+- `stoner-wait` 안 탭: 기다리는 동안은 waittab 이 맡음. 기다리는 게 아닌 탭(손으로 넣음·기다림이 풀렸는데 남음·되돌리기 포기)은 누가 옮겼든 상태 레인으로 꺼냄. 단 아래면 그대로 (다음 회차에 다시)
+  - 대기가 열려 있거나 waittab 이 되돌리는 중 (`session_wait` 가 `waittab.PENDING_SQL` — 풀림 뒤 `restore_failures` 1~2). 되돌리기가 끝났거나(0) 포기한(3) 기록은 막지 않음
+  - 화면에 확인 창·선택지가 있거나 비어 있음 (hook 이 놓친 대기), 원격 승인(`remote_ask`)이 남음
+  - 유휴·완료로 보낼 탭인데 화면이 작업 중이거나, 턴이 끝나고 `lane_idle_after_sec` 이 안 지남 (질문 글 판단 전 — 꺼냈다가 바로 다시 들어오지 않게)
+  - 탭 주인 세션을 확정 못 함 (tty·`cmux_surface` 불일치, 한 탭에 여러 세션), 끝난 세션
+  - 옮기기 직전에 다시 확인해 상태가 바뀌었으면 그만둠. workspace 의 마지막 탭이면 빈 셸 탭을 먼저 더함
+- 지금 디스패처, 사용자 workspace(`stoner-dispatcher` 포함)의 탭은 안 건드림 → 손으로 둘 탭은 여기에
 - `session_lane(session_id, lane, at)`: 마지막으로 둔 상태 — 처음 자리 잡기·이름 표시를 한 번만 하려고 씀
 
 ### workspace 고정
@@ -140,14 +146,14 @@
 | 포커스 뺏김 | 이동·workspace 만들기·셸 탭 더하기 모두 `--focus false` (테스트로 고정) |
 | 보던 workspace 의 탭 목록이 한꺼번에 바뀜 | 선택된 workspace 에서는 한 회차에 하나만, 전체는 `lane_move_max` |
 | hook 지연 | 턴 끝 기록은 기존 UPDATE 에 열 하나. 옮기기는 감시기에서만 (선택 대기는 전처럼 async hook) |
-| hook 과 감시기가 같은 탭을 동시에 옮김 | 둘 다 `waittab.lock`. 감시기는 대기 중인 세션·`stoner-wait` 안 탭을 건너뜀 |
+| hook 과 감시기가 같은 탭을 동시에 옮김 | 둘 다 `waittab.lock`. 감시기는 대기 중인 세션·waittab 이 되돌릴 탭을 건너뜀 |
 | 질문 글 오판 | 다음 프롬프트에 풀림. `lane_ask_text off` |
 | 직접 연 세션이 유휴에 쌓임 | 이번엔 표시만 (자동 닫기 안 함) |
 | 감시기가 안 돎 | 선택 대기는 hook 이라 영향 없음, 다음 회차에 따라잡음. `stoner lanes` 로 확인 |
 
 ## 테스트
 
-- `tests/test_lanes.py`: 상태 우선순위 표, Esc 로 끊긴 턴, 타이머, hook 의 턴 끝 기록, **답한 탭이 원래 자리(stoner-work·stoner-idle) 대신 진행 중 레인으로 감** (이 변경 전 코드에서 실패하는 재현 테스트), 사용자 workspace 탭은 원래 자리로, `lane_tabs off`, herdr, 옛 workspace 이름 바꾸기·고정·셸 탭·`--focus false`, 진행 중 → 완료(✓) → 다시 진행 중, 보고 있는 탭·사용자 workspace 건너뜀, 처음 자리 잡기 한 번, `lane_move_max`, 질문 글 한 턴 한 번·못 읽으면 안 찍음, 할 일표 유휴
+- `tests/test_lanes.py`: 상태 우선순위 표, Esc 로 끊긴 턴, 타이머, hook 의 턴 끝 기록, **답한 탭이 원래 자리(stoner-work·stoner-idle) 대신 진행 중 레인으로 감** (이 변경 전 코드에서 실패하는 재현 테스트), 사용자 workspace 탭은 원래 자리로, `lane_tabs off`, herdr, 옛 workspace 이름 바꾸기·고정·셸 탭·`--focus false`, 진행 중 → 완료(✓) → 다시 진행 중, 보고 있는 탭·사용자 workspace 건너뜀, 처음 자리 잡기 한 번, `lane_move_max`, 질문 글 한 턴 한 번·못 읽으면 안 찍음, 할 일표 유휴, `stoner-wait` 안 기다리지 않는 탭(완료·handoff 진행 중·손으로 넣은 직접 연 세션·다시 진행 중)을 상태 레인으로 꺼냄 (이 변경 전 코드에서 실패), 꺼내면 안 되는 탭(확인 창·선택지·작업 중 화면·원격 승인·주인 불명·디스패처·보고 있음·되돌리는 중)
 - 판단층: `judge` 표 테스트 (DB 없이), Signals JSON 왕복, `JUDGE`·`ASKS` 교체, 모르는 결과는 유휴, 화면은 오래 조용한 열린 턴에서만 읽음
 - `tests/test_native_compare.py`: Rust·Python hook 의 `turn_ended_at` 기록 비교
 - 기존 `test_waittab.py` 의 원래 자리 되돌리기 테스트는 사용자 workspace(`내 작업`) 기준으로, 빈 대기 workspace 닫기는 `lane_tabs off` 로

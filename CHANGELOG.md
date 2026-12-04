@@ -44,6 +44,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 - `stoner top` puts message delivery and previews first and keeps the selection by ID on refresh. Events lists recent work changes first, with a system-event filter and links to work details. Memos shows state and kind, provides a state filter and body search, and shows approval sources and expiry in details.
+- The watchdog round now sorts every tab in `stoner-wait` that is not waiting, not only completed workers: a tab dropped there by hand, or one whose wait ended but stayed, moves to the lane for its state (running, idle or done) ([session-lanes](docs/spec/session-lanes-v1.md)). Tabs still waiting, tabs waittab is about to restore, tabs with a dialog, choice list or pending remote approval on screen, the dispatcher and the tab you are looking at stay; idle and done tabs wait until `lane_idle_after_sec` after the turn so a question turn is not pulled out and back in. Tabs you keep by hand belong in `stoner-dispatcher` or your own workspace, which lanes never touch
 - `wake_terminal` is now on by default: an idle session with no waiter is woken by typing the fixed notice into its cmux tab, herdr pane or Orca terminal (fixed text only; cmux refuses over a draft or dialog, herdr only for idle panes). An explicit `off` stays off. `stoner setup` and `stoner doctor` show that it is on and how to turn it off (`stoner config set wake_terminal off`). The session-not-responding alert suggests turning it back on only when it is off
 
 ### Fixed
