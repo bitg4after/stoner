@@ -6,6 +6,7 @@ store. Strict xfail tests record the M2b contract: a redacted event producer in 
 posted), verified answer, expiry, Codex-side resolution and disconnect, `Approvals` calls `publish(event)` with one
 transition of source kind `codex`, keyed to producer instance + thread + turn + request ID. `approval.record(conn,
 event)` writes it into the M2a ledger, idempotent per `event_id`. `_run_process` wires the publisher to the store.
+(Implemented in the M2b PR; the former strict xfail tests now pass with their assertions unchanged.)
 
 Decisions these tests fix (recommended options from the design):
 - `self.pending` stays authoritative. The producer publishes after the source acted: a decision is published only
@@ -34,7 +35,6 @@ from stoner import approval as approval_model
 from stoner import codex_telegram, store
 from tests.test_codex_telegram import CWD, Bot, approval, question
 
-M2B = pytest.mark.xfail(strict=True, reason="M2b managed Codex approval producer not implemented")
 COMMAND = "ls -la m2b-marker-dir"
 USER = "11"
 
@@ -159,7 +159,6 @@ def test_forged_codex_ledger_row_neither_answers_nor_blocks_a_request():
 
 # ---------- M2b: offer / answer / expiry ordering ----------
 
-@M2B
 def test_offer_publishes_presented_after_the_card_is_posted():
     h = Harness()
     h.offer()
@@ -177,7 +176,6 @@ def test_offer_publishes_presented_after_the_card_is_posted():
     assert event["expires_at"] - event["shown_at"] == pytest.approx(codex_telegram.TTL, abs=1)
 
 
-@M2B
 def test_event_times_are_wall_clock_and_a_fresh_card_survives_sync():
     """The card deadline runs on the bridge's monotonic clock (here 0), but the ledger is compared with wall time:
     shown_at/expires_at must be wall-clock, or a production sync would expire a card that can still be clicked."""
@@ -198,7 +196,6 @@ def test_event_times_are_wall_clock_and_a_fresh_card_survives_sync():
     conn.close()
 
 
-@M2B
 @pytest.mark.parametrize("choice, decision, state", [(0, "accept", "approved"), (1, "decline", "declined")])
 def test_verified_click_publishes_decision_after_the_answer_and_before_the_card_shows_it(choice, decision, state):
     h = Harness()
@@ -214,7 +211,6 @@ def test_verified_click_publishes_decision_after_the_answer_and_before_the_card_
     assert decided["event_id"] != h.events[0]["event_id"]
 
 
-@M2B
 @pytest.mark.parametrize("change", [
     {"private": False}, {"author_id": "90"}, {"thread_ref": "90"}, {"reply_to_ext": "11:90"},
     {"reply_text": "changed"}, {"markup": "[]"}, {"reply_by_bot": False}, {"callback_id": None},
@@ -227,7 +223,6 @@ def test_rejected_clicks_publish_nothing_beyond_the_offer(change):
     assert h.states() == ["presented"] and h.sent == []
 
 
-@M2B
 def test_replayed_click_publishes_one_decision():
     h = Harness()
     h.offer()
@@ -237,7 +232,6 @@ def test_replayed_click_publishes_one_decision():
     assert h.states() == ["presented", "approved"]
 
 
-@M2B
 def test_expiry_publishes_expired_after_the_refusal_and_a_late_click_adds_nothing():
     h = Harness()
     h.offer()
@@ -251,7 +245,6 @@ def test_expiry_publishes_expired_after_the_refusal_and_a_late_click_adds_nothin
     assert h.events[-1]["actor_ref"] is None  # nobody decided
 
 
-@M2B
 def test_codex_side_resolution_of_an_open_card_is_execution_unknown():
     """Resolved in Codex while the card is still open: decided elsewhere, outcome not observed. A resolution after
     our own answer adds nothing."""
@@ -268,7 +261,6 @@ def test_codex_side_resolution_of_an_open_card_is_execution_unknown():
     assert not h.app.click(h.bot.callback(card=0))
 
 
-@M2B
 def test_disconnect_reconciles_each_card_by_evidence():
     """Open card → expired (no answer was sent). Approved, command finished → stays approved (the receipt is not an
     approval state). Approved, no command result → execution-unknown. Declined, no command result → stays declined
@@ -290,7 +282,6 @@ def test_disconnect_reconciles_each_card_by_evidence():
                       {"id": 3, "result": {"decision": "decline"}}]
 
 
-@M2B
 def test_requests_without_a_card_and_questions_publish_nothing():
     h = Harness()
     h.offer(0, environmentId="remote")  # out of scope: auto-declined, no card
@@ -305,7 +296,6 @@ def test_requests_without_a_card_and_questions_publish_nothing():
     assert [f["id"] for f in h.sent] == [0, 1, 42]
 
 
-@M2B
 def test_source_ids_are_unique_per_producer_instance():
     """A replacement connection reuses App Server request IDs; its items must not merge with the previous one's."""
     first, second = Harness(), Harness()
@@ -316,7 +306,6 @@ def test_source_ids_are_unique_per_producer_instance():
     assert not second.app.click(first.bot.callback())
 
 
-@M2B
 def test_failing_publisher_never_blocks_the_answer_to_codex():
     h = Harness(failing_publish=True)
     h.offer(0)
@@ -340,7 +329,6 @@ def produced(click=True):
     return h, h.events
 
 
-@M2B
 def test_record_writes_codex_items_idempotently_without_secrets():
     h, events = produced()
     conn = store.connect()
@@ -357,7 +345,6 @@ def test_record_writes_codex_items_idempotently_without_secrets():
     conn.close()
 
 
-@M2B
 def test_late_presented_event_does_not_reopen_a_decided_item():
     _, events = produced()
     conn = store.connect()
@@ -369,7 +356,6 @@ def test_late_presented_event_does_not_reopen_a_decided_item():
     conn.close()
 
 
-@M2B
 def test_shadow_comparison_and_sync_leave_decided_codex_items_alone():
     """Codex items have no legacy table to compare with: they are not drift, and sync never rewrites them."""
     _, events = produced()
@@ -385,7 +371,6 @@ def test_shadow_comparison_and_sync_leave_decided_codex_items_alone():
     conn.close()
 
 
-@M2B
 def test_sync_expires_orphaned_presentations_only_after_their_deadline():
     """A producer killed without close() leaves a presented row. Past its deadline no answer can arrive: sync marks
     it expired as a visible catch-up. Before the deadline it stays presented."""
@@ -404,7 +389,6 @@ def test_sync_expires_orphaned_presentations_only_after_their_deadline():
     conn.close()
 
 
-@M2B
 def test_managed_turn_records_its_decision_in_the_ledger(tmp_path, monkeypatch, capsys):
     """End to end: `_run_process` wires the producer to the store; `stoner approval --json` then lists the item."""
     import sys
@@ -423,3 +407,167 @@ def test_managed_turn_records_its_decision_in_the_ledger(tmp_path, monkeypatch, 
     out = json.loads(capsys.readouterr().out)
     assert [(i["source_kind"], i["state"]) for i in out["items"]] == [("codex", "declined")]
     assert out["mismatches"] == []
+
+
+# ---------- M2b follow-up: ledger hardening ----------
+
+LEDGER_NOTE = "Approval ledger write failed"
+
+
+def bridge(publish, *, note=None, scope_key=None, clock=None):
+    bot, sent, clock = Bot(), [], clock if clock is not None else [0]
+    app = codex_telegram.Approvals(bot, USER, CWD, sent.append, lambda: clock[0],
+                                   note=note or (lambda _: None), publish=publish, scope_key=scope_key)
+    return app, bot, sent, clock
+
+
+def test_ledger_failures_note_once_per_bridge():
+    """Every publish fails (offer ×2, click, expiry, disconnect): the operator is told once, Codex gets every answer."""
+    notes = []
+
+    def fail(event):
+        raise RuntimeError("ledger unavailable")
+
+    app, bot, sent, clock = bridge(fail, note=notes.append)
+    app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+    app.offer(approval(1, command=COMMAND, itemId="item-1"), "thread", "turn")
+    assert app.click(bot.callback(card=0))
+    clock[0] = codex_telegram.TTL + 1
+    app.expire()
+    app.close()
+    assert sent == [{"id": 0, "result": {"decision": "accept"}}, {"id": 1, "result": {"decision": "decline"}}]
+    assert sum(LEDGER_NOTE in n for n in notes) == 1
+    # a new bridge (next managed turn) tells the operator again
+    later = []
+    app2, *_ = bridge(fail, note=later.append)
+    app2.offer(approval(0, command=COMMAND), "thread", "turn")
+    assert sum(LEDGER_NOTE in n for n in later) == 1
+
+
+def test_scope_digest_is_keyed_and_never_the_plain_hash():
+    """A plain sha256 of a short command is recoverable by hashing guesses; the scope is an HMAC under a key."""
+    import hashlib
+
+    def scope(key):
+        events = []
+        app, *_ = bridge(events.append, scope_key=key)
+        app.offer(approval(0, command="ls build"), "thread", "turn")
+        return events[0]["scope"]
+
+    key = b"k" * 32
+    assert scope(key) == scope(key)  # the same target groups under one install's key
+    assert scope(key) != scope(b"j" * 32)
+    assert scope(None) != scope(None)  # no install key: a per-connection key, still unguessable
+    assert scope(None).startswith("hmac-sha256-ephemeral:")  # and marked so nothing groups it with install digests
+    plain = hashlib.sha256(f"{CWD}\0ls build".encode()).hexdigest()
+    assert plain not in scope(key) and scope(key).startswith("hmac-sha256:")
+    assert scope(key) == approval_model.scope_digest(key, CWD, "ls build")
+
+
+def test_install_scope_key_is_created_once_and_kept_out_of_the_ledger(tmp_path, capsys):
+    conn = store.connect()
+    with conn:
+        key = approval_model.scope_key(conn)
+    conn.close()
+    conn = store.connect()
+    with conn:
+        assert approval_model.scope_key(conn) == key and len(key) == 32
+    conn.close()
+    from tests.test_codex_telegram import test_private_stdio_process_routes_a_mock_telegram_click as stdio
+    stdio(tmp_path, capsys)  # _run_process loads the install key for its bridge
+    conn = store.connect()
+    (row,) = ledger_rows(conn)
+    assert row["scope"] == approval_model.scope_digest(key, str(tmp_path.resolve()), "/usr/bin/true")
+    ledger = "\n".join(line for line in conn.iterdump() if line.startswith('INSERT INTO "approval'))
+    assert ledger
+    assert key.hex() not in ledger
+    conn.close()
+
+
+def test_locked_store_skips_the_ledger_write_quickly():
+    """Another writer holds the DB: each ledger write gives up after LEDGER_TIMEOUT instead of the 3 s default,
+    the answer and card edit go ahead, and the operator is told once."""
+    holder = store.connect()
+    holder.execute("BEGIN IMMEDIATE")
+    notes = []
+    try:
+        app, bot, sent, _ = bridge(codex_telegram.record_event, note=notes.append)
+        started = time.monotonic()
+        app.offer(approval(0, command=COMMAND), "thread", "turn")
+        assert app.click(bot.callback())
+        elapsed = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+    assert sent == [{"id": 0, "result": {"decision": "accept"}}]
+    assert bot.edits and bot.edits[-1][2].startswith("Approval sent")
+    assert elapsed < 4 * codex_telegram.LEDGER_TIMEOUT + 0.5  # two writes; the default timeout would take ≥ 6 s
+    assert sum(LEDGER_NOTE in n for n in notes) == 1
+    assert [e["state"] for e in app.backlog] == ["presented", "approved"]  # queued for the next chance, in order
+
+
+@pytest.mark.parametrize("choice, state", [(0, "approved"), (1, "declined")])
+def test_decision_made_while_locked_is_written_at_the_next_event_and_never_expires(choice, state):
+    """The DB is locked while the card is shown and decided. The next event (another card) writes the queue in
+    order, so the item ends as the decision, and a later sync past the deadline does not turn it into expired."""
+    holder = store.connect()
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        app, bot, sent, _ = bridge(codex_telegram.record_event)
+        app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+        assert app.click(bot.callback(choice=choice))
+    finally:
+        holder.rollback()
+        holder.close()
+    app.offer(approval(1, command=COMMAND, itemId="item-1"), "thread", "turn")
+    assert app.backlog == []
+    conn = store.connect()
+    first = f"{app.instance}:thread:turn:0"
+    assert ledger_states(conn, first) == ["presented", state]
+    with conn:
+        approval_model.sync(conn, time.time() + codex_telegram.TTL + 60)
+    assert {r["source_id"]: r["state"] for r in ledger_rows(conn)}[first] == state
+    assert [c["source_id"] for c in approval_model.caught_by_sync(conn)] == [f"{app.instance}:thread:turn:1"]
+    conn.close()
+    assert app.ledger_stats == {"events": 3, "deferred": 2, "failed_writes": 2, "dropped": 0}
+
+
+def test_close_drains_the_queue_and_records_the_counts_for_health():
+    """Still queued at the end of the turn: close() writes it with the longer final wait, and the turn's
+    counts go to an M6 observation (the codex missing-event rate for M2c)."""
+    from stoner import health
+
+    calls = []
+
+    def flaky(event):  # the short-wait publisher stays locked out for the whole turn
+        calls.append(event["state"])
+        raise RuntimeError("database is locked")
+
+    app, bot, sent, _ = bridge(flaky)
+    app.publish_final = codex_telegram.record_event_final
+    app.offer(approval(0, command=COMMAND, itemId="item-0"), "thread", "turn")
+    assert app.click(bot.callback())
+    assert [e["state"] for e in app.backlog] == ["presented", "approved"]
+    app.close()  # approved without a command result → execution-unknown, then the final drain
+    assert app.backlog == [] and calls == ["presented", "presented", "presented"]
+    conn = store.connect()
+    assert ledger_states(conn, f"{app.instance}:thread:turn:0") == ["presented", "approved", "execution-unknown"]
+    conn.close()
+    codex_telegram.record_ledger_health(app)
+    conn = store.connect()
+    rows = [json.loads(p) for (p,) in conn.execute("SELECT payload FROM event_log WHERE kind = ?",
+                                                   (health.APPROVAL_LEDGER_WRITE,))]
+    conn.close()
+    assert rows == [{"id": app.instance, "producer": "codex", "events": 3, "deferred": 3, "failed_writes": 3,
+                     "dropped": 0}]
+
+
+def test_events_still_queued_at_close_count_as_dropped():
+    def fail(event):
+        raise RuntimeError("database is locked")
+
+    app, bot, *_ = bridge(fail)
+    app.offer(approval(0, command=COMMAND), "thread", "turn")
+    app.close()  # open card → expired, both events fail
+    assert app.backlog == []
+    assert app.ledger_stats == {"events": 2, "deferred": 2, "failed_writes": 3, "dropped": 2}
