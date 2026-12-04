@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- `send --to session:` requires a recorded recipient and shows matching IDs for ambiguous prefixes. `log --msg` warns about undelivered messages addressed to unknown sessions.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added

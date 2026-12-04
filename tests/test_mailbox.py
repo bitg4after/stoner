@@ -180,19 +180,21 @@ def test_session_prefix_ambiguous_is_rejected(env):
     _register(FULL)
     _register(FULL[:8] + "-0000-0000-0000-000000000000")
     conn = store.connect()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         send(conn, to_type="session", to_value=FULL[:8])
+    assert FULL in str(exc.value) and FULL[:8] + "-0000-0000-0000-000000000000" in str(exc.value)
 
 
-def test_session_target_rejects_unknown_short_ref_but_keeps_full_ids(env):
+def test_session_target_rejects_unregistered_ids(env):
     _register(FULL)
     conn = store.connect()
+    assert mailbox.session_target(conn, FULL[:4]) == FULL
     assert mailbox.session_target(conn, FULL[:12]) == FULL
     assert mailbox.session_target(conn, "s1") == "s1"
     with pytest.raises(ValueError):
         mailbox.session_target(conn, "deadbeef")
-    unknown = "0" * 36  # 아직 hook 이 안 돈 세션일 수 있는 전체 길이 ID 는 통과
-    assert mailbox.session_target(conn, unknown) == unknown
+    with pytest.raises(ValueError):
+        mailbox.session_target(conn, "0" * 36)
 
 
 def test_via_dispatcher_expands_and_rejects(env):

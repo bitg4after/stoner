@@ -18,6 +18,7 @@ _EN = {
     "만료 {when}": "expires {when}", "만료됨 {when}": "expired {when}",
     "채널에서 받음: {channel} {ext} ({when})": "received from channel: {channel} {ext} ({when})",
     "답장 대상: #{id}": "reply to: #{id}",
+    "경고: 받는 이 0명": "warning: zero recipients",
     "받는 세션": "recipient",
     "살아 있음": "alive", "종료됨": "ended", "기록 없는 세션": "unknown session",
     "{new} 로 이어짐": "continued in {new}",
@@ -192,6 +193,8 @@ def message(conn: sqlite3.Connection, ref: str, now: float, live=None) -> str | 
         mine = [d for d in deliveries if d[0] == sid]
         if mine:
             lines += [f"  {t('배달')}  " + delivered(*d[1:]) for d in mine]
+        elif not s and not deliveries:
+            lines.append("  " + t("경고: 받는 이 0명"))
         elif store.resolve_session(conn, m.sender) == sid:
             lines.append(f"  {t('배달')}  " + t("보낸 세션 자신에게는 전달 안 함"))
         elif expires and expires <= now:

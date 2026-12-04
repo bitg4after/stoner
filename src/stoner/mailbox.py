@@ -33,8 +33,8 @@ _EN = {"to_value 필요": "to_value required",
        "[경유 요청 → {to}{reply}]": "[relay request → {to}{reply}]",
        " · 답장 #{id}": " · reply #{id}",
        "첨부: {paths}": "attachments: {paths}",
-       "받는 세션 {ref} 을 찾을 수 없음 — 전체 세션 ID (36자) 로 보낼 것":
-           "no recorded session {ref} — send to the full session ID (36 chars)",
+       "받는 세션 {ref} 을 찾을 수 없음 — stoner who 로 ID 확인":
+           "no recorded session {ref} — check the ID with stoner who",
        "dispatcher 경유: {to} → role:dispatcher (중계가 요약해 전달)":
            "via dispatcher: {to} → role:dispatcher (the dispatcher summarizes and forwards)",
        "길다: {n}자 (> {max}) — 결론·변경 파일·필요한 승인만, 긴 근거는 파일로 남기고 경로만":
@@ -83,8 +83,8 @@ def via_dispatcher(conn, sender: str, to_type: str, to_value: str | None, body: 
     """CLI·MCP send 용. 작업 세션이 채널·사람·다른 세션으로 보내면 role:dispatcher 로 바꾸고 원래 받는 곳을 머리줄에 남김.
     예외: dispatcher 가 없음(listen 을 안 쓰는 환경), 설정 off, 발신자가 세션이 아님(user·stoner 내부), dispatcher 본인, 받는 곳이 dispatcher·역할·자기 자신,
     사용자가 채널에서 이 세션에 바로 보낸 말에 대한 답장. 본문이 길면 경고만 붙임."""
-    if to_type == "session" and to_value:
-        to_value = session_target(conn, to_value)
+    if to_type == "session":
+        to_value = session_target(conn, to_value or "")
     notes = []
     limit = int(store.get_setting(conn, WARN_SETTING, str(WARN_DEFAULT)) or 0)
     if limit and len(body) > limit:
@@ -131,11 +131,10 @@ GUARD_DELIVERY_SQL = "({agent} = 'claude' OR NOT EXISTS (SELECT 1 FROM message_g
 
 
 def session_target(conn, ref: str) -> str:
-    """CLI·MCP 로 받은 세션 주소를 전체 ID 로. 기록에 없는 짧은 값(앞부분 오타·다른 머신 ID 조각)은 거부:
-    그대로 저장하면 오류 없이 아무 세션에도 전달되지 않음. 기록에 없는 전체 길이 ID 는 아직 hook 이 안 돈 세션일 수 있어 허용."""
-    full = store.expand_session(conn, ref)
-    if len(full) < store.SESSION_ID_LEN and not store.session_exists(conn, full):
-        raise ValueError(t("받는 세션 {ref} 을 찾을 수 없음 — 전체 세션 ID (36자) 로 보낼 것", ref=ref))
+    """Resolve an explicitly addressed session before routing or storing the message."""
+    full = store.expand_session(conn, ref, min_prefix=1)
+    if not store.session_exists(conn, full):
+        raise ValueError(t("받는 세션 {ref} 을 찾을 수 없음 — stoner who 로 ID 확인", ref=ref))
     return full
 
 
