@@ -8,6 +8,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `send --to session:` accepts exact IDs of sessions waiting for their first hook. Abbreviations require at least eight characters and ambiguous prefixes show the matching IDs. `log --msg` warns about undelivered messages addressed to unknown sessions.
 
+- Distinguish command names in search patterns and literal heredocs from guarded Stoner invocations.
+
+- Add labeled guard fixtures and recognize table metadata, status and basic log lookups in guarded sessions.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
