@@ -1,7 +1,14 @@
-"""Run one Codex App Server turn with Telegram approvals and choice questions."""
+"""Run one Codex App Server turn with Telegram approvals and choice questions.
 
-from dataclasses import dataclass
+M2b (docs/design/m2.md): `Approvals` also produces redacted approval events (`publish`) for the display-only ledger
+in approval.py. `self.pending` stays the only authority; an event is published after the source acted (card posted,
+answer sent to the App Server, refusal sent) and before the card shows a decision. Questions and requests declined
+without a card publish nothing. A failing publisher never blocks the answer to Codex.
+"""
+
+from dataclasses import dataclass, replace
 import getpass
+import hashlib
 import json
 from pathlib import Path
 from queue import Empty, Queue
@@ -11,7 +18,7 @@ import shutil
 import subprocess
 import sys
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time as wall_time
 from unicodedata import normalize
 import warnings
 
@@ -64,6 +71,9 @@ class Card:
     item_id: str
     question_id: str | None = None
     labels: tuple[str, ...] = ()
+    # M2b ledger event base (approval cards only): IDs, redacted subject/scope and wall-clock times. Never the token.
+    ledger: dict | None = None
+    decision: str | None = None  # the answer sent to the App Server, once responded
 
 
 COMMAND_RESULTS = {
@@ -139,16 +149,44 @@ def question_preview(params, thread, turn):
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
-    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None):
+    def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, publish=None):
         self.channel = channel
         self.user = user
         self.cwd = cwd
         self.send = send
         self.clock = clock
         self.note = note
+        self.publish = publish
+        # Producer instance: a replacement connection reuses App Server request IDs, so ledger items key on it too.
+        self.instance = secrets.token_hex(8)
+        self._publish_failed = False
         self.pending: dict[str, Card] = {}
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
+
+    def _ledger_base(self, request_id, thread, turn, command):
+        shown = wall_time()  # wall clock: the ledger is compared with time.time(), not the monotonic card deadline
+        return {"source_kind": "codex", "source_id": f"{self.instance}:{thread}:{turn}:{request_id}",
+                "subject": "command",
+                "scope": "sha256:" + hashlib.sha256(f"{self.cwd}\0{command}".encode()).hexdigest(),
+                "risk": None, "requested_by": thread, "created_at": shown, "shown_at": shown,
+                "expires_at": shown + TTL}
+
+    def _publish(self, card, state, *, decided=False):
+        """Shadow write of one transition. Display only: any failure is swallowed and never blocks the source."""
+        if self.publish is None or card.ledger is None:
+            return
+        at = wall_time()
+        event = {**card.ledger, "event_id": f"{card.ledger['source_id']}#{state}", "state": state, "at": at,
+                 "decided_at": at if decided else None,
+                 "actor_ref": f"telegram:{self.user}" if decided else None,
+                 "receipt_ref": card.message_id if decided else None}
+        try:
+            self.publish(event)
+        except Exception:  # noqa: BLE001 — the ledger is a shadow; the answer to Codex already went out
+            if not self._publish_failed:
+                self._publish_failed = True
+                self.note("Approval ledger write failed. Telegram approvals continue; `stoner approval` may lag.")
 
     def offer(self, request, thread, turn):
         request_id = request["id"]
@@ -172,7 +210,10 @@ class Approvals:
             self._answer(request_id, negative)
             return
         message_id, deadline = posted
-        self.pending[token] = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"])
+        card = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"],
+                    ledger=self._ledger_base(request_id, thread, turn, params["command"]))
+        self.pending[token] = card
+        self._publish(card, "presented")
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _post(self, text, buttons):
@@ -272,8 +313,11 @@ class Approvals:
         if decision not in ("accept", card.negative):
             return False
         del self.pending[token]
+        card = replace(card, decision=decision)
         self.responded[card.request_id] = card
         self._answer(card.request_id, decision)
+        # recorded after the App Server has the answer, before the card shows it
+        self._publish(card, "approved" if decision == "accept" else "declined", decided=True)
         verb = {"accept": "Approval", "cancel": "Cancellation", "decline": "Decline"}[decision]
         self._edit(card, f"{verb} sent · awaiting command result")
         return True
@@ -289,6 +333,7 @@ class Approvals:
         for token, card in list(self.pending.items()):
             if card.request_id == request_id:
                 del self.pending[token]
+                self._publish(card, "execution-unknown")  # decided elsewhere; neither decision nor outcome observed
                 self._edit(card, "Request closed in Codex")
         card = self.responded.get(request_id)
         if card is not None and card.question_id is not None:
@@ -303,10 +348,15 @@ class Approvals:
                 self._edit(card, label)
 
     def close(self):
+        # Reconcile by evidence: an open card was never answered (expired); an approval with no command result is
+        # execution-unknown; a decline ran nothing and stays declined.
         for card in self.pending.values():
+            self._publish(card, "expired")
             self._edit(card, "Request closed")
         self.pending.clear()
         for card in self.responded.values():
+            if card.decision == "accept":
+                self._publish(card, "execution-unknown")
             self._edit(card, "Question closed" if card.question_id is not None else "Final command result unavailable")
         self.responded.clear()
 
@@ -324,6 +374,7 @@ class Approvals:
                     self.responded[card.request_id] = card
                     self._answer(card.request_id, card.negative)
                     del self.responded[card.request_id]
+                    self._publish(card, "expired")
                     self._edit(card, "⌛ Approval expired")
                     self.note("Telegram approval expired. Codex was sent a refusal.")
 
@@ -432,6 +483,17 @@ def _run_turn(approvals, prompt, read, output, *, plan):
             return 0
 
 
+def record_event(event):
+    """M2b publisher: write one producer event into the display-only approval ledger (its own short transaction)."""
+    from stoner import approval, store
+    conn = store.connect()
+    try:
+        with conn:
+            approval.record(conn, event)
+    finally:
+        conn.close()
+
+
 def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
     events = Queue()
     stopped = Event()
@@ -475,7 +537,8 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
         Thread(target=rpc_frames, args=(server.stdout,), daemon=True).start()
         Thread(target=callbacks, daemon=True).start()
         try:
-            return run_turn(Approvals(channel, user, cwd, send, note=operator_note), prompt, read, print, plan=plan)
+            approvals = Approvals(channel, user, cwd, send, note=operator_note, publish=record_event)
+            return run_turn(approvals, prompt, read, print, plan=plan)
         finally:
             stopped.set()
             if server.poll() is None:

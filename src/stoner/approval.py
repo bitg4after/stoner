@@ -12,9 +12,14 @@ table to run, answer or grant anything, so a forged or deleted row changes nothi
 Codes, commands, card text and channel content stay with their owners: the ledger keeps a short subject, a
 target digest, times and the source's actor and receipt references.
 
-Only permission asks are approvals. AskUserQuestion choices/questions and Codex status-only notices
-(`remote.CODEX_WORKER`, M2b) are left out. M2c (inbox switch-over) changes presentation; until then the
+Only permission asks are approvals. AskUserQuestion choices/questions and unmanaged Codex status-only notices
+(`remote.CODEX_WORKER`) are left out. M2c (inbox switch-over) changes presentation; until then the
 /pending, run list and task board read the legacy tables as before.
+
+M2b: the managed Codex bridge (codex_telegram.Approvals) has no legacy table. It publishes redacted events
+(offer, verified decision, expiry, Codex-side resolution, disconnect) that `record` writes as source kind `codex`,
+idempotent per event_id. Its items are never drift in `mismatches`; `sync` only expires a presented codex item
+past its deadline (a producer killed before close()), as a visible catch-up in caught_by_sync.
 
 Rollback: the change is additive. A pre-M2a binary reads the upgraded ledger as-is and ignores both tables.
 To remove them, run DROP_SQL or restore the pre-upgrade backup; the next newer binary imports the same rows again.
@@ -30,7 +35,7 @@ DELETE FROM setting WHERE key = 'schema_code_time';
 PRAGMA user_version = 0;
 """
 
-RUN, REMOTE = "run", "remote"
+RUN, REMOTE, CODEX = "run", "remote", "codex"
 REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
 EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
 STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
@@ -175,8 +180,64 @@ def catch_up(conn: sqlite3.Connection, kind: str, ids, now: float) -> int:
 
 def sync(conn: sqlite3.Connection, now: float, kind: str | None = None, ids=None, origin: str = "sync") -> int:
     """Project every source row (or one kind, or these IDs). Idempotent: unchanged rows append nothing.
-    Commit is the caller's. Never deletes a ledger row, so history survives the source's own clean-up."""
-    return sum(_apply(conn, item, now, origin) for item in _source_items(conn, kind, ids))
+    Commit is the caller's. Never deletes a ledger row, so history survives the source's own clean-up.
+    Codex items have no source table: only an open one past its deadline is closed as expired."""
+    n = sum(_apply(conn, item, now, origin) for item in _source_items(conn, kind, ids))
+    if kind in (None, CODEX):
+        n += _expire_codex(conn, now, origin, ids)
+    return n
+
+
+_OPEN = (REQUESTED, PRESENTED)
+
+
+def _expire_codex(conn, now: float, origin: str, ids=None) -> int:
+    """A producer that died without close() leaves open codex items. Past the deadline no answer can arrive."""
+    rows = conn.execute("SELECT id, source_id, expires_at FROM approval WHERE source_kind = ? AND state IN (?, ?) "
+                        "AND expires_at IS NOT NULL AND expires_at <= ?", (CODEX, *_OPEN, now)).fetchall()
+    wanted = None if ids is None else {str(i) for i in ids}
+    n = 0
+    for approval_id, source_id, expires in rows:
+        if wanted is not None and source_id not in wanted:
+            continue
+        conn.execute("UPDATE approval SET state = ? WHERE id = ?", (EXPIRED, approval_id))
+        conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "
+                     "VALUES (?, ?, ?, ?)",
+                     (approval_id, f"{origin + ':' if origin else ''}{source_id}#{EXPIRED}", EXPIRED, expires))
+        n += 1
+    return n
+
+
+def record(conn: sqlite3.Connection, event: dict) -> bool:
+    """M2b: write one managed Codex producer event (codex_telegram.Approvals). Commit is the caller's.
+    Idempotent per event_id: returns False for an event already recorded. A late open event (presented after the
+    decision) is kept as history but never reopens a decided item. The row is display only and grants nothing."""
+    if event.get("source_kind") != CODEX or event.get("state") not in STATES or not event.get("event_id"):
+        raise ValueError("not a codex approval event")
+    source_id, state, event_id = event["source_id"], event["state"], event["event_id"]
+    row = conn.execute("SELECT id, state FROM approval WHERE source_kind = ? AND source_id = ?",
+                       (CODEX, source_id)).fetchone()
+    values = {f: event.get(f) for f in _FIELDS}
+    if row is None:
+        approval_id = conn.execute(
+            f"INSERT INTO approval (source_kind, source_id, {', '.join(_FIELDS)}) "
+            f"VALUES (?, ?, {', '.join('?' * len(_FIELDS))})",
+            (CODEX, source_id, *values.values())).lastrowid
+    else:
+        approval_id, current = row
+        if conn.execute("SELECT 1 FROM approval_transition WHERE approval_id = ? AND source_event_id = ?",
+                        (approval_id, event_id)).fetchone():
+            return False
+        if state in _OPEN and current not in _OPEN:
+            values["state"] = current  # a late offer: keep the decision, fill only what is missing
+            for f in ("decided_at", "actor_ref", "receipt_ref"):
+                values[f] = None
+        # COALESCE keeps what an earlier event set when this one leaves a field empty
+        conn.execute(f"UPDATE approval SET {', '.join(f'{f} = COALESCE(?, {f})' for f in _FIELDS)} WHERE id = ?",
+                     (*values.values(), approval_id))
+    conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "
+                 "VALUES (?, ?, ?, ?)", (approval_id, event_id, state, event.get("at") or time.time()))
+    return True
 
 
 def caught_by_sync(conn: sqlite3.Connection) -> list[dict]:
@@ -192,8 +253,10 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
     is not drift; one still open in the ledger is (its closing write was missed)."""
     now = time.time() if now is None else now
     source = {(i["source_kind"], i["source_id"]): i["state"] for i in _source_items(conn)}
+    # codex items (M2b) have no legacy source to compare with
     ledger = {(k, s): (state, created) for k, s, state, created in
-              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval")}
+              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval WHERE source_kind != ?",
+                           (CODEX,))}
     found = []
     for key in sorted(source.keys() | ledger.keys()):
         have, (want, created) = source.get(key), ledger.get(key, (None, None))

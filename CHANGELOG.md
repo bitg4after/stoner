@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- M2b: `stoner codex-telegram` now records its approval cards in the approval ledger as source kind `codex` (card shown, Telegram decision, expiry, closed in Codex, disconnect). A decision is recorded after Codex has the answer and before the card shows it; ledger writes are shadow-only and never block the answer. Rows keep a short subject, a target digest and wall-clock times, never the command text or button nonce, and grant nothing. Questions and requests declined without a card are not recorded. A card left open by a killed bridge is marked expired by the next sync after its deadline and shown as a catch-up. Codex items are not reported as `stoner approval` mismatches; /pending, the run list and the task board are unchanged.
+
 - Add the read-only `stoner who [--tag <tag>]` command. It prints the same live-session list as the MCP `who` tool, so the send error, guard hint and dispatcher principles that already point to `stoner who` now name a real command. The guard keeps allowing it without a prompt.
 
 - The wake notice for a handoff now also says to start the work in the same turn once it is accepted. When a Codex session accepts a handoff and ends that turn with the handoff still `accepted` and no message to the sender, the sender gets one automatic reply on that handoff saying the work may not have started (#244).
