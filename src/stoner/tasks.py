@@ -198,7 +198,7 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
         sets.extend(["title = ?", "title_origin = 'manual'"])
         vals.append(_one_line(title, TITLE_MAX))
     conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", (*vals, task.id))
-    if owner and task.owner and owner != task.owner:
+    if owner and task.owner and owner != store.resolve_session(conn, task.owner):
         _owner_changed(conn, task.id, task.owner, owner, now)
     return get(conn, task.id)
 

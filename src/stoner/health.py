@@ -33,7 +33,8 @@ _EN = {
     " (가장 오래 {s})": " (oldest {s})",
     "담당 변경  {n}{cov}": "reassign  {n}{cov}",
     "깨우기    실패 {f}{cov}": "wake      failed {f}{cov}",
-    "guard     확인창 {p} · 오탐 표시 {fp}{cov}": "guard     prompts {p} · false-positive labels {fp}{cov}",
+    "guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}":
+        "guard     prompts {p} · false-positive labels {fp} (labeling command is a follow-up){cov}",
     "측정 안 됨": "unmeasured", " · {date} 부터 계측": " · instrumented since {date}",
     "중앙값 {med} · 최대 {max} (표본 {n})": "median {med} · max {max} (n={n})", "표본 없음": "no samples",
 }
@@ -66,7 +67,7 @@ def observe(conn: sqlite3.Connection, kind: str, payload: dict, now: float, sour
 
 
 def mark_started(conn: sqlite3.Connection, now: float) -> None:
-    """이 DB 에서 계측을 켠 시각 (첫 관측과 별개). 스키마를 맞출 때 한 번 부름 — 지표마다 처음 한 줄만 남김."""
+    """이 DB 에서 계측을 켠 시각 (첫 관측과 별개). ensure_started 가 DB 마다 한 번 부름 — 지표마다 처음 한 줄만 남김."""
     for metric in METRICS:
         try:
             if not conn.execute("SELECT 1 FROM event_log WHERE kind = ? AND json_extract(payload, '$.metric') = ? "
@@ -74,6 +75,21 @@ def mark_started(conn: sqlite3.Connection, now: float) -> None:
                 observe(conn, STARTED, {"id": f"{metric}:v1", "metric": metric}, now, source="schema")
         except sqlite3.Error:
             return
+
+
+STARTED_SETTING = "health_v1_started"
+
+
+def ensure_started(conn: sqlite3.Connection, now: float) -> None:
+    """연결할 때마다 부름: setting 한 줄(기본 키)만 보고, 없을 때 한 번 계측 시작 표시를 남김. 실패해도 연결은 그대로."""
+    try:
+        if conn.execute("SELECT 1 FROM setting WHERE key = ?", (STARTED_SETTING,)).fetchone():
+            return
+        with conn:
+            mark_started(conn, now)
+            conn.execute("INSERT OR IGNORE INTO setting (key, value) VALUES (?, ?)", (STARTED_SETTING, repr(now)))
+    except sqlite3.Error:
+        pass
 
 
 # ---------- 읽기 ----------
@@ -225,7 +241,7 @@ def render_text(data: dict) -> str:
     w = data["wake"]
     lines.append(t("깨우기    실패 {f}{cov}", f=_frac(w["failed"], w["attempts"]), cov=_cov(w)))
     g = data["guard"]
-    lines.append(t("guard     확인창 {p} · 오탐 표시 {fp}{cov}", p=str(g["prompts"]), fp=str(g["false_positives"]),
+    lines.append(t("guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}", p=str(g["prompts"]), fp=str(g["false_positives"]),
                    cov=_cov(g)))
     return "\n".join(lines) + "\n"
 

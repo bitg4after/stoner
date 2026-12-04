@@ -64,6 +64,7 @@ _EN = {
     "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
         "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
     "요약 실패 → 요약 없이 냄": "summary failed → report sent without it",
+    "건강 지표": "health",
 }
 t = i18n.translator(_EN)
 CLEANUP = {"worktree_gc", "worktree_removed"}
@@ -948,6 +949,15 @@ def _checks(data: dict, items: list) -> str:
     return f'<div class="alert" role="note">{"".join(parts)}</div>' if parts else ""
 
 
+def _health_html(data: dict) -> str:
+    """주간 report 의 stoner health 결과 (같은 함수·같은 구간). 없으면 안 보임."""
+    if not data.get("health"):
+        return ""
+    from stoner import health
+    return (f'<details class="health"><summary><b>{html.escape(t("건강 지표"))}</b></summary>'
+            f'<pre>{html.escape(health.render_text(data["health"]))}</pre></details>')
+
+
 def render_work_html(data: dict) -> str:
     """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 목표·태그별 목록으로 표시."""
     e = html.escape
@@ -1009,6 +1019,7 @@ def render_work_html(data: dict) -> str:
 {_checks(data, items)}
 <div>{views}</div>
 {"".join(blocks)}
+{_health_html(data)}
 <p class="foot">{e(t("{gen} 생성 · 커밋 {c} · PR 머지 {m} · 티켓 {n}", gen=gen, c=c["commits"], m=c["merged"], n=c["tickets"]))}
 {e(t(" · 요약 문장은 summarizer 가 작성")) if data.get("summary") else ""}{e(t(" · 색 {name}", name=data["palette"]["name"])) if data.get("palette") else ""}</p>
 </main><script>{WORK_JS}</script></body></html>
