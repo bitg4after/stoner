@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- Preview eligible finished background worker tabs with `stoner close --stale`.
+
 ## [0.1.2] - 2026-12-04
 
 ### Added
