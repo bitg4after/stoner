@@ -29,7 +29,6 @@ NOW = 1_800_000_000.0
 SECRET = "sk-live-M2A-SECRET-0042"
 WORKER = "aaaaaaaa-1111-2222-3333-444444444444"
 CODEX = "bbbbbbbb-1111-2222-3333-444444444444"
-M2A = pytest.mark.xfail(strict=True, reason="M2a approval read model is not implemented")
 
 # (id, state, approved_by, approved_at) of legacy user_run rows
 RUNS = [
@@ -221,7 +220,6 @@ def test_reading_views_leaves_source_rows_and_columns_untouched(ledger):
 
 # ---------- M2a: storage and migration ----------
 
-@M2A
 def test_fresh_install_has_empty_ledger_with_unique_source_and_event_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("STONER_DB", str(tmp_path / "fresh.sqlite"))
     conn = store.connect()
@@ -237,7 +235,6 @@ def test_fresh_install_has_empty_ledger_with_unique_source_and_event_keys(tmp_pa
     assert ["approval_id", "source_event_id"] in t_uniques
 
 
-@M2A
 def test_upgrade_imports_each_run_and_remote_once_with_native_source_id(ledger):
     with ledger:
         add_non_approvals(ledger)
@@ -250,7 +247,6 @@ def test_upgrade_imports_each_run_and_remote_once_with_native_source_id(ledger):
     assert set(approvals(conn)) == set(rows) and len(transitions(conn)) == count
 
 
-@M2A
 def test_upgrade_leaves_legacy_rows_and_presentation_unchanged(ledger):
     before, shown = sources(ledger), views(ledger)
     conn = rerun_migration(ledger)
@@ -261,14 +257,12 @@ def test_upgrade_leaves_legacy_rows_and_presentation_unchanged(ledger):
 
 # ---------- M2a: state vocabulary and evidence ----------
 
-@M2A
 def test_run_states_map_to_shared_vocabulary(ledger):
     rows = approvals(rerun_migration(ledger))
     assert {sid: rows[("run", sid)]["state"] for sid in RUN_STATES} == RUN_STATES
     assert {r["state"] for r in rows.values()} <= STATE_VOCABULARY
 
 
-@M2A
 def test_remote_states_map_to_shared_vocabulary(ledger):
     rows = approvals(rerun_migration(ledger))
     assert {tok: rows[("remote", tok)]["state"] for tok in REMOTE_STATES} == REMOTE_STATES
@@ -278,7 +272,6 @@ def test_remote_states_map_to_shared_vocabulary(ledger):
     assert {tok: rows[("remote", tok)]["actor_ref"] for tok in REMOTE_STATES} == dict.fromkeys(REMOTE_STATES)
 
 
-@M2A
 def test_consent_is_never_inferred_from_execution_or_closed_status(ledger):
     rows = approvals(rerun_migration(ledger))
     for key in (("run", "run-noactor"), ("remote", "tok-danger")):
@@ -286,7 +279,6 @@ def test_consent_is_never_inferred_from_execution_or_closed_status(ledger):
         assert rows[key]["actor_ref"] is None and rows[key]["decided_at"] is None, key
 
 
-@M2A
 def test_actor_and_deadlines_come_from_the_source_row(ledger):
     rows = approvals(rerun_migration(ledger))
     done = rows[("run", "run-done")]
@@ -299,7 +291,6 @@ def test_actor_and_deadlines_come_from_the_source_row(ledger):
         assert (item["created_at"], item["expires_at"], item["requested_by"]) == src
 
 
-@M2A
 def test_ledger_keeps_no_codes_commands_or_card_text(ledger):
     conn = rerun_migration(ledger)
     approvals(conn)
@@ -307,7 +298,6 @@ def test_ledger_keeps_no_codes_commands_or_card_text(ledger):
     assert SECRET not in text and "deploy --token" not in text
 
 
-@M2A
 def test_codex_notices_and_question_answers_are_not_projected(ledger):
     """Codex status-only remote_ask rows (mode codex-worker, M2b) and AskUserQuestion choice/question rows are not
     approvals; neither import nor sync puts them in the ledger, whatever their state or answer."""
@@ -328,7 +318,6 @@ def test_codex_notices_and_question_answers_are_not_projected(ledger):
 
 # ---------- M2a: projection and append-only history ----------
 
-@M2A
 def test_sync_is_idempotent_and_appends_one_transition_per_source_change(ledger):
     from stoner import approval
     with ledger:
@@ -346,7 +335,6 @@ def test_sync_is_idempotent_and_appends_one_transition_per_source_change(ledger)
     assert approvals(ledger)[("run", "run-ann")]["state"] == "expired"
 
 
-@M2A
 def test_new_source_rows_are_projected_once(ledger):
     from stoner import approval
     with ledger:
@@ -362,7 +350,6 @@ def test_new_source_rows_are_projected_once(ledger):
 
 # ---------- M2a: shadow comparison ----------
 
-@M2A
 def test_shadow_comparison_is_clean_after_sync(ledger):
     from stoner import approval
     with ledger:
@@ -370,7 +357,6 @@ def test_shadow_comparison_is_clean_after_sync(ledger):
     assert approval.mismatches(ledger) == []
 
 
-@M2A
 def test_shadow_comparison_reports_drift_and_fixes_nothing(ledger):
     from stoner import approval
     with ledger:
@@ -387,7 +373,6 @@ def test_shadow_comparison_reports_drift_and_fixes_nothing(ledger):
     assert sources(ledger) == before and approvals(ledger) == ledger_before
 
 
-@M2A
 def test_approval_cli_reports_without_syncing_and_writes_nothing(ledger, monkeypatch, capsys):
     """`stoner approval --json` shows the ledger and the current shadow differences as they are. It never syncs:
     a CLI that re-projected first would always report an empty comparison, leaving M2c nothing to compare."""
@@ -424,7 +409,6 @@ def ledger_states(conn, kind, source_id) -> list[str]:
         "SELECT * FROM approval_transition WHERE approval_id = ? ORDER BY rowid", (item["id"],))]
 
 
-@M2A
 def test_run_path_writes_ledger_at_each_legacy_transition(env):  # noqa: F811 (fixture)
     run_id = register(env, script(env))
     assert approvals(env.conn)[("run", run_id)]["state"] == "requested"
@@ -465,7 +449,6 @@ class _ButtonChannel:
         pass
 
 
-@M2A
 def test_remote_path_writes_ledger_when_recorded_sent_and_answered(monkeypatch):
     """Same flow as test_remote's allow button: PermissionRequest → notification → buttons → press."""
     from stoner import adapters, approval, hook, ingress
@@ -505,7 +488,6 @@ def test_remote_path_writes_ledger_when_recorded_sent_and_answered(monkeypatch):
 
 # ---------- M2a: a ledger row grants nothing ----------
 
-@M2A
 def test_forged_or_deleted_ledger_rows_neither_run_nor_block_a_run(env):  # noqa: F811 (fixture)
     from stoner import approval
     run_id = register(env, script(env))
@@ -528,7 +510,6 @@ def test_forged_or_deleted_ledger_rows_neither_run_nor_block_a_run(env):  # noqa
     assert code not in all_text(env.conn)
 
 
-@M2A
 def test_forged_ledger_row_does_not_answer_a_remote_ask_or_grant(ledger, monkeypatch, capsys):
     from stoner import approval
     with ledger:
@@ -544,6 +525,54 @@ def test_forged_ledger_row_does_not_answer_a_remote_ask_or_grant(ledger, monkeyp
     assert sources(store.connect()) == before
     asked = ledger.execute("SELECT state, answer, answered_at FROM remote_ask WHERE token = 'tok-sent'").fetchone()
     assert asked == ("sent", None, None)
+
+
+# ---------- M2a: the shadow never blocks the source path, and misses stay visible ----------
+
+def test_failing_shadow_write_does_not_stop_flush_or_its_clean_up(ledger, monkeypatch):
+    """A ledger failure (any exception) rolls back only the shadow write: flush still applies its legacy writes,
+    deletes rows past retention and returns, so the rest of the listen pass runs."""
+    from stoner import approval
+
+    def broken(*a, **k):
+        raise RuntimeError("shadow broke")
+    monkeypatch.setattr(approval, "_apply", broken)
+    with ledger:
+        add_remote(ledger, "tok-old", "done", "y", created=NOW - 9 * 86400)
+        ledger.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = 'tok-sent'")
+    remote.flush(ledger, _ButtonChannel(), NOW, None)
+    assert ledger.execute("SELECT 1 FROM remote_ask WHERE token = 'tok-old'").fetchone() is None
+    assert ledger.execute("SELECT state FROM remote_ask WHERE token = 'tok-sent'").fetchone()[0] == "stale"
+
+
+def test_missed_dual_write_stays_visible_after_flush(ledger, monkeypatch, capsys):
+    """flush catches up only the rows of its own pass, and marks what it had to fill as 'sync': a write the
+    dual-write missed is reported (caught_by_sync), never silently absorbed. A miss outside the pass stays a mismatch."""
+    from stoner import approval
+    with ledger:
+        approval.sync(ledger, NOW, origin="import")
+    monkeypatch.setattr(remote, "_ledger", lambda *a, **k: None)  # a legacy write path without its dual-write
+    with ledger:
+        ledger.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = 'tok-sent'")  # flush turns it stale
+        ledger.execute("UPDATE remote_ask SET answer = 'n' WHERE token = 'tok-yes'")  # not part of any flush pass
+    remote.flush(ledger, _ButtonChannel(), NOW, None)
+    out = approvals_cli(monkeypatch, capsys)
+    assert [(c["source_kind"], c["source_id"], c["state"]) for c in out["caught_by_sync"]] == [
+        ("remote", "tok-sent", "execution-unknown")]
+    assert [(m["source_id"], m["ledger_state"], m["source_state"]) for m in out["mismatches"]] == [
+        ("tok-yes", "approved", "declined")]
+
+
+def test_retention_exception_covers_only_closed_items(ledger):
+    """A remote source the 7-day clean-up deleted is history when its item was closed, drift when still open."""
+    from stoner import approval
+    with ledger:
+        approval.sync(ledger, NOW)
+        ledger.execute("UPDATE approval SET created_at = ? WHERE source_id IN ('tok-sent', 'tok-exp')",
+                       (NOW - 8 * 86400,))
+        ledger.execute("DELETE FROM remote_ask WHERE token IN ('tok-sent', 'tok-exp')")
+    found = {m["source_id"]: (m["ledger_state"], m["source_state"]) for m in approval.mismatches(ledger, NOW)}
+    assert found == {"tok-sent": ("presented", None)}
 
 
 # ---------- M2a: mixed-version readers and rollback ----------
@@ -581,7 +610,6 @@ def old_views(src: Path) -> list[str]:
     return json.loads(out)
 
 
-@M2A
 def test_old_code_reads_upgraded_ledger_and_restored_backup_alike(ledger, old_src, tmp_path):
     from stoner import approval
     backup = tmp_path / "backup.sqlite"

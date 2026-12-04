@@ -384,6 +384,13 @@ def safe(conn, tool: str, data: dict, work_dirs=()) -> bool:
     return any(words[:len(a.split())] == a.split() for a in (*SAFE_BASH, *extra))
 
 
+def _ledger(conn, now: float | None, *tokens) -> None:
+    """M2a dual-write: the approval read model follows these remote_ask rows (display and audit only; nothing reads
+    it to answer or grant). Same transaction as the legacy write."""
+    from stoner import approval
+    approval.follow(conn, approval.REMOTE, tokens, now)
+
+
 def _clip(text: str, n: int = SUMMARY_MAX) -> str:
     text = text.strip()
     return text if len(text) <= n else text[: n - 1] + "…"
@@ -435,6 +442,7 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root))
+    _ledger(conn, now, token)
     return token
 
 
@@ -506,6 +514,7 @@ def on_notification(conn, sid: str, payload: dict, now: float) -> str | None:
         token = secrets.token_hex(8)  # PermissionRequest 기록이 없으면 무슨 일인지 몰라 버튼 없이 알리기만
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at) "
                      "VALUES (?, ?, 'permission', NULL, ?, '?', 'queued', ?)", (token, sid, _clip(message), now))
+        _ledger(conn, now, token)
         return token
     if ntype in ("elicitation_dialog", "agent_needs_input", "idle_prompt"):
         row = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND state = 'recorded' AND kind = 'choice' "
@@ -567,10 +576,12 @@ def wait_decision(conn, token: str, payload: dict, deadline: float, sleep=time.s
         if not away(conn):
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = ?", (token,))
+                _ledger(conn, clock(), token)
             return None
         if clock() >= deadline:
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = ?", (token,))
+                _ledger(conn, clock(), token)
             return decision("deny", t("자리 비움 중 {min}분 동안 답이 없어 거부함", min=minutes))
         sleep(AWAY_POLL)
 
@@ -644,6 +655,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 deferred = _away_deferred({"mode": "away", "danger": danger, "truncated": truncated})
                 if deferred:
                     conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (token,))
+                    _ledger(conn, now, token)
             if danger:  # 위험 작업은 기다리지 않고 거부 (채널에는 사유만 알림)
                 return decision("deny", t("자리 비움 중이라 위험 작업({kind})은 원격으로 허용하지 않음. "
                                           "사용자가 돌아온 뒤 다시 요청할 것", kind=t(danger)))
@@ -816,6 +828,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
     if _away_deferred(row):  # 모든 게시 길(queued·dispatcher 가 --ask 로 붙인 것)의 공통 관문: 답할 수 없는 버튼을 만들지 않음
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+            _ledger(conn, now, row["token"])
         return
     full = bool(row.get("truncated") and row.get("full_summary") and not row["danger"] and not row.get("mode")
                 and getattr(ch, "send_buttons", None) and _post_full(conn, ch, row, thread_ref, log))
@@ -833,6 +846,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
         log(f"remote 보내기 실패: {type(e).__name__}: {e}")
         with conn:
             conn.execute("UPDATE remote_ask SET state = 'failed' WHERE token = ?", (row["token"],))
+            _ledger(conn, now, row["token"])
         return
     if threaded:
         try:
@@ -843,6 +857,7 @@ def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) 
     with conn:
         conn.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = ?, external_id = ?, sent_text = ?, sent_channel = ? "
                      "WHERE token = ?", (state, now, thread_ref, ext, text, ch.name, row["token"]))
+        _ledger(conn, now, row["token"])
     if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):  # 자리 비움 중 위험·잘린 작업 → 화면 확인 창을 거부
         row.update(external_id=ext, thread_ref=thread_ref, sent_text=text)
         _deny_on_screen(conn, row)
@@ -952,6 +967,11 @@ def forward_text(conn, row: dict, channel: str) -> str:
 
 def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, live=None) -> None:
     """보낼 차례인 것을 dispatcher 에 넘기거나 채널로 보내고, 만료·컴퓨터에서 처리된 것은 버튼을 내림."""
+    # M2a: rows this pass may change. Each write below dual-writes itself; the catch-up at the end re-projects only
+    # these and marks anything it still has to add as 'sync', so a missed dual-write stays visible (approval.caught_by_sync)
+    touched = {r[0] for r in conn.execute(
+        "SELECT token FROM remote_ask WHERE state IN ('recorded', 'queued', 'posting', 'forwarded', 'sent', 'expired', "
+        "'timeout', 'cancelled')")}
     disp = None
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
@@ -960,6 +980,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         if _away_deferred(row):  # 예전 버전이 dispatcher 에 넘긴 것: 답할 길이 없음 → 닫고 넘긴 메시지도 만료
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+                _ledger(conn, now, row["token"])
                 if row["forward_msg"]:
                     conn.execute("UPDATE message SET expires_at = ? WHERE id = ? AND (expires_at IS NULL OR expires_at > ?)",
                                  (now, row["forward_msg"], now))
@@ -971,6 +992,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             continue
         with conn:  # dispatcher 가 안 가져감·사라짐 → 아래에서 채널로 바로. 넘긴 메시지는 늦게 전달되지 않게 만료
             conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (row["token"],))
+            _ledger(conn, now, row["token"])
             conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now, row["forward_msg"]))
     for row in _rows(conn, "state = 'queued' AND mode = ?", (CODEX_WORKER,)):
         _post_worker_notice(conn, ch, row, now, thread_ref, log)
@@ -985,6 +1007,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                                    and not _surface(conn, row["session_id"])):
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (row["token"],))
+                _ledger(conn, now, row["token"])
             continue
         # dispatcher 자신의 확인 창은 dispatcher 가 그 창에 멈춰 있어 넘겨도 처리 못 함 → 채널로 바로
         if disp and row["session_id"] != disp and not row["forwarded_at"]:
@@ -993,6 +1016,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                 mid = ingress.tell(conn, disp, forward_text(conn, row, ch.name), now)
                 conn.execute("UPDATE remote_ask SET state = 'forwarded', forwarded_at = ?, forward_msg = ? WHERE token = ?",
                              (now, mid, row["token"]))
+                _ledger(conn, now, row["token"])
             if row.get("mode") == "away-key" and (row["danger"] or row.get("truncated")):
                 _deny_on_screen(conn, row)
             continue
@@ -1015,6 +1039,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                     token = reissue(conn, row, now, state="recorded")
             except ValueError:
                 continue
+            touched.add(token)
             _edit(ch, row, t("새 확인 버튼을 보냄"), log)
             post(conn, ch, _rows(conn, "token = ?", (token,))[0], thread_ref, now, log)
     for row in _rows(conn, "state IN ('timeout', 'cancelled')"):  # 자리 비움 hook 이 끝낸 것
@@ -1022,6 +1047,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         with conn:
             conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?",
                          ("expired" if timeout else "stale", row["token"]))
+            _ledger(conn, now, row["token"])
         if row.get("mode") == CODEX_WORKER:
             if row["thread_ref"] == thread_ref and _worker_channel(conn, ch.name, thread_ref):
                 _edit(ch, {**row, "sent_text": ""}, t("⌛ 만료"), log)
@@ -1036,6 +1062,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             denied = _deny_on_screen(conn, row)  # 자리 비움 중 답이 없음 → 기본 거부
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'expired' WHERE token = ?", (row["token"],))
+                _ledger(conn, now, row["token"])
             _edit(ch, row, t("⌛ 답이 없어 거부함") if denied else t("⌛ 만료"), log)
             continue
         renotify = False
@@ -1050,6 +1077,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             continue
         with conn:
             conn.execute("UPDATE remote_ask SET state = ? WHERE token = ?", (new, row["token"]))
+            _ledger(conn, now, row["token"])
         _edit(ch, row, suffix, log)
         where = row.get("thread_ref") or thread_ref
         if renotify and where:  # 버튼을 고친 것만으로는 휴대폰에 알림이 안 감 → 새 글 1회 (만료는 한 번만 일어남)
@@ -1064,8 +1092,14 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         log(f"risky ask flush error: {type(e).__name__}: {e}")
     with conn:
         conn.execute("DELETE FROM remote_ask WHERE created_at < ?", (now - 7 * 86400,))
-        conn.execute("UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ?",
-                     (now - QUESTION_TTL,))
+        expired = [r[0] for r in conn.execute(
+            "UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ? RETURNING token",
+            (now - QUESTION_TTL,))]
+        _ledger(conn, now, *expired)
+        # Guarded catch-up of this pass's rows (never blocks the clean-up above or the rest of the listen loop).
+        # Never deletes ledger rows: a closed item the 7-day clean-up removed is not drift (approval.mismatches)
+        from stoner import approval
+        approval.catch_up(conn, approval.REMOTE, touched, now)
 
 
 def _renotify(conn, row: dict) -> bool:
@@ -1250,6 +1284,7 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
                   None))  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
+    _ledger(conn, now, token, new)
     return new
 
 
@@ -1373,6 +1408,7 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     def close(state: str, text: str) -> tuple[str, str]:
         conn.execute("UPDATE remote_ask SET state = ?, answered_at = ?, answer = ? WHERE token = ?",
                      (state, now, choice, token))
+        _ledger(conn, now, token)
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
