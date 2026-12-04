@@ -1,0 +1,44 @@
+[
+  {
+    "case": "quoted mention in a message",
+    "command": "echo 'stoner query'",
+    "marked": true,
+    "expected": null
+  },
+  {
+    "case": "table metadata",
+    "command": "stoner query --tables",
+    "marked": true,
+    "expected": "allow"
+  },
+  {
+    "case": "plain status",
+    "command": "stoner status",
+    "marked": true,
+    "expected": "allow"
+  },
+  {
+    "case": "plain log",
+    "command": "stoner log -n 30",
+    "marked": true,
+    "expected": "allow"
+  },
+  {
+    "case": "row contents",
+    "command": "stoner query 'SELECT id FROM message'",
+    "marked": true,
+    "expected": "deny"
+  },
+  {
+    "case": "file logs",
+    "command": "stoner log --file listen",
+    "marked": true,
+    "expected": "deny"
+  },
+  {
+    "case": "mixed request",
+    "command": "stoner query --tables && stoner log --file listen",
+    "marked": true,
+    "expected": "deny"
+  }
+]
