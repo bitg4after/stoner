@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 할 일 `assignment` 표를 추가하고 검증된 열린 할 일에 epoch 1을 한 번 채웁니다. `stoner task --json`에 `assignment_conflicts`·`assignment_mismatches` 그림자 비교가 붙고, 할 일표와 handoff 동작은 그대로입니다.
+- `send --to session:`은 첫 hook 대기 중인 세션의 전체 ID도 받습니다. 앞부분은 8자 이상이어야 하며 겹치면 후보 ID를 보여 줍니다. 과거 미수신 주소는 `log --msg`에 받는 이 0명으로 표시합니다.
+- 3일 넘게 기다리는 선택 대기 작업과 PENDING 메모를 `status` 맨 위와 당일 보고서에 오래된 순으로 표시합니다.
+- `run` 등록 전 최소 PATH의 정적 명령·지원 Python 구문·고정 `/dev/fd`·pipefail/head 조합을 검사하고, 검사 시간 초과는 등록 오류로 알립니다. 승인 대화에 만료 5분 전 알림을 보냅니다.
+- `stoner memo list` 오입력 안내에 `--text` 사용법이 표시되며 `stoner memo --text list`로 해당 낱말을 그대로 저장할 수 있습니다. 빈 값과 공백만 있는 값은 거부합니다.
 - `stoner close --stale`로 완료되어 닫기 가능한 백그라운드 작업 탭을 미리 봅니다.
 - 두 엔진의 작업 안내문과 데이터 보호 메시지가 stoner 명령·MCP 조회 경로와 `stoner query --tables`를 안내합니다.
 - 낮음·중간 위험 실행 요청을 설정한 시간 동안 모아 검토하고 묶음에서 개별 거부할 수 있습니다. 실행 승인 기본 유효 시간은 30분입니다.

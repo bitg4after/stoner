@@ -224,6 +224,9 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     }
     let msg_id = stoner_native::token_hex4();
     if to_type == "session" {
+        if !db::session_exists(conn, to_value.as_deref().unwrap_or_default())? {
+            return delegate("session prefix or missing recipient → mailbox.session_target");
+        }
         to_value = Some(db::resolve_session(
             conn,
             to_value.as_deref().unwrap_or_default(),

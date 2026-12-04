@@ -52,9 +52,9 @@ t = i18n.translator({
     "📌 {days}일 넘게 그대로인 PENDING 메모 {n}건 — 확인 필요 → stoner memo --stale":
         "📌 {n} pending memos unchanged for over {days} days — check them → stoner memo --stale",
     "'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), 한 건: --show ID, "
-    "닫기: --done ID, 고치기: --edit ID. 이 낱말 그대로 남기려면 문장으로": (
+    "닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}": (
         "'{word}' was not saved as a memo — it is not a subcommand. List: stoner memo (--by-kind, --stale, --all), "
-        "one memo: --show ID, close: --done ID, edit: --edit ID. To save the word itself, write a sentence"),
+        "one memo: --show ID, close: --done ID, edit: --edit ID. To save this word, use stoner memo --text {word}"),
     "{days}일 넘게 그대로인 PENDING 메모 없음": "no pending memos unchanged for over {days} days",
     "{days}일 넘게 그대로인 PENDING 메모 {n}건 (오래된 순, 자동으로 닫지 않음 — 끝난 것은 stoner memo --done ID)":
         "{n} pending memos unchanged for over {days} days (oldest first, never closed automatically — "
