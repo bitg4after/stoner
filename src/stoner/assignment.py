@@ -12,15 +12,20 @@ handoff link is reported as a conflict for review and never gets a new owner. Ta
 stay unassigned and available for dispatch. Terminal tasks stay historical.
 
 Rollback: the change is additive. A pre-M1a binary reads the upgraded ledger as-is and ignores the
-table. To remove the table, run the statements in DROP_SQL (legacy tables are untouched) or restore
-the pre-upgrade backup; the next newer binary recreates the table and backfills the same rows.
+table. To remove the table, run DROP_SQL (legacy tables are untouched; the schema stamp is cleared so the
+next process migrates to its own schema) or restore the pre-upgrade backup. Either way the next newer
+binary recreates the table and backfills the same rows.
 """
 import sqlite3
 
+# Also clears the schema stamp, so the next process of either version migrates the ledger to its own schema
+# (an older one would otherwise keep the newer stamp, and a newer one would skip the backfill).
 DROP_SQL = """
 DROP INDEX IF EXISTS idx_assignment_active;
 DROP INDEX IF EXISTS idx_assignment_handoff;
 DROP TABLE IF EXISTS assignment;
+DELETE FROM setting WHERE key = 'schema_code_time';
+PRAGMA user_version = 0;
 """
 
 SHARED, DANGLING, RECIPIENT = "shared-handoff", "missing-handoff", "recipient-differs"
