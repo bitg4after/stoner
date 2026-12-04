@@ -6,13 +6,16 @@ drops out of the startup prompt without touching the journal. The journal never 
 whether the original record does (`authorizes`), and nothing here writes approval records.
 
 - Added from an agent session (worker or dispatcher) an entry is `unverified` and stays out of the prompt until someone
-  reviews it from the terminal. This is a trust label, not a security boundary — authority always comes from the source.
+  reviews it from the terminal. A caller counts as the terminal only when it shows no agent marker at all (`--session`,
+  Claude or Codex environment, a stoner launch id). This is a trust label, not a security boundary — authority always
+  comes from the source.
 - One current (`reviewed`) entry per kind and source. A newer wording supersedes the older one when it becomes reviewed.
 - `dispatcher_journal off` removes the block immediately; entries stay and `stoner journal export --json` prints them.
 - The table is additive: an older stoner ignores it and keeps the rows.
 """
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -30,6 +33,27 @@ SUMMARY_MAX = 300   # characters of one summary, after redaction
 BLOCK_ENTRIES = 12  # entries shown in the startup prompt
 BLOCK_CHARS = 2400  # characters of the rendered entries (the heading and the omitted line come on top)
 HANDOFF_DONE = ("completed", "failed", "declined")
+# 에이전트 세션 표시. 하나라도 있으면 터미널이 아님. CODEX_ 로 시작하는 변수도 (adapters 가 세션 환경을 거르는 규칙과 같음).
+# CODEX_HOME 은 사용자가 셸 설정에 둘 수 있는 설치 위치라 제외
+AGENT_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "STONER_LAUNCH_ID")
+AGENT_PREFIX = "CODEX_"
+NOT_AGENT = ("CODEX_HOME",)
+
+
+def caller(session: str | None, environ=None) -> str | None:
+    """남긴 쪽: 에이전트면 세션 ID(모르면 'agent:<표시 변수>'), 에이전트 표시가 하나도 없을 때만 None(터미널)."""
+    env = os.environ if environ is None else environ
+    if session and session.strip():
+        return session.strip()
+    if env.get("CLAUDE_CODE_SESSION_ID"):
+        return env["CLAUDE_CODE_SESSION_ID"]
+    for key in AGENT_ENV:
+        if env.get(key):
+            return f"agent:{key}"
+    for key in sorted(env):
+        if key.startswith(AGENT_PREFIX) and key not in NOT_AGENT and env[key]:
+            return f"agent:{key}"
+    return None
 
 SETTINGS = {SETTING: ("on", "off 면 dispatcher 시작 안내문에 '열린 약속' 블록을 넣지 않음 (항목은 남음, 기본 on)")}
 
@@ -50,6 +74,8 @@ _EN = {
     "요약이 너무 김: {n}자 (최대 {max}자)": "summary too long: {n} characters (max {max})",
     "저널 항목 #{id} 없음": "journal entry #{id} not found",
     "검토는 터미널에서만 (에이전트 세션은 제안만)": "review only from the terminal (agent sessions can only suggest)",
+    "에이전트 세션은 자기가 남긴 검토 전 항목만 보관할 수 있음":
+        "an agent session can only archive its own unreviewed entries",
     "검토함: #{id}": "reviewed: #{id}",
     "보관함: #{id}": "archived: #{id}",
     "저널 항목 없음": "no journal entries",
@@ -151,8 +177,11 @@ def review(conn, entry_id, now: float) -> dict:
     return _row(conn, entry["id"])
 
 
-def archive(conn, entry_id, now: float) -> dict:
+def archive(conn, entry_id, now: float, author: str | None = None) -> dict:
+    """터미널은 아무 항목이나, 에이전트는 자기가 남긴 검토 전 항목만 (검토된 교훈·결정을 조용히 빼지 못하게)."""
     entry = _row(conn, entry_id)
+    if author is not None and not (entry["status"] == UNVERIFIED and entry["author"] == author):
+        raise ValueError(t("에이전트 세션은 자기가 남긴 검토 전 항목만 보관할 수 있음"))
     if entry["status"] in (UNVERIFIED, REVIEWED):
         conn.execute("UPDATE journal_entry SET status = ?, closed_at = ? WHERE id = ?", (ARCHIVED, now, entry["id"]))
     return _row(conn, entry["id"])
@@ -164,11 +193,18 @@ def source_state(conn, source: str, now: float) -> tuple[str, bool]:
     """(상태, 원본이 지금 권한을 주는지). 상태: open · closed · missing · expired. 원본만 봄 — 저널 문구는 근거가 아님."""
     kind, ident = parse_source(source)
     if kind == "handoff":
-        row = conn.execute("SELECT state FROM message WHERE kind = 'handoff' AND (id = ? OR id LIKE ? || '%') "
-                           "ORDER BY id = ? DESC LIMIT 1", (ident, ident, ident)).fetchone() if len(ident) >= 4 else None
-        if row is None:
+        # 정확히 같은 ID, 없으면 앞부분이 하나에만 맞을 때 (LIKE 와일드카드를 쓰지 않음, 겹치면 missing)
+        rows = conn.execute("SELECT state, expires_at FROM message WHERE kind = 'handoff' AND id = ?", (ident,)).fetchall()
+        if not rows and len(ident) >= 4:
+            rows = conn.execute("SELECT state, expires_at FROM message WHERE kind = 'handoff' "
+                                "AND substr(id, 1, ?) = ? LIMIT 2", (len(ident), ident)).fetchall()
+        if len(rows) != 1:
             return "missing", False
-        return ("closed" if row[0] in HANDOFF_DONE else "open"), False
+        state, expires_at = rows[0]
+        if state in HANDOFF_DONE:
+            return "closed", False
+        # 기한(--expires)을 넘긴 미완료 handoff 는 mailbox 도 더 보이지 않음 → 끝난 일
+        return ("expired" if expires_at is not None and expires_at <= now else "open"), False
     if kind == "memo":
         if not ident.isdigit():
             return "missing", False
@@ -355,7 +391,7 @@ def main(conn, args, author: str | None) -> None:
             if action == "review" and author is not None:
                 raise ValueError(t("검토는 터미널에서만 (에이전트 세션은 제안만)"))
             with conn:
-                entry = (review if action == "review" else archive)(conn, args.target, now)
+                entry = review(conn, args.target, now) if action == "review" else archive(conn, args.target, now, author)
             msg = t("검토함: #{id}", id=entry["id"]) if action == "review" else t("보관함: #{id}", id=entry["id"])
             print(json.dumps(public(entry), ensure_ascii=False) if args.json else msg)
         elif action == "check":

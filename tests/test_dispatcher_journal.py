@@ -314,3 +314,52 @@ def test_live_grant_is_reported_by_its_source_not_by_the_journal(env):
     check = journal(env, "check", entry["id"], "--json")
     assert check["state"] == "closed" and check["authorizes"] is False
     assert "Read-only lookups" not in start_prompt(env)
+
+
+@pytest.mark.parametrize("marker", ["CODEX_THREAD_ID", "CODEX_SANDBOX", "STONER_LAUNCH_ID", "CLAUDECODE"])
+def test_codex_or_other_agent_environment_is_not_the_terminal(env, monkeypatch, marker):
+    """No CLAUDE_CODE_SESSION_ID, but an agent marker: entries stay unverified and review is refused."""
+    worker = add(env, "lesson", "note:from-claude", "Claude worker idea", session=WORKER)
+    monkeypatch.setenv(marker, "1")
+    entry = add(env, "lesson", "note:from-codex", "Codex worker idea")
+    assert entry["status"] == "unverified" and entry["author"] == f"agent:{marker}"
+    for target in (entry["id"], worker["id"]):
+        with pytest.raises(SystemExit) as exc:
+            journal(env, "review", target)
+        assert exc.value.code not in (0, None)
+    assert "worker idea" not in start_prompt(env)
+
+
+def test_codex_home_alone_still_counts_as_the_terminal(env, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "/fixture/codex")
+    assert add(env, "lesson", "note:terminal", "Terminal lesson")["status"] == "reviewed"
+
+
+def test_session_flag_marks_an_agent_and_limits_archive(env):
+    mine = add(env, "lesson", "note:codex", "Codex suggestion")  # terminal → reviewed
+    own = json.loads(env["run"]("journal", "add", "--kind", "lesson", "--source", "note:codex-own",
+                                "--summary", "Own idea", "--session", WORKER))
+    assert own["status"] == "unverified" and own["author"] == WORKER
+    with pytest.raises(SystemExit):
+        env["run"]("journal", "review", own["id"], "--session", WORKER)
+    with pytest.raises(SystemExit):  # an agent cannot drop a reviewed entry from the prompt
+        env["run"]("journal", "archive", mine["id"], "--session", WORKER)
+    env["run"]("journal", "archive", own["id"], "--session", WORKER)  # its own unreviewed suggestion is fine
+    assert journal(env, "check", own["id"], "--json")["status"] == "archived"
+    assert "Codex suggestion" in section(start_prompt(env))
+
+
+def test_expired_unanswered_handoff_leaves_the_open_list(env):
+    mid = handoff(env, "fixture handoff with a deadline")
+    entry = add(env, "handoff", f"handoff:{mid}", "Answer before the deadline")
+    assert "Answer before the deadline" in section(start_prompt(env))
+    with env["conn"]:
+        env["conn"].execute("UPDATE message SET expires_at = ? WHERE id = ?", (NOW - 1, mid))
+    assert journal(env, "check", entry["id"], "--json")["state"] == "expired"
+    assert "Answer before the deadline" not in start_prompt(env)
+
+
+def test_handoff_source_does_not_match_wildcards(env):
+    handoff(env, "fixture handoff")
+    entry = add(env, "handoff", "handoff:____", "Wildcard source")
+    assert journal(env, "check", entry["id"], "--json")["state"] == "missing"

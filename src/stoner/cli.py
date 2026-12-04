@@ -320,6 +320,8 @@ _EN = {
     "대체·보관된 항목까지": "include superseded and archived entries",
     "import: 고를 줄 번호만 보기 (아무것도 안 씀)": "import: only list numbered lines (writes nothing)",
     "import: 이 번호의 줄만 가져오기": "import: import only these line numbers",
+    "에이전트 세션 ID (Codex 등). 주면 에이전트로 보고 검토 전(unverified)으로 남김":
+        "agent session ID (Codex etc.). Given, the caller counts as an agent and entries stay unverified",
     "add·set: 바라는 상태 한 문장 · check: 핵심 결과 번호": "add/set: one-sentence desired state · check: key result number",
     "기한 YYYY-MM-DD (add 에서 필수)": "due date YYYY-MM-DD (required for add)",
     "핵심 결과 (여러 번, 1~5개, 3~5개 권장). set 에서는 더하기": "key result (repeatable, 1–5, 3–5 recommended). Adds on set",
@@ -1265,6 +1267,7 @@ def main() -> None:
     jp.add_argument("--json", action="store_true")
     jp.add_argument("--preview", action="store_true", help=t("import: 고를 줄 번호만 보기 (아무것도 안 씀)"))
     jp.add_argument("--select", metavar="N[,N]", help=t("import: 이 번호의 줄만 가져오기"))
+    jp.add_argument("--session", help=t("에이전트 세션 ID (Codex 등). 주면 에이전트로 보고 검토 전(unverified)으로 남김"))
     sp = sub.add_parser("search", help=t("지난 대화 세션 찾기 (세션 제목 + 사용자가 직접 쓴 말 + 에이전트 답변)"))
     sp.add_argument("words", nargs="+", help=t("찾을 낱말 (모두 포함한 대화만, a|b 는 둘 중 하나)"))
     sp.add_argument("--days", type=int, help=t("최근 며칠 안에 바뀐 대화만"))
@@ -1433,7 +1436,7 @@ def main() -> None:
     elif args.command == "journal":
         if args.action == "add" and not (args.kind and args.source and args.summary):
             parser.error("journal add --kind KIND --source KIND:ID --summary TEXT")
-        journal.main(store.connect(), args, _current_session(None))
+        journal.main(store.connect(), args, journal.caller(args.session))
     elif args.command == "search":
         from stoner import search
         print(search.render(search.find(" ".join(args.words), days=args.days, agent=args.agent, limit=args.limit),
