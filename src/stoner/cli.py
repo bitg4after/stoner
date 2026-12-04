@@ -27,6 +27,8 @@ _EN = {
         "source message ID (for approved, a message the user sent on a channel)",
     "이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료": "valid until (2026-11-22 or 24h·3d); expires after",
     "열린 메모를 종류별로 보기 (만료된 승인 표시)": "list open memos grouped by kind (marks expired approvals)",
+    "며칠(기본 7) 넘게 그대로인 PENDING 메모를 오래된 순으로 보기 (닫지는 않음)": (
+        "list pending memos unchanged for more than DAYS (default 7), oldest first (never closes them)"),
     "--until 형식: 2026-11-22 또는 24h·3d": "--until format: 2026-11-22 or 24h·3d",
     "내용으로 찾기": "search by text","남기는 세션 ID (Claude 는 자동, Codex 는 세션 시작 때 받은 ID)":
         "session leaving the memo (automatic for Claude; for Codex, the ID given at session start)",
@@ -468,7 +470,7 @@ def cmd_gc(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    from stoner import tasks, updates
+    from stoner import memo, tasks, updates
     conn, now = store.connect(), time.time()
     plain = not (args.ticket or args.untracked)
     if args.json:
@@ -478,6 +480,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         return
     if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세를 볼 때는 뺌). --tag 면 그 태그가 붙은 할 일만
         print(tasks.render(conn, now, args.tag))
+        if not args.tag and (waits := memo.waiting_section(conn, now)):  # 결정 대기가 메모에만 남아 묻히지 않게
+            print("\n" + waits)
         if args.board:
             return
         print()
@@ -697,6 +701,10 @@ def cmd_memo(args: argparse.Namespace) -> None:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
         return
+    if text and memo.command_word(text):
+        raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
+                                "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말 그대로 남기려면 문장으로",
+                                word=text))
     if text:
         try:
             mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
@@ -712,6 +720,9 @@ def cmd_memo(args: argparse.Namespace) -> None:
         if not m:
             raise SystemExit(memo.t("메모 #{id} 없음", id=args.show))
         print(memo.full(m, now, store.work_root(), cols))
+        return
+    if args.stale is not None:
+        print(memo.stale_listing(conn, now, args.stale, store.work_root(), cols))
         return
     if args.by_kind:
         print(memo.by_kind(conn, now, store.work_root(), ticket=args.ticket, cols=cols))
@@ -1148,6 +1159,8 @@ def main() -> None:
     mp.add_argument("--source", metavar="MSG_ID", help=t("근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)"))
     mp.add_argument("--until", metavar="DATE", help=t("이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료"))
     mp.add_argument("--by-kind", action="store_true", help=t("열린 메모를 종류별로 보기 (만료된 승인 표시)"))
+    mp.add_argument("--stale", type=float, nargs="?", const=memo.STALE_DAYS, metavar="DAYS",
+                    help=t("며칠(기본 7) 넘게 그대로인 PENDING 메모를 오래된 순으로 보기 (닫지는 않음)"))
     tg = sub.add_parser("tag", help=t("작업·할 일 태그. 인자 없이 태그 목록, add/rm 붙이기·떼기, def/show 정의·보기, "
                                       "rename/merge/retire 되돌리기"))
     tg.add_argument("action", nargs="?", choices=["add", "rm", "def", "show", "retire", "rename", "merge"])

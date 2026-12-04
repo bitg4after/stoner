@@ -1635,6 +1635,8 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if account.blocked(conn):
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
+    if asked := watchdog.expired_asks(conn, now):  # 답 없이 만료된 질문 → dispatcher 에 '다시 물을지' (채널 알림 아님)
+        log(asked.splitlines()[0])
     for a in alerts:
         log(a.text.splitlines()[0])
     if any(a.managed_approval for a in alerts) and remote.live_dispatcher(conn, live):

@@ -14,6 +14,9 @@ from stoner import adapters, i18n, mailbox, store
 from stoner.proc import run
 
 _EN = {
+    "❓ 사용자에게 한 질문이 답 없이 만료됨 — 다시 물을지 정하세요 (끝난 일이면 stoner memo --done ID)": (
+        "❓ questions to the user expired unanswered — decide whether to ask again (if the work is done: stoner memo --done ID)"),
+    "  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}": "  question #{id} · sent {ago} · pending memo {memos}",
     "깨운 뒤 다시 확인하기까지 기다리는 초": "seconds to wait after a wake attempt before checking again",
     "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초": "extra seconds after the second wake before alerting",
     "handoff 를 받고 확인 없이 이만큼 지나면 알림 (초, 0 이면 끔)":
@@ -445,8 +448,45 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locat
     return alerts
 
 
+ASK_GRACE = 86400           # 질문이 답 없이 만료되고 이만큼 지나면 dispatcher 에 '다시 물을지' 알림
+ASK_WINDOW = 14 * 86400     # 만료된 지 이보다 오래된 질문은 안 봄 (처음 켤 때 옛 질문 알림이 쏟아지지 않게)
+ASK_KIND = "ask-expired"    # watchdog 기록 종류: 질문 메시지마다 한 번
+
+
+def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
+    """PENDING 메모에 이어진 채널 질문이 답(인용 답장) 없이 만료되고 ASK_GRACE 가 지났으면 dispatcher 에 event 하나로 알림.
+    질문마다 한 번. 메모는 닫지 않음 (다시 물을지·닫을지는 dispatcher 가 정함). 보낸 알림 글(없으면 None)."""
+    from stoner import ingress, memo, report
+    role = ingress.get_role(conn)
+    if not role:
+        return None  # dispatcher 가 없으면 status 블록에만 보임
+    fresh: dict[str, tuple[memo.Ask, list[int]]] = {}
+    for m, asks in memo.waiting(conn, now):
+        for a in asks:
+            if (a.expired(now) and now - ASK_WINDOW <= a.expires_at <= now - ASK_GRACE
+                    and not _watch(conn, ASK_KIND, a.id)):
+                fresh.setdefault(a.id, (a, []))[1].append(m.id)
+    if not fresh:
+        return None
+    lines = [t("❓ 사용자에게 한 질문이 답 없이 만료됨 — 다시 물을지 정하세요 (끝난 일이면 stoner memo --done ID)")]
+    for a, memos in sorted(fresh.values(), key=lambda p: p[0].created_at):
+        lines.append(t("  질문 #{id} · 보낸 때 {ago} · PENDING 메모 {memos}", id=a.id,
+                       ago=report.ago(a.created_at, now), memos=" ".join(f"#{i}" for i in memos)))
+    text = "\n".join(lines)
+    with conn:
+        for a, _ in fresh.values():
+            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
+                         (ASK_KIND, a.id, now, now))
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=role.session_id, body=text,
+                     now=now)
+    return text
+
+
 def prune(conn: sqlite3.Connection, now: float) -> None:
     cutoff = now - 2 * WINDOW
-    if conn.execute("SELECT 1 FROM watchdog WHERE since < ? LIMIT 1", (cutoff,)).fetchone():
+    # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림)
+    if conn.execute("SELECT 1 FROM watchdog WHERE (kind != ?1 AND since < ?2) OR since < ?3 LIMIT 1",
+                    (ASK_KIND, cutoff, now - ASK_WINDOW)).fetchone():
         with conn:
-            conn.execute("DELETE FROM watchdog WHERE since < ?", (cutoff,))
+            conn.execute("DELETE FROM watchdog WHERE (kind != ?1 AND since < ?2) OR since < ?3",
+                         (ASK_KIND, cutoff, now - ASK_WINDOW))

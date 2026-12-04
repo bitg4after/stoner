@@ -46,6 +46,19 @@ t = i18n.translator({
     "끝난 일": "finished work", "그 밖의 메모": "other memos", "열린 메모 없음": "no open memos",
     "열림": "open", "끝남 {ago}": "done {ago}", "남김 {ago}": "left {ago}", "종류 {kind}": "kind {kind}",
     "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}",
+    "⏳ 사용자 답 대기 메모 {n}건 (오래된 순)": "⏳ {n} pending memos waiting for the user (oldest first)",
+    "질문 #{id} 답 없이 만료": "question #{id} expired unanswered", "질문 #{id}": "question #{id}",
+    "  … 외 {n}건 → stoner memo --by-kind": "  … {n} more → stoner memo --by-kind",
+    "📌 {days}일 넘게 그대로인 PENDING 메모 {n}건 — 확인 필요 → stoner memo --stale":
+        "📌 {n} pending memos unchanged for over {days} days — check them → stoner memo --stale",
+    "'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), 한 건: --show ID, "
+    "닫기: --done ID, 고치기: --edit ID. 이 낱말 그대로 남기려면 문장으로": (
+        "'{word}' was not saved as a memo — it is not a subcommand. List: stoner memo (--by-kind, --stale, --all), "
+        "one memo: --show ID, close: --done ID, edit: --edit ID. To save the word itself, write a sentence"),
+    "{days}일 넘게 그대로인 PENDING 메모 없음": "no pending memos unchanged for over {days} days",
+    "{days}일 넘게 그대로인 PENDING 메모 {n}건 (오래된 순, 자동으로 닫지 않음 — 끝난 것은 stoner memo --done ID)":
+        "{n} pending memos unchanged for over {days} days (oldest first, never closed automatically — "
+        "close finished ones with stoner memo --done ID)",
 })
 
 KINDS = ("approved", "pending", "done", "note")
@@ -418,3 +431,128 @@ def parse_until(value: str, now: float | None = None) -> float:
 def for_worktree(memos: list[Memo], path: str, units: set[str]) -> list[Memo]:
     """그 worktree 에 붙은 메모: 남길 때 그 worktree 에 있었거나, 작업 단위(티켓 등)가 같음."""
     return [m for m in memos if m.path == path or (m.unit and m.unit in units)]
+
+
+# ---------- 사용자 답을 기다리는 PENDING 메모 · 오래된 메모 ----------
+# 메모와 질문 잇기: PENDING 메모의 source 나 본문 속 '#<메시지 ID>' 가 채널로 보낸 메시지(질문)를 가리키면 그 질문을 기다리는 메모.
+# 이어진 질문이 없어도 본문에 아래 문구가 있으면 사용자 답 대기로 봄 (질문 ID 를 안 적은 옛 메모).
+WAIT_WORDS = re.compile(r"사용자\s*(?:의\s*)?(?:답|확인|승인|결정|선택|판단)|답\s*대기|결정\s*대기|확인\s*대기"
+                        r"|waiting (?:for|on) (?:the )?user|user(?:'s)? (?:answer|decision|approval|confirmation)",
+                        re.IGNORECASE)
+_MSG_REF = re.compile(r"#([0-9a-f]{8})\b")
+STALE_DAYS = 7
+# 'stoner memo list' 처럼 하위 명령으로 착각한 한 낱말 → 메모를 만들지 않고 안내 (예전 #147·#158·#241 이 'list' 로 생김)
+COMMAND_WORDS = frozenset({"list", "ls", "show", "view", "all", "done", "close", "undo", "edit", "rm", "remove",
+                           "delete", "del", "search", "find", "help", "stale", "pending", "approved", "open"})
+
+
+def command_word(text: str) -> bool:
+    return text.strip().lower() in COMMAND_WORDS
+WAIT_SHOW = 5
+
+
+
+@dataclass
+class Ask:
+    """채널로 보낸 메시지(사용자에게 한 질문). answered: 사용자가 그 메시지에 답장(인용)함."""
+    id: str
+    created_at: float
+    expires_at: float | None
+    answered: bool
+
+    def expired(self, now: float) -> bool:
+        return not self.answered and self.expires_at is not None and self.expires_at <= now
+
+
+def _refs(m: Memo) -> list[str]:
+    out = [m.source.strip().removeprefix("#")] if m.source else []
+    return list(dict.fromkeys(out + _MSG_REF.findall(m.body or "")))
+
+
+def _asks(conn, ids: set[str]) -> dict[str, Ask]:
+    """ids 중 채널로 보낸 메시지. 답 여부: 허용 사용자가 그 메시지에 단 답장(inbound.reply_to_ext, 전달 아님)."""
+    if not ids:
+        return {}
+    from stoner import ingress
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT m.id, m.created_at, m.expires_at, m.to_value, o.external_id FROM message m "
+        f"LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'channel' AND m.id IN ({marks})",
+        sorted(ids)).fetchall()
+    out = {}
+    for mid, created, expires, channel, ext in rows:
+        answered = False
+        if ext:
+            allowed = ingress.allowed_users(conn, channel)
+            answered = any(r[0] in allowed for r in conn.execute(
+                "SELECT author_id FROM inbound WHERE channel = ? AND reply_to_ext = ? AND forwarded = 0", (channel, ext)))
+        out[mid] = Ask(mid, created, expires, answered)
+    return out
+
+
+def waiting(conn, now: float) -> list[tuple[Memo, list[Ask]]]:
+    """사용자 답을 기다리는 열린 PENDING 메모와 이어진 질문들, 오래된 순."""
+    rows = find(conn, kind="pending", limit=10_000)
+    refs = {m.id: _refs(m) for m in rows}
+    asks = _asks(conn, {r for rs in refs.values() for r in rs})
+    out = []
+    for m in rows:
+        linked = [asks[r] for r in refs[m.id] if r in asks]
+        if linked or WAIT_WORDS.search(m.body or ""):
+            out.append((m, linked))
+    return sorted(out, key=lambda p: p[0].created_at)
+
+
+def stale(conn, now: float, days: float = STALE_DAYS) -> list[Memo]:
+    """마지막 변경(남김·고침)에서 days 일 넘게 그대로인 열린 PENDING 메모, 오래된 순. 닫지는 않음."""
+    cutoff = now - days * 86400
+    rows = [m for m in find(conn, kind="pending", limit=10_000) if max(m.created_at, m.changed_at or 0) < cutoff]
+    return sorted(rows, key=lambda m: max(m.created_at, m.changed_at or 0))
+
+
+def _clip(text: str, cols: int) -> str:
+    if _text_width(text) <= cols:
+        return text
+    out, used = "", 0
+    for ch in text:
+        if used + _char_width(ch) > cols - 1:
+            break
+        out, used = out + ch, used + _char_width(ch)
+    return out + "…"
+
+
+def _strip_tag(first: str) -> str:
+    head = first.lstrip()
+    tag = next((tg for tg in _BODY_TAGS if head.startswith(tg)), None)
+    return head[len(tag):].lstrip() if tag else head
+
+
+def waiting_section(conn, now: float, limit: int = WAIT_SHOW) -> str:
+    """status 할 일표 아래에 붙이는 블록: 사용자 답 대기 메모(오래된 순 limit 줄) + 오래된 PENDING 메모 수. 없으면 빈 글자."""
+    from stoner import report
+    rows, old = waiting(conn, now), stale(conn, now)
+    out = []
+    if rows:
+        out.append(t("⏳ 사용자 답 대기 메모 {n}건 (오래된 순)", n=len(rows)))
+        for m, asks in rows[:limit]:
+            gone = next((a for a in asks if a.expired(now)), None)
+            note = (t("질문 #{id} 답 없이 만료", id=gone.id) if gone
+                    else t("질문 #{id}", id=asks[0].id) if asks else "")
+            first = _strip_tag((m.body or "").splitlines()[0] if m.body else "")
+            out.append(f"  #{m.id} {report.ago(m.created_at, now):<7} {_clip(first, 60)}" + (f" · {note}" if note else ""))
+        if len(rows) > limit:
+            out.append(t("  … 외 {n}건 → stoner memo --by-kind", n=len(rows) - limit))
+    if old:
+        out.append(t("📌 {days}일 넘게 그대로인 PENDING 메모 {n}건 — 확인 필요 → stoner memo --stale",
+                     days=STALE_DAYS, n=len(old)))
+    return "\n".join(out)
+
+
+def stale_listing(conn, now: float, days: float = STALE_DAYS, root: str = "", cols: int = 0) -> str:
+    rows = stale(conn, now, days)
+    label = f"{days:g}"
+    if not rows:
+        return t("{days}일 넘게 그대로인 PENDING 메모 없음", days=label)
+    head = t("{days}일 넘게 그대로인 PENDING 메모 {n}건 (오래된 순, 자동으로 닫지 않음 — 끝난 것은 stoner memo --done ID)",
+             days=label, n=len(rows))
+    return head + "\n" + listing(rows, now, root, cols)

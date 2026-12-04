@@ -43,5 +43,5 @@ General principles for the dispatcher session, added to the numbered rules of th
 
 ## Records
 - Save an approval as a memo when given, and close it when the work is done.
-- When you ask the user for a decision, leave a pending memo; update or close it on the answer.
+- When you ask the user for a decision, leave a pending memo citing the question's `#ID`; update or close it on the answer or when done.
 - Never record your own question or proposal as an approval.
