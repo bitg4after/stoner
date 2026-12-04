@@ -38,6 +38,7 @@ stoner 는 에이전트(Claude Code·Codex) 작업 현황을 한곳에 모으는
    - 연결 (relay): Slack 에서 `/stoner-link` 를 치면 나만 보이는 답장에 `stoner channel link slack <코드> …` 명령이 와. 사용자가 터미널에서 그대로 실행 (Claude 면 앞에 `! `). 이 명령 하나가 relay 주소·기기 토큰 저장, dispatcher 명령 자동 저장(비어 있을 때), listen 상시 실행(launchd) 등록까지 해. 연결 코드는 채팅에 붙여 넣지 말라고 꼭 말해. `/stoner-link` 가 없다고 나오면 Slack 앱에 slash command 가 아직 없는 거라, 앱 관리자에게 알리고 그동안은 봇에게 DM 으로 `link` 를 보내면 돼.
    - app 모드면: `/stoner-link` 답장의 user_id → `stoner config set slack_allowed_users <user_id>` (설정 변경이라 확인 받고), 받기는 `stoner listen --channel slack` 또는 `stoner install-listen --channel slack` (사용자가 직접).
    - dispatcher: 맡은 세션이 없으면 `stoner listen` 이 설정 `dispatcher_command` 의 명령으로 새로 띄워. `stoner config get dispatcher_command` 로 확인하고, 비어 있으면 `stoner setup` 을 다시 실행하면 지금 환경에서 감지한 터미널 도구에 맞는 명령을 제안한다고 알려 줘. 도구 이름은 감지 결과에 나온 것만 말해.
+   - 답 기다리는 작업 세션: 권한 확인·질문 창이 뜨거나 질문으로 끝나는 회신을 보내고 멈추면 할 일표(`stoner status` 맨 위)에 '선택 대기' 로 보이고, 답이 들어가면 '진행 중' 으로 돌아와. 그 탭은 `stoner-wait` workspace 로 옮겨져 (옮길 수 없는 터미널은 탭 제목 앞 ⏳, Orca 는 기본 안 함). 끄는 법은 `stoner config set wait_tab off` 라고 알려만 주고, 바꾸고 싶어 하면 확인 받고 해. `stoner doctor` 의 `사용자 응답 대기 탭 옮기기` 줄로 지금 값을 볼 수 있어.
    - 받기 끄기: `stoner install-listen --uninstall` (사용자가 직접).
    - 해 보기: 봇에게 DM 으로 "지금 작업 현황 알려 줘" 를 보내고 반응·스레드 회신을 같이 봐. 안 되면 `stoner doctor` 와 `~/.stoner/data/dispatcher.log` 를 같이 봐 줘.
 

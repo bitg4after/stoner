@@ -8,6 +8,8 @@
 
 ### 추가
 - Codex 승인 창 줄이기: setup 이 `sandbox_mode = "workspace-write"`·`approval_policy = "on-request"` 를 함께 제안하고, push·merge·삭제·비밀값 조회는 계속 확인받도록 `rules/stoner-confirm.rules` 를 따로 제안함. 기존 파일은 덮어쓰기 전에 차이를 보여 주고 백업함. `stoner doctor` 가 빠진 값과 규칙을 표시하고, 질문 기본값은 예(대화형), `--no-codex-sandbox` 로 제안을 건너뜀.
+- 할 일표 '선택 대기' 자동 전환: 작업 세션이 넘겨받은 handoff 에 질문으로 끝나는 회신을 보내고 턴을 마치면 감시기 회차가 선택 대기(`ask-reply`)로 기록 → 할 일표에 `회신 질문 대기`, 대기 탭 옮기기도 같이. 답이 들어가 새 턴이 시작되면 다시 진행 중. 레인 설정과 상관없이 늘 켜짐 (Claude·Codex). 작업 세션 안내문·dispatcher 원칙·스킬에 규칙을 더함 (손으로 바꾸는 건 dispatcher 가 직접 맡은 할 일뿐)
+- 대기 탭 옮기기(`wait_tab`)를 `stoner setup`·`doctor` 에 한 줄로 보이고 끄는 법을 안내, tutorial 에도 안내. Orca 는 기본으로 안 함 (`wait_tab on` 으로 직접 켜면 예전처럼 제목 앞 ⏳)
 - `stoner setup`에 터미널 폭에 맞춰 배치하는 배너를 추가함. `setup --dry-run`은 요약을, `--verbose`는 전체 변경 내역을 보여 줌. `doctor --compact`로 연동 상태와 확인할 항목만 볼 수 있음.
 - Codex MCP를 처음 등록할 때 일상 도구의 기본 승인을 미리 보여 주고 등록 동의와 함께 적용함. 새 `routine` 도구는 내부 발송, 일반 메모, 태그·목표의 일상 작업을 지원함. `stoner setup --no-codex-approve`로 기본 승인을 생략할 수 있으며 재실행 시 기존 도구 승인은 유지함.
 - Claude 최초 setup에도 일상 MCP 도구 승인 선택을 추가함. 동의하면 보호 표시가 없는 세션에서 hook이 적용하며, `--no-claude-approve`로 건너뜀. 기존 hook의 선택과 ask/deny 정책을 유지하고, `fast_read`가 지원되는 할 일·태그·목표·메모 CLI 조회도 처리함.

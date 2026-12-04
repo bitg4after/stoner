@@ -327,7 +327,12 @@ def test_orca_terminal_title(conn, monkeypatch):
     calls = []
     monkeypatch.setattr(adapters, "terminal_of", lambda pid, sid, pick=None: adapters.Term("orca", "term_abc"))
     monkeypatch.setattr(waittab, "run", lambda args, timeout=None, env=None: calls.append(args) or "")
-    waittab.mark(conn, SID, "permission", NOW)
+    waittab.mark(conn, SID, "permission", NOW)  # Orca 는 기본 안 함 (wait_tab 을 직접 on 으로 켜야 함)
+    waittab.clear(conn, SID)
+    assert calls == []
+    with conn:
+        store.set_setting(conn, waittab.ENABLED, "on")
+    waittab.mark(conn, SID, "permission", NOW + 100)
     waittab.clear(conn, SID)
     assert calls == [["orca", "terminal", "rename", "--terminal", "term_abc", "--title", "⏳ 할 일표 작업"],
                      ["orca", "terminal", "rename", "--terminal", "term_abc"]]

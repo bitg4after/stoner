@@ -460,6 +460,50 @@ def test_task_board_shows_idle_when_owner_stopped(conn):
     assert tasks.detail(conn, tid, NOW).shown_state == "working"
 
 
+def ask_reply(conn, body: str, at: float, state: str = "accepted") -> str:
+    """dispatcher 가 SID 에 넘긴 handoff 와 SID 의 회신."""
+    hid = handoff(conn, state)
+    with conn:
+        mailbox.send(conn, kind="reply", sender=SID, to_type="session", to_value="disp", body=body, now=at, reply_to=hid)
+    return hid
+
+
+def test_ask_reply_shows_task_waiting_until_answer(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        store.set_setting(conn, lanes.ENABLED, "off")  # 레인을 꺼도 할 일 상태 전환은 함
+        tid = tasks.add(conn, "결정 필요한 일", NOW - 500, owner=SID)
+    ask_reply(conn, "A·B 둘 중 어느 쪽으로 할까요?", NOW - 20)
+    turn(conn, NOW - 100, NOW - 10)
+    assert lanes.ask_replies(conn, NOW) == []            # 턴 끝난 지 lane_idle_after_sec 전
+    assert lanes.ask_replies(conn, NOW + 25) == [SID]
+    row = tasks.detail(conn, tid, NOW + 25)
+    assert (row.shown_state, row.wait_reason) == ("waiting-user", lanes.REPLY_REASON)
+    assert where(fake) == "stoner-wait" and "회신 질문 대기" in tasks.render(conn, NOW + 25)
+    assert lanes.ask_replies(conn, NOW + 40) == []       # 이미 기록함
+    hook.handle("claude", {"session_id": SID, "hook_event_name": "UserPromptSubmit", "prompt": "A 로"}, NOW + 50)
+    assert tasks.detail(conn, tid, NOW + 51).shown_state == "working" and where(fake) == "stoner-idle"
+    turn(conn, NOW + 50, NOW + 60)
+    assert lanes.ask_replies(conn, NOW + 200) == []      # 새 턴엔 질문 회신이 없음
+
+
+@pytest.mark.parametrize("case", ["statement", "done-handoff", "open-turn", "dispatcher", "later-statement"])
+def test_ask_reply_skips(conn, case):
+    body, state = ("끝냈음." if case == "statement" else "이대로 갈까요?"), ("completed" if case == "done-handoff" else "accepted")
+    ask_reply(conn, body, NOW - 20, state)
+    turn(conn, NOW - 100, NOW - 10)
+    if case == "open-turn":
+        turn(conn, NOW - 5, NOW - 10)
+    elif case == "dispatcher":
+        with conn:
+            conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, ?)", (SID, NOW))
+    elif case == "later-statement":  # 같은 턴에 질문 뒤 결과 회신을 또 보냄 → 마지막 회신 기준
+        ask_reply(conn, "정리해서 진행함.", NOW - 15)
+    assert lanes.ask_replies(conn, NOW + 100) == []
+    assert not waittab.waiting(conn, SID)
+
+
 # ---------- 판단층 (순수 함수 · 교체 자리) ----------
 
 def sig(**kw) -> lanes.Signals:

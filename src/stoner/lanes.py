@@ -68,6 +68,8 @@ DONE_MARK, FAILED_MARK, RUNNING_MARK = "✓ ", "✗ ", "▶ "
 MARKS = (DONE_MARK, FAILED_MARK, RUNNING_MARK)
 OPEN_STATES = ("submitted", "accepted", "working")
 ASK_REASON = "ask-text"
+REPLY_REASON = "ask-reply"
+REPLY_WINDOW = 86400  # 이보다 오래된 회신은 안 봄 (그 턴 안의 회신만 보므로 넉넉히)
 QUESTION_END = re.compile(r"(\?|？|까요)[\s*_.)!]*$")  # tabs.QUESTION_END 와 같음
 TIMEOUT = 3
 
@@ -111,7 +113,7 @@ class Signals:
     필드를 바꾸면 SIGNALS_VERSION 을 올리고 docs/spec/session-lanes-v1.md 의 표도 고칠 것."""
     v: int
     now: float
-    wait_reason: str | None        # 열린 session_wait 의 reason (permission·question·ask-text), 없으면 None
+    wait_reason: str | None        # 열린 session_wait 의 reason (permission·question·ask-text·ask-reply), 없으면 None
     turn_started_at: float | None  # 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작)
     turn_ended_at: float | None    # 마지막 Stop·SessionEnd
     last_seen_at: float            # 마지막 hook
@@ -291,6 +293,38 @@ def ask_text(conn, sid: str, now: float) -> bool:
     if not path or not ASKS(remote.last_assistant_text(path)):
         return False
     return waittab.mark(conn, sid, ASK_REASON, now)
+
+
+def ask_replies(conn, now: float) -> list[str]:
+    """작업 세션이 받은 handoff 에 질문으로 끝나는 회신을 보내고 턴을 마친 채 lane_idle_after_sec 동안 새 턴이 없으면
+    선택 대기(ask-reply)로 기록. 할 일표 '선택 대기'·탭 옮기기(wait_tab)는 다른 대기와 같고, 답이 들어가 새 턴이 시작되면 풀림.
+    레인 설정(lane_tabs·lane_ask_text)과 상관없이 늘 함. 같은 턴에 한 번만, dispatcher 는 뺌. 기록한 세션 ID 목록."""
+    role = ingress.get_role(conn)
+    latest: dict[str, tuple[str, float]] = {}
+    for sender, recipient, body, at in conn.execute(
+            "SELECT r.sender, h.to_value, r.body, r.created_at FROM message r JOIN message h ON h.id = r.reply_to "
+            "WHERE r.kind = 'reply' AND h.kind = 'handoff' AND h.to_type = 'session' "
+            f"AND h.state IN ({','.join('?' * len(OPEN_STATES))}) AND r.created_at > ? ORDER BY r.created_at",
+            (*OPEN_STATES, now - REPLY_WINDOW)):
+        sid = store.resolve_session(conn, sender)
+        if sid == store.resolve_session(conn, recipient):
+            latest[sid] = (body, at)
+    marked = []
+    for sid, (body, at) in latest.items():
+        if role and sid == role.session_id:
+            continue
+        start, end, _ = _turn(conn, sid)
+        if not end or (start and (start > end or at < start)) or at > end or now - end < _num(conn, "lane_idle_after_sec"):
+            continue
+        if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL",
+                        (sid,)).fetchone() is None:
+            continue
+        if conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND (cleared_at IS NULL OR since >= ?)",
+                        (sid, end)).fetchone():
+            continue
+        if ASKS(body) and waittab.mark(conn, sid, REPLY_REASON, now):
+            marked.append(sid)
+    return marked
 
 
 # ---------- cmux ----------
