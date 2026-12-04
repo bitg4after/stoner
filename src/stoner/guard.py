@@ -386,7 +386,8 @@ def _spoofs_sender(command: str, session_id: str | None) -> bool:
 def _bash(command: str, cwd: str | None, session_id: str | None = None,
           dispatcher: bool = False) -> tuple[str, str] | None:
     # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
-    raw, command = command, shellscan.executed(command).text
+    ran = shellscan.executed(command)
+    raw, command = command, ran.text
     if _STONER_UNGUARD.search(command):
         return DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
@@ -394,7 +395,7 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
     paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
     if hit := next(((w, label) for w, p in paths if (label := _secret_label(p))), None):
         return DENY, f"{hit[1]}: {hit[0]}"
-    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(command)):
+    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
         return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
         return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
@@ -409,7 +410,7 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
         return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
     if m := _STONER_RUN.search(command):
         return DENY, f"{t('실행 등록')}: {m.group(0).strip()}"
-    if m := _STONER_SETTING.search(command):
+    if m := _STONER_SETTING.search(ran.command_text):
         return ASK, f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
     if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if instruction_path(p)), None)):
         return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
