@@ -494,15 +494,16 @@ CREATE TABLE IF NOT EXISTS assignment (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
 -- 지난 배정 세션의 늦은 회신 (assignment.hold). 전달·할 일 반영 없이 dispatcher 검토용으로만 보관 (stoner task --json held_replies).
--- 같은 원 메시지·할 일·epoch·세션의 재시도는 한 건만
+-- 같은 원 메시지·할 일·epoch·세션·본문의 재전송은 한 건만 (본문이 다르면 각각 남김: body_hash = sha256(body))
 CREATE TABLE IF NOT EXISTS held_reply (
     reply_to        TEXT NOT NULL,
     task_id         INTEGER NOT NULL,
     epoch           INTEGER NOT NULL,
     session_id      TEXT NOT NULL,
+    body_hash       TEXT NOT NULL,
     body            TEXT NOT NULL,
     held_at         REAL NOT NULL,
-    PRIMARY KEY (reply_to, task_id, epoch, session_id)
+    PRIMARY KEY (reply_to, task_id, epoch, session_id, body_hash)
 );
 """
 

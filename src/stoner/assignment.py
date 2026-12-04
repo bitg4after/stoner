@@ -10,16 +10,19 @@ history and no handoff (manual rows, legacy rows) stay unassigned.
 M1b fencing: an ACK with a state (`fence_ack`), a session's `stoner task set` (`fence_task_write`) and a
 task-linked reply (`fence_reply`) must come from the latest epoch's session. A stale ACK or task write is
 refused with `Stale`, naming the current epoch. A stale reply is not delivered: one copy per
-(source message, task, epoch, session) goes to `held_reply` for dispatcher review and `Held` is raised.
+(source message, task, epoch, session, body) goes to `held_reply` for dispatcher review and `Held` is
+raised. A resend of the same text adds nothing; a different text (a later final result) is kept too.
 A held reply never moves the task, its note or its assignment.
 
 Reply binding (which replies are task-linked):
 1. `reply_to` is a handoff linked to a task, now (`task.handoff_id`) or earlier (`assignment.handoff_id`).
 2. Ambiguously bound: `reply_to` is another message addressed to the sender whose own `reply_to` or
-   `refs` (`#id`) name such a handoff, one hop only (a dispatcher follow-up about the task).
+   `refs` (`#id`) name such a handoff, one hop only (a dispatcher follow-up about the task). A follow-up
+   of a follow-up, or one that names no task handoff, is general mail.
 The fence applies only when the sender holds or held an assignment of that task, so other sessions'
-replies stay general mail. Candidates in several tasks, or a legacy handoff (no assignment rows) linked
-to several tasks, are refused with `Ambiguous`. A legacy handoff linked to one task keeps the old flow.
+replies stay general mail. A sender that is the current session of every candidate task replies as
+usual. Otherwise several candidate tasks, or a legacy handoff (no assignment rows) linked to several
+tasks, are refused with `Ambiguous`. A legacy handoff linked to one task keeps the old flow.
 
 Leases, heartbeats and reassignment (M1c) come later.
 
@@ -41,9 +44,9 @@ _EN = {
     "할 일 #{id} 은 이제 epoch {epoch} ({owner}) 배정 — 이 세션의 쓰기는 반영하지 않음":
         "task #{id} is now epoch {epoch} ({owner}); this session's write was not applied",
     "회신 보류: 할 일 #{id} 은 이제 epoch {epoch} ({owner}) 배정 — 전달하지 않고 dispatcher 검토로 남김 "
-    "(stoner task --json held_replies)":
+    "(stoner task --json held_replies). 다른 세션이 맡았으니 다른 주소로 다시 보내지 말 것":
         "reply held: task #{id} is now epoch {epoch} ({owner}); not delivered, kept for dispatcher review "
-        "(stoner task --json held_replies)",
+        "(stoner task --json held_replies). Another session owns the task: do not resend it another way",
     "메시지 {id} 가 할 일 여러 개({tasks})에 이어져 어느 배정인지 알 수 없음 — 반영하지 않음 (dispatcher 에게 확인)":
         "message {id} is linked to several tasks ({tasks}), so the assignment is ambiguous; not applied "
         "(ask the dispatcher)",
@@ -66,7 +69,8 @@ class Held(ValueError):
     def __init__(self, task_id: int, epoch: int, owner: str):
         self.task_id, self.epoch, self.owner = task_id, epoch, owner
         super().__init__(t("회신 보류: 할 일 #{id} 은 이제 epoch {epoch} ({owner}) 배정 — 전달하지 않고 dispatcher 검토로 남김 "
-                           "(stoner task --json held_replies)", id=task_id, epoch=epoch, owner=owner[:8]))
+                           "(stoner task --json held_replies). 다른 세션이 맡았으니 다른 주소로 다시 보내지 말 것",
+                           id=task_id, epoch=epoch, owner=owner[:8]))
 
 
 class Ambiguous(ValueError):
@@ -280,20 +284,23 @@ def fence_reply(conn: sqlite3.Connection, reply_to: str, sender: str, body: str,
     """Before a reply is stored: let a current-assignment or unrelated reply through, refuse an ambiguous
     one, and hold a late one (committed here, so the caller's rollback on Held keeps the held copy)."""
     from stoner import store
+    import hashlib
+
     me = store.resolve_session(conn, sender)
     ids = _reply_tasks(conn, reply_to, me)
-    if not ids:
+    current = {tid for tid in ids if store.resolve_session(conn, latest(conn, tid)[1]) == me}
+    if current == ids:  # the sender holds every candidate now (or there is none): ordinary reply
         return
     if len(ids) > 1:
         raise Ambiguous(reply_to, ids)
     task_id = next(iter(ids))
     last = latest(conn, task_id)
-    if store.resolve_session(conn, last[1]) == me:
-        return
     mine = max(e for e, s in conn.execute("SELECT epoch, session_id FROM assignment WHERE task_id = ?", (task_id,))
                if store.resolve_session(conn, s) == me)
-    conn.execute("INSERT OR IGNORE INTO held_reply (reply_to, task_id, epoch, session_id, body, held_at) "
-                 "VALUES (?, ?, ?, ?, ?, ?)", (reply_to, task_id, mine, me, body, now))
+    # A resend of the same text is one copy; a different text (e.g. a later final result) is kept as well.
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    conn.execute("INSERT OR IGNORE INTO held_reply (reply_to, task_id, epoch, session_id, body_hash, body, held_at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)", (reply_to, task_id, mine, me, digest, body, now))
     conn.commit()
     raise Held(task_id, last[0], last[1])
 

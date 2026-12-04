@@ -400,13 +400,57 @@ def test_followup_reply_from_current_or_unassigned_session_is_mail(conn, monkeyp
     assert tasks.get(conn, tid).note is None  # a follow-up reply is mail, not the task's reply
 
 
-def test_reply_bound_to_two_tasks_is_refused(conn, monkeypatch, capsys):
+def test_reply_bound_to_two_tasks_is_mail_while_current_in_both(conn, monkeypatch, capsys):
     first = handoff(conn, channel_request(conn, "first job"))
     second = handoff(conn, channel_request(conn, "second job", now=NOW - 550))
+    note = followup(conn, WORK, first, second)  # the dispatcher asks one worker about both of its tasks
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "both on track")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, note)]
+
+
+def test_reply_bound_to_two_tasks_is_refused_once_one_moved_on(conn, monkeypatch, capsys):
+    first = handoff(conn, channel_request(conn, "first job"))
+    src2 = channel_request(conn, "second job", now=NOW - 550)
+    second = handoff(conn, src2)
     note = followup(conn, WORK, first, second)
+    handoff(conn, src2, to=OTHER, now=NOW - 50)  # task #2 moves to OTHER after the follow-up
     code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "which one?")
     assert code != 0 and "#1" in out and "#2" in out, out
     assert replies_from(conn, WORK) == []
+    assert board(monkeypatch, capsys)["held_replies"] == []
+
+
+def test_late_replies_with_different_text_are_each_held(conn, monkeypatch, capsys):
+    tid, hid, _ = reassigned(conn, monkeypatch, capsys)
+    for body in ("progress 50%", "FINAL RESULT", "FINAL RESULT"):  # a resend of the same text adds nothing
+        code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, body)
+        assert code != 0 and "epoch 2" in out, out
+    held = board(monkeypatch, capsys)["held_replies"]
+    assert [(h["task_id"], h["epoch"], h["reply_to"], h["body"]) for h in held] == [
+        (tid, 1, hid, "progress 50%"), (tid, 1, hid, "FINAL RESULT")]
+
+
+def test_two_hop_followup_reply_stays_mail(conn, monkeypatch, capsys):
+    """Binding is one hop: a follow-up of a follow-up is not task-linked, even from a superseded session."""
+    _, hid, _ = reassigned(conn, monkeypatch, capsys)
+    first = followup(conn, WORK, hid)
+    second = followup(conn, WORK, first, now=NOW - 50)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", second, "fyi")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, second)]
+    assert board(monkeypatch, capsys)["held_replies"] == []
+
+
+def test_followup_naming_no_task_handoff_stays_mail(conn, monkeypatch, capsys):
+    reassigned(conn, monkeypatch, capsys)
+    with conn:
+        unrelated = mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=WORK, body="note",
+                                 now=NOW - 80)
+    note = followup(conn, WORK, unrelated, now=NOW - 50)
+    code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "ok")
+    assert code == 0, out
+    assert [r[1:] for r in replies_from(conn, WORK)] == [(DISP, note)]
     assert board(monkeypatch, capsys)["held_replies"] == []
 
 
