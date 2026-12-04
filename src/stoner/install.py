@@ -356,11 +356,12 @@ def codex_auto_approve(tools: tuple[str, ...], dry_run: bool, approve: bool | No
     return added if changed or dry_run else []
 
 
-def _ask(question: str) -> bool:
+def _ask(question: str, default: bool = False) -> bool:
     import sys
-    if not sys.stdin.isatty():  # 에이전트·스크립트가 돌릴 때는 묻지 않고 기본값(아니오)
+    if not sys.stdin.isatty():  # 에이전트·스크립트가 돌릴 때는 묻지 않고 아니오 (동의는 명시 옵션으로)
         return False
-    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    answer = input(f"{question} {'[Y/n]' if default else '[y/N]'} ").strip().lower()
+    return answer in ("y", "yes") or (default and not answer)
 
 
 def mcp_command() -> list[str]:

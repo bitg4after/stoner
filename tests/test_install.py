@@ -467,7 +467,8 @@ def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, 
                 'exclude_tmpdir_env_var = true\n[other]\nkey = "keep"\n')
     config.write_text(original)
 
-    def decline(prompt):
+    def decline(prompt, default=False):
+        assert default
         preview = capsys.readouterr().out
         if codex_sandbox.RULES_NAME in preview:
             assert '+prefix_rule(pattern = ["git", "push"], decision = "prompt",' in preview
@@ -500,6 +501,23 @@ def test_codex_sandbox_requires_consent_backs_up_and_merges(codex_sandbox_home, 
     assert codex_sandbox.status(roots)[0]
     codex_sandbox.offer(roots, dry_run=False, approve=True)
     assert config.read_text() == updated
+
+
+@pytest.mark.parametrize("tty, answer, applied", [
+    (True, "", True), (True, "n", False), (False, "", False),
+])
+def test_codex_sandbox_prompt_defaults_to_yes_only_interactively(codex_sandbox_home, monkeypatch, tty, answer, applied):
+    import builtins
+    import sys
+    from stoner import codex_sandbox
+
+    config, roots = codex_sandbox_home
+    prompts = []
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    monkeypatch.setattr(builtins, "input", lambda prompt: prompts.append(prompt) or answer)
+    codex_sandbox.offer(roots, dry_run=False, approve=None)
+    assert config.exists() is applied and codex_sandbox.rules_path().exists() is applied
+    assert all(prompt.endswith("[Y/n] ") for prompt in prompts) and len(prompts) == (2 if tty else 0)
 
 
 def test_codex_sandbox_reports_missing_and_can_create_config(codex_sandbox_home):
@@ -589,7 +607,7 @@ def test_codex_sandbox_does_not_overwrite_concurrent_edit(codex_sandbox_home, mo
     config.parent.mkdir()
     config.write_text('model = "old"\n')
 
-    def edit_and_accept(prompt):
+    def edit_and_accept(prompt, default=False):
         config.write_text('model = "edited while prompting"\n')
         return True
 
@@ -801,7 +819,8 @@ def test_setup_covers_real_codex_mcp_registration(codex_sandbox_home, monkeypatc
     config.parent.mkdir()
     if original is not None:
         config.write_bytes(original)
-    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import", *(["--no-codex-approve"] if opt_out else [])])
+    monkeypatch.setattr(sys, "argv", ["stoner", "setup", "--no-import", "--no-codex-sandbox",
+                                       *(["--no-codex-approve"] if opt_out else [])])
     prompts = []
 
     def answer(prompt):
@@ -1041,7 +1060,7 @@ def test_codex_current_roots_block_sandbox_changes(codex_sandbox_home, monkeypat
     )
     config.write_text(original)
     monkeypatch.setenv("STONER_LANG", "en")
-    monkeypatch.setattr(install, "_ask", lambda _: pytest.fail("unsafe proposal reached the consent prompt"))
+    monkeypatch.setattr(install, "_ask", lambda *_, **__: pytest.fail("unsafe proposal reached the consent prompt"))
 
     ok, detail = codex_sandbox.status(required)
     assert not ok and "existing writable_roots" in detail
