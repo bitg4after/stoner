@@ -30,7 +30,7 @@ ALLOWED = [
     "sed 's/a/b/g' a.py", "awk '{print $1}' a.txt", "sort a.txt | uniq -c", "jq .x a.json", "cd src && ls",
     'stoner query "SELECT id FROM message WHERE created_at > 5"', "stoner query --tables",
     "stoner log --file listen -n 20 | tail -3", "stoner log --msg ab12", "stoner net status", "stoner status",
-    "stoner who", "stoner send --help", "ls ~/.stoner/data | head", "du -sh ~/.stoner/data",
+    "stoner who", "stoner who --tag infra", "stoner send --help", "ls ~/.stoner/data | head", "du -sh ~/.stoner/data",
     "stoner task list --json", "stoner tag show infra", "stoner goal show release",
     "stoner memo --by-kind", "stoner memo --all --ticket APP-1", "stoner memo --show 3", "stoner memo --search example",
     "sqlite3 -readonly other.db 'SELECT count(*) FROM t'", "sqlite3 -readonly other.db '.schema t'",

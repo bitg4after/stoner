@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 읽기 전용 `stoner who [--tag <태그>]` 명령을 추가합니다. MCP `who` 도구와 같은 살아 있는 세션 목록을 보여 주므로, 이미 `stoner who` 를 안내하던 send 오류·guard 안내·dispatcher 원칙 문서가 실제 명령을 가리킵니다. guard 는 계속 확인창 없이 허용합니다.
+
 - handoff 깨우기 알림에 accepted 로 맡았으면 같은 턴에서 바로 작업을 시작하라는 안내를 더합니다. Codex 세션이 handoff 를 accepted 로 맡은 턴을 상태 그대로, 넘긴 쪽에 보낸 메시지 없이 끝내면 넘긴 쪽에 그 handoff 에 대한 자동 회신을 한 번 보내 작업이 시작되지 않았을 수 있다고 알립니다 (#244).
 
 - M2a 승인 읽기 모델을 추가합니다. `approval`·추가 전용 `approval_transition` 표가 실행 요청과 원격 권한 확인을 같은 상태 어휘로 투영하며, 업그레이드 때 한 번 가져오고 이후 기존 기록과 함께 씁니다. `stoner approval [--json]`은 목록과 지금의 원본 차이를 보여 주고 동기화하거나 쓰지 않습니다. 원장 행은 어떤 권한도 만들지 않으며 /pending·run 목록·할 일표는 그대로입니다.
