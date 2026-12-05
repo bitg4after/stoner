@@ -13,10 +13,11 @@ guard 가 막지 않게 함. guard 가 막지 않는 것뿐이고 자동 승인�
   (허용 사용자·승인 대화·승인 사용자·그 카드 글·1회용 nonce·버튼 바꿔치기 확인·대화 인원)을 거친 것만 → listen 이 실행 직전
   판정을 다시 계산해 카드와 같을 때만 `guard_policy.Exceptions.grant(origin="button")`. 코드 입력·CLI·MCP·소켓으로는 못 만듦.
 - 묶임: 요청(카드 ID)·세션·규칙 ID(출처 포함)·정책 버전, 그리고 `binding` 키 = 명령 전체 글 + 실제 cwd(경로·identity) +
-  구성 요소마다의 규칙·판정·지문 + 명령의 모든 리터럴 낱말·리다이렉트 대상을 cwd 기준으로 푼 실제 경로·identity.
-  glob·변수·명령 치환처럼 대상을 확정할 수 없는 명령, 작업 폴더를 옮기는 명령(cd·pushd·popd·-C·--chdir 등)·셸·
-  인터프리터가 낀 명령, 부모 폴더가 없는 새 대상·끊긴 링크는 예외 대상이 아님 (확인 유지). 아직 없는 파일은 부모 폴더의
-  실제 경로·identity 와 이름에 묶임. 10분, 한 번.
+  구성 요소마다의 규칙·판정·지문 + 경로 피연산자·리다이렉트 대상을 cwd 기준으로 푼 실제 경로·identity.
+  허용 목록(_SPECS: cat·head·tail·wc·rm·rmdir·mv·cp·ln·touch·mkdir·chmod, launchctl setenv·unsetenv·getenv)의 명령만,
+  옵션을 명령별로 해석함. 모르는 명령·감싸는 명령(env·sudo·command…)·모르는 옵션·긴 옵션·glob·변수·명령 치환이 끼면
+  예외 대상이 아님 (확인 유지). 아직 없는 파일은 OS 가 찾을 부모 폴더(정규화 없이 링크를 따라간 실제 경로)·identity 와
+  이름에 묶임; 접근 실패·부모 없음·끊긴 링크는 거절. 10분, 한 번.
   명령 이름은 PATH 로 풀지 않고 글자로만 묶음 (hook·listen 의 PATH 가 달라서; 한계).
 - 강한 거부(deny)·모호한 해석(incomplete)·dispatcher 는 요청도 소진도 안 됨. 끝난 세션은 소진 못 함.
 - 예외는 listen 메모리에만. listen 재시작·정책 버전 바뀜·두 설정의 승인이 바뀜(승인 세대, 소진 때 바로 확인)·listen 관리
@@ -33,9 +34,9 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import secrets
 import socket
+import stat as stat_mod
 import sys
 import threading
 import time
@@ -51,8 +52,9 @@ _EN = {
     "이 명령은 일회 예외 대상이 아님 (guard 가 확인을 띄우는 명령만, 막는 명령·해석이 모호한 명령은 안 됨): {rule}":
         "this command cannot get a one-time exception (only commands the guard asks about; not blocked or "
         "ambiguous ones): {rule}",
-    "대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환·작업 폴더 이동·셸·없는 폴더·끊긴 링크)":
-        "a command whose targets cannot be identified gets no one-time exception (globs, variables, substitutions, folder changes, shells, missing folders, dangling links)",
+    "대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (지원 명령·옵션만, glob·변수·치환·확인 못 하는 경로 안 됨)":
+        "a command whose targets cannot be identified gets no one-time exception (supported commands and options only; "
+        "no globs, variables, substitutions or unresolvable paths)",
     "명령이 너무 김 ({n}자 넘음)": "command too long (over {n} characters)",
     "명령에 보이지 않는 문자가 있음": "the command has invisible characters",
     "일회 예외 요청 내용이 기록과 다름": "the one-time exception request differs from the record",
@@ -184,69 +186,124 @@ def sweep(conn) -> None:
 # ---------- 대상 식별 ----------
 
 def _identity(path: str) -> list | None:
-    """실제 경로와 (장치, inode). 아직 없으면 그 파일을 담을 부모 폴더의 실제 경로·identity 와 파일 이름 (만들 파일은
-    부모 폴더에 묶임). 부모 폴더도 없거나·끊긴 링크·읽을 수 없으면 None (대상을 확정할 수 없음)."""
+    """실제 경로와 (장치, inode). 아직 없으면(ENOENT) OS 가 원래 경로를 따라 찾을 부모 폴더의 실제 경로·identity 와
+    파일 이름 (만들 파일은 그 부모에 묶임). 글자 정규화(normpath)를 하지 않음: `lnk/../x` 의 부모는 lnk 가 가리키는 곳의
+    부모. 접근 실패 등 다른 오류·끊긴 링크·부모가 폴더가 아님·이름이 비었거나 '.'·'..' 면 None (대상을 확정할 수 없음)."""
     try:
         st = os.stat(path)
         return [os.path.realpath(path), st.st_dev, st.st_ino]
+    except FileNotFoundError:
+        pass
     except OSError:
-        if os.path.lexists(path):
-            return None  # 끊긴 링크: 만들어질 곳을 확정할 수 없음
-    parent, name = os.path.split(os.path.normpath(path))
+        return None  # 권한 없음·루프 등: 없는 것과 구분 못 함
+    if os.path.lexists(path):
+        return None  # 끊긴 링크: 만들어질 곳을 확정할 수 없음
+    parent, name = os.path.split(path)
+    if name in ("", ".", ".."):
+        return None
     try:
-        st = os.stat(parent)
-    except OSError:
+        st = os.stat(parent)  # OS 의 경로 해석 (링크를 따라간 뒤 ..)
+        real = os.path.realpath(parent, strict=True)
+        rst = os.stat(real)
+    except (OSError, ValueError):
         return None
-    if not os.path.isdir(parent):
+    if not stat_mod.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (rst.st_dev, rst.st_ino):
+        return None  # realpath 가 OS 와 다른 폴더를 가리킴
+    return ["new", real, st.st_dev, st.st_ino, name]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Spec:
+    """예외를 줄 수 있는 명령의 인자 형식. flags: 값 없는 짧은 옵션(묶어 쓰기 가능), valued: 값을 받는 짧은 옵션
+    (값은 경로가 아닌 수·모드), text_operands: 앞에서부터 경로가 아닌 피연산자 수, 나머지 피연산자는 모두 경로."""
+    flags: str = ""
+    valued: str = ""
+    text_operands: int = 0
+
+
+# 허용 목록 (리뷰 #152 r3): 피연산자 의미를 아는 명령·옵션만. 모르는 명령·감싸는 명령(env·sudo·command…)·모르는 옵션·
+# 긴 옵션이면 예외 대상이 아님 (확인 유지). 작업 폴더를 옮기거나 다른 코드를 실행하는 명령은 목록에 없음.
+_SPECS = {
+    "cat": _Spec("benstuv"),
+    "head": _Spec("qv", "nc"),
+    "tail": _Spec("fFqrv", "nc"),
+    "wc": _Spec("clmw"),
+    "rm": _Spec("dfiIPRrvWx"),
+    "rmdir": _Spec("pv"),
+    "mv": _Spec("fhinv"),
+    "cp": _Spec("acfHilLnPpRrsvXx"),
+    "ln": _Spec("fFhinsv"),
+    "touch": _Spec("achm"),
+    "mkdir": _Spec("pv", "m"),
+    "chmod": _Spec("fhHLPRv", text_operands=1),
+}
+_LAUNCHCTL_TEXT = frozenset({"setenv", "unsetenv", "getenv"})  # 피연산자가 모두 글 (파일 아님)
+
+
+def _paths(c) -> list | None:
+    """이 명령에서 경로로 쓰이는 낱말 (피연산자·리다이렉트 대상). 형식을 모르면 None."""
+    if c.interpreter_input is not None or not c.argv or "/" in c.argv[0]:
         return None
-    return ["new", os.path.realpath(parent), st.st_dev, st.st_ino, name]
-
-
-# 작업 폴더를 옮기는 명령·옵션, 다른 명령을 감싸는 앞 낱말. 처음 cwd 하나로 푼 상대경로가 실제 대상과 다를 수 있어서
-# 이런 명령이 낀 명령은 예외 대상이 아님 (확인 유지). 셸·인터프리터는 그 안의 대상을 알 수 없어서 마찬가지.
-_MOVES_CWD = frozenset({"cd", "pushd", "popd", "chdir"})
-_CWD_OPTION = re.compile(r"-[A-Za-z]*C|--(?:chdir|directory|git-dir|work-tree)\b")
-_WRAPPERS = frozenset(shellscan._PREFIX | {"(", "sudo", "doas", "nice", "nohup", "time", "timeout", "caffeinate"})
-
-
-def _supported(c) -> bool:
-    """대상을 처음 cwd 기준으로 풀어도 되는 명령인지: 작업 폴더를 옮기지 않고 다른 코드를 실행하지 않음."""
-    if c.interpreter_input is not None:
-        return False
-    if any(_CWD_OPTION.match(w) for w in c.argv[1:]):
-        return False
-    wrapped = False
-    for w in c.argv:  # 명령 이름 위치의 낱말들 (감싸는 명령·그 옵션·대입을 지나며)
-        name = w.rsplit("/", 1)[-1]
-        if name in _MOVES_CWD or shellscan._EXEC.fullmatch(name):
-            return False
-        if name in _WRAPPERS:
-            wrapped = True
-            continue
-        if wrapped and (w.startswith("-") or shellscan._ASSIGN.match(w)):
-            continue
-        if not wrapped:
-            break
-        wrapped = False  # 감싸는 명령의 옵션 값일 수 있는 낱말 하나 뒤의 이름도 봄 (sudo -u x cd)
-    return True
+    name, args = c.argv[0], c.argv[1:]
+    paths: list = []
+    if name == "launchctl":
+        if not args or args[0] not in _LAUNCHCTL_TEXT or any(a.startswith("-") for a in args):
+            return None
+    elif name in _SPECS:
+        spec = _SPECS[name]
+        operands, i, opts = [], 0, True
+        while i < len(args):
+            a = args[i]
+            i += 1
+            if opts and a == "--":
+                opts = False
+            elif opts and a.startswith("-") and a != "-":
+                if a.startswith("--"):
+                    return None  # 긴 옵션은 해석하지 않음
+                for j, ch in enumerate(a[1:], 1):
+                    if ch in spec.valued:
+                        if j == len(a) - 1:  # 값이 다음 낱말
+                            if i >= len(args):
+                                return None
+                            i += 1
+                        break  # 붙은 값 (-n3)
+                    if ch not in spec.flags:
+                        return None
+            else:
+                operands.append(a)
+        if len(operands) <= spec.text_operands or "-" in operands:
+            return None
+        paths = operands[spec.text_operands:]
+    else:
+        return None
+    for op, target in c.redirections:
+        if op in (">&", "<&") and (target.isdigit() or target == "-"):
+            continue  # 파일 설명자 복제
+        if op == "<<<":
+            continue  # here-string: 글
+        paths.append(target)
+    return paths
 
 
 def binding(command: str, cwd: str, decision) -> str | None:
     """명령 전체와 해석된 대상 전체를 묶는 키. 대상을 확정할 수 없으면 None (그 명령은 예외 대상이 아님 — 확인 유지).
-    낱말마다 cwd 기준 경로로 풀어 실제 경로·identity 를 넣음 (대상이 아닌 낱말은 cwd 안의 '새 파일' 로 들어가고, 그 이름의
-    파일이 생기면 키가 바뀜 — 넓게 묶을 뿐 좁아지지 않음). 작업 폴더를 옮기는 명령(cd·pushd·popd·-C·--chdir 등)·셸·
-    인터프리터가 끼거나, 아직 없는 대상의 부모 폴더가 없거나 끊긴 링크면 None."""
+    허용 목록(_SPECS·launchctl 의 글 하위 명령)의 명령만: 옵션을 명령별로 해석해 경로 피연산자·리다이렉트 대상을 골라
+    cwd 기준 실제 경로·identity 를 넣음. 모르는 명령·감싸는 명령·모르는 옵션, glob·변수·치환, 아직 없는 대상의 부모를
+    확정할 수 없음(_identity) 이면 None. 작업 폴더를 옮기는 명령·셸·인터프리터는 목록에 없어서 늘 None."""
     parsed = shellscan.parse(command)
     if parsed.incomplete or not parsed.commands:
         return None
     targets = []
     for c in parsed.commands:
-        if not all(c.literal) or not _supported(c):
+        if not all(c.literal):
             return None
         words = list(c.argv) + [r[1] for r in c.redirections]
-        for w in words:
-            if not isinstance(w, str) or _GLOB & set(w) or "$" in w or "`" in w:
-                return None
+        if any(not isinstance(w, str) or _GLOB & set(w) or "$" in w or "`" in w for w in words):
+            return None
+        paths = _paths(c)
+        if paths is None:
+            return None
+        for w in paths:
             p = os.path.expanduser(w) if w.startswith("~") else w
             ident = _identity(os.path.join(cwd, p))
             if ident is None:
@@ -286,7 +343,7 @@ def describe(conn, session: str, cwd: str, command: str):
                            "{rule}", rule=d.rule_id))
     key = binding(command, cwd, d)
     if key is None:
-        raise ValueError(t("대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환·작업 폴더 이동·셸·없는 폴더·끊긴 링크)"))
+        raise ValueError(t("대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (지원 명령·옵션만, glob·변수·치환·확인 못 하는 경로 안 됨)"))
     d = dataclasses.replace(d, target_fingerprint=key)
     payload = {"v": 1, "cwd": cwd, "command": command, "session": session, "provenance": prov, "rule_id": d.rule_id,
                "fingerprint": key, "policy_version": d.policy_version}
