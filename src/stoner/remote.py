@@ -145,7 +145,9 @@ FULL_PART = 2500                    # 전체 내용을 나눠 보낼 때 한 글
 TRANSCRIPT_TAIL = 256 * 1024
 VIA_DISPATCHER = "remote_via_dispatcher"  # off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·알림)
 FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 안 가져가면 채널로 바로 보냄
-REISSUABLE = ("recorded", "forwarded", "sent", "expired")  # 창이 아직 열려 있으면 버튼을 다시 줄 수 있는 상태
+# 창이 아직 열려 있으면 버튼을 다시 줄 수 있는 상태. stale(컴퓨터에서 처리됨·다음으로 넘어감으로 닫음)도: 그렇게 닫은
+# 판정이 틀렸고 창이 실제로 열려 있으면(reissue 가 _moved_on·화면을 다시 봄) 답이 안 들어간 채로 남지 않게 다시 물음
+REISSUABLE = ("recorded", "forwarded", "sent", "expired", "stale")
 PENDING_WINDOW = 86400.0            # /pending 이 보는 기간
 CODEX_WORKER = "codex-worker"       # status only, including legacy rows created with this mode
 
@@ -800,9 +802,19 @@ def _rows(conn, where: str, args=()) -> list[dict]:
 
 def _moved_on(conn, row: dict) -> bool:
     """기록 뒤 그 세션에 hook 활동이 있었으면(컴퓨터에서 답함·다음 턴) 원격 답은 무효.
-    다시 발급한 버튼은 처음 창이 뜬 시각(origin_at) 기준 (창이 열린 동안은 hook 활동이 없음)."""
+    다시 발급한 버튼은 처음 창이 뜬 시각(origin_at) 기준.
+    창이 열린 동안에도 병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올림 → 이 창과 함께 연 대기
+    (waittab, 그 도구의 tool_use_id 를 앎)가 아직 안 풀렸으면 넘어가지 않은 것. 대기는 그 도구 실행·프롬프트·Stop 에만 풀림."""
+    origin = row.get("origin_at") or row["created_at"]
     r = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
-    return bool(r) and r[0] > (row.get("origin_at") or row["created_at"]) + STALE_SLACK
+    if not (r and r[0] > origin + STALE_SLACK):
+        return False
+    if row["kind"] != "permission":
+        return True
+    return not conn.execute(
+        "SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL AND reason = 'permission' "
+        "AND tool_use_id IS NOT NULL AND tool_use_id != '' AND since <= ?",
+        (row["session_id"], origin + STALE_SLACK)).fetchone()
 
 
 def _edit(ch, row: dict, suffix: str, log) -> None:
