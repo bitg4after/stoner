@@ -15,6 +15,8 @@ from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
+    "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)":
+        "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt)",
     "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)":
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
@@ -941,6 +943,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **net_inbox.SETTINGS,
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
                guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
+               "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
@@ -1003,6 +1006,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if value != "random" and value not in palettes.NAMES:
                     raise SystemExit(t("모르는 팔레트: {v} (random · {names})", v=args.value, names=" · ".join(palettes.NAMES)))
                 store.set_setting(conn, args.key, value)
+            elif args.key == "guard_evaluator" and args.value not in ("legacy", "table"):
+                raise SystemExit("guard_evaluator: legacy | table")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
