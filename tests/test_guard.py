@@ -402,6 +402,32 @@ def test_self_protect_expands_globs_in_cwd(monkeypatch, tmp_path):
     assert guard.self_protect("Bash", {"command": "cat f*"}, str(work))
     assert guard.self_protect("Bash", {"command": "cat f[01]"}, str(work)) is None
 
+
+def test_self_protect_expands_zsh_globs(monkeypatch, tmp_path):
+    """Claude Code 의 Bash 는 zsh: 묶음 고르기 `(r|x)l`·숫자 범위 `r<->`·여러 단계 `**/y`·`[.x.]` 를 글자로 읽는 대괄호도
+    데이터 폴더로 풀리면 확인 (#148 재리뷰). zsh 를 부르지 않고 넓게(`*` 로) 펼침. 데이터로 안 풀리면 그대로."""
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "h/app"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "h/app/data/db.sqlite"))
+    store.connect().close()
+    work = tmp_path / "work"
+    (work / "s/deep").mkdir(parents=True)
+    (work / ".git/x").mkdir(parents=True)
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "r12").symlink_to(store.db_path())
+    (work / "s/deep/y").symlink_to(store.db_path())
+    (work / ".git/x/h").symlink_to(store.db_path())
+    (work / "README").write_text("x")
+    for command in ["cat (r|x)l", "cat r(l|x)", "cat ((r|q)|x)l", "cat r<->", "cat r<1-20>", "cat<r<->", "cat **/y",
+                    "cat ***/y", "cat s/**/y", "cat **/deep/y", "cat [r[:alpha:][.x.]l", "cat [r[=x=]l",
+                    "cat ../h/(app|x)/data/db.sqlite", "echo ok; cat (rl|zz)"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat **/README", "cat **/z", "cat **/h",
+                    "ls **/y", "cat 'r(l|x)'x"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # `**` 로 훑는 폴더가 상한을 넘으면 다 못 봄 → 확인
+    monkeypatch.setattr(guard, "MAX_GLOB_MATCHES", 1)
+    assert guard.self_protect("Bash", {"command": "cat **/z"}, str(work))
+
 # ---------- 우회 막기 (보안 #15) ----------
 
 def _guarded_session(conn, sid, now, agent="claude"):

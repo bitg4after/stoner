@@ -1432,7 +1432,31 @@ mod tests {
         std::fs::write(tmp.join("w/new"), "x").unwrap();
         assert_eq!(glob_expand("n*", &cwd, 100, &mut listing), Some(vec![]));
         assert_eq!(glob_expand("n*", &cwd, 100, &mut Listing::new()), Some(vec![format!("{cwd}/new")]));
+        // zsh `**`·`***` 조각은 여러 단계 (0단계 포함, 숨김 폴더는 안 들어감). 훑는 폴더가 cap 을 넘으면 None
+        std::fs::create_dir_all(tmp.join("w/s/deep")).unwrap();
+        std::fs::create_dir_all(tmp.join("w/.git/x")).unwrap();
+        std::fs::write(tmp.join("w/s/deep/y"), "x").unwrap();
+        std::fs::write(tmp.join("w/.git/x/y"), "x").unwrap();
+        assert_eq!(got("**/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("***/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("s/**/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("**/rl"), vec![format!("{cwd}/rl")]);
+        assert_eq!(glob_expand("**/z", &cwd, 1, &mut Listing::new()), None);
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn zsh_only_syntax_is_handed_to_python() {
+        // guard._zsh_words 가 넓게 펼치는 모양: 묶음 고르기·숫자 범위·대괄호 안 `[.`·`[=` → Rust 는 풀지 않고 넘김
+        for c in ["cat (r|x)l", "cat r<->", "cat r<1-20>", "cat<r<->", "cat [r[:alpha:][.x.]l", "cat [r[=x=]l",
+                  "cat (x)l", "cat ../h/(app|x)/db"] {
+            assert!(zsh_only(c), "{c}");
+        }
+        // `$(…)` 는 명령 치환이라 glob 묶음이 아님
+        for c in ["cat r*", "cat **/y", "cat [[:alpha:]]l", "ls | head", "(cd x && ls)", "echo a<b", "cat <in >out",
+                  "echo $(pwd)", "echo $(ls|head)"] {
+            assert!(!zsh_only(c), "{c}");
+        }
     }
 
     #[test]
