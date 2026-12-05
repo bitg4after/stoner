@@ -40,9 +40,15 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # 명령 안에서 glob 옵션을 켬 (extendedglob·globdots·kshglob·nocaseglob): glob 낱말은 무엇이든 맞는 것으로 봄
     "setopt globdots; cat **/h", "setopt extendedglob; cat rl##", "setopt extendedglob; cat ^zz",
     "setopt kshglob; cat +(r)l", "setopt nocaseglob; cat R*", "setopt EXTENDED_GLOB\ncat r#l",
+    # #150 재리뷰: cwd 밖 경로의 옵션 glob, `set -4`(GLOB_DOTS), 셸을 옵션과 함께 부름
+    "setopt extendedglob; cat ../h/^zz/data/db.sqlite", "setopt nocaseglob; cat ../h/AP*/data/db.sqlite",
+    "set -4; cat */x/h", "setopt -4; cat **/h", "options[extendedglob]=on; cat ../h/^zz/data/db.sqlite",
+    "zsh -o extendedglob -c 'cat ../h/^zz/data/db.sqlite'", "zsh --extendedglob -c 'cat ../h/^zz/data/db.sqlite'",
+    "zsh -4 -c 'cat */x/h'", "bash -O extglob -c 'cat ../h/+(app)/data/db.sqlite'",
 ]
 # Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법) 판정은 None 인 호출
-ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt"]
+ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt",
+            "setopt extendedglob; cat ../other/^zz", "zsh -o extendedglob -c 'cat ../other/*'"]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",
