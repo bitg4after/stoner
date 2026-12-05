@@ -173,6 +173,44 @@ pub fn mark_delivered(
 
 const USER_TEXT_MAX: usize = 500;
 
+/// mailbox.caller_session: 이 프로세스를 부른 에이전트 세션 (CLAUDE_CODE_SESSION_ID, 없으면 STONER_LAUNCH_ID 가 이어진 세션).
+/// 권한 근거가 아님: 작업 배정 표시 문구에만 씀
+pub fn caller_session(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    match crate::db::env_nonempty("CLAUDE_CODE_SESSION_ID").or_else(|| crate::db::env_nonempty("STONER_LAUNCH_ID")) {
+        Some(sid) => Ok(Some(crate::db::resolve_session(conn, &sid)?)),
+        None => Ok(None),
+    }
+}
+
+/// mailbox.sender_verified: MCP session 인자로 적은 발신자가 호출한 세션 자신인지. 모르면 false
+pub fn sender_verified(conn: &Connection, sender: &str) -> rusqlite::Result<bool> {
+    Ok(match caller_session(conn)? {
+        Some(caller) => crate::db::resolve_session(conn, sender)? == caller,
+        None => false,
+    })
+}
+
+/// mailbox.assignment_mark: 보낸 쪽이 확인된 dispatcher 의 handoff·event 면 `dispatcher 작업 배정` 표시.
+/// message_unverified_sender 를 읽지 못하면(표가 없는 옛 DB) 표시 없음
+pub fn assignment_mark(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    id: &str,
+    en: bool,
+) -> rusqlite::Result<Option<String>> {
+    if !(kind == "handoff" || kind == "event") || !is_dispatcher(conn, sender)? {
+        return Ok(None);
+    }
+    let unverified = conn
+        .query_row("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", [id], |_| Ok(()))
+        .optional();
+    Ok(match unverified {
+        Ok(None) => Some(text::text("mailbox.dispatcher_assignment", en, &[])),
+        _ => None,
+    })
+}
+
 /// 기록이 옛 세션 ID 에 남아 있어도 이어진 세션(continued_in)이면 dispatcher (mailbox.is_dispatcher 와 같음)
 pub fn is_dispatcher(conn: &Connection, sid: &str) -> rusqlite::Result<bool> {
     let me = crate::db::resolve_session(conn, sid)?;
@@ -358,6 +396,10 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
             String::new()
         };
         let mut head = format!("- #{} [{}{}] from {}", m.id, m.kind, state, display_sender(&m.sender));
+        // mailbox.head_marks: 배정 표시 · 채널/터미널 원문 표시 순서
+        if let Some(assigned) = assignment_mark(conn, &m.kind, &m.sender, &m.id, en)? {
+            head += &format!(" · {assigned}");
+        }
         let mark = user_mark(conn, &m.kind, &m.sender, &m.refs, en)?;
         if let Some((suffix, _)) = &mark {
             head += suffix;

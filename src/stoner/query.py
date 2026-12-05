@@ -30,7 +30,7 @@ t = i18n.translator(_EN)
 # inbound.text: 승인 전 받은 글(보류)은 어느 세션에도 보이지 않는 것이 원칙 — 승인한 글은 message.body 에 있음
 TABLES: dict[str, tuple[str, ...]] = {
     "message": (), "delivery": (), "outbound": (), "message_attachment": (), "inbound": ("text",),
-    "message_guard": (), "session_guard": (), "agent_session": (), "session_role": (), "spawned_session": (),
+    "message_guard": (), "message_unverified_sender": (), "session_guard": (), "agent_session": (), "session_role": (), "spawned_session": (),
     "spawned_work": (), "watchdog": (), "event_log": (),
 }
 _SCHEMA_TABLES = ("sqlite_master", "sqlite_schema")  # 표·열 이름만 (값 없음)
