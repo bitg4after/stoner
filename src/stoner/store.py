@@ -414,6 +414,12 @@ CREATE TABLE IF NOT EXISTS message_guard (
     peer            TEXT NOT NULL,      -- 원래 요청한 사람 (Slack 사용자 ID)
     PRIMARY KEY (message_id, peer)
 );
+-- 보낸 쪽을 확인하지 못한 메시지: stoner send --from·MCP session 인자의 발신자가 호출한 세션(CLAUDE_CODE_SESSION_ID·
+-- STONER_LAUNCH_ID)과 다르거나 호출 세션을 모름. dispatcher 작업 배정 표시를 붙이지 않음 (문구만, 권한 근거 아님).
+-- 여기 없는 메시지는 확인됐거나 stoner 내부가 보낸 것. Rust stoner-mcp 는 이런 송신을 Python 에 넘김
+CREATE TABLE IF NOT EXISTS message_unverified_sender (
+    message_id      TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS session_guard (
     session_id      TEXT NOT NULL,
     peer            TEXT NOT NULL,
