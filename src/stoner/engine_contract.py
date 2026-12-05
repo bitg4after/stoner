@@ -24,6 +24,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -162,6 +164,32 @@ def _load(text: str) -> Receipt:
 
 def _messages(env: Envelope) -> list[str]:
     return [str(m) for m in (env.ref.get("messages") or [])] if env.operation == "wake" else []
+
+
+_RID = re.compile(r"(push|shadow):(.+):([0-9a-f]{16})(?:#(\d+))?")
+
+
+def _rid_session(request_id: str) -> str | None:
+    """push_request_id 모양("push:<세션>:<해시>[#n]")의 세션 부분. 모양이 다르면 None."""
+    m = _RID.fullmatch(request_id or "")
+    return m.group(2) if m else None
+
+
+def _holder_alive(owner: str) -> bool:
+    """fallback 점유자("pid:토큰")의 프로세스가 살아 있는지. 모양이 다르면 죽은 것으로 봄."""
+    try:
+        pid = int(str(owner).split(":", 1)[0])
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def may_fallback(receipt: Receipt) -> bool:
@@ -330,7 +358,8 @@ class MemoryLedger(dict):
     def fallback_claimed(self, key) -> bool:
         return self._meta.get(key, _blank())["fallback"]
 
-    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str) -> bool:
+    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str, holder: str | None = None,
+                       until: float | None = None) -> bool:
         prior = self.get(key)
         meta = self._meta.get(key)
         if prior is not None:
@@ -436,22 +465,67 @@ class DbLedger(MutableMapping):
         row = self._row(key, "fallback")
         return bool(row and row[0])
 
-    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str) -> bool:
+    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str, holder: str | None = None,
+                       until: float | None = None) -> bool:
+        """holder·until: legacy 다음 경로를 맡은 호출자와 점유 만료 — 그 호출이 풀 때까지 다른 호출은 이 메시지를 맡지 못함
+        (held). holder 가 없으면 점유를 남기지 않음."""
+        until = until if holder else None
         with self.conn:
             self._begin()
             row = self._row(key, "receipt, fingerprint, fallback")
             if row is not None:
                 if row[2] or not may_fallback(_load(row[0])) or row[1] != fingerprint:
                     return False
-                self.conn.execute("UPDATE engine_receipt SET fallback = 1 WHERE adapter = ? AND operation = ? "
-                                  "AND request_id = ?", tuple(key))
+                self.conn.execute("UPDATE engine_receipt SET fallback = 1, fallback_owner = ?, fallback_until = ? "
+                                  "WHERE adapter = ? AND operation = ? AND request_id = ?", (holder, until, *key))
                 return True
             self.conn.execute(
                 "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, "
-                "reflected, fallback, session_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+                "reflected, fallback, session_id, fallback_owner, fallback_until, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)",
                 (*key, json.dumps(receipt.to_dict()), json.dumps(list(messages)), fingerprint, receipt.session,
-                 time.time()))
+                 holder, until, time.time()))
         return True
+
+    def held(self, session: str, now: float, holder: str | None = None) -> set[str]:
+        """다른 호출자가 legacy 다음 경로로 보내는 중인 이 세션의 메시지 (fallback 점유). 점유가 만료됐거나
+        맡은 프로세스가 없으면 무시 — 죽은 프로세스의 점유가 남아 막지 않게."""
+        out: set[str] = set()
+        for owner, until, msgs in self.conn.execute(
+                "SELECT fallback_owner, fallback_until, messages FROM engine_receipt WHERE session_id = ? "
+                "AND fallback = 1 AND fallback_owner IS NOT NULL", (session,)).fetchall():
+            if owner == holder or until is None or until <= now or not _holder_alive(owner):
+                continue
+            out.update(json.loads(msgs or "[]"))
+        return out
+
+    def release(self, holder: str) -> None:
+        """이 호출자의 fallback 점유를 품 (다음 경로가 끝남: 전달됐거나, 계약 경로면 그 요청이 결과를 기록함)."""
+        with _write(self.conn):
+            self.conn.execute("UPDATE engine_receipt SET fallback_owner = NULL, fallback_until = NULL "
+                              "WHERE fallback_owner = ?", (holder,))
+
+    def orphans(self) -> list[tuple[tuple, Receipt, list[str], set[str]]]:
+        """수신 세션을 복원하지 못한 시험판 receipt 중 끝나지 않은 것: (키, receipt, 메시지, 후보 세션).
+        후보는 request ID 의 세션, receipt 의 세션, 메시지의 수신 세션. 비어 있으면 어느 세션인지 모름."""
+        out = []
+        for a, o, rid, text, reflected, msgs in self.conn.execute(
+                "SELECT adapter, operation, request_id, receipt, reflected, messages FROM engine_receipt "
+                "WHERE session_id IS NULL").fetchall():
+            try:
+                r = _load(text)
+                ids = [str(m) for m in json.loads(msgs or "[]")]
+            except (ValueError, TypeError):
+                r, ids = None, []
+            if r is not None and not _open(r, bool(reflected)):
+                continue
+            cands = {s for s in (_rid_session(rid), r.session if r else None) if s}
+            if ids:
+                cands.update(row[0] for row in self.conn.execute(
+                    f"SELECT to_value FROM message WHERE to_type = 'session' AND id IN ({','.join('?' * len(ids))})",
+                    ids).fetchall() if row[0])
+            out.append(((a, o, rid), r, ids, cands))
+        return out
 
     def event(self, ekey) -> tuple[tuple, Receipt] | None:
         row = self.conn.execute("SELECT session_id, message_id, state, receipt FROM engine_event "
@@ -552,16 +626,19 @@ class Core:
     def may_fallback(receipt: Receipt) -> bool:
         return may_fallback(receipt)
 
-    def claim_fallback(self, adapter_id: str, env: Envelope, receipt: Receipt) -> bool:
+    def claim_fallback(self, adapter_id: str, env: Envelope, receipt: Receipt, *, holder: str | None = None,
+                       until: float | None = None) -> bool:
         """legacy 전송을 맡을 권리 — 요청마다 한 호출자만, 재시도·재시작을 통틀어 한 번 (원장에 표시).
-        허용 사유의 효과 없음 결과이고, 그 receipt 가 이 요청·세션의 것이며, 원래 대상이 지금도 맞을 때만."""
+        허용 사유의 효과 없음 결과이고, 그 receipt 가 이 요청·세션의 것이며, 원래 대상이 지금도 맞을 때만.
+        holder·until 을 주면 그 호출자가 풀 때까지(또는 만료·프로세스 종료까지) 메시지 점유를 유지 (DbLedger.held)."""
         if not may_fallback(receipt) or receipt.request_id != env.request_id or receipt.session != env.session:
             return False
         key = (adapter_id, env.operation, env.request_id)
         with self._lock(key):
             if self._stale(env.session, env.task, env.epoch, env.operation):
                 return False
-            return self.ledger.claim_fallback(key, receipt, _messages(env), env.fingerprint())
+            return self.ledger.claim_fallback(key, receipt, _messages(env), env.fingerprint(), holder=holder,
+                                              until=until)
 
     def unreflected(self) -> list[tuple[str, str, str]]:
         """전달은 확인됐지만 우편함 반영이 아직 안 된 wake 요청 (같은 요청을 다시 보내면 반영만 다시 함)."""
@@ -1125,6 +1202,10 @@ _EN["L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는�
     "L4 delivery unconfirmed: it is unknown whether {transport} accepted the notice for {session}, so it is not resent "
     "(request {rid}). It closes on its own once the mailbox records the delivery (hook delivery etc.); until then "
     "this message is not announced again.")
+_EN["L4 전달 보류: 이전 시험판 요청 {rid} 의 수신 세션을 확인할 수 없어 {session} 의 엔진 계약 "
+    "전송을 멈췄습니다. 그 메시지가 전달되거나 만료되면 자동으로 풀립니다."] = (
+    "L4 delivery held: the receiving session of an earlier trial request {rid} cannot be verified, so engine-contract "
+    "sends to {session} are paused. They resume on their own once its messages are delivered or expire.")
 _EN["L4 전달 거절(M8 enforce): {session} 의 {transport} 경로에 요구 능력 {missing} 이 "
     "없어 보내지 않았습니다 (요청 {rid}). 능력이 있는 세션으로 다시 배정하세요."] = (
     "L4 delivery refused (M8 enforce): the {transport} route of {session} lacks the required {missing}, so nothing "
@@ -1132,6 +1213,8 @@ _EN["L4 전달 거절(M8 enforce): {session} 의 {transport} 경로에 요구 �
 t = i18n.translator(_EN)
 RETENTION = 14 * 86400  # 끝난 receipt·이벤트·제출 경로 기록을 남기는 기간 (끝나지 않은 요청은 기간과 무관하게 남김)
 PRUNE_EVERY = 3600.0
+# fallback 점유 상한(초): 맡은 push 가 끝나면 바로 풀고, 프로세스가 죽으면 바로 무시. 살아 있는데 멈춘 호출만 이 시간 뒤 풀림
+FALLBACK_LEASE = 600.0
 _pruned_at: dict[str, float] = {}
 
 
@@ -1268,16 +1351,95 @@ def _unconfirmed_notice(key, session: str) -> str:
              session=session[:8], transport=key[0], rid=key[2])
 
 
-def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> set[str]:
+def restore_receipts(conn: sqlite3.Connection) -> int:
+    """시험판(6e074ae) receipt 의 빈 session_id·envelope 를 검증 가능한 근거로 채움 (store.connect 의 마이그레이션 안에서,
+    부른 쪽 트랜잭션으로). 근거: request ID 가 push_request_id 모양이고 그 세션·해시가 저장된 receipt 의 세션·메시지와 맞음.
+    봉투는 저장된 fingerprint 에서 다시 만든 봉투의 fingerprint 가 같을 때만. 못 채운 줄은 그대로 (orphans → 실행 때 막음).
+    채운 줄 수를 돌려줌."""
+    n = 0
+    for a, o, rid, text, msgs, fp in conn.execute(
+            "SELECT adapter, operation, request_id, receipt, messages, fingerprint FROM engine_receipt "
+            "WHERE session_id IS NULL").fetchall():
+        found = _verified_binding(o, rid, text, msgs, fp)
+        if found is None:
+            continue
+        session, envelope = found
+        conn.execute("UPDATE engine_receipt SET session_id = ?, envelope = ? WHERE adapter = ? AND operation = ? "
+                     "AND request_id = ? AND session_id IS NULL",
+                     (session, json.dumps(envelope) if envelope else None, a, o, rid))
+        n += 1
+    return n
+
+
+def _verified_binding(operation: str, rid: str, text: str, msgs: str, fp: str | None) -> tuple[str, dict | None] | None:
+    """(세션, 봉투 또는 None) — request ID·receipt·메시지 해시가 서로 맞을 때만. 하나라도 어긋나면 None."""
+    m = _RID.fullmatch(rid or "")
+    if not m:
+        return None
+    prefix, session, attempt = m.group(1), m.group(2), int(m.group(4) or 0)
+    try:
+        r = _load(text)
+        ids = [str(x) for x in json.loads(msgs or "[]")]
+    except (ValueError, TypeError):
+        return None
+    if not ids or r.session != session or r.request_id != rid or r.operation != operation:
+        return None
+    env, assignments = None, None
+    try:
+        op, fsession, task, epoch, ref = json.loads(fp) if fp else (None,) * 5
+    except (ValueError, TypeError):
+        op = None
+    if op == operation and fsession == session and isinstance(ref, dict) \
+            and sorted(str(x) for x in ref.get("messages") or []) == sorted(ids):
+        candidate = Envelope(contract=CONTRACT, request_id=rid, operation=op, session=session, ref=ref, task=task,
+                             epoch=epoch)
+        if candidate.well_formed() and candidate.fingerprint() == fp:
+            env, assignments = candidate.to_dict(), ref.get("assignments")
+    if rid not in {push_request_id(session, ids, attempt, prefix=prefix),
+                   push_request_id(session, ids, attempt, prefix=prefix, assignments=assignments)}:
+        return None
+    return session, env
+
+
+def _orphaned(conn: sqlite3.Connection, ledger: DbLedger, session: str, now: float) -> set[str]:
+    """수신 세션을 복원하지 못한 시험판 요청 중 이 세션일 수 있는 것(후보에 있거나 후보를 모름)의 아직 전달될 수 있는
+    메시지. 있으면 이 세션의 계약 전송을 멈추고 dispatcher 에 요청마다 한 번 알림. 메시지가 전달·만료되면 풀림."""
+    out: set[str] = set()
+    for key, _r, ids, cands in ledger.orphans():
+        if cands and session not in cands:
+            continue
+        live = ledger.live_messages(session, ids, now)
+        if not live:
+            continue
+        out.update(live)
+        _notify_once(conn, key, t("L4 전달 보류: 이전 시험판 요청 {rid} 의 수신 세션을 확인할 수 없어 {session} 의 엔진 계약 "
+                                  "전송을 멈췄습니다. 그 메시지가 전달되거나 만료되면 자동으로 풀립니다.",
+                                  rid=key[2], session=session[:8]))
+    return out
+
+
+def fallback_holder() -> str:
+    """push 한 번을 가리키는 fallback 점유자 ("pid:토큰")."""
+    return f"{os.getpid()}:{secrets.token_hex(8)}"
+
+
+def release_fallback(conn: sqlite3.Connection, holder: str) -> None:
+    """push 가 끝날 때 그 호출의 fallback 점유를 품: 다음 경로가 전달했거나, 계약 경로면 그 요청이 결과
+    (전달·unknown 등)를 기록함. 실패했으면 다음 차례가 새 시도(#n)로 이어 감."""
+    DbLedger(conn).release(holder)
+
+
+def recover(conn: sqlite3.Connection, session: str, agent: str, now: float, holder: str | None = None) -> set[str]:
     """이 세션의 끝나지 않은 계약 요청을 설정·메시지 묶음·경로와 무관하게 그 요청(같은 전달 방식·request ID·봉투)으로
     복구: 재조회(새로 보내지 않음), 확인된 전달의 우편함 반영. 아직 끝나지 않은 요청의 메시지 중 전달될 수 있는 것
-    (만료·삭제·전달 전)을 돌려줌 — push 는 이 메시지만 빼고 나머지를 보냄."""
+    (만료·삭제·전달 전)을 돌려줌 — push 는 이 메시지만 빼고 나머지를 보냄. 다른 호출자(holder 가 아닌)가 legacy 다음
+    경로로 보내는 중인 메시지와, 수신 세션을 모르는 시험판 요청의 메시지도 함께 돌려줌."""
     ledger = DbLedger(conn)
+    blocked = ledger.held(session, now, holder) | _orphaned(conn, ledger, session, now)
     open_ = ledger.unresolved(session)
     if not open_:
-        return set()
+        return blocked
     engine = engine_capabilities._engine(agent)
-    blocked: set[str] = set()
     for key, _receipt, envelope, _notified in open_:
         if envelope is not None:
             env = Envelope.from_dict(envelope)
@@ -1300,25 +1462,30 @@ def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> s
 
 
 def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
-            perform: Callable[[str], str]) -> str:
+            perform: Callable[[str], str], *, holder: str | None = None) -> str:
     """deliver_scoped 의 결과만 (대상 메시지 없이)."""
-    return deliver_scoped(conn, transport, session, agent, pending, now, perform)[0]
+    return deliver_scoped(conn, transport, session, agent, pending, now, perform, holder=holder)[0]
 
 
 def deliver_scoped(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
-                   perform: Callable[[str], str]) -> tuple[str, list]:
+                   perform: Callable[[str], str], *, holder: str | None = None) -> tuple[str, list]:
     """(결과, 그 결과가 다루는 메시지). "fallback"·"legacy" 의 메시지만 호출자가 다음 방식으로 보낼 수 있음:
     다른 요청이 점유했거나 이미 전달·만료된 메시지는 빠짐 (fallback 은 효과 없음이 확인된 그 요청의 메시지).
     adapters.push 가 켜진 전달 방식에 쓰는 계약 경로.
     "delivered"(우편함 반영까지 끝남) · "fallback"(효과 없음 확인, 이 호출자가 legacy 다음 방식을 맡음) ·
     "legacy"(제출 요구 없이 M8 이 이 방식의 깨우기를 인정하지 않음 — 이 방식을 기존 코드로) ·
     "wait"(효과 모름·우편함 반영 실패·대상 바뀜·M8 enforce 거절·다른 호출자가 이미 점유 — 다음 차례에 recover 가 이어 감).
-    메시지 점유는 원자적: 쓰기 잠금 안에서 이미 다른 요청이 점유했거나 전달된 메시지를 빼고, 남은 메시지로 예약함."""
+    메시지 점유는 원자적: 쓰기 잠금 안에서 이미 다른 요청이 점유했거나 전달된 메시지를 빼고, 남은 메시지로 예약함.
+    holder: 이 push 호출. fallback 을 맡으면 그 메시지 점유를 holder 가 풀 때까지(release_fallback) 유지해 다른 호출이
+    다음 요청 번호(#n)로 같은 메시지를 다시 맡지 못하게 함. 같은 holder 의 다음 경로는 그 점유에 막히지 않음.
+    수신 세션을 모르는 시험판 요청이 이 세션일 수 있으면 이 세션의 계약 전송을 하지 않음 (wait)."""
     engine = engine_capabilities._engine(agent)
     decl = engine_capabilities.declaration(engine, transport)  # M8 send_plan 이 쓰는 선언
     ledger = DbLedger(conn)
     with _write(conn):
-        taken = set()
+        if _orphaned(conn, ledger, session, now):
+            return "wait", []
+        taken = ledger.held(session, now, holder)
         for key, _r, _e, _n in ledger.unresolved(session):
             taken.update(ledger.messages(key))
         live = set(ledger.live_messages(session, [m.id for m in pending], now))
@@ -1379,6 +1546,6 @@ def deliver_scoped(conn: sqlite3.Connection, transport: str, session: str, agent
             with conn:
                 adapters.stop_waiter(conn, session)
         return "delivered", ids
-    if may_fallback(r) and core.claim_fallback(transport, env, r):
+    if may_fallback(r) and core.claim_fallback(transport, env, r, holder=holder, until=now + FALLBACK_LEASE):
         return "fallback", ledger.messages(key)  # 효과 없음이 확인된 이 요청의 메시지만 다음 방식으로
     return "wait", []

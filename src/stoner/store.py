@@ -619,6 +619,8 @@ CREATE TABLE IF NOT EXISTS launch_intent (
 -- (receipt 가 timeout·unknown·in_flight) → 결과로 바꿈. messages: wake 의 메시지 ID JSON, fingerprint: 같은 요청인지,
 -- route: M8 이 판정한 어댑터·버전·요구 능력, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음,
 -- session_id·envelope: 복구할 때 같은 봉투로 이어 가려고 (설정·경로가 바뀌어도), notified: 미확정을 dispatcher 에 알림
+-- fallback_owner·fallback_until: legacy 다음 경로를 맡은 호출자("pid:토큰")와 점유 만료. 그 호출이 끝날 때까지 다른 호출이 같은
+-- 메시지를 다시 맡지 못하게 (호출이 끝나면 풀고, 프로세스가 죽었거나 만료되면 무시)
 CREATE TABLE IF NOT EXISTS engine_receipt (
     adapter         TEXT NOT NULL,
     operation       TEXT NOT NULL,
@@ -632,6 +634,8 @@ CREATE TABLE IF NOT EXISTS engine_receipt (
     session_id      TEXT,
     envelope        TEXT,
     notified        INTEGER NOT NULL DEFAULT 0,
+    fallback_owner  TEXT,
+    fallback_until  REAL,
     updated_at      REAL NOT NULL,
     PRIMARY KEY (adapter, operation, request_id)
 );
@@ -689,7 +693,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("spawned_work", "launch_expires_at", "REAL"),
               # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
               ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
-              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0")]
+              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
+              ("engine_receipt", "fallback_owner", "TEXT"), ("engine_receipt", "fallback_until", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
@@ -880,6 +885,18 @@ def _backfill_assignments(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE assignment_backfill")
 
 
+def _restore_engine_receipts(conn: sqlite3.Connection) -> None:
+    """L4 시험판(6e074ae) receipt 에 없던 session_id·envelope 를 검증 가능한 근거로 채움 (engine_contract.restore_receipts).
+    못 채운 줄은 그대로 두고, 실행 때 그 세션의 계약 전송을 막음. 실패해도 connect 는 막지 않음 (그 경우도 실행 때 막힘)."""
+    from stoner import engine_contract
+    conn.execute("SAVEPOINT engine_receipt_restore")
+    try:
+        engine_contract.restore_receipts(conn)
+    except Exception:  # noqa: BLE001 — unrestored rows are blocked at run time instead
+        conn.execute("ROLLBACK TO engine_receipt_restore")
+    conn.execute("RELEASE engine_receipt_restore")
+
+
 def _import_approvals(conn: sqlite3.Connection) -> None:
     """승인 읽기 모델 가져오기 (approval.sync, M2a run·remote + M2c operation). 원본 ID 마다 한 번, 다시 돌려도 같음.
     그림자라 실패해도 막지 않음. origin 이 import 라 M2c 누락률(caught_by_sync)에 세지 않음."""
@@ -923,6 +940,7 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
         conn.execute(POST_MIGRATION)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
+        _restore_engine_receipts(conn)
         _import_approvals(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",

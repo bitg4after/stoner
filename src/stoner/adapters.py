@@ -570,18 +570,31 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     contract = engine_contract.enabled_targets(conn)
     engine_contract.prune(conn, now)
     agents_of = {}
+    # 이 호출이 fallback 을 맡으면 다음 경로가 끝날 때(이 함수 끝)까지 그 메시지를 점유 → 겹친 호출은 같은 메시지를 다시 맡지 않음
+    holder = engine_contract.fallback_holder()
 
     def through(transport: str, sid: str, pending, perform):
         """(결과, 다음 방식이 보낼 수 있는 메시지): fallback·legacy 면 계약 경로가 넘긴 메시지만 — 다른 요청이 점유했거나
         이미 전달된 메시지를 호출자가 처음 읽은 목록대로 다시 보내지 않게."""
-        via, ids = engine_contract.deliver_scoped(conn, transport, sid, agents_of[sid], pending, now, perform)
+        via, ids = engine_contract.deliver_scoped(conn, transport, sid, agents_of[sid], pending, now, perform,
+                                                  holder=holder)
         keep = set(ids)
         return via, [m for m in pending if m.id in keep]
 
+    try:
+        return _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_of)
+    finally:
+        if contract:  # 모두 off 면 점유를 만들지 않으므로 쓰지 않음
+            engine_contract.release_fallback(conn, holder)
+
+
+def _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_of) -> list[tuple[str, str]]:
+    """push 의 세션별 경로 실행 (codex queue → cmux → herdr)."""
+    from stoner import engine_contract
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
-        blocked = engine_contract.recover(conn, sid, agent, now)
+        blocked = engine_contract.recover(conn, sid, agent, now, holder)
         pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m) and m.id not in blocked]
         if blocked and not pending:
             results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
