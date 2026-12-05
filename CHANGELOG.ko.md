@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+- L4 2단계: 엔진 계약으로 전달 방식 하나씩 실제 전달을 맡길 수 있습니다. 설정은 `engine_contract_codex_queue`·`engine_contract_cmux_message`·`engine_contract_herdr_prompt` 이고 기본값은 `off` 입니다. `on` 은 M4 와 같은 터미널 승인을 거쳐야 쓰입니다. 모두 off 면 `adapters.push` 는 그대로이고 receipt 도 남기지 않습니다. receipt 는 이제 DB 에 저장합니다(업그레이드 때 `engine_receipt`·`engine_event` 표 생성). 그래서 재시작 뒤 같은 요청은 다시 보내지 않고 기록을 돌려줍니다. delivery 기록의 adapter 이름과 메시지 ID 는 기존과 같습니다. legacy 다음 방식으로 넘기는 것은 효과 없음이 확인된 허용 사유에서만, 요청마다 한 호출자만 합니다. 애매한 요청은 재조회를 기다립니다. 대상을 끄면 다시 실행되는 요청은 없습니다.
+- L4 활성화 전 리뷰 9건 반영:
+  - 어댑터를 부르기 전에 예약을 남겨, 두 프로세스나 재시작에서도 중복 발신이 없습니다. 재시도 전에는 재조회합니다.
+  - fallback 사유를 명시 목록으로 정했고, legacy 전송은 요청마다 한 호출자만 맡습니다.
+  - 그룹 수신자마다 요청 ID 를 따로 둡니다. 같은 키에 다른 봉투가 오면 `request_conflict` 이고, 그룹 ACK 는 전달 기록으로 판정합니다.
+  - receipt 상태 전이표를 정했습니다. 만료 요청은 기록하지 않고, 효과 없음이 확인된 요청은 receipt 로 바꾸지 않으며, handoff 상태는 앞으로만 갑니다.
+  - 직접 결과와 우편함 쓰기 때 현재 배정을 다시 확인하고, 효과는 `stale_target` 으로 남깁니다.
+  - resume 은 이어진 세션을 보존합니다. 그 세션을 모르면 `accepted` 로 남고, resume 대상에는 종료된 세션도 됩니다.
+  - 다른 스레드에서 같은 요청을 기다리는 쪽은 자기 기한에 돌아옵니다. 모든 종료 경로에서 깨우고, `declaration()` 은 잠금 밖에서 읽습니다.
+  - 입력 칸은 쓰기 전에 검사합니다. 어댑터 메타데이터나 반환값 처리에 실패하면 고정 오류 코드로 남습니다.
+  - 요청에 M8 이 판정한 어댑터와 버전을 기록하고, 실행 시점에 어긋나면 `route_mismatch` 입니다.
 - M8: MCP `send` 에 `require`(능력 목록, 짧은 이름 가능)를 추가했습니다. CLI `send --require` 와 같은 판정·모드를 씁니다. `warn` 이면 보내고, 결과에 경고 줄을 붙이고, dispatcher 에 알립니다. 이 경고는 같은 묶음 키로 CLI 경고와 합쳐집니다. `enforce` 면 메시지를 만들지 않고 거절합니다. `to=new` 와 함께 쓰면 거절하고, routine send 에는 쓸 수 없습니다. Rust `stoner-mcp` 는 이런 send 를 Python 에 넘깁니다. `docs/design/m8.md` 는 #165·#167 에서 구현한 강제 동작 기준으로 고쳤습니다.
 - 성능: lease failover 의 감시 기록 정리가 이제 후보마다 열린 배정을 전부 다시 훑지 않고 `task_id` 인덱스로 한 번씩 찾습니다. 조회 수는 그대로입니다.
 

@@ -3,29 +3,35 @@
 - 네 연산: wake·ask·resume 은 core → 어댑터, report 는 어댑터 → core. 봉투(Envelope)에는 계약 버전·request ID·연산·
   대상 세션·할 일(task)과 그 assignment epoch(선택)·deadline·참조(ref)만 — 실행할 명령·자격 증명은 넣지 않음
 - 결과 8가지: accepted·delivered·acknowledged·unsupported·stale_target·timeout·retryable_failure·permanent_failure.
-  receipt 는 effect(none·occurred·unknown)를 함께 남김. legacy fallback 은 effect=none 이 확인된 실패에서만 (may_fallback)
-- 중복 제거 키는 (어댑터 identity, 연산, request ID). 키마다 실행권을 먼저 잡으므로 동시에 보내도 어댑터는 한 번만 불림.
-  같은 키를 다시 보내면 기록된 receipt 를 돌려주고, 우편함 반영이 실패했던 전달이면 반영만 다시 함.
-  애매한 timeout 뒤에는 늦게 온 receipt → 어댑터 reconcile(연산, ID) 순서로 맞춰 본 뒤 효과가 없었다고 확인될 때만 다시 시도
-- 확인된 wake(바로 delivered·끊기기 전 효과·reconcile occurred·accepted 뒤 receipt)는 처음 요청의 메시지 ID 로 우편함에 한 번 반영
-- report 의 receipt 이벤트는 이벤트 ID(event_id, 없으면 메시지 ID+상태)로 중복 제거. 끝난 handoff 를 되돌리는 상태는 out_of_order
-- epoch 는 할 일(task)마다 판정함 (한 세션이 여러 일을 동시에 맡을 수 있음). task 없는 epoch 는 malformed
+  receipt 는 effect(none·occurred·unknown)를 함께 남김. legacy fallback 은 효과 없음이 확인된 허용 사유(FALLBACK)에서만,
+  그것도 요청마다 한 호출자만 (claim_fallback)
+- 중복 제거 키는 (어댑터 identity, 연산, request ID). 어댑터를 부르기 전에 원장에 '진행 중'(timeout·unknown·in_flight)을
+  먼저 예약하므로 같은 프로세스의 동시 요청도, 다른 연결·재시작 뒤의 같은 요청도 어댑터를 두 번 부르지 않음.
+  같은 키에 다른 봉투가 오면 request_conflict. 애매한 기록(진행 중으로 남은 예약 포함)은 어댑터 reconcile 로 맞춰 본 뒤
+  효과 없음이 확인될 때만 다시 시도
+- 원장: 기본은 메모리(MemoryLedger), 활성화 경로는 DB(DbLedger: engine_receipt·engine_event)
+- 확인된 wake 는 처음 요청의 메시지 ID 로 우편함에 한 번 반영. 반영은 쓰기 트랜잭션 안에서 대상·epoch 를 다시 확인하고,
+  그새 바뀌었으면 효과 기록은 남기되(stale_target·occurred) 우편함은 건드리지 않음
+- report 의 receipt 이벤트는 이벤트 ID(없으면 수신 세션+메시지 ID+상태)로 중복 제거하고, 이벤트 ID 는 수신 세션·메시지·
+  상태에 묶임. handoff 상태는 앞으로만 감 (늦게 온 accepted 가 working 을 되돌리지 않음 — out_of_order)
+- epoch 는 할 일(task)마다 판정함. resume 은 끝난 세션이 대상이므로 targets.for_resume 으로 판정
 - 대상·epoch 판정, 만료, 가림, 재시도, 상태 전이는 core 가 맡음. 어댑터가 보고한 상태나 보여 준 질문은 권한을 만들지 않음
-  (report 에 승인·허용 칸이 있으면 거절). 어댑터는 등록 때 받은 token 으로만 report 할 수 있고, 선언한 세션·M8 능력 안에서만
-- 지금은 실제 전달 경로(adapters.push·hook·codex queue)에 연결하지 않음. 기록은 Core 인스턴스 메모리에 둠 (DB 표 없음).
-  기존 Claude/Codex 경로는 shadow_wake 로 해석·렌더링만 비교함 — 깨우기·입력·전달 표시를 하지 않음. 활성화는 다음 단계
+- 활성화(기본 off): 전달 방식별 설정(TARGETS)이 사람이 터미널에서 승인한 on 일 때만 adapters.push 가 그 방식을
+  이 계약으로 보냄 (deliver). off 면 기존 경로 그대로
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Callable, MutableMapping
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, Protocol
 
-from stoner import adapters, engine_capabilities, mailbox, store
+from stoner import adapters, engine_capabilities, i18n, mailbox, store
 
 CONTRACT = "stoner-engine/1"
 SUPPORTED_CONTRACTS = (CONTRACT,)
@@ -37,6 +43,8 @@ EFFECTS = ("none", "occurred", "unknown")
 
 # core → 어댑터 연산이 요구하는 M8 능력 (engine_capabilities.OPERATIONS 의 역방향)
 REQUIRED = {"wake": "wake@idle", "ask": "ask.present", "resume": "resume@exited"}
+# 연산별 ref 필수 칸
+REF_FIELDS = {"wake": "messages", "ask": "request", "resume": "checkpoint"}
 # report 종류별 요구 능력. progress·receipt 는 능력 없이 받음 (관찰이 아니라 자기 요청의 결과)
 OBSERVES = {"permission": "observe.permission", "question": "observe.question"}
 REPORT_TYPES = ("progress", "receipt", *OBSERVES)
@@ -45,9 +53,17 @@ AUTHORITY_KEYS = frozenset({"decision", "approved", "approve", "grant", "granted
 # receipt 에 남기는 오류는 이 코드만 (어댑터가 준 메시지·명령·경로는 남기지 않음)
 ERRORS = frozenset({"unknown_version", "malformed", "unauthenticated", "undeclared_session", "stale_target",
                     "unsupported_capability", "deadline", "disconnected", "adapter_error", "unknown_request",
-                    "authority_not_accepted", "not_recipient", "out_of_order"})
+                    "authority_not_accepted", "not_recipient", "out_of_order", "in_flight", "request_conflict",
+                    "route_mismatch"})
+# legacy 로 넘어가도 되는 (결과, 오류). 효과 없음이 확인돼야 하고(effect=none), 계약 거절(형식·버전·인증·세션·대상·충돌)은
+# 넣지 않음. route_mismatch 는 M8 이 판정한 경로가 legacy 쪽이라는 뜻이라 넣음
+FALLBACK = frozenset({("unsupported", "unsupported_capability"), ("retryable_failure", "disconnected"),
+                      ("retryable_failure", "adapter_error"), ("permanent_failure", "adapter_error"),
+                      ("permanent_failure", "route_mismatch")})
 FINISHED = frozenset({"completed", "failed", "declined"})  # 되돌리지 않는 handoff 상태
+STATE_RANK = {"submitted": 0, "accepted": 1, "working": 2, **{s: 3 for s in FINISHED}}  # handoff 상태는 앞으로만
 EVIDENCE_MAX = 200
+WAIT_LIMIT = 30.0  # 다른 스레드가 진행 중인 같은 요청을 deadline 없이 기다리는 최대 초
 
 
 def capability_for(operation: str) -> tuple[str, ...]:
@@ -55,6 +71,15 @@ def capability_for(operation: str) -> tuple[str, ...]:
     if operation == "report":
         return tuple(OBSERVES.values())
     return (REQUIRED[operation],) if operation in REQUIRED else ()
+
+
+def _text(v: Any) -> str:
+    """문자열만 그대로, 아니면 빈 문자열 (None 이 "None" 이 되지 않게 — 빈 값은 malformed 로 걸림)."""
+    return v if isinstance(v, str) else ""
+
+
+def _int_or_none(v: Any) -> bool:
+    return v is None or (isinstance(v, int) and not isinstance(v, bool))
 
 
 # ---------- 봉투·receipt ----------
@@ -73,13 +98,37 @@ class Envelope:
     def to_dict(self) -> dict:
         return {"contract": self.contract, "request_id": self.request_id, "operation": self.operation,
                 "session": self.session, "task": self.task, "epoch": self.epoch, "deadline": self.deadline,
-                "ref": dict(self.ref)}
+                "ref": dict(self.ref) if isinstance(self.ref, dict) else self.ref}
 
     @classmethod
     def from_dict(cls, d: dict) -> Envelope:
-        return cls(contract=str(d.get("contract")), request_id=str(d.get("request_id")),
-                   operation=str(d.get("operation")), session=str(d.get("session")), ref=dict(d.get("ref") or {}),
+        """문자열화하지 않음: 빠졌거나 문자열이 아닌 ID 는 빈 값, dict 가 아닌 ref 는 그대로 → send 가 malformed."""
+        d = d if isinstance(d, dict) else {}
+        ref = d.get("ref")
+        return cls(contract=_text(d.get("contract")), request_id=_text(d.get("request_id")),
+                   operation=_text(d.get("operation")), session=_text(d.get("session")),
+                   ref=dict(ref) if isinstance(ref, dict) else ({} if ref is None else ref),
                    epoch=d.get("epoch"), deadline=d.get("deadline"), task=d.get("task"))
+
+    def well_formed(self) -> bool:
+        """연산·ID·자료형·연산별 ref 를 검사 (어댑터를 부르기 전)."""
+        if self.operation not in REQUIRED or not (_text(self.request_id) and _text(self.session)):
+            return False
+        if not _int_or_none(self.task) or not _int_or_none(self.epoch) or (self.epoch is not None and self.task is None):
+            return False
+        if self.deadline is not None and (isinstance(self.deadline, bool)
+                                          or not isinstance(self.deadline, (int, float))):
+            return False
+        if not isinstance(self.ref, dict):
+            return False
+        want = self.ref.get(REF_FIELDS[self.operation])
+        if self.operation == "wake":
+            return isinstance(want, list) and bool(want) and all(_text(m) for m in want)
+        return bool(_text(want))
+
+    def fingerprint(self) -> str:
+        """같은 요청인지 (deadline 은 재시도마다 달라도 됨)."""
+        return json.dumps([self.operation, self.session, self.task, self.epoch, self.ref], sort_keys=True)
 
 
 @dataclass(frozen=True)
@@ -93,7 +142,7 @@ class Receipt:
     epoch: int | None = None
     error: str | None = None  # ERRORS 중 하나
     evidence: str | None = None  # 가린 뒤 짧게 자른 어댑터 근거
-    resulting_session: str | None = None  # resume 결과 세션
+    resulting_session: str | None = None  # resume 으로 이어진 세션 (모르면 None)
     late: bool = False  # timeout 뒤에 온 receipt 로 맞춘 결과
     at: float | None = None
     task: int | None = None
@@ -101,6 +150,44 @@ class Receipt:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+_RECEIPT_FIELDS = {f.name for f in fields(Receipt)}
+
+
+def _load(text: str) -> Receipt:
+    return Receipt(**{k: v for k, v in json.loads(text).items() if k in _RECEIPT_FIELDS})
+
+
+def _messages(env: Envelope) -> list[str]:
+    return [str(m) for m in (env.ref.get("messages") or [])] if env.operation == "wake" else []
+
+
+def may_fallback(receipt: Receipt) -> bool:
+    """legacy 경로로 넘어가도 되는 결과인지: 효과 없음이 확인된 허용 사유만."""
+    return receipt.effect == "none" and (receipt.outcome, receipt.error) in FALLBACK
+
+
+def phase(r: Receipt | None) -> str:
+    """원장 기록의 상태 (전이표: docs/spec/engine-adapter-v1.md 'Receipt states').
+    none(기록 없음) · in_flight(콜백 중이거나 끝을 모르는 예약) · no_effect(효과 없음 확인) · unknown(효과 모름) ·
+    occurred(accepted·delivered) · stale(효과는 났지만 대상이 바뀜) · acknowledged(끝)"""
+    if r is None:
+        return "none"
+    if r.error == "in_flight":
+        return "in_flight"
+    if r.effect == "none":
+        return "no_effect"
+    if r.outcome == "acknowledged":
+        return "acknowledged"
+    if r.effect == "unknown":
+        return "unknown"
+    if r.outcome == "stale_target":
+        return "stale"
+    return "occurred"
+
+
+RECEIPT_FROM = frozenset({"in_flight", "unknown", "occurred"})  # report receipt 로 acknowledged 가 될 수 있는 상태
 
 
 # ---------- 어댑터가 쓰는 예외 ----------
@@ -137,7 +224,7 @@ class Adapter(Protocol):
     def declaration(self) -> dict: ...  # engine_capabilities.declaration 과 같은 모양
 
     # 지원하는 연산만 구현: wake(envelope)·ask(envelope)·resume(envelope) → {"outcome": accepted|delivered, ...}
-    # 선택: reconcile(operation, request_id) → "none"|"occurred"|"unknown"
+    # 선택: reconcile(operation, request_id) → "none"|"occurred"|"unknown" 또는 {"effect": ..., "resulting_session": ...}
 
 
 def declaration_for(adapter_version: str, statuses: dict[str, str], *, engine: str = "generic",
@@ -167,7 +254,9 @@ Target = tuple[str, "int | None"]  # (지금 이어지는 세션 ID, 그 task �
 
 
 class Sink(Protocol):
-    def delivered(self, session: str, message_ids: list[str], adapter: str, now: float) -> None: ...
+    # current(): 쓰기 트랜잭션 안에서 부름 — 대상·epoch 가 아직 맞는지. 아니면 StaleTarget 을 내고 아무것도 안 씀
+    def delivered(self, session: str, message_ids: list[str], adapter: str, now: float,
+                  current: Callable[[], bool] | None = None) -> None: ...
 
     def acked(self, message_id: str, session: str, state: str | None, now: float) -> None: ...
 
@@ -177,23 +266,196 @@ class NotRecipient(ValueError):
 
 
 class OutOfOrder(ValueError):
-    """끝난 handoff 를 다른 상태로 되돌리려는 ACK."""
+    """handoff 상태를 뒤로 돌리려는 ACK (끝난 일을 다시 열거나, working 뒤의 accepted)."""
+
+
+class StaleTarget(Exception):
+    """우편함에 반영하려는 순간 대상·epoch 가 바뀜."""
+
+
+# ---------- 원장 ----------
+
+def _blank() -> dict:
+    return {"messages": [], "fingerprint": None, "route": None, "reflected": False, "fallback": False}
+
+
+class MemoryLedger(dict):
+    """요청 원장 (프로세스 메모리, 기본). 키 → Receipt 이고, 요청의 메시지·지문·경로·반영·fallback 표시를 함께 둠."""
+
+    def __init__(self):
+        super().__init__()
+        self._meta: dict[tuple, dict] = {}
+        self._events: dict[tuple, tuple[tuple, Receipt]] = {}
+
+    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None) -> bool:
+        """어댑터를 부르기 전의 예약. 기록이 없거나 효과 없음이 확인된 기록일 때만 성공."""
+        prior = self.get(key)
+        if prior is not None and prior.effect != "none":
+            return False
+        self[key] = provisional
+        self._meta[key] = dict(_blank(), messages=list(messages), fingerprint=fingerprint, route=route)
+        return True
+
+    def messages(self, key) -> list[str]:
+        return list(self._meta.get(key, _blank())["messages"])
+
+    def fingerprint(self, key) -> str | None:
+        return self._meta.get(key, _blank())["fingerprint"]
+
+    def route(self, key) -> dict | None:
+        return self._meta.get(key, _blank())["route"]
+
+    def is_reflected(self, key) -> bool:
+        return self._meta.get(key, _blank())["reflected"]
+
+    def mark_reflected(self, key) -> None:
+        self._meta.setdefault(key, _blank())["reflected"] = True
+
+    def fallback_claimed(self, key) -> bool:
+        return self._meta.get(key, _blank())["fallback"]
+
+    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str) -> bool:
+        prior = self.get(key)
+        meta = self._meta.get(key)
+        if prior is not None:
+            if meta is None or meta["fallback"] or not may_fallback(prior) or meta["fingerprint"] != fingerprint:
+                return False
+            meta["fallback"] = True
+            return True
+        self[key] = receipt
+        self._meta[key] = dict(_blank(), messages=list(messages), fingerprint=fingerprint, fallback=True)
+        return True
+
+    def event(self, ekey) -> tuple[tuple, Receipt] | None:
+        return self._events.get(ekey)
+
+    def put_event(self, ekey, binding: tuple, receipt: Receipt) -> None:
+        self._events.setdefault(ekey, (binding, receipt))
+
+
+class DbLedger(MutableMapping):
+    """요청 원장을 DB 에 (engine_receipt·engine_event): 재시작·다른 연결에서도 같은 요청은 같은 기록.
+    쓰기는 하나씩 바로 commit 함 — 어댑터를 부르기 전의 예약이 프로세스가 죽어도 남게.
+    sqlite3 연결은 만든 스레드에 묶이므로 이 원장을 쓰는 Core 는 그 스레드에서만 부름 (스레드마다 연결·Core)."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def _row(self, key, cols: str = "receipt"):
+        return self.conn.execute(f"SELECT {cols} FROM engine_receipt WHERE adapter = ? AND operation = ? "
+                                 "AND request_id = ?", tuple(key)).fetchone()
+
+    def _begin(self) -> None:
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+
+    def __getitem__(self, key) -> Receipt:
+        row = self._row(key)
+        if row is None:
+            raise KeyError(key)
+        return _load(row[0])
+
+    def __setitem__(self, key, receipt: Receipt) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, updated_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (adapter, operation, request_id) DO UPDATE SET receipt = excluded.receipt, "
+                "updated_at = excluded.updated_at", (*key, json.dumps(receipt.to_dict()), time.time()))
+
+    def __delitem__(self, key) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM engine_receipt WHERE adapter = ? AND operation = ? AND request_id = ?",
+                              tuple(key))
+
+    def __iter__(self):
+        rows = self.conn.execute("SELECT adapter, operation, request_id FROM engine_receipt "
+                                 "ORDER BY updated_at, adapter, operation, request_id").fetchall()
+        return iter([tuple(r) for r in rows])
+
+    def __len__(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM engine_receipt").fetchone()[0]
+
+    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None) -> bool:
+        with self.conn:
+            self._begin()
+            row = self._row(key)
+            if row is not None and _load(row[0]).effect != "none":
+                return False
+            self.conn.execute(
+                "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, route, "
+                "reflected, fallback, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?) "
+                "ON CONFLICT (adapter, operation, request_id) DO UPDATE SET receipt = excluded.receipt, "
+                "messages = excluded.messages, fingerprint = excluded.fingerprint, route = excluded.route, "
+                "reflected = 0, fallback = 0, updated_at = excluded.updated_at",
+                (*key, json.dumps(provisional.to_dict()), json.dumps(list(messages)), fingerprint,
+                 json.dumps(route) if route is not None else None, time.time()))
+        return True
+
+    def messages(self, key) -> list[str]:
+        row = self._row(key, "messages")
+        return json.loads(row[0]) if row else []
+
+    def fingerprint(self, key) -> str | None:
+        row = self._row(key, "fingerprint")
+        return row[0] if row else None
+
+    def route(self, key) -> dict | None:
+        row = self._row(key, "route")
+        return json.loads(row[0]) if row and row[0] else None
+
+    def is_reflected(self, key) -> bool:
+        row = self._row(key, "reflected")
+        return bool(row and row[0])
+
+    def mark_reflected(self, key) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE engine_receipt SET reflected = 1 WHERE adapter = ? AND operation = ? "
+                              "AND request_id = ?", tuple(key))
+
+    def fallback_claimed(self, key) -> bool:
+        row = self._row(key, "fallback")
+        return bool(row and row[0])
+
+    def claim_fallback(self, key, receipt: Receipt, messages: list[str], fingerprint: str) -> bool:
+        with self.conn:
+            self._begin()
+            row = self._row(key, "receipt, fingerprint, fallback")
+            if row is not None:
+                if row[2] or not may_fallback(_load(row[0])) or row[1] != fingerprint:
+                    return False
+                self.conn.execute("UPDATE engine_receipt SET fallback = 1 WHERE adapter = ? AND operation = ? "
+                                  "AND request_id = ?", tuple(key))
+                return True
+            self.conn.execute(
+                "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, "
+                "reflected, fallback, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)",
+                (*key, json.dumps(receipt.to_dict()), json.dumps(list(messages)), fingerprint, time.time()))
+        return True
+
+    def event(self, ekey) -> tuple[tuple, Receipt] | None:
+        row = self.conn.execute("SELECT session_id, message_id, state, receipt FROM engine_event "
+                                "WHERE adapter = ? AND event_id = ?", tuple(ekey)).fetchone()
+        return ((row[0], row[1], row[2]), _load(row[3])) if row else None
+
+    def put_event(self, ekey, binding: tuple, receipt: Receipt) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO engine_event (adapter, event_id, session_id, message_id, state, "
+                              "receipt, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (*ekey, *binding, json.dumps(receipt.to_dict()), time.time()))
 
 
 # ---------- core ----------
 
 class Core:
-    """계약 판정과 receipt 기록. targets(session, task) → (지금 세션, 그 task 의 지금 epoch) 또는 None(없음·끝남·다른 세션 배정)."""
+    """계약 판정과 receipt 기록. targets(session, task) → (지금 세션, 그 task 의 지금 epoch) 또는 None(없음·끝남·다른 세션 배정).
+    targets.for_resume 이 있으면 resume 판정에 씀 (끝난 세션도 대상)."""
 
     def __init__(self, targets: Callable[..., Target | None], *, clock: Callable[[], float] = time.time,
-                 sink: Sink | None = None):
-        self.targets, self.clock, self.sink = targets, clock, sink
+                 sink: Sink | None = None, ledger: MutableMapping | None = None, wait_limit: float = WAIT_LIMIT):
+        self.targets, self.clock, self.sink, self.wait_limit = targets, clock, sink, wait_limit
         self.adapters: dict[str, Adapter] = {}
         self._tokens: dict[str, str] = {}
-        self.ledger: dict[tuple[str, str, str], Receipt] = {}
-        self.events: dict[tuple[str, str], Receipt] = {}  # (어댑터, receipt 이벤트 ID) → 결과
-        self._messages: dict[tuple[str, str, str], list[str]] = {}  # wake 요청의 메시지 ID
-        self._reflected: set[tuple[str, str, str]] = set()  # 우편함에 전달을 반영한 wake 요청
+        self.ledger = ledger if ledger is not None else MemoryLedger()
         self._guard = threading.Lock()
         self._locks: dict[tuple, threading.Lock] = {}
         # 어댑터 콜백이 진행 중인 요청: 키 → (봉투, 끝남 표시, 부른 스레드). 콜백은 키 잠금 밖에서 돎
@@ -206,15 +468,26 @@ class Core:
         self._tokens[adapter.identity] = token
         return token
 
-    def may_fallback(self, receipt: Receipt) -> bool:
-        """legacy 경로로 넘어가도 되는지: 어댑터가 효과가 없었다고 확인한 실패만."""
-        return receipt.effect == "none" and receipt.outcome in ("unsupported", "retryable_failure",
-                                                                 "permanent_failure")
+    @staticmethod
+    def may_fallback(receipt: Receipt) -> bool:
+        return may_fallback(receipt)
+
+    def claim_fallback(self, adapter_id: str, env: Envelope, receipt: Receipt) -> bool:
+        """legacy 전송을 맡을 권리 — 요청마다 한 호출자만, 재시도·재시작을 통틀어 한 번 (원장에 표시).
+        허용 사유의 효과 없음 결과이고, 그 receipt 가 이 요청·세션의 것이며, 원래 대상이 지금도 맞을 때만."""
+        if not may_fallback(receipt) or receipt.request_id != env.request_id or receipt.session != env.session:
+            return False
+        key = (adapter_id, env.operation, env.request_id)
+        with self._lock(key):
+            if self._stale(env.session, env.task, env.epoch, env.operation):
+                return False
+            return self.ledger.claim_fallback(key, receipt, _messages(env), env.fingerprint())
 
     def unreflected(self) -> list[tuple[str, str, str]]:
         """전달은 확인됐지만 우편함 반영이 아직 안 된 wake 요청 (같은 요청을 다시 보내면 반영만 다시 함)."""
-        return [k for k, r in self.ledger.items() if self._confirmed_wake(r) and k not in self._reflected
-                and self.sink is not None]
+        if self.sink is None:
+            return []
+        return [k for k, r in self.ledger.items() if self._confirmed_wake(r) and not self.ledger.is_reflected(k)]
 
     # --- 판정 도우미 ---
 
@@ -230,182 +503,246 @@ class Core:
                        outcome=outcome, effect=effect, epoch=epoch, task=task, error=error,
                        evidence=_scrub(evidence), resulting_session=resulting_session, late=late, at=self.clock())
 
-    def _supports(self, adapter: Adapter, capability: str) -> bool:
-        caps = (adapter.declaration() or {}).get("capabilities") or {}
-        return (caps.get(capability) or {}).get("status") == "supported"
+    @staticmethod
+    def _status(decl: dict, capability: str) -> str | None:
+        caps = decl.get("capabilities") if isinstance(decl, dict) else None
+        entry = caps.get(capability) if isinstance(caps, dict) else None
+        return entry.get("status") if isinstance(entry, dict) else None
 
-    def _stale(self, session: str, task, epoch) -> bool:
-        cur = self.targets(session, task)
+    def _metadata(self, adapter) -> tuple[set, dict] | None:
+        """어댑터 sessions()·declaration(). 잠금 밖에서, 실패·잘못된 모양은 None (호출 전이라 효과 없음)."""
+        try:
+            sessions, decl = adapter.sessions(), adapter.declaration()
+        except Exception:
+            return None
+        if not isinstance(sessions, (set, frozenset, list, tuple)) or not isinstance(decl, dict):
+            return None
+        return set(sessions), decl
+
+    def _stale(self, session: str, task, epoch, operation: str | None = None) -> bool:
+        resolve = getattr(self.targets, "for_resume", None) if operation == "resume" else None
+        cur = (resolve or self.targets)(session, task)
         return cur is None or cur[0] != session or (epoch is not None and cur[1] != epoch)
 
     @staticmethod
     def _confirmed_wake(r: Receipt) -> bool:
         return r.operation == "wake" and r.effect == "occurred" and r.outcome in ("delivered", "acknowledged")
 
-    def _reflect(self, key: tuple[str, str, str], r: Receipt) -> None:
-        """확인된 wake 를 우편함에 한 번 반영. 실패하면 남겨 두고 같은 요청이 다시 오면 반영만 다시 함."""
-        if self.sink is None or key in self._reflected or not self._confirmed_wake(r):
-            return
-        ids = self._messages.get(key) or []
+    def _reflect(self, key: tuple[str, str, str], r: Receipt) -> Receipt:
+        """확인된 wake 를 우편함에 한 번 반영하고 기록을 돌려줌. 반영은 sink 의 쓰기 트랜잭션 안에서 대상을 다시 확인:
+        그새 바뀌었으면 효과 기록만 남기고(stale_target·occurred) 우편함은 그대로. 쓰기 실패면 남겨 두고 다음에 반영만 다시."""
+        if self.sink is None or not self._confirmed_wake(r) or self.ledger.is_reflected(key):
+            return r
+        ids = self.ledger.messages(key)
+
+        def current() -> bool:
+            return not self._stale(r.session, r.task, r.epoch, r.operation)
+
         try:
             if ids:
-                self.sink.delivered(r.session, ids, key[0], self.clock())
+                self.sink.delivered(r.session, ids, key[0], self.clock(), current)
+        except StaleTarget:
+            done = replace(r, outcome="stale_target", error="stale_target")
+            self.ledger[key] = done
+            return done
         except Exception:  # 우편함 쓰기 실패: 효과는 이미 났으므로 어댑터를 다시 부르지 않음
-            return
-        self._reflected.add(key)
+            return r
+        self.ledger.mark_reflected(key)
+        return r
 
     # --- core → 어댑터 ---
 
-    def send(self, adapter_id: str, env: Envelope) -> Receipt:
+    def send(self, adapter_id: str, env: Envelope, *, route: dict | None = None) -> Receipt:
+        """route: M8 이 판정한 경로 {"adapter": identity, "adapter_version": ...}. 주면 실행 시점의 어댑터 선언과 맞을 때만
+        부르고, 원장에 함께 남김 (어긋나면 route_mismatch)."""
         def fail(outcome, error, effect="none"):
-            return self._receipt(adapter_id, env.operation, env.request_id, env.session, outcome,
-                                 epoch=env.epoch, task=env.task, effect=effect, error=error)
+            return self._receipt(adapter_id, _text(env.operation), _text(env.request_id), _text(env.session), outcome,
+                                 epoch=env.epoch if _int_or_none(env.epoch) else None,
+                                 task=env.task if _int_or_none(env.task) else None, effect=effect, error=error)
 
         adapter = self.adapters.get(adapter_id)
         if adapter is None:
             return fail("permanent_failure", "unauthenticated")
         if env.contract not in SUPPORTED_CONTRACTS:
             return fail("permanent_failure", "unknown_version")
-        if (env.operation not in REQUIRED or not env.request_id or not isinstance(env.ref, dict)
-                or (env.epoch is not None and env.task is None)):
+        if not env.well_formed():
             return fail("permanent_failure", "malformed")
-        if env.session not in adapter.sessions():
+        meta = self._metadata(adapter)
+        if meta is None:
+            return fail("permanent_failure", "adapter_error")
+        sessions, decl = meta
+        if env.session not in sessions:
             return fail("permanent_failure", "undeclared_session")
+        if route is not None and (route.get("adapter", adapter_id) != adapter_id
+                                  or route.get("adapter_version") != decl.get("adapter_version")):
+            return fail("permanent_failure", "route_mismatch")
+        supported = self._status(decl, REQUIRED[env.operation]) == "supported"
         key = (adapter_id, env.operation, env.request_id)
         while True:
-            r = self._send_once(adapter, adapter_id, env, key, fail)
+            r = self._send_once(adapter, adapter_id, env, key, fail, supported, route)
             if r is not None:
                 return r  # None: reconcile 이 효과 없음을 확인함 → 처음부터 다시 판정해 한 번 더 시도
 
-    def _send_once(self, adapter, adapter_id: str, env: Envelope, key, fail) -> Receipt | None:
-        """요청 키마다 실행권: 판정과 진행 중 등록은 키 잠금 안, 어댑터 콜백(호출·reconcile)은 잠금 밖.
+    def _wait_for(self, env: Envelope) -> float:
+        if env.deadline is None:
+            return self.wait_limit
+        return max(0.0, min(self.wait_limit, env.deadline - self.clock()))
+
+    def _send_once(self, adapter, adapter_id: str, env: Envelope, key, fail, supported: bool, route) -> Receipt | None:
+        """요청 키마다 실행권: 판정·예약·진행 중 등록은 키 잠금 안, 어댑터 콜백(호출·reconcile)은 잠금 밖.
         콜백 안에서 같은 요청의 receipt 를 report 해도 교착하지 않고, 먼저 온 receipt 가 반환값보다 우선함.
-        같은 요청을 다른 스레드가 보내면 진행 중인 쪽이 끝날 때까지 기다렸다가 기록을 받음."""
+        같은 요청을 다른 스레드가 보내면 자기 deadline(없으면 wait_limit)까지 기다렸다가 기록을 받고, 넘기면 효과 모름."""
         me = threading.get_ident()
         while True:
             with self._lock(key):
                 flight = self._inflight.get(key)
                 if flight is None:
-                    step = self._plan(adapter, env, key, fail)
+                    step = self._plan(adapter, env, key, fail, supported)
                     if isinstance(step, Receipt):
                         return step
+                    if step == "call" and not self.ledger.claim(key, self._pending(adapter_id, env), _messages(env),
+                                                                env.fingerprint(), route):
+                        continue  # 다른 연결이 먼저 예약함: 그 기록으로 다시 판정
                     finished = threading.Event()
                     self._inflight[key] = (env, finished, me)
                     break
             if flight[2] == me:  # 콜백 안에서 같은 요청을 다시 보냄: 기다리면 교착. 효과는 아직 모름 (기록 안 함)
                 return fail("timeout", "deadline", effect="unknown")
-            flight[1].wait()
+            if not flight[1].wait(self._wait_for(env)):
+                return fail("timeout", "deadline", effect="unknown")  # 자기 기한 안에 안 끝남 (기록 안 함)
         result: Any = None
+        final = None
         try:
             result = self._invoke(adapter, adapter_id, env, step, fail)
         finally:
-            with self._lock(key):
-                self._inflight.pop(key, None)
-                final = self._merge(adapter_id, key, step, result, fail) if result is not None else None
-            finished.set()
+            try:
+                with self._lock(key):
+                    self._inflight.pop(key, None)
+                    final = self._merge(adapter_id, env, key, step, result, fail) if result is not None else None
+            finally:
+                finished.set()  # 합치다 예외가 나도 기다리는 쪽은 깨움
         return final
 
-    def _plan(self, adapter, env: Envelope, key, fail) -> Receipt | str:
+    def _pending(self, adapter_id: str, env: Envelope) -> Receipt:
+        """어댑터를 부르기 전에 남기는 예약: 이대로 남아 있으면(프로세스 종료) 효과를 모르는 timeout."""
+        return self._receipt(adapter_id, env.operation, env.request_id, env.session, "timeout", epoch=env.epoch,
+                             task=env.task, effect="unknown", error="in_flight")
+
+    def _plan(self, adapter, env: Envelope, key, fail, supported: bool) -> Receipt | str:
         """키 잠금 안의 판정. 끝난 결과면 Receipt, 어댑터를 불러야 하면 "call" 또는 "reconcile"."""
         prior = self.ledger.get(key)
-        if prior is not None and prior.outcome != "timeout":
-            self._reflect(key, prior)  # 같은 요청: 기록 그대로, 효과 다시 내지 않음 (우편함 반영만 다시)
-            return prior
-        if prior is not None and prior.effect != "none":
-            return "reconcile"  # 애매한 timeout 이고 늦은 receipt 도 없음 → 다시 하기 전에 어댑터에게 맞춰 봄
-        if self._stale(env.session, env.task, env.epoch):
+        if prior is not None and self.ledger.fingerprint(key) not in (None, env.fingerprint()):
+            return fail("permanent_failure", "request_conflict")  # 같은 키, 다른 봉투 (다른 수신자 등)
+        state = phase(prior)
+        if state in ("occurred", "acknowledged", "stale") or (state == "no_effect" and prior.outcome != "timeout"):
+            return self._reflect(key, prior)  # 같은 요청: 기록 그대로, 효과 다시 내지 않음 (우편함 반영만 다시)
+        if state in ("in_flight", "unknown"):
+            return "reconcile"  # 애매함 (끝을 모르는 예약 포함) → 다시 하기 전에 어댑터에게 맞춰 봄
+        if self._stale(env.session, env.task, env.epoch, env.operation):
             return fail("stale_target", "stale_target")
-        if not self._supports(adapter, REQUIRED[env.operation]):
+        if not supported:
             return fail("unsupported", "unsupported_capability")
         if getattr(adapter, env.operation, None) is None:
             return fail("permanent_failure", "malformed")
-        if env.operation == "wake":
-            self._messages[key] = [str(m) for m in (env.ref.get("messages") or [])]
         if env.deadline is not None and self.clock() >= env.deadline:
-            self.ledger[key] = r = fail("timeout", "deadline")
-            return r
+            return fail("timeout", "deadline")  # 부르지 않았으므로 원장에 남기지 않음
         return "call"
 
-    def _merge(self, adapter_id: str, key, step: str, result, fail) -> Receipt | None:
+    def _merge(self, adapter_id: str, env: Envelope, key, step: str, result, fail) -> Receipt | None:
         """키 잠금 안에서 콜백 결과를 기록과 합침. None 이면 다시 시도."""
         current = self.ledger.get(key)
         if step == "call":
-            if current is not None and current.outcome == "acknowledged":
-                self._reflect(key, current)  # 콜백 중에 receipt 가 먼저 옴: 그 기록이 우선
-                return current
+            if current is not None and current.error != "in_flight" and current.outcome == "acknowledged":
+                # 콜백 중에 receipt 가 먼저 옴: 그 기록이 우선. resume 의 이어진 세션은 반환값으로 채움
+                if (env.operation == "resume" and current.resulting_session is None
+                        and result.resulting_session is not None):
+                    current = replace(current, resulting_session=result.resulting_session)
+                    self.ledger[key] = current
+                return self._reflect(key, current)
+            if result.effect == "occurred" and self._stale(env.session, env.task, env.epoch, env.operation):
+                # 효과는 났음(기록), 그새 세션·epoch 가 바뀜 → 지금 배정의 전달로 반영하지 않음
+                result = replace(result, outcome="stale_target", error="stale_target")
             self.ledger[key] = result
-            self._reflect(key, result)
-            return result
+            return self._reflect(key, result)
         prior = current
-        if prior.outcome != "timeout":  # reconcile 중에 늦은 receipt 가 옴
-            self._reflect(key, prior)
-            return prior
-        if result == "error":  # 어댑터 문구는 남기지 않음. 효과는 여전히 모름
+        if phase(prior) not in ("in_flight", "unknown"):  # reconcile 중에 늦은 receipt 가 옴
+            return self._reflect(key, prior)
+        effect, resulting = result
+        if effect == "error":  # 어댑터 문구는 남기지 않음. 효과는 여전히 모름
             return fail("timeout", "adapter_error", effect="unknown")
-        if result == "occurred":
-            # 늦은 receipt 와 같은 검사: 처음 요청의 세션·task·epoch 가 아직 지금 대상일 때만 전달로 기록
-            if self._stale(prior.session, prior.task, prior.epoch):
-                return fail("stale_target", "stale_target")
-            done = self._receipt(adapter_id, prior.operation, prior.request_id, prior.session, "delivered",
-                                 epoch=prior.epoch, task=prior.task, effect="occurred", evidence="reconciled")
+        if effect == "occurred":
+            outcome = "accepted" if prior.operation == "resume" and resulting is None else "delivered"
+            done = self._receipt(adapter_id, prior.operation, prior.request_id, prior.session, outcome,
+                                 epoch=prior.epoch, task=prior.task, effect="occurred", evidence="reconciled",
+                                 resulting_session=resulting if prior.operation == "resume" else None)
+            if self._stale(prior.session, prior.task, prior.epoch, prior.operation):
+                done = replace(done, outcome="stale_target", error="stale_target")  # 효과는 남김 (effect=none 아님)
             self.ledger[key] = done
-            self._reflect(key, done)
-            return done
-        if result == "none":
-            self.ledger[key] = replace(prior, effect="none")  # 효과 없음 확인: 다음 판정이 다시 시도
+            return self._reflect(key, done)
+        if effect == "none":
+            error = prior.error if prior.error != "in_flight" else "deadline"
+            self.ledger[key] = replace(prior, outcome="timeout", effect="none", error=error)  # 다음 판정이 다시 시도
             return None
         return prior
 
     def _invoke(self, adapter, adapter_id: str, env: Envelope, step: str, fail):
-        """잠금 밖에서 어댑터 콜백. reconcile 은 답 문자열("error" 는 예외), call 은 Receipt."""
+        """잠금 밖에서 어댑터 콜백. reconcile 은 (effect, 이어진 세션) — effect "error" 는 예외, call 은 Receipt."""
         if step == "reconcile":
             reconcile = getattr(adapter, "reconcile", None)
             try:
                 answer = reconcile(env.operation, env.request_id) if reconcile else "unknown"
             except Exception:
-                return "error"
-            return answer if answer in EFFECTS else "unknown"
+                return ("error", None)
+            effect, resulting = (answer.get("effect"), answer.get("resulting_session")) \
+                if isinstance(answer, dict) else (answer, None)
+            return (effect if effect in EFFECTS else "unknown", resulting if _text(resulting) else None)
         call = getattr(adapter, env.operation)
         try:
             result = call(env)
         except DeadlineExceeded:
-            r = fail("timeout", "deadline", effect="unknown")
+            return fail("timeout", "deadline", effect="unknown")
         except Disconnected as e:
             if e.effect == "occurred":
-                r = self._receipt(adapter_id, env.operation, env.request_id, env.session, "delivered",
-                                  epoch=env.epoch, task=env.task, effect="occurred",
-                                  evidence="disconnected after effect")
-            elif e.effect == "none":
-                r = fail("retryable_failure", "disconnected")
-            else:
-                r = fail("timeout", "disconnected", effect="unknown")
+                return self._receipt(adapter_id, env.operation, env.request_id, env.session, "delivered",
+                                     epoch=env.epoch, task=env.task, effect="occurred",
+                                     evidence="disconnected after effect")
+            if e.effect == "none":
+                return fail("retryable_failure", "disconnected")
+            return fail("timeout", "disconnected", effect="unknown")
         except RetryableError:
-            r = fail("retryable_failure", "adapter_error")
+            return fail("retryable_failure", "adapter_error")
         except PermanentError as e:
-            r = fail("permanent_failure", e.code if e.code in ERRORS else "adapter_error")
+            return fail("permanent_failure", e.code if e.code in ERRORS else "adapter_error")
         except Exception:  # 어댑터 오류 메시지는 남기지 않음 (명령·토큰·경로가 들어 있을 수 있음)
-            r = fail("permanent_failure", "adapter_error", effect="unknown")
-        else:
-            outcome = (result or {}).get("outcome")
+            return fail("permanent_failure", "adapter_error", effect="unknown")
+        # 호출은 시작됐으므로 반환값이 잘못돼도 효과가 없었다고 단정하지 않음 (effect=unknown → 다음에 reconcile)
+        try:
+            outcome = result.get("outcome") if isinstance(result, dict) else None
             if outcome not in ("accepted", "delivered"):
-                r = fail("permanent_failure", "malformed", effect="unknown")
-            else:
-                resulting = (result.get("resulting_session") or env.session) if env.operation == "resume" else None
-                r = self._receipt(adapter_id, env.operation, env.request_id, env.session, outcome, epoch=env.epoch,
-                                  task=env.task, effect="occurred", evidence=result.get("evidence"),
-                                  resulting_session=resulting)
-        return r
+                return fail("permanent_failure", "malformed", effect="unknown")
+            resulting = None
+            if env.operation == "resume":
+                resulting = _text(result.get("resulting_session")) or None
+                if resulting is None:
+                    outcome = "accepted"  # 이어진 세션을 모름: 미확정으로 남김
+            return self._receipt(adapter_id, env.operation, env.request_id, env.session, outcome, epoch=env.epoch,
+                                 task=env.task, effect="occurred", evidence=result.get("evidence"),
+                                 resulting_session=resulting)
+        except Exception:
+            return fail("permanent_failure", "malformed", effect="unknown")
 
     # --- 어댑터 → core ---
 
     def report(self, adapter_id: str, token: str, session: str, event: dict) -> Receipt:
-        event = dict(event or {})
-        rid = str(event.get("request_id") or event.get("event_id") or event.get("message_id")
-                  or f"report:{secrets.token_hex(4)}")
+        event = dict(event) if isinstance(event, dict) else {}
+        session = _text(session)
+        rid = (_text(event.get("request_id")) or _text(event.get("event_id")) or _text(event.get("message_id"))
+               or f"report:{secrets.token_hex(4)}")
+        task = event.get("task") if _int_or_none(event.get("task")) else None
+        epoch = event.get("epoch") if _int_or_none(event.get("epoch")) else None
 
         def fail(outcome, error):
-            return self._receipt(adapter_id, "report", rid, session, outcome, epoch=event.get("epoch"),
-                                 task=event.get("task"), error=error)
+            return self._receipt(adapter_id, "report", rid, session, outcome, epoch=epoch, task=task, error=error)
 
         expected = self._tokens.get(adapter_id)
         if expected is None or not isinstance(token, str) or not secrets.compare_digest(expected, token):
@@ -416,60 +753,76 @@ class Core:
         if AUTHORITY_KEYS & set(event):
             return fail("permanent_failure", "authority_not_accepted")
         kind = event.get("type")
-        if kind not in REPORT_TYPES or (event.get("epoch") is not None and event.get("task") is None):
+        if (kind not in REPORT_TYPES or not session or not _int_or_none(event.get("task"))
+                or not _int_or_none(event.get("epoch")) or (epoch is not None and task is None)
+                or any(event.get(k) is not None and not _text(event.get(k))
+                       for k in ("request_id", "message_id", "event_id", "state", "resulting_session"))):
             return fail("permanent_failure", "malformed")
-        if session not in adapter.sessions():
+        if kind == "receipt" and event.get("request_id") and event.get("operation") not in REQUIRED:
+            return fail("permanent_failure", "malformed")
+        meta = self._metadata(adapter)
+        if meta is None:
+            return fail("permanent_failure", "adapter_error")
+        sessions, decl = meta
+        if session not in sessions:
             return fail("permanent_failure", "undeclared_session")
-        if self._stale(session, event.get("task"), event.get("epoch")):
+        if self._stale(session, task, epoch):
             return fail("stale_target", "stale_target")
-        if kind in OBSERVES and not self._supports(adapter, OBSERVES[kind]):
+        if kind in OBSERVES and self._status(decl, OBSERVES[kind]) != "supported":
             return self._receipt(adapter_id, "report", rid, session, "unsupported", error="unsupported_capability")
         if kind == "receipt" and event.get("request_id"):
-            key = (adapter_id, str(event.get("operation")), str(event["request_id"]))
+            key = (adapter_id, event["operation"], event["request_id"])
             with self._lock(key):
                 return self._request_receipt(adapter_id, session, event, key, fail)
         if kind == "receipt" and event.get("message_id"):
-            mid = str(event["message_id"])
-            eid = str(event.get("event_id") or f"{mid}:{event.get('state')}")
-            ekey = (adapter_id, eid)
+            mid, state = event["message_id"], event.get("state") or ""
+            eid = event.get("event_id") or f"{session}:{mid}:{state}"
+            ekey, binding = (adapter_id, eid), (session, mid, state)
             with self._lock(("event",) + ekey):
-                if ekey in self.events:
-                    return self.events[ekey]  # 같은 이벤트를 다시 받음: 기록 그대로, 우편함은 다시 쓰지 않음
+                seen = self.ledger.event(ekey)
+                if seen is not None:  # 같은 이벤트 ID: 같은 수신·메시지·상태면 기록 그대로 (우편함은 다시 쓰지 않음)
+                    return seen[1] if tuple(seen[0]) == binding else fail("permanent_failure", "request_conflict")
                 done = self._message_receipt(adapter_id, session, event, mid, eid, fail)
                 if done.outcome == "acknowledged":
-                    self.events[ekey] = done
+                    self.ledger.put_event(ekey, binding, done)
                 return done
-        return self._receipt(adapter_id, "report", rid, session, "acknowledged", epoch=event.get("epoch"),
-                             task=event.get("task"), effect="occurred", evidence=event.get("evidence"))
+        return self._receipt(adapter_id, "report", rid, session, "acknowledged", epoch=epoch, task=task,
+                             effect="occurred", evidence=event.get("evidence"))
 
     def _request_receipt(self, adapter_id: str, session: str, event: dict, key, fail) -> Receipt:
+        """요청 receipt 의 상태 전이: in_flight·unknown·occurred → acknowledged 만. 효과 없음이 확인된 기록은 out_of_order,
+        이미 acknowledged 면 그 기록 그대로."""
         prior = self.ledger.get(key)
         flight = self._inflight.get(key)
-        if prior is None and flight is not None:  # 콜백이 아직 안 끝난 요청의 receipt (콜백 안에서 바로 보고하는 경우 등)
-            env = flight[0]
+        reported = _text(event.get("resulting_session")) or None
+        if flight is not None and (prior is None or prior.error == "in_flight"):
+            env = flight[0]  # 콜백이 아직 안 끝난 요청의 receipt (콜백 안에서 바로 보고하는 경우 등)
             if env.session != session:
                 return fail("permanent_failure", "unknown_request")
-            if self._stale(env.session, env.task, env.epoch):
+            if self._stale(env.session, env.task, env.epoch, env.operation):
                 return fail("stale_target", "stale_target")
             done = self._receipt(adapter_id, env.operation, env.request_id, session, "acknowledged",
                                  epoch=env.epoch, task=env.task, effect="occurred", evidence=event.get("evidence"),
-                                 resulting_session=session if env.operation == "resume" else None)
+                                 resulting_session=reported if env.operation == "resume" else None)
             self.ledger[key] = done
-            self._reflect(key, done)
-            return done
+            return self._reflect(key, done)
         if prior is None or prior.session != session:
             return fail("permanent_failure", "unknown_request")
-        if self._stale(prior.session, prior.task, prior.epoch):
+        state = phase(prior)
+        if state == "acknowledged":
+            return self._reflect(key, prior)  # 같은 receipt 를 다시 보냄
+        if state == "stale":
             return fail("stale_target", "stale_target")
-        if prior.outcome == "acknowledged":
-            self._reflect(key, prior)
-            return prior  # 같은 receipt 를 다시 보냄
+        if state not in RECEIPT_FROM:
+            return fail("permanent_failure", "out_of_order")  # 효과 없음이 확인된 요청을 효과 있음으로 바꾸지 않음
+        if self._stale(prior.session, prior.task, prior.epoch, prior.operation):
+            return fail("stale_target", "stale_target")
+        resulting = (prior.resulting_session or reported) if prior.operation == "resume" else None
         done = self._receipt(adapter_id, prior.operation, prior.request_id, session, "acknowledged",
                              epoch=prior.epoch, task=prior.task, effect="occurred", evidence=event.get("evidence"),
-                             resulting_session=prior.resulting_session, late=prior.outcome == "timeout")
+                             resulting_session=resulting, late=prior.outcome == "timeout")
         self.ledger[key] = done
-        self._reflect(key, done)  # accepted·timeout 뒤의 수신 확인도 우편함에 반영
-        return done
+        return self._reflect(key, done)  # accepted·timeout 뒤의 수신 확인도 우편함에 반영
 
     def _message_receipt(self, adapter_id: str, session: str, event: dict, mid: str, eid: str, fail) -> Receipt:
         if self.sink is None:
@@ -503,7 +856,7 @@ class FakeAdapter:
         self._sessions = set(sessions)
         self._caps = dict(_ALL if capabilities is None else capabilities)
         self.script: dict[tuple[str, str], Any] = {}
-        self.reconciled: dict[tuple[str, str], str] = {}
+        self.reconciled: dict[tuple[str, str], Any] = {}
         self.calls: list[Envelope] = []
 
     def sessions(self) -> set[str]:
@@ -512,7 +865,7 @@ class FakeAdapter:
     def declaration(self) -> dict:
         return declaration_for(self.identity, self._caps, evidence={c: "tests/test_engine_contract.py" for c in self._caps})
 
-    def reconcile(self, operation: str, request_id: str) -> str:
+    def reconcile(self, operation: str, request_id: str):
         return self.reconciled.get((operation, request_id), "unknown")
 
     def _do(self, env: Envelope) -> dict:
@@ -534,13 +887,14 @@ class FakeAdapter:
 
 def db_targets(conn: sqlite3.Connection) -> Callable[..., Target | None]:
     """agent_session·assignment 로 지금 대상과 task 의 epoch. 합쳐진 세션은 이어지는 세션으로, 끝난 세션은 None.
-    task 를 주면 그 task 의 최신 assignment 가 열려 있고 이 세션의 것일 때만 (세션, epoch), 아니면 None."""
+    task 를 주면 그 task 의 최신 assignment 가 열려 있고 이 세션의 것일 때만 (세션, epoch), 아니면 None.
+    for_resume: resume 전용 — 끝난 세션도 대상 (기록된 세션이면)."""
     from stoner import assignment
 
-    def resolve(session: str, task: int | None = None) -> Target | None:
+    def judge(session: str, task: int | None, *, ended_ok: bool) -> Target | None:
         cur = store.resolve_session(conn, session)
         row = conn.execute("SELECT ended_at FROM agent_session WHERE session_id = ?", (cur,)).fetchone()
-        if not row or row[0] is not None:
+        if not row or (row[0] is not None and not ended_ok):
             return None
         if task is None:
             return cur, None
@@ -548,7 +902,25 @@ def db_targets(conn: sqlite3.Connection) -> Callable[..., Target | None]:
         if not latest or latest[3] is not None or store.resolve_session(conn, latest[1]) != cur:
             return None
         return cur, latest[0]
+
+    def resolve(session: str, task: int | None = None) -> Target | None:
+        return judge(session, task, ended_ok=False)
+
+    resolve.for_resume = lambda session, task=None: judge(session, task, ended_ok=True)  # type: ignore[attr-defined]
     return resolve
+
+
+def _recipient(conn: sqlite3.Connection, message_id: str, session: str) -> tuple | None:
+    """(kind, state) — 이 세션이 실제 수신자일 때만. 세션 주소면 주소로, 그룹 주소면 이 세션의 전달 기록으로."""
+    row = conn.execute("SELECT to_type, to_value, kind, state FROM message WHERE id = ?", (message_id,)).fetchone()
+    if not row:
+        return None
+    me = store.resolve_session(conn, session)
+    if row[0] == "session":
+        return row[2:] if store.resolve_session(conn, row[1]) == me else None
+    got = conn.execute("SELECT 1 FROM delivery WHERE message_id = ? AND session_id IN (?, ?)",
+                       (message_id, session, me)).fetchone()
+    return row[2:] if got else None
 
 
 class MailboxSink:
@@ -557,8 +929,14 @@ class MailboxSink:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
 
-    def delivered(self, session: str, message_ids: list[str], adapter: str, now: float) -> None:
+    def delivered(self, session: str, message_ids: list[str], adapter: str, now: float,
+                  current: Callable[[], bool] | None = None) -> None:
+        """대상 재확인과 전달 표시를 한 쓰기 트랜잭션에서 (확인 뒤 재배정되는 틈이 없게)."""
+        from stoner import assignment
         with self.conn:
+            assignment.begin(self.conn)
+            if current is not None and not current():
+                raise StaleTarget(session)
             mailbox.mark_delivered(self.conn, message_ids, session, adapter, now)
 
     def acked(self, message_id: str, session: str, state: str | None, now: float) -> None:
@@ -567,12 +945,13 @@ class MailboxSink:
         from stoner import assignment
         with self.conn:
             assignment.begin(self.conn)
-            row = self.conn.execute("SELECT to_value, kind, state FROM message WHERE id = ? AND to_type = 'session'",
-                                    (message_id,)).fetchone()
-            if not row or store.resolve_session(self.conn, row[0]) != store.resolve_session(self.conn, session):
+            got = _recipient(self.conn, message_id, session)
+            if got is None:
                 raise NotRecipient(message_id)
-            if state and row[1] == "handoff" and row[2] in FINISHED and state != row[2]:
-                raise OutOfOrder(message_id)  # 끝난 handoff 는 어댑터 receipt 로 다시 열지 않음
+            kind, current = got
+            if state and kind == "handoff" and state in STATE_RANK and current in STATE_RANK and state != current \
+                    and (current in FINISHED or STATE_RANK[state] < STATE_RANK[current]):
+                raise OutOfOrder(message_id)  # 끝난 일을 다시 열거나 working 을 accepted 로 되돌리지 않음
             mailbox.ack(self.conn, message_id, session, now, state)
 
 
@@ -581,6 +960,7 @@ class MailboxSink:
 def shadow_wake(conn: sqlite3.Connection, session_id: str, now: float, herdr) -> dict | None:
     """push·Claude rewake 가 지금 이 세션을 깨운다면 쓸 방식·문구와 그에 해당하는 v1 wake 봉투. 깨울 메시지가 없으면 None.
     문구는 실제 렌더러를 그대로 씀: Claude rewake 는 wait_and_wake 가 출력하는 mailbox.render, 나머지는 pending_notice.
+    request ID 는 수신 세션마다 다름 (같은 그룹 메시지를 받는 두 세션의 전달이 서로의 재시도가 되지 않게).
     전송·전달 표시·대기자 변경 없음."""
     row = conn.execute("SELECT agent, pid, waiter_token, waiter_until, last_prompt_at FROM agent_session "
                        "WHERE session_id = ? AND ended_at IS NULL", (session_id,)).fetchone()
@@ -592,8 +972,107 @@ def shadow_wake(conn: sqlite3.Connection, session_id: str, now: float, herdr) ->
         return None
     route = adapters.wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr)
     ids = [m.id for m in pending]
-    env = Envelope(contract=CONTRACT, request_id="shadow:" + ",".join(ids), operation="wake", session=session_id,
-                   ref={"messages": ids})
+    env = Envelope(contract=CONTRACT, request_id=push_request_id(session_id, ids, prefix="shadow"), operation="wake",
+                   session=session_id, ref={"messages": ids})
     notice = (mailbox.render(pending, conn) if route.transport == "claude-rewake"
               else adapters.pending_notice(conn, session_id, pending))
     return {"transport": route.transport, "alive": route.alive, "notice": notice, "envelope": env.to_dict()}
+
+
+# ---------- 활성화: 전달 방식별 설정 (기본 off, on 은 터미널 승인) ----------
+
+TARGETS = {"codex-queue": "engine_contract_codex_queue", "cmux-message": "engine_contract_cmux_message",
+           "herdr-prompt": "engine_contract_herdr_prompt"}
+TARGET_VALUES = ("off", "on")
+ENABLING = {key: "on" for key in TARGETS.values()}  # on 은 사람이 터미널에서 숫자로 승인해야 쓰임 (M4 와 같은 경로)
+SETTINGS = {key: ("off", f"{key}: off(기본: 기존 {transport} 경로) | on(엔진 계약 경로로 전달·receipt 기록, 터미널 승인 필요)")
+            for transport, key in TARGETS.items()}
+_EN = {help_: f"{key}: off (default: legacy {transport} path) | on (deliver through the engine contract and record "
+              "receipts; needs terminal approval)"
+       for (transport, key), (_, help_) in zip(TARGETS.items(), SETTINGS.values())}
+t = i18n.translator(_EN)
+RECONCILE_GRACE = 300.0  # 끝을 모르는 legacy 전송 예약을 효과 없음으로 볼 때까지의 초 (알림 문구는 같아 다시 보내도 같은 뜻)
+
+
+def enabled_targets(conn: sqlite3.Connection) -> set[str]:
+    """계약 경로로 보낼 전달 방식: 값이 on 이고 그 on 을 사람이 터미널에서 승인한 것만."""
+    on = set()
+    for transport, key in TARGETS.items():
+        value = store.get_setting(conn, key, "off").strip()
+        if value == "on" and store.command_approved(conn, key, value):
+            on.add(transport)
+    return on
+
+
+def push_request_id(session: str, message_ids: list[str], attempt: int = 0, *, prefix: str = "push") -> str:
+    """push 한 번의 전달 요청 ID: 수신 세션과 메시지 묶음으로 고정 (재시작해도 같은 ID). legacy 로 넘긴 뒤의 다음 시도는 #n."""
+    digest = hashlib.sha256("\n".join(sorted(message_ids)).encode()).hexdigest()[:16]
+    base = f"{prefix}:{session}:{digest}"
+    return base if attempt == 0 else f"{base}#{attempt}"
+
+
+class LegacyTransport:
+    """기존 전달 방식(codex queue·cmux·herdr)을 계약 어댑터로 감쌈. identity 는 전달 방식 이름이라 delivery 기록의
+    adapter 칸과 메시지 ID 가 기존과 같음. 선언은 M8 이 판정할 때 쓰는 engine_capabilities.declaration 그대로."""
+
+    def __init__(self, conn, transport: str, engine: str, session: str, perform: Callable[[str], bool], notice: str,
+                 ledger: DbLedger, now: float):
+        self.identity, self.engine, self.session = transport, engine, session
+        self.conn, self._perform, self._notice, self._ledger, self._now = conn, perform, notice, ledger, now
+
+    def sessions(self) -> set[str]:
+        return {self.session}
+
+    def declaration(self) -> dict:
+        return engine_capabilities.declaration(self.engine, self.identity)
+
+    def wake(self, env: Envelope) -> dict:
+        if not self._perform(self._notice):
+            raise Disconnected("none")  # 기존 경로도 실패를 효과 없음으로 보고 다음 방식으로 넘어감
+        return {"outcome": "delivered", "evidence": self.identity}
+
+    def reconcile(self, operation: str, request_id: str) -> str:
+        """전달 기록이 있으면 occurred. 없고 예약이 RECONCILE_GRACE 보다 오래됐으면 none(끝나지 않은 채 죽은 시도로 봄),
+        그 전이면 unknown (다른 프로세스가 아직 보내는 중일 수 있음)."""
+        key = (self.identity, operation, request_id)
+        ids = self._ledger.messages(key)
+        if ids:
+            got = self.conn.execute(
+                f"SELECT COUNT(DISTINCT message_id) FROM delivery WHERE session_id = ? AND message_id IN "
+                f"({','.join('?' * len(ids))})", (self.session, *ids)).fetchone()[0]
+            if got == len(set(ids)):
+                return "occurred"
+        prior = self._ledger.get(key)
+        if prior is not None and prior.at is not None and self._now - prior.at >= RECONCILE_GRACE:
+            return "none"
+        return "unknown"
+
+
+def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
+            perform: Callable[[str], bool]) -> str:
+    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로. "delivered"(우편함 반영까지) · "fallback"(효과 없음 확인,
+    이 호출자가 legacy 다음 방식을 맡음) · "wait"(효과 모름·대상 바뀜·다른 호출자가 맡음 — 다음 차례에 맞춰 봄)."""
+    ids = [m.id for m in pending]
+    engine = engine_capabilities._engine(agent)
+    decl = engine_capabilities.declaration(engine, transport)  # M8 send_plan 과 같은 선언 (제출 시점의 경로)
+    if Core._status(decl, REQUIRED["wake"]) != "supported":
+        return "fallback"  # M8 이 이 방식으로 깨울 수 없다고 봄: 기존 경로 그대로 (요청을 만들지 않음)
+    ledger = DbLedger(conn)
+    attempt = 0
+    while ledger.fallback_claimed((transport, "wake", push_request_id(session, ids, attempt))):
+        attempt += 1  # legacy 로 넘긴 요청은 끝: 다음 차례는 새 시도 (요청마다 legacy 는 최대 한 번)
+    env = Envelope(contract=CONTRACT, request_id=push_request_id(session, ids, attempt), operation="wake",
+                   session=session, ref={"messages": ids})
+    core = Core(db_targets(conn), clock=lambda: now, sink=MailboxSink(conn), ledger=ledger)
+    notice = adapters.pending_notice(conn, session, pending)
+    core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger, now))
+    route = {"adapter": transport, "adapter_version": decl["adapter_version"], "declaration": decl["version"]}
+    r = core.send(transport, env, route=route)
+    if Core._confirmed_wake(r):
+        if transport == "codex-queue":
+            with conn:
+                adapters.stop_waiter(conn, session)
+        return "delivered"
+    if may_fallback(r) and core.claim_fallback(transport, env, r):
+        return "fallback"
+    return "wait"

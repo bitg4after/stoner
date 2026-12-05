@@ -61,6 +61,7 @@ _EN = {
     "cmux 에서 찾을 수 없음": "not found in cmux",
     "herdr 입력 실패 → 대기": "herdr input failed → waiting",
     "codex queue 로 전달": "delivered via codex queue",
+    "전달 확인 대기 → 다음 차례에 맞춰 봄": "delivery unconfirmed → reconciled next round",
 }
 t = i18n.translator(_EN)
 
@@ -535,19 +536,38 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
             panes = herdr_agents()
         return panes
 
+    # L4: 사람이 터미널에서 켠 전달 방식만 엔진 계약 경로로 (engine_contract.deliver). 비어 있으면 아래는 기존 경로 그대로.
+    # deliver 결과: delivered(우편함 반영까지) · fallback(효과 없음 확인 → 기존 다음 방식) · wait(효과 모름 → 다음 차례에 맞춰 봄)
+    from stoner import engine_contract
+    contract = engine_contract.enabled_targets(conn)
+    agents_of = {}
+
+    def through(transport: str, sid: str, pending, perform) -> str:
+        return engine_contract.deliver(conn, transport, sid, agents_of[sid], pending, now, perform)
+
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
         pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
         if not pending:
             continue
+        agents_of[sid] = agent
         route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
         if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
-            if codex_queue(sid, pending_notice(conn, sid, pending), cwd):
+            if "codex-queue" in contract:
+                via = through("codex-queue", sid, pending, lambda notice: codex_queue(sid, notice, cwd))
+            elif codex_queue(sid, pending_notice(conn, sid, pending), cwd):
                 with conn:
                     mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
                     stop_waiter(conn, sid)
+                via = "delivered"
+            else:
+                via = "fallback"
+            if via == "delivered":
                 results.append((sid, t("codex queue 로 전달")))
+                continue
+            if via == "wait":
+                results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
                 continue
             route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list, queue=False)
         if route.transport == "codex-queue":
@@ -559,7 +579,15 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
             targets.append((sid, route, pending))
     rest = []
     for sid, route, pending in targets:
-        if route.surface and cmux_message(route.surface, pending_notice(conn, sid, pending)):
+        if route.surface and "cmux-message" in contract:
+            via = through("cmux-message", sid, pending, lambda notice, surface=route.surface: cmux_message(surface, notice))
+            if via == "delivered":
+                results.append((sid, t("cmux 로 알림 전달")))
+            elif via == "wait":
+                results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
+            else:
+                rest.append((sid, pending))
+        elif route.surface and cmux_message(route.surface, pending_notice(conn, sid, pending)):
             mailbox.mark_delivered(conn, [m.id for m in pending], sid, "cmux-message", now)
             results.append((sid, t("cmux 로 알림 전달")))
         else:
@@ -571,6 +599,13 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
             continue
         if info.get("agent_status") != "idle":
             results.append((sid, t("{status} 상태 → 대기", status=info.get("agent_status"))))
+            continue
+        if "herdr-prompt" in contract:
+            via = through("herdr-prompt", sid, pending, lambda notice, pane=info["pane_id"]:
+                          run(["herdr", "agent", "prompt", pane, notice], timeout=10) is not None)
+            results.append((sid, t("알림 전달") if via == "delivered"
+                            else t("전달 확인 대기 → 다음 차례에 맞춰 봄") if via == "wait"
+                            else t("herdr 입력 실패 → 대기")))
             continue
         ok = run(["herdr", "agent", "prompt", info["pane_id"], pending_notice(conn, sid, pending)], timeout=10) is not None
         if ok:

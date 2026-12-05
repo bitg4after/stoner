@@ -615,6 +615,33 @@ CREATE TABLE IF NOT EXISTS launch_intent (
     updated_at      REAL NOT NULL,
     UNIQUE (task_id, epoch)
 );
+-- L4 요청 원장 (engine_contract.DbLedger). 키 (어댑터, 연산, request ID) 하나에 한 줄: 어댑터를 부르기 전에 예약
+-- (receipt 가 timeout·unknown·in_flight) → 결과로 바꿈. messages: wake 의 메시지 ID JSON, fingerprint: 같은 요청인지,
+-- route: M8 이 판정한 어댑터·버전, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음
+CREATE TABLE IF NOT EXISTS engine_receipt (
+    adapter         TEXT NOT NULL,
+    operation       TEXT NOT NULL,
+    request_id      TEXT NOT NULL,
+    receipt         TEXT NOT NULL,
+    messages        TEXT NOT NULL DEFAULT '[]',
+    fingerprint     TEXT,
+    route           TEXT,
+    reflected       INTEGER NOT NULL DEFAULT 0,
+    fallback        INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (adapter, operation, request_id)
+);
+-- L4 report receipt 이벤트 (중복 제거). 이벤트 ID 는 수신 세션·메시지·상태에 묶임
+CREATE TABLE IF NOT EXISTS engine_event (
+    adapter         TEXT NOT NULL,
+    event_id        TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    message_id      TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    receipt         TEXT NOT NULL,
+    at              REAL NOT NULL,
+    PRIMARY KEY (adapter, event_id)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션

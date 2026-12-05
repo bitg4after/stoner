@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- L4 phase 2: the engine contract can now deliver for one transport at a time. The settings are `engine_contract_codex_queue`, `engine_contract_cmux_message` and `engine_contract_herdr_prompt`, all `off` by default. `on` takes effect only after terminal approval, the M4 path. With everything off, `adapters.push` is unchanged and writes no receipt. Receipts are now stored in the database (new `engine_receipt` and `engine_event` tables, created on upgrade), so after a restart the same request returns its record instead of sending again. Delivery rows keep the legacy adapter names and message IDs. Fallback to the legacy next route happens only for an allowed reason with no effect, and one caller takes it per request. Ambiguous requests wait to be reconciled. Turning a target off replays nothing.
+- L4 pre-activation review (nine fixes):
+  - A reservation is written before every adapter call, so two processes or a restart never send twice. Retries reconcile first.
+  - Fallback reasons are now an explicit list, and one caller per request takes the legacy send.
+  - Group recipients get separate request IDs. The same key with a different envelope is `request_conflict`, and group ACKs are judged by delivery rows.
+  - Receipt states follow a transition table. An expired request is no longer recorded, a receipt cannot override a certified no-effect, and handoff state only moves forward.
+  - Direct results and mailbox writes re-check the current assignment, keeping the effect on record as `stale_target`.
+  - Resume keeps the session it continued in. When that session is unknown, the receipt stays `accepted`. Resume targets may be exited sessions.
+  - Same-request waiters on other threads return at their own deadline. Every exit wakes them, and `declaration()` is read outside the lock.
+  - Input fields are checked before use. Adapter metadata and return-value failures map to fixed error codes.
+  - Requests record the adapter and version M8 evaluated, and a mismatch at execution is `route_mismatch`.
 - M8: MCP `send` now takes `require` (a list of capabilities, short names allowed), with the same decision and modes as CLI `send --require`. Under `warn` it sends, adds the warning line to the result and tells the dispatcher. The warning folds with CLI warnings under the same key. Under `enforce` it refuses without creating a message. `require` with `to=new` is refused, and routine sends cannot carry it. The Rust `stoner-mcp` hands such sends to Python. `docs/design/m8.md` now describes the enforcement as implemented in #165 and #167.
 - Performance: lease failover's watchdog cleanup now looks up each candidate's open assignment through the `task_id` index instead of rescanning every open assignment per candidate. The query count is unchanged.
 
