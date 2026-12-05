@@ -593,6 +593,14 @@ def test_folder_operands_and_recursion_get_no_exception(benv, linked, command):
     assert gx().binding(command, str(work), d) is None
 
 
+@pytest.mark.parametrize("command", ["ln -s rl", "ln rl", "ln -sf rl", "ln -s -- rl", "cp rl", "mv rl"])
+def test_link_without_a_named_destination_gets_no_exception(benv, linked, command):
+    """Review of #160: `ln <src>` makes a link in the current folder whose name the binding never resolved."""
+    work, _ = linked
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert gx().binding(command, str(work), d) is None
+
+
 @pytest.mark.parametrize("command", ["cp rl copy", "mv rl moved", "ln -s rl lnk2", "chmod 600 rl", "rm -f rl"])
 def test_plain_file_operands_still_get_a_binding(benv, linked, command):
     work, _ = linked
