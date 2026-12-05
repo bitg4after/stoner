@@ -1002,19 +1002,25 @@ fn glob_options(command: &str) -> bool {
             .is_match(&text.to_lowercase().replace('_', "")))
 }
 
-/// guard._NESTED_SHELL 과 같음: 셸 문자열로 명령을 실행하는 모양(`sh|bash|zsh|ksh… [옵션] -c`·`eval`)이 따옴표·`\` 를
-/// 벗긴 글에 있으면 true → Python 이 문자열 안 명령을 셸 명령으로 다시 판정 (guard._nested_scripts)
+/// guard._nested_shell 과 같음: 셸 문자열로 명령을 실행하는 모양(`sh|bash|zsh|ksh… [옵션] -c`·`eval`·`… | sh`, 또는
+/// here-string `<<<`·`<(…)` 와 셸·source·`.` 낱말)이 따옴표·`\` 를 벗긴 글에 있으면 true → Python 이 셸에 들어가는
+/// 글을 셸 명령으로 다시 판정 (guard._nested_scripts)
 fn nested_shell(command: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    if !command.contains("sh") && !command.contains("eval") && !command.contains('\\') {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    static FEED: OnceLock<Regex> = OnceLock::new();
+    if !["sh", "eval", "\\", "<<<", "<("].iter().any(|k| command.contains(k)) && !command.contains("< (") {
         return false;
     }
     let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
     lazy(&RE, NESTED_SHELL).is_match(&text)
+        || (lazy(&FEED, r"<<<|<\s*\(").is_match(&text) && lazy(&WORD, SHELL_WORD).is_match(&text))
 }
 
-/// guard._NESTED_SHELL 과 같은 정규식
-const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)";
+/// guard._NESTED_SHELL 과 같은 정규식: `-c`(값을 받는 옵션 뒤도)·eval·`… | [sudo|env|X=1 …] sh`
+const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)|\|&?\s*(?:(?:sudo|env|exec|command|nice|nohup|time|-\S*|\w+=\S*)\s+)*(?:\S*[/`])?(?:(?:ba|da|z|k|mk|ya)?sh|fish)(?:[\s;&|)`]|$)";
+/// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
+const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
 
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
 /// 읽는 대괄호 속 `[.`·`[=` 가 heredoc 본문 밖에 있으면 true → Rust 는 풀지 않고 Python 에 넘김
@@ -1036,9 +1042,15 @@ struct Walk {
     reads_left: usize,
     visits_left: usize,
     children: std::collections::HashMap<(String, bool), Vec<String>>,
+    /// 판정 마감 시간 (guard.MAX_GUARD_SECONDS 와 같게): 지나면 None → Python 에 넘김. hook timeout(5초)에 걸리면
+    /// Claude Code 가 막지 않고 실행하므로 그 전에 끝냄 (#156 리뷰)
+    deadline: std::time::Instant,
     #[cfg(test)]
     reads: usize,
 }
+
+/// 판정 하나의 마감 시간(초) — guard.MAX_GUARD_SECONDS 와 같게
+const MAX_GUARD_SECS: u64 = 3;
 
 impl Walk {
     fn new(reads: usize, visits: usize) -> Self {
@@ -1046,9 +1058,14 @@ impl Walk {
             reads_left: reads,
             visits_left: visits,
             children: Default::default(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(MAX_GUARD_SECS),
             #[cfg(test)]
             reads: 0,
         }
+    }
+
+    fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
     }
 
     /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES 를
@@ -1087,7 +1104,7 @@ impl Walk {
             }
             todo.extend(self.children[&key].iter().cloned());
             out.push(d);
-            if out.len() > MAX_GLOB_MATCHES || out.len() > self.visits_left {
+            if out.len() > MAX_GLOB_MATCHES || out.len() > self.visits_left || self.expired() {
                 return None;
             }
         }
@@ -1106,6 +1123,9 @@ fn glob_expand(pattern: &str, cwd: &str, cap: usize, listing: &mut Listing, walk
     let mut cur: Vec<String> = vec![if pattern.starts_with('/') { String::new() } else { cwd.to_string() }];
     let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
     for (n, comp) in comps.iter().enumerate() {
+        if walk.expired() {
+            return None; // 판정 마감 시간 (MAX_GUARD_SECS)
+        }
         let last = n + 1 == comps.len();
         let mut next = Vec::new();
         if *comp == "**" || *comp == "***" {

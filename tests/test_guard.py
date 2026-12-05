@@ -567,9 +567,10 @@ def test_self_protect_shell_strings_share_one_budget_and_deadline(monkeypatch, t
     assert guard.self_protect("Bash", {"command": many}, str(work))
     assert time.monotonic() - started < 1.5, "셸 문자열마다 트리를 다시 훑음"
     # 셸 문자열 수 상한은 단계별이 아니라 전체로: 8개 × 안쪽 9개 = 80 > 64
-    inner = shlex.quote("; ".join(["bash -c ls"] * 9))
-    assert guard.self_protect("Bash", {"command": "; ".join([f"bash -c {inner}"] * 8)}, str(work))
-    assert guard.self_protect("Bash", {"command": "; ".join([f"bash -c {inner}"] * 4)}, str(work)) is None
+    def outer(n: int) -> str:
+        return "; ".join("bash -c " + shlex.quote("; ".join(f"bash -c 'ls {k}{j}'" for j in range(9))) for k in range(n))
+    assert guard.self_protect("Bash", {"command": outer(8)}, str(work))
+    assert guard.self_protect("Bash", {"command": outer(4)}, str(work)) is None  # 4 + 36 ≤ 64
     # 판정 전체 마감 시간: 넘으면 확인
     assert guard.MAX_GUARD_SECONDS == 3
     assert guard.self_protect("Bash", {"command": "cat **/zz0"}, str(work)) is None
