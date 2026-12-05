@@ -604,8 +604,11 @@ def test_self_protect_glob_option_signals_are_normalized(monkeypatch, tmp_path):
                     f"set\\\nopt extendedglob; cat {db}", "setopt extendedglob; cat ../h/^zz/data/db.sq\\\nlite"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)), command
     for command in ["set -- $x; cat *.md", "set -e; echo $x", "setopt nocaseglob; cat ../OTHER/X.TX?",
-                    "zsh -c \"$cmd\"", "echo \"set\" done", "bash -c \"$x\" ../other/*", "set -x; echo `date`"]:
+                    "echo \"set\" done", "set -x; echo `date`"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+    # 셸 문자열 전체가 변수(`zsh -c "$cmd"`)는 glob 옵션 신호가 아님 — 다만 실행할 명령을 몰라 확인 (변수 명령, 잔여 후속)
+    for command in ["zsh -c \"$cmd\"", "bash -c \"$x\" ../other/*"]:
+        assert not guard._glob_options(command), command
     # #155 리뷰 ②: `-c` 문자열 안·셸 스크립트 인자의 `-o $x`·`--$x` 는 셸 옵션이 아님 (큰 cwd 에서 `**` 예산 초과로 오탐)
     for command in ["bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
                     "bash build.sh --$mode", "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"",
@@ -1261,3 +1264,80 @@ def test_self_protect_caps_command_size(monkeypatch, tmp_path):
     assert guard.self_protect("Bash", {"command": heredoc}, str(tmp_path)) is None
     assert guard.self_protect("Bash", {"command": "cat " + " ".join(f"d/{i}" for i in range(9_000))},
                               str(tmp_path)) is None
+
+
+# ---------------------------------------------------------------- guard 잔여 후속 (변수 명령·인터프리터 문자열·옵션 값 변수)
+
+
+def test_self_protect_dynamic_command_names_ask(monkeypatch, tmp_path):
+    """명령 이름 자리가 변수·치환이면 무엇을 실행할지 모름 → 값을 추적하지 않고 확인 (`c=rm; $c -rf x`·`cmd="git push";
+    $cmd`·`s=stoner; $s config set …`). 셸 문자열 안(`bash -c '$c …'`·`eval "$c"`)도 같음. 인자 자리의 변수는 그대로.
+    예외: 셸 문자열 전체가 명령 치환 하나인 `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in ["c=rm; $c -rf x", 'cmd="git push"; $cmd', "s=stoner; $s config set x 1", "${c}r config set x 1",
+                    '"$c" -rf x', "$c", "x=1 $c y", "sudo $c x", "env A=1 $c x", "ls && $c x", "echo $($c x)",
+                    "$(echo rm) -rf x", "`echo rm` -rf x", "bash -c '$c -rf x'", 'eval "$c"', "eval $c",
+                    'bash -c "$c"', "zsh -c \"$cmd\"", "$c/bin/x y", "if true; then $c; fi", "nohup $c &",
+                    "ls | $c"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ['eval "$(pyenv init -)"', 'eval "$(ssh-agent -s)"', "x=$(ls); echo $x", "echo $HOME",
+                    "cat $f", "ls ${d}/x", "git commit -m 'run $c now'", "find . -exec sh -c 'rm \"$1\"' _ {} \\;",
+                    "for f in *.md; do wc -l $f; done", 'A="$B" make', "echo \"$(date)\"", "cat <<EOF\n$c x\nEOF"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
+def test_self_protect_interpreter_code_strings(monkeypatch, tmp_path):
+    """`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r` 코드 문자열: 파일·프로세스를 다루는 코드면 그 안 문자열을 셸
+    명령·경로로 다시 판정하고, 경로를 만들어 쓰거나(이어 붙이기·환경 변수·입력) 셸 변수가 코드에 들어가면 판정 불가 → 확인.
+    파일·프로세스를 안 다루는 코드(print·계산·json)와 문자열 그대로의 평범한 경로는 그대로."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    db = "../h/app/data/db.sqlite"
+    for command in [f"python3 -c 'open(\"{db}\")'", f"python3 -c \"import sqlite3; sqlite3.connect('{db}')\"",
+                    f"python3 -c \"import os; os.system('cat {db}')\"",
+                    f"python3 -c \"import subprocess; subprocess.run(['cat', '{db}'])\"",
+                    "python3 -c 'print(open(\"rl\").read())'",
+                    "python3 -c \"import glob; print(glob.glob('../h/*/data/*'))\"",
+                    f"node -e \"require('fs').readFileSync('{db}')\"", f"ruby -e 'File.read(\"{db}\")'",
+                    f"perl -e 'open(F, \"<\", \"{db}\")'", f"perl -e 'print `cat {db}`'",
+                    f"php -r 'echo file_get_contents(\"{db}\");'", f"python3 -Ic 'open(\"{db}\")'",
+                    f"uv run python -c 'open(\"{db}\")'", f".venv/bin/python3 -c 'open(\"{db}\")'",
+                    f"bash -c \"python3 -c 'open(\\\"{db}\\\")'\"", f"node --eval \"require('fs').readFileSync('{db}')\"",
+                    # 판정 불가: 경로를 이어 붙이거나 만들어 씀, 환경 변수·입력에서 옴, 코드 실행, 셸 변수가 코드에 들어감
+                    "python3 -c \"open('../h/' + 'app/data/db.sqlite')\"", "python3 -c \"open('../h/' 'app/data/db.sqlite')\"",
+                    "python3 -c \"import os; open(os.environ['P'])\"", "python3 -c \"exec(bytes.fromhex('6f70656e'))\"",
+                    "python3 -c \"open('$P')\"", "python3 -c \"p=input(); open(p)\"",
+                    "python3 -c \"import pathlib; pathlib.Path.home().joinpath('x').read_text()\"",
+                    "python3 -c \"__import__('o'+'s').system('id')\"", "python3 -c \"import os; os.system(os.getenv('C'))\"",
+                    "node -e \"require('child_process').execSync(process.env.C)\"", "python3 -c \"open('%s' % 'x')\"",
+                    "python3 -c \"import os; p = os.path.join('..', 'h'); open(p)\"", "python3 -c \"open(f'{d}/x')\"",
+                    "perl -e 'open(F, \"<\", $ENV{P})'", "python3 -c \"import os; [open(f) for f in os.listdir('..')]\""]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'print(1)'", "python3 -c 'import sys; print(sys.version)'",
+                    "python3 -c \"import json,sys; print(json.load(sys.stdin)['a'])\"", "node -e 'console.log(1+2)'",
+                    "perl -ne 'print if /foo/' README", "perl -pi -e 's/a/b/' README", "ruby -e 'puts 1'",
+                    "python3 -c \"print(open('README').read())\"", "python3 -c \"import os; print(os.getcwd())\"",
+                    "python3 -c \"import subprocess; subprocess.run(['git', 'status'])\"", "python3 -m pytest -q",
+                    "python3 script.py -c x", "python3 -c 'print(chr(65))'", "node -p 'process.version'",
+                    "git commit -m \"python3 -c 'open(x)'\"",
+                    "python3 -c \"import sys; print(open(sys.argv[1]).read())\" README",
+                    "python3 -c \"import sys; print(len(sys.stdin.read()))\" < README",
+                    "awk '{print $1}' README", "python3 -c 'print(\"a\" + \"b\")'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
+def test_glob_option_value_with_a_variable_inside_is_a_signal(monkeypatch, tmp_path):
+    """#155 후속 nit: 옵션 값 가운데의 변수(`zsh -o extended$g`·`set -o extended$g`·`zsh --extended$g`)도 어떤 옵션인지
+    모르므로 켠 것으로 봄. `-c` 문자열 안·스크립트 인자의 `-o x$y` 는 셸 옵션이 아님."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    for command in ["zsh -o extended$g -c x", "set -o extended$g", "zsh --extended$g -c x", "zsh -o \"extended${g}\" -c x",
+                    "bash -O ext$g -c x", "zsh -eo extended`echo glob` -c x"]:
+        assert guard._glob_options(command), command
+    for command in ["zsh -o pipefail -c 'curl -o x$y'", "bash -c 'ls -o x$y'", "bash build.sh -o out$n",
+                    "bash -c \"$x\" ../other/*", "zsh -o pipefail -c 'ls'"]:
+        assert not guard._glob_options(command), command
+    db = "../h/^zz/data/db.sqlite"
+    for command in [f"g=glob; zsh -o extended$g -c 'cat {db}'", f"g=glob; set -o extended$g; cat {db}"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)), command
+    assert work.exists()

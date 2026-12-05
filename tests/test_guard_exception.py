@@ -290,6 +290,60 @@ def test_change_while_waiting_voids_the_approval(env, monkeypatch, capsys, termi
     assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
 
 
+RUN_KEY, RUN_VALUE = "run_dirs", "/tmp/approved-scripts"
+
+
+def run_config(monkeypatch, capsys, action):
+    """userrun.APPROVED 설정 (run_*) 의 config set·approve. approve 는 승인 안 된 값을 먼저 넣어 둠."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)  # config approve 의 터미널 확인
+    if action == "approve":
+        conn = store.connect()
+        with conn:
+            store.set_setting(conn, RUN_KEY, RUN_VALUE)
+            userrun.forget_approval(conn, RUN_KEY)
+        conn.close()
+    return config(monkeypatch, capsys, *(("set", RUN_KEY, RUN_VALUE) if action == "set" else ("approve", RUN_KEY)))
+
+
+@pytest.mark.parametrize("action", ["set", "approve"])
+def test_run_settings_wait_for_the_number_without_a_write_lock(env, monkeypatch, capsys, terminal, action):
+    """#152 리뷰 ② 와 같은 방식 (userrun.APPROVED): 숫자를 기다리는 동안 쓰기 잠금을 잡지 않음."""
+    seen = []
+
+    def typed(prompt=""):
+        seen.append(other_writer(lambda c: store.set_setting(c, "probe", "1")))
+        return "4321"
+    monkeypatch.setattr(builtins, "input", typed)
+    run_config(monkeypatch, capsys, action)
+    assert seen == ["free"]
+    assert approved(env.conn, RUN_KEY) and store.get_setting(env.conn, RUN_KEY, "") == RUN_VALUE
+
+
+@pytest.mark.parametrize("action", ["set", "approve"])
+@pytest.mark.parametrize("change", ["other-value", "same-value-rewritten"])
+def test_run_setting_change_while_waiting_voids_the_approval(env, monkeypatch, capsys, terminal, action, change):
+    """입력 뒤 값과 변경 세대가 사람이 본 그대로일 때만 승인 (그 사이 다른 값이나 같은 값을 다시 쓰면 무효)."""
+    def rewrite(c):
+        store.set_setting(c, RUN_KEY, "/tmp/other" if change == "other-value" else RUN_VALUE)
+        userrun.forget_approval(c, RUN_KEY)
+
+    def typed(prompt=""):
+        assert other_writer(rewrite) == "free"
+        return "4321"
+    monkeypatch.setattr(builtins, "input", typed)
+    try:
+        run_config(monkeypatch, capsys, action)
+    except SystemExit:
+        pass
+    assert not approved(env.conn, RUN_KEY)
+
+
+def test_run_setting_wrong_number_leaves_it_unapproved(env, monkeypatch, capsys, terminal):
+    terminal["typed"] = "0000"
+    assert "approve" in run_config(monkeypatch, capsys, "set")
+    assert store.get_setting(env.conn, RUN_KEY, "") == RUN_VALUE and not approved(env.conn, RUN_KEY)
+
+
 def test_config_rejects_unknown_exception_values(env, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         config(monkeypatch, capsys, "set", "guard_exceptions", "always")
