@@ -527,10 +527,10 @@ class DbLedger(MutableMapping):
         - void 인데 소유자가 이 호출: 후임이 맡았으므로 막음.
         메시지가 전달·만료·삭제됐으면 점유를 done 으로 닫음. 쓰기가 필요할 때만 쓰기 잠금을 잡음."""
         out: set[str] = set()
-        for a, o, rid, owner, until, state, msgs in self.conn.execute(
-                "SELECT adapter, operation, request_id, fallback_owner, fallback_until, fallback_state, messages "
-                "FROM engine_receipt WHERE session_id = ? AND (fallback_state IN ('claimed', 'sending', 'unknown') "
-                "OR (fallback_state = 'void' AND fallback_owner = ?))", (session, holder)).fetchall():
+        for a, o, rid, owner, until, state, msgs, notified in self.conn.execute(
+                "SELECT adapter, operation, request_id, fallback_owner, fallback_until, fallback_state, messages, "
+                "notified FROM engine_receipt WHERE session_id = ? AND (fallback_state IN ('claimed', 'sending', "
+                "'unknown') OR (fallback_state = 'void' AND fallback_owner = ?))", (session, holder)).fetchall():
             key = (a, o, rid)
             live = set(self.live_messages(session, _ids(msgs), now))
             if not live:
@@ -548,33 +548,49 @@ class DbLedger(MutableMapping):
             if state == "sending" and owner != holder and (until is None or until <= now or not _holder_alive(owner)):
                 if self._set_hold(key, "unknown", when="sending", owner=owner):
                     _notify_once(self.conn, key, _fallback_notice(key, session))
+            elif state == "unknown" and not notified:  # 미확정이 됐을 때 dispatcher 가 없었으면 지금 (한 번)
+                _notify_once(self.conn, key, _fallback_notice(key, session))
             out |= live
         return out
 
-    def begin_next(self, holder: str, session: str, ids: list[str] | None = None) -> bool:
+    def begin_next(self, holder: str, session: str, ids: list[str] | None = None, now: float | None = None,
+                   render: Callable[[list[str]], Any] | None = None) -> tuple[list[str], Any] | None:
         """다음 경로를 실행하기 직전: 이 호출의 claimed 점유를 sending 으로 (자기 토큰으로 비교 교체). ids 를 주면 그 메시지가
-        모두 이 호출의 claimed 점유에 들어 있어야 함. 후임이 무효화했으면 False → 보내지 않음."""
+        모두 이 호출의 claimed 점유에 들어 있어야 함. 후임이 무효화했으면 None → 보내지 않음.
+        같은 쓰기 트랜잭션에서 아직 전달될 수 있는 메시지를 다시 구해 (그 사이 hook 이 전달한 것은 뺌) render 로 알림을 만듦.
+        (남은 메시지, 알림). 남은 메시지가 없으면 점유를 done 으로 닫고 ([], None)."""
+        now = time.time() if now is None else now
         with _write(self.conn):
             rows = self.conn.execute("SELECT adapter, operation, request_id, messages FROM engine_receipt "
                                      "WHERE session_id = ? AND fallback_owner = ? AND fallback_state = 'claimed'",
                                      (session, holder)).fetchall()
             covered = {m for r in rows for m in _ids(r[3])}
             if not rows or (ids is not None and not set(ids) <= covered):
-                return False
-            self.conn.executemany("UPDATE engine_receipt SET fallback_state = 'sending' WHERE adapter = ? "
+                return None
+            wanted = list(ids) if ids is not None else sorted(covered)
+            live = set(self.live_messages(session, wanted, now))
+            remaining = [m for m in wanted if m in live]
+            state = "sending" if remaining else "done"
+            self.conn.executemany(f"UPDATE engine_receipt SET fallback_state = '{state}' WHERE adapter = ? "
                                   "AND operation = ? AND request_id = ? AND fallback_state = 'claimed'",
                                   [tuple(r[:3]) for r in rows])
-        return True
+            notice = render(remaining) if remaining and render is not None else None
+        return remaining, notice
 
     def finish_next(self, holder: str, session: str, outcome: str) -> None:
         """다음 경로의 결과: ok → done (호출자가 전달 기록을 먼저 씀) · not_run → claimed (같은 호출의 그다음 경로가 이어 감,
-        호출이 끝나면 void) · 그 밖(응답 유실·예외) → unknown (다시 보내지 않음, dispatcher 에 요청마다 한 번)."""
+        호출이 끝나면 void) · 그 밖(응답 유실·예외) → unknown (다시 보내지 않음, dispatcher 에 요청마다 한 번).
+        원래 소유자의 결과가 우선: 실행이 길어져 만료된 사이 다른 호출이 unknown 으로 바꿔 둔 이 소유자의 줄도 비교 교체로 고침."""
         state = {"ok": "done", "not_run": "claimed"}.get(outcome, "unknown")
-        rows = self.conn.execute("SELECT adapter, operation, request_id FROM engine_receipt WHERE session_id = ? "
-                                 "AND fallback_owner = ? AND fallback_state = 'sending'", (session, holder)).fetchall()
-        for key in rows:
-            if self._set_hold(tuple(key), state, when="sending", owner=holder) and state == "unknown":
-                _notify_once(self.conn, tuple(key), _fallback_notice(tuple(key), session))
+        rows = self.conn.execute("SELECT adapter, operation, request_id, fallback_state FROM engine_receipt "
+                                 "WHERE session_id = ? AND fallback_owner = ? AND fallback_state IN ('sending', 'unknown')",
+                                 (session, holder)).fetchall()
+        for a, o, rid, was in rows:
+            key = (a, o, rid)
+            if was == state:
+                continue
+            if self._set_hold(key, state, when=was, owner=holder) and state == "unknown":
+                _notify_once(self.conn, key, _fallback_notice(key, session))
 
     def hand_over(self, holder: str | None, session: str) -> None:
         """이 호출의 claimed 점유를 계약 경로의 새 요청으로 넘김 (done). 그 요청이 자기 결과를 기록함. 부른 쪽 트랜잭션 안에서."""
@@ -1452,7 +1468,11 @@ def restore_receipts(conn: sqlite3.Connection) -> int:
     """시험판(6e074ae) receipt 의 빈 session_id·envelope 를 검증 가능한 근거로 채움 (store.connect 의 마이그레이션 안에서,
     부른 쪽 트랜잭션으로). 근거: request ID 가 push_request_id 모양이고 그 세션·해시가 저장된 receipt 의 세션·메시지와 맞음.
     봉투는 저장된 fingerprint 에서 다시 만든 봉투의 fingerprint 가 같을 때만. 못 채운 줄은 그대로 (orphans → 실행 때 막음).
-    채운 줄 수를 돌려줌."""
+    채운 줄 수를 돌려줌.
+    직전 빌드(63b1788)가 남긴 fallback 점유(소유자·만료만 있고 상태 없음)는 다음 경로를 시작했는지 기록하지 않았으므로
+    미확정(unknown)으로 둠 — 그 빌드는 push 가 끝나면 소유자를 지웠으니, 소유자가 남은 줄은 끝나지 않은 push 의 것."""
+    conn.execute("UPDATE engine_receipt SET fallback_state = 'unknown' WHERE fallback_state IS NULL "
+                 "AND fallback_owner IS NOT NULL")
     n = 0
     for a, o, rid, text, msgs, fp in conn.execute(
             "SELECT adapter, operation, request_id, receipt, messages, fingerprint FROM engine_receipt "
@@ -1529,9 +1549,11 @@ def fallback_holder() -> str:
     return f"{os.getpid()}:{secrets.token_hex(8)}"
 
 
-def begin_next(conn: sqlite3.Connection, holder: str, session: str, ids: list[str] | None = None) -> bool:
-    """legacy 다음 경로를 실행하기 직전 (DbLedger.begin_next). False 면 보내지 않음 (후임이 맡음)."""
-    return DbLedger(conn).begin_next(holder, session, ids)
+def begin_next(conn: sqlite3.Connection, holder: str, session: str, ids: list[str] | None = None,
+               now: float | None = None, render: Callable[[list[str]], Any] | None = None):
+    """legacy 다음 경로를 실행하기 직전 (DbLedger.begin_next). None 이면 보내지 않음 (후임이 맡음),
+    아니면 (그 트랜잭션에서 다시 구한 남은 메시지, render 로 만든 알림)."""
+    return DbLedger(conn).begin_next(holder, session, ids, now, render)
 
 
 def finish_next(conn: sqlite3.Connection, holder: str, session: str, outcome: str) -> None:

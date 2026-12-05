@@ -30,6 +30,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
   - The caller that takes a fallback leaves a hold in the ledger (new columns `fallback_owner`, `fallback_until` and `fallback_state`). An overlapping push waits instead of starting the next request number (`#1`), so cmux no longer runs twice.
     - Before running the next route, the holder must move its own hold from `claimed` to `sending` with a compare-and-set. A holder that stalled past its 10-minute lease therefore stands down once a successor has voided the hold.
     - A next route that may have run stays unconfirmed and is never sent again by any route. This covers a lost reply, an exception, or a process dying while sending. Only a route that certainly never started releases the messages.
+    - The owner's own final result (`ok` or `not_run`) replaces an `unknown` that another caller set when the lease ran out mid-command. An `unknown` hold that had no dispatcher to notify does so once one exists.
+    - The notice is built from the messages still deliverable in the transaction that starts sending, so a message delivered by hook just before is not announced again.
+    - A hold left by the previous build (63b1788, no state column) is migrated as unconfirmed.
+    - Remaining gaps are listed in `docs/design/l4.md` ("Known gaps").
 - L4 pre-activation review (nine fixes):
   - A reservation is written before every adapter call, so two processes or a restart never send twice. Retries reconcile first.
   - Fallback reasons are now an explicit list, and one caller per request takes the legacy send.

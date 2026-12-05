@@ -588,15 +588,20 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     def next_route(sid: str, pending, transport: str, outcome_of, legacy) -> str:
         """legacy 경로 한 번: ok · not_run · unknown · wait. fallback 을 맡지 않은 세션은 기존 코드 그대로(성공 ok, 실패
         not_run). 맡은 세션은 실행 직전 점유를 sending 으로 바꿀 수 있을 때만 보내고, 결과(예외면 unknown)를 원장에 남김."""
-        notice = pending_notice(conn, sid, pending)
         ids = [m.id for m in pending]
         if sid not in handed:
-            if not legacy(notice):
+            if not legacy(pending_notice(conn, sid, pending)):
                 return "not_run"
             mailbox.mark_delivered(conn, ids, sid, transport, now)
             return "ok"
-        if not engine_contract.begin_next(conn, holder, sid, ids):
+        by_id = {m.id: m for m in pending}
+        begun = engine_contract.begin_next(conn, holder, sid, ids, now,
+                                           lambda left: pending_notice(conn, sid, [by_id[m] for m in left]))
+        if begun is None:
             return "wait"  # 점유가 만료돼 후임이 맡음: 이 호출은 보내지 않음
+        ids, notice = begun  # 점유 전환과 같은 트랜잭션에서 다시 구한 남은 메시지 (그 사이 hook 이 전달한 것은 뺌)
+        if not ids:
+            return "ok"  # 모두 다른 경로로 전달됨: 보낼 것 없음
         outcome = "unknown"
         try:
             outcome = outcome_of(notice)
