@@ -1,6 +1,8 @@
 -- stoner 사용자 메모 → macOS 미리알림 (reminders_osa.py 가 부름, docs/design/reminders-sync.md).
 -- 값은 argv 로만 받음 — 메모 본문을 스크립트 문자열에 끼워 넣지 않음 (따옴표·개행으로 AppleScript 주입 불가).
 -- argv: {"read", 목록 이름} → {"list": 목록 ID, "entries": [{rid, title, notes, done, modified}]}
+--       {"peek", 목록 이름} → read 와 같지만 목록이 없으면 만들지 않고 빈 결과 (미리보기)
+-- 목록은 미리알림 앱의 기본 계정(default account) 안에서만 찾고 만듦.
 --       {"write", 목록 이름, ops JSON} → [{memo, rid, ok, error}] (op 하나가 실패해도 나머지는 계속)
 -- 목록이 없으면 read 가 만듦. 같은 이름이 둘 이상이면 아무것도 안 하고 오류 9001.
 -- 시각은 1970 기준 초 (현지 시각 날짜를 current date 와의 차이로 바꿈 → 날짜 표기·지역 설정에 안 흔들림).
@@ -14,17 +16,20 @@ on run argv
 	set nowEpoch to (current application's NSDate's |date|()'s timeIntervalSince1970()) as real
 	set nowDate to current date
 	tell application "Reminders"
-		set found to (every list whose name is listName)
+		-- 기본 계정 안에서만 찾고 만듦 (다른 계정의 같은 이름 목록을 고르지 않음)
+		set theAccount to default account
+		set found to (every list of theAccount whose name is listName)
 		if (count of found) > 1 then error "stoner: duplicate list" number 9001
 		if (count of found) = 0 then
+			if mode is "peek" then return "{\"list\":\"\",\"entries\":[]}"
 			if mode is not "read" then error "stoner: list missing" number 9002
-			set theList to make new list with properties {name:listName}
+			set theList to make new list at theAccount with properties {name:listName}
 		else
 			set theList to item 1 of found
 		end if
 		set listId to id of theList
 	end tell
-	if mode is "read" then return my readAll(theList, listId, nowEpoch, nowDate)
+	if mode is "read" or mode is "peek" then return my readAll(theList, listId, nowEpoch, nowDate)
 	if mode is "write" then return my writeOps(theList, item 3 of argv, nowEpoch, nowDate)
 	error "stoner: unknown mode" number 9003
 end run

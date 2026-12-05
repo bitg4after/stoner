@@ -276,44 +276,55 @@ def reminders_plist(interval_sec: int = REMINDERS_INTERVAL) -> tuple[Path, dict]
     return LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist", data
 
 
-def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: bool = False) -> None:
-    """켜기: launchd 등록 + reminders_enabled=1 (메모를 바꿀 때 바로 반영도 이 설정으로 켜짐).
-    끄기: launchd 해제 + 설정 끔. 목록·연결은 그대로 (purge 면 연결된 미리알림 항목만 지우고 연결을 비움)."""
+def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: bool = False) -> bool:
+    """켜기: launchd 등록이 **성공한 뒤에만** reminders_enabled=1 (메모를 바꿀 때 바로 반영도 이 설정으로 켜짐).
+    등록에 실패하면 이전 plist 를 되돌려 다시 등록하고 설정은 그대로 둠 (처음 설치면 꺼진 채). 돌려줌: 성공 여부.
+    끄기: launchd 해제 + 설정 끔. 목록·연결은 그대로 (purge 면 연결된 미리알림 항목만 지우고, 지우지 못한 것은 연결을 남김)."""
     from stoner import reminders
     plist, data = reminders_plist(interval_sec)
     domain = f"gui/{os.getuid()}"
     if uninstall:
         if dry_run:
             print(t("제거: {plist}", plist=plist))
-            return
+            return True
         subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)
         plist.unlink(missing_ok=True)
         conn = store.connect()
         with conn:
             store.set_setting(conn, reminders.ENABLED, "0")
+        ok = True
         if purge:
             from stoner import reminders_osa
             try:
                 print(t("연결 {n}건 지움", n=reminders.purge(conn, reminders_osa.OsaAdapter())))
             except reminders.ReminderError as e:
+                ok = False
                 print(t("미리알림 연동 실패: {code}", code=e.args[0] if e.args else "error"))
         print(t("제거: {plist}", plist=plist))
-        return
+        return ok
     print(plistlib.dumps(data).decode())
     if dry_run:
-        return
+        return True
     plist.parent.mkdir(parents=True, exist_ok=True)
     _private_log(data["StandardOutPath"])
-    conn = store.connect()
-    with conn:
-        store.set_setting(conn, reminders.ENABLED, "1")
+    previous = plist.read_bytes() if plist.exists() else None
     subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)  # 재설치 대비
     plist.write_bytes(plistlib.dumps(data))
     r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
-    print(t("설치: {plist} ({n}초마다 사용자 메모 → 미리알림)", plist=plist, n=interval_sec) if r.returncode == 0
-          else t("등록 실패: {err}", err=r.stderr.strip()))
-    if r.returncode == 0:
-        print(t("처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)"))
+    if r.returncode != 0:
+        print(t("등록 실패: {err}", err=r.stderr.strip()))
+        if previous is None:
+            plist.unlink(missing_ok=True)
+        else:  # 재설치 실패: 이전 등록으로 되돌림 (설정·5분 회차는 전과 같게)
+            plist.write_bytes(previous)
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True)
+        return False
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, reminders.ENABLED, "1")
+    print(t("설치: {plist} ({n}초마다 사용자 메모 → 미리알림)", plist=plist, n=interval_sec))
+    print(t("처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)"))
+    return True
 
 
 def skill_needs_relink(target: Path) -> bool:

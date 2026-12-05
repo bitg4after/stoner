@@ -961,9 +961,11 @@ def cmd_memo(args: argparse.Namespace) -> None:
     text = literal.strip() if literal is not None else " ".join(args.text).strip()
     if literal is not None and not text:
         raise SystemExit(t("메모 내용이 비어 있음"))
+    # 사람이 터미널에서 직접 친 것만 origin=terminal (세션 없음 + 에이전트 표지 없는 TTY, guard_exception 과 같은 판정)
+    human = "terminal" if _current_session(args.session) is None and exception_mod.person_at_terminal() else None
     if args.edit is not None:
         try:
-            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
+            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now, origin=human)
         except (KeyError, ValueError) as e:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
@@ -973,12 +975,9 @@ def cmd_memo(args: argparse.Namespace) -> None:
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
     if text:
-        author = _current_session(args.session)
-        # 사람이 터미널에서 직접 친 메모만 origin=terminal (에이전트 표지 없는 TTY, guard_exception 과 같은 판정)
-        origin = "terminal" if author is None and exception_mod.person_at_terminal() else None
         try:
-            mid = memo.add(conn, text, now, author=author, ticket=args.ticket, cwd=os.getcwd(),
-                           kind=args.kind, source=args.source, until=until, origin=origin)
+            mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
+                           kind=args.kind, source=args.source, until=until, origin=human)
         except ValueError as e:
             raise SystemExit(e.args[0])
         print(memo.line(memo.get(conn, mid), now, store.work_root()))
@@ -1750,7 +1749,8 @@ def main() -> None:
     elif args.command == "install-reminders":
         if args.every < 60:
             raise SystemExit("--every >= 60")
-        install.install_reminders(args.every, args.dry_run, args.uninstall, args.purge)
+        if not install.install_reminders(args.every, args.dry_run, args.uninstall, args.purge):
+            raise SystemExit(1)
     elif args.command == "watchdog":
         from stoner import failover
         raise SystemExit(failover.run(args.channel, args.dry_run))

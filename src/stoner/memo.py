@@ -114,12 +114,35 @@ class Memo:
 
 
 COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
-# 사람이 직접 남긴 메모 (memo 표 안의 조건): 남긴 경로(origin)가 사람 경로이거나 채널 글이 메모가 됨(inbound.memo_id).
-# author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔. 근거가 없으면 사람 아님.
-# 미리알림 연동(reminders.py)이 이 조건으로 거름
+# 사람이 직접 남긴 메모. author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔.
+# 근거는 **지금 본문**에 묶임 (human_ids): origin(top·terminal·channel) 을 붙인 때의 본문 해시(origin_hash)가 지금 본문과 같거나,
+# origin 이 없던 옛 채널 /memo 메모는 받은 원문(inbound.text)에 지금 본문이 그대로 있어야 함. 다른 경로(MCP·Rust MCP·세션)가
+# 본문을 고치면 해시가 달라져 근거가 사라짐. HUMAN_SQL 은 후보만 고르는 SQL 조건 (최종 판정은 human_ids).
 HUMAN_ORIGINS = ("top", "terminal", "channel")
 HUMAN_SQL = ("(origin IN ('top', 'terminal', 'channel') "
              "OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))")
+
+
+def body_hash(body: str) -> str:
+    import hashlib
+    return hashlib.sha256((body or "").strip().encode()).hexdigest()[:32]
+
+
+def human_ids(conn, ids: list[int] | None = None) -> set[int]:
+    """사람이 직접 쓴 지금 본문이 확인되는 메모 ID (ids 를 주면 그중에서)."""
+    where = f"WHERE {HUMAN_SQL}" + (f" AND id IN ({','.join('?' * len(ids))})" if ids else "")
+    if ids is not None and not ids:
+        return set()
+    out = set()
+    for mid, body, origin, ohash in conn.execute(f"SELECT id, body, origin, origin_hash FROM memo {where}", ids or ()):
+        if origin in HUMAN_ORIGINS:
+            if ohash and ohash == body_hash(body):
+                out.add(mid)
+            continue
+        texts = [r[0] or "" for r in conn.execute("SELECT text FROM inbound WHERE memo_id = ?", (mid,))]
+        if body and any(body.strip() in x for x in texts):
+            out.add(mid)
+    return out
 
 
 def body_kind(body: str) -> str | None:
@@ -216,9 +239,10 @@ def add(conn, body: str, now: float | None = None, author: str | None = None, ti
     origin = origin if origin in HUMAN_ORIGINS and author is None else None
     with conn:
         cur = conn.execute(
-            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, origin) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (body.strip(), author, ticket or unit, path, now, kind, source, until, origin))
+            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, origin, "
+            "origin_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.strip(), author, ticket or unit, path, now, kind, source, until, origin,
+             body_hash(body) if origin else None))
     if notify:
         _notify(conn, cur.lastrowid)
     return cur.lastrowid
@@ -292,8 +316,11 @@ def done(conn, memo_id: int, now: float | None = None, undo: bool = False, sourc
 
 
 def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: str | None = None,
-         until: float | None = None, now: float | None = None) -> Memo:
+         until: float | None = None, now: float | None = None, origin: str | None = None,
+         notify: bool = True) -> Memo:
     """내용·종류·근거·기한 고침 (붙은 작업·남긴 세션은 그대로, 준 것만 바뀜). 없으면 KeyError,
+    origin: 사람이 직접 고친 경로 (HUMAN_ORIGINS) — 주면 새 본문에 사람 근거를 다시 묶음. 안 주면 근거는 그대로라
+    본문이 바뀌면 해시가 달라져 사람 메모가 아니게 됨 (MCP·세션 편집).
     고칠 것이 없거나 approved 근거가 맞지 않으면 ValueError. 고친 결과가 approved 면 무엇을 고치든 이 메모의
     마지막 변경 뒤에 받은 사용자 메시지를 새 근거로 요구 (범위 넓히기·기한 늘리기·종류 바꿨다 되돌리기를 막음).
     approved 가 아닌 종류로 바꾸는 것(승인 거두기)은 근거 없이 됨."""
@@ -311,7 +338,11 @@ def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: 
     with conn:
         conn.execute("UPDATE memo SET body = ?, kind = ?, source = ?, until_at = ?, changed_at = ? WHERE id = ?",
                      (new_body, new_kind, new_source, new_until, now, memo_id))
-    _notify(conn, memo_id)
+        if origin in HUMAN_ORIGINS:
+            conn.execute("UPDATE memo SET origin = ?, origin_hash = ? WHERE id = ?",
+                         (origin, body_hash(new_body), memo_id))
+    if notify:
+        _notify(conn, memo_id)
     return get(conn, memo_id)
 
 

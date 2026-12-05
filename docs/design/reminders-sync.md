@@ -15,6 +15,17 @@
 | 목록 계정·제목 | 추천안: **기본 계정(보통 iCloud) + 본문 첫 줄(redact, 80자)** | 폰에서 보는 것이 이 기능의 목적. 둘째 줄부터·세션·경로·근거는 안 보냄. 내용을 숨기려면 `reminders_title=id`, iCloud 에 안 올리려면 미리알림 앱에서 "나의 Mac에" 계정의 목록을 `reminders_list` 로 |
 | 주기 | 추천안: **5분 launchd** (+ 위 비동기 즉시 반영) | 즉시 반영은 비동기 kick 이 맡고, launchd 회차는 실패·권한 창·Rust MCP 등 Python 밖에서 바뀐 메모를 따라잡는 재시도 역할. 5분이면 Reminders.app 을 자주 깨우지 않음 |
 
+Codex 1차 리뷰(#525760be) 반영:
+- 사람 근거는 **지금 본문**에 묶임: `memo.origin_hash`(origin 을 붙인 때의 본문 해시). 근거 없이 본문을 고치면(Python·Rust MCP·세션) 해시가 달라져 대상에서 빠지고 미리알림에서 지움. 사람이 고치면(`stoner memo --edit` 사람 터미널, top) 다시 묶음. top 도 `person_at_terminal` 일 때만 근거. 옛 채널 /memo 메모는 받은 원문에 지금 본문이 그대로 있을 때만.
+- 제목 가림: `userrun.redact_output`(Bearer·API 키 할당·AWS·JWT·GitHub 등) + 32자 넘는 이름 없는 토큰. 실패 출력에는 메모 번호·코드만.
+- 목록은 기본 계정(`default account`) 안에서만 찾고 만듦. 저장된 `list_id` 와 다르면 사용자 삭제가 아니라 새 목록에 다시 만듦 (옛 목록 항목은 그대로 남음).
+- 메모 칸은 `stoner #ID · <만들기 표식>`. 표식은 만들기마다 새로 뽑아 `reminder_create` 에 먼저 적고, 복구는 표식이 정확히 하나 맞을 때만, 그 회차에는 체크를 가져오지 않음 → 다른 DB 의 같은 번호 메모와 섞이지 않음.
+- 체크 가져오기는 한 트랜잭션(`BEGIN IMMEDIATE`) 안에서 연결·종류·사람 근거·계획 때 본 상태를 다시 확인. 만들기·고치기도 적용 직전에 다시 읽어 바뀌었으면 이번 회차에서 뺌 (적용과 osascript 사이의 짧은 틈은 남음 → 다음 회차가 바로잡음).
+- `--dry-run` 은 아무것도 안 씀: relink 는 예정만, 목록이 없으면 `peek` 로 만들지 않음.
+- op 실패는 `reminder_fail` 에 메모별로 기록하고 다음 시도를 늦춤 (5분부터 두 배, 최대 6시간). 5번 연속이면 `reminders_stuck` health + 조치 필요 안내. 종료 코드 2. purge 는 지우기에 성공했거나 이미 없는 것의 연결만 지움.
+- `install-reminders` 는 launchd 등록이 성공한 뒤에만 켬. 재설치가 실패하면 이전 plist 로 되돌림.
+- 테스트는 detached 자식을 절대 띄우지 않음 (conftest `_no_detached_reminders`) + osascript 어댑터는 pytest 환경에서 거부.
+
 구현에서 설계와 달라진 점:
 - `reminder_link` 에 `pushed_done` 칸 추가 — 마지막으로 맞춘 완료 여부. 체크를 어느 쪽이 바꿨는지 가리는 데 해시보다 정확함 (해시는 제목·기한만).
 - 설치는 기존 관례대로 `stoner install-reminders [--every 300] [--dry-run] [--uninstall [--purge]]` (설계 문서의 `install reminders` 대신). 켜면 `reminders_enabled=1` (stoner config 로는 못 켬).

@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS memo (
     done_at         REAL
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
     -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지),
-    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL)
+    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL), origin_hash(그때 본문 해시)
 );
 -- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
 CREATE TABLE IF NOT EXISTS reminder_link (
@@ -147,6 +147,20 @@ CREATE TABLE IF NOT EXISTS reminder_link (
     pushed_at       REAL NOT NULL,
     seen_modified   REAL,                  -- 마지막으로 읽은 미리알림 수정 시각
     removed_at      REAL                   -- 미리알림에서 지워짐 (다시 만들지 않음, stoner reminders sync --relink ID)
+);
+-- 미리알림 만들기 요청마다 붙이는 고유 표식 (메모 칸 'stoner #ID · token'). 만든 뒤 연결을 쓰기 전에 멈췄을 때
+-- 이 표식이 정확히 하나 맞는 항목만 다시 잇는다 (다른 DB 의 같은 번호 메모와 섞이지 않게)
+CREATE TABLE IF NOT EXISTS reminder_create (
+    memo_id         INTEGER PRIMARY KEY,
+    token           TEXT NOT NULL,
+    created_at      REAL NOT NULL
+);
+-- 미리알림 op 가 실패한 메모: 다음 시도 시각을 늦춤. 연속 실패가 많으면 조치 필요로 알림 (reminders.STUCK_AFTER)
+CREATE TABLE IF NOT EXISTS reminder_fail (
+    memo_id         INTEGER PRIMARY KEY,
+    count           INTEGER NOT NULL,
+    error           TEXT NOT NULL,          -- 짧은 오류 코드만 (본문 없음)
+    next_at         REAL NOT NULL
 );
 -- 작업 태그 (tags.py). 작업 단위 하나에 여러 개. source: 붙인 경로 (cli·mcp·msg:<handoff ID>·이전 작업 단위 ID)
 CREATE TABLE IF NOT EXISTS work_tag (
@@ -703,7 +717,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
               ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
               # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
-              ("memo", "origin", "TEXT")]
+              ("memo", "origin", "TEXT"),
+              # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
+              ("memo", "origin_hash", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"

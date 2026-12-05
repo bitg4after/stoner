@@ -15,18 +15,26 @@ class FakeAdapter:
     """미리알림 목록 하나를 dict 로 흉내. fail_ops: 이 메모 ID 의 op 는 실패, error: snapshot 에서 낼 오류 코드."""
 
     def __init__(self):
-        self.items: dict[str, reminders.Remote] = {}
+        self.items: dict[str, reminders.Remote] = {}   # 모든 목록의 항목 (rid → 항목)
+        self.where: dict[str, str] = {}                # rid → 목록 이름
+        self.lists: dict[str, str] = {"stoner": "LIST-1"}  # 목록 이름 → 목록 ID
         self.due: dict[str, float | None] = {}
         self.n = 0
         self.calls: list[list[reminders.Op]] = []
+        self.snapshots: list[tuple[str, bool]] = []
         self.fail_ops: set[int] = set()
         self.error: str | None = None
         self.crash_after_create = False
 
-    def snapshot(self, list_name):
+    def snapshot(self, list_name, create=True):
+        self.snapshots.append((list_name, create))
         if self.error:
             raise reminders.ReminderError(self.error)
-        return "LIST-1", dict(self.items)
+        if list_name not in self.lists:
+            if not create:
+                return "", {}
+            self.lists[list_name] = f"LIST-{len(self.lists) + 1}"
+        return self.lists[list_name], {r: v for r, v in self.items.items() if self.where.get(r, "stoner") == list_name}
 
     def apply(self, list_name, ops):
         self.calls.append(list(ops))
@@ -39,6 +47,7 @@ class FakeAdapter:
                 self.n += 1
                 rid = f"x-apple-reminder://R{self.n}"
                 self.items[rid] = reminders.Remote(rid, o.title, o.notes, o.done, NOW)
+                self.where[rid] = list_name
                 self.due[rid] = o.due
                 out.append(reminders.Result(o.memo_id, rid, True))
             elif o.op == "update":
@@ -135,7 +144,7 @@ def test_cli_origin_only_for_person_at_terminal(monkeypatch, person, session, wa
 def test_channel_memo_marks_origin():
     src = (reminders.__file__.rsplit("/", 1)[0])
     text = open(f"{src}/ingress.py").read() + open(f"{src}/top.py").read()
-    assert 'by_user=True, origin="channel"' in text and 'origin="top"' in text
+    assert 'by_user=True, origin="channel"' in text and "origin=memo_origin()" in text
 
 
 # 2. 종류 필터·닫힌 메모
@@ -168,10 +177,10 @@ def test_title_rules(conn, fake):
     mid = memo.add(conn, f"[PENDING] 토큰 {secret} 확인\n둘째 줄 비밀 로그", NOW, notify=False, origin="top")
     long_id = memo.add(conn, "가" * 120, NOW, notify=False, origin="top")
     _sync(conn, fake)
-    titles = {r.notes: r.title for r in fake.items.values()}
-    t1 = titles[f"stoner #{mid}"]
+    titles = {reminders.marker(r.notes)[0]: r.title for r in fake.items.values()}
+    t1 = titles[mid]
     assert secret not in t1 and "둘째" not in t1 and not t1.startswith("[PENDING]")
-    assert len(titles[f"stoner #{long_id}"]) == reminders.TITLE_MAX
+    assert len(titles[long_id]) == reminders.TITLE_MAX
     with conn:
         store.set_setting(conn, reminders.TITLE, "id")
     _sync(conn, fake, NOW + 5)
@@ -181,7 +190,7 @@ def test_title_rules(conn, fake):
 def test_edit_updates_title_once(conn, fake):
     mid = memo.add(conn, "처음", NOW, notify=False, origin="top")
     _sync(conn, fake)
-    memo.edit(conn, mid, "고침", now=NOW + 5)
+    memo.edit(conn, mid, "고침", now=NOW + 5, origin="top")  # 사람이 고침 (근거 없는 편집은 test_reminders_review ①)
     p, _ = _sync(conn, fake, NOW + 6)
     assert [o.op for o in p.ops] == ["update"]
     assert fake.items[_link(conn, mid).rid].title == "고침"
@@ -328,27 +337,49 @@ def test_due_from_until(conn, fake):
 
 
 # 비동기 실행: 저장을 막지 않음
-def test_kick_spawns_detached_and_never_raises(conn, monkeypatch):
-    calls = []
-    monkeypatch.setattr(reminders.subprocess, "Popen", lambda args, **kw: calls.append((args, kw)))
+def test_kick_spawns_detached_and_never_raises(conn, monkeypatch, _no_detached_reminders):
     mid = memo.add(conn, "바로 반영", NOW, origin="top")
-    assert len(calls) == 1
-    args, kw = calls[0]
-    assert args[-3:] == ["reminders", "sync", "--quiet"] and kw["start_new_session"] is True
+    assert len(_no_detached_reminders) == 1
+    assert _no_detached_reminders[0][-3:] == ["reminders", "sync", "--quiet"]
     assert (store.data_dir() / "reminders.dirty").exists()
 
-    def boom(*a, **k):
+    def boom(argv):
         raise OSError("no exec")
-    monkeypatch.setattr(reminders.subprocess, "Popen", boom)
+    monkeypatch.setattr(reminders, "_spawn", boom)
     memo.done(conn, mid, NOW + 1)  # 띄우기가 실패해도 저장은 됨
     assert memo.get(conn, mid).done_at == NOW + 1
 
 
-def test_kick_skips_agent_memo(conn, monkeypatch):
-    calls = []
-    monkeypatch.setattr(reminders.subprocess, "Popen", lambda args, **kw: calls.append(args))
+def test_spawn_is_detached(monkeypatch):
+    """_spawn 자체: 새 세션·입출력 없음 (Popen 은 가짜, 실제로 띄우지 않음)."""
+    seen = []
+    monkeypatch.setattr(reminders.subprocess, "Popen", lambda args, **kw: seen.append((args, kw)))
+    reminders._popen_detached(["x"])
+    assert seen[0][1]["start_new_session"] is True and seen[0][1]["stdin"] == subprocess.DEVNULL
+
+
+def test_kick_skips_agent_memo(conn, _no_detached_reminders):
     memo.add(conn, "세션 메모", NOW, author="sess-x")
-    assert calls == []
+    assert _no_detached_reminders == []
+
+
+def test_existing_tests_never_reach_popen(conn, monkeypatch):
+    """리뷰 ⑨: 켜진 DB 에서 notify 를 끄지 않은 편집·닫기를 해도 실제 프로세스 생성까지 가지 않음."""
+    called = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: called.append(a))
+    mid = memo.add(conn, "a", NOW, origin="top")
+    memo.edit(conn, mid, "b", now=NOW + 1)
+    memo.done(conn, mid, NOW + 2)
+    assert called == []
+
+
+def test_osa_refuses_under_pytest(monkeypatch):
+    """리뷰 ⑨ 2중 방어: pytest 환경을 물려받은 프로세스는 osascript 를 부르지 않음."""
+    called = []
+    monkeypatch.setattr(reminders_osa.subprocess, "run", lambda *a, **k: called.append(a))
+    with pytest.raises(reminders.ReminderError) as e:
+        reminders_osa.OsaAdapter().snapshot("stoner")
+    assert e.value.args[0] == "refused-under-pytest" and called == []
 
 
 def test_lock_busy_returns_quickly(conn, fake):
@@ -371,11 +402,11 @@ def test_dirty_runs_again(conn, fake):
     orig = fake.snapshot
     seen = []
 
-    def snap(name):
+    def snap(name, create=True):
         seen.append(1)
         if len(seen) == 1:
             dirty.touch()  # 돌리는 중에 메모가 또 바뀜
-        return orig(name)
+        return orig(name, create)
     fake.snapshot = snap
     assert reminders.run(conn, fake, quiet=True) == 0
     assert len(seen) == 2
@@ -402,12 +433,18 @@ def test_cli_off_message(capsys):
 
 
 # 13. osascript: 고정 스크립트 + argv JSON, 본문은 스크립트에 안 들어감
-def test_osa_argv_only(monkeypatch):
+@pytest.fixture
+def allow_osa(monkeypatch):
+    """subprocess.run 을 가짜로 바꾼 어댑터 테스트만 같은 프로세스 안에서 pytest 거부를 풂."""
+    monkeypatch.setattr(reminders_osa, "ALLOW_UNDER_PYTEST", True)
+
+
+def test_osa_argv_only(monkeypatch, allow_osa):
     seen = []
 
     def fake_run(argv, **kw):
         seen.append(argv)
-        if argv[2] == "read":
+        if argv[2] in ("read", "peek"):
             out = {"list": "L", "entries": [{"rid": "x-apple-reminder://A", "title": "t", "notes": "stoner #1",
                                              "done": True, "modified": NOW}]}
         else:
@@ -424,12 +461,15 @@ def test_osa_argv_only(monkeypatch):
     assert argv[:4] == ["/usr/bin/osascript", str(reminders_osa.SCRIPT), "write", "stoner"]
     assert json.loads(argv[4])[0]["title"] == evil and json.loads(argv[4])[0]["due"] == -1
     assert evil not in reminders_osa.SCRIPT.read_text()
+    a.snapshot("stoner", create=False)  # 미리보기: 목록이 없어도 만들지 않는 peek
+    assert seen[-1][2] == "peek"
+    assert seen[0][2] == "read"
 
 
 @pytest.mark.parametrize("stderr, code", [("execution error: Not authorized to send Apple events to Reminders. (-1743)",
                                            "-1743"), ("execution error: stoner: duplicate list (9001)", "9001"),
                                           ("boom", "exit:1")])
-def test_osa_errors(monkeypatch, stderr, code):
+def test_osa_errors(monkeypatch, allow_osa, stderr, code):
     monkeypatch.setattr(reminders_osa.subprocess, "run",
                         lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", stderr))
     with pytest.raises(reminders.ReminderError) as e:
@@ -437,7 +477,7 @@ def test_osa_errors(monkeypatch, stderr, code):
     assert e.value.args[0] == code
 
 
-def test_osa_timeout(monkeypatch):
+def test_osa_timeout(monkeypatch, allow_osa):
     def slow(argv, **kw):
         raise subprocess.TimeoutExpired(argv, kw["timeout"])
     monkeypatch.setattr(reminders_osa.subprocess, "run", slow)
