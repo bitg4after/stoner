@@ -113,10 +113,10 @@ def channel_request(conn, text="fix the release script", now=NOW - 600) -> str:
     return mid
 
 
-def handoff(conn, source, to=WORK, now=NOW - 500) -> str:
+def handoff(conn, source, to=WORK, now=NOW - 500, reassign=False) -> str:
     with conn:
         return mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=to, body="do it",
-                            now=now, subject="release script", refs=[f"#{source}"])
+                            now=now, subject="release script", refs=[f"#{source}"], reassign=reassign)
 
 
 def task_of(conn, hid: str) -> tasks.Task:
@@ -210,7 +210,7 @@ def test_lease_off_keeps_the_m1b_contract(conn, monkeypatch, capsys):
 def test_superseded_session_activity_moves_no_assignment(conn, monkeypatch, capsys):
     tid, hid = accepted(conn, monkeypatch, capsys)
     src = conn.execute("SELECT refs FROM message WHERE id = ?", (hid,)).fetchone()[0]
-    hid2 = handoff(conn, json.loads(src)[0].removeprefix("#"), to=OTHER, now=NOW - 300)
+    hid2 = handoff(conn, json.loads(src)[0].removeprefix("#"), to=OTHER, now=NOW - 300, reassign=True)
     before = history(conn, tid)
     post_tool_use(WORK)  # the old session keeps working (tool calls, prompts) after the re-handoff
     hook.handle("claude", {"session_id": WORK, "hook_event_name": "UserPromptSubmit", "prompt": "go on"}, NOW)
@@ -228,7 +228,7 @@ def test_dispatcher_rehandoff_still_reassigns_without_a_lease_check(conn, monkey
     """The dispatcher's own re-handoff (M1b) stays available; M1c adds reassign() beside it, not instead of it."""
     tid, hid = accepted(conn, monkeypatch, capsys)
     src = json.loads(conn.execute("SELECT refs FROM message WHERE id = ?", (hid,)).fetchone()[0])[0].removeprefix("#")
-    hid2 = handoff(conn, src, to=OTHER, now=NOW - 300)
+    hid2 = handoff(conn, src, to=OTHER, now=NOW - 300, reassign=True)
     assert active(conn, tid) == [(2, OTHER, hid2)]
     assert run(monkeypatch, capsys, OTHER, "ack", hid2, "--state", "completed")[0] == 0
     assert tasks.get(conn, tid).state == "done"

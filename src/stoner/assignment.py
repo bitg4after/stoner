@@ -5,7 +5,9 @@ The `assignment` table (store.SCHEMA) records which session holds an open task, 
 M1b dual-write (`sync`): every task write that sets an owner, a handoff or a finished state updates the
 assignment in the same transaction. A new handoff or a new owner ends the active row and adds the next
 epoch; a finished task ends its active row; a reopened task gets a new epoch. Tasks with no assignment
-history and no handoff (manual rows, legacy rows) stay unassigned.
+history and no handoff (manual rows, legacy rows) stay unassigned. A dispatcher handoff that cites a channel
+request whose task another session still holds live (`held_live_by_other`) does not take that task: it
+starts a task of its own unless the dispatcher asks for `reassign` (tasks.on_send).
 
 M1b fencing: an ACK with a state (`fence_ack`), a session's `stoner task set` (`fence_task_write`) and a
 task-linked reply (`fence_reply`) must come from the latest epoch's session. A stale ACK or task write is
@@ -248,6 +250,23 @@ def latest(conn: sqlite3.Connection, task_id: int) -> tuple[int, str, str | None
     """(epoch, session, handoff, ended_at) of the task's newest assignment, or None if it never had one."""
     return conn.execute("SELECT epoch, session_id, handoff_id, ended_at FROM assignment WHERE task_id = ? "
                         "ORDER BY epoch DESC LIMIT 1", (task_id,)).fetchone()
+
+
+def held_live_by_other(conn: sqlite3.Connection, task_id: int, recipient: str | None) -> str | None:
+    """The session holding the task's active assignment, when that is not `recipient` and the hold is live:
+    lease not expired and the session not known to have ended (ended_at, or a dead pid for a non-Codex agent,
+    as on the task board). None when a new handoff may take the task over without an explicit reassign."""
+    from stoner import store
+    last = latest(conn, task_id)
+    if not last or last[3] is not None:
+        return None
+    holder = store.resolve_session(conn, last[1])
+    if (recipient and holder == store.resolve_session(conn, recipient)) or _expired(conn, task_id, last[0]):
+        return None
+    row = conn.execute("SELECT ended_at, pid, agent FROM agent_session WHERE session_id = ?", (holder,)).fetchone()
+    if not row or row[0] is not None or (row[2] != "codex" and row[1] and not store._alive(row[1])):
+        return None
+    return holder
 
 
 def _end(conn, task_id: int, now: float, reason: str) -> None:

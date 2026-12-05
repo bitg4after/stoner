@@ -257,7 +257,9 @@ def _channel_request(conn, message_id: str) -> tuple[str, str, str] | None:
 
 
 def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to_type: str, to_value: str | None,
-            refs, reply_to: str | None, subject: str | None, body: str, now: float) -> None:
+            refs, reply_to: str | None, subject: str | None, body: str, now: float, reassign: bool = False) -> None:
+    """reassign: a handoff citing a channel request whose task another session still holds live takes that task
+    over only with it; otherwise the handoff is a separate job and gets its own task row (no source_id)."""
     if kind == "handoff" and refs:
         from stoner import mailbox
         req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
@@ -272,7 +274,12 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         title = subject or _request_title(text) or _one_line(body, TITLE_MAX)
         title_origin = "subject" if subject else "auto"
         row = conn.execute("SELECT id, title, title_origin, owner FROM task WHERE source_id = ?", (source_id,)).fetchone()
-        if row:
+        from stoner import assignment
+        if row and not reassign and assignment.held_live_by_other(conn, row[0], owner):
+            # 같은 사용자 원문(승인)을 근거로 단 다른 일: 살아 있는 배정을 뺏지 않고 따로 한 줄 (넘겨받기는 --reassign)
+            add(conn, subject or _one_line(body, TITLE_MAX), now, owner=owner, handoff_id=msg_id, channel=channel,
+                title_origin="subject" if subject else "auto")
+        elif row:
             task_id, saved_title, saved_origin, saved_owner = row
             if saved_origin in (None, "manual") or (saved_origin == "subject" and not subject):
                 title, title_origin = saved_title, saved_origin
@@ -281,7 +288,7 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
                          (msg_id, owner, _one_line(title, TITLE_MAX), title_origin, now, task_id))
             if owner and saved_owner and store.resolve_session(conn, owner) != store.resolve_session(conn, saved_owner):
                 _owner_changed(conn, task_id, saved_owner, owner, now)
-            from stoner import assignment  # M1b dual-write: 다시 넘긴 handoff → 지난 epoch 끝내고 다음 epoch
+            # M1b dual-write: 다시 넘긴 handoff → 지난 epoch 끝내고 다음 epoch
             assignment.sync(conn, task_id, now, handoff_id=msg_id)
         else:
             add(conn, title, now, owner=owner, source_id=source_id, handoff_id=msg_id, channel=channel,

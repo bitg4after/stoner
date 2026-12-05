@@ -157,6 +157,7 @@ def call(name: str, args: dict) -> str:
             kind, to = args.get("kind", "event"), args.get("to", "") if routine else args["to"]
             to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
             ticket = args.get("ticket")
+            reassign = bool(args.get("reassign")) and not routine  # handoff 만 의미 있음 (tasks.on_send)
             if args.get("reply_to"):
                 target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
                 if not target:
@@ -174,7 +175,8 @@ def call(name: str, args: dict) -> str:
                                                       subject=args.get("subject"), ticket_key=ticket,
                                                       refs=args.get("refs", []), engine=args.get("engine", "claude"),
                                                       model=args.get("model"), tags=args.get("tags") or [],
-                                                      tag_new=args.get("tag_new"), sender_verified=verified)
+                                                      tag_new=args.get("tag_new"), sender_verified=verified,
+                                                      reassign=reassign)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
                     if args.get("tag_new"):
                         raise
@@ -193,7 +195,7 @@ def call(name: str, args: dict) -> str:
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
-                                      tag_new=args.get("tag_new"), sender_verified=verified)
+                                      tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 pushed = adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
