@@ -32,7 +32,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
     - A next route that may have run stays unconfirmed and is never sent again by any route. This covers a lost reply, an exception, or a process dying while sending. Only a route that certainly never started releases the messages.
     - The owner's own final result (`ok` or `not_run`) replaces an `unknown` that another caller set when the lease ran out mid-command. An `unknown` hold that had no dispatcher to notify does so once one exists.
     - The notice is built from the messages still deliverable in the transaction that starts sending, so a message delivered by hook just before is not announced again.
-    - A hold left by the previous build (63b1788, no state column) is migrated as unconfirmed.
+    - A hold left by the previous build (63b1788, no state column) is treated as unconfirmed, both at the migration and at every later recovery. This covers rows written after the upgrade by a worker still running the old build, or left through an intermediate build with the same schema number.
     - Remaining gaps are listed in `docs/design/l4.md` ("Known gaps").
 - L4 pre-activation review (nine fixes):
   - A reservation is written before every adapter call, so two processes or a restart never send twice. Retries reconcile first.

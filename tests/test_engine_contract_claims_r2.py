@@ -68,6 +68,29 @@ def test_a_released_hold_from_the_previous_build_is_not_held(legacy):
     assert ec.DbLedger(conn).held(QUEUE, time.time()) == set()
 
 
+@pytest.mark.parametrize("owner", ["2147483646:gone", None])
+def test_a_stateless_hold_written_after_the_migration_is_unconfirmed_at_recovery(legacy, monkeypatch, owner):
+    """r3: the migration runs only when the schema number changes. A row 0f2ed44 left with no state (same schema
+    number) or one a still-running 63b1788 worker wrote after the upgrade keeps state NULL; recovery treats an owned
+    one as unconfirmed. A released one (no owner) retries normally."""
+    conn, calls, _, _ = legacy
+    _turn_on(conn, "codex-queue")
+    _dispatcher(conn)
+    mid = _handoff(conn, QUEUE)
+    rid = _claim(conn, mid, "2147483646:gone", time.time() + 60)
+    with conn:
+        conn.execute("UPDATE engine_receipt SET fallback_state = NULL, fallback_owner = ? WHERE request_id = ?",
+                     (owner, rid))
+    _per_command(monkeypatch, calls, {"/fixture/codex": "ok", "/fixture/cmux": "ok"})
+    for _ in range(2):
+        with conn:
+            adapters.push(conn, time.time(), herdr={})
+    if owner:
+        assert calls == [] and len(_notices(conn)) == 1
+    else:
+        assert [c[0] for c in calls] == ["/fixture/codex"] and _notices(conn) == []
+
+
 # ---------- 2. the owner's final result wins ----------
 
 def test_the_owners_not_run_releases_a_hold_another_caller_marked_unknown(legacy, monkeypatch):

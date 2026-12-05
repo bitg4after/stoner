@@ -527,6 +527,13 @@ class DbLedger(MutableMapping):
         - void 인데 소유자가 이 호출: 후임이 맡았으므로 막음.
         메시지가 전달·만료·삭제됐으면 점유를 done 으로 닫음. 쓰기가 필요할 때만 쓰기 잠금을 잡음."""
         out: set[str] = set()
+        # 상태 없이 소유자만 있는 점유(63b1788 작업자가 쓴 것 — 마이그레이션 뒤에 썼거나, 같은 스키마 번호의 중간 빌드를 거쳐
+        # restore_receipts 가 다시 돌지 않은 DB)는 다음 경로를 시작했는지 모름 → 미확정으로 기록하고 아래에서 함께 처리
+        if self.conn.execute("SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state IS NULL "
+                             "AND fallback_owner IS NOT NULL LIMIT 1", (session,)).fetchone():
+            with _write(self.conn):
+                self.conn.execute("UPDATE engine_receipt SET fallback_state = 'unknown' WHERE session_id = ? "
+                                  "AND fallback_state IS NULL AND fallback_owner IS NOT NULL", (session,))
         for a, o, rid, owner, until, state, msgs, notified in self.conn.execute(
                 "SELECT adapter, operation, request_id, fallback_owner, fallback_until, fallback_state, messages, "
                 "notified FROM engine_receipt WHERE session_id = ? AND (fallback_state IN ('claimed', 'sending', "
