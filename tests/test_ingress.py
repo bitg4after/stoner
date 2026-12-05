@@ -1453,7 +1453,7 @@ def manage(channel, stop, wake):
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
                      "VALUES ('last-notice', 'worker', 'permission', '', 'queued', 100, 'codex-worker')")
 
-def step(*args):
+def step(*args, **kw):
     assert started.wait(5)
     ready.touch()
     time.sleep(30)
@@ -2216,7 +2216,7 @@ def test_listen_receive_loop_survives_db_locked(conn, monkeypatch):
     import sqlite3
     calls = []
 
-    def step(c, ch, timeout):
+    def step(c, ch, timeout, **kw):
         calls.append(1)
         if len(calls) == 1:
             raise sqlite3.OperationalError("database is locked")
@@ -2292,7 +2292,7 @@ def test_listener_exits_when_manage_thread_dies(conn, monkeypatch):
 
     steps, real_sleep = [], time.sleep
 
-    def step(c, ch, timeout):
+    def step(c, ch, timeout, **kw):
         steps.append(1)
         if len(steps) > 200:
             raise KeyboardInterrupt  # 고치기 전: 관리 스레드 없이 받기만 계속함
@@ -2304,3 +2304,51 @@ def test_listener_exits_when_manage_thread_dies(conn, monkeypatch):
     monkeypatch.setattr(ingress.threading, "excepthook", lambda args: None)
     with pytest.raises(SystemExit):
         ingress._run_listener(conn, "telegram", once=False)
+
+
+def test_memo_and_inbound_commit_together(conn, monkeypatch):
+    """리뷰 #177 r2 ①: 메모를 만든 뒤 수신 기록(inbound)을 쓰기 전에 잠겨도, 재시도 뒤 입력 1건 = 메모 1건.
+    memo.add 의 안쪽 `with conn:` 이 먼저 커밋하면 재시도가 메모를 또 만듦."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 한 번만"))
+    real_route, failed = ingress.route, []
+
+    def route(c, m, now):
+        r = real_route(c, m, now)  # 메모 저장까지 끝낸 뒤 (수신 기록 쓰기 전) 잠김
+        if not failed:
+            failed.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return r
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    done = ingress.step(conn, ch, 0, log=lambda *_: None)
+    assert failed and len(done) == 1
+    assert conn.execute("SELECT COUNT(*) FROM memo").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 1
+    assert [ext for _, _, ext in ch.sent] == ["55:1"]
+
+
+def test_ingest_retry_exits_when_manage_thread_dies(conn, monkeypatch):
+    """리뷰 #177 r2 ③: 받은 배치를 잠김 재시도로 기다리는 동안 관리 스레드가 죽으면 listen 을 끝냄 (무한 대기 금지).
+    커서는 저장하지 않으므로 Telegram 은 다음 실행이 같은 말을 다시 받음."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 다시 받을 말"))
+    tries = []
+
+    def route(c, m, now):
+        tries.append(1)
+        if len(tries) > 50:
+            raise KeyboardInterrupt  # 고치기 전: 잠김이 풀릴 때까지 계속 기다림
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    alive = iter([True, True, False])
+    with pytest.raises(SystemExit):
+        ingress.step(conn, ch, 0, log=lambda *_: None, alive=lambda: next(alive))
+    assert len(tries) == 3
+    assert ingress.get_cursor(conn, "telegram") is None
+    assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 0

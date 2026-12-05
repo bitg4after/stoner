@@ -789,6 +789,31 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     return Routed("routed", message_id=msg_id, reply=accepted, react=REACTIONS["submitted"])
 
 
+class _OneTx:
+    """route 가 부르는 함수들의 `with conn:`·commit() 을 막는 연결 감싸개: 받은 말 하나의 결과(메모·우편함 글 등)와
+    수신 기록(inbound)이 ingest 의 한 트랜잭션에 함께 커밋됨. 안 그러면 memo.add 같은 안쪽 `with conn:` 이 먼저 커밋하고,
+    수신 기록을 쓰기 전에 잠기면 재시도가 메모를 또 만듦 (입력 1건 → 메모 2건, 리뷰 #177 r2 ①).
+    롤백은 그대로 넘김 (안쪽 실패는 ingest 의 `with conn:` 이 통째로 되돌림)."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        object.__setattr__(self, "_conn", conn)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._conn, name, value)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def commit(self) -> None:
+        pass
+
+
 def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
            now: float, done: list[tuple[Inbound, Routed]] | None = None) -> list[tuple[Inbound, Routed]]:
     """받은 말을 기록·분류하고 커서를 저장. 이미 받은 것(channel, external_id)은 건너뜀 → 몇 번을 다시 받아도 같은 결과.
@@ -801,7 +826,7 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
                             (m.channel, m.external_id)).fetchone():
                 continue
             started = time.monotonic()
-            r = route(conn, m, now)
+            r = route(_OneTx(conn), m, now)
             ms = (time.monotonic() - started) * 1000
             if ms >= 200:
                 from stoner import incident
@@ -1875,11 +1900,11 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                 log(t("보내기 실패: #{id} {err}", id=r.message_id or "-", err=e))
 
 
-def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[tuple[Inbound, Routed]]:
-    """받기 한 회차."""
+def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log, alive=None) -> list[tuple[Inbound, Routed]]:
+    """받기 한 회차. alive: 관리 스레드가 살아 있는지 (적재 재시도 대기 중에도 확인, _ingest_held)."""
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
-    done = _ingest_held(conn, items, new_cursor, ch.name, log)
+    done = _ingest_held(conn, items, new_cursor, ch.name, log, alive)
     from stoner import userrun
     try:
         _reply_direct(ch, done, log, conn)
@@ -1901,10 +1926,12 @@ def _locked(e: BaseException) -> bool:
 
 
 def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
-                 log=_log) -> list[tuple[Inbound, Routed]]:
+                 log=_log, alive=None) -> list[tuple[Inbound, Routed]]:
     """받은 배치를 적재. 잠기면 같은 배치를 메모리에 쥔 채 기다렸다 다시 적재함 (잠김이 풀릴 때까지).
     다시 받기로 되살릴 수 없음: Slack 소켓은 꺼낸 이벤트를 다시 주지 않고, Telegram 은 다시 주더라도 앞 회차에 커밋된
-    말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김."""
+    말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김.
+    기다리는 동안 관리 스레드가 죽으면(alive() 가 False) 배치를 버리고 listen 을 끝냄 (_exit_if_manage_dead): 커서를 아직
+    저장 안 했으니 Telegram 은 다음 실행이 다시 받음. Slack 소켓 배치·커밋된 말의 회신은 잃음 (PR Known gaps)."""
     done: list[tuple[Inbound, Routed]] = []
     delay = 0.5
     while True:
@@ -1915,9 +1942,19 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
                 raise
             if conn.in_transaction:
                 conn.rollback()
+            if alive is not None:
+                _exit_if_manage_dead(alive)
             log(t("DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}", sec=delay, n=len(items), err=e))
             time.sleep(delay)
             delay = min(delay * 2, INGEST_RETRY_MAX_DELAY)
+
+
+def _exit_if_manage_dead(alive) -> None:
+    """관리 스레드(회신 발송·정기 관리)가 시작 연결 재시도를 다 쓰고 죽었으면 listen 을 통째로 끝냄: 받기만 계속하거나
+    적재 재시도로 기다리기만 하면 회신이 멈춘 채 살아 있는 것처럼 보임 → 감독자(launchd)가 다시 띄우게 함."""
+    if not alive():
+        _log(t("관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)"))
+        raise SystemExit(1)
 
 
 def _retry_locked(fn, what: str, limit: float = LOCKED_RETRY_SEC, log=None):
@@ -2085,13 +2122,9 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         scopes.start()
         exceptions.start()
         while True:
-            if not worker.is_alive():
-                # 관리 스레드(회신 발송·정기 관리)가 시작 연결 재시도를 다 쓰고 죽음: 받기만 계속하면 회신이 멈춘 채
-                # 살아 있는 것처럼 보임 → listen 을 통째로 끝내 감독자(launchd)가 다시 띄우게 함
-                _log(t("관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)"))
-                raise SystemExit(1)
+            _exit_if_manage_dead(worker.is_alive)
             try:
-                if step(conn, ch, POLL_TIMEOUT):
+                if step(conn, ch, POLL_TIMEOUT, alive=worker.is_alive):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
                 backoff = 1
             except ChannelError as e:

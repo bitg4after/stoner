@@ -193,3 +193,36 @@ def test_refresh_keeps_title_written_while_reading(tmp_path, monkeypatch):
         conn.execute("UPDATE agent_session SET title = '옛 제목'")
     titles.refresh(conn)
     assert dict(conn.execute("SELECT session_id, title FROM agent_session")) == {"a": "새 제목 a", "b": "새 제목 b"}
+
+
+def test_refresh_all_merge_recheck_and_move_under_one_lock(tmp_path, monkeypatch):
+    """리뷰 #177 r2 ②: refresh_all 이 A 의 이관 자격을 확인한 직후 다른 연결이 A 를 C 로 이관하려 해도 끼어들지 못함
+    → A 의 continued_in 과 A 의 PR 기록 소유자가 같음 (고치기 전: continued_in=B, PR 은 C)."""
+    import sqlite3
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                     "VALUES ('A', 'claude', 1, 1, 't'), ('B', 'claude', 2, 2, 't'), ('C', 'claude', 3, 3, 't')")
+        conn.execute("INSERT INTO session_pr VALUES ('A', 'https://github.com/o/r/pull/1', 1)")
+    other = sqlite3.connect(str(tmp_path / "db.sqlite"), timeout=0.1)
+    real, blocked = titles._unmerged, []
+
+    def unmerged(c, sid):
+        ok = real(c, sid)
+        if sid == "A" and not blocked:  # 확인 직후 다른 연결이 A → C 이관을 시도
+            try:
+                with other:
+                    store.merge_session(other, "A", "C", 5)
+                blocked.append(False)
+            except sqlite3.OperationalError:
+                blocked.append(True)
+        return ok
+
+    monkeypatch.setattr(titles, "_unmerged", unmerged)
+    monkeypatch.setattr(titles, "_title_for", lambda sid, agent, work: (None, ("B", 4) if sid == "A" else None))
+    with conn:
+        titles.refresh_all(conn)
+    cont = conn.execute("SELECT continued_in FROM agent_session WHERE session_id = 'A'").fetchone()[0]
+    owner = conn.execute("SELECT session_id FROM session_pr").fetchone()[0]
+    assert blocked == [True] and cont == owner == "B"

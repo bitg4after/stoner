@@ -139,8 +139,8 @@ def refresh(conn) -> None:
     found = [(sid, old, *_title_for(sid, agent, work)) for sid, agent, old in rows]
     # 읽는 동안 다른 연결이 제목을 바꾸거나 세션을 합쳤을 수 있음 → 쓸 때 조회 당시 값 그대로인지 다시 확인 (덮어쓰지 않게)
     with conn:
-        if not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
+        # 쓸 게 있을 때만 쓰기 잠금을 먼저 잡음 (할 일 없는 refresh 가 다른 프로세스의 쓰기와 다투지 않게)
+        _lock_if(conn, any((title and title != old) or successor for _, old, title, successor in found))
         for sid, old, title, successor in found:
             if title and title != old:
                 conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ? AND title IS ? AND ended_at IS NULL",
@@ -157,12 +157,21 @@ def refresh_all(conn) -> None:
     rows = conn.execute("SELECT session_id, agent, title FROM agent_session WHERE continued_in IS NULL").fetchall()
     work = _work_titles(conn)
     found = [(sid, old, *_title_for(sid, agent, work)) for sid, agent, old in rows]  # 파일 읽기는 쓰기 전에 (refresh 와 같은 이유)
+    # 이관 자격 재확인(_unmerged)과 관련 행 이동을 한 쓰기 잠금 안에서: SELECT 만으로는 잠금이 안 잡혀, 확인한 직후
+    # 다른 연결이 같은 세션을 다른 곳으로 이관하면 continued_in 과 PR 등 관련 행의 소유자가 갈림 (리뷰 #177 r2 ②)
+    _lock_if(conn, any((title and not old) or successor for _, old, title, successor in found))
     for sid, old, title, successor in found:
         if title and not old:  # 읽는 동안 다른 연결이 채운 제목은 덮어쓰지 않음 (쓸 때 여전히 비었는지 확인)
             conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ? AND (title IS NULL OR title = '')",
                          (title, sid))
         if successor and _unmerged(conn, sid):
             store.merge_session(conn, sid, successor[0], successor[1])
+
+
+def _lock_if(conn, needed: bool) -> None:
+    """쓰기 전에 쓰기 잠금을 잡음 (재확인과 쓰기 사이에 다른 연결이 끼지 못하게). 이미 트랜잭션 안이면 그대로."""
+    if needed and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
 
 
 def _unmerged(conn, sid: str) -> bool:
