@@ -44,6 +44,9 @@ RUN, REMOTE, OPERATION, CODEX = "run", "remote", "operation", "codex"
 KINDS = (RUN, REMOTE, OPERATION, CODEX)
 LEGACY, LEDGER = "legacy", "ledger"
 MODES = (LEGACY, LEDGER)
+# M3 범위 반복 승인 (scope.py): listen 메모리가 원본, 이 표는 거울. 원본 표가 없어 KINDS(전환 gate·approval source)에 넣지 않음
+SCOPE = "scope"
+_PRODUCED = (CODEX, SCOPE)  # 원본 표가 없고 생산자가 이벤트로 쓰는 출처
 REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
 EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
 STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
@@ -285,9 +288,15 @@ def reconcile(conn: sqlite3.Connection, now: float) -> int:
 PRODUCER_KEY = "codex_producer:"
 
 
-def register_producer(conn: sqlite3.Connection, instance: str, pid: int) -> None:
+def register_producer(conn: sqlite3.Connection, instance: str, pid: int, start: float | None = None,
+                      registered_at: float | None = None) -> None:
+    """start: the process start time (agents._start_times, UTC seconds). With it, a later process that reuses the pid
+    is not taken for this producer; without it (ps unavailable) liveness falls back to the pid alone.
+    registered_at: when the bridge registered (wall clock, no process spawned). A process behind the pid that started
+    after this cannot be the bridge, even before listen has stamped start (#147 review)."""
+    import json
     conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                 (PRODUCER_KEY + instance, str(pid)))
+                 (PRODUCER_KEY + instance, json.dumps({"pid": pid, "start": start, "registered_at": registered_at})))
 
 
 def unregister_producer(conn: sqlite3.Connection, instance: str) -> None:
@@ -314,15 +323,51 @@ def producer_alive(conn: sqlite3.Connection, instance: str) -> bool:
 
 
 def live_producers(conn: sqlite3.Connection, prune: bool = False) -> set[str]:
-    """Instances whose registered process is still running. prune: drop the registrations of dead ones."""
-    live, dead = set(), []
+    """Instances whose registered process is still running: the pid answers kill -0 and, when a start time was
+    recorded and ps can read the pid's current one, the two agree (within 1 s, ps lstart resolution). A reused pid
+    therefore counts as dead. prune (listen's reconcile, which writes): drop the registrations of dead ones and stamp
+    the start time on a registration that has none yet, the first time listen sees it (a bridge registers its pid
+    only, so it spawns nothing but the App Server; listen's pass follows within seconds). Until then, a process
+    behind the pid that started more than 1 s after registered_at is a reuse, not the bridge: dead, never stamped,
+    however long listen was stopped."""
+    import json
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) else None
+
+    live, dead, alive = set(), [], []
     for key, value in conn.execute("SELECT key, value FROM setting WHERE key LIKE ?", (PRODUCER_KEY + "%",)):
-        instance = key[len(PRODUCER_KEY):]
         try:
-            alive = _pid_alive(int(value))
+            data = json.loads(value)
+            if isinstance(data, dict):
+                pid, start, since = data.get("pid"), num(data.get("start")), num(data.get("registered_at"))
+            else:
+                pid, start, since = int(data), None, None  # a bare integer is the #143 format: pid only
+            pid = int(pid)
         except (TypeError, ValueError):
-            alive = False
-        (live.add(instance) if alive else dead.append(key))
+            dead.append(key)
+            continue
+        if not _pid_alive(pid):
+            dead.append(key)
+        else:
+            alive.append((key, pid, start, since))
+    need = sorted({pid for _, pid, start, since in alive if start is not None or since is not None or prune})
+    starts = None
+    if need:
+        from stoner import agents
+        starts = agents._start_times(need)
+    for key, pid, start, since in alive:
+        if start is None:
+            if starts and pid in starts and since is not None and starts[pid] > since + 1:
+                dead.append(key)  # started after the bridge registered: the pid was reused
+                continue
+            live.add(key[len(PRODUCER_KEY):])
+            if prune and starts and pid in starts:
+                register_producer(conn, key[len(PRODUCER_KEY):], pid, start=starts[pid], registered_at=since)
+        elif starts is None or (pid in starts and abs(starts[pid] - start) <= 1):
+            live.add(key[len(PRODUCER_KEY):])  # ps unavailable: trust kill -0, as agents does
+        else:
+            dead.append(key)
     if prune:
         conn.executemany("DELETE FROM setting WHERE key = ?", [(k,) for k in dead])
     return live
@@ -351,27 +396,31 @@ def _expire_codex(conn, now: float, origin: str, ids=None, spare=frozenset()) ->
     return n
 
 
-def record(conn: sqlite3.Connection, event: dict) -> bool:
-    """M2b: write one managed Codex producer event (codex_telegram.Approvals). Commit is the caller's.
-    Idempotent per event_id: returns False for an event already recorded. A late open event (presented after the
-    decision) is kept as history but never reopens a decided item. The row is display only and grants nothing."""
-    if event.get("source_kind") != CODEX or event.get("state") not in STATES or not event.get("event_id"):
-        raise ValueError("not a codex approval event")
+def record(conn: sqlite3.Connection, event: dict, *, keep_state: bool = False) -> bool:
+    """M2b: write one managed Codex producer event (codex_telegram.Approvals), or an M3 scope event (scope.py).
+    Commit is the caller's. Idempotent per event_id: returns False for an event already recorded. A late open event
+    (presented after the decision) is kept as history but never reopens a decided item. keep_state appends the
+    transition (a scope's use or its result) without changing the item's state. Display only, grants nothing."""
+    kind = event.get("source_kind")
+    if kind not in _PRODUCED or event.get("state") not in STATES or not event.get("event_id"):
+        raise ValueError("not a codex or scope approval event")
     source_id, state, event_id = event["source_id"], event["state"], event["event_id"]
     row = conn.execute("SELECT id, state FROM approval WHERE source_kind = ? AND source_id = ?",
-                       (CODEX, source_id)).fetchone()
+                       (kind, source_id)).fetchone()
     values = {f: event.get(f) for f in _FIELDS}
     if row is None:
         approval_id = conn.execute(
             f"INSERT INTO approval (source_kind, source_id, {', '.join(_FIELDS)}) "
             f"VALUES (?, ?, {', '.join('?' * len(_FIELDS))})",
-            (CODEX, source_id, *values.values())).lastrowid
+            (kind, source_id, *values.values())).lastrowid
     else:
         approval_id, current = row
         if conn.execute("SELECT 1 FROM approval_transition WHERE approval_id = ? AND source_event_id = ?",
                         (approval_id, event_id)).fetchone():
             return False
-        if state in _OPEN and current not in _OPEN:
+        if keep_state:
+            values["state"] = current
+        elif state in _OPEN and current not in _OPEN:
             values["state"] = current  # a late offer: keep the decision, fill only what is missing
             for f in ("decided_at", "actor_ref", "receipt_ref"):
                 values[f] = None
@@ -396,10 +445,10 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
     is not drift; one still open in the ledger is (its closing write was missed)."""
     now = time.time() if now is None else now
     source = {(i["source_kind"], i["source_id"]): i["state"] for i in _source_items(conn)}
-    # codex items (M2b) have no legacy source to compare with
+    # codex items (M2b) and scope items (M3) have no legacy source to compare with
     ledger = {(k, s): (state, created) for k, s, state, created in
-              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval WHERE source_kind != ?",
-                           (CODEX,))}
+              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval "
+                           "WHERE source_kind NOT IN (?, ?)", _PRODUCED)}
     found = []
     for key in sorted(source.keys() | ledger.keys()):
         have, (want, created) = source.get(key), ledger.get(key, (None, None))
