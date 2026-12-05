@@ -1194,3 +1194,70 @@ def test_self_protect_ignores_stoner_words_in_comments_and_written_text(monkeypa
     for command in [script + f"\ncat {home}/stoner.db", f"python3 - <<'EOF'\nopen('{home}/stoner.db')\nEOF",
                     f'X="ok"; sqlite3 {home}/data/stoner.db "select 1"']:
         assert guard.self_protect("Bash", {"command": command}, "/private/tmp"), command
+
+
+def test_check_in_time_asks_when_the_check_runs_long(monkeypatch):
+    """#156 재리뷰: 판정 전체 감시 시계 — 어디서 느려지든(realpath·shlex…) WATCHDOG_SECONDS 를 넘으면 확인.
+    hook timeout(5초)에 걸리면 Claude Code 가 막지 않고 실행하므로."""
+    import signal
+    assert guard.WATCHDOG_SECONDS < 4
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    monkeypatch.setattr(guard, "WATCHDOG_SECONDS", 0.3)
+    monkeypatch.setattr(guard, "check", lambda p: time.sleep(5))
+    started = time.monotonic()
+    out = guard.check_in_time(payload)
+    assert time.monotonic() - started < 2
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)  # 시계는 끄고 나옴
+    monkeypatch.setattr(guard, "check", lambda p: None)
+    assert guard.check_in_time(payload) is None
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
+    """#157 리뷰: 감시 시계는 이미 걸린 타이머(남은 시간·반복 주기)를 되살리고, 마감 신호는 `except Exception` 에 흡수되지
+    않음 (grant 조회 등의 예외 처리 안에서 걸려도 확인)."""
+    import signal
+    assert not issubclass(guard._Overtime, Exception)
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    old = signal.signal(signal.SIGALRM, lambda *a: None)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 60, 10)
+        monkeypatch.setattr(guard, "check", lambda p: None)
+        assert guard.check_in_time(payload) is None
+        left, every = signal.getitimer(signal.ITIMER_REAL)
+        assert 59 < left <= 60 and every == 10, (left, every)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+    def swallows(p):
+        for _ in range(3):
+            try:
+                time.sleep(5)
+            except Exception:
+                pass
+
+    monkeypatch.setattr(guard, "WATCHDOG_SECONDS", 0.3)
+    monkeypatch.setattr(guard, "check", swallows)
+    started = time.monotonic()
+    out = guard.check_in_time(payload)
+    assert time.monotonic() - started < 2
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_self_protect_caps_command_size(monkeypatch, tmp_path):
+    """명령 길이 상한(낱말 수·바이트, heredoc 본문 뺌): 넘으면 분석하지 않고 확인 (셸 문자열 안도)."""
+    import shlex
+    assert (guard.MAX_COMMAND_WORDS, guard.MAX_COMMAND_BYTES) == (10_000, 200_000)
+    many = "cat " + " ".join(f"d/{i}" for i in range(guard.MAX_COMMAND_WORDS + 1))
+    big = "echo " + "x" * (guard.MAX_COMMAND_BYTES + 1)
+    for command in [many, big, "bash -c " + shlex.quote(many), "bash -c " + shlex.quote(big)]:
+        started = time.monotonic()
+        assert guard.self_protect("Bash", {"command": command}, str(tmp_path)), command[:40]
+        assert time.monotonic() - started < 1
+    heredoc = "cat > o.txt <<'EOF'\n" + "w x/y " * guard.MAX_COMMAND_WORDS + "\nEOF"
+    assert guard.self_protect("Bash", {"command": heredoc}, str(tmp_path)) is None
+    assert guard.self_protect("Bash", {"command": "cat " + " ".join(f"d/{i}" for i in range(9_000))},
+                              str(tmp_path)) is None

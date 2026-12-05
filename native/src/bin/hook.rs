@@ -1022,6 +1022,33 @@ const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\
 /// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
 const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
 
+/// guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES 와 같음: heredoc 본문을 뺀 명령이 이보다 크면 분석하지 않음
+const MAX_COMMAND_WORDS: usize = 10_000;
+const MAX_COMMAND_BYTES: usize = 200_000;
+
+/// guard._too_large 와 같음 → Rust 는 Python 에 넘기고 Python 이 분석 없이 바로 확인(ask)
+fn too_large(command: &str) -> bool {
+    if command.len() <= MAX_COMMAND_BYTES && command.split_whitespace().nth(MAX_COMMAND_WORDS).is_none() {
+        return false; // heredoc 을 빼면 더 작아지기만 함
+    }
+    let text = strip_heredocs(command);
+    text.len() > MAX_COMMAND_BYTES || text.split_whitespace().nth(MAX_COMMAND_WORDS).is_some()
+}
+
+/// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
+const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
+/// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
+const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn elapsed() -> std::time::Duration {
+    STARTED.get_or_init(std::time::Instant::now).elapsed()
+}
+
+fn past_own_limit() -> bool {
+    elapsed() > OWN_WORK_LIMIT
+}
+
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
 /// 읽는 대괄호 속 `[.`·`[=` 가 heredoc 본문 밖에 있으면 true → Rust 는 풀지 않고 Python 에 넘김
 fn zsh_only(command: &str) -> bool {
@@ -1231,7 +1258,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if zsh_only(c) || glob_options(c) || nested_shell(c) {
+            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;
@@ -1259,6 +1286,9 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let mut cache = LinkCache::new();
     raw.iter()
         .map(|w| {
+            if past_own_limit() {
+                return None; // 경로가 깊거나 많아 오래 걸림: Python 에 넘김 (Python 도 감시 시계 안에서 판정)
+            }
             let w = py::expanduser(&w.replace("${HOME}", &home).replace("$HOME", &home));
             let mut abs = if w.starts_with('/') { w } else { format!("{cwd}/{w}") };
             if !abs.starts_with('/') {
@@ -1534,6 +1564,9 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             agent,
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
+        if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
+            answer(Some(handoff_failed_ask().to_string().as_bytes())); // 판정을 못 받으면 통과시키지 않음
+        }
         return;
     };
     cmd.stdin(if payload.is_some() {
@@ -1541,18 +1574,180 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     } else {
         Stdio::inherit()
     });
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
-                let _ = stdin.write_all(data);
+    // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고, 입력 쓰기·출력 읽기·대기가
+    // 어디서 멈추든 감시 시계(start_watchdog)가 마감에 확인을 내고 자식 프로세스 그룹을 정리함
+    let watched = agent != "codex" && payload.is_some_and(is_pre_tool_use);
+    if !watched {
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+                    let _ = stdin.write_all(data);
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
+            Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
         }
-        Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
+        return;
+    }
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.stdout(Stdio::piped()).process_group(0); // 손자까지 한 번에 끝낼 수 있게 자기 그룹으로
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log_error(agent, &format!("Python 실행 실패: {e}"));
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+            return;
+        }
+    };
+    CHILD_GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+        let data = data.to_vec(); // 자식이 안 읽어 파이프가 차도 막히지 않게 따로 씀
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out);
+    }
+    let ok = child.wait().is_ok_and(|status| status.success());
+    match delegated_decision(&out, ok) {
+        Ok(relay) => answer(relay),
+        Err(why) => {
+            log_error(agent, why);
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+        }
     }
 }
 
+/// 위임한 Python 판정 출력을 검증 (#157 재리뷰): 정상 종료의 무응답은 그대로 무응답(허용), 정상 종료의 출력은 JSON
+/// 객체(permissionDecision 이 있으면 allow·deny·ask)일 때만 전달. 비정상 종료는 deny 만 전달하고 나머지는 판정 실패
+fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static str> {
+    if out.iter().all(u8::is_ascii_whitespace) {
+        return if ok { Ok(None) } else { Err("Python 판정이 출력 없이 비정상 종료") };
+    }
+    let Ok(Value::Object(v)) = serde_json::from_slice::<Value>(out) else {
+        return Err("Python 판정 출력이 JSON 객체가 아님");
+    };
+    let decision = v.get("hookSpecificOutput").and_then(|h| h.get("permissionDecision"));
+    let decision = match decision {
+        None => None,
+        Some(Value::String(d)) if ["allow", "deny", "ask"].contains(&d.as_str()) => Some(d.as_str()),
+        Some(_) => return Err("Python 판정 출력의 permissionDecision 이 올바르지 않음"),
+    };
+    match (ok, decision) {
+        (true, _) | (false, Some("deny")) => Ok(Some(out)),
+        (false, _) => Err("Python 판정이 비정상 종료"),
+    }
+}
+
+/// 판정 답을 한 번만 냄 (감시 시계의 확인과 겹치지 않게). 출력 없음(허용)도 답한 것으로 침.
+/// 잠금이 아니라 한 번 바꾸는 표시라, 결과 쓰기가 막혀도 감시 시계는 기다리지 않음 (#157 재리뷰)
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 위임한 Python 자식의 프로세스 그룹 (0 = 없음)
+static CHILD_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 감시할 호출인지: 0 = 아직 모름(입력을 다 못 읽음), 1 = PreToolUse(codex 제외), 2 = 감시 안 함
+static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn claim_answer() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+}
+
+fn answer(out: Option<&[u8]>) {
+    if !claim_answer() {
+        return;
+    }
+    if let Some(out) = out.filter(|o| !o.is_empty()) {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(out);
+        if !out.ends_with(b"\n") {
+            let _ = stdout.write_all(b"\n");
+        }
+        let _ = stdout.flush();
+    }
+}
+
+/// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
+/// HOOK_DEADLINE 에 감시 안 할 호출(PreToolUse 아님)로 밝혀졌으면 그냥 끝나고, 아니면(입력을 아직 다 못 읽은 경우 포함)
+/// ① 위임한 자식 그룹부터 끝내고 ② 아직 답이 없으면 확인을 내고 ③ 정리 없이 바로 끝냄 (stdout 잠금·flush 를 안 기다림)
+fn start_watchdog() {
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
+            std::thread::sleep(left);
+        }
+        if WATCH.load(SeqCst) == 2 {
+            return;
+        }
+        let group = CHILD_GROUP.load(SeqCst);
+        if group > 0 {
+            // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        if claim_answer() {
+            let out = format!("{}\n", overtime_ask());
+            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+            unsafe {
+                libc::write(1, out.as_ptr().cast(), out.len());
+            }
+        }
+        // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
+        unsafe { libc::_exit(0) }
+    });
+}
+
+fn is_pre_tool_use(payload: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(payload)
+        .ok()
+        .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(|e| e == "PreToolUse"))
+        .unwrap_or(false)
+}
+
+/// guard.check_in_time 이 마감을 넘겼을 때와 같은 확인(ask) 출력
+fn overtime_ask() -> Value {
+    let secs = HOOK_DEADLINE.as_secs_f64();
+    ask_json(&if text::is_en(None) {
+        format!("check did not finish within {secs} seconds")
+    } else {
+        format!("판정이 {secs}초 안에 끝나지 않음")
+    })
+}
+
+/// 위임한 Python 판정을 받지 못함 (실행 실패·출력 없이 비정상 종료) → 통과시키지 않고 확인
+fn handoff_failed_ask() -> Value {
+    ask_json(if text::is_en(None) {
+        "the check could not finish (Python handoff failed)"
+    } else {
+        "판정을 끝내지 못함 (Python 위임 실패)"
+    })
+}
+
+/// guard.failed_ask 와 같음: 판정이 오류로 끝남 → 무응답(=통과) 대신 확인
+fn check_failed_ask() -> Value {
+    ask_json(if text::is_en(None) { "the check stopped on an error" } else { "판정 중 오류로 끝내지 못함" })
+}
+
+fn ask_json(what: &str) -> Value {
+    let en = text::is_en(None);
+    let reason = if en {
+        format!("Needs your confirmation (protecting stoner data and settings): {what}")
+    } else {
+        format!("사용자 확인 필요 (stoner 데이터·설정 보호): {what}")
+    };
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": reason,
+    }})
+}
+
 fn main() {
+    STARTED.get_or_init(std::time::Instant::now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let agent = match args.as_slice() {
         [a] if AGENTS.contains(&a.as_str()) => a.as_str(),
@@ -1566,19 +1761,29 @@ fn main() {
     if db::env_nonempty("STONER_NO_RECORD").is_some() {
         exit(0);
     }
+    if agent != "codex" {
+        start_watchdog(); // 입력 읽기 전부터: 호출자가 입력을 늦게 닫아도 마감은 hook 시작 기준
+    }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
+    let watched = agent != "codex" && is_pre_tool_use(&raw);
+    WATCH.store(if watched { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     let result = std::panic::catch_unwind(|| run(agent, &raw));
-    if let Ok(Ok(_)) = result {
-        // Python 으로 넘긴 경우는 Python hook 이 따로 잼
-        check_slow(&raw, started.elapsed().as_secs_f64() * 1000.0);
-    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let own = matches!(result, Ok(Ok(_)));
     match result {
-        Ok(Ok(Some(out))) => println!("{out}"),
-        Ok(Ok(None)) => {}
+        Ok(Ok(out)) => answer(out.as_deref().map(str::as_bytes)),
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
-        Ok(Err(Fail::Log(msg))) => log_error(agent, &msg),
+        Ok(Err(Fail::Log(msg))) => {
+            log_error(agent, &msg);
+            // PreToolUse 판정 실패(DB 잠금 등)는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
+            answer(watched.then(|| check_failed_ask().to_string()).as_deref().map(str::as_bytes));
+        }
+    }
+    if own {
+        // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
+        check_slow(&raw, ms);
     }
     exit(0);
 }
@@ -1744,6 +1949,19 @@ mod tests {
                   "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn huge_commands_are_handed_to_python() {
+        // guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES (heredoc 본문 뺌): 넘으면 분석하지 않고 넘김 → Python 이 바로 확인
+        assert_eq!((MAX_COMMAND_WORDS, MAX_COMMAND_BYTES), (10_000, 200_000));
+        let many: String = (0..=MAX_COMMAND_WORDS).map(|i| format!("d/{i} ")).collect();
+        assert!(too_large(&format!("cat {many}")));
+        assert!(too_large(&format!("echo {}", "x".repeat(MAX_COMMAND_BYTES + 1))));
+        assert!(!too_large(&format!("cat > o <<'EOF'\n{}\nEOF", "w x/y ".repeat(MAX_COMMAND_WORDS))));
+        assert!(!too_large("cat a b c"));
+        // 판정 하나의 hook 전체 마감 (넘긴 Python 을 기다리는 한도 포함): hook timeout 5초 안
+        assert!(HOOK_DEADLINE < std::time::Duration::from_secs(5) && OWN_WORK_LIMIT < HOOK_DEADLINE);
     }
 
     #[test]

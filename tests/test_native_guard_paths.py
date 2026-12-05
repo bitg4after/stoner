@@ -178,3 +178,138 @@ def test_plain_calls_stay_in_rust(command, native_dir, box):
     incidents = tmp / "h/app/data/incidents.jsonl"
     assert not incidents.exists(), incidents.read_text()
     assert not (tmp / "h/app/data/hook-errors.log").exists()
+
+
+def _timed(cmd: list[str], env: dict, payload: dict) -> tuple[str | None, float]:
+    import time
+    started = time.monotonic()
+    out = run_hook(cmd, env, payload)
+    return decision(out), time.monotonic() - started
+
+
+def test_huge_or_slow_commands_ask_before_hook_timeout(native_dir, box):
+    """#156 재리뷰: 경로 판정(realpath)에는 3초 마감이 안 걸려, 40단 경로 낱말 ×5000 을 셸 문자열에 넣으면 16초, 바깥
+    12,000개도 6.4초 → hook timeout(5초)에 걸리면 Claude Code 가 그대로 실행. 두 hook 모두 5초 안에 확인으로 끝나야 함."""
+    tmp, work, env = box
+    deep = "./" + "/".join(["a"] * 40)
+    (work / deep).mkdir(parents=True)
+    db = "../h/app/data/db.sqlite"
+    for command in ["bash -c 'cat " + " ".join(f"{deep}/x{i}" for i in range(5000)) + f" {db}'",
+                    "cat " + " ".join(f"{deep}/x{i}" for i in range(12000)) + f" {db}"]:
+        payload = bash(command, work)
+        py, py_s = _timed([PY, "-m", "stoner.entry", "hook"], env, payload)
+        rs, rs_s = _timed([str(native_dir / "stoner-hook")], env, payload)
+        assert (py, rs) == ("ask", "ask"), command[:60]
+        assert py_s < 5 and rs_s < 5, (command[:60], py_s, rs_s)
+
+
+def test_native_hook_asks_when_python_hangs(native_dir, box):
+    """Rust hook 이 넘긴 판정을 Python 이 제때 못 끝내면(멈춤·느림) 기다리다 hook timeout 으로 통과되지 않고 확인."""
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)  # Rust 는 셸 문자열을 Python 에 넘김
+    rs, rs_s = _timed([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+
+
+def _gone(pid: int, wait: float = 2.0) -> bool:
+    import os
+    import time
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
+    """#157 리뷰: 마감은 자식 대기만이 아니라 입력 쓰기·출력 수집까지 덮고, 끝낼 때 위임 작업이 띄운 하위 프로세스(손자)까지
+    정리. 위임 실패(Python 없음·출력 없이 비정상 종료)도 확인으로 끝냄."""
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    pidfile = tmp / "grandchild.pid"
+    forks = tmp / "forkpy"
+    forks.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pidfile}\nexec sleep 20\n")
+    forks.chmod(0o755)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(forks)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+    # 자식이 stdin 을 읽지 않으면 큰 입력 쓰기가 막힘 (파이프 버퍼보다 큼) — 그래도 마감 안에 확인
+    deaf = tmp / "deafpy"
+    deaf.write_text("#!/bin/sh\nexec sleep 20\n")
+    deaf.chmod(0o755)
+    big = bash("cat " + "x" * 300_000 + " ../h/app/data/db.sqlite", work)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(deaf)}, big)
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    # 출력 파이프를 손자가 쥔 채 자식만 끝나도 마감 안에 확인
+    leaky = tmp / "leakypy"
+    leaky.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > {pidfile}\nexit 0\n")
+    leaky.chmod(0o755)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(leaky)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+    # 위임 실패: Python 없음, 출력 없이 비정상 종료
+    broken = tmp / "brokenpy"
+    broken.write_text("#!/bin/sh\ncat >/dev/null\nexit 3\n")
+    broken.chmod(0o755)
+    for py in ["/nonexistent/python", str(broken)]:
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        assert rs == "ask" and rs_s < 5, (py, rs, rs_s)
+
+
+def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native_dir, box):
+    """#157 재리뷰: 마감 기점은 hook 시작 — 입력을 늦게 닫아도 확인을 내고 끝냄. 결과를 쓰는 stdout 이 막혀도(호출자가 안
+    읽음) 마감에 자식 그룹을 정리하고 끝냄 (응답 잠금을 기다리지 않음)."""
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook"), "claude"]
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    started = time.monotonic()
+    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.flush()  # 닫지 않음
+    try:
+        out, _ = p.communicate(timeout=8)
+    finally:
+        p.kill()
+    assert time.monotonic() - started < 5 and decision(out.decode()) == "ask", out[:200]
+    pidfile = tmp / "grandchild.pid"
+    blob = tmp / "big.json"
+    blob.write_text(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                       "permissionDecisionReason": "x" * 300_000}}))
+    chatty = tmp / "chattypy"
+    chatty.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 >/dev/null 2>&1 &\necho $! > {pidfile}\ncat {blob}\n")
+    chatty.chmod(0o755)
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env={**env, "STONER_PYTHON": str(chatty)})
+    started = time.monotonic()
+    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.close()  # stdout 은 읽지 않음 → 결과 쓰기가 파이프 버퍼에서 막힘
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+    assert waited < 5, waited
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+
+
+def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
+    """#157 재리뷰: 위임한 Python 의 출력은 검증해서 전달 — 판정 JSON 이 아니거나 비정상 종료면 확인. 정상 무응답은 그대로."""
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    allow = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                               "permissionDecisionReason": "ok"}})
+    deny = allow.replace('"allow"', '"deny"')
+    cases = [("echo garbage", 0, "ask"), (f"echo '{allow}'", 3, "ask"), (f"echo '{deny}'", 3, "deny"),
+             (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, "ask"), (":", 0, None)]
+    for i, (body, code, want) in enumerate(cases):
+        fake = tmp / f"fakepy{i}"
+        fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
+        fake.chmod(0o755)
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        assert rs == want and rs_s < 5, (body, code, rs)
