@@ -11,6 +11,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
   - `stoner config get` shows whether an approval-gated setting is approved and what actually runs, for example `capability_routing enforce (not approved → actually warn)`. Command settings that are not approved show `(not approved → not used)`. Values that need no approval, and unset values, print as before.
   - `stoner doctor`: the "listen always on (launchd)" line fails with the evidence when listen runs code other than the install. The evidence is a `PYTHONPATH` in the plist, a different executable, arguments the installed cli does not write, or a running listen whose recorded module path or version differs. It then suggests `stoner install-listen --channel <channel>`. listen now records its module path and version in `listen-code.json` next to `listen.lock` when it starts.
   - M2 gate: the missing-event rate counts only transitions in the last `approval_gate_window_days` days (default 7), so a past deployment miss stops blocking the switch to the ledger. Count and state-mismatch checks are unchanged. The refusal message says which window the rate covers. Design: docs/design/m2.md.
+  - PR #176 review (seven fixes):
+    - `stoner log --file` now reads only the log file. It no longer opens, creates or migrates the DB. Reading the display language no longer creates or migrates the DB either; it opens the DB read-only.
+    - `config get` writes nothing. Before, its approval check could run the one-time import of existing command approvals.
+    - `run_ai_explain` and `run_enabled` show `(approved → actually off: <setting> ...)` when a setting they depend on is missing, unapproved or (for the explain command) has tools enabled.
+    - doctor flags a `PYTHONPATH` entry only when it loads another stoner package. It checks the whole command line: exactly `listen --channel <known channel>`.
+    - The recorded listen version comes from the installed package metadata for wheel installs. An unknown version is reported instead of being treated as a match.
+    - M2: a closed remote row past retention is left out of the ledger count only once its source is really deleted. The gate also requires equal source and ledger counts.
+    - `listen-code.json` is written to a new temporary file and moved into place, so a symlink at that path is replaced rather than written through, and the last good record survives an interrupted write.
 
 - L2 design draft ([docs/design/l2.md](docs/design/l2.md)): proposes running listen, failover and the dispatcher on an always-on node, with an append-only event log and a replica per machine. Documentation only; nothing changes in behavior.
 

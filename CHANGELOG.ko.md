@@ -11,6 +11,14 @@
   - `stoner config get` 이 승인이 필요한 설정의 승인 여부와 실제 적용값을 함께 보여 줍니다. 예: `capability_routing enforce (승인 안 됨 → 실제 warn)`. 승인 안 된 명령 설정은 `(승인 안 됨 → 쓰지 않음)` 으로 보입니다. 승인이 필요 없는 값과 비어 있는 값은 예전과 같습니다.
   - `stoner doctor`: listen 이 설치본과 다른 코드로 돌면 "listen 상시 실행 (launchd)" 줄을 ✗ 로 바꾸고 근거를 보여 줍니다. 근거는 plist 의 `PYTHONPATH`, 다른 실행 파일, 설치본 cli 가 쓰지 않는 인자, 실행 중인 listen 이 남긴 모듈 경로·버전 차이입니다. 그다음 `stoner install-listen --channel <채널>` 을 안내합니다. listen 은 시작할 때 `listen.lock` 옆 `listen-code.json` 에 모듈 경로와 버전을 남깁니다.
   - M2 gate: 누락률을 전체 기간이 아니라 최근 `approval_gate_window_days` 일(기본 7) 안의 전이로만 셉니다. 그래서 지난 배포 문제로 생긴 누락이 원장 전환을 영구히 막지 않습니다. 개수·상태 불일치 조건은 그대로입니다. 거부 문구에 몇 일 창인지 함께 나옵니다. 설계: docs/design/m2.md.
+  - PR #176 리뷰 7건 반영:
+    - `stoner log --file` 은 로그 파일만 읽고 DB 를 열거나 만들거나 마이그레이션하지 않습니다. 표시 언어도 DB 를 읽기 전용으로 열어 읽고, DB 를 만들거나 마이그레이션하지 않습니다.
+    - `config get` 은 아무것도 기록하지 않습니다. 예전에는 승인 판정이 기존 명령 승인의 일회 이전을 실행할 수 있었습니다.
+    - `run_ai_explain`·`run_enabled` 는 함께 필요한 설정이 없거나, 승인되지 않았거나, 설명 명령의 도구가 켜져 있으면 `(승인됨 → 실제 off: <설정> …)` 로 보입니다.
+    - doctor 는 다른 stoner 패키지를 불러오는 `PYTHONPATH` 항목만 문제로 봅니다. 실행 명령은 전체가 정확히 `listen --channel <알려진 채널>` 인지 봅니다.
+    - wheel 설치에서는 설치된 패키지 메타데이터로 listen 버전을 남깁니다. 버전을 모르면 같다고 보지 않고 알립니다.
+    - M2: 보관 기간이 지난 닫힌 원격 항목은 원본이 실제로 지워졌을 때만 원장 개수에서 뺍니다. gate 는 원본과 원장 개수가 같아야 열립니다.
+    - `listen-code.json` 은 새 임시 파일에 쓴 뒤 원자적으로 바꿉니다. 그 경로가 심볼릭 링크면 가리키는 파일을 쓰지 않고 링크를 바꾸며, 쓰다 멈춰도 마지막 정상 기록이 남습니다.
 
 - L2 설계 초안([docs/design/l2.md](docs/design/l2.md)): listen·failover·dispatcher 를 항상 켜진 노드로 옮기고, append-only 이벤트 로그와 머신별 복제본을 두는 안입니다. 문서만 추가했고 동작은 바뀌지 않습니다.
 
