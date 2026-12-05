@@ -228,8 +228,14 @@ _EN = {
     # M7 실행 프로필
     "--locale 은 KEY=VALUE": "--locale takes KEY=VALUE",
     "Python 3.12 실행기 절대 경로 (venv·uv 아님)": "absolute path of a Python 3.12 interpreter (not a venv or uv)",
-    "⚠️ Python 설치 `{stdlib}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인":
-        "⚠️ The same account can modify the Python installation `{stdlib}`; the manifest is checked again right before launch",
+    "⚠️ Python 설치 `{prefix}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인. "
+    "설치 밖 라이브러리(확장 모듈이 읽는 openssl 등)는 고정하지 않음":
+        "⚠️ The same account can modify the Python installation `{prefix}`; the manifest is checked again right before "
+        "launch. Libraries outside the installation (such as the openssl that extension modules load) are not pinned",
+    "⚠️ 스크립트가 부르는 프로그램은 정적 검사로 찾은 리터럴 호출만 고정함 — 표준 라이브러리 안의 다른 경로로 숨긴 실행은 "
+    "막지 못할 수 있으니 승인 전에 스크립트를 확인":
+        "⚠️ Only literal calls found by a static scan are pinned; a launch hidden through another path in the standard "
+        "library may not be caught, so review the script before approving",
     "⚠️ 같은 계정의 다른 프로세스는 마지막 확인과 실행 사이에 파일을 바꿀 수 있음 (0700 임시 폴더는 다른 계정만 막음). "
     "받아들일 수 없으면 프로필 없이 고정 시스템 환경으로 등록":
         "⚠️ Another process of the same account can change files between the last check and use (the 0700 staging folder "
@@ -263,7 +269,8 @@ _EN = {
         "values from this shell's environment that a profile can use (nothing runs or is saved; excluded values show names only)",
     "저장: stoner run profile save <이름> --python <python3.12 절대 경로> --dir <폴더> (터미널에서)":
         "save: stoner run profile save <name> --python <absolute python3.12 path> --dir <directory> (in a terminal)",
-    "표준 라이브러리 `{stdlib}` · 파일 {n}개 · manifest `{sha}`": "standard library `{stdlib}` · {n} files · manifest `{sha}`",
+    "Python 설치 `{prefix}` (site-packages 제외) · 파일 {n}개 · manifest `{sha}`":
+        "Python installation `{prefix}` (without site-packages) · {n} files · manifest `{sha}`",
     "프로필 {name} 개정 {rev} 저장 (digest {digest}). 등록: stoner run request <스크립트> --profile {name}":
         "saved profile {name} revision {rev} (digest {digest}). Register: stoner run request <script> --profile {name}",
     "프로필 목록 (이름마다 마지막 개정)": "list profiles (latest revision of each name)",
@@ -982,8 +989,8 @@ def _profile_lines(pin: Pin, cfg: Config) -> list[str]:
              t("실행: `{python} -I -S -B` (sha256 `{sha}`) · 작업 폴더 `{cwd}` · PATH `{path}:<0700 임시 폴더>` · 제한 시간 {limit}",
                python=_plain(prof.python), sha=env.python_sha[:16], cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH,
                limit=_dur(cfg.timeout)),
-             t("표준 라이브러리 `{stdlib}` · 파일 {n}개 · manifest `{sha}`", stdlib=_plain(env.stdlib), n=len(env.manifest),
-               sha=env.manifest_sha[:16])]
+             t("Python 설치 `{prefix}` (site-packages 제외) · 파일 {n}개 · manifest `{sha}`", prefix=_plain(env.prefix),
+               n=len(env.manifest), sha=env.manifest_sha[:16])]
     lines += [t("도우미 `{name}` ← `{path}` · sha256 `{sha}`", name=h.name, path=_plain(h.path), sha=h.sha256[:16])
               for h in env.helpers]
     if prof.locale:
@@ -992,9 +999,11 @@ def _profile_lines(pin: Pin, cfg: Config) -> list[str]:
         if runprofile.writable(d):
             lines.append(t("⚠️ 선택한 폴더 `{dir}` 는 에이전트(같은 계정)가 바꿀 수 있음 — 실행 때 경로·해시가 다르면 거부",
                            dir=_plain(d)))
-    if runprofile.writable(env.stdlib) or runprofile.writable(prof.python):
-        lines.append(t("⚠️ Python 설치 `{stdlib}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인",
-                       stdlib=_plain(env.stdlib)))
+    if any(runprofile.writable(p) for p in (env.prefix, Path(env.prefix) / runprofile.STDLIB, prof.python)):
+        lines.append(t("⚠️ Python 설치 `{prefix}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인. "
+                       "설치 밖 라이브러리(확장 모듈이 읽는 openssl 등)는 고정하지 않음", prefix=_plain(env.prefix)))
+    lines.append(t("⚠️ 스크립트가 부르는 프로그램은 정적 검사로 찾은 리터럴 호출만 고정함 — 표준 라이브러리 안의 다른 경로로 숨긴 실행은 "
+                   "막지 못할 수 있으니 승인 전에 스크립트를 확인"))
     lines.append(t("⚠️ 같은 계정의 다른 프로세스는 마지막 확인과 실행 사이에 파일을 바꿀 수 있음 (0700 임시 폴더는 다른 계정만 막음). "
                    "받아들일 수 없으면 프로필 없이 고정 시스템 환경으로 등록"))
     return lines

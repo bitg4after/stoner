@@ -3,13 +3,19 @@
 프로필은 이름·개정 번호가 붙은 실행 환경: 절대 경로의 Python 3.12 (venv·uv 아님, 표준 라이브러리만), 도우미 명령을 찾을
 폴더 (Homebrew bin 처럼 쓸 수 있는 폴더도 고를 수 있음), 넘길 언어 설정(LANG·LC_*). 저장은 터미널에서만 (stoner run profile save).
 
-등록(`stoner run request --profile`)할 때 실행기와 스크립트가 부르는 도우미를 실제 경로·SHA-256 으로 고정하고 표준 라이브러리
-manifest(상대 경로·해시, pyc·확장 모듈 포함)를 만듦. listen 은 알릴 때 같은 값을 다시 만들어 메모리에 고정하고 승인 글에 보여 줌.
+등록(`stoner run request --profile`)할 때 실행기와 스크립트가 부르는 도우미를 실제 경로·SHA-256 으로 고정하고 Python 설치
+manifest(설치 prefix 전체의 상대 경로·해시: 표준 라이브러리·pyc·확장 모듈·libpython·프레임워크 Python·Python.app 포함,
+site-packages 제외)를 만듦. listen 은 알릴 때 같은 값을 다시 만들어 메모리에 고정하고 승인 글에 보여 줌.
 실행할 때는 0700 임시 폴더에 고정한 도우미만 승인한 이름으로 복사·재해시하고, 실행기와 manifest 를 다시 확인한 뒤
 `python -I -S -B` 로 띄움 (PATH = 시스템 폴더 + 그 임시 폴더). 하나라도 다르면 실행하지 않음 → 다시 등록.
 
+거부하는 것: 셸·동적 명령 선택, 프로세스를 숨겨 띄울 수 있는 모듈·내장 함수(getattr·exec 등)·star import,
+셔뱅이 시스템 밖을 가리키는 도우미, 시스템(/usr/lib·/System, Linux 는 /lib·/usr/lib) 밖 동적 라이브러리·rpath 에 기대는
+바이너리 도우미 (transitive).
+
 막지 못하는 것: 같은 계정의 다른 프로세스가 마지막 확인과 실행 사이에 파일을 바꾸는 것 (승인 글이 경고함),
-바이너리 도우미가 읽는 동적 라이브러리."""
+정적 검사가 찾지 못하는 방식(예: 표준 라이브러리 안의 다른 우회 경로)으로 스크립트가 프로그램을 띄우는 것 (승인 글이 경고함),
+Python 설치의 확장 모듈이 읽는 설치 밖 동적 라이브러리 (예: Homebrew openssl)."""
 import ast
 import hashlib
 import hmac
@@ -63,6 +69,18 @@ _EN = {
     "도우미 {name} 이 다른 실행기·명령에 기댐 (transitive, #!{shebang}) → 고정할 수 없음":
         "helper {name} depends on another interpreter or command (transitive, #!{shebang}); cannot pin it",
     "도우미 {name} 이 너무 큼": "helper {name} is too large",
+    "도우미 {name} 이 시스템 밖 동적 라이브러리에 기댐 (transitive, {dep}) → 고정할 수 없음":
+        "helper {name} loads a library from outside the system directories (transitive, {dep}); cannot pin it",
+    "도우미 {name} 이 셔뱅 스크립트도 Mach-O·ELF 바이너리도 아님 → 고정할 수 없음":
+        "helper {name} is neither a shebang script nor a Mach-O or ELF binary; cannot pin it",
+    "스크립트가 UTF-8 이 아님": "the script is not UTF-8",
+    "도우미 {name} 이 등록 뒤 바뀜: {old} → {new}": "helper {name} changed after registration: {old} → {new}",
+    "시스템 명령": "a system command",
+    "도우미 {name} 이 등록 뒤 바뀜 (sha256 {old} → {new})": "helper {name} changed after registration (sha256 {old} → {new})",
+    "도우미 {name} 복사본이 고정한 해시와 다름": "the staged copy of helper {name} does not match the pinned hash",
+    "실행기가 등록 뒤 바뀜: {old} → {new}": "the interpreter changed after registration: {old} → {new}",
+    "실행기가 등록 뒤 바뀜 (sha256 {old})": "the interpreter changed after registration (sha256 {old})",
+    "Python 설치가 등록 뒤 바뀜: {what}": "the Python installation changed after registration: {what}",
 }
 t = i18n.translator(_EN)
 
@@ -87,6 +105,24 @@ _SHELL_CALLS = {("os", "system"), ("os", "popen"), ("subprocess", "getoutput"), 
                 ("asyncio", "create_subprocess_shell")}
 _OTHER_CALLS = {("pty", "spawn"), ("os", "posix_spawn"), ("os", "posix_spawnp"), ("os", "startfile")}
 _OS_PREFIX = ("exec", "spawn")
+# 이 모듈 이름을 다른 곳에 넘기면(sp = subprocess, f(os)) 호출을 따라갈 수 없음
+_SPAWN_MODULES = {"os", "posix", "subprocess", "asyncio", "pty"}
+# 코드·프로세스를 문자열·바이트·다른 실행기로 띄울 수 있어 고정할 수 없는 모듈 (보수적인 목록, 정적 검사의 한계는 승인 글이 경고)
+_DYNAMIC_MODULES = {"multiprocessing", "concurrent.futures.process", "builtins", "ctypes", "_ctypes", "_posixsubprocess",
+                    "importlib", "runpy", "code", "codeop", "pickle", "_pickle", "marshal", "shelve", "pdb", "bdb",
+                    "timeit", "cProfile", "profile", "trace", "doctest", "pydoc", "webbrowser", "ensurepip", "venv",
+                    "idlelib", "test", "_xxsubinterpreters", "_interpreters", "_testcapi", "_testinternalcapi"}
+# 이름으로 객체를 고르거나 문자열을 코드로 실행하는 내장 이름
+_DYNAMIC_NAMES = {"getattr", "setattr", "delattr", "exec", "eval", "compile", "__import__", "__builtins__", "globals",
+                  "locals", "vars", "breakpoint", "__loader__", "__spec__"}
+# 어디에 붙어도 프로세스·숨은 모듈·프레임으로 이어지는 속성 이름 (shutil.os.system, loop.subprocess_exec, sys.modules ...)
+# __x__ 속성(__dict__·__class__·__subclasses__ ...)도 모두 거부함
+_DYNAMIC_ATTRS = {"os", "_os", "posix", "subprocess", "_subprocess", "pty", "asyncio", "subprocess_exec",
+                  "subprocess_shell", "set_executable", "fork_exec", "modules", "_getframe", "f_globals", "f_builtins",
+                  "f_locals", "f_back", "gi_frame", "cr_frame", "ag_frame", "tb_frame"}
+# 바이너리 도우미가 읽어도 되는 동적 라이브러리 위치 (운영체제가 관리하는 곳)
+_SYSTEM_LIBS = {"darwin": ("/usr/lib/", "/System/"), "linux": ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/lib32/",
+                                                               "/usr/lib32/", "/libx32/", "/usr/libx32/")}
 
 
 def _system_dirs() -> list[str]:
@@ -117,7 +153,7 @@ class Pins:
     profile: Profile
     python_sha: str
     helpers: list[Helper]
-    stdlib: str                 # 표준 라이브러리 폴더 (실제 경로)
+    prefix: str                 # Python 설치 prefix (실제 경로, 프레임워크면 Versions/3.12): manifest 의 기준
     manifest: dict[str, str] = field(repr=False)
     manifest_sha: str = ""
 
@@ -125,7 +161,7 @@ class Pins:
         return json.dumps({"profile": [self.profile.name, self.profile.revision, self.profile.digest],
                            "python": [self.profile.python, self.python_sha],
                            "helpers": [[h.name, h.path, h.sha256] for h in self.helpers],
-                           "stdlib": [self.stdlib, self.manifest_sha, len(self.manifest)]}, sort_keys=True)
+                           "prefix": [self.prefix, self.manifest_sha, len(self.manifest)]}, sort_keys=True)
 
 
 # ---------- 값 확인 ----------
@@ -283,21 +319,45 @@ def preview(environ) -> dict:
     return {"dirs": dirs, "locale": dict(sorted(locale.items())), "excluded": excluded}
 
 
-# ---------- 표준 라이브러리 manifest ----------
+# ---------- Python 설치 manifest ----------
 
-def manifest(stdlib: Path) -> dict[str, str]:
-    """표준 라이브러리 폴더의 모든 파일 (상대 경로 → sha256): .py·__pycache__ 의 .pyc·lib-dynload 의 확장 모듈 포함.
-    site-packages 는 -S 로 import 경로에 없어서 뺌. 심볼릭 링크는 가리키는 곳을 적음 (따라가지 않음)."""
+def prefix_of(python: str | Path) -> Path:
+    """실행기(실제 경로)의 설치 prefix: <prefix>/bin/python3.12. 프레임워크 설치면 Python.framework/Versions/3.12."""
+    return Path(python).parent.parent
+
+
+def manifest(prefix: Path) -> dict[str, str]:
+    """설치 prefix 의 모든 파일 (상대 경로 → sha256): 표준 라이브러리 .py·__pycache__ 의 .pyc·lib-dynload 의 확장 모듈,
+    실행기가 링크하는 libpython·프레임워크 Python·Resources/Python.app 포함. lib/python3.12/site-packages 는 -S 로 import
+    경로에 없어서 뺌. 심볼릭 링크는 가리키는 곳을 적음 (따라가지 않음). 이 계정이 읽을 수 없는 파일·폴더
+    (python.org 설치의 root 전용 _CodeSignature 등)는 내용 대신 소유자·권한·크기·시각·inode 를 적음."""
     out: dict[str, str] = {}
-    for root, dirs, files in os.walk(stdlib):
-        rel = Path(root).relative_to(stdlib)
-        if rel == Path("."):
+
+    def unreadable(path: str) -> str:
+        st = os.lstat(path)
+        return f"unreadable:{st.st_uid}:{st.st_mode:o}:{st.st_size}:{st.st_mtime_ns}:{st.st_ino}"
+
+    def skipped(e: OSError) -> None:  # 목록을 읽을 수 없는 폴더
+        if e.filename and os.path.lexists(e.filename):
+            out[str(Path(e.filename).relative_to(prefix)) + "/"] = unreadable(e.filename)
+        else:
+            raise e
+
+    for root, dirs, files in os.walk(prefix, onerror=skipped):
+        rel = Path(root).relative_to(prefix)
+        if rel == STDLIB:
             dirs[:] = [d for d in dirs if d != "site-packages"]
         dirs.sort()
         for name in [*files, *(d for d in dirs if os.path.islink(os.path.join(root, d)))]:
             path = os.path.join(root, name)
             key = str(rel / name)
-            out[key] = "link:" + os.readlink(path) if os.path.islink(path) else sha_file(path)
+            if os.path.islink(path):
+                out[key] = "link:" + os.readlink(path)
+            else:
+                try:
+                    out[key] = sha_file(path)
+                except PermissionError:
+                    out[key] = unreadable(path)
     return out
 
 
@@ -323,24 +383,45 @@ class _Calls(ast.NodeVisitor):
         self.programs: list[tuple[str, int]] = []
         self.imports: list[tuple[str, int]] = []
         self._called: set[int] = set()
+        self._bases: set[int] = set()   # 속성의 바탕인 이름 (os.environ 의 os): 모듈을 다른 데 넘긴 것이 아님
+        self._consts: set[int] = set()  # asyncio.subprocess (뒤에 PIPE·STDOUT·DEVNULL 만 읽음)
+
+    def _module(self, module: str, line: int) -> None:
+        """import 하는 모듈 확인: 코드·프로세스를 숨겨 띄울 수 있는 모듈이면 거부."""
+        parts = module.split(".")
+        if any(".".join(parts[:i]) in _DYNAMIC_MODULES for i in range(1, len(parts) + 1)):
+            raise ValueError(t("동적(dynamic) 명령 선택은 고정할 수 없음: {what} (줄 {line})", what=f"import {module}", line=line))
+        self.imports.append((module, line))
 
     def visit_Import(self, node):
         for a in node.names:
-            self.imports.append((a.name, node.lineno))
+            self._module(a.name, node.lineno)
             self.modules[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
 
     def visit_ImportFrom(self, node):
         if node.level:
             raise ValueError(t("상대 import 는 쓸 수 없음 (줄 {line})", line=node.lineno))
-        self.imports.append((node.module or "", node.lineno))
+        module = node.module or ""
+        self._module(module, node.lineno)
         for a in node.names:
-            self.funcs[a.asname or a.name] = (node.module or "", a.name)
+            if a.name == "*":  # 어떤 이름이 들어오는지 알 수 없음 (from os import * → system(...))
+                raise self._dynamic(f"from {module} import *", node)
+            self._module(f"{module}.{a.name}", node.lineno)  # from multiprocessing import ... / from concurrent.futures import process
+            if a.name in _DYNAMIC_ATTRS or a.name in _DYNAMIC_NAMES:  # from asyncio import subprocess, from sys import modules
+                raise self._dynamic(f"from {module} import {a.name}", node)
+            self.funcs[a.asname or a.name] = (module, a.name)
+
+    @staticmethod
+    def _norm(mod: str) -> str:
+        top = mod.split(".")[0]
+        return {"posix": "os"}.get(top, top) if top in _SPAWN_MODULES else mod
 
     def _target(self, node) -> tuple[str, str] | None:
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in self.modules:
-            return self.modules[node.value.id], node.attr
+            return self._norm(self.modules[node.value.id]), node.attr
         if isinstance(node, ast.Name) and node.id in self.funcs:
-            return self.funcs[node.id]
+            mod, name = self.funcs[node.id]
+            return self._norm(mod), name
         return None
 
     @staticmethod
@@ -354,10 +435,8 @@ class _Calls(ast.NodeVisitor):
 
     def visit_Call(self, node):
         func = node.func
-        if isinstance(func, ast.Name) and func.id == "__import__" or self._target(func) == ("importlib", "import_module"):
-            if not (node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
-                raise ValueError(t("동적(dynamic) 모듈 선택은 고정할 수 없음 (줄 {line})", line=node.lineno))
-            self.imports.append((node.args[0].value, node.lineno))
+        if isinstance(func, ast.Name) and func.id == "__import__":  # 리터럴이어도 결과 모듈을 따라갈 수 없음
+            raise ValueError(t("동적(dynamic) 모듈 선택은 고정할 수 없음 (줄 {line})", line=node.lineno))
         target = self._target(func)
         if target and self._spawns(target):
             self._called.add(id(func))
@@ -384,12 +463,30 @@ class _Calls(ast.NodeVisitor):
         target = self._target(node)
         if target and self._spawns(target) and id(node) not in self._called:
             raise self._dynamic(".".join(target), node)  # f = subprocess.run 처럼 이름을 다른 데 넘김
-        self.generic_visit(node)
+        attr = node.attr
+        if attr.startswith("__") and attr.endswith("__"):  # os.__dict__['system'], ().__class__.__subclasses__()
+            raise self._dynamic(f".{attr}", node)
+        inner = node.value
+        if (attr in ("PIPE", "STDOUT", "DEVNULL") and isinstance(inner, ast.Attribute) and inner.attr == "subprocess"
+                and self._target(inner) is not None and self._target(inner)[0] == "asyncio"):
+            self._consts.add(id(inner))  # asyncio.subprocess.PIPE: 상수만 읽음
+        elif attr in _DYNAMIC_ATTRS and id(node) not in self._consts:  # shutil.os.system, loop.subprocess_exec, sys.modules
+            raise self._dynamic(f".{attr}", node)
+        if isinstance(inner, ast.Name):
+            self._bases.add(id(inner))
+            self.visit_Name(inner)
+        else:
+            self.visit(inner)
 
     def visit_Name(self, node):
         target = self._target(node)
         if target and self._spawns(target) and id(node) not in self._called:
             raise self._dynamic(".".join(target), node)
+        if node.id in _DYNAMIC_NAMES:  # getattr(subprocess, 'run'), exec("..."), __builtins__.__import__
+            raise self._dynamic(node.id, node)
+        if (node.id in self.modules and self._norm(self.modules[node.id]).split(".")[0] in _SPAWN_MODULES
+                and id(node) not in self._bases):  # sp = subprocess; f(os): 넘긴 곳의 호출을 따라갈 수 없음
+            raise self._dynamic(node.id, node)
 
 
 def scan(source: str) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
@@ -419,6 +516,114 @@ def _shebang(path: str) -> list[str] | None:
 
 def _system(name: str) -> str | None:
     return shutil.which(name, path=os.pathsep.join(_system_dirs()))
+
+
+# ---------- 바이너리 도우미가 읽는 동적 라이브러리 (Mach-O load command, ELF dynamic section) ----------
+
+_LC_DYLIB = {0xC, 0xE, 0x20, 0x80000018, 0x8000001F, 0x80000023}  # LOAD_DYLIB, LOAD_DYLINKER, LAZY, WEAK, REEXPORT, UPWARD
+_LC_RPATH, _LC_DYLD_ENV = 0x8000001C, 0x27
+
+
+def _cstr(data: bytes, start: int, end: int) -> str:
+    if not 0 <= start < min(end, len(data)):
+        raise ValueError("bad offset")
+    return data[start:min(end, len(data))].split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def _macho(data: bytes, off: int) -> list[str]:
+    """Mach-O 한 조각의 의존성: 라이브러리·dyld 경로, 'rpath:<경로>', 'env:<값>'."""
+    u32 = lambda p: int.from_bytes(data[p:p + 4], "little")  # noqa: E731
+    magic = data[off:off + 4]
+    header = 32 if magic == b"\xcf\xfa\xed\xfe" else 28 if magic == b"\xce\xfa\xed\xfe" else 0
+    if not header:
+        raise ValueError("not mach-o")
+    out, p = [], off + header
+    for _ in range(min(u32(off + 16), 4096)):
+        cmd, size = u32(p) & 0xFFFFFFFF, u32(p + 4)
+        if size < 8 or p + size > len(data):
+            raise ValueError("bad load command")
+        if cmd in _LC_DYLIB:
+            out.append(_cstr(data, p + u32(p + 8), p + size))
+        elif cmd == _LC_RPATH:
+            out.append("rpath:" + _cstr(data, p + u32(p + 8), p + size))
+        elif cmd == _LC_DYLD_ENV:
+            out.append("env:" + _cstr(data, p + u32(p + 8), p + size))
+        p += size
+    return out
+
+
+def _elf(data: bytes) -> list[str]:
+    """ELF 의 의존성: 'interp:<로더>', DT_NEEDED 이름, 'rpath:<경로>' (DT_RPATH·DT_RUNPATH, ':' 로 나눔)."""
+    wide, order = data[4] == 2, "little" if data[5] == 1 else "big"
+    num = lambda p, n: int.from_bytes(data[p:p + n], order)  # noqa: E731
+    w = 8 if wide else 4
+    phoff, phentsize, phnum = (num(32, 8), num(54, 2), num(56, 2)) if wide else (num(28, 4), num(42, 2), num(44, 2))
+    loads, dynamic, out = [], None, []
+    for i in range(min(phnum, 512)):
+        p = phoff + i * phentsize
+        kind = num(p, 4)
+        if wide:
+            offset, vaddr, filesz = num(p + 8, 8), num(p + 16, 8), num(p + 32, 8)
+        else:
+            offset, vaddr, filesz = num(p + 4, 4), num(p + 8, 4), num(p + 16, 4)
+        if kind == 1:
+            loads.append((vaddr, offset, filesz))
+        elif kind == 2:
+            dynamic = (offset, filesz)
+        elif kind == 3:
+            out.append("interp:" + _cstr(data, offset, offset + filesz))
+    if dynamic is None:
+        return out
+    entries = [(num(q, w), num(q + w, w)) for q in range(dynamic[0], dynamic[0] + dynamic[1] - 2 * w + 1, 2 * w)]
+    strtab = next((v for tag, v in entries if tag == 5), None)
+    if strtab is None:
+        raise ValueError("no string table")
+    base = next((off + strtab - va for va, off, size in loads if va <= strtab < va + size), None)
+    if base is None:
+        raise ValueError("bad string table")
+    for tag, v in entries:
+        if tag == 0:
+            break
+        if tag == 1:
+            out.append(_cstr(data, base + v, len(data)))
+        elif tag in (15, 29):
+            out.extend("rpath:" + part for part in _cstr(data, base + v, len(data)).split(":"))
+    return out
+
+
+def binary_deps(data: bytes) -> list[str]:
+    """바이너리의 동적 링크 의존성 (실행하지 않고 헤더만 읽음). Mach-O·ELF 가 아니면 ValueError."""
+    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+        return _macho(data, 0)
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):  # fat: 조각마다
+        n, wide = int.from_bytes(data[4:8], "big"), data[3] == 0xBF
+        if not 0 < n <= 16:
+            raise ValueError("bad fat header")
+        size = 32 if wide else 20
+        out: list[str] = []
+        for i in range(n):
+            p = 8 + i * size + 8
+            off = int.from_bytes(data[p:p + 8], "big") if wide else int.from_bytes(data[p:p + 4], "big")
+            out += _macho(data, off)
+        return out
+    if data[:4] == b"\x7fELF":
+        return _elf(data)
+    raise ValueError("unknown binary")
+
+
+def outside_system(deps: list[str]) -> str | None:
+    """시스템 밖을 가리키는 첫 의존성 (없으면 None). @rpath·@loader_path·$ORIGIN·상대 경로, rpath·DYLD 환경도 밖으로 봄."""
+    allowed = _SYSTEM_LIBS.get(sys.platform, ())
+    for dep in deps:
+        kind, _, path = dep.partition(":") if dep.startswith(("rpath:", "env:", "interp:")) else ("", "", dep)
+        if kind == "env":
+            return dep
+        if not kind and "/" not in path and sys.platform == "linux":
+            continue  # DT_NEEDED 이름: ld.so 가 시스템 폴더에서 찾음 (자식에게 LD_* 를 넘기지 않음)
+        normal = os.path.normpath(path) + "/"
+        if not path.startswith("/") or ".." in path.split("/") or not normal.startswith(allowed):
+            return dep
+    return None
 
 
 def resolve_helper(profile: Profile, name: str, line: int = 0) -> Helper | None:
@@ -452,7 +657,17 @@ def resolve_helper(profile: Profile, name: str, line: int = 0) -> Helper | None:
         if not ok:
             raise ValueError(t("도우미 {name} 이 다른 실행기·명령에 기댐 (transitive, #!{shebang}) → 고정할 수 없음",
                                name=name, shebang=" ".join(args)[:80]))
-    return Helper(name, str(real), sha_file(real))
+        return Helper(name, str(real), sha_file(real))
+    with open(real, "rb") as f:
+        data = f.read(HELPER_MAX + 1)
+    try:  # 셔뱅 없는 도우미: 시스템 밖 동적 라이브러리·rpath 를 읽으면 그 파일은 고정되지 않음 → 거부
+        dep = outside_system(binary_deps(data))
+    except (ValueError, IndexError):
+        raise ValueError(t("도우미 {name} 이 셔뱅 스크립트도 Mach-O·ELF 바이너리도 아님 → 고정할 수 없음", name=name)) from None
+    if dep is not None:
+        raise ValueError(t("도우미 {name} 이 시스템 밖 동적 라이브러리에 기댐 (transitive, {dep}) → 고정할 수 없음",
+                           name=name, dep=dep[:120]))
+    return Helper(name, str(real), hashlib.sha256(data).hexdigest())
 
 
 def pin(profile: Profile, script: bytes) -> Pins:
@@ -469,7 +684,11 @@ def pin(profile: Profile, script: bytes) -> Pins:
         raise ValueError(t("프로필 {name} 은 {python} 으로 실행하는 Python 스크립트만 (첫 줄 #!{python})",
                            name=profile.name, python=profile.python))
     python = python_path(profile.python)
-    programs, imports = scan(script.decode("utf-8"))
+    try:
+        source = script.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(t("스크립트가 UTF-8 이 아님")) from None
+    programs, imports = scan(source)
     stdlib_names = set(sys.stdlib_module_names)
     for module, _ in imports:
         top = module.split(".")[0]
@@ -485,9 +704,9 @@ def pin(profile: Profile, script: bytes) -> Pins:
             continue
         if program not in helpers and (h := resolve_helper(profile, program, line)):
             helpers[program] = h
-    stdlib = python.parent.parent / STDLIB
-    m = manifest(stdlib)
-    return Pins(profile, sha_file(python), sorted(helpers.values(), key=lambda h: h.name), str(stdlib), m, manifest_sha(m))
+    prefix = prefix_of(python)
+    m = manifest(prefix)
+    return Pins(profile, sha_file(python), sorted(helpers.values(), key=lambda h: h.name), str(prefix), m, manifest_sha(m))
 
 
 def writable(path: str | Path) -> bool:
@@ -531,7 +750,7 @@ def stage(pins: Pins) -> Path:
 
 
 def verify(pins: Pins, shebang: str) -> None:
-    """실행 직전: 스크립트 첫 줄의 실행기가 같은 실제 경로·해시이고 표준 라이브러리 manifest 가 같은지 (추가된 파일 포함)."""
+    """실행 직전: 스크립트 첫 줄의 실행기가 같은 실제 경로·해시이고 Python 설치 manifest 가 같은지 (추가된 파일 포함)."""
     try:
         real = Path(shebang).resolve(strict=True)
     except (OSError, RuntimeError):
@@ -540,6 +759,6 @@ def verify(pins: Pins, shebang: str) -> None:
         raise ValueError(t("실행기가 등록 뒤 바뀜: {old} → {new}", old=pins.profile.python, new=real))
     if not hmac.compare_digest(sha_file(real), pins.python_sha):
         raise ValueError(t("실행기가 등록 뒤 바뀜 (sha256 {old})", old=pins.python_sha[:16]))
-    m = manifest(Path(pins.stdlib))
+    m = manifest(Path(pins.prefix))
     if not hmac.compare_digest(manifest_sha(m), pins.manifest_sha):
-        raise ValueError(t("표준 라이브러리가 등록 뒤 바뀜: {what}", what=manifest_diff(pins.manifest, m)))
+        raise ValueError(t("Python 설치가 등록 뒤 바뀜: {what}", what=manifest_diff(pins.manifest, m)))

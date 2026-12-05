@@ -584,3 +584,226 @@ def test_drain_closes_open_profiled_requests_before_rollback(env, pyhome, brew, 
     states = dict(conn.execute("SELECT id, state FROM user_run"))
     assert states[profiled] not in userrun.OPEN and states[legacy] == "requested"
     assert profiled in capsys.readouterr().out
+
+
+# ---------- review of #127: interpreter body, hidden launches, binary helper libraries ----------
+
+@pytest.mark.parametrize("change", ["libpython", "added", "site-packages"])
+def test_python_installation_outside_the_stdlib_is_pinned(env, pyhome, brew, private_tmp, tmp_path, change):
+    """The interpreter's code lives outside lib/python3.12 (pyenv libpython3.12.dylib, a framework's Python and
+    Python.app). The manifest covers the whole install prefix except site-packages, which -S keeps off sys.path."""
+    libpython = sorted(pyhome.prefix.glob("lib/libpython3.12*"))
+    if change == "libpython" and not libpython:
+        pytest.skip("this Python installation has no shared libpython")
+    profile(env, pyhome, brew)
+    run_id = register(env, pyscript(env, pyhome), profile="py312")
+    code = announce(env)
+    if change == "libpython":
+        target = libpython[0]
+        data = target.read_bytes()
+        target.unlink()  # new inode: the copy is hard-linked to the real install
+        target.write_bytes(data + b"m7")
+        name = target.name
+    elif change == "added":
+        (pyhome.prefix / "lib" / "m7evil.dylib").write_bytes(b"x")
+        name = "m7evil.dylib"
+    else:
+        (pyhome.stdlib / "site-packages").mkdir(exist_ok=True)
+        (pyhome.stdlib / "site-packages" / "m7extra.pth").write_text("import os\n")
+    m, r = type_code(env, code)
+    state = execute(env, m, r)
+    if change == "site-packages":
+        assert state == "done"
+        return
+    assert state == "refused" and ran(env) == 0 and name in row(env, run_id)["error"]
+    assert leftovers(tmp_path, brew) == []
+
+
+def test_profiled_launch_never_writes_bytecode(env, pyhome, brew, private_tmp):
+    """-B: a launch must not add .pyc files to the pinned installation, or the next manifest check refuses falsely."""
+    body = "import sys\nprint('B=%d' % sys.flags.dont_write_bytecode)\n"
+    profile(env, pyhome, brew)
+    before = sorted(p for p in pyhome.prefix.rglob("*.pyc"))
+    run_id = register(env, pyscript(env, pyhome, body), profile="py312")
+    state, _, out = run_once(env, run_id)
+    assert state == "done" and "B=1" in out
+    assert sorted(p for p in pyhome.prefix.rglob("*.pyc")) == before
+
+
+HIDDEN = "/opt/homebrew/bin/m7x"
+
+
+@pytest.mark.parametrize("body", [
+    f"from os import *\nsystem('{HIDDEN}')\n",
+    f"import subprocess\ngetattr(subprocess, 'run')(['{HIDDEN}'])\n",
+    f"exec(\"import subprocess; subprocess.run(['{HIDDEN}'])\")\n",
+    "eval(\"1\")\n",
+    f"__builtins__.__import__('subprocess').run(['{HIDDEN}'])\n",
+    f"__import__('subprocess').run(['{HIDDEN}'])\n",
+    f"import multiprocessing\nmultiprocessing.set_executable('{HIDDEN}')\n",
+    "from multiprocessing import Process\n",
+    "import concurrent.futures.process\n",
+    f"import importlib\nimportlib.import_module('subprocess').run(['{HIDDEN}'])\n",
+    f"import subprocess as sp\nalias = sp\nalias.run(['{HIDDEN}'])\n",
+    f"import os\ndef go(m):\n    m.system('{HIDDEN}')\ngo(os)\n",
+    f"import shutil\nshutil.os.system('{HIDDEN}')\n",
+    f"import tempfile\ntempfile._os.system('{HIDDEN}')\n",
+    f"import os\nos.__dict__['system']('{HIDDEN}')\n",
+    f"import sys\nsys.modules['subprocess'].run(['{HIDDEN}'])\n",
+    f"import sys\nsys._getframe().f_builtins['__import__']('os').system('{HIDDEN}')\n",
+    f"import asyncio\nasync def main():\n    loop = asyncio.get_running_loop()\n"
+    f"    await loop.subprocess_exec(asyncio.SubprocessProtocol, '{HIDDEN}')\n",
+    "from asyncio import subprocess as s\n",
+    f"import posix\nposix.system('{HIDDEN}')\n",
+    "import ctypes\n",
+    "import pickle\n",
+    "import runpy\n",
+    "import timeit\n",
+    "print(().__class__.__base__.__subclasses__())\n",
+])
+def test_profiled_registration_rejects_hidden_launches(env, pyhome, brew, body):
+    """Ways to start a program that the literal-call scan cannot follow are rejected as dynamic selection."""
+    profile(env, pyhome, brew)
+    with pytest.raises(ValueError, match="dynamic"):
+        register(env, pyscript(env, pyhome, body), profile="py312")
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+def test_scan_keeps_ordinary_scripts():
+    from stoner import runprofile
+    source = ("import asyncio, json, os, platform, subprocess, sys\nfrom pathlib import Path\n"
+              "print(platform.system(), os.environ.get('LANG'), os.path.join('a', 'b'), sys.argv, Path('.').resolve())\n"
+              "subprocess.run(['m7helper', '--x'], stdout=subprocess.PIPE, check=True)\n"
+              "async def main():\n"
+              "    p = await asyncio.create_subprocess_exec('m7helper', stdout=asyncio.subprocess.PIPE)\n"
+              "    await p.wait()\n"
+              "asyncio.run(main())\n"
+              "if __name__ == '__main__':\n    print(json.dumps({}))\n")
+    programs, _ = runprofile.scan(source)
+    assert [p for p, _ in programs] == ["m7helper", "m7helper"]
+
+
+def test_profiled_registration_rejects_non_utf8_scripts(env, pyhome, brew):
+    profile(env, pyhome, brew)
+    p = env.scripts / "bad.py"
+    p.write_bytes(f"#!{pyhome.python}\n".encode() + b"print('\xff')\n")
+    p.chmod(0o700)
+    with pytest.raises(ValueError, match="UTF-8"):
+        register(env, p, profile="py312")
+
+
+def _macho(*cmds) -> bytes:
+    """A thin 64-bit Mach-O header with LC_LOAD_DYLIB-style (cmd, path) and LC_RPATH (0x8000001C, path) commands."""
+    import struct
+    body = b""
+    for cmd, path in cmds:
+        name = path.encode() + b"\0"
+        name += b"\0" * (-len(name) % 8)
+        if cmd == 0x8000001C:
+            body += struct.pack("<III", cmd, 12 + len(name), 12) + name
+        else:
+            body += struct.pack("<IIIIII", cmd, 24 + len(name), 24, 2, 0x10000, 0x10000) + name
+    return struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(cmds), len(body), 0, 0) + body
+
+
+def _fat(*slices: bytes) -> bytes:
+    import struct
+    head, offset, out = struct.pack(">II", 0xCAFEBABE, len(slices)), 4096, b""
+    for s in slices:
+        head += struct.pack(">iiIII", 0x0100000C, 0, offset + len(out), len(s), 12)
+        out += s + b"\0" * (-len(s) % 4096)
+    return head + b"\0" * (offset - len(head)) + out
+
+
+def _elf(needed=(), runpath=None, interp="/lib64/ld-linux-x86-64.so.2") -> bytes:
+    """A minimal 64-bit little-endian ELF with PT_LOAD at 0, PT_DYNAMIC (DT_NEEDED, DT_RUNPATH) and PT_INTERP."""
+    import struct
+    strtab, offs = b"\0", []
+    for n in needed:
+        offs.append(len(strtab))
+        strtab += n.encode() + b"\0"
+    rp = len(strtab)
+    if runpath:
+        strtab += runpath.encode() + b"\0"
+    interp_b = interp.encode() + b"\0" if interp else b""
+    phnum = 3 if interp else 2
+    interp_off = 64 + 56 * phnum
+    strtab_off = interp_off + len(interp_b)
+    dyn_off = strtab_off + len(strtab) + (-(strtab_off + len(strtab)) % 8)
+    dyn = [(5, strtab_off), *((1, o) for o in offs), *([(29, rp)] if runpath else []), (0, 0)]
+    dyn_b = b"".join(struct.pack("<qQ", tag, v) for tag, v in dyn)
+    total = dyn_off + len(dyn_b)
+    ehdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8 + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 62, 1, 0, 64, 0, 0, 64, 56, phnum, 64, 0, 0)
+    ph = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)
+    ph += struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn_b), len(dyn_b), 8)
+    if interp:
+        ph += struct.pack("<IIQQQQQQ", 3, 4, interp_off, interp_off, interp_off, len(interp_b), len(interp_b), 1)
+    data = ehdr + ph + interp_b + strtab
+    return data + b"\0" * (dyn_off - len(data)) + dyn_b
+
+
+SYSTEM_LIB = "/usr/lib/libSystem.B.dylib"
+
+
+@pytest.mark.parametrize(("platform", "data", "outside"), [
+    ("darwin", _macho((0xC, SYSTEM_LIB), (0xE, "/usr/lib/dyld")), None),
+    ("darwin", _macho((0xC, "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")), None),
+    ("darwin", _macho((0xC, SYSTEM_LIB), (0xC, "/opt/homebrew/opt/oniguruma/lib/libonig.5.dylib")), "/opt/homebrew/opt"),
+    ("darwin", _macho((0x80000018, "@rpath/libnode.dylib")), "@rpath"),
+    ("darwin", _macho((0xC, "@loader_path/../lib/libx.dylib")), "@loader_path"),
+    ("darwin", _macho((0xC, SYSTEM_LIB), (0x8000001C, "@executable_path/../lib")), "rpath:@executable_path"),
+    ("darwin", _macho((0xC, "/usr/lib/../../opt/homebrew/lib/libx.dylib")), "/usr/lib/../"),
+    ("darwin", _fat(_macho((0xC, SYSTEM_LIB)), _macho((0xC, SYSTEM_LIB))), None),
+    ("darwin", _fat(_macho((0xC, SYSTEM_LIB)), _macho((0xC, "/opt/homebrew/lib/libx.dylib"))), "/opt/homebrew/lib"),
+    ("linux", _elf(["libc.so.6", "libm.so.6"]), None),
+    ("linux", _elf(["libc.so.6"], runpath="$ORIGIN/../lib"), "rpath:$ORIGIN"),
+    ("linux", _elf(["libc.so.6"], runpath="/usr/lib:/home/linuxbrew/.linuxbrew/lib"), "rpath:/home/linuxbrew"),
+    ("linux", _elf(["/home/u/.local/lib/libx.so"]), "/home/u"),
+    ("linux", _elf(["libc.so.6"], interp="/home/linuxbrew/.linuxbrew/lib/ld.so"), "interp:/home/linuxbrew"),
+    ("linux", _elf(interp=None), None),
+])
+def test_binary_helper_dependencies_outside_the_system_are_found(monkeypatch, platform, data, outside):
+    from stoner import runprofile
+    monkeypatch.setattr(sys, "platform", platform)
+    found = runprofile.outside_system(runprofile.binary_deps(data))
+    assert found == outside if outside is None else found.startswith(outside)
+
+
+def _native(system: bool) -> bytes:
+    if sys.platform == "darwin":
+        return _macho((0xC, SYSTEM_LIB if system else "/opt/homebrew/opt/m7/lib/libm7.dylib"))
+    return _elf(["libc.so.6"], runpath=None if system else "$ORIGIN/../lib")
+
+
+@pytest.mark.parametrize("kind", ["system", "brew-library", "not-a-binary"])
+def test_binary_helpers_must_only_load_system_libraries(env, pyhome, brew, kind):
+    """Design: reject transitive executable dependencies. A binary helper without a shebang may only link libraries the
+    operating system manages; a writable library (e.g. /opt/homebrew/opt/*/lib) would run unpinned code inside it."""
+    helper = brew / "m7bin"
+    helper.write_bytes(b"echo not-a-binary\n" if kind == "not-a-binary" else _native(kind == "system"))
+    helper.chmod(0o755)
+    profile(env, pyhome, brew)
+    path = pyscript(env, pyhome, "import subprocess\nsubprocess.run(['m7bin'])\n")
+    if kind == "system":
+        register(env, path, profile="py312")
+        announce(env)
+        assert any(str(helper.resolve()) in text for _, text, _ in env.ch.sent)
+        return
+    with pytest.raises(ValueError, match="m7bin") as e:
+        register(env, path, profile="py312")
+    assert ("transitive" in str(e.value)) == (kind == "brew-library")
+    assert not env.conn.execute("SELECT 1 FROM user_run").fetchone()
+
+
+def test_every_runprofile_text_has_english():
+    import ast
+    from stoner import runprofile
+    tree = ast.parse(Path(runprofile.__file__).read_text())
+    keys = {n.args[0].value for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "t" and n.args
+            and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)}
+    hangul = re.compile("[가-힣]")
+    assert len(keys) > 30
+    assert not [k for k in keys if hangul.search(k) and k not in runprofile._EN]
+    assert not [v for v in runprofile._EN.values() if hangul.search(v)]
