@@ -136,3 +136,45 @@ def test_rewake_counts_only_the_messages_it_wakes_for(conn, monkeypatch):
         mailbox.send(conn, kind="handoff", sender="w2", to_type="broadcast", to_value=None, body="모두", now=T - 50)
     text = rewake(conn, monkeypatch)
     assert "새 메시지 1건" in text and ACK_WAKE not in text and START_KO not in text, text
+
+
+# ---------- 재리뷰 #151 (a84377a): 깨우기 알림의 착수 ID · 끝난 broadcast ----------
+
+def mixed_handoffs(conn) -> tuple[str, str]:
+    """일반 작업자 handoff 1건 + 확인된 dispatcher handoff 1건 → (일반 ID, dispatcher ID)."""
+    return send(conn, "w2", "x1", priority="wake"), send(conn, "disp", "x1", priority="wake")
+
+
+def start_part(text: str) -> str:
+    """알림에서 착수 안내 문장 (없으면 빈 문자열)."""
+    for mark in (START_KO, START_EN):
+        if mark in text:
+            return text[text.rindex(".", 0, text.index(mark)) + 1:text.index(mark) + len(mark)]
+    return ""
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_first_wake_notice_names_startable_ids(conn, codex_notice, monkeypatch, lang):
+    monkeypatch.setenv("STONER_LANG", lang)
+    plain, verified = mixed_handoffs(conn)
+    part = start_part(codex_notice())
+    assert f"#{verified}" in part and f"#{plain}" not in part, part
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_rewake_notice_names_startable_ids(conn, monkeypatch, lang):
+    monkeypatch.setenv("STONER_LANG", lang)
+    plain, verified = mixed_handoffs(conn)
+    part = start_part(rewake(conn, monkeypatch))
+    assert f"#{verified}" in part and f"#{plain}" not in part, part
+
+
+def test_first_wake_skips_ack_for_broadcast_finished_elsewhere(conn, codex_notice):
+    """다른 수신자(w1)가 이미 완료한 broadcast handoff 는 x1 에 미전달이어도 ACK 대상이 아님 (inbox 의 open_handoff 와 같게)."""
+    with conn:
+        b = mailbox.send(conn, kind="handoff", sender="w2", to_type="broadcast", to_value=None, body="모두", now=T - 55)
+        mailbox.mark_delivered(conn, [b], "w1", "test", T - 54)
+        mailbox.ack(conn, b, "w1", T - 53, state="completed")
+    send(conn, "w2", "x1", kind="event", body="깨워", priority="wake")
+    text = codex_notice()
+    assert ACK_WAKE not in text and START_KO not in text, text
