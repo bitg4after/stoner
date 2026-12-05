@@ -156,12 +156,23 @@ def session_prs(conn: sqlite3.Connection, now: float, fetch=gh_pr) -> dict[str, 
     branch_unit = {(repo, branch): uid for repo, branch, uid in conn.execute(
         "SELECT repo, branch, work_unit_id FROM worktree WHERE branch IS NOT NULL AND is_base = 0")}
     counts: dict[str, int] = {}
-    for url, old in rows:
-        pr = fetch(url)
+    # gh 조회(네트워크)를 먼저 다 하고 씀: 호출하는 쪽이 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면 PR 수만큼
+    # 쓰기 잠금을 쥔 채 기다려 다른 프로세스가 'database is locked' 로 실패함 (2026-12-06)
+    fetched = [(url, fetch(url)) for url, _ in rows]
+    if any(pr for _, pr in fetched) and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")  # 아래 재확인과 쓰기를 한 잠금 안에서 (호출하는 쪽 `with conn:` 이 커밋)
+    for url, pr in fetched:
         if not pr:
             continue
         repo = url.rstrip("/").split("/")[-3]
         uid = branch_unit.get((repo, pr["headRefName"])) or f"repo:{repo}"
+        # 조회하는 동안 다른 sync 가 같은 PR 을 더 새 결과로 썼을 수 있음 → 쓰기 직전 행을 다시 읽어, 더 오래된 결과는
+        # 버리고(MERGED 를 OPEN 으로 되돌리지 않게) 이벤트는 실제 삽입·상태 변경에만 붙임 (생성 이벤트 중복 방지)
+        cur = conn.execute("SELECT state, github_updated_at FROM pull_request WHERE url = ?", (url,)).fetchone()
+        fetched_at = _ts(pr.get("updatedAt"))
+        if cur and ((cur[1] and fetched_at and fetched_at < cur[1]) or (cur[0] == "MERGED" and pr["state"] != "MERGED")):
+            continue
+        old = cur[0] if cur else None
         conn.execute(
             "INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at, "
             "title, created_at, merged_at, github_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(url) DO UPDATE SET "

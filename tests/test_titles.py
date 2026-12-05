@@ -143,3 +143,86 @@ def test_merge_moves_dispatcher_records_and_fixes_old_ones(tmp_path, monkeypatch
     assert conn.execute("SELECT session_id FROM session_role").fetchall() == [("now",)]
     assert conn.execute("SELECT session_id FROM spawned_session").fetchall() == [("now",)]
     assert store.fix_continued_dispatcher_records(conn) == 0  # 한 번 옮기면 할 일 없음
+
+
+def test_refresh_reads_transcripts_outside_write_lock(tmp_path, monkeypatch):
+    """대화 기록 읽기 중에는 쓰기 트랜잭션이 없어야 함. 첫 세션 제목 UPDATE 뒤에 다음 세션 기록(수백 MB 일 수 있음)을
+    읽으면 그동안 쓰기 잠금을 쥐어 listen·send 가 'database is locked' 로 죽음 (2026-12-06, stoner top·sync)."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        for sid in ("a", "b", "c"):
+            conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at) VALUES (?, 'claude', 1, 1)",
+                         (sid,))
+    in_tx = []
+
+    def fake(sid, agent, work):
+        in_tx.append(conn.in_transaction)
+        return f"제목 {sid}", None
+
+    monkeypatch.setattr(titles, "_title_for", fake)
+    titles.refresh(conn)
+    assert in_tx == [False, False, False]
+    assert conn.execute("SELECT title FROM agent_session ORDER BY session_id").fetchall() == [
+        ("제목 a",), ("제목 b",), ("제목 c",)]
+    in_tx.clear()
+    titles.refresh_all(conn)
+    assert in_tx and not any(in_tx)
+
+
+def test_refresh_keeps_title_written_while_reading(tmp_path, monkeypatch):
+    """리뷰 #177 ①: 대화 기록을 읽는 동안 다른 연결이 쓴 제목을 옛 파일 제목으로 덮어쓰지 않음 (refresh·refresh_all)."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                     "VALUES ('a', 'claude', 1, 1, NULL), ('b', 'claude', 1, 1, '옛 제목')")
+    other = store.connect()
+
+    def fake(sid, agent, work):
+        if sid == "b":  # 두 번째 세션을 읽는 동안 다른 연결이 두 세션 제목을 바꿈
+            with other:
+                other.execute("UPDATE agent_session SET title = '새 제목 ' || session_id")
+        return "파일 제목", None
+
+    monkeypatch.setattr(titles, "_title_for", fake)
+    titles.refresh_all(conn)
+    conn.commit()
+    assert conn.execute("SELECT title FROM agent_session WHERE session_id = 'a'").fetchone()[0] == "새 제목 a"
+    with conn:
+        conn.execute("UPDATE agent_session SET title = '옛 제목'")
+    titles.refresh(conn)
+    assert dict(conn.execute("SELECT session_id, title FROM agent_session")) == {"a": "새 제목 a", "b": "새 제목 b"}
+
+
+def test_refresh_all_merge_recheck_and_move_under_one_lock(tmp_path, monkeypatch):
+    """리뷰 #177 r2 ②: refresh_all 이 A 의 이관 자격을 확인한 직후 다른 연결이 A 를 C 로 이관하려 해도 끼어들지 못함
+    → A 의 continued_in 과 A 의 PR 기록 소유자가 같음 (고치기 전: continued_in=B, PR 은 C)."""
+    import sqlite3
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                     "VALUES ('A', 'claude', 1, 1, 't'), ('B', 'claude', 2, 2, 't'), ('C', 'claude', 3, 3, 't')")
+        conn.execute("INSERT INTO session_pr VALUES ('A', 'https://github.com/o/r/pull/1', 1)")
+    other = sqlite3.connect(str(tmp_path / "db.sqlite"), timeout=0.1)
+    real, blocked = titles._unmerged, []
+
+    def unmerged(c, sid):
+        ok = real(c, sid)
+        if sid == "A" and not blocked:  # 확인 직후 다른 연결이 A → C 이관을 시도
+            try:
+                with other:
+                    store.merge_session(other, "A", "C", 5)
+                blocked.append(False)
+            except sqlite3.OperationalError:
+                blocked.append(True)
+        return ok
+
+    monkeypatch.setattr(titles, "_unmerged", unmerged)
+    monkeypatch.setattr(titles, "_title_for", lambda sid, agent, work: (None, ("B", 4) if sid == "A" else None))
+    with conn:
+        titles.refresh_all(conn)
+    cont = conn.execute("SELECT continued_in FROM agent_session WHERE session_id = 'A'").fetchone()[0]
+    owner = conn.execute("SELECT session_id FROM session_pr").fetchone()[0]
+    assert blocked == [True] and cont == owner == "B"
