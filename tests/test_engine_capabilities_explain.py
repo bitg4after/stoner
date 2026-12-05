@@ -196,3 +196,34 @@ def test_role_sessions_are_not_suggested_as_alternatives(conn, monkeypatch, caps
                      (QUEUE, time.time()))
     assert explain(monkeypatch, capsys, f"session:{PASSIVE}", "wake@idle")["alternatives"] == []
     assert mailbox.pending_for(conn, PASSIVE, time.time()) == []
+
+
+@pytest.mark.parametrize("fallback", ["cmux-message", "herdr-prompt"])
+def test_failed_codex_queue_falls_back_to_the_next_route_once(conn, monkeypatch, capsys, no_effects, fallback):
+    # 쉬는 Codex 에 codex queue 가 실패하면 wake_route(queue=False) 로 다시 판정: tty cmux → herdr (#138 리뷰 권장).
+    # 미리보기는 첫 방식(codex-queue)만 보여 줌 — 실패는 전송 때만 알 수 있음
+    plan = explain(monkeypatch, capsys, f"session:{QUEUE}", "wake@idle")
+    assert plan["transport"] == "codex-queue"
+
+    tried, cmux_sent, prompts = [], [], []
+    monkeypatch.setattr(adapters, "push", no_effects["push"])
+    monkeypatch.setattr(adapters, "codex_queue", lambda sid, text, cwd=None: tried.append(sid) and False)
+    if fallback == "cmux-message":
+        monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "surface-by-tty" if pid == 4242 else None)
+        monkeypatch.setattr(adapters, "cmux_message", lambda surface, notice: cmux_sent.append(surface) or True)
+    else:
+        monkeypatch.setattr(adapters, "herdr_agents", lambda: {QUEUE: {"agent_status": "idle", "pane_id": "pane-q"}})
+    monkeypatch.setattr(adapters, "run", lambda argv, **kw: prompts.append(argv[:4]) or "ok")
+    out = cli_run(monkeypatch, capsys, "--from", "user", "--kind", "handoff", "--to", f"session:{QUEUE}")
+
+    assert tried == [QUEUE]
+    assert delivered(conn) == [(QUEUE, fallback)]
+    if fallback == "cmux-message":
+        assert (cmux_sent, prompts) == (["surface-by-tty"], [])
+        assert "notice delivered via cmux" in out
+    else:
+        assert (cmux_sent, prompts) == ([], [["herdr", "agent", "prompt", "pane-q"]])
+        assert "notice delivered" in out
+    # 대기자는 codex queue 로 전달했을 때만 내림: 다른 방식으로 알린 뒤에도 '쉬는 중' 기록은 그대로
+    assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = ?", (QUEUE,)).fetchone() == (
+        adapters.CODEX_WAITER,)
