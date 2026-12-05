@@ -143,6 +143,34 @@ def test_command_line_must_be_what_install_listen_writes(env, args):
     assert "listen plist" in problems and " ".join(args[1:]) in problems
 
 
+# ---------- #176 리뷰 5: wheel 설치의 버전, 모르면 미확인 ----------
+
+def test_wheel_install_version_comes_from_package_metadata(tmp_path, monkeypatch):
+    import importlib.metadata as md
+    pkg = tmp_path / "venv/lib/python3.12/site-packages/stoner"
+    pkg.mkdir(parents=True)
+    monkeypatch.setattr(md, "version", lambda name: "0.1.2" if name == "stoner" else md.PackageNotFoundError(name))
+    assert install._version_of(pkg) == "0.1.2"
+
+
+def test_source_tree_version_comes_from_pyproject(tmp_path, monkeypatch):
+    import importlib.metadata as md
+    (tmp_path / "repo/src/stoner").mkdir(parents=True)
+    (tmp_path / "repo/pyproject.toml").write_text('[project]\nname = "stoner"\nversion = "9.9.9"\n')
+    monkeypatch.setattr(md, "version", lambda name: "0.0.1")
+    assert install._version_of(tmp_path / "repo/src/stoner") == "9.9.9"
+
+
+def test_unknown_version_is_reported_not_skipped(env, monkeypatch):
+    _plist()
+    _running(os.getpid(), version=None)
+    assert "버전을 확인할 수 없음" in " ".join(install.listen_code_problems())
+    _running(os.getpid())
+    monkeypatch.setattr(install, "code_identity", lambda: {"module": json.loads(
+        install.listen_code_path().read_text())["module"], "version": None})
+    assert "버전을 확인할 수 없음" in " ".join(install.listen_code_problems())
+
+
 def test_listen_records_its_code_on_start(env):
     from stoner import ingress
     install.record_listen_code()

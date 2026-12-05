@@ -58,6 +58,8 @@ _EN = {
         "the listen plist runs a different executable: {exe} (install: {installed})",
     "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: {args} (기대: listen --channel {names})":
         "the listen plist command differs from what install-listen writes: {args} (expected: listen --channel {names})",
+    "실행 중인 listen(pid {pid})의 버전을 확인할 수 없음 (listen {version} · 설치본 {installed})":
+        "cannot tell the running listen's (pid {pid}) version (listen {version} · install {installed})",
     "실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})":
         "the running listen (pid {pid}) loads code from {module} (install: {installed})",
     "실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)":
@@ -190,11 +192,27 @@ def listen_plist_path() -> Path:
 # 2026-12-06: plist 에 손으로 넣은 PYTHONPATH 로 listen 만 옛 실험 코드로 돌아, listen 쪽 재설계 기능이 설정과 상관없이
 # 꺼져 있었음. listen 은 시작할 때 자기 코드 위치·버전을 남기고, doctor 가 plist 와 그 기록을 설치본과 비교함.
 
+def _version_of(module: Path) -> str | None:
+    """이 stoner 패키지 폴더의 버전. 소스 트리(src/stoner 옆 pyproject.toml)면 그 값, 아니면(wheel·brew 등) 설치한
+    배포 패키지 메타데이터 (#176 리뷰 5: wheel 설치에서 None 이던 것). 둘 다 없으면 None (미확인)."""
+    import importlib.metadata
+    from stoner import updates
+    pyproject = module.parent.parent / "pyproject.toml"
+    if module.parent.name == "src" and pyproject.is_file():
+        text = pyproject.read_text(errors="replace")
+        if re.search(r'^name\s*=\s*"stoner"', text, re.M) and (version := updates._version(text)):
+            return version
+    try:
+        return importlib.metadata.version("stoner")
+    except Exception:
+        return None
+
+
 def code_identity() -> dict:
     """지금 프로세스가 불러온 stoner 코드 위치와 버전."""
     import stoner
-    from stoner import updates
-    return {"module": str(Path(stoner.__file__).resolve().parent), "version": updates.current_version()}
+    module = Path(stoner.__file__).resolve().parent
+    return {"module": str(module), "version": _version_of(module)}
 
 
 def listen_code_path() -> Path:
@@ -266,7 +284,10 @@ def _running_problems() -> list[str]:
         return [t("실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})", pid=pid, module=module,
                   installed=mine["module"])]
     version = record.get("version")
-    if version and mine["version"] and version != mine["version"]:
+    if not version or not mine["version"]:  # 모르면 같다고 보지 않음 (#176 리뷰 5)
+        return [t("실행 중인 listen(pid {pid})의 버전을 확인할 수 없음 (listen {version} · 설치본 {installed})",
+                  pid=pid, version=version or "?", installed=mine["version"] or "?")]
+    if version != mine["version"]:
         return [t("실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)",
                   pid=pid, version=version, installed=mine["version"])]
     return []
