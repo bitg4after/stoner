@@ -88,16 +88,41 @@ def root(conn, mid: str) -> str:
     return cur
 
 
-def children(conn, mid: str, since: float, until: float) -> list[tuple[str, str, str, bool]]:
-    """아래로 한 단계: (간선, 노드 종류, ID, 약함) 시각순. 근거(refs)는 전체 훑기라 since~until 로 범위를 좁힘."""
+@dataclass
+class Window:
+    """since~until 창 안의 근거·경유 간선을 한 번 훑어 부모 ID 별로 묶은 것 (트리 하나에 한 번)."""
+    refs: dict[str, list[tuple[float, str]]]
+    relays: dict[str, list[tuple[float, str]]]
+
+
+def window(conn, since: float, until: float) -> Window:
+    """근거(refs 의 "#id")와 경유(role 로 간 경유 요청 머리줄)를 창 안에서 한 번씩만 훑음. 노드마다 LIKE 로
+    창 전체를 다시 훑으면 메시지가 많을 때 트리 하나에 수백 ms 가 걸려서 (top 의 계보 미리보기는 줄을 옮길 때마다 그림)."""
+    refs: dict[str, list[tuple[float, str]]] = {}
+    for cid, ts, raw, reply_to in conn.execute(
+            "SELECT id, created_at, refs, reply_to FROM message WHERE created_at BETWEEN ? AND ? "
+            "AND instr(refs, '\"#') > 0", (since, until)):
+        for ref in dict.fromkeys(_ids(raw)):
+            if ref != reply_to and f'"#{ref}"' in raw:  # 예전 쿼리와 같게: 따옴표 안 "#id" 이고 답장 대상이 아님
+                refs.setdefault(ref, []).append((ts, cid))
+    relays: dict[str, list[tuple[float, str]]] = {}
+    for cid, ts, body in conn.execute(
+            "SELECT id, created_at, body FROM message WHERE to_type = 'role' AND created_at BETWEEN ? AND ?",
+            (since, until)):
+        if (pid := relay_parent(body)) and f"#{pid}]" in body:
+            relays.setdefault(pid, []).append((ts, cid))
+    return Window(refs, relays)
+
+
+def children(conn, mid: str, since: float, until: float,
+             win: Window | None = None) -> list[tuple[str, str, str, bool]]:
+    """아래로 한 단계: (간선, 노드 종류, ID, 약함) 시각순. 근거·경유는 since~until 창 안에서만 (win: 미리 훑은 창)."""
+    win = win or window(conn, since, until)
     out: list[tuple[float, str, str, str, bool]] = []
     for cid, ts in conn.execute("SELECT id, created_at FROM message WHERE reply_to = ? AND id != ?", (mid, mid)):
         out.append((ts, "reply", "message", cid, False))
-    for cid, ts, refs in conn.execute(
-            "SELECT id, created_at, refs FROM message WHERE created_at BETWEEN ? AND ? AND refs LIKE ? "
-            "AND (reply_to IS NULL OR reply_to != ?)", (since, until, f'%"#{mid}"%', mid)):
-        if mid in _ids(refs):
-            out.append((ts, "ref", "message", cid, False))
+    for ts, cid in win.refs.get(mid, ()):
+        out.append((ts, "ref", "message", cid, False))
     for cid, ts in conn.execute(
             "SELECT i.message_id, i.received_at FROM outbound o JOIN inbound i ON i.channel = o.channel "
             "AND i.reply_to_ext = o.external_id WHERE o.message_id = ? AND i.message_id IS NOT NULL", (mid,)):
@@ -105,11 +130,8 @@ def children(conn, mid: str, since: float, until: float) -> list[tuple[str, str,
     for memo_id, ts in conn.execute(
             "SELECT memo_id, received_at FROM inbound WHERE message_id = ? AND memo_id IS NOT NULL", (mid,)):
         out.append((ts, "memo", "memo", str(memo_id), False))
-    for cid, ts, body in conn.execute(
-            "SELECT id, created_at, body FROM message WHERE to_type = 'role' AND created_at BETWEEN ? AND ? "
-            "AND body LIKE ?", (since, until, f"%#{mid}]%")):
-        if relay_parent(body) == mid:
-            out.append((ts, "relay", "message", cid, True))
+    for ts, cid in win.relays.get(mid, ()):
+        out.append((ts, "relay", "message", cid, True))
     seen, rows = set(), []
     for ts, edge, kind, cid, weak in sorted(out, key=lambda r: (r[0], r[3])):
         if (kind, cid) not in seen:
@@ -171,13 +193,14 @@ def tree(conn, mid: str, max_nodes: int = MAX_NODES) -> Tree | None:
     top = root(conn, mid)
     base = _message(conn, top)["created_at"]
     since, until = base, base + WINDOW
+    win = window(conn, since, until)
     head = Node("message", top, info=_info(conn, "message", top))
     seen, queue, count, more = {("message", top)}, [head], 1, 0
     while queue:  # 너비 우선: 가까운 줄부터 상한 안에 담음
         node = queue.pop(0)
         if node.kind != "message":
             continue
-        for edge, kind, cid, weak in children(conn, node.id, since, until):
+        for edge, kind, cid, weak in children(conn, node.id, since, until, win):
             if (kind, cid) in seen:
                 continue
             seen.add((kind, cid))

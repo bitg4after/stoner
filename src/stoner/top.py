@@ -52,11 +52,10 @@ _EN = {
     "전체": "All", "Tab 대상(전체·사용자·에이전트)": "Tab audience (all·user·agent)", "[ ] 탭": "[ ] tabs",
     "위 탭은 메시지·이벤트·메모에 적용": "top tabs apply to messages, events and memos",
     "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
-    "↳답": "↳reply", "↳근거": "↳ref", "↳채널": "↳chan", "┄경유": "┄relay", "↳메모": "↳memo",
+    "답": "reply", "근거": "ref", "채널": "chan", "결과": "result",
     "{channel} 원문": "{channel} original", "{channel} 원문 (전달됨)": "{channel} original (forwarded)",
-    "사용자 터미널 입력": "user terminal input", "… {n}개 더": "… {n} more", "계보 없음": "no lineage",
-    "계보 미리보기": "Lineage preview", "작업 넘김": "handoff",
-    "↳결과": "↳result", "↳승인": "↳approved", "↳저널": "↳journal", "↳작업": "↳unit", "↳PR": "↳PR",
+    "사용자 터미널": "user terminal", "… {n}개 더": "… {n} more", "계보 없음": "no lineage",
+    "계보 미리보기": "Lineage preview",
     "요청": "requested by", "저널": "journal", "계보 · 이벤트": "Lineage · event", "계보 · 메모": "Lineage · memo",
     "실행 요청": "run request", "작업 요청": "operation request",
     "f 거르기(전체·변경·시스템)": "f filter (all·change·system)",
@@ -883,17 +882,21 @@ def party_names(conn) -> dict[str, str]:
     return names
 
 
-def party(value: str | None, names: dict[str, str], to_type: str | None = None) -> str:
-    """보낸 쪽(sender) 또는 받는 쪽(to_type·to_value) 이름. 사용자·채널은 '사용자 (채널)', 세션은 역할·제목, 모르면 앞 8자."""
+def party(value: str | None, names: dict[str, str], to_type: str | None = None, short: bool = False) -> str:
+    """보낸 쪽(sender) 또는 받는 쪽(to_type·to_value) 이름. 사용자·채널은 '사용자 (채널)', 세션은 역할·제목, 모르면 앞 8자.
+    short: 계보 줄용으로 짧게 — 채널 이름 없이 '사용자', 제목은 14칸, 모르는 세션은 앞 6자."""
     value = value or ""
     if value == mailbox.EXTERNAL_PREFIX + "net" or to_type == "net":
         return "net"
     if to_type in ("channel", "user") or value == "user" or value.startswith(mailbox.EXTERNAL_PREFIX):
-        channel = "" if value == "user" else value.removeprefix(mailbox.EXTERNAL_PREFIX).split(":")[0]
+        channel = "" if value == "user" or short else value.removeprefix(mailbox.EXTERNAL_PREFIX).split(":")[0]
         return t("사용자") + (f" ({channel})" if channel and channel != "user" else "")
     if to_type in (None, "session"):
-        return names.get(value) or mailbox.display_sender(value)[:8] or "?"
-    return mailbox.display_sender(value)[:16] if value else to_type
+        name = names.get(value)
+        if name and short and width(name) > 14:
+            return fit(name, 13) + "…"
+        return name if name else (mailbox.display_sender(value)[:6 if short else 8] or "?")
+    return mailbox.display_sender(value)[:12 if short else 16] if value else to_type
 
 
 def message_direction(sender: str, to_type: str, body: str, forwarded) -> tuple[str, str]:
@@ -945,8 +948,11 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
     return items
 
 
-LINEAGE_EDGES = {"reply": "↳답", "ref": "↳근거", "chan": "↳채널", "relay": "┄경유", "memo": "↳메모",
-                 "result": "↳결과", "approved": "↳승인", "journal": "↳저널", "unit": "↳작업", "pr": "↳PR"}
+# 계보 간선 → (줄 앞 글자 하나, 범례 이름). 줄에는 글자만 두고 이름은 화면 맨 위 범례 한 줄로 (메시지 칸을 넓게)
+LINEAGE_EDGES = {"reply": ("↩", "답"), "ref": ("↳", "근거"), "chan": ("⇠", "채널"), "relay": ("┄", "경유"),
+                 "memo": ("✎", "메모"), "result": ("⇒", "결과"), "approved": ("✓", "승인"), "journal": ("≡", "저널"),
+                 "unit": ("▤", "작업"), "pr": ("↗", "PR")}
+LINEAGE_TEXT = 200  # 계보 줄의 메시지 글자 상한 (화면 폭에서 잘림)
 # 계보 노드 종류 → 줄의 Item 종류 (Enter 로 여는 상세). 없으면 선택만 되고 열리지 않음
 LINEAGE_ITEM_KINDS = {"message": "message", "memo": "memo", "event": "event", "unit": "open_unit", "pr": "pr"}
 # 목록·상세 항목 종류 → t 로 여는 계보 상세 종류
@@ -958,64 +964,73 @@ def _first_line(text: str | None, n: int = 40) -> str:
 
 
 def _origin_text(o: "lineage.Node") -> str:
-    """출처 줄: 사용자가 처음 한 말 (채널 원문 또는 터미널 입력). ID 대신 누가 어디서."""
-    when = time.strftime("%m-%d %H:%M", time.localtime(o.info.get("created_at") or 0))
+    """출처 줄: 사용자가 처음 한 말 (채널 원문 또는 터미널 입력). ID·시각 없이 어디서 + 그 말."""
     if o.kind == "inbound":
         who = f"{t('사용자')} ({o.info['channel']})"
         head = t("{channel} 원문 (전달됨)" if o.info.get("forwarded") else "{channel} 원문", channel=who)
     else:
-        head = t("사용자 터미널 입력")
-    return f"{head} {when}  \"{_first_line(o.info.get('text'), 60)}\""
+        head = t("사용자 터미널")
+    return f"{head} {_first_line(o.info.get('text'), LINEAGE_TEXT)}"
 
 
-def lineage_node_text(node: "lineage.Node", marked: bool, names: dict[str, str] | None = None) -> str:
-    """계보 트리 한 줄의 본문 (가지 그림 뒤). 핵심은 '누가 → 누구에게: 무슨 말' — 메시지 ID 는 보이지 않음
-    (줄이 가리키는 메시지는 Item.ref 로 남아 Enter 로 열림). 처음 연 노드는 ▶. names: party_names 결과."""
+def lineage_node_cells(node: "lineage.Node", marked: bool, names: dict[str, str] | None = None,
+                       prefix: str = "") -> list[tuple[str, str]]:
+    """계보 트리 한 줄의 칸: [(가지 그림+간선 글자, muted), (누가→누구, accent), (메시지, 기본)].
+    메시지는 '보낸쪽→받는쪽 메시지' 만 — 간선은 글자 하나(이름은 범례), ID·따옴표·시각·종류 없이 남은 칸을 메시지에 줌
+    (줄이 가리키는 메시지는 Item.ref 로 남아 Enter 로 열림). 누가→누구는 색으로 메시지와 갈림. 처음 연 노드는 ▶."""
     names = names or {}
-    edge = (t(LINEAGE_EDGES[node.edge]) + " ") if node.edge in LINEAGE_EDGES else ""
+    lead = prefix + (LINEAGE_EDGES[node.edge][0] if node.edge in LINEAGE_EDGES else "")
     info = node.info
     mark = "▶" if marked else ""
     if node.kind == "memo":
-        who = party(info["author"], names) if info.get("author") else t("사용자")
-        return f"{edge}{mark}{t('메모')} · {who}: {_first_line(info.get('body'))}"
+        who = party(info["author"], names, short=True) if info.get("author") else t("사용자")
+        return [(lead, "muted"), (f"{mark}{t('메모')} {who}", "accent"), (_first_line(info.get("body"), LINEAGE_TEXT), "")]
     if node.kind in ("inbound", "terminal"):
-        return edge + _origin_text(node)
+        return [(lead, "muted"), ("", ""), (_origin_text(node), "")]
     if node.kind == "event":
         when = time.strftime("%m-%d %H:%M", time.localtime(info.get("ts") or 0))
-        return f"{edge}{mark}{when}  {_first_line(i18n.tr(info.get('summary') or ''), 48)}"
+        return [(lead, "muted"), (f"{mark}{when}", "time"),
+                (_first_line(i18n.tr(info.get("summary") or ""), LINEAGE_TEXT), "")]
     if node.kind == "group":
         label = t({"user_run": "실행 요청", "operation_request": "작업 요청"}.get(info.get("kind"), info.get("kind") or ""))
-        who = f"  · {t('요청')} {party(info['requester'], names)}" if info.get("requester") else ""
-        return f"{label}{who}"
+        who = f" · {t('요청')} {party(info['requester'], names, short=True)}" if info.get("requester") else ""
+        return [(lead, "muted"), (f"{label}{who}", "accent"), ("", "")]
     if node.kind == "unit":
-        return f"{edge}{t('작업')} {node.id}"
+        return [(lead, "muted"), (f"{t('작업')} {node.id}", "accent"), ("", "")]
     if node.kind == "pr":
-        return f"{edge}PR #{info.get('number')} {info.get('state', '')}"
+        return [(lead, "muted"), (f"PR #{info.get('number')}", "accent"), (info.get("state", ""), "")]
     if node.kind == "journal":
-        return f"{edge}{t('저널')} {info.get('kind')}/{info.get('status')}  {_first_line(info.get('summary'))}"
-    sender = party(info.get("sender"), names)
-    to = party(info.get("to_value"), names, info.get("to_type"))
-    text = _first_line(message_title(info.get("subject"), info.get("body") or ""), 40)
-    parts = [f"{edge}{mark}{sender} → {to}", f"\"{text}\""]
-    if info.get("sent"):
-        parts.append(t({"sent": "발송", "failed": "실패"}.get(info["sent"], info["sent"])))
-    elif info.get("acked"):
-        parts.append(t("확인 {n}/{total}", n=info["acked"], total=info["delivered"]))
-    if info.get("kind") == "handoff":
-        parts.append(t("작업 넘김"))
-    if info.get("created_at"):
-        parts.append(time.strftime("%H:%M", time.localtime(info["created_at"])))
-    return "  ".join(parts)
+        return [(lead, "muted"), (f"{t('저널')} {info.get('kind')}/{info.get('status')}", "accent"),
+                (_first_line(info.get("summary"), LINEAGE_TEXT), "")]
+    sender = party(info.get("sender"), names, short=True)
+    to = party(info.get("to_value"), names, info.get("to_type"), short=True)
+    text = _first_line(message_title(info.get("subject"), info.get("body") or ""), LINEAGE_TEXT)
+    failed = f"✗{t('실패')} " if info.get("sent") == "failed" else ""  # 채널로 못 보낸 것만 표시
+    return [(lead, "muted"), (f"{mark}{sender}→{to}", "accent"), (failed + text, "warn" if failed else "")]
+
+
+def lineage_node_text(node: "lineage.Node", marked: bool, names: dict[str, str] | None = None, prefix: str = "") -> str:
+    return " ".join(text for text, _ in lineage_node_cells(node, marked, names, prefix) if text)
+
+
+def _same_text(a: str | None, b: str | None) -> bool:
+    return " ".join((a or "").split()) == " ".join((b or "").split())
 
 
 def tree_lines(tree: "lineage.Tree", marked: tuple[str, str], names: dict[str, str] | None = None) -> list:
-    """계보 트리를 상세 화면 줄로. marked: 처음 연 (노드 종류, ID) — 그 줄에 ▶."""
-    lines: list = []
-    if tree.origin is not None:
-        lines.append(Item(_origin_text(tree.origin), bold=True))
-    for prefix, node in lineage.flatten(tree):
-        text = prefix + lineage_node_text(node, (node.kind, node.id) == marked, names)
-        lines.append(Item(text, LINEAGE_ITEM_KINDS.get(node.kind), node.id, bold=node.kind == "group"))
+    """계보 트리를 상세 화면 줄로. 맨 위는 이 트리에 나온 간선 글자의 범례 한 줄. marked: 처음 연 (노드 종류, ID) — 그 줄에 ▶.
+    채널 원문이 뿌리 메시지와 같은 말이면(그대로 전달) 출처 줄을 따로 두지 않음."""
+    rows = lineage.flatten(tree)
+    edges = dict.fromkeys(LINEAGE_EDGES[node.edge] for _, node in rows if node.edge in LINEAGE_EDGES)
+    lines: list = ["  ".join(f"{glyph}{t(label)}" for glyph, label in edges)] if edges else []
+    o, r = tree.origin, tree.root
+    if o is not None and not (o.kind == "inbound" and r.kind == "message"
+                              and _same_text(o.info.get("text"), r.info.get("body"))):
+        lines.append(Item(_origin_text(o), bold=True))
+    for prefix, node in rows:
+        cells = lineage_node_cells(node, (node.kind, node.id) == marked, names, prefix)
+        text = " ".join(c for c, _ in cells if c)
+        lines.append(Item(text, LINEAGE_ITEM_KINDS.get(node.kind), node.id, bold=node.kind == "group", cells=cells))
     if tree.more:
         lines.append(t("… {n}개 더", n=tree.more))
     return lines
@@ -1029,7 +1044,8 @@ def lineage_lines(conn, mid: str) -> tuple[str, list]:
         return t("메시지 #{ref}", ref=mid), [t("기록 없음")]
     names = party_names(conn)
     info = tree.root.info
-    who = f"{party(info.get('sender'), names)} → {party(info.get('to_value'), names, info.get('to_type'))}"
+    who = (f"{party(info.get('sender'), names, short=True)}→"
+           f"{party(info.get('to_value'), names, info.get('to_type'), short=True)}")
     return t("계보 · {who}", who=who), tree_lines(tree, ("message", mid), names)
 
 
@@ -1846,6 +1862,9 @@ class App:
         elif not push:
             self.history = []
         self.detail, self.scroll, self.dcursor = (title, lines, kind, ref), 0, 0
+        if kind in LINEAGE_OF.values():  # 계보는 처음 연 노드(▶) 줄에 커서 (맨 위 범례 줄이 아니라)
+            self.dcursor = next((i for i, line in enumerate(lines)
+                                 if isinstance(line, Item) and line.kind and "▶" in line.text), 0)
 
     def back(self) -> None:
         if self.history:
@@ -2529,6 +2548,8 @@ class App:
                     lines = lineage_lines(conn, ref)[1]
                 finally:
                     conn.close()
+                if lines and isinstance(lines[0], str):  # 좁은 창이라 범례 줄은 빼고 메시지를 한 줄 더
+                    lines = lines[1:]
             self.preview = (ref, lines)
         for y in range(h):
             put(stdscr, y0 + y, x0 - 2, "│", role_attr("muted"), 1)

@@ -112,6 +112,29 @@ def test_node_limit_and_window(conn):
     assert "late0001" not in {n.id for _, n in lineage.flatten(t)}
 
 
+def test_window_scan_gives_same_children_and_tree_scans_window_once(conn, monkeypatch):
+    """성능: 근거·경유 가지는 트리마다 창(14일)을 한 번만 훑어 미리 묶음. 노드마다 LIKE 로 전체를 훑지 않음."""
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", at=10)
+    msg(conn, "hof00001", sender="disp", kind="handoff", refs=["#req00001"], at=20)
+    msg(conn, "hof00002", sender="disp", kind="handoff", refs=["#req00001", "#hof00001"], at=25)
+    msg(conn, "bare0001", refs=["req00001"], at=26)  # '#' 없는 refs 는 근거가 아님 (예전 쿼리와 같게)
+    msg(conn, "rep00001", reply_to="hof00001", refs=["#hof00001"], at=27)  # 답장이면 근거로 또 세지 않음
+    msg(conn, "rel00001", to_type="role", to_value="dispatcher", body="[경유 요청 → channel:telegram · 답장 #hof00002]\nok",
+        at=30)
+    msg(conn, "late0001", refs=["#req00001"], at=lineage.WINDOW + 20)
+    since, until = 10, 10 + lineage.WINDOW
+    window = lineage.window(conn, since, until)
+    for mid in ("req00001", "hof00001", "hof00002", "rel00001", "late0001"):
+        assert lineage.children(conn, mid, since, until, window) == lineage.children(conn, mid, since, until)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    t = lineage.tree(conn, "req00001")
+    conn.set_trace_callback(None)
+    assert {n.id for _, n in lineage.flatten(t)} == {"req00001", "hof00001", "hof00002", "rep00001", "rel00001"}
+    assert sum("refs LIKE" in s for s in statements) == 0
+    assert sum("BETWEEN" in s for s in statements) <= 2  # 근거 한 번 + 경유 한 번
+
+
 def test_relay_edge_needs_header_id(conn):
     msg(conn, "hof00001", at=1)
     msg(conn, "rel00001", to_type="role", to_value="dispatcher", body="[경유 요청 → channel:telegram]\n#hof00001", at=2)

@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS message (
     state_ack_at    REAL
 );
 CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
+-- top 메시지 목록(최근 순)·계보 근거·경유 창(created_at 범위)·계보 답장 가지(reply_to, 종류 무관)
+CREATE INDEX IF NOT EXISTS idx_message_created ON message(created_at);
+CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply_to IS NOT NULL;
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -118,6 +121,7 @@ CREATE TABLE IF NOT EXISTS event_log (
     source          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_log_unit ON event_log(work_unit_id, ts);
+CREATE INDEX IF NOT EXISTS idx_event_log_ts ON event_log(ts);  -- top 이벤트 탭 (최근 순)
 -- 커밋 메시지에서 본 키를 Jira 에 확인한 결과 (tickets.verify). found=0 은 티켓이 아닌 글자(UTF-8 등)
 CREATE TABLE IF NOT EXISTS ticket_check (
     key             TEXT PRIMARY KEY,
@@ -211,6 +215,8 @@ CREATE TABLE IF NOT EXISTS inbound (
     PRIMARY KEY (channel, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
+-- 계보의 채널 답장 가지 (stoner 가 보낸 글 outbound.external_id ← 사용자가 채널에서 단 답장)
+CREATE INDEX IF NOT EXISTS idx_inbound_reply_ext ON inbound(channel, reply_to_ext) WHERE reply_to_ext IS NOT NULL;
 -- 채널로 보낸 stoner 메시지 (to channel:<채널>)
 CREATE TABLE IF NOT EXISTS outbound (
     message_id      TEXT PRIMARY KEY,

@@ -1671,8 +1671,8 @@ def test_lineage_shows_who_to_whom_and_message_not_ids(db):
         _audience_tab_data(conn, now)
     title, lines = top.lineage_lines(conn, "rep00009")
     body = text(lines)
-    assert top.t("사용자") + " (telegram) → dispatcher" in body
-    assert "dispatcher → TUI 설계 작업" in body and "TUI 설계 작업 → dispatcher" in body
+    assert top.t("사용자") + "→dispatcher" in body
+    assert "dispatcher→TUI 설계 작업" in body and "TUI 설계 작업→dispatcher" in body
     assert "설계 부탁" in body and "문서 완료" in body
     assert "#hof00009" not in body and "#rep00009" not in body and "#req00009" not in body
     assert "#" not in title
@@ -1681,3 +1681,48 @@ def test_lineage_shows_who_to_whom_and_message_not_ids(db):
         "req00009", "hof00009", "rep00009"}
     items = {it.ref: it.text for it in top.message_items(conn, now, 50)}
     assert "TUI 설계 작업 → dispatcher" in items["rep00009"]
+
+
+def test_lineage_lines_are_compact_and_leave_room_for_the_message(db):
+    """계보 줄은 '누가→누구 메시지' 만: 간선은 글자 하나(맨 위 범례), 따옴표·시각·종류 없음, 메시지는 화면 끝까지."""
+    conn, _ = db
+    now = time.time()
+    long_body = "긴 답장 " + "가나다라마바사 " * 12 + "끝부분"
+    with conn:
+        _audience_tab_data(conn, now)
+        conn.execute("UPDATE message SET body = ? WHERE id = 'rep00009'", (long_body,))
+    _, lines = top.lineage_lines(conn, "rep00009")
+    rows = {line.ref: line.text for line in lines if isinstance(line, top.Item) and line.kind == "message"}
+    root = rows["req00009"]
+    assert root.startswith(top.t("사용자") + "→dispatcher tui 대상자별로")  # 뿌리 줄은 가지 그림 없이 바로
+    assert rows["hof00009"].endswith("↳ dispatcher→TUI 설계 작업 설계 부탁")
+    assert rows["rep00009"].endswith("↩ ▶TUI 설계 작업→dispatcher " + " ".join(long_body.split()))  # 40자에서 안 자름
+    for line_text in rows.values():
+        assert '"' not in line_text and ":" not in line_text and "handoff" not in line_text
+    # 채널 원문이 뿌리 메시지와 같은 말이면 출처 줄을 따로 두지 않음 (같은 말을 두 번 보이지 않음)
+    assert text(lines).count("tui 대상자별로") == 1
+    legend = lines[0]
+    assert isinstance(legend, str) and "↳" + top.t("근거") in legend and "↩" + top.t("답") in legend
+    assert "┄" not in legend  # 트리에 없는 간선은 범례에도 없음
+    # 누가→누구는 색 칸으로 메시지와 갈림
+    hof = next(line for line in lines if isinstance(line, top.Item) and line.ref == "hof00009")
+    assert ("dispatcher→TUI 설계 작업", "accent") in hof.cells and ("설계 부탁", "") in hof.cells
+    # 계보를 열면 커서는 범례가 아니라 처음 연 노드(▶) 줄
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("lineage", "rep00009")
+    assert "▶" in app.detail[1][app.dcursor].text and app.detail[1][app.dcursor].ref == "rep00009"
+
+
+def test_lineage_keeps_terminal_origin_line(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('tp000001', 'sess-1', '이거 해 줘', ?)",
+                     (now - 40,))
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, state, created_at, expires_at) "
+                     "VALUES ('hof00010', 'handoff', 'sess-1', 'session', 'sess-2', '부탁', '[\"#tp000001\"]', 'open', ?, ?)",
+                     (now - 30, now + 3600))
+    _, lines = top.lineage_lines(conn, "hof00010")
+    assert any(top.t("사용자 터미널") in str(getattr(line, "text", line)) and "이거 해 줘" in str(getattr(line, "text", line))
+               for line in lines)
