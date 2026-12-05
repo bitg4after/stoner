@@ -1,81 +1,137 @@
-"""#244 후속: handoff 를 수락만 하고 턴을 끝내지 않게, 깨우기 알림뿐 아니라 받은 메시지를 읽는 모든 화면
-(hook 주입 본문·stoner inbox·MCP inbox Python/Rust)과 감시기 재깨우기 알림에도 'accepted 면 이번 턴에 바로 시작' 안내."""
+"""#244 후속 (#151 리뷰 반영): handoff 를 수락만 하고 턴을 끝내지 않게, 받은 메시지를 읽는 화면(hook 주입 본문·stoner inbox·
+MCP inbox Python/Rust)과 최초·반복 깨우기 알림에 안내를 붙임.
+
+- 열린 handoff(submitted·accepted)는 모두 ack(accepted·declined) 안내
+- '수락했으면 이번 턴에 바로 시작' 은 착수할 수 있는 handoff 에만, 메시지 ID 를 밝혀서:
+  확인된 dispatcher 의 배정(mailbox.assignment_mark) 또는 사용자가 채널로 직접 보낸 요청(from external:<채널>).
+  일반 에이전트의 handoff 는 참고 정보이므로 착수 안내 없음.
+- 반복 깨우기 알림의 총수·handoff 수·배정 수는 감시기가 깨울 대상으로 고른 같은 메시지에서 셈.
+
+단언은 문구 일부를 글자로 적어 둠 (번역 키가 없을 때 KeyError 가 아니라 출력 단언에서 실패하게). 키 존재는 따로 검사.
+"""
 import time
 
 import pytest
 
-from stoner import adapters, hook, mailbox, shared, store, watchdog
-from tests.test_assignment_fencing_cli import mcp, native_mcp, run
+from stoner import adapters, mailbox, shared, watchdog
+from tests.test_assignment_fencing_cli import native_mcp
+from tests.test_dispatcher_assignment_notice import (  # noqa: F401 (fixture)
+    T, cli_inbox, codex_notice, conn, delivered, mcp_inbox, send, wt,
+)
 
-WORK = "11111111-2222-3333-4444-555555555555"
-DISP = "99999999-8888-7777-6666-555555555555"
-
-
-@pytest.fixture(autouse=True)
-def work_session(monkeypatch):
-    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
-    hook.handle("codex", {"session_id": WORK, "hook_event_name": "SessionStart", "cwd": "/tmp"}, time.time() - 10)
-
-
-def guide(en=False) -> str:
-    entry = shared.STRINGS["mailbox.handoff_start"]
-    return entry["en"] if en else shared.text("mailbox.handoff_start")
+START_KO = "이번 턴에서 바로 작업을 시작"
+START_EN = "start the work in this same turn"
+ACK_VIEW = "맡을지 정해"                       # 읽는 화면의 ack 안내
+ACK_WAKE = "ack 상태 accepted 또는 declined"  # 깨우기 알림의 ack 안내
 
 
-def deliver(conn, kind: str, now: float) -> str:
+def start_line(text: str) -> str | None:
+    return next((line for line in text.splitlines() if START_KO in line or START_EN in line), None)
+
+
+def test_translation_keys_exist():
+    for key in ("mailbox.handoff_ack", "mailbox.handoff_start"):
+        assert {"ko", "en"} <= set(shared.STRINGS[key]), key
+    assert "{ids}" in shared.STRINGS["mailbox.handoff_start"]["ko"]
+    assert "{ids}" in shared.STRINGS["mailbox.handoff_start"]["en"]
+
+
+# ---------- 읽는 화면: hook 주입 · stoner inbox · MCP inbox ----------
+
+def views(conn, monkeypatch, capsys) -> dict[str, str]:
+    """hook 주입이 먼저 (그때 전달 처리됨 → 그 뒤 CLI·MCP inbox 에 보임)."""
+    return {"hook": "\n".join(delivered(conn)), "cli": cli_inbox(monkeypatch, capsys, "w1"), "mcp": mcp_inbox("w1")}
+
+
+def test_views_unmarked_handoff_gets_ack_only(conn, monkeypatch, capsys):
+    send(conn, "w2", "w1")  # 일반 에이전트의 handoff
+    for name, text in views(conn, monkeypatch, capsys).items():
+        assert ACK_VIEW in text and start_line(text) is None, (name, text)
+
+
+def test_views_dispatcher_handoff_gets_start_line_naming_it(conn, monkeypatch, capsys):
+    other = send(conn, "w2", "w1")
+    mid = send(conn, "disp", "w1")
+    for name, text in views(conn, monkeypatch, capsys).items():
+        line = start_line(text)
+        assert ACK_VIEW in text and line and f"#{mid}" in line and f"#{other}" not in line, (name, text)
+
+
+def test_views_marked_event_with_unmarked_handoff_gets_no_start_line(conn, monkeypatch, capsys):
+    send(conn, "disp", "w1", kind="event", body="이어서")  # 배정 표시는 event 에만
+    send(conn, "w2", "w1")
+    for name, text in views(conn, monkeypatch, capsys).items():
+        assert ACK_VIEW in text and start_line(text) is None, (name, text)
+
+
+def test_views_user_channel_request_gets_start_line(conn, monkeypatch, capsys):
+    mid = send(conn, "external:slack", "w1", external_ok=True)
+    for name, text in views(conn, monkeypatch, capsys).items():
+        line = start_line(text)
+        assert line and f"#{mid}" in line, (name, text)
+
+
+def test_views_finished_handoff_gets_nothing(conn, monkeypatch, capsys):
+    mid = send(conn, "disp", "w1")
     with conn:
-        mid = mailbox.send(conn, kind=kind, sender=DISP, to_type="session", to_value=WORK, body="일해 줘", now=now)
-        mailbox.mark_delivered(conn, [mid], WORK, "test", now)
-    return mid
+        mailbox.ack(conn, mid, "w1", T - 20, state="completed")
+    for name, text in views(conn, monkeypatch, capsys).items():
+        assert ACK_VIEW not in text and start_line(text) is None, (name, text)
 
 
-def received(conn) -> list[mailbox.Message]:
-    return [m for m, *_ in mailbox.inbox(conn, WORK)]
+@pytest.mark.parametrize("sender,starts", [("w2", False), ("disp", True)])
+def test_native_mcp_inbox_matches(conn, native_dir, tmp_path, sender, starts):
+    send(conn, "disp", "w1", kind="event", body="이어서", deliver=True)
+    mid = send(conn, sender, "w1", deliver=True)
+    [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": "w1"}))
+    assert "decide whether to take it" in out, out
+    line = start_line(out)
+    assert (line is not None and f"#{mid}" in line) if starts else line is None, out
 
 
-def test_render_adds_start_guide_only_for_open_handoffs():
-    conn = store.connect()
-    now = time.time()
-    deliver(conn, "event", now)
-    assert guide() not in mailbox.render(received(conn), conn)
-    hid = deliver(conn, "handoff", now + 1)
-    assert guide() in mailbox.render(received(conn), conn)
+# ---------- 깨우기 알림: 최초(codex queue) · 반복(watchdog) ----------
+
+CASES = {
+    "unmarked": [("w2", "handoff")],
+    "verified": [("disp", "handoff")],
+    "mixed": [("disp", "event"), ("w2", "handoff")],
+}
+
+
+def seed(conn, case, to="x1"):
+    for sender, kind in CASES[case]:
+        send(conn, sender, to, kind=kind, priority="wake")
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_first_wake_notice(conn, codex_notice, case):  # noqa: F811
+    seed(conn, case)
+    text = codex_notice()
+    assert ACK_WAKE in text
+    assert (START_KO in text) == (case == "verified"), text
+
+
+def rewake(conn, monkeypatch) -> str:
+    notices = []
+    monkeypatch.setattr(adapters, "codex_queue", lambda sid, text, cwd=None: notices.append(text) or True)
+    ids = [mid for mid, _ in watchdog.undelivered(conn, time.time())["x1"]]
+    s = watchdog.Session("x1", "codex", None, None, None, T, None, None, None, None)
+    assert watchdog.wake(conn, s, ids, True)
+    return notices[0]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_rewake_notice(conn, monkeypatch, case):
+    seed(conn, case)
+    text = rewake(conn, monkeypatch)
+    assert ACK_WAKE in text
+    assert (START_KO in text) == (case == "verified"), text
+
+
+def test_rewake_counts_only_the_messages_it_wakes_for(conn, monkeypatch):
+    """리뷰 #151 필수 2: 세션 직접 주소 wake event 1건 + broadcast handoff 1건 → 재깨우기 대상은 event 1건뿐."""
+    send(conn, "w2", "x1", kind="event", body="깨워", priority="wake")
     with conn:
-        mailbox.ack(conn, hid, WORK, now + 2, state="accepted")
-    assert guide() in mailbox.render(received(conn), conn)  # 수락 뒤에도 (이번 턴에 시작해야 함)
-    with conn:
-        mailbox.ack(conn, hid, WORK, now + 3, state="completed")
-    assert guide() not in mailbox.render(received(conn), conn)
-
-
-def test_cli_and_mcp_inbox_carry_start_guide(monkeypatch, capsys):
-    conn = store.connect()
-    now = time.time()
-    deliver(conn, "event", now)
-    code, out = run(monkeypatch, capsys, WORK, "inbox")
-    assert code == 0 and guide() not in out, out
-    assert guide() not in mcp("inbox", session=WORK)
-    deliver(conn, "handoff", now + 1)
-    code, out = run(monkeypatch, capsys, WORK, "inbox")
-    assert code == 0 and out.rstrip().endswith(guide()), out
-    assert mcp("inbox", session=WORK).endswith(guide())
-
-
-def test_native_mcp_inbox_carries_start_guide(native_dir, tmp_path):
-    conn = store.connect()
-    now = time.time()
-    deliver(conn, "event", now)
-    deliver(conn, "handoff", now + 1)
-    [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": WORK}))
-    assert out.endswith(guide(en=True)), out
-
-
-def test_watchdog_rewake_notice_keeps_handoff_wording():
-    """감시기 재깨우기(_notice)도 handoff 수를 넘겨 ack·착수 안내가 빠지지 않음 (첫 깨우기 pending_notice 와 같게)."""
-    conn = store.connect()
-    now = time.time()
-    with conn:
-        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="일해 줘", now=now)
-    pending = [m for m in mailbox.pending_for(conn, WORK, now + 1) if mailbox.wake_eligible(m)]
-    assert watchdog._notice(conn, WORK, 1) == adapters.pending_notice(conn, WORK, pending)
-    assert "이번 턴에서 바로 작업을 시작" in watchdog._notice(conn, WORK, 1)
+        mailbox.send(conn, kind="handoff", sender="w2", to_type="broadcast", to_value=None, body="모두", now=T - 50)
+    text = rewake(conn, monkeypatch)
+    assert "새 메시지 1건" in text and ACK_WAKE not in text and START_KO not in text, text

@@ -205,9 +205,9 @@ def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
     """리뷰 #131 권장 1: watchdog 이 쉬는 Codex 를 다시 깨우는 codex queue 알림도 pending 을 보고 배정 문구를 씀."""
     notices = []
     monkeypatch.setattr(adapters, "codex_queue", lambda sid, text, cwd=None: notices.append(text) or True)
-    send(conn, "disp", "x1")
+    mid = send(conn, "disp", "x1")
     s = watchdog.Session("x1", "codex", None, None, None, T, None, None, None, None)
-    assert watchdog.wake(conn, s, 1, True)
+    assert watchdog.wake(conn, s, [mid], True)  # 깨울 대상으로 고른 메시지 ID (#151 리뷰: 개수는 이 집합에서 셈)
     assert mark() in notices[0] and REFERENCE_ONLY not in notices[0]
 
 

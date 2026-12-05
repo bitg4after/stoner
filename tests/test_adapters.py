@@ -400,7 +400,10 @@ def test_codex_accept_turn_end_no_idle_notice(db, case):
 
 
 def test_handoff_notice_says_start_work_after_accepting(monkeypatch):
+    """착수 안내는 착수할 수 있는 handoff(확인된 dispatcher 배정·사용자 채널 요청)가 있을 때만 (#151 리뷰 필수 1)."""
     monkeypatch.setenv("STONER_LANG", "ko")
-    assert "accepted 로 맡았으면 이번 턴에서 바로 작업을 시작" in adapters.herdr_notice("x1", 1, 1)
+    assert "accepted 로 맡았으면 이번 턴에서 바로 작업을 시작" in adapters.herdr_notice("x1", 1, 1, startable=1)
+    assert "이번 턴에서 바로 작업을 시작" not in adapters.herdr_notice("x1", 1, 1)
     monkeypatch.setenv("STONER_LANG", "en")
-    assert "If you accept, start the work in this same turn" in adapters.herdr_notice("x1", 1, 1)
+    assert "start the work in this same turn" in adapters.herdr_notice("x1", 1, 1, startable=1)
+    assert "start the work in this same turn" not in adapters.herdr_notice("x1", 1, 1)
