@@ -1732,11 +1732,14 @@ mod tests {
         for c in ["bash -c 'cat x'", "sh -c \"cat x\"", "/bin/zsh -c 'ls'", "ksh -c x", "dash -c x", "bash -lc 'ls'",
                   "bash --norc -o pipefail -c 'ls'", "env X=1 bash -c ls", "\"bash\" -c ls", "b\\ash -c ls",
                   "find . -exec sh -c 'ls' \\;", "eval 'cat x'", "eval cat x", "echo `eval x`", "echo $(eval x)",
-                  "(sh -c ls)", "ls && eval x", "bash -c $'cat \\x41'"] {
+                  "(sh -c ls)", "ls && eval x", "bash -c $'cat \\x41'",
+                  // #156 리뷰: 값을 받는 옵션 뒤 `-c`, 표준 입력·`<(…)` 로 셸에 넣기
+                  "bash --rcfile /dev/null -c x", "echo x | sh", "echo x |bash -s", "cat a | /bin/zsh", "bash <<< x",
+                  "<<< x bash", "sh -s <<<x", "source <(echo x)", ". <(echo x)", "bash <(echo x)", "bash < <(echo x)"] {
             assert!(nested_shell(c), "{c:?}");
         }
         for c in ["cat bash.txt", "git status", "ls -c", "echo evaluate", "bash script.sh", "zsh", "grep -n sh x",
-                  "cat medieval.txt"] {
+                  "cat medieval.txt", "echo hi | grep sh", "cat <<< x", "diff <(ls a) <(ls b)", "ls | shuf"] {
             assert!(!nested_shell(c), "{c:?}");
         }
     }
@@ -1763,6 +1766,12 @@ mod tests {
         let mut small = Walk::new(100, 30);
         assert!(small.subdirs(&cwd, false).is_some() && small.subdirs(&cwd, false).is_some());
         assert_eq!(small.subdirs(&cwd, false), None); // 낱말 셋이 함께 본 폴더 36 > 30
+        // 판정 전체 마감 시간 (guard.MAX_GUARD_SECONDS 와 같게): 지나면 None → Python 에 넘김 (#156 리뷰)
+        assert_eq!(MAX_GUARD_SECS, 3);
+        let mut late = Walk::new(100, 1_000);
+        late.deadline = std::time::Instant::now();
+        assert_eq!(late.subdirs(&cwd, false), None);
+        assert_eq!(glob_expand("w*", &tmp.to_string_lossy(), 100, &mut Listing::new(), &mut late), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
