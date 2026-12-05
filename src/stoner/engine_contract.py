@@ -187,7 +187,13 @@ def phase(r: Receipt | None) -> str:
     return "occurred"
 
 
-RECEIPT_FROM = frozenset({"in_flight", "unknown", "occurred"})  # report receipt 로 acknowledged 가 될 수 있는 상태
+RECEIPT_FROM = frozenset({"in_flight", "unknown", "occurred"})
+
+
+def _open(r: Receipt, reflected: bool) -> bool:
+    """끝나지 않은 요청: 효과를 모르거나, 확인된 wake 인데 우편함 반영이 안 됨."""
+    return phase(r) in ("in_flight", "unknown") or (
+        r.operation == "wake" and r.effect == "occurred" and r.outcome in ("delivered", "acknowledged") and not reflected)  # report receipt 로 acknowledged 가 될 수 있는 상태
 
 
 # ---------- 어댑터가 쓰는 예외 ----------
@@ -273,6 +279,14 @@ class StaleTarget(Exception):
     """우편함에 반영하려는 순간 대상·epoch 가 바뀜."""
 
 
+class _Replay(Exception):
+    """쓰기 트랜잭션 안에서 보니 같은 이벤트가 이미 기록됨."""
+
+    def __init__(self, seen):
+        super().__init__("replay")
+        self.seen = seen
+
+
 # ---------- 원장 ----------
 
 def _blank() -> dict:
@@ -287,7 +301,8 @@ class MemoryLedger(dict):
         self._meta: dict[tuple, dict] = {}
         self._events: dict[tuple, tuple[tuple, Receipt]] = {}
 
-    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None) -> bool:
+    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None,
+              envelope: dict | None = None) -> bool:
         """어댑터를 부르기 전의 예약. 기록이 없거나 효과 없음이 확인된 기록일 때만 성공."""
         prior = self.get(key)
         if prior is not None and prior.effect != "none":
@@ -329,7 +344,7 @@ class MemoryLedger(dict):
     def event(self, ekey) -> tuple[tuple, Receipt] | None:
         return self._events.get(ekey)
 
-    def put_event(self, ekey, binding: tuple, receipt: Receipt) -> None:
+    def put_event(self, ekey, binding: tuple, receipt: Receipt, commit: bool = True) -> None:
         self._events.setdefault(ekey, (binding, receipt))
 
 
@@ -375,7 +390,8 @@ class DbLedger(MutableMapping):
     def __len__(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM engine_receipt").fetchone()[0]
 
-    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None) -> bool:
+    def claim(self, key, provisional: Receipt, messages: list[str], fingerprint: str | None = None, route=None,
+              envelope: dict | None = None) -> bool:
         with self.conn:
             self._begin()
             row = self._row(key)
@@ -383,12 +399,15 @@ class DbLedger(MutableMapping):
                 return False
             self.conn.execute(
                 "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, route, "
-                "reflected, fallback, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?) "
+                "reflected, fallback, session_id, envelope, notified, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 0, ?) "
                 "ON CONFLICT (adapter, operation, request_id) DO UPDATE SET receipt = excluded.receipt, "
                 "messages = excluded.messages, fingerprint = excluded.fingerprint, route = excluded.route, "
-                "reflected = 0, fallback = 0, updated_at = excluded.updated_at",
+                "reflected = 0, fallback = 0, session_id = excluded.session_id, envelope = excluded.envelope, "
+                "notified = 0, updated_at = excluded.updated_at",
                 (*key, json.dumps(provisional.to_dict()), json.dumps(list(messages)), fingerprint,
-                 json.dumps(route) if route is not None else None, time.time()))
+                 json.dumps(route) if route is not None else None, provisional.session,
+                 json.dumps(envelope) if envelope is not None else None, time.time()))
         return True
 
     def messages(self, key) -> list[str]:
@@ -428,8 +447,9 @@ class DbLedger(MutableMapping):
                 return True
             self.conn.execute(
                 "INSERT INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, "
-                "reflected, fallback, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?)",
-                (*key, json.dumps(receipt.to_dict()), json.dumps(list(messages)), fingerprint, time.time()))
+                "reflected, fallback, session_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+                (*key, json.dumps(receipt.to_dict()), json.dumps(list(messages)), fingerprint, receipt.session,
+                 time.time()))
         return True
 
     def event(self, ekey) -> tuple[tuple, Receipt] | None:
@@ -437,11 +457,44 @@ class DbLedger(MutableMapping):
                                 "WHERE adapter = ? AND event_id = ?", tuple(ekey)).fetchone()
         return ((row[0], row[1], row[2]), _load(row[3])) if row else None
 
-    def put_event(self, ekey, binding: tuple, receipt: Receipt) -> None:
+    def put_event(self, ekey, binding: tuple, receipt: Receipt, commit: bool = True) -> None:
+        """commit=False: 부른 쪽의 쓰기 트랜잭션 안에서 (ACK 와 함께 커밋·되돌림)."""
+        sql = ("INSERT OR IGNORE INTO engine_event (adapter, event_id, session_id, message_id, state, receipt, at) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?)")
+        values = (*ekey, *binding, json.dumps(receipt.to_dict()), time.time())
+        if not commit:
+            self.conn.execute(sql, values)
+            return
         with self.conn:
-            self.conn.execute("INSERT OR IGNORE INTO engine_event (adapter, event_id, session_id, message_id, state, "
-                              "receipt, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                              (*ekey, *binding, json.dumps(receipt.to_dict()), time.time()))
+            self.conn.execute(sql, values)
+
+    def unresolved(self, session: str) -> list[tuple[tuple, Receipt, dict | None, bool]]:
+        """이 세션의 끝나지 않은 요청: 효과를 모르거나(진행 중 예약·timeout) 전달은 확인됐는데 우편함 반영이 안 된 것.
+        (키, receipt, 봉투, dispatcher 에 알렸는지). 전달 방식·메시지 묶음·설정과 무관하게 찾음."""
+        out = []
+        for a, o, rid, text, reflected, envelope, notified in self.conn.execute(
+                "SELECT adapter, operation, request_id, receipt, reflected, envelope, notified FROM engine_receipt "
+                "WHERE session_id = ? ORDER BY updated_at", (session,)).fetchall():
+            r = _load(text)
+            if _open(r, bool(reflected)):
+                out.append(((a, o, rid), r, json.loads(envelope) if envelope else None, bool(notified)))
+        return out
+
+    def mark_notified(self, key) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE engine_receipt SET notified = 1 WHERE adapter = ? AND operation = ? "
+                              "AND request_id = ?", tuple(key))
+
+    def prune(self, before: float) -> None:
+        """보관 기간이 지난 끝난 기록만 지움 (끝나지 않은 요청은 남김 — 복구에 필요)."""
+        old = self.conn.execute("SELECT adapter, operation, request_id, receipt, reflected FROM engine_receipt "
+                                "WHERE updated_at < ?", (before,)).fetchall()
+        done = [(a, o, rid) for a, o, rid, text, reflected in old if not _open(_load(text), bool(reflected))]
+        with self.conn:
+            self.conn.executemany("DELETE FROM engine_receipt WHERE adapter = ? AND operation = ? AND request_id = ?",
+                                  done)
+            self.conn.execute("DELETE FROM engine_event WHERE at < ?", (before,))
+            self.conn.execute("DELETE FROM engine_route WHERE decided_at < ?", (before,))
 
 
 # ---------- core ----------
@@ -576,7 +629,9 @@ class Core:
         if route is not None and (route.get("adapter", adapter_id) != adapter_id
                                   or route.get("adapter_version") != decl.get("adapter_version")):
             return fail("permanent_failure", "route_mismatch")
-        supported = self._status(decl, REQUIRED[env.operation]) == "supported"
+        # 경로가 바뀌었어도 제출 때 승인된 요구 능력으로 다시 판정 (route["required"])
+        needed = {REQUIRED[env.operation], *((route or {}).get("required") or [])}
+        supported = all(self._status(decl, c) == "supported" for c in needed)
         key = (adapter_id, env.operation, env.request_id)
         while True:
             r = self._send_once(adapter, adapter_id, env, key, fail, supported, route)
@@ -601,7 +656,7 @@ class Core:
                     if isinstance(step, Receipt):
                         return step
                     if step == "call" and not self.ledger.claim(key, self._pending(adapter_id, env), _messages(env),
-                                                                env.fingerprint(), route):
+                                                                env.fingerprint(), route, env.to_dict()):
                         continue  # 다른 연결이 먼저 예약함: 그 기록으로 다시 판정
                     finished = threading.Event()
                     self._inflight[key] = (env, finished, me)
@@ -780,12 +835,13 @@ class Core:
             ekey, binding = (adapter_id, eid), (session, mid, state)
             with self._lock(("event",) + ekey):
                 seen = self.ledger.event(ekey)
-                if seen is not None:  # 같은 이벤트 ID: 같은 수신·메시지·상태면 기록 그대로 (우편함은 다시 쓰지 않음)
-                    return seen[1] if tuple(seen[0]) == binding else fail("permanent_failure", "request_conflict")
-                done = self._message_receipt(adapter_id, session, event, mid, eid, fail)
-                if done.outcome == "acknowledged":
-                    self.ledger.put_event(ekey, binding, done)
-                return done
+                if seen is None:
+                    try:
+                        return self._message_receipt(adapter_id, session, event, mid, eid, fail, ekey, binding)
+                    except _Replay as replay:  # 다른 연결이 같은 이벤트를 먼저 기록함 (그 트랜잭션은 되돌림)
+                        seen = replay.seen
+                # 같은 이벤트 ID: 같은 수신·메시지·상태면 기록 그대로 (우편함은 다시 쓰지 않음)
+                return seen[1] if tuple(seen[0]) == binding else fail("permanent_failure", "request_conflict")
         return self._receipt(adapter_id, "report", rid, session, "acknowledged", epoch=epoch, task=task,
                              effect="occurred", evidence=event.get("evidence"))
 
@@ -810,6 +866,9 @@ class Core:
             return fail("permanent_failure", "unknown_request")
         state = phase(prior)
         if state == "acknowledged":
+            if prior.operation == "resume" and prior.resulting_session is None and reported:
+                prior = replace(prior, resulting_session=reported)  # 처음 receipt 에 없던 이어진 세션을 채움
+                self.ledger[key] = prior
             return self._reflect(key, prior)  # 같은 receipt 를 다시 보냄
         if state == "stale":
             return fail("stale_target", "stale_target")
@@ -824,12 +883,30 @@ class Core:
         self.ledger[key] = done
         return self._reflect(key, done)  # accepted·timeout 뒤의 수신 확인도 우편함에 반영
 
-    def _message_receipt(self, adapter_id: str, session: str, event: dict, mid: str, eid: str, fail) -> Receipt:
+    def _message_receipt(self, adapter_id: str, session: str, event: dict, mid: str, eid: str, fail, ekey,
+                         binding) -> Receipt:
+        """ACK 와 이벤트 기록: 이벤트 확인·ACK 갱신·이벤트 저장을 sink 의 한 쓰기 트랜잭션에서 (MailboxSink).
+        다른 연결이 같은 이벤트를 동시에 보내도 한 번만 적용됨."""
         if self.sink is None:
             return fail("permanent_failure", "unknown_request")
         from stoner import assignment
+        done = self._receipt(adapter_id, "report", eid, session, "acknowledged", epoch=event.get("epoch"),
+                             task=event.get("task"), effect="occurred", evidence=event.get("evidence"))
+
+        def before() -> None:  # 쓰기 잠금을 잡은 뒤 다시 확인
+            seen = self.ledger.event(ekey)
+            if seen is not None:
+                raise _Replay(seen)
+
+        def after() -> None:
+            self.ledger.put_event(ekey, binding, done, commit=False)
+
+        atomic = getattr(self.sink, "atomic_events", False)
         try:
-            self.sink.acked(mid, session, event.get("state"), self.clock())
+            if atomic:
+                self.sink.acked(mid, session, event.get("state"), self.clock(), before=before, after=after)
+            else:
+                self.sink.acked(mid, session, event.get("state"), self.clock())
         except NotRecipient:
             return fail("permanent_failure", "not_recipient")
         except OutOfOrder:
@@ -838,8 +915,9 @@ class Core:
             return fail("stale_target", "stale_target")
         except ValueError:  # 모르는 상태
             return fail("permanent_failure", "malformed")
-        return self._receipt(adapter_id, "report", eid, session, "acknowledged", epoch=event.get("epoch"),
-                             task=event.get("task"), effect="occurred", evidence=event.get("evidence"))
+        if not atomic:
+            self.ledger.put_event(ekey, binding, done)
+        return done
 
 
 # ---------- 참조 fake 어댑터 ----------
@@ -924,27 +1002,48 @@ def _recipient(conn: sqlite3.Connection, message_id: str, session: str) -> tuple
 
 
 class MailboxSink:
-    """전달·ACK 를 기존 우편함 기록으로 (mark_delivered·ack 의 epoch 확인·할 일 갱신을 그대로 씀)."""
+    """전달·ACK 를 기존 우편함 기록으로 (mark_delivered·ack 의 epoch 확인·할 일 갱신을 그대로 씀).
+    assignments: 메시지 ID → (task, epoch). 전달 표시 때 메시지마다 그 배정이 아직 이 세션의 지금 배정인지 다시 확인."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    atomic_events = True  # acked(before=, after=): 이벤트 확인·ACK·이벤트 저장을 한 트랜잭션에서
+
+    def __init__(self, conn: sqlite3.Connection, assignments: dict | None = None):
         self.conn = conn
+        self.assignments = dict(assignments or {})
+
+    def _assigned(self, session: str, message_ids: list[str]) -> bool:
+        from stoner import assignment
+        me = store.resolve_session(self.conn, session)
+        for mid in message_ids:
+            if mid not in self.assignments:
+                continue
+            task, epoch = self.assignments[mid]
+            latest = assignment.latest(self.conn, task)
+            if not latest or latest[0] != epoch or latest[3] is not None \
+                    or store.resolve_session(self.conn, latest[1]) != me:
+                return False
+        return True
 
     def delivered(self, session: str, message_ids: list[str], adapter: str, now: float,
                   current: Callable[[], bool] | None = None) -> None:
-        """대상 재확인과 전달 표시를 한 쓰기 트랜잭션에서 (확인 뒤 재배정되는 틈이 없게)."""
+        """대상·메시지별 배정 재확인과 전달 표시를 한 쓰기 트랜잭션에서 (확인 뒤 재배정되는 틈이 없게)."""
         from stoner import assignment
         with self.conn:
             assignment.begin(self.conn)
-            if current is not None and not current():
+            if (current is not None and not current()) or not self._assigned(session, message_ids):
                 raise StaleTarget(session)
             mailbox.mark_delivered(self.conn, message_ids, session, adapter, now)
 
-    def acked(self, message_id: str, session: str, state: str | None, now: float) -> None:
+    def acked(self, message_id: str, session: str, state: str | None, now: float,
+              before: Callable[[], None] | None = None, after: Callable[[], None] | None = None) -> None:
         """상태 확인과 ACK 갱신을 한 쓰기 트랜잭션에서 (assignment.begin 으로 먼저 쓰기 잠금):
-        확인 뒤 다른 연결이 완료를 기록하고 이 ACK 가 그걸 되돌리는 틈이 없게. 거절하면 아무것도 안 바뀜."""
+        확인 뒤 다른 연결이 완료를 기록하고 이 ACK 가 그걸 되돌리는 틈이 없게. 거절하면 아무것도 안 바뀜.
+        before·after 는 같은 트랜잭션 안 (이벤트 중복 확인·이벤트 저장)."""
         from stoner import assignment
         with self.conn:
             assignment.begin(self.conn)
+            if before is not None:
+                before()
             got = _recipient(self.conn, message_id, session)
             if got is None:
                 raise NotRecipient(message_id)
@@ -953,6 +1052,8 @@ class MailboxSink:
                     and (current in FINISHED or STATE_RANK[state] < STATE_RANK[current]):
                 raise OutOfOrder(message_id)  # 끝난 일을 다시 열거나 working 을 accepted 로 되돌리지 않음
             mailbox.ack(self.conn, message_id, session, now, state)
+            if after is not None:
+                after()
 
 
 # ---------- shadow: 기존 경로의 순수 해석·렌더링 ----------
@@ -990,8 +1091,15 @@ SETTINGS = {key: ("off", f"{key}: off(기본: 기존 {transport} 경로) | on(�
 _EN = {help_: f"{key}: off (default: legacy {transport} path) | on (deliver through the engine contract and record "
               "receipts; needs terminal approval)"
        for (transport, key), (_, help_) in zip(TARGETS.items(), SETTINGS.values())}
+_EN["L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는지 알 수 없어 다시 보내지 않습니다 "
+    "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 세션의 새 알림도 기다립니다."] = (
+    "L4 delivery unconfirmed: it is unknown whether {transport} accepted the notice for {session}, so it is not resent "
+    "(request {rid}). It closes on its own once the mailbox records the delivery (hook delivery etc.); until then new "
+    "notices to this session wait too.")
 t = i18n.translator(_EN)
-RECONCILE_GRACE = 300.0  # 끝을 모르는 legacy 전송 예약을 효과 없음으로 볼 때까지의 초 (알림 문구는 같아 다시 보내도 같은 뜻)
+RETENTION = 14 * 86400  # 끝난 receipt·이벤트·제출 경로 기록을 남기는 기간 (끝나지 않은 요청은 기간과 무관하게 남김)
+PRUNE_EVERY = 3600.0
+_pruned_at: dict[str, float] = {}
 
 
 def enabled_targets(conn: sqlite3.Connection) -> set[str]:
@@ -1004,21 +1112,60 @@ def enabled_targets(conn: sqlite3.Connection) -> set[str]:
     return on
 
 
-def push_request_id(session: str, message_ids: list[str], attempt: int = 0, *, prefix: str = "push") -> str:
-    """push 한 번의 전달 요청 ID: 수신 세션과 메시지 묶음으로 고정 (재시작해도 같은 ID). legacy 로 넘긴 뒤의 다음 시도는 #n."""
-    digest = hashlib.sha256("\n".join(sorted(message_ids)).encode()).hexdigest()[:16]
-    base = f"{prefix}:{session}:{digest}"
+def prune(conn: sqlite3.Connection, now: float) -> None:
+    """보관 기간이 지난 끝난 기록을 한 시간에 한 번 정리 (DB 파일마다)."""
+    db = str(store.db_path())
+    if now - _pruned_at.get(db, 0.0) < PRUNE_EVERY:
+        return
+    _pruned_at[db] = now
+    DbLedger(conn).prune(now - RETENTION)
+
+
+def push_request_id(session: str, message_ids: list[str], attempt: int = 0, *, prefix: str = "push",
+                    assignments: dict | None = None) -> str:
+    """push 한 번의 전달 요청 ID: 수신 세션·메시지 묶음·메시지별 배정으로 고정 (재시작해도 같은 ID).
+    legacy 로 넘긴 뒤의 다음 시도는 #n."""
+    text = "\n".join(sorted(message_ids))
+    if assignments:
+        text += "\n" + json.dumps(sorted((m, list(a)) for m, a in assignments.items()))
+    base = f"{prefix}:{session}:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
     return base if attempt == 0 else f"{base}#{attempt}"
+
+
+def message_assignments(conn: sqlite3.Connection, session: str, message_ids: list[str]) -> dict[str, tuple[int, int]]:
+    """할 일에 묶인 handoff 의 지금 배정 (task, epoch) — 이 세션이 맡은 열린 배정만."""
+    from stoner import assignment
+    me = store.resolve_session(conn, session)
+    out = {}
+    for mid in message_ids:
+        row = conn.execute("SELECT id FROM task WHERE handoff_id = ? ORDER BY id DESC LIMIT 1", (mid,)).fetchone()
+        latest = assignment.latest(conn, row[0]) if row else None
+        if latest and latest[3] is None and store.resolve_session(conn, latest[1]) == me:
+            out[mid] = (row[0], latest[0])
+    return out
+
+
+def submitted_route(conn: sqlite3.Connection, session: str, message_ids: list[str]) -> tuple[list[str], list[dict]]:
+    """보낼 때 M8 이 판정한 요구 능력(합집합)과 메시지별 경로 (engine_capabilities.record_plan)."""
+    required, routes = set(), []
+    for mid in message_ids:
+        row = conn.execute("SELECT transport, adapter_version, required FROM engine_route "
+                           "WHERE message_id = ? AND session_id = ?", (mid, session)).fetchone()
+        if row:
+            required.update(json.loads(row[2]))
+            routes.append({"message": mid, "transport": row[0], "adapter_version": row[1]})
+    return sorted(required), routes
 
 
 class LegacyTransport:
     """기존 전달 방식(codex queue·cmux·herdr)을 계약 어댑터로 감쌈. identity 는 전달 방식 이름이라 delivery 기록의
-    adapter 칸과 메시지 ID 가 기존과 같음. 선언은 M8 이 판정할 때 쓰는 engine_capabilities.declaration 그대로."""
+    adapter 칸과 메시지 ID 가 기존과 같음. 선언은 M8 이 판정할 때 쓰는 engine_capabilities.declaration 그대로.
+    perform(notice) → ok · not_run(보내지 못함: 효과 없음 확인) · unknown(보낸 뒤 응답을 잃음: 효과 모름)."""
 
-    def __init__(self, conn, transport: str, engine: str, session: str, perform: Callable[[str], bool], notice: str,
-                 ledger: DbLedger, now: float):
+    def __init__(self, conn, transport: str, engine: str, session: str, perform: Callable[[str], str] | None,
+                 notice: str, ledger: DbLedger):
         self.identity, self.engine, self.session = transport, engine, session
-        self.conn, self._perform, self._notice, self._ledger, self._now = conn, perform, notice, ledger, now
+        self.conn, self._perform, self._notice, self._ledger = conn, perform, notice, ledger
 
     def sessions(self) -> set[str]:
         return {self.session}
@@ -1027,48 +1174,116 @@ class LegacyTransport:
         return engine_capabilities.declaration(self.engine, self.identity)
 
     def wake(self, env: Envelope) -> dict:
-        if not self._perform(self._notice):
-            raise Disconnected("none")  # 기존 경로도 실패를 효과 없음으로 보고 다음 방식으로 넘어감
-        return {"outcome": "delivered", "evidence": self.identity}
+        if self._perform is None:  # 복구 중: 새로 보내지 않음
+            raise Disconnected("unknown")
+        outcome = self._perform(self._notice)
+        if outcome == "ok":
+            return {"outcome": "delivered", "evidence": self.identity}
+        if outcome == "not_run":
+            raise Disconnected("none")  # 보내기 전에 실패 (실행 파일 없음 등): 다음 방식으로 넘겨도 됨
+        raise Disconnected("unknown")  # 보낸 뒤 실패·타임아웃: 받는 쪽이 접수했을 수 있음
 
     def reconcile(self, operation: str, request_id: str) -> str:
-        """전달 기록이 있으면 occurred. 없고 예약이 RECONCILE_GRACE 보다 오래됐으면 none(끝나지 않은 채 죽은 시도로 봄),
-        그 전이면 unknown (다른 프로세스가 아직 보내는 중일 수 있음)."""
-        key = (self.identity, operation, request_id)
-        ids = self._ledger.messages(key)
+        """전달 기록(hook 주입 등 다른 경로 포함)이 메시지 전부에 있으면 occurred, 아니면 unknown.
+        받는 쪽에 접수 조회·중복 제거 키가 없으므로 시간이 지났다는 것만으로 none 이라 하지 않음."""
+        ids = self._ledger.messages((self.identity, operation, request_id))
         if ids:
             got = self.conn.execute(
                 f"SELECT COUNT(DISTINCT message_id) FROM delivery WHERE session_id = ? AND message_id IN "
                 f"({','.join('?' * len(ids))})", (self.session, *ids)).fetchone()[0]
             if got == len(set(ids)):
                 return "occurred"
-        prior = self._ledger.get(key)
-        if prior is not None and prior.at is not None and self._now - prior.at >= RECONCILE_GRACE:
-            return "none"
         return "unknown"
 
 
+def _core(conn, ledger: DbLedger, now: float, assignments: dict | None) -> Core:
+    return Core(db_targets(conn), clock=lambda: now, sink=MailboxSink(conn, assignments), ledger=ledger)
+
+
+def _notify_unresolved(conn, ledger: DbLedger, key, session: str) -> None:
+    """확인할 수 없는 전달을 dispatcher 에 한 번 알림 (요청마다). 사람이 확인·복구할 수 있게."""
+    ledger.mark_notified(key)
+    disp = mailbox._dispatcher(conn)
+    if not disp:
+        return
+    body = t("L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는지 알 수 없어 다시 보내지 않습니다 "
+             "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 세션의 새 알림도 기다립니다.",
+             session=session[:8], transport=key[0], rid=key[2])
+    with conn:
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=time.time(),
+                     subject="engine-contract-unresolved " + key[2], body=body)
+
+
+def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> str | None:
+    """이 세션에 끝나지 않은 계약 요청이 있으면 설정·메시지 묶음·경로와 무관하게 그 요청(같은 전달 방식·request ID·봉투)
+    의 복구만 함: 재조회(새로 보내지 않음), 확인된 전달의 우편함 반영. 남아 있으면 "wait", 없으면 None."""
+    ledger = DbLedger(conn)
+    open_ = ledger.unresolved(session)
+    if not open_:
+        return None
+    engine = engine_capabilities._engine(agent)
+    waiting = False
+    for key, _receipt, envelope, notified in open_:
+        if envelope is None:
+            waiting = True
+            continue
+        env = Envelope.from_dict(envelope)
+        core = _core(conn, ledger, now, {m: tuple(a) for m, a in (env.ref.get("assignments") or {}).items()})
+        core.register(LegacyTransport(conn, key[0], engine, session, None, "", ledger))
+        r = core.send(key[0], env)
+        if Core._confirmed_wake(r) and ledger.is_reflected(key):
+            if key[0] == "codex-queue":
+                with conn:
+                    adapters.stop_waiter(conn, session)
+            continue
+        if not _open(ledger.get(key), ledger.is_reflected(key)):
+            continue  # stale_target 등으로 끝남
+        waiting = True
+        if phase(ledger.get(key)) in ("in_flight", "unknown") and not notified:
+            _notify_unresolved(conn, ledger, key, session)
+    return "wait" if waiting else None
+
+
 def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
-            perform: Callable[[str], bool]) -> str:
-    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로. "delivered"(우편함 반영까지) · "fallback"(효과 없음 확인,
-    이 호출자가 legacy 다음 방식을 맡음) · "wait"(효과 모름·대상 바뀜·다른 호출자가 맡음 — 다음 차례에 맞춰 봄)."""
+            perform: Callable[[str], str]) -> str:
+    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로 (recover 가 끝나지 않은 요청이 없다고 본 세션만).
+    "delivered"(우편함 반영까지 끝남) · "fallback"(효과 없음 확인, 이 호출자가 legacy 다음 방식을 맡음) ·
+    "legacy"(M8 이 이 방식의 능력을 인정하지 않음 — 이 방식을 기존 코드로) ·
+    "wait"(효과 모름·우편함 반영 실패·대상 바뀜·다른 호출자가 맡음 — 다음 차례에 recover 가 이어 감)."""
     ids = [m.id for m in pending]
     engine = engine_capabilities._engine(agent)
-    decl = engine_capabilities.declaration(engine, transport)  # M8 send_plan 과 같은 선언 (제출 시점의 경로)
-    if Core._status(decl, REQUIRED["wake"]) != "supported":
-        return "fallback"  # M8 이 이 방식으로 깨울 수 없다고 봄: 기존 경로 그대로 (요청을 만들지 않음)
+    decl = engine_capabilities.declaration(engine, transport)  # M8 send_plan 이 쓰는 선언
+    required, submitted = submitted_route(conn, session, ids)
+    if any(Core._status(decl, c) != "supported" for c in {REQUIRED["wake"], *required}):
+        return "legacy"  # M8 이 이 방식으로 할 수 없다고 봄: 요청을 만들지 않고 기존 코드 그대로
+    assignments = message_assignments(conn, session, ids)
+    tasks = {a for a in assignments.values()}
+    task, epoch = next(iter(tasks)) if len(tasks) == 1 else (None, None)
     ledger = DbLedger(conn)
+
+    def rid(n: int) -> str:
+        return push_request_id(session, ids, n, assignments=assignments)
+
     attempt = 0
-    while ledger.fallback_claimed((transport, "wake", push_request_id(session, ids, attempt))):
+    while ledger.fallback_claimed((transport, "wake", rid(attempt))):
         attempt += 1  # legacy 로 넘긴 요청은 끝: 다음 차례는 새 시도 (요청마다 legacy 는 최대 한 번)
-    env = Envelope(contract=CONTRACT, request_id=push_request_id(session, ids, attempt), operation="wake",
-                   session=session, ref={"messages": ids})
-    core = Core(db_targets(conn), clock=lambda: now, sink=MailboxSink(conn), ledger=ledger)
+    ref = {"messages": ids}
+    if assignments:
+        ref["assignments"] = {m: list(a) for m, a in assignments.items()}
+    env = Envelope(contract=CONTRACT, request_id=rid(attempt), operation="wake", session=session, ref=ref,
+                   task=task, epoch=epoch)
+    core = _core(conn, ledger, now, assignments)
     notice = adapters.pending_notice(conn, session, pending)
-    core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger, now))
-    route = {"adapter": transport, "adapter_version": decl["adapter_version"], "declaration": decl["version"]}
+    core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger))
+    route = {"adapter": transport, "adapter_version": decl["adapter_version"], "declaration": decl["version"],
+             "required": required, "submitted": submitted,
+             "rejudged": any(s["transport"] != transport or s["adapter_version"] != decl["adapter_version"]
+                             for s in submitted)}
     r = core.send(transport, env, route=route)
+    key = (transport, "wake", env.request_id)
     if Core._confirmed_wake(r):
+        if not ledger.is_reflected(key):
+            return "wait"  # 접수는 됐지만 우편함 반영 실패: 완료 표시·대기자 해제는 반영 뒤 (recover)
         if transport == "codex-queue":
             with conn:
                 adapters.stop_waiter(conn, session)

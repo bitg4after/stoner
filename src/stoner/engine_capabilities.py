@@ -186,6 +186,17 @@ def refusal(plan: dict) -> str | None:
     return problem(plan) + " · " + alternatives_line(plan) + f" (capability_routing={plan['enforcement']['mode']})"
 
 
+def record_plan(conn, message_id: str, plan: dict) -> None:
+    """보낸 메시지에 대해 판정한 수신자별 경로·요구 능력을 남김 (CLI·MCP 가 저장 직후 재판정한 plan).
+    L4 가 실행할 때 같은 요구 능력으로 다시 판정하고, 제출 때 경로와 함께 receipt 의 근거로 씀."""
+    now = time.time()
+    conn.executemany(
+        "INSERT OR REPLACE INTO engine_route (message_id, session_id, transport, adapter_version, required, decided_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [(message_id, r["session_id"], r["transport"], r["adapter_version"], json.dumps(sorted(plan["required"])), now)
+         for r in plan["recipients"]])
+
+
 def warning_line(plan: dict) -> str:
     return t("경고: {problem} · {alts}", problem=problem(plan), alts=alternatives_line(plan))
 

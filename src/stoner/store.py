@@ -617,7 +617,8 @@ CREATE TABLE IF NOT EXISTS launch_intent (
 );
 -- L4 요청 원장 (engine_contract.DbLedger). 키 (어댑터, 연산, request ID) 하나에 한 줄: 어댑터를 부르기 전에 예약
 -- (receipt 가 timeout·unknown·in_flight) → 결과로 바꿈. messages: wake 의 메시지 ID JSON, fingerprint: 같은 요청인지,
--- route: M8 이 판정한 어댑터·버전, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음
+-- route: M8 이 판정한 어댑터·버전·요구 능력, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음,
+-- session_id·envelope: 복구할 때 같은 봉투로 이어 가려고 (설정·경로가 바뀌어도), notified: 미확정을 dispatcher 에 알림
 CREATE TABLE IF NOT EXISTS engine_receipt (
     adapter         TEXT NOT NULL,
     operation       TEXT NOT NULL,
@@ -628,8 +629,22 @@ CREATE TABLE IF NOT EXISTS engine_receipt (
     route           TEXT,
     reflected       INTEGER NOT NULL DEFAULT 0,
     fallback        INTEGER NOT NULL DEFAULT 0,
+    session_id      TEXT,
+    envelope        TEXT,
+    notified        INTEGER NOT NULL DEFAULT 0,
     updated_at      REAL NOT NULL,
     PRIMARY KEY (adapter, operation, request_id)
+);
+CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);
+-- M8 이 보낼 때 판정한 수신자별 경로 (send --require·MCP require). L4 가 실행할 때 이 요구 능력으로 다시 판정하고 근거로 남김
+CREATE TABLE IF NOT EXISTS engine_route (
+    message_id      TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    transport       TEXT,
+    adapter_version TEXT,
+    required        TEXT NOT NULL,
+    decided_at      REAL NOT NULL,
+    PRIMARY KEY (message_id, session_id)
 );
 -- L4 report receipt 이벤트 (중복 제거). 이벤트 ID 는 수신 세션·메시지·상태에 묶임
 CREATE TABLE IF NOT EXISTS engine_event (

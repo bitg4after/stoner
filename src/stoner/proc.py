@@ -57,3 +57,17 @@ def run(args: list[str], timeout: int = 60, env: dict[str, str] | None = None, c
     if check and result.returncode != 0:
         return None
     return result.stdout
+
+
+def run_outcome(args: list[str], timeout: int = 60, env: dict[str, str] | None = None) -> str:
+    """보낸 명령의 결과를 구분 (L4 계약 경로): ok(0 으로 끝남) · not_run(시작 못 함 — 실행 파일 없음 등, 효과 없음 확인) ·
+    unknown(시작은 됐지만 실패·타임아웃·신호로 끝남 — 받는 쪽이 이미 접수했을 수 있음)."""
+    tool = args[0].rsplit("/", 1)[-1] if args else ""
+    with timing.measure(f"proc_{tool}" if tool in _TIMED_TOOLS else "proc_other"):
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except OSError:
+            return "not_run"
+    return "ok" if result.returncode == 0 else "unknown"

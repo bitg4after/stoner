@@ -177,19 +177,33 @@ def test_config_set_validates_the_value(monkeypatch, capsys):
 
 @pytest.fixture
 def legacy(monkeypatch, tmp_path):
+    yield from legacy_world(monkeypatch, tmp_path)
+
+
+def legacy_world(monkeypatch, tmp_path):
+    """Two live Codex sessions with transport commands recorded (shared with test_engine_contract_pr170)."""
     monkeypatch.setenv("STONER_LANG", "en")
     monkeypatch.setattr(adapters, "codex_cli", lambda: "/fixture/codex")
     monkeypatch.setattr(adapters, "cmux_cli", lambda: "/fixture/cmux")
     monkeypatch.setattr(store, "_alive", lambda pid: pid == 4242)
     surfaces = {}
     monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: surfaces.get("surface"))
-    calls, outcome = [], {"ok": True}
+    # ok: legacy run 결과. contract: 계약 경로의 run_outcome 결과 (ok · not_run · unknown)
+    calls, outcome = [], {"ok": True, "contract": "ok"}
 
     def run(argv, **kw):
         calls.append(argv)
         return "ok" if outcome["ok"] else None
 
+    def run_outcome(argv, **kw):
+        calls.append(argv)
+        hook = outcome.get("during")
+        if hook:
+            hook()
+        return outcome["contract"]
+
     monkeypatch.setattr(adapters, "run", run)
+    monkeypatch.setattr(adapters, "run_outcome", run_outcome)
     conn = store.connect()
     now = time.time()
     with conn:
@@ -246,11 +260,11 @@ def test_codex_queue_on_delivers_through_the_contract_with_the_same_effect(legac
     assert conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = ?", (QUEUE,)).fetchone() == (None,)
 
 
-def test_codex_queue_failure_falls_back_to_the_legacy_next_route(legacy):
+def test_codex_queue_that_could_not_start_falls_back_to_the_legacy_next_route(legacy):
     conn, calls, outcome, _ = legacy
     _turn_on(conn, "codex-queue")
     _handoff(conn, QUEUE)
-    outcome["ok"] = False  # codex queue fails: no effect, so the legacy fallback (herdr) may run
+    outcome["ok"], outcome["contract"] = False, "not_run"  # never sent: no effect, so the legacy fallback may run
     herdr = {QUEUE: {"pane_id": "p1", "agent_status": "idle"}}
     with conn:
         adapters.push(conn, time.time(), herdr=herdr)
@@ -258,23 +272,6 @@ def test_codex_queue_failure_falls_back_to_the_legacy_next_route(legacy):
     stored = json.loads(conn.execute("SELECT receipt FROM engine_receipt").fetchone()[0])
     assert (stored["outcome"], stored["effect"]) == ("retryable_failure", "none")
     assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == []  # herdr ran, then failed too
-
-
-def test_ambiguous_request_waits_for_reconcile_instead_of_sending_twice(legacy, monkeypatch):
-    conn, calls, _, _ = legacy
-    _turn_on(conn, "codex-queue")
-    mid = _handoff(conn, QUEUE)
-    now = time.time()
-    key = ("codex-queue", "wake", ec.push_request_id(QUEUE, [mid]))
-    pending = ec.Receipt(adapter="codex-queue", operation="wake", request_id=key[2], session=QUEUE,
-                         outcome="timeout", effect="unknown", error="in_flight", at=now)
-    assert ec.DbLedger(conn).claim(key, pending, [mid])  # another process died inside codex queue
-    with conn:
-        adapters.push(conn, now + 1, herdr={})
-    assert calls == []  # not resent, and no legacy fallback while the effect is unknown
-    with conn:
-        adapters.push(conn, now + ec.RECONCILE_GRACE + 1, herdr={})
-    assert len(calls) == 1 and conn.execute("SELECT adapter FROM delivery").fetchall() == [("codex-queue",)]
 
 
 def test_turning_a_target_off_never_redelivers_a_completed_request(legacy):

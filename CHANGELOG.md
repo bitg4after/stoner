@@ -7,6 +7,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - L4 phase 2: the engine contract can now deliver for one transport at a time. The settings are `engine_contract_codex_queue`, `engine_contract_cmux_message` and `engine_contract_herdr_prompt`, all `off` by default. `on` takes effect only after terminal approval, the M4 path. With everything off, `adapters.push` is unchanged and writes no receipt. Receipts are now stored in the database (new `engine_receipt` and `engine_event` tables, created on upgrade), so after a restart the same request returns its record instead of sending again. Delivery rows keep the legacy adapter names and message IDs. Fallback to the legacy next route happens only for an allowed reason with no effect, and one caller takes it per request. Ambiguous requests wait to be reconciled. Turning a target off replays nothing.
+- L4 PR #170 review (seven fixes):
+  - Elapsed time no longer counts as "no effect". An unconfirmed request is never resent. It closes when delivery rows appear (for example from hook delivery), and the dispatcher is told once.
+  - A lost response is `unknown` and never falls back. This covers a timeout, a non-zero exit or a signal. Only a command that never started counts as no effect (`proc.run_outcome`).
+  - An unfinished request blocks new sends to its session until it is recovered under its own transport, request ID and envelope (`engine_contract.recover`). This holds even after new mail, a route change or turning the target off.
+  - "Delivered" and the Codex waiter release come only after the mailbox write. A failed write retries only the write.
+  - Push envelopes carry each handoff's task and epoch. The mailbox write re-checks every assignment.
+  - Sends with requirements store the M8 route per recipient (`engine_route`). Delivery judges the stored requirements again and records the submitted route.
+  - The ACK and its event record commit in one transaction, so a replayed or concurrent event applies once.
+  - A later receipt fills in a resume's session. Finished receipts, events and routes are deleted after 14 days.
 - L4 pre-activation review (nine fixes):
   - A reservation is written before every adapter call, so two processes or a restart never send twice. Retries reconcile first.
   - Fallback reasons are now an explicit list, and one caller per request takes the legacy send.

@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from stoner import i18n, mailbox, shared, store
-from stoner.proc import run
+from stoner.proc import run, run_outcome
 
 _EN = {
     "[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 {count}건 도착. "
@@ -401,6 +401,31 @@ def codex_queue(session_id: str, text: str, cwd: str | None = None) -> bool:
     return run(args, timeout=30) is not None
 
 
+# L4 계약 경로용: 같은 명령을 보내되 결과를 ok · not_run(보내지 못함) · unknown(보낸 뒤 응답을 잃음)으로 구분.
+# 기존 경로(위 함수들)는 그대로 둠 — off 면 출력·호출이 같아야 함
+
+def codex_queue_outcome(session_id: str, text: str, cwd: str | None = None) -> str:
+    exe = codex_cli()
+    if not exe:
+        return "not_run"
+    args = [exe, "queue", "--thread", session_id, "--message", text, "--resume"]
+    if cwd and os.path.isdir(cwd):
+        args += ["-C", cwd]
+    return run_outcome(args, timeout=30)
+
+
+def cmux_message_outcome(surface: str, notice: str) -> str:
+    exe = cmux_cli()
+    if not exe:
+        return "not_run"
+    return run_outcome([exe, "agent", "message", surface, "--from", "stoner", "--", notice], timeout=10,
+                       env=_cmux_env())
+
+
+def herdr_prompt_outcome(pane: str, notice: str) -> str:
+    return run_outcome(["herdr", "agent", "prompt", pane, notice], timeout=10)
+
+
 def deliver_later() -> None:
     """`stoner deliver` 를 떼어 놓고 실행 (hook 을 기다리게 하지 않음). Codex 턴이 끝날 때(Stop) 쓰는 깨우기 대기자를
     hook 이 커밋한 뒤에 push 가 보게 하려고 따로 띄움. 실패는 무시 (watchdog·다음 send 가 다시 시도)."""
@@ -538,8 +563,11 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
 
     # L4: 사람이 터미널에서 켠 전달 방식만 엔진 계약 경로로 (engine_contract.deliver). 비어 있으면 아래는 기존 경로 그대로.
     # deliver 결과: delivered(우편함 반영까지) · fallback(효과 없음 확인 → 기존 다음 방식) · wait(효과 모름 → 다음 차례에 맞춰 봄)
+    # · legacy(M8 이 이 방식의 능력을 인정하지 않음 → 요청을 만들지 않고 이 방식을 기존 코드로)
+    # 끝나지 않은 계약 요청이 있는 세션은 설정·메시지 묶음·경로와 무관하게 그 요청의 복구(재조회·우편함 반영)만 함 (recover)
     from stoner import engine_contract
     contract = engine_contract.enabled_targets(conn)
+    engine_contract.prune(conn, now)
     agents_of = {}
 
     def through(transport: str, sid: str, pending, perform) -> str:
@@ -548,21 +576,25 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
+        if engine_contract.recover(conn, sid, agent, now) == "wait":
+            results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
+            continue
         pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
         if not pending:
             continue
         agents_of[sid] = agent
         route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
         if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
+            via = "legacy"
             if "codex-queue" in contract:
-                via = through("codex-queue", sid, pending, lambda notice: codex_queue(sid, notice, cwd))
-            elif codex_queue(sid, pending_notice(conn, sid, pending), cwd):
-                with conn:
-                    mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
-                    stop_waiter(conn, sid)
-                via = "delivered"
-            else:
+                via = through("codex-queue", sid, pending, lambda notice: codex_queue_outcome(sid, notice, cwd))
+            if via == "legacy":
                 via = "fallback"
+                if codex_queue(sid, pending_notice(conn, sid, pending), cwd):
+                    with conn:
+                        mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
+                        stop_waiter(conn, sid)
+                    via = "delivered"
             if via == "delivered":
                 results.append((sid, t("codex queue 로 전달")))
                 continue
@@ -579,8 +611,11 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
             targets.append((sid, route, pending))
     rest = []
     for sid, route, pending in targets:
+        via = "legacy"
         if route.surface and "cmux-message" in contract:
-            via = through("cmux-message", sid, pending, lambda notice, surface=route.surface: cmux_message(surface, notice))
+            via = through("cmux-message", sid, pending,
+                          lambda notice, surface=route.surface: cmux_message_outcome(surface, notice))
+        if via != "legacy":
             if via == "delivered":
                 results.append((sid, t("cmux 로 알림 전달")))
             elif via == "wait":
@@ -600,9 +635,11 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
         if info.get("agent_status") != "idle":
             results.append((sid, t("{status} 상태 → 대기", status=info.get("agent_status"))))
             continue
+        via = "legacy"
         if "herdr-prompt" in contract:
-            via = through("herdr-prompt", sid, pending, lambda notice, pane=info["pane_id"]:
-                          run(["herdr", "agent", "prompt", pane, notice], timeout=10) is not None)
+            via = through("herdr-prompt", sid, pending,
+                          lambda notice, pane=info["pane_id"]: herdr_prompt_outcome(pane, notice))
+        if via != "legacy":
             results.append((sid, t("알림 전달") if via == "delivered"
                             else t("전달 확인 대기 → 다음 차례에 맞춰 봄") if via == "wait"
                             else t("herdr 입력 실패 → 대기")))
