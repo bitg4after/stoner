@@ -221,6 +221,7 @@ class _Spec:
     valued: str = ""
     text_operands: int = 0
     files_only: bool = False
+    min_paths: int = 1  # ln <원본> 처럼 목적지를 생략하면 현재 폴더에 이름을 지어 씀 → 목적지를 적은 형식만 (#160 리뷰)
 
 
 # 허용 목록 (리뷰 #152 r3): 피연산자 의미를 아는 명령·옵션만. 모르는 명령·감싸는 명령(env·sudo·command…)·모르는 옵션·
@@ -233,9 +234,9 @@ _SPECS = {
     "wc": _Spec("clmw"),
     "rm": _Spec("dfiIPvWx"),
     "rmdir": _Spec("pv"),
-    "mv": _Spec("fhinv", files_only=True),
-    "cp": _Spec("cfHilLnPpsvXx", files_only=True),
-    "ln": _Spec("fFhinsv", files_only=True),
+    "mv": _Spec("fhinv", files_only=True, min_paths=2),
+    "cp": _Spec("cfHilLnPpsvXx", files_only=True, min_paths=2),
+    "ln": _Spec("fFhinsv", files_only=True, min_paths=2),
     "touch": _Spec("achm"),
     "mkdir": _Spec("pv", "m"),
     "chmod": _Spec("fhHLPv", text_operands=1),
@@ -276,7 +277,7 @@ def _paths(c) -> list | None:
                         return None
             else:
                 operands.append((a, q, spec.files_only))
-        if len(operands) <= spec.text_operands or any(o[0] == "-" for o in operands):
+        if len(operands) < spec.text_operands + spec.min_paths or any(o[0] == "-" for o in operands):
             return None
         paths = operands[spec.text_operands:]
     else:
