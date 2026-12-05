@@ -178,3 +178,27 @@ def test_a_later_import_uses_the_same_grace_and_liveness_for_codex(monkeypatch):
         assert caught(conn, "codex") == [("orphan:t:u:0", "expired")]
     finally:
         conn.close()
+
+
+def test_a_managed_turn_registers_while_running_and_leaves_nothing_behind(tmp_path, capsys, monkeypatch):
+    from tests.test_codex_telegram import test_private_stdio_process_routes_a_mock_telegram_click as stdio
+
+    seen = []
+    real = codex_telegram.mark_producer
+
+    def spy(approvals, running):
+        real(approvals, running)
+        conn = store.connect()
+        try:
+            seen.append((running, approval.producer_alive(conn, approvals.instance)))
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(codex_telegram, "mark_producer", spy)
+    stdio(tmp_path, capsys)  # the existing mock App Server + Telegram flow
+    assert seen == [(True, True), (False, False)]
+    conn = store.connect()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM setting WHERE key LIKE 'codex_producer:%'").fetchone() == (0,)
+    finally:
+        conn.close()

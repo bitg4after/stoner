@@ -244,7 +244,10 @@ def sync(conn: sqlite3.Connection, now: float, kind: str | None = None, ids=None
 
     n = sum(_apply(conn, item, now, mark(item["source_kind"])) for item in _source_items(conn, kind, ids))
     if kind in (None, CODEX):
-        n += _expire_codex(conn, now, mark(CODEX), ids)
+        if origin == "import":  # the same rule as listen's reconcile: grace, and never a live producer's card
+            n += _expire_codex(conn, now - CODEX_GRACE, mark(CODEX), ids, spare=live_producers(conn))
+        else:
+            n += _expire_codex(conn, now, mark(CODEX), ids)
     return n
 
 
@@ -262,24 +265,83 @@ def reconcile(conn: sqlite3.Connection, now: float) -> int:
     only appends what the dual-write missed, marked 'sync'. Commit is the caller's. Returns transitions appended."""
     n = 0
     for kind, table in ((RUN, "user_run"), (OPERATION, "operation_request")):
-        ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} WHERE created_at > ?", (now - CATCH_UP_WINDOW,))]
-        if ids:
+        try:  # a failed read skips only this source, never the others
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} WHERE created_at > ?",
+                                              (now - CATCH_UP_WINDOW,))]
+        except sqlite3.Error:
+            continue
+        if ids:  # recent rows only (a few hundred at most), well under SQLite's bound-variable limit
             n += catch_up(conn, kind, ids, now)
-    n += _guarded(conn, "approval_catch_up_codex", lambda: _expire_codex(conn, now - CODEX_GRACE, "sync"))
+    n += _guarded(conn, "approval_catch_up_codex",
+                  lambda: _expire_codex(conn, now - CODEX_GRACE, "sync", spare=live_producers(conn, prune=True)))
     return n
+
+
+# ---------- codex producer liveness (#143 review) ----------
+# A running bridge registers its instance (the prefix of its source IDs) with its pid and removes it after close().
+# A catch-up never closes a card whose producer is still running: after Mac sleep the bridge closes its own cards at
+# the wall deadline (codex_telegram.Approvals._expired), and an orphan is only a card whose producer is gone.
+# Display only: liveness decides whether the ledger shows a card as expired, never whether anything is allowed.
+PRODUCER_KEY = "codex_producer:"
+
+
+def register_producer(conn: sqlite3.Connection, instance: str, pid: int) -> None:
+    conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (PRODUCER_KEY + instance, str(pid)))
+
+
+def unregister_producer(conn: sqlite3.Connection, instance: str) -> None:
+    conn.execute("DELETE FROM setting WHERE key = ?", (PRODUCER_KEY + instance,))
+
+
+def _pid_alive(pid: int) -> bool:
+    import os
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # exists, owned by someone else
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def producer_alive(conn: sqlite3.Connection, instance: str) -> bool:
+    return instance in live_producers(conn)
+
+
+def live_producers(conn: sqlite3.Connection, prune: bool = False) -> set[str]:
+    """Instances whose registered process is still running. prune: drop the registrations of dead ones."""
+    live, dead = set(), []
+    for key, value in conn.execute("SELECT key, value FROM setting WHERE key LIKE ?", (PRODUCER_KEY + "%",)):
+        instance = key[len(PRODUCER_KEY):]
+        try:
+            alive = _pid_alive(int(value))
+        except (TypeError, ValueError):
+            alive = False
+        (live.add(instance) if alive else dead.append(key))
+    if prune:
+        conn.executemany("DELETE FROM setting WHERE key = ?", [(k,) for k in dead])
+    return live
 
 
 _OPEN = (REQUESTED, PRESENTED)
 
 
-def _expire_codex(conn, now: float, origin: str, ids=None) -> int:
-    """A producer that died without close() leaves open codex items. Past the deadline no answer can arrive."""
+def _expire_codex(conn, now: float, origin: str, ids=None, spare=frozenset()) -> int:
+    """A producer that died without close() leaves open codex items. Past the deadline no answer can arrive.
+    spare: producer instances still running; their cards are theirs to close."""
     rows = conn.execute("SELECT id, source_id, expires_at FROM approval WHERE source_kind = ? AND state IN (?, ?) "
                         "AND expires_at IS NOT NULL AND expires_at <= ?", (CODEX, *_OPEN, now)).fetchall()
     wanted = None if ids is None else {str(i) for i in ids}
     n = 0
     for approval_id, source_id, expires in rows:
         if wanted is not None and source_id not in wanted:
+            continue
+        if source_id.split(":", 1)[0] in spare:
             continue
         conn.execute("UPDATE approval SET state = ? WHERE id = ?", (EXPIRED, approval_id))
         conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "

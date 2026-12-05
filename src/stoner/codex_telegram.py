@@ -28,6 +28,9 @@ from stoner.channels.telegram import bot
 APPROVAL = "item/commandExecution/requestApproval"
 QUESTION = "item/tool/requestUserInput"
 TTL = 120
+# While a card is open the wait wakes at least this often, so a wall-clock deadline that passed during Mac sleep
+# (the monotonic clock stops) closes the card within seconds of waking (#143 review).
+WALL_POLL = 5
 MAX_CARDS = 5
 # Ledger events kept for retry after a failed write (a turn shows at most a few cards; this only bounds memory)
 MAX_BACKLOG = 200
@@ -75,6 +78,8 @@ class Card:
     # M2b ledger event base (approval cards only): IDs, redacted subject/scope and wall-clock times. Never the token.
     ledger: dict | None = None
     decision: str | None = None  # the answer sent to the App Server, once responded
+    # Wall-clock deadline, the ledger's expires_at. The card closes at whichever deadline comes first.
+    wall_deadline: float | None = None
 
 
 COMMAND_RESULTS = {
@@ -151,12 +156,13 @@ class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
     def __init__(self, channel, user, cwd, send, clock=monotonic, note=lambda _: None, publish=None, scope_key=None,
-                 publish_final=None):
+                 publish_final=None, wall=wall_time):
         self.channel = channel
         self.user = user
         self.cwd = cwd
         self.send = send
         self.clock = clock
+        self.wall = wall
         self.note = note
         self.publish = publish
         # close() drains what is still queued with this one (a longer lock wait: the turn is over), else publish
@@ -178,13 +184,18 @@ class Approvals:
         self.responded: dict[str | int, Card] = {}
         self.seen: set[str | int] = set()
 
-    def _ledger_base(self, request_id, thread, turn, command):
-        shown = wall_time()  # wall clock: the ledger is compared with time.time(), not the monotonic card deadline
+    def _ledger_base(self, request_id, thread, turn, command, wall_deadline):
+        # wall clock: the ledger is compared with time.time(); the card closes at this same wall deadline too
+        shown = wall_deadline - TTL
         return {"source_kind": "codex", "source_id": f"{self.instance}:{thread}:{turn}:{request_id}",
                 "subject": "command",
                 "scope": approval.scope_digest(self.scope_key, self.cwd, command, ephemeral=self.scope_ephemeral),
                 "risk": None, "requested_by": thread, "created_at": shown, "shown_at": shown,
-                "expires_at": shown + TTL}
+                "expires_at": wall_deadline}
+
+    def _expired(self, card) -> bool:
+        """Past either deadline. The monotonic one stops during Mac sleep; the wall one (the ledger's) does not."""
+        return self.clock() >= card.deadline or (card.wall_deadline is not None and self.wall() >= card.wall_deadline)
 
     def _publish(self, card, state, *, decided=False):
         """Shadow write of one transition. Display only: any failure is swallowed and never blocks the source."""
@@ -246,21 +257,22 @@ class Approvals:
             self.note("Telegram could not deliver the approval card. Codex was sent a refusal.")
             self._answer(request_id, negative)
             return
-        message_id, deadline = posted
+        message_id, deadline, wall_deadline = posted
         card = Card(request_id, message_id, text, userrun.markup_of(buttons), deadline, negative, params["itemId"],
-                    ledger=self._ledger_base(request_id, thread, turn, params["command"]))
+                    ledger=self._ledger_base(request_id, thread, turn, params["command"], wall_deadline),
+                    wall_deadline=wall_deadline)
         self.pending[token] = card
         self._publish(card, "presented")
         self.note("Telegram approval card sent. Check the dedicated bot chat.")
 
     def _post(self, text, buttons):
-        deadline = self.clock() + TTL
+        deadline, wall_deadline = self.clock() + TTL, self.wall() + TTL
         try:
             message_id = self.channel.send_buttons(self.user, text, buttons, plain_text=True)
         except ChannelError:
             return None
         if message_id and re.fullmatch(rf"{self.user}:\d+", message_id):
-            return message_id, deadline
+            return message_id, deadline, wall_deadline
         return None
 
     def offer_question(self, request, thread, turn):
@@ -280,10 +292,10 @@ class Approvals:
         posted = self._post(text, buttons)
         if posted is None:
             raise _question_stop("Telegram could not deliver the question card.")
-        message_id, deadline = posted
+        message_id, deadline, wall_deadline = posted
         self.pending[token] = Card(
             request_id, message_id, text, userrun.markup_of(buttons), deadline,
-            None, params["itemId"], question_id, labels,
+            None, params["itemId"], question_id, labels, wall_deadline=wall_deadline,
         )
         self.note("Telegram question card sent. Check the dedicated bot chat.")
 
@@ -329,7 +341,7 @@ class Approvals:
             return False
         prefix, token, decision = parts
         card = self.pending.get(token)
-        if not card or self.clock() >= card.deadline:
+        if not card or self._expired(card):
             return False
         if prefix != ("cqi" if card.question_id is not None else "cas"):
             return False
@@ -399,11 +411,18 @@ class Approvals:
         self.flush_ledger()
 
     def next_deadline(self):
-        return min((card.deadline for card in self.pending.values()), default=None)
+        """On the monotonic clock the turn loop waits with: the nearest card deadline, either one, and no later than
+        WALL_POLL from now while any card is open (a wall deadline can pass during sleep without the wait noticing)."""
+        if not self.pending:
+            return None
+        now, wall = self.clock(), self.wall()
+        nearest = min(min(card.deadline, now + max(0.0, card.wall_deadline - wall))
+                      if card.wall_deadline is not None else card.deadline for card in self.pending.values())
+        return min(nearest, now + WALL_POLL)
 
     def expire(self):
         for token, card in list(self.pending.items()):
-            if self.clock() >= card.deadline:
+            if self._expired(card):
                 del self.pending[token]
                 if card.question_id is not None:
                     self._edit(card, "⌛ Question expired · turn stopped")
@@ -563,6 +582,25 @@ def record_ledger_health(approvals):
         pass
 
 
+def mark_producer(approvals, running: bool) -> None:
+    """Register this bridge (instance → pid) so listen's catch-up leaves its open cards to it, or remove it after
+    close(). A failure only means listen may close a card the bridge still holds: shadow data, never raises."""
+    import os
+    from stoner import store
+    try:
+        conn = store.connect(timeout=LEDGER_FINAL_TIMEOUT)
+        try:
+            with conn:
+                if running:
+                    approval.register_producer(conn, approvals.instance, os.getpid())
+                else:
+                    approval.unregister_producer(conn, approvals.instance)
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — shadow data must never stop the bridge
+        pass
+
+
 def ledger_scope_key():
     """This install's scope key, or None (the bridge then uses a per-connection key) if the DB is busy or broken."""
     from stoner import store
@@ -621,9 +659,11 @@ def _run_process(executable, channel, user, cwd, prompt, *, plan=False):
         Thread(target=callbacks, daemon=True).start()
         approvals = Approvals(channel, user, cwd, send, note=operator_note, publish=record_event,
                               scope_key=ledger_scope_key(), publish_final=record_event_final)
+        mark_producer(approvals, True)
         try:
-            return run_turn(approvals, prompt, read, print, plan=plan)
+            return run_turn(approvals, prompt, read, print, plan=plan)  # close()s its cards before returning
         finally:
+            mark_producer(approvals, False)
             record_ledger_health(approvals)
             stopped.set()
             if server.poll() is None:
