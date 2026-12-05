@@ -509,6 +509,82 @@ def test_round_queries_do_not_grow_with_healthy_assignments(conn):
     assert many <= few + 5, (few, many)
 
 
+# ---------------------------------------------------------------- review #164 round 2
+
+def test_activity_arriving_during_the_round_keeps_the_epoch(conn, monkeypatch):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)  # woken, reached
+    clock.run(RESUME + 10)        # the answer window has passed
+    original = lease_failover._rows
+
+    def rows_then_hook(c):
+        out = original(c)
+        other = store.connect()
+        with other:  # a hook on another connection, right after the round read its rows
+            other.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (clock.wall, WORK))
+        other.close()
+        return out
+    monkeypatch.setattr(lease_failover, "_rows", rows_then_hook)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+
+
+def test_partial_process_list_with_a_live_pid_keeps_the_owner(conn):
+    import os
+    tid, _ = assigned(conn)
+    enable(conn)
+    with conn:  # the worker's recorded pid is alive, but its registry file was skipped (written mid-read)
+        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), WORK))
+    clock = Clock(conn)
+    clock.run(60)
+    launched = []
+    lease_failover.check(conn, clock.wall, live=Snapshot({DISP: 1}, agents=("claude",)), wake=lambda sid: True,
+                         launch=lambda c, sid, cwd, title: launched.append(sid))
+    assert launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_codex_cmux_notice_read_next_turn_is_not_a_reached_wake(conn, monkeypatch):
+    from stoner import ingress
+    tid, _ = assigned(conn)
+    enable(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (WORK,))
+    monkeypatch.setattr(ingress, "nudge", lambda c, sid, count: "cmux")  # queued for Codex's next turn
+    clock, launched = Clock(conn), []
+    clock.run(LEASE + 60)
+
+    def round_():
+        lease_failover.check(conn, clock.wall, alive=lambda sid: True,
+                             launch=lambda c, sid, cwd, title: launched.append(sid))
+    round_()
+    clock.run(RESUME * 3)
+    round_()
+    assert launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_many_candidates_are_split_and_each_told_exactly_once(conn):
+    sids = [f"{i:08x}-2222-0000-0000-000000000000" for i in range(160)]
+    with conn:
+        for sid in sids:
+            store.insert_session(conn, sid, "claude", "1", "", "/tmp", None, NOW - 100)
+            mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=sid, body="do it",
+                         now=NOW - 50, subject=f"job {sid[:8]}")
+    tids = [r[0] for r in conn.execute("SELECT task_id FROM assignment WHERE ended_at IS NULL")]
+    assert len(tids) >= 160
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP, *sids))
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 5)
+    bodies = events_to(conn, DISP)
+    assert all(len(b) <= mailbox.BODY_LIMIT for b in bodies)
+    text = "\n".join(bodies)
+    for tid in tids:
+        assert text.count(f"#{tid} epoch 1 ") == 1, tid
+
+
 def _person_at_terminal(monkeypatch):
     import os
 
