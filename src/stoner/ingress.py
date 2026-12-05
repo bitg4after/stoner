@@ -1346,7 +1346,10 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(), name=name,
                   workspace=lanes.spawn_workspace(conn), **launch_options)
             from stoner import tabs
-            tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
+            # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음). Codex 는 예약 만료 시각도 남김:
+            # 그때까지 이어받는 세션이 없으면 기동 실패 (예약 행이 지워진 뒤에도 같은 판정, assignment._launching)
+            tabs.record_work(conn, sid, now, name,
+                             launch_expires_at=now + store.CODEX_LAUNCH_TTL if engine == "codex" else None)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
     return msg_id, report

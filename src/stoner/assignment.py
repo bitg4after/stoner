@@ -275,12 +275,15 @@ def held_live_by_other(conn: sqlite3.Connection, task_id: int, recipient: str | 
 
 def _launching(conn, session_id: str, now: float) -> bool:
     """A session stoner launched (spawned_work, tab not closed) that has no SessionStart yet. A Codex launch whose
-    reservation (codex_launch) expired was never claimed by a Codex session: it failed."""
-    reservation = conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (session_id,)).fetchone()
-    if reservation and reservation[0] < now:
+    reservation expired was never claimed by a Codex session: it failed. The expiry is read from the launch record
+    (spawned_work.launch_expires_at), which outlives the reservation row the next Codex launch purges; a live
+    reservation row (codex_launch) that already expired says the same for launches recorded before that column."""
+    work = conn.execute("SELECT launch_expires_at FROM spawned_work WHERE session_id = ? AND closed_at IS NULL",
+                        (session_id,)).fetchone()
+    if not work or (work[0] is not None and work[0] < now):
         return False
-    return conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL",
-                        (session_id,)).fetchone() is not None
+    reservation = conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (session_id,)).fetchone()
+    return not (reservation and reservation[0] < now)
 
 
 def _end(conn, task_id: int, now: float, reason: str) -> None:

@@ -498,37 +498,40 @@ def caller_session(conn) -> str | None:
 
 
 def _ancestors(pid: int, hops: int = 16) -> list[int]:
-    """pid and its parent processes, nearest first (ps; stops at init or on an error)."""
-    from stoner.proc import run
+    """pid and its parent processes, nearest first (proc.parent_of: /proc or the system ps by absolute path, never
+    the caller's PATH; stops at init or when the OS cannot say)."""
+    from stoner.proc import parent_of
     chain = [pid]
     while len(chain) <= hops:
-        out = run(["ps", "-o", "ppid=", "-p", str(chain[-1])], timeout=3)
-        try:
-            parent = int((out or "").strip())
-        except ValueError:
+        found = parent_of(chain[-1])
+        if not found or found[0] <= 1 or found[0] in chain:
             break
-        if parent <= 1 or parent in chain:
-            break
-        chain.append(parent)
+        chain.append(found[0])
     return chain
 
 
-def runs_under_session(conn, session_id: str) -> bool:
+def runs_under_session(conn, session_id: str, chain: list[int] | None = None) -> bool:
     """Is this process the agent process of `session_id` or one of its children? Unlike caller_session (an
     environment value the agent can set), a worker cannot place its commands under another session's process.
-    Unknown (no pid, an ended session, or Codex, whose sessions share one app-server process) → False."""
+    Unknown (no pid, an ended session, or Codex, whose sessions share one app-server process) → False.
+    chain: this process's lineage read beforehand (_ancestors), so the caller can read it outside a write lock."""
     row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?",
                        (store.resolve_session(conn, session_id),)).fetchone()
     if not row or row[0] == "codex" or not row[1] or row[2] is not None:
         return False
-    return row[1] in _ancestors(os.getpid())
+    return row[1] in (chain if chain is not None else _ancestors(os.getpid()))
 
 
 def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
                    new_session: bool = False) -> None:
     """Gate for `reassign` where the ledger changes (send, shared by CLI and MCP): a handoff to one session, from
-    the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise."""
-    from stoner import ingress
+    the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise.
+    The process lineage (OS calls) is read first; then the write transaction is taken and the role, the recipient
+    and the dispatcher's recorded process are read inside it, so the message and the ownership change that follow
+    in the same transaction see the same dispatcher (no other connection can swap the role in between)."""
+    from stoner import assignment, ingress
+    chain = _ancestors(os.getpid())
+    assignment.begin(conn)
     one = kind == "handoff" and to_type == "session" and bool(to_value) and (
         new_session or store.session_exists(conn, store.resolve_session(conn, to_value)))
     if not one:
@@ -536,7 +539,7 @@ def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | N
                            to=f"{to_type}:{to_value}" if to_value else to_type))
     if not ingress.is_active_dispatcher(conn, sender):
         raise ValueError(t("--reassign 은 지금 dispatcher 만: {sender} 는 현재 dispatcher 가 아님", sender=sender))
-    if not runs_under_session(conn, sender):
+    if not runs_under_session(conn, sender, chain):
         raise ValueError(t("--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지",
                            sender=sender))
 

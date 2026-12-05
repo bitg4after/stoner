@@ -93,19 +93,20 @@ def work_paths(payload: dict) -> list[Path]:
 
 
 def agent_pid(agent: str) -> int | None:
-    """hook 프로세스의 조상 중 에이전트 프로세스를 찾음 (중간에 sh 가 끼어 있음)."""
-    from stoner.proc import run
+    """hook 프로세스의 조상 중 에이전트 프로세스를 찾음 (중간에 sh 가 끼어 있음). 이 pid 는 --reassign 의 근거
+    (mailbox.runs_under_session)라서 계보는 PATH 를 따르지 않는 proc.parent_of 로 읽음."""
+    from stoner.proc import parent_of
     pid = os.getppid()
     for _ in range(6):
-        out = run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], timeout=3)
-        if not out:
+        found = parent_of(pid)
+        if not found:
             return None
-        ppid, _, comm = out.strip().partition(" ")
+        ppid, comm = found
         name = Path(comm.strip()).name
         # Claude 백그라운드 세션은 프로세스 이름이 "claude bg-spare" 처럼 바뀌어 있음
         if name == agent or name.startswith(agent + " "):
             return pid
-        pid = int(ppid)
+        pid = ppid
         if pid <= 1:
             return None
     return None

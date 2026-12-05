@@ -308,11 +308,14 @@ CREATE TABLE IF NOT EXISTS codex_launch (
 -- stoner 가 `--to new` 로 띄운 작업 세션 (tabs.py). 탭을 닫아도 되는 세션인지 볼 때 씀 (spawned_session 은 디스패처만).
 -- closed_at: stoner 가 그 탭을 닫은 시각 (spawned_session 에도 같은 열). 한 번 닫은 세션은 다시 닫지 않음 —
 -- 사용자가 claude --resume 으로 다시 열면 같은 세션 ID 라서, 그 뒤로는 사용자가 연 탭
+-- launch_expires_at: Codex 기동 예약(codex_launch)의 만료 시각. 그때까지 SessionStart 가 없으면 기동 실패 —
+-- 예약 행은 다음 Codex 기동이 지우므로 결과는 여기 남김 (assignment._launching)
 CREATE TABLE IF NOT EXISTS spawned_work (
     session_id      TEXT PRIMARY KEY,
     spawned_at      REAL NOT NULL,
     closed_at       REAL,
-    title           TEXT
+    title           TEXT,
+    launch_expires_at REAL
 );
 -- 역할을 맡은 세션 (v1: dispatcher)
 CREATE TABLE IF NOT EXISTS session_role (
@@ -640,7 +643,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("session_wait", "dispatcher_wait_since", "REAL"), ("remote_ask", "worker_wait_key", "TEXT"),
               ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
               ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
-              ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT")]
+              ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT"),
+              ("spawned_work", "launch_expires_at", "REAL")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
