@@ -619,8 +619,9 @@ CREATE TABLE IF NOT EXISTS launch_intent (
 -- (receipt 가 timeout·unknown·in_flight) → 결과로 바꿈. messages: wake 의 메시지 ID JSON, fingerprint: 같은 요청인지,
 -- route: M8 이 판정한 어댑터·버전·요구 능력, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음,
 -- session_id·envelope: 복구할 때 같은 봉투로 이어 가려고 (설정·경로가 바뀌어도), notified: 미확정을 dispatcher 에 알림
--- fallback_owner·fallback_until: legacy 다음 경로를 맡은 호출자("pid:토큰")와 점유 만료. 그 호출이 끝날 때까지 다른 호출이 같은
--- 메시지를 다시 맡지 못하게 (호출이 끝나면 풀고, 프로세스가 죽었거나 만료되면 무시)
+-- fallback_owner·fallback_until·fallback_state: legacy 다음 경로를 맡은 호출자("pid:토큰")·점유 만료·상태.
+-- claimed(맡음, 다음 경로 전) → sending(다음 경로 실행 직전에 자기 토큰으로 바꿈) → done(전달·계약 요청으로 넘김) ·
+-- void(실행 못 함 확인 또는 만료·죽은 프로세스의 claimed 를 후임이 무효화) · unknown(실행됐을 수 있음: 다시 보내지 않음)
 CREATE TABLE IF NOT EXISTS engine_receipt (
     adapter         TEXT NOT NULL,
     operation       TEXT NOT NULL,
@@ -636,6 +637,7 @@ CREATE TABLE IF NOT EXISTS engine_receipt (
     notified        INTEGER NOT NULL DEFAULT 0,
     fallback_owner  TEXT,
     fallback_until  REAL,
+    fallback_state  TEXT,
     updated_at      REAL NOT NULL,
     PRIMARY KEY (adapter, operation, request_id)
 );
@@ -694,7 +696,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
               ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
               ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
-              ("engine_receipt", "fallback_owner", "TEXT"), ("engine_receipt", "fallback_until", "REAL")]
+              ("engine_receipt", "fallback_owner", "TEXT"), ("engine_receipt", "fallback_until", "REAL"),
+              ("engine_receipt", "fallback_state", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"

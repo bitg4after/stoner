@@ -37,7 +37,8 @@ def test_the_cmux_fallback_after_a_failed_queue_carries_only_the_unsent_messages
         with store.connect() as other:
             ec.deliver(other, "codex-queue", QUEUE, "codex", stale, time.time(),
                        lambda text: adapters.codex_queue_outcome(QUEUE, text))
-        outcome["contract"] = "not_run"  # this push's queue for B fails before running
+        # this push's queue for B fails before running; the cmux next route (recorded under the hold) succeeds
+        outcome["contract"] = {"/fixture/codex": "not_run", "/fixture/cmux": "ok"}
         return route(*args, **kw)
 
     monkeypatch.setattr(adapters, "wake_route", interleave)

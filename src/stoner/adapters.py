@@ -570,25 +570,52 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     contract = engine_contract.enabled_targets(conn)
     engine_contract.prune(conn, now)
     agents_of = {}
-    # 이 호출이 fallback 을 맡으면 다음 경로가 끝날 때(이 함수 끝)까지 그 메시지를 점유 → 겹친 호출은 같은 메시지를 다시 맡지 않음
+    # 이 호출이 fallback 을 맡으면 그 메시지 점유가 원장에 claimed 로 남음 → 겹친 호출은 같은 메시지를 다시 맡지 않음.
+    # legacy 다음 경로는 실행 직전 sending 으로 바꾸고(후임이 무효화했으면 보내지 않음) 결과를 기록함 (next_route)
     holder = engine_contract.fallback_holder()
+    handed: set[str] = set()  # 이 호출이 fallback 을 맡은 세션
 
     def through(transport: str, sid: str, pending, perform):
         """(결과, 다음 방식이 보낼 수 있는 메시지): fallback·legacy 면 계약 경로가 넘긴 메시지만 — 다른 요청이 점유했거나
         이미 전달된 메시지를 호출자가 처음 읽은 목록대로 다시 보내지 않게."""
         via, ids = engine_contract.deliver_scoped(conn, transport, sid, agents_of[sid], pending, now, perform,
                                                   holder=holder)
+        if via == "fallback":
+            handed.add(sid)
         keep = set(ids)
         return via, [m for m in pending if m.id in keep]
 
+    def next_route(sid: str, pending, transport: str, outcome_of, legacy) -> str:
+        """legacy 경로 한 번: ok · not_run · unknown · wait. fallback 을 맡지 않은 세션은 기존 코드 그대로(성공 ok, 실패
+        not_run). 맡은 세션은 실행 직전 점유를 sending 으로 바꿀 수 있을 때만 보내고, 결과(예외면 unknown)를 원장에 남김."""
+        notice = pending_notice(conn, sid, pending)
+        ids = [m.id for m in pending]
+        if sid not in handed:
+            if not legacy(notice):
+                return "not_run"
+            mailbox.mark_delivered(conn, ids, sid, transport, now)
+            return "ok"
+        if not engine_contract.begin_next(conn, holder, sid, ids):
+            return "wait"  # 점유가 만료돼 후임이 맡음: 이 호출은 보내지 않음
+        outcome = "unknown"
+        try:
+            outcome = outcome_of(notice)
+        finally:
+            if outcome == "ok":
+                with conn:
+                    mailbox.mark_delivered(conn, ids, sid, transport, now)
+            engine_contract.finish_next(conn, holder, sid, outcome)
+        return outcome
+
     try:
-        return _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_of)
+        return _push_routes(conn, rows, now, herdr_list, contract, through, next_route, holder, agents_of)
     finally:
         if contract:  # 모두 off 면 점유를 만들지 않으므로 쓰지 않음
-            engine_contract.release_fallback(conn, holder)
+            engine_contract.finalize_fallback(conn, holder)
 
 
-def _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_of) -> list[tuple[str, str]]:
+def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, holder,
+                 agents_of) -> list[tuple[str, str]]:
     """push 의 세션별 경로 실행 (codex queue → cmux → herdr)."""
     from stoner import engine_contract
     targets = []
@@ -642,11 +669,18 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_
                 results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
             else:
                 rest.append((sid, pending))
-        elif route.surface and cmux_message(route.surface, pending_notice(conn, sid, pending)):
-            mailbox.mark_delivered(conn, [m.id for m in pending], sid, "cmux-message", now)
-            results.append((sid, t("cmux 로 알림 전달")))
-        else:
+        elif not route.surface:
             rest.append((sid, pending))
+        else:
+            sent = next_route(sid, pending, "cmux-message",
+                              lambda notice, surface=route.surface: cmux_message_outcome(surface, notice),
+                              lambda notice, surface=route.surface: cmux_message(surface, notice))
+            if sent == "ok":
+                results.append((sid, t("cmux 로 알림 전달")))
+            elif sent == "not_run":
+                rest.append((sid, pending))
+            else:  # 실행됐을 수 있음(미확정) 또는 후임이 맡음: 다음 경로로 넘기지 않음
+                results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
     for sid, pending in rest:
         info = herdr_list().get(sid)
         if not info:
@@ -664,10 +698,12 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, holder, agents_
                             else t("전달 확인 대기 → 다음 차례에 맞춰 봄") if via == "wait"
                             else t("herdr 입력 실패 → 대기")))
             continue
-        ok = run(["herdr", "agent", "prompt", info["pane_id"], pending_notice(conn, sid, pending)], timeout=10) is not None
-        if ok:
-            mailbox.mark_delivered(conn, [m.id for m in pending], sid, "herdr-prompt", now)
-        results.append((sid, t("알림 전달") if ok else t("herdr 입력 실패 → 대기")))
+        sent = next_route(sid, pending, "herdr-prompt",
+                          lambda notice, pane=info["pane_id"]: herdr_prompt_outcome(pane, notice),
+                          lambda notice, pane=info["pane_id"]: run(["herdr", "agent", "prompt", pane, notice],
+                                                                   timeout=10) is not None)
+        results.append((sid, t("알림 전달") if sent == "ok" else t("herdr 입력 실패 → 대기") if sent == "not_run"
+                        else t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
     return results
 
 

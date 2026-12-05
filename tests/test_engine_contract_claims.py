@@ -93,7 +93,7 @@ def test_a_restored_trial_reservation_closes_once_the_mailbox_records_it(legacy)
 
 
 @pytest.mark.parametrize("broken", ["receipt_session", "request_id"])
-def test_an_unverifiable_trial_row_pauses_the_contract_path_and_tells_the_dispatcher_once(legacy, broken):
+def test_an_unverifiable_trial_row_holds_its_messages_and_tells_the_dispatcher_once(legacy, broken):
     conn, calls, _, _ = legacy
     _turn_on(conn, "codex-queue")
     _dispatcher(conn)
@@ -105,18 +105,18 @@ def test_an_unverifiable_trial_row_pauses_the_contract_path_and_tells_the_dispat
     conn = _upgrade(conn)
     assert conn.execute("SELECT session_id FROM engine_receipt").fetchall() == [(None,)]
 
-    _handoff(conn, QUEUE)
+    b = _handoff(conn, QUEUE)
     for _ in range(2):
         with conn:
-            results = adapters.push(conn, time.time(), herdr={})
-        assert results == [(QUEUE, "delivery unconfirmed → reconciled next round")]
-    assert calls == []
+            adapters.push(conn, time.time(), herdr={})
+    assert [c[0] for c in calls] == ["/fixture/codex"]  # B goes ahead; A is never announced again
+    assert conn.execute("SELECT message_id FROM delivery").fetchall() == [(b,)]
     assert len(_notices(conn)) == 1 and "cannot be verified" in _notices(conn)[0][0]
+    assert a in ec.recover(conn, QUEUE, "codex", time.time())
 
-    with conn:  # once A is delivered (hook), the pause lifts on its own
+    with conn:  # once A is delivered (hook), the hold lifts on its own
         mailbox.mark_delivered(conn, [a], QUEUE, "hook", time.time())
-        adapters.push(conn, time.time(), herdr={})
-    assert [c[0] for c in calls] == ["/fixture/codex"]
+    assert ec.recover(conn, QUEUE, "codex", time.time()) == set()
 
 
 def test_an_unverifiable_trial_row_for_another_session_does_not_pause_this_one(legacy):
@@ -151,7 +151,7 @@ def test_an_overlapping_push_waits_while_another_caller_runs_the_fallback(legacy
         result = route(*args, **kw)
         if args[0] == QUEUE and kw.get("queue") is False:  # between the fallback claim and the cmux send
             monkeypatch.setattr(adapters, "wake_route", route)
-            outcome["contract"] = second_queue
+            outcome["contract"] = {"/fixture/codex": second_queue, "/fixture/cmux": "ok"}
             with store.connect() as other:
                 overlapped.extend(adapters.push(other, time.time(), herdr={}))
         return result
@@ -163,7 +163,7 @@ def test_an_overlapping_push_waits_while_another_caller_runs_the_fallback(legacy
     assert overlapped == [(QUEUE, "delivery unconfirmed → reconciled next round")]
     assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == [(mid, "cmux-message")]
     assert conn.execute("SELECT COUNT(*) FROM engine_receipt").fetchone()[0] == 1  # no #1 request
-    assert conn.execute("SELECT fallback, fallback_owner FROM engine_receipt").fetchall() == [(1, None)]  # released
+    assert conn.execute("SELECT fallback, fallback_state FROM engine_receipt").fetchall() == [(1, "done")]
 
 
 def test_a_failed_fallback_is_released_so_the_next_round_retries(legacy):
@@ -215,8 +215,9 @@ def test_a_live_hold_blocks_other_callers_but_not_its_holder(legacy):
                           until=now + ec.FALLBACK_LEASE)
     assert ledger.held(QUEUE, now) == {mid} and ledger.held(QUEUE, now, me) == set()
     assert ec.recover(conn, QUEUE, "codex", now) == {mid}
-    ec.release_fallback(conn, me)
+    ec.finalize_fallback(conn, me)  # the push ended without starting a next route: void, the next round retries
     assert ledger.held(QUEUE, now) == set()
+    assert conn.execute("SELECT fallback_state FROM engine_receipt").fetchall() == [("void",)]
 
 
 def test_off_never_writes_a_hold(legacy):
