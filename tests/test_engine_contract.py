@@ -31,7 +31,7 @@ class Targets:
     def __init__(self):
         self.current = {T: (T, 1), O: (O, 1)}
 
-    def __call__(self, session):
+    def __call__(self, session, task=None):
         return self.current.get(session)
 
 
@@ -44,9 +44,9 @@ def world():
     return core, fake, token, targets
 
 
-def env(op, rid="r1", session=T, epoch=1, deadline=None, contract=ec.CONTRACT):
+def env(op, rid="r1", session=T, epoch=1, deadline=None, contract=ec.CONTRACT, task=1):
     return ec.Envelope(contract=contract, request_id=rid, operation=op, session=session, epoch=epoch,
-                       deadline=deadline, ref=REFS.get(op, {}))
+                       deadline=deadline, ref=REFS.get(op, {}), task=task if epoch is not None else None)
 
 
 # ---------- fixtures ----------
@@ -78,7 +78,8 @@ def test_contract_names_four_operations_and_eight_outcomes():
 def test_envelope_round_trips_and_carries_no_command_or_credential():
     e = env("wake", deadline=2000.0)
     assert ec.Envelope.from_dict(e.to_dict()) == e
-    assert set(e.to_dict()) == {"contract", "request_id", "operation", "session", "epoch", "deadline", "ref"}
+    assert set(e.to_dict()) == {"contract", "request_id", "operation", "session", "task", "epoch", "deadline",
+                                "ref"}
 
 
 # ---------- conformance, per operation ----------
@@ -111,7 +112,7 @@ def test_late_receipt_after_timeout_is_reconciled_before_retry(world, op):
     assert (r.outcome, r.effect, r.error) == ("timeout", "unknown", "deadline")
     assert not core.may_fallback(r)  # ambiguous: legacy fallback only when no effect is certified
     late = core.report("fake/1", token, T, {"contract": ec.CONTRACT, "type": "receipt", "operation": op,
-                                            "request_id": "slow", "epoch": 1, "evidence": "shown at 10:00"})
+                                            "request_id": "slow", "task": 1, "epoch": 1, "evidence": "shown at 10:00"})
     assert late.outcome == "acknowledged"
     retry = core.send("fake/1", env(op, rid="slow"))
     assert (retry.outcome, retry.late) == ("acknowledged", True)
@@ -128,7 +129,7 @@ def test_timeout_without_receipt_asks_adapter_to_reconcile(world, answer, outcom
     fake.script[("wake", "slow")] = ec.DeadlineExceeded()
     core.send("fake/1", env("wake", rid="slow"))
     fake.script.pop(("wake", "slow"))
-    fake.reconciled["slow"] = answer
+    fake.reconciled[("wake", "slow")] = answer
     assert core.send("fake/1", env("wake", rid="slow")).outcome == outcome
     assert len(fake.calls) == calls
 
@@ -182,7 +183,7 @@ def test_late_receipt_for_an_old_epoch_is_not_recorded(world):
     core.send("fake/1", env("wake", rid="slow"))
     targets.current[T] = (T, 2)
     late = core.report("fake/1", token, T, {"contract": ec.CONTRACT, "type": "receipt", "operation": "wake",
-                                            "request_id": "slow", "epoch": 1})
+                                            "request_id": "slow", "task": 1, "epoch": 1})
     assert late.outcome == "stale_target"
     assert core.ledger[("fake/1", "wake", "slow")].outcome == "timeout"
 
@@ -240,7 +241,7 @@ def test_adapter_cannot_receipt_another_sessions_request(world):
     fake.script[("wake", "slow")] = ec.DeadlineExceeded()
     core.send("fake/1", env("wake", rid="slow", session=T))
     r = core.report("fake/1", token, O, {"contract": ec.CONTRACT, "type": "receipt", "operation": "wake",
-                                         "request_id": "slow", "epoch": 1})
+                                         "request_id": "slow", "task": 1, "epoch": 1})
     assert r.outcome == "permanent_failure" and r.error == "unknown_request"
 
 
@@ -376,3 +377,201 @@ def test_shadow_wake_with_nothing_to_wake_is_none(legacy):
     with conn:
         store.insert_session(conn, sid, "codex", None, [], str(tmp_path), 4242, time.time())
     assert ec.shadow_wake(conn, sid, time.time(), {}) is None and calls == []
+
+
+# ---------- #166 review r1 ----------
+
+def _handoff(conn, sid, body="review", now=None):
+    now = now or time.time()
+    with conn:
+        if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ?", (sid,)).fetchone():
+            store.insert_session(conn, sid, "acme", None, [], "/tmp", None, now)
+        return mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=sid, body=body, now=now)
+
+
+def _db_core(conn, sid, **kw):
+    core = ec.Core(ec.db_targets(conn), sink=ec.MailboxSink(conn), **kw)
+    adapter = MinimalAdapter(sid)
+    return core, adapter, core.register(adapter)
+
+
+def _state(conn, mid):
+    return conn.execute("SELECT state FROM message WHERE id = ?", (mid,)).fetchone()[0]
+
+
+def _wake(sid, mid, rid="w1", **kw):
+    return ec.Envelope(contract=ec.CONTRACT, request_id=rid, operation="wake", session=sid, ref={"messages": [mid]}, **kw)
+
+
+# ① one effect per request key, even concurrently or when the mailbox write fails
+
+def test_concurrent_identical_wake_calls_the_adapter_once(world):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    core, fake, _, _ = world
+    calls, gate = [], threading.Event()
+
+    def wake(e):
+        calls.append(e.request_id)
+        gate.wait(0.2)  # the second sender arrives while the first is still inside the adapter
+        return {"outcome": "delivered"}
+
+    fake.wake = wake
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: core.send("fake/1", env("wake")), range(2)))
+    assert len(calls) == 1 and results[0] == results[1] and results[0].outcome == "delivered"
+
+
+def test_mailbox_write_failure_retries_only_the_write():
+    conn = store.connect()
+    sid = "aaaa0001-0000-4000-8000-000000000001"
+    mid = _handoff(conn, sid)
+    core, adapter, _ = _db_core(conn, sid)
+    real, fails = core.sink, [1]
+
+    class Flaky:
+        def delivered(self, *a):
+            if fails:
+                fails.pop()
+                raise OSError("fixture sink unavailable")
+            real.delivered(*a)
+
+        def acked(self, *a):
+            real.acked(*a)
+
+    core.sink = Flaky()
+    first = core.send(adapter.identity, _wake(sid, mid))
+    assert first.outcome == "delivered" and adapter.seen == [[mid]]
+    assert [m.id for m in mailbox.pending_for(conn, sid, time.time())] == [mid]  # not yet reflected
+    again = core.send(adapter.identity, _wake(sid, mid))
+    assert again == first and adapter.seen == [[mid]]  # adapter not called again
+    assert mailbox.pending_for(conn, sid, time.time()) == []
+    conn.close()
+
+
+# ② a replayed receipt event never moves a finished handoff backwards
+
+def test_replayed_accept_receipt_does_not_reopen_a_completed_handoff():
+    conn = store.connect()
+    sid = "aaaa0002-0000-4000-8000-000000000002"
+    mid = _handoff(conn, sid)
+    core, adapter, token = _db_core(conn, sid)
+    core.send(adapter.identity, _wake(sid, mid))
+
+    def receipt(state, event_id=None):
+        ev = {"contract": ec.CONTRACT, "type": "receipt", "message_id": mid, "state": state}
+        if event_id:
+            ev["event_id"] = event_id
+        return core.report(adapter.identity, token, sid, ev)
+
+    first = receipt("accepted", "e1")
+    assert receipt("completed", "e2").outcome == "acknowledged" and _state(conn, mid) == "completed"
+    assert receipt("accepted", "e1") == first  # same event again: recorded result, no write
+    assert _state(conn, mid) == "completed"
+    late = receipt("accepted", "e3")  # a new, older-state event
+    assert (late.outcome, late.error) == ("permanent_failure", "out_of_order") and _state(conn, mid) == "completed"
+    conn.close()
+
+
+# ③ every confirmed wake is reflected in the mailbox once
+
+def test_async_wake_receipt_marks_the_message_delivered():
+    conn = store.connect()
+    sid = "aaaa0003-0000-4000-8000-000000000003"
+    mid = _handoff(conn, sid)
+    core, adapter, token = _db_core(conn, sid)
+    adapter.wake = lambda e: {"outcome": "accepted"}
+    assert core.send(adapter.identity, _wake(sid, mid)).outcome == "accepted"
+    assert [m.id for m in mailbox.pending_for(conn, sid, time.time())] == [mid]
+    seen = core.report(adapter.identity, token, sid, {"contract": ec.CONTRACT, "type": "receipt",
+                                                      "operation": "wake", "request_id": "w1"})
+    assert seen.outcome == "acknowledged" and mailbox.pending_for(conn, sid, time.time()) == []
+    conn.close()
+
+
+@pytest.mark.parametrize("path", ["disconnect-after", "reconcile-occurred"])
+def test_confirmed_wake_without_a_direct_result_is_reflected(path):
+    conn = store.connect()
+    sid = "aaaa0004-0000-4000-8000-000000000004"
+    mid = _handoff(conn, sid)
+    core, adapter, _ = _db_core(conn, sid)
+
+    def cut(e):
+        raise ec.Disconnected("occurred") if path == "disconnect-after" else ec.DeadlineExceeded()
+
+    adapter.wake = cut
+    core.send(adapter.identity, _wake(sid, mid))
+    if path == "reconcile-occurred":
+        adapter.reconcile = lambda op, rid: "occurred"
+        assert core.send(adapter.identity, _wake(sid, mid)).outcome == "delivered"
+    assert mailbox.pending_for(conn, sid, time.time()) == []
+    assert conn.execute("SELECT COUNT(*) FROM delivery WHERE message_id = ?", (mid,)).fetchone() == (1,)
+    conn.close()
+
+
+# ④ reconcile names the operation; its errors are codes, never adapter text
+
+def test_reconcile_receives_the_operation(world):
+    core, fake, _, _ = world
+    asked = []
+    fake.reconcile = lambda op, rid: asked.append((op, rid)) or "unknown"
+    for op in ("wake", "ask"):
+        fake.script[(op, "shared")] = ec.DeadlineExceeded()
+        core.send("fake/1", env(op, rid="shared"))
+    for op in ("wake", "ask"):
+        core.send("fake/1", env(op, rid="shared"))
+    assert asked == [("wake", "shared"), ("ask", "shared")]
+
+
+def test_reconcile_error_is_redacted_and_keeps_the_timeout(world):
+    core, fake, _, _ = world
+    fake.script[("wake", "slow")] = ec.DeadlineExceeded()
+    core.send("fake/1", env("wake", rid="slow"))
+
+    def busy(op, rid):
+        raise RuntimeError("token sk-ant-api03-SECRETSECRET at /Users/me/x")
+
+    fake.reconcile = busy
+    r = core.send("fake/1", env("wake", rid="slow"))
+    assert (r.outcome, r.effect, r.error) == ("timeout", "unknown", "adapter_error")
+    assert "SECRET" not in json.dumps(r.to_dict()) and len(fake.calls) == 1
+
+
+# ⑤ epoch is checked per task, not per session
+
+def test_epoch_is_checked_against_its_own_task():
+    from stoner import assignment, tasks
+    conn = store.connect()
+    now = time.time()
+    a_sid, b_sid = "aaaa0005-0000-4000-8000-000000000005", "aaaa0006-0000-4000-8000-000000000006"
+    first, second = _handoff(conn, a_sid, "first", now), _handoff(conn, b_sid, "second", now)
+    with conn:
+        a = tasks.add(conn, "A", now, owner=a_sid, handoff_id=first)
+        b = tasks.add(conn, "B", now, owner=b_sid, handoff_id=second)
+    with conn:
+        assignment.reassign(conn, b, 1, a_sid, now)
+    assert assignment.latest(conn, a)[0] == 1 and assignment.latest(conn, b)[0] == 2
+    core, adapter, _ = _db_core(conn, a_sid)
+    assert core.send(adapter.identity, _wake(a_sid, first, "x1", task=a, epoch=1)).outcome == "delivered"
+    assert core.send(adapter.identity, _wake(a_sid, second, "x2", task=b, epoch=2)).outcome == "delivered"
+    assert core.send(adapter.identity, _wake(a_sid, second, "x3", task=b, epoch=1)).outcome == "stale_target"
+    assert core.send(adapter.identity, _wake(a_sid, first, "x4", epoch=1)).error == "malformed"  # epoch needs a task
+    conn.close()
+
+
+# ⑥ the Claude shadow renders exactly what the rewake hook prints
+
+def test_claude_shadow_notice_is_the_rewake_output(capsys):
+    conn = store.connect()
+    sid = "aaaa0007-0000-4000-8000-000000000007"
+    now = time.time()
+    with conn:
+        store.insert_session(conn, sid, "claude", None, [], "/tmp", None, now)
+        mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=sid,
+                     body="scheduled weekly report", now=now)
+    before = conn.total_changes
+    shadow = ec.shadow_wake(conn, sid, now, {})
+    assert conn.total_changes == before
+    assert adapters.wait_and_wake(sid, adapters.WAIT_MARGIN_SEC + 2, poll=0.05) == 2
+    assert capsys.readouterr().err.strip() == shadow["notice"].strip()
+    conn.close()

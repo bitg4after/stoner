@@ -10,49 +10,55 @@
     {
       "name": "wake-delivered",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-wake-1", "operation": "wake",
-                   "session": "target", "epoch": 1, "deadline": null, "ref": {"messages": ["m1"]}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": null, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "delivered", "effect": "occurred", "error": null}
     },
     {
       "name": "ask-presented",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-ask-1", "operation": "ask",
-                   "session": "target", "epoch": 1, "deadline": null, "ref": {"request": "q1"}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": null, "ref": {"request": "q1"}},
       "expect": {"outcome": "delivered", "effect": "occurred", "error": null}
     },
     {
       "name": "resume-identity",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-resume-1", "operation": "resume",
-                   "session": "target", "epoch": 1, "deadline": null, "ref": {"checkpoint": "c1"}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": null, "ref": {"checkpoint": "c1"}},
       "expect": {"outcome": "delivered", "effect": "occurred", "error": null, "resulting_session": "target"}
     },
     {
       "name": "unknown-version",
       "envelope": {"contract": "stoner-engine/9", "request_id": "r-v9", "operation": "wake",
-                   "session": "target", "epoch": 1, "deadline": null, "ref": {"messages": ["m1"]}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": null, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "permanent_failure", "effect": "none", "error": "unknown_version"}
     },
     {
       "name": "unknown-operation",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-op", "operation": "exec",
-                   "session": "target", "epoch": 1, "deadline": null, "ref": {}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": null, "ref": {}},
+      "expect": {"outcome": "permanent_failure", "effect": "none", "error": "malformed"}
+    },
+    {
+      "name": "epoch-without-task",
+      "envelope": {"contract": "stoner-engine/1", "request_id": "r-notask", "operation": "wake",
+                   "session": "target", "task": null, "epoch": 1, "deadline": null, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "permanent_failure", "effect": "none", "error": "malformed"}
     },
     {
       "name": "undeclared-session",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-undeclared", "operation": "wake",
-                   "session": "undeclared", "epoch": null, "deadline": null, "ref": {"messages": ["m1"]}},
+                   "session": "undeclared", "task": null, "epoch": null, "deadline": null, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "permanent_failure", "effect": "none", "error": "undeclared_session"}
     },
     {
       "name": "stale-epoch",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-stale", "operation": "wake",
-                   "session": "target", "epoch": 0, "deadline": null, "ref": {"messages": ["m1"]}},
+                   "session": "target", "task": 1, "epoch": 0, "deadline": null, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "stale_target", "effect": "none", "error": "stale_target"}
     },
     {
       "name": "expired-deadline",
       "envelope": {"contract": "stoner-engine/1", "request_id": "r-expired", "operation": "wake",
-                   "session": "target", "epoch": 1, "deadline": 1.0, "ref": {"messages": ["m1"]}},
+                   "session": "target", "task": 1, "epoch": 1, "deadline": 1.0, "ref": {"messages": ["m1"]}},
       "expect": {"outcome": "timeout", "effect": "none", "error": "deadline"}
     }
   ]
