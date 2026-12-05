@@ -967,13 +967,29 @@ fn strip_heredocs(command: &str) -> String {
     out.join("\n")
 }
 
-/// guard._glob_options 처럼 명령(heredoc 본문 뺌)에 glob 옵션을 바꾸는 명령(setopt·unsetopt·emulate·shopt·set -o)이
-/// 있는지 — Python 은 옵션 이름까지 보지만 Rust 는 명령만 보여도 넘김 (더 넘길 뿐)
+/// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
+/// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
+/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`). 보이면 Python 에 넘김
 fn glob_options(command: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
+    static SWITCH: OnceLock<Regex> = OnceLock::new();
+    static DOTS: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| command.contains(k)) {
+        return false; // 흔한 명령은 heredoc 을 벗기지 않고 끝냄
+    }
     let text = strip_heredocs(command);
-    ["setopt", "emulate", "shopt", "set"].iter().any(|k| text.contains(k))
-        && lazy(&RE, r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?:[\s;&|)]|$)").is_match(&text)
+    lazy(&DOTS, r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?:[\s;&|)]|$)")
+        .is_match(&text)
+        || (lazy(
+            &SWITCH,
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?:[\s;&|)]|$)|(?:^|[\s;&|(])options\[|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s(?:[-+][A-Za-z]*[oO]|--[A-Za-z])",
+        )
+        .is_match(&text)
+            && lazy(
+                &NAME,
+                r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob|globsubst|braceccl|dotglob|extglob|globstar|globassign|globasciiranges",
+            )
+            .is_match(&text.to_lowercase().replace('_', "")))
 }
 
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
@@ -985,36 +1001,41 @@ fn zsh_only(command: &str) -> bool {
         && lazy(&RE, r"(?:^|[^$])\([^()/\s\x1c-\x1f]*\)|<[0-9]*-[0-9]*>|\[[.=]").is_match(&text)
 }
 
-/// 한 호출의 모든 `**` 낱말이 함께 보는 폴더 수 상한 (guard.MAX_GLOB_DIRS 와 같게, 넘으면 Python 에 넘김)
+/// 한 호출의 `**` 낱말들이 함께 쓰는 상한 (guard.MAX_GLOB_DIRS·MAX_GLOB_VISITS 와 같게, 넘으면 Python 에 넘김):
+/// 새로 읽은 폴더 수, 모든 낱말이 본 폴더 수의 합 — 명령 전체에 한 번
 const MAX_GLOB_DIRS: usize = 20_000;
+const MAX_GLOB_VISITS: usize = 100_000;
 
-/// zsh `**/`·`***/` 가 보는 폴더들 (guard._Walk 와 같음): 폴더마다 아래 폴더 목록을 한 번만 읽고, 모든 낱말이 본
-/// 폴더 수를 budget 에서 뺌
+/// zsh `**/`·`***/` 가 보는 폴더들 (guard._Walk 와 같음): 폴더마다 아래 폴더 목록을 한 번만 읽고, 새로 읽은 폴더 수를
+/// reads_left, 본 폴더 수를 visits_left 에서 뺌
 struct Walk {
-    budget: usize,
+    reads_left: usize,
+    visits_left: usize,
     children: std::collections::HashMap<(String, bool), Vec<String>>,
     #[cfg(test)]
     reads: usize,
 }
 
 impl Walk {
-    fn new(budget: usize) -> Self {
+    fn new(reads: usize, visits: usize) -> Self {
         Walk {
-            budget,
+            reads_left: reads,
+            visits_left: visits,
             children: Default::default(),
             #[cfg(test)]
             reads: 0,
         }
     }
 
-    /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES,
-    /// 모든 낱말이 본 폴더가 budget 을 넘으면 None
+    /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES 를
+    /// 넘거나 읽기·방문 예산을 다 쓰면 None
     fn subdirs(&mut self, dirs: &[String], follow: bool) -> Option<Vec<String>> {
         let mut out = Vec::new();
         let mut todo: Vec<String> = dirs.to_vec();
         while let Some(d) = todo.pop() {
             let key = (d.clone(), follow);
             if !self.children.contains_key(&key) {
+                self.reads_left = self.reads_left.checked_sub(1)?;
                 #[cfg(test)]
                 {
                     self.reads += 1;
@@ -1042,11 +1063,11 @@ impl Walk {
             }
             todo.extend(self.children[&key].iter().cloned());
             out.push(d);
-            if out.len() > MAX_GLOB_MATCHES || out.len() > self.budget {
+            if out.len() > MAX_GLOB_MATCHES || out.len() > self.visits_left {
                 return None;
             }
         }
-        self.budget -= out.len();
+        self.visits_left -= out.len();
         Some(out)
     }
 }
@@ -1175,7 +1196,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
             let home = py::home();
             let mut matched = 0;
             let mut listing = Listing::new();
-            let mut walk = Walk::new(MAX_GLOB_DIRS);
+            let mut walk = Walk::new(MAX_GLOB_DIRS, MAX_GLOB_VISITS);
             for g in globs {
                 let g = py::expanduser(&bash_glob(&g).replace("${HOME}", &home).replace("$HOME", &home));
                 let found = glob_expand(&g, cwd, MAX_GLOB_MATCHES - matched, &mut listing, &mut walk)?;
@@ -1661,11 +1682,11 @@ mod tests {
                   // #150 재리뷰: `set -4`(GLOB_DOTS)·`options[…]=`·셸을 옵션과 함께 부름
                   "set -4; cat */x/h", "set -e4; cat x", "setopt -4", "options[extendedglob]=on",
                   "zsh -o extendedglob -c 'cat ^zz'", "zsh --extendedglob -c x", "zsh -4 -c x", "zsh +o caseglob -c x",
-                  "bash -O extglob -c 'cat +(r)l'", "sh -o x -c y", "/bin/zsh -o extendedglob -c x"] {
+                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x"] {
             assert!(glob_options(c), "{c:?}");
         }
         for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
-                  "bash script.sh", "cat zsh-o.txt", "echo -4"] {
+                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'"] {
             assert!(!glob_options(c), "{c:?}");
         }
     }
