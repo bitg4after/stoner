@@ -967,11 +967,10 @@ def forward_text(conn, row: dict, channel: str) -> str:
 
 def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, live=None) -> None:
     """보낼 차례인 것을 dispatcher 에 넘기거나 채널로 보내고, 만료·컴퓨터에서 처리된 것은 버튼을 내림."""
-    # M2a: rows this pass may change. Each write below dual-writes itself; the catch-up at the end re-projects only
-    # these and marks anything it still has to add as 'sync', so a missed dual-write stays visible (approval.caught_by_sync)
-    touched = {r[0] for r in conn.execute(
-        "SELECT token FROM remote_ask WHERE state IN ('recorded', 'queued', 'posting', 'forwarded', 'sent', 'expired', "
-        "'timeout', 'cancelled')")}
+    # M2a/M2c: every permission row still kept (7-day retention). Each write dual-writes itself, here and in the
+    # answer/reissue paths outside this pass; the catch-up at the end re-projects these and marks anything it still has
+    # to add as 'sync', so a missed dual-write, a decision included, raises the missing-event rate (caught_by_sync)
+    touched = {r[0] for r in conn.execute("SELECT token FROM remote_ask WHERE kind = 'permission'")}
     disp = None
     if conn.execute("SELECT 1 FROM remote_ask WHERE state IN ('queued', 'forwarded') "
                     "AND mode IS NOT ? LIMIT 1", (CODEX_WORKER,)).fetchone():
@@ -1096,10 +1095,13 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
             "UPDATE remote_ask SET state = 'expired' WHERE state = 'recorded' AND created_at < ? RETURNING token",
             (now - QUESTION_TTL,))]
         _ledger(conn, now, *expired)
-        # Guarded catch-up of this pass's rows (never blocks the clean-up above or the rest of the listen loop).
-        # Never deletes ledger rows: a closed item the 7-day clean-up removed is not drift (approval.mismatches)
+        # Guarded catch-up of the kept rows (never blocks the clean-up above or the rest of the listen loop).
+        # Never deletes ledger rows: a closed item the 7-day clean-up removed is not drift (approval.mismatches).
+        # Chunked so a large week stays under SQLite's bound-variable limit (~80 ms per 10,000 rows when unchanged)
         from stoner import approval
-        approval.catch_up(conn, approval.REMOTE, touched, now)
+        tokens = sorted(touched)
+        for i in range(0, len(tokens), 5000):
+            approval.catch_up(conn, approval.REMOTE, tokens[i:i + 5000], now)
 
 
 def _renotify(conn, row: dict) -> bool:
