@@ -316,8 +316,10 @@ def test_shadow_compares_without_raw_payloads(sessions):
     assert counts["protected"] == sum(r["expected"] in ("ask", "deny") for r in records)
     assert isinstance(counts["false_positive"], int) and isinstance(counts["false_negative"], int)
     assert counts["newly_allowed_protected"] == 0 and counts["false_negative"] <= legacy["false_negative"]
-    # 지금 표시 세션에서 오탐인 언급(PAIRS 의 검색어)만큼 줄어야 M4 의 목적이 측정됨
-    assert legacy["false_positive"] >= len(PAIRS) and counts["false_positive"] < legacy["false_positive"]
+    # 지금 표시 세션에서 실제로 오탐인 언급(benign 인데 ask·deny)을 세어 비교 — M4 의 목적(언급 오탐 감소)이 측정됨
+    noisy = sum(_verdict("marked", r["command"]) in (guard.ASK, guard.DENY)
+                for r in records if r["marked"] and r["expected"] in (None, "allow"))
+    assert noisy > 0 and legacy["false_positive"] >= noisy and counts["false_positive"] < legacy["false_positive"]
 
 
 @m4
