@@ -1297,6 +1297,14 @@ def pending(conn, now: float) -> str:
                        "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL)) AND created_at > ? "
                        "ORDER BY created_at DESC", (*states, now - PENDING_WINDOW))
     lines, seen = [], set()
+    from stoner import approval
+    # M2c: with the remote source shown from the ledger, the open asks are listed from its rows in inbox order (the
+    # same as the task board). Buttons are still checked against remote_ask (answer_button) and the reissue below
+    # still runs from the source rows; only the per-ask "queued" listing moves to the ledger lines.
+    ledger = approval.mode(conn, approval.REMOTE) == approval.LEDGER
+    if ledger:
+        lines += [approval.line(i, _name(conn, i["requested_by"]) if i.get("requested_by") else None)
+                  for i in approval.open_items(conn, approval.REMOTE, approval.LEDGER)]
     is_away = away(conn)
     for sid, since in conn.execute(
             "SELECT w.session_id, w.since FROM session_wait w JOIN agent_session s USING (session_id) "
@@ -1326,7 +1334,8 @@ def pending(conn, now: float) -> str:
         what = (row["summary"] or "").strip().splitlines()[0][:60] if row["summary"] else ""
         what = f"{row['tool_name']} · {what}" if row["kind"] == "permission" and row["tool_name"] else what
         if row["state"] == "queued":
-            lines.append(t("⏳ {name}: 곧 버튼 보냄 — {what}", name=name, what=what))
+            if not ledger:
+                lines.append(t("⏳ {name}: 곧 버튼 보냄 — {what}", name=name, what=what))
             continue
         try:
             reissue(conn, row, now)  # route 가 연 트랜잭션 안 (reissue 는 거절할 때 아무것도 안 씀)
