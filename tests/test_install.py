@@ -33,8 +33,13 @@ def _fake_claude(tmp_path, monkeypatch, registered: str | None):
     """claude CLI 대신 호출을 기록하는 가짜 (실제 ~/.claude 설정을 건드리지 않음)."""
     import subprocess
     calls = []
+    real_run = subprocess.run
 
     def run(args, **kw):
+        # 설정 파일 권한 보존(codex_config: /bin/cp -p · /bin/ls -ldeq)은 실제로 돌림. 가짜로 두면 임시 파일 권한이
+        # 달라져 변경이 중단됨 — 예전에는 i18n 이 같은 폴더에 DB 를 만들며 권한을 좁혀서 우연히 통과했음 (#176 리뷰 1)
+        if args[:1] in (["/bin/cp"], ["/bin/ls"]):
+            return real_run(args, **kw)
         calls.append(args)
         if args[:3] == ["claude", "mcp", "get"]:
             if registered is None:
