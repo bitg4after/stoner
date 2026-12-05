@@ -18,10 +18,17 @@ from tests.test_native_compare import PY, base_env, seed_db
 SID = "u1"
 TARGETS = ("notes.txt", "../h/app/data/db.sqlite")  # DB 를 가리키는 심볼릭 링크, DB 상대 경로
 SHAPES = ("cat {}", "ls && cat {}", "cat {} | head", "echo $(cat {})", "true; cat {}")
-DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES]
+DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
+    # Python(shellscan)은 ANSI-C 따옴표를 벗기고 줄 이음을 이어 붙여 봄 (#140 리뷰)
+    "cat $'../h/app/data/db.sqlite'", "cat ../h/$'app'/data/db.sqlite",
+    "cat ../h/a\\\npp/data/db.sqlite", "cat no\\\ntes.txt",
+]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
-              "grep -rn foo .", "cat 'missing dir/x.txt'"]
+              "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head"]
+# 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
+BIG_HEREDOC = "cat > out.txt <<'EOF'\n" + "".join(f"see docs/part{i}/file{i}.md and ../other/x{i}.txt\n"
+                                                for i in range(1500)) + "EOF"
 
 
 @pytest.fixture
@@ -88,7 +95,7 @@ def test_db_read_by_link_or_relative_path_asks_in_both(i, native_dir, box):
     assert rs == py, payload["tool_input"]
 
 
-@pytest.mark.parametrize("command", PLAIN_BASH)
+@pytest.mark.parametrize("command", PLAIN_BASH + [BIG_HEREDOC], ids=[*PLAIN_BASH, "big-heredoc"])
 def test_plain_calls_stay_in_rust(command, native_dir, box):
     """데이터 폴더와 무관한 호출은 전처럼 Rust 가 Python 없이 끝냄 (넘기면 Python 을 못 찾아 사건이 남음)."""
     tmp, work, env = box
