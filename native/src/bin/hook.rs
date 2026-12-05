@@ -1144,9 +1144,44 @@ mod tests {
             assert!(bare.iter().any(|x| x == w), "{w} not in {bare:?}");
         }
         assert!(!bare.iter().any(|x| x == "a/b") && paths.iter().any(|x| x == "a/b"));
-        let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("w{i} ")).collect();
+        let many: String = (0..=MAX_BARE_WORDS).map(|i| format!("w{i} ")).collect();
         assert_eq!(command_words(&many), None);
-        assert!(command_words(&"same ".repeat(MAX_PATH_WORDS + 5)).is_some());
+        assert!(command_words(&"same ".repeat(MAX_BARE_WORDS + 5)).is_some());
+        assert_eq!(MAX_BARE_WORDS, 5_000); // guard.MAX_BARE_WORDS 와 같게
+    }
+
+    #[test]
+    fn fnmatch_like_python() {
+        // fnmatch.translate: `*`·`?`·`[…]`·`[!…]`, 닫히지 않은 `[` 는 글자, `^` 는 부정 아님
+        let m = |p: &str, n: &str| fnmatch_regex(p).unwrap().is_match(n);
+        assert!(m("r*", "rl") && m("r?", "rl") && m("[r]l", "rl") && m("[!x]l", "rl") && m("no*s.txt", "notes.txt"));
+        assert!(!m("r?", "rll") && !m("[!r]l", "rl") && !m("R*", "rl") && m("*", "a\nb"));
+        assert!(m("a[", "a[") && m("[^r]l", "^l") && !m("[^r]l", "xl") && m("[a-c]x", "bx") && m("[]]", "]"));
+        assert!(m("*.tx[t]", "x.txt") && m("a.b", "a.b") && !m("a.b", "axb"));
+    }
+
+    #[test]
+    fn glob_expands_like_python() {
+        let tmp = std::env::temp_dir().join(format!("hook-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("w")).unwrap();
+        std::fs::create_dir_all(tmp.join("h/app/data")).unwrap();
+        for f in ["w/rl", "w/README", "w/.hid", "h/app/data/db.sqlite"] {
+            std::fs::write(tmp.join(f), "x").unwrap();
+        }
+        let cwd = format!("{}/w", tmp.to_string_lossy());
+        let got = |p: &str| {
+            let mut v: Vec<String> = glob_expand(p, &cwd, 100).unwrap();
+            v.sort();
+            v
+        };
+        assert_eq!(got("r*"), vec![format!("{cwd}/rl")]);
+        assert_eq!(got("*"), vec![format!("{cwd}/README"), format!("{cwd}/rl")]); // 숨김 파일은 `.` 으로 시작할 때만
+        assert_eq!(got(".h*"), vec![format!("{cwd}/.hid")]);
+        assert_eq!(got("../h/ap*/d?ta/db.*"), vec![format!("{cwd}/../h/app/data/db.sqlite")]);
+        assert!(got("zz*").is_empty());
+        assert_eq!(glob_expand("*", &cwd, 1), None); // 상한을 넘으면 None (Python 에 넘김)
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
