@@ -47,6 +47,9 @@ _EN = {
     "Enter 검색": "Enter search", "검색": "search", "검색 결과 없음": "No matching memos",
     "만료": "expired", "확인 {n}/{total}": "ack {n}/{total}", "전달 {n}": "sent {n}",
     "보낸 쪽 → 받는 쪽": "From → To", "제목 없음": "Untitled",
+    "방향": "Dir", "받음": "in", "전달됨": "fwd", "답장": "reply", "사람": "person", "경유": "relay", "발송": "sent", "실패": "failed",
+    "메시지 · 사용자 {n}": "Messages · user {n}", "메시지 · 에이전트 {n}": "Messages · agent {n}",
+    "사용자만": "user only", "에이전트만": "agent only", "f 대상(전체·사용자·에이전트)": "f audience (all·user·agent)",
     "변경": "Change", "시스템": "System", "변경만": "Changes", "시스템만": "System",
     "이벤트 #{ref}": "Event #{ref}", "출처 {source} · 종류 {kind}": "Source {source} · type {kind}",
     "→/Enter 작업 {unit} 열기": "→/Enter open work {unit}", "→/Enter 작업 상세": "→/Enter work details",
@@ -630,7 +633,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
 def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
           settings_page: str | None = None, task_filter: str | None = None,
           task_tag: str | None = None, event_filter: bool | None = None,
-          memo_filter: str = "open", memo_query: str = "") -> list[Section]:
+          memo_filter: str = "open", memo_query: str = "", msg_audience: str = "all") -> list[Section]:
     """목록 화면 구역들. curses 와 --once 출력이 공유."""
     limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
     root = root.rstrip("/") + "/"
@@ -693,7 +696,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         ], "unit", u, bold=live_mark))
 
     events = event_section(conn, root, limits["이벤트"], event_filter)
-    msg_items = message_items(conn, now, limits["메시지"])
+    msg_items = message_items(conn, now, limits["메시지"], msg_audience)
 
     memos = memo_section(conn, now, root, limits.get("메모", 50), memo_filter, memo_query)
 
@@ -735,9 +738,12 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
                 headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"]),
         events,
-        Section(t("메시지"), msg_items or none, tab=t("메시지 {n}", n=len(msg_items)),
-                headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("시각"), t("종류")],
-                priority_columns=True),
+        Section(t("메시지") + ({"user": " · " + t("사용자만"), "agent": " · " + t("에이전트만")}.get(msg_audience, "")),
+                msg_items or none,
+                tab=t({"user": "메시지 · 사용자 {n}", "agent": "메시지 · 에이전트 {n}"}.get(msg_audience, "메시지 {n}"),
+                      n=len(msg_items)),
+                headers=[t("전달"), t("제목"), t("방향"), t("보낸 쪽 → 받는 쪽"), t("시각"), t("종류")],
+                priority_columns=True, meta={"messages": True}),
         memos,
         settings_section(conn, settings_page),
     ]
@@ -801,17 +807,61 @@ def message_title(subject: str | None, body: str) -> str:
     return t("제목 없음")
 
 
-def message_items(conn, now: float, limit: int) -> list[Item]:
+# 메시지 대상자 (docs/design/tui-audience-lineage.md 2절). 본문은 안 보고 sender·to_type 만으로 가름
+MESSAGE_AUDIENCES = ("all", "user", "agent")
+USER_TO_TYPES = ("channel", "user", "net")
+_USER_SQL = ("(m.sender LIKE 'external:%' OR m.sender = 'user' OR m.to_type IN ("
+             + ", ".join(f"'{x}'" for x in USER_TO_TYPES) + "))")
+# mailbox.via_dispatcher 가 붙이는 경유 요청 머리줄 (보낼 때 언어로 써서 둘 다 봄). 표시만, 분류엔 안 씀
+RELAY_HEADS = ("[경유 요청 → ", "[relay request → ")
+
+
+def message_audience(sender: str, to_type: str) -> str:
+    """'user': 사용자(사람)가 보낸 말이거나 채널·사람·agentnet 으로 나가는 말. 나머지(세션 간·stoner 내부)는 'agent'."""
+    if sender.startswith(mailbox.EXTERNAL_PREFIX) or sender == "user" or to_type in USER_TO_TYPES:
+        return "user"
+    return "agent"
+
+
+def audience_sql(audience: str) -> str:
+    """message_audience 와 같은 판정의 WHERE 조건 (message 별칭 m). LIMIT 전에 거르려고 SQL 로 둠."""
+    return {"user": _USER_SQL, "agent": f"NOT {_USER_SQL}"}.get(audience, "1")
+
+
+def message_direction(sender: str, to_type: str, body: str, forwarded) -> tuple[str, str]:
+    """(방향 글자, 방향 이름): 사용자 쪽이면 ⇢ 받음·전달·net / ⇠ 답장·사람·net, 아니면 시스템·경유·→. 보조 표시."""
+    if message_audience(sender, to_type) == "user":
+        if sender == mailbox.EXTERNAL_PREFIX + "net":
+            return "⇢", "net"
+        if sender.startswith(mailbox.EXTERNAL_PREFIX) or sender == "user":
+            return "⇢", t("전달됨" if forwarded else "받음")
+        return "⇠", t({"user": "사람", "net": "net"}.get(to_type, "답장"))
+    if sender == "stoner":
+        return "", t("시스템")
+    if to_type == "role" and body.startswith(RELAY_HEADS):
+        return "", t("경유")
+    return "", "→"
+
+
+def message_items(conn, now: float, limit: int, audience: str = "all") -> list[Item]:
     rows = conn.execute(
         "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.body, m.expires_at, "
-        "COUNT(d.session_id), SUM(d.acked_at IS NOT NULL) FROM message m LEFT JOIN delivery d ON d.message_id = m.id "
-        "GROUP BY m.id ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,))
+        "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id), "
+        "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id AND d.acked_at IS NOT NULL), "
+        "(SELECT MAX(i.forwarded) FROM inbound i WHERE i.message_id = m.id), "
+        "(SELECT o.status FROM outbound o WHERE o.message_id = m.id) "
+        f"FROM message m WHERE {audience_sql(audience)} ORDER BY m.created_at DESC, m.id DESC LIMIT ?", (limit,))
     items = []
-    for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked in rows:
+    for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked, forwarded, sent in rows:
         to = to_value or to_type
         if to_type == "session":
             to = to[:8]
-        if acked:
+        glyph, direction = message_direction(sender, to_type, body, forwarded)
+        if sent == "sent":
+            status, role = t("발송"), "ok"
+        elif sent == "failed":
+            status, role = t("실패"), "warn"
+        elif acked:
             status, role = t("확인 {n}/{total}", n=acked, total=delivered), "ok"
         elif delivered:
             status, role = t("전달 {n}", n=delivered), "accent"
@@ -820,7 +870,8 @@ def message_items(conn, now: float, limit: int) -> list[Item]:
         else:
             status, role = t("대기"), "warn"
         items.append(cell_item([
-            (status, role), (message_title(subject, body), ""),
+            (f"{status} {glyph}" if glyph else status, role), (message_title(subject, body), ""),
+            (direction, "accent" if glyph else "muted"),
             (f"{mailbox.display_sender(sender)[:12]} → {to}", "muted"),
             (time.strftime("%H:%M", time.localtime(ts)), "time"), (kind, f"msg:{kind}"),
         ], "message", mid))
@@ -1496,6 +1547,7 @@ class App:
         self.event_filter: bool | None = None
         self.memo_filter = "open"
         self.memo_query = ""
+        self.msg_audience = "all"  # 메시지 탭에서 f 로 고른 대상자 (all · user · agent)
         self.task_tag: str | None = None  # 할 일 탭에서 t 로 고른 태그 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
@@ -1552,7 +1604,8 @@ class App:
             previous = self.sections
             self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
                                   task_filter=self.task_filter, task_tag=self.task_tag, event_filter=self.event_filter,
-                                  memo_filter=self.memo_filter, memo_query=self.memo_query)
+                                  memo_filter=self.memo_filter, memo_query=self.memo_query,
+                                  msg_audience=self.msg_audience)
             for index, before in enumerate(previous):
                 if not before.priority_columns or (reset_cursor and index == self.active):
                     continue
@@ -2060,6 +2113,10 @@ class App:
             self.memo_filter = MEMO_FILTERS[(MEMO_FILTERS.index(self.memo_filter) + 1) % len(MEMO_FILTERS)]
             self.cursor[self.active] = 0
             self.reload(reset_cursor=True)
+        elif key == ord("f") and self.sections[self.active].meta.get("messages"):
+            self.msg_audience = MESSAGE_AUDIENCES[(MESSAGE_AUDIENCES.index(self.msg_audience) + 1) % len(MESSAGE_AUDIENCES)]
+            self.cursor[self.active] = 0
+            self.reload(reset_cursor=True)
         elif key == ord("f") and self.sections[self.active].meta.get("events"):
             self.event_filter = EVENT_FILTERS[(EVENT_FILTERS.index(self.event_filter) + 1) % len(EVENT_FILTERS)]
             self.cursor[self.active] = 0
@@ -2142,6 +2199,9 @@ class App:
             return [t("←→ 값 바꾸기"), *extra, t("Enter/Esc 완료"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("events"):
             return [t("f 거르기"), t("→/Enter 상세"), t("↑↓ 이동"), t("← 탭으로"), t("r 갱신"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("messages"):
+            return [t("f 대상(전체·사용자·에이전트)"), t("→/Enter 상세"), t("↑↓ 이동"), t("← 탭으로"), t("r 갱신"),
+                    t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("memos"):
             extra = [t("→/Enter 상세"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("← 탭으로"), t("q 종료")]
