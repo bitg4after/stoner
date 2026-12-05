@@ -1165,8 +1165,37 @@ _PATH_CALL = re.compile(
     r"|popen|Popen|run|call|check_output|check_call|getoutput|getstatusoutput|exec\w*|spawn\w*|readFileSync|readFile"
     r"|writeFileSync|writeFile|createReadStream|createWriteStream|openSync|foreach|shell_exec|passthru|proc_open|unlink"
     r"|remove|rename|copy\w*|move|rmtree|symlink|chmod|require|include|require_once|include_once"
+    r"|link|symlink_to|hardlink_to|mkdir|makedirs|rmdir|chown|lchown|truncate|utime|rm"
     r"|(?:File|IO|Dir|Pathname|FileUtils|fs|fsPromises|Deno|Bun)\.\w+)\s*\(\s*")
-_LITERAL_ARG = re.compile(r"['\"`\[\d)]|(?:sys\.argv|process\.argv|ARGV|\$ARGV|sys\.stdin|STDIN)\b")
+# 경로 연산의 인자 하나가 글자 그대로인지 (#163 3차: 첫 인자만이 아니라 모든 인자 — 원본·목적지를 함께 받는 연산에서
+# 읽은 값(readline …)이 목적지가 되지 않게). 문자열을 비운 코드에서 봄: 문자열·숫자·상수·sys.argv 와 그것만 든
+# 목록·튜플·사전, 그리고 `이름=<그것>` 키워드 인자
+_ARG_ATOM = (r"(?:[rbuRBU]{0,2}(?:''|\"\"|``)|-?\d[\w.]*|True|False|None|null|true|false|undefined|nil"
+             r"|(?:sys\.argv|process\.argv|ARGV|\$ARGV)(?:\[\d+\])?|sys\.stdin|STDIN)")
+_ARG_SEQ = rf"(?:\s*{_ARG_ATOM}\s*(?:,\s*{_ARG_ATOM}\s*)*,?\s*)?"
+_LITERAL_ARG = re.compile(
+    rf"\s*(?:[A-Za-z_]\w*\s*=\s*)?(?:{_ARG_ATOM}|\[{_ARG_SEQ}\]|\({_ARG_SEQ}\)"
+    rf"|\{{(?:\s*(?:\w+|''|\"\")\s*:\s*{_ARG_ATOM}\s*,?)*\s*\}})\s*")
+_ARG_NAME = re.compile(r"\s*(?:[A-Za-z_]\w*\s*=\s*)?([A-Za-z_]\w*)\s*")
+_OPEN_BRACKET, _CLOSE_BRACKET = "([{", ")]}"
+
+
+def _call_args(code: str, start: int) -> list[str] | None:
+    """`f(` 바로 뒤(start)부터 닫는 괄호까지의 인자들 (문자열을 비운 코드). 괄호가 안 닫히면 None."""
+    depth, args, begin = 0, [], start
+    for i in range(start, len(code)):
+        c = code[i]
+        if c in _OPEN_BRACKET:
+            depth += 1
+        elif c in _CLOSE_BRACKET:
+            if depth == 0:
+                args.append(code[begin:i])
+                return [a for a in args if a.strip()]
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append(code[begin:i])
+            begin = i + 1
+    return None
 _CODE_STRING = re.compile(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`((?:[^`\\]|\\.)*)`"
                           r"|%x\{([^}]*)\}|qx\{([^}]*)\}|qx\(([^)]*)\)")
 _CODE_LIST = re.compile(r"\[((?:\s*(?:'[^'\\\n]*'|\"[^\"\\\n]*\")\s*,?)+)\]")
@@ -1421,7 +1450,8 @@ def _code_strings(code: str) -> list[str]:
 def _code_undecidable(word, lang: str) -> str | None:
     """코드를 판정할 수 없는 이유, 또는 None. 기준 (docs/design/m4.md 와 같음):
     ① 셸 변수·치환이 코드에 들어가면 늘 (코드 자체를 모름) ② 파일·프로세스를 다루는 코드(_CODE_ACCESS)인데 경로·명령을
-    실행 중에 만들어 쓰거나(_CODE_DYNAMIC) 그것을 받는 호출의 첫 인자가 글자 그대로가 아니면(_PATH_CALL). 그 밖에는
+    실행 중에 만들어 쓰거나(_CODE_DYNAMIC) 그것을 받는 호출의 인자 중 하나라도 글자 그대로가 아니면(_PATH_CALL —
+    #163 3차: 원본·목적지를 함께 받는 연산에서 읽은 값이 목적지가 되지 않게 모든 인자). 그 밖에는
     코드 안 문자열을 셸 명령으로 다시 판정 (self_rule) — 파일·프로세스를 안 다루는 코드는 그대로.
     첫 인자가 코드 안에서 문자열 글자만 대입한 변수(`p = 'README'; open(p)`)면 글자 그대로로 봄.
     호출·연산은 문자열을 비운 코드에서 찾음 (`print("os.environ")` 은 글일 뿐, #163 리뷰). 숨긴 글자(`"\\x72l"`)는 원래 코드로."""
@@ -1433,9 +1463,12 @@ def _code_undecidable(word, lang: str) -> str | None:
     if m := _CODE_DYNAMIC.search(code) or _CODE_ESCAPE.search(word.value):
         return f"{t('경로·명령을 만들어 씀')} ({m.group(0).strip()})"
     for m in _PATH_CALL.finditer(code):
-        if not _LITERAL_ARG.match(code, m.end()) and not (
-                lang in ("python", "pypy") and (v := re.match(r"([A-Za-z_]\w*)\s*[,)]", code[m.end():]))
-                and _python_literal_name(word.value, v.group(1))):
+        args = _call_args(code, m.end())
+        if args is None or not all(
+                _LITERAL_ARG.fullmatch(a) or (
+                    lang in ("python", "pypy") and (v := _ARG_NAME.fullmatch(a))
+                    and _python_literal_name(word.value, v.group(1)))
+                for a in args):
             return f"{t('경로·명령이 글자 그대로가 아님')} ({m.group(0).strip()}…)"
     return None
 
