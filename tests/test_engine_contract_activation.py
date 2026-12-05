@@ -200,7 +200,8 @@ def legacy_world(monkeypatch, tmp_path):
         hook = outcome.get("during")
         if hook:
             hook()
-        return outcome["contract"]
+        verdict = outcome["contract"]  # 한 값, 또는 실행 파일별 값 {"/fixture/codex": ..., "/fixture/cmux": ...}
+        return verdict[argv[0]] if isinstance(verdict, dict) else verdict
 
     monkeypatch.setattr(adapters, "run", run)
     monkeypatch.setattr(adapters, "run_outcome", run_outcome)
