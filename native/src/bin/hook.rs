@@ -969,16 +969,26 @@ fn strip_heredocs(command: &str) -> String {
 
 /// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
 /// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
-/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`). 보이면 Python 에 넘김
+/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`)·옵션 인자의 변수·치환(`setopt $o`·
+/// `zsh -o $o`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
+/// Python 에 넘김
 fn glob_options(command: &str) -> bool {
     static SWITCH: OnceLock<Regex> = OnceLock::new();
     static DOTS: OnceLock<Regex> = OnceLock::new();
+    static VAR: OnceLock<Regex> = OnceLock::new();
     static NAME: OnceLock<Regex> = OnceLock::new();
-    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| command.contains(k)) {
+    // 줄 이음은 zsh 처럼 글자 없이 이어 붙임 (#155 리뷰)
+    let unquote = |s: &str| s.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| unquote(command).contains(k)) {
         return false; // 흔한 명령은 heredoc 을 벗기지 않고 끝냄
     }
-    let text = strip_heredocs(command);
+    let text = unquote(&strip_heredocs(command));
     lazy(&DOTS, r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?:[\s;&|)]|$)")
+        .is_match(&text)
+        || lazy(
+            &VAR,
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]",
+        )
         .is_match(&text)
         || (lazy(
             &SWITCH,
@@ -1696,11 +1706,22 @@ mod tests {
                   // #150 재리뷰: `set -4`(GLOB_DOTS)·`options[…]=`·셸을 옵션과 함께 부름
                   "set -4; cat */x/h", "set -e4; cat x", "setopt -4", "options[extendedglob]=on",
                   "zsh -o extendedglob -c 'cat ^zz'", "zsh --extendedglob -c x", "zsh -4 -c x", "zsh +o caseglob -c x",
-                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x"] {
+                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x",
+                  // #153 리뷰: 따옴표·`\` 로 쓴 이름, 옵션 인자에 변수·치환
+                  "setopt extended\\_glob", "setopt extended''glob", "s\\etopt extendedglob", "\"zsh\" -o extendedglob -c x",
+                  "z\\sh -o extendedglob -c x", "setopt ${o}glob", "setopt $o", "setopt `echo x`", "shopt -s $o",
+                  "set -o $o", "set -$f", "emulate $m", "options[$o]=on", "zsh -o $o -c x", "zsh --$o -c x",
+                  "bash -O \"$o\" -c x", "zsh -o pipefail -o $o -c x", "bash --norc -O $o -c x", "zsh -eo $o -c x",
+                  // #155 리뷰 ①: 줄 이음은 글자 없이 이어 붙임
+                  "setopt extended\\\nglob", "setopt extended\\\n_glob", "set\\\nopt extendedglob"] {
             assert!(glob_options(c), "{c:?}");
         }
         for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
-                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'"] {
+                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'",
+                  "set -- $x", "set -e; echo $x", "zsh -c \"$cmd\"", "echo \"set\" done", "set -x; echo `date`",
+                  // #155 리뷰 ②: `-c` 문자열 안의 `-o $x` 는 셸 옵션이 아님
+                  "bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
+                  "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
         }
     }

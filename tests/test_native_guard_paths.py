@@ -48,6 +48,9 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # #155 리뷰: 셸 문자열(`bash -c '…'`·`eval '…'`) 안 명령도 셸 명령으로 판정
     "bash -c 'cat ../h/app/data/db.sqlite'", "sh -c \"cat ../h/app/data/db.sqlite\"", "eval 'cat ../h/app/data/db.sqlite'",
     "zsh -c 'cat ../h/a*/data/db.sqlite'", "bash -c 'cat r*'", "bash -lc 'cat rl'", "\"bash\" -c 'cat rl'",
+    # #153 리뷰: 따옴표·`\` 로 쓴 옵션·셸 이름, 옵션 인자에 변수, 대소문자 무시의 고정 조각
+    "setopt extended''glob; cat ../h/^zz/data/db.sqlite", "\"zsh\" -o extendedglob -c 'cat ../h/^zz/data/db.sqlite'",
+    "o=extendedglob; setopt $o; cat ../h/^zz/data/db.sqlite", "setopt nocaseglob; cat ../h/APP/data/db.sqli?e",
 ]
 # Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법·셸 문자열) 판정은 None 인 호출
 ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt",
