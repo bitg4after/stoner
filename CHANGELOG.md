@@ -16,6 +16,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
   - Sends with requirements store the M8 route per recipient (`engine_route`). Delivery judges the stored requirements again and records the submitted route.
   - The ACK and its event record commit in one transaction, so a replayed or concurrent event applies once.
   - A later receipt fills in a resume's session. Finished receipts, events and routes are deleted after 14 days.
+- L4 PR #170 review round 2 (six fixes):
+  - Messages are claimed atomically. Overlapping pushes drop messages that are already delivered or held, so no message is announced twice.
+  - The periodic prune never commits a caller's open transaction. This fixes a regression with everything off.
+  - Only the unconfirmed messages are held back, so other mail to the session goes ahead. Held messages are released once they expire, are deleted or get delivered.
+  - Dispatcher notices wait for a dispatcher to exist. The notice and its mark are written in one transaction.
+  - Retention keeps unfinished wakes whose messages can still be delivered, resumes waiting for a session, and routes of undelivered mail.
+  - Requirements unmet at execution follow the M8 mode. `enforce` refuses and records the refusal. `warn` and `off` send through the contract, so the effect is tracked.
+  - A database from the trial head 6e074ae now upgrades: columns are added before their index.
 - L4 pre-activation review (nine fixes):
   - A reservation is written before every adapter call, so two processes or a restart never send twice. Retries reconcile first.
   - Fallback reasons are now an explicit list, and one caller per request takes the legacy send.

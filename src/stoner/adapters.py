@@ -564,7 +564,8 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     # L4: 사람이 터미널에서 켠 전달 방식만 엔진 계약 경로로 (engine_contract.deliver). 비어 있으면 아래는 기존 경로 그대로.
     # deliver 결과: delivered(우편함 반영까지) · fallback(효과 없음 확인 → 기존 다음 방식) · wait(효과 모름 → 다음 차례에 맞춰 봄)
     # · legacy(M8 이 이 방식의 능력을 인정하지 않음 → 요청을 만들지 않고 이 방식을 기존 코드로)
-    # 끝나지 않은 계약 요청이 있는 세션은 설정·메시지 묶음·경로와 무관하게 그 요청의 복구(재조회·우편함 반영)만 함 (recover)
+    # 끝나지 않은 계약 요청은 설정·메시지 묶음·경로와 무관하게 그 요청으로 먼저 복구(재조회·우편함 반영)하고,
+    # 아직 확인되지 않은 메시지는 어느 경로로도 다시 알리지 않음 (recover 가 돌려준 메시지를 뺌). 다른 메시지는 그대로 진행
     from stoner import engine_contract
     contract = engine_contract.enabled_targets(conn)
     engine_contract.prune(conn, now)
@@ -576,10 +577,11 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
-        if engine_contract.recover(conn, sid, agent, now) == "wait":
+        blocked = engine_contract.recover(conn, sid, agent, now)
+        pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m) and m.id not in blocked]
+        if blocked and not pending:
             results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
             continue
-        pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
         if not pending:
             continue
         agents_of[sid] = agent

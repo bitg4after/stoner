@@ -635,7 +635,6 @@ CREATE TABLE IF NOT EXISTS engine_receipt (
     updated_at      REAL NOT NULL,
     PRIMARY KEY (adapter, operation, request_id)
 );
-CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);
 -- M8 이 보낼 때 판정한 수신자별 경로 (send --require·MCP require). L4 가 실행할 때 이 요구 능력으로 다시 판정하고 근거로 남김
 CREATE TABLE IF NOT EXISTS engine_route (
     message_id      TEXT NOT NULL,
@@ -687,10 +686,15 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
               ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
               ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT"),
-              ("spawned_work", "launch_expires_at", "REAL")]
+              ("spawned_work", "launch_expires_at", "REAL"),
+              # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
+              ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
+              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
+# 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
+POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
-SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
+SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + POST_MIGRATION).encode()) & 0x7FFFFFFF
 
 
 def _owner() -> str:
@@ -916,6 +920,7 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+        conn.execute(POST_MIGRATION)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
         _import_approvals(conn)

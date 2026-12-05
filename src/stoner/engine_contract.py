@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import secrets
@@ -480,21 +481,47 @@ class DbLedger(MutableMapping):
                 out.append(((a, o, rid), r, json.loads(envelope) if envelope else None, bool(notified)))
         return out
 
-    def mark_notified(self, key) -> None:
-        with self.conn:
-            self.conn.execute("UPDATE engine_receipt SET notified = 1 WHERE adapter = ? AND operation = ? "
-                              "AND request_id = ?", tuple(key))
+    def live_messages(self, session: str, ids: list[str], now: float) -> list[str]:
+        """아직 이 세션에 전달될 수 있는 메시지: 있고, 만료 전이고, 이 세션 전달 기록이 없음."""
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        return [r[0] for r in self.conn.execute(
+            f"SELECT id FROM message m WHERE id IN ({marks}) AND (expires_at IS NULL OR expires_at > ?) "
+            "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?)",
+            (*ids, now, session)).fetchall()]
 
-    def prune(self, before: float) -> None:
-        """보관 기간이 지난 끝난 기록만 지움 (끝나지 않은 요청은 남김 — 복구에 필요)."""
-        old = self.conn.execute("SELECT adapter, operation, request_id, receipt, reflected FROM engine_receipt "
-                                "WHERE updated_at < ?", (before,)).fetchall()
-        done = [(a, o, rid) for a, o, rid, text, reflected in old if not _open(_load(text), bool(reflected))]
+    def _keep(self, r: Receipt, reflected: bool, session: str | None, messages: list[str], now: float) -> bool:
+        """보관 기간이 지나도 남길 기록: 결과 세션을 기다리는 resume, 그리고 끝나지 않은 요청 중
+        (wake 면) 그 메시지가 아직 전달될 수 있는 것. 메시지가 만료·삭제·전달됐으면 더 막을 것이 없어 지움."""
+        if r.operation == "resume" and r.effect == "occurred" and r.resulting_session is None:
+            return True
+        if not _open(r, reflected):
+            return False
+        if r.operation != "wake" or not session:
+            return True
+        return bool(self.live_messages(session, messages, now))
+
+    def prune(self, before: float, now: float | None = None) -> None:
+        """보관 기간이 지난 끝난 기록만 지움 (_keep). 제출 경로는 그 메시지가 이 세션에 전달됐거나 만료·삭제된 것만.
+        부른 쪽이 트랜잭션을 열고 있으면 아무것도 하지 않음 (그 트랜잭션을 대신 커밋하지 않게)."""
+        if self.conn.in_transaction:
+            return
+        now = time.time() if now is None else now
+        old = self.conn.execute("SELECT adapter, operation, request_id, receipt, reflected, session_id, messages "
+                                "FROM engine_receipt WHERE updated_at < ?", (before,)).fetchall()
+        done = [(a, o, rid) for a, o, rid, text, reflected, sid, msgs in old
+                if not self._keep(_load(text), bool(reflected), sid, json.loads(msgs or "[]"), now)]
         with self.conn:
             self.conn.executemany("DELETE FROM engine_receipt WHERE adapter = ? AND operation = ? AND request_id = ?",
                                   done)
             self.conn.execute("DELETE FROM engine_event WHERE at < ?", (before,))
-            self.conn.execute("DELETE FROM engine_route WHERE decided_at < ?", (before,))
+            self.conn.execute(
+                "DELETE FROM engine_route WHERE decided_at < ? AND ("
+                "EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = engine_route.message_id "
+                "AND d.session_id = engine_route.session_id) "
+                "OR NOT EXISTS (SELECT 1 FROM message m WHERE m.id = engine_route.message_id "
+                "AND (m.expires_at IS NULL OR m.expires_at > ?)))", (before, now))
 
 
 # ---------- core ----------
@@ -629,8 +656,10 @@ class Core:
         if route is not None and (route.get("adapter", adapter_id) != adapter_id
                                   or route.get("adapter_version") != decl.get("adapter_version")):
             return fail("permanent_failure", "route_mismatch")
-        # 경로가 바뀌었어도 제출 때 승인된 요구 능력으로 다시 판정 (route["required"])
-        needed = {REQUIRED[env.operation], *((route or {}).get("required") or [])}
+        # 경로가 바뀌었어도 제출 때 승인된 요구 능력으로 다시 판정 (route["required"]; enforce=False 면 기록만)
+        needed = {REQUIRED[env.operation]}
+        if (route or {}).get("enforce", True):
+            needed.update((route or {}).get("required") or [])
         supported = all(self._status(decl, c) == "supported" for c in needed)
         key = (adapter_id, env.operation, env.request_id)
         while True:
@@ -1092,10 +1121,14 @@ _EN = {help_: f"{key}: off (default: legacy {transport} path) | on (deliver thro
               "receipts; needs terminal approval)"
        for (transport, key), (_, help_) in zip(TARGETS.items(), SETTINGS.values())}
 _EN["L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는지 알 수 없어 다시 보내지 않습니다 "
-    "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 세션의 새 알림도 기다립니다."] = (
+    "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 메시지는 다시 알리지 않습니다."] = (
     "L4 delivery unconfirmed: it is unknown whether {transport} accepted the notice for {session}, so it is not resent "
-    "(request {rid}). It closes on its own once the mailbox records the delivery (hook delivery etc.); until then new "
-    "notices to this session wait too.")
+    "(request {rid}). It closes on its own once the mailbox records the delivery (hook delivery etc.); until then "
+    "this message is not announced again.")
+_EN["L4 전달 거절(M8 enforce): {session} 의 {transport} 경로에 요구 능력 {missing} 이 "
+    "없어 보내지 않았습니다 (요청 {rid}). 능력이 있는 세션으로 다시 배정하세요."] = (
+    "L4 delivery refused (M8 enforce): the {transport} route of {session} lacks the required {missing}, so nothing "
+    "was sent (request {rid}). Reassign to a capable session.")
 t = i18n.translator(_EN)
 RETENTION = 14 * 86400  # 끝난 receipt·이벤트·제출 경로 기록을 남기는 기간 (끝나지 않은 요청은 기간과 무관하게 남김)
 PRUNE_EVERY = 3600.0
@@ -1113,12 +1146,15 @@ def enabled_targets(conn: sqlite3.Connection) -> set[str]:
 
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
-    """보관 기간이 지난 끝난 기록을 한 시간에 한 번 정리 (DB 파일마다)."""
+    """보관 기간이 지난 끝난 기록을 한 시간에 한 번 정리 (DB 파일마다). 부른 쪽이 트랜잭션을 열고 있으면 다음으로 미룸
+    (그 트랜잭션을 대신 커밋하지 않게)."""
+    if conn.in_transaction:
+        return
     db = str(store.db_path())
     if now - _pruned_at.get(db, 0.0) < PRUNE_EVERY:
         return
     _pruned_at[db] = now
-    DbLedger(conn).prune(now - RETENTION)
+    DbLedger(conn).prune(now - RETENTION, now)
 
 
 def push_request_id(session: str, message_ids: list[str], attempt: int = 0, *, prefix: str = "push",
@@ -1200,87 +1236,134 @@ def _core(conn, ledger: DbLedger, now: float, assignments: dict | None) -> Core:
     return Core(db_targets(conn), clock=lambda: now, sink=MailboxSink(conn, assignments), ledger=ledger)
 
 
-def _notify_unresolved(conn, ledger: DbLedger, key, session: str) -> None:
-    """확인할 수 없는 전달을 dispatcher 에 한 번 알림 (요청마다). 사람이 확인·복구할 수 있게."""
-    ledger.mark_notified(key)
-    disp = mailbox._dispatcher(conn)
-    if not disp:
+@contextlib.contextmanager
+def _write(conn: sqlite3.Connection):
+    """쓰기 잠금을 잡은 한 트랜잭션. 부른 쪽이 이미 트랜잭션을 열었으면 그 안에서 (커밋은 부른 쪽이 함)."""
+    if conn.in_transaction:
+        yield
         return
-    body = t("L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는지 알 수 없어 다시 보내지 않습니다 "
-             "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 세션의 새 알림도 기다립니다.",
-             session=session[:8], transport=key[0], rid=key[2])
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def _notify_once(conn: sqlite3.Connection, key, body: str) -> None:
+    """요청마다 dispatcher 에 한 번: 알림 저장과 통지 표시를 한 트랜잭션에서 (동시 복구에서도 한 번).
+    dispatcher 가 없으면 표시하지 않고 미룸 — 생긴 뒤 다음 차례에 전달."""
+    with _write(conn):
+        disp = mailbox._dispatcher(conn)
+        row = conn.execute("SELECT notified FROM engine_receipt WHERE adapter = ? AND operation = ? AND request_id = ?",
+                           tuple(key)).fetchone()
+        if not disp or not row or row[0]:
+            return
         mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=time.time(),
-                     subject="engine-contract-unresolved " + key[2], body=body)
+                     subject="engine-contract " + key[2], body=body)
+        conn.execute("UPDATE engine_receipt SET notified = 1 WHERE adapter = ? AND operation = ? AND request_id = ?",
+                     tuple(key))
 
 
-def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> str | None:
-    """이 세션에 끝나지 않은 계약 요청이 있으면 설정·메시지 묶음·경로와 무관하게 그 요청(같은 전달 방식·request ID·봉투)
-    의 복구만 함: 재조회(새로 보내지 않음), 확인된 전달의 우편함 반영. 남아 있으면 "wait", 없으면 None."""
+def _unconfirmed_notice(key, session: str) -> str:
+    return t("L4 전달 확인 불가: {session} 의 {transport} 전달이 접수됐는지 알 수 없어 다시 보내지 않습니다 "
+             "(요청 {rid}). hook 전달 등으로 우편함에 기록되면 자동으로 끝나고, 그 전까지 이 메시지는 다시 알리지 않습니다.",
+             session=session[:8], transport=key[0], rid=key[2])
+
+
+def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> set[str]:
+    """이 세션의 끝나지 않은 계약 요청을 설정·메시지 묶음·경로와 무관하게 그 요청(같은 전달 방식·request ID·봉투)으로
+    복구: 재조회(새로 보내지 않음), 확인된 전달의 우편함 반영. 아직 끝나지 않은 요청의 메시지 중 전달될 수 있는 것
+    (만료·삭제·전달 전)을 돌려줌 — push 는 이 메시지만 빼고 나머지를 보냄."""
     ledger = DbLedger(conn)
     open_ = ledger.unresolved(session)
     if not open_:
-        return None
+        return set()
     engine = engine_capabilities._engine(agent)
-    waiting = False
-    for key, _receipt, envelope, notified in open_:
-        if envelope is None:
-            waiting = True
-            continue
-        env = Envelope.from_dict(envelope)
-        core = _core(conn, ledger, now, {m: tuple(a) for m, a in (env.ref.get("assignments") or {}).items()})
-        core.register(LegacyTransport(conn, key[0], engine, session, None, "", ledger))
-        r = core.send(key[0], env)
-        if Core._confirmed_wake(r) and ledger.is_reflected(key):
-            if key[0] == "codex-queue":
-                with conn:
-                    adapters.stop_waiter(conn, session)
-            continue
-        if not _open(ledger.get(key), ledger.is_reflected(key)):
+    blocked: set[str] = set()
+    for key, _receipt, envelope, _notified in open_:
+        if envelope is not None:
+            env = Envelope.from_dict(envelope)
+            core = _core(conn, ledger, now, {m: tuple(a) for m, a in (env.ref.get("assignments") or {}).items()})
+            core.register(LegacyTransport(conn, key[0], engine, session, None, "", ledger))
+            r = core.send(key[0], env)
+            if Core._confirmed_wake(r) and ledger.is_reflected(key):
+                if key[0] == "codex-queue":
+                    with conn:
+                        adapters.stop_waiter(conn, session)
+                continue
+        current = ledger.get(key)
+        if current is None or not _open(current, ledger.is_reflected(key)):
             continue  # stale_target 등으로 끝남
-        waiting = True
-        if phase(ledger.get(key)) in ("in_flight", "unknown") and not notified:
-            _notify_unresolved(conn, ledger, key, session)
-    return "wait" if waiting else None
+        live = ledger.live_messages(session, ledger.messages(key), now)
+        blocked.update(live)
+        if live and phase(current) in ("in_flight", "unknown"):
+            _notify_once(conn, key, _unconfirmed_notice(key, session))
+    return blocked
 
 
 def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
             perform: Callable[[str], str]) -> str:
-    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로 (recover 가 끝나지 않은 요청이 없다고 본 세션만).
+    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로.
     "delivered"(우편함 반영까지 끝남) · "fallback"(효과 없음 확인, 이 호출자가 legacy 다음 방식을 맡음) ·
-    "legacy"(M8 이 이 방식의 능력을 인정하지 않음 — 이 방식을 기존 코드로) ·
-    "wait"(효과 모름·우편함 반영 실패·대상 바뀜·다른 호출자가 맡음 — 다음 차례에 recover 가 이어 감)."""
-    ids = [m.id for m in pending]
+    "legacy"(제출 요구 없이 M8 이 이 방식의 깨우기를 인정하지 않음 — 이 방식을 기존 코드로) ·
+    "wait"(효과 모름·우편함 반영 실패·대상 바뀜·M8 enforce 거절·다른 호출자가 이미 점유 — 다음 차례에 recover 가 이어 감).
+    메시지 점유는 원자적: 쓰기 잠금 안에서 이미 다른 요청이 점유했거나 전달된 메시지를 빼고, 남은 메시지로 예약함."""
     engine = engine_capabilities._engine(agent)
     decl = engine_capabilities.declaration(engine, transport)  # M8 send_plan 이 쓰는 선언
-    required, submitted = submitted_route(conn, session, ids)
-    if any(Core._status(decl, c) != "supported" for c in {REQUIRED["wake"], *required}):
-        return "legacy"  # M8 이 이 방식으로 할 수 없다고 봄: 요청을 만들지 않고 기존 코드 그대로
-    assignments = message_assignments(conn, session, ids)
-    tasks = {a for a in assignments.values()}
-    task, epoch = next(iter(tasks)) if len(tasks) == 1 else (None, None)
     ledger = DbLedger(conn)
+    with _write(conn):
+        taken = set()
+        for key, _r, _e, _n in ledger.unresolved(session):
+            taken.update(ledger.messages(key))
+        live = set(ledger.live_messages(session, [m.id for m in pending], now))
+        pending = [m for m in pending if m.id in live and m.id not in taken]
+        if not pending:
+            return "wait"
+        ids = [m.id for m in pending]
+        required, submitted = submitted_route(conn, session, ids)
+        missing = [c for c in required if Core._status(decl, c) != "supported"]
+        enforce = bool(missing) and engine_capabilities.mode(conn) == "enforce"
+        if not enforce and Core._status(decl, REQUIRED["wake"]) != "supported":
+            return "legacy"  # 제출 요구 없이 이 방식의 깨우기 능력이 없음: 요청을 만들지 않고 기존 코드 그대로
+        assignments = message_assignments(conn, session, ids)
+        tasks = {a for a in assignments.values()}
+        task, epoch = next(iter(tasks)) if len(tasks) == 1 else (None, None)
 
-    def rid(n: int) -> str:
-        return push_request_id(session, ids, n, assignments=assignments)
+        def rid(n: int) -> str:
+            return push_request_id(session, ids, n, assignments=assignments)
 
-    attempt = 0
-    while ledger.fallback_claimed((transport, "wake", rid(attempt))):
-        attempt += 1  # legacy 로 넘긴 요청은 끝: 다음 차례는 새 시도 (요청마다 legacy 는 최대 한 번)
-    ref = {"messages": ids}
-    if assignments:
-        ref["assignments"] = {m: list(a) for m, a in assignments.items()}
-    env = Envelope(contract=CONTRACT, request_id=rid(attempt), operation="wake", session=session, ref=ref,
-                   task=task, epoch=epoch)
-    core = _core(conn, ledger, now, assignments)
-    notice = adapters.pending_notice(conn, session, pending)
-    core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger))
-    route = {"adapter": transport, "adapter_version": decl["adapter_version"], "declaration": decl["version"],
-             "required": required, "submitted": submitted,
-             "rejudged": any(s["transport"] != transport or s["adapter_version"] != decl["adapter_version"]
-                             for s in submitted)}
-    r = core.send(transport, env, route=route)
-    key = (transport, "wake", env.request_id)
+        attempt = 0
+        while ledger.fallback_claimed((transport, "wake", rid(attempt))):
+            attempt += 1  # legacy 로 넘긴 요청은 끝: 다음 차례는 새 시도 (요청마다 legacy 는 최대 한 번)
+        ref = {"messages": ids}
+        if assignments:
+            ref["assignments"] = {m: list(a) for m, a in assignments.items()}
+        env = Envelope(contract=CONTRACT, request_id=rid(attempt), operation="wake", session=session, ref=ref,
+                       task=task, epoch=epoch)
+        key = (transport, "wake", env.request_id)
+        if enforce:  # 보낼 때의 M8 정책을 실행 때도: enforce 면 이 방식으로 보내지 않고 기록·dispatcher 알림
+            if ledger.get(key) is None:
+                refused = Receipt(adapter=transport, operation="wake", request_id=env.request_id, session=session,
+                                  outcome="unsupported", effect="none", error="unsupported_capability", at=now,
+                                  task=task, epoch=epoch)
+                conn.execute(
+                    "INSERT OR IGNORE INTO engine_receipt (adapter, operation, request_id, receipt, messages, fingerprint, "
+                    "route, session_id, envelope, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*key, json.dumps(refused.to_dict()), json.dumps(ids), env.fingerprint(),
+                     json.dumps({"adapter": transport, "required": required, "missing": missing, "enforce": True,
+                                 "submitted": submitted}), session, json.dumps(env.to_dict()), time.time()))
+                _notify_once(conn, key, t("L4 전달 거절(M8 enforce): {session} 의 {transport} 경로에 요구 능력 {missing} 이 "
+                                          "없어 보내지 않았습니다 (요청 {rid}). 능력이 있는 세션으로 다시 배정하세요.",
+                                          session=session[:8], transport=transport, missing=", ".join(missing),
+                                          rid=env.request_id))
+            return "wait"
+        core = _core(conn, ledger, now, assignments)
+        notice = adapters.pending_notice(conn, session, pending)
+        core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger))
+        route = {"adapter": transport, "adapter_version": decl["adapter_version"], "declaration": decl["version"],
+                 "required": required, "missing": missing, "enforce": False, "submitted": submitted,
+                 "rejudged": any(s["transport"] != transport or s["adapter_version"] != decl["adapter_version"]
+                                 for s in submitted)}
+        # 예약(claim)이 이 쓰기 트랜잭션을 커밋함: 점유 확인과 예약 사이에 다른 연결이 끼어들지 못함
+        r = core.send(transport, env, route=route)
     if Core._confirmed_wake(r):
         if not ledger.is_reflected(key):
             return "wait"  # 접수는 됐지만 우편함 반영 실패: 완료 표시·대기자 해제는 반영 뒤 (recover)

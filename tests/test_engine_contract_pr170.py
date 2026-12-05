@@ -110,7 +110,13 @@ def test_an_unfinished_request_is_recovered_before_any_new_send(legacy, change):
             store.set_setting(conn, ec.TARGETS["codex-queue"], "off")
     with conn:
         results = adapters.push(conn, time.time() + 2, herdr={})
-    assert calls == [] and dict(results)[QUEUE] == "delivery unconfirmed → reconciled next round"
+    if change == "new_mail":  # the new message goes out alone; the unconfirmed one is never announced again
+        assert len(calls) == 1 and mid not in " ".join(calls[0])
+        sent = [json.loads(m) for (m,) in conn.execute("SELECT messages FROM engine_receipt WHERE request_id != ?",
+                                                       (key[2],))]
+        assert len(sent) == 1 and mid not in sent[0]
+    else:
+        assert calls == [] and dict(results)[QUEUE] == "delivery unconfirmed → reconciled next round"
     assert ec.phase(_receipt(conn, key)) == "in_flight"
 
 
@@ -190,16 +196,33 @@ def _plan(sid, transport, version, required):
                                                   "adapter_version": version}]}
 
 
-def test_the_submitted_requirement_is_judged_again_at_execution(legacy):
+def _enforce(conn):
+    with conn:
+        store.set_setting(conn, engine_capabilities.MODE, "enforce")
+        store.approve_setting(conn, engine_capabilities.MODE)
+
+
+@pytest.mark.parametrize("mode", ["warn", "enforce"])
+def test_the_submitted_requirement_is_judged_again_at_execution(legacy, mode):
     conn, calls, _, _ = legacy
+    _dispatcher(conn)
     _turn_on(conn, "codex-queue")
+    if mode == "enforce":
+        _enforce(conn)
     mid = _handoff(conn, QUEUE)
     with conn:  # submitted while the session was on herdr, requiring ask.present, which codex-queue does not declare
         engine_capabilities.record_plan(conn, mid, _plan(QUEUE, "herdr-prompt", "herdr-prompt/1", ["ask.present"]))
-    with conn:
-        adapters.push(conn, time.time(), herdr={})
-    assert ec.DbLedger(conn).unresolved(QUEUE) == [] and conn.execute("SELECT COUNT(*) FROM engine_receipt").fetchone() == (0,)
-    assert [c[1] for c in calls] == ["queue"]  # legacy path, as M8 would judge it today
+    for _ in range(2):
+        with conn:
+            adapters.push(conn, time.time(), herdr={})
+    stored = json.loads(conn.execute("SELECT receipt FROM engine_receipt").fetchone()[0])
+    route = json.loads(conn.execute("SELECT route FROM engine_receipt").fetchone()[0])
+    assert route["missing"] == ["ask.present"]
+    if mode == "enforce":  # refused as M8 enforce would, recorded, dispatcher told once, nothing sent
+        assert calls == [] and (stored["outcome"], stored["error"]) == ("unsupported", "unsupported_capability")
+        assert len(_notices(conn)) == 1
+    else:  # warn: sent, but through the contract so a lost reply is still tracked
+        assert len(calls) == 1 and (stored["outcome"], stored["effect"]) == ("delivered", "occurred")
 
 
 def test_the_route_records_the_submitted_route_and_the_rejudgement(legacy):
@@ -297,25 +320,41 @@ def test_retention_keeps_unfinished_requests():
     ledger = ec.DbLedger(conn)
     old = time.time() - ec.RETENTION - 10
 
-    def put(rid, outcome, effect, error=None, reflected=0):
-        r = ec.Receipt(adapter="codex-queue", operation="wake", request_id=rid, session=QUEUE, outcome=outcome,
-                       effect=effect, error=error)
+    now = time.time()
+    with conn:  # a 30-day handoff still pending after 14 days, and one that expired
+        live = mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=QUEUE, body="b", now=old)
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now + 16 * 86400, live))
+        gone = mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=QUEUE, body="b", now=old)
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now - 1, gone))
+        done = mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=QUEUE, body="b", now=old)
+        mailbox.mark_delivered(conn, [done], QUEUE, "codex-queue", old)
+
+    def put(rid, outcome, effect, error=None, reflected=0, messages=(), op="wake", resulting=None):
+        r = ec.Receipt(adapter="codex-queue", operation=op, request_id=rid, session=QUEUE, outcome=outcome,
+                       effect=effect, error=error, resulting_session=resulting)
         with conn:
             conn.execute("INSERT INTO engine_receipt (adapter, operation, request_id, receipt, reflected, session_id, "
-                         "updated_at) VALUES ('codex-queue', 'wake', ?, ?, ?, ?, ?)",
-                         (rid, json.dumps(r.to_dict()), reflected, QUEUE, old))
+                         "messages, updated_at) VALUES ('codex-queue', ?, ?, ?, ?, ?, ?, ?)",
+                         (op, rid, json.dumps(r.to_dict()), reflected, QUEUE, json.dumps(list(messages)), old))
 
-    put("done", "delivered", "occurred", reflected=1)
-    put("failed", "retryable_failure", "none", "disconnected")
-    put("open", "timeout", "unknown", "in_flight")
-    put("unreflected", "delivered", "occurred")
+    put("done", "delivered", "occurred", reflected=1, messages=[done])
+    put("failed", "retryable_failure", "none", "disconnected", messages=[live])
+    put("open", "timeout", "unknown", "in_flight", messages=[live])
+    put("unreflected", "delivered", "occurred", messages=[live])
+    put("open-expired", "timeout", "unknown", "in_flight", messages=[gone])
+    put("resume-waiting", "accepted", "occurred", op="resume")
+    put("resume-done", "delivered", "occurred", op="resume", resulting=PANE)
     with conn:
         conn.execute("INSERT INTO engine_event (adapter, event_id, session_id, message_id, state, receipt, at) "
                      "VALUES ('fake/1', 'e', ?, 'm', '', '{}', ?)", (QUEUE, old))
-    ledger.prune(time.time() - ec.RETENTION)
+        for mid in (live, gone, done):
+            conn.execute("INSERT INTO engine_route (message_id, session_id, transport, adapter_version, required, "
+                         "decided_at) VALUES (?, ?, 'codex-queue', 'codex-queue/1', '[]', ?)", (mid, QUEUE, old))
+    ledger.prune(now - ec.RETENTION, now)
     left = {r[0] for r in conn.execute("SELECT request_id FROM engine_receipt")}
-    assert left == {"open", "unreflected"}
+    assert left == {"open", "unreflected", "resume-waiting"}
     assert conn.execute("SELECT COUNT(*) FROM engine_event").fetchone() == (0,)
+    assert [r[0] for r in conn.execute("SELECT message_id FROM engine_route")] == [live]
 
 
 # ---------- resume follow-up from the earlier review table ----------
@@ -337,3 +376,110 @@ def test_a_later_receipt_fills_the_resume_session():
     again = core.report("fake/1", token, QUEUE, {"contract": ec.CONTRACT, "type": "receipt", "operation": "resume",
                                                  "request_id": "r1", "resulting_session": PANE})
     assert again.resulting_session == PANE and core.ledger[("fake/1", "resume", "r1")].resulting_session == PANE
+
+
+# ---------- round 2 (.brief/stoner-review-170-r2-20261205.md) ----------
+
+def test_overlapping_pushes_never_announce_the_same_message_twice(legacy):
+    """r2-1: a second worker with an older pending list runs while the first is inside codex queue."""
+    conn, calls, outcome, _ = legacy
+    _turn_on(conn, "codex-queue")
+    first = _handoff(conn, QUEUE)
+    stale = [m for m in mailbox.pending_for(conn, QUEUE, time.time()) if m.id == first]
+    _handoff(conn, QUEUE)
+    other = store.connect()
+    seen = []
+
+    def overlap():
+        if not seen:
+            seen.append(ec.deliver(other, "codex-queue", QUEUE, "codex", stale, time.time(),
+                                   lambda notice: adapters.codex_queue_outcome(QUEUE, notice)))
+
+    outcome["during"], outcome["contract"] = overlap, "unknown"
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert seen == ["wait"] and len(calls) == 1  # the first message is already held by the first request
+    with conn:
+        assert ec.deliver(conn, "codex-queue", QUEUE, "codex", stale, time.time(),
+                          lambda notice: adapters.codex_queue_outcome(QUEUE, notice)) == "wait"
+    assert len(calls) == 1
+
+
+def test_a_delivered_message_in_an_old_list_is_not_sent_again(legacy):
+    conn, calls, _, _ = legacy
+    _turn_on(conn, "codex-queue")
+    mid = _handoff(conn, QUEUE)
+    stale = mailbox.pending_for(conn, QUEUE, time.time())
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert ec.deliver(conn, "codex-queue", QUEUE, "codex", stale, time.time(),
+                      lambda notice: adapters.codex_queue_outcome(QUEUE, notice)) == "wait"
+    assert len(calls) == 1 and conn.execute("SELECT message_id FROM delivery").fetchall() == [(mid,)]
+
+
+def test_push_with_everything_off_leaves_the_callers_transaction_alone(monkeypatch):
+    """r2-2: the periodic prune must not commit what the caller has not committed."""
+    monkeypatch.setattr(ec, "_pruned_at", {})
+    conn = store.connect()
+    conn.execute("INSERT INTO setting (key, value) VALUES ('probe_key', 'x')")
+    assert conn.in_transaction
+    adapters.push(conn, time.time(), herdr={})
+    conn.rollback()
+    assert conn.execute("SELECT 1 FROM setting WHERE key = 'probe_key'").fetchone() is None
+    with conn:
+        adapters.push(conn, time.time(), herdr={})  # outside a transaction the prune runs on its own
+    assert ec._pruned_at
+
+
+def test_an_expired_unconfirmed_message_does_not_hold_up_later_mail(legacy):
+    """r2-3: only the unconfirmed messages wait; once they expire nothing is blocked."""
+    conn, calls, _, _ = legacy
+    _turn_on(conn, "codex-queue")
+    mid = _handoff(conn, QUEUE)
+    key = _reservation(conn, mid)
+    with conn:
+        conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (time.time() - 1, mid))
+        store.set_setting(conn, ec.TARGETS["codex-queue"], "off")
+    later = _handoff(conn, QUEUE)
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert len(calls) == 1 and conn.execute("SELECT message_id FROM delivery").fetchall() == [(later,)]
+    assert ec.phase(_receipt(conn, key)) == "in_flight"  # the unknown effect stays on record
+
+
+def test_the_dispatcher_notice_waits_for_a_dispatcher(legacy):
+    """r2-4: no dispatcher yet → nothing marked; one appears → told once, even across repeated recoveries."""
+    conn, calls, _, _ = legacy
+    _turn_on(conn, "codex-queue")
+    mid = _handoff(conn, QUEUE)
+    key = _reservation(conn, mid)
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert conn.execute("SELECT notified FROM engine_receipt WHERE request_id = ?", (key[2],)).fetchone() == (0,)
+    _dispatcher(conn)
+    for _ in range(2):
+        with conn:
+            adapters.push(conn, time.time(), herdr={})
+        ec.recover(store.connect(), QUEUE, "codex", time.time())  # another connection recovering too
+    assert len(_notices(conn)) == 1 and calls == []
+
+
+def test_a_database_from_the_previous_pr_head_upgrades():
+    """6e074ae created engine_receipt without session_id/envelope/notified; the index must come after the columns."""
+    conn = store.connect()
+    with conn:
+        conn.execute("DROP INDEX IF EXISTS engine_receipt_session")
+        conn.execute("DROP TABLE engine_receipt")
+        conn.execute("CREATE TABLE engine_receipt (adapter TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT "
+                     "NULL, receipt TEXT NOT NULL, messages TEXT NOT NULL DEFAULT '[]', fingerprint TEXT, route TEXT, "
+                     "reflected INTEGER NOT NULL DEFAULT 0, fallback INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT "
+                     "NULL, PRIMARY KEY (adapter, operation, request_id))")
+        conn.execute("INSERT INTO engine_receipt (adapter, operation, request_id, receipt, updated_at) "
+                     "VALUES ('codex-queue', 'wake', 'old', '{}', 1)")
+        conn.execute("PRAGMA user_version = 1955455255")
+    conn.close()
+    conn = store.connect()
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(engine_receipt)")}
+    assert {"session_id", "envelope", "notified"} <= cols
+    assert conn.execute("SELECT request_id FROM engine_receipt").fetchall() == [("old",)]
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
