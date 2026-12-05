@@ -207,7 +207,9 @@ def test_candidate_filter_resolves_actual_transport_within_the_same_engine(conn,
     assert recipients(plan) == sorted([(PASSIVE, ["wake@idle"]), (QUEUE, [])])
     assert plan["declaration_version"] == declarations().declaration("codex", "codex-queue")["version"]
     assert plan["target"] == QUEUE
-    assert plan["missing"] == []
+    # 그룹 주소는 실제로 받을 세션 모두로 판정 (#165 리뷰 P1): PASSIVE 도 같은 handoff 를 받으므로 부족함
+    assert (plan["missing"], plan["lacking"], plan["eligible"]) == (["wake@idle"], [PASSIVE], False)
+    assert plan["alternatives"] == [QUEUE]  # 명시 대상으로 고르면 그 세션만 받음
 
 
 def test_passive_only_pool_provides_a_next_action(conn, explain):

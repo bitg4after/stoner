@@ -29,6 +29,8 @@ _EN = {
     "[능력 경고] {sender} → {address}: {problem} (capability_routing={mode}, 선언 {version}) · {alts}":
         "[capability warning] {sender} → {address}: {problem} (capability_routing={mode}, declaration {version}) · {alts}",
     "받을 세션 없음": "no recipient session",
+    "{caps} 를 지원한다고 선언된 엔진·전달 방식이 없음": "no engine or transport declares support for {caps}",
+    "능력 갖춘 열린 세션 없음": "no open session has it",
 }
 t = i18n.translator(_EN)
 
@@ -100,14 +102,41 @@ def verdict(plan: dict, mode_: str, explicit_mode_: str) -> str:
 
 
 def problem(plan: dict) -> str:
-    """사람이 읽을 한 줄: 무엇이 부족한지."""
-    who = plan["target"][:8] if plan["target"] else (plan["address"] if plan["recipients"] else t("받을 세션 없음"))
+    """사람이 읽을 한 줄: 어느 수신 세션에 무엇이 부족한지 (그룹 주소면 부족한 수신자 모두)."""
+    who = ", ".join(s[:8] for s in plan["lacking"]) or (plan["address"] if plan["recipients"] else t("받을 세션 없음"))
     return t("{target} 에 필요 능력 부족: {caps}", target=who, caps=", ".join(plan["missing"]) or "-")
 
 
+def supported_somewhere(capability: str) -> bool:
+    """어느 (엔진, 전달 방식) 선언이라도 이 능력을 지원한다고 근거를 갖고 있는지."""
+    return any(c.get(capability, ("",))[0] == "supported" for c in _DECLARED.values())
+
+
+def _new_session_covers(caps) -> bool:
+    """--to new (기본 claude) 로 띄운 세션의 선언이 이 능력들을 모두 지원하는지."""
+    table = declaration("claude", "claude-rewake")["capabilities"]
+    return all(table[c]["status"] == "supported" for c in caps)
+
+
 def alternatives_line(plan: dict) -> str:
-    return (t("대안: {ids}", ids=", ".join(s[:8] for s in plan["alternatives"])) if plan["alternatives"]
-            else t("능력 갖춘 열린 세션 없음 (새 세션은 --to new)"))
+    if plan["alternatives"]:
+        return t("대안: {ids}", ids=", ".join(plan["alternative_refs"]))
+    unsupported = [c for c in plan["missing"] if not supported_somewhere(c)]
+    if unsupported:
+        return t("{caps} 를 지원한다고 선언된 엔진·전달 방식이 없음", caps=", ".join(unsupported))
+    if _new_session_covers(plan["missing"]):
+        return t("능력 갖춘 열린 세션 없음 (새 세션은 --to new)")
+    return t("능력 갖춘 열린 세션 없음")
+
+
+def short_refs(conn, sids) -> list[str]:
+    """send --to session: 에 그대로 쓸 수 있는 ID: 앞 8자가 기록된 다른 세션과 겹치지 않으면 8자, 겹치면 전체."""
+    out = []
+    for sid in sids:
+        n = conn.execute("SELECT COUNT(*) FROM agent_session WHERE substr(session_id, 1, ?) = ?",
+                         (store.SESSION_PREFIX_MIN, sid[:store.SESSION_PREFIX_MIN])).fetchone()[0]
+        out.append(sid[:store.SESSION_PREFIX_MIN] if n == 1 else sid)
+    return out
 
 
 def dispatcher_notice(plan: dict, sender: str, mode_: str) -> str:
@@ -212,9 +241,11 @@ def _excluded(conn: sqlite3.Connection) -> set[str]:
 
 def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, to_value: str | None,
             required: list[str], now: float, herdr: dict | None = None, routed_from: str | None = None,
-            notice: str | None = None) -> dict:
+            notice: str | None = None, refs=()) -> dict:
     """send 미리보기. to_type·to_value 는 via_dispatcher 를 거친 실제 주소, routed_from 은 바뀌기 전 주소(경유일 때).
-    읽기만 함. enforcement 는 지금 설정으로 send 가 적용할 판정 (verdict 와 같은 함수)."""
+    refs 는 send 의 --ref (우편함이 event 를 handoff 로 바꾸는지 판정). 읽기만 함.
+    enforcement 는 지금 설정으로 send 가 적용할 판정 (verdict 와 같은 함수).
+    그룹 주소(agent·ticket·worktree·broadcast)는 실제로 받을 열린 세션 모두를 기준으로 판정함: 하나라도 부족하면 eligible 아님."""
     required = normalize(required)
     herdr = adapters.herdr_agents() if herdr is None else herdr
     explicit = None
@@ -223,26 +254,32 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         if row:
             to_type, to_value = "session", row[0]
     if to_type == "session" and to_value:
-        explicit = _session(conn, store.resolve_session(conn, to_value), required, now, herdr)
+        sid = store.resolve_session(conn, to_value)
+        explicit = _session(conn, sid, required, now, herdr)
+        # 우편함이 저장할 종류로 판정 (dispatcher 가 handoff 를 ref 로 단 event 는 handoff 로 저장됨)
+        kind = mailbox._dispatcher_wake(conn, kind, sender, sid, refs, "normal")[0]
     open_ids = [r[0] for r in conn.execute(
         "SELECT session_id FROM agent_session WHERE ended_at IS NULL ORDER BY last_seen_at DESC, session_id")]
     recipients = [] if to_type in SESSIONLESS else [
         s for s in (_session(conn, sid, required, now, herdr) for sid in open_ids
                     if mailbox.addressed_to(conn, sid, sender, to_type, to_value)) if s]
     if explicit:
-        target = explicit
+        target, lacking = explicit, ([] if explicit["eligible"] else [explicit])
     else:
         target = next((s for s in recipients if s["eligible"]), None)
-    if target:
-        missing, eligible = target["missing"], target["eligible"]
+        lacking = [s for s in recipients if not s["eligible"]] if required else []
+    eligible = bool(target) and target["eligible"] and not lacking
+    if lacking:
+        missing = [c for c in required if any(c in s["missing"] for s in lacking)]
+    elif target:
+        missing = target["missing"]
     else:
-        closest = min(recipients, key=lambda s: len(s["missing"]), default=None)
-        missing, eligible = (closest["missing"] if closest else list(required)), False
-    taken = {s["session_id"] for s in recipients} | ({target["session_id"]} if target else set())
-    taken |= _excluded(conn) | {sender}
+        missing = list(required)
+    excluded = {s["session_id"] for s in lacking} | _excluded(conn) | {sender}
     sessionless = to_type in SESSIONLESS
+    # 대안: 요구를 채우는 열린 세션 (그룹 안의 적격 수신자 포함 — 명시 대상으로 고르면 그 세션만 받음)
     alternatives = [] if eligible or not required or sessionless else [
-        sid for sid in open_ids if sid not in taken
+        sid for sid in open_ids if sid not in excluded
         and (s := _session(conn, sid, required, now, herdr)) and s["eligible"]]
     if sessionless:
         # 채널·사람·agentnet 주소는 작업 세션을 고르지 않음: 요구 능력은 해당 없음
@@ -250,8 +287,9 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         action = "not_applicable" if required else "send"
     elif eligible:
         action = "send"
-    elif kind == "event" and target and target["open"]:
-        action = "send_passive"  # 정보성 메시지는 수동 우편함으로도 받을 수 있음 (다음 활동 때 hook-inject·inbox)
+    elif kind == "event" and (explicit["open"] if explicit else bool(recipients)):
+        # 정보성 메시지는 열린 수신자의 수동 우편함으로도 받을 수 있음 (다음 활동 때 hook-inject·inbox)
+        action = "send_passive"
     else:
         action = "select_capable_session"
     plan = {
@@ -271,6 +309,8 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         "missing": missing,
         "eligible": eligible,
         "alternatives": alternatives,
+        "alternative_refs": short_refs(conn, alternatives),  # --to session: 에 그대로 쓸 수 있는 ID
+        "lacking": [s["session_id"] for s in lacking] if not sessionless else [],
         "next_action": action,
         # 큐에 들어간 것(accepted·codex queue 성공)은 작업자가 이어 받았다는 확인이 아님 — 수신은 ack 로만
         "receipt": "ack",

@@ -260,3 +260,86 @@ def test_send_uses_the_explain_decision(conn, monkeypatch, capsys):
     monkeypatch.setattr(engine_capabilities, "explain", spy)
     send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
     assert calls == [["wake@idle"]]
+
+
+# ---------- #165 리뷰 후속 ----------
+
+def test_mixed_group_is_judged_on_every_actual_recipient(conn, monkeypatch, capsys):
+    # agent:codex 는 QUEUE(깨울 수 있음)와 PASSIVE(수동) 둘 다에 감: 하나만 보고 pass 하면 안 됨. warn 은 전달을 바꾸지 않음
+    with_dispatcher(conn)
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "x", "--from", "user", "--kind", "handoff", "--to", "agent:codex",
+                                      "--require", "wake", "--explain", "--json"])
+    cli.main()
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["enforcement"]["verdict"] == "warn" and plan["eligible"] is False
+    assert plan["lacking"] == [PASSIVE]
+    code, _, err = send(monkeypatch, capsys, "agent:codex", "wake")
+    assert code == 0 and PASSIVE[:8] in err
+    assert [m[2:4] for m in messages(conn) if m[1] == "user"] == [("agent", "codex")]
+    assert len(messages(conn, DISPATCHER)) == 1
+    setting(conn, engine_capabilities.MODE, "enforce", approved=True)
+    code, _, err = send(monkeypatch, capsys, "agent:codex", "wake")
+    assert code != 0 and QUEUE[:8] in err  # 받을 수 있는 쪽을 명시 대상으로 고르라고
+    assert len([m for m in messages(conn) if m[1] == "user"]) == 1
+
+
+@pytest.mark.parametrize("destination", ["new", "new:{cwd}"])
+def test_require_refuses_both_new_session_forms(conn, monkeypatch, capsys, tmp_path, destination):
+    def launch(*args, **kwargs):
+        pytest.fail("launched a new session")
+
+    monkeypatch.setattr(ingress, "handoff_new", launch)
+    code, _, _ = send(monkeypatch, capsys, destination.format(cwd=tmp_path), "wake@idle")
+    assert code != 0
+    assert messages(conn) == []
+
+
+def test_event_that_becomes_a_handoff_is_judged_as_a_handoff(conn, monkeypatch, capsys):
+    # dispatcher 가 기존 handoff 를 ref 로 단 event 는 우편함이 handoff 로 저장함 → 수동 우편함 예외 아님
+    with_dispatcher(conn)
+    with conn:
+        from stoner import mailbox
+        hid = mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=DISPATCHER, body="job",
+                           now=time.time())
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "do it", "--from", DISPATCHER, "--kind", "event",
+                                      "--ref", f"#{hid}", "--to", f"session:{PASSIVE}", "--require", "wake"])
+    cli.main()
+    err = capsys.readouterr().err
+    assert "wake@idle" in err
+    assert [m[0] for m in messages(conn, PASSIVE)] == ["handoff"]
+
+
+def test_informational_event_to_a_passive_group_is_not_warned(conn, monkeypatch, capsys):
+    with_dispatcher(conn)
+    code, _, err = send(monkeypatch, capsys, "agent:gemini", "wake", kind="event")
+    assert code == 0 and "wake@idle" not in err
+    assert messages(conn, DISPATCHER) == []
+    setting(conn, engine_capabilities.MODE, "enforce", approved=True)
+    code, _, _ = send(monkeypatch, capsys, "agent:gemini", "wake", kind="event")
+    assert code == 0 and len([m for m in messages(conn) if m[1] == "user"]) == 2
+
+
+def test_repeated_warnings_are_folded_into_one_dispatcher_event(conn, monkeypatch, capsys):
+    with_dispatcher(conn)
+    for _ in range(3):
+        code, _, err = send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
+        assert code == 0 and "wake@idle" in err  # 보낸 쪽에는 매번 경고
+    notes = messages(conn, DISPATCHER)
+    assert len(notes) == 1 and "×3" in notes[0][4]
+
+
+def test_alternatives_are_ids_that_resolve(conn, monkeypatch, capsys, tmp_path):
+    twins = ("samepref-queue-1", "samepref-queue-2")
+    with conn:
+        for sid in twins:
+            store.insert_session(conn, sid, "codex", None, [], str(tmp_path), 4242, time.time())
+            adapters.codex_wait(conn, sid, time.time())
+    _, _, err = send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
+    for sid in twins:
+        assert sid in err
+        assert store.expand_session(conn, sid) == sid
+
+
+def test_no_declared_support_does_not_suggest_a_new_session(conn, monkeypatch, capsys):
+    _, _, err = send(monkeypatch, capsys, f"session:{PASSIVE}", "resume")
+    assert "resume@exited" in err and "--to new" not in err

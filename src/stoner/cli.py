@@ -67,6 +67,8 @@ _EN = {
     "--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)":
         "--require cannot be used with --to new (a session that does not exist yet cannot be checked)",
     "경고: {problem} · {alts}": "warning: {problem} · {alts}",
+    "보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})":
+        "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
@@ -700,7 +702,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     def failed(reason: str) -> SystemExit:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
 
-    if args.require and args.to.startswith("new:") and not args.reply:
+    if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(t("--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)"))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
@@ -803,17 +805,32 @@ def _capability_plan(conn, args, sender, kind, to_type, to_value, r) -> dict:
     rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
     return engine_capabilities.explain(
         conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
-        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
+        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice,
+        refs=args.ref)
+
+
+CAPABILITY_FOLD_SEC = 600  # 같은 발신자·주소·부족 능력의 dispatcher 경고는 이 안에서 한 건으로 묶음 (깨우기도 한 번)
 
 
 def _capability_warning(conn, plan: dict, sender: str) -> None:
-    """warn: 보낸 뒤 경고를 stderr 로, dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분)."""
+    """warn: 보낸 뒤 경고를 stderr 로(매번), dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분).
+    반복 알림은 새 메시지 대신 앞 알림 본문의 횟수(×N)만 올림."""
     print(t("경고: {problem} · {alts}", problem=engine_capabilities.problem(plan),
             alts=engine_capabilities.alternatives_line(plan)), file=sys.stderr)
     disp = mailbox._dispatcher(conn)
-    if disp and store.resolve_session(conn, sender) != disp:
-        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=time.time(),
-                     body=engine_capabilities.dispatcher_notice(plan, sender, plan["enforcement"]["mode"]))
+    if not disp or store.resolve_session(conn, sender) == disp:
+        return
+    now = time.time()
+    key = f"capability-warning {sender} {plan['address']} {','.join(plan['missing'])}"
+    body = engine_capabilities.dispatcher_notice(plan, sender, plan["enforcement"]["mode"])
+    row = conn.execute("SELECT id, body FROM message WHERE sender = 'stoner' AND to_type = 'session' AND to_value = ? "
+                       "AND subject = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+                       (disp, key, now - CAPABILITY_FOLD_SEC)).fetchone()
+    if row:
+        count = int(m.group(1)) + 1 if (m := re.search(r" ×(\d+)$", row[1])) else 2
+        conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"{body} ×{count}", row[0]))
+        return
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=now, subject=key, body=body)
 
 
 def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
@@ -835,7 +852,11 @@ def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
               + (t("부족: {caps}", caps=", ".join(rec["missing"])) if rec["missing"] else "ok"))
     print(t("추천 대상: {target} · 다음: {action}", target=plan["target"] or "-", action=plan["next_action"]))
     if plan["alternatives"]:
-        print(t("대안: {ids}", ids=", ".join(s[:8] for s in plan["alternatives"])))
+        print(t("대안: {ids}", ids=", ".join(plan["alternative_refs"])))
+    if plan["required"]:
+        e = plan["enforcement"]
+        print(t("보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})",
+                verdict=e["verdict"], mode=e["mode"], explicit=e["explicit_mode"]))
 
 
 def _push(conn) -> None:
