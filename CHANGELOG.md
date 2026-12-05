@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+- L2 design draft ([docs/design/l2.md](docs/design/l2.md)): proposes running listen, failover and the dispatcher on an always-on node, with an append-only event log and a replica per machine. Documentation only; nothing changes in behavior.
+
 - L4 phase 2: the engine contract can now deliver for one transport at a time. The settings are `engine_contract_codex_queue`, `engine_contract_cmux_message` and `engine_contract_herdr_prompt`, all `off` by default. `on` takes effect only after terminal approval, the M4 path. With everything off, `adapters.push` is unchanged and writes no receipt. Receipts are now stored in the database (new `engine_receipt` and `engine_event` tables, created on upgrade), so after a restart the same request returns its record instead of sending again. Delivery rows keep the legacy adapter names and message IDs. Fallback to the legacy next route happens only for an allowed reason with no effect, and one caller takes it per request. Ambiguous requests wait to be reconciled. Turning a target off replays nothing.
 - L4 PR #170 review (seven fixes):
   - Elapsed time no longer counts as "no effect". An unconfirmed request is never resent. It closes when delivery rows appear (for example from hook delivery), and the dispatcher is told once.
