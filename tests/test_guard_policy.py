@@ -308,6 +308,31 @@ def test_shadow_compares_without_raw_payloads(sessions):
     assert noisy > 0 and legacy["false_positive"] >= noisy and counts["false_positive"] < legacy["false_positive"]
 
 
+# 안내문이 권하는 로그 읽기(stoner log --file)를 반복문·파이프 안에서 부른 모양 (12-06 동작 테스트에서 확인 창이 뜸)
+LOG_FILE_READS = [
+    'for f in auto-allow hook-errors watchdog; do echo "=== $f"; stoner log --file $f -n 15 2>&1 | cut -c1-220; done',
+    "stoner log --file listen -n 30000 2>&1 | awk '$1==\"2026-12-05\"' | head -40",
+    "stoner log -n 50 --file listen --grep 실패 | tail -5",
+]
+
+
+@pytest.mark.parametrize("command", LOG_FILE_READS)
+def test_log_file_read_is_not_a_prompt_for_unmarked_sessions(sessions, command):
+    """stoner log --file 은 정해진 로그의 끝부분을 가려서 보여 주는 읽기 전용 명령 → 표시 없는 세션은 legacy·표 모두 확인 없음.
+    표시가 붙은 세션은 그대로 차단, 같은 줄의 SQL 읽기(stoner query)·쓰기는 그대로 확인."""
+    gp = policy()
+    assert _verdict("plain", command) in (None, "allow")
+    assert gp.evaluate(command, "/repo", "unmarked").verdict == "allow"
+    assert _verdict("marked", command) == guard.DENY
+    assert gp.evaluate(command, "/repo", "marked").verdict == "deny"
+    assert gp.evaluate(command, "/repo", "dispatcher").verdict == "allow"
+    mixed = f"{command}; stoner config set root /"
+    assert _verdict("plain", mixed) == guard.ASK
+    assert gp.evaluate(mixed, "/repo", "unmarked").verdict == "ask"
+    # SQL 읽기는 표 판정에서 그대로 확인 (hook 에서는 readonly 빠른 경로가 먼저 봄 — 이번 변경과 무관)
+    assert gp.evaluate(f"{command}; stoner query 'SELECT id FROM message'", "/repo", "unmarked").verdict == "ask"
+
+
 def test_no_protected_fixture_becomes_allowed(sessions):
     """legacy 가 ask·deny 인 실제 실행은 표에서도 allow 가 되지 않음 (allow 로 바뀌는 것은 검토한 검색·글뿐)."""
     gp = policy()

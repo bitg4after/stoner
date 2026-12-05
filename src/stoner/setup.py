@@ -114,6 +114,10 @@ _EN = {
         "(to turn it on: stoner config set wake_terminal on)",
     "없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)":
         "without it keep stoner listen running yourself to get channel messages (stoner install-listen --channel <channel>)",
+    "listen 이 설치본과 다른 코드로 돎 → 실험 옵션이 필요 없으면 stoner install-listen --channel {channel} 로 되돌림":
+        "listen runs code other than the install → if the experimental options are not needed, restore it with "
+        "stoner install-listen --channel {channel}",
+    "<채널>": "<channel>",
     "Slack·Telegram 으로 받은 일은 stoner listen 이 dispatcher 세션을 띄워 나눠 줌. 띄울 도구 (설치된 것):":
         "stoner listen starts a dispatcher session to hand out work from Slack/Telegram. Tool to start it (installed):",
     "(감지)": "(detected)",
@@ -214,7 +218,8 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
     agents = [a for a in ("claude", "codex") if _which(a)]
     sync_plist = install.PLIST if install.PLIST.exists() else None
     listen_plist = install.listen_plist_path()
-    root = root if root is not None else store.work_root()
+    listen_code = install.listen_code_problems()  # plist·실행 중 listen 이 설치본과 다른 코드를 가리키는 근거
+    root =root if root is not None else store.work_root()
     integrations = integrations or _integrations()
     hooks, mcp = integrations.hooks, integrations.mcp
     skills = [str(p) for p in integrations.skills]
@@ -258,7 +263,11 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
               t("없으면 Slack·Telegram 으로 받은 일이 dispatcher 를 맡는 세션이 생길 때까지 대기 (stoner setup 이 제안)")),
         Check(t("dispatcher 원칙 (설정 dispatcher_principles)"), False, principles.lower() not in ("off", "none"),
               principles or t("stoner 기본 원칙 (stoner role --principles 로 봄)"), t("off: 원칙 없이 띄움")),
-        Check(t("listen 상시 실행 (launchd)"), False, listen_plist.exists(), str(listen_plist),
+        Check(t("listen 상시 실행 (launchd)"), False, listen_plist.exists() and not listen_code, str(listen_plist),
+              " · ".join([*listen_code, t("listen 이 설치본과 다른 코드로 돎 → 실험 옵션이 필요 없으면 stoner install-listen "
+                                         "--channel {channel} 로 되돌림",
+                                         channel=install.listen_plist_channel() or t("<채널>"))])
+              if listen_code else
               t("없으면 stoner listen 을 직접 켜 둬야 채널 메시지를 받음 (stoner install-listen --channel <채널>)")),
         Check(t("쉬는 세션 자동 깨우기 (터미널 자동 입력)"), False, wake_terminal,
               t("켜짐 · 끄려면 stoner config set wake_terminal off"),

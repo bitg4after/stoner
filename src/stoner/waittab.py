@@ -22,11 +22,27 @@
 import json
 import os
 import re
+import hashlib
 import sqlite3
 import time
 
 from stoner import adapters, i18n, ingress, store, timing
 from stoner.proc import run
+
+
+def input_key(payload: dict) -> str | None:
+    """도구 이름·입력으로 만든 키. Claude PermissionRequest 입력에는 tool_use_id 가 없어서
+    (code.claude.com/docs/en/hooks#permissionrequest-input) 확인 창과 그 도구의 PostToolUse 를 이 키로 잇는다."""
+    tool, data = payload.get("tool_name"), payload.get("tool_input")
+    if not tool or not isinstance(data, dict):
+        return None
+    raw = json.dumps([tool, data], sort_keys=True, ensure_ascii=False, default=str)
+    return "in:" + hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def tool_key(payload: dict) -> str | None:
+    """확인 창의 도구를 가리키는 대기 키: tool_use_id 가 있으면 그것, 없으면(Claude) input_key."""
+    return payload.get("tool_use_id") or input_key(payload)
 
 _EN = {
     "off 면 사용자 응답을 기다리는 탭을 옮기거나 제목에 ⏳ 를 붙이지 않음 (기본 on, Orca 는 on 으로 직접 켰을 때만)":
@@ -108,8 +124,11 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
                          + ("" if failures else ", mode = NULL, target = NULL, origin = NULL, "
                             "origin_index = NULL, old_title = NULL") + " WHERE session_id = ?",
                          (now, reason, tool_use_id, dispatcher_key, dispatcher_since, session_id))
-        elif tool_use_id and not waited_tool:
-            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ?", (tool_use_id, session_id))
+        elif tool_use_id and tool_use_id != waited_tool:
+            # 열린 대기에 새 확인 창(PermissionRequest, 다른 도구 키)이 옴: 앞 창의 대기가 정리 hook 누락으로 남은 것 →
+            # 새 창이 대기를 이어받음 (since·탭 옮긴 기록은 그대로). Notification 은 tool_use_id 가 없어 여기에 안 옴
+            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ? AND cleared_at IS NULL",
+                         (tool_use_id, session_id))
         claimed = move and enabled(conn) and conn.execute(
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",
             (session_id,)).rowcount
@@ -131,31 +150,33 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
 
 
 def clear(conn: sqlite3.Connection, session_id: str, now: float | None = None, *, event: str | None = None,
-          tool_use_id: str | None = None) -> bool:
+          tool_use_id: str | None = None, input_key: str | None = None) -> bool:
     """대기를 풀고 옮긴 탭을 되돌림. 풀 것도 되돌릴 것도 없으면 False.
-    권한 확인한 도구가 기록돼 있으면 PostToolUse 는 그 도구 것만 풂 (병렬 도구 호출 중 다른 도구가 먼저 끝나도 그대로)."""
+    권한 확인한 도구가 기록돼 있으면 PostToolUse 는 그 도구 것만 풂 (병렬 도구 호출 중 다른 도구가 먼저 끝나도 그대로).
+    그 도구는 tool_use_id 또는 (Claude 처럼 확인 창 입력에 ID 가 없으면) 도구 이름·입력 키(input_key)로 맞춤."""
     now = time.time() if now is None else now
     # Read the restore record under the same lock as the asynchronous move.
-    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id))
+    result = _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, input_key=input_key))
     if result is not None:
         return result
     # A move may still be in flight. Clear the approval without racing its terminal command.
-    matched_tool = tool_use_id if event in ("PostToolUse", "PostToolUseFailure") else None
+    post = event in ("PostToolUse", "PostToolUseFailure")
+    keys = [k for k in (tool_use_id, input_key) if k] if post else []
     with conn:
         row = conn.execute(
             "UPDATE session_wait SET cleared_at = ?, restore_failures = CASE WHEN target != '' THEN 1 ELSE 0 END "
-            "WHERE session_id = ? AND cleared_at IS NULL AND (? IS NULL OR tool_use_id IS NULL "
-            "OR tool_use_id = '' OR tool_use_id = ?) RETURNING restore_failures",
-            (now, session_id, matched_tool or None, matched_tool),
+            "WHERE session_id = ? AND cleared_at IS NULL AND (? = 0 OR tool_use_id IS NULL "
+            "OR tool_use_id = '' OR tool_use_id IN (?, ?)) RETURNING restore_failures",
+            (now, session_id, int(bool(keys)), *(keys + [None, None])[:2]),
         ).fetchone()
     if row and row[0]:
         # The mover may have finished while the database update was being written.
-        _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True), wait=0)
+        _locked(lambda: _clear(conn, session_id, now, event, tool_use_id, retry_only=True, input_key=input_key), wait=0)
     return row is not None
 
 
 def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: str | None, *,
-           retry_only: bool = False) -> bool:
+           retry_only: bool = False, input_key: str | None = None) -> bool:
     row = conn.execute("SELECT mode, target, origin, origin_index, old_title, cleared_at, restore_failures, tool_use_id, since "
                        "FROM session_wait WHERE session_id = ?", (session_id,)).fetchone()
     if not row:
@@ -166,8 +187,9 @@ def _clear(conn, session_id: str, now: float, event: str | None, tool_use_id: st
         return False
     if not active and not 1 <= failures < RESTORE_TRIES:
         return False
-    if active and event in ("PostToolUse", "PostToolUseFailure") and waited_tool and tool_use_id \
-            and tool_use_id != waited_tool:
+    keys = {k for k in (tool_use_id, input_key) if k}
+    if active and event in ("PostToolUse", "PostToolUseFailure") and waited_tool and keys \
+            and waited_tool not in keys:
         return False
     if active:
         with conn:

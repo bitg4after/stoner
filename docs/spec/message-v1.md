@@ -75,7 +75,7 @@ stoner deliver          # 대기 중인 깨울 메시지를 herdr 로 다시 시
 | `stoner log --msg <id>` | 메시지 한 건: 받는 세션(생존·마지막 활동·깨우기 대기자), 배달(어댑터·걸린 시간·ack) 또는 안 가져간 이유, 감시(`watchdog` 표: 깨우기 횟수·한 일·알림), 채널·agentnet 발송(`outbound`: 상태·시도·오류), 답장(`reply_to`)·넘긴 메시지(`refs`), listen 로그의 `#<id>` 줄(끝 5줄). 본문은 제목 또는 첫 줄만 | 모든 세션 |
 | `stoner log --delivery [-n N] [--session <ID 앞부분>]` | 최근 메시지를 새것부터 한 줄씩: 배달 +걸린 시간·어댑터·확인 / 안 가져감·깨우기 횟수·알림 / 발송 상태·tx | 모든 세션 |
 | `stoner net status [<id\|tx\|봉투 id>]` | agentnet 발송 ([agentnet](agentnet-v0-draft.md)): 상태(대기·사용자 확인 대기·게시 대기·가스 대기·게시됨·실패·취소·만료), tx, 봉투 id, 체인(영수증 블록·성공 여부·우편함 Posted 이벤트·`net_confirm_tag` 확인 블록), 받는 쪽 답. id 없으면 최근 목록. 키·지갑을 읽지 않음 | 모든 세션 |
-| `stoner log --file <이름> [-n N] [--grep 글]` | stoner 로그 끝부분 (`listen`·`watchdog`·`dispatcher`·`sync`·`report`·`hook-errors`, 끝 2MB 안에서). 경로는 못 주고, 토큰·주소 속 계정·긴 키는 가려서 보여 줌 | dispatcher (다른 세션은 확인, 표시 세션은 차단) |
+| `stoner log --file <이름> [-n N] [--grep 글]` | stoner 로그 끝부분 (`listen`·`watchdog`·`dispatcher`·`sync`·`report`·`hook-errors`, 끝 2MB 안에서). 경로는 못 주고, 토큰·주소 속 계정·긴 키는 가려서 보여 줌 | 모든 세션 (읽기 전용이라 반복문·파이프 안에서도 확인 없음, 표시 세션은 차단) |
 | `stoner query "SELECT …"` | 읽기 전용 SQL. `--tables` 로 읽을 수 있는 표·열, `--limit`(기본 200행), `--json`, `--raw`(시각을 숫자 그대로) | dispatcher (위와 같음) |
 
 - **받는 쪽이 읽었는지**: agentnet 에는 읽음 확인이 없음. 내 봉투에 대한 답(받은 봉투의 `reply_to`)이 왔는지만 보여 줌 — 승인 대기·승인함(`#<우편함 id>`)·거절함, 고정 문구 handoff 영수증이면 그 상태값. 승인 전 글의 내용은 보여 주지 않음

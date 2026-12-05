@@ -896,7 +896,9 @@ def test_decide_and_self_protect_take_the_dispatcher_flag():
     for command in DATA_READS:
         assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.DENY, command
         assert guard.decide("Bash", {"command": command}, "/repo", dispatcher=True) is None, command
-        assert guard.self_protect("Bash", {"command": command}, "/repo"), command
+        # 자기 보호(모든 세션)의 확인은 SQL 읽기(stoner query)만. log --file 은 읽기 전용 로그 끝부분이라 확인 안 함
+        sql = "stoner query" in command
+        assert bool(guard.self_protect("Bash", {"command": command}, "/repo")) == sql, command
         assert guard.self_protect("Bash", {"command": command}, "/repo", dispatcher=True) is None, command
 
 

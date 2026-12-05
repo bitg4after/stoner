@@ -212,8 +212,10 @@ def test_handled_on_computer_drops_code(env):
     conn, calls, ch = env
     risky(conn)
     flush(conn, ch)
-    with conn:
-        conn.execute("UPDATE agent_session SET last_seen_at = 200 WHERE session_id = 's1'")
+    # 컴퓨터에서 허용해 그 도구가 돌았음 (같은 입력의 PostToolUse)
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                           "tool_input": {"command": RISKY, "description": "배포"}, "tool_response": {},
+                           "tool_use_id": "t1", "cwd": "/tmp"}, 200.0)
     flush(conn, ch, 201.0)
     assert any("컴퓨터에서 처리됨" in e[2] for e in ch.edits) and not runask.codes()
 

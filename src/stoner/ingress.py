@@ -1922,6 +1922,8 @@ def acquire_lock() -> None:
     f.write(str(os.getpid()))
     f.flush()
     _lock_file = f
+    from stoner import install
+    install.record_listen_code()  # doctor 가 설치본과 같은 코드로 도는지 비교 (실패해도 계속)
 
 
 def release_lock() -> None:

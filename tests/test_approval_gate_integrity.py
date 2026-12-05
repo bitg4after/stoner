@@ -228,3 +228,97 @@ def test_a_managed_turn_registers_while_running_and_leaves_nothing_behind(tmp_pa
         assert conn.execute("SELECT COUNT(*) FROM setting WHERE key LIKE 'codex_producer:%'").fetchone() == (0,)
     finally:
         conn.close()
+
+
+# ---------- 누락률은 최근 창(기본 7일, 설정 approval_gate_window_days)으로 셈 ----------
+# 2026-12-06 동작 테스트: listen 이 옛 코드로 돌던 기간의 누락이 전체 기간 누락률에 영구히 남아, 정식 listen 으로 되돌려도
+# gate 가 열리지 않았음. 개수·상태 불일치 0 조건은 그대로.
+
+DAY = 86400.0
+
+
+def _codex_item(conn, sid, transitions):
+    cur = conn.execute("INSERT INTO approval (source_kind, source_id, state, created_at) VALUES ('codex', ?, 'expired', ?)",
+                       (sid, min(at for _, at in transitions)))
+    for event, at in transitions:
+        conn.execute("INSERT INTO approval_transition (approval_id, source_event_id, state, at) VALUES (?, ?, 'expired', ?)",
+                     (cur.lastrowid, event, at))
+
+
+def test_missing_event_rate_counts_only_the_recent_window():
+    now = 1_800_000_000.0
+    conn = store.connect()
+    with conn:
+        _codex_item(conn, "old", [("offer:old", now - 10 * DAY), ("sync:old", now - 8 * DAY)])
+    report = approval.comparison(conn, now)["codex"]
+    assert report["missing_event_rate"] == 0.0 and report["ready"] and report["window_days"] == 7
+    assert caught(conn, "codex") == [("old", "expired")]  # 기록은 그대로 (창은 셈에만)
+    with conn:
+        _codex_item(conn, "new", [("offer:new", now - 1 * DAY), ("sync:new", now - 2 * DAY)])
+    report = approval.comparison(conn, now)["codex"]
+    assert report["missing_event_rate"] == pytest.approx(1 / 2) and not report["ready"]
+    with conn:
+        store.set_setting(conn, approval.GATE_WINDOW_KEY, "1.5")
+    report = approval.comparison(conn, now)["codex"]
+    assert report["missing_event_rate"] == 0.0 and report["ready"] and report["window_days"] == 1.5
+    with conn:
+        store.set_setting(conn, approval.GATE_WINDOW_KEY, "30")
+    assert approval.comparison(conn, now)["codex"]["missing_event_rate"] == pytest.approx(2 / 4)
+    for bad in ("", "abc", "0", "-3"):  # 잘못된 값은 기본 7일
+        with conn:
+            store.set_setting(conn, approval.GATE_WINDOW_KEY, bad)
+        assert approval.comparison(conn, now)["codex"]["window_days"] == 7, bad
+    from stoner import cli
+    assert approval.GATE_WINDOW_KEY in cli.CONFIG_KEYS  # stoner config set approval_gate_window_days <일>
+
+
+def test_window_does_not_relax_count_or_state_checks(monkeypatch):
+    """창 밖의 오래된 항목이라도 상태 불일치는 그대로 gate 를 닫음."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    with conn:
+        store.insert_session(conn, WORKER, "claude", None, [], "/tmp", None, NOW - 500)
+        add_run(conn, "seen", "requested")
+        approval.follow(conn, "run", ["seen"], NOW)
+        conn.execute("UPDATE user_run SET state = 'announced', announced_at = ? WHERE id = 'seen'", (NOW - 90,))
+    report = approval.comparison(conn, NOW + 30 * DAY)["run"]
+    assert report["state_mismatches"] + report["missing_in_ledger"] + report["missing_in_source"] > 0
+    assert not report["ready"]
+
+
+# ---------- #176 리뷰 6: 개수 비교 ----------
+
+def test_old_closed_remote_still_in_source_counts_on_both_sides(monkeypatch):
+    """보관 기간(7일)이 지난 닫힌 원격 항목이라도 원본이 아직 지워지지 않았으면 원장 개수에서 빼지 않음.
+    (빼면 원본 1·원장 0 을 보고하면서도 전환이 성공했음)"""
+    from tests.test_approval_read_model import add_remote
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    with conn:
+        store.insert_session(conn, WORKER, "claude", None, [], "/tmp", None, NOW - 500)
+        add_remote(conn, "tok-old", "expired", created=NOW - 9 * DAY)
+        approval.follow(conn, "remote", ["tok-old"], NOW - 9 * DAY)
+    report = approval.comparison(conn, NOW)["remote"]
+    assert (report["source_count"], report["ledger_count"]) == (1, 1)
+    assert report["ready"]
+    # 원본이 정리된 뒤에는 이력으로 보고 양쪽 모두 0
+    with conn:
+        conn.execute("DELETE FROM remote_ask WHERE token = 'tok-old'")
+    report = approval.comparison(conn, NOW)["remote"]
+    assert (report["source_count"], report["ledger_count"]) == (0, 0) and report["ready"]
+
+
+def test_count_difference_alone_keeps_the_gate_closed(monkeypatch):
+    """개수가 다르면 다른 조건이 깨끗해도 전환 거부 (보고한 값과 판정이 어긋나지 않게)."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    real = approval.mismatches
+    monkeypatch.setattr(approval, "mismatches", lambda c, now=None: [])  # 개수만 다른 상태를 만듦
+    with conn:
+        add_run(conn, "only-source", "requested")
+    report = approval.comparison(conn, NOW)["run"]
+    assert (report["source_count"], report["ledger_count"]) == (1, 0)
+    assert not report["ready"]
+    with conn:
+        assert approval.switch(conn, "run", "ledger", NOW)[0] is False
+    monkeypatch.setattr(approval, "mismatches", real)
