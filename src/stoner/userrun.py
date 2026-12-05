@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n, runsummary, store
+from stoner import i18n, runprofile, runsummary, store
 from stoner.channels import ChannelError, Inbound, redact
 
 _EN = {
@@ -225,6 +225,60 @@ _EN = {
     "열린 요청 취소": "cancel an open request",
     "세션·CLI 에서 취소": "cancelled from a session or the CLI",
     "#{id} 취소함": "#{id} cancelled",
+    # M7 실행 프로필
+    "--locale 은 KEY=VALUE": "--locale takes KEY=VALUE",
+    "Python 3.12 실행기 절대 경로 (venv·uv 아님)": "absolute path of a Python 3.12 interpreter (not a venv or uv)",
+    "⚠️ Python 설치 `{prefix}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인. "
+    "설치 밖 라이브러리(확장 모듈이 읽는 openssl 등)는 고정하지 않음":
+        "⚠️ The same account can modify the Python installation `{prefix}`; the manifest is checked again right before "
+        "launch. Libraries outside the installation (such as the openssl that extension modules load) are not pinned",
+    "⚠️ 스크립트가 부르는 프로그램은 정적 검사로 찾은 리터럴 호출만 고정함 — 표준 라이브러리 안의 다른 경로로 숨긴 실행은 "
+    "막지 못할 수 있으니 승인 전에 스크립트를 확인":
+        "⚠️ Only literal calls found by a static scan are pinned; a launch hidden through another path in the standard "
+        "library may not be caught, so review the script before approving",
+    "⚠️ 같은 계정의 다른 프로세스는 마지막 확인과 실행 사이에 파일을 바꿀 수 있음 (0700 임시 폴더는 다른 계정만 막음). "
+    "받아들일 수 없으면 프로필 없이 고정 시스템 환경으로 등록":
+        "⚠️ Another process of the same account can change files between the last check and use (the 0700 staging folder "
+        "only keeps other accounts out). If that is not acceptable, register without a profile to keep the fixed system environment",
+    "⚠️ 선택한 폴더 `{dir}` 는 에이전트(같은 계정)가 바꿀 수 있음 — 실행 때 경로·해시가 다르면 거부":
+        "⚠️ The agent (same account) can modify the selected directory `{dir}`; launch is refused if a path or hash differs",
+    "넘길 언어 설정 (여러 번, LANG·LC_*). 없으면 이 셸의 값": "locale to pass (repeatable, LANG and LC_*); defaults to this shell's values",
+    "넣지 않는 값 (이름만):": "excluded values (names only):",
+    "도우미 `{name}` ← `{path}` · sha256 `{sha}`": "helper `{name}` ← `{path}` · sha256 `{sha}`",
+    "도우미 폴더 후보 (PATH, 시스템 폴더 제외):": "candidate helper directories (PATH, without the system directories):",
+    "도우미를 찾을 폴더 (여러 번, 예: /opt/homebrew/bin)": "directory to search for helpers (repeatable, e.g. /opt/homebrew/bin)",
+    "승인하지 않아 저장하지 않음": "not approved; nothing saved",
+    "실행 프로필 `{name}` 개정 {rev} · digest `{digest}`": "run profile `{name}` revision {rev} · digest `{digest}`",
+    "실행 프로필 {name} 없음 (터미널에서 stoner run profile save)": "no run profile named {name} (save one in a terminal: stoner run profile save)",
+    "실행 프로필 {name} 의 실행기·도우미·표준 라이브러리가 등록 뒤 바뀜 → 다시 등록 필요":
+        "the interpreter, helpers or standard library of run profile {name} changed after registration; register again",
+    "실행 프로필 {name} 이 등록 뒤 바뀌었거나 없음 (개정 {rev}) → 다시 등록 필요":
+        "run profile {name} changed or is missing since registration (revision {rev}); register again",
+    "실행 프로필 {name} 이 승인 뒤 바뀜 (개정 {rev}) → 다시 등록 필요": "run profile {name} changed after approval (revision {rev}); register again",
+    "실행 프로필 없음": "no run profiles",
+    "실행 프로필 정리 (되돌리기 전 stoner run profile drain)": "run profile drain (stoner run profile drain before a rollback)",
+    "실행 프로필: 로그인 환경 미리 보기·저장(터미널에서만)·되돌리기 전 정리":
+        "run profiles: preview the login environment, save (terminal only), drain before a rollback",
+    "실행 프로필로 실행기·도우미·표준 라이브러리를 고정해 등록 (stoner run profile)":
+        "register with a run profile that pins the interpreter, helpers and standard library (stoner run profile)",
+    "실행: `{python} -I -S -B` (sha256 `{sha}`) · 작업 폴더 `{cwd}` · PATH `{path}:<0700 임시 폴더>` · 제한 시간 {limit}":
+        "Runs: `{python} -I -S -B` (sha256 `{sha}`) · working dir `{cwd}` · PATH `{path}:<0700 staging folder>` · time limit {limit}",
+    "언어 설정:": "locale:",
+    "언어 설정: {locale}": "locale: {locale}",
+    "이 셸의 환경에서 프로필에 넣을 수 있는 값 (값을 실행·저장하지 않음, 제외한 값은 이름만)":
+        "values from this shell's environment that a profile can use (nothing runs or is saved; excluded values show names only)",
+    "저장: stoner run profile save <이름> --python <python3.12 절대 경로> --dir <폴더> (터미널에서)":
+        "save: stoner run profile save <name> --python <absolute python3.12 path> --dir <directory> (in a terminal)",
+    "Python 설치 `{prefix}` (site-packages 제외) · 파일 {n}개 · manifest `{sha}`":
+        "Python installation `{prefix}` (without site-packages) · {n} files · manifest `{sha}`",
+    "프로필 {name} 개정 {rev} 저장 (digest {digest}). 등록: stoner run request <스크립트> --profile {name}":
+        "saved profile {name} revision {rev} (digest {digest}). Register: stoner run request <script> --profile {name}",
+    "프로필 목록 (이름마다 마지막 개정)": "list profiles (latest revision of each name)",
+    "프로필 새 개정 저장 (터미널에서 숫자를 따라 쳐야 함)": "save a new profile revision (type the shown number in a terminal)",
+    "프로필 저장은 터미널에서만 (run 설정과 같음)": "profiles can be saved only in a terminal (like the run settings)",
+    "프로필로 등록한 열린 요청 {n}건 취소: {ids}": "cancelled {n} open profiled requests: {ids}",
+    "프로필로 등록한 열린 요청을 모두 취소 (M7 이전 버전으로 되돌리기 전)":
+        "cancel every open request registered with a profile (before rolling back to a pre-M7 version)",
 }
 t = i18n.translator(_EN)
 
@@ -270,7 +324,7 @@ KILL_WAIT = 5.0
 OPEN = ("requested", "announced")
 COLUMNS = ("id, path, sha256, size, summary, requester, state, created_at, expires_at, announced_at, boot, channel, "
            "thread_ref, external_id, attempts, approved_by, approved_at, approved_ext, started_at, finished_at, pid, "
-           "exit_code, output_path, error, tell_output")
+           "exit_code, output_path, error, tell_output, run_env, run_env_revision, run_env_digest, run_env_pins")
 RUN_RE = re.compile(r"^/run(?:@\w+)?(?:\s+(.*))?$", re.S | re.I)
 _CODE_RE = re.compile(r"[\d\s-]+")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
@@ -327,6 +381,7 @@ class Pin:
     shown: str = field(default="", repr=False)  # 지금 코드 글에 단 버튼 (markup_of). 누를 때 채널이 알려 준 버튼과 같아야 함
 
     expiry_warned: bool = False
+    env: runprofile.Pins | None = field(default=None, repr=False)  # M7: 알릴 때 고정한 실행기·도우미·표준 라이브러리
 
 
 @dataclass
@@ -371,10 +426,11 @@ def reset() -> None:
         _retired.clear()
         _fails.clear()
         _slot, _swept, _shown = None, False, None
-    from stoner import batch, explain, runask
+    from stoner import batch, explain, oprequest, runask
     runask.reset()
     explain.reset()
     batch.reset()
+    oprequest.reset()
 
 
 def _log(msg: str) -> None:
@@ -622,10 +678,11 @@ def _event(conn: sqlite3.Connection, now: float, run_id: str, what: str, source:
 
 
 def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, now: float,
-            ttl: float | None = None, tell_output: bool = True) -> str:
+            ttl: float | None = None, tell_output: bool = True, profile: str | None = None) -> str:
     """실행 요청을 접수함 (실행하지 않음). 요청 ID. 안 되면 ValueError(이유).
     requester 는 부른 쪽이 스스로 적는 값이라 확인할 수 없음 (알림에도 그렇게 표시).
-    tell_output: False 면 등록한 세션에는 결과(종료 코드)만 알리고 출력은 보내지 않음."""
+    tell_output: False 면 등록한 세션에는 결과(종료 코드)만 알리고 출력은 보내지 않음.
+    profile: M7 실행 프로필 이름. 그 마지막 개정으로 실행기·도우미·표준 라이브러리를 고정함 (runprofile.pin)."""
     cfg, why = load(conn)
     if not cfg:
         raise ValueError(t("원격 실행을 쓸 수 없음: {why}. 사용자가 터미널에서 설정해야 함 (docs/spec/user-run-v1.md)", why=why))
@@ -640,11 +697,20 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
     summary = _clean(summary)
     if not summary:
         raise ValueError(t("--summary 필요: 무엇을 왜 실행하는지 한 줄"))
+    prof = pins = None
+    if profile is not None:
+        prof = runprofile.get(conn, profile)
+        if prof is None:
+            raise ValueError(t("실행 프로필 {name} 없음 (터미널에서 stoner run profile save)", name=_clean(profile, 60)))
     p, data, sha = inspect(cfg, path)
-    preflight(data)
+    if prof is not None:
+        pins = runprofile.pin(prof, data)
+    else:
+        preflight(data)
     marks = ",".join("?" * len(OPEN))
-    same = conn.execute(f"SELECT id FROM user_run WHERE path = ? AND sha256 = ? AND state IN ({marks}) AND expires_at > ?",
-                        (str(p), sha, *OPEN, now)).fetchone()
+    same = conn.execute(f"SELECT id FROM user_run WHERE path = ? AND sha256 = ? AND state IN ({marks}) AND expires_at > ? "
+                        "AND run_env IS ? AND run_env_revision IS ?",
+                        (str(p), sha, *OPEN, now, prof.name if prof else None, prof.revision if prof else None)).fetchone()
     if same:  # 같은 내용의 열린 요청 → 알림을 또 올리지 않음
         return same[0]
     n = conn.execute(f"SELECT COUNT(*) FROM user_run WHERE state IN ({marks}) AND expires_at > ?", (*OPEN, now)).fetchone()[0]
@@ -655,10 +721,13 @@ def request(conn: sqlite3.Connection, path: str, summary: str, requester: str, n
         run_id = secrets.token_hex(3)
         if not conn.execute("SELECT 1 FROM user_run WHERE id = ?", (run_id,)).fetchone():
             break
-    conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, tell_output) "
-                 "VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?)",
-                 (run_id, str(p), sha, len(data), summary, requester, now, now + life, int(tell_output)))
-    _event(conn, now, run_id, "requested", source="cli", path=str(p), sha256=sha, requester=requester)
+    conn.execute("INSERT INTO user_run (id, path, sha256, size, summary, requester, state, created_at, expires_at, tell_output, "
+                 "run_env, run_env_revision, run_env_digest, run_env_pins) VALUES (?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?, ?, ?)",
+                 (run_id, str(p), sha, len(data), summary, requester, now, now + life, int(tell_output),
+                  prof.name if prof else None, prof.revision if prof else None, prof.digest if prof else None,
+                  pins.to_json() if pins else None))
+    _event(conn, now, run_id, "requested", source="cli", path=str(p), sha256=sha, requester=requester,
+           **({"run_env": prof.name, "run_env_revision": prof.revision} if prof else {}))
     return run_id
 
 
@@ -802,9 +871,12 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
             t("등록한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=_clean(ingress._sender_label(conn, pin.requester), 60)),
             t("에이전트 주장 (확인 안 됨): {summary}", summary=pin.summary)]
     head += runsummary.lines(summarize(pin.content))
-    head.append(t("실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}", exe=_plain(exe),
-                  cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH, limit=_dur(cfg.timeout)))
-    if loose:
+    if pin.env is not None:
+        head += _profile_lines(pin, cfg)
+    else:
+        head.append(t("실행: `{exe}` · 작업 폴더 `{cwd}` · PATH `{path}` · 제한 시간 {limit}", exe=_plain(exe),
+                      cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH, limit=_dur(cfg.timeout)))
+    if loose and pin.env is None:
         head.append(t("⚠️ 실행기 `{exe}` 는 root 소유가 아니라서 바뀔 수 있음", exe=_plain(exe)))
     if show_settings:
         head.append(t("⚙️ 지금 설정 (바뀌었거나 listen 이 다시 뜬 뒤 첫 요청이라 보여 줌) — 허용 폴더: {dirs} · 승인 사용자: {users}",
@@ -829,9 +901,9 @@ def compose(conn: sqlite3.Connection, pin: Pin, cfg: Config, show_settings: bool
 
 
 def _new_code() -> str:
-    from stoner import runask
+    from stoner import oprequest, runask
     with _lock:
-        used = {p.code for p in _pins.values()} | runask.codes()
+        used = {p.code for p in _pins.values()} | runask.codes() | oprequest.codes()
     while True:
         code = f"{secrets.randbelow(10 ** 6):06d}"
         if code not in used:
@@ -894,6 +966,50 @@ def crowd(ch, thread_ref: str) -> str | None:
     return None if n == MEMBERS else t("승인 전용 대화에 {n}명이 있음 (봇과 나, {want}명이어야 함)", n=n, want=MEMBERS)
 
 
+def _profile_pins(conn: sqlite3.Connection, row: dict, data: bytes) -> runprofile.Pins | None:
+    """M7: 프로필로 등록한 요청이면 listen 이 고정 값을 직접 다시 만들어 등록 때 값과 비교 (승인 글·실행은 이 값만 씀).
+    프로필이 없어졌거나 개정·내용이 바뀌었으면 ValueError — 프로필로 등록한 요청은 절대 기본 환경으로 실행하지 않음."""
+    if row.get("run_env") is None and row.get("run_env_revision") is None and row.get("run_env_digest") is None:
+        return None
+    name = row.get("run_env") or "?"
+    prof = runprofile.current(conn, name, row.get("run_env_revision"), row.get("run_env_digest"))
+    if prof is None:
+        raise ValueError(t("실행 프로필 {name} 이 등록 뒤 바뀌었거나 없음 (개정 {rev}) → 다시 등록 필요",
+                           name=_clean(name, 60), rev=row.get("run_env_revision")))
+    pins = runprofile.pin(prof, data)
+    if not hmac.compare_digest(pins.to_json(), row.get("run_env_pins") or ""):
+        raise ValueError(t("실행 프로필 {name} 의 실행기·도우미·표준 라이브러리가 등록 뒤 바뀜 → 다시 등록 필요", name=prof.name))
+    return pins
+
+
+def _profile_lines(pin: Pin, cfg: Config) -> list[str]:
+    """M7 승인 글: 고정한 경로·해시와 경고 (같은 계정이 바꿀 수 있는 폴더, 확인과 실행 사이의 남은 위험)."""
+    env = pin.env
+    prof = env.profile
+    lines = [t("실행 프로필 `{name}` 개정 {rev} · digest `{digest}`", name=prof.name, rev=prof.revision, digest=prof.digest[:16]),
+             t("실행: `{python} -I -S -B` (sha256 `{sha}`) · 작업 폴더 `{cwd}` · PATH `{path}:<0700 임시 폴더>` · 제한 시간 {limit}",
+               python=_plain(prof.python), sha=env.python_sha[:16], cwd=_plain(str(Path(pin.path).parent)), path=RUN_PATH,
+               limit=_dur(cfg.timeout)),
+             t("Python 설치 `{prefix}` (site-packages 제외) · 파일 {n}개 · manifest `{sha}`", prefix=_plain(env.prefix),
+               n=len(env.manifest), sha=env.manifest_sha[:16])]
+    lines += [t("도우미 `{name}` ← `{path}` · sha256 `{sha}`", name=h.name, path=_plain(h.path), sha=h.sha256[:16])
+              for h in env.helpers]
+    if prof.locale:
+        lines.append(t("언어 설정: {locale}", locale=", ".join(f"{k}={v}" for k, v in prof.locale.items())))
+    for d in prof.dirs:
+        if runprofile.writable(d):
+            lines.append(t("⚠️ 선택한 폴더 `{dir}` 는 에이전트(같은 계정)가 바꿀 수 있음 — 실행 때 경로·해시가 다르면 거부",
+                           dir=_plain(d)))
+    if any(runprofile.writable(p) for p in (env.prefix, Path(env.prefix) / runprofile.STDLIB, prof.python)):
+        lines.append(t("⚠️ Python 설치 `{prefix}` 를 같은 계정이 바꿀 수 있음 — 실행 직전에 manifest 로 다시 확인. "
+                       "설치 밖 라이브러리(확장 모듈이 읽는 openssl 등)는 고정하지 않음", prefix=_plain(env.prefix)))
+    lines.append(t("⚠️ 스크립트가 부르는 프로그램은 정적 검사로 찾은 리터럴 호출만 고정함 — 표준 라이브러리 안의 다른 경로로 숨긴 실행은 "
+                   "막지 못할 수 있으니 승인 전에 스크립트를 확인"))
+    lines.append(t("⚠️ 같은 계정의 다른 프로세스는 마지막 확인과 실행 사이에 파일을 바꿀 수 있음 (0700 임시 폴더는 다른 계정만 막음). "
+                   "받아들일 수 없으면 프로필 없이 고정 시스템 환경으로 등록"))
+    return lines
+
+
 def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, log) -> None:
     """파일을 다시 읽어 등록한 해시와 맞으면 내용을 메모리에 고정하고, 승인 전용 대화에 내용·코드를 올림.
     글·첨부 파일·실행은 모두 여기서 고정한 같은 바이트 (첨부는 디스크를 거치지 않고 바이트로 올림)."""
@@ -927,7 +1043,8 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
         p, data, sha = inspect(cfg, row["path"])
         if str(p) != row["path"] or not hmac.compare_digest(sha, row["sha256"]):
             raise ValueError(t("등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})", old=row["sha256"][:16], new=sha[:16]))
-    except ValueError as e:
+        env = _profile_pins(conn, row, data)
+    except (ValueError, OSError) as e:
         return refuse(e)
     name = re.sub(r"[^\w.-]", "_", p.name) or "script"
     try:  # 기록용 사본 (보내거나 실행할 때 다시 읽지 않음)
@@ -940,7 +1057,7 @@ def _announce(conn: sqlite3.Connection, ch, cfg: Config, row: dict, now: float, 
     expires = min(row["expires_at"], row["created_at"] + cfg.ttl, now + cfg.ttl)
     pin = Pin(id=row["id"], code=_new_code(), path=str(p), sha256=sha, content=data, snapshot=snapshot,
               channel=cfg.channel, thread_ref=cfg.chat, expires_at=expires, requester=row["requester"],
-              summary=_clean(row["summary"]), tell_output=bool(row["tell_output"]))
+              summary=_clean(row["summary"]), tell_output=bool(row["tell_output"]), env=env)
     shown = _settings_shown(cfg)
     use_buttons = buttons_on(conn) and bool(getattr(ch, "send_buttons", None))
     posts, code = compose(conn, pin, cfg, show_settings=shown != _shown, buttons=use_buttons)
@@ -1061,6 +1178,11 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
                 ch.reply(pin.thread_ref, t("실행 요청 #{id}이 5분 이내 만료됩니다", id=pin.id), pin.external_id)
                 pin.expiry_warned = True
     _post_notes(ch, log)
+    from stoner import oprequest  # S9 일회 승인: 실행·만료·카드 (실패해도 run 관리는 계속)
+    try:
+        oprequest.flush(conn, ch, now, log)
+    except Exception as e:
+        log(f"operation flush error: {type(e).__name__}: {e}")
 
 
 def _post_notes(ch, log) -> None:
@@ -1097,10 +1219,11 @@ def _refuse(why: str, m: Inbound | None = None) -> Hit:
 def _live_code(text: str) -> bool:
     if not _CODE_RE.fullmatch(text):
         return False
-    from stoner import runask
+    from stoner import oprequest, runask
     digits = re.sub(r"\D", "", text)
     with _lock:
-        return any(hmac.compare_digest(c, digits) for c in [*(p.code for p in _pins.values()), *runask.codes()])
+        return any(hmac.compare_digest(c, digits)
+                   for c in [*(p.code for p in _pins.values()), *runask.codes(), *oprequest.codes()])
 
 
 def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | None:
@@ -1247,6 +1370,11 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
             _fails.clear()
         _log(f"risky ask {ask.token} {'거부' if deny else '허용'}: {m.channel}:{m.author_id} ({m.external_id})")
         return Hit(runask.answer(conn, m.channel, cfg.chat, ask, deny, now))
+    from stoner import oprequest  # S9 일회 승인 (거부된 첨부·launch)
+    if op := oprequest.take(conn, m, cfg, code, now, deny):
+        with _lock:
+            _fails.clear()
+        return op
     with _lock:
         pin = None if deny else next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
         if pin is None and (why := runask.restart_grace(now)):  # 재시작으로 사라진 옛 위험 확인 코드일 수 있음
@@ -1260,6 +1388,7 @@ def _claim(conn: sqlite3.Connection, m: Inbound, cfg: Config, code: str, now: fl
                 for run_id in ids:
                     cancel(conn, run_id, now, t("코드 {n}번 틀림", n=n), tell=True)
                 runask.cancel_all(t("코드 {n}번 틀림", n=n))
+                oprequest.revoke_all(conn, t("코드 {n}번 틀림", n=n), now)
                 return _refuse(t("코드를 {n}번 틀려 열린 요청을 모두 취소함 → 다시 등록 필요", n=n), m)
             return _refuse(t("맞는 코드 없음 (열린 요청 {n}건)", n=len(_pins) + len(runask.codes())), m)
         return _start(conn, m, cfg, pin, now)
@@ -1316,6 +1445,8 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     n = sum(cancel(conn, run_id, now, t("사용자가 채널에서 끔 (/run off)"), tell=True) for run_id in ids)
     from stoner import runask
     n += runask.cancel_all(t("사용자가 채널에서 끔 (/run off)"))
+    from stoner import oprequest
+    n += oprequest.revoke_all(conn, t("사용자가 채널에서 끔 (/run off)"), now)
     _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
     return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
 
@@ -1324,9 +1455,10 @@ def pending_text(conn: sqlite3.Connection) -> str:
     """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
     names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
     rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
-    from stoner import runask
+    from stoner import oprequest, runask
     return "\n".join([*(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
-                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn)]) or t("열린 실행 요청 없음")
+                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn),
+                      *oprequest.open_lines(conn)]) or t("열린 실행 요청 없음")
 
 
 def stop() -> str:
@@ -1349,7 +1481,7 @@ def _kill(proc: subprocess.Popen, sig: int) -> None:
         pass
 
 
-def child_env(pin: Pin) -> dict[str, str]:
+def child_env(pin: Pin, staging: Path | None = None) -> dict[str, str]:
     """스크립트에 넘길 환경: 넘길 것만 고름 (재리뷰 2026-11-27 A). listen 의 환경은 `launchctl setenv` 로 바꿀 수 있어서
     BASH_ENV·PYTHONPATH·NODE_OPTIONS 같은 값이 넘어가면 승인 글에 없는 코드가 먼저 실행됨.
     HOME·USER·LOGNAME·SHELL 은 환경변수가 아니라 계정 정보에서, PATH 는 시스템 폴더로 고정
@@ -1360,6 +1492,11 @@ def child_env(pin: Pin) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in ("LANG", "TMPDIR") or k.startswith("LC_")}
     env.update(HOME=me.pw_dir, USER=me.pw_name, LOGNAME=me.pw_name, SHELL=me.pw_shell or "/bin/sh", PATH=RUN_PATH,
                STONER_RUN_ID=pin.id, STONER_RUN_SOURCE=pin.path)
+    if (pins := getattr(pin, "env", None)) is not None:  # M7: 언어 설정은 프로필 값만, PATH 는 시스템 폴더 + 고정한 도우미를 복사한 임시 폴더
+        env = {k: v for k, v in env.items() if k not in ("LANG", "LANGUAGE") and not k.startswith("LC_")}
+        env.update(pins.profile.locale)
+        if staging is not None:
+            env["PATH"] = f"{RUN_PATH}{os.pathsep}{staging}"
     return env
 
 
@@ -1468,7 +1605,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
                 _slot = None
         return "error"
     folder = runs_dir() / pin.id
-    out_fd, output = None, None
+    out_fd, output, staging = None, None, None
 
     def say(text: str) -> None:
         try:
@@ -1491,7 +1628,15 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             if not hmac.compare_digest(hashlib.sha256(pin.content).hexdigest(), pin.sha256):
                 raise ValueError(t("등록 뒤 파일이 바뀜 (등록 sha256 {old} → 지금 {new})", old=pin.sha256[:16], new="?"))
             argv = interpreter(pin.content)
-        except ValueError as e:
+            if pin.env is not None:  # M7: 프로필 개정 → 도우미 복사·재해시 → 실행기·표준 라이브러리를 실행 바로 전에 다시 확인
+                prof = pin.env.profile
+                if runprofile.current(conn, prof.name, prof.revision, prof.digest) is None:
+                    raise ValueError(t("실행 프로필 {name} 이 승인 뒤 바뀜 (개정 {rev}) → 다시 등록 필요", name=prof.name,
+                                       rev=prof.revision))
+                staging = runprofile.stage(pin.env)
+                runprofile.verify(pin.env, argv[0])
+                argv = [prof.python, "-I", "-S", "-B"]
+        except (ValueError, OSError) as e:
             _finish(conn, pin, "refused", clock(), error=str(e))
             say(t("🚫 #{id} 실행 안 함: {why}", id=pin.id, why=e))
             tell(t("실행 안 됨 — 요청 거부: {why}", why=e))
@@ -1504,7 +1649,7 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
             script_r, feed_w = os.pipe()
             out_r, out_w = os.pipe()
             proc = subprocess.Popen([*argv, f"/dev/fd/{script_r}"], pass_fds=(script_r,), cwd=str(Path(pin.path).parent),
-                                    env=child_env(pin), stdin=subprocess.DEVNULL, stdout=out_w, stderr=subprocess.STDOUT,
+                                    env=child_env(pin, staging), stdin=subprocess.DEVNULL, stdout=out_w, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         except OSError as e:
             for fd in (script_r, feed_w, out_r, out_w):
@@ -1569,6 +1714,9 @@ def execute(conn: sqlite3.Connection, ch, pin: Pin, reply_to_ext: str | None, lo
     finally:
         if out_fd is not None:
             os.close(out_fd)
+        if staging is not None:  # M7: 끝났거나 중간에 멈춘 실행 모두
+            import shutil
+            shutil.rmtree(staging, ignore_errors=True)
         with _lock:
             if _slot is slot:
                 _slot = None
@@ -1651,12 +1799,82 @@ def add_parser(sub, duration) -> None:
     rq.add_argument("--no-output", action="store_true",
                     help=t("결과(종료 코드)만 이 세션에 알리고 출력은 보내지 않음 (출력에 비밀값이 나올 수 있을 때)"))
     rq.add_argument("--from", dest="sender", help=t("등록하는 세션 ID (기본: 현재 세션)"))
+    rq.add_argument("--profile", metavar="NAME", help=t("실행 프로필로 실행기·도우미·표준 라이브러리를 고정해 등록 (stoner run profile)"))
+    pf = rs.add_parser("profile", help=t("실행 프로필: 로그인 환경 미리 보기·저장(터미널에서만)·되돌리기 전 정리"))
+    ps = pf.add_subparsers(dest="profile_cmd", required=True)
+    ps.add_parser("preview", help=t("이 셸의 환경에서 프로필에 넣을 수 있는 값 (값을 실행·저장하지 않음, 제외한 값은 이름만)"))
+    sv = ps.add_parser("save", help=t("프로필 새 개정 저장 (터미널에서 숫자를 따라 쳐야 함)"))
+    sv.add_argument("name")
+    sv.add_argument("--python", required=True, help=t("Python 3.12 실행기 절대 경로 (venv·uv 아님)"))
+    sv.add_argument("--dir", dest="dirs", action="append", default=[], metavar="DIR",
+                    help=t("도우미를 찾을 폴더 (여러 번, 예: /opt/homebrew/bin)"))
+    sv.add_argument("--locale", action="append", default=[], metavar="KEY=VALUE",
+                    help=t("넘길 언어 설정 (여러 번, LANG·LC_*). 없으면 이 셸의 값"))
+    ps.add_parser("list", help=t("프로필 목록 (이름마다 마지막 개정)"))
+    ps.add_parser("drain", help=t("프로필로 등록한 열린 요청을 모두 취소 (M7 이전 버전으로 되돌리기 전)"))
     ls = rs.add_parser("list", help=t("실행 요청 목록 (열린 것, --all 은 끝난 것까지)"))
     ls.add_argument("--all", action="store_true", help=t("끝난 요청까지"))
     sh = rs.add_parser("show", help=t("요청 한 건 상세 (상태·승인·결과·출력 끝부분)"))
     sh.add_argument("id")
     cn = rs.add_parser("cancel", help=t("열린 요청 취소"))
     cn.add_argument("id")
+
+
+def drain(conn: sqlite3.Connection, now: float) -> list[str]:
+    """M7 되돌리기 전: 프로필로 등록한 열린 요청을 모두 취소 (옛 runner 는 프로필을 모르고 기본 환경으로 실행하므로). 커밋은 부른 쪽."""
+    marks = ",".join("?" * len(OPEN))
+    ids = [r[0] for r in conn.execute(f"SELECT id FROM user_run WHERE state IN ({marks}) AND (run_env IS NOT NULL OR "
+                                      "run_env_revision IS NOT NULL OR run_env_digest IS NOT NULL) ORDER BY created_at", OPEN)]
+    return [run_id for run_id in ids
+            if cancel(conn, run_id, now, t("실행 프로필 정리 (되돌리기 전 stoner run profile drain)"), tell=True, source="cli")]
+
+
+def profile_main(conn: sqlite3.Connection, args, now: float) -> None:
+    if args.profile_cmd == "preview":
+        shown = runprofile.preview(os.environ)
+        print(t("도우미 폴더 후보 (PATH, 시스템 폴더 제외):"))
+        print("\n".join(f"  {d}" for d in shown["dirs"]) or "  -")
+        print(t("언어 설정:") + " " + (", ".join(f"{k}={v}" for k, v in shown["locale"].items()) or "-"))
+        if shown["excluded"]:
+            print(t("넣지 않는 값 (이름만):"))
+            print("\n".join(f"  {why}" for why in shown["excluded"].values()))
+        print(t("저장: stoner run profile save <이름> --python <python3.12 절대 경로> --dir <폴더> (터미널에서)"))
+    elif args.profile_cmd == "save":
+        if not at_terminal():
+            raise SystemExit(t("프로필 저장은 터미널에서만 (run 설정과 같음)"))
+        locale = {}
+        for item in args.locale:
+            key, sep, value = item.partition("=")
+            if not sep:
+                raise SystemExit(t("--locale 은 KEY=VALUE"))
+            locale[key] = value
+        if not args.locale:
+            locale = runprofile.preview(os.environ)["locale"]
+        try:
+            runprofile._platform()
+            python = runprofile.python_path(args.python)
+            dirs = runprofile._dirs(args.dirs)
+            locale = runprofile._locale(locale)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        shown = f"python={python} dirs={':'.join(dirs) or '-'} locale={','.join(f'{k}={v}' for k, v in locale.items()) or '-'}"
+        if not confirm(f"run profile {args.name}", shown):
+            raise SystemExit(t("승인하지 않아 저장하지 않음"))
+        try:
+            with conn:
+                saved = runprofile.save(conn, args.name, str(python), dirs, locale, now)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        print(t("프로필 {name} 개정 {rev} 저장 (digest {digest}). 등록: stoner run request <스크립트> --profile {name}",
+                name=saved.name, rev=saved.revision, digest=saved.digest[:16]))
+    elif args.profile_cmd == "list":
+        rows = runprofile.listing(conn)
+        print("\n".join(f"{p.name} r{p.revision} {p.digest[:16]} python={p.python} dirs={':'.join(p.dirs) or '-'}"
+                        for p in rows) or t("실행 프로필 없음"))
+    elif args.profile_cmd == "drain":
+        with conn:
+            ids = drain(conn, now)
+        print(t("프로필로 등록한 열린 요청 {n}건 취소: {ids}", n=len(ids), ids=", ".join(f"#{i}" for i in ids) or "-"))
 
 
 def main(args) -> None:
@@ -1666,11 +1884,14 @@ def main(args) -> None:
         sender = args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID") or "user"
         try:
             with conn:
-                run_id = request(conn, args.path, args.summary, sender, now, args.ttl, tell_output=not args.no_output)
+                run_id = request(conn, args.path, args.summary, sender, now, args.ttl, tell_output=not args.no_output,
+                                 profile=args.profile)
         except ValueError as e:
             raise SystemExit(str(e))
         print(t("#{id} 등록함. stoner listen 이 승인 전용 대화에 내용과 코드를 올림 — 실행은 사용자가 그 대화에 코드를 입력해야만 됨 "
                 "(에이전트는 코드를 볼 수 없고 실행을 시작할 수 없음). 결과는 이 세션으로 알려 줌", id=run_id))
+    elif args.run_cmd == "profile":
+        profile_main(conn, args, now)
     elif args.run_cmd == "list":
         print(status_line(conn))
         rows = _rows(conn, "1 = 1 ORDER BY created_at DESC LIMIT 50" if args.all
