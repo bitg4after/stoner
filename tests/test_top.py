@@ -85,16 +85,16 @@ def test_navigation(db, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
     assert app.active == 1 and app.sections[1].meta.get("board")  # 처음엔 할 일 탭
-    app.handle(9, 40)                       # Tab → 세션
+    app.handle(ord("]"), 40)                # ] → 세션 (Tab 은 위 가로 탭)
     assert app.selected().kind == "session"
-    app.handle(9, 40)                       # Tab → 작업
+    app.handle(ord("]"), 40)                # ] → 작업
     assert app.selected().kind == "unit"
     app.handle(10, 40)                      # Enter → 상세
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
     for _ in range(6):
-        app.handle(9, 40)                   # 작업 → 이벤트 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환)
+        app.handle(ord("]"), 40)            # 작업 → 이벤트 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -150,8 +150,8 @@ def test_detail_cursor_copies_pr_link(db, monkeypatch):
                         type("R", (), {"returncode": 0, "stderr": ""})())
     app = top.App("/r", 5)
     app.reload()
-    app.handle(9, 40)
-    app.handle(9, 40)
+    app.handle(ord("]"), 40)
+    app.handle(ord("]"), 40)
     app.handle(10, 40)                      # 작업 DP-1 상세
     lines = app.detail[1]
     pr_at = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "pr")
@@ -320,13 +320,14 @@ def test_draw_left_tabs(db):
     app.draw(scr)
     screen = "\n".join(scr.line(y) for y in range(20))
     assert "세션 1" in screen and "작업" in screen and "이벤트" in screen and "메시지 2" in screen
-    assert "요청 할 일 0" in scr.line(3) and "없음" in scr.line(4)  # 0·1: 배너, 2: 구분선
+    assert "요청 할 일 0" in scr.line(3) and "없음" in scr.line(6)  # 0·1: 배너, 2: 구분선, 4: 위 가로 탭
+    assert "전체" in scr.line(4) and "에이전트" in scr.line(4)
     assert "◆ stoner" in scr.line(0) and (top.MASCOT["idle"] in scr.line(0) or top.MASCOT["blink"] in scr.line(0))
     assert "할 일 0" in scr.line(1) and "● 세션 1" in scr.line(1) and "확인 필요" in scr.line(1)
-    app.handle(9, 20)
+    app.handle(ord("]"), 20)
     app.draw(scr)
-    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(4)
-    app.handle(9, 20)
+    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(6)  # 4: 위 가로 탭, 5: 빈 줄
+    app.handle(ord("]"), 20)
     app.draw(scr)
     assert "작업 (● 활성 세션)" in scr.line(3)
     app.handle(10, 20)
@@ -457,8 +458,8 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {})
     app = top.App("/r", 5)
     app.reload()
-    app.handle(9, 40)
-    app.handle(9, 40)
+    app.handle(ord("]"), 40)
+    app.handle(ord("]"), 40)
     app.handle(10, 40)                                  # 작업 DP-1 상세
     lines = app.detail[1]
     sess_at = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "open_session")
@@ -1089,14 +1090,15 @@ def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, la
         conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, source) "
                      "VALUES (395, NULL, 'sync_note', 'Plain system note', 'sync')")
     app.reload()
-    app.handle(ord("f"), 22)  # 사용자
+    app.handle(9, 22)  # 위 가로 탭: 사용자
     assert [item.text.startswith(top.t("사용자")) for item in app.sections[4].items] == [True, True]
     app.handle(10, 22)
     assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
     assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
     app.handle(27, 22)
-    app.handle(ord("f"), 22)  # 에이전트
+    app.handle(9, 22)  # 위 가로 탭: 에이전트
     assert [item.kind for item in app.sections[4].items] == [None]
+    app.handle(9, 22)  # 위 가로 탭: 전체 → 이제 f 로 종류
     app.handle(ord("f"), 22)  # 변경
     assert all(item.text.startswith(change) for item in app.sections[4].items)
     app.handle(ord("f"), 22)  # 시스템
@@ -1223,10 +1225,8 @@ def _message_section(sections):
     return next(s for s in sections if s.meta.get("messages"))
 
 
-@pytest.mark.parametrize(("lang", "user_tab", "agent_tab"), [
-    ("ko", "메시지 · 사용자", "메시지 · 에이전트"), ("en", "Messages · user", "Messages · agent"),
-])
-def test_frame_filters_messages_by_audience_before_limit(db, monkeypatch, lang, user_tab, agent_tab):
+@pytest.mark.parametrize(("lang", "plain_tab"), [("ko", "메시지 "), ("en", "Messages ")])
+def test_frame_filters_messages_by_audience_before_limit(db, monkeypatch, lang, plain_tab):
     conn, mid = db
     monkeypatch.setenv("STONER_LANG", lang)
     now = time.time()
@@ -1237,11 +1237,9 @@ def test_frame_filters_messages_by_audience_before_limit(db, monkeypatch, lang, 
     section = _message_section(top.frame(conn, now, "/r", msg_audience="user"))
     refs = {it.ref for it in section.items if it.kind == "message"}
     assert refs == {"usr00001"}
-    assert section.tab.startswith(user_tab)
+    assert section.tab == plain_tab + "1"  # 옆 탭 이름엔 대상자를 안 붙임 (위 가로 탭이 보여 줌)
     section = _message_section(top.frame(conn, now, "/r", msg_audience="agent"))
-    assert "usr00001" not in {it.ref for it in section.items} and section.tab.startswith(agent_tab)
-    section = _message_section(top.frame(conn, now, "/r"))
-    assert not section.tab.startswith(user_tab) and not section.tab.startswith(agent_tab)
+    assert "usr00001" not in {it.ref for it in section.items} and section.tab.startswith(plain_tab)
 
 
 def test_message_direction_and_channel_send_status(db):
@@ -1270,24 +1268,24 @@ def test_message_direction_and_channel_send_status(db):
     assert "경유" in items["rl000001"]
 
 
-def test_f_cycles_message_audience_and_keeps_other_filters(db):
+def test_tab_cycles_audience_and_keeps_other_filters(db):
     conn, _ = db
     with conn:
         _raw_message(conn, "usr00002", "external:telegram", "session", "sess-1", "사용자 요청")
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
-    seen = []
     for _ in range(3):
-        app.handle(ord("f"), 22)
-        seen.append(app.msg_audience)
+        app.handle(9, 22)
         assert app.cursor[app.active] == 0
-    assert seen == ["user", "agent", "all"]
+    assert app.audience == "all"
     assert app.event_filter == "all" and app.memo_filter == "open" and app.task_filter is None
-    app.handle(ord("f"), 22)
+    app.handle(9, 22)
     msgs = _message_section(app.sections)
     assert {it.ref for it in msgs.items if it.kind == "message"} == {"usr00002"}
-    assert any("f" in hint for hint in app.keys_hint())
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint()
+    app.handle(ord("f"), 22)  # 메시지 탭의 f 는 이제 아무것도 안 바꿈
+    assert app.audience == "user"
 
 
 @pytest.mark.parametrize("cols", [48, 80, 132])
@@ -1301,7 +1299,7 @@ def test_message_audience_tab_fits_widths(db, monkeypatch, cols, lang):
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
-    app.handle(ord("f"), 22)
+    app.handle(9, 22)
     screen = FakeScreen(22, cols)  # addstr 가 폭을 넘으면 assert
     app.draw(screen)
     body = "\n".join(screen.line(y) for y in range(22))
@@ -1341,7 +1339,7 @@ def test_t_opens_lineage_and_enter_follows_nodes(db):
     assert app.detail[2] == "lineage" and app.detail[3] == "rep00009"
     lines = app.detail[1]
     body = text(lines)
-    assert "tui 대상자별로" in body and "#req00009" in body and "#hof00009" in body
+    assert "tui 대상자별로" in body and "설계 부탁" in body and "문서 완료" in body
     marked = next(line for line in lines if isinstance(line, top.Item) and line.ref == "rep00009")
     assert "▶" in marked.text
     app.dcursor = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.ref == "hof00009")
@@ -1386,7 +1384,7 @@ def test_lineage_screen_fits_widths(db, monkeypatch, lang, cols):
     screen = FakeScreen(22, cols)
     app.draw(screen)
     body = "\n".join(screen.line(y) for y in range(22))
-    assert "req00009" in body
+    assert "→" in body  # 좁아도 '누가 → 누구에게' 는 보임
 
 
 def test_wide_messages_tab_shows_lineage_preview(db):
@@ -1399,10 +1397,12 @@ def test_wide_messages_tab_shows_lineage_preview(db):
     app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
     wide = FakeScreen(30, 140)
     app.draw(wide)
-    assert any("#hof00009" in wide.line(y) for y in range(30))
+    preview = top.t("계보 미리보기")
+    assert any(preview in wide.line(y) for y in range(30))
+    assert any("tui 대상자별로" in wide.line(y) for y in range(30))  # 출처(사용자 원문)는 미리보기에만
     narrow = FakeScreen(30, 80)
     app.draw(narrow)
-    assert not any("#hof00009" in narrow.line(y) for y in range(30))
+    assert not any(preview in narrow.line(y) for y in range(30))
 
 
 # ---------- 이벤트·메모 대상자와 계보 (설계 8절) ----------
@@ -1460,7 +1460,7 @@ def _memos(conn):
                          "received_at) VALUES ('telegram', ?, 't', 'u', 'x', 'memo', ?, 0)", (f"m{i}", i + 1))
 
 
-def test_memo_audience_and_a_key_is_independent_of_state_filter(db):
+def test_memo_audience_tab_is_independent_of_state_filter(db):
     conn, _ = db
     with conn:
         _memos(conn)
@@ -1473,18 +1473,17 @@ def test_memo_audience_and_a_key_is_independent_of_state_filter(db):
         return {int(it.ref) for it in app.sections[app.active].items if it.kind == "memo"}
 
     assert shown() == {1, 2, 3, 4, 5}
-    app.handle(ord("a"), 22)
-    assert app.memo_audience == "user" and shown() == {1, 2, 3}
-    assert top.t("사용자") in app.sections[app.active].title
-    app.handle(ord("a"), 22)
+    app.handle(9, 22)
+    assert app.audience == "user" and shown() == {1, 2, 3}
+    app.handle(9, 22)
     assert shown() == {4, 5}
     app.handle(ord("f"), 22)  # 상태 거르기는 따로 돔
-    assert app.memo_filter == "done" and app.memo_audience == "agent"
+    assert app.memo_filter == "done" and app.audience == "agent"
     app.handle(ord("f"), 22)
     app.handle(ord("f"), 22)
-    app.handle(ord("a"), 22)
-    assert app.memo_audience == "all" and shown() == {1, 2, 3, 4, 5}
-    assert top.t("a 대상(전체·사용자·에이전트)") in app.keys_hint()
+    app.handle(9, 22)
+    assert app.audience == "all" and shown() == {1, 2, 3, 4, 5}
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint()
 
 
 def test_t_on_event_and_memo_opens_lineage(db):
@@ -1542,9 +1541,9 @@ def test_event_and_memo_audience_views_fit_widths(db, monkeypatch, lang, cols):
     app = top.App("/r", 5)
     app.reload()
     app.on_tabs = False
-    for meta, key in (("events", "f"), ("memos", "a")):
+    app.handle(9, 22)  # 위 가로 탭 → 사용자
+    for meta in ("events", "memos"):
         app.active = next(i for i, s in enumerate(app.sections) if s.meta.get(meta))
-        app.handle(ord(key), 22)
         screen = FakeScreen(22, cols)
         app.draw(screen)
         body = "\n".join(screen.line(y) for y in range(22))
@@ -1552,3 +1551,133 @@ def test_event_and_memo_audience_views_fit_widths(db, monkeypatch, lang, cols):
         app.handle(ord("t"), 22)
         app.draw(screen)
         app.detail, app.history = None, []
+
+
+# ---------- 위 가로 탭(전체·사용자·에이전트) × 옆 탭(메시지·이벤트·메모), 계보는 누가 누구에게 ----------
+
+def _audience_tab_data(conn, now):
+    conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'sess-1', ?)", (now,))
+    conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                 "VALUES ('sess-2', 'claude', ?, ?, 'TUI 설계 작업')", (now, now))
+    _lineage_data(conn, now)
+    _raw_message(conn, "agt00001", "sess-1", "session", "sess-2", "세션끼리 말", now - 5)
+
+
+def test_top_tabs_are_global_audience_and_tab_key_cycles_them(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+        _memos(conn)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+
+    def refs(meta, kind):
+        sec = next(s for s in app.sections if s.meta.get(meta))
+        return {it.ref for it in sec.items if it.kind == kind}
+
+    assert app.audience == "all"
+    assert {"req00009", "agt00001"} <= refs("messages", "message")
+    seen = []
+    for _ in range(3):
+        app.handle(9, 22)  # Tab: 전체 → 사용자 → 에이전트 → 전체
+        seen.append(app.audience)
+        if app.audience == "user":
+            assert "req00009" in refs("messages", "message") and "agt00001" not in refs("messages", "message")
+            assert refs("memos", "memo") == {"1", "2", "3"}  # 같은 위 탭이 메모에도
+        if app.audience == "agent":
+            assert "agt00001" in refs("messages", "message") and "req00009" not in refs("messages", "message")
+            assert refs("memos", "memo") == {"4", "5"}
+    assert seen == ["user", "agent", "all"]
+    app.handle(curses.KEY_BTAB, 22)  # Shift-Tab 은 거꾸로
+    assert app.audience == "agent"
+    assert app.sections[app.active].meta.get("messages")  # 옆 탭은 그대로
+    # 옆 탭 이름에는 대상자를 붙이지 않음 (위 탭이 보여 줌)
+    assert not any(top.t("사용자") in s.tab or top.t("에이전트") in s.tab for s in app.sections[1:])
+
+
+def test_brackets_move_side_tabs(db):
+    app = top.App("/r", 5)
+    app.reload()
+    start = app.active
+    app.handle(ord("]"), 22)
+    assert app.active == start % (len(app.sections) - 1) + 1
+    app.handle(ord("["), 22)
+    assert app.active == start
+    app.handle(ord("["), 22)
+    assert app.active == len(app.sections) - 1  # 처음에서 [ 는 마지막으로
+    assert app.audience == "all"
+
+
+def test_event_f_is_kind_filter_under_all_audience(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, 'pr_merged', 'PR merged', 'sync')", (now,))
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES "
+                     "(?, 'user_run', 'run approved', '{\"id\": \"r1\"}', 'listen')", (now,))
+    app = top.App("/r", 5)
+    app.reload()
+    app.on_tabs = False
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("events"))
+
+    def kinds():
+        return {it.text.split()[0] for it in app.sections[app.active].items if it.kind == "event"}
+
+    seen = []
+    for _ in range(3):
+        app.handle(ord("f"), 22)
+        seen.append(app.event_filter)
+    assert seen == ["change", "system", "all"]
+    app.handle(ord("f"), 22)
+    assert kinds() == {top.t("변경")}
+    app.handle(9, 22)  # 위 탭 사용자: 종류 거르기보다 대상자가 먼저
+    assert kinds() == {top.t("사용자")}
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_top_tab_bar_is_drawn_and_marks_active(db, monkeypatch, lang, cols):
+    monkeypatch.setenv("STONER_LANG", lang)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.handle(9, 22)
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    bar = next(screen.line(y) for y in range(22) if top.t("전체") in screen.line(y) and top.t("에이전트") in screen.line(y))
+    assert top.t("사용자") in bar
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint() or cols < 80
+
+
+def test_party_names_use_roles_titles_and_channels(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+    names = top.party_names(conn)
+    assert top.party("sess-1", names) == "dispatcher"
+    assert top.party("sess-2", names) == "TUI 설계 작업"
+    assert top.party("external:telegram", names) == top.t("사용자") + " (telegram)"
+    assert top.party("user", names) == top.t("사용자")
+    assert top.party("telegram", names, "channel") == top.t("사용자") + " (telegram)"
+    assert top.party("dispatcher", names, "role") == "dispatcher"
+    assert top.party("abcdef1234567890", names) == "abcdef12"  # 모르는 세션은 앞 8자
+
+
+def test_lineage_shows_who_to_whom_and_message_not_ids(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+    title, lines = top.lineage_lines(conn, "rep00009")
+    body = text(lines)
+    assert top.t("사용자") + " (telegram) → dispatcher" in body
+    assert "dispatcher → TUI 설계 작업" in body and "TUI 설계 작업 → dispatcher" in body
+    assert "설계 부탁" in body and "문서 완료" in body
+    assert "#hof00009" not in body and "#rep00009" not in body and "#req00009" not in body
+    assert "#" not in title
+    # 줄은 여전히 그 메시지를 가리켜 Enter 로 열림
+    assert {line.ref for line in lines if isinstance(line, top.Item) and line.kind == "message"} >= {
+        "req00009", "hof00009", "rep00009"}
+    items = {it.ref: it.text for it in top.message_items(conn, now, 50)}
+    assert "TUI 설계 작업 → dispatcher" in items["rep00009"]

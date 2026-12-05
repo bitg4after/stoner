@@ -14,8 +14,6 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 
-from stoner import mailbox
-
 MAX_DEPTH = 20
 MAX_NODES = 200
 WINDOW = 14 * 86400
@@ -135,8 +133,8 @@ def _info(conn, kind: str, nid: str) -> dict:
         info["delivered"], info["acked"] = acks
         return info
     if kind == "memo":
-        row = conn.execute("SELECT body, created_at, done_at FROM memo WHERE id = ?", (nid,)).fetchone()
-        return {"body": row[0], "created_at": row[1], "done": row[2] is not None} if row else {}
+        row = conn.execute("SELECT body, created_at, done_at, author FROM memo WHERE id = ?", (nid,)).fetchone()
+        return {"body": row[0], "created_at": row[1], "done": row[2] is not None, "author": row[3]} if row else {}
     return {}
 
 
@@ -349,7 +347,3 @@ def related(conn, mid: str) -> list[tuple]:
     return conn.execute("SELECT id, kind, state, sender, to_type, to_value, created_at, reply_to FROM message "
                         "WHERE reply_to = ?1 OR refs LIKE '%\"#' || ?1 || '\"%' OR refs LIKE '%\"' || ?1 || '\"%' "
                         "ORDER BY created_at", (mid,)).fetchall()
-
-
-def who(sender: str) -> str:
-    return sender if sender.startswith(mailbox.EXTERNAL_PREFIX) else sender[:8]
