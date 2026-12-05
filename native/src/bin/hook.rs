@@ -713,9 +713,24 @@ fn shell_words(command: &str) -> Vec<String> {
     out
 }
 
-/// guard._path_words 와 같은 거름 (옵션 값 `--x=경로` 포함)
-fn path_words(command: &str) -> Vec<String> {
-    shell_words(command)
+/// 경로 낱말이 이보다 많으면 하나씩 풀지 않고 Python 에 넘김 (heredoc 으로 큰 파일을 쓰는 명령의 지연 상한)
+/// (낱말 하나에 1~2µs, 넘기면 Python 실행 비용이 더 큼 → 넉넉하게)
+const MAX_PATH_WORDS: usize = 20_000;
+
+/// guard._path_words(shellscan.executed(…).text) 와 같은 거름 (옵션 값 `--x=경로` 포함), 겹친 것은 하나로.
+/// Python 은 shellscan 이 `$'…'`·`$"…"` 따옴표를 벗기고 줄 이음(`\`+줄바꿈)을 이어 붙인 뒤 낱말을 봄.
+/// `$'…'`·`$"…"` 은 이스케이프·변수까지 같게 풀기 어려워 보이면 None (Python 에 넘김). 줄 이음은 이어 붙인 낱말과
+/// 원래 낱말을 모두 넣음 (작은따옴표 안의 `\`+줄바꿈은 글자 그대로라서). 낱말이 너무 많아도 None
+fn path_words(command: &str) -> Option<Vec<String>> {
+    if command.contains("$'") || command.contains("$\"") {
+        return None;
+    }
+    let mut words = shell_words(command);
+    if command.contains("\\\n") {
+        words.extend(shell_words(&command.replace("\\\n", "")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let out: Vec<String> = words
         .into_iter()
         .map(|w| match w.split_once('=') {
             Some((_, v)) if w.starts_with('-') => v.to_string(),
@@ -724,45 +739,61 @@ fn path_words(command: &str) -> Vec<String> {
         .filter(|w| {
             !w.is_empty() && !w.starts_with('-') && (w.contains('/') || w.contains('.') || w.starts_with('~'))
         })
-        .collect()
+        .filter(|w| seen.insert(w.clone()))
+        .collect();
+    (out.len() <= MAX_PATH_WORDS).then_some(out)
+}
+
+/// realpath 가 본 경로 → 링크면 그 대상 (낱말이 많아도 같은 앞부분을 다시 lstat 하지 않게)
+type LinkCache = std::collections::HashMap<String, Option<std::path::PathBuf>>;
+
+fn realpath(path: &str) -> Option<String> {
+    realpath_cached(path, &mut LinkCache::new())
 }
 
 /// os.path.realpath(strict=False) 처럼: 있는 앞부분의 심볼릭 링크를 풀고 `..` 은 푼 경로에서 뺌. 파일 내용은 읽지 않음
 /// (lstat·readlink 만). 링크를 못 읽거나 너무 깊으면 None
-fn realpath(path: &str) -> Option<String> {
-    fn walk(path: &str, base: &mut Vec<String>, depth: &mut u32) -> Option<()> {
+fn realpath_cached(path: &str, cache: &mut LinkCache) -> Option<String> {
+    // base: 지금까지 푼 경로 ("/a/b" 모양, 루트는 빈 글자)
+    fn walk(path: &str, base: &mut String, depth: &mut u32, cache: &mut LinkCache) -> Option<()> {
         if path.starts_with('/') {
             base.clear();
         }
         for comp in path.split('/') {
             match comp {
                 "" | "." => {}
-                ".." => {
-                    base.pop();
-                }
+                ".." => base.truncate(base.rfind('/').unwrap_or(0)),
                 name => {
-                    let mut next = base.clone();
-                    next.push(name.to_string());
-                    let s = format!("/{}", next.join("/"));
-                    match std::fs::symlink_metadata(&s) {
-                        Ok(m) if m.file_type().is_symlink() => {
-                            *depth += 1;
-                            if *depth > 40 {
-                                return None;
-                            }
-                            let target = std::fs::read_link(&s).ok()?;
-                            walk(target.to_str()?, base, depth)?;
+                    let keep = base.len();
+                    base.push('/');
+                    base.push_str(name);
+                    let link = match cache.get(base.as_str()) {
+                        Some(hit) => hit.clone(),
+                        None => {
+                            let found = match std::fs::symlink_metadata(base.as_str()) {
+                                Ok(m) if m.file_type().is_symlink() => Some(std::fs::read_link(base.as_str()).ok()?),
+                                _ => None,
+                            };
+                            cache.insert(base.clone(), found.clone());
+                            found
                         }
-                        _ => *base = next,
+                    };
+                    if let Some(target) = link {
+                        base.truncate(keep);
+                        *depth += 1;
+                        if *depth > 40 {
+                            return None;
+                        }
+                        walk(target.to_str()?, base, depth, cache)?;
                     }
                 }
             }
         }
         Some(())
     }
-    let mut base = Vec::new();
-    walk(path, &mut base, &mut 0)?;
-    Some(format!("/{}", base.join("/")))
+    let mut base = String::new();
+    walk(path, &mut base, &mut 0, cache)?;
+    Some(if base.is_empty() { "/".into() } else { base })
 }
 
 /// guard._norm 의 경로들: `$HOME`·`~` 를 펴고 cwd 에 붙여 링크를 푼 것. Bash 는 명령 속 경로 낱말(guard._path_words),
@@ -772,7 +803,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
         return Some(Vec::new());
     };
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
-        (Some("Bash"), Some(Value::String(c))) => path_words(c),
+        (Some("Bash"), Some(Value::String(c))) => path_words(c)?,
         _ => ["file_path", "notebook_path", "path"]
             .iter()
             .filter_map(|k| ti.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
@@ -780,6 +811,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
             .collect(),
     };
     let home = py::home();
+    let mut cache = LinkCache::new();
     raw.iter()
         .map(|w| {
             let w = py::expanduser(&w.replace("${HOME}", &home).replace("$HOME", &home));
@@ -787,7 +819,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
             if !abs.starts_with('/') {
                 abs = format!("{}/{abs}", std::env::current_dir().ok()?.to_str()?);
             }
-            realpath(&abs)
+            realpath_cached(&abs, &mut cache)
         })
         .collect()
 }
@@ -830,6 +862,7 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         .filter(|b| b != "/")
         .collect();
     for p in &resolved {
+        // `/` 경계 없이 앞부분만 봄 (/x/app 이 /x/apple 도 넘김) — 더 넘길 뿐 판정은 Python 이라 그대로 둠
         if p.contains("stoner") || bases.iter().any(|b| p.starts_with(b.as_str())) {
             return Err(Fail::Delegate);
         }
@@ -1077,11 +1110,20 @@ mod tests {
 
     #[test]
     fn path_words_cover_python_words() {
-        let words = path_words(r#"ls && cat "a b/c.db" | head; echo $(cat ../x/db) `cat y/z` --out=o/p -q ~ x"#);
+        let words =
+            path_words(r#"ls && cat "a b/c.db" | head; echo $(cat ../x/db) `cat y/z` --out=o/p -q ~ x"#).unwrap();
         for w in ["a b/c.db", "../x/db", "y/z", "o/p", "~"] {
             assert!(words.iter().any(|x| x == w), "{w} not in {words:?}");
         }
         assert!(!words.iter().any(|x| x == "x" || x == "-q" || x == "ls"));
+        // 줄 이음은 이어 붙인 낱말도, ANSI-C·로캘 따옴표는 풀지 않고 넘김, 낱말이 너무 많아도 넘김
+        let joined = path_words("cat ../h/a\\\npp/db \"x/\\\ny\"").unwrap();
+        assert!(joined.iter().any(|x| x == "../h/app/db") && joined.iter().any(|x| x == "x/y"), "{joined:?}");
+        assert_eq!(path_words("cat $'../h/app/db'"), None);
+        assert_eq!(path_words("cat ../h/$\"app\"/db"), None);
+        let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("d/{i} ")).collect();
+        assert_eq!(path_words(&many), None);
+        assert!(path_words(&"d/same ".repeat(MAX_PATH_WORDS + 5)).is_some());
     }
 
     #[test]
