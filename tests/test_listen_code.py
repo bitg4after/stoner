@@ -145,6 +145,31 @@ def test_command_line_must_be_what_install_listen_writes(env, args):
         assert word not in problems
 
 
+def _plist_with_program(program, args=None):
+    _plist(args=args)
+    path = install.listen_plist_path()
+    data = plistlib.loads(path.read_bytes())
+    data["Program"] = program
+    path.write_bytes(plistlib.dumps(data))
+
+
+def test_program_key_is_the_executable(env):
+    """#176 2차 리뷰 ②: launchd 는 Program 이 있으면 그것을 실행함 → 인자 배열 첫 값이 맞아도 Program 을 먼저 검사."""
+    old = "/Users/x/old-install/bin/stoner"
+    _plist_with_program(old)
+    problems = " ".join(install.listen_code_problems())
+    assert old in problems and "Program" in problems
+    assert not _row().ok
+
+
+def test_program_key_matching_the_install_is_fine_but_args_are_still_checked(env):
+    _plist_with_program(EXE)
+    assert install.listen_code_problems() == []
+    _plist_with_program(EXE, args=["stoner", "doctor"])  # Program 이 있으면 첫 값은 argv[0] — 나머지는 따로 검증
+    problems = " ".join(install.listen_code_problems())
+    assert "install-listen 이 쓰는 모양과 다름" in problems and "실행 파일" not in problems
+
+
 def test_warning_shows_option_names_and_positions_not_values(env):
     """#176 2차 리뷰 ③: 수동 설치 plist 의 옵션 값·위치 인자(토큰 등)를 doctor 출력에 내지 않음."""
     secret = "SECRET-MARKER-9f3a"

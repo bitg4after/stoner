@@ -54,6 +54,8 @@ _EN = {
         "stoner listen is not registered to run always → stoner install-listen or stoner channel setup",
     "listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}":
         "PYTHONPATH in the listen plist points to code other than the install: {path}",
+    "listen plist 의 Program(실행 파일)이 설치본과 다름: {exe} (설치본 {installed})":
+        "the listen plist Program (executable) differs from the install: {exe} (install: {installed})",
     "listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})":
         "the listen plist runs a different executable: {exe} (install: {installed})",
     "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: 인자 {n}개, {pos}번째 인자부터 다름{opts} "
@@ -272,7 +274,13 @@ def _plist_problems(data: dict) -> list[str]:
         out.append(t("listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}", path=os.pathsep.join(other)))
     args = [str(a) for a in data.get("ProgramArguments") or []]
     installed = distribution.command()
-    if args and not _same_file(args[0], installed):
+    # launchd 는 Program 이 있으면 그것을 실행하고 ProgramArguments[0] 은 argv[0] 일 뿐 (#176 2차 리뷰 ②)
+    program = data.get("Program")
+    if program is not None:
+        if not _same_file(str(program), installed):
+            out.append(t("listen plist 의 Program(실행 파일)이 설치본과 다름: {exe} (설치본 {installed})",
+                         exe=program, installed=installed))
+    elif args and not _same_file(args[0], installed):
         out.append(t("listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})", exe=args[0], installed=installed))
     if shape := _args_shape_problem(args[1:]):
         out.append(shape)
