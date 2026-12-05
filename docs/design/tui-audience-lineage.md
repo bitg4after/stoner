@@ -205,4 +205,102 @@ en 132열은 `audience` 열 값 `user`/`agent`, 방향 `⇢in`/`⇠reply`/`syste
    (a) 지금처럼 머리줄 글자로 점선 표시만, (b) dispatcher 원칙에 "경유 전달은 `--reply <경유요청 id>`" 를 넣어 강한 간선으로,
    (c) 3단계에서 `message.via` 열 추가. 추천은 (b) — 스키마 변경 없이 바로 강해짐.
 2. 터미널 근거 노드에 dispatcher 터미널 입력 원문 첫 줄을 보일지 (top 은 사용자 본인 화면이라 보이는 쪽을 추천).
-3. 2단계를 PR 하나로 할지(필터+계보) 둘로 나눌지 — 추천은 둘: ① 필터·방향 열 ② lineage 모듈·계보 화면.
+3. 2단계를 PR 하나로 할지(필터+계보) 둘로 나눌지 — 추천은 셋: ① 메시지 필터·방향 열 ② lineage 모듈·메시지 계보 화면
+   ③ 이벤트·메모 탭 확장(8절).
+4. 이벤트 탭 필터를 기존 `변경/시스템` 과 한 바퀴로 합칠지(8.2 추천) — 따로 두면 키가 둘 필요.
+
+## 8. 다른 탭으로 확장 (범위 추가, telegram #d3772693)
+
+> 사용자 원문: "메세지뿐 아니라 다른것들도 이런것도 그런구성으로 볼 수 있게 (세션 태스크 이런거제외하고)"
+
+### 8.1 적용 범위
+
+| 탭 | 적용 | 이유 |
+|---|---|---|
+| 메시지 | ○ (1~7절) | |
+| 이벤트 | ○ | 사용자 승인·채널 알림·세션 요청·sync 변경이 섞여 있음 |
+| 메모 | ○ | 사용자가 직접·채널로 남긴 메모와 세션이 남긴 메모가 섞여 있음 |
+| 세션 · 할 일 | ✕ | 사용자 지시로 제외 |
+| 작업(티켓·worktree) | ✕ | 대상자 개념이 없는 작업 단위 목록 (할 일과 같은 성격). 대신 이벤트 계보의 노드로 나옴 |
+| 설정 | ✕ | 기록이 아님 |
+
+공통 모양: 탭마다 `f` 로 대상자 거르기, `t` 로 계보 트리, 트리 안 `Enter` 는 그 노드 종류의 상세(메시지·이벤트·메모·작업)로.
+계보 노드는 종류를 가진 하나의 모델 `Node(kind, id)` — `message | inbound | terminal | memo | event | run | op | unit | pr` —
+라서 메시지 계보와 이벤트·메모 계보가 같은 트리에서 이어짐 (예: 메모의 근거 메시지 → 그 메시지의 handoff → 결과 PR).
+
+### 8.2 탭별 대상자 분류 기준 (DB 필드만)
+
+| 탭 | user | agent | 그 밖 (all 에만) |
+|---|---|---|---|
+| 메시지 `message` | `sender LIKE 'external:%'` · `sender='user'` · `to_type IN ('channel','user','net')` | 나머지 (session·role·ticket·worktree·agent·broadcast, sender `stoner` 포함) | — |
+| 이벤트 `event_log` | `json_extract(payload,'$.approved_by')` 또는 `'$.decided_by'` 가 있음 (사용자가 채널에서 승인·거부) · `source='listen'` (채널로 알림·사용자 입력 처리) | `source IN ('guard','watchdog')` · `kind IN ('user_run','operation_request')` 이면서 `source != 'listen'` (세션이 등록·요청) | `변경`: `kind IN WORK_CHANGE_EVENTS` (Jira·PR·worktree) · `시스템`: 나머지 (gc·health·schema·sync) |
+| 메모 `memo` | `author IS NULL` (top·터미널에서 직접) · `EXISTS inbound WHERE memo_id = memo.id` (채널 글이 메모로) · `kind='approved'` (근거 `source` 가 사용자 채널 메시지로 검증된 것만 저장됨) | `author` 가 세션 ID 이고 위에 안 걸림 | — |
+
+이벤트 탭 `f` 순서: `전체 → 사용자 → 에이전트 → 변경 → 시스템 → 전체` (지금의 `EVENT_FILTERS = (None, True, False)` 를
+`("all","user","agent","change","system")` 로 넓힘 — 변경·시스템 거르기는 지금과 같은 SQL).
+메모 탭 `f` 는 지금 상태(`열림/완료/모든 상태`) 거르기라 대상자는 **`a` 키**로 따로: `전체 → 사용자 → 에이전트`
+(상태와 대상자는 서로 다른 축이라 한 바퀴로 합치면 6가지가 돼 헷갈림). 제목에 둘 다: `메모 · 열림 · 사용자`.
+
+### 8.3 탭별 계보 연결 필드
+
+| 시작 노드 | 위로(근거) | 아래로(결과) | 옆으로(같은 묶음) |
+|---|---|---|---|
+| 이벤트 `user_run` | `payload.$.id` → `user_run.requester`(등록 세션) | `user_run.approved_by`·`approved_ext`(승인한 채널 글) → `exit_code`·`output_path` | 같은 `$.id` 의 user_run 이벤트 전부 (등록→알림→승인→실행→끝, 시각순) |
+| 이벤트 `operation_request` | `operation_request.source_message` → **메시지 계보**로 이어짐 · `requester` 세션 | `result_ref` → 보낸 채널 글 또는 handoff 메시지 | 같은 `$.id` 이벤트 |
+| 이벤트 `approval_batch` | `payload.$.batch` → 묶음 카드, `$.approved_by` | `payload.$.ref` → run/op 노드 | 같은 batch 의 다른 항목 |
+| 이벤트 sync 변경 (`pr_*`, `jira_status_changed`, `worktree_*`) | `work_unit_id` → 작업 노드 → 그 작업에 붙은 handoff (`work_tag.source = 'msg:<handoff ID>'`) → 메시지 계보 | `pull_request`(url·state) | 같은 `work_unit_id` 이벤트 (`idx_event_log_unit`, 14일) |
+| 이벤트 guard·watchdog | `payload` 의 session·message ID → 세션·메시지 노드 | — | 같은 세션의 guard/watchdog 이벤트 |
+| 메모 | `memo.source` → 메시지 계보(승인 근거) · `inbound.memo_id` → 채널 원문 · `author` → 세션 | `journal_entry.source = 'memo:<id>'` (dispatcher 저널이 가리킴) | 같은 `work_unit_id` 의 메모·이벤트 |
+
+트리 규칙은 3절과 같음 (깊이 20·노드 200·14일·순환 막기, 계산은 `t` 누를 때만). 간선 머리 글자 추가:
+`↳승인` `↳결과` `↳작업` `↳PR` `↳저널` (en: `↳approved` `↳result` `↳unit` `↳PR` `↳journal`).
+payload JSON 의 키가 없거나 깨졌으면 그 간선만 빼고 노드는 보임 (예외로 트리 전체를 못 그리게 하지 않음).
+
+### 8.4 화면 (80열 ko / en)
+
+```
+ 할일 3 │ 세션 5 │ 작업 4 │ 이벤트 · 사용자 │ 메시지 12 │ 메모 2 │ 설정
+┌ 최근 이벤트 · 사용자만 ──────────────────────────────────────────────────────┐
+│ 대상   종류      내용                                   작업          시각   │
+│▶사용자 실행      run #a1f3 approved by telegram:7001    -             15:02  │
+│ 사용자 요청      operation #9c2e approved (attachment)  -             14:58  │
+│ 사용자 승인묶음  batch 41 run a1f3: approved            -             14:57  │
+└──────────────────────────────────────────────────────────────────────────────┘
+ f 거르기(전체·사용자·에이전트·변경·시스템)  →/Enter 상세  t 계보  q 종료
+```
+
+```
+┌ 계보 · 이벤트 operation #9c2e ───────────────────────────────────────────────┐
+│ telegram 원문 14:50 "보고서 pdf 로 보내줘"                                    │
+│ #4d5e6f70 event external:telegram → 2833b4 (dispatcher)                       │
+│ └↳근거 op #9c2e attachment  요청 3f9a12 (세션)                                │
+│    ├ 14:56 created · 14:58 ▶approved by telegram:7001                         │
+│    └↳결과 #8a9b0c1d channel:telegram  발송 14:58                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+```
+┌ Memos · open · user ─────────────────────────────────────────────────────────┐
+│ state·kind       body                                   unit     ID   source │
+│▶open approved    stoner 머지 승인 (PR #157까지)         stoner   #88  telegram│
+│ open note        내일 리뷰 순서 다시 볼 것               -        #87  direct │
+└──────────────────────────────────────────────────────────────────────────────┘
+ / search  f state  a audience(all·user·agent)  t lineage  n new  q quit
+```
+
+48열: 대상 열을 `사`/`에` 한 글자(en `U`/`A`)로, 작업·남긴 곳 열은 기존 priority_columns 규칙대로 생략.
+132열: 메시지 탭과 같이 오른쪽에 계보 미리보기 창.
+
+### 8.5 테스트 추가 (5절에 이어서)
+
+14. 이벤트 분류 표: approved_by 있는 user_run=user, source=guard=agent, pr_merged=change(user/agent 필터에 안 나옴), health=system.
+    SQL 필터와 파이썬 판정이 같은지 같은 행으로 비교.
+15. 이벤트 `f` 5단 순환, 변경·시스템 결과가 지금(`True`/`False`) 과 같은 행 (회귀).
+16. 메모 분류: author NULL·inbound.memo_id·approved = user, 세션 note = agent. 메모 `a` 3단 순환이 `f` 상태 거르기와 독립.
+17. 계보: operation_request.source_message 가 메시지 트리로 이어짐, result_ref handoff 노드. user_run 같은 `$.id` 이벤트 묶음.
+    sync 이벤트 → 작업 → `work_tag msg:<id>` handoff. 메모 source → 메시지, journal_entry `memo:<id>` → 저널 노드.
+18. payload 가 깨진 JSON 인 이벤트도 트리가 그려짐 (그 간선만 빠짐).
+19. 48·80·132열 ko·en 스냅샷에 이벤트·메모 탭 추가.
+
+영향: 이벤트 탭의 `f` 가 3단 → 5단 (처음 두 번 누르면 지금은 `변경만` 이 나오던 자리에 `사용자` 가 나옴 — 바뀌는 동작이라
+CHANGELOG 에 적음). 메모 탭은 새 키 `a` 만 추가, 기존 키 그대로. 스키마 변경 없음.
