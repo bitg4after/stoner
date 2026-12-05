@@ -514,11 +514,21 @@ def test_self_protect_glob_option_signals_are_normalized(monkeypatch, tmp_path):
                     f"o=extendedglob; set -o $o; cat {db}", "set -$f; cat ../h/*/data/db.sqlite",
                     f"emulate $m; cat {db}",
                     "setopt nocaseglob; cat ../h/APP/data/db.sqli?e", "setopt extendedglob; cat ../h/(#i)APP/DATA/db.sqlite",
-                    "unsetopt CASE_GLOB; cat ../H/APP/DATA/DB.SQLIT?", "setopt no_case_glob; cat ../h/A*/DATA/DB.SQLITE"]:
+                    "unsetopt CASE_GLOB; cat ../H/APP/DATA/DB.SQLIT?", "setopt no_case_glob; cat ../h/A*/DATA/DB.SQLITE",
+                    # #155 리뷰 ①: 줄 이음 `\`+줄바꿈은 zsh 가 글자 없이 이어 붙임
+                    f"setopt extended\\\nglob; cat {db}", f"setopt extended\\\n_glob; cat {db}",
+                    f"set\\\nopt extendedglob; cat {db}", "setopt extendedglob; cat ../h/^zz/data/db.sq\\\nlite"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)), command
     for command in ["set -- $x; cat *.md", "set -e; echo $x", "setopt nocaseglob; cat ../OTHER/X.TX?",
                     "zsh -c \"$cmd\"", "echo \"set\" done", "bash -c \"$x\" ../other/*", "set -x; echo `date`"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+    # #155 리뷰 ②: `-c` 문자열 안·셸 스크립트 인자의 `-o $x`·`--$x` 는 셸 옵션이 아님 (큰 cwd 에서 `**` 예산 초과로 오탐)
+    for command in ["bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
+                    "bash build.sh --$mode", "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"",
+                    "bash --norc -c 'ls -o $x'"]:
+        assert not guard._glob_options(command), command
+    for command in ["zsh -o pipefail -o $o -c x", "bash --norc -O $o -c x", "zsh -eo $o -c x"]:
+        assert guard._glob_options(command), command
 
 
 def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):

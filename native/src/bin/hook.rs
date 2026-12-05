@@ -1696,12 +1696,17 @@ mod tests {
                   "setopt extended\\_glob", "setopt extended''glob", "s\\etopt extendedglob", "\"zsh\" -o extendedglob -c x",
                   "z\\sh -o extendedglob -c x", "setopt ${o}glob", "setopt $o", "setopt `echo x`", "shopt -s $o",
                   "set -o $o", "set -$f", "emulate $m", "options[$o]=on", "zsh -o $o -c x", "zsh --$o -c x",
-                  "bash -O \"$o\" -c x"] {
+                  "bash -O \"$o\" -c x", "zsh -o pipefail -o $o -c x", "bash --norc -O $o -c x", "zsh -eo $o -c x",
+                  // #155 리뷰 ①: 줄 이음은 글자 없이 이어 붙임
+                  "setopt extended\\\nglob", "setopt extended\\\n_glob", "set\\\nopt extendedglob"] {
             assert!(glob_options(c), "{c:?}");
         }
         for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
                   "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'",
-                  "set -- $x", "set -e; echo $x", "zsh -c \"$cmd\"", "echo \"set\" done", "set -x; echo `date`"] {
+                  "set -- $x", "set -e; echo $x", "zsh -c \"$cmd\"", "echo \"set\" done", "set -x; echo `date`",
+                  // #155 리뷰 ②: `-c` 문자열 안의 `-o $x` 는 셸 옵션이 아님
+                  "bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
+                  "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
         }
     }
