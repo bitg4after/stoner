@@ -22,12 +22,20 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # Python(shellscan)은 ANSI-C 따옴표를 벗기고 줄 이음을 이어 붙여 봄 (#140 리뷰)
     "cat $'../h/app/data/db.sqlite'", "cat ../h/$'app'/data/db.sqlite",
     "cat ../h/a\\\npp/data/db.sqlite", "cat no\\\ntes.txt",
+    # 점·슬래시 없는 이름의 링크 (cwd 에 있는 rl → DB, chain1 → chain2 → DB, dl → 데이터 폴더) — #140 리뷰 후속
+    "cat rl", "ls && cat rl", "cat rl | head", "echo $(cat rl)", "cat -- rl", "cat chain1", "cat dl",
+    "cat 'rl'", "cat --file=rl",
 ]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
-              "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head"]
+              "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",
+              # 점·슬래시 없는 이름: cwd 에 평범한 파일(README)·데이터 밖 링크(ol)·없는 이름 — 풀어 봐도 데이터 폴더 아님
+              "cat README", "cat ol", "head -n 3 README Makefile", "echo hello world"]
 # 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
 BIG_HEREDOC = "cat > out.txt <<'EOF'\n" + "".join(f"see docs/part{i}/file{i}.md and ../other/x{i}.txt\n"
+                                                for i in range(1500)) + "EOF"
+# 점·슬래시 없는 낱말이 많은 heredoc (cwd 에서 하나씩 lstat): 역시 Rust 가 끝내야 함
+PROSE_HEREDOC = "cat > out.md <<'EOF'\n" + "".join(f"see README and word{i} then step{i} again\n"
                                                 for i in range(1500)) + "EOF"
 
 
@@ -48,6 +56,12 @@ def box(tmp_path):
                                     "started_at, last_seen_at) VALUES (?, 'claude', '1.0', 'zsh', ?, 1, 1)",
                                     (SID, os.getpid())))
     (work / "notes.txt").symlink_to(db)
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "chain2").symlink_to(Path("rl"))
+    (work / "chain1").symlink_to(Path("chain2"))
+    (work / "dl").symlink_to(app / "data")
+    (work / "README").write_text("readme")
+    (work / "ol").symlink_to(tmp_path / "other/x.txt")
     conn = sqlite3.connect(db)
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     conn.close()
@@ -95,7 +109,8 @@ def test_db_read_by_link_or_relative_path_asks_in_both(i, native_dir, box):
     assert rs == py, payload["tool_input"]
 
 
-@pytest.mark.parametrize("command", PLAIN_BASH + [BIG_HEREDOC], ids=[*PLAIN_BASH, "big-heredoc"])
+@pytest.mark.parametrize("command", PLAIN_BASH + [BIG_HEREDOC, PROSE_HEREDOC],
+                         ids=[*PLAIN_BASH, "big-heredoc", "prose-heredoc"])
 def test_plain_calls_stay_in_rust(command, native_dir, box):
     """데이터 폴더와 무관한 호출은 전처럼 Rust 가 Python 없이 끝냄 (넘기면 Python 을 못 찾아 사건이 남음)."""
     tmp, work, env = box
