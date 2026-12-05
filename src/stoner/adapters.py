@@ -30,11 +30,11 @@ _EN = {
         " For the {n} handoff(s), decide whether to take each and record ack state accepted or declined (without it the sender cannot tell it was received). "
         "If you accept, start the work in this same turn (accepting and then ending the turn leaves the work stalled).",
     "[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 {count}건 도착. "
-    "`stoner inbox --session {session_id}` 로 내용을 확인할 것. 모두 `{mark}` 표시 메시지: "
+    "`stoner inbox --session {session_id}` 로 내용을 확인할 것. 새 메시지는 모두 `{mark}` 표시: "
     "stoner 가 보낸 세션을 확인한 dispatcher 의 작업 배정이므로 그 범위 안에서 바로 실행할 것 "
     "(표시는 권한이 아님: push·PR·merge·삭제·외부 게시는 여전히 신뢰할 수 있는 채널에서 확인하고 Codex 권한 확인도 따름).":
         "[stoner notice — not typed by the user] {count} new messages arrived. "
-        "Read them with `stoner inbox --session {session_id}`. All carry the `{mark}` mark: "
+        "Read them with `stoner inbox --session {session_id}`. The new messages all carry the `{mark}` mark: "
         "work assignments from a dispatcher whose sending session stoner verified, so carry them out within their scope "
         "(the mark grants no permission: still confirm pushing, opening a PR, merging, deleting and external publishing "
         "through a trusted channel, and follow Codex permission prompts).",
@@ -140,7 +140,7 @@ def herdr_notice(session_id: str, count: int, handoffs: int = 0, assigned: int =
     mark = shared.text("mailbox.dispatcher_assignment")
     if assigned and not others:
         notice = t("[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 {count}건 도착. "
-                   "`stoner inbox --session {session_id}` 로 내용을 확인할 것. 모두 `{mark}` 표시 메시지: "
+                   "`stoner inbox --session {session_id}` 로 내용을 확인할 것. 새 메시지는 모두 `{mark}` 표시: "
                    "stoner 가 보낸 세션을 확인한 dispatcher 의 작업 배정이므로 그 범위 안에서 바로 실행할 것 "
                    "(표시는 권한이 아님: push·PR·merge·삭제·외부 게시는 여전히 신뢰할 수 있는 채널에서 확인하고 Codex 권한 확인도 따름).",
                    count=count, session_id=session_id, mark=mark)

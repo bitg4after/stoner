@@ -257,8 +257,10 @@ def request_attachment(conn, requester: str, to_value: str, path: str, body: str
 
 
 def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, subject=None, ticket_key=None, refs=(),
-                   priority="normal", engine="claude", model=None, tags=()) -> str | None:
-    """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None."""
+                   priority="normal", engine="claude", model=None, tags=(), sender_verified: bool = False) -> str | None:
+    """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None.
+    sender_verified: 요청 시점의 보낸 쪽 확인 결과 (mailbox.sender_verified). payload 에 저장해 승인 뒤 띄울 때 그대로 넘김.
+    승인 시점(listen)의 환경으로 다시 판정하지 않음: dispatcher 작업 배정 표시용이며 권한 근거가 아님."""
     try:
         p = Path(cwd).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
@@ -267,7 +269,7 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
         return None
     payload = {"v": 1, "dir": str(p), "identity": _identity(p), "body": body, "subject": subject,
                "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
-               "tags": list(tags)}
+               "tags": list(tags), "sender_verified": bool(sender_verified)}
     with conn:
         return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
                        refs[0].lstrip("#") if refs else None)
@@ -591,7 +593,9 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         msg_id, _ = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
                                         ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
                                         priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
-                                        model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject)
+                                        model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
+                                        # 요청 시점 확인 결과. 없으면(이 값 전에 만든 요청) 확인 안 됨
+                                        sender_verified=p.get("sender_verified") is True)
     except ValueError as e:
         return refuse(str(e))
     sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
