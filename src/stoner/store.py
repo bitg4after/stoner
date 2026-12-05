@@ -364,7 +364,47 @@ CREATE TABLE IF NOT EXISTS user_run (
     exit_code       INTEGER,
     output_path     TEXT,
     error           TEXT,
-    tell_output     INTEGER NOT NULL DEFAULT 1  -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
+    tell_output     INTEGER NOT NULL DEFAULT 1, -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
+    -- M7 실행 프로필 (runprofile.py, docs/design/m7.md). 프로필 없이 등록한 요청은 모두 NULL (기존 최소 환경 그대로)
+    run_env         TEXT,               -- 프로필 이름
+    run_env_revision INTEGER,           -- 등록 때 마지막 개정 (실행 때도 마지막 개정이어야 함)
+    run_env_digest  TEXT,               -- 그 개정의 내용 해시
+    run_env_pins    TEXT                -- 등록 때 고정한 실행기·도우미·표준 라이브러리 해시 (JSON, 알림 때 다시 만들어 비교)
+);
+-- M7 실행 프로필: 이름·개정마다 한 줄 (앞 개정도 남김). 저장은 터미널에서만 (stoner run profile save)
+CREATE TABLE IF NOT EXISTS run_profile (
+    name            TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    python          TEXT NOT NULL,      -- Python 3.12 실행기의 실제 경로
+    dirs            TEXT NOT NULL,      -- 도우미를 찾을 폴더 (JSON 목록, 절대·실제 경로)
+    locale          TEXT NOT NULL,      -- 넘길 언어 설정 (JSON)
+    digest          TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (name, revision)
+);
+-- S9 일회 승인 (oprequest.py, docs/design/s9-approval-path.md): 거부된 첨부·launch 하나를 승인 전용 대화에서 한 번 허락받음.
+-- 표시·감사용. 코드와 실행할 대상(바이트·폴더 identity·보낼 곳)은 카드를 올린 listen 메모리에만 → 이 표를 고쳐도 승인되지 않음.
+-- state: requested → presented → approved(result_ref 가 있으면 완료) / declined / expired / revoked / execution-unknown
+CREATE TABLE IF NOT EXISTS operation_request (
+    id                TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,      -- attachment | launch
+    requester         TEXT NOT NULL,      -- 거부된 세션 ID
+    canonical_subject TEXT NOT NULL,      -- 심볼릭 링크를 따라간 실제 경로 (파일·폴더)
+    destination       TEXT NOT NULL,      -- <채널>:<대화> (attachment) · new:<엔진> (launch)
+    payload_digest    TEXT NOT NULL,      -- 파일 바이트 또는 넘길 일 payload 의 sha256
+    created_at        REAL NOT NULL,
+    expires_at        REAL NOT NULL,      -- created_at + 10분
+    state             TEXT NOT NULL,
+    source_message    TEXT,               -- 이 일을 시킨 채널 요청 메시지 (있으면)
+    result_ref        TEXT,               -- 실행 결과 (보낸 채널 글 · handoff 메시지 ID)
+    payload           TEXT,               -- 버전 있는 JSON (파일 내용·코드 없음)
+    boot              TEXT,               -- 카드를 올린 listen 프로세스
+    thread_ref        TEXT,               -- 승인 전용 대화
+    external_id       TEXT,               -- 카드 글
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    decided_by        TEXT,               -- 코드를 입력한 채널 사용자
+    decided_at        REAL,
+    error             TEXT
 );
 -- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
 -- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨).
@@ -493,6 +533,21 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- dispatcher 저널 (journal.py, docs/design/m5.md). 원본 기록(handoff·memo·grant)을 가리키는 포인터와 짧은 요약만.
+-- 상태는 원본이 정하고 렌더·check 때마다 다시 읽음. 검토된(reviewed) 현재 항목은 종류·출처마다 하나. 옛 코드는 무시하고 지우지 않음
+CREATE TABLE IF NOT EXISTS journal_entry (
+    id              INTEGER PRIMARY KEY,
+    kind            TEXT NOT NULL,      -- lesson | decision | handoff | scope
+    source          TEXT NOT NULL,      -- <종류>:<ID> (handoff:ab12cd34 · memo:12 · grant:3 · note:<이름> · import:<해시>)
+    summary         TEXT NOT NULL,      -- 비밀값을 가린 한 줄
+    status          TEXT NOT NULL,      -- unverified | reviewed | superseded | archived
+    author          TEXT,               -- 남긴 에이전트 세션 ID (터미널이면 NULL)
+    created_at      REAL NOT NULL,
+    reviewed_at     REAL,
+    closed_at       REAL,
+    supersedes_id   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_journal_current ON journal_entry(kind, source) WHERE status = 'reviewed';
 -- 승인 읽기 모델 (approval.py, docs/design/m2.md). M2a: user_run·remote_ask 를 같은 상태 어휘로 투영한 표시·감사용 그림자.
 -- 이 표를 읽어 실행·응답·허용을 하는 곳은 없음 (권한은 listen 메모리와 원본 행 확인에만). 코드·명령·카드 글은 넣지 않음
 CREATE TABLE IF NOT EXISTS approval (
@@ -576,7 +631,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "grant_root", "TEXT"), ("remote_grant", "root", "TEXT"), ("spawned_work", "title", "TEXT"),
               ("agent_session", "turn_ended_at", "REAL"), ("session_wait", "dispatcher_wait_key", "TEXT"),
               ("session_wait", "dispatcher_wait_since", "REAL"), ("remote_ask", "worker_wait_key", "TEXT"),
-              ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT")]
+              ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
+              ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
+              ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
