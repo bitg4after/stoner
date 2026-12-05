@@ -1659,9 +1659,24 @@ fn claim_answer() -> bool {
     ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
 }
 
+/// 감시 시계가 마감에 이르렀음 (응답권을 잡기 전에 켬): 그 뒤로 프로세스 종료는 감시 시계가 맡음 (#158 리뷰)
+static DEADLINE_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 감시 시계가 마감에 이르렀으면 이 스레드는 끝내지 않고 기다림 — 감시 시계가 확인을 쓰고 _exit 함
+fn yield_to_watchdog() {
+    if DEADLINE_FIRED.load(std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 fn answer(out: Option<&[u8]>) {
     if !claim_answer() {
-        return;
+        // 응답권은 main 이 한 번만 찾으므로, 잃었다면 감시 시계가 잡은 것: 그 확인이 나가고 끝날 때까지 기다림
+        loop {
+            std::thread::park();
+        }
     }
     if let Some(out) = out.filter(|o| !o.is_empty()) {
         let mut stdout = std::io::stdout();
@@ -1687,6 +1702,7 @@ fn start_watchdog() {
         }
         // 응답권을 먼저 잡고 나서 그룹을 끝냄: 그룹 종료로 풀려난 위임 경로가 다른 답(무응답·위임 실패)을 먼저 내지 못하게
         // (#157 3차 리뷰). 이미 다른 경로가 답했으면 그 답을 둠
+        DEADLINE_FIRED.store(true, SeqCst);
         let mine = claim_answer();
         let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
@@ -1801,6 +1817,7 @@ fn main() {
         // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
         check_slow(&raw, ms);
     }
+    yield_to_watchdog(); // 마감에 이르렀으면 종료는 감시 시계가 (그 확인이 나가기 전에 끝내지 않게)
     exit(0);
 }
 

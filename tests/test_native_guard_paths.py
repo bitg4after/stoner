@@ -378,4 +378,4 @@ def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
     for _ in range(3):
         out = run_hook([str(native_dir / "stoner-hook")],
                        {**env, "STONER_PYTHON": str(slow), "STONER_TEST_DEADLINE_WRITE_DELAY_MS": "120"}, payload)
-        assert out.count("permissionDecision") == 1 and decision(out) == "ask", out
+        assert out.count('"permissionDecision":') == 1 and decision(out) == "ask", out
