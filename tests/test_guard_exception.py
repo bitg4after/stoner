@@ -580,6 +580,52 @@ def test_unclear_new_targets_get_no_exception(benv, tmp_path, target):
         (work / "locked").chmod(0o700)
 
 
+@pytest.mark.parametrize("command", [
+    "cp rl d", "cp rl d/", "mv rl d", "ln -s rl d", "ln rl d", "cp d copy", "mv d moved",
+    "cp -r rl copy", "cp -R rl copy", "cp -a rl copy", "rm -r rl", "rm -R rl", "rm -rf rl", "chmod -R 600 rl",
+])
+def test_folder_operands_and_recursion_get_no_exception(benv, linked, command):
+    """4th review ①: a folder operand (files written inside it) or a recursive option touches files the binding
+    does not name → keep asking."""
+    work, _ = linked
+    (work / "d").mkdir()
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert gx().binding(command, str(work), d) is None
+
+
+@pytest.mark.parametrize("command", ["cp rl copy", "mv rl moved", "ln -s rl lnk2", "chmod 600 rl", "rm -f rl"])
+def test_plain_file_operands_still_get_a_binding(benv, linked, command):
+    work, _ = linked
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert gx().binding(command, str(work), d) is not None
+
+
+@pytest.mark.parametrize("target", ["'~/new.log'", '"~/new.log"', "\\~/new.log", '"~"/new.log', "~'/new.log'"])
+def test_quoted_tilde_is_not_expanded(benv, monkeypatch, tmp_path, target):
+    """4th review ②: the shell expands only an unquoted leading ~; anything quoted keeps asking."""
+    home, work = tmp_path / "home", tmp_path / "w"
+    home.mkdir()
+    (work / "~").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    command = f"{COMMAND} > {target}"
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert d.verdict == gp().ASK
+    assert gx().binding(command, str(work), d) is None
+
+
+def test_unquoted_tilde_follows_home(benv, monkeypatch, tmp_path):
+    home, other, work = tmp_path / "home", tmp_path / "other", tmp_path / "w"
+    for p in (home, other, work):
+        p.mkdir()
+    command = f"{COMMAND} > ~/new.log"
+    monkeypatch.setenv("HOME", str(home))
+    d = gp().evaluate(command, str(work), "unmarked")
+    first = gx().binding(command, str(work), d)
+    assert first is not None
+    monkeypatch.setenv("HOME", str(other))
+    assert gx().binding(command, str(work), d) not in (None, first)
+
+
 # ---------------------------------------------------------------- lifetime and invalidation
 
 
