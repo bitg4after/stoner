@@ -13,12 +13,14 @@ Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
 (설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
 Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
+import glob
 import json
 import os
 import re
 import secrets
 import shlex
 import time
+from itertools import islice
 from pathlib import Path
 
 from stoner import i18n, readonly, shared, shellscan, store
@@ -377,8 +379,27 @@ def _path_words(command: str) -> list[str]:
     return out
 
 
-# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
-MAX_BARE_WORDS = 20_000
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (넘으면 확인 쪽으로, native hook 은 Python 에 넘김).
+# 모두 cwd 에 있으면 낱말마다 realpath 라서 2만 개면 2.5초 → 5천 (native hook 의 MAX_BARE_WORDS 와 같게)
+MAX_BARE_WORDS = 5_000
+# glob 낱말(`cat r*`)을 cwd 에서 펼친 결과의 상한 (모든 낱말 합. 넘으면 확인, native hook 은 Python 에 넘김)
+MAX_GLOB_MATCHES = 5_000
+
+
+def _glob_words(command: str, cwd: str | None) -> list[tuple[str, str]] | None:
+    """`*`·`?`·`[` 가 든 낱말을 cwd 에서 펼친 (낱말, 맞은 경로) 목록 (`cat r*` → rl). glob.glob 과 같게: 숨김 파일은 조각이
+    `.` 으로 시작할 때만, 이름·폴더 목록만 읽음. `$HOME`·`~` 는 _norm 처럼 폄. 모두 합쳐 MAX_GLOB_MATCHES 를 넘으면 None."""
+    base = glob.escape(cwd or os.getcwd())
+    out: list[tuple[str, str]] = []
+    for w in dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command)):
+        if not glob.has_magic(w):
+            continue
+        p = os.path.expanduser(w.replace("$HOME", str(_home())).replace("${HOME}", str(_home())))
+        p = p if os.path.isabs(p) else os.path.join(base, p)
+        out += [(w, m) for m in islice(glob.iglob(p), MAX_GLOB_MATCHES + 1 - len(out))]
+        if len(out) > MAX_GLOB_MATCHES:
+            return None
+    return out
 
 
 def _bare_words(command: str, cwd: str | None) -> list[str] | None:
@@ -553,9 +574,9 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         if m := _STONER_KEYCHAIN.search(command):
             return f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
         command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-        if (bare := _bare_words(command, cwd)) is None:
+        if (bare := _bare_words(command, cwd)) is None or (globbed := _glob_words(command, cwd)) is None:
             return f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
-        paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
+        paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare] + [(w, _norm(m, cwd)) for w, m in globbed]
         if hit := next((w for w, p in paths if _self_data(p)), None):
             return f"{t('stoner 데이터')}: {hit}"
         if _SHELL_WRITE.search(command) and (
