@@ -284,3 +284,41 @@ def test_window_does_not_relax_count_or_state_checks(monkeypatch):
     report = approval.comparison(conn, NOW + 30 * DAY)["run"]
     assert report["state_mismatches"] + report["missing_in_ledger"] + report["missing_in_source"] > 0
     assert not report["ready"]
+
+
+# ---------- #176 리뷰 6: 개수 비교 ----------
+
+def test_old_closed_remote_still_in_source_counts_on_both_sides(monkeypatch):
+    """보관 기간(7일)이 지난 닫힌 원격 항목이라도 원본이 아직 지워지지 않았으면 원장 개수에서 빼지 않음.
+    (빼면 원본 1·원장 0 을 보고하면서도 전환이 성공했음)"""
+    from tests.test_approval_read_model import add_remote
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    with conn:
+        store.insert_session(conn, WORKER, "claude", None, [], "/tmp", None, NOW - 500)
+        add_remote(conn, "tok-old", "expired", created=NOW - 9 * DAY)
+        approval.follow(conn, "remote", ["tok-old"], NOW - 9 * DAY)
+    report = approval.comparison(conn, NOW)["remote"]
+    assert (report["source_count"], report["ledger_count"]) == (1, 1)
+    assert report["ready"]
+    # 원본이 정리된 뒤에는 이력으로 보고 양쪽 모두 0
+    with conn:
+        conn.execute("DELETE FROM remote_ask WHERE token = 'tok-old'")
+    report = approval.comparison(conn, NOW)["remote"]
+    assert (report["source_count"], report["ledger_count"]) == (0, 0) and report["ready"]
+
+
+def test_count_difference_alone_keeps_the_gate_closed(monkeypatch):
+    """개수가 다르면 다른 조건이 깨끗해도 전환 거부 (보고한 값과 판정이 어긋나지 않게)."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    real = approval.mismatches
+    monkeypatch.setattr(approval, "mismatches", lambda c, now=None: [])  # 개수만 다른 상태를 만듦
+    with conn:
+        add_run(conn, "only-source", "requested")
+    report = approval.comparison(conn, NOW)["run"]
+    assert (report["source_count"], report["ledger_count"]) == (1, 0)
+    assert not report["ready"]
+    with conn:
+        assert approval.switch(conn, "run", "ledger", NOW)[0] is False
+    monkeypatch.setattr(approval, "mismatches", real)

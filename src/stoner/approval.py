@@ -538,20 +538,24 @@ def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, 
                                "ON a.id = t.approval_id WHERE t.at > ? GROUP BY a.source_kind", (since,)).fetchall())
     out = {}
     for kind in KINDS:
-        ledger = [r for r in conn.execute("SELECT state, created_at FROM approval WHERE source_kind = ?", (kind,))
-                  if not _aged_out(kind, r[0], r[1], now)]
+        has_source = kind != CODEX  # codex items have no legacy table: only the rate applies
+        present = {i["source_id"] for i in _source_items(conn, kind)} if has_source else set()
+        # an aged-out row is history only once the legacy clean-up really deleted its source (#176 review 6)
+        ledger = [r for r in conn.execute("SELECT source_id, state, created_at FROM approval WHERE source_kind = ?",
+                                          (kind,))
+                  if r[0] in present or not _aged_out(kind, r[1], r[2], now)]
         mine = [m for m in diff if m["source_kind"] == kind]
         total = totals.get(kind, 0)
         measured = kind in CATCH_UP_KINDS
         rate = (caught.get(kind, 0) / total if total else 0.0) if measured else None
-        has_source = kind != CODEX  # codex items have no legacy table: only the rate applies
-        entry = {"source_count": len(_source_items(conn, kind)) if has_source else None,
+        entry = {"source_count": len(present) if has_source else None,
                  "ledger_count": len(ledger),
                  "state_mismatches": sum(1 for m in mine if m["ledger_state"] and m["source_state"]),
                  "missing_in_ledger": sum(1 for m in mine if not m["ledger_state"]),
                  "missing_in_source": sum(1 for m in mine if not m["source_state"]),
                  "missing_event_rate": rate, "measured": measured, "window_days": days}
-        entry["ready"] = measured and not mine and rate == 0
+        counts_match = not has_source or entry["source_count"] == entry["ledger_count"]
+        entry["ready"] = measured and counts_match and not mine and rate == 0
         out[kind] = entry
     return out
 
