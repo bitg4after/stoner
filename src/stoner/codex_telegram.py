@@ -594,7 +594,8 @@ def mark_producer(approvals, running: bool) -> None:
         try:
             with conn:
                 if running:
-                    approval.register_producer(conn, approvals.instance, os.getpid())
+                    # registered_at: a later process reusing this pid started after it, so it is not taken for us
+                    approval.register_producer(conn, approvals.instance, os.getpid(), registered_at=wall_time())
                 else:
                     approval.unregister_producer(conn, approvals.instance)
         finally:
