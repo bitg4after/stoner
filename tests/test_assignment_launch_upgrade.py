@@ -70,3 +70,22 @@ def test_reassign_reads_lineage_before_the_first_write(conn, monkeypatch, tmp_pa
         mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=OTHER, body="x", now=NOW,
                      refs=[f"#{src}"], reassign=True, tag_new="lineage-order=test tag")
     assert seen == [False], seen
+
+
+def test_codex_launch_reassign_reads_lineage_before_the_reservation(conn, monkeypatch, tmp_path):  # noqa: F811
+    from stoner import ingress
+    from tests.test_assignment_fencing_cli import trust_dispatcher
+    from tests.test_assignment_lease_cli import DISP, channel_request
+    src = channel_request(conn)
+    trust_dispatcher(conn)
+    with conn:
+        store.set_setting(conn, "dispatcher_command", "preset:tmux")
+    monkeypatch.setenv("STONER_ROOT", str(tmp_path))
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: None)
+    seen = []
+    real = mailbox._ancestors
+    monkeypatch.setattr(mailbox, "_ancestors", lambda pid: seen.append(conn.in_transaction) or real(pid))
+    mid, _ = ingress.handoff_new(conn, DISP, str(tmp_path), "take over", NOW, refs=[src], engine="codex",
+                                 reassign=True)
+    assert seen == [False], seen
+    assert task_of(conn, mid) is not None

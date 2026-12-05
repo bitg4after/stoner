@@ -1327,6 +1327,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     sid = str(uuid.uuid4())
     report = profile.report(sid, worker=True)
+    # --reassign 의 근거인 프로세스 계보는 첫 쓰기(Codex 예약) 전에, 쓰기 잠금 밖에서 읽음 (mailbox.check_reassign)
+    lineage = mailbox._ancestors(os.getpid()) if reassign else None
     try:
         with conn:
             if engine == "codex":
@@ -1336,7 +1338,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             msg_id = mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=sid, body=body, now=now,
                                   subject=subject, ticket_key=ticket_key, refs=refs, priority=priority, tags=tags,
                                   tag_new=tag_new, sender_verified=sender_verified, reassign=reassign,
-                                  new_session=True)
+                                  new_session=True, lineage=lineage)
             if request:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])

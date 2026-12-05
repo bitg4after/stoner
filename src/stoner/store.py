@@ -812,6 +812,15 @@ def _enable_wal(conn: sqlite3.Connection, timeout: float = 3) -> None:
             time.sleep(0.05)
 
 
+def _backfill_launch_expiry(conn: sqlite3.Connection) -> None:
+    """launch_expires_at 이 생기기 전에 기록된 Codex 기동: 아직 남은 예약(codex_launch)의 만료 시각을 기동 기록에 옮김
+    (스키마 올리기 트랜잭션 안, 여러 번 해도 같음). 업그레이드 전에 예약이 이미 지워진 기동은 옮길 값이 없음 →
+    assignment._launching 이 spawned_at + CODEX_LAUNCH_TTL 을 기동 기한으로 봄."""
+    conn.execute("UPDATE spawned_work SET launch_expires_at = (SELECT c.expires_at FROM codex_launch c "
+                 "WHERE c.launch_id = spawned_work.session_id) WHERE launch_expires_at IS NULL "
+                 "AND EXISTS (SELECT 1 FROM codex_launch c WHERE c.launch_id = spawned_work.session_id)")
+
+
 def _backfill_assignments(conn: sqlite3.Connection) -> None:
     """M1a 그림자 배정 채우기 (assignment.backfill). 그림자일 뿐이라 실패해도 스키마 올리기·hook 은 막지 않음
     (다음 스키마 변경 때 다시 시도)."""
@@ -864,6 +873,7 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+        _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
         _import_approvals(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

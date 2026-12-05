@@ -200,10 +200,11 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False, new_session: bool = False) -> str:
+         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None) -> str:
     """reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
     check_reassign 을 통과해야 함 (현재 dispatcher·호출 확인·받는 세션 하나). new_session: ingress.handoff_new 가 막 띄울
-    세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄).
+    세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄). lineage: 부른 쪽이 첫 쓰기 전에 읽어 둔 이 프로세스
+    계보 (_ancestors). 없으면 여기서 첫 쓰기(새 태그 정의) 전에 읽음 — OS 조회를 쓰기 잠금 밖에서.
     external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
     sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). stoner send·MCP send 는
     sender_verified(conn, sender) 를 넘김. None 은 stoner 내부가 정한 발신자.
@@ -221,6 +222,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
+    if reassign and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
+        lineage = _ancestors(os.getpid())
     names = tag_mod.clean_all(tags)
     if names and kind != "handoff":
         raise ValueError(t("태그는 handoff 에만"))
@@ -235,7 +238,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if ticket_key and kind == "handoff":  # Jira 에 없다고 확인된 키면 막음 (조회는 안 함)
         tag_mod.check_ticket(conn, ticket_key, now)
     if reassign:  # 메시지를 기록하기 전: 거절이면 메시지도 소유권도 그대로
-        check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session)
+        check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session, lineage=lineage)
     manual = names
     if kind == "reply" and reply_to:
         # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
@@ -523,14 +526,16 @@ def runs_under_session(conn, session_id: str, chain: list[int] | None = None) ->
 
 
 def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
-                   new_session: bool = False) -> None:
+                   new_session: bool = False, lineage: list[int] | None = None) -> None:
     """Gate for `reassign` where the ledger changes (send, shared by CLI and MCP): a handoff to one session, from
     the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise.
-    The process lineage (OS calls) is read first; then the write transaction is taken and the role, the recipient
-    and the dispatcher's recorded process are read inside it, so the message and the ownership change that follow
-    in the same transaction see the same dispatcher (no other connection can swap the role in between)."""
+    The process lineage (OS calls) is read before any write — `lineage`, read by the caller before its first write
+    (send's tag definition, handoff_new's Codex reservation) — then the write transaction is taken and the role,
+    the recipient and the dispatcher's recorded process are read inside it, so the message and the ownership
+    change that follow in the same transaction see the same dispatcher (no other connection can swap the role in
+    between)."""
     from stoner import assignment, ingress
-    chain = _ancestors(os.getpid())
+    chain = lineage if lineage is not None else _ancestors(os.getpid())
     assignment.begin(conn)
     one = kind == "handoff" and to_type == "session" and bool(to_value) and (
         new_session or store.session_exists(conn, store.resolve_session(conn, to_value)))
