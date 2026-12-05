@@ -285,9 +285,12 @@ def reconcile(conn: sqlite3.Connection, now: float) -> int:
 PRODUCER_KEY = "codex_producer:"
 
 
-def register_producer(conn: sqlite3.Connection, instance: str, pid: int) -> None:
+def register_producer(conn: sqlite3.Connection, instance: str, pid: int, start: float | None = None) -> None:
+    """start: the process start time (agents._start_times, UTC seconds). With it, a later process that reuses the pid
+    is not taken for this producer; without it (ps unavailable) liveness falls back to the pid alone."""
+    import json
     conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                 (PRODUCER_KEY + instance, str(pid)))
+                 (PRODUCER_KEY + instance, json.dumps({"pid": pid, "start": start})))
 
 
 def unregister_producer(conn: sqlite3.Connection, instance: str) -> None:
@@ -314,15 +317,39 @@ def producer_alive(conn: sqlite3.Connection, instance: str) -> bool:
 
 
 def live_producers(conn: sqlite3.Connection, prune: bool = False) -> set[str]:
-    """Instances whose registered process is still running. prune: drop the registrations of dead ones."""
-    live, dead = set(), []
+    """Instances whose registered process is still running: the pid answers kill -0 and, when a start time was
+    recorded and ps can read the pid's current one, the two agree (within 1 s, ps lstart resolution). A reused pid
+    therefore counts as dead. prune (listen's reconcile, which writes): drop the registrations of dead ones and stamp
+    the start time on a registration that has none yet, the first time listen sees it (a bridge registers its pid
+    only, so it spawns nothing but the App Server; listen's pass follows within seconds)."""
+    import json
+    live, dead, alive = set(), [], []
     for key, value in conn.execute("SELECT key, value FROM setting WHERE key LIKE ?", (PRODUCER_KEY + "%",)):
-        instance = key[len(PRODUCER_KEY):]
         try:
-            alive = _pid_alive(int(value))
+            data = json.loads(value)
+            pid, start = (data.get("pid"), data.get("start")) if isinstance(data, dict) else (int(data), None)
+            pid = int(pid)  # a bare integer is the #143 format: pid only
         except (TypeError, ValueError):
-            alive = False
-        (live.add(instance) if alive else dead.append(key))
+            dead.append(key)
+            continue
+        if not _pid_alive(pid):
+            dead.append(key)
+        else:
+            alive.append((key, pid, float(start) if isinstance(start, (int, float)) else None))
+    need = sorted({pid for _, pid, start in alive if start is not None or prune})
+    starts = None
+    if need:
+        from stoner import agents
+        starts = agents._start_times(need)
+    for key, pid, start in alive:
+        if start is None:
+            live.add(key[len(PRODUCER_KEY):])
+            if prune and starts and pid in starts:
+                register_producer(conn, key[len(PRODUCER_KEY):], pid, start=starts[pid])
+        elif starts is None or (pid in starts and abs(starts[pid] - start) <= 1):
+            live.add(key[len(PRODUCER_KEY):])  # ps unavailable: trust kill -0, as agents does
+        else:
+            dead.append(key)
     if prune:
         conn.executemany("DELETE FROM setting WHERE key = ?", [(k,) for k in dead])
     return live

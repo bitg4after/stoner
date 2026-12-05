@@ -53,14 +53,25 @@ def test_without_ps_or_a_recorded_start_liveness_falls_back_to_the_pid(monkeypat
         conn.close()
 
 
-def test_a_bridge_registers_its_own_start_time():
+def test_listen_stamps_a_bridges_start_time_on_first_sight():
+    """The bridge registers its pid only (it spawns nothing but the App Server); listen's reconcile adds the start
+    time, after which a reused pid no longer passes for the bridge."""
     h = codex_telegram.Approvals(None, "1", "/tmp", lambda frame: None)
     codex_telegram.mark_producer(h, True)
     conn = store.connect()
+    key = approval.PRODUCER_KEY + h.instance
+
+    def value():
+        return json.loads(conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()[0])
+
     try:
-        value = json.loads(conn.execute("SELECT value FROM setting WHERE key = ?",
-                                        (approval.PRODUCER_KEY + h.instance,)).fetchone()[0])
-        assert value["pid"] == os.getpid() and abs(value["start"] - my_start()) <= 1
+        assert value() == {"pid": os.getpid(), "start": None}
+        assert approval.producer_alive(conn, h.instance)  # a read never writes
+        assert value()["start"] is None
+        with conn:
+            approval.reconcile(conn, time.time())
+        assert value()["pid"] == os.getpid() and abs(value()["start"] - my_start()) <= 1
+        assert approval.producer_alive(conn, h.instance)
     finally:
         conn.close()
     codex_telegram.mark_producer(h, False)
