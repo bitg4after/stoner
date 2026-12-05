@@ -171,6 +171,32 @@ def test_unknown_version_is_reported_not_skipped(env, monkeypatch):
     assert "버전을 확인할 수 없음" in " ".join(install.listen_code_problems())
 
 
+# ---------- #176 리뷰 7: 기록 파일은 새 일반 파일로 만들어 원자적으로 바꿈 ----------
+
+def test_record_does_not_write_through_a_symlink(env, tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    path = install.listen_code_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(victim)
+    install.record_listen_code()
+    assert victim.read_text() == "keep"
+    assert not path.is_symlink() and json.loads(path.read_text())["pid"] == os.getpid()
+
+
+def test_interrupted_record_keeps_the_last_good_one(env, monkeypatch):
+    install.record_listen_code()
+    good = install.listen_code_path().read_text()
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(install.json, "dump", broken)
+    install.record_listen_code()  # 실패해도 예외 없이 (listen 은 계속)
+    assert install.listen_code_path().read_text() == good
+    assert sorted(p.name for p in install.listen_code_path().parent.iterdir()
+                  if p.name.startswith("listen-code")) == ["listen-code.json"]
+
+
 def test_listen_records_its_code_on_start(env):
     from stoner import ingress
     install.record_listen_code()

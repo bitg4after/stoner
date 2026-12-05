@@ -220,16 +220,30 @@ def listen_code_path() -> Path:
 
 
 def record_listen_code() -> None:
-    """listen 시작 때 (lock 을 잡은 뒤) 코드 위치·버전을 남김. 실패해도 listen 은 그대로 돔."""
+    """listen 시작 때 (lock 을 잡은 뒤) 코드 위치·버전을 남김. 실패해도 listen 은 그대로 돔.
+    같은 폴더의 새 임시 일반 파일(O_EXCL, 0600)에 다 쓴 뒤 os.replace 로 바꿈: 기존 경로가 심볼릭 링크여도 가리키는
+    파일을 건드리지 않고, 쓰다 멈추면 마지막 정상 기록이 남음 (#176 리뷰 7)."""
+    import tempfile
     import time
     path = listen_code_path()
+    tmp = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        fd, tmp = tempfile.mkstemp(prefix=".listen-code.", suffix=".tmp", dir=path.parent)  # 0600, 새 파일만
         with os.fdopen(fd, "w") as f:
             json.dump({"pid": os.getpid(), "started": time.time(), **code_identity()}, f)
-    except OSError:
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except (OSError, TypeError, ValueError):
         pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _same_file(a: str, b: str) -> bool:
