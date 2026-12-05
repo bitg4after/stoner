@@ -634,6 +634,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--json 은 --explain 과 함께만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
+    verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
@@ -658,7 +659,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
-                                                  tags=args.tag, tag_new=args.tag_new)
+                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
@@ -687,7 +688,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
-                                  tag_new=args.tag_new)
+                                  tag_new=args.tag_new, sender_verified=verified)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
@@ -797,10 +798,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
         when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
-        mark = mailbox.user_mark(conn, m)
+        suffix, original = mailbox.head_marks(conn, m)
         sender = m.sender if m.sender.startswith(mailbox.EXTERNAL_PREFIX) else m.sender[:8]  # 채널 요청은 채널 이름까지
         print(f"#{m.id} {when} [{m.kind}/{m.state}] {status:<4} {mailbox.display_sender(sender)} → {mailbox.display_line(to)}"
-              + (f"{mark[0]}\n{mark[1]}" if mark else ""))
+              + suffix + (f"\n{original}" if original else ""))
         for line in mailbox.metadata_lines(m.ticket_key, m.subject, m.tags):
             print(line)
         for line in _preview(m.body):

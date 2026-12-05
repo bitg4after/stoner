@@ -1,5 +1,6 @@
 """stoner message v1 우편함. 규격은 docs/spec/message-v1.md."""
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -185,8 +186,10 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
-         attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT) -> str:
+         attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None) -> str:
     """external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
+    sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). stoner send·MCP send 는
+    sender_verified(conn, sender) 를 넘김. None 은 stoner 내부가 정한 발신자.
     body_limit: 본문 최대 글자 수. None 이면 본문 전체 저장.
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
@@ -240,6 +243,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
+    if sender_verified is False:  # 메시지와 같은 트랜잭션: 다른 프로세스가 표시 붙은 채로 먼저 전달하지 않게
+        conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", (msg_id,))
     if kind == "handoff":  # --tag 를 안 줘도 레포·PR·티켓 태그는 붙음 (손으로 준 태그가 앞, 버리지 않음)
         names = tag_mod.merge(names, tag_mod.for_message(conn, to_type, to_value, ticket_key, subject, body, refs))
     if names:
@@ -462,6 +467,41 @@ def is_dispatcher(conn, sid: str) -> bool:
     return any(store.resolve_session(conn, d) == me for (d,) in conn.execute(DISPATCHERS))
 
 
+ASSIGNMENT_KINDS = ("handoff", "event")
+
+
+def caller_session(conn) -> str | None:
+    """이 프로세스를 부른 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
+    이어진 세션 (claim_codex_launch 가 continued_in 으로 이음). 둘 다 없으면 None.
+    권한 근거가 아님 (에이전트는 자기 셸 환경을 바꿀 수 있음): 작업 배정 표시 문구에만 씀."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("STONER_LAUNCH_ID")
+    return store.resolve_session(conn, sid) if sid else None
+
+
+def sender_verified(conn, sender: str) -> bool:
+    """--from·MCP session 으로 적은 발신자가 호출한 세션 자신인지. 모르면 False (docs/design/dispatcher-assignment-notice.md)."""
+    caller = caller_session(conn)
+    return caller is not None and store.resolve_session(conn, sender) == caller
+
+
+def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None:
+    """dispatcher 작업 배정 표시: 보낸 쪽이 확인된 dispatcher 의 handoff·event. 문구만 바꾸고 권한은 주지 않음.
+    Rust(native/src/mailbox.rs assignment_mark)도 같은 판정: 바꾸면 양쪽을 같이 고침."""
+    if kind not in ASSIGNMENT_KINDS or not is_dispatcher(conn, sender):
+        return None
+    if conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (message_id,)).fetchone():
+        return None
+    return shared.text("mailbox.dispatcher_assignment")
+
+
+def head_marks(conn, m: Message) -> tuple[str, str | None]:
+    """머리줄 끝에 붙일 표시 (배정 표시 · 채널/터미널 원문 표시 순서)와 원문 줄. 표시가 없으면 ("", None)."""
+    assigned = assignment_mark(conn, m.kind, m.sender, m.id)
+    user = user_mark(conn, m)
+    suffix = (f" · {assigned}" if assigned else "") + (user[0] if user else "")
+    return suffix, user[1] if user else None
+
+
 def user_request(conn: sqlite3.Connection, m: Message) -> tuple[str, str, str] | None:
     """dispatcher 가 넘긴 handoff 의 refs(`#<id>`) 중 사용자가 채널로 보낸 요청 → (채널, 원 메시지 ID, 원문).
     DB 기록으로만 판정 (본문 글은 안 봄): 보낸 쪽이 dispatcher, 원 메시지가 external:<채널> 발신이고 받은 쪽이 그 dispatcher,
@@ -549,17 +589,17 @@ def assignment_line(conn: sqlite3.Connection, m: Message) -> str | None:
 
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
     """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
-    conn 이 있으면 dispatcher 가 넘긴 사용자 채널 요청에 표시와 원문 줄을 붙임 (user_mark).
+    conn 이 있으면 확인된 dispatcher 의 배정 표시(assignment_mark)와 dispatcher 가 넘긴 사용자 채널 요청 표시·원문 줄(user_mark)을 붙임.
     Rust(native/src/mailbox.rs)도 같은 모양으로 만듦: 바꾸면 양쪽을 같이 고치고 tests/test_native_compare.py 로 확인."""
     lines = [
         shared.text("mailbox.header", n=len(messages)),
     ]
     for m in messages:
         head = f"- #{m.id} [{m.kind}{'/' + m.state if m.kind == 'handoff' else ''}] from {display_sender(m.sender)}"
-        mark = user_mark(conn, m) if conn is not None else None
-        lines.append(head + mark[0] if mark else head)
-        if mark:
-            lines.append(mark[1])
+        suffix, original = head_marks(conn, m) if conn is not None else ("", None)
+        lines.append(head + suffix)
+        if original:
+            lines.append(original)
         lines.extend(metadata_lines(m.ticket_key, m.subject, m.tags))
         lines.extend(f"    {line}" for line in m.body.splitlines())
         if m.refs:
