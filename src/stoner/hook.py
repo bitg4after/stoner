@@ -230,7 +230,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             conn.close()
     if event == "PreToolUse":  # 도구 제한 판정만 (기록은 PostToolUse 에서)
         from stoner import guard
-        return guard.check(payload)
+        return guard.check_in_time(payload)  # 감시 시계: hook timeout(5초) 전에 확인으로 끝냄
     with timing.measure("worktree_paths"):
         roots = {r for r in (worktree_root(p) for p in candidate_paths(payload)) if r}
         worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots

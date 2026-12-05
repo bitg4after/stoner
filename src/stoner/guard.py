@@ -46,6 +46,8 @@ _EN = {
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
+    "명령이 너무 길어 확인 못 함": "command too long to check",
+    "판정이 {s}초 안에 끝나지 않음": "check did not finish within {s} seconds",
     "glob 옵션을 바꾼 명령": "command changes glob options",
     "셸 문자열을 해석 못 함": "cannot read a shell command string",
     "셸 문자열이 너무 깊거나 많음": "shell command strings nested too deep or too many",
@@ -430,6 +432,18 @@ MAX_GLOB_VISITS = 100_000
 # 판정 하나(셸 문자열 안까지)의 마감 시간(초). 넘으면 확인 — hook timeout(5초)에 걸리면 Claude Code 는 막지 않고
 # 그대로 실행하므로, 어디서 느려지든 그 전에 확인을 냄 (#156 리뷰). native hook 의 MAX_GUARD_SECS 와 같게
 MAX_GUARD_SECONDS = 3
+# PreToolUse 판정 전체의 감시 시계(초, check_in_time): `**` 마감이 안 걸리는 곳(realpath·shlex…)에서 느려져도 넘으면
+# 확인. Python 시작(~0.3초)·Rust hook 이 넘기기 전 시간을 더해도 hook timeout(5초) 안에 끝나게 (#156 재리뷰)
+WATCHDOG_SECONDS = 3.2
+# 명령 길이 상한 (heredoc 본문 뺌, 셸 문자열 안도): 넘으면 분석하지 않고 확인. native hook 은 넘김 (hook.rs too_large).
+# 낱말은 공백으로 나눈 수 (shlex 낱말보다 많거나 같음)
+MAX_COMMAND_WORDS = 10_000
+MAX_COMMAND_BYTES = 200_000
+
+
+def _too_large(command: str) -> bool:
+    text = _strip_heredocs(command)
+    return len(text.encode()) > MAX_COMMAND_BYTES or len(text.split()) > MAX_COMMAND_WORDS
 
 
 class _Walk:
@@ -1035,6 +1049,8 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action.
     depth: 셸 문자열(`bash -c '…'`·`eval …`) 안으로 들어간 깊이 — 그 안 명령도 같은 규칙으로 다시 판정.
     walk: 셸 문자열 안까지 한 판정이 함께 쓰는 `**` 예산·폴더 목록·셸 문자열 수·마감 시간 (없으면 새로)."""
+    if _too_large(raw):  # 분석이 hook timeout 을 넘길 수 있는 크기: 보지 않고 확인
+        return "self.data-path", f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
     command = ran.text
     # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
     if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
@@ -1081,6 +1097,8 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     for script in scripts:
         if walk.expired():
             return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+        if _too_large(script):  # shellscan 보다 먼저
+            return "self.data-path", f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
         if hit := self_rule(script, shellscan.executed(script), cwd, dispatcher, principles, depth + 1, walk):
             return hit
     return None
@@ -1097,6 +1115,8 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         command = tool_input.get("command")
         if not isinstance(command, str):
             return None
+        if _too_large(command):  # shellscan 보다 먼저 (큰 명령은 읽는 것만으로 느림)
+            return f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
         # 메시지 본문·heredoc 글 속 낱말로 확인 창을 띄우지 않게
         hit = self_rule(command, shellscan.executed(command), cwd, dispatcher, principles)
         return hit[1] if hit else None
@@ -1144,6 +1164,37 @@ _ROUTINE_MCP_TOOLS = {f"mcp__stoner__{name}" for name in shared.ROUTINE_MCP_TOOL
 def _calls_stoner(tool: str, tool_input) -> bool:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     return tool in _STONER_SEND_TOOLS or (tool == "Bash" and isinstance(command, str) and "stoner" in command)
+
+
+class _Overtime(Exception):
+    pass
+
+
+def _overtime(signum, frame):
+    raise _Overtime
+
+
+def check_in_time(payload: dict) -> str | None:
+    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 확인(ask). 판정이 hook timeout(5초)을 넘기면
+    Claude Code 는 막지 않고 그대로 실행하므로, `**` 예산·마감이 안 걸리는 곳(realpath·shlex…)에서 느려져도 그 전에
+    확인을 냄 (#156 재리뷰). 주 스레드에서만 시계를 걺 (SIGALRM)."""
+    import signal
+    import threading
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
+        return check(payload)
+    old = signal.signal(signal.SIGALRM, _overtime)
+    signal.setitimer(signal.ITIMER_REAL, WATCHDOG_SECONDS)
+    try:
+        return check(payload)
+    except _Overtime:
+        what = t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS)
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": ASK,
+                                                  "permissionDecisionReason":
+                                                      t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)}},
+                          ensure_ascii=False)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def check(payload: dict) -> str | None:

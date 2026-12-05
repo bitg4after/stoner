@@ -1022,6 +1022,33 @@ const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\
 /// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
 const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
 
+/// guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES 와 같음: heredoc 본문을 뺀 명령이 이보다 크면 분석하지 않음
+const MAX_COMMAND_WORDS: usize = 10_000;
+const MAX_COMMAND_BYTES: usize = 200_000;
+
+/// guard._too_large 와 같음 → Rust 는 Python 에 넘기고 Python 이 분석 없이 바로 확인(ask)
+fn too_large(command: &str) -> bool {
+    if command.len() <= MAX_COMMAND_BYTES && command.split_whitespace().nth(MAX_COMMAND_WORDS).is_none() {
+        return false; // heredoc 을 빼면 더 작아지기만 함
+    }
+    let text = strip_heredocs(command);
+    text.len() > MAX_COMMAND_BYTES || text.split_whitespace().nth(MAX_COMMAND_WORDS).is_some()
+}
+
+/// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
+const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
+/// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
+const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn elapsed() -> std::time::Duration {
+    STARTED.get_or_init(std::time::Instant::now).elapsed()
+}
+
+fn past_own_limit() -> bool {
+    elapsed() > OWN_WORK_LIMIT
+}
+
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
 /// 읽는 대괄호 속 `[.`·`[=` 가 heredoc 본문 밖에 있으면 true → Rust 는 풀지 않고 Python 에 넘김
 fn zsh_only(command: &str) -> bool {
@@ -1231,7 +1258,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if zsh_only(c) || glob_options(c) || nested_shell(c) {
+            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;
@@ -1259,6 +1286,9 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let mut cache = LinkCache::new();
     raw.iter()
         .map(|w| {
+            if past_own_limit() {
+                return None; // 경로가 깊거나 많아 오래 걸림: Python 에 넘김 (Python 도 감시 시계 안에서 판정)
+            }
             let w = py::expanduser(&w.replace("${HOME}", &home).replace("$HOME", &home));
             let mut abs = if w.starts_with('/') { w } else { format!("{cwd}/{w}") };
             if !abs.starts_with('/') {
@@ -1541,18 +1571,80 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     } else {
         Stdio::inherit()
     });
+    // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고 마감까지만 기다림
+    let watched = agent != "codex" && payload.is_some_and(is_pre_tool_use);
+    if watched {
+        cmd.stdout(Stdio::piped());
+    }
     match cmd.spawn() {
         Ok(mut child) => {
             if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
                 let _ = stdin.write_all(data);
             }
-            let _ = child.wait();
+            if !watched {
+                let _ = child.wait();
+                return;
+            }
+            let reader = child.stdout.take().map(|mut out| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = out.read_to_end(&mut buf);
+                    buf
+                })
+            });
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if elapsed() < HOOK_DEADLINE => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        println!("{}", overtime_ask());
+                        return;
+                    }
+                }
+            }
+            if let Some(buf) = reader.and_then(|r| r.join().ok()) {
+                let _ = std::io::stdout().write_all(&buf);
+                let _ = std::io::stdout().flush();
+            }
         }
         Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
     }
 }
 
+fn is_pre_tool_use(payload: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(payload)
+        .ok()
+        .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(|e| e == "PreToolUse"))
+        .unwrap_or(false)
+}
+
+/// guard.check_in_time 이 마감을 넘겼을 때와 같은 확인(ask) 출력
+fn overtime_ask() -> Value {
+    let secs = HOOK_DEADLINE.as_secs_f64();
+    let en = text::is_en(None);
+    let what = if en {
+        format!("check did not finish within {secs} seconds")
+    } else {
+        format!("판정이 {secs}초 안에 끝나지 않음")
+    };
+    let reason = if en {
+        format!("Needs your confirmation (protecting stoner data and settings): {what}")
+    } else {
+        format!("사용자 확인 필요 (stoner 데이터·설정 보호): {what}")
+    };
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": reason,
+    }})
+}
+
 fn main() {
+    STARTED.get_or_init(std::time::Instant::now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let agent = match args.as_slice() {
         [a] if AGENTS.contains(&a.as_str()) => a.as_str(),
