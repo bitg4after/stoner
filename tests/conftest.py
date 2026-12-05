@@ -125,3 +125,14 @@ def _no_detached_deliver(monkeypatch):
     calls = []
     monkeypatch.setattr(adapters, "deliver_later", lambda: calls.append(True), raising=False)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _no_detached_reminders(monkeypatch):
+    """메모를 바꿀 때 띄우는 미리알림 동기화 자식(reminders._spawn)을 테스트에서는 절대 띄우지 않고 인자만 기록.
+    임시 HOME·DB 로는 macOS 미리알림 저장소가 격리되지 않음 — 자식이 뜨면 실제 미리알림 앱에 쓸 수 있음 (PR #174 리뷰 ⑨).
+    2중 방어: reminders_osa 는 PYTEST_CURRENT_TEST 가 있는 환경(이 자식이 물려받음)에서 osascript 를 거부함."""
+    from stoner import reminders
+    calls = []
+    monkeypatch.setattr(reminders, "_spawn", lambda argv: calls.append(list(argv)))
+    return calls

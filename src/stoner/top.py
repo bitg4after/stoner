@@ -277,6 +277,13 @@ _palette = "terminal"
 _screen = None  # 바탕색을 칠할 화면 (curses 실행 중에만)
 
 
+def memo_origin() -> str | None:
+    """top 에서 쓴 메모의 사람 근거: 에이전트 표지 없는 터미널에서만 'top' (guard_exception.person_at_terminal 과 같은 판정).
+    아니면 근거 없음 → 미리알림에 안 보냄."""
+    from stoner import guard_exception
+    return "top" if guard_exception.person_at_terminal() else None
+
+
 def hex256(code: str) -> int:
     """#rrggbb → 가장 가까운 xterm 256색 번호 (6×6×6 색 큐브와 회색 24단계 중)."""
     r, g, b = (int(code[i:i + 2], 16) for i in (1, 3, 5))
@@ -1792,9 +1799,9 @@ class App:
             conn = store.connect()
             try:
                 if c.get("edit"):
-                    mid = memo.edit(conn, c["edit"], text).id
+                    mid = memo.edit(conn, c["edit"], text, origin=memo_origin()).id
                 else:
-                    mid = memo.add(conn, text, time.time(), ticket=c["unit"])
+                    mid = memo.add(conn, text, time.time(), ticket=c["unit"], origin=memo_origin())
             except ValueError as e:  # [APPROVED] 머리표인데 사용자 메시지 근거가 없음 등
                 self.message = str(e)
                 return
