@@ -841,9 +841,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         if folded:
             print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
-    # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 가 있으면 '수락했으면 이번 턴에 시작' 안내 (--all 은 남의 것도 섞여 생략)
-    if not args.all and (start := mailbox.handoff_start_line(m for m, *_ in rows)):
-        print(start)
+    # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 의 ack·착수 안내 (--all 은 남의 것도 섞여 생략)
+    if not args.all:
+        for line in mailbox.handoff_lines(conn, [m for m, *_ in rows]):
+            print(line)
 
 
 def cmd_memo(args: argparse.Namespace) -> None:

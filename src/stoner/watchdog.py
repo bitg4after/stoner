@@ -241,22 +241,22 @@ def codex_approval_wait(conn, sid: str) -> bool:
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
 
 
-def _notice(conn: sqlite3.Connection, sid: str, count: int) -> str:
-    """깨우기 고정 문구. 밀린 메시지 중 확인된 dispatcher 배정 수를 넣음 (모두 배정이면 '참고 정보로만' 대신 배정 문구).
-    handoff 수도 넘겨 첫 깨우기(adapters.pending_notice)처럼 ack·'수락했으면 이번 턴에 시작' 안내가 붙게 함 (#244)."""
-    pending = [m for m in mailbox.pending_for(conn, sid, time.time()) if mailbox.wake_eligible(m)]
-    assigned, others = adapters.assignment_counts(conn, sid, pending)
-    handoffs = sum(m.kind == "handoff" for m in pending)
-    return adapters.herdr_notice(sid, count, min(handoffs, count), assigned=min(assigned, count), others=others)
+def _notice(conn: sqlite3.Connection, sid: str, ids) -> str:
+    """깨우기 고정 문구. 총수·handoff 수·dispatcher 배정 수·착수할 수 있는 handoff 수를 모두 이번에 깨울 대상으로 고른
+    메시지(ids, undelivered 가 고른 세션 직접 주소 메시지)에서 셈 (#151 리뷰: broadcast 등 다른 메시지가 섞이지 않게).
+    첫 깨우기(adapters.pending_notice)와 같은 함수로 만듦."""
+    ids = set(ids)
+    pending = [m for m in mailbox.pending_for(conn, sid, time.time()) if m.id in ids]
+    return adapters.pending_notice(conn, sid, pending)
 
 
-def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locate=None) -> list[str]:
-    """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
+def wake(conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, locate=None) -> list[str]:
+    """깨우기 한 번 (ids: 깨울 대상으로 고른 메시지 ID). 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
     if s.agent == "codex":
         # Codex 는 대화들이 데몬 하나를 같이 써서 pid·tty 로 터미널을 못 찾을 수 있음 → 데몬에 큐로 넣음 (턴 중이면 끝난 뒤 실행)
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
-        if adapters.codex_queue(s.session_id, _notice(conn, s.session_id, count), cwd[0] if cwd else None):
+        if adapters.codex_queue(s.session_id, _notice(conn, s.session_id, ids), cwd[0] if cwd else None):
             return [t("codex queue")]
     surface = s.surface
     if alive:
@@ -272,7 +272,7 @@ def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locat
         if surface and adapters.cmux_locate(surface) and cmux_unhibernate(surface):
             tried.append(t("cmux 잠든 탭 깨움"))
         return tried
-    notice = _notice(conn, s.session_id, count)
+    notice = _notice(conn, s.session_id, ids)
     if surface and adapters.cmux_message(surface, notice):
         tried.append(t("cmux 알림"))
     if terminal_on(conn):
@@ -390,7 +390,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             w = (oldest, 0, None, None, None)
         _, attempts, attempt_at, _, tried = w
         if attempts < WAKES and (attempts == 0 or now - attempt_at >= wake_sec):
-            done = wake(conn, s, len(msgs), alive, locate=locate)
+            done = wake(conn, s, [mid for mid, _ in msgs], alive, locate=locate)
             from stoner import health  # M6: 실제 깨우기 시도와 결과 (watchdog.attempts 는 되돌려짐)
             with conn:
                 health.observe(conn, health.WAKE_ATTEMPT, {"id": f"{sid}@{now!r}", "session": sid,

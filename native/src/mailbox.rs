@@ -383,12 +383,46 @@ pub fn assignment_line(conn: &Connection, kind: &str, id: &str) -> rusqlite::Res
     Ok(row.map(|(task, epoch)| format!("    task #{task} · epoch {epoch}")))
 }
 
-/// mailbox.handoff_start_line (#244): 끝나지 않은 handoff(submitted·accepted)가 있으면 '수락했으면 이번 턴에 시작' 안내
-pub fn handoff_start_line<'a>(kinds_states: impl IntoIterator<Item = (&'a str, &'a str)>, en: bool) -> Option<String> {
-    kinds_states
-        .into_iter()
-        .any(|(kind, state)| kind == "handoff" && matches!(state, "submitted" | "accepted"))
-        .then(|| text::text("mailbox.handoff_start", en, &[]))
+/// 안내 판정에 쓰는 메시지 필드 (id, kind, sender, state)
+pub struct HandoffRef<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub sender: &'a str,
+    pub state: &'a str,
+}
+
+/// mailbox.open_handoff: 끝나지 않은 handoff (submitted·accepted)
+fn open_handoff(m: &HandoffRef) -> bool {
+    m.kind == "handoff" && matches!(m.state, "submitted" | "accepted")
+}
+
+/// mailbox.startable: 열린 handoff 중 사용자 채널 요청(external:) 또는 확인된 dispatcher 배정
+fn startable(conn: &Connection, m: &HandoffRef, en: bool) -> rusqlite::Result<bool> {
+    if !open_handoff(m) {
+        return Ok(false);
+    }
+    if m.sender.starts_with("external:") {
+        return Ok(true);
+    }
+    Ok(assignment_mark(conn, m.kind, m.sender, m.id, en)?.is_some())
+}
+
+/// mailbox.handoff_lines (#244): 열린 handoff 가 있으면 ack 안내, 그중 착수할 수 있는 것은 ID 를 밝힌 착수 안내
+pub fn handoff_lines(conn: &Connection, messages: &[HandoffRef], en: bool) -> rusqlite::Result<Vec<String>> {
+    if !messages.iter().any(open_handoff) {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for m in messages {
+        if startable(conn, m, en)? {
+            ids.push(format!("#{}", m.id));
+        }
+    }
+    let mut lines = vec![text::text("mailbox.handoff_ack", en, &[])];
+    if !ids.is_empty() {
+        lines.push(text::text("mailbox.handoff_start", en, &[("ids", &ids.join(", "))]));
+    }
+    Ok(lines)
 }
 
 pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
@@ -427,10 +461,16 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         }
         lines.extend(assignment_line(conn, &m.kind, &m.id)?);
     }
-    lines.extend(handoff_start_line(
-        messages.iter().map(|m| (m.kind.as_str(), m.state.as_str())),
-        en,
-    ));
+    let refs: Vec<HandoffRef> = messages
+        .iter()
+        .map(|m| HandoffRef {
+            id: &m.id,
+            kind: &m.kind,
+            sender: &m.sender,
+            state: &m.state,
+        })
+        .collect();
+    lines.extend(handoff_lines(conn, &refs, en)?);
     lines.push(text::text("mailbox.footer", en, &[]));
     Ok(lines.join("\n"))
 }

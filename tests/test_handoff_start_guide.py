@@ -9,6 +9,7 @@ MCP inbox Python/Rust)과 최초·반복 깨우기 알림에 안내를 붙임.
 
 단언은 문구 일부를 글자로 적어 둠 (번역 키가 없을 때 KeyError 가 아니라 출력 단언에서 실패하게). 키 존재는 따로 검사.
 """
+# ruff: noqa: F811 — test_dispatcher_assignment_notice 의 fixture(conn·wt·codex_notice)를 가져와 인자로 씀
 import time
 
 import pytest
@@ -104,7 +105,7 @@ def seed(conn, case, to="x1"):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_first_wake_notice(conn, codex_notice, case):  # noqa: F811
+def test_first_wake_notice(conn, codex_notice, case):
     seed(conn, case)
     text = codex_notice()
     assert ACK_WAKE in text
