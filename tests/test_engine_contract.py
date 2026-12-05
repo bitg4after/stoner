@@ -679,7 +679,7 @@ def test_ack_state_check_and_write_share_one_transaction():
     seen = []
 
     def trace(sql):
-        if sql.startswith("SELECT to_value, kind, state"):
+        if sql.startswith("SELECT to_type, to_value, kind, state"):
             seen.append(("read", conn.in_transaction))
         if sql.startswith("UPDATE message SET state ="):
             seen.append(("write", conn.in_transaction))
@@ -715,8 +715,10 @@ def test_reconcile_occurred_after_reassignment_is_stale(world):
     fake.reconciled[("wake", "slow")] = "occurred"
     targets.current[T] = (T, 2)  # reassigned between the timeout and the retry
     r = core.send("fake/1", env("wake", rid="slow"))
-    assert (r.outcome, r.error) == ("stale_target", "stale_target")
-    assert core.ledger[("fake/1", "wake", "slow")].outcome == "timeout"
+    # the effect is kept on record (not certified none, so no retry or fallback); only the current assignment is untouched
+    assert (r.outcome, r.effect, r.error) == ("stale_target", "occurred", "stale_target")
+    assert core.ledger[("fake/1", "wake", "slow")] == r and not core.may_fallback(r)
+    assert core.send("fake/1", env("wake", rid="slow")) == r and len(fake.calls) == 1
 
 
 def test_reconcile_occurred_after_reassignment_is_not_written_to_the_mailbox():

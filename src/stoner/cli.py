@@ -10,7 +10,7 @@ from pathlib import Path
 
 from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
-from stoner import engine_capabilities
+from stoner import engine_capabilities, engine_contract
 from stoner import guard_exception as exception_mod
 from stoner import lease_failover
 from stoner import scope as scope_mod
@@ -781,6 +781,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                 # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
                 plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
                 _refuse_if(plan, failed)
+                engine_capabilities.record_plan(conn, msg_id, plan)  # L4 가 실행 시점에 이 판정으로 다시 확인
                 if plan["enforcement"]["verdict"] == "warn":
                     _capability_warning(conn, plan, sender)
     except ValueError as e:
@@ -1050,17 +1051,19 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
 # + M4 판정 표·일회 예외 켜기 (guard_evaluator=table·guard_exceptions=on 은 승인된 값일 때만, legacy·off 는 그대로)
 # + M8 능력 강제 (capability_routing·capability_routing_explicit=enforce 는 승인된 값일 때만, 아니면 warn)
 # + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
+# + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
-                 *engine_capabilities.ENABLING, lease_failover.SETTING)
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
-NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING}
+NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
 
 
 def _approve(conn, key: str) -> None:
@@ -1123,6 +1126,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.MODES)}")
             elif args.key == engine_capabilities.EXPLICIT and args.value not in engine_capabilities.EXPLICIT_MODES:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
+            elif args.key in engine_contract.SETTINGS and args.value not in engine_contract.TARGET_VALUES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")
@@ -1191,7 +1196,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             else scope_mod.t if key in scope_mod.SETTINGS \
             else lease_failover.t if key in lease_failover.SETTINGS \
             else exception_mod.t if key in exception_mod.SETTINGS \
-            else engine_capabilities.t if key in engine_capabilities.SETTINGS else t
+            else engine_capabilities.t if key in engine_capabilities.SETTINGS \
+            else engine_contract.t if key in engine_contract.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 

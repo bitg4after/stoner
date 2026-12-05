@@ -220,6 +220,7 @@ def call(name: str, args: dict) -> str:
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
+                    engine_capabilities.record_plan(conn, msg_id, plan)  # L4 가 실행 시점에 이 판정으로 다시 확인
                     if plan["enforcement"]["verdict"] == "warn":
                         warning = "\n" + engine_capabilities.warning_line(plan)
                         engine_capabilities.warn_dispatcher(conn, plan, sender)
