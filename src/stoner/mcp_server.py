@@ -182,7 +182,8 @@ def call(name: str, args: dict) -> str:
                     rid = oprequest.request_launch(conn, sender, str(e.path), args["body"], now,
                                                    subject=args.get("subject"), ticket_key=ticket,
                                                    refs=tuple(args.get("refs") or ()), engine=args.get("engine", "claude"),
-                                                   model=args.get("model"), tags=tuple(args.get("tags") or ()))
+                                                   model=args.get("model"), tags=tuple(args.get("tags") or ()),
+                                                   sender_verified=verified)
                     raise ValueError(str(e) + oprequest.refusal_note(rid)) from None
                 return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:

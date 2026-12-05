@@ -211,6 +211,50 @@ def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
     assert mark() in notices[0] and REFERENCE_ONLY not in notices[0]
 
 
+def mcp_send_as(monkeypatch, env_session, **args) -> str:
+    """stoner-mcp 는 띄울 때의 CLAUDE_CODE_SESSION_ID 를 계속 씀 (/clear 로 ID 가 바뀌어도 그대로)."""
+    monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env_session)
+    mcp_server.call("send", {"to": "session:w1", "kind": "handoff", **args})
+    return conn_last_id()
+
+
+def test_continued_dispatcher_session_keeps_mark(conn, monkeypatch):
+    """리뷰 #137 권장 3: dispatcher 가 새 세션 ID 로 이어지면(merge_session → continued_in) 옛 ID·새 ID 어느 쪽으로
+    보내도 표시 유지. 이어지기 전에 확인 실패로 기록된 메시지는 그대로 표시 없음 (message_id 기준)."""
+    before = mcp_send_as(monkeypatch, "w2", session="disp", body="사칭 (이어지기 전)")
+    hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
+    with conn:
+        assert store.merge_session(conn, "disp", "disp2", T - 75)
+    old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 환경의 MCP 서버")       # /clear 전부터 떠 있던 stoner-mcp
+    new_env = mcp_send_as(monkeypatch, "disp2", body="새 ID 환경")
+    old_arg = mcp_send_as(monkeypatch, "disp2", session="disp", body="옛 ID 인자")  # 옛 ID 를 적어도 같은 대화
+    lines = delivered(conn)
+    for mid in (old_env, new_env, old_arg):
+        assert head(lines, mid).endswith(f" · {mark()}"), head(lines, mid)
+    assert head(lines, before) == f"- #{before} [handoff/submitted] from disp2"  # 발신자는 합쳐져도 확인 실패 기록은 남음
+
+
+def test_clear_without_continuation_record_fails_closed(conn, monkeypatch):
+    """/clear 로 ID 가 바뀌었는데 이어짐 기록(continued_in)이 아직 없으면: 새 ID 를 적은 송신은 호출 세션(옛 ID)과 달라
+    확인 실패 → 표시 없음 (안전한 쪽). 옛 ID 그대로 보내면 아직 역할을 가진 세션이라 표시."""
+    hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
+    new_arg = mcp_send_as(monkeypatch, "disp", session="disp2", body="새 ID 인자, 이어짐 기록 없음")
+    old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 그대로")
+    # 새 ID 는 아직 dispatcher 가 아니라 다른 세션 앞 송신이 dispatcher 경유로 바뀜(via_dispatcher): 저장된 메시지로 판정
+    row = conn.execute("SELECT kind, sender FROM message WHERE id = ?", (new_arg,)).fetchone()
+    assert row[1] == "disp2" and mailbox.assignment_mark(conn, row[0], row[1], new_arg) is None
+    assert conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (new_arg,)).fetchone()
+    assert head(delivered(conn), old_env).endswith(f" · {mark()}")
+
+
+def test_header_describes_mark_position_with_channel_reference(conn):
+    """리뷰 #137 권장 2: 채널·터미널 원문 표시가 뒤에 붙으면 배정 표시는 머리줄 끝이 아님. 머리말이 '끝에' 라고 하지 않음."""
+    send(conn, "disp", "w1")
+    header = delivered(conn)[0]
+    assert f"from <발신자> · {mark()}" in header and "머리줄 끝에" not in header
+
+
 # ---------- 지금 동작 유지 (회귀) ----------
 
 def test_non_dispatcher_handoff_stays_reference(conn):
