@@ -1038,6 +1038,8 @@ fn too_large(command: &str) -> bool {
 /// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
 /// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
+/// 마감 확인을 쓰는 데 기다리는 시간: 호출자가 출력을 안 읽어 막혀도 HOOK_DEADLINE + 이만큼에 끝남 (5초 안)
+const ANSWER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
 static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -1635,17 +1637,18 @@ fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static st
     if out.iter().all(u8::is_ascii_whitespace) {
         return if ok { Ok(None) } else { Err("Python 판정이 출력 없이 비정상 종료") };
     }
-    let Ok(Value::Object(v)) = serde_json::from_slice::<Value>(out) else {
-        return Err("Python 판정 출력이 JSON 객체가 아님");
+    let Ok(v) = serde_json::from_slice::<Value>(out) else {
+        return Err("Python 판정 출력이 JSON 이 아님");
     };
-    let decision = v.get("hookSpecificOutput").and_then(|h| h.get("permissionDecision"));
-    let decision = match decision {
-        None => None,
-        Some(Value::String(d)) if ["allow", "deny", "ask"].contains(&d.as_str()) => Some(d.as_str()),
-        Some(_) => return Err("Python 판정 출력의 permissionDecision 이 올바르지 않음"),
-    };
+    // 내용이 있으면 guard 가 내는 PreToolUse 판정 모양이어야 함: 이벤트 이름과 결정 값이 모두 맞아야 전달 (#157 3차 리뷰)
+    let spec = v.get("hookSpecificOutput");
+    if spec.and_then(|h| h.get("hookEventName")).and_then(Value::as_str) != Some("PreToolUse") {
+        return Err("Python 판정 출력에 PreToolUse 이벤트 이름이 없음");
+    }
+    let decision = spec.and_then(|h| h.get("permissionDecision")).and_then(Value::as_str);
     match (ok, decision) {
-        (true, _) | (false, Some("deny")) => Ok(Some(out)),
+        (true, Some("allow" | "deny" | "ask")) | (false, Some("deny")) => Ok(Some(out)),
+        (true, _) => Err("Python 판정 출력의 permissionDecision 이 없거나 올바르지 않음"),
         (false, _) => Err("Python 판정이 비정상 종료"),
     }
 }
@@ -1663,9 +1666,24 @@ fn claim_answer() -> bool {
     ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
 }
 
+/// 감시 시계가 마감에 이르렀음 (응답권을 잡기 전에 켬): 그 뒤로 프로세스 종료는 감시 시계가 맡음 (#158 리뷰)
+static DEADLINE_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 감시 시계가 마감에 이르렀으면 이 스레드는 끝내지 않고 기다림 — 감시 시계가 확인을 쓰고 _exit 함
+fn yield_to_watchdog() {
+    if DEADLINE_FIRED.load(std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 fn answer(out: Option<&[u8]>) {
     if !claim_answer() {
-        return;
+        // 응답권은 main 이 한 번만 찾으므로, 잃었다면 감시 시계가 잡은 것: 그 확인이 나가고 끝날 때까지 기다림
+        loop {
+            std::thread::park();
+        }
     }
     if let Some(out) = out.filter(|o| !o.is_empty()) {
         let mut stdout = std::io::stdout();
@@ -1689,6 +1707,10 @@ fn start_watchdog() {
         if WATCH.load(SeqCst) == 2 {
             return;
         }
+        // 응답권을 먼저 잡고 나서 그룹을 끝냄: 그룹 종료로 풀려난 위임 경로가 다른 답(무응답·위임 실패)을 먼저 내지 못하게
+        // (#157 3차 리뷰). 이미 다른 경로가 답했으면 그 답을 둠
+        DEADLINE_FIRED.store(true, SeqCst);
+        let mine = claim_answer();
         let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
             // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
@@ -1696,12 +1718,22 @@ fn start_watchdog() {
                 libc::kill(-group, libc::SIGKILL);
             }
         }
-        if claim_answer() {
-            let out = format!("{}\n", overtime_ask());
-            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
-            unsafe {
-                libc::write(1, out.as_ptr().cast(), out.len());
-            }
+        if mine {
+            // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Some(ms) = db::env_nonempty("STONER_TEST_DEADLINE_WRITE_DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
+                    // 시험용 지연 주입: 다른 스레드가 먼저 프로세스를 끝낼 수 있는지 봄 (ANSWER_WRITE_WAIT 안으로 제한)
+                    std::thread::sleep(std::time::Duration::from_millis(ms.min(150)));
+                }
+                let out = format!("{}\n", overtime_ask());
+                // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+                unsafe {
+                    libc::write(1, out.as_ptr().cast(), out.len());
+                }
+                let _ = done.send(());
+            });
+            let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
         }
         // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
         unsafe { libc::_exit(0) }
@@ -1792,6 +1824,7 @@ fn main() {
         // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
         check_slow(&raw, ms);
     }
+    yield_to_watchdog(); // 마감에 이르렀으면 종료는 감시 시계가 (그 확인이 나가기 전에 끝내지 않게)
     exit(0);
 }
 

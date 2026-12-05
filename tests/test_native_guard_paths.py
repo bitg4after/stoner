@@ -307,9 +307,75 @@ def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
     deny = allow.replace('"allow"', '"deny"')
     cases = [("echo garbage", 0, "ask"), (f"echo '{allow}'", 3, "ask"), (f"echo '{deny}'", 3, "deny"),
              (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, "ask"), (":", 0, None)]
+    # #157 3차 리뷰: 내용이 있으면 PreToolUse 판정(이벤트 이름·결정 값)이 있어야 전달 — 비정상 종료의 deny 도 같음
+    no_decision = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+    other_event = allow.replace('"PreToolUse"', '"PostToolUse"')
+    cases += [(f"echo '{no_decision}'", 0, "ask"), ("echo '{\"x\": 1}'", 0, "ask"), (f"echo '{other_event}'", 0, "ask"),
+              (f"echo '{other_event.replace(chr(34) + 'allow', chr(34) + 'deny')}'", 3, "ask"),
+              ("echo '{\"hookSpecificOutput\": 1}'", 0, "ask")]
     for i, (body, code, want) in enumerate(cases):
         fake = tmp / f"fakepy{i}"
         fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
         fake.chmod(0o755)
         rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
         assert rs == want and rs_s < 5, (body, code, rs)
+
+
+def test_native_hook_deadline_owns_the_answer(native_dir, box):
+    """#157 3차 리뷰: 마감이 먼저 오면 감시 시계가 응답권을 먼저 잡고 나서 자식 그룹을 끝냄 — 그룹 종료로 끝난 위임 경로가
+    다른 응답(위임 실패·무응답)으로 먼저 잡지 못함. 호출자가 준 출력이 처음부터 막혀 있어도 마감 뒤 곧 끝남."""
+    import os
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook"), "claude"]
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    for _ in range(3):
+        r = subprocess.run(hook, input=payload, capture_output=True, text=True, timeout=30,
+                           env={**env, "STONER_PYTHON": str(slow), "STONER_LANG": "en"})
+        reason = json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "did not finish within" in reason, reason
+    # 출력 파이프를 미리 가득 채워 둠 → 감시 시계의 확인 쓰기도 막힘
+    rd, wr = os.pipe()
+    os.set_blocking(wr, False)
+    try:
+        while True:
+            os.write(wr, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(wr, True)
+    # 자기 그룹을 벗어난 손자가 위임 출력 파이프를 쥐고 있어 일반 경로도 끝나지 못함 → 감시 시계만이 끝낼 수 있음
+    import sys
+    escape = tmp / "escapepy"
+    escape.write_text(f"#!/bin/sh\ncat >/dev/null\n{sys.executable} -c 'import os; os.setsid(); "
+                      f"os.execvp(\"sleep\", [\"sleep\", \"30\"])' </dev/null 2>/dev/null &\nexec sleep 20\n")
+    escape.chmod(0o755)
+    started = time.monotonic()
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=wr, stderr=subprocess.DEVNULL,
+                         env={**env, "STONER_PYTHON": str(escape)})
+    os.close(wr)
+    p.stdin.write(payload.encode())
+    p.stdin.close()
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+        os.close(rd)
+    assert waited < 5, waited
+
+
+def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
+    """#158 리뷰: 감시 시계가 응답권을 잡으면 프로세스 종료도 감시 시계가 맡음 — 그룹 종료로 풀려난 일반 경로가 먼저
+    exit 해서 마감 확인이 안 나가면 안 됨. 마감 확인 쓰기를 늦춰(지연 주입) 그 사이 일반 경로가 끝나려 해도 확인이 한 번 나감."""
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)
+    for _ in range(3):
+        out = run_hook([str(native_dir / "stoner-hook")],
+                       {**env, "STONER_PYTHON": str(slow), "STONER_TEST_DEADLINE_WRITE_DELAY_MS": "120"}, payload)
+        assert out.count('"permissionDecision":') == 1 and decision(out) == "ask", out

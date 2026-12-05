@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 보안: #157 후속. Rust hook 은 이제 Python 판정의 내용 있는 답을 PreToolUse 판정일 때만 전달합니다. `hookEventName` 이 `PreToolUse` 이고 `permissionDecision` 이 `allow`·`deny`·`ask` 중 하나여야 하고, 오류로 끝난 Python 판정은 `deny` 만 전달합니다. 나머지는 확인을 냅니다. 정상 종료한 판정의 무응답은 지금처럼 반대가 없다는 뜻입니다. 마감이 지나면 감시 시계가 Python 프로세스 그룹을 끝내기 전에 응답권부터 잡으므로, 그룹 종료로 풀려난 위임 경로가 먼저 답하지 못합니다. 마감 확인은 따로 쓰고, 호출자의 출력이 이미 가득 차 있어도 hook 은 길어야 0.2초 뒤에 끝납니다. 마감에 이르면 프로세스 종료는 감시 시계만 맡습니다. 일반 경로는 끝내지 않고 기다리므로, 출력을 읽을 수 있으면 마감 확인이 늘 나갑니다.
 - M4 후속: 판정 표를 쓰려면 사람의 승인이 필요합니다. `guard_evaluator=table` 은 에이전트 표지(`CLAUDECODE`·`CLAUDE_CODE_*`·`CODEX_*`·`STONER_LAUNCH_ID`)가 없는 터미널에서 사람이 화면의 숫자를 따라 입력해 승인했을 때만 적용됩니다. 그 터미널에서 `stoner config set` 을 하거나 `stoner config approve guard_evaluator` 를 실행합니다. TTY 라는 것만으로는 승인되지 않으며, 세션이나 스크립트가 쓴 값이면 지금 판정기(legacy)를 그대로 씁니다. 값을 쓸 때마다 이전 승인이 지워지므로 `legacy` 로 바꿨다가 되돌려도 다시 승인된 것으로 보지 않습니다. `legacy` 는 승인이 필요 없습니다. 그래서 #145 이후 승인 없이 넣은 `table` 값은 승인할 때까지 legacy 로 돌아갑니다.
 - M4 후속: guard 일회 예외를 listen 에 연결합니다. 기본은 꺼져 있습니다. `guard_evaluator=table` 과 `guard_exceptions=on` 을 둘 다 위와 같이 승인해야 켜집니다.
   - 판정 표가 Bash 명령에 확인을 띄우면 에이전트는 `stoner exception request '<명령>'` 을 실행할 수 있습니다.
