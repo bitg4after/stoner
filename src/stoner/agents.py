@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, cached_property
 from pathlib import Path
 
@@ -83,9 +83,12 @@ def running_agents() -> list[AgentProc]:
 @dataclass
 class LiveSessions:
     """지금 실행 중인 에이전트 프로세스가 붙잡고 있는 세션 (세션 ID → pid).
-    agents 에 든 에이전트만 이 목록으로 생존을 판정함. 목록을 못 만든 에이전트는 기존 pid 판정으로 폴백."""
+    agents 에 든 에이전트만 이 목록으로 생존을 판정함. 목록을 못 만든 에이전트는 기존 pid 판정으로 폴백.
+    partial: 목록은 만들었지만 일부를 못 읽은 에이전트 (쓰는 도중인 등록 파일을 건너뜀). 그 에이전트의 '목록에 없음'은
+    종료의 근거가 못 됨 (lease_failover 는 알 수 없음으로 봄)."""
     pids: dict[str, int]
     agents: set[str]
+    partial: set[str] = field(default_factory=set)
 
 
 ROLLOUT_RE = re.compile(r"rollout-.+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
@@ -115,10 +118,11 @@ def _start_times(pids: list[int]) -> dict[int, float] | None:
     return starts
 
 
-def _claude_live() -> dict[str, int] | None:
+def _claude_live(skipped: list | None = None) -> dict[str, int] | None:
     """~/.claude/sessions/<pid>.json (Claude Code 가 실행 중에 남기는 파일. 문서화 안 된 내부 형식).
     pid 가 살아 있고 procStart 가 그 pid 의 시작 시각과 같아야 살아 있는 세션 (pid 재사용 구분).
-    폴더가 없거나 비었거나 pid·sessionId 가 없는 파일이 있으면 형식이 바뀐 것으로 보고 None (폴백)."""
+    폴더가 없거나 비었거나 pid·sessionId 가 없는 파일이 있으면 형식이 바뀐 것으로 보고 None (폴백).
+    skipped: 주면 못 읽고 건너뛴 파일(쓰는 도중)을 담음 → 목록이 일부일 수 있음 (LiveSessions.partial)."""
     from stoner import store
     entries = []
     try:
@@ -127,6 +131,8 @@ def _claude_live() -> dict[str, int] | None:
             try:
                 data = json.loads(f.read_text())
             except ValueError:
+                if skipped is not None:
+                    skipped.append(f.name)
                 continue  # 쓰는 도중인 파일
             pid, sid = (data.get("pid"), data.get("sessionId")) if isinstance(data, dict) else (None, None)
             if not isinstance(pid, int) or not isinstance(sid, str):
@@ -175,12 +181,15 @@ def _codex_live() -> dict[str, int] | None:
 
 def live_sessions() -> LiveSessions:
     pids: dict[str, int] = {}
-    known = set()
-    for agent, found in (("claude", _claude_live()), ("codex", _codex_live())):
+    known, partial = set(), set()
+    skipped: list = []
+    for agent, found in (("claude", _claude_live(skipped)), ("codex", _codex_live())):
         if found is not None:
             pids.update(found)
             known.add(agent)
-    return LiveSessions(pids, known)
+    if skipped and "claude" in known:
+        partial.add("claude")
+    return LiveSessions(pids, known, partial)
 
 
 class LiveSessionSnapshot:
@@ -197,6 +206,10 @@ class LiveSessionSnapshot:
     @property
     def agents(self) -> set[str]:
         return self._live.agents
+
+    @property
+    def partial(self) -> set[str]:
+        return getattr(self._live, "partial", set())
 
     def invalidate(self) -> None:
         self.__dict__.pop("_live", None)
