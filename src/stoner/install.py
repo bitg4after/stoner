@@ -26,6 +26,11 @@ _EN = {
     "설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})":
         "installed: {plist} (dispatcher watchdog every {n}s, channel {channel})",
     "매주 월요일 {at}": "every Monday {at}", "매일 {at}": "every day {at}",
+    "설치: {plist} ({n}초마다 사용자 메모 → 미리알림)": "installed: {plist} (user memos → Reminders every {n}s)",
+    "처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)":
+        "allow the one-time prompt to control 'Reminders' (if you denied it: System Settings → Privacy & Security → "
+        "Automation)",
+    "연결 {n}건 지움": "removed {n} links", "미리알림 연동 실패: {code}": "Reminders sync failed: {code}",
     "{path} 없음 → 건너뜀": "{path} not found → skipped",
     "이 Codex 스킬 연결을 적용할까?": "Apply this Codex skill link?",
     "{target} 이미 연결됨": "{target} already linked",
@@ -247,6 +252,68 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
     r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
     print(t("설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})", plist=plist, n=WATCHDOG_INTERVAL, channel=channel)
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
+
+
+REMINDERS_LABEL = "dev.stoner.reminders"
+REMINDERS_INTERVAL = 300
+
+
+def reminders_plist(interval_sec: int = REMINDERS_INTERVAL) -> tuple[Path, dict]:
+    """사용자 메모 → 미리알림 한 회차(reminders.py)를 interval 초마다. sync·listen 과 따로 → 미리알림 앱이 느리거나
+    권한 창이 떠도 그쪽이 멈추지 않음. 메모를 바꿀 때 바로 도는 회차가 실패해도 여기서 다시 함."""
+    base = schedule_plist(0)
+    log = str(store.data_dir() / "reminders.log")
+    data = {
+        "Label": REMINDERS_LABEL,
+        "ProgramArguments": [base["ProgramArguments"][0], "reminders", "sync", "--quiet"],
+        "StartInterval": interval_sec,
+        "RunAtLoad": True,
+        "EnvironmentVariables": base["EnvironmentVariables"],
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "Umask": base["Umask"],
+    }
+    return LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist", data
+
+
+def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: bool = False) -> None:
+    """켜기: launchd 등록 + reminders_enabled=1 (메모를 바꿀 때 바로 반영도 이 설정으로 켜짐).
+    끄기: launchd 해제 + 설정 끔. 목록·연결은 그대로 (purge 면 연결된 미리알림 항목만 지우고 연결을 비움)."""
+    from stoner import reminders
+    plist, data = reminders_plist(interval_sec)
+    domain = f"gui/{os.getuid()}"
+    if uninstall:
+        if dry_run:
+            print(t("제거: {plist}", plist=plist))
+            return
+        subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)
+        plist.unlink(missing_ok=True)
+        conn = store.connect()
+        with conn:
+            store.set_setting(conn, reminders.ENABLED, "0")
+        if purge:
+            from stoner import reminders_osa
+            try:
+                print(t("연결 {n}건 지움", n=reminders.purge(conn, reminders_osa.OsaAdapter())))
+            except reminders.ReminderError as e:
+                print(t("미리알림 연동 실패: {code}", code=e.args[0] if e.args else "error"))
+        print(t("제거: {plist}", plist=plist))
+        return
+    print(plistlib.dumps(data).decode())
+    if dry_run:
+        return
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    _private_log(data["StandardOutPath"])
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, reminders.ENABLED, "1")
+    subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)  # 재설치 대비
+    plist.write_bytes(plistlib.dumps(data))
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    print(t("설치: {plist} ({n}초마다 사용자 메모 → 미리알림)", plist=plist, n=interval_sec) if r.returncode == 0
+          else t("등록 실패: {err}", err=r.stderr.strip()))
+    if r.returncode == 0:
+        print(t("처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)"))
 
 
 def skill_needs_relink(target: Path) -> bool:
@@ -553,8 +620,8 @@ def uninstall_skill(dry_run: bool) -> None:
 
 
 def uninstall_schedules(dry_run: bool) -> None:
-    """주기 sync·자동 report·디스패처 감시 launchd 등록 중 있는 것만 해제."""
-    for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist"] + \
+    """주기 sync·자동 report·디스패처 감시·미리알림 연동 launchd 등록 중 있는 것만 해제."""
+    for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist", LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist"] + \
             [LAUNCH_AGENTS / f"dev.stoner.report.{kind}.plist" for kind in ("daily", "weekly")]:
         if not plist.exists():
             continue

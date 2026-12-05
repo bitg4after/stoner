@@ -136,6 +136,17 @@ CREATE TABLE IF NOT EXISTS memo (
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
     -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지)
 );
+-- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
+CREATE TABLE IF NOT EXISTS reminder_link (
+    memo_id         INTEGER PRIMARY KEY,   -- memo.id
+    reminder_id     TEXT NOT NULL UNIQUE,  -- 미리알림 항목 ID (x-apple-reminder://…)
+    list_id         TEXT NOT NULL,
+    pushed_hash     TEXT NOT NULL,         -- 마지막으로 보낸 (제목, 기한) 해시
+    pushed_done     INTEGER NOT NULL DEFAULT 0,  -- 마지막으로 맞춘 완료 여부 (어느 쪽이 체크를 바꿨는지 가림)
+    pushed_at       REAL NOT NULL,
+    seen_modified   REAL,                  -- 마지막으로 읽은 미리알림 수정 시각
+    removed_at      REAL                   -- 미리알림에서 지워짐 (다시 만들지 않음, stoner reminders sync --relink ID)
+);
 -- 작업 태그 (tags.py). 작업 단위 하나에 여러 개. source: 붙인 경로 (cli·mcp·msg:<handoff ID>·이전 작업 단위 ID)
 CREATE TABLE IF NOT EXISTS work_tag (
     work_unit_id    TEXT NOT NULL,

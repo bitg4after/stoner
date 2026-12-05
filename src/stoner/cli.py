@@ -341,6 +341,17 @@ _EN = {
     "판정만 보여 줌 (알림·교체 안 함)": "only show the verdict (no alert, no replacement)",
     "launchd 로 디스패처 장애 감시(stoner watchdog) 1분마다 실행 등록":
         "register the dispatcher watchdog (stoner watchdog) to run every minute via launchd",
+    "사용자 메모 → macOS 미리알림 한 회차 (켜기: stoner install-reminders)":
+        "one round of user memos → macOS Reminders (turn on: stoner install-reminders)",
+    "할 일만 보여 줌 (메모·미리알림 안 바꿈)": "only show what would change (memos and Reminders untouched)",
+    "미리알림에서 지운 메모를 다음 회차에 다시 만듦": "create the reminder again on the next round for a memo deleted in Reminders",
+    "launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)":
+        "turn on user memos → Reminders via launchd (every 5 minutes by default, plus right after a memo changes)",
+    "--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)":
+        "with --uninstall: delete only the linked reminders (the list and items you added stay)",
+    "미리알림에 보낼 목록 이름 (기본 stoner)": "Reminders list to sync user memos to (default stoner)",
+    "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)":
+        "Reminders title: body (default, first memo line with secrets masked) | id (only 'stoner memo #ID')",
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
     "채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)":
@@ -1007,6 +1018,8 @@ def cmd_ack(args: argparse.Namespace) -> None:
 
 CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
                "lang": "표시 언어 ko|en",
+               "reminders_list": "미리알림에 보낼 목록 이름 (기본 stoner)",
+               "reminders_title": "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)",
                "report_palette": "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등",
                "telegram_allowed_users": "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)",
                "slack_allowed_users": "stoner listen 이 받을 Slack user_id (쉼표로 여럿)",
@@ -1138,6 +1151,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.value == "on":
                     if not exception_mod.approve_at_terminal(conn, args.key, args.value):
                         print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
+            elif args.key == "reminders_title" and args.value not in ("body", "id"):
+                raise SystemExit("reminders_title: body | id")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1355,6 +1370,16 @@ def main() -> None:
     iw.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     iw.add_argument("--dry-run", action="store_true")
     iw.add_argument("--uninstall", action="store_true")
+    rem = sub.add_parser("reminders", help=t("사용자 메모 → macOS 미리알림 한 회차 (켜기: stoner install-reminders)"))
+    rem.add_argument("reminders_cmd", choices=["sync"])
+    rem.add_argument("--dry-run", action="store_true", help=t("할 일만 보여 줌 (메모·미리알림 안 바꿈)"))
+    rem.add_argument("--relink", type=int, metavar="ID", help=t("미리알림에서 지운 메모를 다음 회차에 다시 만듦"))
+    rem.add_argument("--quiet", action="store_true")
+    ir = sub.add_parser("install-reminders", help=t("launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)"))
+    ir.add_argument("--every", type=int, default=300, metavar="SEC")
+    ir.add_argument("--dry-run", action="store_true")
+    ir.add_argument("--uninstall", action="store_true")
+    ir.add_argument("--purge", action="store_true", help=t("--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)"))
     chan = sub.add_parser("channel", help=t("외부 채널 설정 (Slack)"))
     chan_sub = chan.add_subparsers(dest="channel_cmd", required=True)
     cs = chan_sub.add_parser("setup", help=t("Slack 채널 설정 안내 (기본 relay 는 channel link 하나로 끝). --mode app: 내 Slack 앱 토큰 (고급)"))
@@ -1716,6 +1741,13 @@ def main() -> None:
         grant.main(args.clear)
     elif args.command == "install-listen":
         install.install_listen(args.channel, args.dry_run, args.uninstall)
+    elif args.command == "reminders":
+        from stoner import reminders
+        raise SystemExit(reminders.main(args.reminders_cmd, args.dry_run, args.relink, args.quiet))
+    elif args.command == "install-reminders":
+        if args.every < 60:
+            raise SystemExit("--every >= 60")
+        install.install_reminders(args.every, args.dry_run, args.uninstall, args.purge)
     elif args.command == "watchdog":
         from stoner import failover
         raise SystemExit(failover.run(args.channel, args.dry_run))

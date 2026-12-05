@@ -114,6 +114,10 @@ class Memo:
 
 
 COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
+# 사용자가 남긴 메모 (memo 표 안의 조건): 남긴 세션 없음(top·터미널 직접) · 채널 글이 메모로 · approved(근거가 사용자
+# 채널 메시지로 검증된 것만 저장됨). 미리알림 연동(reminders.py)이 이 조건에서 종류를 골라 씀 — TUI 메모 탭의 사용자 판정도 이것을 쓸 것
+USER_SQL = ("(author IS NULL OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL) "
+            "OR kind = 'approved')")
 
 
 def body_kind(body: str) -> str | None:
@@ -200,8 +204,9 @@ def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
 
 def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
         cwd: str | None = None, kind: str | None = None, source: str | None = None,
-        until: float | None = None, by_user: bool = False) -> int:
-    """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고)."""
+        until: float | None = None, by_user: bool = False, notify: bool = True) -> int:
+    """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고).
+    notify: 저장한 뒤 미리알림 연동이 켜져 있으면 별도 프로세스로 반영 (기다리지 않음, _notify)."""
     now = now or time.time()
     kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
     unit, path = _unit_for(conn, cwd)
@@ -210,7 +215,20 @@ def add(conn, body: str, now: float | None = None, author: str | None = None, ti
             "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (body.strip(), author, ticket or unit, path, now, kind, source, until))
+    if notify:
+        _notify(conn, cur.lastrowid)
     return cur.lastrowid
+
+
+def _notify(conn, memo_id: int) -> None:
+    """미리알림 연동(reminders.kick)에 알림. 꺼져 있으면 설정 한 줄만 읽고 끝 (reminders 모듈도 안 불러옴).
+    어떤 실패도 메모 저장을 되돌리지 않음."""
+    try:
+        if conn.execute("SELECT 1 FROM setting WHERE key = 'reminders_enabled' AND value = '1'").fetchone():
+            from stoner import reminders
+            reminders.kick(conn, memo_id)
+    except Exception:
+        pass
 
 
 def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
@@ -250,8 +268,8 @@ def _last_change(m: Memo) -> tuple[int, float]:
 
 
 def done(conn, memo_id: int, now: float | None = None, undo: bool = False, source: str | None = None,
-         until: float | None = None) -> Memo:
-    """끝냄 표시 (undo 면 되돌림, 둘 다 changed_at 을 적음). 없으면 KeyError.
+         until: float | None = None, notify: bool = True) -> Memo:
+    """끝냄 표시 (undo 면 되돌림, 둘 다 changed_at 을 적음). 없으면 KeyError. notify 는 add 참고.
     닫힌 승인을 다시 열 때는 고치기와 같은 검사 (마지막 변경 뒤에 받은 사용자 메시지 source, 기한) → 아니면 ValueError."""
     old = get(conn, memo_id)
     if not old:
@@ -264,6 +282,8 @@ def done(conn, memo_id: int, now: float | None = None, undo: bool = False, sourc
     with conn:
         conn.execute("UPDATE memo SET done_at = ?, changed_at = ?, source = ?, until_at = ? WHERE id = ?",
                      (None if undo else now, now, new_source, new_until, memo_id))
+    if notify:
+        _notify(conn, memo_id)
     return get(conn, memo_id)
 
 
@@ -287,6 +307,7 @@ def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: 
     with conn:
         conn.execute("UPDATE memo SET body = ?, kind = ?, source = ?, until_at = ?, changed_at = ? WHERE id = ?",
                      (new_body, new_kind, new_source, new_until, now, memo_id))
+    _notify(conn, memo_id)
     return get(conn, memo_id)
 
 
