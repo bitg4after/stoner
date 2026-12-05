@@ -7,7 +7,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ## [Unreleased]
 
 - Security: guard follow-ups. Self-protection, which applies to every session, now asks in three more cases, inside `bash -c`/`eval` strings too. Policy version `m4.2`.
-  - A command name that comes from a variable or substitution (`c=rm; $c -rf x`, `cmd="git push"; $cmd`, `"$c"`, `$(echo rm) -rf x`, `eval "$c"`). Values are not traced. `eval "$(pyenv init -)"` still passes.
+  - A command name that comes from a variable or substitution (`c=rm; $c -rf x`, `cmd="git push"; $cmd`, `"$c"`, `$(echo rm) -rf x`, `eval "$c"`). A variable assigned a literal just before in the same shell (`PY=python3; "$PY" -m pytest -q`) is expanded and judged like the direct command; other values are not traced. `eval "$(pyenv init -)"` still passes. Interpreter code is only looked for where the interpreter runs (not in `echo` arguments), and text it only prints (`print("os.environ")`) is not treated as code.
   - Interpreter code (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`, `deno eval`) that cannot be judged. That means the code contains a shell variable, or it touches files or processes while building paths at run time or passing a non-literal path. Literal strings in code that touches files are checked like shell commands, so `open("<data path>")` asks. Plain code (`print(1)`, `json.load(sys.stdin)`, `perl -ne`) does not. The criterion is in `docs/design/m4.md`.
   - A variable in the middle of a glob option value (`zsh -o extended$g`, `set -o extended$g`, `zsh --extended$g`) now counts as a glob-option signal (#155 follow-up).
   - The Rust hook hands these shapes to Python.

@@ -808,8 +808,9 @@ def _bash(command: str, cwd: str | None, session_id: str | None = None,
 def bash_rule(raw: str, ran, cwd: str | None, session_id: str | None = None,
               dispatcher: bool = False) -> tuple[str, str, str] | None:
     """다른 사람의 요청을 받은 세션의 Bash 규칙: (규칙 키, deny|ask, 이유) 또는 None. raw: 원문, ran: 판정할 글자
-    (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action (M4 판정 표가 같은 규칙을 씀)."""
-    command = ran.text
+    (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action (M4 판정 표가 같은 규칙을 씀).
+    글자 그대로 대입한 변수로 정한 명령(`c=rm; $c -rf x`)은 펼친 글(`rm -rf x`)도 함께 봄 (값을 모르면 self_rule 이 확인)."""
+    command = ran.text + "".join("\n" + x for x in _dynamic_heads(raw, False)[1])
     if _STONER_UNGUARD.search(command):
         return "guard.off", DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
@@ -1070,27 +1071,69 @@ def _nested_scripts(command: str) -> list[str] | None:
 
 # ---------- 변수·치환으로 정한 명령 (잔여 후속 1) ----------
 
-def _dynamic_head(command: str, nested: bool) -> str | None:
-    """명령 이름 자리가 변수·명령 치환인 첫 낱말 (`c=rm; $c -rf x`·`"$cmd"`·`$(echo rm) -rf x`·`ls | $c`): 무엇을 실행할지
-    모름. 값은 추적하지 않음. 명령 치환 속 명령도 봄. nested(셸 문자열 안)면 글 전체가 명령 치환 하나인 것은 봐줌 —
-    `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정). 못 읽으면 None (다른 규칙이 원문으로 판정)."""
+_VAR_HEAD = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_LITERAL_VALUE = re.compile(r"[\w./+@:-]+")  # 펼쳐 볼 대입 값: 공백·glob·따옴표·치환 없는 실행 파일 이름·경로
+_PLAIN_ARG = re.compile(r"[\w./~+@:=,%-]+")  # 펼친 명령에 따옴표 없이 넣어도 셸이 같은 낱말로 읽는 인자
+_SAME_SHELL = (";", "&&", "||", "\n")  # 다음 명령이 같은 셸에서 실행됨 (파이프 `|`·`&` 는 하위 셸)
+# 변수를 바꿀 수 있는 명령·문법 낱말: 사이에 있으면 값을 확정하지 않음
+_ASSIGNERS = frozenset({"read", "export", "declare", "typeset", "local", "readonly", "unset", "eval", "source", ".",
+                        "mapfile", "readarray", "printf", "let", "set", "getopts", "for", "select", "while", "until",
+                        "if", "then", "else", "elif", "fi", "case", "esac", "do", "done", "function", "{", "}", "(", ")",
+                        "!", "[[", "]]", "vared", "zparseopts", "builtin", "command", "exec"})
+
+
+def _literal_value(simples: list, i: int, name: str) -> str | None:
+    """simples[i] 앞에서 같은 셸로 이어진 명령들 중 name 의 마지막 대입 값. 그 대입은 대입만 있는 명령이고 조건 없이
+    실행되며(앞이 `;`·줄바꿈이거나 맨 처음) 값이 글자 그대로(_LITERAL_VALUE)일 때만. 사이 명령은 이름이 글자 그대로이고
+    변수를 바꿀 수 없는 것만 (`[ -x … ] ||` 는 됨). 그 밖(다시 대입·치환·분기·파이프·상속 환경)은 None."""
+    j = i - 1
+    while j >= 0 and simples[j].sep in _SAME_SHELL:
+        words = [w for w in simples[j].words if isinstance(w, shellscan.Word)]
+        if words and len(words) == len(simples[j].words) and all(shellscan.is_assign(w) for w in words):
+            for w in reversed(words):
+                key, _, value = w.value.partition("=")
+                if key == name:
+                    unconditional = (j == 0 or simples[j - 1].sep in (";", "\n")) and simples[j].sep != "||"
+                    ok = unconditional and not w.vars and "$()" not in w.value and _LITERAL_VALUE.fullmatch(value)
+                    return value if ok else None
+        elif not words or shellscan._dynamic(simples[j]) or shellscan._name(words[0]) in _ASSIGNERS \
+                or any(w.value.startswith(name + "=") or w.value.startswith(name + "+=") for w in words):
+            return None
+        j -= 1
+    return None
+
+
+def _dynamic_heads(command: str, nested: bool) -> tuple[str | None, list[str]]:
+    """(값을 모르는 명령 이름, 펼친 명령들). 명령 이름 자리가 변수·명령 치환(`"$cmd"`·`$(echo rm) -rf x`·`ls | $c`)이면
+    무엇을 실행할지 모름 → 첫 낱말. 다만 바로 앞에서 글자 그대로 대입한 변수 하나(`PY=python3; "$PY" -m pytest`)는 값으로
+    펼친 명령을 돌려줌 → 부른 쪽이 같은 규칙으로 다시 판정 (#163 리뷰). 명령 치환 속 명령도 봄. nested(셸 문자열 안)면
+    글 전체가 명령 치환 하나인 것은 봐줌 — `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정). 못 읽으면 (None, [])."""
+    resolved: list[str] = []
     pending = [(command, True)]
     while pending:
         cmd, top = pending.pop()
         try:
             simples, subs = shellscan.lex(cmd)
         except (shellscan.Unparsed, RecursionError):
-            return None
-        for s in simples:
+            return None, resolved
+        for i, s in enumerate(simples):
             if not shellscan._dynamic(s):
                 continue
             words = [w for w in s.words if isinstance(w, shellscan.Word)]
             if nested and top and len(simples) == 1 and len(words) == 1 and words[0].value == "$()" \
                     and not words[0].vars:
                 continue
-            return next((w.value for w in words if not shellscan.is_assign(w) and w.value not in shellscan._PREFIX), "$")
+            head = words[0]
+            m = _VAR_HEAD.fullmatch(head.value)
+            value = _literal_value(simples, i, m.group(1) or m.group(2)) if m and len(head.vars) == 1 else None
+            if value is None:
+                return next((w.value for w in words if not shellscan.is_assign(w) and w.value not in shellscan._PREFIX),
+                            "$"), resolved
+            rest = [f'"{w.value}"' if w.vars else w.value if _PLAIN_ARG.fullmatch(w.value) else shlex.quote(w.value)
+                    for w in s.words[1:] if isinstance(w, shellscan.Word)]
+            resolved.append(" ".join([value, *rest]))
         pending += [(sub, False) for sub in subs]
-    return None
+    return None, resolved
 
 
 # ---------- 인터프리터 코드 문자열 (잔여 후속 2) ----------
@@ -1119,7 +1162,7 @@ _CODE_DYNAMIC = re.compile(
     r"|walk|listdir|scandir|iterdir|readdir|opendir|readlink|realpath|join|joinpath|resolve|format|sprintf|pack"
     r"|input|raw_input|stdin|STDIN|readline|gets|ARGF|send|public_send|instance_eval|Function|catfile|catdir"
     r"|expand_path|translate|replace|Template)\b"
-    r"|\[\s*::\s*-1\s*\]|\\x[0-9a-fA-F]|\\u[0-9a-fA-F{]|\\[0-7]|\\N\{"
+    r"|\[\s*::\s*-1\s*\]"
     r"|['\"]\s*[+%]|[+%]\s*['\"]|['\"]\s*\.\s*['\"$]|\s\.\s*['\"]|['\"]\s+['\"]"  # 이어 붙이기·% 형식
     r"|\b[fF][rR]?['\"]|\b[rR][fF]['\"]|\$\{|#\{|\)\s*/\s*['\"\w]|\bPath\s*\([^)]*,")  # f-string·템플릿·Path 연산
 # 경로·명령을 받는 호출의 첫 인자가 글자 그대로(문자열·문자열 목록·숫자 fd)인지. sys.argv 등은 셸 인자(따로 판정)
@@ -1132,6 +1175,42 @@ _LITERAL_ARG = re.compile(r"['\"`\[\d)]|(?:sys\.argv|process\.argv|ARGV|\$ARGV|s
 _CODE_STRING = re.compile(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`((?:[^`\\]|\\.)*)`"
                           r"|%x\{([^}]*)\}|qx\{([^}]*)\}|qx\(([^)]*)\)")
 _CODE_LIST = re.compile(r"\[((?:\s*(?:'[^'\\\n]*'|\"[^\"\\\n]*\")\s*,?)+)\]")
+# 문자열 안에서 글자를 숨기는 이스케이프 (`"\x72l"`): 문자열을 비우기 전 원래 코드에서 봄
+_CODE_ESCAPE = re.compile(r"\\x[0-9a-fA-F]|\\u[0-9a-fA-F{]|\\[0-7]|\\N\{")
+# 인터프리터 앞에 와서 그 인터프리터를 실행하는 명령 (옵션·대입·`timeout` 시간·`uv run` 의 run 을 건너뜀).
+# 이 자리 밖(`echo "python3 -c …"`·`grep python`)의 인터프리터 이름은 코드로 보지 않음 (#163 리뷰)
+_RUNNERS = frozenset(shellscan._PREFIX | {"timeout", "gtimeout", "xargs", "stdbuf", "caffeinate", "arch", "unbuffer"})
+_RUN_TOOLS = frozenset({"uv", "poetry", "pipenv", "pdm", "rye", "hatch", "conda", "mamba", "pixi"})
+_VALUE_OPTS = frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-n", "-I", "-P", "-L", "-s", "-d", "-E",
+                         "-S", "-k", "--with", "--python", "--project", "--directory", "--env-file", "--extra", "--group",
+                         "--package", "--name", "--prefix", "--env", "--environment"})
+
+
+def _interpreter_at(words: list) -> int | None:
+    """단순 명령 낱말에서 실행되는 인터프리터의 위치: 명령 이름 자리, 또는 그 자리를 넘기는 실행기(`env`·`sudo`·`timeout`·
+    `xargs`·`uv run` …) 뒤. 없으면 None."""
+    k, n = 0, len(words)
+    while k < n:
+        name = shellscan._name(words[k])
+        if shellscan.is_assign(words[k]):
+            k += 1
+            continue
+        if _INTERPRETER_NAME.fullmatch(name):
+            return k
+        if name not in _RUNNERS and name not in _RUN_TOOLS:
+            return None
+        k += 1
+        if name in _RUN_TOOLS:
+            while k < n and words[k].value.startswith("-"):
+                k += 2 if words[k].value in _VALUE_OPTS else 1
+            if k >= n or words[k].value not in ("run", "exec"):
+                return None
+            k += 1
+        while k < n and (words[k].value.startswith("-") or shellscan.is_assign(words[k])):
+            k += 2 if words[k].value in _VALUE_OPTS else 1
+        if name in ("timeout", "gtimeout") and k < n:
+            k += 1  # 시간
+    return None
 
 
 def _code_options(name: str, args: list) -> list:
@@ -1179,7 +1258,8 @@ def _code_options(name: str, args: list) -> list:
 
 def _inline_codes(command: str) -> list | None:
     """명령(명령 치환 속 포함)의 인터프리터 코드 문자열 낱말 (`python3 -c '…'`·`node -e`·`ruby -e`·`perl -e`·`php -r`·
-    `deno eval`). 인터프리터는 명령 이름 자리가 아니어도 찾음 (`uv run python -c`·`.venv/bin/python -c`). 못 읽으면 None."""
+    `deno eval`). 인터프리터는 실행되는 자리만 (_interpreter_at: `.venv/bin/python -c`·`uv run python -c`·`env X=1 node -e`).
+    못 읽으면 None."""
     out, pending = [], [command]
     while pending:
         try:
@@ -1189,10 +1269,26 @@ def _inline_codes(command: str) -> list | None:
         pending += subs
         for s in simples:
             words = [w for w in s.words if isinstance(w, shellscan.Word)]
-            for k, w in enumerate(words):
-                if _INTERPRETER_NAME.fullmatch(shellscan._name(w)):
-                    out += _code_options(shellscan._name(w), words[k + 1:])
+            if (k := _interpreter_at(words)) is not None:
+                out += _code_options(shellscan._name(words[k]), words[k + 1:])
     return out
+
+
+def _blank_strings(code: str) -> str:
+    """코드의 문자열 글자를 비움 (따옴표·구분자는 남김): 출력만 하는 글(`print("os.environ")`)을 코드로 읽지 않게."""
+    def blank(m: re.Match) -> str:
+        s = m.group(0)
+        return s[:3] + s[-1] if s[:2] in ("%x", "qx") else s[0] + s[-1]
+    return _CODE_STRING.sub(blank, code)
+
+
+def _literal_names(code: str, name: str) -> bool:
+    """코드 안 변수 name 의 대입이 모두 문자열 글자 하나(`p = 'README'`)인지 (그 문자열은 따로 다시 판정함). `for name in`·
+    `as name`·`+=` 처럼 다른 값이 들어올 수 있으면 False."""
+    if re.search(rf"\b(?:for|as)\s+{name}\b|\b{name}\s*(?:[-+*/%|&]=|:=)", code):
+        return False
+    values = re.findall(rf"(?<![\w.]){name}\s*=(?!=)\s*(\S)", code)
+    return bool(values) and all(v in "'\"" for v in values)
 
 
 def _code_strings(code: str) -> list[str]:
@@ -1208,16 +1304,19 @@ def _code_undecidable(word) -> str | None:
     """코드를 판정할 수 없는 이유, 또는 None. 기준 (docs/design/m4.md 와 같음):
     ① 셸 변수·치환이 코드에 들어가면 늘 (코드 자체를 모름) ② 파일·프로세스를 다루는 코드(_CODE_ACCESS)인데 경로·명령을
     실행 중에 만들어 쓰거나(_CODE_DYNAMIC) 그것을 받는 호출의 첫 인자가 글자 그대로가 아니면(_PATH_CALL). 그 밖에는
-    코드 안 문자열을 셸 명령으로 다시 판정 (self_rule) — 파일·프로세스를 안 다루는 코드는 그대로."""
-    code = word.value
-    if word.vars or "$()" in code:
+    코드 안 문자열을 셸 명령으로 다시 판정 (self_rule) — 파일·프로세스를 안 다루는 코드는 그대로.
+    첫 인자가 코드 안에서 문자열 글자만 대입한 변수(`p = 'README'; open(p)`)면 글자 그대로로 봄.
+    호출·연산은 문자열을 비운 코드에서 찾음 (`print("os.environ")` 은 글일 뿐, #163 리뷰). 숨긴 글자(`"\\x72l"`)는 원래 코드로."""
+    if word.vars or "$()" in word.value:
         return t("셸 변수·치환이 코드에 들어감")
+    code = _blank_strings(word.value)
     if not _CODE_ACCESS.search(code):
         return None
-    if m := _CODE_DYNAMIC.search(code):
+    if m := _CODE_DYNAMIC.search(code) or _CODE_ESCAPE.search(word.value):
         return f"{t('경로·명령을 만들어 씀')} ({m.group(0).strip()})"
     for m in _PATH_CALL.finditer(code):
-        if not _LITERAL_ARG.match(code, m.end()):
+        if not _LITERAL_ARG.match(code, m.end()) and not (
+                (v := re.match(r"([A-Za-z_]\w*)\s*[,)]", code[m.end():])) and _literal_names(code, v.group(1))):
             return f"{t('경로·명령이 글자 그대로가 아님')} ({m.group(0).strip()}…)"
     return None
 
@@ -1270,7 +1369,8 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.principles-write", f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
     # 명령 이름 자리가 변수·치환: 무엇을 실행할지 모름 → 값은 추적하지 않고 확인. 코드 안 문자열을 다시 판정할 때는 안 봄
     # (`"$HOME/x"` 같은 문자열은 명령이 아님)
-    if not code_text and (head := _dynamic_head(raw, depth > 0)):
+    head, expanded = (None, []) if code_text else _dynamic_heads(raw, depth > 0)
+    if head:
         return "self.dynamic-command", f"{t('변수·치환으로 정한 명령')}: {head}"
     # 인터프리터 코드 문자열(`python -c`·`node -e`…): 판정 못 하면 확인, 아니면 코드 안 문자열을 셸 명령으로 다시 판정.
     # 못 읽는 명령(None)은 위 규칙들이 원문으로 판정함
@@ -1282,7 +1382,7 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     # 셸 문자열 안 명령: 같은 규칙으로 다시 판정 (깊이·개수 상한, 못 읽으면 확인)
     if (scripts := _nested_scripts(raw)) is None:
         return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열을 해석 못 함')}"
-    scripts = list(dict.fromkeys(scripts))
+    scripts = list(dict.fromkeys(scripts + expanded))  # 글자 그대로 대입한 변수를 펼친 명령도 같은 규칙으로
     walk.scripts -= len(scripts) + len(literals)  # 셸 문자열 수 상한은 단계별이 아니라 판정 전체로
     if (scripts or literals) and (depth >= MAX_SHELL_DEPTH or walk.scripts < 0):
         return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열이 너무 깊거나 많음')}"

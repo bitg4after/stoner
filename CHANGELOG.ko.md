@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 - 보안: guard 잔여 후속. 모든 세션의 자기 보호가 이제 세 경우에 더 확인을 냅니다. `bash -c`·`eval` 문자열 안에서도 같습니다. 판정 표 버전은 `m4.2` 입니다.
-  - 명령 이름이 변수·치환인 명령 (`c=rm; $c -rf x`·`cmd="git push"; $cmd`·`"$c"`·`$(echo rm) -rf x`·`eval "$c"`). 값은 추적하지 않습니다. `eval "$(pyenv init -)"` 는 그대로 통과합니다.
+  - 명령 이름이 변수·치환인 명령 (`c=rm; $c -rf x`·`cmd="git push"; $cmd`·`"$c"`·`$(echo rm) -rf x`·`eval "$c"`). 같은 셸에서 바로 앞에 글자 그대로 대입한 변수(`PY=python3; "$PY" -m pytest -q`)는 값으로 펼쳐 직접 쓴 명령과 같게 판정하고, 그 밖의 값은 추적하지 않습니다. `eval "$(pyenv init -)"` 는 그대로 통과합니다. 인터프리터 코드는 인터프리터가 실제로 실행되는 자리에서만 찾고(`echo` 인자는 아님), 출력만 하는 글(`print("os.environ")`)은 코드로 보지 않습니다.
   - 판정할 수 없는 인터프리터 코드 (`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`·`deno eval`). 코드에 셸 변수가 들어 있거나, 파일·프로세스를 다루면서 경로를 실행 중에 만들거나 글자 그대로가 아닌 경로를 넘기는 경우입니다. 파일을 다루는 코드 안의 문자열은 셸 명령처럼 다시 판정하므로 `open("<데이터 경로>")` 는 확인을 냅니다. 평범한 코드(`print(1)`·`json.load(sys.stdin)`·`perl -ne`)는 확인을 내지 않습니다. 기준은 `docs/design/m4.md` 에 있습니다.
   - glob 옵션 값 가운데의 변수(`zsh -o extended$g`·`set -o extended$g`·`zsh --extended$g`)도 glob 옵션 신호로 봅니다 (#155 후속).
   - Rust hook 은 이런 모양을 Python 에 넘깁니다.

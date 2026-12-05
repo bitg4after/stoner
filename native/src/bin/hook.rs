@@ -1032,13 +1032,14 @@ fn dynamic_command(command: &str) -> bool {
 const DYNAMIC_COMMAND: &str = r#"(?:^|[;&|({\n`]|\$\(|(?:^|\s)(?:do|then|else|elif|if|while|until|time|nohup|command|builtin|exec|env|sudo|doas|nice|!)\s)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*["']?(?:\$[{(A-Za-z_0-9@*#?!$-]|`)"#;
 
 /// guard._inline_codes 보다 넓게: 인터프리터 코드 문자열 옵션(`python -c`·`node -e|-p|--eval|--print`·`ruby -e`·
-/// `perl -e|-E`·`php -r`·`deno eval`)이 따옴표·`\` 를 벗긴 글에 보이면 true → Python 이 코드를 판정
+/// `perl -e|-E`·`php -r`·`deno eval`)이 따옴표·`\` 를 벗긴 글에 보이면 true → Python 이 코드를 판정.
+/// 이름은 셸이 읽는 대로 먼저 정규화한 뒤 찾음 (`py''thon3`·`p\ython3`·`"pyth"on3` 도 Python 의 낱말과 같게, #163 리뷰)
 fn inline_code(command: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
-    if !["python", "pypy", "node", "bun", "deno", "ruby", "perl", "php"].iter().any(|k| command.contains(k)) {
+    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    if !["python", "pypy", "node", "bun", "deno", "ruby", "perl", "php"].iter().any(|k| text.contains(k)) {
         return false;
     }
-    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
     lazy(&RE, INLINE_CODE).is_match(&text)
 }
 
