@@ -1798,8 +1798,28 @@ def confirm(key: str, value: str) -> bool:
 
 
 def forget_approval(conn: sqlite3.Connection, key: str) -> None:
-    """승인 기록을 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게). 커밋은 부른 쪽."""
-    conn.execute("DELETE FROM setting WHERE key = ?", (f"{key}_approved",))
+    """승인 기록을 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게). 기다리던 터미널 승인(대기 표지)도 무효.
+    커밋은 부른 쪽."""
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?)", (f"{key}_approved", f"{key}_approval_pending"))
+
+
+def approve_at_terminal(conn: sqlite3.Connection, key: str, value: str) -> bool:
+    """터미널 숫자 확인(confirm)으로 지금 값(value)을 승인. 숫자를 기다리는 동안 DB 쓰기 잠금을 잡지 않음 (#152 리뷰와 같은
+    방식, guard_exception.approve_at_terminal): 지금까지의 변경(새 값·이전 승인 무효화)과 대기 표지를 먼저 커밋하고, 입력 뒤
+    짧은 트랜잭션에서 값과 대기 표지(그 사이 값을 다시 쓰면 forget_approval 이 지움 = 변경 세대)가 그대로일 때만 승인."""
+    pending = f"{key}_approval_pending"
+    token = secrets.token_hex(8)
+    with conn:  # 부른 쪽의 트랜잭션(새 값·forget_approval)까지 함께 커밋
+        store.set_setting(conn, pending, token)
+    if not confirm(key, value):
+        return False
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        same = store.get_setting(conn, key, None) == value and store.get_setting(conn, pending, "") == token
+        if same:
+            store.approve_setting(conn, key)
+            conn.execute("DELETE FROM setting WHERE key = ?", (pending,))
+    return same
 
 
 # ---------- CLI ----------

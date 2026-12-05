@@ -1086,10 +1086,9 @@ def _approve(conn, key: str) -> None:
     if not sys.stdin.isatty():
         raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
     value = store.get_setting(conn, key, "")
-    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (userrun.confirm)
-        if not userrun.confirm(key, value):
+    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (숫자를 기다리는 동안 쓰기 잠금 없음)
+        if not userrun.approve_at_terminal(conn, key, value):
             raise SystemExit(t("승인 안 함"))
-        store.approve_setting(conn, key)
         print(t("{key} 승인", key=key))
         return
     print(f"{key} = {value or '-'}")
@@ -1144,14 +1143,12 @@ def cmd_config(args: argparse.Namespace) -> None:
                             print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
                 elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
-                    # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨
+                    # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
+                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal, #152 와 같은 방식)
                     off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
-                    if not off and userrun.confirm(args.key, args.value):
-                        store.approve_setting(conn, args.key)
-                    else:
-                        userrun.forget_approval(conn, args.key)
-                        if not off:
-                            print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
+                    userrun.forget_approval(conn, args.key)
+                    if not off and not userrun.approve_at_terminal(conn, args.key, args.value):
+                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
                 elif args.key in APPROVED_KEYS:
                     if sys.stdin.isatty():  # 사람이 터미널에서 친 값만 승인 (에이전트·스크립트가 바꾼 값은 실행 전에 확인)
                         store.approve_setting(conn, args.key)
