@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- `stoner journal`이 dispatcher 의 열린 약속(교훈·결정·handoff·승인 범위 참조)을 원본 기록을 가리키는 항목으로 보관합니다. 원본이 아직 열린 검토된 항목은 첫 시작·자동 교체·승격 때 원칙 아래 '열린 약속'에 인용으로 한 번씩 들어가며, 개수 제한을 넘으면 생략 수를 표시합니다. 에이전트 표시(`--session`, Claude·Codex 환경, stoner launch id)가 하나도 없을 때만 터미널로 보며, 에이전트가 넣은 항목은 터미널에서 검토하기 전까지 unverified 로 빠지고 에이전트는 자기가 남긴 검토 전 항목만 보관할 수 있습니다. `check`는 원본을 다시 읽고(기한을 넘긴 미응답 handoff 는 expired) 저널 항목은 어떤 권한도 주지 않습니다. `import --preview/--select`로 기존 메모의 고른 줄을 파일을 바꾸지 않고 가져오고, `export --json`으로 모든 항목을 내보내며, `stoner config set dispatcher_journal off`로 이전 안내문으로 바로 돌아갑니다.
 - 테스트가 실제 사용자 DB 를 열 수 없게 합니다. pytest 안(`PYTEST_CURRENT_TEST` 또는 `_pytest` 로드)에서 `store.connect()`·읽기 전용 query 열기·검색 색인이 실제 홈의 `~/.stoner`, `~/.local/share/stoner`, 설치 표시 파일로 찾은 설치 폴더 안 경로(심볼릭 링크를 푼 위치 포함)를 파일을 만들기 전에 `RealDBInTest` 로 거부합니다. 실제 홈은 `HOME` 이 아니라 계정 정보에서 읽습니다. `tests/conftest.py` 가 격리 fixture 를 `__all__` 로 내보내 테스트 폴더 밖에서 `from tests.conftest import *` 해도 격리됩니다. 이 가드로 테스트 수집 중 `mcp_server` import 가 모듈 수준 `store.work_root()` 로 실제 DB 를 열고 스키마까지 올릴 수 있던 것을 찾아, 테스트 세션은 `pytest_configure` 에서 `STONER_DB` 를 임시 경로로 둡니다.
 
 - M2b: `stoner codex-telegram` 이 승인 카드를 승인 원장에 출처 `codex` 로 기록합니다(카드 표시, 텔레그램 결정, 만료, Codex 에서 닫힘, 연결 끊김). 결정은 Codex 에 답을 보낸 뒤, 카드에 표시하기 전에 기록하며 원장 쓰기는 그림자라 실패해도 답을 막지 않습니다. 행에는 짧은 주제·대상 digest·실제 시각만 남고 명령 원문과 버튼 nonce 는 남지 않으며 어떤 권한도 만들지 않습니다. 질문과 카드 없이 자동 거절된 요청은 기록하지 않습니다. 브리지가 죽어 열린 채 남은 카드는 기한이 지난 뒤 sync 가 expired 로 바꾸고 따라잡기로 표시합니다. codex 항목은 `stoner approval` 의 원본 차이에 나오지 않으며 /pending·run 목록·할 일표는 그대로입니다.

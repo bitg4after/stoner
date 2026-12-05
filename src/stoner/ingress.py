@@ -140,6 +140,8 @@ _EN = {
     "dispatcher_cwd 폴더 없음: {path} → {cwd} 에서 띄움": "dispatcher_cwd folder missing: {path} → started in {cwd}",
     "stoner 기본 dispatcher 원칙을 못 읽음: {err} → 기본 원칙 없이 띄움":
         "could not read stoner's default dispatcher principles: {err} → started without them",
+    "dispatcher 저널을 못 읽음: {err} → 열린 약속 없이 띄움":
+        "could not read the dispatcher journal: {err} → started without open commitments",
     "dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움":
         "dispatcher principles file missing: {path} → started with the default principles only",
     "아래는 stoner 기본 dispatcher 원칙이다. 그대로 따르고, 위 규칙과 어긋나면 위 규칙을 따른다. "
@@ -306,6 +308,15 @@ def dispatcher_start(conn: sqlite3.Connection, fallback: str | None = None) -> t
         elif p:
             warns.append(t("dispatcher 원칙 파일 없음: {path} → 기본 원칙만으로 띄움", path=p))
         block = "\n\n".join(parts)
+    # M5: 검토된 열린 약속을 원칙 아래 인용으로 (journal.py). 원본 기록을 지금 다시 읽음. 실패해도 dispatcher 는 띄움
+    from stoner import journal
+    try:
+        commitments = journal.block(conn, time.time())
+    except sqlite3.Error as e:
+        commitments = ""
+        warns.append(t("dispatcher 저널을 못 읽음: {err} → 열린 약속 없이 띄움", err=e))
+    if commitments:
+        block = f"{block}\n\n{commitments}" if block else commitments
     prompt = dispatcher_prompt()
     if block:
         head, _, tail = prompt.rpartition("\n\n")
