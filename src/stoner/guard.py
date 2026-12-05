@@ -1166,8 +1166,8 @@ def _calls_stoner(tool: str, tool_input) -> bool:
     return tool in _STONER_SEND_TOOLS or (tool == "Bash" and isinstance(command, str) and "stoner" in command)
 
 
-class _Overtime(Exception):
-    pass
+class _Overtime(BaseException):
+    """마감 신호. BaseException 이라 판정 안의 `except Exception`(grant 조회 등)에 흡수되지 않음 (#157 리뷰)."""
 
 
 def _overtime(signum, frame):
@@ -1177,15 +1177,23 @@ def _overtime(signum, frame):
 def check_in_time(payload: dict) -> str | None:
     """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 확인(ask). 판정이 hook timeout(5초)을 넘기면
     Claude Code 는 막지 않고 그대로 실행하므로, `**` 예산·마감이 안 걸리는 곳(realpath·shlex…)에서 느려져도 그 전에
-    확인을 냄 (#156 재리뷰). 주 스레드에서만 시계를 걺 (SIGALRM)."""
+    확인을 냄 (#156 재리뷰).
+
+    SIGALRM 이라 주 스레드에서만 시계를 걺: hook 프로세스(stoner hook)는 늘 주 스레드에서 부름. 다른 스레드나 setitimer 가
+    없는 곳에서는 시계 없이 check 를 그대로 부르며, 그때 보장은 `**` 판정 마감(MAX_GUARD_SECONDS)과 Rust hook 의 감시
+    시계뿐. 이미 걸린 타이머는 끝나고 나서 남은 시간·반복 주기로 되살림 (판정 중에 울릴 차례였으면 바로 울림)."""
     import signal
     import threading
     if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
         return check(payload)
+    started = time.monotonic()
     old = signal.signal(signal.SIGALRM, _overtime)
-    signal.setitimer(signal.ITIMER_REAL, WATCHDOG_SECONDS)
+    prev_left, prev_every = signal.setitimer(signal.ITIMER_REAL, WATCHDOG_SECONDS)
     try:
-        return check(payload)
+        try:
+            return check(payload)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
         what = t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS)
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": ASK,
@@ -1195,6 +1203,8 @@ def check_in_time(payload: dict) -> str | None:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
+        if prev_left > 0:
+            signal.setitimer(signal.ITIMER_REAL, max(prev_left - (time.monotonic() - started), 1e-6), prev_every)
 
 
 def check(payload: dict) -> str | None:

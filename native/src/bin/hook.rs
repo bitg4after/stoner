@@ -1564,6 +1564,9 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             agent,
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
+        if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
+            answer(Some(handoff_failed_ask().to_string().as_bytes())); // 판정을 못 받으면 통과시키지 않음
+        }
         return;
     };
     cmd.stdin(if payload.is_some() {
@@ -1571,48 +1574,92 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     } else {
         Stdio::inherit()
     });
-    // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고 마감까지만 기다림
+    // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고, 입력 쓰기·출력 읽기·대기가
+    // 어디서 멈추든 감시 시계(start_watchdog)가 마감에 확인을 내고 자식 프로세스 그룹을 정리함
     let watched = agent != "codex" && payload.is_some_and(is_pre_tool_use);
-    if watched {
-        cmd.stdout(Stdio::piped());
-    }
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
-                let _ = stdin.write_all(data);
-            }
-            if !watched {
-                let _ = child.wait();
-                return;
-            }
-            let reader = child.stdout.take().map(|mut out| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = out.read_to_end(&mut buf);
-                    buf
-                })
-            });
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if elapsed() < HOOK_DEADLINE => {
-                        std::thread::sleep(std::time::Duration::from_millis(10))
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        println!("{}", overtime_ask());
-                        return;
-                    }
+    if !watched {
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+                    let _ = stdin.write_all(data);
                 }
+                let _ = child.wait();
             }
-            if let Some(buf) = reader.and_then(|r| r.join().ok()) {
-                let _ = std::io::stdout().write_all(&buf);
-                let _ = std::io::stdout().flush();
+            Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
+        }
+        return;
+    }
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.stdout(Stdio::piped()).process_group(0); // 손자까지 한 번에 끝낼 수 있게 자기 그룹으로
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log_error(agent, &format!("Python 실행 실패: {e}"));
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+            return;
+        }
+    };
+    CHILD_GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+        let data = data.to_vec(); // 자식이 안 읽어 파이프가 차도 막히지 않게 따로 씀
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out);
+    }
+    let ok = child.wait().is_ok_and(|status| status.success());
+    if out.iter().all(u8::is_ascii_whitespace) && !ok {
+        // 출력 없이 비정상 종료: 판정을 못 받았으므로 확인
+        log_error(agent, "Python 판정이 출력 없이 비정상 종료");
+        answer(Some(handoff_failed_ask().to_string().as_bytes()));
+    } else {
+        answer(Some(&out));
+    }
+}
+
+/// 판정 답을 한 번만 냄 (감시 시계의 확인과 겹치지 않게). None 은 출력 없음(허용)도 답한 것으로 침
+static ANSWERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// 위임한 Python 자식의 프로세스 그룹 (0 = 없음)
+static CHILD_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn answer(out: Option<&[u8]>) {
+    let mut done = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return;
+    }
+    *done = true;
+    if let Some(out) = out.filter(|o| !o.is_empty()) {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(out);
+        if !out.ends_with(b"\n") {
+            let _ = stdout.write_all(b"\n");
+        }
+        let _ = stdout.flush();
+    }
+}
+
+/// hook 전체 감시 시계 (PreToolUse 만): 시작 HOOK_DEADLINE 뒤에 아직 답이 없으면 확인을 내고, 위임한 자식 그룹을
+/// 끝내고, 프로세스를 끝냄 (답을 낸 뒤 계측·기록이 남았어도 hook timeout 전에 끝나게)
+fn start_watchdog() {
+    std::thread::spawn(|| {
+        if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
+            std::thread::sleep(left);
+        }
+        answer(Some(overtime_ask().to_string().as_bytes()));
+        let group = CHILD_GROUP.load(std::sync::atomic::Ordering::SeqCst);
+        if group > 0 {
+            // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
             }
         }
-        Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
-    }
+        exit(0);
+    });
 }
 
 fn is_pre_tool_use(payload: &[u8]) -> bool {
@@ -1625,12 +1672,24 @@ fn is_pre_tool_use(payload: &[u8]) -> bool {
 /// guard.check_in_time 이 마감을 넘겼을 때와 같은 확인(ask) 출력
 fn overtime_ask() -> Value {
     let secs = HOOK_DEADLINE.as_secs_f64();
-    let en = text::is_en(None);
-    let what = if en {
+    ask_json(&if text::is_en(None) {
         format!("check did not finish within {secs} seconds")
     } else {
         format!("판정이 {secs}초 안에 끝나지 않음")
-    };
+    })
+}
+
+/// 위임한 Python 판정을 받지 못함 (실행 실패·출력 없이 비정상 종료) → 통과시키지 않고 확인
+fn handoff_failed_ask() -> Value {
+    ask_json(if text::is_en(None) {
+        "the check could not finish (Python handoff failed)"
+    } else {
+        "판정을 끝내지 못함 (Python 위임 실패)"
+    })
+}
+
+fn ask_json(what: &str) -> Value {
+    let en = text::is_en(None);
     let reason = if en {
         format!("Needs your confirmation (protecting stoner data and settings): {what}")
     } else {
@@ -1660,17 +1719,24 @@ fn main() {
     }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
+    if agent != "codex" && is_pre_tool_use(&raw) {
+        start_watchdog();
+    }
     let started = std::time::Instant::now();
     let result = std::panic::catch_unwind(|| run(agent, &raw));
-    if let Ok(Ok(_)) = result {
-        // Python 으로 넘긴 경우는 Python hook 이 따로 잼
-        check_slow(&raw, started.elapsed().as_secs_f64() * 1000.0);
-    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let own = matches!(result, Ok(Ok(_)));
     match result {
-        Ok(Ok(Some(out))) => println!("{out}"),
-        Ok(Ok(None)) => {}
+        Ok(Ok(out)) => answer(out.as_deref().map(str::as_bytes)),
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
-        Ok(Err(Fail::Log(msg))) => log_error(agent, &msg),
+        Ok(Err(Fail::Log(msg))) => {
+            log_error(agent, &msg);
+            answer(None);
+        }
+    }
+    if own {
+        // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
+        check_slow(&raw, ms);
     }
     exit(0);
 }
