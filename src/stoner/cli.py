@@ -1010,9 +1010,8 @@ def _approve(conn, key: str) -> None:
         value = store.get_setting(conn, key, "")
         if value != exception_mod.ENABLING[key]:
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
-        if not exception_mod.confirm(key, value):
+        if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
             raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
-        store.approve_setting(conn, key)
         print(t("{key} 승인", key=key))
         return
     if not sys.stdin.isatty():
@@ -1064,12 +1063,11 @@ def cmd_config(args: argparse.Namespace) -> None:
                 store.set_setting(conn, args.key, args.value)
                 if args.key in exception_mod.APPROVED:
                     # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
-                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음)
+                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
+                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
                     exception_mod.forget(conn, args.key)
                     if args.value == exception_mod.ENABLING[args.key]:
-                        if exception_mod.confirm(args.key, args.value):
-                            store.approve_setting(conn, args.key)
-                        else:
+                        if not exception_mod.approve_at_terminal(conn, args.key, args.value):
                             print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
                 elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이

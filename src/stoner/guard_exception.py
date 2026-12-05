@@ -14,7 +14,9 @@ guard 가 막지 않게 함. guard 가 막지 않는 것뿐이고 자동 승인�
   판정을 다시 계산해 카드와 같을 때만 `guard_policy.Exceptions.grant(origin="button")`. 코드 입력·CLI·MCP·소켓으로는 못 만듦.
 - 묶임: 요청(카드 ID)·세션·규칙 ID(출처 포함)·정책 버전, 그리고 `binding` 키 = 명령 전체 글 + 실제 cwd(경로·identity) +
   구성 요소마다의 규칙·판정·지문 + 명령의 모든 리터럴 낱말·리다이렉트 대상을 cwd 기준으로 푼 실제 경로·identity.
-  glob·변수·명령 치환처럼 대상을 확정할 수 없는 명령은 예외 대상이 아님 (확인 유지). 10분, 한 번.
+  glob·변수·명령 치환처럼 대상을 확정할 수 없는 명령, 작업 폴더를 옮기는 명령(cd·pushd·popd·-C·--chdir 등)·셸·
+  인터프리터가 낀 명령, 부모 폴더가 없는 새 대상·끊긴 링크는 예외 대상이 아님 (확인 유지). 아직 없는 파일은 부모 폴더의
+  실제 경로·identity 와 이름에 묶임. 10분, 한 번.
   명령 이름은 PATH 로 풀지 않고 글자로만 묶음 (hook·listen 의 PATH 가 달라서; 한계).
 - 강한 거부(deny)·모호한 해석(incomplete)·dispatcher 는 요청도 소진도 안 됨. 끝난 세션은 소진 못 함.
 - 예외는 listen 메모리에만. listen 재시작·정책 버전 바뀜·두 설정의 승인이 바뀜(승인 세대, 소진 때 바로 확인)·listen 관리
@@ -31,6 +33,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -48,8 +51,8 @@ _EN = {
     "이 명령은 일회 예외 대상이 아님 (guard 가 확인을 띄우는 명령만, 막는 명령·해석이 모호한 명령은 안 됨): {rule}":
         "this command cannot get a one-time exception (only commands the guard asks about; not blocked or "
         "ambiguous ones): {rule}",
-    "대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환)":
-        "a command whose targets cannot be identified gets no one-time exception (globs, variables, substitutions)",
+    "대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환·작업 폴더 이동·셸·없는 폴더·끊긴 링크)":
+        "a command whose targets cannot be identified gets no one-time exception (globs, variables, substitutions, folder changes, shells, missing folders, dangling links)",
     "명령이 너무 김 ({n}자 넘음)": "command too long (over {n} characters)",
     "명령에 보이지 않는 문자가 있음": "the command has invisible characters",
     "일회 예외 요청 내용이 기록과 다름": "the one-time exception request differs from the record",
@@ -126,8 +129,28 @@ def confirm(key: str, value: str) -> bool:
 
 
 def forget(conn, key: str) -> None:
-    """승인 기록을 지움 (값이 바뀌면 늘). 커밋은 부른 쪽."""
-    conn.execute("DELETE FROM setting WHERE key IN (?, ?)", (f"{key}_approved", f"{key}_approval_id"))
+    """승인 기록을 지움 (값이 바뀌면 늘). 기다리던 터미널 승인도 무효가 됨. 커밋은 부른 쪽."""
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?, ?)",
+                 (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending"))
+
+
+def approve_at_terminal(conn, key: str, value: str) -> bool:
+    """터미널 숫자 확인으로 지금 값(value)을 승인. 숫자를 기다리는 동안 DB 쓰기 잠금을 잡지 않음 (사람이 자리를 비워도
+    listen·다른 세션이 막히지 않게): 지금까지의 변경(새 값·이전 승인 무효화)과 대기 표지를 먼저 커밋하고, 입력 뒤 짧은
+    트랜잭션에서 값과 대기 표지(그 사이 값을 다시 쓰면 forget 이 지움 = 변경 세대)가 그대로일 때만 승인."""
+    pending = f"{key}_approval_pending"
+    token = secrets.token_hex(8)
+    with conn:  # 부른 쪽의 트랜잭션(새 값·forget)까지 함께 커밋
+        store.set_setting(conn, pending, token)
+    if not confirm(key, value):
+        return False
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        same = (store.get_setting(conn, key, None) == value and store.get_setting(conn, pending, "") == token)
+        if same:
+            store.approve_setting(conn, key)
+            conn.execute("DELETE FROM setting WHERE key = ?", (pending,))
+    return same
 
 
 # ---------- listen 메모리 수명 ----------
@@ -160,37 +183,75 @@ def sweep(conn) -> None:
 
 # ---------- 대상 식별 ----------
 
-def _identity(path: str) -> list:
-    """실제 경로와 (장치, inode). 없으면 [None] · 끊긴 링크면 링크 글."""
+def _identity(path: str) -> list | None:
+    """실제 경로와 (장치, inode). 아직 없으면 그 파일을 담을 부모 폴더의 실제 경로·identity 와 파일 이름 (만들 파일은
+    부모 폴더에 묶임). 부모 폴더도 없거나·끊긴 링크·읽을 수 없으면 None (대상을 확정할 수 없음)."""
     try:
         st = os.stat(path)
         return [os.path.realpath(path), st.st_dev, st.st_ino]
     except OSError:
         if os.path.lexists(path):
-            try:
-                return ["dangling", os.readlink(path)]
-            except OSError:
-                return ["unreadable"]
-        return [None]
+            return None  # 끊긴 링크: 만들어질 곳을 확정할 수 없음
+    parent, name = os.path.split(os.path.normpath(path))
+    try:
+        st = os.stat(parent)
+    except OSError:
+        return None
+    if not os.path.isdir(parent):
+        return None
+    return ["new", os.path.realpath(parent), st.st_dev, st.st_ino, name]
+
+
+# 작업 폴더를 옮기는 명령·옵션, 다른 명령을 감싸는 앞 낱말. 처음 cwd 하나로 푼 상대경로가 실제 대상과 다를 수 있어서
+# 이런 명령이 낀 명령은 예외 대상이 아님 (확인 유지). 셸·인터프리터는 그 안의 대상을 알 수 없어서 마찬가지.
+_MOVES_CWD = frozenset({"cd", "pushd", "popd", "chdir"})
+_CWD_OPTION = re.compile(r"-[A-Za-z]*C|--(?:chdir|directory|git-dir|work-tree)\b")
+_WRAPPERS = frozenset(shellscan._PREFIX | {"(", "sudo", "doas", "nice", "nohup", "time", "timeout", "caffeinate"})
+
+
+def _supported(c) -> bool:
+    """대상을 처음 cwd 기준으로 풀어도 되는 명령인지: 작업 폴더를 옮기지 않고 다른 코드를 실행하지 않음."""
+    if c.interpreter_input is not None:
+        return False
+    if any(_CWD_OPTION.match(w) for w in c.argv[1:]):
+        return False
+    wrapped = False
+    for w in c.argv:  # 명령 이름 위치의 낱말들 (감싸는 명령·그 옵션·대입을 지나며)
+        name = w.rsplit("/", 1)[-1]
+        if name in _MOVES_CWD or shellscan._EXEC.fullmatch(name):
+            return False
+        if name in _WRAPPERS:
+            wrapped = True
+            continue
+        if wrapped and (w.startswith("-") or shellscan._ASSIGN.match(w)):
+            continue
+        if not wrapped:
+            break
+        wrapped = False  # 감싸는 명령의 옵션 값일 수 있는 낱말 하나 뒤의 이름도 봄 (sudo -u x cd)
+    return True
 
 
 def binding(command: str, cwd: str, decision) -> str | None:
-    """명령 전체와 해석된 대상 전체를 묶는 키. 대상을 확정할 수 없으면 None (그 명령은 예외 대상이 아님).
-    낱말마다 cwd 기준 경로로 풀어 실제 경로·identity 를 넣음 (대상이 아닌 낱말은 '없음' 으로 들어가고, 그 이름의 파일이
-    생기면 키가 바뀜 — 넓게 묶을 뿐 좁아지지 않음)."""
+    """명령 전체와 해석된 대상 전체를 묶는 키. 대상을 확정할 수 없으면 None (그 명령은 예외 대상이 아님 — 확인 유지).
+    낱말마다 cwd 기준 경로로 풀어 실제 경로·identity 를 넣음 (대상이 아닌 낱말은 cwd 안의 '새 파일' 로 들어가고, 그 이름의
+    파일이 생기면 키가 바뀜 — 넓게 묶을 뿐 좁아지지 않음). 작업 폴더를 옮기는 명령(cd·pushd·popd·-C·--chdir 등)·셸·
+    인터프리터가 끼거나, 아직 없는 대상의 부모 폴더가 없거나 끊긴 링크면 None."""
     parsed = shellscan.parse(command)
     if parsed.incomplete or not parsed.commands:
         return None
     targets = []
     for c in parsed.commands:
-        if not all(c.literal):
+        if not all(c.literal) or not _supported(c):
             return None
         words = list(c.argv) + [r[1] for r in c.redirections]
         for w in words:
             if not isinstance(w, str) or _GLOB & set(w) or "$" in w or "`" in w:
                 return None
             p = os.path.expanduser(w) if w.startswith("~") else w
-            targets.append([w, *_identity(os.path.join(cwd, p))])
+            ident = _identity(os.path.join(cwd, p))
+            if ident is None:
+                return None
+            targets.append([w, *ident])
     try:
         st = os.stat(cwd)
     except OSError:
@@ -225,7 +286,7 @@ def describe(conn, session: str, cwd: str, command: str):
                            "{rule}", rule=d.rule_id))
     key = binding(command, cwd, d)
     if key is None:
-        raise ValueError(t("대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환)"))
+        raise ValueError(t("대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환·작업 폴더 이동·셸·없는 폴더·끊긴 링크)"))
     d = dataclasses.replace(d, target_fingerprint=key)
     payload = {"v": 1, "cwd": cwd, "command": command, "session": session, "provenance": prov, "rule_id": d.rule_id,
                "fingerprint": key, "policy_version": d.policy_version}
