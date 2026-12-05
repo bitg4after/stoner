@@ -27,6 +27,7 @@ _EN = {
     "{days}일째 대기": "waiting for {days} days",
     "메모": "memo", "할 일": "task",
     "승인 대기": "awaiting approval",
+    "lease 만료 (재인계 필요)": "lease expired (hand off again)",
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
@@ -38,6 +39,8 @@ _EN = {
     "권한 확인": "permission", "질문": "question", "질문 글": "question text", "회신 질문": "question in reply", "방금": "just now",
     "{when}까지": "by {when}",
     "할 일 #{id} 없음": "task #{id} not found",
+    "세션을 알 수 없음 → --session": "unknown session → use --session",
+    "--epoch 필요 (inbox 의 'task #<id> · epoch <n>')": "--epoch required (inbox line 'task #<id> · epoch <n>')",
     "모르는 상태: {state} ({states})": "unknown state: {state} ({states})",
     "바꿀 값 없음 (--state·--next·--owner·--title·--handoff)": "nothing to change (--state, --next, --owner, --title, --handoff)",
     "제목 필요": "title required",
@@ -213,6 +216,26 @@ def update(conn: sqlite3.Connection, ref: str | int, now: float, *, state: str |
     assignment.sync(conn, task.id, now, handoff_id=handoff_id if handoff else None,
                     reason="owner-changed" if moved else "reassigned")
     return get(conn, task.id)
+
+
+def heartbeat(conn: sqlite3.Connection, ref: str | int, epoch: int | None, caller: str | None) -> str:
+    """`stoner task heartbeat <id> --epoch <n>` (CLI·MCP): the caller's lease on that task/epoch (M1c,
+    assignment.heartbeat). Commits on its own; raises Stale·Expired·ValueError·KeyError."""
+    from stoner import assignment
+    if not caller:
+        raise ValueError(t("세션을 알 수 없음 → --session"))
+    if epoch is None or str(epoch).strip() == "":
+        raise ValueError(t("--epoch 필요 (inbox 의 'task #<id> · epoch <n>')"))
+    task = get(conn, ref)
+    if not task:
+        raise KeyError(t("할 일 #{id} 없음", id=str(ref).lstrip("#")))
+    epoch = int(epoch)
+    until = assignment.heartbeat(conn, task.id, epoch, caller)
+    if until is None and assignment.lease_sec(conn) <= 0:
+        return assignment.t("할 일 #{id} epoch {epoch}: lease 꺼져 있음 (assignment_lease_sec=0)", id=task.id, epoch=epoch)
+    if until is None:  # backfilled or issued while leases were off: never expires
+        return assignment.t("할 일 #{id} epoch {epoch}: lease 없음 (만료 안 됨)", id=task.id, epoch=epoch)
+    return assignment.t("할 일 #{id} epoch {epoch}: lease 갱신", id=task.id, epoch=epoch)
 
 
 def _owner_changed(conn, task_id: int, before: str, after: str, now: float) -> None:
@@ -591,6 +614,13 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     ).fetchall()
     if approvals:
         out.append(f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals))
+    # M1c: nothing reassigns an expired assignment yet, so the dispatcher re-hands it off from here
+    from stoner import assignment
+    shown = {r.task.id for r in open_rows}
+    expired = [e for e in assignment.expired_assignments(conn) if not tag or e["task_id"] in shown]
+    if expired:
+        out.append(f"[{t('lease 만료 (재인계 필요)')}] "
+                   + ", ".join(f"#{e['task_id']} epoch {e['epoch']} ({e['session_id'][:8]})" for e in expired))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
@@ -624,4 +654,7 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
                        "stale_min": stale_sec(conn) / 60, "now": now,
                        "assignment_conflicts": assignment.conflicts(conn),
                        "assignment_mismatches": assignment.mismatches(conn),
-                       "held_replies": assignment.held(conn)}, ensure_ascii=False, indent=1)
+                       "held_replies": assignment.held(conn),
+                       # M1c: expired, not yet handed off again (no automatic reassignment)
+                       "expired_assignments": assignment.expired_assignments(conn),
+                       "launch_intents": assignment.launch_intents(conn, now)}, ensure_ascii=False, indent=1)
