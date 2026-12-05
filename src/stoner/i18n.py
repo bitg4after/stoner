@@ -32,7 +32,9 @@ def lang() -> str:
             import sqlite3
             from urllib.parse import quote
             store.refuse_real_db_in_tests(store.db_path())
-            conn = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=3)
+            # mode=rw: 없는 파일은 만들지 않음. mode=ro 는 마지막 연결이 닫혀 -wal·-shm 이 지워진 WAL DB 를 못 열어
+            # 영어 DB 에서도 한국어로 답했음 (Rust MCP 가 넘긴 한 번짜리 Python, test_native_compare en DB)
+            conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=3)
             try:
                 row = conn.execute("SELECT value FROM setting WHERE key = 'lang'").fetchone()
             finally:

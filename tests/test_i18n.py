@@ -26,3 +26,22 @@ def test_tr_stored_text(conn):
     assert i18n.tr("테스트 3일; 모름") == "테스트 3일; 모름"
     i18n.set_lang(conn, "en")
     assert i18n.tr("테스트 3일; 모름") == "test 3 days; 모름"
+
+
+def test_reads_lang_from_closed_wal_db(tmp_path, monkeypatch):
+    """마지막 연결이 닫혀 -wal·-shm 이 지워진 WAL DB 에서도 lang 을 읽음 (mode=ro 는 못 열어 ko 로 떨어졌음 —
+    Rust MCP 가 넘긴 한 번짜리 Python 이 영어 DB 에서 한국어로 답함, test_native_compare en DB)"""
+    db = tmp_path / "data" / "db.sqlite"
+    db.parent.mkdir()
+    monkeypatch.setenv("STONER_DB", str(db))
+    monkeypatch.delenv("STONER_LANG", raising=False)
+    c = store.connect()
+    store.set_setting(c, "lang", "en")
+    c.commit()
+    assert c.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.close()
+    for side in ("db.sqlite-wal", "db.sqlite-shm"):  # 다른 프로세스(Rust)의 마지막 연결이 닫힌 상태처럼
+        (db.parent / side).unlink(missing_ok=True)
+    i18n._cache.clear()
+    assert i18n.lang() == "en"
