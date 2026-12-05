@@ -243,6 +243,10 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         params![msg_id, kind, sender, to_type, to_value, ticket, subject, body, py::dumps_ascii_list(&refs), reply_to,
                 "normal", if kind == "handoff" { "submitted" } else { "open" }, now, now + TTL],
     )?;
+    // mailbox.send(sender_verified=False): session 인자가 호출 세션과 다르면 같은 트랜잭션에 기록 (dispatcher 배정 표시 없음)
+    if !mailbox::sender_verified(&tx, &sender)? {
+        tx.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", params![msg_id])?;
+    }
     tx.commit()?;
     Ok(text::text("mcp.sent", en, &[("id", &msg_id)]))
 }
@@ -296,14 +300,16 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             text::text("mcp.unread", en, &[])
         };
-        // mailbox.user_mark: dispatcher 가 넘긴 사용자 채널 요청 표시
+        // mailbox.head_marks: 확인된 dispatcher 배정 표시가 앞, 그다음 dispatcher 가 넘긴 사용자 채널 요청 표시
+        let assigned = mailbox::assignment_mark(conn, &kind, &sender, &id, en)?
+            .map_or(String::new(), |m| format!(" · {m}"));
         let user = if kind == "handoff" {
             mailbox::user_mark(conn, &kind, &sender, &mailbox::parse_refs(refs)?, en)?
                 .map_or(String::new(), |(suffix, line)| format!("{suffix}\n{line}"))
         } else {
             String::new()
         };
-        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{user}", mailbox::display_sender(&sender)));
+        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{assigned}{user}", mailbox::display_sender(&sender)));
         lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
         lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
