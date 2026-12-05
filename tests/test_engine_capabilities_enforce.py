@@ -259,7 +259,7 @@ def test_send_uses_the_explain_decision(conn, monkeypatch, capsys):
 
     monkeypatch.setattr(engine_capabilities, "explain", spy)
     send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
-    assert calls == [["wake@idle"]]
+    assert calls and all(c == ["wake@idle"] for c in calls)  # 판정 + 저장 직후 재판정 (같은 함수)
 
 
 # ---------- #165 리뷰 후속 ----------
@@ -343,3 +343,104 @@ def test_alternatives_are_ids_that_resolve(conn, monkeypatch, capsys, tmp_path):
 def test_no_declared_support_does_not_suggest_a_new_session(conn, monkeypatch, capsys):
     _, _, err = send(monkeypatch, capsys, f"session:{PASSIVE}", "resume")
     assert "resume@exited" in err and "--to new" not in err
+
+
+# ---------- #165 2차 리뷰 후속 ----------
+
+LATE = "codex-late-joiner"
+
+
+def test_other_connection_cannot_register_between_check_and_store(conn, monkeypatch, capsys, tmp_path):
+    # 판정·저장이 한 쓰기 트랜잭션: 그 사이 다른 연결(다른 프로세스의 hook 등)은 세션을 등록하지 못함
+    import sqlite3
+    with conn:
+        store.touch_session(conn, PASSIVE, time.time(), ended=True)
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    original = engine_capabilities.explain
+    blocked = []
+
+    def racy(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        other = sqlite3.connect(path, timeout=0.05)
+        try:
+            other.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at) VALUES (?, 'codex', 0, 0)",
+                          (LATE,))
+            other.commit()
+        except sqlite3.OperationalError as e:
+            blocked.append(str(e))
+        finally:
+            other.close()
+        return plan
+
+    monkeypatch.setattr(engine_capabilities, "explain", racy)
+    code, _, _ = send(monkeypatch, capsys, "agent:codex", "wake")
+    assert code == 0
+    assert blocked and all("locked" in b for b in blocked)
+
+
+def test_session_registered_before_store_is_rechecked(conn, monkeypatch, capsys, tmp_path):
+    # 그룹에 깨울 수 있는 QUEUE 만 열려 있어 pass 였는데, 판정 뒤·저장 전에 수동 세션이 들어옴 → 저장 직후 재판정으로 경고
+    with_dispatcher(conn)
+    with conn:
+        store.touch_session(conn, PASSIVE, time.time(), ended=True)
+    original = engine_capabilities.explain
+    joined = []
+
+    def racy(db, *args, **kwargs):
+        plan = original(db, *args, **kwargs)
+        if not joined:  # 보내는 쪽 연결로 (같은 트랜잭션 안의 순서만 흉내)
+            store.insert_session(db, LATE, "codex", None, [], str(tmp_path), 4242, time.time())
+            joined.append(LATE)
+        return plan
+
+    monkeypatch.setattr(engine_capabilities, "explain", racy)
+    code, _, err = send(monkeypatch, capsys, "agent:codex", "wake")
+    assert code == 0 and LATE[:8] in err
+    assert len(messages(conn, DISPATCHER)) == 1
+
+
+def test_enforce_refuses_a_required_handoff_to_a_group_address(conn, monkeypatch, capsys):
+    # 그룹 주소는 읽는 때의 소속으로 맞춰서, 나중에 들어온 세션이 검증 없이 같은 배정을 받을 수 있음 → session: 으로 지정
+    with conn:
+        store.touch_session(conn, PASSIVE, time.time(), ended=True)
+    setting(conn, engine_capabilities.MODE, "enforce", approved=True)
+    code, _, err = send(monkeypatch, capsys, "agent:codex", "wake")
+    assert code != 0 and QUEUE[:8] in err
+    assert messages(conn) == []
+    code, _, _ = send(monkeypatch, capsys, "agent:codex", "wake", kind="event")  # 정보성 event 는 그대로
+    assert code == 0 and len(messages(conn)) == 1
+    code, _, _ = send(monkeypatch, capsys, f"session:{QUEUE}", "wake")
+    assert code == 0
+
+
+def test_warning_already_delivered_to_the_dispatcher_is_not_rewritten(conn, monkeypatch, capsys):
+    from stoner import mailbox
+    with_dispatcher(conn)
+    send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
+    (first_id, first_body), = conn.execute("SELECT id, body FROM message WHERE to_value = ?", (DISPATCHER,)).fetchall()
+    with conn:
+        mailbox.mark_delivered(conn, [first_id], DISPATCHER, "test", time.time())
+    send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
+    notes = conn.execute("SELECT id, body FROM message WHERE to_value = ? ORDER BY created_at", (DISPATCHER,)).fetchall()
+    assert len(notes) == 2 and notes[0] == (first_id, first_body)
+
+
+def test_changed_lacking_recipients_get_a_new_warning(conn, monkeypatch, capsys, tmp_path):
+    with_dispatcher(conn)
+    send(monkeypatch, capsys, "agent:codex", "wake")  # PASSIVE 부족
+    with conn:
+        store.touch_session(conn, PASSIVE, time.time(), ended=True)
+        store.insert_session(conn, LATE, "codex", None, [], str(tmp_path), 4242, time.time())
+    send(monkeypatch, capsys, "agent:codex", "wake")  # 이번엔 LATE 부족
+    notes = [m[4] for m in messages(conn, DISPATCHER)]
+    assert len(notes) == 2
+    assert PASSIVE[:8] in notes[0] and LATE[:8] not in notes[0] and "×" not in notes[0]
+    assert LATE[:8] in notes[1]
+
+
+def test_capability_order_does_not_split_the_fold(conn, monkeypatch, capsys):
+    with_dispatcher(conn)
+    send(monkeypatch, capsys, f"session:{PASSIVE}", "wake", "ask")
+    send(monkeypatch, capsys, f"session:{PASSIVE}", "ask", "wake")
+    notes = messages(conn, DISPATCHER)
+    assert len(notes) == 1 and "×2" in notes[0][4]
