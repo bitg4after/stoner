@@ -541,8 +541,9 @@ def _q(value: str) -> str:
     return value if value and _PLAIN.fullmatch(value) else shlex.quote(value)
 
 
-def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False) -> str:
-    msg = set() if run_all else _message_args(s) | (_pattern_args(s) if patterns else set())
+def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False, mentions: bool = False) -> str:
+    """mentions: 따옴표로 감싼 검색어는 공백이 없어도 뺌 (grep -n '~/.ssh/id_rsa' notes 의 검색어는 경로가 아님, M4 판정 표)."""
+    msg = set() if run_all else _message_args(s) | (_pattern_args(s, any_word=mentions) if patterns else set())
     parts = []
     for i, w in enumerate(s.words):
         if isinstance(w, str):
@@ -572,12 +573,8 @@ def _dynamic(s: Simple) -> bool:
     return False
 
 
-def _sanitize(cmd: str, depth: int, strict: bool = False) -> Executed:
-    if depth > MAX_DEPTH:
-        raise Unparsed("depth")
-    simples, subs = lex(cmd)
-    if any(_dynamic(s) for s in simples):  # 빼 둔 글이 변수를 거쳐 실행될 수 있음 → 아무것도 빼지 않음
-        raise Unparsed("dynamic")
+def _groups(simples: list[Simple]) -> list[list[Simple]]:
+    """파이프로 이어진 명령 묶음 (&&·||·;·줄바꿈으로 나뉨)."""
     groups, group = [], []
     for s in simples:
         group.append(s)
@@ -586,22 +583,120 @@ def _sanitize(cmd: str, depth: int, strict: bool = False) -> Executed:
             group = []
     if group:
         groups.append(group)
+    return groups
+
+
+def _sanitize(cmd: str, depth: int, strict: bool = False, mentions: bool = False, parts: list | None = None) -> Executed:
+    """mentions: 검색어·메시지 글을 모두 뺀 글자를 text 로도 씀 (M4 판정 표). parts: 주면 묶음마다 Executed 를 넣음."""
+    if depth > MAX_DEPTH:
+        raise Unparsed("depth")
+    simples, subs = lex(cmd)
+    if any(_dynamic(s) for s in simples):  # 빼 둔 글이 변수를 거쳐 실행될 수 있음 → 아무것도 빼지 않음
+        raise Unparsed("dynamic")
     out, cmd_out, exec_texts = [], [], []
-    for g in groups:
+    for g in _groups(simples):
         run_all = any(_is_exec(s) for s in g)  # 셸·인터프리터에 파이프로 넘기면 앞 명령의 글도 코드
-        texts = [_render(s, run_all, strict) for s in g]
+        texts = [_render(s, run_all, strict, patterns=mentions, mentions=mentions) for s in g]
         if run_all:
             exec_texts.append(" | ".join(texts))
+        g_out, g_cmd = [], []
         for s, text in zip(g, texts):
             end = f" {s.sep} " if s.sep and s.sep != "\n" else "\n"
-            out.append(text + end)
-            cmd_out.append(_render(s, run_all, strict, patterns=True) + end)
+            g_out.append(text + end)
+            g_cmd.append(_render(s, run_all, strict, patterns=True, mentions=mentions) + end)
+        out += g_out
+        cmd_out += g_cmd
+        if parts is not None:
+            last = f" {g[-1].sep} " if g[-1].sep and g[-1].sep != "\n" else "\n"
+            body = "".join(g_out)[:-len(last)] if last else "".join(g_out)
+            parts.append(Executed(body, [" | ".join(texts)] if run_all else [], "".join(g_cmd)[:-len(last)]))
     for inner in subs:
-        e = _sanitize(inner, depth + 1, strict)
+        e = _sanitize(inner, depth + 1, strict, mentions, parts)
         out.append(e.text + "\n")
         cmd_out.append(e.command_text + "\n")
         exec_texts += e.exec_texts
     return Executed("".join(out).rstrip("\n"), exec_texts, "".join(cmd_out).rstrip("\n"))
+
+
+def mentions_removed(command: str) -> tuple[Executed, list[Executed]] | None:
+    """(줄 전체, 묶음마다) 판정할 글자: 실행되지 않는 메시지 글과 따옴표로 감싼 검색어를 모두 뺌 (M4 판정 표).
+    못 읽거나 명령 이름이 변수면 None (원문으로 판정해야 함)."""
+    parts: list[Executed] = []
+    try:
+        whole = _sanitize(command, 0, mentions=True, parts=parts)
+    except (Unparsed, RecursionError):
+        return None
+    return whole, parts
+
+
+@dataclass
+class Command:
+    """실행되는 단순 명령 하나 (M4). argv: 리다이렉트를 뺀 낱말(따옴표를 푼 값, 앞의 변수 대입 제외),
+    literal: argv 낱말마다 변수·명령 치환이 없는지, redirections: (연산자, 대상), interpreter_input: 셸·인터프리터에
+    heredoc 으로 들어가는 글 (없으면 None), sep: 뒤 명령과의 연결 (|·&&·;…)."""
+    argv: list
+    literal: list
+    redirections: list
+    interpreter_input: str | None = None
+    sep: str = ""
+
+
+@dataclass
+class Parsed:
+    commands: list          # 명령 치환·프로세스 치환 속 명령도 포함 (바깥 명령 뒤에)
+    incomplete: bool = False  # 못 읽음·명령 이름이 변수·동적 코드 실행 → 원문으로 판정해야 함
+
+
+_DYNAMIC_EXEC = {"eval", "source", "."}
+
+
+def _command(s: Simple) -> Command:
+    argv, literal, redirs = [], [], []
+    words = s.words
+    leading = True
+    for i, w in enumerate(words):
+        if isinstance(w, str):
+            if w not in ("<<", "<<-"):
+                nxt = words[i + 1] if i + 1 < len(words) and not isinstance(words[i + 1], str) else None
+                redirs.append((w, nxt.value if nxt else ""))
+            continue
+        if i > 0 and isinstance(words[i - 1], str) and words[i - 1] not in ("<<", "<<-"):
+            continue  # 리다이렉트 대상 (heredoc 구분자는 lex 가 낱말로 넣지 않음)
+        if leading and is_assign(w):
+            continue
+        leading = False
+        argv.append(w.value)
+        literal.append(not w.vars and "$()" not in w.value)
+    name = _head(s)[0]
+    run = name is not None and (_EXEC.fullmatch(name) is not None)
+    return Command(argv, literal, redirs, "\n".join(s.heredocs) if run and s.heredocs else None, s.sep)
+
+
+def _dynamic_code(c: Command) -> bool:
+    """실행할 코드가 변수에서 옴 (eval "$X" · bash -c "$CMD" · source "$F")."""
+    if not c.argv:
+        return False
+    name = c.argv[0].rsplit("/", 1)[-1]
+    return (name in _DYNAMIC_EXEC or bool(_EXEC.fullmatch(name))) and not all(c.literal[1:])
+
+
+def parse(command: str) -> Parsed:
+    """typed 단순 명령 목록 (M4 판정 표). 못 읽으면 incomplete (원문으로 판정)."""
+    out: list[Command] = []
+    try:
+        pending = [(command, 0)]
+        while pending:
+            cmd, depth = pending.pop(0)
+            if depth > MAX_DEPTH:
+                raise Unparsed("depth")
+            simples, subs = lex(cmd)
+            if any(_dynamic(s) for s in simples):
+                return Parsed(out, True)
+            out += [_command(s) for s in simples]
+            pending += [(sub, depth + 1) for sub in subs]
+    except (Unparsed, RecursionError):
+        return Parsed(out, True)
+    return Parsed(out, any(_dynamic_code(c) for c in out))
 
 
 def executed(command: str, strict: bool = False) -> Executed:

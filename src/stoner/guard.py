@@ -275,6 +275,7 @@ _MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "p
               "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
 FAST_READ = "fast_read"  # allow(기본): 읽기만 하는 명령은 확인 없이 허용 · quiet: stoner 확인만 안 띄움 · off: 예전처럼
 FAST_READ_MODES = ("allow", "quiet", "off")
+EVALUATOR = "guard_evaluator"  # Bash 판정기: legacy(기본) | table (M4 guard_policy)
 
 
 def fast_read_mode(conn) -> str:
@@ -402,36 +403,45 @@ def _spoofs_sender(command: str, session_id: str | None) -> bool:
 def _bash(command: str, cwd: str | None, session_id: str | None = None,
           dispatcher: bool = False) -> tuple[str, str] | None:
     # 메시지 본문·heredoc 글은 실행되지 않으므로 빼고 판정 (그 안의 $(…)·변수는 남음, shellscan.py)
-    ran = shellscan.executed(command)
-    raw, command = command, ran.text
+    hit = bash_rule(command, shellscan.executed(command), cwd, session_id, dispatcher)
+    return (hit[1], hit[2]) if hit else None
+
+
+def bash_rule(raw: str, ran, cwd: str | None, session_id: str | None = None,
+              dispatcher: bool = False) -> tuple[str, str, str] | None:
+    """다른 사람의 요청을 받은 세션의 Bash 규칙: (규칙 키, deny|ask, 이유) 또는 None. raw: 원문, ran: 판정할 글자
+    (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action (M4 판정 표가 같은 규칙을 씀)."""
+    command = ran.text
     if _STONER_UNGUARD.search(command):
-        return DENY, t("보호 표시는 사용자만 풀 수 있음")
+        return "guard.off", DENY, t("보호 표시는 사용자만 풀 수 있음")
     if _spoofs_sender(command, session_id):
-        return DENY, f"{t('발신자 바꾸기')}: {_STONER_SEND.search(command).group(0)} --from·CLAUDE_CODE_SESSION_ID"
+        return "send.sender", DENY, \
+            f"{t('발신자 바꾸기')}: {_STONER_SEND.search(command).group(0)} --from·CLAUDE_CODE_SESSION_ID"
     paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
     if hit := next(((w, label) for w, p in paths if (label := _secret_label(p))), None):
-        return DENY, f"{hit[1]}: {hit[0]}"
+        key = "path.stoner-data" if hit[1] == t("stoner 데이터 읽기·쓰기") else "path.secret"
+        return key, DENY, f"{hit[1]}: {hit[0]}"
     if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
-        return DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
+        return "stoner.records", DENY, f"{t('stoner 데이터 읽기·쓰기')}: {m.group(0).strip()}"
     if m := _SECRET_CMD.search(command):
-        return DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
+        return "secret.command", DENY, f"{t('비밀값 읽기')}: {m.group(0).strip()}"
     # 메시지 본문에만 있는 디코딩은 실행 안 됨 → 실행 글자에 디코딩이 있을 때 원문으로 모양을 봄 (shellscan 은 $(…)·<(…) 를 자리표시로 바꿈)
     if m := _OUTBOUND.search(command):
-        return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+        return "send.outbound", ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
     if (m := _DECODE_RE.search(command)) and _decode_runs(raw):
-        return ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
+        return "send.decoded", ASK, f"{t('외부로 내보내기')}: {m.group(0).strip()}"
     if m := _TERM_INPUT.search(command):
-        return ASK, f"{t('터미널에 입력 넣기')}: {m.group(0).strip()}"
+        return "terminal.input", ASK, f"{t('터미널에 입력 넣기')}: {m.group(0).strip()}"
     if m := _IRREVERSIBLE.search(command):
-        return ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
+        return "change.irreversible", ASK, f"{t('되돌리기 어려운 작업')}: {m.group(0).strip()}"
     if m := _STONER_RUN.search(command):
-        return DENY, f"{t('실행 등록')}: {m.group(0).strip()}"
+        return "stoner.run-request", DENY, f"{t('실행 등록')}: {m.group(0).strip()}"
     if m := _STONER_SETTING.search(ran.command_text):
-        return ASK, f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+        return "stoner.setting", ASK, f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
     if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if instruction_path(p)), None)):
-        return ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
+        return "write.instruction", ASK, f"{t('에이전트 지시·자동 실행 파일 쓰기')}: {hit}"
     if m := _INLINE_CODE.search(command):
-        return ASK, f"{t('인터프리터 한 줄 실행')}: {m.group(0).strip()}"
+        return "code.inline", ASK, f"{t('인터프리터 한 줄 실행')}: {m.group(0).strip()}"
     return None
 
 
@@ -526,6 +536,40 @@ def _listing_only(segment: str) -> bool:
     return bool(_LIST_ONLY.match(rest)) and not re.search(r"[<>`|&]|\$\(", rest)
 
 
+def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
+              principles: Path | None = None) -> tuple[str, str] | None:
+    """모든 세션의 Bash 자기 보호 규칙: (규칙 키, 이유) 또는 None. 판정은 늘 사용자 확인(dispatcher 는 거부).
+    raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action."""
+    command = ran.text
+    # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
+    if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
+        return "self.setting", f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
+    if hit := bug_file_reason(command):
+        return "self.bug-report", f"{t('GitHub 이슈 올리기')}: {hit}"
+    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
+        return "self.records", f"{t('stoner 데이터')}: {m.group(0).strip()}"
+    if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
+        return "self.db-interpreter", f"{t('stoner 데이터')}: stoner.db"
+    if m := _LISTEN_CONTROL.search(command):
+        return "self.listen", f"{t('stoner listen 다시 띄우기·실행 환경 변경')}: {m.group(0).strip()}"
+    if m := _STONER_KEYCHAIN.search(command):
+        return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
+    command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
+    if (bare := _bare_words(command, cwd)) is None:
+        return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
+    if hit := next((w for w, p in paths if _self_data(p)), None):
+        return "self.data-path", f"{t('stoner 데이터')}: {hit}"
+    if _SHELL_WRITE.search(command) and (
+            hit := next((w for w, p in paths if _under(p, store.stoner_home()) and not _reports(p)), None)):
+        return "self.home-write", f"{t('stoner 데이터')}: {hit}"
+    if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if _install_path(p, w, cwd)), None)):
+        return "self.install-write", f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
+    if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
+        return "self.principles-write", f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
+    return None
+
+
 def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool = False,
                  principles: Path | None = None) -> str | None:
     """모든 세션: stoner 데이터·설정·설치 코드·dispatcher 원칙 파일을 건드리면 이유 (사용자 확인), 아니면 None.
@@ -537,35 +581,9 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         command = tool_input.get("command")
         if not isinstance(command, str):
             return None
-        ran = shellscan.executed(command)  # 메시지 본문·heredoc 글 속 낱말로 확인 창을 띄우지 않게
-        command = ran.text
-        # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
-        if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
-            return f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
-        if hit := bug_file_reason(command):
-            return f"{t('GitHub 이슈 올리기')}: {hit}"
-        if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(tool_input["command"].strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
-            return f"{t('stoner 데이터')}: {m.group(0).strip()}"
-        if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
-            return f"{t('stoner 데이터')}: stoner.db"
-        if m := _LISTEN_CONTROL.search(command):
-            return f"{t('stoner listen 다시 띄우기·실행 환경 변경')}: {m.group(0).strip()}"
-        if m := _STONER_KEYCHAIN.search(command):
-            return f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
-        command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-        if (bare := _bare_words(command, cwd)) is None:
-            return f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
-        paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
-        if hit := next((w for w, p in paths if _self_data(p)), None):
-            return f"{t('stoner 데이터')}: {hit}"
-        if _SHELL_WRITE.search(command) and (
-                hit := next((w for w, p in paths if _under(p, store.stoner_home()) and not _reports(p)), None)):
-            return f"{t('stoner 데이터')}: {hit}"
-        if _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if _install_path(p, w, cwd)), None)):
-            return f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
-        if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
-            return f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
-        return None
+        # 메시지 본문·heredoc 글 속 낱말로 확인 창을 띄우지 않게
+        hit = self_rule(command, shellscan.executed(command), cwd, dispatcher, principles)
+        return hit[1] if hit else None
     paths = [(raw, _norm(raw, cwd)) for raw in _tool_paths(tool_input)]
     if (tool in _READ_TOOLS and tool not in _LIST_TOOLS) or tool in _WRITE_TOOLS:
         if hit := next((raw for raw, p in paths if _self_data(p)), None):
@@ -629,6 +647,9 @@ def check(payload: dict) -> str | None:
         work_dirs = None
         relay_only = False
         fast_read = fast_read_mode(conn)
+        # M4 판정 표: 설정 guard_evaluator=table 일 때만 (기본 legacy). Bash 만. 모듈은 그때만 읽음 (hook 호출마다 import 비용)
+        table = tool == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str) \
+            and store.get_setting(conn, EVALUATOR, "legacy").strip() == "table"
         safe_mcp: frozenset[str] = frozenset()
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
@@ -657,13 +678,21 @@ def check(payload: dict) -> str | None:
                     conn.execute("INSERT OR REPLACE INTO guard_pending (session_id, at) VALUES (?, ?)", (sid, now))
     finally:
         conn.close()
-    verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
-    # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
-    # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     cwd_s = cwd if isinstance(cwd, str) else None
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    table_self = None  # 표 판정이 stoner 자기 보호로 걸렸을 때의 이유
+    if table:
+        from stoner import guard_policy
+        provenance = "dispatcher" if dispatcher else "marked" if marked else "unmarked"
+        d = guard_policy.evaluate(command, cwd_s, provenance, session_id, principles)
+        verdict = (d.verdict, d.reason) if d.family == "marked" else None
+        table_self = d.reason if d.family == "self" else None
+    else:
+        verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
+    # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
+    # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())
-    if not verdict and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
+    if not verdict and not table_self and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
             not self_protect(tool, tool_input, cwd_s, dispatcher=True) and \
             (rule := readonly.command((tool_input or {}).get("command"), cwd_s)):
         if fast_read == "quiet":
@@ -681,8 +710,7 @@ def check(payload: dict) -> str | None:
         else:
             reason = t("차단 (다른 사람의 요청을 받은 세션): {what}", what=what) if decision == DENY \
                 else t("사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}", what=what)
-    elif what := self_protect(tool, tool_input, cwd if isinstance(cwd, str) else None, dispatcher,
-                                principles):
+    elif what := (table_self if table else self_protect(tool, tool_input, cwd_s, dispatcher, principles)):
         decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
         data = what.startswith(t("stoner 데이터"))
     elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
