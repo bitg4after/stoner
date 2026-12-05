@@ -43,6 +43,7 @@ _EN = {
     "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
+    "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -376,6 +377,21 @@ def _path_words(command: str) -> list[str]:
     return out
 
 
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
+MAX_BARE_WORDS = 20_000
+
+
+def _bare_words(command: str, cwd: str | None) -> list[str] | None:
+    """`/`·`.`·`~` 없는 낱말 중 작업 폴더에 실제로 있는 것 (`ln -s <db> rl; cat rl` 의 `rl`). lstat 만 하고 내용은 안 읽음.
+    `_path_words` 와 같은 낱말(옵션 값 `--x=이름` 포함)을 봄. 겹친 것을 빼고도 MAX_BARE_WORDS 를 넘으면 None (다 못 찾아봄)."""
+    base = cwd or os.getcwd()
+    names = dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command))
+    bare = [w for w in names if w and "/" not in w and "." not in w and not w.startswith("~")]
+    if len(bare) > MAX_BARE_WORDS:
+        return None
+    return [w for w in bare if os.path.lexists(os.path.join(base, w))]
+
+
 def _spoofs_sender(command: str, session_id: str | None) -> bool:
     if not _STONER_SEND.search(command):
         return False
@@ -537,7 +553,9 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         if m := _STONER_KEYCHAIN.search(command):
             return f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
         command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-        paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
+        if (bare := _bare_words(command, cwd)) is None:
+            return f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+        paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
         if hit := next((w for w, p in paths if _self_data(p)), None):
             return f"{t('stoner 데이터')}: {hit}"
         if _SHELL_WRITE.search(command) and (
