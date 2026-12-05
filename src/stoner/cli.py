@@ -232,6 +232,12 @@ _EN = {
     "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
+    "소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)":
+        "open approvals as each source's selected presentation (legacy or ledger) shows them, and the pre-switch "
+        "comparison (reads the DB only)",
+    "승인 표시 소스 하나를 원장(ledger)이나 기존(legacy)으로 바꿈 (원장 전환은 개수·상태·누락률이 원본과 같을 때만, 권한은 바뀌지 않음)":
+        "show one approval source from the ledger or the legacy tables (switching to the ledger needs equal counts "
+        "and states and no missed events; authority does not change)",
     "handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)":
         "handoff, approval, run and wake health for one local calendar week (reads the DB only)",
     "지난주": "previous week",
@@ -628,6 +634,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--json 은 --explain 과 함께만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
+    verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
@@ -652,7 +659,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
-                                                  tags=args.tag, tag_new=args.tag_new)
+                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
@@ -681,7 +688,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
-                                  tag_new=args.tag_new)
+                                  tag_new=args.tag_new, sender_verified=verified)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
@@ -791,10 +798,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
         when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
-        mark = mailbox.user_mark(conn, m)
+        suffix, original = mailbox.head_marks(conn, m)
         sender = m.sender if m.sender.startswith(mailbox.EXTERNAL_PREFIX) else m.sender[:8]  # 채널 요청은 채널 이름까지
         print(f"#{m.id} {when} [{m.kind}/{m.state}] {status:<4} {mailbox.display_sender(sender)} → {mailbox.display_line(to)}"
-              + (f"{mark[0]}\n{mark[1]}" if mark else ""))
+              + suffix + (f"\n{original}" if original else ""))
         for line in mailbox.metadata_lines(m.ticket_key, m.subject, m.tags):
             print(line)
         for line in _preview(m.body):
@@ -1215,6 +1222,13 @@ def main() -> None:
                      help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
+    ap_sub = ap.add_subparsers(dest="approval_cmd")
+    ap_in = ap_sub.add_parser("inbox", help=t("소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)"))
+    ap_in.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    ap_src = ap_sub.add_parser("source", help=t("승인 표시 소스 하나를 원장(ledger)이나 기존(legacy)으로 바꿈 "
+                                                "(원장 전환은 개수·상태·누락률이 원본과 같을 때만, 권한은 바뀌지 않음)"))
+    ap_src.add_argument("kind", choices=["run", "remote", "operation", "codex"])
+    ap_src.add_argument("mode", choices=["ledger", "legacy"])
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1454,7 +1468,12 @@ def main() -> None:
                    args.out, args.slack, args.view, args.summarize, args.open_)
     elif args.command == "approval":
         from stoner import approval
-        approval.main(args.json)
+        if args.approval_cmd == "inbox":
+            approval.inbox_main(args.json)
+        elif args.approval_cmd == "source":
+            sys.exit(approval.source_main(args.kind, args.mode))
+        else:
+            approval.main(args.json)
     elif args.command == "health":
         from datetime import date
         from stoner import health

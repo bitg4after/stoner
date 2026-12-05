@@ -240,13 +240,21 @@ def codex_approval_wait(conn, sid: str) -> bool:
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
 
 
+def _notice(conn: sqlite3.Connection, sid: str, count: int) -> str:
+    """깨우기 고정 문구. 밀린 메시지 중 확인된 dispatcher 배정 수를 넣음 (모두 배정이면 '참고 정보로만' 대신 배정 문구)."""
+    import time
+    pending = [m for m in mailbox.pending_for(conn, sid, time.time()) if mailbox.wake_eligible(m)]
+    assigned, others = adapters.assignment_counts(conn, sid, pending)
+    return adapters.herdr_notice(sid, count, assigned=min(assigned, count), others=others)
+
+
 def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locate=None) -> list[str]:
     """깨우기 한 번. 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
     tried = []
     if s.agent == "codex":
         # Codex 는 대화들이 데몬 하나를 같이 써서 pid·tty 로 터미널을 못 찾을 수 있음 → 데몬에 큐로 넣음 (턴 중이면 끝난 뒤 실행)
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
-        if adapters.codex_queue(s.session_id, adapters.herdr_notice(s.session_id, count), cwd[0] if cwd else None):
+        if adapters.codex_queue(s.session_id, _notice(conn, s.session_id, count), cwd[0] if cwd else None):
             return [t("codex queue")]
     surface = s.surface
     if alive:
@@ -262,7 +270,7 @@ def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locat
         if surface and adapters.cmux_locate(surface) and cmux_unhibernate(surface):
             tried.append(t("cmux 잠든 탭 깨움"))
         return tried
-    notice = adapters.herdr_notice(s.session_id, count)
+    notice = _notice(conn, s.session_id, count)
     if surface and adapters.cmux_message(surface, notice):
         tried.append(t("cmux 알림"))
     if terminal_on(conn):

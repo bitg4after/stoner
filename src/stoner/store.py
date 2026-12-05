@@ -414,6 +414,12 @@ CREATE TABLE IF NOT EXISTS message_guard (
     peer            TEXT NOT NULL,      -- 원래 요청한 사람 (Slack 사용자 ID)
     PRIMARY KEY (message_id, peer)
 );
+-- 보낸 쪽을 확인하지 못한 메시지: stoner send --from·MCP session 인자의 발신자가 호출한 세션(CLAUDE_CODE_SESSION_ID·
+-- STONER_LAUNCH_ID)과 다르거나 호출 세션을 모름. dispatcher 작업 배정 표시를 붙이지 않음 (문구만, 권한 근거 아님).
+-- 여기 없는 메시지는 확인됐거나 stoner 내부가 보낸 것. Rust stoner-mcp 는 이런 송신을 Python 에 넘김
+CREATE TABLE IF NOT EXISTS message_unverified_sender (
+    message_id      TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS session_guard (
     session_id      TEXT NOT NULL,
     peer            TEXT NOT NULL,
@@ -549,10 +555,11 @@ CREATE TABLE IF NOT EXISTS journal_entry (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_journal_current ON journal_entry(kind, source) WHERE status = 'reviewed';
 -- 승인 읽기 모델 (approval.py, docs/design/m2.md). M2a: user_run·remote_ask 를 같은 상태 어휘로 투영한 표시·감사용 그림자.
+-- M2c: S9 operation_request 도 투영 (이 줄이 스키마 버전을 바꿔 기존 DB 는 한 번 다시 가져옴, origin import).
 -- 이 표를 읽어 실행·응답·허용을 하는 곳은 없음 (권한은 listen 메모리와 원본 행 확인에만). 코드·명령·카드 글은 넣지 않음
 CREATE TABLE IF NOT EXISTS approval (
     id              INTEGER PRIMARY KEY,
-    source_kind     TEXT NOT NULL,      -- run | remote
+    source_kind     TEXT NOT NULL,      -- run | remote | operation | codex
     source_id       TEXT NOT NULL,      -- user_run.id | remote_ask.token (식별자일 뿐 권한 증표 아님)
     subject         TEXT,
     scope           TEXT,               -- 대상 digest
@@ -814,7 +821,8 @@ def _backfill_assignments(conn: sqlite3.Connection) -> None:
 
 
 def _import_approvals(conn: sqlite3.Connection) -> None:
-    """M2a 승인 읽기 모델 가져오기 (approval.sync). 원본 ID 마다 한 번, 다시 돌려도 같음. 그림자라 실패해도 막지 않음."""
+    """승인 읽기 모델 가져오기 (approval.sync, M2a run·remote + M2c operation). 원본 ID 마다 한 번, 다시 돌려도 같음.
+    그림자라 실패해도 막지 않음. origin 이 import 라 M2c 누락률(caught_by_sync)에 세지 않음."""
     from stoner import approval
     conn.execute("SAVEPOINT approval_import")
     try:
