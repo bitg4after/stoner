@@ -673,6 +673,10 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if seen.contains("stoner") || homes.iter().any(|p| seen.contains(&*p.to_string_lossy())) {
         return Err(Fail::Delegate);
     }
+    // M3 범위 반복 승인: push 후보는 세션 표시·허용 행과 상관없이 늘 Python(guard → scope)이 판정. 여기서는 허용하지 않음
+    if push_candidate(payload) {
+        return Err(Fail::Delegate);
+    }
     let conn = db::open()?;
     // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
     if let Some(raw) = db::get_setting(&conn, "dispatcher_principles")? {
@@ -711,6 +715,36 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         Some(()) => Err(Fail::Delegate),
         None => Ok(None),
     }
+}
+
+/// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)
+fn push_candidate(payload: &Map<String, Value>) -> bool {
+    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+        return false;
+    }
+    let Some(cmd) = payload
+        .get("tool_input")
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    word_end(cmd, "git", 0).is_some_and(|end| word_end(cmd, "push", end).is_some())
+}
+
+/// s[from..] 에서 낱말 w 가 처음 나오는 곳의 끝 (앞뒤가 영숫자·밑줄이 아닐 때만)
+fn word_end(s: &str, w: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut start = from;
+    while let Some(off) = s.get(start..)?.find(w) {
+        let (i, j) = (start + off, start + off + w.len());
+        if (i == 0 || !word(b[i - 1])) && (j >= b.len() || !word(b[j])) {
+            return Some(j);
+        }
+        start = i + 1;
+    }
+    None
 }
 
 fn log_error(agent: &str, msg: &str) {

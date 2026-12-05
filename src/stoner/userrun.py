@@ -169,9 +169,12 @@ _EN = {
     "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
         "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
     "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
-    "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)":
+    "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run off (기능 끄기)":
         "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · "
-        "/run cancel <ID> · /run stop (stop the run) · /run off (turn it off)",
+        "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run off (turn it off)",
+    "사용법: /run revoke <범위 ID>": "usage: /run revoke <scope ID>",
+    "🔒 범위 #{id} 거둠": "🔒 revoked scope #{id}",
+    "#{id} 살아 있는 범위 아님": "#{id} is not a live scope",
     "열린 실행 요청 없음": "no open run requests",
     "#{id} {state} · `{path}` · 만료 {at}": "#{id} {state} · `{path}` · expires {at}",
     "승인 대기": "waiting for approval", "알림 준비 중": "being announced", "실행 중": "running",
@@ -1280,6 +1283,13 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
         return Hit(t("🚫 #{id} 취소함", id=ids[0].lstrip("#")) if done else t("#{id} 열린 요청 아님", id=ids[0].lstrip("#")))
     if word == "stop":
         return Hit(stop())
+    if word == "revoke":  # M3 범위 거두기 (줄이는 쪽)
+        from stoner import scope
+        ids = arg.split()[1:]
+        if len(ids) != 1:
+            return Hit(t("사용법: /run revoke <범위 ID>"))
+        done = scope.revoke(ids[0].lstrip("#"), now, conn)
+        return Hit(t("🔒 범위 #{id} 거둠", id=ids[0].lstrip("#")) if done else t("#{id} 살아 있는 범위 아님", id=ids[0].lstrip("#")))
     if word in ("no", "deny"):  # 위험 권한 확인 거부 (runask.py)
         rest = " ".join(arg.split()[1:])
         if not _CODE_RE.fullmatch(rest):
@@ -1292,7 +1302,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
 
 def _usage() -> str:
     return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
-             "/run cancel <ID> · /run stop (실행 중단) · /run off (기능 끄기)")
+             "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run off (기능 끄기)")
 
 
 def _tap(why: str, m: Inbound) -> Hit:
@@ -1447,6 +1457,8 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     n += runask.cancel_all(t("사용자가 채널에서 끔 (/run off)"))
     from stoner import oprequest
     n += oprequest.revoke_all(conn, t("사용자가 채널에서 끔 (/run off)"), now)
+    from stoner import scope
+    n += scope.revoke_all(now, conn)  # M3 범위도 함께 거둠
     _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
     return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
 
@@ -1455,10 +1467,10 @@ def pending_text(conn: sqlite3.Connection) -> str:
     """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
     names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
     rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
-    from stoner import oprequest, runask
+    from stoner import oprequest, runask, scope
     return "\n".join([*(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
                          at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn),
-                      *oprequest.open_lines(conn)]) or t("열린 실행 요청 없음")
+                      *oprequest.open_lines(conn), *scope.lines(time.time())]) or t("열린 실행 요청 없음")
 
 
 def stop() -> str:

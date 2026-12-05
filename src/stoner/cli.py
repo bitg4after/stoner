@@ -11,6 +11,7 @@ from pathlib import Path
 from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import engine_capabilities
+from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
@@ -166,6 +167,16 @@ _EN = {
     "보낸 쪽({sender})이 세션이 아니라 답장 불가": "cannot reply: sender ({sender}) is not a session",
     "세션을 알 수 없음 → --session 또는 --all": "unknown session → use --session or --all",
     "세션을 알 수 없음 → --session": "unknown session → use --session",
+    "범위 반복 승인 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)":
+        "request a scoped repeat approval (created only when a person approves it in the approval conversation)",
+    "이 저장소의 push 하나를 정한 횟수·기한까지 확인 없이 허용해 달라고 요청":
+        "ask to allow one push of this repository without a prompt, a set number of times until a deadline",
+    "횟수 (1~10, 기본 3)": "uses (1..10, default 3)",
+    "기한 (시간, 최대 336, 기본 4)": "deadline in hours (at most 336, default 4)",
+    "요청하는 세션 ID (기본: 지금 세션)": "requesting session ID (default: this session)",
+    "범위 승인 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 범위가 생김 (scope_matching on 일 때만 허용)":
+        "scoped approval request #{id}: the scope is created if the user approves it in the approval conversation "
+        "within 10 minutes (pushes are allowed only with scope_matching on)",
     "전체": "all",
     "확인": "acked",
     "미확인": "unread",
@@ -612,6 +623,23 @@ def _current_session(explicit: str | None) -> str | None:
     return explicit or os.environ.get("CLAUDE_CODE_SESSION_ID")
 
 
+def cmd_scope(args: argparse.Namespace) -> None:
+    """M3: 범위 반복 승인 요청만 (만들기·늘리기는 승인 전용 대화의 사람만, listen 메모리에)."""
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    from stoner import oprequest
+    conn = store.connect()
+    try:
+        rid = oprequest.request_scope(conn, session, os.getcwd(), args.push_command, args.uses, args.hours, time.time())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
+    print(t("범위 승인 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 범위가 생김 (scope_matching on 일 때만 허용)",
+            id=rid))
+
+
 def _tag_new_notice(conn, spec: str | None) -> None:
     if spec:  # 새로 만든 태그 한 줄 알림 (dispatcher 가 사용자 응답에 붙임)
         from stoner import tags
@@ -924,9 +952,11 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED)
+# + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING)
 
 
 def _approve(conn, key: str) -> None:
@@ -1010,7 +1040,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
             else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
-            else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS else t
+            else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
+            else scope_mod.t if key in scope_mod.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -1215,6 +1246,13 @@ def main() -> None:
                      help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
+    scp = sub.add_parser("scope", help=t("범위 반복 승인 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)"))
+    scp_sub = scp.add_subparsers(dest="scope_action", required=True)
+    scr = scp_sub.add_parser("request", help=t("이 저장소의 push 하나를 정한 횟수·기한까지 확인 없이 허용해 달라고 요청"))
+    scr.add_argument("push_command", help="git push --force-with-lease=<ref>:<sha> <remote> <src>:<ref>")
+    scr.add_argument("--uses", type=int, default=3, help=t("횟수 (1~10, 기본 3)"))
+    scr.add_argument("--hours", type=float, default=4.0, help=t("기한 (시간, 최대 336, 기본 4)"))
+    scr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1455,6 +1493,8 @@ def main() -> None:
     elif args.command == "approval":
         from stoner import approval
         approval.main(args.json)
+    elif args.command == "scope":
+        cmd_scope(args)
     elif args.command == "health":
         from datetime import date
         from stoner import health
