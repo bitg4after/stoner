@@ -5,11 +5,32 @@
 - 선언은 '할 수 있다고 알려진 것'일 뿐 지금 살아 있는지·특정 메시지를 받았는지가 아님. 그 둘은 eligible·수신 기록(delivery·ack)으로 따로
 - 선언·미리보기는 권한 근거가 아님 (결정 1: DB 행·어댑터가 말한 상태는 권한을 만들지 않음)
 - explain: 평소 send 가 닿는 실제 수신자(지금 열린 세션)와 세션별 부족한 능력, 요구를 채우는 추천 대상·대안을 보여 줌.
-  메시지를 만들지 않고, 전달(push·codex queue·herdr·cmux)도 부르지 않고, 대기자 칸도 건드리지 않음. 강제(enforcement)는 다음 단계
+  메시지를 만들지 않고, 전달(push·codex queue·herdr·cmux)도 부르지 않고, 대기자 칸도 건드리지 않음.
+- 강제(enforcement): send --require 는 explain 과 같은 판정(verdict)으로 새 배정을 거름. 설정 capability_routing =
+  off | warn(기본: 보내고 경고·dispatcher 알림) | enforce(거절 + 대안). enforce 는 사람이 터미널에서 숫자로 승인한 값일
+  때만 (M4 guard_exception 과 같은 경로), 아니면 warn. 명시 대상(session:)은 capability_routing_explicit=enforce 도
+  승인됐을 때만 거절, 기본은 경고만. 되돌리기(warn·off)는 승인 없이. 이미 보낸 메시지·수동 우편함 전달은 그대로
 """
 import sqlite3
 
-from stoner import adapters, mailbox, store
+from stoner import adapters, i18n, mailbox, store
+
+_EN = {
+    "capability_routing: off | warn(기본: 보내고 경고·dispatcher 알림) | enforce(능력 부족한 새 배정 거절 + 대안, 터미널 승인 필요)":
+        "capability_routing: off | warn (default: send, warn and tell the dispatcher) | enforce (refuse new assignments "
+        "missing a capability and suggest alternatives, needs terminal approval)",
+    "capability_routing_explicit: warn(기본: 명시 대상 session: 은 경고만) | enforce(명시 대상도 거절, 터미널 승인 필요)":
+        "capability_routing_explicit: warn (default: explicit session: targets only get a warning) | enforce (refuse "
+        "them too, needs terminal approval)",
+    "모르는 능력: {name} ({names})": "unknown capability: {name} ({names})",
+    "{target} 에 필요 능력 부족: {caps}": "{target} lacks required capability: {caps}",
+    "대안: {ids}": "alternatives: {ids}",
+    "능력 갖춘 열린 세션 없음 (새 세션은 --to new)": "no open session has it (start one with --to new)",
+    "[능력 경고] {sender} → {address}: {problem} (capability_routing={mode}, 선언 {version}) · {alts}":
+        "[capability warning] {sender} → {address}: {problem} (capability_routing={mode}, declaration {version}) · {alts}",
+    "받을 세션 없음": "no recipient session",
+}
+t = i18n.translator(_EN)
 
 DECLARATION_VERSION = "m8.1"
 
@@ -22,6 +43,77 @@ OPERATIONS = {
     "observe.question": "report",
 }
 CAPABILITIES = tuple(OPERATIONS)
+ALIASES = {"wake": "wake@idle", "resume": "resume@exited", "ask": "ask.present"}  # --require 짧은 이름
+
+
+def normalize(names) -> list[str]:
+    """--require 값을 선언 이름으로 (짧은 이름 허용, 중복 제거). 모르는 이름은 ValueError."""
+    out = []
+    for name in names:
+        full = ALIASES.get(name, name)
+        if full not in OPERATIONS:
+            raise ValueError(t("모르는 능력: {name} ({names})", name=name, names=" · ".join((*CAPABILITIES, *ALIASES))))
+        out.append(full)
+    return list(dict.fromkeys(out))
+
+
+# ---------- 강제 모드 (설정) ----------
+
+MODE = "capability_routing"
+EXPLICIT = "capability_routing_explicit"
+MODES = ("off", "warn", "enforce")
+EXPLICIT_MODES = ("warn", "enforce")
+ENABLING = {MODE: "enforce", EXPLICIT: "enforce"}  # 이 값만 사람이 터미널에서 숫자로 승인해야 쓰임
+SETTINGS = {
+    MODE: ("warn", "capability_routing: off | warn(기본: 보내고 경고·dispatcher 알림) | enforce(능력 부족한 새 배정 거절 + 대안, "
+                   "터미널 승인 필요)"),
+    EXPLICIT: ("warn", "capability_routing_explicit: warn(기본: 명시 대상 session: 은 경고만) | enforce(명시 대상도 거절, "
+                       "터미널 승인 필요)"),
+}
+
+
+def _setting(conn, key: str, allowed: tuple[str, ...]) -> str:
+    value = store.get_setting(conn, key, SETTINGS[key][0]).strip()
+    if value not in allowed:
+        return "warn"
+    if value == ENABLING[key] and not store.command_approved(conn, key, value):
+        return "warn"  # 세션·스크립트가 쓴 enforce 는 쓰이지 않음
+    return value
+
+
+def mode(conn) -> str:
+    return _setting(conn, MODE, MODES)
+
+
+def explicit_mode(conn) -> str:
+    return _setting(conn, EXPLICIT, EXPLICIT_MODES)
+
+
+def verdict(plan: dict, mode_: str, explicit_mode_: str) -> str:
+    """explain 결과에 대한 강제 판정: pass · warn · refuse. 요구 능력이 없거나, 채울 대상이 있거나, 정보성 메시지를
+    수동 우편함으로 받을 수 있거나, 세션 없는 주소면 pass."""
+    if not plan["required"] or plan["next_action"] != "select_capable_session" or mode_ == "off":
+        return "pass"
+    if mode_ == "enforce" and (not plan["explicit"] or explicit_mode_ == "enforce"):
+        return "refuse"
+    return "warn"
+
+
+def problem(plan: dict) -> str:
+    """사람이 읽을 한 줄: 무엇이 부족한지."""
+    who = plan["target"][:8] if plan["target"] else (plan["address"] if plan["recipients"] else t("받을 세션 없음"))
+    return t("{target} 에 필요 능력 부족: {caps}", target=who, caps=", ".join(plan["missing"]) or "-")
+
+
+def alternatives_line(plan: dict) -> str:
+    return (t("대안: {ids}", ids=", ".join(s[:8] for s in plan["alternatives"])) if plan["alternatives"]
+            else t("능력 갖춘 열린 세션 없음 (새 세션은 --to new)"))
+
+
+def dispatcher_notice(plan: dict, sender: str, mode_: str) -> str:
+    return t("[능력 경고] {sender} → {address}: {problem} (capability_routing={mode}, 선언 {version}) · {alts}",
+             sender=sender[:8], address=plan["address"], problem=problem(plan), mode=mode_,
+             version=plan["declaration_version"], alts=alternatives_line(plan))
 
 # 전달 방식별 검증한 어댑터 버전. 근거 테스트가 이 버전의 동작을 고정함
 ADAPTER_VERSIONS = {
@@ -122,8 +214,8 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
             required: list[str], now: float, herdr: dict | None = None, routed_from: str | None = None,
             notice: str | None = None) -> dict:
     """send 미리보기. to_type·to_value 는 via_dispatcher 를 거친 실제 주소, routed_from 은 바뀌기 전 주소(경유일 때).
-    읽기만 함."""
-    required = list(dict.fromkeys(required))
+    읽기만 함. enforcement 는 지금 설정으로 send 가 적용할 판정 (verdict 와 같은 함수)."""
+    required = normalize(required)
     herdr = adapters.herdr_agents() if herdr is None else herdr
     explicit = None
     if to_type == "role":  # send 와 같이 역할을 맡은 세션으로
@@ -162,7 +254,7 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         action = "send_passive"  # 정보성 메시지는 수동 우편함으로도 받을 수 있음 (다음 활동 때 hook-inject·inbox)
     else:
         action = "select_capable_session"
-    return {
+    plan = {
         "explain_only": True,
         "kind": kind,
         "address": f"{to_type}:{to_value}" if to_value else to_type,
@@ -182,4 +274,9 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         "next_action": action,
         # 큐에 들어간 것(accepted·codex queue 성공)은 작업자가 이어 받았다는 확인이 아님 — 수신은 ack 로만
         "receipt": "ack",
+        # 명시 대상(session:, 세션을 맡은 role:) — capability_routing_explicit 로 따로 다룸
+        "explicit": to_type == "session" and bool(to_value),
     }
+    modes = mode(conn), explicit_mode(conn)
+    plan["enforcement"] = {"mode": modes[0], "explicit_mode": modes[1], "verdict": verdict(plan, *modes)}
+    return plan

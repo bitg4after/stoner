@@ -64,8 +64,9 @@ _EN = {
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
     "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
-    "--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)":
-        "--require works only with --explain (enforcing required capabilities comes later)",
+    "--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)":
+        "--require cannot be used with --to new (a session that does not exist yet cannot be checked)",
+    "경고: {problem} · {alts}": "warning: {problem} · {alts}",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
@@ -74,8 +75,10 @@ _EN = {
     "대안: {ids}": "alternatives: {ids}",
     "보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)":
         "preview recipients and engine capabilities without sending (M8 explain-only)",
-    "미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)":
-        "capability to check in the preview (with --explain, repeatable)",
+    "받을 세션에 필요한 능력 (wake·resume·ask 줄임 가능, 여러 번 가능). "
+    "capability_routing 설정에 따라 경고(기본)·거절, --explain 이면 미리보기만":
+        "capability the receiving session needs (short names wake, resume, ask; repeatable). Warns (default) or "
+        "refuses per the capability_routing setting; with --explain only previews",
     "--explain 결과를 JSON 으로": "print the --explain result as JSON",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
@@ -697,8 +700,8 @@ def cmd_send(args: argparse.Namespace) -> None:
     def failed(reason: str) -> SystemExit:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
 
-    if args.require and not args.explain:
-        raise failed(t("--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)"))
+    if args.require and args.to.startswith("new:") and not args.reply:
+        raise failed(t("--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)"))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
@@ -756,8 +759,14 @@ def cmd_send(args: argparse.Namespace) -> None:
     if args.explain:
         _explain_send(conn, args, sender, kind, to_type, to_value, failed)
         return
+    plan = None
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
+        if args.require:  # M8 강제: explain 과 같은 판정. refuse 면 메시지를 만들지 않음
+            plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r)
+            if plan["enforcement"]["verdict"] == "refuse":
+                raise failed(engine_capabilities.problem(plan) + " · " + engine_capabilities.alternatives_line(plan)
+                             + f" (capability_routing={plan['enforcement']['mode']})")
         with conn:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
@@ -765,6 +774,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
+            if plan and plan["enforcement"]["verdict"] == "warn":
+                _capability_warning(conn, plan, sender)
     except ValueError as e:
         from stoner import assignment
         if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
@@ -787,16 +798,31 @@ def cmd_send(args: argparse.Namespace) -> None:
     _push(conn)
 
 
+def _capability_plan(conn, args, sender, kind, to_type, to_value, r) -> dict:
+    """explain 과 강제가 같이 쓰는 판정. r 은 via_dispatcher 결과 (실제 주소)."""
+    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
+    return engine_capabilities.explain(
+        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
+        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
+
+
+def _capability_warning(conn, plan: dict, sender: str) -> None:
+    """warn: 보낸 뒤 경고를 stderr 로, dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분)."""
+    print(t("경고: {problem} · {alts}", problem=engine_capabilities.problem(plan),
+            alts=engine_capabilities.alternatives_line(plan)), file=sys.stderr)
+    disp = mailbox._dispatcher(conn)
+    if disp and store.resolve_session(conn, sender) != disp:
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=time.time(),
+                     body=engine_capabilities.dispatcher_notice(plan, sender, plan["enforcement"]["mode"]))
+
+
 def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
     """M8 explain-only: 평소 send 가 닿을 곳과 요구 능력 충족 여부만 보여 줌. 메시지·전달·대기자 변경 없음."""
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
     except ValueError as e:
         raise failed(str(e))
-    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
-    plan = engine_capabilities.explain(
-        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
-        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
+    plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r)
     if args.json:
         print(json.dumps(plan, ensure_ascii=False))
         return
@@ -1012,20 +1038,25 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
 # + M4 판정 표·일회 예외 켜기 (guard_evaluator=table·guard_exceptions=on 은 승인된 값일 때만, legacy·off 는 그대로)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING)
+# + M8 능력 강제 (capability_routing·capability_routing_explicit=enforce 는 승인된 값일 때만, 아니면 warn)
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
+                 *engine_capabilities.ENABLING)
+# 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
+NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING}
 
 
 def _approve(conn, key: str) -> None:
     """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
     if key not in APPROVED_KEYS:
         raise SystemExit(t("승인할 설정 아님: {key} ({keys})", key=key, keys=" · ".join(APPROVED_KEYS)))
-    if key in exception_mod.APPROVED:  # M4 판정 표·일회 예외: 에이전트 표지 없는 터미널에서 숫자를 따라 칠 때만
+    if key in NUMBER_APPROVED:  # M4 판정 표·일회 예외·M8 강제: 에이전트 표지 없는 터미널에서 숫자를 따라 칠 때만
         value = store.get_setting(conn, key, "")
-        if value != exception_mod.ENABLING[key]:
+        if value != NUMBER_APPROVED[key]:
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
         if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
             raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
@@ -1068,6 +1099,10 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit("guard_evaluator: legacy | table")
             elif args.key == exception_mod.SETTING and args.value not in ("off", "on"):
                 raise SystemExit("guard_exceptions: off | on")
+            elif args.key == engine_capabilities.MODE and args.value not in engine_capabilities.MODES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.MODES)}")
+            elif args.key == engine_capabilities.EXPLICIT and args.value not in engine_capabilities.EXPLICIT_MODES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1078,12 +1113,12 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in exception_mod.APPROVED:
+                if args.key in NUMBER_APPROVED:
                     # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
                     # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
                     # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
                     exception_mod.forget(conn, args.key)
-                    if args.value == exception_mod.ENABLING[args.key]:
+                    if args.value == NUMBER_APPROVED[args.key]:
                         if not exception_mod.approve_at_terminal(conn, args.key, args.value):
                             print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
                 elif args.key in userrun.APPROVED:
@@ -1107,7 +1142,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
             if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
-            if args.key in exception_mod.APPROVED:
+            if args.key in NUMBER_APPROVED:
                 exception_mod.forget(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
@@ -1124,7 +1159,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
             else scope_mod.t if key in scope_mod.SETTINGS \
-            else exception_mod.t if key in exception_mod.SETTINGS else t
+            else exception_mod.t if key in exception_mod.SETTINGS \
+            else engine_capabilities.t if key in engine_capabilities.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -1392,8 +1428,9 @@ def main() -> None:
     send.add_argument("--explain", action="store_true",
                       help=t("보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)"))
     send.add_argument("--require", action="append", default=[], metavar="CAPABILITY",
-                      choices=engine_capabilities.CAPABILITIES,
-                      help=t("미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)"))
+                      choices=(*engine_capabilities.CAPABILITIES, *engine_capabilities.ALIASES),
+                      help=t("받을 세션에 필요한 능력 (wake·resume·ask 줄임 가능, 여러 번 가능). "
+                             "capability_routing 설정에 따라 경고(기본)·거절, --explain 이면 미리보기만"))
     send.add_argument("--json", action="store_true", help=t("--explain 결과를 JSON 으로"))
     rem =sub.add_parser("remote", help=t("권한 확인·질문 원격 해소 (dispatcher 용)"))
     rem_sub = rem.add_subparsers(dest="remote_cmd", required=True)
