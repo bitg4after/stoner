@@ -630,7 +630,17 @@ def test_no_cli_or_message_path_starts_a_run(env, monkeypatch):
     parser = argparse.ArgumentParser()
     userrun.add_parser(parser.add_subparsers(dest="command"), cli._duration)
     choices = parser._subparsers._group_actions[0].choices["run"]._subparsers._group_actions[0].choices
-    assert set(choices) == {"request", "list", "show", "cancel"}
+    assert set(choices) == {"request", "list", "show", "cancel", "profile"}
+    # M7 실행 프로필 하위 명령도 실행을 시작하지 않음 (미리 보기·목록은 읽기, 저장은 터미널에서만, drain 은 프로필 요청 취소뿐)
+    profile_cmds = choices["profile"]._subparsers._group_actions[0].choices
+    assert set(profile_cmds) == {"preview", "save", "list", "drain"}
+    for argv in (["preview"], ["list"], ["drain"], ["save", "p", "--python", sys.executable]):
+        monkeypatch.setattr(sys, "argv", ["stoner", "run", "profile", *argv])
+        try:
+            cli.main()
+        except SystemExit:
+            pass
+        assert row(env, run_id)["state"] == "announced" and ran(env) == 0, argv
     # 우편함 메시지 (세션 → dispatcher·채널·세션) 로 코드를 보내도 아무 일 없음
     with env.conn:
         for to_type, to_value in (("role", "dispatcher"), ("channel", "telegram"), ("session", "agent-1")):
