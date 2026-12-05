@@ -1693,7 +1693,7 @@ def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, 
             continue
         with conn:  # watchdog 이 처음부터 다시 보게
             conn.execute("DELETE FROM watchdog WHERE kind = 'wake' AND ref = ?", (sid,))
-        if watchdog.wake(conn, s, len(_undelivered(conn, sid, now)), is_alive(conn, sid, live)):
+        if watchdog.wake(conn, s, [mid for mid, _ in _undelivered(conn, sid, now)], is_alive(conn, sid, live)):
             done.append(s.name)
     if done:
         send(account.t("밀린 메시지가 있는 세션 깨움: {who}", who=", ".join(done)))

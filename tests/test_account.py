@@ -202,7 +202,7 @@ def test_watchdog_pauses_only_claude_sessions_while_blocked(conn, monkeypatch):
 
 def test_account_watch_wakes_stopped_sessions_with_pending_messages(conn, tmp_path, monkeypatch):
     woken = []
-    monkeypatch.setattr(watchdog, "wake", lambda c, s, n, alive: woken.append((s.session_id, n)) or ["터미널 입력"])
+    monkeypatch.setattr(watchdog, "wake", lambda c, s, ids, alive: woken.append((s.session_id, len(ids))) or ["터미널 입력"])
     session("s1", title="중계")
     session("s2")
     p1, p2 = transcript(tmp_path, "s1"), transcript(tmp_path, "s2")
