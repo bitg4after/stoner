@@ -344,6 +344,32 @@ def test_session_prs_fetches_before_writing(conn):
     assert in_tx == [False, False, False]
 
 
+def test_session_prs_late_stale_fetch_does_not_revert_or_duplicate(conn):
+    """리뷰 #177 ②: 두 sync 가 같은 PR 을 처음 보고, 뒤에 시작한 쪽이 먼저 MERGED 를 씀. 늦게 돌아온 OPEN 결과는
+    상태를 되돌리지 않고 생성 이벤트도 다시 붙이지 않음."""
+    from stoner import sync
+    now = time.time()
+    url = "https://github.com/o/r/pull/7"
+
+    def pr(state, updated):
+        return {"number": 7, "title": "t", "state": state, "baseRefName": "main", "headRefName": "b7",
+                "createdAt": None, "mergedAt": None, "updatedAt": updated}
+
+    with conn:
+        conn.execute("INSERT INTO session_pr VALUES ('s', ?, ?)", (url, now))
+    other = store.connect()
+
+    def slow_fetch(u):  # 조회하는 동안 다른 sync 가 더 새 결과를 저장
+        with other:
+            sync.session_prs(other, now, lambda _: pr("MERGED", "2026-12-06T02:00:00Z"))
+        return pr("OPEN", "2026-12-06T01:00:00Z")
+
+    with conn:
+        sync.session_prs(conn, now, slow_fetch)
+    assert conn.execute("SELECT state FROM pull_request WHERE url = ?", (url,)).fetchone()[0] == "MERGED"
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = 'pr_opened'").fetchone()[0] == 1
+
+
 # ---------- 묶음(목표·태그·에픽)과 지금 상태(할 일표 우선) ----------
 
 DAY = 86400

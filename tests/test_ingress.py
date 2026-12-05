@@ -2224,12 +2224,83 @@ def test_listen_receive_loop_survives_db_locked(conn, monkeypatch):
 
     monkeypatch.setattr(ingress, "step", step)
     monkeypatch.setattr(ingress, "keep_awake", lambda: None)
-    monkeypatch.setattr(ingress, "_manage_loop", lambda *a: None)
+    monkeypatch.setattr(ingress, "_manage_loop", lambda channel, stop, wake: stop.wait())
+    _quiet_listener(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        ingress._run_listener(conn, "telegram", once=False)
+    assert len(calls) == 2
+
+
+def _quiet_listener(monkeypatch):
+    monkeypatch.setattr(ingress, "keep_awake", lambda: None)
     monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
     from stoner import channels, guard_exception, scope
     monkeypatch.setattr(channels, "get", lambda name, c: object())
     monkeypatch.setattr(scope, "serve", lambda stop, log: None)
     monkeypatch.setattr(guard_exception, "serve", lambda stop, log: None)
-    with pytest.raises(KeyboardInterrupt):
+
+
+def test_locked_mid_batch_keeps_every_reply(conn, monkeypatch):
+    """배치 중간 잠김(리뷰 #177 ③④): 앞 말은 커밋되고 뒤 말만 실패해도, 다시 받기 없이 같은 배치를 다시 적재해
+    두 말의 확인 답장이 모두 나감. FakeChannel 은 Slack 소켓처럼 꺼낸 말을 다시 주지 않음."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.extend([msg(1, "/memo 첫 메모"), msg(2, "/memo 둘째 메모")])
+    real_route, failed = ingress.route, []
+
+    def route(c, m, now):
+        if m.external_id == "55:2" and not failed:
+            failed.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real_route(c, m, now)
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    done = ingress.step(conn, ch, 0, log=lambda *_: None)
+    assert failed and [m.external_id for m, _ in done] == ["55:1", "55:2"]
+    assert conn.execute("SELECT COUNT(*) FROM memo").fetchone()[0] == 2
+    assert [ext for _, _, ext in ch.sent] == ["55:1", "55:2"]  # 앞 회차에 커밋된 첫 메모의 답장도 나감
+    assert ingress.get_cursor(conn, "telegram") == "2"
+
+
+def test_reply_record_locked_does_not_drop_later_replies(conn, monkeypatch):
+    """회신 단계에서 한 말의 기록 쓰기가 잠기면 그 말만 기록을 건너뛰고 나머지 말의 회신은 보냄."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.extend([msg(1, "/memo 첫 메모"), msg(2, "/memo 둘째 메모")])
+    got, cursor = ch.receive(None, 0)
+    done = ingress.ingest(conn, got, cursor, ch.name, 100.0)
+    real = ingress._reply_each
+
+    def each(c, items, log=None, conn=None):
+        if items[0][0].external_id == "55:1":
+            raise sqlite3.OperationalError("database is locked")
+        return real(c, items, log, conn)
+
+    monkeypatch.setattr(ingress, "_reply_each", each)
+    logs = []
+    ingress._reply_direct(ch, done, log=logs.append, conn=conn)
+    assert [ext for _, _, ext in ch.sent] == ["55:2"] and logs
+
+
+def test_listener_exits_when_manage_thread_dies(conn, monkeypatch):
+    """관리 스레드가 죽으면(시작 연결 재시도 소진 등, 리뷰 #177 ⑤) 받기만 계속하지 않고 listen 을 끝냄 → launchd 재시작."""
+    import sqlite3
+
+    def manage(channel, stop, wake):
+        raise sqlite3.OperationalError("database is locked")
+
+    steps, real_sleep = [], time.sleep
+
+    def step(c, ch, timeout):
+        steps.append(1)
+        if len(steps) > 200:
+            raise KeyboardInterrupt  # 고치기 전: 관리 스레드 없이 받기만 계속함
+        real_sleep(0.01)
+
+    monkeypatch.setattr(ingress, "_manage_loop", manage)
+    monkeypatch.setattr(ingress, "step", step)
+    _quiet_listener(monkeypatch)
+    monkeypatch.setattr(ingress.threading, "excepthook", lambda args: None)
+    with pytest.raises(SystemExit):
         ingress._run_listener(conn, "telegram", once=False)
-    assert len(calls) == 2

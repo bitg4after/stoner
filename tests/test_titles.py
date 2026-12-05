@@ -168,3 +168,28 @@ def test_refresh_reads_transcripts_outside_write_lock(tmp_path, monkeypatch):
     in_tx.clear()
     titles.refresh_all(conn)
     assert in_tx and not any(in_tx)
+
+
+def test_refresh_keeps_title_written_while_reading(tmp_path, monkeypatch):
+    """리뷰 #177 ①: 대화 기록을 읽는 동안 다른 연결이 쓴 제목을 옛 파일 제목으로 덮어쓰지 않음 (refresh·refresh_all)."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                     "VALUES ('a', 'claude', 1, 1, NULL), ('b', 'claude', 1, 1, '옛 제목')")
+    other = store.connect()
+
+    def fake(sid, agent, work):
+        if sid == "b":  # 두 번째 세션을 읽는 동안 다른 연결이 두 세션 제목을 바꿈
+            with other:
+                other.execute("UPDATE agent_session SET title = '새 제목 ' || session_id")
+        return "파일 제목", None
+
+    monkeypatch.setattr(titles, "_title_for", fake)
+    titles.refresh_all(conn)
+    conn.commit()
+    assert conn.execute("SELECT title FROM agent_session WHERE session_id = 'a'").fetchone()[0] == "새 제목 a"
+    with conn:
+        conn.execute("UPDATE agent_session SET title = '옛 제목'")
+    titles.refresh(conn)
+    assert dict(conn.execute("SELECT session_id, title FROM agent_session")) == {"a": "새 제목 a", "b": "새 제목 b"}

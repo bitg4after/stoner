@@ -137,11 +137,15 @@ def refresh(conn) -> None:
     # 대화 기록 읽기(glob·끝부분 2MB·때로 수백 MB 전체)는 쓰기 트랜잭션 밖에서 먼저 함. 첫 UPDATE 뒤에 읽으면 그동안
     # 쓰기 잠금을 쥐고 있어 다른 프로세스(listen·send·ack)가 busy_timeout 을 넘겨 'database is locked' 로 죽음 (2026-12-06)
     found = [(sid, old, *_title_for(sid, agent, work)) for sid, agent, old in rows]
+    # 읽는 동안 다른 연결이 제목을 바꾸거나 세션을 합쳤을 수 있음 → 쓸 때 조회 당시 값 그대로인지 다시 확인 (덮어쓰지 않게)
     with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         for sid, old, title, successor in found:
             if title and title != old:
-                conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, sid))
-            if successor:
+                conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ? AND title IS ? AND ended_at IS NULL",
+                             (title, sid, old))
+            if successor and _unmerged(conn, sid):
                 store.merge_session(conn, sid, successor[0], successor[1])
         store.fix_continued_dispatcher_records(conn)  # 예전 merge 가 옛 ID 에 남긴 기록
         tasks.backfill_handoffs(conn, time.time())  # 그동안 dispatcher 를 못 알아봐 빠진 할 일 줄 (한 번만)
@@ -154,7 +158,14 @@ def refresh_all(conn) -> None:
     work = _work_titles(conn)
     found = [(sid, old, *_title_for(sid, agent, work)) for sid, agent, old in rows]  # 파일 읽기는 쓰기 전에 (refresh 와 같은 이유)
     for sid, old, title, successor in found:
-        if title and not old:
-            conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ?", (title, sid))
-        if successor:
+        if title and not old:  # 읽는 동안 다른 연결이 채운 제목은 덮어쓰지 않음 (쓸 때 여전히 비었는지 확인)
+            conn.execute("UPDATE agent_session SET title = ? WHERE session_id = ? AND (title IS NULL OR title = '')",
+                         (title, sid))
+        if successor and _unmerged(conn, sid):
             store.merge_session(conn, sid, successor[0], successor[1])
+
+
+def _unmerged(conn, sid: str) -> bool:
+    """아직 다른 세션으로 합쳐지지 않았음 (읽는 동안 다른 연결이 합쳤으면 다시 합치지 않음)."""
+    row = conn.execute("SELECT continued_in FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    return bool(row) and row[0] is None

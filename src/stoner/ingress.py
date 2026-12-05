@@ -109,6 +109,9 @@ _EN = {
     "DB 잠김 → {sec}초 뒤 다시: {what}": "database locked → retrying {what} in {sec}s",
     "DB 잠김 → {sec}초 뒤 다시 받음: {err}": "database locked → receiving again in {sec}s: {err}",
     "끝낼 때 알림 정리 실패: {err}": "could not clear notices on exit: {err}",
+    "DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}": "database locked → storing the {n} received item(s) again in {sec}s: {err}",
+    "회신 기록 실패(DB 잠김): {ext} {err}": "could not record the reply (database locked): {ext} {err}",
+    "관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)": "manage thread stopped → listen exits (launchd restarts it)",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
     "받음: {channel} {ext} → {status} {ref}": "received: {channel} {ext} → {status} {ref}",
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
@@ -787,9 +790,11 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
 
 
 def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
-           now: float) -> list[tuple[Inbound, Routed]]:
-    """받은 말을 기록·분류하고 커서를 저장. 이미 받은 것(channel, external_id)은 건너뜀 → 몇 번을 다시 받아도 같은 결과."""
-    done = []
+           now: float, done: list[tuple[Inbound, Routed]] | None = None) -> list[tuple[Inbound, Routed]]:
+    """받은 말을 기록·분류하고 커서를 저장. 이미 받은 것(channel, external_id)은 건너뜀 → 몇 번을 다시 받아도 같은 결과.
+    done: 같은 배치를 잠김 뒤 다시 적재할 때 넘김. 앞 회차에 커밋된 말의 결과(회신)가 여기 남아 있어야 함 —
+    다시 적재하면 그 말은 이미 받은 것으로 건너뛰어 결과가 새로 생기지 않기 때문."""
+    done = [] if done is None else done
     for m in items:
         with conn:
             if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?",
@@ -1799,6 +1804,21 @@ def sync_reactions(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
 
 def _reply_direct(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                   conn: sqlite3.Connection | None = None) -> None:
+    """받은 말마다 회신. 한 말의 기록 쓰기(버튼 글·반응 기록)가 잠김으로 실패해도 나머지 말의 회신은 보냄
+    (회신 목록은 메모리에만 있어 여기서 끊기면 다시 받아도 되살릴 수 없음)."""
+    for item in done:
+        try:
+            _reply_each(ch, [item], log, conn)
+        except sqlite3.OperationalError as e:
+            if not _locked(e):
+                raise
+            if conn is not None and conn.in_transaction:
+                conn.rollback()
+            log(t("회신 기록 실패(DB 잠김): {ext} {err}", ext=item[0].external_id, err=e))
+
+
+def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
+                conn: sqlite3.Connection | None = None) -> None:
     for m, r in done:
         if r.status == "rejected":
             log(t("거부: {channel} user {uid} ({name}) {kind}", channel=m.channel, uid=m.author_id,
@@ -1859,7 +1879,7 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
     """받기 한 회차."""
     cursor = get_cursor(conn, ch.name)
     items, new_cursor = ch.receive(cursor, timeout)
-    done = ingest(conn, items, new_cursor, ch.name, time.time())
+    done = _ingest_held(conn, items, new_cursor, ch.name, log)
     from stoner import userrun
     try:
         _reply_direct(ch, done, log, conn)
@@ -1869,15 +1889,40 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
 
 
 LISTEN_DB_TIMEOUT = 15  # listen 의 잠금 대기(초). 기본 3초는 다른 프로세스의 긴 쓰기에 걸려 시작·회차가 죽음
-LOCKED_RETRY_SEC = 120  # 시작 단계의 잠김 재시도 상한. 넘으면 예외를 그대로 냄 (launchd 가 다시 띄움)
+# 시작 단계의 잠김 재시도 예산(초). 새 시도를 시작할 수 있는 시간이지 전체 상한이 아님: 예산 안에 시작한 마지막 시도가
+# 자기 잠금 대기(LISTEN_DB_TIMEOUT)만큼 더 걸릴 수 있어, 계속 잠기면 마지막 예외는 최대 약 120 + 15초 뒤에 나옴
+# (매 시도 15초 대기 모의 시계로 130.5초). 그 뒤 예외는 그대로 냄 (launchd 가 다시 띄움)
+LOCKED_RETRY_SEC = 120
+INGEST_RETRY_MAX_DELAY = 30
 
 
 def _locked(e: BaseException) -> bool:
     return isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e))
 
 
+def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, channel: str,
+                 log=_log) -> list[tuple[Inbound, Routed]]:
+    """받은 배치를 적재. 잠기면 같은 배치를 메모리에 쥔 채 기다렸다 다시 적재함 (잠김이 풀릴 때까지).
+    다시 받기로 되살릴 수 없음: Slack 소켓은 꺼낸 이벤트를 다시 주지 않고, Telegram 은 다시 주더라도 앞 회차에 커밋된
+    말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김."""
+    done: list[tuple[Inbound, Routed]] = []
+    delay = 0.5
+    while True:
+        try:
+            return ingest(conn, items, cursor, channel, time.time(), done)
+        except sqlite3.OperationalError as e:
+            if not _locked(e):
+                raise
+            if conn.in_transaction:
+                conn.rollback()
+            log(t("DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}", sec=delay, n=len(items), err=e))
+            time.sleep(delay)
+            delay = min(delay * 2, INGEST_RETRY_MAX_DELAY)
+
+
 def _retry_locked(fn, what: str, limit: float = LOCKED_RETRY_SEC, log=None):
-    """잠김(database is locked)이면 기다렸다 다시 함. 다른 프로세스가 쓰기를 오래 쥐어도 listen 이 죽지 않게 (2026-12-06)."""
+    """잠김(database is locked)이면 기다렸다 다시 함. 다른 프로세스가 쓰기를 오래 쥐어도 listen 이 죽지 않게 (2026-12-06).
+    limit 은 새 시도를 시작하는 예산 — 마지막 시도가 그 연결의 busy_timeout 만큼 더 걸릴 수 있음 (LOCKED_RETRY_SEC 참고)."""
     log = log or _log
     deadline = time.monotonic() + limit
     delay = 0.5
@@ -2040,6 +2085,11 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         scopes.start()
         exceptions.start()
         while True:
+            if not worker.is_alive():
+                # 관리 스레드(회신 발송·정기 관리)가 시작 연결 재시도를 다 쓰고 죽음: 받기만 계속하면 회신이 멈춘 채
+                # 살아 있는 것처럼 보임 → listen 을 통째로 끝내 감독자(launchd)가 다시 띄우게 함
+                _log(t("관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)"))
+                raise SystemExit(1)
             try:
                 if step(conn, ch, POLL_TIMEOUT):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
@@ -2051,8 +2101,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
             except sqlite3.OperationalError as e:
-                # 다른 프로세스가 쓰기를 오래 쥠: 죽지 말고 다시 받음. ingest 는 받은 말마다 한 번만 기록하고 커서는
-                # 마지막에 저장하므로 같은 말을 다시 받아도 결과가 같음
+                # 받기 전(커서 읽기)에 잠김: 아직 꺼낸 말이 없으니 다시 받으면 됨. 받은 뒤 적재의 잠김은
+                # _ingest_held 가, 회신 기록의 잠김은 _reply_direct 가 그 자리에서 처리함 (다시 받기로 되살릴 수 없어서)
                 if not _locked(e):
                     raise
                 if conn.in_transaction:
