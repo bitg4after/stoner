@@ -649,8 +649,152 @@ const CHAIN: &str = "WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION \
      SELECT a.continued_in, c.depth + 1 FROM agent_session a JOIN chain c ON a.session_id = c.id \
      WHERE a.continued_in IS NOT NULL AND c.depth < 64)";
 
+/// guard._words 의 낱말 (shlex posix, punctuation_chars=";&|<>()") 을 넉넉하게: 따옴표·이스케이프를 푼 낱말과
+/// 공백으로만 자른 낱말(shlex 가 실패하면 Python 이 쓰는 것)을 모두, 백틱으로 한 번 더 자른 조각도 넣음.
+/// Python 보다 낱말이 많으면 Python 으로 더 넘길 뿐이라 판정은 안 바뀜
+fn shell_words(command: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut word = false;
+    let mut chars = command.chars().peekable();
+    fn flush(cur: &mut String, word: &mut bool, out: &mut Vec<String>) {
+        if *word {
+            out.push(std::mem::take(cur));
+        }
+        *word = false;
+    }
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => flush(&mut cur, &mut word, &mut out),
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' => flush(&mut cur, &mut word, &mut out),
+            '\'' => {
+                word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' if matches!(chars.peek(), Some('"' | '\\')) => {
+                            if let Some(n) = chars.next() {
+                                cur.push(n);
+                            }
+                        }
+                        q => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                word = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c => {
+                word = true;
+                cur.push(c);
+            }
+        }
+    }
+    flush(&mut cur, &mut word, &mut out);
+    out.extend(command.split_whitespace().map(String::from));
+    let pieces: Vec<String> = out
+        .iter()
+        .filter(|w| w.contains('`'))
+        .flat_map(|w| w.split('`').map(String::from).collect::<Vec<_>>())
+        .collect();
+    out.extend(pieces);
+    out
+}
+
+/// guard._path_words 와 같은 거름 (옵션 값 `--x=경로` 포함)
+fn path_words(command: &str) -> Vec<String> {
+    shell_words(command)
+        .into_iter()
+        .map(|w| match w.split_once('=') {
+            Some((_, v)) if w.starts_with('-') => v.to_string(),
+            _ => w,
+        })
+        .filter(|w| {
+            !w.is_empty() && !w.starts_with('-') && (w.contains('/') || w.contains('.') || w.starts_with('~'))
+        })
+        .collect()
+}
+
+/// os.path.realpath(strict=False) 처럼: 있는 앞부분의 심볼릭 링크를 풀고 `..` 은 푼 경로에서 뺌. 파일 내용은 읽지 않음
+/// (lstat·readlink 만). 링크를 못 읽거나 너무 깊으면 None
+fn realpath(path: &str) -> Option<String> {
+    fn walk(path: &str, base: &mut Vec<String>, depth: &mut u32) -> Option<()> {
+        if path.starts_with('/') {
+            base.clear();
+        }
+        for comp in path.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    base.pop();
+                }
+                name => {
+                    let mut next = base.clone();
+                    next.push(name.to_string());
+                    let s = format!("/{}", next.join("/"));
+                    match std::fs::symlink_metadata(&s) {
+                        Ok(m) if m.file_type().is_symlink() => {
+                            *depth += 1;
+                            if *depth > 40 {
+                                return None;
+                            }
+                            let target = std::fs::read_link(&s).ok()?;
+                            walk(target.to_str()?, base, depth)?;
+                        }
+                        _ => *base = next,
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+    let mut base = Vec::new();
+    walk(path, &mut base, &mut 0)?;
+    Some(format!("/{}", base.join("/")))
+}
+
+/// guard._norm 의 경로들: `$HOME`·`~` 를 펴고 cwd 에 붙여 링크를 푼 것. Bash 는 명령 속 경로 낱말(guard._path_words),
+/// 다른 도구는 file_path·notebook_path·path (guard._tool_paths). 하나라도 못 풀면 None (보수적으로 Python 에 넘김)
+fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>> {
+    let Some(Value::Object(ti)) = payload.get("tool_input") else {
+        return Some(Vec::new());
+    };
+    let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
+        (Some("Bash"), Some(Value::String(c))) => path_words(c),
+        _ => ["file_path", "notebook_path", "path"]
+            .iter()
+            .filter_map(|k| ti.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(String::from)
+            .collect(),
+    };
+    let home = py::home();
+    raw.iter()
+        .map(|w| {
+            let w = py::expanduser(&w.replace("${HOME}", &home).replace("$HOME", &home));
+            let mut abs = if w.starts_with('/') { w } else { format!("{cwd}/{w}") };
+            if !abs.starts_with('/') {
+                abs = format!("{}/{abs}", std::env::current_dir().ok()?.to_str()?);
+            }
+            realpath(&abs)
+        })
+        .collect()
+}
+
 /// PreToolUse 는 도구 호출마다 동기로 돌아서 여기서는 표시(session_guard)만 봄. 표시가 붙은 세션과, 도구 입력에 stoner
 /// 글자·데이터 폴더·설정된 dispatcher 원칙 파일 이름이 적힌 호출(모든 세션의 stoner 자기 보호, guard.self_protect),
+/// 심볼릭 링크·상대 경로를 풀면 데이터 폴더·stoner 경로가 되는 호출(guard._norm 과 같게),
 /// 사용자가 준 '같은 종류 허용'이 살아 있는 세션(grant.py)만 Python(guard.py)이 판정함.
 /// 아무것도 쓰지 않음 (기록은 PostToolUse)
 fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
@@ -672,6 +816,25 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     let homes = [db::stoner_home(), db::data_dir(), db::db_path()];
     if seen.contains("stoner") || homes.iter().any(|p| seen.contains(&*p.to_string_lossy())) {
         return Err(Fail::Delegate);
+    }
+    // 심볼릭 링크·상대 경로로 데이터 폴더를 가리키는 호출 (guard.self_protect 는 경로를 풀어서 판정함 — guard._norm).
+    // cwd 가 없으면 Python 처럼 hook 프로세스의 현재 폴더 기준
+    let cwd = match payload.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(c) => c.to_string(),
+        None => std::env::current_dir().map_err(|_| Fail::Delegate)?.to_string_lossy().into_owned(),
+    };
+    let resolved = resolved_paths(payload, &cwd).ok_or(Fail::Delegate)?;
+    let bases: Vec<String> = homes
+        .iter()
+        .filter_map(|p| realpath(&p.to_string_lossy()))
+        .filter(|b| b != "/")
+        .collect();
+    for p in &resolved {
+        if p.contains("stoner") || bases.iter().any(|b| p.starts_with(b.as_str())) {
+            return Err(Fail::Delegate);
+        }
+        seen.push('\n');
+        seen.push_str(p);
     }
     let conn = db::open()?;
     // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
@@ -906,4 +1069,34 @@ fn main() {
         Ok(Err(Fail::Log(msg))) => log_error(agent, &msg),
     }
     exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_words_cover_python_words() {
+        let words = path_words(r#"ls && cat "a b/c.db" | head; echo $(cat ../x/db) `cat y/z` --out=o/p -q ~ x"#);
+        for w in ["a b/c.db", "../x/db", "y/z", "o/p", "~"] {
+            assert!(words.iter().any(|x| x == w), "{w} not in {words:?}");
+        }
+        assert!(!words.iter().any(|x| x == "x" || x == "-q" || x == "ls"));
+    }
+
+    #[test]
+    fn realpath_follows_links_like_python() {
+        let tmp = std::env::temp_dir().join(format!("hook-realpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("a/data")).unwrap();
+        std::os::unix::fs::symlink("a/data", tmp.join("ln")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("loop"), tmp.join("loop")).unwrap();
+        let root = realpath(&tmp.to_string_lossy()).unwrap();
+        let t = tmp.to_string_lossy();
+        assert_eq!(realpath(&format!("{t}/ln/db")), Some(format!("{root}/a/data/db")));
+        assert_eq!(realpath(&format!("{t}/a/../ln/./x/../db")), Some(format!("{root}/a/data/db")));
+        assert_eq!(realpath(&format!("{t}/missing/../a")), Some(format!("{root}/a")));
+        assert_eq!(realpath(&format!("{t}/loop/x")), None);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }
