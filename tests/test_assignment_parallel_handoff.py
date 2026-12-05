@@ -12,7 +12,7 @@ from a live session needs an explicit dispatcher intent (see .brief/stoner-m1c-r
 """
 from stoner import mailbox, tasks
 from tests.test_assignment_fencing_cli import (  # noqa: F401
-    DISP, NOW, OTHER, WORK, active, board, channel_request, conn, replies_from, run,
+    DISP, NOW, OTHER, WORK, active, board, channel_request, conn, replies_from, run, trust_dispatcher,
 )
 
 
@@ -62,6 +62,7 @@ def test_explicit_reassign_takes_the_task_from_a_live_worker(conn, monkeypatch, 
     src = channel_request(conn)
     first = cite(conn, src, WORK, "release script", NOW - 500)
     assert run(monkeypatch, capsys, WORK, "ack", first, "--state", "accepted")[0] == 0
+    trust_dispatcher(conn)
     code, out = run(monkeypatch, capsys, DISP, "send", "--to", f"session:{OTHER}", "--kind", "handoff",
                     "--ref", f"#{src}", "--subject", "release script", "--reassign", "take over")
     assert code == 0, out
@@ -76,6 +77,7 @@ def test_mcp_reassign_takes_the_task_from_a_live_worker(conn, monkeypatch, capsy
     src = channel_request(conn)
     first = cite(conn, src, WORK, "release script", NOW - 500)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", DISP)
+    trust_dispatcher(conn)
     out = mcp_server.call("send", {"to": f"session:{OTHER}", "kind": "handoff", "body": "take over",
                                    "refs": [f"#{src}"], "reassign": True, "session": DISP})
     second = next(w for w in out.replace(":", " ").split() if conn.execute(

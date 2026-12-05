@@ -337,10 +337,12 @@ _EN = {
     "맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'":
         "when no tag fits, create one and attach it (handoff only, dispatcher or terminal): 'name=description'",
     "--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
-    "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄":
+    "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
+    "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)":
         "take over the request row of the user message cited with --ref even though another session still holds it "
         "live (that session's replies and completion are then held or refused). Without it, other work citing the "
-        "same message gets a row of its own",
+        "same message gets a row of its own. Only from the current dispatcher session, to one session:<id> "
+        "(not with --to new outside the work root)",
     "작업·할 일 태그. 인자 없이 태그 목록, add/rm 붙이기·떼기, def/show 정의·보기, rename/merge/retire 되돌리기":
         "work and request tags. No args lists tags; add/rm attach or detach, def/show define or view, rename/merge/retire undo",
     "add/rm: 태그 이름들 · def: 이름 설명… · rename/merge: 옛 이름 새 이름":
@@ -701,7 +703,9 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   reassign=args.reassign)
             except ValueError as e:
                 note = ""
-                if isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
+                if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
+                    note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
@@ -1311,7 +1315,8 @@ def main() -> None:
     send.add_argument("--ref", action="append", default=[])
     send.add_argument("--reassign", action="store_true",
                       help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
-                             "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄"))
+                             "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
+                             "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로

@@ -36,6 +36,9 @@ def channel_request(conn, text="stoner 할 일표 만들어줘\n자세한 설명
 
 
 def handoff(conn, source, to=WORK, sender=DISP, subject="할 일표", now=NOW - 500, reassign=False) -> str:
+    if reassign:
+        from tests.test_assignment_fencing_cli import trust_dispatcher
+        trust_dispatcher(conn, sender)
     with conn:
         return mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=to, body="요약 지시",
                             now=now, subject=subject, refs=[f"#{source}"], reassign=reassign)

@@ -275,7 +275,8 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         title_origin = "subject" if subject else "auto"
         row = conn.execute("SELECT id, title, title_origin, owner FROM task WHERE source_id = ?", (source_id,)).fetchone()
         from stoner import assignment
-        if row and not reassign and assignment.held_live_by_other(conn, row[0], owner):
+        # reassign 은 mailbox.check_reassign 을 지난 것 (현재 dispatcher·받는 세션 하나). 받는 세션이 없으면 넘겨받지 않음
+        if row and not (reassign and owner) and assignment.held_live_by_other(conn, row[0], owner, now):
             # 같은 사용자 원문(승인)을 근거로 단 다른 일: 살아 있는 배정을 뺏지 않고 따로 한 줄 (넘겨받기는 --reassign)
             add(conn, subject or _one_line(body, TITLE_MAX), now, owner=owner, handoff_id=msg_id, channel=channel,
                 title_origin="subject" if subject else "auto")

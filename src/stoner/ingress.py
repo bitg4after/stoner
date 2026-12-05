@@ -1335,7 +1335,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                     raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음"))
             msg_id = mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=sid, body=body, now=now,
                                   subject=subject, ticket_key=ticket_key, refs=refs, priority=priority, tags=tags,
-                                  tag_new=tag_new, sender_verified=sender_verified, reassign=reassign)
+                                  tag_new=tag_new, sender_verified=sender_verified, reassign=reassign,
+                                  new_session=True)
             if request:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])

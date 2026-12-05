@@ -252,10 +252,12 @@ def latest(conn: sqlite3.Connection, task_id: int) -> tuple[int, str, str | None
                         "ORDER BY epoch DESC LIMIT 1", (task_id,)).fetchone()
 
 
-def held_live_by_other(conn: sqlite3.Connection, task_id: int, recipient: str | None) -> str | None:
+def held_live_by_other(conn: sqlite3.Connection, task_id: int, recipient: str | None, now: float) -> str | None:
     """The session holding the task's active assignment, when that is not `recipient` and the hold is live:
     lease not expired and the session not known to have ended (ended_at, or a dead pid for a non-Codex agent,
-    as on the task board). None when a new handoff may take the task over without an explicit reassign."""
+    as on the task board). A worker stoner launched (`send --to new`) that has not reached its first SessionStart
+    holds it too, until its tab is closed or, for Codex, its launch reservation runs out unclaimed (a failed launch).
+    None when a new handoff may take the task over without an explicit reassign."""
     from stoner import store
     last = latest(conn, task_id)
     if not last or last[3] is not None:
@@ -264,9 +266,21 @@ def held_live_by_other(conn: sqlite3.Connection, task_id: int, recipient: str | 
     if (recipient and holder == store.resolve_session(conn, recipient)) or _expired(conn, task_id, last[0]):
         return None
     row = conn.execute("SELECT ended_at, pid, agent FROM agent_session WHERE session_id = ?", (holder,)).fetchone()
-    if not row or row[0] is not None or (row[2] != "codex" and row[1] and not store._alive(row[1])):
+    if not row:
+        return holder if _launching(conn, holder, now) else None
+    if row[0] is not None or (row[2] != "codex" and row[1] and not store._alive(row[1])):
         return None
     return holder
+
+
+def _launching(conn, session_id: str, now: float) -> bool:
+    """A session stoner launched (spawned_work, tab not closed) that has no SessionStart yet. A Codex launch whose
+    reservation (codex_launch) expired was never claimed by a Codex session: it failed."""
+    reservation = conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (session_id,)).fetchone()
+    if reservation and reservation[0] < now:
+        return False
+    return conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ? AND closed_at IS NULL",
+                        (session_id,)).fetchone() is not None
 
 
 def _end(conn, task_id: int, now: float, reason: str) -> None:

@@ -114,6 +114,9 @@ def channel_request(conn, text="fix the release script", now=NOW - 600) -> str:
 
 
 def handoff(conn, source, to=WORK, now=NOW - 500, reassign=False) -> str:
+    if reassign:
+        from tests.test_assignment_fencing_cli import trust_dispatcher
+        trust_dispatcher(conn, DISP)
     with conn:
         return mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=to, body="do it",
                             now=now, subject="release script", refs=[f"#{source}"], reassign=reassign)

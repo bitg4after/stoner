@@ -178,6 +178,8 @@ def call(name: str, args: dict) -> str:
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
                                                       reassign=reassign)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
+                    if reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절 (CLI 와 같음)
+                        raise ValueError(str(e) + " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)) from None
                     if args.get("tag_new"):
                         raise
                     from stoner import oprequest

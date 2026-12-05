@@ -54,9 +54,23 @@ def channel_request(conn, text="fix the release script", now=NOW - 600) -> str:
     return mid
 
 
+def trust_dispatcher(conn, sid=DISP) -> None:
+    """`reassign` needs the current dispatcher calling from its own process tree (mailbox.check_reassign): make
+    `sid` the dispatcher role holder and its agent process this test process."""
+    from stoner import ingress
+    row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if ingress.is_active_dispatcher(conn, sid) and row and row[0] == os.getpid():
+        return
+    with conn:
+        ingress.assign(conn, sid, NOW - 900)
+        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), sid))
+
+
 def handoff(conn, source, to=WORK, now=NOW - 500, reassign=False) -> str:
     """reassign=True: the dispatcher takes the request away from a session that still holds it live (--reassign).
     Without it a second handoff of the same request to another live holder's task is a separate job."""
+    if reassign:
+        trust_dispatcher(conn)
     with conn:
         return mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=to, body="do it",
                             now=now, subject="release script", refs=[f"#{source}"], reassign=reassign)
@@ -345,6 +359,7 @@ def test_racing_rehandoffs_leave_one_active_assignment(conn):
     src = channel_request(conn)
     handoff(conn, src)
     tid = only(conn).id
+    trust_dispatcher(conn)  # once, before the race: the racing handoffs only read it
     gate = threading.Barrier(2)
     errors = []
 

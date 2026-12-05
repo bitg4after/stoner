@@ -24,6 +24,17 @@ ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 _EN = {"to_value 필요": "to_value required",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
        "첨부는 channel 주소로 보낼 때만": "attachments only go to channel addresses",
+       "--reassign 은 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. "
+       "작업 폴더 안에서 띄우거나 --reassign 없이 보낼 것":
+           "--reassign cannot be combined with a launch outside the work root (one-time approval card); no card was "
+           "made. Launch inside the work root, or send without --reassign",
+       "--reassign 은 세션 하나에 넘기는 handoff 에만 (받는 곳: {to})":
+           "--reassign works only for a handoff to one session (recipient: {to})",
+       "--reassign 은 지금 dispatcher 만: {sender} 는 현재 dispatcher 가 아님":
+           "--reassign is for the current dispatcher only: {sender} is not the current dispatcher",
+       "--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지":
+           "--reassign refused: cannot confirm this call comes from the dispatcher session ({sender}); "
+           "the current owner keeps the task",
        "태그는 handoff 에만": "tags only go with a handoff",
        "보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)":
            "a guarded request can only be handed to Claude sessions (the recipient has no tool-limit hook)",
@@ -46,6 +57,8 @@ _EN = {"to_value 필요": "to_value required",
        "이 글자 수를 넘는 본문은 보내되 발신 세션에 줄이라고 경고 (기본 600, 0 이면 끔)":
            "bodies longer than this are sent, but the sender is told to shorten them (default 600, 0 = off)"}
 t = i18n.translator(_EN)
+REASSIGN_OUTSIDE_ROOT = ("--reassign 은 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. "
+                         "작업 폴더 안에서 띄우거나 --reassign 없이 보낼 것")
 
 
 # 작업 세션의 발신은 dispatcher 를 거침 (docs/spec/message-v1.md#dispatcher-경유). 안내용이지 보안 경계는 아님
@@ -187,8 +200,10 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False) -> str:
+         reassign: bool = False, new_session: bool = False) -> str:
     """reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
+    check_reassign 을 통과해야 함 (현재 dispatcher·호출 확인·받는 세션 하나). new_session: ingress.handoff_new 가 막 띄울
+    세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄).
     external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
     sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). stoner send·MCP send 는
     sender_verified(conn, sender) 를 넘김. None 은 stoner 내부가 정한 발신자.
@@ -219,6 +234,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     tag_mod.require_defined(conn, names)
     if ticket_key and kind == "handoff":  # Jira 에 없다고 확인된 키면 막음 (조회는 안 함)
         tag_mod.check_ticket(conn, ticket_key, now)
+    if reassign:  # 메시지를 기록하기 전: 거절이면 메시지도 소유권도 그대로
+        check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session)
     manual = names
     if kind == "reply" and reply_to:
         # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
@@ -478,6 +495,50 @@ def caller_session(conn) -> str | None:
     권한 근거가 아님 (에이전트는 자기 셸 환경을 바꿀 수 있음): 작업 배정 표시 문구에만 씀."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("STONER_LAUNCH_ID")
     return store.resolve_session(conn, sid) if sid else None
+
+
+def _ancestors(pid: int, hops: int = 16) -> list[int]:
+    """pid and its parent processes, nearest first (ps; stops at init or on an error)."""
+    from stoner.proc import run
+    chain = [pid]
+    while len(chain) <= hops:
+        out = run(["ps", "-o", "ppid=", "-p", str(chain[-1])], timeout=3)
+        try:
+            parent = int((out or "").strip())
+        except ValueError:
+            break
+        if parent <= 1 or parent in chain:
+            break
+        chain.append(parent)
+    return chain
+
+
+def runs_under_session(conn, session_id: str) -> bool:
+    """Is this process the agent process of `session_id` or one of its children? Unlike caller_session (an
+    environment value the agent can set), a worker cannot place its commands under another session's process.
+    Unknown (no pid, an ended session, or Codex, whose sessions share one app-server process) → False."""
+    row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?",
+                       (store.resolve_session(conn, session_id),)).fetchone()
+    if not row or row[0] == "codex" or not row[1] or row[2] is not None:
+        return False
+    return row[1] in _ancestors(os.getpid())
+
+
+def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
+                   new_session: bool = False) -> None:
+    """Gate for `reassign` where the ledger changes (send, shared by CLI and MCP): a handoff to one session, from
+    the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise."""
+    from stoner import ingress
+    one = kind == "handoff" and to_type == "session" and bool(to_value) and (
+        new_session or store.session_exists(conn, store.resolve_session(conn, to_value)))
+    if not one:
+        raise ValueError(t("--reassign 은 세션 하나에 넘기는 handoff 에만 (받는 곳: {to})",
+                           to=f"{to_type}:{to_value}" if to_value else to_type))
+    if not ingress.is_active_dispatcher(conn, sender):
+        raise ValueError(t("--reassign 은 지금 dispatcher 만: {sender} 는 현재 dispatcher 가 아님", sender=sender))
+    if not runs_under_session(conn, sender):
+        raise ValueError(t("--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지",
+                           sender=sender))
 
 
 def sender_verified(conn, sender: str) -> bool:
