@@ -724,6 +724,12 @@ fn shell_words(command: &str) -> Vec<String> {
 /// 경로 낱말이 이보다 많으면 하나씩 풀지 않고 Python 에 넘김 (heredoc 으로 큰 파일을 쓰는 명령의 지연 상한)
 /// (낱말 하나에 1~2µs, 넘기면 Python 실행 비용이 더 큼 → 넉넉하게)
 const MAX_PATH_WORDS: usize = 20_000;
+/// 경로처럼 안 보이는 낱말의 상한 (guard.MAX_BARE_WORDS 와 같게 — Python 은 넘으면 확인이라 Rust 도 넘김)
+const MAX_BARE_WORDS: usize = 5_000;
+/// glob 낱말을 cwd 에서 펼친 결과의 상한 (guard.MAX_GLOB_MATCHES 와 같게, 넘으면 Python 에 넘김)
+const MAX_GLOB_MATCHES: usize = 5_000;
+/// glob 낱말 수 상한 (guard.MAX_GLOB_WORDS 와 같게, 넘으면 Python 에 넘김 — 낱말마다 패턴을 맞춰 보는 지연 상한)
+const MAX_GLOB_WORDS: usize = 1_000;
 
 /// guard._path_words(shellscan.executed(…).text) 와 같은 거름 (옵션 값 `--x=경로` 포함), 겹친 것은 하나로.
 /// Python 은 shellscan 이 `$'…'`·`$"…"` 따옴표를 벗기고 줄 이음(`\`+줄바꿈)을 이어 붙인 뒤 낱말을 봄.
@@ -731,12 +737,13 @@ const MAX_PATH_WORDS: usize = 20_000;
 /// 원래 낱말을 모두 넣음 (작은따옴표 안의 `\`+줄바꿈은 글자 그대로라서). 낱말이 너무 많아도 None
 #[cfg(test)]
 fn path_words(command: &str) -> Option<Vec<String>> {
-    command_words(command).map(|(paths, _)| paths)
+    command_words(command).map(|(paths, _, _)| paths)
 }
 
-/// (경로 낱말, 경로처럼 안 보이는 낱말). 뒤쪽은 guard._bare_words 처럼 `/`·`.`·`~` 없는 낱말 (`-` 로 시작해도 넣음 —
-/// cwd 에 있는지는 부르는 쪽이 lstat 으로 봄: `ln -s <db> rl; cat rl`). 어느 쪽이든 MAX_PATH_WORDS 를 넘으면 None
-fn command_words(command: &str) -> Option<(Vec<String>, Vec<String>)> {
+/// (경로 낱말, 경로처럼 안 보이는 낱말, glob 낱말). 둘째는 guard._bare_words 처럼 `/`·`.`·`~` 없는 낱말 (`-` 로 시작해도
+/// 넣음 — cwd 에 있는지는 부르는 쪽이 lstat 으로 봄: `ln -s <db> rl; cat rl`), 셋째는 guard._glob_words 처럼 `*`·`?`·`[`
+/// 가 든 모든 낱말 (부르는 쪽이 cwd 에서 펼침). 경로 낱말이 MAX_PATH_WORDS, 이름 낱말이 MAX_BARE_WORDS 를 넘으면 None
+fn command_words(command: &str) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
     if command.contains("$'") || command.contains("$\"") {
         return None;
     }
@@ -753,8 +760,167 @@ fn command_words(command: &str) -> Option<(Vec<String>, Vec<String>)> {
         })
         .filter(|w| !w.is_empty() && seen.insert(w.clone()))
         .partition(|w| w.contains('/') || w.contains('.') || w.starts_with('~'));
+    let globs: Vec<String> = paths.iter().chain(&bare).filter(|w| w.contains(['*', '?', '['])).cloned().collect();
     let paths: Vec<String> = paths.into_iter().filter(|w| !w.starts_with('-')).collect();
-    (paths.len() <= MAX_PATH_WORDS && bare.len() <= MAX_PATH_WORDS).then_some((paths, bare))
+    (paths.len() <= MAX_PATH_WORDS && bare.len() <= MAX_BARE_WORDS && globs.len() <= MAX_GLOB_WORDS)
+        .then_some((paths, bare, globs))
+}
+
+/// guard._bash_glob: bash 대괄호를 fnmatch 가 같은 이름(또는 더 넓게)에 맞게 — 맨 앞 `^` 는 `!` 로, `[:…:]`·`[=…=]`·
+/// `[.….]` 가 든 묶음은 통째로 `?`. 닫히지 않은 `[` 는 그대로
+fn bash_glob(word: &str) -> String {
+    let w: Vec<char> = word.chars().collect();
+    let n = w.len();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < n {
+        let c = w[i];
+        i += 1;
+        if c != '[' {
+            out.push(c);
+            continue;
+        }
+        let mut j = i + usize::from(i < n && (w[i] == '!' || w[i] == '^'));
+        j += usize::from(j < n && w[j] == ']');
+        let mut cls = false;
+        while j < n && w[j] != ']' {
+            let end = if w[j] == '[' && j + 1 < n && matches!(w[j + 1], ':' | '=' | '.') {
+                (j + 2..n.saturating_sub(1)).find(|&k| w[k] == w[j + 1] && w[k + 1] == ']')
+            } else {
+                None
+            };
+            match end {
+                Some(k) => {
+                    cls = true;
+                    j = k + 2;
+                }
+                None => j += 1,
+            }
+        }
+        if j >= n {
+            out.push('[');
+            continue;
+        }
+        if cls {
+            out.push('?');
+        } else {
+            out.push('[');
+            let body: String = w[i..j].iter().collect();
+            match body.strip_prefix('^') {
+                Some(rest) => {
+                    out.push('!');
+                    out.push_str(rest);
+                }
+                None => out.push_str(&body),
+            }
+            out.push(']');
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// fnmatch.translate 와 같은 뜻의 정규식 (전체 일치, `.` 은 줄바꿈도): `*`·`?`·`[…]`(`!` 로 부정, 맨 앞 `]` 는 글자,
+/// `^` 는 글자), 닫히지 않은 `[` 는 글자. 정규식으로 못 옮기면 None (부르는 쪽이 Python 에 넘김)
+fn fnmatch_regex(pat: &str) -> Option<regex::Regex> {
+    let p: Vec<char> = pat.chars().collect();
+    let mut re = String::from("^(?s:");
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        i += 1;
+        match c {
+            '*' => {
+                if !re.ends_with(".*") {
+                    re.push_str(".*");
+                }
+            }
+            '?' => re.push('.'),
+            '[' => {
+                let mut j = i;
+                if j < p.len() && p[j] == '!' {
+                    j += 1;
+                }
+                if j < p.len() && p[j] == ']' {
+                    j += 1;
+                }
+                while j < p.len() && p[j] != ']' {
+                    j += 1;
+                }
+                if j >= p.len() {
+                    re.push_str("\\[");
+                    continue;
+                }
+                let mut stuff = &p[i..j];
+                i = j + 1;
+                re.push('[');
+                if stuff.first() == Some(&'!') {
+                    re.push('^');
+                    stuff = &stuff[1..];
+                }
+                if stuff.is_empty() {
+                    return None; // `[!]` 같은 모양: Python 과 같게 옮기기 어려움
+                }
+                for (k, &s) in stuff.iter().enumerate() {
+                    if s == '-' && k > 0 && k + 1 < stuff.len() {
+                        re.push('-');
+                    } else {
+                        re.push_str(&regex::escape(&s.to_string()));
+                    }
+                }
+                re.push(']');
+            }
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push_str(")$");
+    regex::Regex::new(&re).ok()
+}
+
+/// glob.glob(cwd 기준) 처럼 펼친 절대 경로들: `*?[` 가 든 조각은 폴더 목록에서 맞는 이름(숨김은 조각이 `.` 으로
+/// 시작할 때만), 다른 조각은 그대로 붙임 (마지막 조각만 있는지 봄 — Python 보다 넓게 펼칠 뿐). 이름만 읽음.
+/// 펼친 것이 cap 을 넘거나 조각을 정규식으로 못 옮기면 None
+/// 폴더 → 그 안의 이름들 (한 hook 호출 안에서 같은 폴더를 다시 읽지 않게, guard._glob_expand 의 listing)
+type Listing = std::collections::HashMap<String, Vec<String>>;
+
+fn glob_expand(pattern: &str, cwd: &str, cap: usize, listing: &mut Listing) -> Option<Vec<String>> {
+    let mut cur: Vec<String> = vec![if pattern.starts_with('/') { String::new() } else { cwd.to_string() }];
+    let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    for (n, comp) in comps.iter().enumerate() {
+        let last = n + 1 == comps.len();
+        let mut next = Vec::new();
+        if comp.contains(['*', '?', '[']) {
+            let re = fnmatch_regex(comp)?;
+            for dir in &cur {
+                if !listing.contains_key(dir) {
+                    let mut names = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "/" } else { dir }) {
+                        for e in entries.flatten() {
+                            names.push(e.file_name().to_str()?.to_string()); // UTF-8 아닌 이름: Python 에 넘김
+                        }
+                    }
+                    listing.insert(dir.clone(), names);
+                }
+                for name in &listing[dir] {
+                    if (name.starts_with('.') && !comp.starts_with('.')) || !re.is_match(name) {
+                        continue;
+                    }
+                    next.push(format!("{dir}/{name}"));
+                    if next.len() > cap {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            next = cur
+                .iter()
+                .map(|d| format!("{d}/{comp}"))
+                .filter(|p| !last || std::fs::symlink_metadata(p).is_ok())
+                .collect();
+        }
+        cur = next;
+    }
+    Some(cur)
 }
 
 /// realpath 가 본 경로 → 링크면 그 대상 (낱말이 많아도 같은 앞부분을 다시 lstat 하지 않게)
@@ -818,8 +984,18 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            let (mut paths, bare) = command_words(c)?;
+            let (mut paths, bare, globs) = command_words(c)?;
             paths.extend(bare.into_iter().filter(|w| std::fs::symlink_metadata(format!("{cwd}/{w}")).is_ok()));
+            // glob 낱말은 cwd 에서 펼친 것도 (guard._glob_words, 모두 합쳐 MAX_GLOB_MATCHES 넘으면 넘김)
+            let home = py::home();
+            let mut matched = 0;
+            let mut listing = Listing::new();
+            for g in globs {
+                let g = py::expanduser(&bash_glob(&g).replace("${HOME}", &home).replace("$HOME", &home));
+                let found = glob_expand(&g, cwd, MAX_GLOB_MATCHES - matched, &mut listing)?;
+                matched += found.len();
+                paths.extend(found);
+            }
             paths
         }
         _ => ["file_path", "notebook_path", "path"]
@@ -1181,14 +1357,82 @@ mod tests {
     #[test]
     fn bare_words_cover_python_bare_words() {
         // guard._bare_words: `/`·`.`·`~` 없는 낱말, 옵션 값, `-` 로 시작하는 것까지 (cwd 에 있는지는 부르는 쪽이 봄)
-        let (paths, bare) = command_words("ls && cat rl | head; echo $(cat chain1) --file=lnk -- -x 'q w' a/b").unwrap();
+        let (paths, bare, globs) =
+            command_words("ls && cat rl | head; echo $(cat chain1) --file=lnk -- -x 'q w' a/b r* --o=n?.t -[x]").unwrap();
+        for w in ["r*", "n?.t", "-[x]"] {
+            assert!(globs.iter().any(|x| x == w), "{w} not in {globs:?}");
+        }
         for w in ["rl", "chain1", "lnk", "-x", "q w", "ls", "cat"] {
             assert!(bare.iter().any(|x| x == w), "{w} not in {bare:?}");
         }
         assert!(!bare.iter().any(|x| x == "a/b") && paths.iter().any(|x| x == "a/b"));
-        let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("w{i} ")).collect();
+        let many: String = (0..=MAX_BARE_WORDS).map(|i| format!("w{i} ")).collect();
         assert_eq!(command_words(&many), None);
-        assert!(command_words(&"same ".repeat(MAX_PATH_WORDS + 5)).is_some());
+        assert!(command_words(&"same ".repeat(MAX_BARE_WORDS + 5)).is_some());
+        assert_eq!(MAX_BARE_WORDS, 5_000); // guard.MAX_BARE_WORDS 와 같게
+    }
+
+    #[test]
+    fn fnmatch_like_python() {
+        // fnmatch.translate: `*`·`?`·`[…]`·`[!…]`, 닫히지 않은 `[` 는 글자, `^` 는 부정 아님
+        let m = |p: &str, n: &str| fnmatch_regex(p).unwrap().is_match(n);
+        assert!(m("r*", "rl") && m("r?", "rl") && m("[r]l", "rl") && m("[!x]l", "rl") && m("no*s.txt", "notes.txt"));
+        assert!(!m("r?", "rll") && !m("[!r]l", "rl") && !m("R*", "rl") && m("*", "a\nb"));
+        assert!(m("a[", "a[") && m("[^r]l", "^l") && !m("[^r]l", "xl") && m("[a-c]x", "bx") && m("[]]", "]"));
+        assert!(m("*.tx[t]", "x.txt") && m("a.b", "a.b") && !m("a.b", "axb"));
+    }
+
+    #[test]
+    fn bash_brackets_become_fnmatch_like_python() {
+        // guard._bash_glob: 대괄호 맨 앞 `^` → `!`, `[:…:]`·`[=…=]`·`[.….]` 가 든 묶음은 통째로 `?`
+        for (p, want) in [
+            ("[^x]l", "[!x]l"),
+            ("[[:alpha:]]l", "?l"),
+            ("r[[:alpha:]]", "r?"),
+            ("[![:digit:]]l", "?l"),
+            ("[[=r=]]l", "?l"),
+            ("[[.r.]]l", "?l"),
+            ("[]^]x", "[]^]x"),
+            ("[!^]x", "[!^]x"),
+            ("a[", "a["),
+            ("*.t[x]t", "*.t[x]t"),
+        ] {
+            assert_eq!(bash_glob(p), want, "{p}");
+        }
+        let many: String = (0..=MAX_GLOB_WORDS).map(|i| format!("a[{i}] ")).collect();
+        assert_eq!(command_words(&many), None);
+        assert!(command_words(&"a[0] ".repeat(MAX_GLOB_WORDS + 5)).is_some());
+        assert_eq!(MAX_GLOB_WORDS, 1_000); // guard.MAX_GLOB_WORDS 와 같게
+    }
+
+    #[test]
+    fn glob_expands_like_python() {
+        let tmp = std::env::temp_dir().join(format!("hook-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("w")).unwrap();
+        std::fs::create_dir_all(tmp.join("h/app/data")).unwrap();
+        for f in ["w/rl", "w/README", "w/.hid", "h/app/data/db.sqlite"] {
+            std::fs::write(tmp.join(f), "x").unwrap();
+        }
+        let cwd = format!("{}/w", tmp.to_string_lossy());
+        let got = |p: &str| {
+            let mut v: Vec<String> = glob_expand(p, &cwd, 100, &mut Listing::new()).unwrap();
+            v.sort();
+            v
+        };
+        assert_eq!(got("r*"), vec![format!("{cwd}/rl")]);
+        assert_eq!(got("*"), vec![format!("{cwd}/README"), format!("{cwd}/rl")]); // 숨김 파일은 `.` 으로 시작할 때만
+        assert_eq!(got(".h*"), vec![format!("{cwd}/.hid")]);
+        assert_eq!(got("../h/ap*/d?ta/db.*"), vec![format!("{cwd}/../h/app/data/db.sqlite")]);
+        assert!(got("zz*").is_empty());
+        assert_eq!(glob_expand("*", &cwd, 1, &mut Listing::new()), None); // 상한을 넘으면 None (Python 에 넘김)
+        // 폴더 목록은 한 번만 읽음: 읽은 뒤 생긴 파일은 같은 listing 으로는 안 보임
+        let mut listing = Listing::new();
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing), Some(vec![]));
+        std::fs::write(tmp.join("w/new"), "x").unwrap();
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing), Some(vec![]));
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut Listing::new()), Some(vec![format!("{cwd}/new")]));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

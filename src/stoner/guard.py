@@ -13,6 +13,8 @@ Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
 (설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
 Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
+import fnmatch
+import glob
 import json
 import os
 import re
@@ -378,8 +380,86 @@ def _path_words(command: str) -> list[str]:
     return out
 
 
-# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
-MAX_BARE_WORDS = 20_000
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (넘으면 확인 쪽으로, native hook 은 Python 에 넘김).
+# 모두 cwd 에 있으면 낱말마다 realpath 라서 2만 개면 2.5초 → 5천 (native hook 의 MAX_BARE_WORDS 와 같게)
+MAX_BARE_WORDS = 5_000
+# glob 낱말(`cat r*`)을 cwd 에서 펼친 결과의 상한 (모든 낱말 합. 넘으면 확인, native hook 은 Python 에 넘김)
+MAX_GLOB_MATCHES = 5_000
+# glob 낱말 수 상한 (넘으면 확인, native hook 은 Python 에 넘김). 낱말마다 패턴을 맞춰 보므로 지연 상한
+MAX_GLOB_WORDS = 1_000
+
+
+def _bash_glob(word: str) -> str:
+    """bash 대괄호 문법을 fnmatch 가 같은 이름(또는 더 넓게)에 맞게 고침: 맨 앞 `^` 는 bash 에서도 부정이라 `!` 로,
+    POSIX 클래스 `[:alpha:]`·동치 `[=r=]`·조합 `[.r.]` 가 든 묶음은 통째로 `?` (아무 글자 하나 — 더 넓게 맞음).
+    닫히지 않은 `[` 는 그대로 (fnmatch 도 글자로 봄). native hook 의 bash_glob 과 같은 규칙."""
+    out, i, n = [], 0, len(word)
+    while i < n:
+        c = word[i]
+        i += 1
+        if c != "[":
+            out.append(c)
+            continue
+        j = i + (i < n and word[i] in "!^")
+        j += j < n and word[j] == "]"
+        cls = False
+        while j < n and word[j] != "]":
+            if word[j] == "[" and j + 1 < n and word[j + 1] in ":=." and (end := word.find(word[j + 1] + "]", j + 2)) >= 0:
+                cls, j = True, end + 2
+            else:
+                j += 1
+        if j >= n:
+            out.append("[")
+            continue
+        body = word[i:j]
+        out.append("?" if cls else "[" + ("!" + body[1:] if body.startswith("^") else body) + "]")
+        i = j + 1
+    return "".join(out)
+
+
+def _glob_expand(pattern: str, base: str, cap: int, listing: dict[str, list[str]]) -> list[str] | None:
+    """glob.glob(base 기준) 처럼 펼친 경로들. `*?[` 가 든 조각은 폴더 목록에서 맞는 이름(숨김은 조각이 `.` 으로 시작할
+    때만), 다른 조각은 그대로 붙이고 마지막 조각만 있는지 봄. 폴더 목록은 listing 에 한 번만 읽어 둠 (낱말이 많아도
+    같은 폴더를 다시 안 읽음). 이름만 읽음. cap 을 넘으면 None. native hook 의 glob_expand 와 같은 방식."""
+    cur = ["" if pattern.startswith("/") else base]
+    comps = [c for c in pattern.split("/") if c]
+    for n, comp in enumerate(comps):
+        if glob.has_magic(comp):
+            match, nxt = re.compile(fnmatch.translate(comp)).match, []
+            for d in cur:
+                if (names := listing.get(d)) is None:
+                    try:
+                        names = listing[d] = os.listdir(d or "/")
+                    except OSError:
+                        names = listing[d] = []
+                nxt += [f"{d}/{x}" for x in names if (comp[0] == "." or x[0] != ".") and match(x)]
+                if len(nxt) > cap:
+                    return None
+        else:
+            nxt = [f"{d}/{comp}" for d in cur]
+            if n == len(comps) - 1:
+                nxt = [p for p in nxt if os.path.lexists(p)]
+        cur = nxt
+    return cur
+
+
+def _glob_words(command: str, cwd: str | None) -> list[tuple[str, str]] | None:
+    """`*`·`?`·`[` 가 든 낱말을 cwd 에서 펼친 (낱말, 맞은 경로) 목록 (`cat r*` → rl). bash 대괄호(_bash_glob)를 고친 뒤
+    _glob_expand 로 펼침. `$HOME`·`~` 는 _norm 처럼 폄. glob 낱말이 MAX_GLOB_WORDS, 맞은 것이 모두 합쳐 MAX_GLOB_MATCHES
+    를 넘으면 None."""
+    words = dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command))
+    globs = [w for w in words if glob.has_magic(w)]
+    if len(globs) > MAX_GLOB_WORDS:
+        return None
+    base, listing = cwd or os.getcwd(), {}
+    out: list[tuple[str, str]] = []
+    for w in globs:
+        p = os.path.expanduser(_bash_glob(w).replace("$HOME", str(_home())).replace("${HOME}", str(_home())))
+        found = _glob_expand(p, base, MAX_GLOB_MATCHES - len(out), listing)
+        if found is None:
+            return None
+        out += [(w, m) for m in found]
+    return out
 
 
 def _bare_words(command: str, cwd: str | None) -> list[str] | None:
@@ -555,9 +635,9 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     if m := _STONER_KEYCHAIN.search(command):
         return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
     command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-    if (bare := _bare_words(command, cwd)) is None:
+    if (bare := _bare_words(command, cwd)) is None or (globbed := _glob_words(command, cwd)) is None:
         return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
-    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
+    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare] + [(w, _norm(m, cwd)) for w, m in globbed]
     if hit := next((w for w, p in paths if _self_data(p)), None):
         return "self.data-path", f"{t('stoner 데이터')}: {hit}"
     if _SHELL_WRITE.search(command) and (

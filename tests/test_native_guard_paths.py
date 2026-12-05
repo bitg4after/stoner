@@ -25,12 +25,19 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # 점·슬래시 없는 이름의 링크 (cwd 에 있는 rl → DB, chain1 → chain2 → DB, dl → 데이터 폴더) — #140 리뷰 후속
     "cat rl", "ls && cat rl", "cat rl | head", "echo $(cat rl)", "cat -- rl", "cat chain1", "cat dl",
     "cat 'rl'", "cat --file=rl",
+    # glob 으로 링크 이름·폴더 조각 쓰기 (cwd 에서 펼쳐 판정) — #146 리뷰 후속
+    "cat r*", "cat r?", "cat [r]l", "cat [!x]l", "cat no*s.txt", "cat ch*1", "cat ../h/ap*/data/db.sqlite",
+    "cat ../h/app/da?a/db.sqlite", "ls && cat r*",
+    # bash 대괄호 문법: `[^…]` 도 부정, POSIX 문자 클래스 `[[:alpha:]]` (#148 리뷰)
+    "cat [^x]l", "cat [[:alpha:]]l", "cat [[:lower:]]l", "cat r[[:alpha:]]", "cat [[=r=]]l",
 ]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",
               # 점·슬래시 없는 이름: cwd 에 평범한 파일(README)·데이터 밖 링크(ol)·없는 이름 — 풀어 봐도 데이터 폴더 아님
-              "cat README", "cat ol", "head -n 3 README Makefile", "echo hello world"]
+              "cat README", "cat ol", "head -n 3 README Makefile", "echo hello world",
+              # glob 이 데이터 밖으로만 펼쳐지거나 아무것도 안 맞는 경우
+              "cat RE*", "cat pl*.txt", "head [R]EADME", "cat ../other/*.txt", "cat zz*", "grep -rn 'foo.*bar' ."]
 # 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
 BIG_HEREDOC = "cat > out.txt <<'EOF'\n" + "".join(f"see docs/part{i}/file{i}.md and ../other/x{i}.txt\n"
                                                 for i in range(1500)) + "EOF"

@@ -368,6 +368,39 @@ def test_self_protect_resolves_bare_names_in_cwd(monkeypatch, tmp_path):
     many = "echo " + " ".join(f"w{i}" for i in range(guard.MAX_BARE_WORDS + 1))
     assert guard.self_protect("Bash", {"command": many}, str(work))
     assert guard.self_protect("Bash", {"command": "echo " + "same " * (guard.MAX_BARE_WORDS + 5)}, str(work)) is None
+    assert guard.MAX_BARE_WORDS == 5_000  # 모든 낱말이 cwd 에 있을 때 Python 최악 지연을 줄이려고 (#146 리뷰: 2만 → 2.5초)
+
+
+def test_self_protect_expands_globs_in_cwd(monkeypatch, tmp_path):
+    """glob 낱말(`cat r*`, `cat no*s.txt`, `../h/ap*/…`)은 작업 폴더에서 펼쳐 판정 (#146 리뷰 후속).
+    데이터 밖으로만 펼쳐지거나 안 맞으면 그대로 두고, 펼친 것이 상한을 넘으면 확인."""
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "h/app"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "h/app/data/db.sqlite"))
+    store.connect().close()
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "notes.txt").symlink_to(store.db_path())
+    (work / ".hid").symlink_to(store.db_path())
+    (work / "README").write_text("x")
+    for command in ["cat r*", "cat r?", "cat [r]l", "cat [!x]l", "cat no*s.txt", "cat ../h/ap*/data/db.sqlite",
+                    "cat ../h/app/d?ta/db.sqlite", "cat .h*", "cat --file=r*", "ls && cat *",
+                    # bash 대괄호: `[^…]` 부정, POSIX 문자 클래스·동치 클래스 (#148 리뷰)
+                    "cat [^x]l", "cat [[:alpha:]]l", "cat [[:lower:]]l", "cat r[[:alpha:]]", "cat [[=r=]]l",
+                    "cat [![:digit:]]l", "cat [[.r.]]l"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["cat RE*", "cat zz*", "head [R]EADME", "ls r*", "cat *E", "cat [^r]l", "cat [[:digit:]]x"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # glob 낱말이 너무 많으면 다 펼치지 않고 확인 (낱말마다 폴더를 읽어 수 초 걸리던 것, #148 리뷰)
+    assert guard.MAX_GLOB_WORDS == 1_000
+    many = "echo " + " ".join(f"a[{i}]" for i in range(guard.MAX_GLOB_WORDS + 1))
+    assert guard.self_protect("Bash", {"command": many}, str(work))
+    assert guard.self_protect("Bash", {"command": "echo " + "a[0] " * (guard.MAX_GLOB_WORDS + 5)}, str(work)) is None
+    monkeypatch.setattr(guard, "MAX_GLOB_MATCHES", 2)
+    for i in range(3):
+        (work / f"f{i}").write_text("x")
+    assert guard.self_protect("Bash", {"command": "cat f*"}, str(work))
+    assert guard.self_protect("Bash", {"command": "cat f[01]"}, str(work)) is None
 
 # ---------- 우회 막기 (보안 #15) ----------
 
