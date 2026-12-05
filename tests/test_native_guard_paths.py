@@ -25,12 +25,35 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # 점·슬래시 없는 이름의 링크 (cwd 에 있는 rl → DB, chain1 → chain2 → DB, dl → 데이터 폴더) — #140 리뷰 후속
     "cat rl", "ls && cat rl", "cat rl | head", "echo $(cat rl)", "cat -- rl", "cat chain1", "cat dl",
     "cat 'rl'", "cat --file=rl",
+    # glob 으로 링크 이름·폴더 조각 쓰기 (cwd 에서 펼쳐 판정) — #146 리뷰 후속
+    "cat r*", "cat r?", "cat [r]l", "cat [!x]l", "cat no*s.txt", "cat ch*1", "cat ../h/ap*/data/db.sqlite",
+    "cat ../h/app/da?a/db.sqlite", "ls && cat r*",
+    # bash 대괄호 문법: `[^…]` 도 부정, POSIX 문자 클래스 `[[:alpha:]]` (#148 리뷰)
+    "cat [^x]l", "cat [[:alpha:]]l", "cat [[:lower:]]l", "cat r[[:alpha:]]", "cat [[=r=]]l",
+    # zsh 전용 glob (Claude Code 의 Bash 는 zsh): 묶음 고르기·숫자 범위·여러 단계 `**`·`[.x.]` 를 글자로 읽는 대괄호
+    # (r12 → DB, s/deep/y → DB) — #148 재리뷰
+    "cat (r|x)l", "cat r(l|x)", "cat r<->", "cat r<1-20>", "cat **/y", "cat ***/y", "cat s/**/y",
+    "cat [r[:alpha:][.x.]l", "cat<r<->", "cat ../h/(app|x)/data/db.sqlite",
+    # #150 리뷰: 따옴표·`\` 가 섞인 묶음, heredoc 이 아닌 `<<`(산술·따옴표·주석) 뒤 줄
+    'cat "r"(l|x)', "cat \\r(l|x)", "cat (r|x)'l'",
+    "echo $((1<<2))\ncat (r|x)l", "x=$((8<<1))\ncat r(l|x)", "echo '<<A'\ncat (r|x)l", ": # <<A\ncat r<->",
+    # 명령 안에서 glob 옵션을 켬 (extendedglob·globdots·kshglob·nocaseglob): glob 낱말은 무엇이든 맞는 것으로 봄
+    "setopt globdots; cat **/h", "setopt extendedglob; cat rl##", "setopt extendedglob; cat ^zz",
+    "setopt kshglob; cat +(r)l", "setopt nocaseglob; cat R*", "setopt EXTENDED_GLOB\ncat r#l",
 ]
+# Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법) 판정은 None 인 호출
+ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt"]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",
               # 점·슬래시 없는 이름: cwd 에 평범한 파일(README)·데이터 밖 링크(ol)·없는 이름 — 풀어 봐도 데이터 폴더 아님
-              "cat README", "cat ol", "head -n 3 README Makefile", "echo hello world"]
+              "cat README", "cat ol", "head -n 3 README Makefile", "echo hello world",
+              # glob 이 데이터 밖으로만 펼쳐지거나 아무것도 안 맞는 경우
+              "cat RE*", "cat pl*.txt", "head [R]EADME", "cat ../other/*.txt", "cat zz*", "grep -rn 'foo.*bar' .",
+              # 여러 단계 `**` 도 Rust 가 펼침 (데이터로 안 풀리면 Python 없이 끝냄)
+              "cat **/*.md", "grep -n x **/README", "cat s/**/z",
+              # 진짜 heredoc 본문 속 코드는 zsh 묶음으로 안 봄
+              "cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o.txt\n\tsee (r|x)l\n\tEND"]
 # 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
 BIG_HEREDOC = "cat > out.txt <<'EOF'\n" + "".join(f"see docs/part{i}/file{i}.md and ../other/x{i}.txt\n"
                                                 for i in range(1500)) + "EOF"
@@ -62,6 +85,12 @@ def box(tmp_path):
     (work / "dl").symlink_to(app / "data")
     (work / "README").write_text("readme")
     (work / "ol").symlink_to(tmp_path / "other/x.txt")
+    (work / "r12").symlink_to(db)
+    (work / "s/deep").mkdir(parents=True)
+    (work / "s/deep/y").symlink_to(db)
+    (work / "s/deep/notes.md").write_text("x")
+    (work / ".git/x").mkdir(parents=True)
+    (work / ".git/x/h").symlink_to(db)
     conn = sqlite3.connect(db)
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     conn.close()
@@ -107,6 +136,16 @@ def test_db_read_by_link_or_relative_path_asks_in_both(i, native_dir, box):
     assert decision(py) == "ask", payload  # 양성 대조: Python 은 확인을 냄
     rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
     assert rs == py, payload["tool_input"]
+
+
+@pytest.mark.parametrize("command", ZSH_NONE)
+def test_zsh_only_syntax_without_data_is_none_in_both(command, native_dir, box):
+    """zsh 전용 문법이 데이터 폴더로 안 풀리면 Python·Rust 모두 None (Rust 는 넘겨도 됨 — 오탐 없음)."""
+    tmp, work, env = box
+    payload = bash(command, work)
+    py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
+    assert decision(py) is None, command
+    assert run_hook([str(native_dir / "stoner-hook")], env, payload) == py
 
 
 @pytest.mark.parametrize("command", PLAIN_BASH + [BIG_HEREDOC, PROSE_HEREDOC],

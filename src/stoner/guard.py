@@ -13,6 +13,8 @@ Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
 (설정 fast_read: allow 기본·quiet 는 확인만 안 띄우고 Claude Code 판정에 맡김·off). 허용할 때마다 auto-allow.log 에 남김.
 Claude Code 의 deny·ask 규칙은 hook 의 allow 와 상관없이 그대로 적용됨."""
+import fnmatch
+import glob
 import json
 import os
 import re
@@ -47,6 +49,7 @@ _EN = {
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
+    "glob 옵션을 바꾼 명령": "command changes glob options",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -396,8 +399,285 @@ def _path_words(command: str) -> list[str]:
     return out
 
 
-# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
-MAX_BARE_WORDS = 20_000
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (넘으면 확인 쪽으로, native hook 은 Python 에 넘김).
+# 모두 cwd 에 있으면 낱말마다 realpath 라서 2만 개면 2.5초 → 5천 (native hook 의 MAX_BARE_WORDS 와 같게)
+MAX_BARE_WORDS = 5_000
+# glob 낱말(`cat r*`)을 cwd 에서 펼친 결과의 상한 (모든 낱말 합. 넘으면 확인, native hook 은 Python 에 넘김)
+MAX_GLOB_MATCHES = 5_000
+# glob 낱말 수 상한 (넘으면 확인, native hook 은 Python 에 넘김). 낱말마다 패턴을 맞춰 보므로 지연 상한
+MAX_GLOB_WORDS = 1_000
+
+
+def _bash_glob(word: str, classes: str = ":=.") -> str:
+    """bash 대괄호 문법을 fnmatch 가 같은 이름(또는 더 넓게)에 맞게 고침: 맨 앞 `^` 는 bash 에서도 부정이라 `!` 로,
+    POSIX 클래스 `[:alpha:]`·동치 `[=r=]`·조합 `[.r.]` 가 든 묶음은 통째로 `?` (아무 글자 하나 — 더 넓게 맞음).
+    닫히지 않은 `[` 는 그대로 (fnmatch 도 글자로 봄). native hook 의 bash_glob 과 같은 규칙.
+    classes: 묶음 안에서 클래스로 읽을 표시 — bash 는 ":=." , zsh 는 ":" 만 (`[.x.]`·`[=x=]` 를 글자로 봄, _glob_words)."""
+    out, i, n = [], 0, len(word)
+    while i < n:
+        c = word[i]
+        i += 1
+        if c != "[":
+            out.append(c)
+            continue
+        j = i + (i < n and word[i] in "!^")
+        j += j < n and word[j] == "]"
+        cls = False
+        while j < n and word[j] != "]":
+            if word[j] == "[" and j + 1 < n and word[j + 1] in classes and (end := word.find(word[j + 1] + "]", j + 2)) >= 0:
+                cls, j = True, end + 2
+            else:
+                j += 1
+        if j >= n:
+            out.append("[")
+            continue
+        body = word[i:j]
+        out.append("?" if cls else "[" + ("!" + body[1:] if body.startswith("^") else body) + "]")
+        i = j + 1
+    return "".join(out)
+
+
+# 한 호출의 모든 `**` 낱말이 함께 보는 폴더 수 상한 (넘으면 확인, native hook 은 Python 에 넘김).
+# 낱말 하나가 보는 폴더는 MAX_GLOB_MATCHES 까지. 폴더마다 아래 폴더 목록은 한 번만 읽음 (_Walk)
+MAX_GLOB_DIRS = 20_000
+
+
+class _Walk:
+    """zsh `**/`·`***/` 가 보는 폴더들. 폴더마다 아래 폴더 목록을 한 번만 읽어 두고(낱말마다 트리를 다시 훑으면 `**`
+    낱말 1,000개에 75초), 모든 낱말이 본 폴더 수를 MAX_GLOB_DIRS 에서 뺌. native hook 의 Walk 와 같음."""
+
+    def __init__(self) -> None:
+        self.budget = MAX_GLOB_DIRS
+        self.children: dict[tuple[str, bool], list[str]] = {}
+
+    def subdirs(self, dirs: list[str], follow: bool) -> list[str] | None:
+        """dirs 와 그 아래 모든 폴더. 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES,
+        모든 낱말이 본 폴더가 MAX_GLOB_DIRS 를 넘으면 None (다 못 훑음)."""
+        out, todo = [], list(dirs)
+        while todo:
+            d = todo.pop()
+            out.append(d)
+            if len(out) > MAX_GLOB_MATCHES or len(out) > self.budget:
+                return None
+            if (kids := self.children.get((d, follow))) is None:
+                try:
+                    with os.scandir(d or "/") as it:
+                        kids = [f"{d}/{e.name}" for e in it if e.name[0] != "." and e.is_dir(follow_symlinks=follow)]
+                except OSError:
+                    kids = []
+                self.children[(d, follow)] = kids
+            todo += kids
+        self.budget -= len(out)
+        return out
+
+
+def _glob_expand(pattern: str, base: str, cap: int, listing: dict[str, list[str]], walk: _Walk) -> list[str] | None:
+    """glob.glob(base 기준) 처럼 펼친 경로들. `*?[` 가 든 조각은 폴더 목록에서 맞는 이름(숨김은 조각이 `.` 으로 시작할
+    때만), 다른 조각은 그대로 붙이고 마지막 조각만 있는지 봄. 폴더 목록은 listing 에 한 번만 읽어 둠 (낱말이 많아도
+    같은 폴더를 다시 안 읽음). 이름만 읽음. cap 을 넘으면 None. native hook 의 glob_expand 와 같은 방식."""
+    cur = ["" if pattern.startswith("/") else base]
+    comps = [c for c in pattern.split("/") if c]
+    for n, comp in enumerate(comps):
+        deep: list[str] = []
+        if comp in ("**", "***"):
+            # zsh 여러 단계: 0단계 포함 모든 아래 폴더 (숨김 폴더는 안 들어감, `***` 만 폴더 링크를 따라감).
+            # 마지막 조각이면(`**/`·`**`) 그 폴더들과 `*` 에 맞는 것 모두
+            if (deep := walk.subdirs(cur, comp == "***")) is None:
+                return None
+            if n < len(comps) - 1:
+                cur = deep
+                continue
+        if glob.has_magic(comp):
+            match, nxt = re.compile(fnmatch.translate(comp)).match, deep
+            for d in cur:
+                if (names := listing.get(d)) is None:
+                    try:
+                        names = listing[d] = os.listdir(d or "/")
+                    except OSError:
+                        names = listing[d] = []
+                nxt += [f"{d}/{x}" for x in names if (comp[0] == "." or x[0] != ".") and match(x)]
+                if len(nxt) > cap:
+                    return None
+        else:
+            nxt = [f"{d}/{comp}" for d in cur]
+            if n == len(comps) - 1:
+                nxt = [p for p in nxt if os.path.lexists(p)]
+        cur = nxt
+    return cur
+
+
+def _glob_words(command: str, cwd: str | None, raw: str = "") -> list[tuple[str, str]] | None:
+    """`*`·`?`·`[` 가 든 낱말을 cwd 에서 펼친 (낱말, 맞은 경로) 목록 (`cat r*` → rl). bash 대괄호(_bash_glob)를 고친 뒤
+    _glob_expand 로 펼침. raw(원래 명령)의 zsh 묶음·숫자 범위 낱말(_zsh_words)도. `$HOME`·`~` 는 _norm 처럼 폄.
+    glob 낱말이 MAX_GLOB_WORDS, 맞은 것이 모두 합쳐 MAX_GLOB_MATCHES 를 넘으면 None."""
+    words = dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command))
+    globs = list(dict.fromkeys([w for w in words if glob.has_magic(w)] + _zsh_words(raw)))
+    if len(globs) > MAX_GLOB_WORDS:
+        return None
+    base, listing, walk = cwd or os.getcwd(), {}, _Walk()
+    out: list[tuple[str, str]] = []
+    for w in globs:
+        for v in dict.fromkeys((_bash_glob(w), _bash_glob(w, ":"))):  # bash 와 zsh 대괄호 읽기 둘 다 (더 넓게)
+            p = os.path.expanduser(v.replace("$HOME", str(_home())).replace("${HOME}", str(_home())))
+            found = _glob_expand(p, base, MAX_GLOB_MATCHES - len(out), listing, walk)
+            if found is None:
+                return None
+            out += [(w, m) for m in found]
+    return out
+
+
+# zsh 전용 glob (Claude Code 의 Bash 는 zsh): 묶음 고르기 `(a|b)`·`(a)` (`$(…)` 명령 치환은 아님)·숫자 범위 `<1-9>`·`<->`.
+# zsh 를 부르지 않고(glob 한정자로 코드가 실행될 수 있음) 묶음은 고를 것마다 낱말로 나누고(많으면 `*`),
+# 숫자 범위는 `[0-9]*` 로 넓혀 펼침 — zsh 보다 좁게 맞지 않음.
+# native hook 은 이 문법이 보이면 풀지 않고 Python 에 넘김 (hook.rs zsh_only)
+_ZSH_ALTERNATIVES = 64  # 낱말 하나에서 묶음을 나눈 결과의 상한 (넘으면 묶음을 `*` 로)
+_ZSH_GROUP = re.compile(r"(?<!\$)\([^()/\s]*\)")
+_ZSH_RANGE = re.compile(r"<[0-9]*-[0-9]*>")
+
+
+def _heredoc_word(line: str, j: int) -> tuple[str, int]:
+    """`<<` 바로 뒤(j)의 끝 표시 낱말 (`-`·공백 건너뜀, 따옴표·`\\` 는 벗김)과 그다음 자리."""
+    n = len(line)
+    j += j < n and line[j] == "-"
+    while j < n and line[j] in " \t":
+        j += 1
+    word, quote = [], ""
+    while j < n:
+        c = line[j]
+        if quote:
+            if c == quote:
+                quote = ""
+            else:
+                word.append(c)
+        elif c in "'\"":
+            quote = c
+        elif c == "\\" and j + 1 < n:
+            j += 1
+            word.append(line[j])
+        elif c in " \t;&|<>()":
+            break
+        else:
+            word.append(c)
+        j += 1
+    return "".join(word), j
+
+
+def _strip_heredocs(command: str) -> str:
+    """heredoc 본문 줄을 뺀 글 (끝 표시 줄까지). 파일을 쓰는 heredoc 의 `print(x)` 같은 코드를 zsh 묶음으로 안 보게.
+    셸 토큰으로 읽음: 따옴표 안(여러 줄로 이어짐)·`$((…))`·`((…))` 산술·`#` 주석 뒤의 `<<` 는 heredoc 이 아님,
+    `<<<` 도 아님. 끝 표시 줄이 없으면 빼지 않음 (#150 리뷰: `echo $((1<<2))` 뒤 줄을 놓침).
+    native hook 의 strip_heredocs 와 같아야 판정이 같음."""
+    lines, out, k = command.split("\n"), [], 0
+    sq = dq = False
+    arith = 0
+    while k < len(lines):
+        line = lines[k]
+        out.append(line)
+        k += 1
+        delims, i, n = [], 0, len(line)
+        while i < n:
+            c = line[i]
+            if sq:
+                sq = c != "'"
+            elif c == "\\":
+                i += 1
+            elif dq:
+                dq = c != '"'
+            elif arith:
+                if line.startswith("((", i):
+                    arith, i = arith + 1, i + 1
+                elif line.startswith("))", i):
+                    arith, i = arith - 1, i + 1
+            elif c in "'\"":
+                sq, dq = c == "'", c == '"'
+            elif line.startswith("((", i):
+                arith, i = 1, i + 1
+            elif c == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                break
+            elif line.startswith("<<<", i):
+                i += 2
+            elif line.startswith("<<", i):
+                d, i = _heredoc_word(line, i + 2)
+                if d:
+                    delims.append(d)
+                continue
+            i += 1
+        for d in delims:
+            end = next((m for m in range(k, len(lines)) if lines[m].strip() == d), None)
+            if end is None:
+                break
+            k = end + 1
+    return "\n".join(out)
+
+
+def _zsh_alternatives(word: str) -> list[str]:
+    """`(r|x)l` → rl·xl, `((r|q)|x)l` → rl·ql·xl (안쪽 묶음부터). 결과가 _ZSH_ALTERNATIVES 를 넘으면 묶음을 모두 `*` 로."""
+    out, todo = [], [word]
+    while todo:
+        w = todo.pop()
+        if not (m := _ZSH_GROUP.search(w)):
+            out.append(w)
+            continue
+        todo += [w[:m.start()] + alt + w[m.end():] for alt in m.group(0)[1:-1].split("|")]
+        if len(out) + len(todo) > _ZSH_ALTERNATIVES:
+            while (wider := _ZSH_GROUP.sub("*", word)) != word:
+                word = wider
+            return [word]
+    return out
+
+
+def _zsh_words(command: str) -> list[str]:
+    """원래 명령(heredoc 본문 뺌)을 공백으로 자른 조각 중 zsh 묶음·숫자 범위가 든 것을 펼친 낱말 (경로·glob 낱말)
+    (shlex·shellscan 은 `(`·`|`·`<` 에서 잘라 버려서 원문을 씀). `cat<r<->` 처럼 붙은 리다이렉트·연산자 글자에서 다시 자름."""
+    out = []
+    for tok in _strip_heredocs(command).split():
+        if not (_ZSH_GROUP.search(tok) or _ZSH_RANGE.search(tok)):
+            continue
+        for w in _zsh_alternatives(_ZSH_RANGE.sub("[0-9]*", tok)):
+            # 따옴표·`\` 는 셸이 벗기므로 지움 (`"r"(l|x)` → rl). 따옴표 속 `*` 가 glob 이 되어도 더 넓게 맞을 뿐
+            w = w.replace("'", "").replace('"', "").replace("\\", "")
+            out += [p for p in re.split(r"[;&|<>()]", w) if p]
+    return out
+
+
+# 명령 안에서 glob 동작을 바꾸는 옵션 (zsh setopt·unsetopt·emulate, bash shopt·set -o): 켜면 `^zz`·`r#l`·`+(r)l`·`R*`
+# (대소문자 무시)·숨김 이름까지 맞음. 그 문법을 다 따라가지 않고, glob 글자가 있으면 cwd 아래에 데이터로 풀리는 것이 있는지 봄
+_GLOB_OPTION_CMD = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?=[\s;&|)]|$)")
+_GLOB_OPTION = re.compile(r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob"
+                          r"|globsubst|braceccl|dotglob|extglob|globstar")
+_GLOB_CHARS = re.compile(r"[*?\[^~#(<]")
+
+
+def _glob_options(command: str) -> bool:
+    """명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지. 이름은 zsh 처럼 대소문자·`_` 를 무시 (EXTENDED_GLOB·no_glob_dots).
+    native hook 은 옵션 명령만 보여도 Python 에 넘김 (hook.rs glob_options)."""
+    text = _strip_heredocs(command)
+    return bool(_GLOB_OPTION_CMD.search(text)) and bool(_GLOB_OPTION.search(text.lower().replace("_", "")))
+
+
+def _cwd_reaches_data(cwd: str | None) -> bool | None:
+    """cwd 나 그 아래(숨김 폴더 포함, 폴더 링크는 안 따라감)에 데이터 폴더로 풀리는 것이 있는지. 링크만 풀어 봄
+    (링크 아닌 것은 cwd 안). 폴더가 MAX_GLOB_MATCHES 를 넘으면 None (다 못 봄)."""
+    base = cwd or os.getcwd()
+    if _self_data(_norm(base, None)):
+        return True
+    dirs, seen = [base], 0
+    while dirs:
+        d = dirs.pop()
+        if (seen := seen + 1) > MAX_GLOB_MATCHES:
+            return None
+        try:
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_symlink():
+                if _self_data(_norm(e.path, None)):
+                    return True
+            elif e.is_dir(follow_symlinks=False):
+                dirs.append(e.path)
+    return False
 
 
 def _bare_words(command: str, cwd: str | None) -> list[str] | None:
@@ -573,11 +853,16 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     if m := _STONER_KEYCHAIN.search(command):
         return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
     command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-    if (bare := _bare_words(command, cwd)) is None:
+    if (bare := _bare_words(command, cwd)) is None or (globbed := _glob_words(command, cwd, raw)) is None:
         return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
-    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
+    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare] + [(w, _norm(m, cwd)) for w, m in globbed]
     if hit := next((w for w, p in paths if _self_data(p)), None):
         return "self.data-path", f"{t('stoner 데이터')}: {hit}"
+    # glob 옵션을 바꾼 명령의 glob 낱말은 무엇이든 맞을 수 있다고 봄: cwd 아래에 데이터로 풀리는 것이 있으면 확인
+    if (_glob_options(raw) and _GLOB_CHARS.search(_strip_heredocs(raw))
+            and (reach := _cwd_reaches_data(cwd)) is not False):
+        why = t("glob 옵션을 바꾼 명령") if reach else t("낱말이 너무 많아 경로를 다 확인 못 함")
+        return "self.data-path", f"{t('stoner 데이터')}: {why}"
     if _SHELL_WRITE.search(command) and (
             hit := next((w for w, p in paths if _under(p, store.stoner_home()) and not _reports(p)), None)):
         return "self.home-write", f"{t('stoner 데이터')}: {hit}"
