@@ -471,6 +471,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             ])?;
         }
     }
+    if event == "PostToolUse" {
+        renew_only_assignment(&tx, session_id)?;
+    }
     for url in &prs {
         tx.execute(
             "INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)",
@@ -509,6 +512,53 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         return Ok(None);
     }
     Ok(Some(hook_context(event, &context.join("\n\n"))))
+}
+
+/// assignment.lease_sec: 비었거나 숫자가 아니면 기본값, 음수는 0 (failover.setting 과 같은 해석)
+fn lease_sec(conn: &rusqlite::Connection) -> rusqlite::Result<f64> {
+    const DEFAULT: f64 = 7200.0; // assignment.LEASE_DEFAULT
+    Ok(match db::get_setting(conn, "assignment_lease_sec")? {
+        Some(raw) if !raw.is_empty() => raw.trim().parse::<f64>().map(|v| v.max(0.0)).unwrap_or(DEFAULT),
+        _ => DEFAULT,
+    })
+}
+
+/// assignment.renew_on_tool_use (M1c): 진행 중 배정이 딱 하나인 세션의 도구 호출만 그 lease 를 갱신.
+/// lease 가 없거나(만료 안 되는 행) 이미 만료됐으면 그대로 — 만료된 lease 는 되살리지 않음
+fn renew_only_assignment(tx: &rusqlite::Transaction, session_id: &str) -> rusqlite::Result<()> {
+    let lease = lease_sec(tx)?;
+    if lease <= 0.0 {
+        return Ok(());
+    }
+    let me = db::resolve_session(tx, session_id)?;
+    let rows: Vec<(i64, i64, String, Option<f64>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT task_id, epoch, session_id, lease_until_active_tick FROM assignment WHERE ended_at IS NULL",
+        )?;
+        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    let mut mine = vec![];
+    for row in rows {
+        if row.2 == session_id || row.2 == me || db::resolve_session(tx, &row.2)? == me {
+            mine.push(row);
+        }
+    }
+    let [(task_id, epoch, _, Some(until))] = mine.as_slice() else {
+        return Ok(());
+    };
+    let clock: f64 = tx
+        .query_row("SELECT active FROM active_clock WHERE id = 1", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0.0);
+    if *until <= clock {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE assignment SET lease_until_active_tick = ? WHERE task_id = ? AND epoch = ?",
+        params![clock + lease, task_id, epoch],
+    )?;
+    Ok(())
 }
 
 fn hook_context(event: &str, context: &str) -> String {

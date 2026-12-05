@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import sync as sync_mod
 
@@ -335,9 +335,13 @@ _EN = {
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
     "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
-    "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가":
-        "user request board: no args shows it, set changes state or next step, add creates one by hand",
-    "set: 할 일 번호 또는 원 채널 메시지·handoff ID": "set: task number, or the source channel message / handoff ID",
+    "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가, heartbeat 로 내 배정 lease 갱신":
+        "user request board: no args shows it, set changes state or next step, add creates one by hand, "
+        "heartbeat renews my assignment's lease",
+    "set·heartbeat: 할 일 번호 또는 원 채널 메시지·handoff ID":
+        "set, heartbeat: task number, or the source channel message / handoff ID",
+    "heartbeat: 받은 handoff 의 epoch (inbox 의 'task #<id> · epoch <n>')":
+        "heartbeat: the epoch of the handoff you received (inbox line 'task #<id> · epoch <n>')",
     "add: 제목": "add: title",
     "다음 할 일 한 줄 (빈 글자면 지움)": "next step, one line (empty clears it)",
     "맡은 세션 ID": "owning session ID",
@@ -524,9 +528,12 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_task(args: argparse.Namespace) -> None:
-    from stoner import tasks
+    from stoner import assignment, tasks
     conn, now = store.connect(), time.time()
     try:
+        if args.action == "heartbeat":  # M1c: renew this session's lease on one task/epoch (own transaction)
+            print(tasks.heartbeat(conn, args.id or "", args.epoch, _current_session(None)))
+            return
         with conn:
             if args.action == "set":
                 task = tasks.update(conn, args.id, now, state=args.state, next_step=args.next, owner=args.owner,
@@ -540,6 +547,7 @@ def cmd_task(args: argparse.Namespace) -> None:
                 print(f"#{tid}")
                 return
     except (KeyError, ValueError) as e:
+        assignment.record_refusal(conn, e, now)  # M6: a refused stale or expired writer
         raise SystemExit(e.args[0])
     print(tasks.as_json(conn, now) if args.json else tasks.render(conn, now))
 
@@ -820,7 +828,9 @@ def cmd_ack(args: argparse.Namespace) -> None:
     try:
         with conn:
             mailbox.ack(conn, args.id, session, time.time(), args.state)
-    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous) — 아무것도 안 바뀜
+    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous), M1c: 만료(Expired) — 아무것도 안 바뀜
+        from stoner import assignment
+        assignment.record_refusal(conn, e, time.time())
         raise SystemExit(str(e))
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
@@ -860,6 +870,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in assignment.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
@@ -1030,9 +1041,11 @@ def main() -> None:
     who_p = sub.add_parser("who", help=t("살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)"))
     who_p.add_argument("--tag", help=t("이 태그가 붙은 작업 단위에서 작업한 세션만"))
     from stoner import tasks as tasks_mod
-    task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가"))
-    task_p.add_argument("action", nargs="?", choices=["list", "set", "add"], default="list")
-    task_p.add_argument("id", nargs="?", help=t("set: 할 일 번호 또는 원 채널 메시지·handoff ID"))
+    task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가, "
+                                           "heartbeat 로 내 배정 lease 갱신"))
+    task_p.add_argument("action", nargs="?", choices=["list", "set", "add", "heartbeat"], default="list")
+    task_p.add_argument("id", nargs="?", help=t("set·heartbeat: 할 일 번호 또는 원 채널 메시지·handoff ID"))
+    task_p.add_argument("--epoch", type=int, help=t("heartbeat: 받은 handoff 의 epoch (inbox 의 'task #<id> · epoch <n>')"))
     task_p.add_argument("words", nargs="*", help=t("add: 제목"))
     task_p.add_argument("--state", choices=list(tasks_mod.STATES))
     task_p.add_argument("--next", help=t("다음 할 일 한 줄 (빈 글자면 지움)"))
