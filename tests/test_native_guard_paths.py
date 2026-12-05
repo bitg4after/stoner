@@ -365,3 +365,17 @@ def test_native_hook_deadline_owns_the_answer(native_dir, box):
         p.kill()
         os.close(rd)
     assert waited < 5, waited
+
+
+def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
+    """#158 리뷰: 감시 시계가 응답권을 잡으면 프로세스 종료도 감시 시계가 맡음 — 그룹 종료로 풀려난 일반 경로가 먼저
+    exit 해서 마감 확인이 안 나가면 안 됨. 마감 확인 쓰기를 늦춰(지연 주입) 그 사이 일반 경로가 끝나려 해도 확인이 한 번 나감."""
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)
+    for _ in range(3):
+        out = run_hook([str(native_dir / "stoner-hook")],
+                       {**env, "STONER_PYTHON": str(slow), "STONER_TEST_DEADLINE_WRITE_DELAY_MS": "120"}, payload)
+        assert out.count("permissionDecision") == 1 and decision(out) == "ask", out

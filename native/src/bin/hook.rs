@@ -1699,6 +1699,10 @@ fn start_watchdog() {
             // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
             let (done, wait) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                if let Some(ms) = db::env_nonempty("STONER_TEST_DEADLINE_WRITE_DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
+                    // 시험용 지연 주입: 다른 스레드가 먼저 프로세스를 끝낼 수 있는지 봄 (ANSWER_WRITE_WAIT 안으로 제한)
+                    std::thread::sleep(std::time::Duration::from_millis(ms.min(150)));
+                }
                 let out = format!("{}\n", overtime_ask());
                 // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
                 unsafe {
