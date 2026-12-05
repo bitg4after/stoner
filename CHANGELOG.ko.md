@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 - 실행 승인이 켜져 있으면 허용 폴더 밖이라 거부된 첨부와 작업 폴더 밖이라 거부된 `--to new:` 띄우기가 일회 승인 요청이 됩니다. 거부 줄 끝에 요청 ID가 붙고, 승인 전용 대화에 전체 경로·크기·SHA-256·보낼 곳·비밀값을 가린 미리 보기가 올라갑니다. 10분 안에 `/run <코드>`를 입력하면 바이트·폴더 identity·보낼 곳·승인 대화를 다시 확인한 뒤 그 대상만 한 번 실행합니다. 비밀 파일은 요청이 되지 않고, 보내다 끊긴 것은 `execution-unknown`으로 남기고 다시 보내지 않습니다.
+- 테스트가 실제 사용자 DB 를 열 수 없게 합니다. pytest 안(`PYTEST_CURRENT_TEST` 또는 `_pytest` 로드)에서 `store.connect()`·읽기 전용 query 열기·검색 색인이 실제 홈의 `~/.stoner`, `~/.local/share/stoner`, 설치 표시 파일로 찾은 설치 폴더 안 경로(심볼릭 링크를 푼 위치 포함)를 파일을 만들기 전에 `RealDBInTest` 로 거부합니다. 실제 홈은 `HOME` 이 아니라 계정 정보에서 읽습니다. `tests/conftest.py` 가 격리 fixture 를 `__all__` 로 내보내 테스트 폴더 밖에서 `from tests.conftest import *` 해도 격리됩니다. 이 가드로 테스트 수집 중 `mcp_server` import 가 모듈 수준 `store.work_root()` 로 실제 DB 를 열고 스키마까지 올릴 수 있던 것을 찾아, 테스트 세션은 `pytest_configure` 에서 `STONER_DB` 를 임시 경로로 둡니다.
+
 - M2b: `stoner codex-telegram` 이 승인 카드를 승인 원장에 출처 `codex` 로 기록합니다(카드 표시, 텔레그램 결정, 만료, Codex 에서 닫힘, 연결 끊김). 결정은 Codex 에 답을 보낸 뒤, 카드에 표시하기 전에 기록하며 원장 쓰기는 그림자라 실패해도 답을 막지 않습니다. 행에는 짧은 주제·대상 digest·실제 시각만 남고 명령 원문과 버튼 nonce 는 남지 않으며 어떤 권한도 만들지 않습니다. 질문과 카드 없이 자동 거절된 요청은 기록하지 않습니다. 브리지가 죽어 열린 채 남은 카드는 기한이 지난 뒤 sync 가 expired 로 바꾸고 따라잡기로 표시합니다. codex 항목은 `stoner approval` 의 원본 차이에 나오지 않으며 /pending·run 목록·할 일표는 그대로입니다.
 - Codex 원장의 대상 digest 를 일반 sha256 대신 설치마다 한 번 만드는 키(설정 표에 저장)로 HMAC 합니다. 짧은 명령을 추측 해시로 원장 행이나 내보낸 결과에서 되찾을 수 없습니다. 설치 키를 읽지 못하면 그 턴에만 쓰는 키를 쓰고 digest 를 `hmac-sha256-ephemeral:` 로 표시합니다. `stoner codex-telegram` 의 원장 기록은 DB 가 바쁘면 최대 0.25초만 기다려, 카드 수정과 다음 Codex 메시지 처리가 최대 3초 늦어지지 않게 합니다. 시간이 지나 못 쓴 기록은 메모리 큐에 두고 다음 이벤트 때와 턴 끝에 한 번 더 순서대로 다시 쓰므로, DB 가 잠긴 동안 내린 결정도 기록되고 나중에 expired 로 바뀌지 않습니다. 턴마다 이벤트·지연·쓰기 실패·버림 건수를 `health.v1.approval_ledger_write` 관측으로 남깁니다. 운영자 안내는 턴마다 한 번입니다.
 
