@@ -587,6 +587,39 @@ def assignment_line(conn: sqlite3.Connection, m: Message) -> str | None:
     return assignment.delivery_line(conn, m.id)
 
 
+# 아직 끝나지 않은 handoff (수락 전이거나 수락만 한 상태). 'working' 은 이미 착수한 것이라 안내하지 않음
+HANDOFF_OPEN_STATES = ("submitted", "accepted")
+
+
+def open_handoff(m: Message) -> bool:
+    return m.kind == "handoff" and m.state in HANDOFF_OPEN_STATES
+
+
+def startable(conn: sqlite3.Connection | None, m: Message) -> bool:
+    """수락하면 이번 턴에 바로 시작할 handoff: 사용자가 채널로 직접 보낸 요청(from external:<채널>) 또는 확인된 dispatcher 의
+    배정(assignment_mark). 일반 에이전트의 handoff 는 참고 정보라 아님. 문구에만 쓰고 권한은 주지 않음.
+    Rust(native mailbox.rs startable)도 같은 판정."""
+    if not open_handoff(m):
+        return False
+    if m.sender.startswith(EXTERNAL_PREFIX):
+        return True
+    return conn is not None and assignment_mark(conn, m.kind, m.sender, m.id) is not None
+
+
+def handoff_lines(conn: sqlite3.Connection | None, messages) -> list[str]:
+    """#244: 받은 메시지를 읽는 화면(hook 주입·stoner inbox·MCP inbox) 끝에 붙일 안내. 열린 handoff 가 있으면 ack 안내,
+    그중 착수할 수 있는 것(startable)이 있으면 그 ID 를 밝힌 '수락했으면 이번 턴에 바로 시작' 안내.
+    Rust(native mailbox.rs handoff_lines)도 같은 모양."""
+    messages = [m for m in messages if open_handoff(m)]
+    if not messages:
+        return []
+    ids = [m.id for m in messages if startable(conn, m)]
+    lines = [shared.text("mailbox.handoff_ack")]
+    if ids:
+        lines.append(shared.text("mailbox.handoff_start", ids=", ".join(f"#{i}" for i in ids)))
+    return lines
+
+
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
     """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
     conn 이 있으면 확인된 dispatcher 의 배정 표시(assignment_mark)와 dispatcher 가 넘긴 사용자 채널 요청 표시·원문 줄(user_mark)을 붙임.
@@ -606,5 +639,6 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")
         if conn is not None and (task_line := assignment_line(conn, m)):  # 메시지 묶음 끝 (원문 줄·본문 순서 유지)
             lines.append(task_line)
+    lines.extend(handoff_lines(conn, messages))
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)
