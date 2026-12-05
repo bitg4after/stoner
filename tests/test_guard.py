@@ -495,6 +495,39 @@ def test_self_protect_glob_options_reach_outside_cwd_and_other_switches(monkeypa
         assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
 
 
+def test_self_protect_nested_shell_strings_are_checked_as_commands(monkeypatch, tmp_path):
+    """#155 리뷰: `bash -c '…'`·`eval '…'` 문자열 안 명령의 경로는 바깥에서 한 낱말이라 상대 경로·glob 을 안 풀었음
+    → 셸 명령으로 다시 판정 (깊이 상한, 해석 못 하면 확인)."""
+    import shlex
+    _zsh_box(monkeypatch, tmp_path)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/x.txt").write_text("x")
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    db = "../h/app/data/db.sqlite"
+
+    def nest(cmd: str, depth: int) -> str:
+        for _ in range(depth):
+            cmd = "bash -c " + shlex.quote(cmd)
+        return cmd
+
+    for command in [f"bash -c 'cat {db}'", f'bash -c "cat {db}"', f"sh -c 'cat {db}'", f"ksh -c 'cat {db}'",
+                    "/bin/zsh -c 'cat ../h/a*/data/db.sqlite'", f"dash -c 'cat {db}'", f"eval 'cat {db}'",
+                    f"eval cat {db}", f"bash -lc 'cat {db}'", f"bash --norc -o pipefail -c 'cat {db}'",
+                    f"bash -c -e 'cat {db}'", f"env X=1 bash -c 'cat {db}'", f"\"bash\" -c 'cat {db}'",
+                    f"find . -exec sh -c 'cat {db}' \\;", f"xargs -I{{}} bash -c 'cat {db}'",
+                    f"echo `bash -c 'cat {db}'`", f"echo $(eval 'cat {db}')", f"ls && (sh -c 'cat {db}')",
+                    "zsh -c 'setopt extendedglob; cat ../h/^zz/data/db.sqlite'",
+                    f"bash -c \"sh -c 'cat {db}'\"", nest(f"cat {db}", 3),
+                    nest("ls", 8),  # 깊이 상한을 넘으면 확인
+                    "bash -c $'cat ../h/app/data/db.sq\\x6cite'"]:  # 해석 못 하는 따옴표 → 확인
+        assert guard.self_protect("Bash", {"command": command}, str(clean)), command
+    for command in ["bash -c 'cat ../other/x.txt'", "sh -c 'echo hi'", "eval echo hi", "bash -c 'ls -la'",
+                    "find . -exec sh -c 'echo $0' {} \\;", "git commit -m \"bash -c 'cat x'\"", nest("ls", 3),
+                    "zsh -c 'cat ../other/*'", "bash -o pipefail -c 'grep -rn foo . | head'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+
+
 def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):
     """`**` 낱말이 많아도 트리는 한 번만 훑음(낱말마다 다시 훑어 1,000개면 75초). 상한은 명령 전체에 한 번:
     MAX_GLOB_DIRS 는 새로 읽은 폴더 수, MAX_GLOB_VISITS 는 모든 낱말이 본 폴더 수 합 (#150 리뷰·재리뷰)."""

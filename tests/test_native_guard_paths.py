@@ -45,10 +45,14 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     "set -4; cat */x/h", "setopt -4; cat **/h", "options[extendedglob]=on; cat ../h/^zz/data/db.sqlite",
     "zsh -o extendedglob -c 'cat ../h/^zz/data/db.sqlite'", "zsh --extendedglob -c 'cat ../h/^zz/data/db.sqlite'",
     "zsh -4 -c 'cat */x/h'", "bash -O extglob -c 'cat ../h/+(app)/data/db.sqlite'",
+    # #155 리뷰: 셸 문자열(`bash -c '…'`·`eval '…'`) 안 명령도 셸 명령으로 판정
+    "bash -c 'cat ../h/app/data/db.sqlite'", "sh -c \"cat ../h/app/data/db.sqlite\"", "eval 'cat ../h/app/data/db.sqlite'",
+    "zsh -c 'cat ../h/a*/data/db.sqlite'", "bash -c 'cat r*'", "bash -lc 'cat rl'", "\"bash\" -c 'cat rl'",
 ]
-# Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법) 판정은 None 인 호출
+# Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법·셸 문자열) 판정은 None 인 호출
 ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt",
-            "setopt extendedglob; cat ../other/^zz", "zsh -o extendedglob -c 'cat ../other/*'"]
+            "setopt extendedglob; cat ../other/^zz", "zsh -o extendedglob -c 'cat ../other/*'",
+            "bash -c 'cat ../other/x.txt'", "eval echo hi"]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",

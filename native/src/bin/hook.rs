@@ -1692,6 +1692,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_shell_strings_are_handed_to_python() {
+        // 셸 문자열 안 명령은 Python 이 셸 명령으로 다시 판정 (guard._nested_scripts) → Rust 는 넘김
+        for c in ["bash -c 'cat x'", "sh -c \"cat x\"", "/bin/zsh -c 'ls'", "ksh -c x", "dash -c x", "bash -lc 'ls'",
+                  "bash --norc -o pipefail -c 'ls'", "env X=1 bash -c ls", "\"bash\" -c ls", "b\\ash -c ls",
+                  "find . -exec sh -c 'ls' \\;", "eval 'cat x'", "eval cat x", "echo `eval x`", "echo $(eval x)",
+                  "(sh -c ls)", "ls && eval x", "bash -c $'cat \\x41'"] {
+            assert!(nested_shell(c), "{c:?}");
+        }
+        for c in ["cat bash.txt", "git status", "ls -c", "echo evaluate", "bash script.sh", "zsh", "grep -n sh x",
+                  "cat medieval.txt"] {
+            assert!(!nested_shell(c), "{c:?}");
+        }
+    }
+
+    #[test]
     fn recursive_globs_share_one_walk_and_budget() {
         let tmp = std::env::temp_dir().join(format!("hook-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
