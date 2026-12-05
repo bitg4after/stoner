@@ -1300,8 +1300,10 @@ def test_self_protect_review_163_ordinary_commands(monkeypatch, tmp_path):
     venv = '[ -x "$ROOT/venv/bin/python" ] || "$PY" -m venv "$ROOT/venv"'
     version = ("version=$(python3 -c 'import tomllib; print(tomllib.load(open(\"pyproject.toml\", \"rb\"))"
                "[\"project\"][\"version\"])')")
-    keep_asking = ['"$PY" -m pytest -q', "$(which python) -m pytest -q", 'zsh -c "$cmd"', venv]
-    allowed = ['PY=python3; "$PY" -m pytest -q', f"PY=python3.12; {venv}",
+    # 재리뷰 ①: 대입과 쓰는 명령 사이에 다른 명령이 있으면 값이 유지된다고 증명 못 함 → 확인 유지
+    keep_asking = ['"$PY" -m pytest -q', "$(which python) -m pytest -q", 'zsh -c "$cmd"', venv,
+                   f"PY=python3.12; {venv}"]
+    allowed = ['PY=python3; "$PY" -m pytest -q', "python3 -c 'p=\"README\"; print(open(p).readline())'",
                "python3 -c 'import os; print(\"os.environ\")'", "node -e 'console.log(\"process.env\")'",
                "echo \"python3 -c 'import os; os.system(x)'\"",
                "python3 -c \"p = 'README'; print(open(p).read())\"",
@@ -1319,6 +1321,42 @@ def test_self_protect_review_163_ordinary_commands(monkeypatch, tmp_path):
                     "uv run --with x python -c 'open(\"rl\")'", "timeout 5 python3 -c 'open(\"rl\")'",
                     "xargs -n1 python3 -c 'open(\"rl\")'", "py''thon3 -c 'open(\"rl\")'", "p\\ython3 -c 'open(\"rl\")'"]:
         assert guard.self_protect("Bash", {"command": command}, str(work)), command
+
+
+def test_self_protect_review_163_rereview_no_new_bypass(monkeypatch, tmp_path):
+    """#163 재리뷰: 조금이라도 불확실하면 펼치지 않고 확인 유지 (새 우회 경로 0 이 먼저)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in [
+        # ① 대입과 쓰는 명령 사이의 함수·source·.·eval·서브셸·아무 명령, 서브셸 안 대입
+        "c=rm; f; $c x", "c=rm; source x.sh; $c x", "c=rm; . ./x.sh; $c x", "c=rm; eval y; $c x",
+        "c=rm; true; $c x", "(c=rm); $c x", "c=rm; (true); $c x", "c=rm; { true; }; $c x",
+        "f() { c=cat; }; c=ls; f; $c rl",
+        # ② 코드 안 변수: 쓰기 전 대입·조건 식·이어 붙이기·다시 대입·함수 안 대입·Python 아닌 언어
+        "python3 -c \"open(p); p='README'\"", "python3 -c \"p='README' if x else y; open(p)\"",
+        "python3 -c \"p='README'+x; open(p)\"", "python3 -c \"p='README'\nfor p in q: pass\nopen(p)\"",
+        "python3 -c \"def f():\n    p='README'\nopen(p)\"", "python3 -c \"p='README'; p=input(); open(p)\"",
+        "python3 -c \"p='rl'; open(p)\"", "python3 -c \"p=f'{x}'; open(p)\"", "python3 -c \"[p:='rl']; open(p)\"",
+        "ruby -e \"p='README'; File.read(p)\"", "node -e \"const p='README'; require('fs').readFileSync(p)\"",
+        # ② 문자열 안에서 실행되는 식 (f-string·Ruby #{}·JS 템플릿·Perl @{[ ]}·PHP {$}) 은 비우지 않음
+        "python3 -c 'print(f\"{open(chr(114)+chr(108)).read()}\")'",
+        "ruby -e 'puts \"#{File.read(%q(rl))}\"'",
+        "node -e 'console.log(`${require(\"fs\").readFileSync(\"rl\")}`)'",
+        "perl -e 'print \"@{[ `cat rl` ]}\"'",
+        # ③ 래퍼별 옵션: 값 없는 옵션(sudo -n)·값 있는 옵션(xargs -n 1)·모르는 옵션은 보수적으로 (모든 낱말에서 찾음)
+        "sudo -n python3 -c 'open(\"rl\")'", "sudo -nE python3 -c 'open(\"rl\")'", "xargs -n 1 python3 -c 'open(\"rl\")'",
+        "xargs -0 -n 2 python3 -c 'open(\"rl\")'", "timeout -s KILL 5 python3 -c 'open(\"rl\")'",
+        "timeout --foreground 5 python3 -c 'open(\"rl\")'", "nice -n 5 python3 -c 'open(\"rl\")'",
+        "nice -5 python3 -c 'open(\"rl\")'", "stdbuf -oL python3 -c 'open(\"rl\")'",
+        "env -i PATH=/usr/bin python3 -c 'open(\"rl\")'", "env --unknown python3 -c 'open(\"rl\")'",
+        "uv run --unknown-flag python -c 'open(\"rl\")'", "uv --quiet run python -c 'open(\"rl\")'",
+        "conda run -n base python -c 'open(\"rl\")'", "poetry run python -c 'open(\"rl\")'",
+        "sudo -u me -n python3 -c 'open(\"rl\")'", "doas -u me python3 -c 'open(\"rl\")'",
+    ]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'p=\"README\"; print(open(p).readline())'",
+                    "python3 -c \"p = 'README'\nprint(open(p).read())\"", "python3 -c 'print(f\"{1+1}\")'",
+                    "sudo -n python3 -c 'print(1)'", "xargs -n 1 echo python3 -c 'open(x)'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
 
 
 def test_self_protect_interpreter_code_strings(monkeypatch, tmp_path):
