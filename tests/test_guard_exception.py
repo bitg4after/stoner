@@ -523,6 +523,63 @@ def test_unresolvable_new_targets_get_no_exception(benv, monkeypatch, capsys, tm
     assert gx().binding(command, str(work), d) is None
 
 
+@pytest.mark.parametrize("command", [
+    "sed -n 1p rl", "tar -cf out.tar rl", "env cat rl", "command cat rl", "nice cat rl", "/usr/bin/env cat rl",
+    "cat -Z rl", "cat --show-all rl", "head -5 rl", "touch -r rl new", "cp -t . rl", "launchctl load rl",
+    "launchctl setenv FOO 1 && sed -n 1p rl",
+])
+def test_only_commands_whose_operands_are_known_get_an_exception(benv, monkeypatch, capsys, linked, command):
+    """Re-review r3 ①: an allow-list — unknown commands, wrappers or options keep asking."""
+    work, _ = linked
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert d.verdict == gp().ASK and not d.incomplete
+    assert gx().binding(command, str(work), d) is None
+
+
+@pytest.mark.parametrize("command", [
+    "cat rl", "cat -n rl", "cat -- rl", "head -n 3 rl", "head -n3 rl", "tail -n 2 rl", "wc -l rl", "cat -bn rl",
+    "cp rl copy", "cat rl > out.txt 2>&1", COMMAND, f"{COMMAND} > new.log",
+])
+def test_supported_commands_get_a_binding(benv, monkeypatch, capsys, linked, command):
+    work, _ = linked
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert d.verdict == gp().ASK and not d.incomplete
+    assert gx().binding(command, str(work), d) is not None
+
+
+def test_new_file_parent_follows_links_before_dotdot(benv, monkeypatch, capsys, tmp_path):
+    """Re-review r3 ②: `lnk/../new.log` lands in the link target's parent, not next to `lnk`."""
+    work, a, b = tmp_path / "w", tmp_path / "a", tmp_path / "b"
+    for p in (work, a / "sub", b / "sub"):
+        p.mkdir(parents=True)
+    (work / "lnk").symlink_to(a / "sub")
+    command = f"{COMMAND} > lnk/../new.log"
+    ready(benv, monkeypatch, capsys, command=command, cwd=str(work))
+    (work / "lnk").unlink()
+    (work / "lnk").symlink_to(b / "sub")  # the OS now writes b/new.log
+    assert hook(command, cwd=str(work)) == "ask"
+    (work / "lnk").unlink()
+    (work / "lnk").symlink_to(a / "sub")
+    assert hook(command, cwd=str(work)) is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any folder")
+@pytest.mark.parametrize("target", ["locked/new.log", "locked/x", "new.log/", "lnk/../x/"])
+def test_unclear_new_targets_get_no_exception(benv, tmp_path, target):
+    """Re-review r3 ②: a target we cannot stat (no permission) is not a 'new file'; nor are odd names."""
+    work = tmp_path / "w"
+    (work / "locked").mkdir(parents=True)
+    (work / "locked" / "x").write_text("x")
+    (work / "locked").chmod(0)
+    try:
+        command = f"{COMMAND} > {target}"
+        d = gp().evaluate(command, str(work), "unmarked")
+        assert d.verdict == gp().ASK
+        assert gx().binding(command, str(work), d) is None
+    finally:
+        (work / "locked").chmod(0o700)
+
+
 # ---------------------------------------------------------------- lifetime and invalidation
 
 
