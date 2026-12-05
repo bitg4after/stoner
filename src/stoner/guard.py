@@ -26,6 +26,9 @@ from pathlib import Path
 from stoner import i18n, readonly, shared, shellscan, store
 
 _EN = {
+    "일회 예외: stoner exception request '<이 명령>' → 승인 전용 대화에서 사용자가 승인하면 10분 안에 한 번 이 확인을 건너뜀":
+        "One-time exception: stoner exception request '<this command>' → once the user approves it in the approval "
+        "conversation, this check is skipped once within 10 minutes",
     "일상 stoner MCP 도구": "Routine Stoner MCP tool",
     "차단 (다른 사람의 요청을 받은 세션): {what}": "Blocked (this session received another person's request): {what}",
     "비밀값 읽기": "reading secrets",
@@ -283,7 +286,22 @@ _MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "p
               "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
 FAST_READ = "fast_read"  # allow(기본): 읽기만 하는 명령은 확인 없이 허용 · quiet: stoner 확인만 안 띄움 · off: 예전처럼
 FAST_READ_MODES = ("allow", "quiet", "off")
-EVALUATOR = "guard_evaluator"  # Bash 판정기: legacy(기본) | table (M4 guard_policy)
+EVALUATOR = "guard_evaluator"  # Bash 판정기: legacy(기본) | table (M4 guard_policy, 터미널 승인한 값일 때만)
+
+
+def evaluator(conn) -> str:
+    """hook 이 쓸 Bash 판정기. table 은 사람이 터미널에서 승인한 값일 때만 (세션·스크립트가 쓴 값이면 legacy 그대로).
+    legacy 로 되돌리기는 승인 없이 됨."""
+    value = store.get_setting(conn, EVALUATOR, "legacy").strip()
+    return "table" if value == "table" and store.command_approved(conn, EVALUATOR, value) else "legacy"
+
+
+def provenance(conn, session_id: str) -> str:
+    """판정 표의 세션 출처: dispatcher · marked(다른 사람의 요청을 받은 세션) · unmarked. check 와 같은 기준."""
+    sid = store.resolve_session(conn, session_id)
+    if is_dispatcher(conn, sid, session_id):
+        return "dispatcher"
+    return "marked" if guarded(conn, sid) else "unmarked"
 
 
 def fast_read_mode(conn) -> str:
@@ -1141,6 +1159,9 @@ DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용�
                    "(stoner send --kind handoff --to new). 지시서는 작업 폴더 .brief/ 에.")
 
 
+# 표 판정기 + 일회 예외가 켜졌을 때 확인 이유에 붙이는 안내 (guard_exception)
+EXCEPTION_HINT = "일회 예외: stoner exception request '<이 명령>' → 승인 전용 대화에서 사용자가 승인하면 10분 안에 한 번 이 확인을 건너뜀"
+
 # dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
 READ_HINT = ("stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
              "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
@@ -1233,9 +1254,14 @@ def check(payload: dict) -> str | None:
         work_dirs = None
         relay_only = False
         fast_read = fast_read_mode(conn)
-        # M4 판정 표: 설정 guard_evaluator=table 일 때만 (기본 legacy). Bash 만. 모듈은 그때만 읽음 (hook 호출마다 import 비용)
+        # M4 판정 표: 설정 guard_evaluator=table 을 터미널에서 승인했을 때만 (기본 legacy). Bash 만. 모듈은 그때만 읽음
+        # (hook 호출마다 import 비용). 일회 예외(guard_exception)도 표일 때만, 그 설정도 터미널 승인
         table = tool == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str) \
-            and store.get_setting(conn, EVALUATOR, "legacy").strip() == "table"
+            and evaluator(conn) == "table"
+        excepting = False
+        if table and not dispatcher:
+            from stoner import guard_exception
+            excepting = guard_exception.enabled(conn)
         safe_mcp: frozenset[str] = frozenset()
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
@@ -1271,6 +1297,11 @@ def check(payload: dict) -> str | None:
         from stoner import guard_policy
         provenance = "dispatcher" if dispatcher else "marked" if marked else "unmarked"
         d = guard_policy.evaluate(command, cwd_s, provenance, session_id, principles)
+        excepting = excepting and d.verdict == ASK and not d.incomplete and provenance != "dispatcher"
+        if excepting:
+            from stoner import guard_exception
+            if guard_exception.lift(session_id, cwd_s, command):
+                return None  # 사람이 승인한 일회 예외: guard 가 막지 않을 뿐, Claude Code 자체 권한 확인은 그대로
         verdict = (d.verdict, d.reason) if d.family == "marked" else None
         table_self = d.reason if d.family == "self" else None
     else:
@@ -1317,6 +1348,8 @@ def check(payload: dict) -> str | None:
         decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
     if data:  # stoner 기록은 명령으로 읽으면 확인 없이 됨 → 다음부터 그 길로
         reason += "\n" + t(READ_HINT)
+    if excepting and decision == ASK and not marked:  # 일회 예외가 켜졌을 때만 (요청은 보호 중인 세션이 없을 때만 됨)
+        reason += "\n" + t(EXCEPTION_HINT)
     if decision == ASK:
         _observe_prompt(payload, session_id)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,

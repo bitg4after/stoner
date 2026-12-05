@@ -260,6 +260,7 @@ def test_preview_and_hook_use_the_same_rules(sessions):
     gp = policy()
     with sessions:
         store.set_setting(sessions, "guard_evaluator", "table")
+        store.approve_setting(sessions, "guard_evaluator")  # 표 판정기는 터미널에서 승인한 값일 때만 (M4 후속)
     for mention, invocation, _ in PAIRS:
         for command in (mention, invocation):
             d = gp.evaluate(command, "/repo", "marked")
@@ -277,6 +278,7 @@ def test_table_allow_is_not_an_auto_approval(sessions):
     gp = policy()
     with sessions:
         store.set_setting(sessions, "guard_evaluator", "table")
+        store.approve_setting(sessions, "guard_evaluator")  # 표 판정기는 터미널에서 승인한 값일 때만 (M4 후속)
     for mention, _, _ in PAIRS:
         d = gp.evaluate(mention, "/repo", "unmarked")
         assert d.verdict == "allow" and d.auto_approve is False, mention

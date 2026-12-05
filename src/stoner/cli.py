@@ -11,12 +11,27 @@ from pathlib import Path
 from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import engine_capabilities
+from stoner import guard_exception as exception_mod
 from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
-    "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)":
-        "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt)",
+    "{key}={value} 는 승인이 필요 없음": "{key}={value} needs no approval",
+    "승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)":
+        "not approved (type the number shown, in a terminal that is not an agent session or script)",
+    "{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}":
+        "{key} saved. Not approved → a person runs stoner config approve {key} in a terminal",
+    "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)":
+        "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt; "
+        "needs terminal approval)",
+    "guard 확인 한 번 건너뛰기 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)":
+        "request skipping one guard check (created only when a person approves it in the approval conversation)",
+    "지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청":
+        "ask to skip the guard check for this command in the current folder once within 10 minutes",
+    "확인이 뜬 명령 그대로": "the exact command that was checked",
+    "일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀":
+        "one-time exception request #{id}: if the user approves it in the approval conversation within 10 minutes, "
+        "the guard check for this command is skipped once",
     "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)":
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
@@ -656,6 +671,22 @@ def cmd_scope(args: argparse.Namespace) -> None:
             id=rid))
 
 
+def cmd_exception(args: argparse.Namespace) -> None:
+    """M4: 일회 예외 요청만 (만들기는 승인 전용 대화의 사람만, listen 메모리에)."""
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    from stoner import oprequest
+    conn = store.connect()
+    try:
+        rid = oprequest.request_exception(conn, session, os.getcwd(), args.guarded_command, time.time())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
+    print(t("일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀", id=rid))
+
+
 def _tag_new_notice(conn, spec: str | None) -> None:
     if spec:  # 새로 만든 태그 한 줄 알림 (dispatcher 가 사용자 응답에 붙임)
         from stoner import tags
@@ -960,7 +991,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **net_inbox.SETTINGS,
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
                guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
-               "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)",
+               "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
@@ -980,16 +1011,26 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING)
+# + M4 판정 표·일회 예외 켜기 (guard_evaluator=table·guard_exceptions=on 은 승인된 값일 때만, legacy·off 는 그대로)
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING)
 
 
 def _approve(conn, key: str) -> None:
     """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
     if key not in APPROVED_KEYS:
         raise SystemExit(t("승인할 설정 아님: {key} ({keys})", key=key, keys=" · ".join(APPROVED_KEYS)))
+    if key in exception_mod.APPROVED:  # M4 판정 표·일회 예외: 에이전트 표지 없는 터미널에서 숫자를 따라 칠 때만
+        value = store.get_setting(conn, key, "")
+        if value != exception_mod.ENABLING[key]:
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
+        if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
+            raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
+        print(t("{key} 승인", key=key))
+        return
     if not sys.stdin.isatty():
         raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
     value = store.get_setting(conn, key, "")
@@ -1023,8 +1064,10 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if value != "random" and value not in palettes.NAMES:
                     raise SystemExit(t("모르는 팔레트: {v} (random · {names})", v=args.value, names=" · ".join(palettes.NAMES)))
                 store.set_setting(conn, args.key, value)
-            elif args.key == "guard_evaluator" and args.value not in ("legacy", "table"):
+            elif args.key == guard.EVALUATOR and args.value not in ("legacy", "table"):
                 raise SystemExit("guard_evaluator: legacy | table")
+            elif args.key == exception_mod.SETTING and args.value not in ("off", "on"):
+                raise SystemExit("guard_exceptions: off | on")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1035,7 +1078,15 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in userrun.APPROVED:
+                if args.key in exception_mod.APPROVED:
+                    # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
+                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
+                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
+                    exception_mod.forget(conn, args.key)
+                    if args.value == exception_mod.ENABLING[args.key]:
+                        if not exception_mod.approve_at_terminal(conn, args.key, args.value):
+                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
+                elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨
                     off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
@@ -1056,6 +1107,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
             if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
+            if args.key in exception_mod.APPROVED:
+                exception_mod.forget(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
@@ -1070,7 +1123,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
-            else scope_mod.t if key in scope_mod.SETTINGS else t
+            else scope_mod.t if key in scope_mod.SETTINGS \
+            else exception_mod.t if key in exception_mod.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -1289,6 +1343,11 @@ def main() -> None:
     scr.add_argument("--uses", type=int, default=3, help=t("횟수 (1~10, 기본 3)"))
     scr.add_argument("--hours", type=float, default=4.0, help=t("기한 (시간, 최대 336, 기본 4)"))
     scr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
+    exc = sub.add_parser("exception", help=t("guard 확인 한 번 건너뛰기 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)"))
+    exc_sub = exc.add_subparsers(dest="exception_action", required=True)
+    exr = exc_sub.add_parser("request", help=t("지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청"))
+    exr.add_argument("guarded_command", help=t("확인이 뜬 명령 그대로"))
+    exr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1540,6 +1599,8 @@ def main() -> None:
             approval.main(args.json)
     elif args.command == "scope":
         cmd_scope(args)
+    elif args.command == "exception":
+        cmd_exception(args)
     elif args.command == "health":
         from datetime import date
         from stoner import health
