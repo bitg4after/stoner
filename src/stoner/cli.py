@@ -645,10 +645,11 @@ def cmd_goal(args: argparse.Namespace) -> None:
 
 
 def cmd_log(args: argparse.Namespace) -> None:
-    conn = store.connect()
-    if args.file:
+    if args.file:  # 로그 파일만 읽음: DB 를 열지 않음 (guard 가 읽기 전용으로 허용하는 근거, #176 리뷰 1)
         print(trail.tail(args.file, args.n, args.grep))
-    elif args.msg:
+        return
+    conn = store.connect()
+    if args.msg:
         out = trail.message(conn, args.msg, time.time())
         if out is None:
             raise SystemExit(trail.t("메시지 #{id} 없음", id=args.msg.strip().lstrip("#")))
