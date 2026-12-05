@@ -2,7 +2,8 @@
 
 The declaration lookup is read-only and can be exercised by future L4 adapter fixtures.
 At the user boundary, send --explain --json previews the normal destination and accepts
-repeatable --require flags. A preview may recommend a target but never sends a message.
+repeatable --require flags. Recipients list all currently open sessions matched by the address
+with each session's missing capabilities. Target is the recommendation for the given requirements. A preview may recommend a target but never sends a message.
 """
 import importlib
 import json
@@ -153,7 +154,7 @@ def test_versioned_declaration_names_l4_operation_and_evidence(engine, transport
 
 @m8
 def test_unverified_adapter_version_does_not_inherit_tested_support():
-    table = declarations().declaration("codex", "codex-queue", version="unverified-future-version")
+    table = declarations().declaration("codex", "codex-queue", adapter_version="unverified-future-version")
     assert all(table["capabilities"][name]["status"] == "unknown" for name in OPERATIONS)
 
 
@@ -165,6 +166,8 @@ def explain(conn, monkeypatch, capsys):
 
     monkeypatch.setattr(adapters, "push", effect)
     monkeypatch.setattr(adapters, "codex_queue", effect)
+    monkeypatch.setattr(adapters, "run", effect)
+    monkeypatch.setattr(adapters, "cmux_message", effect)
 
     def preview(destination, *required, kind="handoff"):
         argv = ["stoner", "send", "review the change", "--from", "user", "--kind", kind,
@@ -193,9 +196,23 @@ def test_explicit_target_lists_missing_requirements_and_a_capable_alternative(co
     assert plan["next_action"] == "select_capable_session"
 
 
+def test_engine_address_makes_the_same_handoff_pending_for_both_sessions(conn):
+    with conn:
+        mid = mailbox.send(conn, kind="handoff", sender="user", to_type="agent", to_value="codex",
+                           body="review", now=time.time())
+    for sid in (PASSIVE, QUEUE):
+        assert [m.id for m in mailbox.pending_for(conn, sid, time.time())] == [mid]
+
+
+def recipients(plan):
+    return sorted((r["session_id"], r["missing"]) for r in plan["recipients"])
+
+
 @m8
 def test_candidate_filter_resolves_actual_transport_within_the_same_engine(conn, explain):
     plan = explain("agent:codex", "wake@idle")
+    assert recipients(plan) == sorted([(PASSIVE, ["wake@idle"]), (QUEUE, [])])
+    assert plan["declaration_version"] == declarations().declaration("codex", "codex-queue")["version"]
     assert plan["target"] == QUEUE
     assert plan["missing"] == []
 
@@ -205,6 +222,7 @@ def test_passive_only_pool_provides_a_next_action(conn, explain):
     with conn:
         store.touch_session(conn, QUEUE, time.time(), ended=True)
     plan = explain("agent:codex", "wake@idle")
+    assert recipients(plan) == [(PASSIVE, ["wake@idle"])]
     assert plan["target"] is None
     assert plan["missing"] == ["wake@idle"]
     assert plan["alternatives"] == []
@@ -253,6 +271,14 @@ def test_dead_target_retains_declaration_but_cannot_take_an_idle_wake(conn, expl
 
 
 @m8
+def test_missing_codex_cli_makes_queue_wake_ineligible(explain, monkeypatch):
+    monkeypatch.setattr(adapters, "codex_cli", lambda: None)
+    plan = explain(f"session:{QUEUE}", "wake@idle")
+    assert plan["target"] == QUEUE
+    assert plan["eligible"] is False
+
+
+@m8
 def test_informational_preview_needs_no_wake_or_receipt(conn, explain):
     plan = explain(f"session:{PASSIVE}", kind="event")
     assert plan["target"] == PASSIVE
@@ -267,12 +293,20 @@ def test_repeated_preview_after_turnover_never_dispatches_or_changes_assignments
     mid = send(conn, "handoff", QUEUE, sender="dispatcher")
     assert conn.execute("SELECT session_id, handoff_id FROM assignment WHERE ended_at IS NULL").fetchall() == [(QUEUE, mid)]
     before = routing_state(conn)
-    assert explain("agent:codex", "wake@idle")["target"] == QUEUE
+    waiters = waiter_state(conn)
+    initial = explain("agent:codex", "wake@idle")
+    assert initial["target"] == QUEUE
+    assert recipients(initial) == sorted([(PASSIVE, ["wake@idle"]), (QUEUE, [])])
+    assert waiter_state(conn) == waiters
     assert routing_state(conn) == before
     with conn:
         store.touch_session(conn, QUEUE, time.time(), ended=True)
         adapters.codex_wait(conn, PASSIVE, time.time())
-    assert explain("agent:codex", "wake@idle")["target"] == PASSIVE
+    waiters = waiter_state(conn)
+    refreshed = explain("agent:codex", "wake@idle")
+    assert refreshed["target"] == PASSIVE
+    assert recipients(refreshed) == [(PASSIVE, [])]
+    assert waiter_state(conn) == waiters
     assert routing_state(conn) == before
     assert mailbox.pending_for(conn, PASSIVE, time.time()) == []
 
@@ -280,3 +314,7 @@ def test_repeated_preview_after_turnover_never_dispatches_or_changes_assignments
 def routing_state(conn):
     return tuple(conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                  for table in ("message", "delivery", "task", "assignment"))
+
+
+def waiter_state(conn):
+    return conn.execute("SELECT session_id, waiter_token, waiter_until FROM agent_session ORDER BY session_id").fetchall()
