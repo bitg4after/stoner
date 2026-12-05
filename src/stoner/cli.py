@@ -1035,14 +1035,12 @@ def _approve(conn, key: str) -> None:
             raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
         print(t("{key} 승인", key=key))
         return
-    if key == lease_failover.SETTING:  # 켜는 값만 승인 필요. 화면의 숫자를 따라 쳐야 함 (lease_failover.confirm)
+    if key == lease_failover.SETTING:  # M1c-2 배정 failover: M4 와 같은 터미널 승인 (에이전트 표지 없음·숫자·값 세대 대조)
         value = store.get_setting(conn, key, "")
-        if value.strip().lower() != "on":
+        if value != "on":
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
-        if not lease_failover.confirm(value):
-            raise SystemExit(t("승인 안 함"))
-        with conn:
-            store.approve_setting(conn, key)
+        if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
+            raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
         print(t("{key} 승인", key=key))
         return
     if not sys.stdin.isatty():
@@ -1085,14 +1083,12 @@ def cmd_config(args: argparse.Namespace) -> None:
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")
-                # 값이 바뀌면 이전 승인은 늘 지움. 켜는 값만 승인: 새 값을 커밋한 뒤(쓰기 잠금 없이) 화면의 숫자를 따라 칠 때만
+                # 값이 바뀌면 이전 승인·기다리던 승인은 늘 지움. 켜는 값만 승인: M4 와 같은 절차 (approve_at_terminal —
+                # 새 값을 커밋한 뒤 쓰기 잠금 없이 숫자를 기다리고, 입력 뒤 값·대기 표지가 그대로일 때만 승인)
                 store.set_setting(conn, args.key, args.value)
-                userrun.forget_approval(conn, args.key)
-                conn.commit()
+                exception_mod.forget(conn, args.key)
                 if args.value == "on":
-                    if lease_failover.confirm(args.value):
-                        store.approve_setting(conn, args.key)
-                    else:
+                    if not exception_mod.approve_at_terminal(conn, args.key, args.value):
                         print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
@@ -1136,7 +1132,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             if args.key in exception_mod.APPROVED:
                 exception_mod.forget(conn, args.key)
             if args.key == lease_failover.SETTING:
-                userrun.forget_approval(conn, args.key)
+                exception_mod.forget(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)

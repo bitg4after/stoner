@@ -399,8 +399,8 @@ def test_unreached_wake_is_never_a_definitive_failure(conn):
     (event,) = conn.execute("SELECT id FROM message WHERE kind = 'event' AND to_value = ? AND sender = 'stoner'",
                             (WORK,)).fetchone()
     with conn:  # the session picked the wake event up: the answer window starts now
-        conn.execute("INSERT INTO delivery (message_id, session_id, delivered_at) VALUES (?, ?, ?)",
-                     (event, WORK, clock.wall))
+        conn.execute("INSERT INTO delivery (message_id, session_id, delivered_at, adapter, status) "
+                     "VALUES (?, ?, ?, 'hook', 'delivered')", (event, WORK, clock.wall))
     fake.check(conn, clock.wall)
     clock.run(RESUME - 10)
     fake.check(conn, clock.wall)
