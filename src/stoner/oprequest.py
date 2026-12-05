@@ -85,10 +85,10 @@ _EN = {
     "횟수는 1~{n}": "uses must be 1..{n}",
     "기한은 {n}시간 이하": "the deadline must be at most {n} hours away",
     "폴더를 읽을 수 없음: {path}": "cannot read the folder: {path}",
-    "이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <src>:<ref> 모양만, "
-    "push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)":
-        "this command cannot be scoped (only git push --force-with-lease=<ref>:<sha> <remote> <src>:<ref>, with no "
-        "setting or hook that redirects the push or runs another program)",
+    "이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <커밋 전체 sha>:<ref> 모양만 — HEAD·"
+    "브랜치 이름은 안 됨, push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)":
+        "this command cannot be scoped (only git push --force-with-lease=<ref>:<sha> <remote> <full commit sha>:<ref> — "
+        "not HEAD or a branch name — with no setting or hook that redirects the push or runs another program)",
     "범위 승인 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)":
         "cannot create a scoped approval request (run approvals are off, a guarded session is open, or too many "
         "requests are open)",
@@ -320,8 +320,8 @@ def request_scope(conn, requester: str, cwd: str, command: str, uses: int, hours
     session = store.resolve_session(conn, requester)
     req = scope.request_of(session, str(p), command, conn=conn)
     if req is None:
-        raise ValueError(t("이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <src>:<ref> 모양만, "
-                           "push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)"))
+        raise ValueError(t("이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <커밋 전체 sha>:<ref> "
+                           "모양만 — HEAD·브랜치 이름은 안 됨, push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)"))
     if _bad_path(p) or sensitive(p) or not _may_request(conn, requester, now):
         raise ValueError(t("범위 승인 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)"))
     tg = req.target

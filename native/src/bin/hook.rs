@@ -626,6 +626,14 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         }
         return pre_tool_use(&payload);
     }
+    // M3: push 후보의 결과(PostToolUse·PostToolUseFailure)는 Python 이 기록하고 listen 에 settle 을 알림 (scope.on_tool_result)
+    if matches!(
+        payload.get("hook_event_name").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && push_candidate(&payload)
+    {
+        return Err(Fail::Delegate);
+    }
     handle(agent, &payload, stoner_native::now())
 }
 

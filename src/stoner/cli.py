@@ -1263,7 +1263,7 @@ def main() -> None:
     scp = sub.add_parser("scope", help=t("범위 반복 승인 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)"))
     scp_sub = scp.add_subparsers(dest="scope_action", required=True)
     scr = scp_sub.add_parser("request", help=t("이 저장소의 push 하나를 정한 횟수·기한까지 확인 없이 허용해 달라고 요청"))
-    scr.add_argument("push_command", help="git push --force-with-lease=<ref>:<sha> <remote> <src>:<ref>")
+    scr.add_argument("push_command", help="git push --force-with-lease=<ref>:<sha> <remote> <commit-sha>:<ref>")
     scr.add_argument("--uses", type=int, default=3, help=t("횟수 (1~10, 기본 3)"))
     scr.add_argument("--hours", type=float, default=4.0, help=t("기한 (시간, 최대 336, 기본 4)"))
     scr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))

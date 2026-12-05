@@ -142,12 +142,31 @@ def test_reassignment_stops_the_match(env, repo):
     assert scope.reserve(after, T0 + 10) is None and scope.remaining(sid) == 3
 
 
+def test_scope_card_is_an_operation_row_in_the_m2c_ledger_and_display_only(env, repo, monkeypatch, capsys):
+    """Review #142 ②: main's S9 dual-write projects the scope card as an `operation` item (M2c). The issued scope's
+    mirror is source kind `scope`, outside KINDS and the shadow comparison. Neither row grants anything."""
+    from stoner import approval
+    ask(monkeypatch, capsys, repo.command)
+    cycle(env, T0 + 1)
+    assert approval.SCOPE not in approval.KINDS
+    rows = env.conn.execute("SELECT source_kind, subject FROM approval").fetchall()
+    assert [(k, s.split(":")[0]) for k, s in rows] == [(approval.OPERATION, "scope")]
+    with env.conn:  # an agent forging the card's ledger row to approved issues nothing
+        env.conn.execute("UPDATE approval SET state = 'approved' WHERE source_kind = ?", (approval.OPERATION,))
+    wire(env, monkeypatch)
+    assert guard.check(bash(repo.root, repo.command)) is None and issued(env) is None
+    type_in(env, group(1, code_of(env)), T0 + 10)
+    sid = issued(env)
+    assert sid and env.conn.execute("SELECT count(*) FROM approval WHERE source_kind = 'scope'").fetchone() == (1,)
+    assert all(m["source_kind"] != approval.SCOPE for m in approval.mismatches(env.conn, T0 + 11))
+
+
 def test_no_issuing_path_outside_the_approved_card():
     """Only oprequest's approved card calls scope.issue; the socket handler, CLI, MCP and native hook cannot."""
     root = Path(importlib.import_module("stoner").__file__).parent
     callers = sorted(p.name for p in root.rglob("*.py") if "scope.issue(" in p.read_text(encoding="utf-8"))
     assert callers == ["oprequest.py"]
-    assert "issue(" not in inspect.getsource(scope._handle)
+    assert "issue(" not in inspect.getsource(scope._handle) + inspect.getsource(scope._serve_one)
     assert "issue" not in inspect.getsource(scope._call)
     hook_rs = root.parents[1] / "native" / "src" / "bin" / "hook.rs"
     if hook_rs.exists():

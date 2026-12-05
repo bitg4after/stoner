@@ -7,27 +7,33 @@
   거울 행은 revoked(쓰다 만 예약이 있으면 execution-unknown)로 닫힘. 다시 쓰려면 사람이 다시 승인해야 함.
 - 범위를 만드는 길은 하나: 에이전트가 `stoner scope request` 로 요청 → listen 이 승인 전용 대화에 카드(oprequest kind
   'scope') → 허용 사용자가 그 대화에서 코드 입력 → listen 이 실행 직전 대상을 다시 계산해 같을 때만 issue. CLI·MCP·소켓에는
-  발급 길이 없음 (소켓은 reserve·available 만).
+  발급 길이 없음 (소켓은 reserve·available·settle 만).
 - 대상은 정확히 일치해야 함: 세션, 저장소 identity(같은 자리에 다시 만든 저장소는 다름), remote 이름과 실제 push URL,
   전체 브랜치 ref, 동작(push-lease 하나), 그 세션의 할 일 배정(epoch: 재배정되면 일치하지 않음). 와일드카드·정규식·자유 명령 없음.
-- 횟수는 원자적으로 예약 (used < uses, 기한 전, 거두지 않음). 같은 동작(operation_id)을 다시 물으면 같은 영수증.
+- 횟수는 원자적으로 예약 (used < uses, 기한 전, 거두지 않음). 같은 동작(operation_id)을 다시 물으면 횟수를 쓰지 않고
+  'replayed'(또는 이미 정해진 결과) 영수증 → 허용하지 않음 (재전송·재시도는 평소 확인: 한 번 승인 = 한 번 실행).
+  결과는 PostToolUse(done)·PostToolUseFailure(failed) 훅이 소켓 settle 로 알림. 실패한 push 도 횟수는 돌려주지 않음.
   결과가 불확실하면 그 횟수는 돌려주지 않고 unreconciled 에 남김.
 - guard 는 push 후보마다 listen 에 물음 (scope_matching: compare(기본) = 확인창 그대로 두고 '허용됐을 것'만 셈,
   on = 예약된 것만 허용, off = 끔). listen 이 없거나 답이 이 동작에 묶이지 않으면 허용하지 않음.
   보호 중 세션·dispatcher 는 범위가 있어도 허용하지 않음 (guard.check 가 먼저 판정).
-- request_of 가 확정할 수 없는 모양은 모두 None: lease 값 없는 push, --force, +refspec, refspec 여럿, 와일드카드,
+- 올릴 커밋은 명령에 적은 전체 sha (`<sha>:<ref>`) 만: HEAD·브랜치 이름은 판정과 실행 사이에 움직일 수 있어서 (TOCTOU).
+  operation_id 가 그 sha 를 담으므로 승인된 예약은 정확히 그 커밋 하나에만 쓰임.
+- request_of 가 확정할 수 없는 모양은 모두 None: lease 값 없는 push, sha 가 아닌 src, 훅 환경의 GIT_* 변수,
+  --force, +refspec, refspec 여럿, 와일드카드,
   --all·--mirror·--tags·--delete, URL 로 적은 remote, 이어 붙인 명령, git 전역 옵션(-c·-C), 환경 변수 접두사,
   --receive-pack·--exec, 그리고 push 가 다른 프로그램을 실행하게 하는 설정(remote.<이름>.receivepack·vcs,
   core.sshCommand, '!' 나 경로로 된 credential helper, '<transport>::' URL, pre-push·reference-transaction 훅).
   pushurl·pushInsteadOf 는 실제 push URL 로 따라가므로 범위의 URL 과 달라져 일치하지 않음.
 
 남은 한계 (구현 PR 본문에도 적음)
-- `HEAD:<ref>` 의 new 는 판정 시점 값. 판정과 실행 사이 HEAD 가 바뀌면 다른 커밋이 push 될 수 있음 (lease 가 원격의 옛 값을
-  고정하므로 다른 브랜치·저장소로 가지는 않음).
-- push 결과(성공·실패)를 listen 에 알리는 PostToolUse 연결은 후속: 지금은 예약이 reserved 로 남고, listen 이 다시 뜨면
-  거울에 execution-unknown 으로 닫힘.
-- 같은 계정 프로세스는 소켓으로 이미 승인된 동작의 예약을 대신 쓸 수 있음 (설계가 받아들인 한계: 범위를 만들거나 늘리거나
-  다른 동작으로 옮길 수는 없음)."""
+- 같은 계정 프로세스는 소켓으로 이미 승인된 동작의 예약을 대신 쓰거나, listen 이 없을 때 소켓 자리에 가짜 서버를 띄워
+  '예약됨' 을 답할 수 있음 (설계가 받아들인 한계: 같은 계정 프로세스는 이미 사용자 권한으로 push 할 수 있음. 범위를 만들거나
+  늘리거나 다른 동작으로 옮기는 길은 listen 메모리에만 있음).
+- ssh 설정(~/.ssh/config 의 ProxyCommand 등)과 git 전역·시스템 설정의 url.insteadOf 밖 동작은 판정이 보지 않음: 범위는
+  remote URL 문자열에 묶이고, 그 URL 이 실제로 어디로 연결되는지는 사용자 계정 설정을 믿음.
+- 결과 알림(settle)이 오지 않으면(훅 실패·listen 재시작) 예약은 reserved 로 남고 listen 이 다시 뜰 때 거울에
+  execution-unknown 으로 닫힘."""
 import hashlib
 import json
 import os
@@ -70,6 +76,9 @@ _REMOTE = re.compile(r"[A-Za-z0-9._-]+")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SHELL = re.compile(r"[;&|<>`$()\n\r\\{}*?\[\]!#~]")
 _CANDIDATE = re.compile(r"\bgit\b.*\bpush\b", re.S)
+# push 대상·실행 프로그램에 영향이 없는 GIT_* (그 밖의 GIT_* 가 훅 환경에 있으면 request_of 가 확정하지 않음)
+_HARMLESS_GIT_ENV = frozenset({"GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_TERMINAL_PROMPT",
+                               "GIT_OPTIONAL_LOCKS", "GIT_MERGE_AUTOEDIT"})
 
 
 @dataclass(frozen=True)
@@ -184,14 +193,18 @@ def _live(s: _Scope | None, now: float) -> bool:
 
 
 def reserve(request: Request, now: float) -> Receipt | None:
-    """정확히 일치하는 살아 있는 범위에서 한 번을 예약. 같은 동작을 다시 물으면 같은 영수증 (횟수는 한 번만)."""
+    """정확히 일치하는 살아 있는 범위에서 한 번을 예약. 같은 동작을 다시 물으면 횟수를 쓰지 않고 이미 쓴 영수증의 상태
+    (아직 결과가 없으면 'replayed', 있으면 done·failed·unknown) — decide 는 'reserved' 만 허용하므로 재전송은 평소 확인."""
     if not isinstance(request, Request) or not isinstance(request.target, Target):
         return None
     op = operation_id(request)
     with _lock:
         seen = _receipts.get(op)
         if seen is not None:
-            return seen if _live(_scopes.get(seen.scope_id), now) else None
+            _stats["refused"] += 1
+            if not _live(_scopes.get(seen.scope_id), now):
+                return None
+            return Receipt(seen.scope_id, op, "replayed" if seen.state == "reserved" else seen.state)
         hit = _match(request, now)
         if hit is None:
             _stats["refused"] += 1
@@ -209,8 +222,7 @@ def available(request: Request, now: float) -> bool:
     if not isinstance(request, Request) or not isinstance(request.target, Target):
         return False
     with _lock:
-        seen = _receipts.get(operation_id(request))
-        ok = (seen is not None and _live(_scopes.get(seen.scope_id), now)) or _match(request, now) is not None
+        ok = operation_id(request) not in _receipts and _match(request, now) is not None
         _stats["would_avoid" if ok else "refused"] += 1
     return ok
 
@@ -221,7 +233,7 @@ def settle(operation: str, outcome: str) -> bool:
         raise ValueError("outcome must be done, failed or unknown")
     with _lock:
         seen = _receipts.get(operation)
-        if seen is None:
+        if seen is None or seen.state != "reserved":  # 결과는 한 번만 (이미 정해진 결과를 바꾸지 않음)
             return False
         _receipts[operation] = Receipt(seen.scope_id, operation, outcome)
     _mirror(None, seen.scope_id, f"{outcome}:{operation}", "execution-unknown" if outcome == "unknown" else "approved",
@@ -430,7 +442,8 @@ def _epoch(conn, session: str) -> str | None:
 
 def _parse(command: str) -> tuple[str, str, str, str] | None:
     """(remote, src, ref, old) — 받아들이는 모양은 하나:
-    git push [-q] --force-with-lease=<ref>:<sha> <remote> <src>:<ref>"""
+    git push [-q] --force-with-lease=<ref>:<sha> <remote> <sha>:<ref>
+    src 도 전체 sha 만 (HEAD·브랜치 이름은 판정과 실행 사이에 움직일 수 있어서: 승인한 커밋이 곧 올라가는 커밋)."""
     if _SHELL.search(command):
         return None
     try:
@@ -456,7 +469,7 @@ def _parse(command: str) -> tuple[str, str, str, str] | None:
     remote, refspec = positional
     lease_ref, _, old = lease.rpartition(":")
     src, sep, dst = refspec.partition(":")
-    if (not sep or not src or src.startswith("-") or ":" in dst or not _REMOTE.fullmatch(remote) or not _SHA.fullmatch(old)
+    if (not sep or not _SHA.fullmatch(src) or ":" in dst or not _REMOTE.fullmatch(remote) or not _SHA.fullmatch(old)
             or lease_ref != dst or not _REF.fullmatch(dst)):
         return None
     return remote, src, dst, old
@@ -465,6 +478,12 @@ def _parse(command: str) -> tuple[str, str, str, str] | None:
 def request_of(session: str, cwd: str, command: str, *, conn=None) -> Request | None:
     """실제 명령·저장소에서 이 사용의 대상. 확정할 수 없으면 None (그 push 는 평소 확인)."""
     if not isinstance(command, str) or not isinstance(session, str) or not session or not isinstance(cwd, str):
+        return None
+    if any(k.startswith("GIT_") and k not in _HARMLESS_GIT_ENV and not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+           for k in os.environ):
+        # 훅 프로세스에 GIT_DIR·GIT_SSH_COMMAND·GIT_CONFIG_* 등이 있으면 그 값이 명령의 git 에도 갔을 수 있음: 판정이 본
+        # 것과 실제 push 가 다를 수 있어서 확정하지 않음 (판정 쪽 git 은 _git_env 로 지움). 편집기·페이저·작성자 정보만 둠
+        # (Claude Code 는 GIT_EDITOR 를 늘 넣음)
         return None
     parsed = _parse(command.strip())
     if parsed is None:
@@ -479,7 +498,7 @@ def request_of(session: str, cwd: str, command: str, *, conn=None) -> Request | 
         return None
     new = _git(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{src}^{{commit}}")
     repo = _identity(cwd)
-    if not new or not repo:
+    if not new or new.strip() != src or not repo:  # 커밋 객체 그 자체만 (태그 객체 sha 등은 다른 값으로 풀림)
         return None
     from stoner import store
     own = conn is None
@@ -536,12 +555,12 @@ def _from_dict(data) -> Request | None:
         return None
 
 
-def _call(op: str, request: Request) -> dict:
+def _call(op: str, request: Request, **extra) -> dict:
     path = str(socket_path())
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(_TIMEOUT)
         s.connect(path)
-        s.sendall(json.dumps({"v": 1, "op": op, "request": _to_dict(request)}).encode() + b"\n")
+        s.sendall(json.dumps({"v": 1, "op": op, "request": _to_dict(request), **extra}).encode() + b"\n")
         buf = b""
         while not buf.endswith(b"\n") and len(buf) < 65536:
             chunk = s.recv(4096)
@@ -565,7 +584,47 @@ def ask_listen_compare(request: Request) -> bool:
     return isinstance(reply, dict) and reply.get("available") is True
 
 
+def tell_listen_settle(request: Request, outcome: str) -> bool:
+    """push 가 끝났다고 listen 에 알림. listen 이 동작 ID 를 다시 계산하므로 결과는 그 예약에만 붙음 (횟수는 돌려주지 않음)."""
+    reply = _call("settle", request, outcome=outcome)
+    return isinstance(reply, dict) and reply.get("settled") is True
+
+
+def on_tool_result(payload: dict) -> None:
+    """hook 의 PostToolUse(→ done)·PostToolUseFailure(→ failed): 범위 모드가 on 이고 push 후보일 때만 결과를 알림.
+    실패해도 조용히 넘어감 — 예약은 reserved 로 남고 같은 동작 재전송은 어차피 평소 확인, listen 이 다시 뜨면 unknown 으로 닫힘."""
+    event = payload.get("hook_event_name")
+    tool_input = payload.get("tool_input")
+    if event not in ("PostToolUse", "PostToolUseFailure") or payload.get("tool_name") != "Bash" \
+            or not isinstance(tool_input, dict) or not candidate(tool_input.get("command")):
+        return
+    session, cwd = payload.get("session_id"), payload.get("cwd")
+    from stoner import store
+    try:
+        conn = store.connect()
+        try:
+            if mode(conn) != "on":
+                return
+            request = request_of(session, cwd, tool_input["command"], conn=conn)
+        finally:
+            conn.close()
+        if request is not None:
+            tell_listen_settle(request, "done" if event == "PostToolUse" else "failed")
+    except Exception:  # noqa: BLE001 — 알림 실패는 허용에 영향 없음
+        pass
+
+
+_HANDLERS = threading.BoundedSemaphore(16)  # 같은 계정 프로세스가 연결을 쌓아 listen 스레드를 늘리지 못하게
+
+
 def _handle(conn: socket.socket) -> None:
+    try:
+        _serve_one(conn)
+    finally:
+        _HANDLERS.release()
+
+
+def _serve_one(conn: socket.socket) -> None:
     with conn:
         conn.settimeout(_TIMEOUT)
         buf = b""
@@ -586,6 +645,8 @@ def _handle(conn: socket.socket) -> None:
                        {"scope_id": r.scope_id, "operation_id": r.operation_id, "state": r.state}}
             elif msg.get("op") == "available":
                 out = {"ok": True, "available": available(req, now)}
+            elif msg.get("op") == "settle" and msg.get("outcome") in ("done", "failed"):
+                out = {"ok": True, "settled": settle(operation_id(req), msg["outcome"])}
             else:
                 out = {"ok": False}
             conn.sendall(json.dumps(out).encode() + b"\n")
@@ -594,7 +655,7 @@ def _handle(conn: socket.socket) -> None:
 
 
 def serve(stop: threading.Event, log=lambda *_: None) -> None:
-    """listen 안 스레드: reserve·available 만 받음 (발급·늘리기는 이 길로 못 함). 같은 계정만 (파일 권한 0600)."""
+    """listen 안 스레드: reserve·available·settle 만 받음 (발급·늘리기는 이 길로 못 함). 같은 계정만 (파일 권한 0600)."""
     path = socket_path()
     try:
         path.unlink(missing_ok=True)
@@ -618,6 +679,9 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
                 continue
             except OSError:
                 break
+            if not _HANDLERS.acquire(blocking=False):
+                conn.close()  # 너무 많음: 답하지 않음 → 훅은 허용하지 않음 (평소 확인)
+                continue
             threading.Thread(target=_handle, args=(conn,), daemon=True).start()
     finally:
         srv.close()

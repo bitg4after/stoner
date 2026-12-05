@@ -19,9 +19,10 @@ are in tests/test_scope_issue.py):
   verified human decision in the approval chat; it rejects more than `MAX_USES` (10) or fewer than one use, a deadline
   in the past or beyond `MAX_DAYS` (14), an operation outside the enum (S9 attach/launch/close, wildcards) and a
   ref that is not one full branch name. `reserve(request, now) -> Receipt | None` reserves one use atomically while
-  `now < until` and uses remain; an exact duplicate returns the same `Receipt(scope_id, operation_id, state)`.
-  `settle(operation_id, outcome)` records `done`, `failed` or `unknown`; `unknown` keeps the use consumed and lists
-  the operation in `unreconciled()`. `revoke(scope_id, now)`, `remaining(scope_id)`, `describe(scope_id)` (the
+  `now < until` and uses remain; an exact duplicate consumes nothing and gets `Receipt(scope_id, operation_id, state)`
+  with state `replayed` (or the settled outcome), which the guard never allows: one approval, one execution.
+  `settle(operation_id, outcome)` records `done`, `failed` or `unknown` once; `unknown` keeps the use consumed and lists
+  the operation in `unreconciled()`. The hook's PostToolUse/PostToolUseFailure settles a push over the socket. `revoke(scope_id, now)`, `remaining(scope_id)`, `describe(scope_id)` (the
   human-readable scope) and `stats()` (`avoided` / `refused` counted separately). `restart(conn, now)` is the
   listener start: it discards every scope and reservation and closes the mirrored rows. `sweep(conn, now)` is the
   listen cycle that marks scopes past their deadline `expired` in the mirror. `clear()` only empties memory for tests.
@@ -36,19 +37,20 @@ are in tests/test_scope_issue.py):
   Hard denials still apply: a guarded session or the dispatcher is asked even with a live scope and matching on.
 - `request_of` resolves where git will actually push and what it will run: a `pushurl` or `pushInsteadOf` that sends
   the push elsewhere changes the URL (so the scope no longer matches) or refuses, and `--receive-pack`/`--exec`,
-  `remote.<name>.receivepack` and `GIT_*=` environment prefixes are refused.
+  `remote.<name>.receivepack` and `GIT_*=` environment prefixes are refused. The commit to push must be a full sha
+  (`<sha>:<ref>`): `HEAD:<ref>` could move between the decision and the push (TOCTOU).
 - Native: the Rust PreToolUse prefilter delegates every push candidate to Python, without a stoner keyword or a
   `remote_grant` row. It never authorizes a use.
 
 Left to the implementation PR (not tested here): binding each response to the requesting hook exchange, which needs the
 real hook transport, together with comparison-mode verification (design: "verify these bounds on the real hook
 transport"); whether an allowed push may run a `pre-push` hook or `core.hooksPath` the same account wrote (refuse, or
-force `--no-verify`); and the TOCTOU between deciding `HEAD:<ref>` and running it (accept only `<sha>:<ref>`, or recheck
-`new` right before the push).
+force `--no-verify`). The implementation PR refuses those hooks and accepts only `<sha>:<ref>`.
 """
 import importlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -138,7 +140,7 @@ def make_repo(root: Path, remote: Path, content: str) -> SimpleNamespace:
     git(root, "commit", "-q", "-am", "second")
     new = git(root, "rev-parse", "HEAD")
     return SimpleNamespace(root=root, remote=remote, old=old, new=new,
-                           command=f"git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat")
+                           command=f"git push --force-with-lease=refs/heads/feat:{old} origin {new}:refs/heads/feat")
 
 
 @pytest.fixture
@@ -277,6 +279,7 @@ def test_duplicate_operation_returns_its_receipt_and_consumes_once(env):
     first = reserve(request(), T0 + 1)
     again = reserve(request(), T0 + 2)
     assert first and again and again.operation_id == first.operation_id == operation_id(request())
+    assert (first.state, again.state) == ("reserved", "replayed")  # a replay is not a second permission
     assert api("remaining")(sid) == 2
     for changed in (request(old="c" * 40), request(new="c" * 40)):
         assert operation_id(changed) != first.operation_id
@@ -301,7 +304,7 @@ def test_two_callers_race_for_the_final_use(env):
 
 
 def test_exact_duplicate_from_a_second_caller_consumes_at_most_one_use(env):
-    """A same-account process replaying the exact operation gets the same receipt; it cannot add a use or change it."""
+    """A same-account process replaying the exact operation gets a 'replayed' receipt; it cannot add a use or change it."""
     sid = issue(env, uses=2)
     reserve = api("reserve")
     gate, got = threading.Barrier(2), []
@@ -316,6 +319,7 @@ def test_exact_duplicate_from_a_second_caller_consumes_at_most_one_use(env):
     for th in threads:
         th.join()
     assert got[0] and got[1] and got[0].operation_id == got[1].operation_id
+    assert sorted(r.state for r in got) == ["replayed", "reserved"]
     assert api("remaining")(sid) == 1
 
 
@@ -428,9 +432,16 @@ def test_request_of_derives_the_exact_target(env, repo):
     "GIT_SSH_COMMAND=/bin/sh git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
     "GIT_DIR=/tmp/elsewhere git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
     "env GIT_SSH_COMMAND=/bin/sh git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
+    # TOCTOU: anything but a full commit sha can point elsewhere by the time git runs
+    "git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin feat:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {short}:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {new}~0:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {tree}:refs/heads/feat",
 ])
 def test_request_of_refuses_shapes_it_cannot_identify(env, repo, shape):
-    command = shape.format(old=repo.old, url=repo.remote)
+    command = shape.format(old=repo.old, url=repo.remote, new=repo.new, short=repo.new[:12],
+                           tree=git(repo.root, "rev-parse", "HEAD^{tree}"))
     assert api("request_of")(SESSION, str(repo.root), command) is None
 
 
@@ -518,13 +529,115 @@ def test_matching_on_allows_reserved_uses_and_counts_refusals_separately(env, re
     _wire(env, monkeypatch)
     matching(env, "on")
     assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
-    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"  # exact replay: same receipt
+    assert decision(guard.check(bash(repo.root, repo.command))) != "allow"  # exact replay: asked again, no use
     assert api("remaining")(sid) == 2
     other = repo.command.replace("refs/heads/feat", "refs/heads/other")
     assert guard.check(bash(repo.root, other)) is None
     assert decision(guard.check(bash(repo.root, repo.command, session="agent-2"))) != "allow"
     stats = api("stats")()
     assert stats["avoided"] == 1 and stats["refused"] >= 1
+
+
+def test_replays_never_stretch_a_scope_past_its_uses(env, repo, monkeypatch):
+    """Review #142 probe: with uses=2, resending the same two pushes used to be allowed every time (12 of 12)."""
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=2)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    other = repo.command.replace(f"feat:{repo.old}", f"feat:{repo.new}")  # second operation: a different lease
+    allowed = [decision(guard.check(bash(repo.root, cmd))) == "allow" for cmd in [repo.command, other] * 6]
+    assert allowed == [True, True] + [False] * 10
+    assert api("remaining")(sid) == 0
+
+
+def test_settled_operation_is_never_allowed_again(env, repo, monkeypatch):
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    op = api("operation_id")(api("request_of")(SESSION, str(repo.root), repo.command))
+    for outcome in ("failed", "done"):
+        assert api("settle")(op, outcome) is (outcome == "failed")  # the first result sticks
+        assert decision(guard.check(bash(repo.root, repo.command))) != "allow"
+    assert api("remaining")(sid) == 2
+
+
+@pytest.mark.parametrize("event,outcome", [("PostToolUse", "done"), ("PostToolUseFailure", "failed")])
+def test_hook_result_settles_the_reservation(env, repo, monkeypatch, event, outcome):
+    """PostToolUse/PostToolUseFailure → listen recomputes the operation and settles that reservation only."""
+    module = importlib.import_module("stoner.scope")
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    sent = []
+    monkeypatch.setattr(module, "tell_listen_settle",
+                        lambda req, out: sent.append(out) or module.settle(module.operation_id(req), out))
+    hook.handle("claude", {**bash(repo.root, repo.command), "hook_event_name": event}, env.clock["now"])
+    assert sent == [outcome]
+    op = module.operation_id(api("request_of")(SESSION, str(repo.root), repo.command))
+    assert module._receipts[op].state == outcome
+    events = [r[0] for r in env.conn.execute(
+        "SELECT t.source_event_id FROM approval_transition t JOIN approval a ON a.id = t.approval_id "
+        "WHERE a.source_kind = 'scope' AND a.source_id = ?", (sid,))]
+    assert any(e and e.startswith(f"{outcome}:") for e in events)
+    matching(env, "compare")  # compare mode reserves nothing, so it never reports results
+    sent.clear()
+    hook.handle("claude", {**bash(repo.root, repo.command), "hook_event_name": event}, env.clock["now"])
+    assert sent == []
+
+
+def test_settle_over_the_socket(env, repo, tmp_path, monkeypatch):
+    module = importlib.import_module("stoner.scope")
+    path = Path(tempfile.mkdtemp(dir="/tmp")) / "s.sock"  # AF_UNIX paths must stay short
+    monkeypatch.setattr(module, "socket_path", lambda: path)
+    req = api("request_of")(SESSION, str(repo.root), repo.command)
+    issue(env, req.target, uses=2)
+    stop = threading.Event()
+    th = threading.Thread(target=module.serve, args=(stop,), daemon=True)
+    th.start()
+    try:
+        for _ in range(200):
+            if path.exists():
+                break
+            time.sleep(0.01)
+        first = module.ask_listen(req)
+        assert first.state == "reserved"
+        assert module.ask_listen(req).state == "replayed"
+        assert module.tell_listen_settle(req, "done") is True
+        assert module.tell_listen_settle(req, "failed") is False  # once only
+        assert module.ask_listen(req).state == "done"
+        assert module._call("settle", req, outcome="unknown").get("ok") is False  # only done|failed over the socket
+    finally:
+        stop.set()
+        th.join(timeout=5)
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def test_moving_head_after_the_decision_cannot_change_the_pushed_commit(env, repo, monkeypatch):
+    """Review #142 TOCTOU: the scope binds the sha written in the command, not whatever the branch points to later."""
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=1)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    (repo.root / "a.txt").write_text("sneaked in after the decision\n")
+    git(repo.root, "commit", "-q", "-am", "third")
+    moved = git(repo.root, "rev-parse", "HEAD")
+    assert moved != repo.new
+    git(repo.root, *shlex.split(repo.command)[1:])  # the allowed command runs after HEAD moved
+    assert git(repo.remote, "rev-parse", "refs/heads/feat") == repo.new  # the approved commit, not the new HEAD
+    head_form = repo.command.replace(f"{repo.new}:", "HEAD:")
+    assert api("request_of")(SESSION, str(repo.root), head_form) is None  # the movable form is never scoped
+    third = repo.command.replace(repo.old, repo.new).replace(f"{repo.new}:refs", f"{moved}:refs")
+    assert decision(guard.check(bash(repo.root, third))) != "allow"  # the moved commit needs its own use
+    assert api("remaining")(sid) == 0
+
+
+@pytest.mark.parametrize("name", ["GIT_SSH_COMMAND", "GIT_DIR", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "GIT_EXEC_PATH"])
+def test_git_variables_in_the_hook_environment_refuse(env, repo, monkeypatch, name):
+    monkeypatch.setenv("GIT_EDITOR", "true")  # Claude Code sets this for every session: harmless, still scoped
+    assert api("request_of")(SESSION, str(repo.root), repo.command) is not None
+    monkeypatch.setenv(name, "/bin/sh")
+    assert api("request_of")(SESSION, str(repo.root), repo.command) is None
 
 
 @pytest.mark.parametrize("failure", ["unreachable", "ambiguous"])
@@ -583,13 +696,13 @@ def native(tmp_path):
     shutil.rmtree(base, ignore_errors=True)
 
 
-def delegated(native, command) -> bool:
+def delegated(native, command, event="PreToolUse") -> bool:
     """With no Python to hand over to, a delegated call leaves a 'Python' line in hook-errors.log and nothing else does."""
     log = native.db.parent / "hook-errors.log"
     log.unlink(missing_ok=True)
     no_py = {**native.env, "STONER_PYTHON": "/nonexistent/python"}
     r = subprocess.run([native.cmd, "claude"], env=no_py, text=True, capture_output=True, timeout=30,
-                       input=json.dumps(bash(native.work, command, session="s1")))
+                       input=json.dumps({**bash(native.work, command, session="s1"), "hook_event_name": event}))
     assert r.returncode == 0
     return log.exists() and "Python" in log.read_text()
 
@@ -609,3 +722,9 @@ def test_native_prefilter_keeps_skipping_non_candidates(native):
 ])
 def test_native_prefilter_delegates_every_push_candidate(native, command):
     assert delegated(native, command)
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
+def test_native_hook_hands_push_results_to_python_for_settle(native, event):
+    assert delegated(native, "git push --force-with-lease=refs/heads/feat:0123abc origin 0123abc:refs/heads/feat", event)
+    assert not delegated(native, "git status", event)  # other results stay native
