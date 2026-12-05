@@ -466,9 +466,38 @@ def test_self_protect_zsh_quotes_heredoc_tokens_and_glob_options(monkeypatch, tm
     assert guard.self_protect("Bash", {"command": "cat <<EOF\nx\nEOF\ncat (r|x)l"}, str(work))
 
 
+def test_self_protect_glob_options_reach_outside_cwd_and_other_switches(monkeypatch, tmp_path):
+    """#150 재리뷰: glob 옵션을 켠 명령은 cwd 밖 경로(`../h/^zz/…`)도, `set -4`(GLOB_DOTS)·`zsh -o …`·`zsh --…`·
+    `bash -O extglob` 로 켜도 확인. glob 글자 앞의 고정 접두 폴더부터 펼쳐 데이터로 풀리는지 봄."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/x.txt").write_text("x")
+    clean = tmp_path / "clean"  # 데이터로 풀리는 것이 아래에 없는 cwd (#150 은 cwd 아래만 봐서 놓침)
+    clean.mkdir()
+    for command in ["setopt extendedglob; cat ../h/^zz/data/db.sqlite", "setopt kshglob; cat ../h/+(app)/data/db.sqlite",
+                    "setopt nocaseglob; cat ../h/AP*/data/db.sqlite", "setopt extendedglob; cat ../h/(#i)APP/data/db.sqlite",
+                    "setopt extendedglob; cat ../h/app/da~zz/db.sqlite", "setopt extendedglob; cat ../h/a(p)##/data/*",
+                    "setopt globdots; cat ../work/*/x/h", "setopt extendedglob; cat ../work/^zz",
+                    "options[extendedglob]=on; cat ../h/^zz/data/db.sqlite",
+                    "zsh -o extendedglob -c 'cat ../h/^zz/data/db.sqlite'",
+                    "zsh --extendedglob -c 'cat ../h/^zz/data/db.sqlite'",
+                    "zsh +o caseglob -c 'cat ../h/AP*/data/db.sqlite'",
+                    "bash -O extglob -c 'cat ../h/+(app)/data/db.sqlite'",
+                    "bash -O nocaseglob -c 'cat ../h/AP*/data/db.sqlite'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)), command
+    # `set -4` 등 글자 하나 옵션: 숨김 폴더(.git/x/h → DB)까지 맞음
+    for command in ["set -4; cat */x/h", "set -4; cat **/h", "setopt -4; cat */x/h", "set -e4; cat */x/h",
+                    "zsh -4 -c 'cat */x/h'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["set -e; cat *.md", "set -euo pipefail; ls", "setopt extendedglob; cat ../other/^zz",
+                    "zsh -o extendedglob -c 'echo hi'", "bash -O extglob -c 'cat ../other/+(x).txt'",
+                    "set -4; cat ../other/*", "zsh -c 'cat ../other/*'", "setopt extendedglob; cat ^zz"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+
+
 def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):
-    """`**` 낱말이 많아도 트리는 한 번만 훑고(낱말마다 다시 훑어 1,000개면 75초), 모든 `**` 낱말이 함께 보는 폴더 수가
-    MAX_GLOB_DIRS 를 넘으면 확인 (#150 리뷰)."""
+    """`**` 낱말이 많아도 트리는 한 번만 훑음(낱말마다 다시 훑어 1,000개면 75초). 상한은 명령 전체에 한 번:
+    MAX_GLOB_DIRS 는 새로 읽은 폴더 수, MAX_GLOB_VISITS 는 모든 낱말이 본 폴더 수 합 (#150 리뷰·재리뷰)."""
     work = _zsh_box(monkeypatch, tmp_path)
     for i in range(30):
         (work / f"t/d{i}").mkdir(parents=True)
@@ -478,10 +507,25 @@ def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):
     many = "cat " + " ".join(f"**/zz{i}" for i in range(50))
     assert guard.self_protect("Bash", {"command": many}, str(work)) is None
     assert len(calls) == len(set(calls)), "같은 폴더를 다시 훑음"
-    assert guard.MAX_GLOB_DIRS == 20_000
+    assert (guard.MAX_GLOB_DIRS, guard.MAX_GLOB_VISITS) == (20_000, 100_000)
     monkeypatch.setattr(guard, "MAX_GLOB_DIRS", 100)
+    assert guard.self_protect("Bash", {"command": many}, str(work)) is None  # 읽은 폴더 35 ≤ 100
+    monkeypatch.setattr(guard, "MAX_GLOB_DIRS", 20)
+    assert guard.self_protect("Bash", {"command": "cat **/zz0"}, str(work))  # 읽은 폴더 35 > 20
+    monkeypatch.setattr(guard, "MAX_GLOB_DIRS", 20_000)
+    monkeypatch.setattr(guard, "MAX_GLOB_VISITS", 100)
     assert guard.self_protect("Bash", {"command": many}, str(work))  # 35폴더 × 50낱말 > 100
     assert guard.self_protect("Bash", {"command": "cat **/zz0"}, str(work)) is None
+
+
+def test_self_protect_recursive_glob_budget_counts_reads_once(monkeypatch, tmp_path):
+    """#150 재리뷰 nit: `**` 낱말 6개가 3,600 폴더를 보면 낱말마다 빼던 예산(20,000)을 넘어 확인했음 → 읽기는 한 번."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for i in range(60):
+        for j in range(60):
+            (work / f"t/d{i}/e{j}").mkdir(parents=True)
+    six = "cat " + " ".join(f"**/zz{i}" for i in range(6))
+    assert guard.self_protect("Bash", {"command": six}, str(work)) is None
 
 # ---------- 우회 막기 (보안 #15) ----------
 

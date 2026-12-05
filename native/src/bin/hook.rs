@@ -1601,7 +1601,7 @@ mod tests {
             std::fs::write(tmp.join(f), "x").unwrap();
         }
         let cwd = format!("{}/w", tmp.to_string_lossy());
-        let w = || Walk::new(MAX_GLOB_DIRS);
+        let w = || Walk::new(MAX_GLOB_DIRS, MAX_GLOB_VISITS);
         let got = |p: &str| {
             let mut v: Vec<String> = glob_expand(p, &cwd, 100, &mut Listing::new(), &mut w()).unwrap();
             v.sort();
@@ -1630,7 +1630,7 @@ mod tests {
         assert_eq!(got("**/rl"), vec![format!("{cwd}/rl")]);
         // 마지막 조각 `**` 는 아래 폴더들과 `*` 에 맞는 것 모두
         assert!(got("**").contains(&format!("{cwd}/s/deep")) && got("**").contains(&format!("{cwd}/rl")));
-        assert_eq!(glob_expand("**/z", &cwd, 100, &mut Listing::new(), &mut Walk::new(1)), None);
+        assert_eq!(glob_expand("**/z", &cwd, 100, &mut Listing::new(), &mut Walk::new(1, MAX_GLOB_VISITS)), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1657,10 +1657,15 @@ mod tests {
         }
         // 명령 안에서 glob 옵션을 바꾸면 넘김 (guard._glob_options)
         for c in ["setopt globdots; cat **/h", "unsetopt caseglob; cat R*", "emulate ksh; cat x", "shopt -s extglob",
-                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l"] {
+                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l",
+                  // #150 재리뷰: `set -4`(GLOB_DOTS)·`options[…]=`·셸을 옵션과 함께 부름
+                  "set -4; cat */x/h", "set -e4; cat x", "setopt -4", "options[extendedglob]=on",
+                  "zsh -o extendedglob -c 'cat ^zz'", "zsh --extendedglob -c x", "zsh -4 -c x", "zsh +o caseglob -c x",
+                  "bash -O extglob -c 'cat +(r)l'", "sh -o x -c y", "/bin/zsh -o extendedglob -c x"] {
             assert!(glob_options(c), "{c:?}");
         }
-        for c in ["cat setopt.txt", "git status", "echo emulated"] {
+        for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
+                  "bash script.sh", "cat zsh-o.txt", "echo -4"] {
             assert!(!glob_options(c), "{c:?}");
         }
     }
@@ -1673,12 +1678,18 @@ mod tests {
             std::fs::create_dir_all(tmp.join(format!("w/t/d{i}"))).unwrap();
         }
         let cwd = [format!("{}/w", tmp.to_string_lossy())];
-        let mut walk = Walk::new(100);
+        let mut walk = Walk::new(100, 1_000);
         assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12)); // w, t, d0..d9
         let reads = walk.reads;
         assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12));
         assert_eq!(walk.reads, reads, "같은 트리를 다시 훑음");
-        let mut small = Walk::new(30);
+        // 상한은 명령 전체에 한 번: 읽기(새로 읽은 폴더)는 한 번만 빼고, 본 폴더 합은 visits 에서 뺌 (#150 재리뷰)
+        let mut reads_only = Walk::new(12, 1_000);
+        for _ in 0..10 {
+            assert!(reads_only.subdirs(&cwd, false).is_some());
+        }
+        assert_eq!(Walk::new(11, 1_000).subdirs(&cwd, false), None); // 읽은 폴더 12 > 11
+        let mut small = Walk::new(100, 30);
         assert!(small.subdirs(&cwd, false).is_some() && small.subdirs(&cwd, false).is_some());
         assert_eq!(small.subdirs(&cwd, false), None); // 낱말 셋이 함께 본 폴더 36 > 30
         std::fs::remove_dir_all(&tmp).unwrap();
