@@ -1669,6 +1669,12 @@ def watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, log=_log
     if account.blocked(conn):
         exclude.update(row[0] for row in conn.execute("SELECT session_id FROM agent_session WHERE agent = 'claude'"))
     alerts = watchdog.check(conn, now, live, frozenset(exclude), log)
+    try:  # M1c-2: 배정 failover (resume 우선 → 확정 실패 뒤 CAS 재배정, 기본은 dispatcher 에 후보 알림만)
+        from stoner import lease_failover
+        lease_failover.check(conn, now, live=live, log=log)
+    except Exception:  # 실패해도 감시 회차는 계속
+        from stoner import incident
+        incident.record_exc("lease-failover")
     if asked := watchdog.expired_asks(conn, now):  # 답 없이 만료된 질문 → dispatcher 에 '다시 물을지' (채널 알림 아님)
         log(asked.splitlines()[0])
     for a in alerts:
