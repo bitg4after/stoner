@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 import sqlite3
 import time
 import zlib
@@ -1213,8 +1214,10 @@ def _digest(value: str) -> str:
 
 
 def approve_setting(conn: sqlite3.Connection, key: str) -> None:
-    """지금 값을 승인함. 사람이 직접 하는 경로(setup·channel link 의 코드 틀, 터미널의 config set·approve)에서만 부름."""
+    """지금 값을 승인함. 사람이 직접 하는 경로(setup·channel link 의 코드 틀, 터미널의 config set·approve)에서만 부름.
+    <키>_approval_id 는 승인할 때마다 새 값 (같은 값을 다시 승인해도 바뀜): 승인에 묶인 것(M4 일회 예외)이 세대를 비교함."""
     set_setting(conn, f"{key}_approved", _digest(get_setting(conn, key, "")))
+    set_setting(conn, f"{key}_approval_id", secrets.token_hex(8))
 
 
 def init_approvals(conn: sqlite3.Connection) -> None:

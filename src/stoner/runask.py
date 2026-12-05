@@ -475,13 +475,14 @@ def _crowd_ok(ch, chat: str, now: float, log) -> bool | None:
 
 def flush(conn, ch, now: float, log=lambda *_: None) -> None:
     """만료·처리됨·컴퓨터에서 답함·기능 꺼짐·인원 바뀜 → 코드를 버리고 글을 고침. 고치기에 실패한 글 다시 시도."""
-    from stoner import remote, userrun
+    from stoner import oprequest, remote, userrun
     _boot(conn, ch, now, log)
     cfg, _ = userrun.load(conn, ch.name)
     with _lock():
         asks = list(_asks.values())
         pins = list(userrun._pins)
-    crowd = _crowd_ok(ch, cfg.chat, now, log) if cfg and (asks or pins) else None
+        buttons = any(p.nonce for p in oprequest._pins.values())  # M4 일회 예외 카드 버튼도 최근 인원 확인이 필요
+    crowd = _crowd_ok(ch, cfg.chat, now, log) if cfg and (asks or pins or buttons) else None
     if crowd is False:  # 스크립트 실행 승인 요청도 무효 (버튼·코드 모두)
         for run_id in pins:
             with conn:

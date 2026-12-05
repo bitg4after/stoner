@@ -1,59 +1,78 @@
-"""M4 일회 예외 연결 (docs/design/m4.md "One-time correction", 테스트 tests/test_guard_exception.py).
+"""M4 일회 예외 연결 (docs/design/m4.md "One-time correction", 테스트 tests/test_guard_exception.py, 리뷰 #152).
 
-표 판정기(guard_policy)가 확인(ask)을 띄우는 Bash 명령 하나를, 사람이 승인 전용 대화에서 승인하면 10분 안에 한 번만
+표 판정기(guard_policy)가 확인(ask)을 띄우는 Bash 명령 하나를, 사람이 승인 전용 대화의 버튼으로 승인하면 10분 안에 한 번만
 guard 가 막지 않게 함. guard 가 막지 않는 것뿐이고 자동 승인이 아님: hook 은 아무것도 출력하지 않고 Claude Code 자체 권한
 확인은 그대로 적용됨.
 
 지키는 것
-- 켜기: `guard_evaluator=table` 과 `guard_exceptions=on` 을 둘 다 사람이 터미널에서 승인했을 때만 (store.command_approved).
-  세션·스크립트가 쓴 값으로는 켜지지 않음. 기본 꺼짐.
-- 만드는 길은 하나: 에이전트가 `stoner exception request '<명령>'` 으로 요청 → listen 이 승인 전용 대화에 카드
-  (oprequest kind 'guard-exception') → 허용 사용자가 그 대화에서 코드 입력 → listen 이 실행 직전 판정을 다시 계산해 카드와
-  같을 때만 `guard_policy.Exceptions.grant(origin="button", verified=True)`. CLI·MCP·소켓에는 발급 길이 없음 (소켓은 redeem 만).
-- 묶임: 요청(카드 ID)·세션·규칙 ID(출처 포함, 예 self.listen@unmarked)·대상 지문·정책 버전, 10분, 한 번.
-  강한 거부(deny)·모호한 해석(incomplete)·dispatcher 는 요청도 소진도 안 됨. 끝난 세션은 소진 못 함.
-- 예외는 listen 메모리에만. listen 재시작(restart)·정책 버전 바뀜(rollover)·판정기를 legacy 로 되돌리거나 예외 설정을 끈 뒤의
-  listen 관리 회차(sweep) 에서 모두 사라짐. DB 의 operation_request·event_log 는 표시·감사용이고 권한 근거가 아님.
+- 켜기: `guard_evaluator=table` 과 `guard_exceptions=on` 을 둘 다 사람이 승인했을 때만 (store.command_approved). 승인은
+  에이전트 표지(CLAUDECODE·CLAUDE_CODE_*·CODEX_*·STONER_LAUNCH_ID)가 없는 터미널에서 화면의 숫자를 따라 친 때만
+  (`person_at_terminal`·`confirm`). 값을 바꾸면(어느 경로든) 이전 승인은 지워짐. 기본 꺼짐.
+- 만드는 길은 하나: 에이전트가 `stoner exception request '<명령>'` 으로 요청 → listen 이 승인 전용 대화에 버튼 카드
+  (oprequest kind 'guard-exception', 코드 없음) → 허용 사용자가 그 카드의 [✅ 한 번 허용] 을 누름. 누름은 userrun 의 버튼 검증
+  (허용 사용자·승인 대화·승인 사용자·그 카드 글·1회용 nonce·버튼 바꿔치기 확인·대화 인원)을 거친 것만 → listen 이 실행 직전
+  판정을 다시 계산해 카드와 같을 때만 `guard_policy.Exceptions.grant(origin="button")`. 코드 입력·CLI·MCP·소켓으로는 못 만듦.
+- 묶임: 요청(카드 ID)·세션·규칙 ID(출처 포함)·정책 버전, 그리고 `binding` 키 = 명령 전체 글 + 실제 cwd(경로·identity) +
+  구성 요소마다의 규칙·판정·지문 + 명령의 모든 리터럴 낱말·리다이렉트 대상을 cwd 기준으로 푼 실제 경로·identity.
+  glob·변수·명령 치환처럼 대상을 확정할 수 없는 명령은 예외 대상이 아님 (확인 유지). 10분, 한 번.
+  명령 이름은 PATH 로 풀지 않고 글자로만 묶음 (hook·listen 의 PATH 가 달라서; 한계).
+- 강한 거부(deny)·모호한 해석(incomplete)·dispatcher 는 요청도 소진도 안 됨. 끝난 세션은 소진 못 함.
+- 예외는 listen 메모리에만. listen 재시작·정책 버전 바뀜·두 설정의 승인이 바뀜(승인 세대, 소진 때 바로 확인)·listen 관리
+  회차에서 꺼진 것을 보면 모두 사라짐. DB 의 operation_request·event_log 는 표시·감사용이고 권한 근거가 아님.
 - 소진은 원자적 (Exceptions 의 잠금): 같은 예외에 두 hook 이 동시에 와도 하나만.
+- hook ↔ listen: listen 은 뜰 때마다 새 키를 데이터 폴더(guard 가 보호하는 곳)에 0600 으로 쓰고, 답에 hook 이 보낸 nonce·
+  요청 내용을 묶은 HMAC 을 붙임. hook 은 키로 검증하고, 키가 없거나 맞지 않으면 확인을 유지함.
 
-남은 한계: 같은 계정 프로세스는 소켓으로 이미 승인된 예외를 대신 쓰거나, listen 이 없을 때 소켓 자리에 가짜 서버를 띄워
-'소진됨' 을 답할 수 있음 (M3 scope 와 같은 한계: 같은 계정은 이미 사용자 권한으로 그 명령을 실행할 수 있음. 예외를 만들거나
-다른 명령으로 옮기는 길은 listen 메모리에만 있음)."""
+남은 한계 (좁은 보증): 같은 OS 사용자로 도는 프로세스가 guard 를 거치지 않고 키 파일을 읽으면 listen 대신 답을 위조할 수
+있음 (guard 는 에이전트 세션의 도구 호출만 봄). 같은 계정은 이미 사용자 권한으로 그 명령을 실행할 수 있다는 M3 와 같은 전제.
+예외를 만들거나 다른 명령으로 옮기는 길은 listen 메모리와 버튼 검증에만 있음."""
+import dataclasses
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
 
-from stoner import guard, i18n, store
+from stoner import guard, i18n, shellscan, store
 
 _EN = {
-    "guard_exceptions: off(기본) | on(표 판정기의 확인 한 번을 승인 전용 대화에서 풀 수 있음, 터미널 승인 필요)":
-        "guard_exceptions: off (default) | on (a person can lift one table-evaluator check from the approval "
-        "conversation, needs terminal approval)",
+    "guard_exceptions: off(기본) | on(표 판정기의 확인 한 번을 승인 전용 대화의 버튼으로 풀 수 있음, 터미널 승인 필요)":
+        "guard_exceptions: off (default) | on (a person can lift one table-evaluator check with a button in the "
+        "approval conversation, needs terminal approval)",
     "dispatcher 는 일회 예외를 받을 수 없음": "the dispatcher cannot get a one-time exception",
     "이 명령은 일회 예외 대상이 아님 (guard 가 확인을 띄우는 명령만, 막는 명령·해석이 모호한 명령은 안 됨): {rule}":
         "this command cannot get a one-time exception (only commands the guard asks about; not blocked or "
         "ambiguous ones): {rule}",
+    "대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환)":
+        "a command whose targets cannot be identified gets no one-time exception (globs, variables, substitutions)",
     "명령이 너무 김 ({n}자 넘음)": "command too long (over {n} characters)",
     "명령에 보이지 않는 문자가 있음": "the command has invisible characters",
     "일회 예외 요청 내용이 기록과 다름": "the one-time exception request differs from the record",
     "일회 예외가 꺼짐": "one-time exceptions are off",
     "세션이 끝남": "the session has ended",
     "판정이 바뀜 (규칙·대상·세션 출처·정책 버전)": "the decision changed (rule, target, session provenance or policy version)",
+    "{key} = {value}\n이 값을 승인하려면 {number} 입력: ": "{key} = {value}\nType {number} to approve this value: ",
 }
 t = i18n.translator(_EN)
 
 SETTING = "guard_exceptions"
-SETTINGS = {SETTING: ("off", "guard_exceptions: off(기본) | on(표 판정기의 확인 한 번을 승인 전용 대화에서 풀 수 있음, "
+SETTINGS = {SETTING: ("off", "guard_exceptions: off(기본) | on(표 판정기의 확인 한 번을 승인 전용 대화의 버튼으로 풀 수 있음, "
                              "터미널 승인 필요)")}
+APPROVED = (guard.EVALUATOR, SETTING)  # 사람이 터미널에서 숫자를 따라 쳐야 승인되는 설정 (켜는 값만 승인이 필요)
+ENABLING = {guard.EVALUATOR: "table", SETTING: "on"}
 KIND = "guard-exception"
 SOCKET = "guard-exception.sock"
+KEY = "guard-exception.key"
 COMMAND_MAX = 1000  # 카드에 자르지 않고 다 보여 줌
 _TIMEOUT = 2.0
 _DIGEST_KEYS = ("v", "cwd", "command", "session", "provenance", "rule_id", "fingerprint", "policy_version")
+_AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_", "CODEX_", "STONER_LAUNCH_ID")
+_GLOB = frozenset("*?[")
 
 
 def _policy():
@@ -62,7 +81,8 @@ def _policy():
 
 
 _live = None  # listen 메모리의 guard_policy.Exceptions (처음 쓸 때 만듦)
-_live_lock = threading.Lock()
+_gen = None   # 예외를 만들 때의 승인 세대 (두 설정의 승인 기록). 바뀌면 남은 예외를 모두 버림
+_live_lock = threading.RLock()
 
 
 def _store():
@@ -73,26 +93,59 @@ def _store():
         return _live
 
 
-# ---------- 설정 ----------
+# ---------- 설정·승인 ----------
 
 def enabled(conn) -> bool:
-    """표 판정기와 guard_exceptions=on 을 둘 다 터미널에서 승인했을 때만."""
+    """표 판정기와 guard_exceptions=on 을 둘 다 승인했을 때만."""
     value = store.get_setting(conn, SETTING, "off").strip()
     return value == "on" and store.command_approved(conn, SETTING, value) and guard.evaluator(conn) == "table"
+
+
+def generation(conn) -> tuple:
+    """두 설정의 승인 세대: 승인할 때마다 새 ID (store.approve_setting). 지우면 빈 값."""
+    return tuple(store.get_setting(conn, f"{k}_approval_id", "") for k in APPROVED)
+
+
+def person_at_terminal() -> bool:
+    """입출력이 모두 터미널이고 에이전트가 띄운 셸의 표지(환경 변수)가 없음. 같은 사용자가 pty 를 직접 다루는 프로세스는
+    막지 못함 (규격의 한계) — 에이전트의 Bash 도구·스크립트가 승인을 남기는 것을 막는 정도."""
+    from stoner import userrun
+    return userrun.at_terminal() and not any(k.startswith(_AGENT_ENV) for k in os.environ)
+
+
+def confirm(key: str, value: str) -> bool:
+    """값을 보여 주고 화면의 숫자를 따라 치게 함. 사람이 터미널에 있지 않거나 틀리면 False."""
+    if not person_at_terminal():
+        return False
+    number = f"{secrets.randbelow(10 ** 4):04d}"
+    try:
+        typed = input(t("{key} = {value}\n이 값을 승인하려면 {number} 입력: ", key=key, value=value or "-", number=number))
+    except (EOFError, KeyboardInterrupt, OSError):
+        return False
+    return hmac.compare_digest(typed.strip().encode(), number.encode())
+
+
+def forget(conn, key: str) -> None:
+    """승인 기록을 지움 (값이 바뀌면 늘). 커밋은 부른 쪽."""
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?)", (f"{key}_approved", f"{key}_approval_id"))
 
 
 # ---------- listen 메모리 수명 ----------
 
 def restart() -> None:
     """listen 시작 (테스트에서는 비우기): 이전 listen 의 예외는 없음."""
-    global _live
+    global _live, _gen
     with _live_lock:
-        _live = None
+        _live, _gen = None, None
 
 
 def rollover(policy_version: str) -> None:
     """정책 버전이 바뀜: 남은 예외를 모두 버림."""
     _store().rollover(policy_version)
+
+
+def _drop() -> None:
+    rollover(_policy().POLICY_VERSION)
 
 
 def sweep(conn) -> None:
@@ -102,13 +155,58 @@ def sweep(conn) -> None:
     except Exception:  # noqa: BLE001 — 설정을 못 읽으면 꺼진 것으로
         on = False
     if not on:
-        rollover(_policy().POLICY_VERSION)
+        _drop()
+
+
+# ---------- 대상 식별 ----------
+
+def _identity(path: str) -> list:
+    """실제 경로와 (장치, inode). 없으면 [None] · 끊긴 링크면 링크 글."""
+    try:
+        st = os.stat(path)
+        return [os.path.realpath(path), st.st_dev, st.st_ino]
+    except OSError:
+        if os.path.lexists(path):
+            try:
+                return ["dangling", os.readlink(path)]
+            except OSError:
+                return ["unreadable"]
+        return [None]
+
+
+def binding(command: str, cwd: str, decision) -> str | None:
+    """명령 전체와 해석된 대상 전체를 묶는 키. 대상을 확정할 수 없으면 None (그 명령은 예외 대상이 아님).
+    낱말마다 cwd 기준 경로로 풀어 실제 경로·identity 를 넣음 (대상이 아닌 낱말은 '없음' 으로 들어가고, 그 이름의 파일이
+    생기면 키가 바뀜 — 넓게 묶을 뿐 좁아지지 않음)."""
+    parsed = shellscan.parse(command)
+    if parsed.incomplete or not parsed.commands:
+        return None
+    targets = []
+    for c in parsed.commands:
+        if not all(c.literal):
+            return None
+        words = list(c.argv) + [r[1] for r in c.redirections]
+        for w in words:
+            if not isinstance(w, str) or _GLOB & set(w) or "$" in w or "`" in w:
+                return None
+            p = os.path.expanduser(w) if w.startswith("~") else w
+            targets.append([w, *_identity(os.path.join(cwd, p))])
+    try:
+        st = os.stat(cwd)
+    except OSError:
+        return None
+    raw = {"v": 1, "policy_version": decision.policy_version, "provenance": decision.provenance, "command": command,
+           "cwd": [os.path.realpath(cwd), st.st_dev, st.st_ino],
+           "components": [[c.rule_id, c.verdict, c.fingerprint] for c in decision.components],
+           "targets": targets}
+    return hashlib.sha256(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 # ---------- 요청 내용·확인 (oprequest 가 부름) ----------
 
 def describe(conn, session: str, cwd: str, command: str):
-    """(payload, Decision) — 이 세션·폴더·명령의 지금 판정이 예외 대상일 때. 아니면 ValueError (이유)."""
+    """(payload, Decision) — 이 세션·폴더·명령의 지금 판정이 예외 대상일 때. Decision 의 target_fingerprint 는
+    binding 키 (명령 전체·대상 전체). 아니면 ValueError (이유)."""
     from stoner import userrun
     if not isinstance(command, str) or not command.strip():
         raise ValueError(t("이 명령은 일회 예외 대상이 아님 (guard 가 확인을 띄우는 명령만, 막는 명령·해석이 모호한 명령은 안 됨): "
@@ -125,8 +223,12 @@ def describe(conn, session: str, cwd: str, command: str):
     if d.verdict != gp.ASK or d.incomplete or d.provenance != prov:
         raise ValueError(t("이 명령은 일회 예외 대상이 아님 (guard 가 확인을 띄우는 명령만, 막는 명령·해석이 모호한 명령은 안 됨): "
                            "{rule}", rule=d.rule_id))
+    key = binding(command, cwd, d)
+    if key is None:
+        raise ValueError(t("대상을 확정할 수 없는 명령은 일회 예외 대상이 아님 (glob·변수·명령 치환)"))
+    d = dataclasses.replace(d, target_fingerprint=key)
     payload = {"v": 1, "cwd": cwd, "command": command, "session": session, "provenance": prov, "rule_id": d.rule_id,
-               "fingerprint": d.target_fingerprint, "policy_version": d.policy_version}
+               "fingerprint": key, "policy_version": d.policy_version}
     return payload, d
 
 
@@ -142,7 +244,8 @@ def _alive(conn, session: str) -> bool:
 
 
 def verify(conn, subject: str, payload: dict, want: str):
-    """(Decision, 문제) — 지금 다시 계산한 판정이 카드에 적은 것과 같은지 (listen 이 카드를 올릴 때·실행 직전)."""
+    """(Decision, 문제) — 지금 다시 계산한 판정(명령 전체·대상 전체 포함)이 카드에 적은 것과 같은지
+    (listen 이 카드를 올릴 때·실행 직전)."""
     if not isinstance(payload, dict) or digest(payload) != want or payload.get("cwd") != subject:
         return None, t("일회 예외 요청 내용이 기록과 다름")
     if not enabled(conn):
@@ -159,10 +262,17 @@ def verify(conn, subject: str, payload: dict, want: str):
     return d, None
 
 
-def grant(conn, decision, request_id: str, session: str, now: float) -> str | None:
-    """승인 전용 대화의 확인된 코드 입력 뒤 listen 이 부름 (oprequest._execute). 예외 토큰 또는 None."""
+def grant(conn, decision, request_id: str, session: str, now: float, *, origin: str) -> str | None:
+    """listen 이 검증된 버튼 누름 뒤에만 부름 (oprequest._execute, origin 은 그 누름이 지나온 길). 예외 토큰 또는 None."""
+    global _gen
     sid = store.resolve_session(conn, session)
-    return _store().grant(decision, origin="button", verified=True, request_id=request_id, session_id=sid, now=now)
+    with _live_lock:
+        gen = generation(conn)
+        if _gen != gen:  # 승인이 바뀐 뒤 처음: 이전 세대의 예외는 버림
+            _drop()
+            _gen = gen
+        return _store().grant(decision, origin=origin, verified=origin == "button", request_id=request_id,
+                              session_id=sid, now=now)
 
 
 # ---------- 소진 (listen) ----------
@@ -182,21 +292,23 @@ def _audit(conn, now: float, rid: str, decision) -> bool:
 
 
 def redeem(conn, session: str, cwd: str, command: str, now: float) -> str | None:
-    """listen 안: 이 세션·명령에 맞는 일회 예외를 하나 쓰고 그 요청 ID. 없으면 None. 판정은 listen 이 다시 계산함
+    """listen 안: 이 세션·명령에 맞는 일회 예외를 하나 쓰고 그 요청 ID. 없으면 None. 판정·묶음 키는 listen 이 다시 계산함
     (hook 이 보낸 판정을 믿지 않음)."""
     if not all(isinstance(v, str) and v for v in (session, cwd, command)):
         return None
     if not enabled(conn):
         sweep(conn)
         return None
+    with _live_lock:
+        if _gen != generation(conn):  # 승인이 바뀜 (관리 회차를 기다리지 않음)
+            _drop()
+            return None
     if not _alive(conn, session):
         return None
     try:
         cwd = str(Path(cwd).resolve(strict=True))  # 요청 때와 같게 (예: /tmp → /private/tmp)
         _, d = describe(conn, session, cwd, command)
-    except (OSError, RuntimeError):
-        return None
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         return None
     sid = store.resolve_session(conn, session)
     rows = conn.execute("SELECT id FROM operation_request WHERE kind = ? AND requester IN (?, ?) AND state = 'approved' "
@@ -209,10 +321,23 @@ def redeem(conn, session: str, cwd: str, command: str, now: float) -> str | None
     return None
 
 
-# ---------- 훅 ↔ listen 전송 (Unix 소켓) ----------
+# ---------- 훅 ↔ listen 전송 (Unix 소켓 + 응답 HMAC) ----------
 
 def socket_path() -> Path:
     return store.db_path().parent / SOCKET
+
+
+def key_path() -> Path:
+    """listen 이 뜰 때마다 새로 쓰는 응답 키 (데이터 폴더, 0600). guard 가 세션의 데이터 폴더 접근을 확인·차단함."""
+    return store.data_dir() / KEY
+
+
+def reply_body(nonce: str, session: str, cwd: str, command: str, redeemed: bool) -> bytes:
+    return json.dumps(["guard-exception/v1", nonce, session, cwd, command, bool(redeemed)], ensure_ascii=False).encode()
+
+
+def _mac(key: bytes, body: bytes) -> str:
+    return hmac.new(key, body, hashlib.sha256).hexdigest()
 
 
 def _call(msg: dict) -> dict:
@@ -229,15 +354,35 @@ def _call(msg: dict) -> dict:
     return json.loads(buf.decode())
 
 
+def _read_key() -> bytes | None:
+    try:
+        fd = os.open(key_path(), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return None
+        key = f.read(128)
+    return key if len(key) >= 32 else None
+
+
 def ask_listen(session: str, cwd: str, command: str) -> bool:
-    reply = _call({"op": "redeem", "session": session, "cwd": cwd, "command": command})
-    return isinstance(reply, dict) and reply.get("redeemed") is True
+    """listen 에 이 명령의 일회 예외를 쓰라고 청함. 지금 listen 의 키로 서명된 '썼음' 답일 때만 True."""
+    key = _read_key()
+    if key is None:
+        return False
+    nonce = secrets.token_hex(16)
+    reply = _call({"op": "redeem", "session": session, "cwd": cwd, "command": command, "nonce": nonce})
+    if not isinstance(reply, dict) or reply.get("redeemed") is not True or not isinstance(reply.get("mac"), str):
+        return False
+    want = _mac(key, reply_body(nonce, session, cwd, command, True))
+    return hmac.compare_digest(want.encode(), reply["mac"].encode())
 
 
 def lift(session: str, cwd: str | None, command: str) -> bool:
     """guard.check 가 부름 (표 판정 ask, 예외가 켜졌을 때만): listen 이 이 명령에 일회 예외를 썼으면 True.
-    listen 이 없거나 답이 이상하면 False (평소 확인)."""
-    import sys
+    listen 이 없거나 답이 이상하거나 서명이 맞지 않으면 False (평소 확인)."""
     me = sys.modules[__name__]  # 테스트가 전송을 바꿔 끼울 수 있게 모듈 속성으로 부름
     if not isinstance(cwd, str) or not isinstance(command, str):
         return False
@@ -250,7 +395,7 @@ def lift(session: str, cwd: str | None, command: str) -> bool:
 _HANDLERS = threading.BoundedSemaphore(16)
 
 
-def _serve_one(sock: socket.socket) -> None:
+def _serve_one(sock: socket.socket, key: bytes) -> None:
     try:
         with sock:
             sock.settimeout(_TIMEOUT)
@@ -263,13 +408,16 @@ def _serve_one(sock: socket.socket) -> None:
                     buf += chunk
                 msg = json.loads(buf.decode())
                 out = {"ok": False}
-                if isinstance(msg, dict) and msg.get("op") == "redeem":
+                if isinstance(msg, dict) and msg.get("op") == "redeem" and isinstance(msg.get("nonce"), str):
+                    args = [msg.get(k) for k in ("session", "cwd", "command")]
                     conn = store.connect()
                     try:
-                        rid = redeem(conn, msg.get("session"), msg.get("cwd"), msg.get("command"), time.time())
+                        rid = redeem(conn, *args, time.time())
                     finally:
                         conn.close()
                     out = {"ok": True, "redeemed": rid is not None}
+                    if all(isinstance(a, str) for a in args):
+                        out["mac"] = _mac(key, reply_body(msg["nonce"], *args, rid is not None))
                 sock.sendall(json.dumps(out).encode() + b"\n")
             except (OSError, ValueError):
                 pass
@@ -277,10 +425,22 @@ def _serve_one(sock: socket.socket) -> None:
         _HANDLERS.release()
 
 
+def _write_key() -> bytes:
+    key = secrets.token_bytes(32)
+    path = key_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(key)
+    return key
+
+
 def serve(stop: threading.Event, log=lambda *_: None) -> None:
-    """listen 안 스레드: redeem 만 받음 (발급 길 없음). 같은 계정만 (파일 권한 0600)."""
+    """listen 안 스레드: redeem 만 받음 (발급 길 없음). 뜰 때마다 새 응답 키, 끝나면 키·소켓을 지움."""
     path = socket_path()
     try:
+        key = _write_key()
         path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old = os.umask(0o177)
@@ -293,6 +453,7 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
         srv.settimeout(1.0)
     except OSError as e:
         log(f"guard exception socket: {e}")
+        key_path().unlink(missing_ok=True)
         return
     try:
         while not stop.is_set():
@@ -305,7 +466,12 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
             if not _HANDLERS.acquire(blocking=False):
                 conn.close()  # 너무 많음: 답하지 않음 → hook 은 막던 대로
                 continue
-            threading.Thread(target=_serve_one, args=(conn,), daemon=True).start()
+            threading.Thread(target=_serve_one, args=(conn, key), daemon=True).start()
     finally:
         srv.close()
         path.unlink(missing_ok=True)
+        try:
+            if key_path().read_bytes() == key:  # 다음 listen 이 이미 새 키를 썼으면 두기
+                key_path().unlink()
+        except OSError:
+            pass

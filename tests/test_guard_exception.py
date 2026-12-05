@@ -52,11 +52,14 @@ def gp():
 
 @pytest.fixture(autouse=True)
 def _fresh():
+    """Every test starts like a newly started listener: no cards, codes, buttons or exceptions in memory."""
+    userrun.reset()
     try:
         gx().restart()
     except ImportError:
         pass
     yield
+    userrun.reset()
     try:
         gx().restart()
     except ImportError:
@@ -162,8 +165,7 @@ def test_unapproved_table_setting_keeps_the_legacy_evaluator(env):
 @pytest.fixture
 def terminal(monkeypatch):
     """A real terminal: isatty everywhere, no agent markers, input() answers from `typed` (None = the shown number)."""
-    for f in (sys.stdin, sys.stdout, sys.stderr):
-        monkeypatch.setattr(f, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)  # stdin·stdout·stderr are ttys (pytest captures them)
     for k in list(os.environ):
         if k.startswith(("CLAUDECODE", "CLAUDE_CODE_", "CODEX_")) or k == "STONER_LAUNCH_ID":
             monkeypatch.delenv(k)
@@ -223,7 +225,7 @@ def test_agent_terminal_never_approves(env, monkeypatch, capsys, terminal, marke
 def test_any_change_clears_the_earlier_approval(env, monkeypatch, capsys, terminal):
     config(monkeypatch, capsys, "set", "guard_evaluator", "table")
     assert approved(env.conn, "guard_evaluator")
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)  # a script switches away and back
+    monkeypatch.setattr(userrun, "at_terminal", lambda: False)  # a script switches away and back
     config(monkeypatch, capsys, "set", "guard_evaluator", "legacy")
     config(monkeypatch, capsys, "set", "guard_evaluator", "table")
     assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
@@ -393,7 +395,8 @@ def linked(benv, tmp_path):
     work = tmp_path / "w"
     work.mkdir()
     (work / "rl").symlink_to(store.db_path())
-    other = store.db_path().parent / "other.log"
+    store.data_dir().mkdir(parents=True, exist_ok=True)
+    other = store.data_dir() / "other.log"  # another protected file: same rule, other real target
     other.write_text("x")
     return work, other
 
@@ -558,7 +561,7 @@ def start(module) -> threading.Event:
 @pytest.fixture
 def served(sbenv, short_db):
     module = gx()
-    assert module.socket_path().parent == short_db and module.key_path().parent == short_db
+    assert module.socket_path().parent == short_db and module.key_path().parent == store.data_dir()
     stop = start(module)
     yield module, short_db
     stop.set()
@@ -687,7 +690,8 @@ def native_hook(sbenv, served):
         payload = {"session_id": SESSION, "hook_event_name": "PreToolUse", "tool_name": "Bash",
                    "tool_input": {"command": command}, "cwd": cwd}
         r = subprocess.run([str(found / "stoner-hook"), "claude"], input=json.dumps(payload), text=True,
-                           capture_output=True, env=dict(os.environ), timeout=60)
+                           capture_output=True, timeout=60,
+                           env={**os.environ, "STONER_PYTHON": sys.executable, "STONER_NO_UPDATE_CHECK": "1"})
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else None
 

@@ -129,6 +129,18 @@ _EN = {
         "conversation (expires {at}):",
     "일회 예외 요청 내용이 기록과 다름": "the one-time exception request differs from the record",
     "일회 예외를 만들 수 없음": "could not create the one-time exception",
+    "일회 예외는 카드의 버튼으로만 승인": "one-time exceptions are approved only with the card's button",
+    "승인은 아래 버튼으로만 (코드 입력으로는 안 됨). 만들면 listen 이 다시 뜰 때 사라짐 (만료 {at})":
+        "Approve only with the buttons below (typing a code does not work). Gone when listen restarts (expires {at})",
+    "버튼을 달 수 없는 채널이거나 버튼 승인이 꺼짐 (일회 예외는 버튼으로만 승인)":
+        "this channel cannot show buttons or button approval is off (one-time exceptions are approved only with a "
+        "button)",
+    "✅ 한 번 허용": "✅ Allow once",
+    "❌ 거절": "❌ Decline",
+    "이미 처리됐거나 만료된 버튼": "button already handled or expired",
+    "승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름": "approval conversation members not checked yet — press again shortly",
+    "버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소": "buttons were changed — possible bot token leak, request canceled",
+    "거부: {why}": "Refused: {why}",
     "🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)": "🛡 #{id} created a one-time exception: `{rule}` (once within 10 minutes)",
 }
 t = i18n.translator(_EN)
@@ -162,6 +174,9 @@ class Pin:
     data: bytes = field(default=b"", repr=False)   # attachment: 보낼 바이트
     identity: tuple = ()           # launch: (st_dev, st_ino)
     external_id: str | None = None
+    nonce: str | None = field(default=None, repr=False)  # guard-exception: 카드 버튼의 1회용 값
+    shown: str = field(default="", repr=False)            # guard-exception: 카드에 단 버튼 (바꿔치기 확인)
+    via: str = ""                                         # 승인이 지나온 길: button (guard-exception 은 이것만 받음)
 
 
 _pins: dict[str, Pin] = {}         # 요청 ID → Pin (이 listen 프로세스 메모리에만)
@@ -187,7 +202,7 @@ def reset() -> None:
 
 def codes() -> set[str]:
     with _lock():
-        return {p.code for p in _pins.values()}
+        return {p.code for p in _pins.values() if p.code}  # guard-exception 카드는 코드가 없음 (버튼만)
 
 
 def _boot() -> str:
@@ -502,9 +517,8 @@ def compose(conn, pin: Pin) -> str:
                 t("세션: `{sid}`", sid=p.get("session")),
                 t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who),
                 t("Claude Code 의 권한 확인은 그대로. 다른 명령·다른 대상·다른 세션·차단(deny)은 덮지 않음")]
-        head += ["", t("승인하면 이 예외를 만듦 (listen 이 다시 뜨면 사라짐). 아래 명령을 복사해 이 대화에 입력 (만료 {at}):",
-                       at=userrun._clock(pin.expires_at)),
-                 userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
+        head += ["", t("승인은 아래 버튼으로만 (코드 입력으로는 안 됨). 만들면 listen 이 다시 뜰 때 사라짐 (만료 {at})",
+                       at=userrun._clock(pin.expires_at))]
         return "\n".join(head)
     else:
         lines = (pin.payload.get("body") or "").splitlines()
@@ -606,15 +620,26 @@ def _present(conn, ch, cfg, row: dict, now: float, log) -> None:
         payload = {**payload, "reason": d.reason}  # 카드 표시용 (다시 계산한 가린 이유, digest 밖)
     else:
         return revoke(f"unknown kind {row['kind']}")
+    button_only = row["kind"] == "guard-exception"  # 설계 m4.md: 확인된 버튼 결정만 예외를 만듦 (코드 없음)
+    if button_only and not (getattr(ch, "send_buttons", None) and userrun.buttons_on(conn)):
+        return revoke(t("버튼을 달 수 없는 채널이거나 버튼 승인이 꺼짐 (일회 예외는 버튼으로만 승인)"))
     expires = min(row["expires_at"], row["created_at"] + TTL, now + TTL)
-    pin = Pin(id=row["id"], kind=row["kind"], code=userrun._new_code(), subject=row["canonical_subject"],
-              digest=row["payload_digest"], destination=row["destination"], channel=cfg.channel, thread_ref=cfg.chat,
-              expires_at=expires, requester=row["requester"], payload=payload, data=data, identity=identity)
+    pin = Pin(id=row["id"], kind=row["kind"], code="" if button_only else userrun._new_code(),
+              subject=row["canonical_subject"], digest=row["payload_digest"], destination=row["destination"],
+              channel=cfg.channel, thread_ref=cfg.chat, expires_at=expires, requester=row["requester"], payload=payload,
+              data=data, identity=identity)
     card = compose(conn, pin)
     if len(card) > userrun.POST_MAX:
         return revoke(t("승인 카드 한 글에 대상 설명이 다 들어가지 않음 (자르지 않고 거둠)"))
+    buttons = None
+    if button_only:
+        pin.nonce = userrun.new_nonce()
+        buttons = [[(t("✅ 한 번 허용"), f"{userrun.BUTTON}:g:{pin.id}:{pin.nonce}:y"),
+                    (t("❌ 거절"), f"{userrun.BUTTON}:g:{pin.id}:{pin.nonce}:n")]]
+        pin.shown = userrun.markup_of(buttons)
     try:
-        pin.external_id = ch.reply(pin.thread_ref, card, None)
+        pin.external_id = userrun.post_code(ch, pin.thread_ref, card, buttons) if buttons else \
+            ch.reply(pin.thread_ref, card, None)
     except ChannelError as e:
         if (row["attempts"] or 0) + 1 >= POST_ATTEMPTS:
             return revoke(t("승인 요청을 올리지 못함: {err}", err=e))
@@ -652,7 +677,7 @@ def take(conn, m, cfg, code: str, now: float, deny: bool):
         for used, (rid, until) in list(_used.items()):
             if until <= now:
                 del _used[used]
-        pin = next((p for p in _pins.values() if hmac.compare_digest(p.code, code)), None)
+        pin = next((p for p in _pins.values() if p.code and hmac.compare_digest(p.code, code)), None)
         seen = None if pin else next((rid for c, (rid, _) in _used.items() if hmac.compare_digest(c, code)), None)
         if pin:
             del _pins[pin.id]
@@ -680,6 +705,48 @@ def take(conn, m, cfg, code: str, now: float, deny: bool):
         _ready.append((pin, who))
     userrun._log(f"operation #{pin.id} 승인: {who} ({m.external_id}) {pin.kind} {pin.subject} sha256 {pin.digest[:16]}")
     return userrun.Hit(t("✅ #{id} 승인 — 실행 직전 대상을 다시 확인한 뒤 결과를 여기로 알림", id=pin.id))
+
+
+def press(conn, m, cfg, ref: str, nonce: str, act: str, now: float, tap, data: str):
+    """일회 예외 카드의 버튼 (userrun._press 가 허용 사용자·승인 대화·승인 사용자·버튼 승인 켜짐을 확인한 뒤 부름).
+    여기서: 그 카드(요청 ID)·그 글(reply_to_ext)·1회용 nonce·버튼 바꿔치기·대화 인원. 맞으면 실행 줄에 넣음
+    (via='button', 누른 사람) — listen 이 다음 관리 회차에 판정을 다시 계산한 뒤 예외를 만듦."""
+    from stoner import runask, userrun
+    who = f"{m.channel}:{m.author_id}"
+    fresh = runask.crowd_fresh(now)
+    with _lock():
+        pin = _pins.get(ref)
+        if (pin is None or pin.kind != "guard-exception" or not pin.nonce or act not in ("y", "n")
+                or not hmac.compare_digest(pin.nonce.encode(), nonce.encode())
+                or not m.reply_to_ext or m.reply_to_ext != pin.external_id):
+            return tap(t("이미 처리됐거나 만료된 버튼"), m)
+        tampered = not userrun.markup_ok(m, pin.shown, data)
+        if not tampered and act == "y" and not fresh:
+            return tap(t("승인 대화 인원을 아직 확인하지 못함 — 잠시 뒤 다시 누름"), m)
+        del _pins[pin.id]  # 1회용: 이 카드의 버튼은 이제 아무것도 못 함
+        _retired.append(pin)
+    if tampered:  # 버튼이 몰래 바뀜 (봇 토큰 유출 의심) → 요청을 거둠
+        why = t("버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소")
+        _set(conn, pin.id, "revoked", now, why, tell=why)
+        userrun._log(f"operation #{pin.id} 버튼 바뀜 감지: {who} ({m.external_id})")
+        return userrun.Hit(None, callback=t("거부: {why}", why=why))
+    if pin.expires_at <= now:
+        _set(conn, pin.id, "expired", now, t("만료"), tell=t("만료"))
+        return userrun.Hit(None, callback=t("#{id} 만료됨", id=pin.id))
+    if pin.channel != m.channel or pin.thread_ref != cfg.chat:
+        _set(conn, pin.id, "revoked", now, t("승인 대화 설정이 바뀜"), tell=t("승인 대화 설정이 바뀜"))
+        return userrun.Hit(None, callback=t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id))
+    if act == "n":
+        _set(conn, pin.id, "declined", now, t("사용자가 거절"), tell=t("사용자가 거절"), decided_by=who, decided_at=now)
+        userrun._log(f"operation #{pin.id} 거절 (버튼): {who} ({m.external_id})")
+        return userrun.Hit(None, callback=t("❌ #{id} 거절함", id=pin.id))
+    if not _set(conn, pin.id, "approved", now, only=("presented",), decided_by=who, decided_at=now, boot=_boot()):
+        return userrun.Hit(None, callback=t("#{id} 는 취소됐거나 이미 처리됨", id=pin.id))
+    pin.via = "button"
+    with _lock():
+        _ready.append((pin, who))
+    userrun._log(f"operation #{pin.id} 승인 (버튼): {who} ({m.external_id}) {pin.kind} {pin.subject}")
+    return userrun.Hit(None, callback=t("✅ #{id} 승인 — 실행 직전 대상을 다시 확인한 뒤 결과를 여기로 알림", id=pin.id))
 
 
 def revoke_all(conn, why: str, now: float) -> int:
@@ -765,12 +832,14 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         return say(t("🔁 #{id} 범위 #{sid} 만듦: {what}", id=pin.id, sid=sid, what=scope.describe(sid)))
     if pin.kind == "guard-exception":
         from stoner import guard_exception
+        if pin.via != "button":  # 설계 m4.md: 확인된 버튼 결정만
+            return refuse(t("일회 예외는 카드의 버튼으로만 승인"))
         if pin.payload.get("session") != pin.requester:
             return refuse(t("일회 예외 요청 내용이 기록과 다름"))
         d, why = guard_exception.verify(conn, pin.subject, pin.payload, pin.digest)
         if why:
             return refuse(why)
-        if not guard_exception.grant(conn, d, pin.id, pin.requester, now):
+        if not guard_exception.grant(conn, d, pin.id, pin.requester, now, origin=pin.via):
             return refuse(t("일회 예외를 만들 수 없음"))
         _set(conn, pin.id, "approved", now, only=("approved",), result_ref=f"exception:{pin.id}",
              tell=t("🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)", id=pin.id, rule=d.rule_id))

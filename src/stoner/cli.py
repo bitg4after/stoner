@@ -16,6 +16,11 @@ from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
+    "{key}={value} 는 승인이 필요 없음": "{key}={value} needs no approval",
+    "승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)":
+        "not approved (type the number shown, in a terminal that is not an agent session or script)",
+    "{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}":
+        "{key} saved. Not approved → a person runs stoner config approve {key} in a terminal",
     "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)":
         "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt; "
         "needs terminal approval)",
@@ -1001,6 +1006,15 @@ def _approve(conn, key: str) -> None:
     """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
     if key not in APPROVED_KEYS:
         raise SystemExit(t("승인할 설정 아님: {key} ({keys})", key=key, keys=" · ".join(APPROVED_KEYS)))
+    if key in exception_mod.APPROVED:  # M4 판정 표·일회 예외: 에이전트 표지 없는 터미널에서 숫자를 따라 칠 때만
+        value = store.get_setting(conn, key, "")
+        if value != exception_mod.ENABLING[key]:
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
+        if not exception_mod.confirm(key, value):
+            raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
+        store.approve_setting(conn, key)
+        print(t("{key} 승인", key=key))
+        return
     if not sys.stdin.isatty():
         raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
     value = store.get_setting(conn, key, "")
@@ -1048,7 +1062,16 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in userrun.APPROVED:
+                if args.key in exception_mod.APPROVED:
+                    # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
+                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음)
+                    exception_mod.forget(conn, args.key)
+                    if args.value == exception_mod.ENABLING[args.key]:
+                        if exception_mod.confirm(args.key, args.value):
+                            store.approve_setting(conn, args.key)
+                        else:
+                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
+                elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨
                     off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
@@ -1069,6 +1092,8 @@ def cmd_config(args: argparse.Namespace) -> None:
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
             if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
+            if args.key in exception_mod.APPROVED:
+                exception_mod.forget(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
