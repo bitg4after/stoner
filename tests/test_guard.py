@@ -1359,6 +1359,35 @@ def test_self_protect_review_163_rereview_no_new_bypass(monkeypatch, tmp_path):
         assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
 
 
+def test_self_protect_review_163_third_read_value_into_file_targets(monkeypatch, tmp_path):
+    """#163 3차: 읽은 값(readline·read …)이 쓰기·삭제·이동 대상 경로로 흘러가면 확인 유지. 첫 인자만이 아니라
+    경로 연산의 모든 인자가 글자 그대로여야 함. 출력만 하는 README 한 줄 읽기는 그대로 허용."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in [
+        "python3 -c 'import os; os.rename(\"a\", open(\"README\").readline().strip())'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", open(\"README\").readline())'",
+        "python3 -c 'import os; p=open(\"README\").readline().strip(); os.remove(p)'",
+        "python3 -c 'import shutil; d=open(\"README\").read(); shutil.move(\"a\", d)'",
+        "python3 -c 'import os; os.symlink(\"a\", open(\"README\").readline())'",
+        "python3 -c 'import os; os.replace(\"a\", open(\"README\").readline())'",
+        "python3 -c 'open(open(\"README\").readline(), \"w\").write(\"x\")'",
+        "python3 -c 'import subprocess; subprocess.run([\"rm\", open(\"README\").readline()])'",
+        "python3 -c 'import subprocess; subprocess.run([\"rm\", \"-f\"] + [open(\"README\").readline()])'",
+        "python3 -c 'from pathlib import Path; Path(\"a\").rename(open(\"README\").readline())'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", dst=open(\"README\").readline())'",
+        "ruby -e 'File.rename(\"a\", File.readlines(\"README\").first)'",
+        "node -e 'const fs=require(\"fs\"); fs.renameSync(\"a\", fs.readFileSync(\"README\",\"utf8\"))'",
+    ]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'p=\"README\"; print(open(p).readline())'",
+                    "python3 -c 'print(open(\"README.md\").readline())'",
+                    "python3 -c 'import shutil; shutil.copy(\"a\", \"b\")'",
+                    "python3 -c 'import subprocess; subprocess.run([\"git\", \"status\"], check=True, text=True)'",
+                    "python3 -c 'open(\"out.txt\", \"w\").write(open(\"README\").readline())'",
+                    "node -e 'console.log(require(\"fs\").readFileSync(\"README\", \"utf8\"))'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
 def test_self_protect_interpreter_code_strings(monkeypatch, tmp_path):
     """`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r` 코드 문자열: 파일·프로세스를 다루는 코드면 그 안 문자열을 셸
     명령·경로로 다시 판정하고, 경로를 만들어 쓰거나(이어 붙이기·환경 변수·입력) 셸 변수가 코드에 들어가면 판정 불가 → 확인.
