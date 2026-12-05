@@ -1888,16 +1888,34 @@ def test_prompt_tool_finishing_closes_the_prompt(env):
     assert command(conn, 1, "/pending", 122.0) == "열린 확인 창 없음"
 
 
-def test_leftover_wait_of_another_prompt_does_not_keep_this_one_open(env):
-    """풀리지 않고 남은 앞 창의 대기(정리 hook 누락)는 다른 창이 열려 있다는 근거가 아님 → 예전 시간 판정."""
+def test_leftover_wait_is_replaced_by_the_new_prompt(env):
+    """풀리지 않고 남은 앞 창의 대기(정리 hook 누락)는 새 확인 창이 대기를 이어받음: 새 창은 열린 채로 남고,
+    앞 창은 더 이상 그 대기의 것이 아니라 예전 시간 판정으로 넘어감."""
     conn, calls = env
     ch = ButtonChannel()
-    _perm_with_id(conn, 50.0, {"command": "make build", "description": "빌드"})   # 대기가 풀리지 않은 채 남음
-    old = _perm_with_id(conn, 100.0)
+    first = _perm_with_id(conn, 50.0, {"command": "make build", "description": "빌드"})   # 대기가 풀리지 않은 채 남음
+    new = _perm_with_id(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    _post_tool(110.0, "toolB")
+    _post_tool(110.0, "toolB")                                            # 다른 도구가 끝남
     remote.flush(conn, ch, 111.0, CHAT)
+    assert state(conn, new) == "sent"
+    assert remote._moved_on(conn, remote._rows(conn, "token = ?", (first,))[0])
+    _post_tool(120.0, "toolA", PROMPT_INPUT)                             # 새 창의 도구가 돎 → 닫힘
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert state(conn, new) == "stale"
+
+
+def test_session_ended_right_after_prompt_is_moved_on(env):
+    """창이 뜬 뒤 1초 안에 세션이 끝나고 활동이 더 없어도 넘어간 것 (시간 허용치보다 종료를 먼저 봄)."""
+    conn, calls = env
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    notify(100.5)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = 100.5, last_seen_at = 100.5 WHERE session_id = 's1'")
+    remote.flush(conn, ch, 101.0, CHAT)
+    remote.flush(conn, ch, 102.0, CHAT)
     assert state(conn, old) == "stale"
 
 

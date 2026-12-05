@@ -124,8 +124,11 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
                          + ("" if failures else ", mode = NULL, target = NULL, origin = NULL, "
                             "origin_index = NULL, old_title = NULL") + " WHERE session_id = ?",
                          (now, reason, tool_use_id, dispatcher_key, dispatcher_since, session_id))
-        elif tool_use_id and not waited_tool:
-            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ?", (tool_use_id, session_id))
+        elif tool_use_id and tool_use_id != waited_tool:
+            # 열린 대기에 새 확인 창(PermissionRequest, 다른 도구 키)이 옴: 앞 창의 대기가 정리 hook 누락으로 남은 것 →
+            # 새 창이 대기를 이어받음 (since·탭 옮긴 기록은 그대로). Notification 은 tool_use_id 가 없어 여기에 안 옴
+            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ? AND cleared_at IS NULL",
+                         (tool_use_id, session_id))
         claimed = move and enabled(conn) and conn.execute(
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",
             (session_id,)).rowcount

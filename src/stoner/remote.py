@@ -811,9 +811,11 @@ def _moved_on(conn, row: dict) -> bool:
     origin = row.get("origin_at") or row["created_at"]
     r = conn.execute("SELECT last_seen_at, ended_at, continued_in FROM agent_session WHERE session_id = ?",
                      (row["session_id"],)).fetchone()
+    if r and (r[1] is not None and r[1] >= origin or r[2]):
+        return True  # 창이 뜬 뒤 세션이 끝났거나 다른 세션으로 이어짐 (시간 허용치와 관계없이)
     if not (r and r[0] > origin + STALE_SLACK):
         return False
-    if row["kind"] != "permission" or not row.get("wait_key") or r[1] is not None or r[2]:
+    if row["kind"] != "permission" or not row.get("wait_key"):
         return True
     return not conn.execute(
         "SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL AND reason = 'permission' "
