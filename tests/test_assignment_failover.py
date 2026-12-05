@@ -378,8 +378,8 @@ def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
 class Snapshot:
     """agents.LiveSessionSnapshot stand-in: `agents` lists the agents whose process list was collected."""
 
-    def __init__(self, pids=None, agents=("claude",)):
-        self.pids, self.agents = dict(pids or {}), set(agents)
+    def __init__(self, pids=None, agents=("claude",), partial=()):
+        self.pids, self.agents, self.partial = dict(pids or {}), set(agents), set(partial)
 
 
 def handoff_of(conn, tid):
@@ -583,6 +583,61 @@ def test_many_candidates_are_split_and_each_told_exactly_once(conn):
     text = "\n".join(bodies)
     for tid in tids:
         assert text.count(f"#{tid} epoch 1 ") == 1, tid
+
+
+# ---------------------------------------------------------------- review #164 round 3
+
+def test_codex_cmux_message_delivery_does_not_start_the_answer_window(conn, monkeypatch):
+    from stoner import ingress
+    tid, _ = assigned(conn)
+    enable(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (WORK,))
+    monkeypatch.setattr(ingress, "nudge", lambda c, sid, count: "cmux")
+    clock, launched = Clock(conn), []
+    clock.run(LEASE + 60)
+
+    def round_():
+        lease_failover.check(conn, clock.wall, alive=lambda sid: True,
+                             launch=lambda c, sid, cwd, title: launched.append(sid))
+    round_()
+    (event,) = conn.execute("SELECT id FROM message WHERE kind = 'event' AND to_value = ? AND sender = 'stoner'",
+                            (WORK,)).fetchone()
+    with conn:  # the regular push also sent the event as a cmux message: Codex reads it on its next turn
+        conn.execute("INSERT INTO delivery (message_id, session_id, delivered_at, adapter, status) "
+                     "VALUES (?, ?, ?, 'cmux-message', 'delivered')", (event, WORK, clock.wall))
+    round_()
+    clock.run(RESUME * 3)
+    round_()
+    assert launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_partial_claude_list_without_a_recorded_pid_keeps_the_owner(conn):
+    tid, _ = assigned(conn)  # WORK has no recorded pid
+    enable(conn)
+    clock = Clock(conn)
+    clock.run(60)
+    launched = []
+    lease_failover.check(conn, clock.wall, live=Snapshot({DISP: 1}, agents=("claude",), partial=("claude",)),
+                         wake=lambda sid: True, launch=lambda c, sid, cwd, title: launched.append(sid))
+    assert launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_collector_reports_a_skipped_registry_file_as_partial(monkeypatch, tmp_path):
+    import os
+
+    from stoner import agents
+    sessions = tmp_path / ".claude" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": DISP}))
+    (sessions / "2.json").write_text('{"pid": 12')  # written mid-read
+    monkeypatch.setenv("HOME", str(tmp_path))
+    skipped: list = []
+    assert agents._claude_live(skipped) == {DISP: os.getpid()} and skipped  # conftest stubs live_sessions
+    (sessions / "2.json").unlink()
+    skipped = []
+    assert agents._claude_live(skipped) == {DISP: os.getpid()} and not skipped
+    assert agents.LiveSessions({}, set()).partial == set()  # existing two-argument callers keep working
 
 
 def _person_at_terminal(monkeypatch):
