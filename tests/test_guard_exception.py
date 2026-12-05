@@ -1,19 +1,25 @@
 """M4 follow-up: one-time guard exceptions wired to listen, and terminal approval for the table evaluator
-(docs/design/m4.md "One-time correction" and "Migration and rollback").
+(docs/design/m4.md "One-time correction" and "Migration and rollback"; review of #152).
 
-- `guard_evaluator=table` takes effect only when the value was approved in a terminal (`store.command_approved`), like
-  `scope_matching=on`. A value an agent or script wrote keeps the legacy evaluator.
-- `guard_exceptions=on` (terminal approval) plus the approved table evaluator turns exceptions on. Default off.
+- `guard_evaluator=table` and `guard_exceptions=on` take effect only when a person approved the value in a terminal
+  without agent markers, by typing the number shown. Any other write or change clears the earlier approval.
 - The agent can only ask (`stoner exception request "<command>"`). listen posts a card (operation request kind
-  `guard-exception`) in the run approval chat. A person's code there makes listen recheck the decision and grant one
-  use in listen memory (`guard_policy.Exceptions`), bound to that request, the session, the rule, the target
-  fingerprint and the policy version, for 10 minutes.
-- The hook asks listen over a socket only for an ask decision of the table (never deny, incomplete or the
-  dispatcher). A redeemed use lifts the guard's objection (no hook output); it is never an auto-approval.
-- listen restart, a policy rollover and switching the evaluator back (listen cycle) drop every pending exception.
+  `guard-exception`) with buttons in the run approval chat. Only a verified button press on that card (allowed approver,
+  run chat, the card's own message, one-time nonce, untampered buttons) grants one use in listen memory. A typed code
+  never grants.
+- The use is bound to the card, the session, the policy version and a key over the full command, the cwd and every
+  resolved literal target. Commands whose targets cannot be identified (globs, variables) get no exception.
+- The hook asks listen over a socket and checks the reply's HMAC with the key listen wrote at start into the data folder.
+  A redeemed use lifts the guard's objection only (no hook output); it is never an auto-approval.
+- listen restart, a policy rollover, and any change of the two approvals drop pending exceptions.
+- With exceptions on, the Rust hook hands Bash calls to Python, so the shipped binary asks, skips once, and asks again.
 """
+import builtins
 import json
+import os
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,11 +28,13 @@ from pathlib import Path
 
 import pytest
 
-from stoner import cli, guard, store
+from stoner import cli, guard, store, userrun
+from stoner.channels import Inbound
+from tests.conftest import native_bin_dir
 from tests.test_operation_request import (  # noqa: F401  (env is a fixture)
-    T0, card, code_of, cycle, env, group, requests, type_in,
+    CODE, T0, card, cycle, env, requests, type_in,
 )
-from tests.test_userrun import RUN_CHAT
+from tests.test_userrun import DM, OTHER, OTHER_GROUP, OWNER, RUN_CHAT, ButtonChannel, group, quiet
 
 SESSION = "agent-1"
 COMMAND = "launchctl setenv FOO 1"  # self.listen: ask in a plain session, deny in the dispatcher
@@ -55,6 +63,12 @@ def _fresh():
         pass
 
 
+@pytest.fixture
+def benv(env):
+    env.ch = ButtonChannel()
+    return env
+
+
 def approve(conn, key, value) -> None:
     with conn:
         store.set_setting(conn, key, value)
@@ -80,23 +94,54 @@ def wire(env, monkeypatch):
                         is not None)
 
 
-def ask(monkeypatch, capsys, command=COMMAND, *extra) -> str:
-    monkeypatch.setattr(sys, "argv", ["stoner", "exception", "request", command, *extra])
-    monkeypatch.chdir("/tmp")
+def ask(monkeypatch, capsys, command=COMMAND, cwd="/tmp") -> str:
+    monkeypatch.setattr(sys, "argv", ["stoner", "exception", "request", command])
+    monkeypatch.chdir(cwd)
     cli.main()
     return capsys.readouterr().out
 
 
-def granted(env, monkeypatch, capsys, command=COMMAND, at=T0) -> str:
-    ask(monkeypatch, capsys, command)
+def card_buttons(env):
+    thread, ext, rows = env.ch.buttons[-1]
+    assert thread == RUN_CHAT
+    return ext, [data for _, data in rows[0]]
+
+
+def press(env, data, ext, at, author=OWNER, chat=RUN_CHAT, n=80, markup=None):
+    if markup is None:
+        markup = userrun.markup_of(env.ch.markups.get(ext))
+    m = Inbound("telegram", f"cb:{n}", chat, author, "me", data, ext, False, chat == DM, callback_id=str(n),
+                markup=markup)
+    type_in(env, m, at)
+
+
+def members_checked(env, at):
+    from stoner import runask
+    runask.flush(env.conn, env.ch, at, log=quiet)
+
+
+def exception_rows(env):
+    return [r for r in requests(env) if r["kind"] == "guard-exception"]
+
+
+def granted(env, monkeypatch, capsys, command=COMMAND, cwd="/tmp", at=T0) -> str:
+    ask(monkeypatch, capsys, command, cwd)
     cycle(env, at + 1)
-    type_in(env, group(1, code_of(env)), at + 10)
-    rows = [r for r in requests(env) if r["kind"] == "guard-exception"]
+    members_checked(env, at + 2)
+    ext, (yes, _) = card_buttons(env)
+    press(env, yes, ext, at + 10)
+    rows = exception_rows(env)
     assert rows and rows[-1]["state"] == "approved" and rows[-1]["result_ref"], rows
     return rows[-1]["id"]
 
 
-# ---------------------------------------------------------------- ② table evaluator needs terminal approval
+def ready(env, monkeypatch, capsys, **kw) -> str:
+    turn_on(env)
+    wire(env, monkeypatch)
+    return granted(env, monkeypatch, capsys, **kw)
+
+
+# ---------------------------------------------------------------- ② / ③ settings need a person at a terminal
 
 
 def test_unapproved_table_setting_keeps_the_legacy_evaluator(env):
@@ -114,25 +159,83 @@ def test_unapproved_table_setting_keeps_the_legacy_evaluator(env):
     assert gp().evaluator(env.conn) == "legacy" and hook(mention) == "ask"  # rollback needs no approval
 
 
-def test_config_set_outside_a_terminal_does_not_approve_the_evaluator(env, monkeypatch, capsys):
+@pytest.fixture
+def terminal(monkeypatch):
+    """A real terminal: isatty everywhere, no agent markers, input() answers from `typed` (None = the shown number)."""
+    for f in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(f, "isatty", lambda: True, raising=False)
+    for k in list(os.environ):
+        if k.startswith(("CLAUDECODE", "CLAUDE_CODE_", "CODEX_")) or k == "STONER_LAUNCH_ID":
+            monkeypatch.delenv(k)
+    monkeypatch.setattr(userrun.secrets, "randbelow", lambda n: 4321)
+    state = {"typed": None}
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "4321" if state["typed"] is None else state["typed"])
+    return state
+
+
+def config(monkeypatch, capsys, *argv):
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", *argv])
+    cli.main()
+    return capsys.readouterr().out
+
+
+def approved(conn, key):
+    return store.command_approved(conn, key, store.get_setting(conn, key, ""))
+
+
+def test_config_set_outside_a_terminal_does_not_approve(env, monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     for key, value in (("guard_evaluator", "table"), ("guard_exceptions", "on")):
-        monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", key, value])
-        cli.main()
-        assert "approve" in capsys.readouterr().out
-        assert store.get_setting(env.conn, key, "") == value
-        assert store.command_approved(env.conn, key, value) is False
-        monkeypatch.setattr(sys, "argv", ["stoner", "config", "approve", key])
+        assert "approve" in config(monkeypatch, capsys, "set", key, value)
+        assert store.get_setting(env.conn, key, "") == value and not approved(env.conn, key)
         with pytest.raises(SystemExit):
-            cli.main()
-        assert store.command_approved(env.conn, key, value) is False
+            config(monkeypatch, capsys, "approve", key)
+        assert not approved(env.conn, key)
     assert gp().evaluator(env.conn) == "legacy" and gp().exceptions_enabled(env.conn) is False
 
 
-def test_config_rejects_unknown_exception_values(env, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", "guard_exceptions", "always"])
+def test_human_terminal_with_typed_number_approves(env, monkeypatch, capsys, terminal):
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    config(monkeypatch, capsys, "set", "guard_exceptions", "on")
+    assert approved(env.conn, "guard_evaluator") and approved(env.conn, "guard_exceptions")
+    assert gp().exceptions_enabled(env.conn) is True
+
+
+def test_wrong_number_does_not_approve(env, monkeypatch, capsys, terminal):
+    terminal["typed"] = "0000"
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    assert not approved(env.conn, "guard_evaluator")
     with pytest.raises(SystemExit):
-        cli.main()
+        config(monkeypatch, capsys, "approve", "guard_evaluator")
+    assert not approved(env.conn, "guard_evaluator")
+
+
+@pytest.mark.parametrize("marker", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "STONER_LAUNCH_ID"])
+def test_agent_terminal_never_approves(env, monkeypatch, capsys, terminal, marker):
+    monkeypatch.setenv(marker, "1")
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    assert not approved(env.conn, "guard_evaluator")
+    with pytest.raises(SystemExit):
+        config(monkeypatch, capsys, "approve", "guard_evaluator")
+    assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
+
+
+def test_any_change_clears_the_earlier_approval(env, monkeypatch, capsys, terminal):
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    assert approved(env.conn, "guard_evaluator")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)  # a script switches away and back
+    config(monkeypatch, capsys, "set", "guard_evaluator", "legacy")
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
+    config(monkeypatch, capsys, "unset", "guard_evaluator")
+    with env.conn:
+        store.set_setting(env.conn, "guard_evaluator", "table")
+    assert gp().evaluator(env.conn) == "legacy"
+
+
+def test_config_rejects_unknown_exception_values(env, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        config(monkeypatch, capsys, "set", "guard_exceptions", "always")
 
 
 def test_exceptions_need_both_approved_settings(env):
@@ -148,10 +251,11 @@ def test_exceptions_need_both_approved_settings(env):
     assert gp().exceptions_enabled(env.conn) is False
 
 
-# ---------------------------------------------------------------- ① request → card → grant → one redeem
+# ---------------------------------------------------------------- request → card → verified button → one redeem
 
 
-def test_cli_only_requests_and_grants_nothing(env, monkeypatch, capsys):
+def test_cli_only_requests_and_grants_nothing(benv, monkeypatch, capsys):
+    env = benv
     turn_on(env)
     wire(env, monkeypatch)
     out = ask(monkeypatch, capsys)
@@ -181,71 +285,178 @@ def test_dispatcher_cannot_request_or_redeem(env, monkeypatch, capsys):
     assert hook() == "deny"
 
 
-def test_approved_card_lifts_one_objection_once(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    rid = granted(env, monkeypatch, capsys)
+def test_approved_button_lifts_one_objection_once(benv, monkeypatch, capsys):
+    env = benv
+    rid = ready(env, monkeypatch, capsys)
     shown = card(env)
-    assert "self.listen@unmarked" in shown and rid in shown
+    assert "self.listen@unmarked" in shown and rid in shown and COMMAND in shown
     assert hook() is None  # no objection: Claude Code's own permission check still applies
     assert hook() == "ask"  # one use only
     events = env.conn.execute("SELECT payload FROM event_log WHERE kind = 'guard_exception'").fetchall()
     assert events and all(COMMAND not in p for (p,) in events)
 
 
-def test_hook_output_is_never_an_auto_allow(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_hook_output_is_never_an_auto_allow(benv, monkeypatch, capsys):
+    ready(benv, monkeypatch, capsys)
     out = guard.check({"session_id": SESSION, "hook_event_name": "PreToolUse", "tool_name": "Bash",
                        "tool_input": {"command": COMMAND}, "cwd": "/tmp"})
     assert out is None
 
 
-def test_exception_is_bound_to_session_rule_and_target(env, monkeypatch, capsys):
-    from stoner import hook as hook_mod
-    hook_mod.handle("claude", {"session_id": "agent-2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T0 - 40)
+def test_typed_code_never_grants(benv, monkeypatch, capsys):
+    """The card offers buttons only; no code is shown and a typed /run code reaches no exception (design m4.md:13)."""
+    env = benv
     turn_on(env)
     wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
-    assert hook("launchctl setenv BAR 1") == "ask"  # other target
-    assert hook("stoner config set summarizer x") == "ask"  # other rule (self.setting)
-    assert hook(session="agent-2") == "ask"  # other session
+    ask(monkeypatch, capsys)
+    cycle(env, T0 + 1)
+    assert CODE.search(card(env)) is None
+    from stoner import oprequest
+    codes = oprequest.codes()
+    for n, code in enumerate(codes):
+        type_in(env, group(n + 1, f"/run {code}"), T0 + 10)
+    assert [r["state"] for r in exception_rows(env)] != ["approved"] and hook() == "ask"
+
+
+def test_channel_without_buttons_cannot_present(env, monkeypatch, capsys):
+    turn_on(env)
+    ask(monkeypatch, capsys)
+    cycle(env, T0 + 1)  # FakeChannel has no send_buttons
+    assert [r["state"] for r in exception_rows(env)] == ["revoked"]
+
+
+@pytest.mark.parametrize("how", ["other-user", "other-chat", "other-message", "tampered", "stale-nonce"])
+def test_unverified_presses_grant_nothing(benv, monkeypatch, capsys, how):
+    env = benv
+    turn_on(env)
+    wire(env, monkeypatch)
+    ask(monkeypatch, capsys)
+    cycle(env, T0 + 1)
+    members_checked(env, T0 + 2)
+    ext, (yes, _) = card_buttons(env)
+    if how == "other-user":
+        press(env, yes, ext, T0 + 10, author=OTHER)
+    elif how == "other-chat":
+        press(env, yes, ext, T0 + 10, chat=OTHER_GROUP)
+    elif how == "other-message":
+        press(env, yes, "telegram:999", T0 + 10, markup=userrun.markup_of(env.ch.markups.get(ext)))
+    elif how == "tampered":
+        press(env, yes, ext, T0 + 10, markup=json.dumps([[["❌", yes]]]))
+    else:
+        parts = yes.split(":")
+        press(env, ":".join([*parts[:3], "x" * len(parts[3]), parts[4]]), ext, T0 + 10)
+    assert hook() == "ask"
+    assert all(r["state"] != "approved" for r in exception_rows(env))
+
+
+def test_decline_button_declines(benv, monkeypatch, capsys):
+    env = benv
+    turn_on(env)
+    wire(env, monkeypatch)
+    ask(monkeypatch, capsys)
+    cycle(env, T0 + 1)
+    members_checked(env, T0 + 2)
+    ext, (yes, no) = card_buttons(env)
+    press(env, no, ext, T0 + 10)
+    press(env, yes, ext, T0 + 11, n=81)
+    assert [r["state"] for r in exception_rows(env)] == ["declined"] and hook() == "ask"
+
+
+# ---------------------------------------------------------------- ① binding: full command and resolved targets
+
+
+@pytest.mark.parametrize("other", [
+    "launchctl setenv FOO 1 && echo hi",   # same rule, more components
+    "echo hi; launchctl setenv FOO 1",
+    "launchctl setenv FOO 2",               # same rule, other target
+    "launchctl unsetenv FOO",               # same rule, other action
+])
+def test_same_rule_but_other_full_command_keeps_asking(benv, monkeypatch, capsys, other):
+    ready(benv, monkeypatch, capsys)
+    assert gp().evaluate(other, "/private/tmp", "unmarked").rule_id == "self.listen@unmarked"
+    assert hook(other) == "ask"
     assert hook() is None  # the bound one is still there
 
 
-def test_exception_expires_after_ten_minutes(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
-    env.clock["now"] = T0 + 10 + 600
+def test_other_rule_or_session_keeps_asking(benv, monkeypatch, capsys):
+    from stoner import hook as hook_mod
+    hook_mod.handle("claude", {"session_id": "agent-2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T0 - 40)
+    ready(benv, monkeypatch, capsys)
+    assert hook("stoner config set summarizer x") == "ask"  # other rule (self.setting)
+    assert hook(session="agent-2") == "ask"
+    assert hook() is None
+
+
+@pytest.fixture
+def linked(benv, tmp_path):
+    """A work folder with `rl` → the stoner database (self.data-path asks in a plain session)."""
+    work = tmp_path / "w"
+    work.mkdir()
+    (work / "rl").symlink_to(store.db_path())
+    other = store.db_path().parent / "other.log"
+    other.write_text("x")
+    return work, other
+
+
+def test_retargeted_link_keeps_asking(benv, monkeypatch, capsys, linked):
+    work, other = linked
+    command = "cat rl"
+    ready(benv, monkeypatch, capsys, command=command, cwd=str(work))
+    (work / "rl").unlink()
+    (work / "rl").symlink_to(other)  # same text, same rule, other real target
+    assert hook(command, cwd=str(work)) == "ask"
+    (work / "rl").unlink()
+    (work / "rl").symlink_to(store.db_path())
+    assert hook(command, cwd=str(work)) is None
+
+
+@pytest.mark.parametrize("command", ["cat r*", "cat $X", "cat \"$(echo rl)\""])
+def test_unidentifiable_targets_get_no_exception(benv, monkeypatch, capsys, linked, command):
+    work, _ = linked
+    turn_on(benv)
+    with pytest.raises(SystemExit):
+        ask(monkeypatch, capsys, command, str(work))
+    assert exception_rows(benv) == []
+
+
+# ---------------------------------------------------------------- lifetime and invalidation
+
+
+def test_exception_expires_after_ten_minutes(benv, monkeypatch, capsys):
+    ready(benv, monkeypatch, capsys)
+    benv.clock["now"] = T0 + 10 + 600
     assert hook() == "ask"
 
 
-def test_listen_restart_expires_every_exception(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_listen_restart_expires_every_exception(benv, monkeypatch, capsys):
+    ready(benv, monkeypatch, capsys)
     gx().restart()
     assert hook() == "ask"
 
 
-def test_policy_rollover_drops_pending_exceptions(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_policy_rollover_drops_pending_exceptions(benv, monkeypatch, capsys):
+    ready(benv, monkeypatch, capsys)
     gx().rollover("m4.next")
     assert hook() == "ask"
 
 
-def test_switching_the_evaluator_back_invalidates_pending_exceptions(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_switching_the_evaluator_back_invalidates_pending_exceptions(benv, monkeypatch, capsys):
+    env = benv
+    ready(env, monkeypatch, capsys)
     with env.conn:
         store.set_setting(env.conn, "guard_evaluator", "legacy")
     gx().sweep(env.conn)  # listen cycle
     approve(env.conn, "guard_evaluator", "table")
+    assert hook() == "ask"
+
+
+@pytest.mark.parametrize("key, off", [("guard_evaluator", "legacy"), ("guard_exceptions", "off")])
+def test_re_approval_between_cycles_still_invalidates(benv, monkeypatch, capsys, key, off):
+    """No listen cycle between turning it off and on again: the approval generation changed, so nothing redeems."""
+    env = benv
+    ready(env, monkeypatch, capsys)
+    approve(env.conn, key, off)
+    approve(env.conn, key, "table" if key == "guard_evaluator" else "on")
     assert hook() == "ask"
 
 
@@ -257,25 +468,24 @@ def test_listen_cycle_sweeps_exceptions(env, monkeypatch):
     assert seen
 
 
-def test_ended_session_cannot_redeem(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_ended_session_cannot_redeem(benv, monkeypatch, capsys):
+    env = benv
+    ready(env, monkeypatch, capsys)
     with env.conn:
         env.conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (T0 + 20, SESSION))
     assert gx().redeem(env.conn, SESSION, "/tmp", COMMAND, T0 + 30) is None
 
 
-def test_session_becoming_guarded_does_not_match(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    granted(env, monkeypatch, capsys)
+def test_session_becoming_guarded_does_not_match(benv, monkeypatch, capsys):
+    env = benv
+    ready(env, monkeypatch, capsys)
     with env.conn:
         env.conn.execute("INSERT INTO session_guard VALUES (?, 'UBOB', 1.0)", (SESSION,))
     assert hook() == "ask"
 
 
-def test_forged_rows_never_create_an_exception(env, monkeypatch, capsys):
+def test_forged_rows_never_create_an_exception(benv, monkeypatch, capsys):
+    env = benv
     turn_on(env)
     wire(env, monkeypatch)
     with env.conn:
@@ -286,35 +496,23 @@ def test_forged_rows_never_create_an_exception(env, monkeypatch, capsys):
     assert hook() == "ask"
 
 
-def test_declined_or_wrong_person_grants_nothing(env, monkeypatch, capsys):
-    from tests.test_operation_request import OTHER
+def test_decision_change_before_approval_revokes(benv, monkeypatch, capsys):
+    env = benv
     turn_on(env)
     wire(env, monkeypatch)
     ask(monkeypatch, capsys)
     cycle(env, T0 + 1)
-    code = code_of(env)
-    type_in(env, group(1, code, author=OTHER), T0 + 10)
-    assert hook() == "ask"
-    type_in(env, group(2, "/run no " + code.split()[-1]), T0 + 11)
-    type_in(env, group(3, code), T0 + 12)
-    assert hook() == "ask"
-
-
-def test_decision_change_before_approval_revokes(env, monkeypatch, capsys):
-    turn_on(env)
-    wire(env, monkeypatch)
-    ask(monkeypatch, capsys)
-    cycle(env, T0 + 1)
-    code = code_of(env)
+    members_checked(env, T0 + 2)
+    ext, (yes, _) = card_buttons(env)
     with env.conn:
         env.conn.execute("INSERT INTO session_guard VALUES (?, 'UBOB', 1.0)", (SESSION,))
-    type_in(env, group(1, code), T0 + 10)
-    assert [r["state"] for r in requests(env)] == ["revoked"]
+    press(env, yes, ext, T0 + 10)
+    assert [r["state"] for r in exception_rows(env)] == ["revoked"]
 
 
-def test_listener_loss_keeps_the_objection(env, monkeypatch, capsys):
-    turn_on(env)
-    granted(env, monkeypatch, capsys)
+def test_listener_loss_keeps_the_objection(benv, monkeypatch, capsys):
+    turn_on(benv)
+    granted(benv, monkeypatch, capsys)
 
     def gone(*_):
         raise ConnectionRefusedError
@@ -330,36 +528,52 @@ def test_exceptions_off_never_asks_listen(env, monkeypatch):
     assert hook() == "ask" and called == []
 
 
-# ---------------------------------------------------------------- socket: redeem only, atomic
+# ---------------------------------------------------------------- ④ socket: redeem only, atomic, authenticated replies
 
 
 @pytest.fixture
-def served(env, monkeypatch):
-    module = gx()
-    path = Path(tempfile.mkdtemp(dir="/tmp")) / "g.sock"  # AF_UNIX paths must stay short
-    monkeypatch.setattr(module, "socket_path", lambda: path)
-    monkeypatch.setattr(module.time, "time", lambda: env.clock["now"])
+def short_db(monkeypatch):
+    """The real socket and key sit next to the DB; AF_UNIX paths must stay short, so the DB lives under /tmp here."""
+    folder = Path(tempfile.mkdtemp(dir="/tmp"))
+    monkeypatch.setenv("STONER_DB", str(folder / "db.sqlite"))
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def sbenv(short_db, benv):
+    return benv
+
+
+def start(module) -> threading.Event:
     stop = threading.Event()
-    th = threading.Thread(target=module.serve, args=(stop,), daemon=True)
-    th.start()
+    threading.Thread(target=module.serve, args=(stop,), daemon=True).start()
     for _ in range(200):
-        if path.exists():
+        if module.socket_path().exists() and module.key_path().exists():
             break
         time.sleep(0.01)
-    yield module
+    return stop
+
+
+@pytest.fixture
+def served(sbenv, short_db):
+    module = gx()
+    assert module.socket_path().parent == short_db and module.key_path().parent == short_db
+    stop = start(module)
+    yield module, short_db
     stop.set()
-    th.join(timeout=5)
-    shutil.rmtree(path.parent, ignore_errors=True)
+    time.sleep(1.2)  # serve's accept timeout
 
 
-def test_two_hooks_race_for_one_use(env, monkeypatch, capsys, served):
-    turn_on(env)
-    granted(env, monkeypatch, capsys)
+def test_two_hooks_race_for_one_use(sbenv, monkeypatch, capsys, served):
+    module, _ = served
+    turn_on(sbenv)
+    granted(sbenv, monkeypatch, capsys)
     results, start = [], threading.Barrier(2)
 
     def one():
         start.wait()
-        results.append(served.ask_listen(SESSION, "/tmp", COMMAND))
+        results.append(module.ask_listen(SESSION, "/tmp", COMMAND))
 
     threads = [threading.Thread(target=one) for _ in range(2)]
     for th in threads:
@@ -369,18 +583,120 @@ def test_two_hooks_race_for_one_use(env, monkeypatch, capsys, served):
     assert sorted(results) == [False, True]
 
 
-def test_socket_has_no_grant_path(env, monkeypatch, capsys, served):
-    turn_on(env)
+def test_socket_has_no_grant_path(sbenv, monkeypatch, capsys, served):
+    module, _ = served
+    turn_on(sbenv)
     for op in ("grant", "issue", "load"):
-        reply = served._call({"op": op, "session": SESSION, "cwd": "/tmp", "command": COMMAND})
+        reply = module._call({"op": op, "session": SESSION, "cwd": "/tmp", "command": COMMAND, "nonce": "n"})
         assert reply.get("ok") is False
-    assert served.ask_listen(SESSION, "/tmp", COMMAND) is False
+    assert module.ask_listen(SESSION, "/tmp", COMMAND) is False
 
 
-def test_userrun_flush_handles_the_new_kind(env, monkeypatch, capsys):
-    """The card stays in the run approval chat and the code never reaches another conversation."""
-    turn_on(env)
-    ask(monkeypatch, capsys)
-    cycle(env, T0 + 1)
-    code = code_of(env)
-    assert all(code not in text for thread, text, _ in env.ch.sent if thread != RUN_CHAT)
+def test_key_is_new_per_start_private_and_guarded(sbenv, short_db):
+    module = gx()
+    stop = start(module)
+    key = module.key_path()
+    try:
+        assert (key.stat().st_mode & 0o777) == 0o600
+        first = key.read_bytes()
+    finally:
+        stop.set()
+        time.sleep(1.2)
+    assert not key.exists()  # gone when listen stops
+    stop = start(module)
+    try:
+        assert key.read_bytes() != first
+    finally:
+        stop.set()
+        time.sleep(1.2)
+    # the key sits in the guard-protected data folder: reading it from a session asks
+    assert hook(f"cat {key}") == "ask"
+
+
+def fake_listen(path: Path, reply) -> threading.Event:
+    """A same-account process answering in listen's place."""
+    path.unlink(missing_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(path))
+    srv.listen(4)
+    srv.settimeout(0.2)
+    stop = threading.Event()
+
+    def loop():
+        with srv:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    msg = json.loads(conn.recv(65536).decode())
+                    conn.sendall(json.dumps(reply(msg)).encode() + b"\n")
+
+    threading.Thread(target=loop, daemon=True).start()
+    return stop
+
+
+@pytest.mark.parametrize("forge", ["no-mac", "wrong-key", "other-nonce"])
+def test_unauthenticated_reply_keeps_asking(sbenv, monkeypatch, capsys, served, forge):
+    module, _ = served
+    turn_on(sbenv)
+    granted(sbenv, monkeypatch, capsys)
+    import hashlib
+    import hmac
+    key = module.key_path().read_bytes()
+
+    def reply(msg):
+        if forge == "no-mac":
+            return {"ok": True, "redeemed": True}
+        k, nonce = (b"x" * 32, msg["nonce"]) if forge == "wrong-key" else (key, "other")
+        body = module.reply_body(nonce, msg["session"], msg["cwd"], msg["command"], True)
+        return {"ok": True, "redeemed": True, "mac": hmac.new(k, body, hashlib.sha256).hexdigest()}
+
+    stop = fake_listen(module.socket_path(), reply)
+    try:
+        assert hook() == "ask"
+    finally:
+        stop.set()
+
+
+def test_hook_reaches_the_real_listen(sbenv, monkeypatch, capsys, served):
+    turn_on(sbenv)
+    granted(sbenv, monkeypatch, capsys)
+    assert hook() is None and hook() == "ask"
+
+
+def test_missing_key_keeps_asking(sbenv, monkeypatch, capsys, served):
+    module, _ = served
+    turn_on(sbenv)
+    granted(sbenv, monkeypatch, capsys)
+    module.key_path().unlink()
+    assert hook() == "ask"
+
+
+# ---------------------------------------------------------------- ⑤ the shipped Rust hook
+
+
+@pytest.fixture
+def native_hook(sbenv, served):
+    found = native_bin_dir()
+    if found is None:
+        pytest.skip("Rust hook 바이너리 없음")
+
+    def run(command=COMMAND, cwd="/tmp"):
+        payload = {"session_id": SESSION, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": command}, "cwd": cwd}
+        r = subprocess.run([str(found / "stoner-hook"), "claude"], input=json.dumps(payload), text=True,
+                           capture_output=True, env=dict(os.environ), timeout=60)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else None
+
+    return run
+
+
+def test_native_hook_asks_skips_once_then_asks(sbenv, monkeypatch, capsys, native_hook):
+    turn_on(sbenv)
+    assert native_hook() == "ask"  # delegated to Python even without a stoner keyword
+    granted(sbenv, monkeypatch, capsys)
+    assert native_hook() is None
+    assert native_hook() == "ask"
