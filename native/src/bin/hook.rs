@@ -1613,26 +1613,53 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         let _ = stdout.read_to_end(&mut out);
     }
     let ok = child.wait().is_ok_and(|status| status.success());
-    if out.iter().all(u8::is_ascii_whitespace) && !ok {
-        // 출력 없이 비정상 종료: 판정을 못 받았으므로 확인
-        log_error(agent, "Python 판정이 출력 없이 비정상 종료");
-        answer(Some(handoff_failed_ask().to_string().as_bytes()));
-    } else {
-        answer(Some(&out));
+    match delegated_decision(&out, ok) {
+        Ok(relay) => answer(relay),
+        Err(why) => {
+            log_error(agent, why);
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+        }
     }
 }
 
-/// 판정 답을 한 번만 냄 (감시 시계의 확인과 겹치지 않게). None 은 출력 없음(허용)도 답한 것으로 침
-static ANSWERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+/// 위임한 Python 판정 출력을 검증 (#157 재리뷰): 정상 종료의 무응답은 그대로 무응답(허용), 정상 종료의 출력은 JSON
+/// 객체(permissionDecision 이 있으면 allow·deny·ask)일 때만 전달. 비정상 종료는 deny 만 전달하고 나머지는 판정 실패
+fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static str> {
+    if out.iter().all(u8::is_ascii_whitespace) {
+        return if ok { Ok(None) } else { Err("Python 판정이 출력 없이 비정상 종료") };
+    }
+    let Ok(Value::Object(v)) = serde_json::from_slice::<Value>(out) else {
+        return Err("Python 판정 출력이 JSON 객체가 아님");
+    };
+    let decision = v.get("hookSpecificOutput").and_then(|h| h.get("permissionDecision"));
+    let decision = match decision {
+        None => None,
+        Some(Value::String(d)) if ["allow", "deny", "ask"].contains(&d.as_str()) => Some(d.as_str()),
+        Some(_) => return Err("Python 판정 출력의 permissionDecision 이 올바르지 않음"),
+    };
+    match (ok, decision) {
+        (true, _) | (false, Some("deny")) => Ok(Some(out)),
+        (false, _) => Err("Python 판정이 비정상 종료"),
+    }
+}
+
+/// 판정 답을 한 번만 냄 (감시 시계의 확인과 겹치지 않게). 출력 없음(허용)도 답한 것으로 침.
+/// 잠금이 아니라 한 번 바꾸는 표시라, 결과 쓰기가 막혀도 감시 시계는 기다리지 않음 (#157 재리뷰)
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 위임한 Python 자식의 프로세스 그룹 (0 = 없음)
 static CHILD_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 감시할 호출인지: 0 = 아직 모름(입력을 다 못 읽음), 1 = PreToolUse(codex 제외), 2 = 감시 안 함
+static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn claim_answer() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+}
 
 fn answer(out: Option<&[u8]>) {
-    let mut done = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-    if *done {
+    if !claim_answer() {
         return;
     }
-    *done = true;
     if let Some(out) = out.filter(|o| !o.is_empty()) {
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(out);
@@ -1643,22 +1670,34 @@ fn answer(out: Option<&[u8]>) {
     }
 }
 
-/// hook 전체 감시 시계 (PreToolUse 만): 시작 HOOK_DEADLINE 뒤에 아직 답이 없으면 확인을 내고, 위임한 자식 그룹을
-/// 끝내고, 프로세스를 끝냄 (답을 낸 뒤 계측·기록이 남았어도 hook timeout 전에 끝나게)
+/// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
+/// HOOK_DEADLINE 에 감시 안 할 호출(PreToolUse 아님)로 밝혀졌으면 그냥 끝나고, 아니면(입력을 아직 다 못 읽은 경우 포함)
+/// ① 위임한 자식 그룹부터 끝내고 ② 아직 답이 없으면 확인을 내고 ③ 정리 없이 바로 끝냄 (stdout 잠금·flush 를 안 기다림)
 fn start_watchdog() {
     std::thread::spawn(|| {
+        use std::sync::atomic::Ordering::SeqCst;
         if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
             std::thread::sleep(left);
         }
-        answer(Some(overtime_ask().to_string().as_bytes()));
-        let group = CHILD_GROUP.load(std::sync::atomic::Ordering::SeqCst);
+        if WATCH.load(SeqCst) == 2 {
+            return;
+        }
+        let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
             // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
             }
         }
-        exit(0);
+        if claim_answer() {
+            let out = format!("{}\n", overtime_ask());
+            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+            unsafe {
+                libc::write(1, out.as_ptr().cast(), out.len());
+            }
+        }
+        // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
+        unsafe { libc::_exit(0) }
     });
 }
 
@@ -1686,6 +1725,11 @@ fn handoff_failed_ask() -> Value {
     } else {
         "판정을 끝내지 못함 (Python 위임 실패)"
     })
+}
+
+/// guard.failed_ask 와 같음: 판정이 오류로 끝남 → 무응답(=통과) 대신 확인
+fn check_failed_ask() -> Value {
+    ask_json(if text::is_en(None) { "the check stopped on an error" } else { "판정 중 오류로 끝내지 못함" })
 }
 
 fn ask_json(what: &str) -> Value {
@@ -1717,11 +1761,13 @@ fn main() {
     if db::env_nonempty("STONER_NO_RECORD").is_some() {
         exit(0);
     }
+    if agent != "codex" {
+        start_watchdog(); // 입력 읽기 전부터: 호출자가 입력을 늦게 닫아도 마감은 hook 시작 기준
+    }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
-    if agent != "codex" && is_pre_tool_use(&raw) {
-        start_watchdog();
-    }
+    let watched = agent != "codex" && is_pre_tool_use(&raw);
+    WATCH.store(if watched { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     let result = std::panic::catch_unwind(|| run(agent, &raw));
     let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1731,7 +1777,8 @@ fn main() {
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
         Ok(Err(Fail::Log(msg))) => {
             log_error(agent, &msg);
-            answer(None);
+            // PreToolUse 판정 실패(DB 잠금 등)는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
+            answer(watched.then(|| check_failed_ask().to_string()).as_deref().map(str::as_bytes));
         }
     }
     if own {

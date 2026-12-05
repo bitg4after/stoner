@@ -47,6 +47,7 @@ _EN = {
     "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "명령이 너무 길어 확인 못 함": "command too long to check",
+    "판정 중 오류로 끝내지 못함": "the check stopped on an error",
     "판정이 {s}초 안에 끝나지 않음": "check did not finish within {s} seconds",
     "glob 옵션을 바꾼 명령": "command changes glob options",
     "셸 문자열을 해석 못 함": "cannot read a shell command string",
@@ -1174,6 +1175,18 @@ def _overtime(signum, frame):
     raise _Overtime
 
 
+def _ask_json(what: str) -> str:
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": ASK,
+                                              "permissionDecisionReason":
+                                                  t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)}},
+                      ensure_ascii=False)
+
+
+def failed_ask() -> str:
+    """판정이 오류로 끝났을 때의 확인(ask) — 무응답은 통과라서 판정 실패를 무응답으로 내면 안 됨 (#157 재리뷰)."""
+    return _ask_json(t("판정 중 오류로 끝내지 못함"))
+
+
 def check_in_time(payload: dict) -> str | None:
     """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 확인(ask). 판정이 hook timeout(5초)을 넘기면
     Claude Code 는 막지 않고 그대로 실행하므로, `**` 예산·마감이 안 걸리는 곳(realpath·shlex…)에서 느려져도 그 전에
@@ -1195,11 +1208,7 @@ def check_in_time(payload: dict) -> str | None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
-        what = t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS)
-        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": ASK,
-                                                  "permissionDecisionReason":
-                                                      t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)}},
-                          ensure_ascii=False)
+        return _ask_json(t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS))
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)

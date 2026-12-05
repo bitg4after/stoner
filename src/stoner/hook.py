@@ -327,17 +327,24 @@ def main(agent: str) -> None:
     if os.environ.get("STONER_NO_RECORD"):  # stoner 가 직접 띄운 에이전트(report 요약 등)는 기록하지 않음
         sys.exit(0)
     started = time.monotonic()
+    payload: dict = {}
+    answered = False
     try:
         with timing.capture() as timings:
             with timing.measure("read_payload"):
                 payload = json.loads(sys.stdin.read() or "{}")
             output = handle(agent, payload, time.time())
+            answered = True
             if output:
-                print(output)
+                print(output, flush=True)
         if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
             from stoner import incident
             incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms}, timings=timings)
     except Exception:
+        if not answered and agent != "codex" and isinstance(payload, dict) \
+                and payload.get("hook_event_name") == "PreToolUse":
+            from stoner import guard
+            print(guard.failed_ask(), flush=True)  # 판정 실패는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
         import traceback
         from stoner import incident
         from stoner.channels import redact
