@@ -86,7 +86,7 @@ LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent �
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
 STALE_SEC = 2 * 86400  # 배정·마지막 활동이 이보다 오래면 손대지 않음 (할 일표에는 그대로 보임)
-REACHED = ("cmux", "cmux-input", "herdr")  # ingress.nudge 가 세션에 닿게 한 전달 방식
+REACHED = ("cmux-input", "herdr")  # ingress.nudge 가 바로 턴을 일으킨 전달 방식 (cmux 메시지는 엔진에 따라, _default_wake)
 
 
 def enabled(conn: sqlite3.Connection) -> bool:
@@ -179,7 +179,11 @@ def _default_alive(conn, live, rows: dict[str, Row]):
         if r.agent in live.agents:
             if "ids" not in state:
                 state["ids"] = _live_ids(conn, live)
-            return sid in state["ids"]
+            if sid in state["ids"]:
+                return True
+            # 목록은 일부만 모였을 수 있음 (쓰는 도중인 등록 파일은 건너뜀): 기록된 pid 가 살아 있으면 목록 부재와 충돌 →
+            # 알 수 없음으로 두고 소유권 유지. Codex 는 대화들이 데몬 pid 하나를 같이 써서 pid 가 근거가 못 됨
+            return None if r.agent != "codex" and r.pid and store._alive(r.pid) else False
         if r.ended_at is not None:
             return False
         if r.agent == "codex" or not r.pid:
@@ -189,9 +193,15 @@ def _default_alive(conn, live, rows: dict[str, Row]):
 
 
 def _default_wake(conn):
+    """닿음 = 지금 세션에 턴을 일으킴: herdr prompt·cmux 입력창 입력, 또는 Claude 의 cmux 메시지 (inbox-wait hook 이 깨움).
+    Codex 의 cmux 메시지는 다음 턴에 읽는 대기열 접수라 닿음이 아님 → 깨우는 알림의 delivery 가 생긴 뒤부터 셈."""
     def wake(sid: str) -> bool:
         from stoner import ingress
-        return ingress.nudge(conn, sid, 1) in REACHED
+        how = ingress.nudge(conn, sid, 1)
+        if how == "cmux":
+            row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+            return bool(row) and row[0] != "codex"
+        return how in REACHED
     return wake
 
 
@@ -279,10 +289,20 @@ def _cwd(conn, task_id: int) -> str:
     return root
 
 
+def _unchanged(conn, task_id: int, epoch: int, expect: tuple) -> bool:
+    """실패를 판단할 때 읽은 (세션, last_seen, lease) 가 지금도 같음 — 그 사이 hook 활동·lease 갱신이 있었으면 False."""
+    sid, seen, lease_until = expect
+    now_seen = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    now_lease = conn.execute("SELECT lease_until_active_tick FROM assignment WHERE task_id = ? AND epoch = ?",
+                             (task_id, epoch)).fetchone()
+    return (now_seen[0] if now_seen else None) == seen and (now_lease[0] if now_lease else None) == lease_until
+
+
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
-            log=lambda *_: None) -> str | None:
+            log=lambda *_: None, expect: tuple | None = None) -> str | None:
     """확정 실패한 epoch 를 새 세션에 넘기고 띄움. 새 세션 ID, 아무것도 안 했으면 None (그새 epoch 가 바뀜 = 다른 쪽이 이김,
-    이미 intent 가 있음, 띄우기 실패)."""
+    판단 뒤 응답·lease 가 바뀜, 이미 intent 가 있음, 띄우기 실패).
+    expect: 판단에 쓴 (세션, last_seen, lease) — reassign 과 같은 쓰기 트랜잭션 안에서 다시 확인 (compare-and-swap)."""
     from stoner import tabs
     last = assignment.latest(conn, task_id)
     if not last or last[0] != epoch or last[3] is not None:
@@ -291,9 +311,17 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
     cwd = _cwd(conn, task_id)
     new = str(uuid.uuid4())
     try:
+        if expect is not None:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")  # reassign 이 이 트랜잭션을 이어 쓰고 끝에 커밋함
+            if not _unchanged(conn, task_id, epoch, expect):
+                conn.rollback()
+                return None
         new_epoch, _hid = assignment.reassign(conn, task_id, epoch, new, now)
         intent, created = assignment.intend_launch(conn, task_id, new_epoch, now)
     except (assignment.Stale, ValueError):
+        if conn.in_transaction:
+            conn.rollback()
         return None
     if not created:
         return None
@@ -424,20 +452,35 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
         if launches >= MAX_LAUNCHES:
             continue
         launches += 1
-        new = replace(conn, row.task_id, row.epoch, now, launch=launch, reason=why, log=log)
+        new = replace(conn, row.task_id, row.epoch, now, launch=launch, reason=why, log=log,
+                      expect=(row.sid, row.last_seen, row.lease_until))
         done.append((row.task_id, row.epoch, "reassigned" if new else "launch-failed"))
     for header, items in ((t("🔁 재배정 후보 (자동 재배정 꺼짐 — 이어 맡기려면 stoner send --handoff --reassign, 자동: "
                              "assignment_failover):"), candidates),
                           (t("🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):"), unsure)):
         if not items:
             continue
-        lines = [header] + [t("  할 일 #{id} epoch {epoch} · {owner} · {why}", id=r.task_id, epoch=r.epoch,
-                              owner=r.sid[:8], why=why) for r, why in items]
-        with conn:
-            if _tell_dispatcher(conn, "\n".join(lines), now):
-                for r, _why in items:
+        for chunk in _chunks(header, [(r, t("  할 일 #{id} epoch {epoch} · {owner} · {why}", id=r.task_id,
+                                             epoch=r.epoch, owner=r.sid[:8], why=why)) for r, why in items]):
+            with conn:  # 저장된 메시지에 실제로 들어간 후보만 알린 것으로 기록
+                if not _tell_dispatcher(conn, "\n".join([header, *(line for _, line in chunk)]), now):
+                    break
+                for r, _line in chunk:
                     conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at) "
                                  "VALUES (?, ?, ?, 0, ?)", (CANDIDATE_KIND, r.ref, now, now))
-                done += [(r.task_id, r.epoch, "candidate") for r, _why in items]
-        log(lines[0])
+            done += [(r.task_id, r.epoch, "candidate") for r, _line in chunk]
+        log(header)
     return done
+
+
+def _chunks(header: str, items: list[tuple[Row, str]]) -> list[list[tuple[Row, str]]]:
+    """머리글 + 줄들을 mailbox.BODY_LIMIT 안에 들어가게 나눔 (넘치면 send 가 잘라서 뒤 후보가 안 보임)."""
+    out: list[list[tuple[Row, str]]] = []
+    size = len(header)
+    for item in items:
+        if not out or size + 1 + len(item[1]) > mailbox.BODY_LIMIT:
+            out.append([])
+            size = len(header)
+        out[-1].append(item)
+        size += 1 + len(item[1])
+    return out
