@@ -47,6 +47,8 @@ _EN = {
     "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "glob 옵션을 바꾼 명령": "command changes glob options",
+    "셸 문자열을 해석 못 함": "cannot read a shell command string",
+    "셸 문자열이 너무 깊거나 많음": "shell command strings nested too deep or too many",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -425,6 +427,9 @@ def _bash_glob(word: str, classes: str = ":=.") -> str:
 # 낱말 하나가 보는 폴더는 MAX_GLOB_MATCHES 까지 (_Walk)
 MAX_GLOB_DIRS = 20_000
 MAX_GLOB_VISITS = 100_000
+# 판정 하나(셸 문자열 안까지)의 마감 시간(초). 넘으면 확인 — hook timeout(5초)에 걸리면 Claude Code 는 막지 않고
+# 그대로 실행하므로, 어디서 느려지든 그 전에 확인을 냄 (#156 리뷰). native hook 의 MAX_GUARD_SECS 와 같게
+MAX_GUARD_SECONDS = 3
 
 
 class _Walk:
@@ -435,6 +440,13 @@ class _Walk:
     def __init__(self) -> None:
         self.reads, self.visits = MAX_GLOB_DIRS, MAX_GLOB_VISITS
         self.children: dict[tuple[str, bool, bool], list[str]] = {}
+        # 셸 문자열(`bash -c '…'`) 안까지 한 판정이 함께 쓰는 것: 폴더 목록, 남은 셸 문자열 수, 마감 시간 (#156 리뷰)
+        self.listing: dict[str, list[str]] = {}
+        self.scripts = MAX_SHELL_SCRIPTS
+        self.deadline = time.monotonic() + MAX_GUARD_SECONDS
+
+    def expired(self) -> bool:
+        return time.monotonic() > self.deadline
 
     def subdirs(self, dirs: list[str], follow: bool, dots: bool = False) -> list[str] | None:
         """dirs 와 그 아래 모든 폴더. 숨김 이름은 dots 일 때만, follow 면 폴더 링크도. 이 낱말이 본 폴더가
@@ -443,7 +455,7 @@ class _Walk:
         while todo:
             d = todo.pop()
             out.append(d)
-            if len(out) > MAX_GLOB_MATCHES or len(out) > self.visits:
+            if len(out) > MAX_GLOB_MATCHES or len(out) > self.visits or self.expired():
                 return None
             if (kids := self.children.get((d, follow, dots))) is None:
                 if (reads := self.reads - 1) < 0:
@@ -469,6 +481,8 @@ def _glob_expand(pattern: str, base: str, cap: int, listing: dict[str, list[str]
     cur = ["" if pattern.startswith("/") else base]
     comps = [c for c in pattern.split("/") if c]
     for n, comp in enumerate(comps):
+        if walk.expired():  # 판정 전체 마감 시간 (MAX_GUARD_SECONDS)
+            return None
         deep: list[str] = []
         if comp in ("**", "***"):
             # zsh 여러 단계: 0단계 포함 모든 아래 폴더 (숨김 폴더는 dots 일 때만, `***` 만 폴더 링크를 따라감).
@@ -881,10 +895,146 @@ def _listing_only(segment: str) -> bool:
     return bool(_LIST_ONLY.match(rest)) and not re.search(r"[<>`|&]|\$\(", rest)
 
 
+# 셸 문자열로 명령을 실행하는 셸 (`bash -c '…'`). eval 은 따로 (_nested_scripts)
+_SHELLS = frozenset({"sh", "bash", "zsh", "ksh", "dash", "mksh", "yash", "fish"})
+_SHELL_OPS = frozenset(";&|()<>") | {"&&", "||", ";;", "|&", ">>", "<<", "<<<", "&>", ">&", ">|"}
+# 셸 문자열 안의 셸 문자열을 다시 판정하는 깊이 상한, 한 명령에서 꺼내는 셸 문자열 수 상한 (넘으면 확인)
+MAX_SHELL_DEPTH = 4
+MAX_SHELL_SCRIPTS = 64
+# 셸 문자열로 명령을 실행하는 모양 (따옴표·`\` 를 벗긴 글에서). native hook 은 이것이 보이면 Python 에 넘김
+# (hook.rs NESTED_SHELL 과 같게 — _nested_scripts 가 꺼내는 것은 모두 이 모양)
+_SHELL_NAMES = r"(?:(?:ba|da|z|k|mk|ya)?sh|fish)"
+_PIPE_WRAPPERS = frozenset({"sudo", "env", "exec", "command", "nice", "nohup", "time"})
+_NESTED_SHELL = re.compile(
+    # `bash [옵션…] -c '…'` (값을 받는 옵션 `--rcfile x` 뒤도), `eval …`
+    rf"(?:^|[\s;&|()<>`/]){_SHELL_NAMES}\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c"
+    r"|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)"
+    # 표준 입력으로 셸에 넣기: `… | [sudo|env|X=1 …] sh` (#156 리뷰)
+    rf"|\|&?\s*(?:(?:sudo|env|exec|command|nice|nohup|time|-\S*|\w+=\S*)\s+)*(?:\S*[/`])?{_SHELL_NAMES}(?:[\s;&|)`]|$)")
+# here-string `<<<`·`<(…)` 가 있고 셸·source·`.` 낱말이 있으면 셸에 넣는 것일 수 있음 (#156 리뷰)
+_SHELL_WORD = re.compile(rf"(?:^|[\s;&|()<>`/])(?:{_SHELL_NAMES}|source|\.)(?:[\s;&|()<>`]|$)")
+_FEED_REDIRECT = re.compile(r"<<<|<\s*\(")
+
+
+def _nested_shell(text: str) -> bool:
+    """셸 문자열로 명령을 실행하는 모양이 있는지 (따옴표·`\\` 를 벗긴 글에서). hook.rs nested_shell 과 같음 —
+    _nested_scripts 가 꺼내는 것은 모두 이 모양이라 native hook 은 이것이 보이면 Python 에 넘김."""
+    return bool(_NESTED_SHELL.search(text) or (_FEED_REDIRECT.search(text) and _SHELL_WORD.search(text)))
+
+
+def _shell_tokens(text: str) -> list[str] | None:
+    """셸 토큰 (줄바꿈도 명령 구분 토큰). 따옴표가 안 닫히는 등 못 읽으면 None."""
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+        lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _is_op(tok: str) -> bool:
+    return bool(tok) and all(c in ";&|()<>\n" for c in tok)
+
+
+def _produced(words: list[str]) -> str | None:
+    """`echo …`·`printf …` 가 내는 글 (셸에 표준 입력·`<(…)` 로 넣는 글). 다른 명령이면 모름(None)."""
+    if not words or words[0].lstrip("`").rsplit("/", 1)[-1] not in ("echo", "printf"):
+        return None
+    args = words[1:]
+    while args and words[0].endswith("echo") and re.fullmatch(r"-[neE]+", args[0]):
+        args = args[1:]
+    return " ".join(args).replace("\\n", "\n").replace("\\t", " ")
+
+
+def _simple_commands(toks: list[str]) -> list[dict]:
+    """토큰을 단순 명령으로 나눔: words(낱말), here(`<<<` 낱말), subs(`<(…)` 안 토큰), piped(앞 명령과 `|` 로 이어짐)."""
+    cmds, cur, piped, i = [], {"words": [], "here": [], "subs": [], "piped": False}, False, 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "<<<" and i + 1 < len(toks) and not _is_op(toks[i + 1]):
+            cur["here"].append(toks[i + 1])
+            i += 2
+            continue
+        if tok in ("<(", ">("):
+            depth, j = 1, i + 1
+            while j < len(toks) and depth:
+                depth += toks[j].count("(") - toks[j].count(")") if _is_op(toks[j]) else 0
+                j += 1
+            if tok == "<(":
+                cur["subs"].append(toks[i + 1:j - 1])
+            i = j
+            continue
+        if _is_op(tok) and not re.fullmatch(r"[<>]+&?|&>>?", tok):  # 리다이렉트가 아닌 연산자: 명령 끝
+            cmds.append(cur)
+            piped = tok.strip("\n") in ("|", "|&")
+            cur = {"words": [], "here": [], "subs": [], "piped": piped}
+        elif not _is_op(tok):
+            cur["words"].append(tok)
+        i += 1
+    cmds.append(cur)
+    return cmds
+
+
+def _nested_scripts(command: str) -> list[str] | None:
+    """셸이 명령으로 실행하는 글: `sh|bash|zsh|ksh… [옵션] -c '문자열'` 의 문자열(`-c` 는 `-lc` 처럼 묶여도, `-o 값`·
+    `--rcfile 값` 뒤여도), `eval 낱말…` 을 이은 글, 표준 입력·`<(…)` 로 셸에 넣는 글(`bash <<< '…'`, `echo '…' | sh`,
+    `bash <(echo '…')`, `source <(…)`, `echo '…' | xargs -I{} sh -c '{}'`) — #155·#156 리뷰. heredoc 본문은 뺌.
+    넣는 글을 모르거나(`curl … | sh`), 셸 토큰으로 못 읽거나(따옴표가 안 닫힘), `$'…'`·`$"…"`(shlex 가 셸과 다르게
+    읽음)가 있으면 None. native hook 은 이런 명령을 Python 에 넘김 (hook.rs nested_shell)."""
+    text = _strip_heredocs(command)
+    if (toks := _shell_tokens(text)) is None:  # 셸 문자열 모양이 있으면 해석 못 함
+        return None if _nested_shell(_shell_unquoted(text)) else []
+    out: list[str] = []
+    cmds = _simple_commands(toks)
+    for n, cmd in enumerate(cmds):
+        words = cmd["words"]
+        feed = _produced(cmds[n - 1]["words"]) if cmd["piped"] and n else None
+        first = 0  # 파이프로 받는 셸은 명령 자리(감싸는 sudo·env 등 뒤)만 봄 (hook.rs 정규식과 같게)
+        while first < len(words) and (words[first] in _PIPE_WRAPPERS or words[first][:1] == "-"
+                                      or re.fullmatch(r"\w+=\S*", words[first])):
+            first += 1
+        for i, word in enumerate(words):
+            name = word.lstrip("`").rsplit("/", 1)[-1]
+            if name == "eval" and words[i + 1:]:
+                out.append(" ".join(words[i + 1:]).rstrip("`"))
+            if name not in _SHELLS and name not in ("source", "."):
+                continue
+            rest = words[i + 1:]
+            k = next((k for k, w in enumerate(rest) if name in _SHELLS and w[:1] == "-" and w[1:2] != "-" and "c" in w[1:]),
+                     None)
+            if k is not None:  # `-c` 묶음이 어디 있든 그 뒤 첫 옵션 아닌 낱말이 문자열
+                script = next((w for w in rest[k + 1:] if w[:1] not in "-+"), None)
+                if script is not None:
+                    script = script.rstrip("`")
+                    out.append(script)
+                    if "{}" in script and any(w.rsplit("/", 1)[-1] == "xargs" for w in words[:i]) and cmd["piped"]:
+                        if feed is not None:  # xargs 가 앞 명령 출력을 `{}` 에 넣음
+                            out.append(script.replace("{}", feed))
+                        elif script.split()[:1] == ["{}"]:  # 명령 자체를 모르는 입력에서 받음
+                            return None
+                continue
+            # 셸·source 가 표준 입력·`<(…)` 에서 명령을 읽음: 넣는 글을 알면 그 글, 모르면 None
+            for sub in cmd["subs"]:
+                if (made := _produced(sub)) is None:
+                    return None
+                out.append(made)
+            if name in _SHELLS:
+                out += cmd["here"]
+                if cmd["piped"] and i == first and all(w[:1] in "-+" for w in rest):
+                    if feed is None:
+                        return None
+                    out.append(feed)
+    if out and ("$'" in text or '$"' in text):
+        return None
+    return out
+
+
 def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
-              principles: Path | None = None) -> tuple[str, str] | None:
+              principles: Path | None = None, depth: int = 0, walk: "_Walk | None" = None) -> tuple[str, str] | None:
     """모든 세션의 Bash 자기 보호 규칙: (규칙 키, 이유) 또는 None. 판정은 늘 사용자 확인(dispatcher 는 거부).
-    raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action."""
+    raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action.
+    depth: 셸 문자열(`bash -c '…'`·`eval …`) 안으로 들어간 깊이 — 그 안 명령도 같은 규칙으로 다시 판정.
+    walk: 셸 문자열 안까지 한 판정이 함께 쓰는 `**` 예산·폴더 목록·셸 문자열 수·마감 시간 (없으면 새로)."""
     command = ran.text
     # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
     if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
@@ -900,8 +1050,10 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     if m := _STONER_KEYCHAIN.search(command):
         return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
     command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-    walk, listing = _Walk(), {}  # `**` 폴더 목록·예산은 명령 전체에 한 번
-    if (bare := _bare_words(command, cwd)) is None or (globbed := _glob_words(command, cwd, raw, walk, listing)) is None:
+    walk = walk or _Walk()  # `**` 폴더 목록·예산·마감 시간은 판정 전체(셸 문자열 안까지)에 한 번
+    listing = walk.listing
+    if (walk.expired() or (bare := _bare_words(command, cwd)) is None
+            or (globbed := _glob_words(command, cwd, raw, walk, listing)) is None or walk.expired()):
         return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
     paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare] + [(w, _norm(m, cwd)) for w, m in globbed]
     if hit := next((w for w, p in paths if _self_data(p)), None):
@@ -919,6 +1071,18 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.install-write", f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
     if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
         return "self.principles-write", f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
+    # 셸 문자열 안 명령: 같은 규칙으로 다시 판정 (깊이·개수 상한, 못 읽으면 확인)
+    if (scripts := _nested_scripts(raw)) is None:
+        return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열을 해석 못 함')}"
+    scripts = list(dict.fromkeys(scripts))
+    walk.scripts -= len(scripts)  # 셸 문자열 수 상한은 단계별이 아니라 판정 전체로
+    if scripts and (depth >= MAX_SHELL_DEPTH or walk.scripts < 0):
+        return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열이 너무 깊거나 많음')}"
+    for script in scripts:
+        if walk.expired():
+            return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+        if hit := self_rule(script, shellscan.executed(script), cwd, dispatcher, principles, depth + 1, walk):
+            return hit
     return None
 
 
