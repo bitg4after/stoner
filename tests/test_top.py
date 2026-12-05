@@ -1158,3 +1158,136 @@ def test_memo_search_full_body_unicode_and_literal_punctuation(db):
     app.compose_key("\x15")
     app.compose_key("\r")
     assert len([it for it in app.sections[6].items if it.kind == "memo"]) == 2
+
+
+# ---------- 메시지 대상자 거르기 (docs/design/tui-audience-lineage.md 2절) ----------
+
+AUDIENCE_CASES = [
+    ("external:telegram", "session", "user"),
+    ("external:net", "session", "user"),
+    ("user", "session", "user"),
+    ("sess-1", "channel", "user"),
+    ("sess-1", "user", "user"),
+    ("sess-1", "net", "user"),
+    ("sess-1", "session", "agent"),
+    ("sess-1", "role", "agent"),
+    ("stoner", "role", "agent"),
+    ("stoner", "session", "agent"),
+    ("sess-1", "ticket", "agent"),
+    ("sess-1", "worktree", "agent"),
+    ("sess-1", "agent", "agent"),
+    ("sess-1", "broadcast", "agent"),
+]
+
+
+@pytest.mark.parametrize(("sender", "to_type", "expected"), AUDIENCE_CASES)
+def test_message_audience_uses_sender_and_to_type_only(sender, to_type, expected):
+    assert top.message_audience(sender, to_type) == expected
+
+
+def _raw_message(conn, mid, sender, to_type, to_value="x", body="본문", now=None):
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, state, created_at, expires_at) "
+                 "VALUES (?, 'event', ?, ?, ?, ?, 'open', ?, ?)",
+                 (mid, sender, to_type, to_value, body, now or time.time(), (now or time.time()) + 3600))
+
+
+def test_message_audience_sql_matches_python(db):
+    conn, _ = db
+    with conn:
+        conn.execute("DELETE FROM message")
+        for i, (sender, to_type, _) in enumerate(AUDIENCE_CASES):
+            _raw_message(conn, f"aud{i:04d}", sender, to_type)
+    for audience in ("user", "agent"):
+        got = {r[0] for r in conn.execute(f"SELECT id FROM message m WHERE {top.audience_sql(audience)}")}
+        want = {f"aud{i:04d}" for i, (_, _, exp) in enumerate(AUDIENCE_CASES) if exp == audience}
+        assert got == want
+    assert top.audience_sql("all") == "1"
+
+
+def _message_section(sections):
+    return next(s for s in sections if s.meta.get("messages"))
+
+
+@pytest.mark.parametrize(("lang", "user_tab", "agent_tab"), [
+    ("ko", "메시지 · 사용자", "메시지 · 에이전트"), ("en", "Messages · user", "Messages · agent"),
+])
+def test_frame_filters_messages_by_audience_before_limit(db, monkeypatch, lang, user_tab, agent_tab):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        _raw_message(conn, "usr00001", "external:telegram", "session", "sess-1", "사용자 요청", now - 50)
+        for i in range(40):  # 최근 agent 메시지가 많아도 user 필터는 LIMIT 전에 걸러야 함
+            _raw_message(conn, f"agt{i:05d}", "sess-1", "session", "sess-2", f"agent {i}", now - i)
+    section = _message_section(top.frame(conn, now, "/r", msg_audience="user"))
+    refs = {it.ref for it in section.items if it.kind == "message"}
+    assert refs == {"usr00001"}
+    assert section.tab.startswith(user_tab)
+    section = _message_section(top.frame(conn, now, "/r", msg_audience="agent"))
+    assert "usr00001" not in {it.ref for it in section.items} and section.tab.startswith(agent_tab)
+    section = _message_section(top.frame(conn, now, "/r"))
+    assert not section.tab.startswith(user_tab) and not section.tab.startswith(agent_tab)
+
+
+def test_message_direction_and_channel_send_status(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("DELETE FROM message")
+        _raw_message(conn, "in000001", "external:telegram", "session", "sess-1", "직접 요청", now - 5)
+        _raw_message(conn, "fw000001", "external:telegram", "session", "sess-1", "전달 글", now - 4)
+        _raw_message(conn, "ok000001", "sess-1", "channel", "telegram", "보낸 답", now - 3)
+        _raw_message(conn, "ng000001", "sess-1", "channel", "telegram", "실패한 답", now - 2)
+        _raw_message(conn, "sy000001", "stoner", "role", "dispatcher", "재배정", now - 1)
+        _raw_message(conn, "rl000001", "sess-1", "role", "dispatcher", "[경유 요청 → channel:telegram]\n결과", now)
+        for ext, mid, fwd in (("e1", "in000001", 0), ("e2", "fw000001", 1)):
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, forwarded, status, "
+                         "message_id, received_at) VALUES ('telegram', ?, 't', 'u', 'x', ?, 'routed', ?, ?)",
+                         (ext, fwd, mid, now))
+        conn.execute("INSERT INTO outbound (message_id, channel, status, updated_at) VALUES ('ok000001', 'telegram', 'sent', ?)", (now,))
+        conn.execute("INSERT INTO outbound (message_id, channel, status, updated_at) VALUES ('ng000001', 'telegram', 'failed', ?)", (now,))
+    items = {it.ref: [c for c, _ in it.cells] for it in top.message_items(conn, now, 30)}
+    assert "⇢" in items["in000001"][0] and "받음" in items["in000001"]
+    assert "⇢" in items["fw000001"][0] and "전달됨" in items["fw000001"]
+    assert items["ok000001"][0].startswith("발송") and "⇠" in items["ok000001"][0] and "답장" in items["ok000001"]
+    assert items["ng000001"][0].startswith("실패")
+    assert "시스템" in items["sy000001"] and "⇢" not in items["sy000001"][0]
+    assert "경유" in items["rl000001"]
+
+
+def test_f_cycles_message_audience_and_keeps_other_filters(db):
+    conn, _ = db
+    with conn:
+        _raw_message(conn, "usr00002", "external:telegram", "session", "sess-1", "사용자 요청")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    seen = []
+    for _ in range(3):
+        app.handle(ord("f"), 22)
+        seen.append(app.msg_audience)
+        assert app.cursor[app.active] == 0
+    assert seen == ["user", "agent", "all"]
+    assert app.event_filter is None and app.memo_filter == "open" and app.task_filter is None
+    app.handle(ord("f"), 22)
+    msgs = _message_section(app.sections)
+    assert {it.ref for it in msgs.items if it.kind == "message"} == {"usr00002"}
+    assert any("f" in hint for hint in app.keys_hint())
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132])
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_message_audience_tab_fits_widths(db, monkeypatch, cols, lang):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        _raw_message(conn, "usr00003", "external:telegram", "session", "sess-1", "ui ux 관련해서 tui를 대상자마다 구분해서 볼 수 있게")
+        _raw_message(conn, "out00003", "sess-1", "channel", "telegram", "TUI 대상자별 보기 설계 문서 완료")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.handle(ord("f"), 22)
+    screen = FakeScreen(22, cols)  # addstr 가 폭을 넘으면 assert
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert "ui ux" in body and "⇢" in body and "⇠" in body
