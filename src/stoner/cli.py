@@ -704,13 +704,17 @@ def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
     except ValueError as e:
         raise failed(str(e))
-    plan = engine_capabilities.explain(conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value,
-                                       required=args.require, now=time.time())
+    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
+    plan = engine_capabilities.explain(
+        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
+        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
     if args.json:
         print(json.dumps(plan, ensure_ascii=False))
         return
     print(t("미리보기 (보내지 않음): {address} · 필요 능력 {required}",
             address=plan["address"], required=", ".join(plan["required"]) or "-"))
+    if plan["notice"]:
+        print(plan["notice"])
     for rec in plan["recipients"]:
         print(f"  {rec['session_id'][:8]} {rec['engine']}/{rec['transport'] or '-'} "
               + (t("부족: {caps}", caps=", ".join(rec["missing"])) if rec["missing"] else "ok"))

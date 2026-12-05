@@ -78,19 +78,6 @@ def _engine(agent: str) -> str:
     return agent if agent in ("claude", "codex") else "generic"
 
 
-def _transport(agent: str, waiter, until, prompted, surface, herdr: dict, sid: str, now: float) -> str | None:
-    """adapters.push 가 이 세션을 깨울 때 쓸 방식 (실제 전송 없이 기록·목록만 봄)."""
-    if agent == "claude":
-        return "claude-rewake"
-    if agent == "codex" and ((waiter == adapters.CODEX_WAITER and until and until > now) or prompted):
-        return "codex-queue"  # 쉬는 중이면 바로, 턴 중이면 턴 끝(Stop)에 codex queue
-    if surface:
-        return "cmux-message"
-    if sid in herdr:
-        return "herdr-prompt"
-    return None
-
-
 def _live(transport: str | None, pid, herdr: dict, sid: str) -> bool:
     """선언과 별개로 지금 그 방식으로 깨울 수 있는지."""
     match transport:
@@ -104,12 +91,13 @@ def _live(transport: str | None, pid, herdr: dict, sid: str) -> bool:
 
 
 def _session(conn: sqlite3.Connection, sid: str, required: list[str], now: float, herdr: dict) -> dict | None:
-    row = conn.execute("SELECT agent, pid, waiter_token, waiter_until, last_prompt_at, cmux_surface, ended_at "
+    row = conn.execute("SELECT agent, pid, waiter_token, waiter_until, last_prompt_at, ended_at "
                        "FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if not row:
         return None
-    agent, pid, waiter, until, prompted, surface, ended = row
-    transport = _transport(agent, waiter, until, prompted, surface, herdr, sid, now)
+    agent, pid, waiter, until, prompted, ended = row
+    # push 와 같은 판정 함수 (tty 기반 cmux 탐색 포함). 기록된 cmux_surface 칸은 보지 않음
+    transport = adapters.wake_transport(sid, agent, pid, waiter, until, prompted, now, herdr)
     # 모듈 속성으로 부름: 선언을 바꿔 끼우는 fixture 가 실제 라우팅과 같은 선언을 보게
     table = declaration(_engine(agent), transport)
     missing = [c for c in required if table["capabilities"][c]["status"] != "supported"]
@@ -122,9 +110,19 @@ def _session(conn: sqlite3.Connection, sid: str, required: list[str], now: float
     }
 
 
+SESSIONLESS = ("channel", "user", "net", "role")  # 세션을 고르지 않는 주소 (role 은 맡은 세션이 없을 때만 남음)
+
+
+def _excluded(conn: sqlite3.Connection) -> set[str]:
+    """대안으로 추천하지 않는 세션: 역할을 맡은 세션(dispatcher 등). 일을 맡길 작업 세션이 아님."""
+    return {store.resolve_session(conn, r[0]) for r in conn.execute("SELECT session_id FROM session_role")}
+
+
 def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, to_value: str | None,
-            required: list[str], now: float, herdr: dict | None = None) -> dict:
-    """send 미리보기. to_type·to_value 는 via_dispatcher 를 거친 실제 주소. 읽기만 함."""
+            required: list[str], now: float, herdr: dict | None = None, routed_from: str | None = None,
+            notice: str | None = None) -> dict:
+    """send 미리보기. to_type·to_value 는 via_dispatcher 를 거친 실제 주소, routed_from 은 바뀌기 전 주소(경유일 때).
+    읽기만 함."""
     required = list(dict.fromkeys(required))
     herdr = adapters.herdr_agents() if herdr is None else herdr
     explicit = None
@@ -136,7 +134,7 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         explicit = _session(conn, store.resolve_session(conn, to_value), required, now, herdr)
     open_ids = [r[0] for r in conn.execute(
         "SELECT session_id FROM agent_session WHERE ended_at IS NULL ORDER BY last_seen_at DESC, session_id")]
-    recipients = [] if to_type in ("channel", "user", "net", "role") else [
+    recipients = [] if to_type in SESSIONLESS else [
         s for s in (_session(conn, sid, required, now, herdr) for sid in open_ids
                     if mailbox.addressed_to(conn, sid, sender, to_type, to_value)) if s]
     if explicit:
@@ -149,10 +147,16 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         closest = min(recipients, key=lambda s: len(s["missing"]), default=None)
         missing, eligible = (closest["missing"] if closest else list(required)), False
     taken = {s["session_id"] for s in recipients} | ({target["session_id"]} if target else set())
-    alternatives = [] if eligible or not required else [
-        sid for sid in open_ids if sid not in taken and sid != sender
+    taken |= _excluded(conn) | {sender}
+    sessionless = to_type in SESSIONLESS
+    alternatives = [] if eligible or not required or sessionless else [
+        sid for sid in open_ids if sid not in taken
         and (s := _session(conn, sid, required, now, herdr)) and s["eligible"]]
-    if eligible:
+    if sessionless:
+        # 채널·사람·agentnet 주소는 작업 세션을 고르지 않음: 요구 능력은 해당 없음
+        missing, eligible = [], False
+        action = "not_applicable" if required else "send"
+    elif eligible:
         action = "send"
     elif kind == "event" and target and target["open"]:
         action = "send_passive"  # 정보성 메시지는 수동 우편함으로도 받을 수 있음 (다음 활동 때 hook-inject·inbox)
@@ -162,6 +166,9 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         "explain_only": True,
         "kind": kind,
         "address": f"{to_type}:{to_value}" if to_value else to_type,
+        # dispatcher 경유로 주소가 바뀌었으면 원래 주소와 안내 (요구 능력은 바뀐 주소 기준으로 판정함)
+        "routed_from": routed_from,
+        "notice": notice,
         "required": required,
         "declaration_version": DECLARATION_VERSION,
         "recipients": [{k: s[k] for k in ("session_id", "engine", "transport", "adapter_version", "missing", "eligible")}
