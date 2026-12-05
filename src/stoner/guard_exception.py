@@ -215,36 +215,42 @@ def _identity(path: str) -> list | None:
 @dataclasses.dataclass(frozen=True)
 class _Spec:
     """예외를 줄 수 있는 명령의 인자 형식. flags: 값 없는 짧은 옵션(묶어 쓰기 가능), valued: 값을 받는 짧은 옵션
-    (값은 경로가 아닌 수·모드), text_operands: 앞에서부터 경로가 아닌 피연산자 수, 나머지 피연산자는 모두 경로."""
+    (값은 경로가 아닌 수·모드), text_operands: 앞에서부터 경로가 아닌 피연산자 수, 나머지 피연산자는 모두 경로.
+    files_only: 경로 피연산자가 폴더면 거절 (cp·mv·ln 은 폴더 안에 새 이름으로 씀 — 실제로 쓰일 파일이 지문에 없음)."""
     flags: str = ""
     valued: str = ""
     text_operands: int = 0
+    files_only: bool = False
+    min_paths: int = 1  # ln <원본> 처럼 목적지를 생략하면 현재 폴더에 이름을 지어 씀 → 목적지를 적은 형식만 (#160 리뷰)
 
 
 # 허용 목록 (리뷰 #152 r3): 피연산자 의미를 아는 명령·옵션만. 모르는 명령·감싸는 명령(env·sudo·command…)·모르는 옵션·
 # 긴 옵션이면 예외 대상이 아님 (확인 유지). 작업 폴더를 옮기거나 다른 코드를 실행하는 명령은 목록에 없음.
+# 재귀 옵션(rm·cp -r·-R, cp -a, chmod -R)은 폴더 안의 대상 집합을 묶지 못해서 목록에 없음 (4차 리뷰).
 _SPECS = {
     "cat": _Spec("benstuv"),
     "head": _Spec("qv", "nc"),
     "tail": _Spec("fFqrv", "nc"),
     "wc": _Spec("clmw"),
-    "rm": _Spec("dfiIPRrvWx"),
+    "rm": _Spec("dfiIPvWx"),
     "rmdir": _Spec("pv"),
-    "mv": _Spec("fhinv"),
-    "cp": _Spec("acfHilLnPpRrsvXx"),
-    "ln": _Spec("fFhinsv"),
+    "mv": _Spec("fhinv", files_only=True, min_paths=2),
+    "cp": _Spec("cfHilLnPpsvXx", files_only=True, min_paths=2),
+    "ln": _Spec("fFhinsv", files_only=True, min_paths=2),
     "touch": _Spec("achm"),
     "mkdir": _Spec("pv", "m"),
-    "chmod": _Spec("fhHLPRv", text_operands=1),
+    "chmod": _Spec("fhHLPv", text_operands=1),
 }
 _LAUNCHCTL_TEXT = frozenset({"setenv", "unsetenv", "getenv"})  # 피연산자가 모두 글 (파일 아님)
 
 
 def _paths(c) -> list | None:
-    """이 명령에서 경로로 쓰이는 낱말 (피연산자·리다이렉트 대상). 형식을 모르면 None."""
+    """이 명령에서 경로로 쓰이는 낱말 (피연산자·리다이렉트 대상): (낱말, 따옴표가 있었는지, 폴더면 거절) 목록.
+    형식을 모르면 None."""
     if c.interpreter_input is not None or not c.argv or "/" in c.argv[0]:
         return None
     name, args = c.argv[0], c.argv[1:]
+    quoted = list(c.quoted[1:]) if len(c.quoted) == len(c.argv) else [True] * len(args)  # 모르면 따옴표로 (펼치지 않음)
     paths: list = []
     if name == "launchctl":
         if not args or args[0] not in _LAUNCHCTL_TEXT or any(a.startswith("-") for a in args):
@@ -253,7 +259,7 @@ def _paths(c) -> list | None:
         spec = _SPECS[name]
         operands, i, opts = [], 0, True
         while i < len(args):
-            a = args[i]
+            a, q = args[i], quoted[i]
             i += 1
             if opts and a == "--":
                 opts = False
@@ -270,19 +276,32 @@ def _paths(c) -> list | None:
                     if ch not in spec.flags:
                         return None
             else:
-                operands.append(a)
-        if len(operands) <= spec.text_operands or "-" in operands:
+                operands.append((a, q, spec.files_only))
+        if len(operands) < spec.text_operands + spec.min_paths or any(o[0] == "-" for o in operands):
             return None
         paths = operands[spec.text_operands:]
     else:
         return None
-    for op, target in c.redirections:
+    rquoted = c.redirect_quoted if len(c.redirect_quoted) == len(c.redirections) else [True] * len(c.redirections)
+    for (op, target), q in zip(c.redirections, rquoted):
         if op in (">&", "<&") and (target.isdigit() or target == "-"):
             continue  # 파일 설명자 복제
         if op == "<<<":
             continue  # here-string: 글
-        paths.append(target)
+        paths.append((target, q, False))
     return paths
+
+
+def _resolve(cwd: str, word: str, quoted: bool) -> str | None:
+    """셸처럼 경로를 풂: 따옴표 없는 앞의 ~ 만 홈으로 펼침. ~ 로 시작하는데 따옴표·역슬래시가 낀 낱말은 어디까지
+    펼쳐지는지 확정하지 않고 None (예외 거절)."""
+    if word.startswith("~"):
+        if quoted:
+            return None
+        word = os.path.expanduser(word)
+        if word.startswith("~"):
+            return None  # 모르는 사용자 (~nobody-such)
+    return os.path.join(cwd, word)
 
 
 def binding(command: str, cwd: str, decision) -> str | None:
@@ -303,9 +322,13 @@ def binding(command: str, cwd: str, decision) -> str | None:
         paths = _paths(c)
         if paths is None:
             return None
-        for w in paths:
-            p = os.path.expanduser(w) if w.startswith("~") else w
-            ident = _identity(os.path.join(cwd, p))
+        for w, quoted, files_only in paths:
+            path = _resolve(cwd, w, quoted)
+            if path is None:
+                return None
+            if files_only and (w.endswith("/") or os.path.isdir(path)):
+                return None  # 폴더 피연산자: 그 안에 쓰일 파일을 묶지 못함 (4차 리뷰)
+            ident = _identity(path)
             if ident is None:
                 return None
             targets.append([w, *ident])

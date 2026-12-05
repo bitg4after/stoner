@@ -633,12 +633,15 @@ def mentions_removed(command: str) -> tuple[Executed, list[Executed]] | None:
 class Command:
     """실행되는 단순 명령 하나 (M4). argv: 리다이렉트를 뺀 낱말(따옴표를 푼 값, 앞의 변수 대입 제외),
     literal: argv 낱말마다 변수·명령 치환이 없는지, redirections: (연산자, 대상), interpreter_input: 셸·인터프리터에
-    heredoc 으로 들어가는 글 (없으면 None), sep: 뒤 명령과의 연결 (|·&&·;…)."""
+    heredoc 으로 들어가는 글 (없으면 None), sep: 뒤 명령과의 연결 (|·&&·;…).
+    quoted·redirect_quoted: argv 낱말·리다이렉트 대상마다 따옴표·역슬래시가 있었는지 (셸은 따옴표 없는 앞의 ~ 만 펼침)."""
     argv: list
     literal: list
     redirections: list
     interpreter_input: str | None = None
     sep: str = ""
+    quoted: list = field(default_factory=list)
+    redirect_quoted: list = field(default_factory=list)
 
 
 @dataclass
@@ -651,7 +654,7 @@ _DYNAMIC_EXEC = {"eval", "source", "."}
 
 
 def _command(s: Simple) -> Command:
-    argv, literal, redirs = [], [], []
+    argv, literal, redirs, quoted, rquoted = [], [], [], [], []
     words = s.words
     leading = True
     for i, w in enumerate(words):
@@ -659,6 +662,7 @@ def _command(s: Simple) -> Command:
             if w not in ("<<", "<<-"):
                 nxt = words[i + 1] if i + 1 < len(words) and not isinstance(words[i + 1], str) else None
                 redirs.append((w, nxt.value if nxt else ""))
+                rquoted.append(bool(nxt and nxt.quoted))
             continue
         if i > 0 and isinstance(words[i - 1], str) and words[i - 1] not in ("<<", "<<-"):
             continue  # 리다이렉트 대상 (heredoc 구분자는 lex 가 낱말로 넣지 않음)
@@ -667,9 +671,11 @@ def _command(s: Simple) -> Command:
         leading = False
         argv.append(w.value)
         literal.append(not w.vars and "$()" not in w.value)
+        quoted.append(w.quoted)
     name = _head(s)[0]
     run = name is not None and (_EXEC.fullmatch(name) is not None)
-    return Command(argv, literal, redirs, "\n".join(s.heredocs) if run and s.heredocs else None, s.sep)
+    return Command(argv, literal, redirs, "\n".join(s.heredocs) if run and s.heredocs else None, s.sep,
+                   quoted, rquoted)
 
 
 def _dynamic_code(c: Command) -> bool:
