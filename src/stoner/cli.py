@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -765,20 +766,27 @@ def cmd_send(args: argparse.Namespace) -> None:
     plan = None
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
-        if args.require:  # M8 강제: explain 과 같은 판정. refuse 면 메시지를 만들지 않음
-            plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r)
-            if plan["enforcement"]["verdict"] == "refuse":
-                raise failed(engine_capabilities.problem(plan) + " · " + engine_capabilities.alternatives_line(plan)
-                             + f" (capability_routing={plan['enforcement']['mode']})")
+        herdr = adapters.herdr_agents() if args.require else None  # 외부 명령은 쓰기 잠금 밖에서
         with conn:
+            if args.require:
+                # M8 강제: explain 과 같은 판정. 판정·저장·재판정을 한 쓰기 트랜잭션에서 (그 사이 다른 연결이 세션을
+                # 등록하지 못함). refuse 면 메시지를 만들지 않음 (예외로 되돌림)
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
+                _refuse_if(plan, failed)
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
-            if plan and plan["enforcement"]["verdict"] == "warn":
-                _capability_warning(conn, plan, sender)
+            if plan:
+                # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
+                plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
+                _refuse_if(plan, failed)
+                if plan["enforcement"]["verdict"] == "warn":
+                    _capability_warning(conn, plan, sender)
     except ValueError as e:
         from stoner import assignment
         if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
@@ -801,31 +809,41 @@ def cmd_send(args: argparse.Namespace) -> None:
     _push(conn)
 
 
-def _capability_plan(conn, args, sender, kind, to_type, to_value, r) -> dict:
+def _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr=None) -> dict:
     """explain 과 강제가 같이 쓰는 판정. r 은 via_dispatcher 결과 (실제 주소)."""
     rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
     return engine_capabilities.explain(
         conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
         routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice,
-        refs=args.ref)
+        refs=args.ref, herdr=herdr)
 
 
-CAPABILITY_FOLD_SEC = 600  # 같은 발신자·주소·부족 능력의 dispatcher 경고는 이 안에서 한 건으로 묶음 (깨우기도 한 번)
+def _refuse_if(plan: dict, failed) -> None:
+    if plan["enforcement"]["verdict"] == "refuse":
+        raise failed(engine_capabilities.problem(plan) + " · " + engine_capabilities.alternatives_line(plan)
+                     + f" (capability_routing={plan['enforcement']['mode']})")
+
+
+CAPABILITY_FOLD_SEC = 600  # 같은 발신자·주소·부족 능력·부족한 수신자의 dispatcher 경고는 이 안에서 한 건으로 (깨우기도 한 번)
 
 
 def _capability_warning(conn, plan: dict, sender: str) -> None:
     """warn: 보낸 뒤 경고를 stderr 로(매번), dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분).
-    반복 알림은 새 메시지 대신 앞 알림 본문의 횟수(×N)만 올림."""
+    반복 알림은 아직 전달 안 된 앞 알림 본문의 횟수(×N)만 올림. 부족한 수신자가 바뀌었거나 앞 알림이 이미 전달됐으면 새 알림."""
     print(t("경고: {problem} · {alts}", problem=engine_capabilities.problem(plan),
             alts=engine_capabilities.alternatives_line(plan)), file=sys.stderr)
     disp = mailbox._dispatcher(conn)
     if not disp or store.resolve_session(conn, sender) == disp:
         return
     now = time.time()
-    key = f"capability-warning {sender} {plan['address']} {','.join(plan['missing'])}"
+    # 묶음 키: 순서와 무관하게 (같은 능력을 다른 순서로 적어도 한 건)
+    key = "capability-warning " + hashlib.sha256(json.dumps(
+        [sender, plan["address"], sorted(plan["missing"]), sorted(plan["lacking"])]).encode()).hexdigest()[:16]
     body = engine_capabilities.dispatcher_notice(plan, sender, plan["enforcement"]["mode"])
     row = conn.execute("SELECT id, body FROM message WHERE sender = 'stoner' AND to_type = 'session' AND to_value = ? "
-                       "AND subject = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+                       "AND subject = ? AND created_at >= ? "
+                       "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = message.id) "
+                       "ORDER BY created_at DESC LIMIT 1",
                        (disp, key, now - CAPABILITY_FOLD_SEC)).fetchone()
     if row:
         count = int(m.group(1)) + 1 if (m := re.search(r" ×(\d+)$", row[1])) else 2
