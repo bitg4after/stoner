@@ -575,3 +575,166 @@ def test_claude_shadow_notice_is_the_rewake_output(capsys):
     assert adapters.wait_and_wake(sid, adapters.WAIT_MARGIN_SEC + 2, poll=0.05) == 2
     assert capsys.readouterr().err.strip() == shadow["notice"].strip()
     conn.close()
+
+
+# ---------- #166 review r2 ----------
+
+def _bounded(fn, seconds=3.0):
+    """fn 을 daemon 스레드에서 돌려 교착이면 실패로 (테스트 프로세스는 멈추지 않게)."""
+    import threading
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 — 테스트 스레드 예외를 본 스레드로
+            box["error"] = e
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(seconds)
+    assert not th.is_alive(), "deadlock: send did not return"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+# ① the adapter callback runs outside the request lock
+
+@pytest.mark.parametrize("returns", ["accepted", "delivered"])
+def test_receipt_reported_inside_the_callback_does_not_deadlock(world, returns):
+    core, fake, token, _ = world
+    inner = []
+
+    def wake(e):
+        inner.append(core.report("fake/1", token, T, {"contract": ec.CONTRACT, "type": "receipt",
+                                                      "operation": "wake", "request_id": e.request_id}))
+        return {"outcome": returns}
+
+    fake.wake = wake
+    r = _bounded(lambda: core.send("fake/1", env("wake")))
+    assert inner[0].outcome == "acknowledged"
+    # the receipt that arrived first wins over the callback's own return value
+    assert r.outcome == "acknowledged" and core.ledger[("fake/1", "wake", "r1")] == r
+
+
+def test_receipt_inside_the_callback_reflects_the_wake_once():
+    def scenario():  # sqlite 연결은 만든 스레드에서만 쓸 수 있어 전부 같은 (제한 시간) 스레드에서
+        conn = store.connect()
+        sid = "bbbb0001-0000-4000-8000-000000000001"
+        mid = _handoff(conn, sid)
+        core, adapter, token = _db_core(conn, sid)
+
+        def wake(e):
+            core.report(adapter.identity, token, sid, {"contract": ec.CONTRACT, "type": "receipt",
+                                                       "operation": "wake", "request_id": e.request_id})
+            return {"outcome": "delivered"}
+
+        adapter.wake = wake
+        outcome = core.send(adapter.identity, _wake(sid, mid)).outcome
+        rows = conn.execute("SELECT COUNT(*) FROM delivery WHERE message_id = ?", (mid,)).fetchone()
+        conn.close()
+        return outcome, rows
+
+    assert _bounded(scenario) == ("acknowledged", (1,))
+
+
+def test_different_request_keys_progress_together(world):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    core, fake, _, _ = world
+    both = threading.Barrier(2)
+
+    def wake(e):
+        both.wait(timeout=2)
+        return {"outcome": "delivered"}
+
+    fake.wake = wake
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda rid: core.send("fake/1", env("wake", rid=rid)), ["a", "b"]))
+    assert [r.outcome for r in results] == ["delivered", "delivered"]
+
+
+def test_a_reentrant_send_of_the_same_request_does_not_deadlock(world):
+    core, fake, _, _ = world
+    inner = []
+
+    def wake(e):
+        inner.append(core.send("fake/1", env("wake")))
+        return {"outcome": "delivered"}
+
+    fake.wake = wake
+    assert _bounded(lambda: core.send("fake/1", env("wake"))).outcome == "delivered"
+    assert (inner[0].outcome, inner[0].effect) == ("timeout", "unknown") and len(fake.calls) == 0
+
+
+# ② the finished-state check and the ACK write share one write transaction
+
+def test_ack_state_check_and_write_share_one_transaction():
+    conn = store.connect()
+    sid = "bbbb0002-0000-4000-8000-000000000002"
+    mid = _handoff(conn, sid)
+    core, adapter, token = _db_core(conn, sid)
+    core.send(adapter.identity, _wake(sid, mid))
+    seen = []
+
+    def trace(sql):
+        if sql.startswith("SELECT to_value, kind, state"):
+            seen.append(("read", conn.in_transaction))
+        if sql.startswith("UPDATE message SET state ="):
+            seen.append(("write", conn.in_transaction))
+
+    conn.set_trace_callback(trace)
+    ev = {"contract": ec.CONTRACT, "type": "receipt", "message_id": mid, "state": "completed"}
+    assert core.report(adapter.identity, token, sid, ev).outcome == "acknowledged"
+    conn.set_trace_callback(None)
+    assert seen == [("read", True), ("write", True)]
+    assert not conn.in_transaction and _state(conn, mid) == "completed"
+    conn.close()
+
+
+def test_refused_ack_leaves_no_open_transaction():
+    conn = store.connect()
+    sid = "bbbb0003-0000-4000-8000-000000000003"
+    mid = _handoff(conn, sid)
+    core, adapter, token = _db_core(conn, sid)
+    for state, outcome in (("completed", "acknowledged"), ("accepted", "permanent_failure")):
+        r = core.report(adapter.identity, token, sid, {"contract": ec.CONTRACT, "type": "receipt",
+                                                       "message_id": mid, "state": state})
+        assert r.outcome == outcome and not conn.in_transaction
+    assert _state(conn, mid) == "completed"
+    conn.close()
+
+
+# ③ a reconcile that confirms the effect is checked against the original target first
+
+def test_reconcile_occurred_after_reassignment_is_stale(world):
+    core, fake, _, targets = world
+    fake.script[("wake", "slow")] = ec.DeadlineExceeded()
+    core.send("fake/1", env("wake", rid="slow"))
+    fake.reconciled[("wake", "slow")] = "occurred"
+    targets.current[T] = (T, 2)  # reassigned between the timeout and the retry
+    r = core.send("fake/1", env("wake", rid="slow"))
+    assert (r.outcome, r.error) == ("stale_target", "stale_target")
+    assert core.ledger[("fake/1", "wake", "slow")].outcome == "timeout"
+
+
+def test_reconcile_occurred_after_reassignment_is_not_written_to_the_mailbox():
+    from stoner import assignment, tasks
+    conn = store.connect()
+    now = time.time()
+    a, b = "bbbb0004-0000-4000-8000-000000000004", "bbbb0005-0000-4000-8000-000000000005"
+    mid = _handoff(conn, a, "job", now)
+    with conn:
+        store.insert_session(conn, b, "acme", None, [], "/tmp", None, now)
+        task = tasks.add(conn, "job", now, owner=a, handoff_id=mid)
+    core, adapter, _ = _db_core(conn, a)
+    adapter.wake = lambda e: (_ for _ in ()).throw(ec.DeadlineExceeded())
+    assert core.send(adapter.identity, _wake(a, mid, task=task, epoch=1)).outcome == "timeout"
+    with conn:
+        assignment.reassign(conn, task, 1, b, now)
+    adapter.reconcile = lambda op, rid: "occurred"
+    assert core.send(adapter.identity, _wake(a, mid, task=task, epoch=1)).outcome == "stale_target"
+    assert conn.execute("SELECT COUNT(*) FROM delivery WHERE message_id = ? AND adapter = ?",
+                        (mid, adapter.identity)).fetchone() == (0,)
+    conn.close()
