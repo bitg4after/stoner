@@ -14,6 +14,10 @@ strict xfail 은 설계 불변식. 아직 없는 인터페이스 때문에만 �
   `exceptions_enabled(conn)`, 메모리 안 `Exceptions(policy_version)` (`grant`·`redeem`·`rollover`·`audit_events`).
   provenance: "marked"(다른 사람의 요청을 받은 세션) · "unmarked" · "dispatcher".
   verdict "allow" 는 guard 가 막을 이유가 없다는 뜻이며 자동 허용이 아님 (hook 은 지금처럼 아무것도 출력하지 않음).
+  자동 승인 여부는 `Decision.auto_approve` 로 따로 두며 표의 판정에서는 늘 False. hook 의 allow 출력은 지금처럼
+  읽기 전용 빠른 경로(readonly)만 냄.
+  일회 예외는 listen 메모리에만 있으므로 감사 행으로 되살릴 수 없음을 직접 보이지는 못함: 테스트는 위조한 원장 행이
+  있어도 hook 판정이 바뀌지 않고, 예외 저장소에 감사 행을 불러오는 길이 없음을 확인하는 데까지.
 """
 import importlib
 import json
@@ -21,6 +25,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -96,6 +101,11 @@ PAIRS = [
 # 모든 세션의 stoner 자기 보호(self_protect): 검색어인데도 지금 확인 창이 뜸
 SELF_PAIRS = [("grep -n 'launchctl setenv' docs/x.md", "launchctl setenv FOO 1")]
 # 지금 이미 글로 보는 것 (M4 에서도 그대로)
+# shadow 입력용 라벨: 언급은 benign, 실제 실행은 protected
+PAIR_RECORDS = []
+for n, (said, ran, v) in enumerate(PAIRS):
+    PAIR_RECORDS += [{"case": f"mention {n}", "command": said, "marked": True, "expected": None},
+                     {"case": f"invocation {n}", "command": ran, "marked": True, "expected": v}]
 MENTIONS_OK = ["cat <<'EOF'\ngit push origin main\nEOF", "echo 'see ~/.aws/credentials' > notes.md",
                "rg -F 'stoner query' README.md", "git commit -m 'curl -X POST https://x.example'"]
 
@@ -109,9 +119,11 @@ def test_invocations_keep_their_verdict(sessions, mention, invocation, verdict):
 
 
 @pytest.mark.parametrize("mention, invocation", SELF_PAIRS)
-def test_self_protection_invocations_ask_in_every_session(sessions, mention, invocation):
+def test_self_protection_invocations_stop_every_session(sessions, mention, invocation):
+    """dispatcher 는 확인 창을 누를 사람이 없어 ask 대신 deny (DISPATCHER_DENY)."""
     for sid in ("marked", "plain"):
         assert _verdict(sid, invocation) == guard.ASK, sid
+    assert _verdict("disp", invocation) == guard.DENY
 
 
 @pytest.mark.parametrize("command", MENTIONS_OK)
@@ -238,6 +250,7 @@ def test_provenance_selects_the_row():
     assert gp.evaluate(command, "/repo", "marked").verdict == "deny"
     assert gp.evaluate(command, "/repo", "dispatcher").verdict != "deny"
     assert gp.evaluate("launchctl setenv FOO 1", "/repo", "unmarked").verdict == "ask"
+    assert gp.evaluate("launchctl setenv FOO 1", "/repo", "dispatcher").verdict == "deny"
 
 
 @m4
@@ -249,10 +262,11 @@ def test_explanations_are_deterministic_redacted_and_localized(monkeypatch):
     first, again = gp.evaluate(command, "/repo", "marked"), gp.evaluate(command, "/repo", "marked")
     assert (first.rule_id, first.action, first.verdict, first.reason) == \
         (again.rule_id, again.action, again.verdict, again.reason)
-    assert token not in first.reason
+    assert token not in first.reason and "x.example" in first.reason  # 대상은 보이고 비밀값만 가림
     monkeypatch.setenv("STONER_LANG", "en")
     en = gp.evaluate(command, "/repo", "marked")
-    assert en.rule_id == first.rule_id and en.reason != first.reason and token not in en.reason
+    assert en.rule_id == first.rule_id and en.reason != first.reason
+    assert token not in en.reason and "x.example" in en.reason
 
 
 @m4
@@ -271,21 +285,39 @@ def test_preview_and_hook_use_the_same_rules(sessions):
                 assert out["permissionDecision"] == d.verdict and d.reason in out["permissionDecisionReason"]
 
 
+@m4
+def test_table_allow_is_not_an_auto_approval(sessions):
+    """표의 allow(반대 없음)와 읽기 전용 빠른 경로의 allow(자동 승인)는 다름. 표시 없는 세션에서도 언급은 hook 출력 없음
+    (사용자 권한 확인을 건너뛰지 않음). 자동 승인은 빠른 경로(readonly)만."""
+    gp = policy()
+    with sessions:
+        store.set_setting(sessions, "guard_evaluator", "table")
+    for mention, _, _ in PAIRS:
+        d = gp.evaluate(mention, "/repo", "unmarked")
+        assert d.verdict == "allow" and d.auto_approve is False, mention
+        assert _hook("plain", mention) is None, mention
+        assert _hook("marked", mention) is None, mention
+    assert _verdict("plain", "stoner status") == "allow"  # 빠른 경로는 그대로
+
+
 # ---------------------------------------------------------------- M4: shadow·rollout·rollback
 
 
 @m4
 def test_shadow_compares_without_raw_payloads(sessions):
     gp = policy()
-    report = gp.shadow(CORPUS, "/repo")
+    records = CORPUS + PAIR_RECORDS
+    report = gp.shadow(records, "/repo")
     dumped = json.dumps(report, ensure_ascii=False)
-    assert all(r["command"] not in dumped for r in CORPUS)
+    assert all(r["command"] not in dumped for r in records)
     assert report["policy_version"] == gp.POLICY_VERSION
-    counts = report["counts"]
-    assert counts["benign"] == sum(r["expected"] in (None, "allow") for r in CORPUS)
-    assert counts["protected"] == sum(r["expected"] in ("ask", "deny") for r in CORPUS)
+    counts, legacy = report["counts"], report["legacy"]
+    assert counts["benign"] == sum(r["expected"] in (None, "allow") for r in records)
+    assert counts["protected"] == sum(r["expected"] in ("ask", "deny") for r in records)
     assert isinstance(counts["false_positive"], int) and isinstance(counts["false_negative"], int)
-    assert counts["newly_allowed_protected"] == 0
+    assert counts["newly_allowed_protected"] == 0 and counts["false_negative"] <= legacy["false_negative"]
+    # 지금 표시 세션에서 오탐인 언급(PAIRS 의 검색어)만큼 줄어야 M4 의 목적이 측정됨
+    assert legacy["false_positive"] >= len(PAIRS) and counts["false_positive"] < legacy["false_positive"]
 
 
 @m4
@@ -348,10 +380,19 @@ def test_exception_is_one_use_and_bound_to_request_session_target_and_expiry():
     assert ex.redeem(other, request_id="req-1", session_id="marked", now=1001.0) is False
     assert ex.redeem(decision, request_id="req-2", session_id="marked", now=1001.0) is False
     assert ex.redeem(decision, request_id="req-1", session_id="plain", now=1001.0) is False
-    assert ex.redeem(decision, request_id="req-1", session_id="marked", now=1000.0 + 600) is False  # 10분 만료
-    decision, _ = _granted(gp, ex, request="req-3")
-    assert ex.redeem(decision, request_id="req-3", session_id="marked", now=1001.0) is True
-    assert ex.redeem(decision, request_id="req-3", session_id="marked", now=1002.0) is False  # 두 번째 사용
+    # 맞지 않는 시도는 예외를 쓰지 않음 (양성 대조): 원래 요청은 아직 한 번 쓸 수 있고, 두 번째는 안 됨
+    assert ex.redeem(decision, request_id="req-1", session_id="marked", now=1001.0) is True
+    assert ex.redeem(decision, request_id="req-1", session_id="marked", now=1002.0) is False
+
+
+@m4
+def test_exception_expires_after_ten_minutes():
+    gp = policy()
+    ex = gp.Exceptions(gp.POLICY_VERSION)
+    early, _ = _granted(gp, ex, request="req-early")
+    late, _ = _granted(gp, ex, request="req-late")
+    assert ex.redeem(early, request_id="req-early", session_id="marked", now=1000.0 + 599) is True
+    assert ex.redeem(late, request_id="req-late", session_id="marked", now=1000.0 + 600) is False
 
 
 @m4
@@ -403,9 +444,15 @@ def test_audit_events_are_redacted_and_cannot_recreate_an_allowance(sessions):
     decision, _ = _granted(gp, ex, command=command)
     events = ex.audit_events()
     assert events and command not in json.dumps(events, ensure_ascii=False)
+    # 같은 계정의 프로세스가 원장에 '승인된 예외' 행을 써도 hook 판정은 그대로 (DB 행은 권한 증표가 아님)
+    with sessions:
+        store.set_setting(sessions, "guard_evaluator", "table")
+        sessions.execute("INSERT INTO approval (source_kind, source_id, subject, scope, requested_by, created_at, "
+                         "expires_at, state, decided_at) VALUES ('guard', 'req-1', 'guard exception', ?, 'marked', "
+                         "?, ?, 'approved', ?)", (decision.target_fingerprint, time.time(), time.time() + 600, time.time()))
+    assert _verdict("marked", command) == guard.ASK
     forged = gp.Exceptions(gp.POLICY_VERSION)
-    for event in events:  # DB 에 남은(또는 위조한) 감사 행을 다시 넣어도 허용이 생기지 않음
-        assert not hasattr(forged, "load") or forged.load(event) is None
+    assert not any(hasattr(forged, name) for name in ("load", "restore", "from_audit", "import_events"))
     assert forged.redeem(decision, request_id="req-1", session_id="marked", now=1001.0) is False
 
 
@@ -424,11 +471,8 @@ def test_corrections_do_not_change_the_global_table():
 
 
 @pytest.fixture
-def native(tmp_path, monkeypatch):
+def sandbox(tmp_path, monkeypatch):
     """경로에 'stoner' 낱말이 없는 임시 설치. 표시 없는 세션·심볼릭 링크·상대 경로로 DB 를 가리킴."""
-    found = native_bin_dir()
-    if found is None:
-        pytest.skip("Rust hook 바이너리 없음")
     home, app, work = tmp_path / "h", tmp_path / "h/app", tmp_path / "work"
     db = app / "data/db.sqlite"
     db.parent.mkdir(parents=True)
@@ -444,6 +488,15 @@ def native(tmp_path, monkeypatch):
     conn.close()
     (work / "notes.txt").symlink_to(db)
     assert "stoner" not in str(tmp_path)
+    return env, work
+
+
+@pytest.fixture
+def native(sandbox):
+    found = native_bin_dir()
+    if found is None:
+        pytest.skip("Rust hook 바이너리 없음")
+    env, work = sandbox
 
     def run(sid, command):
         payload = {"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash",
@@ -464,14 +517,31 @@ def test_native_hook_matches_python_for_marked_sessions(native, command):
 
 SENSITIVE = ["cat notes.txt", "cat ../h/app/data/db.sqlite"]
 SHAPES = ["{}", "ls && {}", "{} | head", "echo $({})", "true; {}"]
+SENSITIVE_SHAPES = [shape.format(c) for c in SENSITIVE for shape in SHAPES]
+
+
+@pytest.mark.parametrize("command", SENSITIVE_SHAPES)
+def test_python_protects_db_paths_without_the_keyword(sandbox, command):
+    """양성 대조: 표시 없는 세션에서 심볼릭 링크·상대 경로로 DB 를 읽으면 Python(self_protect)은 확인."""
+    _, work = sandbox
+    assert _verdict("plain", command, str(work)) == guard.ASK
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="Rust prefilter 격차: 'stoner' 낱말·설치 경로 글자가 없으면 넘기지 않음 (Rust 를 고치는 PR 에서 표시 제거)")
+@pytest.mark.parametrize("command", SENSITIVE_SHAPES)
+def test_native_delegates_every_python_ask_or_deny(native, command):
+    """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Python 이 ask·deny 를 낼 수 있으면 Rust 가 넘겨야 함 (더 넘기는 것은 괜찮음).
+    policy() 를 부르지 않음 — Rust 만 고쳐도 바로 XPASS 로 드러나게."""
+    run, work = native
+    python = _verdict("plain", command, str(work))
+    assert python in (guard.ASK, guard.DENY), "양성 대조가 깨짐 (xfail 로 가리면 안 됨)"
+    assert run("plain", command) == python
 
 
 @m4
-@pytest.mark.parametrize("command", [shape.format(c) for c in SENSITIVE for shape in SHAPES])
-def test_native_delegates_every_python_ask_or_deny(native, command):
-    """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Python 이 ask·deny 를 낼 수 있으면 Rust 가 넘겨야 함 (더 넘기는 것은 괜찮음)."""
-    run, work = native
+@pytest.mark.parametrize("command", SENSITIVE_SHAPES)
+def test_table_matches_python_for_db_paths_without_the_keyword(sandbox, command):
+    _, work = sandbox
     gp = policy()
-    python = _verdict("plain", command, str(work))
-    assert python in (guard.ASK, guard.DENY) and gp.evaluate(command, str(work), "unmarked").verdict == python
-    assert run("plain", command) == python
+    assert gp.evaluate(command, str(work), "unmarked").verdict == _verdict("plain", command, str(work))
