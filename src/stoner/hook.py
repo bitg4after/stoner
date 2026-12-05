@@ -313,6 +313,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         from stoner import adapters
         adapters.codex_turn_end(conn, session_id, payload, now)
     conn.close()
+    if event in ("PostToolUse", "PostToolUseFailure") and payload.get("tool_name") == "Bash":
+        from stoner import scope  # M3: 범위 안 push 의 결과를 listen 에 알림 (Rust stoner-hook 은 push 후보를 여기로 넘김)
+        scope.on_tool_result(payload)
     if not context:
         return None
     return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n\n".join(context)}},

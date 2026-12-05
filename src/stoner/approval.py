@@ -44,6 +44,9 @@ RUN, REMOTE, OPERATION, CODEX = "run", "remote", "operation", "codex"
 KINDS = (RUN, REMOTE, OPERATION, CODEX)
 LEGACY, LEDGER = "legacy", "ledger"
 MODES = (LEGACY, LEDGER)
+# M3 범위 반복 승인 (scope.py): listen 메모리가 원본, 이 표는 거울. 원본 표가 없어 KINDS(전환 gate·approval source)에 넣지 않음
+SCOPE = "scope"
+_PRODUCED = (CODEX, SCOPE)  # 원본 표가 없고 생산자가 이벤트로 쓰는 출처
 REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
 EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
 STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
@@ -393,27 +396,31 @@ def _expire_codex(conn, now: float, origin: str, ids=None, spare=frozenset()) ->
     return n
 
 
-def record(conn: sqlite3.Connection, event: dict) -> bool:
-    """M2b: write one managed Codex producer event (codex_telegram.Approvals). Commit is the caller's.
-    Idempotent per event_id: returns False for an event already recorded. A late open event (presented after the
-    decision) is kept as history but never reopens a decided item. The row is display only and grants nothing."""
-    if event.get("source_kind") != CODEX or event.get("state") not in STATES or not event.get("event_id"):
-        raise ValueError("not a codex approval event")
+def record(conn: sqlite3.Connection, event: dict, *, keep_state: bool = False) -> bool:
+    """M2b: write one managed Codex producer event (codex_telegram.Approvals), or an M3 scope event (scope.py).
+    Commit is the caller's. Idempotent per event_id: returns False for an event already recorded. A late open event
+    (presented after the decision) is kept as history but never reopens a decided item. keep_state appends the
+    transition (a scope's use or its result) without changing the item's state. Display only, grants nothing."""
+    kind = event.get("source_kind")
+    if kind not in _PRODUCED or event.get("state") not in STATES or not event.get("event_id"):
+        raise ValueError("not a codex or scope approval event")
     source_id, state, event_id = event["source_id"], event["state"], event["event_id"]
     row = conn.execute("SELECT id, state FROM approval WHERE source_kind = ? AND source_id = ?",
-                       (CODEX, source_id)).fetchone()
+                       (kind, source_id)).fetchone()
     values = {f: event.get(f) for f in _FIELDS}
     if row is None:
         approval_id = conn.execute(
             f"INSERT INTO approval (source_kind, source_id, {', '.join(_FIELDS)}) "
             f"VALUES (?, ?, {', '.join('?' * len(_FIELDS))})",
-            (CODEX, source_id, *values.values())).lastrowid
+            (kind, source_id, *values.values())).lastrowid
     else:
         approval_id, current = row
         if conn.execute("SELECT 1 FROM approval_transition WHERE approval_id = ? AND source_event_id = ?",
                         (approval_id, event_id)).fetchone():
             return False
-        if state in _OPEN and current not in _OPEN:
+        if keep_state:
+            values["state"] = current
+        elif state in _OPEN and current not in _OPEN:
             values["state"] = current  # a late offer: keep the decision, fill only what is missing
             for f in ("decided_at", "actor_ref", "receipt_ref"):
                 values[f] = None
@@ -438,10 +445,10 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
     is not drift; one still open in the ledger is (its closing write was missed)."""
     now = time.time() if now is None else now
     source = {(i["source_kind"], i["source_id"]): i["state"] for i in _source_items(conn)}
-    # codex items (M2b) have no legacy source to compare with
+    # codex items (M2b) and scope items (M3) have no legacy source to compare with
     ledger = {(k, s): (state, created) for k, s, state, created in
-              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval WHERE source_kind != ?",
-                           (CODEX,))}
+              conn.execute("SELECT source_kind, source_id, state, created_at FROM approval "
+                           "WHERE source_kind NOT IN (?, ?)", _PRODUCED)}
     found = []
     for key in sorted(source.keys() | ledger.keys()):
         have, (want, created) = source.get(key), ledger.get(key, (None, None))

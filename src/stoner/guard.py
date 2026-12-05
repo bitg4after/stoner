@@ -43,6 +43,7 @@ _EN = {
     "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
+    "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -376,6 +377,21 @@ def _path_words(command: str) -> list[str]:
     return out
 
 
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
+MAX_BARE_WORDS = 20_000
+
+
+def _bare_words(command: str, cwd: str | None) -> list[str] | None:
+    """`/`·`.`·`~` 없는 낱말 중 작업 폴더에 실제로 있는 것 (`ln -s <db> rl; cat rl` 의 `rl`). lstat 만 하고 내용은 안 읽음.
+    `_path_words` 와 같은 낱말(옵션 값 `--x=이름` 포함)을 봄. 겹친 것을 빼고도 MAX_BARE_WORDS 를 넘으면 None (다 못 찾아봄)."""
+    base = cwd or os.getcwd()
+    names = dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command))
+    bare = [w for w in names if w and "/" not in w and "." not in w and not w.startswith("~")]
+    if len(bare) > MAX_BARE_WORDS:
+        return None
+    return [w for w in bare if os.path.lexists(os.path.join(base, w))]
+
+
 def _spoofs_sender(command: str, session_id: str | None) -> bool:
     if not _STONER_SEND.search(command):
         return False
@@ -537,7 +553,9 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
         if m := _STONER_KEYCHAIN.search(command):
             return f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
         command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-        paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
+        if (bare := _bare_words(command, cwd)) is None:
+            return f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+        paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
         if hit := next((w for w, p in paths if _self_data(p)), None):
             return f"{t('stoner 데이터')}: {hit}"
         if _SHELL_WRITE.search(command) and (
@@ -618,6 +636,14 @@ def check(payload: dict) -> str | None:
             if grants:
                 from stoner import confine
                 work = confine.roots(conn, session_id, cwd if isinstance(cwd, str) else None)
+        scope_req, scope_mode = None, "off"
+        raw_command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if not marked and not dispatcher and tool == "Bash" and isinstance(cwd, str):
+            from stoner import scope  # M3: push 후보만 (범위는 listen 메모리, 여기서는 대상만 계산해 물음)
+            if scope.candidate(raw_command):
+                scope_mode = scope.mode(conn)
+                if scope_mode != "off":
+                    scope_req = scope.request_of(sid, cwd, raw_command, conn=conn)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -662,12 +688,14 @@ def check(payload: dict) -> str | None:
     elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
           and tool in _ROUTINE_MCP_TOOLS):
         decision, reason, data = "allow", t("일상 stoner MCP 도구"), False
-    elif grants and isinstance(tool_input, dict):
+    elif grants and isinstance(tool_input, dict) and (hit := _grant_hit(grants, tool, tool_input, cwd_s, work)):
         from stoner import grant
-        hit = grant.match(grants, tool, tool_input, cwd_s, work)
-        if not hit or not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
+        if not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
             return None  # 기록을 못 남기면 자동 허용하지 않음 (평소 확인 창)
         return grant.decision(*hit)
+    elif scope_req is not None:  # M3 범위 반복 승인: on 이고 listen 이 이 동작에 한 번을 예약했을 때만 허용
+        from stoner import scope
+        return scope.decide(scope_req, scope_mode)
     else:
         return None
     if decision == ASK and dispatcher:
@@ -679,6 +707,11 @@ def check(payload: dict) -> str | None:
         _observe_prompt(payload, session_id)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _grant_hit(grants: list[dict], tool: str, tool_input: dict, cwd, work):
+    from stoner import grant
+    return grant.match(grants, tool, tool_input, cwd, work)
 
 
 def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:

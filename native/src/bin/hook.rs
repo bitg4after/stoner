@@ -626,6 +626,14 @@ fn run(agent: &str, raw: &[u8]) -> R<Option<String>> {
         }
         return pre_tool_use(&payload);
     }
+    // M3: push 후보의 결과(PostToolUse·PostToolUseFailure)는 Python 이 기록하고 listen 에 settle 을 알림 (scope.on_tool_result)
+    if matches!(
+        payload.get("hook_event_name").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && push_candidate(&payload)
+    {
+        return Err(Fail::Delegate);
+    }
     handle(agent, &payload, stoner_native::now())
 }
 
@@ -721,7 +729,14 @@ const MAX_PATH_WORDS: usize = 20_000;
 /// Python 은 shellscan 이 `$'…'`·`$"…"` 따옴표를 벗기고 줄 이음(`\`+줄바꿈)을 이어 붙인 뒤 낱말을 봄.
 /// `$'…'`·`$"…"` 은 이스케이프·변수까지 같게 풀기 어려워 보이면 None (Python 에 넘김). 줄 이음은 이어 붙인 낱말과
 /// 원래 낱말을 모두 넣음 (작은따옴표 안의 `\`+줄바꿈은 글자 그대로라서). 낱말이 너무 많아도 None
+#[cfg(test)]
 fn path_words(command: &str) -> Option<Vec<String>> {
+    command_words(command).map(|(paths, _)| paths)
+}
+
+/// (경로 낱말, 경로처럼 안 보이는 낱말). 뒤쪽은 guard._bare_words 처럼 `/`·`.`·`~` 없는 낱말 (`-` 로 시작해도 넣음 —
+/// cwd 에 있는지는 부르는 쪽이 lstat 으로 봄: `ln -s <db> rl; cat rl`). 어느 쪽이든 MAX_PATH_WORDS 를 넘으면 None
+fn command_words(command: &str) -> Option<(Vec<String>, Vec<String>)> {
     if command.contains("$'") || command.contains("$\"") {
         return None;
     }
@@ -730,18 +745,16 @@ fn path_words(command: &str) -> Option<Vec<String>> {
         words.extend(shell_words(&command.replace("\\\n", "")));
     }
     let mut seen = std::collections::HashSet::new();
-    let out: Vec<String> = words
+    let (paths, bare): (Vec<String>, Vec<String>) = words
         .into_iter()
         .map(|w| match w.split_once('=') {
             Some((_, v)) if w.starts_with('-') => v.to_string(),
             _ => w,
         })
-        .filter(|w| {
-            !w.is_empty() && !w.starts_with('-') && (w.contains('/') || w.contains('.') || w.starts_with('~'))
-        })
-        .filter(|w| seen.insert(w.clone()))
-        .collect();
-    (out.len() <= MAX_PATH_WORDS).then_some(out)
+        .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+        .partition(|w| w.contains('/') || w.contains('.') || w.starts_with('~'));
+    let paths: Vec<String> = paths.into_iter().filter(|w| !w.starts_with('-')).collect();
+    (paths.len() <= MAX_PATH_WORDS && bare.len() <= MAX_PATH_WORDS).then_some((paths, bare))
 }
 
 /// realpath 가 본 경로 → 링크면 그 대상 (낱말이 많아도 같은 앞부분을 다시 lstat 하지 않게)
@@ -803,7 +816,12 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
         return Some(Vec::new());
     };
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
-        (Some("Bash"), Some(Value::String(c))) => path_words(c)?,
+        (Some("Bash"), Some(Value::String(c))) => {
+            // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
+            let (mut paths, bare) = command_words(c)?;
+            paths.extend(bare.into_iter().filter(|w| std::fs::symlink_metadata(format!("{cwd}/{w}")).is_ok()));
+            paths
+        }
         _ => ["file_path", "notebook_path", "path"]
             .iter()
             .filter_map(|k| ti.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
@@ -847,6 +865,10 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     }
     let homes = [db::stoner_home(), db::data_dir(), db::db_path()];
     if seen.contains("stoner") || homes.iter().any(|p| seen.contains(&*p.to_string_lossy())) {
+        return Err(Fail::Delegate);
+    }
+    // M3 범위 반복 승인: push 후보는 세션 표시·허용 행과 상관없이 늘 Python(guard → scope)이 판정. 여기서는 허용하지 않음
+    if push_candidate(payload) {
         return Err(Fail::Delegate);
     }
     // 심볼릭 링크·상대 경로로 데이터 폴더를 가리키는 호출 (guard.self_protect 는 경로를 풀어서 판정함 — guard._norm).
@@ -907,6 +929,36 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         Some(()) => Err(Fail::Delegate),
         None => Ok(None),
     }
+}
+
+/// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)
+fn push_candidate(payload: &Map<String, Value>) -> bool {
+    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+        return false;
+    }
+    let Some(cmd) = payload
+        .get("tool_input")
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    word_end(cmd, "git", 0).is_some_and(|end| word_end(cmd, "push", end).is_some())
+}
+
+/// s[from..] 에서 낱말 w 가 처음 나오는 곳의 끝 (앞뒤가 영숫자·밑줄이 아닐 때만)
+fn word_end(s: &str, w: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut start = from;
+    while let Some(off) = s.get(start..)?.find(w) {
+        let (i, j) = (start + off, start + off + w.len());
+        if (i == 0 || !word(b[i - 1])) && (j >= b.len() || !word(b[j])) {
+            return Some(j);
+        }
+        start = i + 1;
+    }
+    None
 }
 
 fn log_error(agent: &str, msg: &str) {
@@ -1124,6 +1176,19 @@ mod tests {
         let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("d/{i} ")).collect();
         assert_eq!(path_words(&many), None);
         assert!(path_words(&"d/same ".repeat(MAX_PATH_WORDS + 5)).is_some());
+    }
+
+    #[test]
+    fn bare_words_cover_python_bare_words() {
+        // guard._bare_words: `/`·`.`·`~` 없는 낱말, 옵션 값, `-` 로 시작하는 것까지 (cwd 에 있는지는 부르는 쪽이 봄)
+        let (paths, bare) = command_words("ls && cat rl | head; echo $(cat chain1) --file=lnk -- -x 'q w' a/b").unwrap();
+        for w in ["rl", "chain1", "lnk", "-x", "q w", "ls", "cat"] {
+            assert!(bare.iter().any(|x| x == w), "{w} not in {bare:?}");
+        }
+        assert!(!bare.iter().any(|x| x == "a/b") && paths.iter().any(|x| x == "a/b"));
+        let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("w{i} ")).collect();
+        assert_eq!(command_words(&many), None);
+        assert!(command_words(&"same ".repeat(MAX_PATH_WORDS + 5)).is_some());
     }
 
     #[test]
