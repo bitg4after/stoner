@@ -433,64 +433,82 @@ def codex_busy(agent: str, waiter, until, prompted, now: float) -> bool:
     return agent == "codex" and bool(prompted) and not codex_waiting(agent, waiter, until, now)
 
 
+class Route(NamedTuple):
+    transport: str | None  # claude-rewake·codex-queue·cmux-message·herdr-prompt·None
+    alive: bool  # None 이어도 살아 있으면 push 는 '대기' 결과를 남김 (죽었으면 건너뜀)
+    surface: str | None = None  # cmux-message 일 때 tty 로 찾은 surface
+
+
+def wake_route(session_id: str, agent: str, pid, waiter, until, prompted, now: float, herdr,
+               *, queue: bool = True) -> Route:
+    """push 가 이 세션을 깨울 방식. push 와 explain(M8) 이 같이 부름 — 판정은 여기 한 곳.
+    순서: Claude rewake → 쉬는 Codex(codex queue) → 턴 중 Codex(턴 끝 codex queue) → pid 생존 → tty 기반 cmux → herdr.
+    queue=False: codex queue 가 실패해 다음 방식으로 넘어갈 때. herdr: 목록 dict 또는 필요할 때만 부를 함수.
+    기록된 cmux_surface 칸은 믿지 않음 (cmux_surface_of 참고)."""
+    if agent == "claude":
+        return Route("claude-rewake", True)
+    if (queue and codex_waiting(agent, waiter, until, now)) or codex_busy(agent, waiter, until, prompted, now):
+        # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
+        return Route("codex-queue", True)
+    if not store._alive(pid):
+        return Route(None, False)
+    surface = cmux_surface_of(pid)
+    if surface:
+        return Route("cmux-message", True, surface)
+    panes = herdr() if callable(herdr) else herdr
+    return Route("herdr-prompt" if session_id in panes else None, True)
+
+
 def wake_transport(session_id: str, agent: str, pid, waiter, until, prompted, now: float,
                    herdr: dict[str, dict]) -> str | None:
-    """push 가 이 세션을 깨울 때 처음 고를 방식. 전송 없이 push 와 같은 조건(codex_waiting·codex_busy·_alive·
-    tty 기반 cmux_surface_of·herdr 목록)으로 판정만 함 (M8 explain). 기록된 cmux_surface 칸은 믿지 않음 (cmux_surface_of 참고)."""
-    if agent == "claude":
-        return "claude-rewake"
-    if codex_waiting(agent, waiter, until, now) or codex_busy(agent, waiter, until, prompted, now):
-        return "codex-queue"
-    if not store._alive(pid):
-        return None
-    if cmux_surface_of(pid):
-        return "cmux-message"
-    return "herdr-prompt" if session_id in herdr else None
+    """wake_route 의 방식 이름만 (전송 없음)."""
+    return wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr).transport
 
 
 def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
     """Claude 가 아닌 살아 있는 세션에 깨울 메시지가 있으면 cmux(프로세스 tty 로 surface 를 찾으면) 또는 herdr 로 알림.
-    (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외."""
+    (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외. 방식 판정은 wake_route."""
     rows = conn.execute("SELECT session_id, agent, pid, waiter_token, waiter_until, start_cwd, last_prompt_at "
                         "FROM agent_session WHERE ended_at IS NULL AND agent != 'claude'").fetchall()
+    panes = herdr
+
+    def herdr_list() -> dict[str, dict]:  # herdr agent list 는 필요할 때 한 번만
+        nonlocal panes
+        if panes is None:
+            panes = herdr_agents()
+        return panes
+
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
-        if codex_waiting(agent, waiter, until, now):
-            # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
-            pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
-            if pending and codex_queue(sid, herdr_notice(sid, len(pending), _handoffs(pending)), cwd):
+        pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
+        if not pending:
+            continue
+        route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
+        if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
+            if codex_queue(sid, herdr_notice(sid, len(pending), _handoffs(pending)), cwd):
                 with conn:
                     mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
                     stop_waiter(conn, sid)
                 results.append((sid, t("codex queue 로 전달")))
                 continue
-        if codex_busy(agent, waiter, until, prompted, now):
+            route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list, queue=False)
+        if route.transport == "codex-queue":
             # hook 이 도는 Codex 가 턴 중 (프롬프트 뒤 아직 Stop 전): cmux 알림은 Codex 에 들어가지 않는데 '전달됨' 이 되면
             # PostToolUse 주입도, 턴 끝의 codex queue 도 그 메시지를 건너뜀 → 그대로 두면 둘 중 먼저 오는 쪽이 전달
-            if any(mailbox.wake_eligible(m) for m in mailbox.pending_for(conn, sid, now)):
-                results.append((sid, t("작업 중 → 턴 끝에 codex queue 로 전달")))
+            results.append((sid, t("작업 중 → 턴 끝에 codex queue 로 전달")))
             continue
-        if not store._alive(pid):
-            continue
-        pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
-        if pending:
-            targets.append((sid, pid, pending))
-    if not targets:
-        return results
+        if route.alive:
+            targets.append((sid, route, pending))
     rest = []
-    for sid, pid, pending in targets:
-        surface = cmux_surface_of(pid)
-        if surface and cmux_message(surface, herdr_notice(sid, len(pending), _handoffs(pending))):
+    for sid, route, pending in targets:
+        if route.surface and cmux_message(route.surface, herdr_notice(sid, len(pending), _handoffs(pending))):
             mailbox.mark_delivered(conn, [m.id for m in pending], sid, "cmux-message", now)
             results.append((sid, t("cmux 로 알림 전달")))
         else:
             rest.append((sid, pending))
-    if not rest:
-        return results
-    herdr = herdr_agents() if herdr is None else herdr
     for sid, pending in rest:
-        info = herdr.get(sid)
+        info = herdr_list().get(sid)
         if not info:
             results.append((sid, t("herdr 밖 세션 → 대기")))
             continue
