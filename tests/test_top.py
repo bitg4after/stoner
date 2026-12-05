@@ -1,4 +1,5 @@
 import curses
+import json
 import os
 import time
 
@@ -1069,7 +1070,8 @@ def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, la
     app.active = 4
     events = app.sections[4].items
     assert events[0].text.startswith(change) and "Jira open" in events[0].text
-    assert events[-1].text.startswith(system) and events[-2].ref != events[-1].ref
+    # 채널(listen)에서 처리한 실행 요청 이벤트는 이제 '사용자' 로 표시 (설계 8.2)
+    assert events[-1].text.startswith(top.t("사용자")) and events[-2].ref != events[-1].ref
     assert "Hidden first sync" not in text(events)
     screen = FakeScreen(22, 48)
     app.draw(screen)
@@ -1083,13 +1085,26 @@ def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, la
     assert app.detail[2:] == ("event", source)
     app.handle(27, 22)
     assert app.selected().ref == source
-    app.handle(ord("f"), 22)
-    assert all(item.text.startswith(change) for item in app.sections[4].items)
-    app.handle(ord("f"), 22)
-    assert [item.text.startswith(system) for item in app.sections[4].items] == [True, True]
+    with conn:
+        conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, source) "
+                     "VALUES (395, NULL, 'sync_note', 'Plain system note', 'sync')")
+    app.reload()
+    app.handle(ord("f"), 22)  # 사용자
+    assert [item.text.startswith(top.t("사용자")) for item in app.sections[4].items] == [True, True]
     app.handle(10, 22)
     assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
     assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
+    app.handle(27, 22)
+    app.handle(ord("f"), 22)  # 에이전트
+    assert [item.kind for item in app.sections[4].items] == [None]
+    app.handle(ord("f"), 22)  # 변경
+    assert all(item.text.startswith(change) for item in app.sections[4].items)
+    app.handle(ord("f"), 22)  # 시스템
+    assert [item.text for item in app.sections[4].items if item.kind] and \
+        all(item.text.startswith(system) for item in app.sections[4].items)
+    assert "Plain system note" in text(app.sections[4].items)
+    app.handle(ord("f"), 22)  # 전체
+    assert app.event_filter == "all"
 
 
 @pytest.mark.parametrize(("lang", "expired", "approved", "done"), [
@@ -1268,7 +1283,7 @@ def test_f_cycles_message_audience_and_keeps_other_filters(db):
         seen.append(app.msg_audience)
         assert app.cursor[app.active] == 0
     assert seen == ["user", "agent", "all"]
-    assert app.event_filter is None and app.memo_filter == "open" and app.task_filter is None
+    assert app.event_filter == "all" and app.memo_filter == "open" and app.task_filter is None
     app.handle(ord("f"), 22)
     msgs = _message_section(app.sections)
     assert {it.ref for it in msgs.items if it.kind == "message"} == {"usr00002"}
@@ -1388,3 +1403,152 @@ def test_wide_messages_tab_shows_lineage_preview(db):
     narrow = FakeScreen(30, 80)
     app.draw(narrow)
     assert not any("#hof00009" in narrow.line(y) for y in range(30))
+
+
+# ---------- 이벤트·메모 대상자와 계보 (설계 8절) ----------
+
+EVENT_CASES = [
+    ("user_run", "listen", {"id": "r1"}, "user"),
+    ("user_run", "cli", {"id": "r1"}, "agent"),
+    ("user_run", "cli", {"id": "r1", "approved_by": "telegram:7"}, "user"),
+    ("operation_request", "cli", {"id": "o1"}, "agent"),
+    ("operation_request", "listen", {"id": "o1", "decided_by": "telegram:7"}, "user"),
+    ("approval_batch", "listen", {"batch": "b"}, "user"),
+    ("pr_merged", "sync", None, "change"),
+    ("jira_status_changed", "sync", None, "change"),
+    ("worktree_gc", "gc", None, "change"),
+    ("sync_note", "sync", None, "system"),
+    ("operation_request", "cli", "{broken", "agent"),
+]
+
+
+@pytest.mark.parametrize(("kind", "source", "payload", "expected"), EVENT_CASES)
+def test_event_audience_classes(kind, source, payload, expected):
+    raw = payload if isinstance(payload, str) or payload is None else json.dumps(payload)
+    assert top.event_audience(kind, source, raw) == expected
+
+
+def test_event_audience_sql_matches_python(db):
+    conn, _ = db
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        for i, (kind, source, payload, _) in enumerate(EVENT_CASES):
+            raw = payload if isinstance(payload, str) or payload is None else json.dumps(payload)
+            conn.execute("INSERT INTO event_log (id, ts, kind, summary, payload, source) VALUES (?, ?, ?, 's', ?, ?)",
+                         (i + 1, 100 + i, kind, raw, source))
+    for name in ("user", "agent", "change", "system"):
+        got = {r[0] for r in conn.execute(f"SELECT id FROM event_log WHERE {top.event_audience_sql(name)}")}
+        assert got == {i + 1 for i, case in enumerate(EVENT_CASES) if case[3] == name}, name
+
+
+MEMO_CASES = [  # (author, kind, from channel, expected)
+    (None, "note", False, "user"),
+    ("sess-1", "approved", False, "user"),
+    ("sess-1", "note", True, "user"),
+    ("sess-1", "note", False, "agent"),
+    ("sess-1", "pending", False, "agent"),
+]
+
+
+def _memos(conn):
+    conn.execute("DELETE FROM memo")
+    for i, (author, kind, channel, _) in enumerate(MEMO_CASES):
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind) VALUES (?, ?, ?, ?, ?)",
+                     (i + 1, f"memo {i + 1}", author, 100 + i, kind))
+        if channel:
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, memo_id, "
+                         "received_at) VALUES ('telegram', ?, 't', 'u', 'x', 'memo', ?, 0)", (f"m{i}", i + 1))
+
+
+def test_memo_audience_and_a_key_is_independent_of_state_filter(db):
+    conn, _ = db
+    with conn:
+        _memos(conn)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.on_tabs = False
+
+    def shown():
+        return {int(it.ref) for it in app.sections[app.active].items if it.kind == "memo"}
+
+    assert shown() == {1, 2, 3, 4, 5}
+    app.handle(ord("a"), 22)
+    assert app.memo_audience == "user" and shown() == {1, 2, 3}
+    assert top.t("사용자") in app.sections[app.active].title
+    app.handle(ord("a"), 22)
+    assert shown() == {4, 5}
+    app.handle(ord("f"), 22)  # 상태 거르기는 따로 돔
+    assert app.memo_filter == "done" and app.memo_audience == "agent"
+    app.handle(ord("f"), 22)
+    app.handle(ord("f"), 22)
+    app.handle(ord("a"), 22)
+    assert app.memo_audience == "all" and shown() == {1, 2, 3, 4, 5}
+    assert top.t("a 대상(전체·사용자·에이전트)") in app.keys_hint()
+
+
+def test_t_on_event_and_memo_opens_lineage(db):
+    conn, mid = db
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        conn.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest, "
+                     "created_at, expires_at, state, source_message) VALUES ('op1', 'attachment', 'sess-1', '/x', "
+                     "'telegram:1', 'd', 1, 2, 'done', ?)", (mid,))
+        conn.execute("INSERT INTO event_log (id, ts, kind, summary, payload, source) VALUES "
+                     "(1, ?, 'operation_request', 'operation #op1 requested', '{\"id\": \"op1\"}', 'cli')", (time.time(),))
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind, source) VALUES (9, '승인 메모', 'sess-1', ?, "
+                     "'approved', ?)", (time.time(), mid))
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("events"))
+    app.on_tabs = False
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "1")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "event_lineage" and app.detail[3] == "1"
+    lines = app.detail[1]
+    assert any(isinstance(line, top.Item) and line.kind == "message" and line.ref == mid for line in lines)
+    marked = next(line for line in lines if isinstance(line, top.Item) and line.kind == "event" and line.ref == "1")
+    assert "▶" in marked.text
+    app.dcursor = lines.index(marked)
+    app.handle(10, 22)
+    assert app.detail[2:] == ("event", "1")
+    app.handle(27, 22)
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.ref == mid)
+    app.handle(10, 22)
+    assert app.detail[2:] == ("message", mid)
+    app.detail = None
+    app.history = []
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "9")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "memo_lineage" and app.detail[3] == "9"
+    assert any(isinstance(line, top.Item) and line.kind == "message" and line.ref == mid for line in app.detail[1])
+    app.handle(27, 22)
+    app.open_detail("memo", "9")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "memo_lineage"
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_event_and_memo_audience_views_fit_widths(db, monkeypatch, lang, cols):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        _memos(conn)
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES "
+                     "(?, 'user_run', 'run #r1 approved by telegram:7', '{\"id\": \"r1\", \"approved_by\": \"telegram:7\"}', "
+                     "'listen')", (time.time(),))
+    app = top.App("/r", 5)
+    app.reload()
+    app.on_tabs = False
+    for meta, key in (("events", "f"), ("memos", "a")):
+        app.active = next(i for i, s in enumerate(app.sections) if s.meta.get(meta))
+        app.handle(ord(key), 22)
+        screen = FakeScreen(22, cols)
+        app.draw(screen)
+        body = "\n".join(screen.line(y) for y in range(22))
+        assert ("run #r1" if meta == "events" else "memo 1") in body
+        app.handle(ord("t"), 22)
+        app.draw(screen)
+        app.detail, app.history = None, []

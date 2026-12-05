@@ -207,6 +207,142 @@ def flatten(t: Tree) -> list[tuple[str, Node]]:
     return rows
 
 
+# ---------- 이벤트·메모 계보 (설계 8.3) ----------
+# 노드 종류 추가: event · group(같은 run/op/batch 묶음) · unit(작업) · pr · journal. 간선 추가: result 결과 · approved 승인 근거 ·
+# journal 저널이 가리킴 · unit 같은 작업 · pr. 메시지 근거는 위 tree() 를 가지로 붙여 메시지 계보와 이어짐.
+SIBLINGS = 50
+
+
+def _payload(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "null")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _json_key(key: str) -> str:
+    """깨진 payload 가 있어도 쿼리가 실패하지 않는 json_extract 식."""
+    return f"(CASE WHEN json_valid(payload) THEN json_extract(payload, '$.{key}') END)"
+
+
+def _event(conn, eid, edge: str = "") -> Node | None:
+    row = conn.execute("SELECT id, ts, work_unit_id, kind, summary, payload, source FROM event_log WHERE id = ?",
+                       (eid,)).fetchone()
+    if not row:
+        return None
+    return Node("event", str(row[0]), edge, info={"ts": row[1], "unit": row[2], "kind": row[3], "summary": row[4],
+                                                    "payload": _payload(row[5]), "source": row[6]})
+
+
+def _events_where(conn, sql: str, params: tuple, edge: str = "") -> list[Node]:
+    rows = conn.execute(f"SELECT id FROM event_log WHERE {sql} ORDER BY ts, id LIMIT {SIBLINGS}", params).fetchall()
+    return [n for (eid,) in rows if (n := _event(conn, eid, edge))]
+
+
+def _message_branch(conn, mid: str, edge: str) -> Node | None:
+    """메시지 mid 가 든 메시지 계보를 가지 하나로 (출처 노드는 첫 자식)."""
+    t = tree(conn, mid)
+    if not t:
+        return None
+    t.root.edge = edge
+    if t.origin:
+        t.root.children.insert(0, t.origin)
+    return t.root
+
+
+def _message_node(conn, mid: str | None, edge: str) -> Node | None:
+    return Node("message", mid, edge, info=_info(conn, "message", mid)) if mid and _message(conn, mid) else None
+
+
+def _count(root: Node) -> int:
+    return 1 + sum(_count(c) for c in root.children)
+
+
+def event_tree(conn, eid) -> Tree | None:
+    """이벤트 하나의 계보. 실행 요청·작업 요청은 같은 ID 이벤트 묶음 + 근거 메시지·결과, 승인 묶음은 묶음 + 항목별 결과,
+    작업 단위가 있는 이벤트는 작업 → handoff·PR·같은 작업 이벤트(14일). 그 밖은 이벤트 하나. payload 가 깨져도 노드는 보임."""
+    ev = _event(conn, eid)
+    if not ev:
+        return None
+    kind, p = ev.info["kind"], ev.info["payload"]
+    if kind in ("user_run", "operation_request") and isinstance(p.get("id"), str):
+        head = Node("group", f"{kind}:{p['id']}", info={"kind": kind, "id": p["id"]})
+        head.children = _events_where(conn, f"kind = ? AND {_json_key('id')} = ?", (kind, p["id"]))
+        if kind == "operation_request":
+            row = conn.execute("SELECT requester, source_message, result_ref FROM operation_request WHERE id = ?",
+                               (p["id"],)).fetchone()
+            if row:
+                head.info["requester"] = row[0]
+                if row[1] and (branch := _message_branch(conn, row[1].removeprefix("#"), "ref")):
+                    head.children.append(branch)
+                if node := _message_node(conn, (row[2] or "").removeprefix("#"), "result"):
+                    head.children.append(node)
+        else:
+            row = conn.execute("SELECT requester FROM user_run WHERE id = ?", (p["id"],)).fetchone()
+            if row:
+                head.info["requester"] = row[0]
+        return Tree(head, None, _count(head), 0)
+    if kind == "approval_batch" and isinstance(p.get("batch"), str):
+        head = Node("group", f"approval_batch:{p['batch']}", info={"kind": kind, "id": p["batch"]})
+        head.children = _events_where(conn, f"kind = 'approval_batch' AND {_json_key('batch')} = ?", (p["batch"],))
+        for item in head.children:
+            ref = item.info["payload"].get("ref")
+            if isinstance(ref, str):
+                item.children = _events_where(
+                    conn, f"kind IN ('user_run', 'operation_request') AND {_json_key('id')} = ?", (ref,), "result")[:1]
+        return Tree(head, None, _count(head), 0)
+    if unit := ev.info["unit"]:
+        head = Node("unit", unit)
+        seen = set()
+        for (source,) in conn.execute("SELECT source FROM work_tag WHERE work_unit_id = ? AND source LIKE 'msg:%' "
+                                      "ORDER BY created_at", (unit,)):
+            mid = source.removeprefix("msg:")
+            if mid not in seen and (node := _message_node(conn, mid, "unit")):
+                seen.add(mid)
+                head.children.append(node)
+        for url, number, state in conn.execute("SELECT url, number, state FROM pull_request WHERE work_unit_id = ? "
+                                               "ORDER BY first_seen_at", (unit,)):
+            head.children.append(Node("pr", url, "pr", info={"number": number, "state": state}))
+        ts = ev.info["ts"]
+        head.children += _events_where(conn, "work_unit_id = ? AND ts BETWEEN ? AND ? AND source != 'backfill'",
+                                       (unit, ts - WINDOW, ts + WINDOW))
+        return Tree(head, None, _count(head), 0)
+    return Tree(ev, None, 1, 0)
+
+
+def memo_node(conn, memo_id, edge: str) -> Node | None:
+    info = _info(conn, "memo", str(memo_id))
+    return Node("memo", str(memo_id), edge, info=info) if info else None
+
+
+def memo_tree(conn, memo_id) -> Tree | None:
+    """메모 하나의 계보: 출처(채널 글이 메모로 감) · 승인 근거 메시지의 계보 · 이 메모를 가리키는 저널 · 같은 작업의 메모·이벤트."""
+    row = conn.execute("SELECT id, body, author, work_unit_id, created_at, done_at, source FROM memo WHERE id = ?",
+                       (memo_id,)).fetchone()
+    if not row:
+        return None
+    mid, body, author, unit, created, done, source = row
+    head = Node("memo", str(mid), info={"body": body, "author": author, "created_at": created, "done": done is not None})
+    origin = None
+    if src := conn.execute("SELECT channel, external_id, text, received_at, forwarded FROM inbound WHERE memo_id = ? "
+                           "ORDER BY received_at LIMIT 1", (mid,)).fetchone():
+        origin = Node("inbound", f"{src[0]}:{src[1]}", info={"channel": src[0], "text": src[2], "created_at": src[3],
+                                                            "forwarded": bool(src[4])})
+    if source and (branch := _message_branch(conn, source.removeprefix("#"), "approved")):
+        head.children.append(branch)
+    for jid, kind, summary, status in conn.execute(
+            "SELECT id, kind, summary, status FROM journal_entry WHERE source = ? ORDER BY created_at", (f"memo:{mid}",)):
+        head.children.append(Node("journal", str(jid), "journal", info={"kind": kind, "summary": summary, "status": status}))
+    if unit:
+        for (other,) in conn.execute(f"SELECT id FROM memo WHERE work_unit_id = ? AND id != ? ORDER BY created_at "
+                                     f"LIMIT {SIBLINGS}", (unit, mid)):
+            if node := memo_node(conn, other, "unit"):
+                head.children.append(node)
+        head.children += _events_where(conn, "work_unit_id = ? AND source != 'backfill'", (unit,), "unit")
+    return Tree(head, origin, _count(head), 0)
+
+
 def related(conn, mid: str) -> list[tuple]:
     """이 메시지에 대한 답장(reply_to)과 이 메시지를 ref 로 단 메시지 한 단계 (stoner log --msg).
     (id, kind, state, sender, to_type, to_value, created_at, reply_to) 시각순."""

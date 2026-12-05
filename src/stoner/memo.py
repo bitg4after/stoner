@@ -215,8 +215,9 @@ def add(conn, body: str, now: float | None = None, author: str | None = None, ti
 
 def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
          query: str | None = None, limit: int = 100, kind: str | None = None, *,
-         done_only: bool = False, literal_query: bool = False) -> list[Memo]:
-    where, params = [], []
+         done_only: bool = False, literal_query: bool = False, where_sql: str | None = None) -> list[Memo]:
+    """where_sql: 호출 쪽이 정한 고정 조건 (값을 넣지 않는 SQL 조각, 예: top 의 대상자 거르기). LIMIT 전에 걸림."""
+    where, params = ([where_sql] if where_sql else []), []
     if done_only:
         where.append("done_at IS NOT NULL")
     elif not include_done:

@@ -139,3 +139,99 @@ def test_related_matches_previous_trail_query(conn):
     msg(conn, "ref00002", refs=["base0001"], at=4)
     msg(conn, "oth00001", at=5)
     assert [r[0] for r in lineage.related(conn, "base0001")] == ["rep00001", "ref00001", "ref00002"]
+
+
+# ---------- 이벤트·메모 계보 (설계 8.3) ----------
+
+def event(conn, eid, kind, *, unit=None, payload=None, source="listen", summary="s", at=1000.0):
+    conn.execute("DELETE FROM event_log WHERE kind LIKE 'health.v1.%'")  # connect 가 남기는 관측 행 (ID 가 겹침)
+    conn.execute("INSERT INTO event_log (id, ts, work_unit_id, kind, summary, payload, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (eid, at, unit, kind, summary, payload if isinstance(payload, str) or payload is None
+                  else json.dumps(payload), source))
+
+
+def ids(tree):
+    return [(prefix, node.kind, node.id, node.edge) for prefix, node in lineage.flatten(tree)]
+
+
+def test_operation_request_event_tree_joins_message_lineage(conn):
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", body="pdf 보내줘", at=10)
+    inbound(conn, "100", "req00001", text="pdf 보내줘", at=10)
+    msg(conn, "res00001", sender="disp", to_type="channel", to_value="telegram", at=40)
+    conn.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest, "
+                 "created_at, expires_at, state, source_message, result_ref) VALUES ('op1', 'attachment', 'sess-w', "
+                 "'/x.pdf', 'telegram:1', 'd', 20, 620, 'done', 'req00001', 'res00001')")
+    event(conn, 1, "operation_request", payload={"id": "op1"}, source="cli", at=20)
+    event(conn, 2, "operation_request", payload={"id": "op1", "decided_by": "telegram:7"}, at=30)
+    event(conn, 3, "operation_request", payload={"id": "op2"}, source="cli", at=35)
+    t = lineage.event_tree(conn, 2)
+    assert t.root.kind == "group" and t.root.id == "operation_request:op1"
+    got = ids(t)
+    assert ("├", "event", "1", "") in got and ("├", "event", "2", "") in got
+    assert any(k == "message" and i == "req00001" and e == "ref" for _, k, i, e in got)
+    assert any(k == "message" and i == "res00001" and e == "result" for _, k, i, e in got)
+    assert t.origin is None and any(k == "inbound" for _, k, _, _ in got)  # 채널 원문은 근거 가지 안에
+    assert all(i != "3" for _, _, i, _ in got)
+
+
+def test_user_run_events_group_by_id(conn):
+    event(conn, 1, "user_run", payload={"id": "r1"}, source="cli", at=1)
+    event(conn, 2, "user_run", payload={"id": "r1", "approved_by": "telegram:7"}, at=2)
+    event(conn, 3, "user_run", payload={"id": "r1"}, at=3)
+    event(conn, 4, "user_run", payload={"id": "r2"}, at=4)
+    t = lineage.event_tree(conn, 3)
+    assert [i for _, k, i, _ in ids(t) if k == "event"] == ["1", "2", "3"]
+
+
+def test_approval_batch_links_items(conn):
+    event(conn, 1, "user_run", payload={"id": "r1"}, source="cli", at=1)
+    event(conn, 2, "approval_batch", payload={"batch": "b1", "kind": "run", "ref": "r1", "approved_by": "telegram:7"}, at=2)
+    t = lineage.event_tree(conn, 2)
+    got = ids(t)
+    assert t.root.id == "approval_batch:b1"
+    assert any(k == "event" and i == "1" and e == "result" for _, k, i, e in got)
+
+
+def test_work_change_event_tree_shows_unit_handoffs_prs_and_siblings(conn):
+    msg(conn, "hof00001", sender="disp", kind="handoff", at=5)
+    conn.execute("INSERT INTO work_tag (work_unit_id, tag, source, created_at) VALUES ('DP-1', 'stoner', 'msg:hof00001', 5)")
+    conn.execute("INSERT INTO work_tag (work_unit_id, tag, source, created_at) VALUES ('DP-1', 'pr-7', 'msg:hof00001', 5)")
+    conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                 "VALUES ('https://gh/pr/7', 'r', 7, 'h', 'main', 'MERGED', 'DP-1', 1, 2)")
+    event(conn, 1, "pr_opened", unit="DP-1", source="sync", at=10)
+    event(conn, 2, "pr_merged", unit="DP-1", source="sync", at=20)
+    event(conn, 3, "pr_merged", unit="DP-2", source="sync", at=20)
+    t = lineage.event_tree(conn, 2)
+    got = ids(t)
+    assert t.root.kind == "unit" and t.root.id == "DP-1"
+    assert [i for _, k, i, _ in got if k == "message"] == ["hof00001"]  # 태그 둘이어도 handoff 는 한 번
+    assert [i for _, k, i, _ in got if k == "pr"] == ["https://gh/pr/7"]
+    assert [i for _, k, i, _ in got if k == "event"] == ["1", "2"]
+
+
+def test_event_with_broken_payload_still_has_tree(conn):
+    event(conn, 1, "operation_request", payload="{not json", at=1)
+    t = lineage.event_tree(conn, 1)
+    assert [(k, i) for _, k, i, _ in ids(t)] == [("event", "1")]
+    assert lineage.event_tree(conn, 999) is None
+
+
+def test_memo_tree_links_source_inbound_journal_and_siblings(conn):
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", at=10)
+    inbound(conn, "100", "req00001", text="머지 승인", at=10)
+    conn.execute("INSERT INTO memo (id, body, author, work_unit_id, created_at, kind, source) "
+                 "VALUES (5, '[APPROVED] 머지', 'disp', 'DP-1', 20, 'approved', 'req00001')")
+    conn.execute("INSERT INTO memo (id, body, work_unit_id, created_at) VALUES (6, '같은 작업 메모', 'DP-1', 30)")
+    conn.execute("INSERT INTO memo (id, body, created_at) VALUES (7, '채널에서 온 메모', 40)")
+    inbound(conn, "101", None, memo_id=7, text="나중에 볼 것", at=40)
+    conn.execute("INSERT INTO journal_entry (kind, source, summary, status, created_at) "
+                 "VALUES ('decision', 'memo:5', '머지는 사용자가', 'reviewed', 50)")
+    t = lineage.memo_tree(conn, 5)
+    got = ids(t)
+    assert t.root.kind == "memo" and t.root.id == "5"
+    assert any(k == "message" and i == "req00001" and e == "approved" for _, k, i, e in got)
+    assert any(k == "journal" and e == "journal" for _, k, _, e in got)
+    assert any(k == "memo" and i == "6" for _, k, i, _ in got)
+    t7 = lineage.memo_tree(conn, 7)
+    assert t7.origin is not None and t7.origin.info["text"] == "나중에 볼 것"
+    assert lineage.memo_tree(conn, 99) is None
