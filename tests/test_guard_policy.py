@@ -529,8 +529,6 @@ def test_python_protects_db_paths_without_the_keyword(sandbox, command):
     assert _verdict("plain", command, str(work)) == guard.ASK
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Rust prefilter 격차: 'stoner' 낱말·설치 경로 글자가 없으면 넘기지 않음 (Rust 를 고치는 PR 에서 표시 제거)")
 @pytest.mark.parametrize("command", SENSITIVE_SHAPES)
 def test_native_delegates_every_python_ask_or_deny(native, command):
     """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Python 이 ask·deny 를 낼 수 있으면 Rust 가 넘겨야 함 (더 넘기는 것은 괜찮음).

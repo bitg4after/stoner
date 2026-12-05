@@ -234,24 +234,117 @@ def catch_up(conn: sqlite3.Connection, kind: str, ids, now: float) -> int:
 def sync(conn: sqlite3.Connection, now: float, kind: str | None = None, ids=None, origin: str = "sync") -> int:
     """Project every source row (or one kind, or these IDs). Idempotent: unchanged rows append nothing.
     Commit is the caller's. Never deletes a ledger row, so history survives the source's own clean-up.
-    Codex items have no source table: only an open one past its deadline is closed as expired."""
-    n = sum(_apply(conn, item, now, origin) for item in _source_items(conn, kind, ids))
+    Codex items have no source table: only an open one past its deadline is closed as expired.
+    origin 'import' (the upgrade) stays 'import' only for a source with no ledger rows yet. For a source already in
+    the ledger, a later import (any schema change reruns it) can only fill writes the dual-write missed, so those
+    transitions are marked 'sync' and count in the M2c missing-event rate instead of reopening the gate."""
+    seeded = set()
+    if origin == "import":
+        seeded = {k for k, in conn.execute("SELECT DISTINCT source_kind FROM approval")}
+
+    def mark(k: str) -> str:
+        return "sync" if k in seeded else origin
+
+    n = sum(_apply(conn, item, now, mark(item["source_kind"])) for item in _source_items(conn, kind, ids))
     if kind in (None, CODEX):
-        n += _expire_codex(conn, now, origin, ids)
+        if origin == "import":  # the same rule as listen's reconcile: grace, and never a live producer's card
+            n += _expire_codex(conn, now - CODEX_GRACE, mark(CODEX), ids, spare=live_producers(conn))
+        else:
+            n += _expire_codex(conn, now, mark(CODEX), ids)
     return n
+
+
+# Sources with a listen-side catch-up (remote.flush for remote, reconcile for the rest). Only for these can the
+# missing-event rate rise above 0; any other source reports "not measured" and cannot switch to the ledger.
+CATCH_UP_KINDS = (RUN, REMOTE, OPERATION, CODEX)
+# A live codex producer publishes its own expiry at the deadline; listen closes an orphan only this much later.
+CODEX_GRACE = 120.0
+# Run and S9 rows a catch-up pass re-projects: anything created within this window (open ones are newer still).
+CATCH_UP_WINDOW = 7 * 86400
+
+
+def reconcile(conn: sqlite3.Connection, now: float) -> int:
+    """Listen's catch-up pass for run, S9 and codex (remote has its own in remote.flush). Each part is guarded and
+    only appends what the dual-write missed, marked 'sync'. Commit is the caller's. Returns transitions appended."""
+    n = 0
+    for kind, table in ((RUN, "user_run"), (OPERATION, "operation_request")):
+        try:  # a failed read skips only this source, never the others
+            ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} WHERE created_at > ?",
+                                              (now - CATCH_UP_WINDOW,))]
+        except sqlite3.Error:
+            continue
+        if ids:  # recent rows only (a few hundred at most), well under SQLite's bound-variable limit
+            n += catch_up(conn, kind, ids, now)
+    n += _guarded(conn, "approval_catch_up_codex",
+                  lambda: _expire_codex(conn, now - CODEX_GRACE, "sync", spare=live_producers(conn, prune=True)))
+    return n
+
+
+# ---------- codex producer liveness (#143 review) ----------
+# A running bridge registers its instance (the prefix of its source IDs) with its pid and removes it after close().
+# A catch-up never closes a card whose producer is still running: after Mac sleep the bridge closes its own cards at
+# the wall deadline (codex_telegram.Approvals._expired), and an orphan is only a card whose producer is gone.
+# Display only: liveness decides whether the ledger shows a card as expired, never whether anything is allowed.
+PRODUCER_KEY = "codex_producer:"
+
+
+def register_producer(conn: sqlite3.Connection, instance: str, pid: int) -> None:
+    conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (PRODUCER_KEY + instance, str(pid)))
+
+
+def unregister_producer(conn: sqlite3.Connection, instance: str) -> None:
+    conn.execute("DELETE FROM setting WHERE key = ?", (PRODUCER_KEY + instance,))
+
+
+def _pid_alive(pid: int) -> bool:
+    import os
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # exists, owned by someone else
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def producer_alive(conn: sqlite3.Connection, instance: str) -> bool:
+    return instance in live_producers(conn)
+
+
+def live_producers(conn: sqlite3.Connection, prune: bool = False) -> set[str]:
+    """Instances whose registered process is still running. prune: drop the registrations of dead ones."""
+    live, dead = set(), []
+    for key, value in conn.execute("SELECT key, value FROM setting WHERE key LIKE ?", (PRODUCER_KEY + "%",)):
+        instance = key[len(PRODUCER_KEY):]
+        try:
+            alive = _pid_alive(int(value))
+        except (TypeError, ValueError):
+            alive = False
+        (live.add(instance) if alive else dead.append(key))
+    if prune:
+        conn.executemany("DELETE FROM setting WHERE key = ?", [(k,) for k in dead])
+    return live
 
 
 _OPEN = (REQUESTED, PRESENTED)
 
 
-def _expire_codex(conn, now: float, origin: str, ids=None) -> int:
-    """A producer that died without close() leaves open codex items. Past the deadline no answer can arrive."""
+def _expire_codex(conn, now: float, origin: str, ids=None, spare=frozenset()) -> int:
+    """A producer that died without close() leaves open codex items. Past the deadline no answer can arrive.
+    spare: producer instances still running; their cards are theirs to close."""
     rows = conn.execute("SELECT id, source_id, expires_at FROM approval WHERE source_kind = ? AND state IN (?, ?) "
                         "AND expires_at IS NOT NULL AND expires_at <= ?", (CODEX, *_OPEN, now)).fetchall()
     wanted = None if ids is None else {str(i) for i in ids}
     n = 0
     for approval_id, source_id, expires in rows:
         if wanted is not None and source_id not in wanted:
+            continue
+        if source_id.split(":", 1)[0] in spare:
             continue
         conn.execute("UPDATE approval SET state = ? WHERE id = ?", (EXPIRED, approval_id))
         conn.execute("INSERT OR IGNORE INTO approval_transition (approval_id, source_event_id, state, at) "
@@ -332,8 +425,9 @@ _EN = {"승인 원장 비어 있음": "approval ledger is empty",
        "이중 기록이 놓쳐 sync 가 메운 전이 {n}건:": "{n} transitions the dual-write missed and a sync filled in:",
        "{kind}: {mode} 표시로 바꿈": "{kind}: now shown from {mode}",
        "{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
-       "누락률 {rate:.0%}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
-       "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate:.0%}). Nothing was fixed",
+       "누락률 {rate}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
+       "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate}). Nothing was fixed",
+       "측정 안 됨": "not measured",
        "표시 소스": "presentation", "열린 승인 없음": "no open approvals"}
 
 
@@ -369,8 +463,10 @@ def _aged_out(kind: str, state: str | None, created, now: float) -> bool:
 
 def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, dict]:
     """Per source: counts, state mismatches and the missing-event rate (docs/design/m2.md, Migration).
-    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions.
-    ready: no count difference, no state mismatch and a rate of 0. Reads only."""
+    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions (later
+    imports into a seeded ledger count too, see sync). measured: the source has a catch-up (CATCH_UP_KINDS);
+    without one the rate could never rise, so it is None and the source is not ready.
+    ready: measured, no count difference, no state mismatch and a rate of 0. Reads only."""
     now = time.time() if now is None else now
     diff = mismatches(conn, now)
     caught = {}
@@ -384,15 +480,16 @@ def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, 
                   if not _aged_out(kind, r[0], r[1], now)]
         mine = [m for m in diff if m["source_kind"] == kind]
         total = totals.get(kind, 0)
-        rate = caught.get(kind, 0) / total if total else 0.0
+        measured = kind in CATCH_UP_KINDS
+        rate = (caught.get(kind, 0) / total if total else 0.0) if measured else None
         has_source = kind != CODEX  # codex items have no legacy table: only the rate applies
         entry = {"source_count": len(_source_items(conn, kind)) if has_source else None,
                  "ledger_count": len(ledger),
                  "state_mismatches": sum(1 for m in mine if m["ledger_state"] and m["source_state"]),
                  "missing_in_ledger": sum(1 for m in mine if not m["ledger_state"]),
                  "missing_in_source": sum(1 for m in mine if not m["source_state"]),
-                 "missing_event_rate": rate}
-        entry["ready"] = not mine and rate == 0
+                 "missing_event_rate": rate, "measured": measured}
+        entry["ready"] = measured and not mine and rate == 0
         out[kind] = entry
     return out
 
@@ -508,7 +605,7 @@ def source_main(kind: str, new_mode: str) -> int:
         print(t("{kind}: {mode} 표시로 바꿈", kind=kind, mode=new_mode))
         return 0
     print(t("{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
-            "누락률 {rate:.0%}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
+            "누락률 {rate}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
             is not None else "-", ledger=report["ledger_count"], states=report["state_mismatches"],
-            rate=report["missing_event_rate"]))
+            rate=t("측정 안 됨") if report["missing_event_rate"] is None else f"{report['missing_event_rate']:.0%}"))
     return 1

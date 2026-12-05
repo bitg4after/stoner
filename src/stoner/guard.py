@@ -708,8 +708,10 @@ def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:
 
 
 def _mentions_stoner(tool_input: dict, cwd) -> bool:
-    """Rust hook(native/src/bin/hook.rs pre_tool_use)이 Python 으로 넘기는 호출과 같은 조건. 그 밖의 명령은 Rust 가 판정 없이
-    끝내므로 Python 대체 경로에서도 판정하지 않음 (두 경로가 같은 결과를 내게, tests/test_hook_contract.py)."""
+    """읽기 전용 빠른 허용(fast_read)의 조건: 도구 입력·cwd 글자에 stoner·데이터 폴더가 적힌 호출.
+    Rust hook(native/src/bin/hook.rs pre_tool_use)은 이 밖에 링크·상대 경로를 풀면 데이터 폴더인 호출도 넘기지만(self_protect
+    판정용), 그런 호출은 여기서 걸러져 빠른 허용을 받지 않음 → 두 경로가 같은 결과 (tests/test_hook_contract.py,
+    tests/test_native_guard_paths.py)."""
     seen = json.dumps(tool_input, ensure_ascii=False) + (cwd if isinstance(cwd, str) else "")
     return "stoner" in seen or any(str(p) in seen for p in (store.stoner_home(), store.data_dir(), store.db_path()))
 

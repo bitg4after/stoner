@@ -1300,7 +1300,8 @@ def pending(conn, now: float) -> str:
     from stoner import approval
     # M2c: with the remote source shown from the ledger, the open asks are listed from its rows in inbox order (the
     # same as the task board). Buttons are still checked against remote_ask (answer_button) and the reissue below
-    # still runs from the source rows; only the per-ask "queued" listing moves to the ledger lines.
+    # still runs from the source rows; only the per-ask "queued" listing moves to the ledger lines. A 'sent' ask whose
+    # button expired therefore shows twice on purpose: its ledger line and the "new button sent" note below.
     ledger = approval.mode(conn, approval.REMOTE) == approval.LEDGER
     if ledger:
         lines += [approval.line(i, _name(conn, i["requested_by"]) if i.get("requested_by") else None)
