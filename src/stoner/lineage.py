@@ -1,0 +1,219 @@
+"""메시지 계보 (docs/design/tui-audience-lineage.md 3절): 원 요청 → 근거(ref)·답장·채널 답장·경유로 이어진 메시지 트리.
+
+DB 만 읽고 스키마는 안 바꿈. 이어 주는 필드:
+- 답장: message.reply_to → message.id
+- 근거: message.refs 의 "#<id>" → message.id 또는 terminal_prompt.id (dispatcher 터미널 입력)
+- 채널 원문: inbound.message_id → message.id (사용자가 채널로 보낸 글)
+- 채널 안 답장: inbound.reply_to_ext = outbound.external_id (같은 채널) → 사용자가 stoner 글에 답장한 것
+- 메모로 감: inbound.memo_id → memo.id
+- 경유(약함): role:dispatcher 본문 머리줄 "[경유 요청 → … · 답장 #<id>]" 의 #<id>
+할 일 배정(assignment)의 task·epoch 는 handoff 노드의 꼬리표로만 붙임.
+트리는 선택한 메시지에서 위로 뿌리를 찾고(깊이 MAX_DEPTH), 뿌리에서 아래로 펼침(노드 MAX_NODES, 뿌리부터 WINDOW 안)."""
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, field
+
+from stoner import mailbox
+
+MAX_DEPTH = 20
+MAX_NODES = 200
+WINDOW = 14 * 86400
+_RELAY = re.compile(r"\[(?:경유 요청|relay request) → [^\]\n]*?· (?:답장|reply) #([0-9A-Za-z]{4,})\]")
+
+# 간선 종류: 뿌리 "" · reply 답장 · ref 근거 · chan 채널 안 답장 · relay 경유(약함) · memo 메모로 감
+EDGES = ("", "reply", "ref", "chan", "relay", "memo")
+
+
+@dataclass
+class Node:
+    kind: str                 # message | inbound | terminal | memo
+    id: str
+    edge: str = ""
+    weak: bool = False
+    info: dict = field(default_factory=dict)
+    children: list["Node"] = field(default_factory=list)
+
+
+def _ids(refs: str | None) -> list[str]:
+    try:
+        raw = json.loads(refs or "[]")
+    except ValueError:
+        return []
+    return [r.removeprefix("#") for r in raw if isinstance(r, str) and r.startswith("#")]
+
+
+def relay_parent(body: str) -> str | None:
+    """경유 요청 머리줄이 가리키는 답장 대상 ID (본문 글이라 약한 간선)."""
+    m = _RELAY.match(body or "")
+    return m.group(1) if m else None
+
+
+def _message(conn, mid: str) -> dict | None:
+    row = conn.execute("SELECT id, kind, state, sender, to_type, to_value, subject, body, refs, reply_to, created_at "
+                       "FROM message WHERE id = ?", (mid,)).fetchone()
+    if not row:
+        return None
+    keys = ("id", "kind", "state", "sender", "to_type", "to_value", "subject", "body", "refs", "reply_to", "created_at")
+    return dict(zip(keys, row))
+
+
+def parent(conn, mid: str) -> tuple[str, str, bool] | None:
+    """위로 한 단계: (간선, 부모 메시지 ID, 약함). 답장 → 근거 메시지 → 채널 안 답장 → 경유 순으로 첫 번째."""
+    m = _message(conn, mid)
+    if not m:
+        return None
+    if m["reply_to"] and _message(conn, m["reply_to"]):
+        return "reply", m["reply_to"], False
+    for ref in _ids(m["refs"]):
+        if _message(conn, ref):
+            return "ref", ref, False
+    row = conn.execute("SELECT o.message_id FROM inbound i JOIN outbound o ON o.channel = i.channel "
+                       "AND o.external_id = i.reply_to_ext WHERE i.message_id = ? AND i.reply_to_ext IS NOT NULL",
+                       (mid,)).fetchone()
+    if row and row[0] != mid:
+        return "chan", row[0], False
+    if m["to_type"] == "role" and (rid := relay_parent(m["body"])) and _message(conn, rid):
+        return "relay", rid, True
+    return None
+
+
+def root(conn, mid: str) -> str:
+    """위로 따라가 더 갈 곳이 없는 메시지. 순환·깊이 상한에서 멈춤."""
+    seen, cur = {mid}, mid
+    for _ in range(MAX_DEPTH):
+        up = parent(conn, cur)
+        if not up or up[1] in seen:
+            break
+        cur = up[1]
+        seen.add(cur)
+    return cur
+
+
+def children(conn, mid: str, since: float, until: float) -> list[tuple[str, str, str, bool]]:
+    """아래로 한 단계: (간선, 노드 종류, ID, 약함) 시각순. 근거(refs)는 전체 훑기라 since~until 로 범위를 좁힘."""
+    out: list[tuple[float, str, str, str, bool]] = []
+    for cid, ts in conn.execute("SELECT id, created_at FROM message WHERE reply_to = ? AND id != ?", (mid, mid)):
+        out.append((ts, "reply", "message", cid, False))
+    for cid, ts, refs in conn.execute(
+            "SELECT id, created_at, refs FROM message WHERE created_at BETWEEN ? AND ? AND refs LIKE ? "
+            "AND (reply_to IS NULL OR reply_to != ?)", (since, until, f'%"#{mid}"%', mid)):
+        if mid in _ids(refs):
+            out.append((ts, "ref", "message", cid, False))
+    for cid, ts in conn.execute(
+            "SELECT i.message_id, i.received_at FROM outbound o JOIN inbound i ON i.channel = o.channel "
+            "AND i.reply_to_ext = o.external_id WHERE o.message_id = ? AND i.message_id IS NOT NULL", (mid,)):
+        out.append((ts, "chan", "message", cid, False))
+    for memo_id, ts in conn.execute(
+            "SELECT memo_id, received_at FROM inbound WHERE message_id = ? AND memo_id IS NOT NULL", (mid,)):
+        out.append((ts, "memo", "memo", str(memo_id), False))
+    for cid, ts, body in conn.execute(
+            "SELECT id, created_at, body FROM message WHERE to_type = 'role' AND created_at BETWEEN ? AND ? "
+            "AND body LIKE ?", (since, until, f"%#{mid}]%")):
+        if relay_parent(body) == mid:
+            out.append((ts, "relay", "message", cid, True))
+    seen, rows = set(), []
+    for ts, edge, kind, cid, weak in sorted(out, key=lambda r: (r[0], r[3])):
+        if (kind, cid) not in seen:
+            seen.add((kind, cid))
+            rows.append((edge, kind, cid, weak))
+    return rows
+
+
+def _info(conn, kind: str, nid: str) -> dict:
+    if kind == "message":
+        info = _message(conn, nid) or {}
+        try:
+            row = conn.execute("SELECT task_id, epoch FROM assignment WHERE handoff_id = ?", (nid,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row:
+            info["task"], info["epoch"] = row
+        sent = conn.execute("SELECT status FROM outbound WHERE message_id = ?", (nid,)).fetchone()
+        info["sent"] = sent[0] if sent else None
+        acks = conn.execute("SELECT COUNT(*), COUNT(acked_at) FROM delivery WHERE message_id = ?", (nid,)).fetchone()
+        info["delivered"], info["acked"] = acks
+        return info
+    if kind == "memo":
+        row = conn.execute("SELECT body, created_at, done_at FROM memo WHERE id = ?", (nid,)).fetchone()
+        return {"body": row[0], "created_at": row[1], "done": row[2] is not None} if row else {}
+    return {}
+
+
+def origin(conn, mid: str) -> Node | None:
+    """뿌리 메시지의 출처 노드: 채널 원문(inbound) 또는 dispatcher 터미널 입력(근거 refs 의 terminal_prompt)."""
+    row = conn.execute("SELECT channel, external_id, text, received_at, forwarded FROM inbound WHERE message_id = ? "
+                       "ORDER BY received_at LIMIT 1", (mid,)).fetchone()
+    if row:
+        return Node("inbound", f"{row[0]}:{row[1]}", info={"channel": row[0], "text": row[2], "created_at": row[3],
+                                                            "forwarded": bool(row[4])})
+    m = _message(conn, mid)
+    for ref in _ids(m["refs"] if m else None):
+        try:
+            prompt = conn.execute("SELECT text, at FROM terminal_prompt WHERE id = ?", (ref,)).fetchone()
+        except sqlite3.OperationalError:
+            prompt = None
+        if prompt:
+            return Node("terminal", ref, edge="ref", info={"text": prompt[0], "created_at": prompt[1]})
+    return None
+
+
+@dataclass
+class Tree:
+    root: Node
+    origin: Node | None
+    count: int
+    more: int
+
+
+def tree(conn, mid: str, max_nodes: int = MAX_NODES) -> Tree | None:
+    """mid 가 든 계보 트리. mid 가 없으면 None. 노드가 max_nodes 를 넘으면 나머지는 more 로 셈."""
+    if not _message(conn, mid):
+        return None
+    top = root(conn, mid)
+    base = _message(conn, top)["created_at"]
+    since, until = base, base + WINDOW
+    head = Node("message", top, info=_info(conn, "message", top))
+    seen, queue, count, more = {("message", top)}, [head], 1, 0
+    while queue:  # 너비 우선: 가까운 줄부터 상한 안에 담음
+        node = queue.pop(0)
+        if node.kind != "message":
+            continue
+        for edge, kind, cid, weak in children(conn, node.id, since, until):
+            if (kind, cid) in seen:
+                continue
+            seen.add((kind, cid))
+            if count >= max_nodes:
+                more += 1
+                continue
+            child = Node(kind, cid, edge, weak, _info(conn, kind, cid))
+            node.children.append(child)
+            queue.append(child)
+            count += 1
+    return Tree(head, origin(conn, top), count, more)
+
+
+def flatten(t: Tree) -> list[tuple[str, Node]]:
+    """(줄 앞 가지 그림, 노드) 목록. 뿌리는 가지 없이, 자식은 ├ └ │ 로."""
+    rows: list[tuple[str, Node]] = [("", t.root)]
+
+    def walk(node: Node, prefix: str) -> None:
+        for i, child in enumerate(node.children):
+            last = i == len(node.children) - 1
+            rows.append((prefix + ("└" if last else "├"), child))
+            walk(child, prefix + ("  " if last else "│ "))
+
+    walk(t.root, "")
+    return rows
+
+
+def related(conn, mid: str) -> list[tuple]:
+    """이 메시지에 대한 답장(reply_to)과 이 메시지를 ref 로 단 메시지 한 단계 (stoner log --msg).
+    (id, kind, state, sender, to_type, to_value, created_at, reply_to) 시각순."""
+    return conn.execute("SELECT id, kind, state, sender, to_type, to_value, created_at, reply_to FROM message "
+                        "WHERE reply_to = ?1 OR refs LIKE '%\"#' || ?1 || '\"%' OR refs LIKE '%\"' || ?1 || '\"%' "
+                        "ORDER BY created_at", (mid,)).fetchall()
+
+
+def who(sender: str) -> str:
+    return sender if sender.startswith(mailbox.EXTERNAL_PREFIX) else sender[:8]
