@@ -1,0 +1,66 @@
+"""#143 review follow-up: a codex producer is alive only if its pid runs *and* started when it registered.
+
+Temporary stores only (conftest isolation). `ps` is read for this test process's own start time.
+"""
+import json
+import os
+import time
+
+from stoner import agents, approval, codex_telegram, store
+from tests.test_approval_gate_integrity import caught, codex_offer
+from tests.test_approval_read_model import NOW
+
+
+def my_start() -> float:
+    return agents._start_times([os.getpid()])[os.getpid()]
+
+
+def test_a_reused_pid_does_not_keep_a_dead_producers_card_open(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    try:
+        with conn:
+            # "reused": the registered pid now belongs to another process (this one) that started at another time
+            approval.register_producer(conn, "reused", os.getpid(), start=my_start() - 86400)
+            approval.register_producer(conn, "same", os.getpid(), start=my_start())
+            approval.record(conn, codex_offer("reused:t:u:0", NOW - 3600))
+            approval.record(conn, codex_offer("same:t:u:0", NOW - 3600))
+            approval.reconcile(conn, NOW)
+        states = {i["source_id"]: i["state"] for i in approval.items(conn)}
+        assert states == {"reused:t:u:0": "expired", "same:t:u:0": "presented"}
+        assert caught(conn, "codex") == [("reused:t:u:0", "expired")]
+        assert approval.producer_alive(conn, "same") and not approval.producer_alive(conn, "reused")
+        # reconcile pruned the dead registration
+        assert conn.execute("SELECT COUNT(*) FROM setting WHERE key = ?",
+                            (approval.PRODUCER_KEY + "reused",)).fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_without_ps_or_a_recorded_start_liveness_falls_back_to_the_pid(monkeypatch):
+    """No start time to compare (ps unavailable, or a registration from before this change): trust kill -0 rather
+    than record a live producer's card as missed."""
+    conn = store.connect()
+    try:
+        with conn:
+            approval.register_producer(conn, "nops", os.getpid(), start=12345.0)
+            conn.execute("INSERT INTO setting (key, value) VALUES (?, ?)",
+                         (approval.PRODUCER_KEY + "legacy", str(os.getpid())))  # #143 format: the bare pid
+        assert approval.producer_alive(conn, "legacy")
+        monkeypatch.setattr(agents, "_start_times", lambda pids: None)
+        assert approval.producer_alive(conn, "nops")
+    finally:
+        conn.close()
+
+
+def test_a_bridge_registers_its_own_start_time():
+    h = codex_telegram.Approvals(None, "1", "/tmp", lambda frame: None)
+    codex_telegram.mark_producer(h, True)
+    conn = store.connect()
+    try:
+        value = json.loads(conn.execute("SELECT value FROM setting WHERE key = ?",
+                                        (approval.PRODUCER_KEY + h.instance,)).fetchone()[0])
+        assert value["pid"] == os.getpid() and abs(value["start"] - my_start()) <= 1
+    finally:
+        conn.close()
+    codex_telegram.mark_producer(h, False)
