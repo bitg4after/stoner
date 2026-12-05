@@ -209,7 +209,7 @@ def test_exception_is_bound_to_session_rule_and_target(env, monkeypatch, capsys)
     wire(env, monkeypatch)
     granted(env, monkeypatch, capsys)
     assert hook("launchctl setenv BAR 1") == "ask"  # other target
-    assert hook("launchctl kickstart -k gui/501/x") == "ask"  # other action
+    assert hook("stoner config set summarizer x") == "ask"  # other rule (self.setting)
     assert hook(session="agent-2") == "ask"  # other session
     assert hook() is None  # the bound one is still there
 

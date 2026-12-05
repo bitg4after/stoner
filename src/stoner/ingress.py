@@ -1716,6 +1716,8 @@ def run_flush(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> No
         log(f"run flush error: {type(e).__name__}: {e}")
     from stoner import scope
     scope.sweep(conn, now)  # M3: 기한 지난 범위의 거울 행을 expired 로 (권한은 메모리가 이미 판정)
+    from stoner import guard_exception
+    guard_exception.sweep(conn)  # M4: 판정기를 legacy 로 되돌렸거나 예외를 껐으면 남은 일회 예외를 버림
     from stoner import batch
     try:  # 묶음 승인: 줄 선 실행 시작·처리한 항목 글 고치기·묶음 글 (batch.py)
         batch.flush(conn, ch, now, log)
@@ -1982,10 +1984,14 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     from stoner import scope
     scope.restart(conn, time.time())  # M3: 이전 listen 의 범위·예약은 없음 (거울 행 닫기)
     scopes = threading.Thread(target=scope.serve, args=(stop, _log), daemon=True)  # 훅 → listen 예약 요청
+    from stoner import guard_exception
+    guard_exception.restart()  # M4: 이전 listen 의 일회 예외는 없음
+    exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     backoff = 1
     try:
         worker.start()
         scopes.start()
+        exceptions.start()
         while True:
             try:
                 if step(conn, ch, POLL_TIMEOUT):

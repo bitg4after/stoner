@@ -3,6 +3,9 @@
 지금 연결된 동작 (close 는 후속):
 - attachment: `send --attach` 가 허용 폴더(report 폴더·attach_dirs) 밖이라 거부한 파일 하나를 채널 기본 대화로 보냄
 - launch: `send --to new:<폴더>` 가 작업 폴더 밖이라 거부한 새 작업 세션 띄우기
+- scope: M3 범위 반복 승인 (`stoner scope request`, scope.issue)
+- guard-exception: M4 일회 예외 (`stoner exception request`, guard_exception.grant). 표 판정기가 확인을 띄운 명령 하나를
+  10분 안에 한 번 guard 가 막지 않게 함 (자동 승인 아님)
 
 지키는 것:
 - 요청은 사용자 승인 원격 실행이 켜져 있을 때(userrun.load)만 만듦. 꺼져 있으면 지금처럼 거부만 (원래 거부 문구는 그대로,
@@ -107,6 +110,26 @@ _EN = {
         "(expires {at}):",
     "다른 사람의 요청을 처리 중인 세션": "the session is handling someone else's request",
     "🔁 #{id} 범위 #{sid} 만듦: {what}": "🔁 #{id} created scope #{sid}: {what}",
+    "일회 예외가 꺼져 있음 (guard_evaluator=table·guard_exceptions=on 을 터미널에서 승인해야 함)":
+        "one-time exceptions are off (approve guard_evaluator=table and guard_exceptions=on in a terminal)",
+    "일회 예외 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)":
+        "cannot create the one-time exception request (run approvals are off, a session is guarded, or too many "
+        "requests are open)",
+    "🛡 일회 예외 요청 #{id} — 이 명령의 guard 확인을 10분 안에 한 번만 건너뜀":
+        "🛡 One-time exception #{id} — skip the guard check for this command once within 10 minutes",
+    "규칙: `{rule}` · 정책 {version}": "Rule: `{rule}` · policy {version}",
+    "이유: {reason}": "Reason: {reason}",
+    "명령 (비밀값 모양은 가림):": "Command (secret-looking values masked):",
+    "세션: `{sid}`": "Session: `{sid}`",
+    "Claude Code 의 권한 확인은 그대로. 다른 명령·다른 대상·다른 세션·차단(deny)은 덮지 않음":
+        "Claude Code's own permission check still applies. Does not cover another command, target or session, or "
+        "a block (deny)",
+    "승인하면 이 예외를 만듦 (listen 이 다시 뜨면 사라짐). 아래 명령을 복사해 이 대화에 입력 (만료 {at}):":
+        "Approving creates this exception (gone when listen restarts). Copy the command below into this "
+        "conversation (expires {at}):",
+    "일회 예외 요청 내용이 기록과 다름": "the one-time exception request differs from the record",
+    "일회 예외를 만들 수 없음": "could not create the one-time exception",
+    "🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)": "🛡 #{id} created a one-time exception: `{rule}` (once within 10 minutes)",
 }
 t = i18n.translator(_EN)
 
@@ -347,6 +370,24 @@ def _verify_scope(conn, row_or_pin_subject: str, payload: dict, digest: str):
     return pinned, None
 
 
+def request_exception(conn, requester: str, cwd: str, command: str, now: float) -> str:
+    """M4 일회 예외 요청 → 요청 ID. 사람이 승인 전용 대화에서 코드를 넣어야 listen 이 예외를 만듦 (guard_exception.grant).
+    만들 수 없으면 ValueError (이유)."""
+    from stoner import guard_exception
+    if not guard_exception.enabled(conn):
+        raise ValueError(t("일회 예외가 꺼져 있음 (guard_evaluator=table·guard_exceptions=on 을 터미널에서 승인해야 함)"))
+    try:
+        p = Path(cwd).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError(t("폴더를 읽을 수 없음: {path}", path=cwd)) from None
+    payload, d = guard_exception.describe(conn, requester, str(p), command)
+    if _bad_path(p) or sensitive(p) or not _may_request(conn, requester, now):
+        raise ValueError(t("일회 예외 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)"))
+    with conn:
+        return _insert(conn, guard_exception.KIND, requester, str(p), f"guard:{d.rule_id}",
+                       guard_exception.digest(payload), payload, now, None)
+
+
 def refusal_note(rid: str | None) -> str:
     return " · " + t("일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)", id=rid) if rid else ""
 
@@ -450,6 +491,21 @@ def compose(conn, pin: Pin) -> str:
                        at=userrun._clock(pin.expires_at)),
                  userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
         return "\n".join(head)
+    elif pin.kind == "guard-exception":
+        p = pin.payload
+        command = userrun.redact_output(str(p.get("command") or ""))  # 자르지 않음 (길이는 요청 때 제한, 카드에 안 들어가면 거둠)
+        head = [t("🛡 일회 예외 요청 #{id} — 이 명령의 guard 확인을 10분 안에 한 번만 건너뜀", id=pin.id),
+                t("규칙: `{rule}` · 정책 {version}", rule=p.get("rule_id"), version=p.get("policy_version")),
+                t("이유: {reason}", reason=userrun._clean(str(p.get("reason") or "-"), PREVIEW_CHARS * 2)),
+                t("명령 (비밀값 모양은 가림):"), userrun._fence(command),
+                t("폴더: `{path}`", path=pin.subject),
+                t("세션: `{sid}`", sid=p.get("session")),
+                t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who),
+                t("Claude Code 의 권한 확인은 그대로. 다른 명령·다른 대상·다른 세션·차단(deny)은 덮지 않음")]
+        head += ["", t("승인하면 이 예외를 만듦 (listen 이 다시 뜨면 사라짐). 아래 명령을 복사해 이 대화에 입력 (만료 {at}):",
+                       at=userrun._clock(pin.expires_at)),
+                 userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
+        return "\n".join(head)
     else:
         lines = (pin.payload.get("body") or "").splitlines()
         shown = [userrun._clean(userrun.redact_output(line), PREVIEW_CHARS) for line in lines[:PREVIEW_LINES]]
@@ -540,6 +596,14 @@ def _present(conn, ch, cfg, row: dict, now: float, log) -> None:
             return revoke(why)
         if float(payload.get("until") or 0) <= now:
             return revoke(t("범위 기한이 이미 지남"))
+    elif row["kind"] == "guard-exception":
+        from stoner import guard_exception
+        if payload.get("session") != row["requester"]:
+            return revoke(t("일회 예외 요청 내용이 기록과 다름"))
+        d, why = guard_exception.verify(conn, row["canonical_subject"], payload, row["payload_digest"])
+        if why:
+            return revoke(why)
+        payload = {**payload, "reason": d.reason}  # 카드 표시용 (다시 계산한 가린 이유, digest 밖)
     else:
         return revoke(f"unknown kind {row['kind']}")
     expires = min(row["expires_at"], row["created_at"] + TTL, now + TTL)
@@ -699,6 +763,19 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
              tell=t("🔁 #{id} 범위 #{sid} 만듦: {what}", id=pin.id, sid=sid, what=scope.describe(sid)))
         log(f"operation #{pin.id} 범위 #{sid} 만듦: {target.remote} {target.ref}")
         return say(t("🔁 #{id} 범위 #{sid} 만듦: {what}", id=pin.id, sid=sid, what=scope.describe(sid)))
+    if pin.kind == "guard-exception":
+        from stoner import guard_exception
+        if pin.payload.get("session") != pin.requester:
+            return refuse(t("일회 예외 요청 내용이 기록과 다름"))
+        d, why = guard_exception.verify(conn, pin.subject, pin.payload, pin.digest)
+        if why:
+            return refuse(why)
+        if not guard_exception.grant(conn, d, pin.id, pin.requester, now):
+            return refuse(t("일회 예외를 만들 수 없음"))
+        _set(conn, pin.id, "approved", now, only=("approved",), result_ref=f"exception:{pin.id}",
+             tell=t("🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)", id=pin.id, rule=d.rule_id))
+        log(f"operation #{pin.id} 일회 예외 만듦: {d.rule_id}")
+        return say(t("🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)", id=pin.id, rule=d.rule_id))
     if why := _verify_launch(pin.subject, pin.identity):
         return refuse(why)
     p = pin.payload
