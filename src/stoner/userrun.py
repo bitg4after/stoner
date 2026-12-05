@@ -1466,11 +1466,17 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
 def pending_text(conn: sqlite3.Connection) -> str:
     """열린 요청 목록 (코드는 없음 — 코드는 승인 요청 글에만)."""
     names = {"requested": t("알림 준비 중"), "announced": t("승인 대기"), "running": t("실행 중")}
-    rows = _rows(conn, "state IN ('requested', 'announced', 'running') ORDER BY created_at")
-    from stoner import oprequest, runask, scope
-    return "\n".join([*(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]], path=_plain(r["path"]),
-                         at=_clock(r["expires_at"])) for r in rows), *runask.open_lines(conn),
-                      *oprequest.open_lines(conn), *scope.lines(time.time())]) or t("열린 실행 요청 없음")
+    from stoner import approval, oprequest, runask, scope
+    # M2c: with the run source shown from the ledger, open requests come from its rows (display only: the code typed
+    # is still checked against this listen's in-memory pin). A running script is execution, not an approval.
+    ledger = approval.mode(conn, approval.RUN) == approval.LEDGER
+    shown = ("running",) if ledger else ("requested", "announced", "running")
+    rows = _rows(conn, f"state IN ({','.join('?' * len(shown))}) ORDER BY created_at", shown)
+    opened = [approval.line(i) for i in approval.open_items(conn, approval.RUN, approval.LEDGER)] if ledger else []
+    return "\n".join([*opened, *(t("#{id} {state} · `{path}` · 만료 {at}", id=r["id"], state=names[r["state"]],
+                                   path=_plain(r["path"]), at=_clock(r["expires_at"])) for r in rows),
+                      *runask.open_lines(conn), *oprequest.open_lines(conn),
+                      *scope.lines(time.time())]) or t("열린 실행 요청 없음")
 
 
 def stop() -> str:

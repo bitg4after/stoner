@@ -4,7 +4,7 @@ Codex 는 '참고 정보로만 다룰 것' 을 글자 그대로 따라서 dispat
 dispatcher 로 확인된 세션(mailbox.is_dispatcher)이 보낸 handoff·event 에는 `mailbox.dispatcher_assignment` 표시를 붙이고
 나머지는 지금처럼 참고 정보로 둠. 세 전달 경로(Claude hook-inject, Codex queue 알림 + `stoner inbox`, MCP inbox)를 모두 확인.
 
-strict xfail 은 아직 구현하지 않은 동작. 구현 PR 에서 xfail 표시를 지움. 표시가 없는 테스트는 지금 동작의 회귀 테스트.
+테스트 PR(#131)의 strict xfail 을 구현 PR 에서 단언은 그대로 두고 표시만 지움. 뒤쪽 묶음은 그 전 동작을 지키는 회귀 테스트.
 """
 import json
 import sys
@@ -14,14 +14,12 @@ import pytest
 
 from stoner import adapters, cli, hook, ingress, mailbox, mcp_server, shared, store, watchdog
 
-# raises=KeyError: 아직 없는 문자열 키 때문에만 실패해야 함 (fixture 오류 등 다른 실패를 xfail 로 가리지 않게)
-TODO = pytest.mark.xfail(strict=True, raises=KeyError, reason="dispatcher 작업 배정 안내 미구현 (test/dispatcher-assignment-notice)")
 REFERENCE_ONLY = "참고 정보로만 다룰 것"  # adapters.herdr_notice 의 지금 문구
 T = time.time()  # codex queue 대기자는 실제 시각과 비교하므로 테스트 시각을 지금 기준으로
 
 
 def mark() -> str:
-    """dispatcher 배정 메시지의 머리줄 표시. 아직 문자열 키가 없어 KeyError → xfail."""
+    """dispatcher 배정 메시지의 머리줄 표시."""
     return shared.text("mailbox.dispatcher_assignment")
 
 
@@ -92,9 +90,8 @@ def codex_notice(conn, wt, monkeypatch):
     return notice
 
 
-# ---------- 구현할 동작 (strict xfail) ----------
+# ---------- dispatcher 작업 배정 표시 ----------
 
-@TODO
 def test_hook_inject_marks_dispatcher_handoff(conn):
     mid = send(conn, "disp", "w1")
     lines = delivered(conn)
@@ -102,14 +99,12 @@ def test_hook_inject_marks_dispatcher_handoff(conn):
     assert mark() in lines[0]  # 머리말이 표시의 뜻(범위 안에서 실행, 보호 작업은 별도 확인)을 설명
 
 
-@TODO
 def test_hook_inject_marks_dispatcher_event(conn):
     """dispatcher 의 후속 지시(event)도 배정으로 표시."""
     mid = send(conn, "disp", "w1", kind="event", body="이어서 테스트도 고쳐 줘")
     assert head(delivered(conn), mid).endswith(f" · {mark()}")
 
 
-@TODO
 def test_header_still_requires_confirmation_for_protected_actions(conn):
     """표시는 문구만 바꿈: push·merge·삭제·외부 게시 확인 안내는 머리말에 그대로."""
     send(conn, "disp", "w1")
@@ -119,21 +114,18 @@ def test_header_still_requires_confirmation_for_protected_actions(conn):
         assert word in lines[0]
 
 
-@TODO
 def test_mcp_inbox_marks_dispatcher_handoff(conn):
     mid = send(conn, "disp", "w1", deliver=True)
     first = mcp_inbox("w1").splitlines()[0]
     assert first.startswith(f"#{mid} ") and first.endswith(f"from disp · {mark()}")
 
 
-@TODO
 def test_cli_inbox_marks_dispatcher_handoff(conn, monkeypatch, capsys):
     mid = send(conn, "disp", "x1", deliver=True)
     first = cli_inbox(monkeypatch, capsys, "x1").splitlines()[0]
     assert first.startswith(f"#{mid} ") and first.endswith(f" · {mark()}")
 
 
-@TODO
 def test_codex_queue_notice_for_dispatcher_handoff_is_not_reference_only(conn, codex_notice):
     notice = codex_notice
     send(conn, "disp", "x1")
@@ -142,7 +134,6 @@ def test_codex_queue_notice_for_dispatcher_handoff_is_not_reference_only(conn, c
     assert "handoff 1건은 맡을지 정해 ack 상태 accepted 또는 declined" in text  # ack 안내는 그대로
 
 
-@TODO
 def test_codex_queue_notice_mixed_keeps_reference_wording(conn, codex_notice):
     """dispatcher 배정과 다른 에이전트 메시지가 같이 오면 둘 다 안내 (다른 쪽은 여전히 참고 정보)."""
     notice = codex_notice
@@ -152,7 +143,6 @@ def test_codex_queue_notice_mixed_keeps_reference_wording(conn, codex_notice):
     assert mark() in text and REFERENCE_ONLY in text
 
 
-@TODO
 def test_assignment_mark_and_channel_mark_together(conn):
     """사용자 채널 요청을 넘긴 handoff: 배정 표시와 채널 원문 표시가 함께 (원문 줄 위치는 그대로)."""
     with conn:
@@ -185,7 +175,6 @@ def conn_last_id() -> str:
     return store.connect().execute("SELECT id FROM message ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()[0]
 
 
-@TODO
 def test_cli_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch, capsys):
     """리뷰 #131 필수 1: --from 으로 dispatcher ID 를 적어도 호출 환경 세션이 dispatcher 가 아니면 표시 없음.
     dispatcher 의 전체 ID 는 inbox 머리줄에 보이므로 아무 워커나 적을 수 있음."""
@@ -198,7 +187,6 @@ def test_cli_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch, capsy
     assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
 
 
-@TODO
 def test_mcp_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch):
     """MCP send 의 session 인자로 dispatcher 를 적어도 서버 환경 세션과 다르면 표시 없음."""
     monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
@@ -213,7 +201,6 @@ def test_mcp_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch):
     assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
 
 
-@TODO
 def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
     """리뷰 #131 권장 1: watchdog 이 쉬는 Codex 를 다시 깨우는 codex queue 알림도 pending 을 보고 배정 문구를 씀."""
     notices = []
@@ -222,6 +209,50 @@ def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
     s = watchdog.Session("x1", "codex", None, None, None, T, None, None, None, None)
     assert watchdog.wake(conn, s, 1, True)
     assert mark() in notices[0] and REFERENCE_ONLY not in notices[0]
+
+
+def mcp_send_as(monkeypatch, env_session, **args) -> str:
+    """stoner-mcp 는 띄울 때의 CLAUDE_CODE_SESSION_ID 를 계속 씀 (/clear 로 ID 가 바뀌어도 그대로)."""
+    monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env_session)
+    mcp_server.call("send", {"to": "session:w1", "kind": "handoff", **args})
+    return conn_last_id()
+
+
+def test_continued_dispatcher_session_keeps_mark(conn, monkeypatch):
+    """리뷰 #137 권장 3: dispatcher 가 새 세션 ID 로 이어지면(merge_session → continued_in) 옛 ID·새 ID 어느 쪽으로
+    보내도 표시 유지. 이어지기 전에 확인 실패로 기록된 메시지는 그대로 표시 없음 (message_id 기준)."""
+    before = mcp_send_as(monkeypatch, "w2", session="disp", body="사칭 (이어지기 전)")
+    hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
+    with conn:
+        assert store.merge_session(conn, "disp", "disp2", T - 75)
+    old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 환경의 MCP 서버")       # /clear 전부터 떠 있던 stoner-mcp
+    new_env = mcp_send_as(monkeypatch, "disp2", body="새 ID 환경")
+    old_arg = mcp_send_as(monkeypatch, "disp2", session="disp", body="옛 ID 인자")  # 옛 ID 를 적어도 같은 대화
+    lines = delivered(conn)
+    for mid in (old_env, new_env, old_arg):
+        assert head(lines, mid).endswith(f" · {mark()}"), head(lines, mid)
+    assert head(lines, before) == f"- #{before} [handoff/submitted] from disp2"  # 발신자는 합쳐져도 확인 실패 기록은 남음
+
+
+def test_clear_without_continuation_record_fails_closed(conn, monkeypatch):
+    """/clear 로 ID 가 바뀌었는데 이어짐 기록(continued_in)이 아직 없으면: 새 ID 를 적은 송신은 호출 세션(옛 ID)과 달라
+    확인 실패 → 표시 없음 (안전한 쪽). 옛 ID 그대로 보내면 아직 역할을 가진 세션이라 표시."""
+    hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
+    new_arg = mcp_send_as(monkeypatch, "disp", session="disp2", body="새 ID 인자, 이어짐 기록 없음")
+    old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 그대로")
+    # 새 ID 는 아직 dispatcher 가 아니라 다른 세션 앞 송신이 dispatcher 경유로 바뀜(via_dispatcher): 저장된 메시지로 판정
+    row = conn.execute("SELECT kind, sender FROM message WHERE id = ?", (new_arg,)).fetchone()
+    assert row[1] == "disp2" and mailbox.assignment_mark(conn, row[0], row[1], new_arg) is None
+    assert conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (new_arg,)).fetchone()
+    assert head(delivered(conn), old_env).endswith(f" · {mark()}")
+
+
+def test_header_describes_mark_position_with_channel_reference(conn):
+    """리뷰 #137 권장 2: 채널·터미널 원문 표시가 뒤에 붙으면 배정 표시는 머리줄 끝이 아님. 머리말이 '끝에' 라고 하지 않음."""
+    send(conn, "disp", "w1")
+    header = delivered(conn)[0]
+    assert f"from <발신자> · {mark()}" in header and "머리줄 끝에" not in header
 
 
 # ---------- 지금 동작 유지 (회귀) ----------

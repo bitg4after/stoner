@@ -282,8 +282,10 @@ def request_attachment(conn, requester: str, to_value: str, path: str, body: str
 
 
 def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, subject=None, ticket_key=None, refs=(),
-                   priority="normal", engine="claude", model=None, tags=()) -> str | None:
-    """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None."""
+                   priority="normal", engine="claude", model=None, tags=(), sender_verified: bool = False) -> str | None:
+    """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None.
+    sender_verified: 요청 시점의 보낸 쪽 확인 결과 (mailbox.sender_verified). payload 에 저장해 승인 뒤 띄울 때 그대로 넘김.
+    승인 시점(listen)의 환경으로 다시 판정하지 않음: dispatcher 작업 배정 표시용이며 권한 근거가 아님."""
     try:
         p = Path(cwd).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
@@ -292,7 +294,7 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
         return None
     payload = {"v": 1, "dir": str(p), "identity": _identity(p), "body": body, "subject": subject,
                "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
-               "tags": list(tags)}
+               "tags": list(tags), "sender_verified": bool(sender_verified)}
     with conn:
         return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
                        refs[0].lstrip("#") if refs else None)
@@ -355,6 +357,10 @@ def _event(conn, now: float, rid: str, what: str, source: str = "listen", **payl
     """기록 한 줄 (event_log). 코드·파일 내용은 넣지 않음. 커밋은 부른 쪽."""
     conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'operation_request', ?, ?, ?)",
                  (now, f"operation #{rid} {what}", json.dumps({"id": rid, **payload}, ensure_ascii=False), source))
+    # M2c dual-write: every state write (insert, _set) logs here, so the approval read model follows in the same
+    # transaction. Display and audit only: nothing here reads the ledger to approve, run or consume a code.
+    from stoner import approval
+    approval.follow(conn, approval.OPERATION, [rid], now)
 
 
 def _rows(conn, where: str, args=()) -> list[dict]:
@@ -622,7 +628,9 @@ def revoke_all(conn, why: str, now: float) -> int:
 
 
 def open_lines(conn) -> list[str]:
-    from stoner import userrun
+    from stoner import approval, userrun
+    if approval.mode(conn, approval.OPERATION) == approval.LEDGER:  # M2c: shown from the ledger, decided here
+        return [approval.line(i) for i in approval.open_items(conn, approval.OPERATION, approval.LEDGER)]
     marks = ",".join("?" * len(OPEN))
     return [f"#{r['id']} {r['kind']} · `{userrun._plain(r['canonical_subject'])}` · {userrun._clock(r['expires_at'])}"
             for r in _rows(conn, f"state IN ({marks}) ORDER BY created_at", OPEN)]
@@ -698,7 +706,9 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         msg_id, _ = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
                                         ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
                                         priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
-                                        model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject)
+                                        model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
+                                        # 요청 시점 확인 결과. 없으면(이 값 전에 만든 요청) 확인 안 됨
+                                        sender_verified=p.get("sender_verified") is True)
     except ValueError as e:
         return refuse(str(e))
     sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()
