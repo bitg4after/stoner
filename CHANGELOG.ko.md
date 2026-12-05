@@ -6,6 +6,9 @@
 
 ## [Unreleased]
 
+- M8: MCP `send` 에 `require`(능력 목록, 짧은 이름 가능)를 추가했습니다. CLI `send --require` 와 같은 판정·모드를 씁니다. `warn` 이면 보내고, 결과에 경고 줄을 붙이고, dispatcher 에 알립니다. 이 경고는 같은 묶음 키로 CLI 경고와 합쳐집니다. `enforce` 면 메시지를 만들지 않고 거절합니다. `to=new` 와 함께 쓰면 거절하고, routine send 에는 쓸 수 없습니다. Rust `stoner-mcp` 는 이런 send 를 Python 에 넘깁니다. `docs/design/m8.md` 는 #165·#167 에서 구현한 강제 동작 기준으로 고쳤습니다.
+- 성능: lease failover 의 감시 기록 정리가 이제 후보마다 열린 배정을 전부 다시 훑지 않고 `task_id` 인덱스로 한 번씩 찾습니다. 조회 수는 그대로입니다.
+
 - L4 후속(#166 2차 리뷰). 아직 실제 전달에는 연결하지 않습니다. 이제 어댑터 콜백은 요청 잠금 밖에서 돕니다. core 가 요청을 진행 중으로 먼저 등록하므로 콜백 안에서 수신 확인을 보고해도 교착하지 않고, 먼저 온 수신 확인이 콜백의 반환값보다 우선합니다. handoff 상태 확인과 ACK 갱신은 한 쓰기 트랜잭션에서 합니다. timeout 뒤 재조회가 `occurred` 로 답해도 처음 요청의 세션·작업·epoch 가 아직 지금 대상일 때만 기록합니다. 늦게 온 수신 확인과 같은 검사입니다.
 
 - L4: 엔진 어댑터 계약 v1(`stoner-engine/1`)을 정의합니다. 아직 실제 전달에는 연결하지 않습니다. 네 연산(`wake`·`ask`·`resume`·`report`), 봉투, effect 칸이 붙은 결과 8가지, receipt 를 정합니다 (`docs/spec/engine-adapter-v1.md`). 참조 fake 어댑터, 공개 픽스처, 적합성 테스트가 함께 들어갑니다. 테스트는 정확한 대상, 같은 request ID 반복, timeout 뒤 늦은 receipt, 미지원 능력, 효과 전·후 끊김, 모르는 버전, 교체된 세션·epoch, 오류 가림을 다룹니다. 최소한의 서드파티 어댑터가 core 수정 없이 handoff 를 끝냅니다. 기존 Claude/Codex 전달은 shadow 로만 비교합니다(`shadow_wake` 는 전달 방식과 알림 문구만 계산하고 깨우거나 전달 표시를 하지 않음). push·hook·`codex queue` 동작은 그대로입니다.

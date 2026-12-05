@@ -11,7 +11,11 @@
   때만 (M4 guard_exception 과 같은 경로), 아니면 warn. 명시 대상(session:)은 capability_routing_explicit=enforce 도
   승인됐을 때만 거절, 기본은 경고만. 되돌리기(warn·off)는 승인 없이. 이미 보낸 메시지·수동 우편함 전달은 그대로
 """
+import hashlib
+import json
+import re
 import sqlite3
+import time
 
 from stoner import adapters, i18n, mailbox, store
 
@@ -33,6 +37,9 @@ _EN = {
         "{address}: a handoff to a group address can reach sessions that join after the check — use session:",
     "{caps} 를 지원한다고 선언된 엔진·전달 방식이 없음": "no engine or transport declares support for {caps}",
     "능력 갖춘 열린 세션 없음": "no open session has it",
+    "--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)":
+        "--require cannot be used with --to new (a session that does not exist yet cannot be checked)",
+    "경고: {problem} · {alts}": "warning: {problem} · {alts}",
 }
 t = i18n.translator(_EN)
 
@@ -154,6 +161,57 @@ def dispatcher_notice(plan: dict, sender: str, mode_: str) -> str:
     return t("[능력 경고] {sender} → {address}: {problem} (capability_routing={mode}, 선언 {version}) · {alts}",
              sender=sender[:8], address=plan["address"], problem=problem(plan), mode=mode_,
              version=plan["declaration_version"], alts=alternatives_line(plan))
+
+
+# ---------- send 강제: CLI(send --require)와 MCP(send require)가 같이 씀 ----------
+
+REQUIRE_WITH_NEW = "--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)"
+FOLD_SEC = 600  # 같은 발신자·주소·부족 능력·부족한 수신자의 dispatcher 경고는 이 안에서 한 건으로 (깨우기도 한 번)
+
+
+def send_plan(conn, *, sender: str, kind: str, to_type: str, to_value: str | None, routed, required: list[str],
+              refs=(), herdr=None) -> dict:
+    """explain 과 강제가 같이 쓰는 판정. routed 는 mailbox.via_dispatcher 결과 (실제 주소), to_type·to_value 는 원래 주소."""
+    rerouted = routed.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
+    return explain(
+        conn, sender=sender, kind=kind, to_type=routed.to_type, to_value=routed.to_value, required=required,
+        now=time.time(), routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None,
+        notice=routed.notice, refs=refs, herdr=herdr)
+
+
+def refusal(plan: dict) -> str | None:
+    """enforce 판정이 거절이면 그 사유 한 줄, 아니면 None."""
+    if plan["enforcement"]["verdict"] != "refuse":
+        return None
+    return problem(plan) + " · " + alternatives_line(plan) + f" (capability_routing={plan['enforcement']['mode']})"
+
+
+def warning_line(plan: dict) -> str:
+    return t("경고: {problem} · {alts}", problem=problem(plan), alts=alternatives_line(plan))
+
+
+def warn_dispatcher(conn, plan: dict, sender: str) -> None:
+    """warn: dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분).
+    반복 알림은 아직 전달 안 된 앞 알림 본문의 횟수(×N)만 올림. 부족한 수신자가 바뀌었거나 앞 알림이 이미 전달됐으면 새 알림."""
+    disp = mailbox._dispatcher(conn)
+    if not disp or store.resolve_session(conn, sender) == disp:
+        return
+    now = time.time()
+    # 묶음 키: 순서와 무관하게 (같은 능력을 다른 순서로 적어도 한 건)
+    key = "capability-warning " + hashlib.sha256(json.dumps(
+        [sender, plan["address"], sorted(plan["missing"]), sorted(plan["lacking"])]).encode()).hexdigest()[:16]
+    body = dispatcher_notice(plan, sender, plan["enforcement"]["mode"])
+    row = conn.execute("SELECT id, body FROM message WHERE sender = 'stoner' AND to_type = 'session' AND to_value = ? "
+                       "AND subject = ? AND created_at >= ? "
+                       "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = message.id) "
+                       "ORDER BY created_at DESC LIMIT 1",
+                       (disp, key, now - FOLD_SEC)).fetchone()
+    if row:
+        count = int(m.group(1)) + 1 if (m := re.search(r" ×(\d+)$", row[1])) else 2
+        conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"{body} ×{count}", row[0]))
+        return
+    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=now, subject=key, body=body)
+
 
 # 전달 방식별 검증한 어댑터 버전. 근거 테스트가 이 버전의 동작을 고정함
 ADAPTER_VERSIONS = {

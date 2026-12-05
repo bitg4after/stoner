@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from stoner import adapters, agents, mailbox, remote, report, shared, store, tags
+from stoner import adapters, agents, engine_capabilities, mailbox, remote, report, shared, store, tags
 
 PROTOCOL_VERSION = "2025-06-18"
 ROOT = store.work_root()
@@ -166,6 +166,10 @@ def call(name: str, args: dict) -> str:
                 ticket = ticket or orig_ticket
             if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
                 raise ValueError(t("mcp.routine_restricted"))
+            # M8 강제: CLI send --require 와 같은 판정·모드 (engine_capabilities.send_plan·refusal·warn_dispatcher)
+            required = [] if routine else engine_capabilities.normalize(args.get("require") or [])
+            if required and to_type == "new":  # 아직 없는 세션은 판정할 수 없음 (CLI 와 같음)
+                raise ValueError(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -193,15 +197,35 @@ def call(name: str, args: dict) -> str:
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
+            herdr = adapters.herdr_agents() if required else None  # 외부 명령은 쓰기 잠금 밖에서 (CLI 와 같음)
+            plan, warning = None, ""
+
+            def judge() -> dict:
+                p = engine_capabilities.send_plan(conn, sender=sender, kind=kind, to_type=to_type,
+                                                  to_value=to_value or None, routed=r, required=required,
+                                                  refs=args.get("refs") or [], herdr=herdr)
+                if reason := engine_capabilities.refusal(p):
+                    raise ValueError(reason)  # 메시지를 만들지 않음 (트랜잭션을 되돌림)
+                return p
+
             with conn:
+                if required:  # 판정·저장·재판정을 한 쓰기 트랜잭션에서 (CLI 와 같음)
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    plan = judge()
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
+                if plan:
+                    plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
+                    if plan["enforcement"]["verdict"] == "warn":
+                        warning = "\n" + engine_capabilities.warning_line(plan)
+                        engine_capabilities.warn_dispatcher(conn, plan, sender)
                 pushed = adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
-                    + (f"\n{r.notice}" if r.notice else "") + _tag_new_notice(conn, args.get("tag_new")))
+                    + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":
             import contextlib
             import io

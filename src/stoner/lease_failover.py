@@ -237,8 +237,11 @@ def _tell_dispatcher(conn, text: str, now: float) -> bool:
 
 
 def _cleanup(conn) -> None:
-    """끝난 배정의 감시 기록을 지움. 지울 것이 있을 때만 쓰기."""
+    """끝난 배정의 감시 기록을 지움. 지울 것이 있을 때만 쓰기.
+    ref('task:epoch')를 나눠 task_id 로 열린 배정 부분 인덱스(idx_assignment_active)를 한 번씩만 찾음 — 이어 붙인 문자열로
+    비교하면 후보마다 열린 배정 전체를 다시 훑음 (#164 r2 후속: 후보 300개에서 VM 명령 약 36만)."""
     sql = ("FROM watchdog WHERE kind IN (?, ?) AND NOT EXISTS (SELECT 1 FROM assignment a WHERE a.ended_at IS NULL "
+           "AND a.task_id = CAST(substr(watchdog.ref, 1, instr(watchdog.ref, ':') - 1) AS INTEGER) "
            "AND a.task_id || ':' || a.epoch = watchdog.ref)")
     if conn.execute(f"SELECT 1 {sql} LIMIT 1", (RESUME_KIND, CANDIDATE_KIND)).fetchone():
         with conn:

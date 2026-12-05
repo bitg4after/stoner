@@ -444,3 +444,86 @@ def test_capability_order_does_not_split_the_fold(conn, monkeypatch, capsys):
     send(monkeypatch, capsys, f"session:{PASSIVE}", "ask", "wake")
     notes = messages(conn, DISPATCHER)
     assert len(notes) == 1 and "×2" in notes[0][4]
+
+
+# ---------- MCP send require: CLI 와 같은 판정·모드 ----------
+
+def mcp_send(monkeypatch, destination, *required, kind="handoff", sender=None):
+    from stoner import mcp_server
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    args = {"body": "review the change", "to": destination, "kind": kind}
+    if required:
+        args["require"] = list(required)
+    if sender:
+        args["session"] = sender
+    try:
+        return True, mcp_server.call("send", args)
+    except ValueError as e:
+        return False, str(e)
+
+
+def test_mcp_send_schema_lists_the_same_capabilities_as_the_cli():
+    from stoner import shared
+    send_tool = next(t for t in shared.mcp_tools() if t["name"] == "send")
+    prop = send_tool["inputSchema"]["properties"]["require"]
+    assert prop["type"] == "array"
+    assert set(prop["items"]["enum"]) == {*engine_capabilities.CAPABILITIES, *engine_capabilities.ALIASES}
+    assert "require" not in send_tool["inputSchema"].get("required", [])
+
+
+def test_mcp_warn_sends_and_tells_the_dispatcher_like_the_cli(conn, monkeypatch, capsys):
+    with_dispatcher(conn)
+    ok, out = mcp_send(monkeypatch, f"session:{PASSIVE}", "wake")
+    assert ok and len(messages(conn, PASSIVE)) == 1
+    assert "wake@idle" in out and QUEUE[:8] in out  # 같은 경고 줄을 결과에 붙임
+    notes = messages(conn, DISPATCHER)
+    assert len(notes) == 1 and notes[0][:2] == ("event", "stoner")
+    # CLI 와 같은 묶음 키: 같은 요구를 CLI 로 한 번 더 보내면 같은 알림의 횟수만 올라감
+    send(monkeypatch, capsys, f"session:{PASSIVE}", "wake")
+    notes = messages(conn, DISPATCHER)
+    assert len(notes) == 1 and "×2" in notes[0][4]
+
+
+def test_mcp_enforce_refuses_without_creating_a_message(conn, monkeypatch, capsys):
+    setting(conn, engine_capabilities.MODE, "enforce", approved=True)
+    ok, out = mcp_send(monkeypatch, "agent:gemini", "wake@idle")
+    assert not ok and messages(conn) == []
+    _, _, cli_err = send(monkeypatch, capsys, "agent:gemini", "wake@idle")
+    assert out in cli_err  # CLI 거절 문구와 같은 판정·같은 글 (CLI 는 '전송 실패: ' 를 앞에 붙임)
+
+
+def test_mcp_explicit_target_follows_the_explicit_mode(conn, monkeypatch):
+    setting(conn, engine_capabilities.MODE, "enforce", approved=True)
+    ok, _ = mcp_send(monkeypatch, f"session:{PASSIVE}", "wake@idle")
+    assert ok and len(messages(conn, PASSIVE)) == 1
+    setting(conn, engine_capabilities.EXPLICIT, "enforce", approved=True)
+    ok, out = mcp_send(monkeypatch, f"session:{PASSIVE}", "wake@idle")
+    assert not ok and QUEUE[:8] in out and len(messages(conn, PASSIVE)) == 1
+
+
+def test_mcp_off_and_capable_targets_send_silently(conn, monkeypatch):
+    with_dispatcher(conn)
+    ok, out = mcp_send(monkeypatch, f"session:{QUEUE}", "wake")
+    assert ok and "wake@idle" not in out
+    setting(conn, engine_capabilities.MODE, "off")
+    ok, out = mcp_send(monkeypatch, f"session:{PASSIVE}", "wake")
+    assert ok and "wake@idle" not in out and messages(conn, DISPATCHER) == []
+
+
+@pytest.mark.parametrize("destination", ["new", "new:/tmp"])
+def test_mcp_require_with_a_new_session_is_refused_before_launch(conn, monkeypatch, destination):
+    launched = []
+    monkeypatch.setattr(ingress, "handoff_new", lambda *a, **k: launched.append(a) or ("x", ""))
+    ok, out = mcp_send(monkeypatch, destination, "wake", sender=DISPATCHER)
+    assert not ok and "new" in out
+    assert launched == [] and messages(conn) == []
+
+
+def test_mcp_unknown_capability_is_refused(conn, monkeypatch):
+    ok, _ = mcp_send(monkeypatch, f"session:{QUEUE}", "teleport")
+    assert not ok and messages(conn) == []
+
+
+def test_mcp_routine_cannot_carry_require(conn):
+    from stoner import mcp_server
+    assert "require" not in mcp_server.ROUTINE_FIELDS["send"]
