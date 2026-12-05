@@ -34,6 +34,12 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # (r12 → DB, s/deep/y → DB) — #148 재리뷰
     "cat (r|x)l", "cat r(l|x)", "cat r<->", "cat r<1-20>", "cat **/y", "cat ***/y", "cat s/**/y",
     "cat [r[:alpha:][.x.]l", "cat<r<->", "cat ../h/(app|x)/data/db.sqlite",
+    # #150 리뷰: 따옴표·`\` 가 섞인 묶음, heredoc 이 아닌 `<<`(산술·따옴표·주석) 뒤 줄
+    'cat "r"(l|x)', "cat \\r(l|x)", "cat (r|x)'l'",
+    "echo $((1<<2))\ncat (r|x)l", "x=$((8<<1))\ncat r(l|x)", "echo '<<A'\ncat (r|x)l", ": # <<A\ncat r<->",
+    # 명령 안에서 glob 옵션을 켬 (extendedglob·globdots·kshglob·nocaseglob): glob 낱말은 무엇이든 맞는 것으로 봄
+    "setopt globdots; cat **/h", "setopt extendedglob; cat rl##", "setopt extendedglob; cat ^zz",
+    "setopt kshglob; cat +(r)l", "setopt nocaseglob; cat R*", "setopt EXTENDED_GLOB\ncat r#l",
 ]
 # Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법) 판정은 None 인 호출
 ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt"]
@@ -45,7 +51,9 @@ PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | 
               # glob 이 데이터 밖으로만 펼쳐지거나 아무것도 안 맞는 경우
               "cat RE*", "cat pl*.txt", "head [R]EADME", "cat ../other/*.txt", "cat zz*", "grep -rn 'foo.*bar' .",
               # 여러 단계 `**` 도 Rust 가 펼침 (데이터로 안 풀리면 Python 없이 끝냄)
-              "cat **/*.md", "grep -n x **/README", "cat s/**/z"]
+              "cat **/*.md", "grep -n x **/README", "cat s/**/z",
+              # 진짜 heredoc 본문 속 코드는 zsh 묶음으로 안 봄
+              "cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o.txt\n\tsee (r|x)l\n\tEND"]
 # 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
 BIG_HEREDOC = "cat > out.txt <<'EOF'\n" + "".join(f"see docs/part{i}/file{i}.md and ../other/x{i}.txt\n"
                                                 for i in range(1500)) + "EOF"
@@ -81,6 +89,8 @@ def box(tmp_path):
     (work / "s/deep").mkdir(parents=True)
     (work / "s/deep/y").symlink_to(db)
     (work / "s/deep/notes.md").write_text("x")
+    (work / ".git/x").mkdir(parents=True)
+    (work / ".git/x/h").symlink_to(db)
     conn = sqlite3.connect(db)
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     conn.close()

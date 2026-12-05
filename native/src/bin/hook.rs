@@ -1563,6 +1563,42 @@ mod tests {
                   "echo $(pwd)", "echo $(ls|head)"] {
             assert!(!zsh_only(c), "{c}");
         }
+        // heredoc 이 아닌 `<<`(산술·따옴표·주석) 뒤 줄도 봄, 끝 표시가 없는 heredoc 은 빼지 않음 (#150 리뷰)
+        for c in ["echo $((1<<2))\ncat (r|x)l", "echo '<<A'\ncat (r|x)l", ": # <<A\ncat r<->", "echo \"a<<B\"\ncat (r|x)l",
+                  "(( y = 1<<3 ))\ncat r<->", "cat <<EOF\nno end\ncat (r|x)l", "cat <<EOF\nx\nEOF\ncat (r|x)l"] {
+            assert!(zsh_only(c), "{c:?}");
+        }
+        for c in ["cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o\n\tsee (r|x)l\n\tEND",
+                  "cat <<\\E\n(r|x)l\nE"] {
+            assert!(!zsh_only(c), "{c:?}");
+        }
+        // 명령 안에서 glob 옵션을 바꾸면 넘김 (guard._glob_options)
+        for c in ["setopt globdots; cat **/h", "unsetopt caseglob; cat R*", "emulate ksh; cat x", "shopt -s extglob",
+                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l"] {
+            assert!(glob_options(c), "{c:?}");
+        }
+        for c in ["cat setopt.txt", "git status", "echo emulated"] {
+            assert!(!glob_options(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn recursive_globs_share_one_walk_and_budget() {
+        let tmp = std::env::temp_dir().join(format!("hook-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for i in 0..10 {
+            std::fs::create_dir_all(tmp.join(format!("w/t/d{i}"))).unwrap();
+        }
+        let cwd = format!("{}/w", tmp.to_string_lossy());
+        let mut walk = Walk::new(100);
+        assert_eq!(walk.subdirs(&[cwd.clone()], false).map(|v| v.len()), Some(12)); // w, t, d0..d9
+        let reads = walk.reads;
+        assert_eq!(walk.subdirs(&[cwd.clone()], false).map(|v| v.len()), Some(12));
+        assert_eq!(walk.reads, reads, "같은 트리를 다시 훑음");
+        let mut small = Walk::new(30);
+        assert!(small.subdirs(&[cwd.clone()], false).is_some() && small.subdirs(&[cwd.clone()], false).is_some());
+        assert_eq!(small.subdirs(&[cwd.clone()], false), None); // 낱말 셋이 함께 본 폴더 36 > 30
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
