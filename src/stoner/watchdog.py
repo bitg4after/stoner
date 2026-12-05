@@ -242,10 +242,12 @@ def codex_approval_wait(conn, sid: str) -> bool:
 
 
 def _notice(conn: sqlite3.Connection, sid: str, count: int) -> str:
-    """깨우기 고정 문구. 밀린 메시지 중 확인된 dispatcher 배정 수를 넣음 (모두 배정이면 '참고 정보로만' 대신 배정 문구)."""
+    """깨우기 고정 문구. 밀린 메시지 중 확인된 dispatcher 배정 수를 넣음 (모두 배정이면 '참고 정보로만' 대신 배정 문구).
+    handoff 수도 넘겨 첫 깨우기(adapters.pending_notice)처럼 ack·'수락했으면 이번 턴에 시작' 안내가 붙게 함 (#244)."""
     pending = [m for m in mailbox.pending_for(conn, sid, time.time()) if mailbox.wake_eligible(m)]
     assigned, others = adapters.assignment_counts(conn, sid, pending)
-    return adapters.herdr_notice(sid, count, assigned=min(assigned, count), others=others)
+    handoffs = sum(m.kind == "handoff" for m in pending)
+    return adapters.herdr_notice(sid, count, min(handoffs, count), assigned=min(assigned, count), others=others)
 
 
 def wake(conn: sqlite3.Connection, s: Session, count: int, alive: bool, *, locate=None) -> list[str]:

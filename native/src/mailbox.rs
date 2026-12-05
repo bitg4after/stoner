@@ -383,6 +383,14 @@ pub fn assignment_line(conn: &Connection, kind: &str, id: &str) -> rusqlite::Res
     Ok(row.map(|(task, epoch)| format!("    task #{task} · epoch {epoch}")))
 }
 
+/// mailbox.handoff_start_line (#244): 끝나지 않은 handoff(submitted·accepted)가 있으면 '수락했으면 이번 턴에 시작' 안내
+pub fn handoff_start_line<'a>(kinds_states: impl IntoIterator<Item = (&'a str, &'a str)>, en: bool) -> Option<String> {
+    kinds_states
+        .into_iter()
+        .any(|(kind, state)| kind == "handoff" && matches!(state, "submitted" | "accepted"))
+        .then(|| text::text("mailbox.handoff_start", en, &[]))
+}
+
 pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Result<String> {
     let mut lines = vec![text::text(
         "mailbox.header",
@@ -419,6 +427,10 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         }
         lines.extend(assignment_line(conn, &m.kind, &m.id)?);
     }
+    lines.extend(handoff_start_line(
+        messages.iter().map(|m| (m.kind.as_str(), m.state.as_str())),
+        en,
+    ));
     lines.push(text::text("mailbox.footer", en, &[]));
     Ok(lines.join("\n"))
 }

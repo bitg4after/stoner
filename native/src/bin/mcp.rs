@@ -288,7 +288,9 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         })?
         .collect::<Result<Vec<Row>, _>>()?;
     let mut lines = Vec::new();
+    let mut kinds_states = Vec::new(); // mailbox.handoff_start_line 판정용 (#244)
     for (id, kind, sender, subject, body, state, refs, acked, tags) in rows {
+        kinds_states.push((kind.clone(), state.clone()));
         // mailbox.inbox 가 refs 를 json.loads 함: 깨진 refs 면 Python 오류 문구로
         if serde_json::from_str::<Value>(refs.as_deref().filter(|s| !s.is_empty()).unwrap_or("[]"))
             .is_err()
@@ -314,6 +316,10 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
         lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
     }
+    lines.extend(mailbox::handoff_start_line(
+        kinds_states.iter().map(|(k, s)| (k.as_str(), s.as_str())),
+        en,
+    ));
     Ok(if lines.is_empty() {
         text::text("mcp.inbox_empty", en, &[])
     } else {

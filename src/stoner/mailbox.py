@@ -587,6 +587,18 @@ def assignment_line(conn: sqlite3.Connection, m: Message) -> str | None:
     return assignment.delivery_line(conn, m.id)
 
 
+# 아직 끝나지 않은 handoff (수락 전이거나 수락만 한 상태). 'working' 은 이미 착수한 것이라 안내하지 않음
+HANDOFF_START_STATES = ("submitted", "accepted")
+
+
+def handoff_start_line(messages) -> str | None:
+    """#244: Codex 가 handoff 를 accepted 로 수락만 하고 턴을 끝냄 → 받은 메시지를 읽는 화면(hook 주입·stoner inbox·MCP inbox)
+    끝에 '수락했으면 이번 턴에 바로 시작' 안내 한 줄. 열린 handoff 가 없으면 None. Rust(native mailbox.rs·bin/mcp.rs)도 같은 조건."""
+    if any(m.kind == "handoff" and m.state in HANDOFF_START_STATES for m in messages):
+        return shared.text("mailbox.handoff_start")
+    return None
+
+
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
     """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
     conn 이 있으면 확인된 dispatcher 의 배정 표시(assignment_mark)와 dispatcher 가 넘긴 사용자 채널 요청 표시·원문 줄(user_mark)을 붙임.
@@ -606,5 +618,7 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")
         if conn is not None and (task_line := assignment_line(conn, m)):  # 메시지 묶음 끝 (원문 줄·본문 순서 유지)
             lines.append(task_line)
+    if start := handoff_start_line(messages):
+        lines.append(start)
     lines.append(shared.text("mailbox.footer"))
     return "\n".join(lines)
