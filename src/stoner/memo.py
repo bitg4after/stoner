@@ -114,10 +114,12 @@ class Memo:
 
 
 COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
-# 사용자가 남긴 메모 (memo 표 안의 조건): 남긴 세션 없음(top·터미널 직접) · 채널 글이 메모로 · approved(근거가 사용자
-# 채널 메시지로 검증된 것만 저장됨). 미리알림 연동(reminders.py)이 이 조건에서 종류를 골라 씀 — TUI 메모 탭의 사용자 판정도 이것을 쓸 것
-USER_SQL = ("(author IS NULL OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL) "
-            "OR kind = 'approved')")
+# 사람이 직접 남긴 메모 (memo 표 안의 조건): 남긴 경로(origin)가 사람 경로이거나 채널 글이 메모가 됨(inbound.memo_id).
+# author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔. 근거가 없으면 사람 아님.
+# 미리알림 연동(reminders.py)이 이 조건으로 거름
+HUMAN_ORIGINS = ("top", "terminal", "channel")
+HUMAN_SQL = ("(origin IN ('top', 'terminal', 'channel') "
+             "OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))")
 
 
 def body_kind(body: str) -> str | None:
@@ -204,17 +206,19 @@ def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
 
 def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
         cwd: str | None = None, kind: str | None = None, source: str | None = None,
-        until: float | None = None, by_user: bool = False, notify: bool = True) -> int:
+        until: float | None = None, by_user: bool = False, notify: bool = True, origin: str | None = None) -> int:
     """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고).
+    origin: 사람이 직접 남긴 경로 (HUMAN_ORIGINS 중 하나, 아니면 저장 안 함). 부르는 쪽이 사람임을 확인한 때만 줌.
     notify: 저장한 뒤 미리알림 연동이 켜져 있으면 별도 프로세스로 반영 (기다리지 않음, _notify)."""
     now = now or time.time()
     kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
     unit, path = _unit_for(conn, cwd)
+    origin = origin if origin in HUMAN_ORIGINS and author is None else None
     with conn:
         cur = conn.execute(
-            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (body.strip(), author, ticket or unit, path, now, kind, source, until))
+            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.strip(), author, ticket or unit, path, now, kind, source, until, origin))
     if notify:
         _notify(conn, cur.lastrowid)
     return cur.lastrowid

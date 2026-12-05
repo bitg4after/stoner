@@ -727,7 +727,7 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
                 return Routed("command", reply=t("빈 메모"))
             # 허용 사용자가 채널에서 직접 쓴 [APPROVED] 메모 → 그 채널 글이 근거
             source = f"{m.channel}:{m.external_id}" if memo.body_kind(rest) == "approved" else None
-            mid = memo.add(conn, rest, now, author=None, ticket=ticket, source=source, by_user=True)
+            mid = memo.add(conn, rest, now, author=None, ticket=ticket, source=source, by_user=True, origin="channel")
             return Routed("memo", memo_id=mid, reply=t("메모 #{id} 남김", id=mid))
         if name == "bug":  # 초안 만들기·gh 올리기는 관리 루프가 (여기는 DB 트랜잭션 안이라 빨리 끝냄)
             reply, buttons = bugreport.channel_command(conn, rest, m.thread_ref)

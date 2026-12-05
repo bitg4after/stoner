@@ -8,6 +8,7 @@
 
 | 항목 | 결정 | 근거 |
 |---|---|---|
+| 대상 판정 (#174 보완, dispatcher #7430c5bd) | **종류가 아니라 작성 주체로 거름**: 사람이 직접 남긴 근거가 있는 메모만 (`memo.HUMAN_SQL`) | 열린 pending 대부분이 dispatcher·에이전트 메모라 종류로 거르면 미리알림이 에이전트 메모로 덮임. `author` 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 비어 있음. 근거: 새 칸 `memo.origin` = `top`(TUI 입력) · `terminal`(세션 없음 + 에이전트 표지 없는 TTY, `guard_exception.person_at_terminal`) · `channel`(채널 /memo), 또는 `inbound.memo_id`. 세션이 origin 을 주장해도 author 가 있으면 저장 안 함. 근거 없는 옛 메모는 안 보냄 (채널 /memo 로 들어온 것만 inbound 로 인정) |
 | approved 메모 | **보내지 않음** (설정으로도 켜지 않음) | 사용자 결정. 할 일이 아니라 허락 범위이고, 폰 체크가 허락 철회로 읽힐 위험·허락 문구가 iCloud 에 올라가는 문제를 없앰. 사용자가 기록하려고 남긴 메모(note·pending)만 |
 | 실행 방식 | **메모 저장을 막지 않는 비동기** | 사용자 결정. `memo.add`·`edit`·`done` 이 저장(커밋)한 뒤 켜져 있으면 별도 프로세스(`stoner reminders sync --quiet`, 새 세션·입출력 없음)를 띄우고 바로 돌아옴. 띄우기·미리알림 호출이 실패해도 메모 저장은 그대로, 실패한 op 의 연결은 안 바꿔 다음 회차에 다시 |
 | 역방향 범위 | 추천안 B: **완료 체크만** | 닫는 방향 1비트라 안전. 미리알림에서 새 항목 → 메모는 iCloud 기기 전부가 stoner 입력 경로가 되는 새 신뢰 경계라 2단계 |

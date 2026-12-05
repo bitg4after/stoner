@@ -1794,7 +1794,7 @@ class App:
                 if c.get("edit"):
                     mid = memo.edit(conn, c["edit"], text).id
                 else:
-                    mid = memo.add(conn, text, time.time(), ticket=c["unit"])
+                    mid = memo.add(conn, text, time.time(), ticket=c["unit"], origin="top")
             except ValueError as e:  # [APPROVED] 머리표인데 사용자 메시지 근거가 없음 등
                 self.message = str(e)
                 return

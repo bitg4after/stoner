@@ -1,7 +1,8 @@
 """사용자 메모 → macOS 미리알림 연동 (docs/design/reminders-sync.md). 기본 꺼짐: stoner install-reminders 로 켬.
 
-- 대상: 사용자가 기록하려고 남긴 메모(memo.USER_SQL: 남긴 세션 없음·채널 글이 메모로) 중 note·pending.
-  approved(허락 범위)·done(끝난 일 기록)·에이전트 메모는 보내지 않음. 켜는 순간 이미 닫힌 메모는 새로 만들지 않음.
+- 대상: 사람이 직접 남긴 메모(memo.HUMAN_SQL: top·사람 터미널·채널 /memo 로 남긴 근거가 있는 것) 중 note·pending.
+  작성 주체로 거름: author 가 비었어도 근거(origin·inbound)가 없으면 안 보냄 (세션 모르는 MCP·옛 메모·dispatcher 메모).
+  approved(허락 범위)·done(끝난 일 기록)은 보내지 않음. 켜는 순간 이미 닫힌 메모는 새로 만들지 않음.
 - 방향: stoner → 미리알림, 그리고 완료 체크만 되돌림 (미리알림에서 체크·해제 → memo --done·--undo).
   제목 수정·삭제·사람이 넣은 항목은 stoner 에 가져오지 않음 (받는 것은 완료 여부 1비트뿐).
 - 실행: 메모를 남기거나 고치거나 닫으면 별도 프로세스로 한 회차(kick, 메모 저장을 기다리게 하지 않음) +
@@ -223,9 +224,9 @@ def load_links(conn) -> dict[int, Link]:
 
 
 def load_memos(conn, links: dict[int, Link]) -> tuple[dict, set[int]]:
-    """(대상 후보 메모, 그중 사용자 메모 ID). 후보: 열린 사용자 메모 + 연결된 메모(닫혔거나 종류가 바뀐 것 포함)."""
+    """(대상 후보 메모, 그중 사람이 직접 남긴 메모 ID). 후보: 열린 사람 메모 + 연결된 메모(닫혔거나 종류가 바뀐 것 포함)."""
     from stoner import memo
-    rows = conn.execute(f"SELECT {memo.COLUMNS} FROM memo WHERE done_at IS NULL AND {memo.USER_SQL}").fetchall()
+    rows = conn.execute(f"SELECT {memo.COLUMNS} FROM memo WHERE done_at IS NULL AND {memo.HUMAN_SQL}").fetchall()
     memos = {r[0]: memo.Memo(*r) for r in rows}
     users = set(memos)
     missing = [i for i in links if i not in memos]
@@ -234,7 +235,7 @@ def load_memos(conn, links: dict[int, Link]) -> tuple[dict, set[int]]:
         marks = ",".join("?" * len(chunk))
         for r in conn.execute(f"SELECT {memo.COLUMNS} FROM memo WHERE id IN ({marks})", chunk):
             memos[r[0]] = memo.Memo(*r)
-        users |= {r[0] for r in conn.execute(f"SELECT id FROM memo WHERE id IN ({marks}) AND {memo.USER_SQL}", chunk)}
+        users |= {r[0] for r in conn.execute(f"SELECT id FROM memo WHERE id IN ({marks}) AND {memo.HUMAN_SQL}", chunk)}
     return memos, users
 
 
@@ -329,7 +330,7 @@ def kick(conn, memo_id: int | None = None) -> bool:
             return False
         if memo_id is not None:
             from stoner import memo
-            row = conn.execute(f"SELECT 1 FROM memo WHERE id = ? AND {memo.USER_SQL} UNION ALL "
+            row = conn.execute(f"SELECT 1 FROM memo WHERE id = ? AND {memo.HUMAN_SQL} UNION ALL "
                                "SELECT 1 FROM reminder_link WHERE memo_id = ?", (memo_id, memo_id)).fetchone()
             if not row:
                 return False

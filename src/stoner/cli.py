@@ -973,9 +973,12 @@ def cmd_memo(args: argparse.Namespace) -> None:
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
     if text:
+        author = _current_session(args.session)
+        # 사람이 터미널에서 직접 친 메모만 origin=terminal (에이전트 표지 없는 TTY, guard_exception 과 같은 판정)
+        origin = "terminal" if author is None and exception_mod.person_at_terminal() else None
         try:
-            mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
-                           kind=args.kind, source=args.source, until=until)
+            mid = memo.add(conn, text, now, author=author, ticket=args.ticket, cwd=os.getcwd(),
+                           kind=args.kind, source=args.source, until=until, origin=origin)
         except ValueError as e:
             raise SystemExit(e.args[0])
         print(memo.line(memo.get(conn, mid), now, store.work_root()))

@@ -94,7 +94,7 @@ def _link(conn, mid):
 
 # 1·3. 대상 판정
 def test_user_memos_only(conn, fake):
-    a = memo.add(conn, "사용자 할 일", NOW, notify=False)
+    a = memo.add(conn, "사용자 할 일", NOW, notify=False, origin="top")
     b = memo.add(conn, "세션 메모", NOW, author="sess-1", notify=False)
     c = _channel_memo(conn, "채널에서 남긴 메모")
     p, _ = _sync(conn, fake)
@@ -102,23 +102,51 @@ def test_user_memos_only(conn, fake):
     assert b not in {o.memo_id for o in p.ops}
 
 
-def test_user_sql_matches_definition(conn):
-    a = memo.add(conn, "x", NOW, notify=False)
-    b = memo.add(conn, "y", NOW, author="s", notify=False)
-    c = _channel_memo(conn, "z")
-    rows = {r[0] for r in conn.execute(f"SELECT id FROM memo WHERE {memo.USER_SQL}")}
-    assert rows == {a, c} and b not in rows
+def test_human_sql_needs_evidence(conn, fake):
+    """작성 주체로 거름: author 가 비었다는 것만으로는 안 보냄 (세션 모르는 MCP·옛 메모·dispatcher 메모)."""
+    top = memo.add(conn, "x", NOW, notify=False, origin="top")
+    term = memo.add(conn, "t", NOW, notify=False, origin="terminal")
+    agent = memo.add(conn, "y", NOW, author="s", notify=False)
+    no_evidence = memo.add(conn, "author 없음, 근거 없음", NOW, notify=False)
+    with conn:  # Rust MCP·옛 코드가 남긴 모양 (origin 칸 없이)
+        legacy = conn.execute("INSERT INTO memo (body, author, created_at) VALUES ('옛 메모', NULL, ?)", (NOW,)).lastrowid
+    forged = memo.add(conn, "세션이 사람 경로를 주장", NOW, author="s", notify=False, origin="terminal")
+    bogus = memo.add(conn, "모르는 경로", NOW, notify=False, origin="mcp")
+    chan = _channel_memo(conn, "z")
+    rows = {r[0] for r in conn.execute(f"SELECT id FROM memo WHERE {memo.HUMAN_SQL}")}
+    assert rows == {top, term, chan}
+    assert not {agent, no_evidence, legacy, forged, bogus} & rows
+    p, _ = _sync(conn, fake)
+    assert sorted(o.memo_id for o in p.ops) == sorted([top, term, chan])
+
+
+@pytest.mark.parametrize("person, session, want", [(True, None, "terminal"), (False, None, None), (True, "sess-1", None)])
+def test_cli_origin_only_for_person_at_terminal(monkeypatch, person, session, want):
+    import argparse
+
+    from stoner import cli, guard_exception
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: person)
+    cli.cmd_memo(argparse.Namespace(until=None, done=None, undo=None, literal=None, text=["메모"], edit=None,
+                                    session=session, ticket=None, kind=None, source=None))
+    assert store.connect().execute("SELECT origin FROM memo").fetchone()[0] == want
+
+
+def test_channel_memo_marks_origin():
+    src = (reminders.__file__.rsplit("/", 1)[0])
+    text = open(f"{src}/ingress.py").read() + open(f"{src}/top.py").read()
+    assert 'by_user=True, origin="channel"' in text and 'origin="top"' in text
 
 
 # 2. 종류 필터·닫힌 메모
 def test_kinds_and_closed(conn, fake):
-    note = memo.add(conn, "note", NOW, notify=False)
-    pend = memo.add(conn, "[PENDING] 기다림", NOW, notify=False)
-    rec = memo.add(conn, "[DONE] 끝난 기록", NOW, notify=False)
+    note = memo.add(conn, "note", NOW, notify=False, origin="top")
+    pend = memo.add(conn, "[PENDING] 기다림", NOW, notify=False, origin="top")
+    rec = memo.add(conn, "[DONE] 끝난 기록", NOW, notify=False, origin="top")
     with conn:  # approved 는 근거 검사를 거쳐야 저장되지만 판정만 보려고 직접 넣음
-        appr = conn.execute("INSERT INTO memo (body, created_at, kind, source, until_at) VALUES "
-                            "('허락 범위', ?, 'approved', 'telegram:1', ?)", (NOW, NOW + 3600)).lastrowid
-    closed = memo.add(conn, "이미 닫힘", NOW, notify=False)
+        appr = conn.execute("INSERT INTO memo (body, created_at, kind, source, until_at, origin) VALUES "
+                            "('허락 범위', ?, 'approved', 'telegram:1', ?, 'channel')", (NOW, NOW + 3600)).lastrowid
+    closed = memo.add(conn, "이미 닫힘", NOW, notify=False, origin="top")
     memo.done(conn, closed, NOW, notify=False)
     p, _ = _sync(conn, fake)
     assert sorted(o.memo_id for o in p.ops) == sorted([note, pend])
@@ -127,7 +155,7 @@ def test_kinds_and_closed(conn, fake):
 
 # 4. 멱등
 def test_idempotent(conn, fake):
-    memo.add(conn, "한 번만", NOW, notify=False)
+    memo.add(conn, "한 번만", NOW, notify=False, origin="top")
     _sync(conn, fake)
     p, _ = _sync(conn, fake, NOW + 10)
     assert p.ops == [] and p.pulls == []
@@ -137,8 +165,8 @@ def test_idempotent(conn, fake):
 # 5. 제목: 첫 줄만, 머리표 뺌, 80자, 비밀값 가림, id 모드
 def test_title_rules(conn, fake):
     secret = "xoxb-" + "1" * 12 + "-" + "a" * 24
-    mid = memo.add(conn, f"[PENDING] 토큰 {secret} 확인\n둘째 줄 비밀 로그", NOW, notify=False)
-    long_id = memo.add(conn, "가" * 120, NOW, notify=False)
+    mid = memo.add(conn, f"[PENDING] 토큰 {secret} 확인\n둘째 줄 비밀 로그", NOW, notify=False, origin="top")
+    long_id = memo.add(conn, "가" * 120, NOW, notify=False, origin="top")
     _sync(conn, fake)
     titles = {r.notes: r.title for r in fake.items.values()}
     t1 = titles[f"stoner #{mid}"]
@@ -151,7 +179,7 @@ def test_title_rules(conn, fake):
 
 
 def test_edit_updates_title_once(conn, fake):
-    mid = memo.add(conn, "처음", NOW, notify=False)
+    mid = memo.add(conn, "처음", NOW, notify=False, origin="top")
     _sync(conn, fake)
     memo.edit(conn, mid, "고침", now=NOW + 5)
     p, _ = _sync(conn, fake, NOW + 6)
@@ -161,7 +189,7 @@ def test_edit_updates_title_once(conn, fake):
 
 
 def test_remote_title_edit_not_overwritten_until_stoner_changes(conn, fake):
-    mid = memo.add(conn, "원래", NOW, notify=False)
+    mid = memo.add(conn, "원래", NOW, notify=False, origin="top")
     _sync(conn, fake)
     rid = _link(conn, mid).rid
     fake.user_edit(rid, title="폰에서 고침")
@@ -171,7 +199,7 @@ def test_remote_title_edit_not_overwritten_until_stoner_changes(conn, fake):
 
 
 def test_stoner_done_marks_completed(conn, fake):
-    mid = memo.add(conn, "닫을 일", NOW, notify=False)
+    mid = memo.add(conn, "닫을 일", NOW, notify=False, origin="top")
     _sync(conn, fake)
     memo.done(conn, mid, NOW + 10, notify=False)
     _sync(conn, fake, NOW + 11)
@@ -183,7 +211,7 @@ def test_stoner_done_marks_completed(conn, fake):
 
 # 6. 역방향: 완료 체크만
 def test_remote_complete_closes_memo(conn, fake):
-    mid = memo.add(conn, "폰에서 체크", NOW, notify=False)
+    mid = memo.add(conn, "폰에서 체크", NOW, notify=False, origin="top")
     _sync(conn, fake)
     rid = _link(conn, mid).rid
     fake.user_edit(rid, done=True, modified=NOW + 100)
@@ -202,7 +230,7 @@ def test_remote_complete_closes_memo(conn, fake):
 # 9. 충돌: 늦은 쪽, 같으면 stoner
 @pytest.mark.parametrize("remote_at, stoner_wins", [(NOW + 50, False), (NOW + 30, True), (NOW + 10, True)])
 def test_conflict_later_wins(conn, fake, remote_at, stoner_wins):
-    mid = memo.add(conn, "충돌", NOW, notify=False)
+    mid = memo.add(conn, "충돌", NOW, notify=False, origin="top")
     _sync(conn, fake, NOW + 1)
     rid = _link(conn, mid).rid
     memo.done(conn, mid, NOW + 30, notify=False)       # stoner: 닫음 (30)
@@ -215,7 +243,7 @@ def test_conflict_later_wins(conn, fake, remote_at, stoner_wins):
 
 # 7. 미리알림에서 삭제
 def test_remote_delete_keeps_memo_and_relink(conn, fake):
-    mid = memo.add(conn, "지워질 것", NOW, notify=False)
+    mid = memo.add(conn, "지워질 것", NOW, notify=False, origin="top")
     _sync(conn, fake)
     del fake.items[_link(conn, mid).rid]
     _sync(conn, fake, NOW + 10)
@@ -230,7 +258,7 @@ def test_remote_delete_keeps_memo_and_relink(conn, fake):
 # 8. 사람이 넣은 항목은 손대지 않음
 def test_foreign_items_untouched(conn, fake):
     fake.items["x-apple-reminder://MINE"] = reminders.Remote("x-apple-reminder://MINE", "우유 사기", "", False, NOW)
-    memo.add(conn, "내 메모", NOW, notify=False)
+    memo.add(conn, "내 메모", NOW, notify=False, origin="top")
     p, _ = _sync(conn, fake)
     assert all(o.rid != "x-apple-reminder://MINE" for o in p.ops)
     assert fake.items["x-apple-reminder://MINE"].title == "우유 사기"
@@ -238,7 +266,7 @@ def test_foreign_items_untouched(conn, fake):
 
 # 10. 크래시 복구
 def test_crash_between_create_and_link(conn, fake):
-    mid = memo.add(conn, "중복 금지", NOW, notify=False)
+    mid = memo.add(conn, "중복 금지", NOW, notify=False, origin="top")
     fake.crash_after_create = True
     with pytest.raises(RuntimeError):
         _sync(conn, fake)
@@ -251,7 +279,7 @@ def test_crash_between_create_and_link(conn, fake):
 
 # 11. 대상에서 빠짐
 def test_kind_change_deletes(conn, fake):
-    mid = memo.add(conn, "note", NOW, notify=False)
+    mid = memo.add(conn, "note", NOW, notify=False, origin="top")
     _sync(conn, fake)
     memo.edit(conn, mid, None, kind="done", now=NOW + 5)
     p, _ = _sync(conn, fake, NOW + 6)
@@ -260,7 +288,7 @@ def test_kind_change_deletes(conn, fake):
 
 # 12. 실패: 쓰기 0·DB 그대로·종료 1 / op 하나 실패하면 다음 회차에 다시
 def test_snapshot_failure_changes_nothing(conn, fake, capsys):
-    memo.add(conn, "권한 없음", NOW, notify=False)
+    memo.add(conn, "권한 없음", NOW, notify=False, origin="top")
     fake.error = reminders.PERMISSION_DENIED
     assert reminders.run(conn, fake, quiet=True) == 1
     assert fake.calls == [] and reminders.load_links(conn) == {}
@@ -270,7 +298,7 @@ def test_snapshot_failure_changes_nothing(conn, fake, capsys):
 
 
 def test_failed_op_retried_next_round(conn, fake):
-    mid = memo.add(conn, "재시도", NOW, notify=False)
+    mid = memo.add(conn, "재시도", NOW, notify=False, origin="top")
     fake.fail_ops = {mid}
     _sync(conn, fake)
     assert _link(conn, mid) is None
@@ -280,21 +308,21 @@ def test_failed_op_retried_next_round(conn, fake):
 
 
 def test_dry_run_writes_nothing(conn, fake):
-    mid = memo.add(conn, "보기만", NOW, notify=False)
+    mid = memo.add(conn, "보기만", NOW, notify=False, origin="top")
     p, _ = _sync(conn, fake, dry_run=True)
     assert [o.memo_id for o in p.ops] == [mid] and fake.calls == [] and reminders.load_links(conn) == {}
 
 
 def test_purge_only_linked(conn, fake):
     fake.items["x-apple-reminder://MINE"] = reminders.Remote("x-apple-reminder://MINE", "내 것", "", False, NOW)
-    memo.add(conn, "a", NOW, notify=False)
+    memo.add(conn, "a", NOW, notify=False, origin="top")
     _sync(conn, fake)
     assert reminders.purge(conn, fake) == 1
     assert list(fake.items) == ["x-apple-reminder://MINE"] and reminders.load_links(conn) == {}
 
 
 def test_due_from_until(conn, fake):
-    mid = memo.add(conn, "기한 있음", NOW, until=NOW + 86400, notify=False)
+    mid = memo.add(conn, "기한 있음", NOW, until=NOW + 86400, notify=False, origin="top")
     _sync(conn, fake)
     assert fake.due[_link(conn, mid).rid] == NOW + 86400
 
@@ -303,7 +331,7 @@ def test_due_from_until(conn, fake):
 def test_kick_spawns_detached_and_never_raises(conn, monkeypatch):
     calls = []
     monkeypatch.setattr(reminders.subprocess, "Popen", lambda args, **kw: calls.append((args, kw)))
-    mid = memo.add(conn, "바로 반영", NOW)
+    mid = memo.add(conn, "바로 반영", NOW, origin="top")
     assert len(calls) == 1
     args, kw = calls[0]
     assert args[-3:] == ["reminders", "sync", "--quiet"] and kw["start_new_session"] is True
@@ -331,14 +359,14 @@ def test_lock_busy_returns_quickly(conn, fake):
     fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
     try:
-        memo.add(conn, "잠김", NOW, notify=False)
+        memo.add(conn, "잠김", NOW, notify=False, origin="top")
         assert reminders.run(conn, fake, quiet=True) == 0 and fake.calls == []
     finally:
         os.close(fd)
 
 
 def test_dirty_runs_again(conn, fake):
-    memo.add(conn, "a", NOW, notify=False)
+    memo.add(conn, "a", NOW, notify=False, origin="top")
     _, dirty = reminders._paths()
     orig = fake.snapshot
     seen = []

@@ -134,7 +134,8 @@ CREATE TABLE IF NOT EXISTS memo (
     created_at      REAL NOT NULL,
     done_at         REAL
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
-    -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지)
+    -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지),
+    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL)
 );
 -- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
 CREATE TABLE IF NOT EXISTS reminder_link (
@@ -700,7 +701,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("spawned_work", "launch_expires_at", "REAL"),
               # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
               ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
-              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0")]
+              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
+              # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
+              ("memo", "origin", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
