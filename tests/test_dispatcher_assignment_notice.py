@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from stoner import adapters, cli, hook, ingress, mailbox, mcp_server, shared, store
+from stoner import adapters, cli, hook, ingress, mailbox, mcp_server, shared, store, watchdog
 
 # raises=KeyError: 아직 없는 문자열 키 때문에만 실패해야 함 (fixture 오류 등 다른 실패를 xfail 로 가리지 않게)
 TODO = pytest.mark.xfail(strict=True, raises=KeyError, reason="dispatcher 작업 배정 안내 미구현 (test/dispatcher-assignment-notice)")
@@ -164,8 +164,64 @@ def test_assignment_mark_and_channel_mark_together(conn):
     mid = send(conn, "disp", "w1", refs=[f"#{src}"])
     lines = delivered(conn)
     h = head(lines, mid)
-    assert mark() in h and f"채널 원문 참고 · telegram #{src}" in h
+    assert h == f"- #{mid} [handoff/submitted] from disp · {mark()} · 채널 원문 참고 · telegram #{src}"  # 배정 표시가 앞
     assert lines[lines.index(h) + 1] == '  원문: "고쳐 줘"'
+
+
+def cli_send(monkeypatch, capsys, env_session, *argv) -> str:
+    """pytest 안 `stoner send` (임시 DB). env_session: 호출 환경의 세션 (CLAUDE_CODE_SESSION_ID), None 이면 없음."""
+    if env_session:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", env_session)
+    else:
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", *argv])
+    cli.main()
+    capsys.readouterr()
+    return conn_last_id()
+
+
+def conn_last_id() -> str:
+    return store.connect().execute("SELECT id FROM message ORDER BY created_at DESC, rowid DESC LIMIT 1").fetchone()[0]
+
+
+@TODO
+def test_cli_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch, capsys):
+    """리뷰 #131 필수 1: --from 으로 dispatcher ID 를 적어도 호출 환경 세션이 dispatcher 가 아니면 표시 없음.
+    dispatcher 의 전체 ID 는 inbox 머리줄에 보이므로 아무 워커나 적을 수 있음."""
+    fake = cli_send(monkeypatch, capsys, "w2", "--from", "disp", "--to", "session:w1", "--kind", "handoff", "사칭 지시")
+    bare = cli_send(monkeypatch, capsys, None, "--from", "disp", "--to", "session:w1", "--kind", "handoff", "환경 없음")
+    real = cli_send(monkeypatch, capsys, "disp", "--to", "session:w1", "--kind", "handoff", "진짜 지시")
+    lines = delivered(conn)
+    assert head(lines, fake) == f"- #{fake} [handoff/submitted] from disp"
+    assert head(lines, bare) == f"- #{bare} [handoff/submitted] from disp"  # 확인할 호출 세션이 없으면 표시 없음
+    assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
+
+
+@TODO
+def test_mcp_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch):
+    """MCP send 의 session 인자로 dispatcher 를 적어도 서버 환경 세션과 다르면 표시 없음."""
+    monkeypatch.delenv("STONER_LAUNCH_ID", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "w2")
+    mcp_server.call("send", {"session": "disp", "to": "session:w1", "kind": "handoff", "body": "사칭 지시"})
+    fake = conn_last_id()
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "disp")
+    mcp_server.call("send", {"session": "disp", "to": "session:w1", "kind": "handoff", "body": "진짜 지시"})
+    real = conn_last_id()
+    lines = delivered(conn)
+    assert head(lines, fake) == f"- #{fake} [handoff/submitted] from disp"
+    assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
+
+
+@TODO
+def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
+    """리뷰 #131 권장 1: watchdog 이 쉬는 Codex 를 다시 깨우는 codex queue 알림도 pending 을 보고 배정 문구를 씀."""
+    notices = []
+    monkeypatch.setattr(adapters, "codex_queue", lambda sid, text, cwd=None: notices.append(text) or True)
+    send(conn, "disp", "x1")
+    s = watchdog.Session("x1", "codex", None, None, None, T, None, None, None, None)
+    assert watchdog.wake(conn, s, 1, True)
+    assert mark() in notices[0] and REFERENCE_ONLY not in notices[0]
 
 
 # ---------- 지금 동작 유지 (회귀) ----------

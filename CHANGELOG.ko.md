@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 테스트만: dispatcher 가 보낸 handoff·event 를 작업 배정으로 표시하는 동작(hook-inject, Codex queue 알림, CLI inbox, MCP inbox)의 strict xfail 테스트와 설계 메모(`docs/design/dispatcher-assignment-notice.md`)를 추가합니다. Codex 가 '참고 정보로만' 문구를 dispatcher 배정에도 적용해 handoff 를 수락만 하고 착수하지 않았습니다. 표시는 문구만 바꾸고 권한은 주지 않습니다. dispatcher 가 아닌 발신자의 메시지는 지금처럼 참고 정보 문구를 유지하는지 회귀 테스트로 고정합니다. 동작 변경은 없습니다.
+- 테스트만: dispatcher 가 보낸 handoff·event 를 작업 배정으로 표시하는 동작(hook-inject, Codex queue 알림, CLI inbox, MCP inbox)의 strict xfail 테스트와 설계 메모(`docs/design/dispatcher-assignment-notice.md`)를 추가합니다. Codex 가 '참고 정보로만' 문구를 dispatcher 배정에도 적용해 handoff 를 수락만 하고 착수하지 않았습니다. 표시는 문구만 바꾸고 권한은 주지 않습니다. 보낸 쪽이 호출한 세션 자신과 일치할 때만 붙으므로 `--from`·MCP `session` 인자로 dispatcher 를 적어도 표시가 붙지 않습니다. watchdog 의 Codex 재알림 경로도 다룹니다. dispatcher 가 아닌 발신자의 메시지는 지금처럼 참고 정보 문구를 유지하는지 회귀 테스트로 고정합니다. 동작 변경은 없습니다.
 
 - 테스트가 실제 사용자 DB 를 열 수 없게 합니다. pytest 안(`PYTEST_CURRENT_TEST` 또는 `_pytest` 로드)에서 `store.connect()`·읽기 전용 query 열기·검색 색인이 실제 홈의 `~/.stoner`, `~/.local/share/stoner`, 설치 표시 파일로 찾은 설치 폴더 안 경로(심볼릭 링크를 푼 위치 포함)를 파일을 만들기 전에 `RealDBInTest` 로 거부합니다. 실제 홈은 `HOME` 이 아니라 계정 정보에서 읽습니다. `tests/conftest.py` 가 격리 fixture 를 `__all__` 로 내보내 테스트 폴더 밖에서 `from tests.conftest import *` 해도 격리됩니다. 이 가드로 테스트 수집 중 `mcp_server` import 가 모듈 수준 `store.work_root()` 로 실제 DB 를 열고 스키마까지 올릴 수 있던 것을 찾아, 테스트 세션은 `pytest_configure` 에서 `STONER_DB` 를 임시 경로로 둡니다.
 
