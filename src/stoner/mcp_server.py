@@ -256,6 +256,7 @@ def call(name: str, args: dict) -> str:
                 lines.extend(f"    {line}" for line in m.body.splitlines())
                 if task_line := mailbox.assignment_line(conn, m):  # M1b: Rust stoner-mcp inbox 도 같은 줄
                     lines.append(task_line)
+            lines.extend(mailbox.handoff_lines(conn, [m for m, *_ in items]))  # #244 (Rust stoner-mcp inbox 도 같은 줄)
             return "\n".join(lines) or t("mcp.inbox_empty")
         if name == "bug_draft":
             from stoner import bugreport

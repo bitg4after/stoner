@@ -218,6 +218,14 @@
     "ko": "확인: stoner ack <id> | 답장: stoner send --reply <id> \"내용\"",
     "en": "ack: stoner ack <id> | reply: stoner send --reply <id> \"text\""
   },
+  "mailbox.handoff_ack": {
+    "ko": "handoff: 맡을지 정해 `stoner ack <id> --state accepted` 또는 `declined` 로 남기고, 끝나면 회신하고 `--state completed` 로 남긴다.",
+    "en": "handoff: decide whether to take it and record `stoner ack <id> --state accepted` or `declined`; when done, reply and record `--state completed`."
+  },
+  "mailbox.handoff_start": {
+    "ko": "착수: {ids} 는 dispatcher 작업 배정·사용자 채널 요청이므로 accepted 로 맡았으면 이번 턴에서 바로 작업을 시작한다 (수락만 하고 턴을 끝내면 일이 멈춘다).",
+    "en": "start: {ids} are dispatcher assignments or user channel requests; once accepted, start the work in this same turn (accepting and then ending the turn leaves the work stalled)."
+  },
   "ago.days": {
     "ko": "{n}일 전",
     "en": "{n}d ago"
