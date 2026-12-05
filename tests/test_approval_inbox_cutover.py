@@ -5,6 +5,7 @@ read-only "approval inbox --json". The existing "approval --json" remains the ra
 shadow report. All writes and card decisions below use temporary stores and fake channels.
 """
 import json
+import re
 import sys
 import time
 
@@ -131,6 +132,48 @@ def test_independent_cutover_and_rollback_preserve_rows_and_history(mixed, comma
         assert (source_rows(mixed), transitions(mixed)) == baseline
 
 
+SOURCES = ("run", "remote", "operation", "codex")
+
+
+def add_operation(db, op_id, state="presented"):
+    db.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest,"
+               " created_at, expires_at, state) VALUES (?,'attachment',?,'report','telegram:test','abc',?,?,?)",
+               (op_id, WORKER, NOW - 30, NOW + 570, state))
+
+
+@m2c
+def test_every_source_starts_legacy_and_bad_switches_change_nothing(mixed, command):
+    assert {k: inbox(command)["sources"][k] for k in SOURCES} == dict.fromkeys(SOURCES, "legacy")
+    switch(command, "run")
+    evidence = (approval.items(mixed), transitions(mixed), source_rows(mixed))
+    for bad in (("foo", "ledger"), ("run", "bogus"), ("remote", "bogus"), ("", "ledger")):
+        command("source", *bad, ok=False)
+    assert {k: inbox(command)["sources"][k] for k in SOURCES} == {**dict.fromkeys(SOURCES, "legacy"), "run": "ledger"}
+    assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
+
+
+@m2c
+@pytest.mark.parametrize("defect", ["count", "state"])
+def test_gate_compares_the_operation_source_on_its_own(mixed, command, defect):
+    inbox(command)  # Verify the new interface before seeding the native S9 source.
+    with mixed:
+        add_operation(mixed, "op")
+        if defect == "state":
+            approval.follow(mixed, "operation", ["op"], NOW)
+            mixed.execute("UPDATE approval SET state='expired' WHERE source_kind='operation'")
+    evidence = (approval.items(mixed), transitions(mixed), source_rows(mixed))
+    switch(command, "operation", ok=False)
+    switch(command, "run")
+    data = inbox(command)
+    comparison = data["comparison"]["operation"]
+    if defect == "state":
+        assert comparison["state_mismatches"] == 1
+    else:
+        assert (comparison["source_count"], comparison["ledger_count"]) == (1, 0)
+    assert (data["sources"]["operation"], data["sources"]["run"]) == ("legacy", "ledger")
+    assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
+
+
 @m2c
 @pytest.mark.parametrize("defect", ["count", "state", "missed_event"])
 def test_gate_refuses_dirty_source_without_repair_and_allows_clean_peer(mixed, command, defect):
@@ -197,7 +240,8 @@ def test_task_board_and_telegram_render_the_same_projected_risk_and_order(mixed,
     assert {item["subject"] for item in ordered} == {"first label", "second label"}
     for view in (tasks.render(mixed, NOW), remote.pending(mixed, NOW)):
         lines = view.splitlines()
-        positions = [next(i for i, line in enumerate(lines) if item["subject"] in line and item["risk"] in line)
+        positions = [next(i for i, line in enumerate(lines)
+                          if item["subject"] in line and re.search(rf"\b{re.escape(item['risk'])}\b", line))
                      for item in ordered]
         assert positions[0] < positions[1]
 
@@ -241,45 +285,61 @@ def test_s9_native_id_state_and_deadline_survive_repeated_projection(mixed, comm
     assert approval_row(mixed, "run", "shared") == "presented"
 
 
-@m2c
-def test_cutover_rollback_keeps_codex_card_decisions_in_the_bridge(mixed, command):
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_cutover_rollback_keeps_codex_card_decisions_in_the_bridge(mixed, command, mode):
     bridge, events = produced(click=False)
     offer = events[0]
     with mixed:
         approval.record(mixed, offer)
-    switch(command, "codex")
-    assert any((i["source_kind"], i["source_id"], i["state"]) == ("codex", offer["source_id"], "presented")
-               for i in inbox(command)["items"])
-    switch(command, "codex", "legacy")
+    if mode == "ledger":
+        switch(command, "codex")
+        assert any((i["source_kind"], i["source_id"], i["state"]) == ("codex", offer["source_id"], "presented")
+                   for i in inbox(command)["items"])
+        switch(command, "codex", "legacy")
     assert bridge.sent == []
     assert approval_row(mixed, "codex", offer["source_id"]) == "presented"
     bridge.app.click(bridge.bot.callback())
     assert bridge.sent == [{"id": 0, "result": {"decision": "accept"}}]
 
 
+@pytest.mark.parametrize("card", ["original", "different-card"])
 @pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
-def test_wrong_card_cannot_decide_a_remote_item_or_issue_a_grant(mixed, command, mode):
+def test_only_the_original_card_decides_a_remote_item_or_issues_a_grant(mixed, command, mode, card, monkeypatch):
+    # A grantable away-mode prompt: everything but the card check would let "g" answer it and issue a grant.
+    monkeypatch.setattr(store, "approvals_trusted", lambda: True)
     with mixed:
-        mixed.execute("UPDATE remote_ask SET state='sent', external_id='original', thread_ref='chat' WHERE token='shared'")
+        mixed.execute("UPDATE remote_ask SET state='sent', external_id='original', thread_ref='chat', mode='away', "
+                      "grant_kind='Bash: git log', grant_root='/tmp' WHERE token='shared'")
         approval.follow(mixed, "remote", ["shared"], NOW)
+    assert remote._grantable(mixed, remote._rows(mixed, "token = ?", ("shared",))[0])
     if mode == "ledger":
         switch(command, "remote")
     with mixed:
+        # A forged display row claims the other card approved it; only the source card check may decide.
         mixed.execute("UPDATE approval SET state='approved', receipt_ref='different-card' WHERE source_kind='remote'")
-        _, edited = remote.answer_button(mixed, "chat", "different-card", "ask:shared:g", NOW, author="telegram:owner")
-    assert edited is None
-    assert mixed.execute("SELECT state, answer FROM remote_ask WHERE token='shared'").fetchone() == ("sent", None)
-    assert mixed.execute("SELECT COUNT(*) FROM remote_grant").fetchone() == (0,)
+        _, edited = remote.answer_button(mixed, "chat", card, "ask:shared:g", NOW, author="telegram:owner")
+    asked = mixed.execute("SELECT state, answer FROM remote_ask WHERE token='shared'").fetchone()
+    grants = mixed.execute("SELECT COUNT(*) FROM remote_grant").fetchone()[0]
+    ledger = mixed.execute("SELECT state, decided_at, receipt_ref FROM approval "
+                           "WHERE source_kind='remote' AND source_id='shared'").fetchone()
+    if card == "original":
+        # Legacy writes continue in either mode: the source row, the grant and the dual-written ledger row.
+        assert edited is not None and asked == ("done", "y") and grants == 1
+        assert ledger == ("approved", NOW, None)
+    else:
+        assert edited is None and asked == ("sent", None) and grants == 0
+        assert ledger == ("approved", None, "different-card")
 
 
-@m2c
-def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command, monkeypatch, mode):  # noqa: F811
     monkeypatch.setattr(time, "time", lambda: T0)
     rid = register(env, script(env))
     code = announce(env)
-    switch(command, "run")
-    assert any(i["source_id"] == rid for i in inbox(command)["items"])
-    switch(command, "run", "legacy")
+    if mode == "ledger":
+        switch(command, "run")
+        assert any(i["source_id"] == rid for i in inbox(command)["items"])
+        switch(command, "run", "legacy")
     userrun.reset()
     userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
     _, reply = type_code(env, code, now=T0 + 2)
@@ -307,3 +367,23 @@ def test_s9_display_cannot_extend_or_consume_a_live_source_card(operation_env, m
     s9.type_in(e, s9.group(1, s9.code_of(e)), deadline)
     s9.cycle(e, deadline + 1)
     assert s9.only(e)["state"] == "expired" and s9.delivered(e) == []
+
+
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_s9_forged_ledger_approval_neither_delivers_nor_consumes_the_code(operation_env, mode, command, monkeypatch):  # noqa: F811
+    e = operation_env
+    s9.refuse_attach(e, monkeypatch)
+    source = s9.only(e)
+    s9.cycle(e, source["created_at"] + 1)
+    code = s9.code_of(e)
+    if mode == "ledger":
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        switch(command, "operation")
+    with e.conn:
+        e.conn.execute("UPDATE approval SET state='approved', decided_at=?, actor_ref='telegram:owner' "
+                       "WHERE source_kind='operation' AND source_id=?", (source["created_at"] + 2, source["id"]))
+    s9.cycle(e, source["created_at"] + 3)
+    assert s9.only(e)["state"] == "presented" and s9.delivered(e) == []
+    # The legitimate code still works: the forged display row consumed nothing.
+    s9.type_in(e, s9.group(1, code), source["created_at"] + 30)
+    assert s9.only(e)["state"] == "approved" and len(s9.delivered(e)) == 1
