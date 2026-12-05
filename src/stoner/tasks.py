@@ -609,11 +609,19 @@ def overdue_decisions(conn, now: float, rows=None, *, include_memos=True) -> lis
 def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     open_rows, done_rows = board(conn, now, tag)
     out = overdue_decisions(conn, now, open_rows, include_memos=not tag)
-    approvals = [] if tag else conn.execute(
+    from stoner import approval
+    selected = {} if tag else approval.modes(conn)
+    approvals = [] if tag or selected[approval.REMOTE] == approval.LEDGER else conn.execute(
         "SELECT DISTINCT session_id FROM remote_ask WHERE state = 'sent' AND kind = 'permission' ORDER BY session_id"
     ).fetchall()
     if approvals:
         out.append(f"[{t('승인 대기')}] " + ", ".join(sid[:8] for sid, in approvals))
+    # M2c: a source shown from the ledger lists its open items here in inbox order (the same as /pending)
+    shown = [i for k, m in selected.items() if m == approval.LEDGER for i in approval.open_items(conn, k, m)]
+    if shown:
+        shown.sort(key=approval.sort_key)
+        out.append(f"[{t('승인 대기')}] {len(shown)}")
+        out += [f"  {approval.line(i, (i.get('requested_by') or '')[:8] or None)}" for i in shown]
     # M1c: nothing reassigns an expired assignment yet, so the dispatcher re-hands it off from here
     from stoner import assignment
     shown = {r.task.id for r in open_rows}

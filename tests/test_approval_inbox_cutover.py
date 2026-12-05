@@ -26,8 +26,6 @@ class MissingCutover(Exception):
     pass
 
 
-m2c = pytest.mark.xfail(strict=True, raises=MissingCutover, reason="M2c approval inbox cutover is absent")
-
 
 @pytest.fixture
 def command(monkeypatch, capsys):
@@ -89,7 +87,7 @@ def test_default_legacy_views_use_source_even_when_the_shadow_disagrees(mixed):
     assert {m["source_kind"] for m in approval.mismatches(mixed, NOW)} == {"run", "remote"}
 
 
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_run_still_dual_writes_and_checks_the_original_approver(env, command, mode, monkeypatch):  # noqa: F811
     monkeypatch.setattr(time, "time", lambda: T0)
     rid = register(env, script(env))
@@ -112,7 +110,6 @@ def approval_row(db, kind, ref):
     return db.execute("SELECT state FROM approval WHERE source_kind=? AND source_id=?", (kind, ref)).fetchone()[0]
 
 
-@m2c
 @pytest.mark.parametrize(("first", "second"), [("run", "remote"), ("remote", "run")])
 def test_independent_cutover_and_rollback_preserve_rows_and_history(mixed, command, first, second):
     baseline = (source_rows(mixed), transitions(mixed))
@@ -141,7 +138,6 @@ def add_operation(db, op_id, state="presented"):
                (op_id, WORKER, NOW - 30, NOW + 570, state))
 
 
-@m2c
 def test_every_source_starts_legacy_and_bad_switches_change_nothing(mixed, command):
     assert {k: inbox(command)["sources"][k] for k in SOURCES} == dict.fromkeys(SOURCES, "legacy")
     switch(command, "run")
@@ -152,7 +148,6 @@ def test_every_source_starts_legacy_and_bad_switches_change_nothing(mixed, comma
     assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
 
 
-@m2c
 @pytest.mark.parametrize("defect", ["count", "state"])
 def test_gate_compares_the_operation_source_on_its_own(mixed, command, defect):
     inbox(command)  # Verify the new interface before seeding the native S9 source.
@@ -174,7 +169,6 @@ def test_gate_compares_the_operation_source_on_its_own(mixed, command, defect):
     assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
 
 
-@m2c
 @pytest.mark.parametrize("defect", ["count", "state", "missed_event"])
 def test_gate_refuses_dirty_source_without_repair_and_allows_clean_peer(mixed, command, defect):
     with mixed:
@@ -206,7 +200,6 @@ def test_gate_refuses_dirty_source_without_repair_and_allows_clean_peer(mixed, c
     assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
 
 
-@m2c
 def test_run_list_reads_selected_source_and_rollback_works_with_new_drift(mixed, command):
     original = userrun.pending_text(mixed)
     switch(command, "run")
@@ -223,7 +216,6 @@ def test_run_list_reads_selected_source_and_rollback_works_with_new_drift(mixed,
     assert approval_row(mixed, "run", "shared") == "revoked"
 
 
-@m2c
 def test_task_board_and_telegram_render_the_same_projected_risk_and_order(mixed, command):
     second = "bbbbbbbb-other-worker"
     with mixed:
@@ -246,7 +238,6 @@ def test_task_board_and_telegram_render_the_same_projected_risk_and_order(mixed,
         assert positions[0] < positions[1]
 
 
-@m2c
 def test_batch_preview_preserves_each_deadline_and_rechecks_expired_member(benv, command, monkeypatch):  # noqa: F811
     monkeypatch.setattr(time, "time", lambda: T0)
     early = register(benv, script(benv, "first.sh"), ttl=60)
@@ -264,7 +255,6 @@ def test_batch_preview_preserves_each_deadline_and_rechecks_expired_member(benv,
     assert row(benv, later)["expires_at"] == displayed[later] and row(benv, later)["state"] == "announced"
 
 
-@m2c
 @pytest.mark.parametrize("state", approval.STATES)
 def test_s9_native_id_state_and_deadline_survive_repeated_projection(mixed, command, state):
     inbox(command)  # Verify the new interface before seeding the native S9 source.
@@ -285,7 +275,7 @@ def test_s9_native_id_state_and_deadline_survive_repeated_projection(mixed, comm
     assert approval_row(mixed, "run", "shared") == "presented"
 
 
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_cutover_rollback_keeps_codex_card_decisions_in_the_bridge(mixed, command, mode):
     bridge, events = produced(click=False)
     offer = events[0]
@@ -303,7 +293,7 @@ def test_cutover_rollback_keeps_codex_card_decisions_in_the_bridge(mixed, comman
 
 
 @pytest.mark.parametrize("card", ["original", "different-card"])
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_only_the_original_card_decides_a_remote_item_or_issues_a_grant(mixed, command, mode, card, monkeypatch):
     # A grantable away-mode prompt: everything but the card check would let "g" answer it and issue a grant.
     monkeypatch.setattr(store, "approvals_trusted", lambda: True)
@@ -331,7 +321,7 @@ def test_only_the_original_card_decides_a_remote_item_or_issues_a_grant(mixed, c
         assert ledger == ("approved", None, "different-card")
 
 
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command, monkeypatch, mode):  # noqa: F811
     monkeypatch.setattr(time, "time", lambda: T0)
     rid = register(env, script(env))
@@ -347,7 +337,7 @@ def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command
     assert row(env, rid)["state"] not in ("requested", "announced")
 
 
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_s9_display_cannot_extend_or_consume_a_live_source_card(operation_env, mode, command, monkeypatch):  # noqa: F811
     e = operation_env
     s9.refuse_attach(e, monkeypatch)
@@ -369,7 +359,7 @@ def test_s9_display_cannot_extend_or_consume_a_live_source_card(operation_env, m
     assert s9.only(e)["state"] == "expired" and s9.delivered(e) == []
 
 
-@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+@pytest.mark.parametrize("mode", ["legacy", "ledger"])
 def test_s9_forged_ledger_approval_neither_delivers_nor_consumes_the_code(operation_env, mode, command, monkeypatch):  # noqa: F811
     e = operation_env
     s9.refuse_attach(e, monkeypatch)
