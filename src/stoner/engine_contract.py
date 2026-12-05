@@ -1301,7 +1301,15 @@ def recover(conn: sqlite3.Connection, session: str, agent: str, now: float) -> s
 
 def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
             perform: Callable[[str], str]) -> str:
-    """adapters.push 가 켜진 전달 방식에 쓰는 계약 경로.
+    """deliver_scoped 의 결과만 (대상 메시지 없이)."""
+    return deliver_scoped(conn, transport, session, agent, pending, now, perform)[0]
+
+
+def deliver_scoped(conn: sqlite3.Connection, transport: str, session: str, agent: str, pending, now: float,
+                   perform: Callable[[str], str]) -> tuple[str, list]:
+    """(결과, 그 결과가 다루는 메시지). "fallback"·"legacy" 의 메시지만 호출자가 다음 방식으로 보낼 수 있음:
+    다른 요청이 점유했거나 이미 전달·만료된 메시지는 빠짐 (fallback 은 효과 없음이 확인된 그 요청의 메시지).
+    adapters.push 가 켜진 전달 방식에 쓰는 계약 경로.
     "delivered"(우편함 반영까지 끝남) · "fallback"(효과 없음 확인, 이 호출자가 legacy 다음 방식을 맡음) ·
     "legacy"(제출 요구 없이 M8 이 이 방식의 깨우기를 인정하지 않음 — 이 방식을 기존 코드로) ·
     "wait"(효과 모름·우편함 반영 실패·대상 바뀜·M8 enforce 거절·다른 호출자가 이미 점유 — 다음 차례에 recover 가 이어 감).
@@ -1316,13 +1324,13 @@ def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, 
         live = set(ledger.live_messages(session, [m.id for m in pending], now))
         pending = [m for m in pending if m.id in live and m.id not in taken]
         if not pending:
-            return "wait"
+            return "wait", []
         ids = [m.id for m in pending]
         required, submitted = submitted_route(conn, session, ids)
         missing = [c for c in required if Core._status(decl, c) != "supported"]
         enforce = bool(missing) and engine_capabilities.mode(conn) == "enforce"
         if not enforce and Core._status(decl, REQUIRED["wake"]) != "supported":
-            return "legacy"  # 제출 요구 없이 이 방식의 깨우기 능력이 없음: 요청을 만들지 않고 기존 코드 그대로
+            return "legacy", ids  # 제출 요구 없이 이 방식의 깨우기 능력이 없음: 요청을 만들지 않고 기존 코드 그대로
         assignments = message_assignments(conn, session, ids)
         tasks = {a for a in assignments.values()}
         task, epoch = next(iter(tasks)) if len(tasks) == 1 else (None, None)
@@ -1354,7 +1362,7 @@ def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, 
                                           "없어 보내지 않았습니다 (요청 {rid}). 능력이 있는 세션으로 다시 배정하세요.",
                                           session=session[:8], transport=transport, missing=", ".join(missing),
                                           rid=env.request_id))
-            return "wait"
+            return "wait", []
         core = _core(conn, ledger, now, assignments)
         notice = adapters.pending_notice(conn, session, pending)
         core.register(LegacyTransport(conn, transport, engine, session, perform, notice, ledger))
@@ -1366,11 +1374,11 @@ def deliver(conn: sqlite3.Connection, transport: str, session: str, agent: str, 
         r = core.send(transport, env, route=route)
     if Core._confirmed_wake(r):
         if not ledger.is_reflected(key):
-            return "wait"  # 접수는 됐지만 우편함 반영 실패: 완료 표시·대기자 해제는 반영 뒤 (recover)
+            return "wait", []  # 접수는 됐지만 우편함 반영 실패: 완료 표시·대기자 해제는 반영 뒤 (recover)
         if transport == "codex-queue":
             with conn:
                 adapters.stop_waiter(conn, session)
-        return "delivered"
+        return "delivered", ids
     if may_fallback(r) and core.claim_fallback(transport, env, r):
-        return "fallback"
-    return "wait"
+        return "fallback", ledger.messages(key)  # 효과 없음이 확인된 이 요청의 메시지만 다음 방식으로
+    return "wait", []
