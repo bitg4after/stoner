@@ -30,9 +30,6 @@ class MissingM8(Exception):
     """Only absence of the new interface is an expected failure."""
 
 
-m8 = pytest.mark.xfail(strict=True, raises=MissingM8, reason="M8 explain-only interface is not implemented")
-
-
 @pytest.fixture
 def conn(monkeypatch, tmp_path):
     monkeypatch.setenv("STONER_LANG", "en")
@@ -130,7 +127,6 @@ def declarations():
         raise
 
 
-@m8
 @pytest.mark.parametrize(("engine", "transport", "supported"), [
     ("claude", "claude-rewake", {"wake@idle"}),
     ("codex", "codex-queue", {"wake@idle"}),
@@ -152,7 +148,6 @@ def test_versioned_declaration_names_l4_operation_and_evidence(engine, transport
             assert entry["evidence"] and table["adapter_version"]
 
 
-@m8
 def test_unverified_adapter_version_does_not_inherit_tested_support():
     table = declarations().declaration("codex", "codex-queue", adapter_version="unverified-future-version")
     assert all(table["capabilities"][name]["status"] == "unknown" for name in OPERATIONS)
@@ -187,7 +182,6 @@ def explain(conn, monkeypatch, capsys):
     return preview
 
 
-@m8
 def test_explicit_target_lists_missing_requirements_and_a_capable_alternative(conn, explain):
     plan = explain(f"session:{PASSIVE}", "wake@idle")
     assert plan["target"] == PASSIVE
@@ -208,7 +202,6 @@ def recipients(plan):
     return sorted((r["session_id"], r["missing"]) for r in plan["recipients"])
 
 
-@m8
 def test_candidate_filter_resolves_actual_transport_within_the_same_engine(conn, explain):
     plan = explain("agent:codex", "wake@idle")
     assert recipients(plan) == sorted([(PASSIVE, ["wake@idle"]), (QUEUE, [])])
@@ -217,7 +210,6 @@ def test_candidate_filter_resolves_actual_transport_within_the_same_engine(conn,
     assert plan["missing"] == []
 
 
-@m8
 def test_passive_only_pool_provides_a_next_action(conn, explain):
     with conn:
         store.touch_session(conn, QUEUE, time.time(), ended=True)
@@ -229,7 +221,6 @@ def test_passive_only_pool_provides_a_next_action(conn, explain):
     assert plan["next_action"] == "select_capable_session"
 
 
-@m8
 @pytest.mark.parametrize(("supported", "required"), [
     ("ask.present", "observe.permission"),
     ("ask.present", "observe.question"),
@@ -258,7 +249,6 @@ def test_handoff_needs_each_requested_direction(explain, monkeypatch, supported,
     assert explain(target, supported, required)["missing"] == [required]
 
 
-@m8
 def test_dead_target_retains_declaration_but_cannot_take_an_idle_wake(conn, explain):
     target = f"session:{QUEUE}"
     assert explain(target, "wake@idle")["eligible"] is True
@@ -270,7 +260,6 @@ def test_dead_target_retains_declaration_but_cannot_take_an_idle_wake(conn, expl
     assert plan["eligible"] is False
 
 
-@m8
 def test_missing_codex_cli_makes_queue_wake_ineligible(explain, monkeypatch):
     monkeypatch.setattr(adapters, "codex_cli", lambda: None)
     plan = explain(f"session:{QUEUE}", "wake@idle")
@@ -278,7 +267,6 @@ def test_missing_codex_cli_makes_queue_wake_ineligible(explain, monkeypatch):
     assert plan["eligible"] is False
 
 
-@m8
 def test_informational_preview_needs_no_wake_or_receipt(conn, explain):
     plan = explain(f"session:{PASSIVE}", kind="event")
     assert plan["target"] == PASSIVE
@@ -286,7 +274,6 @@ def test_informational_preview_needs_no_wake_or_receipt(conn, explain):
     assert conn.execute("SELECT COUNT(*) FROM message").fetchone() == (0,)
 
 
-@m8
 def test_repeated_preview_after_turnover_never_dispatches_or_changes_assignments(conn, explain):
     with conn:
         conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('dispatcher', ?)", (time.time(),))
