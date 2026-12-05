@@ -73,22 +73,32 @@ class Clock:
             seconds -= s
             assignment.tick(self.conn, self.wall)
 
+    def sleep(self, seconds):
+        """The Mac slept: one sample after a sleep-sized gap, no active time."""
+        self.wall += seconds
+        assignment.tick(self.conn, self.wall)
+
 
 class FakeAdapter:
     """alive · wake · launch, recorded. Nothing real is spawned, woken or ended."""
 
-    def __init__(self, alive=(WORK, DISP)):
-        self.alive_set, self.woken, self.launched, self.fail_launch = set(alive), [], [], False
+    def __init__(self, alive=(WORK, DISP), unknown=()):
+        self.alive_set, self.unknown, self.woken, self.launched, self.fail_launch = set(alive), set(unknown), [], [], False
+        self.reach, self.cwds = True, []
 
-    def alive(self, sid: str) -> bool:
+    def alive(self, sid: str) -> bool | None:
+        """True live · False confirmed ended · None liveness not observable."""
+        if sid in self.unknown:
+            return None
         return sid in self.alive_set
 
     def wake(self, sid: str) -> bool:
         self.woken.append(sid)
-        return True
+        return self.reach
 
     def launch(self, conn, sid: str, cwd: str, title: str | None) -> None:
         self.launched.append(sid)
+        self.cwds.append(cwd)
         if self.fail_launch:
             raise OSError("spawn failed")
 
@@ -184,10 +194,33 @@ def test_candidate_notice_survives_the_watchdog_prune_window(conn):
     clock, fake = Clock(conn), FakeAdapter()
     clock.run(LEASE + 60)
     fake.check(conn, clock.wall)
-    later = clock.wall + 3 * 86400
-    watchdog.prune(conn, later)
-    fake.check(conn, later)
+    for days in (3, 15, 30):  # the assignment stays open and its session keeps showing activity
+        later = clock.wall + days * 86400
+        touch(conn, WORK, later - 60)
+        watchdog.prune(conn, later)
+        fake.check(conn, later)
     assert len([b for b in events_to(conn, DISP) if f"#{tid}" in b]) == 1
+
+
+def test_candidate_record_goes_when_the_assignment_ends(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    with conn:
+        conn.execute("UPDATE assignment SET ended_at = ? WHERE task_id = ?", (clock.wall, tid))
+    fake.check(conn, clock.wall + 5)
+    assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = 'lease-candidate'").fetchone()[0] == 0
+
+
+def test_off_leaves_a_pending_launch_intent_untouched(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    new = "n" * 8 + "-0000-0000-0000-000000000009"
+    epoch, _ = assignment.reassign(conn, tid, 1, new, clock.wall)
+    assignment.intend_launch(conn, tid, epoch, clock.wall)
+    fake.check(conn, clock.wall + lease_failover.LAUNCH_GRACE + 10)
+    assert intents(conn, tid) == [(2, "pending")] and fake.launched == []
 
 
 # ---------------------------------------------------------------- on: resume first
@@ -235,9 +268,11 @@ def test_no_answer_within_resume_window_reassigns_under_cas(conn):
     clock, fake = Clock(conn), FakeAdapter()
     clock.run(LEASE + 60)
     fake.check(conn, clock.wall)
-    fake.check(conn, clock.wall + RESUME - 10)
+    clock.run(RESUME - 10)  # the answer window runs in listener-active time
+    fake.check(conn, clock.wall)
     assert fake.launched == []
-    fake.check(conn, clock.wall + RESUME + 10)
+    clock.run(20)
+    fake.check(conn, clock.wall)
     assert len(fake.launched) == 1
     new = fake.launched[0]
     rows = epochs(conn, tid)
@@ -336,6 +371,197 @@ def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
     assignment.reassign(conn, tid, 1, other, clock.wall)  # the dispatcher moved it first
     assert lease_failover.replace(conn, tid, 1, clock.wall, launch=fake.launch, reason="ended") is None
     assert fake.launched == []
+
+
+# ---------------------------------------------------------------- review #164: when in doubt, do not reassign
+
+class Snapshot:
+    """agents.LiveSessionSnapshot stand-in: `agents` lists the agents whose process list was collected."""
+
+    def __init__(self, pids=None, agents=("claude",)):
+        self.pids, self.agents = dict(pids or {}), set(agents)
+
+
+def handoff_of(conn, tid):
+    return conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+
+
+def test_unreached_wake_is_never_a_definitive_failure(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.reach = False  # no transport reached the session; the wake event is only queued
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME * 4)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+    (event,) = conn.execute("SELECT id FROM message WHERE kind = 'event' AND to_value = ? AND sender = 'stoner'",
+                            (WORK,)).fetchone()
+    with conn:  # the session picked the wake event up: the answer window starts now
+        conn.execute("INSERT INTO delivery (message_id, session_id, delivered_at) VALUES (?, ?, ?)",
+                     (event, WORK, clock.wall))
+    fake.check(conn, clock.wall)
+    clock.run(RESUME - 10)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+    clock.run(20)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+
+
+def test_host_sleep_after_the_wake_is_not_counted_as_no_answer(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    clock.sleep(3600)  # an hour asleep: no listener-active time passed
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_unobservable_liveness_keeps_the_epoch(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(unknown=(WORK,))
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_failed_process_list_and_unknown_pid_is_not_an_ended_session(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock = Clock(conn)
+    clock.run(60)
+    launched = []
+    # the process list could not be collected (no agents), the session has no pid and no end record
+    lease_failover.check(conn, clock.wall, live=Snapshot(agents=()), wake=lambda sid: True,
+                         launch=lambda c, sid, cwd, title: launched.append(sid))
+    assert launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_activity_does_not_revive_every_task_of_a_session_with_several(conn):
+    first, _ = assigned(conn, "fix the release script")
+    second, _ = assigned(conn, "update the changelog")
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    touch(conn, WORK, clock.wall + 10)  # session activity alone names neither task
+    with pytest.raises(assignment.Held), conn:  # a reply on the first task's handoff names that task
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                     reply_to=handoff_of(conn, first), body="still on it", now=clock.wall + 20)
+    fake.check(conn, clock.wall + 30)
+    assert assignment.heartbeat(conn, first, 1, WORK) is not None
+    with pytest.raises(assignment.Expired):
+        assignment.heartbeat(conn, second, 1, WORK)
+    clock.run(RESUME + 10)
+    fake.check(conn, clock.wall)
+    # the second task stays watched; with a live, busy holder it is a candidate, not an automatic relaunch
+    assert fake.launched == [] and [e[:3] for e in epochs(conn, second)] == [(1, WORK, False)]
+    assert any(f"#{second}" in b for b in events_to(conn, DISP))
+
+
+def test_relaunch_after_a_failed_spawn_keeps_the_project_folder(conn, monkeypatch, tmp_path):
+    root, project = tmp_path / "code", tmp_path / "code" / "proj"
+    project.mkdir(parents=True)
+    monkeypatch.setenv("STONER_ROOT", str(root))
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET start_cwd = ? WHERE session_id = ?", (str(project), WORK))
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    fake.fail_launch = True
+    fake.check(conn, clock.wall)
+    fake.fail_launch = False
+    fake.check(conn, clock.wall + lease_failover.RETRY_SEC + 1)
+    assert fake.cwds == [str(project.resolve())] * 2
+
+
+def test_round_queries_do_not_grow_with_healthy_assignments(conn):
+    def build(n: int) -> tuple[Snapshot, list[str]]:
+        sids = [f"{i:08x}-1111-0000-0000-000000000000" for i in range(n)]
+        with conn:
+            conn.execute("DELETE FROM assignment")
+            for sid in sids:
+                store.insert_session(conn, sid, "claude", "1", "", "/tmp", None, NOW - 100)
+                mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=sid, body="do it",
+                             now=NOW - 50, subject=f"job {sid[:8]}")
+        return Snapshot({s: 1000 + i for i, s in enumerate(sids)}), sids
+
+    def selects(snap) -> int:
+        seen = []
+        conn.set_trace_callback(lambda sql: seen.append(sql) if sql.lstrip().upper().startswith("SELECT") else None)
+        try:
+            lease_failover.check(conn, NOW, live=snap, wake=lambda sid: True, launch=lambda *a: None)
+        finally:
+            conn.set_trace_callback(None)
+        return len(seen)
+
+    Clock(conn)
+    small, _ = build(10)
+    assert conn.execute("SELECT COUNT(*) FROM assignment WHERE ended_at IS NULL").fetchone()[0] >= 10
+    few = selects(small)
+    big, _ = build(100)
+    many = selects(big)
+    assert many <= few + 5, (few, many)
+
+
+def _person_at_terminal(monkeypatch):
+    import os
+
+    from stoner import userrun
+    for key in list(os.environ):
+        if key.startswith(("CLAUDECODE", "CLAUDE_CODE_", "CODEX_", "STONER_LAUNCH_ID")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+
+
+def _typed(rewrite=None):
+    import re
+
+    def answer(prompt=""):
+        if rewrite:
+            rewrite()
+        return re.findall(r"\d{4}", prompt)[-1]
+    return answer
+
+
+def test_terminal_approval_turns_it_on(conn, monkeypatch, capsys):
+    import builtins
+    _person_at_terminal(monkeypatch)
+    monkeypatch.setattr(builtins, "input", _typed())
+    code, out = run_cli(monkeypatch, capsys, "config", "set", "assignment_failover", "on")
+    assert code == 0 and lease_failover.enabled(conn), out
+
+
+def test_agent_session_cannot_approve(conn, monkeypatch, capsys):
+    import builtins
+    _person_at_terminal(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(builtins, "input", _typed())
+    run_cli(monkeypatch, capsys, "config", "set", "assignment_failover", "on")
+    code, _ = run_cli(monkeypatch, capsys, "config", "approve", "assignment_failover")
+    assert code != 0 and not lease_failover.enabled(conn)
+
+
+def test_value_rewritten_while_waiting_for_the_number_is_not_approved(conn, monkeypatch, capsys):
+    import builtins
+
+    from stoner import guard_exception
+    _person_at_terminal(monkeypatch)
+
+    def rewrite():
+        other = store.connect()
+        with other:  # another `stoner config set assignment_failover on` while the prompt is open
+            store.set_setting(other, "assignment_failover", "on")
+            guard_exception.forget(other, "assignment_failover")
+        other.close()
+    monkeypatch.setattr(builtins, "input", _typed(rewrite))
+    run_cli(monkeypatch, capsys, "config", "set", "assignment_failover", "on")
+    assert not lease_failover.enabled(conn)
 
 
 # ---------------------------------------------------------------- wiring
