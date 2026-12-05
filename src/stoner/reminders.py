@@ -194,15 +194,21 @@ def fingerprint(m) -> tuple:
 def _reconcile(m, link: Link, r: Remote, mode: str, now: float, plan: Plan, allow_pull: bool = True) -> None:
     """연결된 메모 하나: 완료 체크 가져오기·충돌 판정·제목/기한 갱신."""
     want_done = m.done_at is not None
+    link_done = None
     if allow_pull and r.done != link.pushed_done and r.done != want_done:
         # 미리알림 쪽이 바뀜. stoner 쪽도 마지막으로 보낸 뒤 바뀌었고 그게 더 늦으면(같으면) stoner 가 이김
         touched = max(m.changed_at or 0, m.done_at or 0, m.created_at)
         if not (touched > link.pushed_at and touched >= (r.modified or 0)):
             plan.pulls.append((m.id, r.done))
             want_done = r.done
+    elif not allow_pull and r.done and not want_done:
+        # 연결 복구인데 사용자가 미리알림에서 이미 완료함: 완료 쪽을 따름 (체크를 되돌리지 않음).
+        # 이번엔 연결이 없어 메모에 쓸 수 없으므로, 원격 체크는 그대로 두고 연결에는 '아직 완료를 안 보냄'으로 남김
+        # → 다음 회차가 이를 사용자 체크로 보고 메모로 가져옴 (보통 경로의 다시 확인·충돌 규칙을 그대로 거침)
+        want_done, link_done = True, False
     title = title_for(m, mode)
     h = digest(title, m.until)
-    new = replace(link, seen_modified=r.modified, pushed_done=want_done)
+    new = replace(link, seen_modified=r.modified, pushed_done=want_done if link_done is None else link_done)
     if h != link.pushed_hash or r.done != want_done:
         token = (marker(r.notes) or (0, ""))[1] or new_token()
         plan.ops.append(Op("update", m.id, link.rid, title, notes_for(m.id, token), m.until, want_done))
@@ -228,6 +234,14 @@ def plan(memos: dict, users: set[int], links: dict[int, Link], list_id: str, rem
             continue
         m, r = memos.get(mid), remote.get(link.rid)
         if list_id and link.list_id != list_id:  # 목록이 바뀜 (설정·다른 목록) ≠ 사용자가 지움 → 새 목록에 다시 만듦
+            # 먼저 새 목록에 만들다 멈춘 항목(표식)이 있는지 대조: 정확히 하나면 그걸로 잇고, 둘 이상이면 보류
+            found = by_token.get((mid, pending[mid]), []) if mid in pending else []
+            if len(found) > 1:
+                continue
+            if len(found) == 1 and m is not None and eligible(m, users):
+                r = found[0]
+                _reconcile(m, Link(mid, r.rid, list_id, "", False, 0.0), r, mode, now, out, allow_pull=False)
+                continue
             out.links[mid] = None
             if m is not None and eligible(m, users) and m.done_at is None:
                 out.tokens[mid] = token()
@@ -247,8 +261,11 @@ def plan(memos: dict, users: set[int], links: dict[int, Link], list_id: str, rem
         m = memos.get(mid)
         if mid in links or mid in blocked or (m is not None and eligible(m, users) and m.done_at is None):
             continue
+        found = by_token.get((mid, tok), [])
+        if len(found) > 1:  # 같은 표식이 둘 이상 — 사용자 복사본일 수 있음: 지우지 않고 표식도 남김 (보류)
+            continue
         out.cleanup.add(mid)
-        out.ops += [Op("delete", mid, r.rid) for r in by_token.get((mid, tok), [])]
+        out.ops += [Op("delete", mid, r.rid) for r in found]
     for m in memos.values():
         if m.id in links or m.id in blocked or not eligible(m, users):
             continue
@@ -362,6 +379,18 @@ def _record_results(conn, ops: list[Op], results: list[Result], now: float) -> l
     return stuck
 
 
+def _sole_deletes(items: dict[str, Remote], pending: dict[int, str]) -> tuple[list[Op], set[int]]:
+    """연결 전에 멈춘 만들기의 항목 지우기: 표식이 정확히 하나 맞을 때만 지움. 둘 이상이면 사용자 복사본일 수 있어
+    아무것도 지우지 않고 그 메모를 돌려줌 (보류: 표식은 남김). 돌려줌: (지우기 op, 보류한 메모 ID)."""
+    found: dict[int, list[str]] = {}
+    for it in items.values():
+        mk = marker(it.notes)
+        if mk and pending.get(mk[0]) == mk[1]:
+            found.setdefault(mk[0], []).append(it.rid)
+    ops = [Op("delete", mid, rids[0]) for mid, rids in found.items() if len(rids) == 1]
+    return ops, {mid for mid, rids in found.items() if len(rids) > 1}
+
+
 def _clear_stale_creates(conn, adapter: Adapter, name: str) -> set[int]:
     """다른 목록(설정을 바꾸기 전 목록)을 향해 만들다 멈춘 요청: 그 목록에서 표식이 맞는 항목만 지우고 표식을 비움.
     그 목록을 읽거나 지우지 못하면 표식을 남기고 그 메모는 이번 회차에 새로 만들지 않음 (돌려줌: 그런 메모 ID)."""
@@ -371,13 +400,12 @@ def _clear_stale_creates(conn, adapter: Adapter, name: str) -> set[int]:
         group = [r for r in rows if r[2] == old]
         try:
             _, items = adapter.snapshot(old, create=False)
-            ops = [Op("delete", mid, it.rid) for mid, tok, _ in group for it in items.values()
-                   if marker(it.notes) == (mid, tok)]
+            ops, ambiguous = _sole_deletes(items, {mid: tok for mid, tok, _ in group})
             results = adapter.apply(old, ops) if ops else []
         except ReminderError:
             held |= {r[0] for r in group}
             continue
-        failed = {r.memo_id for r in results if not (r.ok or r.error == GONE)}
+        failed = {r.memo_id for r in results if not (r.ok or r.error == GONE)} | ambiguous
         held |= failed
         with conn:
             for mid, _, _ in group:
@@ -484,12 +512,13 @@ def purge(conn, adapter: Adapter) -> tuple[int, int]:
     ops = [Op("delete", lk.memo_id, lk.rid) for lk in live]
     pending = {mid: tok for mid, tok, where in conn.execute("SELECT memo_id, token, list_name FROM reminder_create")
                if where in ("", name) and mid not in links}
+    ambiguous: set[int] = set()
     if pending:
         _, items = adapter.snapshot(name, create=False)
-        ops += [Op("delete", mid, it.rid) for it in items.values() for mid, tok in pending.items()
-                if marker(it.notes) == (mid, tok)]
+        more, ambiguous = _sole_deletes(items, pending)
+        ops += more
     results = adapter.apply(name, ops) if ops else []
-    bad = {r.memo_id for r in results if not (r.ok or r.error == GONE)}
+    bad = {r.memo_id for r in results if not (r.ok or r.error == GONE)} | ambiguous
     with conn:
         for lk in links.values():
             if lk.memo_id not in bad:
