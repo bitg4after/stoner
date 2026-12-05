@@ -106,6 +106,9 @@ _EN = {
     "안내문을 #{id} 로 {sid} 에 보냄": "sent the instructions to {sid} as #{id}",
     "listen 시작: {channel}": "listen started: {channel}",
     "받기 실패: {err}": "receive failed: {err}",
+    "DB 잠김 → {sec}초 뒤 다시: {what}": "database locked → retrying {what} in {sec}s",
+    "DB 잠김 → {sec}초 뒤 다시 받음: {err}": "database locked → receiving again in {sec}s: {err}",
+    "끝낼 때 알림 정리 실패: {err}": "could not clear notices on exit: {err}",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
     "받음: {channel} {ext} → {status} {ref}": "received: {channel} {ext} → {status} {ref}",
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
@@ -1865,9 +1868,37 @@ def step(conn: sqlite3.Connection, ch: Channel, timeout: int, log=_log) -> list[
     return done
 
 
+LISTEN_DB_TIMEOUT = 15  # listen 의 잠금 대기(초). 기본 3초는 다른 프로세스의 긴 쓰기에 걸려 시작·회차가 죽음
+LOCKED_RETRY_SEC = 120  # 시작 단계의 잠김 재시도 상한. 넘으면 예외를 그대로 냄 (launchd 가 다시 띄움)
+
+
+def _locked(e: BaseException) -> bool:
+    return isinstance(e, sqlite3.OperationalError) and ("locked" in str(e) or "busy" in str(e))
+
+
+def _retry_locked(fn, what: str, limit: float = LOCKED_RETRY_SEC, log=None):
+    """잠김(database is locked)이면 기다렸다 다시 함. 다른 프로세스가 쓰기를 오래 쥐어도 listen 이 죽지 않게 (2026-12-06)."""
+    log = log or _log
+    deadline = time.monotonic() + limit
+    delay = 0.5
+    while True:
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if not _locked(e) or time.monotonic() + delay > deadline:
+                raise
+            log(t("DB 잠김 → {sec}초 뒤 다시: {what}", sec=delay, what=what))
+            time.sleep(delay)
+            delay = min(delay * 2, 10)
+
+
+def _listen_connect() -> sqlite3.Connection:
+    return _retry_locked(lambda: store.connect(timeout=LISTEN_DB_TIMEOUT), "connect")
+
+
 def _manage_loop(channel: str, stop: threading.Event, wake: threading.Event) -> None:
     from stoner import agents, channels, incident
-    conn = store.connect()
+    conn = _listen_connect()
     ch = channels.get(channel, conn)
     state = ManageState()
     while not stop.is_set():
@@ -1955,12 +1986,16 @@ def run(channel: str, once: bool = False) -> None:
     try:
         if threading.current_thread() is threading.main_thread():
             old_sigterm = signal.signal(signal.SIGTERM, stop_on_sigterm)
-        with closing(store.connect()) as conn:
-            remote.cancel_worker_notices(conn)
+        with closing(_listen_connect()) as conn:
+            # 시작 첫 쓰기: 여기서 잠김으로 죽으면 launchd 재시작이 반복되며 수신이 끊겼음 (2026-12-06)
+            _retry_locked(lambda: remote.cancel_worker_notices(conn), "cancel_worker_notices")
             try:
                 _run_listener(conn, channel, once)
             finally:
-                remote.cancel_worker_notices(conn)
+                try:
+                    _retry_locked(lambda: remote.cancel_worker_notices(conn), "cancel_worker_notices", limit=10)
+                except sqlite3.OperationalError as e:  # 끝내는 길: 정리 실패가 원래 예외를 가리지 않게 (다음 시작이 다시 정리함)
+                    _log(t("끝낼 때 알림 정리 실패: {err}", err=e))
     except KeyboardInterrupt:
         pass
     finally:
@@ -2013,6 +2048,16 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
                 _log(t("받기 실패: {err}", err=e))
                 if isinstance(e, TokenConflict):
                     token_conflict_alert(conn, ch, time.time())
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+            except sqlite3.OperationalError as e:
+                # 다른 프로세스가 쓰기를 오래 쥠: 죽지 말고 다시 받음. ingest 는 받은 말마다 한 번만 기록하고 커서는
+                # 마지막에 저장하므로 같은 말을 다시 받아도 결과가 같음
+                if not _locked(e):
+                    raise
+                if conn.in_transaction:
+                    conn.rollback()
+                _log(t("DB 잠김 → {sec}초 뒤 다시 받음: {err}", sec=backoff, err=e))
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
     finally:

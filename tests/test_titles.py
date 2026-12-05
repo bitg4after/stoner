@@ -143,3 +143,28 @@ def test_merge_moves_dispatcher_records_and_fixes_old_ones(tmp_path, monkeypatch
     assert conn.execute("SELECT session_id FROM session_role").fetchall() == [("now",)]
     assert conn.execute("SELECT session_id FROM spawned_session").fetchall() == [("now",)]
     assert store.fix_continued_dispatcher_records(conn) == 0  # 한 번 옮기면 할 일 없음
+
+
+def test_refresh_reads_transcripts_outside_write_lock(tmp_path, monkeypatch):
+    """대화 기록 읽기 중에는 쓰기 트랜잭션이 없어야 함. 첫 세션 제목 UPDATE 뒤에 다음 세션 기록(수백 MB 일 수 있음)을
+    읽으면 그동안 쓰기 잠금을 쥐어 listen·send 가 'database is locked' 로 죽음 (2026-12-06, stoner top·sync)."""
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    conn = store.connect()
+    with conn:
+        for sid in ("a", "b", "c"):
+            conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at) VALUES (?, 'claude', 1, 1)",
+                         (sid,))
+    in_tx = []
+
+    def fake(sid, agent, work):
+        in_tx.append(conn.in_transaction)
+        return f"제목 {sid}", None
+
+    monkeypatch.setattr(titles, "_title_for", fake)
+    titles.refresh(conn)
+    assert in_tx == [False, False, False]
+    assert conn.execute("SELECT title FROM agent_session ORDER BY session_id").fetchall() == [
+        ("제목 a",), ("제목 b",), ("제목 c",)]
+    in_tx.clear()
+    titles.refresh_all(conn)
+    assert in_tx and not any(in_tx)

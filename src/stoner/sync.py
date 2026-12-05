@@ -156,8 +156,10 @@ def session_prs(conn: sqlite3.Connection, now: float, fetch=gh_pr) -> dict[str, 
     branch_unit = {(repo, branch): uid for repo, branch, uid in conn.execute(
         "SELECT repo, branch, work_unit_id FROM worktree WHERE branch IS NOT NULL AND is_base = 0")}
     counts: dict[str, int] = {}
-    for url, old in rows:
-        pr = fetch(url)
+    # gh 조회(네트워크)를 먼저 다 하고 씀: 호출하는 쪽이 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면 PR 수만큼
+    # 쓰기 잠금을 쥔 채 기다려 다른 프로세스가 'database is locked' 로 실패함 (2026-12-06)
+    fetched = [(url, old, fetch(url)) for url, old in rows]
+    for url, old, pr in fetched:
         if not pr:
             continue
         repo = url.rstrip("/").split("/")[-3]

@@ -2170,3 +2170,66 @@ def test_manage_nudges_once_per_tick_for_several_stale_messages(conn, monkeypatc
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC, state, log=lambda *_: None)
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC + 5, state, log=lambda *_: None)
     assert nudged == [("disp", 2)]
+
+
+def _hold_write_lock(path, seconds):
+    """다른 프로세스처럼 쓰기 잠금을 seconds 동안 쥐고 놓음."""
+    import sqlite3
+    import threading
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    started = threading.Event()
+
+    def release():
+        started.set()
+        time.sleep(seconds)
+        other.execute("ROLLBACK")
+        other.close()
+
+    th = threading.Thread(target=release, daemon=True)
+    th.start()
+    started.wait()
+    return th
+
+
+def test_listen_start_retries_when_db_locked(tmp_path, monkeypatch):
+    """listen 시작 첫 쓰기(cancel_worker_notices)가 잠김이면 죽지 않고 기다렸다 다시 함 (2026-12-06 launchd 재시작 반복)."""
+    import sqlite3
+    from stoner import remote
+    db = tmp_path / "db.sqlite"
+    monkeypatch.setenv("STONER_DB", str(db))
+    store.connect().close()
+    conn = store.connect(timeout=0.05)  # busy_timeout 보다 오래 쥐는 상황
+    th = _hold_write_lock(db, 0.6)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        remote.cancel_worker_notices(conn)  # 재시도 없이는 그대로 죽음 (재현)
+    logs = []
+    ingress._retry_locked(lambda: remote.cancel_worker_notices(conn), "cancel_worker_notices", limit=10, log=logs.append)
+    th.join()
+    assert logs  # 잠김을 기록하고 다시 함
+    with pytest.raises(ValueError):  # 잠김 아닌 오류는 그대로
+        ingress._retry_locked(lambda: (_ for _ in ()).throw(ValueError("x")), "x", log=logs.append)
+
+
+def test_listen_receive_loop_survives_db_locked(conn, monkeypatch):
+    """받기 회차가 잠김이면 listen 이 죽지 않고 다시 받음."""
+    import sqlite3
+    calls = []
+
+    def step(c, ch, timeout):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        raise KeyboardInterrupt  # 두 번째 회차까지 왔으면 끝냄
+
+    monkeypatch.setattr(ingress, "step", step)
+    monkeypatch.setattr(ingress, "keep_awake", lambda: None)
+    monkeypatch.setattr(ingress, "_manage_loop", lambda *a: None)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    from stoner import channels, guard_exception, scope
+    monkeypatch.setattr(channels, "get", lambda name, c: object())
+    monkeypatch.setattr(scope, "serve", lambda stop, log: None)
+    monkeypatch.setattr(guard_exception, "serve", lambda stop, log: None)
+    with pytest.raises(KeyboardInterrupt):
+        ingress._run_listener(conn, "telegram", once=False)
+    assert len(calls) == 2
