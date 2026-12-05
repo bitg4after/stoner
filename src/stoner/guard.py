@@ -649,7 +649,11 @@ _GLOB_DOTS_FLAG = re.compile(r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ks
 _GLOB_VAR_ARG = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]"
                            r"|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]"
                            r"|(?:^|[\s;&|(])options\[[^\]\n]*[$`]"
-                           r"|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+]+[A-Za-z]*(?:[oO]\s+)?[$`]")
+                           # 셸 호출은 옵션 낱말만 넘어감: `-c`(가 든 묶음)·옵션 아닌 낱말(스크립트)에서 멈춤 — `-c` 문자열
+                           # 안의 `curl -o $out` 은 셸 옵션이 아님 (#155 리뷰). 옵션 값(`-o pipefail`)은 다음이 옵션일 때만
+                           r"|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)"
+                           r"(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+(?=\s+[-+])))*?"
+                           r"\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]")
 _GLOB_OPTION = re.compile(r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob"
                           r"|globsubst|braceccl|dotglob|extglob|globstar|globassign|globasciiranges")
 # 대소문자를 무시하게 하는 옵션 (nocaseglob·nocasematch): 글자 그대로인 고정 조각도 대소문자 무시로 펼침
@@ -661,8 +665,8 @@ _OPTION_MAGIC = re.compile(r"[*?\[^~#(<|{$`]")
 
 def _shell_unquoted(text: str) -> str:
     """셸이 벗기는 따옴표·`\\` 를 지운 글 (`"zsh"`·`z\\sh`·`extended''glob`·`extended\\_glob` 을 셸이 읽는 대로).
-    줄 이음 `\\`+줄바꿈은 공백으로."""
-    return re.sub(r"[\"'\\]", "", text.replace("\\\n", " "))
+    줄 이음 `\\`+줄바꿈은 zsh 처럼 글자 없이 이어 붙임 (`setopt extended\\<NL>glob`, #155 리뷰)."""
+    return re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))
 
 
 def _glob_options(command: str) -> bool:
@@ -703,8 +707,8 @@ def _option_globs(command: str, cwd: str | None, walk: _Walk,
     든 것만 _option_pattern 으로 넓혀 숨김 이름까지(globdots) 펼침 — cwd 밖 경로도 고정 접두 폴더부터.
     패턴이 MAX_GLOB_WORDS, 맞은 것이 MAX_GLOB_MATCHES 를 넘거나 `**` 예산(walk)을 다 쓰면 None."""
     home = str(_home())
-    text = _strip_heredocs(command)
-    fold = bool(_CASE_OPTION.search(_shell_unquoted(text).lower().replace("_", "")))
+    text = _strip_heredocs(command).replace("\\\n", "")  # 줄 이음은 낱말을 이어 붙임 (`db.sq\<NL>lite`)
+    fold =bool(_CASE_OPTION.search(_shell_unquoted(text).lower().replace("_", "")))
     pats: dict[str, str] = {}
     for tok in text.split():
         w = tok.replace("'", "").replace('"', "").replace("\\", "").replace("${HOME}", home).replace("$HOME", home)

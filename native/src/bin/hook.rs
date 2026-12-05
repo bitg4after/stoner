@@ -977,7 +977,8 @@ fn glob_options(command: &str) -> bool {
     static DOTS: OnceLock<Regex> = OnceLock::new();
     static VAR: OnceLock<Regex> = OnceLock::new();
     static NAME: OnceLock<Regex> = OnceLock::new();
-    let unquote = |s: &str| s.replace("\\\n", " ").replace(['"', '\'', '\\'], "");
+    // 줄 이음은 zsh 처럼 글자 없이 이어 붙임 (#155 리뷰)
+    let unquote = |s: &str| s.replace("\\\n", "").replace(['"', '\'', '\\'], "");
     if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| unquote(command).contains(k)) {
         return false; // 흔한 명령은 heredoc 을 벗기지 않고 끝냄
     }
@@ -986,7 +987,7 @@ fn glob_options(command: &str) -> bool {
         .is_match(&text)
         || lazy(
             &VAR,
-            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+]+[A-Za-z]*(?:[oO]\s+)?[$`]",
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]",
         )
         .is_match(&text)
         || (lazy(
