@@ -423,6 +423,31 @@ def codex_turn_end(conn: sqlite3.Connection, session_id: str, payload: dict, now
         deliver_later()
 
 
+def codex_waiting(agent: str, waiter, until, now: float) -> bool:
+    """Stop hook 이 쉬는 중으로 기록한 Codex (codex queue 로 바로 깨울 수 있음)."""
+    return agent == "codex" and waiter == CODEX_WAITER and bool(until) and until > now
+
+
+def codex_busy(agent: str, waiter, until, prompted, now: float) -> bool:
+    """hook 이 도는 Codex 가 턴 중 (프롬프트 뒤 아직 Stop 전) → 턴 끝(Stop)에 codex queue 로."""
+    return agent == "codex" and bool(prompted) and not codex_waiting(agent, waiter, until, now)
+
+
+def wake_transport(session_id: str, agent: str, pid, waiter, until, prompted, now: float,
+                   herdr: dict[str, dict]) -> str | None:
+    """push 가 이 세션을 깨울 때 처음 고를 방식. 전송 없이 push 와 같은 조건(codex_waiting·codex_busy·_alive·
+    tty 기반 cmux_surface_of·herdr 목록)으로 판정만 함 (M8 explain). 기록된 cmux_surface 칸은 믿지 않음 (cmux_surface_of 참고)."""
+    if agent == "claude":
+        return "claude-rewake"
+    if codex_waiting(agent, waiter, until, now) or codex_busy(agent, waiter, until, prompted, now):
+        return "codex-queue"
+    if not store._alive(pid):
+        return None
+    if cmux_surface_of(pid):
+        return "cmux-message"
+    return "herdr-prompt" if session_id in herdr else None
+
+
 def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
     """Claude 가 아닌 살아 있는 세션에 깨울 메시지가 있으면 cmux(프로세스 tty 로 surface 를 찾으면) 또는 herdr 로 알림.
     (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외."""
@@ -431,7 +456,7 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
-        if agent == "codex" and waiter == CODEX_WAITER and until and until > now:
+        if codex_waiting(agent, waiter, until, now):
             # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
             pending = [m for m in mailbox.pending_for(conn, sid, now) if mailbox.wake_eligible(m)]
             if pending and codex_queue(sid, herdr_notice(sid, len(pending), _handoffs(pending)), cwd):
@@ -440,7 +465,7 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
                     stop_waiter(conn, sid)
                 results.append((sid, t("codex queue 로 전달")))
                 continue
-        if agent == "codex" and prompted and not (waiter == CODEX_WAITER and until and until > now):
+        if codex_busy(agent, waiter, until, prompted, now):
             # hook 이 도는 Codex 가 턴 중 (프롬프트 뒤 아직 Stop 전): cmux 알림은 Codex 에 들어가지 않는데 '전달됨' 이 되면
             # PostToolUse 주입도, 턴 끝의 codex queue 도 그 메시지를 건너뜀 → 그대로 두면 둘 중 먼저 오는 쪽이 전달
             if any(mailbox.wake_eligible(m) for m in mailbox.pending_for(conn, sid, now)):
