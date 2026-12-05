@@ -231,10 +231,41 @@ def catch_up(conn: sqlite3.Connection, kind: str, ids, now: float) -> int:
 def sync(conn: sqlite3.Connection, now: float, kind: str | None = None, ids=None, origin: str = "sync") -> int:
     """Project every source row (or one kind, or these IDs). Idempotent: unchanged rows append nothing.
     Commit is the caller's. Never deletes a ledger row, so history survives the source's own clean-up.
-    Codex items have no source table: only an open one past its deadline is closed as expired."""
-    n = sum(_apply(conn, item, now, origin) for item in _source_items(conn, kind, ids))
+    Codex items have no source table: only an open one past its deadline is closed as expired.
+    origin 'import' (the upgrade) stays 'import' only for a source with no ledger rows yet. For a source already in
+    the ledger, a later import (any schema change reruns it) can only fill writes the dual-write missed, so those
+    transitions are marked 'sync' and count in the M2c missing-event rate instead of reopening the gate."""
+    seeded = set()
+    if origin == "import":
+        seeded = {k for k, in conn.execute("SELECT DISTINCT source_kind FROM approval")}
+
+    def mark(k: str) -> str:
+        return "sync" if k in seeded else origin
+
+    n = sum(_apply(conn, item, now, mark(item["source_kind"])) for item in _source_items(conn, kind, ids))
     if kind in (None, CODEX):
-        n += _expire_codex(conn, now, origin, ids)
+        n += _expire_codex(conn, now, mark(CODEX), ids)
+    return n
+
+
+# Sources with a listen-side catch-up (remote.flush for remote, reconcile for the rest). Only for these can the
+# missing-event rate rise above 0; any other source reports "not measured" and cannot switch to the ledger.
+CATCH_UP_KINDS = (RUN, REMOTE, OPERATION, CODEX)
+# A live codex producer publishes its own expiry at the deadline; listen closes an orphan only this much later.
+CODEX_GRACE = 120.0
+# Run and S9 rows a catch-up pass re-projects: anything created within this window (open ones are newer still).
+CATCH_UP_WINDOW = 7 * 86400
+
+
+def reconcile(conn: sqlite3.Connection, now: float) -> int:
+    """Listen's catch-up pass for run, S9 and codex (remote has its own in remote.flush). Each part is guarded and
+    only appends what the dual-write missed, marked 'sync'. Commit is the caller's. Returns transitions appended."""
+    n = 0
+    for kind, table in ((RUN, "user_run"), (OPERATION, "operation_request")):
+        ids = [r[0] for r in conn.execute(f"SELECT id FROM {table} WHERE created_at > ?", (now - CATCH_UP_WINDOW,))]
+        if ids:
+            n += catch_up(conn, kind, ids, now)
+    n += _guarded(conn, "approval_catch_up_codex", lambda: _expire_codex(conn, now - CODEX_GRACE, "sync"))
     return n
 
 
@@ -325,8 +356,9 @@ _EN = {"승인 원장 비어 있음": "approval ledger is empty",
        "이중 기록이 놓쳐 sync 가 메운 전이 {n}건:": "{n} transitions the dual-write missed and a sync filled in:",
        "{kind}: {mode} 표시로 바꿈": "{kind}: now shown from {mode}",
        "{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
-       "누락률 {rate:.0%}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
-       "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate:.0%}). Nothing was fixed",
+       "누락률 {rate}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
+       "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate}). Nothing was fixed",
+       "측정 안 됨": "not measured",
        "표시 소스": "presentation", "열린 승인 없음": "no open approvals"}
 
 
@@ -362,8 +394,10 @@ def _aged_out(kind: str, state: str | None, created, now: float) -> bool:
 
 def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, dict]:
     """Per source: counts, state mismatches and the missing-event rate (docs/design/m2.md, Migration).
-    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions.
-    ready: no count difference, no state mismatch and a rate of 0. Reads only."""
+    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions (later
+    imports into a seeded ledger count too, see sync). measured: the source has a catch-up (CATCH_UP_KINDS);
+    without one the rate could never rise, so it is None and the source is not ready.
+    ready: measured, no count difference, no state mismatch and a rate of 0. Reads only."""
     now = time.time() if now is None else now
     diff = mismatches(conn, now)
     caught = {}
@@ -377,15 +411,16 @@ def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, 
                   if not _aged_out(kind, r[0], r[1], now)]
         mine = [m for m in diff if m["source_kind"] == kind]
         total = totals.get(kind, 0)
-        rate = caught.get(kind, 0) / total if total else 0.0
+        measured = kind in CATCH_UP_KINDS
+        rate = (caught.get(kind, 0) / total if total else 0.0) if measured else None
         has_source = kind != CODEX  # codex items have no legacy table: only the rate applies
         entry = {"source_count": len(_source_items(conn, kind)) if has_source else None,
                  "ledger_count": len(ledger),
                  "state_mismatches": sum(1 for m in mine if m["ledger_state"] and m["source_state"]),
                  "missing_in_ledger": sum(1 for m in mine if not m["ledger_state"]),
                  "missing_in_source": sum(1 for m in mine if not m["source_state"]),
-                 "missing_event_rate": rate}
-        entry["ready"] = not mine and rate == 0
+                 "missing_event_rate": rate, "measured": measured}
+        entry["ready"] = measured and not mine and rate == 0
         out[kind] = entry
     return out
 
@@ -501,7 +536,7 @@ def source_main(kind: str, new_mode: str) -> int:
         print(t("{kind}: {mode} 표시로 바꿈", kind=kind, mode=new_mode))
         return 0
     print(t("{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
-            "누락률 {rate:.0%}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
+            "누락률 {rate}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
             is not None else "-", ledger=report["ledger_count"], states=report["state_mismatches"],
-            rate=report["missing_event_rate"]))
+            rate=t("측정 안 됨") if report["missing_event_rate"] is None else f"{report['missing_event_rate']:.0%}"))
     return 1
