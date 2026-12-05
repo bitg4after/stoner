@@ -290,3 +290,21 @@ def test_trace_kept_once_per_day_per_fingerprint(monkeypatch):
     monkeypatch.setattr(incident, "_sent", {})
     incident.record_exc("hook", RuntimeError("same"), now=now + 86401)
     assert lines()[-1].get("trace")
+
+
+@pytest.mark.parametrize("agent,event,asks", [("claude", "PreToolUse", True), ("claude", "PostToolUse", False),
+                                              ("codex", "PreToolUse", False)])
+def test_hook_main_asks_when_pre_tool_use_check_fails(monkeypatch, capsys, agent, event, asks):
+    """#157 재리뷰: PreToolUse 판정 중 예외는 무응답(=통과)이 아니라 확인(ask). 다른 이벤트·codex(메일만)는 지금처럼 무응답."""
+    import io
+    from stoner import hook
+    monkeypatch.setattr(hook, "handle", lambda *a: (_ for _ in ()).throw(RuntimeError("db locked")))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"hook_event_name": event, "session_id": "s"})))
+    with pytest.raises(SystemExit) as e:
+        hook.main(agent)
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    if asks:
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    else:
+        assert out == ""

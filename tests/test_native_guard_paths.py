@@ -260,3 +260,56 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     for py in ["/nonexistent/python", str(broken)]:
         rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
         assert rs == "ask" and rs_s < 5, (py, rs, rs_s)
+
+
+def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native_dir, box):
+    """#157 재리뷰: 마감 기점은 hook 시작 — 입력을 늦게 닫아도 확인을 내고 끝냄. 결과를 쓰는 stdout 이 막혀도(호출자가 안
+    읽음) 마감에 자식 그룹을 정리하고 끝냄 (응답 잠금을 기다리지 않음)."""
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook"), "claude"]
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    started = time.monotonic()
+    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.flush()  # 닫지 않음
+    try:
+        out, _ = p.communicate(timeout=8)
+    finally:
+        p.kill()
+    assert time.monotonic() - started < 5 and decision(out.decode()) == "ask", out[:200]
+    pidfile = tmp / "grandchild.pid"
+    blob = tmp / "big.json"
+    blob.write_text(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                       "permissionDecisionReason": "x" * 300_000}}))
+    chatty = tmp / "chattypy"
+    chatty.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 >/dev/null 2>&1 &\necho $! > {pidfile}\ncat {blob}\n")
+    chatty.chmod(0o755)
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         env={**env, "STONER_PYTHON": str(chatty)})
+    started = time.monotonic()
+    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.close()  # stdout 은 읽지 않음 → 결과 쓰기가 파이프 버퍼에서 막힘
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+    assert waited < 5, waited
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+
+
+def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
+    """#157 재리뷰: 위임한 Python 의 출력은 검증해서 전달 — 판정 JSON 이 아니거나 비정상 종료면 확인. 정상 무응답은 그대로."""
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    allow = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                               "permissionDecisionReason": "ok"}})
+    deny = allow.replace('"allow"', '"deny"')
+    cases = [("echo garbage", 0, "ask"), (f"echo '{allow}'", 3, "ask"), (f"echo '{deny}'", 3, "deny"),
+             (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, "ask"), (":", 0, None)]
+    for i, (body, code, want) in enumerate(cases):
+        fake = tmp / f"fakepy{i}"
+        fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
+        fake.chmod(0o755)
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        assert rs == want and rs_s < 5, (body, code, rs)
