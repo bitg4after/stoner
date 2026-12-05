@@ -86,7 +86,7 @@ def test_unrecorded_cmux_tab_found_by_tty_is_previewed_as_cmux(conn, monkeypatch
 
 
 @pytest.mark.parametrize("argv", [
-    ["--to", f"session:{QUEUE}", "--require", "wake@idle"],
+    # --require 만은 이제 보냄 (M8 강제, tests/test_engine_capabilities_enforce.py)
     ["--to", f"session:{QUEUE}", "--json"],
     ["--to", "new:{cwd}", "--explain"],
 ])
