@@ -126,7 +126,8 @@ def rerun_migration(path: Path):
 
 # Last main commit before M1a (#110). Its src is the pre-assignment code an operator rolls back to.
 OLD_REF = "8a5fb30"
-NEW_KEYS = ("assignment_conflicts", "assignment_mismatches", "held_replies")  # held_replies: M1b
+NEW_KEYS = ("assignment_conflicts", "assignment_mismatches", "held_replies",  # held_replies: M1b
+            "launch_intents", "expired_assignments")  # M1c
 _OLD_RUN = """
 import json, sys, time
 time.time = lambda: {now}

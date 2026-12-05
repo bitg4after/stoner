@@ -306,10 +306,13 @@ def _unguardable(conn, to_type: str, to_value: str | None) -> bool:
 
 def reply_target(conn: sqlite3.Connection, message_id: str) -> tuple[str, str, str | None] | None:
     """답장 주소 (to_type, to_value, 원 메시지 티켓). 원 발신자가 세션이면 그 세션, external:<채널> 이면 그 채널.
-    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 등) None."""
-    orig = conn.execute("SELECT sender, ticket_key FROM message WHERE id = ?", (message_id,)).fetchone()
+    stoner 가 보낸 handoff(M1c 재배정, assignment.reassign)면 dispatcher 역할로.
+    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 알림 등) None."""
+    orig = conn.execute("SELECT sender, ticket_key, kind FROM message WHERE id = ?", (message_id,)).fetchone()
     if not orig:
         return None
+    if orig[0] == "stoner" and orig[2] == "handoff":
+        return "role", DISPATCHER_ROLE, orig[1]
     if orig[0] == EXTERNAL_PREFIX + "net":  # agentnet 으로 받아 승인한 메시지 → 보낸 에이전트
         from stoner.agentnet import inbox
         ref = inbox.reply_ref(conn, message_id)

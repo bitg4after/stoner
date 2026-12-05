@@ -250,16 +250,20 @@
     "en": "true: only the user request board (short)"
   },
   "mcp.task": {
-    "ko": "사용자 요청 할 일표 (채널 요청 한 건 = 한 줄). list: 보기 · set: 상태·다음 할 일 고치기 · add: 직접 추가",
-    "en": "user request board (one row per channel request). list: show · set: change state or next step · add: create by hand"
+    "ko": "사용자 요청 할 일표 (채널 요청 한 건 = 한 줄). list: 보기 · set: 상태·다음 할 일 고치기 · add: 직접 추가 · heartbeat: 내 배정 lease 갱신 (id·epoch)",
+    "en": "user request board (one row per channel request). list: show · set: change state or next step · add: create by hand · heartbeat: renew my assignment's lease (id, epoch)"
   },
   "mcp.task_action": {
     "ko": "기본 list",
     "en": "default list"
   },
   "mcp.task_id": {
-    "ko": "set: 할 일 번호 또는 원 채널 메시지·handoff ID / add: 제목",
-    "en": "set: task number, or source channel message / handoff ID · add: title"
+    "ko": "set·heartbeat: 할 일 번호 또는 원 채널 메시지·handoff ID / add: 제목",
+    "en": "set, heartbeat: task number, or source channel message / handoff ID · add: title"
+  },
+  "mcp.task_epoch": {
+    "ko": "heartbeat: 받은 handoff 의 epoch (inbox 의 'task #<id> · epoch <n>')",
+    "en": "heartbeat: the epoch of the handoff you received (inbox line 'task #<id> · epoch <n>')"
   },
   "mcp.task_next": {
     "ko": "다음 할 일 한 줄 (빈 글자면 지움)",
