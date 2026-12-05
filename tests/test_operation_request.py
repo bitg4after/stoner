@@ -196,16 +196,14 @@ def test_out_of_root_launch_never_spawns_without_approval(env, launcher, monkeyp
     assert env.conn.execute("SELECT COUNT(*) FROM message WHERE sender = 'disp'").fetchone()[0] == 0
 
 
-# ---------- design contract (strict xfail until S9 lands) ----------
+# ---------- design contract ----------
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 adds an empty additive operation_request table")
 def test_fresh_install_has_empty_operation_request_table(env):
     cols = {r[1] for r in env.conn.execute("PRAGMA table_info(operation_request)")}
     assert DESIGN_COLUMNS <= cols
     assert requests(env) == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 records a refused attachment as one pending request")
 def test_refused_attachment_records_one_request_with_frozen_identity(env, monkeypatch):
     first = refuse_attach(env, monkeypatch).splitlines()[0]
     assert "허용 폴더 밖" in first  # the original refusal stays visible to the agent
@@ -219,7 +217,6 @@ def test_refused_attachment_records_one_request_with_frozen_identity(env, monkey
     assert not leaked(env, "quarterly numbers")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 shows the full target descriptor in the run chat only")
 def test_card_shows_full_descriptor_and_the_code_stays_in_the_run_chat(env, monkeypatch):
     env.report.write_bytes(b"x" * 12345)
     refuse_attach(env, monkeypatch)
@@ -232,7 +229,6 @@ def test_card_shows_full_descriptor_and_the_code_stays_in_the_run_chat(env, monk
     assert not leaked(env, code)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 previews at most three redacted text lines")
 def test_large_text_preview_is_bounded_and_redacted(env, monkeypatch):
     big = env.outside / "big.log"
     lines = ["api_key=sk-" + "a" * 32] + [f"line-{i:04d} payload" for i in range(1, 400)]
@@ -246,7 +242,6 @@ def test_large_text_preview_is_bounded_and_redacted(env, monkeypatch):
     assert "line-0399" not in shown and ("400" in shown or "…" in shown or "..." in shown)  # truncation is shown
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 labels binary attachments instead of previewing bytes")
 def test_binary_attachment_shows_a_label_not_its_bytes(env, monkeypatch):
     blob = env.outside / "image.bin"
     blob.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00MARKER-INSIDE-BINARY\x00" * 50)
@@ -256,7 +251,6 @@ def test_binary_attachment_shows_a_label_not_its_bytes(env, monkeypatch):
     assert hashlib.sha256(blob.read_bytes()).hexdigest() in shown and "MARKER-INSIDE-BINARY" not in shown
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 sends the approved frozen bytes exactly once")
 def test_approved_attachment_sends_frozen_bytes_once(env, monkeypatch):
     original = env.report.read_bytes()
     refuse_attach(env, monkeypatch)
@@ -274,7 +268,6 @@ def test_approved_attachment_sends_frozen_bytes_once(env, monkeypatch):
     assert not leaked(env, code.split()[-1])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 reuses run_chat account, chat and forward checks")
 def test_wrong_person_chat_or_forward_cannot_approve(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -287,7 +280,6 @@ def test_wrong_person_chat_or_forward_cannot_approve(env, monkeypatch):
     assert [r["state"] for r in requests(env)] in (["requested"], ["presented"])
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 withholding approval has zero side effects")
 def test_withheld_approval_expires_at_the_deadline_without_side_effects(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -299,7 +291,6 @@ def test_withheld_approval_expires_at_the_deadline_without_side_effects(env, mon
     assert delivered(env) == [] and only(env)["state"] == "expired"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rechecks the file bytes immediately before sending")
 def test_source_replaced_after_the_card_fails_closed(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -310,7 +301,6 @@ def test_source_replaced_after_the_card_fails_closed(env, monkeypatch):
     assert only(env)["state"] != "approved"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 pins live only in listener memory")
 def test_listener_restart_expires_announced_requests(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -322,7 +312,6 @@ def test_listener_restart_expires_announced_requests(env, monkeypatch):
     assert delivered(env) == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 DB rows are audit records, not authority")
 def test_edited_request_rows_cannot_authorize_or_redirect(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -338,7 +327,6 @@ def test_edited_request_rows_cannot_authorize_or_redirect(env, monkeypatch):
     assert delivered(env, OTHER_GROUP) == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 launches once in the approved resolved directory")
 def test_approved_out_of_root_launch_spawns_once_in_that_directory(env, launcher, monkeypatch):
     assert "작업 폴더" in refuse_launch(env, monkeypatch, env.outside).splitlines()[0]
     req = only(env)
@@ -356,7 +344,6 @@ def test_approved_out_of_root_launch_spawns_once_in_that_directory(env, launcher
     assert len(launcher) == 1
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rechecks directory identity before launch")
 def test_replaced_launch_directory_fails_closed(env, launcher, monkeypatch):
     target = env.tmp / "elsewhere"
     target.mkdir()
@@ -408,7 +395,6 @@ def fail_deliveries(env, thread=DM, during=None):
     env.ch.reply, env.ch.send_document = guarded_reply, guarded_upload
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 marks interrupted sends execution-unknown")
 def test_restart_during_send_marks_execution_unknown_and_never_resends(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -425,7 +411,6 @@ def test_restart_during_send_marks_execution_unknown_and_never_resends(env, monk
     assert delivered(env) == [] and only(env)["state"] == "execution-unknown"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rechecks the destination at execution time")
 def test_changed_destination_after_the_card_fails_closed(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -439,7 +424,6 @@ def test_changed_destination_after_the_card_fails_closed(env, monkeypatch):
     assert only(env)["state"] != "approved"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 consumes a pin atomically under concurrent presses")
 def test_concurrent_presses_consume_the_approval_once(env, monkeypatch):
     refuse_attach(env, monkeypatch)
     cycle(env, T0 + 1)
@@ -451,7 +435,6 @@ def test_concurrent_presses_consume_the_approval_once(env, monkeypatch):
     assert only(env)["state"] == "approved"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="S9 rejects descriptors that cannot fit one approval post")
 def test_oversized_target_descriptor_is_rejected_not_truncated(env, monkeypatch):
     monkeypatch.setattr(userrun, "POST_MAX", 400)
     monkeypatch.setattr(userrun, "PART", 300)

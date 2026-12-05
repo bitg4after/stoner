@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 실행 승인이 켜져 있으면 허용 폴더 밖이라 거부된 첨부와 작업 폴더 밖이라 거부된 `--to new:` 띄우기가 일회 승인 요청이 됩니다. 거부 줄 끝에 요청 ID가 붙고, 승인 전용 대화에 전체 경로·크기·SHA-256·보낼 곳·비밀값을 가린 미리 보기가 올라갑니다. 10분 안에 `/run <코드>`를 입력하면 바이트·폴더 identity·보낼 곳·승인 대화를 다시 확인한 뒤 그 대상만 한 번 실행합니다. 비밀 파일은 요청이 되지 않고, 보내다 끊긴 것은 `execution-unknown`으로 남기고 다시 보내지 않습니다.
 - `stoner journal`이 dispatcher 의 열린 약속(교훈·결정·handoff·승인 범위 참조)을 원본 기록을 가리키는 항목으로 보관합니다. 원본이 아직 열린 검토된 항목은 첫 시작·자동 교체·승격 때 원칙 아래 '열린 약속'에 인용으로 한 번씩 들어가며, 개수 제한을 넘으면 생략 수를 표시합니다. 에이전트 표시(`--session`, Claude·Codex 환경, stoner launch id)가 하나도 없을 때만 터미널로 보며, 에이전트가 넣은 항목은 터미널에서 검토하기 전까지 unverified 로 빠지고 에이전트는 자기가 남긴 검토 전 항목만 보관할 수 있습니다. `check`는 원본을 다시 읽고(기한을 넘긴 미응답 handoff 는 expired) 저널 항목은 어떤 권한도 주지 않습니다. `import --preview/--select`로 기존 메모의 고른 줄을 파일을 바꾸지 않고 가져오고, `export --json`으로 모든 항목을 내보내며, `stoner config set dispatcher_journal off`로 이전 안내문으로 바로 돌아갑니다.
 - 테스트가 실제 사용자 DB 를 열 수 없게 합니다. pytest 안(`PYTEST_CURRENT_TEST` 또는 `_pytest` 로드)에서 `store.connect()`·읽기 전용 query 열기·검색 색인이 실제 홈의 `~/.stoner`, `~/.local/share/stoner`, 설치 표시 파일로 찾은 설치 폴더 안 경로(심볼릭 링크를 푼 위치 포함)를 파일을 만들기 전에 `RealDBInTest` 로 거부합니다. 실제 홈은 `HOME` 이 아니라 계정 정보에서 읽습니다. `tests/conftest.py` 가 격리 fixture 를 `__all__` 로 내보내 테스트 폴더 밖에서 `from tests.conftest import *` 해도 격리됩니다. 이 가드로 테스트 수집 중 `mcp_server` import 가 모듈 수준 `store.work_root()` 로 실제 DB 를 열고 스키마까지 올릴 수 있던 것을 찾아, 테스트 세션은 `pytest_configure` 에서 `STONER_DB` 를 임시 경로로 둡니다.
 

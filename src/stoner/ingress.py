@@ -1289,10 +1289,19 @@ def work_template(conn: sqlite3.Connection) -> str:
     raise ValueError(t("dispatcher_command 가 직접 쓴 틀이라 작업 세션 틀을 정할 수 없음 → --to session:<ID> 로 넘길 것"))
 
 
+class OutsideRoot(ValueError):
+    """새 작업 세션 폴더가 작업 폴더 밖이거나 없음 (S9 일회 승인 요청을 만들 수 있는 거부)."""
+
+    def __init__(self, message: str, path: Path):
+        super().__init__(message)
+        self.path = path
+
+
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine="claude",
-                model=None, tags=(), tag_new=None) -> tuple[str, str]:
+                model=None, tags=(), tag_new=None, approved_dir: str | None = None) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
+    작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
     메시지를 session:<새 ID> 로 기록한 같은 트랜잭션 안에서 띄움 → 띄우기 실패면 기록도 되돌려 받을 세션 없는 메시지가 남지 않음."""
     role = get_role(conn)
     if not role or store.resolve_session(conn, sender) != role.session_id:
@@ -1302,8 +1311,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     template = work_template(conn)
     root = Path(store.work_root()).resolve()
     path = Path(cwd).expanduser().resolve() if cwd else root
-    if not path.is_dir() or not path.is_relative_to(root):
-        raise ValueError(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path))
+    if not path.is_dir() or not (path.is_relative_to(root) or approved_dir is not None and str(path) == approved_dir):
+        raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path)
     profile = LaunchProfile(engine, model)
     request = mailbox.verified_channel_request(conn, "handoff", sender, refs)
     if profile.model != DEFAULT_MODELS[engine]:

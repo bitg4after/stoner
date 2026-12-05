@@ -163,10 +163,21 @@ def call(name: str, args: dict) -> str:
                 from stoner import ingress
                 if args.get("asks"):
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
-                msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
-                                                  subject=args.get("subject"), ticket_key=ticket, refs=args.get("refs", []),
-                                                  engine=args.get("engine", "claude"), model=args.get("model"),
-                                                  tags=args.get("tags") or [], tag_new=args.get("tag_new"))
+                try:
+                    msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
+                                                      subject=args.get("subject"), ticket_key=ticket,
+                                                      refs=args.get("refs", []), engine=args.get("engine", "claude"),
+                                                      model=args.get("model"), tags=args.get("tags") or [],
+                                                      tag_new=args.get("tag_new"))
+                except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
+                    if args.get("tag_new"):
+                        raise
+                    from stoner import oprequest
+                    rid = oprequest.request_launch(conn, sender, str(e.path), args["body"], now,
+                                                   subject=args.get("subject"), ticket_key=ticket,
+                                                   refs=tuple(args.get("refs") or ()), engine=args.get("engine", "claude"),
+                                                   model=args.get("model"), tags=tuple(args.get("tags") or ()))
+                    raise ValueError(str(e) + oprequest.refusal_note(rid)) from None
                 return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")

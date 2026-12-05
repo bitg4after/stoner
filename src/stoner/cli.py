@@ -626,7 +626,14 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
                                                   tags=args.tag, tag_new=args.tag_new)
             except ValueError as e:
-                raise failed(str(e))
+                note = ""
+                if isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
+                    from stoner import oprequest
+                    note = oprequest.refusal_note(oprequest.request_launch(
+                        conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
+                        refs=tuple(args.ref or ()), priority=args.priority, engine=args.engine or "claude",
+                        model=args.model, tags=tuple(args.tag or ())))
+                raise failed(str(e) + note)
             print(msg_id)
             print(report)
             _tag_new_notice(conn, args.tag_new)
@@ -650,7 +657,14 @@ def cmd_send(args: argparse.Namespace) -> None:
         from stoner import assignment
         if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
             raise SystemExit(str(e))
-        raise failed(str(e))
+        note = ""
+        if (isinstance(e, mailbox.OutsideAttachDirs) and r.to_type == "channel" and len(args.attach or ()) == 1
+                and not (args.reply or args.ask or args.tag_new)):  # S9: 첨부 하나만, 채널 기본 대화로
+            from stoner import oprequest
+            note = oprequest.refusal_note(oprequest.request_attachment(
+                conn, sender, r.to_value, str(e.path), args.body, time.time(),
+                source=args.ref[0].lstrip("#") if args.ref else None))
+        raise failed(str(e) + note)
     print(msg_id)
     _tag_new_notice(conn, args.tag_new)
     for old, new in zip(dict.fromkeys(args.ask or []), attached):

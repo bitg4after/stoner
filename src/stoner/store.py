@@ -366,6 +366,30 @@ CREATE TABLE IF NOT EXISTS user_run (
     error           TEXT,
     tell_output     INTEGER NOT NULL DEFAULT 1  -- 0 이면 등록한 세션에 출력을 보내지 않음 (결과만)
 );
+-- S9 일회 승인 (oprequest.py, docs/design/s9-approval-path.md): 거부된 첨부·launch 하나를 승인 전용 대화에서 한 번 허락받음.
+-- 표시·감사용. 코드와 실행할 대상(바이트·폴더 identity·보낼 곳)은 카드를 올린 listen 메모리에만 → 이 표를 고쳐도 승인되지 않음.
+-- state: requested → presented → approved(result_ref 가 있으면 완료) / declined / expired / revoked / execution-unknown
+CREATE TABLE IF NOT EXISTS operation_request (
+    id                TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,      -- attachment | launch
+    requester         TEXT NOT NULL,      -- 거부된 세션 ID
+    canonical_subject TEXT NOT NULL,      -- 심볼릭 링크를 따라간 실제 경로 (파일·폴더)
+    destination       TEXT NOT NULL,      -- <채널>:<대화> (attachment) · new:<엔진> (launch)
+    payload_digest    TEXT NOT NULL,      -- 파일 바이트 또는 넘길 일 payload 의 sha256
+    created_at        REAL NOT NULL,
+    expires_at        REAL NOT NULL,      -- created_at + 10분
+    state             TEXT NOT NULL,
+    source_message    TEXT,               -- 이 일을 시킨 채널 요청 메시지 (있으면)
+    result_ref        TEXT,               -- 실행 결과 (보낸 채널 글 · handoff 메시지 ID)
+    payload           TEXT,               -- 버전 있는 JSON (파일 내용·코드 없음)
+    boot              TEXT,               -- 카드를 올린 listen 프로세스
+    thread_ref        TEXT,               -- 승인 전용 대화
+    external_id       TEXT,               -- 카드 글
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    decided_by        TEXT,               -- 코드를 입력한 채널 사용자
+    decided_at        REAL,
+    error             TEXT
+);
 -- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
 -- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨).
 -- dispatcher 는 예외 (아래 guard_on_delivery)
