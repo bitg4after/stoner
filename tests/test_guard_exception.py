@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -235,6 +236,60 @@ def test_any_change_clears_the_earlier_approval(env, monkeypatch, capsys, termin
     assert gp().evaluator(env.conn) == "legacy"
 
 
+def other_writer(statement):
+    """Another stoner process writing to the same database without waiting (timeout 0)."""
+    other = sqlite3.connect(store.db_path(), timeout=0)
+    try:
+        with other:
+            statement(other)
+        return "free"
+    except sqlite3.OperationalError as e:
+        return str(e)
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("action", ["set", "approve"])
+def test_waiting_for_the_number_holds_no_write_lock(env, monkeypatch, capsys, terminal, action):
+    """Re-review ②: a person who walks away from the prompt must not block listen or other sessions."""
+    if action == "approve":
+        with env.conn:
+            store.set_setting(env.conn, "guard_evaluator", "table")
+    seen = []
+
+    def typed(prompt=""):
+        seen.append(other_writer(lambda c: store.set_setting(c, "probe", "1")))
+        return "4321"
+    monkeypatch.setattr(builtins, "input", typed)
+    config(monkeypatch, capsys, *(("set", "guard_evaluator", "table") if action == "set" else ("approve", "guard_evaluator")))
+    assert seen == ["free"]
+    assert approved(env.conn, "guard_evaluator")
+
+
+@pytest.mark.parametrize("action", ["set", "approve"])
+@pytest.mark.parametrize("change", ["other-value", "same-value-rewritten"])
+def test_change_while_waiting_voids_the_approval(env, monkeypatch, capsys, terminal, action, change):
+    """Re-review ②: approve only if the value and its change generation are what the person saw."""
+    if action == "approve":
+        with env.conn:
+            store.set_setting(env.conn, "guard_evaluator", "table")
+
+    def rewrite(c):
+        store.set_setting(c, "guard_evaluator", "legacy" if change == "other-value" else "table")
+        gx().forget(c, "guard_evaluator")
+
+    def typed(prompt=""):
+        assert other_writer(rewrite) == "free"
+        return "4321"
+    monkeypatch.setattr(builtins, "input", typed)
+    try:
+        config(monkeypatch, capsys, *(("set", "guard_evaluator", "table") if action == "set"
+                                      else ("approve", "guard_evaluator")))
+    except SystemExit:
+        pass
+    assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
+
+
 def test_config_rejects_unknown_exception_values(env, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         config(monkeypatch, capsys, "set", "guard_exceptions", "always")
@@ -420,6 +475,52 @@ def test_unidentifiable_targets_get_no_exception(benv, monkeypatch, capsys, link
     with pytest.raises(SystemExit):
         ask(monkeypatch, capsys, command, str(work))
     assert exception_rows(benv) == []
+
+
+@pytest.mark.parametrize("command", [
+    "cd sub && cat rl", "(cd sub; cat rl)", "pushd sub; cat rl", "popd; cat rl", "builtin cd sub; cat rl",
+    "{ cd sub; cat rl; }", "env -C sub cat rl", "git -C sub show rl", f"bash -c '{COMMAND}'",
+])
+def test_commands_that_move_the_working_folder_get_no_exception(benv, monkeypatch, capsys, linked, command):
+    """Re-review ①: targets resolved against the starting cwd would not be the real ones."""
+    work, _ = linked
+    (work / "sub").mkdir()
+    (work / "sub" / "rl").symlink_to(store.db_path())
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert d.verdict == gp().ASK and not d.incomplete  # really an objection the request path would otherwise accept
+    assert gx().binding(command, str(work), d) is None
+    turn_on(benv)
+    with pytest.raises(SystemExit):
+        ask(monkeypatch, capsys, command, str(work))
+    assert exception_rows(benv) == []
+
+
+def test_new_file_is_bound_to_its_real_parent_folder(benv, monkeypatch, capsys, tmp_path):
+    """Re-review ①: a file that does not exist yet is bound to the parent folder that would hold it."""
+    work, a, b = tmp_path / "w", tmp_path / "a", tmp_path / "b"
+    for p in (work, a, b):
+        p.mkdir()
+    (work / "out").symlink_to(a)
+    command = f"{COMMAND} > out/new.log"
+    ready(benv, monkeypatch, capsys, command=command, cwd=str(work))
+    (work / "out").unlink()
+    (work / "out").symlink_to(b)  # same text, same rule, the new file would land elsewhere
+    assert hook(command, cwd=str(work)) == "ask"
+    (work / "out").unlink()
+    (work / "out").symlink_to(a)
+    assert hook(command, cwd=str(work)) is None
+
+
+@pytest.mark.parametrize("target", ["nodir/new.log", "dl"])
+def test_unresolvable_new_targets_get_no_exception(benv, monkeypatch, capsys, tmp_path, target):
+    """Re-review ①: no parent folder, or a dangling link whose destination is unknown → keep asking."""
+    work = tmp_path / "w"
+    work.mkdir()
+    (work / "dl").symlink_to(tmp_path / "gone" / "x")
+    command = f"{COMMAND} > {target}"
+    d = gp().evaluate(command, str(work), "unmarked")
+    assert d.verdict == gp().ASK
+    assert gx().binding(command, str(work), d) is None
 
 
 # ---------------------------------------------------------------- lifetime and invalidation
