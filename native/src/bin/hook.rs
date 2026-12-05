@@ -992,6 +992,20 @@ fn glob_options(command: &str) -> bool {
             .is_match(&text.to_lowercase().replace('_', "")))
 }
 
+/// guard._NESTED_SHELL 과 같음: 셸 문자열로 명령을 실행하는 모양(`sh|bash|zsh|ksh… [옵션] -c`·`eval`)이 따옴표·`\` 를
+/// 벗긴 글에 있으면 true → Python 이 문자열 안 명령을 셸 명령으로 다시 판정 (guard._nested_scripts)
+fn nested_shell(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if !command.contains("sh") && !command.contains("eval") && !command.contains('\\') {
+        return false;
+    }
+    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    lazy(&RE, NESTED_SHELL).is_match(&text)
+}
+
+/// guard._NESTED_SHELL 과 같은 정규식
+const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)";
+
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
 /// 읽는 대괄호 속 `[.`·`[=` 가 heredoc 본문 밖에 있으면 true → Rust 는 풀지 않고 Python 에 넘김
 fn zsh_only(command: &str) -> bool {
@@ -1187,7 +1201,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if zsh_only(c) || glob_options(c) {
+            if zsh_only(c) || glob_options(c) || nested_shell(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;

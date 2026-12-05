@@ -47,6 +47,8 @@ _EN = {
     "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "glob 옵션을 바꾼 명령": "command changes glob options",
+    "셸 문자열을 해석 못 함": "cannot read a shell command string",
+    "셸 문자열이 너무 깊거나 많음": "shell command strings nested too deep or too many",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -853,10 +855,66 @@ def _listing_only(segment: str) -> bool:
     return bool(_LIST_ONLY.match(rest)) and not re.search(r"[<>`|&]|\$\(", rest)
 
 
+# 셸 문자열로 명령을 실행하는 셸 (`bash -c '…'`). eval 은 따로 (_nested_scripts)
+_SHELLS = frozenset({"sh", "bash", "zsh", "ksh", "dash", "mksh", "yash", "fish"})
+_SHELL_OPS = frozenset(";&|()<>") | {"&&", "||", ";;", "|&", ">>", "<<", "<<<", "&>", ">&", ">|"}
+# 셸 문자열 안의 셸 문자열을 다시 판정하는 깊이 상한, 한 명령에서 꺼내는 셸 문자열 수 상한 (넘으면 확인)
+MAX_SHELL_DEPTH = 4
+MAX_SHELL_SCRIPTS = 64
+# 셸 문자열로 명령을 실행하는 모양 (따옴표·`\` 를 벗긴 글에서). native hook 은 이것이 보이면 Python 에 넘김
+# (hook.rs NESTED_SHELL 과 같게 — _nested_scripts 가 꺼내는 것은 모두 이 모양)
+_NESTED_SHELL = re.compile(r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c"
+                           r"|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)")
+
+
+def _nested_scripts(command: str) -> list[str] | None:
+    """`sh|bash|zsh|ksh… [옵션] -c '문자열'` 의 문자열과 `eval 낱말…` 을 이은 글 — 셸이 명령으로 실행하는 글
+    (`bash -c 'cat ../h/app/data/db.sqlite'` 의 경로는 바깥에서 한 낱말이라 풀리지 않았음, #155 리뷰). heredoc 본문은 뺌.
+    `-c` 는 `-lc` 처럼 묶여도, 다른 옵션(`-o 값`) 뒤여도 봄. 셸 토큰으로 못 읽거나(따옴표가 안 닫힘) `$'…'`·`$"…"`
+    (shlex 가 셸과 다르게 읽음)가 있으면 None. native hook 은 이런 명령을 Python 에 넘김 (hook.rs nested_shell)."""
+    text = _strip_heredocs(command)
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+        lex.whitespace_split, lex.commenters = True, ""
+        toks = list(lex)
+    except ValueError:  # 따옴표가 안 닫힘 등: 셸 문자열 모양이 있으면 해석 못 함
+        return None if _NESTED_SHELL.search(re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))) else []
+    out: list[str] = []
+    for i, tok in enumerate(toks):
+        name = tok.lstrip("`").rsplit("/", 1)[-1]
+        if name == "eval":
+            parts = []
+            for nxt in toks[i + 1:]:
+                if nxt in _SHELL_OPS:
+                    break
+                parts.append(nxt)
+            if parts:
+                out.append(" ".join(parts).rstrip("`"))
+        elif name in _SHELLS:
+            j, script = i + 1, None
+            while j < len(toks) and toks[j][:1] in "-+" and toks[j] not in ("-", "--"):
+                opt = toks[j]
+                j += 1
+                if opt[0] == "-" and opt[1:2] != "-" and "c" in opt[1:]:
+                    while j < len(toks) and toks[j][:1] in "-+" and toks[j] not in _SHELL_OPS:  # `bash -c -e '…'`
+                        j += 1
+                    if j < len(toks) and toks[j] not in _SHELL_OPS:
+                        script = toks[j].rstrip("`")
+                    break
+                if opt[1:2] != "-" and opt[-1] in "oO":  # `-o 값`·`-O 값`
+                    j += 1
+            if script is not None:
+                out.append(script)
+    if out and ("$'" in text or '$"' in text):
+        return None
+    return out
+
+
 def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
-              principles: Path | None = None) -> tuple[str, str] | None:
+              principles: Path | None = None, depth: int = 0) -> tuple[str, str] | None:
     """모든 세션의 Bash 자기 보호 규칙: (규칙 키, 이유) 또는 None. 판정은 늘 사용자 확인(dispatcher 는 거부).
-    raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action."""
+    raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action.
+    depth: 셸 문자열(`bash -c '…'`·`eval …`) 안으로 들어간 깊이 — 그 안 명령도 같은 규칙으로 다시 판정."""
     command = ran.text
     # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
     if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):
@@ -891,6 +949,14 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.install-write", f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
     if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
         return "self.principles-write", f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
+    # 셸 문자열 안 명령: 같은 규칙으로 다시 판정 (깊이·개수 상한, 못 읽으면 확인)
+    if (scripts := _nested_scripts(raw)) is None:
+        return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열을 해석 못 함')}"
+    if scripts and (depth >= MAX_SHELL_DEPTH or len(scripts) > MAX_SHELL_SCRIPTS):
+        return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열이 너무 깊거나 많음')}"
+    for script in dict.fromkeys(scripts):
+        if hit := self_rule(script, shellscan.executed(script), cwd, dispatcher, principles, depth + 1):
+            return hit
     return None
 
 
