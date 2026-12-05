@@ -50,8 +50,10 @@ def test_installed_plist_and_matching_listen_are_ok(env):
     assert _row().ok
 
 
-def test_pythonpath_in_plist_points_to_other_code(env):
-    other = "/Users/x/Library/Application Support/Stoner Local Releases/codex-telegram-q6vwgg59/src"
+def test_pythonpath_in_plist_points_to_other_code(env, tmp_path):
+    other = str(tmp_path / "Library/Application Support/Stoner Local Releases/codex-telegram-q6vwgg59/src")
+    (tmp_path / other / "stoner").mkdir(parents=True)
+    (tmp_path / other / "stoner/__init__.py").write_text("")
     _plist(env_vars={"PYTHONPATH": other})
     problems = install.listen_code_problems()
     assert any(other in p and "PYTHONPATH" in p for p in problems)
@@ -104,6 +106,41 @@ def test_no_plist_or_unreadable_plist_keeps_old_behaviour(env):
     install.listen_plist_path().parent.mkdir(parents=True)
     install.listen_plist_path().write_text("x")
     assert install.listen_code_problems() == [] and _row().ok
+
+
+# ---------- #176 리뷰 4: 재정의 사실과 다른 코드를 나누고, 실행 명령 전체를 봄 ----------
+
+def test_pythonpath_to_the_installed_package_is_not_other_code(env):
+    installed_parent = str(__import__("pathlib").Path(install.code_identity()["module"]).parent)
+    _plist(env_vars={"PYTHONPATH": installed_parent})
+    assert install.listen_code_problems() == []
+
+
+def test_pythonpath_without_a_stoner_package_does_not_change_stoner_code(env, tmp_path):
+    (tmp_path / "libs").mkdir()
+    _plist(env_vars={"PYTHONPATH": str(tmp_path / "libs")})
+    assert install.listen_code_problems() == []
+
+
+def test_pythonpath_with_another_stoner_package_is_other_code(env, tmp_path):
+    (tmp_path / "rel/src/stoner").mkdir(parents=True)
+    (tmp_path / "rel/src/stoner/__init__.py").write_text("")
+    _plist(env_vars={"PYTHONPATH": f"/nowhere:{tmp_path / 'rel/src'}"})
+    problems = " ".join(install.listen_code_problems())
+    assert "PYTHONPATH" in problems and str(tmp_path / "rel/src") in problems
+
+
+@pytest.mark.parametrize("args", [
+    [EXE, "doctor"],                                          # listen 이 아닌 하위 명령
+    [EXE, "listen", "--channel", "telegram", "extra"],        # 불필요한 위치 인자
+    [EXE, "listen", "--channel", "nosuch"],                   # 없는 채널
+    [EXE, "listen"],                                          # install-listen 이 쓰지 않는 모양
+    [EXE, "--channel", "telegram", "listen"],
+])
+def test_command_line_must_be_what_install_listen_writes(env, args):
+    _plist(args=args)
+    problems = " ".join(install.listen_code_problems())
+    assert "listen plist" in problems and " ".join(args[1:]) in problems
 
 
 def test_listen_records_its_code_on_start(env):

@@ -56,7 +56,8 @@ _EN = {
         "PYTHONPATH in the listen plist points to code other than the install: {path}",
     "listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})":
         "the listen plist runs a different executable: {exe} (install: {installed})",
-    "listen plist 에 설치본 cli 가 쓰지 않는 인자: {args}": "the listen plist has arguments the installed cli does not write: {args}",
+    "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: {args} (기대: listen --channel {names})":
+        "the listen plist command differs from what install-listen writes: {args} (expected: listen --channel {names})",
     "실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})":
         "the running listen (pid {pid}) loads code from {module} (install: {installed})",
     "실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)":
@@ -217,24 +218,32 @@ def _same_file(a: str, b: str) -> bool:
     return a == b or Path(a).resolve() == Path(b).resolve()
 
 
+def _other_stoner_paths(pythonpath: str) -> list[str]:
+    """PYTHONPATH 항목 중 설치본이 아닌 stoner 패키지를 담은 것. 재정의 자체(설치본 폴더·stoner 없는 폴더·없는 폴더)는
+    stoner 코드를 바꾸지 않으므로 빼고, 실제로 다른 stoner 를 먼저 불러오게 하는 것만 (#176 리뷰 4)."""
+    mine = Path(code_identity()["module"]).resolve()
+    out = []
+    for entry in (p for p in pythonpath.split(os.pathsep) if p.strip()):
+        pkg = Path(entry).expanduser() / "stoner"
+        if (pkg / "__init__.py").is_file() and pkg.resolve() != mine:
+            out.append(entry)
+    return out
+
+
 def _plist_problems(data: dict) -> list[str]:
     out = []
     env = data.get("EnvironmentVariables") or {}
-    if pythonpath := str(env.get("PYTHONPATH") or "").strip():
-        out.append(t("listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}", path=pythonpath))
+    if other := _other_stoner_paths(str(env.get("PYTHONPATH") or "")):
+        out.append(t("listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}", path=os.pathsep.join(other)))
     args = [str(a) for a in data.get("ProgramArguments") or []]
-    if not args:
-        return out
     installed = distribution.command()
-    if not _same_file(args[0], installed):
+    if args and not _same_file(args[0], installed):
         out.append(t("listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})", exe=args[0], installed=installed))
-    rest = args[1:]
-    if "listen" in rest:
-        rest = rest[rest.index("listen") + 1:]
-    if len(rest) >= 2 and rest[0] == "--channel":
-        rest = rest[2:]
-    if extra := [a for a in rest if a.startswith("-")]:
-        out.append(t("listen plist 에 설치본 cli 가 쓰지 않는 인자: {args}", args=" ".join(extra)))
+    from stoner import channels
+    # install-listen 이 쓰는 모양 그대로만: <실행 파일> listen --channel <알려진 채널> (하위 명령·위치 인자·채널까지 전부)
+    if len(args) != 4 or args[1:3] != ["listen", "--channel"] or args[3] not in channels.NAMES:
+        out.append(t("listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: {args} (기대: listen --channel {names})",
+                     args=" ".join(args[1:]) or "-", names="|".join(channels.NAMES)))
     return out
 
 
