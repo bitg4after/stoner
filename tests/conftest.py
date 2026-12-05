@@ -2,6 +2,34 @@ import pytest
 
 from stoner import agents
 
+# conftest 밖(scratchpad probe 등)에서 `from tests.conftest import *` 해도 격리 fixture 가 들어오게 밑줄 이름까지 내보냄.
+# 빠지면 그 테스트가 실제 DB 에서 돎 (2026-12 사고). store.refuse_real_db_in_tests 가 마지막 방어선
+__all__ = ["_isolated_db", "_no_detached_deliver", "native_bin_dir", "native_dir"]
+
+_SESSION_ENV = {}
+
+
+def pytest_configure(config):
+    """수집 단계(테스트 모듈 import)도 격리: fixture 는 테스트마다 걸리므로 그 전에 import 되는 코드
+    (예: mcp_server 의 ROOT = store.work_root())가 실제 DB 를 열어 지금 코드의 스키마로 올리는 일이 있었음.
+    세션 동안 STONER_DB 를 없는 임시 경로로 둠. 테스트별 값은 _isolated_db 가 다시 정함."""
+    import os
+    import tempfile
+    from pathlib import Path
+    _SESSION_ENV["STONER_DB"] = os.environ.get("STONER_DB")
+    os.environ["STONER_DB"] = str(Path(tempfile.mkdtemp(prefix="stoner-pytest-")) / "collect.sqlite")
+
+
+def pytest_unconfigure(config):
+    import os
+    if "STONER_DB" not in _SESSION_ENV:
+        return
+    old = _SESSION_ENV.pop("STONER_DB")
+    if old is None:
+        os.environ.pop("STONER_DB", None)
+    else:
+        os.environ["STONER_DB"] = old
+
 
 @pytest.fixture(autouse=True)
 def _isolated_db(tmp_path, monkeypatch):
@@ -64,6 +92,9 @@ def _isolated_db(tmp_path, monkeypatch):
     from stoner import install
     monkeypatch.setattr(install, "LAUNCH_AGENTS", tmp_path / "LaunchAgents")
     for var in ("STONER_SLACK_BOT_TOKEN", "STONER_SLACK_APP_TOKEN", "STONER_SLACK_RELAY_TOKEN", "STONER_SLACK_API"):
+        monkeypatch.delenv(var, raising=False)
+    # Claude·Codex 세션 안에서 테스트를 돌려도 '에이전트 표시'가 섞이지 않게 (journal.caller). 필요한 테스트는 직접 넣음
+    for var in [v for v in os.environ if v.startswith("CODEX_") and v != "CODEX_HOME"] + ["CLAUDECODE", "STONER_LAUNCH_ID"]:
         monkeypatch.delenv(var, raising=False)
 
 

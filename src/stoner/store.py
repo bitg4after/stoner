@@ -382,6 +382,30 @@ CREATE TABLE IF NOT EXISTS run_profile (
     created_at      REAL NOT NULL,
     PRIMARY KEY (name, revision)
 );
+-- S9 일회 승인 (oprequest.py, docs/design/s9-approval-path.md): 거부된 첨부·launch 하나를 승인 전용 대화에서 한 번 허락받음.
+-- 표시·감사용. 코드와 실행할 대상(바이트·폴더 identity·보낼 곳)은 카드를 올린 listen 메모리에만 → 이 표를 고쳐도 승인되지 않음.
+-- state: requested → presented → approved(result_ref 가 있으면 완료) / declined / expired / revoked / execution-unknown
+CREATE TABLE IF NOT EXISTS operation_request (
+    id                TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,      -- attachment | launch
+    requester         TEXT NOT NULL,      -- 거부된 세션 ID
+    canonical_subject TEXT NOT NULL,      -- 심볼릭 링크를 따라간 실제 경로 (파일·폴더)
+    destination       TEXT NOT NULL,      -- <채널>:<대화> (attachment) · new:<엔진> (launch)
+    payload_digest    TEXT NOT NULL,      -- 파일 바이트 또는 넘길 일 payload 의 sha256
+    created_at        REAL NOT NULL,
+    expires_at        REAL NOT NULL,      -- created_at + 10분
+    state             TEXT NOT NULL,
+    source_message    TEXT,               -- 이 일을 시킨 채널 요청 메시지 (있으면)
+    result_ref        TEXT,               -- 실행 결과 (보낸 채널 글 · handoff 메시지 ID)
+    payload           TEXT,               -- 버전 있는 JSON (파일 내용·코드 없음)
+    boot              TEXT,               -- 카드를 올린 listen 프로세스
+    thread_ref        TEXT,               -- 승인 전용 대화
+    external_id       TEXT,               -- 카드 글
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    decided_by        TEXT,               -- 코드를 입력한 채널 사용자
+    decided_at        REAL,
+    error             TEXT
+);
 -- 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 사용자가 승인한 peer 요청 메시지에 표시를 붙이면
 -- 그 메시지를 받은 세션 → 그 세션이 보낸 메시지 → 그 메시지를 받은 세션으로 trigger 가 따라 붙임 (Rust 경로도 같이 적용됨).
 -- dispatcher 는 예외 (아래 guard_on_delivery)
@@ -509,6 +533,21 @@ CREATE TABLE IF NOT EXISTS assignment (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_active ON assignment(task_id) WHERE ended_at IS NULL;
+-- dispatcher 저널 (journal.py, docs/design/m5.md). 원본 기록(handoff·memo·grant)을 가리키는 포인터와 짧은 요약만.
+-- 상태는 원본이 정하고 렌더·check 때마다 다시 읽음. 검토된(reviewed) 현재 항목은 종류·출처마다 하나. 옛 코드는 무시하고 지우지 않음
+CREATE TABLE IF NOT EXISTS journal_entry (
+    id              INTEGER PRIMARY KEY,
+    kind            TEXT NOT NULL,      -- lesson | decision | handoff | scope
+    source          TEXT NOT NULL,      -- <종류>:<ID> (handoff:ab12cd34 · memo:12 · grant:3 · note:<이름> · import:<해시>)
+    summary         TEXT NOT NULL,      -- 비밀값을 가린 한 줄
+    status          TEXT NOT NULL,      -- unverified | reviewed | superseded | archived
+    author          TEXT,               -- 남긴 에이전트 세션 ID (터미널이면 NULL)
+    created_at      REAL NOT NULL,
+    reviewed_at     REAL,
+    closed_at       REAL,
+    supersedes_id   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_journal_current ON journal_entry(kind, source) WHERE status = 'reviewed';
 -- 승인 읽기 모델 (approval.py, docs/design/m2.md). M2a: user_run·remote_ask 를 같은 상태 어휘로 투영한 표시·감사용 그림자.
 -- 이 표를 읽어 실행·응답·허용을 하는 곳은 없음 (권한은 listen 메모리와 원본 행 확인에만). 코드·명령·카드 글은 넣지 않음
 CREATE TABLE IF NOT EXISTS approval (
@@ -605,11 +644,59 @@ def stoner_home() -> Path:
     parent = Path(sys.prefix).parent
     if (parent / HOME_MARKER).exists():
         return parent
-    return Path.home() / ".stoner"
+    return _default_stoner_home(Path.home())
+
+
+def _default_stoner_home(home: Path) -> Path:
+    return home / ".stoner"
+
+
+def _legacy_data_dir(home: Path) -> Path:
+    return home / ".local/share/stoner"
 
 
 def legacy_data_dir() -> Path:
-    return Path.home() / ".local/share/stoner"
+    return _legacy_data_dir(Path.home())
+
+
+class RealDBInTest(RuntimeError):
+    """테스트 중에 실제 사용자 데이터 폴더의 DB 를 열려고 함 (격리 fixture 가 빠진 테스트·probe)."""
+
+
+def real_home() -> Path:
+    """HOME 환경 변수와 무관한 이 사용자의 실제 홈 (테스트가 HOME 을 바꿔도 그대로)."""
+    import pwd
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _in_test() -> bool:
+    """pytest 안(또는 pytest 가 띄운 하위 프로세스)인지. 운영 프로세스는 pytest 를 import 하지 않음."""
+    import sys
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "_pytest" in sys.modules
+
+
+def real_data_dirs() -> list[Path]:
+    """격리 없이 열면 실제 사용자 데이터가 되는 폴더: 실제 홈의 기본·예전 위치와, 설치 표시 파일로 찾은 설치 폴더.
+    경로 계산은 stoner_home·legacy_data_dir 와 같은 함수를 실제 홈으로 부름."""
+    import sys
+    home = real_home()
+    dirs = [_default_stoner_home(home), _legacy_data_dir(home)]
+    installed = Path(sys.prefix).parent
+    if (installed / HOME_MARKER).exists():
+        dirs.append(installed)
+    return dirs
+
+
+def refuse_real_db_in_tests(path: Path) -> None:
+    """테스트 중에 실제 데이터 폴더 안의 DB 를 열려 하면 RealDBInTest. 2026-12 사고: probe 테스트가 conftest 의
+    격리 fixture 없이 돌아 실제 DB 의 설정을 덮음. 심볼릭 링크·상대 경로도 실제 위치로 풀어 비교."""
+    if not _in_test():
+        return
+    target = Path(os.path.realpath(path))
+    for d in real_data_dirs():
+        if target.is_relative_to(os.path.realpath(d)) or Path(path).is_relative_to(d):
+            raise RealDBInTest(f"refusing to open the real stoner DB during tests: {path} "
+                               "(isolate STONER_DB, STONER_HOME and HOME, e.g. the tests/conftest.py fixture)")
 
 
 def data_dir() -> Path:
@@ -724,6 +811,7 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
     그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함).
     timeout: 잠금 대기 상한(초). 그림자 기록처럼 늦으면 건너뛰는 편이 나은 곳은 짧게 줌."""
     path = db_path()
+    refuse_real_db_in_tests(path)  # 폴더·파일을 만들기 전에
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():  # SQLite 는 -wal·-shm 을 DB 파일과 같은 권한으로 만듦
         os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))

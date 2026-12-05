@@ -57,6 +57,7 @@ def path() -> Path:
 
 def connect() -> sqlite3.Connection:
     p = path()
+    store.refuse_real_db_in_tests(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p, timeout=10)  # 여러 세션이 동시에 검색하면 파일 단위 트랜잭션을 기다림
     conn.execute("PRAGMA journal_mode=WAL")
