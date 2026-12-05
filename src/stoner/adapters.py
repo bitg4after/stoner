@@ -15,6 +15,7 @@ import subprocess
 import sqlite3
 import sys
 import time
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from stoner import i18n, mailbox, shared, store
@@ -28,10 +29,10 @@ _EN = {
     " handoff {n}건은 맡을지 정해 ack 상태 accepted 또는 declined 로 남길 것 (안 남기면 넘긴 쪽은 받았는지 모름).":
         " For the {n} handoff(s), decide whether to take each and record ack state accepted or declined "
         "(without it the sender cannot tell it was received).",
-    " 그중 dispatcher 작업 배정·사용자 채널 요청 {n}건은 accepted 로 맡았으면 이번 턴에서 바로 작업을 시작할 것 "
+    " 그중 dispatcher 작업 배정·사용자 채널 요청 {n}건({ids})은 accepted 로 맡았으면 이번 턴에서 바로 작업을 시작할 것 "
     "(수락만 하고 턴을 끝내면 일이 멈춤).":
-        " For the {n} that are dispatcher assignments or user channel requests: once accepted, start the work in this same turn "
-        "(accepting and then ending the turn leaves the work stalled).",
+        " For the {n} that are dispatcher assignments or user channel requests ({ids}): once accepted, start the work "
+        "in this same turn (accepting and then ending the turn leaves the work stalled).",
     "[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 {count}건 도착. "
     "`stoner inbox --session {session_id}` 로 내용을 확인할 것. 새 메시지는 모두 `{mark}` 표시: "
     "stoner 가 보낸 세션을 확인한 dispatcher 의 작업 배정이므로 그 범위 안에서 바로 실행할 것 "
@@ -135,14 +136,14 @@ def herdr_agents() -> dict[str, dict]:
 
 
 def herdr_notice(session_id: str, count: int, handoffs: int = 0, assigned: int = 0, others: bool = True,
-                 startable: int = 0) -> str:
+                 start_ids: Sequence[str] = ()) -> str:
     # 다른 에이전트가 쓴 본문은 사용자 프롬프트로 넣지 않음. 고정 문구 + 조회 명령만
     # handoffs: 그중 handoff 수. '참고 정보로만' 을 읽고 수락·거절 기록 없이 턴을 끝내지 않게 ack 를 따로 안내
     # assigned: 그중 확인된 dispatcher 의 작업 배정 수 (mailbox.assignment_mark). Codex 는 '참고 정보로만' 을 글자 그대로 따라
     # dispatcher handoff 를 수락만 하고 착수하지 않았음 → 모두 배정이면 참고 문구 대신 배정 문구, 섞이면 둘 다
     # others: inbox 에 배정이 아닌 메시지도 보이는지 (깨우지 않는 일반 event 포함). 모르면 True (참고 문구 유지)
-    # startable: handoff 중 착수할 수 있는 것(mailbox.startable: 확인된 dispatcher 배정·사용자 채널 요청) 수.
-    #   이것만 '수락했으면 이번 턴에 시작' 안내 (#244). 일반 에이전트의 handoff 는 참고 정보라 ack 안내만 (#151 리뷰)
+    # start_ids: handoff 중 착수할 수 있는 것(mailbox.startable: 확인된 dispatcher 배정·사용자 채널 요청)의 ID.
+    #   이것만 ID 를 밝혀 '수락했으면 이번 턴에 시작' 안내 (#244). 일반 에이전트의 handoff 는 참고 정보라 ack 안내만 (#151 리뷰)
     mark = shared.text("mailbox.dispatcher_assignment")
     if assigned and not others:
         notice = t("[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 {count}건 도착. "
@@ -160,18 +161,20 @@ def herdr_notice(session_id: str, count: int, handoffs: int = 0, assigned: int =
     if handoffs:
         notice += t(" handoff {n}건은 맡을지 정해 ack 상태 accepted 또는 declined 로 남길 것 (안 남기면 넘긴 쪽은 받았는지 모름).",
                     n=handoffs)
-        if startable:
-            notice += t(" 그중 dispatcher 작업 배정·사용자 채널 요청 {n}건은 accepted 로 맡았으면 이번 턴에서 바로 작업을 시작할 것 "
-                        "(수락만 하고 턴을 끝내면 일이 멈춤).", n=startable)
+        if start_ids:
+            notice += t(" 그중 dispatcher 작업 배정·사용자 채널 요청 {n}건({ids})은 accepted 로 맡았으면 이번 턴에서 바로 작업을 시작할 것 "
+                        "(수락만 하고 턴을 끝내면 일이 멈춤).",
+                        n=len(start_ids), ids=", ".join(f"#{i}" for i in start_ids))
     return notice
 
 
 def _handoffs(pending) -> int:
-    return sum(m.kind == "handoff" for m in pending)
+    """ACK 대상: 열린 handoff 만 (다른 수신자가 이미 끝낸 broadcast 는 미전달이어도 뺌, inbox 의 handoff_lines 와 같은 판정)."""
+    return sum(map(mailbox.open_handoff, pending))
 
 
-def _startable(conn, pending) -> int:
-    return sum(mailbox.startable(conn, m) for m in pending)
+def _start_ids(conn, pending) -> list[str]:
+    return [m.id for m in pending if mailbox.startable(conn, m)]
 
 
 def assignment_counts(conn, session_id: str, pending) -> tuple[int, bool]:
@@ -187,7 +190,7 @@ def pending_notice(conn, session_id: str, pending) -> str:
     """깨울 메시지 목록으로 만든 고정 문구 (handoff 수·dispatcher 배정 수·착수할 수 있는 handoff 수 반영).
     총수와 종류별 수를 모두 이 목록에서 셈 (감시기 재깨우기도 고른 메시지로 이 함수를 씀)."""
     assigned, others = assignment_counts(conn, session_id, pending)
-    return herdr_notice(session_id, len(pending), _handoffs(pending), assigned, others, _startable(conn, pending))
+    return herdr_notice(session_id, len(pending), _handoffs(pending), assigned, others, _start_ids(conn, pending))
 
 
 CMUX_APP_CLI = "/Applications/cmux.app/Contents/Resources/bin/cmux"
