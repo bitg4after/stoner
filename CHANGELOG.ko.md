@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+- 2026-12-06 재설계 기능 동작 테스트 후속 4건:
+  - guard: 표시 없는 세션에서 `stoner log --file <이름>` 을 반복문·파이프 안에서 불러도 확인창을 띄우지 않습니다. 정해진 로그의 끝부분을 비밀값을 가려 보여 주는 읽기 전용 명령이고, 안내문이 권하는 명령입니다. legacy 와 M4 table 판정이 같은 규칙을 쓰므로 둘 다 바뀝니다. 다른 사람의 요청 표시가 붙은 세션은 그대로 차단하고, `stoner query` 는 그대로 확인합니다.
+  - `stoner config get` 이 승인이 필요한 설정의 승인 여부와 실제 적용값을 함께 보여 줍니다. 예: `capability_routing enforce (승인 안 됨 → 실제 warn)`. 승인 안 된 명령 설정은 `(승인 안 됨 → 쓰지 않음)` 으로 보입니다. 승인이 필요 없는 값과 비어 있는 값은 예전과 같습니다.
+  - `stoner doctor`: listen 이 설치본과 다른 코드로 돌면 "listen 상시 실행 (launchd)" 줄을 ✗ 로 바꾸고 근거를 보여 줍니다. 근거는 plist 의 `PYTHONPATH`, 다른 실행 파일, 설치본 cli 가 쓰지 않는 인자, 실행 중인 listen 이 남긴 모듈 경로·버전 차이입니다. 그다음 `stoner install-listen --channel <채널>` 을 안내합니다. listen 은 시작할 때 `listen.lock` 옆 `listen-code.json` 에 모듈 경로와 버전을 남깁니다.
+  - M2 gate: 누락률을 전체 기간이 아니라 최근 `approval_gate_window_days` 일(기본 7) 안의 전이로만 셉니다. 그래서 지난 배포 문제로 생긴 누락이 원장 전환을 영구히 막지 않습니다. 개수·상태 불일치 조건은 그대로입니다. 거부 문구에 몇 일 창인지 함께 나옵니다. 설계: docs/design/m2.md.
+
 - L2 설계 초안([docs/design/l2.md](docs/design/l2.md)): listen·failover·dispatcher 를 항상 켜진 노드로 옮기고, append-only 이벤트 로그와 머신별 복제본을 두는 안입니다. 문서만 추가했고 동작은 바뀌지 않습니다.
 
 - L4 2단계: 엔진 계약으로 전달 방식 하나씩 실제 전달을 맡길 수 있습니다. 설정은 `engine_contract_codex_queue`·`engine_contract_cmux_message`·`engine_contract_herdr_prompt` 이고 기본값은 `off` 입니다. `on` 은 M4 와 같은 터미널 승인을 거쳐야 쓰입니다. 모두 off 면 `adapters.push` 는 그대로이고 receipt 도 남기지 않습니다. receipt 는 이제 DB 에 저장합니다(업그레이드 때 `engine_receipt`·`engine_event` 표 생성). 그래서 재시작 뒤 같은 요청은 다시 보내지 않고 기록을 돌려줍니다. delivery 기록의 adapter 이름과 메시지 ID 는 기존과 같습니다. legacy 다음 방식으로 넘기는 것은 효과 없음이 확인된 허용 사유에서만, 요청마다 한 호출자만 합니다. 애매한 요청은 재조회를 기다립니다. 대상을 끄면 다시 실행되는 요청은 없습니다.

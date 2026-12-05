@@ -255,6 +255,9 @@ _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*s
 # Only these complete commands are public fast reads for a marked session.
 _PUBLIC_LOOKUP = re.compile(r"stoner[ \t]+(?:query[ \t]+--tables|status(?:[ \t]+--board)?|log(?:[ \t]+-n[ \t]+[0-9]+)?)")
 _STONER_DATA_READ = re.compile(r"\bstoner\s+(?:query\b|log\b[^\n;|&]*?\s--file\b)")
+# 표시 없는 세션의 확인 대상은 SQL 로 표를 읽는 query 만. log --file 은 정해진 로그(trail.LOGS)의 끝부분을 비밀값을 가려
+# 보여 주는 읽기 전용 명령이고 안내문이 권하는 명령이라, 반복문·파이프 안에서도 확인하지 않음 (표시가 붙은 세션은 그대로 차단)
+_STONER_SQL_READ = re.compile(r"\bstoner\s+query\b")
 # launchd 로 도는 listen 을 다시 띄우거나 그 환경변수를 바꾸는 것: 파일을 고치지 않고도 listen 이 다른 주소·코드로 뜨게 됨
 # (launchctl setenv 는 그 뒤에 뜨는 모든 launchd 프로세스에 들어감)
 _LISTEN_CONTROL = re.compile(r"\bstoner\s+listen\b[^\n;|&]*--restart\b|\blaunchctl\s+(?:setenv|unsetenv)\b"
@@ -1489,8 +1492,8 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.setting", f"{t('stoner 설정 변경')}: {m.group(0).strip()}"
     if hit := bug_file_reason(command):
         return "self.bug-report", f"{t('GitHub 이슈 올리기')}: {hit}"
-    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_DATA_READ.search(ran.command_text)):
-        return "self.records", f"{t('stoner 데이터')}: {m.group(0).strip()}"
+    if not dispatcher and not _PUBLIC_LOOKUP.fullmatch(raw.strip()) and (m := _STONER_SQL_READ.search(ran.command_text)):
+        return "self.records",f"{t('stoner 데이터')}: {m.group(0).strip()}"
     if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
         return "self.db-interpreter", f"{t('stoner 데이터')}: stoner.db"
     if m := _LISTEN_CONTROL.search(command):

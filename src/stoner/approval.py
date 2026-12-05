@@ -470,6 +470,7 @@ _EN = {"승인 원장 비어 있음": "approval ledger is empty",
        "누락률 {rate}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
        "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate}). Nothing was fixed",
        "측정 안 됨": "not measured",
+       "{rate} (최근 {days}일)": "{rate} (last {days} days)",
        "표시 소스": "presentation", "열린 승인 없음": "no open approvals"}
 
 
@@ -503,19 +504,38 @@ def _aged_out(kind: str, state: str | None, created, now: float) -> bool:
     return (kind == REMOTE and state not in _OPEN and created is not None and created < now - REMOTE_RETENTION)
 
 
+# The missing-event rate counts only transitions inside this recent window (setting, days; default 7, the same span
+# as CATCH_UP_WINDOW). A miss from a past deployment problem (2026-12-06: listen ran old code without the dual-write)
+# then stops blocking the gate once a clean window has passed; count and state checks are not windowed.
+GATE_WINDOW_KEY = "approval_gate_window_days"
+GATE_WINDOW_DAYS = 7
+
+
+def gate_window_days(conn: sqlite3.Connection) -> float:
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (GATE_WINDOW_KEY,)).fetchone()
+    try:
+        days = float(row[0]) if row else GATE_WINDOW_DAYS
+    except (TypeError, ValueError):
+        return GATE_WINDOW_DAYS
+    return days if 0 < days < float("inf") else GATE_WINDOW_DAYS
+
+
 def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, dict]:
     """Per source: counts, state mismatches and the missing-event rate (docs/design/m2.md, Migration).
-    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions (later
-    imports into a seeded ledger count too, see sync). measured: the source has a catch-up (CATCH_UP_KINDS);
-    without one the rate could never rise, so it is None and the source is not ready.
-    ready: measured, no count difference, no state mismatch and a rate of 0. Reads only."""
+    missing_event_rate = transitions of that source inside the recent window (gate_window_days) a catch-up sync had
+    to append / all its transitions inside that window (later imports into a seeded ledger count too, see sync).
+    measured: the source has a catch-up (CATCH_UP_KINDS); without one the rate could never rise, so it is None and
+    the source is not ready. ready: measured, no count difference, no state mismatch and a rate of 0. Reads only."""
     now = time.time() if now is None else now
+    days = gate_window_days(conn)
+    since = now - days * 86400
     diff = mismatches(conn, now)
     caught = {}
     for c in caught_by_sync(conn):
-        caught[c["source_kind"]] = caught.get(c["source_kind"], 0) + 1
+        if c["at"] is not None and c["at"] > since:
+            caught[c["source_kind"]] = caught.get(c["source_kind"], 0) + 1
     totals = dict(conn.execute("SELECT a.source_kind, COUNT(*) FROM approval_transition t JOIN approval a "
-                               "ON a.id = t.approval_id GROUP BY a.source_kind").fetchall())
+                               "ON a.id = t.approval_id WHERE t.at > ? GROUP BY a.source_kind", (since,)).fetchall())
     out = {}
     for kind in KINDS:
         ledger = [r for r in conn.execute("SELECT state, created_at FROM approval WHERE source_kind = ?", (kind,))
@@ -530,7 +550,7 @@ def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, 
                  "state_mismatches": sum(1 for m in mine if m["ledger_state"] and m["source_state"]),
                  "missing_in_ledger": sum(1 for m in mine if not m["ledger_state"]),
                  "missing_in_source": sum(1 for m in mine if not m["source_state"]),
-                 "missing_event_rate": rate, "measured": measured}
+                 "missing_event_rate": rate, "measured": measured, "window_days": days}
         entry["ready"] = measured and not mine and rate == 0
         out[kind] = entry
     return out
@@ -649,5 +669,6 @@ def source_main(kind: str, new_mode: str) -> int:
     print(t("{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
             "누락률 {rate}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
             is not None else "-", ledger=report["ledger_count"], states=report["state_mismatches"],
-            rate=t("측정 안 됨") if report["missing_event_rate"] is None else f"{report['missing_event_rate']:.0%}"))
+            rate=t("측정 안 됨") if report["missing_event_rate"] is None
+            else t("{rate} (최근 {days}일)", rate=f"{report['missing_event_rate']:.0%}", days=f"{report['window_days']:g}")))
     return 1

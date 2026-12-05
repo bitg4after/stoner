@@ -35,6 +35,8 @@ _EN = {
         "the guard check for this command is skipped once",
     "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)":
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
+    "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)":
+        "recent period the approval-ledger switch gate counts the missing-event rate over (days, default 7)",
     "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
         "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
@@ -93,6 +95,10 @@ _EN = {
     "{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}":
         "saved {key}. Not approved → run stoner config approve {key} in a terminal",
     "승인할 설정 아님: {key} ({keys})": "not a setting that needs approval: {key} ({keys})",
+    "(승인됨)": "(approved)",
+    "(승인됨 → 실제 {value})": "(approved → actually {value})",
+    "(승인 안 됨 → 실제 {value})": "(not approved → actually {value})",
+    "(승인 안 됨 → 쓰지 않음)": "(not approved → not used)",
     "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
         "config approve works only in a terminal (so agents and scripts cannot approve)",
     "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
@@ -1028,6 +1034,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **net_inbox.SETTINGS,
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
                guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
+               "approval_gate_window_days": "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)",
                "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
@@ -1064,6 +1071,45 @@ APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING,
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
 NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
+
+
+def _effective(conn, key: str) -> str | None:
+    """켜는 값에 승인이 필요한 설정의 실제 적용값 (각 모듈이 쓰는 판정 그대로). 값을 그대로 쓰는 명령 설정은 None."""
+    if key == guard.EVALUATOR:
+        return guard.evaluator(conn)
+    if key == exception_mod.SETTING:
+        return "on" if exception_mod.enabled(conn) else "off"
+    if key == engine_capabilities.MODE:
+        return engine_capabilities.mode(conn)
+    if key == engine_capabilities.EXPLICIT:
+        return engine_capabilities.explicit_mode(conn)
+    if key == scope_mod.SETTING:
+        return scope_mod.mode(conn)
+    if key == lease_failover.SETTING:
+        return "on" if lease_failover.enabled(conn) else "off"
+    if key in engine_contract.ENABLING:
+        transport = next(tr for tr, k in engine_contract.TARGETS.items() if k == key)
+        return "on" if transport in engine_contract.enabled_targets(conn) else "off"
+    return None
+
+
+def _approval_note(conn, key: str, value: str) -> str:
+    """config get 의 저장값 옆 표시: 승인 여부와, 저장값과 다르면 실제 적용값. 승인이 필요 없는 값·빈 값은 ''
+    (2026-12-06 동작 테스트: capability_routing=enforce 가 승인 안 돼 warn 으로 돌았는데 저장값만 보였음)."""
+    raw = value.strip()
+    if key not in APPROVED_KEYS or not raw:
+        return ""
+    effective = _effective(conn, key)
+    if effective is None:  # 명령·원격 실행 설정: 승인한 값만 씀 (off 는 승인과 무관)
+        if raw.lower() == "off":
+            return ""
+        return t("(승인됨)") if store.command_approved(conn, key, value) else t("(승인 안 됨 → 쓰지 않음)")
+    enabling = NUMBER_APPROVED.get(key, "on")
+    if raw.lower() != enabling:  # 끄는 값·기본값은 승인 없이 그대로 쓰임
+        return ""
+    if not store.command_approved(conn, key, value):
+        return t("(승인 안 됨 → 실제 {value})", value=effective)
+    return t("(승인됨)") if effective == enabling else t("(승인됨 → 실제 {value})", value=effective)
 
 
 def _approve(conn, key: str) -> None:
@@ -1186,7 +1232,9 @@ def cmd_config(args: argparse.Namespace) -> None:
         value = guard.fast_read_mode(conn) if key == guard.FAST_READ else store.get_setting(conn, key, "")
         if key == "slack_webhook" and value:
             value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
-        tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
+        elif note := _approval_note(conn, key, value):
+            value = f"{value} {note}"
+        tr =watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \

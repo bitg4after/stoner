@@ -21,7 +21,8 @@ def test_upgrade_imports_existing_s9_rows_without_counting_them_as_missed(monkey
         assert [(r["source_id"], r["state"], r["expires_at"]) for r in rows] == [("old", "presented", NOW + 570)]
         assert approval.comparison(conn, NOW)["operation"] == {
             "source_count": 1, "ledger_count": 1, "state_mismatches": 0, "missing_in_ledger": 0,
-            "missing_in_source": 0, "missing_event_rate": 0.0, "measured": True, "ready": True}
+            "missing_in_source": 0, "missing_event_rate": 0.0, "measured": True, "ready": True,
+            "window_days": 7}
         assert approval.caught_by_sync(conn) == [] and len(transitions(conn)) == 1
     finally:
         conn.close()

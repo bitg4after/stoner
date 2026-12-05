@@ -52,6 +52,17 @@ _EN = {
     "stoner listen 다시 시작 실패: {err}": "failed to restart stoner listen: {err}",
     "stoner listen 상시 실행이 등록돼 있지 않음 → stoner install-listen 또는 stoner channel setup":
         "stoner listen is not registered to run always → stoner install-listen or stoner channel setup",
+    "listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}":
+        "PYTHONPATH in the listen plist points to code other than the install: {path}",
+    "listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})":
+        "the listen plist runs a different executable: {exe} (install: {installed})",
+    "listen plist 에 설치본 cli 가 쓰지 않는 인자: {args}": "the listen plist has arguments the installed cli does not write: {args}",
+    "실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})":
+        "the running listen (pid {pid}) loads code from {module} (install: {installed})",
+    "실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)":
+        "the running listen (pid {pid}) is version {version} (install: {installed}) → restart it (stoner listen --restart)",
+    "실행 중인 listen(pid {pid})이 코드 기록을 남기지 않음 (이 확인 전 코드로 뜸) → 어떤 코드인지 모름":
+        "the running listen (pid {pid}) left no code record (started by code older than this check) → its code is unknown",
 }
 t = i18n.translator(_EN)
 
@@ -172,6 +183,104 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
 
 def listen_plist_path() -> Path:
     return LAUNCH_AGENTS / f"{LISTEN_LABEL}.plist"
+
+
+# ---------- listen 이 설치본 코드로 도는지 (doctor) ----------
+# 2026-12-06: plist 에 손으로 넣은 PYTHONPATH 로 listen 만 옛 실험 코드로 돌아, listen 쪽 재설계 기능이 설정과 상관없이
+# 꺼져 있었음. listen 은 시작할 때 자기 코드 위치·버전을 남기고, doctor 가 plist 와 그 기록을 설치본과 비교함.
+
+def code_identity() -> dict:
+    """지금 프로세스가 불러온 stoner 코드 위치와 버전."""
+    import stoner
+    from stoner import updates
+    return {"module": str(Path(stoner.__file__).resolve().parent), "version": updates.current_version()}
+
+
+def listen_code_path() -> Path:
+    return store.db_path().parent / "listen-code.json"  # listen.lock 옆 (DB 하나에 listen 하나)
+
+
+def record_listen_code() -> None:
+    """listen 시작 때 (lock 을 잡은 뒤) 코드 위치·버전을 남김. 실패해도 listen 은 그대로 돔."""
+    import time
+    path = listen_code_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"pid": os.getpid(), "started": time.time(), **code_identity()}, f)
+    except OSError:
+        pass
+
+
+def _same_file(a: str, b: str) -> bool:
+    return a == b or Path(a).resolve() == Path(b).resolve()
+
+
+def _plist_problems(data: dict) -> list[str]:
+    out = []
+    env = data.get("EnvironmentVariables") or {}
+    if pythonpath := str(env.get("PYTHONPATH") or "").strip():
+        out.append(t("listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}", path=pythonpath))
+    args = [str(a) for a in data.get("ProgramArguments") or []]
+    if not args:
+        return out
+    installed = distribution.command()
+    if not _same_file(args[0], installed):
+        out.append(t("listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})", exe=args[0], installed=installed))
+    rest = args[1:]
+    if "listen" in rest:
+        rest = rest[rest.index("listen") + 1:]
+    if len(rest) >= 2 and rest[0] == "--channel":
+        rest = rest[2:]
+    if extra := [a for a in rest if a.startswith("-")]:
+        out.append(t("listen plist 에 설치본 cli 가 쓰지 않는 인자: {args}", args=" ".join(extra)))
+    return out
+
+
+def _running_problems() -> list[str]:
+    try:
+        pid = int((store.db_path().parent / "listen.lock").read_text().strip() or 0)
+    except (OSError, ValueError):
+        return []
+    if not store._alive(pid):
+        return []
+    try:
+        record = json.loads(listen_code_path().read_text())
+    except (OSError, ValueError):
+        record = {}
+    if not isinstance(record, dict) or record.get("pid") != pid:
+        return [t("실행 중인 listen(pid {pid})이 코드 기록을 남기지 않음 (이 확인 전 코드로 뜸) → 어떤 코드인지 모름", pid=pid)]
+    mine = code_identity()
+    module = str(record.get("module") or "")
+    if module and not _same_file(module, mine["module"]):
+        return [t("실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})", pid=pid, module=module,
+                  installed=mine["module"])]
+    version = record.get("version")
+    if version and mine["version"] and version != mine["version"]:
+        return [t("실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)",
+                  pid=pid, version=version, installed=mine["version"])]
+    return []
+
+
+def listen_code_problems() -> list[str]:
+    """launchd listen 이 설치본과 다른 코드로 도는 근거 (없으면 빈 목록). plist 가 없거나 못 읽으면 판단하지 않음."""
+    try:
+        data = plistlib.loads(listen_plist_path().read_bytes())
+    except Exception:  # 없음·손상: 기존 doctor 판정(있다/없다)만
+        return []
+    if not isinstance(data, dict):
+        return []
+    return _plist_problems(data) + _running_problems()
+
+
+def listen_plist_channel() -> str | None:
+    """plist 에 적힌 --channel 값 (안내 문구용). 모르면 None."""
+    try:
+        args = [str(a) for a in plistlib.loads(listen_plist_path().read_bytes()).get("ProgramArguments") or []]
+    except Exception:
+        return None
+    return args[args.index("--channel") + 1] if "--channel" in args[:-1] else None
 
 
 def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = True) -> None:
