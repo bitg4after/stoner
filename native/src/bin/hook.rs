@@ -970,7 +970,7 @@ fn strip_heredocs(command: &str) -> String {
 /// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
 /// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
 /// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`)·옵션 인자의 변수·치환(`setopt $o`·
-/// `zsh -o $o`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
+/// `zsh -o $o`·값 가운데 `zsh -o extended$g`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
 /// Python 에 넘김
 fn glob_options(command: &str) -> bool {
     static SWITCH: OnceLock<Regex> = OnceLock::new();
@@ -987,7 +987,7 @@ fn glob_options(command: &str) -> bool {
         .is_match(&text)
         || lazy(
             &VAR,
-            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]",
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+[^\s;&|$`]*)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--[A-Za-z0-9_-]*|[-+][A-Za-bd-z]*(?:[oO]\s+[^\s;&|$`]*)?)[$`]",
         )
         .is_match(&text)
         || (lazy(
@@ -1021,6 +1021,28 @@ fn nested_shell(command: &str) -> bool {
 const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)|\|&?\s*(?:(?:sudo|env|exec|command|nice|nohup|time|-\S*|\w+=\S*)\s+)*(?:\S*[/`])?(?:(?:ba|da|z|k|mk|ya)?sh|fish)(?:[\s;&|)`]|$)";
 /// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
 const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
+
+/// guard._dynamic_head 보다 넓게: 명령 자리(줄 처음·`;&|({`·줄바꿈·백틱·`$(`·`then`·`sudo` 같은 앞말 뒤, 변수 대입 뒤)에
+/// 변수·치환(`$c`·`"$c"`·`${c}r`·`$(…)`·백틱)이 오면 true → Python 이 판정 (무엇을 실행할지 몰라 확인)
+fn dynamic_command(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    (command.contains('$') || command.contains('`')) && lazy(&RE, DYNAMIC_COMMAND).is_match(command)
+}
+
+const DYNAMIC_COMMAND: &str = r#"(?:^|[;&|({\n`]|\$\(|(?:^|\s)(?:do|then|else|elif|if|while|until|time|nohup|command|builtin|exec|env|sudo|doas|nice|!)\s)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*["']?(?:\$[{(A-Za-z_0-9@*#?!$-]|`)"#;
+
+/// guard._inline_codes 보다 넓게: 인터프리터 코드 문자열 옵션(`python -c`·`node -e|-p|--eval|--print`·`ruby -e`·
+/// `perl -e|-E`·`php -r`·`deno eval`)이 따옴표·`\` 를 벗긴 글에 보이면 true → Python 이 코드를 판정
+fn inline_code(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if !["python", "pypy", "node", "bun", "deno", "ruby", "perl", "php"].iter().any(|k| command.contains(k)) {
+        return false;
+    }
+    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    lazy(&RE, INLINE_CODE).is_match(&text)
+}
+
+const INLINE_CODE: &str = r"(?:^|[\s;&|(`/])(?:(?:python|pypy)[0-9.]*[^\n;&|]*?\s-[A-Za-z]*c|(?:node|nodejs|bun|ruby|perl|php)[^\n;&|]*?\s(?:-[A-Za-z]*[eEpr]|--eval|--print)|deno\s+eval)";
 
 /// guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES 와 같음: heredoc 본문을 뺀 명령이 이보다 크면 분석하지 않음
 const MAX_COMMAND_WORDS: usize = 10_000;
@@ -1260,7 +1282,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) {
+            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) || dynamic_command(c) || inline_code(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;
@@ -1988,6 +2010,32 @@ mod tests {
                   "bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
                   "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
+        }
+        // #155 후속: 옵션 값 가운데의 변수
+        for c in ["zsh -o extended$g -c x", "set -o extended$g", "zsh --extended$g -c x", "bash -O ext$g -c x"] {
+            assert!(glob_options(c), "{c:?}");
+        }
+        for c in ["zsh -o pipefail -c 'curl -o x$y'", "bash -c 'ls -o x$y'"] {
+            assert!(!glob_options(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_commands_and_inline_code_are_handed_to_python() {
+        for c in ["c=rm; $c -rf x", "\"$c\" -rf x", "${c}r config set x 1", "ls | $c", "$(echo rm) -rf x",
+                  "`echo rm` -rf x", "x=1 $c y", "sudo $c x", "if true; then $c; fi", "echo $($c x)"] {
+            assert!(dynamic_command(c), "{c:?}");
+        }
+        for c in ["echo $HOME", "cat $f", "for f in *.md; do wc -l $f; done", "x=$(ls); echo $x", "git status"] {
+            assert!(!dynamic_command(c), "{c:?}");
+        }
+        for c in ["python3 -c 'print(1)'", "python3 -Ic x", "uv run python -c x", ".venv/bin/python3 -c x",
+                  "node -e x", "node --eval x", "node -p x", "ruby -e x", "perl -lne x", "perl -E x", "php -r x",
+                  "deno eval x", "\"python3\" -c x", "echo $(python3 -c x)"] {
+            assert!(inline_code(c), "{c:?}");
+        }
+        for c in ["python3 -m pytest -q", "python3 script.py", "node app.js", "git status", "echo python"] {
+            assert!(!inline_code(c), "{c:?}");
         }
     }
 

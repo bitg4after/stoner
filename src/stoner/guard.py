@@ -55,6 +55,11 @@ _EN = {
     "glob 옵션을 바꾼 명령": "command changes glob options",
     "셸 문자열을 해석 못 함": "cannot read a shell command string",
     "셸 문자열이 너무 깊거나 많음": "shell command strings nested too deep or too many",
+    "변수·치환으로 정한 명령": "command name comes from a variable or substitution",
+    "인터프리터 코드를 판정 못 함": "cannot judge interpreter code",
+    "셸 변수·치환이 코드에 들어감": "shell variable or substitution inside the code",
+    "경로·명령을 만들어 씀": "builds a path or command at run time",
+    "경로·명령이 글자 그대로가 아님": "path or command is not a literal",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -692,15 +697,16 @@ _GLOB_SWITCH = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s
 _GLOB_DOTS_FLAG = re.compile(r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?"
                              r"\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?=[\s;&|)]|$)")
 # 옵션 명령·셸 호출의 옵션 인자에 변수·치환(`setopt $o`·`setopt ${o}glob`·`set -o $o`·`shopt -s $o`·`options[$o]=`·
-# `zsh -o $o`·`zsh --$o`): 어떤 옵션인지 모르므로 켠 것으로 봄 (#153 리뷰)
+# `zsh -o $o`·`zsh --$o`): 어떤 옵션인지 모르므로 켠 것으로 봄 (#153 리뷰). 값 가운데의 변수(`zsh -o extended$g`·
+# `set -o extended$g`·`zsh --extended$g`)도 같음 (#155 후속)
 _GLOB_VAR_ARG = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]"
-                           r"|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]"
+                           r"|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+[^\s;&|$`]*)?[$`]"
                            r"|(?:^|[\s;&|(])options\[[^\]\n]*[$`]"
                            # 셸 호출은 옵션 낱말만 넘어감: `-c`(가 든 묶음)·옵션 아닌 낱말(스크립트)에서 멈춤 — `-c` 문자열
                            # 안의 `curl -o $out` 은 셸 옵션이 아님 (#155 리뷰). 옵션 값(`-o pipefail`)은 다음이 옵션일 때만
                            r"|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)"
                            r"(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+(?=\s+[-+])))*?"
-                           r"\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]")
+                           r"\s+(?:--[A-Za-z0-9_-]*|[-+][A-Za-bd-z]*(?:[oO]\s+[^\s;&|$`]*)?)[$`]")
 _GLOB_OPTION = re.compile(r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob"
                           r"|globsubst|braceccl|dotglob|extglob|globstar|globassign|globasciiranges")
 # 대소문자를 무시하게 하는 옵션 (nocaseglob·nocasematch): 글자 그대로인 고정 조각도 대소문자 무시로 펼침
@@ -1062,12 +1068,168 @@ def _nested_scripts(command: str) -> list[str] | None:
     return out
 
 
+# ---------- 변수·치환으로 정한 명령 (잔여 후속 1) ----------
+
+def _dynamic_head(command: str, nested: bool) -> str | None:
+    """명령 이름 자리가 변수·명령 치환인 첫 낱말 (`c=rm; $c -rf x`·`"$cmd"`·`$(echo rm) -rf x`·`ls | $c`): 무엇을 실행할지
+    모름. 값은 추적하지 않음. 명령 치환 속 명령도 봄. nested(셸 문자열 안)면 글 전체가 명령 치환 하나인 것은 봐줌 —
+    `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정). 못 읽으면 None (다른 규칙이 원문으로 판정)."""
+    pending = [(command, True)]
+    while pending:
+        cmd, top = pending.pop()
+        try:
+            simples, subs = shellscan.lex(cmd)
+        except (shellscan.Unparsed, RecursionError):
+            return None
+        for s in simples:
+            if not shellscan._dynamic(s):
+                continue
+            words = [w for w in s.words if isinstance(w, shellscan.Word)]
+            if nested and top and len(simples) == 1 and len(words) == 1 and words[0].value == "$()" \
+                    and not words[0].vars:
+                continue
+            return next((w.value for w in words if not shellscan.is_assign(w) and w.value not in shellscan._PREFIX), "$")
+        pending += [(sub, False) for sub in subs]
+    return None
+
+
+# ---------- 인터프리터 코드 문자열 (잔여 후속 2) ----------
+# 코드 문자열을 받는 옵션: (코드 글자, 값을 받는 글자, 여기서 멈추는 글자, 긴 코드 옵션). 옵션 아닌 낱말(스크립트)에서 멈춤.
+# native hook 은 이 모양이 보이면 Python 에 넘김 (hook.rs inline_code)
+_CODE_OPTS = {
+    "python": ("c", "WX", "m", ()), "pypy": ("c", "WX", "m", ()),
+    "node": ("ep", "r", "", ("--eval", "--print")), "nodejs": ("ep", "r", "", ("--eval", "--print")),
+    "bun": ("e", "r", "", ("--eval", "--print")), "deno": ("", "", "", ()),
+    "ruby": ("e", "rICEx", "", ()), "perl": ("eE", "IMmdDix", "", ()), "php": ("r", "dc", "f", ()),
+}
+_INTERPRETER_NAME = re.compile(r"(python|pypy)[\d.]*|node|nodejs|bun|deno|ruby|perl|php")
+# 파일·프로세스·네트워크를 다룰 수 있는 코드 (없으면 print·계산·json 처럼 그대로 둠)
+_CODE_ACCESS = re.compile(
+    r"\b(?:open|fopen|sysopen|opendir|file_get_contents|file_put_contents|readfile|file|system|exec\w*|spawn\w*|popen\w*"
+    r"|proc_open|shell_exec|passthru|eval|compile|unlink|rmdir|rename|symlink|chmod|connect|run|call|check_output"
+    r"|check_call|getoutput|Popen|getattr|Function|require|include|do|qx|send|public_send|instance_eval|__import__"
+    r"|remove|rmtree|copy\w*|move|foreach)\s*[(\s'\"`{]"
+    r"|\b(?:os|subprocess|pathlib|Path|shutil|sqlite3|io|glob|socket|urllib|requests|httpx|ctypes|pty|fcntl|mmap|builtins"
+    r"|importlib|runpy|fileinput|tarfile|zipfile|tempfile|fs|child_process|process|File|IO|Dir|Kernel|Pathname"
+    r"|FileUtils|SQLite3|PDO|Deno|Bun)\b|`|%x")
+# 경로·명령을 실행 중에 만들어 씀 (이어 붙이기·형식·환경 변수·입력·디렉터리 훑기·코드 실행·숨긴 글자) → 판정 불가
+_CODE_DYNAMIC = re.compile(
+    r"\b(?:exec|eval|compile|__import__|getattr|importlib|chr|fromCharCode|fromhex|unhexlify|b64decode|decodebytes|atob"
+    r"|base64|codecs|decode|rot13|reversed|environ|getenv|ENV|env|expanduser|expandvars|home|homedir|glob|iglob|rglob"
+    r"|walk|listdir|scandir|iterdir|readdir|opendir|readlink|realpath|join|joinpath|resolve|format|sprintf|pack"
+    r"|input|raw_input|stdin|STDIN|readline|gets|ARGF|send|public_send|instance_eval|Function|catfile|catdir"
+    r"|expand_path|translate|replace|Template)\b"
+    r"|\[\s*::\s*-1\s*\]|\\x[0-9a-fA-F]|\\u[0-9a-fA-F{]|\\[0-7]|\\N\{"
+    r"|['\"]\s*[+%]|[+%]\s*['\"]|['\"]\s*\.\s*['\"$]|\s\.\s*['\"]|['\"]\s+['\"]"  # 이어 붙이기·% 형식
+    r"|\b[fF][rR]?['\"]|\b[rR][fF]['\"]|\$\{|#\{|\)\s*/\s*['\"\w]|\bPath\s*\([^)]*,")  # f-string·템플릿·Path 연산
+# 경로·명령을 받는 호출의 첫 인자가 글자 그대로(문자열·문자열 목록·숫자 fd)인지. sys.argv 등은 셸 인자(따로 판정)
+_PATH_CALL = re.compile(
+    r"\b(?:open|fopen|sysopen|opendir|file_get_contents|file_put_contents|readfile|file|Path|PurePath|connect|system"
+    r"|popen|Popen|run|call|check_output|check_call|getoutput|getstatusoutput|exec\w*|spawn\w*|readFileSync|readFile"
+    r"|writeFileSync|writeFile|createReadStream|createWriteStream|openSync|foreach|shell_exec|passthru|proc_open|unlink"
+    r"|remove|rename|copy\w*|move|rmtree|symlink|chmod|require|include|require_once|include_once)\s*\(\s*")
+_LITERAL_ARG = re.compile(r"['\"`\[\d)]|(?:sys\.argv|process\.argv|ARGV|\$ARGV|sys\.stdin|STDIN)\b")
+_CODE_STRING = re.compile(r"'((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\"|`((?:[^`\\]|\\.)*)`"
+                          r"|%x\{([^}]*)\}|qx\{([^}]*)\}|qx\(([^)]*)\)")
+_CODE_LIST = re.compile(r"\[((?:\s*(?:'[^'\\\n]*'|\"[^\"\\\n]*\")\s*,?)+)\]")
+
+
+def _code_options(name: str, args: list) -> list:
+    """인터프리터 이름 뒤 낱말(shellscan.Word)에서 코드 문자열 낱말들. 옵션 아닌 낱말(스크립트)·`--` 에서 멈춤."""
+    base = re.sub(r"[\d.]+$", "", name)
+    code, value, stop, long = _CODE_OPTS[base]
+    out, i = [], 0
+    while i < len(args):
+        a = args[i].value
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if base == "deno":  # deno eval '<코드>'
+            if a == "eval" and nxt is not None:
+                out.append(nxt)
+            return out
+        if a == "--" or not a.startswith("-") or a == "-":
+            return out
+        if a.startswith("--"):
+            opt, eq, rest = a.partition("=")
+            if opt in long:
+                if eq:
+                    out.append(shellscan.Word(rest, args[i].quoted, args[i].vars))
+                elif nxt is not None:
+                    out.append(nxt)
+                    i += 1
+            i += 1
+            continue
+        letters = a[1:]
+        for j, ch in enumerate(letters):
+            rest = letters[j + 1:]
+            if ch in code:
+                if rest:
+                    out.append(shellscan.Word(rest, args[i].quoted, args[i].vars))
+                elif nxt is not None:
+                    out.append(nxt)
+                    i += 1
+                break
+            if ch in stop:
+                return out
+            if ch in value:
+                i += not rest  # 값이 다음 낱말
+                break
+        i += 1
+    return out
+
+
+def _inline_codes(command: str) -> list | None:
+    """명령(명령 치환 속 포함)의 인터프리터 코드 문자열 낱말 (`python3 -c '…'`·`node -e`·`ruby -e`·`perl -e`·`php -r`·
+    `deno eval`). 인터프리터는 명령 이름 자리가 아니어도 찾음 (`uv run python -c`·`.venv/bin/python -c`). 못 읽으면 None."""
+    out, pending = [], [command]
+    while pending:
+        try:
+            simples, subs = shellscan.lex(pending.pop())
+        except (shellscan.Unparsed, RecursionError):
+            return None
+        pending += subs
+        for s in simples:
+            words = [w for w in s.words if isinstance(w, shellscan.Word)]
+            for k, w in enumerate(words):
+                if _INTERPRETER_NAME.fullmatch(shellscan._name(w)):
+                    out += _code_options(shellscan._name(w), words[k + 1:])
+    return out
+
+
+def _code_strings(code: str) -> list[str]:
+    """코드 안 문자열 글자 (따옴표·백틱·`%x{}`·`qx{}`) + 문자열만 든 목록을 공백으로 이은 것 (`['cat', '<경로>']`)."""
+    found = [next(g for g in m.groups() if g is not None) for m in _CODE_STRING.finditer(code)]
+    for m in _CODE_LIST.finditer(code):
+        found.append(" ".join(next(g for g in x.groups() if g is not None)
+                              for x in _CODE_STRING.finditer(m.group(1))))
+    return [s for s in dict.fromkeys(found) if s.strip()]
+
+
+def _code_undecidable(word) -> str | None:
+    """코드를 판정할 수 없는 이유, 또는 None. 기준 (docs/design/m4.md 와 같음):
+    ① 셸 변수·치환이 코드에 들어가면 늘 (코드 자체를 모름) ② 파일·프로세스를 다루는 코드(_CODE_ACCESS)인데 경로·명령을
+    실행 중에 만들어 쓰거나(_CODE_DYNAMIC) 그것을 받는 호출의 첫 인자가 글자 그대로가 아니면(_PATH_CALL). 그 밖에는
+    코드 안 문자열을 셸 명령으로 다시 판정 (self_rule) — 파일·프로세스를 안 다루는 코드는 그대로."""
+    code = word.value
+    if word.vars or "$()" in code:
+        return t("셸 변수·치환이 코드에 들어감")
+    if not _CODE_ACCESS.search(code):
+        return None
+    if m := _CODE_DYNAMIC.search(code):
+        return f"{t('경로·명령을 만들어 씀')} ({m.group(0).strip()})"
+    for m in _PATH_CALL.finditer(code):
+        if not _LITERAL_ARG.match(code, m.end()):
+            return f"{t('경로·명령이 글자 그대로가 아님')} ({m.group(0).strip()}…)"
+    return None
+
+
 def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
-              principles: Path | None = None, depth: int = 0, walk: "_Walk | None" = None) -> tuple[str, str] | None:
+              principles: Path | None = None, depth: int = 0, walk: "_Walk | None" = None,
+              code_text: bool = False) -> tuple[str, str] | None:
     """모든 세션의 Bash 자기 보호 규칙: (규칙 키, 이유) 또는 None. 판정은 늘 사용자 확인(dispatcher 는 거부).
     raw: 원문, ran: 판정할 글자 (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action.
     depth: 셸 문자열(`bash -c '…'`·`eval …`) 안으로 들어간 깊이 — 그 안 명령도 같은 규칙으로 다시 판정.
-    walk: 셸 문자열 안까지 한 판정이 함께 쓰는 `**` 예산·폴더 목록·셸 문자열 수·마감 시간 (없으면 새로)."""
+    walk: 셸 문자열 안까지 한 판정이 함께 쓰는 `**` 예산·폴더 목록·셸 문자열 수·마감 시간 (없으면 새로).
+    code_text: raw 가 인터프리터 코드 안 문자열 (셸 명령처럼 다시 판정하되 명령 이름 자리의 변수는 보지 않음)."""
     if _too_large(raw):  # 분석이 hook timeout 을 넘길 수 있는 크기: 보지 않고 확인
         return "self.data-path", f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
     command = ran.text
@@ -1106,19 +1268,31 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.install-write", f"{t('stoner 설치 코드·실행 파일·launchd 등록')}: {hit}"
     if principles and _SHELL_WRITE.search(command) and (hit := next((w for w, p in paths if p == principles), None)):
         return "self.principles-write", f"{t('dispatcher 원칙 파일 쓰기')}: {hit}"
+    # 명령 이름 자리가 변수·치환: 무엇을 실행할지 모름 → 값은 추적하지 않고 확인. 코드 안 문자열을 다시 판정할 때는 안 봄
+    # (`"$HOME/x"` 같은 문자열은 명령이 아님)
+    if not code_text and (head := _dynamic_head(raw, depth > 0)):
+        return "self.dynamic-command", f"{t('변수·치환으로 정한 명령')}: {head}"
+    # 인터프리터 코드 문자열(`python -c`·`node -e`…): 판정 못 하면 확인, 아니면 코드 안 문자열을 셸 명령으로 다시 판정.
+    # 못 읽는 명령(None)은 위 규칙들이 원문으로 판정함
+    codes = _inline_codes(raw) or []
+    for word in codes:
+        if why := _code_undecidable(word):
+            return "self.inline-code", f"{t('인터프리터 코드를 판정 못 함')}: {why}"
+    literals = list(dict.fromkeys(s for word in codes for s in _code_strings(word.value)))
     # 셸 문자열 안 명령: 같은 규칙으로 다시 판정 (깊이·개수 상한, 못 읽으면 확인)
     if (scripts := _nested_scripts(raw)) is None:
         return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열을 해석 못 함')}"
     scripts = list(dict.fromkeys(scripts))
-    walk.scripts -= len(scripts)  # 셸 문자열 수 상한은 단계별이 아니라 판정 전체로
-    if scripts and (depth >= MAX_SHELL_DEPTH or walk.scripts < 0):
+    walk.scripts -= len(scripts) + len(literals)  # 셸 문자열 수 상한은 단계별이 아니라 판정 전체로
+    if (scripts or literals) and (depth >= MAX_SHELL_DEPTH or walk.scripts < 0):
         return "self.data-path", f"{t('stoner 데이터')}: {t('셸 문자열이 너무 깊거나 많음')}"
-    for script in scripts:
+    for script, literal in [(s, False) for s in scripts] + [(s, True) for s in literals]:
         if walk.expired():
             return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
         if _too_large(script):  # shellscan 보다 먼저
             return "self.data-path", f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
-        if hit := self_rule(script, shellscan.executed(script), cwd, dispatcher, principles, depth + 1, walk):
+        if hit := self_rule(script, shellscan.executed(script), cwd, dispatcher, principles, depth + 1, walk,
+                            code_text=literal):
             return hit
     return None
 

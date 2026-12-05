@@ -41,7 +41,7 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 - 표시는 일을 따라감: dispatcher → 일을 넘겨받은 세션 → 그다음 세션. 배달·보내기 때 SQLite 트리거가 옮김. `--from`·`CLAUDE_CODE_SESSION_ID`·MCP `session` 바꾸기는 차단하고, 표시가 붙은 세션이 stoner 를 부른 뒤 10초 안에 생긴 메시지는 그 표시를 이어받음
 - Codex 에는 이 hook 이 없어서 표시가 붙은 일은 Codex 세션에 넘기지 못함
 - 푸는 건 사용자만: `stoner guard --off <세션|all>`. 표시가 붙은 세션은 이 명령을 못 씀
-- **모든 세션의 자기 보호** (표시와 상관없이): stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off` 는 확인
+- **모든 세션의 자기 보호** (표시와 상관없이): stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off` 는 확인. 명령 이름이 변수·치환인 명령(`$c -rf x`)과, 파일·프로세스를 다루면서 경로를 실행 중에 만들어 쓰는 인터프리터 코드(`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`)도 확인. 그런 코드 안의 문자열은 셸 명령처럼 다시 판정 (기준: [M4 설계](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - 한계: 실제로 실행되는 명령 글자로 판정(`shellscan.py`)하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`·인터프리터 한 줄 실행은 확인). 스크립트를 써 두고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구는 판정하지 않음. 네트워크·파일 격리(샌드박스)는 아직 없음
 
 ## 원격 답변 (권한 확인 버튼)
