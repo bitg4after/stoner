@@ -13,8 +13,13 @@ Codes, commands, card text and channel content stay with their owners: the ledge
 target digest, times and the source's actor and receipt references.
 
 Only permission asks are approvals. AskUserQuestion choices/questions and unmanaged Codex status-only notices
-(`remote.CODEX_WORKER`) are left out. M2c (inbox switch-over) changes presentation; until then the
-/pending, run list and task board read the legacy tables as before.
+(`remote.CODEX_WORKER`) are left out.
+
+M2c: S9 one-time confirmations (`operation_request`) are projected too, dual-written from `oprequest._event`.
+`stoner approval source KIND ledger|legacy` chooses, per source, whether the run list, /pending and the task board
+show the ledger rows or the legacy tables (default legacy); `stoner approval inbox [--json]` shows the result and
+the per-source comparison that gates a switch to the ledger. Only presentation changes: authority, legacy writes
+and dual-writes are the same in both modes, so switching back needs no repair.
 
 M2b: the managed Codex bridge (codex_telegram.Approvals) has no legacy table. It publishes redacted events
 (offer, verified decision, expiry, Codex-side resolution, disconnect) that `record` writes as source kind `codex`,
@@ -35,7 +40,10 @@ DELETE FROM setting WHERE key = 'schema_code_time';
 PRAGMA user_version = 0;
 """
 
-RUN, REMOTE, CODEX = "run", "remote", "codex"
+RUN, REMOTE, OPERATION, CODEX = "run", "remote", "operation", "codex"
+KINDS = (RUN, REMOTE, OPERATION, CODEX)
+LEGACY, LEDGER = "legacy", "ledger"
+MODES = (LEGACY, LEDGER)
 REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
 EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
 STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
@@ -52,6 +60,9 @@ _RUN_SQL = ("SELECT id, path, sha256, requester, state, created_at, expires_at, 
 # Only permission asks. Codex status-only notices are M2b; choices and questions are not approvals.
 _REMOTE_SQL = ("SELECT token, session_id, tool_name, danger, state, created_at, sent_at, answered_at, answer, command, "
                "full_summary, summary FROM remote_ask WHERE kind = 'permission' AND mode IS NOT 'codex-worker'")
+# S9 one-time confirmations already use this state vocabulary (oprequest.OPEN + oprequest.FINAL)
+_OPERATION_SQL = ("SELECT id, kind, requester, canonical_subject, payload_digest, created_at, expires_at, state, "
+                  "decided_by, decided_at FROM operation_request")
 
 
 def _digest(*parts) -> str:
@@ -128,9 +139,22 @@ def _remote_item(r) -> dict:
             "actor_ref": None, "receipt_ref": None, "at": at}
 
 
+def _operation_item(r) -> dict:
+    op_id, kind, requester, subject, digest, created, expires, state, decided_by, decided_at = r
+    mapped = state if state in STATES else UNKNOWN
+    decided = decided_at if mapped in (APPROVED, DECLINED) else None
+    at = created if mapped == REQUESTED else decided
+    # The code typed and the card stay with listen; the execution result (result_ref) is not an approval receipt.
+    return {"source_kind": OPERATION, "source_id": op_id, "subject": f"{kind}: {subject}", "scope": f"sha256:{digest}",
+            "risk": None, "requested_by": requester, "created_at": created, "shown_at": None, "expires_at": expires,
+            "state": mapped, "decided_at": decided, "actor_ref": decided_by if decided else None, "receipt_ref": None,
+            "at": at}
+
+
 def _source_items(conn, kind: str | None = None, ids=None) -> list[dict]:
     items = []
-    for k, sql, key, build in ((RUN, _RUN_SQL, "id", _run_item), (REMOTE, _REMOTE_SQL, "token", _remote_item)):
+    for k, sql, key, build in ((RUN, _RUN_SQL, "id", _run_item), (REMOTE, _REMOTE_SQL, "token", _remote_item),
+                               (OPERATION, _OPERATION_SQL, "id", _operation_item)):
         if kind and kind != k:
             continue
         if ids is None:
@@ -298,7 +322,12 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
 _ORDER = {s: i for i, s in enumerate(STATES)}
 _EN = {"승인 원장 비어 있음": "approval ledger is empty",
        "원장과 원본이 다른 항목 {n}건 (원장은 고치지 않음):": "{n} items differ from their source (the ledger is not fixed):",
-       "이중 기록이 놓쳐 sync 가 메운 전이 {n}건:": "{n} transitions the dual-write missed and a sync filled in:"}
+       "이중 기록이 놓쳐 sync 가 메운 전이 {n}건:": "{n} transitions the dual-write missed and a sync filled in:",
+       "{kind}: {mode} 표시로 바꿈": "{kind}: now shown from {mode}",
+       "{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
+       "누락률 {rate:.0%}). 고치지 않음": "{kind}: not switched to the ledger — it differs from the source "
+       "(source {source}, ledger {ledger}, state mismatches {states}, missing-event rate {rate:.0%}). Nothing was fixed",
+       "표시 소스": "presentation", "열린 승인 없음": "no open approvals"}
 
 
 def items(conn: sqlite3.Connection) -> list[dict]:
@@ -307,6 +336,109 @@ def items(conn: sqlite3.Connection) -> list[dict]:
     names = [d[0] for d in cur.description]
     rows = [dict(zip(names, r)) for r in cur.fetchall()]
     return sorted(rows, key=lambda r: (_ORDER.get(r["state"], len(STATES)), -(r["created_at"] or 0)))
+
+
+# ---------- M2c: inbox presentation, one source at a time ----------
+# The mode only chooses which rows the run list, /pending and the task board *show*. Every click, code and grant is
+# still checked by the source process against its own pending request (decision 1), and every legacy write and
+# dual-write continues in both modes, so switching back to legacy needs no repair. The mode lives in the `setting`
+# table: a forged value changes what is shown, never what is authorized.
+MODE_KEY = "approval_inbox_{kind}"
+
+
+def mode(conn: sqlite3.Connection, kind: str) -> str:
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (MODE_KEY.format(kind=kind),)).fetchone()
+    return LEDGER if row and row[0] == LEDGER else LEGACY
+
+
+def modes(conn: sqlite3.Connection) -> dict[str, str]:
+    return {k: mode(conn, k) for k in KINDS}
+
+
+def _aged_out(kind: str, state: str | None, created, now: float) -> bool:
+    """A closed remote ledger row whose source the legacy clean-up deleted: history, not drift."""
+    return (kind == REMOTE and state not in _OPEN and created is not None and created < now - REMOTE_RETENTION)
+
+
+def comparison(conn: sqlite3.Connection, now: float | None = None) -> dict[str, dict]:
+    """Per source: counts, state mismatches and the missing-event rate (docs/design/m2.md, Migration).
+    missing_event_rate = transitions of that source a catch-up sync had to append / all its transitions.
+    ready: no count difference, no state mismatch and a rate of 0. Reads only."""
+    now = time.time() if now is None else now
+    diff = mismatches(conn, now)
+    caught = {}
+    for c in caught_by_sync(conn):
+        caught[c["source_kind"]] = caught.get(c["source_kind"], 0) + 1
+    totals = dict(conn.execute("SELECT a.source_kind, COUNT(*) FROM approval_transition t JOIN approval a "
+                               "ON a.id = t.approval_id GROUP BY a.source_kind").fetchall())
+    out = {}
+    for kind in KINDS:
+        ledger = [r for r in conn.execute("SELECT state, created_at FROM approval WHERE source_kind = ?", (kind,))
+                  if not _aged_out(kind, r[0], r[1], now)]
+        mine = [m for m in diff if m["source_kind"] == kind]
+        total = totals.get(kind, 0)
+        rate = caught.get(kind, 0) / total if total else 0.0
+        has_source = kind != CODEX  # codex items have no legacy table: only the rate applies
+        entry = {"source_count": len(_source_items(conn, kind)) if has_source else None,
+                 "ledger_count": len(ledger),
+                 "state_mismatches": sum(1 for m in mine if m["ledger_state"] and m["source_state"]),
+                 "missing_in_ledger": sum(1 for m in mine if not m["ledger_state"]),
+                 "missing_in_source": sum(1 for m in mine if not m["source_state"]),
+                 "missing_event_rate": rate}
+        entry["ready"] = not mine and rate == 0
+        out[kind] = entry
+    return out
+
+
+def switch(conn: sqlite3.Connection, kind: str, new_mode: str, now: float | None = None) -> tuple[bool, dict]:
+    """Change one source's presentation. Going to ledger needs a clean comparison for that source; a refusal repairs
+    nothing. Going back to legacy is always allowed. Commit is the caller's. (switched, that source's comparison)"""
+    if kind not in KINDS or new_mode not in MODES:
+        raise ValueError(f"unknown approval source or mode: {kind} {new_mode}")
+    report = comparison(conn, now)[kind]
+    if new_mode == LEDGER and not report["ready"]:
+        return False, report
+    conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (MODE_KEY.format(kind=kind), new_mode))
+    return True, report
+
+
+def sort_key(r: dict):
+    return (_ORDER.get(r["state"], len(STATES)), -(r["created_at"] or 0))
+
+
+def open_items(conn: sqlite3.Connection, kind: str, source_mode: str | None = None) -> list[dict]:
+    """Open (requested/presented) items of one source as its selected presentation shows them, in inbox order.
+    ledger: the ledger rows. legacy: the source rows projected on the fly (nothing written). Codex has no legacy
+    inbox: its legacy presentation is the bridge's own card."""
+    source_mode = source_mode or mode(conn, kind)
+    if source_mode == LEDGER:
+        rows = [r for r in items(conn) if r["source_kind"] == kind and r["state"] in _OPEN]
+    elif kind == CODEX:
+        rows = []
+    else:
+        rows = [{k: v for k, v in i.items() if k != "at"} for i in _source_items(conn, kind) if i["state"] in _OPEN]
+    return sorted(rows, key=sort_key)
+
+
+def inbox(conn: sqlite3.Connection, now: float | None = None) -> dict:
+    """`stoner approval inbox --json`: every source's mode, the open items each presentation shows (one ordering for
+    the task board and Telegram), and the per-source comparison that gates a switch. Reads only."""
+    selected = modes(conn)
+    listed = sorted((i for k in KINDS for i in open_items(conn, k, selected[k])), key=sort_key)
+    return {"sources": selected, "items": listed, "comparison": comparison(conn, now)}
+
+
+def line(item: dict, who: str | None = None) -> str:
+    """One inbox line, the same on the task board, /pending and the run list: what, from whom, risk and deadline."""
+    parts = [f"{item['source_kind']} #{item['source_id']}", item.get("subject") or "-"]
+    if who:
+        parts.append(who)
+    if item.get("risk"):
+        parts.append(f"risk {item['risk']}")
+    if item.get("expires_at"):
+        parts.append("~" + time.strftime("%H:%M", time.localtime(item["expires_at"])))
+    return " · ".join(parts)
 
 
 def main(as_json: bool) -> None:
@@ -336,3 +468,40 @@ def main(as_json: bool) -> None:
         print(t("이중 기록이 놓쳐 sync 가 메운 전이 {n}건:", n=len(caught)))
         for c in caught:
             print(f"  {c['source_kind']:<6} {c['source_id']:<16} {c['state']}")
+
+
+def inbox_main(as_json: bool) -> None:
+    """`stoner approval inbox [--json]`: reads only."""
+    import json
+    from stoner import i18n, store
+    t = i18n.translator(_EN)
+    conn = store.connect()
+    try:
+        data = inbox(conn)
+    finally:
+        conn.close()
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    print(t("표시 소스") + ": " + " · ".join(f"{k} {m}" for k, m in data["sources"].items()))
+    print("\n".join(line(i) for i in data["items"]) or t("열린 승인 없음"))
+
+
+def source_main(kind: str, new_mode: str) -> int:
+    """`stoner approval source KIND ledger|legacy`: 0 when switched, 1 when the comparison refused it."""
+    from stoner import i18n, store
+    t = i18n.translator(_EN)
+    conn = store.connect()
+    try:
+        with conn:
+            ok, report = switch(conn, kind, new_mode)
+    finally:
+        conn.close()
+    if ok:
+        print(t("{kind}: {mode} 표시로 바꿈", kind=kind, mode=new_mode))
+        return 0
+    print(t("{kind}: 원장 표시로 바꾸지 않음 — 원본과 다름 (원본 {source}·원장 {ledger}건, 상태 다름 {states}건, "
+            "누락률 {rate:.0%}). 고치지 않음", kind=kind, source=report["source_count"] if report["source_count"]
+            is not None else "-", ledger=report["ledger_count"], states=report["state_mismatches"],
+            rate=report["missing_event_rate"]))
+    return 1
