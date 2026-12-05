@@ -29,6 +29,8 @@ _EN = {
     "[능력 경고] {sender} → {address}: {problem} (capability_routing={mode}, 선언 {version}) · {alts}":
         "[capability warning] {sender} → {address}: {problem} (capability_routing={mode}, declaration {version}) · {alts}",
     "받을 세션 없음": "no recipient session",
+    "{address}: 그룹 주소 handoff 는 판정 뒤 들어온 세션도 받을 수 있음 — session: 으로 지정":
+        "{address}: a handoff to a group address can reach sessions that join after the check — use session:",
     "{caps} 를 지원한다고 선언된 엔진·전달 방식이 없음": "no engine or transport declares support for {caps}",
     "능력 갖춘 열린 세션 없음": "no open session has it",
 }
@@ -93,8 +95,14 @@ def explicit_mode(conn) -> str:
 
 def verdict(plan: dict, mode_: str, explicit_mode_: str) -> str:
     """explain 결과에 대한 강제 판정: pass · warn · refuse. 요구 능력이 없거나, 채울 대상이 있거나, 정보성 메시지를
-    수동 우편함으로 받을 수 있거나, 세션 없는 주소면 pass."""
-    if not plan["required"] or plan["next_action"] != "select_capable_session" or mode_ == "off":
+    수동 우편함으로 받을 수 있거나, 세션 없는 주소면 pass.
+    enforce 에서 요구 능력을 단 handoff 를 그룹 주소로 보내면 거절: 그룹은 읽는 때의 소속으로 맞춰서, 판정 뒤 들어온
+    세션이 검증 없이 같은 배정을 받을 수 있음 (session: 으로 지정하게 함)."""
+    if not plan["required"] or mode_ == "off":
+        return "pass"
+    if mode_ == "enforce" and plan["group_handoff"]:
+        return "refuse"
+    if plan["next_action"] != "select_capable_session":
         return "pass"
     if mode_ == "enforce" and (not plan["explicit"] or explicit_mode_ == "enforce"):
         return "refuse"
@@ -103,6 +111,9 @@ def verdict(plan: dict, mode_: str, explicit_mode_: str) -> str:
 
 def problem(plan: dict) -> str:
     """사람이 읽을 한 줄: 어느 수신 세션에 무엇이 부족한지 (그룹 주소면 부족한 수신자 모두)."""
+    if plan["group_handoff"] and not plan["lacking"] and plan["enforcement"]["verdict"] == "refuse":
+        return t("{address}: 그룹 주소 handoff 는 판정 뒤 들어온 세션도 받을 수 있음 — session: 으로 지정",
+                 address=plan["address"])
     who = ", ".join(s[:8] for s in plan["lacking"]) or (plan["address"] if plan["recipients"] else t("받을 세션 없음"))
     return t("{target} 에 필요 능력 부족: {caps}", target=who, caps=", ".join(plan["missing"]) or "-")
 
@@ -277,8 +288,11 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         missing = list(required)
     excluded = {s["session_id"] for s in lacking} | _excluded(conn) | {sender}
     sessionless = to_type in SESSIONLESS
-    # 대안: 요구를 채우는 열린 세션 (그룹 안의 적격 수신자 포함 — 명시 대상으로 고르면 그 세션만 받음)
-    alternatives = [] if eligible or not required or sessionless else [
+    explicit_addr = to_type == "session" and bool(to_value)
+    group_handoff = bool(required) and kind == "handoff" and not explicit_addr and not sessionless
+    # 대안: 요구를 채우는 열린 세션 (그룹 안의 적격 수신자 포함 — 명시 대상으로 고르면 그 세션만 받음).
+    # 그룹 handoff 는 다 채워도 보여 줌 (enforce 는 session: 으로 고르게 함)
+    alternatives = [] if (eligible and not group_handoff) or not required or sessionless else [
         sid for sid in open_ids if sid not in excluded
         and (s := _session(conn, sid, required, now, herdr)) and s["eligible"]]
     if sessionless:
@@ -315,7 +329,9 @@ def explain(conn: sqlite3.Connection, *, sender: str, kind: str, to_type: str, t
         # 큐에 들어간 것(accepted·codex queue 성공)은 작업자가 이어 받았다는 확인이 아님 — 수신은 ack 로만
         "receipt": "ack",
         # 명시 대상(session:, 세션을 맡은 role:) — capability_routing_explicit 로 따로 다룸
-        "explicit": to_type == "session" and bool(to_value),
+        "explicit": explicit_addr,
+        # 요구 능력을 단 handoff 를 그룹 주소(agent·ticket·worktree·broadcast)로: 받는 세션이 읽는 때 정해짐
+        "group_handoff": group_handoff,
     }
     modes = mode(conn), explicit_mode(conn)
     plan["enforcement"] = {"mode": modes[0], "explicit_mode": modes[1], "verdict": verdict(plan, *modes)}
