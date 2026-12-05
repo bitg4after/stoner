@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- L2 설계 초안([docs/design/l2.md](docs/design/l2.md)): listen·failover·dispatcher 를 항상 켜진 노드로 옮기고, append-only 이벤트 로그와 머신별 복제본을 두는 안입니다. 문서만 추가했고 동작은 바뀌지 않습니다.
+
 - L4 2단계: 엔진 계약으로 전달 방식 하나씩 실제 전달을 맡길 수 있습니다. 설정은 `engine_contract_codex_queue`·`engine_contract_cmux_message`·`engine_contract_herdr_prompt` 이고 기본값은 `off` 입니다. `on` 은 M4 와 같은 터미널 승인을 거쳐야 쓰입니다. 모두 off 면 `adapters.push` 는 그대로이고 receipt 도 남기지 않습니다. receipt 는 이제 DB 에 저장합니다(업그레이드 때 `engine_receipt`·`engine_event` 표 생성). 그래서 재시작 뒤 같은 요청은 다시 보내지 않고 기록을 돌려줍니다. delivery 기록의 adapter 이름과 메시지 ID 는 기존과 같습니다. legacy 다음 방식으로 넘기는 것은 효과 없음이 확인된 허용 사유에서만, 요청마다 한 호출자만 합니다. 애매한 요청은 재조회를 기다립니다. 대상을 끄면 다시 실행되는 요청은 없습니다.
 - L4 PR #170 리뷰 7건 반영:
   - 시간이 지났다는 것만으로 효과 없음으로 보지 않습니다. 확인되지 않은 요청은 다시 보내지 않고, hook 전달 등으로 delivery 기록이 생기면 끝나며, dispatcher 에 한 번 알립니다.
