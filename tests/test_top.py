@@ -1291,3 +1291,100 @@ def test_message_audience_tab_fits_widths(db, monkeypatch, cols, lang):
     app.draw(screen)
     body = "\n".join(screen.line(y) for y in range(22))
     assert "ui ux" in body and "⇢" in body and "⇠" in body
+
+
+# ---------- 메시지 계보 화면 (설계 3·4절) ----------
+
+def _lineage_data(conn, now):
+    _raw_message(conn, "req00009", "external:telegram", "session", "sess-1", "tui 대상자별로 보고 싶음", now - 30)
+    conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, forwarded, status, "
+                 "message_id, received_at) VALUES ('telegram', 'x9', 't', 'u', 'tui 대상자별로 보고 싶음', 0, 'routed', "
+                 "'req00009', ?)", (now - 30,))
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, state, created_at, expires_at) "
+                 "VALUES ('hof00009', 'handoff', 'sess-1', 'session', 'sess-2', '설계 부탁', '[\"#req00009\"]', "
+                 "'accepted', ?, ?)", (now - 20, now + 3600))
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, reply_to, state, created_at, expires_at) "
+                 "VALUES ('rep00009', 'reply', 'sess-2', 'session', 'sess-1', '문서 완료', 'hof00009', 'open', ?, ?)",
+                 (now - 10, now + 3600))
+
+
+def _open_messages_tab(app):
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.on_tabs = False
+
+
+def test_t_opens_lineage_and_enter_follows_nodes(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "lineage" and app.detail[3] == "rep00009"
+    lines = app.detail[1]
+    body = text(lines)
+    assert "tui 대상자별로" in body and "#req00009" in body and "#hof00009" in body
+    marked = next(line for line in lines if isinstance(line, top.Item) and line.ref == "rep00009")
+    assert "▶" in marked.text
+    app.dcursor = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.ref == "hof00009")
+    app.handle(10, 22)
+    assert app.detail[2] == "message" and app.detail[3] == "hof00009"
+    app.handle(27, 22)
+    assert app.detail[2] == "lineage"
+    app.handle(27, 22)
+    assert app.detail is None
+
+
+def test_t_from_message_detail_and_refs_are_selectable(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("message", "hof00009")
+    ref_line = next(i for i, line in enumerate(app.detail[1])
+                    if isinstance(line, top.Item) and line.kind == "message" and line.ref == "req00009")
+    app.dcursor = ref_line
+    app.handle(10, 22)
+    assert app.detail[2] == "message" and app.detail[3] == "req00009"
+    app.handle(27, 22)
+    assert top.t("t 계보") in app.keys_hint()
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "lineage" and app.detail[3] == "hof00009"
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_lineage_screen_fits_widths(db, monkeypatch, lang, cols):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("lineage", "rep00009")
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert "req00009" in body
+
+
+def test_wide_messages_tab_shows_lineage_preview(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
+    wide = FakeScreen(30, 140)
+    app.draw(wide)
+    assert any("#hof00009" in wide.line(y) for y in range(30))
+    narrow = FakeScreen(30, 80)
+    app.draw(narrow)
+    assert not any("#hof00009" in narrow.line(y) for y in range(30))

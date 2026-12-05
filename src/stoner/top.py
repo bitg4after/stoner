@@ -10,7 +10,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from stoner import adapters, agents, classify, i18n, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, updates
+from stoner import adapters, agents, classify, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, updates
 
 _EN = {
     "새 버전 받음 → 입력이 없으면 다시 실행": "new version installed → restarting when idle",
@@ -50,6 +50,11 @@ _EN = {
     "방향": "Dir", "받음": "in", "전달됨": "fwd", "답장": "reply", "사람": "person", "경유": "relay", "발송": "sent", "실패": "failed",
     "메시지 · 사용자 {n}": "Messages · user {n}", "메시지 · 에이전트 {n}": "Messages · agent {n}",
     "사용자만": "user only", "에이전트만": "agent only", "f 대상(전체·사용자·에이전트)": "f audience (all·user·agent)",
+    "계보 · #{id}": "Lineage · #{id}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
+    "↳답": "↳reply", "↳근거": "↳ref", "↳채널": "↳chan", "┄경유": "┄relay", "↳메모": "↳memo",
+    "{channel} 원문": "{channel} original", "{channel} 원문 (전달됨)": "{channel} original (forwarded)",
+    "터미널 입력 #{id}": "terminal input #{id}", "… {n}개 더": "… {n} more", "계보 없음": "no lineage",
+    "메모 #{id}": "memo #{id}", "계보 미리보기": "Lineage preview",
     "변경": "Change", "시스템": "System", "변경만": "Changes", "시스템만": "System",
     "이벤트 #{ref}": "Event #{ref}", "출처 {source} · 종류 {kind}": "Source {source} · type {kind}",
     "→/Enter 작업 {unit} 열기": "→/Enter open work {unit}", "→/Enter 작업 상세": "→/Enter work details",
@@ -878,6 +883,56 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
     return items
 
 
+LINEAGE_EDGES = {"reply": "↳답", "ref": "↳근거", "chan": "↳채널", "relay": "┄경유", "memo": "↳메모"}
+
+
+def _first_line(text: str | None, n: int = 40) -> str:
+    return fit(" ".join((text or "").split()), n)
+
+
+def lineage_node_text(node: "lineage.Node", marked: bool) -> str:
+    """계보 트리 한 줄의 본문 (가지 그림 뒤). 선택한 메시지는 ▶."""
+    edge = (t(LINEAGE_EDGES[node.edge]) + " ") if node.edge in LINEAGE_EDGES else ""
+    info = node.info
+    if node.kind == "memo":
+        return f"{edge}{t('메모 #{id}', id=node.id)}  {_first_line(info.get('body'))}"
+    mark = "▶" if marked else ""
+    to = info.get("to_value") or ""
+    to = f"{info.get('to_type', '?')}:{to[:8] if info.get('to_type') == 'session' else to}" if to else info.get("to_type", "?")
+    parts = [f"{edge}{mark}#{node.id}", f"{info.get('kind', '?')}/{info.get('state', '?')}",
+             f"{lineage.who(info.get('sender', '?'))} → {to}"]
+    if "task" in info:
+        parts.append(f"task #{info['task']} · epoch {info['epoch']}")
+    if info.get("sent"):
+        parts.append(t({"sent": "발송", "failed": "실패"}.get(info["sent"], info["sent"])))
+    elif info.get("acked"):
+        parts.append(t("확인 {n}/{total}", n=info["acked"], total=info["delivered"]))
+    parts.append(_first_line(message_title(info.get("subject"), info.get("body") or ""), 32))
+    return "  ".join(parts)
+
+
+def lineage_lines(conn, mid: str) -> tuple[str, list]:
+    """계보 화면 (설계 3·4절): 출처(채널 원문·터미널 입력) → 뿌리 메시지 → 근거·답장·채널 답장·경유 가지.
+    메시지 줄은 Enter 로 그 메시지 상세, 메모 줄은 메모 상세."""
+    tree = lineage.tree(conn, mid)
+    if not tree:
+        return t("메시지 #{ref}", ref=mid), [t("기록 없음")]
+    lines: list = []
+    if (o := tree.origin) is not None:
+        when = time.strftime("%m-%d %H:%M", time.localtime(o.info.get("created_at") or 0))
+        if o.kind == "inbound":
+            head = t("{channel} 원문 (전달됨)" if o.info.get("forwarded") else "{channel} 원문", channel=o.info["channel"])
+        else:
+            head = t("터미널 입력 #{id}", id=o.id)
+        lines.append(Item(f"{head} {when}  \"{_first_line(o.info.get('text'), 60)}\"", bold=True))
+    for prefix, node in lineage.flatten(tree):
+        kind = "memo" if node.kind == "memo" else "message"
+        lines.append(Item(prefix + lineage_node_text(node, node.id == mid and node.kind == "message"), kind, node.id))
+    if tree.more:
+        lines.append(t("… {n}개 더", n=tree.more))
+    return t("계보 · #{id}", id=tree.root.id), lines
+
+
 MEMO_FILTERS = ("open", "done", "all")
 MEMO_KINDS = {"approved": "승인", "pending": "대기 작업", "done": "완료 기록", "note": "기록"}
 
@@ -1144,6 +1199,8 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         return t("세션 {ref} · {agent}", ref=ref[:8], agent=agent), lines
     if kind == "event":
         return event_detail(conn, ref, root, cols)
+    if kind == "lineage":
+        return lineage_lines(conn, ref)
     if kind == "message":
         row = conn.execute("SELECT kind, state, sender, to_type, to_value, ticket_key, subject, body, refs, reply_to, "
                            "priority, created_at, expires_at FROM message WHERE id = ?", (ref,)).fetchone()
@@ -1153,14 +1210,24 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         lines = [
             f"#{ref}  {mkind}/{state}  priority {priority}",
             t("보낸 쪽 {sender}  →  {to}", sender=sender, to=to_type + (':' + to_value if to_value else '')),
-            t("티켓 {ticket}  ·  답장 대상 {reply}", ticket=ticket or "-", reply=reply_to or "-"),
+        ]
+
+        def known(mid: str | None) -> bool:  # 이 DB 에 있는 메시지면 Enter 로 따라감
+            return bool(mid) and conn.execute("SELECT 1 FROM message WHERE id = ?", (mid,)).fetchone() is not None
+
+        reply_line = t("티켓 {ticket}  ·  답장 대상 {reply}", ticket=ticket or "-", reply=reply_to or "-")
+        lines += [
+            Item(reply_line, "message", reply_to) if known(reply_to) else reply_line,
             t("생성 {created}  ·  만료 {expires}", created=time.strftime('%m-%d %H:%M', time.localtime(created)),
               expires=time.strftime('%m-%d %H:%M', time.localtime(expires)) if expires else '-'),
             "", t("제목: {subject}", subject=subject or "-"), "",
         ]
         lines += [line for raw in body.splitlines() for line in memo.wrap(raw, cols)]
         if json.loads(refs or "[]"):
-            lines += ["", heading("refs:")] + [f"  {r}" for r in json.loads(refs)]
+            lines += ["", heading("refs:")]
+            for r in json.loads(refs):
+                rid = r.removeprefix("#") if isinstance(r, str) else ""
+                lines.append(Item(f"  {r}", "message", rid) if rid != r and known(rid) else f"  {r}")
         lines += ["", heading(t("전달"))]
         rows = conn.execute("SELECT session_id, adapter, delivered_at, acked_at FROM delivery WHERE message_id = ?",
                             (ref,)).fetchall()
@@ -1548,6 +1615,7 @@ class App:
         self.memo_filter = "open"
         self.memo_query = ""
         self.msg_audience = "all"  # 메시지 탭에서 f 로 고른 대상자 (all · user · agent)
+        self.preview: tuple[str | None, list] | None = None  # 넓은 화면의 계보 미리보기 (메시지 ID, 줄)
         self.task_tag: str | None = None  # 할 일 탭에서 t 로 고른 태그 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
@@ -1594,6 +1662,7 @@ class App:
         return True
 
     def reload(self, reset_cursor: bool = False) -> None:
+        self.preview = None  # 새 메시지·답장이 붙었을 수 있어 미리보기도 다시
         conn = store.connect()
         try:
             self.style = store.get_setting(conn, "tui_style", "badge")
@@ -2031,6 +2100,11 @@ class App:
                 self.toggle_memo(self.detail[3] if self.detail[2] == "memo" else line.ref)
             elif key == ord("e") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
+            elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind == "message":
+                self.open_detail("message", line.ref, push=True)
+            elif key == ord("t") and (self.detail[2] == "message" or (line and line.kind == "message")):
+                target = line.ref if line and line.kind == "message" and self.detail[2] != "message" else self.detail[3]
+                self.open_detail("lineage", target, push=True)
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("open_session", "open_unit"):
                 self.open_detail(line.kind.removeprefix("open_"), line.ref, push=True)
             elif key in (10, 13, curses.KEY_ENTER):
@@ -2117,6 +2191,8 @@ class App:
             self.msg_audience = MESSAGE_AUDIENCES[(MESSAGE_AUDIENCES.index(self.msg_audience) + 1) % len(MESSAGE_AUDIENCES)]
             self.cursor[self.active] = 0
             self.reload(reset_cursor=True)
+        elif key == ord("t") and self.selected() and self.selected().kind == "message":
+            self.open_detail("lineage", self.selected().ref)
         elif key == ord("f") and self.sections[self.active].meta.get("events"):
             self.event_filter = EVENT_FILTERS[(EVENT_FILTERS.index(self.event_filter) + 1) % len(EVENT_FILTERS)]
             self.cursor[self.active] = 0
@@ -2182,10 +2258,10 @@ class App:
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
                      "prod": [t("Enter 전체 ↔ 운영 PR 만")], "memo": [t("Enter 메모 열기"), t("e 고치기"), t("x 끝냄·되돌림")],
-                     "memo_new": [t("Enter/n 새 메모")]}.get(
+                     "memo_new": [t("Enter/n 새 메모")], "message": [t("Enter 메시지 상세"), t("t 계보")]}.get(
                 "prod" if line and line.ref == PROD_PR else (line.kind if line else None)) or \
                 {"session": [t("g pane 이동"), t("c ID 복사")], "unit": [t("g 티켓 열기"), t("c URL 복사"), t("n 새 메모")],
-                 "memo": [t("e 고치기"), t("x 끝냄·되돌림")]}.get(
+                 "memo": [t("e 고치기"), t("x 끝냄·되돌림")], "message": [t("t 계보")]}.get(
                     self.detail[2], [])
             return [t("Esc 뒤로"), t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]
         if self.on_tabs:
@@ -2200,8 +2276,8 @@ class App:
         if self.sections and self.sections[self.active].meta.get("events"):
             return [t("f 거르기"), t("→/Enter 상세"), t("↑↓ 이동"), t("← 탭으로"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages"):
-            return [t("f 대상(전체·사용자·에이전트)"), t("→/Enter 상세"), t("↑↓ 이동"), t("← 탭으로"), t("r 갱신"),
-                    t("q 종료")]
+            return [t("f 대상(전체·사용자·에이전트)"), t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("← 탭으로"),
+                    t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("memos"):
             extra = [t("→/Enter 상세"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("← 탭으로"), t("q 종료")]
@@ -2293,8 +2369,33 @@ class App:
             stdscr.move(*cursor)
         stdscr.refresh()
 
+    PREVIEW_MIN_W = 100  # 목록 칸이 이만큼 넓으면 메시지 탭 오른쪽에 계보 미리보기
+
+    def draw_preview(self, stdscr, y0, x0, h, w) -> None:
+        """메시지 탭 오른쪽 창: 선택한 메시지의 계보 (선택 줄이 바뀔 때만 다시 계산)."""
+        item = self.selected()
+        ref = item.ref if item and item.kind == "message" else None
+        if not self.preview or self.preview[0] != ref:
+            lines: list = []
+            if ref:
+                conn = store.connect()
+                try:
+                    lines = lineage_lines(conn, ref)[1]
+                finally:
+                    conn.close()
+            self.preview = (ref, lines)
+        for y in range(h):
+            put(stdscr, y0 + y, x0 - 2, "│", role_attr("muted"), 1)
+        put(stdscr, y0, x0, t("계보 미리보기"), curses.A_BOLD, w)
+        for i, line in enumerate(self.preview[1][:h - 1]):
+            draw_item(stdscr, y0 + 1 + i, x0, w, line if isinstance(line, Item) else Item(line), self.style, None, False)
+
     def draw_list(self, stdscr, y0, x0, h, w) -> None:
         sec = self.sections[self.active]
+        if sec.meta.get("messages") and w >= self.PREVIEW_MIN_W:
+            pw = min(64, w * 2 // 5)
+            self.draw_preview(stdscr, y0, x0 + w - pw, h, pw)
+            w -= pw + 3
         widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
                   col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w))
         if self.style == "table" and sec.headers and widths:

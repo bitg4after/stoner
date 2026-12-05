@@ -1,0 +1,141 @@
+"""메시지 계보 (docs/design/tui-audience-lineage.md 3절, 5절 테스트 3~8)."""
+import json
+
+import pytest
+
+from stoner import lineage, store
+
+
+@pytest.fixture
+def conn(tmp_path, monkeypatch):
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))
+    c = store.connect()
+    yield c
+    c.close()
+
+
+def msg(conn, mid, *, sender="sess-a", to_type="session", to_value="sess-b", kind="event", body="본문",
+        refs=(), reply_to=None, at=1000.0):
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, reply_to, state, created_at, "
+                 "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                 (mid, kind, sender, to_type, to_value, body, json.dumps(list(refs)), reply_to, at, at + 86400))
+
+
+def inbound(conn, ext, mid, *, reply_to_ext=None, memo_id=None, forwarded=0, text="원문", at=1000.0):
+    conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, reply_to_ext, forwarded, "
+                 "status, message_id, memo_id, received_at) VALUES ('telegram', ?, 't', 'u', ?, ?, ?, 'routed', ?, ?, ?)",
+                 (ext, text, reply_to_ext, forwarded, mid, memo_id, at))
+
+
+def outbound(conn, mid, ext, status="sent"):
+    conn.execute("INSERT INTO outbound (message_id, channel, external_id, status, updated_at) "
+                 "VALUES (?, 'telegram', ?, ?, 0)", (mid, ext, status))
+
+
+def shape(tree):
+    return [(prefix, node.kind, node.id, node.edge, node.weak) for prefix, node in lineage.flatten(tree)]
+
+
+def test_root_follows_reply_chain(conn):
+    msg(conn, "aaaa0001", at=1)
+    msg(conn, "aaaa0002", reply_to="aaaa0001", kind="reply", at=2)
+    msg(conn, "aaaa0003", reply_to="aaaa0002", kind="reply", at=3)
+    assert lineage.root(conn, "aaaa0003") == "aaaa0001"
+    assert lineage.parent(conn, "aaaa0001") is None
+
+
+def test_handoff_ref_leads_back_to_channel_request(conn):
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", body="tui 대상자별로", at=10)
+    inbound(conn, "100", "req00001", text="tui 대상자별로", at=10)
+    msg(conn, "hof00001", sender="disp", to_value="worker", kind="handoff", refs=["#req00001"], at=20)
+    assert lineage.parent(conn, "hof00001") == ("ref", "req00001", False)
+    t = lineage.tree(conn, "hof00001")
+    assert t.root.id == "req00001"
+    assert t.origin.kind == "inbound" and t.origin.info["text"] == "tui 대상자별로"
+
+
+def test_cycle_stops(conn):
+    msg(conn, "cyc00001", reply_to="cyc00002", at=1)
+    msg(conn, "cyc00002", reply_to="cyc00001", at=2)
+    assert lineage.root(conn, "cyc00001") in {"cyc00001", "cyc00002"}
+    t = lineage.tree(conn, "cyc00001")
+    assert t.count == 2
+
+
+def test_tree_expands_reply_ref_channel_memo_and_relay(conn):
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", at=10)
+    inbound(conn, "100", "req00001", at=10)
+    msg(conn, "hof00001", sender="disp", to_value="worker", kind="handoff", refs=["#req00001"], at=20)
+    msg(conn, "rel00001", sender="worker", to_type="role", to_value="dispatcher", kind="event",
+        body="[경유 요청 → channel:telegram · 답장 #hof00001]\n결과", at=30)
+    msg(conn, "ans00001", sender="disp", to_type="channel", to_value="telegram", kind="reply", reply_to="rel00001", at=40)
+    outbound(conn, "ans00001", "200")
+    # 사용자가 텔레그램에서 ans00001 글에 답장 → 새 메시지, 또 하나는 메모로
+    msg(conn, "fol00001", sender="external:telegram", to_value="disp", at=50)
+    inbound(conn, "201", "fol00001", reply_to_ext="200", at=50)
+    conn.execute("INSERT INTO memo (id, body, created_at) VALUES (7, '나중에 볼 것', 60)")
+    inbound(conn, "202", None, reply_to_ext="300", memo_id=7, at=60)
+    conn.execute("UPDATE inbound SET message_id = 'req00001' WHERE external_id = '202'")
+    t = lineage.tree(conn, "fol00001")
+    assert t.root.id == "req00001"
+    assert shape(t) == [
+        ("", "message", "req00001", "", False),
+        ("├", "message", "hof00001", "ref", False),
+        ("│ └", "message", "rel00001", "relay", True),
+        ("│   └", "message", "ans00001", "reply", False),
+        ("│     └", "message", "fol00001", "chan", False),
+        ("└", "memo", "7", "memo", False),
+    ]
+
+
+def test_handoff_node_carries_task_and_epoch(conn):
+    msg(conn, "req00001", sender="external:telegram", to_value="disp", at=10)
+    msg(conn, "hof00001", sender="disp", kind="handoff", refs=["#req00001"], at=20)
+    msg(conn, "hof00002", sender="disp", kind="handoff", refs=["#req00001"], at=30)
+    conn.execute("INSERT INTO task (id, title, state, created_at, updated_at) VALUES (366, 't', 'working', 0, 0)")
+    conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, ended_at) "
+                 "VALUES (366, 1, 'w1', 'hof00001', 20, 30)")
+    conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at) "
+                 "VALUES (366, 2, 'w2', 'hof00002', 30)")
+    t = lineage.tree(conn, "req00001")
+    kids = [(c.id, c.info.get("task"), c.info.get("epoch")) for c in t.root.children]
+    assert kids == [("hof00001", 366, 1), ("hof00002", 366, 2)]
+
+
+def test_node_limit_and_window(conn):
+    msg(conn, "root0001", at=0)
+    for i in range(5):
+        msg(conn, f"kid{i:05d}", reply_to="root0001", at=1 + i)
+    msg(conn, "late0001", refs=["#root0001"], at=lineage.WINDOW + 10)  # 14일 밖 근거는 안 나옴
+    t = lineage.tree(conn, "root0001", max_nodes=4)
+    assert t.count == 4 and t.more == 2
+    assert "late0001" not in {n.id for _, n in lineage.flatten(t)}
+
+
+def test_relay_edge_needs_header_id(conn):
+    msg(conn, "hof00001", at=1)
+    msg(conn, "rel00001", to_type="role", to_value="dispatcher", body="[경유 요청 → channel:telegram]\n#hof00001", at=2)
+    msg(conn, "rel00002", to_type="role", to_value="dispatcher", body="[relay request → user:x · reply #hof00001]\nok", at=3)
+    assert lineage.parent(conn, "rel00001") is None
+    assert lineage.parent(conn, "rel00002") == ("relay", "hof00001", True)
+
+
+def test_terminal_prompt_origin(conn):
+    conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('1e849d4d', 'disp', 'tui 3개로', 5)")
+    msg(conn, "hof00001", sender="disp", kind="handoff", refs=["#1e849d4d"], at=10)
+    t = lineage.tree(conn, "hof00001")
+    assert t.root.id == "hof00001"
+    assert t.origin.kind == "terminal" and t.origin.info["text"] == "tui 3개로"
+
+
+def test_missing_message_has_no_tree(conn):
+    assert lineage.tree(conn, "nope0000") is None
+
+
+def test_related_matches_previous_trail_query(conn):
+    msg(conn, "base0001", at=1)
+    msg(conn, "rep00001", reply_to="base0001", at=2)
+    msg(conn, "ref00001", refs=["#base0001"], at=3)
+    msg(conn, "ref00002", refs=["base0001"], at=4)
+    msg(conn, "oth00001", at=5)
+    assert [r[0] for r in lineage.related(conn, "base0001")] == ["rep00001", "ref00001", "ref00002"]
