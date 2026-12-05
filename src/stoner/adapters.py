@@ -571,8 +571,12 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     engine_contract.prune(conn, now)
     agents_of = {}
 
-    def through(transport: str, sid: str, pending, perform) -> str:
-        return engine_contract.deliver(conn, transport, sid, agents_of[sid], pending, now, perform)
+    def through(transport: str, sid: str, pending, perform):
+        """(결과, 다음 방식이 보낼 수 있는 메시지): fallback·legacy 면 계약 경로가 넘긴 메시지만 — 다른 요청이 점유했거나
+        이미 전달된 메시지를 호출자가 처음 읽은 목록대로 다시 보내지 않게."""
+        via, ids = engine_contract.deliver_scoped(conn, transport, sid, agents_of[sid], pending, now, perform)
+        keep = set(ids)
+        return via, [m for m in pending if m.id in keep]
 
     targets = []
     results = []
@@ -589,7 +593,8 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
         if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
             via = "legacy"
             if "codex-queue" in contract:
-                via = through("codex-queue", sid, pending, lambda notice: codex_queue_outcome(sid, notice, cwd))
+                via, pending = through("codex-queue", sid, pending,
+                                       lambda notice: codex_queue_outcome(sid, notice, cwd))
             if via == "legacy":
                 via = "fallback"
                 if codex_queue(sid, pending_notice(conn, sid, pending), cwd):
@@ -615,8 +620,8 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
     for sid, route, pending in targets:
         via = "legacy"
         if route.surface and "cmux-message" in contract:
-            via = through("cmux-message", sid, pending,
-                          lambda notice, surface=route.surface: cmux_message_outcome(surface, notice))
+            via, pending = through("cmux-message", sid, pending,
+                                   lambda notice, surface=route.surface: cmux_message_outcome(surface, notice))
         if via != "legacy":
             if via == "delivered":
                 results.append((sid, t("cmux 로 알림 전달")))
@@ -639,8 +644,8 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
             continue
         via = "legacy"
         if "herdr-prompt" in contract:
-            via = through("herdr-prompt", sid, pending,
-                          lambda notice, pane=info["pane_id"]: herdr_prompt_outcome(pane, notice))
+            via, pending = through("herdr-prompt", sid, pending,
+                                   lambda notice, pane=info["pane_id"]: herdr_prompt_outcome(pane, notice))
         if via != "legacy":
             results.append((sid, t("알림 전달") if via == "delivered"
                             else t("전달 확인 대기 → 다음 차례에 맞춰 봄") if via == "wait"
