@@ -65,13 +65,34 @@ def test_listen_stamps_a_bridges_start_time_on_first_sight():
         return json.loads(conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()[0])
 
     try:
-        assert value() == {"pid": os.getpid(), "start": None}
+        assert (value()["pid"], value()["start"]) == (os.getpid(), None)
         assert approval.producer_alive(conn, h.instance)  # a read never writes
         assert value()["start"] is None
         with conn:
             approval.reconcile(conn, time.time())
         assert value()["pid"] == os.getpid() and abs(value()["start"] - my_start()) <= 1
         assert approval.producer_alive(conn, h.instance)
+        assert value()["registered_at"] >= value()["start"] - 1  # the bridge registered after it started
     finally:
         conn.close()
     codex_telegram.mark_producer(h, False)
+
+
+def test_a_pid_reused_before_listen_stamps_it_is_not_taken_for_the_bridge(monkeypatch):
+    """#147 review: the bridge died and its pid was reused before listen's first pass (listen may be stopped for a
+    long time). The process now behind the pid started after the registration, so it cannot be the bridge."""
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    key = approval.PRODUCER_KEY + "early"
+    try:
+        with conn:
+            # registered 100 s before this (stand-in) process started, with no start time stamped yet
+            approval.register_producer(conn, "early", os.getpid(), registered_at=my_start() - 100)
+            approval.record(conn, codex_offer("early:t:u:0", NOW - 3600))
+            approval.reconcile(conn, NOW)
+        assert {i["source_id"]: i["state"] for i in approval.items(conn)} == {"early:t:u:0": "expired"}
+        assert caught(conn, "codex") == [("early:t:u:0", "expired")]
+        assert conn.execute("SELECT COUNT(*) FROM setting WHERE key = ?", (key,)).fetchone() == (0,)
+        assert not approval.producer_alive(conn, "early")
+    finally:
+        conn.close()
