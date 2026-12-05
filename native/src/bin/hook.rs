@@ -1316,6 +1316,29 @@ mod tests {
     }
 
     #[test]
+    fn bash_brackets_become_fnmatch_like_python() {
+        // guard._bash_glob: 대괄호 맨 앞 `^` → `!`, `[:…:]`·`[=…=]`·`[.….]` 가 든 묶음은 통째로 `?`
+        for (p, want) in [
+            ("[^x]l", "[!x]l"),
+            ("[[:alpha:]]l", "?l"),
+            ("r[[:alpha:]]", "r?"),
+            ("[![:digit:]]l", "?l"),
+            ("[[=r=]]l", "?l"),
+            ("[[.r.]]l", "?l"),
+            ("[]^]x", "[]^]x"),
+            ("[!^]x", "[!^]x"),
+            ("a[", "a["),
+            ("*.t[x]t", "*.t[x]t"),
+        ] {
+            assert_eq!(bash_glob(p), want, "{p}");
+        }
+        let many: String = (0..=MAX_GLOB_WORDS).map(|i| format!("a[{i}] ")).collect();
+        assert_eq!(command_words(&many), None);
+        assert!(command_words(&"a[0] ".repeat(MAX_GLOB_WORDS + 5)).is_some());
+        assert_eq!(MAX_GLOB_WORDS, 1_000); // guard.MAX_GLOB_WORDS 와 같게
+    }
+
+    #[test]
     fn glob_expands_like_python() {
         let tmp = std::env::temp_dir().join(format!("hook-glob-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

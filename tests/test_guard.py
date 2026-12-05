@@ -384,10 +384,18 @@ def test_self_protect_expands_globs_in_cwd(monkeypatch, tmp_path):
     (work / ".hid").symlink_to(store.db_path())
     (work / "README").write_text("x")
     for command in ["cat r*", "cat r?", "cat [r]l", "cat [!x]l", "cat no*s.txt", "cat ../h/ap*/data/db.sqlite",
-                    "cat ../h/app/d?ta/db.sqlite", "cat .h*", "cat --file=r*", "ls && cat *"]:
+                    "cat ../h/app/d?ta/db.sqlite", "cat .h*", "cat --file=r*", "ls && cat *",
+                    # bash 대괄호: `[^…]` 부정, POSIX 문자 클래스·동치 클래스 (#148 리뷰)
+                    "cat [^x]l", "cat [[:alpha:]]l", "cat [[:lower:]]l", "cat r[[:alpha:]]", "cat [[=r=]]l",
+                    "cat [![:digit:]]l", "cat [[.r.]]l"]:
         assert guard.self_protect("Bash", {"command": command}, str(work)), command
-    for command in ["cat RE*", "cat zz*", "head [R]EADME", "ls r*", "cat *E"]:
+    for command in ["cat RE*", "cat zz*", "head [R]EADME", "ls r*", "cat *E", "cat [^r]l", "cat [[:digit:]]x"]:
         assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # glob 낱말이 너무 많으면 다 펼치지 않고 확인 (낱말마다 폴더를 읽어 수 초 걸리던 것, #148 리뷰)
+    assert guard.MAX_GLOB_WORDS == 1_000
+    many = "echo " + " ".join(f"a[{i}]" for i in range(guard.MAX_GLOB_WORDS + 1))
+    assert guard.self_protect("Bash", {"command": many}, str(work))
+    assert guard.self_protect("Bash", {"command": "echo " + "a[0] " * (guard.MAX_GLOB_WORDS + 5)}, str(work)) is None
     monkeypatch.setattr(guard, "MAX_GLOB_MATCHES", 2)
     for i in range(3):
         (work / f"f{i}").write_text("x")

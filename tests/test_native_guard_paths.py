@@ -28,6 +28,8 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # glob 으로 링크 이름·폴더 조각 쓰기 (cwd 에서 펼쳐 판정) — #146 리뷰 후속
     "cat r*", "cat r?", "cat [r]l", "cat [!x]l", "cat no*s.txt", "cat ch*1", "cat ../h/ap*/data/db.sqlite",
     "cat ../h/app/da?a/db.sqlite", "ls && cat r*",
+    # bash 대괄호 문법: `[^…]` 도 부정, POSIX 문자 클래스 `[[:alpha:]]` (#148 리뷰)
+    "cat [^x]l", "cat [[:alpha:]]l", "cat [[:lower:]]l", "cat r[[:alpha:]]", "cat [[=r=]]l",
 ]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
