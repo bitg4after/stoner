@@ -33,7 +33,7 @@ def test_non_human_edit_drops_evidence(conn, fake):
     assert len(fake.items) == 1
     memo.edit(conn, mid, "MCP 가 바꾼 본문", now=NOW + 5)  # origin 없이 고침 (Python MCP 편집과 같음)
     p, _ = _sync(conn, fake, NOW + 6)
-    assert [o.op for o in p.ops] == ["delete"]
+    assert p.ops == []  # 2차 리뷰 ②: 근거가 없으면 지우지 않고 보류 (새 본문도 안 보냄)
     assert all("MCP" not in r.title for r in fake.items.values())
 
 
@@ -266,7 +266,7 @@ def test_purge_keeps_links_that_failed(conn, fake):
     gone = _link(conn, b).rid
     del fake.items[gone]  # b 는 이미 없음 → 지운 것으로
     fake.fail_ops = {a}
-    assert reminders.purge(conn, fake) == 1
+    assert reminders.purge(conn, fake) == (1, 1)  # (정리, 실패)
     assert _link(conn, a) is not None and _link(conn, b) is None
 
 
@@ -303,7 +303,16 @@ def test_reinstall_failure_restores_previous(monkeypatch, tmp_path):
     install.install_reminders(300, dry_run=False, uninstall=False)
     plist = tmp_path / "LaunchAgents" / "dev.stoner.reminders.plist"
     before = plist.read_bytes()
-    install, calls = _install_env(monkeypatch, tmp_path, ok=False)
-    calls.clear()
+    import subprocess
+    boots = []
+
+    def run(argv, **kw):  # 새 등록만 실패, 이전 등록으로 되돌리는 bootstrap 은 성공
+        if argv[1] == "bootstrap":
+            boots.append(argv)
+            rc = 5 if len(boots) == 1 else 0
+            return subprocess.CompletedProcess(argv, rc, "", "Bootstrap failed: 5" if rc else "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(install.subprocess, "run", run)
     assert install.install_reminders(600, dry_run=False, uninstall=False) is False
+    assert len(boots) == 2
     assert plist.read_bytes() == before and reminders.enabled(store.connect())

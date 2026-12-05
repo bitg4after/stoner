@@ -140,9 +140,21 @@ def human_ids(conn, ids: list[int] | None = None) -> set[int]:
                 out.add(mid)
             continue
         texts = [r[0] or "" for r in conn.execute("SELECT text FROM inbound WHERE memo_id = ?", (mid,))]
-        if body and any(body.strip() in x for x in texts):
+        if body and any(_channel_body(x) == body.strip() for x in texts):
             out.add(mid)
     return out
+
+
+def _channel_body(text: str) -> str | None:
+    """채널 /memo 원문에서 ingress 가 메모로 남긴 본문 (명령·티켓 머리를 뗀 것). /memo 가 아니면 None."""
+    from stoner import ingress
+    cmd = ingress.COMMAND_RE.match(text or "")
+    if not cmd or cmd.group(1).lower() != "memo":
+        return None
+    rest = cmd.group(2).strip()
+    if km := ingress.TICKET_RE.match(rest):
+        rest = km.group(2).strip()
+    return rest
 
 
 def body_kind(body: str) -> str | None:
@@ -338,7 +350,7 @@ def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: 
     with conn:
         conn.execute("UPDATE memo SET body = ?, kind = ?, source = ?, until_at = ?, changed_at = ? WHERE id = ?",
                      (new_body, new_kind, new_source, new_until, now, memo_id))
-        if origin in HUMAN_ORIGINS:
+        if origin in HUMAN_ORIGINS and body:  # 본문을 직접 준 편집만 새 근거 (기한·종류만 고친 사람은 본문 작성자가 아님)
             conn.execute("UPDATE memo SET origin = ?, origin_hash = ? WHERE id = ?",
                          (origin, body_hash(new_body), memo_id))
     if notify:

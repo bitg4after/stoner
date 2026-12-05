@@ -153,7 +153,8 @@ CREATE TABLE IF NOT EXISTS reminder_link (
 CREATE TABLE IF NOT EXISTS reminder_create (
     memo_id         INTEGER PRIMARY KEY,
     token           TEXT NOT NULL,
-    created_at      REAL NOT NULL
+    created_at      REAL NOT NULL,
+    list_name       TEXT NOT NULL DEFAULT ''  -- 만들려던 목록 (설정을 바꾼 뒤 멈춘 요청은 그 목록에서 정리)
 );
 -- 미리알림 op 가 실패한 메모: 다음 시도 시각을 늦춤. 연속 실패가 많으면 조치 필요로 알림 (reminders.STUCK_AFTER)
 CREATE TABLE IF NOT EXISTS reminder_fail (
@@ -719,7 +720,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
               ("memo", "origin", "TEXT"),
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
-              ("memo", "origin_hash", "TEXT")]
+              ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"

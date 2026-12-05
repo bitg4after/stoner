@@ -116,9 +116,10 @@ class Plan:
     pulls: list[tuple[int, bool]] = field(default_factory=list)       # (메모, 끝냄 여부) — 미리알림 체크를 가져옴
     links: dict[int, Link | None] = field(default_factory=dict)       # 쓸 연결 (None: 지움). create 는 실행 뒤 rid 로 씀
     tokens: dict[int, str] = field(default_factory=dict)              # create 마다 새 만들기 표식
+    cleanup: set[int] = field(default_factory=set)   # 연결 전에 멈춘 만들기 중 대상에서 빠진 것: 그 항목을 지우고 표식을 비움
 
     def empty(self) -> bool:
-        return not (self.ops or self.pulls or self.links)
+        return not (self.ops or self.pulls or self.links or self.cleanup)
 
 
 class Adapter(Protocol):
@@ -233,11 +234,21 @@ def plan(memos: dict, users: set[int], links: dict[int, Link], list_id: str, rem
                 out.ops.append(Op("create", mid, "", title_for(m, mode), notes_for(mid, out.tokens[mid]), m.until, False))
         elif r is None:  # 미리알림에서 지움 → 메모는 열린 채, 다시 만들지 않음 (--relink 로 되살림)
             out.links[mid] = replace(link, removed_at=now)
-        elif m is None or not eligible(m, users):  # 메모가 사라졌거나 대상에서 빠짐
+        elif m is None or m.kind not in KINDS:  # 메모가 사라졌거나 종류가 대상에서 빠짐 (approved·done) → 지움
             out.ops.append(Op("delete", mid, link.rid))
             out.links[mid] = None
+        elif mid not in users:
+            # 사람 근거가 없음 (근거 없는 편집·이전 버전에서 올라와 해시가 빈 메모): 지우지도 고치지도 않고 보류.
+            # 새 본문은 안 보내고(유출 없음), 사용자 미리알림도 안 지움(데이터 손실 없음). 사람이 다시 고치면 이어짐
+            continue
         else:
             _reconcile(m, link, r, mode, now, out)
+    for mid, tok in pending.items():  # 연결 전에 멈춘 만들기인데 이제 대상이 아님 → 그 항목(표식이 맞는 것)만 지움
+        m = memos.get(mid)
+        if mid in links or mid in blocked or (m is not None and eligible(m, users) and m.done_at is None):
+            continue
+        out.cleanup.add(mid)
+        out.ops += [Op("delete", mid, r.rid) for r in by_token.get((mid, tok), [])]
     for m in memos.values():
         if m.id in links or m.id in blocked or not eligible(m, users):
             continue
@@ -351,17 +362,43 @@ def _record_results(conn, ops: list[Op], results: list[Result], now: float) -> l
     return stuck
 
 
+def _clear_stale_creates(conn, adapter: Adapter, name: str) -> set[int]:
+    """다른 목록(설정을 바꾸기 전 목록)을 향해 만들다 멈춘 요청: 그 목록에서 표식이 맞는 항목만 지우고 표식을 비움.
+    그 목록을 읽거나 지우지 못하면 표식을 남기고 그 메모는 이번 회차에 새로 만들지 않음 (돌려줌: 그런 메모 ID)."""
+    rows = [r for r in conn.execute("SELECT memo_id, token, list_name FROM reminder_create") if r[2] not in ("", name)]
+    held: set[int] = set()
+    for old in {r[2] for r in rows}:
+        group = [r for r in rows if r[2] == old]
+        try:
+            _, items = adapter.snapshot(old, create=False)
+            ops = [Op("delete", mid, it.rid) for mid, tok, _ in group for it in items.values()
+                   if marker(it.notes) == (mid, tok)]
+            results = adapter.apply(old, ops) if ops else []
+        except ReminderError:
+            held |= {r[0] for r in group}
+            continue
+        failed = {r.memo_id for r in results if not (r.ok or r.error == GONE)}
+        held |= failed
+        with conn:
+            for mid, _, _ in group:
+                if mid not in failed:
+                    conn.execute("DELETE FROM reminder_create WHERE memo_id = ?", (mid,))
+    return held
+
+
 def sync_once(conn, adapter: Adapter, now: float | None = None, dry_run: bool = False) -> tuple[Plan, list[Result]]:
     """한 회차. 미리알림 호출이 실패하면 ReminderError (DB 는 그대로). op 하나가 실패하면 그 메모의 연결은 안 바꾸고
     다음 시도를 늦춤. 계획 뒤 메모가 바뀌었으면 그 메모는 이번 회차에 손대지 않음 (다음 회차에 다시 계획)."""
     from stoner import memo
     now = now or time.time()
     name = list_name(conn)
+    stale = set() if dry_run else _clear_stale_creates(conn, adapter, name)
     list_id, remote = adapter.snapshot(name, create=not dry_run)
     links = load_links(conn)
     memos, users = load_memos(conn, links)
-    pending = dict(conn.execute("SELECT memo_id, token FROM reminder_create"))
-    p = plan(memos, users, links, list_id, remote, title_mode(conn), now, pending, _blocked(conn, now))
+    pending = {mid: tok for mid, tok, where in conn.execute("SELECT memo_id, token, list_name FROM reminder_create")
+               if where in ("", name)}
+    p = plan(memos, users, links, list_id, remote, title_mode(conn), now, pending, _blocked(conn, now) | stale)
     if dry_run or p.empty():
         return p, []
     skip: set[int] = set()
@@ -380,16 +417,30 @@ def sync_once(conn, adapter: Adapter, now: float | None = None, dry_run: bool = 
                                  or fingerprint(fresh[o.memo_id]) != fingerprint(seen[o.memo_id])
                                  or fresh[o.memo_id].kind not in KINDS):
             skip.add(o.memo_id)
+    # 지우기도 다시 확인: 계획 뒤 메모가 다시 대상이 됐거나(사람이 고침·종류 되돌림) 연결이 바뀌었으면 지우지 않음
+    now_links = load_links(conn)
+    for o in p.ops:
+        if o.op != "delete" or o.memo_id in p.cleanup:
+            continue
+        cur = memo.get(conn, o.memo_id)
+        lk = now_links.get(o.memo_id)
+        back = cur is not None and cur.kind in KINDS and o.memo_id in memo.human_ids(conn, [o.memo_id])
+        if back or lk is None or lk.rid != o.rid:
+            skip.add(o.memo_id)
     ops = [o for o in p.ops if o.memo_id not in skip]
-    with conn:  # 만들기 표식은 만들기 전에 먼저 남김 (만든 뒤 멈추면 이 표식으로만 다시 이음)
+    with conn:  # 만들기 표식은 만들기 전에 먼저 남김 (만든 뒤 멈추면 이 표식으로만 다시 이음, 목적지 목록도 같이)
         for o in ops:
             if o.op == "create":
-                conn.execute("INSERT INTO reminder_create (memo_id, token, created_at) VALUES (?, ?, ?) ON CONFLICT(memo_id) "
-                             "DO UPDATE SET token = excluded.token, created_at = excluded.created_at",
-                             (o.memo_id, p.tokens[o.memo_id], now))
+                conn.execute("INSERT INTO reminder_create (memo_id, token, created_at, list_name) VALUES (?, ?, ?, ?) "
+                             "ON CONFLICT(memo_id) DO UPDATE SET token = excluded.token, created_at = excluded.created_at, "
+                             "list_name = excluded.list_name", (o.memo_id, p.tokens[o.memo_id], now, name))
     results = adapter.apply(name, ops) if ops else []
     by_memo = {r.memo_id: r for r in results}
     with conn:
+        for mid in p.cleanup - skip:  # 고아 항목을 다 지웠으면(또는 없으면) 표식을 비움
+            rs = [r for r in results if r.memo_id == mid]
+            if all(r.ok or r.error == GONE for r in rs):
+                conn.execute("DELETE FROM reminder_create WHERE memo_id = ?", (mid,))
         for mid, link in p.links.items():  # 연결 지우기·고치기 먼저, 새로 만든 연결은 그 뒤 (목록 바뀜: 지우고 다시 만듦)
             if mid in skip:
                 continue
@@ -422,17 +473,32 @@ def relink(conn, memo_id: int) -> bool:
         return conn.execute("DELETE FROM reminder_link WHERE memo_id = ?", (memo_id,)).rowcount > 0
 
 
-def purge(conn, adapter: Adapter) -> int:
-    """연결된 미리알림 항목만 지움 (목록 자체·사람이 넣은 항목은 그대로). 지우기에 성공했거나 이미 없는 것의 연결만 지우고,
-    실패한 것은 연결을 남겨 다시 정리할 수 있게 함. 돌려줌: 지운 연결 수."""
+def purge(conn, adapter: Adapter) -> tuple[int, int]:
+    """stoner 가 만든 미리알림 항목만 지움 (목록 자체·사람이 넣은 항목은 그대로): 연결된 것 + 연결 전에 멈춘 만들기(표식이
+    맞는 것). 지우기에 성공했거나 이미 없는 것의 연결·표식만 비우고, 실패한 것은 남겨 다시 정리할 수 있게 함.
+    돌려줌: (정리한 수, 실패한 수)."""
+    name = list_name(conn)
+    stale = _clear_stale_creates(conn, adapter, name)
     links = load_links(conn)
     live = [lk for lk in links.values() if not lk.removed_at]
-    results = adapter.apply(list_name(conn), [Op("delete", lk.memo_id, lk.rid) for lk in live]) if live else []
-    done = {r.memo_id for r in results if r.ok or r.error == GONE} | {lk.memo_id for lk in links.values() if lk.removed_at}
+    ops = [Op("delete", lk.memo_id, lk.rid) for lk in live]
+    pending = {mid: tok for mid, tok, where in conn.execute("SELECT memo_id, token, list_name FROM reminder_create")
+               if where in ("", name) and mid not in links}
+    if pending:
+        _, items = adapter.snapshot(name, create=False)
+        ops += [Op("delete", mid, it.rid) for it in items.values() for mid, tok in pending.items()
+                if marker(it.notes) == (mid, tok)]
+    results = adapter.apply(name, ops) if ops else []
+    bad = {r.memo_id for r in results if not (r.ok or r.error == GONE)}
     with conn:
-        for mid in done:
-            conn.execute("DELETE FROM reminder_link WHERE memo_id = ?", (mid,))
-    return len(done)
+        for lk in links.values():
+            if lk.memo_id not in bad:
+                conn.execute("DELETE FROM reminder_link WHERE memo_id = ?", (lk.memo_id,))
+        for mid in pending:
+            if mid not in bad:
+                conn.execute("DELETE FROM reminder_create WHERE memo_id = ?", (mid,))
+    done = (len(links) - len(bad & set(links))) + (len(pending) - len(bad & set(pending)))
+    return done, len(bad) + len(stale)
 
 
 # ---------- 비동기 실행 (메모 저장을 막지 않음) ----------
@@ -491,12 +557,13 @@ def run(conn, adapter: Adapter, quiet: bool = False, dry_run: bool = False, roun
             return 0
         code = 0
         for _ in range(rounds):
-            dirty.unlink(missing_ok=True)
+            if not dry_run:  # 미리보기는 다음 동기화 신호(dirty)를 소비하지 않음
+                dirty.unlink(missing_ok=True)
             now = time.time()
             try:
                 p, results = sync_once(conn, adapter, now, dry_run)
             except ReminderError as e:
-                return _failed(conn, e.args[0] if e.args else "error", now)
+                return _failed(conn, e.args[0] if e.args else "error", now, record=not dry_run)
             if not quiet:
                 if dry_run:
                     for o in p.ops:
@@ -516,11 +583,12 @@ def run(conn, adapter: Adapter, quiet: bool = False, dry_run: bool = False, roun
         os.close(fd)
 
 
-def _failed(conn, code: str, now: float) -> int:
-    """미리알림 호출 실패: health 기록(코드만, 본문 없음) + 안내. 종료 코드 1."""
+def _failed(conn, code: str, now: float, record: bool = True) -> int:
+    """미리알림 호출 실패: health 기록(코드만, 본문 없음, 미리보기면 안 남김) + 안내. 종료 코드 1."""
     from stoner import health
-    health.observe(conn, "reminders_error", {"id": f"{int(now)}", "code": code}, now, source="reminders")
-    conn.commit()
+    if record:
+        health.observe(conn, "reminders_error", {"id": f"{int(now)}", "code": code}, now, source="reminders")
+        conn.commit()
     if code == PERMISSION_DENIED:
         print(t("미리알림 권한 없음 → 시스템 설정 → 개인정보 보호 및 보안 → 자동화 에서 stoner(또는 터미널)의 '미리알림' 을 켤 것"),
               file=sys.stderr)

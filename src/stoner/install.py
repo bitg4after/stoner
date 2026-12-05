@@ -30,7 +30,15 @@ _EN = {
     "처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)":
         "allow the one-time prompt to control 'Reminders' (if you denied it: System Settings → Privacy & Security → "
         "Automation)",
-    "연결 {n}건 지움": "removed {n} links", "미리알림 연동 실패: {code}": "Reminders sync failed: {code}",
+    "미리알림 연동 실패: {code}": "Reminders sync failed: {code}",
+    "미리알림 정리 {n}건 · 실패 {f}건 (실패한 것은 연결을 남김 → 다시 --uninstall --purge)":
+        "cleaned up {n} reminders · {f} failed (failed ones keep their link → run --uninstall --purge again)",
+    "이전 등록 복구도 실패: {err} — 미리알림 연동을 껐음. 다시 켜려면 stoner install-reminders":
+        "restoring the previous registration also failed: {err} — Reminders sync is now off. Run stoner install-reminders "
+        "to turn it on again",
+    "대상: 미리알림 앱의 기본 계정 안의 목록 '{name}'. 로컬에만 두려면 미리알림 설정에서 기본 계정을 '나의 Mac에' 로":
+        "target: the list '{name}' in the Reminders default account. To keep it local only, set the default account "
+        "to 'On My Mac' in Reminders settings",
     "{path} 없음 → 건너뜀": "{path} not found → skipped",
     "이 Codex 스킬 연결을 적용할까?": "Apply this Codex skill link?",
     "{target} 이미 연결됨": "{target} already linked",
@@ -296,7 +304,10 @@ def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: 
         if purge:
             from stoner import reminders_osa
             try:
-                print(t("연결 {n}건 지움", n=reminders.purge(conn, reminders_osa.OsaAdapter())))
+                removed, failed = reminders.purge(conn, reminders_osa.OsaAdapter())
+                print(t("미리알림 정리 {n}건 · 실패 {f}건 (실패한 것은 연결을 남김 → 다시 --uninstall --purge)",
+                        n=removed, f=failed))
+                ok = failed == 0
             except reminders.ReminderError as e:
                 ok = False
                 print(t("미리알림 연동 실패: {code}", code=e.args[0] if e.args else "error"))
@@ -317,12 +328,20 @@ def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: 
             plist.unlink(missing_ok=True)
         else:  # 재설치 실패: 이전 등록으로 되돌림 (설정·5분 회차는 전과 같게)
             plist.write_bytes(previous)
-            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True)
+            back = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+            if back.returncode != 0:  # 원복도 실패: 5분 회차가 없으니 즉시 반영도 끔 (켠 채로 두지 않음)
+                conn = store.connect()
+                with conn:
+                    store.set_setting(conn, reminders.ENABLED, "0")
+                print(t("이전 등록 복구도 실패: {err} — 미리알림 연동을 껐음. 다시 켜려면 stoner install-reminders",
+                        err=(back.stderr or "").strip()))
         return False
     conn = store.connect()
     with conn:
         store.set_setting(conn, reminders.ENABLED, "1")
     print(t("설치: {plist} ({n}초마다 사용자 메모 → 미리알림)", plist=plist, n=interval_sec))
+    print(t("대상: 미리알림 앱의 기본 계정 안의 목록 '{name}'. 로컬에만 두려면 미리알림 설정에서 기본 계정을 '나의 Mac에' 로",
+            name=reminders.list_name(conn)))
     print(t("처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)"))
     return True
 

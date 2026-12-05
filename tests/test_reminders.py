@@ -93,7 +93,7 @@ def _channel_memo(conn, body, now=NOW):
     mid = memo.add(conn, body, now, author="sess-chan", notify=False)
     with conn:
         conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, memo_id, received_at) "
-                     "VALUES ('telegram', 'e1', 't', 'u', ?, 'memo', ?, ?)", (body, mid, now))
+                     "VALUES ('telegram', 'e1', 't', 'u', ?, 'memo', ?, ?)", (f"/memo {body}", mid, now))
     return mid
 
 
@@ -326,7 +326,7 @@ def test_purge_only_linked(conn, fake):
     fake.items["x-apple-reminder://MINE"] = reminders.Remote("x-apple-reminder://MINE", "내 것", "", False, NOW)
     memo.add(conn, "a", NOW, notify=False, origin="top")
     _sync(conn, fake)
-    assert reminders.purge(conn, fake) == 1
+    assert reminders.purge(conn, fake) == (1, 0)
     assert list(fake.items) == ["x-apple-reminder://MINE"] and reminders.load_links(conn) == {}
 
 
