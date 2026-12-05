@@ -143,6 +143,10 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if a.get("tags").is_some_and(py::truthy) || a.get("tag_new").is_some_and(py::truthy) {
         return delegate("tags → mailbox.send");
     }
+    // require: M8 능력 판정·경고·거절은 Python 한 곳 (engine_capabilities.send_plan, CLI send --require 와 같음)
+    if a.get("require").is_some_and(py::truthy) {
+        return delegate("require → engine_capabilities");
+    }
     if has_live_non_claude(conn)? {
         return delegate("Claude 외 살아 있는 세션 → adapters.push");
     }

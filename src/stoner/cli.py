@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -66,9 +65,6 @@ _EN = {
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
     "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
-    "--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)":
-        "--require cannot be used with --to new (a session that does not exist yet cannot be checked)",
-    "경고: {problem} · {alts}": "warning: {problem} · {alts}",
     "보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})":
         "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
@@ -705,7 +701,7 @@ def cmd_send(args: argparse.Namespace) -> None:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
-        raise failed(t("--require 는 --to new 와 함께 못 씀 (아직 없는 세션은 능력을 판정할 수 없음)"))
+        raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
@@ -810,46 +806,20 @@ def cmd_send(args: argparse.Namespace) -> None:
 
 
 def _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr=None) -> dict:
-    """explain 과 강제가 같이 쓰는 판정. r 은 via_dispatcher 결과 (실제 주소)."""
-    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
-    return engine_capabilities.explain(
-        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
-        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice,
-        refs=args.ref, herdr=herdr)
+    """explain 과 강제가 같이 쓰는 판정 (MCP send require 도 같은 engine_capabilities.send_plan)."""
+    return engine_capabilities.send_plan(conn, sender=sender, kind=kind, to_type=to_type, to_value=to_value, routed=r,
+                                         required=args.require, refs=args.ref, herdr=herdr)
 
 
 def _refuse_if(plan: dict, failed) -> None:
-    if plan["enforcement"]["verdict"] == "refuse":
-        raise failed(engine_capabilities.problem(plan) + " · " + engine_capabilities.alternatives_line(plan)
-                     + f" (capability_routing={plan['enforcement']['mode']})")
-
-
-CAPABILITY_FOLD_SEC = 600  # 같은 발신자·주소·부족 능력·부족한 수신자의 dispatcher 경고는 이 안에서 한 건으로 (깨우기도 한 번)
+    if reason := engine_capabilities.refusal(plan):
+        raise failed(reason)
 
 
 def _capability_warning(conn, plan: dict, sender: str) -> None:
-    """warn: 보낸 뒤 경고를 stderr 로(매번), dispatcher 가 따로 있으면 알림 (dispatcher 가 보낸 것이면 화면 경고로 충분).
-    반복 알림은 아직 전달 안 된 앞 알림 본문의 횟수(×N)만 올림. 부족한 수신자가 바뀌었거나 앞 알림이 이미 전달됐으면 새 알림."""
-    print(t("경고: {problem} · {alts}", problem=engine_capabilities.problem(plan),
-            alts=engine_capabilities.alternatives_line(plan)), file=sys.stderr)
-    disp = mailbox._dispatcher(conn)
-    if not disp or store.resolve_session(conn, sender) == disp:
-        return
-    now = time.time()
-    # 묶음 키: 순서와 무관하게 (같은 능력을 다른 순서로 적어도 한 건)
-    key = "capability-warning " + hashlib.sha256(json.dumps(
-        [sender, plan["address"], sorted(plan["missing"]), sorted(plan["lacking"])]).encode()).hexdigest()[:16]
-    body = engine_capabilities.dispatcher_notice(plan, sender, plan["enforcement"]["mode"])
-    row = conn.execute("SELECT id, body FROM message WHERE sender = 'stoner' AND to_type = 'session' AND to_value = ? "
-                       "AND subject = ? AND created_at >= ? "
-                       "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = message.id) "
-                       "ORDER BY created_at DESC LIMIT 1",
-                       (disp, key, now - CAPABILITY_FOLD_SEC)).fetchone()
-    if row:
-        count = int(m.group(1)) + 1 if (m := re.search(r" ×(\d+)$", row[1])) else 2
-        conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"{body} ×{count}", row[0]))
-        return
-    mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, now=now, subject=key, body=body)
+    """warn: 보낸 뒤 경고를 stderr 로(매번), dispatcher 알림은 engine_capabilities.warn_dispatcher (MCP 와 같은 묶음 키)."""
+    print(engine_capabilities.warning_line(plan), file=sys.stderr)
+    engine_capabilities.warn_dispatcher(conn, plan, sender)
 
 
 def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:

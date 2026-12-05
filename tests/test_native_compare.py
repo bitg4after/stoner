@@ -307,6 +307,11 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("memo_edit kind memo", tool("memo_edit", id=6, body="리뷰 대기 (고침)"))
     go("memo_edit set kind", tool("memo_edit", id=4, body="ADR", kind="done"))
     go("memo_done kind memo", tool("memo_done", id=6))
+    # require: M8 판정·경고·거절은 Python 한 곳 → Rust 는 넘김 (안 넘기면 요구를 무시하고 그냥 보냄). 메시지 ID 가 앞 단언에
+    # 쓰이므로 맨 뒤에 둠
+    go("send require", tool("send", body="능력 확인", to="session:c2", session="c1", require=["ask"]))
+    go("send require unknown", tool("send", body="x", to="session:c2", session="c1", require=["teleport"]))
+    go("send require empty", tool("send", body="빈 요구", to="session:c2", session="c1", require=[]))
     if full:
         go("status", tool("status"))
         go("status ticket", tool("status", ticket="DP-1"))

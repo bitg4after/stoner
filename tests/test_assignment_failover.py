@@ -509,6 +509,55 @@ def test_round_queries_do_not_grow_with_healthy_assignments(conn):
     assert many <= few + 5, (few, many)
 
 
+def test_cleanup_cost_stays_near_linear_in_active_candidates(conn):
+    """Watchdog cleanup used to rescan every active assignment per candidate (#164 r2 follow-up: about 600 · 41,600 ·
+    364,500 VM steps at 10 · 100 · 300). Each candidate is now one indexed lookup; the query count is unchanged."""
+    def steps(n: int) -> tuple[int, int]:
+        with conn:
+            conn.execute("DELETE FROM assignment")
+            conn.execute("DELETE FROM watchdog")
+            for i in range(n):
+                conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at) VALUES (?, 1, ?, ?)",
+                             (10_000 + i, WORK, NOW))
+                for kind in (lease_failover.RESUME_KIND, lease_failover.CANDIDATE_KIND):
+                    conn.execute("INSERT INTO watchdog (kind, ref, since) VALUES (?, ?, ?)", (kind, f"{10_000 + i}:1", NOW))
+        count, queries = [0], []
+
+        def tick():
+            count[0] += 1
+            return 0
+
+        conn.set_progress_handler(tick, 1)
+        conn.set_trace_callback(queries.append)
+        try:
+            lease_failover._cleanup(conn)
+        finally:
+            conn.set_progress_handler(None, 1)
+            conn.set_trace_callback(None)
+        assert conn.execute("SELECT COUNT(*) FROM watchdog").fetchone()[0] == 2 * n  # all still active: nothing removed
+        return count[0], len(queries)
+
+    (s10, q10), (s100, q100), (s300, q300) = steps(10), steps(100), steps(300)
+    assert q10 == q100 == q300, (q10, q100, q300)
+    assert s300 < 4 * s100 and s100 < 15 * s10, (s10, s100, s300)  # quadratic would be ~9x and ~100x
+    assert s300 < 60_000, s300
+
+
+def test_cleanup_removes_only_rows_of_ended_assignments(conn):
+    with conn:
+        conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at) VALUES (1, 1, ?, ?)", (WORK, NOW))
+        conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at, ended_at) VALUES (2, 1, ?, ?, ?)",
+                     (WORK, NOW, NOW))
+        conn.execute("INSERT INTO assignment (task_id, epoch, session_id, assigned_at) VALUES (2, 2, ?, ?)", (WORK, NOW))
+        for ref in ("1:1", "2:1", "2:2", "3:1", "garbage"):
+            conn.execute("INSERT INTO watchdog (kind, ref, since) VALUES (?, ?, ?)",
+                         (lease_failover.CANDIDATE_KIND, ref, NOW))
+        conn.execute("INSERT INTO watchdog (kind, ref, since) VALUES ('other-kind', '9:9', ?)", (NOW,))
+    lease_failover._cleanup(conn)
+    assert sorted(conn.execute("SELECT kind, ref FROM watchdog").fetchall()) == [
+        (lease_failover.CANDIDATE_KIND, "1:1"), (lease_failover.CANDIDATE_KIND, "2:2"), ("other-kind", "9:9")]
+
+
 # ---------------------------------------------------------------- review #164 round 2
 
 def test_activity_arriving_during_the_round_keeps_the_epoch(conn, monkeypatch):
