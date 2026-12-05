@@ -54,10 +54,26 @@ def channel_request(conn, text="fix the release script", now=NOW - 600) -> str:
     return mid
 
 
-def handoff(conn, source, to=WORK, now=NOW - 500) -> str:
+def trust_dispatcher(conn, sid=DISP) -> None:
+    """`reassign` needs the current dispatcher calling from its own process tree (mailbox.check_reassign): make
+    `sid` the dispatcher role holder and its agent process this test process."""
+    from stoner import ingress
+    row = conn.execute("SELECT pid FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    if ingress.is_active_dispatcher(conn, sid) and row and row[0] == os.getpid():
+        return
+    with conn:
+        ingress.assign(conn, sid, NOW - 900)
+        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), sid))
+
+
+def handoff(conn, source, to=WORK, now=NOW - 500, reassign=False) -> str:
+    """reassign=True: the dispatcher takes the request away from a session that still holds it live (--reassign).
+    Without it a second handoff of the same request to another live holder's task is a separate job."""
+    if reassign:
+        trust_dispatcher(conn)
     with conn:
         return mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=to, body="do it",
-                            now=now, subject="release script", refs=[f"#{source}"])
+                            now=now, subject="release script", refs=[f"#{source}"], reassign=reassign)
 
 
 def only(conn) -> tasks.Task:
@@ -123,7 +139,7 @@ def reassigned(conn, monkeypatch, capsys):
     hid = handoff(conn, src)
     code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "accepted")
     assert code == 0, out
-    hid2 = handoff(conn, src, to=OTHER, now=NOW - 300)
+    hid2 = handoff(conn, src, to=OTHER, now=NOW - 300, reassign=True)
     task = only(conn)
     assert (task.owner, task.handoff_id, task.state) == (OTHER, hid2, "working")
     return task.id, hid, hid2
@@ -343,6 +359,7 @@ def test_racing_rehandoffs_leave_one_active_assignment(conn):
     src = channel_request(conn)
     handoff(conn, src)
     tid = only(conn).id
+    trust_dispatcher(conn)  # once, before the race: the racing handoffs only read it
     gate = threading.Barrier(2)
     errors = []
 
@@ -350,7 +367,7 @@ def test_racing_rehandoffs_leave_one_active_assignment(conn):
         try:
             with closing(store.connect()) as mine:
                 gate.wait()
-                handoff(mine, src, to=to, now=NOW - 300)
+                handoff(mine, src, to=to, now=NOW - 300, reassign=True)
         except Exception as e:  # noqa: BLE001 - surfaced below
             errors.append(e)
 
@@ -414,7 +431,7 @@ def test_reply_bound_to_two_tasks_is_refused_once_one_moved_on(conn, monkeypatch
     src2 = channel_request(conn, "second job", now=NOW - 550)
     second = handoff(conn, src2)
     note = followup(conn, WORK, first, second)
-    handoff(conn, src2, to=OTHER, now=NOW - 50)  # task #2 moves to OTHER after the follow-up
+    handoff(conn, src2, to=OTHER, now=NOW - 50, reassign=True)  # task #2 moves to OTHER after the follow-up
     code, out = run(monkeypatch, capsys, WORK, "send", "--reply", note, "which one?")
     assert code != 0 and "#1" in out and "#2" in out, out
     assert replies_from(conn, WORK) == []

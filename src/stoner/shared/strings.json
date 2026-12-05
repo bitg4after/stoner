@@ -34,6 +34,10 @@
     "ko": "맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'. 결과의 '새 태그' 한 줄을 사용자 응답에 붙일 것",
     "en": "when no tag fits, create one and attach it (handoff only, dispatcher or terminal): 'name=description'. Pass the 'new tag' line in the result on to the user"
   },
+  "mcp.send_reassign": {
+    "ko": "handoff 만. refs 의 사용자 원문 할 일을 다른 세션이 아직 살아서 맡고 있어도 받는 세션이 넘겨받음 (앞 세션의 답장·완료는 보류·거부). 주지 않으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, to 가 session:<id> 하나일 때만 (작업 폴더 밖 new 와는 같이 못 씀)",
+    "en": "handoff only. Take over the request row of the user message in refs even though another session still holds it live (that session's replies and completion are then held or refused). Without it, other work citing the same message gets a row of its own. Only from the current dispatcher session, with to = one session:<id> (not with new outside the work root)"
+  },
   "mcp.send": {
     "ko": "메시지 보내기 (stoner message v1). handoff 는 받는 세션을 깨움",
     "en": "send a message (stoner message v1). A handoff wakes the receiving session"
