@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+- 보안: guard 잔여 후속. 모든 세션의 자기 보호가 이제 세 경우에 더 확인을 냅니다. `bash -c`·`eval` 문자열 안에서도 같습니다. 판정 표 버전은 `m4.2` 입니다.
+  - 명령 이름이 변수·치환인 명령 (`c=rm; $c -rf x`·`cmd="git push"; $cmd`·`"$c"`·`$(echo rm) -rf x`·`eval "$c"`). 바로 앞 문장에서 글자 그대로 대입한 변수(`PY=python3; "$PY" -m pytest -q`)는 값으로 펼쳐 직접 쓴 명령과 같게 판정합니다. 그 사이에 다른 문장(`source`·`eval`·함수·서브셸)이 끼거나 그 밖의 값이면 확인합니다. `eval "$(pyenv init -)"` 는 그대로 통과합니다. 인터프리터 코드는 인터프리터가 실제로 실행되는 자리에서만 찾고(`echo` 인자는 아님), 래퍼 옵션은 프로그램마다 따로 읽으며(`sudo -n`·`xargs -n 1`) 모르는 옵션은 보수적으로 봅니다. 출력만 하는 글(`print("os.environ")`)은 코드로 보지 않지만, 식을 실행하는 문자열(f-string·`#{}`·`${}`)은 코드로 봅니다. Python 에서 `open` 에 넘긴 변수는 문법 분석으로 문자열 글자 하나임이 확정될 때만 글자 그대로로 봅니다. 파일·프로세스 호출은 첫 인자만이 아니라 모든 인자가 글자 그대로여야 하므로, 실행 중에 읽은 값(`readline()` 등)이 `rename`·`copy`·쓰기의 목적지가 되면 확인합니다.
+  - 판정할 수 없는 인터프리터 코드 (`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`·`deno eval`). 코드에 셸 변수가 들어 있거나, 파일·프로세스를 다루면서 경로를 실행 중에 만들거나 글자 그대로가 아닌 경로를 넘기는 경우입니다. 파일을 다루는 코드 안의 문자열은 셸 명령처럼 다시 판정하므로 `open("<데이터 경로>")` 는 확인을 냅니다. 평범한 코드(`print(1)`·`json.load(sys.stdin)`·`perl -ne`)는 확인을 내지 않습니다. 기준은 `docs/design/m4.md` 에 있습니다.
+  - glob 옵션 값 가운데의 변수(`zsh -o extended$g`·`set -o extended$g`·`zsh --extended$g`)도 glob 옵션 신호로 봅니다 (#155 후속).
+  - Rust hook 은 이런 모양을 Python 에 넘깁니다.
+- 수정: 원격 실행 설정(`run_enabled`·`run_chat`·`run_dirs`·`run_allowed_users`)의 `stoner config set`·`config approve` 가 이제 숫자를 기다리는 동안 DB 쓰기 잠금을 잡지 않습니다. #152 와 같은 방식입니다. 숫자를 입력한 뒤 값과 변경 세대가 그대로일 때만 승인합니다.
+
 - 보안: #157 후속. Rust hook 은 이제 Python 판정의 내용 있는 답을 PreToolUse 판정일 때만 전달합니다. `hookEventName` 이 `PreToolUse` 이고 `permissionDecision` 이 `allow`·`deny`·`ask` 중 하나여야 하고, 오류로 끝난 Python 판정은 `deny` 만 전달합니다. 나머지는 확인을 냅니다. 정상 종료한 판정의 무응답은 지금처럼 반대가 없다는 뜻입니다. 마감이 지나면 감시 시계가 Python 프로세스 그룹을 끝내기 전에 응답권부터 잡으므로, 그룹 종료로 풀려난 위임 경로가 먼저 답하지 못합니다. 마감 확인은 따로 쓰고, 호출자의 출력이 이미 가득 차 있어도 hook 은 길어야 0.2초 뒤에 끝납니다. 마감에 이르면 프로세스 종료는 감시 시계만 맡습니다. 일반 경로는 끝내지 않고 기다리므로, 출력을 읽을 수 있으면 마감 확인이 늘 나갑니다.
 - M4 후속: 판정 표를 쓰려면 사람의 승인이 필요합니다. `guard_evaluator=table` 은 에이전트 표지(`CLAUDECODE`·`CLAUDE_CODE_*`·`CODEX_*`·`STONER_LAUNCH_ID`)가 없는 터미널에서 사람이 화면의 숫자를 따라 입력해 승인했을 때만 적용됩니다. 그 터미널에서 `stoner config set` 을 하거나 `stoner config approve guard_evaluator` 를 실행합니다. TTY 라는 것만으로는 승인되지 않으며, 세션이나 스크립트가 쓴 값이면 지금 판정기(legacy)를 그대로 씁니다. 값을 쓸 때마다 이전 승인이 지워지므로 `legacy` 로 바꿨다가 되돌려도 다시 승인된 것으로 보지 않습니다. `legacy` 는 승인이 필요 없습니다. 그래서 #145 이후 승인 없이 넣은 `table` 값은 승인할 때까지 legacy 로 돌아갑니다.
 - M4 후속: guard 일회 예외를 listen 에 연결합니다. 기본은 꺼져 있습니다. `guard_evaluator=table` 과 `guard_exceptions=on` 을 둘 다 위와 같이 승인해야 켜집니다.
