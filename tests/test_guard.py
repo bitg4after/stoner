@@ -508,7 +508,7 @@ def test_self_protect_glob_option_signals_are_normalized(monkeypatch, tmp_path):
                     f"o=extended; setopt ${{o}}glob; cat {db}", f"o=extendedglob; setopt $o; cat {db}",
                     f"setopt `echo extendedglob`; cat {db}", f"setopt $(echo extendedglob); cat {db}",
                     f"\"zsh\" -o extendedglob -c 'cat {db}'", f"z\\sh -o extendedglob -c 'cat {db}'",
-                    f"'bash' -O extglob -c 'cat ../h/+(app)/data/db.sqlite'", f"s\\etopt extendedglob; cat {db}",
+                    "'bash' -O extglob -c 'cat ../h/+(app)/data/db.sqlite'", f"s\\etopt extendedglob; cat {db}",
                     f"o=extendedglob; zsh -o $o -c 'cat {db}'", f"o=extendedglob; zsh --$o -c 'cat {db}'",
                     "o=extglob; shopt -s $o; cat ../h/+(app)/data/db.sqlite", f"options[$o]=on; cat {db}",
                     f"o=extendedglob; set -o $o; cat {db}", "set -$f; cat ../h/*/data/db.sqlite",

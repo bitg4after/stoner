@@ -969,16 +969,25 @@ fn strip_heredocs(command: &str) -> String {
 
 /// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
 /// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
-/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`). 보이면 Python 에 넘김
+/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`)·옵션 인자의 변수·치환(`setopt $o`·
+/// `zsh -o $o`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
+/// Python 에 넘김
 fn glob_options(command: &str) -> bool {
     static SWITCH: OnceLock<Regex> = OnceLock::new();
     static DOTS: OnceLock<Regex> = OnceLock::new();
+    static VAR: OnceLock<Regex> = OnceLock::new();
     static NAME: OnceLock<Regex> = OnceLock::new();
-    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| command.contains(k)) {
+    let unquote = |s: &str| s.replace("\\\n", " ").replace(['"', '\'', '\\'], "");
+    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| unquote(command).contains(k)) {
         return false; // 흔한 명령은 heredoc 을 벗기지 않고 끝냄
     }
-    let text = strip_heredocs(command);
+    let text = unquote(&strip_heredocs(command));
     lazy(&DOTS, r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?:[\s;&|)]|$)")
+        .is_match(&text)
+        || lazy(
+            &VAR,
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+]+[A-Za-z]*(?:[oO]\s+)?[$`]",
+        )
         .is_match(&text)
         || (lazy(
             &SWITCH,

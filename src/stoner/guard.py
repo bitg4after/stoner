@@ -644,33 +644,55 @@ _GLOB_SWITCH = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s
                           r"|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s(?:[-+][A-Za-z]*[oO]|--[A-Za-z])")
 _GLOB_DOTS_FLAG = re.compile(r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?"
                              r"\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?=[\s;&|)]|$)")
+# 옵션 명령·셸 호출의 옵션 인자에 변수·치환(`setopt $o`·`setopt ${o}glob`·`set -o $o`·`shopt -s $o`·`options[$o]=`·
+# `zsh -o $o`·`zsh --$o`): 어떤 옵션인지 모르므로 켠 것으로 봄 (#153 리뷰)
+_GLOB_VAR_ARG = re.compile(r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]"
+                           r"|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]"
+                           r"|(?:^|[\s;&|(])options\[[^\]\n]*[$`]"
+                           r"|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+]+[A-Za-z]*(?:[oO]\s+)?[$`]")
 _GLOB_OPTION = re.compile(r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob"
                           r"|globsubst|braceccl|dotglob|extglob|globstar|globassign|globasciiranges")
+# 대소문자를 무시하게 하는 옵션 (nocaseglob·nocasematch): 글자 그대로인 고정 조각도 대소문자 무시로 펼침
+_CASE_OPTION = re.compile(r"caseglob|casematch")
 # 옵션을 켠 명령에서 glob 으로 읽힐 수 있는 글자 (zsh extendedglob `^`·`~`·`#`, ksh·bash `+(…)`·`!(…)`, 묶음 `(`·`|`,
 # 숫자 범위 `<`, 중괄호, globsubst 로 패턴이 되는 `$`·`` ` ``)
 _OPTION_MAGIC = re.compile(r"[*?\[^~#(<|{$`]")
 
 
+def _shell_unquoted(text: str) -> str:
+    """셸이 벗기는 따옴표·`\\` 를 지운 글 (`"zsh"`·`z\\sh`·`extended''glob`·`extended\\_glob` 을 셸이 읽는 대로).
+    줄 이음 `\\`+줄바꿈은 공백으로."""
+    return re.sub(r"[\"'\\]", "", text.replace("\\\n", " "))
+
+
 def _glob_options(command: str) -> bool:
-    """명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지. 이름은 zsh 처럼 대소문자·`_` 를 무시 (EXTENDED_GLOB·no_glob_dots).
-    `-4` 는 이름 없이도 (GLOB_DOTS)."""
-    text = _strip_heredocs(command)
-    return bool(_GLOB_DOTS_FLAG.search(text)) or (
+    """명령(heredoc 본문 뺌, 따옴표·`\\` 벗김)이 glob 옵션을 바꾸는지. 이름은 zsh 처럼 대소문자·`_` 를 무시
+    (EXTENDED_GLOB·no_glob_dots). `-4`(GLOB_DOTS)·옵션 인자의 변수·치환은 이름 없이도."""
+    text = _shell_unquoted(_strip_heredocs(command))
+    return bool(_GLOB_DOTS_FLAG.search(text) or _GLOB_VAR_ARG.search(text)) or (
         bool(_GLOB_SWITCH.search(text)) and bool(_GLOB_OPTION.search(text.lower().replace("_", ""))))
 
 
-def _option_pattern(word: str) -> str:
+def _option_pattern(word: str, fold: bool = False) -> str:
     """glob 옵션을 켠 명령의 낱말을 넓힌 패턴: glob 글자가 없는 조각(고정 접두 폴더 등)은 그대로, 있는 조각은 `*`.
     `**` 가 든 조각(globstarshort `**.c`)·괄호가 안 닫힌 조각(`(*/)#h` 처럼 `/` 를 넘는 묶음)·`$`·`` ` `` 가 든 조각
-    (globsubst)은 여러 단계 `**`. zsh 보다 좁게 맞지 않음."""
+    (globsubst)은 여러 단계 `**`. zsh 보다 좁게 맞지 않음.
+    fold(nocaseglob 등)면 고정 조각도 대소문자 무시(`APP` → `[aA][pP][pP]`). zsh 의 `(#i)`·`(#a1)` 같은 glob 플래그는
+    낱말의 나머지 조각에도 걸리므로 그 뒤 고정 조각은 `*` (`..`·`.` 은 그대로)."""
     comps: list[str] = []
+    flagged = False
     for c in word.split("/"):
         if "**" in c or "$" in c or "`" in c or c.count("(") != c.count(")"):
             deep = "***" if c == "***" else "**"  # `***` 는 폴더 링크도 따라감
             if comps[-1:] != [deep]:  # `**/**` 는 한 번만 (겹쳐 훑으면 폴더 수가 곱으로 늚)
                 comps.append(deep)
+        elif _OPTION_MAGIC.search(c) or (flagged and c not in ("", ".", "..")):
+            comps.append("*")
+        elif fold and c not in (".", ".."):
+            comps.append("".join(f"[{x.lower()}{x.upper()}]" if x.isalpha() else x for x in c))
         else:
-            comps.append("*" if _OPTION_MAGIC.search(c) else c)
+            comps.append(c)
+        flagged = flagged or "(#" in c
     return "/".join(comps)
 
 
@@ -681,14 +703,16 @@ def _option_globs(command: str, cwd: str | None, walk: _Walk,
     든 것만 _option_pattern 으로 넓혀 숨김 이름까지(globdots) 펼침 — cwd 밖 경로도 고정 접두 폴더부터.
     패턴이 MAX_GLOB_WORDS, 맞은 것이 MAX_GLOB_MATCHES 를 넘거나 `**` 예산(walk)을 다 쓰면 None."""
     home = str(_home())
+    text = _strip_heredocs(command)
+    fold = bool(_CASE_OPTION.search(_shell_unquoted(text).lower().replace("_", "")))
     pats: dict[str, str] = {}
-    for tok in _strip_heredocs(command).split():
+    for tok in text.split():
         w = tok.replace("'", "").replace('"', "").replace("\\", "").replace("${HOME}", home).replace("$HOME", home)
         for p in [w, *re.split(r"[;&|<>()=]", w)]:
             for q in (p, p[:1] + p[1:].split("~", 1)[0]):
                 q = os.path.expanduser(q) if q.startswith("~") else q
                 if q and _OPTION_MAGIC.search(q):
-                    pats.setdefault(_option_pattern(q), q)
+                    pats.setdefault(_option_pattern(q, fold), q)
     if len(pats) > MAX_GLOB_WORDS:
         return None
     base, out = cwd or os.getcwd(), []
