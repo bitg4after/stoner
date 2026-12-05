@@ -108,6 +108,32 @@ def test_every_gated_source_has_a_catch_up():
     assert set(approval.CATCH_UP_KINDS) == set(approval.KINDS)
 
 
+def test_remote_listen_pass_catches_a_missed_decision_write(monkeypatch):
+    """A remote decision (a y/n answer, a reissue) is written outside flush's open-state pass. A missed dual-write
+    there must still raise remote's missing-event rate, not linger as a mismatch the rate never sees."""
+    from stoner import remote
+    from tests.test_approval_read_model import _ButtonChannel, add_remote
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    try:
+        with conn:
+            store.insert_session(conn, WORKER, "claude", None, [], "/tmp", None, NOW - 500)
+            for token in ("tok-answer", "tok-reissue"):
+                add_remote(conn, token, "sent")
+            approval.sync(conn, NOW, origin="import")
+        monkeypatch.setattr(remote, "_ledger", lambda *a, **k: None)  # a decision path without its dual-write
+        with conn:
+            conn.execute("UPDATE remote_ask SET state = 'done', answer = 'n', answered_at = ? "
+                         "WHERE token = 'tok-answer'", (NOW - 5,))
+            conn.execute("UPDATE remote_ask SET state = 'reissued' WHERE token = 'tok-reissue'")
+        remote.flush(conn, _ButtonChannel(), NOW, None)
+        assert sorted(caught(conn, "remote")) == [("tok-answer", "declined"), ("tok-reissue", "revoked")]
+        report = approval.comparison(conn, NOW)["remote"]
+        assert report["state_mismatches"] == 0 and report["missing_event_rate"] > 0 and not report["ready"]
+    finally:
+        conn.close()
+
+
 # ---------- #143 review: Mac sleep (monotonic stops, wall time runs on) ----------
 
 def codex_offer(source_id, expires):
