@@ -657,6 +657,14 @@ def check(payload: dict) -> str | None:
             if grants:
                 from stoner import confine
                 work = confine.roots(conn, session_id, cwd if isinstance(cwd, str) else None)
+        scope_req, scope_mode = None, "off"
+        raw_command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if not marked and not dispatcher and tool == "Bash" and isinstance(cwd, str):
+            from stoner import scope  # M3: push 후보만 (범위는 listen 메모리, 여기서는 대상만 계산해 물음)
+            if scope.candidate(raw_command):
+                scope_mode = scope.mode(conn)
+                if scope_mode != "off":
+                    scope_req = scope.request_of(sid, cwd, raw_command, conn=conn)
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -708,12 +716,14 @@ def check(payload: dict) -> str | None:
     elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
           and tool in _ROUTINE_MCP_TOOLS):
         decision, reason, data = "allow", t("일상 stoner MCP 도구"), False
-    elif grants and isinstance(tool_input, dict):
+    elif grants and isinstance(tool_input, dict) and (hit := _grant_hit(grants, tool, tool_input, cwd_s, work)):
         from stoner import grant
-        hit = grant.match(grants, tool, tool_input, cwd_s, work)
-        if not hit or not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
+        if not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
             return None  # 기록을 못 남기면 자동 허용하지 않음 (평소 확인 창)
         return grant.decision(*hit)
+    elif scope_req is not None:  # M3 범위 반복 승인: on 이고 listen 이 이 동작에 한 번을 예약했을 때만 허용
+        from stoner import scope
+        return scope.decide(scope_req, scope_mode)
     else:
         return None
     if decision == ASK and dispatcher:
@@ -725,6 +735,11 @@ def check(payload: dict) -> str | None:
         _observe_prompt(payload, session_id)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _grant_hit(grants: list[dict], tool: str, tool_input: dict, cwd, work):
+    from stoner import grant
+    return grant.match(grants, tool, tool_input, cwd, work)
 
 
 def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:

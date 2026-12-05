@@ -9,7 +9,8 @@
 - 규칙 표는 코드에 고정 (`RULES`, `POLICY_VERSION`). 일회 예외(`Exceptions`)는 표를 바꾸지 않음.
 - 이행: 기본은 지금 판정기(legacy). `guard_evaluator` 설정이 `table` 일 때만 hook 이 이 표를 씀 (되돌리기: `legacy`).
   `shadow()` 는 라벨 붙은 입력으로 두 판정을 비교하고 원문 명령은 남기지 않음.
-- 일회 예외는 M3(출처에 묶인 승인 범위)가 들어오기 전까지 꺼 둠 (`exceptions_enabled` 는 늘 False). `Exceptions` 는
+- 일회 예외는 꺼 둠 (`exceptions_enabled` 는 늘 False): M3(출처에 묶인 승인 범위, stoner.scope)의 확인된 버튼 콜백·listen
+  예약에 연결하는 것은 후속 작업. `Exceptions` 는
   listen 메모리에서만 사는 저장소이고, 감사 기록은 가린 사건만 내보내며 그것으로 다시 만들 수 없음.
 """
 import hashlib
@@ -206,7 +207,7 @@ def shadow(records, cwd: str | None) -> dict:
 
 
 def exceptions_enabled(conn) -> bool:
-    """M3 의 출처에 묶인 승인(확인된 채널 버튼 콜백)이 들어오기 전까지 꺼 둠. 설정으로 켤 수 없음."""
+    """M3(stoner.scope)의 확인된 채널 버튼 콜백·listen 예약에 연결하기 전까지 꺼 둠 (후속 작업). 설정으로 켤 수 없음."""
     return False
 
 

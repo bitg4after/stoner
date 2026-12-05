@@ -82,6 +82,31 @@ _EN = {
     "넘길 일 내용이 기록과 다름": "the handoff content differs from the record",
     "채널이 다름 ({channel})": "different channel ({channel})",
     "승인 요청을 올리지 못함: {err}": "could not post the approval request: {err}",
+    "횟수는 1~{n}": "uses must be 1..{n}",
+    "기한은 {n}시간 이하": "the deadline must be at most {n} hours away",
+    "폴더를 읽을 수 없음: {path}": "cannot read the folder: {path}",
+    "이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <커밋 전체 sha>:<ref> 모양만 — HEAD·"
+    "브랜치 이름은 안 됨, push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)":
+        "this command cannot be scoped (only git push --force-with-lease=<ref>:<sha> <remote> <full commit sha>:<ref> — "
+        "not HEAD or a branch name — with no setting or hook that redirects the push or runs another program)",
+    "범위 승인 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)":
+        "cannot create a scoped approval request (run approvals are off, a guarded session is open, or too many "
+        "requests are open)",
+    "범위 요청 내용이 기록과 다름": "the scope request differs from the record",
+    "push 대상이 바뀜 (저장소·remote·URL·ref·배정)": "the push target changed (repository, remote, URL, ref or assignment)",
+    "범위 기한이 이미 지남": "the scope deadline has already passed",
+    "🔁 범위 승인 요청 #{id} — 이 push 를 기한까지 정한 횟수만 확인창 없이 허용":
+        "🔁 Scoped approval #{id} — allow this push without a prompt, a set number of times until the deadline",
+    "저장소: `{path}`": "Repository: `{path}`",
+    "세션: `{sid}` · 할 일 배정: {epoch}": "Session: `{sid}` · task assignment: {epoch}",
+    "force push·다른 ref·다른 remote·다른 세션은 덮지 않음. 끄기: `/run revoke <범위 ID>` · `/run off`":
+        "Does not cover a force push, another ref, another remote or another session. Turn off: "
+        "`/run revoke <scope ID>` · `/run off`",
+    "승인하면 이 범위를 만듦 (listen 이 다시 뜨면 사라짐). 아래 명령을 복사해 이 대화에 입력 (만료 {at}):":
+        "Approving creates this scope (gone when listen restarts). Copy the command below into this conversation "
+        "(expires {at}):",
+    "다른 사람의 요청을 처리 중인 세션": "the session is handling someone else's request",
+    "🔁 #{id} 범위 #{sid} 만듦: {what}": "🔁 #{id} created scope #{sid}: {what}",
 }
 t = i18n.translator(_EN)
 
@@ -275,6 +300,53 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
                        refs[0].lstrip("#") if refs else None)
 
 
+def _scope_digest(payload: dict) -> str:
+    keys = ("target", "uses", "until", "cwd", "command")
+    return hashlib.sha256(json.dumps({k: payload.get(k) for k in keys}, sort_keys=True).encode()).hexdigest()
+
+
+def request_scope(conn, requester: str, cwd: str, command: str, uses: int, hours: float, now: float) -> str:
+    """M3 범위 반복 승인 요청 → 요청 ID. 사람이 승인 전용 대화에서 코드를 넣어야 listen 이 범위를 만듦 (scope.issue).
+    만들 수 없으면 ValueError (이유)."""
+    from stoner import scope
+    if isinstance(uses, bool) or not isinstance(uses, int) or not 1 <= uses <= scope.MAX_USES:
+        raise ValueError(t("횟수는 1~{n}", n=scope.MAX_USES))
+    if not 0 < hours <= scope.MAX_DAYS * 24:
+        raise ValueError(t("기한은 {n}시간 이하", n=scope.MAX_DAYS * 24))
+    try:
+        p = Path(cwd).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError(t("폴더를 읽을 수 없음: {path}", path=cwd)) from None
+    session = store.resolve_session(conn, requester)
+    req = scope.request_of(session, str(p), command, conn=conn)
+    if req is None:
+        raise ValueError(t("이 명령은 범위로 묶을 수 없음 (git push --force-with-lease=<ref>:<sha> <remote> <커밋 전체 sha>:<ref> "
+                           "모양만 — HEAD·브랜치 이름은 안 됨, push 를 다른 곳으로 보내거나 다른 프로그램을 실행하는 설정·훅이 없어야 함)"))
+    if _bad_path(p) or sensitive(p) or not _may_request(conn, requester, now):
+        raise ValueError(t("범위 승인 요청을 만들 수 없음 (실행 승인이 꺼졌거나, 보호 중인 세션이 있거나, 열린 요청이 많음)"))
+    tg = req.target
+    payload = {"v": 1, "cwd": str(p), "command": command, "uses": uses, "until": now + hours * 3600,
+               "target": {k: getattr(tg, k) for k in ("session", "repo", "remote", "url", "ref", "operation", "epoch")}}
+    with conn:
+        return _insert(conn, "scope", requester, str(p), f"scope:{tg.remote} {tg.ref}", _scope_digest(payload), payload,
+                       now, None)
+
+
+def _verify_scope(conn, row_or_pin_subject: str, payload: dict, digest: str):
+    """(Target, 문제) — 지금 저장소·remote·URL·배정으로 다시 계산한 대상이 카드에 적은 것과 같은지."""
+    from stoner import scope
+    if _scope_digest(payload) != digest or payload.get("cwd") != row_or_pin_subject:
+        return None, t("범위 요청 내용이 기록과 다름")
+    try:
+        pinned = scope.Target(**payload["target"])
+    except (KeyError, TypeError):
+        return None, t("범위 요청 내용이 기록과 다름")
+    req = scope.request_of(pinned.session, row_or_pin_subject, str(payload.get("command") or ""), conn=conn)
+    if req is None or req.target != pinned:
+        return None, t("push 대상이 바뀜 (저장소·remote·URL·ref·배정)")
+    return pinned, None
+
+
 def refusal_note(rid: str | None) -> str:
     return " · " + t("일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)", id=rid) if rid else ""
 
@@ -365,6 +437,19 @@ def compose(conn, pin: Pin) -> str:
         if body := userrun._clean(pin.payload.get("body") or "", BODY_CHARS):
             head.append(t("함께 보낼 글 (에이전트가 씀): {body}", body=body))
         head += _preview(pin.data)
+    elif pin.kind == "scope":
+        from stoner import scope
+        tg = scope.Target(**pin.payload["target"])
+        head = [t("🔁 범위 승인 요청 #{id} — 이 push 를 기한까지 정한 횟수만 확인창 없이 허용", id=pin.id),
+                t("저장소: `{path}`", path=pin.subject),
+                scope.describe_target(tg, int(pin.payload["uses"]), int(pin.payload["uses"]), float(pin.payload["until"])),
+                t("세션: `{sid}` · 할 일 배정: {epoch}", sid=tg.session, epoch=tg.epoch or "-"),
+                t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who),
+                t("force push·다른 ref·다른 remote·다른 세션은 덮지 않음. 끄기: `/run revoke <범위 ID>` · `/run off`")]
+        head += ["", t("승인하면 이 범위를 만듦 (listen 이 다시 뜨면 사라짐). 아래 명령을 복사해 이 대화에 입력 (만료 {at}):",
+                       at=userrun._clock(pin.expires_at)),
+                 userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
+        return "\n".join(head)
     else:
         lines = (pin.payload.get("body") or "").splitlines()
         shown = [userrun._clean(userrun.redact_output(line), PREVIEW_CHARS) for line in lines[:PREVIEW_LINES]]
@@ -449,6 +534,12 @@ def _present(conn, ch, cfg, row: dict, now: float, log) -> None:
             return revoke(t("넘길 일 내용이 기록과 다름"))
         if why := _verify_launch(row["canonical_subject"], identity):
             return revoke(why)
+    elif row["kind"] == "scope":
+        _, why = _verify_scope(conn, row["canonical_subject"], payload, row["payload_digest"])
+        if why:
+            return revoke(why)
+        if float(payload.get("until") or 0) <= now:
+            return revoke(t("범위 기한이 이미 지남"))
     else:
         return revoke(f"unknown kind {row['kind']}")
     expires = min(row["expires_at"], row["created_at"] + TTL, now + TTL)
@@ -592,6 +683,22 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
              tell=t("📎 #{id} 보냄: {dest}", id=pin.id, dest=pin.destination))
         log(f"operation #{pin.id} 보냄: {pin.destination}")
         return say(t("📎 #{id} 보냄: {dest}", id=pin.id, dest=pin.destination))
+    if pin.kind == "scope":
+        from stoner import guard, scope
+        target, why = _verify_scope(conn, pin.subject, pin.payload, pin.digest)
+        if why:
+            return refuse(why)
+        if guard.guarded(conn, store.resolve_session(conn, target.session)):
+            return refuse(t("다른 사람의 요청을 처리 중인 세션"))
+        try:
+            sid = scope.issue(conn, target, uses=int(pin.payload["uses"]), until=float(pin.payload["until"]), by=who,
+                              now=now)
+        except ValueError as e:
+            return refuse(str(e))
+        _set(conn, pin.id, "approved", now, only=("approved",), result_ref=f"scope:{sid}",
+             tell=t("🔁 #{id} 범위 #{sid} 만듦: {what}", id=pin.id, sid=sid, what=scope.describe(sid)))
+        log(f"operation #{pin.id} 범위 #{sid} 만듦: {target.remote} {target.ref}")
+        return say(t("🔁 #{id} 범위 #{sid} 만듦: {what}", id=pin.id, sid=sid, what=scope.describe(sid)))
     if why := _verify_launch(pin.subject, pin.identity):
         return refuse(why)
     p = pin.payload

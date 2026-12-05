@@ -4,8 +4,8 @@ Regression tests pin what holds today and must keep holding: a `git push` in a p
 (the agent's own permission prompt asks), a guarded session is asked, the session `remote_grant` never covers git, an
 `[APPROVED]` memo or a DB row never authorizes, and the native PreToolUse prefilter keeps skipping non-candidates.
 
-Strict xfail tests record the M3 contract and fail only with `MissingM3` while `stoner.scope` does not exist
-(`pytest --runxfail` shows that). Names are proposals that the implementation PR adopts:
+The other tests record the M3 contract (strict xfail until `stoner.scope` landed; the issuing path and reassignment
+are in tests/test_scope_issue.py):
 - `stoner.scope.OPERATIONS == ("push-lease",)`: the finite operation enum. The only supported operation is a push of
   one full branch ref to one named remote that pins the expected old object with `--force-with-lease=<ref>:<sha>`.
 - `Target(session, repo, remote, url, ref, operation)`: what a scope binds. `repo` is an opaque repository identity
@@ -19,9 +19,10 @@ Strict xfail tests record the M3 contract and fail only with `MissingM3` while `
   verified human decision in the approval chat; it rejects more than `MAX_USES` (10) or fewer than one use, a deadline
   in the past or beyond `MAX_DAYS` (14), an operation outside the enum (S9 attach/launch/close, wildcards) and a
   ref that is not one full branch name. `reserve(request, now) -> Receipt | None` reserves one use atomically while
-  `now < until` and uses remain; an exact duplicate returns the same `Receipt(scope_id, operation_id, state)`.
-  `settle(operation_id, outcome)` records `done`, `failed` or `unknown`; `unknown` keeps the use consumed and lists
-  the operation in `unreconciled()`. `revoke(scope_id, now)`, `remaining(scope_id)`, `describe(scope_id)` (the
+  `now < until` and uses remain; an exact duplicate consumes nothing and gets `Receipt(scope_id, operation_id, state)`
+  with state `replayed` (or the settled outcome), which the guard never allows: one approval, one execution.
+  `settle(operation_id, outcome)` records `done`, `failed` or `unknown` once; `unknown` keeps the use consumed and lists
+  the operation in `unreconciled()`. The hook's PostToolUse/PostToolUseFailure settles a push over the socket. `revoke(scope_id, now)`, `remaining(scope_id)`, `describe(scope_id)` (the
   human-readable scope) and `stats()` (`avoided` / `refused` counted separately). `restart(conn, now)` is the
   listener start: it discards every scope and reservation and closes the mirrored rows. `sweep(conn, now)` is the
   listen cycle that marks scopes past their deadline `expired` in the mirror. `clear()` only empties memory for tests.
@@ -36,19 +37,20 @@ Strict xfail tests record the M3 contract and fail only with `MissingM3` while `
   Hard denials still apply: a guarded session or the dispatcher is asked even with a live scope and matching on.
 - `request_of` resolves where git will actually push and what it will run: a `pushurl` or `pushInsteadOf` that sends
   the push elsewhere changes the URL (so the scope no longer matches) or refuses, and `--receive-pack`/`--exec`,
-  `remote.<name>.receivepack` and `GIT_*=` environment prefixes are refused.
+  `remote.<name>.receivepack` and `GIT_*=` environment prefixes are refused. The commit to push must be a full sha
+  (`<sha>:<ref>`): `HEAD:<ref>` could move between the decision and the push (TOCTOU).
 - Native: the Rust PreToolUse prefilter delegates every push candidate to Python, without a stoner keyword or a
   `remote_grant` row. It never authorizes a use.
 
 Left to the implementation PR (not tested here): binding each response to the requesting hook exchange, which needs the
 real hook transport, together with comparison-mode verification (design: "verify these bounds on the real hook
 transport"); whether an allowed push may run a `pre-push` hook or `core.hooksPath` the same account wrote (refuse, or
-force `--no-verify`); and the TOCTOU between deciding `HEAD:<ref>` and running it (accept only `<sha>:<ref>`, or recheck
-`new` right before the push).
+force `--no-verify`). The implementation PR refuses those hooks and accepts only `<sha>:<ref>`.
 """
 import importlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -72,10 +74,7 @@ SECRET = "ghp_M3SECRET0042"
 
 
 class MissingM3(Exception):
-    """Only absence of the M3 interface is an expected failure."""
-
-
-m3 = pytest.mark.xfail(strict=True, raises=MissingM3, reason="M3 scoped repeat approvals are not implemented")
+    """Raised when the M3 interface is missing."""
 
 
 def api(name: str):
@@ -141,7 +140,7 @@ def make_repo(root: Path, remote: Path, content: str) -> SimpleNamespace:
     git(root, "commit", "-q", "-am", "second")
     new = git(root, "rev-parse", "HEAD")
     return SimpleNamespace(root=root, remote=remote, old=old, new=new,
-                           command=f"git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat")
+                           command=f"git push --force-with-lease=refs/heads/feat:{old} origin {new}:refs/heads/feat")
 
 
 @pytest.fixture
@@ -222,13 +221,11 @@ def test_session_grant_never_covers_git_push(repo):
 # ---------------------------------------------------------------- issuing: bounded, finite, exact
 
 
-@m3
 def test_operation_enum_is_one_lease_protected_push():
     assert tuple(api("OPERATIONS")) == ("push-lease",)
     assert api("MAX_USES") == 10 and api("MAX_DAYS") == 14
 
 
-@m3
 @pytest.mark.parametrize("over", [
     {"operation": "push"}, {"operation": "push-force"}, {"operation": "attach"}, {"operation": "launch"},
     {"operation": "close"}, {"operation": "*"},
@@ -240,14 +237,12 @@ def test_issue_refuses_anything_but_one_exact_target(env, over):
         issue(env, target(**over))
 
 
-@m3
 @pytest.mark.parametrize("uses, until", [(0, 3600), (11, 3600), (3, 14 * DAY + 1), (3, 0), (3, -1)])
 def test_issue_caps_uses_and_duration(env, uses, until):
     with pytest.raises(ValueError):
         issue(env, uses=uses, until=T0 + until)
 
 
-@m3
 def test_issue_accepts_the_caps_exactly(env):
     sid = issue(env, uses=10, until=T0 + 14 * DAY)
     assert api("remaining")(sid) == 10
@@ -256,7 +251,6 @@ def test_issue_accepts_the_caps_exactly(env):
 # ---------------------------------------------------------------- use count
 
 
-@m3
 def test_exact_match_reserves_until_uses_run_out(env):
     sid = issue(env, uses=3)
     reserve = api("reserve")
@@ -267,7 +261,6 @@ def test_exact_match_reserves_until_uses_run_out(env):
     assert reserve(request(new="e" * 40), T0 + 2) is None
 
 
-@m3
 @pytest.mark.parametrize("field, value", [
     ("session", "agent-2"), ("repo", "repo-identity-2"), ("remote", "upstream"), ("url", "/srv/other.git"),
     ("ref", "refs/heads/main"), ("ref", "refs/heads/feat2"), ("operation", "push"),
@@ -280,19 +273,18 @@ def test_any_target_field_mismatch_is_refused_without_reservation(env, field, va
     assert reserve(request(), T0 + 2) is not None  # the exact target still has its use
 
 
-@m3
 def test_duplicate_operation_returns_its_receipt_and_consumes_once(env):
     sid = issue(env, uses=3)
     reserve, operation_id = api("reserve"), api("operation_id")
     first = reserve(request(), T0 + 1)
     again = reserve(request(), T0 + 2)
     assert first and again and again.operation_id == first.operation_id == operation_id(request())
+    assert (first.state, again.state) == ("reserved", "replayed")  # a replay is not a second permission
     assert api("remaining")(sid) == 2
     for changed in (request(old="c" * 40), request(new="c" * 40)):
         assert operation_id(changed) != first.operation_id
 
 
-@m3
 def test_two_callers_race_for_the_final_use(env):
     sid = issue(env, uses=1)
     reserve = api("reserve")
@@ -311,9 +303,8 @@ def test_two_callers_race_for_the_final_use(env):
     assert api("remaining")(sid) == 0
 
 
-@m3
 def test_exact_duplicate_from_a_second_caller_consumes_at_most_one_use(env):
-    """A same-account process replaying the exact operation gets the same receipt; it cannot add a use or change it."""
+    """A same-account process replaying the exact operation gets a 'replayed' receipt; it cannot add a use or change it."""
     sid = issue(env, uses=2)
     reserve = api("reserve")
     gate, got = threading.Barrier(2), []
@@ -328,10 +319,10 @@ def test_exact_duplicate_from_a_second_caller_consumes_at_most_one_use(env):
     for th in threads:
         th.join()
     assert got[0] and got[1] and got[0].operation_id == got[1].operation_id
+    assert sorted(r.state for r in got) == ["replayed", "reserved"]
     assert api("remaining")(sid) == 1
 
 
-@m3
 def test_scope_expires_at_the_exact_deadline(env):
     until = T0 + 600
     issue(env, uses=3, until=until)
@@ -342,7 +333,6 @@ def test_scope_expires_at_the_exact_deadline(env):
     assert env.conn.execute("SELECT state FROM approval WHERE source_kind = 'scope'").fetchall() == [("expired",)]
 
 
-@m3
 def test_revocation_takes_effect_before_new_reservations(env):
     sid = issue(env, uses=3)
     api("revoke")(sid, T0 + 1)
@@ -350,7 +340,6 @@ def test_revocation_takes_effect_before_new_reservations(env):
     assert ledger(env, sid) == [("revoked",)]
 
 
-@m3
 def test_uncertain_result_consumes_the_use_and_needs_reconciliation(env):
     sid = issue(env, uses=2)
     reserve = api("reserve")
@@ -362,7 +351,6 @@ def test_uncertain_result_consumes_the_use_and_needs_reconciliation(env):
     assert replay is not None and replay.state == "unknown"  # never a fresh permission for the same operation
 
 
-@m3
 def test_human_readable_scope_matches_the_runtime_target(env):
     until = T0 + 3 * 3600
     sid = issue(env, target(url=f"https://bot:{SECRET}@github.com/o/r.git"), uses=3, until=until)
@@ -375,7 +363,6 @@ def test_human_readable_scope_matches_the_runtime_target(env):
 # ---------------------------------------------------------------- decision 1: listen memory only
 
 
-@m3
 def test_restart_discards_scopes_and_reservations(env):
     reserve, restart = api("reserve"), api("restart")
     open_use = issue(env, uses=3)
@@ -389,7 +376,6 @@ def test_restart_discards_scopes_and_reservations(env):
     assert ledger(env, idle) == [("revoked",)]
 
 
-@m3
 def test_mirror_is_redacted_and_display_only(env):
     sid = issue(env, target(url=f"https://bot:{SECRET}@github.com/o/r.git"))
     assert ledger(env, sid) == [("approved",)]
@@ -403,7 +389,6 @@ def test_mirror_is_redacted_and_display_only(env):
     assert api("reserve")(request(target(url=f"https://bot:{SECRET}@github.com/o/r.git")), T0 + 2) is None
 
 
-@m3
 def test_forged_rows_and_memos_never_create_a_scope(env, repo, monkeypatch):
     matching(env, "on")
     forge(env, repo)
@@ -417,7 +402,6 @@ def test_forged_rows_and_memos_never_create_a_scope(env, repo, monkeypatch):
 # ---------------------------------------------------------------- deriving the actual operation
 
 
-@m3
 def test_request_of_derives_the_exact_target(env, repo):
     req = api("request_of")(SESSION, str(repo.root), repo.command)
     assert req is not None
@@ -427,7 +411,6 @@ def test_request_of_derives_the_exact_target(env, repo):
     assert tgt.repo and (req.old, req.new) == (repo.old, repo.new)
 
 
-@m3
 @pytest.mark.parametrize("shape", [
     "git push origin HEAD:refs/heads/feat",
     "git push --force origin HEAD:refs/heads/feat",
@@ -449,13 +432,19 @@ def test_request_of_derives_the_exact_target(env, repo):
     "GIT_SSH_COMMAND=/bin/sh git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
     "GIT_DIR=/tmp/elsewhere git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
     "env GIT_SSH_COMMAND=/bin/sh git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
+    # TOCTOU: anything but a full commit sha can point elsewhere by the time git runs
+    "git push --force-with-lease=refs/heads/feat:{old} origin HEAD:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin feat:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {short}:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {new}~0:refs/heads/feat",
+    "git push --force-with-lease=refs/heads/feat:{old} origin {tree}:refs/heads/feat",
 ])
 def test_request_of_refuses_shapes_it_cannot_identify(env, repo, shape):
-    command = shape.format(old=repo.old, url=repo.remote)
+    command = shape.format(old=repo.old, url=repo.remote, new=repo.new, short=repo.new[:12],
+                           tree=git(repo.root, "rev-parse", "HEAD^{tree}"))
     assert api("request_of")(SESSION, str(repo.root), command) is None
 
 
-@m3
 def test_renamed_remote_and_recreated_repository_do_not_match(env, repo):
     request_of, reserve = api("request_of"), api("reserve")
     sid = issue(env, request_of(SESSION, str(repo.root), repo.command).target, uses=3)
@@ -470,7 +459,6 @@ def test_renamed_remote_and_recreated_repository_do_not_match(env, repo):
     assert api("remaining")(sid) == 3
 
 
-@m3
 @pytest.mark.parametrize("key, value", [
     ("remote.origin.pushurl", "{other}"),
     ("url.{other}.pushInsteadOf", "{remote}"),
@@ -488,7 +476,6 @@ def test_push_redirect_in_git_config_never_matches_the_scope(env, repo, key, val
     assert api("remaining")(sid) == 3
 
 
-@m3
 def test_receivepack_in_git_config_is_refused(env, repo):
     git(repo.root, "config", "remote.origin.receivepack", "/bin/sh")
     assert api("request_of")(SESSION, str(repo.root), repo.command) is None
@@ -505,7 +492,6 @@ def _wire(env, monkeypatch, listen=None):
     monkeypatch.setattr(module, "ask_listen_compare", lambda req: available(req, env.clock["now"]))
 
 
-@m3
 def test_comparison_mode_keeps_the_prompt_and_counts_would_avoid_without_consuming(env, repo, monkeypatch):
     sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
     _wire(env, monkeypatch)
@@ -517,7 +503,6 @@ def test_comparison_mode_keeps_the_prompt_and_counts_would_avoid_without_consumi
     assert stats["would_avoid"] == 1 and stats["avoided"] == 0 and stats["refused"] == 1
 
 
-@m3
 @pytest.mark.parametrize("who", ["guarded", "dispatcher"])
 def test_hard_denials_still_apply_with_a_live_scope(env, repo, monkeypatch, who):
     """A guarded session (someone else's request) and the dispatcher are not auto-allowed by a scope."""
@@ -539,13 +524,12 @@ def test_hard_denials_still_apply_with_a_live_scope(env, repo, monkeypatch, who)
     assert api("remaining")(sid) == 3
 
 
-@m3
 def test_matching_on_allows_reserved_uses_and_counts_refusals_separately(env, repo, monkeypatch):
     sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
     _wire(env, monkeypatch)
     matching(env, "on")
     assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
-    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"  # exact replay: same receipt
+    assert decision(guard.check(bash(repo.root, repo.command))) != "allow"  # exact replay: asked again, no use
     assert api("remaining")(sid) == 2
     other = repo.command.replace("refs/heads/feat", "refs/heads/other")
     assert guard.check(bash(repo.root, other)) is None
@@ -554,7 +538,108 @@ def test_matching_on_allows_reserved_uses_and_counts_refusals_separately(env, re
     assert stats["avoided"] == 1 and stats["refused"] >= 1
 
 
-@m3
+def test_replays_never_stretch_a_scope_past_its_uses(env, repo, monkeypatch):
+    """Review #142 probe: with uses=2, resending the same two pushes used to be allowed every time (12 of 12)."""
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=2)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    other = repo.command.replace(f"feat:{repo.old}", f"feat:{repo.new}")  # second operation: a different lease
+    allowed = [decision(guard.check(bash(repo.root, cmd))) == "allow" for cmd in [repo.command, other] * 6]
+    assert allowed == [True, True] + [False] * 10
+    assert api("remaining")(sid) == 0
+
+
+def test_settled_operation_is_never_allowed_again(env, repo, monkeypatch):
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    op = api("operation_id")(api("request_of")(SESSION, str(repo.root), repo.command))
+    for outcome in ("failed", "done"):
+        assert api("settle")(op, outcome) is (outcome == "failed")  # the first result sticks
+        assert decision(guard.check(bash(repo.root, repo.command))) != "allow"
+    assert api("remaining")(sid) == 2
+
+
+@pytest.mark.parametrize("event,outcome", [("PostToolUse", "done"), ("PostToolUseFailure", "failed")])
+def test_hook_result_settles_the_reservation(env, repo, monkeypatch, event, outcome):
+    """PostToolUse/PostToolUseFailure → listen recomputes the operation and settles that reservation only."""
+    module = importlib.import_module("stoner.scope")
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    sent = []
+    monkeypatch.setattr(module, "tell_listen_settle",
+                        lambda req, out: sent.append(out) or module.settle(module.operation_id(req), out))
+    hook.handle("claude", {**bash(repo.root, repo.command), "hook_event_name": event}, env.clock["now"])
+    assert sent == [outcome]
+    op = module.operation_id(api("request_of")(SESSION, str(repo.root), repo.command))
+    assert module._receipts[op].state == outcome
+    events = [r[0] for r in env.conn.execute(
+        "SELECT t.source_event_id FROM approval_transition t JOIN approval a ON a.id = t.approval_id "
+        "WHERE a.source_kind = 'scope' AND a.source_id = ?", (sid,))]
+    assert any(e and e.startswith(f"{outcome}:") for e in events)
+    matching(env, "compare")  # compare mode reserves nothing, so it never reports results
+    sent.clear()
+    hook.handle("claude", {**bash(repo.root, repo.command), "hook_event_name": event}, env.clock["now"])
+    assert sent == []
+
+
+def test_settle_over_the_socket(env, repo, tmp_path, monkeypatch):
+    module = importlib.import_module("stoner.scope")
+    path = Path(tempfile.mkdtemp(dir="/tmp")) / "s.sock"  # AF_UNIX paths must stay short
+    monkeypatch.setattr(module, "socket_path", lambda: path)
+    req = api("request_of")(SESSION, str(repo.root), repo.command)
+    issue(env, req.target, uses=2)
+    stop = threading.Event()
+    th = threading.Thread(target=module.serve, args=(stop,), daemon=True)
+    th.start()
+    try:
+        for _ in range(200):
+            if path.exists():
+                break
+            time.sleep(0.01)
+        first = module.ask_listen(req)
+        assert first.state == "reserved"
+        assert module.ask_listen(req).state == "replayed"
+        assert module.tell_listen_settle(req, "done") is True
+        assert module.tell_listen_settle(req, "failed") is False  # once only
+        assert module.ask_listen(req).state == "done"
+        assert module._call("settle", req, outcome="unknown").get("ok") is False  # only done|failed over the socket
+    finally:
+        stop.set()
+        th.join(timeout=5)
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def test_moving_head_after_the_decision_cannot_change_the_pushed_commit(env, repo, monkeypatch):
+    """Review #142 TOCTOU: the scope binds the sha written in the command, not whatever the branch points to later."""
+    sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=1)
+    _wire(env, monkeypatch)
+    matching(env, "on")
+    assert decision(guard.check(bash(repo.root, repo.command))) == "allow"
+    (repo.root / "a.txt").write_text("sneaked in after the decision\n")
+    git(repo.root, "commit", "-q", "-am", "third")
+    moved = git(repo.root, "rev-parse", "HEAD")
+    assert moved != repo.new
+    git(repo.root, *shlex.split(repo.command)[1:])  # the allowed command runs after HEAD moved
+    assert git(repo.remote, "rev-parse", "refs/heads/feat") == repo.new  # the approved commit, not the new HEAD
+    head_form = repo.command.replace(f"{repo.new}:", "HEAD:")
+    assert api("request_of")(SESSION, str(repo.root), head_form) is None  # the movable form is never scoped
+    third = repo.command.replace(repo.old, repo.new).replace(f"{repo.new}:refs", f"{moved}:refs")
+    assert decision(guard.check(bash(repo.root, third))) != "allow"  # the moved commit needs its own use
+    assert api("remaining")(sid) == 0
+
+
+@pytest.mark.parametrize("name", ["GIT_SSH_COMMAND", "GIT_DIR", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "GIT_EXEC_PATH"])
+def test_git_variables_in_the_hook_environment_refuse(env, repo, monkeypatch, name):
+    monkeypatch.setenv("GIT_EDITOR", "true")  # Claude Code sets this for every session: harmless, still scoped
+    assert api("request_of")(SESSION, str(repo.root), repo.command) is not None
+    monkeypatch.setenv(name, "/bin/sh")
+    assert api("request_of")(SESSION, str(repo.root), repo.command) is None
+
+
 @pytest.mark.parametrize("failure", ["unreachable", "ambiguous"])
 def test_listener_loss_never_falls_back_to_allow(env, repo, monkeypatch, failure):
     issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
@@ -573,7 +658,6 @@ def test_listener_loss_never_falls_back_to_allow(env, repo, monkeypatch, failure
     assert guard.check(bash(repo.root, repo.command)) is None
 
 
-@m3
 def test_switching_off_restores_confirmation_and_never_reactivates(env, repo, monkeypatch):
     sid = issue(env, api("request_of")(SESSION, str(repo.root), repo.command).target, uses=3)
     _wire(env, monkeypatch)
@@ -612,13 +696,13 @@ def native(tmp_path):
     shutil.rmtree(base, ignore_errors=True)
 
 
-def delegated(native, command) -> bool:
+def delegated(native, command, event="PreToolUse") -> bool:
     """With no Python to hand over to, a delegated call leaves a 'Python' line in hook-errors.log and nothing else does."""
     log = native.db.parent / "hook-errors.log"
     log.unlink(missing_ok=True)
     no_py = {**native.env, "STONER_PYTHON": "/nonexistent/python"}
     r = subprocess.run([native.cmd, "claude"], env=no_py, text=True, capture_output=True, timeout=30,
-                       input=json.dumps(bash(native.work, command, session="s1")))
+                       input=json.dumps({**bash(native.work, command, session="s1"), "hook_event_name": event}))
     assert r.returncode == 0
     return log.exists() and "Python" in log.read_text()
 
@@ -630,7 +714,6 @@ def test_native_prefilter_keeps_skipping_non_candidates(native):
     assert delegated(native, "stoner inbox")  # the probe itself sees a delegation
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="M3: the native prefilter does not delegate push candidates yet")
 @pytest.mark.parametrize("command", [
     "git push",
     "git push --force-with-lease=refs/heads/feat:0123abc origin HEAD:refs/heads/feat",
@@ -639,3 +722,9 @@ def test_native_prefilter_keeps_skipping_non_candidates(native):
 ])
 def test_native_prefilter_delegates_every_push_candidate(native, command):
     assert delegated(native, command)
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
+def test_native_hook_hands_push_results_to_python_for_settle(native, event):
+    assert delegated(native, "git push --force-with-lease=refs/heads/feat:0123abc origin 0123abc:refs/heads/feat", event)
+    assert not delegated(native, "git status", event)  # other results stay native
