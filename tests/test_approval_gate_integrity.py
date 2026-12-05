@@ -2,12 +2,16 @@
 
 All writes use temporary stores and fake channels (conftest isolation plus the userrun/S9 fixtures).
 """
+import os
+import subprocess
+import sys
 import time
 
 import pytest
 
-from stoner import approval, store, userrun
+from stoner import approval, codex_telegram, store, userrun
 from tests.test_approval_read_model import NOW, WORKER, add_run, rerun_migration
+from tests.test_codex_approval_producer import Harness
 from tests import test_operation_request as s9
 from tests.test_operation_request import env as operation_env  # noqa: F401 (isolated S9 fixture)
 from tests.test_userrun import T0, env, quiet, register, script  # noqa: F401
@@ -102,3 +106,75 @@ def test_a_source_without_a_catch_up_is_not_measured_and_cannot_switch(monkeypat
 
 def test_every_gated_source_has_a_catch_up():
     assert set(approval.CATCH_UP_KINDS) == set(approval.KINDS)
+
+
+# ---------- #143 review: Mac sleep (monotonic stops, wall time runs on) ----------
+
+def codex_offer(source_id, expires):
+    return {"source_kind": "codex", "source_id": source_id, "state": "presented", "event_id": f"{source_id}#offer",
+            "created_at": expires - codex_telegram.TTL, "expires_at": expires, "subject": "command",
+            "at": expires - codex_telegram.TTL}
+
+
+def dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+def test_producer_expires_its_card_on_the_wall_deadline_after_sleep():
+    """macOS stops the monotonic clock while asleep. The card must still close at the ledger's wall-clock deadline,
+    from the producer itself (refusal to Codex + its own 'expired' event), and the wait must wake to notice."""
+    h = Harness()
+    wall = [10_000.0]
+    h.app.wall = lambda: wall[0]
+    h.offer()
+    (offer,) = h.events
+    assert offer["expires_at"] == wall[0] + codex_telegram.TTL  # the card and the ledger share one wall deadline
+    assert h.app.next_deadline() <= h.clock[0] + codex_telegram.WALL_POLL
+    wall[0] += codex_telegram.TTL + 3600  # an hour asleep; the monotonic clock (h.clock) did not move
+    assert not h.app.click(h.bot.callback())
+    h.app.expire()
+    assert h.states() == ["presented", "expired"]
+    assert h.sent[-1] == {"id": 0, "result": {"decision": "decline"}}
+    assert h.app.pending == {}
+
+
+def test_reconcile_never_closes_a_card_its_live_producer_still_holds(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    try:
+        with conn:
+            approval.register_producer(conn, "live1", os.getpid())
+            approval.register_producer(conn, "gone1", dead_pid())
+            approval.record(conn, codex_offer("live1:t:u:0", NOW - 3600))
+            approval.record(conn, codex_offer("gone1:t:u:0", NOW - 3600))
+            approval.reconcile(conn, NOW)
+        states = {i["source_id"]: i["state"] for i in approval.items(conn)}
+        assert states == {"live1:t:u:0": "presented", "gone1:t:u:0": "expired"}
+        assert caught(conn, "codex") == [("gone1:t:u:0", "expired")]
+        assert approval.producer_alive(conn, "live1") and not approval.producer_alive(conn, "gone1")
+        with conn:
+            approval.unregister_producer(conn, "live1")  # a producer that exits closes its own cards first
+            approval.reconcile(conn, NOW)
+        assert {i["source_id"]: i["state"] for i in approval.items(conn)}["live1:t:u:0"] == "expired"
+    finally:
+        conn.close()
+
+
+def test_a_later_import_uses_the_same_grace_and_liveness_for_codex(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    conn = store.connect()
+    with conn:
+        approval.register_producer(conn, "live2", os.getpid())
+        approval.record(conn, codex_offer("fresh:t:u:0", NOW - 10))  # just past its deadline: inside the grace
+        approval.record(conn, codex_offer("live2:t:u:0", NOW - 3600))  # its producer is still running
+        approval.record(conn, codex_offer("orphan:t:u:0", NOW - 3600))  # nobody holds it
+    conn.close()
+    conn = rerun_migration(store.connect())
+    try:
+        states = {i["source_id"]: i["state"] for i in approval.items(conn)}
+        assert states == {"fresh:t:u:0": "presented", "live2:t:u:0": "presented", "orphan:t:u:0": "expired"}
+        assert caught(conn, "codex") == [("orphan:t:u:0", "expired")]
+    finally:
+        conn.close()
