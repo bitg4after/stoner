@@ -13,6 +13,8 @@ import pytest
 from stoner import approval, cli, remote, store, tasks, userrun
 from tests.test_approval_read_model import NOW, WORKER, add_remote, add_run, transitions
 from tests.test_codex_approval_producer import produced
+from tests import test_operation_request as s9
+from tests.test_operation_request import env as operation_env  # noqa: F401 (isolated S9 fixture)
 from tests.test_userrun import (
     OTHER, T0, _fresh_listen, announce, batch_card, batch_flush, benv, env, members_checked,  # noqa: F401
     press, quiet, ran, register, row, script, type_code,
@@ -221,7 +223,7 @@ def test_batch_preview_preserves_each_deadline_and_rechecks_expired_member(benv,
 @m2c
 @pytest.mark.parametrize("state", approval.STATES)
 def test_s9_native_id_state_and_deadline_survive_repeated_projection(mixed, command, state):
-    inbox(command)  # M2c first; #130 supplies the real operation_request table.
+    inbox(command)  # Verify the new interface before seeding the native S9 source.
     with mixed:
         mixed.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest,"
                       " created_at, expires_at, state) VALUES ('shared','attachment',?,'report','telegram:test','abc',?,?,?)",
@@ -283,3 +285,25 @@ def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command
     _, reply = type_code(env, code, now=T0 + 2)
     assert reply.run is None and ran(env) == 0
     assert row(env, rid)["state"] not in ("requested", "announced")
+
+
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_s9_display_cannot_extend_or_consume_a_live_source_card(operation_env, mode, command, monkeypatch):  # noqa: F811
+    e = operation_env
+    s9.refuse_attach(e, monkeypatch)
+    source = s9.only(e)
+    deadline = source["created_at"] + 600
+    assert source["expires_at"] == deadline
+    s9.cycle(e, source["created_at"] + 1)
+    if mode == "ledger":
+        # The inbox switch is an operator action after the worker has requested the attachment.
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        switch(command, "operation")
+        for _ in range(2):
+            rows = [i for i in inbox(command)["items"]
+                    if (i["source_kind"], i["source_id"]) == ("operation", source["id"])]
+            assert [(i["state"], i["expires_at"]) for i in rows] == [("presented", deadline)]
+    assert s9.only(e)["state"] == "presented" and s9.delivered(e) == []
+    s9.type_in(e, s9.group(1, s9.code_of(e)), deadline)
+    s9.cycle(e, deadline + 1)
+    assert s9.only(e)["state"] == "expired" and s9.delivered(e) == []
