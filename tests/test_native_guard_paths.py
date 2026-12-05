@@ -178,3 +178,37 @@ def test_plain_calls_stay_in_rust(command, native_dir, box):
     incidents = tmp / "h/app/data/incidents.jsonl"
     assert not incidents.exists(), incidents.read_text()
     assert not (tmp / "h/app/data/hook-errors.log").exists()
+
+
+def _timed(cmd: list[str], env: dict, payload: dict) -> tuple[str | None, float]:
+    import time
+    started = time.monotonic()
+    out = run_hook(cmd, env, payload)
+    return decision(out), time.monotonic() - started
+
+
+def test_huge_or_slow_commands_ask_before_hook_timeout(native_dir, box):
+    """#156 재리뷰: 경로 판정(realpath)에는 3초 마감이 안 걸려, 40단 경로 낱말 ×5000 을 셸 문자열에 넣으면 16초, 바깥
+    12,000개도 6.4초 → hook timeout(5초)에 걸리면 Claude Code 가 그대로 실행. 두 hook 모두 5초 안에 확인으로 끝나야 함."""
+    tmp, work, env = box
+    deep = "./" + "/".join(["a"] * 40)
+    (work / deep).mkdir(parents=True)
+    db = "../h/app/data/db.sqlite"
+    for command in ["bash -c 'cat " + " ".join(f"{deep}/x{i}" for i in range(5000)) + f" {db}'",
+                    "cat " + " ".join(f"{deep}/x{i}" for i in range(12000)) + f" {db}"]:
+        payload = bash(command, work)
+        py, py_s = _timed([PY, "-m", "stoner.entry", "hook"], env, payload)
+        rs, rs_s = _timed([str(native_dir / "stoner-hook")], env, payload)
+        assert (py, rs) == ("ask", "ask"), command[:60]
+        assert py_s < 5 and rs_s < 5, (command[:60], py_s, rs_s)
+
+
+def test_native_hook_asks_when_python_hangs(native_dir, box):
+    """Rust hook 이 넘긴 판정을 Python 이 제때 못 끝내면(멈춤·느림) 기다리다 hook timeout 으로 통과되지 않고 확인."""
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)  # Rust 는 셸 문자열을 Python 에 넘김
+    rs, rs_s = _timed([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)

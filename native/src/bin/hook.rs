@@ -1747,6 +1747,19 @@ mod tests {
     }
 
     #[test]
+    fn huge_commands_are_handed_to_python() {
+        // guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES (heredoc 본문 뺌): 넘으면 분석하지 않고 넘김 → Python 이 바로 확인
+        assert_eq!((MAX_COMMAND_WORDS, MAX_COMMAND_BYTES), (10_000, 200_000));
+        let many: String = (0..=MAX_COMMAND_WORDS).map(|i| format!("d/{i} ")).collect();
+        assert!(too_large(&format!("cat {many}")));
+        assert!(too_large(&format!("echo {}", "x".repeat(MAX_COMMAND_BYTES + 1))));
+        assert!(!too_large(&format!("cat > o <<'EOF'\n{}\nEOF", "w x/y ".repeat(MAX_COMMAND_WORDS))));
+        assert!(!too_large("cat a b c"));
+        // 판정 하나의 hook 전체 마감 (넘긴 Python 을 기다리는 한도 포함): hook timeout 5초 안
+        assert!(HOOK_DEADLINE < std::time::Duration::from_secs(5) && OWN_WORK_LIMIT < HOOK_DEADLINE);
+    }
+
+    #[test]
     fn nested_shell_strings_are_handed_to_python() {
         // 셸 문자열 안 명령은 Python 이 셸 명령으로 다시 판정 (guard._nested_scripts) → Rust 는 넘김
         for c in ["bash -c 'cat x'", "sh -c \"cat x\"", "/bin/zsh -c 'ls'", "ksh -c x", "dash -c x", "bash -lc 'ls'",
