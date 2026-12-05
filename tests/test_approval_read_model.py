@@ -546,21 +546,21 @@ def test_failing_shadow_write_does_not_stop_flush_or_its_clean_up(ledger, monkey
 
 
 def test_missed_dual_write_stays_visible_after_flush(ledger, monkeypatch, capsys):
-    """flush catches up only the rows of its own pass, and marks what it had to fill as 'sync': a write the
-    dual-write missed is reported (caught_by_sync), never silently absorbed. A miss outside the pass stays a mismatch."""
+    """flush catches up every kept permission row and marks what it had to fill as 'sync': a write the dual-write
+    missed is reported (caught_by_sync), never silently absorbed, whether flush made it (tok-sent) or a decision
+    path outside the pass did (tok-yes, M2c: such a miss must raise the missing-event rate, not linger as drift)."""
     from stoner import approval
     with ledger:
         approval.sync(ledger, NOW, origin="import")
     monkeypatch.setattr(remote, "_ledger", lambda *a, **k: None)  # a legacy write path without its dual-write
     with ledger:
         ledger.execute("UPDATE remote_ask SET state = 'cancelled' WHERE token = 'tok-sent'")  # flush turns it stale
-        ledger.execute("UPDATE remote_ask SET answer = 'n' WHERE token = 'tok-yes'")  # not part of any flush pass
+        ledger.execute("UPDATE remote_ask SET answer = 'n' WHERE token = 'tok-yes'")  # a decision outside flush
     remote.flush(ledger, _ButtonChannel(), NOW, None)
     out = approvals_cli(monkeypatch, capsys)
-    assert [(c["source_kind"], c["source_id"], c["state"]) for c in out["caught_by_sync"]] == [
-        ("remote", "tok-sent", "execution-unknown")]
-    assert [(m["source_id"], m["ledger_state"], m["source_state"]) for m in out["mismatches"]] == [
-        ("tok-yes", "approved", "declined")]
+    assert sorted((c["source_kind"], c["source_id"], c["state"]) for c in out["caught_by_sync"]) == [
+        ("remote", "tok-sent", "execution-unknown"), ("remote", "tok-yes", "declined")]
+    assert out["mismatches"] == []
 
 
 def test_retention_exception_covers_only_closed_items(ledger):
