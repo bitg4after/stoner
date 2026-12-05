@@ -877,18 +877,200 @@ fn fnmatch_regex(pat: &str) -> Option<regex::Regex> {
     regex::Regex::new(&re).ok()
 }
 
-/// glob.glob(cwd 기준) 처럼 펼친 절대 경로들: `*?[` 가 든 조각은 폴더 목록에서 맞는 이름(숨김은 조각이 `.` 으로
-/// 시작할 때만), 다른 조각은 그대로 붙임 (마지막 조각만 있는지 봄 — Python 보다 넓게 펼칠 뿐). 이름만 읽음.
-/// 펼친 것이 cap 을 넘거나 조각을 정규식으로 못 옮기면 None
+/// `<<` 바로 뒤(j)의 끝 표시 낱말 (`-`·공백 건너뜀, 따옴표·`\` 는 벗김)과 그다음 자리. guard._heredoc_word 와 같음
+fn heredoc_word(c: &[char], mut j: usize) -> (String, usize) {
+    let n = c.len();
+    j += usize::from(j < n && c[j] == '-');
+    while j < n && (c[j] == ' ' || c[j] == '\t') {
+        j += 1;
+    }
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    while j < n {
+        let ch = c[j];
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => word.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '\\' && j + 1 < n => {
+                j += 1;
+                word.push(c[j]);
+            }
+            None if matches!(ch, ' ' | '\t' | ';' | '&' | '|' | '<' | '>' | '(' | ')') => break,
+            None => word.push(ch),
+        }
+        j += 1;
+    }
+    (word, j)
+}
+
+/// heredoc 본문 줄을 뺀 글 (guard._strip_heredocs 와 같음 — 같아야 zsh 문법 판정이 같음). 셸 토큰으로 읽음:
+/// 따옴표 안(여러 줄로 이어짐)·`$((…))`·`((…))` 산술·`#` 주석 뒤의 `<<` 와 `<<<` 는 heredoc 이 아님.
+/// 끝 표시 줄이 없으면 빼지 않음
+fn strip_heredocs(command: &str) -> String {
+    let lines: Vec<&str> = command.split('\n').collect();
+    let mut out: Vec<&str> = Vec::new();
+    let (mut sq, mut dq, mut arith) = (false, false, 0usize);
+    let mut k = 0;
+    while k < lines.len() {
+        let line = lines[k];
+        out.push(line);
+        k += 1;
+        let c: Vec<char> = line.chars().collect();
+        let n = c.len();
+        let at = |i: usize, s: &str| s.chars().enumerate().all(|(o, x)| c.get(i + o) == Some(&x));
+        let mut delims = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let ch = c[i];
+            if sq {
+                sq = ch != '\'';
+            } else if ch == '\\' {
+                i += 1;
+            } else if dq {
+                dq = ch != '"';
+            } else if arith > 0 {
+                if at(i, "((") {
+                    arith += 1;
+                    i += 1;
+                } else if at(i, "))") {
+                    arith -= 1;
+                    i += 1;
+                }
+            } else if ch == '\'' || ch == '"' {
+                sq = ch == '\'';
+                dq = ch == '"';
+            } else if at(i, "((") {
+                arith = 1;
+                i += 1;
+            } else if ch == '#' && (i == 0 || matches!(c[i - 1], ' ' | '\t' | ';' | '&' | '|' | '(')) {
+                break;
+            } else if at(i, "<<<") {
+                i += 2;
+            } else if at(i, "<<") {
+                let (d, j) = heredoc_word(&c, i + 2);
+                if !d.is_empty() {
+                    delims.push(d);
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        for d in delims {
+            match (k..lines.len()).find(|&m| lines[m].trim() == d) {
+                Some(end) => k = end + 1,
+                None => break,
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// guard._glob_options 처럼 명령(heredoc 본문 뺌)에 glob 옵션을 바꾸는 명령(setopt·unsetopt·emulate·shopt·set -o)이
+/// 있는지 — Python 은 옵션 이름까지 보지만 Rust 는 명령만 보여도 넘김 (더 넘길 뿐)
+fn glob_options(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let text = strip_heredocs(command);
+    ["setopt", "emulate", "shopt", "set"].iter().any(|k| text.contains(k))
+        && lazy(&RE, r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?:[\s;&|)]|$)").is_match(&text)
+}
+
+/// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
+/// 읽는 대괄호 속 `[.`·`[=` 가 heredoc 본문 밖에 있으면 true → Rust 는 풀지 않고 Python 에 넘김
+fn zsh_only(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let text = strip_heredocs(command);
+    (text.contains('(') || text.contains('<') || text.contains('['))
+        && lazy(&RE, r"(?:^|[^$])\([^()/\s\x1c-\x1f]*\)|<[0-9]*-[0-9]*>|\[[.=]").is_match(&text)
+}
+
+/// 한 호출의 모든 `**` 낱말이 함께 보는 폴더 수 상한 (guard.MAX_GLOB_DIRS 와 같게, 넘으면 Python 에 넘김)
+const MAX_GLOB_DIRS: usize = 20_000;
+
+/// zsh `**/`·`***/` 가 보는 폴더들 (guard._Walk 와 같음): 폴더마다 아래 폴더 목록을 한 번만 읽고, 모든 낱말이 본
+/// 폴더 수를 budget 에서 뺌
+struct Walk {
+    budget: usize,
+    children: std::collections::HashMap<(String, bool), Vec<String>>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl Walk {
+    fn new(budget: usize) -> Self {
+        Walk {
+            budget,
+            children: Default::default(),
+            #[cfg(test)]
+            reads: 0,
+        }
+    }
+
+    /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES,
+    /// 모든 낱말이 본 폴더가 budget 을 넘으면 None
+    fn subdirs(&mut self, dirs: &[String], follow: bool) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut todo: Vec<String> = dirs.to_vec();
+        while let Some(d) = todo.pop() {
+            let key = (d.clone(), follow);
+            if !self.children.contains_key(&key) {
+                #[cfg(test)]
+                {
+                    self.reads += 1;
+                }
+                let mut kids = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(if d.is_empty() { "/" } else { &d }) {
+                    for e in entries.flatten() {
+                        let name = e.file_name();
+                        let name = name.to_str()?; // UTF-8 아닌 이름: Python 에 넘김
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        let path = format!("{d}/{name}");
+                        let is_dir = match e.file_type() {
+                            Ok(t) if t.is_dir() => true,
+                            Ok(t) if follow && t.is_symlink() => std::fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+                            _ => false,
+                        };
+                        if is_dir {
+                            kids.push(path);
+                        }
+                    }
+                }
+                self.children.insert(key.clone(), kids);
+            }
+            todo.extend(self.children[&key].iter().cloned());
+            out.push(d);
+            if out.len() > MAX_GLOB_MATCHES || out.len() > self.budget {
+                return None;
+            }
+        }
+        self.budget -= out.len();
+        Some(out)
+    }
+}
+
 /// 폴더 → 그 안의 이름들 (한 hook 호출 안에서 같은 폴더를 다시 읽지 않게, guard._glob_expand 의 listing)
 type Listing = std::collections::HashMap<String, Vec<String>>;
 
-fn glob_expand(pattern: &str, cwd: &str, cap: usize, listing: &mut Listing) -> Option<Vec<String>> {
+/// glob.glob(cwd 기준) 처럼 펼친 절대 경로들: `*?[` 가 든 조각은 폴더 목록에서 맞는 이름(숨김은 조각이 `.` 으로
+/// 시작할 때만), 다른 조각은 그대로 붙임 (마지막 조각만 있는지 봄 — Python 보다 넓게 펼칠 뿐). 마지막이 아닌
+/// `**`·`***` 조각은 zsh 처럼 여러 단계(subdirs). 이름만 읽음. 펼친 것이 cap 을 넘거나 조각을 정규식으로 못 옮기면 None
+fn glob_expand(pattern: &str, cwd: &str, cap: usize, listing: &mut Listing, walk: &mut Walk) -> Option<Vec<String>> {
     let mut cur: Vec<String> = vec![if pattern.starts_with('/') { String::new() } else { cwd.to_string() }];
     let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
     for (n, comp) in comps.iter().enumerate() {
         let last = n + 1 == comps.len();
         let mut next = Vec::new();
+        if *comp == "**" || *comp == "***" {
+            // 마지막 조각이면(`**/`·`**`) 그 폴더들과 `*` 에 맞는 것 모두 (guard._glob_expand 와 같음)
+            next = walk.subdirs(&cur, *comp == "***")?;
+            if !last {
+                cur = next;
+                continue;
+            }
+        }
         if comp.contains(['*', '?', '[']) {
             let re = fnmatch_regex(comp)?;
             for dir in &cur {
@@ -984,15 +1166,19 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
+            if zsh_only(c) || glob_options(c) {
+                return None;
+            }
             let (mut paths, bare, globs) = command_words(c)?;
             paths.extend(bare.into_iter().filter(|w| std::fs::symlink_metadata(format!("{cwd}/{w}")).is_ok()));
             // glob 낱말은 cwd 에서 펼친 것도 (guard._glob_words, 모두 합쳐 MAX_GLOB_MATCHES 넘으면 넘김)
             let home = py::home();
             let mut matched = 0;
             let mut listing = Listing::new();
+            let mut walk = Walk::new(MAX_GLOB_DIRS);
             for g in globs {
                 let g = py::expanduser(&bash_glob(&g).replace("${HOME}", &home).replace("$HOME", &home));
-                let found = glob_expand(&g, cwd, MAX_GLOB_MATCHES - matched, &mut listing)?;
+                let found = glob_expand(&g, cwd, MAX_GLOB_MATCHES - matched, &mut listing, &mut walk)?;
                 matched += found.len();
                 paths.extend(found);
             }
@@ -1415,8 +1601,9 @@ mod tests {
             std::fs::write(tmp.join(f), "x").unwrap();
         }
         let cwd = format!("{}/w", tmp.to_string_lossy());
+        let w = || Walk::new(MAX_GLOB_DIRS);
         let got = |p: &str| {
-            let mut v: Vec<String> = glob_expand(p, &cwd, 100, &mut Listing::new()).unwrap();
+            let mut v: Vec<String> = glob_expand(p, &cwd, 100, &mut Listing::new(), &mut w()).unwrap();
             v.sort();
             v
         };
@@ -1425,13 +1612,75 @@ mod tests {
         assert_eq!(got(".h*"), vec![format!("{cwd}/.hid")]);
         assert_eq!(got("../h/ap*/d?ta/db.*"), vec![format!("{cwd}/../h/app/data/db.sqlite")]);
         assert!(got("zz*").is_empty());
-        assert_eq!(glob_expand("*", &cwd, 1, &mut Listing::new()), None); // 상한을 넘으면 None (Python 에 넘김)
+        assert_eq!(glob_expand("*", &cwd, 1, &mut Listing::new(), &mut w()), None); // 상한을 넘으면 None (Python 에 넘김)
         // 폴더 목록은 한 번만 읽음: 읽은 뒤 생긴 파일은 같은 listing 으로는 안 보임
         let mut listing = Listing::new();
-        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing), Some(vec![]));
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing, &mut w()), Some(vec![]));
         std::fs::write(tmp.join("w/new"), "x").unwrap();
-        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing), Some(vec![]));
-        assert_eq!(glob_expand("n*", &cwd, 100, &mut Listing::new()), Some(vec![format!("{cwd}/new")]));
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut listing, &mut w()), Some(vec![]));
+        assert_eq!(glob_expand("n*", &cwd, 100, &mut Listing::new(), &mut w()), Some(vec![format!("{cwd}/new")]));
+        // zsh `**`·`***` 조각은 여러 단계 (0단계 포함, 숨김 폴더는 안 들어감). 훑는 폴더가 cap 을 넘으면 None
+        std::fs::create_dir_all(tmp.join("w/s/deep")).unwrap();
+        std::fs::create_dir_all(tmp.join("w/.git/x")).unwrap();
+        std::fs::write(tmp.join("w/s/deep/y"), "x").unwrap();
+        std::fs::write(tmp.join("w/.git/x/y"), "x").unwrap();
+        assert_eq!(got("**/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("***/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("s/**/y"), vec![format!("{cwd}/s/deep/y")]);
+        assert_eq!(got("**/rl"), vec![format!("{cwd}/rl")]);
+        // 마지막 조각 `**` 는 아래 폴더들과 `*` 에 맞는 것 모두
+        assert!(got("**").contains(&format!("{cwd}/s/deep")) && got("**").contains(&format!("{cwd}/rl")));
+        assert_eq!(glob_expand("**/z", &cwd, 100, &mut Listing::new(), &mut Walk::new(1)), None);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn zsh_only_syntax_is_handed_to_python() {
+        // guard._zsh_words 가 넓게 펼치는 모양: 묶음 고르기·숫자 범위·대괄호 안 `[.`·`[=` → Rust 는 풀지 않고 넘김
+        for c in ["cat (r|x)l", "cat r<->", "cat r<1-20>", "cat<r<->", "cat [r[:alpha:][.x.]l", "cat [r[=x=]l",
+                  "cat (x)l", "cat ../h/(app|x)/db"] {
+            assert!(zsh_only(c), "{c}");
+        }
+        // `$(…)` 는 명령 치환이라 glob 묶음이 아님
+        for c in ["cat r*", "cat **/y", "cat [[:alpha:]]l", "ls | head", "(cd x && ls)", "echo a<b", "cat <in >out",
+                  "echo $(pwd)", "echo $(ls|head)"] {
+            assert!(!zsh_only(c), "{c}");
+        }
+        // heredoc 이 아닌 `<<`(산술·따옴표·주석) 뒤 줄도 봄, 끝 표시가 없는 heredoc 은 빼지 않음 (#150 리뷰)
+        for c in ["echo $((1<<2))\ncat (r|x)l", "echo '<<A'\ncat (r|x)l", ": # <<A\ncat r<->", "echo \"a<<B\"\ncat (r|x)l",
+                  "(( y = 1<<3 ))\ncat r<->", "cat <<EOF\nno end\ncat (r|x)l", "cat <<EOF\nx\nEOF\ncat (r|x)l"] {
+            assert!(zsh_only(c), "{c:?}");
+        }
+        for c in ["cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o\n\tsee (r|x)l\n\tEND",
+                  "cat <<\\E\n(r|x)l\nE"] {
+            assert!(!zsh_only(c), "{c:?}");
+        }
+        // 명령 안에서 glob 옵션을 바꾸면 넘김 (guard._glob_options)
+        for c in ["setopt globdots; cat **/h", "unsetopt caseglob; cat R*", "emulate ksh; cat x", "shopt -s extglob",
+                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l"] {
+            assert!(glob_options(c), "{c:?}");
+        }
+        for c in ["cat setopt.txt", "git status", "echo emulated"] {
+            assert!(!glob_options(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn recursive_globs_share_one_walk_and_budget() {
+        let tmp = std::env::temp_dir().join(format!("hook-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for i in 0..10 {
+            std::fs::create_dir_all(tmp.join(format!("w/t/d{i}"))).unwrap();
+        }
+        let cwd = [format!("{}/w", tmp.to_string_lossy())];
+        let mut walk = Walk::new(100);
+        assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12)); // w, t, d0..d9
+        let reads = walk.reads;
+        assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12));
+        assert_eq!(walk.reads, reads, "같은 트리를 다시 훑음");
+        let mut small = Walk::new(30);
+        assert!(small.subdirs(&cwd, false).is_some() && small.subdirs(&cwd, false).is_some());
+        assert_eq!(small.subdirs(&cwd, false), None); // 낱말 셋이 함께 본 폴더 36 > 30
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

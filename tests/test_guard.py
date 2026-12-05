@@ -1,5 +1,6 @@
 """다른 사람의 요청을 받은 세션의 도구 제한 (guard.py): 판정 규칙 · 표시 전파 · 요청자 답장 · hook 설치."""
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -401,6 +402,86 @@ def test_self_protect_expands_globs_in_cwd(monkeypatch, tmp_path):
         (work / f"f{i}").write_text("x")
     assert guard.self_protect("Bash", {"command": "cat f*"}, str(work))
     assert guard.self_protect("Bash", {"command": "cat f[01]"}, str(work)) is None
+
+
+def test_self_protect_expands_zsh_globs(monkeypatch, tmp_path):
+    """Claude Code 의 Bash 는 zsh: 묶음 고르기 `(r|x)l`·숫자 범위 `r<->`·여러 단계 `**/y`·`[.x.]` 를 글자로 읽는 대괄호도
+    데이터 폴더로 풀리면 확인 (#148 재리뷰). zsh 를 부르지 않고 넓게(`*` 로) 펼침. 데이터로 안 풀리면 그대로."""
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "h/app"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "h/app/data/db.sqlite"))
+    store.connect().close()
+    work = tmp_path / "work"
+    (work / "s/deep").mkdir(parents=True)
+    (work / ".git/x").mkdir(parents=True)
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "r12").symlink_to(store.db_path())
+    (work / "s/deep/y").symlink_to(store.db_path())
+    (work / ".git/x/h").symlink_to(store.db_path())
+    (work / "README").write_text("x")
+    for command in ["cat (r|x)l", "cat r(l|x)", "cat ((r|q)|x)l", "cat r<->", "cat r<1-20>", "cat<r<->", "cat **/y",
+                    "cat ***/y", "cat s/**/y", "cat **/deep/y", "cat [r[:alpha:][.x.]l", "cat [r[=x=]l",
+                    "cat ../h/(app|x)/data/db.sqlite", "echo ok; cat (rl|zz)"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat **/README", "cat **/z", "cat **/h",
+                    "ls **/y", "cat 'r(l|x)'x"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # `**` 로 훑는 폴더가 상한을 넘으면 다 못 봄 → 확인
+    monkeypatch.setattr(guard, "MAX_GLOB_MATCHES", 1)
+    assert guard.self_protect("Bash", {"command": "cat **/z"}, str(work))
+
+
+def _zsh_box(monkeypatch, tmp_path):
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "h/app"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "h/app/data/db.sqlite"))
+    store.connect().close()
+    work = tmp_path / "work"
+    (work / "s/deep").mkdir(parents=True)
+    (work / ".git/x").mkdir(parents=True)
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "r12").symlink_to(store.db_path())
+    (work / "s/deep/y").symlink_to(store.db_path())
+    (work / ".git/x/h").symlink_to(store.db_path())
+    (work / "README").write_text("x")
+    return work
+
+
+def test_self_protect_zsh_quotes_heredoc_tokens_and_glob_options(monkeypatch, tmp_path):
+    """#150 리뷰: 따옴표·`\\` 가 섞인 묶음, heredoc 이 아닌 `<<`(산술·따옴표·주석·끝 표시 없음) 뒤 줄, 명령 안에서 켠
+    glob 옵션(extendedglob·globdots·kshglob·nocaseglob — glob 낱말은 무엇이든 맞는 것으로 보고 cwd 를 훑음)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in ['cat "r"(l|x)', "cat \\r(l|x)", "cat (r|x)'l'", "cat \"(r|x)\"l",
+                    "echo $((1<<2))\ncat (r|x)l", "x=$((8<<1))\ncat r(l|x)", "echo '<<A'\ncat (r|x)l",
+                    ": # <<A\ncat r<->", 'echo "a<<B"\ncat (r|x)l', "(( y = 1<<3 ))\ncat r<->",
+                    "cat <<EOF\nno end marker\ncat (r|x)l",
+                    "setopt globdots; cat **/h", "setopt extendedglob; cat rl##", "setopt extendedglob; cat ^zz",
+                    "setopt extendedglob; cat *~zz", "setopt kshglob; cat +(r)l", "setopt kshglob; cat !(zz)",
+                    "setopt nocaseglob; cat R*", "setopt EXTENDED_GLOB\ncat r#l", "setopt glob_dots; cat */x/h",
+                    "emulate ksh; cat !(zz)", "unsetopt caseglob; cat R*", "shopt -s nocaseglob; cat R*"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o\n\tsee (r|x)l\n\tEND",
+                    "cat <<EOF\ncat (r|x)l\nEOF\necho done", "setopt nullglob; echo hi", "setopt extendedglob; git status",
+                    "setopt | head"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # 진짜 heredoc 이 끝난 뒤 줄은 그대로 봄
+    assert guard.self_protect("Bash", {"command": "cat <<EOF\nx\nEOF\ncat (r|x)l"}, str(work))
+
+
+def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):
+    """`**` 낱말이 많아도 트리는 한 번만 훑고(낱말마다 다시 훑어 1,000개면 75초), 모든 `**` 낱말이 함께 보는 폴더 수가
+    MAX_GLOB_DIRS 를 넘으면 확인 (#150 리뷰)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for i in range(30):
+        (work / f"t/d{i}").mkdir(parents=True)
+    calls = []
+    real = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda p=".": calls.append(p) or real(p))
+    many = "cat " + " ".join(f"**/zz{i}" for i in range(50))
+    assert guard.self_protect("Bash", {"command": many}, str(work)) is None
+    assert len(calls) == len(set(calls)), "같은 폴더를 다시 훑음"
+    assert guard.MAX_GLOB_DIRS == 20_000
+    monkeypatch.setattr(guard, "MAX_GLOB_DIRS", 100)
+    assert guard.self_protect("Bash", {"command": many}, str(work))  # 35폴더 × 50낱말 > 100
+    assert guard.self_protect("Bash", {"command": "cat **/zz0"}, str(work)) is None
 
 # ---------- 우회 막기 (보안 #15) ----------
 
