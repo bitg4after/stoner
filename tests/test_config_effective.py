@@ -86,6 +86,79 @@ def test_unset_values_print_as_before(get):
     assert "승인됨" not in out and "승인 안 됨" not in out
 
 
+# ---------- #176 리뷰 2: 표시만으로 승인 기록을 바꾸지 않음 ----------
+
+def _rows(conn, *keys):
+    return {k: store.get_setting(conn, k, None) for k in keys}
+
+
+def test_viewing_does_not_run_the_approval_import(get):
+    """init_approvals 전(업그레이드 직후) DB: 보기만 해서는 초기화 표지·승인 해시를 쓰지 않음.
+    표시는 그 이전이 할 판정(기존 값은 승인)과 같음."""
+    _set("summarizer", "claude -p")
+    _set("capability_routing", "enforce")
+    keys = (store.APPROVAL_INIT, "summarizer_approved", "capability_routing_approved")
+    with store.connect() as conn:
+        before = _rows(conn, *keys)
+    assert before == dict.fromkeys(keys)
+    assert "claude -p (승인됨)" in get("summarizer")
+    assert "(승인 안 됨 → 실제 warn)" in get("capability_routing")
+    get(None)
+    with store.connect() as conn:
+        assert _rows(conn, *keys) == before
+
+
+# ---------- #176 리뷰 3: 다른 키에 달린 설정은 실제로 쓰이는지까지 ----------
+
+def test_ai_explain_needs_its_command(get):
+    _set(store.APPROVAL_INIT, "1")  # 승인 이전을 마친 DB (이전 전에는 기존 명령 값을 승인된 것으로 봄)
+    _set("run_ai_explain", "on", approve=True)
+    assert "(승인됨 → 실제 off: run_explain_command 없음)" in get("run_ai_explain")
+    _set("run_explain_command", "claude -p")  # 승인 안 됨
+    assert "(승인됨 → 실제 off: run_explain_command 승인 안 됨)" in get("run_ai_explain")
+    _set("run_explain_command", "claude -p", approve=True)  # 도구를 끄지 않은 claude 명령
+    assert "(승인됨 → 실제 off: run_explain_command 도구가 켜져 있음" in get("run_ai_explain")
+    _set("run_explain_command", 'claude -p --tools ""', approve=True)
+    assert get("run_ai_explain").split()[:3] == ["run_ai_explain", "on", "(승인됨)"]
+
+
+def test_run_enabled_needs_its_approved_settings(get):
+    _set("run_enabled", "on", approve=True)
+    assert "(승인됨 → 실제 off: run_chat 없음" in get("run_enabled")
+    for key in ("run_chat", "run_dirs", "run_allowed_users"):
+        _set(key, "telegram:1" if key == "run_chat" else "/w" if key == "run_dirs" else "1", approve=True)
+    assert get("run_enabled").split()[:3] == ["run_enabled", "on", "(승인됨)"]
+    _set("run_dirs", "/other")  # 바뀐 값은 승인 안 됨
+    assert "(승인됨 → 실제 off: run_dirs 승인 안 됨)" in get("run_enabled")
+
+
+@pytest.mark.parametrize("key, values", [
+    ("guard_evaluator", ["legacy", "table", "x"]), ("guard_exceptions", ["off", "on"]),
+    ("capability_routing", ["off", "warn", "enforce", "x"]), ("capability_routing_explicit", ["warn", "enforce"]),
+    ("scope_matching", ["compare", "on", "off", "x"]), ("assignment_failover", ["off", "on", "ON"]),
+    ("engine_contract_herdr_prompt", ["off", "on"]),
+])
+def test_view_matches_the_modules_own_decision(key, values):
+    """표시용 판정(쓰기 없음)이 각 모듈의 실제 판정과 같음 (초기화를 마친 DB에서 비교)."""
+    from stoner import guard, guard_exception, engine_capabilities, engine_contract, lease_failover, scope
+    real = {"guard_evaluator": guard.evaluator,
+            "guard_exceptions": lambda c: "on" if guard_exception.enabled(c) else "off",
+            "capability_routing": engine_capabilities.mode, "capability_routing_explicit": engine_capabilities.explicit_mode,
+            "scope_matching": scope.mode, "assignment_failover": lambda c: "on" if lease_failover.enabled(c) else "off",
+            "engine_contract_herdr_prompt": lambda c: "on" if "herdr-prompt" in engine_contract.enabled_targets(c) else "off"}
+    with store.connect() as conn:
+        store.init_approvals(conn)
+    for evaluator in ("legacy", "table"):
+        _set("guard_evaluator", evaluator, approve=True)
+        for value in values:
+            for approve in (False, True):
+                with store.connect() as conn:
+                    conn.execute("DELETE FROM setting WHERE key LIKE ?", (f"{key}_approv%",))
+                _set(key, value, approve=approve)
+                with store.connect() as conn:
+                    assert cli._effective(conn, key) == real[key](conn), (evaluator, value, approve)
+
+
 def test_english(monkeypatch, capsys):
     monkeypatch.setenv("STONER_LANG", "en")
     _set("capability_routing", "enforce")

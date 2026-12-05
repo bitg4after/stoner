@@ -99,6 +99,10 @@ _EN = {
     "(승인됨 → 실제 {value})": "(approved → actually {value})",
     "(승인 안 됨 → 실제 {value})": "(not approved → actually {value})",
     "(승인 안 됨 → 쓰지 않음)": "(not approved → not used)",
+    "(승인됨 → 실제 {value}: {why})": "(approved → actually {value}: {why})",
+    "{key} 없음": "{key} is not set",
+    "{key} 승인 안 됨": "{key} is not approved",
+    "{key} 도구가 켜져 있음 (claude 는 --tools \"\")": "{key} has tools enabled (claude needs --tools \"\")",
     "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
         "config approve works only in a terminal (so agents and scripts cannot approve)",
     "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
@@ -1074,29 +1078,68 @@ APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING,
 NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
 
 
+def _approved(conn, key: str, value: str) -> bool:
+    """표시용 승인 판정: 쓰기 없음 (store.command_approved 는 처음 부를 때 승인 이전을 기록함, #176 리뷰 2)."""
+    return store.command_approved_view(conn, key, value)
+
+
 def _effective(conn, key: str) -> str | None:
-    """켜는 값에 승인이 필요한 설정의 실제 적용값 (각 모듈이 쓰는 판정 그대로). 값을 그대로 쓰는 명령 설정은 None."""
+    """켜는 값에 승인이 필요한 설정의 실제 적용값. 각 모듈의 판정(guard.evaluator·guard_exception.enabled·
+    engine_capabilities.mode·scope.mode·lease_failover.enabled·engine_contract.enabled_targets)과 같은 규칙을
+    쓰기 없는 승인 판정으로 다시 계산 (같음은 tests/test_config_effective.py 가 확인). 값을 그대로 쓰는 설정은 None."""
+    get = store.get_setting
     if key == guard.EVALUATOR:
-        return guard.evaluator(conn)
+        value = get(conn, key, "legacy").strip()
+        return "table" if value == "table" and _approved(conn, key, value) else "legacy"
     if key == exception_mod.SETTING:
-        return "on" if exception_mod.enabled(conn) else "off"
-    if key == engine_capabilities.MODE:
-        return engine_capabilities.mode(conn)
-    if key == engine_capabilities.EXPLICIT:
-        return engine_capabilities.explicit_mode(conn)
+        value = get(conn, key, "off").strip()
+        on = value == "on" and _approved(conn, key, value) and _effective(conn, guard.EVALUATOR) == "table"
+        return "on" if on else "off"
+    if key in (engine_capabilities.MODE, engine_capabilities.EXPLICIT):
+        allowed = engine_capabilities.MODES if key == engine_capabilities.MODE else engine_capabilities.EXPLICIT_MODES
+        value = get(conn, key, engine_capabilities.SETTINGS[key][0]).strip()
+        if value not in allowed or (value == engine_capabilities.ENABLING[key] and not _approved(conn, key, value)):
+            return "warn"
+        return value
     if key == scope_mod.SETTING:
-        return scope_mod.mode(conn)
+        value = get(conn, key, "compare").strip().lower()
+        if value == "off":
+            return "off"
+        return "on" if value == "on" and _approved(conn, key, get(conn, key, "")) else "compare"
     if key == lease_failover.SETTING:
-        return "on" if lease_failover.enabled(conn) else "off"
+        raw = get(conn, key, "")
+        return "on" if raw.strip().lower() == "on" and _approved(conn, key, raw) else "off"
     if key in engine_contract.ENABLING:
-        transport = next(tr for tr, k in engine_contract.TARGETS.items() if k == key)
-        return "on" if transport in engine_contract.enabled_targets(conn) else "off"
+        value = get(conn, key, "off").strip()
+        return "on" if value == "on" and _approved(conn, key, value) else "off"
+    return None
+
+
+# 켜기 설정이 실제로 쓰이려면 함께 승인돼 있어야 하는 설정 (#176 리뷰 3)
+_NEEDS = {"run_ai_explain": ("run_explain_command",),
+          userrun.ENABLED: tuple(k for k in userrun.APPROVED if k != userrun.ENABLED)}
+_ON = ("on", "1", "true", "yes")
+
+
+def _blocked_by(conn, key: str) -> str | None:
+    """승인된 켜기 값이 다른 설정 때문에 쓰이지 않는 이유 (없으면 None). 채널·TLS 처럼 실행할 때만 보는 조건은 빼고
+    설정만 봄."""
+    from stoner import explain
+    for dep in _NEEDS.get(key, ()):
+        value = store.get_setting(conn, dep, "").strip()
+        if not value:
+            return t("{key} 없음", key=dep)
+        if not _approved(conn, dep, store.get_setting(conn, dep, "")):
+            return t("{key} 승인 안 됨", key=dep)
+        if dep == "run_explain_command" and not explain.tools_off(value):
+            return t("{key} 도구가 켜져 있음 (claude 는 --tools \"\")", key=dep)
     return None
 
 
 def _approval_note(conn, key: str, value: str) -> str:
     """config get 의 저장값 옆 표시: 승인 여부와, 저장값과 다르면 실제 적용값. 승인이 필요 없는 값·빈 값은 ''
-    (2026-12-06 동작 테스트: capability_routing=enforce 가 승인 안 돼 warn 으로 돌았는데 저장값만 보였음)."""
+    (2026-12-06 동작 테스트: capability_routing=enforce 가 승인 안 돼 warn 으로 돌았는데 저장값만 보였음).
+    아무것도 기록하지 않음."""
     raw = value.strip()
     if key not in APPROVED_KEYS or not raw:
         return ""
@@ -1104,11 +1147,16 @@ def _approval_note(conn, key: str, value: str) -> str:
     if effective is None:  # 명령·원격 실행 설정: 승인한 값만 씀 (off 는 승인과 무관)
         if raw.lower() == "off":
             return ""
-        return t("(승인됨)") if store.command_approved(conn, key, value) else t("(승인 안 됨 → 쓰지 않음)")
+        if not _approved(conn, key, value):
+            return t("(승인 안 됨 → 쓰지 않음)")
+        on = raw.lower() == "on" if key == "run_ai_explain" else raw.lower() in _ON  # explain.command · userrun.load 기준
+        if key in _NEEDS and on and (why := _blocked_by(conn, key)):
+            return t("(승인됨 → 실제 {value}: {why})", value="off", why=why)
+        return t("(승인됨)")
     enabling = NUMBER_APPROVED.get(key, "on")
     if raw.lower() != enabling:  # 끄는 값·기본값은 승인 없이 그대로 쓰임
         return ""
-    if not store.command_approved(conn, key, value):
+    if not _approved(conn, key, value):
         return t("(승인 안 됨 → 실제 {value})", value=effective)
     return t("(승인됨)") if effective == enabling else t("(승인됨 → 실제 {value})", value=effective)
 
