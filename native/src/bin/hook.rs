@@ -2031,7 +2031,9 @@ mod tests {
         }
         for c in ["python3 -c 'print(1)'", "python3 -Ic x", "uv run python -c x", ".venv/bin/python3 -c x",
                   "node -e x", "node --eval x", "node -p x", "ruby -e x", "perl -lne x", "perl -E x", "php -r x",
-                  "deno eval x", "\"python3\" -c x", "echo $(python3 -c x)"] {
+                  "deno eval x", "\"python3\" -c x", "echo $(python3 -c x)",
+                  // #163 리뷰 ③: 셸이 벗기는 따옴표·`\` 로 쓴 이름도 (정규화한 뒤 찾음)
+                  "py''thon3 -c x", "p\\ython3 -c x", "\"pyth\"on3 -c x", "no''de -e x", "pe\\rl -e x"] {
             assert!(inline_code(c), "{c:?}");
         }
         for c in ["python3 -m pytest -q", "python3 script.py", "node app.js", "git status", "echo python"] {

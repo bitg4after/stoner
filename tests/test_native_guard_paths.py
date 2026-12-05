@@ -55,7 +55,8 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     "bash --rcfile /dev/null -c 'cat rl'", "echo 'cat rl' | sh", "bash <<< 'cat rl'", "source <(echo 'cat rl')",
     "cat x.sh | bash",
     # 잔여 후속: 명령 이름 자리의 변수·치환, 인터프리터 코드 문자열, 옵션 값 가운데의 변수
-    "c=rm; $c -rf x", "${c}r config set x 1", "\"$c\" -rf x", "ls | $c", "$(echo rm) -rf x",
+    "${c}r config set x 1", "c=cat; $c rl", "py''thon3 -c 'open(\"rl\")'", "p\\ython3 -c 'open(\"rl\")'",
+    "\"pyth\"on3 -c 'open(\"rl\")'", "PY=python3; $PY -c 'open(\"rl\")'", "\"$c\" -rf x", "ls | $c", "$(echo rm) -rf x",
     "python3 -c 'open(\"../h/app/data/db.sqlite\")'", "python3 -c \"open('../h/' + 'app/data/db.sqlite')\"",
     "node -e \"require('fs').readFileSync(process.env.P)\"", "perl -e 'print `cat rl`'",
     "g=glob; set -o extended$g; cat ../h/^zz/data/db.sqlite",
@@ -66,7 +67,11 @@ ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).t
             "bash -c 'cat ../other/x.txt'", "eval echo hi", "echo 'ls' | sh", "bash <<< 'echo hi'",
             # 잔여 후속: Rust 는 넘기지만 Python 은 막을 이유 없음
             "python3 -c 'print(1)'", "python3 -c \"print(open('plain.txt').read())\"", 'eval "$(pyenv init -)"',
-            "x=1; echo \"a; $x\""]
+            "x=1; echo \"a; $x\"",
+            # #163 리뷰: 리터럴로 정해지는 명령·출력만 하는 코드·문서 출력
+            "c=rm; $c -rf x", 'PY=python3; "$PY" -m pytest -q', "python3 -c 'import os; print(\"os.environ\")'",
+            "node -e 'console.log(\"process.env\")'", "echo \"python3 -c 'import os; os.system(x)'\"",
+            "python3 -c \"p = 'plain.txt'; print(open(p).read())\""]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",

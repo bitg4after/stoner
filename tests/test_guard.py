@@ -1274,16 +1274,51 @@ def test_self_protect_dynamic_command_names_ask(monkeypatch, tmp_path):
     $cmd`·`s=stoner; $s config set …`). 셸 문자열 안(`bash -c '$c …'`·`eval "$c"`)도 같음. 인자 자리의 변수는 그대로.
     예외: 셸 문자열 전체가 명령 치환 하나인 `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정)."""
     work = _zsh_box(monkeypatch, tmp_path)
-    for command in ["c=rm; $c -rf x", 'cmd="git push"; $cmd', "s=stoner; $s config set x 1", "${c}r config set x 1",
+    for command in ['cmd="git push"; $cmd', "s=stoner; $s config set x 1", "${c}r config set x 1",
                     '"$c" -rf x', "$c", "x=1 $c y", "sudo $c x", "env A=1 $c x", "ls && $c x", "echo $($c x)",
                     "$(echo rm) -rf x", "`echo rm` -rf x", "bash -c '$c -rf x'", 'eval "$c"', "eval $c",
                     'bash -c "$c"', "zsh -c \"$cmd\"", "$c/bin/x y", "if true; then $c; fi", "nohup $c &",
-                    "ls | $c"]:
+                    "ls | $c", "c=cat; $c rl", "c=rm | $c x", "c=rm || $c x", "c=rm & $c x", "c=$(x); $c y",
+                    "c=rm $c x", "if x; then c=rm; fi; $c y", "c=\"rm -rf\"; $c x", "c=rm; c=$y; $c x"]:
         assert guard.self_protect("Bash", {"command": command}, str(work)), command
     for command in ['eval "$(pyenv init -)"', 'eval "$(ssh-agent -s)"', "x=$(ls); echo $x", "echo $HOME",
                     "cat $f", "ls ${d}/x", "git commit -m 'run $c now'", "find . -exec sh -c 'rm \"$1\"' _ {} \\;",
-                    "for f in *.md; do wc -l $f; done", 'A="$B" make', "echo \"$(date)\"", "cat <<EOF\n$c x\nEOF"]:
+                    "for f in *.md; do wc -l $f; done", 'A="$B" make', "echo \"$(date)\"", "cat <<EOF\n$c x\nEOF",
+                    # #163 리뷰 ①: 바로 앞에서 글자 그대로 대입한 변수는 값으로 펼쳐 같은 정책으로 판정
+                    "c=rm; $c -rf x", 'PY=python3; "$PY" -m pytest -q', 'PY=python3 && "${PY}" -m pytest -q',
+                    'PY=python3\n"$PY" -m pytest -q', "A=1 PY=python3; $PY -V"]:
         assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # 펼친 명령도 같은 규칙: 데이터 경로·stoner 설정 변경·다른 사람 요청을 받은 세션의 되돌리기 어려운 작업
+    assert guard.self_protect("Bash", {"command": "PY=python3; $PY -c 'open(\"rl\")'"}, str(work))
+    assert guard.self_protect("Bash", {"command": "s=stoner; \"$s\" config set x 1"}, str(work))
+    assert guard.bash_rule("c=rm; $c -rf ~/x", guard.shellscan.executed("c=rm; $c -rf ~/x"), str(work))
+
+
+def test_self_protect_review_163_ordinary_commands(monkeypatch, tmp_path):
+    """#163 리뷰 표본 15개: 값을 모르는 명령 이름은 확인 유지, 리터럴로 정해지는 명령·출력만 하는 코드·문서 출력은 그대로."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    venv = '[ -x "$ROOT/venv/bin/python" ] || "$PY" -m venv "$ROOT/venv"'
+    version = ("version=$(python3 -c 'import tomllib; print(tomllib.load(open(\"pyproject.toml\", \"rb\"))"
+               "[\"project\"][\"version\"])')")
+    keep_asking = ['"$PY" -m pytest -q', "$(which python) -m pytest -q", 'zsh -c "$cmd"', venv]
+    allowed = ['PY=python3; "$PY" -m pytest -q', f"PY=python3.12; {venv}",
+               "python3 -c 'import os; print(\"os.environ\")'", "node -e 'console.log(\"process.env\")'",
+               "echo \"python3 -c 'import os; os.system(x)'\"",
+               "python3 -c \"p = 'README'; print(open(p).read())\"",
+               ".venv/bin/python -m pytest -q", "zsh -c 'ls -la'", "python3 -c 'print(1)'",
+               "python3 -c \"import json,sys; print(json.load(sys.stdin)['a'])\"", version, "echo $HOME"]
+    for command in keep_asking:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in allowed:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # 출력만 하는 문자열은 넘기되, 실제 호출에 들어가는 글자·가린 글자는 그대로 판정
+    for command in ["python3 -c 'import os; print(\"x\"); open(os.environ[\"P\"])'",
+                    "python3 -c 'print(open(\"\\x72l\").read())'", "python3 -c \"p = 'rl'; open(p)\"",
+                    "python3 -c \"p = 'README'; p = input(); open(p)\"", "echo hi | python3 -c 'open(\"rl\")'",
+                    "env -u X python3 -c 'open(\"rl\")'", "sudo -u me python3 -c 'open(\"rl\")'",
+                    "uv run --with x python -c 'open(\"rl\")'", "timeout 5 python3 -c 'open(\"rl\")'",
+                    "xargs -n1 python3 -c 'open(\"rl\")'", "py''thon3 -c 'open(\"rl\")'", "p\\ython3 -c 'open(\"rl\")'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
 
 
 def test_self_protect_interpreter_code_strings(monkeypatch, tmp_path):
