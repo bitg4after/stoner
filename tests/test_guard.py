@@ -1214,6 +1214,39 @@ def test_check_in_time_asks_when_the_check_runs_long(monkeypatch):
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
+def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
+    """#157 리뷰: 감시 시계는 이미 걸린 타이머(남은 시간·반복 주기)를 되살리고, 마감 신호는 `except Exception` 에 흡수되지
+    않음 (grant 조회 등의 예외 처리 안에서 걸려도 확인)."""
+    import signal
+    assert not issubclass(guard._Overtime, Exception)
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    old = signal.signal(signal.SIGALRM, lambda *a: None)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 60, 10)
+        monkeypatch.setattr(guard, "check", lambda p: None)
+        assert guard.check_in_time(payload) is None
+        left, every = signal.getitimer(signal.ITIMER_REAL)
+        assert 59 < left <= 60 and every == 10, (left, every)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+    def swallows(p):
+        for _ in range(3):
+            try:
+                time.sleep(5)
+            except Exception:
+                pass
+
+    monkeypatch.setattr(guard, "WATCHDOG_SECONDS", 0.3)
+    monkeypatch.setattr(guard, "check", swallows)
+    started = time.monotonic()
+    out = guard.check_in_time(payload)
+    assert time.monotonic() - started < 2
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
 def test_self_protect_caps_command_size(monkeypatch, tmp_path):
     """명령 길이 상한(낱말 수·바이트, heredoc 본문 뺌): 넘으면 분석하지 않고 확인 (셸 문자열 안도)."""
     import shlex

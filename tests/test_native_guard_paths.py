@@ -212,3 +212,51 @@ def test_native_hook_asks_when_python_hangs(native_dir, box):
     payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)  # Rust 는 셸 문자열을 Python 에 넘김
     rs, rs_s = _timed([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
     assert rs == "ask" and rs_s < 5, (rs, rs_s)
+
+
+def _gone(pid: int, wait: float = 2.0) -> bool:
+    import os
+    import time
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
+    """#157 리뷰: 마감은 자식 대기만이 아니라 입력 쓰기·출력 수집까지 덮고, 끝낼 때 위임 작업이 띄운 하위 프로세스(손자)까지
+    정리. 위임 실패(Python 없음·출력 없이 비정상 종료)도 확인으로 끝냄."""
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook")]
+    pidfile = tmp / "grandchild.pid"
+    forks = tmp / "forkpy"
+    forks.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pidfile}\nexec sleep 20\n")
+    forks.chmod(0o755)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(forks)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+    # 자식이 stdin 을 읽지 않으면 큰 입력 쓰기가 막힘 (파이프 버퍼보다 큼) — 그래도 마감 안에 확인
+    deaf = tmp / "deafpy"
+    deaf.write_text("#!/bin/sh\nexec sleep 20\n")
+    deaf.chmod(0o755)
+    big = bash("cat " + "x" * 300_000 + " ../h/app/data/db.sqlite", work)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(deaf)}, big)
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    # 출력 파이프를 손자가 쥔 채 자식만 끝나도 마감 안에 확인
+    leaky = tmp / "leakypy"
+    leaky.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > {pidfile}\nexit 0\n")
+    leaky.chmod(0o755)
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(leaky)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
+    # 위임 실패: Python 없음, 출력 없이 비정상 종료
+    broken = tmp / "brokenpy"
+    broken.write_text("#!/bin/sh\ncat >/dev/null\nexit 3\n")
+    broken.chmod(0o755)
+    for py in ["/nonexistent/python", str(broken)]:
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        assert rs == "ask" and rs_s < 5, (py, rs, rs_s)
