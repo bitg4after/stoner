@@ -584,7 +584,9 @@ def record_ledger_health(approvals):
 
 def mark_producer(approvals, running: bool) -> None:
     """Register this bridge (instance → pid) so listen's catch-up leaves its open cards to it, or remove it after
-    close(). A failure only means listen may close a card the bridge still holds: shadow data, never raises."""
+    close(). Listen stamps the process start time on first sight (approval.live_producers), so the bridge spawns
+    nothing besides the App Server. A failure only means listen may close a card the bridge still holds: shadow
+    data, never raises."""
     import os
     from stoner import store
     try:
@@ -592,7 +594,8 @@ def mark_producer(approvals, running: bool) -> None:
         try:
             with conn:
                 if running:
-                    approval.register_producer(conn, approvals.instance, os.getpid())
+                    # registered_at: a later process reusing this pid started after it, so it is not taken for us
+                    approval.register_producer(conn, approvals.instance, os.getpid(), registered_at=wall_time())
                 else:
                     approval.unregister_producer(conn, approvals.instance)
         finally:
