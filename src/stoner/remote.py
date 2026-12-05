@@ -436,14 +436,15 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
             dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
             if not safe(conn, real_tool, data, dirs + ([cwd] if cwd else [])):
                 kind_danger = DANGER_UNSAFE
+    from stoner import waittab
     token = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
-                 "created_at, mode, truncated, full_summary, command, grant_kind, grant_root) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
-                  None if kind_danger else grant_kind, None if kind_danger else grant_root))
+                  None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload)))
     _ledger(conn, now, token)
     return token
 
@@ -639,7 +640,7 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 move = event == "Notification" or codex_request
                 wait_key = _codex_wait_key(payload) if codex_request and not question else None
                 waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
-                             tool_use_id=payload.get("tool_use_id") if event == "PermissionRequest" else None,
+                             tool_use_id=waittab.tool_key(payload) if event == "PermissionRequest" else None,
                              dispatcher_key=wait_key)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
@@ -804,17 +805,20 @@ def _moved_on(conn, row: dict) -> bool:
     """기록 뒤 그 세션에 hook 활동이 있었으면(컴퓨터에서 답함·다음 턴) 원격 답은 무효.
     다시 발급한 버튼은 처음 창이 뜬 시각(origin_at) 기준.
     창이 열린 동안에도 병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올림 → 이 창과 함께 연 대기
-    (waittab, 그 도구의 tool_use_id 를 앎)가 아직 안 풀렸으면 넘어가지 않은 것. 대기는 그 도구 실행·프롬프트·Stop 에만 풀림."""
+    (waittab)가 아직 안 풀렸으면 넘어가지 않은 것. 대기는 그 도구 실행(같은 키의 PostToolUse)·프롬프트·Stop·세션 끝에만 풀림.
+    예외는 그 대기가 바로 이 창의 것(키 wait_key 가 같고 창보다 먼저 열림)이고 세션이 살아 있을 때만:
+    풀리지 않고 남은 앞 창의 대기나 끝난 세션은 근거가 되지 않음."""
     origin = row.get("origin_at") or row["created_at"]
-    r = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (row["session_id"],)).fetchone()
+    r = conn.execute("SELECT last_seen_at, ended_at, continued_in FROM agent_session WHERE session_id = ?",
+                     (row["session_id"],)).fetchone()
     if not (r and r[0] > origin + STALE_SLACK):
         return False
-    if row["kind"] != "permission":
+    if row["kind"] != "permission" or not row.get("wait_key") or r[1] is not None or r[2]:
         return True
     return not conn.execute(
         "SELECT 1 FROM session_wait WHERE session_id = ? AND cleared_at IS NULL AND reason = 'permission' "
-        "AND tool_use_id IS NOT NULL AND tool_use_id != '' AND since <= ?",
-        (row["session_id"], origin + STALE_SLACK)).fetchone()
+        "AND tool_use_id = ? AND since <= ?",
+        (row["session_id"], row["wait_key"], origin + STALE_SLACK)).fetchone()
 
 
 def _edit(ch, row: dict, suffix: str, log) -> None:
@@ -1294,10 +1298,11 @@ def reissue(conn, row: dict, now: float, state: str = "queued", ask_msg: str | N
         raise Closed(t("{token}: 이미 채널로 보냈거나 처리됨", token=token))
     new = secrets.token_hex(8)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at, origin_at, "
-                 "forwarded_at, ask_msg, grant_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "forwarded_at, ask_msg, grant_kind, wait_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (new, row["session_id"], row["kind"], row["tool_name"], row["summary"], row["options"], state, now,
                   row.get("origin_at") or row["created_at"], now, ask_msg,
-                  None))  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
+                  None,  # grant_kind: 다시 발급하는 것은 터미널 모드뿐이라 '같은 종류 허용' 버튼 없음 (_grantable)
+                  row.get("wait_key")))
     _ledger(conn, now, token, new)
     return new
 
