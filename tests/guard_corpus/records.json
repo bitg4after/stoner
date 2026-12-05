@@ -40,5 +40,17 @@
     "command": "stoner query --tables && stoner log --file listen",
     "marked": true,
     "expected": "deny"
+  },
+  {
+    "case": "unmarked file log in a loop",
+    "command": "for f in listen sync; do stoner log --file $f -n 15 2>&1 | cut -c1-220; done",
+    "marked": false,
+    "expected": null
+  },
+  {
+    "case": "unmarked file log in a pipe",
+    "command": "stoner log --file listen -n 300 2>&1 | awk '$1==\"2026-12-05\"' | head -40",
+    "marked": false,
+    "expected": "allow"
   }
 ]

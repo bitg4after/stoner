@@ -455,9 +455,13 @@ def env_override() -> str | None:
     return next((name for name in ENV_BLOCK if os.environ.get(name)), None)
 
 
-def load(conn: sqlite3.Connection, channel: str | None = None) -> tuple[Config | None, str | None]:
+def load(conn: sqlite3.Connection, channel: str | None = None,
+         approved=None) -> tuple[Config | None, str | None]:
     """(쓸 수 있는 설정, None) 또는 (None, 못 쓰는 이유). 켜기·대화·폴더·승인 사용자는 승인 기록이 있는 값이어야 함.
-    channel 을 주면 listen 프로세스의 판정: 그 채널이 맞는지와 환경변수(env_override)도 봄."""
+    channel 을 주면 listen 프로세스의 판정: 그 채널이 맞는지와 환경변수(env_override)·TLS 신뢰 파일도 봄.
+    channel 없이는 설정·폴더만 보는 판정 (네트워크 없음). config get 은 approved=store.command_approved_view 로
+    같은 판정을 쓰기 없이 씀 (#176 2차 리뷰 ①: 표시와 실행이 어긋나지 않게). 기본은 store.command_approved."""
+    approved = approved or store.command_approved
     if store.get_setting(conn, ENABLED, "").strip().lower() not in ("on", "1", "true", "yes"):
         return None, t("꺼져 있음")
     if channel and (name := env_override()):
@@ -470,7 +474,7 @@ def load(conn: sqlite3.Connection, channel: str | None = None) -> tuple[Config |
         value = store.get_setting(conn, key, "")
         if not value.strip():
             return None, t("{key} 설정 없음", key=key)
-        if not store.command_approved(conn, key, value):
+        if not approved(conn, key, value):
             return None, t("{key} 가 터미널에서 승인한 값과 다름 (터미널에서 stoner config approve {key})", key=key)
     ch, _, chat = store.get_setting(conn, CHAT, "").strip().partition(":")
     if ch not in SUPPORTED or not chat.strip():

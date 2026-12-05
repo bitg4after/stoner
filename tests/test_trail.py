@@ -206,3 +206,25 @@ def test_english_output_has_no_korean(conn, monkeypatch):
     for text in (trail.message(conn, mid, NOW), trail.message(conn, net, NOW), trail.deliveries(conn, 5, NOW),
                  trail.tail("listen", 5), trail.tail("nope", 5)):
         assert not re.search("[가-힣]", text), text
+
+
+@pytest.mark.parametrize("lang_env", [None, "ko"])
+def test_log_file_neither_creates_nor_migrates_the_db(tmp_path, monkeypatch, capsys, lang_env):
+    """#176 리뷰 1: guard 가 읽기 전용으로 허용하는 log --file 은 DB 를 만들거나 스키마를 바꾸지 않음
+    (표시 언어를 읽을 때도 — STONER_LANG 이 없으면 i18n 이 DB 의 lang 설정을 봄)."""
+    from stoner import i18n
+    db = tmp_path / "data" / "stoner.db"
+    db.parent.mkdir()
+    monkeypatch.setenv("STONER_DB", str(db))
+    if lang_env:
+        monkeypatch.setenv("STONER_LANG", lang_env)
+    else:
+        monkeypatch.delenv("STONER_LANG", raising=False)
+    i18n._cache.clear()
+    _write_log("listen", "13:00 listen 시작: telegram\n")
+    assert "listen 시작" in _cli(monkeypatch, capsys, "log", "--file", "listen", "-n", "1")
+    assert not db.exists() and sorted(p.name for p in db.parent.iterdir()) == ["listen.log"]
+    db.write_bytes(b"")  # 아주 옛 (빈) DB: 스키마를 만들지 않아야 함
+    i18n._cache.clear()
+    assert "listen 시작" in _cli(monkeypatch, capsys, "log", "--file", "listen", "-n", "1")
+    assert db.read_bytes() == b""

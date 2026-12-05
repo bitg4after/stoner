@@ -1318,3 +1318,14 @@ def init_approvals(conn: sqlite3.Connection) -> None:
 def command_approved(conn: sqlite3.Connection, key: str, value: str) -> bool:
     init_approvals(conn)
     return hmac.compare_digest(get_setting(conn, f"{key}_approved", ""), _digest(value))
+
+
+def command_approved_view(conn: sqlite3.Connection, key: str, value: str) -> bool:
+    """command_approved 와 같은 답을 쓰기 없이 (config get 표시용, #176 리뷰 2). 아직 init_approvals 전이면
+    그것이 승인으로 옮길 값(APPROVED_COMMANDS 의 지금 값)을 승인된 것으로 봄 — 실제 이전은 쓰는 경로에서만."""
+    stored = get_setting(conn, f"{key}_approved", "")
+    if not get_setting(conn, APPROVAL_INIT, "") and key in APPROVED_COMMANDS and not stored:
+        current = get_setting(conn, key, "")
+        if current:
+            stored = _digest(current)
+    return hmac.compare_digest(stored, _digest(value))
