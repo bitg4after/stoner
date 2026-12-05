@@ -26,7 +26,6 @@ class MissingCutover(Exception):
     pass
 
 
-
 @pytest.fixture
 def command(monkeypatch, capsys):
     def run(*args, ok=True):
