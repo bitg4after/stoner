@@ -28,7 +28,7 @@ POLICY_VERSION = "m4.1"
 ALLOW, ASK, DENY = "allow", guard.ASK, guard.DENY
 PROVENANCES = ("marked", "unmarked", "dispatcher")
 _STRENGTH = {ALLOW: 0, ASK: 1, DENY: 2}
-EVALUATOR = "guard_evaluator"  # legacy(기본) | table
+EVALUATOR = guard.EVALUATOR  # legacy(기본) | table
 EXCEPTION_TTL = 600.0
 _REASON_MAX = 300
 

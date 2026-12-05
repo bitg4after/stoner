@@ -1183,6 +1183,14 @@ def flush(conn: sqlite3.Connection, ch, now: float, log=_log) -> None:
         oprequest.flush(conn, ch, now, log)
     except Exception as e:
         log(f"operation flush error: {type(e).__name__}: {e}")
+    # M2c catch-up for run, S9 and orphaned codex items: what it has to add is the missing-event rate that gates
+    # the inbox switch (remote has its own in remote.flush). Shadow writes only, guarded inside.
+    from stoner import approval
+    try:
+        with conn:
+            approval.reconcile(conn, now)
+    except Exception as e:
+        log(f"approval catch-up error: {type(e).__name__}: {e}")
 
 
 def _post_notes(ch, log) -> None:

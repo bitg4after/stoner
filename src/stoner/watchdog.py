@@ -7,6 +7,7 @@ handoff 를 받고 stall_sec 넘게 확인(ack)·답·상태 변경이 없어도
 깨우기는 고정 문구만 씀 (다른 세션이 쓴 본문을 넣지 않음). 터미널 입력은 wake_terminal 설정이 켜졌을 때만 (기본 켜짐, off 로 끔)."""
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from functools import cache
 
@@ -242,7 +243,6 @@ def codex_approval_wait(conn, sid: str) -> bool:
 
 def _notice(conn: sqlite3.Connection, sid: str, count: int) -> str:
     """깨우기 고정 문구. 밀린 메시지 중 확인된 dispatcher 배정 수를 넣음 (모두 배정이면 '참고 정보로만' 대신 배정 문구)."""
-    import time
     pending = [m for m in mailbox.pending_for(conn, sid, time.time()) if mailbox.wake_eligible(m)]
     assigned, others = adapters.assignment_counts(conn, sid, pending)
     return adapters.herdr_notice(sid, count, assigned=min(assigned, count), others=others)

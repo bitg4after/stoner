@@ -669,7 +669,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
                         refs=tuple(args.ref or ()), priority=args.priority, engine=args.engine or "claude",
-                        model=args.model, tags=tuple(args.tag or ())))
+                        model=args.model, tags=tuple(args.tag or ()), sender_verified=verified))
                 raise failed(str(e) + note)
             print(msg_id)
             print(report)

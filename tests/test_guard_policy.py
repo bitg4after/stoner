@@ -502,8 +502,6 @@ def test_python_protects_db_paths_without_the_keyword(sandbox, command):
     assert _verdict("plain", command, str(work)) == guard.ASK
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Rust prefilter 격차: 'stoner' 낱말·설치 경로 글자가 없으면 넘기지 않음 (Rust 를 고치는 PR 에서 표시 제거)")
 @pytest.mark.parametrize("command", SENSITIVE_SHAPES)
 def test_native_delegates_every_python_ask_or_deny(native, command):
     """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Python 이 ask·deny 를 낼 수 있으면 Rust 가 넘겨야 함 (더 넘기는 것은 괜찮음).
@@ -519,3 +517,16 @@ def test_table_matches_python_for_db_paths_without_the_keyword(sandbox, command)
     _, work = sandbox
     gp = policy()
     assert gp.evaluate(command, str(work), "unmarked").verdict == _verdict("plain", command, str(work))
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_table_matches_legacy_for_bare_word_links(sandbox, shape):
+    """점·슬래시 없는 이름의 링크 (#146 _bare_words): 표 판정도 legacy 와 같게 확인 (marked·unmarked·dispatcher)."""
+    env, work = sandbox
+    (work / "rl").symlink_to(env["STONER_DB"])
+    command = shape.format("cat rl")
+    gp = policy()
+    for prov in ("marked", "unmarked", "dispatcher"):
+        legacy = gp.legacy(command, str(work), prov)
+        assert legacy in (guard.ASK, guard.DENY), prov
+        assert gp.evaluate(command, str(work), prov).verdict == legacy, prov

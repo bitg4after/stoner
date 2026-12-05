@@ -43,6 +43,7 @@ _EN = {
     "GitHub 이슈 올리기": "filing a GitHub issue",
     "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
     "stoner 데이터": "stoner data",
+    "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "실행 등록": "registering a run",
     "stoner listen 다시 띄우기·실행 환경 변경": "restarting stoner listen or changing its environment",
     "stoner 채널 토큰(키체인)": "stoner channel token (keychain)",
@@ -274,6 +275,7 @@ _MCP_WRITE = {"send", "create", "update", "edit", "delete", "remove", "post", "p
               "move", "rename", "set", "archive", "forward", "reply", "upsert", "append", "trash", "restore", "resolve"}
 FAST_READ = "fast_read"  # allow(기본): 읽기만 하는 명령은 확인 없이 허용 · quiet: stoner 확인만 안 띄움 · off: 예전처럼
 FAST_READ_MODES = ("allow", "quiet", "off")
+EVALUATOR = "guard_evaluator"  # Bash 판정기: legacy(기본) | table (M4 guard_policy)
 
 
 def fast_read_mode(conn) -> str:
@@ -374,6 +376,21 @@ def _path_words(command: str) -> list[str]:
         if w and not w.startswith("-") and ("/" in w or "." in w or w.startswith("~")):
             out.append(w)
     return out
+
+
+# 경로처럼 안 보이는 낱말을 작업 폴더에서 찾아보는 상한 (native hook 의 MAX_PATH_WORDS 와 같은 방식: 넘으면 확인 쪽으로)
+MAX_BARE_WORDS = 20_000
+
+
+def _bare_words(command: str, cwd: str | None) -> list[str] | None:
+    """`/`·`.`·`~` 없는 낱말 중 작업 폴더에 실제로 있는 것 (`ln -s <db> rl; cat rl` 의 `rl`). lstat 만 하고 내용은 안 읽음.
+    `_path_words` 와 같은 낱말(옵션 값 `--x=이름` 포함)을 봄. 겹친 것을 빼고도 MAX_BARE_WORDS 를 넘으면 None (다 못 찾아봄)."""
+    base = cwd or os.getcwd()
+    names = dict.fromkeys(w.split("=", 1)[1] if w.startswith("-") and "=" in w else w for w in _words(command))
+    bare = [w for w in names if w and "/" not in w and "." not in w and not w.startswith("~")]
+    if len(bare) > MAX_BARE_WORDS:
+        return None
+    return [w for w in bare if os.path.lexists(os.path.join(base, w))]
 
 
 def _spoofs_sender(command: str, session_id: str | None) -> bool:
@@ -538,7 +555,9 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     if m := _STONER_KEYCHAIN.search(command):
         return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"
     command = " ; ".join(seg for seg in _SEGMENT.split(command) if not _listing_only(seg))
-    paths = [(w, _norm(w, cwd)) for w in _path_words(command)]
+    if (bare := _bare_words(command, cwd)) is None:
+        return "self.data-path", f"{t('stoner 데이터')}: {t('낱말이 너무 많아 경로를 다 확인 못 함')}"
+    paths = [(w, _norm(w, cwd)) for w in _path_words(command) + bare]
     if hit := next((w for w, p in paths if _self_data(p)), None):
         return "self.data-path", f"{t('stoner 데이터')}: {hit}"
     if _SHELL_WRITE.search(command) and (
@@ -628,10 +647,9 @@ def check(payload: dict) -> str | None:
         work_dirs = None
         relay_only = False
         fast_read = fast_read_mode(conn)
-        from stoner import guard_policy
-        # M4 판정 표: 설정 guard_evaluator=table 일 때만 (기본 legacy). Bash 만
+        # M4 판정 표: 설정 guard_evaluator=table 일 때만 (기본 legacy). Bash 만. 모듈은 그때만 읽음 (hook 호출마다 import 비용)
         table = tool == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str) \
-            and guard_policy.evaluator(conn) == "table"
+            and store.get_setting(conn, EVALUATOR, "legacy").strip() == "table"
         safe_mcp: frozenset[str] = frozenset()
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
@@ -656,6 +674,7 @@ def check(payload: dict) -> str | None:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     table_self = None  # 표 판정이 stoner 자기 보호로 걸렸을 때의 이유
     if table:
+        from stoner import guard_policy
         provenance = "dispatcher" if dispatcher else "marked" if marked else "unmarked"
         d = guard_policy.evaluate(command, cwd_s, provenance, session_id, principles)
         verdict = (d.verdict, d.reason) if d.family == "marked" else None
@@ -720,8 +739,10 @@ def _grants(conn, sid: str, session_id: str, cwd) -> list[dict]:
 
 
 def _mentions_stoner(tool_input: dict, cwd) -> bool:
-    """Rust hook(native/src/bin/hook.rs pre_tool_use)이 Python 으로 넘기는 호출과 같은 조건. 그 밖의 명령은 Rust 가 판정 없이
-    끝내므로 Python 대체 경로에서도 판정하지 않음 (두 경로가 같은 결과를 내게, tests/test_hook_contract.py)."""
+    """읽기 전용 빠른 허용(fast_read)의 조건: 도구 입력·cwd 글자에 stoner·데이터 폴더가 적힌 호출.
+    Rust hook(native/src/bin/hook.rs pre_tool_use)은 이 밖에 링크·상대 경로를 풀면 데이터 폴더인 호출도 넘기지만(self_protect
+    판정용), 그런 호출은 여기서 걸러져 빠른 허용을 받지 않음 → 두 경로가 같은 결과 (tests/test_hook_contract.py,
+    tests/test_native_guard_paths.py)."""
     seen = json.dumps(tool_input, ensure_ascii=False) + (cwd if isinstance(cwd, str) else "")
     return "stoner" in seen or any(str(p) in seen for p in (store.stoner_home(), store.data_dir(), store.db_path()))
 
