@@ -93,19 +93,20 @@ def work_paths(payload: dict) -> list[Path]:
 
 
 def agent_pid(agent: str) -> int | None:
-    """hook 프로세스의 조상 중 에이전트 프로세스를 찾음 (중간에 sh 가 끼어 있음)."""
-    from stoner.proc import run
+    """hook 프로세스의 조상 중 에이전트 프로세스를 찾음 (중간에 sh 가 끼어 있음). 이 pid 는 --reassign 의 근거
+    (mailbox.runs_under_session)라서 계보는 PATH 를 따르지 않는 proc.parent_of 로 읽음."""
+    from stoner.proc import parent_of
     pid = os.getppid()
     for _ in range(6):
-        out = run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], timeout=3)
-        if not out:
+        found = parent_of(pid)
+        if not found:
             return None
-        ppid, _, comm = out.strip().partition(" ")
+        ppid, comm = found
         name = Path(comm.strip()).name
         # Claude 백그라운드 세션은 프로세스 이름이 "claude bg-spare" 처럼 바뀌어 있음
         if name == agent or name.startswith(agent + " "):
             return pid
-        pid = int(ppid)
+        pid = ppid
         if pid <= 1:
             return None
     return None
@@ -229,7 +230,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             conn.close()
     if event == "PreToolUse":  # 도구 제한 판정만 (기록은 PostToolUse 에서)
         from stoner import guard
-        return guard.check(payload)
+        return guard.check_in_time(payload)  # 감시 시계: hook timeout(5초) 전에 확인으로 끝냄
     with timing.measure("worktree_paths"):
         roots = {r for r in (worktree_root(p) for p in candidate_paths(payload)) if r}
         worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
@@ -326,17 +327,24 @@ def main(agent: str) -> None:
     if os.environ.get("STONER_NO_RECORD"):  # stoner 가 직접 띄운 에이전트(report 요약 등)는 기록하지 않음
         sys.exit(0)
     started = time.monotonic()
+    payload: dict = {}
+    answered = False
     try:
         with timing.capture() as timings:
             with timing.measure("read_payload"):
                 payload = json.loads(sys.stdin.read() or "{}")
             output = handle(agent, payload, time.time())
+            answered = True
             if output:
-                print(output)
+                print(output, flush=True)
         if (ms := (time.monotonic() - started) * 1000) >= 200:  # 평소에는 incident 를 불러오지도 않음
             from stoner import incident
             incident.check_slow("hook", ms, {str(payload.get("hook_event_name") or "?"): ms}, timings=timings)
     except Exception:
+        if not answered and agent != "codex" and isinstance(payload, dict) \
+                and payload.get("hook_event_name") == "PreToolUse":
+            from stoner import guard
+            print(guard.failed_ask(), flush=True)  # 판정 실패는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
         import traceback
         from stoner import incident
         from stoner.channels import redact

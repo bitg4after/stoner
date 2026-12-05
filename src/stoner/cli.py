@@ -67,6 +67,7 @@ _EN = {
     "--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)":
         "--require works only with --explain (enforcing required capabilities comes later)",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
+    "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
     "부족: {caps}": "missing: {caps}",
     "추천 대상: {target} · 다음: {action}": "suggested target: {target} · next: {action}",
@@ -350,6 +351,13 @@ _EN = {
         "tag (handoff only, repeatable, defined tags only). Lands on the request row and the work the receiving session does",
     "맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'":
         "when no tag fits, create one and attach it (handoff only, dispatcher or terminal): 'name=description'",
+    "--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
+    "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
+    "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)":
+        "take over the request row of the user message cited with --ref even though another session still holds it "
+        "live (that session's replies and completion are then held or refused). Without it, other work citing the "
+        "same message gets a row of its own. Only from the current dispatcher session, to one session:<id> "
+        "(not with --to new outside the work root)",
     "작업·할 일 태그. 인자 없이 태그 목록, add/rm 붙이기·떼기, def/show 정의·보기, rename/merge/retire 되돌리기":
         "work and request tags. No args lists tags; add/rm attach or detach, def/show define or view, rename/merge/retire undo",
     "add/rm: 태그 이름들 · def: 이름 설명… · rename/merge: 옛 이름 새 이름":
@@ -693,6 +701,8 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)"))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
+    if args.reassign and (args.kind != "handoff" or args.reply):
+        raise failed(t("--reassign 은 --kind handoff 에만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
     verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
@@ -720,10 +730,13 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
-                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified)
+                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
+                                                  reassign=args.reassign)
             except ValueError as e:
                 note = ""
-                if isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
+                if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
+                    note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
@@ -749,7 +762,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
-                                  tag_new=args.tag_new, sender_verified=verified)
+                                  tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
     except ValueError as e:
@@ -872,6 +885,10 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         if folded:
             print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
+    # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 의 ack·착수 안내 (--all 은 남의 것도 섞여 생략)
+    if not args.all:
+        for line in mailbox.handoff_lines(conn, [m for m, *_ in rows]):
+            print(line)
 
 
 def cmd_memo(args: argparse.Namespace) -> None:
@@ -1359,6 +1376,10 @@ def main() -> None:
     send.add_argument("--tag-new", metavar="NAME=DESC",
                       help=t("맞는 태그가 없을 때 새 태그를 만들어 같이 붙임 (handoff 만, dispatcher·터미널만): '이름=설명'"))
     send.add_argument("--ref", action="append", default=[])
+    send.add_argument("--reassign", action="store_true",
+                      help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
+                             "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
+                             "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로

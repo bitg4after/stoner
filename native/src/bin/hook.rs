@@ -967,13 +967,86 @@ fn strip_heredocs(command: &str) -> String {
     out.join("\n")
 }
 
-/// guard._glob_options 처럼 명령(heredoc 본문 뺌)에 glob 옵션을 바꾸는 명령(setopt·unsetopt·emulate·shopt·set -o)이
-/// 있는지 — Python 은 옵션 이름까지 보지만 Rust 는 명령만 보여도 넘김 (더 넘길 뿐)
+/// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
+/// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
+/// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`)·옵션 인자의 변수·치환(`setopt $o`·
+/// `zsh -o $o`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
+/// Python 에 넘김
 fn glob_options(command: &str) -> bool {
+    static SWITCH: OnceLock<Regex> = OnceLock::new();
+    static DOTS: OnceLock<Regex> = OnceLock::new();
+    static VAR: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    // 줄 이음은 zsh 처럼 글자 없이 이어 붙임 (#155 리뷰)
+    let unquote = |s: &str| s.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    if !["set", "emulate", "shopt", "options[", "sh"].iter().any(|k| unquote(command).contains(k)) {
+        return false; // 흔한 명령은 heredoc 을 벗기지 않고 끝냄
+    }
+    let text = unquote(&strip_heredocs(command));
+    lazy(&DOTS, r"(?:^|[\s;&|(/])(?:set|setopt|unsetopt|zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s[-+][A-Za-z0-9]*4[A-Za-z0-9]*(?:[\s;&|)]|$)")
+        .is_match(&text)
+        || lazy(
+            &VAR,
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]",
+        )
+        .is_match(&text)
+        || (lazy(
+            &SWITCH,
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?:[\s;&|)]|$)|(?:^|[\s;&|(])options\[|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s[^\n;&|]*?)?\s(?:[-+][A-Za-z]*[oO]|--[A-Za-z])",
+        )
+        .is_match(&text)
+            && lazy(
+                &NAME,
+                r"emulate|extendedglob|globdots|kshglob|caseglob|casematch|globstarshort|bareglobqual|shglob|globsubst|braceccl|dotglob|extglob|globstar|globassign|globasciiranges",
+            )
+            .is_match(&text.to_lowercase().replace('_', "")))
+}
+
+/// guard._nested_shell 과 같음: 셸 문자열로 명령을 실행하는 모양(`sh|bash|zsh|ksh… [옵션] -c`·`eval`·`… | sh`, 또는
+/// here-string `<<<`·`<(…)` 와 셸·source·`.` 낱말)이 따옴표·`\` 를 벗긴 글에 있으면 true → Python 이 셸에 들어가는
+/// 글을 셸 명령으로 다시 판정 (guard._nested_scripts)
+fn nested_shell(command: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    static FEED: OnceLock<Regex> = OnceLock::new();
+    if !["sh", "eval", "\\", "<<<", "<("].iter().any(|k| command.contains(k)) && !command.contains("< (") {
+        return false;
+    }
+    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    lazy(&RE, NESTED_SHELL).is_match(&text)
+        || (lazy(&FEED, r"<<<|<\s*\(").is_match(&text) && lazy(&WORD, SHELL_WORD).is_match(&text))
+}
+
+/// guard._NESTED_SHELL 과 같은 정규식: `-c`(값을 받는 옵션 뒤도)·eval·`… | [sudo|env|X=1 …] sh`
+const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\s+(?:[^;&|]*?\s)?-[A-Za-z0-9-]*c|(?:^|[\s;&|()<>`/])eval(?:[\s;&|()<>`]|$)|\|&?\s*(?:(?:sudo|env|exec|command|nice|nohup|time|-\S*|\w+=\S*)\s+)*(?:\S*[/`])?(?:(?:ba|da|z|k|mk|ya)?sh|fish)(?:[\s;&|)`]|$)";
+/// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
+const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
+
+/// guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES 와 같음: heredoc 본문을 뺀 명령이 이보다 크면 분석하지 않음
+const MAX_COMMAND_WORDS: usize = 10_000;
+const MAX_COMMAND_BYTES: usize = 200_000;
+
+/// guard._too_large 와 같음 → Rust 는 Python 에 넘기고 Python 이 분석 없이 바로 확인(ask)
+fn too_large(command: &str) -> bool {
+    if command.len() <= MAX_COMMAND_BYTES && command.split_whitespace().nth(MAX_COMMAND_WORDS).is_none() {
+        return false; // heredoc 을 빼면 더 작아지기만 함
+    }
     let text = strip_heredocs(command);
-    ["setopt", "emulate", "shopt", "set"].iter().any(|k| text.contains(k))
-        && lazy(&RE, r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt|set\s+[-+]o)(?:[\s;&|)]|$)").is_match(&text)
+    text.len() > MAX_COMMAND_BYTES || text.split_whitespace().nth(MAX_COMMAND_WORDS).is_some()
+}
+
+/// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
+const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
+/// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
+const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn elapsed() -> std::time::Duration {
+    STARTED.get_or_init(std::time::Instant::now).elapsed()
+}
+
+fn past_own_limit() -> bool {
+    elapsed() > OWN_WORK_LIMIT
 }
 
 /// guard._zsh_words 가 펼치는 zsh 전용 문법(묶음 고르기 `(a|b)`·`(a)`, 숫자 범위 `<1-9>`)이나 zsh 가 bash 와 다르게
@@ -985,36 +1058,52 @@ fn zsh_only(command: &str) -> bool {
         && lazy(&RE, r"(?:^|[^$])\([^()/\s\x1c-\x1f]*\)|<[0-9]*-[0-9]*>|\[[.=]").is_match(&text)
 }
 
-/// 한 호출의 모든 `**` 낱말이 함께 보는 폴더 수 상한 (guard.MAX_GLOB_DIRS 와 같게, 넘으면 Python 에 넘김)
+/// 한 호출의 `**` 낱말들이 함께 쓰는 상한 (guard.MAX_GLOB_DIRS·MAX_GLOB_VISITS 와 같게, 넘으면 Python 에 넘김):
+/// 새로 읽은 폴더 수, 모든 낱말이 본 폴더 수의 합 — 명령 전체에 한 번
 const MAX_GLOB_DIRS: usize = 20_000;
+const MAX_GLOB_VISITS: usize = 100_000;
 
-/// zsh `**/`·`***/` 가 보는 폴더들 (guard._Walk 와 같음): 폴더마다 아래 폴더 목록을 한 번만 읽고, 모든 낱말이 본
-/// 폴더 수를 budget 에서 뺌
+/// zsh `**/`·`***/` 가 보는 폴더들 (guard._Walk 와 같음): 폴더마다 아래 폴더 목록을 한 번만 읽고, 새로 읽은 폴더 수를
+/// reads_left, 본 폴더 수를 visits_left 에서 뺌
 struct Walk {
-    budget: usize,
+    reads_left: usize,
+    visits_left: usize,
     children: std::collections::HashMap<(String, bool), Vec<String>>,
+    /// 판정 마감 시간 (guard.MAX_GUARD_SECONDS 와 같게): 지나면 None → Python 에 넘김. hook timeout(5초)에 걸리면
+    /// Claude Code 가 막지 않고 실행하므로 그 전에 끝냄 (#156 리뷰)
+    deadline: std::time::Instant,
     #[cfg(test)]
     reads: usize,
 }
 
+/// 판정 하나의 마감 시간(초) — guard.MAX_GUARD_SECONDS 와 같게
+const MAX_GUARD_SECS: u64 = 3;
+
 impl Walk {
-    fn new(budget: usize) -> Self {
+    fn new(reads: usize, visits: usize) -> Self {
         Walk {
-            budget,
+            reads_left: reads,
+            visits_left: visits,
             children: Default::default(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(MAX_GUARD_SECS),
             #[cfg(test)]
             reads: 0,
         }
     }
 
-    /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES,
-    /// 모든 낱말이 본 폴더가 budget 을 넘으면 None
+    fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.deadline
+    }
+
+    /// dirs 와 그 아래 모든 폴더: 숨김 이름은 건너뜀, follow 면 폴더 링크도. 이 낱말이 본 폴더가 MAX_GLOB_MATCHES 를
+    /// 넘거나 읽기·방문 예산을 다 쓰면 None
     fn subdirs(&mut self, dirs: &[String], follow: bool) -> Option<Vec<String>> {
         let mut out = Vec::new();
         let mut todo: Vec<String> = dirs.to_vec();
         while let Some(d) = todo.pop() {
             let key = (d.clone(), follow);
             if !self.children.contains_key(&key) {
+                self.reads_left = self.reads_left.checked_sub(1)?;
                 #[cfg(test)]
                 {
                     self.reads += 1;
@@ -1042,11 +1131,11 @@ impl Walk {
             }
             todo.extend(self.children[&key].iter().cloned());
             out.push(d);
-            if out.len() > MAX_GLOB_MATCHES || out.len() > self.budget {
+            if out.len() > MAX_GLOB_MATCHES || out.len() > self.visits_left || self.expired() {
                 return None;
             }
         }
-        self.budget -= out.len();
+        self.visits_left -= out.len();
         Some(out)
     }
 }
@@ -1061,6 +1150,9 @@ fn glob_expand(pattern: &str, cwd: &str, cap: usize, listing: &mut Listing, walk
     let mut cur: Vec<String> = vec![if pattern.starts_with('/') { String::new() } else { cwd.to_string() }];
     let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
     for (n, comp) in comps.iter().enumerate() {
+        if walk.expired() {
+            return None; // 판정 마감 시간 (MAX_GUARD_SECS)
+        }
         let last = n + 1 == comps.len();
         let mut next = Vec::new();
         if *comp == "**" || *comp == "***" {
@@ -1166,7 +1258,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if zsh_only(c) || glob_options(c) {
+            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;
@@ -1175,7 +1267,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
             let home = py::home();
             let mut matched = 0;
             let mut listing = Listing::new();
-            let mut walk = Walk::new(MAX_GLOB_DIRS);
+            let mut walk = Walk::new(MAX_GLOB_DIRS, MAX_GLOB_VISITS);
             for g in globs {
                 let g = py::expanduser(&bash_glob(&g).replace("${HOME}", &home).replace("$HOME", &home));
                 let found = glob_expand(&g, cwd, MAX_GLOB_MATCHES - matched, &mut listing, &mut walk)?;
@@ -1194,6 +1286,9 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let mut cache = LinkCache::new();
     raw.iter()
         .map(|w| {
+            if past_own_limit() {
+                return None; // 경로가 깊거나 많아 오래 걸림: Python 에 넘김 (Python 도 감시 시계 안에서 판정)
+            }
             let w = py::expanduser(&w.replace("${HOME}", &home).replace("$HOME", &home));
             let mut abs = if w.starts_with('/') { w } else { format!("{cwd}/{w}") };
             if !abs.starts_with('/') {
@@ -1476,6 +1571,9 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             agent,
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
+        if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
+            answer(Some(handoff_failed_ask().to_string().as_bytes())); // 판정을 못 받으면 통과시키지 않음
+        }
         return;
     };
     cmd.stdin(if payload.is_some() {
@@ -1483,18 +1581,180 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
     } else {
         Stdio::inherit()
     });
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
-                let _ = stdin.write_all(data);
+    // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고, 입력 쓰기·출력 읽기·대기가
+    // 어디서 멈추든 감시 시계(start_watchdog)가 마감에 확인을 내고 자식 프로세스 그룹을 정리함
+    let watched = agent != "codex" && payload.is_some_and(is_pre_tool_use);
+    if !watched {
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+                    let _ = stdin.write_all(data);
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
+            Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
         }
-        Err(e) => log_error(agent, &format!("Python 실행 실패: {e}")),
+        return;
+    }
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.stdout(Stdio::piped()).process_group(0); // 손자까지 한 번에 끝낼 수 있게 자기 그룹으로
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log_error(agent, &format!("Python 실행 실패: {e}"));
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+            return;
+        }
+    };
+    CHILD_GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    if let (Some(mut stdin), Some(data)) = (child.stdin.take(), payload) {
+        let data = data.to_vec(); // 자식이 안 읽어 파이프가 차도 막히지 않게 따로 씀
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out);
+    }
+    let ok = child.wait().is_ok_and(|status| status.success());
+    match delegated_decision(&out, ok) {
+        Ok(relay) => answer(relay),
+        Err(why) => {
+            log_error(agent, why);
+            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+        }
     }
 }
 
+/// 위임한 Python 판정 출력을 검증 (#157 재리뷰): 정상 종료의 무응답은 그대로 무응답(허용), 정상 종료의 출력은 JSON
+/// 객체(permissionDecision 이 있으면 allow·deny·ask)일 때만 전달. 비정상 종료는 deny 만 전달하고 나머지는 판정 실패
+fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static str> {
+    if out.iter().all(u8::is_ascii_whitespace) {
+        return if ok { Ok(None) } else { Err("Python 판정이 출력 없이 비정상 종료") };
+    }
+    let Ok(Value::Object(v)) = serde_json::from_slice::<Value>(out) else {
+        return Err("Python 판정 출력이 JSON 객체가 아님");
+    };
+    let decision = v.get("hookSpecificOutput").and_then(|h| h.get("permissionDecision"));
+    let decision = match decision {
+        None => None,
+        Some(Value::String(d)) if ["allow", "deny", "ask"].contains(&d.as_str()) => Some(d.as_str()),
+        Some(_) => return Err("Python 판정 출력의 permissionDecision 이 올바르지 않음"),
+    };
+    match (ok, decision) {
+        (true, _) | (false, Some("deny")) => Ok(Some(out)),
+        (false, _) => Err("Python 판정이 비정상 종료"),
+    }
+}
+
+/// 판정 답을 한 번만 냄 (감시 시계의 확인과 겹치지 않게). 출력 없음(허용)도 답한 것으로 침.
+/// 잠금이 아니라 한 번 바꾸는 표시라, 결과 쓰기가 막혀도 감시 시계는 기다리지 않음 (#157 재리뷰)
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 위임한 Python 자식의 프로세스 그룹 (0 = 없음)
+static CHILD_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// 감시할 호출인지: 0 = 아직 모름(입력을 다 못 읽음), 1 = PreToolUse(codex 제외), 2 = 감시 안 함
+static WATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn claim_answer() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
+}
+
+fn answer(out: Option<&[u8]>) {
+    if !claim_answer() {
+        return;
+    }
+    if let Some(out) = out.filter(|o| !o.is_empty()) {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(out);
+        if !out.ends_with(b"\n") {
+            let _ = stdout.write_all(b"\n");
+        }
+        let _ = stdout.flush();
+    }
+}
+
+/// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
+/// HOOK_DEADLINE 에 감시 안 할 호출(PreToolUse 아님)로 밝혀졌으면 그냥 끝나고, 아니면(입력을 아직 다 못 읽은 경우 포함)
+/// ① 위임한 자식 그룹부터 끝내고 ② 아직 답이 없으면 확인을 내고 ③ 정리 없이 바로 끝냄 (stdout 잠금·flush 를 안 기다림)
+fn start_watchdog() {
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some(left) = HOOK_DEADLINE.checked_sub(elapsed()) {
+            std::thread::sleep(left);
+        }
+        if WATCH.load(SeqCst) == 2 {
+            return;
+        }
+        let group = CHILD_GROUP.load(SeqCst);
+        if group > 0 {
+            // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        if claim_answer() {
+            let out = format!("{}\n", overtime_ask());
+            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+            unsafe {
+                libc::write(1, out.as_ptr().cast(), out.len());
+            }
+        }
+        // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
+        unsafe { libc::_exit(0) }
+    });
+}
+
+fn is_pre_tool_use(payload: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(payload)
+        .ok()
+        .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(|e| e == "PreToolUse"))
+        .unwrap_or(false)
+}
+
+/// guard.check_in_time 이 마감을 넘겼을 때와 같은 확인(ask) 출력
+fn overtime_ask() -> Value {
+    let secs = HOOK_DEADLINE.as_secs_f64();
+    ask_json(&if text::is_en(None) {
+        format!("check did not finish within {secs} seconds")
+    } else {
+        format!("판정이 {secs}초 안에 끝나지 않음")
+    })
+}
+
+/// 위임한 Python 판정을 받지 못함 (실행 실패·출력 없이 비정상 종료) → 통과시키지 않고 확인
+fn handoff_failed_ask() -> Value {
+    ask_json(if text::is_en(None) {
+        "the check could not finish (Python handoff failed)"
+    } else {
+        "판정을 끝내지 못함 (Python 위임 실패)"
+    })
+}
+
+/// guard.failed_ask 와 같음: 판정이 오류로 끝남 → 무응답(=통과) 대신 확인
+fn check_failed_ask() -> Value {
+    ask_json(if text::is_en(None) { "the check stopped on an error" } else { "판정 중 오류로 끝내지 못함" })
+}
+
+fn ask_json(what: &str) -> Value {
+    let en = text::is_en(None);
+    let reason = if en {
+        format!("Needs your confirmation (protecting stoner data and settings): {what}")
+    } else {
+        format!("사용자 확인 필요 (stoner 데이터·설정 보호): {what}")
+    };
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": reason,
+    }})
+}
+
 fn main() {
+    STARTED.get_or_init(std::time::Instant::now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let agent = match args.as_slice() {
         [a] if AGENTS.contains(&a.as_str()) => a.as_str(),
@@ -1508,19 +1768,29 @@ fn main() {
     if db::env_nonempty("STONER_NO_RECORD").is_some() {
         exit(0);
     }
+    if agent != "codex" {
+        start_watchdog(); // 입력 읽기 전부터: 호출자가 입력을 늦게 닫아도 마감은 hook 시작 기준
+    }
     let mut raw = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut raw);
+    let watched = agent != "codex" && is_pre_tool_use(&raw);
+    WATCH.store(if watched { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     let result = std::panic::catch_unwind(|| run(agent, &raw));
-    if let Ok(Ok(_)) = result {
-        // Python 으로 넘긴 경우는 Python hook 이 따로 잼
-        check_slow(&raw, started.elapsed().as_secs_f64() * 1000.0);
-    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let own = matches!(result, Ok(Ok(_)));
     match result {
-        Ok(Ok(Some(out))) => println!("{out}"),
-        Ok(Ok(None)) => {}
+        Ok(Ok(out)) => answer(out.as_deref().map(str::as_bytes)),
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
-        Ok(Err(Fail::Log(msg))) => log_error(agent, &msg),
+        Ok(Err(Fail::Log(msg))) => {
+            log_error(agent, &msg);
+            // PreToolUse 판정 실패(DB 잠금 등)는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
+            answer(watched.then(|| check_failed_ask().to_string()).as_deref().map(str::as_bytes));
+        }
+    }
+    if own {
+        // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
+        check_slow(&raw, ms);
     }
     exit(0);
 }
@@ -1608,7 +1878,7 @@ mod tests {
             std::fs::write(tmp.join(f), "x").unwrap();
         }
         let cwd = format!("{}/w", tmp.to_string_lossy());
-        let w = || Walk::new(MAX_GLOB_DIRS);
+        let w = || Walk::new(MAX_GLOB_DIRS, MAX_GLOB_VISITS);
         let got = |p: &str| {
             let mut v: Vec<String> = glob_expand(p, &cwd, 100, &mut Listing::new(), &mut w()).unwrap();
             v.sort();
@@ -1637,7 +1907,7 @@ mod tests {
         assert_eq!(got("**/rl"), vec![format!("{cwd}/rl")]);
         // 마지막 조각 `**` 는 아래 폴더들과 `*` 에 맞는 것 모두
         assert!(got("**").contains(&format!("{cwd}/s/deep")) && got("**").contains(&format!("{cwd}/rl")));
-        assert_eq!(glob_expand("**/z", &cwd, 100, &mut Listing::new(), &mut Walk::new(1)), None);
+        assert_eq!(glob_expand("**/z", &cwd, 100, &mut Listing::new(), &mut Walk::new(1, MAX_GLOB_VISITS)), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1664,11 +1934,58 @@ mod tests {
         }
         // 명령 안에서 glob 옵션을 바꾸면 넘김 (guard._glob_options)
         for c in ["setopt globdots; cat **/h", "unsetopt caseglob; cat R*", "emulate ksh; cat x", "shopt -s extglob",
-                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l"] {
+                  "set -o kshglob", "setopt EXTENDED_GLOB\ncat r#l",
+                  // #150 재리뷰: `set -4`(GLOB_DOTS)·`options[…]=`·셸을 옵션과 함께 부름
+                  "set -4; cat */x/h", "set -e4; cat x", "setopt -4", "options[extendedglob]=on",
+                  "zsh -o extendedglob -c 'cat ^zz'", "zsh --extendedglob -c x", "zsh -4 -c x", "zsh +o caseglob -c x",
+                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x",
+                  // #153 리뷰: 따옴표·`\` 로 쓴 이름, 옵션 인자에 변수·치환
+                  "setopt extended\\_glob", "setopt extended''glob", "s\\etopt extendedglob", "\"zsh\" -o extendedglob -c x",
+                  "z\\sh -o extendedglob -c x", "setopt ${o}glob", "setopt $o", "setopt `echo x`", "shopt -s $o",
+                  "set -o $o", "set -$f", "emulate $m", "options[$o]=on", "zsh -o $o -c x", "zsh --$o -c x",
+                  "bash -O \"$o\" -c x", "zsh -o pipefail -o $o -c x", "bash --norc -O $o -c x", "zsh -eo $o -c x",
+                  // #155 리뷰 ①: 줄 이음은 글자 없이 이어 붙임
+                  "setopt extended\\\nglob", "setopt extended\\\n_glob", "set\\\nopt extendedglob"] {
             assert!(glob_options(c), "{c:?}");
         }
-        for c in ["cat setopt.txt", "git status", "echo emulated"] {
+        for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
+                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'",
+                  "set -- $x", "set -e; echo $x", "zsh -c \"$cmd\"", "echo \"set\" done", "set -x; echo `date`",
+                  // #155 리뷰 ②: `-c` 문자열 안의 `-o $x` 는 셸 옵션이 아님
+                  "bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
+                  "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn huge_commands_are_handed_to_python() {
+        // guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES (heredoc 본문 뺌): 넘으면 분석하지 않고 넘김 → Python 이 바로 확인
+        assert_eq!((MAX_COMMAND_WORDS, MAX_COMMAND_BYTES), (10_000, 200_000));
+        let many: String = (0..=MAX_COMMAND_WORDS).map(|i| format!("d/{i} ")).collect();
+        assert!(too_large(&format!("cat {many}")));
+        assert!(too_large(&format!("echo {}", "x".repeat(MAX_COMMAND_BYTES + 1))));
+        assert!(!too_large(&format!("cat > o <<'EOF'\n{}\nEOF", "w x/y ".repeat(MAX_COMMAND_WORDS))));
+        assert!(!too_large("cat a b c"));
+        // 판정 하나의 hook 전체 마감 (넘긴 Python 을 기다리는 한도 포함): hook timeout 5초 안
+        assert!(HOOK_DEADLINE < std::time::Duration::from_secs(5) && OWN_WORK_LIMIT < HOOK_DEADLINE);
+    }
+
+    #[test]
+    fn nested_shell_strings_are_handed_to_python() {
+        // 셸 문자열 안 명령은 Python 이 셸 명령으로 다시 판정 (guard._nested_scripts) → Rust 는 넘김
+        for c in ["bash -c 'cat x'", "sh -c \"cat x\"", "/bin/zsh -c 'ls'", "ksh -c x", "dash -c x", "bash -lc 'ls'",
+                  "bash --norc -o pipefail -c 'ls'", "env X=1 bash -c ls", "\"bash\" -c ls", "b\\ash -c ls",
+                  "find . -exec sh -c 'ls' \\;", "eval 'cat x'", "eval cat x", "echo `eval x`", "echo $(eval x)",
+                  "(sh -c ls)", "ls && eval x", "bash -c $'cat \\x41'",
+                  // #156 리뷰: 값을 받는 옵션 뒤 `-c`, 표준 입력·`<(…)` 로 셸에 넣기
+                  "bash --rcfile /dev/null -c x", "echo x | sh", "echo x |bash -s", "cat a | /bin/zsh", "bash <<< x",
+                  "<<< x bash", "sh -s <<<x", "source <(echo x)", ". <(echo x)", "bash <(echo x)", "bash < <(echo x)"] {
+            assert!(nested_shell(c), "{c:?}");
+        }
+        for c in ["cat bash.txt", "git status", "ls -c", "echo evaluate", "bash script.sh", "zsh", "grep -n sh x",
+                  "cat medieval.txt", "echo hi | grep sh", "cat <<< x", "diff <(ls a) <(ls b)", "ls | shuf"] {
+            assert!(!nested_shell(c), "{c:?}");
         }
     }
 
@@ -1680,14 +1997,26 @@ mod tests {
             std::fs::create_dir_all(tmp.join(format!("w/t/d{i}"))).unwrap();
         }
         let cwd = [format!("{}/w", tmp.to_string_lossy())];
-        let mut walk = Walk::new(100);
+        let mut walk = Walk::new(100, 1_000);
         assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12)); // w, t, d0..d9
         let reads = walk.reads;
         assert_eq!(walk.subdirs(&cwd, false).map(|v| v.len()), Some(12));
         assert_eq!(walk.reads, reads, "같은 트리를 다시 훑음");
-        let mut small = Walk::new(30);
+        // 상한은 명령 전체에 한 번: 읽기(새로 읽은 폴더)는 한 번만 빼고, 본 폴더 합은 visits 에서 뺌 (#150 재리뷰)
+        let mut reads_only = Walk::new(12, 1_000);
+        for _ in 0..10 {
+            assert!(reads_only.subdirs(&cwd, false).is_some());
+        }
+        assert_eq!(Walk::new(11, 1_000).subdirs(&cwd, false), None); // 읽은 폴더 12 > 11
+        let mut small = Walk::new(100, 30);
         assert!(small.subdirs(&cwd, false).is_some() && small.subdirs(&cwd, false).is_some());
         assert_eq!(small.subdirs(&cwd, false), None); // 낱말 셋이 함께 본 폴더 36 > 30
+        // 판정 전체 마감 시간 (guard.MAX_GUARD_SECONDS 와 같게): 지나면 None → Python 에 넘김 (#156 리뷰)
+        assert_eq!(MAX_GUARD_SECS, 3);
+        let mut late = Walk::new(100, 1_000);
+        late.deadline = std::time::Instant::now();
+        assert_eq!(late.subdirs(&cwd, false), None);
+        assert_eq!(glob_expand("w*", &tmp.to_string_lossy(), 100, &mut Listing::new(), &mut late), None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

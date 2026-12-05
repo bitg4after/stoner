@@ -35,10 +35,13 @@ def channel_request(conn, text="stoner 할 일표 만들어줘\n자세한 설명
     return mid
 
 
-def handoff(conn, source, to=WORK, sender=DISP, subject="할 일표", now=NOW - 500) -> str:
+def handoff(conn, source, to=WORK, sender=DISP, subject="할 일표", now=NOW - 500, reassign=False) -> str:
+    if reassign:
+        from tests.test_assignment_fencing_cli import trust_dispatcher
+        trust_dispatcher(conn, sender)
     with conn:
         return mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=to, body="요약 지시",
-                            now=now, subject=subject, refs=[f"#{source}"])
+                            now=now, subject=subject, refs=[f"#{source}"], reassign=reassign)
 
 
 def only(conn) -> tasks.Task:
@@ -685,7 +688,7 @@ def test_delegated_board_note_comes_from_current_handoff_thread(conn):
     with conn:  # the previous worker's (newer-stamped) reply, stored while it still held the task: M1b holds it after
         mailbox.send(conn, kind="reply", sender=OTHER, to_type="session", to_value=DISP,
                      body="Previous worker update", now=NOW - 200, reply_to=previous)
-    current = handoff(conn, source, now=NOW - 400)
+    current = handoff(conn, source, now=NOW - 400, reassign=True)
     with conn:
         for target, sender, body, at in (
             (current, WORK, "Current worker update", NOW - 300),

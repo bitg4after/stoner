@@ -105,7 +105,9 @@ def test_agent_pid_matches_background_claude(monkeypatch):
     from stoner import proc
     tree = {500: "400 /bin/sh", 400: "300 claude bg-spare", 300: "200 claude bg-pty-host", 200: "1 claude"}
     monkeypatch.setattr(hook.os, "getppid", lambda: 500)
-    monkeypatch.setattr(proc, "run", lambda cmd, timeout=None: tree.get(int(cmd[-1])))
+    # 계보는 proc.parent_of 로 읽음 (/proc 또는 /bin/ps — PATH 의 ps 를 쓰지 않음): 그 결과만 흉내 냄
+    monkeypatch.setattr(proc, "parent_of", lambda pid: (lambda r: (int(r.split(" ", 1)[0]), r.split(" ", 1)[1]))(tree[pid])
+                        if pid in tree else None)
     assert hook.agent_pid("claude") == 400
 
 

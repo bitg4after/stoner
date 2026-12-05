@@ -1300,7 +1300,7 @@ class OutsideRoot(ValueError):
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine="claude",
                 model=None, tags=(), tag_new=None, approved_dir: str | None = None,
-                sender_verified: bool | None = None) -> tuple[str, str]:
+                sender_verified: bool | None = None, reassign: bool = False) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
     메시지를 session:<새 ID> 로 기록한 같은 트랜잭션 안에서 띄움 → 띄우기 실패면 기록도 되돌려 받을 세션 없는 메시지가 남지 않음.
@@ -1327,6 +1327,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     sid = str(uuid.uuid4())
     report = profile.report(sid, worker=True)
+    # --reassign 의 근거인 프로세스 계보는 첫 쓰기(Codex 예약) 전에, 쓰기 잠금 밖에서 읽음 (mailbox.check_reassign)
+    lineage = mailbox._ancestors(os.getpid()) if reassign else None
     try:
         with conn:
             if engine == "codex":
@@ -1335,7 +1337,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                     raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음"))
             msg_id = mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=sid, body=body, now=now,
                                   subject=subject, ticket_key=ticket_key, refs=refs, priority=priority, tags=tags,
-                                  tag_new=tag_new, sender_verified=sender_verified)
+                                  tag_new=tag_new, sender_verified=sender_verified, reassign=reassign,
+                                  new_session=True, lineage=lineage)
             if request:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])
@@ -1345,7 +1348,10 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             spawn(template, sid, str(path), work_prompt(name, engine) if engine == "codex" else work_prompt(), name=name,
                   workspace=lanes.spawn_workspace(conn), **launch_options)
             from stoner import tabs
-            tabs.record_work(conn, sid, now, name)  # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음)
+            # 끝난 뒤 stoner close 로 탭을 닫을 수 있게 (stoner 가 띄운 세션만 닫음). Codex 는 예약 만료 시각도 남김:
+            # 그때까지 이어받는 세션이 없으면 기동 실패 (예약 행이 지워진 뒤에도 같은 판정, assignment._launching)
+            tabs.record_work(conn, sid, now, name,
+                             launch_expires_at=now + store.CODEX_LAUNCH_TTL if engine == "codex" else None)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
     return msg_id, report
@@ -1692,7 +1698,7 @@ def account_watch(conn: sqlite3.Connection, ch: Channel, now: float, live=None, 
             continue
         with conn:  # watchdog 이 처음부터 다시 보게
             conn.execute("DELETE FROM watchdog WHERE kind = 'wake' AND ref = ?", (sid,))
-        if watchdog.wake(conn, s, len(_undelivered(conn, sid, now)), is_alive(conn, sid, live)):
+        if watchdog.wake(conn, s, [mid for mid, _ in _undelivered(conn, sid, now)], is_alive(conn, sid, live)):
             done.append(s.name)
     if done:
         send(account.t("밀린 메시지가 있는 세션 깨움: {who}", who=", ".join(done)))
