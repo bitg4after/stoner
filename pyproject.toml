@@ -42,3 +42,4 @@ select = ["F"]
 "tests/test_goals.py" = ["F811"]  # test_tags 의 conn fixture 를 씀
 "tests/test_run_profile.py" = ["F811"]  # test_userrun 의 env fixture 를 씀
 "tests/test_scope_issue.py" = ["F811"]  # test_operation_request 의 env fixture 를 씀
+"tests/test_guard_exception.py" = ["F811"]  # test_operation_request 의 env fixture 를 씀

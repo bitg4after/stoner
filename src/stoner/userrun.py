@@ -1322,9 +1322,10 @@ def _tap(why: str, m: Inbound) -> Hit:
 def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
            now: float) -> Hit:
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
-    데이터: rb:<r|a|b>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인)."""
+    데이터: rb:<r|a|b|g>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
+    g = M4 일회 예외 카드)."""
     parts = data.split(":")
-    if len(parts) != 5 or parts[1] not in ("r", "a", "b") or (
+    if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g") or (
             parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
@@ -1342,6 +1343,9 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     if kind == "b":
         from stoner import batch
         return batch.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
+    if kind == "g":  # M4 일회 예외 카드 (oprequest kind 'guard-exception')
+        from stoner import oprequest
+        return oprequest.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     with _lock:
         pin = _pins.get(ref)
         if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext

@@ -1349,6 +1349,13 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         seen.push_str(p);
     }
     let conn = db::open()?;
+    // M4 일회 예외(guard_exception)가 켜져 있으면 Bash 는 모두 Python 이 판정: 표 판정기의 자기 보호 규칙은 stoner 낱말 없이도
+    // 확인을 띄우고(launchctl setenv 등), 그 확인을 승인된 예외가 한 번만 풀 수 있음. 승인 여부는 Python 이 봄 (넓게 넘김)
+    if payload.get("tool_name").and_then(Value::as_str) == Some("Bash")
+        && db::get_setting(&conn, "guard_exceptions")?.as_deref().map(str::trim) == Some("on")
+    {
+        return Err(Fail::Delegate);
+    }
     // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
     if let Some(raw) = db::get_setting(&conn, "dispatcher_principles")? {
         let raw = raw.trim();
