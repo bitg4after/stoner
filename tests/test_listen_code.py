@@ -140,7 +140,20 @@ def test_pythonpath_with_another_stoner_package_is_other_code(env, tmp_path):
 def test_command_line_must_be_what_install_listen_writes(env, args):
     _plist(args=args)
     problems = " ".join(install.listen_code_problems())
-    assert "listen plist" in problems and " ".join(args[1:]) in problems
+    assert "listen plist" in problems and "listen --channel telegram|slack" in problems
+    for word in ("doctor", "extra", "nosuch"):  # 모르는 낱말(값)은 보이지 않음 — 자리만
+        assert word not in problems
+
+
+def test_warning_shows_option_names_and_positions_not_values(env):
+    """#176 2차 리뷰 ③: 수동 설치 plist 의 옵션 값·위치 인자(토큰 등)를 doctor 출력에 내지 않음."""
+    secret = "SECRET-MARKER-9f3a"
+    _plist(args=[EXE, "listen", "--channel", "telegram", "--codex-telegram-user", secret,
+                 f"--token={secret}", secret])
+    problems = " ".join(install.listen_code_problems())
+    assert secret not in problems
+    assert "--codex-telegram-user" in problems and "--token" in problems
+    assert "4번째 인자부터" in problems  # 처음 다른 자리 (실행 파일 다음부터 센 번호)
 
 
 # ---------- #176 리뷰 5: wheel 설치의 버전, 모르면 미확인 ----------

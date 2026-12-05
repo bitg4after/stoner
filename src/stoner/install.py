@@ -56,8 +56,11 @@ _EN = {
         "PYTHONPATH in the listen plist points to code other than the install: {path}",
     "listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})":
         "the listen plist runs a different executable: {exe} (install: {installed})",
-    "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: {args} (기대: listen --channel {names})":
-        "the listen plist command differs from what install-listen writes: {args} (expected: listen --channel {names})",
+    "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: 인자 {n}개, {pos}번째 인자부터 다름{opts} "
+    "(기대: listen --channel {names})":
+        "the listen plist command differs from what install-listen writes: {n} arguments, different from argument "
+        "{pos}{opts} (expected: listen --channel {names})",
+    ", 모르는 옵션 {names}": ", unknown options {names}",
     "실행 중인 listen(pid {pid})의 버전을 확인할 수 없음 (listen {version} · 설치본 {installed})":
         "cannot tell the running listen's (pid {pid}) version (listen {version} · install {installed})",
     "실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})":
@@ -271,12 +274,24 @@ def _plist_problems(data: dict) -> list[str]:
     installed = distribution.command()
     if args and not _same_file(args[0], installed):
         out.append(t("listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})", exe=args[0], installed=installed))
-    from stoner import channels
-    # install-listen 이 쓰는 모양 그대로만: <실행 파일> listen --channel <알려진 채널> (하위 명령·위치 인자·채널까지 전부)
-    if len(args) != 4 or args[1:3] != ["listen", "--channel"] or args[3] not in channels.NAMES:
-        out.append(t("listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: {args} (기대: listen --channel {names})",
-                     args=" ".join(args[1:]) or "-", names="|".join(channels.NAMES)))
+    if shape := _args_shape_problem(args[1:]):
+        out.append(shape)
     return out
+
+
+def _args_shape_problem(rest: list[str]) -> str | None:
+    """인자 배열이 install-listen 이 쓰는 모양(listen --channel <알려진 채널>)과 다르면 안내 한 줄.
+    값은 보이지 않음: 처음 다른 자리, 인자 수, 모르는 옵션 이름(= 뒤 값 뺌)만 (#176 2차 리뷰 ③ — 수동 설치의 토큰 등)."""
+    from stoner import channels
+    expected = ["listen", "--channel", None]  # None: 알려진 채널 이름
+    ok = [w == e if e else w in channels.NAMES for w, e in zip(rest, expected)]
+    if len(rest) == len(expected) and all(ok):
+        return None
+    pos = (ok.index(False) if False in ok else min(len(rest), len(expected))) + 1
+    unknown = list(dict.fromkeys(w.split("=", 1)[0] for w in rest if w.startswith("-") and w.split("=", 1)[0] != "--channel"))
+    opts = t(", 모르는 옵션 {names}", names=" ".join(unknown)) if unknown else ""
+    return t("listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: 인자 {n}개, {pos}번째 인자부터 다름{opts} "
+             "(기대: listen --channel {names})", n=len(rest), pos=pos, opts=opts, names="|".join(channels.NAMES))
 
 
 def _running_problems() -> list[str]:
