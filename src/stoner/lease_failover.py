@@ -181,8 +181,10 @@ def _default_alive(conn, live, rows: dict[str, Row]):
                 state["ids"] = _live_ids(conn, live)
             if sid in state["ids"]:
                 return True
-            # 목록은 일부만 모였을 수 있음 (쓰는 도중인 등록 파일은 건너뜀): 기록된 pid 가 살아 있으면 목록 부재와 충돌 →
-            # 알 수 없음으로 두고 소유권 유지. Codex 는 대화들이 데몬 pid 하나를 같이 써서 pid 가 근거가 못 됨
+            if r.agent in getattr(live, "partial", ()):
+                return None  # 일부를 못 읽은 목록 (쓰는 도중인 등록 파일): 목록에 없음은 종료 근거가 못 됨 — pid 유무와 무관
+            # 기록된 pid 가 살아 있으면 목록 부재와 충돌 → 알 수 없음으로 두고 소유권 유지.
+            # Codex 는 대화들이 데몬 pid 하나를 같이 써서 pid 가 근거가 못 됨
             return None if r.agent != "codex" and r.pid and store._alive(r.pid) else False
         if r.ended_at is not None:
             return False
@@ -190,6 +192,12 @@ def _default_alive(conn, live, rows: dict[str, Row]):
             return None
         return store._alive(r.pid)
     return alive
+
+
+def _turn_started(agent: str | None, adapter: str) -> bool:
+    """저장된 delivery 가 세션의 턴에 닿았다는 근거인지. hook·MCP 로 읽음, claude-rewake·codex-queue(--resume)·herdr prompt 는
+    턴을 일으킴. cmux-message 는 Claude 에는 inbox-wait hook 이 깨워 턴이 되지만 Codex 에는 다음 턴에 읽을 대기열 접수일 뿐."""
+    return not (adapter == "cmux-message" and agent == "codex")
 
 
 def _default_wake(conn):
@@ -374,8 +382,10 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
             conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (RESUME_KIND, row.ref))
         log(f"lease failover: task #{row.task_id} epoch {row.epoch} resumed")
         return "resumed", None
-    if reached_at is None:  # 깨우기가 닿았는지 아직 모름: 알림이 전달됐으면 지금부터 셈, 아니면 계속 기다림 (실패 아님)
-        if event and conn.execute("SELECT 1 FROM delivery WHERE message_id = ?", (event,)).fetchone():
+    if reached_at is None:  # 깨우기가 닿았는지 아직 모름: 알림이 턴에 닿았으면 지금부터 셈, 아니면 계속 기다림 (실패 아님)
+        how = conn.execute("SELECT adapter FROM delivery WHERE message_id = ? AND session_id = ?",
+                           (event, row.sid)).fetchone() if event else None
+        if how and _turn_started(row.agent, how[0]):
             with conn:
                 conn.execute("UPDATE watchdog SET attempt_at = ? WHERE kind = ? AND ref = ?", (clock, RESUME_KIND, row.ref))
         return None, None
