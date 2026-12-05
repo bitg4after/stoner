@@ -1,0 +1,350 @@
+"""M1c-2 contract (docs/design/m1.md "Lease, resume and reassignment"): failover wired to `reassign`.
+
+The listener's manage loop (ingress.watch) calls `lease_failover.check` once per round. It looks at every active
+assignment of a worker task (not the dispatcher's own channel intake) and decides:
+
+- live session, lease not expired → nothing.
+- live session, lease expired → resume first: wake the same session once (fixed notice, the adapter's wake path).
+  Hook activity after that attempt is a successful resume: the same epoch gets a fresh lease (`assignment.revive`),
+  so a resumed session keeps its epoch. No activity for `assignment_resume_sec` after the attempt is a definitive
+  failure.
+- ended session (no process, or a launch that never reached SessionStart in its window) → definitive failure at once:
+  no adapter declares resume@exited (engine_capabilities), so there is nothing to resume with.
+- a pending launch intent for the current epoch (crash between intent and spawn receipt) → reconcile only: settle it
+  `launched` once the session starts, `failed` once its launch window has passed, and never spawn a second time for
+  the same epoch. A failed launch is a definitive failure of that epoch.
+
+On a definitive failure:
+- `assignment_failover` off (default), or on but not approved at the terminal → the board shows it as today
+  (`expired_assignments`) and the dispatcher gets one "reassignment candidate" event per (task, epoch).
+- on and approved → `assignment.reassign` (compare-and-swap on the failed epoch, epoch + 1) to a new session ID,
+  `assignment.intend_launch` for the new epoch, then the launch adapter; a spawn error settles the intent `failed`.
+  The handoff (sender `stoner`) quotes the original request with its ID, the task's last state and note, the latest
+  task-linked reply and the unanswered questions. A concurrent handoff that moved the epoch first wins: nothing
+  launches.
+
+Out of scope (follow-up): carrying `--reassign` through the S9 approval card for `--to new` outside the work root.
+Tests never spawn or end a real session: the adapter (alive · wake · launch) is a fake.
+"""
+import json
+import sys
+import time
+
+import pytest
+
+from stoner import assignment, cli, lease_failover, mailbox, store, tasks
+
+DISP = "d" * 8 + "-0000-0000-0000-000000000001"
+WORK = "w" * 8 + "-0000-0000-0000-000000000002"
+NOW = 1_800_000_000.0
+LEASE = 600
+RESUME = 300
+
+
+@pytest.fixture
+def conn(monkeypatch):
+    monkeypatch.setenv("STONER_LANG", "en")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    c = store.connect()
+    with c:
+        for sid in (DISP, WORK):
+            store.insert_session(c, sid, "claude", "1", "", "/tmp", None, NOW - 1000)
+        c.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES (?, 1.0)", (DISP,))
+        c.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', ?, ?)", (DISP, NOW))
+        store.set_setting(c, "telegram_allowed_users", "U1")
+        store.set_setting(c, "assignment_lease_sec", str(LEASE))
+        store.set_setting(c, "assignment_resume_sec", str(RESUME))
+    yield c
+    c.close()
+
+
+class Clock:
+    """Listener heartbeat samples; `wall` is what the failover round sees as now."""
+
+    def __init__(self, conn, start=NOW):
+        self.conn, self.wall = conn, start
+        assignment.tick(conn, start)
+
+    def run(self, seconds, step=60):
+        while seconds > 0:
+            s = min(step, seconds)
+            self.wall += s
+            seconds -= s
+            assignment.tick(self.conn, self.wall)
+
+
+class FakeAdapter:
+    """alive · wake · launch, recorded. Nothing real is spawned, woken or ended."""
+
+    def __init__(self, alive=(WORK, DISP)):
+        self.alive_set, self.woken, self.launched, self.fail_launch = set(alive), [], [], False
+
+    def alive(self, sid: str) -> bool:
+        return sid in self.alive_set
+
+    def wake(self, sid: str) -> bool:
+        self.woken.append(sid)
+        return True
+
+    def launch(self, conn, sid: str, cwd: str, title: str | None) -> None:
+        self.launched.append(sid)
+        if self.fail_launch:
+            raise OSError("spawn failed")
+
+    def check(self, conn, now):
+        return lease_failover.check(conn, now, alive=self.alive, wake=self.wake, launch=self.launch)
+
+
+def enable(conn) -> None:
+    with conn:
+        store.set_setting(conn, "assignment_failover", "on")
+        store.approve_setting(conn, "assignment_failover")
+
+
+def assigned(conn, text="fix the release script") -> tuple[int, str]:
+    """A channel request the dispatcher handed to WORK, accepted and given progress: (task id, handoff id)."""
+    with conn:
+        src = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
+                           body=text, now=NOW - 600, external_ok=True)
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, "
+                     "received_at) VALUES ('telegram', ?, 'T1', 'U1', ?, 'routed', ?, ?)", (f"T1:{src}", text, src,
+                                                                                           NOW - 600))
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="do it",
+                           now=NOW - 500, subject="release script", refs=[f"#{src}"])
+    (tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+    with conn:
+        conn.execute("UPDATE task SET state = 'working', note = 'tests pass, PR not opened' WHERE id = ?", (tid,))
+        mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
+                     body="Patched build.sh. Should I also bump the version?", now=NOW - 100)
+    return tid, src
+
+
+def epochs(conn, tid):
+    return conn.execute("SELECT epoch, session_id, ended_at IS NOT NULL, reason FROM assignment WHERE task_id = ? "
+                        "ORDER BY epoch", (tid,)).fetchall()
+
+
+def events_to(conn, sid):
+    return [b for (b,) in conn.execute("SELECT body FROM message WHERE kind = 'event' AND to_value = ? "
+                                       "ORDER BY created_at, rowid", (sid,))]
+
+
+def intents(conn, tid):
+    return conn.execute("SELECT epoch, state FROM launch_intent WHERE task_id = ? ORDER BY epoch", (tid,)).fetchall()
+
+
+def touch(conn, sid, at):
+    with conn:
+        conn.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (at, sid))
+
+
+def run_cli(monkeypatch, capsys, *argv) -> tuple[int, str]:
+    monkeypatch.setattr(sys, "argv", ["stoner", *argv])
+    code = 0
+    try:
+        cli.main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    out = capsys.readouterr()
+    return code, out.out + out.err
+
+
+# ---------------------------------------------------------------- off by default: show and tell once
+
+def test_off_by_default_only_tells_the_dispatcher_once(conn, monkeypatch, capsys):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    assert not lease_failover.enabled(conn)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + 600)
+    assert fake.woken == [] and fake.launched == []
+    assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+    told = [b for b in events_to(conn, DISP) if f"#{tid}" in b]
+    assert len(told) == 1 and "epoch 1" in told[0] and "candidate" in told[0]
+    code, out = run_cli(monkeypatch, capsys, "task", "--json")
+    assert code == 0 and [a["task_id"] for a in json.loads(out)["expired_assignments"]] == [tid]
+
+
+def test_on_without_terminal_approval_stays_off(conn, monkeypatch, capsys):
+    tid, _ = assigned(conn)
+    code, out = run_cli(monkeypatch, capsys, "config", "set", "assignment_failover", "on")
+    assert code == 0 and "approve" in out  # pytest's stdin is not a terminal: saved, not approved
+    assert not lease_failover.enabled(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_candidate_notice_survives_the_watchdog_prune_window(conn):
+    from stoner import watchdog
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    later = clock.wall + 3 * 86400
+    watchdog.prune(conn, later)
+    fake.check(conn, later)
+    assert len([b for b in events_to(conn, DISP) if f"#{tid}" in b]) == 1
+
+
+# ---------------------------------------------------------------- on: resume first
+
+def test_live_unexpired_assignment_is_left_alone(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE - 120)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [] and fake.launched == [] and len(epochs(conn, tid)) == 1
+
+
+def test_expired_live_session_is_woken_first_and_a_resume_keeps_the_epoch(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [WORK] and fake.launched == []
+    fake.check(conn, clock.wall + 30)
+    assert fake.woken == [WORK]  # one attempt per expiry, not one per round
+    touch(conn, WORK, clock.wall + 60)  # the session answered the wake
+    fake.check(conn, clock.wall + 90)
+    assert [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+    assert assignment.heartbeat(conn, tid, 1, WORK) is not None  # fresh lease on the same epoch
+    assert fake.launched == []
+
+
+def test_revive_is_a_compare_and_swap_on_the_epoch(conn):
+    tid, _ = assigned(conn)
+    clock = Clock(conn)
+    clock.run(LEASE + 60)
+    with pytest.raises(assignment.Stale):
+        assignment.revive(conn, tid, 2, WORK)
+    with pytest.raises(assignment.Stale):
+        assignment.revive(conn, tid, 1, DISP)
+    until = assignment.revive(conn, tid, 1, WORK)
+    assert until == assignment.active_clock(conn) + LEASE
+
+
+def test_no_answer_within_resume_window_reassigns_under_cas(conn):
+    tid, src = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + RESUME - 10)
+    assert fake.launched == []
+    fake.check(conn, clock.wall + RESUME + 10)
+    assert len(fake.launched) == 1
+    new = fake.launched[0]
+    rows = epochs(conn, tid)
+    assert [r[:3] for r in rows] == [(1, WORK, True), (2, new, False)]
+    assert intents(conn, tid) == [(2, "launched")]
+    assert tasks.get(conn, tid).owner == new
+    with pytest.raises(assignment.Stale):  # the old session is fenced out
+        assignment.heartbeat(conn, tid, 1, WORK)
+    (sender, body) = conn.execute("SELECT m.sender, m.body FROM message m JOIN task t ON t.handoff_id = m.id "
+                                  "WHERE t.id = ?", (tid,)).fetchone()
+    assert sender == "stoner"
+    assert f"#{src}" in body and "fix the release script" in body
+    assert "Should I also bump the version?" in body and "unanswered" in body.lower()
+    assert "working" in body and "tests pass, PR not opened" in body
+    assert any(f"#{tid}" in b and new[:8] in b for b in events_to(conn, DISP))
+
+
+def test_ended_session_is_a_definitive_failure_without_a_wake(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    clock.run(60)  # lease still running: the session ended, that alone is definitive
+    fake.check(conn, clock.wall)
+    assert fake.woken == [] and len(fake.launched) == 1
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, True), (2, fake.launched[0], False)]
+
+
+def test_dispatcher_intake_tasks_are_not_failed_over(conn):
+    with conn:
+        mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
+                     body="status?", now=NOW - 600, external_ok=True)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=())
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall + RESUME + 10)
+    assert fake.woken == [] and fake.launched == []
+
+
+# ---------------------------------------------------------------- launch intents
+
+def test_failed_spawn_settles_failed_and_the_next_round_reassigns_once_more(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    fake.fail_launch = True
+    fake.check(conn, clock.wall)
+    assert intents(conn, tid) == [(2, "failed")]
+    fake.check(conn, clock.wall + 5)
+    assert intents(conn, tid) == [(2, "failed"), (3, "failed")]
+    assert len(fake.launched) == 2 and len(set(fake.launched)) == 2  # never a second spawn for epoch 2
+    fake.fail_launch = False
+    fake.check(conn, clock.wall + 10)
+    assert intents(conn, tid)[-1] == (4, "launched")
+
+
+def test_uncertain_launch_is_reconciled_not_relaunched(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    # a round that crashed after the intent and before the spawn receipt
+    new = "n" * 8 + "-0000-0000-0000-000000000009"
+    epoch, _ = assignment.reassign(conn, tid, 1, new, clock.wall)
+    assignment.intend_launch(conn, tid, epoch, clock.wall)
+    fake.check(conn, clock.wall + 10)
+    assert fake.launched == [] and intents(conn, tid) == [(2, "pending")]
+    with conn:  # the launch did happen: the session starts
+        store.insert_session(conn, new, "claude", "1", "", "/tmp", None, clock.wall + 20)
+    fake.alive_set.add(new)
+    fake.check(conn, clock.wall + 30)
+    assert fake.launched == [] and intents(conn, tid) == [(2, "launched")]
+    assert [r[:3] for r in epochs(conn, tid)][-1] == (2, new, False)
+
+
+def test_uncertain_launch_past_its_window_fails_then_reassigns(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    new = "n" * 8 + "-0000-0000-0000-000000000009"
+    epoch, _ = assignment.reassign(conn, tid, 1, new, clock.wall)
+    assignment.intend_launch(conn, tid, epoch, clock.wall)
+    late = clock.wall + lease_failover.LAUNCH_GRACE + 10
+    fake.check(conn, late)
+    assert intents(conn, tid)[0] == (2, "failed")
+    fake.check(conn, late + 5)
+    assert intents(conn, tid)[-1] == (3, "launched") and len(fake.launched) == 1
+
+
+def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    other = "o" * 8 + "-0000-0000-0000-000000000003"
+    assignment.reassign(conn, tid, 1, other, clock.wall)  # the dispatcher moved it first
+    assert lease_failover.replace(conn, tid, 1, clock.wall, launch=fake.launch, reason="ended") is None
+    assert fake.launched == []
+
+
+# ---------------------------------------------------------------- wiring
+
+def test_listener_round_runs_the_failover_check(conn, monkeypatch):
+    from stoner import ingress
+    calls = []
+    monkeypatch.setattr(lease_failover, "check", lambda c, now, **kw: calls.append(now) or [])
+    ingress.watch(conn, None, NOW, live=None, log=lambda *_: None)
+    assert calls == [NOW]
+
+
+def test_setting_is_listed_with_its_help(conn, monkeypatch, capsys):
+    code, out = run_cli(monkeypatch, capsys, "config")
+    assert code == 0 and "assignment_failover" in out and "assignment_resume_sec" in out
