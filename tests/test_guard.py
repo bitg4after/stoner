@@ -346,6 +346,29 @@ def test_self_protect_allows_listing_only(monkeypatch, tmp_path):
     for tool, tool_input in [("Read", {"file_path": str(data / "listen.log")}), ("Grep", {"pattern": "x", "path": str(data)})]:
         assert guard.self_protect(tool, tool_input, "/tmp"), tool
 
+
+def test_self_protect_resolves_bare_names_in_cwd(monkeypatch, tmp_path):
+    """점·슬래시 없는 이름의 링크(`ln -s <db> rl; cat rl`)도 작업 폴더에 있으면 풀어서 판정 (#140 리뷰 후속).
+    평범한 파일·데이터 밖 링크·없는 이름은 그대로 두고, 낱말이 너무 많아 다 못 찾아보면 확인."""
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "h/app"))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "h/app/data/db.sqlite"))
+    store.connect().close()
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "rl").symlink_to(Path("../h/app/data/db.sqlite"))
+    (work / "chain1").symlink_to(Path("rl"))
+    (work / "dl").symlink_to(store.data_dir())
+    (work / "README").write_text("x")
+    (work / "ol").symlink_to(work / "README")
+    for command in ["cat rl", "ls && cat rl", "cat chain1", "echo $(cat rl)", "cat -- rl", "cat --file=rl",
+                    "cat 'rl'", "cat dl", "head rl"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["cat README", "cat ol", "cat nothing here", "ls rl", "ls -la dl", "git status"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    many = "echo " + " ".join(f"w{i}" for i in range(guard.MAX_BARE_WORDS + 1))
+    assert guard.self_protect("Bash", {"command": many}, str(work))
+    assert guard.self_protect("Bash", {"command": "echo " + "same " * (guard.MAX_BARE_WORDS + 5)}, str(work)) is None
+
 # ---------- 우회 막기 (보안 #15) ----------
 
 def _guarded_session(conn, sid, now, agent="claude"):

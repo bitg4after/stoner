@@ -721,7 +721,14 @@ const MAX_PATH_WORDS: usize = 20_000;
 /// Python 은 shellscan 이 `$'…'`·`$"…"` 따옴표를 벗기고 줄 이음(`\`+줄바꿈)을 이어 붙인 뒤 낱말을 봄.
 /// `$'…'`·`$"…"` 은 이스케이프·변수까지 같게 풀기 어려워 보이면 None (Python 에 넘김). 줄 이음은 이어 붙인 낱말과
 /// 원래 낱말을 모두 넣음 (작은따옴표 안의 `\`+줄바꿈은 글자 그대로라서). 낱말이 너무 많아도 None
+#[cfg(test)]
 fn path_words(command: &str) -> Option<Vec<String>> {
+    command_words(command).map(|(paths, _)| paths)
+}
+
+/// (경로 낱말, 경로처럼 안 보이는 낱말). 뒤쪽은 guard._bare_words 처럼 `/`·`.`·`~` 없는 낱말 (`-` 로 시작해도 넣음 —
+/// cwd 에 있는지는 부르는 쪽이 lstat 으로 봄: `ln -s <db> rl; cat rl`). 어느 쪽이든 MAX_PATH_WORDS 를 넘으면 None
+fn command_words(command: &str) -> Option<(Vec<String>, Vec<String>)> {
     if command.contains("$'") || command.contains("$\"") {
         return None;
     }
@@ -730,18 +737,16 @@ fn path_words(command: &str) -> Option<Vec<String>> {
         words.extend(shell_words(&command.replace("\\\n", "")));
     }
     let mut seen = std::collections::HashSet::new();
-    let out: Vec<String> = words
+    let (paths, bare): (Vec<String>, Vec<String>) = words
         .into_iter()
         .map(|w| match w.split_once('=') {
             Some((_, v)) if w.starts_with('-') => v.to_string(),
             _ => w,
         })
-        .filter(|w| {
-            !w.is_empty() && !w.starts_with('-') && (w.contains('/') || w.contains('.') || w.starts_with('~'))
-        })
-        .filter(|w| seen.insert(w.clone()))
-        .collect();
-    (out.len() <= MAX_PATH_WORDS).then_some(out)
+        .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+        .partition(|w| w.contains('/') || w.contains('.') || w.starts_with('~'));
+    let paths: Vec<String> = paths.into_iter().filter(|w| !w.starts_with('-')).collect();
+    (paths.len() <= MAX_PATH_WORDS && bare.len() <= MAX_PATH_WORDS).then_some((paths, bare))
 }
 
 /// realpath 가 본 경로 → 링크면 그 대상 (낱말이 많아도 같은 앞부분을 다시 lstat 하지 않게)
@@ -803,7 +808,12 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
         return Some(Vec::new());
     };
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
-        (Some("Bash"), Some(Value::String(c))) => path_words(c)?,
+        (Some("Bash"), Some(Value::String(c))) => {
+            // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
+            let (mut paths, bare) = command_words(c)?;
+            paths.extend(bare.into_iter().filter(|w| std::fs::symlink_metadata(format!("{cwd}/{w}")).is_ok()));
+            paths
+        }
         _ => ["file_path", "notebook_path", "path"]
             .iter()
             .filter_map(|k| ti.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
@@ -1124,6 +1134,19 @@ mod tests {
         let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("d/{i} ")).collect();
         assert_eq!(path_words(&many), None);
         assert!(path_words(&"d/same ".repeat(MAX_PATH_WORDS + 5)).is_some());
+    }
+
+    #[test]
+    fn bare_words_cover_python_bare_words() {
+        // guard._bare_words: `/`·`.`·`~` 없는 낱말, 옵션 값, `-` 로 시작하는 것까지 (cwd 에 있는지는 부르는 쪽이 봄)
+        let (paths, bare) = command_words("ls && cat rl | head; echo $(cat chain1) --file=lnk -- -x 'q w' a/b").unwrap();
+        for w in ["rl", "chain1", "lnk", "-x", "q w", "ls", "cat"] {
+            assert!(bare.iter().any(|x| x == w), "{w} not in {bare:?}");
+        }
+        assert!(!bare.iter().any(|x| x == "a/b") && paths.iter().any(|x| x == "a/b"));
+        let many: String = (0..=MAX_PATH_WORDS).map(|i| format!("w{i} ")).collect();
+        assert_eq!(command_words(&many), None);
+        assert!(command_words(&"same ".repeat(MAX_PATH_WORDS + 5)).is_some());
     }
 
     #[test]
