@@ -65,6 +65,10 @@ def dump(db: Path, tmp: Path) -> dict:
         "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
             "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
         "guard": sorted(conn.execute("SELECT session_id, peer FROM session_guard")),
+        # 보낸 쪽 확인 실패 기록 (MCP send 의 session 인자가 호출 세션과 다르면 Python·Rust 둘 다 같은 트랜잭션에 씀)
+        "unverified": sorted(label.get(r[0], r[0]) for r in conn.execute(
+            "SELECT message_id FROM message_unverified_sender")) if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'message_unverified_sender'").fetchone() else [],
         "message_tags": [r[0] for r in conn.execute("SELECT tags FROM message ORDER BY created_at, rowid")],
         "work_tag": sorted((r[0], r[1], label.get(r[2].removeprefix("msg:"), r[2]) if r[2] else r[2], t(r[3]))
                            for r in conn.execute("SELECT work_unit_id, tag, source, removed_at FROM work_tag")),
@@ -135,15 +139,19 @@ def mcp_seed(root: str, sleeper: int, codex: bool, lang_db: str | None, dispatch
         # 역할(session_role)로 두면 다른 send 가 dispatcher 경유로 바뀌어서 stoner 가 띄운 dispatcher 기록으로
         conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('c1', 1.0)")
         store.set_setting(conn, "slack_allowed_users", "U1")
+        # aaaa0006: 확인된 dispatcher 배정 표시 + 채널 원문 표시. aaaa0007: 보낸 쪽 확인 실패(사칭)라 배정 표시 없음
         for mid, kind, snd, tv, body, refs in (("aaaa0005", "handoff", "external:slack", "c1", "사용자 원문", "[]"),
-                                               ("aaaa0006", "handoff", "c1", "c2", "요약", '["#aaaa0005"]')):
+                                               ("aaaa0006", "handoff", "c1", "c2", "요약", '["#aaaa0005"]'),
+                                               ("aaaa0007", "handoff", "c1", "c2", "사칭", "[]")):
             conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
                          "expires_at) VALUES (?,?,?, 'session', ?,?,?, 'normal', 'submitted', ?, ?)",
                          (mid, kind, snd, tv, body, refs, now - 300, now + 259200))
+        conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES ('aaaa0007')")
         conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
                      "VALUES ('slack', 'D1:1', 'D1', 'U1', '사용자 원문', 'routed', 'aaaa0005', 1.0)")
-        conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
-                     "VALUES ('aaaa0006', 'c2', 'hook-inject', 'delivered', ?)", (now - 200,))
+        for mid in ("aaaa0006", "aaaa0007"):
+            conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
+                         "VALUES (?, 'c2', 'hook-inject', 'delivered', ?)", (mid, now - 200))
         if lang_db:
             store.set_setting(conn, "lang", lang_db)
         if dispatcher:  # 작업 세션의 send 가 dispatcher 경유로 바뀜 → Rust 는 Python 에 넘김
@@ -333,6 +341,11 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     diffs = [(label, a, b) for (label, a), (_, b) in zip(results["py"], results["rs"]) if a != b]
     assert not diffs, "\n".join(f"{label}\n  py={a}\n  rs={b}" for label, a, b in diffs[:5])
     assert dumps["py"] == dumps["rs"], first_diff(dumps["py"], dumps["rs"])
+    # inbox 의 배정 표시: 확인된 dispatcher(c1) handoff 에는 있고 보낸 쪽 확인 실패(aaaa0007)에는 없음 (둘 다 없어서 같은 게 아님)
+    inbox = dict(results["rs"])["inbox c2"]  # JSON 응답 글: 줄바꿈은 \n 으로 이스케이프됨
+    heads = {mid: re.search(rf"#{mid}[^\\\"]*", inbox).group() for mid in ("aaaa0006", "aaaa0007")}
+    assert "from c1 · dispatcher " in heads["aaaa0006"], heads
+    assert heads["aaaa0007"].endswith("from c1"), heads
 
 
 def test_mcp_stateless_ack_keeps_finished_handoff_ack_time(native_dir, tmp_path):
@@ -429,11 +442,15 @@ def hook_seed(root: Path, sleeper: int, lang: str | None):
         store.set_setting(conn, "slack_allowed_users", "U1")
         # zz 터미널 입력(p0000001)을 근거로 단 handoff (m-term, 사용자 원문 참고 · 터미널 표시)
         conn.execute("INSERT INTO terminal_prompt VALUES ('p0000001', 'zz', '터미널 \"원문\"\n둘째', 1.0)")
-        for mid, snd, tv, refs in (("m-user", "external:slack", "zz", "[]"), ("m-ref", "zz", "s2", '["#m-user"]'),
-                                   ("m-term", "zz", "s2", '["#p0000001"]')):
+        # m-ref·m-term·m-zev 는 dispatcher 작업 배정 표시, m-fake 는 보낸 쪽 확인 실패라 표시 없음
+        for mid, kind, snd, tv, refs in (("m-user", "handoff", "external:slack", "zz", "[]"),
+                                         ("m-ref", "handoff", "zz", "s2", '["#m-user"]'),
+                                         ("m-term", "handoff", "zz", "s2", '["#p0000001"]'),
+                                         ("m-fake", "handoff", "zz", "s2", "[]"), ("m-zev", "event", "zz", "s2", "[]")):
             conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
-                         "expires_at) VALUES (?, 'handoff', ?, 'session', ?, '요약', ?, 'normal', 'submitted', ?, ?)",
-                         (mid, snd, tv, refs, now - 5, now + 3600))
+                         "expires_at) VALUES (?, ?, ?, 'session', ?, '요약', ?, 'normal', ?, ?, ?)",
+                         (mid, kind, snd, tv, refs, "submitted" if kind == "handoff" else "open", now - 5, now + 3600))
+        conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES ('m-fake')")
         conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
                      "VALUES ('slack', 'D1:1', 'D1', 'U1', '원문 \"하나\"\n둘\u2028셋', 'routed', 'm-user', 1.0)")
         if lang:
@@ -527,6 +544,11 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     assert py[1] == rs[1], first_diff(py[1], rs[1])
     assert py[2] == rs[2]
     assert py[3] == rs[3]  # 오류 사건도 같음 (잘못된 입력은 둘 다 Python 이 처리. 느림은 실행 환경마다 달라 뺌)
+    # 같은 출력이 '둘 다 표시 없음' 으로 맞은 게 아님: 확인된 dispatcher 배정에는 표시, 보낸 쪽 확인 실패에는 없음
+    injected = "\n".join(step[3] for step in rs[0])
+    mark = "dispatcher assignment" if lang == "en" else "dispatcher 작업 배정"
+    assert f"#m-zev [event] from zz · {mark}" in injected
+    assert "#m-fake [handoff/submitted] from zz\\n" in injected
 
 
 @pytest.mark.parametrize("term", [

@@ -1727,7 +1727,8 @@ def test_dispatcher_handoff_of_user_request_shows_mark_and_original(conn, relay_
     mid = handoff(conn, "disp", f"#{r.message_id}")
     lines = delivered_context(conn).splitlines()
     head = next(x for x in lines if x.startswith(f"- #{mid} "))
-    assert head == f"- #{mid} [handoff/submitted] from disp · 채널 원문 참고 · slack #{r.message_id}"
+    # 확인된 dispatcher 의 handoff 라 작업 배정 표시가 앞 (test_dispatcher_assignment_notice)
+    assert head == f"- #{mid} [handoff/submitted] from disp · dispatcher 작업 배정 · 채널 원문 참고 · slack #{r.message_id}"
     assert lines[lines.index(head) + 1] == '  원문: "데이터독 \\"알림\\" 원인\\n조사해 줘"'
     assert lines[lines.index(head) + 2] == "    dispatcher 요약"
     assert "채널 원문 참고 · <채널> #<id>" in lines[0]  # 머리말 안내
@@ -1788,7 +1789,7 @@ def test_dispatcher_terminal_prompt_quoted_in_handoff(conn, relay_setup):
     mid = handoff(conn, "disp", f"#{pid}", body="push·PR 진행")
     lines = delivered_context(conn).splitlines()
     head = next(x for x in lines if x.startswith(f"- #{mid} "))
-    assert head == f"- #{mid} [handoff/submitted] from disp · 사용자 원문 참고 · 터미널 #{pid}"
+    assert head == f"- #{mid} [handoff/submitted] from disp · dispatcher 작업 배정 · 사용자 원문 참고 · 터미널 #{pid}"
     assert lines[lines.index(head) + 1] == '  원문: "끝나면 push 하고 \\"PR\\" 만들어"'
     assert "사용자 원문 참고 · 터미널 #<id>" in lines[0]  # 머리말 안내
     # 할 일표에도 refs 없이 넘긴 것처럼 한 줄
