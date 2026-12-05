@@ -311,10 +311,13 @@ def _unguardable(conn, to_type: str, to_value: str | None) -> bool:
 
 def reply_target(conn: sqlite3.Connection, message_id: str) -> tuple[str, str, str | None] | None:
     """답장 주소 (to_type, to_value, 원 메시지 티켓). 원 발신자가 세션이면 그 세션, external:<채널> 이면 그 채널.
-    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 등) None."""
-    orig = conn.execute("SELECT sender, ticket_key FROM message WHERE id = ?", (message_id,)).fetchone()
+    stoner 가 보낸 handoff(M1c 재배정, assignment.reassign)면 dispatcher 역할로.
+    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 알림 등) None."""
+    orig = conn.execute("SELECT sender, ticket_key, kind FROM message WHERE id = ?", (message_id,)).fetchone()
     if not orig:
         return None
+    if orig[0] == "stoner" and orig[2] == "handoff":
+        return "role", DISPATCHER_ROLE, orig[1]
     if orig[0] == EXTERNAL_PREFIX + "net":  # agentnet 으로 받아 승인한 메시지 → 보낸 에이전트
         from stoner.agentnet import inbox
         ref = inbox.reply_ref(conn, message_id)
@@ -346,9 +349,34 @@ def _matches(msg: Message, session_id: str, agent: str, worktrees: set[str], tic
 def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[Message]:
     """이 세션이 아직 전달받지 않은, 만료 전 메시지. ticket·worktree 수신자는 세션이 만진 worktree 로 판정
     (티켓은 worktree 경로의 키 + sync 가 기록한 작업 단위)."""
+    scope = _scope(conn, session_id)
+    if not scope:
+        return []
+    agent, worktrees, tickets = scope
+    rows = conn.execute(
+        f"SELECT {READ_COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
+        f"AND {GUARD_DELIVERY_SQL.format(agent='?')} "
+        "ORDER BY created_at",
+        (now, session_id, agent),
+    ).fetchall()
+    return [m for m in map(_row, rows) if _matches(m, session_id, agent, worktrees, tickets)]
+
+
+def addressed_to(conn: sqlite3.Connection, session_id: str, sender: str, to_type: str, to_value: str | None) -> bool:
+    """이 주소로 보낸 메시지를 이 세션이 받게 되는지 (pending_for 와 같은 판정, 메시지를 만들지 않음). M8 미리보기용."""
+    scope = _scope(conn, session_id)
+    if not scope:
+        return False
+    probe = Message("", "event", sender, to_type, to_value, None, None, "", [], None, "normal", "submitted", 0.0)
+    return _matches(probe, session_id, *scope)
+
+
+def _scope(conn: sqlite3.Connection, session_id: str) -> tuple[str, set[str], set[str]] | None:
+    """(엔진, 만진 worktree, 티켓·작업 단위). 세션이 없으면 None."""
     row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
     if not row:
-        return []
+        return None
     worktrees = {r[0] for r in conn.execute(
         "SELECT worktree_path FROM session_worktree WHERE session_id = ?", (session_id,))}
     from stoner.git_scan import extract_ticket  # git_scan 은 무거워서(스레드 풀 등) 필요할 때만
@@ -359,14 +387,7 @@ def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[M
         tickets |= {r[0] for r in conn.execute(
             f"SELECT work_unit_id FROM worktree WHERE path IN ({marks}) AND work_unit_id NOT LIKE 'untracked:%'",
             tuple(worktrees))}
-    rows = conn.execute(
-        f"SELECT {READ_COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
-        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
-        f"AND {GUARD_DELIVERY_SQL.format(agent='?')} "
-        "ORDER BY created_at",
-        (now, session_id, row[0]),
-    ).fetchall()
-    return [m for m in map(_row, rows) if _matches(m, session_id, row[0], worktrees, tickets)]
+    return row[0], worktrees, tickets
 
 
 def wake_eligible(m: Message) -> bool:

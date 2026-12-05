@@ -8,8 +8,9 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
+from stoner import engine_capabilities
 from stoner import sync as sync_mod
 
 _EN = {
@@ -44,6 +45,19 @@ _EN = {
     "메모 내용이 비어 있음": "memo text is empty",
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
+    "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
+    "--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)":
+        "--require works only with --explain (enforcing required capabilities comes later)",
+    "--json 은 --explain 과 함께만": "--json works only with --explain",
+    "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
+    "부족: {caps}": "missing: {caps}",
+    "추천 대상: {target} · 다음: {action}": "suggested target: {target} · next: {action}",
+    "대안: {ids}": "alternatives: {ids}",
+    "보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)":
+        "preview recipients and engine capabilities without sending (M8 explain-only)",
+    "미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)":
+        "capability to check in the preview (with --explain, repeatable)",
+    "--explain 결과를 JSON 으로": "print the --explain result as JSON",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
     "완료 작업 정리 (기본 dry-run)": "clean up finished work (dry-run by default)",
@@ -335,9 +349,13 @@ _EN = {
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
     "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
-    "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가":
-        "user request board: no args shows it, set changes state or next step, add creates one by hand",
-    "set: 할 일 번호 또는 원 채널 메시지·handoff ID": "set: task number, or the source channel message / handoff ID",
+    "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가, heartbeat 로 내 배정 lease 갱신":
+        "user request board: no args shows it, set changes state or next step, add creates one by hand, "
+        "heartbeat renews my assignment's lease",
+    "set·heartbeat: 할 일 번호 또는 원 채널 메시지·handoff ID":
+        "set, heartbeat: task number, or the source channel message / handoff ID",
+    "heartbeat: 받은 handoff 의 epoch (inbox 의 'task #<id> · epoch <n>')":
+        "heartbeat: the epoch of the handoff you received (inbox line 'task #<id> · epoch <n>')",
     "add: 제목": "add: title",
     "다음 할 일 한 줄 (빈 글자면 지움)": "next step, one line (empty clears it)",
     "맡은 세션 ID": "owning session ID",
@@ -524,9 +542,12 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_task(args: argparse.Namespace) -> None:
-    from stoner import tasks
+    from stoner import assignment, tasks
     conn, now = store.connect(), time.time()
     try:
+        if args.action == "heartbeat":  # M1c: renew this session's lease on one task/epoch (own transaction)
+            print(tasks.heartbeat(conn, args.id or "", args.epoch, _current_session(None)))
+            return
         with conn:
             if args.action == "set":
                 task = tasks.update(conn, args.id, now, state=args.state, next_step=args.next, owner=args.owner,
@@ -540,6 +561,7 @@ def cmd_task(args: argparse.Namespace) -> None:
                 print(f"#{tid}")
                 return
     except (KeyError, ValueError) as e:
+        assignment.record_refusal(conn, e, now)  # M6: a refused stale or expired writer
         raise SystemExit(e.args[0])
     print(tasks.as_json(conn, now) if args.json else tasks.render(conn, now))
 
@@ -600,6 +622,10 @@ def cmd_send(args: argparse.Namespace) -> None:
     def failed(reason: str) -> SystemExit:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
 
+    if args.require and not args.explain:
+        raise failed(t("--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)"))
+    if args.json and not args.explain:
+        raise failed(t("--json 은 --explain 과 함께만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
     verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
@@ -615,6 +641,8 @@ def cmd_send(args: argparse.Namespace) -> None:
         args.ticket = args.ticket or orig_ticket
     elif args.to != "broadcast":
         to_type, _, to_value = args.to.partition(":")
+        if to_type == "new" and args.explain:
+            raise failed(t("--explain 은 --to new 를 지원하지 않음"))
         if to_type == "new":
             from stoner import ingress, remote
             try:
@@ -645,6 +673,9 @@ def cmd_send(args: argparse.Namespace) -> None:
             to_value = str(root) if root else to_value
     if args.engine or args.model:
         raise failed("--engine, --model require --to new")
+    if args.explain:
+        _explain_send(conn, args, sender, kind, to_type, to_value, failed)
+        return
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
         with conn:
@@ -674,6 +705,31 @@ def cmd_send(args: argparse.Namespace) -> None:
     if r.notice:
         print(r.notice, file=sys.stderr)
     _push(conn)
+
+
+def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
+    """M8 explain-only: 평소 send 가 닿을 곳과 요구 능력 충족 여부만 보여 줌. 메시지·전달·대기자 변경 없음."""
+    try:
+        r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
+    except ValueError as e:
+        raise failed(str(e))
+    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
+    plan = engine_capabilities.explain(
+        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
+        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
+    if args.json:
+        print(json.dumps(plan, ensure_ascii=False))
+        return
+    print(t("미리보기 (보내지 않음): {address} · 필요 능력 {required}",
+            address=plan["address"], required=", ".join(plan["required"]) or "-"))
+    if plan["notice"]:
+        print(plan["notice"])
+    for rec in plan["recipients"]:
+        print(f"  {rec['session_id'][:8]} {rec['engine']}/{rec['transport'] or '-'} "
+              + (t("부족: {caps}", caps=", ".join(rec["missing"])) if rec["missing"] else "ok"))
+    print(t("추천 대상: {target} · 다음: {action}", target=plan["target"] or "-", action=plan["next_action"]))
+    if plan["alternatives"]:
+        print(t("대안: {ids}", ids=", ".join(s[:8] for s in plan["alternatives"])))
 
 
 def _push(conn) -> None:
@@ -821,7 +877,9 @@ def cmd_ack(args: argparse.Namespace) -> None:
     try:
         with conn:
             mailbox.ack(conn, args.id, session, time.time(), args.state)
-    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous) — 아무것도 안 바뀜
+    except ValueError as e:  # M1b: 지난 배정의 ACK (assignment.Stale·Ambiguous), M1c: 만료(Expired) — 아무것도 안 바뀜
+        from stoner import assignment
+        assignment.record_refusal(conn, e, time.time())
         raise SystemExit(str(e))
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
@@ -861,6 +919,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in assignment.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
@@ -1031,9 +1090,11 @@ def main() -> None:
     who_p = sub.add_parser("who", help=t("살아 있는 에이전트 세션 목록 (MCP who 와 같음, 읽기만)"))
     who_p.add_argument("--tag", help=t("이 태그가 붙은 작업 단위에서 작업한 세션만"))
     from stoner import tasks as tasks_mod
-    task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가"))
-    task_p.add_argument("action", nargs="?", choices=["list", "set", "add"], default="list")
-    task_p.add_argument("id", nargs="?", help=t("set: 할 일 번호 또는 원 채널 메시지·handoff ID"))
+    task_p = sub.add_parser("task", help=t("사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가, "
+                                           "heartbeat 로 내 배정 lease 갱신"))
+    task_p.add_argument("action", nargs="?", choices=["list", "set", "add", "heartbeat"], default="list")
+    task_p.add_argument("id", nargs="?", help=t("set·heartbeat: 할 일 번호 또는 원 채널 메시지·handoff ID"))
+    task_p.add_argument("--epoch", type=int, help=t("heartbeat: 받은 handoff 의 epoch (inbox 의 'task #<id> · epoch <n>')"))
     task_p.add_argument("words", nargs="*", help=t("add: 제목"))
     task_p.add_argument("--state", choices=list(tasks_mod.STATES))
     task_p.add_argument("--next", help=t("다음 할 일 한 줄 (빈 글자면 지움)"))
@@ -1192,7 +1253,13 @@ def main() -> None:
                       help=t("채널로 보낼 파일 (channel 주소만, report 폴더·attach_dirs 안, 여러 번 가능)"))
     send.add_argument("--ask", action="append", default=[], metavar="TOKEN",
                       help=t("dispatcher 가 넘겨받은 질문의 실제 내용·버튼을 이 글 아래에 붙임 (channel 주소만, 여러 번 가능)"))
-    rem = sub.add_parser("remote", help=t("권한 확인·질문 원격 해소 (dispatcher 용)"))
+    send.add_argument("--explain", action="store_true",
+                      help=t("보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)"))
+    send.add_argument("--require", action="append", default=[], metavar="CAPABILITY",
+                      choices=engine_capabilities.CAPABILITIES,
+                      help=t("미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)"))
+    send.add_argument("--json", action="store_true", help=t("--explain 결과를 JSON 으로"))
+    rem =sub.add_parser("remote", help=t("권한 확인·질문 원격 해소 (dispatcher 용)"))
     rem_sub = rem.add_subparsers(dest="remote_cmd", required=True)
     ra = rem_sub.add_parser("answer", help=t("사용자가 글로 한 답을 질문·입력 대기에 넘김 (권한 확인은 안 됨)"))
     ra.add_argument("token")

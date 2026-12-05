@@ -19,12 +19,13 @@ WAKE_ATTEMPT = PREFIX + "wake_attempt"
 OWNER_TRANSITION = PREFIX + "owner_transition"
 GUARD_PROMPT = PREFIX + "guard_prompt"
 GUARD_LABEL = PREFIX + "guard_label"
+STALE_WRITE = PREFIX + "stale_write"  # M1c: a refused write of a superseded or expired assignment (assignment.py)
 # M2b: one row per managed Codex turn with ledger write counts (events, deferred, failed_writes, dropped).
 # The missing-event rate M2c compares for the codex source; not yet shown by `stoner health`.
 APPROVAL_LEDGER_WRITE = PREFIX + "approval_ledger_write"
 # metric → observation kinds whose earliest row also proves collection was on
 METRICS = {"handoffs": (FIRST_ACCEPTANCE,), "wake": (WAKE_ATTEMPT,), "reassignments": (OWNER_TRANSITION,),
-           "guard": (GUARD_PROMPT, GUARD_LABEL)}
+           "guard": (GUARD_PROMPT, GUARD_LABEL), "stale_writes": (STALE_WRITE,)}
 OPEN_ASK_DONE = ("cancelled", "timeout", "skipped", "failed", "stale")
 RUN_FAILED = ("failed", "error", "lost")
 
@@ -38,6 +39,7 @@ _EN = {
     "깨우기    실패 {f}{cov}": "wake      failed {f}{cov}",
     "guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}":
         "guard     prompts {p} · false-positive labels {fp} (labeling command is a follow-up){cov}",
+    "지난 배정  거부 {s} · 만료 {e} · 보류 회신 {h}{cov}": "stale     refused {s} · expired {e} · held replies {h}{cov}",
     "측정 안 됨": "unmeasured", " · {date} 부터 계측": " · instrumented since {date}",
     "중앙값 {med} · 최대 {max} (표본 {n})": "median {med} · max {max} (n={n})", "표본 없음": "no samples",
 }
@@ -189,6 +191,14 @@ def _guard(conn, start: float, end: float, now: float) -> dict:
     return {"prompts": len(prompts), "false_positives": len(false_pos), **_coverage(conn, "guard", start, end)}
 
 
+def _stale_writes(conn, start: float, end: float) -> dict:
+    """M1c: writes refused because the writer's assignment was superseded (stale) or its lease ran out
+    (expired), and late replies kept for review (held)."""
+    seen = [p.get("outcome") for _, p in _observations(conn, STALE_WRITE, start, end).values()]
+    return {"stale": seen.count("stale"), "expired": seen.count("expired"), "held": seen.count("held"),
+            **_coverage(conn, "stale_writes", start, end)}
+
+
 def build(conn: sqlite3.Connection, start: float, end: float, label: str, now: float) -> dict:
     """[start, end) 지역 달력 구간. CLI 와 주간 report 가 같이 씀."""
     owners = _observations(conn, OWNER_TRANSITION, start, end)
@@ -198,7 +208,8 @@ def build(conn: sqlite3.Connection, start: float, end: float, label: str, now: f
             "approvals": _approvals(conn, start, end, now),
             "reassignments": {"count": len(owners), **_coverage(conn, "reassignments", start, end)},
             "wake": _wake(conn, start, end),
-            "guard": _guard(conn, start, end, now)}
+            "guard": _guard(conn, start, end, now),
+            "stale_writes": _stale_writes(conn, start, end)}
 
 
 # ---------- 출력 ----------
@@ -246,6 +257,9 @@ def render_text(data: dict) -> str:
     g = data["guard"]
     lines.append(t("guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}", p=str(g["prompts"]), fp=str(g["false_positives"]),
                    cov=_cov(g)))
+    s = data["stale_writes"]
+    lines.append(t("지난 배정  거부 {s} · 만료 {e} · 보류 회신 {h}{cov}", s=str(s["stale"]), e=str(s["expired"]),
+                   h=str(s["held"]), cov=_cov(s)))
     return "\n".join(lines) + "\n"
 
 
