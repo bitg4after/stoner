@@ -41,7 +41,7 @@ Approving a request means "this may start", not "this session may do anything": 
 - The mark follows the work: to the dispatcher, to sessions it hands work to, and onward, through SQLite triggers on delivery and send. Changing `--from`, `CLAUDE_CODE_SESSION_ID` or the MCP `session` field is denied, and messages created within 10 s of a marked session calling stoner inherit the mark
 - Codex has no such hook, so marked work cannot be handed to Codex sessions
 - Only you can lift it: `stoner guard --off <session|all>`; a marked session cannot run that
-- **Self-protection for every session**, marked or not: touching the stoner data folder or DB, writing to the install folder, and `stoner config set`/`role set`/`channel`/`guard --off` ask first
+- **Self-protection for every session**, marked or not: touching the stoner data folder or DB, writing to the install folder, and `stoner config set`/`role set`/`channel`/`guard --off` ask first. So do a command name taken from a variable or substitution (`$c -rf x`), and interpreter code (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`) that touches files or processes but builds its paths at run time; literal strings in such code are checked like shell commands (criterion: [M4 design](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - Limits: decisions are made on the command text that actually runs (`shellscan.py`), so commands hidden behind variables, globs or encodings are not caught (`| sh`, `eval`, `base64 -d` and interpreter one-liners ask). A script written now and run later, paths inside Bash commands outside the worktree, and other MCP tools that read files are not judged. There is no network or file sandbox yet
 
 ## Remote answers (permission buttons)

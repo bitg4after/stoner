@@ -26,7 +26,7 @@ _EN = {
 }
 t = i18n.translator(_EN)
 
-POLICY_VERSION = "m4.1"
+POLICY_VERSION = "m4.2"  # m4.2: 변수·치환으로 정한 명령·판정 못 하는 인터프리터 코드 (self.dynamic-command·self.inline-code)
 ALLOW, ASK, DENY = "allow", guard.ASK, guard.DENY
 PROVENANCES = ("marked", "unmarked", "dispatcher")
 _STRENGTH = {ALLOW: 0, ASK: 1, DENY: 2}
@@ -61,6 +61,7 @@ _SELF = [
     ("self.db-interpreter", "stoner-db"), ("self.listen", "stoner-listen"), ("self.keychain", "stoner-keychain"),
     ("self.data-path", "stoner-data"), ("self.home-write", "stoner-home"), ("self.install-write", "stoner-install"),
     ("self.principles-write", "dispatcher-principles"),
+    ("self.dynamic-command", "dynamic-command"), ("self.inline-code", "inline-code"),
 ]
 
 
