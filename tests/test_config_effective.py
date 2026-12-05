@@ -122,14 +122,47 @@ def test_ai_explain_needs_its_command(get):
     assert get("run_ai_explain").split()[:3] == ["run_ai_explain", "on", "(승인됨)"]
 
 
-def test_run_enabled_needs_its_approved_settings(get):
+def _run_ready(tmp_path):
+    work = tmp_path / "w"
+    work.mkdir(exist_ok=True)
     _set("run_enabled", "on", approve=True)
-    assert "(승인됨 → 실제 off: run_chat 없음" in get("run_enabled")
-    for key in ("run_chat", "run_dirs", "run_allowed_users"):
-        _set(key, "telegram:1" if key == "run_chat" else "/w" if key == "run_dirs" else "1", approve=True)
+    for key, value in (("run_chat", "telegram:1"), ("run_dirs", str(work)), ("run_allowed_users", "1")):
+        _set(key, value, approve=True)
+    return work
+
+
+def test_run_enabled_needs_its_approved_settings(get, tmp_path):
+    _set("run_enabled", "on", approve=True)
+    assert "(승인됨 → 실제 off: run_chat 설정 없음)" in get("run_enabled")
+    _run_ready(tmp_path)
     assert get("run_enabled").split()[:3] == ["run_enabled", "on", "(승인됨)"]
     _set("run_dirs", "/other")  # 바뀐 값은 승인 안 됨
-    assert "(승인됨 → 실제 off: run_dirs 승인 안 됨)" in get("run_enabled")
+    assert "(승인됨 → 실제 off: run_dirs 가 터미널에서 승인한 값과 다름" in get("run_enabled")
+
+
+# #176 2차 리뷰 ①: 실행 진입점(userrun.load)이 쓰지 못한다고 하는 정적 조건은 표시도 실제 off
+@pytest.mark.parametrize("case", ["folder gone", "dispatcher chat", "bad chat"])
+def test_run_display_follows_the_run_loader(get, tmp_path, case):
+    from stoner import userrun
+    work = _run_ready(tmp_path)
+    if case == "folder gone":
+        work.rmdir()
+    elif case == "dispatcher chat":
+        _set("telegram_chat", "1")
+    else:
+        _set("run_chat", "telegram1", approve=True)
+    with store.connect() as conn:
+        _, why = userrun.load(conn)
+    assert why
+    assert f"(승인됨 → 실제 off: {why})" in get("run_enabled")
+
+
+def test_run_display_does_no_channel_or_network_check(get, tmp_path, monkeypatch):
+    """표시는 채널 없는 판정만: TLS·환경변수 같은 listen 프로세스 조건은 보지 않음 (네트워크 호출 없음)."""
+    from stoner.channels.telegram import bot
+    monkeypatch.setattr(bot, "system_ca", lambda: (_ for _ in ()).throw(AssertionError("no channel check")))
+    _run_ready(tmp_path)
+    assert get("run_enabled").split()[:3] == ["run_enabled", "on", "(승인됨)"]
 
 
 @pytest.mark.parametrize("key, values", [

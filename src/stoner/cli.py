@@ -1116,15 +1116,17 @@ def _effective(conn, key: str) -> str | None:
 
 
 # 켜기 설정이 실제로 쓰이려면 함께 승인돼 있어야 하는 설정 (#176 리뷰 3)
-_NEEDS = {"run_ai_explain": ("run_explain_command",),
-          userrun.ENABLED: tuple(k for k in userrun.APPROVED if k != userrun.ENABLED)}
+_NEEDS = {"run_ai_explain": ("run_explain_command",), userrun.ENABLED: ()}
 _ON = ("on", "1", "true", "yes")
 
 
 def _blocked_by(conn, key: str) -> str | None:
     """승인된 켜기 값이 다른 설정 때문에 쓰이지 않는 이유 (없으면 None). 채널·TLS 처럼 실행할 때만 보는 조건은 빼고
-    설정만 봄."""
+    설정만 봄. 원격 실행은 실행 진입점과 같은 판정(userrun.load, 채널 없이·쓰기 없는 승인 판정)을 그대로 씀
+    (#176 2차 리뷰 ①)."""
     from stoner import explain
+    if key == userrun.ENABLED:
+        return userrun.load(conn, approved=_approved)[1]
     for dep in _NEEDS.get(key, ()):
         value = store.get_setting(conn, dep, "").strip()
         if not value:
