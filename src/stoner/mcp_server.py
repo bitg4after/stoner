@@ -111,6 +111,11 @@ def call(name: str, args: dict) -> str:
         if name == "task":
             from stoner import memo, tasks
             action = args.get("action") or "list"
+            if action == "heartbeat":  # M1c: renew this session's lease on one task/epoch (own transaction)
+                try:
+                    return tasks.heartbeat(conn, args.get("id") or "", args.get("epoch"), _session(args))
+                except KeyError as e:
+                    raise ValueError(e.args[0]) from None
             with conn:
                 if action == "set":
                     try:
@@ -261,6 +266,10 @@ def call(name: str, args: dict) -> str:
                 mailbox.ack(conn, args["id"], sid, now, args.get("state"))
             return t("mcp.acked", id=args["id"]) + (f" → {args['state']}" if args.get("state") else "")
         raise KeyError(name)
+    except ValueError as e:
+        from stoner import assignment
+        assignment.record_refusal(conn, e, now)  # M6: a refused stale or expired writer (already rolled back)
+        raise
     finally:
         conn.close()
 
