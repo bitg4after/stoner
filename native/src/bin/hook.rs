@@ -1682,11 +1682,17 @@ mod tests {
                   // #150 재리뷰: `set -4`(GLOB_DOTS)·`options[…]=`·셸을 옵션과 함께 부름
                   "set -4; cat */x/h", "set -e4; cat x", "setopt -4", "options[extendedglob]=on",
                   "zsh -o extendedglob -c 'cat ^zz'", "zsh --extendedglob -c x", "zsh -4 -c x", "zsh +o caseglob -c x",
-                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x"] {
+                  "bash -O extglob -c 'cat +(r)l'", "sh -o glob_subst -c y", "/bin/zsh -o extendedglob -c x",
+                  // #153 리뷰: 따옴표·`\` 로 쓴 이름, 옵션 인자에 변수·치환
+                  "setopt extended\\_glob", "setopt extended''glob", "s\\etopt extendedglob", "\"zsh\" -o extendedglob -c x",
+                  "z\\sh -o extendedglob -c x", "setopt ${o}glob", "setopt $o", "setopt `echo x`", "shopt -s $o",
+                  "set -o $o", "set -$f", "emulate $m", "options[$o]=on", "zsh -o $o -c x", "zsh --$o -c x",
+                  "bash -O \"$o\" -c x"] {
             assert!(glob_options(c), "{c:?}");
         }
         for c in ["cat setopt.txt", "git status", "echo emulated", "set -e; cat x", "set -euo pipefail", "zsh -c 'ls'",
-                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'"] {
+                  "bash script.sh", "cat zsh-o.txt", "echo -4", "zsh -o errexit -c x", "bash --norc -c 'ls'",
+                  "set -- $x", "set -e; echo $x", "zsh -c \"$cmd\"", "echo \"set\" done", "set -x; echo `date`"] {
             assert!(!glob_options(c), "{c:?}");
         }
     }

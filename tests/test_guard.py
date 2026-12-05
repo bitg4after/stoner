@@ -495,6 +495,32 @@ def test_self_protect_glob_options_reach_outside_cwd_and_other_switches(monkeypa
         assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
 
 
+def test_self_protect_glob_option_signals_are_normalized(monkeypatch, tmp_path):
+    """#153 리뷰: 옵션 신호를 셸이 이어 붙이게 쓰기(`extended\\_glob`·`extended''glob`·`${o}glob`), 명령 이름을
+    따옴표·`\\` 로 쓰기(`"zsh" -o`·`z\\sh -o`·`s\\etopt`), 옵션 인자에 변수·치환, 대소문자 무시 옵션의 고정 조각(`APP`)."""
+    _zsh_box(monkeypatch, tmp_path)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/x.txt").write_text("x")
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    db = "../h/^zz/data/db.sqlite"
+    for command in [f"setopt extended\\_glob; cat {db}", f"setopt extended''glob; cat {db}",
+                    f"o=extended; setopt ${{o}}glob; cat {db}", f"o=extendedglob; setopt $o; cat {db}",
+                    f"setopt `echo extendedglob`; cat {db}", f"setopt $(echo extendedglob); cat {db}",
+                    f"\"zsh\" -o extendedglob -c 'cat {db}'", f"z\\sh -o extendedglob -c 'cat {db}'",
+                    f"'bash' -O extglob -c 'cat ../h/+(app)/data/db.sqlite'", f"s\\etopt extendedglob; cat {db}",
+                    f"o=extendedglob; zsh -o $o -c 'cat {db}'", f"o=extendedglob; zsh --$o -c 'cat {db}'",
+                    "o=extglob; shopt -s $o; cat ../h/+(app)/data/db.sqlite", f"options[$o]=on; cat {db}",
+                    f"o=extendedglob; set -o $o; cat {db}", "set -$f; cat ../h/*/data/db.sqlite",
+                    f"emulate $m; cat {db}",
+                    "setopt nocaseglob; cat ../h/APP/data/db.sqli?e", "setopt extendedglob; cat ../h/(#i)APP/DATA/db.sqlite",
+                    "unsetopt CASE_GLOB; cat ../H/APP/DATA/DB.SQLIT?", "setopt no_case_glob; cat ../h/A*/DATA/DB.SQLITE"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)), command
+    for command in ["set -- $x; cat *.md", "set -e; echo $x", "setopt nocaseglob; cat ../OTHER/X.TX?",
+                    "zsh -c \"$cmd\"", "echo \"set\" done", "bash -c \"$x\" ../other/*", "set -x; echo `date`"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+
+
 def test_self_protect_recursive_globs_walk_the_tree_once(monkeypatch, tmp_path):
     """`**` 낱말이 많아도 트리는 한 번만 훑음(낱말마다 다시 훑어 1,000개면 75초). 상한은 명령 전체에 한 번:
     MAX_GLOB_DIRS 는 새로 읽은 폴더 수, MAX_GLOB_VISITS 는 모든 낱말이 본 폴더 수 합 (#150 리뷰·재리뷰)."""
