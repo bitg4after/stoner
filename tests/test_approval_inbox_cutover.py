@@ -1,0 +1,285 @@
+"""M2c source-by-source inbox cutover (docs/design/m2.md).
+
+The proposed terminal controls are "approval source KIND ledger|legacy" and the
+read-only "approval inbox --json". The existing "approval --json" remains the raw
+shadow report. All writes and card decisions below use temporary stores and fake channels.
+"""
+import json
+import sys
+import time
+
+import pytest
+
+from stoner import approval, cli, remote, store, tasks, userrun
+from tests.test_approval_read_model import NOW, WORKER, add_remote, add_run, transitions
+from tests.test_codex_approval_producer import produced
+from tests.test_userrun import (
+    OTHER, T0, _fresh_listen, announce, batch_card, batch_flush, benv, env, members_checked,  # noqa: F401
+    press, quiet, ran, register, row, script, type_code,
+)
+
+
+class MissingCutover(Exception):
+    pass
+
+
+m2c = pytest.mark.xfail(strict=True, raises=MissingCutover, reason="M2c approval inbox cutover is absent")
+
+
+@pytest.fixture
+def command(monkeypatch, capsys):
+    def run(*args, ok=True):
+        monkeypatch.setattr(sys, "argv", ["stoner", "approval", *args])
+        try:
+            cli.main()
+            rc = 0
+        except SystemExit as exc:
+            rc = exc.code
+        captured = capsys.readouterr()
+        if rc == 2 and f"unrecognized arguments: {args[0]}" in captured.err:
+            raise MissingCutover(f"approval {args[0]} is not implemented")
+        if ok:
+            assert rc == 0, (rc, captured)
+        else:
+            assert rc != 0, captured
+        return captured.out
+    return run
+
+
+@pytest.fixture
+def mixed(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    monkeypatch.setenv("STONER_LANG", "en")
+    db = store.connect()
+    with db:
+        store.insert_session(db, WORKER, "claude", None, [], "/tmp", None, NOW - 500)
+        # A native ID is only unique within its producer.
+        add_run(db, "shared", "announced")
+        add_remote(db, "shared", "queued")
+        approval.follow(db, "run", ["shared"], NOW)
+        approval.follow(db, "remote", ["shared"], NOW)
+    yield db
+    db.close()
+
+
+def inbox(command):
+    return json.loads(command("inbox", "--json"))
+
+
+def switch(command, kind, mode="ledger", **kwargs):
+    return command("source", kind, mode, **kwargs)
+
+
+def source_rows(db):
+    return tuple(db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                 for table in ("user_run", "remote_ask", "remote_grant"))
+
+
+def test_default_legacy_views_use_source_even_when_the_shadow_disagrees(mixed):
+    with mixed:
+        mixed.execute("UPDATE approval SET state='approved', subject='shadow-only label'")
+    before = source_rows(mixed)
+    assert "#shared" in userrun.pending_text(mixed)
+    assert "ask shared" in remote.pending(mixed, NOW)
+    assert "shadow-only label" not in tasks.render(mixed, NOW)
+    assert source_rows(mixed) == before
+    assert {m["source_kind"] for m in approval.mismatches(mixed, NOW)} == {"run", "remote"}
+
+
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_run_still_dual_writes_and_checks_the_original_approver(env, command, mode, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(time, "time", lambda: T0)
+    rid = register(env, script(env))
+    if mode == "ledger":
+        switch(command, "run")
+    code = announce(env)
+    assert approval_row(env.conn, "run", rid) == "presented"
+    with env.conn:
+        env.conn.execute("UPDATE approval SET state='approved' WHERE source_kind='run' AND source_id=?", (rid,))
+    _, rejected = type_code(env, code, author=OTHER)
+    assert rejected.run is None and row(env, rid)["state"] == "announced" and ran(env) == 0
+    # A forged display decision neither creates a claim nor consumes the legitimate in-memory pin.
+    _, verified = type_code(env, code, n=2)
+    assert verified.run.id == rid
+    assert row(env, rid)["approved_by"] is not None
+    assert approval_row(env.conn, "run", rid) == "approved"
+
+
+def approval_row(db, kind, ref):
+    return db.execute("SELECT state FROM approval WHERE source_kind=? AND source_id=?", (kind, ref)).fetchone()[0]
+
+
+@m2c
+@pytest.mark.parametrize(("first", "second"), [("run", "remote"), ("remote", "run")])
+def test_independent_cutover_and_rollback_preserve_rows_and_history(mixed, command, first, second):
+    baseline = (source_rows(mixed), transitions(mixed))
+    initial_modes = inbox(command)["sources"]
+    assert (initial_modes[first], initial_modes[second]) == ("legacy", "legacy")
+    for kind, mode, expected in [
+        (first, "ledger", {first: "ledger", second: "legacy"}),
+        (second, "ledger", {first: "ledger", second: "ledger"}),
+        (first, "legacy", {first: "legacy", second: "ledger"}),
+        (second, "legacy", {first: "legacy", second: "legacy"}),
+    ]:
+        switch(command, kind, mode)
+        data = inbox(command)
+        assert {k: data["sources"][k] for k in expected} == expected
+        assert [(i["source_kind"], i["source_id"]) for i in data["items"]].count(("run", "shared")) == 1
+        assert [(i["source_kind"], i["source_id"]) for i in data["items"]].count(("remote", "shared")) == 1
+        assert (source_rows(mixed), transitions(mixed)) == baseline
+
+
+@m2c
+@pytest.mark.parametrize("defect", ["count", "state", "missed_event"])
+def test_gate_refuses_dirty_source_without_repair_and_allows_clean_peer(mixed, command, defect):
+    with mixed:
+        if defect == "count":
+            add_run(mixed, "unprojected", "requested")
+        elif defect == "state":
+            mixed.execute("UPDATE approval SET state='expired' WHERE source_kind='run'")
+        else:
+            # Equal counts and equal final states, but *every* run transition on the replacement item was missed.
+            add_run(mixed, "missed", "requested")
+            approval.catch_up(mixed, "run", ["missed"], NOW)
+            mixed.execute("UPDATE user_run SET state='announced' WHERE id='missed'")
+            approval.catch_up(mixed, "run", ["missed"], NOW)
+            assert not approval.mismatches(mixed, NOW)
+            assert len(approval.caught_by_sync(mixed)) == 2
+    evidence = (approval.items(mixed), transitions(mixed), source_rows(mixed))
+    switch(command, "run", ok=False)
+    switch(command, "remote")
+    data = inbox(command)
+    modes = data["sources"]
+    comparison = data["comparison"]["run"]
+    if defect == "missed_event":
+        assert comparison["missing_event_rate"] == pytest.approx(2 / 3)
+    elif defect == "state":
+        assert comparison["state_mismatches"] == 1
+    else:
+        assert (comparison["source_count"], comparison["ledger_count"]) == (2, 1)
+    assert (modes["run"], modes["remote"]) == ("legacy", "ledger")
+    assert (approval.items(mixed), transitions(mixed), source_rows(mixed)) == evidence
+
+
+@m2c
+def test_run_list_reads_selected_source_and_rollback_works_with_new_drift(mixed, command):
+    original = userrun.pending_text(mixed)
+    switch(command, "run")
+    with mixed:
+        mixed.execute("UPDATE approval SET subject='projected-name.sh' WHERE source_kind='run'")
+        mixed.execute("UPDATE approval SET state='expired' WHERE source_kind='remote'")
+    assert "projected-name.sh" in userrun.pending_text(mixed)
+    assert "ask shared" in remote.pending(mixed, NOW)
+    with mixed:
+        mixed.execute("UPDATE approval SET state='revoked' WHERE source_kind='run'")
+    assert "projected-name.sh" not in userrun.pending_text(mixed)
+    switch(command, "run", "legacy")
+    assert userrun.pending_text(mixed) == original
+    assert approval_row(mixed, "run", "shared") == "revoked"
+
+
+@m2c
+def test_task_board_and_telegram_render_the_same_projected_risk_and_order(mixed, command):
+    second = "bbbbbbbb-other-worker"
+    with mixed:
+        store.insert_session(mixed, second, "claude", None, [], "/tmp", None, NOW - 500)
+        add_remote(mixed, "second", "queued", created=NOW - 50)
+        mixed.execute("UPDATE remote_ask SET session_id=? WHERE token='second'", (second,))
+        approval.follow(mixed, "remote", ["second"], NOW)
+    switch(command, "remote")
+    with mixed:
+        for token, label, risk in [("shared", "first label", "high"), ("second", "second label", "low")]:
+            mixed.execute("UPDATE approval SET subject=?, risk=? WHERE source_kind='remote' AND source_id=?",
+                          (label, risk, token))
+    ordered = [item for item in inbox(command)["items"] if item["source_kind"] == "remote"]
+    assert {item["subject"] for item in ordered} == {"first label", "second label"}
+    for view in (tasks.render(mixed, NOW), remote.pending(mixed, NOW)):
+        lines = view.splitlines()
+        positions = [next(i for i, line in enumerate(lines) if item["subject"] in line and item["risk"] in line)
+                     for item in ordered]
+        assert positions[0] < positions[1]
+
+
+@m2c
+def test_batch_preview_preserves_each_deadline_and_rechecks_expired_member(benv, command, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(time, "time", lambda: T0)
+    early = register(benv, script(benv, "first.sh"), ttl=60)
+    later = register(benv, script(benv, "second.sh"), ttl=600)
+    switch(command, "run")
+    userrun.flush(benv.conn, benv.ch, T0, log=quiet)
+    batch_flush(benv)
+    ext, data = batch_card(benv)
+    displayed = {i["source_id"]: i["expires_at"] for i in inbox(command)["items"] if i["source_kind"] == "run"}
+    assert displayed == {early: T0 + 60, later: T0 + 600}
+    members_checked(benv, T0 + 60)
+    _, hit = press(benv, data, ext, now=T0 + 60)
+    assert hit.run is None and ran(benv) == 0
+    assert row(benv, early)["expires_at"] == displayed[early]
+    assert row(benv, later)["expires_at"] == displayed[later] and row(benv, later)["state"] == "announced"
+
+
+@m2c
+@pytest.mark.parametrize("state", approval.STATES)
+def test_s9_native_id_state_and_deadline_survive_repeated_projection(mixed, command, state):
+    inbox(command)  # M2c first; #130 supplies the real operation_request table.
+    with mixed:
+        mixed.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest,"
+                      " created_at, expires_at, state) VALUES ('shared','attachment',?,'report','telegram:test','abc',?,?,?)",
+                      (WORKER, NOW - 30, NOW + 570, state))
+        if state in ("approved", "declined"):
+            mixed.execute("UPDATE operation_request SET decided_at=?, decided_by='telegram:owner' WHERE id='shared'", (NOW,))
+        approval.follow(mixed, "operation", ["shared"], NOW)
+        approval.sync(mixed, NOW)
+        approval.sync(mixed, NOW + 1)
+    switch(command, "operation")
+    open_ids = [(i["source_kind"], i["source_id"]) for i in inbox(command)["items"]]
+    assert open_ids.count(("operation", "shared")) == int(state in ("requested", "presented"))
+    matches = [i for i in approval.items(mixed) if i["source_kind"] == "operation" and i["source_id"] == "shared"]
+    assert [(i["state"], i["expires_at"]) for i in matches] == [(state, NOW + 570)]
+    assert approval_row(mixed, "run", "shared") == "presented"
+
+
+@m2c
+def test_cutover_rollback_keeps_codex_card_decisions_in_the_bridge(mixed, command):
+    bridge, events = produced(click=False)
+    offer = events[0]
+    with mixed:
+        approval.record(mixed, offer)
+    switch(command, "codex")
+    assert any((i["source_kind"], i["source_id"], i["state"]) == ("codex", offer["source_id"], "presented")
+               for i in inbox(command)["items"])
+    switch(command, "codex", "legacy")
+    assert bridge.sent == []
+    assert approval_row(mixed, "codex", offer["source_id"]) == "presented"
+    bridge.app.click(bridge.bot.callback())
+    assert bridge.sent == [{"id": 0, "result": {"decision": "accept"}}]
+
+
+@pytest.mark.parametrize("mode", ["legacy", pytest.param("ledger", marks=m2c)])
+def test_wrong_card_cannot_decide_a_remote_item_or_issue_a_grant(mixed, command, mode):
+    with mixed:
+        mixed.execute("UPDATE remote_ask SET state='sent', external_id='original', thread_ref='chat' WHERE token='shared'")
+        approval.follow(mixed, "remote", ["shared"], NOW)
+    if mode == "ledger":
+        switch(command, "remote")
+    with mixed:
+        mixed.execute("UPDATE approval SET state='approved', receipt_ref='different-card' WHERE source_kind='remote'")
+        _, edited = remote.answer_button(mixed, "chat", "different-card", "ask:shared:g", NOW, author="telegram:owner")
+    assert edited is None
+    assert mixed.execute("SELECT state, answer FROM remote_ask WHERE token='shared'").fetchone() == ("sent", None)
+    assert mixed.execute("SELECT COUNT(*) FROM remote_grant").fetchone() == (0,)
+
+
+@m2c
+def test_rollback_and_listener_restart_cannot_rearm_a_presented_run(env, command, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(time, "time", lambda: T0)
+    rid = register(env, script(env))
+    code = announce(env)
+    switch(command, "run")
+    assert any(i["source_id"] == rid for i in inbox(command)["items"])
+    switch(command, "run", "legacy")
+    userrun.reset()
+    userrun.flush(env.conn, env.ch, T0 + 1, log=quiet)
+    _, reply = type_code(env, code, now=T0 + 2)
+    assert reply.run is None and ran(env) == 0
+    assert row(env, rid)["state"] not in ("requested", "announced")
