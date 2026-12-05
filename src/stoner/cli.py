@@ -12,6 +12,7 @@ from stoner import account, adapters, agents, assignment, classify, external, fa
 from stoner.agentnet import inbox as net_inbox
 from stoner import engine_capabilities
 from stoner import guard_exception as exception_mod
+from stoner import lease_failover
 from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
@@ -1005,6 +1006,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in assignment.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in lease_failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
@@ -1016,7 +1018,9 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
 # + M4 판정 표·일회 예외 켜기 (guard_evaluator=table·guard_exceptions=on 은 승인된 값일 때만, legacy·off 는 그대로)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING)
+# + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
+                 lease_failover.SETTING)
 
 
 def _approve(conn, key: str) -> None:
@@ -1029,6 +1033,16 @@ def _approve(conn, key: str) -> None:
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
         if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
             raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
+        print(t("{key} 승인", key=key))
+        return
+    if key == lease_failover.SETTING:  # 켜는 값만 승인 필요. 화면의 숫자를 따라 쳐야 함 (lease_failover.confirm)
+        value = store.get_setting(conn, key, "")
+        if value.strip().lower() != "on":
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
+        if not lease_failover.confirm(value):
+            raise SystemExit(t("승인 안 함"))
+        with conn:
+            store.approve_setting(conn, key)
         print(t("{key} 승인", key=key))
         return
     if not sys.stdin.isatty():
@@ -1068,6 +1082,18 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit("guard_evaluator: legacy | table")
             elif args.key == exception_mod.SETTING and args.value not in ("off", "on"):
                 raise SystemExit("guard_exceptions: off | on")
+            elif args.key == lease_failover.SETTING:
+                if args.value not in ("off", "on"):
+                    raise SystemExit(f"{lease_failover.SETTING}: off | on")
+                # 값이 바뀌면 이전 승인은 늘 지움. 켜는 값만 승인: 새 값을 커밋한 뒤(쓰기 잠금 없이) 화면의 숫자를 따라 칠 때만
+                store.set_setting(conn, args.key, args.value)
+                userrun.forget_approval(conn, args.key)
+                conn.commit()
+                if args.value == "on":
+                    if lease_failover.confirm(args.value):
+                        store.approve_setting(conn, args.key)
+                    else:
+                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1109,6 +1135,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 userrun.forget_approval(conn, args.key)
             if args.key in exception_mod.APPROVED:
                 exception_mod.forget(conn, args.key)
+            if args.key == lease_failover.SETTING:
+                userrun.forget_approval(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
@@ -1124,6 +1152,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
             else scope_mod.t if key in scope_mod.SETTINGS \
+            else lease_failover.t if key in lease_failover.SETTINGS \
             else exception_mod.t if key in exception_mod.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 

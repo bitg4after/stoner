@@ -468,6 +468,7 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locat
 ASK_GRACE = 86400           # 질문이 답 없이 만료되고 이만큼 지나면 dispatcher 에 '다시 물을지' 알림
 ASK_WINDOW = 14 * 86400     # 만료된 지 이보다 오래된 질문은 안 봄 (처음 켤 때 옛 질문 알림이 쏟아지지 않게)
 ASK_KIND = "ask-expired"    # watchdog 기록 종류: 질문 메시지마다 한 번
+CANDIDATE_KIND = "lease-candidate"  # lease_failover.CANDIDATE_KIND (그 모듈이 이 모듈을 부르지 않게 여기에도 둠)
 
 
 def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
@@ -501,9 +502,9 @@ def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
 
 def prune(conn: sqlite3.Connection, now: float) -> None:
     cutoff = now - 2 * WINDOW
-    # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림)
-    if conn.execute("SELECT 1 FROM watchdog WHERE (kind != ?1 AND since < ?2) OR since < ?3 LIMIT 1",
-                    (ASK_KIND, cutoff, now - ASK_WINDOW)).fetchone():
+    # 만료 질문 알림·재배정 후보 알림(lease_failover.CANDIDATE_KIND) 기록은 ASK_WINDOW 동안 남김 (지우면 같은 것을 다시 알림)
+    args = (ASK_KIND, cutoff, now - ASK_WINDOW, CANDIDATE_KIND)
+    if conn.execute("SELECT 1 FROM watchdog WHERE (kind NOT IN (?1, ?4) AND since < ?2) OR since < ?3 LIMIT 1",
+                    args).fetchone():
         with conn:
-            conn.execute("DELETE FROM watchdog WHERE (kind != ?1 AND since < ?2) OR since < ?3",
-                         (ASK_KIND, cutoff, now - ASK_WINDOW))
+            conn.execute("DELETE FROM watchdog WHERE (kind NOT IN (?1, ?4) AND since < ?2) OR since < ?3", args)

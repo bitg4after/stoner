@@ -114,9 +114,9 @@ def assigned(conn, text="fix the release script") -> tuple[int, str]:
                            now=NOW - 500, subject="release script", refs=[f"#{src}"])
     (tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
     with conn:
-        conn.execute("UPDATE task SET state = 'working', note = 'tests pass, PR not opened' WHERE id = ?", (tid,))
         mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
                      body="Patched build.sh. Should I also bump the version?", now=NOW - 100)
+        conn.execute("UPDATE task SET state = 'working', note = 'tests pass, PR not opened' WHERE id = ?", (tid,))
     return tid, src
 
 
@@ -285,11 +285,14 @@ def test_failed_spawn_settles_failed_and_the_next_round_reassigns_once_more(conn
     fake.fail_launch = True
     fake.check(conn, clock.wall)
     assert intents(conn, tid) == [(2, "failed")]
-    fake.check(conn, clock.wall + 5)
+    fake.check(conn, clock.wall + 5)  # backoff: a failing spawn is not retried every round
+    assert intents(conn, tid) == [(2, "failed")] and len(fake.launched) == 1
+    retry = clock.wall + lease_failover.RETRY_SEC + 1
+    fake.check(conn, retry)
     assert intents(conn, tid) == [(2, "failed"), (3, "failed")]
     assert len(fake.launched) == 2 and len(set(fake.launched)) == 2  # never a second spawn for epoch 2
     fake.fail_launch = False
-    fake.check(conn, clock.wall + 10)
+    fake.check(conn, retry + lease_failover.RETRY_SEC + 1)
     assert intents(conn, tid)[-1] == (4, "launched")
 
 
@@ -321,7 +324,7 @@ def test_uncertain_launch_past_its_window_fails_then_reassigns(conn):
     late = clock.wall + lease_failover.LAUNCH_GRACE + 10
     fake.check(conn, late)
     assert intents(conn, tid)[0] == (2, "failed")
-    fake.check(conn, late + 5)
+    fake.check(conn, late + lease_failover.RETRY_SEC + 1)
     assert intents(conn, tid)[-1] == (3, "launched") and len(fake.launched) == 1
 
 
