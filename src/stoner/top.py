@@ -99,8 +99,8 @@ _EN = {
     "이전 ID       {ids}  (같은 대화, 기록 합침)": "Earlier IDs  {ids}  (same conversation, records merged)",
     "{n}회": "{n}x",
     "PR (hook 기록)": "PRs (seen by hook)",
-    "승인 {n}": "Approvals {n}", "승인 (사용자가 미리 허락한 범위)": "Approvals (scope the user approved in advance)",
-    "허락한 범위": "Approved scope", "기한": "Until", "근거 없음": "no source",
+    "허락": "Granted", "끝남": "ended", "다시 물을 것": "ask again", "기한 없음": "no deadline", "근거 없음": "no source",
+    "허락 {n} · 만료 {m}": "granted {n} · expired {m}",
     " (추정)": " (guessed)", "메모": "Memos", "메모 {n}": "Memos {n}", "직접": "you", "남긴 곳": "from", "남긴 곳     직접 (top 또는 터미널)": "from        you (top or terminal)",
     "없음 — stoner memo '내용' 또는 에이전트에게 '메모해 둬'":
         "none — stoner memo '<text>' or ask an agent to note it",
@@ -740,13 +740,16 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
     summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
                              "warn" if board.meta["waiting"] else ""))
+    grants, grants_expired = live_grants(conn, now)
+    summary.cells.insert(-1, (t("허락 {n} · 만료 {m}", n=grants, m=grants_expired), "warn" if grants_expired else ""))
     summary.text = "  ".join(c for c, _ in summary.cells if c)
     none = [Item(t("없음"))]
     return [
         Section("stoner", [summary], selectable=False, meta={
             "sessions": len(live), "agents": dict(agents), "work": len(active), "auto": tiers_all[classify.AUTO],
             "ask": tiers_all[classify.ASK], "pending": pending, "last_sync": last_sync, "now": now,
-            "tasks": board.meta["open"], "waiting": board.meta["waiting"]}),
+            "tasks": board.meta["open"], "waiting": board.meta["waiting"], "grants": grants,
+            "grants_expired": grants_expired}),
         board,
         Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
                 headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
@@ -756,7 +759,6 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         events,
         messages,
         memos,
-        approvals_section(conn, now, root),
         settings_section(conn, settings_page),
     ]
 
@@ -840,18 +842,27 @@ STREAM_LIMIT = 60
 
 
 def stream_section(conn, root: str, audience: str = "all", limit: int = STREAM_LIMIT) -> Section:
-    """할 일·세션·작업 오른쪽에 흐르는 이벤트: 최근 것부터 시간순 (변경을 앞으로 끌어올리지 않음). 위 탭 대상자를 따름."""
+    """할 일·세션·작업 오른쪽에 흐르는 이벤트: 최근 것부터 시간순 (변경을 앞으로 끌어올리지 않음). 위 탭 대상자를 따름.
+    허락(승인 메모)이 생김·만료·끝남도 사용자 사건으로 섞음 — 승인은 따로 탭을 두지 않고 요청 이벤트와 한 흐름으로 봄."""
     rows = conn.execute(
         f"""SELECT id, ts, summary, kind, source, payload FROM event_log
             WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' AND {event_audience_sql(audience)}
             ORDER BY ts DESC, id DESC LIMIT ?""", (limit,))
-    today = time.strftime("%m-%d")
-    items = []
+    entries = []  # (시각, 대상자 이름, 대상자 색, 내용, 내용 색, kind, ref)
     for eid, ts, summary, kind, source, payload in rows:
         label, role = EVENT_CLASS_LABELS[event_audience(kind, source, payload)]
+        entries.append((ts, label, role, i18n.tr(summary).replace("\n", " "), "", "event", str(eid)))
+    if audience in ("all", "user"):
+        label, role = EVENT_CLASS_LABELS["user"]
+        now = time.time()
+        entries += [(ts, label, role, text, tone, "memo", str(mid)) for ts, text, tone, mid in grant_events(conn, now, limit)]
+    entries.sort(key=lambda e: e[0], reverse=True)
+    today = time.strftime("%m-%d")
+    items = []
+    for ts, label, role, text, tone, kind, ref in entries[:limit]:
         day = time.strftime("%m-%d", time.localtime(ts))
         items.append(cell_item([(time.strftime("%H:%M", time.localtime(ts)) if day == today else day, "time"),
-                                (t(label), role), (i18n.tr(summary).replace("\n", " "), "")], "event", str(eid)))
+                                (t(label), role), (text, tone)], kind, ref))
     return Section(t("이벤트"), items or [Item(t("없음"))], selectable=False, meta={"stream": True})
 
 
@@ -1100,10 +1111,11 @@ def memo_lineage_lines(conn, memo_id: str) -> tuple[str, list]:
     return t("계보 · 메모"), tree_lines(tree, ("memo", str(memo_id)), party_names(conn))
 
 
-MEMO_FILTERS = ("open", "done", "all")
+# 메모 탭 f: 열림 → 완료만 → 모든 상태 → 승인 (승인 메모는 앞의 셋에 안 나오고 '승인' 에서만, 상태 상관없이)
+MEMO_FILTERS = ("open", "done", "all", "approved")
 MEMO_KINDS = {"approved": "승인", "pending": "대기 작업", "done": "완료 기록", "note": "기록"}
 # 메모 대상자 (설계 8.2): 사람이 직접(top·터미널) 남김 · 채널 글이 메모로 감 · 에이전트가 대화를 보고 사용자를 위해
-# 남김(for_user). 승인 메모는 메모 탭에 두지 않고 승인 탭으로 (approvals_section)
+# 남김(for_user). 승인 메모는 이벤트 흐름(stream_section)·요약 줄(live_grants)·메모 탭 '승인' 거르기로
 _MEMO_USER_SQL = "(author IS NULL OR for_user = 1 OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))"
 
 
@@ -1121,14 +1133,21 @@ def _memo_status(m, now: float) -> tuple[str, str]:
 
 def memo_section(conn, now: float, root: str, limit: int, state: str, query: str, audience: str = "all") -> Section:
     titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
-    where = " AND ".join(w for w in (f"NOT {memo.APPROVED_SQL}", memo_audience_sql(audience)) if w)
-    rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
-                     query=query, literal_query=True, limit=limit, where_sql=where)
+    if state == "approved":  # 모두 사용자 허락이라 위 대상자 탭은 안 걸림
+        rows = memo.find(conn, include_done=True, query=query, literal_query=True, limit=limit,
+                         where_sql=memo.APPROVED_SQL)
+    else:
+        where = " AND ".join(w for w in (f"NOT {memo.APPROVED_SQL}", memo_audience_sql(audience)) if w)
+        rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
+                         query=query, literal_query=True, limit=limit, where_sql=where)
     items = [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
     for m in rows:
         status, role = _memo_status(m, now)
+        text = _memo_title(m)
+        if m.kind == "approved":
+            text += f"  ({_grant_note(m, now)})"
         items.append(cell_item([
-            (f"{status} {t(MEMO_KINDS.get(m.kind, m.kind))}", role), (_memo_title(m), ""),
+            (f"{status} {t(MEMO_KINDS.get(m.kind, m.kind))}", role), (text, ""),
             (_memo_unit(m, root), "accent"), (f"#{m.id}", "id"),
             (report.ago(m.created_at, now), "time"), (memo_source(m, titles), "muted"),
         ], "memo", str(m.id)))
@@ -1136,7 +1155,7 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
         items.append(Item(t("검색 결과 없음" if query else "없음")))
     title = t("메모")
     if state != "open":
-        title += " · " + t("완료만" if state == "done" else "모든 상태")
+        title += " · " + t({"done": "완료만", "all": "모든 상태", "approved": "승인"}[state])
     if query:
         title += f" · /{query}"
     return Section(title, items, tab=t("메모 {n}", n=len(rows)), priority_columns=True,
@@ -1144,24 +1163,31 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
                    meta={"memos": True})
 
 
-def approvals_section(conn, now: float, root: str, limit: int = 50) -> Section:
-    """승인 탭: 사용자가 채널 메시지로 미리 허락한 범위(approved 메모). 열린 것 먼저, 끝난 것도 남김.
-    모두 사용자 승인이라 위 대상자 탭과 상관없음. 항목은 메모라 Enter 상세·t 계보(근거 대화)·x 끝냄이 그대로 됨."""
-    titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
-    rows = memo.find(conn, include_done=True, limit=limit, where_sql=memo.APPROVED_SQL)
-    items = []
-    for m in rows:
-        status, role = _memo_status(m, now)
-        until = "-" if m.until is None else time.strftime("~%m-%d %H:%M", time.localtime(m.until))
-        items.append(cell_item([
-            (status, role), (_memo_title(m), ""), (_memo_unit(m, root), "accent"),
-            (until, "warn" if m.expired(now) else "time"), (f"← #{m.source}" if m.source else t("근거 없음"), "id"),
-            (f"#{m.id}", "id"), (memo_source(m, titles), "muted"),
-        ], "memo", str(m.id)))
-    return Section(t("승인 (사용자가 미리 허락한 범위)"), items or [Item(t("없음"))], tab=t("승인 {n}", n=len(rows)),
-                   priority_columns=True,
-                   headers=[t("상태"), t("허락한 범위"), t("작업"), t("기한"), t("근거"), t("ID"), t("남긴 곳")],
-                   meta={"approvals": True})
+def _grant_note(m, now: float) -> str:
+    """허락(승인 메모) 뒤에 붙는 기한·근거: '~12-08 02:13 · ← #m1'."""
+    until = t("기한 없음") if m.until is None else time.strftime("~%m-%d %H:%M", time.localtime(m.until))
+    return f"{until} · " + (f"← #{m.source}" if m.source else t("근거 없음"))
+
+
+def live_grants(conn, now: float) -> tuple[int, int]:
+    """요약 줄: (살아 있는 허락 수, 끝내지 않았는데 기한이 지난 허락 수 — 다시 물을 것)."""
+    live, expired = conn.execute(
+        f"SELECT COALESCE(SUM(until_at IS NULL OR until_at > ?), 0), COALESCE(SUM(until_at <= ?), 0) FROM memo "
+        f"WHERE done_at IS NULL AND {memo.APPROVED_SQL}", (now, now)).fetchone()
+    return live, expired
+
+
+def grant_events(conn, now: float, limit: int) -> list[tuple[float, str, str, int]]:
+    """이벤트 흐름에 섞을 허락(승인 메모) 사건: (시각, 표시, 색, 메모 ID). 생김 · 끝남(끝냈으면) 또는 만료(기한 지났으면)."""
+    out = []
+    for m in memo.find(conn, include_done=True, limit=limit, where_sql=memo.APPROVED_SQL):
+        title = _memo_title(m).replace("\n", " ")
+        out.append((m.created_at, f"✓ {t('허락')} {title}  ({_grant_note(m, now)})", "ok", m.id))
+        if m.done_at is not None:
+            out.append((m.done_at, f"■ {t('끝남')} {title}", "muted", m.id))
+        elif m.expired(now):
+            out.append((m.until, f"⌛ {t('만료')} {title} — {t('다시 물을 것')}", "warn", m.id))
+    return out
 
 
 def memo_source(m, titles: dict[str, str]) -> str:
@@ -1754,6 +1780,8 @@ def draw_banner(stdscr, y, x, w, meta: dict, face: str) -> None:
         (f"▤ {t('작업')} {meta['work']}", "badge" if meta["work"] else "muted"),
         (f"△ {t('확인 필요')} {meta['ask']}", "warn" if meta["ask"] else "muted"),
         (f"✉ {t('미전달')} {meta['pending']}", "warn" if meta["pending"] else "muted"),
+        (f"✓ {t('허락')} {meta.get('grants', 0)}", "ok" if meta.get("grants") else "muted"),
+        *([(f"⌛ {t('만료')} {meta['grants_expired']}", "warn")] if meta.get("grants_expired") else []),
         (f"⟳ sync {report.ago(meta['last_sync'], now)}", "warn" if stale else "muted"),
     ]
     cx = x
@@ -2602,9 +2630,6 @@ class App:
         if self.sections and self.sections[self.active].meta.get("memos"):
             extra = [t("→/Enter 상세"), t("t 계보"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [*aud, t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("q 종료")]
-        if self.sections and self.sections[self.active].meta.get("approvals"):
-            extra = [t("→/Enter 상세"), t("t 계보"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
-            return [t("← 탭으로"), t("[ ] 탭"), *extra, t("↑↓ 선택"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
             return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
                     t("t 태그"), t("r 갱신"), t("q 종료")]
