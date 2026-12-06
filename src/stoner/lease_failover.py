@@ -24,11 +24,12 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 확정 실패일 때:
 - assignment_failover 꺼짐(기본) 또는 켰지만 터미널 승인 없음 → 할 일표 표시(expired_assignments)만 + dispatcher 에
   '재배정 후보' 알림 (할 일·epoch 마다 한 번, 한 회차 것은 한 메시지로). 알린 기록은 그 배정이 끝날 때까지 남김.
-- 켜짐·승인됨 → assignment.reassign (실패한 epoch 에 대한 compare-and-swap, epoch+1) 으로 새 세션 ID 에 넘기고,
-  assignment.intend_launch 로 새 epoch 의 launch intent 를 남긴 뒤 띄움. 띄우기 오류는 intent failed. 회차마다 최대
-  MAX_LAUNCHES 개만 띄움. 배정·마지막 활동이 STALE_SEC 넘게 지난 옛 배정은 손대지 않음. 작업 폴더는 그 할 일의 지난
-  배정 세션 가운데 작업 루트 안에서 시작한 가장 최근 폴더 (첫 대체 세션이 못 떠도 원 프로젝트를 이어 줌).
-  인계 handoff (발신 stoner)는 원 요청과 그 ID·마지막 상태·메모·최근 회신·미답 질문을 자료로 인용함 (assignment._replacement_body).
+- 켜짐·승인됨 → 현재 epoch 에 기동 시도를 먼저 기록하고 새 세션을 띄움. 기존 담당은 새 세션이 등록되어 CAS 를 통과할
+  때까지 유지. 동기 오류 또는 기동 창 만료는 지수 간격으로 최대 MAX_ATTEMPTS 번만 시도하고 dispatcher 에 후보를 알림.
+  회차마다 최대 MAX_LAUNCHES 개만 띄움. 오래된 배정은 새로 자동 기동하지 않으며 이미 확인 중이거나 기동이 막힌 배정은 계속 점검함.
+  작업 폴더는 수동 배정 당시의 세션 또는 기동 기록에서 작업 루트 안의 경로를 찾음.
+  이전 배정의 엔진을 유지함. 기동 전에 엔진을 확인할 수 없거나 실행 파일이 없으면 dispatcher 에 후보만 알림.
+  인계 handoff (발신 stoner)는 원 요청·최근 실제 handoff·마지막 상태·메모·최근 회신·미답 질문을 자료로 인용함.
 
 켜기 전에 끝난 배정 (#265 ①): 기준은 켠(승인한) 시각 APPROVED_AT (store.approve_setting 이 기록, 값이 바뀌면 forget 이
 지움). 확정 실패(세션 종료·기동 실패)인데 그 배정의 흔적(배정·마지막 활동·종료 기록·launch intent·켜진 뒤 생존 관측
@@ -48,6 +49,8 @@ ALIVE_KIND)이 모두 그 시각 전이면 재배정도 후보 알림도 하지 
 
 범위 밖(후속): S9 승인 카드를 거치는 작업 폴더 밖 `--to new` 에 reassign 을 실어 나르기.
 """
+import json
+import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -72,6 +75,14 @@ _EN = {
     "lease 만료 · 이 일에 응답 없음 (세션은 다른 일로 움직임)":
         "lease expired, no answer about this task (the session is busy with other work)",
     "기동 실패": "launch failed",
+    "기동 확인": "worker registered",
+    "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
+    "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
+    "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to a Claude session",
+    "Stoner 가 할 일 #{id} 을 이어 맡기기 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 재배정 handoff 를 찾아 "
+    "수락하고 그 본문으로 이전 작업을 이어 가세요. 아직 없으면 배정이 전달될 때까지 기다리세요.":
+        "Stoner launched this session to take over task #{id}. Accept its reassignment handoff from the inbox "
+        "and use its body to continue the work. If it is missing, wait for Stoner to deliver the assignment.",
     "assignment_failover 가 켜져 있어 새 세션으로 자동 재배정됨":
         "assignment_failover is on, so it will be reassigned to a new session automatically",
     "자동 재배정은 꺼짐: dispatcher 에 재배정 후보로 알림이 감":
@@ -85,8 +96,10 @@ _EN = {
         "it)",
     "🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}":
         "🔁 task #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} new session {new}",
-    "⚠️ 할 일 #{id} epoch {epoch}: 새 세션 띄우기 실패 ({err}) — {retry} 뒤 다시 재배정":
-        "⚠️ task #{id} epoch {epoch}: launching the new session failed ({err}); reassigning again in {retry}",
+    "새 세션 기동 {attempts}회 실패 · 수동 재배정 필요":
+        "worker launch failed {attempts} times; manual reassignment needed",
+    "할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)":
+        "task #{id} epoch {epoch} · held reply from previous owner {owner} (recorded quote)",
     "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 아직 진행 중이면 그대로 이어 가면 됨 (이 세션의 활동이 보이면 같은 "
     "배정으로 lease 를 다시 줌. 맡은 일이 여럿이면 이 일의 handoff 에 회신해야 함). 못 이어 가면 dispatcher 에 알릴 것.":
         "[stoner] the lease of task #{id} epoch {epoch} ran out. If you are still on it, just carry on (activity from "
@@ -111,6 +124,7 @@ ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 
 APPROVED_AT = f"{SETTING}_approved_at"  # 켠(승인한) 시각 (store.approve_setting). 그 전에 끝난 배정만 '정리 필요'
 LAUNCH_GRACE = 600.0   # 기동 기록(spawned_work)도 없는 pending intent 를 failed 로 보기까지
 RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
+MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
 STALE_SEC = 2 * 86400  # 배정·마지막 활동이 이보다 오래면 손대지 않음 (할 일표에는 그대로 보임)
 REACHED = ("cmux-input", "herdr")  # ingress.nudge 가 바로 턴을 일으킨 전달 방식 (cmux 메시지는 엔진에 따라, _default_wake)
@@ -140,10 +154,11 @@ class Row:
     last_seen: float | None
     intent: tuple | None        # (id, state, created_at, updated_at)
     resume: tuple | None        # (since, attempt_at, tried)
-    told: bool
+    notice_keys: list[str]
     legacy: bool = False
     alive_seen: float | None = None  # ALIVE_KIND since
     acked_at: float | None = None    # 이 배정 handoff 의 마지막 상태 ack (수락 등, 점검 사이의 재개 근거 — 2차 리뷰 3)
+    launch: tuple | None = None     # (attempts, launch_id, deadline or next retry)
 
     def quiet_since_before(self, activated: float) -> bool:
         """이 배정에 켜기(activated) 뒤의 흔적이 없음: 배정·활동·종료 기록·켜진 뒤 생존 관측이 모두 그 전.
@@ -161,11 +176,13 @@ class Row:
 _ROWS_SQL = (
     "SELECT a.task_id, a.epoch, a.session_id, a.assigned_at, a.lease_until_active_tick, m.sender, s.agent, s.pid, "
     "s.ended_at, s.last_seen_at, s.continued_in, li.id, li.state, li.created_at, li.updated_at, "
-    "wr.since, wr.attempt_at, wr.tried, wc.ref, wl.ref, wa.since, m.state_ack_at "
+    "wr.since, wr.attempt_at, wr.tried, wc.tried, wl.ref, wa.since, m.state_ack_at, "
+    "att.attempts, att.launch_id, att.retry_at "
     "FROM assignment a JOIN task t ON t.id = a.task_id "
     "LEFT JOIN message m ON m.id = COALESCE(a.handoff_id, t.handoff_id) "
     "LEFT JOIN agent_session s ON s.session_id = a.session_id "
     "LEFT JOIN launch_intent li ON li.task_id = a.task_id AND li.epoch = a.epoch "
+    "LEFT JOIN assignment_launch_attempt att ON att.task_id = a.task_id AND att.epoch = a.epoch "
     "LEFT JOIN watchdog wr ON wr.kind = ? AND wr.ref = a.task_id || ':' || a.epoch "
     "LEFT JOIN watchdog wc ON wc.kind = ? AND wc.ref = a.task_id || ':' || a.epoch "
     "LEFT JOIN watchdog wl ON wl.kind = ? AND wl.ref = a.task_id || ':' || a.epoch "
@@ -183,8 +200,8 @@ def _rows(conn) -> list[Row]:
                              (sid,)).fetchone()
             agent, pid, ended, seen = s if s else (None, None, None, None)
         out.append(Row(r[0], r[1], sid, r[3], r[4], r[5], agent, pid, ended, seen,
-                       r[11:15] if r[11] else None, r[15:18] if r[15] is not None else None, r[18] is not None,
-                       r[19] is not None, r[20], r[21]))
+                       r[11:15] if r[11] else None, r[15:18] if r[15] is not None else None, json.loads(r[18] or "[]"),
+                       r[19] is not None, r[20], r[21], r[22:25] if r[22] is not None else None))
     return out
 
 
@@ -254,14 +271,71 @@ def _default_wake(conn):
     return wake
 
 
-def default_launch(conn: sqlite3.Connection, sid: str, cwd: str, title: str | None) -> None:
-    """새 작업 세션을 띄움 (ingress.handoff_new 와 같은 틀·프롬프트, Claude 기본 프로필). 안 되면 OSError."""
-    from stoner import ingress, lanes
+class LaunchUnavailable(Exception):
+    """A launch prerequisite failed before changing ownership."""
+
+
+def _engine(conn, task_id: int) -> str | None:
+    # The launch receipt still identifies Codex after its reservation expires. An existing-session
+    # handoff has no launch receipt of its own. Ignore automatic handoffs: older Stoner versions
+    # could already have replaced the intended engine with Claude.
+    for sid in _original_sessions(conn, task_id):
+        owner = store.resolve_session(conn, sid)
+        work = conn.execute("SELECT COALESCE(engine, CASE WHEN launch_expires_at IS NOT NULL THEN 'codex' END) "
+                            "FROM spawned_work WHERE session_id IN (?, ?) "
+                            "AND (engine IS NOT NULL OR launch_expires_at IS NOT NULL) "
+                            "ORDER BY session_id = ? DESC LIMIT 1", (sid, owner, sid)).fetchone()
+        if work:
+            return work[0]
+        if conn.execute("SELECT 1 FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone():
+            return "codex"
+        session = conn.execute("SELECT agent FROM agent_session WHERE session_id IN (?, ?) AND agent IS NOT NULL "
+                               "ORDER BY session_id = ? DESC LIMIT 1", (owner, sid, owner)).fetchone()
+        return session[0] if session else None
+    return None
+
+
+def _original_sessions(conn, task_id: int):
+    for (sid,) in conn.execute("SELECT a.session_id FROM assignment a LEFT JOIN message m ON m.id = a.handoff_id "
+                               "WHERE a.task_id = ? AND m.sender IS NOT 'stoner' ORDER BY a.epoch DESC", (task_id,)):
+        yield sid
+
+
+def _prepare_launch(conn, task_id: int, now: float):
+    from stoner import ingress
+    engine = _engine(conn, task_id)
+    if engine not in ingress.DEFAULT_MODELS:
+        raise LaunchUnavailable(t("이전 배정의 엔진을 확인할 수 없음"))
+    if not shutil.which(engine):
+        raise LaunchUnavailable(t("{engine} 실행 파일을 찾을 수 없음", engine=engine))
+    if engine == "codex" and _guarded_task(conn, task_id, now):
+        raise LaunchUnavailable(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음"))
     try:
-        template = ingress.work_template(conn)
+        return ingress.work_template(conn), ingress.LaunchProfile(engine)
     except ValueError as e:
-        raise OSError(str(e)) from e
-    ingress.spawn(template, sid, cwd, ingress.work_prompt(), name=title, workspace=lanes.spawn_workspace(conn))
+        raise LaunchUnavailable(str(e)) from e
+
+
+def _guarded_task(conn, task_id: int, now: float) -> bool:
+    # The summary can quote progress from any earlier handoff, including guarded replies.
+    guarded = conn.execute(
+        "WITH handoffs(id) AS (SELECT handoff_id FROM assignment WHERE task_id = ? "
+        "UNION SELECT handoff_id FROM task WHERE id = ?) "
+        "SELECT 1 FROM message_guard WHERE message_id IN (SELECT id FROM handoffs "
+        "UNION SELECT source_id FROM task WHERE id = ? "
+        "UNION SELECT id FROM message WHERE kind = 'reply' AND reply_to IN (SELECT id FROM handoffs)) LIMIT 1",
+        (task_id, task_id, task_id),
+    ).fetchone()
+    return bool(guarded) or mailbox._guarded_send(conn, "stoner", now)
+
+
+def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
+    from stoner import ingress, lanes
+    engine = profile.engine
+    prompt = ingress.work_prompt(title if engine == "codex" else None, engine) + "\n\n" + t(
+        "Stoner 가 할 일 #{id} 을 이어 맡기기 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 재배정 handoff 를 찾아 "
+        "수락하고 그 본문으로 이전 작업을 이어 가세요. 아직 없으면 배정이 전달될 때까지 기다리세요.", id=task_id)
+    ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
 def _dispatcher(conn) -> str | None:
@@ -288,6 +362,13 @@ def _cleanup(conn) -> None:
     if conn.execute(f"SELECT 1 {sql} LIMIT 1", kinds).fetchone():
         with conn:
             conn.execute(f"DELETE {sql}", kinds)
+    stale = ("FROM assignment_launch_attempt AS att WHERE NOT EXISTS (SELECT 1 FROM assignment a "
+             "WHERE a.task_id = att.task_id AND a.epoch = att.epoch AND a.ended_at IS NULL)")
+    if conn.execute(f"SELECT 1 {stale} LIMIT 1").fetchone():
+        with conn:
+            assignment.begin(conn)
+            conn.execute(f"UPDATE codex_launch SET expires_at = 0 WHERE launch_id IN (SELECT att.launch_id {stale})")
+            conn.execute(f"DELETE {stale}")
 
 
 def _activated_at(conn) -> float | None:
@@ -389,72 +470,141 @@ def _cwd(conn, task_id: int) -> str:
     from pathlib import Path
     root = store.work_root()
     base = Path(root).expanduser().resolve()
-    for (cwd,) in conn.execute("SELECT s.start_cwd FROM assignment a JOIN agent_session s ON s.session_id = a.session_id "
-                               "WHERE a.task_id = ? AND s.start_cwd IS NOT NULL ORDER BY a.epoch DESC", (task_id,)):
-        path = Path(cwd).expanduser().resolve()
-        if path.is_dir() and path.is_relative_to(base):
-            return str(path)
-    return root
+    for sid in _original_sessions(conn, task_id):
+        owner = store.resolve_session(conn, sid)
+        paths = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ? "
+                             "UNION ALL SELECT cwd FROM spawned_work WHERE session_id IN (?, ?) "
+                             "UNION ALL SELECT cwd FROM codex_launch WHERE launch_id = ?", (owner, sid, owner, sid))
+        for (cwd,) in paths:
+            if cwd:
+                path = Path(cwd).expanduser().resolve()
+                if path.is_dir() and path.is_relative_to(base):
+                    return str(path)
+    return str(base)
 
 
 def _unchanged(conn, task_id: int, epoch: int, expect: tuple) -> bool:
-    """실패를 판단할 때 읽은 (세션, last_seen, lease) 가 지금도 같음 — 그 사이 hook 활동·lease 갱신이 있었으면 False."""
+    """Keep the fence for activity and lease changes, allowing a late SessionEnd."""
     sid, seen, lease_until = expect
-    now_seen = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-    now_lease = conn.execute("SELECT lease_until_active_tick FROM assignment WHERE task_id = ? AND epoch = ?",
-                             (task_id, epoch)).fetchone()
-    return (now_seen[0] if now_seen else None) == seen and (now_lease[0] if now_lease else None) == lease_until
+    state = conn.execute("SELECT last_seen_at, ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    now_lease = conn.execute("SELECT lease_until_active_tick FROM assignment WHERE task_id = ? AND epoch = ? "
+                             "AND ended_at IS NULL", (task_id, epoch)).fetchone()
+    if now_lease is None or now_lease[0] != lease_until:
+        return False
+    last_seen, ended_at = state if state else (None, None)
+    # Both hooks stamp the same instant into these columns on SessionEnd. A later
+    # live hook clears ended_at or advances last_seen_at separately.
+    return last_seen == seen or (ended_at is not None and last_seen == ended_at)
+
+
+def _fail_attempt(conn, launch_id: str, now: float, *, rejected: bool = False) -> bool:
+    """Close the launch window and schedule the next attempt without moving the assignment."""
+    row = conn.execute("SELECT attempts FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,)).fetchone()
+    if row:
+        conn.execute("UPDATE assignment_launch_attempt SET launch_id = NULL, retry_at = ? WHERE launch_id = ?",
+                     (now + RETRY_SEC * 2 ** (row[0] - 1), launch_id))
+        if rejected:
+            # Keep a revoked reservation until normal expiry cleanup, without binding the worker.
+            conn.execute("UPDATE codex_launch SET expires_at = 0 WHERE launch_id = ?", (launch_id,))
+        else:
+            conn.execute("DELETE FROM codex_launch WHERE launch_id = ?", (launch_id,))
+    return row is not None
+
+
+def _forward_held_results(conn, task_id: int, epoch: int, owner: str, now: float) -> None:
+    for sender, body in conn.execute("SELECT session_id, body FROM held_reply WHERE task_id = ? AND epoch = ? "
+                                     "ORDER BY held_at, rowid", (task_id, epoch)):
+        if store.resolve_session(conn, sender) != owner:
+            continue
+        heading = t("할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)",
+                    id=task_id, epoch=epoch, owner=owner[:8])
+        quoted = "\n".join(f"> {line}" for line in body.splitlines())
+        mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                     body=f"{heading}\n\n{quoted}", now=now, priority="wake", body_limit=None)
+
+
+def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: str, now: float) -> bool | None:
+    """Transfer a staged task on registration. None means this is an ordinary launch."""
+    from pathlib import Path
+    attempt = conn.execute(
+        "SELECT task_id, epoch, owner, owner_seen_at, lease_until, approval_id, cwd, engine, started_at, retry_at "
+        "FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,),
+    ).fetchone()
+    if not attempt:
+        return None
+    task_id, epoch, owner, seen, lease, approval, expected_cwd, expected_engine, started_at, deadline = attempt
+    if engine != expected_engine or str(Path(cwd).resolve()) != expected_cwd or now > deadline:
+        return False
+    latest = assignment.latest(conn, task_id)
+    if (session_id == owner or not latest or latest[0] != epoch or latest[3] is not None
+            or store.resolve_session(conn, latest[1]) != owner
+            or not _unchanged(conn, task_id, epoch, (owner, seen, lease))
+            or (approval is not None and _gate(conn) != (True, approval))
+            or (engine == "codex" and _guarded_task(conn, task_id, now))):
+        _fail_attempt(conn, launch_id, now, rejected=True)
+        return False
+    _forward_held_results(conn, task_id, epoch, owner, now)
+    new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)
+    conn.execute("INSERT INTO launch_intent (id, task_id, epoch, state, created_at, updated_at) "
+                 "VALUES (?, ?, ?, 'launched', ?, ?)", (launch_id, task_id, new_epoch, started_at, now))
+    conn.execute("DELETE FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,))
+    text = t("🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}", id=task_id, old=epoch,
+             owner=owner[:8], why=t("기동 확인"), epoch=new_epoch, new=session_id[:8])
+    _tell_dispatcher(conn, text, now)
+    return True
 
 
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
             log=lambda *_: None, expect: tuple | None = None, generation: str | None = None) -> str | None:
-    """확정 실패한 epoch 를 새 세션에 넘기고 띄움. 새 세션 ID, 아무것도 안 했으면 None (그새 epoch 가 바뀜 = 다른 쪽이 이김,
-    판단 뒤 응답·lease 가 바뀜, 이미 intent 가 있음, 띄우기 실패, 그새 failover 가 꺼지거나 다시 승인됨).
-    expect: 판단에 쓴 (세션, last_seen, lease) — reassign 과 같은 쓰기 트랜잭션 안에서 다시 확인 (compare-and-swap).
-    generation: 판단에 쓴 승인 세대 — 같은 트랜잭션 안에서 지금도 켜져 있고 같은 승인인지 다시 확인 (#181 2차 리뷰 5)."""
+    """Reserve one attempt for the current epoch, leaving its owner in place until the worker registers."""
     from stoner import tabs
-    last = assignment.latest(conn, task_id)
-    if not last or last[0] != epoch or last[3] is not None:
-        return None
-    old = store.resolve_session(conn, last[1])
-    cwd = _cwd(conn, task_id)
     new = str(uuid.uuid4())
-    try:
-        if expect is not None:
-            if not conn.in_transaction:
-                conn.execute("BEGIN IMMEDIATE")  # reassign 이 이 트랜잭션을 이어 쓰고 끝에 커밋함
-            if not _unchanged(conn, task_id, epoch, expect) or (
-                    generation is not None and _gate(conn) != (True, generation)):
-                conn.rollback()
-                return None
-        new_epoch, _hid = assignment.reassign(conn, task_id, epoch, new, now)
-        intent, created = assignment.intend_launch(conn, task_id, new_epoch, now)
-    except (assignment.Stale, ValueError):
-        if conn.in_transaction:
-            conn.rollback()
-        return None
-    if not created:
-        return None
-    title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
-    try:
-        launch(conn, new, cwd, title)
-    except OSError as e:
-        assignment.settle_launch(conn, intent, "failed", now)
-        text = t("⚠️ 할 일 #{id} epoch {epoch}: 새 세션 띄우기 실패 ({err}) — {retry} 뒤 다시 재배정", id=task_id,
-                 epoch=new_epoch, err=e, retry=f"{int(RETRY_SEC // 60)}m")
-        log(text)
-        with conn:
-            _tell_dispatcher(conn, text, now)
-        return None
-    with conn:  # 기동 창 동안 '살아 있는 배정' (assignment._launching), 끝나면 stoner close 로 탭을 닫을 수 있게
-        tabs.record_work(conn, new, now, title)
-    assignment.settle_launch(conn, intent, "launched", now)
-    text = t("🔁 할 일 #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} 새 세션 {new}", id=task_id, old=epoch,
-             owner=old[:8], why=reason, epoch=new_epoch, new=new[:8])
-    log(text)
     with conn:
-        _tell_dispatcher(conn, text, now)
-    return new
+        assignment.begin(conn)
+        last = assignment.latest(conn, task_id)
+        if not last or last[0] != epoch or last[3] is not None:
+            return None
+        if (expect is None or not _unchanged(conn, task_id, epoch, expect)
+                or (generation is not None and _gate(conn) != (True, generation))):
+            return None
+        attempt = conn.execute("SELECT attempts, launch_id, retry_at FROM assignment_launch_attempt "
+                               "WHERE task_id = ? AND epoch = ?", (task_id, epoch)).fetchone()
+        if attempt and (attempt[0] >= MAX_ATTEMPTS or attempt[1] or now < attempt[2]):
+            return None
+        prepared = _prepare_launch(conn, task_id, now) if launch is None else None
+        engine = prepared[1].engine if prepared else _engine(conn, task_id)
+        if engine is None:
+            raise LaunchUnavailable(t("이전 배정의 엔진을 확인할 수 없음"))
+        cwd = _cwd(conn, task_id)
+        title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
+        deadline = now + (store.CODEX_LAUNCH_TTL if engine == "codex" else LAUNCH_GRACE)
+        conn.execute(
+            "INSERT INTO assignment_launch_attempt (task_id, epoch, attempts, launch_id, started_at, retry_at, "
+            "owner, owner_seen_at, lease_until, approval_id, engine, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(task_id, epoch) DO UPDATE SET attempts = excluded.attempts, launch_id = excluded.launch_id, "
+            "started_at = excluded.started_at, retry_at = excluded.retry_at, owner = excluded.owner, "
+            "owner_seen_at = excluded.owner_seen_at, lease_until = excluded.lease_until, "
+            "approval_id = excluded.approval_id, engine = excluded.engine, cwd = excluded.cwd",
+            (task_id, epoch, (attempt[0] if attempt else 0) + 1, new, now, deadline, *expect, generation, engine, cwd),
+        )
+        if engine == "codex":
+            store.reserve_codex_launch(conn, new, cwd, now)
+        tabs.record_work(conn, new, now, title, launch_expires_at=deadline if engine == "codex" else None,
+                         engine=engine, cwd=cwd)
+    try:
+        if prepared is None:
+            launch(conn, new, cwd, title)
+        else:
+            _launch_worker(conn, new, cwd, title, task_id, *prepared)
+    except OSError as e:
+        with conn:
+            assignment.begin(conn)
+            if _fail_attempt(conn, new, now):
+                conn.execute("UPDATE spawned_work SET closed_at = ? WHERE session_id = ?", (now, new))
+        log(f"lease failover: task #{task_id} epoch {epoch}: {e}")
+        return "launch-failed"
+    log(f"lease failover: task #{task_id} epoch {epoch}: {reason}; awaiting worker registration")
+    return "launch-pending"
 
 
 def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) -> tuple[str | None, str | None]:
@@ -516,15 +666,29 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
         holdings[r.sid] = holdings.get(r.sid, 0) + 1
     alive = alive or _default_alive(conn, live, {r.sid: r for r in rows})
     wake = wake or _default_wake(conn)
-    launch = launch or default_launch
     done: list[tuple[int, int, str]] = []
     candidates: list[tuple[Row, str]] = []
     unsure: list[tuple[Row, str]] = []
+    blocked: list[tuple[Row, str]] = []
     launches = 0
     for row in rows:
         if not row.sender or row.sender.startswith("external:") or row.sid == disp:
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
-        if now - max(row.assigned_at, row.last_seen or 0) > STALE_SEC:
+        if on and row.launch and (pending := row.launch[1]):
+            if now <= row.launch[2]:
+                done.append((row.task_id, row.epoch, "launch-pending"))
+                continue
+            with conn:
+                assignment.begin(conn)
+                failed = _fail_attempt(conn, pending, now)
+            if not failed:
+                continue
+            if row.launch[0] >= MAX_ATTEMPTS:
+                unsure.append((row, t("새 세션 기동 {attempts}회 실패 · 수동 재배정 필요", attempts=MAX_ATTEMPTS)))
+            done.append((row.task_id, row.epoch, "launch-failed"))
+            continue
+        tracked = row.launch or any(key.startswith("blocked:") for key in row.notice_keys)
+        if now - max(row.assigned_at, row.last_seen or 0) > STALE_SEC and not tracked:
             continue
         old = activated is not None and row.quiet_since_before(activated)
         why, failed_at = None, None
@@ -565,8 +729,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 if why is None:
                     continue
                 if why.startswith("ambiguous:"):
-                    if not row.told:
-                        unsure.append((row, why.split(":", 1)[1]))
+                    unsure.append((row, why.split(":", 1)[1]))
                     continue
         elif old:
             legacy.append(row)  # 켜기 전 승인 세대에서 실패한 기동: 새 승인이 다시 띄우지 않음 (리뷰 4)
@@ -574,17 +737,26 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
         elif on:
             fresh.append(row)
         if not on:
-            if not row.told:
-                candidates.append((row, why))
+            candidates.append((row, why))
+            continue
+        if row.launch and row.launch[0] >= MAX_ATTEMPTS:
+            unsure.append((row, t("새 세션 기동 {attempts}회 실패 · 수동 재배정 필요", attempts=MAX_ATTEMPTS)))
+            continue
+        if row.launch and now < row.launch[2]:
             continue
         if failed_at is not None and now - failed_at < RETRY_SEC:
             continue  # 띄우기가 실패하는 동안 회차마다 새로 띄우지 않음
         if launches >= MAX_LAUNCHES:
             continue
-        launches += 1
-        new = replace(conn, row.task_id, row.epoch, now, launch=launch, reason=why, log=log,
-                      expect=(row.sid, row.last_seen, row.lease_until), generation=generation)
-        done.append((row.task_id, row.epoch, "reassigned" if new else "launch-failed"))
+        try:
+            result = replace(conn, row.task_id, row.epoch, now, launch=launch, reason=why, log=log,
+                             expect=(row.sid, row.last_seen, row.lease_until), generation=generation)
+        except LaunchUnavailable as e:
+            blocked.append((row, str(e)))
+            continue
+        if result:
+            launches += 1
+            done.append((row.task_id, row.epoch, result))
     new_marks = [r for r in legacy if not r.legacy]
     cleared = [r for r in fresh if r.legacy]
     if seen or new_marks or cleared:  # 바뀐 것이 있을 때만 쓰기
@@ -595,9 +767,14 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     done += [(r.task_id, r.epoch, "legacy") for r in new_marks]
     if new_marks:
         log(f"lease failover: {len(new_marks)} assignment(s) had ended before it was turned on — left for cleanup")
-    for header, items in ((t("🔁 재배정 후보 (자동 재배정 꺼짐 — 이어 맡기려면 stoner send --handoff --reassign, 자동: "
-                             "assignment_failover):"), candidates),
-                          (t("🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):"), unsure)):
+    for header, items in (
+        (t("🔁 재배정 후보 (자동 재배정 꺼짐 — 이어 맡기려면 stoner send --handoff --reassign, 자동: assignment_failover):"),
+         [(r, why, "off") for r, why in candidates]),
+        (t("🔁 재배정 후보 (확인 필요 — 이어 맡기려면 stoner send --handoff --reassign):"),
+         [(r, why, "attention") for r, why in unsure] + [(r, why, "blocked") for r, why in blocked]),
+    ):
+        keys = {r.ref: f"{mode}:{why}" for r, why, mode in items}
+        items = [(r, why) for r, why, _mode in items if keys[r.ref] not in r.notice_keys]
         if not items:
             continue
         for chunk in _chunks(header, [(r, t("  할 일 #{id} epoch {epoch} · {owner} · {why}", id=r.task_id,
@@ -606,8 +783,9 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
                 if not _tell_dispatcher(conn, "\n".join([header, *(line for _, line in chunk)]), now):
                     break
                 for r, _line in chunk:
-                    conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at) "
-                                 "VALUES (?, ?, ?, 0, ?)", (CANDIDATE_KIND, r.ref, now, now))
+                    conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, alerted_at, tried) "
+                                 "VALUES (?, ?, ?, 0, ?, ?)",
+                                 (CANDIDATE_KIND, r.ref, now, now, json.dumps([*r.notice_keys, keys[r.ref]])))
             done += [(r.task_id, r.epoch, "candidate") for r, _line in chunk]
         log(header)
     return done
