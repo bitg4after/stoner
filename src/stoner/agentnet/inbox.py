@@ -209,13 +209,13 @@ def answer_button(conn, data: str, now: float, dispatcher: str, notice: str | No
     if kind in (SEND, CANCEL):
         row = conn.execute("SELECT m.to_value, o.external_id FROM message m JOIN outbound o ON o.message_id = m.id "
                            "WHERE m.id = ? AND m.to_type = 'net' AND o.status = ?", (ref, CONFIRM)).fetchone()
-        if not row or (notice and row[1] and row[1] != notice):
+        if not row or (notice is not None and row[1] != notice):
             return t("이미 처리됨"), None
         state, text = (APPROVED, t("📤 게시하는 중 → {to}", to=row[0])) if kind == SEND \
             else ("canceled", t("취소함 — {to} 에게 안 보냄", to=row[0]))
         with conn:  # confirm 상태일 때 한 번만
-            cur = conn.execute("UPDATE outbound SET status = ?, updated_at = ? WHERE message_id = ? AND status = ?",
-                               (state, now, ref, CONFIRM))
+            cur = conn.execute("UPDATE outbound SET status = ?, updated_at = ? WHERE message_id = ? AND status = ? "
+                               "AND external_id IS ?", (state, now, ref, CONFIRM, row[1]))
         if cur.rowcount != 1:
             return t("이미 처리됨"), None
         return text, text

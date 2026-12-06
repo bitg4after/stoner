@@ -287,16 +287,16 @@ Telegram 미리보기의 외부 본문은 HTML 이스케이프됨 (`test_telegra
 
 | 재리뷰 | 반영 |
 |---|---|
-| 막을 1 콘솔 | DB·키 파일이 `STONER_HOME` 아래, `~/.stoner` 아님, 실제 채널 설정 없는 DB 에서만. `stoner net init·console·register·rotate·revoke·stamp·vault` 는 guard 확인 |
+| 막을 1 콘솔 | DB·키 파일이 `STONER_HOME` 아래, `~/.stoner` 아님, 실제 채널 설정 없는 DB 에서만. `stoner net init·console·register·rotate·revoke·stamp·vault·resolve` 는 guard 확인 |
 | 막을 2 키 교체 복구 | 교체 tx(hash·nonce·원문) 기록. 체인이 새 키면 활성화, 결과를 모르면 기다림, 확실히 안 실렸을 때만 버림. 다시 rotate 하면 같은 새 키로 이어서 |
-| 막을 3 RPC 끊김 | 보낸 tx 결과를 모르면 예약 유지(pending). 영수증 또는 nonce 소비로만 정리, 같은 원문 재전송. 게시 전 조회 실패는 다음 회차 재시도 |
+| 막을 3 RPC 끊김 | 보낸 tx 결과를 모르면 예약 유지(pending). 영수증으로 지출을 정산하며, 영수증을 못 찾으면 같은 서명 원문만 재전송. 게시 전 조회 실패는 다음 회차 재시도 |
 | 막을 4 첨부 폴더 | `<봉투 id>-<보낸 에이전트>` |
 | 막을 5 확인 화면 | 제목·본문 전부 표시, 3500자(제목 200자) 넘으면 게시 안 함 |
 | 6 옛 키 봉인 | 첫 tx 전에 받는 쪽 키 재확인, 바뀌면 다시 계획·확인 |
 | 7 우표 묶기 | 예치자가 게시 블록 기준 `canPost(보낸 에이전트)` 인지 확인 (재배포 때 컨트랙트에서 `(msgId, fromAgent)` 로) |
 | 8 정산 되돌림 | `Missing()` 일 때만 대기열에서 뺌, 그 밖은 남기고 다음 회차 |
 | 9 아는 상대 우표 | 상대와 관계없이 내 앞 예치를 확인, 아는 상대 것은 바로 refund |
-| 10 자정 정산 | 예약한 날과 다르면 감액하지 않음, 장부는 `BEGIN IMMEDIATE` 로 원자적, 0 아래로 안 내려감 |
+| 10 자정 정산 | 배포·날짜별 장부에서 예약한 날에 실비를 정산, 장부는 `BEGIN IMMEDIATE` 로 원자적, 0 아래로 안 내려감 |
 | 11 배포별 장부 | 장부·우표 대기열·영수증 키에 `@chainId:registry:mailbox` |
 | 낮은 것 | answering 10분 넘으면 held 로, 취소·만료 계획 정리, 보조 RPC 실패 격리, init 이 우편함의 레지스트리 대조·적용 한도 표시, 첨부 O_NOFOLLOW·같은 inode, 등록 뒤 안내(양도 절차). 컨트랙트 [재배포]: register 이벤트를 mint 앞으로, 일괄 정산은 없는·권한 없는 id 건너뜀(한 건이면 이유와 함께 되돌림), 지급 가스 50k |
 
@@ -309,6 +309,8 @@ Telegram 미리보기의 외부 본문은 HTML 이스케이프됨 (`test_telegra
 | 테스트 격리 | 테스트마다 `STONER_HOME`·데이터 폴더 분리, anvil 은 무작위 체인 id 로 띄워 자기 노드인지 확인 |
 
 남긴 것: 30일 회수(`reclaim`) 클라이언트 없음(새 컨트랙트만, `cast` 로), `EXPIRY` 상수 미사용, 새 owner 가 예전 owner 앞 우표를 가져가는 것·키 폐기 중 정산 불가는 컨트랙트 설계 — 운영 절차(정산 → revoke → lookup 으로 폐기 확인 → 양도 → 예전 쪽 `net_agent_id` 정리)로 막음, owner 지갑으로 옮긴 뒤 revoke 는 owner 지갑에서 `setKeys(id, 0, 0)` 직접.
+
+10분 넘게 영수증을 확인하지 못한 자동 충전·우표 거래는 `stoner net status --offline`에 표시합니다. 다른 우표 거래는 계속 처리합니다. RPC가 보고한 교체 거래는 블록 번호·블록 해시와 함께 추정으로 표시합니다. 독립적으로 원 거래가 실행되지 않았고 더는 실행될 수 없음을 확인한 운영자가 `stoner net resolve <원 거래 해시> --confirm`을 사용자 터미널에서 승인하면 다음 회차가 재시도할 수 있습니다. 원 서명 원문과 예약일의 최대 예약은 보존합니다.
 
 운영 반영 시 주의: 받은 메시지 id 형식이 바뀌어(`<id>.<agent>`) 반영 전에 보류 중이던 agentnet 알림의 버튼은 동작하지 않음 → 반영 전에 처리하거나 거절.
 

@@ -3,6 +3,7 @@
 일부러 없는 것: 받은 메시지 승인 CLI. 승인은 사용자가 채널 버튼으로만 함 (에이전트가 스스로 승인하지 못하게).
 """
 import argparse
+import json
 import os
 import time
 
@@ -67,6 +68,18 @@ _EN = {
     '메시지 id · tx 해시 · 봉투 id': 'message id, tx hash or envelope id',
     '체인 조회 없이 DB 기록만': 'DB records only, no chain lookup',
     'id 없이 볼 최근 메시지 수 (기본 10)': 'how many recent messages to list without an id (default 10)',
+    '미확정 자동 거래의 재시도를 터미널에서 승인': 'approve retry of an unconfirmed automatic transaction at the terminal',
+    'stoner net resolve <원 거래 해시> --confirm 을 사용자 터미널에서 실행하세요.':
+        'run stoner net resolve <original transaction hash> --confirm from a user terminal.',
+    '원 거래 해시는 0x로 시작하는 32바이트 해시여야 합니다.': 'the original transaction hash must be a 32-byte 0x-prefixed hash.',
+    '현재 배포에서 검토 중인 거래가 없습니다: {tx}': 'no pending transaction under review in the current deployment: {tx}',
+    '별개의 신뢰할 수 있는 출처에서 원 거래가 처리되지 않았고 앞으로도 처리될 수 없음을 확인한 경우에만 승인하세요.':
+        'approve only after independently verifying that the original transaction did not execute and cannot execute.',
+    '자동 거래 재시도 승인 (원문과 최대 예약 유지)': 'approve automatic retry (original signed transaction and maximum reservation retained)',
+    '승인 안 함': 'not approved',
+    '거래 상태가 바뀌었거나 처리 중입니다. net status에서 다시 확인하세요.':
+        'the transaction changed or is busy. Check net status again.',
+    '재시도 승인됨: {tx}. 원문과 최대 예약을 보존했습니다.': 'retry approved: {tx}. Original signed transaction and maximum reservation retained.',
 }
 t = i18n.translator(_EN)
 
@@ -102,6 +115,9 @@ def add_parser(sub) -> None:
     ns.add_argument("id", nargs="?", help=t("메시지 id · tx 해시 · 봉투 id"))
     ns.add_argument("--offline", action="store_true", help=t("체인 조회 없이 DB 기록만"))
     ns.add_argument("-n", type=int, default=10, help=t("id 없이 볼 최근 메시지 수 (기본 10)"))
+    rs = s.add_parser("resolve", help=t("미확정 자동 거래의 재시도를 터미널에서 승인"))
+    rs.add_argument("tx")
+    rs.add_argument("--confirm", action="store_true")
     c = s.add_parser("console", help=t("테스트용 콘솔: stoner listen 대신 이 터미널에서 받기·승인·보내기 확인 (TTY 필요)"))
     c.add_argument("--interval", type=float, default=5)
 
@@ -117,6 +133,32 @@ def guide() -> str:
     return t("agentnet 문서를 찾지 못함 ({root})", root=root)
 
 
+def resolve(tx: str, confirmed: bool) -> None:
+    from stoner import guard_exception
+    from stoner.agentnet import EVM_HASH, inbox, net, status
+
+    if not confirmed or not guard_exception.person_at_terminal():
+        raise SystemExit(t("stoner net resolve <원 거래 해시> --confirm 을 사용자 터미널에서 실행하세요."))
+    if not EVM_HASH.fullmatch(tx):
+        raise SystemExit(t("원 거래 해시는 0x로 시작하는 32바이트 해시여야 합니다."))
+    tx = tx.lower()
+    conn = store.connect()
+    try:
+        key = inbox.dkey(conn, "net_daemon_review:" + tx)
+        raw = store.get_setting(conn, key, "")
+        review = json.loads(raw) if raw else {}
+        if not review or review.get("resolved"):
+            raise SystemExit(t("현재 배포에서 검토 중인 거래가 없습니다: {tx}", tx=tx))
+        print(t("별개의 신뢰할 수 있는 출처에서 원 거래가 처리되지 않았고 앞으로도 처리될 수 없음을 확인한 경우에만 승인하세요."))
+        if not guard_exception.confirm(t("자동 거래 재시도 승인 (원문과 최대 예약 유지)"), status.render_daemon_review(review)):
+            raise SystemExit(t("승인 안 함"))
+        if not net.resolve_daemon_tx(conn, tx, key, raw):
+            raise SystemExit(t("거래 상태가 바뀌었거나 처리 중입니다. net status에서 다시 확인하세요."))
+        print(t("재시도 승인됨: {tx}. 원문과 최대 예약을 보존했습니다.", tx=tx))
+    finally:
+        conn.close()
+
+
 def main(args: argparse.Namespace) -> None:
     if args.net_cmd == "guide":
         print(guide())
@@ -124,6 +166,9 @@ def main(args: argparse.Namespace) -> None:
     if args.net_cmd == "status":  # 키·지갑을 안 읽고, 의존성이 없어도 DB 기록은 보여 줌
         from stoner.agentnet import status
         raise SystemExit(status.main(args.id, args.offline, args.n))
+    if args.net_cmd == "resolve":
+        resolve(args.tx, args.confirm)
+        return
     from stoner.agentnet import NetError, require
     require()
     from stoner.agentnet import chain, net
@@ -132,7 +177,6 @@ def main(args: argparse.Namespace) -> None:
         if args.net_cmd == "init":
             extra, want_chain = {}, None
             if args.conf:
-                import json
                 from pathlib import Path
                 c = json.loads(Path(args.conf).expanduser().read_text())
                 args.rpc, args.registry, args.mailbox = (args.rpc or c["rpc"], args.registry or c["registry"],

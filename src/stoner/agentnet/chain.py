@@ -14,7 +14,7 @@ from eth_abi import decode, encode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
 
-from stoner.agentnet import NetError
+from stoner.agentnet import EVM_HASH, NetError
 
 REF_RE = re.compile(r"^eip155:(\d+):(0x[0-9a-fA-F]{40})/(\d+)$")
 POSTED_TOPIC = "0x" + keccak(text="Posted(bytes32,uint256,bytes32,bytes32,bytes,string)").hex()
@@ -83,6 +83,13 @@ class Posted:
     ptr: str
     block_hash: str = ""
     ts: int = 0  # 게시 블록 시각 (receive 가 채움) — 봉투에 적힌 시각 대신 믿을 수 있는 기준
+
+
+@dataclass(frozen=True)
+class NonceCandidate:
+    tx: str
+    block: int
+    block_hash: str
 
 
 class Rpc:
@@ -159,7 +166,7 @@ class Rpc:
                 on_sent=None) -> dict:
         """tx 서명·게시하고 영수증까지 기다림. 영수증 dict(+ 'cost' = 가스비 wei).
         gas: 미리 정한 gasLimit (없으면 추정). chain_id: 기대 체인 — RPC 가 다른 체인이면 서명하지 않음.
-        on_sent(tx hash): 게시 직후 (영수증 전) 불림 — 호출 쪽이 tx 를 먼저 기록해 재시도 때 중복 게시를 막게.
+        on_sent(tx hash, nonce, raw): 게시 전에 불림 — 호출 쪽이 tx 를 먼저 기록해 재시도 때 중복 게시를 막게.
         실패: 체인에 실렸는데 실패 → Reverted(cost 포함), 영수증 대기 초과 → Pending(tx)."""
         acct = Account.from_key(key)
         to = to_checksum_address(to) if to else None
@@ -198,6 +205,41 @@ class Rpc:
     def mined_nonce(self, addr: str) -> int:
         """확정(latest)된 다음 nonce — 이보다 작은 nonce 의 tx 는 이미 무언가가 실린 것."""
         return int(self.call("eth_getTransactionCount", [addr, "latest"]), 16)
+
+    def finalized_nonce_candidate(self, addr: str, nonce: int) -> NonceCandidate | None:
+        """단일 RPC가 확정으로 보고한 블록에서 교체 거래 후보를 찾음 (운영자 검토용)."""
+        if self.expected_chain_id is not None and self.chain_id() != self.expected_chain_id:
+            raise NetError("확정 거래 조회 RPC가 설정 체인과 다름")
+        lo, hi = 0, self.block_number("finalized")
+
+        def nonce_after(block: int) -> int:
+            result = self.call("eth_getTransactionCount", [addr, hex(block)])
+            if result is None:
+                raise NetError("확정 블록의 nonce를 확인할 수 없음")
+            return int(result, 16)
+
+        if nonce_after(hi) <= nonce:
+            return None
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if nonce_after(mid) > nonce:
+                hi = mid
+            else:
+                lo = mid + 1
+        block = self.call("eth_getBlockByNumber", [hex(lo), True])
+        if not isinstance(block, dict) or int(block.get("number", "-1"), 16) != lo:
+            return None
+        block_hash = block.get("hash") or ""
+        if not isinstance(block_hash, str) or not EVM_HASH.fullmatch(block_hash):
+            return None
+        for tx in block.get("transactions") or ():
+            if not isinstance(tx, dict):
+                continue
+            if str(tx.get("from", "")).lower() == addr.lower() and int(tx.get("nonce", "-1"), 16) == nonce:
+                tx_hash = tx.get("hash") or ""
+                if isinstance(tx_hash, str) and EVM_HASH.fullmatch(tx_hash):
+                    return NonceCandidate(tx_hash.lower(), lo, block_hash.lower())
+        return None
 
     def tx_known(self, h: str) -> bool:
         return bool(self.call("eth_getTransactionByHash", [h]))

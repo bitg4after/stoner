@@ -1193,7 +1193,8 @@ def test_console_refuses_db_outside_home_or_with_channel(pair, tmp_path, monkeyp
 
 def test_guard_asks_for_net_state_commands():
     from stoner import guard
-    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate"):
+    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate",
+                "stoner net resolve 0x123 --confirm"):
         assert guard.self_protect("Bash", {"command": cmd}, None)
     assert guard.self_protect("Bash", {"command": "stoner net whoami"}, None) is None
 
@@ -1447,3 +1448,408 @@ def test_N3_settle_without_revert_data_skips_settled_and_continues(pair, deploye
     q = json.loads(store.get_setting(b.conn, inbox.dkey(b.conn, "net_stamp_queue"), "{}"))
     assert q["refund"] == []  # 없는 id 는 에스크로를 직접 봐서 빼고, 뒤 건은 정산
     assert escrow.deposit_of(bytes.fromhex(env_id))[1] == 0
+
+
+def test_outbound_reservation_rolls_back_with_plan_write(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [], "agent": 1, "fee": 0,
+            "enc_pub": "", "sig_pub": "", "reserved": 0, "worst": 100}
+    ctx = SimpleNamespace(chain_id=1, mailbox=SimpleNamespace(fee=lambda: 0),
+                          registry=SimpleNamespace(keys_of=lambda _: (b"", b"")))
+    original = store.set_setting
+
+    def fail_plan_write(db, key, value):
+        if key == net.PLAN + "msg":
+            raise RuntimeError("plan write interrupted")
+        original(db, key, value)
+
+    monkeypatch.setattr(store, "set_setting", fail_plan_write)
+    with pytest.raises(RuntimeError, match="plan write interrupted"):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert net.spent_today(conn) == 0
+
+
+def test_completed_outbound_keeps_plan_until_status_is_committed():
+    import sqlite3
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    msg_id = mailbox.send(conn, kind="event", sender="user", to_type="net", to_value="recipient",
+                          body="body", now=time.time())
+    plan = {"chain_id": 1, "posts": [{"done": True, "tx": "0x123"}], "blob": "", "stamp": 0,
+            "cap": 1, "fee": 0, "env_id": "env", "reserved": 100, "spent": 80}
+    net.add_spend(conn, plan["reserved"])
+    net._plan_put(conn, msg_id, plan)
+    with conn:
+        net._upsert_outbound(conn, msg_id, inbox.APPROVED, 0, None, time.time())
+        conn.execute("CREATE TRIGGER reject_sent BEFORE UPDATE ON outbound WHEN NEW.status = 'sent' "
+                     "BEGIN SELECT RAISE(ABORT, 'outcome write interrupted'); END")
+    ctx = SimpleNamespace(chain_id=1)
+    with pytest.raises(sqlite3.IntegrityError, match="outcome write interrupted"):
+        net.flush_outbound(conn, ctx, None, time.time())
+    assert net.plan_get(conn, msg_id) == plan
+    assert net.spent_today(conn) == plan["reserved"]
+    with conn:
+        conn.execute("DROP TRIGGER reject_sent")
+    assert net.flush_outbound(conn, ctx, None, time.time()) == 1
+    assert net.plan_get(conn, msg_id) is None
+    assert net.spent_today(conn) == plan["spent"]
+
+
+def test_channel_callback_requires_notice_reference(monkeypatch):
+    from stoner import ingress
+
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "111")
+
+    def unexpected_answer(*args, **kwargs):
+        pytest.fail("callback without a notice reference reached AgentNet")
+
+    monkeypatch.setattr(inbox, "answer_button", unexpected_answer)
+    callback = ingress.Inbound("telegram", "cb:1", "55", "111", "me", f"{inbox.SEND}:msg",
+                               None, False, True, callback_id="q1")
+    assert ingress.route(conn, callback, time.time()).status == "command"
+
+
+def test_daemon_spend_keeps_reservation_until_receipt():
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    submitted = []
+
+    def submit(*args, on_sent, **kwargs):
+        submitted.append(True)
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
+                          send_tx=submit, wait_receipt=lambda *_a, **_kw: {"cost": 21})
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "operation", "contract", b"data")
+    assert net.spent_today(conn) == 3 * net.max_fee_wei(conn) + 17
+    assert net._daemon_tx(conn, ctx, "operation", "contract", b"data")["cost"] == 21
+    assert net.spent_today(conn) == 21
+    assert len(submitted) == 1
+
+
+def test_missing_receipt_does_not_authorize_a_replacement():
+    from types import SimpleNamespace
+
+    def wait_receipt(tx, wait):
+        raise ch_.Pending(tx)
+
+    rebroadcasts = []
+    rpc = SimpleNamespace(wait_receipt=wait_receipt, tx_known=lambda _: False,
+                          mined_nonce=lambda _: 2, rebroadcast=rebroadcasts.append)
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [{"tx": "0x123", "nonce": 1, "raw": "0xabc", "done": False}],
+            "blob": "", "stamp": 0, "cap": 1, "fee": 0, "reserved": 100, "spent": 0}
+    ctx = SimpleNamespace(chain_id=1, rpc=rpc, keys=SimpleNamespace(address="wallet"))
+    with pytest.raises(ch_.Pending):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert plan["posts"][0]["tx"] == "0x123"
+    assert rebroadcasts == ["0xabc"]
+
+
+def _outbound_process(first, reading_fee, proceed, reserved, signed, settled):
+    from types import SimpleNamespace
+    real_reserve, real_settle = net._reserve_spend, net._settle_plan
+
+    def reserve(*args):
+        with reserved.get_lock():
+            reserved.value += 1
+        return real_reserve(*args)
+
+    def settle(*args):
+        with settled.get_lock():
+            settled.value += 1
+        return real_settle(*args)
+
+    def fee():
+        if first:
+            reading_fee.set()
+            assert proceed.wait(10)
+        return 1
+
+    def post(*args, on_sent, **kwargs):
+        with signed.get_lock():
+            signed.value += 1
+            tx = f"0x{signed.value}"
+        on_sent(tx, 0, "0x00")
+        return {"cost": 20, "transactionHash": tx}
+
+    net._reserve_spend, net._settle_plan = reserve, settle
+    chain = SimpleNamespace(chain_id=1, mailbox=SimpleNamespace(fee=fee, post=post), agent_id=1,
+                            registry=SimpleNamespace(keys_of=lambda _: (b"", b"")),
+                            keys=SimpleNamespace(wallet=None))
+    net.flush_outbound(store.connect(), chain, None, time.time())
+
+def test_outbound_two_processes_reserve_sign_and_settle_once():
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    reading_fee, proceed = ctx.Event(), ctx.Event()
+    reserved, signed, settled = (ctx.Value("i", 0) for _ in range(3))
+    conn = store.connect()
+    msg_id = mailbox.send(conn, kind="event", sender="user", to_type="net", to_value="recipient",
+                          body="body", now=time.time())
+    plan = {"chain_id": 1, "posts": [{"pid": "11" * 32, "ptr": "", "gas": 1}],
+            "blob": "00", "tag": "00", "stamp": 0, "cap": 1, "fee": 1, "env_id": "env",
+            "agent": 1, "sig_pub": "", "enc_pub": "", "reserved": 0, "spent": 0, "worst": 100}
+    net._plan_put(conn, msg_id, plan)
+    with conn:
+        net._upsert_outbound(conn, msg_id, inbox.APPROVED, 0, None, time.time())
+    conn.close()
+
+    first, second = (ctx.Process(target=_outbound_process,
+                                 args=(is_first, reading_fee, proceed, reserved, signed, settled))
+                     for is_first in (True, False))
+    first.start()
+    try:
+        assert reading_fee.wait(10)
+        second.start()
+        second.join(10)
+        assert second.exitcode == 0
+    finally:
+        proceed.set()
+        for process in (first, second):
+            if process.pid is not None:
+                process.join(10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+    assert first.exitcode == 0
+    assert (reserved.value, signed.value, settled.value) == (1, 1, 1)
+    conn = store.connect()
+    assert net.spent_today(conn) == 21
+    assert conn.execute("SELECT status FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()[0] == "sent"
+
+
+def test_unknown_stamp_does_not_block_other_settlements(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    esc = "0x" + "ab" * 20
+    blocked, ready = "11" * 32, "22" * 32
+    key = inbox.dkey(conn, "net_stamp_queue")
+    with conn:
+        store.set_setting(conn, "net_escrow", esc)
+        store.set_setting(conn, key, json.dumps({"refund": [blocked, ready], "claim": []}))
+
+    def settle(conn, ctx, operation, to, data, after_success):
+        if operation.endswith(blocked):
+            raise ch_.Unknown("0x123", NetError("receipt unavailable"))
+        with conn:
+            after_success()
+        return {"transactionHash": "0x456"}
+
+    monkeypatch.setattr(net, "_daemon_tx", settle)
+    net.settle_stamps(conn, SimpleNamespace(rpc=None), time.time(), log=lambda _: None)
+    assert json.loads(store.get_setting(conn, key, "{}")) == {"refund": [blocked], "claim": []}
+
+
+def test_inconsistent_rpc_cannot_replace_automatic_transaction(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    clock = [100.0]
+    monkeypatch.setattr(net.time, "time", lambda: clock[0])
+    sends = []
+    sender = "0x" + "ab" * 20
+    tx, claimed_tx = "0x" + "11" * 32, "0x" + "22" * 32
+    block_hash = "0x" + "33" * 32
+    actual_block = {"number": "0xc", "hash": block_hash, "transactions": []}
+    rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
+
+    def call(method, params):
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getTransactionCount":
+            return "0x3" if int(params[1], 16) >= 12 else "0x2"
+        if method == "eth_getBlockByHash":
+            assert params[0] == block_hash
+            return actual_block
+        if method == "eth_getBlockByNumber":
+            if params == ["finalized", False]:
+                return {"number": "0x10", "timestamp": "0x0"}
+            assert params == ["0xc", True]
+            return {**actual_block, "transactions": [{"from": sender, "nonce": "0x2", "hash": claimed_tx}]}
+        raise AssertionError(method)
+
+    def submit(*args, on_sent, **kwargs):
+        sends.append(tx)
+        on_sent(tx, 2, "0xabc")
+        raise ch_.Pending(tx)
+
+    def no_receipt(tx, wait):
+        raise ch_.Pending(tx)
+
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(rpc, "estimate", lambda *_: 3)
+    monkeypatch.setattr(rpc, "l1_fee_upper", lambda _: 17)
+    monkeypatch.setattr(rpc, "send_tx", submit)
+    monkeypatch.setattr(rpc, "wait_receipt", no_receipt)
+    monkeypatch.setattr(rpc, "tx_known", lambda _: False)
+    monkeypatch.setattr(rpc, "rebroadcast", lambda _: None)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address=sender, wallet=None))
+    key = inbox.dkey(conn, "net_daemon_tx:refill")
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    original = store.get_setting(conn, key, "")
+    worst = net.spent_today(conn)
+    clock[0] += net.PLAN_STUCK_SEC + 1
+
+    for _ in range(2):
+        with pytest.raises(ch_.Pending):
+            net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    assert sends == [tx]
+    assert store.get_setting(conn, key, "") == original
+    assert net.spent_today(conn) == worst
+
+    from stoner.agentnet import status
+    review, = status.daemon_review(conn, 5)
+    assert all(value in review for value in (tx, claimed_tx, block_hash, "12"))
+    assert "0xabc" not in review
+
+
+def test_receipt_rpc_unavailable_keeps_automatic_transaction_pending():
+    from types import SimpleNamespace
+
+    conn = store.connect()
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    def lookup(*args, **kwargs):
+        raise NetError("temporary RPC error")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17, send_tx=submit, wait_receipt=lookup)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "refund", "contract", b"data")
+    reserved = net.spent_today(conn)
+    with pytest.raises(ch_.Unknown, match="0x123"):
+        net._daemon_tx(conn, ctx, "refund", "contract", b"data")
+    assert net.spent_today(conn) == reserved
+
+
+def test_finalized_candidate_requires_matching_sender_and_nonce(monkeypatch):
+    rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
+    addr = "0x" + "ab" * 20
+    block_hash, candidate = "0x" + "12" * 32, "0x" + "34" * 32
+    txs = [{"from": "0xother", "nonce": "0x2", "hash": candidate},
+           {"from": addr, "nonce": "0x1", "hash": candidate}]
+
+    def call(method, params):
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getBlockByNumber" and params == ["finalized", False]:
+            return {"number": "0x10", "timestamp": "0x0"}
+        if method == "eth_getTransactionCount":
+            assert params[0] == addr
+            return "0x3" if int(params[1], 16) >= 12 else "0x2"
+        assert method == "eth_getBlockByNumber" and params == ["0xc", True]
+        return {"number": "0xc", "hash": block_hash, "transactions": txs}
+
+    monkeypatch.setattr(rpc, "call", call)
+    assert rpc.finalized_nonce_candidate(addr, 2) is None
+    txs.append({"from": addr.upper(), "nonce": "0x2", "hash": candidate})
+    assert rpc.finalized_nonce_candidate(addr, 2) == ch_.NonceCandidate(candidate, 12, block_hash)
+
+
+def test_daemon_resolve_requires_terminal_confirmation_and_keeps_archive(monkeypatch, capsys):
+    import argparse
+    from types import SimpleNamespace
+
+    from stoner import guard_exception
+    from stoner.agentnet import cli as net_cli
+    from stoner.agentnet import status
+
+    conn = store.connect()
+    tx = "0x" + "11" * 32
+    active = inbox.dkey(conn, "net_daemon_tx:refill")
+    review_key = inbox.dkey(conn, "net_daemon_review:" + tx)
+    archive = inbox.dkey(conn, "net_daemon_archive:" + tx)
+    raw = json.dumps({"tx": tx, "raw": "0xabc", "day": net._today(), "worst": 80})
+    with conn:
+        store.set_setting(conn, active, raw)
+        store.set_setting(conn, review_key, json.dumps({"operation": "refill", "tx": tx,
+                                                        "day": net._today(), "worst": 80}))
+    net.add_spend(conn, 80)
+
+    args = argparse.Namespace(net_cmd="resolve", tx=tx, confirm=True)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: False)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
+    monkeypatch.setattr("builtins.input", lambda _: "0000")
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    def changed_during_prompt(_):
+        review = json.loads(store.get_setting(conn, review_key, ""))
+        review["replacement"] = "0x" + "22" * 32
+        with conn:
+            store.set_setting(conn, review_key, json.dumps(review))
+        return "1234"
+
+    monkeypatch.setattr("builtins.input", changed_during_prompt)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+    assert store.get_setting(conn, archive, "") == ""
+
+    monkeypatch.setattr("builtins.input", lambda _: "1234")
+    net_cli.main(args)
+    assert not store.get_setting(conn, active, "")
+    assert store.get_setting(conn, archive, "") == raw
+    assert net.spent_today(conn) == 80
+    assert status.daemon_review(conn, 5)[0].endswith(status.t("터미널에서 재시도 승인됨"))
+    assert "0xabc" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+
+    new_tx = "0x" + "33" * 32
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent(new_tx, 3, "0xdef")
+        return {"cost": 12, "transactionHash": new_tx}
+
+    rpc = SimpleNamespace(estimate=lambda *_: 1, l1_fee_upper=lambda _: 0, send_tx=submit)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    assert net._daemon_tx(conn, ctx, "refill", "contract", b"data")["transactionHash"] == new_tx
+    assert net.spent_today(conn) == 92
+    assert store.get_setting(conn, archive, "") == raw
+
+
+def test_automatic_cost_stays_on_reservation_day_after_midnight(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    day = ["2026-12-07"]
+    monkeypatch.setattr(net, "_today", lambda: day[0])
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
+                          send_tx=submit, wait_receipt=lambda *_a, **_kw: {"cost": 21})
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "operation", "contract", b"data")
+    day[0] = "2026-12-08"
+    net.add_spend(conn, 12)
+    assert net._daemon_tx(conn, ctx, "operation", "contract", b"data")["cost"] == 21
+    assert net.spent_today(conn) == 12
+    day[0] = "2026-12-07"
+    assert net.spent_today(conn) == 21
