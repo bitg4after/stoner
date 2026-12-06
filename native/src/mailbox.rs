@@ -229,7 +229,7 @@ pub fn is_dispatcher(conn: &Connection, sid: &str) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-/// mailbox.direct_user_request: read the routed input and distinguish Slack relay input from peer requests.
+/// mailbox.direct_user_request: read the routed input's provenance independently of delivery guards.
 fn direct_user_request(conn: &Connection, sender: &str, id: &str) -> rusqlite::Result<bool> {
     let Some(channel @ ("telegram" | "slack")) = sender.strip_prefix("external:") else {
         return Ok(false);
@@ -237,8 +237,7 @@ fn direct_user_request(conn: &Connection, sender: &str, id: &str) -> rusqlite::R
     let allowed = crate::db::get_setting(conn, &format!("{channel}_allowed_users"))?.unwrap_or_default();
     let allowed = allowed.replace(' ', ",");
     let mut stmt = conn.prepare_cached(
-        "SELECT author_id FROM inbound WHERE message_id = ?1 AND channel = ?2 AND status = 'routed' AND forwarded = 0 \
-         AND NOT EXISTS (SELECT 1 FROM message_guard WHERE message_id = ?1 AND peer != 'relay')",
+        "SELECT author_id FROM inbound WHERE message_id = ?1 AND channel = ?2 AND status = 'routed' AND forwarded = 0 AND peer = 0",
     )?;
     let mut rows = stmt.query(params![id, channel])?;
     while let Some(row) = rows.next()? {
@@ -284,7 +283,7 @@ pub fn user_request(
         let row: Option<(Option<String>, String, String, String)> = conn
             .query_row(
                 "SELECT o.to_value, i.channel, i.author_id, i.text FROM message o JOIN inbound i ON i.message_id = o.id \
-                 WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+                 WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0 AND i.peer = 0",
                 [mid],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )

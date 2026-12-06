@@ -600,16 +600,14 @@ def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None
 
 
 def direct_user_request(conn: sqlite3.Connection, sender: str, message_id: str) -> bool:
-    """Recognize direct channel input using the ingest record and existing peer guard."""
+    """Recognize direct channel input using the ingest record."""
     from stoner.channels import NAMES
     channel = sender.removeprefix(EXTERNAL_PREFIX)
     if channel == sender or channel not in NAMES:
         return False
-    # A direct Slack relay message can carry guard.RELAY. Any other guard identifies a third-party request.
     rows = conn.execute(
-        "SELECT author_id FROM inbound WHERE message_id = ? AND channel = ? AND status = 'routed' AND forwarded = 0 "
-        "AND NOT EXISTS (SELECT 1 FROM message_guard WHERE message_id = ? AND peer != 'relay')",
-        (message_id, channel, message_id),
+        "SELECT author_id FROM inbound WHERE message_id = ? AND channel = ? AND status = 'routed' AND forwarded = 0 AND peer = 0",
+        (message_id, channel),
     )
     from stoner.ingress import allowed_users
     allowed = allowed_users(conn, channel)
@@ -647,7 +645,7 @@ def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] |
         mid = ref.removeprefix("#")
         row = conn.execute(
             "SELECT o.to_value, i.channel, i.author_id, i.text FROM message o JOIN inbound i ON i.message_id = o.id "
-            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0 AND i.peer = 0",
             (mid,)).fetchone()
         if row and store.resolve_session(conn, row[0]) == me and row[2] in ingress.allowed_users(conn, row[1]):
             return row[1], mid, row[3]

@@ -36,7 +36,7 @@ The mark changes wording only. The sender check limits who gets the wording; it 
 
 ## Direct channel requests · 채널 직접 요청
 
-The `direct user request` header mark and the same-turn start list use the same check. A Telegram or Slack handoff must match a routed, non-forwarded inbound record from an allowed author. The peer guard excludes approved third-party messages, while the relay guard for direct Slack input still applies to delivery. An `external:` sender label on its own carries no start instruction. Forwarded, approved peer and AgentNet messages continue under their existing delivery policies.
+The `direct user request` header mark and the same-turn start list use the same check. A Telegram or Slack handoff must match a routed, non-forwarded inbound record from an allowed author. The inbound record identifies peer messages even when the author is on the allowlist. Relay and peer guards still apply to delivery and can be inherited from other work independently of the recorded source. An `external:` sender label on its own carries no start instruction. Forwarded, approved peer and AgentNet messages continue under their existing delivery policies.
 
 ## Known gaps · 남은 일
 

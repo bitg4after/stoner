@@ -836,9 +836,9 @@ def ingest(conn: sqlite3.Connection, items: list[Inbound], cursor: str | None, c
                 incident.check_slow("listen", ms, {f"route:{r.status}": ms}, conn)
             conn.execute(
                 "INSERT INTO inbound (channel, external_id, thread_ref, author_id, author_name, text, reply_to_ext, "
-                "forwarded, status, message_id, memo_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "forwarded, peer, status, message_id, memo_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (m.channel, m.external_id, m.thread_ref, m.author_id, m.author_name, m.text, m.reply_to_ext,
-                 int(m.forwarded), r.status, r.message_id, r.memo_id, now))
+                 int(m.forwarded), int(m.peer), r.status, r.message_id, r.memo_id, now))
         done.append((m, r))
     with conn:
         conn.execute("INSERT INTO channel_cursor (channel, cursor, updated_at) VALUES (?, ?, ?) "

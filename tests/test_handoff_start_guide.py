@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from stoner import adapters, hook, ingress, mailbox, mcp_server, shared, store, watchdog
+from stoner import adapters, hook, ingress, mailbox, mcp_server, peer, shared, store, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner.channels import Inbound
 from tests.test_assignment_fencing_cli import native_mcp
@@ -76,17 +76,31 @@ def external_handoffs(conn, monkeypatch):
             store.set_setting(conn, f"{channel}_allowed_users", "allowed")
         store.set_setting(conn, "slack_mode", "relay")
 
-    def receive(channel, message_id, *, forwarded=False, peer=False):
-        inbound = Inbound(channel, message_id, "DM", "allowed", "Author", "please check", None,
+    def receive(channel, message_id, *, forwarded=False, peer=False, text="please check"):
+        inbound = Inbound(channel, message_id, "DM", "allowed", "Author", text, None,
                           forwarded=forwarded, private=True, peer=peer, approved=peer)
         [(_, result)] = ingress.ingest(conn, [inbound], None, channel, T - 50)
         assert result.status == "routed"
         return result.message_id
 
     direct = receive("telegram", "direct")
+    with conn:
+        conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('w2', 'unrelated-peer', ?)", (T - 60,))
+        conn.execute("INSERT INTO guard_pending (session_id, at) VALUES ('w2', ?)", (T - 51,))
+    guarded_direct = receive("telegram", "guarded-direct")
     relay = receive("slack", "relay")
     forwarded = receive("telegram", "forwarded", forwarded=True)
-    peer = receive("slack", "peer", peer=True)
+    approved_peer = receive("slack", "peer", peer=True, text="long message " * 500)
+    held_peer = Inbound("slack", "held-peer", "DM", "allowed", "Author", "  held request  ", None,
+                        forwarded=False, private=True, peer=True)
+    [(_, held)] = ingress.ingest(conn, [held_peer], None, "slack", T - 50)
+    assert held.status == peer.HELD
+    with conn:
+        peer.answer_button(conn, "slack", f"{peer.APPROVE}:held-peer", T - 50, ingress.ROLE)
+    (approved_by_button,) = conn.execute("SELECT message_id FROM inbound WHERE external_id = 'held-peer'").fetchone()
+    guarded = {mid for (mid,) in conn.execute("SELECT message_id FROM message_guard WHERE peer = 'unrelated-peer'")}
+    assert {guarded_direct, relay, forwarded, approved_peer, approved_by_button} <= guarded
+    assert direct not in guarded
     with conn:
         agentnet = net_inbox.deliver_approved(conn, "allowed", "please check", None, T - 50, ingress.ROLE)
         conn.execute(
@@ -96,7 +110,7 @@ def external_handoffs(conn, monkeypatch):
         )
         unrecorded = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="role",
                                   to_value=ingress.ROLE, body="please check", now=T - 50, external_ok=True)
-    return {direct, relay}, {forwarded, peer, agentnet, unrecorded}
+    return {direct, guarded_direct, relay}, {forwarded, approved_peer, approved_by_button, agentnet, unrecorded}
 
 
 def assert_external_start_line(text, external_handoffs):
@@ -127,6 +141,25 @@ def test_user_channel_provenance_controls_start_in_native(conn, native_dir, tmp_
     [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": "disp"}))
     assert_external_start_line(out, external_handoffs)
     assert out == mcp_inbox("disp")
+
+
+def test_legacy_peer_provenance_survives_migration(conn, external_handoffs):
+    peer_id, body = conn.execute(
+        "SELECT m.id, m.body FROM message m JOIN inbound i ON i.message_id = m.id WHERE i.external_id = 'peer'"
+    ).fetchone()
+    fake = Inbound("slack", "user-quoted-peer", "DM", "allowed", "Author", body, None,
+                   forwarded=False, private=True)
+    [(_, result)] = ingress.ingest(conn, [fake], None, "slack", T - 50)
+    direct_copy = result.message_id
+
+    with conn:
+        conn.execute("ALTER TABLE inbound DROP COLUMN peer")
+        conn.execute("PRAGMA user_version = 0")
+    with store.connect() as upgraded:
+        assert upgraded.execute("SELECT peer FROM inbound WHERE message_id = ?", (peer_id,)).fetchone() == (1,)
+        assert upgraded.execute("SELECT peer FROM inbound WHERE message_id = ?", (direct_copy,)).fetchone() == (0,)
+        pending = mailbox.pending_for(upgraded, "disp", T - 40)
+        assert_external_start_line(adapters.pending_notice(upgraded, "disp", pending), external_handoffs)
 
 
 def test_views_finished_handoff_gets_nothing(conn, monkeypatch, capsys):
