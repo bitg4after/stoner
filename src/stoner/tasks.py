@@ -28,6 +28,17 @@ _EN = {
     "메모": "memo", "할 일": "task",
     "승인 대기": "awaiting approval",
     "lease 만료 (재인계 필요)": "lease expired (hand off again)",
+    "정리 필요 (failover 켜기 전에 끝난 배정 — 자동 재배정 안 함: 닫거나 새 handoff 에 --supersedes)":
+        "needs cleanup (assignments that ended before failover was turned on — not reassigned automatically: close "
+        "them, or hand off again with --supersedes)",
+    "대체됨 → 할 일 #{new}": "superseded by task #{new}",
+    "대체됨 → handoff {msg}": "superseded by handoff {msg}",
+    "--supersedes 는 handoff 에만": "--supersedes works only with a handoff",
+    "--supersedes 는 dispatcher·터미널만": "--supersedes is for the dispatcher or the terminal only",
+    "--supersedes: 할 일 #{id} 없음": "--supersedes: no task #{id}",
+    "--supersedes: 할 일 #{id} 는 이미 끝남 ({state})": "--supersedes: task #{id} is already finished ({state})",
+    "--supersedes: 새 handoff 가 할 일 #{id} 자신을 이어받음 (대체가 아님)":
+        "--supersedes: the new handoff continues task #{id} itself (that is not superseding it)",
     "요청 할 일 없음": "no open requests",
     "최근 완료": "recently finished",
     "다음: {text}": "next: {text}", "회신: {text}": "reply: {text}",
@@ -243,6 +254,39 @@ def _owner_changed(conn, task_id: int, before: str, after: str, now: float) -> N
     from stoner import health
     health.observe(conn, health.OWNER_TRANSITION,
                    {"id": f"task:{task_id}@{now!r}", "task": task_id, "from": before, "to": after}, now)
+
+
+def check_supersedes(conn, kind: str, sender: str, task_ids, sender_verified: bool | None) -> list[int]:
+    """#265 ②: send --supersedes 의 문 (메시지를 기록하기 전). handoff 만, dispatcher(호출 확인된)·터미널 사용자만,
+    지금 열린 할 일만. 아니면 ValueError → 메시지도 할 일도 그대로."""
+    ids = list(dict.fromkeys(int(str(i).lstrip("#")) for i in task_ids))
+    if not ids:
+        return []
+    if kind != "handoff":
+        raise ValueError(t("--supersedes 는 handoff 에만"))
+    if not (sender == "user" or (sender_verified is not False and _is_dispatcher(conn, sender))):
+        raise ValueError(t("--supersedes 는 dispatcher·터미널만"))
+    for tid in ids:
+        row = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+        if not row:
+            raise ValueError(t("--supersedes: 할 일 #{id} 없음", id=tid))
+        if row[0] not in OPEN_STATES:
+            raise ValueError(t("--supersedes: 할 일 #{id} 는 이미 끝남 ({state})", id=tid, state=row[0]))
+    return ids
+
+
+def supersede(conn, task_ids: list[int], msg_id: str, now: float) -> None:
+    """새 handoff(msg_id)가 옛 할 일을 대체: 옛 할 일은 declined(–, 실패 아님)로 닫고 메모에 대체한 쪽을 남기고, 열린 배정은
+    reason 'superseded' 로 끝냄 → lease failover 가 다시 띄우지 않음. 메시지 기록과 같은 트랜잭션."""
+    from stoner import assignment
+    new = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchone()
+    for tid in task_ids:
+        if new and new[0] == tid:
+            raise ValueError(t("--supersedes: 새 handoff 가 할 일 #{id} 자신을 이어받음 (대체가 아님)", id=tid))
+        note = t("대체됨 → 할 일 #{new}", new=new[0]) if new else t("대체됨 → handoff {msg}", msg=msg_id)
+        conn.execute("UPDATE task SET state = 'declined', done_at = ?, manual_state_at = ?, note = ?, updated_at = ? "
+                     "WHERE id = ?", (now, now, note, now, tid))
+        assignment._end(conn, tid, now, "superseded")
 
 
 # ---------- 자동 기록 (mailbox.send·ack 에서 부름) ----------
@@ -637,6 +681,11 @@ def render(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str:
     if expired:
         out.append(f"[{t('lease 만료 (재인계 필요)')}] "
                    + ", ".join(f"#{e['task_id']} epoch {e['epoch']} ({e['session_id'][:8]})" for e in expired))
+    from stoner import lease_failover
+    legacy = [e for e in lease_failover.cleanup_assignments(conn) if not tag or e["task_id"] in shown]
+    if legacy:  # #265: failover 를 켤 때 이미 주인이 끝난 배정 — 자동으로 살리지 않음
+        out.append(f"[{t('정리 필요 (failover 켜기 전에 끝난 배정 — 자동 재배정 안 함: 닫거나 새 handoff 에 --supersedes)')}] "
+                   + ", ".join(f"#{e['task_id']} epoch {e['epoch']} ({e['session_id'][:8]})" for e in legacy))
     if not open_rows and not done_rows:
         return "\n".join(out + [t("요청 할 일 없음")])
     out.append(t("요청 할 일 {open}건 진행 중 · 최근 완료 {done}건", open=len(open_rows), done=len(done_rows)))
@@ -663,7 +712,7 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
         if r.done_by is not None:
             data["done_by"] = r.done_by
         return data
-    from stoner import assignment
+    from stoner import assignment, lease_failover
     # M1a 그림자 비교: 검증 못 한 handoff 연결과 배정·주인 차이. 보기만 하고 고치지 않음 (docs/design/m1.md)
     # M1b: 지난 배정 세션의 늦은 회신 (전달 안 함, dispatcher 검토용)
     return json.dumps({"open": [item(r) for r in open_rows], "recent_done": [item(r) for r in done_rows],
@@ -673,4 +722,6 @@ def as_json(conn: sqlite3.Connection, now: float, tag: str | None = None) -> str
                        "held_replies": assignment.held(conn),
                        # M1c: expired, not yet handed off again (no automatic reassignment)
                        "expired_assignments": assignment.expired_assignments(conn),
+                       # #265: ended before failover was turned on, left for the dispatcher to close
+                       "cleanup_assignments": lease_failover.cleanup_assignments(conn),
                        "launch_intents": assignment.launch_intents(conn, now)}, ensure_ascii=False, indent=1)

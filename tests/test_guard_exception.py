@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import cli, guard, store, userrun
+from stoner import cli, guard, guard_exception, store, userrun
 from stoner.channels import Inbound
 from tests.conftest import native_bin_dir
 from tests.test_operation_request import (  # noqa: F401  (env is a fixture)
@@ -221,6 +221,52 @@ def test_agent_terminal_never_approves(env, monkeypatch, capsys, terminal, marke
     with pytest.raises(SystemExit):
         config(monkeypatch, capsys, "approve", "guard_evaluator")
     assert not approved(env.conn, "guard_evaluator") and gp().evaluator(env.conn) == "legacy"
+
+
+# #264: a person's own shell settings (feature toggles in ~/.zshrc) are not agent markers
+@pytest.mark.parametrize("toggle", ["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "CLAUDE_CODE_USE_BEDROCK",
+                                    "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                                    "CODEX_HOME"])
+def test_user_feature_toggle_alone_still_approves(env, monkeypatch, capsys, terminal, toggle):
+    monkeypatch.setenv(toggle, "1")
+    assert guard_exception.person_at_terminal()
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    assert approved(env.conn, "guard_evaluator")
+
+
+@pytest.mark.parametrize("marker", ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+                                    "CLAUDE_CODE_EXECPATH", "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "CODEX_SANDBOX",
+                                    "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_MANAGED_BY_NPM",
+                                    "CODEX_MANAGED_PACKAGE_ROOT", "STONER_LAUNCH_ID"])
+def test_real_agent_session_markers_still_refuse(env, monkeypatch, capsys, terminal, marker):
+    monkeypatch.setenv(marker, "secret-value-123")
+    monkeypatch.setenv("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1")  # a toggle next to it changes nothing
+    assert not guard_exception.person_at_terminal()
+    config(monkeypatch, capsys, "set", "guard_evaluator", "table")
+    with pytest.raises(SystemExit) as e:
+        config(monkeypatch, capsys, "approve", "guard_evaluator")
+    assert not approved(env.conn, "guard_evaluator")
+    assert marker in str(e.value)  # the reason names the variable
+    assert "secret-value-123" not in str(e.value) and "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" not in str(e.value)
+
+
+def test_refusal_reason_names_only_markers(monkeypatch):
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+    for k in list(os.environ):
+        if k.startswith(("CLAUDE", "CODEX_", "STONER_LAUNCH")):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CODEX_THREAD_ID", "t-42")
+    monkeypatch.setenv("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1")
+    assert guard_exception.agent_markers() == ["CLAUDECODE", "CODEX_THREAD_ID"]
+    why = guard_exception.blocker()
+    assert "CLAUDECODE" in why and "CODEX_THREAD_ID" in why and "t-42" not in why
+    monkeypatch.setattr(userrun, "at_terminal", lambda: False)
+    for k in ("CLAUDECODE", "CODEX_THREAD_ID"):
+        monkeypatch.delenv(k)
+    assert guard_exception.blocker()  # not a terminal: still a reason
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+    assert guard_exception.blocker() is None
 
 
 def test_any_change_clears_the_earlier_approval(env, monkeypatch, capsys, terminal):

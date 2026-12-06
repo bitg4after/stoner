@@ -200,8 +200,11 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None) -> str:
-    """reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
+         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None,
+         supersedes=()) -> str:
+    """supersedes: handoff 만, dispatcher·터미널만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
+    닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
+    reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
     check_reassign 을 통과해야 함 (현재 dispatcher·호출 확인·받는 세션 하나). new_session: ingress.handoff_new 가 막 띄울
     세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄). lineage: 부른 쪽이 첫 쓰기 전에 읽어 둔 이 프로세스
     계보 (_ancestors). 없으면 여기서 첫 쓰기(새 태그 정의) 전에 읽음 — OS 조회를 쓰기 잠금 밖에서.
@@ -239,6 +242,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         tag_mod.check_ticket(conn, ticket_key, now)
     if reassign:  # 메시지를 기록하기 전: 거절이면 메시지도 소유권도 그대로
         check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session, lineage=lineage)
+    from stoner import tasks
+    superseded = tasks.check_supersedes(conn, kind, sender, supersedes, sender_verified)  # 거절이면 아무것도 안 씀
     manual = names
     if kind == "reply" and reply_to:
         # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
@@ -277,9 +282,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
                 "SELECT work_unit_id FROM worktree WHERE path = ? AND is_base = 0", (to_value,))]
         for unit in dict.fromkeys(units):
             tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
-    from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
+    # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+    if superseded:
+        tasks.supersede(conn, superseded, msg_id, now)
     if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")

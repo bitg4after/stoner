@@ -468,8 +468,8 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locat
 ASK_GRACE = 86400           # 질문이 답 없이 만료되고 이만큼 지나면 dispatcher 에 '다시 물을지' 알림
 ASK_WINDOW = 14 * 86400     # 만료된 지 이보다 오래된 질문은 안 봄 (처음 켤 때 옛 질문 알림이 쏟아지지 않게)
 ASK_KIND = "ask-expired"    # watchdog 기록 종류: 질문 메시지마다 한 번
-# lease_failover.RESUME_KIND·CANDIDATE_KIND (watchdog 을 부를 때 그 모듈을 import 하지 않게 여기에도 둠)
-LEASE_KINDS = ("lease-resume", "lease-candidate")
+# lease_failover.RESUME_KIND·CANDIDATE_KIND·LEGACY_KIND (watchdog 을 부를 때 그 모듈을 import 하지 않게 여기에도 둠)
+LEASE_KINDS = ("lease-resume", "lease-candidate", "lease-legacy")
 
 
 def expired_asks(conn: sqlite3.Connection, now: float) -> str | None:
@@ -506,7 +506,7 @@ def prune(conn: sqlite3.Connection, now: float) -> None:
     # 만료 질문 알림 기록은 ASK_WINDOW 동안 남김 (지우면 같은 질문을 다시 알림). 배정 failover 기록(LEASE_KINDS)은 그 배정이
     # 끝날 때 lease_failover 가 지움 — 열린 배정의 후보 알림을 기간이 지났다고 지우면 같은 후보를 다시 알림
     args = (ASK_KIND, cutoff, now - ASK_WINDOW, *LEASE_KINDS)
-    where = "(kind NOT IN (?1, ?4, ?5) AND since < ?2) OR (kind = ?1 AND since < ?3)"
+    where = "(kind NOT IN (?1, ?4, ?5, ?6) AND since < ?2) OR (kind = ?1 AND since < ?3)"
     if conn.execute(f"SELECT 1 FROM watchdog WHERE {where} LIMIT 1", args).fetchone():
         with conn:
             conn.execute(f"DELETE FROM watchdog WHERE {where}", args)

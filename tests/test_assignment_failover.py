@@ -112,6 +112,15 @@ def enable(conn) -> None:
         store.approve_setting(conn, "assignment_failover")
 
 
+def seen_alive_when_turned_on(conn, fake, now) -> None:
+    """#265: the first round after approval sees WORK alive, so a later end is a failure after it was turned on."""
+    gone = WORK not in fake.alive_set
+    fake.alive_set.add(WORK)
+    fake.check(conn, now)
+    if gone:
+        fake.alive_set.discard(WORK)
+
+
 def assigned(conn, text="fix the release script") -> tuple[int, str]:
     """A channel request the dispatcher handed to WORK, accepted and given progress: (task id, handoff id)."""
     with conn:
@@ -294,6 +303,7 @@ def test_ended_session_is_a_definitive_failure_without_a_wake(conn):
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
     clock.run(60)  # lease still running: the session ended, that alone is definitive
     fake.check(conn, clock.wall)
     assert fake.woken == [] and len(fake.launched) == 1
@@ -317,6 +327,7 @@ def test_failed_spawn_settles_failed_and_the_next_round_reassigns_once_more(conn
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall - 1)
     fake.fail_launch = True
     fake.check(conn, clock.wall)
     assert intents(conn, tid) == [(2, "failed")]
@@ -473,6 +484,7 @@ def test_relaunch_after_a_failed_spawn_keeps_the_project_folder(conn, monkeypatc
         conn.execute("UPDATE agent_session SET start_cwd = ? WHERE session_id = ?", (str(project), WORK))
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall - 1)
     fake.fail_launch = True
     fake.check(conn, clock.wall)
     fake.fail_launch = False
@@ -757,3 +769,137 @@ def test_listener_round_runs_the_failover_check(conn, monkeypatch):
 def test_setting_is_listed_with_its_help(conn, monkeypatch, capsys):
     code, out = run_cli(monkeypatch, capsys, "config")
     assert code == 0 and "assignment_failover" in out and "assignment_resume_sec" in out
+
+
+# ---------------------------------------------------------------- #265: only failures after it was turned on
+
+NEW = "n" * 8 + "-0000-0000-0000-000000000003"
+
+
+def test_assignment_already_ended_when_turned_on_is_not_reassigned(conn, monkeypatch, capsys):
+    """#265 ①: turning failover on must not wake up owner-ended tasks from days before."""
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))  # WORK ended before failover was approved
+    clock.run(60)
+    enable(conn)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + RETRY_PAD)
+    assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+    assert not [b for b in events_to(conn, DISP) if f"#{tid}" in b]  # not a candidate either
+    code, out = run_cli(monkeypatch, capsys, "status", "--board")
+    assert code == 0 and f"#{tid}" in out and "cleanup" in out.lower()  # shown as needing cleanup
+    code, out = run_cli(monkeypatch, capsys, "task", "--json")
+    assert [a["task_id"] for a in json.loads(out)["cleanup_assignments"]] == [tid]
+
+
+def test_assignment_that_ends_after_turning_on_is_reassigned(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(60)
+    fake.check(conn, clock.wall)  # first round after approval: WORK is alive
+    assert fake.launched == []
+    fake.alive_set.discard(WORK)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, True), (2, fake.launched[0], False)]
+
+
+def test_reapproval_is_a_new_activation(conn):
+    """Turning it off and on again (a new approval) starts over: what ended while it was off is old again."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.check(conn, clock.wall)
+    with conn:
+        store.set_setting(conn, "assignment_failover", "off")
+    fake.alive_set.discard(WORK)
+    clock.run(60)
+    fake.check(conn, clock.wall)  # off: candidate notice only
+    enable(conn)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+
+
+def test_off_path_is_unchanged_by_the_activation_marker(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    told = [b for b in events_to(conn, DISP) if f"#{tid}" in b]
+    assert len(told) == 1 and "candidate" in told[0]
+    assert store.get_setting(conn, lease_failover.SINCE, "") == ""  # nothing recorded while off
+
+
+RETRY_PAD = lease_failover.RETRY_SEC + 60
+
+
+# ---------------------------------------------------------------- #265 ②: a new handoff that supersedes the old task
+
+def _turned_on_then_ended(conn) -> tuple[int, Clock, FakeAdapter]:
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.check(conn, clock.wall)
+    fake.alive_set.discard(WORK)  # the dispatcher closed the stuck worker's tab
+    with conn:
+        store.insert_session(conn, NEW, "claude", "1", "", "/tmp", None, NOW)
+    fake.alive_set.add(NEW)  # the replacement worker is up
+    return tid, clock, fake
+
+
+def test_supersedes_closes_the_old_task_and_failover_leaves_it(conn):
+    tid, clock, fake = _turned_on_then_ended(conn)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="same worktree",
+                           now=clock.wall, subject="release script again", supersedes=[tid])
+    (new_tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+    assert new_tid != tid
+    state, note = conn.execute("SELECT state, note FROM task WHERE id = ?", (tid,)).fetchone()
+    assert state == "declined" and f"#{new_tid}" in note
+    assert epochs(conn, tid)[-1][2:] == (True, "superseded")
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+
+
+def test_supersedes_is_refused_for_a_non_dispatcher_and_for_closed_tasks(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=WORK, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[9999])
+    with conn:
+        conn.execute("UPDATE task SET state = 'done' WHERE id = ?", (tid,))
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE to_value = ? AND body = 'x'", (NEW,)).fetchone()[0] == 0
+
+
+def test_send_cli_takes_supersedes(conn, monkeypatch, capsys):
+    tid, clock, fake = _turned_on_then_ended(conn)
+    code, out = run_cli(monkeypatch, capsys, "send", "--to", f"session:{NEW}", "--kind", "handoff",
+                        "--supersedes", str(tid), "carry on")  # the terminal user (no session)
+    assert code == 0, out
+    assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "declined"
+    code, out = run_cli(monkeypatch, capsys, "send", "--to", f"session:{NEW}", "--supersedes", str(tid), "x")
+    assert code != 0  # handoff only
+
+
+def test_close_tells_what_happens_to_open_assignments(conn, monkeypatch, capsys):
+    from stoner import tabs
+    tid, _ = assigned(conn)
+    monkeypatch.setattr(tabs, "close_ref", lambda c, ref, now, live=None: (True, "worker", "closed"))
+    code, out = run_cli(monkeypatch, capsys, "close", WORK)
+    assert code == 0 and f"#{tid}" in out and "--supersedes" in out and "candidate" in out  # off: a candidate
+    enable(conn)
+    code, out = run_cli(monkeypatch, capsys, "close", WORK)
+    assert code == 0 and f"#{tid}" in out and "--supersedes" in out and "reassign" in out
