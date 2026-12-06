@@ -225,6 +225,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         raise ValueError(t("to_value 필요"))
     if sender.startswith(EXTERNAL_PREFIX) and not external_ok:
         raise ValueError(t("발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음", sender=sender))
+    if sender == "stoner" and sender_verified is not None:
+        raise ValueError(shared.text("mailbox.reserved_sender"))
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
@@ -645,9 +647,15 @@ def codex_cli_sender_verified(conn, sender: str, lineage: dict[int, str | None] 
 
 
 def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None:
-    """dispatcher 작업 배정 표시: 보낸 쪽이 확인된 dispatcher 의 handoff·event. 문구만 바꾸고 권한은 주지 않음.
-    Rust(native/src/mailbox.rs assignment_mark)도 같은 판정: 바꾸면 양쪽을 같이 고침."""
-    if kind not in ASSIGNMENT_KINDS or not is_dispatcher(conn, sender):
+    """Mark a verified dispatcher message or its recorded automatic reassignment. Matches native mailbox.rs."""
+    if kind not in ASSIGNMENT_KINDS:
+        return None
+    if sender == "stoner":
+        if kind != "handoff" or not conn.execute(
+            "SELECT 1 FROM assignment WHERE handoff_id = ? AND dispatcher_handoff_id IS NOT NULL", (message_id,),
+        ).fetchone():
+            return None
+    elif not is_dispatcher(conn, sender):
         return None
     if conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (message_id,)).fetchone():
         return None

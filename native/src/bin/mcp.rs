@@ -105,9 +105,9 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     let sender = session(a)?
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "user".into());
-    // mailbox.send: external:<채널> 발신자는 stoner listen 만 씀 (사용자 사칭 방지). 거부 문구는 Python 이 냄
-    if sender.starts_with("external:") {
-        return delegate("external: 발신자");
+    // Python rejects reserved sender names at the shared send boundary.
+    if sender == "stoner" || sender.starts_with("external:") {
+        return delegate("reserved sender");
     }
     let mut kind = match a.get("kind") {
         None => "event",

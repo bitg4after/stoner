@@ -691,6 +691,15 @@ def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: flo
     if before and store.resolve_session(conn, before) != target:
         tasks._owner_changed(conn, task_id, before, target, now)  # M6 reassignments
     sync(conn, task_id, now, handoff_id=hid, reason=why)
+    # Only this transaction can confer the notice on the generated handoff. Manual task links and pre-upgrade
+    # reassignments do not prove provenance. A subsequent automatic reassignment carries the same origin.
+    origin = conn.execute(
+        "SELECT m.sender, a.dispatcher_handoff_id FROM assignment a JOIN message m ON m.id = a.handoff_id "
+        "WHERE a.task_id = ? AND a.epoch = ? AND m.kind = 'handoff'", (task_id, expected_epoch),
+    ).fetchone()
+    if origin and mailbox.assignment_mark(conn, "handoff", origin[0], last[2]):
+        conn.execute("UPDATE assignment SET dispatcher_handoff_id = ? WHERE task_id = ? AND epoch = ? AND handoff_id = ?",
+                     (origin[1] or last[2], task_id, epoch, hid))
     return latest(conn, task_id)[0], hid
 
 

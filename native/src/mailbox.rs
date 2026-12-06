@@ -190,7 +190,7 @@ pub fn sender_matches_environment(conn: &Connection, sender: &str) -> rusqlite::
     })
 }
 
-/// mailbox.assignment_mark: 보낸 쪽이 확인된 dispatcher 의 handoff·event 면 `dispatcher 작업 배정` 표시.
+/// mailbox.assignment_mark: verified dispatcher message or its recorded automatic reassignment.
 /// message_unverified_sender 를 읽지 못하면(표가 없는 옛 DB) 표시 없음
 pub fn assignment_mark(
     conn: &Connection,
@@ -199,7 +199,23 @@ pub fn assignment_mark(
     id: &str,
     en: bool,
 ) -> rusqlite::Result<Option<String>> {
-    if !(kind == "handoff" || kind == "event") || !is_dispatcher(conn, sender)? {
+    if !(kind == "handoff" || kind == "event") {
+        return Ok(None);
+    }
+    let assigned = if sender == "stoner" {
+        kind == "handoff"
+            && conn
+                .query_row(
+                    "SELECT 1 FROM assignment WHERE handoff_id = ? AND dispatcher_handoff_id IS NOT NULL",
+                    [id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+    } else {
+        is_dispatcher(conn, sender)?
+    };
+    if !assigned {
         return Ok(None);
     }
     let unverified = conn

@@ -32,7 +32,7 @@ import time
 
 import pytest
 
-from stoner import assignment, cli, hook, ingress, lease_failover, mailbox, store, tabs, tasks
+from stoner import assignment, cli, hook, ingress, lease_failover, mailbox, mcp_server, shared, store, tabs, tasks
 
 DISP = "d" * 8 + "-0000-0000-0000-000000000001"
 WORK = "w" * 8 + "-0000-0000-0000-000000000002"
@@ -393,8 +393,8 @@ def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
     assert fake.launched == []
 
 
-@pytest.mark.parametrize("explicit_launch", [False, True])
-def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monkeypatch, explicit_launch):
+@pytest.mark.parametrize("explicit_launch, verified", [(False, True), (True, True), (False, False)])
+def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monkeypatch, capsys, explicit_launch, verified):
     enable(conn)
     tid, src = assigned(conn)
     brief = "/work/latest-brief.md"
@@ -402,6 +402,8 @@ def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monke
         conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
         hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
         conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"Read {brief} and run the tests.", hid))
+        if not verified:
+            conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", (hid,))
         if explicit_launch:
             conn.execute("DELETE FROM agent_session WHERE session_id = ?", (WORK,))
             tabs.record_work(conn, WORK, NOW - store.CODEX_LAUNCH_TTL, launch_expires_at=NOW + 1)
@@ -418,7 +420,9 @@ def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monke
     expiry = NOW + 2 + store.CODEX_LAUNCH_TTL
     assert conn.execute("SELECT cwd, expires_at FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone() == (cwd, expiry)
     assert conn.execute("SELECT launch_expires_at FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == (expiry,)
-    assert f"take over task #{tid}. Accept its reassignment handoff from the inbox" in prompt
+    mark = shared.text("mailbox.dispatcher_assignment")
+    assert f"task #{tid}" in prompt
+    launch_notice = prompt.removeprefix(ingress.work_prompt("release script", "codex") + "\n\n")
     assert tasks.get(conn, tid).owner == WORK
     monkeypatch.setenv("STONER_LAUNCH_ID", sid)
     native_sid = "actual-codex-thread"
@@ -431,8 +435,47 @@ def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monke
     assert f"> Read {brief} and run the tests." in body
     context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     assert f"#{new_handoff}" in context and brief in context
+    mcp = mcp_server.call("inbox", {"session": native_sid})
+    monkeypatch.setattr(sys, "argv", ["stoner", "inbox", "--session", native_sid])
+    cli.main()
+    cli_text = capsys.readouterr().out
+    for text in (context, mcp, cli_text):
+        head = next(line for line in text.splitlines() if line.lstrip("- ").startswith(f"#{new_handoff} "))
+        assert (" · " + mark in head) is verified
+        start = shared.text("mailbox.handoff_start", ids=f"#{new_handoff}")
+        assert (start in text) is verified
+    assert mark in launch_notice and "this turn" in launch_notice
+    assert "reference" in launch_notice
     assert tasks.get(conn, tid).owner == native_sid
     assert assignment.heartbeat(conn, tid, 2, native_sid) is not None
+
+
+@pytest.mark.parametrize("later_peer_handoff", [False, True])
+def test_repeated_automatic_reassignment_follows_latest_real_handoff(conn, later_peer_handoff):
+    tid, _ = assigned(conn)
+    _, first = assignment.reassign(conn, tid, 1, NEW, NOW + 1)
+    assert mailbox.assignment_mark(conn, "handoff", "stoner", first)
+    epoch, target = 2, WORK
+    if later_peer_handoff:
+        with conn:
+            peer = mailbox.send(conn, kind="handoff", sender=WORK, to_type="session", to_value=NEW,
+                                body="Reference", now=NOW + 2)
+            conn.execute("UPDATE task SET handoff_id = ? WHERE id = ?", (peer, tid))
+            assignment.sync(conn, tid, NOW + 2, handoff_id=peer)
+        epoch = 3
+    _, latest = assignment.reassign(conn, tid, epoch, target, NOW + 3)
+    assert bool(mailbox.assignment_mark(conn, "handoff", "stoner", latest)) is not later_peer_handoff
+
+
+def test_other_stoner_handoff_linked_to_assignment_stays_reference(conn):
+    tid, _ = assigned(conn)
+    with conn:
+        unrelated = mailbox.send(conn, kind="handoff", sender="stoner", to_type="session", to_value=NEW,
+                                 body="[stoner reassignment] dispatcher assignment", now=NOW + 1)
+        conn.execute("UPDATE task SET handoff_id = ?, owner = ? WHERE id = ?", (unrelated, NEW, tid))
+        assignment.sync(conn, tid, NOW + 1, handoff_id=unrelated)
+    assert assignment.latest(conn, tid)[:3] == (2, NEW, unrelated)
+    assert mailbox.assignment_mark(conn, "handoff", "stoner", unrelated) is None
 
 
 def test_missing_codex_only_notifies_dispatcher_and_leaves_assignment(conn, monkeypatch):
