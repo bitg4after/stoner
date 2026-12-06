@@ -1120,7 +1120,6 @@ def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired
     app.draw(screen)
     preview = next((screen.line(y) for y in range(22) if "Release" in screen.line(y)), "")
     assert expired in preview and approved in preview
-    app.handle(curses.KEY_DOWN, 22)
     app.handle(10, 22)
     assert app.detail[3] == str(approved_id)
     assert source in text(app.detail[1]) and expired in text(app.detail[1])
@@ -1584,6 +1583,13 @@ def test_live_approvals_counted_in_summary_and_listed_under_memo_filter(db):
     _memo_filter_to(app, "approved")
     rows = shown()
     assert set(rows) == {"6", "7", "8", "9"} and top.t("승인") in app.sections[memos_i].title
+    assert not any(it.kind == "memo_new" for it in app.sections[memos_i].items)  # 승인은 여기서 새로 안 남김
+    screen = FakeScreen(24, 200)
+    app.draw(screen)
+    assert any(top.t("승인은 모두 사용자 허락이라 위 탭이 걸리지 않음") in screen.line(y) for y in range(24))
+    hint = app.keys_hint()
+    assert top.t("Tab 대상(전체·사용자·에이전트)") not in hint and top.t("n 새 메모") not in hint
+    assert top.t("t 계보") in hint and top.t("x 끝냄·되돌림") in hint
     assert f"#{source}" in rows["6"].text and "만료" in rows["7"].text and "완료" in rows["8"].text
     app.handle(9, 22)  # 승인은 모두 사용자 허락이라 위 대상자 탭이 안 걸림
     assert set(shown()) == set(rows)

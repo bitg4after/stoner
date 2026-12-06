@@ -51,6 +51,7 @@ _EN = {
     "방향": "Dir", "받음": "in", "전달됨": "fwd", "답장": "reply", "사람": "person", "경유": "relay", "발송": "sent", "실패": "failed",
     "전체": "All", "Tab 대상(전체·사용자·에이전트)": "Tab audience (all·user·agent)", "[ ] 탭": "[ ] tabs",
     "위 탭은 메시지·메모·이벤트 흐름에 적용": "top tabs apply to messages, memos and the event stream",
+    "승인은 모두 사용자 허락이라 위 탭이 걸리지 않음": "approvals all come from the user, so the top tabs do not apply",
     "→ 계보 미리보기": "→ lineage preview", "Enter 상세": "Enter details", "↑↓ 계보 줄": "↑↓ lineage lines",
     "→/Enter 메시지 상세": "→/Enter message details", "← 목록으로": "← back to list",
     "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
@@ -1140,7 +1141,8 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
         where = " AND ".join(w for w in (f"NOT {memo.APPROVED_SQL}", memo_audience_sql(audience)) if w)
         rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
                          query=query, literal_query=True, limit=limit, where_sql=where)
-    items = [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
+    # 승인은 사용자 채널 메시지가 근거라 top 에서 새로 남기지 않음 → '＋ 새 메모' 줄 없음
+    items = [] if state == "approved" else [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
     for m in rows:
         status, role = _memo_status(m, now)
         text = _memo_title(m)
@@ -2173,8 +2175,8 @@ class App:
             self.memo_query, self.compose = text, None
             self.cursor[self.active] = 0
             self.reload(reset_cursor=True)
-            if self.sections[self.active].items[1].kind == "memo":
-                self.cursor[self.active] = 1
+            items = self.sections[self.active].items  # 첫 메모로 ('＋ 새 메모' 줄이 없는 '승인' 거르기에서도)
+            self.cursor[self.active] = next((i for i, it in enumerate(items) if it.kind == "memo"), 0)
             return
         if not text:
             self.message = t("빈 메모") if c["mode"] == "memo" else t("빈 메시지")
@@ -2460,7 +2462,7 @@ class App:
             self.toggle_memo(self.selected().ref)
         elif key == ord("e") and self.selected() and self.selected().kind == "memo":
             self.edit_memo(self.selected().ref)
-        elif key == ord("n") and self.sections[self.active].meta.get("memos"):
+        elif key == ord("n") and self.sections[self.active].meta.get("memos") and self.memo_filter != "approved":
             self.new_memo(None)
         elif key == ord("/") and self.sections[self.active].meta.get("memos"):
             self.compose = {"text": self.memo_query, "mode": "memo_search"}
@@ -2627,6 +2629,9 @@ class App:
             return [*aud, t("→ 계보 미리보기"), t("Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages"):
             return [*aud, t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("memos") and self.memo_filter == "approved":
+            extra = [t("→/Enter 상세"), t("t 계보"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
+            return [t("[ ] 탭"), t("/ 검색"), t("f 상태"), *extra, t("↑↓ 선택"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("memos"):
             extra = [t("→/Enter 상세"), t("t 계보"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [*aud, t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("q 종료")]
@@ -2742,8 +2747,8 @@ class App:
         for i, item in enumerate(self.stream.items[:max(0, h - 1)]):
             draw_item(stdscr, y0 + 1 + i, x0, w, item, self.style, widths, False)
 
-    def draw_audience_tabs(self, stdscr, y, x, w, applies: bool) -> None:
-        """목록 위 가로 탭: 전체 · 사용자 · 에이전트 (Tab 으로 바꿈). 대상자가 없는 화면에서는 흐리게 + 안내."""
+    def draw_audience_tabs(self, stdscr, y, x, w, applies: bool, note: str = "위 탭은 메시지·메모·이벤트 흐름에 적용") -> None:
+        """목록 위 가로 탭: 전체 · 사용자 · 에이전트 (Tab 으로 바꿈). 대상자가 없는 화면에서는 흐리게 + 안내(note)."""
         end = x + w
         for a in AUDIENCES:
             label = f" {t(AUDIENCE_LABELS[a])} "
@@ -2754,7 +2759,7 @@ class App:
             x = put(stdscr, y, x, label, attr, end - x)
             x = put(stdscr, y, x, " ", curses.A_NORMAL, end - x)
         if not applies:
-            put(stdscr, y, x + 1, t("위 탭은 메시지·메모·이벤트 흐름에 적용"), role_attr("muted"), end - x - 1)
+            put(stdscr, y, x + 1, t(note), role_attr("muted"), end - x - 1)
 
     def draw_list(self, stdscr, y0, x0, h, w) -> None:
         sec = self.sections[self.active]
@@ -2764,7 +2769,10 @@ class App:
         if not self.preview_shown:
             self.pfocus = False
         if h > 3:  # 위 가로 탭은 모든 목록 위에 (Tab 이 어디서나 대상자를 바꾸므로 늘 보이게)
-            self.draw_audience_tabs(stdscr, y0, x0, w, stream or bool(sec.meta.get("messages") or sec.meta.get("memos")))
+            if sec.meta.get("memos") and self.memo_filter == "approved":
+                self.draw_audience_tabs(stdscr, y0, x0, w, False, "승인은 모두 사용자 허락이라 위 탭이 걸리지 않음")
+            else:
+                self.draw_audience_tabs(stdscr, y0, x0, w, stream or bool(sec.meta.get("messages") or sec.meta.get("memos")))
             y0, h = y0 + 2, h - 2
         if self.preview_shown or stream:
             pw = min(64, w * 2 // 5)
