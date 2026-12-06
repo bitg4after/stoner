@@ -72,9 +72,13 @@ _EN = {
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
-    "이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, dispatcher·터미널만, 여러 번). 옛 할 일은 '대체됨'(declined)으로 닫히고 "
-    "배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign":
-        "task number this handoff supersedes (handoff only, dispatcher or terminal only, repeatable). The old task is "
+    "--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 "
+    "--supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것":
+        "--supersedes cannot be combined with a launch outside the work root (one-time approval card); no card was made. "
+        "Launch inside the work root, or send without --supersedes and close the old task separately",
+    "이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 '대체됨'(declined)으로 "
+    "닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign":
+        "task number this handoff supersedes (handoff only, current dispatcher session only, repeatable). The old task is "
         "closed as superseded (declined) and its assignment ends, so assignment_failover does not relaunch it. To move "
         "a task that cites the same user request to another session, use --reassign",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
@@ -769,6 +773,9 @@ def cmd_send(args: argparse.Namespace) -> None:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
                     note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and args.supersedes:  # 카드가 대체 대상을 못 실음 (#181 리뷰 7)
+                    note = " · " + t("--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 "
+                                     "만들지 않음. 작업 폴더 안에서 띄우거나 --supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것")
                 elif isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
@@ -1605,7 +1612,7 @@ def main() -> None:
                              "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
                              "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)"))
     send.add_argument("--supersedes", action="append", type=int, default=[], metavar="TASK",
-                      help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, dispatcher·터미널만, 여러 번). 옛 할 일은 "
+                      help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
                              "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
                              "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")

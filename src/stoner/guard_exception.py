@@ -165,8 +165,8 @@ def confirm(key: str, value: str) -> bool:
 
 def forget(conn, key: str) -> None:
     """승인 기록을 지움 (값이 바뀌면 늘). 기다리던 터미널 승인도 무효가 됨. 커밋은 부른 쪽."""
-    conn.execute("DELETE FROM setting WHERE key IN (?, ?, ?)",
-                 (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending"))
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?, ?, ?)",
+                 (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending", f"{key}_approved_at"))
 
 
 def approve_at_terminal(conn, key: str, value: str) -> bool:
