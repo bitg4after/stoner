@@ -1333,7 +1333,7 @@ class OutsideRoot(ValueError):
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine="claude",
                 model=None, tags=(), tag_new=None, approved_dir: str | None = None,
-                sender_verified: bool | None = None, reassign: bool = False) -> tuple[str, str]:
+                sender_verified: bool | None = None, reassign: bool = False, supersedes=()) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
     메시지를 session:<새 ID> 로 기록한 같은 트랜잭션 안에서 띄움 → 띄우기 실패면 기록도 되돌려 받을 세션 없는 메시지가 남지 않음.
@@ -1371,7 +1371,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             msg_id = mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=sid, body=body, now=now,
                                   subject=subject, ticket_key=ticket_key, refs=refs, priority=priority, tags=tags,
                                   tag_new=tag_new, sender_verified=sender_verified, reassign=reassign,
-                                  new_session=True, lineage=lineage)
+                                  new_session=True, lineage=lineage, supersedes=supersedes)
             if request:
                 mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
                              now=now, reply_to=request[1])

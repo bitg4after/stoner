@@ -6,7 +6,8 @@ guard 가 막지 않게 함. guard 가 막지 않는 것뿐이고 자동 승인�
 
 지키는 것
 - 켜기: `guard_evaluator=table` 과 `guard_exceptions=on` 을 둘 다 사람이 승인했을 때만 (store.command_approved). 승인은
-  에이전트 표지(CLAUDECODE·CLAUDE_CODE_*·CODEX_*·STONER_LAUNCH_ID)가 없는 터미널에서 화면의 숫자를 따라 친 때만
+  에이전트 세션 표지(_AGENT_ENV: CLAUDECODE·CLAUDE_CODE_SESSION_ID·CODEX_THREAD_ID·STONER_LAUNCH_ID 등, 사용자 기능 토글은
+  아님)가 없는 터미널에서 화면의 숫자를 따라 친 때만
   (`person_at_terminal`·`confirm`). 값을 바꾸면(어느 경로든) 이전 승인은 지워짐. 기본 꺼짐.
 - 만드는 길은 하나: 에이전트가 `stoner exception request '<명령>'` 으로 요청 → listen 이 승인 전용 대화에 버튼 카드
   (oprequest kind 'guard-exception', 코드 없음) → 허용 사용자가 그 카드의 [✅ 한 번 허용] 을 누름. 누름은 userrun 의 버튼 검증
@@ -62,6 +63,8 @@ _EN = {
     "세션이 끝남": "the session has ended",
     "판정이 바뀜 (규칙·대상·세션 출처·정책 버전)": "the decision changed (rule, target, session provenance or policy version)",
     "{key} = {value}\n이 값을 승인하려면 {number} 입력: ": "{key} = {value}\nType {number} to approve this value: ",
+    "에이전트 세션 표지 변수: {names}": "agent session marker variables: {names}",
+    "입출력이 터미널이 아님": "input/output is not a terminal",
 }
 t = i18n.translator(_EN)
 
@@ -76,7 +79,20 @@ KEY = "guard-exception.key"
 COMMAND_MAX = 1000  # 카드에 자르지 않고 다 보여 줌
 _TIMEOUT = 2.0
 _DIGEST_KEYS = ("v", "cwd", "command", "session", "provenance", "rule_id", "fingerprint", "policy_version")
-_AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_", "CODEX_", "STONER_LAUNCH_ID")
+# 에이전트 세션이 자기 셸·도구 실행에 실제로 넣는 표지만 (#264). 사용자가 셸 설정에 두는 기능 토글
+# (CLAUDE_CODE_EXPERIMENTAL_*·CLAUDE_CODE_USE_*·CLAUDE_CODE_MAX_*·CLAUDE_CODE_DISABLE_*·CODEX_HOME 등)은 표지가 아님.
+# 근거: Claude Code 의 Bash 도구 셸에 실제로 있는 변수 (CLAUDECODE=1·ENTRYPOINT·SESSION_ID·EXECPATH·CHILD_SESSION·
+# MESSAGING_SOCKET), codex-cli 0.174 바이너리가 명령 실행 환경에 넣는 변수 (THREAD_ID·TOOL_CALL_ID·SANDBOX·
+# SANDBOX_NETWORK_DISABLED·CI), npm 실행기 codex.js 가 codex 프로세스에 넣는 변수 (MANAGED_PACKAGE_ROOT·MANAGED_BY_*),
+# stoner 가 띄운 세션의 STONER_LAUNCH_ID. 하나만 있어도 에이전트 (터미널 판정 userrun.at_terminal 과 함께).
+_AGENT_ENV = frozenset({
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_CI",
+    "CODEX_MANAGED_PACKAGE_ROOT",
+    "STONER_LAUNCH_ID",
+})
+_AGENT_ENV_PREFIX = ("CODEX_MANAGED_BY_",)  # BUN·NPM·PNPM·VITE_PLUS: 설치 방식마다 codex.js 가 하나를 넣음
 _GLOB = frozenset("*?[")
 
 
@@ -115,7 +131,24 @@ def person_at_terminal() -> bool:
     """입출력이 모두 터미널이고 에이전트가 띄운 셸의 표지(환경 변수)가 없음. 같은 사용자가 pty 를 직접 다루는 프로세스는
     막지 못함 (규격의 한계) — 에이전트의 Bash 도구·스크립트가 승인을 남기는 것을 막는 정도."""
     from stoner import userrun
-    return userrun.at_terminal() and not any(k.startswith(_AGENT_ENV) for k in os.environ)
+    return userrun.at_terminal() and not agent_markers()
+
+
+def agent_markers(environ=None) -> list[str]:
+    """지금 환경에 있는 에이전트 세션 표지의 이름 (값은 안 봄·안 돌려줌), 정렬."""
+    env = os.environ if environ is None else environ
+    return sorted(k for k in env if k in _AGENT_ENV or k.startswith(_AGENT_ENV_PREFIX))
+
+
+def blocker() -> str | None:
+    """터미널 승인을 못 하는 이유 (거부 사유에 붙임): 표지 변수 이름만, 값은 출력하지 않음. 사람이 터미널에 있으면 None."""
+    from stoner import userrun
+    names = agent_markers()
+    if names:
+        return t("에이전트 세션 표지 변수: {names}", names=", ".join(names))
+    if not userrun.at_terminal():
+        return t("입출력이 터미널이 아님")
+    return None
 
 
 def confirm(key: str, value: str) -> bool:
@@ -132,8 +165,8 @@ def confirm(key: str, value: str) -> bool:
 
 def forget(conn, key: str) -> None:
     """승인 기록을 지움 (값이 바뀌면 늘). 기다리던 터미널 승인도 무효가 됨. 커밋은 부른 쪽."""
-    conn.execute("DELETE FROM setting WHERE key IN (?, ?, ?)",
-                 (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending"))
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?, ?, ?)",
+                 (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending", f"{key}_approved_at"))
 
 
 def approve_at_terminal(conn, key: str, value: str) -> bool:
