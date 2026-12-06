@@ -50,7 +50,9 @@ _EN = {
     "보낸 쪽 → 받는 쪽": "From → To", "제목 없음": "Untitled",
     "방향": "Dir", "받음": "in", "전달됨": "fwd", "답장": "reply", "사람": "person", "경유": "relay", "발송": "sent", "실패": "failed",
     "전체": "All", "Tab 대상(전체·사용자·에이전트)": "Tab audience (all·user·agent)", "[ ] 탭": "[ ] tabs",
-    "위 탭은 메시지·이벤트·메모에 적용": "top tabs apply to messages, events and memos",
+    "위 탭은 메시지·메모·이벤트 흐름에 적용": "top tabs apply to messages, memos and the event stream",
+    "→ 계보 미리보기": "→ lineage preview", "Enter 상세": "Enter details", "↑↓ 계보 줄": "↑↓ lineage lines",
+    "→/Enter 메시지 상세": "→/Enter message details", "← 목록으로": "← back to list",
     "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
     "답": "reply", "근거": "ref", "채널": "chan", "결과": "result",
     "{channel} 원문": "{channel} original", "{channel} 원문 (전달됨)": "{channel} original (forwarded)",
@@ -58,7 +60,6 @@ _EN = {
     "계보 미리보기": "Lineage preview",
     "요청": "requested by", "저널": "journal", "계보 · 이벤트": "Lineage · event", "계보 · 메모": "Lineage · memo",
     "실행 요청": "run request", "작업 요청": "operation request",
-    "f 거르기(전체·변경·시스템)": "f filter (all·change·system)",
     "이벤트 · 변경": "Events · change", "이벤트 · 시스템": "Events · system", "사용자": "User",
     "변경": "Change", "시스템": "System", "변경만": "Changes", "시스템만": "System",
     "이벤트 #{ref}": "Event #{ref}", "출처 {source} · 종류 {kind}": "Source {source} · type {kind}",
@@ -468,6 +469,7 @@ class Item:
     ref: str | None = None
     bold: bool = False
     cells: list[tuple[str, str]] | None = None  # (글자, 역할) 열 목록. 스타일마다 색·정렬을 다르게 그림
+    sub: str | None = None  # 바로 아래 '└ ' 줄로 붙는 이어지는 말 (할 일의 회신·다음 단계)
 
 
 def cell_item(cells: list[tuple[str, str]], kind=None, ref=None, bold=False) -> Item:
@@ -620,14 +622,16 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
             nxt = tasks.t("다음: {text}", text=task.next_step) if task.next_step else \
                 tasks.t("회신: {text}", text=task.note) if task.note else ""
             done = state == "done"
-            items.append(cell_item([
+            item = cell_item([
                 (f"{label} {len(rows)}" if i == 0 else "", TASK_ROLE[state]),
                 (f"{tasks.DONE_MARK[task.state]} #{task.id}" if done else f"#{task.id}", "id"),
                 (task.title + (f"  {tasks._tag_label(r)}" if r.tags else ""), ""),
                 (fit(r.owner_title or (task.owner or "-")[:8], 24), "muted"),
                 (tasks.completion_label(r, now) if done else report.ago(task.updated_at, now), "time"),
-                (flag, "warn" if flag else ""), (nxt, ""),
-            ], "task", str(task.id), bold=state == "waiting-user"))
+                (flag, "warn" if flag else ""),
+            ], "task", str(task.id), bold=state == "waiting-user")
+            item.sub = nxt.replace("\n", " ") or None  # 회신·다음 단계는 그 할 일 바로 아래 '└' 줄로
+            items.append(item)
     if not items:
         items = [Item(t("이 상태 할 일 없음 — f 로 거르기 바꾸기") if state_filter else t("없음"))]
     shown = tasks.t("최근 완료") if state_filter == "done" else tasks.t(tasks.LABELS.get(state_filter, ""))
@@ -635,8 +639,8 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
     return Section(t("요청 할 일 {n}", n=len(open_rows)) + (t(" · 거름: {state}", state=shown) if state_filter else "")
                    + (f" · #{tag_filter}" if tag_filter else ""),
                    items, tab=t("할 일 {n}", n=len(open_rows)),
-                   headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시"), t("다음·회신")],
-                   meta={"board": True, "open": len(open_rows), "waiting": waiting,
+                   headers=[t("상태"), t("번호"), t("제목"), t("맡은 세션"), t("마지막"), t("표시")],
+                   meta={"board": True, "sub_col": 2, "open": len(open_rows), "waiting": waiting,
                          "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
 
 
@@ -743,9 +747,10 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
             "tasks": board.meta["open"], "waiting": board.meta["waiting"]}),
         board,
         Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
-                headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")]),
+                headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
+                meta={"sessions": True}),
         Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
-                headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"]),
+                headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True}),
         events,
         messages,
         memos,
@@ -828,6 +833,25 @@ def event_section(conn, root: str, limit: int, event_filter: str | None) -> Sect
                    headers=[t("종류"), t("내용"), t("작업"), t("시각")], meta={"events": True})
 
 
+STREAM_LIMIT = 60
+
+
+def stream_section(conn, root: str, audience: str = "all", limit: int = STREAM_LIMIT) -> Section:
+    """할 일·세션·작업 오른쪽에 흐르는 이벤트: 최근 것부터 시간순 (변경을 앞으로 끌어올리지 않음). 위 탭 대상자를 따름."""
+    rows = conn.execute(
+        f"""SELECT id, ts, summary, kind, source, payload FROM event_log
+            WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' AND {event_audience_sql(audience)}
+            ORDER BY ts DESC, id DESC LIMIT ?""", (limit,))
+    today = time.strftime("%m-%d")
+    items = []
+    for eid, ts, summary, kind, source, payload in rows:
+        label, role = EVENT_CLASS_LABELS[event_audience(kind, source, payload)]
+        day = time.strftime("%m-%d", time.localtime(ts))
+        items.append(cell_item([(time.strftime("%H:%M", time.localtime(ts)) if day == today else day, "time"),
+                                (t(label), role), (i18n.tr(summary).replace("\n", " "), "")], "event", str(eid)))
+    return Section(t("이벤트"), items or [Item(t("없음"))], selectable=False, meta={"stream": True})
+
+
 def event_detail(conn, ref: str, root: str, cols: int) -> tuple[str, list]:
     title = t("이벤트 #{ref}", ref=ref)
     row = conn.execute(
@@ -859,8 +883,6 @@ def message_title(subject: str | None, body: str) -> str:
 # 위 가로 탭. 메시지·이벤트·메모 옆 탭이 같은 대상자로 거름 (Tab·Shift-Tab)
 AUDIENCES = ("all", "user", "agent")
 AUDIENCE_LABELS = {"all": "전체", "user": "사용자", "agent": "에이전트"}
-# 이벤트 탭 f: 위 탭이 전체일 때 사용자·에이전트 밖의 두 종류만 따로 봄
-EVENT_KIND_FILTERS = ("all", "change", "system")
 USER_TO_TYPES = ("channel", "user", "net")
 _USER_SQL = ("(m.sender LIKE 'external:%' OR m.sender = 'user' OR m.to_type IN ("
              + ", ".join(f"'{x}'" for x in USER_TO_TYPES) + "))")
@@ -1723,7 +1745,10 @@ def render_text(sections: list[Section], cols: int = 160) -> str:
     out = []
     for sec in sections:
         out.append(f"── {sec.title} " + "─" * max(0, cols - width(sec.title) - 4))
-        out.extend(fit(item.text, cols) for item in sec.items)
+        for item in sec.items:
+            out.append(fit(item.text, cols))
+            if item.sub:
+                out.append(fit(f"    └ {item.sub}", cols))
     return "\n".join(out)
 
 
@@ -1765,10 +1790,15 @@ class App:
         self.task_filter: str | None = None  # 할 일 탭에서 f 로 고른 상태 (None = 전체)
         # 위 가로 탭 (Tab·Shift-Tab): 전체 · 사용자 · 에이전트. 메시지·이벤트·메모 옆 탭에 함께 적용
         self.audience = "all"
-        self.event_filter = "all"  # 이벤트 탭 f (위 탭이 전체일 때만): 전체 · 변경 · 시스템
         self.memo_filter = "open"
         self.memo_query = ""
         self.preview: tuple[str | None, list] | None = None  # 넓은 화면의 계보 미리보기 (메시지 ID, 줄)
+        self.preview_shown = False  # 마지막으로 그린 메시지 목록 옆에 미리보기가 있었는지 (→ 로 들어갈 수 있는지)
+        self.pfocus = False  # 커서가 계보 미리보기 안에 있음 (↑↓ 로 노드, → 로 상세)
+        self.pcursor = 0  # 미리보기 안의 선택 줄
+        self.pref: tuple[str, str] | None = None  # 그 줄의 (kind, ref): 미리보기를 다시 계산해도 같은 노드에 머묾
+        # 이벤트는 옆 탭 대신 할 일·세션·작업 오른쪽에 흐르는 창 (위 탭 대상자를 따름)
+        self.stream = Section(t("이벤트"))
         self.task_tag: str | None = None  # 할 일 탭에서 t 로 고른 태그 (None = 전체)
         self.repaint = False  # 스타일·언어를 바꾸면 화면 전체를 다시 그림 (부분 갱신 시 한글 폭 때문에 깨짐)
         self.last_view = None  # 마지막으로 그린 화면 (바뀌면 전체를 다시 그림)
@@ -1823,14 +1853,14 @@ class App:
         self.preview = None
         conn = store.connect()
         try:
-            fresh = feed_sections(conn, time.time(), self.root,
-                                  event_filter=self.event_filter if self.audience == "all" else self.audience,
-                                  memo_filter=self.memo_filter, memo_query=self.memo_query,
-                                  msg_audience=self.audience, memo_audience=self.audience)
+            _, *fresh = feed_sections(conn, time.time(), self.root, {"이벤트": 0}, memo_filter=self.memo_filter,
+                                      memo_query=self.memo_query, msg_audience=self.audience,
+                                      memo_audience=self.audience)
+            self.stream = stream_section(conn, self.root, self.audience)
         finally:
             conn.close()
         for sec in fresh:
-            key = next(k for k in ("events", "messages", "memos") if sec.meta.get(k))
+            key = next(k for k in ("messages", "memos") if sec.meta.get(k))
             i = next((i for i, s in enumerate(self.sections) if s.meta.get(key)), None)
             if i is not None:
                 self.sections[i] = sec
@@ -1846,11 +1876,13 @@ class App:
                 apply_palette(palette)
             titles.refresh(conn)
             previous = self.sections
-            self.sections = frame(conn, time.time(), self.root, settings_page=self.settings_page,
-                                  task_filter=self.task_filter, task_tag=self.task_tag,
-                                  event_filter=self.event_filter if self.audience == "all" else self.audience,
-                                  memo_filter=self.memo_filter, memo_query=self.memo_query,
-                                  msg_audience=self.audience, memo_audience=self.audience)
+            # 이벤트 구역은 옆 탭으로 두지 않고 흐름 창(self.stream)으로 (frame 은 --once 출력용으로 그대로 냄)
+            self.sections = [s for s in frame(conn, time.time(), self.root, {"이벤트": 0},
+                                              settings_page=self.settings_page, task_filter=self.task_filter,
+                                              task_tag=self.task_tag, memo_filter=self.memo_filter,
+                                              memo_query=self.memo_query, msg_audience=self.audience,
+                                              memo_audience=self.audience) if not s.meta.get("events")]
+            self.stream = stream_section(conn, self.root, self.audience)
             for index, before in enumerate(previous):
                 if not before.priority_columns or (reset_cursor and index == self.active):
                     continue
@@ -2312,6 +2344,9 @@ class App:
                 self.move(1 if key in (curses.KEY_DOWN, ord("j")) else -1)
             return True
         last = len(self.sections) - 1
+        if self.pfocus and self.preview_key(key):
+            return True
+        self.pfocus = False  # 미리보기 밖의 키(Tab·[ ]·q …)는 목록으로 돌아와서 처리
         if key == ord("p"):
             self.change_setting("palette")
         elif key in (9, curses.KEY_BTAB):  # Tab·Shift-Tab: 위 가로 탭 (전체 · 사용자 · 에이전트)
@@ -2353,6 +2388,9 @@ class App:
             self.cursor[self.active] = 0
         elif key == curses.KEY_END:
             self.cursor[self.active] = max(0, len(self.sections[self.active].items) - 1)
+        elif key in (curses.KEY_RIGHT, ord("l")) and self.preview_shown and self.selected() \
+                and self.selected().kind == "message":
+            self.enter_preview()  # 넓은 메시지 탭: → 는 계보 미리보기로 (Enter 는 바로 상세)
         elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l"), ord(" ")):
             if key != ord(" ") or (self.selected() and self.selected().kind == "setting"):
                 self.open_selected()
@@ -2374,12 +2412,6 @@ class App:
             self.reload_feeds()
         elif key == ord("t") and self.selected() and self.selected().kind in LINEAGE_OF:
             self.open_detail(LINEAGE_OF[self.selected().kind], self.selected().ref)
-        elif key == ord("f") and self.sections[self.active].meta.get("events"):
-            # 종류 거르기는 위 탭이 전체일 때만 걸림 (사용자·에이전트면 그쪽이 먼저)
-            nxt = EVENT_KIND_FILTERS.index(self.event_filter) + 1 if self.event_filter in EVENT_KIND_FILTERS else 1
-            self.event_filter = EVENT_KIND_FILTERS[nxt % len(EVENT_KIND_FILTERS)]
-            self.cursor[self.active] = 0
-            self.reload_feeds()
         elif key == ord("f") and self.sections[self.active].meta.get("board"):
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0
@@ -2402,6 +2434,70 @@ class App:
         if line and line.kind in LINEAGE_OF:
             return LINEAGE_OF[line.kind], line.ref
         return None
+
+    # ---------- 계보 미리보기 안에서 고르기 (넓은 메시지 탭) ----------
+
+    def ensure_preview(self) -> list:
+        """선택한 메시지의 계보 미리보기 줄 (선택이 바뀌었거나 새로고침 뒤에만 다시 계산). 고른 노드는 계속 따라감."""
+        item = self.selected()
+        ref = item.ref if item and item.kind == "message" else None
+        if not self.preview or self.preview[0] != ref:
+            lines: list = []
+            if ref:
+                conn = store.connect()
+                try:
+                    lines = lineage_lines(conn, ref)[1]
+                finally:
+                    conn.close()
+                if lines and isinstance(lines[0], str):  # 좁은 창이라 범례 줄은 빼고 메시지를 한 줄 더
+                    lines = lines[1:]
+            self.preview = (ref, lines)
+            if self.pfocus:
+                self.pcursor = next((i for i, line in enumerate(lines) if self._pickable(line)
+                                     and (line.kind, line.ref) == self.pref), min(self.pcursor, max(0, len(lines) - 1)))
+        return self.preview[1]
+
+    @staticmethod
+    def _pickable(line) -> bool:
+        return isinstance(line, Item) and bool(line.kind) and bool(line.ref)
+
+    def preview_item(self) -> Item | None:
+        lines = self.ensure_preview()
+        line = lines[self.pcursor] if 0 <= self.pcursor < len(lines) else None
+        return line if self._pickable(line) else None
+
+    def enter_preview(self) -> None:
+        lines = self.ensure_preview()
+        picks = [i for i, line in enumerate(lines) if self._pickable(line)]
+        if not picks:
+            self.message = t("계보 없음")
+            return
+        self.pfocus = True
+        self.pcursor = next((i for i in picks if "▶" in lines[i].text), picks[0])
+        self.pref = (lines[self.pcursor].kind, lines[self.pcursor].ref)
+
+    def preview_key(self, key: int) -> bool:
+        """미리보기 안의 키. 처리했으면 True (아니면 목록으로 돌아가 그 키를 처리)."""
+        lines = self.ensure_preview()
+        picks = [i for i, line in enumerate(lines) if self._pickable(line)]
+        if key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")) and picks:
+            down = key in (curses.KEY_DOWN, ord("j"))
+            nxt = [i for i in picks if (i > self.pcursor if down else i < self.pcursor)]
+            if nxt:
+                self.pcursor = nxt[0] if down else nxt[-1]
+                self.pref = (lines[self.pcursor].kind, lines[self.pcursor].ref)
+            return True
+        if key in (curses.KEY_RIGHT, ord("l"), 10, 13, curses.KEY_ENTER):
+            line = self.preview_item()
+            if line and line.kind in ("message", "memo", "event"):
+                self.open_detail(line.kind, line.ref)  # Esc 로 닫으면 미리보기 이 줄로 돌아옴
+            else:
+                self.message = t("열 수 없는 항목")
+            return True
+        if key in (curses.KEY_LEFT, ord("h"), 27):
+            self.pfocus = False
+            return True
+        return False
 
     def edit_memo(self, ref: str) -> None:
         """기존 메모를 같은 입력 상자로 고침 (지금 내용을 채워서 엶, 커서는 끝)."""
@@ -2467,9 +2563,10 @@ class App:
             extra = [t("i 브랜치 이름 입력")] if self.editing.startswith("prod:") else []
             return [t("←→ 값 바꾸기"), *extra, t("Enter/Esc 완료"), t("q 종료")]
         aud = [t("Tab 대상(전체·사용자·에이전트)"), t("[ ] 탭")]
-        if self.sections and self.sections[self.active].meta.get("events"):
-            return [*aud, t("f 거르기(전체·변경·시스템)"), t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"),
-                    t("r 갱신"), t("q 종료")]
+        if self.pfocus:
+            return [t("↑↓ 계보 줄"), t("→/Enter 메시지 상세"), t("← 목록으로"), *aud, t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("messages") and self.preview_shown:
+            return [*aud, t("→ 계보 미리보기"), t("Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages"):
             return [*aud, t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("memos"):
@@ -2567,30 +2664,28 @@ class App:
     PREVIEW_MIN_W = 120
 
     def draw_preview(self, stdscr, y0, x0, h, w) -> None:
-        """메시지 탭 오른쪽 창: 선택한 메시지의 계보 (선택 줄이 바뀔 때만 다시 계산)."""
-        item = self.selected()
-        ref = item.ref if item and item.kind == "message" else None
-        if not self.preview or self.preview[0] != ref:
-            lines: list = []
-            if ref:
-                conn = store.connect()
-                try:
-                    lines = lineage_lines(conn, ref)[1]
-                finally:
-                    conn.close()
-                if lines and isinstance(lines[0], str):  # 좁은 창이라 범례 줄은 빼고 메시지를 한 줄 더
-                    lines = lines[1:]
-            self.preview = (ref, lines)
+        """메시지 탭 오른쪽 창: 선택한 메시지의 계보. → 로 들어오면 고른 줄을 강조하고 그 줄이 보이게 내림."""
+        lines = self.ensure_preview()
         for y in range(h):
             put(stdscr, y0 + y, x0 - 2, "│", role_attr("muted"), 1)
-        put(stdscr, y0, x0, t("계보 미리보기"), curses.A_BOLD, w)
-        for i, line in enumerate(self.preview[1][:h - 1]):
-            draw_item(stdscr, y0 + 1 + i, x0, w, line if isinstance(line, Item) else Item(line), self.style, None, False)
+        put(stdscr, y0, x0, t("계보 미리보기"), curses.A_BOLD | (role_attr("accent") if self.pfocus else 0), w)
+        rows = max(0, h - 1)
+        first = max(0, self.pcursor - rows + 1) if self.pfocus else 0
+        for i, line in enumerate(lines[first:first + rows]):
+            draw_item(stdscr, y0 + 1 + i, x0, w, line if isinstance(line, Item) else Item(line), self.style, None,
+                      self.pfocus and first + i == self.pcursor)
 
-    def draw_audience_tabs(self, stdscr, y, x, w) -> None:
-        """목록 위 가로 탭: 전체 · 사용자 · 에이전트 (Tab 으로 바꿈). 대상자가 없는 옆 탭에서는 흐리게 + 안내."""
-        sec = self.sections[self.active]
-        applies = bool(sec.meta.get("messages") or sec.meta.get("events") or sec.meta.get("memos"))
+    def draw_stream(self, stdscr, y0, x0, h, w) -> None:
+        """할 일·세션·작업 오른쪽 창: 최근 이벤트가 위에서부터 흐름 (5초마다 새로고침)."""
+        for y in range(h):
+            put(stdscr, y0 + y, x0 - 2, "│", role_attr("muted"), 1)
+        put(stdscr, y0, x0, self.stream.title, curses.A_BOLD, w)
+        widths = col_widths(self.stream.items, None, self.style, w)
+        for i, item in enumerate(self.stream.items[:max(0, h - 1)]):
+            draw_item(stdscr, y0 + 1 + i, x0, w, item, self.style, widths, False)
+
+    def draw_audience_tabs(self, stdscr, y, x, w, applies: bool) -> None:
+        """목록 위 가로 탭: 전체 · 사용자 · 에이전트 (Tab 으로 바꿈). 대상자가 없는 화면에서는 흐리게 + 안내."""
         end = x + w
         for a in AUDIENCES:
             label = f" {t(AUDIENCE_LABELS[a])} "
@@ -2601,16 +2696,21 @@ class App:
             x = put(stdscr, y, x, label, attr, end - x)
             x = put(stdscr, y, x, " ", curses.A_NORMAL, end - x)
         if not applies:
-            put(stdscr, y, x + 1, t("위 탭은 메시지·이벤트·메모에 적용"), role_attr("muted"), end - x - 1)
+            put(stdscr, y, x + 1, t("위 탭은 메시지·메모·이벤트 흐름에 적용"), role_attr("muted"), end - x - 1)
 
     def draw_list(self, stdscr, y0, x0, h, w) -> None:
         sec = self.sections[self.active]
+        wide = w >= self.PREVIEW_MIN_W
+        stream = wide and any(sec.meta.get(k) for k in ("board", "sessions", "work"))
+        self.preview_shown = bool(sec.meta.get("messages")) and wide
+        if not self.preview_shown:
+            self.pfocus = False
         if h > 3:  # 위 가로 탭은 모든 목록 위에 (Tab 이 어디서나 대상자를 바꾸므로 늘 보이게)
-            self.draw_audience_tabs(stdscr, y0, x0, w)
+            self.draw_audience_tabs(stdscr, y0, x0, w, stream or bool(sec.meta.get("messages") or sec.meta.get("memos")))
             y0, h = y0 + 2, h - 2
-        if sec.meta.get("messages") and w >= self.PREVIEW_MIN_W:
+        if self.preview_shown or stream:
             pw = min(64, w * 2 // 5)
-            self.draw_preview(stdscr, y0, x0 + w - pw, h, pw)
+            (self.draw_preview if self.preview_shown else self.draw_stream)(stdscr, y0, x0 + w - pw, h, pw)
             w -= pw + 3
         widths = (priority_widths(sec, self.style, w) if sec.priority_columns else
                   col_widths(sec.items, sec.headers if self.style == "table" else None, self.style, w))
@@ -2618,18 +2718,40 @@ class App:
             put_cells(stdscr, y0, x0, w, [(hd, "muted") for hd in sec.headers], "table", widths, base=curses.A_BOLD)
             put(stdscr, y0 + 1, x0, "─" * w, role_attr("muted"), w)
             y0, h = y0 + 2, h - 2
-        self.visible[self.active] = h
         cur = self.cursor[self.active]
-        first = max(0, cur - h + 1)
-        for j, item in enumerate(sec.items[first:first + h]):
-            selected = sec.selectable and first + j == cur and not self.on_tabs
+        # 항목마다 1줄, 이어지는 말(sub)이 있으면 2줄. 고른 항목이 화면 맨 아래에 오도록 위로 거슬러 첫 항목을 정함
+        rows_of = [2 if it.sub else 1 for it in sec.items]
+        first, used = min(cur, max(0, len(sec.items) - 1)), 0
+        if sec.items:
+            used = rows_of[first]
+            while first > 0 and used + rows_of[first - 1] <= h:
+                first -= 1
+                used += rows_of[first]
+        sub_x = x0
+        if widths and sec.meta.get("sub_col"):
+            sub_x += sum(widths[:sec.meta["sub_col"]]) + sec.meta["sub_col"]
+        y, drawn = y0, 0
+        for j, item in enumerate(sec.items[first:], first):
+            if y >= y0 + h:
+                break
+            selected = sec.selectable and j == cur and not self.on_tabs
             if item.kind == "setting" and item.ref == self.editing and item.cells:
                 # 편집 중인 값은 ◀ 값 ▶ 로 표시하고 강조
                 cells = list(item.cells)
                 cells[1] = (f"✎ {self.typing}▏", "warn") if self.typing is not None else (f"◀ {cells[1][0]} ▶", "warn")
                 item = Item(item.text, item.kind, item.ref, item.bold, cells)
                 selected = False
-            draw_item(stdscr, y0 + j, x0, w, item, self.style, widths, selected)
+            draw_item(stdscr, y, x0, w, item, self.style, widths, selected)
+            y, drawn = y + 1, drawn + 1
+            if item.sub and y < y0 + h:
+                base = sel_attr() if selected else 0
+                if selected:
+                    put(stdscr, y, x0 - 1, "▎", role_attr("accent"), 1)
+                    put(stdscr, y, x0, " " * w, base, w)
+                nx = put(stdscr, y, sub_x, "└ ", base | (0 if selected else role_attr("muted")), x0 + w - sub_x)
+                put(stdscr, y, nx, item.sub, base, x0 + w - nx)
+                y += 1
+        self.visible[self.active] = max(1, drawn)
 
     def rewrap_detail(self) -> None:
         _, _, kind, ref = self.detail
