@@ -290,6 +290,10 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+    if kind == "handoff" and to_type == "session" and sender_verified is True and is_dispatcher(conn, sender):
+        # Bind the verification only to the assignment created by this send, for the actual recipient.
+        conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "
+                     "WHERE handoff_id = ? AND session_id = ? AND ended_at IS NULL", (msg_id, msg_id, to_value))
     if superseded:
         tasks.supersede(conn, superseded, msg_id, now)
     if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
@@ -652,7 +656,7 @@ def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None
         return None
     if sender == "stoner":
         if kind != "handoff" or not conn.execute(
-            "SELECT 1 FROM assignment WHERE handoff_id = ? AND dispatcher_handoff_id IS NOT NULL", (message_id,),
+            "SELECT 1 FROM assignment WHERE handoff_id = ? AND verified_dispatcher_handoff_id IS NOT NULL", (message_id,),
         ).fetchone():
             return None
     elif not is_dispatcher(conn, sender):

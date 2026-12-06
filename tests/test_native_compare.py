@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import assignment, mailbox, proc, shared, store
+from stoner import assignment, mailbox, proc, shared, store, tasks
 
 PY = sys.executable
 
@@ -611,10 +611,14 @@ def test_automatic_reassignment_notice_same_in_native_hook_mcp_and_cli(native_di
         store.set_setting(conn, "report_nudge_next_at", str(int(now) + 3600))
         store.insert_session(conn, "replacement", "codex", None, [], str(tmp_path), None, now - 5)
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
-        for key, verified in (("verified", True), ("reference", False)):
+        for key, verified in (("verified", True), ("unverified", False), ("legacy", None), ("manual", True)):
+            refs = ["context-only"] if key == "manual" else []
             orig = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
-                                subject=key, body="Prior scope", now=now - 3, sender_verified=verified)
-            tid = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (orig,)).fetchone()[0]
+                                subject=key, body="Prior scope", now=now - 3, sender_verified=verified, refs=refs)
+            if key == "manual":
+                tid = tasks.add(conn, key, now - 2, handoff_id=orig)
+            else:
+                tid = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (orig,)).fetchone()[0]
             _, ids[key] = assignment.reassign(conn, tid, 1, "replacement", now - 1)
     seed_db(tmp_path / "db.sqlite", fill)
     env = base_env(tmp_path, STONER_NO_REPORT_NUDGE="1")

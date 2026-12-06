@@ -33,7 +33,7 @@ The mark changes the recipient's instructions. Protected actions still require s
 
 ## Automatic reassignment · 자동 재배정
 
-`assignment.reassign` inherits the mark only if the handoff bound to the replaced epoch has the mark. In the same transaction as the replacement message and epoch, it records the verified dispatcher handoff ID on the new epoch. The Python and Rust mailbox readers look up that proof by the exact replacement message ID. Automatic reassignment can carry the same origin through subsequent epochs. Ordinary task links and historical reassignments without recorded proof keep the reference wording. CLI and MCP sends reject `stoner` as a caller-supplied sender.
+When a verified dispatcher sends a handoff and the send creates an assignment, `mailbox.send` records the handoff ID on the epoch for that message and recipient in the same transaction. `assignment.reassign` copies that proof from the replaced epoch to the replacement epoch in the transaction that creates the replacement handoff. Python and Rust read the proof by the exact replacement handoff ID. Manual task links and historical assignments without send-time proof keep the reference wording, even when the original message itself has the mark. CLI and MCP sends reject `stoner` as a caller-supplied sender.
 
 The replacement worker's startup prompt directs it to check the handoff header and begin in the same turn after accepting a marked assignment. The quotes in the replacement body carry no channel authority.
 

@@ -206,7 +206,7 @@ pub fn assignment_mark(
         kind == "handoff"
             && conn
                 .query_row(
-                    "SELECT 1 FROM assignment WHERE handoff_id = ? AND dispatcher_handoff_id IS NOT NULL",
+                    "SELECT 1 FROM assignment WHERE handoff_id = ? AND verified_dispatcher_handoff_id IS NOT NULL",
                     [id],
                     |_| Ok(()),
                 )

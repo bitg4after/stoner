@@ -127,7 +127,7 @@ def seen_alive_when_turned_on(conn, fake, now) -> None:
         fake.alive_set.discard(WORK)
 
 
-def assigned(conn, text="fix the release script") -> tuple[int, str]:
+def assigned(conn, text="fix the release script", *, sender_verified=True) -> tuple[int, str]:
     """A channel request the dispatcher handed to WORK, accepted and given progress: (task id, handoff id)."""
     with conn:
         src = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="session", to_value=DISP,
@@ -136,7 +136,7 @@ def assigned(conn, text="fix the release script") -> tuple[int, str]:
                      "received_at) VALUES ('telegram', ?, 'T1', 'U1', ?, 'routed', ?, ?)", (f"T1:{src}", text, src,
                                                                                            NOW - 600))
         hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="do it",
-                           now=NOW - 500, subject="release script", refs=[f"#{src}"])
+                           now=NOW - 500, subject="release script", refs=[f"#{src}"], sender_verified=sender_verified)
     (tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
     with conn:
         mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=hid,
@@ -393,17 +393,15 @@ def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
     assert fake.launched == []
 
 
-@pytest.mark.parametrize("explicit_launch, verified", [(False, True), (True, True), (False, False)])
+@pytest.mark.parametrize("explicit_launch, verified", [(False, True), (True, True), (False, False), (False, None)])
 def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monkeypatch, capsys, explicit_launch, verified):
     enable(conn)
-    tid, src = assigned(conn)
+    tid, src = assigned(conn, sender_verified=verified)
     brief = "/work/latest-brief.md"
     with conn:
         conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
         hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
         conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"Read {brief} and run the tests.", hid))
-        if not verified:
-            conn.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", (hid,))
         if explicit_launch:
             conn.execute("DELETE FROM agent_session WHERE session_id = ?", (WORK,))
             tabs.record_work(conn, WORK, NOW - store.CODEX_LAUNCH_TTL, launch_expires_at=NOW + 1)
@@ -441,13 +439,32 @@ def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monke
     cli_text = capsys.readouterr().out
     for text in (context, mcp, cli_text):
         head = next(line for line in text.splitlines() if line.lstrip("- ").startswith(f"#{new_handoff} "))
-        assert (" · " + mark in head) is verified
+        assert (" · " + mark in head) is bool(verified)
         start = shared.text("mailbox.handoff_start", ids=f"#{new_handoff}")
-        assert (start in text) is verified
+        assert (start in text) is bool(verified)
     assert mark in launch_notice and "this turn" in launch_notice
     assert "reference" in launch_notice
     assert tasks.get(conn, tid).owner == native_sid
     assert assignment.heartbeat(conn, tid, 2, native_sid) is not None
+
+
+@pytest.mark.parametrize("owner", [WORK, "manual-owner"])
+def test_ended_owner_of_manually_linked_handoff_gets_reference(conn, owner):
+    enable(conn)
+    with conn:
+        handoff = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=WORK, body="Context",
+                               refs=["context-only"], now=NOW - 50, sender_verified=True)
+        assert mailbox.assignment_mark(conn, "handoff", DISP, handoff)
+        assert conn.execute("SELECT 1 FROM task WHERE handoff_id = ?", (handoff,)).fetchone() is None
+        if owner != WORK:
+            store.insert_session(conn, owner, "claude", None, [], "/tmp", None, NOW - 100)
+        task_id = tasks.add(conn, "Manually linked task", NOW, owner=owner, handoff_id=handoff)
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (NOW + 1, owner))
+    fake = FakeAdapter(alive=(DISP,))
+    fake.check(conn, NOW + 2)
+    epoch, target, replacement, *_ = assignment.latest(conn, task_id)
+    assert epoch == 2 and target in fake.launched
+    assert mailbox.assignment_mark(conn, "handoff", "stoner", replacement) is None
 
 
 @pytest.mark.parametrize("later_peer_handoff", [False, True])
