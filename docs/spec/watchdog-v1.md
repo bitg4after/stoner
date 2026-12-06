@@ -45,12 +45,16 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 0. Stop hook이 쉬는 중으로 기록한 Codex 워커의 직접 주소 메시지는 조건이 맞으면 감시기가 깨움. `wake_terminal`이 켜져 있고, cmux가 빈 에이전트 입력창을 보고하며, 현재 세션 PID와 저장 PID, 프로세스 소유자·foreground 그룹 및 cmux tty가 모두 맞아야 `cmux paste --submit`으로 고정 문구를 보냄. 상태 조회 실패나 대상 변경 시 자동 입력이 불가하다고 알림. 초안과 확인창이 있으면 시도 횟수 차감 없이 다음 회차에 다시 확인함. 제출 결과를 확인할 수 없으면 같은 메시지를 다시 붙이지 않고 사용자에게 알림. 이 경로의 전달 기록은 다음 hook이 메시지를 가져갈 때 남음. 이 경로 밖에서는 기존 Codex 큐를 사용하며, 큐 명령 성공은 큐 접수를 뜻함.
 
-   현재 cmux는 붙여넣기와 Enter 사이에 surface 객체와 세대를 확인합니다. 그 사이에 바뀐 초안이나 확인창까지 원자적으로 확인하는 API는 제공하지 않습니다. 입력 상태 응답에는 초안 본문이 없으므로, 별도 Enter 명령으로 나누면 Stoner가 붙인 글인지 확인할 수 없습니다. [cmux 입력 상태 계약](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/docs/cli-contract.md#draft-guard) · [cmux 제출 구현](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/Sources/TerminalController.swift#L15822-L15860)
+   앞선 붙여넣기나 제출이 미확인인 동안 새로 도착한 메시지는 계속 대기합니다. 감시기는 새 메시지 ID와 보류 이유를 알리며 같은 탭에 다시 입력하지 않습니다.
+
+   **알려진 한계.** Stoner는 `surface.input_state`를 두 번 확인하고 어느 조회든 실패하면 입력을 생략합니다. 두 조회가 성공한 직후 cmux CLI 자체의 최종 조회만 일시적으로 실패하면, cmux의 `send`와 `paste`는 조회 오류에도 쓰기를 진행할 수 있습니다. [cmux CLI 상태 확인](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/CLI/CMUXCLI%2BPaste.swift#L297-L328)
+
+   cmux는 붙여넣기 후 Enter를 보내기까지 약 150ms를 기다리고 surface 객체와 세대를 확인합니다. 이 구간에 입력창이나 확인창이 바뀌었는지는 재확인하지 않습니다. 입력 상태 응답에는 초안 본문이 없어 별도 Enter 명령을 보내기 전 Stoner가 붙인 글인지 확인할 수 없습니다. [cmux 입력 상태 계약](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/docs/cli-contract.md#draft-guard) · [cmux 제출 구현](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/Sources/TerminalController.swift#L15822-L15860)
 1. 살아 있는 세션은 프로세스 tty(`ps -o tty=`)와 `cmux tree` 의 surface tty 를 맞춰 탭을 찾음. 같은 tty 가 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 건너뜀. hook 이 기록한 surface 는 물려받은 값일 수 있어(herdr 안 세션 등) 알림·화면 읽기에 쓰지 않고, 기록이 비었을 때만 찾은 값으로 채움
 2. 탭을 찾으면 `cmux agent message` (Codex 등은 이걸로 읽음, Claude 는 다음 hook 까지 대기열)
 3. `wake_terminal` 이 켜져 있으면(기본 켜짐) 입력창에 같은 문구를 넣고 보냄
-   - cmux: `cmux paste --surface <id> --submit` — 사용자가 쓰던 글이 있거나 질문·권한 확인 창이 열려 있으면 cmux 가 거절함 (`--force` 안 씀)
-   - herdr: idle pane 에만 `herdr agent prompt`
+   - cmux: Codex는 0번의 확인 절차를 거칩니다. 다른 엔진은 `cmux paste --surface <id> --submit`을 사용하며, cmux는 초안과 질문·권한 확인 창을 감지하면 거절합니다.
+   - herdr: idle pane 에만 `herdr agent prompt`. cmux 탭이 없는 Codex에서도 큐 실패 시 herdr 또는 Orca의 기존 대체 경로를 사용합니다.
    - 사용자가 그 탭에 직접 친 것과 같아서 쉬는 Claude 도 새 턴을 시작한다. 7일 넘게 쉰 세션을 깨우는 유일한 수단
 4. 프로세스가 없고 surface 가 cmux 에 남아 있으면 `cmux agent-hibernation wake <surface>`
 

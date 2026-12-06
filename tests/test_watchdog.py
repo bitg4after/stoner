@@ -148,7 +148,7 @@ def test_busy_session_is_not_judged(conn, calls, monkeypatch):
     "accepted", "draft", "approval", "busy", "no_composer", "prompt_race", "disabled",
     "unsupported", "unknown", "screen_unavailable", "wrong_state_surface", "stale_pid", "foreground_unknown",
     "background", "other_uid", "owner_changed",
-    "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "next_message",
+    "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "next_message", "later_handoff",
 ])
 def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, case):
     from stoner import waittab
@@ -218,9 +218,10 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
             return subprocess.CompletedProcess(args, 1, "", "holds text someone is typing, so nothing was sent")
         if case == "timeout":
             raise subprocess.TimeoutExpired(args, 10)
+        partial = case in ("partial", "later_handoff")
         payload = {"surface_id": args[6], "delivery": "queued" if case == "queued" else "delivered",
-                   "submitted": case != "partial"}
-        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "submit warning" if case == "partial" else "")
+                   "submitted": not partial}
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "submit warning" if partial else "")
 
     monkeypatch.setattr(watchdog, "run", command)
     monkeypatch.setattr(watchdog, "subprocess", type("Process", (), {
@@ -266,13 +267,31 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
                         "FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (
                             "cmux-paste", "delivered" if case in ("accepted", "next_message") else "failed")
 
-    if case not in ("accepted", "next_message"):
+    if case == "later_handoff":
+        clock[0] = 110
+        assert not watchdog.check(conn, clock[0], live=live)
+        clock[0] = 120
+        assert [alert.message_id for alert in watchdog.check(conn, clock[0], live=live)] == [mid]
+        clock[0] = 160
+        next_id = send(conn, sid, clock[0])
+        alerts = []
+        for tick in (160, 165, 175, 200, 300, 320):
+            clock[0] = tick
+            alerts.extend(watchdog.check(conn, tick, live=live))
+        (alert,) = alerts
+        assert alert.message_id == next_id and f"#{next_id}" in alert.text and f"#{mid}" not in alert.text
+        assert "미확인" in alert.text
+        assert len(pastes) == 1 and not queue
+        assert watchdog.undelivered(conn, clock[0]) == {sid: [(mid, now), (next_id, 160)]}
+    elif case not in ("accepted", "next_message"):
         with conn:
             store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
-        send(conn, sid, 115)
+        next_id = send(conn, sid, 115)
         clock[0] = 120
         adapters.push(conn, clock[0], {})
         assert watchdog.check(conn, clock[0], live=live)
+        clock[0] = 130
+        assert [alert.message_id for alert in watchdog.check(conn, clock[0], live=live)] == [next_id]
         clock[0] = 300
         assert not watchdog.check(conn, clock[0], live=live)
         assert len(pastes) == 1 and not queue
@@ -292,6 +311,37 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
         assert watchdog.check(conn, now + 10, live=live) == []
         assert not watchdog.undelivered(conn, now + 10)
         assert len(pastes) == 1
+
+
+@pytest.mark.parametrize("transport", ["herdr", "orca", "cmux"])
+def test_codex_watchdog_queue_failure_preserves_non_cmux_fallback(conn, calls, monkeypatch, transport):
+    sid = "codex-worker"
+    pid = os.getpid()
+    with conn:
+        store.insert_session(conn, sid, "codex", None, "terminal", "/tmp", pid, 98)
+        adapters.codex_wait(conn, sid, 99)
+    clock = [100]
+    queued, prompted = [], []
+    monkeypatch.setattr(watchdog.time, "time", lambda: clock[0])
+    monkeypatch.setattr(adapters, "codex_queue", lambda *_: queued.append(clock[0]) or False)
+    monkeypatch.setattr(watchdog, "tty_of", lambda _: None)
+    if transport == "herdr":
+        monkeypatch.setattr(adapters, "herdr_agents", lambda: {sid: {"agent_status": "idle", "pane_id": "pane"}})
+        monkeypatch.setattr(watchdog, "run", lambda args, **_: prompted.append((args[:4], clock[0])) or "OK")
+    elif transport == "orca":
+        calls["orca"] = "TERM"
+    else:
+        calls["surface"] = "CMUX"
+    send(conn, sid, 100)
+    for tick in (105, 110, 120, 160, 320):
+        clock[0] = tick
+        watchdog.check(conn, tick, live=agents.LiveSessions({sid: pid}, {"codex"}))
+    assert queued == [105, 110]
+    assert not calls["paste"]
+    if transport == "herdr":
+        assert prompted == [(["herdr", "agent", "prompt", "pane"], tick) for tick in (105, 110)]
+    elif transport == "orca":
+        assert [terminal for terminal, _ in calls["orca_typed"]] == ["TERM", "TERM"]
 
 
 @pytest.mark.parametrize("delivered", [False, True])

@@ -46,6 +46,8 @@ _EN = {
         "Codex automatic input unavailable: could not confirm prompt state or terminal ownership",
     "Codex 붙여넣기 또는 제출 미확인: 탭에서 확인":
         "Codex paste or submission unconfirmed: inspect the tab",
+    "⚠️ {name}: {ids} · 앞선 Codex 붙여넣기 또는 제출이 미확인이어서 대기 중. 탭에서 확인":
+        "⚠️ {name}: {ids} are waiting because an earlier Codex paste or submission is unconfirmed. Inspect the tab.",
     "herdr 입력": "herdr prompt", "Orca 입력": "Orca input",
     "깨울 수단 없음": "no way to wake",
     "⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}":
@@ -297,10 +299,10 @@ def wake(conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, l
     notice = _notice(conn, s.session_id, ids)
     if surface and adapters.cmux_message(surface, notice):
         tried.append(t("cmux 알림"))
-    if s.agent != "codex" and terminal_on(conn):
-        if surface and cmux_paste(surface, notice):
+    if terminal_on(conn):
+        if surface and s.agent != "codex" and cmux_paste(surface, notice):
             tried.append(t("터미널 입력"))
-        else:
+        elif s.agent != "codex" or not surface:
             info = adapters.herdr_agents().get(s.session_id)
             if info and info.get("agent_status") == "idle" and \
                     run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None:
@@ -445,6 +447,22 @@ def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float, 
                      reply_to=msg_ids[0])
 
 
+def _alert_messages_behind_cmux_write(conn, s: Session, msgs, reserved_ids: set[str], last_reported: float | None,
+                                     now: float, grace: float) -> Alert | None:
+    waiting = [(mid, created) for mid, created in msgs if mid not in reserved_ids
+               and (last_reported is None or created > last_reported) and now - created >= grace]
+    if not waiting:
+        return None
+    new_ids = [mid for mid, _ in waiting]
+    text = t("⚠️ {name}: {ids} · 앞선 Codex 붙여넣기 또는 제출이 미확인이어서 대기 중. 탭에서 확인",
+             name=s.name, ids=" ".join(f"#{mid}" for mid in new_ids))
+    with conn:
+        conn.execute("UPDATE watchdog SET alerted_at = ? WHERE kind = ? AND ref = ?",
+                     (waiting[-1][1], CODEX_CMUX_WRITE, s.session_id))
+        _tell_senders(conn, new_ids, s.session_id, text, now)
+    return Alert(text, new_ids[0])
+
+
 def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), log=lambda *_: None) -> list[Alert]:
     """한 회차. 채널로 보낼 알림 목록 반환 (보낸 세션에 알리는 것은 여기서 함).
     live: agents.live_sessions() 결과 (프로세스 기준 생존 판정). 없으면 판정할 세션이 있을 때만 만듦."""
@@ -488,6 +506,18 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 live = agents.live_sessions()
             ids = store.live_ids(conn, live)
         alive = store.is_live(live, ids, s.agent, sid, s.ended_at, s.pid)
+        w = _watch(conn, "wake", sid)
+        mids = [mid for mid, _ in msgs]
+        reservation = _watch(conn, CODEX_CMUX_WRITE, sid)
+        if reservation:
+            reserved_ids = set(json.loads(reservation[4]))
+            if reserved_ids.isdisjoint(mids):
+                with conn:
+                    conn.execute("DELETE FROM watchdog WHERE kind IN ('wake', ?) AND ref = ?", (CODEX_CMUX_WRITE, sid))
+                reservation = w = None
+            elif alert := _alert_messages_behind_cmux_write(conn, s, msgs, reserved_ids, reservation[3],
+                                                           now, wake_sec + alert_sec):
+                alerts.append(alert)
         approval = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
         if approval:
             prior = _watch(conn, "approval-wait", sid)
@@ -503,13 +533,6 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                     _tell_senders(conn, [m for m, _ in msgs], sid, text, now, managed_approval=managed)
                 alerts.append(Alert(text, msgs[0][0], managed))
             continue
-        w = _watch(conn, "wake", sid)
-        mids = [mid for mid, _ in msgs]
-        reservation = _watch(conn, CODEX_CMUX_WRITE, sid)
-        if reservation and not codex_cmux_write_pending(conn, sid, mids):
-            with conn:
-                conn.execute("DELETE FROM watchdog WHERE kind IN ('wake', ?) AND ref = ?", (CODEX_CMUX_WRITE, sid))
-            reservation = w = None
         if w and w[3] and w[1] >= WAKES:
             if reservation or msgs[-1][1] <= w[3]:
                 continue
