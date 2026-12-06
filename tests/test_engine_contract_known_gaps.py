@@ -108,15 +108,15 @@ def _claim(conn, holder, *, until):
 
 
 def test_the_holder_names_this_process_with_its_start_time():
-    pid, _, _ = ec.fallback_holder().partition(":")
-    assert pid == f"{os.getpid()}@{proc.start_id(os.getpid())}"
+    pid, _, rest = ec.fallback_holder().partition(":")
+    assert pid == str(os.getpid()) and rest.partition("@")[2] == proc.start_id(os.getpid())
     assert ec._holder_alive(ec.fallback_holder())
 
 
 def test_a_reused_pid_does_not_keep_a_dead_claimed_hold(legacy):
     conn, _, _, _ = legacy
     now = time.time()
-    reused = f"{os.getpid()}@{proc.start_id(os.getpid())}0:gone"  # same pid, another process start
+    reused = f"{os.getpid()}:gone@{proc.start_id(os.getpid())}0"  # same pid, another process start
     ledger, _ = _claim(conn, reused, until=now + ec.FALLBACK_LEASE)
     assert ledger.held(QUEUE, now) == set()
     assert conn.execute("SELECT fallback_state FROM engine_receipt").fetchall() == [("void",)]
@@ -125,7 +125,7 @@ def test_a_reused_pid_does_not_keep_a_dead_claimed_hold(legacy):
 def test_a_reused_pid_does_not_keep_a_dead_sending_hold(legacy):
     conn, _, _, _ = legacy
     now = time.time()
-    reused = f"{os.getpid()}@{proc.start_id(os.getpid())}0:gone"
+    reused = f"{os.getpid()}:gone@{proc.start_id(os.getpid())}0"
     ledger, mid = _claim(conn, reused, until=now + ec.FALLBACK_LEASE)
     assert ledger.begin_next(reused, QUEUE, now=now) == ([mid], None)
     assert ledger.held(QUEUE, now) == {mid}  # still held, but recorded as unconfirmed at once
@@ -148,7 +148,90 @@ def test_an_owner_from_an_older_build_is_read_by_pid(legacy):
     assert not ec._holder_alive("2147483646:older")
 
 
+def _alive_cb2c169(owner: str) -> bool:
+    """cb2c169 engine_contract._holder_alive, verbatim: the reader an older worker (or a rollback) runs."""
+    try:
+        pid = int(str(owner).split(":", 1)[0])
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_an_older_reader_sees_a_new_owner_as_alive():
+    """#179 review ③: during an upgrade or after a rollback, cb2c169 must not read a live new owner as dead."""
+    assert _alive_cb2c169(ec.fallback_holder())
+
+
+def test_a_late_success_after_the_lease_is_not_shown_by_hook(legacy, monkeypatch):
+    """#179 review ②: the lease runs out while the sender is still alive and its command then succeeds. Another
+    push and the hook in between must leave the messages to the sender."""
+    conn, calls, _, surfaces = legacy
+    _turn_on(conn, "codex-queue")
+    surfaces["surface"] = "fixture-pane"
+    a = _handoff(conn, QUEUE)
+    hooked = []
+
+    def cmux_running():
+        until = conn.execute("SELECT fallback_until FROM engine_receipt WHERE fallback_state = 'sending'").fetchone()[0]
+        with store.connect() as other:
+            ec.DbLedger(other).held(QUEUE, until)  # an overlapping push at the moment the lease ends
+            hooked.append(hook._deliver_mail(other, QUEUE, until))
+        return "ok"
+
+    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": cmux_running})
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert hooked == [None]
+    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == [(a, "cmux-message")]
+    assert conn.execute("SELECT fallback_state FROM engine_receipt WHERE fallback = 1").fetchall() == [("done",)]
+
+
+def test_the_rust_hook_leaves_a_sending_hold_to_its_route(legacy, monkeypatch, tmp_path):
+    """#179 review ①: the Rust hook (installed in front of Python) must not show what a live sending route announced."""
+    import json
+    import subprocess
+    import sys
+
+    from tests.conftest import native_bin_dir
+    native = native_bin_dir()
+    if native is None:
+        pytest.skip("Rust hook·MCP 바이너리 없음 (stoner install-scanner 또는 STONER_NATIVE_DIR)")
+    conn, calls, _, surfaces = legacy
+    _turn_on(conn, "codex-queue")
+    surfaces["surface"] = "fixture-pane"
+    a = _handoff(conn, QUEUE)
+    outputs = []
+    env = {**os.environ, "STONER_PYTHON": sys.executable}
+    payload = json.dumps({"session_id": QUEUE, "hook_event_name": "PreToolUse", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": "ls"}})
+
+    def rust_hook():
+        r = subprocess.run([str(native / "stoner-hook"), "codex"], input=payload, text=True, capture_output=True,
+                           env=env, timeout=60)
+        outputs.append(r.stdout)
+
+    def cmux_running():
+        rust_hook()
+        return "ok"
+
+    _per_command(monkeypatch, calls, {"/fixture/codex": "not_run", "/fixture/cmux": cmux_running})
+    with conn:
+        adapters.push(conn, time.time(), herdr={})
+    assert a not in outputs[0]
+    assert conn.execute("SELECT message_id, adapter FROM delivery").fetchall() == [(a, "cmux-message")]
+    c = _handoff(conn, QUEUE)  # control: with no hold the same call delivers
+    rust_hook()
+    assert c in outputs[1]
+
+
 def test_unknown_start_time_falls_back_to_the_pid(monkeypatch):
     monkeypatch.setattr(proc, "start_id", lambda pid: None)
     assert ec.fallback_holder().partition(":")[0] == str(os.getpid())
-    assert ec._holder_alive(f"{os.getpid()}@123:x")  # cannot tell → trust the pid, as before
+    assert ec._holder_alive(f"{os.getpid()}:x@123")  # cannot tell → trust the pid, as before

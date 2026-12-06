@@ -570,8 +570,25 @@ fn deliver_mail(tx: &rusqlite::Transaction, session_id: &str, now: f64) -> R<Opt
     if pending.is_empty() {
         return Ok(None);
     }
+    if sending_hold(tx, session_id)? {
+        return Err(Fail::Delegate);
+    }
     mailbox::mark_delivered(tx, &pending, session_id, "hook-inject", now)?;
     Ok(Some(mailbox::render(tx, &pending, text::is_en(Some(tx)))?))
+}
+
+/// L4 legacy 다음 경로가 이 세션에 알리는 중인 점유(sending)가 있는지. 있으면 어느 메시지를 건너뛸지(점유자 생존·
+/// 시작 시각 판정)는 Python(mailbox.claim_pending)이 정함 → 넘김. 표가 없는(옛) DB 도 Python 에 넘김.
+/// 이 확인은 전달 기록과 같은 쓰기 트랜잭션 안에서 함 (점유 전환과 엇갈리지 않게).
+fn sending_hold(tx: &rusqlite::Transaction, session_id: &str) -> R<bool> {
+    tx.query_row(
+        "SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending' LIMIT 1",
+        [session_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|_| Fail::Delegate)
 }
 
 /// hook.py `_report_nudge`: 주간 report 권유를 확인할 때인지. 요일·시각 계산은 Python(nudge.py) 한 곳에서만 하고,
