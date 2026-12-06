@@ -103,6 +103,8 @@ class Posted:
 class UnreadablePosted:
     block: int | None
     block_hash: str | None
+    tx: str | None = None
+    log_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -396,10 +398,54 @@ class Mailbox:
         """조회 범위와 일치하는 로그와 손상된 후보의 블록 정보를 보고."""
         tags = [tag] if isinstance(tag, bytes) else tag
         topic = "0x" + tags[0].hex() if len(tags) == 1 else ["0x" + x.hex() for x in tags]
+        logs = self.rpc.logs(self.address, [POSTED_TOPIC, topic], from_block, to_block)
+        return self._decode_posted(tags, from_block, to_block, logs, unreadable)
+
+    def posted_from_receipts(self, tags: list[bytes], block: int) -> tuple[str, list[Posted]]:
+        """정규 블록의 모든 거래 영수증과 로그 bloom을 확인하여 범위 조회를 복원."""
+        raw = self.rpc.call("eth_getBlockByNumber", [hex(block), False])
+        try:
+            if int(raw["number"], 16) != block or not EVM_HASH.fullmatch(raw["hash"]):
+                raise ValueError
+            block_hash, txs = raw["hash"].lower(), raw["transactions"]
+            if (not isinstance(txs, list) or not all(EVM_HASH.fullmatch(tx) for tx in txs)
+                    or len({tx.lower() for tx in txs}) != len(txs)):
+                raise ValueError
+            logs = []
+            bloom = 0
+            for tx in txs:
+                receipt = self.rpc.call("eth_getTransactionReceipt", [tx])
+                if (receipt["transactionHash"].lower() != tx.lower() or receipt["blockHash"].lower() != block_hash
+                        or int(receipt["blockNumber"], 16) != block or not isinstance(receipt["logs"], list)):
+                    raise ValueError
+                for log in receipt["logs"]:
+                    if (log.get("removed", False) is not False or log["transactionHash"].lower() != tx.lower()
+                            or log["blockHash"].lower() != block_hash
+                            or int(log["blockNumber"], 16) != block or int(log["logIndex"], 16) != len(logs)
+                            or not is_address(log["address"]) or not isinstance(log["topics"], list)
+                            or not all(EVM_HASH.fullmatch(topic) for topic in log["topics"])):
+                        raise ValueError
+                    for value in (log["address"], *log["topics"]):
+                        digest = keccak(bytes.fromhex(value[2:]))
+                        for i in (0, 2, 4):
+                            bloom |= 1 << (int.from_bytes(digest[i:i + 2], "big") & 2047)
+                    logs.append(log)
+            if raw["logsBloom"].lower() != f"0x{bloom:0512x}":
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            raise NetError(f"블록 {block}의 정규 영수증·로그 전체를 확인할 수 없음") from e
+        unreadable: list[UnreadablePosted] = []
+        events = self._decode_posted(tags, block, block, logs, unreadable)
+        if unreadable:
+            raise NetError(f"블록 {block}의 영수증에 손상된 Posted 로그가 있음")
+        return block_hash, events
+
+    def _decode_posted(self, tags: list[bytes], from_block: int, to_block: int, logs: list,
+                       unreadable: list[UnreadablePosted] | None) -> list[Posted]:
         out = []
         want = {"0x" + x.hex() for x in tags}
-        for log in self.rpc.logs(self.address, [POSTED_TOPIC, topic], from_block, to_block):
-            block = block_hint = None
+        for log in logs:
+            block = block_hint = tx_hint = index = None
             try:
                 address = log.get("address")
                 topics = log.get("topics")
@@ -419,19 +465,22 @@ class Mailbox:
                 block_hash = log.get("blockHash")
                 if isinstance(block_hash, str) and EVM_HASH.fullmatch(block_hash):
                     block_hint = block_hash.lower()
+                index = int(log["logIndex"], 16)
+                tx = log["transactionHash"]
+                if isinstance(tx, str) and EVM_HASH.fullmatch(tx):
+                    tx_hint = tx.lower()
                 if (removed is not False or not valid_address or not isinstance(topics, list) or len(topics) != 4
                         or not all(isinstance(t, str) and EVM_HASH.fullmatch(t) for t in topics)):
                     raise ValueError
-                index = int(log["logIndex"], 16)
-                tx, data = log["transactionHash"], log["data"]
-                if index < 0 or block_hint is None or not EVM_HASH.fullmatch(tx) or not data.startswith("0x"):
+                data = log["data"]
+                if index < 0 or block_hint is None or tx_hint is None or not data.startswith("0x"):
                     raise ValueError
                 body_hash, inline, ptr = decode(["bytes32", "bytes", "string"], bytes.fromhex(data[2:]))
-                out.append(Posted(block, tx.lower(), index, bytes.fromhex(topics[1][2:]), int(topics[2], 16),
+                out.append(Posted(block, tx_hint, index, bytes.fromhex(topics[1][2:]), int(topics[2], 16),
                                   bytes.fromhex(topics[3][2:]), body_hash, inline, ptr, block_hint))
             except (AttributeError, DecodingError, KeyError, TypeError, ValueError):
                 if unreadable is not None:
-                    unreadable.append(UnreadablePosted(block, block_hint))
+                    unreadable.append(UnreadablePosted(block, block_hint, tx_hint, index))
         return out
 
 

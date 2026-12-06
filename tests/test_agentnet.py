@@ -1928,13 +1928,20 @@ def test_receive_requires_timestamp_from_logs_canonical_block(monkeypatch):
     canonical_hash = "0x" + "33" * 32
     rpc = SimpleNamespace(block=lambda _: (1, 1000),
                           call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": canonical_hash})
-    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event]))
+    def recover(tags, block):
+        assert block == 1
+        if event.block_hash != canonical_hash:
+            raise NetError("wrong block")
+        return canonical_hash, [event]
+
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event],
+                                                                      posted_from_receipts=recover))
     handled = []
     monkeypatch.setattr(net, "process", lambda *_: handled.append(True) or inbox.NEW)
     assert net.receive(conn, ctx, 1000) == 0
     assert not handled
     assert store.get_setting(conn, "net_cursor", "") == ""
-    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": 1, "count": 1}
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": 1, "through": 1, "count": 1}
 
     event.block_hash = canonical_hash
     assert net.receive(conn, ctx, 1000) == 1
@@ -2019,41 +2026,48 @@ def test_corrupt_registry_response_is_a_retryable_rpc_error(monkeypatch):
             registry.keys_of(1)
 
 
-@pytest.mark.parametrize("wrong_height", [False, True])
-def test_unreadable_log_preserves_cursor_and_recovers_after_restart(monkeypatch, wrong_height):
+@pytest.fixture
+def receive_feed(monkeypatch):
     from types import SimpleNamespace
     from eth_abi import encode
 
-    conn = store.connect()
     address = "0x" + "ab" * 20
     tag = b"t" * 32
     rpc = ch_.Rpc("http://unused.invalid")
-    repaired = False
-    reorg = False
+    feed = SimpleNamespace(address=address, tip=3, finalized=3, reorg_at=99, primary=[], backup=[],
+                           receipts={}, requested=[])
 
     def block_hash(block):
-        return f"0x{block:064x}"
+        return f"0x{(block + 100 if block >= feed.reorg_at else block):064x}"
 
-    def rpc_log(block, msg_id):
+    def posted_log(block, msg_id):
         return {"address": address, "topics": [ch_.POSTED_TOPIC, "0x" + tag.hex(), f"0x{5:064x}", "0x" + msg_id.hex()],
-                "blockNumber": hex(block), "blockHash": block_hash(block), "transactionHash": "0x" + "44" * 32,
+                "blockNumber": hex(block), "blockHash": block_hash(block), "transactionHash": "0x" + msg_id.hex(),
                 "logIndex": "0x0", "data": "0x" + encode(["bytes32", "bytes", "string"],
                                                          [ch_.keccak(msg_id), msg_id, ""]).hex()}
 
-    planned = [rpc_log(2, b"i" * 32), rpc_log(3, b"j" * 32)]
-    queried = []
-
-    def logs(*args):
-        lo, hi = args[-2:]
-        queried.append((lo, hi))
-        damaged = dict(planned[0], data="0x00", blockNumber=hex(3 if wrong_height else 2))
-        current = planned if repaired else [damaged, planned[1]]
-        return [e for e in current if lo <= int(e["blockNumber"], 16) <= hi]
+    def logs(self, address, topics, lo, hi):
+        if self.url == rpc.url:
+            feed.requested.append((lo, hi))
+        source = feed.primary if self.url == rpc.url else feed.backup
+        return [e for e in source if lo <= int(e["blockNumber"], 16) <= hi]
 
     def call(method, params):
+        if method == "eth_getTransactionReceipt":
+            return feed.receipts.get(params[0])
         assert method == "eth_getBlockByNumber"
-        block = 3 if params[0] in ("latest", "finalized") else int(params[0], 16)
-        return {"number": hex(block), "timestamp": hex(1000), "hash": block_hash(4 if reorg and block == 3 else block)}
+        block = (feed.finalized if params[0] == "finalized" else feed.tip
+                 if params[0] in ("latest", "safe") else int(params[0], 16))
+        events = [r for r in feed.canonical if int(r["blockNumber"], 16) == block]
+        bloom = 0
+        for row in events:
+            for value in (row["address"], *row["topics"]):
+                digest = ch_.keccak(bytes.fromhex(value[2:]))
+                for i in range(0, 6, 2):
+                    bloom |= 1 << (int.from_bytes(digest[i:i + 2], "big") % 2048)
+        return {"number": hex(block), "timestamp": hex(1000), "hash": block_hash(block),
+                "transactions": list(dict.fromkeys(row["transactionHash"] for row in events)),
+                "logsBloom": f"0x{bloom:0512x}"}
 
     def process(conn, ctx, ev, now):
         ext = net.ext_of(ev.id.hex(), ev.from_agent)
@@ -2062,28 +2076,136 @@ def test_unreadable_log_preserves_cursor_and_recovers_after_restart(monkeypatch,
         net._record(conn, ext, "sender", ev.id.hex(), inbox.NEW, now)
         return inbox.NEW
 
-    monkeypatch.setattr(rpc, "logs", logs)
+    monkeypatch.setattr(ch_.Rpc, "logs", logs)
     monkeypatch.setattr(rpc, "call", call)
     monkeypatch.setattr(net, "process", process)
+    feed.log = posted_log
+    feed.canonical = [posted_log(2, b"i" * 32), posted_log(3, b"j" * 32)]
+    feed.ctx = SimpleNamespace(rpc=rpc, tag=tag, mailbox=ch_.Mailbox(rpc, address))
+    return feed
+
+
+@pytest.mark.parametrize("wrong_height", [False, True])
+def test_unreadable_log_preserves_cursor_and_recovers_after_restart(receive_feed, wrong_height):
+    feed = receive_feed
+    first, later = feed.canonical
+    feed.primary = [dict(first, data="0x00", blockNumber=hex(3 if wrong_height else 2)), later]
+    conn = store.connect()
     with conn:
         store.set_setting(conn, "net_start_block", "1")
-    ctx = SimpleNamespace(rpc=rpc, tag=tag, mailbox=ch_.Mailbox(rpc, address))
-    assert net.receive(conn, ctx, 1000) == 1  # 다음 정상 로그는 처리
-    assert store.get_setting(conn, "net_cursor", "") == ("" if wrong_height else "1")
+    assert net.receive(conn, feed.ctx, 1000) == 1
+    checkpoint = "" if wrong_height else "1"
+    assert store.get_setting(conn, "net_cursor", "") == checkpoint
     conn.close()
     conn = store.connect()
-    retry_from = 1 if wrong_height else 2
-    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": retry_from, "count": 1}
 
-    repaired = True
-    assert net.receive(conn, ctx, 1000) == 1
-    assert queried == [(1, 3), (retry_from, 3)]
+    # 다음 범위 조회에서는 손상 로그가 사라졌고 해당 거래의 영수증도 아직 없다.
+    feed.primary = [later]
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    quarantine = json.loads(store.get_setting(conn, "net_receive_quarantine", "{}"))
+    assert quarantine["block"] == 2
+    assert int(store.get_setting(conn, "net_cursor", "-1")) < 2
+
+    # The receipt exists but its log list was truncated. The block bloom still covers the missing log.
+    fields = {k: first[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == quarantine
+    assert int(store.get_setting(conn, "net_cursor", "-1")) < 2
+
+    for row in feed.canonical:
+        fields = {k: row[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+        feed.receipts[row["transactionHash"]] = dict(fields, logs=[row])
+    for _ in range(3):
+        net.receive(conn, feed.ctx, 1000)
     assert store.get_setting(conn, "net_cursor", "") == "3"
     assert not store.get_setting(conn, "net_receive_quarantine", "")
-    got = conn.execute("SELECT text FROM inbound WHERE channel = ? ORDER BY text", (inbox.CHANNEL,)).fetchall()
-    assert [row[0] for row in got] == [(b"i" * 32).hex(), (b"j" * 32).hex()]
+    rows = conn.execute("SELECT text FROM inbound WHERE channel = ? ORDER BY text", (inbox.CHANNEL,)).fetchall()
+    assert [row[0] for row in rows] == [(b"i" * 32).hex(), (b"j" * 32).hex()]
 
-    reorg = True
-    with pytest.raises(NetError, match="커서의 블록 해시 변경"):
-        net.receive(conn, ctx, 1000)
-    assert queried == [(1, 3), (retry_from, 3)]
+
+def test_receive_resumes_after_cursor_reorg_without_duplicates(receive_feed):
+    feed = receive_feed
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+        store.set_setting(conn, "net_confirm_tag", "safe")
+    feed.finalized = 1
+    feed.primary = feed.canonical
+    assert net.receive(conn, feed.ctx, 1000) == 2
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+
+    feed.reorg_at = 2
+    feed.tip = 4
+    feed.primary = [feed.log(2, b"i" * 32), feed.log(4, b"k" * 32)]
+    assert net.receive(conn, feed.ctx, 1000) == 1
+    assert feed.requested[-1] == (1, 4)
+    assert store.get_setting(conn, "net_cursor", "") == "4"
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert conn.execute("SELECT COUNT(*) FROM inbound WHERE channel = ?", (inbox.CHANNEL,)).fetchone()[0] == 3
+
+
+def test_receive_warns_on_damaged_backup_but_advances_primary(receive_feed):
+    feed = receive_feed
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+        store.set_setting(conn, "net_rpc_backup", "http://backup.invalid")
+    feed.primary = feed.canonical
+    feed.backup = [dict(feed.canonical[0], data="0x00")]
+    logs = []
+    assert net.receive(conn, feed.ctx, 1000, log=logs.append) == 2
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
+    assert any("보조 RPC" in line and "손상" in line for line in logs)
+
+
+
+def test_quarantine_recovers_from_local_block_receipts(pair, monkeypatch):
+    a, b = pair
+    msg_id = _send(a, b.ref, "영수증으로 복구")
+    a.flush()
+    a.press(f"{inbox.SEND}:{msg_id}")
+    a.flush()
+    real_logs = ch_.Rpc.logs
+    omit = False
+
+    def damaged(rpc, address, topics, lo, hi):
+        if omit:
+            return []
+        return [dict(row, data="0x00") for row in real_logs(rpc, address, topics, lo, hi)]
+
+    monkeypatch.setattr(ch_.Rpc, "logs", damaged)
+    b.flush()
+    assert store.get_setting(b.conn, "net_receive_quarantine", "")
+    assert not b.chan.buttons
+
+    omit = True  # subsequent range queries still omit the log
+    b.flush()
+    assert not store.get_setting(b.conn, "net_receive_quarantine", "")
+    assert "영수증으로 복구" in b.chan.buttons[-1][1]
+
+
+
+def test_quarantine_requires_known_log_even_if_truncation_keeps_bloom(receive_feed):
+    feed = receive_feed
+    first = feed.canonical[0]
+    second = dict(first, logIndex="0x1")
+    feed.canonical = [first, second, feed.canonical[1]]
+    feed.primary = [first, dict(second, data="0x00")]
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+    assert net.receive(conn, feed.ctx, 1000) == 1
+
+    feed.primary = [first]
+    fields = {k: first[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[first])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert store.get_setting(conn, "net_cursor", "") == "1"
+    assert store.get_setting(conn, "net_receive_quarantine", "")
+
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[first, second])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert store.get_setting(conn, "net_cursor", "") == "2"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
