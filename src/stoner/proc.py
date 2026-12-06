@@ -37,7 +37,19 @@ def parent_of(pid: int) -> tuple[int, str] | None:
 def start_id(pid: int) -> str | None:
     """프로세스 시작 시각을 나타내는 문자열 (pid 재사용 구분용, 같은 프로세스면 늘 같은 값). 새 프로세스를 띄우거나
     디스크를 읽지 않음 — 쓰기 트랜잭션 안에서도 부를 수 있음: Linux 는 /proc/<pid>/stat 의 starttime(부팅 뒤 틱),
-    macOS 는 sysctl(KERN_PROC_PID) 의 p_starttime. 프로세스가 없거나 읽을 수 없으면 None."""
+    macOS 는 sysctl(KERN_PROC_PID) 의 p_starttime. 프로세스가 없거나, 끝났는데 회수 전(좀비)이거나, 읽을 수 없으면 None."""
+    found = _probe(pid)
+    return None if found is None or found[1] else found[0]
+
+
+def zombie(pid: int) -> bool:
+    """끝났는데 부모가 아직 회수하지 않은 프로세스(상태 Z·X)인지. kill(pid, 0) 은 이런 pid 도 성공함. 모르면 False."""
+    found = _probe(pid)
+    return bool(found and found[1])
+
+
+def _probe(pid: int) -> tuple[str | None, bool] | None:
+    """(시작 시각, 좀비 여부). 프로세스가 없거나 읽을 수 없으면 None."""
     import os
     import sys
     if pid <= 0:
@@ -47,18 +59,20 @@ def start_id(pid: int) -> str | None:
         try:
             with open(stat, encoding="utf-8", errors="replace") as f:
                 rest = f.read().rpartition(")")[2].split()
-            return rest[19]  # 22번째 필드 starttime (명령 이름 뒤 3번째 필드부터 셈)
+            # 3번째 필드 state, 22번째 필드 starttime (명령 이름 뒤 3번째 필드부터 셈)
+            return rest[19], rest[0] in ("Z", "X", "x")
         except (OSError, IndexError):
             return None
     if sys.platform != "darwin":
         return None
-    return _darwin_start(pid)
+    return _darwin_probe(pid)
 
 
 _LIBC = None
+_SZOMB = 5  # sys/proc.h
 
 
-def _darwin_start(pid: int) -> str | None:
+def _darwin_probe(pid: int) -> tuple[str | None, bool] | None:
     import ctypes
     import ctypes.util
     import struct
@@ -69,13 +83,15 @@ def _darwin_start(pid: int) -> str | None:
         mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
         buf = ctypes.create_string_buffer(1024)  # struct kinfo_proc (648 bytes)
         size = ctypes.c_size_t(len(buf))
-        if _LIBC.sysctl(mib, 4, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or size.value < 16:
+        if _LIBC.sysctl(mib, 4, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or size.value < 40:
             return None  # 없는 pid 는 크기 0 으로 성공함
-        # kinfo_proc.kp_proc(extern_proc) 맨 앞 union 의 p_starttime (struct timeval: 64비트 초 + 32비트 마이크로초)
+        # kinfo_proc.kp_proc(extern_proc): 맨 앞 union 의 p_starttime (struct timeval: 64비트 초 + 32비트 마이크로초),
+        # 두 포인터(p_vmspace·p_sigacts)와 p_flag 뒤 36바이트 자리의 p_stat (SZOMB 이면 좀비)
         sec, usec = struct.unpack_from("qi", buf.raw, 0)
+        stat = buf.raw[36]
     except (OSError, AttributeError, struct.error):
         return None
-    return f"{sec}.{usec:06d}" if sec > 0 else None
+    return (f"{sec}.{usec:06d}" if sec > 0 else None), stat == _SZOMB
 
 
 # 셸 문법(파이프·연결·리다이렉트·치환·글롭 등)이 없는 명령 틀은 셸 없이 실행함

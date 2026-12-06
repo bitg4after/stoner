@@ -235,3 +235,74 @@ def test_unknown_start_time_falls_back_to_the_pid(monkeypatch):
     monkeypatch.setattr(proc, "start_id", lambda pid: None)
     assert ec.fallback_holder().partition(":")[0] == str(os.getpid())
     assert ec._holder_alive(f"{os.getpid()}:x@123")  # cannot tell → trust the pid, as before
+
+
+# ---------- #179 review r2 ----------
+
+def _sending(conn, owner, now):
+    """A `sending` hold of owner whose lease ends at now + 1."""
+    ledger, mid = _claim(conn, owner, until=now + 1)
+    assert ledger.begin_next(owner, QUEUE, now=now) == ([mid], None)
+    return ledger, mid
+
+
+def _state(conn):
+    return conn.execute("SELECT fallback_state FROM engine_receipt").fetchone()[0]
+
+
+def test_a_zombie_sender_counts_as_dead(legacy):
+    """r2 ①: a sender that exited but was not reaped yet (state Z) can no longer report."""
+    import subprocess
+    conn, _, _, _ = legacy
+    child = subprocess.Popen(["/bin/sleep", "0.3"])
+    owner = f"{child.pid}:z@{proc.start_id(child.pid)}"
+    time.sleep(0.8)  # exited, not reaped (no poll/wait yet)
+    try:
+        assert proc.start_id(child.pid) is None
+        now = time.time()
+        ledger, mid = _sending(conn, owner, now)
+        ledger.held(QUEUE, now)  # within the lease
+        assert _state(conn) == "unknown"
+        assert mid in hook._deliver_mail(conn, QUEUE, now)
+    finally:
+        child.wait()
+
+
+def test_a_sender_whose_start_time_cannot_be_read_keeps_the_lease_rule(legacy, monkeypatch):
+    """r2 ①: the recorded start time cannot be compared now → pid only, so the old lease rule applies."""
+    conn, _, _, _ = legacy
+    now = time.time()
+    ledger, mid = _sending(conn, ec.fallback_holder(), now)
+    monkeypatch.setattr(proc, "start_id", lambda pid: None)
+    ledger.held(QUEUE, now)
+    assert _state(conn) == "sending"
+    ledger.held(QUEUE, now + 2)  # past the lease
+    assert _state(conn) == "unknown"
+    assert mid in hook._deliver_mail(conn, QUEUE, now + 2)
+
+
+def test_a_live_sender_is_waited_for_only_up_to_a_cap(legacy):
+    """r2 ①: alive and the same process, but no result long after the lease → unknown, hook delivers."""
+    conn, _, _, _ = legacy
+    now = time.time()
+    ledger, mid = _sending(conn, ec.fallback_holder(), now)
+    ledger.held(QUEUE, now + 2)  # past the lease, within the cap
+    assert _state(conn) == "sending"
+    assert hook._deliver_mail(conn, QUEUE, now + 2) is None
+    late = now + 1 + ec.SENDING_CAP + 1
+    assert mid in hook._deliver_mail(conn, QUEUE, late)
+
+
+def test_the_hook_alerts_the_dispatcher_once_about_a_stalled_sender(legacy):
+    """r2 ②: with only the receiving hook running, a sender past its lease is reported once."""
+    from tests.test_engine_contract_pr170 import _dispatcher, _notices
+    conn, _, _, _ = legacy
+    _dispatcher(conn)
+    now = time.time()
+    _sending(conn, ec.fallback_holder(), now)
+    assert hook._deliver_mail(conn, QUEUE, now) is None
+    assert _notices(conn) == []  # within the lease: nothing to report
+    assert hook._deliver_mail(conn, QUEUE, now + 2) is None
+    assert hook._deliver_mail(conn, QUEUE, now + 3) is None
+    notices = _notices(conn)
+    assert len(notices) == 1 and "pid" in notices[0][0]

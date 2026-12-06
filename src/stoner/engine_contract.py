@@ -198,38 +198,56 @@ def _owner_start(owner: str) -> str:
     return str(owner).partition(":")[2].partition("@")[2]
 
 
-def _holder_alive(owner: str) -> bool:
-    """fallback 점유자("pid:토큰@시작", 이전 빌드는 "pid:토큰")의 프로세스가 살아 있는지. 모양이 다르면 죽은 것으로 봄.
-    시작 시각은 첫 콜론 뒤에 둠: 첫 콜론 앞을 정수 pid 로 읽는 이전 빌드(되돌림·업그레이드 중 작업자)도 같은 pid 를 읽음.
-    시작 시각이 적혀 있으면 지금 그 pid 의 시작 시각과 같아야 함 (pid 가 재사용됐으면 죽은 것). 지금 시작 시각을 읽을 수
-    없으면 pid 만 봄 (이전과 같음)."""
-    pid_text, started = str(owner).split(":", 1)[0], _owner_start(owner)
+def _owner_pid(owner: str) -> int | None:
     try:
-        pid = int(pid_text)
+        pid = int(str(owner).split(":", 1)[0])
     except ValueError:
-        return False
-    if pid <= 0:
-        return False
+        return None
+    return pid if pid > 0 else None
+
+
+def _holder_state(owner: str) -> str:
+    """fallback 점유자("pid:토큰@시작", 이전 빌드는 "pid:토큰")의 프로세스: dead · alive · unverified.
+    시작 시각은 첫 콜론 뒤에 둠: 첫 콜론 앞을 정수 pid 로 읽는 이전 빌드(되돌림·업그레이드 중 작업자)도 같은 pid 를 읽음.
+    - dead: 모양이 다름, pid 가 없음, 끝났는데 회수 전(좀비), 적힌 시작 시각과 지금 시작 시각이 다름(pid 재사용)
+    - alive: pid 가 있고 적힌 시작 시각과 지금 시작 시각이 같음 (같은 프로세스가 확실함)
+    - unverified: pid 는 있으나 시작 시각을 대조할 수 없음 (이전 빌드 점유자, 또는 지금 시작 시각을 못 읽음)"""
+    pid = _owner_pid(owner)
+    if pid is None:
+        return "dead"
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False
+        return "dead"
     except PermissionError:
         pass
-    if not started:
-        return True
-    now_started = proc.start_id(pid)
-    return now_started is None or now_started == started
+    if proc.zombie(pid):
+        return "dead"
+    started = _owner_start(owner)
+    now_started = proc.start_id(pid) if started else None
+    if not started or now_started is None:
+        return "unverified"
+    return "alive" if now_started == started else "dead"
+
+
+def _holder_alive(owner: str) -> bool:
+    """점유자가 죽은 것이 확실하지 않은지 (claimed 점유의 무효화 판정 — lease 와 함께 씀)."""
+    return _holder_state(owner) != "dead"
 
 
 def _sending_live(owner: str | None, until: float | None, now: float) -> bool:
-    """sending 점유를 맡은 호출이 아직 결과를 낼 수 있는지. 시작 시각이 적힌 점유자는 프로세스(pid+시작 시각)가 살아
-    있는 동안 lease 와 무관하게 그렇다고 봄: 명령이 lease 를 넘겨 늦게 성공해도 그 결과가 기록되므로, 그 사이 다른 push 가
-    unknown 으로 바꾸거나 hook 이 같은 메시지를 보여 주면 두 번 알림. 시작 시각이 없는(이전 빌드) 점유자는 pid 재사용을
-    가릴 수 없어 이전처럼 lease 안에서만."""
-    if not owner or not _holder_alive(owner):
+    """sending 점유를 맡은 호출이 아직 결과를 낼 수 있다고 보고 기다릴지.
+    - 같은 프로세스가 확실히 살아 있으면(alive) lease 를 넘겨도 SENDING_CAP 까지: 명령이 lease 를 넘겨 늦게 성공해도 그
+      결과가 기록되므로, 그 사이 다른 push 가 unknown 으로 바꾸거나 hook 이 같은 메시지를 보여 주면 두 번 알림.
+      상한을 넘기면 멈춘 것으로 보고 unknown (hook 전달로 넘김; 그 뒤 늦은 결과는 finish_next 가 그대로 기록).
+    - 확인할 수 없으면(unverified: 이전 빌드 점유자·시작 시각 못 읽음) 이전처럼 lease 안에서만.
+    - 죽었으면(좀비·pid 재사용 포함) 바로 아님."""
+    if not owner or until is None:
         return False
-    return bool(_owner_start(owner)) or (until is not None and until > now)
+    state = _holder_state(owner)
+    if state == "dead":
+        return False
+    return now < until + (SENDING_CAP if state == "alive" else 0)
 
 
 def may_fallback(receipt: Receipt) -> bool:
@@ -578,9 +596,9 @@ class DbLedger(MutableMapping):
             if state == "sending" and owner != holder and not _sending_live(owner, until, now):
                 if self._set_hold(key, "unknown", when="sending", owner=owner):
                     _notify_once(self.conn, key, _fallback_notice(key, session))
-            elif state == "sending" and owner != holder and (until is None or until <= now) and not notified:
-                # lease 를 넘겼지만 맡은 프로세스가 살아 있음: 그 결과를 기다리며 막아 둠. 오래 걸린다고 dispatcher 에 한 번
-                _notify_once(self.conn, key, _fallback_notice(key, session))
+            elif state == "sending" and owner != holder and until <= now and not notified:
+                # lease 를 넘겼지만 맡은 프로세스가 살아 있음: 상한까지 그 결과를 기다리며 막아 둠. dispatcher 에 한 번
+                _notify_once(self.conn, key, _stalled_notice(key, session, owner, until))
             elif state == "unknown" and not notified:  # 미확정이 됐을 때 dispatcher 가 없었으면 지금 (한 번)
                 _notify_once(self.conn, key, _fallback_notice(key, session))
             out |= live
@@ -1352,6 +1370,13 @@ _EN["L4 대체 전송 확인 불가: {session} 의 legacy 다음 경로 전달(�
     "L4 fallback unconfirmed: it is unknown whether the legacy next route accepted the notice for {session} "
     "(request {rid}), so it is not resent. It closes on its own once the mailbox records the delivery (hook delivery "
     "etc.).")
+_EN["L4 대체 전송 지연: {session} 의 legacy 다음 경로(요청 {rid})가 lease 를 넘겨 결과를 기다리는 중입니다 "
+    "(송신 프로세스 pid {pid}). 그 메시지는 다시 보내지 않고 hook 에도 보이지 않습니다. 그 프로세스가 끝나거나 "
+    "{cap} 이 지나면 미확정으로 바꾸고 hook 전달로 넘깁니다. 바로 풀려면 pid {pid} 를 끝내세요."] = (
+    "L4 fallback stalled: the legacy next route for {session} (request {rid}) ran past its lease and its result is "
+    "still awaited (sending process pid {pid}). Its messages are not resent and the hook does not show them. Once "
+    "that process ends or {cap} passes, the request becomes unconfirmed and hook delivery takes over. To release it "
+    "now, end pid {pid}.")
 _EN["L4 전달 거절(M8 enforce): {session} 의 {transport} 경로에 요구 능력 {missing} 이 "
     "없어 보내지 않았습니다 (요청 {rid}). 능력이 있는 세션으로 다시 배정하세요."] = (
     "L4 delivery refused (M8 enforce): the {transport} route of {session} lacks the required {missing}, so nothing "
@@ -1361,6 +1386,9 @@ RETENTION = 14 * 86400  # 끝난 receipt·이벤트·제출 경로 기록을 남
 PRUNE_EVERY = 3600.0
 # fallback 점유 상한(초): 맡은 push 가 끝나면 바로 풀고, 프로세스가 죽으면 바로 무시. 살아 있는데 멈춘 호출만 이 시간 뒤 풀림
 FALLBACK_LEASE = 600.0
+# lease 를 넘긴 sending 점유를, 같은 프로세스가 확실히 살아 있을 때 더 기다리는 시간 (lease 끝 + 이만큼 = 처음부터 lease 의 2배).
+# 정상 cmux·herdr 호출 제한은 10초라 이를 넘기면 멈춘 것으로 보고 unknown → hook 전달로 넘김
+SENDING_CAP = FALLBACK_LEASE
 _pruned_at: dict[str, float] = {}
 
 
@@ -1577,6 +1605,14 @@ def _fallback_notice(key, session: str) -> str:
              "않습니다. hook 전달 등으로 우편함에 기록되면 자동으로 끝납니다.", session=session[:8], rid=key[2])
 
 
+def _stalled_notice(key, session: str, owner: str, until: float) -> str:
+    return t("L4 대체 전송 지연: {session} 의 legacy 다음 경로(요청 {rid})가 lease 를 넘겨 결과를 기다리는 중입니다 "
+             "(송신 프로세스 pid {pid}). 그 메시지는 다시 보내지 않고 hook 에도 보이지 않습니다. 그 프로세스가 끝나거나 "
+             "{cap} 이 지나면 미확정으로 바꾸고 hook 전달로 넘깁니다. 바로 풀려면 pid {pid} 를 끝내세요.",
+             session=session[:8], rid=key[2], pid=_owner_pid(owner) or "?",
+             cap=time.strftime("%m-%d %H:%M", time.localtime(until + SENDING_CAP)))
+
+
 def fallback_holder() -> str:
     """push 한 번을 가리키는 fallback 점유자 ("pid:토큰@시작"). 시작 시각을 읽을 수 없으면 "pid:토큰".
     첫 콜론 앞은 정수 pid 그대로: 이전 빌드의 판독기(되돌림·업그레이드 중)도 살아 있는 점유자로 읽음."""
@@ -1606,13 +1642,17 @@ def finalize_fallback(conn: sqlite3.Connection, holder: str) -> None:
 def sending_messages(conn: sqlite3.Connection, session: str, now: float) -> set[str]:
     """legacy 다음 경로가 지금 알리는 중인 이 세션의 메시지 (sending 점유, 맡은 호출이 아직 결과를 낼 수 있음 —
     _sending_live). hook·MCP 전달은 이 메시지를 건너뜀 (mailbox.claim_pending) — 알림 목록은 sending 전환 때 확정되므로.
-    맡은 호출이 결과를 낼 수 없는 점유는 다음 push 가 unknown 으로 기록하며(held), unknown 은 hook 전달을 막지 않음."""
+    맡은 호출이 결과를 낼 수 없는 점유는 다음 push 가 unknown 으로 기록하며(held), unknown 은 hook 전달을 막지 않음.
+    수신 hook 만 도는 동안에도 멈춘 송신자를 알리도록, lease 를 넘긴 점유를 만나면 dispatcher 에 한 번 (_notify_once —
+    같은 요청의 미확정 알림과 함께 한 번). 부른 쪽 쓰기 트랜잭션 안에서."""
     out: set[str] = set()
-    for owner, until, msgs in conn.execute(
-            "SELECT fallback_owner, fallback_until, messages FROM engine_receipt WHERE session_id = ? "
-            "AND fallback_state = 'sending'", (session,)).fetchall():
+    for a, o, rid, owner, until, msgs, notified in conn.execute(
+            "SELECT adapter, operation, request_id, fallback_owner, fallback_until, messages, notified "
+            "FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending'", (session,)).fetchall():
         if _sending_live(owner, until, now):
             out |= set(_ids(msgs))
+            if until <= now and not notified:
+                _notify_once(conn, (a, o, rid), _stalled_notice((a, o, rid), session, owner, until))
     return out
 
 
