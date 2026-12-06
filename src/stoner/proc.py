@@ -33,6 +33,51 @@ def parent_of(pid: int) -> tuple[int, str] | None:
     except ValueError:
         return None
 
+
+def start_id(pid: int) -> str | None:
+    """프로세스 시작 시각을 나타내는 문자열 (pid 재사용 구분용, 같은 프로세스면 늘 같은 값). 새 프로세스를 띄우거나
+    디스크를 읽지 않음 — 쓰기 트랜잭션 안에서도 부를 수 있음: Linux 는 /proc/<pid>/stat 의 starttime(부팅 뒤 틱),
+    macOS 는 sysctl(KERN_PROC_PID) 의 p_starttime. 프로세스가 없거나 읽을 수 없으면 None."""
+    import os
+    import sys
+    if pid <= 0:
+        return None
+    stat = f"/proc/{pid}/stat"
+    if os.path.exists(stat):
+        try:
+            with open(stat, encoding="utf-8", errors="replace") as f:
+                rest = f.read().rpartition(")")[2].split()
+            return rest[19]  # 22번째 필드 starttime (명령 이름 뒤 3번째 필드부터 셈)
+        except (OSError, IndexError):
+            return None
+    if sys.platform != "darwin":
+        return None
+    return _darwin_start(pid)
+
+
+_LIBC = None
+
+
+def _darwin_start(pid: int) -> str | None:
+    import ctypes
+    import ctypes.util
+    import struct
+    global _LIBC
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        buf = ctypes.create_string_buffer(1024)  # struct kinfo_proc (648 bytes)
+        size = ctypes.c_size_t(len(buf))
+        if _LIBC.sysctl(mib, 4, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or size.value < 16:
+            return None  # 없는 pid 는 크기 0 으로 성공함
+        # kinfo_proc.kp_proc(extern_proc) 맨 앞 union 의 p_starttime (struct timeval: 64비트 초 + 32비트 마이크로초)
+        sec, usec = struct.unpack_from("qi", buf.raw, 0)
+    except (OSError, AttributeError, struct.error):
+        return None
+    return f"{sec}.{usec:06d}" if sec > 0 else None
+
+
 # 셸 문법(파이프·연결·리다이렉트·치환·글롭 등)이 없는 명령 틀은 셸 없이 실행함
 SHELL_SYNTAX = re.compile(r"[|&;<>()$`*?~#\n\\]")
 

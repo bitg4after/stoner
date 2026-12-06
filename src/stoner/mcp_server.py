@@ -94,7 +94,7 @@ def call(name: str, args: dict) -> str:
                     store.insert_session(conn, sid, "codex", None, [], os.getcwd(), None, now)  # hook 이 남겼을 기록
                 if store.claim_codex_launch(conn, launch, sid, os.getcwd(), now):
                     # hook 이 했을 전달을 여기서: 밀린 메시지를 전달 처리해야 inbox 에 보임
-                    mailbox.mark_delivered(conn, [m.id for m in mailbox.pending_for(conn, sid, now)], sid, "mcp-claim", now)
+                    mailbox.claim_pending(conn, sid, now, "mcp-claim")
         routine = name == "routine"
         if routine:
             name, args = _routine_operation(conn, args)

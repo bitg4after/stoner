@@ -167,10 +167,9 @@ def _may_have_mail(conn, session_id: str, now: float) -> bool:
 
 def _deliver_mail(conn, session_id: str, now: float) -> str | None:
     from stoner import mailbox
-    pending = mailbox.pending_for(conn, session_id, now)
+    pending = mailbox.claim_pending(conn, session_id, now, "hook-inject")
     if not pending:
         return None
-    mailbox.mark_delivered(conn, [m.id for m in pending], session_id, "hook-inject", now)
     return mailbox.render(pending, conn)
 
 
