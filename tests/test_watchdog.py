@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import time
 from contextlib import closing
+from threading import Event, Thread
 
 import pytest
 
@@ -151,7 +152,8 @@ def test_busy_session_is_not_judged(conn, calls, monkeypatch):
     "accepted", "draft", "dialog", "approval", "busy", "no_composer", "prompt_race", "disabled",
     "unsupported", "unknown", "screen_unavailable", "wrong_state_surface", "stale_pid", "foreground_unknown",
     "background", "other_uid", "owner_changed", "paste_failed",
-    "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "next_message", "later_handoff",
+    "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "contended_timeout",
+    "next_message", "later_handoff",
 ])
 def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, case):
     from stoner import waittab
@@ -213,13 +215,35 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
                            "state": state, "terminal": True, "agent": True,
                            "blocks_typing": state == "draft"})
 
+    def hold_write_lock():
+        with closing(sqlite3.connect(store.db_path(), timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            lock_acquired.set()
+            if updating.wait(2):
+                time.sleep(0.25)
+
+    if case == "contended_timeout":
+        health.record_wake(conn, "earlier", "codex", ["codex-queue"], "delivered", None, 1, source="fixture")
+        health.record_wake(conn, "success", "codex", ["codex-queue"], "delivered", None, 90, source="fixture")
+        lock_acquired, updating = Event(), Event()
+        writer = Thread(target=hold_write_lock)
+
+        def trace(statement):
+            if statement.startswith("UPDATE watchdog SET attempts"):
+                updating.set()
+
+        conn.set_trace_callback(trace)
+
     def paste(args, **_):
         assert args[:6] == ["fake-cmux", "--json", "--id-format", "uuids", "paste", "--surface"]
         assert args[6] == "VERIFIED" and args[7:9] == ["--submit", "--"]
         pastes.append((clock[0], args[-1]))
         if case == "draft_race" and clock[0] <= 110:
             return subprocess.CompletedProcess(args, 1, "", "holds text someone is typing, so nothing was sent")
-        if case == "timeout":
+        if case == "contended_timeout":
+            writer.start()
+            assert lock_acquired.wait(2), "SQLite writer did not acquire the lock after paste reservation"
+        if case in ("timeout", "contended_timeout"):
             raise subprocess.TimeoutExpired(args, 10)
         if case == "paste_failed":
             raise OSError("cmux disappeared")
@@ -246,6 +270,23 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
     assert watchdog.check(conn, clock[0], live=live) == []
     assert not legacy_pastes
     assert watchdog.undelivered(conn, clock[0])
+    if case == "contended_timeout":
+        conn.set_trace_callback(None)
+        writer.join(timeout=2)
+        assert not writer.is_alive()
+        assert watchdog.codex_cmux_write_pending(conn, sid, [mid])
+        assert [alert.message_id for alert in watchdog.check(conn, 120, live=live)] == [mid]
+        assert not watchdog.check(conn, 135, live=live)
+        assert len(pastes) == 1 and not queue
+        wake_health = health.build(conn, 50, 200, "fixture", 135)["wake"]
+        assert wake_health["coverage"] == "full"
+        assert (wake_health["failed"], wake_health["attempts"], wake_health["failure_rate"]) == (1, 2, 0.5)
+        assert wake_health["failed_by_engine"] == {"codex": {"paste_timeout": 1}}
+        ids = conn.execute("SELECT json_extract(payload, '$.id') FROM event_log WHERE kind = ? "
+                           "AND json_extract(payload, '$.session') = ?", (health.WAKE_ATTEMPT, sid)).fetchall()
+        assert ids == [(f"{sid}@105.0",)]
+        return
+
     wake_health = health.build(conn, 0, 200, "fixture", 110)["wake"]
     if case in ("approval", "busy", "no_composer", "prompt_race", "unsupported", "unknown", "screen_unavailable",
                 "wrong_state_surface", "stale_pid", "foreground_unknown", "background", "other_uid",

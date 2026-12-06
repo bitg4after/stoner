@@ -618,9 +618,6 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 }[cmux_outcome])]
                 if cmux_outcome == "unavailable" and "cmux-paste" not in transports:
                     _record_deferred(conn, s, mids[0], transports, code, now)
-                elif cmux_outcome != "uncertain" or code:
-                    health.record_wake(conn, sid, s.agent, transports, "failed" if code else "delivered",
-                                       code, now, source="watchdog", event_id=f"{sid}@{now!r}")
             else:
                 done = wake(conn, s, mids, alive, locate=locate if s.agent != "codex" or surf else lambda _: None,
                             now=now)
@@ -633,6 +630,11 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             with conn:
                 conn.execute("UPDATE watchdog SET attempts = ?, attempt_at = ?, tried = ? WHERE kind = 'wake' AND ref = ?",
                              (attempts, now, tried, sid))
+                # A paste may already have happened. Save its result with the required watchdog write,
+                # using the writer lock already held by the update above.
+                if "cmux-paste" in transports:
+                    health.record_wake(conn, sid, s.agent, transports, "failed" if code else "delivered",
+                                       code, now, source="watchdog", event_id=f"{sid}@{now!r}")
             if cmux_outcome:
                 log(t("watchdog: {sid} Codex cmux → {tried}", sid=sid[:8], tried=", ".join(done)))
             else:
