@@ -61,6 +61,7 @@ _EN = {
     "cmux 에서 찾을 수 없음": "not found in cmux",
     "herdr 입력 실패 → 대기": "herdr input failed → waiting",
     "codex queue 로 전달": "delivered via codex queue",
+    "쉬는 Codex → 감시기가 cmux 탭 깨우기": "idle Codex → watchdog will wake the cmux tab",
     "전달 확인 대기 → 다음 차례에 맞춰 봄": "delivery unconfirmed → reconciled next round",
 }
 t = i18n.translator(_EN)
@@ -636,6 +637,15 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
         agents_of[sid] = agent
         route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
         if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
+            from stoner import watchdog
+            # Queue acceptance does not start a turn in every interactive Codex tab.
+            # Leave direct mail pending so the listener's watchdog can wake that tab.
+            if ("codex-queue" not in contract
+                    and all(m.to_type == "session" and m.created_at > now - watchdog.WINDOW for m in pending)
+                    and not mailbox.is_dispatcher(conn, sid) and watchdog.terminal_on(conn)
+                    and watchdog.codex_cmux_surface(conn, sid, pid)):
+                results.append((sid, t("쉬는 Codex → 감시기가 cmux 탭 깨우기")))
+                continue
             via = "legacy"
             if "codex-queue" in contract:
                 via, pending = through("codex-queue", sid, pending,

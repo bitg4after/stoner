@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from stoner import adapters, agents, hook, ingress, mailbox, store, watchdog
+from stoner import adapters, agents, health, hook, ingress, mailbox, store, watchdog
 
 
 @pytest.fixture
@@ -140,6 +140,69 @@ def test_busy_session_is_not_judged(conn, calls, monkeypatch):
     calls["screen"] = "❯ "
     check(conn, 301.0)
     assert len(calls["cmux"]) == 1
+
+
+@pytest.mark.parametrize("case", ["accepted", "draft", "approval", "busy", "no_composer", "prompt_race", "disabled"])
+def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, case):
+    from stoner import waittab
+
+    now = 100.0
+    sid = "codex-worker"
+    with conn:
+        store.insert_session(conn, sid, "codex", None, "cmux", "/tmp", os.getpid(), now - 2)
+        adapters.codex_wait(conn, sid, now - 1)
+    monkeypatch.setattr(watchdog, "tty_of", lambda _: "ttys001")
+    monkeypatch.setattr(watchdog, "cmux_surfaces", lambda: [{"id": "VERIFIED", "tty": "ttys001"}])
+    monkeypatch.setattr(watchdog.time, "time", lambda: now + 5)
+    queue, pastes = [], []
+    monkeypatch.setattr(adapters, "codex_queue", lambda *args: queue.append(args) or True)
+    calls["screen"] = {
+        "busy": "› Give Codex a task\n  esc to interrupt",
+        "no_composer": "shell $",
+    }.get(case, "› Give Codex a task\n  ? for shortcuts")
+    if case == "approval":
+        waittab.mark(conn, sid, "permission", now, move=False)
+    if case == "disabled":
+        with conn:
+            store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
+    if case == "prompt_race":
+        def screen(_):
+            with conn:
+                adapters.stop_waiter(conn, sid)
+            return calls["screen"]
+
+        monkeypatch.setattr(watchdog, "screen", screen)
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda *args: pastes.append(args) or case == "accepted")
+    mid = send(conn, sid, now)
+    live = agents.LiveSessions({sid: os.getpid()}, {"codex"})
+
+    adapters.push(conn, now, {})
+    if case == "disabled":
+        assert len(queue) == 1 and not pastes
+        assert not watchdog.undelivered(conn, now)
+        return
+    assert not queue
+    assert watchdog.undelivered(conn, now) == {sid: [(mid, now)]}
+    assert watchdog.check(conn, now + 5, live=live) == []
+    assert not queue and not calls["cmux"]
+    assert watchdog.undelivered(conn, now + 5)
+    if case in ("approval", "busy", "no_composer", "prompt_race"):
+        assert not pastes
+        return
+
+    assert len(pastes) == 1 and pastes[0][0] == "VERIFIED"
+    assert "stoner inbox" in pastes[0][1] and "일해 줘" not in pastes[0][1]
+    assert conn.execute("SELECT json_extract(payload, '$.transport'), json_extract(payload, '$.outcome') "
+                        "FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (
+                            "cmux-paste", "delivered" if case == "accepted" else "failed")
+
+    if case == "accepted":
+        output = hook.handle("codex", {"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": "/tmp"},
+                             now + 6)
+        assert mid in output
+        assert watchdog.check(conn, now + 10, live=live) == []
+        assert not watchdog.undelivered(conn, now + 10)
+        assert len(pastes) == 1
 
 
 @pytest.mark.parametrize("delivered", [False, True])
