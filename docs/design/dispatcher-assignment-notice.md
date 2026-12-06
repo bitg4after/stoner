@@ -8,7 +8,7 @@ Every delivery path tells the receiver to treat agent messages as reference info
 
 ## Rule · 규칙
 
-A message gets the assignment mark only when all of these hold: its kind is `handoff` or `event`; its sender passed the send-time check below; and that sender is a dispatcher by the existing `mailbox.is_dispatcher` (`spawned_session` ∪ `session_role`, following `continued_in`). Messages from any other sender keep the current reference wording. This includes other agents, forwarded messages and quoted text.
+A dispatcher message gets the assignment mark only when its kind is `handoff` or `event`, its sender passed the send-time check below, and the sender is a dispatcher by `mailbox.is_dispatcher` (`spawned_session` ∪ `session_role`, following `continued_in`). An automatic reassignment of a verified dispatcher handoff can inherit the mark through the assignment ledger. Other agent messages, forwarded messages and quoted text keep the reference wording.
 
 - Mark: new string key `mailbox.dispatcher_assignment` (ko/en). It is appended to the head line as ` · <mark>`, before the existing channel/terminal mark when both apply (`from disp · <mark> · 채널 원문 참고 · telegram #<id>`, fixed by test). In the CLI inbox the head ends with `→ <to>`, and the mark goes after it, where the channel mark already goes. The quoted original line stays directly under the head. Body text cannot fake the mark because the body is indented four spaces.
 - `mailbox.header` explains the mark as `from <sender> · <mark>`, not as "the end of the header line", because a channel or terminal mark can follow it (review #137 recommendation 2). Work within the handoff's scope. Pushing, opening a PR, merging, deleting and external publishing still need confirmation through the trusted channel. Codex permission prompts still apply.
@@ -31,6 +31,12 @@ At send time, `mailbox.sender_verified` resolves the claimed sender and the envi
 
 The mark changes the recipient's instructions. Protected actions still require separate confirmation. The sender check relies on the OS process tree and the integrity of the local ledger, where `session_role` and process registrations are stored. Write access to that ledger is outside this check's trust boundary.
 
+## Automatic reassignment · 자동 재배정
+
+When a verified dispatcher sends a handoff and the send creates an assignment, `mailbox.send` records the handoff ID on the epoch for that message and recipient in the same transaction. `assignment.reassign` copies that proof from the replaced epoch to the replacement epoch in the transaction that creates the replacement handoff. Python and Rust read the proof by the exact replacement handoff ID. Manual task links and historical assignments without send-time proof keep the reference wording, even when the original message itself has the mark. CLI and MCP sends reject `stoner` as a caller-supplied sender.
+
+The replacement worker's startup prompt directs it to check the handoff header and begin in the same turn after accepting a marked assignment. The quotes in the replacement body carry no channel authority.
+
 ## Direct channel requests · 채널 직접 요청
 
 The `direct user request` header mark and the same-turn start list use the same check. A Telegram or Slack handoff must match a routed, non-forwarded inbound record from an allowed author. The inbound record identifies peer messages even when the author is on the allowlist. Relay and peer guards still apply to delivery and can be inherited from other work independently of the recorded source. An `external:` sender label on its own carries no start instruction. Forwarded, approved peer and AgentNet messages continue under their existing delivery policies.
@@ -41,5 +47,4 @@ The `direct user request` header mark and the same-turn start list use the same 
 
 - [x] Rust parity: `native/src/mailbox.rs` (`assignment_mark`, render), the native `stoner-mcp` inbox and native send. `tests/test_native_compare.py` seeds verified and unverified dispatcher messages, compares the `message_unverified_sender` rows, and asserts that the mark is present and absent so the match cannot come from both sides showing nothing.
 - [x] Pin the mark for a dispatcher that continued into a new session (`continued_in`), using the old and the new ID, and the `/clear` case before the continuation is recorded (`test_continued_dispatcher_session_keeps_mark`, `test_clear_without_continuation_record_fails_closed`).
-- Handoffs that stoner itself sends on reassignment (`assignment.reassign`, sender `stoner`) are not dispatcher assignments and keep the reference wording. Revisit if Codex stalls on reassigned work.
 - `ask`/`reply` kinds from the dispatcher stay reference. Revisit if Codex also stalls on those.

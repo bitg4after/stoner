@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import proc, shared, store
+from stoner import assignment, mailbox, proc, shared, store, tasks
 
 PY = sys.executable
 
@@ -599,6 +599,61 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     mark = "dispatcher assignment" if lang == "en" else "dispatcher 작업 배정"
     assert f"#m-zev [event] from zz · {mark}" in injected
     assert "#m-fake [handoff/submitted] from zz\\n" in injected
+
+
+def test_automatic_reassignment_notice_same_in_native_hook_mcp_and_cli(native_dir, tmp_path):
+    (tmp_path / "home").mkdir()
+    now = time.time()
+    ids = {}
+
+    def fill(conn):
+        store.set_setting(conn, "lang", "en")
+        store.set_setting(conn, "report_nudge_next_at", str(int(now) + 3600))
+        store.insert_session(conn, "replacement", "codex", None, [], str(tmp_path), None, now - 5)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
+        for key, verified in (("verified", True), ("unverified", False), ("legacy", None), ("manual", True)):
+            refs = ["context-only"] if key == "manual" else []
+            orig = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                                subject=key, body="Prior scope", now=now - 3, sender_verified=verified, refs=refs)
+            if key == "manual":
+                tid = tasks.add(conn, key, now - 2, handoff_id=orig)
+            else:
+                tid = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (orig,)).fetchone()[0]
+            _, ids[key] = assignment.reassign(conn, tid, 1, "replacement", now - 1)
+    seed_db(tmp_path / "db.sqlite", fill)
+    env = base_env(tmp_path, STONER_NO_REPORT_NUDGE="1")
+
+    def run(cmd, stdin="", *, check=True, **settings):
+        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=tmp_path,
+                              env={**env, **settings}, check=check, timeout=30)
+
+    event = json.dumps({"session_id": "replacement", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)})
+    hook = run([str(native_dir / "stoner-hook"), "codex"], event, STONER_PYTHON="/missing-python").stdout
+    context = json.loads(hook)["hookSpecificOutput"]["additionalContext"]
+    inbox = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "inbox", "arguments": {"session": "replacement"}}}
+    outputs = []
+    mcp_commands = ([PY, "-m", "stoner.entry", "mcp"], [str(native_dir / "stoner-mcp")])
+    for cmd in mcp_commands:
+        raw = run(cmd, json.dumps(inbox) + "\n", STONER_PYTHON="/missing-python").stdout
+        outputs.append(json.loads(raw)["result"]["content"][0]["text"])
+    assert outputs[0] == outputs[1]
+    cli = run([PY, "-m", "stoner.entry", "inbox", "--session", "replacement"]).stdout
+    for result in (context, *outputs, cli):
+        for label, mid in ids.items():
+            head = next(line for line in result.splitlines() if line.lstrip("- ").startswith(f"#{mid} "))
+            assert (" · dispatcher assignment" in head) == (label == "verified")
+            assert (f"start: #{mid} " in result) == (label == "verified")
+    spoof = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "send", "arguments": {"session": "stoner", "kind": "handoff",
+                                                      "to": "session:replacement", "body": "Imitation"}}}
+    for cmd in mcp_commands:
+        raw = run(cmd, json.dumps(spoof) + "\n").stdout
+        result = json.loads(raw)["result"]
+        assert result["isError"] and "reserved for internal messages" in result["content"][0]["text"]
+    cli = run([PY, "-m", "stoner.entry", "send", "Imitation", "--from", "stoner", "--kind", "handoff",
+               "--to", "session:replacement"], check=False)
+    assert cli.returncode and "reserved for internal messages" in cli.stderr
 
 
 @pytest.mark.parametrize("term", [

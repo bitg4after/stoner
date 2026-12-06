@@ -691,6 +691,14 @@ def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: flo
     if before and store.resolve_session(conn, before) != target:
         tasks._owner_changed(conn, task_id, before, target, now)  # M6 reassignments
     sync(conn, task_id, now, handoff_id=hid, reason=why)
+    # Carry the proof from the exact replaced epoch. Mailbox display marks and manual links do not create proof.
+    origin = conn.execute(
+        "SELECT verified_dispatcher_handoff_id FROM assignment WHERE task_id = ? AND epoch = ?", (task_id, expected_epoch),
+    ).fetchone()
+    if origin and origin[0]:
+        conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "
+                     "WHERE task_id = ? AND epoch = ? AND session_id = ? AND handoff_id = ?",
+                     (origin[0], task_id, epoch, target, hid))
     return latest(conn, task_id)[0], hid
 
 

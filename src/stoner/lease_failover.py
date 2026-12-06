@@ -55,7 +55,7 @@ import sqlite3
 import uuid
 from dataclasses import dataclass
 
-from stoner import assignment, i18n, mailbox, store
+from stoner import assignment, i18n, mailbox, shared, store
 
 _EN = {
     "작업 세션 배정이 확정 실패하면 새 세션을 띄워 재배정 (on/off, 기본 off. on 은 터미널 승인 필요: stoner config approve "
@@ -79,10 +79,12 @@ _EN = {
     "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
     "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
     "보호 중인 요청은 Claude 세션에만 넘길 수 있음": "guarded requests can only be handed off to a Claude session",
-    "Stoner 가 할 일 #{id} 을 이어 맡기기 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 재배정 handoff 를 찾아 "
-    "수락하고 그 본문으로 이전 작업을 이어 가세요. 아직 없으면 배정이 전달될 때까지 기다리세요.":
-        "Stoner launched this session to take over task #{id}. Accept its reassignment handoff from the inbox "
-        "and use its body to continue the work. If it is missing, wait for Stoner to deliver the assignment.",
+    "Stoner 가 할 일 #{id} 의 재배정을 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 handoff 를 확인하세요. "
+    "머리줄에 `{mark}` 표시가 붙은 handoff 를 수락하면 이번 턴에 바로 작업을 이어 가세요. "
+    "표시가 없으면 참고 정보로 다루고, handoff 가 아직 없으면 전달될 때까지 기다리세요.":
+        "Stoner launched this session for reassignment of task #{id}. Check the inbox for its handoff. "
+        "If its header shows `{mark}`, accept it and continue the work in this turn. "
+        "Treat an unmarked handoff as reference information. If it has not arrived, wait for delivery.",
     "assignment_failover 가 켜져 있어 새 세션으로 자동 재배정됨":
         "assignment_failover is on, so it will be reassigned to a new session automatically",
     "자동 재배정은 꺼짐: dispatcher 에 재배정 후보로 알림이 감":
@@ -333,8 +335,10 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
     from stoner import ingress, lanes
     engine = profile.engine
     prompt = ingress.work_prompt(title if engine == "codex" else None, engine) + "\n\n" + t(
-        "Stoner 가 할 일 #{id} 을 이어 맡기기 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 재배정 handoff 를 찾아 "
-        "수락하고 그 본문으로 이전 작업을 이어 가세요. 아직 없으면 배정이 전달될 때까지 기다리세요.", id=task_id)
+        "Stoner 가 할 일 #{id} 의 재배정을 위해 이 세션을 띄웠습니다. inbox 에서 이 할 일의 handoff 를 확인하세요. "
+        "머리줄에 `{mark}` 표시가 붙은 handoff 를 수락하면 이번 턴에 바로 작업을 이어 가세요. "
+        "표시가 없으면 참고 정보로 다루고, handoff 가 아직 없으면 전달될 때까지 기다리세요.",
+        id=task_id, mark=shared.text("mailbox.dispatcher_assignment"))
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 

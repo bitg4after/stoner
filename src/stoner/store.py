@@ -584,6 +584,7 @@ CREATE TABLE IF NOT EXISTS assignment (
     lease_until_active_tick REAL,
     ended_at        REAL,
     reason          TEXT,
+    verified_dispatcher_handoff_id TEXT,
     PRIMARY KEY (task_id, epoch)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
@@ -751,7 +752,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("memo", "origin", "TEXT"),
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
               ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''"),
-              ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0")]
+              ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0"),
+              # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
+              ("assignment", "verified_dispatcher_handoff_id", "TEXT")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
