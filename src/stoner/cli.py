@@ -1733,7 +1733,8 @@ def main() -> None:
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
     from stoner import features
-    if gate := features.gate_command(args.command, report=getattr(args, "report", None)):
+    if gate := features.gate_command(args.command, report=getattr(args, "report", None),
+                                     uninstall=bool(getattr(args, "uninstall", False))):
         print(gate, file=sys.stderr)  # 꺼진 확장: 조용히 실패하지 않고 켜는 법 한 줄
         raise SystemExit(2)
     if hasattr(args, "root") and not args.root:

@@ -308,3 +308,164 @@ def test_cli_setup_preset_flag_and_skips_prod_branch(setup_env, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda *a: "")
     _run_cli(monkeypatch, "setup", "--preset", "minimal", "--root", str(setup_env["work"]))
     assert seen["preset"] == "minimal" and "prod" not in seen
+
+
+# --- PR #182 리뷰 1차 -------------------------------------------------------------------------
+
+def test_snapshot_leaves_out_secret_settings_and_secret_looking_values():
+    conn = _conn()
+    with conn:
+        store.set_setting(conn, "slack_webhook", "https://hooks.slack.com/services/T000/B000/XXXXSECRET")
+        store.set_setting(conn, "summarizer", "claude -p")
+        store.set_setting(conn, "dispatcher_command", "run --token ghp_" + "a" * 36)
+    path = features.snapshot(conn)
+    text = path.read_text()
+    saved = json.loads(text)
+    assert "XXXXSECRET" not in text and "ghp_" not in text
+    assert saved["settings"]["summarizer"] == "claude -p"
+    assert {"slack_webhook", "dispatcher_command"} <= set(saved["omitted"])
+
+
+def test_snapshot_is_taken_before_setup_writes_root_or_progress(setup_env):
+    from stoner import setup
+    old = setup_env["tmp"] / "old-root"
+    (old / "r" / ".git").mkdir(parents=True)
+    conn = _conn()
+    with conn:
+        store.set_setting(conn, "root", str(old))
+    conn.close()
+    setup.setup(str(setup_env["work"]), False, False, preset="minimal")
+    saved = json.loads(sorted(features.snapshot_dir().glob("*.json"))[0].read_text())["settings"]
+    assert saved["root"] == str(old)
+    assert features.PROGRESS_KEY not in saved and features.PRESET_KEY not in saved
+
+
+def _tool_names(reply):
+    return {t["name"] for t in reply["result"]["tools"]}
+
+
+def test_python_mcp_lists_only_enabled_tools():
+    from stoner import mcp_server
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    assert {"goal", "report", "search"} <= _tool_names(mcp_server.handle(req))
+    conn = _conn()
+    with conn:
+        features.apply_preset(conn, "minimal")
+    names = _tool_names(mcp_server.handle(req))
+    assert not {"goal", "report", "search"} & names and {"send", "inbox", "ack", "status"} <= names
+    with conn:
+        features.enable(conn, "report")
+    assert "report" in _tool_names(mcp_server.handle(req))
+
+
+def test_tool_feature_map_matches_shared_manifest():
+    from stoner import shared
+    assert shared.feature_tools() == {t: f.name for f in features.FEATURES.values() for t in f.mcp_tools}
+    assert set(shared.feature_tools()) <= {t["name"] for t in shared.mcp_tools()}
+
+
+def test_rust_mcp_lists_only_enabled_tools(native_dir, tmp_path):
+    import subprocess
+    from tests.test_native_compare import base_env, seed_db
+    (tmp_path / "home").mkdir()
+    seed_db(tmp_path / "db.sqlite", lambda c: features.apply_preset(c, "minimal"))
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
+
+    def names():
+        r = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(reqs[0]) + "\n", capture_output=True,
+                           text=True, env=base_env(tmp_path), timeout=30)
+        return _tool_names(json.loads(r.stdout.splitlines()[0]))
+    assert not {"goal", "report", "search"} & names() and "send" in names()
+    seed_db(tmp_path / "db.sqlite", lambda c: features.enable(c, "search"))
+    assert "search" in names() and "goal" not in names()
+
+
+def test_agentnet_button_refused_while_off_and_held_item_kept():
+    from stoner import ingress
+    from stoner.agentnet import inbox
+    from stoner.channels import Inbound
+    conn = _conn()
+    e1 = "ab" * 32
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "111")
+        store.set_setting(conn, "telegram_chat", "55")
+        conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, author_name, text, status, "
+                     "received_at, reaction) VALUES ('net', ?, '', 'r/5', 'r/5', 'x', 'held', 0, '55:2')", (f"{e1}.5",))
+        features.apply_preset(conn, "minimal")
+    data = f"{inbox.APPROVE}:{inbox.button_key(e1)}"
+    m = Inbound("telegram", "cb:1", "55", "111", "me", data, "55:2", False, True, callback_id="1")
+    done = ingress.ingest(conn, [m], "1", "telegram", 100.0)
+    assert "stoner feature enable agentnet" in (done[0][1].callback or "")
+    assert conn.execute("SELECT status FROM inbound WHERE channel = 'net'").fetchone()[0] == "held"
+    assert conn.execute("SELECT count(*) FROM message WHERE sender = 'external:net'").fetchone()[0] == 0
+
+
+def test_concurrent_enables_both_survive(tmp_path):
+    import threading
+    import time as _time
+    conn = _conn()
+    with conn:
+        features.apply_preset(conn, "minimal")
+    conn.close()
+    real = features.enabled_names
+    first = threading.Event()
+
+    def slow(c):
+        names = real(c)
+        if threading.current_thread().name == "a":
+            first.set()
+            _time.sleep(0.4)  # 읽은 뒤 쓰기 전 — 다른 쪽이 끼어들 틈
+        return names
+    features.enabled_names = slow
+    try:
+        def run(name):
+            c = store.connect()
+            try:
+                with c:
+                    features.enable(c, name)
+            finally:
+                c.close()
+        a = threading.Thread(target=run, args=("search",), name="a")
+        a.start()
+        first.wait(2)
+        b = threading.Thread(target=run, args=("goals",), name="b")
+        b.start()
+        a.join(5)
+        b.join(5)
+    finally:
+        features.enabled_names = real
+    assert set(features.enabled_names(_conn())) == {"search", "goals"}
+
+
+def test_report_off_still_allows_removing_existing_schedule():
+    conn = _conn()
+    with conn:
+        features.apply_preset(conn, "minimal")
+    conn.close()
+    assert features.gate_command("install-schedule", report="weekly", uninstall=True) is None
+    assert features.gate_command("install-schedule", report="weekly") is not None
+
+
+def test_cli_uninstall_report_schedule_reaches_uninstall(monkeypatch):
+    seen = []
+    monkeypatch.setattr(install, "install_report_schedule", lambda *a, **k: seen.append(a))
+    conn = _conn()
+    with conn:
+        features.apply_preset(conn, "minimal")
+    conn.close()
+    _run_cli(monkeypatch, "install-schedule", "--report", "weekly", "--uninstall", "--dry-run")
+    assert seen
+
+
+def test_weekly_report_nudge_is_silent_while_report_off(monkeypatch):
+    from datetime import datetime
+    from stoner import nudge
+    monday_late = datetime(2026, 12, 7, 23, 0).timestamp()  # 월요일, 기본 시각(0:00) 지남
+    monkeypatch.delenv("STONER_NO_REPORT_NUDGE", raising=False)
+    conn = _conn()
+    assert nudge.weekly(conn, monday_late)  # 켜진 상태에서는 권유
+    with conn:
+        conn.execute("DELETE FROM setting WHERE key = ?", (nudge.NEXT_AT,))
+        features.apply_preset(conn, "minimal")
+    assert nudge.weekly(conn, monday_late) is None
+    assert store.get_setting(conn, nudge.NEXT_AT, "")  # 다음 확인 시각은 남겨 Rust hook 이 매번 넘기지 않게

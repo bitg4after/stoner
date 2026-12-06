@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,6 +113,22 @@ def is_enabled(conn: sqlite3.Connection, name: str) -> bool:
     return name in enabled_names(conn)
 
 
+@contextmanager
+def _write(conn: sqlite3.Connection):
+    """목록 읽기부터 쓰기까지 한 쓰기 트랜잭션 (동시에 켜고 끄는 두 명령이 서로의 결과를 덮지 않게).
+    호출한 쪽이 이미 트랜잭션 안이면(앞에서 쓴 것이 있음 → 쓰기 잠금을 쥠) 그 안에서 함."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
 def _save(conn: sqlite3.Connection, names) -> None:
     chosen = set(names)
     store.set_setting(conn, FEATURES_KEY, ",".join(n for n in FEATURES if n in chosen))
@@ -122,10 +139,11 @@ def apply_preset(conn: sqlite3.Connection, name: str) -> bool:
     """프리셋을 고름. 바뀐 게 있으면 True. 기록·다른 설정은 건드리지 않음."""
     if name not in PRESETS:
         raise SystemExit(f"preset: {' | '.join(PRESETS)}")
-    before = (preset(conn), enabled_names(conn), store.get_setting(conn, MANIFEST_KEY, ""))
-    store.set_setting(conn, PRESET_KEY, name)
-    _save(conn, FEATURES if name == "full" else ())
-    return before != (preset(conn), enabled_names(conn), store.get_setting(conn, MANIFEST_KEY, ""))
+    with _write(conn):
+        before = (preset(conn), enabled_names(conn), store.get_setting(conn, MANIFEST_KEY, ""))
+        store.set_setting(conn, PRESET_KEY, name)
+        _save(conn, FEATURES if name == "full" else ())
+        return before != (preset(conn), enabled_names(conn), store.get_setting(conn, MANIFEST_KEY, ""))
 
 
 def would_change(conn: sqlite3.Connection, name: str) -> bool:
@@ -137,27 +155,30 @@ def enable(conn: sqlite3.Connection, name: str) -> bool:
     """확장 켜기. 이미 켜져 있으면 False. 스키마는 store.connect 가 늘 맞추므로(멱등) 따로 할 이전이 없고,
     확장이 가진 hook 도 없음 — 명령·도구가 다시 보이기만 함."""
     _check(name)
-    names = enabled_names(conn)
-    if name in names:
-        return False
-    _save(conn, [*names, name])
-    return True
+    with _write(conn):
+        names = enabled_names(conn)
+        if name in names:
+            return False
+        _save(conn, [*names, name])
+        return True
 
 
 def disable(conn: sqlite3.Connection, name: str) -> bool:
     """확장 끄기 (기록은 그대로). 이미 꺼져 있으면 False."""
     _check(name)
-    names = enabled_names(conn)
-    if name not in names:
-        return False
-    _save(conn, [n for n in names if n != name])
-    return True
+    with _write(conn):
+        names = enabled_names(conn)
+        if name not in names:
+            return False
+        _save(conn, [n for n in names if n != name])
+        return True
 
 
-def command_feature(command: str | None, *, report: str | None = None) -> str | None:
-    """CLI 하위 명령이 속한 확장. install-schedule 은 --report 일 때만 report 확장."""
+def command_feature(command: str | None, *, report: str | None = None, uninstall: bool = False) -> str | None:
+    """CLI 하위 명령이 속한 확장. install-schedule 은 --report 일 때만 report 확장이고, 해제(--uninstall)는
+    꺼져 있어도 허용 (예전에 걸어 둔 예약을 끌 수 있어야 함)."""
     if command == "install-schedule":
-        return "report" if report else None
+        return "report" if report and not uninstall else None
     return _BY_COMMAND.get(command or "")
 
 
@@ -165,9 +186,9 @@ def tool_feature(tool: str | None) -> str | None:
     return _BY_TOOL.get(tool or "")
 
 
-def gate_command(command: str | None, *, report: str | None = None) -> str | None:
+def gate_command(command: str | None, *, report: str | None = None, uninstall: bool = False) -> str | None:
     """꺼진 확장 명령이면 안내 한 줄, 아니면 None. 확장 명령일 때만 DB 를 열고, DB 가 아직 없으면(갓 설치) 모두 켜진 것."""
-    name = command_feature(command, report=report)
+    name = command_feature(command, report=report, uninstall=uninstall)
     if name is None or not store.db_path().exists():
         return None
     conn = store.connect()
@@ -183,9 +204,23 @@ def gate_tool(conn: sqlite3.Connection, tool: str | None) -> None:
         raise Disabled(hint(name))
 
 
+def visible_tools(conn: sqlite3.Connection, tools: list[dict]) -> list[dict]:
+    """MCP tools/list: 꺼진 확장의 도구는 빼고 보임 (Rust stoner-mcp 도 shared/features.json 으로 같은 판정)."""
+    on = set(enabled_names(conn))
+    return [tool for tool in tools if (name := tool_feature(tool.get("name"))) is None or name in on]
+
+
 # --- setup 지원: 스냅샷·진행 표시·미리보기 --------------------------------------------------------
 
-_SECRET = re.compile(r"token|secret|password|passwd|private|key$", re.I)
+# 스냅샷에 넣지 않는 설정: 이름이 비밀값 같은 키, 값이 자격 증명 모양인 키 (CLI 가 가리는 slack_webhook 포함)
+_SECRET = re.compile(r"token|secret|password|passwd|private|webhook|credential|auth|key$", re.I)
+_SECRET_VALUE = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|"
+                           r"AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})")
+
+
+def _secret(key: str, value: str) -> bool:
+    from stoner.channels import redact
+    return bool(_SECRET.search(key) or _SECRET_VALUE.search(value or "") or redact(value or "") != (value or ""))
 
 
 # DB 를 열기만 해도 store 가 써 넣는 키 (사용자가 정한 설정이 아님)
@@ -204,7 +239,12 @@ def snapshot_dir() -> Path:
 def snapshot(conn: sqlite3.Connection, now: float | None = None) -> Path:
     """설정을 바꾸기 전 setting 표 사본 (비밀처럼 보이는 키 제외, 사용자 전용 권한). 경로를 돌려줌."""
     now = time.time() if now is None else now
-    rows = {k: v for k, v in conn.execute("SELECT key, value FROM setting ORDER BY key") if not _SECRET.search(k)}
+    rows, omitted = {}, []
+    for k, v in conn.execute("SELECT key, value FROM setting ORDER BY key"):
+        if _secret(k, v):
+            omitted.append(k)  # 이름만 남김 (복원할 때 따로 넣어야 하는 값)
+        else:
+            rows[k] = v
     folder = snapshot_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
@@ -215,7 +255,8 @@ def snapshot(conn: sqlite3.Connection, now: float | None = None) -> Path:
         path = folder / f"settings-{stamp}-{n}.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"taken_at": now, "manifest": MANIFEST_VERSION, "settings": rows}, f, ensure_ascii=False, indent=2)
+        json.dump({"taken_at": now, "manifest": MANIFEST_VERSION, "settings": rows, "omitted": omitted}, f,
+                  ensure_ascii=False, indent=2)
         f.write("\n")
     return path
 

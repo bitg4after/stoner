@@ -316,7 +316,11 @@ def handle(req: dict) -> dict | None:
                   "serverInfo": {"name": "stoner", "version": "0.0.1"},
                   "instructions": t("mcp.instructions")}
     elif method == "tools/list":
-        result = {"tools": tools()}
+        conn = store.connect()
+        try:
+            result = {"tools": features.visible_tools(conn, tools())}  # 꺼진 확장의 도구는 안 보임
+        finally:
+            conn.close()
     elif method == "tools/call":
         params = req.get("params") or {}
         from stoner import incident

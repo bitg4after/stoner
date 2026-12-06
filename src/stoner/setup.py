@@ -631,7 +631,12 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
         existing = features.has_user_settings(conn)
         unfinished = store.get_setting(conn, features.PROGRESS_KEY, "")
         preset_change = features.would_change(conn, preset)
+        if existing and preset_change and not dry_run:
+            # 기존 설치의 설정을 일부러 바꾸기 전, setup 이 아무것도 쓰기 전에 되돌릴 사본 (작업 폴더·진행 표시도 원래 값)
+            snap = features.snapshot(conn)
     conn.close()
+    if preset and existing and preset_change and not dry_run:
+        print(t("기존 설정을 바꾸기 전 스냅샷: {path}", path=snap))
     if preset and unfinished:
         print(t("지난 setup 이 끝나지 않음 (unfinished: {step}) → 이어서 진행", step=unfinished))
     if root:
@@ -673,10 +678,7 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
         step("preset")
         conn = store.connect()
         try:
-            if existing and preset_change:  # 기존 설치의 설정을 일부러 바꾸기 전에 되돌릴 사본
-                print(t("기존 설정을 바꾸기 전 스냅샷: {path}", path=features.snapshot(conn)))
-            with conn:
-                features.apply_preset(conn, preset)
+            features.apply_preset(conn, preset)
         finally:
             conn.close()
         print(t("프리셋: {preset} (기존 예약·연동은 그대로 둠)" if existing else "프리셋: {preset}", preset=preset))

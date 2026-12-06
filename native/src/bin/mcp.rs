@@ -652,7 +652,7 @@ impl Server {
                 "protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "stoner", "version": "0.0.1"},
                 "instructions": text::text("mcp.instructions", en, &[])}),
-            Some("tools/list") => json!({"tools": text::mcp_tools(en)}),
+            Some("tools/list") => json!({"tools": text::visible_mcp_tools(&conn, en)?}),
             Some("ping") => json!({}),
             Some("tools/call") => {
                 let empty = Map::new();

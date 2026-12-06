@@ -31,3 +31,8 @@ def _localize(value):
 
 def mcp_tools() -> list[dict]:
     return _localize(json.loads((DIR / "mcp_tools.json").read_text()))
+
+
+def feature_tools() -> dict[str, str]:
+    """확장에 속한 MCP 도구 → 확장 이름 (shared/features.json, Rust stoner-mcp 와 같은 정본)."""
+    return json.loads((DIR / "features.json").read_text())["tools"]
