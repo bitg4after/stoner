@@ -4,8 +4,20 @@
 
 [English](README.md) · **한국어**
 
-에이전트 작업 현황을 한곳에 모아 두는 로컬 기록 (SSOT).
-티켓·worktree·에이전트 세션·PR 상태와 진행 이력을 SQLite 에 남기고, 세션 사이의 메시지를 전달함.
+**에이전트가 일하면 stoner가 기록합니다. 누가 무슨 일을 맡았는지, 무엇이 끝났는지, 내 결정을 기다리는 일이 무엇인지 보여 줍니다.**
+
+Claude Code와 Codex 세션을 로컬에서 추적하고 티켓이나 worktree로 일을 넘기세요. 완료 상태를 확인하고 휴대폰에서 승인 요청에 답할 수 있습니다.
+
+## 빠른 시작
+
+macOS에서 Homebrew와 Claude Code 또는 Codex를 사용하는 경우:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+Linux나 Git checkout 설치: [다른 설치 방법](#다른-설치-방법).
 
 ## 왜 만들었나
 
@@ -90,14 +102,9 @@ flowchart LR
 
 C4 다이어그램(Context·Container·Component), 주요 흐름, 어느 부분이 Rust 이고 왜인지는 [docs/architecture.ko.md](docs/architecture.ko.md). 보안 방식은 [docs/security.ko.md](docs/security.ko.md).
 
-## 빠른 시작
+## 다른 설치 방법
 
-Homebrew와 Claude Code 또는 Codex를 사용하는 경우:
-
-```bash
-brew install bitg4after/tap/stoner
-stoner setup
-```
+macOS의 Homebrew 설치는 [빠른 시작](#빠른-시작)에 있습니다.
 
 **Git checkout 설치.** 필요한 것: macOS 또는 Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), Claude Code 나 Codex. Rust 는 선택 (hook·MCP·스캔이 빨라짐).
 
