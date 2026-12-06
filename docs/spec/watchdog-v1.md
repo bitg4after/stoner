@@ -43,7 +43,9 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 본문은 넣지 않는다. 고정 문구(`[stoner 알림 — 사용자가 직접 입력한 것 아님] 새 메시지 N건 도착. stoner inbox …`)만 쓴다.
 
-0. Stop hook이 쉬는 중으로 기록한 Codex 워커의 프로세스와 cmux 탭이 일대일로 맞으면, 감시기가 Codex 입력창을 확인한 뒤 `cmux paste --submit`으로 고정 문구를 보냄. `wake_terminal`이 켜진 경우에만 사용하며, 입력 중인 글이나 질문·승인 창이 있으면 cmux가 거절함. 직접 주소 메시지는 이 경로에서 다음 hook이 가져갈 때까지 미전달로 남음. 이 경로를 쓸 조건이 없는 Codex 세션은 기존 `codex queue --thread <id> --resume` 경로를 씀. 큐 명령 성공은 큐 접수를 뜻함.
+0. Stop hook이 쉬는 중으로 기록한 Codex 워커의 직접 주소 메시지는 조건이 맞으면 감시기가 깨움. `wake_terminal`이 켜져 있고, cmux가 빈 에이전트 입력창을 보고하며, 현재 세션 PID와 저장 PID, 프로세스 소유자·foreground 그룹 및 cmux tty가 모두 맞아야 `cmux paste --submit`으로 고정 문구를 보냄. 상태 조회 실패나 대상 변경 시 자동 입력이 불가하다고 알림. 초안과 확인창이 있으면 시도 횟수 차감 없이 다음 회차에 다시 확인함. 제출 결과를 확인할 수 없으면 같은 메시지를 다시 붙이지 않고 사용자에게 알림. 이 경로의 전달 기록은 다음 hook이 메시지를 가져갈 때 남음. 이 경로 밖에서는 기존 Codex 큐를 사용하며, 큐 명령 성공은 큐 접수를 뜻함.
+
+   현재 cmux는 붙여넣기와 Enter 사이에 surface 객체와 세대를 확인합니다. 그 사이에 바뀐 초안이나 확인창까지 원자적으로 확인하는 API는 제공하지 않습니다. 입력 상태 응답에는 초안 본문이 없으므로, 별도 Enter 명령으로 나누면 Stoner가 붙인 글인지 확인할 수 없습니다. [cmux 입력 상태 계약](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/docs/cli-contract.md#draft-guard) · [cmux 제출 구현](https://github.com/manaflow-ai/cmux/blob/12023d89feb5425c766ba05e8d8e4cfc176e3991/Sources/TerminalController.swift#L15822-L15860)
 1. 살아 있는 세션은 프로세스 tty(`ps -o tty=`)와 `cmux tree` 의 surface tty 를 맞춰 탭을 찾음. 같은 tty 가 여럿이면 세션 제목으로 고르고, 그래도 하나가 아니면 건너뜀. hook 이 기록한 surface 는 물려받은 값일 수 있어(herdr 안 세션 등) 알림·화면 읽기에 쓰지 않고, 기록이 비었을 때만 찾은 값으로 채움
 2. 탭을 찾으면 `cmux agent message` (Codex 등은 이걸로 읽음, Claude 는 다음 hook 까지 대기열)
 3. `wake_terminal` 이 켜져 있으면(기본 켜짐) 입력창에 같은 문구를 넣고 보냄

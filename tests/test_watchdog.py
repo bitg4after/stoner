@@ -1,5 +1,7 @@
 """무응답 세션 감시 (docs/spec/watchdog-v1.md)."""
+import json
 import os
+import subprocess
 
 import pytest
 
@@ -142,7 +144,12 @@ def test_busy_session_is_not_judged(conn, calls, monkeypatch):
     assert len(calls["cmux"]) == 1
 
 
-@pytest.mark.parametrize("case", ["accepted", "draft", "approval", "busy", "no_composer", "prompt_race", "disabled"])
+@pytest.mark.parametrize("case", [
+    "accepted", "draft", "approval", "busy", "no_composer", "prompt_race", "disabled",
+    "unsupported", "unknown", "screen_unavailable", "wrong_state_surface", "stale_pid", "foreground_unknown",
+    "background", "other_uid", "owner_changed",
+    "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "next_message",
+])
 def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, case):
     from stoner import waittab
 
@@ -152,13 +159,22 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
         store.insert_session(conn, sid, "codex", None, "cmux", "/tmp", os.getpid(), now - 2)
         adapters.codex_wait(conn, sid, now - 1)
     monkeypatch.setattr(watchdog, "tty_of", lambda _: "ttys001")
-    monkeypatch.setattr(watchdog, "cmux_surfaces", lambda: [{"id": "VERIFIED", "tty": "ttys001"}])
-    monkeypatch.setattr(watchdog.time, "time", lambda: now + 5)
-    queue, pastes = [], []
+    pid = os.getpid()
+    clock = [now]
+    queue, legacy_pastes, pastes = [], [], []
+    monkeypatch.setattr(watchdog, "cmux_surfaces", lambda: [
+        {"id": "OTHER-CODEX" if case == "stale_pid" else "CHANGED" if case == "surface_changed"
+         and input_checked else "VERIFIED", "tty": "ttys001"},
+    ])
+    monkeypatch.setattr(watchdog.time, "time", lambda: clock[0])
+    monkeypatch.setattr(agents, "_codex_live", lambda: {sid: pid + (case == "owner_changed" and bool(input_checked))})
+    monkeypatch.setattr(watchdog, "start_id", lambda _: "process-start", raising=False)
+    monkeypatch.setattr(adapters, "cmux_cli", lambda: "fake-cmux")
     monkeypatch.setattr(adapters, "codex_queue", lambda *args: queue.append(args) or True)
     calls["screen"] = {
         "busy": "› Give Codex a task\n  esc to interrupt",
         "no_composer": "shell $",
+        "screen_unavailable": None,
     }.get(case, "› Give Codex a task\n  ? for shortcuts")
     if case == "approval":
         waittab.mark(conn, sid, "permission", now, move=False)
@@ -172,9 +188,46 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
             return calls["screen"]
 
         monkeypatch.setattr(watchdog, "screen", screen)
-    monkeypatch.setattr(watchdog, "cmux_paste", lambda *args: pastes.append(args) or case == "accepted")
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda *args: legacy_pastes.append(args) or case in (
+        "accepted", "partial", "queued", "stale_pid", "foreground_unknown", "owner_changed", "surface_changed",
+        "unsupported", "unknown"))
+
+    input_checked = []
+
+    def command(args, **_):
+        if args[0] == "/bin/ps":
+            if case == "foreground_unknown":
+                return None
+            return f"{os.geteuid() + (case == 'other_uid')} 42 {42 + (case == 'background')} ttys001\n"
+        assert args[1:3] == ["rpc", "surface.input_state"]
+        target = json.loads(args[3])["surface_id"]
+        input_checked.append(target)
+        if case == "unsupported":
+            return None
+        draft = clock[0] <= 110 and (case == "draft" or case == "input_changed" and len(input_checked) % 2 == 0)
+        state = "unknown" if case == "unknown" else "draft" if draft else "empty"
+        return json.dumps({"surface_id": "OTHER" if case == "wrong_state_surface" else target,
+                           "state": state, "terminal": True, "agent": True,
+                           "blocks_typing": state == "draft"})
+
+    def paste(args, **_):
+        assert args[:6] == ["fake-cmux", "--json", "--id-format", "uuids", "paste", "--surface"]
+        assert args[6] == "VERIFIED" and args[7:9] == ["--submit", "--"]
+        pastes.append((clock[0], args[-1]))
+        if case == "draft_race" and clock[0] <= 110:
+            return subprocess.CompletedProcess(args, 1, "", "holds text someone is typing, so nothing was sent")
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(args, 10)
+        payload = {"surface_id": args[6], "delivery": "queued" if case == "queued" else "delivered",
+                   "submitted": case != "partial"}
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "submit warning" if case == "partial" else "")
+
+    monkeypatch.setattr(watchdog, "run", command)
+    monkeypatch.setattr(watchdog, "subprocess", type("Process", (), {
+        "run": staticmethod(paste), "TimeoutExpired": subprocess.TimeoutExpired,
+    }), raising=False)
     mid = send(conn, sid, now)
-    live = agents.LiveSessions({sid: os.getpid()}, {"codex"})
+    live = agents.LiveSessions({sid: pid + (case == "stale_pid")}, {"codex"})
 
     adapters.push(conn, now, {})
     if case == "disabled":
@@ -183,23 +236,59 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
         return
     assert not queue
     assert watchdog.undelivered(conn, now) == {sid: [(mid, now)]}
-    assert watchdog.check(conn, now + 5, live=live) == []
-    assert not queue and not calls["cmux"]
-    assert watchdog.undelivered(conn, now + 5)
-    if case in ("approval", "busy", "no_composer", "prompt_race"):
+    clock[0] = now + 5
+    assert watchdog.check(conn, clock[0], live=live) == []
+    assert not legacy_pastes
+    assert watchdog.undelivered(conn, clock[0])
+    if case in ("approval", "busy", "no_composer", "prompt_race", "unsupported", "unknown", "screen_unavailable",
+                "wrong_state_surface", "stale_pid", "foreground_unknown", "background", "other_uid",
+                "owner_changed", "surface_changed"):
         assert not pastes
+        if case not in ("approval", "busy", "prompt_race"):
+            clock[0] = 120
+            assert watchdog.check(conn, clock[0], live=live)
         return
 
-    assert len(pastes) == 1 and pastes[0][0] == "VERIFIED"
+    if case in ("draft", "input_changed", "draft_race"):
+        for tick in (110, 120, 160, 300):
+            clock[0] = tick
+            watchdog.check(conn, tick, live=live)
+            if tick == 110:
+                assert conn.execute("SELECT attempts FROM watchdog WHERE kind = 'wake' AND ref = ?",
+                                    (sid,)).fetchone() == (0,)
+        assert [tick for tick, _ in pastes] == ([105, 110, 120] if case == "draft_race" else [120])
+        assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (1,)
+        return
+
+    assert len(pastes) == 1
     assert "stoner inbox" in pastes[0][1] and "일해 줘" not in pastes[0][1]
     assert conn.execute("SELECT json_extract(payload, '$.transport'), json_extract(payload, '$.outcome') "
                         "FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (
-                            "cmux-paste", "delivered" if case == "accepted" else "failed")
+                            "cmux-paste", "delivered" if case in ("accepted", "next_message") else "failed")
 
-    if case == "accepted":
+    if case not in ("accepted", "next_message"):
+        with conn:
+            store.set_setting(conn, watchdog.WAKE_TERMINAL, "off")
+        send(conn, sid, 115)
+        clock[0] = 120
+        adapters.push(conn, clock[0], {})
+        assert watchdog.check(conn, clock[0], live=live)
+        clock[0] = 300
+        assert not watchdog.check(conn, clock[0], live=live)
+        assert len(pastes) == 1 and not queue
+    else:
         output = hook.handle("codex", {"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": "/tmp"},
                              now + 6)
         assert mid in output
+        if case == "next_message":
+            with conn:
+                adapters.codex_wait(conn, sid, now + 7)
+            next_id = send(conn, sid, now + 8)
+            clock[0] = now + 13
+            assert watchdog.check(conn, clock[0], live=live) == []
+            assert len(pastes) == 2
+            assert watchdog.undelivered(conn, clock[0]) == {sid: [(next_id, now + 8)]}
+            return
         assert watchdog.check(conn, now + 10, live=live) == []
         assert not watchdog.undelivered(conn, now + 10)
         assert len(pastes) == 1
@@ -226,8 +315,10 @@ def test_codex_approval_wait_explains_watchdog_alert(conn, calls, delivered):
     if not delivered:
         waittab.clear(conn, "s1", 2002.0)
         calls["screen"] = "❯ "
-        assert check(conn, 2003.0) == []
+        live = agents.LiveSessions({"s1": os.getpid()}, {"codex"})
+        assert watchdog.check(conn, 2003.0, live=live) == []
         assert len(calls["cmux"]) == 1
+        assert not calls["paste"]
 
 
 def test_live_waiter_gets_a_grace_and_ended_session_is_alerted_at_once(conn):

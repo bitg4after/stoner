@@ -638,6 +638,9 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
         route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
         if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
             from stoner import watchdog
+            if watchdog.codex_cmux_write_pending(conn, sid, (m.id for m in pending)):
+                results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
+                continue
             # Queue acceptance does not start a turn in every interactive Codex tab.
             # Leave direct mail pending so the listener's watchdog can wake that tab.
             if ("codex-queue" not in contract
