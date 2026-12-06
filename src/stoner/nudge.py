@@ -64,6 +64,9 @@ def weekly(conn, now: float) -> str | None:
             or os.environ.get("STONER_NO_REPORT_NUDGE")
             or store.get_setting(conn, DONE, "") == (monday - timedelta(weeks=1)).isoformat()):
         return None
+    from stoner import features
+    if not features.is_enabled(conn, "report"):  # report 확장이 꺼져 있으면 권하지 않음 (다음 확인 시각은 위에서 남김)
+        return None
     from stoner import install
     if (install.LAUNCH_AGENTS / "dev.stoner.report.weekly.plist").exists():  # 자동 생성을 걸어 둠
         return None

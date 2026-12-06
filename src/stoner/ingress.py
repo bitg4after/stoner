@@ -688,6 +688,9 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         return Routed("command", callback=toast, edit=edit, reply=post, buttons=buttons)
     from stoner.agentnet import inbox as net_inbox
     if m.callback_id and not m.peer and net_inbox.is_button(m.text):  # agentnet 받은 메시지 승인·보내기 버튼
+        from stoner import features
+        if not features.is_enabled(conn, "agentnet"):  # 꺼진 동안은 예전 카드로도 보류 건을 넘기지 않음 (기록은 그대로)
+            return Routed("command", callback=features.hint("agentnet"))
         toast, edit = net_inbox.answer_button(conn, m.text, now, ROLE, notice=m.reply_to_ext)
         return Routed("command", callback=toast, edit=edit)
     from stoner import bugreport
@@ -1010,6 +1013,9 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
 
 def flush_net(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
     """agentnet (docs/spec/agentnet-v0-draft.md): 체인에서 받기·보류 알림·net: 주소 게시. 설정·의존성이 없으면 아무것도 안 함."""
+    from stoner import features
+    if not features.is_enabled(conn, "agentnet"):  # 꺼진 확장은 불러오지도 않음 (listen 회차를 늦추지 않게)
+        return
     from stoner.agentnet import available, inbox
     if not inbox.configured(conn) or not available():
         return

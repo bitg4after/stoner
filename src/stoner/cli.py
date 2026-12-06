@@ -238,6 +238,11 @@ _EN = {
     "새 Claude hook에 일상 도구 기본 승인을 추가하지 않음":
         "skip default routine-tool approvals when registering the Claude hook for the first time",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
+    "minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로":
+        "minimal: core only (ledger, mailbox, approvals, Telegram), extensions off · full: everything. "
+        "Omit to keep the current setup",
+    "확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록":
+        "turn extensions on or off (report, goals, clean, search, agentnet, practice). No arguments lists them",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
     "연동 상태와 확인할 항목만 표시": "show integration status and items that need attention",
     "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)": "extra words stoner bug masks in the public body (comma separated: company, product, customer names)",
@@ -1661,6 +1666,11 @@ def main() -> None:
     setup_p.add_argument("--verbose", action="store_true", help=t("미리보기에서 전체 변경 내역과 점검 결과 표시"))
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    setup_p.add_argument("--preset", choices=["minimal", "full"],
+                         help=t("minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로"))
+    feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
+    feat_p.add_argument("action", nargs="?", choices=["list", "enable", "disable"], default="list")
+    feat_p.add_argument("name", nargs="?")
     doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
     doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
@@ -1758,6 +1768,11 @@ def main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    from stoner import features
+    if gate := features.gate_command(args.command, report=getattr(args, "report", None),
+                                     uninstall=bool(getattr(args, "uninstall", False))):
+        print(gate, file=sys.stderr)  # 꺼진 확장: 조용히 실패하지 않고 켜는 법 한 줄
+        raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
     if args.command == "codex-telegram":
@@ -1913,17 +1928,22 @@ def main() -> None:
         setup.setup(args.setup_root, args.schedule, args.dry_run,
                     apply_codex_sandbox=args.apply_codex_sandbox,
                     offer_codex_sandbox=not args.no_codex_sandbox, default_codex_tools=not args.no_codex_approve,
-                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose)
+                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose,
+                    **({"preset": args.preset} if args.preset else {}))
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴
             print()
             cmd_sync(argparse.Namespace(root=store.work_root(), idle_days=14, quiet=False))
             from stoner import importer
             importer.run(args.days)
-            if sys.stdin.isatty() and sys.stdout.isatty():
+            if sys.stdin.isatty() and sys.stdout.isatty() and args.preset != "minimal":  # 운영 기준은 clean 확장 쪽
                 print()
                 input(t("레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) "))
                 cmd_prod_branch(argparse.Namespace(repo=None, value=None))
+    elif args.command == "feature":
+        from stoner import features
+        if rc := features.main(args.action, args.name):
+            raise SystemExit(rc)
     elif args.command == "memo":
         cmd_memo(args)
     elif args.command == "tag":
