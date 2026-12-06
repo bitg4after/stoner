@@ -1447,3 +1447,108 @@ def test_N3_settle_without_revert_data_skips_settled_and_continues(pair, deploye
     q = json.loads(store.get_setting(b.conn, inbox.dkey(b.conn, "net_stamp_queue"), "{}"))
     assert q["refund"] == []  # 없는 id 는 에스크로를 직접 봐서 빼고, 뒤 건은 정산
     assert escrow.deposit_of(bytes.fromhex(env_id))[1] == 0
+
+
+def test_outbound_reservation_rolls_back_with_plan_write(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [], "agent": 1, "fee": 0,
+            "enc_pub": "", "sig_pub": "", "reserved": 0, "worst": 100}
+    ctx = SimpleNamespace(chain_id=1, mailbox=SimpleNamespace(fee=lambda: 0),
+                          registry=SimpleNamespace(keys_of=lambda _: (b"", b"")))
+    original = store.set_setting
+
+    def fail_plan_write(db, key, value):
+        if key == net.PLAN + "msg":
+            raise RuntimeError("plan write interrupted")
+        original(db, key, value)
+
+    monkeypatch.setattr(store, "set_setting", fail_plan_write)
+    with pytest.raises(RuntimeError, match="plan write interrupted"):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert net.spent_today(conn) == 0
+
+
+def test_completed_outbound_keeps_plan_until_status_is_committed():
+    import sqlite3
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    msg_id = mailbox.send(conn, kind="event", sender="user", to_type="net", to_value="recipient",
+                          body="body", now=time.time())
+    plan = {"chain_id": 1, "posts": [{"done": True, "tx": "0x123"}], "blob": "", "stamp": 0,
+            "cap": 1, "fee": 0, "env_id": "env", "reserved": 100, "spent": 80}
+    net.add_spend(conn, plan["reserved"])
+    net._plan_put(conn, msg_id, plan)
+    with conn:
+        net._upsert_outbound(conn, msg_id, inbox.APPROVED, 0, None, time.time())
+        conn.execute("CREATE TRIGGER reject_sent BEFORE UPDATE ON outbound WHEN NEW.status = 'sent' "
+                     "BEGIN SELECT RAISE(ABORT, 'outcome write interrupted'); END")
+    ctx = SimpleNamespace(chain_id=1)
+    with pytest.raises(sqlite3.IntegrityError, match="outcome write interrupted"):
+        net.flush_outbound(conn, ctx, None, time.time())
+    assert net.plan_get(conn, msg_id) == plan
+    assert net.spent_today(conn) == plan["reserved"]
+    with conn:
+        conn.execute("DROP TRIGGER reject_sent")
+    assert net.flush_outbound(conn, ctx, None, time.time()) == 1
+    assert net.plan_get(conn, msg_id) is None
+    assert net.spent_today(conn) == plan["spent"]
+
+
+def test_channel_callback_requires_notice_reference(monkeypatch):
+    from stoner import ingress
+
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "111")
+
+    def unexpected_answer(*args, **kwargs):
+        pytest.fail("callback without a notice reference reached AgentNet")
+
+    monkeypatch.setattr(inbox, "answer_button", unexpected_answer)
+    callback = ingress.Inbound("telegram", "cb:1", "55", "111", "me", f"{inbox.SEND}:msg",
+                               None, False, True, callback_id="q1")
+    assert ingress.route(conn, callback, time.time()).status == "command"
+
+
+def test_daemon_spend_keeps_reservation_until_receipt():
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    submitted = []
+
+    def submit(*args, on_sent, **kwargs):
+        submitted.append(True)
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
+                          send_tx=submit, wait_receipt=lambda *_a, **_kw: {"cost": 21})
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "operation", "contract", b"data")
+    assert net.spent_today(conn) == 3 * net.max_fee_wei(conn) + 17
+    assert net._daemon_tx(conn, ctx, "operation", "contract", b"data")["cost"] == 21
+    assert net.spent_today(conn) == 21
+    assert len(submitted) == 1
+
+
+def test_missing_receipt_does_not_authorize_a_replacement():
+    from types import SimpleNamespace
+
+    def wait_receipt(tx, wait):
+        raise ch_.Pending(tx)
+
+    rebroadcasts = []
+    rpc = SimpleNamespace(wait_receipt=wait_receipt, tx_known=lambda _: False,
+                          mined_nonce=lambda _: 2, rebroadcast=rebroadcasts.append)
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [{"tx": "0x123", "nonce": 1, "raw": "0xabc", "done": False}],
+            "blob": "", "stamp": 0, "cap": 1, "fee": 0, "reserved": 100, "spent": 0}
+    ctx = SimpleNamespace(chain_id=1, rpc=rpc, keys=SimpleNamespace(address="wallet"))
+    with pytest.raises(ch_.Pending):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert plan["posts"][0]["tx"] == "0x123"
+    assert rebroadcasts == ["0xabc"]

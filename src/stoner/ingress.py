@@ -691,6 +691,8 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
         from stoner import features
         if not features.is_enabled(conn, "agentnet"):  # 꺼진 동안은 예전 카드로도 보류 건을 넘기지 않음 (기록은 그대로)
             return Routed("command", callback=features.hint("agentnet"))
+        if not m.reply_to_ext:
+            return Routed("command", callback=net_inbox.t("이미 처리됨"))
         toast, edit = net_inbox.answer_button(conn, m.text, now, ROLE, notice=m.reply_to_ext)
         return Routed("command", callback=toast, edit=edit)
     from stoner import bugreport

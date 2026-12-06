@@ -374,6 +374,19 @@ def daily_max(conn) -> int:
     return int(float(setting(conn, "net_daily_spend_max")) * ch_.UNIT)
 
 
+def _reserve_spend(conn, worst: int) -> str:
+    """호출자가 쓰기 트랜잭션 안에서 예약과 거래 기록을 함께 커밋."""
+    day = _today()
+    ledger = _ledger(conn)
+    spent = int(ledger.get("wei", 0)) if ledger.get("day") == day else 0
+    limit = daily_max(conn)
+    if spent + worst > limit:
+        raise SpendLimit(f"하루 지출 한도: 오늘 {amount(conn, spent)} + 최대 {amount(conn, worst)} > "
+                         f"{amount(conn, limit)}")
+    store.set_setting(conn, inbox.dkey(conn, "net_spend"), json.dumps({"day": day, "wei": spent + worst}))
+    return day
+
+
 # ---------- 받기 ----------
 
 def _record(conn, ext: str, author: str, text: str, status: str, now: float, reply_to: str | None = None,
@@ -827,77 +840,49 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
         if fee_now != plan["fee"]:
             raise Replan(f"수수료가 {amount(conn, plan['fee'])} → {amount(conn, fee_now)} 로 바뀜")
     if not plan["reserved"]:
-        if spent_today(conn) + plan["worst"] > daily_max(conn):
-            raise SpendLimit(f"하루 지출 한도: 오늘 {amount(conn, spent_today(conn))} + 최대 {amount(conn, plan['worst'])} > "
-                             f"{amount(conn, daily_max(conn))}")
         with conn:
-            add_spend(conn, plan["worst"])  # 최대치를 먼저 예약 — 끝나면 실제 지출로 맞춤
-        plan["reserved"], plan["reserved_day"] = plan["worst"], _today()
-        _plan_put(conn, msg_id, plan)
+            conn.execute("BEGIN IMMEDIATE")
+            day = _reserve_spend(conn, plan["worst"])
+            reserved = {**plan, "reserved": plan["worst"], "reserved_day": day}
+            store.set_setting(conn, PLAN + msg_id, json.dumps(reserved))
+        plan.update(reserved)
     blob = bytes.fromhex(plan["blob"])
     chunks = seal.split(blob)
     cap = min(plan["cap"], max_fee_wei(conn))  # 승인 뒤 상한을 낮췄으면 낮은 쪽 (올린 건 반영 안 함 — 최대 금액이 커짐)
 
     def step(entry: dict, done_key: str, tx_key: str, value: int, send) -> str | None:
+        if entry.get(done_key) == "reverted":
+            raise ch_.Reverted(f"tx 실패: {entry[tx_key]}", tx=entry[tx_key])
         if entry.get(done_key):
             return entry.get(tx_key)
-        if entry.get(tx_key):  # 지난번에 보낸 tx — 결과를 확인하기 전엔 새로 보내지 않음
-            r = _check_sent(ctx, entry, tx_key)
-            if r is None:  # 그 nonce 가 다른 tx 로 소비됨 (실리지 않음) → 같은 조각을 새 tx 로
-                entry[tx_key] = None
+
+        def on_sent(h, nonce, raw):
+            entry[tx_key], entry["raw"], entry["sent_at"] = h, raw, time.time()
+            _plan_put(conn, msg_id, plan)
+
+        try:
+            r = (_resume_tx(ctx.rpc, entry[tx_key], entry.get("raw"))
+                 if entry.get(tx_key) else send(on_sent))
+        except ch_.Reverted as e:
+            plan["spent"] += e.cost
+            entry[done_key] = "reverted"
+            _plan_put(conn, msg_id, plan)
+            raise
+        except ch_.Pending:
+            if time.time() - float(entry.get("sent_at", 0)) > PLAN_STUCK_SEC:
+                entry["stuck"] = True
                 _plan_put(conn, msg_id, plan)
-                return step(entry, done_key, tx_key, value, send)
-        else:
-            def on_sent(h, nonce=None, raw=None):
-                entry[tx_key], entry["nonce"], entry["raw"], entry["sent_at"] = h, nonce, raw, time.time()
-                _plan_put(conn, msg_id, plan)
-            try:
-                r = send(on_sent)
-            except ch_.Reverted as e:
-                plan["spent"] += e.cost
-                entry[done_key] = "reverted"
-                _plan_put(conn, msg_id, plan)
-                raise
-            except (ch_.Pending, ch_.Unknown, ch_.GasTooHigh, Replan, SpendLimit):
-                raise
-            except NetError as e:  # 서명·전송 전의 조회 실패 — tx 가 안 나갔으면 다음 회차에 다시
-                if entry.get(tx_key):
-                    raise ch_.Unknown(entry[tx_key], e)
-                raise Transient(str(e))
+            raise
+        except (ch_.Unknown, ch_.GasTooHigh, Replan, SpendLimit):
+            raise
+        except NetError as e:
+            if entry.get(tx_key):
+                raise ch_.Unknown(entry[tx_key], e)
+            raise Transient(str(e)) from e
         plan["spent"] += value + r["cost"]
         entry[done_key] = True
         _plan_put(conn, msg_id, plan)
         return r["transactionHash"]
-
-    def _check_sent(ctx, entry, tx_key):
-        """보낸 tx 의 결과: 영수증(성공) · Reverted · None(그 nonce 가 다른 tx 로 소비 — 안 실림) · Pending(모름)."""
-        h = entry[tx_key]
-        try:
-            return ctx.rpc.wait_receipt(h, wait=5)
-        except ch_.Reverted as e:
-            plan["spent"] += e.cost
-            entry[done_key_of(entry)] = "reverted"
-            _plan_put(conn, msg_id, plan)
-            raise
-        except ch_.Pending:
-            pass
-        except NetError as e:  # RPC 가 잠깐 끊김 — 모름
-            raise ch_.Unknown(h, e)
-        nonce = entry.get("nonce")
-        if nonce is not None and ctx.rpc.mined_nonce(ctx.keys.address) > nonce:
-            try:  # nonce 가 지나갔는데 영수증이 없으면 다른 tx 가 그 자리를 씀 (한 번 더 확인)
-                return ctx.rpc.wait_receipt(h, wait=1)
-            except ch_.Pending:
-                return None
-        if entry.get("raw") and not ctx.rpc.tx_known(h):
-            ctx.rpc.rebroadcast(entry["raw"])  # 노드가 잊은 tx — 같은 원문(같은 hash)으로 다시
-        if time.time() - float(entry.get("sent_at", 0)) > PLAN_STUCK_SEC:
-            entry["stuck"] = True
-            _plan_put(conn, msg_id, plan)
-        raise ch_.Pending(h)
-
-    def done_key_of(entry):
-        return "stamp_done" if entry is plan else "done"
 
     if plan["stamp"]:  # 우표를 먼저 맡김 (봉투 id 로)
         escrow = ch_.Escrow(ctx.rpc, plan["escrow"])
@@ -910,8 +895,24 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
                     lambda cb, p=p, i=i: ctx.mailbox.post(ctx.keys.wallet, bytes.fromhex(plan["tag"]), ctx.agent_id,
                                                           bytes.fromhex(p["pid"]), chunks[i], plan["fee"], cap, p["ptr"],
                                                           gas=p["gas"], chain_id=plan["chain_id"], on_sent=cb))
-    _settle_plan(conn, msg_id, plan)
     return last
+
+
+def _resume_tx(rpc: ch_.Rpc, tx: str, raw: str | None) -> dict:
+    """결과가 없으면 같은 서명 거래만 재전송. nonce와 영수증의 RPC 응답 시점은 다를 수 있음."""
+    try:
+        return rpc.wait_receipt(tx, wait=5)
+    except ch_.Pending:
+        try:
+            if raw and not rpc.tx_known(tx):
+                rpc.rebroadcast(raw)
+        except NetError as e:
+            raise ch_.Unknown(tx, e) from e
+        raise
+    except ch_.Reverted as e:
+        if e.tx != tx:
+            raise ch_.Unknown(tx, e) from e
+        raise
 
 
 def outstanding(plan: dict) -> bool:
@@ -922,9 +923,9 @@ def outstanding(plan: dict) -> bool:
 
 def _settle_plan(conn, msg_id: str, plan: dict) -> None:
     """예약한 최대치를 실제 지출로 맞추고 계획을 지움."""
-    with conn:
+    if plan.get("reserved"):
         add_spend(conn, plan["spent"] - plan["reserved"], plan.get("reserved_day"))
-        conn.execute("DELETE FROM setting WHERE key = ?", (PLAN + msg_id,))
+    conn.execute("DELETE FROM setting WHERE key = ?", (PLAN + msg_id,))
 
 
 class SpendLimit(NetError):
@@ -957,10 +958,9 @@ def _drop_dead_plans(conn, now: float) -> None:
             plan = {}
         if outstanding(plan):
             continue
-        if plan.get("reserved"):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
             _settle_plan(conn, msg_id, plan)
-        else:
-            _plan_del(conn, msg_id)
 
 
 def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
@@ -1021,6 +1021,7 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
             tx = run_plan(conn, ctx, msg_id, plan, log)
             with conn:
                 _upsert_outbound(conn, msg_id, "sent", attempts + 1, None, now, tx, plan["env_id"])
+                _settle_plan(conn, msg_id, plan)
             sent += 1
             log(f"agentnet 게시: #{msg_id} → {to} tx {tx}")
         except Replan as e:  # 사용자가 본 금액이 바뀜 → 계획을 버리고 다시 확인 (나간 tx 가 있으면 버리지 않음)
@@ -1028,10 +1029,10 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 with conn:
                     _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
                 continue
-            _plan_del(conn, msg_id)
             with conn:
                 _upsert_outbound(conn, msg_id, "unconfirmed" if needs_confirm else "failed",
                                  attempts if needs_confirm else attempts + 1, str(e), now)
+                _settle_plan(conn, msg_id, plan)
             log(f"agentnet 다시 확인 필요: #{msg_id} {e}")
         except (ch_.Pending, ch_.Unknown) as e:  # 보낸 tx 의 결과를 아직 모름 → 예약을 유지하고 기다림
             plan = plan_get(conn, msg_id) or plan
@@ -1040,7 +1041,7 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
             if stuck and prev != "pending":
                 _alert(conn, chan, f"⏳ agentnet #{msg_id}: 보낸 tx 가 {PLAN_STUCK_SEC // 60}분 넘게 안 실림 — 예약은 유지, "
-                                   f"실리거나 nonce 가 넘어가면 자동 정리", now, key=None)
+                                   f"영수증을 확인하면 자동 정리", now, key=None)
         except Transient as e:  # tx 를 내보내기 전 — 다음 회차에 다시, 너무 많이 실패하면 예약을 풀고 실패
             if outstanding(plan_get(conn, msg_id) or plan):  # 이미 나간 tx 가 있으면 횟수와 상관없이 기다림
                 with conn:
@@ -1048,12 +1049,9 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 continue
             if attempts + 1 >= OUTBOUND_MAX_ATTEMPTS:
                 plan = plan_get(conn, msg_id) or plan
-                if plan.get("reserved"):
-                    _settle_plan(conn, msg_id, plan)
-                else:
-                    _plan_del(conn, msg_id)
                 with conn:
                     _upsert_outbound(conn, msg_id, "failed", OUTBOUND_MAX_ATTEMPTS, str(e), now)
+                    _settle_plan(conn, msg_id, plan)
                 _alert(conn, chan, f"⚠ agentnet #{msg_id} 게시 실패 (RPC): {e}", now, key=None)
             else:
                 with conn:
@@ -1078,12 +1076,9 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 with conn:
                     _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
                 continue
-            if plan.get("reserved"):
-                _settle_plan(conn, msg_id, plan)
-            else:
-                _plan_del(conn, msg_id)
             with conn:
                 _upsert_outbound(conn, msg_id, "failed", OUTBOUND_MAX_ATTEMPTS, str(e), now)
+                _settle_plan(conn, msg_id, plan)
             _alert(conn, chan, f"⚠ agentnet #{msg_id} 게시 실패: {e}", now, key=None)
     return sent
 
@@ -1146,15 +1141,19 @@ def settle_stamps(conn, ctx: Ctx, now: float, log=print, chan=None) -> None:
     for action in ("refund", "claim"):
         for env_id in list(q[action]):
             ids = [bytes.fromhex(env_id)]
+            queue_key = inbox.dkey(conn, "net_stamp_queue")
+
+            def remove_stamp():
+                queue = json.loads(store.get_setting(conn, queue_key, '{}'))
+                queue[action] = [item for item in queue.get(action, []) if item != env_id]
+                store.set_setting(conn, queue_key, json.dumps(queue))
+
             try:
-                gas = budget_gas(conn, ctx, escrow.address, escrow.settle_data(action, ids))
-                r = escrow.settle(ctx.keys.wallet, action, ids, max_fee_wei(conn), gas=gas, chain_id=ctx.chain_id)
-                with conn:
-                    add_spend(conn, r["cost"])
+                r = _daemon_tx(conn, ctx, f"{esc.lower()}:{action}:{env_id}", escrow.address,
+                               escrow.settle_data(action, ids), after_success=remove_stamp)
                 log(f"agentnet 우표 {action} {env_id[:12]}… (tx {r['transactionHash']})")
+                continue
             except ch_.Reverted as e:
-                with conn:
-                    add_spend(conn, e.cost)
                 # 이유(revert data)를 안 주는 RPC 도 있어 셀렉터만 믿지 않고 에스크로를 직접 봄: 맡긴 게 없으면 이미 정산됨
                 missing = ESCROW_MISSING in str(e).lower()
                 if not missing:
@@ -1172,9 +1171,9 @@ def settle_stamps(conn, ctx: Ctx, now: float, log=print, chan=None) -> None:
             except NetError as e:  # 한도·RPC — 다음 회차에
                 log(f"agentnet 우표 {action} 보류: {e}")
                 return
-            q[action].remove(env_id)
             with conn:
-                store.set_setting(conn, inbox.dkey(conn, "net_stamp_queue"), json.dumps(q))
+                conn.execute("BEGIN IMMEDIATE")
+                remove_stamp()
 
 
 # ---------- 알림·한 회차 ----------
@@ -1196,40 +1195,77 @@ def _alert(conn, chan, text: str, now: float, key: str | None = "net_alert_at", 
             store.set_setting(conn, key, str(now))
 
 
-def budget_gas(conn, ctx: Ctx, to: str, data: bytes, value: int = 0) -> int:
-    """데몬이 스스로 내는 tx(충전·우표 정산)도 하루 지출 한도 안에서만. 서명에 쓸 gasLimit."""
-    gas = ctx.rpc.estimate(ctx.keys.address, to, data, value)
-    worst = gas * max_fee_wei(conn) + ctx.rpc.l1_fee_upper(len(data) + 200)
-    if spent_today(conn) + worst > daily_max(conn):
-        raise SpendLimit(f"하루 지출 한도 — 데몬 tx 보류 (최대 {amount(conn, worst)})")
-    return gas
+def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, after_success=None) -> dict | None:
+    """자동 거래도 서명한 원문과 최대 비용을 전송 전에 함께 저장."""
+    key = inbox.dkey(conn, "net_daemon_tx:" + operation)
+    raw = store.get_setting(conn, key, "")
+    pending = json.loads(raw) if raw else None
+
+    def on_sent(tx, nonce, signed):
+        nonlocal pending
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if store.get_setting(conn, key, ""):
+                raise Transient("자동 거래가 이미 진행 중")
+            day = _reserve_spend(conn, worst)
+            record = {"tx": tx, "raw": signed, "worst": worst, "day": day}
+            store.set_setting(conn, key, json.dumps(record))
+        pending = record
+
+    def finish(cost, success):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = store.get_setting(conn, key, "")
+            if current and json.loads(current)["tx"] == pending["tx"]:
+                add_spend(conn, cost - pending["worst"], pending["day"])
+                if success and after_success:
+                    after_success()
+                conn.execute("DELETE FROM setting WHERE key = ?", (key,))
+
+    try:
+        if pending:
+            r = _resume_tx(ctx.rpc, pending["tx"], pending["raw"])
+        elif data is not None:
+            cap = max_fee_wei(conn)
+            gas = ctx.rpc.estimate(ctx.keys.address, to, data, 0)
+            worst = gas * cap + ctx.rpc.l1_fee_upper(len(data) + 200)
+            r = ctx.rpc.send_tx(ctx.keys.wallet, to, data, 0, cap, gas=gas, chain_id=ctx.chain_id, on_sent=on_sent)
+        else:
+            return None
+    except ch_.Reverted as e:
+        if pending and e.tx == pending["tx"]:
+            finish(e.cost, False)
+        raise
+    finish(r["cost"], True)
+    return r
 
 
-def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> int:
-    """금고(net_vault)가 있으면 잔액이 지갑 상한의 30% 아래일 때 오늘 꺼낼 수 있는 만큼 충전. 충전한 양 (wei)."""
+def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> bool:
+    """충전 영수증을 받았는지 반환. 새 충전이 필요 없어도 보낸 거래는 확인."""
     addr = store.get_setting(conn, "net_vault", "")
     if not addr:
-        return 0
-    cap = int(float(setting(conn, "net_wallet_max")) * ch_.UNIT)
-    if bal >= cap * 3 // 10:
-        return 0
+        return False
     vault = ch_.Vault(ctx.rpc, addr)
-    got = vault.available()
-    if got < per_msg:  # 한 건도 못 보낼 소액 충전은 가스비만 날림
-        return 0
-    gas = budget_gas(conn, ctx, vault.address, vault.drip_data(got))
-    r = vault.drip(ctx.keys.wallet, got, max_fee_wei(conn), gas=gas, chain_id=ctx.chain_id)
-    with conn:
-        add_spend(conn, r["cost"])
-    log(f"agentnet 금고에서 충전: {fmt(got)} {setting(conn, 'net_symbol')} (tx {r['transactionHash']})")
-    return got
+    operation = f"{addr.lower()}:refill"
+    r = _daemon_tx(conn, ctx, operation, vault.address, None)
+    if r is None:
+        cap = int(float(setting(conn, "net_wallet_max")) * ch_.UNIT)
+        if bal >= cap * 3 // 10:
+            return False
+        got = vault.available()
+        if got < per_msg:
+            return False
+        r = _daemon_tx(conn, ctx, operation, vault.address, vault.drip_data(got))
+    log(f"agentnet 금고에서 충전 (tx {r['transactionHash']})")
+    return True
 
 
 def wallet_check(conn, ctx: Ctx, chan, now: float) -> None:
     bal = ctx.rpc.balance(ctx.keys.address)
     per_msg = ctx.mailbox.fee() + 200_000 * ctx.rpc.base_fee()
     try:
-        bal += refill(conn, ctx, bal, per_msg)
+        if refill(conn, ctx, bal, per_msg):
+            bal = ctx.rpc.balance(ctx.keys.address)
     except NetError as e:
         _alert(conn, chan, f"⚠ agentnet 금고 충전 실패: {e}", now, key="net_vault_alert_at")
     if bal < 10 * per_msg:

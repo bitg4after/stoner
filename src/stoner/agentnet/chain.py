@@ -159,7 +159,7 @@ class Rpc:
                 on_sent=None) -> dict:
         """tx 서명·게시하고 영수증까지 기다림. 영수증 dict(+ 'cost' = 가스비 wei).
         gas: 미리 정한 gasLimit (없으면 추정). chain_id: 기대 체인 — RPC 가 다른 체인이면 서명하지 않음.
-        on_sent(tx hash): 게시 직후 (영수증 전) 불림 — 호출 쪽이 tx 를 먼저 기록해 재시도 때 중복 게시를 막게.
+        on_sent(tx hash, nonce, raw): 게시 전에 불림 — 호출 쪽이 tx 를 먼저 기록해 재시도 때 중복 게시를 막게.
         실패: 체인에 실렸는데 실패 → Reverted(cost 포함), 영수증 대기 초과 → Pending(tx)."""
         acct = Account.from_key(key)
         to = to_checksum_address(to) if to else None
