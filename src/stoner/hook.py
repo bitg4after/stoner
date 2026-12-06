@@ -205,6 +205,36 @@ WAIT_CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "S
 WAIT_PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"  # waittab.PENDING_SQL
 
 
+def _legacy_dispatcher_lineage(conn, session_id: str) -> tuple[int, dict[int, str | None]] | None:
+    row = conn.execute(
+        "SELECT pid FROM agent_session WHERE session_id = ? AND agent = 'claude' AND pid > 1 "
+        "AND pid_start_id IS NULL AND ended_at IS NULL AND continued_in IS NULL", (session_id,),
+    ).fetchone()
+    if row:
+        from stoner import mailbox
+        if mailbox.is_dispatcher(conn, session_id):
+            pid = row[0]
+            chain = mailbox._ancestors(os.getppid())
+            if chain.get(pid):
+                return pid, chain
+    return None
+
+
+def _record_legacy_dispatcher_start(conn, session_id: str, pid: int, chain: dict[int, str | None]) -> None:
+    from stoner import mailbox, proc
+
+    # Use the existing hook write transaction so a concurrent registration or role change
+    # cannot slip between the nearest-session check and the conditional write.
+    if (mailbox.is_dispatcher(conn, session_id)
+            and mailbox.runs_under_session(conn, session_id, chain, allow_legacy=True, warn_legacy=False)
+            and proc.start_id(pid) == chain[pid]):
+        conn.execute(
+            "UPDATE agent_session SET pid_start_id = ? WHERE session_id = ? AND agent = 'claude' "
+            "AND pid = ? AND pid_start_id IS NULL AND ended_at IS NULL AND continued_in IS NULL",
+            (chain[pid], session_id, pid),
+        )
+
+
 def handle(agent: str, payload: dict, now: float) -> str | None:
     """기록 후, 주입 가능한 이벤트면 대기 메시지를 hook 출력 JSON 으로 반환."""
     session_id = payload.get("session_id")
@@ -235,6 +265,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
     with timing.measure("db_open"):
         conn = store.connect()
+    legacy_lineage = None
+    if agent == "claude" and event in ("UserPromptSubmit", "Stop"):
+        # Probe the OS ancestry before the hook takes its usual write lock.
+        legacy_lineage = _legacy_dispatcher_lineage(conn, session_id)
     with timing.measure("db_transaction"), conn:
         state = store.session_state(conn, session_id)
         if state is None:
@@ -268,6 +302,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
                                 # top 의 cmux 이동에 씀 (알림은 adapters.cmux_surface_of)
                                 cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
             store.touch_worktrees(conn, session_id, roots, now, worked)
+        if legacy_lineage:
+            _record_legacy_dispatcher_start(conn, session_id, *legacy_lineage)
         if event == "PostToolUse":  # M1c: renew the lease only when one active assignment can be inferred
             from stoner import assignment
             assignment.renew_on_tool_use(conn, session_id)

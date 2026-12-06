@@ -373,16 +373,29 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     let prs = created_prs(payload, event)?;
 
     let mut conn = db::open()?;
-    let state: Option<(Option<f64>, Option<i64>, Option<String>)> = conn
+    let state: Option<(Option<f64>, Option<i64>, Option<String>, bool)> = conn
         .query_row(
-            "SELECT ended_at, pid, continued_in FROM agent_session WHERE session_id = ?",
+            "SELECT ended_at, pid, continued_in, agent = 'claude' AND pid_start_id IS NULL \
+             FROM agent_session WHERE session_id = ?",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((ended, pid, continued)) = state else {
+    let Some((ended, pid, continued, legacy_claude)) = state else {
         return Err(Fail::Delegate);
     };
+    // Dispatcher prompts already delegate below. For Stop, only a legacy Claude
+    // registration can need the Python process-identity check.
+    if agent == "claude"
+        && event == "Stop"
+        && legacy_claude
+        && ended.is_none()
+        && continued.is_none()
+        && pid.is_some_and(|p| p > 1)
+        && mailbox::is_dispatcher(&conn, session_id)?
+    {
+        return Err(Fail::Delegate);
+    }
     let continued = continued.is_some_and(|c| !c.is_empty());
     if WAIT_CLEAR_EVENTS.contains(&event)
         && conn
