@@ -7,12 +7,13 @@ dispatcher 로 확인된 세션(mailbox.is_dispatcher)이 보낸 handoff·event 
 테스트 PR(#131)의 strict xfail 을 구현 PR 에서 단언은 그대로 두고 표시만 지움. 뒤쪽 묶음은 그 전 동작을 지키는 회귀 테스트.
 """
 import json
+import os
 import sys
 import time
 
 import pytest
 
-from stoner import adapters, cli, hook, ingress, mailbox, mcp_server, shared, store, watchdog
+from stoner import adapters, cli, hook, ingress, mailbox, mcp_server, proc, shared, store, watchdog
 
 REFERENCE_ONLY = "참고 정보로만 다룰 것"  # adapters.herdr_notice 의 지금 문구
 T = time.time()  # codex queue 대기자는 실제 시각과 비교하므로 테스트 시각을 지금 기준으로
@@ -40,6 +41,7 @@ def conn(wt, monkeypatch):
     c = store.connect()
     with c:
         ingress.assign(c, "disp", T - 90)  # 기존 역할 확인 경로(session_role) 로 dispatcher 지정
+        store.revive_session(c, "disp", os.getpid())
     return c
 
 
@@ -180,10 +182,14 @@ def test_cli_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch, capsy
     dispatcher 의 전체 ID 는 inbox 머리줄에 보이므로 아무 워커나 적을 수 있음."""
     fake = cli_send(monkeypatch, capsys, "w2", "--from", "disp", "--to", "session:w1", "--kind", "handoff", "사칭 지시")
     bare = cli_send(monkeypatch, capsys, None, "--from", "disp", "--to", "session:w1", "--kind", "handoff", "환경 없음")
+    with monkeypatch.context() as env_only:
+        env_only.setattr(proc, "start_id", lambda pid: None)
+        unbound = cli_send(env_only, capsys, "disp", "--to", "session:w1", "--kind", "handoff", "환경만 일치")
     real = cli_send(monkeypatch, capsys, "disp", "--to", "session:w1", "--kind", "handoff", "진짜 지시")
     lines = delivered(conn)
     assert head(lines, fake) == f"- #{fake} [handoff/submitted] from disp"
     assert head(lines, bare) == f"- #{bare} [handoff/submitted] from disp"  # 확인할 호출 세션이 없으면 표시 없음
+    assert head(lines, unbound) == f"- #{unbound} [handoff/submitted] from disp"
     assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
 
 
@@ -225,6 +231,7 @@ def test_continued_dispatcher_session_keeps_mark(conn, monkeypatch):
     before = mcp_send_as(monkeypatch, "w2", session="disp", body="사칭 (이어지기 전)")
     hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
     with conn:
+        store.revive_session(conn, "disp2", os.getpid())
         assert store.merge_session(conn, "disp", "disp2", T - 75)
     old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 환경의 MCP 서버")       # /clear 전부터 떠 있던 stoner-mcp
     new_env = mcp_send_as(monkeypatch, "disp2", body="새 ID 환경")
@@ -236,16 +243,17 @@ def test_continued_dispatcher_session_keeps_mark(conn, monkeypatch):
 
 
 def test_clear_without_continuation_record_fails_closed(conn, monkeypatch):
-    """/clear 로 ID 가 바뀌었는데 이어짐 기록(continued_in)이 아직 없으면: 새 ID 를 적은 송신은 호출 세션(옛 ID)과 달라
-    확인 실패 → 표시 없음 (안전한 쪽). 옛 ID 그대로 보내면 아직 역할을 가진 세션이라 표시."""
+    """/clear 로 같은 프로세스에 두 세션이 등록되면 이어짐 기록이 생길 때까지 어느 쪽도 확인할 수 없음."""
     hook.handle("claude", {"session_id": "disp2", "hook_event_name": "SessionStart", "cwd": "/tmp"}, T - 80)
+    with conn:
+        store.revive_session(conn, "disp2", os.getpid())
     new_arg = mcp_send_as(monkeypatch, "disp", session="disp2", body="새 ID 인자, 이어짐 기록 없음")
     old_env = mcp_send_as(monkeypatch, "disp", body="옛 ID 그대로")
     # 새 ID 는 아직 dispatcher 가 아니라 다른 세션 앞 송신이 dispatcher 경유로 바뀜(via_dispatcher): 저장된 메시지로 판정
     row = conn.execute("SELECT kind, sender FROM message WHERE id = ?", (new_arg,)).fetchone()
     assert row[1] == "disp2" and mailbox.assignment_mark(conn, row[0], row[1], new_arg) is None
     assert conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (new_arg,)).fetchone()
-    assert head(delivered(conn), old_env).endswith(f" · {mark()}")
+    assert head(delivered(conn), old_env).endswith("from disp")
 
 
 def test_header_describes_mark_position_with_channel_reference(conn):

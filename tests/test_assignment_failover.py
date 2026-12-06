@@ -930,7 +930,7 @@ def trust_dispatcher(conn) -> None:
     from stoner import ingress
     with conn:
         ingress.assign(conn, DISP, NOW - 900)
-        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), DISP))
+        store.revive_session(conn, DISP, os.getpid())
 
 
 def test_supersedes_closes_the_old_task_and_failover_leaves_it(conn):

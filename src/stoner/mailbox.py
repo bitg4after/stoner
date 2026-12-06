@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +23,8 @@ BODY_LIMIT = 4000
 ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 
 _EN = {"to_value 필요": "to_value required",
+       "경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함":
+           "Warning: dispatcher session {session} has no recorded process start time. Using the legacy PID check.",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
        "첨부는 channel 주소로 보낼 때만": "attachments only go to channel addresses",
        "--reassign 은 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. "
@@ -200,7 +203,7 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None,
+         reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
          supersedes=()) -> str:
     """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
     닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
@@ -527,40 +530,61 @@ ASSIGNMENT_KINDS = ("handoff", "event")
 
 
 def caller_session(conn) -> str | None:
-    """이 프로세스를 부른 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
+    """호출 환경이 가리키는 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
     이어진 세션 (claim_codex_launch 가 continued_in 으로 이음). 둘 다 없으면 None.
     권한 근거가 아님 (에이전트는 자기 셸 환경을 바꿀 수 있음): 작업 배정 표시 문구에만 씀."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("STONER_LAUNCH_ID")
     return store.resolve_session(conn, sid) if sid else None
 
 
-def _ancestors(pid: int, hops: int = 16) -> list[int]:
-    """pid and its parent processes, nearest first (proc.parent_of: /proc or the system ps by absolute path, never
+def _ancestors(pid: int, hops: int = 16) -> dict[int, str | None]:
+    """Process IDs and their start times, nearest first (proc.parent_of: /proc or the system ps by absolute path, never
     the caller's PATH; stops at init or when the OS cannot say)."""
-    from stoner.proc import parent_of
-    chain = [pid]
-    while len(chain) <= hops:
-        found = parent_of(chain[-1])
+    from stoner.proc import parent_of, start_id
+    chain = {}
+    for _ in range(hops + 1):
+        chain[pid] = start_id(pid)
+        found = parent_of(pid)
         if not found or found[0] <= 1 or found[0] in chain:
             break
-        chain.append(found[0])
+        pid = found[0]
     return chain
 
 
-def runs_under_session(conn, session_id: str, chain: list[int] | None = None) -> bool:
-    """Is this process the agent process of `session_id` or one of its children? Unlike caller_session (an
-    environment value the agent can set), a worker cannot place its commands under another session's process.
-    Unknown (no pid, an ended session, or Codex, whose sessions share one app-server process) → False.
-    chain: this process's lineage read beforehand (_ancestors), so the caller can read it outside a write lock."""
-    row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?",
-                       (store.resolve_session(conn, session_id),)).fetchone()
-    if not row or row[0] == "codex" or not row[1] or row[2] is not None:
+def runs_under_session(conn, session_id: str, chain: dict[int, str | None] | None = None, *,
+                       allow_legacy: bool = False) -> bool:
+    """Match the closest registered process by PID and start time. Codex may share one App Server process."""
+    session_id = store.resolve_session(conn, session_id)
+    row = conn.execute("SELECT agent, pid, pid_start_id FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
+                       (session_id,)).fetchone()
+    if not row or row[0] == "codex" or not row[1]:
         return False
-    return row[1] in (chain if chain is not None else _ancestors(os.getpid()))
+    _, pid, started = row
+    if started == "" or (started is None and not allow_legacy):
+        return False
+    chain = chain if chain is not None else _ancestors(os.getpid())
+    if pid not in chain:
+        return False
+    if started is None:
+        print(t("경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함",
+                session=session_id), file=sys.stderr)
+        return True
+    if chain[pid] != started:
+        return False
+    pids = list(chain)
+    nearer = pids[:pids.index(pid) + 1]
+    matches = conn.execute(
+        f"SELECT pid, pid_start_id FROM agent_session WHERE continued_in IS NULL "
+        f"AND (ended_at IS NULL OR COALESCE(pid_start_id, '') != '') "
+        f"AND pid IN ({','.join('?' for _ in nearer)}) AND session_id != ?", (*nearer, session_id),
+    )
+    # An ended session can still have a live process while its hook exits. Keep
+    # that boundary when the process is identifiable by its start time.
+    return not any(not other_start or chain[other_pid] in (None, other_start) for other_pid, other_start in matches)
 
 
 def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
-                   new_session: bool = False, lineage: list[int] | None = None) -> None:
+                   new_session: bool = False, lineage: dict[int, str | None] | None = None) -> None:
     """Gate for `reassign` where the ledger changes (send, shared by CLI and MCP): a handoff to one session, from
     the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise.
     The process lineage (OS calls) is read before any write — `lineage`, read by the caller before its first write
@@ -578,15 +602,15 @@ def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | N
                            to=f"{to_type}:{to_value}" if to_value else to_type))
     if not ingress.is_active_dispatcher(conn, sender):
         raise ValueError(t("--reassign 은 지금 dispatcher 만: {sender} 는 현재 dispatcher 가 아님", sender=sender))
-    if not runs_under_session(conn, sender, chain):
+    if not runs_under_session(conn, sender, chain, allow_legacy=True):
         raise ValueError(t("--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지",
                            sender=sender))
 
 
-def sender_verified(conn, sender: str) -> bool:
+def sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None) -> bool:
     """--from·MCP session 으로 적은 발신자가 호출한 세션 자신인지. 모르면 False (docs/design/dispatcher-assignment-notice.md)."""
     caller = caller_session(conn)
-    return caller is not None and store.resolve_session(conn, sender) == caller
+    return caller is not None and store.resolve_session(conn, sender) == caller and runs_under_session(conn, caller, lineage)
 
 
 def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None:

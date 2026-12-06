@@ -182,8 +182,8 @@ pub fn caller_session(conn: &Connection) -> rusqlite::Result<Option<String>> {
     }
 }
 
-/// mailbox.sender_verified: MCP session 인자로 적은 발신자가 호출한 세션 자신인지. 모르면 false
-pub fn sender_verified(conn: &Connection, sender: &str) -> rusqlite::Result<bool> {
+/// A matching environment claim still needs Python's process and session check.
+pub fn sender_matches_environment(conn: &Connection, sender: &str) -> rusqlite::Result<bool> {
     Ok(match caller_session(conn)? {
         Some(caller) => crate::db::resolve_session(conn, sender)? == caller,
         None => false,

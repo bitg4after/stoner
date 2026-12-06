@@ -260,7 +260,7 @@ def _owner_changed(conn, task_id: int, before: str, after: str, now: float) -> N
                    {"id": f"task:{task_id}@{now!r}", "task": task_id, "from": before, "to": after}, now)
 
 
-def check_supersedes(conn, kind: str, sender: str, task_ids, lineage: list[int] | None) -> list[int]:
+def check_supersedes(conn, kind: str, sender: str, task_ids, lineage: dict[int, str | None] | None) -> list[int]:
     """#265 ②: send --supersedes 의 문 (메시지를 기록하기 전). handoff 만, 지금 dispatcher 가 자기 프로세스 트리에서 부른
     것만 (--reassign 과 같은 확인: ingress.is_active_dispatcher + mailbox.runs_under_session — 발신자 글자·옛 dispatcher
     기록은 근거가 아님, PR #181 리뷰 1). 터미널 사용자는 stoner task set 으로 닫을 수 있어 여기서는 받지 않음.
@@ -273,7 +273,8 @@ def check_supersedes(conn, kind: str, sender: str, task_ids, lineage: list[int] 
     if kind != "handoff":
         raise ValueError(t("--supersedes 는 handoff 에만"))
     assignment.begin(conn)
-    if not (ingress.is_active_dispatcher(conn, sender) and mailbox.runs_under_session(conn, sender, lineage)):
+    if not (ingress.is_active_dispatcher(conn, sender)
+            and mailbox.runs_under_session(conn, sender, lineage, allow_legacy=True)):
         raise ValueError(t("--supersedes 는 지금 dispatcher 세션에서만 (호출이 그 세션에서 왔는지 확인됨)"))
     for tid in ids:
         row = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()

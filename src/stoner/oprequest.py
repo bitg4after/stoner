@@ -332,7 +332,7 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
         return None
     payload = {"v": 1, "dir": str(p), "identity": _identity(p), "body": body, "subject": subject,
                "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
-               "tags": list(tags), "sender_verified": bool(sender_verified)}
+               "tags": list(tags), "sender_process_verified": bool(sender_verified)}
     with conn:
         return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
                        refs[0].lstrip("#") if refs else None)
@@ -853,8 +853,8 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
                                         ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
                                         priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
                                         model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
-                                        # 요청 시점 확인 결과. 없으면(이 값 전에 만든 요청) 확인 안 됨
-                                        sender_verified=p.get("sender_verified") is True)
+                                        # Earlier requests recorded only a matching environment claim.
+                                        sender_verified=p.get("sender_process_verified") is True)
     except ValueError as e:
         return refuse(str(e))
     sid = conn.execute("SELECT to_value FROM message WHERE id = ?", (msg_id,)).fetchone()

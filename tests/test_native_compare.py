@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import shared, store
+from stoner import proc, shared, store
 
 PY = sys.executable
 
@@ -351,6 +351,51 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     heads = {mid: re.search(rf"#{mid}[^\\\"]*", inbox).group() for mid in ("aaaa0006", "aaaa0007")}
     assert "from c1 · dispatcher " in heads["aaaa0006"], heads
     assert heads["aaaa0007"].endswith("from c1"), heads
+
+
+@pytest.mark.parametrize("identity", ["current", "different_start", "legacy", "codex"])
+@pytest.mark.parametrize("reassign", [False, True])
+def test_mcp_dispatcher_caller_same_as_python(native_dir, tmp_path, identity, reassign):
+    results = []
+    caller_pid = os.getpid()  # parent of both MCP servers
+    assert proc.start_id(caller_pid)
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+
+        def fill(conn):
+            store.insert_session(conn, "dispatcher", "codex" if identity == "codex" else "claude",
+                                 None, [], str(tmp), caller_pid, 1)
+            store.insert_session(conn, "worker", "claude", None, [], str(tmp), None, 1)
+            # Only spawned_session for the event case, so it exercises native send's fast path.
+            conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('dispatcher', 1)")
+            if reassign:
+                conn.execute("INSERT INTO session_role (role, session_id, assigned_at) "
+                             "VALUES ('dispatcher', 'dispatcher', 1)")
+            if identity in ("different_start", "legacy"):
+                conn.execute("UPDATE agent_session SET pid_start_id = ? WHERE session_id = 'dispatcher'",
+                             ("old start" if identity == "different_start" else None,))
+
+        seed_db(tmp / "db.sqlite", fill)
+        args = dict(session="dispatcher", to="session:worker", body="new work")
+        if reassign:
+            args.update(kind="handoff", reassign=True)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "send", "arguments": args}}
+        result = subprocess.run(cmd, input=json.dumps(request) + "\n", capture_output=True, text=True,
+                                env=base_env(tmp, CLAUDE_CODE_SESSION_ID="dispatcher"), timeout=30)
+        assert result.returncode == 0, result.stderr
+        with sqlite3.connect(tmp / "db.sqlite") as conn:
+            message = conn.execute("SELECT id FROM message WHERE body = 'new work'").fetchone()
+            unverified = conn.execute("SELECT 1 FROM message_unverified_sender").fetchone()
+        expect_send = not reassign or identity in ("current", "legacy")
+        assert bool(message) == expect_send
+        assert bool(unverified) == (expect_send and identity != "current")
+        assert ("dispatcher" in result.stderr) == (reassign and identity == "legacy")
+        saved_id = message[0] if message else ""
+        response = result.stdout.replace(saved_id, "<MSG>") if saved_id else result.stdout
+        results.append((response, result.stderr))
+    assert results[0] == results[1]
 
 
 def test_mcp_stateless_ack_keeps_finished_handoff_ack_time(native_dir, tmp_path):

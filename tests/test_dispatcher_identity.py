@@ -1,0 +1,73 @@
+"""Dispatcher caller checks for task mutations and the assignment mark."""
+import os
+
+import pytest
+
+from stoner import hook, ingress, mailbox, proc, store
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    pid = os.getpid()
+    dispatcher_pid, worker_pid = pid + 10, pid + 20
+    start_ids = {pid: "10", dispatcher_pid: "1", worker_pid: "2"}
+    parents = {pid: dispatcher_pid, dispatcher_pid: 1, worker_pid: dispatcher_pid}
+    monkeypatch.setattr(proc, "start_id", start_ids.get)
+    monkeypatch.setattr(proc, "parent_of", lambda pid: (parents[pid], "test"))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "dispatcher")
+    with store.connect() as conn:
+        store.insert_session(conn, "dispatcher", "claude", None, [], "/tmp", dispatcher_pid, 1)
+        store.insert_session(conn, "recipient", "claude", None, [], "/tmp", None, 1)
+        ingress.assign(conn, "dispatcher", 1)
+        tid = conn.execute("INSERT INTO task (title, state, created_at, updated_at) "
+                           "VALUES ('old work', 'working', 1, 1) RETURNING id").fetchone()[0]
+    yield conn, tid, start_ids, parents, dispatcher_pid, worker_pid
+    conn.close()
+
+
+@pytest.mark.parametrize("option", ["reassign", "supersedes"])
+@pytest.mark.parametrize("caller", ["same_process", "different_start", "nested_session", "nested_ended", "legacy"])
+def test_task_mutation_checks_dispatcher_process(registered, capsys, option, caller):
+    conn, tid, starts, parents, dispatcher_pid, worker_pid = registered
+    with conn:
+        if caller == "legacy":
+            conn.execute("DELETE FROM agent_session WHERE session_id = 'dispatcher'")
+            conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) "
+                         "VALUES ('dispatcher', 'claude', ?, 1, 1)", (dispatcher_pid,))
+        elif caller == "different_start":
+            starts[dispatcher_pid] = "3"
+        elif caller in ("nested_session", "nested_ended"):
+            parents[os.getpid()] = worker_pid
+            store.insert_session(conn, "nested", "claude", None, [], "/tmp", worker_pid, 2)
+            if caller == "nested_ended":
+                conn.execute("UPDATE agent_session SET ended_at = 3 WHERE session_id = 'nested'")
+    flags = {"reassign": {"reassign": True}, "supersedes": {"supersedes": [tid]}}[option]
+    before = conn.execute("SELECT COUNT(*) FROM message").fetchone()
+    if caller in ("same_process", "legacy"):
+        with conn:
+            assert mailbox.send(conn, kind="handoff", sender="dispatcher", to_type="session", to_value="recipient",
+                                body="new work", now=3, **flags)
+        assert ("dispatcher" in capsys.readouterr().err) == (caller == "legacy")
+    else:
+        with pytest.raises(ValueError, match=option), conn:
+            mailbox.send(conn, kind="handoff", sender="dispatcher", to_type="session", to_value="recipient",
+                         body="new work", now=3, **flags)
+        assert conn.execute("SELECT COUNT(*) FROM message").fetchone() == before
+        assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone() == ("working",)
+
+
+def test_assignment_mark_requires_the_registered_process(registered):
+    conn, _, starts, _, dispatcher_pid, _ = registered
+    assert mailbox.sender_verified(conn, "dispatcher")
+    del starts[dispatcher_pid]
+    assert not mailbox.sender_verified(conn, "dispatcher")
+
+
+def test_session_start_refreshes_the_recorded_identity(registered, monkeypatch):
+    conn, _, starts, _, dispatcher_pid, _ = registered
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: dispatcher_pid)
+    monkeypatch.setattr(store, "_alive", lambda pid: True)
+    starts[dispatcher_pid] = "3"
+    assert not mailbox.sender_verified(conn, "dispatcher")
+    hook.handle("claude", {"session_id": "dispatcher", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 2)
+    assert mailbox.sender_verified(conn, "dispatcher")

@@ -239,6 +239,9 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if to_type == "ticket" && ticket.as_deref().is_none_or(str::is_empty) {
         ticket = to_value.clone();
     }
+    if mailbox::sender_matches_environment(conn, &sender)? {
+        return delegate("sender process identity → mailbox.sender_verified");
+    }
     let body: String = body.chars().take(BODY_LIMIT).collect();
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -247,10 +250,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         params![msg_id, kind, sender, to_type, to_value, ticket, subject, body, py::dumps_ascii_list(&refs), reply_to,
                 "normal", if kind == "handoff" { "submitted" } else { "open" }, now, now + TTL],
     )?;
-    // mailbox.send(sender_verified=False): session 인자가 호출 세션과 다르면 같은 트랜잭션에 기록 (dispatcher 배정 표시 없음)
-    if !mailbox::sender_verified(&tx, &sender)? {
-        tx.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", params![msg_id])?;
-    }
+    tx.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", params![msg_id])?;
     tx.commit()?;
     Ok(text::text("mcp.sent", en, &[("id", &msg_id)]))
 }

@@ -246,6 +246,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             )
         elif event != "SessionEnd" and not state[2] and (
                 state[0] is not None or (state[1] and not store._alive(state[1]))
+                or (agent == "claude" and event == "SessionStart")
                 or (state[1] is None and event in RETRY_PID_EVENTS)):
             # 끈 세션을 같은 ID 로 다시 열면(resume) 종료 기록과 옛 pid 가 남아 있어서 되살림.
             # 다른 세션으로 합쳐진 옛 세션(continued_in)은 되살리지 않음.
