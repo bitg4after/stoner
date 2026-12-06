@@ -215,8 +215,12 @@ def _legacy_dispatcher_lineage(conn, session_id: str) -> tuple[int, dict[int, st
         if mailbox.is_dispatcher(conn, session_id):
             pid = row[0]
             chain = mailbox._ancestors(os.getppid())
-            if chain.get(pid):
-                return pid, chain
+            if pid in chain and all(chain.values()):
+                # The first walk can see an old parent link and a new start ID.
+                # Confirm both the identities and their nearest-first order before locking.
+                confirmed = mailbox._ancestors(os.getppid())
+                if tuple(confirmed.items()) == tuple(chain.items()):
+                    return pid, confirmed
     return None
 
 
