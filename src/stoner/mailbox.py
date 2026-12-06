@@ -432,6 +432,33 @@ def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
     )
 
 
+def claim_pending(conn, session_id: str, now: float, adapter: str) -> list[Message]:
+    """hook·MCP 가 이 세션에 바로 보여 줄 메시지를 골라 전달 기록까지 한 쓰기 트랜잭션에서 (부른 쪽이 트랜잭션을 열었으면
+    그 안에서). L4 legacy 다음 경로가 sending 점유로 알리는 중인 메시지는 뺌: 그 경로의 알림은 sending 전환과 같은
+    트랜잭션에서 확정되므로, 그 뒤 여기서 같은 메시지를 또 보여 주면 두 번 알림. 그 경로가 결과를 기록함 (ok 면 전달 기록,
+    응답 유실이면 unknown 이 되어 다음 hook 이 전달). L4 가 모두 off 면 점유가 없어 이전과 같음."""
+    if not pending_for(conn, session_id, now):  # 대부분 여기서 끝남: 쓰기 잠금을 잡지 않음
+        return []
+    began = not conn.in_transaction
+    if began:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        pending = pending_for(conn, session_id, now)
+        if pending and conn.execute("SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending' "
+                                    "LIMIT 1", (session_id,)).fetchone():
+            from stoner import engine_contract  # 무거워서 점유가 있을 때만
+            skip = engine_contract.sending_messages(conn, session_id, now)
+            pending = [m for m in pending if m.id not in skip]
+        mark_delivered(conn, [m.id for m in pending], session_id, adapter, now)
+    except BaseException:
+        if began:
+            conn.rollback()
+        raise
+    if began:
+        conn.commit()
+    return pending
+
+
 # 상태 없는 ack 는 끝난 handoff 의 확인 시각을 옮기지 않음: 그 시각이 완료 시각(tabs._done_at)·옛 기록의 완료 상한
 # (tasks._legacy_done_by)이라, 다시 읽었다고 옮기면 오래전에 끝난 일이 최근 완료로 다시 보임. 처음 확인은 기록함
 STATELESS_ACK_SQL = (
