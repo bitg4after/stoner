@@ -137,7 +137,8 @@ CREATE TABLE IF NOT EXISTS memo (
     created_at      REAL NOT NULL,
     done_at         REAL
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
-    -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지)
+    -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지),
+    -- for_user(1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 — top 의 사용자 메모)
 );
 -- 작업 태그 (tags.py). 작업 단위 하나에 여러 개. source: 붙인 경로 (cli·mcp·msg:<handoff ID>·이전 작업 단위 ID)
 CREATE TABLE IF NOT EXISTS work_tag (
@@ -650,7 +651,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
               ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
               ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT"),
-              ("spawned_work", "launch_expires_at", "REAL")]
+              ("spawned_work", "launch_expires_at", "REAL"), ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
 SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF

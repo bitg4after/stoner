@@ -99,6 +99,8 @@ _EN = {
     "이전 ID       {ids}  (같은 대화, 기록 합침)": "Earlier IDs  {ids}  (same conversation, records merged)",
     "{n}회": "{n}x",
     "PR (hook 기록)": "PRs (seen by hook)",
+    "승인 {n}": "Approvals {n}", "승인 (사용자가 미리 허락한 범위)": "Approvals (scope the user approved in advance)",
+    "허락한 범위": "Approved scope", "기한": "Until", "근거 없음": "no source",
     " (추정)": " (guessed)", "메모": "Memos", "메모 {n}": "Memos {n}", "직접": "you", "남긴 곳": "from", "남긴 곳     직접 (top 또는 터미널)": "from        you (top or terminal)",
     "없음 — stoner memo '내용' 또는 에이전트에게 '메모해 둬'":
         "none — stoner memo '<text>' or ask an agent to note it",
@@ -754,6 +756,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         events,
         messages,
         memos,
+        approvals_section(conn, now, root),
         settings_section(conn, settings_page),
     ]
 
@@ -1099,26 +1102,31 @@ def memo_lineage_lines(conn, memo_id: str) -> tuple[str, list]:
 
 MEMO_FILTERS = ("open", "done", "all")
 MEMO_KINDS = {"approved": "승인", "pending": "대기 작업", "done": "완료 기록", "note": "기록"}
-# 메모 대상자 (설계 8.2): 사람이 직접(top·터미널) 남김 · 채널 글이 메모로 감 · 승인 메모(근거가 사용자 채널 메시지로 확인됨)
-_MEMO_USER_SQL = "(author IS NULL OR kind = 'approved' OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))"
+# 메모 대상자 (설계 8.2): 사람이 직접(top·터미널) 남김 · 채널 글이 메모로 감 · 에이전트가 대화를 보고 사용자를 위해
+# 남김(for_user). 승인 메모는 메모 탭에 두지 않고 승인 탭으로 (approvals_section)
+_MEMO_USER_SQL = "(author IS NULL OR for_user = 1 OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))"
 
 
 def memo_audience_sql(name: str) -> str | None:
     return {"user": _MEMO_USER_SQL, "agent": f"NOT {_MEMO_USER_SQL}"}.get(name)
 
 
+def _memo_status(m, now: float) -> tuple[str, str]:
+    if m.done_at is not None:
+        return t("완료"), "muted"
+    if m.kind == "approved" and m.expired(now):
+        return t("만료"), "warn"
+    return t("열림"), "accent"
+
+
 def memo_section(conn, now: float, root: str, limit: int, state: str, query: str, audience: str = "all") -> Section:
     titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
+    where = " AND ".join(w for w in (f"NOT {memo.APPROVED_SQL}", memo_audience_sql(audience)) if w)
     rows = memo.find(conn, include_done=state != "open", done_only=state == "done",
-                     query=query, literal_query=True, limit=limit, where_sql=memo_audience_sql(audience))
+                     query=query, literal_query=True, limit=limit, where_sql=where)
     items = [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
     for m in rows:
-        if m.done_at is not None:
-            status, role = t("완료"), "muted"
-        elif m.kind == "approved" and m.expired(now):
-            status, role = t("만료"), "warn"
-        else:
-            status, role = t("열림"), "accent"
+        status, role = _memo_status(m, now)
         items.append(cell_item([
             (f"{status} {t(MEMO_KINDS.get(m.kind, m.kind))}", role), (_memo_title(m), ""),
             (_memo_unit(m, root), "accent"), (f"#{m.id}", "id"),
@@ -1136,11 +1144,33 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
                    meta={"memos": True})
 
 
+def approvals_section(conn, now: float, root: str, limit: int = 50) -> Section:
+    """승인 탭: 사용자가 채널 메시지로 미리 허락한 범위(approved 메모). 열린 것 먼저, 끝난 것도 남김.
+    모두 사용자 승인이라 위 대상자 탭과 상관없음. 항목은 메모라 Enter 상세·t 계보(근거 대화)·x 끝냄이 그대로 됨."""
+    titles = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE title IS NOT NULL"))
+    rows = memo.find(conn, include_done=True, limit=limit, where_sql=memo.APPROVED_SQL)
+    items = []
+    for m in rows:
+        status, role = _memo_status(m, now)
+        until = "-" if m.until is None else time.strftime("~%m-%d %H:%M", time.localtime(m.until))
+        items.append(cell_item([
+            (status, role), (_memo_title(m), ""), (_memo_unit(m, root), "accent"),
+            (until, "warn" if m.expired(now) else "time"), (f"← #{m.source}" if m.source else t("근거 없음"), "id"),
+            (f"#{m.id}", "id"), (memo_source(m, titles), "muted"),
+        ], "memo", str(m.id)))
+    return Section(t("승인 (사용자가 미리 허락한 범위)"), items or [Item(t("없음"))], tab=t("승인 {n}", n=len(rows)),
+                   priority_columns=True,
+                   headers=[t("상태"), t("허락한 범위"), t("작업"), t("기한"), t("근거"), t("ID"), t("남긴 곳")],
+                   meta={"approvals": True})
+
+
 def memo_source(m, titles: dict[str, str]) -> str:
-    """남긴 곳: 세션이면 세션 제목(없으면 ID 앞 8자리), top·터미널에서 직접 남겼으면 '직접'."""
+    """남긴 곳: 세션이면 세션 제목(없으면 ID 앞 8자리), top·터미널에서 직접 남겼으면 '직접'.
+    세션이 사용자를 위해 남긴 메모(for_user)는 뒤에 '→ 사용자'."""
     if not m.author:
         return t("직접")
-    return fit(titles.get(m.author) or m.author[:8], 24)
+    name = fit(titles.get(m.author) or m.author[:8], 24)
+    return f"{name} → {t('사용자')}" if m.for_user else name
 
 
 def _memo_unit(m, root: str) -> str:
@@ -2572,6 +2602,9 @@ class App:
         if self.sections and self.sections[self.active].meta.get("memos"):
             extra = [t("→/Enter 상세"), t("t 계보"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [*aud, t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("q 종료")]
+        if self.sections and self.sections[self.active].meta.get("approvals"):
+            extra = [t("→/Enter 상세"), t("t 계보"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
+            return [t("← 탭으로"), t("[ ] 탭"), *extra, t("↑↓ 선택"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
             return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
                     t("t 태그"), t("r 갱신"), t("q 종료")]

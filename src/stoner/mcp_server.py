@@ -53,7 +53,7 @@ def _tag_new_notice(conn, spec: str | None) -> str:
 
 ROUTINE_FIELDS = {
     "send": {"body", "to", "reply_to", "kind", "subject", "ticket", "refs", "tags"},
-    "memo": {"body", "kind", "ticket"},
+    "memo": {"body", "kind", "ticket", "for_user"},
     "memo_edit": {"id", "body", "kind"},
     "memo_done": {"id", "undo"},
     "tag": {"action", "tags", "ticket", "task", "name"},
@@ -226,7 +226,7 @@ def call(name: str, args: dict) -> str:
             fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
             if name == "memo":
                 mid = memo.add(conn, args["body"], now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
-                               **fields)
+                               for_user=args.get("for_user") is True, **fields)
                 return t("mcp.memo_saved") + "\n" + memo.line(memo.get(conn, mid), now, ROOT)
             if name == "memo_edit":
                 return t("mcp.memo_updated") + "\n" + memo.line(

@@ -83,6 +83,8 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 - stoner 자체가 오류를 내거나 느리면: MCP `bug_draft`(description, incident) — 가린 초안 요약과 [이슈 올리기] 버튼이 사용자 채널로 감. 이슈는 사용자만 올림 (직접 `gh issue create` 하지 말 것)
 - CLI: `stoner memo "내용" [--ticket APP-1]` · `stoner memo` (열린 메모) · `stoner memo --show ID` (한 건 전체, 줄바꿈 그대로) · `stoner memo --search 키워드` · `stoner memo --edit ID "새 내용"` · `stoner memo --done ID` · `--all` 끝낸 것까지
 - ticket 을 안 주면 지금 위치한 worktree 의 티켓에 붙고, 남긴 세션도 기록됨 (Codex 는 `--session`/`session` 으로 세션 ID 를 넘김)
+- 사용자용 표시: 사용자가 "메모해 둬" 라고 했거나, 대화를 보고 **사용자가 나중에 볼 수 있게** 남기는 메모(사용자가 내린 결정·약속한 일·사용자가 챙겨야 할 것)는 MCP `memo`(…, for_user=true) / CLI `stoner memo --for-user "내용"` 로 남김. top 의 위 '사용자' 탭에 나옴. 에이전트 자신의 작업 기록·대기 메모에는 붙이지 말 것 (에이전트 탭)
+- 승인 메모(approved)는 top 의 메모 탭이 아니라 옆 탭 '승인' 에 따로 모임 (열림·만료·완료, 기한, 근거 메시지)
 - `stoner top` 의 메모 탭·작업 상세·세션 상세에도 보임 (e 로 고치기, x 로 끝냄·되돌림). 메모 탭의 '＋ 새 메모'·n, 작업 상세의 메모 제목 줄·n 으로 top 에서 바로 남김 (화면 가운데 입력 상자: 여러 줄·화살표로 커서 이동, 첫 줄이 목록 제목. 작업 상세에서 남기면 그 작업에 붙음). `stoner status` 끝에 열린 메모가 나옴
 
 ## 태그

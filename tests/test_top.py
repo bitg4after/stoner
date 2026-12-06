@@ -93,8 +93,8 @@ def test_navigation(db, monkeypatch):
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
-    for _ in range(5):
-        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환, 이벤트는 옆 흐름 창)
+    for _ in range(6):
+        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 승인 → 설정 → 할 일 → 세션 (순환, 이벤트는 옆 흐름 창)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -126,12 +126,11 @@ def test_left_tabs_focus(db):
     app.handle(curses.KEY_DOWN, 40)
     app.handle(curses.KEY_DOWN, 40)
     assert app.active == 3                  # 할 일 → 세션 → 작업
-    for _ in range(6):
+    for _ in range(7):
         app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 6                  # 마지막 탭(설정)에서 멈춤
-    app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_UP, 40)
+    assert app.active == 7                  # 마지막 탭(설정)에서 멈춤
+    for _ in range(4):
+        app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_RIGHT, 40)        # → 목록으로 (작업)
     assert not app.on_tabs and app.active == 3
     app.handle(curses.KEY_LEFT, 40)
@@ -479,8 +478,8 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
 def test_settings_tab_switches_language_and_style(db):
     app = top.App("/r", 5)
     app.reload()
-    app.active = 6
-    assert app.sections[6].items[0].ref == "lang" and app.style == "badge"
+    app.active = 7
+    assert app.sections[7].items[0].ref == "lang" and app.style == "badge"
     app.handle(10, 40)                                  # Enter → 언어 편집 시작 (아직 안 바뀜)
     assert app.editing == "lang" and top.i18n.lang() == "ko"
     app.handle(curses.KEY_RIGHT, 40)                    # → 다음 값 = English
@@ -489,7 +488,7 @@ def test_settings_tab_switches_language_and_style(db):
     assert top.i18n.lang() == "ko" and not app.on_tabs and app.editing == "lang"
     app.handle(27, 40)                                  # Esc → 편집 끝
     assert app.editing is None
-    app.cursor[6] = 1
+    app.cursor[7] = 1
     app.handle(10, 40)
     app.handle(curses.KEY_RIGHT, 40)                    # 스타일 → panel
     assert app.style == "panel"
@@ -500,7 +499,7 @@ def test_settings_tab_switches_language_and_style(db):
     app.draw(scr)
     assert any("◀" in scr.line(y) and "▶" in scr.line(y) for y in range(24))  # 편집 중 표시
     app.handle(curses.KEY_DOWN, 40)                     # ↓ 는 편집 끝내고 다음 줄로
-    assert app.editing is None and app.cursor[6] == 2
+    assert app.editing is None and app.cursor[7] == 2
     app.handle(curses.KEY_LEFT, 40)                     # 편집 중 아니면 ← 는 탭으로
     assert app.on_tabs
     for style in ("panel", "table", "badge"):
@@ -524,7 +523,7 @@ def test_palettes(db):
     assert top.hex256("#000000") == 16 and top.hex256("#ffffff") == 231 and top.hex256("#808080") == 244
     app = top.App("/r", 5)
     app.reload()
-    assert app.sections[6].items[2].ref == "palette" and top._palette == "terminal"
+    assert app.sections[7].items[2].ref == "palette" and top._palette == "terminal"
     seen = []
     for _ in top.PALETTE_ORDER:
         seen.append(top._palette)
@@ -582,11 +581,11 @@ def test_page_keys_on_left_tabs(db):
     app.reload()
     app.handle(curses.KEY_LEFT, 40)                     # 왼쪽 탭에 커서
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.on_tabs and app.active == 6              # PgDn → 마지막 탭
+    assert app.on_tabs and app.active == 7              # PgDn → 마지막 탭
     app.handle(curses.KEY_PPAGE, 40)
     assert app.on_tabs and app.active == 1              # PgUp → 첫 탭
     app.handle(curses.KEY_END, 40)
-    assert app.active == 6
+    assert app.active == 7
     app.handle(21, 40)                                  # Ctrl+U 도 같음
     assert app.active == 1 and app.on_tabs
 
@@ -1115,12 +1114,11 @@ def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired
         memo.done(conn, closed, now)
     app = top.App("/r", 5)
     app.reload()
-    app.active = 5
+    app.active = 6  # 승인 탭 (메모 탭 다음)
     screen = FakeScreen(22, 48)
     app.draw(screen)
     preview = next((screen.line(y) for y in range(22) if "Release" in screen.line(y)), "")
-    assert expired in preview and approved in preview
-    app.handle(curses.KEY_DOWN, 22)
+    assert expired in preview and any(approved in screen.line(y) for y in range(22))  # 탭 이름
     app.handle(10, 22)
     assert app.detail[3] == str(approved_id)
     assert source in text(app.detail[1]) and expired in text(app.detail[1])
@@ -1131,8 +1129,9 @@ def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired
     app.draw(screen)
     assert app.message in screen.line(21)
     app.handle(27, 22)
+    app.active = 5
     app.handle(ord("f"), 22)
-    assert {it.ref for it in app.sections[5].items if it.kind == "memo"} == {str(closed), str(approved_id)}
+    assert {it.ref for it in app.sections[5].items if it.kind == "memo"} == {str(closed)}  # 승인은 메모 탭에 없음
     assert any(it.text.startswith(done) for it in app.sections[5].items)
 
 
@@ -1461,20 +1460,21 @@ def test_event_audience_sql_matches_python(db):
         assert got == {i + 1 for i, case in enumerate(EVENT_CASES) if case[3] == name}, name
 
 
-MEMO_CASES = [  # (author, kind, from channel, expected)
-    (None, "note", False, "user"),
-    ("sess-1", "approved", False, "user"),
-    ("sess-1", "note", True, "user"),
-    ("sess-1", "note", False, "agent"),
-    ("sess-1", "pending", False, "agent"),
+MEMO_CASES = [  # (author, kind, from channel, for_user, expected) — 승인은 메모 탭이 아니라 승인 탭
+    (None, "note", False, False, "user"),            # 사람이 직접 남김
+    ("sess-1", "note", True, False, "user"),         # 채널 글이 메모로 감
+    ("sess-1", "note", False, True, "user"),         # 에이전트가 대화를 보고 사용자를 위해 남김
+    ("sess-1", "note", False, False, "agent"),
+    ("sess-1", "pending", False, False, "agent"),
+    ("sess-1", "approved", False, False, "approval"),
 ]
 
 
 def _memos(conn):
     conn.execute("DELETE FROM memo")
-    for i, (author, kind, channel, _) in enumerate(MEMO_CASES):
-        conn.execute("INSERT INTO memo (id, body, author, created_at, kind) VALUES (?, ?, ?, ?, ?)",
-                     (i + 1, f"memo {i + 1}", author, 100 + i, kind))
+    for i, (author, kind, channel, for_user, _) in enumerate(MEMO_CASES):
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind, for_user) VALUES (?, ?, ?, ?, ?, ?)",
+                     (i + 1, f"memo {i + 1}", author, 100 + i, kind, int(for_user)))
         if channel:
             conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, memo_id, "
                          "received_at) VALUES ('telegram', ?, 't', 'u', 'x', 'memo', ?, 0)", (f"m{i}", i + 1))
@@ -1492,7 +1492,7 @@ def test_memo_audience_tab_is_independent_of_state_filter(db):
     def shown():
         return {int(it.ref) for it in app.sections[app.active].items if it.kind == "memo"}
 
-    assert shown() == {1, 2, 3, 4, 5}
+    assert shown() == {1, 2, 3, 4, 5}  # 승인(6)은 승인 탭으로
     app.handle(9, 22)
     assert app.audience == "user" and shown() == {1, 2, 3}
     app.handle(9, 22)
@@ -1504,6 +1504,44 @@ def test_memo_audience_tab_is_independent_of_state_filter(db):
     app.handle(9, 22)
     assert app.audience == "all" and shown() == {1, 2, 3, 4, 5}
     assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint()
+
+
+def test_approvals_have_their_own_tab_beside_memos(db):
+    """승인 메모는 메모 탭에서 빠져 옆 탭 '승인' 에: 열림·만료·끝남, 기한, 근거 메시지. 위 대상자 탭과 상관없음."""
+    from stoner import memo
+
+    conn, source = db
+    now = time.time()
+    with conn:
+        _memos(conn)
+        conn.execute("UPDATE memo SET source = ?, until_at = ?, body = '배포까지 머지 허락' WHERE id = 6",
+                     (source, now + 3600))
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind, source, until_at) VALUES "
+                     "(7, '지난 승인', 'sess-1', ?, 'approved', 'oldmsg', ?)", (now - 100, now - 50))
+        conn.execute("INSERT INTO memo (id, body, created_at) VALUES (8, '[승인] 머리표만 있는 옛 승인', ?)", (now,))
+    app = top.App("/r", 5)
+    app.reload()
+    memos_i = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    approvals_i = next(i for i, s in enumerate(app.sections) if s.meta.get("approvals"))
+    assert approvals_i == memos_i + 1 and app.sections[-1].title == top.t("설정")
+    assert {it.ref for it in app.sections[memos_i].items if it.kind == "memo"} == {"1", "2", "3", "4", "5"}
+    sec = app.sections[approvals_i]
+    rows = {it.ref: it for it in sec.items if it.kind == "memo"}
+    assert set(rows) == {"6", "7", "8"} and sec.tab == top.t("승인 {n}", n=3)
+    assert "열림" in rows["6"].text and f"#{source}" in rows["6"].text and "배포까지 머지 허락" in rows["6"].text
+    assert "만료" in rows["7"].text
+    app.active, app.on_tabs = approvals_i, False
+    app.handle(9, 22)  # 위 대상자 탭을 바꿔도 승인은 그대로
+    assert app.audience == "user" and {it.ref for it in app.sections[approvals_i].items if it.kind == "memo"} == set(rows)
+    app.cursor[approvals_i] = next(i for i, it in enumerate(app.sections[approvals_i].items) if it.ref == "6")
+    app.handle(10, 22)
+    assert app.detail[2:] == ("memo", "6")
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, 6).done_at is not None
+    app.handle(27, 22)
+    assert any(it.ref == "6" and "완료" in it.text for it in app.sections[approvals_i].items)  # 끝난 것도 남김
+    hint = app.keys_hint()
+    assert top.t("Tab 대상(전체·사용자·에이전트)") not in hint and top.t("x 끝냄·되돌림") in hint
 
 
 def test_t_on_event_and_memo_opens_lineage(db):
@@ -1536,7 +1574,7 @@ def test_t_on_event_and_memo_opens_lineage(db):
     assert app.detail[2:] == ("message", mid)
     app.detail = None
     app.history = []
-    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("approvals"))  # 승인 메모는 승인 탭
     app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "9")
     app.handle(ord("t"), 22)
     assert app.detail[2] == "memo_lineage" and app.detail[3] == "9"

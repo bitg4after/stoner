@@ -45,7 +45,7 @@ t = i18n.translator({
     "사용자가 미리 허락한 범위": "approved in advance by the user", "기다리는 일": "waiting work",
     "끝난 일": "finished work", "그 밖의 메모": "other memos", "열린 메모 없음": "no open memos",
     "열림": "open", "끝남 {ago}": "done {ago}", "남김 {ago}": "left {ago}", "종류 {kind}": "kind {kind}",
-    "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}",
+    "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}", "사용자용": "for the user",
     "⏳ 사용자 답 대기 메모 {n}건 (오래된 순)": "⏳ {n} pending memos waiting for the user (oldest first)",
     "질문 #{id} 답 없이 만료": "question #{id} expired unanswered", "질문 #{id}": "question #{id}",
     "  … 외 {n}건 → stoner memo --by-kind": "  … {n} more → stoner memo --by-kind",
@@ -99,6 +99,7 @@ class Memo:
     source: str | None = None
     until: float | None = None
     changed_at: float | None = None
+    for_user: bool = False  # 에이전트가 대화를 보고 사용자를 위해 남김 (top 의 사용자 메모)
 
     @property
     def kind(self) -> str:
@@ -109,11 +110,15 @@ class Memo:
 
     @property
     def special(self) -> bool:
-        """종류·근거·기한이 있거나 머리표로 시작 → 줄 모양이 일반 메모와 다름 (Rust MCP 는 이 경우 Python 에 넘김)."""
-        return bool(self.stored_kind or self.source or self.until is not None or body_kind(self.body))
+        """종류·근거·기한·사용자용 표시가 있거나 머리표로 시작 → 줄 모양이 일반 메모와 다름 (Rust MCP 는 이 경우 Python 에 넘김)."""
+        return bool(self.stored_kind or self.source or self.until is not None or self.for_user or body_kind(self.body))
 
 
-COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
+COLUMNS = ("id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at, "
+           "for_user")
+# 승인 메모 (종류 칸 approved, 종류 칸이 빈 옛 메모는 본문 머리표). top 이 메모 탭과 승인 탭을 가를 때 씀
+APPROVED_SQL = ("(COALESCE(kind, '') = 'approved' OR (COALESCE(kind, '') = '' AND (ltrim(body, ' ' || char(9, 10, 13)) LIKE '[APPROVED]%' "
+                "OR ltrim(body, ' ' || char(9, 10, 13)) LIKE '[승인]%')))")
 
 
 def body_kind(body: str) -> str | None:
@@ -200,16 +205,17 @@ def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
 
 def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
         cwd: str | None = None, kind: str | None = None, source: str | None = None,
-        until: float | None = None, by_user: bool = False) -> int:
-    """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고)."""
+        until: float | None = None, by_user: bool = False, for_user: bool = False) -> int:
+    """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고).
+    for_user: 에이전트가 대화를 보고 사용자를 위해 남기는 메모 (사용자가 나중에 볼 것 — top 의 사용자 메모)."""
     now = now or time.time()
     kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
     unit, path = _unit_for(conn, cwd)
     with conn:
         cur = conn.execute(
-            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (body.strip(), author, ticket or unit, path, now, kind, source, until))
+            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, for_user) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.strip(), author, ticket or unit, path, now, kind, source, until, int(bool(for_user))))
     return cur.lastrowid
 
 
@@ -354,6 +360,8 @@ def line(m: Memo, now: float, root: str = "", more: bool = True) -> str:
     if m.stored_kind and not first.startswith(TAGS[m.kind]):
         first = f"{TAGS[m.kind]} {first}"
     notes = [more_lines(m)] if more and more_lines(m) else []
+    if m.for_user:
+        notes.append(t("사용자용"))
     if m.kind == "approved":
         notes.append(f"← #{m.source}" if m.source else t("근거 없음"))
     if m.until is not None:
@@ -374,6 +382,8 @@ def full(m: Memo, now: float, root: str = "", cols: int = 0) -> str:
             t("남김 {ago}", ago=report.ago(m.created_at, now)), t("종류 {kind}", kind=m.kind), t("작업 {unit}", unit=unit)]
     if m.author:
         head.append(t("남긴 세션 {sid}", sid=m.author[:8]))
+    if m.for_user:
+        head.append(t("사용자용"))
     if m.kind == "approved":
         head.append(f"← #{m.source}" if m.source else t("근거 없음"))
     if m.until is not None:

@@ -26,6 +26,8 @@ _EN = {
         "when leaving: attach to this ticket (default: the current worktree's) / when listing: only this ticket",
     "메모 끝냄": "mark a memo done", "메모 내용을 새 내용으로 바꿈": "replace a memo's text", "끝낸 메모 되돌림 (승인 메모는 --source 새 근거 필요)": "reopen a done memo (an approval needs a new --source)", "끝낸 메모도 보기": "include done memos",
     "메모 한 건 전체를 줄바꿈 그대로 보기": "show one memo in full, line breaks kept",
+    "남길 때: 대화를 보고 사용자를 위해 남기는 메모로 표시 (top 의 사용자 메모)":
+        "when leaving: mark it as left for the user from the conversation (a user memo in top)",
     "메모 종류 (볼 때: 이 종류만). approved 는 --source 필수": "memo kind (when listing: only this kind). approved needs --source",
     "근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)":
         "source message ID (for approved, a message the user sent on a channel)",
@@ -896,7 +898,8 @@ def cmd_memo(args: argparse.Namespace) -> None:
     if text:
         try:
             mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
-                           kind=args.kind, source=args.source, until=until)
+                           kind=args.kind, source=args.source, until=until,
+                           for_user=getattr(args, "for_user", False))
         except ValueError as e:
             raise SystemExit(e.args[0])
         print(memo.line(memo.get(conn, mid), now, store.work_root()))
@@ -1412,6 +1415,8 @@ def main() -> None:
                     help=t("메모 종류 (볼 때: 이 종류만). approved 는 --source 필수"))
     mp.add_argument("--source", metavar="MSG_ID", help=t("근거 메시지 ID (approved 는 사용자가 채널로 보낸 메시지여야 함)"))
     mp.add_argument("--until", metavar="DATE", help=t("이때까지 유효 (2026-11-22 또는 24h·3d), 지나면 만료"))
+    mp.add_argument("--for-user", action="store_true",
+                    help=t("남길 때: 대화를 보고 사용자를 위해 남기는 메모로 표시 (top 의 사용자 메모)"))
     mp.add_argument("--by-kind", action="store_true", help=t("열린 메모를 종류별로 보기 (만료된 승인 표시)"))
     mp.add_argument("--stale", type=float, nargs="?", const=memo.STALE_DAYS, metavar="DAYS",
                     help=t("며칠(기본 7) 넘게 그대로인 PENDING 메모를 오래된 순으로 보기 (닫지는 않음)"))
