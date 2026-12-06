@@ -4,8 +4,45 @@
 
 [English](README.md) · **한국어**
 
-에이전트 작업 현황을 한곳에 모아 두는 로컬 기록 (SSOT).
-티켓·worktree·에이전트 세션·PR 상태와 진행 이력을 SQLite 에 남기고, 세션 사이의 메시지를 전달함.
+**에이전트가 일하면 stoner가 기록합니다. 누가 무슨 일을 맡았는지, 무엇이 끝났는지, 내 결정을 기다리는 일이 무엇인지 보여 줍니다.**
+
+Claude Code와 Codex 세션을 로컬에서 추적하고 티켓이나 worktree로 일을 넘기세요. 완료 상태를 확인하고 휴대폰에서 승인 요청에 답할 수 있습니다.
+
+## 빠른 시작
+
+macOS에서 Homebrew와 Claude Code 또는 Codex를 사용하는 경우:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+Linux나 Git checkout 설치: [다른 설치 방법](#다른-설치-방법).
+
+## 작업 하나의 처음과 끝
+
+가짜 티켓 `DEMO-42`가 "누가 맡았나"에서 "끝남"까지 가는 흐름:
+
+```bash
+# 1. status: DEMO-42를 어느 세션·worktree가 맡았는지, PR 상태는 어떤지
+stoner status DEMO-42
+
+# 2. handoff: 그 티켓에서 일하는 세션에 작업 넘기기
+stoner send "로그인 타임아웃 고치고 초안 PR 열기" --to ticket:DEMO-42 --kind handoff
+
+# 3. 따라가기: 배달·확인·완료·답장
+stoner log --msg <id>
+```
+
+비슷해 보이지만 뜻이 다른 세 가지:
+
+| 보이는 것 | 뜻 |
+|---|---|
+| handoff **확인됨** (`accepted`) | 받는 세션이 일을 맡았습니다. 아직 작업이 끝난 것은 아닙니다 |
+| PR **열림** | 리뷰할 코드가 있습니다. 머지되지 않았고 작업이 끝난 것도 아닙니다 |
+| handoff **완료** (`completed`) | 받는 세션이 작업을 마쳤다고 알리고 결과를 답했습니다 (못 했으면 `failed`, 안 맡으면 `declined`) |
+
+**4. 휴대폰에서 결정.** Claude Code 세션이 권한 확인 창이나 질문에서 멈추면 그 내용이 버튼과 함께 Telegram이나 Slack으로 오고, 누른 버튼이 답이 됩니다. Codex 작업 세션은 상태 알림을 보내고, 답은 Codex 자체 확인 창에서 합니다. 채널을 설정하고 `stoner listen`을 켜 두어야 합니다: [채널과 dispatcher](docs/channels.ko.md).
 
 ## 왜 만들었나
 
@@ -90,14 +127,9 @@ flowchart LR
 
 C4 다이어그램(Context·Container·Component), 주요 흐름, 어느 부분이 Rust 이고 왜인지는 [docs/architecture.ko.md](docs/architecture.ko.md). 보안 방식은 [docs/security.ko.md](docs/security.ko.md).
 
-## 빠른 시작
+## 다른 설치 방법
 
-Homebrew와 Claude Code 또는 Codex를 사용하는 경우:
-
-```bash
-brew install bitg4after/tap/stoner
-stoner setup
-```
+macOS의 Homebrew 설치는 [빠른 시작](#빠른-시작)에 있습니다.
 
 **Git checkout 설치.** 필요한 것: macOS 또는 Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), Claude Code 나 Codex. Rust 는 선택 (hook·MCP·스캔이 빨라짐).
 

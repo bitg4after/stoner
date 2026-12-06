@@ -4,8 +4,45 @@
 
 **English** · [한국어](README.ko.md)
 
-A local single source of truth for your coding-agent work.
-stoner records tickets, worktrees, agent sessions, PR status and their history in SQLite, and delivers messages between sessions.
+**Your agents do the work. stoner keeps the books — who’s on what, what’s done, what’s waiting on you.**
+
+Track parallel Claude Code and Codex sessions locally. Hand work to a ticket or worktree, follow its completion, and answer approval requests from your phone.
+
+## Quick start
+
+On macOS with Homebrew and Claude Code or Codex:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+Linux, or installing from a Git checkout: [Other install paths](#other-install-paths).
+
+## One task, start to finish
+
+A fictional ticket, `DEMO-42`, from "who has it" to "done":
+
+```bash
+# 1. Status: which session and worktree own DEMO-42, and its PR state
+stoner status DEMO-42
+
+# 2. Handoff: give the work to the session on that ticket
+stoner send "Fix the login timeout and open a draft PR" --to ticket:DEMO-42 --kind handoff
+
+# 3. Follow it: delivery, acknowledgement, completion and the reply
+stoner log --msg <id>
+```
+
+Three things that look alike but mean different things:
+
+| You see | What it means |
+|---|---|
+| Handoff **acknowledged** (`accepted`) | The receiving session took the handoff. The work has not been done yet |
+| PR **open** | There is code to review. It is not merged, and the task is not finished |
+| Handoff **completed** | The receiving session reported the work done and replied with the result (`failed` or `declined` if not) |
+
+**4. Decision on your phone.** When a Claude Code session stops at a permission prompt or a question, the prompt reaches your Telegram or Slack with buttons, and your press is the answer. Codex workers send a status notice; you answer in Codex’s own prompt. This needs `stoner listen` with a configured channel: [channels and the dispatcher](docs/channels.md).
 
 ## Why
 
@@ -90,14 +127,9 @@ flowchart LR
 
 For the C4 diagrams (context, containers, components), the main flows and which parts are in Rust and why, see [docs/architecture.md](docs/architecture.md). The security model is in [docs/security.md](docs/security.md).
 
-## Quick start
+## Other install paths
 
-With Homebrew and Claude Code or Codex:
-
-```bash
-brew install bitg4after/tap/stoner
-stoner setup
-```
+Homebrew on macOS is in [Quick start](#quick-start).
 
 **Git checkout:** Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and Claude Code or Codex. Rust is optional (faster hooks, MCP and scans).
 
