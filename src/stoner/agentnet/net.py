@@ -8,13 +8,14 @@ import datetime
 import fcntl
 import json
 import os
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from stoner import guard, mailbox, store
-from stoner.agentnet import NetError, inbox
+from stoner.agentnet import EVM_HASH, NetError, inbox
 from stoner.agentnet import chain as ch_
 from stoner.agentnet import seal
 
@@ -477,8 +478,10 @@ def process(conn, ctx: Ctx, ev: ch_.Posted, now: float) -> str:
     sig_pub, _ = ctx.registry.keys_of(ev.from_agent, hex(ev.block))  # 게시 블록 기준 키 (그 뒤 교체·폐기와 무관)
     if sig_pub == b"\0" * 32:
         return reject("보낸 에이전트 키가 폐기됨")
+    if ev.ts <= 0:
+        raise NetError(f"게시 블록 시각을 확인할 수 없음: {ev.block}")
     try:
-        seal.verify(env, sig_pub, now, block_ts=ev.ts or None)
+        seal.verify(env, sig_pub, now, block_ts=ev.ts)
     except NetError as e:
         return reject(str(e))
     body = env.get("body") or ""
@@ -577,7 +580,7 @@ def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list, log=print
             seen.add((ev.tx, ev.log_index))
             out.append(ev)
             log(f"⚠ agentnet: 주 RPC 에 없던 메시지를 보조 RPC 에서 받음 ({url}, 블록 {ev.block}) — 주 RPC 를 의심할 것")
-    return sorted(out, key=lambda e: (e.block, e.log_index))
+    return out
 
 
 PART_QUOTA = 256        # 보낸 에이전트마다 보관하는 미완성 조각 상한
@@ -620,6 +623,18 @@ def _part(conn, ctx: Ctx, ev: ch_.Posted, sender: str, now: float) -> str:
     return process(conn, ctx, whole, now)
 
 
+def _posted_header(rpc: ch_.Rpc, block: int) -> tuple[str, int]:
+    raw = rpc.call("eth_getBlockByNumber", [hex(block), False])
+    try:
+        timestamp = int(raw["timestamp"], 16)
+        block_hash = raw["hash"]
+        if int(raw["number"], 16) != block or timestamp <= 0 or not EVM_HASH.fullmatch(block_hash):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as e:
+        raise NetError(f"게시 블록 헤더를 확인할 수 없음: {block}") from e
+    return block_hash.lower(), timestamp
+
+
 def receive(conn, ctx: Ctx, now: float, log=print) -> int:
     """확정된 블록까지의 Posted 를 처리. 새로 보류할 메시지 수. 커서는 확정 블록 번호만 저장."""
     tag = setting(conn, "net_confirm_tag")
@@ -646,12 +661,15 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
             else:
                 tags = [ctx.tag]
             events = ctx.mailbox.posted(tags, cursor + 1, hi)
-            events = _with_backup(conn, ctx, tags, cursor + 1, hi, events, log)
-            stamps: dict[int, int] = {}
-            for ev in events:  # 게시 블록 시각 (블록마다 한 번)
-                if ev.block not in stamps:
-                    stamps[ev.block] = ctx.rpc.block(hex(ev.block))[1]
-                ev.ts = stamps[ev.block]
+            events = sorted(_with_backup(conn, ctx, tags, cursor + 1, hi, events, log),
+                            key=lambda ev: (ev.block, ev.log_index))
+            headers: dict[int, tuple[str, int]] = {}
+            for ev in events:  # 로그와 같은 블록의 시각만 위임·봉투 만료에 사용
+                if ev.block not in headers:
+                    headers[ev.block] = _posted_header(ctx.rpc, ev.block)
+                block_hash, ev.ts = headers[ev.block]
+                if ev.block_hash.lower() != block_hash:
+                    raise NetError(f"게시 로그의 블록 해시 불일치: {ev.block}")
         except NetError as e:
             # 공개 RPC 마다 eth_getLogs 범위 제한이 다름 (Base Sepolia ≈ 200블록 → 413). 반씩 줄여 다시
             if chunk > 10 and any(k in str(e).lower() for k in ("413", "range", "limit", "too large", "too many")):
@@ -665,9 +683,8 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
             try:
                 with conn:
                     st = process(conn, ctx, ev, now)
-            except NetError:
-                raise  # RPC 장애 — 커서를 안 넘기고 다음 회차에 다시
-            except Exception as e:  # 형식이 깨진 입력 하나가 뒤의 정상 메시지를 막지 않게 이벤트 단위로 격리
+            except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as e:
+                # 형식 오류만 이벤트 단위로 격리. RPC·저장소 오류면 커서를 유지해 재시도.
                 with conn:
                     _record(conn, ext_of(ev.id.hex(), ev.from_agent),
                             ch_.agent_ref(ctx.chain_id, ctx.registry.address, ev.from_agent),
@@ -755,8 +772,8 @@ def make_plan(conn, ctx: Ctx, to: str, body: str, *, kind: str = "event", subjec
     if enc_pub == b"\0" * 32 or sig_pub == b"\0" * 32:
         raise NetError(f"받는 에이전트 키가 폐기됨: {to}")
     # 첨부는 지금 허용 폴더·크기를 다시 확인하고 내용을 읽어 봉투에 넣음 — 이 뒤로 파일이 바뀌어도 게시 내용은 그대로
-    packed = seal.pack_blobs([_read_attachment(conn, p) for p in attach],
-                             int(float(setting(conn, "net_attach_max_kb")) * 1024))
+    attach_limit = int(float(setting(conn, "net_attach_max_kb")) * 1024)
+    packed = seal.pack_blobs((_read_attachment(conn, p, attach_limit) for p in attach), attach_limit)
     env = seal.build(sender=ctx.me, to=to, body=body, sig_seed=ctx.keys.sig, kind=kind, subject=subject,
                      reply_to=reply_to, now=now, session=session_signer(conn, ctx.keys, session_id),
                      to_session=to_session or None, files=packed)
@@ -798,19 +815,30 @@ def make_plan(conn, ctx: Ctx, to: str, body: str, *, kind: str = "event", subjec
             "chain_id": ctx.chain_id}
 
 
-def _read_attachment(conn, path: str) -> tuple[str, bytes]:
-    """허용 폴더 검사와 읽기 사이에 파일을 바꿔치지 못하게: 검사한 실제 경로를 O_NOFOLLOW 로 한 번 열고,
-    그 fd 가 같은 파일(장치·inode)인지 확인한 뒤 그 fd 에서 읽음."""
+def _read_attachment(conn, path: str, limit: int = mailbox.ATTACH_MAX) -> tuple[str, bytes]:
+    """정규화한 허용 경로를 루트부터 디렉터리 fd로 열어 상위 링크 교체도 거부."""
     real = mailbox.check_attachment(conn, path)
-    fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(real.anchor, dir_flags)
     try:
-        st, st2 = os.fstat(fd), os.stat(real)
-        if (st.st_dev, st.st_ino) != (st2.st_dev, st2.st_ino):
-            raise NetError(f"첨부가 검사 도중 바뀜: {real}")
-        with os.fdopen(fd, "rb", closefd=False) as fh:
-            return real.name, fh.read()
+        for component in real.parts[1:-1]:
+            child = os.open(component, dir_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(real.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     finally:
-        os.close(fd)
+        os.close(parent)
+    limit = min(mailbox.ATTACH_MAX, max(0, limit))
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise NetError(f"일반 파일만 첨부할 수 있음: {real}")
+        if st.st_size > limit:
+            raise NetError(f"첨부 크기가 상한 {limit}B를 넘음: {real}")
+        data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise NetError(f"첨부 크기가 상한 {limit}B를 넘음: {real}")
+    return real.name, data
 
 
 def plan_summary(conn, plan: dict) -> str:

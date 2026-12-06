@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import time
+from collections.abc import Iterable
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -161,19 +162,17 @@ def split(blob: bytes) -> list[bytes]:
     return [blob[i:i + PART_MAX] for i in range(0, len(blob), PART_MAX)] or [b""]
 
 
-def pack_blobs(items: list[tuple[str, bytes]], limit: int) -> str | None:
+def pack_blobs(items: Iterable[tuple[str, bytes]], limit: int) -> str | None:
     """(이름, 내용) 목록 → 봉투 files 필드. 합계가 limit 바이트를 넘으면 NetError."""
     import base64
     import hashlib
-    if not items:
-        return None
     out, total = [], 0
     for name, data in items:
         total += len(data)
         if total > limit:
             raise NetError(f"첨부 합계 {total // 1024}KB > 상한 {limit // 1024}KB")
         out.append({"name": name, "sha256": hashlib.sha256(data).hexdigest(), "data": base64.b64encode(data).decode()})
-    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else None
 
 
 RECV_FILES_MAX = 16          # 받는 쪽 첨부 개수 상한

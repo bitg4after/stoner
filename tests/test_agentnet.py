@@ -415,21 +415,19 @@ def test_rpc_failure_is_retried_not_rejected(pair, monkeypatch):
 
 def test_console_approves_in_tty(pair, monkeypatch, capsys):
     import sys
+    from stoner import guard_exception
     from stoner.agentnet import cli as net_cli
     a, b = pair
     m = _send(a, b.ref, "콘솔로 승인")
-    answers = iter(["1"])  # A: [보내기]
-    b_answers = iter(["1"])  # B: [승인]
-
-    class Stop(Exception):
-        pass
+    monkeypatch.setattr(guard_exception, "agent_markers", lambda: [])
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
 
     def run(side, feed):
         side.use()
         with side.conn:  # 테스트 프로필: 실제 채널이 연결되지 않은 DB
             side.conn.execute("DELETE FROM setting WHERE key = 'telegram_chat'")
-        monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-        monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
         monkeypatch.setattr("builtins.input", lambda _: next(feed))
 
         def sleep(_):
@@ -438,10 +436,12 @@ def test_console_approves_in_tty(pair, monkeypatch, capsys):
         monkeypatch.setattr(net_cli.time, "sleep", sleep)
         net_cli.console(side.conn, 0)
 
-    run(a, answers)
+    run(a, iter(["1", "0000"]))  # 메뉴를 골라도 확인 숫자가 틀리면 대기
+    assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (m,)).fetchone()[0] == inbox.CONFIRM
+    run(a, iter(["1", "1234"]))
     assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (m,)).fetchone()[0] == "sent"
     b.rpc.call("anvil_mine", ["0x3"])
-    run(b, b_answers)
+    run(b, iter(["1", "1234"]))
     got = b.conn.execute("SELECT body FROM message WHERE sender = ?", (inbox.SENDER,)).fetchone()
     assert got and "콘솔로 승인" in got[0]
     assert "an send --reply" in capsys.readouterr().out
@@ -1031,7 +1031,8 @@ def test_button_bound_to_notice_and_consumed_once(tmp_path, monkeypatch):
     assert inbox.answer_button(conn, data, time.time(), "d", notice="55:2")[0] == inbox.t("이미 처리됨")
 
 
-def test_malformed_event_is_isolated(pair, monkeypatch):
+@pytest.mark.parametrize("error", [KeyError, RecursionError])
+def test_malformed_event_is_isolated(pair, monkeypatch, error):
     a, b = pair
     for text in ("깨진 것", "정상"):
         m = _send(a, b.ref, text)
@@ -1044,7 +1045,7 @@ def test_malformed_event_is_isolated(pair, monkeypatch):
     def flaky(blob, secret):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise KeyError("boom")  # NetError 가 아닌 예외 — 예전엔 루프 밖으로 나가 커서가 안 넘어감
+            raise error("잘못된 봉투 구조")
         return real(blob, secret)
     monkeypatch.setattr(seal, "open_sealed", flaky)
     b.flush()
@@ -1056,11 +1057,13 @@ def test_malformed_event_is_isolated(pair, monkeypatch):
 
 def test_console_refuses_live_profile(pair, monkeypatch):
     import sys
+    from stoner import guard_exception
     from stoner.agentnet import cli as net_cli
     a, _ = pair
     a.use()
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(guard_exception, "agent_markers", lambda: [])
     monkeypatch.delenv("STONER_NET_KEYFILE")  # 키체인 = 운영 프로필
     with pytest.raises(SystemExit, match="테스트 프로필"):
         net_cli.console(a.conn, 0)
@@ -1853,3 +1856,111 @@ def test_automatic_cost_stays_on_reservation_day_after_midnight(monkeypatch):
     assert net.spent_today(conn) == 12
     day[0] = "2026-12-07"
     assert net.spent_today(conn) == 21
+
+
+def test_console_rejects_agent_terminal_before_opening_context(monkeypatch):
+    import sys
+    from stoner.agentnet import cli as net_cli
+
+    conn = store.connect()
+    monkeypatch.setenv("CODEX_THREAD_ID", "test-thread")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(net_cli, "test_profile_problem", lambda _: None)
+
+    def open_context(*args):
+        pytest.fail("agent terminal reached the console context")
+
+    monkeypatch.setattr(net, "context", open_context)
+    with pytest.raises(SystemExit, match="터미널"):
+        net_cli.console(conn, 0)
+
+
+@pytest.mark.parametrize("move_allowed_root", [False, True])
+def test_attachment_rejects_parent_symlink_after_validation(tmp_path, monkeypatch, move_allowed_root):
+    conn = store.connect()
+    allowed = tmp_path / "allowed"
+    parent = allowed / "sub"
+    parent.mkdir(parents=True)
+    (parent / "note.txt").write_text("approved directory")
+    with conn:
+        store.set_setting(conn, "attach_dirs", str(allowed))
+    check = mailbox.check_attachment
+    target = allowed if move_allowed_root else parent
+    alternate = tmp_path / "alternate"
+    matching_dir = alternate / "sub" if move_allowed_root else alternate
+    matching_dir.mkdir(parents=True)
+    (matching_dir / "note.txt").write_text("different synthetic file")
+
+    def checked(db, path):
+        verified = check(db, path)
+        target.rename(tmp_path / "moved")
+        target.symlink_to(alternate, target_is_directory=True)
+        return verified
+
+    monkeypatch.setattr(mailbox, "check_attachment", checked)
+    with pytest.raises((NetError, OSError)):
+        net._read_attachment(conn, str(parent / "note.txt"))
+
+
+def test_posted_skips_malformed_row_and_keeps_valid_log(monkeypatch):
+    from eth_abi import encode
+
+    address = "0x" + "ab" * 20
+    to_tag = bytes.fromhex("11" * 32)
+    good = {"address": address, "topics": [ch_.POSTED_TOPIC, "0x" + to_tag.hex(),
+                                          "0x" + "00" * 31 + "02", "0x" + "22" * 32],
+            "blockNumber": "0x5", "blockHash": "0x" + "33" * 32, "transactionHash": "0x" + "44" * 32,
+            "logIndex": "0x1", "data": "0x" + encode(["bytes32", "bytes", "string"],
+                                                    [ch_.keccak(b"valid"), b"valid", ""]).hex()}
+    rpc = ch_.Rpc("http://unused.invalid")
+    monkeypatch.setattr(rpc, "logs", lambda *_: [dict(good, logIndex="0x0", data="0x00"), good])
+    posted, = ch_.Mailbox(rpc, address).posted(to_tag, 5, 5)
+    assert posted.inline == b"valid" and posted.from_agent == 2
+
+
+def test_receive_requires_timestamp_from_logs_canonical_block(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    event = ch_.Posted(1, "0x" + "11" * 32, 0, b"tag", 5, b"id", b"hash", b"body", "",
+                       "0x" + "22" * 32)
+    canonical_hash = "0x" + "33" * 32
+    rpc = SimpleNamespace(block=lambda _: (1, 1000),
+                          call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": canonical_hash})
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_: [event]))
+    handled = []
+    monkeypatch.setattr(net, "process", lambda *_: handled.append(True) or inbox.NEW)
+    with pytest.raises(NetError, match="블록"):
+        net.receive(conn, ctx, 1000)
+    assert not handled
+    assert store.get_setting(conn, "net_cursor", "") == ""
+
+    event.block_hash = canonical_hash
+    assert net.receive(conn, ctx, 1000) == 1
+    assert event.ts == 1000 and handled == [True]
+
+
+
+def test_receive_retries_storage_error_without_advancing_cursor(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    block_hash = "0x" + "22" * 32
+    event = ch_.Posted(1, "0x" + "11" * 32, 0, b"tag", 5, b"id", b"hash", b"body", "", block_hash)
+    rpc = SimpleNamespace(block=lambda _: (1, 1000),
+                          call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": block_hash})
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_: [event]))
+    calls = iter([True, False])
+
+    def store_message(*args):
+        if next(calls):
+            raise OSError("temporary storage failure")
+        return inbox.NEW
+
+    monkeypatch.setattr(net, "process", store_message)
+    with pytest.raises(OSError, match="temporary storage failure"):
+        net.receive(conn, ctx, 1000)
+    assert store.get_setting(conn, "net_cursor", "") == ""
+    assert net.receive(conn, ctx, 1000) == 1
+    assert store.get_setting(conn, "net_cursor", "") == "1"

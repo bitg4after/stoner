@@ -59,7 +59,8 @@ _EN = {
     'ERC-8004 등록 파일의 설명': 'description in the ERC-8004 registration file',
     '새 메시지 {n}건 (승인 대기 — stoner listen 이 버튼을 올림)': '{n} new message(s) (awaiting approval — stoner listen posts the buttons)',
     '테스트용 콘솔: stoner listen 대신 이 터미널에서 받기·승인·보내기 확인 (TTY 필요)': 'test console: receive, approve and confirm sends in this terminal instead of stoner listen (needs a TTY)',
-    '콘솔 승인은 사람이 입력하는 터미널(TTY)에서만 됨': 'console approval only works in a terminal a person types into (TTY)',
+    '콘솔 승인은 사용자 터미널에서만 가능합니다.': 'console approval requires a user terminal.',
+    '콘솔 선택 승인': 'approve console selection',
     'agentnet 콘솔 — {ref} · {sec}초마다 받기 · Ctrl-C 끝': 'agentnet console — {ref} · receiving every {sec}s · Ctrl-C to quit',
     '선택 (번호, Enter = 나중에)> ': 'choose (number, Enter = later)> ',
     '→ 우편함 메시지 #{id}. 답장: an send --reply {id} "…"  · 보기: an inbox --all': '→ mailbox message #{id}. Reply: an send --reply {id} "…"  · view: an inbox --all',
@@ -329,6 +330,10 @@ def main(args: argparse.Namespace) -> None:
         raise SystemExit(f"agentnet: {e}")
 
 
+def _console_text(text: str) -> str:
+    return "".join(ch for ch in text if ch.isprintable() or ch in "\n\t")
+
+
 class ConsoleChannel:
     """stoner listen 의 채널 자리에 끼우는 터미널. 버튼 달린 알림을 모아 두고 console() 이 사용자에게 물음."""
     name = "console"
@@ -341,7 +346,7 @@ class ConsoleChannel:
         return f"console:{len(self.pending)}"
 
     def reply(self, thread_ref, text, reply_to_ext, footer=None, files=()):
-        print(f"\n{text}")
+        print(f"\n{_console_text(text)}")
         return None
 
 
@@ -369,10 +374,10 @@ def test_profile_problem(conn) -> str | None:
 
 def console(conn, interval: float) -> None:
     """테스트용. 승인은 사람이 치는 터미널에서만 (에이전트의 Bash 도구는 TTY 가 아님) — 운영은 채널 버튼으로."""
-    import sys
+    from stoner import guard_exception
     from stoner.agentnet import inbox, net
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise SystemExit(t("콘솔 승인은 사람이 입력하는 터미널(TTY)에서만 됨"))
+    if not guard_exception.person_at_terminal():
+        raise SystemExit(t("콘솔 승인은 사용자 터미널에서만 가능합니다."))
     # TTY 는 사람 인증이 아님 → 운영 DB 에서는 열지 않음. 승인은 채널 버튼으로만
     why = test_profile_problem(conn)
     if why:
@@ -403,14 +408,17 @@ def console(conn, interval: float) -> None:
             while ch.pending:
                 text, buttons = ch.pending.pop(0)
                 choices = [b for row in buttons for b in row]
-                print("\n" + text)
+                print("\n" + _console_text(text))
                 print("  " + "   ".join(f"[{i}] {label}" for i, (label, _) in enumerate(choices, 1)))
                 pick = input(t("선택 (번호, Enter = 나중에)> ")).strip()
                 if not pick.isdigit() or not 1 <= int(pick) <= len(choices):
                     continue
-                toast, _ = inbox.answer_button(conn, choices[int(pick) - 1][1], time.time(), "dispatcher")
+                label, button = choices[int(pick) - 1]
+                if not guard_exception.confirm(t("콘솔 선택 승인"), f"[{pick}] {label}"):
+                    continue
+                toast, _ = inbox.answer_button(conn, button, time.time(), "dispatcher")
                 print(toast)
-                if choices[int(pick) - 1][1].startswith(inbox.APPROVE + ":") and "#" in toast:
+                if button.startswith(inbox.APPROVE + ":") and "#" in toast:
                     mid = toast.rsplit("#", 1)[1]
                     print(t("→ 우편함 메시지 #{id}. 답장: an send --reply {id} \"…\"  · 보기: an inbox --all", id=mid))
                 # 승인·보내기 버튼을 누른 직후 바로 반영

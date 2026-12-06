@@ -11,6 +11,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from eth_abi import decode, encode
+from eth_abi.exceptions import DecodingError
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
 
@@ -149,8 +150,11 @@ class Rpc:
         return bytes.fromhex(self.call("eth_call", [{"to": to, "data": "0x" + data.hex()}, block])[2:])
 
     def logs(self, address: str, topics: list, from_block: int, to_block: int) -> list[dict]:
-        return self.call("eth_getLogs", [{"address": address, "topics": topics,
-                                          "fromBlock": hex(from_block), "toBlock": hex(to_block)}]) or []
+        logs = self.call("eth_getLogs", [{"address": address, "topics": topics,
+                                         "fromBlock": hex(from_block), "toBlock": hex(to_block)}])
+        if not isinstance(logs, list):
+            raise NetError("RPC eth_getLogs: 로그 목록을 확인할 수 없음")
+        return logs
 
     # ---------- 쓰기 ----------
 
@@ -367,19 +371,26 @@ class Mailbox:
         out = []
         want = {"0x" + x.hex() for x in tags}
         for log in self.rpc.logs(self.address, [POSTED_TOPIC, topic], from_block, to_block):
-            if log.get("removed"):
+            if not isinstance(log, dict) or log.get("removed"):
                 continue
-            # RPC 가 준 로그를 그대로 믿지 않고 요청한 조건과 다시 대조 (주소·이벤트·받는 태그·블록 범위)
-            t = log.get("topics") or []
-            if (str(log.get("address", "")).lower() != self.address.lower() or len(t) < 4
-                    or t[0].lower() != POSTED_TOPIC or t[1].lower() not in want
-                    or not from_block <= int(log["blockNumber"], 16) <= to_block):
+            # 주소·이벤트·받는 태그·블록 범위를 다시 대조.
+            topics = log.get("topics")
+            if (str(log.get("address", "")).lower() != self.address.lower() or not isinstance(topics, list)
+                    or len(topics) != 4 or not all(isinstance(t, str) and EVM_HASH.fullmatch(t) for t in topics)
+                    or topics[0].lower() != POSTED_TOPIC or topics[1].lower() not in want):
                 continue
-            body_hash, inline, ptr = decode(["bytes32", "bytes", "string"], bytes.fromhex(log["data"][2:]))
-            t = log["topics"]
-            out.append(Posted(int(log["blockNumber"], 16), log["transactionHash"], int(log["logIndex"], 16),
-                              bytes.fromhex(t[1][2:]), int(t[2], 16), bytes.fromhex(t[3][2:]), body_hash, inline, ptr,
-                              log.get("blockHash") or ""))
+            try:
+                block, index = int(log["blockNumber"], 16), int(log["logIndex"], 16)
+                block_hash, tx = log["blockHash"], log["transactionHash"]
+                data = log["data"]
+                if (not from_block <= block <= to_block or index < 0 or not EVM_HASH.fullmatch(block_hash)
+                        or not EVM_HASH.fullmatch(tx) or not data.startswith("0x")):
+                    continue
+                body_hash, inline, ptr = decode(["bytes32", "bytes", "string"], bytes.fromhex(data[2:]))
+                out.append(Posted(block, tx.lower(), index, bytes.fromhex(topics[1][2:]), int(topics[2], 16),
+                                  bytes.fromhex(topics[3][2:]), body_hash, inline, ptr, block_hash.lower()))
+            except (AttributeError, DecodingError, KeyError, TypeError, ValueError):
+                continue  # 한 로그의 형식 오류가 나머지 로그를 막지 않게 함
         return out
 
 
