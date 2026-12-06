@@ -34,7 +34,13 @@ Rule: at send time, compare the claimed sender with the caller's own session (`m
 
 The mark changes wording only. The sender check limits who gets the wording; it is not an authorization either. An agent that can set the env of its own shell or write the DB can still forge it. A DB row is not an authority source: the sender column is supplied by the caller, and `session_role` can be written by anything that can write the DB. Nothing new is allowed by guard, approvals, task ownership or remote runs. The protected-action confirmation stays in the header. This matches `verified_channel_request`, whose marks are also context, not credentials.
 
-## Out of scope / follow-up · 남은 일
+## Direct channel requests · 채널 직접 요청
+
+The `direct user request` header mark and the same-turn start list use the same check. A Telegram or Slack handoff must match a routed, non-forwarded inbound record from an allowed author. The inbound record identifies peer messages even when the author is on the allowlist. Relay and peer guards still apply to delivery and can be inherited from other work independently of the recorded source. An `external:` sender label on its own carries no start instruction. Forwarded, approved peer and AgentNet messages continue under their existing delivery policies.
+
+## Known gaps · 남은 일
+
+- Claude and Codex use the same environment-based dispatcher sender check. A process that can set its own environment can still spoof that signal. The existing process-lineage check used for reassignment cannot distinguish Codex sessions that share an App Server process. Binding both CLI and MCP sends to a server-owned session identity is separate work. The assignment mark grants no permission.
 
 - [x] Rust parity: `native/src/mailbox.rs` (`assignment_mark`, render), the native `stoner-mcp` inbox and native send. `tests/test_native_compare.py` seeds verified and unverified dispatcher messages, compares the `message_unverified_sender` rows, and asserts that the mark is present and absent so the match cannot come from both sides showing nothing.
 - [x] Pin the mark for a dispatcher that continued into a new session (`continued_in`), using the old and the new ID, and the `/clear` case before the continuation is recorded (`test_continued_dispatcher_session_keeps_mark`, `test_clear_without_continuation_record_fails_closed`).

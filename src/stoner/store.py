@@ -730,7 +730,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
               ("memo", "origin", "TEXT"),
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
-              ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''")]
+              ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''"),
+              ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
@@ -900,6 +901,24 @@ def _enable_wal(conn: sqlite3.Connection, timeout: float = 3) -> None:
             time.sleep(0.05)
 
 
+def _backfill_inbound_peer(conn: sqlite3.Connection) -> None:
+    """Recover peer provenance for older routed rows from the wrapper added at approval."""
+    from stoner.ingress import _PEER_HEAD
+    from stoner.peer import legacy_approved_body
+    rows = conn.execute(
+        "SELECT i.channel, i.external_id, i.author_name, i.author_id, i.text, m.body "
+        "FROM inbound i JOIN message m ON m.id = i.message_id "
+        "WHERE i.status = 'routed' AND i.forwarded = 0 AND m.sender = 'external:' || i.channel "
+        "AND (instr(m.body, ?) = 1 OR instr(m.body, ?) = 1)",
+        _PEER_HEAD,
+    ).fetchall()
+    # The inbound row holds the original text. A user quoting the wrapper would have it in that text, too.
+    conn.executemany(
+        "UPDATE inbound SET peer = 1 WHERE channel = ? AND external_id = ?",
+        [(channel, ext) for channel, ext, name, uid, raw, body in rows if legacy_approved_body(name, uid, raw, body)],
+    )
+
+
 def _backfill_launch_expiry(conn: sqlite3.Connection) -> None:
     """launch_expires_at 이 생기기 전에 기록된 Codex 기동: 아직 남은 예약(codex_launch)의 만료 시각을 기동 기록에 옮김
     (스키마 올리기 트랜잭션 안, 여러 번 해도 같음). 업그레이드 전에 예약이 이미 지워진 기동은 옮길 값이 없음 →
@@ -973,6 +992,8 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+                if (table, column) == ("inbound", "peer"):
+                    _backfill_inbound_peer(conn)
         conn.execute(POST_MIGRATION)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)

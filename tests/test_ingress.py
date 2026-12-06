@@ -1481,7 +1481,7 @@ ingress.run("telegram")
 
 def test_external_messages_are_marked_as_user_words_in_mailbox_header():
     from stoner import shared
-    assert "from external:<채널>" in shared.text("mailbox.header", n=1)
+    assert "from external:<채널> · 사용자 직접 요청" in shared.text("mailbox.header", n=1)
 
 
 def test_settings_watch_notifies_once_when_db_is_changed_directly(conn):

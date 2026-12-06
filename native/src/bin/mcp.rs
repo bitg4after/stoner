@@ -306,8 +306,8 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             text::text("mcp.unread", en, &[])
         };
-        // mailbox.head_marks: 확인된 dispatcher 배정 표시가 앞, 그다음 dispatcher 가 넘긴 사용자 채널 요청 표시
-        let assigned = mailbox::assignment_mark(conn, &kind, &sender, &id, en)?
+        // mailbox.head_marks: 출처 표시가 앞, 그다음 채널/터미널 원문 표시
+        let source = mailbox::source_mark(conn, &kind, &sender, &id, en)?
             .map_or(String::new(), |m| format!(" · {m}"));
         let user = if kind == "handoff" {
             mailbox::user_mark(conn, &kind, &sender, &mailbox::parse_refs(refs)?, en)?
@@ -315,7 +315,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             String::new()
         };
-        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{assigned}{user}", mailbox::display_sender(&sender)));
+        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{source}{user}", mailbox::display_sender(&sender)));
         lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
         lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
