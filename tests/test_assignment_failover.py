@@ -32,7 +32,7 @@ import time
 
 import pytest
 
-from stoner import assignment, cli, lease_failover, mailbox, store, tasks
+from stoner import assignment, cli, hook, ingress, lease_failover, mailbox, store, tabs, tasks
 
 DISP = "d" * 8 + "-0000-0000-0000-000000000001"
 WORK = "w" * 8 + "-0000-0000-0000-000000000002"
@@ -382,6 +382,119 @@ def test_concurrent_handoff_wins_the_cas_and_nothing_launches(conn):
     assignment.reassign(conn, tid, 1, other, clock.wall)  # the dispatcher moved it first
     assert lease_failover.replace(conn, tid, 1, clock.wall, launch=fake.launch, reason="ended") is None
     assert fake.launched == []
+
+
+@pytest.mark.parametrize("explicit_launch", [False, True])
+def test_ended_codex_assignment_relaunches_codex_with_latest_handoff(conn, monkeypatch, explicit_launch):
+    enable(conn)
+    tid, src = assigned(conn)
+    brief = "/work/latest-brief.md"
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+        hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+        conn.execute("UPDATE message SET body = ? WHERE id = ?", (f"Read {brief} and run the tests.", hid))
+        if explicit_launch:
+            conn.execute("DELETE FROM agent_session WHERE session_id = ?", (WORK,))
+            tabs.record_work(conn, WORK, NOW - store.CODEX_LAUNCH_TTL, launch_expires_at=NOW + 1)
+            conn.execute("UPDATE message SET state_ack_at = ? WHERE id = ?", (NOW + 0.5, hid))
+    launches = []
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: launches.append((args, kwargs)))
+
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 1, "reassigned")]
+    [(args, options)] = launches
+    _, sid, cwd, prompt = args
+    assert options["profile"].engine == "codex"
+    assert prompt.startswith(ingress.work_prompt("release script", "codex") + "\n\n")
+    expiry = NOW + 2 + store.CODEX_LAUNCH_TTL
+    assert conn.execute("SELECT cwd, expires_at FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone() == (cwd, expiry)
+    assert conn.execute("SELECT launch_expires_at FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == (expiry,)
+    new_handoff, body = conn.execute("SELECT m.id, m.body FROM message m JOIN task t ON m.id = t.handoff_id "
+                                     "WHERE t.id = ?", (tid,)).fetchone()
+    assert f"Find handoff #{new_handoff} in the inbox, accept it" in prompt
+    assert f"original request (#{src})" in body
+    assert f"previous handoff (#{hid})" in body
+    assert f"> Read {brief} and run the tests." in body
+    monkeypatch.setenv("STONER_LAUNCH_ID", sid)
+    native_sid = "actual-codex-thread"
+    output = hook.handle("codex", {"session_id": native_sid, "hook_event_name": "SessionStart",
+                                  "cwd": cwd, "source": "startup"}, NOW + 3)
+    context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
+    assert f"#{new_handoff}" in context and brief in context
+    assert tasks.get(conn, tid).owner == native_sid
+    assert assignment.heartbeat(conn, tid, 2, native_sid) is not None
+
+
+def test_missing_codex_only_notifies_dispatcher_and_leaves_assignment(conn, monkeypatch):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress.shutil, "which", lambda engine: None if engine == "codex" else "/bin/claude")
+    launches = []
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: launches.append((args, kwargs)))
+
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 1, "candidate")]
+    assert lease_failover.check(conn, NOW + 3, alive=lambda sid: False) == []
+    assert launches == [] and intents(conn, tid) == []
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, False)]
+    [notice] = [body for body in events_to(conn, DISP) if f"#{tid}" in body]
+    assert "codex" in notice and "candidate" in notice
+
+
+def test_guarded_reply_from_previous_epoch_blocks_codex_reassignment(conn):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+        conn.execute("INSERT INTO message_guard SELECT id, 'relay-peer' FROM message WHERE kind = 'reply'")
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 1, "candidate")]
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, False)]
+    assert intents(conn, tid) == []
+    [notice] = [body for body in events_to(conn, DISP) if f"#{tid}" in body]
+    assert "guarded requests" in notice
+
+
+def test_codex_retry_reuses_engine_and_handoff_after_spawn_error(conn, monkeypatch):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    launches = []
+
+    def spawn(_template, sid, _cwd, _prompt, *, profile, **_options):
+        launches.append((sid, profile.engine))
+        if len(launches) == 1:
+            raise OSError("launcher failed before starting the worker")
+
+    monkeypatch.setattr(ingress, "spawn", spawn)
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 1, "launch-failed")]
+    first_sid = launches[0][0]
+    assert conn.execute("SELECT 1 FROM codex_launch WHERE launch_id = ?", (first_sid,)).fetchone() is None
+    assert lease_failover.check(conn, NOW + 3 + lease_failover.RETRY_SEC) == [(tid, 2, "reassigned")]
+    assert [engine for _, engine in launches] == ["codex", "codex"]
+    assert intents(conn, tid) == [(2, "failed"), (3, "launched")]
+    body = conn.execute("SELECT m.body FROM message m JOIN task t ON m.id = t.handoff_id WHERE t.id = ?",
+                        (tid,)).fetchone()[0]
+    assert body.count("> do it") == 1
+
+
+def test_failover_recovers_codex_after_an_older_automatic_replacement_used_claude(conn, monkeypatch):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (WORK,))
+        tabs.record_work(conn, WORK, NOW - 500, launch_expires_at=NOW - 500 + store.CODEX_LAUNCH_TTL)
+        store.insert_session(conn, NEW, "claude", "1", "", "/tmp", None, NOW + 1)
+    assignment.reassign(conn, tid, 1, NEW, NOW + 1)
+    launched = []
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: launched.append(kwargs["profile"].engine))
+
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 2, "reassigned")]
+    assert launched == ["codex"]
 
 
 # ---------------------------------------------------------------- review #164: when in doubt, do not reassign

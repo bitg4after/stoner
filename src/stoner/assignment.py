@@ -603,8 +603,15 @@ def revive(conn: sqlite3.Connection, task_id: int, epoch: int, session_id: str) 
 
 # ---------- M1c: reassignment and launch intents ----------
 
+def _previous_handoff(conn, task_id: int) -> tuple[str, str] | None:
+    """The most recent real handoff body, without nesting earlier automatic summaries."""
+    return conn.execute("SELECT m.id, m.body FROM assignment a JOIN message m ON m.id = a.handoff_id "
+                        "WHERE a.task_id = ? AND m.kind = 'handoff' AND m.sender != 'stoner' "
+                        "ORDER BY a.epoch DESC LIMIT 1", (task_id,)).fetchone()
+
+
 def _replacement_body(conn, task_id: int, epoch: int, old: tuple, why: str) -> str:
-    """The new session's handoff: original request, latest task-linked reply and source IDs, quoted as data."""
+    """Quote the request, previous handoff and latest task progress as data."""
     source_id, handoff_id = conn.execute("SELECT source_id, handoff_id FROM task WHERE id = ?", (task_id,)).fetchone()
     handoffs = [h for (h,) in conn.execute("SELECT handoff_id FROM assignment WHERE task_id = ? AND handoff_id IS NOT "
                                            "NULL", (task_id,))]
@@ -623,6 +630,9 @@ def _replacement_body(conn, task_id: int, epoch: int, old: tuple, why: str) -> s
         request = conn.execute("SELECT id, body FROM message WHERE id = ?", (handoffs[0],)).fetchone()
     if request:
         lines += ["", f"{t('원 요청')} (#{request[0]}):", quoted(request[1])]
+    previous = _previous_handoff(conn, task_id)
+    if previous and (not request or previous[0] != request[0]):
+        lines += ["", f"{t('지난 handoff')} (#{previous[0]}):", quoted(previous[1])]
     state, note = conn.execute("SELECT state, note FROM task WHERE id = ?", (task_id,)).fetchone()
     lines += ["", f"{t('마지막 상태')}: {state}"]
     if note:
@@ -641,7 +651,7 @@ def _replacement_body(conn, task_id: int, epoch: int, old: tuple, why: str) -> s
             lines += ["", t("미답 질문 (답하기 전에 원 요청자에게 다시 확인할 것):")]
             for i, b in reversed(asks):
                 lines += [f"#{i}:", quoted(b, 1000)]
-    if old[2]:
+    if old[2] and (not previous or old[2] != previous[0]):
         lines += ["", f"{t('지난 handoff')}: #{old[2]}"]
     return "\n".join(lines)
 
