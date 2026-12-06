@@ -260,10 +260,11 @@ def test_page_keys(db):
     app.handle(curses.KEY_PPAGE, 40)
     assert app.cursor[4] == max(0, n - 4)
     app.handle(curses.KEY_END, 40)
-    app.handle(curses.KEY_NPAGE, 40)                    # 탭 끝에서 PgDn → 다음 탭(메시지) 첫 항목
-    assert app.active == 5 and app.cursor[5] == 0
-    app.handle(curses.KEY_PPAGE, 40)                    # 탭 처음에서 PgUp → 이전 탭(이벤트) 끝 항목
+    app.handle(curses.KEY_NPAGE, 40)                    # 탭 끝에서 PgDn: 그 탭 안에 머묾 (다음 탭으로 안 넘어감)
     assert app.active == 4 and app.cursor[4] == n - 1
+    app.handle(curses.KEY_HOME, 40)
+    app.handle(curses.KEY_PPAGE, 40)                    # 탭 처음에서 PgUp: 그대로
+    assert app.active == 4 and app.cursor[4] == 0
     app.active = 1                                      # 첫 탭(할 일)에서도 동일
     app.handle(curses.KEY_END, 40)
     assert app.cursor[1] == len(app.sections[1].items) - 1
@@ -1866,6 +1867,52 @@ def test_right_on_a_message_walks_the_lineage_preview_then_opens_details(db):
     assert app.pfocus
     app.handle(9, 30)  # 위 탭을 바꾸면 목록으로
     assert not app.pfocus
+
+
+def test_home_end_and_page_keys_stay_inside_the_lineage_preview(db):
+    """미리보기에 들어가 있으면 Home·End·PgUp·PgDn(Ctrl+U·D, <·>)도 계보 줄 안에서만 움직임 (목록·다른 탭으로 안 샘)."""
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    tab = app.active
+    start = next(i for i, it in enumerate(app.sections[tab].items) if it.ref == "rep00009")
+    app.cursor[tab] = start
+    app.draw(FakeScreen(30, 200))
+    app.handle(curses.KEY_RIGHT, 30)
+    lines = app.ensure_preview()
+    picks = [i for i, line in enumerate(lines) if app._pickable(line)]
+    assert len(picks) >= 3
+
+    def stays():
+        assert app.pfocus and app.detail is None and app.active == tab and app.cursor[tab] == start
+
+    for home, end in ((curses.KEY_HOME, curses.KEY_END), (ord("<"), ord(">"))):
+        app.handle(home, 30)
+        stays()
+        assert app.pcursor == picks[0]
+        app.handle(end, 30)
+        stays()
+        assert app.pcursor == picks[-1]
+    app.handle(curses.KEY_NPAGE, 30)  # 끝에서 PgDn: 그대로
+    stays()
+    assert app.pcursor == picks[-1]
+    for up in (curses.KEY_PPAGE, 21):  # PgUp·Ctrl+U: 위로, 처음에서 멈춤
+        app.handle(curses.KEY_END, 30)
+        app.handle(up, 30)
+        stays()
+        assert app.pcursor in picks and app.pcursor < picks[-1]
+        for _ in range(len(lines)):
+            app.handle(up, 30)
+        stays()
+        assert app.pcursor == picks[0]
+    app.handle(4, 30)  # Ctrl+D: 아래로
+    stays()
+    assert app.pcursor in picks and app.pcursor > picks[0]
+    hint = app.keys_hint()
+    assert top.t("Home/End 처음/끝") in hint and top.t("PgUp/PgDn 한 화면") in hint
 
 
 def test_events_flow_beside_tasks_sessions_and_work_not_as_a_tab(db):

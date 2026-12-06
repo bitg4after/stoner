@@ -53,6 +53,7 @@ _EN = {
     "위 탭은 메시지·메모·이벤트 흐름에 적용": "top tabs apply to messages, memos and the event stream",
     "승인은 모두 사용자 허락이라 위 탭이 걸리지 않음": "approvals all come from the user, so the top tabs do not apply",
     "→ 계보 미리보기": "→ lineage preview", "Enter 상세": "Enter details", "↑↓ 계보 줄": "↑↓ lineage lines",
+    "PgUp/PgDn 한 화면": "PgUp/PgDn one screen",
     "→/Enter 메시지 상세": "→/Enter message details", "← 목록으로": "← back to list",
     "계보 · {who}": "Lineage · {who}", "t 계보": "t lineage", "Enter 메시지 상세": "Enter message details",
     "답": "reply", "근거": "ref", "채널": "chan", "결과": "result",
@@ -1856,6 +1857,7 @@ class App:
         self.preview_shown = False  # 마지막으로 그린 메시지 목록 옆에 미리보기가 있었는지 (→ 로 들어갈 수 있는지)
         self.pfocus = False  # 커서가 계보 미리보기 안에 있음 (↑↓ 로 노드, → 로 상세)
         self.pcursor = 0  # 미리보기 안의 선택 줄
+        self.prows = 10  # 미리보기에 그려지는 줄 수 (PgUp·PgDn 한 화면, draw_preview 가 맞춤)
         self.pref: tuple[str, str] | None = None  # 그 줄의 (kind, ref): 미리보기를 다시 계산해도 같은 노드에 머묾
         # 이벤트는 옆 탭 대신 할 일·세션·작업 오른쪽에 흐르는 창 (위 탭 대상자를 따름)
         self.stream = Section(t("이벤트"))
@@ -2296,12 +2298,9 @@ class App:
             self.cursor[self.active] = cur
 
     def page(self, direction: int, rows: int) -> None:
-        """탭 안에서 한 화면씩. 이미 탭 끝(처음)이면 다음 탭 첫 항목(이전 탭 끝 항목)으로 넘어감 (상세 화면과 같은 방식)."""
+        """탭 안에서 한 화면씩. 탭 끝(처음)에서는 그대로 — 다른 탭으로 넘어가지 않음 (탭 이동은 [ ]·←)."""
         n = len(self.sections[self.active].items)
         cur = self.cursor[self.active]
-        if (direction > 0 and cur >= n - 1) or (direction < 0 and cur <= 0):
-            self.move(direction)
-            return
         step = max(1, self.visible.get(self.active, rows // 2) - 1)
         self.cursor[self.active] = max(0, min(n - 1, cur + direction * step))
 
@@ -2540,6 +2539,23 @@ class App:
         """미리보기 안의 키. 처리했으면 True (아니면 목록으로 돌아가 그 키를 처리)."""
         lines = self.ensure_preview()
         picks = [i for i, line in enumerate(lines) if self._pickable(line)]
+        key = KEY_ALIASES.get(key, key)
+        if key in (curses.KEY_HOME, curses.KEY_END, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            # 처음·끝·한 화면도 계보 줄 안에서만 (목록·다른 탭으로 새지 않음)
+            if picks:
+                if key in (curses.KEY_HOME, curses.KEY_END):
+                    self.pcursor = picks[0] if key == curses.KEY_HOME else picks[-1]
+                else:
+                    down = key == curses.KEY_NPAGE
+                    step = max(1, self.prows - 1)
+                    ahead = [i for i in picks if (self.pcursor < i <= self.pcursor + step if down
+                                                  else self.pcursor - step <= i < self.pcursor)]
+                    beyond = [i for i in picks if (i > self.pcursor if down else i < self.pcursor)]
+                    if ahead or beyond:  # 한 화면 안에서 가장 먼 줄, 없으면 그 방향 가장 가까운 줄
+                        self.pcursor = (ahead[-1] if down else ahead[0]) if ahead else \
+                            (beyond[0] if down else beyond[-1])
+                self.pref = (lines[self.pcursor].kind, lines[self.pcursor].ref)
+            return True
         if key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")) and picks:
             down = key in (curses.KEY_DOWN, ord("j"))
             nxt = [i for i in picks if (i > self.pcursor if down else i < self.pcursor)]
@@ -2624,7 +2640,8 @@ class App:
             return [t("←→ 값 바꾸기"), *extra, t("Enter/Esc 완료"), t("q 종료")]
         aud = [t("Tab 대상(전체·사용자·에이전트)"), t("[ ] 탭")]
         if self.pfocus:
-            return [t("↑↓ 계보 줄"), t("→/Enter 메시지 상세"), t("← 목록으로"), *aud, t("q 종료")]
+            return [t("↑↓ 계보 줄"), t("Home/End 처음/끝"), t("PgUp/PgDn 한 화면"), t("→/Enter 메시지 상세"),
+                    t("← 목록으로"), *aud, t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages") and self.preview_shown:
             return [*aud, t("→ 계보 미리보기"), t("Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages"):
@@ -2733,6 +2750,7 @@ class App:
             put(stdscr, y0 + y, x0 - 2, "│", role_attr("muted"), 1)
         put(stdscr, y0, x0, t("계보 미리보기"), curses.A_BOLD | (role_attr("accent") if self.pfocus else 0), w)
         rows = max(0, h - 1)
+        self.prows = max(1, rows)  # PgUp·PgDn 한 화면 크기
         first = max(0, self.pcursor - rows + 1) if self.pfocus else 0
         for i, line in enumerate(lines[first:first + rows]):
             draw_item(stdscr, y0 + 1 + i, x0, w, line if isinstance(line, Item) else Item(line), self.style, None,
