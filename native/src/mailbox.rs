@@ -229,6 +229,42 @@ pub fn is_dispatcher(conn: &Connection, sid: &str) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+/// mailbox.direct_user_request: read the routed input and distinguish Slack relay input from peer requests.
+fn direct_user_request(conn: &Connection, sender: &str, id: &str) -> rusqlite::Result<bool> {
+    let Some(channel @ ("telegram" | "slack")) = sender.strip_prefix("external:") else {
+        return Ok(false);
+    };
+    let allowed = crate::db::get_setting(conn, &format!("{channel}_allowed_users"))?.unwrap_or_default();
+    let allowed = allowed.replace(' ', ",");
+    let mut stmt = conn.prepare_cached(
+        "SELECT author_id FROM inbound WHERE message_id = ?1 AND channel = ?2 AND status = 'routed' AND forwarded = 0 \
+         AND NOT EXISTS (SELECT 1 FROM message_guard WHERE message_id = ?1 AND peer != 'relay')",
+    )?;
+    let mut rows = stmt.query(params![id, channel])?;
+    while let Some(row) = rows.next()? {
+        let author: String = row.get(0)?;
+        if allowed.split(',').map(py::strip).any(|u| !u.is_empty() && u == author) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Source mark shared by the native mailbox renderer and MCP inbox.
+pub fn source_mark(
+    conn: &Connection,
+    kind: &str,
+    sender: &str,
+    id: &str,
+    en: bool,
+) -> rusqlite::Result<Option<String>> {
+    if sender.starts_with("external:") {
+        let direct = kind == "handoff" && direct_user_request(conn, sender, id)?;
+        return Ok(direct.then(|| text::text("mailbox.direct_user_request", en, &[])));
+    }
+    assignment_mark(conn, kind, sender, id, en)
+}
+
 /// Match a stored channel reference for display. Sender and references do not authenticate the caller.
 pub fn user_request(
     conn: &Connection,
@@ -402,7 +438,7 @@ fn startable(conn: &Connection, m: &HandoffRef, en: bool) -> rusqlite::Result<bo
         return Ok(false);
     }
     if m.sender.starts_with("external:") {
-        return Ok(true);
+        return direct_user_request(conn, m.sender, m.id);
     }
     Ok(assignment_mark(conn, m.kind, m.sender, m.id, en)?.is_some())
 }
@@ -438,9 +474,9 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
             String::new()
         };
         let mut head = format!("- #{} [{}{}] from {}", m.id, m.kind, state, display_sender(&m.sender));
-        // mailbox.head_marks: 배정 표시 · 채널/터미널 원문 표시 순서
-        if let Some(assigned) = assignment_mark(conn, &m.kind, &m.sender, &m.id, en)? {
-            head += &format!(" · {assigned}");
+        // mailbox.head_marks: 출처 표시 · 채널/터미널 원문 표시 순서
+        if let Some(source) = source_mark(conn, &m.kind, &m.sender, &m.id, en)? {
+            head += &format!(" · {source}");
         }
         let mark = user_mark(conn, &m.kind, &m.sender, &m.refs, en)?;
         if let Some((suffix, _)) = &mark {

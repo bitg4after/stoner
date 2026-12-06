@@ -3,7 +3,7 @@ MCP inbox Python/Rust)과 최초·반복 깨우기 알림에 안내를 붙임.
 
 - 열린 handoff(submitted·accepted)는 모두 ack(accepted·declined) 안내
 - '수락했으면 이번 턴에 바로 시작' 은 착수할 수 있는 handoff 에만, 메시지 ID 를 밝혀서:
-  확인된 dispatcher 의 배정(mailbox.assignment_mark) 또는 사용자가 채널로 직접 보낸 요청(from external:<채널>).
+  확인된 dispatcher 의 배정(mailbox.assignment_mark) 또는 출처가 확인된 사용자 채널 직접 요청.
   일반 에이전트의 handoff 는 참고 정보이므로 착수 안내 없음.
 - 반복 깨우기 알림의 총수·handoff 수·배정 수는 감시기가 깨울 대상으로 고른 같은 메시지에서 셈.
 
@@ -15,7 +15,9 @@ import time
 
 import pytest
 
-from stoner import adapters, hook, ingress, mailbox, mcp_server, shared, watchdog
+from stoner import adapters, hook, ingress, mailbox, mcp_server, shared, store, watchdog
+from stoner.agentnet import inbox as net_inbox
+from stoner.channels import Inbound
 from tests.test_assignment_fencing_cli import native_mcp
 from tests.test_dispatcher_assignment_notice import (  # noqa: F401 (fixture)
     T, cli_inbox, codex_notice, conn, delivered, mcp_inbox, send, wt,
@@ -66,11 +68,65 @@ def test_views_marked_event_with_unmarked_handoff_gets_no_start_line(conn, monke
         assert ACK_VIEW in text and start_line(text) is None, (name, text)
 
 
-def test_views_user_channel_request_gets_start_line(conn, monkeypatch, capsys):
-    mid = send(conn, "external:slack", "w1", external_ok=True)
-    for name, text in views(conn, monkeypatch, capsys).items():
-        line = start_line(text)
-        assert line and f"#{mid}" in line, (name, text)
+@pytest.fixture
+def external_handoffs(conn, monkeypatch):
+    monkeypatch.setenv("STONER_LANG", "en")
+    with conn:
+        for channel in ("telegram", "slack", net_inbox.CHANNEL):
+            store.set_setting(conn, f"{channel}_allowed_users", "allowed")
+        store.set_setting(conn, "slack_mode", "relay")
+
+    def receive(channel, message_id, *, forwarded=False, peer=False):
+        inbound = Inbound(channel, message_id, "DM", "allowed", "Author", "please check", None,
+                          forwarded=forwarded, private=True, peer=peer, approved=peer)
+        [(_, result)] = ingress.ingest(conn, [inbound], None, channel, T - 50)
+        assert result.status == "routed"
+        return result.message_id
+
+    direct = receive("telegram", "direct")
+    relay = receive("slack", "relay")
+    forwarded = receive("telegram", "forwarded", forwarded=True)
+    peer = receive("slack", "peer", peer=True)
+    with conn:
+        agentnet = net_inbox.deliver_approved(conn, "allowed", "please check", None, T - 50, ingress.ROLE)
+        conn.execute(
+            "INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, message_id, received_at) "
+            "VALUES (?, 'net-in', '', 'allowed', 'please check', 'routed', ?, ?)",
+            (net_inbox.CHANNEL, agentnet, T - 50),
+        )
+        unrecorded = mailbox.send(conn, kind="handoff", sender="external:telegram", to_type="role",
+                                  to_value=ingress.ROLE, body="please check", now=T - 50, external_ok=True)
+    return {direct, relay}, {forwarded, peer, agentnet, unrecorded}
+
+
+def assert_external_start_line(text, external_handoffs):
+    direct, reference = external_handoffs
+    line = start_line(text)
+    assert line, text
+    assert all(f"#{mid}" in line for mid in direct), line
+    assert all(f"#{mid}" not in line for mid in reference), line
+
+
+def test_user_channel_provenance_controls_start_in_python(conn, monkeypatch, capsys, external_handoffs):
+    pending = mailbox.pending_for(conn, "disp", T - 40)
+    wake = adapters.pending_notice(conn, "disp", pending)
+    assert_external_start_line(wake, external_handoffs)
+    for text in ("\n".join(delivered(conn, "disp")), cli_inbox(monkeypatch, capsys, "disp"), mcp_inbox("disp")):
+        assert_external_start_line(text, external_handoffs)
+        direct, reference = external_handoffs
+        heads = {line.lstrip("- ").split()[0]: line for line in text.splitlines() if " external:" in line
+                 and line.startswith(("#", "- #"))}
+        assert all(heads[f"#{mid}"].endswith(" · direct user request") for mid in direct)
+        assert all(not heads[f"#{mid}"].endswith(" · direct user request") for mid in reference)
+
+
+def test_user_channel_provenance_controls_start_in_native(conn, native_dir, tmp_path, external_handoffs):
+    pending = mailbox.pending_for(conn, "disp", T - 40)
+    with conn:
+        mailbox.mark_delivered(conn, [m.id for m in pending], "disp", "test", T - 40)
+    [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": "disp"}))
+    assert_external_start_line(out, external_handoffs)
+    assert out == mcp_inbox("disp")
 
 
 def test_views_finished_handoff_gets_nothing(conn, monkeypatch, capsys):

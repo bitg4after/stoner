@@ -599,11 +599,31 @@ def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None
     return shared.text("mailbox.dispatcher_assignment")
 
 
+def direct_user_request(conn: sqlite3.Connection, sender: str, message_id: str) -> bool:
+    """Recognize direct channel input using the ingest record and existing peer guard."""
+    from stoner.channels import NAMES
+    channel = sender.removeprefix(EXTERNAL_PREFIX)
+    if channel == sender or channel not in NAMES:
+        return False
+    # A direct Slack relay message can carry guard.RELAY. Any other guard identifies a third-party request.
+    rows = conn.execute(
+        "SELECT author_id FROM inbound WHERE message_id = ? AND channel = ? AND status = 'routed' AND forwarded = 0 "
+        "AND NOT EXISTS (SELECT 1 FROM message_guard WHERE message_id = ? AND peer != 'relay')",
+        (message_id, channel, message_id),
+    )
+    from stoner.ingress import allowed_users
+    allowed = allowed_users(conn, channel)
+    return any(author in allowed for (author,) in rows)
+
+
 def head_marks(conn, m: Message) -> tuple[str, str | None]:
-    """머리줄 끝에 붙일 표시 (배정 표시 · 채널/터미널 원문 표시 순서)와 원문 줄. 표시가 없으면 ("", None)."""
-    assigned = assignment_mark(conn, m.kind, m.sender, m.id)
+    """머리줄 끝의 출처 표시 · 채널/터미널 원문 표시와 원문 줄. 표시가 없으면 ("", None)."""
+    if m.sender.startswith(EXTERNAL_PREFIX):
+        source = shared.text("mailbox.direct_user_request") if m.kind == "handoff" and direct_user_request(conn, m.sender, m.id) else None
+    else:
+        source = assignment_mark(conn, m.kind, m.sender, m.id)
     user = user_mark(conn, m)
-    suffix = (f" · {assigned}" if assigned else "") + (user[0] if user else "")
+    suffix = (f" · {source}" if source else "") + (user[0] if user else "")
     return suffix, user[1] if user else None
 
 
@@ -701,14 +721,14 @@ def open_handoff(m: Message) -> bool:
 
 
 def startable(conn: sqlite3.Connection | None, m: Message) -> bool:
-    """수락하면 이번 턴에 바로 시작할 handoff: 사용자가 채널로 직접 보낸 요청(from external:<채널>) 또는 확인된 dispatcher 의
+    """수락하면 이번 턴에 바로 시작할 handoff: 출처를 확인한 사용자 채널 직접 요청 또는 확인된 dispatcher 의
     배정(assignment_mark). 일반 에이전트의 handoff 는 참고 정보라 아님. 문구에만 쓰고 권한은 주지 않음.
     Rust(native mailbox.rs startable)도 같은 판정."""
-    if not open_handoff(m):
+    if conn is None or not open_handoff(m):
         return False
     if m.sender.startswith(EXTERNAL_PREFIX):
-        return True
-    return conn is not None and assignment_mark(conn, m.kind, m.sender, m.id) is not None
+        return direct_user_request(conn, m.sender, m.id)
+    return assignment_mark(conn, m.kind, m.sender, m.id) is not None
 
 
 def handoff_lines(conn: sqlite3.Connection | None, messages) -> list[str]:
