@@ -94,6 +94,9 @@ def wait_and_wake(session_id: str, timeout_sec: int, poll: float = POLL_SEC) -> 
                     conn.execute("UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL "
                                  "WHERE session_id = ?", (session_id,))
                 print(mailbox.render(pending, conn), file=sys.stderr)
+                from stoner import health
+                health.record_wake(conn, session_id, "claude", ["claude-rewake"], "delivered", None, now,
+                                   source="wait", event_id=f"claude-rewake:{session_id}:{pending[0].id}")
                 return 2
             time.sleep(poll)
         return 0
@@ -623,7 +626,7 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
 def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, holder,
                  agents_of) -> list[tuple[str, str]]:
     """push 의 세션별 경로 실행 (codex queue → cmux → herdr)."""
-    from stoner import engine_contract
+    from stoner import engine_contract, health
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
@@ -651,11 +654,20 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
                 continue
             via = "legacy"
             if "codex-queue" in contract:
-                via, pending = through("codex-queue", sid, pending,
-                                       lambda notice: codex_queue_outcome(sid, notice, cwd))
+                def queue_for_contract(notice):
+                    result = codex_queue_outcome(sid, notice, cwd)
+                    health.record_wake(conn, sid, agent, ["codex-queue"], "delivered" if result == "ok" else "failed",
+                                       {"ok": None, "not_run": "queue_failed"}.get(result, "queue_unconfirmed"),
+                                       now, source="push")
+                    return result
+
+                via, pending = through("codex-queue", sid, pending, queue_for_contract)
             if via == "legacy":
                 via = "fallback"
-                if codex_queue(sid, pending_notice(conn, sid, pending), cwd):
+                queued = codex_queue(sid, pending_notice(conn, sid, pending), cwd)
+                health.record_wake(conn, sid, agent, ["codex-queue"], "delivered" if queued else "failed",
+                                   None if queued else "queue_failed", now, source="push")
+                if queued:
                     with conn:
                         mailbox.mark_delivered(conn, [m.id for m in pending], sid, "codex-queue", now)
                         stop_waiter(conn, sid)

@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from functools import cache
 
-from stoner import adapters, i18n, mailbox, store
+from stoner import adapters, health, i18n, mailbox, store
 from stoner.proc import TRUSTED_PS, run, start_id
 
 _EN = {
@@ -274,14 +274,35 @@ def _notice(conn: sqlite3.Connection, sid: str, ids) -> str:
     return adapters.pending_notice(conn, sid, pending)
 
 
-def wake(conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, locate=None) -> list[str]:
-    """깨우기 한 번 (ids: 깨울 대상으로 고른 메시지 ID). 한 일 목록. 메시지를 전달 처리하지는 않음 (세션이 다음 hook 에서 받으면 끝)."""
+def wake(
+    conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, locate=None, now: float | None = None,
+) -> list[str]:
+    """Try the available routes and return the labels used in watchdog alerts."""
+    at = time.time() if now is None else now
     tried = []
+    transports = []
+    delivered = False
+
+    def attempt(transport, ok, label):
+        nonlocal delivered
+        transports.append(transport)
+        if ok:
+            delivered = True
+            tried.append(t(label))
+        return ok
+
+    def finish(code: str | None) -> list[str]:
+        health.record_wake(conn, s.session_id, s.agent, transports, "failed" if code else "delivered",
+                           code, at, source="watchdog", event_id=f"{s.session_id}@{now!r}" if now is not None else None)
+        return tried
+
     if s.agent == "codex":
-        # Codex 는 대화들이 데몬 하나를 같이 써서 pid·tty 로 터미널을 못 찾을 수 있음 → 데몬에 큐로 넣음 (턴 중이면 끝난 뒤 실행)
+        # Codex sessions can share a daemon and have no unique terminal.
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
-        if adapters.codex_queue(s.session_id, _notice(conn, s.session_id, ids), cwd[0] if cwd else None):
-            return [t("codex queue")]
+        if attempt("codex-queue",
+                   adapters.codex_queue(s.session_id, _notice(conn, s.session_id, ids), cwd[0] if cwd else None),
+                   "codex queue"):
+            return finish(None)
     surface = s.surface
     if alive:
         # 기록된 surface 는 물려받은 값일 수 있어 알림 대상으로 믿지 않음 → 프로세스 tty 로 찾은 탭에 보냄
@@ -293,23 +314,27 @@ def wake(conn: sqlite3.Connection, s: Session, ids: list[str], alive: bool, *, l
             tried.append(t("cmux 탭 찾음"))
     if not alive:
         # cmux 가 쉬는 에이전트를 재워(hibernate) 프로세스가 없을 수 있음 → 그 탭에서 다시 살림
-        if surface and adapters.cmux_locate(surface) and cmux_unhibernate(surface):
-            tried.append(t("cmux 잠든 탭 깨움"))
-        return tried
-    notice = _notice(conn, s.session_id, ids)
-    if surface and adapters.cmux_message(surface, notice):
-        tried.append(t("cmux 알림"))
-    if terminal_on(conn):
-        if surface and s.agent != "codex" and cmux_paste(surface, notice):
-            tried.append(t("터미널 입력"))
-        elif s.agent != "codex" or not surface:
-            info = adapters.herdr_agents().get(s.session_id)
-            if info and info.get("agent_status") == "idle" and \
-                    run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None:
-                tried.append(t("herdr 입력"))
-            elif not info and not surface and (term := orca_term(s)) and orca_type(term, notice):
-                tried.append(t("Orca 입력"))
-    return tried
+        if surface and adapters.cmux_locate(surface):
+            attempt("cmux-unhibernate", cmux_unhibernate(surface), "cmux 잠든 탭 깨움")
+    else:
+        notice = _notice(conn, s.session_id, ids)
+        if surface:
+            attempt("cmux-message", adapters.cmux_message(surface, notice), "cmux 알림")
+        if terminal_on(conn):
+            pasted = surface and s.agent != "codex" and attempt("cmux-paste", cmux_paste(surface, notice), "터미널 입력")
+            if not pasted and (s.agent != "codex" or not surface):
+                info = adapters.herdr_agents().get(s.session_id)
+                if info and info.get("agent_status") == "idle":
+                    ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None
+                    attempt("herdr-prompt", ok, "herdr 입력")
+                elif not info and not surface and (term := orca_term(s)):
+                    attempt("orca-input", orca_type(term, notice), "Orca 입력")
+    failed = {
+        "codex-queue": "queue_failed", "cmux-unhibernate": "unhibernate_failed", "cmux-message": "cmux_message_failed",
+        "cmux-paste": "paste_failed", "herdr-prompt": "herdr_prompt_failed", "orca-input": "orca_input_failed",
+    }
+    code = failed[transports[-1]] if transports else "no_surface"
+    return finish(None if delivered else code)
 
 
 def _cmux_payload(raw: str | None, surface: str) -> dict:
@@ -322,7 +347,7 @@ def _cmux_payload(raw: str | None, surface: str) -> dict:
     return {}
 
 
-def _codex_cmux_paste(exe: str, surface: str, notice: str) -> str:
+def _codex_cmux_paste(exe: str, surface: str, notice: str) -> tuple[str, str | None]:
     """Distinguish a proven refusal from a write that may already have happened."""
     try:
         result = subprocess.run([exe, "--json", "--id-format", "uuids", "paste", "--surface", surface,
@@ -330,18 +355,20 @@ def _codex_cmux_paste(exe: str, surface: str, notice: str) -> str:
                                 capture_output=True, text=True, timeout=10,
                                 env={**(adapters._cmux_env() or os.environ), "LC_ALL": "C", "LANG": "en_US.UTF-8"})
     except OSError:
-        return "unavailable"
+        return "unavailable", "paste_failed"
     except subprocess.TimeoutExpired:
-        return "uncertain"
+        return "uncertain", "paste_timeout"
     if result.returncode:
-        if "so nothing was sent" in result.stderr and (
-                "holds text someone is typing" in result.stderr or "waiting on a question or dialog" in result.stderr):
-            return "deferred"
-        return "uncertain"
+        if "so nothing was sent" in result.stderr:
+            if "holds text someone is typing" in result.stderr:
+                return "deferred", "draft"
+            if "waiting on a question or dialog" in result.stderr:
+                return "deferred", "dialog"
+        return "uncertain", "paste_unconfirmed"
     payload = _cmux_payload(result.stdout, surface)
     if payload.get("delivery") == "delivered" and payload.get("submitted") is True and not payload.get("submit_error"):
-        return "submitted"
-    return "uncertain"
+        return "submitted", None
+    return "uncertain", "paste_unconfirmed"
 
 
 def _foreground_tty(pid: int) -> str | None:
@@ -355,52 +382,61 @@ def _foreground_tty(pid: int) -> str | None:
     return None
 
 
-def _codex_cmux_input_state(exe: str, surface: str) -> str:
+def _codex_cmux_input_block(exe: str, surface: str) -> tuple[str, str] | None:
     state = _cmux_payload(run([exe, "rpc", "surface.input_state", json.dumps({"surface_id": surface})],
                               timeout=5, env=adapters._cmux_env()), surface)
     if state.get("terminal") is not True or state.get("agent") is not True:
-        return "unavailable"
-    if state.get("state") in ("draft", "dialog") or state.get("lifecycle") == "running":
-        return "deferred"
+        return "unavailable", "state_unknown"
+    if state.get("state") in ("draft", "dialog"):
+        return "deferred", state["state"]
+    if state.get("lifecycle") == "running":
+        return "deferred", "busy"
     if state.get("state") != "empty" or state.get("blocks_typing") is not False:
-        return "unavailable"
-    return "empty"
+        return "unavailable", "state_unknown"
+    return None
 
 
-def _wake_codex_cmux(conn, sid: str, pid: int, ids: list[str], surface: str) -> str:
+def _wake_codex_cmux(
+    conn, sid: str, pid: int, ids: list[str], surface: str, transports: list[str],
+) -> tuple[str, str | None]:
     from stoner import agents
 
     original_process = start_id(pid)
     visible = screen(surface) or ""
     if any(mark in visible.lower() for mark in BUSY_MARKS):
-        return "deferred"
+        return "deferred", "busy"
     exe = adapters.cmux_cli()
-    if not exe or not original_process:
-        return "unavailable"
-    if (state := _codex_cmux_input_state(exe, surface)) != "empty":
-        return state
+    if not exe:
+        return "unavailable", "state_unknown"
+    if not original_process:
+        return "unavailable", "pid_mismatch"
+    transports.append("cmux-input-state")
+    if block := _codex_cmux_input_block(exe, surface):
+        return block
     if not any(line.lstrip().startswith("›") for line in visible.splitlines()):
-        return "unavailable"
+        return "unavailable", "state_unknown"
     # Refresh process ownership and terminal routing after the screen and input-state reads.
     owners = agents._codex_live()
     tty = _foreground_tty(pid)
     if (not owners or owners.get(sid) != pid or list(owners.values()).count(pid) != 1
             or not tty or codex_cmux_surface(conn, sid, pid, tty=tty) != surface
             or start_id(pid) != original_process):
-        return "unavailable"
-    if (state := _codex_cmux_input_state(exe, surface)) != "empty":
-        return state
+        return "unavailable", "pid_mismatch"
+    if block := _codex_cmux_input_block(exe, surface):
+        return block
     if start_id(pid) != original_process:
-        return "unavailable"
+        return "unavailable", "pid_mismatch"
     s = load_session(conn, sid)
     now = time.time()
-    if (not s or s.pid != pid or s.ended_at is not None or s.continued_in
-            or not terminal_on(conn) or codex_approval_wait(conn, sid)
-            or not adapters.codex_waiting(s.agent, s.waiter_token, s.waiter_until, now)):
-        return "deferred"
+    if not s or s.pid != pid or s.ended_at is not None or s.continued_in or not terminal_on(conn):
+        return "deferred", "session_changed"
+    if codex_approval_wait(conn, sid):
+        return "deferred", "dialog"
+    if not adapters.codex_waiting(s.agent, s.waiter_token, s.waiter_until, now):
+        return "deferred", "session_changed"
     remaining = [m for m in mailbox.pending_for(conn, sid, now) if m.id in ids]
     if not remaining:
-        return "deferred"
+        return "deferred", "no_pending"
     notice = adapters.pending_notice(conn, sid, remaining)
     # Reserve before the external call so an interrupted listener cannot paste twice.
     with conn:
@@ -408,12 +444,19 @@ def _wake_codex_cmux(conn, sid: str, pid: int, ids: list[str], surface: str) -> 
             "INSERT OR IGNORE INTO watchdog (kind, ref, since, attempts, tried) VALUES (?, ?, ?, 0, ?)",
             (CODEX_CMUX_WRITE, sid, now, json.dumps([m.id for m in remaining]))).rowcount
     if not reserved:
-        return "uncertain"
-    outcome = _codex_cmux_paste(exe, surface, notice)
+        return "uncertain", None  # Another listener owns this attempt and its observation.
+    transports.append("cmux-paste")
+    outcome, code = _codex_cmux_paste(exe, surface, notice)
     if outcome in ("deferred", "unavailable"):
         with conn:
             conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (CODEX_CMUX_WRITE, sid))
-    return outcome
+    return outcome, code
+
+
+def _record_deferred(conn, s: Session, oldest_id: str, transports: list[str], code: str, now: float) -> None:
+    # The listener can see the same draft or dialog every poll while the oldest message stays pending.
+    health.record_wake(conn, s.session_id, s.agent, transports, "deferred", code, now, source="watchdog",
+                       event_id=f"deferred:{s.session_id}:{oldest_id}:{code}")
 
 
 def _watch(conn, kind: str, ref: str):
@@ -520,6 +563,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 alerts.append(alert)
         approval = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
         if approval:
+            _record_deferred(conn, s, mids[0], [], "dialog", now)
             prior = _watch(conn, "approval-wait", sid)
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
@@ -553,31 +597,30 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             w = (oldest, 0, None, None, None)
         _, attempts, attempt_at, _, tried = w
         if attempts < WAKES and (attempts == 0 or now - attempt_at >= wake_sec):
-            from stoner import engine_contract, health
-            observation = {"id": f"{sid}@{now!r}", "session": sid, "adapter": s.agent}
-            cmux_outcome = None
+            from stoner import engine_contract
+            transports = []
+            cmux_outcome, code = None, None
             if reservation:
                 cmux_outcome = "uncertain"
             elif (alive and adapters.codex_waiting(s.agent, s.waiter_token, s.waiter_until, now)
                     and terminal_on(conn) and "codex-queue" not in engine_contract.enabled_targets(conn)
                     and (surface := codex_cmux_surface(conn, sid, s.pid))):
-                cmux_outcome = (_wake_codex_cmux(conn, sid, s.pid, mids, surface)
-                                if s.pid == live_pid else "unavailable")
+                cmux_outcome, code = (_wake_codex_cmux(conn, sid, s.pid, mids, surface, transports)
+                                      if s.pid == live_pid else ("unavailable", "pid_mismatch"))
             if cmux_outcome == "deferred":
+                _record_deferred(conn, s, mids[0], transports, code, now)
                 continue
             if cmux_outcome:
-                observation["transport"] = "cmux-paste"
                 done = [t({
                     "submitted": "터미널 입력",
                     "uncertain": "Codex 붙여넣기 또는 제출 미확인: 탭에서 확인",
                     "unavailable": "Codex 자동 입력 보류: 입력 상태 또는 탭 소유 확인 불가",
                 }[cmux_outcome])]
+                if cmux_outcome == "unavailable" and "cmux-paste" not in transports:
+                    _record_deferred(conn, s, mids[0], transports, code, now)
             else:
-                done = wake(conn, s, mids, alive, locate=locate if s.agent != "codex" or surf else lambda _: None)
-            if not reservation and cmux_outcome != "unavailable":
-                observation["outcome"] = "delivered" if done and cmux_outcome != "uncertain" else "failed"
-                with conn:
-                    health.observe(conn, health.WAKE_ATTEMPT, observation, now, source="watchdog")
+                done = wake(conn, s, mids, alive, locate=locate if s.agent != "codex" or surf else lambda _: None,
+                            now=now)
             if cmux_outcome or (not alive and not done):
                 attempts = WAKES  # This path has no safe automatic retry.
             else:
@@ -587,6 +630,11 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             with conn:
                 conn.execute("UPDATE watchdog SET attempts = ?, attempt_at = ?, tried = ? WHERE kind = 'wake' AND ref = ?",
                              (attempts, now, tried, sid))
+                # A paste may already have happened. Save its result with the required watchdog write,
+                # using the writer lock already held by the update above.
+                if "cmux-paste" in transports:
+                    health.record_wake(conn, sid, s.agent, transports, "failed" if code else "delivered",
+                                       code, now, source="watchdog", event_id=f"{sid}@{now!r}")
             if cmux_outcome:
                 log(t("watchdog: {sid} Codex cmux → {tried}", sid=sid[:8], tried=", ".join(done)))
             else:

@@ -188,6 +188,11 @@ def test_health_reports_replayed_observations_once(invoke):
         ("wake_attempt", {"id": "w1", "adapter": "test", "outcome": "failed"}),
         ("wake_attempt", {"id": "w1", "adapter": "test", "outcome": "failed"}),
         ("wake_attempt", {"id": "w2", "adapter": "test", "outcome": "delivered"}),
+        ("wake_attempt", {"id": "w3", "adapter": "codex", "engine": "codex",
+                          "outcome": "failed", "reason": "queue_failed", "transport": ["codex-queue"]}),
+        ("wake_attempt", {"id": "w4", "adapter": "codex", "engine": "codex",
+                          "outcome": "deferred", "reason": "draft", "transport": ["cmux-input-state"]}),
+        ("wake_attempt", {"id": "w5", "adapter": "claude", "outcome": "failed"}),
         ("guard_prompt", {"id": "p1"}),
         ("guard_prompt", {"id": "p2"}),
         ("guard_label", {"id": "label1", "prompt_id": "p2", "label": "false_positive"}),
@@ -203,8 +208,24 @@ def test_health_reports_replayed_observations_once(invoke):
     assert PRIVATE not in raw
     data = json.loads(raw)
     wake = data["wake"]
-    assert (wake["failed"], wake["attempts"], wake["failure_rate"]) == (1, 2, 0.5)
+    assert (wake["failed"], wake["attempts"], wake["deferred"], wake["failure_rate"]) == (3, 4, 1, 0.75)
+    assert wake["failed_by_engine"] == {
+        "claude": {"unrecorded": 1}, "codex": {"queue_failed": 1}, "unknown": {"unrecorded": 1},
+    }
+    assert "deferred 1" in invoke("health", "--date", DATE)
+    assert "claude reason unrecorded 1 · codex queue_failed 1" in invoke("health", "--date", DATE)
     assert (data["guard"]["prompts"], data["guard"]["false_positives"]) == (2, 1)
+
+
+def test_health_deferrals_alone_have_no_failure_rate(invoke):
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO event_log(ts, kind, summary, payload, source) VALUES (?, 'health.v1.wake_attempt', '', ?, 'fixture')",
+            (START + 1, json.dumps({"id": "w", "engine": "codex", "outcome": "deferred", "reason": "dialog"})),
+        )
+    wake = json.loads(invoke(*HEALTH))["wake"]
+    assert (wake["attempts"], wake["failed"], wake["deferred"], wake["failure_rate"]) == (0, 0, 1, None)
+    assert wake["failed_by_engine"] == {}
 
 
 def test_registered_runs_without_starts_have_no_execution_rate(invoke):
