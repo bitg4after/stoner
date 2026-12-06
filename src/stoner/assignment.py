@@ -162,6 +162,7 @@ DROP INDEX IF EXISTS idx_assignment_handoff;
 DROP TABLE IF EXISTS assignment;
 DROP TABLE IF EXISTS held_reply;
 DROP TABLE IF EXISTS launch_intent;
+DROP TABLE IF EXISTS assignment_launch_attempt;
 DROP TABLE IF EXISTS active_clock;
 DELETE FROM setting WHERE key = 'schema_code_time';
 PRAGMA user_version = 0;
@@ -661,31 +662,36 @@ def reassign(conn: sqlite3.Connection, task_id: int, expected_epoch: int, sessio
     """Compare-and-swap on the old epoch: end it and hand the task to `session_id` under the next epoch, with a
     fresh lease. Returns (new epoch, handoff ID). Raises Stale when `expected_epoch` is no longer the latest.
     The handoff's sender is `stoner`: the quoted request carries no channel authority to the new session."""
-    from stoner import mailbox, store, tasks
     with conn:
         begin(conn)
-        last = latest(conn, task_id)
-        if not last:
-            raise ValueError(t("할 일 #{id} 은 배정 기록이 없음", id=task_id))
-        if last[0] != expected_epoch:
-            raise Stale(task_id, last[0], last[1])
-        if last[3] is not None:
-            raise ValueError(t("할 일 #{id} epoch {epoch} 은 이미 끝남", id=task_id, epoch=last[0]))
-        why = "expired" if _expired(conn, task_id, last[0]) else "reassigned"
-        target = store.resolve_session(conn, store.expand_session(conn, session_id))
-        epoch = last[0] + 1
-        body = _replacement_body(conn, task_id, epoch, last, t("lease 만료") if why == "expired" else t("재배정"))
-        title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
-        _end(conn, task_id, now, why)
-        hid = mailbox.send(conn, kind="handoff", sender="stoner", to_type="session", to_value=target, body=body,
-                           now=now, subject=title, body_limit=None)
-        before = conn.execute("SELECT owner FROM task WHERE id = ?", (task_id,)).fetchone()[0]
-        conn.execute("UPDATE task SET owner = ?, handoff_id = ?, updated_at = ? WHERE id = ?",
-                     (target, hid, now, task_id))
-        if before and store.resolve_session(conn, before) != target:
-            tasks._owner_changed(conn, task_id, before, target, now)  # M6 reassignments
-        sync(conn, task_id, now, handoff_id=hid, reason=why)
-        return latest(conn, task_id)[0], hid
+        return _reassign(conn, task_id, expected_epoch, session_id, now)
+
+
+def _reassign(conn, task_id: int, expected_epoch: int, session_id: str, now: float) -> tuple[int, str]:
+    """Apply the ownership change under the caller's write transaction."""
+    from stoner import mailbox, store, tasks
+    last = latest(conn, task_id)
+    if not last:
+        raise ValueError(t("할 일 #{id} 은 배정 기록이 없음", id=task_id))
+    if last[0] != expected_epoch:
+        raise Stale(task_id, last[0], last[1])
+    if last[3] is not None:
+        raise ValueError(t("할 일 #{id} epoch {epoch} 은 이미 끝남", id=task_id, epoch=last[0]))
+    why = "expired" if _expired(conn, task_id, last[0]) else "reassigned"
+    target = store.resolve_session(conn, store.expand_session(conn, session_id))
+    epoch = last[0] + 1
+    body = _replacement_body(conn, task_id, epoch, last, t("lease 만료") if why == "expired" else t("재배정"))
+    title = conn.execute("SELECT title FROM task WHERE id = ?", (task_id,)).fetchone()[0]
+    _end(conn, task_id, now, why)
+    hid = mailbox.send(conn, kind="handoff", sender="stoner", to_type="session", to_value=target, body=body,
+                       now=now, subject=title, body_limit=None)
+    before = conn.execute("SELECT owner FROM task WHERE id = ?", (task_id,)).fetchone()[0]
+    conn.execute("UPDATE task SET owner = ?, handoff_id = ?, updated_at = ? WHERE id = ?",
+                 (target, hid, now, task_id))
+    if before and store.resolve_session(conn, before) != target:
+        tasks._owner_changed(conn, task_id, before, target, now)  # M6 reassignments
+    sync(conn, task_id, now, handoff_id=hid, reason=why)
+    return latest(conn, task_id)[0], hid
 
 
 def intend_launch(conn: sqlite3.Connection, task_id: int, epoch: int, now: float) -> tuple[str, bool]:

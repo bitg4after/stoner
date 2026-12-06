@@ -336,6 +336,9 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             if launch_id and payload.get("cwd") and payload.get("source", "startup") == "startup":
                 store.claim_codex_launch(conn, launch_id, session_id, payload["cwd"], now)
             context.append(shared.text("hook.codex_session", session_id=session_id))
+        elif agent == "claude" and event == "SessionStart" and payload.get("cwd"):
+            from stoner import lease_failover
+            lease_failover.claim_replacement(conn, session_id, session_id, payload["cwd"], agent, now)
         if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (notice := _update_notice(conn, now)):
             context.append(notice)
         if event == "SessionStart" and event in INJECT_EVENTS.get(agent, ()) and (nudge := _report_nudge(conn, now)):

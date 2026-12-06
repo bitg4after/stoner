@@ -49,12 +49,12 @@ WORK_KEEP_SEC = 30 * 86400  # 작업 세션을 띄운 기록을 이만큼 남김
 
 
 def record_work(conn: sqlite3.Connection, session_id: str, now: float, title: str | None = None,
-                launch_expires_at: float | None = None) -> None:
+                launch_expires_at: float | None = None, *, engine: str | None = None, cwd: str | None = None) -> None:
     """`--to new` 로 띄운 작업 세션 기록 (ingress.handoff_new). title 은 넘긴 일의 제목(work_title). 커밋은 부른 쪽.
     launch_expires_at: Codex 기동 예약 만료 시각 (그때까지 SessionStart 가 없으면 기동 실패, assignment._launching)."""
     conn.execute("DELETE FROM spawned_work WHERE spawned_at < ?", (now - WORK_KEEP_SEC,))
-    conn.execute("INSERT OR REPLACE INTO spawned_work (session_id, spawned_at, title, launch_expires_at) "
-                 "VALUES (?, ?, ?, ?)", (session_id, now, title, launch_expires_at))
+    conn.execute("INSERT OR REPLACE INTO spawned_work (session_id, spawned_at, title, launch_expires_at, engine, cwd) "
+                 "VALUES (?, ?, ?, ?, ?, ?)", (session_id, now, title, launch_expires_at, engine, cwd))
 
 
 BACKFILL_KEY = "spawned_work_backfilled"

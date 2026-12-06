@@ -343,7 +343,25 @@ CREATE TABLE IF NOT EXISTS spawned_work (
     spawned_at      REAL NOT NULL,
     closed_at       REAL,
     title           TEXT,
-    launch_expires_at REAL
+    launch_expires_at REAL,
+    engine          TEXT,
+    cwd             TEXT
+);
+-- Automatic replacements keep the current owner until this launch registers.
+CREATE TABLE IF NOT EXISTS assignment_launch_attempt (
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL,
+    launch_id       TEXT UNIQUE,
+    started_at      REAL NOT NULL,
+    retry_at        REAL NOT NULL,
+    owner           TEXT NOT NULL,
+    owner_seen_at   REAL,
+    lease_until     REAL,
+    approval_id     TEXT,
+    engine          TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    PRIMARY KEY (task_id, epoch)
 );
 -- 역할을 맡은 세션 (v1: dispatcher)
 CREATE TABLE IF NOT EXISTS session_role (
@@ -721,6 +739,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
               ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT"),
               ("spawned_work", "launch_expires_at", "REAL"),
+              ("spawned_work", "engine", "TEXT"), ("spawned_work", "cwd", "TEXT"),
               # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
               ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
               ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
@@ -924,9 +943,9 @@ def _backfill_launch_expiry(conn: sqlite3.Connection) -> None:
     """launch_expires_at 이 생기기 전에 기록된 Codex 기동: 아직 남은 예약(codex_launch)의 만료 시각을 기동 기록에 옮김
     (스키마 올리기 트랜잭션 안, 여러 번 해도 같음). 업그레이드 전에 예약이 이미 지워진 기동은 옮길 값이 없음 →
     assignment._launching 이 spawned_at + CODEX_LAUNCH_TTL 을 기동 기한으로 봄."""
-    conn.execute("UPDATE spawned_work SET launch_expires_at = (SELECT c.expires_at FROM codex_launch c "
-                 "WHERE c.launch_id = spawned_work.session_id) WHERE launch_expires_at IS NULL "
-                 "AND EXISTS (SELECT 1 FROM codex_launch c WHERE c.launch_id = spawned_work.session_id)")
+    conn.execute("UPDATE spawned_work AS w SET launch_expires_at = COALESCE(w.launch_expires_at, c.expires_at), "
+                 "engine = COALESCE(w.engine, 'codex'), cwd = COALESCE(w.cwd, c.cwd) "
+                 "FROM codex_launch AS c WHERE c.launch_id = w.session_id")
 
 
 def _backfill_assignments(conn: sqlite3.Connection) -> None:
@@ -1048,6 +1067,8 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
+    from stoner import lease_failover
+    lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now)
     return True
 
 
