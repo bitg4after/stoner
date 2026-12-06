@@ -631,6 +631,60 @@ def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleep
     assert out["py"][1] == term.get("CMUX_SURFACE_ID")
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+@pytest.mark.parametrize("identity", ["legacy", "nested", "outside", "current", "failed_probe", "worker"])
+@pytest.mark.parametrize("impl", ["py", "rs"])
+def test_hook_records_legacy_dispatcher_start(native_dir, tmp_path, sleeper, event, identity, impl):
+    dispatcher_pid = sleeper if identity == "outside" else os.getpid()
+    start = proc.start_id(dispatcher_pid)
+    assert start
+    hook_cmd = [PY, "-m", "stoner.entry", "hook"] if impl == "py" else [str(native_dir / "stoner-hook")]
+    tmp = tmp_path / impl
+    (tmp / "home").mkdir(parents=True)
+    env = base_env(tmp, CLAUDE_CODE_SESSION_ID="recipient", STONER_LANG="ko")
+    if impl == "rs" and event == "Stop" and identity in ("current", "failed_probe", "worker"):
+        env["STONER_PYTHON"] = str(tmp / "no-python")
+
+    def fill(conn):
+        store.insert_session(conn, "dispatcher", "claude", None, [], str(tmp), dispatcher_pid, 1)
+        store.insert_session(conn, "recipient", "claude", None, [], str(tmp), None, 1)
+        if identity != "worker":
+            conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'dispatcher', 1)")
+        if identity != "current":
+            conn.execute("UPDATE agent_session SET pid_start_id = ? WHERE session_id = 'dispatcher'",
+                         ("" if identity == "failed_probe" else None,))
+        conn.executescript(
+            "CREATE TABLE start_writes (value TEXT);"
+            "CREATE TRIGGER count_start_writes AFTER UPDATE OF pid_start_id ON agent_session "
+            "WHEN NEW.session_id = 'dispatcher' BEGIN INSERT INTO start_writes VALUES (NEW.pid_start_id); END;"
+        )
+
+    db_path = tmp / "db.sqlite"
+    seed_db(db_path, fill)
+    payload = json.dumps({"session_id": "dispatcher", "hook_event_name": event, "cwd": str(tmp)})
+    with sqlite3.connect(db_path) as conn:
+        if identity == "nested":
+            # The intermediate process is registered before it runs the hook.
+            launcher = [PY, "-c", "import subprocess, sys; "
+                        "raise SystemExit(subprocess.run(sys.argv[1:], input=sys.stdin.read(), text=True).returncode)"]
+            process = subprocess.Popen([*launcher, *hook_cmd, "claude"], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            with conn:
+                store.insert_session(conn, "nested", "claude", None, [], str(tmp), process.pid, 2)
+            _, err = process.communicate(payload, timeout=10)
+            assert process.returncode == 0, err
+        else:
+            for _ in range(2):
+                run = subprocess.run([*hook_cmd, "claude"], input=payload, capture_output=True,
+                                     text=True, env=env, timeout=10)
+                assert run.returncode == 0, run.stderr
+        expected = {"legacy": start, "current": start, "failed_probe": ""}.get(identity)
+        assert conn.execute("SELECT pid_start_id FROM agent_session WHERE session_id = 'dispatcher'").fetchone() == (expected,)
+        assert conn.execute("SELECT value FROM start_writes").fetchall() == ([(start,)] if identity == "legacy" else [])
+        activity_field = "turn_ended_at" if event == "Stop" else "last_prompt_at"
+        assert conn.execute(f"SELECT {activity_field} FROM agent_session WHERE session_id = 'dispatcher'").fetchone()[0]
+
+
 def test_hook_failure_recorded_as_incident(native_dir, tmp_path, monkeypatch):
     """Rust hook 이 남긴 실패도 Python 과 같은 incidents.jsonl 에 들어가고, Python 이 읽어 묶음 (가리기 포함)."""
     (tmp_path / "home").mkdir()
