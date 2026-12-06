@@ -5,6 +5,7 @@ DB 기록(outbound: 확인·게시 상태, tx, 봉투 id)과 체인 조회(영�
 받는 쪽이 읽었는지는 체인으로 알 수 없어서, 그 봉투에 대한 답(답장·handoff 영수증)이 왔는지만 보여 줌.
 승인 전 받은 글(보류)의 내용은 보여 주지 않음 (상태와 고정 문구 영수증의 상태값만).
 """
+import json
 import time
 from dataclasses import dataclass
 
@@ -44,6 +45,10 @@ _EN = {
     "agentnet 의존성 없음 (eth-account, cryptography) — DB 기록만 보여 줌":
         "agentnet dependencies missing (eth-account, cryptography) — showing DB records only",
     "시도 {n}회": "{n} attempt(s)",
+    "자동 거래 확인 필요": "automatic transactions to review",
+    "영수증 미확인": "receipt unavailable",
+    "다른 확정 거래가 동일 nonce 사용: {tx}": "nonce used by a different finalized transaction: {tx}",
+    "{day} 예약 {wei} wei 유지": "keeping {wei} wei reserved on {day}",
 }
 t = i18n.translator(_EN)
 
@@ -210,11 +215,27 @@ def listing(rows: list[Sent], now: float) -> str:
                      + (f"  tx {s.tx}" if s.tx else f"  {state(s, now)}" if s.status != "sent" else "") for s in rows)
 
 
+def daemon_review(conn, limit: int) -> list[str]:
+    rows = conn.execute("SELECT value FROM setting WHERE key GLOB 'net_daemon_review:*' "
+                        "ORDER BY rowid DESC LIMIT ?", (limit,))
+    lines = []
+    for (raw,) in rows:
+        review = json.loads(raw)
+        reason = (t("다른 확정 거래가 동일 nonce 사용: {tx}", tx=review["replacement"])
+                  if review["replacement"] else t("영수증 미확인"))
+        budget = t("{day} 예약 {wei} wei 유지", day=review["day"], wei=review["worst"])
+        lines.append(f"  {review['operation']}  {review['tx']} · {reason} · {budget}")
+    return lines
+
+
 def main(ref: str | None, offline: bool, limit: int) -> int:
     conn = store.connect()
     now = time.time()
     if not ref:
         print(listing(recent(conn, limit), now))
+        if reviews := daemon_review(conn, limit):
+            print(t("자동 거래 확인 필요"))
+            print("\n".join(reviews))
         return 0
     s = find(conn, ref)
     if not s:

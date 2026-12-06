@@ -5,6 +5,7 @@
 outbound 를 channel='net' 으로 씀. resolved_user 칸에는 게시한 봉투 id 를 넣음 (답장 연결용).
 """
 import datetime
+import fcntl
 import json
 import os
 import time
@@ -337,31 +338,34 @@ def _today() -> str:
     return datetime.date.today().isoformat()
 
 
-def _ledger(conn) -> dict:
+def _spend_key(conn, day: str) -> str:
+    return inbox.dkey(conn, f"net_spend:{day}")
+
+
+def _spent_on(conn, day: str) -> int:
+    raw = store.get_setting(conn, _spend_key(conn, day), "")
+    if raw:
+        return int(raw)
+    # 기존 배포별 단일 장부를 해당 날짜의 최초 갱신 때 이어받음.
     try:
-        return json.loads(store.get_setting(conn, inbox.dkey(conn, "net_spend"), "{}"))
+        legacy = json.loads(store.get_setting(conn, inbox.dkey(conn, "net_spend"), "{}"))
+        return int(legacy.get("wei", 0)) if legacy.get("day") == day else 0
     except ValueError:
-        return {}
+        return 0
 
 
 def spent_today(conn) -> int:
-    d = _ledger(conn)
-    return int(d.get("wei", 0)) if d.get("day") == _today() else 0
+    return _spent_on(conn, _today())
 
 
 def add_spend(conn, wei: int, day: str | None = None) -> None:
-    """오늘 장부에 더함 (배포별). 읽고 쓰는 사이에 다른 프로세스(listen·CLI)가 끼지 않게 쓰기 잠금 안에서.
-    day: 예약한 날 — 오늘과 다르면 줄이는 쪽(음수)은 오늘 장부에 적지 않음 (자정 뒤 정산으로 새 날 한도가 늘지 않게)."""
-    today = _today()
-    if day and day != today and wei < 0:
-        return
+    """배포 및 날짜별 장부 갱신. 예약 정산은 처음 비용을 잡은 날짜에 기록."""
+    day = day or _today()
     own = not conn.in_transaction
     if own:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        d = _ledger(conn)
-        cur = int(d.get("wei", 0)) if d.get("day") == today else 0
-        store.set_setting(conn, inbox.dkey(conn, "net_spend"), json.dumps({"day": today, "wei": max(0, cur + wei)}))
+        store.set_setting(conn, _spend_key(conn, day), str(max(0, _spent_on(conn, day) + wei)))
         if own:
             conn.commit()
     except Exception:
@@ -377,13 +381,12 @@ def daily_max(conn) -> int:
 def _reserve_spend(conn, worst: int) -> str:
     """호출자가 쓰기 트랜잭션 안에서 예약과 거래 기록을 함께 커밋."""
     day = _today()
-    ledger = _ledger(conn)
-    spent = int(ledger.get("wei", 0)) if ledger.get("day") == day else 0
+    spent = _spent_on(conn, day)
     limit = daily_max(conn)
     if spent + worst > limit:
         raise SpendLimit(f"하루 지출 한도: 오늘 {amount(conn, spent)} + 최대 {amount(conn, worst)} > "
                          f"{amount(conn, limit)}")
-    store.set_setting(conn, inbox.dkey(conn, "net_spend"), json.dumps({"day": day, "wei": spent + worst}))
+    store.set_setting(conn, _spend_key(conn, day), str(spent + worst))
     return day
 
 
@@ -720,6 +723,10 @@ class Transient(NetError):
     """tx 를 내보내기 전의 일시 오류 (RPC 조회 실패 등) — 예약·계획을 그대로 두고 다음 회차에 다시."""
 
 
+class OutboxChanged(NetError):
+    """읽어 둔 게시 계획이 예약 전에 바뀜."""
+
+
 def plan_get(conn, msg_id: str) -> dict | None:
     raw = store.get_setting(conn, PLAN + msg_id, "")
     return json.loads(raw) if raw else None
@@ -842,6 +849,10 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
     if not plan["reserved"]:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            current = plan_get(conn, msg_id)
+            status = conn.execute("SELECT status FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()
+            if (current is not None and current != plan) or (status and status[0] in ("sent", "canceled")):
+                raise OutboxChanged(msg_id)
             day = _reserve_spend(conn, plan["worst"])
             reserved = {**plan, "reserved": plan["worst"], "reserved_day": day}
             store.set_setting(conn, PLAN + msg_id, json.dumps(reserved))
@@ -898,10 +909,10 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
     return last
 
 
-def _resume_tx(rpc: ch_.Rpc, tx: str, raw: str | None) -> dict:
+def _resume_tx(rpc: ch_.Rpc, tx: str, raw: str | None, wait: float = 5) -> dict:
     """결과가 없으면 같은 서명 거래만 재전송. nonce와 영수증의 RPC 응답 시점은 다를 수 있음."""
     try:
-        return rpc.wait_receipt(tx, wait=5)
+        return rpc.wait_receipt(tx, wait=wait)
     except ch_.Pending:
         try:
             if raw and not rpc.tx_known(tx):
@@ -913,6 +924,8 @@ def _resume_tx(rpc: ch_.Rpc, tx: str, raw: str | None) -> dict:
         if e.tx != tx:
             raise ch_.Unknown(tx, e) from e
         raise
+    except NetError as e:
+        raise ch_.Unknown(tx, e) from e
 
 
 def outstanding(plan: dict) -> bool:
@@ -964,6 +977,24 @@ def _drop_dead_plans(conn, now: float) -> None:
 
 
 def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
+    """같은 DB의 listen·console 사이에서 조회부터 예약·서명·정산까지 한 회차만 실행."""
+    _, _, db_path = conn.execute("PRAGMA database_list").fetchone()
+    if not db_path:  # 프로세스 사이에 공유할 수 없는 인메모리 DB
+        return _flush_outbound(conn, ctx, chan, now, log)
+    db = Path(db_path).resolve()
+    lock = db.with_name(f"{db.name}.agentnet-outbound.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return _flush_outbound(conn, ctx, chan, now, log)
+    finally:
+        os.close(fd)
+
+
+def _flush_outbound(conn, ctx: Ctx | None, chan, now: float, log) -> int:
     """net:<agentRef> 주소 메시지. 확인 전 → 게시 계획(봉투·첨부 내용·조각·최대 금액)을 세우고 미리보기 + [보내기]·[취소] (confirm).
     approved → 그 계획 그대로 게시. 예외: 사용자가 승인한 그 에이전트의 요청을 받은 세션의 답장·handoff 영수증은 확인 없이."""
     from stoner import ingress
@@ -1024,6 +1055,8 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 _settle_plan(conn, msg_id, plan)
             sent += 1
             log(f"agentnet 게시: #{msg_id} → {to} tx {tx}")
+        except OutboxChanged:
+            continue
         except Replan as e:  # 사용자가 본 금액이 바뀜 → 계획을 버리고 다시 확인 (나간 tx 가 있으면 버리지 않음)
             if outstanding(plan_get(conn, msg_id) or plan):
                 with conn:
@@ -1151,7 +1184,11 @@ def settle_stamps(conn, ctx: Ctx, now: float, log=print, chan=None) -> None:
             try:
                 r = _daemon_tx(conn, ctx, f"{esc.lower()}:{action}:{env_id}", escrow.address,
                                escrow.settle_data(action, ids), after_success=remove_stamp)
-                log(f"agentnet 우표 {action} {env_id[:12]}… (tx {r['transactionHash']})")
+                if r is not None:
+                    log(f"agentnet 우표 {action} {env_id[:12]}… (tx {r['transactionHash']})")
+                continue
+            except (ch_.Pending, ch_.Unknown) as e:
+                log(f"agentnet 우표 {action} {env_id[:12]}… 영수증 대기: {e.tx}")
                 continue
             except ch_.Reverted as e:
                 # 이유(revert data)를 안 주는 RPC 도 있어 셀렉터만 믿지 않고 에스크로를 직접 봄: 맡긴 게 없으면 이미 정산됨
@@ -1208,7 +1245,8 @@ def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, afte
             if store.get_setting(conn, key, ""):
                 raise Transient("자동 거래가 이미 진행 중")
             day = _reserve_spend(conn, worst)
-            record = {"tx": tx, "raw": signed, "worst": worst, "day": day}
+            record = {"tx": tx, "nonce": nonce, "sender": ctx.keys.address, "raw": signed,
+                      "worst": worst, "day": day, "sent_at": time.time()}
             store.set_setting(conn, key, json.dumps(record))
         pending = record
 
@@ -1220,11 +1258,12 @@ def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, afte
                 add_spend(conn, cost - pending["worst"], pending["day"])
                 if success and after_success:
                     after_success()
-                conn.execute("DELETE FROM setting WHERE key = ?", (key,))
+                conn.execute("DELETE FROM setting WHERE key IN (?, ?)",
+                             (key, inbox.dkey(conn, "net_daemon_review:" + pending["tx"])))
 
     try:
         if pending:
-            r = _resume_tx(ctx.rpc, pending["tx"], pending["raw"])
+            r = _resume_tx(ctx.rpc, pending["tx"], pending["raw"], wait=0)
         elif data is not None:
             cap = max_fee_wei(conn)
             gas = ctx.rpc.estimate(ctx.keys.address, to, data, 0)
@@ -1232,12 +1271,42 @@ def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, afte
             r = ctx.rpc.send_tx(ctx.keys.wallet, to, data, 0, cap, gas=gas, chain_id=ctx.chain_id, on_sent=on_sent)
         else:
             return None
+    except (ch_.Pending, ch_.Unknown):
+        if pending and time.time() - pending.get("sent_at", 0) >= PLAN_STUCK_SEC:
+            if _review_daemon_tx(conn, ctx.rpc, key, operation, pending):
+                return None
+        raise
     except ch_.Reverted as e:
         if pending and e.tx == pending["tx"]:
             finish(e.cost, False)
         raise
     finish(r["cost"], True)
     return r
+
+
+def _review_daemon_tx(conn, rpc: ch_.Rpc, key: str, operation: str, pending: dict) -> bool:
+    """확정 블록에 같은 sender/nonce의 다른 해시가 있을 때만 자동 거래를 새로 허용."""
+    tx = pending["tx"]
+    replacement = None
+    if "nonce" in pending:
+        try:
+            replacement = rpc.finalized_tx_at_nonce(pending["sender"], pending["nonce"])
+        except NetError:
+            pass
+    displaced = bool(replacement and replacement.lower() != tx.lower())
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        raw = store.get_setting(conn, key, "")
+        if not raw or json.loads(raw)["tx"] != tx:
+            return False
+        review_key = inbox.dkey(conn, "net_daemon_review:" + tx)
+        review = {"operation": operation, "tx": tx, "day": pending["day"], "worst": pending["worst"],
+                  "replacement": replacement if displaced else None}
+        store.set_setting(conn, review_key, json.dumps(review))
+        if displaced:
+            # 기존 예약은 검토 기록에 남겨 과거 지출을 보수적으로 집계함.
+            conn.execute("DELETE FROM setting WHERE key = ?", (key,))
+    return displaced
 
 
 def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> bool:

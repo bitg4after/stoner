@@ -199,6 +199,34 @@ class Rpc:
         """확정(latest)된 다음 nonce — 이보다 작은 nonce 의 tx 는 이미 무언가가 실린 것."""
         return int(self.call("eth_getTransactionCount", [addr, "latest"]), 16)
 
+    def finalized_tx_at_nonce(self, addr: str, nonce: int) -> str | None:
+        """확정 체인에서 주소와 nonce가 일치하는 실제 거래 해시를 찾음."""
+        if self.expected_chain_id is not None and self.chain_id() != self.expected_chain_id:
+            raise NetError("확정 거래 조회 RPC가 설정 체인과 다름")
+        lo, hi = 0, self.block_number("finalized")
+
+        def nonce_after(block: int) -> int:
+            result = self.call("eth_getTransactionCount", [addr, hex(block)])
+            if result is None:
+                raise NetError("확정 블록의 nonce를 확인할 수 없음")
+            return int(result, 16)
+
+        if nonce_after(hi) <= nonce:
+            return None
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if nonce_after(mid) > nonce:
+                hi = mid
+            else:
+                lo = mid + 1
+        block = self.call("eth_getBlockByNumber", [hex(lo), True])
+        if not block or int(block.get("number", "-1"), 16) != lo:
+            return None
+        for tx in block.get("transactions") or ():
+            if tx.get("from", "").lower() == addr.lower() and int(tx.get("nonce", "-1"), 16) == nonce:
+                return tx.get("hash")
+        return None
+
     def tx_known(self, h: str) -> bool:
         return bool(self.call("eth_getTransactionByHash", [h]))
 
