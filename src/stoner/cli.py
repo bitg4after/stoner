@@ -71,6 +71,16 @@ _EN = {
         "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
+    "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
+    "--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 "
+    "--supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것":
+        "--supersedes cannot be combined with a launch outside the work root (one-time approval card); no card was made. "
+        "Launch inside the work root, or send without --supersedes and close the old task separately",
+    "이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 '대체됨'(declined)으로 "
+    "닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign":
+        "task number this handoff supersedes (handoff only, current dispatcher session only, repeatable). The old task is "
+        "closed as superseded (declined) and its assignment ends, so assignment_failover does not relaunch it. To move "
+        "a task that cites the same user request to another session, use --reassign",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
     "부족: {caps}": "missing: {caps}",
     "추천 대상: {target} · 다음: {action}": "suggested target: {target} · next: {action}",
@@ -733,6 +743,8 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
         raise failed(t("--reassign 은 --kind handoff 에만"))
+    if args.supersedes and (args.kind != "handoff" or args.reply):
+        raise failed(t("--supersedes 는 --kind handoff 에만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
     verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
@@ -761,11 +773,14 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
                                                   tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
-                                                  reassign=args.reassign)
+                                                  reassign=args.reassign, supersedes=args.supersedes)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
                     note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and args.supersedes:  # 카드가 대체 대상을 못 실음 (#181 리뷰 7)
+                    note = " · " + t("--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 "
+                                     "만들지 않음. 작업 폴더 안에서 띄우거나 --supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것")
                 elif isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
@@ -801,7 +816,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
-                                  tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign)
+                                  tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
+                                  supersedes=args.supersedes)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -1183,6 +1199,16 @@ def _approval_note(conn, key: str, value: str) -> str:
     return t("(승인됨)") if effective == enabling else t("(승인됨 → 실제 {value})", value=effective)
 
 
+def _why_suffix() -> str:
+    """터미널 승인을 못 한 이유 (표지 변수 이름만, #264). 사람이 터미널에 있었으면 (숫자가 틀림 등) 빈 글자."""
+    why = exception_mod.blocker()
+    return f" ({why})" if why else ""
+
+
+def _not_approved() -> str:
+    return t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)") + _why_suffix()
+
+
 def _approve(conn, key: str) -> None:
     """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
     if key not in APPROVED_KEYS:
@@ -1192,7 +1218,7 @@ def _approve(conn, key: str) -> None:
         if value != NUMBER_APPROVED[key]:
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
         if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
-            raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
+            raise SystemExit(_not_approved())
         print(t("{key} 승인", key=key))
         return
     if key == lease_failover.SETTING:  # M1c-2 배정 failover: M4 와 같은 터미널 승인 (에이전트 표지 없음·숫자·값 세대 대조)
@@ -1200,7 +1226,7 @@ def _approve(conn, key: str) -> None:
         if value != "on":
             raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
         if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
-            raise SystemExit(t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)"))
+            raise SystemExit(_not_approved())
         print(t("{key} 승인", key=key))
         return
     if not sys.stdin.isatty():
@@ -1254,7 +1280,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 exception_mod.forget(conn, args.key)
                 if args.value == "on":
                     if not exception_mod.approve_at_terminal(conn, args.key, args.value):
-                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
+                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key)
+                              + _why_suffix())
             elif args.key == "reminders_title" and args.value not in ("body", "id"):
                 raise SystemExit("reminders_title: body | id")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
@@ -1274,7 +1301,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                     exception_mod.forget(conn, args.key)
                     if args.value == NUMBER_APPROVED[args.key]:
                         if not exception_mod.approve_at_terminal(conn, args.key, args.value):
-                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key))
+                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
+                                  + _why_suffix())
                 elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
@@ -1362,6 +1390,10 @@ def cmd_close(args: argparse.Namespace) -> None:
         ok, name, text = tabs.close_ref(conn, ref, time.time())
         print(t("닫음: {name} — {text}", name=name, text=text) if ok else t("안 닫음: {name} — {text}", name=name, text=text))
         failed = failed or not ok
+        found = tabs.find(conn, ref) if ok else []
+        notice = lease_failover.close_notice(conn, found[0]) if len(found) == 1 else None
+        if notice:  # #265 ②: 닫은 세션에 열린 배정이 남음 — 재배정될지·대체 표시 방법
+            print(notice)
     if failed:
         raise SystemExit(1)
 
@@ -1584,6 +1616,10 @@ def main() -> None:
                       help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
                              "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
                              "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)"))
+    send.add_argument("--supersedes", action="append", type=int, default=[], metavar="TASK",
+                      help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
+                             "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
+                             "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로

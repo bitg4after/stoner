@@ -200,8 +200,11 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None) -> str:
-    """reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
+         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None,
+         supersedes=()) -> str:
+    """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
+    닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
+    reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
     check_reassign 을 통과해야 함 (현재 dispatcher·호출 확인·받는 세션 하나). new_session: ingress.handoff_new 가 막 띄울
     세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄). lineage: 부른 쪽이 첫 쓰기 전에 읽어 둔 이 프로세스
     계보 (_ancestors). 없으면 여기서 첫 쓰기(새 태그 정의) 전에 읽음 — OS 조회를 쓰기 잠금 밖에서.
@@ -222,7 +225,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
-    if reassign and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
+    if (reassign or supersedes) and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
         lineage = _ancestors(os.getpid())
     names = tag_mod.clean_all(tags)
     if names and kind != "handoff":
@@ -239,6 +242,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         tag_mod.check_ticket(conn, ticket_key, now)
     if reassign:  # 메시지를 기록하기 전: 거절이면 메시지도 소유권도 그대로
         check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session, lineage=lineage)
+    from stoner import tasks
+    superseded = tasks.check_supersedes(conn, kind, sender, supersedes, lineage)  # 거절이면 아무것도 안 씀
     manual = names
     if kind == "reply" and reply_to:
         # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
@@ -277,9 +282,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
                 "SELECT work_unit_id FROM worktree WHERE path = ? AND is_base = 0", (to_value,))]
         for unit in dict.fromkeys(units):
             tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
-    from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
+    # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+    if superseded:
+        tasks.supersede(conn, superseded, msg_id, now)
     if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")
@@ -423,6 +430,33 @@ def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
         "VALUES (?, ?, ?, 'delivered', ?)",
         [(m, session_id, adapter, now) for m in message_ids],
     )
+
+
+def claim_pending(conn, session_id: str, now: float, adapter: str) -> list[Message]:
+    """hook·MCP 가 이 세션에 바로 보여 줄 메시지를 골라 전달 기록까지 한 쓰기 트랜잭션에서 (부른 쪽이 트랜잭션을 열었으면
+    그 안에서). L4 legacy 다음 경로가 sending 점유로 알리는 중인 메시지는 뺌: 그 경로의 알림은 sending 전환과 같은
+    트랜잭션에서 확정되므로, 그 뒤 여기서 같은 메시지를 또 보여 주면 두 번 알림. 그 경로가 결과를 기록함 (ok 면 전달 기록,
+    응답 유실이면 unknown 이 되어 다음 hook 이 전달). L4 가 모두 off 면 점유가 없어 이전과 같음."""
+    if not pending_for(conn, session_id, now):  # 대부분 여기서 끝남: 쓰기 잠금을 잡지 않음
+        return []
+    began = not conn.in_transaction
+    if began:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        pending = pending_for(conn, session_id, now)
+        if pending and conn.execute("SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending' "
+                                    "LIMIT 1", (session_id,)).fetchone():
+            from stoner import engine_contract  # 무거워서 점유가 있을 때만
+            skip = engine_contract.sending_messages(conn, session_id, now)
+            pending = [m for m in pending if m.id not in skip]
+        mark_delivered(conn, [m.id for m in pending], session_id, adapter, now)
+    except BaseException:
+        if began:
+            conn.rollback()
+        raise
+    if began:
+        conn.commit()
+    return pending
 
 
 # 상태 없는 ack 는 끝난 handoff 의 확인 시각을 옮기지 않음: 그 시각이 완료 시각(tabs._done_at)·옛 기록의 완료 상한

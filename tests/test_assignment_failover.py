@@ -112,6 +112,15 @@ def enable(conn) -> None:
         store.approve_setting(conn, "assignment_failover")
 
 
+def seen_alive_when_turned_on(conn, fake, now) -> None:
+    """#265: the first round after approval sees WORK alive, so a later end is a failure after it was turned on."""
+    gone = WORK not in fake.alive_set
+    fake.alive_set.add(WORK)
+    fake.check(conn, now)
+    if gone:
+        fake.alive_set.discard(WORK)
+
+
 def assigned(conn, text="fix the release script") -> tuple[int, str]:
     """A channel request the dispatcher handed to WORK, accepted and given progress: (task id, handoff id)."""
     with conn:
@@ -294,6 +303,7 @@ def test_ended_session_is_a_definitive_failure_without_a_wake(conn):
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
     clock.run(60)  # lease still running: the session ended, that alone is definitive
     fake.check(conn, clock.wall)
     assert fake.woken == [] and len(fake.launched) == 1
@@ -317,6 +327,7 @@ def test_failed_spawn_settles_failed_and_the_next_round_reassigns_once_more(conn
     tid, _ = assigned(conn)
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
     fake.fail_launch = True
     fake.check(conn, clock.wall)
     assert intents(conn, tid) == [(2, "failed")]
@@ -473,6 +484,7 @@ def test_relaunch_after_a_failed_spawn_keeps_the_project_folder(conn, monkeypatc
         conn.execute("UPDATE agent_session SET start_cwd = ? WHERE session_id = ?", (str(project), WORK))
     enable(conn)
     clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
     fake.fail_launch = True
     fake.check(conn, clock.wall)
     fake.fail_launch = False
@@ -757,3 +769,400 @@ def test_listener_round_runs_the_failover_check(conn, monkeypatch):
 def test_setting_is_listed_with_its_help(conn, monkeypatch, capsys):
     code, out = run_cli(monkeypatch, capsys, "config")
     assert code == 0 and "assignment_failover" in out and "assignment_resume_sec" in out
+
+
+# ---------------------------------------------------------------- #265: only failures after it was turned on
+
+NEW = "n" * 8 + "-0000-0000-0000-000000000003"
+
+
+def test_assignment_already_ended_when_turned_on_is_not_reassigned(conn, monkeypatch, capsys):
+    """#265 ①: turning failover on must not wake up owner-ended tasks from days before."""
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))  # WORK ended before failover was approved
+    clock.run(60)
+    enable(conn)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + RETRY_PAD)
+    assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+    assert not [b for b in events_to(conn, DISP) if f"#{tid}" in b]  # not a candidate either
+    code, out = run_cli(monkeypatch, capsys, "status", "--board")
+    assert code == 0 and f"#{tid}" in out and "cleanup" in out.lower()  # shown as needing cleanup
+    code, out = run_cli(monkeypatch, capsys, "task", "--json")
+    assert [a["task_id"] for a in json.loads(out)["cleanup_assignments"]] == [tid]
+
+
+def test_assignment_that_ends_after_turning_on_is_reassigned(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(60)
+    fake.check(conn, clock.wall)  # first round after approval: WORK is alive
+    assert fake.launched == []
+    fake.alive_set.discard(WORK)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, True), (2, fake.launched[0], False)]
+
+
+def approved_at(conn, at: float) -> None:
+    """The approval happened at `at` (the fixture freezes time.time, so tests place it explicitly)."""
+    with conn:
+        store.set_setting(conn, lease_failover.APPROVED_AT, repr(at))
+
+
+def test_reapproval_is_a_new_activation(conn):
+    """Turning it off and on again (a new approval) starts over: what ended while it was off is old again."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.check(conn, clock.wall)
+    with conn:
+        store.set_setting(conn, "assignment_failover", "off")
+    fake.alive_set.discard(WORK)
+    clock.run(60)
+    fake.check(conn, clock.wall)  # off: candidate notice only
+    enable(conn)
+    approved_at(conn, clock.wall + 30)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+
+
+def test_off_path_is_unchanged_by_the_activation_marker(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    told = [b for b in events_to(conn, DISP) if f"#{tid}" in b]
+    assert len(told) == 1 and "candidate" in told[0]
+    assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind IN ('lease-legacy', 'lease-alive')").fetchone()[0] == 0
+    assert store.get_setting(conn, lease_failover.APPROVED_AT, "") == ""  # nothing recorded while off
+
+
+def test_approval_records_when_it_happened_and_a_value_change_forgets_it(conn):
+    enable(conn)
+    assert float(store.get_setting(conn, lease_failover.APPROVED_AT, "")) == NOW
+    from stoner import guard_exception
+    with conn:
+        guard_exception.forget(conn, lease_failover.SETTING)
+    assert store.get_setting(conn, lease_failover.APPROVED_AT, "") == ""
+
+
+# review 2: new work handed off after the approval that ends before the first round is still failed over
+def test_new_work_ending_before_the_first_round_is_reassigned_old_work_is_not(conn):
+    old = "o" * 8 + "-0000-0000-0000-000000000004"
+    with conn:
+        store.insert_session(conn, old, "claude", "1", "", "/tmp", None, NOW - 3000)
+        oh = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=old, body="old job",
+                          now=NOW - 2000, subject="old job")
+    (old_tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (oh,)).fetchone()
+    enable(conn)
+    approved_at(conn, NOW - 700)  # approved, then the dispatcher handed off new work (assigned() at NOW - 500)
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))  # both owners gone before the first round
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1
+    assert [r[:3] for r in epochs(conn, tid)] == [(1, WORK, True), (2, fake.launched[0], False)]
+    assert [e[:3] for e in epochs(conn, old_tid)] == [(1, old, False)]
+    assert [a["task_id"] for a in lease_failover.cleanup_assignments(conn)] == [old_tid]
+
+
+# review 3: an owner that comes back clears the old mark, and its later end fails over exactly once
+def test_resumed_legacy_owner_is_failed_over_when_it_ends_again(conn):
+    tid, _ = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    enable(conn)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and lease_failover.cleanup_assignments(conn)
+    fake.alive_set.add(WORK)  # the same session is back and accepts its handoff
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert lease_failover.cleanup_assignments(conn) == []
+    fake.alive_set.discard(WORK)
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + RETRY_PAD)
+    assert len(fake.launched) == 1
+
+
+# review 4: a launch that failed under an earlier approval is not retried by a new approval
+def test_failed_launch_from_an_earlier_approval_is_not_retried(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    fake.fail_launch = True
+    fake.check(conn, clock.wall)
+    assert intents(conn, tid) == [(2, "failed")]
+    with conn:
+        store.set_setting(conn, "assignment_failover", "off")
+    later = clock.wall + RETRY_PAD
+    enable(conn)
+    approved_at(conn, later - 10)
+    fake.fail_launch = False
+    fake.check(conn, later)
+    assert intents(conn, tid) == [(2, "failed")] and len(fake.launched) == 1
+
+
+RETRY_PAD = lease_failover.RETRY_SEC + 60
+
+
+# ---------------------------------------------------------------- #265 ②: a new handoff that supersedes the old task
+
+def _turned_on_then_ended(conn) -> tuple[int, Clock, FakeAdapter]:
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.check(conn, clock.wall)
+    fake.alive_set.discard(WORK)  # the dispatcher closed the stuck worker's tab
+    with conn:
+        store.insert_session(conn, NEW, "claude", "1", "", "/tmp", None, NOW)
+    fake.alive_set.add(NEW)  # the replacement worker is up
+    return tid, clock, fake
+
+
+def trust_dispatcher(conn) -> None:
+    """--supersedes, like --reassign, needs the current dispatcher calling from its own process tree."""
+    import os
+
+    from stoner import ingress
+    with conn:
+        ingress.assign(conn, DISP, NOW - 900)
+        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), DISP))
+
+
+def test_supersedes_closes_the_old_task_and_failover_leaves_it(conn):
+    tid, clock, fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="same worktree",
+                           now=clock.wall, subject="release script again", supersedes=[tid])
+    (new_tid,) = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (hid,)).fetchone()
+    assert new_tid != tid
+    state, note = conn.execute("SELECT state, note FROM task WHERE id = ?", (tid,)).fetchone()
+    assert state == "declined" and f"#{new_tid}" in note
+    assert epochs(conn, tid)[-1][2:] == (True, "superseded")
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+
+
+def _no_x(conn) -> bool:
+    return conn.execute("SELECT COUNT(*) FROM message WHERE to_value = ? AND body = 'x'", (NEW,)).fetchone()[0] == 0
+
+
+# review 1: closing someone else's task needs the real current dispatcher, checked at call time
+def test_supersedes_needs_the_current_dispatcher_from_its_own_process(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    for sender in ("user", DISP):  # 'user' is just a string; DISP's recorded process is not this one
+        with pytest.raises(ValueError), conn:
+            mailbox.send(conn, kind="handoff", sender=sender, to_type="session", to_value=NEW, body="x",
+                         now=clock.wall, supersedes=[tid])
+    assert _no_x(conn)
+    assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "working"
+    assert not epochs(conn, tid)[-1][2]  # the assignment is untouched
+    trust_dispatcher(conn)
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "declined"
+
+
+# review 5: a late state ACK of the superseded handoff does not reopen the old task
+def test_late_ack_of_a_superseded_handoff_does_not_reopen_it(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    old_hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="again",
+                     now=clock.wall, supersedes=[tid])
+    for state in ("accepted", "completed"):
+        try:
+            with conn:
+                mailbox.ack(conn, old_hid, WORK, clock.wall + 5, state=state)
+        except (assignment.Stale, ValueError):
+            pass  # refusing it is fine too
+        assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "declined"
+        assert [e for e in epochs(conn, tid) if not e[2]] == []  # no open epoch on the old task
+
+
+# review 6: the open-state check and the close are one decision under the write lock
+def test_supersede_refuses_a_task_finished_between_check_and_write(conn, monkeypatch):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    real = tasks.check_supersedes
+
+    def raced(c, *a, **kw):
+        ids = real(c, *a, **kw)
+        assert c.in_transaction  # the write lock is held from the check on
+        c.execute("UPDATE task SET state = 'done' WHERE id = ?", (tid,))  # the owner's completion wins the race
+        return ids
+    monkeypatch.setattr(tasks, "check_supersedes", raced)
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    assert _no_x(conn)
+
+
+# review 7: the outside-root approval card cannot carry --supersedes, so it is refused before any card
+def test_supersedes_with_a_launch_outside_the_work_root_is_refused_before_a_card(conn, monkeypatch, capsys,
+                                                                                 tmp_path):
+    from stoner import ingress, oprequest
+    cards = []
+    monkeypatch.setattr(ingress, "handoff_new", lambda *a, **kw: (_ for _ in ()).throw(
+        ingress.OutsideRoot("outside", tmp_path)))
+    monkeypatch.setattr(oprequest, "request_launch", lambda *a, **kw: cards.append(a))
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "--to", f"new:{tmp_path}", "--supersedes", "1", "go"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert cards == [] and "--supersedes" in str(e.value.code)
+
+
+def test_supersedes_is_refused_for_a_non_dispatcher_and_for_closed_tasks(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=WORK, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="event", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[9999])
+    with conn:
+        conn.execute("UPDATE task SET state = 'done' WHERE id = ?", (tid,))
+    with pytest.raises(ValueError), conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="x", now=clock.wall,
+                     supersedes=[tid])
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE to_value = ? AND body = 'x'", (NEW,)).fetchone()[0] == 0
+
+
+def test_send_cli_takes_supersedes(conn, monkeypatch, capsys):
+    tid, clock, fake = _turned_on_then_ended(conn)
+    code, out = run_cli(monkeypatch, capsys, "send", "--to", f"session:{NEW}", "--kind", "handoff",
+                        "--supersedes", str(tid), "carry on")  # no session: not the dispatcher
+    assert code != 0 and conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "working"
+    trust_dispatcher(conn)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", DISP)
+    code, out = run_cli(monkeypatch, capsys, "send", "--to", f"session:{NEW}", "--kind", "handoff",
+                        "--supersedes", str(tid), "carry on")
+    assert code == 0, out
+    assert conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()[0] == "declined"
+    code, out = run_cli(monkeypatch, capsys, "send", "--to", f"session:{NEW}", "--supersedes", str(tid), "x")
+    assert code != 0  # handoff only
+
+
+def test_close_tells_what_happens_to_open_assignments(conn, monkeypatch, capsys):
+    from stoner import tabs
+    tid, _ = assigned(conn)
+    monkeypatch.setattr(tabs, "close_ref", lambda c, ref, now, live=None: (True, "worker", "closed"))
+    code, out = run_cli(monkeypatch, capsys, "close", WORK)
+    assert code == 0 and f"#{tid}" in out and "--supersedes" in out and "candidate" in out  # off: a candidate
+    enable(conn)
+    code, out = run_cli(monkeypatch, capsys, "close", WORK)
+    assert code == 0 and f"#{tid}" in out and "--supersedes" in out and "reassign" in out
+    FakeAdapter(alive=(DISP,)).check(conn, NOW + 5)  # ended before it was turned on: left for cleanup
+    code, out = run_cli(monkeypatch, capsys, "close", WORK)
+    assert code == 0 and f"#{tid}" in out and "cleanup" in out and "automatically" not in out
+
+
+# ---------------------------------------------------------------- #181 review round 2
+
+# r2-2: the superseded handoff stops telling its recipient to start, and the old owner is told to stop
+def test_superseded_handoff_is_no_longer_startable_and_its_owner_is_told(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    old_hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="again",
+                           now=clock.wall, supersedes=[tid])
+    def load(mid):
+        return mailbox._row(conn.execute(f"SELECT {mailbox.READ_COLUMNS} FROM message WHERE id = ?", (mid,)).fetchone())
+    old, new = load(old_hid), load(hid)
+    assert not mailbox.startable(conn, old) and not mailbox.open_handoff(old)
+    assert mailbox.startable(conn, new)
+    told = [b for b in events_to(conn, WORK) if f"#{tid}" in b]
+    assert len(told) == 1 and "superseded" in told[0] and f"#{hid}" in told[0]
+
+
+def test_late_reply_does_not_overwrite_the_superseded_note(conn):
+    tid, clock, _fake = _turned_on_then_ended(conn)
+    trust_dispatcher(conn)
+    old_hid = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+    with conn:
+        mailbox.send(conn, kind="handoff", sender=DISP, to_type="session", to_value=NEW, body="again",
+                     now=clock.wall, supersedes=[tid])
+    note = conn.execute("SELECT note FROM task WHERE id = ?", (tid,)).fetchone()[0]
+    try:
+        with conn:
+            mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP, reply_to=old_hid,
+                         body="done with the old one", now=clock.wall + 5)
+    except (assignment.Held, assignment.Stale, ValueError):
+        pass
+    assert conn.execute("SELECT note FROM task WHERE id = ?", (tid,)).fetchone()[0] == note
+
+
+# r2-3: an accept recorded between rounds is a sign of life after the approval
+def test_accept_between_rounds_counts_as_activity_after_approval(conn):
+    tid, hid = assigned(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    enable(conn)
+    fake.check(conn, clock.wall)
+    assert lease_failover.cleanup_assignments(conn)  # ended before approval
+    handoff = conn.execute("SELECT handoff_id FROM task WHERE id = ?", (tid,)).fetchone()[0]
+    with conn:  # the owner came back between rounds, accepted, and vanished without an end hook
+        conn.execute("UPDATE message SET state = 'accepted', state_ack_at = ? WHERE id = ?", (NOW + 30, handoff))
+    clock.run(60)
+    fake.check(conn, clock.wall)
+    fake.check(conn, clock.wall + RETRY_PAD)
+    assert len(fake.launched) == 1 and lease_failover.cleanup_assignments(conn) == []
+
+
+# r2-4: an install approved before the approval time existed keeps main's behaviour (no legacy at all)
+def test_approval_without_a_recorded_time_reassigns_like_main(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    with conn:
+        conn.execute("DELETE FROM setting WHERE key = ?", (lease_failover.APPROVED_AT,))
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == 1 and lease_failover.cleanup_assignments(conn) == []
+    assert store.get_setting(conn, lease_failover.APPROVED_AT, "") == ""  # nothing invented from the round time
+
+
+# r2-5: turning it off (or re-approving) during the round stops the ownership move
+@pytest.mark.parametrize("change", ["off", "reapprove"])
+def test_approval_change_during_the_round_moves_nothing(conn, change):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter(alive=(DISP,))
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    real = lease_failover._unchanged
+
+    def flip(c, *a):
+        other = store.connect()
+        other.execute("PRAGMA busy_timeout = 0")
+        try:
+            with other:
+                if change == "off":
+                    store.set_setting(other, "assignment_failover", "off")
+                    from stoner import guard_exception
+                    guard_exception.forget(other, "assignment_failover")
+                else:
+                    store.approve_setting(other, "assignment_failover")
+        except Exception:
+            # the round holds the write lock: apply on the same connection, as if it had committed just before
+            if change == "off":
+                store.set_setting(c, "assignment_failover", "off")
+            else:
+                store.approve_setting(c, "assignment_failover")
+        finally:
+            other.close()
+        return real(c, *a)
+    import unittest.mock
+    with unittest.mock.patch.object(lease_failover, "_unchanged", flip):
+        fake.check(conn, clock.wall + 1)
+    assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
