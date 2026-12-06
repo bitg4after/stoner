@@ -616,7 +616,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                     "uncertain": "Codex 붙여넣기 또는 제출 미확인: 탭에서 확인",
                     "unavailable": "Codex 자동 입력 보류: 입력 상태 또는 탭 소유 확인 불가",
                 }[cmux_outcome])]
-                if cmux_outcome != "uncertain" or code:
+                if cmux_outcome == "unavailable" and "cmux-paste" not in transports:
+                    _record_deferred(conn, s, mids[0], transports, code, now)
+                elif cmux_outcome != "uncertain" or code:
                     health.record_wake(conn, sid, s.agent, transports, "failed" if code else "delivered",
                                        code, now, source="watchdog", event_id=f"{sid}@{now!r}")
             else:

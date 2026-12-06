@@ -30,6 +30,7 @@ METRICS = {"handoffs": (FIRST_ACCEPTANCE,), "wake": (WAKE_ATTEMPT,), "reassignme
            "guard": (GUARD_PROMPT, GUARD_LABEL), "stale_writes": (STALE_WRITE,)}
 OPEN_ASK_DONE = ("cancelled", "timeout", "skipped", "failed", "stale")
 RUN_FAILED = ("failed", "error", "lost")
+OBSERVATION_ID_WINDOW = 7 * 86400
 
 _EN = {
     "건강 지표 {label}": "health {label}",
@@ -62,7 +63,7 @@ def observe(conn: sqlite3.Connection, kind: str, payload: dict, now: float, sour
         conn.execute(
             "INSERT INTO event_log (ts, kind, summary, payload, source) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS "
             "(SELECT 1 FROM event_log WHERE kind = ? AND ts >= ? AND json_extract(payload, '$.id') = ?)",
-            (now, kind, kind, json.dumps(payload, separators=(",", ":")), source, kind, now - 7 * 86400,
+            (now, kind, kind, json.dumps(payload, separators=(",", ":")), source, kind, now - OBSERVATION_ID_WINDOW,
              str(payload["id"])))
         conn.execute("RELEASE health_observe")
         return True
@@ -78,10 +79,25 @@ def observe(conn: sqlite3.Connection, kind: str, payload: dict, now: float, sour
 def record_wake(conn, session: str, engine: str, transport: list[str], outcome: str, reason: str | None,
                 now: float, *, source: str, event_id: str | None = None) -> None:
     """A transport result. Queue acceptance and prompt submission alone do not prove message pickup."""
-    observe(conn, WAKE_ATTEMPT, {
-        "id": event_id or uuid4().hex, "session": session, "adapter": engine, "engine": engine,
-        "transport": transport, "outcome": outcome, "reason": reason,
-    }, now, source=source)
+    try:
+        if event_id is not None and conn.execute(
+            "SELECT 1 FROM event_log WHERE kind = ? AND ts >= ? AND json_extract(payload, '$.id') = ? LIMIT 1",
+            (WAKE_ATTEMPT, now - OBSERVATION_ID_WINDOW, event_id),
+        ).fetchone():
+            return
+        # The listener allows long lock waits for its own writes. Wake telemetry must yield to an active writer.
+        timeout, = conn.execute("PRAGMA busy_timeout").fetchone()
+        conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            # Keep observe's conditional insert to deduplicate concurrent producers after the read above.
+            observe(conn, WAKE_ATTEMPT, {
+                "id": event_id or uuid4().hex, "session": session, "adapter": engine, "engine": engine,
+                "transport": transport, "outcome": outcome, "reason": reason,
+            }, now, source=source)
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {timeout}")
+    except sqlite3.Error:
+        pass
 
 
 def mark_started(conn: sqlite3.Connection, now: float) -> None:

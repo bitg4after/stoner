@@ -1,7 +1,10 @@
 """무응답 세션 감시 (docs/spec/watchdog-v1.md)."""
 import json
 import os
+import sqlite3
 import subprocess
+import time
+from contextlib import closing
 
 import pytest
 
@@ -147,7 +150,7 @@ def test_busy_session_is_not_judged(conn, calls, monkeypatch):
 @pytest.mark.parametrize("case", [
     "accepted", "draft", "dialog", "approval", "busy", "no_composer", "prompt_race", "disabled",
     "unsupported", "unknown", "screen_unavailable", "wrong_state_surface", "stale_pid", "foreground_unknown",
-    "background", "other_uid", "owner_changed",
+    "background", "other_uid", "owner_changed", "paste_failed",
     "surface_changed", "input_changed", "draft_race", "partial", "queued", "timeout", "next_message", "later_handoff",
 ])
 def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, case):
@@ -218,6 +221,8 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
             return subprocess.CompletedProcess(args, 1, "", "holds text someone is typing, so nothing was sent")
         if case == "timeout":
             raise subprocess.TimeoutExpired(args, 10)
+        if case == "paste_failed":
+            raise OSError("cmux disappeared")
         partial = case in ("partial", "later_handoff")
         payload = {"surface_id": args[6], "delivery": "queued" if case == "queued" else "delivered",
                    "submitted": not partial}
@@ -241,6 +246,7 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
     assert watchdog.check(conn, clock[0], live=live) == []
     assert not legacy_pastes
     assert watchdog.undelivered(conn, clock[0])
+    wake_health = health.build(conn, 0, 200, "fixture", 110)["wake"]
     if case in ("approval", "busy", "no_composer", "prompt_race", "unsupported", "unknown", "screen_unavailable",
                 "wrong_state_surface", "stale_pid", "foreground_unknown", "background", "other_uid",
                 "owner_changed", "surface_changed"):
@@ -251,14 +257,16 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
             "approval": ("deferred", "dialog"),
             "busy": ("deferred", "busy"),
             "prompt_race": ("deferred", "session_changed"),
-            "stale_pid": ("failed", "pid_mismatch"),
-            "foreground_unknown": ("failed", "pid_mismatch"),
-            "background": ("failed", "pid_mismatch"),
-            "other_uid": ("failed", "pid_mismatch"),
-            "owner_changed": ("failed", "pid_mismatch"),
-            "surface_changed": ("failed", "pid_mismatch"),
+            "stale_pid": ("deferred", "pid_mismatch"),
+            "foreground_unknown": ("deferred", "pid_mismatch"),
+            "background": ("deferred", "pid_mismatch"),
+            "other_uid": ("deferred", "pid_mismatch"),
+            "owner_changed": ("deferred", "pid_mismatch"),
+            "surface_changed": ("deferred", "pid_mismatch"),
         }
-        assert (event["outcome"], event["reason"]) == expected.get(case, ("failed", "state_unknown"))
+        assert (event["outcome"], event["reason"]) == expected.get(case, ("deferred", "state_unknown"))
+        assert (wake_health["attempts"], wake_health["failed"], wake_health["deferred"]) == (0, 0, 1)
+        assert wake_health["failure_rate"] is None
         if case not in ("approval", "busy", "prompt_race"):
             clock[0] = 120
             assert watchdog.check(conn, clock[0], live=live)
@@ -297,8 +305,15 @@ def test_idle_codex_handoff_uses_guarded_cmux_wake(conn, calls, monkeypatch, cas
     assert event["outcome"] == ("delivered" if case in ("accepted", "next_message") else "failed")
     assert event["reason"] == {
         "partial": "paste_unconfirmed", "later_handoff": "paste_unconfirmed", "queued": "paste_unconfirmed",
-        "timeout": "paste_timeout",
+        "timeout": "paste_timeout", "paste_failed": "paste_failed",
     }.get(case)
+    assert (wake_health["attempts"], wake_health["deferred"]) == (1, 0)
+    assert wake_health["failure_rate"] == (0.0 if case in ("accepted", "next_message") else 1.0)
+
+    if case == "paste_failed":
+        assert not watchdog.check(conn, 110, live=live)
+        assert len(pastes) == 1
+        return
 
     if case == "later_handoff":
         clock[0] = 110
@@ -378,6 +393,42 @@ def test_codex_watchdog_queue_failure_preserves_non_cmux_fallback(conn, calls, m
         assert prompted == [(["herdr", "agent", "prompt", "pane"], tick) for tick in (105, 110)]
     elif transport == "orca":
         assert [terminal for terminal, _ in calls["orca_typed"]] == ["TERM", "TERM"]
+
+
+@pytest.mark.parametrize("already_recorded", [True, False])
+def test_approval_wait_observation_does_not_wait_for_database_writer(conn, already_recorded):
+    from stoner import waittab
+
+    live = agents.LiveSessions({"first": os.getpid(), "second": os.getpid()}, {"codex"})
+    for sid in live.pids:
+        with conn:
+            store.insert_session(conn, sid, "codex", None, [], "/tmp", os.getpid(), 90)
+            waittab.mark(conn, sid, "permission", 100, move=False)
+        send(conn, sid, 100)
+    if already_recorded:
+        assert not watchdog.check(conn, 105, live=live)
+
+    conn.execute("PRAGMA busy_timeout = 1000")
+    statements = []
+    with closing(sqlite3.connect(store.db_path(), timeout=0)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        conn.set_trace_callback(statements.append)
+        start = time.perf_counter()
+        try:
+            assert not watchdog.check(conn, 106, live=live)
+            elapsed = time.perf_counter() - start
+        finally:
+            conn.set_trace_callback(None)
+
+    assert elapsed < 0.75, f"watchdog waited {elapsed:.3f}s for telemetry"
+    assert conn.execute("PRAGMA busy_timeout").fetchone() == (1000,)
+    if already_recorded:
+        assert not any("INSERT INTO event_log" in sql for sql in statements)
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (
+        2 if already_recorded else 0,
+    )
+    assert not watchdog.check(conn, 107, live=live)
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = ?", (health.WAKE_ATTEMPT,)).fetchone() == (2,)
 
 
 @pytest.mark.parametrize("delivered", [False, True])
