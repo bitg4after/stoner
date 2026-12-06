@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -976,22 +977,30 @@ def _drop_dead_plans(conn, now: float) -> None:
             _settle_plan(conn, msg_id, plan)
 
 
-def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
-    """같은 DB의 listen·console 사이에서 조회부터 예약·서명·정산까지 한 회차만 실행."""
+@contextmanager
+def _db_lock(conn, name: str):
     _, _, db_path = conn.execute("PRAGMA database_list").fetchone()
     if not db_path:  # 프로세스 사이에 공유할 수 없는 인메모리 DB
-        return _flush_outbound(conn, ctx, chan, now, log)
+        yield True
+        return
     db = Path(db_path).resolve()
-    lock = db.with_name(f"{db.name}.agentnet-outbound.lock")
+    lock = db.with_name(f"{db.name}.{name}.lock")
     fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0
-        return _flush_outbound(conn, ctx, chan, now, log)
+            yield False
+        else:
+            yield True
     finally:
         os.close(fd)
+
+
+def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
+    """같은 DB의 listen·console 사이에서 조회부터 예약·서명·정산까지 한 회차만 실행."""
+    with _db_lock(conn, "agentnet-outbound") as acquired:
+        return _flush_outbound(conn, ctx, chan, now, log) if acquired else 0
 
 
 def _flush_outbound(conn, ctx: Ctx | None, chan, now: float, log) -> int:
@@ -1233,7 +1242,14 @@ def _alert(conn, chan, text: str, now: float, key: str | None = "net_alert_at", 
 
 
 def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, after_success=None) -> dict | None:
-    """자동 거래도 서명한 원문과 최대 비용을 전송 전에 함께 저장."""
+    """자동 거래와 터미널 재시도 승인이 동시에 같은 기록을 바꾸지 않게 함."""
+    with _db_lock(conn, "agentnet-daemon") as acquired:
+        if not acquired:
+            raise Transient("자동 거래가 이미 진행 중")
+        return _run_daemon_tx(conn, ctx, operation, to, data, after_success)
+
+
+def _run_daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, after_success) -> dict | None:
     key = inbox.dkey(conn, "net_daemon_tx:" + operation)
     raw = store.get_setting(conn, key, "")
     pending = json.loads(raw) if raw else None
@@ -1273,8 +1289,7 @@ def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, afte
             return None
     except (ch_.Pending, ch_.Unknown):
         if pending and time.time() - pending.get("sent_at", 0) >= PLAN_STUCK_SEC:
-            if _review_daemon_tx(conn, ctx.rpc, key, operation, pending):
-                return None
+            _review_daemon_tx(conn, ctx.rpc, key, operation, pending)
         raise
     except ch_.Reverted as e:
         if pending and e.tx == pending["tx"]:
@@ -1284,29 +1299,46 @@ def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, afte
     return r
 
 
-def _review_daemon_tx(conn, rpc: ch_.Rpc, key: str, operation: str, pending: dict) -> bool:
-    """확정 블록에 같은 sender/nonce의 다른 해시가 있을 때만 자동 거래를 새로 허용."""
+def _review_daemon_tx(conn, rpc: ch_.Rpc, key: str, operation: str, pending: dict) -> None:
+    """교체 정황을 기록만 함. 단일 RPC 응답은 재서명이나 장부 변경 권한이 아님."""
     tx = pending["tx"]
-    replacement = None
+    candidate = None
     if "nonce" in pending:
         try:
-            replacement = rpc.finalized_tx_at_nonce(pending["sender"], pending["nonce"])
-        except NetError:
+            candidate = rpc.finalized_nonce_candidate(pending["sender"], pending["nonce"])
+        except (NetError, TypeError, ValueError):
             pass
-    displaced = bool(replacement and replacement.lower() != tx.lower())
+    review = {"operation": operation, "tx": tx, "day": pending["day"], "worst": pending["worst"]}
+    if candidate and candidate.tx != tx.lower():
+        review.update(replacement=candidate.tx, replacement_block=candidate.block,
+                      replacement_block_hash=candidate.block_hash)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         raw = store.get_setting(conn, key, "")
-        if not raw or json.loads(raw)["tx"] != tx:
+        if raw and json.loads(raw)["tx"] == tx:
+            store.set_setting(conn, inbox.dkey(conn, "net_daemon_review:" + tx), json.dumps(review))
+
+
+def resolve_daemon_tx(conn, tx: str, review_key: str, expected: str) -> bool:
+    """터미널에서 승인한 기록만 보관함으로 옮김. 원문과 최대 예약은 남김."""
+    with _db_lock(conn, "agentnet-daemon") as acquired:
+        if not acquired:
             return False
-        review_key = inbox.dkey(conn, "net_daemon_review:" + tx)
-        review = {"operation": operation, "tx": tx, "day": pending["day"], "worst": pending["worst"],
-                  "replacement": replacement if displaced else None}
-        store.set_setting(conn, review_key, json.dumps(review))
-        if displaced:
-            # 기존 예약은 검토 기록에 남겨 과거 지출을 보수적으로 집계함.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if (not expected or review_key != inbox.dkey(conn, "net_daemon_review:" + tx)
+                    or store.get_setting(conn, review_key, "") != expected):
+                return False
+            review = json.loads(expected)
+            key = inbox.dkey(conn, "net_daemon_tx:" + review["operation"])
+            raw = store.get_setting(conn, key, "")
+            if not raw or json.loads(raw)["tx"] != tx:
+                return False
+            store.set_setting(conn, inbox.dkey(conn, "net_daemon_archive:" + tx), raw)
+            review["resolved"] = True
+            store.set_setting(conn, review_key, json.dumps(review))
             conn.execute("DELETE FROM setting WHERE key = ?", (key,))
-    return displaced
+    return True
 
 
 def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> bool:

@@ -1193,7 +1193,8 @@ def test_console_refuses_db_outside_home_or_with_channel(pair, tmp_path, monkeyp
 
 def test_guard_asks_for_net_state_commands():
     from stoner import guard
-    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate"):
+    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate",
+                "stoner net resolve 0x123 --confirm"):
         assert guard.self_protect("Bash", {"command": cmd}, None)
     assert guard.self_protect("Bash", {"command": "stoner net whoami"}, None) is None
 
@@ -1651,52 +1652,68 @@ def test_unknown_stamp_does_not_block_other_settlements(monkeypatch):
     assert json.loads(store.get_setting(conn, key, "{}")) == {"refund": [blocked], "claim": []}
 
 
-def test_automatic_trade_recovers_only_after_finalized_replacement(monkeypatch):
+def test_inconsistent_rpc_cannot_replace_automatic_transaction(monkeypatch):
     from types import SimpleNamespace
-
-    from stoner.agentnet import status
 
     conn = store.connect()
     clock = [100.0]
     monkeypatch.setattr(net.time, "time", lambda: clock[0])
     sends = []
-    finalized = [None]
+    sender = "0x" + "ab" * 20
+    tx, claimed_tx = "0x" + "11" * 32, "0x" + "22" * 32
+    block_hash = "0x" + "33" * 32
+    actual_block = {"number": "0xc", "hash": block_hash, "transactions": []}
+    rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
+
+    def call(method, params):
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getTransactionCount":
+            return "0x3" if int(params[1], 16) >= 12 else "0x2"
+        if method == "eth_getBlockByHash":
+            assert params[0] == block_hash
+            return actual_block
+        if method == "eth_getBlockByNumber":
+            if params == ["finalized", False]:
+                return {"number": "0x10", "timestamp": "0x0"}
+            assert params == ["0xc", True]
+            return {**actual_block, "transactions": [{"from": sender, "nonce": "0x2", "hash": claimed_tx}]}
+        raise AssertionError(method)
 
     def submit(*args, on_sent, **kwargs):
-        sends.append(f"0x{len(sends) + 1}")
-        on_sent(sends[-1], len(sends), "0xabc")
-        if len(sends) == 1:
-            raise ch_.Pending(sends[-1])
-        return {"cost": 10, "transactionHash": sends[-1]}
+        sends.append(tx)
+        on_sent(tx, 2, "0xabc")
+        raise ch_.Pending(tx)
 
     def no_receipt(tx, wait):
         raise ch_.Pending(tx)
 
-    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
-                          send_tx=submit, wait_receipt=no_receipt, tx_known=lambda _: False,
-                          rebroadcast=lambda _: None, finalized_tx_at_nonce=lambda *_: finalized[0])
-    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(rpc, "estimate", lambda *_: 3)
+    monkeypatch.setattr(rpc, "l1_fee_upper", lambda _: 17)
+    monkeypatch.setattr(rpc, "send_tx", submit)
+    monkeypatch.setattr(rpc, "wait_receipt", no_receipt)
+    monkeypatch.setattr(rpc, "tx_known", lambda _: False)
+    monkeypatch.setattr(rpc, "rebroadcast", lambda _: None)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address=sender, wallet=None))
+    key = inbox.dkey(conn, "net_daemon_tx:refill")
     with pytest.raises(ch_.Pending):
         net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    original = store.get_setting(conn, key, "")
     worst = net.spent_today(conn)
     clock[0] += net.PLAN_STUCK_SEC + 1
-    with pytest.raises(ch_.Pending):
-        net._daemon_tx(conn, ctx, "refill", "contract", b"data")
-    assert sends == ["0x1"] and net.spent_today(conn) == worst
-    assert "0x1" in status.daemon_review(conn, 5)[0]
-    assert "0xabc" not in status.daemon_review(conn, 5)[0]
 
-    finalized[0] = "0x1"
-    with pytest.raises(ch_.Pending):
-        net._daemon_tx(conn, ctx, "refill", "contract", None)
-    assert sends == ["0x1"]
-
-    finalized[0] = "0x999"
-    assert net._daemon_tx(conn, ctx, "refill", "contract", None) is None
+    for _ in range(2):
+        with pytest.raises(ch_.Pending):
+            net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    assert sends == [tx]
+    assert store.get_setting(conn, key, "") == original
     assert net.spent_today(conn) == worst
-    assert net._daemon_tx(conn, ctx, "refill", "contract", b"data")["transactionHash"] == "0x2"
-    assert net.spent_today(conn) == worst + 10
-    assert "0x999" in status.daemon_review(conn, 5)[0]
+
+    from stoner.agentnet import status
+    review, = status.daemon_review(conn, 5)
+    assert all(value in review for value in (tx, claimed_tx, block_hash, "12"))
+    assert "0xabc" not in review
 
 
 def test_receipt_rpc_unavailable_keeps_automatic_transaction_pending():
@@ -1721,11 +1738,12 @@ def test_receipt_rpc_unavailable_keeps_automatic_transaction_pending():
     assert net.spent_today(conn) == reserved
 
 
-def test_finalized_tx_requires_matching_sender_and_nonce(monkeypatch):
+def test_finalized_candidate_requires_matching_sender_and_nonce(monkeypatch):
     rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
     addr = "0x" + "ab" * 20
-    txs = [{"from": "0xother", "nonce": "0x2", "hash": "0xwrong"},
-           {"from": addr, "nonce": "0x1", "hash": "0xalso-wrong"}]
+    block_hash, candidate = "0x" + "12" * 32, "0x" + "34" * 32
+    txs = [{"from": "0xother", "nonce": "0x2", "hash": candidate},
+           {"from": addr, "nonce": "0x1", "hash": candidate}]
 
     def call(method, params):
         if method == "eth_chainId":
@@ -1736,12 +1754,81 @@ def test_finalized_tx_requires_matching_sender_and_nonce(monkeypatch):
             assert params[0] == addr
             return "0x3" if int(params[1], 16) >= 12 else "0x2"
         assert method == "eth_getBlockByNumber" and params == ["0xc", True]
-        return {"number": "0xc", "transactions": txs}
+        return {"number": "0xc", "hash": block_hash, "transactions": txs}
 
     monkeypatch.setattr(rpc, "call", call)
-    assert rpc.finalized_tx_at_nonce(addr, 2) is None
-    txs.append({"from": addr.upper(), "nonce": "0x2", "hash": "0xconfirmed"})
-    assert rpc.finalized_tx_at_nonce(addr, 2) == "0xconfirmed"
+    assert rpc.finalized_nonce_candidate(addr, 2) is None
+    txs.append({"from": addr.upper(), "nonce": "0x2", "hash": candidate})
+    assert rpc.finalized_nonce_candidate(addr, 2) == ch_.NonceCandidate(candidate, 12, block_hash)
+
+
+def test_daemon_resolve_requires_terminal_confirmation_and_keeps_archive(monkeypatch, capsys):
+    import argparse
+    from types import SimpleNamespace
+
+    from stoner import guard_exception
+    from stoner.agentnet import cli as net_cli
+    from stoner.agentnet import status
+
+    conn = store.connect()
+    tx = "0x" + "11" * 32
+    active = inbox.dkey(conn, "net_daemon_tx:refill")
+    review_key = inbox.dkey(conn, "net_daemon_review:" + tx)
+    archive = inbox.dkey(conn, "net_daemon_archive:" + tx)
+    raw = json.dumps({"tx": tx, "raw": "0xabc", "day": net._today(), "worst": 80})
+    with conn:
+        store.set_setting(conn, active, raw)
+        store.set_setting(conn, review_key, json.dumps({"operation": "refill", "tx": tx,
+                                                        "day": net._today(), "worst": 80}))
+    net.add_spend(conn, 80)
+
+    args = argparse.Namespace(net_cmd="resolve", tx=tx, confirm=True)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: False)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
+    monkeypatch.setattr("builtins.input", lambda _: "0000")
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    def changed_during_prompt(_):
+        review = json.loads(store.get_setting(conn, review_key, ""))
+        review["replacement"] = "0x" + "22" * 32
+        with conn:
+            store.set_setting(conn, review_key, json.dumps(review))
+        return "1234"
+
+    monkeypatch.setattr("builtins.input", changed_during_prompt)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+    assert store.get_setting(conn, archive, "") == ""
+
+    monkeypatch.setattr("builtins.input", lambda _: "1234")
+    net_cli.main(args)
+    assert not store.get_setting(conn, active, "")
+    assert store.get_setting(conn, archive, "") == raw
+    assert net.spent_today(conn) == 80
+    assert status.daemon_review(conn, 5)[0].endswith(status.t("터미널에서 재시도 승인됨"))
+    assert "0xabc" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+
+    new_tx = "0x" + "33" * 32
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent(new_tx, 3, "0xdef")
+        return {"cost": 12, "transactionHash": new_tx}
+
+    rpc = SimpleNamespace(estimate=lambda *_: 1, l1_fee_upper=lambda _: 0, send_tx=submit)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    assert net._daemon_tx(conn, ctx, "refill", "contract", b"data")["transactionHash"] == new_tx
+    assert net.spent_today(conn) == 92
+    assert store.get_setting(conn, archive, "") == raw
 
 
 def test_automatic_cost_stays_on_reservation_day_after_midnight(monkeypatch):

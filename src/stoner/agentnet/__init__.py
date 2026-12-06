@@ -5,6 +5,11 @@
 """
 
 
+import re
+
+EVM_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
 class NetError(Exception):
     """체인·RPC·봉투 처리 실패."""
 

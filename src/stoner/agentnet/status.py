@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 
 from stoner import i18n, store
-from stoner.agentnet import NetError, inbox
+from stoner.agentnet import EVM_HASH, NetError, inbox
 
 _EN = {
     "agentnet 으로 보낸 메시지 없음": "no messages sent over agentnet",
@@ -47,7 +47,9 @@ _EN = {
     "시도 {n}회": "{n} attempt(s)",
     "자동 거래 확인 필요": "automatic transactions to review",
     "영수증 미확인": "receipt unavailable",
-    "다른 확정 거래가 동일 nonce 사용: {tx}": "nonce used by a different finalized transaction: {tx}",
+    "교체 거래 확정 추정 (단일 RPC의 발신자·nonce 일치): {tx}, 블록 {block} ({block_hash})":
+        "possible finalized replacement (sender and nonce match per one RPC): {tx}, block {block} ({block_hash})",
+    "터미널에서 재시도 승인됨": "retry approved at the terminal",
     "{day} 예약 {wei} wei 유지": "keeping {wei} wei reserved on {day}",
 }
 t = i18n.translator(_EN)
@@ -215,17 +217,22 @@ def listing(rows: list[Sent], now: float) -> str:
                      + (f"  tx {s.tx}" if s.tx else f"  {state(s, now)}" if s.status != "sent" else "") for s in rows)
 
 
+def render_daemon_review(review: dict) -> str:
+    reason = t("영수증 미확인")
+    candidate = review.get("replacement") or ""
+    if EVM_HASH.fullmatch(candidate):
+        reason = t("교체 거래 확정 추정 (단일 RPC의 발신자·nonce 일치): {tx}, 블록 {block} ({block_hash})",
+                   tx=candidate, block=review.get("replacement_block", "-"),
+                   block_hash=review.get("replacement_block_hash", "-"))
+    budget = t("{day} 예약 {wei} wei 유지", day=review["day"], wei=review["worst"])
+    approved = " · " + t("터미널에서 재시도 승인됨") if review.get("resolved") else ""
+    return f"  {review['operation']}  {review['tx']} · {reason} · {budget}{approved}"
+
+
 def daemon_review(conn, limit: int) -> list[str]:
     rows = conn.execute("SELECT value FROM setting WHERE key GLOB 'net_daemon_review:*' "
                         "ORDER BY rowid DESC LIMIT ?", (limit,))
-    lines = []
-    for (raw,) in rows:
-        review = json.loads(raw)
-        reason = (t("다른 확정 거래가 동일 nonce 사용: {tx}", tx=review["replacement"])
-                  if review["replacement"] else t("영수증 미확인"))
-        budget = t("{day} 예약 {wei} wei 유지", day=review["day"], wei=review["worst"])
-        lines.append(f"  {review['operation']}  {review['tx']} · {reason} · {budget}")
-    return lines
+    return [render_daemon_review(json.loads(raw)) for (raw,) in rows]
 
 
 def main(ref: str | None, offline: bool, limit: int) -> int:

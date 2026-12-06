@@ -248,7 +248,7 @@ _STONER_RUN = re.compile(r"\bstoner\s+run\s+request\b")
 # 모든 세션에 적용 (표시 없어도): 신뢰 판정(허용 사용자·승인 상태·실행 명령)이 같은 사용자 권한으로 쓸 수 있는 DB 값이라,
 # 세션 하나가 DB·설정을 고치면 권한 확인 창 밖(다른 세션·외부 채널·launchd 의 listen)으로 번짐 (보안 #14)
 _STONER_SELF = re.compile(r"stoner\s+(?:config\s+set|role\s+(?:set|unset)|channel"
-                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault)"  # agentnet: 키·체인·승인을 바꾸는 명령
+                          r"|net\s+(?:init|console|register|rotate|revoke|stamp|vault|resolve)"  # agentnet: 키·체인·승인을 바꾸는 명령
                           r"|update\b[^\n;|&]*--source)\b")  # 다른 곳의 install.sh 로 stoner 자체를 바꿔 끼움
 _DB_BY_INTERPRETER = re.compile(r"\b(?:sqlite3|python[\d.]*|ruby|node|perl)\b.*stoner\.db", re.S)
 # DB·로그 내용을 읽어 주는 stoner 명령 (query.py·trail.tail). dispatcher 가 아닌 세션: 표시가 붙었으면 차단, 아니면 확인

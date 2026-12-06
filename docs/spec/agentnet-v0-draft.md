@@ -287,7 +287,7 @@ Telegram 미리보기의 외부 본문은 HTML 이스케이프됨 (`test_telegra
 
 | 재리뷰 | 반영 |
 |---|---|
-| 막을 1 콘솔 | DB·키 파일이 `STONER_HOME` 아래, `~/.stoner` 아님, 실제 채널 설정 없는 DB 에서만. `stoner net init·console·register·rotate·revoke·stamp·vault` 는 guard 확인 |
+| 막을 1 콘솔 | DB·키 파일이 `STONER_HOME` 아래, `~/.stoner` 아님, 실제 채널 설정 없는 DB 에서만. `stoner net init·console·register·rotate·revoke·stamp·vault·resolve` 는 guard 확인 |
 | 막을 2 키 교체 복구 | 교체 tx(hash·nonce·원문) 기록. 체인이 새 키면 활성화, 결과를 모르면 기다림, 확실히 안 실렸을 때만 버림. 다시 rotate 하면 같은 새 키로 이어서 |
 | 막을 3 RPC 끊김 | 보낸 tx 결과를 모르면 예약 유지(pending). 영수증으로 지출을 정산하며, 영수증을 못 찾으면 같은 서명 원문만 재전송. 게시 전 조회 실패는 다음 회차 재시도 |
 | 막을 4 첨부 폴더 | `<봉투 id>-<보낸 에이전트>` |
@@ -310,7 +310,7 @@ Telegram 미리보기의 외부 본문은 HTML 이스케이프됨 (`test_telegra
 
 남긴 것: 30일 회수(`reclaim`) 클라이언트 없음(새 컨트랙트만, `cast` 로), `EXPIRY` 상수 미사용, 새 owner 가 예전 owner 앞 우표를 가져가는 것·키 폐기 중 정산 불가는 컨트랙트 설계 — 운영 절차(정산 → revoke → lookup 으로 폐기 확인 → 양도 → 예전 쪽 `net_agent_id` 정리)로 막음, owner 지갑으로 옮긴 뒤 revoke 는 owner 지갑에서 `setKeys(id, 0, 0)` 직접.
 
-10분 넘게 영수증을 확인하지 못한 자동 충전·우표 거래는 `stoner net status --offline`에 표시합니다. 다른 우표 거래는 계속 처리합니다. 기존 송신자와 nonce가 일치하는 다른 거래가 확정된 경우에만 같은 자동 작업이 새 거래를 만들 수 있습니다. 교체된 거래의 예약은 원래 날짜에 최대치로 남깁니다.
+10분 넘게 영수증을 확인하지 못한 자동 충전·우표 거래는 `stoner net status --offline`에 표시합니다. 다른 우표 거래는 계속 처리합니다. RPC가 보고한 교체 거래는 블록 번호·블록 해시와 함께 추정으로 표시합니다. 독립적으로 원 거래가 실행되지 않았고 더는 실행될 수 없음을 확인한 운영자가 `stoner net resolve <원 거래 해시> --confirm`을 사용자 터미널에서 승인하면 다음 회차가 재시도할 수 있습니다. 원 서명 원문과 예약일의 최대 예약은 보존합니다.
 
 운영 반영 시 주의: 받은 메시지 id 형식이 바뀌어(`<id>.<agent>`) 반영 전에 보류 중이던 agentnet 알림의 버튼은 동작하지 않음 → 반영 전에 처리하거나 거절.
 

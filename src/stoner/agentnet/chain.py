@@ -14,7 +14,7 @@ from eth_abi import decode, encode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
 
-from stoner.agentnet import NetError
+from stoner.agentnet import EVM_HASH, NetError
 
 REF_RE = re.compile(r"^eip155:(\d+):(0x[0-9a-fA-F]{40})/(\d+)$")
 POSTED_TOPIC = "0x" + keccak(text="Posted(bytes32,uint256,bytes32,bytes32,bytes,string)").hex()
@@ -83,6 +83,13 @@ class Posted:
     ptr: str
     block_hash: str = ""
     ts: int = 0  # 게시 블록 시각 (receive 가 채움) — 봉투에 적힌 시각 대신 믿을 수 있는 기준
+
+
+@dataclass(frozen=True)
+class NonceCandidate:
+    tx: str
+    block: int
+    block_hash: str
 
 
 class Rpc:
@@ -199,8 +206,8 @@ class Rpc:
         """확정(latest)된 다음 nonce — 이보다 작은 nonce 의 tx 는 이미 무언가가 실린 것."""
         return int(self.call("eth_getTransactionCount", [addr, "latest"]), 16)
 
-    def finalized_tx_at_nonce(self, addr: str, nonce: int) -> str | None:
-        """확정 체인에서 주소와 nonce가 일치하는 실제 거래 해시를 찾음."""
+    def finalized_nonce_candidate(self, addr: str, nonce: int) -> NonceCandidate | None:
+        """단일 RPC가 확정으로 보고한 블록에서 교체 거래 후보를 찾음 (운영자 검토용)."""
         if self.expected_chain_id is not None and self.chain_id() != self.expected_chain_id:
             raise NetError("확정 거래 조회 RPC가 설정 체인과 다름")
         lo, hi = 0, self.block_number("finalized")
@@ -220,11 +227,18 @@ class Rpc:
             else:
                 lo = mid + 1
         block = self.call("eth_getBlockByNumber", [hex(lo), True])
-        if not block or int(block.get("number", "-1"), 16) != lo:
+        if not isinstance(block, dict) or int(block.get("number", "-1"), 16) != lo:
+            return None
+        block_hash = block.get("hash") or ""
+        if not isinstance(block_hash, str) or not EVM_HASH.fullmatch(block_hash):
             return None
         for tx in block.get("transactions") or ():
-            if tx.get("from", "").lower() == addr.lower() and int(tx.get("nonce", "-1"), 16) == nonce:
-                return tx.get("hash")
+            if not isinstance(tx, dict):
+                continue
+            if str(tx.get("from", "")).lower() == addr.lower() and int(tx.get("nonce", "-1"), 16) == nonce:
+                tx_hash = tx.get("hash") or ""
+                if isinstance(tx_hash, str) and EVM_HASH.fullmatch(tx_hash):
+                    return NonceCandidate(tx_hash.lower(), lo, block_hash.lower())
         return None
 
     def tx_known(self, h: str) -> bool:
