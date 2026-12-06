@@ -350,6 +350,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return Err(Fail::Delegate),
     };
+    if agent == "claude" && event == "SessionStart" {
+        return Err(Fail::Delegate); // Python records the agent PID and start time together.
+    }
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }

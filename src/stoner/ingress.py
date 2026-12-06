@@ -1339,7 +1339,8 @@ class OutsideRoot(ValueError):
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine="claude",
                 model=None, tags=(), tag_new=None, approved_dir: str | None = None,
-                sender_verified: bool | None = None, reassign: bool = False, supersedes=()) -> tuple[str, str]:
+                sender_verified: bool | None = None, reassign: bool = False, supersedes=(),
+                lineage: dict[int, str | None] | None = None) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
     작업 폴더 밖이면 OutsideRoot. approved_dir: S9 일회 승인(oprequest)으로 사용자가 승인한 그 실제 폴더만 작업 폴더 밖이어도 띄움.
     메시지를 session:<새 ID> 로 기록한 같은 트랜잭션 안에서 띄움 → 띄우기 실패면 기록도 되돌려 받을 세션 없는 메시지가 남지 않음.
@@ -1366,8 +1367,9 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     sid = str(uuid.uuid4())
     report = profile.report(sid, worker=True)
-    # --reassign 의 근거인 프로세스 계보는 첫 쓰기(Codex 예약) 전에, 쓰기 잠금 밖에서 읽음 (mailbox.check_reassign)
-    lineage = mailbox._ancestors(os.getpid()) if reassign else None
+    # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
+    if lineage is None and (reassign or supersedes):
+        lineage = mailbox._ancestors(os.getpid())
     try:
         with conn:
             if engine == "codex":

@@ -63,7 +63,7 @@ def trust_dispatcher(conn, sid=DISP) -> None:
         return
     with conn:
         ingress.assign(conn, sid, NOW - 900)
-        conn.execute("UPDATE agent_session SET pid = ? WHERE session_id = ?", (os.getpid(), sid))
+        store.revive_session(conn, sid, os.getpid())
 
 
 def handoff(conn, source, to=WORK, now=NOW - 500, reassign=False) -> str:

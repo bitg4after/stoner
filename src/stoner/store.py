@@ -695,6 +695,7 @@ CREATE TABLE IF NOT EXISTS engine_event (
 MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
+              ("agent_session", "pid_start_id", "TEXT"),
               ("session_worktree", "worked_at", "REAL"), ("work_unit", "parent_title", "TEXT"),
               ("pull_request", "created_at", "REAL"), ("pull_request", "merged_at", "REAL"),
               ("pull_request", "github_updated_at", "REAL"),
@@ -1061,15 +1062,17 @@ def session_state(conn, session_id: str) -> tuple | None:
 
 
 def revive_session(conn, session_id: str, pid: int | None) -> None:
-    conn.execute("UPDATE agent_session SET ended_at = NULL, pid = COALESCE(?, pid) WHERE session_id = ?",
-                 (pid, session_id))
+    conn.execute("UPDATE agent_session SET ended_at = NULL, pid = COALESCE(?, pid), "
+                 "pid_start_id = COALESCE(?, pid_start_id) WHERE session_id = ?",
+                 (pid, _session_process_start(pid), session_id))
 
 
 def reopen_continued(conn, session_id: str, pid: int | None) -> None:
     """다른 세션으로 이어졌다고 합친 옛 ID 를 사용자가 다시 열어 쓰면 연결을 끊고 살림.
     이미 새 세션으로 옮긴 기록(worktree·PR·메시지)은 그대로 둠."""
-    conn.execute("UPDATE agent_session SET continued_in = NULL, ended_at = NULL, pid = COALESCE(?, pid) "
-                 "WHERE session_id = ?", (pid, session_id))
+    conn.execute("UPDATE agent_session SET continued_in = NULL, ended_at = NULL, pid = COALESCE(?, pid), "
+                 "pid_start_id = COALESCE(?, pid_start_id) WHERE session_id = ?",
+                 (pid, _session_process_start(pid), session_id))
 
 
 def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: str | None) -> None:
@@ -1078,12 +1081,20 @@ def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: 
                  (">".join(env_stack), cmux_surface, session_id))
 
 
+def _session_process_start(pid: int | None) -> str | None:
+    from stoner.proc import start_id
+
+    # NULL on a recorded PID means the row predates process verification.
+    # An empty value records a failed probe and must never take the legacy path.
+    return (start_id(pid) or "") if pid else None
+
+
 def insert_session(conn, session_id, agent, version, env_stack, cwd, pid, now) -> None:
     conn.execute(
         "INSERT OR IGNORE INTO agent_session "
-        "(session_id, agent, agent_version, env_stack, start_cwd, pid, owner, host, started_at, last_seen_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (session_id, agent, version, ">".join(env_stack), cwd, pid, _owner(), _host(), now, now),
+        "(session_id, agent, agent_version, env_stack, start_cwd, pid, pid_start_id, owner, host, started_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, agent, version, ">".join(env_stack), cwd, pid, _session_process_start(pid), _owner(), _host(), now, now),
     )
 
 
@@ -1254,7 +1265,10 @@ def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
                         f"AND agent IN ({marks})", sorted(live.agents)).fetchall()
     for sid, ended, pid in rows:
         if sid in pids and (ended is not None or pid != pids[sid]):
-            conn.execute("UPDATE agent_session SET ended_at = NULL, pid = ? WHERE session_id = ?", (pids[sid], sid))
+            # A liveness sighting doesn't bind a process to an agent hook.
+            conn.execute("UPDATE agent_session SET ended_at = NULL, pid = ?, "
+                         "pid_start_id = CASE WHEN pid IS ? THEN pid_start_id ELSE '' END WHERE session_id = ?",
+                         (pids[sid], pids[sid], sid))
             counts["session_revived"] += ended is not None
         elif sid not in pids and ended is None:
             conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
