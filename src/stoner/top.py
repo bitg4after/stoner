@@ -706,10 +706,8 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
             (" ".join(prs[u][-4:]) or "-", "muted"),
         ], "unit", u, bold=live_mark))
 
-    events = event_section(conn, root, limits["이벤트"], event_filter)
-    msg_items = message_items(conn, now, limits["메시지"], msg_audience)
-
-    memos = memo_section(conn, now, root, limits.get("메모", 50), memo_filter, memo_query, memo_audience)
+    events, messages, memos = feed_sections(conn, now, root, limits, event_filter, memo_filter, memo_query,
+                                            msg_audience, memo_audience)
 
     tiers_all = defaultdict(int)
     for u in units:
@@ -749,9 +747,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
                 headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"]),
         events,
-        Section(t("메시지"), msg_items or none, tab=t("메시지 {n}", n=len(msg_items)),
-                headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("방향"), t("시각"), t("종류")],
-                priority_columns=True, meta={"messages": True}),
+        messages,
         memos,
         settings_section(conn, settings_page),
     ]
@@ -789,6 +785,20 @@ def event_audience_sql(name: str | None) -> str:
             "agent": f"(NOT {user} AND {agent})",
             "change": f"(NOT {user} AND NOT {agent} AND {change})",
             "system": f"(NOT {user} AND NOT {agent} AND NOT {change})"}.get(name or "all", "1")
+
+
+def feed_sections(conn, now: float, root: str, limits: dict[str, int] | None = None,
+                  event_filter: str | None = "all", memo_filter: str = "open", memo_query: str = "",
+                  msg_audience: str = "all", memo_audience: str = "all") -> tuple[Section, Section, Section]:
+    """이벤트·메시지·메모 구역. 위 탭(대상)·거르기를 바꿀 때는 이것만 다시 읽음 (frame 전체는 ps·lsof 를 돌림)."""
+    limits = {"이벤트": 30, "메시지": 30, "메모": 50, **(limits or {})}
+    root = root.rstrip("/") + "/"
+    msg_items = message_items(conn, now, limits["메시지"], msg_audience)
+    messages = Section(t("메시지"), msg_items or [Item(t("없음"))], tab=t("메시지 {n}", n=len(msg_items)),
+                       headers=[t("전달"), t("제목"), t("보낸 쪽 → 받는 쪽"), t("방향"), t("시각"), t("종류")],
+                       priority_columns=True, meta={"messages": True})
+    return (event_section(conn, root, limits["이벤트"], event_filter), messages,
+            memo_section(conn, now, root, limits["메모"], memo_filter, memo_query, memo_audience))
 
 
 def event_section(conn, root: str, limit: int, event_filter: str | None) -> Section:
@@ -1806,6 +1816,26 @@ class App:
             return False
         return True
 
+    def reload_feeds(self) -> None:
+        """위 탭·거르기를 바꿨을 때: 이벤트·메시지·메모 구역만 다시 읽음 (커서는 호출한 쪽이 맞춰 둠)."""
+        if not self.sections:
+            return self.reload(reset_cursor=True)
+        self.preview = None
+        conn = store.connect()
+        try:
+            fresh = feed_sections(conn, time.time(), self.root,
+                                  event_filter=self.event_filter if self.audience == "all" else self.audience,
+                                  memo_filter=self.memo_filter, memo_query=self.memo_query,
+                                  msg_audience=self.audience, memo_audience=self.audience)
+        finally:
+            conn.close()
+        for sec in fresh:
+            key = next(k for k in ("events", "messages", "memos") if sec.meta.get(k))
+            i = next((i for i, s in enumerate(self.sections) if s.meta.get(key)), None)
+            if i is not None:
+                self.sections[i] = sec
+                self.cursor[i] = min(self.cursor[i], max(0, len(sec.items) - 1))
+
     def reload(self, reset_cursor: bool = False) -> None:
         self.preview = None  # 새 메시지·답장이 붙었을 수 있어 미리보기도 다시
         conn = store.connect()
@@ -2290,7 +2320,7 @@ class App:
             for i, sec in enumerate(self.sections):
                 if sec.meta.get("messages") or sec.meta.get("events") or sec.meta.get("memos"):
                     self.cursor[i] = 0
-            self.reload(reset_cursor=True)
+            self.reload_feeds()
         elif key == ord("]"):  # 옆 탭 (위아래) 다음·이전
             self.active = self.active % last + 1
         elif key == ord("["):
@@ -2341,7 +2371,7 @@ class App:
         elif key == ord("f") and self.sections[self.active].meta.get("memos"):
             self.memo_filter = MEMO_FILTERS[(MEMO_FILTERS.index(self.memo_filter) + 1) % len(MEMO_FILTERS)]
             self.cursor[self.active] = 0
-            self.reload(reset_cursor=True)
+            self.reload_feeds()
         elif key == ord("t") and self.selected() and self.selected().kind in LINEAGE_OF:
             self.open_detail(LINEAGE_OF[self.selected().kind], self.selected().ref)
         elif key == ord("f") and self.sections[self.active].meta.get("events"):
@@ -2349,7 +2379,7 @@ class App:
             nxt = EVENT_KIND_FILTERS.index(self.event_filter) + 1 if self.event_filter in EVENT_KIND_FILTERS else 1
             self.event_filter = EVENT_KIND_FILTERS[nxt % len(EVENT_KIND_FILTERS)]
             self.cursor[self.active] = 0
-            self.reload(reset_cursor=True)
+            self.reload_feeds()
         elif key == ord("f") and self.sections[self.active].meta.get("board"):
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0

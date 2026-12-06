@@ -339,3 +339,12 @@ CHANGELOG 에 적음). 메모 탭은 새 키 `a` 만 추가, 기존 키 그대�
   | 계보 트리(가운데) | 307 ms | 23 ms | 노드마다 `reply_to`(부분 색인 밖)·창 `LIKE`·`inbound.reply_to_ext` 전체 훑기 → `idx_message_reply_to`·`idx_inbound_reply_ext`·창을 트리마다 한 번(`lineage.window`) |
   | frame 전체 | 303 ms | ~100 ms | 남은 ~90 ms 는 `agents._codex_live` 의 `ps`+`lsof` (이 PR 전부터, 따로 다룰 것) |
   미리보기는 줄을 옮길 때마다 계보를 다시 그리므로 트리 비용이 곧 스크롤 반응. 색인 넷은 표·열 변경 없이 스키마 버전만 바뀜.
+
+### 9.2 셋째 리뷰: 실제 DB 로 보면 여전히 느림
+
+- 원인: 보기 명령은 실제 DB 복사본을 worktree 코드로 엶. 설치된 stoner 가 worktree 의 `store.py` 보다 나중에 받은 것이면
+  `_newer_code_owns_schema` 가 참이라 스키마를 안 맞추고 넘어가서, 복사본에 새 색인 넷이 생기지 않음 → 위 표의 "전" 숫자 그대로.
+  보기 명령에 `touch src/stoner/store.py` 를 넣어 worktree 코드가 복사본 스키마를 맞추게 함 (반영 후 실제 DB 는 새 코드가 맞추므로 상관없음).
+- 색인 없는 합성 DB: 계보 미리보기 중간 353 ms·최대 732 ms (줄 옮길 때마다), Tab 한 번 216 ms + frame 전체 320 ms.
+  색인 있으면 미리보기 2.5 ms, Tab 2 ms.
+- Tab·이벤트 `f`·메모 `f` 는 `feed_sections` 만 다시 읽음 (`App.reload_feeds`). 전에는 frame 전체(`ps`·`lsof` ~90 ms 포함)를 다시 읽음.

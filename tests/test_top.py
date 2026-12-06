@@ -1288,6 +1288,40 @@ def test_tab_cycles_audience_and_keeps_other_filters(db):
     assert app.audience == "user"
 
 
+def test_tab_and_feed_filters_reload_only_the_feed_sections(db, monkeypatch):
+    """Tab·이벤트 f·메모 f 는 메시지·이벤트·메모 구역만 다시 읽음 (프로세스 목록·작업 표·할 일은 그대로).
+    전체 다시 읽기는 ps·lsof 를 돌려서 키를 누를 때마다 수백 ms 걸림."""
+    conn, _ = db
+    with conn:
+        _raw_message(conn, "usr00009", "external:telegram", "session", "sess-1", "사용자 요청")
+        _raw_message(conn, "agt00009", "sess-1", "session", "sess-2", "에이전트끼리")
+    app = top.App("/r", 5)
+    app.reload()
+    before = {i: s for i, s in enumerate(app.sections) if not (s.meta.get("messages") or s.meta.get("events")
+                                                                or s.meta.get("memos"))}
+    from stoner import agents
+
+    def boom(*_a, **_k):
+        raise AssertionError("full reload on a feed key")
+    monkeypatch.setattr(agents, "live_sessions", boom)
+    monkeypatch.setattr(top.report, "_load", boom)
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.handle(9, 22)
+    assert {it.ref for it in _message_section(app.sections).items if it.kind == "message"} == {"usr00009"}
+    app.handle(9, 22)
+    refs = {it.ref for it in _message_section(app.sections).items if it.kind == "message"}
+    assert "agt00009" in refs and "usr00009" not in refs
+    app.handle(curses.KEY_BTAB, 22)
+    assert app.audience == "user"
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("events"))
+    app.handle(ord("f"), 22)
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.handle(ord("f"), 22)
+    assert app.memo_filter == "done"
+    for i, sec in before.items():
+        assert app.sections[i] is sec
+
+
 @pytest.mark.parametrize("cols", [48, 80, 132])
 @pytest.mark.parametrize("lang", ["ko", "en"])
 def test_message_audience_tab_fits_widths(db, monkeypatch, cols, lang):
