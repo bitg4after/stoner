@@ -6,7 +6,6 @@ features(쉼표 목록)가 정함. 이 값이 없는 설치(프리셋 도입 전
 이 모듈은 확장 모듈을 불러오지 않음 (코어 경로가 확장 초기화에 묶이지 않게)."""
 import json
 import os
-import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -212,15 +211,10 @@ def visible_tools(conn: sqlite3.Connection, tools: list[dict]) -> list[dict]:
 
 # --- setup 지원: 스냅샷·진행 표시·미리보기 --------------------------------------------------------
 
-# 스냅샷에 넣지 않는 설정: 이름이 비밀값 같은 키, 값이 자격 증명 모양인 키 (CLI 가 가리는 slack_webhook 포함)
-_SECRET = re.compile(r"token|secret|password|passwd|private|webhook|credential|auth|key$", re.I)
-_SECRET_VALUE = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|"
-                           r"AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})")
-
-
-def _secret(key: str, value: str) -> bool:
-    from stoner.channels import redact
-    return bool(_SECRET.search(key) or _SECRET_VALUE.search(value or "") or redact(value or "") != (value or ""))
+# 스냅샷에 남기는 키: 프리셋을 고르는 setup 이 바꾸는 것뿐 (프리셋 메타데이터·진행 표시·작업 폴더).
+# 그 밖의 설정은 프리셋이 건드리지 않으니 되돌릴 일이 없고, 명령 설정 인자 속 비밀번호처럼 이름·모양으로는
+# 못 알아보는 비밀값을 파일로 옮기지 않으려고 아예 담지 않음
+SNAPSHOT_KEYS = (PRESET_KEY, MANIFEST_KEY, FEATURES_KEY, PROGRESS_KEY, "root")
 
 
 # DB 를 열기만 해도 store 가 써 넣는 키 (사용자가 정한 설정이 아님)
@@ -237,14 +231,10 @@ def snapshot_dir() -> Path:
 
 
 def snapshot(conn: sqlite3.Connection, now: float | None = None) -> Path:
-    """설정을 바꾸기 전 setting 표 사본 (비밀처럼 보이는 키 제외, 사용자 전용 권한). 경로를 돌려줌."""
+    """프리셋을 바꾸기 전 SNAPSHOT_KEYS 의 이전 값 사본 (사용자 전용 권한). 경로를 돌려줌."""
     now = time.time() if now is None else now
-    rows, omitted = {}, []
-    for k, v in conn.execute("SELECT key, value FROM setting ORDER BY key"):
-        if _secret(k, v):
-            omitted.append(k)  # 이름만 남김 (복원할 때 따로 넣어야 하는 값)
-        else:
-            rows[k] = v
+    rows = {k: store.get_setting(conn, k, "") if conn.execute("SELECT 1 FROM setting WHERE key = ?", (k,)).fetchone()
+            else None for k in SNAPSHOT_KEYS}  # 없던 키는 null (되돌릴 때 지움)
     folder = snapshot_dir()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
@@ -255,8 +245,7 @@ def snapshot(conn: sqlite3.Connection, now: float | None = None) -> Path:
         path = folder / f"settings-{stamp}-{n}.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"taken_at": now, "manifest": MANIFEST_VERSION, "settings": rows, "omitted": omitted}, f,
-                  ensure_ascii=False, indent=2)
+        json.dump({"taken_at": now, "manifest": MANIFEST_VERSION, "settings": rows}, f, ensure_ascii=False, indent=2)
         f.write("\n")
     return path
 

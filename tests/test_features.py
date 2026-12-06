@@ -252,8 +252,10 @@ def test_setup_minimal_on_existing_install_snapshots_settings_first(setup_env, c
     snaps = sorted(features.snapshot_dir().glob("*.json"))
     assert len(snaps) == 1
     saved = json.loads(snaps[0].read_text())
-    assert saved["settings"]["jira_url"] == "https://example.atlassian.net/browse/"
-    assert features.PRESET_KEY not in saved["settings"]
+    assert set(saved["settings"]) == set(features.SNAPSHOT_KEYS)  # 프리셋·setup 이 바꾸는 키만
+    assert saved["settings"]["root"] == str(setup_env["work"])
+    assert saved["settings"][features.PRESET_KEY] is None  # 없던 값은 null (되돌릴 때 지움)
+    assert "jira_url" not in saved["settings"]
     assert stat.S_IMODE(snaps[0].stat().st_mode) == 0o600
     assert str(snaps[0]) in capsys.readouterr().out
     assert _settings(_conn())["jira_url"] == "https://example.atlassian.net/browse/"  # 사용자 설정은 그대로
@@ -316,14 +318,15 @@ def test_snapshot_leaves_out_secret_settings_and_secret_looking_values():
     conn = _conn()
     with conn:
         store.set_setting(conn, "slack_webhook", "https://hooks.slack.com/services/T000/B000/XXXXSECRET")
-        store.set_setting(conn, "summarizer", "claude -p")
         store.set_setting(conn, "dispatcher_command", "run --token ghp_" + "a" * 36)
+        store.set_setting(conn, "summarizer", "llm --password hunter2-plaintext -p")  # 이름·모양으로는 못 알아보는 비밀
+        features.apply_preset(conn, "minimal")
     path = features.snapshot(conn)
     text = path.read_text()
     saved = json.loads(text)
-    assert "XXXXSECRET" not in text and "ghp_" not in text
-    assert saved["settings"]["summarizer"] == "claude -p"
-    assert {"slack_webhook", "dispatcher_command"} <= set(saved["omitted"])
+    assert "XXXXSECRET" not in text and "ghp_" not in text and "hunter2" not in text
+    assert set(saved["settings"]) == set(features.SNAPSHOT_KEYS)
+    assert saved["settings"][features.PRESET_KEY] == "minimal" and saved["settings"][features.FEATURES_KEY] == ""
 
 
 def test_snapshot_is_taken_before_setup_writes_root_or_progress(setup_env):
@@ -337,7 +340,7 @@ def test_snapshot_is_taken_before_setup_writes_root_or_progress(setup_env):
     setup.setup(str(setup_env["work"]), False, False, preset="minimal")
     saved = json.loads(sorted(features.snapshot_dir().glob("*.json"))[0].read_text())["settings"]
     assert saved["root"] == str(old)
-    assert features.PROGRESS_KEY not in saved and features.PRESET_KEY not in saved
+    assert saved[features.PROGRESS_KEY] is None and saved[features.PRESET_KEY] is None
 
 
 def _tool_names(reply):
