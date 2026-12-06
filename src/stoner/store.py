@@ -1045,12 +1045,17 @@ def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
 
 def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> bool:
     """예약 ID 를 실제 Codex 세션 ID 로 이음. 이었으면 True."""
+    from stoner import assignment, lease_failover
+    if launch_id == session_id:
+        return False
+    assignment.begin(conn)
     reserved = conn.execute(
-        "DELETE FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ? RETURNING launch_id",
+        "SELECT 1 FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ?",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
-    if not reserved or launch_id == session_id:
+    if not reserved or lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now) is False:
         return False
+    conn.execute("DELETE FROM codex_launch WHERE launch_id = ?", (launch_id,))
     # Codex has no launch-time name option and auto-titles every worker from the same generic prompt,
     # so the handoff title stoner gave the launch names both the placeholder and the native thread.
     title = conn.execute("SELECT title FROM spawned_work WHERE session_id = ?", (launch_id,)).fetchone()
@@ -1067,8 +1072,6 @@ def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: flo
     conn.execute("UPDATE spawned_session SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE spawned_work SET session_id = ? WHERE session_id = ?", (session_id, launch_id))
     conn.execute("UPDATE task SET owner = ? WHERE owner = ?", (session_id, launch_id))
-    from stoner import lease_failover
-    lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now)
     return True
 
 

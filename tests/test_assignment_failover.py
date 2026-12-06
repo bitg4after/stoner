@@ -580,6 +580,80 @@ def test_pending_codex_replacement_cannot_override_changes_before_startup(conn, 
     assert handoff_of(conn, tid) == orig
     assert tasks.get(conn, tid).owner == (NEW if changed == "manual-handoff" else WORK)
     assert conn.execute("SELECT 1 FROM message WHERE to_value = 'late-codex' AND kind = 'handoff'").fetchone() is None
+    assert conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone()[0] < NOW + 4
+    assert not store.session_exists(conn, sid)  # the rejected reservation was not claimed
+    assert conn.execute("SELECT launch_id, retry_at FROM assignment_launch_attempt WHERE task_id = ?", (tid,)).fetchone() == (
+        None, NOW + 4 + lease_failover.RETRY_SEC)
+
+
+def test_codex_registration_accepts_late_session_end_from_previous_owner(conn, monkeypatch):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', last_seen_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: None)
+    assert lease_failover.check(conn, NOW + 2, alive=lambda sid: False) == [(tid, 1, "launch-pending")]
+    sid, cwd = conn.execute("SELECT launch_id, cwd FROM codex_launch").fetchone()
+    hook.handle("codex", {"session_id": WORK, "hook_event_name": "SessionEnd", "cwd": cwd}, NOW + 3)
+    monkeypatch.setenv("STONER_LAUNCH_ID", sid)
+    output = hook.handle("codex", {"session_id": NEW, "hook_event_name": "SessionStart", "cwd": cwd}, NOW + 4)
+
+    assert tasks.get(conn, tid).owner == NEW
+    assert assignment.latest(conn, tid)[:2] == (2, NEW)
+    assert f"#{handoff_of(conn, tid)}" in json.loads(output)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_codex_registration_from_wrong_checkout_keeps_the_reservation(conn, monkeypatch, tmp_path):
+    enable(conn)
+    tid, _ = assigned(conn)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex', ended_at = ? WHERE session_id = ?", (NOW + 1, WORK))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: None)
+    lease_failover.check(conn, NOW + 2, alive=lambda sid: False)
+    sid, cwd, expiry = conn.execute("SELECT launch_id, cwd, expires_at FROM codex_launch").fetchone()
+    monkeypatch.setenv("STONER_LAUNCH_ID", sid)
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    hook.handle("codex", {"session_id": "wrong-worker", "hook_event_name": "SessionStart", "cwd": str(wrong)}, NOW + 3)
+    assert tasks.get(conn, tid).owner == WORK
+    assert conn.execute("SELECT expires_at FROM codex_launch WHERE launch_id = ?", (sid,)).fetchone() == (expiry,)
+
+    hook.handle("codex", {"session_id": NEW, "hook_event_name": "SessionStart", "cwd": cwd}, NOW + 4)
+    assert assignment.latest(conn, tid)[:2] == (2, NEW)
+
+
+def test_codex_registration_delivers_held_result_from_expired_owner_to_dispatcher(conn, monkeypatch):
+    enable(conn)
+    tid, _ = assigned(conn)
+    hid = handoff_of(conn, tid)
+    result = "The release is complete. Build artifact is ready."
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (WORK,))
+    monkeypatch.setattr(ingress, "work_template", lambda _conn: ingress.WORK_TEMPLATES["cmux"])
+    monkeypatch.setattr(ingress, "spawn", lambda *args, **kwargs: None)
+    clock = Clock(conn)
+    clock.run(LEASE + 60)
+    alive, wake = lambda sid: sid == WORK, lambda sid: True
+    assert lease_failover.check(conn, clock.wall, alive=alive, wake=wake) == [(tid, 1, "resume-tried")]
+    clock.run(RESUME + 1)
+    assert lease_failover.check(conn, clock.wall, alive=alive, wake=wake) == [(tid, 1, "launch-pending")]
+    sid, cwd = conn.execute("SELECT launch_id, cwd FROM codex_launch").fetchone()
+    with pytest.raises(assignment.Held):
+        with conn:
+            mailbox.send(conn, kind="reply", sender=WORK, to_type="session", to_value=DISP,
+                         reply_to=hid, body=result, now=clock.wall + 1)
+    monkeypatch.setenv("STONER_LAUNCH_ID", sid)
+    payload = {"session_id": NEW, "hook_event_name": "SessionStart", "cwd": cwd}
+    hook.handle("codex", payload, clock.wall + 2)
+    hook.handle("codex", payload, clock.wall + 3)
+
+    assert assignment.latest(conn, tid)[:2] == (2, NEW)
+    notices = events_to(conn, DISP)
+    [notice] = [body for body in notices if result in body]
+    assert f"#{tid}" in notice and f"> {result}" in notice
+    assert "worker registered" in notices[notices.index(notice) + 1]
 
 
 @pytest.mark.parametrize("sync_error", [False, True])

@@ -98,6 +98,8 @@ _EN = {
         "🔁 task #{id}: epoch {old} ({owner}, {why}) → epoch {epoch} new session {new}",
     "새 세션 기동 {attempts}회 실패 · 수동 재배정 필요":
         "worker launch failed {attempts} times; manual reassignment needed",
+    "할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)":
+        "task #{id} epoch {epoch} · held reply from previous owner {owner} (recorded quote)",
     "[stoner] 할 일 #{id} epoch {epoch} 의 lease 가 만료됨. 아직 진행 중이면 그대로 이어 가면 됨 (이 세션의 활동이 보이면 같은 "
     "배정으로 lease 를 다시 줌. 맡은 일이 여럿이면 이 일의 handoff 에 회신해야 함). 못 이어 가면 dispatcher 에 알릴 것.":
         "[stoner] the lease of task #{id} epoch {epoch} ran out. If you are still on it, just carry on (activity from "
@@ -364,6 +366,8 @@ def _cleanup(conn) -> None:
              "WHERE a.task_id = att.task_id AND a.epoch = att.epoch AND a.ended_at IS NULL)")
     if conn.execute(f"SELECT 1 {stale} LIMIT 1").fetchone():
         with conn:
+            assignment.begin(conn)
+            conn.execute(f"UPDATE codex_launch SET expires_at = 0 WHERE launch_id IN (SELECT att.launch_id {stale})")
             conn.execute(f"DELETE {stale}")
 
 
@@ -480,42 +484,66 @@ def _cwd(conn, task_id: int) -> str:
 
 
 def _unchanged(conn, task_id: int, epoch: int, expect: tuple) -> bool:
-    """실패를 판단할 때 읽은 (세션, last_seen, lease) 가 지금도 같음 — 그 사이 hook 활동·lease 갱신이 있었으면 False."""
+    """Keep the fence for activity and lease changes, allowing a late SessionEnd."""
     sid, seen, lease_until = expect
-    now_seen = conn.execute("SELECT last_seen_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+    state = conn.execute("SELECT last_seen_at, ended_at FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     now_lease = conn.execute("SELECT lease_until_active_tick FROM assignment WHERE task_id = ? AND epoch = ? "
                              "AND ended_at IS NULL", (task_id, epoch)).fetchone()
-    return now_lease is not None and now_lease[0] == lease_until and (now_seen[0] if now_seen else None) == seen
+    if now_lease is None or now_lease[0] != lease_until:
+        return False
+    last_seen, ended_at = state if state else (None, None)
+    # Both hooks stamp the same instant into these columns on SessionEnd. A later
+    # live hook clears ended_at or advances last_seen_at separately.
+    return last_seen == seen or (ended_at is not None and last_seen == ended_at)
 
 
-def _fail_attempt(conn, launch_id: str, now: float) -> bool:
+def _fail_attempt(conn, launch_id: str, now: float, *, rejected: bool = False) -> bool:
     """Close the launch window and schedule the next attempt without moving the assignment."""
     row = conn.execute("SELECT attempts FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,)).fetchone()
     if row:
         conn.execute("UPDATE assignment_launch_attempt SET launch_id = NULL, retry_at = ? WHERE launch_id = ?",
                      (now + RETRY_SEC * 2 ** (row[0] - 1), launch_id))
-        conn.execute("DELETE FROM codex_launch WHERE launch_id = ?", (launch_id,))
+        if rejected:
+            # Keep a revoked reservation until normal expiry cleanup, without binding the worker.
+            conn.execute("UPDATE codex_launch SET expires_at = 0 WHERE launch_id = ?", (launch_id,))
+        else:
+            conn.execute("DELETE FROM codex_launch WHERE launch_id = ?", (launch_id,))
     return row is not None
 
 
-def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: str, now: float) -> bool:
-    """Transfer the task and create its handoff in the same transaction as worker registration."""
+def _forward_held_results(conn, task_id: int, epoch: int, owner: str, now: float) -> None:
+    for sender, body in conn.execute("SELECT session_id, body FROM held_reply WHERE task_id = ? AND epoch = ? "
+                                     "ORDER BY held_at, rowid", (task_id, epoch)):
+        if store.resolve_session(conn, sender) != owner:
+            continue
+        heading = t("할 일 #{id} epoch {epoch} · 이전 담당 {owner} 의 보류 회신 (기록 인용)",
+                    id=task_id, epoch=epoch, owner=owner[:8])
+        quoted = "\n".join(f"> {line}" for line in body.splitlines())
+        mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                     body=f"{heading}\n\n{quoted}", now=now, priority="wake", body_limit=None)
+
+
+def claim_replacement(conn, launch_id: str, session_id: str, cwd: str, engine: str, now: float) -> bool | None:
+    """Transfer a staged task on registration. None means this is an ordinary launch."""
     from pathlib import Path
     attempt = conn.execute(
         "SELECT task_id, epoch, owner, owner_seen_at, lease_until, approval_id, cwd, engine, started_at, retry_at "
         "FROM assignment_launch_attempt WHERE launch_id = ?", (launch_id,),
     ).fetchone()
     if not attempt:
-        return False
+        return None
     task_id, epoch, owner, seen, lease, approval, expected_cwd, expected_engine, started_at, deadline = attempt
+    if engine != expected_engine or str(Path(cwd).resolve()) != expected_cwd or now > deadline:
+        return False
     latest = assignment.latest(conn, task_id)
-    if (engine != expected_engine or str(Path(cwd).resolve()) != expected_cwd or now > deadline or session_id == owner
-            or not latest or latest[0] != epoch or latest[3] is not None
+    if (session_id == owner or not latest or latest[0] != epoch or latest[3] is not None
             or store.resolve_session(conn, latest[1]) != owner
             or not _unchanged(conn, task_id, epoch, (owner, seen, lease))
             or (approval is not None and _gate(conn) != (True, approval))
             or (engine == "codex" and _guarded_task(conn, task_id, now))):
+        _fail_attempt(conn, launch_id, now, rejected=True)
         return False
+    _forward_held_results(conn, task_id, epoch, owner, now)
     new_epoch, _ = assignment._reassign(conn, task_id, epoch, session_id, now)
     conn.execute("INSERT INTO launch_intent (id, task_id, epoch, state, created_at, updated_at) "
                  "VALUES (?, ?, ?, 'launched', ?, ?)", (launch_id, task_id, new_epoch, started_at, now))
