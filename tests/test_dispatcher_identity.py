@@ -73,3 +73,26 @@ def test_session_start_refreshes_the_recorded_identity(registered, monkeypatch):
     assert not mailbox.sender_verified(conn, "dispatcher")
     hook.handle("claude", {"session_id": "dispatcher", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 2)
     assert mailbox.sender_verified(conn, "dispatcher")
+
+
+@pytest.mark.parametrize("current_start", ["1", "2", None])
+def test_legacy_hook_rechecks_start_and_clears_warning(registered, monkeypatch, capsys, current_start):
+    conn, _, starts, _, pid, _ = registered
+    with conn:
+        conn.execute("UPDATE agent_session SET pid_start_id = NULL WHERE session_id = 'dispatcher'")
+    assert mailbox.sender_verified(conn, "dispatcher")
+    assert "프로세스 시작 시각 기록이 없어" in capsys.readouterr().err
+
+    def lineage(parent):
+        # A changed or unreadable process identity between the ancestry
+        # snapshot and the write must leave the legacy row alone.
+        snapshot = {pid: starts[pid]}
+        starts[pid] = current_start
+        return snapshot
+
+    monkeypatch.setattr(mailbox, "_ancestors", lineage)
+    monkeypatch.setattr(store, "_alive", lambda pid: True)
+    hook.handle("claude", {"session_id": "dispatcher", "hook_event_name": "Stop", "cwd": "/tmp"}, 2)
+    assert capsys.readouterr().err == ""
+    assert mailbox.sender_verified(conn, "dispatcher", {pid: "1"})
+    assert ("프로세스 시작 시각 기록이 없어" in capsys.readouterr().err) == (current_start != "1")
