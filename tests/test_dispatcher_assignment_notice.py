@@ -207,6 +207,48 @@ def test_mcp_send_impersonating_dispatcher_gets_no_mark(conn, monkeypatch):
     assert head(lines, real) == f"- #{real} [handoff/submitted] from disp · {mark()}"
 
 
+def test_legacy_claude_cli_assignment_starts_codex_worker(conn, monkeypatch, capsys):
+    with conn:
+        conn.execute("UPDATE agent_session SET pid_start_id = NULL WHERE session_id = 'disp'")
+    mid = cli_send(monkeypatch, capsys, "disp", "--to", "session:x1", "--kind", "handoff", "기존 배정")
+    assert mailbox.assignment_mark(conn, "handoff", "disp", mid) == mark()
+    out = hook.handle("codex", {"session_id": "x1", "hook_event_name": "PreToolUse", "cwd": "/tmp"}, T)
+    context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert f"#{mid} [handoff/submitted] from disp · {mark()}" in context
+    assert f"착수: #{mid}" in context
+
+
+@pytest.mark.parametrize("caller", [
+    "dispatcher", "dispatcher_thread", "other_launch", "other_thread", "raw_session", "stale_process",
+])
+def test_codex_cli_assignment_checks_launch_binding(conn, monkeypatch, wt, caller):
+    with conn:
+        store.insert_session(conn, "codex-dispatcher", "codex", None, [], str(wt), os.getpid(), T - 40)
+        store.revive_session(conn, "x1", os.getpid())  # both Codex threads can share one server PID
+        ingress.assign(conn, "codex-dispatcher", T - 39)
+        for launch, sid in (("dispatcher-launch", "codex-dispatcher"), ("worker-launch", "x1")):
+            store.reserve_codex_launch(conn, launch, str(wt), T - 39)
+            assert store.claim_codex_launch(conn, launch, sid, str(wt), T - 38)
+        if caller == "stale_process":
+            conn.execute("UPDATE agent_session SET pid_start_id = 'old start' WHERE session_id = 'codex-dispatcher'")
+    launch_id = {"other_launch": "worker-launch", "raw_session": "codex-dispatcher"}.get(caller, "dispatcher-launch")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setenv("STONER_LAUNCH_ID", launch_id)
+    if caller == "other_thread":
+        monkeypatch.setenv("CODEX_THREAD_ID", "x1")
+    elif caller == "dispatcher_thread":
+        monkeypatch.setenv("CODEX_THREAD_ID", "codex-dispatcher")
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "--from", "codex-dispatcher", "--to", "session:x1",
+                                      "--kind", "handoff", "Codex 배정"])
+    cli.main()
+    mid = conn_last_id()
+    out = hook.handle("codex", {"session_id": "x1", "hook_event_name": "PreToolUse", "cwd": "/tmp"}, T)
+    context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    starts_work = caller in ("dispatcher", "dispatcher_thread")
+    assert (f"#{mid} [handoff/submitted] from codex-dispatcher · {mark()}" in context) == starts_work
+    assert (f"착수: #{mid}" in context) == starts_work
+
+
 def test_watchdog_wake_codex_notice_for_dispatcher_handoff(conn, monkeypatch):
     """리뷰 #131 권장 1: watchdog 이 쉬는 Codex 를 다시 깨우는 codex queue 알림도 pending 을 보고 배정 문구를 씀."""
     notices = []

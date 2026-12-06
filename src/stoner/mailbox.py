@@ -212,8 +212,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄). lineage: 부른 쪽이 첫 쓰기 전에 읽어 둔 이 프로세스
     계보 (_ancestors). 없으면 여기서 첫 쓰기(새 태그 정의) 전에 읽음 — OS 조회를 쓰기 잠금 밖에서.
     external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
-    sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). stoner send·MCP send 는
-    sender_verified(conn, sender) 를 넘김. None 은 stoner 내부가 정한 발신자.
+    sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). CLI·MCP 의 발신 확인 결과.
+    None 은 stoner 내부가 정한 발신자.
     body_limit: 본문 최대 글자 수. None 이면 본문 전체 저장.
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
@@ -532,7 +532,7 @@ ASSIGNMENT_KINDS = ("handoff", "event")
 def caller_session(conn) -> str | None:
     """호출 환경이 가리키는 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
     이어진 세션 (claim_codex_launch 가 continued_in 으로 이음). 둘 다 없으면 None.
-    권한 근거가 아님 (에이전트는 자기 셸 환경을 바꿀 수 있음): 작업 배정 표시 문구에만 씀."""
+    에이전트는 자기 셸 환경을 바꿀 수 있으므로 이 값은 프로세스 확인과 함께 씀."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("STONER_LAUNCH_ID")
     return store.resolve_session(conn, sid) if sid else None
 
@@ -552,7 +552,7 @@ def _ancestors(pid: int, hops: int = 16) -> dict[int, str | None]:
 
 
 def runs_under_session(conn, session_id: str, chain: dict[int, str | None] | None = None, *,
-                       allow_legacy: bool = False) -> bool:
+                       allow_legacy: bool = False, warn_legacy: bool = True) -> bool:
     """Match the closest registered process by PID and start time. Codex may share one App Server process."""
     session_id = store.resolve_session(conn, session_id)
     row = conn.execute("SELECT agent, pid, pid_start_id FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
@@ -565,11 +565,7 @@ def runs_under_session(conn, session_id: str, chain: dict[int, str | None] | Non
     chain = chain if chain is not None else _ancestors(os.getpid())
     if pid not in chain:
         return False
-    if started is None:
-        print(t("경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함",
-                session=session_id), file=sys.stderr)
-        return True
-    if chain[pid] != started:
+    if started is not None and chain[pid] != started:
         return False
     pids = list(chain)
     nearer = pids[:pids.index(pid) + 1]
@@ -580,7 +576,12 @@ def runs_under_session(conn, session_id: str, chain: dict[int, str | None] | Non
     )
     # An ended session can still have a live process while its hook exits. Keep
     # that boundary when the process is identifiable by its start time.
-    return not any(not other_start or chain[other_pid] in (None, other_start) for other_pid, other_start in matches)
+    if any(not other_start or chain[other_pid] in (None, other_start) for other_pid, other_start in matches):
+        return False
+    if started is None and warn_legacy:
+        print(t("경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함",
+                session=session_id), file=sys.stderr)
+    return True
 
 
 def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
@@ -607,10 +608,40 @@ def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | N
                            sender=sender))
 
 
-def sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None) -> bool:
+def sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None, *,
+                    warn_legacy: bool = True) -> bool:
     """--from·MCP session 으로 적은 발신자가 호출한 세션 자신인지. 모르면 False (docs/design/dispatcher-assignment-notice.md)."""
     caller = caller_session(conn)
-    return caller is not None and store.resolve_session(conn, sender) == caller and runs_under_session(conn, caller, lineage)
+    # Ownership checks log the legacy warning themselves when they validate a send.
+    return caller is not None and store.resolve_session(conn, sender) == caller and runs_under_session(
+        conn, caller, lineage, allow_legacy=True, warn_legacy=warn_legacy,
+    )
+
+
+def codex_cli_sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None) -> bool:
+    """Match a claimed launch and its live process for the CLI assignment mark only."""
+    launch_id = os.environ.get("STONER_LAUNCH_ID")
+    if not launch_id:
+        return False
+    # claim_codex_launch leaves a PID-less, immediately ended alias for the reservation.
+    claimed = conn.execute(
+        "SELECT continued_in FROM agent_session WHERE session_id = ? AND agent = 'codex' "
+        "AND pid IS NULL AND ended_at = started_at AND continued_in IS NOT NULL", (launch_id,),
+    ).fetchone()
+    if not claimed:
+        return False
+    caller = store.resolve_session(conn, claimed[0])
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if store.resolve_session(conn, sender) != caller or (thread and thread != caller):
+        return False
+    row = conn.execute(
+        "SELECT pid, pid_start_id FROM agent_session WHERE session_id = ? AND agent = 'codex' AND ended_at IS NULL",
+        (caller,),
+    ).fetchone()
+    if not row or not row[0] or not row[1]:
+        return False
+    chain = lineage if lineage is not None else _ancestors(os.getpid())
+    return chain.get(row[0]) == row[1]
 
 
 def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None:

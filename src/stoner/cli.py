@@ -747,8 +747,11 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--supersedes 는 --kind handoff 에만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
-    lineage = mailbox._ancestors(os.getpid()) if args.reassign or args.supersedes else None
-    verified = mailbox.sender_verified(conn, sender, lineage)
+    changes_owner = args.reassign or args.supersedes
+    lineage = mailbox._ancestors(os.getpid()) if changes_owner else None
+    verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not changes_owner)
+    if not verified and args.kind in mailbox.ASSIGNMENT_KINDS and not args.reply:
+        verified = mailbox.codex_cli_sender_verified(conn, sender, lineage)
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()

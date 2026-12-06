@@ -26,17 +26,17 @@ def registered(monkeypatch):
 
 
 @pytest.mark.parametrize("option", ["reassign", "supersedes"])
-@pytest.mark.parametrize("caller", ["same_process", "different_start", "nested_session", "nested_ended", "legacy"])
+@pytest.mark.parametrize("caller", [
+    "same_process", "different_start", "nested_session", "nested_ended", "legacy", "legacy_nested",
+])
 def test_task_mutation_checks_dispatcher_process(registered, capsys, option, caller):
     conn, tid, starts, parents, dispatcher_pid, worker_pid = registered
     with conn:
-        if caller == "legacy":
-            conn.execute("DELETE FROM agent_session WHERE session_id = 'dispatcher'")
-            conn.execute("INSERT INTO agent_session (session_id, agent, pid, started_at, last_seen_at) "
-                         "VALUES ('dispatcher', 'claude', ?, 1, 1)", (dispatcher_pid,))
+        if caller in ("legacy", "legacy_nested"):
+            conn.execute("UPDATE agent_session SET pid_start_id = NULL WHERE session_id = 'dispatcher'")
         elif caller == "different_start":
             starts[dispatcher_pid] = "3"
-        elif caller in ("nested_session", "nested_ended"):
+        if caller in ("nested_session", "nested_ended", "legacy_nested"):
             parents[os.getpid()] = worker_pid
             store.insert_session(conn, "nested", "claude", None, [], "/tmp", worker_pid, 2)
             if caller == "nested_ended":
@@ -49,6 +49,8 @@ def test_task_mutation_checks_dispatcher_process(registered, capsys, option, cal
                                 body="new work", now=3, **flags)
         assert ("dispatcher" in capsys.readouterr().err) == (caller == "legacy")
     else:
+        if caller == "legacy_nested":
+            assert not mailbox.sender_verified(conn, "dispatcher")
         with pytest.raises(ValueError, match=option), conn:
             mailbox.send(conn, kind="handoff", sender="dispatcher", to_type="session", to_value="recipient",
                          body="new work", now=3, **flags)

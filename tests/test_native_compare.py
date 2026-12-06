@@ -390,8 +390,8 @@ def test_mcp_dispatcher_caller_same_as_python(native_dir, tmp_path, identity, re
             unverified = conn.execute("SELECT 1 FROM message_unverified_sender").fetchone()
         expect_send = not reassign or identity in ("current", "legacy")
         assert bool(message) == expect_send
-        assert bool(unverified) == (expect_send and identity != "current")
-        assert ("dispatcher" in result.stderr) == (reassign and identity == "legacy")
+        assert bool(unverified) == (expect_send and identity not in ("current", "legacy"))
+        assert result.stderr.count("프로세스 시작 시각 기록이 없어") == (identity == "legacy")
         saved_id = message[0] if message else ""
         response = result.stdout.replace(saved_id, "<MSG>") if saved_id else result.stdout
         results.append((response, result.stderr))

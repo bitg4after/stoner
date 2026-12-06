@@ -159,7 +159,7 @@ def call(name: str, args: dict) -> str:
             ticket = args.get("ticket")
             reassign = bool(args.get("reassign")) and not routine  # handoff 만 의미 있음 (tasks.on_send)
             lineage = mailbox._ancestors(os.getpid()) if reassign else None
-            verified = mailbox.sender_verified(conn, sender, lineage)
+            verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
                 target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
                 if not target:
