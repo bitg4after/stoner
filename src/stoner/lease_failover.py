@@ -35,7 +35,9 @@ stoner listen 관리 회차(ingress.watch)마다 한 번. 작업 세션이 맡�
 ALIVE_KIND)이 모두 그 시각 전이면 재배정도 후보 알림도 하지 않고 LEGACY_KIND 로 표시만 함 → 할 일표 '정리 필요'
 (cleanup_assignments). 회차마다 다시 판정: 켠 뒤에 넘긴 일은 첫 회차 전에 끝나도 재배정 (PR #181 리뷰 2), 같은 세션이
 돌아와 살아 있는 것이 보이면 표시를 지우고 그 뒤 종료는 재배정 (리뷰 3), 이전 승인 때 실패한 기동은 새 승인이 다시 띄우지
-않음 (리뷰 4). 이 기록이 생기기 전에 승인된 설치는 처음 본 회차를 켠 시각으로 둠. 꺼져 있는 동안은 아무것도 기록하지 않음.
+않음 (리뷰 4). 흔적에는 그 handoff 의 마지막 상태 ack 도 셈 (점검 사이의 수락, 2차 리뷰 3). 이 기록이 생기기 전에 승인된
+설치는 기준이 없어 legacy 판정을 하지 않음 = main 과 같음 (2차 리뷰 4, 다시 승인하면 생김). 재배정 쓰기 트랜잭션 안에서 지금도
+켜져 있고 같은 승인 세대인지 다시 확인 (2차 리뷰 5). 꺼져 있는 동안은 아무것도 기록하지 않음.
 대체 (#265 ②): `stoner send --kind handoff --supersedes <할 일>` (지금 dispatcher 세션 프로세스에서만) 은 쓰기 잠금 안에서
 열린 할 일인지 확인하고 declined('대체됨 → 할 일 #N')로 닫고 배정을 'superseded' 로 끝냄 (tasks.supersede) → 여기서 볼
 열린 배정이 없음. 그 handoff 의 늦은 상태 회신은 대체된 할 일을 다시 열지 않음 (tasks.on_ack). `stoner close` 는 닫은 세션에 열린 배정이 남으면
@@ -141,13 +143,14 @@ class Row:
     told: bool
     legacy: bool = False
     alive_seen: float | None = None  # ALIVE_KIND since
+    acked_at: float | None = None    # 이 배정 handoff 의 마지막 상태 ack (수락 등, 점검 사이의 재개 근거 — 2차 리뷰 3)
 
     def quiet_since_before(self, activated: float) -> bool:
         """이 배정에 켜기(activated) 뒤의 흔적이 없음: 배정·활동·종료 기록·켜진 뒤 생존 관측이 모두 그 전.
         종료 시각을 모르는(프로세스 목록으로만 본) 세션은 마지막 활동으로 셈 — 켜진 뒤 한 번이라도 살아 있는 것을 보면
         ALIVE_KIND 가 남아 그 뒤 종료는 켜기 뒤의 실패가 됨."""
         marks = (self.assigned_at, self.last_seen or 0, self.ended_at or 0, self.alive_seen or 0,
-                 self.intent[2] if self.intent else 0)
+                 self.intent[2] if self.intent else 0, self.acked_at or 0)
         return max(marks) < activated
 
     @property
@@ -158,7 +161,7 @@ class Row:
 _ROWS_SQL = (
     "SELECT a.task_id, a.epoch, a.session_id, a.assigned_at, a.lease_until_active_tick, m.sender, s.agent, s.pid, "
     "s.ended_at, s.last_seen_at, s.continued_in, li.id, li.state, li.created_at, li.updated_at, "
-    "wr.since, wr.attempt_at, wr.tried, wc.ref, wl.ref, wa.since "
+    "wr.since, wr.attempt_at, wr.tried, wc.ref, wl.ref, wa.since, m.state_ack_at "
     "FROM assignment a JOIN task t ON t.id = a.task_id "
     "LEFT JOIN message m ON m.id = COALESCE(a.handoff_id, t.handoff_id) "
     "LEFT JOIN agent_session s ON s.session_id = a.session_id "
@@ -181,7 +184,7 @@ def _rows(conn) -> list[Row]:
             agent, pid, ended, seen = s if s else (None, None, None, None)
         out.append(Row(r[0], r[1], sid, r[3], r[4], r[5], agent, pid, ended, seen,
                        r[11:15] if r[11] else None, r[15:18] if r[15] is not None else None, r[18] is not None,
-                       r[19] is not None, r[20]))
+                       r[19] is not None, r[20], r[21]))
     return out
 
 
@@ -287,16 +290,18 @@ def _cleanup(conn) -> None:
             conn.execute(f"DELETE {sql}", kinds)
 
 
-def _activated_at(conn, now: float) -> float:
-    """켠 시각 (승인 때 기록). 이 기록이 생기기 전에 승인된 설치는 처음 본 회차를 켠 시각으로 남김 (업데이트 직후 옛 배정을
-    살리지 않게)."""
-    raw = store.get_setting(conn, APPROVED_AT, "")
+def _activated_at(conn) -> float | None:
+    """켠 시각 (승인 때 기록). 이 기록이 생기기 전에 승인된 설치는 None → legacy 판정 없음 (main 과 같은 동작, #181 2차
+    리뷰 4: 점검 시각을 경계로 삼으면 업데이트 뒤 넘긴 새 일을 놓침). 다시 승인하면 생김."""
     try:
-        return float(raw)
+        return float(store.get_setting(conn, APPROVED_AT, ""))
     except ValueError:
-        with conn:
-            store.set_setting(conn, APPROVED_AT, repr(now))
-        return now
+        return None
+
+
+def _gate(conn) -> tuple[bool, str]:
+    """(켜짐·승인됨, 승인 세대). 회차 처음과 재배정 쓰기 트랜잭션 안에서 비교 (#181 2차 리뷰 5)."""
+    return enabled(conn), store.get_setting(conn, f"{SETTING}_approval_id", "")
 
 
 def cleanup_assignments(conn: sqlite3.Connection) -> list[dict]:
@@ -402,10 +407,11 @@ def _unchanged(conn, task_id: int, epoch: int, expect: tuple) -> bool:
 
 
 def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, launch, reason: str,
-            log=lambda *_: None, expect: tuple | None = None) -> str | None:
+            log=lambda *_: None, expect: tuple | None = None, generation: str | None = None) -> str | None:
     """확정 실패한 epoch 를 새 세션에 넘기고 띄움. 새 세션 ID, 아무것도 안 했으면 None (그새 epoch 가 바뀜 = 다른 쪽이 이김,
-    판단 뒤 응답·lease 가 바뀜, 이미 intent 가 있음, 띄우기 실패).
-    expect: 판단에 쓴 (세션, last_seen, lease) — reassign 과 같은 쓰기 트랜잭션 안에서 다시 확인 (compare-and-swap)."""
+    판단 뒤 응답·lease 가 바뀜, 이미 intent 가 있음, 띄우기 실패, 그새 failover 가 꺼지거나 다시 승인됨).
+    expect: 판단에 쓴 (세션, last_seen, lease) — reassign 과 같은 쓰기 트랜잭션 안에서 다시 확인 (compare-and-swap).
+    generation: 판단에 쓴 승인 세대 — 같은 트랜잭션 안에서 지금도 켜져 있고 같은 승인인지 다시 확인 (#181 2차 리뷰 5)."""
     from stoner import tabs
     last = assignment.latest(conn, task_id)
     if not last or last[0] != epoch or last[3] is not None:
@@ -417,7 +423,8 @@ def replace(conn: sqlite3.Connection, task_id: int, epoch: int, now: float, *, l
         if expect is not None:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")  # reassign 이 이 트랜잭션을 이어 쓰고 끝에 커밋함
-            if not _unchanged(conn, task_id, epoch, expect):
+            if not _unchanged(conn, task_id, epoch, expect) or (
+                    generation is not None and _gate(conn) != (True, generation)):
                 conn.rollback()
                 return None
         new_epoch, _hid = assignment.reassign(conn, task_id, epoch, new, now)
@@ -496,8 +503,8 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     """한 회차. 한 일 [(할 일, epoch, 결과)]: resume-tried · resumed · reconciling · launched-ok · candidate ·
     reassigned · launch-failed."""
     _cleanup(conn)
-    on = enabled(conn)
-    activated = _activated_at(conn, now) if on else 0.0
+    on, generation = _gate(conn)
+    activated = _activated_at(conn) if on else None
     legacy: list[Row] = []   # 켜기 전에 끝난 배정 (#265 ①·리뷰 4): 재배정·후보 아님
     seen: list[Row] = []     # 켜진 뒤 처음 살아 있는 것을 본 배정 → ALIVE_KIND (그 뒤 종료는 켜기 뒤의 실패, 리뷰 3)
     fresh: list[Row] = []    # 켜기 뒤 흔적이 있는 배정 (전에 legacy 였으면 표시를 지움)
@@ -519,7 +526,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             continue  # 채널 요청 접수·dispatcher 자신의 일은 dispatcher failover 쪽
         if now - max(row.assigned_at, row.last_seen or 0) > STALE_SEC:
             continue
-        old = on and row.quiet_since_before(activated)
+        old = activated is not None and row.quiet_since_before(activated)
         why, failed_at = None, None
         if row.intent and row.intent[1] == "pending":
             if not on:
@@ -576,7 +583,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             continue
         launches += 1
         new = replace(conn, row.task_id, row.epoch, now, launch=launch, reason=why, log=log,
-                      expect=(row.sid, row.last_seen, row.lease_until))
+                      expect=(row.sid, row.last_seen, row.lease_until), generation=generation)
         done.append((row.task_id, row.epoch, "reassigned" if new else "launch-failed"))
     new_marks = [r for r in legacy if not r.legacy]
     cleared = [r for r in fresh if r.legacy]
