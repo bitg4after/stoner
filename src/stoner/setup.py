@@ -128,6 +128,28 @@ _EN = {
         "no terminal tool found to start the dispatcher → set it yourself: stoner config set dispatcher_command '<command>' (docs/spec/ingress-v1.md)",
     "{channel} 채널 메시지 받기 상시 실행: stoner install-listen --channel {channel}":
         "keep receiving {channel} messages: stoner install-listen --channel {channel}",
+    "프리셋 {preset} 미리보기": "Preset {preset} preview",
+    "켜는 코어: {core}": "core turned on: {core}",
+    "hooks: {agent} {path} → {events}": "hooks: {agent} {path} → {events}",
+    "hooks: {agent} 없음 → 건너뜀": "hooks: {agent} not found → skipped",
+    "services: stoner listen (telegram) — 설치는 stoner install-listen --channel telegram":
+        "services: stoner listen (telegram) — install with stoner install-listen --channel telegram",
+    "services: 등록 안 함 — 주기 sync · 정기 report · 미리알림 연동 · watchdog":
+        "services: not registered — periodic sync · report schedule · Reminders sync · watchdog",
+    "prompts: Claude 일상 도구 자동 승인 · cmux 권한 · Codex hook 등록 · Codex sandbox (설치된 것만, 대화형일 때만)":
+        "prompts: Claude routine-tool auto-approve · cmux permissions · Codex hook registration · Codex sandbox "
+        "(only for installed tools, only when interactive)",
+    "optional packages: 설치 안 함 — {deps}": "optional packages: not installed — {deps}",
+    "꺼 두는 확장: {names} (켜기: stoner feature enable <이름>)":
+        "extensions left off: {names} (enable: stoner feature enable <name>)",
+    "지난 setup 이 끝나지 않음 (unfinished: {step}) → 이어서 진행": "previous setup unfinished ({step}) → resuming",
+    "기존 설정을 바꾸기 전 스냅샷: {path}": "snapshot before changing existing settings: {path}",
+    "프리셋: {preset} (기존 예약·연동은 그대로 둠)": "preset: {preset} (existing schedules and integrations left as they are)",
+    "프리셋: {preset}": "preset: {preset}",
+    "텔레그램 승인: 봇 토큰을 키체인 stoner.telegram 에 저장 → stoner install-listen --channel telegram (docs/channels.md)":
+        "Telegram approvals: store the bot token in the Keychain item stoner.telegram → "
+        "stoner install-listen --channel telegram (docs/channels.md)",
+    "확장 보기·켜기: stoner feature": "see or enable extensions: stoner feature",
 }
 t = i18n.translator(_EN)
 
@@ -563,10 +585,39 @@ def _compact_doctor(results: list[Check], integrations: _Integrations) -> int:
     return len(missing)
 
 
+def _preset_preview(preset: str) -> None:
+    """setup --preset 미리보기: 등록할 hook·서비스, 물어볼 것, 선택 패키지, 꺼 둘 확장 (docs/design/l1.md)."""
+    from stoner import features
+    print(f"\n[{t('프리셋 {preset} 미리보기', preset=preset)}]")
+    print("  " + t("켜는 코어: {core}", core=", ".join(features.CORE)))
+    for agent, (path, events, _async) in hooks_install.TARGETS.items():
+        if path.parent.exists():
+            print("  " + t("hooks: {agent} {path} → {events}", agent=agent, path=path, events=", ".join(events)))
+        else:
+            print("  " + t("hooks: {agent} 없음 → 건너뜀", agent=agent))
+    print("  " + t("services: stoner listen (telegram) — 설치는 stoner install-listen --channel telegram"))
+    off = [] if preset == "full" else list(features.FEATURES)
+    if preset == "minimal":
+        print("  " + t("services: 등록 안 함 — 주기 sync · 정기 report · 미리알림 연동 · watchdog"))
+    print("  " + t("prompts: Claude 일상 도구 자동 승인 · cmux 권한 · Codex hook 등록 · Codex sandbox (설치된 것만, 대화형일 때만)"))
+    deps = [d for n in off for d in features.FEATURES[n].optional_deps]
+    if deps:
+        print("  " + t("optional packages: 설치 안 함 — {deps}", deps=", ".join(deps)))
+    if off:
+        print("  " + t("꺼 두는 확장: {names} (켜기: stoner feature enable <이름>)", names=", ".join(off)))
+
+
 def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbox: bool = False,
-          offer_codex_sandbox: bool = True, default_codex_tools: bool = True, default_claude_routine: bool = True, verbose: bool = False) -> None:
-    """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과."""
-    from stoner import lifecycle
+          offer_codex_sandbox: bool = True, default_codex_tools: bool = True, default_claude_routine: bool = True,
+          verbose: bool = False, preset: str | None = None) -> None:
+    """~/.stoner 구조 맞추기 → 작업 폴더 저장 → hook·MCP·스킬·스캐너 등록 → (선택) 주기 sync → 점검. 여러 번 실행해도 같은 결과.
+    preset(minimal|full)을 주면 그 프리셋을 기록하고(기존 설정이 바뀌면 먼저 스냅샷) 단계 진행을 남김 — 중간에 끊기면
+    다음 실행이 멈춘 단계를 알리고 이어서 끝냄. preset 이 없으면 프리셋 설정을 건드리지 않음 (기존 설치 동작 그대로)."""
+    from stoner import features, lifecycle
+
+    def step(name: str) -> None:
+        if preset and not dry_run:
+            features.set_progress(name)
 
     _setup_banner(t("설정 미리보기" if dry_run else "설정"))
     print()
@@ -576,7 +627,13 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
         print(t("데이터 폴더 권한을 사용자 전용으로 좁힘 ({n}개): {path}", n=n, path=store.db_path().parent))
     conn = store.connect()
     saved = store.get_setting(conn, "root", "")
+    if preset:
+        existing = features.has_user_settings(conn)
+        unfinished = store.get_setting(conn, features.PROGRESS_KEY, "")
+        preset_change = features.would_change(conn, preset)
     conn.close()
+    if preset and unfinished:
+        print(t("지난 setup 이 끝나지 않음 (unfinished: {step}) → 이어서 진행", step=unfinished))
     if root:
         path = Path(root).expanduser().resolve()
         if not path.is_dir():
@@ -610,6 +667,19 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
             store.set_setting(conn, "root", str(path))
         conn.close()
     print(t("작업 폴더: {root}", root=path))
+    if preset and dry_run:
+        _preset_preview(preset)
+    elif preset:
+        step("preset")
+        conn = store.connect()
+        try:
+            if existing and preset_change:  # 기존 설치의 설정을 일부러 바꾸기 전에 되돌릴 사본
+                print(t("기존 설정을 바꾸기 전 스냅샷: {path}", path=features.snapshot(conn)))
+            with conn:
+                features.apply_preset(conn, preset)
+        finally:
+            conn.close()
+        print(t("프리셋: {preset} (기존 예약·연동은 그대로 둠)" if existing else "프리셋: {preset}", preset=preset))
     if dry_run and not verbose:
         doctor(root=str(path), compact=True)
         if schedule and sys.platform == "darwin":
@@ -625,34 +695,47 @@ def setup(root: str | None, schedule: bool, dry_run: bool, *, apply_codex_sandbo
     print(f"\n[{t('연동 설정')}]")
     # Rust 바이너리를 먼저 빌드: MCP 등록 명령이 stoner-mcp 유무로 달라짐
     from stoner import scanner
+    step("scanner")
     scanner.install(ask_rust=True, dry_run=dry_run)
+    step("hooks")
     hooks_install.install(dry_run, confirm_codex=True, default_claude_routine=default_claude_routine)
     hooks_install.install_cmux_permissions(dry_run, install._ask)
+    step("mcp")
     install.install_mcp(dry_run, codex_approve=False, confirm_codex=True, default_codex_tools=default_codex_tools)
+    step("skill")
     install.install_skill(dry_run, confirm_codex=True)
     if sandbox_roots is not None and offer_codex_sandbox:
         codex_sandbox.offer(sandbox_roots, dry_run=dry_run,
                             approve=True if apply_codex_sandbox else None)
-    if not schedule and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
+    minimal = preset == "minimal"
+    if not schedule and not minimal and sys.platform == "darwin" and not install.PLIST.exists() and not dry_run:
         schedule = install._ask(t("10분마다 stoner sync 를 등록할까? (PR 머지·Jira 상태 변경이 자동 반영됨, 나중에 stoner uninstall 로 해제)"))
     if schedule:
         install.install_schedule(600, dry_run)
+    step("ingress")
     ingress_notes = setup_ingress(dry_run, sys.stdin.isatty())
     print(f"\n[{t('환경 점검')}]")
+    step("doctor")
     doctor(root=str(path))
+    if preset and not dry_run:
+        features.set_progress(None)
     print()
     print(f"[{t('다음 단계')}]")
     if dry_run:
         print("  - " + t("연동을 설정하려면 같은 명령에서 --dry-run 을 빼고 실행"))
     else:
         print("  - " + t("이미 떠 있는 에이전트 세션은 다시 시작해야 hook·MCP 가 붙음"))
-    print("  - " + t("처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄"))
+    if minimal:
+        print("  - " + t("텔레그램 승인: 봇 토큰을 키체인 stoner.telegram 에 저장 → stoner install-listen --channel telegram (docs/channels.md)"))
+        print("  - " + t("확장 보기·켜기: stoner feature"))
+    else:
+        print("  - " + t("처음이면 stoner tutorial — 에이전트와 함께 sync·top·report·clean 을 따라 해 봄"))
     if codex_installed and not _codex_hooks_enabled():
         print("  - " + t("Codex 를 쓰면 ~/.codex/config.toml 의 [features] 에 hooks = true 추가 후 Codex 에서 stoner hook 신뢰 필요"))
     conn = store.connect()
     jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
     conn.close()
-    if not jira_url:
+    if not jira_url and not minimal:
         print("  - " + t("Jira 주소 설정: stoner config set jira_url https://<site>.atlassian.net/browse/"))
     for note in ingress_notes:
         print("  - " + note)

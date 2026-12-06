@@ -1010,6 +1010,9 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
 
 def flush_net(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> None:
     """agentnet (docs/spec/agentnet-v0-draft.md): 체인에서 받기·보류 알림·net: 주소 게시. 설정·의존성이 없으면 아무것도 안 함."""
+    from stoner import features
+    if not features.is_enabled(conn, "agentnet"):  # 꺼진 확장은 불러오지도 않음 (listen 회차를 늦추지 않게)
+        return
     from stoner.agentnet import available, inbox
     if not inbox.configured(conn) or not available():
         return

@@ -125,6 +125,18 @@ stoner update --source ~/stoner                                   # or use a che
 - Roll back: `sh <old source>/install.sh` (the old path is printed and kept in the `previous_source` setting)
 - If you had set a custom `dispatcher_command`, switch it to a preset (`stoner config set dispatcher_command preset:<tool>`); managed sessions need a built-in launch template
 
+## Minimal preset (core only)
+
+`stoner setup --preset minimal` turns on only the core: the work ledger (tasks, sessions, worktrees), the mailbox (handoff, delivery, ACK) and permission approvals, answered with buttons in your verified Telegram chat. Extensions stay off: `report`, `goals`, `clean`, `search`, `agentnet`, `practice` (including `tutorial`).
+
+- Hooks for the agents it finds, the MCP server and the skill are registered as usual. It does not ask to schedule the periodic sync, does not open the production-branch review, and installs no optional packages.
+- Preview first: `stoner setup --preset minimal --dry-run` lists the hooks, services, prompts and optional packages involved.
+- Telegram: store the bot token in the Keychain item `stoner.telegram`, then `stoner install-listen --channel telegram` ([channels](channels.md)). A dedicated run-approval chat (`run_chat`) is a separate, later step; a button in the default chat can never approve a registered run.
+- Calling an extension that is off prints one line and exits with status 2, for example `the 'report' extension is off — enable it: stoner feature enable report`. MCP tools of an extension that is off (`report`, `goal`, `search`) answer with the same line.
+- `stoner feature` lists the extensions; `stoner feature enable <name>` / `disable <name>` toggles one. Turning an extension off keeps its records. `stoner setup --preset full` turns everything back on.
+- Existing installs: running `stoner setup` without `--preset` changes nothing about features or schedules. Choosing a preset on an install that already has settings first saves a settings snapshot (`data/backups/settings/settings-<time>.json`, readable only by you) and leaves existing schedules and integrations as they are.
+- If setup stops halfway, the next `stoner setup --preset …` names the unfinished step and finishes it.
+
 ## Changing things later
 
 - Work folder: `stoner setup --root <folder>`

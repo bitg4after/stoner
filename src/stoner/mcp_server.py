@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from stoner import adapters, agents, engine_capabilities, mailbox, remote, report, shared, store, tags
+from stoner import adapters, agents, engine_capabilities, features, mailbox, remote, report, shared, store, tags
 
 PROTOCOL_VERSION = "2025-06-18"
 ROOT = store.work_root()
@@ -98,6 +98,7 @@ def call(name: str, args: dict) -> str:
         routine = name == "routine"
         if routine:
             name, args = _routine_operation(conn, args)
+        features.gate_tool(conn, name)  # 꺼진 확장 도구: 켜는 법 한 줄을 도구 오류로 돌려줌
         if name == "status":
             from stoner import memo, tasks
             if args.get("ticket"):
@@ -325,6 +326,8 @@ def handle(req: dict) -> dict | None:
             text, is_error = call(name, params.get("arguments") or {}), False
         except KeyError as e:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": t("mcp.unknown", e=e)}}
+        except features.Disabled as e:  # 꺼진 확장: 사건이 아니라 안내
+            text, is_error = str(e), True
         except Exception as e:  # 도구 실패는 결과로 돌려줌
             incident.record_exc(f"mcp:{name}")
             text, is_error = t("mcp.error", e=e), True
