@@ -19,31 +19,6 @@ stoner setup
 
 Linux나 Git checkout 설치: [다른 설치 방법](#다른-설치-방법).
 
-## 작업 하나의 처음과 끝
-
-가짜 티켓 `DEMO-42`가 "누가 맡았나"에서 "끝남"까지 가는 흐름:
-
-```bash
-# 1. status: DEMO-42를 어느 세션·worktree가 맡았는지, PR 상태는 어떤지
-stoner status DEMO-42
-
-# 2. handoff: 그 티켓에서 일하는 세션에 작업 넘기기
-stoner send "로그인 타임아웃 고치고 초안 PR 열기" --to ticket:DEMO-42 --kind handoff
-
-# 3. 따라가기: 배달·확인·완료·답장
-stoner log --msg <id>
-```
-
-비슷해 보이지만 뜻이 다른 세 가지:
-
-| 보이는 것 | 뜻 |
-|---|---|
-| handoff **확인됨** (`accepted`) | 받는 세션이 일을 맡았습니다. 아직 작업이 끝난 것은 아닙니다 |
-| PR **열림** | 리뷰할 코드가 있습니다. 머지되지 않았고 작업이 끝난 것도 아닙니다 |
-| handoff **완료** (`completed`) | 받는 세션이 작업을 마쳤다고 알리고 결과를 답했습니다 (못 했으면 `failed`, 안 맡으면 `declined`) |
-
-**4. 휴대폰에서 결정.** Claude Code 세션이 권한 확인 창이나 질문에서 멈추면 그 내용이 버튼과 함께 Telegram이나 Slack으로 오고, 누른 버튼이 답이 됩니다. Codex 작업 세션은 상태 알림을 보내고, 답은 Codex 자체 확인 창에서 합니다. 채널을 설정하고 `stoner listen`을 켜 두어야 합니다: [채널과 dispatcher](docs/channels.ko.md).
-
 ## 왜 만들었나
 
 Claude Code 와 Codex 세션 여러 개로 티켓 여러 개를 동시에 진행하다 보니, 일은 빨라졌는데 그 일을 관리하는 것이 오히려 어려워졌음.

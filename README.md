@@ -19,31 +19,6 @@ stoner setup
 
 Linux, or installing from a Git checkout: [Other install paths](#other-install-paths).
 
-## One task, start to finish
-
-A fictional ticket, `DEMO-42`, from "who has it" to "done":
-
-```bash
-# 1. Status: which session and worktree own DEMO-42, and its PR state
-stoner status DEMO-42
-
-# 2. Handoff: give the work to the session on that ticket
-stoner send "Fix the login timeout and open a draft PR" --to ticket:DEMO-42 --kind handoff
-
-# 3. Follow it: delivery, acknowledgement, completion and the reply
-stoner log --msg <id>
-```
-
-Three things that look alike but mean different things:
-
-| You see | What it means |
-|---|---|
-| Handoff **acknowledged** (`accepted`) | The receiving session took the handoff. The work has not been done yet |
-| PR **open** | There is code to review. It is not merged, and the task is not finished |
-| Handoff **completed** | The receiving session reported the work done and replied with the result (`failed` or `declined` if not) |
-
-**4. Decision on your phone.** When a Claude Code session stops at a permission prompt or a question, the prompt reaches your Telegram or Slack with buttons, and your press is the answer. Codex workers send a status notice; you answer in Codex’s own prompt. This needs `stoner listen` with a configured channel: [channels and the dispatcher](docs/channels.md).
-
 ## Why
 
 Running several Claude Code and Codex sessions on several tickets at once made the work faster, but keeping track of that work got harder.
