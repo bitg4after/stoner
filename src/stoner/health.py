@@ -1,14 +1,16 @@
 """M6 `stoner health`: handoff·approval·run·wake·guard health for one local-calendar week (docs/design/m6.md).
 
-Observations are small versioned `event_log` rows (`health.v1.<kind>`) holding only identifiers, timestamps, outcome and
-adapter — never message bodies, command text or approval codes. Writing one never blocks the action it describes.
+Observations are small versioned `event_log` rows (`health.v1.<kind>`) holding only identifiers, timestamps and fixed metric
+fields — never message bodies, command text or approval codes. Writing one never blocks the action it describes.
 Readers deduplicate by the payload `id` because mixed-version producers can replay the same observation.
 The CLI and the weekly report share `build` and the window from `digest.period`."""
 import json
 import sqlite3
 import statistics
 import time
+from collections import Counter, defaultdict
 from datetime import date, datetime
+from uuid import uuid4
 
 from stoner import i18n
 
@@ -36,7 +38,9 @@ _EN = {
     "승인 {src:<9} 결정 {d} · 열림 {n}{oldest}": "approval {src:<9} decision {d} · open {n}{oldest}",
     " (가장 오래 {s})": " (oldest {s})",
     "담당 변경  {n}{cov}": "reassign  {n}{cov}",
-    "깨우기    실패 {f}{cov}": "wake      failed {f}{cov}",
+    "깨우기    실패 {f} · 보류 {n}{cov}": "wake      failed {f} · deferred {n}{cov}",
+    "  실패 분해  {counts}": "  failures  {counts}",
+    "사유 미기록": "reason unrecorded",
     "guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}":
         "guard     prompts {p} · false-positive labels {fp} (labeling command is a follow-up){cov}",
     "지난 배정  거부 {s} · 만료 {e} · 보류 회신 {h}{cov}": "stale     refused {s} · expired {e} · held replies {h}{cov}",
@@ -69,6 +73,15 @@ def observe(conn: sqlite3.Connection, kind: str, payload: dict, now: float, sour
         except sqlite3.Error:
             pass
         return False
+
+
+def record_wake(conn, session: str, engine: str, transport: list[str], outcome: str, reason: str | None,
+                now: float, *, source: str, event_id: str | None = None) -> None:
+    """A transport result. Queue acceptance and prompt submission alone do not prove message pickup."""
+    observe(conn, WAKE_ATTEMPT, {
+        "id": event_id or uuid4().hex, "session": session, "adapter": engine, "engine": engine,
+        "transport": transport, "outcome": outcome, "reason": reason,
+    }, now, source=source)
 
 
 def mark_started(conn: sqlite3.Connection, now: float) -> None:
@@ -177,9 +190,22 @@ def _approvals(conn, start: float, end: float, now: float) -> dict:
 
 
 def _wake(conn, start: float, end: float) -> dict:
-    attempts = _observations(conn, WAKE_ATTEMPT, start, end)
-    failed = sum(1 for _, p in attempts.values() if p.get("outcome") == "failed")
-    return {"attempts": len(attempts), "failed": failed, "failure_rate": _rate(failed, len(attempts)),
+    events = _observations(conn, WAKE_ATTEMPT, start, end)
+    failed_by_engine = defaultdict(Counter)
+    deferred = failed = 0
+    for _, payload in events.values():
+        if payload.get("outcome") == "deferred":
+            deferred += 1
+        elif payload.get("outcome") == "failed":
+            failed += 1
+            engine = payload.get("engine") or payload.get("adapter")
+            if engine not in ("claude", "codex", "gemini"):
+                engine = "unknown"
+            reason = payload.get("reason")
+            failed_by_engine[engine][reason if isinstance(reason, str) and reason else "unrecorded"] += 1
+    attempts = len(events) - deferred
+    return {"attempts": attempts, "failed": failed, "deferred": deferred, "failure_rate": _rate(failed, attempts),
+            "failed_by_engine": {engine: dict(counts) for engine, counts in sorted(failed_by_engine.items())},
             **_coverage(conn, "wake", start, end)}
 
 
@@ -253,7 +279,12 @@ def render_text(data: dict) -> str:
                        n=str(ap["open_count"]), oldest=oldest))
     lines.append(t("담당 변경  {n}{cov}", n=str(data["reassignments"]["count"]), cov=_cov(data["reassignments"])))
     w = data["wake"]
-    lines.append(t("깨우기    실패 {f}{cov}", f=_frac(w["failed"], w["attempts"]), cov=_cov(w)))
+    lines.append(t("깨우기    실패 {f} · 보류 {n}{cov}", f=_frac(w["failed"], w["attempts"]),
+                   n=str(w["deferred"]), cov=_cov(w)))
+    failures = [f"{engine} {t('사유 미기록') if reason == 'unrecorded' else reason} {count}"
+                for engine, counts in w["failed_by_engine"].items() for reason, count in sorted(counts.items())]
+    if failures:
+        lines.append(t("  실패 분해  {counts}", counts=" · ".join(failures)))
     g = data["guard"]
     lines.append(t("guard     확인창 {p} · 오탐 표시 {fp} (표시 명령은 후속){cov}", p=str(g["prompts"]), fp=str(g["false_positives"]),
                    cov=_cov(g)))

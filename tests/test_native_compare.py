@@ -673,6 +673,11 @@ def w_user(conn, ext_id, text, forwarded=0, author="U1", to_value="x1"):
 WAIT = {
     "메시지 없음 → 0": dict(),
     "handoff → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa11"))),
+    "health write failure → 2": dict(setup=lambda c: (
+        w_base(c), w_msg(c, "aa11"),
+        c.execute("CREATE TRIGGER reject_wake BEFORE INSERT ON event_log "
+                  "WHEN NEW.kind = 'health.v1.wake_attempt' BEGIN SELECT RAISE(ABORT, 'fixture'); END")),
+        health_unavailable=True),
     "wake event → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa12", kind="event", priority="wake"))),
     "reply → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa13", kind="reply", state="open"))),
     "일반 event → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "aa14", kind="event"))),
@@ -753,7 +758,12 @@ def run_wait(cmd, tmp: Path, scen: dict) -> dict:
         threading.Thread(target=later).start()
     out, err = p.communicate(scen.get("stdin", json.dumps({"session_id": "c1"})), timeout=60)
     d = dump(db, tmp)
-    return {"rc": p.returncode, "stdout": out, "stderr": err.replace(str(tmp), "<TMP>"),
+    wake = []
+    if db.exists() and d.get("user_version") == store.SCHEMA_VERSION:
+        with sqlite3.connect(db) as conn:
+            wake = [json.loads(payload) for (payload,) in conn.execute(
+                "SELECT payload FROM event_log WHERE kind = 'health.v1.wake_attempt'")]
+    return {"rc": p.returncode, "stdout": out, "stderr": err.replace(str(tmp), "<TMP>"), "wake": wake,
             "db": {k: d.get(k) for k in ("user_version", "delivery", "session")}}
 
 
@@ -765,6 +775,14 @@ def test_hook_wait_same_as_python(name, native_dir, tmp_path):
     py = run_wait(py_cmd, tmp_path / "py", scen)
     rs = run_wait([str(native_dir / "stoner-wait")], tmp_path / "rs", scen)
     assert py == rs
+    if py["db"]["delivery"] and py["rc"] == 2 and not scen.get("health_unavailable"):
+        event, = py["wake"]
+        assert event == {
+            "id": event["id"], "session": "c1", "adapter": "claude", "engine": "claude",
+            "outcome": "delivered", "transport": ["claude-rewake"], "reason": None,
+        }
+    else:
+        assert py["wake"] == []
 
 
 def test_mcp_binds_reserved_codex_launch_like_python(native_dir, tmp_path):

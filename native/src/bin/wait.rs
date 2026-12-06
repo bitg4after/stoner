@@ -105,6 +105,19 @@ fn poll_mail(
             let out = mailbox::render(&tx, &pending, text::is_en(Some(conn)))?;
             tx.commit()?;
             eprintln!("{out}");
+            // Best-effort observation after delivery is committed, as in adapters.wait_and_wake.
+            let kind = "health.v1.wake_attempt";
+            let id = format!("claude-rewake:{session_id}:{}", pending[0].id);
+            let payload = serde_json::json!({
+                "id": id, "session": session_id, "adapter": "claude", "engine": "claude",
+                "transport": ["claude-rewake"], "outcome": "delivered", "reason": null,
+            });
+            let _ = conn.execute(
+                "INSERT INTO event_log (ts, kind, summary, payload, source)
+                 SELECT ?1, ?2, ?2, ?3, 'wait' WHERE NOT EXISTS
+                 (SELECT 1 FROM event_log WHERE kind = ?2 AND ts >= ?4 AND json_extract(payload, '$.id') = ?5)",
+                params![now, kind, payload.to_string(), now - 7.0 * 86400.0, id],
+            );
             return Ok(2);
         }
         std::thread::sleep(Duration::from_secs_f64(poll));
