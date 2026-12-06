@@ -9,11 +9,12 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from typing import TypedDict
 
 from eth_abi import decode, encode
 from eth_abi.exceptions import DecodingError
 from eth_account import Account
-from eth_utils import keccak, to_checksum_address
+from eth_utils import is_address, keccak, to_checksum_address
 
 from stoner.agentnet import EVM_HASH, NetError
 
@@ -22,6 +23,18 @@ POSTED_TOPIC = "0x" + keccak(text="Posted(bytes32,uint256,bytes32,bytes32,bytes,
 GWEI = 10 ** 9
 UNIT = 10 ** 18  # 네이티브 토큰 1개 (BFC·ETH 모두 소수 18자리)
 GAS_ORACLE = "0x420000000000000000000000000000000000000F"  # OP Stack(Base) L1 수수료 계산 predeploy
+
+
+class CanonicalBlock(TypedDict):
+    blockHash: str
+    requireCanonical: bool
+
+
+def _decode_rpc(types: list[str], data: bytes) -> tuple:
+    try:
+        return decode(types, data)
+    except (DecodingError, ValueError) as e:
+        raise NetError("RPC eth_call: 컨트랙트 응답 형식 오류") from e
 
 
 class GasTooHigh(NetError):
@@ -87,6 +100,12 @@ class Posted:
 
 
 @dataclass(frozen=True)
+class UnreadablePosted:
+    block: int | None
+    block_hash: str | None
+
+
+@dataclass(frozen=True)
 class NonceCandidate:
     tx: str
     block: int
@@ -109,6 +128,8 @@ class Rpc:
                 out = json.load(r)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise NetError(f"RPC {method}: {e}")
+        if not isinstance(out, dict):
+            raise NetError(f"RPC {method}: JSON-RPC 응답 형식 오류")
         if out.get("error"):
             err = out["error"]
             if "revert" in str(err.get("message", "")).lower() or err.get("data"):
@@ -146,8 +167,14 @@ class Rpc:
     def balance(self, addr: str) -> int:
         return int(self.call("eth_getBalance", [addr, "latest"]), 16)
 
-    def eth_call(self, to: str, data: bytes, block: str = "latest") -> bytes:
-        return bytes.fromhex(self.call("eth_call", [{"to": to, "data": "0x" + data.hex()}, block])[2:])
+    def eth_call(self, to: str, data: bytes, block: str | CanonicalBlock = "latest") -> bytes:
+        out = self.call("eth_call", [{"to": to, "data": "0x" + data.hex()}, block])
+        if not isinstance(out, str) or not out.startswith("0x"):
+            raise NetError("RPC eth_call: 16진수 응답 없음")
+        try:
+            return bytes.fromhex(out[2:])
+        except ValueError as e:
+            raise NetError("RPC eth_call: 잘못된 16진수 응답") from e
 
     def logs(self, address: str, topics: list, from_block: int, to_block: int) -> list[dict]:
         logs = self.call("eth_getLogs", [{"address": address, "topics": topics,
@@ -275,9 +302,9 @@ class Registry:
     def __init__(self, rpc: Rpc, address: str):
         self.rpc, self.address = rpc, to_checksum_address(address)
 
-    def keys_of(self, agent_id: int, block: str = "latest") -> tuple[bytes, bytes]:
+    def keys_of(self, agent_id: int, block: str | CanonicalBlock = "latest") -> tuple[bytes, bytes]:
         out = self.rpc.eth_call(self.address, sel("keysOf(uint256)") + encode(["uint256"], [agent_id]), block)
-        sig, enc = decode(["bytes32", "bytes32"], out)
+        sig, enc = _decode_rpc(["bytes32", "bytes32"], out)
         return sig, enc
 
     def token_uri(self, agent_id: int) -> str:
@@ -315,9 +342,9 @@ class Erc8004Registry(Registry):
         super().__init__(rpc, identity)
         self.adapter = to_checksum_address(adapter)
 
-    def keys_of(self, agent_id: int, block: str = "latest") -> tuple[bytes, bytes]:
+    def keys_of(self, agent_id: int, block: str | CanonicalBlock = "latest") -> tuple[bytes, bytes]:
         out = self.rpc.eth_call(self.adapter, sel("keysOf(uint256)") + encode(["uint256"], [agent_id]), block)
-        sig, enc = decode(["bytes32", "bytes32"], out)
+        sig, enc = _decode_rpc(["bytes32", "bytes32"], out)
         return sig, enc
 
     def register(self, key: bytes, uri: str, sig_pub: bytes, enc_pub: bytes, operator: str | None,
@@ -364,33 +391,47 @@ class Mailbox:
         return self.rpc.send_tx(key, self.address, self.post_data(tag, from_agent, msg_id, ciphertext, ptr), fee,
                                 max_fee_wei, **kw)
 
-    def posted(self, tag: bytes | list[bytes], from_block: int, to_block: int) -> list[Posted]:
-        """tag 여럿이면 OR (공개 태그 + 스텔스 태그들)."""
+    def posted(self, tag: bytes | list[bytes], from_block: int, to_block: int,
+               *, unreadable: list[UnreadablePosted] | None = None) -> list[Posted]:
+        """조회 범위와 일치하는 로그와 손상된 후보의 블록 정보를 보고."""
         tags = [tag] if isinstance(tag, bytes) else tag
         topic = "0x" + tags[0].hex() if len(tags) == 1 else ["0x" + x.hex() for x in tags]
         out = []
         want = {"0x" + x.hex() for x in tags}
         for log in self.rpc.logs(self.address, [POSTED_TOPIC, topic], from_block, to_block):
-            if not isinstance(log, dict) or log.get("removed"):
-                continue
-            # 주소·이벤트·받는 태그·블록 범위를 다시 대조.
-            topics = log.get("topics")
-            if (str(log.get("address", "")).lower() != self.address.lower() or not isinstance(topics, list)
-                    or len(topics) != 4 or not all(isinstance(t, str) and EVM_HASH.fullmatch(t) for t in topics)
-                    or topics[0].lower() != POSTED_TOPIC or topics[1].lower() not in want):
-                continue
+            block = block_hint = None
             try:
-                block, index = int(log["blockNumber"], 16), int(log["logIndex"], 16)
-                block_hash, tx = log["blockHash"], log["transactionHash"]
-                data = log["data"]
-                if (not from_block <= block <= to_block or index < 0 or not EVM_HASH.fullmatch(block_hash)
-                        or not EVM_HASH.fullmatch(tx) or not data.startswith("0x")):
+                address = log.get("address")
+                topics = log.get("topics")
+                removed = log.get("removed", False)
+                valid_address = isinstance(address, str) and is_address(address)
+                if removed is True or (valid_address and address.lower() != self.address.lower()):
                     continue
+                if isinstance(topics, list):
+                    # 포맷이 올바르고 다른 이벤트·태그로 판명된 로그만 확실히 범위 밖.
+                    if any(isinstance(value, str) and EVM_HASH.fullmatch(value) and value.lower() not in allowed
+                           for value, allowed in zip(topics, ({POSTED_TOPIC}, want))):
+                        continue
+                number = int(log["blockNumber"], 16)
+                if not from_block <= number <= to_block:
+                    raise ValueError
+                block = number
+                block_hash = log.get("blockHash")
+                if isinstance(block_hash, str) and EVM_HASH.fullmatch(block_hash):
+                    block_hint = block_hash.lower()
+                if (removed is not False or not valid_address or not isinstance(topics, list) or len(topics) != 4
+                        or not all(isinstance(t, str) and EVM_HASH.fullmatch(t) for t in topics)):
+                    raise ValueError
+                index = int(log["logIndex"], 16)
+                tx, data = log["transactionHash"], log["data"]
+                if index < 0 or block_hint is None or not EVM_HASH.fullmatch(tx) or not data.startswith("0x"):
+                    raise ValueError
                 body_hash, inline, ptr = decode(["bytes32", "bytes", "string"], bytes.fromhex(data[2:]))
                 out.append(Posted(block, tx.lower(), index, bytes.fromhex(topics[1][2:]), int(topics[2], 16),
-                                  bytes.fromhex(topics[3][2:]), body_hash, inline, ptr, block_hash.lower()))
+                                  bytes.fromhex(topics[3][2:]), body_hash, inline, ptr, block_hint))
             except (AttributeError, DecodingError, KeyError, TypeError, ValueError):
-                continue  # 한 로그의 형식 오류가 나머지 로그를 막지 않게 함
+                if unreadable is not None:
+                    unreadable.append(UnreadablePosted(block, block_hint))
         return out
 
 
@@ -425,19 +466,20 @@ class Escrow:
     def __init__(self, rpc: Rpc, address: str):
         self.rpc, self.address = rpc, to_checksum_address(address)
 
-    def can_post(self, agent_id: int, who: str, block: str = "latest") -> bool:
+    def can_post(self, agent_id: int, who: str, block: str | CanonicalBlock = "latest") -> bool:
         """에스크로가 쓰는 레지스트리(또는 ERC-8004 어댑터)에서 who 가 그 에이전트의 owner·operator 인가."""
-        reg = decode(["address"], self.rpc.eth_call(self.address, sel("registry()")))[0]
+        reg = _decode_rpc(["address"], self.rpc.eth_call(self.address, sel("registry()"), block))[0]
         out = self.rpc.eth_call(reg, sel("canPost(uint256,address)") + encode(["uint256", "address"],
                                                                               [agent_id, to_checksum_address(who)]), block)
-        return bool(decode(["bool"], out)[0])
+        return bool(_decode_rpc(["bool"], out)[0])
 
-    def stamp_of(self, agent_id: int) -> int:
-        return decode(["uint256"], self.rpc.eth_call(self.address, sel("stampOf(uint256)") + encode(["uint256"], [agent_id])))[0]
+    def stamp_of(self, agent_id: int, block: str | CanonicalBlock = "latest") -> int:
+        out = self.rpc.eth_call(self.address, sel("stampOf(uint256)") + encode(["uint256"], [agent_id]), block)
+        return _decode_rpc(["uint256"], out)[0]
 
-    def deposit_of(self, msg_id: bytes, block: str = "latest") -> tuple[str, int, int]:
+    def deposit_of(self, msg_id: bytes, block: str | CanonicalBlock = "latest") -> tuple[str, int, int]:
         out = self.rpc.eth_call(self.address, sel("deposits(bytes32)") + encode(["bytes32"], [msg_id]), block)
-        sender, amount, to_agent, _ = decode(["address", "uint96", "uint256", "uint64"], out)
+        sender, amount, to_agent, _ = _decode_rpc(["address", "uint96", "uint256", "uint64"], out)
         return sender, amount, to_agent
 
     def set_stamp(self, key: bytes, agent_id: int, amount: int, max_fee_wei: int) -> dict:

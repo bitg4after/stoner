@@ -50,8 +50,9 @@ CONF_KEYS = {"net_symbol", "net_max_fee_gwei", "net_daily_spend_max", "net_walle
              "net_confirm_stall_sec", "net_start_block", "net_registry_kind", "net_adapter", "net_log_chunk",
              "net_rpc_backup", "net_poll_sec", "net_attach_max_kb"}
 # 배포(체인·레지스트리·우편함)에 묶인 상태 — 배포가 바뀌면 지움. 키·차단 목록·선택 기능 on/off 는 남김
-DEPLOYMENT_KEYS = ("net_agent_id", "net_cursor", "net_start_block", "net_registry_kind", "net_adapter",
-                   "net_rpc_backup", "net_vault", "net_escrow", "net_log_chunk", "net_polled_at")
+DEPLOYMENT_KEYS = ("net_agent_id", "net_cursor", "net_cursor_hash", "net_receive_quarantine", "net_start_block",
+                   "net_registry_kind", "net_adapter", "net_rpc_backup", "net_vault", "net_escrow", "net_log_chunk",
+                   "net_polled_at")
 # 지출 장부·우표 대기열·영수증 기록은 지우지 않고 배포별 키(inbox.dkey)로 따로 둠
 
 
@@ -462,24 +463,25 @@ def process(conn, ctx: Ctx, ev: ch_.Posted, now: float) -> str:
     # 받는 사람 지정 우표: 내 앞으로 맡겨진 우표는 상대가 누구든 확인 (아는 상대 것은 바로 돌려주고, 처음 보는 상대는 필수).
     # 우표는 봉투 id 로 맡겨지므로 '맡긴 주소가 게시 블록 기준으로 보낸 에이전트의 owner·operator 인가'까지 봄
     # — 남이 같은 봉투 id 를 써서 다른 사람의 우표에 올라타거나 그 우표를 거절로 가져가지 못하게
+    if ev.ts <= 0 or not EVM_HASH.fullmatch(ev.block_hash):
+        raise NetError(f"게시 블록을 확인할 수 없음: {ev.block}")
+    block = ch_.CanonicalBlock(blockHash=ev.block_hash, requireCanonical=True)
     esc = setting(conn, "net_escrow")
     stamp_state = None
     if esc:
         escrow = ch_.Escrow(ctx.rpc, esc)
-        need = escrow.stamp_of(ctx.agent_id)
-        depositor, paid, to_agent = escrow.deposit_of(ev.id, hex(ev.block))
-        own = paid > 0 and to_agent == ctx.agent_id and escrow.can_post(ev.from_agent, depositor, hex(ev.block))
+        need = escrow.stamp_of(ctx.agent_id, block)
+        depositor, paid, to_agent = escrow.deposit_of(ev.id, block)
+        own = paid > 0 and to_agent == ctx.agent_id and escrow.can_post(ev.from_agent, depositor, block)
         known = sender in contacts(conn)
         if need and not known and not (own and paid >= need):
             return reject("우표 없음·부족")
         if own:
             stamp_state = "refund" if known else "held"
     # RPC 실패는 거부로 남기지 않고 올려 보냄 → 커서가 안 넘어가 다음 회차에 다시 처리
-    sig_pub, _ = ctx.registry.keys_of(ev.from_agent, hex(ev.block))  # 게시 블록 기준 키 (그 뒤 교체·폐기와 무관)
+    sig_pub, _ = ctx.registry.keys_of(ev.from_agent, block)  # 게시 블록 기준 키 (그 뒤 교체·폐기와 무관)
     if sig_pub == b"\0" * 32:
         return reject("보낸 에이전트 키가 폐기됨")
-    if ev.ts <= 0:
-        raise NetError(f"게시 블록 시각을 확인할 수 없음: {ev.block}")
     try:
         seal.verify(env, sig_pub, now, block_ts=ev.ts)
     except NetError as e:
@@ -553,7 +555,8 @@ def send_tag(conn, ctx: Ctx, to: str, enc_pub: bytes, now: float) -> bytes:
     return ch_.to_tag(chain_id, reg, agent_id)
 
 
-def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list, log=print) -> list:
+def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list[ch_.Posted],
+                 unreadable: list[ch_.UnreadablePosted], log) -> list[ch_.Posted]:
     """보조 RPC 에서도 같은 구간을 읽어 합침. 서명·bodyHash 를 검증하므로 합집합이 안전. 보조가 더 많이 주면 알림용으로 기록."""
     urls = [u.strip() for u in setting(conn, "net_rpc_backup").split(",") if u.strip()]
     if not urls:
@@ -562,7 +565,7 @@ def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list, log=print
     out = list(events)
     for url in urls:
         try:
-            extra = ch_.Mailbox(ch_.Rpc(url), ctx.mailbox.address).posted(tags, lo, hi)
+            extra = ch_.Mailbox(ch_.Rpc(url), ctx.mailbox.address).posted(tags, lo, hi, unreadable=unreadable)
         except Exception as e:  # 보조 RPC 의 실패·깨진 로그는 받기를 멈추지 않음
             log(f"agentnet 보조 RPC 실패 ({url}): {e}")
             continue
@@ -628,15 +631,34 @@ def _posted_header(rpc: ch_.Rpc, block: int) -> tuple[str, int]:
     try:
         timestamp = int(raw["timestamp"], 16)
         block_hash = raw["hash"]
-        if int(raw["number"], 16) != block or timestamp <= 0 or not EVM_HASH.fullmatch(block_hash):
+        if int(raw["number"], 16) != block or timestamp < 0 or not EVM_HASH.fullmatch(block_hash):
             raise ValueError
     except (KeyError, TypeError, ValueError) as e:
         raise NetError(f"게시 블록 헤더를 확인할 수 없음: {block}") from e
     return block_hash.lower(), timestamp
 
 
+def _log_gap(rpc: ch_.Rpc, start: int, unreadable: list[ch_.UnreadablePosted],
+             headers: dict[int, tuple[str, int]]) -> int | None:
+    """손상 로그의 높이를 확인할 수 없으면 조회 구간 전체를 다시 읽음."""
+    gap = None
+    for issue in unreadable:
+        if issue.block is None or issue.block_hash is None:
+            return start
+        block = issue.block
+        try:
+            if block not in headers:
+                headers[block] = _posted_header(rpc, block)
+        except NetError:
+            return start
+        if headers[block][0] != issue.block_hash:
+            return start
+        gap = block if gap is None else min(gap, block)
+    return gap
+
+
 def receive(conn, ctx: Ctx, now: float, log=print) -> int:
-    """확정된 블록까지의 Posted 를 처리. 새로 보류할 메시지 수. 커서는 확정 블록 번호만 저장."""
+    """확정된 블록까지의 Posted 를 처리. 새로 보류할 메시지 수. 커서는 연속 검증한 블록의 번호와 해시를 저장."""
     tag = setting(conn, "net_confirm_tag")
     _, latest_ts = ctx.rpc.block("latest")
     final, final_ts = ctx.rpc.block(tag)
@@ -649,6 +671,10 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
     cursor = int(store.get_setting(conn, "net_cursor", "-1"))
     if cursor < 0:
         cursor = int(store.get_setting(conn, "net_start_block", str(final))) - 1
+    elif saved_hash := store.get_setting(conn, "net_cursor_hash", ""):
+        if _posted_header(ctx.rpc, cursor)[0] != saved_hash:
+            raise NetError(f"수신 커서의 블록 해시 변경: {cursor}")
+    pending_gap = json.loads(store.get_setting(conn, "net_receive_quarantine", "{}")).get("block")
     chunk = int(setting(conn, "net_log_chunk"))
     new = 0
     while cursor < final:
@@ -660,16 +686,19 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
                 tags = watch_tags(conn, ctx, range(lo_ts // DAY - 1, hi_ts // DAY + 2))  # 보낸 쪽 시계 차이 ±1일
             else:
                 tags = [ctx.tag]
-            events = ctx.mailbox.posted(tags, cursor + 1, hi)
-            events = sorted(_with_backup(conn, ctx, tags, cursor + 1, hi, events, log),
-                            key=lambda ev: (ev.block, ev.log_index))
+            unreadable: list[ch_.UnreadablePosted] = []
+            posted = ctx.mailbox.posted(tags, cursor + 1, hi, unreadable=unreadable)
+            posted = _with_backup(conn, ctx, tags, cursor + 1, hi, posted, unreadable, log)
             headers: dict[int, tuple[str, int]] = {}
-            for ev in events:  # 로그와 같은 블록의 시각만 위임·봉투 만료에 사용
+            events = []
+            for ev in sorted(posted, key=lambda ev: (ev.block, ev.log_index)):
                 if ev.block not in headers:
                     headers[ev.block] = _posted_header(ctx.rpc, ev.block)
                 block_hash, ev.ts = headers[ev.block]
-                if ev.block_hash.lower() != block_hash:
-                    raise NetError(f"게시 로그의 블록 해시 불일치: {ev.block}")
+                if ev.block_hash.lower() == block_hash and ev.ts > 0:
+                    events.append(ev)
+                else:
+                    unreadable.append(ch_.UnreadablePosted(ev.block, ev.block_hash))
         except NetError as e:
             # 공개 RPC 마다 eth_getLogs 범위 제한이 다름 (Base Sepolia ≈ 200블록 → 413). 반씩 줄여 다시
             if chunk > 10 and any(k in str(e).lower() for k in ("413", "range", "limit", "too large", "too many")):
@@ -679,7 +708,14 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
                 log(f"agentnet: 로그 조회 범위를 {chunk} 블록으로 줄임 ({e})")
                 continue
             raise
+        gap = _log_gap(ctx.rpc, cursor + 1, unreadable, headers)
+        if gap is not None:
+            with conn:
+                store.set_setting(conn, "net_receive_quarantine", json.dumps({"block": gap, "count": len(unreadable)}))
+            log(f"agentnet 받기: 블록 {gap}부터 로그 {len(unreadable)}건 재조회 대기")
         for ev in events:
+            if gap is not None and ev.block >= gap and ev.ptr.startswith("part:"):
+                continue  # 누락 구간 뒤 조각은 순서가 복구된 뒤 받음
             try:
                 with conn:
                     st = process(conn, ctx, ev, now)
@@ -693,9 +729,17 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
             new += st == inbox.NEW
             if st != "dup":
                 log(f"agentnet 받음: {ev.id.hex()[:12]} 블록 {ev.block} → {st}")
-        cursor = hi
-        with conn:
-            store.set_setting(conn, "net_cursor", str(cursor))
+        checkpoint = hi if gap is None else gap - 1
+        if checkpoint > cursor:
+            block_hash, _ = headers.get(checkpoint) or _posted_header(ctx.rpc, checkpoint)
+            with conn:
+                store.set_setting(conn, "net_cursor", str(checkpoint))
+                store.set_setting(conn, "net_cursor_hash", block_hash)
+                if gap is None and pending_gap is not None and checkpoint >= pending_gap:
+                    conn.execute("DELETE FROM setting WHERE key = 'net_receive_quarantine'")
+        if gap is not None:
+            break  # 같은 손상 구간을 즉시 반복 조회하지 않음
+        cursor = checkpoint
     return new
 
 

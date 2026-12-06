@@ -1928,17 +1928,18 @@ def test_receive_requires_timestamp_from_logs_canonical_block(monkeypatch):
     canonical_hash = "0x" + "33" * 32
     rpc = SimpleNamespace(block=lambda _: (1, 1000),
                           call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": canonical_hash})
-    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_: [event]))
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event]))
     handled = []
     monkeypatch.setattr(net, "process", lambda *_: handled.append(True) or inbox.NEW)
-    with pytest.raises(NetError, match="블록"):
-        net.receive(conn, ctx, 1000)
+    assert net.receive(conn, ctx, 1000) == 0
     assert not handled
     assert store.get_setting(conn, "net_cursor", "") == ""
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": 1, "count": 1}
 
     event.block_hash = canonical_hash
     assert net.receive(conn, ctx, 1000) == 1
     assert event.ts == 1000 and handled == [True]
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
 
 
 
@@ -1950,7 +1951,7 @@ def test_receive_retries_storage_error_without_advancing_cursor(monkeypatch):
     event = ch_.Posted(1, "0x" + "11" * 32, 0, b"tag", 5, b"id", b"hash", b"body", "", block_hash)
     rpc = SimpleNamespace(block=lambda _: (1, 1000),
                           call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": block_hash})
-    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_: [event]))
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event]))
     calls = iter([True, False])
 
     def store_message(*args):
@@ -1964,3 +1965,125 @@ def test_receive_retries_storage_error_without_advancing_cursor(monkeypatch):
     assert store.get_setting(conn, "net_cursor", "") == ""
     assert net.receive(conn, ctx, 1000) == 1
     assert store.get_setting(conn, "net_cursor", "") == "1"
+
+
+def test_receive_uses_event_block_hash_for_keys_and_escrow(monkeypatch):
+    from types import SimpleNamespace
+    from eth_abi import encode
+
+    conn = store.connect()
+    registry, escrow, depositor = ("0x" + byte * 20 for byte in ("11", "22", "33"))
+    block_hash = "0x" + "44" * 32
+    event = ch_.Posted(7, "0x" + "55" * 32, 0, b"tag", 1, b"i" * 32, ch_.keccak(b"body"),
+                       b"body", "", block_hash, 1000)
+    rpc = ch_.Rpc("http://unused.invalid")
+    recipient = ch_.agent_ref(1, registry, 2)
+    sender = ch_.agent_ref(1, registry, 1)
+    reads = []
+    responses = {
+        ch_.sel("stampOf(uint256)"): encode(["uint256"], [20]),
+        ch_.sel("deposits(bytes32)"): encode(["address", "uint96", "uint256", "uint64"], [depositor, 20, 2, 0]),
+        ch_.sel("registry()"): encode(["address"], [registry]),
+        ch_.sel("canPost(uint256,address)"): encode(["bool"], [True]),
+        ch_.sel("keysOf(uint256)"): encode(["bytes32", "bytes32"], [b"a" * 32, b"b" * 32]),
+    }
+
+    def call(method, params):
+        assert method == "eth_call"
+        selector = bytes.fromhex(params[0]["data"][2:10])
+        reads.append((selector, params[1]))
+        return "0x" + responses[selector].hex()
+
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(seal, "open_sealed", lambda *_: {"to": recipient, "from": sender, "id": event.id.hex()})
+
+    def verify(env, sig_pub, now, block_ts):
+        assert block_ts == event.ts and sig_pub == b"a" * 32
+
+    monkeypatch.setattr(seal, "verify", verify)
+    with conn:
+        store.set_setting(conn, "net_escrow", escrow)
+    ctx = SimpleNamespace(chain_id=1, rpc=rpc, registry=ch_.Registry(rpc, registry), agent_id=2,
+                          keys=SimpleNamespace(enc=None), me=recipient)
+    assert net.process(conn, ctx, event, 1000) == inbox.NEW
+    expected = {"blockHash": block_hash, "requireCanonical": True}
+    assert reads == [(selector, expected) for selector in responses]
+
+
+def test_corrupt_registry_response_is_a_retryable_rpc_error(monkeypatch):
+    rpc = ch_.Rpc("http://unused.invalid")
+    registry = ch_.Registry(rpc, "0x" + "11" * 20)
+    for result in (None, "0xGG", "0x00"):
+        monkeypatch.setattr(rpc, "call", lambda *_: result)
+        with pytest.raises(NetError, match="eth_call"):
+            registry.keys_of(1)
+
+
+@pytest.mark.parametrize("wrong_height", [False, True])
+def test_unreadable_log_preserves_cursor_and_recovers_after_restart(monkeypatch, wrong_height):
+    from types import SimpleNamespace
+    from eth_abi import encode
+
+    conn = store.connect()
+    address = "0x" + "ab" * 20
+    tag = b"t" * 32
+    rpc = ch_.Rpc("http://unused.invalid")
+    repaired = False
+    reorg = False
+
+    def block_hash(block):
+        return f"0x{block:064x}"
+
+    def rpc_log(block, msg_id):
+        return {"address": address, "topics": [ch_.POSTED_TOPIC, "0x" + tag.hex(), f"0x{5:064x}", "0x" + msg_id.hex()],
+                "blockNumber": hex(block), "blockHash": block_hash(block), "transactionHash": "0x" + "44" * 32,
+                "logIndex": "0x0", "data": "0x" + encode(["bytes32", "bytes", "string"],
+                                                         [ch_.keccak(msg_id), msg_id, ""]).hex()}
+
+    planned = [rpc_log(2, b"i" * 32), rpc_log(3, b"j" * 32)]
+    queried = []
+
+    def logs(*args):
+        lo, hi = args[-2:]
+        queried.append((lo, hi))
+        damaged = dict(planned[0], data="0x00", blockNumber=hex(3 if wrong_height else 2))
+        current = planned if repaired else [damaged, planned[1]]
+        return [e for e in current if lo <= int(e["blockNumber"], 16) <= hi]
+
+    def call(method, params):
+        assert method == "eth_getBlockByNumber"
+        block = 3 if params[0] in ("latest", "finalized") else int(params[0], 16)
+        return {"number": hex(block), "timestamp": hex(1000), "hash": block_hash(4 if reorg and block == 3 else block)}
+
+    def process(conn, ctx, ev, now):
+        ext = net.ext_of(ev.id.hex(), ev.from_agent)
+        if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?", (inbox.CHANNEL, ext)).fetchone():
+            return "dup"
+        net._record(conn, ext, "sender", ev.id.hex(), inbox.NEW, now)
+        return inbox.NEW
+
+    monkeypatch.setattr(rpc, "logs", logs)
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(net, "process", process)
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+    ctx = SimpleNamespace(rpc=rpc, tag=tag, mailbox=ch_.Mailbox(rpc, address))
+    assert net.receive(conn, ctx, 1000) == 1  # 다음 정상 로그는 처리
+    assert store.get_setting(conn, "net_cursor", "") == ("" if wrong_height else "1")
+    conn.close()
+    conn = store.connect()
+    retry_from = 1 if wrong_height else 2
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": retry_from, "count": 1}
+
+    repaired = True
+    assert net.receive(conn, ctx, 1000) == 1
+    assert queried == [(1, 3), (retry_from, 3)]
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
+    got = conn.execute("SELECT text FROM inbound WHERE channel = ? ORDER BY text", (inbox.CHANNEL,)).fetchall()
+    assert [row[0] for row in got] == [(b"i" * 32).hex(), (b"j" * 32).hex()]
+
+    reorg = True
+    with pytest.raises(NetError, match="커서의 블록 해시 변경"):
+        net.receive(conn, ctx, 1000)
+    assert queried == [(1, 3), (retry_from, 3)]
