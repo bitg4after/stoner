@@ -200,6 +200,9 @@ def _report_nudge(conn, now: float) -> str | None:
 
 # 턴이 끝난 이벤트 → agent_session.turn_ended_at (lanes.py). native/src/bin/hook.rs TURN_END_EVENTS 와 같음
 TURN_END_EVENTS = ("Stop", "SessionEnd")
+# Claude SessionStart sources that begin a new turn context. compact keeps the idle turn and its rewake waiter.
+# native/src/bin/hook.rs CLAUDE_RESET_SOURCES 와 같음
+CLAUDE_RESET_SOURCES = ("startup", "resume", "clear")
 # waittab.CLEAR_EVENTS 와 같음 (native/src/bin/hook.rs WAIT_CLEAR_EVENTS 도)
 WAIT_CLEAR_EVENTS = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd")
 WAIT_PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"  # waittab.PENDING_SQL
@@ -299,7 +302,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             from stoner import agents
             store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)),
                                    os.environ.get("CMUX_SURFACE_ID") or None)
-        if agent == "claude" and (event in TURN_END_EVENTS or event in ("SessionStart", "UserPromptSubmit")):
+        claude_reset = agent == "claude" and event == "SessionStart" and payload.get("source") in CLAUDE_RESET_SOURCES
+        if agent == "claude" and (event in TURN_END_EVENTS or event == "UserPromptSubmit" or claude_reset):
             request = None
             if event == "UserPromptSubmit":
                 launch = conn.execute(
@@ -328,7 +332,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             assignment.renew_on_tool_use(conn, session_id)
         for url in created_prs(payload):
             conn.execute("INSERT OR IGNORE INTO session_pr VALUES (?, ?, ?)", (session_id, url, now))
-        if event in ("UserPromptSubmit", "SessionEnd") or (agent == "claude" and event == "SessionStart"):
+        if event in ("UserPromptSubmit", "SessionEnd") or claude_reset:
             from stoner import adapters
             adapters.stop_waiter(conn, session_id)
         if agent == "codex" and event == "Stop":

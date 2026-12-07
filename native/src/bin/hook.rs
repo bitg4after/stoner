@@ -41,6 +41,9 @@ const WAIT_CLEAR_EVENTS: [&str; 5] = [
 
 // hook.py TURN_END_EVENTS: 턴이 끝난 이벤트 → agent_session.turn_ended_at (lanes.py)
 const TURN_END_EVENTS: [&str; 2] = ["Stop", "SessionEnd"];
+// Claude SessionStart sources that begin a new turn context. compact keeps the idle turn and its rewake waiter.
+// src/stoner/hook.py CLAUDE_RESET_SOURCES 와 같음
+const CLAUDE_RESET_SOURCES: [&str; 3] = ["startup", "resume", "clear"];
 
 // Claude Stop 은 주입하지 않음 (hook.py INJECT_EVENTS 참고): async 라 출력이 대화에 안 들어가는데 '전달됨' 으로
 // 표시하면 깨우기 대기자가 그 메시지로 세션을 깨우지 않음
@@ -499,16 +502,16 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             params![session_id, url, now],
         )?;
     }
-    if event == "UserPromptSubmit"
-        || event == "SessionEnd"
-        || (agent == "claude" && event == "SessionStart")
-    {
+    let claude_reset = agent == "claude"
+        && event == "SessionStart"
+        && matches!(payload.get("source"), Some(Value::String(s)) if CLAUDE_RESET_SOURCES.contains(&s.as_str()));
+    if event == "UserPromptSubmit" || event == "SessionEnd" || claude_reset {
         tx.execute(
             "UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL WHERE session_id = ?",
             [session_id],
         )?;
     }
-    if agent == "claude" && (event == "SessionStart" || TURN_END_EVENTS.contains(&event)) {
+    if agent == "claude" && (claude_reset || TURN_END_EVENTS.contains(&event)) {
         tx.execute(
             "UPDATE agent_session SET choice_turn_request = NULL, claude_stop_pending = ? WHERE session_id = ?",
             params![event == "Stop", session_id],

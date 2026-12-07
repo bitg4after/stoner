@@ -1043,3 +1043,55 @@ def test_claude_stop_and_waiter_preserve_rewake_origin(request, tmp_path, engine
         "next-handoff",)
     assert conn.execute("SELECT adapter FROM delivery WHERE message_id = 'next-handoff'").fetchall() == [("claude-rewake",)]
     conn.close()
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+@pytest.mark.parametrize("source", ["compact", "startup", "resume", "clear"])
+def test_claude_session_start_keeps_rewake_waiter_only_on_compact(request, tmp_path, engine, source):
+    """/compact on an idle Claude session sends SessionStart(source=compact) and no Stop. The rewake waiter must stay,
+    or a handoff arriving after the compact has no claude-rewake path."""
+    if engine == "rust":
+        binaries = request.getfixturevalue("native_dir")
+        hook_cmd = [str(binaries / "stoner-hook")]
+        wait_cmd = [str(binaries / "stoner-wait")]
+    else:
+        hook_cmd = [PY, "-m", "stoner.entry", "hook"]
+        wait_cmd = [PY, "-c", PY_WAIT]
+
+    db = tmp_path / "db.sqlite"
+    (tmp_path / "home").mkdir()
+    seed_db(db, lambda conn: w_base(conn, stopped=False))
+    env = base_env(tmp_path, STONER_WAIT_TIMEOUT="65", STONER_WAIT_POLL=str(POLL))
+    payload = {"session_id": "c1", "hook_event_name": "Stop", "cwd": str(tmp_path)}
+
+    def hook(event, **extra):
+        subprocess.run([*hook_cmd, "claude"], input=json.dumps({**payload, "hook_event_name": event, **extra}),
+                       env=env, capture_output=True, text=True, timeout=10, check=True)
+
+    hook("Stop")
+    conn = sqlite3.connect(db)
+    with subprocess.Popen([*wait_cmd, "claude"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env, text=True) as waiter:
+        try:
+            waiter.stdin.write(json.dumps(payload))
+            waiter.stdin.close()
+            waiter.stdin = None
+            deadline = time.monotonic() + 3
+            while not conn.execute("SELECT waiter_token FROM agent_session WHERE session_id = 'c1'").fetchone()[0]:
+                assert time.monotonic() < deadline, "Waiter did not register"
+                time.sleep(0.01)
+            hook("SessionStart", source=source)
+            with conn:
+                w_msg(conn, "after-start")
+            _, stderr = waiter.communicate(timeout=5)
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+    row = conn.execute("SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = 'c1'").fetchone()
+    delivered = conn.execute("SELECT adapter FROM delivery WHERE message_id = 'after-start'").fetchall()
+    conn.close()
+    if source == "compact":
+        assert waiter.returncode == 2 and "#after-start" in stderr
+        assert delivered == [("claude-rewake",)] and row == (None, 0)
+    else:
+        assert waiter.returncode == 0 and delivered == [] and row == (None, 0)
