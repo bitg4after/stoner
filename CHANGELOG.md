@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner remote escalate --surface <uuid>` lets the dispatcher send one risky Codex command prompt from a cmux tab to the user's approval conversation. Only the user's `/run` code or button answers it, and keys go in only while the same prompt is still on that tab.
+
 ### Fixed
 
 - The Rust and Python MCP servers now report their Stoner version in the `initialize` response.

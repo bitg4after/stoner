@@ -73,3 +73,19 @@ stoner codex-telegram --telegram-user <본인의-숫자-user-id> '이 변경 검
 Codex CLI 0.172.0에서 `stoner codex-telegram --plan --telegram-user <본인의-숫자-user-id> '선택지를 물어봐'`로 Plan 모드 턴을 시작할 수 있습니다. Telegram에서는 응답을 기다리는 질문 한 개의 두세 가지 선택지에 답할 수 있습니다. 자유 입력은 대화형 Codex에서 사용합니다. 비밀 입력이나 여러 질문처럼 지원하지 않는 질문이 오거나 카드가 만료되거나 전달되지 않으면 답변 없이 해당 턴을 종료합니다. 프롬프트를 검토한 뒤 대화형 Codex에서 새 턴을 시작하세요.
 
 Codex Telegram 승인 원장은 `stoner approval`로 확인합니다. 이 턴의 결정은 Telegram 카드에서 내립니다.
+
+## cmux 탭의 Codex 위험 확인창 올리기
+
+작업 탭의 안전한 Codex 확인창은 지금처럼 dispatcher 가 처리합니다. 실제 홈·DB 변경, 삭제, push, 외부 게시, 설치처럼 위험한 명령 확인창이고 사용자가 컴퓨터 앞에 없으면, dispatcher 가 그 확인창 하나만 사용자에게 올릴 수 있습니다.
+
+```bash
+stoner remote escalate --surface <cmux-surface-uuid> --reason "main 강제 push"
+```
+
+Stoner 는 그 탭 화면에서 Codex `Would you like to run the following command?` 확인창을 읽고, Codex `PermissionRequest` hook 이 그 세션에 기록한 대기 중 명령과 맞춰 봅니다 (Codex 에서 stoner hook 을 신뢰해야 함). 줄바꿈으로 생긴 공백만 무시하고 같은 명령일 때만 올리며, 기록이 없거나 다르면 거절합니다. 그 hook 명령 원문과 확인창 본문 해시를 기록합니다. listen 이 명령 원문과 1회용 `/run` 코드(버튼을 켜 두었으면 **실행**·**거부** 버튼도)를 Claude 위험 확인과 같은 사용자 승인 전용 대화로 보냅니다 ([user-run v1](spec/user-run-v1.md)). 일반 대화에는 내용을 가린 알림만 갑니다. 에이전트가 쓴 `Reason:` 줄은 보이지 않고, dispatcher 의 `--reason` 만 dispatcher 메모로 보입니다.
+
+- 허용·거부는 사용자의 코드·버튼으로만 합니다. dispatcher 는 올리기만 하고 승인할 수 없습니다. 명령은 dispatcher 세션이 아닌 호출을 거절하고, 다른 길로 DB 에 쓴 기록도 믿지 않습니다 (다음 항목).
+- 올리기 전과 키를 넣기 직전에 listen 이 같은 탭을 다시 읽습니다. 확인창 본문 해시와 명령이 올린 것과 같고, hook 기록이 아직 열린 요청이며, 그 세션이 아직 그 탭에서 돌 때만 키를 넣습니다. 그래서 화면보다 긴 명령은 올릴 수 없습니다. 다르면 stale 로 닫고 아무 키도 넣지 않습니다.
+- 허용은 선택이 '한 번 허용'(`Yes, proceed`)에 있을 때만 Enter 를 누릅니다. 거부는 Esc(`No, and tell Codex what to do differently`)입니다.
+- 코드는 1회용이고 원격 답 TTL 이 지나면 만료되며, 승인 전용 대화의 승인 사용자 입력만 받습니다. 같은 확인창은 한 번만 올라갑니다.
+- 비밀값 모양·숨은 문자가 있는 명령, 파일 편집 확인창, 그 밖의 확인창은 올리지 않습니다. 명령 본문에 확인창 머리글이나 번호 보기(`1. …`) 모양 줄이 있어도 올리지 않습니다. 그런 줄로 명령 일부를 가리거나 선택을 속일 수 있기 때문입니다. 보기는 화면 맨 아래 블록이어야 하고 `Yes, proceed` 로 시작해 `No, …` 보기로 끝나야 합니다. 이런 확인창은 컴퓨터에서 답하세요.

@@ -56,6 +56,9 @@ _EN = {
         "The approval conversation's members are not confirmed yet — try again shortly (the code stays valid)",
     "listen 이 다시 시작돼 이전 위험 확인 코드는 무효 — 컴퓨터에서 답하거나 새 알림을 기다릴 것":
         "listen restarted, so earlier risky-prompt codes are void — answer on the computer or wait for a new notice",
+    "Codex 확인창 (dispatcher 가 올림) · 허용은 그 탭에서 '한 번 허용' 만":
+        "Codex prompt (escalated by the dispatcher) · allowing picks only 'allow once' in that tab",
+    "dispatcher 메모: {note}": "Dispatcher note: {note}",
 }
 t = i18n.translator(_EN)
 
@@ -212,6 +215,9 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
         return True
     if not eligible(row):
         return False
+    # dispatcher 가 올린 Codex 확인창: 기록은 믿지 않고 그 탭 화면을 다시 읽어 본문 해시·명령이 같을 때만 올림
+    if row.get("screen_hash") and not remote.escalated_dialog(conn, row):
+        return False
     cfg, _ = userrun.load(conn, ch.name)
     if cfg is None:
         return False
@@ -230,6 +236,10 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
     head = [t("🔐 위험 권한 확인 · {name}", name=remote._name(conn, row["session_id"])),
             remote.t("도구: {tool}", tool=row["tool_name"]), t("위험 분류: {kind}", kind=remote.t(row["danger"])),
             *runsummary.lines(summary)]
+    if row.get("screen_hash"):
+        head.append(t("Codex 확인창 (dispatcher 가 올림) · 허용은 그 탭에서 '한 번 허용' 만"))
+        if row.get("escalate_note"):
+            head.append(t("dispatcher 메모: {note}", note=row["escalate_note"]))
     parts = split_text(row["command"], userrun.PART) or [""]  # eligible: 가릴 것이 없는 명령만 → 원문 그대로
     posts = ["\n".join([*head, "", t("실행할 명령 (에이전트 설명은 뺌):"), remote._fence(parts[0])])]
     posts += [t("명령 (이어서 {i}/{n}):", i=i, n=len(parts)) + "\n" + remote._fence(p) for i, p in enumerate(parts[1:], 2)]
