@@ -231,7 +231,7 @@ def test_launched_worker_attachment_uses_actual_request_chat(disp, monkeypatch, 
     with monkeypatch.context() as context:
         context.setattr(remote.time, "time", lambda: 108.0)
         disp_cli(monkeypatch, "send", "Choose", "--reply", unrelated, "--ask", token)
-    assert ingress.flush_outbound(conn, channel, 109.0) == 2  # launch report and dispatcher reply
+    assert ingress.flush_outbound(conn, channel, 109.0) == 1  # dispatcher reply
     chat, ext = conn.execute("SELECT thread_ref, external_id FROM remote_ask WHERE token = ?", (token,)).fetchone()
     assert chat == "56" and ext == f"56:{channel._next}"
     assert channel.buttons
