@@ -6,6 +6,29 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### Added
+
+- Set up only the work ledger, mailbox and Telegram approvals with `stoner setup --preset minimal`. Use `stoner feature` to enable individual extensions later. (#106, #182)
+- Keep work assigned to the current worker when a task is handed off again, and review replies that arrive from a replaced worker. Optional failover first tries to revive the worker, then reassigns confirmed failures while preserving the selected engine and the latest handoff. (#112, #117, #126, #154, #164, #181, #190, #191)
+- See run and remote requests together with `stoner approval`. Where enabled, repeat approvals are tied to the approved scope and use count. Run profiles pin the interpreter and helpers used for approved scripts. (#118, #124, #139, #142, #127)
+- See open dispatcher commitments in the journal and review handoff, wake and approval metrics with `stoner health`. On macOS, optionally sync eligible memos you wrote to Reminders. (#128, #111, #185, #174)
+
+### Changed
+
+- Refresh the English and Korean READMEs, installation, architecture, channel and security guides, and the Stoner skill for this release. (#192)
+- Verified dispatcher assignments tell Claude Code and Codex workers to start when they accept. Idle Codex workers in cmux can be woken for direct assignments, with the handoff kept pending until the worker takes it. Use `send --require` to check a worker's declared capabilities before assigning work. (#119, #137, #141, #183, #184, #134, #165, #167, #169)
+- Optional delivery routes keep receipts across restarts and fall back only once the previous attempt is known to have had no effect. The optional guard policy explains approval decisions and supports one-time exceptions through the approval chat. (#166, #168, #170, #171, #173, #179, #145, #152)
+- Status surfaces decisions waiting for more than three days. Open approval prompts get a reminder, and eligible run requests can be batched for approval. (#89, #92, #99)
+
+### Fixed
+
+- Tie dispatcher verification to the current process and session. Keep a permission prompt open when a parallel tool finishes, and show whether approval-gated settings are active. (#175, #176, #186, #187)
+- Keep AgentNet spend and approvals consistent across restarts, and strengthen console approval, attachment and delegation checks. Keep listen running through transient database locks. (#188, #189, #177)
+
+### Detailed changes
+
 - Direct assignments to idle Codex workers in identifiable cmux tabs stay pending until a Codex hook picks them up. The watchdog verifies the empty prompt, current session PID and foreground terminal before requesting a wake. Drafts and dialogs pause retries. If cmux cannot confirm submission after a possible paste, the watchdog asks the user to inspect the tab and leaves the message pending.
 - Minimal setup preset (L1, docs/design/l1.md). `stoner setup --preset minimal` turns on only the core (work ledger, mailbox, approvals answered in Telegram) and leaves the extensions `report`, `goals`, `clean`, `search`, `agentnet` and `practice` off. It skips the periodic-sync prompt and the production-branch review. An extension command that is off prints one line, for example `the 'report' extension is off — enable it: stoner feature enable report`, and exits with status 2; MCP tools of an extension that is off are hidden from `tools/list` in both the Python and the Rust server and answer the same way if called. listen no longer loads agentnet when it is off, and agentnet approval cards already posted cannot route held messages while it is off. Removing a report schedule with `--uninstall` still works while `report` is off, and the weekly report reminder stays quiet. New `stoner feature [list|enable|disable] <name>` toggles extensions without deleting records (each change is one write transaction, so concurrent changes are not lost), and `--preset full` turns all of them back on. The choice is stored as `setup_preset`, `setup_manifest` and `features` settings. Installs without these settings, and `stoner setup` without `--preset`, behave exactly as before. Choosing a preset on an install that already has settings first writes a settings snapshot to `data/backups/settings/` (mode 0600) before setup changes anything, holding only the keys the preset setup changes (`setup_preset`, `setup_manifest`, `features`, `setup_progress`, `root`) so no other setting, and no secret, is copied, and leaves existing schedules alone. `--dry-run` with a preset lists hooks, services, prompts and optional packages. An interrupted preset setup names the unfinished step on the next run. See "Minimal preset" in docs/install.md.
 - Fix (#264): terminal approval (`stoner config approve` for `guard_evaluator`, `guard_exceptions`, `assignment_failover` and the M8 switch) no longer refuses a person whose shell sets a feature toggle such as `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`. Only the variables Claude Code, Codex and stoner put in an agent session count as markers (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `STONER_LAUNCH_ID` and a few more, listed in `docs/design/m4.md`); inside an agent session approval is still refused. A refusal now names the marker variables it found (never their values).
