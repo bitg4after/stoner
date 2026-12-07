@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-07
+
+### Changed
+
+- Homebrew now builds the Rust hook, waiter, MCP server, and worktree scanner during installation. The build can take longer and uses Cargo with locked dependencies. If a Rust build fails, Stoner uses the corresponding Python implementation. (#195)
+- After upgrading from 0.2.1 or earlier with Homebrew, run `stoner setup` once to register the Rust integrations through the stable Homebrew path. (#195)
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
