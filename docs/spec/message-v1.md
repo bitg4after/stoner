@@ -46,9 +46,10 @@ dispatcher 중계는 kind 를 빠뜨려도 묻히지 않게 보낼 때 보정 (`
 
 | 어댑터 | 대상 | 깨우기 | 동작 |
 |---|---|---|---|
-| `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse`. Codex: `PreToolUse` 에서도 다음 모델 응답에 전달할 메시지를 가져옴 (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex 는 Stop 미지원) |
+| `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse`. Codex: `PreToolUse` 에서도 다음 모델 응답에 전달할 메시지를 가져옴 (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex Stop은 쉬는 상태를 기록) |
 | `claude-rewake` | Claude | 가능 | Stop hook(`asyncRewake`)의 대기자(`stoner hook-wait claude`, 설치돼 있으면 같은 동작의 Rust `stoner-wait`)가 우편함을 보다가 깨울 메시지가 오면 exit 2 → 쉬는 세션이 깨어남. 새 프롬프트·세션 종료 시 대기 종료. 최대 7일 |
 | `codex-queue` | Codex | 가능 | Stop hook 이 쉬는 중으로 기록(대기자 칸, 최대 7일)한 세션에 `codex queue --thread <id> --resume` 로 **고정 문구 알림**을 넣음. Codex 데몬이 열린 화면이 있으면 거기서, 없으면 데몬에서 새 턴을 시작 (턴 중이면 끝난 뒤). 터미널·tty 를 찾지 않음. 새 프롬프트·전달 시 대기 종료 |
+| `cmux-paste` | cmux 안의 쉬는 Codex 워커 | 가능 | [watchdog](watchdog-v1.md)가 프로세스·tty와 빈 에이전트 입력창을 확인하고 고정 안내를 제출. 실제 메시지는 다음 hook이 가져감 |
 | `herdr-prompt` | herdr 안의 Claude 외 에이전트 (Codex 등) | 가능 | herdr 가 idle 로 보는 pane 에만 **고정 문구 알림**("`stoner inbox --session <id>` 로 확인")을 입력. 다른 에이전트가 쓴 본문을 사용자 프롬프트로 넣지 않음 |
 | `claude-inbox` | Claude | 가능 | 보류. 세션 inbox 소켓의 본문 형식이 공개 계약이 아님 (인증 줄만 문서화) |
 | `claude-channel` | Claude | 가능 | 보류. 조직 설정에서 Channels 를 켜야 하고, 직접 만든 서버는 개발용 플래그 필요 |
@@ -63,7 +64,7 @@ stoner send "답장" --reply <id>
 stoner inbox            # 현재 세션(CLAUDE_CODE_SESSION_ID)이 받은 메시지
 stoner inbox --all
 stoner ack <id> [--state accepted|working|completed|failed|declined]
-stoner deliver          # 대기 중인 깨울 메시지를 herdr 로 다시 시도
+stoner deliver          # 대기 중인 깨울 메시지의 지원 어댑터를 다시 시도
 ```
 
 ## 기록 조회
@@ -75,7 +76,7 @@ stoner deliver          # 대기 중인 깨울 메시지를 herdr 로 다시 시
 | `stoner log --msg <id>` | 메시지 한 건: 받는 세션(생존·마지막 활동·깨우기 대기자), 배달(어댑터·걸린 시간·ack) 또는 안 가져간 이유, 감시(`watchdog` 표: 깨우기 횟수·한 일·알림), 채널·agentnet 발송(`outbound`: 상태·시도·오류), 답장(`reply_to`)·넘긴 메시지(`refs`), listen 로그의 `#<id>` 줄(끝 5줄). 본문은 제목 또는 첫 줄만 | 모든 세션 |
 | `stoner log --delivery [-n N] [--session <ID 앞부분>]` | 최근 메시지를 새것부터 한 줄씩: 배달 +걸린 시간·어댑터·확인 / 안 가져감·깨우기 횟수·알림 / 발송 상태·tx | 모든 세션 |
 | `stoner net status [<id\|tx\|봉투 id>]` | agentnet 발송 ([agentnet](agentnet-v0-draft.md)): 상태(대기·사용자 확인 대기·게시 대기·가스 대기·게시됨·실패·취소·만료), tx, 봉투 id, 체인(영수증 블록·성공 여부·우편함 Posted 이벤트·`net_confirm_tag` 확인 블록), 받는 쪽 답. id 없으면 최근 목록. 키·지갑을 읽지 않음 | 모든 세션 |
-| `stoner log --file <이름> [-n N] [--grep 글]` | stoner 로그 끝부분 (`listen`·`watchdog`·`dispatcher`·`sync`·`report`·`hook-errors`, 끝 2MB 안에서). 경로는 못 주고, 토큰·주소 속 계정·긴 키는 가려서 보여 줌 | dispatcher (다른 세션은 확인, 표시 세션은 차단) |
+| `stoner log --file <이름> [-n N] [--grep 글]` | stoner 로그 끝부분 (`listen`·`watchdog`·`dispatcher`·`sync`·`report`·`hook-errors`, 끝 2MB 안에서). 경로는 못 주고, 토큰·주소 속 계정·긴 키는 가려서 보여 줌 | 모든 세션 (읽기 전용이라 반복문·파이프 안에서도 확인 없음, 표시 세션은 차단) |
 | `stoner query "SELECT …"` | 읽기 전용 SQL. `--tables` 로 읽을 수 있는 표·열, `--limit`(기본 200행), `--json`, `--raw`(시각을 숫자 그대로) | dispatcher (위와 같음) |
 
 - **받는 쪽이 읽었는지**: agentnet 에는 읽음 확인이 없음. 내 봉투에 대한 답(받은 봉투의 `reply_to`)이 왔는지만 보여 줌 — 승인 대기·승인함(`#<우편함 id>`)·거절함, 고정 문구 handoff 영수증이면 그 상태값. 승인 전 글의 내용은 보여 주지 않음

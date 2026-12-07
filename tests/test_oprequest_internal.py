@@ -1,7 +1,8 @@
 """S9 one-time approvals: implementation details not covered by the contract tests (tests/test_operation_request.py)."""
 import json
+import os
 
-from stoner import mailbox, mcp_server, oprequest
+from stoner import mailbox, mcp_server, oprequest, store
 from tests.test_operation_request import (  # noqa: F401  (fixtures)
     T0, TTL, _fresh_listen, card, code_of, cycle, delivered, env, launcher, only, refuse_attach, send_fails, type_in)
 from tests.test_userrun import group
@@ -27,6 +28,8 @@ def _approved_launch_handoff(env, monkeypatch, *argv) -> str:  # noqa: F811
 
 def test_approved_launch_from_verified_dispatcher_keeps_assignment_mark(env, launcher, monkeypatch):  # noqa: F811
     """리뷰 #137 권장 1: 보낸 쪽 확인은 요청 시점 결과를 저장해 승인 뒤 전달에 씀. 진짜 dispatcher 면 표시 유지."""
+    with env.conn:
+        store.revive_session(env.conn, "disp", os.getpid())
     mid = _approved_launch_handoff(env, monkeypatch)
     assert only(env)["state"] == "approved" and len(launcher) == 1
     assert mailbox.assignment_mark(env.conn, "handoff", "disp", mid) == "dispatcher 작업 배정"
@@ -41,11 +44,26 @@ def test_approved_launch_impersonating_dispatcher_gets_no_mark(env, launcher, mo
     assert mailbox.assignment_mark(env.conn, "handoff", "disp", mid) is None
 
 
+def test_approved_launch_with_an_old_environment_check_gets_no_mark(env, launcher):  # noqa: F811
+    rid = oprequest.request_launch(env.conn, "disp", str(env.outside), "옛 요청", T0)
+    with env.conn:
+        payload = json.loads(env.conn.execute("SELECT payload FROM operation_request WHERE id = ?", (rid,)).fetchone()[0])
+        del payload["sender_process_verified"]
+        payload["sender_verified"] = True
+        env.conn.execute("UPDATE operation_request SET payload = ?, payload_digest = ? WHERE id = ?",
+                         (json.dumps(payload), oprequest._launch_digest(payload), rid))
+    cycle(env, T0 + 1)
+    type_in(env, group(1, code_of(env)), T0 + 30)
+    (mid,) = env.conn.execute("SELECT id FROM message WHERE kind = 'handoff' AND sender = 'disp'").fetchone()
+    assert only(env)["state"] == "approved" and len(launcher) == 1
+    assert mailbox.assignment_mark(env.conn, "handoff", "disp", mid) is None
+
+
 def test_request_without_stored_check_result_is_unverified(env, launcher, monkeypatch):  # noqa: F811
     """확인 결과가 없는 요청(이 기능 전에 만든 행)은 확인 안 됨으로 다룸 (모르면 표시 없음)."""
     rid = oprequest.request_launch(env.conn, "disp", str(env.outside), "옛 요청", T0)
     payload = json.loads(env.conn.execute("SELECT payload FROM operation_request WHERE id = ?", (rid,)).fetchone()[0])
-    assert payload.get("sender_verified") is False  # 기본값도 False: 넘기지 않은 호출은 확인 안 됨
+    assert payload.get("sender_process_verified") is False  # 기본값도 False: 넘기지 않은 호출은 확인 안 됨
 
 def test_run_no_declines_and_the_code_is_void(env, monkeypatch):  # noqa: F811
     refuse_attach(env, monkeypatch)

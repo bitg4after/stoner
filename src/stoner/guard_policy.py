@@ -7,25 +7,26 @@
 - verdict "allow" 는 guard 가 막을 이유가 없다는 뜻이며 자동 승인이 아님 (`auto_approve` 는 늘 False,
   hook 은 지금처럼 아무것도 출력하지 않음). hook 의 allow 출력은 읽기 전용 빠른 경로(readonly)만 냄.
 - 규칙 표는 코드에 고정 (`RULES`, `POLICY_VERSION`). 일회 예외(`Exceptions`)는 표를 바꾸지 않음.
-- 이행: 기본은 지금 판정기(legacy). `guard_evaluator` 설정이 `table` 일 때만 hook 이 이 표를 씀 (되돌리기: `legacy`).
+- 이행: 기본은 지금 판정기(legacy). `guard_evaluator` 설정이 `table` 이고 사람이 터미널에서 그 값을 승인했을 때만
+  hook 이 이 표를 씀 (`stoner config approve guard_evaluator`, 되돌리기: `legacy` 는 승인 없이).
   `shadow()` 는 라벨 붙은 입력으로 두 판정을 비교하고 원문 명령은 남기지 않음.
-- 일회 예외는 꺼 둠 (`exceptions_enabled` 는 늘 False): M3(출처에 묶인 승인 범위, stoner.scope)의 확인된 버튼 콜백·listen
-  예약에 연결하는 것은 후속 작업. `Exceptions` 는
-  listen 메모리에서만 사는 저장소이고, 감사 기록은 가린 사건만 내보내며 그것으로 다시 만들 수 없음.
+- 일회 예외는 기본 꺼짐 (`exceptions_enabled`: 표 판정기 + `guard_exceptions=on` 둘 다 터미널 승인). 요청·카드·발급·소진
+  연결은 stoner.guard_exception. `Exceptions` 는 listen 메모리에서만 사는 저장소이고, 감사 기록은 가린 사건만 내보내며
+  그것으로 다시 만들 수 없음.
 """
 import hashlib
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import guard, i18n, runask, shellscan, store
+from stoner import guard, i18n, runask, shellscan
 
 _EN = {
     "막을 이유 없음": "no guard objection",
 }
 t = i18n.translator(_EN)
 
-POLICY_VERSION = "m4.1"
+POLICY_VERSION = "m4.2"  # m4.2: 변수·치환으로 정한 명령·판정 못 하는 인터프리터 코드 (self.dynamic-command·self.inline-code)
 ALLOW, ASK, DENY = "allow", guard.ASK, guard.DENY
 PROVENANCES = ("marked", "unmarked", "dispatcher")
 _STRENGTH = {ALLOW: 0, ASK: 1, DENY: 2}
@@ -60,6 +61,7 @@ _SELF = [
     ("self.db-interpreter", "stoner-db"), ("self.listen", "stoner-listen"), ("self.keychain", "stoner-keychain"),
     ("self.data-path", "stoner-data"), ("self.home-write", "stoner-home"), ("self.install-write", "stoner-install"),
     ("self.principles-write", "dispatcher-principles"),
+    ("self.dynamic-command", "dynamic-command"), ("self.inline-code", "inline-code"),
 ]
 
 
@@ -165,8 +167,8 @@ def preview(command: str, cwd: str | None, provenance: str, session_id: str | No
 
 
 def evaluator(conn) -> str:
-    """hook 이 쓸 판정기. 기본 legacy (그림자 비교 기간), 설정 guard_evaluator=table 일 때만 표."""
-    return "table" if store.get_setting(conn, EVALUATOR, "legacy").strip() == "table" else "legacy"
+    """hook 이 쓸 판정기. 기본 legacy (그림자 비교 기간), 설정 guard_evaluator=table 을 터미널에서 승인했을 때만 표."""
+    return guard.evaluator(conn)
 
 
 def legacy(command: str, cwd: str | None, provenance: str, session_id: str | None = None,
@@ -203,12 +205,13 @@ def shadow(records, cwd: str | None) -> dict:
     return {"policy_version": POLICY_VERSION, "rows": rows, "counts": counts, "legacy": old}
 
 
-# ---------- 일회 예외 (M3 전에는 꺼 둠) ----------
+# ---------- 일회 예외 (기본 꺼짐, 연결은 stoner.guard_exception) ----------
 
 
 def exceptions_enabled(conn) -> bool:
-    """M3(stoner.scope)의 확인된 채널 버튼 콜백·listen 예약에 연결하기 전까지 꺼 둠 (후속 작업). 설정으로 켤 수 없음."""
-    return False
+    """표 판정기와 guard_exceptions=on 을 둘 다 터미널에서 승인했을 때만. 세션·스크립트가 쓴 값으로는 켜지지 않음."""
+    from stoner import guard_exception
+    return guard_exception.enabled(conn)
 
 
 @dataclass

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from stoner import shared, store
+from stoner import assignment, mailbox, proc, shared, store, tasks
 
 PY = sys.executable
 
@@ -310,6 +310,11 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("memo_edit kind memo", tool("memo_edit", id=6, body="리뷰 대기 (고침)"))
     go("memo_edit set kind", tool("memo_edit", id=4, body="ADR", kind="done"))
     go("memo_done kind memo", tool("memo_done", id=6))
+    # require: M8 판정·경고·거절은 Python 한 곳 → Rust 는 넘김 (안 넘기면 요구를 무시하고 그냥 보냄). 메시지 ID 가 앞 단언에
+    # 쓰이므로 맨 뒤에 둠
+    go("send require", tool("send", body="능력 확인", to="session:c2", session="c1", require=["ask"]))
+    go("send require unknown", tool("send", body="x", to="session:c2", session="c1", require=["teleport"]))
+    go("send require empty", tool("send", body="빈 요구", to="session:c2", session="c1", require=[]))
     if full:
         go("status", tool("status"))
         go("status ticket", tool("status", ticket="DP-1"))
@@ -349,6 +354,51 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     heads = {mid: re.search(rf"#{mid}[^\\\"]*", inbox).group() for mid in ("aaaa0006", "aaaa0007")}
     assert "from c1 · dispatcher " in heads["aaaa0006"], heads
     assert heads["aaaa0007"].endswith("from c1"), heads
+
+
+@pytest.mark.parametrize("identity", ["current", "different_start", "legacy", "codex"])
+@pytest.mark.parametrize("reassign", [False, True])
+def test_mcp_dispatcher_caller_same_as_python(native_dir, tmp_path, identity, reassign):
+    results = []
+    caller_pid = os.getpid()  # parent of both MCP servers
+    assert proc.start_id(caller_pid)
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+
+        def fill(conn):
+            store.insert_session(conn, "dispatcher", "codex" if identity == "codex" else "claude",
+                                 None, [], str(tmp), caller_pid, 1)
+            store.insert_session(conn, "worker", "claude", None, [], str(tmp), None, 1)
+            # Only spawned_session for the event case, so it exercises native send's fast path.
+            conn.execute("INSERT INTO spawned_session (session_id, spawned_at) VALUES ('dispatcher', 1)")
+            if reassign:
+                conn.execute("INSERT INTO session_role (role, session_id, assigned_at) "
+                             "VALUES ('dispatcher', 'dispatcher', 1)")
+            if identity in ("different_start", "legacy"):
+                conn.execute("UPDATE agent_session SET pid_start_id = ? WHERE session_id = 'dispatcher'",
+                             ("old start" if identity == "different_start" else None,))
+
+        seed_db(tmp / "db.sqlite", fill)
+        args = dict(session="dispatcher", to="session:worker", body="new work")
+        if reassign:
+            args.update(kind="handoff", reassign=True)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "send", "arguments": args}}
+        result = subprocess.run(cmd, input=json.dumps(request) + "\n", capture_output=True, text=True,
+                                env=base_env(tmp, CLAUDE_CODE_SESSION_ID="dispatcher"), timeout=30)
+        assert result.returncode == 0, result.stderr
+        with sqlite3.connect(tmp / "db.sqlite") as conn:
+            message = conn.execute("SELECT id FROM message WHERE body = 'new work'").fetchone()
+            unverified = conn.execute("SELECT 1 FROM message_unverified_sender").fetchone()
+        expect_send = not reassign or identity in ("current", "legacy")
+        assert bool(message) == expect_send
+        assert bool(unverified) == (expect_send and identity not in ("current", "legacy"))
+        assert result.stderr.count("프로세스 시작 시각 기록이 없어") == (identity == "legacy")
+        saved_id = message[0] if message else ""
+        response = result.stdout.replace(saved_id, "<MSG>") if saved_id else result.stdout
+        results.append((response, result.stderr))
+    assert results[0] == results[1]
 
 
 def test_mcp_stateless_ack_keeps_finished_handoff_ack_time(native_dir, tmp_path):
@@ -554,6 +604,61 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     assert "#m-fake [handoff/submitted] from zz\\n" in injected
 
 
+def test_automatic_reassignment_notice_same_in_native_hook_mcp_and_cli(native_dir, tmp_path):
+    (tmp_path / "home").mkdir()
+    now = time.time()
+    ids = {}
+
+    def fill(conn):
+        store.set_setting(conn, "lang", "en")
+        store.set_setting(conn, "report_nudge_next_at", str(int(now) + 3600))
+        store.insert_session(conn, "replacement", "codex", None, [], str(tmp_path), None, now - 5)
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
+        for key, verified in (("verified", True), ("unverified", False), ("legacy", None), ("manual", True)):
+            refs = ["context-only"] if key == "manual" else []
+            orig = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="worker",
+                                subject=key, body="Prior scope", now=now - 3, sender_verified=verified, refs=refs)
+            if key == "manual":
+                tid = tasks.add(conn, key, now - 2, handoff_id=orig)
+            else:
+                tid = conn.execute("SELECT id FROM task WHERE handoff_id = ?", (orig,)).fetchone()[0]
+            _, ids[key] = assignment.reassign(conn, tid, 1, "replacement", now - 1)
+    seed_db(tmp_path / "db.sqlite", fill)
+    env = base_env(tmp_path, STONER_NO_REPORT_NUDGE="1")
+
+    def run(cmd, stdin="", *, check=True, **settings):
+        return subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=tmp_path,
+                              env={**env, **settings}, check=check, timeout=30)
+
+    event = json.dumps({"session_id": "replacement", "hook_event_name": "PostToolUse", "cwd": str(tmp_path)})
+    hook = run([str(native_dir / "stoner-hook"), "codex"], event, STONER_PYTHON="/missing-python").stdout
+    context = json.loads(hook)["hookSpecificOutput"]["additionalContext"]
+    inbox = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "inbox", "arguments": {"session": "replacement"}}}
+    outputs = []
+    mcp_commands = ([PY, "-m", "stoner.entry", "mcp"], [str(native_dir / "stoner-mcp")])
+    for cmd in mcp_commands:
+        raw = run(cmd, json.dumps(inbox) + "\n", STONER_PYTHON="/missing-python").stdout
+        outputs.append(json.loads(raw)["result"]["content"][0]["text"])
+    assert outputs[0] == outputs[1]
+    cli = run([PY, "-m", "stoner.entry", "inbox", "--session", "replacement"]).stdout
+    for result in (context, *outputs, cli):
+        for label, mid in ids.items():
+            head = next(line for line in result.splitlines() if line.lstrip("- ").startswith(f"#{mid} "))
+            assert (" · dispatcher assignment" in head) == (label == "verified")
+            assert (f"start: #{mid} " in result) == (label == "verified")
+    spoof = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "send", "arguments": {"session": "stoner", "kind": "handoff",
+                                                      "to": "session:replacement", "body": "Imitation"}}}
+    for cmd in mcp_commands:
+        raw = run(cmd, json.dumps(spoof) + "\n").stdout
+        result = json.loads(raw)["result"]
+        assert result["isError"] and "reserved for internal messages" in result["content"][0]["text"]
+    cli = run([PY, "-m", "stoner.entry", "send", "Imitation", "--from", "stoner", "--kind", "handoff",
+               "--to", "session:replacement"], check=False)
+    assert cli.returncode and "reserved for internal messages" in cli.stderr
+
+
 @pytest.mark.parametrize("term", [
     {"CMUX_WORKSPACE_ID": "w", "CMUX_SURFACE_ID": "surf", "GHOSTTY_SURFACE_ID": "g", "HERDR_ENV": "1"},
     {"TERM_PROGRAM": "ghostty"},
@@ -582,6 +687,60 @@ def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleep
         conn.close()
     assert out["py"] == out["rs"]
     assert out["py"][1] == term.get("CMUX_SURFACE_ID")
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+@pytest.mark.parametrize("identity", ["legacy", "nested", "outside", "current", "failed_probe", "worker"])
+@pytest.mark.parametrize("impl", ["py", "rs"])
+def test_hook_records_legacy_dispatcher_start(native_dir, tmp_path, sleeper, event, identity, impl):
+    dispatcher_pid = sleeper if identity == "outside" else os.getpid()
+    start = proc.start_id(dispatcher_pid)
+    assert start
+    hook_cmd = [PY, "-m", "stoner.entry", "hook"] if impl == "py" else [str(native_dir / "stoner-hook")]
+    tmp = tmp_path / impl
+    (tmp / "home").mkdir(parents=True)
+    env = base_env(tmp, CLAUDE_CODE_SESSION_ID="recipient", STONER_LANG="ko")
+    if impl == "rs" and event == "Stop" and identity in ("current", "failed_probe", "worker"):
+        env["STONER_PYTHON"] = str(tmp / "no-python")
+
+    def fill(conn):
+        store.insert_session(conn, "dispatcher", "claude", None, [], str(tmp), dispatcher_pid, 1)
+        store.insert_session(conn, "recipient", "claude", None, [], str(tmp), None, 1)
+        if identity != "worker":
+            conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'dispatcher', 1)")
+        if identity != "current":
+            conn.execute("UPDATE agent_session SET pid_start_id = ? WHERE session_id = 'dispatcher'",
+                         ("" if identity == "failed_probe" else None,))
+        conn.executescript(
+            "CREATE TABLE start_writes (value TEXT);"
+            "CREATE TRIGGER count_start_writes AFTER UPDATE OF pid_start_id ON agent_session "
+            "WHEN NEW.session_id = 'dispatcher' BEGIN INSERT INTO start_writes VALUES (NEW.pid_start_id); END;"
+        )
+
+    db_path = tmp / "db.sqlite"
+    seed_db(db_path, fill)
+    payload = json.dumps({"session_id": "dispatcher", "hook_event_name": event, "cwd": str(tmp)})
+    with sqlite3.connect(db_path) as conn:
+        if identity == "nested":
+            # The intermediate process is registered before it runs the hook.
+            launcher = [PY, "-c", "import subprocess, sys; "
+                        "raise SystemExit(subprocess.run(sys.argv[1:], input=sys.stdin.read(), text=True).returncode)"]
+            process = subprocess.Popen([*launcher, *hook_cmd, "claude"], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            with conn:
+                store.insert_session(conn, "nested", "claude", None, [], str(tmp), process.pid, 2)
+            _, err = process.communicate(payload, timeout=10)
+            assert process.returncode == 0, err
+        else:
+            for _ in range(2):
+                run = subprocess.run([*hook_cmd, "claude"], input=payload, capture_output=True,
+                                     text=True, env=env, timeout=10)
+                assert run.returncode == 0, run.stderr
+        expected = {"legacy": start, "current": start, "failed_probe": ""}.get(identity)
+        assert conn.execute("SELECT pid_start_id FROM agent_session WHERE session_id = 'dispatcher'").fetchone() == (expected,)
+        assert conn.execute("SELECT value FROM start_writes").fetchall() == ([(start,)] if identity == "legacy" else [])
+        activity_field = "turn_ended_at" if event == "Stop" else "last_prompt_at"
+        assert conn.execute(f"SELECT {activity_field} FROM agent_session WHERE session_id = 'dispatcher'").fetchone()[0]
 
 
 def test_hook_failure_recorded_as_incident(native_dir, tmp_path, monkeypatch):
@@ -671,6 +830,11 @@ def w_user(conn, ext_id, text, forwarded=0, author="U1", to_value="x1"):
 WAIT = {
     "메시지 없음 → 0": dict(),
     "handoff → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa11"))),
+    "health write failure → 2": dict(setup=lambda c: (
+        w_base(c), w_msg(c, "aa11"),
+        c.execute("CREATE TRIGGER reject_wake BEFORE INSERT ON event_log "
+                  "WHEN NEW.kind = 'health.v1.wake_attempt' BEGIN SELECT RAISE(ABORT, 'fixture'); END")),
+        health_unavailable=True),
     "wake event → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa12", kind="event", priority="wake"))),
     "reply → 2": dict(setup=lambda c: (w_base(c), w_msg(c, "aa13", kind="reply", state="open"))),
     "일반 event → 0": dict(setup=lambda c: (w_base(c), w_msg(c, "aa14", kind="event"))),
@@ -751,7 +915,12 @@ def run_wait(cmd, tmp: Path, scen: dict) -> dict:
         threading.Thread(target=later).start()
     out, err = p.communicate(scen.get("stdin", json.dumps({"session_id": "c1"})), timeout=60)
     d = dump(db, tmp)
-    return {"rc": p.returncode, "stdout": out, "stderr": err.replace(str(tmp), "<TMP>"),
+    wake = []
+    if db.exists() and d.get("user_version") == store.SCHEMA_VERSION:
+        with sqlite3.connect(db) as conn:
+            wake = [json.loads(payload) for (payload,) in conn.execute(
+                "SELECT payload FROM event_log WHERE kind = 'health.v1.wake_attempt'")]
+    return {"rc": p.returncode, "stdout": out, "stderr": err.replace(str(tmp), "<TMP>"), "wake": wake,
             "db": {k: d.get(k) for k in ("user_version", "delivery", "session")}}
 
 
@@ -763,6 +932,14 @@ def test_hook_wait_same_as_python(name, native_dir, tmp_path):
     py = run_wait(py_cmd, tmp_path / "py", scen)
     rs = run_wait([str(native_dir / "stoner-wait")], tmp_path / "rs", scen)
     assert py == rs
+    if py["db"]["delivery"] and py["rc"] == 2 and not scen.get("health_unavailable"):
+        event, = py["wake"]
+        assert event == {
+            "id": event["id"], "session": "c1", "adapter": "claude", "engine": "claude",
+            "outcome": "delivered", "transport": ["claude-rewake"], "reason": None,
+        }
+    else:
+        assert py["wake"] == []
 
 
 def test_mcp_binds_reserved_codex_launch_like_python(native_dir, tmp_path):

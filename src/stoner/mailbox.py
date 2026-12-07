@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +23,8 @@ BODY_LIMIT = 4000
 ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 
 _EN = {"to_value 필요": "to_value required",
+       "경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함":
+           "Warning: dispatcher session {session} has no recorded process start time. Using the legacy PID check.",
        "발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음": "sender {sender}: external: is reserved for stoner listen",
        "첨부는 channel 주소로 보낼 때만": "attachments only go to channel addresses",
        "--reassign 은 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. "
@@ -200,14 +203,17 @@ def attachments(conn: sqlite3.Connection, message_id: str) -> list[str]:
 def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now, subject=None,
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
-         reassign: bool = False, new_session: bool = False, lineage: list[int] | None = None) -> str:
-    """reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
+         reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
+         supersedes=()) -> str:
+    """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
+    닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
+    reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
     check_reassign 을 통과해야 함 (현재 dispatcher·호출 확인·받는 세션 하나). new_session: ingress.handoff_new 가 막 띄울
     세션 ID 로 보냄 (아직 세션 기록이 없어도 받는 세션 하나로 봄). lineage: 부른 쪽이 첫 쓰기 전에 읽어 둔 이 프로세스
     계보 (_ancestors). 없으면 여기서 첫 쓰기(새 태그 정의) 전에 읽음 — OS 조회를 쓰기 잠금 밖에서.
     external_ok: external:<채널> 발신자는 사용자 본인이 채널로 보낸 말이라는 뜻이라 stoner listen(ingress)만 씀.
-    sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). stoner send·MCP send 는
-    sender_verified(conn, sender) 를 넘김. None 은 stoner 내부가 정한 발신자.
+    sender_verified: False 면 message_unverified_sender 에 기록 (작업 배정 표시 없음). CLI·MCP 의 발신 확인 결과.
+    None 은 stoner 내부가 정한 발신자.
     body_limit: 본문 최대 글자 수. None 이면 본문 전체 저장.
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
@@ -219,10 +225,12 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         raise ValueError(t("to_value 필요"))
     if sender.startswith(EXTERNAL_PREFIX) and not external_ok:
         raise ValueError(t("발신자 {sender}: external: 은 stoner listen 만 쓸 수 있음", sender=sender))
+    if sender == "stoner" and sender_verified is not None:
+        raise ValueError(shared.text("mailbox.reserved_sender"))
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
-    if reassign and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
+    if (reassign or supersedes) and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
         lineage = _ancestors(os.getpid())
     names = tag_mod.clean_all(tags)
     if names and kind != "handoff":
@@ -239,6 +247,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         tag_mod.check_ticket(conn, ticket_key, now)
     if reassign:  # 메시지를 기록하기 전: 거절이면 메시지도 소유권도 그대로
         check_reassign(conn, kind, sender, to_type, to_value, new_session=new_session, lineage=lineage)
+    from stoner import tasks
+    superseded = tasks.check_supersedes(conn, kind, sender, supersedes, lineage)  # 거절이면 아무것도 안 씀
     manual = names
     if kind == "reply" and reply_to:
         # M1b: 할 일에 이어진 회신은 지금 배정 세션만 전달. 지난 배정이면 보류하고 Held (Rust stoner-mcp 는 reply_to 를 Python 에 넘김)
@@ -277,9 +287,15 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
                 "SELECT work_unit_id FROM worktree WHERE path = ? AND is_base = 0", (to_value,))]
         for unit in dict.fromkeys(units):
             tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
-    from stoner import tasks  # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
+    # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
                   reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+    if kind == "handoff" and to_type == "session" and sender_verified is True and is_dispatcher(conn, sender):
+        # Bind the verification only to the assignment created by this send, for the actual recipient.
+        conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "
+                     "WHERE handoff_id = ? AND session_id = ? AND ended_at IS NULL", (msg_id, msg_id, to_value))
+    if superseded:
+        tasks.supersede(conn, superseded, msg_id, now)
     if manual:  # 손 태그 → 이 handoff 의 할 일 줄 (worktree 없이 끝난 일도 태그를 가짐)
         for (tid,) in conn.execute("SELECT id FROM task WHERE handoff_id = ?", (msg_id,)).fetchall():
             tag_mod.add_task(conn, tid, manual, now, f"msg:{msg_id}")
@@ -425,6 +441,33 @@ def mark_delivered(conn, message_ids, session_id, adapter, now) -> None:
     )
 
 
+def claim_pending(conn, session_id: str, now: float, adapter: str) -> list[Message]:
+    """hook·MCP 가 이 세션에 바로 보여 줄 메시지를 골라 전달 기록까지 한 쓰기 트랜잭션에서 (부른 쪽이 트랜잭션을 열었으면
+    그 안에서). L4 legacy 다음 경로가 sending 점유로 알리는 중인 메시지는 뺌: 그 경로의 알림은 sending 전환과 같은
+    트랜잭션에서 확정되므로, 그 뒤 여기서 같은 메시지를 또 보여 주면 두 번 알림. 그 경로가 결과를 기록함 (ok 면 전달 기록,
+    응답 유실이면 unknown 이 되어 다음 hook 이 전달). L4 가 모두 off 면 점유가 없어 이전과 같음."""
+    if not pending_for(conn, session_id, now):  # 대부분 여기서 끝남: 쓰기 잠금을 잡지 않음
+        return []
+    began = not conn.in_transaction
+    if began:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        pending = pending_for(conn, session_id, now)
+        if pending and conn.execute("SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending' "
+                                    "LIMIT 1", (session_id,)).fetchone():
+            from stoner import engine_contract  # 무거워서 점유가 있을 때만
+            skip = engine_contract.sending_messages(conn, session_id, now)
+            pending = [m for m in pending if m.id not in skip]
+        mark_delivered(conn, [m.id for m in pending], session_id, adapter, now)
+    except BaseException:
+        if began:
+            conn.rollback()
+        raise
+    if began:
+        conn.commit()
+    return pending
+
+
 # 상태 없는 ack 는 끝난 handoff 의 확인 시각을 옮기지 않음: 그 시각이 완료 시각(tabs._done_at)·옛 기록의 완료 상한
 # (tasks._legacy_done_by)이라, 다시 읽었다고 옮기면 오래전에 끝난 일이 최근 완료로 다시 보임. 처음 확인은 기록함
 STATELESS_ACK_SQL = (
@@ -493,40 +536,62 @@ ASSIGNMENT_KINDS = ("handoff", "event")
 
 
 def caller_session(conn) -> str | None:
-    """이 프로세스를 부른 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
+    """호출 환경이 가리키는 에이전트 세션: Claude 는 CLAUDE_CODE_SESSION_ID, stoner 가 띄운 Codex 는 STONER_LAUNCH_ID 가
     이어진 세션 (claim_codex_launch 가 continued_in 으로 이음). 둘 다 없으면 None.
-    권한 근거가 아님 (에이전트는 자기 셸 환경을 바꿀 수 있음): 작업 배정 표시 문구에만 씀."""
+    에이전트는 자기 셸 환경을 바꿀 수 있으므로 이 값은 프로세스 확인과 함께 씀."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("STONER_LAUNCH_ID")
     return store.resolve_session(conn, sid) if sid else None
 
 
-def _ancestors(pid: int, hops: int = 16) -> list[int]:
-    """pid and its parent processes, nearest first (proc.parent_of: /proc or the system ps by absolute path, never
+def _ancestors(pid: int, hops: int = 16) -> dict[int, str | None]:
+    """Process IDs and their start times, nearest first (proc.parent_of: /proc or the system ps by absolute path, never
     the caller's PATH; stops at init or when the OS cannot say)."""
-    from stoner.proc import parent_of
-    chain = [pid]
-    while len(chain) <= hops:
-        found = parent_of(chain[-1])
+    from stoner.proc import parent_of, start_id
+    chain = {}
+    for _ in range(hops + 1):
+        chain[pid] = start_id(pid)
+        found = parent_of(pid)
         if not found or found[0] <= 1 or found[0] in chain:
             break
-        chain.append(found[0])
+        pid = found[0]
     return chain
 
 
-def runs_under_session(conn, session_id: str, chain: list[int] | None = None) -> bool:
-    """Is this process the agent process of `session_id` or one of its children? Unlike caller_session (an
-    environment value the agent can set), a worker cannot place its commands under another session's process.
-    Unknown (no pid, an ended session, or Codex, whose sessions share one app-server process) → False.
-    chain: this process's lineage read beforehand (_ancestors), so the caller can read it outside a write lock."""
-    row = conn.execute("SELECT agent, pid, ended_at FROM agent_session WHERE session_id = ?",
-                       (store.resolve_session(conn, session_id),)).fetchone()
-    if not row or row[0] == "codex" or not row[1] or row[2] is not None:
+def runs_under_session(conn, session_id: str, chain: dict[int, str | None] | None = None, *,
+                       allow_legacy: bool = False, warn_legacy: bool = True) -> bool:
+    """Match the closest registered process by PID and start time. Codex may share one App Server process."""
+    session_id = store.resolve_session(conn, session_id)
+    row = conn.execute("SELECT agent, pid, pid_start_id FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
+                       (session_id,)).fetchone()
+    if not row or row[0] == "codex" or not row[1]:
         return False
-    return row[1] in (chain if chain is not None else _ancestors(os.getpid()))
+    _, pid, started = row
+    if started == "" or (started is None and not allow_legacy):
+        return False
+    chain = chain if chain is not None else _ancestors(os.getpid())
+    if pid not in chain:
+        return False
+    if started is not None and chain[pid] != started:
+        return False
+    pids = list(chain)
+    nearer = pids[:pids.index(pid) + 1]
+    matches = conn.execute(
+        f"SELECT pid, pid_start_id FROM agent_session WHERE continued_in IS NULL "
+        f"AND (ended_at IS NULL OR COALESCE(pid_start_id, '') != '') "
+        f"AND pid IN ({','.join('?' for _ in nearer)}) AND session_id != ?", (*nearer, session_id),
+    )
+    # An ended session can still have a live process while its hook exits. Keep
+    # that boundary when the process is identifiable by its start time.
+    if any(not other_start or chain[other_pid] in (None, other_start) for other_pid, other_start in matches):
+        return False
+    if started is None and warn_legacy:
+        print(t("경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함",
+                session=session_id), file=sys.stderr)
+    return True
 
 
 def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | None, *,
-                   new_session: bool = False, lineage: list[int] | None = None) -> None:
+                   new_session: bool = False, lineage: dict[int, str | None] | None = None) -> None:
     """Gate for `reassign` where the ledger changes (send, shared by CLI and MCP): a handoff to one session, from
     the current dispatcher, called from that dispatcher's own process tree. Raises ValueError otherwise.
     The process lineage (OS calls) is read before any write — `lineage`, read by the caller before its first write
@@ -544,32 +609,86 @@ def check_reassign(conn, kind: str, sender: str, to_type: str, to_value: str | N
                            to=f"{to_type}:{to_value}" if to_value else to_type))
     if not ingress.is_active_dispatcher(conn, sender):
         raise ValueError(t("--reassign 은 지금 dispatcher 만: {sender} 는 현재 dispatcher 가 아님", sender=sender))
-    if not runs_under_session(conn, sender, chain):
+    if not runs_under_session(conn, sender, chain, allow_legacy=True):
         raise ValueError(t("--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지",
                            sender=sender))
 
 
-def sender_verified(conn, sender: str) -> bool:
+def sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None, *,
+                    warn_legacy: bool = True) -> bool:
     """--from·MCP session 으로 적은 발신자가 호출한 세션 자신인지. 모르면 False (docs/design/dispatcher-assignment-notice.md)."""
     caller = caller_session(conn)
-    return caller is not None and store.resolve_session(conn, sender) == caller
+    # Ownership checks log the legacy warning themselves when they validate a send.
+    return caller is not None and store.resolve_session(conn, sender) == caller and runs_under_session(
+        conn, caller, lineage, allow_legacy=True, warn_legacy=warn_legacy,
+    )
+
+
+def codex_cli_sender_verified(conn, sender: str, lineage: dict[int, str | None] | None = None) -> bool:
+    """Match a claimed launch and its live process for the CLI assignment mark only."""
+    launch_id = os.environ.get("STONER_LAUNCH_ID")
+    if not launch_id:
+        return False
+    # claim_codex_launch leaves a PID-less, immediately ended alias for the reservation.
+    claimed = conn.execute(
+        "SELECT continued_in FROM agent_session WHERE session_id = ? AND agent = 'codex' "
+        "AND pid IS NULL AND ended_at = started_at AND continued_in IS NOT NULL", (launch_id,),
+    ).fetchone()
+    if not claimed:
+        return False
+    caller = store.resolve_session(conn, claimed[0])
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if store.resolve_session(conn, sender) != caller or (thread and thread != caller):
+        return False
+    row = conn.execute(
+        "SELECT pid, pid_start_id FROM agent_session WHERE session_id = ? AND agent = 'codex' AND ended_at IS NULL",
+        (caller,),
+    ).fetchone()
+    if not row or not row[0] or not row[1]:
+        return False
+    chain = lineage if lineage is not None else _ancestors(os.getpid())
+    return chain.get(row[0]) == row[1]
 
 
 def assignment_mark(conn, kind: str, sender: str, message_id: str) -> str | None:
-    """dispatcher 작업 배정 표시: 보낸 쪽이 확인된 dispatcher 의 handoff·event. 문구만 바꾸고 권한은 주지 않음.
-    Rust(native/src/mailbox.rs assignment_mark)도 같은 판정: 바꾸면 양쪽을 같이 고침."""
-    if kind not in ASSIGNMENT_KINDS or not is_dispatcher(conn, sender):
+    """Mark a verified dispatcher message or its recorded automatic reassignment. Matches native mailbox.rs."""
+    if kind not in ASSIGNMENT_KINDS:
+        return None
+    if sender == "stoner":
+        if kind != "handoff" or not conn.execute(
+            "SELECT 1 FROM assignment WHERE handoff_id = ? AND verified_dispatcher_handoff_id IS NOT NULL", (message_id,),
+        ).fetchone():
+            return None
+    elif not is_dispatcher(conn, sender):
         return None
     if conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id = ?", (message_id,)).fetchone():
         return None
     return shared.text("mailbox.dispatcher_assignment")
 
 
+def direct_user_request(conn: sqlite3.Connection, sender: str, message_id: str) -> bool:
+    """Recognize direct channel input using the ingest record."""
+    from stoner.channels import NAMES
+    channel = sender.removeprefix(EXTERNAL_PREFIX)
+    if channel == sender or channel not in NAMES:
+        return False
+    rows = conn.execute(
+        "SELECT author_id FROM inbound WHERE message_id = ? AND channel = ? AND status = 'routed' AND forwarded = 0 AND peer = 0",
+        (message_id, channel),
+    )
+    from stoner.ingress import allowed_users
+    allowed = allowed_users(conn, channel)
+    return any(author in allowed for (author,) in rows)
+
+
 def head_marks(conn, m: Message) -> tuple[str, str | None]:
-    """머리줄 끝에 붙일 표시 (배정 표시 · 채널/터미널 원문 표시 순서)와 원문 줄. 표시가 없으면 ("", None)."""
-    assigned = assignment_mark(conn, m.kind, m.sender, m.id)
+    """머리줄 끝의 출처 표시 · 채널/터미널 원문 표시와 원문 줄. 표시가 없으면 ("", None)."""
+    if m.sender.startswith(EXTERNAL_PREFIX):
+        source = shared.text("mailbox.direct_user_request") if m.kind == "handoff" and direct_user_request(conn, m.sender, m.id) else None
+    else:
+        source = assignment_mark(conn, m.kind, m.sender, m.id)
     user = user_mark(conn, m)
-    suffix = (f" · {assigned}" if assigned else "") + (user[0] if user else "")
+    suffix = (f" · {source}" if source else "") + (user[0] if user else "")
     return suffix, user[1] if user else None
 
 
@@ -593,7 +712,7 @@ def verified_channel_request(conn, kind, sender, refs) -> tuple[str, str, str] |
         mid = ref.removeprefix("#")
         row = conn.execute(
             "SELECT o.to_value, i.channel, i.author_id, i.text FROM message o JOIN inbound i ON i.message_id = o.id "
-            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0",
+            "WHERE o.id = ? AND o.sender = 'external:' || i.channel AND o.to_type = 'session' AND i.forwarded = 0 AND i.peer = 0",
             (mid,)).fetchone()
         if row and store.resolve_session(conn, row[0]) == me and row[2] in ingress.allowed_users(conn, row[1]):
             return row[1], mid, row[3]
@@ -667,14 +786,14 @@ def open_handoff(m: Message) -> bool:
 
 
 def startable(conn: sqlite3.Connection | None, m: Message) -> bool:
-    """수락하면 이번 턴에 바로 시작할 handoff: 사용자가 채널로 직접 보낸 요청(from external:<채널>) 또는 확인된 dispatcher 의
+    """수락하면 이번 턴에 바로 시작할 handoff: 출처를 확인한 사용자 채널 직접 요청 또는 확인된 dispatcher 의
     배정(assignment_mark). 일반 에이전트의 handoff 는 참고 정보라 아님. 문구에만 쓰고 권한은 주지 않음.
     Rust(native mailbox.rs startable)도 같은 판정."""
-    if not open_handoff(m):
+    if conn is None or not open_handoff(m):
         return False
     if m.sender.startswith(EXTERNAL_PREFIX):
-        return True
-    return conn is not None and assignment_mark(conn, m.kind, m.sender, m.id) is not None
+        return direct_user_request(conn, m.sender, m.id)
+    return assignment_mark(conn, m.kind, m.sender, m.id) is not None
 
 
 def handoff_lines(conn: sqlite3.Connection | None, messages) -> list[str]:

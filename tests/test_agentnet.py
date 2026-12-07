@@ -415,21 +415,19 @@ def test_rpc_failure_is_retried_not_rejected(pair, monkeypatch):
 
 def test_console_approves_in_tty(pair, monkeypatch, capsys):
     import sys
+    from stoner import guard_exception
     from stoner.agentnet import cli as net_cli
     a, b = pair
     m = _send(a, b.ref, "콘솔로 승인")
-    answers = iter(["1"])  # A: [보내기]
-    b_answers = iter(["1"])  # B: [승인]
-
-    class Stop(Exception):
-        pass
+    monkeypatch.setattr(guard_exception, "agent_markers", lambda: [])
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
 
     def run(side, feed):
         side.use()
         with side.conn:  # 테스트 프로필: 실제 채널이 연결되지 않은 DB
             side.conn.execute("DELETE FROM setting WHERE key = 'telegram_chat'")
-        monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-        monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
         monkeypatch.setattr("builtins.input", lambda _: next(feed))
 
         def sleep(_):
@@ -438,10 +436,12 @@ def test_console_approves_in_tty(pair, monkeypatch, capsys):
         monkeypatch.setattr(net_cli.time, "sleep", sleep)
         net_cli.console(side.conn, 0)
 
-    run(a, answers)
+    run(a, iter(["1", "0000"]))  # 메뉴를 골라도 확인 숫자가 틀리면 대기
+    assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (m,)).fetchone()[0] == inbox.CONFIRM
+    run(a, iter(["1", "1234"]))
     assert a.conn.execute("SELECT status FROM outbound WHERE message_id = ?", (m,)).fetchone()[0] == "sent"
     b.rpc.call("anvil_mine", ["0x3"])
-    run(b, b_answers)
+    run(b, iter(["1", "1234"]))
     got = b.conn.execute("SELECT body FROM message WHERE sender = ?", (inbox.SENDER,)).fetchone()
     assert got and "콘솔로 승인" in got[0]
     assert "an send --reply" in capsys.readouterr().out
@@ -1031,7 +1031,8 @@ def test_button_bound_to_notice_and_consumed_once(tmp_path, monkeypatch):
     assert inbox.answer_button(conn, data, time.time(), "d", notice="55:2")[0] == inbox.t("이미 처리됨")
 
 
-def test_malformed_event_is_isolated(pair, monkeypatch):
+@pytest.mark.parametrize("error", [KeyError, RecursionError])
+def test_malformed_event_is_isolated(pair, monkeypatch, error):
     a, b = pair
     for text in ("깨진 것", "정상"):
         m = _send(a, b.ref, text)
@@ -1044,7 +1045,7 @@ def test_malformed_event_is_isolated(pair, monkeypatch):
     def flaky(blob, secret):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise KeyError("boom")  # NetError 가 아닌 예외 — 예전엔 루프 밖으로 나가 커서가 안 넘어감
+            raise error("잘못된 봉투 구조")
         return real(blob, secret)
     monkeypatch.setattr(seal, "open_sealed", flaky)
     b.flush()
@@ -1056,11 +1057,13 @@ def test_malformed_event_is_isolated(pair, monkeypatch):
 
 def test_console_refuses_live_profile(pair, monkeypatch):
     import sys
+    from stoner import guard_exception
     from stoner.agentnet import cli as net_cli
     a, _ = pair
     a.use()
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(guard_exception, "agent_markers", lambda: [])
     monkeypatch.delenv("STONER_NET_KEYFILE")  # 키체인 = 운영 프로필
     with pytest.raises(SystemExit, match="테스트 프로필"):
         net_cli.console(a.conn, 0)
@@ -1193,7 +1196,8 @@ def test_console_refuses_db_outside_home_or_with_channel(pair, tmp_path, monkeyp
 
 def test_guard_asks_for_net_state_commands():
     from stoner import guard
-    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate"):
+    for cmd in ("stoner net console", "stoner net init --conf x.json", "stoner net revoke --yes", "stoner net rotate",
+                "stoner net resolve 0x123 --confirm"):
         assert guard.self_protect("Bash", {"command": cmd}, None)
     assert guard.self_protect("Bash", {"command": "stoner net whoami"}, None) is None
 
@@ -1447,3 +1451,761 @@ def test_N3_settle_without_revert_data_skips_settled_and_continues(pair, deploye
     q = json.loads(store.get_setting(b.conn, inbox.dkey(b.conn, "net_stamp_queue"), "{}"))
     assert q["refund"] == []  # 없는 id 는 에스크로를 직접 봐서 빼고, 뒤 건은 정산
     assert escrow.deposit_of(bytes.fromhex(env_id))[1] == 0
+
+
+def test_outbound_reservation_rolls_back_with_plan_write(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [], "agent": 1, "fee": 0,
+            "enc_pub": "", "sig_pub": "", "reserved": 0, "worst": 100}
+    ctx = SimpleNamespace(chain_id=1, mailbox=SimpleNamespace(fee=lambda: 0),
+                          registry=SimpleNamespace(keys_of=lambda _: (b"", b"")))
+    original = store.set_setting
+
+    def fail_plan_write(db, key, value):
+        if key == net.PLAN + "msg":
+            raise RuntimeError("plan write interrupted")
+        original(db, key, value)
+
+    monkeypatch.setattr(store, "set_setting", fail_plan_write)
+    with pytest.raises(RuntimeError, match="plan write interrupted"):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert net.spent_today(conn) == 0
+
+
+def test_completed_outbound_keeps_plan_until_status_is_committed():
+    import sqlite3
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    msg_id = mailbox.send(conn, kind="event", sender="user", to_type="net", to_value="recipient",
+                          body="body", now=time.time())
+    plan = {"chain_id": 1, "posts": [{"done": True, "tx": "0x123"}], "blob": "", "stamp": 0,
+            "cap": 1, "fee": 0, "env_id": "env", "reserved": 100, "spent": 80}
+    net.add_spend(conn, plan["reserved"])
+    net._plan_put(conn, msg_id, plan)
+    with conn:
+        net._upsert_outbound(conn, msg_id, inbox.APPROVED, 0, None, time.time())
+        conn.execute("CREATE TRIGGER reject_sent BEFORE UPDATE ON outbound WHEN NEW.status = 'sent' "
+                     "BEGIN SELECT RAISE(ABORT, 'outcome write interrupted'); END")
+    ctx = SimpleNamespace(chain_id=1)
+    with pytest.raises(sqlite3.IntegrityError, match="outcome write interrupted"):
+        net.flush_outbound(conn, ctx, None, time.time())
+    assert net.plan_get(conn, msg_id) == plan
+    assert net.spent_today(conn) == plan["reserved"]
+    with conn:
+        conn.execute("DROP TRIGGER reject_sent")
+    assert net.flush_outbound(conn, ctx, None, time.time()) == 1
+    assert net.plan_get(conn, msg_id) is None
+    assert net.spent_today(conn) == plan["spent"]
+
+
+def test_channel_callback_requires_notice_reference(monkeypatch):
+    from stoner import ingress
+
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "111")
+
+    def unexpected_answer(*args, **kwargs):
+        pytest.fail("callback without a notice reference reached AgentNet")
+
+    monkeypatch.setattr(inbox, "answer_button", unexpected_answer)
+    callback = ingress.Inbound("telegram", "cb:1", "55", "111", "me", f"{inbox.SEND}:msg",
+                               None, False, True, callback_id="q1")
+    assert ingress.route(conn, callback, time.time()).status == "command"
+
+
+def test_daemon_spend_keeps_reservation_until_receipt():
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    submitted = []
+
+    def submit(*args, on_sent, **kwargs):
+        submitted.append(True)
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
+                          send_tx=submit, wait_receipt=lambda *_a, **_kw: {"cost": 21})
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "operation", "contract", b"data")
+    assert net.spent_today(conn) == 3 * net.max_fee_wei(conn) + 17
+    assert net._daemon_tx(conn, ctx, "operation", "contract", b"data")["cost"] == 21
+    assert net.spent_today(conn) == 21
+    assert len(submitted) == 1
+
+
+def test_missing_receipt_does_not_authorize_a_replacement():
+    from types import SimpleNamespace
+
+    def wait_receipt(tx, wait):
+        raise ch_.Pending(tx)
+
+    rebroadcasts = []
+    rpc = SimpleNamespace(wait_receipt=wait_receipt, tx_known=lambda _: False,
+                          mined_nonce=lambda _: 2, rebroadcast=rebroadcasts.append)
+    conn = store.connect()
+    plan = {"chain_id": 1, "posts": [{"tx": "0x123", "nonce": 1, "raw": "0xabc", "done": False}],
+            "blob": "", "stamp": 0, "cap": 1, "fee": 0, "reserved": 100, "spent": 0}
+    ctx = SimpleNamespace(chain_id=1, rpc=rpc, keys=SimpleNamespace(address="wallet"))
+    with pytest.raises(ch_.Pending):
+        net.run_plan(conn, ctx, "msg", plan)
+    assert plan["posts"][0]["tx"] == "0x123"
+    assert rebroadcasts == ["0xabc"]
+
+
+def _outbound_process(first, reading_fee, proceed, reserved, signed, settled):
+    from types import SimpleNamespace
+    real_reserve, real_settle = net._reserve_spend, net._settle_plan
+
+    def reserve(*args):
+        with reserved.get_lock():
+            reserved.value += 1
+        return real_reserve(*args)
+
+    def settle(*args):
+        with settled.get_lock():
+            settled.value += 1
+        return real_settle(*args)
+
+    def fee():
+        if first:
+            reading_fee.set()
+            assert proceed.wait(10)
+        return 1
+
+    def post(*args, on_sent, **kwargs):
+        with signed.get_lock():
+            signed.value += 1
+            tx = f"0x{signed.value}"
+        on_sent(tx, 0, "0x00")
+        return {"cost": 20, "transactionHash": tx}
+
+    net._reserve_spend, net._settle_plan = reserve, settle
+    chain = SimpleNamespace(chain_id=1, mailbox=SimpleNamespace(fee=fee, post=post), agent_id=1,
+                            registry=SimpleNamespace(keys_of=lambda _: (b"", b"")),
+                            keys=SimpleNamespace(wallet=None))
+    net.flush_outbound(store.connect(), chain, None, time.time())
+
+def test_outbound_two_processes_reserve_sign_and_settle_once():
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    reading_fee, proceed = ctx.Event(), ctx.Event()
+    reserved, signed, settled = (ctx.Value("i", 0) for _ in range(3))
+    conn = store.connect()
+    msg_id = mailbox.send(conn, kind="event", sender="user", to_type="net", to_value="recipient",
+                          body="body", now=time.time())
+    plan = {"chain_id": 1, "posts": [{"pid": "11" * 32, "ptr": "", "gas": 1}],
+            "blob": "00", "tag": "00", "stamp": 0, "cap": 1, "fee": 1, "env_id": "env",
+            "agent": 1, "sig_pub": "", "enc_pub": "", "reserved": 0, "spent": 0, "worst": 100}
+    net._plan_put(conn, msg_id, plan)
+    with conn:
+        net._upsert_outbound(conn, msg_id, inbox.APPROVED, 0, None, time.time())
+    conn.close()
+
+    first, second = (ctx.Process(target=_outbound_process,
+                                 args=(is_first, reading_fee, proceed, reserved, signed, settled))
+                     for is_first in (True, False))
+    first.start()
+    try:
+        assert reading_fee.wait(10)
+        second.start()
+        second.join(10)
+        assert second.exitcode == 0
+    finally:
+        proceed.set()
+        for process in (first, second):
+            if process.pid is not None:
+                process.join(10)
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+    assert first.exitcode == 0
+    assert (reserved.value, signed.value, settled.value) == (1, 1, 1)
+    conn = store.connect()
+    assert net.spent_today(conn) == 21
+    assert conn.execute("SELECT status FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()[0] == "sent"
+
+
+def test_unknown_stamp_does_not_block_other_settlements(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    esc = "0x" + "ab" * 20
+    blocked, ready = "11" * 32, "22" * 32
+    key = inbox.dkey(conn, "net_stamp_queue")
+    with conn:
+        store.set_setting(conn, "net_escrow", esc)
+        store.set_setting(conn, key, json.dumps({"refund": [blocked, ready], "claim": []}))
+
+    def settle(conn, ctx, operation, to, data, after_success):
+        if operation.endswith(blocked):
+            raise ch_.Unknown("0x123", NetError("receipt unavailable"))
+        with conn:
+            after_success()
+        return {"transactionHash": "0x456"}
+
+    monkeypatch.setattr(net, "_daemon_tx", settle)
+    net.settle_stamps(conn, SimpleNamespace(rpc=None), time.time(), log=lambda _: None)
+    assert json.loads(store.get_setting(conn, key, "{}")) == {"refund": [blocked], "claim": []}
+
+
+def test_inconsistent_rpc_cannot_replace_automatic_transaction(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    clock = [100.0]
+    monkeypatch.setattr(net.time, "time", lambda: clock[0])
+    sends = []
+    sender = "0x" + "ab" * 20
+    tx, claimed_tx = "0x" + "11" * 32, "0x" + "22" * 32
+    block_hash = "0x" + "33" * 32
+    actual_block = {"number": "0xc", "hash": block_hash, "transactions": []}
+    rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
+
+    def call(method, params):
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getTransactionCount":
+            return "0x3" if int(params[1], 16) >= 12 else "0x2"
+        if method == "eth_getBlockByHash":
+            assert params[0] == block_hash
+            return actual_block
+        if method == "eth_getBlockByNumber":
+            if params == ["finalized", False]:
+                return {"number": "0x10", "timestamp": "0x0"}
+            assert params == ["0xc", True]
+            return {**actual_block, "transactions": [{"from": sender, "nonce": "0x2", "hash": claimed_tx}]}
+        raise AssertionError(method)
+
+    def submit(*args, on_sent, **kwargs):
+        sends.append(tx)
+        on_sent(tx, 2, "0xabc")
+        raise ch_.Pending(tx)
+
+    def no_receipt(tx, wait):
+        raise ch_.Pending(tx)
+
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(rpc, "estimate", lambda *_: 3)
+    monkeypatch.setattr(rpc, "l1_fee_upper", lambda _: 17)
+    monkeypatch.setattr(rpc, "send_tx", submit)
+    monkeypatch.setattr(rpc, "wait_receipt", no_receipt)
+    monkeypatch.setattr(rpc, "tx_known", lambda _: False)
+    monkeypatch.setattr(rpc, "rebroadcast", lambda _: None)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address=sender, wallet=None))
+    key = inbox.dkey(conn, "net_daemon_tx:refill")
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    original = store.get_setting(conn, key, "")
+    worst = net.spent_today(conn)
+    clock[0] += net.PLAN_STUCK_SEC + 1
+
+    for _ in range(2):
+        with pytest.raises(ch_.Pending):
+            net._daemon_tx(conn, ctx, "refill", "contract", b"data")
+    assert sends == [tx]
+    assert store.get_setting(conn, key, "") == original
+    assert net.spent_today(conn) == worst
+
+    from stoner.agentnet import status
+    review, = status.daemon_review(conn, 5)
+    assert all(value in review for value in (tx, claimed_tx, block_hash, "12"))
+    assert "0xabc" not in review
+
+
+def test_receipt_rpc_unavailable_keeps_automatic_transaction_pending():
+    from types import SimpleNamespace
+
+    conn = store.connect()
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    def lookup(*args, **kwargs):
+        raise NetError("temporary RPC error")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17, send_tx=submit, wait_receipt=lookup)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "refund", "contract", b"data")
+    reserved = net.spent_today(conn)
+    with pytest.raises(ch_.Unknown, match="0x123"):
+        net._daemon_tx(conn, ctx, "refund", "contract", b"data")
+    assert net.spent_today(conn) == reserved
+
+
+def test_finalized_candidate_requires_matching_sender_and_nonce(monkeypatch):
+    rpc = ch_.Rpc("http://unused.invalid", expected_chain_id=1)
+    addr = "0x" + "ab" * 20
+    block_hash, candidate = "0x" + "12" * 32, "0x" + "34" * 32
+    txs = [{"from": "0xother", "nonce": "0x2", "hash": candidate},
+           {"from": addr, "nonce": "0x1", "hash": candidate}]
+
+    def call(method, params):
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getBlockByNumber" and params == ["finalized", False]:
+            return {"number": "0x10", "timestamp": "0x0"}
+        if method == "eth_getTransactionCount":
+            assert params[0] == addr
+            return "0x3" if int(params[1], 16) >= 12 else "0x2"
+        assert method == "eth_getBlockByNumber" and params == ["0xc", True]
+        return {"number": "0xc", "hash": block_hash, "transactions": txs}
+
+    monkeypatch.setattr(rpc, "call", call)
+    assert rpc.finalized_nonce_candidate(addr, 2) is None
+    txs.append({"from": addr.upper(), "nonce": "0x2", "hash": candidate})
+    assert rpc.finalized_nonce_candidate(addr, 2) == ch_.NonceCandidate(candidate, 12, block_hash)
+
+
+def test_daemon_resolve_requires_terminal_confirmation_and_keeps_archive(monkeypatch, capsys):
+    import argparse
+    from types import SimpleNamespace
+
+    from stoner import guard_exception
+    from stoner.agentnet import cli as net_cli
+    from stoner.agentnet import status
+
+    conn = store.connect()
+    tx = "0x" + "11" * 32
+    active = inbox.dkey(conn, "net_daemon_tx:refill")
+    review_key = inbox.dkey(conn, "net_daemon_review:" + tx)
+    archive = inbox.dkey(conn, "net_daemon_archive:" + tx)
+    raw = json.dumps({"tx": tx, "raw": "0xabc", "day": net._today(), "worst": 80})
+    with conn:
+        store.set_setting(conn, active, raw)
+        store.set_setting(conn, review_key, json.dumps({"operation": "refill", "tx": tx,
+                                                        "day": net._today(), "worst": 80}))
+    net.add_spend(conn, 80)
+
+    args = argparse.Namespace(net_cmd="resolve", tx=tx, confirm=True)
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: False)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: True)
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
+    monkeypatch.setattr("builtins.input", lambda _: "0000")
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+
+    def changed_during_prompt(_):
+        review = json.loads(store.get_setting(conn, review_key, ""))
+        review["replacement"] = "0x" + "22" * 32
+        with conn:
+            store.set_setting(conn, review_key, json.dumps(review))
+        return "1234"
+
+    monkeypatch.setattr("builtins.input", changed_during_prompt)
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+    assert store.get_setting(conn, active, "") == raw
+    assert store.get_setting(conn, archive, "") == ""
+
+    monkeypatch.setattr("builtins.input", lambda _: "1234")
+    net_cli.main(args)
+    assert not store.get_setting(conn, active, "")
+    assert store.get_setting(conn, archive, "") == raw
+    assert net.spent_today(conn) == 80
+    assert status.daemon_review(conn, 5)[0].endswith(status.t("터미널에서 재시도 승인됨"))
+    assert "0xabc" not in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        net_cli.main(args)
+
+    new_tx = "0x" + "33" * 32
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent(new_tx, 3, "0xdef")
+        return {"cost": 12, "transactionHash": new_tx}
+
+    rpc = SimpleNamespace(estimate=lambda *_: 1, l1_fee_upper=lambda _: 0, send_tx=submit)
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    assert net._daemon_tx(conn, ctx, "refill", "contract", b"data")["transactionHash"] == new_tx
+    assert net.spent_today(conn) == 92
+    assert store.get_setting(conn, archive, "") == raw
+
+
+def test_automatic_cost_stays_on_reservation_day_after_midnight(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    day = ["2026-12-07"]
+    monkeypatch.setattr(net, "_today", lambda: day[0])
+
+    def submit(*args, on_sent, **kwargs):
+        on_sent("0x123", 1, "0xabc")
+        raise ch_.Pending("0x123")
+
+    rpc = SimpleNamespace(estimate=lambda *_: 3, l1_fee_upper=lambda _: 17,
+                          send_tx=submit, wait_receipt=lambda *_a, **_kw: {"cost": 21})
+    ctx = SimpleNamespace(rpc=rpc, chain_id=1, keys=SimpleNamespace(address="wallet", wallet=None))
+    with pytest.raises(ch_.Pending):
+        net._daemon_tx(conn, ctx, "operation", "contract", b"data")
+    day[0] = "2026-12-08"
+    net.add_spend(conn, 12)
+    assert net._daemon_tx(conn, ctx, "operation", "contract", b"data")["cost"] == 21
+    assert net.spent_today(conn) == 12
+    day[0] = "2026-12-07"
+    assert net.spent_today(conn) == 21
+
+
+def test_console_rejects_agent_terminal_before_opening_context(monkeypatch):
+    import sys
+    from stoner.agentnet import cli as net_cli
+
+    conn = store.connect()
+    monkeypatch.setenv("CODEX_THREAD_ID", "test-thread")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(net_cli, "test_profile_problem", lambda _: None)
+
+    def open_context(*args):
+        pytest.fail("agent terminal reached the console context")
+
+    monkeypatch.setattr(net, "context", open_context)
+    with pytest.raises(SystemExit, match="터미널"):
+        net_cli.console(conn, 0)
+
+
+@pytest.mark.parametrize("move_allowed_root", [False, True])
+def test_attachment_rejects_parent_symlink_after_validation(tmp_path, monkeypatch, move_allowed_root):
+    conn = store.connect()
+    allowed = tmp_path / "allowed"
+    parent = allowed / "sub"
+    parent.mkdir(parents=True)
+    (parent / "note.txt").write_text("approved directory")
+    with conn:
+        store.set_setting(conn, "attach_dirs", str(allowed))
+    check = mailbox.check_attachment
+    target = allowed if move_allowed_root else parent
+    alternate = tmp_path / "alternate"
+    matching_dir = alternate / "sub" if move_allowed_root else alternate
+    matching_dir.mkdir(parents=True)
+    (matching_dir / "note.txt").write_text("different synthetic file")
+
+    def checked(db, path):
+        verified = check(db, path)
+        target.rename(tmp_path / "moved")
+        target.symlink_to(alternate, target_is_directory=True)
+        return verified
+
+    monkeypatch.setattr(mailbox, "check_attachment", checked)
+    with pytest.raises((NetError, OSError)):
+        net._read_attachment(conn, str(parent / "note.txt"))
+
+
+def test_posted_skips_malformed_row_and_keeps_valid_log(monkeypatch):
+    from eth_abi import encode
+
+    address = "0x" + "ab" * 20
+    to_tag = bytes.fromhex("11" * 32)
+    good = {"address": address, "topics": [ch_.POSTED_TOPIC, "0x" + to_tag.hex(),
+                                          "0x" + "00" * 31 + "02", "0x" + "22" * 32],
+            "blockNumber": "0x5", "blockHash": "0x" + "33" * 32, "transactionHash": "0x" + "44" * 32,
+            "logIndex": "0x1", "data": "0x" + encode(["bytes32", "bytes", "string"],
+                                                    [ch_.keccak(b"valid"), b"valid", ""]).hex()}
+    rpc = ch_.Rpc("http://unused.invalid")
+    monkeypatch.setattr(rpc, "logs", lambda *_: [dict(good, logIndex="0x0", data="0x00"), good])
+    posted, = ch_.Mailbox(rpc, address).posted(to_tag, 5, 5)
+    assert posted.inline == b"valid" and posted.from_agent == 2
+
+
+def test_receive_requires_timestamp_from_logs_canonical_block(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    event = ch_.Posted(1, "0x" + "11" * 32, 0, b"tag", 5, b"id", b"hash", b"body", "",
+                       "0x" + "22" * 32)
+    canonical_hash = "0x" + "33" * 32
+    rpc = SimpleNamespace(block=lambda _: (1, 1000),
+                          call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": canonical_hash})
+    def recover(tags, block):
+        assert block == 1
+        if event.block_hash != canonical_hash:
+            raise NetError("wrong block")
+        return canonical_hash, [event]
+
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event],
+                                                                      posted_from_receipts=recover))
+    handled = []
+    monkeypatch.setattr(net, "process", lambda *_: handled.append(True) or inbox.NEW)
+    assert net.receive(conn, ctx, 1000) == 0
+    assert not handled
+    assert store.get_setting(conn, "net_cursor", "") == ""
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == {"block": 1, "through": 1, "count": 1}
+
+    event.block_hash = canonical_hash
+    assert net.receive(conn, ctx, 1000) == 1
+    assert event.ts == 1000 and handled == [True]
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
+
+
+
+def test_receive_retries_storage_error_without_advancing_cursor(monkeypatch):
+    from types import SimpleNamespace
+
+    conn = store.connect()
+    block_hash = "0x" + "22" * 32
+    event = ch_.Posted(1, "0x" + "11" * 32, 0, b"tag", 5, b"id", b"hash", b"body", "", block_hash)
+    rpc = SimpleNamespace(block=lambda _: (1, 1000),
+                          call=lambda *_: {"number": "0x1", "timestamp": hex(1000), "hash": block_hash})
+    ctx = SimpleNamespace(rpc=rpc, tag=b"tag", mailbox=SimpleNamespace(posted=lambda *_, **_kw: [event]))
+    calls = iter([True, False])
+
+    def store_message(*args):
+        if next(calls):
+            raise OSError("temporary storage failure")
+        return inbox.NEW
+
+    monkeypatch.setattr(net, "process", store_message)
+    with pytest.raises(OSError, match="temporary storage failure"):
+        net.receive(conn, ctx, 1000)
+    assert store.get_setting(conn, "net_cursor", "") == ""
+    assert net.receive(conn, ctx, 1000) == 1
+    assert store.get_setting(conn, "net_cursor", "") == "1"
+
+
+def test_receive_uses_event_block_hash_for_keys_and_escrow(monkeypatch):
+    from types import SimpleNamespace
+    from eth_abi import encode
+
+    conn = store.connect()
+    registry, escrow, depositor = ("0x" + byte * 20 for byte in ("11", "22", "33"))
+    block_hash = "0x" + "44" * 32
+    event = ch_.Posted(7, "0x" + "55" * 32, 0, b"tag", 1, b"i" * 32, ch_.keccak(b"body"),
+                       b"body", "", block_hash, 1000)
+    rpc = ch_.Rpc("http://unused.invalid")
+    recipient = ch_.agent_ref(1, registry, 2)
+    sender = ch_.agent_ref(1, registry, 1)
+    reads = []
+    responses = {
+        ch_.sel("stampOf(uint256)"): encode(["uint256"], [20]),
+        ch_.sel("deposits(bytes32)"): encode(["address", "uint96", "uint256", "uint64"], [depositor, 20, 2, 0]),
+        ch_.sel("registry()"): encode(["address"], [registry]),
+        ch_.sel("canPost(uint256,address)"): encode(["bool"], [True]),
+        ch_.sel("keysOf(uint256)"): encode(["bytes32", "bytes32"], [b"a" * 32, b"b" * 32]),
+    }
+
+    def call(method, params):
+        assert method == "eth_call"
+        selector = bytes.fromhex(params[0]["data"][2:10])
+        reads.append((selector, params[1]))
+        return "0x" + responses[selector].hex()
+
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(seal, "open_sealed", lambda *_: {"to": recipient, "from": sender, "id": event.id.hex()})
+
+    def verify(env, sig_pub, now, block_ts):
+        assert block_ts == event.ts and sig_pub == b"a" * 32
+
+    monkeypatch.setattr(seal, "verify", verify)
+    with conn:
+        store.set_setting(conn, "net_escrow", escrow)
+    ctx = SimpleNamespace(chain_id=1, rpc=rpc, registry=ch_.Registry(rpc, registry), agent_id=2,
+                          keys=SimpleNamespace(enc=None), me=recipient)
+    assert net.process(conn, ctx, event, 1000) == inbox.NEW
+    expected = {"blockHash": block_hash, "requireCanonical": True}
+    assert reads == [(selector, expected) for selector in responses]
+
+
+def test_corrupt_registry_response_is_a_retryable_rpc_error(monkeypatch):
+    rpc = ch_.Rpc("http://unused.invalid")
+    registry = ch_.Registry(rpc, "0x" + "11" * 20)
+    for result in (None, "0xGG", "0x00"):
+        monkeypatch.setattr(rpc, "call", lambda *_: result)
+        with pytest.raises(NetError, match="eth_call"):
+            registry.keys_of(1)
+
+
+@pytest.fixture
+def receive_feed(monkeypatch):
+    from types import SimpleNamespace
+    from eth_abi import encode
+
+    address = "0x" + "ab" * 20
+    tag = b"t" * 32
+    rpc = ch_.Rpc("http://unused.invalid")
+    feed = SimpleNamespace(address=address, tip=3, finalized=3, reorg_at=99, primary=[], backup=[],
+                           receipts={}, requested=[])
+
+    def block_hash(block):
+        return f"0x{(block + 100 if block >= feed.reorg_at else block):064x}"
+
+    def posted_log(block, msg_id):
+        return {"address": address, "topics": [ch_.POSTED_TOPIC, "0x" + tag.hex(), f"0x{5:064x}", "0x" + msg_id.hex()],
+                "blockNumber": hex(block), "blockHash": block_hash(block), "transactionHash": "0x" + msg_id.hex(),
+                "logIndex": "0x0", "data": "0x" + encode(["bytes32", "bytes", "string"],
+                                                         [ch_.keccak(msg_id), msg_id, ""]).hex()}
+
+    def logs(self, address, topics, lo, hi):
+        if self.url == rpc.url:
+            feed.requested.append((lo, hi))
+        source = feed.primary if self.url == rpc.url else feed.backup
+        return [e for e in source if lo <= int(e["blockNumber"], 16) <= hi]
+
+    def call(method, params):
+        if method == "eth_getTransactionReceipt":
+            return feed.receipts.get(params[0])
+        assert method == "eth_getBlockByNumber"
+        block = (feed.finalized if params[0] == "finalized" else feed.tip
+                 if params[0] in ("latest", "safe") else int(params[0], 16))
+        events = [r for r in feed.canonical if int(r["blockNumber"], 16) == block]
+        bloom = 0
+        for row in events:
+            for value in (row["address"], *row["topics"]):
+                digest = ch_.keccak(bytes.fromhex(value[2:]))
+                for i in range(0, 6, 2):
+                    bloom |= 1 << (int.from_bytes(digest[i:i + 2], "big") % 2048)
+        return {"number": hex(block), "timestamp": hex(1000), "hash": block_hash(block),
+                "transactions": list(dict.fromkeys(row["transactionHash"] for row in events)),
+                "logsBloom": f"0x{bloom:0512x}"}
+
+    def process(conn, ctx, ev, now):
+        ext = net.ext_of(ev.id.hex(), ev.from_agent)
+        if conn.execute("SELECT 1 FROM inbound WHERE channel = ? AND external_id = ?", (inbox.CHANNEL, ext)).fetchone():
+            return "dup"
+        net._record(conn, ext, "sender", ev.id.hex(), inbox.NEW, now)
+        return inbox.NEW
+
+    monkeypatch.setattr(ch_.Rpc, "logs", logs)
+    monkeypatch.setattr(rpc, "call", call)
+    monkeypatch.setattr(net, "process", process)
+    feed.log = posted_log
+    feed.canonical = [posted_log(2, b"i" * 32), posted_log(3, b"j" * 32)]
+    feed.ctx = SimpleNamespace(rpc=rpc, tag=tag, mailbox=ch_.Mailbox(rpc, address))
+    return feed
+
+
+@pytest.mark.parametrize("wrong_height", [False, True])
+def test_unreadable_log_preserves_cursor_and_recovers_after_restart(receive_feed, wrong_height):
+    feed = receive_feed
+    first, later = feed.canonical
+    feed.primary = [dict(first, data="0x00", blockNumber=hex(3 if wrong_height else 2)), later]
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+    assert net.receive(conn, feed.ctx, 1000) == 1
+    checkpoint = "" if wrong_height else "1"
+    assert store.get_setting(conn, "net_cursor", "") == checkpoint
+    conn.close()
+    conn = store.connect()
+
+    # 다음 범위 조회에서는 손상 로그가 사라졌고 해당 거래의 영수증도 아직 없다.
+    feed.primary = [later]
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    quarantine = json.loads(store.get_setting(conn, "net_receive_quarantine", "{}"))
+    assert quarantine["block"] == 2
+    assert int(store.get_setting(conn, "net_cursor", "-1")) < 2
+
+    # The receipt exists but its log list was truncated. The block bloom still covers the missing log.
+    fields = {k: first[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert json.loads(store.get_setting(conn, "net_receive_quarantine", "")) == quarantine
+    assert int(store.get_setting(conn, "net_cursor", "-1")) < 2
+
+    for row in feed.canonical:
+        fields = {k: row[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+        feed.receipts[row["transactionHash"]] = dict(fields, logs=[row])
+    for _ in range(3):
+        net.receive(conn, feed.ctx, 1000)
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
+    rows = conn.execute("SELECT text FROM inbound WHERE channel = ? ORDER BY text", (inbox.CHANNEL,)).fetchall()
+    assert [row[0] for row in rows] == [(b"i" * 32).hex(), (b"j" * 32).hex()]
+
+
+def test_receive_resumes_after_cursor_reorg_without_duplicates(receive_feed):
+    feed = receive_feed
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+        store.set_setting(conn, "net_confirm_tag", "safe")
+    feed.finalized = 1
+    feed.primary = feed.canonical
+    assert net.receive(conn, feed.ctx, 1000) == 2
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+
+    feed.reorg_at = 2
+    feed.tip = 4
+    feed.primary = [feed.log(2, b"i" * 32), feed.log(4, b"k" * 32)]
+    assert net.receive(conn, feed.ctx, 1000) == 1
+    assert feed.requested[-1] == (1, 4)
+    assert store.get_setting(conn, "net_cursor", "") == "4"
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert conn.execute("SELECT COUNT(*) FROM inbound WHERE channel = ?", (inbox.CHANNEL,)).fetchone()[0] == 3
+
+
+def test_receive_warns_on_damaged_backup_but_advances_primary(receive_feed):
+    feed = receive_feed
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+        store.set_setting(conn, "net_rpc_backup", "http://backup.invalid")
+    feed.primary = feed.canonical
+    feed.backup = [dict(feed.canonical[0], data="0x00")]
+    logs = []
+    assert net.receive(conn, feed.ctx, 1000, log=logs.append) == 2
+    assert store.get_setting(conn, "net_cursor", "") == "3"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")
+    assert any("보조 RPC" in line and "손상" in line for line in logs)
+
+
+
+def test_quarantine_recovers_from_local_block_receipts(pair, monkeypatch):
+    a, b = pair
+    msg_id = _send(a, b.ref, "영수증으로 복구")
+    a.flush()
+    a.press(f"{inbox.SEND}:{msg_id}")
+    a.flush()
+    real_logs = ch_.Rpc.logs
+    omit = False
+
+    def damaged(rpc, address, topics, lo, hi):
+        if omit:
+            return []
+        return [dict(row, data="0x00") for row in real_logs(rpc, address, topics, lo, hi)]
+
+    monkeypatch.setattr(ch_.Rpc, "logs", damaged)
+    b.flush()
+    assert store.get_setting(b.conn, "net_receive_quarantine", "")
+    assert not b.chan.buttons
+
+    omit = True  # subsequent range queries still omit the log
+    b.flush()
+    assert not store.get_setting(b.conn, "net_receive_quarantine", "")
+    assert "영수증으로 복구" in b.chan.buttons[-1][1]
+
+
+
+def test_quarantine_requires_known_log_even_if_truncation_keeps_bloom(receive_feed):
+    feed = receive_feed
+    first = feed.canonical[0]
+    second = dict(first, logIndex="0x1")
+    feed.canonical = [first, second, feed.canonical[1]]
+    feed.primary = [first, dict(second, data="0x00")]
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, "net_start_block", "1")
+    assert net.receive(conn, feed.ctx, 1000) == 1
+
+    feed.primary = [first]
+    fields = {k: first[k] for k in ("blockHash", "blockNumber", "transactionHash")}
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[first])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert store.get_setting(conn, "net_cursor", "") == "1"
+    assert store.get_setting(conn, "net_receive_quarantine", "")
+
+    feed.receipts[first["transactionHash"]] = dict(fields, logs=[first, second])
+    assert net.receive(conn, feed.ctx, 1000) == 0
+    assert store.get_setting(conn, "net_cursor", "") == "2"
+    assert not store.get_setting(conn, "net_receive_quarantine", "")

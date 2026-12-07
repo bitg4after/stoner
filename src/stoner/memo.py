@@ -119,6 +119,47 @@ COLUMNS = ("id, body, author, work_unit_id, worktree_path, created_at, done_at, 
 # 승인 메모 (종류 칸 approved, 종류 칸이 빈 옛 메모는 본문 머리표). top 이 메모 탭과 승인 탭을 가를 때 씀
 APPROVED_SQL = ("(COALESCE(kind, '') = 'approved' OR (COALESCE(kind, '') = '' AND (ltrim(body, ' ' || char(9, 10, 13)) LIKE '[APPROVED]%' "
                 "OR ltrim(body, ' ' || char(9, 10, 13)) LIKE '[승인]%')))")
+# 사람이 직접 남긴 메모. author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔.
+# 근거는 **지금 본문**에 묶임 (human_ids): origin(top·terminal·channel) 을 붙인 때의 본문 해시(origin_hash)가 지금 본문과 같거나,
+# origin 이 없던 옛 채널 /memo 메모는 받은 원문(inbound.text)에 지금 본문이 그대로 있어야 함. 다른 경로(MCP·Rust MCP·세션)가
+# 본문을 고치면 해시가 달라져 근거가 사라짐. HUMAN_SQL 은 후보만 고르는 SQL 조건 (최종 판정은 human_ids).
+HUMAN_ORIGINS = ("top", "terminal", "channel")
+HUMAN_SQL = ("(origin IN ('top', 'terminal', 'channel') "
+             "OR id IN (SELECT memo_id FROM inbound WHERE memo_id IS NOT NULL))")
+
+
+def body_hash(body: str) -> str:
+    import hashlib
+    return hashlib.sha256((body or "").strip().encode()).hexdigest()[:32]
+
+
+def human_ids(conn, ids: list[int] | None = None) -> set[int]:
+    """사람이 직접 쓴 지금 본문이 확인되는 메모 ID (ids 를 주면 그중에서)."""
+    where = f"WHERE {HUMAN_SQL}" + (f" AND id IN ({','.join('?' * len(ids))})" if ids else "")
+    if ids is not None and not ids:
+        return set()
+    out = set()
+    for mid, body, origin, ohash in conn.execute(f"SELECT id, body, origin, origin_hash FROM memo {where}", ids or ()):
+        if origin in HUMAN_ORIGINS:
+            if ohash and ohash == body_hash(body):
+                out.add(mid)
+            continue
+        texts = [r[0] or "" for r in conn.execute("SELECT text FROM inbound WHERE memo_id = ?", (mid,))]
+        if body and any(_channel_body(x) == body.strip() for x in texts):
+            out.add(mid)
+    return out
+
+
+def _channel_body(text: str) -> str | None:
+    """채널 /memo 원문에서 ingress 가 메모로 남긴 본문 (명령·티켓 머리를 뗀 것). /memo 가 아니면 None."""
+    from stoner import ingress
+    cmd = ingress.COMMAND_RE.match(text or "")
+    if not cmd or cmd.group(1).lower() != "memo":
+        return None
+    rest = cmd.group(2).strip()
+    if km := ingress.TICKET_RE.match(rest):
+        rest = km.group(2).strip()
+    return rest
 
 
 def body_kind(body: str) -> str | None:
@@ -205,18 +246,36 @@ def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
 
 def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
         cwd: str | None = None, kind: str | None = None, source: str | None = None,
-        until: float | None = None, by_user: bool = False, for_user: bool = False) -> int:
+        until: float | None = None, by_user: bool = False, notify: bool = True, origin: str | None = None,
+        for_user: bool = False) -> int:
     """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고).
+    origin: 사람이 직접 남긴 경로 (HUMAN_ORIGINS 중 하나, 아니면 저장 안 함). 부르는 쪽이 사람임을 확인한 때만 줌.
+    notify: 저장한 뒤 미리알림 연동이 켜져 있으면 별도 프로세스로 반영 (기다리지 않음, _notify).
     for_user: 에이전트가 대화를 보고 사용자를 위해 남기는 메모 (사용자가 나중에 볼 것 — top 의 사용자 메모)."""
     now = now or time.time()
     kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
     unit, path = _unit_for(conn, cwd)
+    origin = origin if origin in HUMAN_ORIGINS and author is None else None
     with conn:
         cur = conn.execute(
-            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, for_user) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (body.strip(), author, ticket or unit, path, now, kind, source, until, int(bool(for_user))))
+            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, origin, "
+            "origin_hash, for_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (body.strip(), author, ticket or unit, path, now, kind, source, until, origin,
+             body_hash(body) if origin else None, int(bool(for_user))))
+    if notify:
+        _notify(conn, cur.lastrowid)
     return cur.lastrowid
+
+
+def _notify(conn, memo_id: int) -> None:
+    """미리알림 연동(reminders.kick)에 알림. 꺼져 있으면 설정 한 줄만 읽고 끝 (reminders 모듈도 안 불러옴).
+    어떤 실패도 메모 저장을 되돌리지 않음."""
+    try:
+        if conn.execute("SELECT 1 FROM setting WHERE key = 'reminders_enabled' AND value = '1'").fetchone():
+            from stoner import reminders
+            reminders.kick(conn, memo_id)
+    except Exception:
+        pass
 
 
 def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
@@ -257,8 +316,8 @@ def _last_change(m: Memo) -> tuple[int, float]:
 
 
 def done(conn, memo_id: int, now: float | None = None, undo: bool = False, source: str | None = None,
-         until: float | None = None) -> Memo:
-    """끝냄 표시 (undo 면 되돌림, 둘 다 changed_at 을 적음). 없으면 KeyError.
+         until: float | None = None, notify: bool = True) -> Memo:
+    """끝냄 표시 (undo 면 되돌림, 둘 다 changed_at 을 적음). 없으면 KeyError. notify 는 add 참고.
     닫힌 승인을 다시 열 때는 고치기와 같은 검사 (마지막 변경 뒤에 받은 사용자 메시지 source, 기한) → 아니면 ValueError."""
     old = get(conn, memo_id)
     if not old:
@@ -271,12 +330,17 @@ def done(conn, memo_id: int, now: float | None = None, undo: bool = False, sourc
     with conn:
         conn.execute("UPDATE memo SET done_at = ?, changed_at = ?, source = ?, until_at = ? WHERE id = ?",
                      (None if undo else now, now, new_source, new_until, memo_id))
+    if notify:
+        _notify(conn, memo_id)
     return get(conn, memo_id)
 
 
 def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: str | None = None,
-         until: float | None = None, now: float | None = None) -> Memo:
+         until: float | None = None, now: float | None = None, origin: str | None = None,
+         notify: bool = True) -> Memo:
     """내용·종류·근거·기한 고침 (붙은 작업·남긴 세션은 그대로, 준 것만 바뀜). 없으면 KeyError,
+    origin: 사람이 직접 고친 경로 (HUMAN_ORIGINS) — 주면 새 본문에 사람 근거를 다시 묶음. 안 주면 근거는 그대로라
+    본문이 바뀌면 해시가 달라져 사람 메모가 아니게 됨 (MCP·세션 편집).
     고칠 것이 없거나 approved 근거가 맞지 않으면 ValueError. 고친 결과가 approved 면 무엇을 고치든 이 메모의
     마지막 변경 뒤에 받은 사용자 메시지를 새 근거로 요구 (범위 넓히기·기한 늘리기·종류 바꿨다 되돌리기를 막음).
     approved 가 아닌 종류로 바꾸는 것(승인 거두기)은 근거 없이 됨."""
@@ -294,6 +358,11 @@ def edit(conn, memo_id: int, body: str | None, kind: str | None = None, source: 
     with conn:
         conn.execute("UPDATE memo SET body = ?, kind = ?, source = ?, until_at = ?, changed_at = ? WHERE id = ?",
                      (new_body, new_kind, new_source, new_until, now, memo_id))
+        if origin in HUMAN_ORIGINS and body:  # 본문을 직접 준 편집만 새 근거 (기한·종류만 고친 사람은 본문 작성자가 아님)
+            conn.execute("UPDATE memo SET origin = ?, origin_hash = ? WHERE id = ?",
+                         (origin, body_hash(new_body), memo_id))
+    if notify:
+        _notify(conn, memo_id)
     return get(conn, memo_id)
 
 

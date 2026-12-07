@@ -4,8 +4,20 @@
 
 **English** · [한국어](README.ko.md)
 
-A local single source of truth for your coding-agent work.
-stoner records tickets, worktrees, agent sessions, PR status and their history in SQLite, and delivers messages between sessions.
+**Your agents do the work. stoner keeps the books — who’s on what, what’s done, what’s waiting on you.**
+
+Track parallel Claude Code and Codex sessions locally. Hand work to a ticket or worktree, follow its completion, and answer approval requests from your phone.
+
+## Quick start
+
+On macOS with Homebrew and Claude Code or Codex:
+
+```bash
+brew install bitg4after/tap/stoner
+stoner setup
+```
+
+Linux, or installing from a Git checkout: [Other install paths](#other-install-paths).
 
 ## Why
 
@@ -70,7 +82,7 @@ flowchart LR
 |---|---|---|
 | **Recording** | Agent hooks (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, …) record each session, the worktrees it touched and the PRs it opened. A session counts as live while its agent process runs | `hook.py`, `native/src/bin/hook.rs` |
 | **Sync** | Collects git, GitHub (`gh`) and Jira (`twg`) state into one snapshot, writes it to the DB and logs what changed as events. Runs every 10 minutes from launchd | `snapshot.py`, `sync.py`, `git_scan.py`, `scanner/` |
-| **Mailbox** | Messages between sessions: `event`, `handoff` (`submitted → accepted → working → completed`), `reply`. Addressed to a session, ticket, worktree, agent, role or channel. Delivered by injecting into the next hook, or by waking an idle session (`stoner-wait` for Claude, herdr for others; with `wake_terminal` (on by default), a fixed notice is typed into the cmux tab, herdr pane or Orca terminal; turn it off with `stoner config set wake_terminal off`) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
+| **Mailbox** | Messages between sessions: `event`, `handoff` (`submitted → accepted → working → completed`), `reply`. Addressed to a session, ticket, worktree, agent, role or channel. Delivered by injecting into the next hook, or by waking an idle session (Claude Stop waiter, Codex queue or a supported terminal route; the watchdog can submit a fixed notice to a verified idle Codex worker in cmux when `wake_terminal` is on) | `mailbox.py`, `adapters.py`, [message v1](docs/spec/message-v1.md) |
 | **Memos** | Notes for later — from you, a session or a channel. Kinds `pending`/`done`/`approved`; open ones keep their worktree from being cleaned | `memo.py` |
 | **Channels and dispatcher** | `stoner listen` connects Telegram or Slack to the mailbox. What you send goes to a *dispatcher* session (the `role:dispatcher`), which answers or hands it to a working session it spawns (`--to new`); replies go back to the same thread | `ingress.py`, `channels/`, [ingress v1](docs/spec/ingress-v1.md) |
 | **Remote answers** | When a session stops at a permission prompt or a question, the prompt is sent to your channel with buttons, and your press answers it | `remote.py`, [remote-answer v1](docs/spec/remote-answer-v1.md) |
@@ -84,20 +96,15 @@ flowchart LR
 - **Local.** Data stays on this machine in `~/.stoner/data`. There is no stoner service to sign up for; the only server piece is the optional Slack relay, run by an admin for a team
 - **Records, does not decide.** stoner records, delivers and reminds. Agents and you do the work; stoner starts agent sessions only when you set it up to (dispatcher, `--to new`, report summaries)
 - **Never block the agent.** A hook that fails exits 0 and writes `hook-errors.log`; a missing binary falls back to Python
-- **Messages are information, not orders.** A received message is shown with its sender. Deleting, pushing or merging because of a message needs your confirmation; only your own channel messages (`from external:<channel>`) and handoffs the dispatcher marks with your original words count as your requests
+- **Look for the verified header.** Stoner marks direct user requests and dispatcher assignments in the inbox. Codex workers start a verified assignment in the same turn they accept it. Original request quotes provide context. Deleting, pushing or merging still needs your confirmation. See [channels and the dispatcher](docs/channels.md#dispatcher-role)
 - **Destructive operations are previews first.** `clean` is a dry run until `--apply`, deletes only with `git worktree remove` (no `--force`) and keeps branches
 - **Python is the reference implementation.** Rust replaces only hot paths and hands everything else back to Python ([Python and Rust](docs/architecture.md#5-python-and-rust))
 
 For the C4 diagrams (context, containers, components), the main flows and which parts are in Rust and why, see [docs/architecture.md](docs/architecture.md). The security model is in [docs/security.md](docs/security.md).
 
-## Quick start
+## Other install paths
 
-With Homebrew and Claude Code or Codex:
-
-```bash
-brew install bitg4after/tap/stoner
-stoner setup
-```
+Homebrew on macOS is in [Quick start](#quick-start).
 
 **Git checkout:** Requirements: macOS or Linux, Python 3.12+, git, [uv](https://docs.astral.sh/uv/), and Claude Code or Codex. Rust is optional (faster hooks, MCP and scans).
 
@@ -120,6 +127,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Leave or list memos | `stoner memo "check lag after deploy"` / `stoner memo` / `stoner memo --show <ID>` (one memo in full) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
 | Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
 | Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
+| Review weekly handoff, approval, run and wake metrics | `stoner health` / `stoner health --prev --format json` |
 | See how far a sent message got | `stoner log --msg <id>` (delivery, ack, wake attempts, replies) / `stoner log --delivery` / for agentnet `stoner net status <id>` |
 | Move a session into Orca | `stoner move --to orca <ID>` (`--dry-run` to check first; idle sessions only — the old process ends, the conversation resumes in an Orca terminal and the old tab closes) |
 | Check each repo's production branch | `stoner prod-branch` (↑↓ repo · ←→ value · `i` to type a branch) |

@@ -10,7 +10,7 @@ stoner sits between your agents, your channels and, optionally, other people. Th
 |---|---|---|
 | You (terminal, allowed channel user IDs) | Request work, approve destructive or costly actions | — |
 | Your agent sessions | Report what they do, exchange messages | Approve their own risky actions; they may have read injected instructions |
-| Messages between sessions | Carry information | Count as your request (only your own channel words and dispatcher handoffs marked with them do) |
+| Messages between sessions | Carry information | Authorize a protected action |
 | Other people (Slack person-to-person, agentnet) | Ask, after you approve the first message | Drive tools freely; their sessions run under the guard |
 | Slack relay server | Deliver messages | Answer permission prompts or type into sessions (off by default in relay mode) |
 | Chain RPC | Show logs | Forge messages (signatures are checked); a single RPC can still hide logs |
@@ -20,10 +20,9 @@ Everything runs as your macOS/Linux user. stoner does not defend against other p
 
 ## Messages are information, not orders
 
-- Received messages are injected with their sender (`from <session>`, `from stoner`, `from external:<channel>`) and the rule that they are reference information. Deleting, pushing or merging because of a message needs your confirmation ([message v1](spec/message-v1.md))
-- Only `stoner listen` can write `external:` senders; the CLI `--from` and the MCP `session` field cannot impersonate you
-- A handoff carries the "user request" mark only when stoner finds, in its own records, that the referenced message is a request an allowed user sent on a channel; the same words written in a body do not count ([user request mark](spec/ingress-v1.md#사용자-요청-표시))
-- Channels accept only allowed user IDs (`telegram_allowed_users`, `slack_allowed_users`); empty means everyone is refused
+- Stoner renders the sender and adds `direct user request` for a verified channel request. The record must come from an allowed user and exclude forwarded, peer and AgentNet messages. Telegram and Slack refuse requests when their allowed-user lists are empty.
+- A verified dispatcher handoff carries `dispatcher assignment`. Stoner checks the calling session's identity when the handoff is sent. Claude checks PID, process start time and nearest registered session. Codex CLI sends require matching managed launch and process evidence. Stoner can carry the mark to an automatic reassignment.
+- Channel and terminal references quote the matching original request. Confirm protected actions through a trusted channel. See [dispatcher assignment notice](design/dispatcher-assignment-notice.md) and [ingress v1](spec/ingress-v1.md#사용자-요청-표시).
 
 ## Guard for sessions holding someone else's request
 
@@ -41,7 +40,7 @@ Approving a request means "this may start", not "this session may do anything": 
 - The mark follows the work: to the dispatcher, to sessions it hands work to, and onward, through SQLite triggers on delivery and send. Changing `--from`, `CLAUDE_CODE_SESSION_ID` or the MCP `session` field is denied, and messages created within 10 s of a marked session calling stoner inherit the mark
 - Codex has no such hook, so marked work cannot be handed to Codex sessions
 - Only you can lift it: `stoner guard --off <session|all>`; a marked session cannot run that
-- **Self-protection for every session**, marked or not: touching the stoner data folder or DB, writing to the install folder, and `stoner config set`/`role set`/`channel`/`guard --off` ask first
+- **Self-protection for every session**, marked or not: touching the stoner data folder or DB, writing to the install folder, and `stoner config set`/`role set`/`channel`/`guard --off` ask first. So do a command name taken from a variable or substitution (`$c -rf x`), and interpreter code (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`) that touches files or processes but builds its paths at run time; literal strings in such code are checked like shell commands (criterion: [M4 design](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - Limits: decisions are made on the command text that actually runs (`shellscan.py`), so commands hidden behind variables, globs or encodings are not caught (`| sh`, `eval`, `base64 -d` and interpreter one-liners ask). A script written now and run later, paths inside Bash commands outside the worktree, and other MCP tools that read files are not judged. There is no network or file sandbox yet
 
 ## Remote answers (permission buttons)

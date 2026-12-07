@@ -350,6 +350,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return Err(Fail::Delegate),
     };
+    if agent == "claude" && event == "SessionStart" {
+        return Err(Fail::Delegate); // Python records the agent PID and start time together.
+    }
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
@@ -370,16 +373,29 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     let prs = created_prs(payload, event)?;
 
     let mut conn = db::open()?;
-    let state: Option<(Option<f64>, Option<i64>, Option<String>)> = conn
+    let state: Option<(Option<f64>, Option<i64>, Option<String>, bool)> = conn
         .query_row(
-            "SELECT ended_at, pid, continued_in FROM agent_session WHERE session_id = ?",
+            "SELECT ended_at, pid, continued_in, agent = 'claude' AND pid_start_id IS NULL \
+             FROM agent_session WHERE session_id = ?",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((ended, pid, continued)) = state else {
+    let Some((ended, pid, continued, legacy_claude)) = state else {
         return Err(Fail::Delegate);
     };
+    // Dispatcher prompts already delegate below. For Stop, only a legacy Claude
+    // registration can need the Python process-identity check.
+    if agent == "claude"
+        && event == "Stop"
+        && legacy_claude
+        && ended.is_none()
+        && continued.is_none()
+        && pid.is_some_and(|p| p > 1)
+        && mailbox::is_dispatcher(&conn, session_id)?
+    {
+        return Err(Fail::Delegate);
+    }
     let continued = continued.is_some_and(|c| !c.is_empty());
     if WAIT_CLEAR_EVENTS.contains(&event)
         && conn
@@ -570,8 +586,25 @@ fn deliver_mail(tx: &rusqlite::Transaction, session_id: &str, now: f64) -> R<Opt
     if pending.is_empty() {
         return Ok(None);
     }
+    if sending_hold(tx, session_id)? {
+        return Err(Fail::Delegate);
+    }
     mailbox::mark_delivered(tx, &pending, session_id, "hook-inject", now)?;
     Ok(Some(mailbox::render(tx, &pending, text::is_en(Some(tx)))?))
+}
+
+/// L4 legacy 다음 경로가 이 세션에 알리는 중인 점유(sending)가 있는지. 있으면 어느 메시지를 건너뛸지(점유자 생존·
+/// 시작 시각 판정)는 Python(mailbox.claim_pending)이 정함 → 넘김. 표가 없는(옛) DB 도 Python 에 넘김.
+/// 이 확인은 전달 기록과 같은 쓰기 트랜잭션 안에서 함 (점유 전환과 엇갈리지 않게).
+fn sending_hold(tx: &rusqlite::Transaction, session_id: &str) -> R<bool> {
+    tx.query_row(
+        "SELECT 1 FROM engine_receipt WHERE session_id = ? AND fallback_state = 'sending' LIMIT 1",
+        [session_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|_| Fail::Delegate)
 }
 
 /// hook.py `_report_nudge`: 주간 report 권유를 확인할 때인지. 요일·시각 계산은 Python(nudge.py) 한 곳에서만 하고,
@@ -970,7 +1003,7 @@ fn strip_heredocs(command: &str) -> String {
 /// guard._glob_options 처럼 명령(heredoc 본문 뺌)이 glob 옵션을 바꾸는지: 옵션 명령(setopt·unsetopt·emulate·shopt·
 /// set -o)·`options[`·셸을 옵션과 함께 부름(`zsh -o`·`zsh --이름`·`bash -O`) + 옵션 이름 (Python 과 같은 이름, 대소문자·
 /// `_` 무시), 또는 글자 하나 옵션 `-4`(GLOB_DOTS: `set -4`·`setopt -4`·`zsh -4`)·옵션 인자의 변수·치환(`setopt $o`·
-/// `zsh -o $o`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
+/// `zsh -o $o`·값 가운데 `zsh -o extended$g`). 셸이 벗기는 따옴표·`\` 는 지우고 봄(`"zsh"`·`z\sh`·`extended''glob`, guard._shell_unquoted). 보이면
 /// Python 에 넘김
 fn glob_options(command: &str) -> bool {
     static SWITCH: OnceLock<Regex> = OnceLock::new();
@@ -987,7 +1020,7 @@ fn glob_options(command: &str) -> bool {
         .is_match(&text)
         || lazy(
             &VAR,
-            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--|[-+][A-Za-bd-z]*(?:[oO]\s+)?)[$`]",
+            r"(?:^|[\s;&|(])(?:setopt|unsetopt|emulate|shopt)\s[^\n;&|]*?[$`]|(?:^|[\s;&|(])set\s+[-+]+[A-Za-z0-9]*(?:[oO]\s+[^\s;&|$`]*)?[$`]|(?:^|[\s;&|(])options\[[^\]\n]*[$`]|(?:^|[\s;&|(/])(?:zsh|bash|ksh|sh)(?:\s+(?:--[A-Za-z0-9_-]+|[-+][A-Za-bd-z0-9]*|[A-Za-z_]+))*?\s+(?:--[A-Za-z0-9_-]*|[-+][A-Za-bd-z]*(?:[oO]\s+[^\s;&|$`]*)?)[$`]",
         )
         .is_match(&text)
         || (lazy(
@@ -1022,6 +1055,29 @@ const NESTED_SHELL: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish)\
 /// guard._SHELL_WORD 와 같음: 셸·source·`.` 낱말
 const SHELL_WORD: &str = r"(?:^|[\s;&|()<>`/])(?:(?:ba|da|z|k|mk|ya)?sh|fish|source|\.)(?:[\s;&|()<>`]|$)";
 
+/// guard._dynamic_head 보다 넓게: 명령 자리(줄 처음·`;&|({`·줄바꿈·백틱·`$(`·`then`·`sudo` 같은 앞말 뒤, 변수 대입 뒤)에
+/// 변수·치환(`$c`·`"$c"`·`${c}r`·`$(…)`·백틱)이 오면 true → Python 이 판정 (무엇을 실행할지 몰라 확인)
+fn dynamic_command(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    (command.contains('$') || command.contains('`')) && lazy(&RE, DYNAMIC_COMMAND).is_match(command)
+}
+
+const DYNAMIC_COMMAND: &str = r#"(?:^|[;&|({\n`]|\$\(|(?:^|\s)(?:do|then|else|elif|if|while|until|time|nohup|command|builtin|exec|env|sudo|doas|nice|!)\s)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*["']?(?:\$[{(A-Za-z_0-9@*#?!$-]|`)"#;
+
+/// guard._inline_codes 보다 넓게: 인터프리터 코드 문자열 옵션(`python -c`·`node -e|-p|--eval|--print`·`ruby -e`·
+/// `perl -e|-E`·`php -r`·`deno eval`)이 따옴표·`\` 를 벗긴 글에 보이면 true → Python 이 코드를 판정.
+/// 이름은 셸이 읽는 대로 먼저 정규화한 뒤 찾음 (`py''thon3`·`p\ython3`·`"pyth"on3` 도 Python 의 낱말과 같게, #163 리뷰)
+fn inline_code(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let text = command.replace("\\\n", "").replace(['"', '\'', '\\'], "");
+    if !["python", "pypy", "node", "bun", "deno", "ruby", "perl", "php"].iter().any(|k| text.contains(k)) {
+        return false;
+    }
+    lazy(&RE, INLINE_CODE).is_match(&text)
+}
+
+const INLINE_CODE: &str = r"(?:^|[\s;&|(`/])(?:(?:python|pypy)[0-9.]*[^\n;&|]*?\s-[A-Za-z]*c|(?:node|nodejs|bun|ruby|perl|php)[^\n;&|]*?\s(?:-[A-Za-z]*[eEpr]|--eval|--print)|deno\s+eval)";
+
 /// guard.MAX_COMMAND_WORDS·MAX_COMMAND_BYTES 와 같음: heredoc 본문을 뺀 명령이 이보다 크면 분석하지 않음
 const MAX_COMMAND_WORDS: usize = 10_000;
 const MAX_COMMAND_BYTES: usize = 200_000;
@@ -1038,6 +1094,8 @@ fn too_large(command: &str) -> bool {
 /// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
 /// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
+/// 마감 확인을 쓰는 데 기다리는 시간: 호출자가 출력을 안 읽어 막혀도 HOOK_DEADLINE + 이만큼에 끝남 (5초 안)
+const ANSWER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
 static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -1258,7 +1316,7 @@ fn resolved_paths(payload: &Map<String, Value>, cwd: &str) -> Option<Vec<String>
     let raw: Vec<String> = match (payload.get("tool_name").and_then(Value::as_str), ti.get("command")) {
         (Some("Bash"), Some(Value::String(c))) => {
             // 경로처럼 안 보이는 낱말은 cwd 에 실제로 있을 때만 (guard._bare_words, lstat 한 번)
-            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) {
+            if too_large(c) || zsh_only(c) || glob_options(c) || nested_shell(c) || dynamic_command(c) || inline_code(c) {
                 return None;
             }
             let (mut paths, bare, globs) = command_words(c)?;
@@ -1349,6 +1407,13 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         seen.push_str(p);
     }
     let conn = db::open()?;
+    // M4 일회 예외(guard_exception)가 켜져 있으면 Bash 는 모두 Python 이 판정: 표 판정기의 자기 보호 규칙은 stoner 낱말 없이도
+    // 확인을 띄우고(launchctl setenv 등), 그 확인을 승인된 예외가 한 번만 풀 수 있음. 승인 여부는 Python 이 봄 (넓게 넘김)
+    if payload.get("tool_name").and_then(Value::as_str) == Some("Bash")
+        && db::get_setting(&conn, "guard_exceptions")?.as_deref().map(str::trim) == Some("on")
+    {
+        return Err(Fail::Delegate);
+    }
     // dispatcher 원칙 파일 쓰기 확인 (guard.principles_path): 이름만 보고 넘기고, 경로가 맞는지는 Python 이 판정
     if let Some(raw) = db::get_setting(&conn, "dispatcher_principles")? {
         let raw = raw.trim();
@@ -1628,17 +1693,18 @@ fn delegated_decision(out: &[u8], ok: bool) -> Result<Option<&[u8]>, &'static st
     if out.iter().all(u8::is_ascii_whitespace) {
         return if ok { Ok(None) } else { Err("Python 판정이 출력 없이 비정상 종료") };
     }
-    let Ok(Value::Object(v)) = serde_json::from_slice::<Value>(out) else {
-        return Err("Python 판정 출력이 JSON 객체가 아님");
+    let Ok(v) = serde_json::from_slice::<Value>(out) else {
+        return Err("Python 판정 출력이 JSON 이 아님");
     };
-    let decision = v.get("hookSpecificOutput").and_then(|h| h.get("permissionDecision"));
-    let decision = match decision {
-        None => None,
-        Some(Value::String(d)) if ["allow", "deny", "ask"].contains(&d.as_str()) => Some(d.as_str()),
-        Some(_) => return Err("Python 판정 출력의 permissionDecision 이 올바르지 않음"),
-    };
+    // 내용이 있으면 guard 가 내는 PreToolUse 판정 모양이어야 함: 이벤트 이름과 결정 값이 모두 맞아야 전달 (#157 3차 리뷰)
+    let spec = v.get("hookSpecificOutput");
+    if spec.and_then(|h| h.get("hookEventName")).and_then(Value::as_str) != Some("PreToolUse") {
+        return Err("Python 판정 출력에 PreToolUse 이벤트 이름이 없음");
+    }
+    let decision = spec.and_then(|h| h.get("permissionDecision")).and_then(Value::as_str);
     match (ok, decision) {
-        (true, _) | (false, Some("deny")) => Ok(Some(out)),
+        (true, Some("allow" | "deny" | "ask")) | (false, Some("deny")) => Ok(Some(out)),
+        (true, _) => Err("Python 판정 출력의 permissionDecision 이 없거나 올바르지 않음"),
         (false, _) => Err("Python 판정이 비정상 종료"),
     }
 }
@@ -1656,9 +1722,24 @@ fn claim_answer() -> bool {
     ANSWERED.compare_exchange(false, true, SeqCst, SeqCst).is_ok()
 }
 
+/// 감시 시계가 마감에 이르렀음 (응답권을 잡기 전에 켬): 그 뒤로 프로세스 종료는 감시 시계가 맡음 (#158 리뷰)
+static DEADLINE_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 감시 시계가 마감에 이르렀으면 이 스레드는 끝내지 않고 기다림 — 감시 시계가 확인을 쓰고 _exit 함
+fn yield_to_watchdog() {
+    if DEADLINE_FIRED.load(std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 fn answer(out: Option<&[u8]>) {
     if !claim_answer() {
-        return;
+        // 응답권은 main 이 한 번만 찾으므로, 잃었다면 감시 시계가 잡은 것: 그 확인이 나가고 끝날 때까지 기다림
+        loop {
+            std::thread::park();
+        }
     }
     if let Some(out) = out.filter(|o| !o.is_empty()) {
         let mut stdout = std::io::stdout();
@@ -1682,6 +1763,10 @@ fn start_watchdog() {
         if WATCH.load(SeqCst) == 2 {
             return;
         }
+        // 응답권을 먼저 잡고 나서 그룹을 끝냄: 그룹 종료로 풀려난 위임 경로가 다른 답(무응답·위임 실패)을 먼저 내지 못하게
+        // (#157 3차 리뷰). 이미 다른 경로가 답했으면 그 답을 둠
+        DEADLINE_FIRED.store(true, SeqCst);
+        let mine = claim_answer();
         let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
             // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
@@ -1689,12 +1774,22 @@ fn start_watchdog() {
                 libc::kill(-group, libc::SIGKILL);
             }
         }
-        if claim_answer() {
-            let out = format!("{}\n", overtime_ask());
-            // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
-            unsafe {
-                libc::write(1, out.as_ptr().cast(), out.len());
-            }
+        if mine {
+            // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Some(ms) = db::env_nonempty("STONER_TEST_DEADLINE_WRITE_DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
+                    // 시험용 지연 주입: 다른 스레드가 먼저 프로세스를 끝낼 수 있는지 봄 (ANSWER_WRITE_WAIT 안으로 제한)
+                    std::thread::sleep(std::time::Duration::from_millis(ms.min(150)));
+                }
+                let out = format!("{}\n", overtime_ask());
+                // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
+                unsafe {
+                    libc::write(1, out.as_ptr().cast(), out.len());
+                }
+                let _ = done.send(());
+            });
+            let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
         }
         // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
         unsafe { libc::_exit(0) }
@@ -1785,6 +1880,7 @@ fn main() {
         // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
         check_slow(&raw, ms);
     }
+    yield_to_watchdog(); // 마감에 이르렀으면 종료는 감시 시계가 (그 확인이 나가기 전에 끝내지 않게)
     exit(0);
 }
 
@@ -1948,6 +2044,34 @@ mod tests {
                   "bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
                   "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"", "bash --norc -c 'ls -o $x'"] {
             assert!(!glob_options(c), "{c:?}");
+        }
+        // #155 후속: 옵션 값 가운데의 변수
+        for c in ["zsh -o extended$g -c x", "set -o extended$g", "zsh --extended$g -c x", "bash -O ext$g -c x"] {
+            assert!(glob_options(c), "{c:?}");
+        }
+        for c in ["zsh -o pipefail -c 'curl -o x$y'", "bash -c 'ls -o x$y'"] {
+            assert!(!glob_options(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn dynamic_commands_and_inline_code_are_handed_to_python() {
+        for c in ["c=rm; $c -rf x", "\"$c\" -rf x", "${c}r config set x 1", "ls | $c", "$(echo rm) -rf x",
+                  "`echo rm` -rf x", "x=1 $c y", "sudo $c x", "if true; then $c; fi", "echo $($c x)"] {
+            assert!(dynamic_command(c), "{c:?}");
+        }
+        for c in ["echo $HOME", "cat $f", "for f in *.md; do wc -l $f; done", "x=$(ls); echo $x", "git status"] {
+            assert!(!dynamic_command(c), "{c:?}");
+        }
+        for c in ["python3 -c 'print(1)'", "python3 -Ic x", "uv run python -c x", ".venv/bin/python3 -c x",
+                  "node -e x", "node --eval x", "node -p x", "ruby -e x", "perl -lne x", "perl -E x", "php -r x",
+                  "deno eval x", "\"python3\" -c x", "echo $(python3 -c x)",
+                  // #163 리뷰 ③: 셸이 벗기는 따옴표·`\` 로 쓴 이름도 (정규화한 뒤 찾음)
+                  "py''thon3 -c x", "p\\ython3 -c x", "\"pyth\"on3 -c x", "no''de -e x", "pe\\rl -e x"] {
+            assert!(inline_code(c), "{c:?}");
+        }
+        for c in ["python3 -m pytest -q", "python3 script.py", "node app.js", "git status", "echo python"] {
+            assert!(!inline_code(c), "{c:?}");
         }
     }
 

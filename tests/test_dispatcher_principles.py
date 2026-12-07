@@ -194,9 +194,9 @@ def test_guide_matches_reply_behaviour(monkeypatch):
     monkeypatch.setenv("STONER_LANG", "en")
     en = net_cli.guide()
     assert "Send confirmation again" not in en and "without a Send confirmation" in en
-    assert "`from external:net` 은 제외" in ingress.DISPATCHER_PROMPT["ko"]
+    assert "`from external:<채널> · 사용자 직접 요청`" in ingress.DISPATCHER_PROMPT["ko"]
     assert "`from external:net` 은 사용자 본인이 아니라" in ingress.DISPATCHER_PROMPT["ko"]
-    assert "except `from external:net`" in ingress.DISPATCHER_PROMPT["en"]
+    assert "`from external:<channel> · direct user request`" in ingress.DISPATCHER_PROMPT["en"]
     assert "`from external:net` is not the user" in ingress.DISPATCHER_PROMPT["en"]
 
 

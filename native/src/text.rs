@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 const STRINGS_JSON: &str = include_str!("../../src/stoner/shared/strings.json");
 const MCP_TOOLS_JSON: &str = include_str!("../../src/stoner/shared/mcp_tools.json");
+const FEATURES_JSON: &str = include_str!("../../src/stoner/shared/features.json");
 
 fn strings() -> &'static Map<String, Value> {
     static S: OnceLock<Map<String, Value>> = OnceLock::new();
@@ -92,6 +93,31 @@ fn localize(v: &Value, en: bool) -> Value {
 pub fn mcp_tools(en: bool) -> Value {
     let raw: Value = serde_json::from_str(MCP_TOOLS_JSON).expect("shared/mcp_tools.json");
     localize(&raw, en)
+}
+
+/// features.visible_tools: 꺼진 확장(L1 프리셋)의 도구를 뺀 tools/list 결과.
+/// setting features 가 없으면(프리셋 전 설치) 모두 켜짐. 도구 → 확장 이름은 shared/features.json
+pub fn visible_mcp_tools(conn: &Connection, en: bool) -> rusqlite::Result<Value> {
+    let tools = mcp_tools(en);
+    let chosen: Option<String> = conn
+        .query_row("SELECT value FROM setting WHERE key = 'features'", [], |r| r.get(0))
+        .optional()?;
+    let Some(chosen) = chosen else { return Ok(tools) };
+    let on: Vec<&str> = chosen.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    let map: Value = serde_json::from_str(FEATURES_JSON).expect("shared/features.json");
+    let owner = |name: &str| map["tools"].get(name).and_then(Value::as_str).map(str::to_string);
+    Ok(match tools {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|t| match t.get("name").and_then(Value::as_str).and_then(owner) {
+                    Some(feature) => on.contains(&feature.as_str()),
+                    None => true,
+                })
+                .collect(),
+        ),
+        other => other,
+    })
 }
 
 /// report.ago

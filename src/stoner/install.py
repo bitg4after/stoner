@@ -26,6 +26,19 @@ _EN = {
     "설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})":
         "installed: {plist} (dispatcher watchdog every {n}s, channel {channel})",
     "매주 월요일 {at}": "every Monday {at}", "매일 {at}": "every day {at}",
+    "설치: {plist} ({n}초마다 사용자 메모 → 미리알림)": "installed: {plist} (user memos → Reminders every {n}s)",
+    "처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)":
+        "allow the one-time prompt to control 'Reminders' (if you denied it: System Settings → Privacy & Security → "
+        "Automation)",
+    "미리알림 연동 실패: {code}": "Reminders sync failed: {code}",
+    "미리알림 정리 {n}건 · 실패 {f}건 (실패한 것은 연결을 남김 → 다시 --uninstall --purge)":
+        "cleaned up {n} reminders · {f} failed (failed ones keep their link → run --uninstall --purge again)",
+    "이전 등록 복구도 실패: {err} — 미리알림 연동을 껐음. 다시 켜려면 stoner install-reminders":
+        "restoring the previous registration also failed: {err} — Reminders sync is now off. Run stoner install-reminders "
+        "to turn it on again",
+    "대상: 미리알림 앱의 기본 계정 안의 목록 '{name}'. 로컬에만 두려면 미리알림 설정에서 기본 계정을 '나의 Mac에' 로":
+        "target: the list '{name}' in the Reminders default account. To keep it local only, set the default account "
+        "to 'On My Mac' in Reminders settings",
     "{path} 없음 → 건너뜀": "{path} not found → skipped",
     "이 Codex 스킬 연결을 적용할까?": "Apply this Codex skill link?",
     "{target} 이미 연결됨": "{target} already linked",
@@ -52,6 +65,25 @@ _EN = {
     "stoner listen 다시 시작 실패: {err}": "failed to restart stoner listen: {err}",
     "stoner listen 상시 실행이 등록돼 있지 않음 → stoner install-listen 또는 stoner channel setup":
         "stoner listen is not registered to run always → stoner install-listen or stoner channel setup",
+    "listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}":
+        "PYTHONPATH in the listen plist points to code other than the install: {path}",
+    "listen plist 의 Program(실행 파일)이 설치본과 다름: {exe} (설치본 {installed})":
+        "the listen plist Program (executable) differs from the install: {exe} (install: {installed})",
+    "listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})":
+        "the listen plist runs a different executable: {exe} (install: {installed})",
+    "listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: 인자 {n}개, {pos}번째 인자부터 다름{opts} "
+    "(기대: listen --channel {names})":
+        "the listen plist command differs from what install-listen writes: {n} arguments, different from argument "
+        "{pos}{opts} (expected: listen --channel {names})",
+    ", 모르는 옵션 {names}": ", unknown options {names}",
+    "실행 중인 listen(pid {pid})의 버전을 확인할 수 없음 (listen {version} · 설치본 {installed})":
+        "cannot tell the running listen's (pid {pid}) version (listen {version} · install {installed})",
+    "실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})":
+        "the running listen (pid {pid}) loads code from {module} (install: {installed})",
+    "실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)":
+        "the running listen (pid {pid}) is version {version} (install: {installed}) → restart it (stoner listen --restart)",
+    "실행 중인 listen(pid {pid})이 코드 기록을 남기지 않음 (이 확인 전 코드로 뜸) → 어떤 코드인지 모름":
+        "the running listen (pid {pid}) left no code record (started by code older than this check) → its code is unknown",
 }
 t = i18n.translator(_EN)
 
@@ -174,6 +206,163 @@ def listen_plist_path() -> Path:
     return LAUNCH_AGENTS / f"{LISTEN_LABEL}.plist"
 
 
+# ---------- listen 이 설치본 코드로 도는지 (doctor) ----------
+# 2026-12-06: plist 에 손으로 넣은 PYTHONPATH 로 listen 만 옛 실험 코드로 돌아, listen 쪽 재설계 기능이 설정과 상관없이
+# 꺼져 있었음. listen 은 시작할 때 자기 코드 위치·버전을 남기고, doctor 가 plist 와 그 기록을 설치본과 비교함.
+
+def _version_of(module: Path) -> str | None:
+    """이 stoner 패키지 폴더의 버전. 소스 트리(src/stoner 옆 pyproject.toml)면 그 값, 아니면(wheel·brew 등) 설치한
+    배포 패키지 메타데이터 (#176 리뷰 5: wheel 설치에서 None 이던 것). 둘 다 없으면 None (미확인)."""
+    import importlib.metadata
+    from stoner import updates
+    pyproject = module.parent.parent / "pyproject.toml"
+    if module.parent.name == "src" and pyproject.is_file():
+        text = pyproject.read_text(errors="replace")
+        if re.search(r'^name\s*=\s*"stoner"', text, re.M) and (version := updates._version(text)):
+            return version
+    try:
+        return importlib.metadata.version("stoner")
+    except Exception:
+        return None
+
+
+def code_identity() -> dict:
+    """지금 프로세스가 불러온 stoner 코드 위치와 버전."""
+    import stoner
+    module = Path(stoner.__file__).resolve().parent
+    return {"module": str(module), "version": _version_of(module)}
+
+
+def listen_code_path() -> Path:
+    return store.db_path().parent / "listen-code.json"  # listen.lock 옆 (DB 하나에 listen 하나)
+
+
+def record_listen_code() -> None:
+    """listen 시작 때 (lock 을 잡은 뒤) 코드 위치·버전을 남김. 실패해도 listen 은 그대로 돔.
+    같은 폴더의 새 임시 일반 파일(O_EXCL, 0600)에 다 쓴 뒤 os.replace 로 바꿈: 기존 경로가 심볼릭 링크여도 가리키는
+    파일을 건드리지 않고, 쓰다 멈추면 마지막 정상 기록이 남음 (#176 리뷰 7)."""
+    import tempfile
+    import time
+    path = listen_code_path()
+    tmp = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".listen-code.", suffix=".tmp", dir=path.parent)  # 0600, 새 파일만
+        with os.fdopen(fd, "w") as f:
+            json.dump({"pid": os.getpid(), "started": time.time(), **code_identity()}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except (OSError, TypeError, ValueError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _same_file(a: str, b: str) -> bool:
+    return a == b or Path(a).resolve() == Path(b).resolve()
+
+
+def _other_stoner_paths(pythonpath: str) -> list[str]:
+    """PYTHONPATH 항목 중 설치본이 아닌 stoner 패키지를 담은 것. 재정의 자체(설치본 폴더·stoner 없는 폴더·없는 폴더)는
+    stoner 코드를 바꾸지 않으므로 빼고, 실제로 다른 stoner 를 먼저 불러오게 하는 것만 (#176 리뷰 4)."""
+    mine = Path(code_identity()["module"]).resolve()
+    out = []
+    for entry in (p for p in pythonpath.split(os.pathsep) if p.strip()):
+        pkg = Path(entry).expanduser() / "stoner"
+        if (pkg / "__init__.py").is_file() and pkg.resolve() != mine:
+            out.append(entry)
+    return out
+
+
+def _plist_problems(data: dict) -> list[str]:
+    out = []
+    env = data.get("EnvironmentVariables") or {}
+    if other := _other_stoner_paths(str(env.get("PYTHONPATH") or "")):
+        out.append(t("listen plist 의 PYTHONPATH 가 설치본이 아닌 코드를 가리킴: {path}", path=os.pathsep.join(other)))
+    args = [str(a) for a in data.get("ProgramArguments") or []]
+    installed = distribution.command()
+    # launchd 는 Program 이 있으면 그것을 실행하고 ProgramArguments[0] 은 argv[0] 일 뿐 (#176 2차 리뷰 ②)
+    program = data.get("Program")
+    if program is not None:
+        if not _same_file(str(program), installed):
+            out.append(t("listen plist 의 Program(실행 파일)이 설치본과 다름: {exe} (설치본 {installed})",
+                         exe=program, installed=installed))
+    elif args and not _same_file(args[0], installed):
+        out.append(t("listen plist 의 실행 파일이 설치본과 다름: {exe} (설치본 {installed})", exe=args[0], installed=installed))
+    if shape := _args_shape_problem(args[1:]):
+        out.append(shape)
+    return out
+
+
+def _args_shape_problem(rest: list[str]) -> str | None:
+    """인자 배열이 install-listen 이 쓰는 모양(listen --channel <알려진 채널>)과 다르면 안내 한 줄.
+    값은 보이지 않음: 처음 다른 자리, 인자 수, 모르는 옵션 이름(= 뒤 값 뺌)만 (#176 2차 리뷰 ③ — 수동 설치의 토큰 등)."""
+    from stoner import channels
+    expected = ["listen", "--channel", None]  # None: 알려진 채널 이름
+    ok = [w == e if e else w in channels.NAMES for w, e in zip(rest, expected)]
+    if len(rest) == len(expected) and all(ok):
+        return None
+    pos = (ok.index(False) if False in ok else min(len(rest), len(expected))) + 1
+    unknown = list(dict.fromkeys(w.split("=", 1)[0] for w in rest if w.startswith("-") and w.split("=", 1)[0] != "--channel"))
+    opts = t(", 모르는 옵션 {names}", names=" ".join(unknown)) if unknown else ""
+    return t("listen plist 의 명령이 install-listen 이 쓰는 모양과 다름: 인자 {n}개, {pos}번째 인자부터 다름{opts} "
+             "(기대: listen --channel {names})", n=len(rest), pos=pos, opts=opts, names="|".join(channels.NAMES))
+
+
+def _running_problems() -> list[str]:
+    try:
+        pid = int((store.db_path().parent / "listen.lock").read_text().strip() or 0)
+    except (OSError, ValueError):
+        return []
+    if not store._alive(pid):
+        return []
+    try:
+        record = json.loads(listen_code_path().read_text())
+    except (OSError, ValueError):
+        record = {}
+    if not isinstance(record, dict) or record.get("pid") != pid:
+        return [t("실행 중인 listen(pid {pid})이 코드 기록을 남기지 않음 (이 확인 전 코드로 뜸) → 어떤 코드인지 모름", pid=pid)]
+    mine = code_identity()
+    module = str(record.get("module") or "")
+    if module and not _same_file(module, mine["module"]):
+        return [t("실행 중인 listen(pid {pid})의 코드: {module} (설치본 {installed})", pid=pid, module=module,
+                  installed=mine["module"])]
+    version = record.get("version")
+    if not version or not mine["version"]:  # 모르면 같다고 보지 않음 (#176 리뷰 5)
+        return [t("실행 중인 listen(pid {pid})의 버전을 확인할 수 없음 (listen {version} · 설치본 {installed})",
+                  pid=pid, version=version or "?", installed=mine["version"] or "?")]
+    if version != mine["version"]:
+        return [t("실행 중인 listen(pid {pid})의 버전: {version} (설치본 {installed}) → 다시 시작 필요 (stoner listen --restart)",
+                  pid=pid, version=version, installed=mine["version"])]
+    return []
+
+
+def listen_code_problems() -> list[str]:
+    """launchd listen 이 설치본과 다른 코드로 도는 근거 (없으면 빈 목록). plist 가 없거나 못 읽으면 판단하지 않음."""
+    try:
+        data = plistlib.loads(listen_plist_path().read_bytes())
+    except Exception:  # 없음·손상: 기존 doctor 판정(있다/없다)만
+        return []
+    if not isinstance(data, dict):
+        return []
+    return _plist_problems(data) + _running_problems()
+
+
+def listen_plist_channel() -> str | None:
+    """plist 에 적힌 --channel 값 (안내 문구용). 모르면 None."""
+    try:
+        args = [str(a) for a in plistlib.loads(listen_plist_path().read_bytes()).get("ProgramArguments") or []]
+    except Exception:
+        return None
+    return args[args.index("--channel") + 1] if "--channel" in args[:-1] else None
+
+
 def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = True) -> None:
     plist, data = listen_plist(channel)
     domain = f"gui/{os.getuid()}"
@@ -247,6 +436,90 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
     r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
     print(t("설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})", plist=plist, n=WATCHDOG_INTERVAL, channel=channel)
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
+
+
+REMINDERS_LABEL = "dev.stoner.reminders"
+REMINDERS_INTERVAL = 300
+
+
+def reminders_plist(interval_sec: int = REMINDERS_INTERVAL) -> tuple[Path, dict]:
+    """사용자 메모 → 미리알림 한 회차(reminders.py)를 interval 초마다. sync·listen 과 따로 → 미리알림 앱이 느리거나
+    권한 창이 떠도 그쪽이 멈추지 않음. 메모를 바꿀 때 바로 도는 회차가 실패해도 여기서 다시 함."""
+    base = schedule_plist(0)
+    log = str(store.data_dir() / "reminders.log")
+    data = {
+        "Label": REMINDERS_LABEL,
+        "ProgramArguments": [base["ProgramArguments"][0], "reminders", "sync", "--quiet"],
+        "StartInterval": interval_sec,
+        "RunAtLoad": True,
+        "EnvironmentVariables": base["EnvironmentVariables"],
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "Umask": base["Umask"],
+    }
+    return LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist", data
+
+
+def install_reminders(interval_sec: int, dry_run: bool, uninstall: bool, purge: bool = False) -> bool:
+    """켜기: launchd 등록이 **성공한 뒤에만** reminders_enabled=1 (메모를 바꿀 때 바로 반영도 이 설정으로 켜짐).
+    등록에 실패하면 이전 plist 를 되돌려 다시 등록하고 설정은 그대로 둠 (처음 설치면 꺼진 채). 돌려줌: 성공 여부.
+    끄기: launchd 해제 + 설정 끔. 목록·연결은 그대로 (purge 면 연결된 미리알림 항목만 지우고, 지우지 못한 것은 연결을 남김)."""
+    from stoner import reminders
+    plist, data = reminders_plist(interval_sec)
+    domain = f"gui/{os.getuid()}"
+    if uninstall:
+        if dry_run:
+            print(t("제거: {plist}", plist=plist))
+            return True
+        subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)
+        plist.unlink(missing_ok=True)
+        conn = store.connect()
+        with conn:
+            store.set_setting(conn, reminders.ENABLED, "0")
+        ok = True
+        if purge:
+            from stoner import reminders_osa
+            try:
+                removed, failed = reminders.purge(conn, reminders_osa.OsaAdapter())
+                print(t("미리알림 정리 {n}건 · 실패 {f}건 (실패한 것은 연결을 남김 → 다시 --uninstall --purge)",
+                        n=removed, f=failed))
+                ok = failed == 0
+            except reminders.ReminderError as e:
+                ok = False
+                print(t("미리알림 연동 실패: {code}", code=e.args[0] if e.args else "error"))
+        print(t("제거: {plist}", plist=plist))
+        return ok
+    print(plistlib.dumps(data).decode())
+    if dry_run:
+        return True
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    _private_log(data["StandardOutPath"])
+    previous = plist.read_bytes() if plist.exists() else None
+    subprocess.run(["launchctl", "bootout", f"{domain}/{REMINDERS_LABEL}"], capture_output=True)  # 재설치 대비
+    plist.write_bytes(plistlib.dumps(data))
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(t("등록 실패: {err}", err=r.stderr.strip()))
+        if previous is None:
+            plist.unlink(missing_ok=True)
+        else:  # 재설치 실패: 이전 등록으로 되돌림 (설정·5분 회차는 전과 같게)
+            plist.write_bytes(previous)
+            back = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+            if back.returncode != 0:  # 원복도 실패: 5분 회차가 없으니 즉시 반영도 끔 (켠 채로 두지 않음)
+                conn = store.connect()
+                with conn:
+                    store.set_setting(conn, reminders.ENABLED, "0")
+                print(t("이전 등록 복구도 실패: {err} — 미리알림 연동을 껐음. 다시 켜려면 stoner install-reminders",
+                        err=(back.stderr or "").strip()))
+        return False
+    conn = store.connect()
+    with conn:
+        store.set_setting(conn, reminders.ENABLED, "1")
+    print(t("설치: {plist} ({n}초마다 사용자 메모 → 미리알림)", plist=plist, n=interval_sec))
+    print(t("대상: 미리알림 앱의 기본 계정 안의 목록 '{name}'. 로컬에만 두려면 미리알림 설정에서 기본 계정을 '나의 Mac에' 로",
+            name=reminders.list_name(conn)))
+    print(t("처음 한 번 '미리알림' 제어 확인 창이 뜨면 허용 (거부했으면 시스템 설정 → 개인정보 보호 및 보안 → 자동화)"))
+    return True
 
 
 def skill_needs_relink(target: Path) -> bool:
@@ -553,8 +826,8 @@ def uninstall_skill(dry_run: bool) -> None:
 
 
 def uninstall_schedules(dry_run: bool) -> None:
-    """주기 sync·자동 report·디스패처 감시 launchd 등록 중 있는 것만 해제."""
-    for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist"] + \
+    """주기 sync·자동 report·디스패처 감시·미리알림 연동 launchd 등록 중 있는 것만 해제."""
+    for plist in [PLIST, LAUNCH_AGENTS / f"{WATCHDOG_LABEL}.plist", LAUNCH_AGENTS / f"{REMINDERS_LABEL}.plist"] + \
             [LAUNCH_AGENTS / f"dev.stoner.report.{kind}.plist" for kind in ("daily", "weekly")]:
         if not plist.exists():
             continue

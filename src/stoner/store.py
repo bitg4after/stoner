@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 import sqlite3
 import time
 import zlib
@@ -138,7 +139,34 @@ CREATE TABLE IF NOT EXISTS memo (
     done_at         REAL
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
     -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지),
+    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL), origin_hash(그때 본문 해시),
     -- for_user(1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 — top 의 사용자 메모)
+);
+-- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
+CREATE TABLE IF NOT EXISTS reminder_link (
+    memo_id         INTEGER PRIMARY KEY,   -- memo.id
+    reminder_id     TEXT NOT NULL UNIQUE,  -- 미리알림 항목 ID (x-apple-reminder://…)
+    list_id         TEXT NOT NULL,
+    pushed_hash     TEXT NOT NULL,         -- 마지막으로 보낸 (제목, 기한) 해시
+    pushed_done     INTEGER NOT NULL DEFAULT 0,  -- 마지막으로 맞춘 완료 여부 (어느 쪽이 체크를 바꿨는지 가림)
+    pushed_at       REAL NOT NULL,
+    seen_modified   REAL,                  -- 마지막으로 읽은 미리알림 수정 시각
+    removed_at      REAL                   -- 미리알림에서 지워짐 (다시 만들지 않음, stoner reminders sync --relink ID)
+);
+-- 미리알림 만들기 요청마다 붙이는 고유 표식 (메모 칸 'stoner #ID · token'). 만든 뒤 연결을 쓰기 전에 멈췄을 때
+-- 이 표식이 정확히 하나 맞는 항목만 다시 잇는다 (다른 DB 의 같은 번호 메모와 섞이지 않게)
+CREATE TABLE IF NOT EXISTS reminder_create (
+    memo_id         INTEGER PRIMARY KEY,
+    token           TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    list_name       TEXT NOT NULL DEFAULT ''  -- 만들려던 목록 (설정을 바꾼 뒤 멈춘 요청은 그 목록에서 정리)
+);
+-- 미리알림 op 가 실패한 메모: 다음 시도 시각을 늦춤. 연속 실패가 많으면 조치 필요로 알림 (reminders.STUCK_AFTER)
+CREATE TABLE IF NOT EXISTS reminder_fail (
+    memo_id         INTEGER PRIMARY KEY,
+    count           INTEGER NOT NULL,
+    error           TEXT NOT NULL,          -- 짧은 오류 코드만 (본문 없음)
+    next_at         REAL NOT NULL
 );
 -- 작업 태그 (tags.py). 작업 단위 하나에 여러 개. source: 붙인 경로 (cli·mcp·msg:<handoff ID>·이전 작업 단위 ID)
 CREATE TABLE IF NOT EXISTS work_tag (
@@ -322,7 +350,25 @@ CREATE TABLE IF NOT EXISTS spawned_work (
     spawned_at      REAL NOT NULL,
     closed_at       REAL,
     title           TEXT,
-    launch_expires_at REAL
+    launch_expires_at REAL,
+    engine          TEXT,
+    cwd             TEXT
+);
+-- Automatic replacements keep the current owner until this launch registers.
+CREATE TABLE IF NOT EXISTS assignment_launch_attempt (
+    task_id         INTEGER NOT NULL,
+    epoch           INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL,
+    launch_id       TEXT UNIQUE,
+    started_at      REAL NOT NULL,
+    retry_at        REAL NOT NULL,
+    owner           TEXT NOT NULL,
+    owner_seen_at   REAL,
+    lease_until     REAL,
+    approval_id     TEXT,
+    engine          TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    PRIMARY KEY (task_id, epoch)
 );
 -- 역할을 맡은 세션 (v1: dispatcher)
 CREATE TABLE IF NOT EXISTS session_role (
@@ -545,6 +591,7 @@ CREATE TABLE IF NOT EXISTS assignment (
     lease_until_active_tick REAL,
     ended_at        REAL,
     reason          TEXT,
+    verified_dispatcher_handoff_id TEXT,
     PRIMARY KEY (task_id, epoch)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
@@ -621,12 +668,60 @@ CREATE TABLE IF NOT EXISTS launch_intent (
     updated_at      REAL NOT NULL,
     UNIQUE (task_id, epoch)
 );
+-- L4 요청 원장 (engine_contract.DbLedger). 키 (어댑터, 연산, request ID) 하나에 한 줄: 어댑터를 부르기 전에 예약
+-- (receipt 가 timeout·unknown·in_flight) → 결과로 바꿈. messages: wake 의 메시지 ID JSON, fingerprint: 같은 요청인지,
+-- route: M8 이 판정한 어댑터·버전·요구 능력, reflected: 우편함 반영 끝, fallback: legacy 전송을 맡은 호출자가 있음,
+-- session_id·envelope: 복구할 때 같은 봉투로 이어 가려고 (설정·경로가 바뀌어도), notified: 미확정을 dispatcher 에 알림
+-- fallback_owner·fallback_until·fallback_state: legacy 다음 경로를 맡은 호출자("pid:토큰")·점유 만료·상태.
+-- claimed(맡음, 다음 경로 전) → sending(다음 경로 실행 직전에 자기 토큰으로 바꿈) → done(전달·계약 요청으로 넘김) ·
+-- void(실행 못 함 확인 또는 만료·죽은 프로세스의 claimed 를 후임이 무효화) · unknown(실행됐을 수 있음: 다시 보내지 않음)
+CREATE TABLE IF NOT EXISTS engine_receipt (
+    adapter         TEXT NOT NULL,
+    operation       TEXT NOT NULL,
+    request_id      TEXT NOT NULL,
+    receipt         TEXT NOT NULL,
+    messages        TEXT NOT NULL DEFAULT '[]',
+    fingerprint     TEXT,
+    route           TEXT,
+    reflected       INTEGER NOT NULL DEFAULT 0,
+    fallback        INTEGER NOT NULL DEFAULT 0,
+    session_id      TEXT,
+    envelope        TEXT,
+    notified        INTEGER NOT NULL DEFAULT 0,
+    fallback_owner  TEXT,
+    fallback_until  REAL,
+    fallback_state  TEXT,
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (adapter, operation, request_id)
+);
+-- M8 이 보낼 때 판정한 수신자별 경로 (send --require·MCP require). L4 가 실행할 때 이 요구 능력으로 다시 판정하고 근거로 남김
+CREATE TABLE IF NOT EXISTS engine_route (
+    message_id      TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    transport       TEXT,
+    adapter_version TEXT,
+    required        TEXT NOT NULL,
+    decided_at      REAL NOT NULL,
+    PRIMARY KEY (message_id, session_id)
+);
+-- L4 report receipt 이벤트 (중복 제거). 이벤트 ID 는 수신 세션·메시지·상태에 묶임
+CREATE TABLE IF NOT EXISTS engine_event (
+    adapter         TEXT NOT NULL,
+    event_id        TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    message_id      TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    receipt         TEXT NOT NULL,
+    at              REAL NOT NULL,
+    PRIMARY KEY (adapter, event_id)
+);
 """
 
 # 기존 DB 에 없는 컬럼을 추가하는 최소 마이그레이션
 MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_base", "INTEGER NOT NULL DEFAULT 0"),
               ("agent_session", "waiter_token", "TEXT"), ("pull_request", "title", "TEXT"),
               ("agent_session", "title", "TEXT"), ("agent_session", "continued_in", "TEXT"),
+              ("agent_session", "pid_start_id", "TEXT"),
               ("session_worktree", "worked_at", "REAL"), ("work_unit", "parent_title", "TEXT"),
               ("pull_request", "created_at", "REAL"), ("pull_request", "merged_at", "REAL"),
               ("pull_request", "github_updated_at", "REAL"),
@@ -651,10 +746,29 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("remote_ask", "worker_notice_channel", "TEXT"), ("remote_ask", "sent_channel", "TEXT"),
               ("user_run", "run_env", "TEXT"), ("user_run", "run_env_revision", "INTEGER"),
               ("user_run", "run_env_digest", "TEXT"), ("user_run", "run_env_pins", "TEXT"),
-              ("spawned_work", "launch_expires_at", "REAL"), ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0")]
+              ("spawned_work", "launch_expires_at", "REAL"),
+              ("spawned_work", "engine", "TEXT"), ("spawned_work", "cwd", "TEXT"),
+              # L4 #170 시험 설치(6e074ae)의 engine_receipt 에는 없던 열
+              ("engine_receipt", "session_id", "TEXT"), ("engine_receipt", "envelope", "TEXT"),
+              ("engine_receipt", "notified", "INTEGER NOT NULL DEFAULT 0"),
+              ("engine_receipt", "fallback_owner", "TEXT"), ("engine_receipt", "fallback_until", "REAL"),
+              ("engine_receipt", "fallback_state", "TEXT"),
+              # 이 확인 창과 함께 연 대기(session_wait.tool_use_id)의 키 (waittab.tool_key) — 그 창이 아직 열려 있는지 볼 때
+              ("remote_ask", "wait_key", "TEXT"),
+              # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
+              ("memo", "origin", "TEXT"),
+              # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐
+              ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''"),
+              ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0"),
+              # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
+              ("assignment", "verified_dispatcher_handoff_id", "TEXT"),
+              # 1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 (top 의 사용자 메모)
+              ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
+# 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
+POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"
 # SCHEMA·MIGRATIONS 가 바뀌면 값도 바뀌어서 다음 connect 때 테이블·컬럼을 다시 맞춤 (따로 올릴 필요 없음)
-SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS)).encode()) & 0x7FFFFFFF
+SCHEMA_VERSION = zlib.crc32((SCHEMA + repr(MIGRATIONS) + POST_MIGRATION).encode()) & 0x7FFFFFFF
 
 
 def _owner() -> str:
@@ -819,13 +933,31 @@ def _enable_wal(conn: sqlite3.Connection, timeout: float = 3) -> None:
             time.sleep(0.05)
 
 
+def _backfill_inbound_peer(conn: sqlite3.Connection) -> None:
+    """Recover peer provenance for older routed rows from the wrapper added at approval."""
+    from stoner.ingress import _PEER_HEAD
+    from stoner.peer import legacy_approved_body
+    rows = conn.execute(
+        "SELECT i.channel, i.external_id, i.author_name, i.author_id, i.text, m.body "
+        "FROM inbound i JOIN message m ON m.id = i.message_id "
+        "WHERE i.status = 'routed' AND i.forwarded = 0 AND m.sender = 'external:' || i.channel "
+        "AND (instr(m.body, ?) = 1 OR instr(m.body, ?) = 1)",
+        _PEER_HEAD,
+    ).fetchall()
+    # The inbound row holds the original text. A user quoting the wrapper would have it in that text, too.
+    conn.executemany(
+        "UPDATE inbound SET peer = 1 WHERE channel = ? AND external_id = ?",
+        [(channel, ext) for channel, ext, name, uid, raw, body in rows if legacy_approved_body(name, uid, raw, body)],
+    )
+
+
 def _backfill_launch_expiry(conn: sqlite3.Connection) -> None:
     """launch_expires_at 이 생기기 전에 기록된 Codex 기동: 아직 남은 예약(codex_launch)의 만료 시각을 기동 기록에 옮김
     (스키마 올리기 트랜잭션 안, 여러 번 해도 같음). 업그레이드 전에 예약이 이미 지워진 기동은 옮길 값이 없음 →
     assignment._launching 이 spawned_at + CODEX_LAUNCH_TTL 을 기동 기한으로 봄."""
-    conn.execute("UPDATE spawned_work SET launch_expires_at = (SELECT c.expires_at FROM codex_launch c "
-                 "WHERE c.launch_id = spawned_work.session_id) WHERE launch_expires_at IS NULL "
-                 "AND EXISTS (SELECT 1 FROM codex_launch c WHERE c.launch_id = spawned_work.session_id)")
+    conn.execute("UPDATE spawned_work AS w SET launch_expires_at = COALESCE(w.launch_expires_at, c.expires_at), "
+                 "engine = COALESCE(w.engine, 'codex'), cwd = COALESCE(w.cwd, c.cwd) "
+                 "FROM codex_launch AS c WHERE c.launch_id = w.session_id")
 
 
 def _backfill_assignments(conn: sqlite3.Connection) -> None:
@@ -838,6 +970,18 @@ def _backfill_assignments(conn: sqlite3.Connection) -> None:
     except Exception:  # noqa: BLE001 — shadow data must never block connect
         conn.execute("ROLLBACK TO assignment_backfill")
     conn.execute("RELEASE assignment_backfill")
+
+
+def _restore_engine_receipts(conn: sqlite3.Connection) -> None:
+    """L4 시험판(6e074ae) receipt 에 없던 session_id·envelope 를 검증 가능한 근거로 채움 (engine_contract.restore_receipts).
+    못 채운 줄은 그대로 두고, 실행 때 그 세션의 계약 전송을 막음. 실패해도 connect 는 막지 않음 (그 경우도 실행 때 막힘)."""
+    from stoner import engine_contract
+    conn.execute("SAVEPOINT engine_receipt_restore")
+    try:
+        engine_contract.restore_receipts(conn)
+    except Exception:  # noqa: BLE001 — unrestored rows are blocked at run time instead
+        conn.execute("ROLLBACK TO engine_receipt_restore")
+    conn.execute("RELEASE engine_receipt_restore")
 
 
 def _import_approvals(conn: sqlite3.Connection) -> None:
@@ -880,8 +1024,12 @@ def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connecti
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+                if (table, column) == ("inbound", "peer"):
+                    _backfill_inbound_peer(conn)
+        conn.execute(POST_MIGRATION)
         _backfill_launch_expiry(conn)
         _backfill_assignments(conn)
+        _restore_engine_receipts(conn)
         _import_approvals(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -909,12 +1057,17 @@ def reserve_codex_launch(conn, launch_id: str, cwd: str, now: float) -> None:
 
 def claim_codex_launch(conn, launch_id: str, session_id: str, cwd: str, now: float) -> bool:
     """예약 ID 를 실제 Codex 세션 ID 로 이음. 이었으면 True."""
+    from stoner import assignment, lease_failover
+    if launch_id == session_id:
+        return False
+    assignment.begin(conn)
     reserved = conn.execute(
-        "DELETE FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ? RETURNING launch_id",
+        "SELECT 1 FROM codex_launch WHERE launch_id = ? AND cwd = ? AND expires_at >= ?",
         (launch_id, str(Path(cwd).resolve()), now),
     ).fetchone()
-    if not reserved or launch_id == session_id:
+    if not reserved or lease_failover.claim_replacement(conn, launch_id, session_id, cwd, "codex", now) is False:
         return False
+    conn.execute("DELETE FROM codex_launch WHERE launch_id = ?", (launch_id,))
     # Codex has no launch-time name option and auto-titles every worker from the same generic prompt,
     # so the handoff title stoner gave the launch names both the placeholder and the native thread.
     title = conn.execute("SELECT title FROM spawned_work WHERE session_id = ?", (launch_id,)).fetchone()
@@ -945,15 +1098,17 @@ def session_state(conn, session_id: str) -> tuple | None:
 
 
 def revive_session(conn, session_id: str, pid: int | None) -> None:
-    conn.execute("UPDATE agent_session SET ended_at = NULL, pid = COALESCE(?, pid) WHERE session_id = ?",
-                 (pid, session_id))
+    conn.execute("UPDATE agent_session SET ended_at = NULL, pid = COALESCE(?, pid), "
+                 "pid_start_id = COALESCE(?, pid_start_id) WHERE session_id = ?",
+                 (pid, _session_process_start(pid), session_id))
 
 
 def reopen_continued(conn, session_id: str, pid: int | None) -> None:
     """다른 세션으로 이어졌다고 합친 옛 ID 를 사용자가 다시 열어 쓰면 연결을 끊고 살림.
     이미 새 세션으로 옮긴 기록(worktree·PR·메시지)은 그대로 둠."""
-    conn.execute("UPDATE agent_session SET continued_in = NULL, ended_at = NULL, pid = COALESCE(?, pid) "
-                 "WHERE session_id = ?", (pid, session_id))
+    conn.execute("UPDATE agent_session SET continued_in = NULL, ended_at = NULL, pid = COALESCE(?, pid), "
+                 "pid_start_id = COALESCE(?, pid_start_id) WHERE session_id = ?",
+                 (pid, _session_process_start(pid), session_id))
 
 
 def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: str | None) -> None:
@@ -962,12 +1117,20 @@ def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: 
                  (">".join(env_stack), cmux_surface, session_id))
 
 
+def _session_process_start(pid: int | None) -> str | None:
+    from stoner.proc import start_id
+
+    # NULL on a recorded PID means the row predates process verification.
+    # An empty value records a failed probe and must never take the legacy path.
+    return (start_id(pid) or "") if pid else None
+
+
 def insert_session(conn, session_id, agent, version, env_stack, cwd, pid, now) -> None:
     conn.execute(
         "INSERT OR IGNORE INTO agent_session "
-        "(session_id, agent, agent_version, env_stack, start_cwd, pid, owner, host, started_at, last_seen_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (session_id, agent, version, ">".join(env_stack), cwd, pid, _owner(), _host(), now, now),
+        "(session_id, agent, agent_version, env_stack, start_cwd, pid, pid_start_id, owner, host, started_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (session_id, agent, version, ">".join(env_stack), cwd, pid, _session_process_start(pid), _owner(), _host(), now, now),
     )
 
 
@@ -1138,7 +1301,10 @@ def reconcile_sessions(conn, live, now: float) -> dict[str, int]:
                         f"AND agent IN ({marks})", sorted(live.agents)).fetchall()
     for sid, ended, pid in rows:
         if sid in pids and (ended is not None or pid != pids[sid]):
-            conn.execute("UPDATE agent_session SET ended_at = NULL, pid = ? WHERE session_id = ?", (pids[sid], sid))
+            # A liveness sighting doesn't bind a process to an agent hook.
+            conn.execute("UPDATE agent_session SET ended_at = NULL, pid = ?, "
+                         "pid_start_id = CASE WHEN pid IS ? THEN pid_start_id ELSE '' END WHERE session_id = ?",
+                         (pids[sid], pids[sid], sid))
             counts["session_revived"] += ended is not None
         elif sid not in pids and ended is None:
             conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = ?", (now, sid))
@@ -1234,8 +1400,12 @@ def _digest(value: str) -> str:
 
 
 def approve_setting(conn: sqlite3.Connection, key: str) -> None:
-    """지금 값을 승인함. 사람이 직접 하는 경로(setup·channel link 의 코드 틀, 터미널의 config set·approve)에서만 부름."""
+    """지금 값을 승인함. 사람이 직접 하는 경로(setup·channel link 의 코드 틀, 터미널의 config set·approve)에서만 부름.
+    <키>_approval_id 는 승인할 때마다 새 값 (같은 값을 다시 승인해도 바뀜): 승인에 묶인 것(M4 일회 예외)이 세대를 비교함.
+    <키>_approved_at: 승인한 시각 (lease_failover 가 '켜기 전에 끝난 배정'을 가르는 기준, #265)."""
     set_setting(conn, f"{key}_approved", _digest(get_setting(conn, key, "")))
+    set_setting(conn, f"{key}_approval_id", secrets.token_hex(8))
+    set_setting(conn, f"{key}_approved_at", repr(time.time()))
 
 
 def init_approvals(conn: sqlite3.Connection) -> None:
@@ -1252,3 +1422,14 @@ def init_approvals(conn: sqlite3.Connection) -> None:
 def command_approved(conn: sqlite3.Connection, key: str, value: str) -> bool:
     init_approvals(conn)
     return hmac.compare_digest(get_setting(conn, f"{key}_approved", ""), _digest(value))
+
+
+def command_approved_view(conn: sqlite3.Connection, key: str, value: str) -> bool:
+    """command_approved 와 같은 답을 쓰기 없이 (config get 표시용, #176 리뷰 2). 아직 init_approvals 전이면
+    그것이 승인으로 옮길 값(APPROVED_COMMANDS 의 지금 값)을 승인된 것으로 봄 — 실제 이전은 쓰는 경로에서만."""
+    stored = get_setting(conn, f"{key}_approved", "")
+    if not get_setting(conn, APPROVAL_INIT, "") and key in APPROVED_COMMANDS and not stored:
+        current = get_setting(conn, key, "")
+        if current:
+            stored = _digest(current)
+    return hmac.compare_digest(stored, _digest(value))

@@ -10,15 +10,33 @@ from pathlib import Path
 
 from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
-from stoner import engine_capabilities
+from stoner import engine_capabilities, engine_contract
+from stoner import guard_exception as exception_mod
+from stoner import lease_failover
 from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
-    "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)":
-        "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt)",
+    "{key}={value} 는 승인이 필요 없음": "{key}={value} needs no approval",
+    "승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)":
+        "not approved (type the number shown, in a terminal that is not an agent session or script)",
+    "{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}":
+        "{key} saved. Not approved → a person runs stoner config approve {key} in a terminal",
+    "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)":
+        "guard Bash evaluator: legacy (default), table (M4 policy table; searches and message text do not prompt; "
+        "needs terminal approval)",
+    "guard 확인 한 번 건너뛰기 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)":
+        "request skipping one guard check (created only when a person approves it in the approval conversation)",
+    "지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청":
+        "ask to skip the guard check for this command in the current folder once within 10 minutes",
+    "확인이 뜬 명령 그대로": "the exact command that was checked",
+    "일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀":
+        "one-time exception request #{id}: if the user approves it in the approval conversation within 10 minutes, "
+        "the guard check for this command is skipped once",
     "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)":
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
+    "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)":
+        "recent period the approval-ledger switch gate counts the missing-event rate over (days, default 7)",
     "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
         "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
@@ -51,18 +69,30 @@ _EN = {
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
     "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
-    "--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)":
-        "--require works only with --explain (enforcing required capabilities comes later)",
+    "보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})":
+        "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
+    "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
+    "--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 "
+    "--supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것":
+        "--supersedes cannot be combined with a launch outside the work root (one-time approval card); no card was made. "
+        "Launch inside the work root, or send without --supersedes and close the old task separately",
+    "이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 '대체됨'(declined)으로 "
+    "닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign":
+        "task number this handoff supersedes (handoff only, current dispatcher session only, repeatable). The old task is "
+        "closed as superseded (declined) and its assignment ends, so assignment_failover does not relaunch it. To move "
+        "a task that cites the same user request to another session, use --reassign",
     "미리보기 (보내지 않음): {address} · 필요 능력 {required}": "preview (not sent): {address} · required {required}",
     "부족: {caps}": "missing: {caps}",
     "추천 대상: {target} · 다음: {action}": "suggested target: {target} · next: {action}",
     "대안: {ids}": "alternatives: {ids}",
     "보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)":
         "preview recipients and engine capabilities without sending (M8 explain-only)",
-    "미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)":
-        "capability to check in the preview (with --explain, repeatable)",
+    "받을 세션에 필요한 능력 (wake·resume·ask 줄임 가능, 여러 번 가능). "
+    "capability_routing 설정에 따라 경고(기본)·거절, --explain 이면 미리보기만":
+        "capability the receiving session needs (short names wake, resume, ask; repeatable). Warns (default) or "
+        "refuses per the capability_routing setting; with --explain only previews",
     "--explain 결과를 JSON 으로": "print the --explain result as JSON",
     "worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)": "show worktree, PR, Jira and agent status (read-only)",
     "스캔 결과를 DB 에 반영 + 변경 이벤트 기록 + PR·Jira 변경 알림": "write scan results to the DB + record change events + notify on PR/Jira changes",
@@ -77,6 +107,14 @@ _EN = {
     "{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}":
         "saved {key}. Not approved → run stoner config approve {key} in a terminal",
     "승인할 설정 아님: {key} ({keys})": "not a setting that needs approval: {key} ({keys})",
+    "(승인됨)": "(approved)",
+    "(승인됨 → 실제 {value})": "(approved → actually {value})",
+    "(승인 안 됨 → 실제 {value})": "(not approved → actually {value})",
+    "(승인 안 됨 → 쓰지 않음)": "(not approved → not used)",
+    "(승인됨 → 실제 {value}: {why})": "(approved → actually {value}: {why})",
+    "{key} 없음": "{key} is not set",
+    "{key} 승인 안 됨": "{key} is not approved",
+    "{key} 도구가 켜져 있음 (claude 는 --tools \"\")": "{key} has tools enabled (claude needs --tools \"\")",
     "config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)":
         "config approve works only in a terminal (so agents and scripts cannot approve)",
     "이 명령을 실행해도 됨? [y/N] ": "OK to run this command? [y/N] ", "승인 안 함": "not approved", "{key} 승인": "approved {key}",
@@ -202,6 +240,11 @@ _EN = {
     "새 Claude hook에 일상 도구 기본 승인을 추가하지 않음":
         "skip default routine-tool approvals when registering the Claude hook for the first time",
     "10분마다 sync 도 등록 (macOS launchd)": "also register sync every 10 minutes (macOS launchd)",
+    "minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로":
+        "minimal: core only (ledger, mailbox, approvals, Telegram), extensions off · full: everything. "
+        "Omit to keep the current setup",
+    "확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록":
+        "turn extensions on or off (report, goals, clean, search, agentnet, practice). No arguments lists them",
     "설치 상태 점검 (필수·선택 항목)": "check installation (required and optional items)",
     "연동 상태와 확인할 항목만 표시": "show integration status and items that need attention",
     "stoner bug 가 공개 본문에서 더 가릴 낱말 (쉼표로, 회사·제품·고객 이름 등)": "extra words stoner bug masks in the public body (comma separated: company, product, customer names)",
@@ -325,6 +368,17 @@ _EN = {
     "판정만 보여 줌 (알림·교체 안 함)": "only show the verdict (no alert, no replacement)",
     "launchd 로 디스패처 장애 감시(stoner watchdog) 1분마다 실행 등록":
         "register the dispatcher watchdog (stoner watchdog) to run every minute via launchd",
+    "사용자 메모 → macOS 미리알림 한 회차 (켜기: stoner install-reminders)":
+        "one round of user memos → macOS Reminders (turn on: stoner install-reminders)",
+    "할 일만 보여 줌 (메모·미리알림 안 바꿈)": "only show what would change (memos and Reminders untouched)",
+    "미리알림에서 지운 메모를 다음 회차에 다시 만듦": "create the reminder again on the next round for a memo deleted in Reminders",
+    "launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)":
+        "turn on user memos → Reminders via launchd (every 5 minutes by default, plus right after a memo changes)",
+    "--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)":
+        "with --uninstall: delete only the linked reminders (the list and items you added stay)",
+    "미리알림에 보낼 목록 이름 (기본 stoner)": "Reminders list to sync user memos to (default stoner)",
+    "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)":
+        "Reminders title: body (default, first memo line with secrets masked) | id (only 'stoner memo #ID')",
     "다른 사람의 요청을 받아 도구가 제한된 세션 보기·풀기": "show or lift tool limits on sessions that received another person's request",
     "이 세션의 제한을 풂 (사용자가 직접 실행)": "lift the limits on this session (run it yourself)",
     "채널 버튼으로 준 '같은 종류 허용' 끄기 (목록은 채널 /grant · /pending)":
@@ -623,10 +677,11 @@ def cmd_goal(args: argparse.Namespace) -> None:
 
 
 def cmd_log(args: argparse.Namespace) -> None:
-    conn = store.connect()
-    if args.file:
+    if args.file:  # 로그 파일만 읽음: DB 를 열지 않음 (guard 가 읽기 전용으로 허용하는 근거, #176 리뷰 1)
         print(trail.tail(args.file, args.n, args.grep))
-    elif args.msg:
+        return
+    conn = store.connect()
+    if args.msg:
         out = trail.message(conn, args.msg, time.time())
         if out is None:
             raise SystemExit(trail.t("메시지 #{id} 없음", id=args.msg.strip().lstrip("#")))
@@ -658,6 +713,22 @@ def cmd_scope(args: argparse.Namespace) -> None:
             id=rid))
 
 
+def cmd_exception(args: argparse.Namespace) -> None:
+    """M4: 일회 예외 요청만 (만들기는 승인 전용 대화의 사람만, listen 메모리에)."""
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    from stoner import oprequest
+    conn = store.connect()
+    try:
+        rid = oprequest.request_exception(conn, session, os.getcwd(), args.guarded_command, time.time())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
+    print(t("일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀", id=rid))
+
+
 def _tag_new_notice(conn, spec: str | None) -> None:
     if spec:  # 새로 만든 태그 한 줄 알림 (dispatcher 가 사용자 응답에 붙임)
         from stoner import tags
@@ -668,15 +739,21 @@ def cmd_send(args: argparse.Namespace) -> None:
     def failed(reason: str) -> SystemExit:
         return SystemExit(t("전송 실패: {reason}", reason=reason))
 
-    if args.require and not args.explain:
-        raise failed(t("--require 는 --explain 과 함께만 (요구 능력 강제는 다음 단계)"))
+    if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
+        raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
         raise failed(t("--reassign 은 --kind handoff 에만"))
+    if args.supersedes and (args.kind != "handoff" or args.reply):
+        raise failed(t("--supersedes 는 --kind handoff 에만"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
-    verified = mailbox.sender_verified(conn, sender)  # --from 이 호출 세션과 다르면 dispatcher 배정 표시 없음
+    changes_owner = args.reassign or args.supersedes
+    lineage = mailbox._ancestors(os.getpid()) if changes_owner else None
+    verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not changes_owner)
+    if not verified and args.kind in mailbox.ASSIGNMENT_KINDS and not args.reply:
+        verified = mailbox.codex_cli_sender_verified(conn, sender, lineage)
     kind, to_type, to_value = args.kind, "broadcast", None
     if args.reply:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
@@ -702,11 +779,14 @@ def cmd_send(args: argparse.Namespace) -> None:
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine or "claude", model=args.model,
                                                   tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
-                                                  reassign=args.reassign)
+                                                  reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
                     note = " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)
+                elif isinstance(e, ingress.OutsideRoot) and args.supersedes:  # 카드가 대체 대상을 못 실음 (#181 리뷰 7)
+                    note = " · " + t("--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 "
+                                     "만들지 않음. 작업 폴더 안에서 띄우거나 --supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것")
                 elif isinstance(e, ingress.OutsideRoot) and not args.tag_new:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
@@ -727,15 +807,32 @@ def cmd_send(args: argparse.Namespace) -> None:
     if args.explain:
         _explain_send(conn, args, sender, kind, to_type, to_value, failed)
         return
+    plan = None
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
+        herdr = adapters.herdr_agents() if args.require else None  # 외부 명령은 쓰기 잠금 밖에서
         with conn:
+            if args.require:
+                # M8 강제: explain 과 같은 판정. 판정·저장·재판정을 한 쓰기 트랜잭션에서 (그 사이 다른 연결이 세션을
+                # 등록하지 못함). refuse 면 메시지를 만들지 않음 (예외로 되돌림)
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
+                _refuse_if(plan, failed)
             msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value, body=r.body,
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
-                                  tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign)
+                                  tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
+                                  supersedes=args.supersedes, lineage=lineage)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
+            if plan:
+                # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
+                plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr)
+                _refuse_if(plan, failed)
+                engine_capabilities.record_plan(conn, msg_id, plan)  # L4 가 실행 시점에 이 판정으로 다시 확인
+                if plan["enforcement"]["verdict"] == "warn":
+                    _capability_warning(conn, plan, sender)
     except ValueError as e:
         from stoner import assignment
         if isinstance(e, assignment.Held):  # 보류는 전송 실패가 아니라 dispatcher 검토 대기: 안내 그대로, 종료 코드는 0 아님
@@ -758,16 +855,30 @@ def cmd_send(args: argparse.Namespace) -> None:
     _push(conn)
 
 
+def _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr=None) -> dict:
+    """explain 과 강제가 같이 쓰는 판정 (MCP send require 도 같은 engine_capabilities.send_plan)."""
+    return engine_capabilities.send_plan(conn, sender=sender, kind=kind, to_type=to_type, to_value=to_value, routed=r,
+                                         required=args.require, refs=args.ref, herdr=herdr)
+
+
+def _refuse_if(plan: dict, failed) -> None:
+    if reason := engine_capabilities.refusal(plan):
+        raise failed(reason)
+
+
+def _capability_warning(conn, plan: dict, sender: str) -> None:
+    """warn: 보낸 뒤 경고를 stderr 로(매번), dispatcher 알림은 engine_capabilities.warn_dispatcher (MCP 와 같은 묶음 키)."""
+    print(engine_capabilities.warning_line(plan), file=sys.stderr)
+    engine_capabilities.warn_dispatcher(conn, plan, sender)
+
+
 def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
     """M8 explain-only: 평소 send 가 닿을 곳과 요구 능력 충족 여부만 보여 줌. 메시지·전달·대기자 변경 없음."""
     try:
         r = mailbox.via_dispatcher(conn, sender, to_type, to_value, args.body, args.reply, args.attach)
     except ValueError as e:
         raise failed(str(e))
-    rerouted = r.to_type == "role" and to_type != "role"  # via_dispatcher 가 dispatcher 경유로 바꾼 경우만
-    plan = engine_capabilities.explain(
-        conn, sender=sender, kind=kind, to_type=r.to_type, to_value=r.to_value, required=args.require, now=time.time(),
-        routed_from=(f"{to_type}:{to_value}" if to_value else to_type) if rerouted else None, notice=r.notice)
+    plan = _capability_plan(conn, args, sender, kind, to_type, to_value, r)
     if args.json:
         print(json.dumps(plan, ensure_ascii=False))
         return
@@ -780,7 +891,11 @@ def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
               + (t("부족: {caps}", caps=", ".join(rec["missing"])) if rec["missing"] else "ok"))
     print(t("추천 대상: {target} · 다음: {action}", target=plan["target"] or "-", action=plan["next_action"]))
     if plan["alternatives"]:
-        print(t("대안: {ids}", ids=", ".join(s[:8] for s in plan["alternatives"])))
+        print(t("대안: {ids}", ids=", ".join(plan["alternative_refs"])))
+    if plan["required"]:
+        e = plan["enforcement"]
+        print(t("보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})",
+                verdict=e["verdict"], mode=e["mode"], explicit=e["explicit_mode"]))
 
 
 def _push(conn) -> None:
@@ -884,9 +999,11 @@ def cmd_memo(args: argparse.Namespace) -> None:
     text = literal.strip() if literal is not None else " ".join(args.text).strip()
     if literal is not None and not text:
         raise SystemExit(t("메모 내용이 비어 있음"))
+    # 사람이 터미널에서 직접 친 것만 origin=terminal (세션 없음 + 에이전트 표지 없는 TTY, guard_exception 과 같은 판정)
+    human = "terminal" if _current_session(args.session) is None and exception_mod.person_at_terminal() else None
     if args.edit is not None:
         try:
-            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now)
+            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now, origin=human)
         except (KeyError, ValueError) as e:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
@@ -898,7 +1015,7 @@ def cmd_memo(args: argparse.Namespace) -> None:
     if text:
         try:
             mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
-                           kind=args.kind, source=args.source, until=until,
+                           kind=args.kind, source=args.source, until=until, origin=human,
                            for_user=getattr(args, "for_user", False))
         except ValueError as e:
             raise SystemExit(e.args[0])
@@ -942,6 +1059,8 @@ def cmd_ack(args: argparse.Namespace) -> None:
 
 CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
                "lang": "표시 언어 ko|en",
+               "reminders_list": "미리알림에 보낼 목록 이름 (기본 stoner)",
+               "reminders_title": "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)",
                "report_palette": "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등",
                "telegram_allowed_users": "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)",
                "slack_allowed_users": "stoner listen 이 받을 Slack user_id (쉼표로 여럿)",
@@ -963,7 +1082,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **net_inbox.SETTINGS,
                watchdog.WAKE_TERMINAL: watchdog.WAKE_TERMINAL_HELP,
                guard.FAST_READ: "Claude 읽기 전용 판정: allow(기본) · quiet(Claude 에 맡김) · off(끔)",
-               "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음)",
+               "approval_gate_window_days": "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)",
+               "guard_evaluator": "guard Bash 판정기: legacy(기본) · table(M4 판정 표, 검색어·메시지 글은 묻지 않음, 터미널 승인 필요)",
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
@@ -977,29 +1097,151 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in tasks.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in assignment.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in lease_failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in waittab.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in lanes.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in nudge.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in incident.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
                **userrun.SETTINGS}
 # 사람이 터미널에서 승인한 값만 쓰는 설정: 셸로 실행하는 명령 + 사용자 승인 원격 실행의 켜기·대화·폴더·승인 사용자
 # + M3 범위 판정 켜기 (scope_matching=on 은 승인된 값일 때만 허용, compare·off 는 승인 없이도 그대로)
-APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING)
+# + M4 판정 표·일회 예외 켜기 (guard_evaluator=table·guard_exceptions=on 은 승인된 값일 때만, legacy·off 는 그대로)
+# + M8 능력 강제 (capability_routing·capability_routing_explicit=enforce 는 승인된 값일 때만, 아니면 warn)
+# + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
+# + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
+APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING)
+# 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
+# assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
+NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
+
+
+def _approved(conn, key: str, value: str) -> bool:
+    """표시용 승인 판정: 쓰기 없음 (store.command_approved 는 처음 부를 때 승인 이전을 기록함, #176 리뷰 2)."""
+    return store.command_approved_view(conn, key, value)
+
+
+def _effective(conn, key: str) -> str | None:
+    """켜는 값에 승인이 필요한 설정의 실제 적용값. 각 모듈의 판정(guard.evaluator·guard_exception.enabled·
+    engine_capabilities.mode·scope.mode·lease_failover.enabled·engine_contract.enabled_targets)과 같은 규칙을
+    쓰기 없는 승인 판정으로 다시 계산 (같음은 tests/test_config_effective.py 가 확인). 값을 그대로 쓰는 설정은 None."""
+    get = store.get_setting
+    if key == guard.EVALUATOR:
+        value = get(conn, key, "legacy").strip()
+        return "table" if value == "table" and _approved(conn, key, value) else "legacy"
+    if key == exception_mod.SETTING:
+        value = get(conn, key, "off").strip()
+        on = value == "on" and _approved(conn, key, value) and _effective(conn, guard.EVALUATOR) == "table"
+        return "on" if on else "off"
+    if key in (engine_capabilities.MODE, engine_capabilities.EXPLICIT):
+        allowed = engine_capabilities.MODES if key == engine_capabilities.MODE else engine_capabilities.EXPLICIT_MODES
+        value = get(conn, key, engine_capabilities.SETTINGS[key][0]).strip()
+        if value not in allowed or (value == engine_capabilities.ENABLING[key] and not _approved(conn, key, value)):
+            return "warn"
+        return value
+    if key == scope_mod.SETTING:
+        value = get(conn, key, "compare").strip().lower()
+        if value == "off":
+            return "off"
+        return "on" if value == "on" and _approved(conn, key, get(conn, key, "")) else "compare"
+    if key == lease_failover.SETTING:
+        raw = get(conn, key, "")
+        return "on" if raw.strip().lower() == "on" and _approved(conn, key, raw) else "off"
+    if key in engine_contract.ENABLING:
+        value = get(conn, key, "off").strip()
+        return "on" if value == "on" and _approved(conn, key, value) else "off"
+    return None
+
+
+# 켜기 설정이 실제로 쓰이려면 함께 승인돼 있어야 하는 설정 (#176 리뷰 3)
+_NEEDS = {"run_ai_explain": ("run_explain_command",), userrun.ENABLED: ()}
+_ON = ("on", "1", "true", "yes")
+
+
+def _blocked_by(conn, key: str) -> str | None:
+    """승인된 켜기 값이 다른 설정 때문에 쓰이지 않는 이유 (없으면 None). 채널·TLS 처럼 실행할 때만 보는 조건은 빼고
+    설정만 봄. 원격 실행은 실행 진입점과 같은 판정(userrun.load, 채널 없이·쓰기 없는 승인 판정)을 그대로 씀
+    (#176 2차 리뷰 ①)."""
+    from stoner import explain
+    if key == userrun.ENABLED:
+        return userrun.load(conn, approved=_approved)[1]
+    for dep in _NEEDS.get(key, ()):
+        value = store.get_setting(conn, dep, "").strip()
+        if not value:
+            return t("{key} 없음", key=dep)
+        if not _approved(conn, dep, store.get_setting(conn, dep, "")):
+            return t("{key} 승인 안 됨", key=dep)
+        if dep == "run_explain_command" and not explain.tools_off(value):
+            return t("{key} 도구가 켜져 있음 (claude 는 --tools \"\")", key=dep)
+    return None
+
+
+def _approval_note(conn, key: str, value: str) -> str:
+    """config get 의 저장값 옆 표시: 승인 여부와, 저장값과 다르면 실제 적용값. 승인이 필요 없는 값·빈 값은 ''
+    (2026-12-06 동작 테스트: capability_routing=enforce 가 승인 안 돼 warn 으로 돌았는데 저장값만 보였음).
+    아무것도 기록하지 않음."""
+    raw = value.strip()
+    if key not in APPROVED_KEYS or not raw:
+        return ""
+    effective = _effective(conn, key)
+    if effective is None:  # 명령·원격 실행 설정: 승인한 값만 씀 (off 는 승인과 무관)
+        if raw.lower() == "off":
+            return ""
+        if not _approved(conn, key, value):
+            return t("(승인 안 됨 → 쓰지 않음)")
+        on = raw.lower() == "on" if key == "run_ai_explain" else raw.lower() in _ON  # explain.command · userrun.load 기준
+        if key in _NEEDS and on and (why := _blocked_by(conn, key)):
+            return t("(승인됨 → 실제 {value}: {why})", value="off", why=why)
+        return t("(승인됨)")
+    enabling = NUMBER_APPROVED.get(key, "on")
+    if raw.lower() != enabling:  # 끄는 값·기본값은 승인 없이 그대로 쓰임
+        return ""
+    if not _approved(conn, key, value):
+        return t("(승인 안 됨 → 실제 {value})", value=effective)
+    return t("(승인됨)") if effective == enabling else t("(승인됨 → 실제 {value})", value=effective)
+
+
+def _why_suffix() -> str:
+    """터미널 승인을 못 한 이유 (표지 변수 이름만, #264). 사람이 터미널에 있었으면 (숫자가 틀림 등) 빈 글자."""
+    why = exception_mod.blocker()
+    return f" ({why})" if why else ""
+
+
+def _not_approved() -> str:
+    return t("승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)") + _why_suffix()
 
 
 def _approve(conn, key: str) -> None:
     """셸로 실행하는 설정의 지금 값을 승인. 터미널에서 사람이 값을 보고 y 를 눌러야 함."""
     if key not in APPROVED_KEYS:
         raise SystemExit(t("승인할 설정 아님: {key} ({keys})", key=key, keys=" · ".join(APPROVED_KEYS)))
+    if key in NUMBER_APPROVED:  # M4 판정 표·일회 예외·M8 강제: 에이전트 표지 없는 터미널에서 숫자를 따라 칠 때만
+        value = store.get_setting(conn, key, "")
+        if value != NUMBER_APPROVED[key]:
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
+        if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
+            raise SystemExit(_not_approved())
+        print(t("{key} 승인", key=key))
+        return
+    if key == lease_failover.SETTING:  # M1c-2 배정 failover: M4 와 같은 터미널 승인 (에이전트 표지 없음·숫자·값 세대 대조)
+        value = store.get_setting(conn, key, "")
+        if value != "on":
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value=value or "-"))
+        if not exception_mod.approve_at_terminal(conn, key, value):  # 숫자를 기다리는 동안 쓰기 잠금 없음
+            raise SystemExit(_not_approved())
+        print(t("{key} 승인", key=key))
+        return
     if not sys.stdin.isatty():
         raise SystemExit(t("config approve 는 터미널에서만 (에이전트·스크립트가 승인하지 못하게)"))
     value = store.get_setting(conn, key, "")
-    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (userrun.confirm)
-        if not userrun.confirm(key, value):
+    if key in userrun.APPROVED:  # 값을 보여 주고 화면의 숫자를 따라 치게 함 (숫자를 기다리는 동안 쓰기 잠금 없음)
+        if not userrun.approve_at_terminal(conn, key, value):
             raise SystemExit(t("승인 안 함"))
-        store.approve_setting(conn, key)
         print(t("{key} 승인", key=key))
         return
     print(f"{key} = {value or '-'}")
@@ -1026,8 +1268,29 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if value != "random" and value not in palettes.NAMES:
                     raise SystemExit(t("모르는 팔레트: {v} (random · {names})", v=args.value, names=" · ".join(palettes.NAMES)))
                 store.set_setting(conn, args.key, value)
-            elif args.key == "guard_evaluator" and args.value not in ("legacy", "table"):
+            elif args.key == guard.EVALUATOR and args.value not in ("legacy", "table"):
                 raise SystemExit("guard_evaluator: legacy | table")
+            elif args.key == exception_mod.SETTING and args.value not in ("off", "on"):
+                raise SystemExit("guard_exceptions: off | on")
+            elif args.key == engine_capabilities.MODE and args.value not in engine_capabilities.MODES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.MODES)}")
+            elif args.key == engine_capabilities.EXPLICIT and args.value not in engine_capabilities.EXPLICIT_MODES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
+            elif args.key in engine_contract.SETTINGS and args.value not in engine_contract.TARGET_VALUES:
+                raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
+            elif args.key == lease_failover.SETTING:
+                if args.value not in ("off", "on"):
+                    raise SystemExit(f"{lease_failover.SETTING}: off | on")
+                # 값이 바뀌면 이전 승인·기다리던 승인은 늘 지움. 켜는 값만 승인: M4 와 같은 절차 (approve_at_terminal —
+                # 새 값을 커밋한 뒤 쓰기 잠금 없이 숫자를 기다리고, 입력 뒤 값·대기 표지가 그대로일 때만 승인)
+                store.set_setting(conn, args.key, args.value)
+                exception_mod.forget(conn, args.key)
+                if args.value == "on":
+                    if not exception_mod.approve_at_terminal(conn, args.key, args.value):
+                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key)
+                              + _why_suffix())
+            elif args.key == "reminders_title" and args.value not in ("body", "id"):
+                raise SystemExit("reminders_title: body | id")
             elif args.key == "update_channel" and args.value not in ("main", "release"):
                 raise SystemExit(t("update_channel: main | release"))
             elif args.key == nudge.DAY and args.value.strip().lower() not in nudge.DAYS:
@@ -1038,16 +1301,23 @@ def cmd_config(args: argparse.Namespace) -> None:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in userrun.APPROVED:
+                if args.key in NUMBER_APPROVED:
+                    # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
+                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
+                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
+                    exception_mod.forget(conn, args.key)
+                    if args.value == NUMBER_APPROVED[args.key]:
+                        if not exception_mod.approve_at_terminal(conn, args.key, args.value):
+                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
+                                  + _why_suffix())
+                elif args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
-                    # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨
+                    # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
+                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal, #152 와 같은 방식)
                     off = args.key == userrun.ENABLED and args.value.strip().lower() not in ("on", "1", "true", "yes")
-                    if not off and userrun.confirm(args.key, args.value):
-                        store.approve_setting(conn, args.key)
-                    else:
-                        userrun.forget_approval(conn, args.key)
-                        if not off:
-                            print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
+                    userrun.forget_approval(conn, args.key)
+                    if not off and not userrun.approve_at_terminal(conn, args.key, args.value):
+                        print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key))
                 elif args.key in APPROVED_KEYS:
                     if sys.stdin.isatty():  # 사람이 터미널에서 친 값만 승인 (에이전트·스크립트가 바꾼 값은 실행 전에 확인)
                         store.approve_setting(conn, args.key)
@@ -1059,6 +1329,10 @@ def cmd_config(args: argparse.Namespace) -> None:
             conn.execute("DELETE FROM setting WHERE key = ?", (args.key,))
             if args.key in userrun.APPROVED:  # 승인 기록도 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게)
                 userrun.forget_approval(conn, args.key)
+            if args.key in NUMBER_APPROVED:
+                exception_mod.forget(conn, args.key)
+            if args.key == lease_failover.SETTING:
+                exception_mod.forget(conn, args.key)
         if args.action in ("set", "unset") and args.key in nudge.SETTINGS:
             nudge.reset(conn)
     keys = [args.key] if args.key else list(CONFIG_KEYS)
@@ -1066,14 +1340,20 @@ def cmd_config(args: argparse.Namespace) -> None:
         value = guard.fast_read_mode(conn) if key == guard.FAST_READ else store.get_setting(conn, key, "")
         if key == "slack_webhook" and value:
             value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
-        tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
+        elif note := _approval_note(conn, key, value):
+            value = f"{value} {note}"
+        tr =watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
             else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
             else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
             else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
             else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
             else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
             else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
-            else scope_mod.t if key in scope_mod.SETTINGS else t
+            else scope_mod.t if key in scope_mod.SETTINGS \
+            else lease_failover.t if key in lease_failover.SETTINGS \
+            else exception_mod.t if key in exception_mod.SETTINGS \
+            else engine_capabilities.t if key in engine_capabilities.SETTINGS \
+            else engine_contract.t if key in engine_contract.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
 
 
@@ -1117,6 +1397,10 @@ def cmd_close(args: argparse.Namespace) -> None:
         ok, name, text = tabs.close_ref(conn, ref, time.time())
         print(t("닫음: {name} — {text}", name=name, text=text) if ok else t("안 닫음: {name} — {text}", name=name, text=text))
         failed = failed or not ok
+        found = tabs.find(conn, ref) if ok else []
+        notice = lease_failover.close_notice(conn, found[0]) if len(found) == 1 else None
+        if notice:  # #265 ②: 닫은 세션에 열린 배정이 남음 — 재배정될지·대체 표시 방법
+            print(notice)
     if failed:
         raise SystemExit(1)
 
@@ -1231,6 +1515,16 @@ def main() -> None:
     iw.add_argument("--channel", default="telegram", choices=list(channels.NAMES))
     iw.add_argument("--dry-run", action="store_true")
     iw.add_argument("--uninstall", action="store_true")
+    rem = sub.add_parser("reminders", help=t("사용자 메모 → macOS 미리알림 한 회차 (켜기: stoner install-reminders)"))
+    rem.add_argument("reminders_cmd", choices=["sync"])
+    rem.add_argument("--dry-run", action="store_true", help=t("할 일만 보여 줌 (메모·미리알림 안 바꿈)"))
+    rem.add_argument("--relink", type=int, metavar="ID", help=t("미리알림에서 지운 메모를 다음 회차에 다시 만듦"))
+    rem.add_argument("--quiet", action="store_true")
+    ir = sub.add_parser("install-reminders", help=t("launchd 로 사용자 메모 → 미리알림 연동 켜기 (기본 5분마다 + 메모를 바꿀 때 바로)"))
+    ir.add_argument("--every", type=int, default=300, metavar="SEC")
+    ir.add_argument("--dry-run", action="store_true")
+    ir.add_argument("--uninstall", action="store_true")
+    ir.add_argument("--purge", action="store_true", help=t("--uninstall 과 함께: 연결된 미리알림 항목만 지움 (목록·직접 넣은 항목은 그대로)"))
     chan = sub.add_parser("channel", help=t("외부 채널 설정 (Slack)"))
     chan_sub = chan.add_subparsers(dest="channel_cmd", required=True)
     cs = chan_sub.add_parser("setup", help=t("Slack 채널 설정 안내 (기본 relay 는 channel link 하나로 끝). --mode app: 내 Slack 앱 토큰 (고급)"))
@@ -1292,6 +1586,11 @@ def main() -> None:
     scr.add_argument("--uses", type=int, default=3, help=t("횟수 (1~10, 기본 3)"))
     scr.add_argument("--hours", type=float, default=4.0, help=t("기한 (시간, 최대 336, 기본 4)"))
     scr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
+    exc = sub.add_parser("exception", help=t("guard 확인 한 번 건너뛰기 요청 (승인 전용 대화에서 사람이 승인해야 만들어짐)"))
+    exc_sub = exc.add_subparsers(dest="exception_action", required=True)
+    exr = exc_sub.add_parser("request", help=t("지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청"))
+    exr.add_argument("guarded_command", help=t("확인이 뜬 명령 그대로"))
+    exr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1324,6 +1623,10 @@ def main() -> None:
                       help=t("--ref 로 단 사용자 원문의 할 일을 다른 세션이 아직 살아서 맡고 있어도 이 handoff 의 받는 세션이 넘겨받음 "
                              "(앞 세션의 답장·완료는 보류·거부됨). 없으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, "
                              "session:<id> 하나에 보낼 때만 (작업 폴더 밖 --to new 와는 같이 못 씀)"))
+    send.add_argument("--supersedes", action="append", type=int, default=[], metavar="TASK",
+                      help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
+                             "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
+                             "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
     send.add_argument("--model", help="model selected in the original channel request for --to new")
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
@@ -1336,8 +1639,9 @@ def main() -> None:
     send.add_argument("--explain", action="store_true",
                       help=t("보내지 않고 받을 세션·엔진 능력만 미리보기 (M8 explain-only)"))
     send.add_argument("--require", action="append", default=[], metavar="CAPABILITY",
-                      choices=engine_capabilities.CAPABILITIES,
-                      help=t("미리보기에서 확인할 필요 능력 (--explain 과 함께, 여러 번 가능)"))
+                      choices=(*engine_capabilities.CAPABILITIES, *engine_capabilities.ALIASES),
+                      help=t("받을 세션에 필요한 능력 (wake·resume·ask 줄임 가능, 여러 번 가능). "
+                             "capability_routing 설정에 따라 경고(기본)·거절, --explain 이면 미리보기만"))
     send.add_argument("--json", action="store_true", help=t("--explain 결과를 JSON 으로"))
     rem =sub.add_parser("remote", help=t("권한 확인·질문 원격 해소 (dispatcher 용)"))
     rem_sub = rem.add_subparsers(dest="remote_cmd", required=True)
@@ -1369,6 +1673,11 @@ def main() -> None:
     setup_p.add_argument("--verbose", action="store_true", help=t("미리보기에서 전체 변경 내역과 점검 결과 표시"))
     setup_p.add_argument("--no-import", action="store_true", help=t("처음 sync·기록 가져오기 건너뜀"))
     setup_p.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
+    setup_p.add_argument("--preset", choices=["minimal", "full"],
+                         help=t("minimal: 코어(장부·우편함·승인·텔레그램)만 켜고 확장은 끔 · full: 모두. 안 주면 지금 설정 그대로"))
+    feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
+    feat_p.add_argument("action", nargs="?", choices=["list", "enable", "disable"], default="list")
+    feat_p.add_argument("name", nargs="?")
     doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
     doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
@@ -1468,6 +1777,11 @@ def main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    from stoner import features
+    if gate := features.gate_command(args.command, report=getattr(args, "report", None),
+                                     uninstall=bool(getattr(args, "uninstall", False))):
+        print(gate, file=sys.stderr)  # 꺼진 확장: 조용히 실패하지 않고 켜는 법 한 줄
+        raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
     if args.command == "codex-telegram":
@@ -1545,6 +1859,8 @@ def main() -> None:
             approval.main(args.json)
     elif args.command == "scope":
         cmd_scope(args)
+    elif args.command == "exception":
+        cmd_exception(args)
     elif args.command == "health":
         from datetime import date
         from stoner import health
@@ -1586,6 +1902,14 @@ def main() -> None:
         grant.main(args.clear)
     elif args.command == "install-listen":
         install.install_listen(args.channel, args.dry_run, args.uninstall)
+    elif args.command == "reminders":
+        from stoner import reminders
+        raise SystemExit(reminders.main(args.reminders_cmd, args.dry_run, args.relink, args.quiet))
+    elif args.command == "install-reminders":
+        if args.every < 60:
+            raise SystemExit("--every >= 60")
+        if not install.install_reminders(args.every, args.dry_run, args.uninstall, args.purge):
+            raise SystemExit(1)
     elif args.command == "watchdog":
         from stoner import failover
         raise SystemExit(failover.run(args.channel, args.dry_run))
@@ -1613,17 +1937,22 @@ def main() -> None:
         setup.setup(args.setup_root, args.schedule, args.dry_run,
                     apply_codex_sandbox=args.apply_codex_sandbox,
                     offer_codex_sandbox=not args.no_codex_sandbox, default_codex_tools=not args.no_codex_approve,
-                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose)
+                    default_claude_routine=not args.no_claude_approve, verbose=args.verbose,
+                    **({"preset": args.preset} if args.preset else {}))
         if not args.dry_run and not args.no_import:
             # 설치 직후 바로 쓸 수 있게: worktree·PR·Jira 를 먼저 맞추고(작업 단위가 있어야 세션을 붙임) 지난 기록을 가져옴
             print()
             cmd_sync(argparse.Namespace(root=store.work_root(), idle_days=14, quiet=False))
             from stoner import importer
             importer.run(args.days)
-            if sys.stdin.isatty() and sys.stdout.isatty():
+            if sys.stdin.isatty() and sys.stdout.isatty() and args.preset != "minimal":  # 운영 기준은 clean 확장 쪽
                 print()
                 input(t("레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) "))
                 cmd_prod_branch(argparse.Namespace(repo=None, value=None))
+    elif args.command == "feature":
+        from stoner import features
+        if rc := features.main(args.action, args.name):
+            raise SystemExit(rc)
     elif args.command == "memo":
         cmd_memo(args)
     elif args.command == "tag":

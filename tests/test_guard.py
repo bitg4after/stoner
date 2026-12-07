@@ -604,8 +604,11 @@ def test_self_protect_glob_option_signals_are_normalized(monkeypatch, tmp_path):
                     f"set\\\nopt extendedglob; cat {db}", "setopt extendedglob; cat ../h/^zz/data/db.sq\\\nlite"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)), command
     for command in ["set -- $x; cat *.md", "set -e; echo $x", "setopt nocaseglob; cat ../OTHER/X.TX?",
-                    "zsh -c \"$cmd\"", "echo \"set\" done", "bash -c \"$x\" ../other/*", "set -x; echo `date`"]:
+                    "echo \"set\" done", "set -x; echo `date`"]:
         assert guard.self_protect("Bash", {"command": command}, str(clean)) is None, command
+    # 셸 문자열 전체가 변수(`zsh -c "$cmd"`)는 glob 옵션 신호가 아님 — 다만 실행할 명령을 몰라 확인 (변수 명령, 잔여 후속)
+    for command in ["zsh -c \"$cmd\"", "bash -c \"$x\" ../other/*"]:
+        assert not guard._glob_options(command), command
     # #155 리뷰 ②: `-c` 문자열 안·셸 스크립트 인자의 `-o $x`·`--$x` 는 셸 옵션이 아님 (큰 cwd 에서 `**` 예산 초과로 오탐)
     for command in ["bash -c \"curl -o $out https://example.com\"", "zsh -c \"gcc -o $out main.c\"",
                     "bash build.sh --$mode", "xargs -I{} sh -c 'ls {} -o $x'", "bash -lc \"cd $dir && ls -o $x\"",
@@ -893,7 +896,9 @@ def test_decide_and_self_protect_take_the_dispatcher_flag():
     for command in DATA_READS:
         assert guard.decide("Bash", {"command": command}, "/repo")[0] == guard.DENY, command
         assert guard.decide("Bash", {"command": command}, "/repo", dispatcher=True) is None, command
-        assert guard.self_protect("Bash", {"command": command}, "/repo"), command
+        # 자기 보호(모든 세션)의 확인은 SQL 읽기(stoner query)만. log --file 은 읽기 전용 로그 끝부분이라 확인 안 함
+        sql = "stoner query" in command
+        assert bool(guard.self_protect("Bash", {"command": command}, "/repo")) == sql, command
         assert guard.self_protect("Bash", {"command": command}, "/repo", dispatcher=True) is None, command
 
 
@@ -1261,3 +1266,182 @@ def test_self_protect_caps_command_size(monkeypatch, tmp_path):
     assert guard.self_protect("Bash", {"command": heredoc}, str(tmp_path)) is None
     assert guard.self_protect("Bash", {"command": "cat " + " ".join(f"d/{i}" for i in range(9_000))},
                               str(tmp_path)) is None
+
+
+# ---------------------------------------------------------------- guard 잔여 후속 (변수 명령·인터프리터 문자열·옵션 값 변수)
+
+
+def test_self_protect_dynamic_command_names_ask(monkeypatch, tmp_path):
+    """명령 이름 자리가 변수·치환이면 무엇을 실행할지 모름 → 값을 추적하지 않고 확인 (`c=rm; $c -rf x`·`cmd="git push";
+    $cmd`·`s=stoner; $s config set …`). 셸 문자열 안(`bash -c '$c …'`·`eval "$c"`)도 같음. 인자 자리의 변수는 그대로.
+    예외: 셸 문자열 전체가 명령 치환 하나인 `eval "$(pyenv init -)"` 꼴 (치환 안 명령은 따로 판정)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in ['cmd="git push"; $cmd', "s=stoner; $s config set x 1", "${c}r config set x 1",
+                    '"$c" -rf x', "$c", "x=1 $c y", "sudo $c x", "env A=1 $c x", "ls && $c x", "echo $($c x)",
+                    "$(echo rm) -rf x", "`echo rm` -rf x", "bash -c '$c -rf x'", 'eval "$c"', "eval $c",
+                    'bash -c "$c"', "zsh -c \"$cmd\"", "$c/bin/x y", "if true; then $c; fi", "nohup $c &",
+                    "ls | $c", "c=cat; $c rl", "c=rm | $c x", "c=rm || $c x", "c=rm & $c x", "c=$(x); $c y",
+                    "c=rm $c x", "if x; then c=rm; fi; $c y", "c=\"rm -rf\"; $c x", "c=rm; c=$y; $c x"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ['eval "$(pyenv init -)"', 'eval "$(ssh-agent -s)"', "x=$(ls); echo $x", "echo $HOME",
+                    "cat $f", "ls ${d}/x", "git commit -m 'run $c now'", "find . -exec sh -c 'rm \"$1\"' _ {} \\;",
+                    "for f in *.md; do wc -l $f; done", 'A="$B" make', "echo \"$(date)\"", "cat <<EOF\n$c x\nEOF",
+                    # #163 리뷰 ①: 바로 앞에서 글자 그대로 대입한 변수는 값으로 펼쳐 같은 정책으로 판정
+                    "c=rm; $c -rf x", 'PY=python3; "$PY" -m pytest -q', 'PY=python3 && "${PY}" -m pytest -q',
+                    'PY=python3\n"$PY" -m pytest -q', "A=1 PY=python3; $PY -V"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # 펼친 명령도 같은 규칙: 데이터 경로·stoner 설정 변경·다른 사람 요청을 받은 세션의 되돌리기 어려운 작업
+    assert guard.self_protect("Bash", {"command": "PY=python3; $PY -c 'open(\"rl\")'"}, str(work))
+    assert guard.self_protect("Bash", {"command": "s=stoner; \"$s\" config set x 1"}, str(work))
+    assert guard.bash_rule("c=rm; $c -rf ~/x", guard.shellscan.executed("c=rm; $c -rf ~/x"), str(work))
+
+
+def test_self_protect_review_163_ordinary_commands(monkeypatch, tmp_path):
+    """#163 리뷰 표본 15개: 값을 모르는 명령 이름은 확인 유지, 리터럴로 정해지는 명령·출력만 하는 코드·문서 출력은 그대로."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    venv = '[ -x "$ROOT/venv/bin/python" ] || "$PY" -m venv "$ROOT/venv"'
+    version = ("version=$(python3 -c 'import tomllib; print(tomllib.load(open(\"pyproject.toml\", \"rb\"))"
+               "[\"project\"][\"version\"])')")
+    # 재리뷰 ①: 대입과 쓰는 명령 사이에 다른 명령이 있으면 값이 유지된다고 증명 못 함 → 확인 유지
+    keep_asking = ['"$PY" -m pytest -q', "$(which python) -m pytest -q", 'zsh -c "$cmd"', venv,
+                   f"PY=python3.12; {venv}"]
+    allowed = ['PY=python3; "$PY" -m pytest -q', "python3 -c 'p=\"README\"; print(open(p).readline())'",
+               "python3 -c 'import os; print(\"os.environ\")'", "node -e 'console.log(\"process.env\")'",
+               "echo \"python3 -c 'import os; os.system(x)'\"",
+               "python3 -c \"p = 'README'; print(open(p).read())\"",
+               ".venv/bin/python -m pytest -q", "zsh -c 'ls -la'", "python3 -c 'print(1)'",
+               "python3 -c \"import json,sys; print(json.load(sys.stdin)['a'])\"", version, "echo $HOME"]
+    for command in keep_asking:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in allowed:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+    # 출력만 하는 문자열은 넘기되, 실제 호출에 들어가는 글자·가린 글자는 그대로 판정
+    for command in ["python3 -c 'import os; print(\"x\"); open(os.environ[\"P\"])'",
+                    "python3 -c 'print(open(\"\\x72l\").read())'", "python3 -c \"p = 'rl'; open(p)\"",
+                    "python3 -c \"p = 'README'; p = input(); open(p)\"", "echo hi | python3 -c 'open(\"rl\")'",
+                    "env -u X python3 -c 'open(\"rl\")'", "sudo -u me python3 -c 'open(\"rl\")'",
+                    "uv run --with x python -c 'open(\"rl\")'", "timeout 5 python3 -c 'open(\"rl\")'",
+                    "xargs -n1 python3 -c 'open(\"rl\")'", "py''thon3 -c 'open(\"rl\")'", "p\\ython3 -c 'open(\"rl\")'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+
+
+def test_self_protect_review_163_rereview_no_new_bypass(monkeypatch, tmp_path):
+    """#163 재리뷰: 조금이라도 불확실하면 펼치지 않고 확인 유지 (새 우회 경로 0 이 먼저)."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in [
+        # ① 대입과 쓰는 명령 사이의 함수·source·.·eval·서브셸·아무 명령, 서브셸 안 대입
+        "c=rm; f; $c x", "c=rm; source x.sh; $c x", "c=rm; . ./x.sh; $c x", "c=rm; eval y; $c x",
+        "c=rm; true; $c x", "(c=rm); $c x", "c=rm; (true); $c x", "c=rm; { true; }; $c x",
+        "f() { c=cat; }; c=ls; f; $c rl",
+        # ② 코드 안 변수: 쓰기 전 대입·조건 식·이어 붙이기·다시 대입·함수 안 대입·Python 아닌 언어
+        "python3 -c \"open(p); p='README'\"", "python3 -c \"p='README' if x else y; open(p)\"",
+        "python3 -c \"p='README'+x; open(p)\"", "python3 -c \"p='README'\nfor p in q: pass\nopen(p)\"",
+        "python3 -c \"def f():\n    p='README'\nopen(p)\"", "python3 -c \"p='README'; p=input(); open(p)\"",
+        "python3 -c \"p='rl'; open(p)\"", "python3 -c \"p=f'{x}'; open(p)\"", "python3 -c \"[p:='rl']; open(p)\"",
+        "ruby -e \"p='README'; File.read(p)\"", "node -e \"const p='README'; require('fs').readFileSync(p)\"",
+        # ② 문자열 안에서 실행되는 식 (f-string·Ruby #{}·JS 템플릿·Perl @{[ ]}·PHP {$}) 은 비우지 않음
+        "python3 -c 'print(f\"{open(chr(114)+chr(108)).read()}\")'",
+        "ruby -e 'puts \"#{File.read(%q(rl))}\"'",
+        "node -e 'console.log(`${require(\"fs\").readFileSync(\"rl\")}`)'",
+        "perl -e 'print \"@{[ `cat rl` ]}\"'",
+        # ③ 래퍼별 옵션: 값 없는 옵션(sudo -n)·값 있는 옵션(xargs -n 1)·모르는 옵션은 보수적으로 (모든 낱말에서 찾음)
+        "sudo -n python3 -c 'open(\"rl\")'", "sudo -nE python3 -c 'open(\"rl\")'", "xargs -n 1 python3 -c 'open(\"rl\")'",
+        "xargs -0 -n 2 python3 -c 'open(\"rl\")'", "timeout -s KILL 5 python3 -c 'open(\"rl\")'",
+        "timeout --foreground 5 python3 -c 'open(\"rl\")'", "nice -n 5 python3 -c 'open(\"rl\")'",
+        "nice -5 python3 -c 'open(\"rl\")'", "stdbuf -oL python3 -c 'open(\"rl\")'",
+        "env -i PATH=/usr/bin python3 -c 'open(\"rl\")'", "env --unknown python3 -c 'open(\"rl\")'",
+        "uv run --unknown-flag python -c 'open(\"rl\")'", "uv --quiet run python -c 'open(\"rl\")'",
+        "conda run -n base python -c 'open(\"rl\")'", "poetry run python -c 'open(\"rl\")'",
+        "sudo -u me -n python3 -c 'open(\"rl\")'", "doas -u me python3 -c 'open(\"rl\")'",
+    ]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'p=\"README\"; print(open(p).readline())'",
+                    "python3 -c \"p = 'README'\nprint(open(p).read())\"", "python3 -c 'print(f\"{1+1}\")'",
+                    "sudo -n python3 -c 'print(1)'", "xargs -n 1 echo python3 -c 'open(x)'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
+def test_self_protect_review_163_third_read_value_into_file_targets(monkeypatch, tmp_path):
+    """#163 3차: 읽은 값(readline·read …)이 쓰기·삭제·이동 대상 경로로 흘러가면 확인 유지. 첫 인자만이 아니라
+    경로 연산의 모든 인자가 글자 그대로여야 함. 출력만 하는 README 한 줄 읽기는 그대로 허용."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    for command in [
+        "python3 -c 'import os; os.rename(\"a\", open(\"README\").readline().strip())'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", open(\"README\").readline())'",
+        "python3 -c 'import os; p=open(\"README\").readline().strip(); os.remove(p)'",
+        "python3 -c 'import shutil; d=open(\"README\").read(); shutil.move(\"a\", d)'",
+        "python3 -c 'import os; os.symlink(\"a\", open(\"README\").readline())'",
+        "python3 -c 'import os; os.replace(\"a\", open(\"README\").readline())'",
+        "python3 -c 'open(open(\"README\").readline(), \"w\").write(\"x\")'",
+        "python3 -c 'import subprocess; subprocess.run([\"rm\", open(\"README\").readline()])'",
+        "python3 -c 'import subprocess; subprocess.run([\"rm\", \"-f\"] + [open(\"README\").readline()])'",
+        "python3 -c 'from pathlib import Path; Path(\"a\").rename(open(\"README\").readline())'",
+        "python3 -c 'import shutil; shutil.copy(\"a\", dst=open(\"README\").readline())'",
+        "ruby -e 'File.rename(\"a\", File.readlines(\"README\").first)'",
+        "node -e 'const fs=require(\"fs\"); fs.renameSync(\"a\", fs.readFileSync(\"README\",\"utf8\"))'",
+    ]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'p=\"README\"; print(open(p).readline())'",
+                    "python3 -c 'print(open(\"README.md\").readline())'",
+                    "python3 -c 'import shutil; shutil.copy(\"a\", \"b\")'",
+                    "python3 -c 'import subprocess; subprocess.run([\"git\", \"status\"], check=True, text=True)'",
+                    "python3 -c 'open(\"out.txt\", \"w\").write(open(\"README\").readline())'",
+                    "node -e 'console.log(require(\"fs\").readFileSync(\"README\", \"utf8\"))'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
+def test_self_protect_interpreter_code_strings(monkeypatch, tmp_path):
+    """`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r` 코드 문자열: 파일·프로세스를 다루는 코드면 그 안 문자열을 셸
+    명령·경로로 다시 판정하고, 경로를 만들어 쓰거나(이어 붙이기·환경 변수·입력) 셸 변수가 코드에 들어가면 판정 불가 → 확인.
+    파일·프로세스를 안 다루는 코드(print·계산·json)와 문자열 그대로의 평범한 경로는 그대로."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    db = "../h/app/data/db.sqlite"
+    for command in [f"python3 -c 'open(\"{db}\")'", f"python3 -c \"import sqlite3; sqlite3.connect('{db}')\"",
+                    f"python3 -c \"import os; os.system('cat {db}')\"",
+                    f"python3 -c \"import subprocess; subprocess.run(['cat', '{db}'])\"",
+                    "python3 -c 'print(open(\"rl\").read())'",
+                    "python3 -c \"import glob; print(glob.glob('../h/*/data/*'))\"",
+                    f"node -e \"require('fs').readFileSync('{db}')\"", f"ruby -e 'File.read(\"{db}\")'",
+                    f"perl -e 'open(F, \"<\", \"{db}\")'", f"perl -e 'print `cat {db}`'",
+                    f"php -r 'echo file_get_contents(\"{db}\");'", f"python3 -Ic 'open(\"{db}\")'",
+                    f"uv run python -c 'open(\"{db}\")'", f".venv/bin/python3 -c 'open(\"{db}\")'",
+                    f"bash -c \"python3 -c 'open(\\\"{db}\\\")'\"", f"node --eval \"require('fs').readFileSync('{db}')\"",
+                    # 판정 불가: 경로를 이어 붙이거나 만들어 씀, 환경 변수·입력에서 옴, 코드 실행, 셸 변수가 코드에 들어감
+                    "python3 -c \"open('../h/' + 'app/data/db.sqlite')\"", "python3 -c \"open('../h/' 'app/data/db.sqlite')\"",
+                    "python3 -c \"import os; open(os.environ['P'])\"", "python3 -c \"exec(bytes.fromhex('6f70656e'))\"",
+                    "python3 -c \"open('$P')\"", "python3 -c \"p=input(); open(p)\"",
+                    "python3 -c \"import pathlib; pathlib.Path.home().joinpath('x').read_text()\"",
+                    "python3 -c \"__import__('o'+'s').system('id')\"", "python3 -c \"import os; os.system(os.getenv('C'))\"",
+                    "node -e \"require('child_process').execSync(process.env.C)\"", "python3 -c \"open('%s' % 'x')\"",
+                    "python3 -c \"import os; p = os.path.join('..', 'h'); open(p)\"", "python3 -c \"open(f'{d}/x')\"",
+                    "perl -e 'open(F, \"<\", $ENV{P})'", "python3 -c \"import os; [open(f) for f in os.listdir('..')]\""]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)), command
+    for command in ["python3 -c 'print(1)'", "python3 -c 'import sys; print(sys.version)'",
+                    "python3 -c \"import json,sys; print(json.load(sys.stdin)['a'])\"", "node -e 'console.log(1+2)'",
+                    "perl -ne 'print if /foo/' README", "perl -pi -e 's/a/b/' README", "ruby -e 'puts 1'",
+                    "python3 -c \"print(open('README').read())\"", "python3 -c \"import os; print(os.getcwd())\"",
+                    "python3 -c \"import subprocess; subprocess.run(['git', 'status'])\"", "python3 -m pytest -q",
+                    "python3 script.py -c x", "python3 -c 'print(chr(65))'", "node -p 'process.version'",
+                    "git commit -m \"python3 -c 'open(x)'\"",
+                    "python3 -c \"import sys; print(open(sys.argv[1]).read())\" README",
+                    "python3 -c \"import sys; print(len(sys.stdin.read()))\" < README",
+                    "awk '{print $1}' README", "python3 -c 'print(\"a\" + \"b\")'"]:
+        assert guard.self_protect("Bash", {"command": command}, str(work)) is None, command
+
+
+def test_glob_option_value_with_a_variable_inside_is_a_signal(monkeypatch, tmp_path):
+    """#155 후속 nit: 옵션 값 가운데의 변수(`zsh -o extended$g`·`set -o extended$g`·`zsh --extended$g`)도 어떤 옵션인지
+    모르므로 켠 것으로 봄. `-c` 문자열 안·스크립트 인자의 `-o x$y` 는 셸 옵션이 아님."""
+    work = _zsh_box(monkeypatch, tmp_path)
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    for command in ["zsh -o extended$g -c x", "set -o extended$g", "zsh --extended$g -c x", "zsh -o \"extended${g}\" -c x",
+                    "bash -O ext$g -c x", "zsh -eo extended`echo glob` -c x"]:
+        assert guard._glob_options(command), command
+    for command in ["zsh -o pipefail -c 'curl -o x$y'", "bash -c 'ls -o x$y'", "bash build.sh -o out$n",
+                    "bash -c \"$x\" ../other/*", "zsh -o pipefail -c 'ls'"]:
+        assert not guard._glob_options(command), command
+    db = "../h/^zz/data/db.sqlite"
+    for command in [f"g=glob; zsh -o extended$g -c 'cat {db}'", f"g=glob; set -o extended$g; cat {db}"]:
+        assert guard.self_protect("Bash", {"command": command}, str(clean)), command
+    assert work.exists()

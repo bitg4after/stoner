@@ -100,7 +100,16 @@ def test_watchdog_records_each_wake_attempt_and_outcome(wake_env):
     watchdog.check(conn, 105.0)  # 같은 라운드 다시 불러도 새 시도가 아니면 기록 없음
     got = {p["session"]: (p["outcome"], p["adapter"]) for p in _rows(conn, health.WAKE_ATTEMPT)}
     assert got == {"live": ("delivered", "claude"), "gone": ("failed", "claude")}
+    events = {p["session"]: p for p in _rows(conn, health.WAKE_ATTEMPT)}
     assert len(_rows(conn, health.WAKE_ATTEMPT)) == 2
+    assert events["live"]["transport"] == ["cmux-message", "cmux-paste"]
+    assert events["live"]["engine"] == events["gone"]["engine"] == "claude"
+    assert events["gone"]["reason"] == "no_surface" and events["gone"]["transport"] == []
+    with conn:
+        mailbox.mark_delivered(conn, [m.id for m in mailbox.pending_for(conn, "live", 106)], "live", "hook", 106)
+    watchdog.check(conn, 107.0)
+    assert not conn.execute("SELECT 1 FROM watchdog WHERE kind = 'wake' AND ref = 'live'").fetchone()
+    assert {p["session"]: p for p in _rows(conn, health.WAKE_ATTEMPT)} == events
     wake = health.build(conn, 0.0, 1000.0, "fixture", 1000.0)["wake"]
     assert (wake["attempts"], wake["failed"], wake["failure_rate"]) == (2, 1, 0.5)
 
@@ -136,3 +145,37 @@ def test_weekly_html_shows_the_health_summary(monkeypatch, capsys):
 def test_start_setting_key_matches_the_store_fast_path():
     import inspect
     assert f"key = '{health.STARTED_SETTING}'" in inspect.getsource(store.connect)
+
+
+@pytest.mark.parametrize(("accepted", "contract_result", "reason"), [
+    (True, None, None),
+    (False, None, "queue_failed"),
+    (True, "ok", None),
+    (False, "not_run", "queue_failed"),
+    (False, "unknown", "queue_unconfirmed"),
+])
+def test_push_records_codex_queue_result_without_notice(wake_env, monkeypatch, accepted, contract_result, reason):
+    from stoner import engine_contract
+
+    conn = wake_env
+    now = 100
+    sid = "codex-fixture"
+    with conn:
+        if contract_result is not None:
+            key = engine_contract.TARGETS["codex-queue"]
+            store.set_setting(conn, key, "on")
+            store.approve_setting(conn, key)
+        store.insert_session(conn, sid, "codex", None, [], "/private/fixture", os.getpid(), now - 10)
+        adapters.codex_wait(conn, sid, now - 1)
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=sid, body="private body",
+                     now=now, priority="wake")
+    monkeypatch.setattr(watchdog, "codex_cmux_surface", lambda *_: None)
+    monkeypatch.setattr(adapters, "codex_queue", lambda *_: accepted)
+    monkeypatch.setattr(adapters, "codex_queue_outcome", lambda *_: contract_result)
+    adapters.push(conn, now, {})
+    event, = _rows(conn, health.WAKE_ATTEMPT)
+    assert event["engine"] == "codex"
+    assert event["transport"] == ["codex-queue"]
+    assert event["outcome"] == ("delivered" if accepted else "failed")
+    assert event["reason"] == reason
+    assert "private" not in json.dumps(event)

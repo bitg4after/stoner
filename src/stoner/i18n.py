@@ -24,13 +24,22 @@ def lang() -> str:
         return env
     path = str(store.db_path())
     if path not in _cache:
-        # 모든 CLI·hook 호출이 여기를 지나므로, DB 를 못 읽어도 실패하지 않고 한국어로 계속함
+        # 모든 CLI·hook 호출이 여기를 지나므로, DB 를 못 읽어도 실패하지 않고 한국어로 계속함.
+        # 읽기만 함: DB 를 만들거나 스키마를 맞추지 않음 (읽기 전용 명령 stoner log --file 도 여기를 지남, #176 리뷰 1)
+        if not os.path.exists(path):
+            return "ko"  # 아직 없음: 나중에 만들어질 수 있으니 기억하지 않음
         try:
-            conn = store.connect()
+            import sqlite3
+            from urllib.parse import quote
+            store.refuse_real_db_in_tests(store.db_path())
+            # mode=rw: 없는 파일은 만들지 않음. mode=ro 는 마지막 연결이 닫혀 -wal·-shm 이 지워진 WAL DB 를 못 열어
+            # 영어 DB 에서도 한국어로 답했음 (Rust MCP 가 넘긴 한 번짜리 Python, test_native_compare en DB)
+            conn = sqlite3.connect(f"file:{quote(path)}?mode=rw", uri=True, timeout=3)
             try:
-                _cache[path] = store.get_setting(conn, "lang", "ko")
+                row = conn.execute("SELECT value FROM setting WHERE key = 'lang'").fetchone()
             finally:
                 conn.close()
+            _cache[path] = row[0] if row and row[0] in LANGS else "ko"
         except Exception:
             return "ko"
     return _cache[path]

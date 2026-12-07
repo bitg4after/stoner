@@ -5,14 +5,17 @@
 outbound 를 channel='net' 으로 씀. resolved_user 칸에는 게시한 봉투 id 를 넣음 (답장 연결용).
 """
 import datetime
+import fcntl
 import json
 import os
+import stat
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from stoner import guard, mailbox, store
-from stoner.agentnet import NetError, inbox
+from stoner.agentnet import EVM_HASH, NetError, inbox
 from stoner.agentnet import chain as ch_
 from stoner.agentnet import seal
 
@@ -47,8 +50,9 @@ CONF_KEYS = {"net_symbol", "net_max_fee_gwei", "net_daily_spend_max", "net_walle
              "net_confirm_stall_sec", "net_start_block", "net_registry_kind", "net_adapter", "net_log_chunk",
              "net_rpc_backup", "net_poll_sec", "net_attach_max_kb"}
 # 배포(체인·레지스트리·우편함)에 묶인 상태 — 배포가 바뀌면 지움. 키·차단 목록·선택 기능 on/off 는 남김
-DEPLOYMENT_KEYS = ("net_agent_id", "net_cursor", "net_start_block", "net_registry_kind", "net_adapter",
-                   "net_rpc_backup", "net_vault", "net_escrow", "net_log_chunk", "net_polled_at")
+DEPLOYMENT_KEYS = ("net_agent_id", "net_cursor", "net_cursor_hash", "net_receive_quarantine", "net_start_block",
+                   "net_registry_kind", "net_adapter", "net_rpc_backup", "net_vault", "net_escrow", "net_log_chunk",
+                   "net_polled_at")
 # 지출 장부·우표 대기열·영수증 기록은 지우지 않고 배포별 키(inbox.dkey)로 따로 둠
 
 
@@ -337,31 +341,34 @@ def _today() -> str:
     return datetime.date.today().isoformat()
 
 
-def _ledger(conn) -> dict:
+def _spend_key(conn, day: str) -> str:
+    return inbox.dkey(conn, f"net_spend:{day}")
+
+
+def _spent_on(conn, day: str) -> int:
+    raw = store.get_setting(conn, _spend_key(conn, day), "")
+    if raw:
+        return int(raw)
+    # 기존 배포별 단일 장부를 해당 날짜의 최초 갱신 때 이어받음.
     try:
-        return json.loads(store.get_setting(conn, inbox.dkey(conn, "net_spend"), "{}"))
+        legacy = json.loads(store.get_setting(conn, inbox.dkey(conn, "net_spend"), "{}"))
+        return int(legacy.get("wei", 0)) if legacy.get("day") == day else 0
     except ValueError:
-        return {}
+        return 0
 
 
 def spent_today(conn) -> int:
-    d = _ledger(conn)
-    return int(d.get("wei", 0)) if d.get("day") == _today() else 0
+    return _spent_on(conn, _today())
 
 
 def add_spend(conn, wei: int, day: str | None = None) -> None:
-    """오늘 장부에 더함 (배포별). 읽고 쓰는 사이에 다른 프로세스(listen·CLI)가 끼지 않게 쓰기 잠금 안에서.
-    day: 예약한 날 — 오늘과 다르면 줄이는 쪽(음수)은 오늘 장부에 적지 않음 (자정 뒤 정산으로 새 날 한도가 늘지 않게)."""
-    today = _today()
-    if day and day != today and wei < 0:
-        return
+    """배포 및 날짜별 장부 갱신. 예약 정산은 처음 비용을 잡은 날짜에 기록."""
+    day = day or _today()
     own = not conn.in_transaction
     if own:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        d = _ledger(conn)
-        cur = int(d.get("wei", 0)) if d.get("day") == today else 0
-        store.set_setting(conn, inbox.dkey(conn, "net_spend"), json.dumps({"day": today, "wei": max(0, cur + wei)}))
+        store.set_setting(conn, _spend_key(conn, day), str(max(0, _spent_on(conn, day) + wei)))
         if own:
             conn.commit()
     except Exception:
@@ -372,6 +379,18 @@ def add_spend(conn, wei: int, day: str | None = None) -> None:
 
 def daily_max(conn) -> int:
     return int(float(setting(conn, "net_daily_spend_max")) * ch_.UNIT)
+
+
+def _reserve_spend(conn, worst: int) -> str:
+    """호출자가 쓰기 트랜잭션 안에서 예약과 거래 기록을 함께 커밋."""
+    day = _today()
+    spent = _spent_on(conn, day)
+    limit = daily_max(conn)
+    if spent + worst > limit:
+        raise SpendLimit(f"하루 지출 한도: 오늘 {amount(conn, spent)} + 최대 {amount(conn, worst)} > "
+                         f"{amount(conn, limit)}")
+    store.set_setting(conn, _spend_key(conn, day), str(spent + worst))
+    return day
 
 
 # ---------- 받기 ----------
@@ -444,24 +463,27 @@ def process(conn, ctx: Ctx, ev: ch_.Posted, now: float) -> str:
     # 받는 사람 지정 우표: 내 앞으로 맡겨진 우표는 상대가 누구든 확인 (아는 상대 것은 바로 돌려주고, 처음 보는 상대는 필수).
     # 우표는 봉투 id 로 맡겨지므로 '맡긴 주소가 게시 블록 기준으로 보낸 에이전트의 owner·operator 인가'까지 봄
     # — 남이 같은 봉투 id 를 써서 다른 사람의 우표에 올라타거나 그 우표를 거절로 가져가지 못하게
+    if ev.ts <= 0 or not EVM_HASH.fullmatch(ev.block_hash):
+        raise NetError(f"게시 블록을 확인할 수 없음: {ev.block}")
+    block = ch_.CanonicalBlock(blockHash=ev.block_hash, requireCanonical=True)
     esc = setting(conn, "net_escrow")
     stamp_state = None
     if esc:
         escrow = ch_.Escrow(ctx.rpc, esc)
-        need = escrow.stamp_of(ctx.agent_id)
-        depositor, paid, to_agent = escrow.deposit_of(ev.id, hex(ev.block))
-        own = paid > 0 and to_agent == ctx.agent_id and escrow.can_post(ev.from_agent, depositor, hex(ev.block))
+        need = escrow.stamp_of(ctx.agent_id, block)
+        depositor, paid, to_agent = escrow.deposit_of(ev.id, block)
+        own = paid > 0 and to_agent == ctx.agent_id and escrow.can_post(ev.from_agent, depositor, block)
         known = sender in contacts(conn)
         if need and not known and not (own and paid >= need):
             return reject("우표 없음·부족")
         if own:
             stamp_state = "refund" if known else "held"
     # RPC 실패는 거부로 남기지 않고 올려 보냄 → 커서가 안 넘어가 다음 회차에 다시 처리
-    sig_pub, _ = ctx.registry.keys_of(ev.from_agent, hex(ev.block))  # 게시 블록 기준 키 (그 뒤 교체·폐기와 무관)
+    sig_pub, _ = ctx.registry.keys_of(ev.from_agent, block)  # 게시 블록 기준 키 (그 뒤 교체·폐기와 무관)
     if sig_pub == b"\0" * 32:
         return reject("보낸 에이전트 키가 폐기됨")
     try:
-        seal.verify(env, sig_pub, now, block_ts=ev.ts or None)
+        seal.verify(env, sig_pub, now, block_ts=ev.ts)
     except NetError as e:
         return reject(str(e))
     body = env.get("body") or ""
@@ -533,7 +555,8 @@ def send_tag(conn, ctx: Ctx, to: str, enc_pub: bytes, now: float) -> bytes:
     return ch_.to_tag(chain_id, reg, agent_id)
 
 
-def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list, log=print) -> list:
+def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list[ch_.Posted],
+                 headers: dict[int, tuple[str, int]], log) -> list[ch_.Posted]:
     """보조 RPC 에서도 같은 구간을 읽어 합침. 서명·bodyHash 를 검증하므로 합집합이 안전. 보조가 더 많이 주면 알림용으로 기록."""
     urls = [u.strip() for u in setting(conn, "net_rpc_backup").split(",") if u.strip()]
     if not urls:
@@ -541,26 +564,32 @@ def _with_backup(conn, ctx: Ctx, tags, lo: int, hi: int, events: list, log=print
     seen = {(e.tx, e.log_index) for e in events}
     out = list(events)
     for url in urls:
+        damaged: list[ch_.UnreadablePosted] = []
         try:
-            extra = ch_.Mailbox(ch_.Rpc(url), ctx.mailbox.address).posted(tags, lo, hi)
+            extra = ch_.Mailbox(ch_.Rpc(url), ctx.mailbox.address).posted(tags, lo, hi, unreadable=damaged)
         except Exception as e:  # 보조 RPC 의 실패·깨진 로그는 받기를 멈추지 않음
             log(f"agentnet 보조 RPC 실패 ({url}): {e}")
             continue
-        hashes: dict[int, str] = {}
+        if damaged:
+            log(f"⚠ agentnet 보조 RPC 손상 로그 {len(damaged)}건 ({url})")
         for ev in extra:
             if (ev.tx, ev.log_index) in seen:
                 continue
             # 보조 RPC 의 로그는 그 블록 해시가 주 RPC 의 같은 번호 블록과 같을 때만 (다른 체인·갈래의 로그를 섞지 않게)
-            if ev.block not in hashes:
-                b = ctx.rpc.call("eth_getBlockByNumber", [hex(ev.block), False]) or {}
-                hashes[ev.block] = str(b.get("hash", "")).lower()
-            if not ev.block_hash or ev.block_hash.lower() != hashes[ev.block]:
+            if ev.block not in headers:
+                try:
+                    headers[ev.block] = _posted_header(ctx.rpc, ev.block)
+                except NetError as e:
+                    log(f"⚠ agentnet 보조 RPC 로그의 정규 헤더 확인 실패 ({url}): {e}")
+                    continue
+            block_hash, timestamp = headers[ev.block]
+            if ev.block_hash.lower() != block_hash or timestamp <= 0:
                 log(f"⚠ agentnet: 보조 RPC 로그의 블록 해시가 주 RPC 와 다름 — 버림 ({url}, 블록 {ev.block})")
                 continue
             seen.add((ev.tx, ev.log_index))
             out.append(ev)
             log(f"⚠ agentnet: 주 RPC 에 없던 메시지를 보조 RPC 에서 받음 ({url}, 블록 {ev.block}) — 주 RPC 를 의심할 것")
-    return sorted(out, key=lambda e: (e.block, e.log_index))
+    return out
 
 
 PART_QUOTA = 256        # 보낸 에이전트마다 보관하는 미완성 조각 상한
@@ -603,10 +632,68 @@ def _part(conn, ctx: Ctx, ev: ch_.Posted, sender: str, now: float) -> str:
     return process(conn, ctx, whole, now)
 
 
+def _posted_header(rpc: ch_.Rpc, block: int) -> tuple[str, int]:
+    raw = rpc.call("eth_getBlockByNumber", [hex(block), False])
+    try:
+        timestamp = int(raw["timestamp"], 16)
+        block_hash = raw["hash"]
+        if int(raw["number"], 16) != block or timestamp < 0 or not EVM_HASH.fullmatch(block_hash):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as e:
+        raise NetError(f"게시 블록 헤더를 확인할 수 없음: {block}") from e
+    return block_hash.lower(), timestamp
+
+
+def _unreadable_span(rpc: ch_.Rpc, lo: int, hi: int, unreadable: list[ch_.UnreadablePosted],
+                     headers: dict[int, tuple[str, int]]) -> tuple[int, int] | None:
+    """손상 로그의 높이를 확인할 수 없으면 조회 구간 전체를 재검증."""
+    blocks = []
+    for issue in unreadable:
+        if issue.block is None or issue.block_hash is None:
+            return lo, hi
+        block = issue.block
+        try:
+            if block not in headers:
+                headers[block] = _posted_header(rpc, block)
+        except NetError:
+            return lo, hi
+        if headers[block][0] != issue.block_hash:
+            return lo, hi
+        blocks.append(block)
+    return (min(blocks), max(blocks)) if blocks else None
+
+
+def _receive_cursor(conn, ctx: Ctx, latest: int, confirmed: int, log) -> int:
+    raw_cursor = store.get_setting(conn, "net_cursor", "")
+    if not raw_cursor:
+        return int(store.get_setting(conn, "net_start_block", str(confirmed))) - 1
+    cursor = int(raw_cursor)
+    saved_hash = store.get_setting(conn, "net_cursor_hash", "")
+    if not saved_hash:
+        return cursor
+    if cursor <= latest:
+        try:
+            if _posted_header(ctx.rpc, cursor)[0] == saved_hash:
+                return cursor
+        except NetError:
+            pass
+    finalized = ctx.rpc.block_number("finalized")
+    depth = max(1, confirmed - finalized)
+    floor = min(cursor - 1, int(store.get_setting(conn, "net_start_block", "0")) - 1)
+    rewind = min(cursor - depth, finalized)
+    rewind = max(floor, rewind)
+    block_hash = _posted_header(ctx.rpc, rewind)[0] if rewind >= 0 else ""
+    with conn:
+        store.set_setting(conn, "net_cursor", str(rewind))
+        store.set_setting(conn, "net_cursor_hash", block_hash)
+    log(f"⚠ agentnet 수신 커서 재조회: 블록 {cursor} → {rewind}")
+    return rewind
+
+
 def receive(conn, ctx: Ctx, now: float, log=print) -> int:
-    """확정된 블록까지의 Posted 를 처리. 새로 보류할 메시지 수. 커서는 확정 블록 번호만 저장."""
+    """확정된 블록까지의 Posted 를 처리. 새로 보류할 메시지 수. 커서는 연속 검증한 블록의 번호와 해시를 저장."""
     tag = setting(conn, "net_confirm_tag")
-    _, latest_ts = ctx.rpc.block("latest")
+    latest, latest_ts = ctx.rpc.block("latest")
     final, final_ts = ctx.rpc.block(tag)
     stall = float(setting(conn, "net_confirm_stall_sec"))
     if latest_ts - final_ts > stall:
@@ -614,13 +701,21 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
     with conn:  # 기한 지난 미완성 조각 정리
         conn.execute("DELETE FROM inbound WHERE channel = ? AND status = 'part' AND received_at < ?",
                      (inbox.CHANNEL, now - PART_TTL))
-    cursor = int(store.get_setting(conn, "net_cursor", "-1"))
-    if cursor < 0:
-        cursor = int(store.get_setting(conn, "net_start_block", str(final))) - 1
+    cursor = _receive_cursor(conn, ctx, latest, final, log)
+    quarantine = json.loads(store.get_setting(conn, "net_receive_quarantine", "{}"))
+    if quarantine and "through" not in quarantine:
+        # 이전 기록은 가장 앞선 높이만 갖고 있어 이전 범위를 좁게 추측할 수 없음.
+        quarantine["through"] = max(quarantine["block"], final)
+        with conn:
+            store.set_setting(conn, "net_receive_quarantine", json.dumps(quarantine))
     chunk = int(setting(conn, "net_log_chunk"))
     new = 0
     while cursor < final:
-        hi = min(final, cursor + chunk)
+        lo, hi = cursor + 1, min(final, cursor + chunk)
+        pending = quarantine.get("block")
+        if pending is not None and lo < pending:
+            hi = min(hi, pending - 1)
+        repaired_hash = ""
         try:
             if setting(conn, "net_stealth") == "on":
                 lo_ts = ctx.rpc.block(hex(cursor + 1))[1]
@@ -628,13 +723,34 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
                 tags = watch_tags(conn, ctx, range(lo_ts // DAY - 1, hi_ts // DAY + 2))  # 보낸 쪽 시계 차이 ±1일
             else:
                 tags = [ctx.tag]
-            events = ctx.mailbox.posted(tags, cursor + 1, hi)
-            events = _with_backup(conn, ctx, tags, cursor + 1, hi, events, log)
-            stamps: dict[int, int] = {}
-            for ev in events:  # 게시 블록 시각 (블록마다 한 번)
-                if ev.block not in stamps:
-                    stamps[ev.block] = ctx.rpc.block(hex(ev.block))[1]
-                ev.ts = stamps[ev.block]
+            unreadable: list[ch_.UnreadablePosted] = []
+            headers: dict[int, tuple[str, int]] = {}
+            if pending is not None and lo >= pending:
+                try:
+                    receipt_hash, posted = ctx.mailbox.posted_from_receipts(tags, lo)
+                    headers[lo] = _posted_header(ctx.rpc, lo)
+                    if headers[lo][0] != receipt_hash:
+                        raise NetError(f"블록 {lo}의 영수증과 정규 헤더 해시가 다름")
+                    seen = {(event.tx, event.log_index) for event in posted}
+                    if any(block == lo and block_hash == receipt_hash and (tx, index) not in seen
+                           for block, block_hash, tx, index in quarantine.get("candidates", ())):
+                        raise NetError(f"블록 {lo} 영수증에서 격리 로그를 확인할 수 없음")
+                    repaired_hash = receipt_hash
+                    hi = lo
+                except NetError as e:
+                    log(f"agentnet 받기: 격리 블록 {lo} 복구 대기 ({e})")
+            if not repaired_hash:
+                posted = ctx.mailbox.posted(tags, lo, hi, unreadable=unreadable)
+                posted = _with_backup(conn, ctx, tags, lo, hi, posted, headers, log)
+            events = []
+            for ev in sorted(posted, key=lambda ev: (ev.block, ev.log_index)):
+                if ev.block not in headers:
+                    headers[ev.block] = _posted_header(ctx.rpc, ev.block)
+                block_hash, ev.ts = headers[ev.block]
+                if ev.block_hash.lower() == block_hash and ev.ts > 0:
+                    events.append(ev)
+                else:
+                    unreadable.append(ch_.UnreadablePosted(ev.block, ev.block_hash))
         except NetError as e:
             # 공개 RPC 마다 eth_getLogs 범위 제한이 다름 (Base Sepolia ≈ 200블록 → 413). 반씩 줄여 다시
             if chunk > 10 and any(k in str(e).lower() for k in ("413", "range", "limit", "too large", "too many")):
@@ -644,13 +760,30 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
                 log(f"agentnet: 로그 조회 범위를 {chunk} 블록으로 줄임 ({e})")
                 continue
             raise
+        span = _unreadable_span(ctx.rpc, lo, hi, unreadable, headers)
+        if span is not None:
+            start, through = span
+            candidates = {tuple(row) for row in quarantine.get("candidates", ())}
+            candidates.update((issue.block, issue.block_hash, issue.tx, issue.log_index) for issue in unreadable
+                              if issue.block is not None and issue.block_hash and issue.tx
+                              and issue.log_index is not None and issue.log_index >= 0)
+            quarantine = {"block": min(quarantine.get("block", start), start),
+                          "through": max(quarantine.get("through", through), through),
+                          "count": max(quarantine.get("count", 0), len(unreadable))}
+            if candidates:
+                quarantine["candidates"] = sorted(candidates)
+            with conn:
+                store.set_setting(conn, "net_receive_quarantine", json.dumps(quarantine))
+            log(f"agentnet 받기: 블록 {start}~{through} 로그 {len(unreadable)}건 재검증 대기")
+        gap = quarantine.get("block") if not repaired_hash or span is not None else None
         for ev in events:
+            if gap is not None and ev.block >= gap and ev.ptr.startswith("part:"):
+                continue  # 누락 구간 뒤 조각은 순서가 복구된 뒤 받음
             try:
                 with conn:
                     st = process(conn, ctx, ev, now)
-            except NetError:
-                raise  # RPC 장애 — 커서를 안 넘기고 다음 회차에 다시
-            except Exception as e:  # 형식이 깨진 입력 하나가 뒤의 정상 메시지를 막지 않게 이벤트 단위로 격리
+            except (KeyError, TypeError, ValueError, OverflowError, RecursionError) as e:
+                # 형식 오류만 이벤트 단위로 격리. RPC·저장소 오류면 커서를 유지해 재시도.
                 with conn:
                     _record(conn, ext_of(ev.id.hex(), ev.from_agent),
                             ch_.agent_ref(ctx.chain_id, ctx.registry.address, ev.from_agent),
@@ -659,9 +792,26 @@ def receive(conn, ctx: Ctx, now: float, log=print) -> int:
             new += st == inbox.NEW
             if st != "dup":
                 log(f"agentnet 받음: {ev.id.hex()[:12]} 블록 {ev.block} → {st}")
-        cursor = hi
-        with conn:
-            store.set_setting(conn, "net_cursor", str(cursor))
+        checkpoint = hi if gap is None else min(hi, gap - 1)
+        if checkpoint > cursor:
+            block_hash, _ = headers.get(checkpoint) or _posted_header(ctx.rpc, checkpoint)
+            if repaired_hash and _posted_header(ctx.rpc, checkpoint)[0] != repaired_hash:
+                raise NetError(f"복구한 블록 {checkpoint}의 해시가 변경됨")
+            with conn:
+                store.set_setting(conn, "net_cursor", str(checkpoint))
+                store.set_setting(conn, "net_cursor_hash", block_hash)
+                if repaired_hash:
+                    if checkpoint < quarantine["through"]:
+                        quarantine["block"] = checkpoint + 1
+                        if "candidates" in quarantine:
+                            quarantine["candidates"] = [row for row in quarantine["candidates"] if row[0] > checkpoint]
+                        store.set_setting(conn, "net_receive_quarantine", json.dumps(quarantine))
+                    else:
+                        conn.execute("DELETE FROM setting WHERE key = 'net_receive_quarantine'")
+                        quarantine = {}
+        if repaired_hash or (gap is not None and gap <= hi):
+            break  # 손상 구간은 회차마다 한 블록만 복구
+        cursor = checkpoint
     return new
 
 
@@ -707,6 +857,10 @@ class Transient(NetError):
     """tx 를 내보내기 전의 일시 오류 (RPC 조회 실패 등) — 예약·계획을 그대로 두고 다음 회차에 다시."""
 
 
+class OutboxChanged(NetError):
+    """읽어 둔 게시 계획이 예약 전에 바뀜."""
+
+
 def plan_get(conn, msg_id: str) -> dict | None:
     raw = store.get_setting(conn, PLAN + msg_id, "")
     return json.loads(raw) if raw else None
@@ -734,8 +888,8 @@ def make_plan(conn, ctx: Ctx, to: str, body: str, *, kind: str = "event", subjec
     if enc_pub == b"\0" * 32 or sig_pub == b"\0" * 32:
         raise NetError(f"받는 에이전트 키가 폐기됨: {to}")
     # 첨부는 지금 허용 폴더·크기를 다시 확인하고 내용을 읽어 봉투에 넣음 — 이 뒤로 파일이 바뀌어도 게시 내용은 그대로
-    packed = seal.pack_blobs([_read_attachment(conn, p) for p in attach],
-                             int(float(setting(conn, "net_attach_max_kb")) * 1024))
+    attach_limit = int(float(setting(conn, "net_attach_max_kb")) * 1024)
+    packed = seal.pack_blobs((_read_attachment(conn, p, attach_limit) for p in attach), attach_limit)
     env = seal.build(sender=ctx.me, to=to, body=body, sig_seed=ctx.keys.sig, kind=kind, subject=subject,
                      reply_to=reply_to, now=now, session=session_signer(conn, ctx.keys, session_id),
                      to_session=to_session or None, files=packed)
@@ -777,19 +931,30 @@ def make_plan(conn, ctx: Ctx, to: str, body: str, *, kind: str = "event", subjec
             "chain_id": ctx.chain_id}
 
 
-def _read_attachment(conn, path: str) -> tuple[str, bytes]:
-    """허용 폴더 검사와 읽기 사이에 파일을 바꿔치지 못하게: 검사한 실제 경로를 O_NOFOLLOW 로 한 번 열고,
-    그 fd 가 같은 파일(장치·inode)인지 확인한 뒤 그 fd 에서 읽음."""
+def _read_attachment(conn, path: str, limit: int = mailbox.ATTACH_MAX) -> tuple[str, bytes]:
+    """정규화한 허용 경로를 루트부터 디렉터리 fd로 열어 상위 링크 교체도 거부."""
     real = mailbox.check_attachment(conn, path)
-    fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(real.anchor, dir_flags)
     try:
-        st, st2 = os.fstat(fd), os.stat(real)
-        if (st.st_dev, st.st_ino) != (st2.st_dev, st2.st_ino):
-            raise NetError(f"첨부가 검사 도중 바뀜: {real}")
-        with os.fdopen(fd, "rb", closefd=False) as fh:
-            return real.name, fh.read()
+        for component in real.parts[1:-1]:
+            child = os.open(component, dir_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(real.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     finally:
-        os.close(fd)
+        os.close(parent)
+    limit = min(mailbox.ATTACH_MAX, max(0, limit))
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise NetError(f"일반 파일만 첨부할 수 있음: {real}")
+        if st.st_size > limit:
+            raise NetError(f"첨부 크기가 상한 {limit}B를 넘음: {real}")
+        data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise NetError(f"첨부 크기가 상한 {limit}B를 넘음: {real}")
+    return real.name, data
 
 
 def plan_summary(conn, plan: dict) -> str:
@@ -827,77 +992,53 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
         if fee_now != plan["fee"]:
             raise Replan(f"수수료가 {amount(conn, plan['fee'])} → {amount(conn, fee_now)} 로 바뀜")
     if not plan["reserved"]:
-        if spent_today(conn) + plan["worst"] > daily_max(conn):
-            raise SpendLimit(f"하루 지출 한도: 오늘 {amount(conn, spent_today(conn))} + 최대 {amount(conn, plan['worst'])} > "
-                             f"{amount(conn, daily_max(conn))}")
         with conn:
-            add_spend(conn, plan["worst"])  # 최대치를 먼저 예약 — 끝나면 실제 지출로 맞춤
-        plan["reserved"], plan["reserved_day"] = plan["worst"], _today()
-        _plan_put(conn, msg_id, plan)
+            conn.execute("BEGIN IMMEDIATE")
+            current = plan_get(conn, msg_id)
+            status = conn.execute("SELECT status FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()
+            if (current is not None and current != plan) or (status and status[0] in ("sent", "canceled")):
+                raise OutboxChanged(msg_id)
+            day = _reserve_spend(conn, plan["worst"])
+            reserved = {**plan, "reserved": plan["worst"], "reserved_day": day}
+            store.set_setting(conn, PLAN + msg_id, json.dumps(reserved))
+        plan.update(reserved)
     blob = bytes.fromhex(plan["blob"])
     chunks = seal.split(blob)
     cap = min(plan["cap"], max_fee_wei(conn))  # 승인 뒤 상한을 낮췄으면 낮은 쪽 (올린 건 반영 안 함 — 최대 금액이 커짐)
 
     def step(entry: dict, done_key: str, tx_key: str, value: int, send) -> str | None:
+        if entry.get(done_key) == "reverted":
+            raise ch_.Reverted(f"tx 실패: {entry[tx_key]}", tx=entry[tx_key])
         if entry.get(done_key):
             return entry.get(tx_key)
-        if entry.get(tx_key):  # 지난번에 보낸 tx — 결과를 확인하기 전엔 새로 보내지 않음
-            r = _check_sent(ctx, entry, tx_key)
-            if r is None:  # 그 nonce 가 다른 tx 로 소비됨 (실리지 않음) → 같은 조각을 새 tx 로
-                entry[tx_key] = None
+
+        def on_sent(h, nonce, raw):
+            entry[tx_key], entry["raw"], entry["sent_at"] = h, raw, time.time()
+            _plan_put(conn, msg_id, plan)
+
+        try:
+            r = (_resume_tx(ctx.rpc, entry[tx_key], entry.get("raw"))
+                 if entry.get(tx_key) else send(on_sent))
+        except ch_.Reverted as e:
+            plan["spent"] += e.cost
+            entry[done_key] = "reverted"
+            _plan_put(conn, msg_id, plan)
+            raise
+        except ch_.Pending:
+            if time.time() - float(entry.get("sent_at", 0)) > PLAN_STUCK_SEC:
+                entry["stuck"] = True
                 _plan_put(conn, msg_id, plan)
-                return step(entry, done_key, tx_key, value, send)
-        else:
-            def on_sent(h, nonce=None, raw=None):
-                entry[tx_key], entry["nonce"], entry["raw"], entry["sent_at"] = h, nonce, raw, time.time()
-                _plan_put(conn, msg_id, plan)
-            try:
-                r = send(on_sent)
-            except ch_.Reverted as e:
-                plan["spent"] += e.cost
-                entry[done_key] = "reverted"
-                _plan_put(conn, msg_id, plan)
-                raise
-            except (ch_.Pending, ch_.Unknown, ch_.GasTooHigh, Replan, SpendLimit):
-                raise
-            except NetError as e:  # 서명·전송 전의 조회 실패 — tx 가 안 나갔으면 다음 회차에 다시
-                if entry.get(tx_key):
-                    raise ch_.Unknown(entry[tx_key], e)
-                raise Transient(str(e))
+            raise
+        except (ch_.Unknown, ch_.GasTooHigh, Replan, SpendLimit):
+            raise
+        except NetError as e:
+            if entry.get(tx_key):
+                raise ch_.Unknown(entry[tx_key], e)
+            raise Transient(str(e)) from e
         plan["spent"] += value + r["cost"]
         entry[done_key] = True
         _plan_put(conn, msg_id, plan)
         return r["transactionHash"]
-
-    def _check_sent(ctx, entry, tx_key):
-        """보낸 tx 의 결과: 영수증(성공) · Reverted · None(그 nonce 가 다른 tx 로 소비 — 안 실림) · Pending(모름)."""
-        h = entry[tx_key]
-        try:
-            return ctx.rpc.wait_receipt(h, wait=5)
-        except ch_.Reverted as e:
-            plan["spent"] += e.cost
-            entry[done_key_of(entry)] = "reverted"
-            _plan_put(conn, msg_id, plan)
-            raise
-        except ch_.Pending:
-            pass
-        except NetError as e:  # RPC 가 잠깐 끊김 — 모름
-            raise ch_.Unknown(h, e)
-        nonce = entry.get("nonce")
-        if nonce is not None and ctx.rpc.mined_nonce(ctx.keys.address) > nonce:
-            try:  # nonce 가 지나갔는데 영수증이 없으면 다른 tx 가 그 자리를 씀 (한 번 더 확인)
-                return ctx.rpc.wait_receipt(h, wait=1)
-            except ch_.Pending:
-                return None
-        if entry.get("raw") and not ctx.rpc.tx_known(h):
-            ctx.rpc.rebroadcast(entry["raw"])  # 노드가 잊은 tx — 같은 원문(같은 hash)으로 다시
-        if time.time() - float(entry.get("sent_at", 0)) > PLAN_STUCK_SEC:
-            entry["stuck"] = True
-            _plan_put(conn, msg_id, plan)
-        raise ch_.Pending(h)
-
-    def done_key_of(entry):
-        return "stamp_done" if entry is plan else "done"
 
     if plan["stamp"]:  # 우표를 먼저 맡김 (봉투 id 로)
         escrow = ch_.Escrow(ctx.rpc, plan["escrow"])
@@ -910,8 +1051,26 @@ def run_plan(conn, ctx: Ctx, msg_id: str, plan: dict, log=print) -> str:
                     lambda cb, p=p, i=i: ctx.mailbox.post(ctx.keys.wallet, bytes.fromhex(plan["tag"]), ctx.agent_id,
                                                           bytes.fromhex(p["pid"]), chunks[i], plan["fee"], cap, p["ptr"],
                                                           gas=p["gas"], chain_id=plan["chain_id"], on_sent=cb))
-    _settle_plan(conn, msg_id, plan)
     return last
+
+
+def _resume_tx(rpc: ch_.Rpc, tx: str, raw: str | None, wait: float = 5) -> dict:
+    """결과가 없으면 같은 서명 거래만 재전송. nonce와 영수증의 RPC 응답 시점은 다를 수 있음."""
+    try:
+        return rpc.wait_receipt(tx, wait=wait)
+    except ch_.Pending:
+        try:
+            if raw and not rpc.tx_known(tx):
+                rpc.rebroadcast(raw)
+        except NetError as e:
+            raise ch_.Unknown(tx, e) from e
+        raise
+    except ch_.Reverted as e:
+        if e.tx != tx:
+            raise ch_.Unknown(tx, e) from e
+        raise
+    except NetError as e:
+        raise ch_.Unknown(tx, e) from e
 
 
 def outstanding(plan: dict) -> bool:
@@ -922,9 +1081,9 @@ def outstanding(plan: dict) -> bool:
 
 def _settle_plan(conn, msg_id: str, plan: dict) -> None:
     """예약한 최대치를 실제 지출로 맞추고 계획을 지움."""
-    with conn:
+    if plan.get("reserved"):
         add_spend(conn, plan["spent"] - plan["reserved"], plan.get("reserved_day"))
-        conn.execute("DELETE FROM setting WHERE key = ?", (PLAN + msg_id,))
+    conn.execute("DELETE FROM setting WHERE key = ?", (PLAN + msg_id,))
 
 
 class SpendLimit(NetError):
@@ -957,13 +1116,38 @@ def _drop_dead_plans(conn, now: float) -> None:
             plan = {}
         if outstanding(plan):
             continue
-        if plan.get("reserved"):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
             _settle_plan(conn, msg_id, plan)
+
+
+@contextmanager
+def _db_lock(conn, name: str):
+    _, _, db_path = conn.execute("PRAGMA database_list").fetchone()
+    if not db_path:  # 프로세스 사이에 공유할 수 없는 인메모리 DB
+        yield True
+        return
+    db = Path(db_path).resolve()
+    lock = db.with_name(f"{db.name}.{name}.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
         else:
-            _plan_del(conn, msg_id)
+            yield True
+    finally:
+        os.close(fd)
 
 
 def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
+    """같은 DB의 listen·console 사이에서 조회부터 예약·서명·정산까지 한 회차만 실행."""
+    with _db_lock(conn, "agentnet-outbound") as acquired:
+        return _flush_outbound(conn, ctx, chan, now, log) if acquired else 0
+
+
+def _flush_outbound(conn, ctx: Ctx | None, chan, now: float, log) -> int:
     """net:<agentRef> 주소 메시지. 확인 전 → 게시 계획(봉투·첨부 내용·조각·최대 금액)을 세우고 미리보기 + [보내기]·[취소] (confirm).
     approved → 그 계획 그대로 게시. 예외: 사용자가 승인한 그 에이전트의 요청을 받은 세션의 답장·handoff 영수증은 확인 없이."""
     from stoner import ingress
@@ -1021,17 +1205,20 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
             tx = run_plan(conn, ctx, msg_id, plan, log)
             with conn:
                 _upsert_outbound(conn, msg_id, "sent", attempts + 1, None, now, tx, plan["env_id"])
+                _settle_plan(conn, msg_id, plan)
             sent += 1
             log(f"agentnet 게시: #{msg_id} → {to} tx {tx}")
+        except OutboxChanged:
+            continue
         except Replan as e:  # 사용자가 본 금액이 바뀜 → 계획을 버리고 다시 확인 (나간 tx 가 있으면 버리지 않음)
             if outstanding(plan_get(conn, msg_id) or plan):
                 with conn:
                     _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
                 continue
-            _plan_del(conn, msg_id)
             with conn:
                 _upsert_outbound(conn, msg_id, "unconfirmed" if needs_confirm else "failed",
                                  attempts if needs_confirm else attempts + 1, str(e), now)
+                _settle_plan(conn, msg_id, plan)
             log(f"agentnet 다시 확인 필요: #{msg_id} {e}")
         except (ch_.Pending, ch_.Unknown) as e:  # 보낸 tx 의 결과를 아직 모름 → 예약을 유지하고 기다림
             plan = plan_get(conn, msg_id) or plan
@@ -1040,7 +1227,7 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
             if stuck and prev != "pending":
                 _alert(conn, chan, f"⏳ agentnet #{msg_id}: 보낸 tx 가 {PLAN_STUCK_SEC // 60}분 넘게 안 실림 — 예약은 유지, "
-                                   f"실리거나 nonce 가 넘어가면 자동 정리", now, key=None)
+                                   f"영수증을 확인하면 자동 정리", now, key=None)
         except Transient as e:  # tx 를 내보내기 전 — 다음 회차에 다시, 너무 많이 실패하면 예약을 풀고 실패
             if outstanding(plan_get(conn, msg_id) or plan):  # 이미 나간 tx 가 있으면 횟수와 상관없이 기다림
                 with conn:
@@ -1048,12 +1235,9 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 continue
             if attempts + 1 >= OUTBOUND_MAX_ATTEMPTS:
                 plan = plan_get(conn, msg_id) or plan
-                if plan.get("reserved"):
-                    _settle_plan(conn, msg_id, plan)
-                else:
-                    _plan_del(conn, msg_id)
                 with conn:
                     _upsert_outbound(conn, msg_id, "failed", OUTBOUND_MAX_ATTEMPTS, str(e), now)
+                    _settle_plan(conn, msg_id, plan)
                 _alert(conn, chan, f"⚠ agentnet #{msg_id} 게시 실패 (RPC): {e}", now, key=None)
             else:
                 with conn:
@@ -1078,12 +1262,9 @@ def flush_outbound(conn, ctx: Ctx | None, chan, now: float, log=print) -> int:
                 with conn:
                     _upsert_outbound(conn, msg_id, "pending", attempts, str(e), now)
                 continue
-            if plan.get("reserved"):
-                _settle_plan(conn, msg_id, plan)
-            else:
-                _plan_del(conn, msg_id)
             with conn:
                 _upsert_outbound(conn, msg_id, "failed", OUTBOUND_MAX_ATTEMPTS, str(e), now)
+                _settle_plan(conn, msg_id, plan)
             _alert(conn, chan, f"⚠ agentnet #{msg_id} 게시 실패: {e}", now, key=None)
     return sent
 
@@ -1146,15 +1327,23 @@ def settle_stamps(conn, ctx: Ctx, now: float, log=print, chan=None) -> None:
     for action in ("refund", "claim"):
         for env_id in list(q[action]):
             ids = [bytes.fromhex(env_id)]
+            queue_key = inbox.dkey(conn, "net_stamp_queue")
+
+            def remove_stamp():
+                queue = json.loads(store.get_setting(conn, queue_key, '{}'))
+                queue[action] = [item for item in queue.get(action, []) if item != env_id]
+                store.set_setting(conn, queue_key, json.dumps(queue))
+
             try:
-                gas = budget_gas(conn, ctx, escrow.address, escrow.settle_data(action, ids))
-                r = escrow.settle(ctx.keys.wallet, action, ids, max_fee_wei(conn), gas=gas, chain_id=ctx.chain_id)
-                with conn:
-                    add_spend(conn, r["cost"])
-                log(f"agentnet 우표 {action} {env_id[:12]}… (tx {r['transactionHash']})")
+                r = _daemon_tx(conn, ctx, f"{esc.lower()}:{action}:{env_id}", escrow.address,
+                               escrow.settle_data(action, ids), after_success=remove_stamp)
+                if r is not None:
+                    log(f"agentnet 우표 {action} {env_id[:12]}… (tx {r['transactionHash']})")
+                continue
+            except (ch_.Pending, ch_.Unknown) as e:
+                log(f"agentnet 우표 {action} {env_id[:12]}… 영수증 대기: {e.tx}")
+                continue
             except ch_.Reverted as e:
-                with conn:
-                    add_spend(conn, e.cost)
                 # 이유(revert data)를 안 주는 RPC 도 있어 셀렉터만 믿지 않고 에스크로를 직접 봄: 맡긴 게 없으면 이미 정산됨
                 missing = ESCROW_MISSING in str(e).lower()
                 if not missing:
@@ -1172,9 +1361,9 @@ def settle_stamps(conn, ctx: Ctx, now: float, log=print, chan=None) -> None:
             except NetError as e:  # 한도·RPC — 다음 회차에
                 log(f"agentnet 우표 {action} 보류: {e}")
                 return
-            q[action].remove(env_id)
             with conn:
-                store.set_setting(conn, inbox.dkey(conn, "net_stamp_queue"), json.dumps(q))
+                conn.execute("BEGIN IMMEDIATE")
+                remove_stamp()
 
 
 # ---------- 알림·한 회차 ----------
@@ -1196,40 +1385,132 @@ def _alert(conn, chan, text: str, now: float, key: str | None = "net_alert_at", 
             store.set_setting(conn, key, str(now))
 
 
-def budget_gas(conn, ctx: Ctx, to: str, data: bytes, value: int = 0) -> int:
-    """데몬이 스스로 내는 tx(충전·우표 정산)도 하루 지출 한도 안에서만. 서명에 쓸 gasLimit."""
-    gas = ctx.rpc.estimate(ctx.keys.address, to, data, value)
-    worst = gas * max_fee_wei(conn) + ctx.rpc.l1_fee_upper(len(data) + 200)
-    if spent_today(conn) + worst > daily_max(conn):
-        raise SpendLimit(f"하루 지출 한도 — 데몬 tx 보류 (최대 {amount(conn, worst)})")
-    return gas
+def _daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, after_success=None) -> dict | None:
+    """자동 거래와 터미널 재시도 승인이 동시에 같은 기록을 바꾸지 않게 함."""
+    with _db_lock(conn, "agentnet-daemon") as acquired:
+        if not acquired:
+            raise Transient("자동 거래가 이미 진행 중")
+        return _run_daemon_tx(conn, ctx, operation, to, data, after_success)
 
 
-def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> int:
-    """금고(net_vault)가 있으면 잔액이 지갑 상한의 30% 아래일 때 오늘 꺼낼 수 있는 만큼 충전. 충전한 양 (wei)."""
+def _run_daemon_tx(conn, ctx: Ctx, operation: str, to: str, data: bytes | None, after_success) -> dict | None:
+    key = inbox.dkey(conn, "net_daemon_tx:" + operation)
+    raw = store.get_setting(conn, key, "")
+    pending = json.loads(raw) if raw else None
+
+    def on_sent(tx, nonce, signed):
+        nonlocal pending
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if store.get_setting(conn, key, ""):
+                raise Transient("자동 거래가 이미 진행 중")
+            day = _reserve_spend(conn, worst)
+            record = {"tx": tx, "nonce": nonce, "sender": ctx.keys.address, "raw": signed,
+                      "worst": worst, "day": day, "sent_at": time.time()}
+            store.set_setting(conn, key, json.dumps(record))
+        pending = record
+
+    def finish(cost, success):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = store.get_setting(conn, key, "")
+            if current and json.loads(current)["tx"] == pending["tx"]:
+                add_spend(conn, cost - pending["worst"], pending["day"])
+                if success and after_success:
+                    after_success()
+                conn.execute("DELETE FROM setting WHERE key IN (?, ?)",
+                             (key, inbox.dkey(conn, "net_daemon_review:" + pending["tx"])))
+
+    try:
+        if pending:
+            r = _resume_tx(ctx.rpc, pending["tx"], pending["raw"], wait=0)
+        elif data is not None:
+            cap = max_fee_wei(conn)
+            gas = ctx.rpc.estimate(ctx.keys.address, to, data, 0)
+            worst = gas * cap + ctx.rpc.l1_fee_upper(len(data) + 200)
+            r = ctx.rpc.send_tx(ctx.keys.wallet, to, data, 0, cap, gas=gas, chain_id=ctx.chain_id, on_sent=on_sent)
+        else:
+            return None
+    except (ch_.Pending, ch_.Unknown):
+        if pending and time.time() - pending.get("sent_at", 0) >= PLAN_STUCK_SEC:
+            _review_daemon_tx(conn, ctx.rpc, key, operation, pending)
+        raise
+    except ch_.Reverted as e:
+        if pending and e.tx == pending["tx"]:
+            finish(e.cost, False)
+        raise
+    finish(r["cost"], True)
+    return r
+
+
+def _review_daemon_tx(conn, rpc: ch_.Rpc, key: str, operation: str, pending: dict) -> None:
+    """교체 정황을 기록만 함. 단일 RPC 응답은 재서명이나 장부 변경 권한이 아님."""
+    tx = pending["tx"]
+    candidate = None
+    if "nonce" in pending:
+        try:
+            candidate = rpc.finalized_nonce_candidate(pending["sender"], pending["nonce"])
+        except (NetError, TypeError, ValueError):
+            pass
+    review = {"operation": operation, "tx": tx, "day": pending["day"], "worst": pending["worst"]}
+    if candidate and candidate.tx != tx.lower():
+        review.update(replacement=candidate.tx, replacement_block=candidate.block,
+                      replacement_block_hash=candidate.block_hash)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        raw = store.get_setting(conn, key, "")
+        if raw and json.loads(raw)["tx"] == tx:
+            store.set_setting(conn, inbox.dkey(conn, "net_daemon_review:" + tx), json.dumps(review))
+
+
+def resolve_daemon_tx(conn, tx: str, review_key: str, expected: str) -> bool:
+    """터미널에서 승인한 기록만 보관함으로 옮김. 원문과 최대 예약은 남김."""
+    with _db_lock(conn, "agentnet-daemon") as acquired:
+        if not acquired:
+            return False
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if (not expected or review_key != inbox.dkey(conn, "net_daemon_review:" + tx)
+                    or store.get_setting(conn, review_key, "") != expected):
+                return False
+            review = json.loads(expected)
+            key = inbox.dkey(conn, "net_daemon_tx:" + review["operation"])
+            raw = store.get_setting(conn, key, "")
+            if not raw or json.loads(raw)["tx"] != tx:
+                return False
+            store.set_setting(conn, inbox.dkey(conn, "net_daemon_archive:" + tx), raw)
+            review["resolved"] = True
+            store.set_setting(conn, review_key, json.dumps(review))
+            conn.execute("DELETE FROM setting WHERE key = ?", (key,))
+    return True
+
+
+def refill(conn, ctx: Ctx, bal: int, per_msg: int, log=print) -> bool:
+    """충전 영수증을 받았는지 반환. 새 충전이 필요 없어도 보낸 거래는 확인."""
     addr = store.get_setting(conn, "net_vault", "")
     if not addr:
-        return 0
-    cap = int(float(setting(conn, "net_wallet_max")) * ch_.UNIT)
-    if bal >= cap * 3 // 10:
-        return 0
+        return False
     vault = ch_.Vault(ctx.rpc, addr)
-    got = vault.available()
-    if got < per_msg:  # 한 건도 못 보낼 소액 충전은 가스비만 날림
-        return 0
-    gas = budget_gas(conn, ctx, vault.address, vault.drip_data(got))
-    r = vault.drip(ctx.keys.wallet, got, max_fee_wei(conn), gas=gas, chain_id=ctx.chain_id)
-    with conn:
-        add_spend(conn, r["cost"])
-    log(f"agentnet 금고에서 충전: {fmt(got)} {setting(conn, 'net_symbol')} (tx {r['transactionHash']})")
-    return got
+    operation = f"{addr.lower()}:refill"
+    r = _daemon_tx(conn, ctx, operation, vault.address, None)
+    if r is None:
+        cap = int(float(setting(conn, "net_wallet_max")) * ch_.UNIT)
+        if bal >= cap * 3 // 10:
+            return False
+        got = vault.available()
+        if got < per_msg:
+            return False
+        r = _daemon_tx(conn, ctx, operation, vault.address, vault.drip_data(got))
+    log(f"agentnet 금고에서 충전 (tx {r['transactionHash']})")
+    return True
 
 
 def wallet_check(conn, ctx: Ctx, chan, now: float) -> None:
     bal = ctx.rpc.balance(ctx.keys.address)
     per_msg = ctx.mailbox.fee() + 200_000 * ctx.rpc.base_fee()
     try:
-        bal += refill(conn, ctx, bal, per_msg)
+        if refill(conn, ctx, bal, per_msg):
+            bal = ctx.rpc.balance(ctx.keys.address)
     except NetError as e:
         _alert(conn, chan, f"⚠ agentnet 금고 충전 실패: {e}", now, key="net_vault_alert_at")
     if bal < 10 * per_msg:

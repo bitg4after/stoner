@@ -1,0 +1,8 @@
+{
+  "_comment": "MCP 도구 → 확장 이름 (features.FEATURES 의 mcp_tools 와 같음, Rust stoner-mcp 가 tools/list 에서 씀)",
+  "tools": {
+    "report": "report",
+    "goal": "goals",
+    "search": "search"
+  }
+}

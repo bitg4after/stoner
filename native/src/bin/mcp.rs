@@ -105,9 +105,9 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     let sender = session(a)?
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "user".into());
-    // mailbox.send: external:<채널> 발신자는 stoner listen 만 씀 (사용자 사칭 방지). 거부 문구는 Python 이 냄
-    if sender.starts_with("external:") {
-        return delegate("external: 발신자");
+    // Python rejects reserved sender names at the shared send boundary.
+    if sender == "stoner" || sender.starts_with("external:") {
+        return delegate("reserved sender");
     }
     let mut kind = match a.get("kind") {
         None => "event",
@@ -142,6 +142,10 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     // tags·tag_new: 이름 정리·정의 검사·handoff 검사·태그 기록은 Python 한 곳 (tags.py)
     if a.get("tags").is_some_and(py::truthy) || a.get("tag_new").is_some_and(py::truthy) {
         return delegate("tags → mailbox.send");
+    }
+    // require: M8 능력 판정·경고·거절은 Python 한 곳 (engine_capabilities.send_plan, CLI send --require 와 같음)
+    if a.get("require").is_some_and(py::truthy) {
+        return delegate("require → engine_capabilities");
     }
     if has_live_non_claude(conn)? {
         return delegate("Claude 외 살아 있는 세션 → adapters.push");
@@ -235,6 +239,9 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if to_type == "ticket" && ticket.as_deref().is_none_or(str::is_empty) {
         ticket = to_value.clone();
     }
+    if mailbox::sender_matches_environment(conn, &sender)? {
+        return delegate("sender process identity → mailbox.sender_verified");
+    }
     let body: String = body.chars().take(BODY_LIMIT).collect();
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -243,10 +250,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         params![msg_id, kind, sender, to_type, to_value, ticket, subject, body, py::dumps_ascii_list(&refs), reply_to,
                 "normal", if kind == "handoff" { "submitted" } else { "open" }, now, now + TTL],
     )?;
-    // mailbox.send(sender_verified=False): session 인자가 호출 세션과 다르면 같은 트랜잭션에 기록 (dispatcher 배정 표시 없음)
-    if !mailbox::sender_verified(&tx, &sender)? {
-        tx.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", params![msg_id])?;
-    }
+    tx.execute("INSERT INTO message_unverified_sender (message_id) VALUES (?)", params![msg_id])?;
     tx.commit()?;
     Ok(text::text("mcp.sent", en, &[("id", &msg_id)]))
 }
@@ -302,8 +306,8 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             text::text("mcp.unread", en, &[])
         };
-        // mailbox.head_marks: 확인된 dispatcher 배정 표시가 앞, 그다음 dispatcher 가 넘긴 사용자 채널 요청 표시
-        let assigned = mailbox::assignment_mark(conn, &kind, &sender, &id, en)?
+        // mailbox.head_marks: 출처 표시가 앞, 그다음 채널/터미널 원문 표시
+        let source = mailbox::source_mark(conn, &kind, &sender, &id, en)?
             .map_or(String::new(), |m| format!(" · {m}"));
         let user = if kind == "handoff" {
             mailbox::user_mark(conn, &kind, &sender, &mailbox::parse_refs(refs)?, en)?
@@ -311,7 +315,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         } else {
             String::new()
         };
-        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{assigned}{user}", mailbox::display_sender(&sender)));
+        lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{source}{user}", mailbox::display_sender(&sender)));
         lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
         lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
@@ -651,7 +655,7 @@ impl Server {
                 "protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "stoner", "version": "0.0.1"},
                 "instructions": text::text("mcp.instructions", en, &[])}),
-            Some("tools/list") => json!({"tools": text::mcp_tools(en)}),
+            Some("tools/list") => json!({"tools": text::visible_mcp_tools(&conn, en)?}),
             Some("ping") => json!({}),
             Some("tools/call") => {
                 let empty = Map::new();

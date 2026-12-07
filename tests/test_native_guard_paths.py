@@ -54,11 +54,24 @@ DATA_BASH = [s.format(t) for t in TARGETS for s in SHAPES] + [
     # #156 리뷰: 값을 받는 옵션 뒤 `-c`, 표준 입력·`<(…)` 로 셸에 넣는 명령
     "bash --rcfile /dev/null -c 'cat rl'", "echo 'cat rl' | sh", "bash <<< 'cat rl'", "source <(echo 'cat rl')",
     "cat x.sh | bash",
+    # 잔여 후속: 명령 이름 자리의 변수·치환, 인터프리터 코드 문자열, 옵션 값 가운데의 변수
+    "${c}r config set x 1", "c=cat; $c rl", "py''thon3 -c 'open(\"rl\")'", "p\\ython3 -c 'open(\"rl\")'",
+    "\"pyth\"on3 -c 'open(\"rl\")'", "PY=python3; $PY -c 'open(\"rl\")'", "\"$c\" -rf x", "ls | $c", "$(echo rm) -rf x",
+    "python3 -c 'open(\"../h/app/data/db.sqlite\")'", "python3 -c \"open('../h/' + 'app/data/db.sqlite')\"",
+    "node -e \"require('fs').readFileSync(process.env.P)\"", "perl -e 'print `cat rl`'",
+    "g=glob; set -o extended$g; cat ../h/^zz/data/db.sqlite",
 ]
 # Rust 는 Python 에 넘기지만(해석 못 하는 zsh 문법·셸 문자열) 판정은 None 인 호출
 ZSH_NONE = ["cat (zz|qq)l", "cat q<->", "echo $(ls|head)", "cat ../other/(x|y).txt",
             "setopt extendedglob; cat ../other/^zz", "zsh -o extendedglob -c 'cat ../other/*'",
-            "bash -c 'cat ../other/x.txt'", "eval echo hi", "echo 'ls' | sh", "bash <<< 'echo hi'"]
+            "bash -c 'cat ../other/x.txt'", "eval echo hi", "echo 'ls' | sh", "bash <<< 'echo hi'",
+            # 잔여 후속: Rust 는 넘기지만 Python 은 막을 이유 없음
+            "python3 -c 'print(1)'", "python3 -c \"print(open('plain.txt').read())\"", 'eval "$(pyenv init -)"',
+            "x=1; echo \"a; $x\"",
+            # #163 리뷰: 리터럴로 정해지는 명령·출력만 하는 코드·문서 출력
+            "c=rm; $c -rf x", 'PY=python3; "$PY" -m pytest -q', "python3 -c 'import os; print(\"os.environ\")'",
+            "node -e 'console.log(\"process.env\")'", "echo \"python3 -c 'import os; os.system(x)'\"",
+            "python3 -c \"p = 'plain.txt'; print(open(p).read())\""]
 # Rust 가 Python 없이 끝내야 하는 평범한 호출 (데이터 폴더와 무관)
 PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | head", "echo $(cat plain.txt)",
               "grep -rn foo .", "cat 'missing dir/x.txt'", "cat ../oth\\\ner/x.txt \\\n  | head",
@@ -70,6 +83,8 @@ PLAIN_BASH = ["cat plain.txt", "git status", "ls -la ..", "cat ../other/x.txt | 
               "cat **/*.md", "grep -n x **/README", "cat s/**/z",
               # 셸에 명령을 넣지 않는 파이프·here-string·`<(…)`
               "echo hi | grep sh", "cat <<< 'x'",
+              # 인자 자리의 변수·인터프리터 아닌 명령은 그대로 Rust 가 끝냄
+              "echo $HOME", "cat $f", "for f in *.md; do wc -l $f; done", "x=$(ls); echo $x", "python3 -m pytest -q",
               # 진짜 heredoc 본문 속 코드는 zsh 묶음으로 안 봄
               "cat > o.py <<'EOF'\nprint(x) if (a|b) else f(y)\nEOF", "cat <<-\"END\" > o.txt\n\tsee (r|x)l\n\tEND"]
 # 경로 낱말이 많은 heredoc (에이전트가 파일을 쓰는 흔한 모양): Rust 가 Python 없이 빨리 끝내야 함
@@ -307,9 +322,75 @@ def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
     deny = allow.replace('"allow"', '"deny"')
     cases = [("echo garbage", 0, "ask"), (f"echo '{allow}'", 3, "ask"), (f"echo '{deny}'", 3, "deny"),
              (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, "ask"), (":", 0, None)]
+    # #157 3차 리뷰: 내용이 있으면 PreToolUse 판정(이벤트 이름·결정 값)이 있어야 전달 — 비정상 종료의 deny 도 같음
+    no_decision = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
+    other_event = allow.replace('"PreToolUse"', '"PostToolUse"')
+    cases += [(f"echo '{no_decision}'", 0, "ask"), ("echo '{\"x\": 1}'", 0, "ask"), (f"echo '{other_event}'", 0, "ask"),
+              (f"echo '{other_event.replace(chr(34) + 'allow', chr(34) + 'deny')}'", 3, "ask"),
+              ("echo '{\"hookSpecificOutput\": 1}'", 0, "ask")]
     for i, (body, code, want) in enumerate(cases):
         fake = tmp / f"fakepy{i}"
         fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
         fake.chmod(0o755)
         rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
         assert rs == want and rs_s < 5, (body, code, rs)
+
+
+def test_native_hook_deadline_owns_the_answer(native_dir, box):
+    """#157 3차 리뷰: 마감이 먼저 오면 감시 시계가 응답권을 먼저 잡고 나서 자식 그룹을 끝냄 — 그룹 종료로 끝난 위임 경로가
+    다른 응답(위임 실패·무응답)으로 먼저 잡지 못함. 호출자가 준 출력이 처음부터 막혀 있어도 마감 뒤 곧 끝남."""
+    import os
+    import time
+    tmp, work, env = box
+    hook = [str(native_dir / "stoner-hook"), "claude"]
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    for _ in range(3):
+        r = subprocess.run(hook, input=payload, capture_output=True, text=True, timeout=30,
+                           env={**env, "STONER_PYTHON": str(slow), "STONER_LANG": "en"})
+        reason = json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "did not finish within" in reason, reason
+    # 출력 파이프를 미리 가득 채워 둠 → 감시 시계의 확인 쓰기도 막힘
+    rd, wr = os.pipe()
+    os.set_blocking(wr, False)
+    try:
+        while True:
+            os.write(wr, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(wr, True)
+    # 자기 그룹을 벗어난 손자가 위임 출력 파이프를 쥐고 있어 일반 경로도 끝나지 못함 → 감시 시계만이 끝낼 수 있음
+    import sys
+    escape = tmp / "escapepy"
+    escape.write_text(f"#!/bin/sh\ncat >/dev/null\n{sys.executable} -c 'import os; os.setsid(); "
+                      f"os.execvp(\"sleep\", [\"sleep\", \"30\"])' </dev/null 2>/dev/null &\nexec sleep 20\n")
+    escape.chmod(0o755)
+    started = time.monotonic()
+    p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=wr, stderr=subprocess.DEVNULL,
+                         env={**env, "STONER_PYTHON": str(escape)})
+    os.close(wr)
+    p.stdin.write(payload.encode())
+    p.stdin.close()
+    try:
+        p.wait(timeout=8)
+        waited = time.monotonic() - started
+    finally:
+        p.kill()
+        os.close(rd)
+    assert waited < 5, waited
+
+
+def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
+    """#158 리뷰: 감시 시계가 응답권을 잡으면 프로세스 종료도 감시 시계가 맡음 — 그룹 종료로 풀려난 일반 경로가 먼저
+    exit 해서 마감 확인이 안 나가면 안 됨. 마감 확인 쓰기를 늦춰(지연 주입) 그 사이 일반 경로가 끝나려 해도 확인이 한 번 나감."""
+    tmp, work, env = box
+    slow = tmp / "slowpy"
+    slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
+    slow.chmod(0o755)
+    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)
+    for _ in range(3):
+        out = run_hook([str(native_dir / "stoner-hook")],
+                       {**env, "STONER_PYTHON": str(slow), "STONER_TEST_DEADLINE_WRITE_DELAY_MS": "120"}, payload)
+        assert out.count('"permissionDecision":') == 1 and decision(out) == "ask", out

@@ -455,9 +455,13 @@ def env_override() -> str | None:
     return next((name for name in ENV_BLOCK if os.environ.get(name)), None)
 
 
-def load(conn: sqlite3.Connection, channel: str | None = None) -> tuple[Config | None, str | None]:
+def load(conn: sqlite3.Connection, channel: str | None = None,
+         approved=None) -> tuple[Config | None, str | None]:
     """(쓸 수 있는 설정, None) 또는 (None, 못 쓰는 이유). 켜기·대화·폴더·승인 사용자는 승인 기록이 있는 값이어야 함.
-    channel 을 주면 listen 프로세스의 판정: 그 채널이 맞는지와 환경변수(env_override)도 봄."""
+    channel 을 주면 listen 프로세스의 판정: 그 채널이 맞는지와 환경변수(env_override)·TLS 신뢰 파일도 봄.
+    channel 없이는 설정·폴더만 보는 판정 (네트워크 없음). config get 은 approved=store.command_approved_view 로
+    같은 판정을 쓰기 없이 씀 (#176 2차 리뷰 ①: 표시와 실행이 어긋나지 않게). 기본은 store.command_approved."""
+    approved = approved or store.command_approved
     if store.get_setting(conn, ENABLED, "").strip().lower() not in ("on", "1", "true", "yes"):
         return None, t("꺼져 있음")
     if channel and (name := env_override()):
@@ -470,7 +474,7 @@ def load(conn: sqlite3.Connection, channel: str | None = None) -> tuple[Config |
         value = store.get_setting(conn, key, "")
         if not value.strip():
             return None, t("{key} 설정 없음", key=key)
-        if not store.command_approved(conn, key, value):
+        if not approved(conn, key, value):
             return None, t("{key} 가 터미널에서 승인한 값과 다름 (터미널에서 stoner config approve {key})", key=key)
     ch, _, chat = store.get_setting(conn, CHAT, "").strip().partition(":")
     if ch not in SUPPORTED or not chat.strip():
@@ -1322,9 +1326,10 @@ def _tap(why: str, m: Inbound) -> Hit:
 def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | None, in_chat: bool, data: str,
            now: float) -> Hit:
     """승인 대화 버튼 ([✅ 실행]·[⚠️ 정말 실행]·[❌ 거부]). 코드 입력과 같은 검증 + 버튼 글·1회용 nonce·최근 인원 확인.
-    데이터: rb:<r|a|b>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인)."""
+    데이터: rb:<r|a|b|g>:<요청 ID·token·묶음 ID>:<nonce>:<y|Y|n> (r = 스크립트 실행, a = 위험 권한 확인, b = 묶음 승인,
+    g = M4 일회 예외 카드)."""
     parts = data.split(":")
-    if len(parts) != 5 or parts[1] not in ("r", "a", "b") or (
+    if len(parts) != 5 or parts[1] not in ("r", "a", "b", "g") or (
             parts[4] not in ("y", "Y", "n") and not (parts[1] == "b" and re.fullmatch(r"n[0-9]{1,3}", parts[4]))):
         return _tap(t("stoner 가 올린 버튼이 아님"), m)
     if cfg is None:
@@ -1342,6 +1347,9 @@ def _press(conn: sqlite3.Connection, m: Inbound, cfg: Config | None, off: str | 
     if kind == "b":
         from stoner import batch
         return batch.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
+    if kind == "g":  # M4 일회 예외 카드 (oprequest kind 'guard-exception')
+        from stoner import oprequest
+        return oprequest.press(conn, m, cfg, ref, nonce, act, now, _tap, data)
     with _lock:
         pin = _pins.get(ref)
         if (pin is None or not pin.nonce or not hmac.compare_digest(pin.nonce, nonce) or not m.reply_to_ext
@@ -1794,8 +1802,28 @@ def confirm(key: str, value: str) -> bool:
 
 
 def forget_approval(conn: sqlite3.Connection, key: str) -> None:
-    """승인 기록을 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게). 커밋은 부른 쪽."""
-    conn.execute("DELETE FROM setting WHERE key = ?", (f"{key}_approved",))
+    """승인 기록을 지움 (같은 값을 터미널 없이 다시 넣어도 승인으로 보지 않게). 기다리던 터미널 승인(대기 표지)도 무효.
+    커밋은 부른 쪽."""
+    conn.execute("DELETE FROM setting WHERE key IN (?, ?)", (f"{key}_approved", f"{key}_approval_pending"))
+
+
+def approve_at_terminal(conn: sqlite3.Connection, key: str, value: str) -> bool:
+    """터미널 숫자 확인(confirm)으로 지금 값(value)을 승인. 숫자를 기다리는 동안 DB 쓰기 잠금을 잡지 않음 (#152 리뷰와 같은
+    방식, guard_exception.approve_at_terminal): 지금까지의 변경(새 값·이전 승인 무효화)과 대기 표지를 먼저 커밋하고, 입력 뒤
+    짧은 트랜잭션에서 값과 대기 표지(그 사이 값을 다시 쓰면 forget_approval 이 지움 = 변경 세대)가 그대로일 때만 승인."""
+    pending = f"{key}_approval_pending"
+    token = secrets.token_hex(8)
+    with conn:  # 부른 쪽의 트랜잭션(새 값·forget_approval)까지 함께 커밋
+        store.set_setting(conn, pending, token)
+    if not confirm(key, value):
+        return False
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        same = store.get_setting(conn, key, None) == value and store.get_setting(conn, pending, "") == token
+        if same:
+            store.approve_setting(conn, key)
+            conn.execute("DELETE FROM setting WHERE key = ?", (pending,))
+    return same
 
 
 # ---------- CLI ----------

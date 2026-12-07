@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from stoner import adapters, agents, mailbox, remote, report, shared, store, tags
+from stoner import adapters, agents, engine_capabilities, features, mailbox, remote, report, shared, store, tags
 
 PROTOCOL_VERSION = "2025-06-18"
 ROOT = store.work_root()
@@ -94,10 +94,11 @@ def call(name: str, args: dict) -> str:
                     store.insert_session(conn, sid, "codex", None, [], os.getcwd(), None, now)  # hook 이 남겼을 기록
                 if store.claim_codex_launch(conn, launch, sid, os.getcwd(), now):
                     # hook 이 했을 전달을 여기서: 밀린 메시지를 전달 처리해야 inbox 에 보임
-                    mailbox.mark_delivered(conn, [m.id for m in mailbox.pending_for(conn, sid, now)], sid, "mcp-claim", now)
+                    mailbox.claim_pending(conn, sid, now, "mcp-claim")
         routine = name == "routine"
         if routine:
             name, args = _routine_operation(conn, args)
+        features.gate_tool(conn, name)  # 꺼진 확장 도구: 켜는 법 한 줄을 도구 오류로 돌려줌
         if name == "status":
             from stoner import memo, tasks
             if args.get("ticket"):
@@ -153,11 +154,12 @@ def call(name: str, args: dict) -> str:
                                  evidence=args.get("evidence"))
         if name == "send":
             sender = _session(args) or "user"
-            verified = mailbox.sender_verified(conn, sender)  # session 인자가 호출 세션과 다르면 dispatcher 배정 표시 없음
             kind, to = args.get("kind", "event"), args.get("to", "") if routine else args["to"]
             to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
             ticket = args.get("ticket")
             reassign = bool(args.get("reassign")) and not routine  # handoff 만 의미 있음 (tasks.on_send)
+            lineage = mailbox._ancestors(os.getpid()) if reassign else None
+            verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
                 target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
                 if not target:
@@ -166,6 +168,10 @@ def call(name: str, args: dict) -> str:
                 ticket = ticket or orig_ticket
             if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
                 raise ValueError(t("mcp.routine_restricted"))
+            # M8 강제: CLI send --require 와 같은 판정·모드 (engine_capabilities.send_plan·refusal·warn_dispatcher)
+            required = [] if routine else engine_capabilities.normalize(args.get("require") or [])
+            if required and to_type == "new":  # 아직 없는 세션은 판정할 수 없음 (CLI 와 같음)
+                raise ValueError(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -176,7 +182,7 @@ def call(name: str, args: dict) -> str:
                                                       refs=args.get("refs", []), engine=args.get("engine", "claude"),
                                                       model=args.get("model"), tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
-                                                      reassign=reassign)
+                                                      reassign=reassign, lineage=lineage)
                 except ingress.OutsideRoot as e:  # S9: 사용자가 승인 대화에서 한 번 허락할 수 있게 (CLI 와 같음)
                     if reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절 (CLI 와 같음)
                         raise ValueError(str(e) + " · " + mailbox.t(mailbox.REASSIGN_OUTSIDE_ROOT)) from None
@@ -193,15 +199,36 @@ def call(name: str, args: dict) -> str:
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
+            herdr = adapters.herdr_agents() if required else None  # 외부 명령은 쓰기 잠금 밖에서 (CLI 와 같음)
+            plan, warning = None, ""
+
+            def judge() -> dict:
+                p = engine_capabilities.send_plan(conn, sender=sender, kind=kind, to_type=to_type,
+                                                  to_value=to_value or None, routed=r, required=required,
+                                                  refs=args.get("refs") or [], herdr=herdr)
+                if reason := engine_capabilities.refusal(p):
+                    raise ValueError(reason)  # 메시지를 만들지 않음 (트랜잭션을 되돌림)
+                return p
+
             with conn:
+                if required:  # 판정·저장·재판정을 한 쓰기 트랜잭션에서 (CLI 와 같음)
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    plan = judge()
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
-                                      tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign)
+                                      tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
+                if plan:
+                    plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
+                    engine_capabilities.record_plan(conn, msg_id, plan)  # L4 가 실행 시점에 이 판정으로 다시 확인
+                    if plan["enforcement"]["verdict"] == "warn":
+                        warning = "\n" + engine_capabilities.warning_line(plan)
+                        engine_capabilities.warn_dispatcher(conn, plan, sender)
                 pushed = adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
-                    + (f"\n{r.notice}" if r.notice else "") + _tag_new_notice(conn, args.get("tag_new")))
+                    + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":
             import contextlib
             import io
@@ -290,7 +317,11 @@ def handle(req: dict) -> dict | None:
                   "serverInfo": {"name": "stoner", "version": "0.0.1"},
                   "instructions": t("mcp.instructions")}
     elif method == "tools/list":
-        result = {"tools": tools()}
+        conn = store.connect()
+        try:
+            result = {"tools": features.visible_tools(conn, tools())}  # 꺼진 확장의 도구는 안 보임
+        finally:
+            conn.close()
     elif method == "tools/call":
         params = req.get("params") or {}
         from stoner import incident
@@ -300,6 +331,8 @@ def handle(req: dict) -> dict | None:
             text, is_error = call(name, params.get("arguments") or {}), False
         except KeyError as e:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": t("mcp.unknown", e=e)}}
+        except features.Disabled as e:  # 꺼진 확장: 사건이 아니라 안내
+            text, is_error = str(e), True
         except Exception as e:  # 도구 실패는 결과로 돌려줌
             incident.record_exc(f"mcp:{name}")
             text, is_error = t("mcp.error", e=e), True

@@ -125,6 +125,23 @@ stoner update --source ~/stoner                                   # or use a che
 - Roll back: `sh <old source>/install.sh` (the old path is printed and kept in the `previous_source` setting)
 - If you had set a custom `dispatcher_command`, switch it to a preset (`stoner config set dispatcher_command preset:<tool>`); managed sessions need a built-in launch template
 
+## Minimal preset (core only)
+
+`stoner setup --preset minimal` turns on only the core: the work ledger (tasks, sessions, worktrees), the mailbox (handoff, delivery, ACK) and permission approvals, answered with buttons in your verified Telegram chat. Extensions stay off: `report`, `goals`, `clean`, `search`, `agentnet`, `practice` (including `tutorial`).
+
+- Hooks for the agents it finds, the MCP server and the skill are registered as usual. It does not ask to schedule the periodic sync, does not open the production-branch review, and installs no optional packages.
+- Preview first: `stoner setup --preset minimal --dry-run` lists the hooks, services, prompts and optional packages involved.
+- Telegram: store the bot token in the Keychain item `stoner.telegram`, then `stoner install-listen --channel telegram` ([channels](channels.md)). A dedicated run-approval chat (`run_chat`) is a separate, later step; a button in the default chat can never approve a registered run.
+- Calling an extension that is off prints one line and exits with status 2, for example `the 'report' extension is off — enable it: stoner feature enable report`. MCP tools of an extension that is off (`report`, `goal`, `search`) are left out of the tool list (Python and Rust servers) and answer with the same line if called. Removing an existing report schedule (`stoner install-schedule --report … --uninstall`) still works while `report` is off, and the weekly report reminder stays quiet.
+- `stoner feature` lists the extensions; `stoner feature enable <name>` / `disable <name>` toggles one. Turning an extension off keeps its records. `stoner setup --preset full` turns everything back on.
+- Existing installs: omitting `--preset` preserves the current feature selection. When setup applies a preset that changes an install with existing user settings, it prepares the layout and opens the database, then saves a private snapshot before changing the preset-related settings. The snapshot at `data/backups/settings/settings-<time>.json` contains `setup_preset`, `setup_manifest`, `features`, `setup_progress` and `root`. Absent keys are recorded as `null`.
+- The preset itself preserves existing schedules. The setup scheduling step registers periodic sync when you pass `--schedule`, including with `--preset minimal`. Without `--schedule`, an actual setup on macOS offers to register sync if no sync job is installed and you are running setup without a preset or with `--preset full`.
+- If setup stops halfway, the next `stoner setup --preset …` names the unfinished step and finishes it.
+
+### Engine delivery receipts (optional)
+
+Engine delivery receipts are off by default. To enable a transport, run `stoner config set engine_contract_codex_queue on` from your own terminal and enter the number shown. The other transport keys are `engine_contract_cmux_message` and `engine_contract_herdr_prompt`. If `on` is already saved but pending, run `stoner config approve engine_contract_codex_queue` (or use the corresponding key) and enter the number. Set the same key to `off` to roll back. See [Engine adapter v1](spec/engine-adapter-v1.md).
+
 ## Changing things later
 
 - Work folder: `stoner setup --root <folder>`

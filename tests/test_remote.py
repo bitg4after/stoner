@@ -231,8 +231,7 @@ def test_button_refused_when_answered_on_computer_expired_or_other_chat(env):
     assert ch.answers[-1] == "다른 대화의 버튼"
     press(conn, ch, f"ra:{token}:y", f"{CHAT}:901", 109.0, author="999")  # 허용 목록 밖 → 거부
     assert len(ch.answers) == 1
-    with conn:  # 컴퓨터에서 답해서 도구가 돌았음 (PostToolUse)
-        conn.execute("UPDATE agent_session SET last_seen_at = 112 WHERE session_id = 's1'")
+    _post_tool(112.0, "t1", PROMPT_INPUT)                        # 컴퓨터에서 답해서 그 도구가 돌았음 (PostToolUse)
     press(conn, ch, f"ra:{token}:y", f"{CHAT}:901", 113.0)
     assert ch.answers[-1] == "그 세션이 이미 다음으로 넘어감" and calls["keys"] == [] and state(conn, token) == "stale"
 
@@ -369,8 +368,7 @@ def test_flush_takes_buttons_down_when_handled_on_computer_or_expired(env):
     perm(conn, 100.0)
     notify(106.0)
     remote.flush(conn, ch, 107.0, CHAT)
-    with conn:
-        conn.execute("UPDATE agent_session SET last_seen_at = 109 WHERE session_id = 's1'")
+    _post_tool(109.0, "t1", PROMPT_INPUT)                        # 컴퓨터에서 허용해 그 도구가 돌았음
     remote.flush(conn, ch, 110.0, CHAT)
     assert ch.edits[-1][1].endswith("✅ 컴퓨터에서 처리됨")
     with conn:
@@ -1814,9 +1812,125 @@ def test_closed_prompt_is_not_reissued_or_renotified(env):
     assert ch.edits[-1][1].endswith("⌛ 만료") and len(ch.sent) == n
     assert command(conn, 1, "/pending", 800.0) == "열린 확인 창 없음" and state(conn, old) == "expired"
     calls["screen"] = dialog("uv run pytest -q")
-    with conn:  # 컴퓨터에서 답함 → 다음으로 넘어감
-        conn.execute("UPDATE agent_session SET last_seen_at = 500 WHERE session_id = 's1'")
+    _post_tool(500.0, "t1", PROMPT_INPUT)                        # 컴퓨터에서 답함 → 다음으로 넘어감
     assert command(conn, 2, "/pending", 801.0) == "열린 확인 창 없음" and state(conn, old) == "expired"
+
+
+PROMPT_INPUT = {"command": "uv run pytest -q", "description": "테스트"}
+
+
+def _post_tool(now, tool_use_id, tool_input=None):
+    """문서화된 Claude PostToolUse 입력 (tool_name·tool_input·tool_response·tool_use_id)."""
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                           "tool_input": tool_input or {"command": "git status", "description": "상태"},
+                           "tool_response": {"stdout": ""}, "tool_use_id": tool_use_id, "cwd": "/tmp"}, now)
+
+
+def _perm_with_id(conn, now, tool_input=None):
+    """문서화된 Claude PermissionRequest 입력: tool_use_id 가 없음 (code.claude.com/docs/en/hooks#permissionrequest-input)."""
+    before = _queued_or_recorded()
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": tool_input or PROMPT_INPUT, "cwd": "/tmp",
+                                  "permission_mode": "default", "permission_suggestions": []}, now)
+    return _new_token(before)
+
+
+def test_other_tool_finishing_does_not_close_the_open_prompt(env):
+    """병렬 도구·백그라운드 작업의 PostToolUse 가 last_seen_at 을 올려도, 그 확인 창의 도구는 아직 실행 전 →
+    '컴퓨터에서 처리됨' 으로 닫지 않고 /pending·--ask 다시 발급이 됨 (2026-12-06 원격 확인창 상태 불일치)."""
+    conn, calls = env
+    with conn:
+        store.set_setting(conn, "remote_remind_sec", "0")
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    _post_tool(103.0, "toolB")                                            # 같은 세션의 다른 도구가 끝남
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    remote.flush(conn, ch, 110.0, CHAT)
+    assert state(conn, old) == "sent" and not any("컴퓨터에서 처리됨" in e[1] for e in ch.edits)
+    remote.flush(conn, ch, 100.0 + remote.TTL + 1, CHAT)
+    assert state(conn, old) == "expired"
+    reply = command(conn, 1, "/pending", 800.0)
+    assert "uv run pytest -q" in reply and state(conn, old) == "reissued"
+    remote.flush(conn, ch, 801.0, CHAT)
+    new = sent_token(conn)
+    press(conn, ch, f"ra:{new}:y", ch_ext(ch), 810.0)
+    assert ch.answers[-1] == "✅ 허용함"
+
+
+def test_wrongly_closed_prompt_still_open_is_reissued(env):
+    """예전 판정으로 stale 이 된 창(답이 안 들어감)도 그 창이 실제로 열려 있으면 /pending 이 다시 물음."""
+    conn, calls = env
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    _post_tool(110.0, "toolB")
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ?", (old,))
+    calls["screen"] = "$ "                                                # 화면에 창이 없으면 다시 묻지 않음
+    assert command(conn, 1, "/pending", 200.0) == "열린 확인 창 없음" and state(conn, old) == "stale"
+    calls["screen"] = dialog("uv run pytest -q")
+    reply = command(conn, 2, "/pending", 201.0)
+    assert "uv run pytest -q" in reply and state(conn, old) == "reissued"
+
+
+def test_prompt_tool_finishing_closes_the_prompt(env):
+    """그 창의 도구가 실행됨(컴퓨터에서 허용) → 다음으로 넘어감."""
+    conn, calls = env
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    _post_tool(120.0, "toolA", PROMPT_INPUT)                             # 그 창의 도구 (같은 입력)
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert state(conn, old) == "stale" and ch.edits[-1][1].endswith("컴퓨터에서 처리됨")
+    assert command(conn, 1, "/pending", 122.0) == "열린 확인 창 없음"
+
+
+def test_leftover_wait_is_replaced_by_the_new_prompt(env):
+    """풀리지 않고 남은 앞 창의 대기(정리 hook 누락)는 새 확인 창이 대기를 이어받음: 새 창은 열린 채로 남고,
+    앞 창은 더 이상 그 대기의 것이 아니라 예전 시간 판정으로 넘어감."""
+    conn, calls = env
+    ch = ButtonChannel()
+    first = _perm_with_id(conn, 50.0, {"command": "make build", "description": "빌드"})   # 대기가 풀리지 않은 채 남음
+    new = _perm_with_id(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    _post_tool(110.0, "toolB")                                            # 다른 도구가 끝남
+    remote.flush(conn, ch, 111.0, CHAT)
+    assert state(conn, new) == "sent"
+    assert remote._moved_on(conn, remote._rows(conn, "token = ?", (first,))[0])
+    _post_tool(120.0, "toolA", PROMPT_INPUT)                             # 새 창의 도구가 돎 → 닫힘
+    remote.flush(conn, ch, 121.0, CHAT)
+    assert state(conn, new) == "stale"
+
+
+def test_session_ended_right_after_prompt_is_moved_on(env):
+    """창이 뜬 뒤 1초 안에 세션이 끝나고 활동이 더 없어도 넘어간 것 (시간 허용치보다 종료를 먼저 봄)."""
+    conn, calls = env
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    notify(100.5)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = 100.5, last_seen_at = 100.5 WHERE session_id = 's1'")
+    remote.flush(conn, ch, 101.0, CHAT)
+    remote.flush(conn, ch, 102.0, CHAT)
+    assert state(conn, old) == "stale"
+
+
+def test_ended_session_prompt_is_moved_on(env):
+    """세션이 끝났으면 대기가 남아 있어도 넘어간 것."""
+    conn, calls = env
+    ch = ButtonChannel()
+    old = _perm_with_id(conn, 100.0)
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    _post_tool(110.0, "toolB")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = 110 WHERE session_id = 's1'")
+    remote.flush(conn, ch, 111.0, CHAT)
+    assert state(conn, old) == "stale"
 
 
 def test_pending_shows_risky_prompt_as_computer_only(env):

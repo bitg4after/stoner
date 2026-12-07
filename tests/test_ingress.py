@@ -1453,7 +1453,7 @@ def manage(channel, stop, wake):
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at, mode) "
                      "VALUES ('last-notice', 'worker', 'permission', '', 'queued', 100, 'codex-worker')")
 
-def step(*args):
+def step(*args, **kw):
     assert started.wait(5)
     ready.touch()
     time.sleep(30)
@@ -1481,7 +1481,7 @@ ingress.run("telegram")
 
 def test_external_messages_are_marked_as_user_words_in_mailbox_header():
     from stoner import shared
-    assert "from external:<채널>" in shared.text("mailbox.header", n=1)
+    assert "from external:<채널> · 사용자 직접 요청" in shared.text("mailbox.header", n=1)
 
 
 def test_settings_watch_notifies_once_when_db_is_changed_directly(conn):
@@ -2170,3 +2170,185 @@ def test_manage_nudges_once_per_tick_for_several_stale_messages(conn, monkeypatc
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC, state, log=lambda *_: None)
     ingress.manage(conn, ch, 100.0 + ingress.STALE_SEC + 5, state, log=lambda *_: None)
     assert nudged == [("disp", 2)]
+
+
+def _hold_write_lock(path, seconds):
+    """다른 프로세스처럼 쓰기 잠금을 seconds 동안 쥐고 놓음."""
+    import sqlite3
+    import threading
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    started = threading.Event()
+
+    def release():
+        started.set()
+        time.sleep(seconds)
+        other.execute("ROLLBACK")
+        other.close()
+
+    th = threading.Thread(target=release, daemon=True)
+    th.start()
+    started.wait()
+    return th
+
+
+def test_listen_start_retries_when_db_locked(tmp_path, monkeypatch):
+    """listen 시작 첫 쓰기(cancel_worker_notices)가 잠김이면 죽지 않고 기다렸다 다시 함 (2026-12-06 launchd 재시작 반복)."""
+    import sqlite3
+    from stoner import remote
+    db = tmp_path / "db.sqlite"
+    monkeypatch.setenv("STONER_DB", str(db))
+    store.connect().close()
+    conn = store.connect(timeout=0.05)  # busy_timeout 보다 오래 쥐는 상황
+    th = _hold_write_lock(db, 0.6)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        remote.cancel_worker_notices(conn)  # 재시도 없이는 그대로 죽음 (재현)
+    logs = []
+    ingress._retry_locked(lambda: remote.cancel_worker_notices(conn), "cancel_worker_notices", limit=10, log=logs.append)
+    th.join()
+    assert logs  # 잠김을 기록하고 다시 함
+    with pytest.raises(ValueError):  # 잠김 아닌 오류는 그대로
+        ingress._retry_locked(lambda: (_ for _ in ()).throw(ValueError("x")), "x", log=logs.append)
+
+
+def test_listen_receive_loop_survives_db_locked(conn, monkeypatch):
+    """받기 회차가 잠김이면 listen 이 죽지 않고 다시 받음."""
+    import sqlite3
+    calls = []
+
+    def step(c, ch, timeout, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        raise KeyboardInterrupt  # 두 번째 회차까지 왔으면 끝냄
+
+    monkeypatch.setattr(ingress, "step", step)
+    monkeypatch.setattr(ingress, "keep_awake", lambda: None)
+    monkeypatch.setattr(ingress, "_manage_loop", lambda channel, stop, wake: stop.wait())
+    _quiet_listener(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        ingress._run_listener(conn, "telegram", once=False)
+    assert len(calls) == 2
+
+
+def _quiet_listener(monkeypatch):
+    monkeypatch.setattr(ingress, "keep_awake", lambda: None)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    from stoner import channels, guard_exception, scope
+    monkeypatch.setattr(channels, "get", lambda name, c: object())
+    monkeypatch.setattr(scope, "serve", lambda stop, log: None)
+    monkeypatch.setattr(guard_exception, "serve", lambda stop, log: None)
+
+
+def test_locked_mid_batch_keeps_every_reply(conn, monkeypatch):
+    """배치 중간 잠김(리뷰 #177 ③④): 앞 말은 커밋되고 뒤 말만 실패해도, 다시 받기 없이 같은 배치를 다시 적재해
+    두 말의 확인 답장이 모두 나감. FakeChannel 은 Slack 소켓처럼 꺼낸 말을 다시 주지 않음."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.extend([msg(1, "/memo 첫 메모"), msg(2, "/memo 둘째 메모")])
+    real_route, failed = ingress.route, []
+
+    def route(c, m, now):
+        if m.external_id == "55:2" and not failed:
+            failed.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real_route(c, m, now)
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    done = ingress.step(conn, ch, 0, log=lambda *_: None)
+    assert failed and [m.external_id for m, _ in done] == ["55:1", "55:2"]
+    assert conn.execute("SELECT COUNT(*) FROM memo").fetchone()[0] == 2
+    assert [ext for _, _, ext in ch.sent] == ["55:1", "55:2"]  # 앞 회차에 커밋된 첫 메모의 답장도 나감
+    assert ingress.get_cursor(conn, "telegram") == "2"
+
+
+def test_reply_record_locked_does_not_drop_later_replies(conn, monkeypatch):
+    """회신 단계에서 한 말의 기록 쓰기가 잠기면 그 말만 기록을 건너뛰고 나머지 말의 회신은 보냄."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.extend([msg(1, "/memo 첫 메모"), msg(2, "/memo 둘째 메모")])
+    got, cursor = ch.receive(None, 0)
+    done = ingress.ingest(conn, got, cursor, ch.name, 100.0)
+    real = ingress._reply_each
+
+    def each(c, items, log=None, conn=None):
+        if items[0][0].external_id == "55:1":
+            raise sqlite3.OperationalError("database is locked")
+        return real(c, items, log, conn)
+
+    monkeypatch.setattr(ingress, "_reply_each", each)
+    logs = []
+    ingress._reply_direct(ch, done, log=logs.append, conn=conn)
+    assert [ext for _, _, ext in ch.sent] == ["55:2"] and logs
+
+
+def test_listener_exits_when_manage_thread_dies(conn, monkeypatch):
+    """관리 스레드가 죽으면(시작 연결 재시도 소진 등, 리뷰 #177 ⑤) 받기만 계속하지 않고 listen 을 끝냄 → launchd 재시작."""
+    import sqlite3
+
+    def manage(channel, stop, wake):
+        raise sqlite3.OperationalError("database is locked")
+
+    steps, real_sleep = [], time.sleep
+
+    def step(c, ch, timeout, **kw):
+        steps.append(1)
+        if len(steps) > 200:
+            raise KeyboardInterrupt  # 고치기 전: 관리 스레드 없이 받기만 계속함
+        real_sleep(0.01)
+
+    monkeypatch.setattr(ingress, "_manage_loop", manage)
+    monkeypatch.setattr(ingress, "step", step)
+    _quiet_listener(monkeypatch)
+    monkeypatch.setattr(ingress.threading, "excepthook", lambda args: None)
+    with pytest.raises(SystemExit):
+        ingress._run_listener(conn, "telegram", once=False)
+
+
+def test_memo_and_inbound_commit_together(conn, monkeypatch):
+    """리뷰 #177 r2 ①: 메모를 만든 뒤 수신 기록(inbound)을 쓰기 전에 잠겨도, 재시도 뒤 입력 1건 = 메모 1건.
+    memo.add 의 안쪽 `with conn:` 이 먼저 커밋하면 재시도가 메모를 또 만듦."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 한 번만"))
+    real_route, failed = ingress.route, []
+
+    def route(c, m, now):
+        r = real_route(c, m, now)  # 메모 저장까지 끝낸 뒤 (수신 기록 쓰기 전) 잠김
+        if not failed:
+            failed.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return r
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    done = ingress.step(conn, ch, 0, log=lambda *_: None)
+    assert failed and len(done) == 1
+    assert conn.execute("SELECT COUNT(*) FROM memo").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 1
+    assert [ext for _, _, ext in ch.sent] == ["55:1"]
+
+
+def test_ingest_retry_exits_when_manage_thread_dies(conn, monkeypatch):
+    """리뷰 #177 r2 ③: 받은 배치를 잠김 재시도로 기다리는 동안 관리 스레드가 죽으면 listen 을 끝냄 (무한 대기 금지).
+    커서는 저장하지 않으므로 Telegram 은 다음 실행이 같은 말을 다시 받음."""
+    import sqlite3
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 다시 받을 말"))
+    tries = []
+
+    def route(c, m, now):
+        tries.append(1)
+        if len(tries) > 50:
+            raise KeyboardInterrupt  # 고치기 전: 잠김이 풀릴 때까지 계속 기다림
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    alive = iter([True, True, False])
+    with pytest.raises(SystemExit):
+        ingress.step(conn, ch, 0, log=lambda *_: None, alive=lambda: next(alive))
+    assert len(tries) == 3
+    assert ingress.get_cursor(conn, "telegram") is None
+    assert conn.execute("SELECT COUNT(*) FROM inbound").fetchone()[0] == 0
