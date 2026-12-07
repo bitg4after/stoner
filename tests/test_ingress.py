@@ -1936,15 +1936,23 @@ def test_claude_worker_prompt_is_unchanged(conn, disp, monkeypatch, capsys):
     assert conn.execute("SELECT title FROM spawned_work").fetchone()[0] == "조사"
 
 
-def test_worker_launch_reports_profile_in_original_telegram_thread(conn, disp, monkeypatch, capsys):
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_worker_launch_reports_profile_only_to_dispatcher(conn, disp, monkeypatch, capsys, reply_first):
     ch = FakeChannel()
     (_, request), = ingest(conn, ch, msg(77, "조사해 줘"))
-    out = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new",
+    ch.sent.clear()
+    if reply_first:
+        send_cli(monkeypatch, capsys, "확인 시작했어.", "--reply", request.message_id)
+    out = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new", "--engine", "codex",
                    "--ref", f"#{request.message_id}")
-    assert "Claude" in out[1] and "opus" in out[1] and "medium" in out[1]
+    assert "Codex / gpt-6.2-sol / medium" in out[1]
+    (launch,) = disp[1]
+    assert conn.execute("SELECT handoff_id FROM spawned_work WHERE session_id = ?", (launch[1],)).fetchone() == (out[0],)
+    if not reply_first:
+        assert ingress.flush_outbound(conn, ch, time.time()) == 0
+        send_cli(monkeypatch, capsys, "확인 시작했어.", "--reply", request.message_id)
     ingress.flush_outbound(conn, ch, time.time())
-    assert any("Claude" in body and "opus" in body and "medium" in body and reply == "55:77"
-               for _, body, reply in ch.sent)
+    assert ch.sent == [("55", "확인 시작했어.", "55:77")]
 
 
 def test_worker_override_requires_matching_original_request(conn, disp, monkeypatch, capsys):

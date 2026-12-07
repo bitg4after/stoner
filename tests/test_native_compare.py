@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from stoner import assignment, mailbox, proc, shared, store, tasks
+from stoner import assignment, ingress, mailbox, proc, shared, store, tasks
+from stoner.channels import Inbound
 
 PY = sys.executable
 
@@ -364,6 +365,41 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
     heads = {mid: re.search(rf"#{mid}[^\\\"]*", inbox).group() for mid in ("aaaa0006", "aaaa0007")}
     assert "from c1 · dispatcher " in heads["aaaa0006"], heads
     assert heads["aaaa0007"].endswith("from c1"), heads
+
+
+@pytest.mark.parametrize("implementation", ["python", "native"])
+def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_path, implementation):
+    (tmp_path / "home").mkdir()
+    launcher = tmp_path / "tmux"
+    launcher.write_text("#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o755)
+    db = tmp_path / "db.sqlite"
+    refs = []
+
+    def fill(conn):
+        now = time.time()
+        store.insert_session(conn, "dispatcher", "claude", None, [], str(tmp_path), os.getpid(), now)
+        ingress.assign(conn, "dispatcher", now)
+        store.set_setting(conn, "dispatcher_command", "preset:tmux")
+        store.set_setting(conn, "telegram_allowed_users", "111")
+        inbound = Inbound("telegram", "55:1", "55", "111", "me", "investigate", None, False, True)
+        (_, routed), = ingress.ingest(conn, [inbound], "1", "telegram", now)
+        refs.append(f"#{routed.message_id}")
+
+    seed_db(db, fill)
+    args = dict(session="dispatcher", to="new", kind="handoff", body="investigate", refs=refs, engine="codex")
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": args}}
+    env = base_env(tmp_path, PATH=f"{tmp_path}:/usr/bin:/bin", STONER_ROOT=str(tmp_path),
+                   CLAUDE_CODE_SESSION_ID="dispatcher")
+    cmd = [PY, "-m", "stoner.entry", "mcp"] if implementation == "python" else [str(native_dir / "stoner-mcp")]
+    result = subprocess.run(cmd, input=json.dumps(request) + "\n", capture_output=True, text=True, env=env, timeout=30,
+                            check=True)
+    response = json.loads(result.stdout)["result"]
+    assert not response["isError"], response
+    assert "Codex / gpt-6.2-sol / medium" in response["content"][0]["text"]
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT count(*) FROM spawned_work").fetchone() == (1,)
+        assert conn.execute("SELECT body FROM message WHERE to_type = 'channel'").fetchall() == []
 
 
 @pytest.mark.parametrize("identity", ["current", "different_start", "legacy", "codex"])

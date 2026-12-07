@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.
+
 ## [0.2.3] - 2026-12-07
 
 ### Changed

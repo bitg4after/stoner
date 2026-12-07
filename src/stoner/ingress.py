@@ -1357,8 +1357,8 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
     if not path.is_dir() or not (path.is_relative_to(root) or approved_dir is not None and str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path)
     profile = LaunchProfile(engine, model)
-    request = mailbox.verified_channel_request(conn, "handoff", sender, refs)
     if profile.model != DEFAULT_MODELS[engine]:
+        request = mailbox.verified_channel_request(conn, "handoff", sender, refs)
         active = request and conn.execute(
             "SELECT 1 FROM message WHERE id = ? AND state NOT IN ('completed', 'failed', 'declined') "
             "AND expires_at > ?", (request[1], now),
@@ -1381,9 +1381,6 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                                   subject=subject, ticket_key=ticket_key, refs=refs, priority=priority, tags=tags,
                                   tag_new=tag_new, sender_verified=sender_verified, reassign=reassign,
                                   new_session=True, lineage=lineage, supersedes=supersedes)
-            if request:
-                mailbox.send(conn, kind="reply", sender="stoner", to_type="channel", to_value=request[0], body=report,
-                             now=now, reply_to=request[1])
             launch_options = {} if profile == DEFAULT_LAUNCH else {"profile": profile}
             name = work_title(subject, body)
             from stoner import lanes
