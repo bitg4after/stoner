@@ -86,6 +86,10 @@
     "ko": "종류: approved(사용자가 미리 허락한 범위, source 필수) · pending(기다리는 일) · done(끝난 일 기록) · note(그 밖, 기본)",
     "en": "kind: approved (scope the user approved in advance; needs source) · pending (waiting work) · done (record of finished work) · note (anything else, default)"
   },
+  "mcp.memo_for_user": {
+    "ko": "true: 사용자와 나눈 대화를 보고 사용자가 나중에 볼 수 있게 남기는 메모 (결정·약속·사용자가 챙길 일). 에이전트 자신의 작업 기록에는 붙이지 말 것",
+    "en": "true: a memo left for the user from the conversation, for them to see later (decisions, commitments, things they need to follow up). Do not set it on the agent's own work notes"
+  },
   "mcp.memo_source": {
     "ko": "근거 메시지 ID. approved 는 사용자가 채널로 직접 보낸 메시지여야 함 (전달·다른 사람·세션 메시지는 거절됨)",
     "en": "source message ID. For approved it must be a message the user sent on a channel (forwarded, other people's and session messages are rejected)"

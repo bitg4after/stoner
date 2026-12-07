@@ -1,4 +1,5 @@
 import curses
+import json
 import os
 import time
 
@@ -84,16 +85,16 @@ def test_navigation(db, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
     assert app.active == 1 and app.sections[1].meta.get("board")  # 처음엔 할 일 탭
-    app.handle(9, 40)                       # Tab → 세션
+    app.handle(ord("]"), 40)                # ] → 세션 (Tab 은 위 가로 탭)
     assert app.selected().kind == "session"
-    app.handle(9, 40)                       # Tab → 작업
+    app.handle(ord("]"), 40)                # ] → 작업
     assert app.selected().kind == "unit"
     app.handle(10, 40)                      # Enter → 상세
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
-    for _ in range(6):
-        app.handle(9, 40)                   # 작업 → 이벤트 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환)
+    for _ in range(5):
+        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환, 이벤트·승인은 옆 흐름 창)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -127,11 +128,9 @@ def test_left_tabs_focus(db):
     assert app.active == 3                  # 할 일 → 세션 → 작업
     for _ in range(6):
         app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 7                  # 마지막 탭(설정)에서 멈춤
-    app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_UP, 40)
-    app.handle(curses.KEY_UP, 40)
+    assert app.active == 6                  # 마지막 탭(설정)에서 멈춤
+    for _ in range(3):
+        app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_RIGHT, 40)        # → 목록으로 (작업)
     assert not app.on_tabs and app.active == 3
     app.handle(curses.KEY_LEFT, 40)
@@ -149,8 +148,8 @@ def test_detail_cursor_copies_pr_link(db, monkeypatch):
                         type("R", (), {"returncode": 0, "stderr": ""})())
     app = top.App("/r", 5)
     app.reload()
-    app.handle(9, 40)
-    app.handle(9, 40)
+    app.handle(ord("]"), 40)
+    app.handle(ord("]"), 40)
     app.handle(10, 40)                      # 작업 DP-1 상세
     lines = app.detail[1]
     pr_at = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "pr")
@@ -261,10 +260,11 @@ def test_page_keys(db):
     app.handle(curses.KEY_PPAGE, 40)
     assert app.cursor[4] == max(0, n - 4)
     app.handle(curses.KEY_END, 40)
-    app.handle(curses.KEY_NPAGE, 40)                    # 탭 끝에서 PgDn → 다음 탭(메시지) 첫 항목
-    assert app.active == 5 and app.cursor[5] == 0
-    app.handle(curses.KEY_PPAGE, 40)                    # 탭 처음에서 PgUp → 이전 탭(이벤트) 끝 항목
+    app.handle(curses.KEY_NPAGE, 40)                    # 탭 끝에서 PgDn: 그 탭 안에 머묾 (다음 탭으로 안 넘어감)
     assert app.active == 4 and app.cursor[4] == n - 1
+    app.handle(curses.KEY_HOME, 40)
+    app.handle(curses.KEY_PPAGE, 40)                    # 탭 처음에서 PgUp: 그대로
+    assert app.active == 4 and app.cursor[4] == 0
     app.active = 1                                      # 첫 탭(할 일)에서도 동일
     app.handle(curses.KEY_END, 40)
     assert app.cursor[1] == len(app.sections[1].items) - 1
@@ -319,13 +319,14 @@ def test_draw_left_tabs(db):
     app.draw(scr)
     screen = "\n".join(scr.line(y) for y in range(20))
     assert "세션 1" in screen and "작업" in screen and "이벤트" in screen and "메시지 2" in screen
-    assert "요청 할 일 0" in scr.line(3) and "없음" in scr.line(4)  # 0·1: 배너, 2: 구분선
+    assert "요청 할 일 0" in scr.line(3) and "없음" in scr.line(6)  # 0·1: 배너, 2: 구분선, 4: 위 가로 탭
+    assert "전체" in scr.line(4) and "에이전트" in scr.line(4)
     assert "◆ stoner" in scr.line(0) and (top.MASCOT["idle"] in scr.line(0) or top.MASCOT["blink"] in scr.line(0))
     assert "할 일 0" in scr.line(1) and "● 세션 1" in scr.line(1) and "확인 필요" in scr.line(1)
-    app.handle(9, 20)
+    app.handle(ord("]"), 20)
     app.draw(scr)
-    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(4)
-    app.handle(9, 20)
+    assert "살아 있는 세션 1" in scr.line(3) and "sess-1"[:6] in scr.line(6)  # 4: 위 가로 탭, 5: 빈 줄
+    app.handle(ord("]"), 20)
     app.draw(scr)
     assert "작업 (● 활성 세션)" in scr.line(3)
     app.handle(10, 20)
@@ -456,8 +457,8 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {})
     app = top.App("/r", 5)
     app.reload()
-    app.handle(9, 40)
-    app.handle(9, 40)
+    app.handle(ord("]"), 40)
+    app.handle(ord("]"), 40)
     app.handle(10, 40)                                  # 작업 DP-1 상세
     lines = app.detail[1]
     sess_at = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.kind == "open_session")
@@ -478,8 +479,8 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
 def test_settings_tab_switches_language_and_style(db):
     app = top.App("/r", 5)
     app.reload()
-    app.active = 7
-    assert app.sections[7].items[0].ref == "lang" and app.style == "badge"
+    app.active = 6
+    assert app.sections[6].items[0].ref == "lang" and app.style == "badge"
     app.handle(10, 40)                                  # Enter → 언어 편집 시작 (아직 안 바뀜)
     assert app.editing == "lang" and top.i18n.lang() == "ko"
     app.handle(curses.KEY_RIGHT, 40)                    # → 다음 값 = English
@@ -488,7 +489,7 @@ def test_settings_tab_switches_language_and_style(db):
     assert top.i18n.lang() == "ko" and not app.on_tabs and app.editing == "lang"
     app.handle(27, 40)                                  # Esc → 편집 끝
     assert app.editing is None
-    app.cursor[7] = 1
+    app.cursor[6] = 1
     app.handle(10, 40)
     app.handle(curses.KEY_RIGHT, 40)                    # 스타일 → panel
     assert app.style == "panel"
@@ -499,7 +500,7 @@ def test_settings_tab_switches_language_and_style(db):
     app.draw(scr)
     assert any("◀" in scr.line(y) and "▶" in scr.line(y) for y in range(24))  # 편집 중 표시
     app.handle(curses.KEY_DOWN, 40)                     # ↓ 는 편집 끝내고 다음 줄로
-    assert app.editing is None and app.cursor[7] == 2
+    assert app.editing is None and app.cursor[6] == 2
     app.handle(curses.KEY_LEFT, 40)                     # 편집 중 아니면 ← 는 탭으로
     assert app.on_tabs
     for style in ("panel", "table", "badge"):
@@ -523,7 +524,7 @@ def test_palettes(db):
     assert top.hex256("#000000") == 16 and top.hex256("#ffffff") == 231 and top.hex256("#808080") == 244
     app = top.App("/r", 5)
     app.reload()
-    assert app.sections[7].items[2].ref == "palette" and top._palette == "terminal"
+    assert app.sections[6].items[2].ref == "palette" and top._palette == "terminal"
     seen = []
     for _ in top.PALETTE_ORDER:
         seen.append(top._palette)
@@ -581,11 +582,11 @@ def test_page_keys_on_left_tabs(db):
     app.reload()
     app.handle(curses.KEY_LEFT, 40)                     # 왼쪽 탭에 커서
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.on_tabs and app.active == 7              # PgDn → 마지막 탭
+    assert app.on_tabs and app.active == 6              # PgDn → 마지막 탭
     app.handle(curses.KEY_PPAGE, 40)
     assert app.on_tabs and app.active == 1              # PgUp → 첫 탭
     app.handle(curses.KEY_END, 40)
-    assert app.active == 7
+    assert app.active == 6
     app.handle(21, 40)                                  # Ctrl+U 도 같음
     assert app.active == 1 and app.on_tabs
 
@@ -1018,7 +1019,7 @@ def test_message_status_and_body_fit_narrow_list(db, monkeypatch, lang, pending,
         conn.execute("UPDATE message SET expires_at = ? WHERE id = ?", (now - 0.1, old))
     app = top.App("/r", 5)
     app.reload()
-    app.active = 5
+    app.active = 4
     app.style = style
     screen = FakeScreen(22, 48)
     app.draw(screen)
@@ -1035,8 +1036,8 @@ def test_message_keeps_selected_id_after_refresh_and_bounds_after_removal(db):
     conn, mid = db
     app = top.App("/r", 5)
     app.reload()
-    app.active = 5
-    app.cursor[5] = next(i for i, item in enumerate(app.sections[5].items) if item.ref == mid)
+    app.active = 4
+    app.cursor[4] = next(i for i, item in enumerate(app.sections[4].items) if item.ref == mid)
     with conn:
         mailbox.send(conn, kind="event", sender="worker", to_type="session", to_value="reviewer",
                      body="New message", now=time.time())
@@ -1064,32 +1065,36 @@ def test_events_prioritize_changes_and_filter_system_entries(db, monkeypatch, la
              (399, None, "user_run", "Scheduled sync finished", "listen"),
              (400, "DP-1", "pr_merged", "Hidden first sync", "backfill")],
         )
+    # --once 출력의 이벤트 구역은 변경을 앞으로, backfill 은 뺌
+    events = top.event_section(conn, "/r/", 30, "all").items
+    assert events[0].text.startswith(change) and "Jira open" in events[0].text
+    # 채널(listen)에서 처리한 실행 요청 이벤트는 이제 '사용자' 로 표시 (설계 8.2)
+    assert events[-1].text.startswith(top.t("사용자")) and events[-2].ref != events[-1].ref
+    assert "Hidden first sync" not in text(events)
+    with conn:
+        conn.execute("INSERT INTO event_log (ts, work_unit_id, kind, summary, source) "
+                     "VALUES (395, NULL, 'sync_note', 'Plain system note', 'sync')")
+    assert all(item.text.startswith(change) for item in top.event_section(conn, "/r/", 30, "change").items)
+    assert "Plain system note" in text(top.event_section(conn, "/r/", 30, "system").items)
+    # 이벤트 상세(계보 노드에서 엶)는 작업으로 이어짐
     app = top.App("/r", 5)
     app.reload()
-    app.active = 4
-    events = app.sections[4].items
-    assert events[0].text.startswith(change) and "Jira open" in events[0].text
-    assert events[-1].text.startswith(system) and events[-2].ref != events[-1].ref
-    assert "Hidden first sync" not in text(events)
-    screen = FakeScreen(22, 48)
-    app.draw(screen)
-    assert any("Jira open" in screen.line(y) for y in range(22))
-    source = app.selected().ref
-    app.handle(10, 22)
-    assert app.detail[2:] == ("event", source) and "Jira open → closed" in text(app.detail[1])
+    source = next(it.ref for it in events if "Jira open" in it.text)
+    app.open_detail("event", source)
+    assert "Jira open → closed" in text(app.detail[1])
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.kind == "open_unit")
     app.handle(10, 22)
     assert app.detail[2:] == ("unit", "DP-1")
     app.handle(27, 22)
     assert app.detail[2:] == ("event", source)
     app.handle(27, 22)
-    assert app.selected().ref == source
-    app.handle(ord("f"), 22)
-    assert all(item.text.startswith(change) for item in app.sections[4].items)
-    app.handle(ord("f"), 22)
-    assert [item.text.startswith(system) for item in app.sections[4].items] == [True, True]
-    app.handle(10, 22)
-    assert app.detail[2] == "event" and "Scheduled sync finished" in text(app.detail[1])
-    assert not any(isinstance(line, top.Item) and line.kind == "open_unit" for line in app.detail[1])
+    # 흐름 창: 시간순, backfill 빼고, 위 탭 대상자를 따름
+    assert [it.text.split(maxsplit=2)[2] for it in app.stream.items][:2] == ["Scheduled sync finished"] * 2
+    assert "Hidden first sync" not in text(app.stream.items)
+    app.handle(9, 22)  # 위 가로 탭: 사용자
+    assert [item.cells[1][0] for item in app.stream.items] == [top.t("사용자")] * 2
+    app.handle(9, 22)  # 위 가로 탭: 에이전트
+    assert [item.kind for item in app.stream.items] == [None]
 
 
 @pytest.mark.parametrize(("lang", "expired", "approved", "done"), [
@@ -1110,12 +1115,12 @@ def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired
         memo.done(conn, closed, now)
     app = top.App("/r", 5)
     app.reload()
-    app.active = 6
+    app.active, app.on_tabs = 5, False
+    _memo_filter_to(app, "approved")  # 승인 목록은 메모 탭 f 의 '승인'
     screen = FakeScreen(22, 48)
     app.draw(screen)
     preview = next((screen.line(y) for y in range(22) if "Release" in screen.line(y)), "")
     assert expired in preview and approved in preview
-    app.handle(curses.KEY_DOWN, 22)
     app.handle(10, 22)
     assert app.detail[3] == str(approved_id)
     assert source in text(app.detail[1]) and expired in text(app.detail[1])
@@ -1126,9 +1131,9 @@ def test_memo_status_filter_and_approval_metadata(db, monkeypatch, lang, expired
     app.draw(screen)
     assert app.message in screen.line(21)
     app.handle(27, 22)
-    app.handle(ord("f"), 22)
-    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(closed), str(approved_id)}
-    assert any(it.text.startswith(done) for it in app.sections[6].items)
+    _memo_filter_to(app, "done")
+    assert {it.ref for it in app.sections[5].items if it.kind == "memo"} == {str(closed)}  # 승인은 '승인' 거르기에만
+    assert any(it.text.startswith(done) for it in app.sections[5].items)
 
 
 def test_memo_search_full_body_unicode_and_literal_punctuation(db):
@@ -1139,7 +1144,7 @@ def test_memo_search_full_body_unicode_and_literal_punctuation(db):
     memo.add(conn, "다른 검색\n한국어 100x")
     app = top.App("/r", 5)
     app.reload()
-    app.active = 6
+    app.active = 5
     app.handle(ord("/"), 22)
     screen = FakeScreen(22, 48)
     app.draw(screen)
@@ -1148,7 +1153,7 @@ def test_memo_search_full_body_unicode_and_literal_punctuation(db):
         app.compose_key(char)
     app.compose_key("\x7f")
     app.compose_key("\r")
-    assert {it.ref for it in app.sections[6].items if it.kind == "memo"} == {str(found)}
+    assert {it.ref for it in app.sections[5].items if it.kind == "memo"} == {str(found)}
     assert app.selected().ref == str(found)
     app.handle(ord("/"), 22)
     app.compose_key("x")
@@ -1157,4 +1162,818 @@ def test_memo_search_full_body_unicode_and_literal_punctuation(db):
     app.handle(ord("/"), 22)
     app.compose_key("\x15")
     app.compose_key("\r")
-    assert len([it for it in app.sections[6].items if it.kind == "memo"]) == 2
+    assert len([it for it in app.sections[5].items if it.kind == "memo"]) == 2
+
+
+# ---------- 메시지 대상자 거르기 (docs/design/tui-audience-lineage.md 2절) ----------
+
+AUDIENCE_CASES = [
+    ("external:telegram", "session", "user"),
+    ("external:net", "session", "user"),
+    ("user", "session", "user"),
+    ("sess-1", "channel", "user"),
+    ("sess-1", "user", "user"),
+    ("sess-1", "net", "user"),
+    ("sess-1", "session", "agent"),
+    ("sess-1", "role", "agent"),
+    ("stoner", "role", "agent"),
+    ("stoner", "session", "agent"),
+    ("sess-1", "ticket", "agent"),
+    ("sess-1", "worktree", "agent"),
+    ("sess-1", "agent", "agent"),
+    ("sess-1", "broadcast", "agent"),
+]
+
+
+@pytest.mark.parametrize(("sender", "to_type", "expected"), AUDIENCE_CASES)
+def test_message_audience_uses_sender_and_to_type_only(sender, to_type, expected):
+    assert top.message_audience(sender, to_type) == expected
+
+
+def _raw_message(conn, mid, sender, to_type, to_value="x", body="본문", now=None):
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, state, created_at, expires_at) "
+                 "VALUES (?, 'event', ?, ?, ?, ?, 'open', ?, ?)",
+                 (mid, sender, to_type, to_value, body, now or time.time(), (now or time.time()) + 3600))
+
+
+def test_message_audience_sql_matches_python(db):
+    conn, _ = db
+    with conn:
+        conn.execute("DELETE FROM message")
+        for i, (sender, to_type, _) in enumerate(AUDIENCE_CASES):
+            _raw_message(conn, f"aud{i:04d}", sender, to_type)
+    for audience in ("user", "agent"):
+        got = {r[0] for r in conn.execute(f"SELECT id FROM message m WHERE {top.audience_sql(audience)}")}
+        want = {f"aud{i:04d}" for i, (_, _, exp) in enumerate(AUDIENCE_CASES) if exp == audience}
+        assert got == want
+    assert top.audience_sql("all") == "1"
+
+
+def _message_section(sections):
+    return next(s for s in sections if s.meta.get("messages"))
+
+
+@pytest.mark.parametrize(("lang", "plain_tab"), [("ko", "메시지 "), ("en", "Messages ")])
+def test_frame_filters_messages_by_audience_before_limit(db, monkeypatch, lang, plain_tab):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        _raw_message(conn, "usr00001", "external:telegram", "session", "sess-1", "사용자 요청", now - 50)
+        for i in range(40):  # 최근 agent 메시지가 많아도 user 필터는 LIMIT 전에 걸러야 함
+            _raw_message(conn, f"agt{i:05d}", "sess-1", "session", "sess-2", f"agent {i}", now - i)
+    section = _message_section(top.frame(conn, now, "/r", msg_audience="user"))
+    refs = {it.ref for it in section.items if it.kind == "message"}
+    assert refs == {"usr00001"}
+    assert section.tab == plain_tab + "1"  # 옆 탭 이름엔 대상자를 안 붙임 (위 가로 탭이 보여 줌)
+    section = _message_section(top.frame(conn, now, "/r", msg_audience="agent"))
+    assert "usr00001" not in {it.ref for it in section.items} and section.tab.startswith(plain_tab)
+
+
+def test_message_direction_and_channel_send_status(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("DELETE FROM message")
+        _raw_message(conn, "in000001", "external:telegram", "session", "sess-1", "직접 요청", now - 5)
+        _raw_message(conn, "fw000001", "external:telegram", "session", "sess-1", "전달 글", now - 4)
+        _raw_message(conn, "ok000001", "sess-1", "channel", "telegram", "보낸 답", now - 3)
+        _raw_message(conn, "ng000001", "sess-1", "channel", "telegram", "실패한 답", now - 2)
+        _raw_message(conn, "sy000001", "stoner", "role", "dispatcher", "재배정", now - 1)
+        _raw_message(conn, "rl000001", "sess-1", "role", "dispatcher", "[경유 요청 → channel:telegram]\n결과", now)
+        for ext, mid, fwd in (("e1", "in000001", 0), ("e2", "fw000001", 1)):
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, forwarded, status, "
+                         "message_id, received_at) VALUES ('telegram', ?, 't', 'u', 'x', ?, 'routed', ?, ?)",
+                         (ext, fwd, mid, now))
+        conn.execute("INSERT INTO outbound (message_id, channel, status, updated_at) VALUES ('ok000001', 'telegram', 'sent', ?)", (now,))
+        conn.execute("INSERT INTO outbound (message_id, channel, status, updated_at) VALUES ('ng000001', 'telegram', 'failed', ?)", (now,))
+    items = {it.ref: [c for c, _ in it.cells] for it in top.message_items(conn, now, 30)}
+    assert "⇢" in items["in000001"][0] and "받음" in items["in000001"]
+    assert "⇢" in items["fw000001"][0] and "전달됨" in items["fw000001"]
+    assert items["ok000001"][0].startswith("발송") and "⇠" in items["ok000001"][0] and "답장" in items["ok000001"]
+    assert items["ng000001"][0].startswith("실패")
+    assert "시스템" in items["sy000001"] and "⇢" not in items["sy000001"][0]
+    assert "경유" in items["rl000001"]
+
+
+def test_tab_cycles_audience_and_keeps_other_filters(db):
+    conn, _ = db
+    with conn:
+        _raw_message(conn, "usr00002", "external:telegram", "session", "sess-1", "사용자 요청")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    for _ in range(3):
+        app.handle(9, 22)
+        assert app.cursor[app.active] == 0
+    assert app.audience == "all"
+    assert app.memo_filter == "open" and app.task_filter is None
+    app.handle(9, 22)
+    msgs = _message_section(app.sections)
+    assert {it.ref for it in msgs.items if it.kind == "message"} == {"usr00002"}
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint()
+    app.handle(ord("f"), 22)  # 메시지 탭의 f 는 이제 아무것도 안 바꿈
+    assert app.audience == "user"
+
+
+def test_tab_and_feed_filters_reload_only_the_feed_sections(db, monkeypatch):
+    """Tab·메모 f 는 메시지·메모 구역과 이벤트 흐름만 다시 읽음 (프로세스 목록·작업 표·할 일은 그대로).
+    전체 다시 읽기는 ps·lsof 를 돌려서 키를 누를 때마다 수백 ms 걸림."""
+    conn, _ = db
+    with conn:
+        _raw_message(conn, "usr00009", "external:telegram", "session", "sess-1", "사용자 요청")
+        _raw_message(conn, "agt00009", "sess-1", "session", "sess-2", "에이전트끼리")
+    app = top.App("/r", 5)
+    app.reload()
+    before = {i: s for i, s in enumerate(app.sections) if not (s.meta.get("messages") or s.meta.get("memos"))}
+    stream = app.stream
+    from stoner import agents
+
+    def boom(*_a, **_k):
+        raise AssertionError("full reload on a feed key")
+    monkeypatch.setattr(agents, "live_sessions", boom)
+    monkeypatch.setattr(top.report, "_load", boom)
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.handle(9, 22)
+    assert {it.ref for it in _message_section(app.sections).items if it.kind == "message"} == {"usr00009"}
+    app.handle(9, 22)
+    refs = {it.ref for it in _message_section(app.sections).items if it.kind == "message"}
+    assert "agt00009" in refs and "usr00009" not in refs
+    app.handle(curses.KEY_BTAB, 22)
+    assert app.audience == "user" and app.stream is not stream
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.handle(ord("f"), 22)
+    assert app.memo_filter == "done"
+    for i, sec in before.items():
+        assert app.sections[i] is sec
+
+
+@pytest.mark.parametrize("cols", [48, 80, 132])
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_message_audience_tab_fits_widths(db, monkeypatch, cols, lang):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        _raw_message(conn, "usr00003", "external:telegram", "session", "sess-1", "ui ux 관련해서 tui를 대상자마다 구분해서 볼 수 있게")
+        _raw_message(conn, "out00003", "sess-1", "channel", "telegram", "TUI 대상자별 보기 설계 문서 완료")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.handle(9, 22)
+    screen = FakeScreen(22, cols)  # addstr 가 폭을 넘으면 assert
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert "ui ux" in body and "⇢" in body and "⇠" in body
+
+
+# ---------- 메시지 계보 화면 (설계 3·4절) ----------
+
+def _lineage_data(conn, now):
+    _raw_message(conn, "req00009", "external:telegram", "session", "sess-1", "tui 대상자별로 보고 싶음", now - 30)
+    conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, forwarded, status, "
+                 "message_id, received_at) VALUES ('telegram', 'x9', 't', 'u', 'tui 대상자별로 보고 싶음', 0, 'routed', "
+                 "'req00009', ?)", (now - 30,))
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, state, created_at, expires_at) "
+                 "VALUES ('hof00009', 'handoff', 'sess-1', 'session', 'sess-2', '설계 부탁', '[\"#req00009\"]', "
+                 "'accepted', ?, ?)", (now - 20, now + 3600))
+    conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, reply_to, state, created_at, expires_at) "
+                 "VALUES ('rep00009', 'reply', 'sess-2', 'session', 'sess-1', '문서 완료', 'hof00009', 'open', ?, ?)",
+                 (now - 10, now + 3600))
+
+
+def _open_messages_tab(app):
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    app.on_tabs = False
+
+
+def test_t_opens_lineage_and_enter_follows_nodes(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "lineage" and app.detail[3] == "rep00009"
+    lines = app.detail[1]
+    body = text(lines)
+    assert "tui 대상자별로" in body and "설계 부탁" in body and "문서 완료" in body
+    marked = next(line for line in lines if isinstance(line, top.Item) and line.ref == "rep00009")
+    assert "▶" in marked.text
+    app.dcursor = next(i for i, line in enumerate(lines) if isinstance(line, top.Item) and line.ref == "hof00009")
+    app.handle(10, 22)
+    assert app.detail[2] == "message" and app.detail[3] == "hof00009"
+    app.handle(27, 22)
+    assert app.detail[2] == "lineage"
+    app.handle(27, 22)
+    assert app.detail is None
+
+
+def test_t_from_message_detail_and_refs_are_selectable(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("message", "hof00009")
+    ref_line = next(i for i, line in enumerate(app.detail[1])
+                    if isinstance(line, top.Item) and line.kind == "message" and line.ref == "req00009")
+    app.dcursor = ref_line
+    app.handle(10, 22)
+    assert app.detail[2] == "message" and app.detail[3] == "req00009"
+    app.handle(27, 22)
+    assert top.t("t 계보") in app.keys_hint()
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "lineage" and app.detail[3] == "hof00009"
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_lineage_screen_fits_widths(db, monkeypatch, lang, cols):
+    conn, _ = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("lineage", "rep00009")
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    body = "\n".join(screen.line(y) for y in range(22))
+    assert "→" in body  # 좁아도 '누가 → 누구에게' 는 보임
+
+
+def test_wide_messages_tab_shows_lineage_preview(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
+    wide = FakeScreen(30, 140)
+    app.draw(wide)
+    preview = top.t("계보 미리보기")
+    assert any(preview in wide.line(y) for y in range(30))
+    assert any("tui 대상자별로" in wide.line(y) for y in range(30))  # 출처(사용자 원문)는 미리보기에만
+    narrow = FakeScreen(30, 80)
+    app.draw(narrow)
+    assert not any(preview in narrow.line(y) for y in range(30))
+
+
+# ---------- 이벤트·메모 대상자와 계보 (설계 8절) ----------
+
+EVENT_CASES = [
+    ("user_run", "listen", {"id": "r1"}, "user"),
+    ("user_run", "cli", {"id": "r1"}, "agent"),
+    ("user_run", "cli", {"id": "r1", "approved_by": "telegram:7"}, "user"),
+    ("operation_request", "cli", {"id": "o1"}, "agent"),
+    ("operation_request", "listen", {"id": "o1", "decided_by": "telegram:7"}, "user"),
+    ("approval_batch", "listen", {"batch": "b"}, "user"),
+    ("pr_merged", "sync", None, "change"),
+    ("jira_status_changed", "sync", None, "change"),
+    ("worktree_gc", "gc", None, "change"),
+    ("sync_note", "sync", None, "system"),
+    ("operation_request", "cli", "{broken", "agent"),
+]
+
+
+@pytest.mark.parametrize(("kind", "source", "payload", "expected"), EVENT_CASES)
+def test_event_audience_classes(kind, source, payload, expected):
+    raw = payload if isinstance(payload, str) or payload is None else json.dumps(payload)
+    assert top.event_audience(kind, source, raw) == expected
+
+
+def test_event_audience_sql_matches_python(db):
+    conn, _ = db
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        for i, (kind, source, payload, _) in enumerate(EVENT_CASES):
+            raw = payload if isinstance(payload, str) or payload is None else json.dumps(payload)
+            conn.execute("INSERT INTO event_log (id, ts, kind, summary, payload, source) VALUES (?, ?, ?, 's', ?, ?)",
+                         (i + 1, 100 + i, kind, raw, source))
+    for name in ("user", "agent", "change", "system"):
+        got = {r[0] for r in conn.execute(f"SELECT id FROM event_log WHERE {top.event_audience_sql(name)}")}
+        assert got == {i + 1 for i, case in enumerate(EVENT_CASES) if case[3] == name}, name
+
+
+MEMO_CASES = [  # (author, kind, from channel, for_user, expected) — 승인은 메모 탭이 아니라 승인 탭
+    (None, "note", False, False, "user"),            # 사람이 직접 남김
+    ("sess-1", "note", True, False, "user"),         # 채널 글이 메모로 감
+    ("sess-1", "note", False, True, "user"),         # 에이전트가 대화를 보고 사용자를 위해 남김
+    ("sess-1", "note", False, False, "agent"),
+    ("sess-1", "pending", False, False, "agent"),
+    ("sess-1", "approved", False, False, "approval"),
+]
+
+
+def _memo_filter_to(app, name):
+    """메모 탭 f 를 눌러 상태 거르기를 name 으로 (한 바퀴 안에 없으면 실패)."""
+    for _ in range(len(top.MEMO_FILTERS)):
+        if app.memo_filter == name:
+            return
+        app.handle(ord("f"), 22)
+    assert app.memo_filter == name
+
+
+def _memos(conn):
+    conn.execute("DELETE FROM memo")
+    for i, (author, kind, channel, for_user, _) in enumerate(MEMO_CASES):
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind, for_user) VALUES (?, ?, ?, ?, ?, ?)",
+                     (i + 1, f"memo {i + 1}", author, 100 + i, kind, int(for_user)))
+        if channel:
+            conn.execute("INSERT INTO inbound (channel, external_id, thread_ref, author_id, text, status, memo_id, "
+                         "received_at) VALUES ('telegram', ?, 't', 'u', 'x', 'memo', ?, 0)", (f"m{i}", i + 1))
+
+
+def test_memo_audience_tab_is_independent_of_state_filter(db):
+    conn, _ = db
+    with conn:
+        _memos(conn)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.on_tabs = False
+
+    def shown():
+        return {int(it.ref) for it in app.sections[app.active].items if it.kind == "memo"}
+
+    assert shown() == {1, 2, 3, 4, 5}  # 승인(6)은 승인 탭으로
+    app.handle(9, 22)
+    assert app.audience == "user" and shown() == {1, 2, 3}
+    app.handle(9, 22)
+    assert shown() == {4, 5}
+    app.handle(ord("f"), 22)  # 상태 거르기는 따로 돔
+    assert app.memo_filter == "done" and app.audience == "agent"
+    _memo_filter_to(app, "open")
+    app.handle(9, 22)
+    assert app.audience == "all" and shown() == {1, 2, 3, 4, 5}
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint()
+
+
+def _approvals(conn, source, now):
+    """열린 허락(6) · 만료된 허락(7) · 끝난 허락(8) · 머리표만 있는 옛 허락(9)."""
+    _memos(conn)
+    conn.execute("UPDATE memo SET source = ?, created_at = ?, until_at = ?, body = '배포까지 머지 허락' WHERE id = 6",
+                 (source, now - 30, now + 3600))
+    conn.execute("INSERT INTO memo (id, body, author, created_at, kind, source, until_at) VALUES "
+                 "(7, '지난 허락', 'sess-1', ?, 'approved', 'oldmsg', ?)", (now - 100, now - 50))
+    conn.execute("INSERT INTO memo (id, body, author, created_at, kind, source, until_at, done_at) VALUES "
+                 "(8, '끝난 허락', 'sess-1', ?, 'approved', 'msg8', ?, ?)", (now - 300, now + 3600, now - 200))
+    conn.execute("INSERT INTO memo (id, body, created_at) VALUES (9, '[승인] 머리표만 있는 옛 허락', ?)", (now - 400,))
+
+
+def test_approvals_flow_with_events_not_as_a_tab(db):
+    """승인은 옆 탭이 아니라 이벤트 흐름에: 허락이 생김·만료·끝남이 한 줄씩, 위 탭 '사용자' 에도 (에이전트엔 없음)."""
+    conn, source = db
+    now = time.time()
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        _approvals(conn, source, now)
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES "
+                     "(?, 'operation_request', 'operation #op1 requested', '{}', 'cli')", (now - 60,))
+    app = top.App("/r", 5)
+    app.reload()
+    assert not any(s.meta.get("approvals") for s in app.sections)
+    assert app.sections[-1].title == top.t("설정") and len(app.sections) == 7
+
+    def stream():
+        return [" ".join(c for c, _ in it.cells) for it in app.stream.items if it.cells]
+
+    lines = stream()
+    created = next(i for i, x in enumerate(lines) if "✓ " + top.t("허락") in x and "배포까지 머지 허락" in x)
+    request = next(i for i, x in enumerate(lines) if "operation #op1" in x)
+    assert created < request  # 시간순 (최근 것 먼저)
+    assert any("⌛ " + top.t("만료") in x and "지난 허락" in x for x in lines)
+    assert any("■ " + top.t("끝남") in x and "끝난 허락" in x for x in lines)
+    assert any("✓ " + top.t("허락") in x and "끝난 허락" in x for x in lines)  # 끝나도 생긴 줄은 남음
+    assert any("머리표만 있는 옛 허락" in x for x in lines)
+    app.handle(9, 22)
+    assert app.audience == "user" and any("배포까지 머지 허락" in x for x in stream())
+    assert not any("operation #op1" in x for x in stream())
+    app.handle(9, 22)
+    assert app.audience == "agent" and not any(top.t("허락") in x for x in stream())
+
+
+def test_live_approvals_counted_in_summary_and_listed_under_memo_filter(db):
+    """요약 줄에 살아 있는 허락·만료 개수, 목록은 메모 탭 f 의 '승인' 에서 (메모 탭 기본 목록엔 승인 없음)."""
+    from stoner import memo
+
+    conn, source = db
+    now = time.time()
+    with conn:
+        _approvals(conn, source, now)
+    app = top.App("/r", 5)
+    app.reload()
+    meta = app.sections[0].meta
+    assert meta["grants"] == 2 and meta["grants_expired"] == 1  # 열린 6·옛 9, 만료 7
+    screen = FakeScreen(24, 200)
+    app.draw(screen)
+    assert "✓ " + top.t("허락") + " 2" in screen.line(1) and "⌛ " + top.t("만료") + " 1" in screen.line(1)
+    memos_i = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    app.active, app.on_tabs = memos_i, False
+
+    def shown():
+        return {it.ref: it for it in app.sections[memos_i].items if it.kind == "memo"}
+
+    assert set(shown()) == {"1", "2", "3", "4", "5"}
+    _memo_filter_to(app, "approved")
+    rows = shown()
+    assert set(rows) == {"6", "7", "8", "9"} and top.t("승인") in app.sections[memos_i].title
+    assert not any(it.kind == "memo_new" for it in app.sections[memos_i].items)  # 승인은 여기서 새로 안 남김
+    screen = FakeScreen(24, 200)
+    app.draw(screen)
+    assert any(top.t("승인은 모두 사용자 허락이라 위 탭이 걸리지 않음") in screen.line(y) for y in range(24))
+    hint = app.keys_hint()
+    assert top.t("Tab 대상(전체·사용자·에이전트)") not in hint and top.t("n 새 메모") not in hint
+    assert top.t("t 계보") in hint and top.t("x 끝냄·되돌림") in hint
+    assert f"#{source}" in rows["6"].text and "만료" in rows["7"].text and "완료" in rows["8"].text
+    app.handle(9, 22)  # 승인은 모두 사용자 허락이라 위 대상자 탭이 안 걸림
+    assert set(shown()) == set(rows)
+    app.cursor[memos_i] = next(i for i, it in enumerate(app.sections[memos_i].items) if it.ref == "6")
+    app.handle(ord("t"), 22)
+    assert app.detail[2:] == ("memo_lineage", "6")
+    app.handle(27, 22)
+    app.handle(ord("x"), 22)
+    assert memo.get(conn, 6).done_at is not None and app.sections[0].meta["grants"] == 1
+
+
+def test_t_on_event_and_memo_opens_lineage(db):
+    conn, mid = db
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        conn.execute("INSERT INTO operation_request (id, kind, requester, canonical_subject, destination, payload_digest, "
+                     "created_at, expires_at, state, source_message) VALUES ('op1', 'attachment', 'sess-1', '/x', "
+                     "'telegram:1', 'd', 1, 2, 'done', ?)", (mid,))
+        conn.execute("INSERT INTO event_log (id, ts, kind, summary, payload, source) VALUES "
+                     "(1, ?, 'operation_request', 'operation #op1 requested', '{\"id\": \"op1\"}', 'cli')", (time.time(),))
+        conn.execute("INSERT INTO memo (id, body, author, created_at, kind, source) VALUES (9, '승인 메모', 'sess-1', ?, "
+                     "'approved', ?)", (time.time(), mid))
+    app = top.App("/r", 5)
+    app.reload()
+    app.on_tabs = False
+    app.open_detail("event", "1")  # 이벤트는 흐름 창(선택 안 됨)이라 상세에서 t
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "event_lineage" and app.detail[3] == "1"
+    lines = app.detail[1]
+    assert any(isinstance(line, top.Item) and line.kind == "message" and line.ref == mid for line in lines)
+    marked = next(line for line in lines if isinstance(line, top.Item) and line.kind == "event" and line.ref == "1")
+    assert "▶" in marked.text
+    app.dcursor = lines.index(marked)
+    app.handle(10, 22)
+    assert app.detail[2:] == ("event", "1")
+    app.handle(27, 22)
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.ref == mid)
+    app.handle(10, 22)
+    assert app.detail[2:] == ("message", mid)
+    app.detail = None
+    app.history = []
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    _memo_filter_to(app, "approved")  # 승인 메모는 메모 탭 f 의 '승인'
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "9")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "memo_lineage" and app.detail[3] == "9"
+    assert any(isinstance(line, top.Item) and line.kind == "message" and line.ref == mid for line in app.detail[1])
+    app.handle(27, 22)
+    app.open_detail("memo", "9")
+    app.handle(ord("t"), 22)
+    assert app.detail[2] == "memo_lineage"
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_event_and_memo_audience_views_fit_widths(db, monkeypatch, lang, cols):
+    conn, mid = db
+    monkeypatch.setenv("STONER_LANG", lang)
+    with conn:
+        _memos(conn)
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES "
+                     "(?, 'user_run', 'run #r1 approved by telegram:7', '{\"id\": \"r1\", \"approved_by\": \"telegram:7\"}', "
+                     "'listen')", (time.time(),))
+    app = top.App("/r", 5)
+    app.reload()
+    app.on_tabs = False
+    app.handle(9, 22)  # 위 가로 탭 → 사용자
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("memos"))
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    assert "memo 1" in "\n".join(screen.line(y) for y in range(22))
+    app.handle(ord("t"), 22)
+    app.draw(screen)
+    app.detail, app.history = None, []
+    app.active = 1  # 이벤트 흐름: 넓으면 할 일 옆, 좁으면 안 그림 (어느 폭에서도 화면을 넘지 않음)
+    for w in (cols, cols + 100):
+        screen = FakeScreen(22, w)
+        app.draw(screen)
+        assert ("run #r1" in "\n".join(screen.line(y) for y in range(22))) == (w > cols)
+
+
+# ---------- 위 가로 탭(전체·사용자·에이전트) × 옆 탭(메시지·이벤트·메모), 계보는 누가 누구에게 ----------
+
+def _audience_tab_data(conn, now):
+    conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'sess-1', ?)", (now,))
+    conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, title) "
+                 "VALUES ('sess-2', 'claude', ?, ?, 'TUI 설계 작업')", (now, now))
+    _lineage_data(conn, now)
+    _raw_message(conn, "agt00001", "sess-1", "session", "sess-2", "세션끼리 말", now - 5)
+
+
+def test_top_tabs_are_global_audience_and_tab_key_cycles_them(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+        _memos(conn)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+
+    def refs(meta, kind):
+        sec = next(s for s in app.sections if s.meta.get(meta))
+        return {it.ref for it in sec.items if it.kind == kind}
+
+    assert app.audience == "all"
+    assert {"req00009", "agt00001"} <= refs("messages", "message")
+    seen = []
+    for _ in range(3):
+        app.handle(9, 22)  # Tab: 전체 → 사용자 → 에이전트 → 전체
+        seen.append(app.audience)
+        if app.audience == "user":
+            assert "req00009" in refs("messages", "message") and "agt00001" not in refs("messages", "message")
+            assert refs("memos", "memo") == {"1", "2", "3"}  # 같은 위 탭이 메모에도
+        if app.audience == "agent":
+            assert "agt00001" in refs("messages", "message") and "req00009" not in refs("messages", "message")
+            assert refs("memos", "memo") == {"4", "5"}
+    assert seen == ["user", "agent", "all"]
+    app.handle(curses.KEY_BTAB, 22)  # Shift-Tab 은 거꾸로
+    assert app.audience == "agent"
+    assert app.sections[app.active].meta.get("messages")  # 옆 탭은 그대로
+    # 옆 탭 이름에는 대상자를 붙이지 않음 (위 탭이 보여 줌)
+    assert not any(top.t("사용자") in s.tab or top.t("에이전트") in s.tab for s in app.sections[1:])
+
+
+def test_brackets_move_side_tabs(db):
+    app = top.App("/r", 5)
+    app.reload()
+    start = app.active
+    app.handle(ord("]"), 22)
+    assert app.active == start % (len(app.sections) - 1) + 1
+    app.handle(ord("["), 22)
+    assert app.active == start
+    app.handle(ord("["), 22)
+    assert app.active == len(app.sections) - 1  # 처음에서 [ 는 마지막으로
+    assert app.audience == "all"
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+@pytest.mark.parametrize("cols", [48, 80, 132])
+def test_top_tab_bar_is_drawn_and_marks_active(db, monkeypatch, lang, cols):
+    monkeypatch.setenv("STONER_LANG", lang)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.handle(9, 22)
+    screen = FakeScreen(22, cols)
+    app.draw(screen)
+    bar = next(screen.line(y) for y in range(22) if top.t("전체") in screen.line(y) and top.t("에이전트") in screen.line(y))
+    assert top.t("사용자") in bar
+    assert top.t("Tab 대상(전체·사용자·에이전트)") in app.keys_hint() or cols < 80
+
+
+def test_party_names_use_roles_titles_and_channels(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+    names = top.party_names(conn)
+    assert top.party("sess-1", names) == "dispatcher"
+    assert top.party("sess-2", names) == "TUI 설계 작업"
+    assert top.party("external:telegram", names) == top.t("사용자") + " (telegram)"
+    assert top.party("user", names) == top.t("사용자")
+    assert top.party("telegram", names, "channel") == top.t("사용자") + " (telegram)"
+    assert top.party("dispatcher", names, "role") == "dispatcher"
+    assert top.party("abcdef1234567890", names) == "abcdef12"  # 모르는 세션은 앞 8자
+
+
+def test_lineage_shows_who_to_whom_and_message_not_ids(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _audience_tab_data(conn, now)
+    title, lines = top.lineage_lines(conn, "rep00009")
+    body = text(lines)
+    assert top.t("사용자") + "→dispatcher" in body
+    assert "dispatcher→TUI 설계 작업" in body and "TUI 설계 작업→dispatcher" in body
+    assert "설계 부탁" in body and "문서 완료" in body
+    assert "#hof00009" not in body and "#rep00009" not in body and "#req00009" not in body
+    assert "#" not in title
+    # 줄은 여전히 그 메시지를 가리켜 Enter 로 열림
+    assert {line.ref for line in lines if isinstance(line, top.Item) and line.kind == "message"} >= {
+        "req00009", "hof00009", "rep00009"}
+    items = {it.ref: it.text for it in top.message_items(conn, now, 50)}
+    assert "TUI 설계 작업 → dispatcher" in items["rep00009"]
+
+
+def test_lineage_lines_are_compact_and_leave_room_for_the_message(db):
+    """계보 줄은 '누가→누구 메시지' 만: 간선은 글자 하나(맨 위 범례), 따옴표·시각·종류 없음, 메시지는 화면 끝까지."""
+    conn, _ = db
+    now = time.time()
+    long_body = "긴 답장 " + "가나다라마바사 " * 12 + "끝부분"
+    with conn:
+        _audience_tab_data(conn, now)
+        conn.execute("UPDATE message SET body = ? WHERE id = 'rep00009'", (long_body,))
+    _, lines = top.lineage_lines(conn, "rep00009")
+    rows = {line.ref: line.text for line in lines if isinstance(line, top.Item) and line.kind == "message"}
+    root = rows["req00009"]
+    assert root.startswith(top.t("사용자") + "→dispatcher tui 대상자별로")  # 뿌리 줄은 가지 그림 없이 바로
+    assert rows["hof00009"].endswith("↳ dispatcher→TUI 설계 작업 설계 부탁")
+    assert rows["rep00009"].endswith("↩ ▶TUI 설계 작업→dispatcher " + " ".join(long_body.split()))  # 40자에서 안 자름
+    for line_text in rows.values():
+        assert '"' not in line_text and ":" not in line_text and "handoff" not in line_text
+    # 채널 원문이 뿌리 메시지와 같은 말이면 출처 줄을 따로 두지 않음 (같은 말을 두 번 보이지 않음)
+    assert text(lines).count("tui 대상자별로") == 1
+    legend = lines[0]
+    assert isinstance(legend, str) and "↳" + top.t("근거") in legend and "↩" + top.t("답") in legend
+    assert "┄" not in legend  # 트리에 없는 간선은 범례에도 없음
+    # 누가→누구는 색 칸으로 메시지와 갈림
+    hof = next(line for line in lines if isinstance(line, top.Item) and line.ref == "hof00009")
+    assert ("dispatcher→TUI 설계 작업", "accent") in hof.cells and ("설계 부탁", "") in hof.cells
+    # 계보를 열면 커서는 범례가 아니라 처음 연 노드(▶) 줄
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.open_detail("lineage", "rep00009")
+    assert "▶" in app.detail[1][app.dcursor].text and app.detail[1][app.dcursor].ref == "rep00009"
+
+
+def test_lineage_keeps_terminal_origin_line(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO terminal_prompt (id, session_id, text, at) VALUES ('tp000001', 'sess-1', '이거 해 줘', ?)",
+                     (now - 40,))
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, state, created_at, expires_at) "
+                     "VALUES ('hof00010', 'handoff', 'sess-1', 'session', 'sess-2', '부탁', '[\"#tp000001\"]', 'open', ?, ?)",
+                     (now - 30, now + 3600))
+    _, lines = top.lineage_lines(conn, "hof00010")
+    assert any(top.t("사용자 터미널") in str(getattr(line, "text", line)) and "이거 해 줘" in str(getattr(line, "text", line))
+               for line in lines)
+
+
+# ---------- 넷째 리뷰: 미리보기 안에서 고르기 · 이벤트 흐름 · 할 일 회신 줄 ----------
+
+def test_right_on_a_message_walks_the_lineage_preview_then_opens_details(db):
+    """→ 는 계보 미리보기로 들어가고(↑↓ 로 노드 고름), 한 번 더 → 면 그 메시지 상세. 상세에서 다른 메시지로 갔다가
+    Esc 로 돌아오면 미리보기 그 줄. 좁아서 미리보기가 없으면 → 는 전처럼 바로 상세."""
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    app.cursor[app.active] = next(i for i, it in enumerate(app.sections[app.active].items) if it.ref == "rep00009")
+    app.draw(FakeScreen(30, 80))
+    app.handle(curses.KEY_RIGHT, 30)
+    assert app.detail[2:] == ("message", "rep00009")
+    app.handle(27, 30)
+    wide = FakeScreen(30, 200)
+    app.draw(wide)
+    assert top.t("→ 계보 미리보기") in app.keys_hint()
+    app.handle(curses.KEY_RIGHT, 30)
+    assert app.detail is None and app.pfocus and app.preview_item().ref == "rep00009"  # ▶ 줄에서 시작
+    assert top.t("← 목록으로") in app.keys_hint()
+    app.handle(curses.KEY_UP, 30)
+    assert app.preview_item().ref == "hof00009"
+    app.handle(curses.KEY_UP, 30)
+    app.handle(curses.KEY_UP, 30)
+    assert app.preview_item().ref == "req00009"  # 맨 위에서 멈춤
+    app.draw(FakeScreen(9, 200))  # 낮은 화면에서도 고른 줄까지 그림
+    app.handle(curses.KEY_DOWN, 30)
+    app.handle(curses.KEY_RIGHT, 30)
+    assert app.detail[2:] == ("message", "hof00009")
+    app.handle(ord("t"), 30)
+    app.dcursor = next(i for i, line in enumerate(app.detail[1]) if isinstance(line, top.Item) and line.ref == "rep00009")
+    app.handle(10, 30)
+    assert app.detail[2:] == ("message", "rep00009")
+    app.handle(27, 30)
+    app.handle(27, 30)
+    app.handle(27, 30)
+    assert app.detail is None and app.pfocus and app.preview_item().ref == "hof00009"
+    app.draw(wide)
+    app.handle(curses.KEY_LEFT, 30)
+    assert not app.pfocus and app.selected().ref == "rep00009"
+    app.handle(curses.KEY_RIGHT, 30)
+    assert app.pfocus
+    app.handle(9, 30)  # 위 탭을 바꾸면 목록으로
+    assert not app.pfocus
+
+
+def test_home_end_and_page_keys_stay_inside_the_lineage_preview(db):
+    """미리보기에 들어가 있으면 Home·End·PgUp·PgDn(Ctrl+U·D, <·>)도 계보 줄 안에서만 움직임 (목록·다른 탭으로 안 샘)."""
+    conn, _ = db
+    now = time.time()
+    with conn:
+        _lineage_data(conn, now)
+    app = top.App("/r", 5)
+    _open_messages_tab(app)
+    tab = app.active
+    start = next(i for i, it in enumerate(app.sections[tab].items) if it.ref == "rep00009")
+    app.cursor[tab] = start
+    app.draw(FakeScreen(30, 200))
+    app.handle(curses.KEY_RIGHT, 30)
+    lines = app.ensure_preview()
+    picks = [i for i, line in enumerate(lines) if app._pickable(line)]
+    assert len(picks) >= 3
+
+    def stays():
+        assert app.pfocus and app.detail is None and app.active == tab and app.cursor[tab] == start
+
+    for home, end in ((curses.KEY_HOME, curses.KEY_END), (ord("<"), ord(">"))):
+        app.handle(home, 30)
+        stays()
+        assert app.pcursor == picks[0]
+        app.handle(end, 30)
+        stays()
+        assert app.pcursor == picks[-1]
+    app.handle(curses.KEY_NPAGE, 30)  # 끝에서 PgDn: 그대로
+    stays()
+    assert app.pcursor == picks[-1]
+    for up in (curses.KEY_PPAGE, 21):  # PgUp·Ctrl+U: 위로, 처음에서 멈춤
+        app.handle(curses.KEY_END, 30)
+        app.handle(up, 30)
+        stays()
+        assert app.pcursor in picks and app.pcursor < picks[-1]
+        for _ in range(len(lines)):
+            app.handle(up, 30)
+        stays()
+        assert app.pcursor == picks[0]
+    app.handle(4, 30)  # Ctrl+D: 아래로
+    stays()
+    assert app.pcursor in picks and app.pcursor > picks[0]
+    hint = app.keys_hint()
+    assert top.t("Home/End 처음/끝") in hint and top.t("PgUp/PgDn 한 화면") in hint
+
+
+def test_events_flow_beside_tasks_sessions_and_work_not_as_a_tab(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        conn.execute("DELETE FROM event_log")
+        conn.execute("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, 'pr_merged', 'PR 머지됨', 'sync')",
+                     (now - 60,))
+        conn.execute("INSERT INTO event_log (ts, kind, summary, payload, source) VALUES "
+                     "(?, 'user_run', 'run 승인됨', '{\"id\": \"r1\"}', 'listen')", (now,))
+    app = top.App("/r", 5)
+    app.reload()
+    app.on_tabs = False
+    assert not any(s.meta.get("events") for s in app.sections)
+    assert [it.text.split()[-2:] for it in app.stream.items][0] == ["run", "승인됨"]  # 시간순 (변경이 먼저 오지 않음)
+
+    def body(screen):
+        app.draw(screen)
+        return "\n".join(screen.line(y) for y in range(screen.size[0]))
+
+    for key in ("board", "sessions", "work"):
+        app.active = next(i for i, s in enumerate(app.sections) if s.meta.get(key))
+        shown = body(FakeScreen(30, 200))
+        assert top.t("이벤트") in shown and "run 승인됨" in shown and "PR 머지됨" in shown, key
+    app.active = next(i for i, s in enumerate(app.sections) if s.meta.get("messages"))
+    assert "PR 머지됨" not in body(FakeScreen(30, 200))
+    app.active = 1
+    assert "PR 머지됨" not in body(FakeScreen(30, 100))  # 좁으면 목록에 자리를 줌
+    app.handle(9, 30)  # 위 탭 사용자: 흐름도 따라감
+    shown = body(FakeScreen(30, 200))
+    assert "run 승인됨" in shown and "PR 머지됨" not in shown
+
+
+def test_task_reply_and_next_hang_under_their_task(db):
+    conn, _ = db
+    now = time.time()
+    with conn:
+        a = top.tasks.add(conn, "할 일표", now - 300, owner="sess-1", next_step="설계안 회신")
+        b = top.tasks.add(conn, "조용한 일", now - 200, owner="sess-1")
+    app = top.App("/r", 5)
+    app.reload()
+    items = {it.ref: it for it in app.sections[1].items}
+    assert items[str(a)].sub == top.tasks.t("다음: {text}", text="설계안 회신")
+    assert not any("설계안 회신" in c for c, _ in items[str(a)].cells) and not items[str(b)].sub
+    screen = FakeScreen(20, 120)
+    app.draw(screen)
+    row = next(y for y in range(20) if "할 일표" in screen.line(y))
+    title_x = next(x for (y, x), s in screen.cells.items() if y == row and "할 일표" in s)
+    sub_x = next(x for (y, x), s in screen.cells.items() if y == row + 1 and s.startswith("└"))
+    assert sub_x == title_x and "설계안 회신" in screen.line(row + 1)
+    other = next(y for y in range(20) if "조용한 일" in screen.line(y))
+    assert "└" not in screen.line(other + 1)
+    with conn:
+        for i in range(12):
+            top.tasks.add(conn, f"일 {i:02d}", now - 100 + i, owner="sess-1", next_step=f"다음 {i}")
+    app.reload()
+    app.active, app.on_tabs = 1, False
+    app.cursor[1] = len(app.sections[1].items) - 1
+    small = FakeScreen(14, 120)
+    app.draw(small)
+    last_title = app.sections[1].items[-1].cells[2][0]
+    assert any(last_title in small.line(y) for y in range(14))  # 두 줄짜리 항목이어도 고른 줄이 보임
+    assert top.tasks.t("다음: {text}", text="설계안 회신") in top.render_text(top.frame(conn, now, "/r"))

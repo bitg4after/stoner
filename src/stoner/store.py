@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS message (
     state_ack_at    REAL
 );
 CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
+-- top 메시지 목록(최근 순)·계보 근거·경유 창(created_at 범위)·계보 답장 가지(reply_to, 종류 무관)
+CREATE INDEX IF NOT EXISTS idx_message_created ON message(created_at);
+CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply_to IS NOT NULL;
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
@@ -119,6 +122,7 @@ CREATE TABLE IF NOT EXISTS event_log (
     source          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_log_unit ON event_log(work_unit_id, ts);
+CREATE INDEX IF NOT EXISTS idx_event_log_ts ON event_log(ts);  -- top 이벤트 탭 (최근 순)
 -- 커밋 메시지에서 본 키를 Jira 에 확인한 결과 (tickets.verify). found=0 은 티켓이 아닌 글자(UTF-8 등)
 CREATE TABLE IF NOT EXISTS ticket_check (
     key             TEXT PRIMARY KEY,
@@ -135,7 +139,8 @@ CREATE TABLE IF NOT EXISTS memo (
     done_at         REAL
     -- 마이그레이션으로 붙는 칸: kind(approved|pending|done|note, 없으면 본문 머리표로 봄), source(근거 메시지 ID),
     -- until_at(이때까지 유효, 지나면 만료), changed_at(마지막으로 고친 때: 승인 메모를 고칠 근거는 이보다 뒤의 사용자 메시지),
-    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL), origin_hash(그때 본문 해시)
+    -- origin(사람이 직접 남긴 경로 top|terminal|channel, 세션·MCP·옛 메모는 NULL), origin_hash(그때 본문 해시),
+    -- for_user(1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 — top 의 사용자 메모)
 );
 -- 사용자 메모 ↔ macOS 미리알림 (reminders.py, 기본 꺼짐). 메모 하나에 미리알림 하나. reminders 모듈 밖에서는 안 읽음
 CREATE TABLE IF NOT EXISTS reminder_link (
@@ -239,6 +244,8 @@ CREATE TABLE IF NOT EXISTS inbound (
     PRIMARY KEY (channel, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound(message_id);
+-- 계보의 채널 답장 가지 (stoner 가 보낸 글 outbound.external_id ← 사용자가 채널에서 단 답장)
+CREATE INDEX IF NOT EXISTS idx_inbound_reply_ext ON inbound(channel, reply_to_ext) WHERE reply_to_ext IS NOT NULL;
 -- 채널로 보낸 stoner 메시지 (to channel:<채널>)
 CREATE TABLE IF NOT EXISTS outbound (
     message_id      TEXT PRIMARY KEY,
@@ -754,7 +761,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("memo", "origin_hash", "TEXT"), ("reminder_create", "list_name", "TEXT NOT NULL DEFAULT ''"),
               ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0"),
               # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
-              ("assignment", "verified_dispatcher_handoff_id", "TEXT")]
+              ("assignment", "verified_dispatcher_handoff_id", "TEXT"),
+              # 1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 (top 의 사용자 메모)
+              ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0")]
 # 이미 있는 표에 열을 더하면 CREATE TABLE 만 고쳐서는 기존 DB 에 안 생김 (IF NOT EXISTS) → 여기에도 꼭 넣을 것
 # 마이그레이션으로 생기는 열에 거는 인덱스는 열을 더한 뒤에 만듦 (SCHEMA 에 두면 옛 표에서 열이 없어 실패)
 POST_MIGRATION = "CREATE INDEX IF NOT EXISTS engine_receipt_session ON engine_receipt (session_id);"

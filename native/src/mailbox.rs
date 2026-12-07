@@ -82,7 +82,7 @@ pub fn pending_for(
         "SELECT id, kind, sender, to_type, to_value, ticket_key, subject, body, refs, priority, state, tags FROM message m \
          WHERE (expires_at IS NULL OR expires_at > ?) \
          AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) \
-         AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) ORDER BY created_at",
+         AND (? = 'claude' OR NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id = m.id)) ORDER BY created_at, m.rowid",
     )?;
     // mailbox.pending_for: 도구 제한 hook 이 없는 에이전트는 다른 사람의 요청 표시가 붙은 메시지를 받지 않음
     let rows = stmt.query_map(params![now, session_id, agent], |r| {

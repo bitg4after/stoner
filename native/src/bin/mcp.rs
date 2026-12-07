@@ -263,7 +263,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
     };
     let mut stmt = conn.prepare(
         "SELECT m.id, m.kind, m.sender, m.subject, m.body, m.state, m.refs, d.acked_at, m.tags \
-         FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? ORDER BY m.created_at DESC LIMIT ?",
+         FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? ORDER BY m.created_at DESC, m.rowid LIMIT ?",
     )?;
     type Row = (
         String,
@@ -368,11 +368,12 @@ struct Memo {
     unit: Option<String>,
     created_at: f64,
     done_at: Option<f64>,
-    /// memo.Memo.special: 종류·근거·기한이 있거나 머리표로 시작 → 줄 모양·검사가 달라서 Python 에 넘김
+    /// memo.Memo.special: 종류·근거·기한·사용자용 표시가 있거나 머리표로 시작 → 줄 모양·검사가 달라서 Python 에 넘김
     special: bool,
 }
 
-const MEMO_COLUMNS: &str = "id, body, work_unit_id, created_at, done_at, kind, source, until_at";
+const MEMO_COLUMNS: &str =
+    "id, body, work_unit_id, created_at, done_at, kind, source, until_at, for_user";
 
 /// memo._BODY_TAGS: 본문이 이걸로 시작하면 종류가 있는 메모 (approved 는 근거 확인이 필요) → Python
 const MEMO_TAGS: [&str; 8] = [
@@ -391,9 +392,9 @@ fn tagged(body: &str) -> bool {
     MEMO_TAGS.iter().any(|t| head.starts_with(t))
 }
 
-/// 종류·근거·기한·묶어 보기 인자가 있으면 Python (memo.add·edit 의 approved 근거 확인, memo.by_kind)
+/// 종류·근거·기한·사용자용·묶어 보기 인자가 있으면 Python (memo.add·edit 의 approved 근거 확인, memo.by_kind)
 fn kind_args(a: &Args) -> bool {
-    ["kind", "source", "until", "by_kind"]
+    ["kind", "source", "until", "for_user", "by_kind"]
         .iter()
         .any(|k| a.get(*k).is_some_and(|v| !v.is_null()))
 }
@@ -403,9 +404,11 @@ fn memo_row(r: &rusqlite::Row) -> rusqlite::Result<Memo> {
     let kind: Option<String> = r.get(5)?;
     let source: Option<String> = r.get(6)?;
     let until: Option<f64> = r.get(7)?;
+    let for_user: Option<i64> = r.get(8)?;
     let special = kind.is_some_and(|k| !k.is_empty())
         || source.is_some_and(|s| !s.is_empty())
         || until.is_some()
+        || for_user.is_some_and(|f| f != 0)
         || tagged(&body);
     Ok(Memo {
         id: r.get(0)?,

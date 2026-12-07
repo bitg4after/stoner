@@ -45,7 +45,7 @@ t = i18n.translator({
     "사용자가 미리 허락한 범위": "approved in advance by the user", "기다리는 일": "waiting work",
     "끝난 일": "finished work", "그 밖의 메모": "other memos", "열린 메모 없음": "no open memos",
     "열림": "open", "끝남 {ago}": "done {ago}", "남김 {ago}": "left {ago}", "종류 {kind}": "kind {kind}",
-    "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}",
+    "작업 {unit}": "work {unit}", "남긴 세션 {sid}": "session {sid}", "사용자용": "for the user",
     "⏳ 사용자 답 대기 메모 {n}건 (오래된 순)": "⏳ {n} pending memos waiting for the user (oldest first)",
     "질문 #{id} 답 없이 만료": "question #{id} expired unanswered", "질문 #{id}": "question #{id}",
     "  … 외 {n}건 → stoner memo --by-kind": "  … {n} more → stoner memo --by-kind",
@@ -99,6 +99,7 @@ class Memo:
     source: str | None = None
     until: float | None = None
     changed_at: float | None = None
+    for_user: bool = False  # 에이전트가 대화를 보고 사용자를 위해 남김 (top 의 사용자 메모)
 
     @property
     def kind(self) -> str:
@@ -109,11 +110,20 @@ class Memo:
 
     @property
     def special(self) -> bool:
-        """종류·근거·기한이 있거나 머리표로 시작 → 줄 모양이 일반 메모와 다름 (Rust MCP 는 이 경우 Python 에 넘김)."""
-        return bool(self.stored_kind or self.source or self.until is not None or body_kind(self.body))
+        """종류·근거·기한·사용자용 표시가 있거나 머리표로 시작 → 줄 모양이 일반 메모와 다름 (Rust MCP 는 이 경우 Python 에 넘김)."""
+        return bool(self.stored_kind or self.source or self.until is not None or self.for_user or body_kind(self.body))
 
 
-COLUMNS = "id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at"
+COLUMNS = ("id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at, "
+           "for_user")
+# 승인 메모 (종류 칸 approved, 종류 칸이 빈 옛 메모는 본문 머리표). top 이 승인 메모를 고를 때 씀.
+# Memo.kind 와 똑같이 판정: 앞 공백은 str.lstrip() 이 떼는 문자 전부(NBSP·전각 공백 포함), 머리표는 대소문자 구분
+# (LIKE 는 영문 대소문자를 무시해서 substr 비교)
+_LSTRIP_SQL = "ltrim(body, char({}))".format(", ".join(str(c) for c in range(0x3001) if chr(c).isspace()))
+APPROVED_SQL = ("(COALESCE(kind, '') = 'approved' OR (COALESCE(kind, '') = '' AND ("
+                + " OR ".join(f"substr({_LSTRIP_SQL}, 1, {len(tag)}) = '{tag}'"
+                              for tag, k in _BODY_TAGS.items() if k == "approved")
+                + ")))")
 # 사람이 직접 남긴 메모. author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔.
 # 근거는 **지금 본문**에 묶임 (human_ids): origin(top·terminal·channel) 을 붙인 때의 본문 해시(origin_hash)가 지금 본문과 같거나,
 # origin 이 없던 옛 채널 /memo 메모는 받은 원문(inbound.text)에 지금 본문이 그대로 있어야 함. 다른 경로(MCP·Rust MCP·세션)가
@@ -241,10 +251,12 @@ def _unit_for(conn, cwd: str | None) -> tuple[str | None, str | None]:
 
 def add(conn, body: str, now: float | None = None, author: str | None = None, ticket: str | None = None,
         cwd: str | None = None, kind: str | None = None, source: str | None = None,
-        until: float | None = None, by_user: bool = False, notify: bool = True, origin: str | None = None) -> int:
+        until: float | None = None, by_user: bool = False, notify: bool = True, origin: str | None = None,
+        for_user: bool = False) -> int:
     """kind·source 가 맞지 않으면 ValueError (approved 는 사용자 메시지 근거 필수, by_user 는 _checked 참고).
     origin: 사람이 직접 남긴 경로 (HUMAN_ORIGINS 중 하나, 아니면 저장 안 함). 부르는 쪽이 사람임을 확인한 때만 줌.
-    notify: 저장한 뒤 미리알림 연동이 켜져 있으면 별도 프로세스로 반영 (기다리지 않음, _notify)."""
+    notify: 저장한 뒤 미리알림 연동이 켜져 있으면 별도 프로세스로 반영 (기다리지 않음, _notify).
+    for_user: 에이전트가 대화를 보고 사용자를 위해 남기는 메모 (사용자가 나중에 볼 것 — top 의 사용자 메모)."""
     now = now or time.time()
     kind, source, until = _checked(conn, body, kind, source, until, now, by_user)
     unit, path = _unit_for(conn, cwd)
@@ -252,9 +264,9 @@ def add(conn, body: str, now: float | None = None, author: str | None = None, ti
     with conn:
         cur = conn.execute(
             "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at, kind, source, until_at, origin, "
-            "origin_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "origin_hash, for_user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (body.strip(), author, ticket or unit, path, now, kind, source, until, origin,
-             body_hash(body) if origin else None))
+             body_hash(body) if origin else None, int(bool(for_user))))
     if notify:
         _notify(conn, cur.lastrowid)
     return cur.lastrowid
@@ -273,8 +285,9 @@ def _notify(conn, memo_id: int) -> None:
 
 def find(conn, include_done: bool = False, unit: str | None = None, author: str | None = None,
          query: str | None = None, limit: int = 100, kind: str | None = None, *,
-         done_only: bool = False, literal_query: bool = False) -> list[Memo]:
-    where, params = [], []
+         done_only: bool = False, literal_query: bool = False, where_sql: str | None = None) -> list[Memo]:
+    """where_sql: 호출 쪽이 정한 고정 조건 (값을 넣지 않는 SQL 조각, 예: top 의 대상자 거르기). LIMIT 전에 걸림."""
+    where, params = ([where_sql] if where_sql else []), []
     if done_only:
         where.append("done_at IS NOT NULL")
     elif not include_done:
@@ -421,6 +434,8 @@ def line(m: Memo, now: float, root: str = "", more: bool = True) -> str:
     if m.stored_kind and not first.startswith(TAGS[m.kind]):
         first = f"{TAGS[m.kind]} {first}"
     notes = [more_lines(m)] if more and more_lines(m) else []
+    if m.for_user:
+        notes.append(t("사용자용"))
     if m.kind == "approved":
         notes.append(f"← #{m.source}" if m.source else t("근거 없음"))
     if m.until is not None:
@@ -441,6 +456,8 @@ def full(m: Memo, now: float, root: str = "", cols: int = 0) -> str:
             t("남김 {ago}", ago=report.ago(m.created_at, now)), t("종류 {kind}", kind=m.kind), t("작업 {unit}", unit=unit)]
     if m.author:
         head.append(t("남긴 세션 {sid}", sid=m.author[:8]))
+    if m.for_user:
+        head.append(t("사용자용"))
     if m.kind == "approved":
         head.append(f"← #{m.source}" if m.source else t("근거 없음"))
     if m.until is not None:

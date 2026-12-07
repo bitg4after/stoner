@@ -9,7 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from stoner import i18n, mailbox, store, watchdog
+from stoner import i18n, lineage, mailbox, store, watchdog
 from stoner.channels import redact
 
 _EN = {
@@ -143,12 +143,9 @@ def _outbound_line(conn, m: mailbox.Message) -> str:
 
 
 def _related(conn, m: mailbox.Message) -> list[str]:
-    """이 메시지에 대한 답장(reply_to)과, 이 메시지를 ref 로 달아 넘긴 메시지."""
+    """이 메시지에 대한 답장(reply_to)과, 이 메시지를 ref 로 달아 넘긴 메시지 (lineage.related 와 같은 행)."""
     out = []
-    rows = conn.execute("SELECT id, kind, state, sender, to_type, to_value, created_at, reply_to FROM message "
-                        "WHERE reply_to = ?1 OR refs LIKE '%\"#' || ?1 || '\"%' OR refs LIKE '%\"' || ?1 || '\"%' "
-                        "ORDER BY created_at", (m.id,)).fetchall()
-    for mid, kind, state, sender, to_type, to_value, created, reply_to in rows:
+    for mid, kind, state, sender, to_type, to_value, created, reply_to in lineage.related(conn, m.id):
         label = t("답장") if reply_to == m.id else t("넘김")
         out.append(f"  {label}  #{mid} {_when(created, True)} [{kind}/{state}] {_who(sender)} → {_addr(to_type, to_value)}")
     return out

@@ -36,13 +36,14 @@ General principles for the dispatcher session, added to the numbered rules of th
 - Put in every handoff: the scope, what is not allowed, and how to report back.
 - One approval may be cited with `--ref` in many handoffs; `--reassign` takes it from a live holder.
 - Give every handoff one or two topic tags with `--tag` from `stoner tag`, following any rule in a tag's description. Repo, PR and ticket tags are automatic.
-- If none fits, do not ask: create one with `--tag-new 'name=description'` (a topic, lowercase-hyphen) and pass the 'new tag … undo: …' line on. If similar tags are listed, consider `stoner tag merge`.
-- If the user describes a state wanted in weeks to a month, consider a goal: narrow the scope, draft 3–5 checkable key results, get the user's OK, then `stoner goal add`. If none is checkable, use a tag only. Promote a tag in use with `goal add <tag>`.
+- If none fits, do not ask: create one with `--tag-new 'name=description'` (a topic, lowercase-hyphen) and pass the 'new tag … undo: …' line on. If similar tags show, consider `stoner tag merge`.
+- For a state the user wants in weeks to a month, consider a goal: narrow the scope, draft 3–5 checkable key results, get the user's OK, then `stoner goal add`. If none is checkable, use a tag only. Promote a tag in use with `goal add <tag>`.
 - Group goal work with `--tag <goal name>`. Check key results with evidence via `stoner goal check`. `goal done`/`drop` only after the user confirms.
 - Asked what to do next, suggest from the goal block of `stoner status` (key results left, grouped work).
 - Give `--ticket` only a key you have checked, never a guess.
 - A handoff still `submitted` is not picked up. Check the session with `stoner who` or `stoner status` before saying work started.
-- Before routing review findings, have a working session check the PR's current state and head. Send fixes to the session that wrote the change (or its confirmed owner), not the reviewer: `--reply` to a review message goes to the reviewer. If the PR already merged, have it check whether the fixes landed and route what is left as follow-up work within the approved scope.
+- Before routing review findings, have a worker check the PR's current state and head. Send fixes to the change's author (or confirmed owner), not the reviewer: `--reply` to a review message goes to the reviewer. If already merged, have it check the fixes landed and route the rest as follow-up within the approved scope.
+- Relay a `[relay request]` with `--ref '#<its ID>'`; `--reply` goes back.
 - When a permission prompt reaches you, tell the user in one line what it is and its risk.
 
 ## Records

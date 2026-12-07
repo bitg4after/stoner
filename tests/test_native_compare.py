@@ -62,8 +62,9 @@ def dump(db: Path, tmp: Path) -> dict:
             "created_at, expires_at FROM message ORDER BY created_at, rowid")],
         "delivery": sorted((label.get(r[0], r[0]), r[1], r[2], r[3], t(r[4]), t(r[5])) for r in conn.execute(
             "SELECT message_id, session_id, adapter, status, delivered_at, acked_at FROM delivery")),
-        "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7])) for r in conn.execute(
-            "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at FROM memo ORDER BY id")],
+        "memo": [(r[0], r[1], r[2], r[3], r[4], t(r[5]), t(r[6]), t(r[7]), r[8]) for r in conn.execute(
+            "SELECT id, body, author, work_unit_id, worktree_path, created_at, done_at, changed_at, for_user FROM memo "
+            "ORDER BY id")],
         "guard": sorted(conn.execute("SELECT session_id, peer FROM session_guard")),
         # 보낸 쪽 확인 실패 기록 (MCP send 의 session 인자가 호출 세션과 다르면 Python·Rust 둘 다 같은 트랜잭션에 씀)
         "unverified": sorted(label.get(r[0], r[0]) for r in conn.execute(
@@ -301,6 +302,8 @@ def mcp_requests(s: Mcp, full: bool) -> list[tuple[str, str | None]]:
     go("memo add approved session msg", tool("memo", body="배포", kind="approved", source="aaaa0006"))
     go("memo add tagged", tool("memo", body="[PENDING] 머리표"))
     go("memo add kind null", tool("memo", body="null 종류", kind=None))
+    go("memo add for_user", tool("memo", body="사용자에게 남김", for_user=True))
+    go("memo add for_user false", tool("memo", body="자기 기록", for_user=False))
     go("memos with kinds", tool("memos"))
     go("memos by kind", tool("memos", by_kind=True))
     go("memos kind filter", tool("memos", kind="pending"))
