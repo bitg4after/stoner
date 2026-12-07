@@ -258,8 +258,8 @@ _EN = {
     "지문별로 묶은 최근 사건": "recent incidents grouped by fingerprint",
     "이 지문(앞부분 가능)을 해결 표시 — 다시 나면 재발로 보임": "mark this fingerprint (prefix ok) resolved — shown as recurred if it happens again",
     "단계별 시간과 최근 traceback 표시": "show stage timings and the latest traceback",
-    "소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)":
-        "pull the source and refresh (git pull --ff-only → reinstall if needed → re-check registration)",
+    "Homebrew 또는 Git으로 업데이트하고 등록 다시 확인":
+        "update via Homebrew or Git and refresh registrations",
     "hook·MCP·스킬·launchd 해제 + stoner 명령 제거. 데이터 폴더는 따로 물음":
         "remove hooks, MCP, skill and launchd entries plus the stoner command. Asks separately about the data folder",
     "묻지 않고 진행 (데이터 폴더도 지움, --keep-data 와 같이 쓰면 남김)":
@@ -1699,7 +1699,7 @@ def main() -> None:
     prac.add_argument("args", nargs=argparse.REMAINDER)
     tut = sub.add_parser("tutorial", help=t("에이전트(Claude·Codex)와 함께 설치부터 report·clean 까지 따라 해 보는 튜토리얼 세션"))
     tut.add_argument("agent", nargs="?", choices=["claude", "codex"], help=t("기본: 설치된 것 중 claude → codex"))
-    upd = sub.add_parser("update", help=t("소스를 받아 새로 고침 (git pull --ff-only → 필요하면 다시 설치 → 등록 다시 확인)"))
+    upd = sub.add_parser("update", help=t("Homebrew 또는 Git으로 업데이트하고 등록 다시 확인"))
     upd.add_argument("--check", action="store_true", help=t("받지 않고 새 버전이 있는지만 확인"))
     upd.add_argument("--quiet", action="store_true")
     upd.add_argument("--source", metavar="URL|PATH",

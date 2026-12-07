@@ -35,11 +35,15 @@ Setup registers agent hooks, MCP and skills and asks before applying Codex integ
 
 Homebrew uses Rust as a build dependency and compiles the hook, waiter, MCP server and worktree scanner from source during installation and upgrades. The Stoner build took about 30 seconds on the Apple Silicon test machine with the Rust toolchain already available. The first toolchain download and slower machines can add time. If a Cargo build fails, the affected component uses Python. Use the Git checkout install if you need the agentnet Python extras.
 
-Use `brew update` to refresh tap metadata, `brew outdated bitg4after/tap/stoner` to check, and `brew upgrade bitg4after/tap/stoner` to upgrade. Hooks, MCP, launchd jobs and skills registered by Homebrew's `stoner setup` use stable paths across upgrades. Restart running agent sessions to reload MCP. If you use a persistent listener, run `stoner listen --restart` after an upgrade.
+Run `stoner update` from a regular terminal and type the displayed number to approve the Homebrew upgrade and refresh hooks, MCP and skills. Stoner preserves existing launchd job arguments and environment, including scheduled reports and Reminders, and restarts loaded jobs with the new executable. If registration fails, Stoner restores the previous Homebrew links and registrations before restarting affected jobs. Restart running agent sessions to reload MCP.
 
-After upgrading from Stoner 0.2.1 or earlier, run `stoner setup` again to switch existing hook and MCP registrations to Rust.
+From a Git checkout, `stoner update` offers to migrate when you run it in a terminal and the Stoner formula is available. Accept the offer and type the displayed number to install the package, refresh registrations and see the `stoner doctor --compact` summary. The checkout uses the Git update path for non-interactive runs, when Homebrew is unavailable, or when you decline the migration offer.
 
-When switching from a Git checkout, put Homebrew's bin directory first on your PATH and run the Homebrew copy of `stoner setup` with the same work folder. Re-register any launchd jobs you previously set up so they use the Homebrew executable.
+If a registration fails during migration, Stoner restores the previous registrations and leaves the checkout executable in place. Data and Keychain entries stay in place. A compatible Homebrew executable keeps using the recorded `STONER_HOME` and `STONER_DB` paths, including after a registration failure and without those environment variables. If your shell still finds another Stoner executable first, follow the printed PATH hint.
+
+Use `stoner update --check` to check for a newer package with the current tap metadata. Run `brew update` to refresh tap metadata.
+
+On an older checkout, run `stoner update` once to fetch the code that supports migration, then run it again. On an older Homebrew install, run `brew upgrade bitg4after/tap/stoner` once to get the built-in updater.
 
 To remove the Homebrew installation, first run `stoner uninstall --keep-data` to remove agent integrations and launchd jobs. Then run `brew uninstall bitg4after/tap/stoner`.
 
@@ -178,7 +182,7 @@ The Rust build runs in a temp folder that is deleted afterwards. Rust itself (`~
 ## Update · remove
 
 ```bash
-stoner update        # fetch → review executed-code changes → merge --ff-only in the source folder, reinstall if dependencies changed, re-check hooks·MCP·skill·scanner
+stoner update        # offer Homebrew migration or update the current installation
 stoner update --check   # only check whether a new version exists, without pulling
 stoner uninstall     # remove stoner's agent entries, launchd jobs, the command link and ~/.stoner; asks before deleting ~/.stoner/data
 stoner uninstall --keep-data   # keep the data folder

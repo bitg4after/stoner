@@ -77,8 +77,9 @@ Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack
 
 hook 은 도구 호출마다 돌아서, 소스가 오염되면 설치된 모든 PC 에서 바로 실행됨 ([설치](install.ko.md#업데이트제거)).
 
-- `stoner update` 는 fetch 뒤 실행 코드를 바꾸는 파일(hook, 설치, `native/`, `scanner/`)을 보여 주고 물은 다음 merge (`--ff-only`)
-- `update_channel release` 면 **지금 설치된** `scripts/allowed_signers` 의 키로 서명한 `v*` 태그만 받음
+- Git checkout의 `stoner update`는 fetch 뒤 실행 코드를 바꾸는 파일(hook, 설치, `native/`, `scanner/`)을 보여 주고 물은 다음 merge (`--ff-only`)
+- Git checkout에서 `update_channel release`면 **지금 설치된** `scripts/allowed_signers` 의 키로 서명한 `v*` 태그만 받음
+- Homebrew 전환은 터미널 확인 필요. Homebrew 설치·업그레이드에는 `bitg4after/tap/stoner` formula와 Homebrew의 패키지 검증 사용.
 - 핵심 기능은 Python 의존성 없음. Rust 는 `cargo build --locked`
 
 ## 정리

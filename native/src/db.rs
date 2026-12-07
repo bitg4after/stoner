@@ -15,6 +15,18 @@ pub fn env_nonempty(key: &str) -> Option<String> {
 
 pub const HOME_MARKER: &str = ".stoner-home";
 
+fn brew_data_path(key: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let prefix = exe.parent()?.parent()?;
+    if !prefix.join(".stoner-homebrew").is_file() {
+        return None;
+    }
+    let file = PathBuf::from(py::home()).join(".stoner/homebrew-paths.json");
+    let paths: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let path = PathBuf::from(paths.get(key)?.as_str()?);
+    path.is_absolute().then_some(path)
+}
+
 /// store.stoner_home: STONER_HOME > 실행 파일이 <home>/venv/bin 에 있고 <home>/.stoner-home 이 있으면 그곳 > ~/.stoner.
 /// Python 은 sys.prefix(<home>/venv) 의 상위 폴더로 찾음. 이 바이너리는 sys.prefix/bin 에 설치되므로 같은 곳을 가리킴
 pub fn stoner_home() -> PathBuf {
@@ -32,7 +44,7 @@ pub fn stoner_home() -> PathBuf {
             return home.to_path_buf();
         }
     }
-    PathBuf::from(py::home()).join(".stoner")
+    brew_data_path("STONER_HOME").unwrap_or_else(|| PathBuf::from(py::home()).join(".stoner"))
 }
 
 /// store.data_dir: 예전 위치(~/.local/share/stoner)에만 데이터가 있으면 그곳
@@ -48,6 +60,7 @@ pub fn data_dir() -> PathBuf {
 pub fn db_path() -> PathBuf {
     env_nonempty("STONER_DB")
         .map(PathBuf::from)
+        .or_else(|| brew_data_path("STONER_DB"))
         .unwrap_or_else(|| data_dir().join("stoner.db"))
 }
 

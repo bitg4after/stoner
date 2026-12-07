@@ -809,7 +809,8 @@ def stoner_home() -> Path:
     parent = Path(sys.prefix).parent
     if (parent / HOME_MARKER).exists():
         return parent
-    return _default_stoner_home(Path.home())
+    from stoner.distribution import brew_data_path
+    return brew_data_path("STONER_HOME") or _default_stoner_home(Path.home())
 
 
 def _default_stoner_home(home: Path) -> Path:
@@ -874,7 +875,8 @@ def data_dir() -> Path:
 
 
 def db_path() -> Path:
-    return Path(os.environ.get("STONER_DB") or data_dir() / "stoner.db")
+    from stoner.distribution import brew_data_path
+    return Path(os.environ.get("STONER_DB") or brew_data_path("STONER_DB") or data_dir() / "stoner.db")
 
 
 def approvals_trusted() -> bool:

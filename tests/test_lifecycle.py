@@ -1,5 +1,9 @@
 import copy
 import json
+import os
+import plistlib
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -177,6 +181,7 @@ def test_update_pulls_and_reregisters(tmp_path, monkeypatch):
     git("push", "-q", "origin", "HEAD:main", cwd=work)
 
     calls = []
+    monkeypatch.setattr(lifecycle, "_brew_available", lambda _: False)
     monkeypatch.setattr(lifecycle, "SRC", installed / "tools" / "stoner")
     monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
     monkeypatch.setattr(lifecycle, "_stoner", lambda: ["true"])
@@ -209,6 +214,7 @@ def test_update_restarts_registered_listen(tmp_path, monkeypatch):
     install.listen_plist_path().write_text("x")
 
     calls = []
+    monkeypatch.setattr(lifecycle, "_brew_available", lambda _: False)
     monkeypatch.setattr(lifecycle, "SRC", installed)
     monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
     monkeypatch.setattr(lifecycle, "_stoner", lambda: ["true"])
@@ -234,6 +240,7 @@ def test_listen_restart_needs_registration(capsys):
 
 def test_update_without_upstream(tmp_path, monkeypatch):
     src = repo(tmp_path / "src")
+    monkeypatch.setattr(lifecycle, "_brew_available", lambda _: False)
     monkeypatch.setattr(lifecycle, "SRC", src)
     assert lifecycle.update() == 1
 
@@ -287,6 +294,7 @@ def test_update_moves_old_install_with_install_sh(tmp_path, monkeypatch):
     git("add", ".", cwd=src)
     git("commit", "-qm", "i", cwd=src)
     git("push", "-q", "origin", "HEAD:main", cwd=src)
+    monkeypatch.setattr(lifecycle, "_brew_available", lambda _: False)
     monkeypatch.setattr(lifecycle, "SRC", src)
     monkeypatch.setattr(lifecycle, "in_home_venv", lambda: False)
     monkeypatch.chdir(tmp_path)
@@ -496,8 +504,7 @@ def test_homebrew_update_setup_and_commands(tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["stoner", "update", "--source", "example"])
         cli.main()
     assert rejected.value.code == 1
-    assert lifecycle.update() == updates.run_check(quiet=False) == 0
-    assert capsys.readouterr().out.count("brew upgrade bitg4after/tap/stoner") == 3
+    assert "brew upgrade bitg4after/tap/stoner" in capsys.readouterr().out
     with store.connect() as conn:
         store.set_setting(conn, "update_behind", "2")
         assert updates.notice(conn) is None
@@ -552,3 +559,391 @@ def test_homebrew_skill_link_replaces_versioned_link(tmp_path, monkeypatch):
     monkeypatch.setattr(install, "SKILL_TARGETS", [agent])
     install.install_skill(False)
     assert agent.readlink() == install.SKILL_SRC
+
+
+@pytest.fixture
+def fake_homebrew(tmp_path, monkeypatch):
+    from stoner import distribution, guard_exception, store
+
+    home = Path.home()
+    config_dir = home / ".codex"
+    config_dir.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(config_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "custom-home"))
+    monkeypatch.setenv("STONER_LANG", "en")
+    for name in guard_exception.agent_markers():
+        monkeypatch.delenv(name)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 42)
+    monkeypatch.setattr("builtins.input", lambda _: "0042")
+    monkeypatch.setattr(lifecycle, "_ask", lambda *args: True)
+    monkeypatch.setattr(lifecycle, "_git", lambda *args: ".git" if args == ("rev-parse", "--git-dir") else pytest.fail(args))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    brew_root = tmp_path / "brew"
+    prefix = brew_root / "opt/stoner"
+    public = brew_root / "bin/stoner"
+    public_share = brew_root / "share/stoner"
+    linked = brew_root / "var/homebrew/linked/stoner"
+    public.parent.mkdir(parents=True)
+    public_share.parent.mkdir()
+    linked.parent.mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{public.parent}{os.pathsep}{os.environ['PATH']}")
+    keg = brew_root / "Cellar/stoner/0.2.2"
+    next_keg = keg.with_name("0.2.3")
+    (keg / "bin").mkdir(parents=True)
+    prefix.parent.mkdir(parents=True)
+    prefix.symlink_to(keg)
+    exe = prefix / "bin/stoner"
+    libexec = prefix / "libexec"
+    (libexec / "bin").mkdir(parents=True)
+    (libexec / ".stoner-homebrew").write_text(f"{prefix}\n")
+    skill = prefix / "share/stoner/skills/stoner"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: stoner\n---\n")
+    old_skill = tmp_path / "checkout/skills/stoner"
+    old_skill.mkdir(parents=True)
+    (old_skill / "SKILL.md").write_text("---\nname: stoner\n---\n")
+    link = lifecycle.link_path()
+    old = lifecycle.venv_dir() / "bin/stoner"
+    old.parent.mkdir(parents=True)
+    link.parent.mkdir(parents=True)
+    link.symlink_to(old)
+
+    def script(path, body):
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    calls = tmp_path / "brew.log"
+    tap = tmp_path / "tap"
+    (tap / "Formula").mkdir(parents=True)
+    (tap / "Formula/stoner.rb").touch()
+    script(public.parent / "brew", f"""
+set -e
+printf '%s\\n' "$*" >> {shlex.quote(str(calls))}
+link_keg() {{
+  ln -shf "$1" {shlex.quote(str(prefix))}
+  ln -shf "$1/bin/stoner" {shlex.quote(str(public))}
+  ln -shf "$1/share/stoner" {shlex.quote(str(public_share))}
+  ln -shf "$1" {shlex.quote(str(linked))}
+}}
+case "$1" in
+  --repository) echo {shlex.quote(str(tap))} ;;
+  upgrade)
+    if [ -d {shlex.quote(str(next_keg))} ]; then
+      link_keg {shlex.quote(str(next_keg))}
+    fi ;;
+  install)
+    link_keg {shlex.quote(str(keg))}
+    exit "${{TEST_BREW_INSTALL_STATUS:-0}}" ;;
+  --prefix)
+    if [ "$#" = 1 ]; then
+      echo {shlex.quote(str(brew_root))}
+    else
+      echo {shlex.quote(str(prefix))}
+    fi ;;
+  outdated) echo 'stoner (0.2.2) < 0.2.3'; exit 1 ;;
+  *) exit 3 ;;
+esac
+""")
+    script(fake_bin / "brew", "exit 99")
+    script(fake_bin / "launchctl", f"""
+printf '%s\\n' "$*" >> {shlex.quote(str(calls))}
+if [ "$1" = print ] && [ "${{TEST_UNLOADED_LABEL:-}}" = "${{2##*/}}" ]; then
+  exit 1
+fi
+if [ "$1" = bootstrap ] && grep -q '/brew/opt/' "$3" && [ "${{TEST_BOOTSTRAP_FAILURE:-}}" = "${{3##*/}}" ] &&
+   [ "${{TEST_PREVIOUS_KEG:-}}" != "$(readlink {shlex.quote(str(prefix))})" ]; then
+  exit 9
+fi
+""")
+    real_run = subprocess.run
+    bootstrap_log = []
+    launchctl_commands = []
+
+    def fake_run(argv, *args, **kwargs):
+        if argv[0] not in ("launchctl", "/bin/launchctl"):
+            return real_run(argv, *args, **kwargs)
+        launchctl_commands.append(argv[0])
+        result = real_run([str(fake_bin / "launchctl"), *argv[1:]], *args, **kwargs)
+        if argv[1] == "bootstrap" and result.returncode == 0:
+            plist = plistlib.loads(Path(argv[3]).read_bytes())
+            target = Path(plist.get("Program") or plist["ProgramArguments"][0])
+            bootstrap_log.append((Path(argv[3]), target.resolve()))
+        return result
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", fake_run)
+    script(fake_bin / "security", "exit 1")
+    # Claude reads and writes a user MCP registration under the isolated home.
+    claude_config = home / ".claude.json"
+    claude_config.write_text(json.dumps({"mcpServers": {"stoner": {"command": str(old), "args": ["mcp"]}}}))
+    claude = fake_bin / "claude"
+    claude.write_text(f"""#!{sys.executable}
+import json
+import os
+import sys
+from pathlib import Path
+p = Path.home() / ".claude.json"
+state = json.loads(p.read_text())
+servers = state["mcpServers"]
+if sys.argv[2] == "get":
+    if "stoner" not in servers:
+        sys.exit(1)
+    print('Command:', servers["stoner"]["command"])
+    print('Args:', ' '.join(servers["stoner"]["args"]))
+elif sys.argv[2] == "remove":
+    servers.pop("stoner")
+elif sys.argv[2] == "add":
+    if os.environ.get("TEST_CLAUDE_ADD_FAILURE"):
+        sys.exit(1)
+    at = sys.argv.index("--") + 1
+    servers["stoner"] = dict(command=sys.argv[at], args=sys.argv[at + 1:])
+p.write_text(json.dumps(state))
+""")
+    claude.chmod(0o755)
+    script(libexec / "bin/python", f'exec {shlex.quote(sys.executable)} "$@"')
+    exe.write_text(f"""#!{sys.executable}
+import sys
+sys.prefix = {str(libexec)!r}
+if sys.argv[1:] == ["test-db-path"]:
+    from stoner import store
+    print(store.db_path())
+    raise SystemExit
+from stoner.entry import main
+main()
+""")
+    exe.chmod(0o755)
+
+    claude_dir = home / ".claude"
+    claude_dir.mkdir()
+    claude_settings = claude_dir / "settings.json"
+    claude_settings.write_text('{"unrelated": true}')
+    codex_settings = config_dir / "config.toml"
+    codex_settings.write_text(f'model = "keep"\n[mcp_servers.stoner]\ncommand = {json.dumps(str(old))}\nargs = ["mcp"]\n')
+    skill_targets = [claude_dir / "skills/stoner", config_dir / "skills/stoner"]
+    for target in skill_targets:
+        target.parent.mkdir()
+        target.symlink_to(old_skill)
+    monkeypatch.setattr(install, "SKILL_TARGETS", skill_targets)
+    monkeypatch.setattr(hooks_install, "TARGETS", {
+        "claude": (claude_settings, *hooks_install.TARGETS["claude"][1:]),
+        "codex": (config_dir / "hooks.json", *hooks_install.TARGETS["codex"][1:]),
+    })
+    with store.connect() as conn:
+        store.set_setting(conn, "root", str(home))
+        store.set_setting(conn, "test_migration_marker", "keep")
+
+    launch_dir = home / "Library/LaunchAgents"
+    launch_dir.mkdir(parents=True)
+    monkeypatch.setattr(install, "LAUNCH_AGENTS", launch_dir)
+    plists = []
+    for label, args in (
+        (install.LABEL, ["sync", "--quiet"]),
+        (install.LISTEN_LABEL, ["listen", "--channel", "telegram"]),
+        (install.WATCHDOG_LABEL, ["watchdog", "--channel", "slack"]),
+        (install.REMINDERS_LABEL, ["reminders-sync"]),
+        ("dev.stoner.report.daily", ["report", "daily"]),
+        ("dev.stoner.report.weekly", ["report", "weekly"]),
+    ):
+        path = launch_dir / f"{label}.plist"
+        path.write_bytes(plistlib.dumps({
+            "Label": label, "Program": str(old), "ProgramArguments": [str(old), *args],
+            "EnvironmentVariables": {"HOME": str(home), "CUSTOM": "keep"}, "StartInterval": 123,
+        }))
+        plists.append(path)
+    return exe, link, calls, plists, [claude_config, claude_settings, codex_settings], skill_targets, distribution, bootstrap_log, launchctl_commands
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+@pytest.mark.parametrize("failure", [None, "install", "incompatible", "mcp", "launchd"])
+def test_checkout_brew_migration(capfd, fake_homebrew, monkeypatch, failure):
+    from stoner import store
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    exe, link, calls, plists, configs, skills, distribution, _, launchctl_commands = fake_homebrew
+    opt = exe.parents[1]
+    public = opt.parents[1] / "bin/stoner"
+    marker = distribution.brew_paths_file()
+    before = {path: path.read_bytes() for path in plists + configs}
+    before_skills = [path.readlink() for path in skills]
+    db, home = store.db_path(), store.stoner_home()
+    if failure == "install":
+        opt.unlink()
+        monkeypatch.setenv("TEST_BREW_INSTALL_STATUS", "9")
+    if failure == "incompatible":
+        python = opt / "libexec/bin/python"
+        python.write_text("#!/bin/sh\nexit 1\n")
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({"STONER_DB": str(db)}))
+    marker_before = marker.read_bytes() if marker.exists() else None
+    if failure == "mcp":
+        monkeypatch.setenv("TEST_CLAUDE_ADD_FAILURE", "1")
+    if failure == "launchd":
+        monkeypatch.setenv("TEST_BOOTSTRAP_FAILURE", plists[1].name)
+    if failure is None:
+        monkeypatch.setenv("TEST_UNLOADED_LABEL", plists[2].stem)
+        monkeypatch.chdir(db.parent)
+        monkeypatch.setenv("STONER_DB", db.name)
+    assert lifecycle.update() == int(bool(failure))
+    log = calls.read_text()
+    assert "install bitg4after/tap/stoner" in log
+    if failure:
+        assert link.is_symlink()
+        assert all(path.read_bytes() == content for path, content in before.items())
+        assert [path.readlink() for path in skills] == before_skills
+        if failure in ("install", "incompatible"):
+            assert not public.is_symlink()
+            assert opt.is_symlink() == (failure == "incompatible")
+            assert (marker.read_bytes() if marker.exists() else None) == marker_before
+        else:
+            assert shutil.which("stoner") == str(public)
+            env = {key: value for key, value in os.environ.items() if key not in ("STONER_HOME", "STONER_DB")}
+            assert subprocess.check_output(["stoner", "test-db-path"], text=True, env=env).strip() == str(db.resolve())
+        if failure == "launchd":
+            assert log.count(f"bootstrap gui/{os.getuid()} {plists[0]}") == 2
+            assert log.count(f"bootstrap gui/{os.getuid()} {plists[1]}") == 2
+        return
+    output = capfd.readouterr().out
+    assert "Switched to Homebrew" in output and "required items" in output
+    assert not link.is_symlink()
+    assert (db.parent / "backups").is_dir()
+    assert all(str(exe) in path.read_text() for path in configs)
+    assert all(path.readlink() == exe.parents[1] / "share/stoner/skills/stoner" for path in skills)
+    for path in plists:
+        old = plistlib.loads(before[path])
+        new = plistlib.loads(path.read_bytes())
+        assert new["Program"] == new["ProgramArguments"][0] == str(exe)
+        assert new["ProgramArguments"][1:] == old["ProgramArguments"][1:]
+        assert new["StartInterval"] == old["StartInterval"]
+        assert new["EnvironmentVariables"]["CUSTOM"] == "keep"
+        assert new["EnvironmentVariables"]["STONER_DB"] == str(db.resolve())
+    assert f"bootstrap gui/{os.getuid()} {plists[2]}" not in log
+    assert set(launchctl_commands) == {"/bin/launchctl"}
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    monkeypatch.delenv("STONER_HOME")
+    monkeypatch.delenv("STONER_DB")
+    assert store.stoner_home() == home.resolve()
+    assert store.db_path() == db.resolve()
+    with store.connect() as conn:
+        assert store.get_setting(conn, "test_migration_marker", "") == "keep"
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_checkout_uses_git_when_migration_is_not_started(fake_homebrew, monkeypatch, interactive):
+    _, link, calls, *_ = fake_homebrew
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
+    monkeypatch.setattr(lifecycle, "_ask", lambda *args: False)
+    git_calls = {
+        ("rev-parse", "--git-dir"): ".git",
+        ("rev-parse", "--abbrev-ref", "HEAD"): "main",
+        ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"): "origin/main",
+        ("rev-parse", "--show-toplevel"): str(lifecycle.SRC),
+        ("rev-parse", "HEAD"): "before",
+        ("log", "--oneline", "before..before", "--", "."): "",
+    }
+    seen = []
+
+    def fetch_update(_conn):
+        seen.append("fetch")
+        return "before", ""
+
+    monkeypatch.setattr(lifecycle, "_git", lambda *args: git_calls[args])
+    monkeypatch.setattr(lifecycle, "fetch_update", fetch_update)
+    monkeypatch.setattr(lifecycle, "in_home_venv", lambda: True)
+
+    assert lifecycle.update() == 0
+    assert seen == ["fetch"]
+    if calls.exists():
+        assert calls.read_text().splitlines() == ["--repository bitg4after/tap"]
+    assert link.is_symlink()
+
+
+@pytest.mark.parametrize(("installed", "marker", "tty"), [
+    (True, None, False),
+    (True, "CODEX_THREAD_ID", True),
+    (True, None, True),
+    (False, "STONER_LAUNCH_ID", True),
+    (False, None, True),
+])
+def test_brew_changes_require_terminal_number(fake_homebrew, monkeypatch, installed, marker, tty):
+    exe, link, calls, plists, configs, *_ = fake_homebrew
+    if installed:
+        monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    if marker:
+        monkeypatch.setenv(marker, "agent")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return "0042" if marker or not tty else "0041"
+
+    monkeypatch.setattr("builtins.input", answer)
+    before = {path: path.read_bytes() for path in plists + configs}
+
+    assert lifecycle.update() == 1
+    assert len(prompts) == int(tty and marker is None)
+    if calls.exists():
+        assert all(line.startswith("--repository ") for line in calls.read_text().splitlines())
+    assert link.is_symlink()
+    assert all(path.read_bytes() == content for path, content in before.items())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_upgrade_failure_restarts_previous_keg(fake_homebrew, monkeypatch):
+    exe, link, calls, plists, configs, _, _, restarts, _ = fake_homebrew
+    prefix = exe.parents[1]
+    old_keg = prefix.resolve()
+    brew_root = prefix.parents[1]
+    public = brew_root / "bin/stoner"
+    linked = brew_root / "var/homebrew/linked/stoner"
+    public_share = brew_root / "share/stoner"
+    public.symlink_to(os.path.relpath(old_keg / "bin/stoner", public.parent))
+    linked.symlink_to(os.path.relpath(old_keg, linked.parent))
+    public_share.symlink_to(os.path.relpath(old_keg / "share/stoner", public_share.parent))
+    new_keg = old_keg.with_name("0.2.3")
+    shutil.copytree(old_keg, new_keg)
+    for path in plists:
+        data = plistlib.loads(path.read_bytes())
+        data["Program"] = data["ProgramArguments"][0] = str(exe)
+        path.write_bytes(plistlib.dumps(data))
+    before = {path: path.read_bytes() for path in plists + configs}
+    monkeypatch.setattr(sys, "prefix", str(old_keg / "libexec"))
+    monkeypatch.setenv("TEST_BOOTSTRAP_FAILURE", plists[1].name)
+    monkeypatch.setenv("TEST_PREVIOUS_KEG", str(old_keg))
+
+    assert lifecycle.update() == 1
+    assert "upgrade bitg4after/tap/stoner" in calls.read_text()
+    assert (plists[0], new_keg / "bin/stoner") in restarts
+    assert dict(restarts)[plists[0]] == old_keg / "bin/stoner"
+    assert dict(restarts)[plists[1]] == old_keg / "bin/stoner"
+    assert prefix.resolve() == old_keg
+    assert shutil.which("stoner") == str(public)
+    assert public.resolve() == old_keg / "bin/stoner"
+    assert linked.resolve() == old_keg
+    assert public_share.resolve() == old_keg / "share/stoner"
+    assert link.is_symlink()
+    assert all(path.read_bytes() == content for path, content in before.items())
+
+
+def test_brew_upgrade_and_read_only_check(capsys, fake_homebrew, monkeypatch):
+    from stoner import updates
+
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    exe, link, calls, _, configs, *_ = fake_homebrew
+    # The failing PATH stub comes first, as it would in the formula smoke test.
+    monkeypatch.setenv("PATH", f"{exe.parents[4] / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    monkeypatch.setattr(lifecycle, "_git", lambda *_: pytest.fail("Homebrew must not use Git"))
+    assert updates.run_check(quiet=False) == 0
+    assert capsys.readouterr().out.strip() == "stoner (0.2.2) < 0.2.3"
+    assert calls.read_text().splitlines() == ["outdated bitg4after/tap/stoner"]
+    assert lifecycle.update() == 0
+    assert calls.read_text().splitlines()[1] == "upgrade bitg4after/tap/stoner"
+    assert all(str(exe) in path.read_text() for path in configs)
+    assert link.is_symlink()

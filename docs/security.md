@@ -77,8 +77,10 @@ An `approved` memo ("the user said this is fine") is saved only with a source: a
 
 The hook runs on every tool call, so a tampered source would run on every installed PC at once ([install](install.md#update--remove)).
 
-- `stoner update` fetches, lists the files that change executed code (hooks, install, `native/`, `scanner/`) and asks before merging (`--ff-only`)
-- `update_channel release` takes only `v*` tags signed by a key in the **currently installed** `scripts/allowed_signers`
+- For a Git checkout, `stoner update` fetches, lists the files that change executed code (hooks, install, `native/`, `scanner/`) and asks before merging (`--ff-only`)
+- For a Git checkout, `update_channel release` takes only `v*` tags signed by a key in the **currently installed** `scripts/allowed_signers`
+- The built-in Homebrew migration and upgrade require the user to type a confirmation number from a regular terminal without agent session markers. The confirmation covers the package change and integration re-registration. Homebrew uses the `bitg4after/tap/stoner` formula and its own package verification.
+- **Known limit.** The Homebrew terminal confirmation shares the L4 trust boundary. A process running under the same OS account that controls the terminal input and output can answer the challenge.
 - No Python dependencies for the core; Rust builds with `cargo build --locked`
 
 ## Cleanup

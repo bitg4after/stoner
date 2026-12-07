@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 변경
+
+- `stoner update`에서 Git checkout의 Homebrew 전환 확인 및 Homebrew 설치 업그레이드. hook·MCP·스킬과 기존 listen·sync·watchdog 등록 갱신. `--check`는 새 버전 확인만 수행.
+
 ### 추가
 
 - `stoner remote escalate --surface <uuid>` 로 dispatcher 가 cmux 탭의 Codex 위험 명령 확인창 하나를 사용자 승인 전용 대화로 올릴 수 있습니다. 답은 사용자의 `/run` 코드·버튼으로만 하고, 같은 확인창이 그 탭에 그대로 있을 때만 키를 넣습니다.
