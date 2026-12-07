@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 변경
+
+- `stoner update`에서 Git checkout의 Homebrew 전환 확인 및 Homebrew 설치 업그레이드. hook·MCP·스킬과 기존 listen·sync·watchdog 등록 갱신. `--check`는 새 버전 확인만 수행.
+
 ### 수정
 
 - Rust와 Python MCP 서버가 `initialize` 응답에 각 서버의 Stoner 버전을 표시합니다.

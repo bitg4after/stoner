@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- `stoner update` offers to switch Git checkout installations to Homebrew and upgrades existing Homebrew installations. It refreshes hooks, MCP, skills and existing listen, sync and watchdog jobs. Use `--check` to check for a new version.
+
 ### Fixed
 
 - The Rust and Python MCP servers now report their Stoner version in the `initialize` response.

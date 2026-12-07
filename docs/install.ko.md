@@ -35,11 +35,15 @@ setup에서 에이전트 훅·MCP·스킬을 등록함. Codex 설정을 적용�
 
 Homebrew는 Rust를 빌드 의존성으로 설치하고, 설치·업그레이드 시 훅·대기자·MCP 서버·worktree 스캐너를 소스에서 빌드함. Rust 툴체인이 준비된 Apple Silicon 테스트 환경에서 Stoner 빌드는 약 30초 걸림. 첫 툴체인 다운로드와 기기 성능에 따라 시간이 더 걸릴 수 있음. Cargo 빌드가 실패한 구성 요소는 Python으로 동작함. agentnet Python extras가 필요하면 Git checkout 방식으로 설치.
 
-`brew update`로 tap 정보를 갱신하고, `brew outdated bitg4after/tap/stoner`로 확인하고, `brew upgrade bitg4after/tap/stoner`로 업데이트. Homebrew의 `stoner setup`으로 등록한 훅·MCP·launchd 작업·스킬은 업그레이드 후에도 같은 경로를 사용함. 실행 중인 에이전트 세션은 MCP를 다시 불러오도록 재시작. 상시 listen을 쓰면 업그레이드 후 `stoner listen --restart`를 실행.
+`stoner update`로 Homebrew 패키지 업그레이드 및 hook·MCP·스킬 등록 갱신. 기존 listen·sync·watchdog 작업의 인자와 환경을 유지하고, 실행 중이던 작업은 새 바이너리로 다시 시작. MCP를 다시 불러오려면 실행 중인 에이전트 세션 재시작.
 
-Stoner 0.2.1 이하에서 업그레이드했다면 `stoner setup`을 다시 실행해 기존 훅과 MCP 등록을 Rust로 전환.
+Git checkout에서 `stoner update` 실행 시 Homebrew와 Stoner formula를 쓸 수 있으면 전환 제안. 터미널에서 동의하면 패키지 설치와 등록 갱신 후 `stoner doctor --compact` 결과 표시. 비대화형 실행에서는 전환 안내만 표시. Homebrew가 없거나 전환을 거절하면 checkout에서 Git 업데이트 진행.
 
-Git checkout에서 전환할 때는 PATH에 Homebrew의 bin 디렉터리를 먼저 두고 기존 작업 폴더로 Homebrew 버전의 `stoner setup`을 실행. 이전에 등록한 launchd 작업은 Homebrew 실행 파일을 쓰도록 다시 등록.
+전환 중 등록 실패 시 이전 등록 복구 및 checkout 실행 파일 유지. 이전 데이터와 키체인 보존. `STONER_HOME`과 `STONER_DB`를 따로 썼다면 경로를 보관해 에이전트가 환경 변수 없이 실행돼도 같은 데이터 사용. 이 기능보다 오래된 Homebrew 패키지로는 사용자 지정 경로 전환 보류. 전환 뒤 옛 실행 파일이 먼저 검색되면 출력된 PATH 안내 적용.
+
+`stoner update --check`는 현재 tap 정보로 설치된 패키지의 새 버전 확인. tap 정보 갱신은 `brew update` 사용.
+
+이 기능이 들어가기 전 checkout은 기존 `stoner update`로 새 코드를 먼저 받은 뒤 같은 명령을 다시 실행. 이전 Homebrew 버전에서는 `brew upgrade bitg4after/tap/stoner`를 한 번 실행해 이 기능을 받음.
 
 제거할 때는 먼저 `stoner uninstall --keep-data`로 에이전트 설정과 launchd 등록을 해제하고, `brew uninstall bitg4after/tap/stoner`를 실행.
 
@@ -178,7 +182,7 @@ Rust 빌드는 임시 폴더에서 하고 지움. setup 이 설치한 Rust(`~/.c
 ## 업데이트·제거
 
 ```bash
-stoner update        # 소스 폴더에서 받기(fetch → 실행 코드 변경 확인 → merge --ff-only), 의존성이 바뀌면 다시 설치, hook·MCP·스킬·스캐너 다시 확인
+stoner update        # Homebrew 전환 제안 또는 기존 설치 업데이트
 stoner update --check   # 받지 않고 새 버전이 있는지만 확인
 stoner uninstall     # 에이전트 설정의 stoner 항목·launchd·명령 링크·~/.stoner 제거. 데이터(~/.stoner/data) 삭제는 따로 물음
 stoner uninstall --keep-data   # 데이터 폴더는 남김

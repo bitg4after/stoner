@@ -1,16 +1,31 @@
 """stoner update(소스 받아 새로 고침)와 stoner uninstall(설치한 것 모두 해제)."""
+import fcntl
+import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
-from stoner import distribution, hooks_install, i18n, install, store
+from stoner import codex_config, distribution, hooks_install, i18n, install, store
 from stoner.proc import run
 
 _EN = {
+    "Homebrew 전환 가능: 터미널에서 stoner update 를 실행해 확인":
+        "Homebrew migration available: run stoner update in a terminal to confirm",
+    "{formula} 로 옮길까?": "Switch to {formula}?",
+    "Homebrew 전환 완료": "Switched to Homebrew",
+    "Homebrew 업데이트 완료": "Homebrew update complete",
+    "Homebrew 업데이트 실패: {error}": "Homebrew update failed: {error}",
+    "이전 등록 복구 실패: {error}": "Could not restore a previous registration: {error}",
+    "설치된 Homebrew 버전은 사용자 지정 데이터 경로 전환을 지원하지 않음":
+        "The installed Homebrew version cannot migrate custom data paths",
+    "PATH 에서 {exe} 를 먼저 사용": "Put {exe} first on PATH",
+    "Homebrew 업데이트가 이미 진행 중": "A Homebrew update is already running",
     "Homebrew 패키지 제거: {command}": "Remove the Homebrew package with {command}",
     "소스: {src} ({branch} ← {upstream})": "source: {src} ({branch} ← {upstream})",
     "{branch} 브랜치에 upstream 이 없음 → git -C {src} branch -u origin/<브랜치> 후 다시 실행":
@@ -194,8 +209,6 @@ def _uv_tool_installed() -> bool:
 
 def _rewrite_plists(old: Path, new: Path) -> None:
     """launchd 등록의 로그·report 경로를 새 데이터 폴더로 바꾸고 다시 불러옴."""
-    import plistlib
-
     def swap(v):
         if isinstance(v, str):
             return v.replace(str(old), str(new))
@@ -250,16 +263,195 @@ def ensure_layout(dry_run: bool) -> None:
         print(t("명령 링크: {link} → {target}", link=link, target=target))
 
 
+def _brew_available(brew: str) -> bool:
+    from urllib.request import Request, urlopen
+
+    tap, _, name = distribution.BREW_FORMULA.rpartition("/")
+    try:
+        result = subprocess.run([brew, "--repository", tap], capture_output=True, text=True, timeout=10,
+                                env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1"})
+        repo = Path(result.stdout.strip())
+        if result.returncode == 0 and repo.is_absolute() and (repo / "Formula" / f"{name}.rb").is_file():
+            return True
+        # Look up the file without loading formula code or adding a tap before confirmation.
+        url = f"https://raw.githubusercontent.com/bitg4after/homebrew-tap/HEAD/Formula/{name}.rb"
+        with urlopen(Request(url, method="HEAD"), timeout=5):
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _restore(action, *args, **kwargs) -> None:
+    try:
+        action(*args, **kwargs)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(t("이전 등록 복구 실패: {error}", error=exc), file=sys.stderr)
+
+
+def _save_path(rollback: ExitStack, path: Path, *, follow_link: bool = True) -> None:
+    if not follow_link and path.is_symlink():
+        target = path.readlink()
+
+        def restore_link():
+            if not path.is_symlink() or path.readlink() != target:
+                path.unlink(missing_ok=True)
+                path.symlink_to(target)
+
+        rollback.callback(_restore, restore_link)
+        return
+    if follow_link:
+        path = path.resolve()
+    if path.is_file():
+        before = path.read_bytes()
+        mode = path.stat().st_mode
+
+        def restore_file():
+            if not path.exists() or path.read_bytes() != before:
+                path.write_bytes(before)
+                path.chmod(mode)
+
+        rollback.callback(_restore, restore_file)
+    elif not path.exists():
+        rollback.callback(_restore, path.unlink, True)
+
+
+def _brew_registrations(exe: Path, rollback: ExitStack) -> None:
+    home = Path.home()
+    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home).expanduser()
+    claude_config = claude_home / ".claude.json"
+    codex = codex_config.config_path()
+    for path in (claude_config, codex, *(target[0] for target in hooks_install.TARGETS.values())):
+        _save_path(rollback, path)
+    for path in install.SKILL_TARGETS:
+        _save_path(rollback, path, follow_link=False)
+    for args in (["install-hooks"], ["install-mcp", "--no-codex-approve"], ["install-skill"]):
+        subprocess.run([str(exe), *args], stdin=subprocess.DEVNULL, cwd=home, check=True)
+
+    # Some older install-mcp commands report failures without returning a nonzero exit status.
+    native = exe.parent.parent / "libexec/bin/stoner-mcp"
+    commands = [(str(exe), ["mcp"]), (str(native), [])]
+    if shutil.which("claude"):
+        config = json.loads(claude_config.read_text()) if claude_config.exists() else {}
+        server = config.get("mcpServers", {}).get("stoner", {})
+        if (server.get("command"), server.get("args", [])) not in commands:
+            raise ValueError(f"{claude_config}: stoner MCP")
+    if codex.exists() or shutil.which("codex"):
+        server = install._codex_server(codex_config.parse(codex_config.read(codex) or "")) or {}
+        if (server.get("command"), server.get("args", [])) not in commands:
+            raise ValueError(f"{codex}: stoner MCP")
+
+
+def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack) -> None:
+    if sys.platform != "darwin":
+        return
+    domain = f"gui/{os.getuid()}"
+    for label in (install.LABEL, install.LISTEN_LABEL, install.WATCHDOG_LABEL):
+        plist = install.LAUNCH_AGENTS / f"{label}.plist"
+        if not plist.is_file():
+            continue
+        before = plist.read_bytes()
+        data = plistlib.loads(before)
+        args = data["ProgramArguments"]
+        service = f"{domain}/{label}"
+        loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+        if loaded:
+            subprocess.run(["launchctl", "bootout", service], check=True)
+            rollback.callback(_restore, subprocess.run,
+                              ["launchctl", "bootstrap", domain, str(plist)], check=True)
+        rollback.callback(_restore, plist.write_bytes, before)
+        args[0] = str(exe)
+        if "Program" in data:
+            data["Program"] = str(exe)
+        env = data.setdefault("EnvironmentVariables", {})
+        if "PATH" in env:
+            dirs = env["PATH"].split(os.pathsep)
+            env["PATH"] = os.pathsep.join(dict.fromkeys([str(exe.parent), *dirs]))
+        for key, value in paths.items():
+            env.setdefault(key, value)
+        plist.write_bytes(plistlib.dumps(data))
+        if loaded:
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+            rollback.callback(_restore, subprocess.run, ["launchctl", "bootout", service], check=True)
+
+
+def _brew_update(brew: str, prefix: Path | None) -> int:
+    migrating = prefix is None
+    formula = distribution.BREW_FORMULA
+    lock_dir = Path.home() / ".stoner"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        with (lock_dir / "homebrew-update.lock").open("a") as lock, ExitStack() as rollback:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(t("Homebrew 업데이트가 이미 진행 중"), file=sys.stderr)
+                return 1
+            # Keep old kegs available for restored registrations that use versioned paths.
+            subprocess.run([brew, "install" if migrating else "upgrade", formula], check=True,
+                           env={**os.environ, "HOMEBREW_NO_INSTALL_CLEANUP": "1"})
+            if migrating:
+                value = subprocess.check_output([brew, "--prefix", formula], text=True).strip()
+                prefix = Path(value)
+                if not prefix.is_absolute():
+                    raise ValueError(value)
+            exe = prefix / "bin/stoner"
+            paths = {}
+            if os.environ.get("STONER_HOME") or store.stoner_home() != lock_dir:
+                paths["STONER_HOME"] = str(store.stoner_home().resolve())
+            if os.environ.get("STONER_DB"):
+                paths["STONER_DB"] = str(store.db_path().resolve())
+            if migrating:
+                target = distribution.brew_paths_file()
+                if paths:
+                    python = prefix / "libexec/bin/python"
+                    probe = subprocess.run([str(python), "-I", "-c",
+                                            "from stoner.distribution import brew_data_path"],
+                                           capture_output=True)
+                    if probe.returncode:
+                        raise ValueError(t("설치된 Homebrew 버전은 사용자 지정 데이터 경로 전환을 지원하지 않음"))
+                    _save_path(rollback, target)
+                    target.write_text(json.dumps(paths) + "\n")
+                elif target.exists():
+                    _save_path(rollback, target)
+                    target.unlink()
+            _brew_registrations(exe, rollback)
+            _brew_launch_agents(exe, paths, rollback)
+            link = link_path()
+            if migrating and link.is_symlink() and link.resolve() == (venv_dir() / "bin/stoner").resolve():
+                link.unlink()
+            rollback.pop_all()
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+        print(t("Homebrew 업데이트 실패: {error}", error=exc), file=sys.stderr)
+        return 1
+
+    print(t("Homebrew 전환 완료" if migrating else "Homebrew 업데이트 완료"))
+    command = shutil.which("stoner")
+    if not command or Path(command).resolve() != exe.resolve():
+        print(t("PATH 에서 {exe} 를 먼저 사용", exe=exe))
+    print(t("hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜"))
+    subprocess.run([str(exe), "doctor", "--compact"], stdin=subprocess.DEVNULL)
+    return 0
+
+
 def update() -> int:
     """소스가 git checkout 이면 git pull --ff-only, 의존성이 바뀌었으면 다시 설치, 등록 상태를 새 코드로 다시 맞춤.
     예전 uv tool 설치면 install.sh 로 ~/.stoner 구조로 옮김."""
-    if distribution.brew_prefix():
-        from stoner import updates
-        print(updates.brew_update_message())
-        return 0
+    prefix = distribution.brew_prefix()
+    brew = distribution.brew_command(prefix)
+    if prefix:
+        if brew is None:
+            print(t("Homebrew 업데이트 실패: {error}", error="brew"), file=sys.stderr)
+            return 1
+        return _brew_update(brew, prefix)
     if _git("rev-parse", "--git-dir") is None:
         print(t("{src} 는 git checkout 이 아님 → 소스를 새로 받은 뒤 install.sh 실행", src=SRC))
         return 1
+    if brew and _brew_available(brew):
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print(t("Homebrew 전환 가능: 터미널에서 stoner update 를 실행해 확인"))
+            return 0
+        if _ask(t("{formula} 로 옮길까?", formula=distribution.BREW_FORMULA)):
+            return _brew_update(brew, None)
     branch = _git("rev-parse", "--abbrev-ref", "HEAD")
     upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     if not upstream:

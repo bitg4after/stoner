@@ -67,7 +67,16 @@ class Stoner < Formula
     assert_match "work folder:", shell_output("#{bin}/stoner setup --dry-run --no-import --root #{testpath}/work")
     assert_path_exists pkgshare/"skills/stoner/SKILL.md"
     refute_path_exists testpath/".claude/skills/stoner"
-    assert_match "brew upgrade bitg4after/tap/stoner", shell_output("#{bin}/stoner update")
+    fake_brew = testpath/"brew"
+    fake_brew.write <<~SH
+      #!/bin/sh
+      test "$*" = "outdated bitg4after/tap/stoner" || exit 2
+      echo stoner
+      exit 1
+    SH
+    fake_brew.chmod(0755)
+    ENV["PATH"] = "#{testpath}:#{ENV.fetch("PATH")}"
+    assert_equal "stoner", shell_output("#{bin}/stoner update --check").strip
     assert_match "practice environment ready", shell_output("#{bin}/stoner practice start")
   end
 end

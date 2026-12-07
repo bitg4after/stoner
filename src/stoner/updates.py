@@ -14,6 +14,8 @@ from stoner.proc import run
 _EN = {
     "Homebrew 설치 · 확인: {check} · 업데이트: {upgrade}":
         "Homebrew install · check: {check} · update: {upgrade}",
+    "Homebrew 최신": "Homebrew is up to date",
+    "Homebrew 업데이트 확인 실패: {error}": "Homebrew update check failed: {error}",
     "업데이트 있음 {cur} → {new} · stoner update": "update available {cur} → {new} · stoner update",
     "업데이트 있음 (변경 {n}개) · stoner update": "update available ({n} changes) · stoner update",
     "최신 ({version}, {branch})": "up to date ({version}, {branch})",
@@ -142,9 +144,23 @@ def check_in_background(conn: sqlite3.Connection, now: float) -> None:
 
 
 def run_check(quiet: bool) -> int:
-    if distribution.brew_prefix():
+    if prefix := distribution.brew_prefix():
+        try:
+            brew = distribution.brew_command(prefix)
+            if brew is None:
+                raise FileNotFoundError("brew")
+            result = subprocess.run([brew, "outdated", distribution.BREW_FORMULA], capture_output=True, text=True,
+                                    env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1"})
+            # With a named formula, Homebrew exits 1 when it prints an outdated package.
+            output = result.stdout.strip()
+            if result.returncode and (result.returncode != 1 or not output):
+                raise ValueError(result.stderr.strip() or f"brew outdated ({result.returncode})")
+        except (OSError, ValueError) as exc:
+            if not quiet:
+                print(t("Homebrew 업데이트 확인 실패: {error}", error=exc), file=sys.stderr)
+            return 1
         if not quiet:
-            print(brew_update_message())
+            print(output or t("Homebrew 최신"))
         return 0
     conn = store.connect()
     result = check(conn, time.time(), force=True)
