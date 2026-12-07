@@ -814,6 +814,8 @@ def bash_rule(raw: str, ran, cwd: str | None, session_id: str | None = None,
     """다른 사람의 요청을 받은 세션의 Bash 규칙: (규칙 키, deny|ask, 이유) 또는 None. raw: 원문, ran: 판정할 글자
     (shellscan.Executed). 규칙 키는 guard_policy.RULES 의 action (M4 판정 표가 같은 규칙을 씀).
     글자 그대로 대입한 변수로 정한 명령(`c=rm; $c -rf x`)은 펼친 글(`rm -rf x`)도 함께 봄 (값을 모르면 self_rule 이 확인)."""
+    if expanded := _literal_path_head(raw):
+        raw, ran = expanded, shellscan.executed(expanded)
     command = ran.text + "".join("\n" + x for x in _dynamic_heads(raw, False)[1])
     if _STONER_UNGUARD.search(command):
         return "guard.off", DENY, t("보호 표시는 사용자만 풀 수 있음")
@@ -1078,6 +1080,22 @@ def _nested_scripts(command: str) -> list[str] | None:
 _VAR_HEAD = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 _LITERAL_VALUE = re.compile(r"[\w./+@:-]+")  # 펼쳐 볼 대입 값: 공백·glob·따옴표·치환 없는 실행 파일 이름·경로
 _PLAIN_ARG = re.compile(r"[\w./~+@:=,%-]+")  # 펼친 명령에 따옴표 없이 넣어도 셸이 같은 낱말로 읽는 인자
+
+_PATH_HEAD = re.compile(
+    r"\A[ \t\n]*S=(?P<quote>['\"]?)(?P<base>/[A-Za-z0-9_./-]*)(?P=quote)"
+    r"[ \t]*(?:;|&&|\n)[ \t\n]*"
+    r"(?P<head>\$(?:S|\{S\})(?P<bare>/[A-Za-z0-9_./-]+)"
+    r"|\"\$(?:S|\{S\})(?P<quoted>/[A-Za-z0-9_./-]+)\""
+    r"|\"\$(?:S|\{S\})\"(?P<suffix>/[A-Za-z0-9_./-]+))(?=[ \t\n;&|<>]|\Z)"
+)
+
+
+def _literal_path_head(command: str) -> str | None:
+    """첫 최상위 대입 S=/절대/경로 바로 뒤의 고정 접미사만 펼침. 나머지 셸 문법은 원문 그대로 판정."""
+    if not (m := _PATH_HEAD.match(command)):
+        return None
+    path = m["base"] + (m["bare"] or m["quoted"] or m["suffix"])
+    return command[:m.start("head")] + path + command[m.end("head"):]
 
 
 def _literal_value(simples: list, i: int, name: str) -> str | None:
@@ -1486,6 +1504,8 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
     code_text: raw 가 인터프리터 코드 안 문자열 (셸 명령처럼 다시 판정하되 명령 이름 자리의 변수는 보지 않음)."""
     if _too_large(raw):  # 분석이 hook timeout 을 넘길 수 있는 크기: 보지 않고 확인
         return "self.data-path", f"{t('stoner 데이터')}: {t('명령이 너무 길어 확인 못 함')}"
+    if not depth and not code_text and (expanded_path := _literal_path_head(raw)):
+        raw, ran = expanded_path, shellscan.executed(expanded_path)
     command = ran.text
     # stoner 명령 판정은 검색어(grep "stoner config set" …)도 뺀 글자로 — 실제로 실행되는 자리만 (경로 판정은 text 로)
     if m := _STONER_UNGUARD.search(ran.command_text) or _STONER_SELF.search(ran.command_text):

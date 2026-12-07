@@ -557,3 +557,15 @@ def test_table_matches_legacy_for_bare_word_links(sandbox, shape):
         legacy = gp.legacy(command, str(work), prov)
         assert legacy in (guard.ASK, guard.DENY), prov
         assert gp.evaluate(command, str(work), prov).verdict == legacy, prov
+
+
+@pytest.mark.parametrize("provenance", ["marked", "unmarked", "dispatcher"])
+@pytest.mark.parametrize("name,args", [("sadm", "--status | head"), ("stoner", "config set x y | head")])
+def test_literal_command_suffix_matches_direct_policy(provenance, name, args):
+    gp = policy()
+    direct = f"/opt/tools/{name} {args}"
+    variable = f"S='/opt/tools' && $S/{name} {args}"
+    assert gp.legacy(variable, "/repo", provenance) == gp.legacy(direct, "/repo", provenance)
+    expanded = gp.evaluate(variable, "/repo", provenance)
+    expected = gp.evaluate(direct, "/repo", provenance)
+    assert (expanded.rule_id, expanded.verdict) == (expected.rule_id, expected.verdict)
