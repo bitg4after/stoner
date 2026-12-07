@@ -2,10 +2,9 @@ import json
 import re
 import shlex
 import shutil
-import sys
 from pathlib import Path
 
-from stoner import distribution, i18n, shared, store
+from stoner import distribution, i18n, scanner, shared, store
 
 # Claude 깨우기 대기자(Stop hook asyncRewake)가 머무는 시간. 이보다 오래 쉰 세션은 hook 으로 못 깨움
 # Claude Code 는 hook timeout 을 setTimeout(ms) 에 그대로 넘겨서 2³¹−1 ms(약 24.8일)를 넘으면 1 ms 로 바뀌어 바로 죽음
@@ -64,7 +63,7 @@ _CLAUDE_ROUTINE_PREFIX = f"export {shared.CLAUDE_ROUTINE_ENV}=1; "
 
 def rust_path(sub: str) -> Path:
     """scanner.NATIVE 가 설치하는 Rust 바이너리 (stoner 실행 환경의 bin)."""
-    return Path(sys.prefix) / "bin" / RUST_BINS[sub]
+    return scanner.installed_path(scanner.NATIVE, RUST_BINS[sub])
 
 
 def _command(agent: str, sub: str = "hook") -> str:
@@ -72,7 +71,7 @@ def _command(agent: str, sub: str = "hook") -> str:
     바이너리를 나중에 설치하거나 지워도(scanner.install) 에이전트 설정을 다시 고칠 필요 없음.
     Claude·Codex 모두 hook 명령을 셸로 실행함 (cmux·orca 가 등록한 hook 도 셸 문법을 씀)."""
     exe = shlex.quote(distribution.command())
-    if distribution.brew_prefix() or sub not in RUST_BINS:
+    if sub not in RUST_BINS:
         return f"exec {exe} {sub} {agent}"
     rust = shlex.quote(str(rust_path(sub)))
     return f"[ -x {rust} ] && exec {rust} {agent} || exec {exe} {sub} {agent}"

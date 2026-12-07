@@ -31,9 +31,13 @@ brew install bitg4after/tap/stoner
 stoner setup                             # 작업 폴더를 직접 정하려면: --root ~/code
 ```
 
-setup에서 에이전트 훅·MCP·스킬을 등록함. Codex 설정을 적용하기 전에는 각각 동의를 받음. `stoner setup --dry-run`은 요약을 보여 주고 `stoner setup --dry-run --verbose`는 전체 변경 내역과 점검 결과를 보여 줌. 미리보기 중 stoner의 로컬 DB가 초기화될 수 있음. Formula는 Python 스캐너·훅·MCP를 제공함. 선택 기능인 Rust 바이너리나 agentnet Python extras가 필요하면 Git checkout 방식으로 설치.
+setup에서 에이전트 훅·MCP·스킬을 등록함. Codex 설정을 적용하기 전에는 각각 동의를 받음. `stoner setup --dry-run`은 요약을 보여 주고 `stoner setup --dry-run --verbose`는 전체 변경 내역과 점검 결과를 보여 줌. 미리보기 중 stoner의 로컬 DB가 초기화될 수 있음.
+
+Homebrew는 Rust를 빌드 의존성으로 설치하고, 설치·업그레이드 시 훅·대기자·MCP 서버·worktree 스캐너를 소스에서 빌드함. Rust 툴체인이 준비된 Apple Silicon 테스트 환경에서 Stoner 빌드는 약 30초 걸림. 첫 툴체인 다운로드와 기기 성능에 따라 시간이 더 걸릴 수 있음. Cargo 빌드가 실패한 구성 요소는 Python으로 동작함. agentnet Python extras가 필요하면 Git checkout 방식으로 설치.
 
 `brew update`로 tap 정보를 갱신하고, `brew outdated bitg4after/tap/stoner`로 확인하고, `brew upgrade bitg4after/tap/stoner`로 업데이트. Homebrew의 `stoner setup`으로 등록한 훅·MCP·launchd 작업·스킬은 업그레이드 후에도 같은 경로를 사용함. 실행 중인 에이전트 세션은 MCP를 다시 불러오도록 재시작. 상시 listen을 쓰면 업그레이드 후 `stoner listen --restart`를 실행.
+
+Stoner 0.2.1 이하에서 업그레이드했다면 `stoner setup`을 다시 실행해 기존 훅과 MCP 등록을 Rust로 전환.
 
 Git checkout에서 전환할 때는 PATH에 Homebrew의 bin 디렉터리를 먼저 두고 기존 작업 폴더로 Homebrew 버전의 `stoner setup`을 실행. 이전에 등록한 launchd 작업은 Homebrew 실행 파일을 쓰도록 다시 등록.
 

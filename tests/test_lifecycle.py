@@ -491,7 +491,7 @@ def test_homebrew_update_setup_and_commands(tmp_path, monkeypatch, capsys):
     assert not scanner.install(ask_rust=True)
     assert install.mcp_command() == [str(opt / "bin/stoner"), "mcp"]
     assert install.schedule_plist(600)["ProgramArguments"][0] == str(opt / "bin/stoner")
-    assert hooks_install._command("codex") == f"exec {opt}/bin/stoner hook codex"
+    assert hooks_install._command("codex").endswith(f" || exec {opt}/bin/stoner hook codex")
     with pytest.raises(SystemExit) as rejected:
         monkeypatch.setattr(sys, "argv", ["stoner", "update", "--source", "example"])
         cli.main()
@@ -501,6 +501,38 @@ def test_homebrew_update_setup_and_commands(tmp_path, monkeypatch, capsys):
     with store.connect() as conn:
         store.set_setting(conn, "update_behind", "2")
         assert updates.notice(conn) is None
+
+
+def test_homebrew_native_binaries_use_stable_paths(tmp_path, monkeypatch):
+    from stoner import distribution, git_scan, scanner
+
+    keg = tmp_path / "Cellar/stoner/0.2.2"
+    opt = tmp_path / "opt/stoner"
+    opt.parent.mkdir()
+    opt.symlink_to(keg)
+    bin_dir = keg / "libexec/bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(bin_dir.parent))
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: opt)
+    monkeypatch.setattr(lifecycle, "in_home_venv", lambda: False)
+    monkeypatch.delenv("STONER_SCAN", raising=False)
+    monkeypatch.delenv("STONER_SCAN_BIN", raising=False)
+    for crate in scanner.crates():
+        for name in crate.bins:
+            (bin_dir / name).touch(mode=0o755)
+
+    stable_bin = opt / "libexec/bin"
+    assert scanner.install(ask_rust=True)
+    assert git_scan.scanner_binary() == str(stable_bin / "stoner-scan")
+    assert install.mcp_command() == [str(stable_bin / "stoner-mcp")]
+    assert hooks_install._command("claude") == (
+        f"[ -x {stable_bin}/stoner-hook ] && exec {stable_bin}/stoner-hook claude "
+        f"|| exec {opt}/bin/stoner hook claude"
+    )
+    assert hooks_install.rust_path("hook-wait") == stable_bin / "stoner-wait"
+    assert scanner.uninstall(dry_run=False) == []
+    (bin_dir / "stoner-mcp").chmod(0o644)
+    assert install.mcp_command() == [str(opt / "bin/stoner"), "mcp"]
 
 
 def test_homebrew_skill_link_replaces_versioned_link(tmp_path, monkeypatch):

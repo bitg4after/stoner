@@ -24,6 +24,9 @@ uv build --wheel --out-dir "$temp/bundle" .
 test -f "$temp/bundle/stoner-$version-py3-none-any.whl"
 cp -R LICENSE README.md README.ko.md pyproject.toml docs skills tutorial tutorial.sh "$temp/bundle/share/"
 cp scripts/demo_data.py "$temp/bundle/share/scripts/"
+cp -R native scanner "$temp/bundle/"
+mkdir -p "$temp/bundle/src/stoner"
+cp -R src/stoner/shared "$temp/bundle/src/stoner/"
 asset="$output/stoner-$version-homebrew.tar.gz"
 tar -czf "$asset" -C "$temp/bundle" .
 shasum -a 256 "$asset"
