@@ -715,6 +715,8 @@ def test_checkout_brew_migration(fake_homebrew, monkeypatch, capfd, failure):
         monkeypatch.setenv("TEST_BOOTSTRAP_FAILURE", plists[1].name)
     if failure is None:
         monkeypatch.setenv("TEST_UNLOADED_LABEL", plists[2].stem)
+        monkeypatch.chdir(db.parent)
+        monkeypatch.setenv("STONER_DB", db.name)
     assert lifecycle.update() == int(bool(failure))
     log = calls.read_text()
     assert "install bitg4after/tap/stoner" in log
@@ -730,6 +732,7 @@ def test_checkout_brew_migration(fake_homebrew, monkeypatch, capfd, failure):
     output = capfd.readouterr().out
     assert "Switched to Homebrew" in output and "required items" in output
     assert not link.is_symlink()
+    assert (db.parent / "backups").is_dir()
     assert all(str(exe) in path.read_text() for path in configs)
     assert all(path.readlink() == exe.parents[1] / "share/stoner/skills/stoner" for path in skills)
     for path in plists:

@@ -315,7 +315,7 @@ def _save_path(rollback: ExitStack, path: Path, *, follow_link: bool = True) -> 
         rollback.callback(_restore, path.unlink, True)
 
 
-def _brew_registrations(exe: Path, rollback: ExitStack) -> None:
+def _brew_registrations(exe: Path, env: dict[str, str], rollback: ExitStack) -> None:
     home = Path.home()
     claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home).expanduser()
     claude_config = claude_home / ".claude.json"
@@ -325,7 +325,7 @@ def _brew_registrations(exe: Path, rollback: ExitStack) -> None:
     for path in install.SKILL_TARGETS:
         _save_path(rollback, path, follow_link=False)
     for args in (["install-hooks"], ["install-mcp", "--no-codex-approve"], ["install-skill"]):
-        subprocess.run([str(exe), *args], stdin=subprocess.DEVNULL, cwd=home, check=True)
+        subprocess.run([str(exe), *args], stdin=subprocess.DEVNULL, cwd=home, env=env, check=True)
 
     # Some older install-mcp commands report failures without returning a nonzero exit status.
     native = exe.parent.parent / "libexec/bin/stoner-mcp"
@@ -414,7 +414,8 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
                 elif target.exists():
                     _save_path(rollback, target)
                     target.unlink()
-            _brew_registrations(exe, rollback)
+            env = {**os.environ, **paths}
+            _brew_registrations(exe, env, rollback)
             _brew_launch_agents(exe, paths, rollback)
             link = link_path()
             if migrating and link.is_symlink() and link.resolve() == (venv_dir() / "bin/stoner").resolve():
@@ -429,7 +430,7 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
     if not command or Path(command).resolve() != exe.resolve():
         print(t("PATH 에서 {exe} 를 먼저 사용", exe=exe))
     print(t("hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜"))
-    subprocess.run([str(exe), "doctor", "--compact"], stdin=subprocess.DEVNULL)
+    subprocess.run([str(exe), "doctor", "--compact"], stdin=subprocess.DEVNULL, env=env)
     return 0
 
 
