@@ -1,6 +1,6 @@
 [project]
 name = "stoner"
-version = "0.2.0"
+version = "0.2.1"
 description = "개인용 에이전트 작업 현황 관제"
 requires-python = ">=3.12"
 license = "Apache-2.0"
