@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 수정
+
+- Rust와 Python MCP 서버가 `initialize` 응답에 각 서버의 Stoner 버전을 표시합니다.
+
 ## [0.2.2] - 2026-12-07
 
 ### 변경

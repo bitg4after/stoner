@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -346,6 +347,13 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
         results[impl] = mcp_requests(server, cfg.get("full", False))
         server.close()
         dumps[impl] = dump(tmp / "db.sqlite", tmp)
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    versions = {
+        impl: json.loads(dict(responses)["initialize"])["result"]["serverInfo"]["version"]
+        for impl, responses in results.items()
+    }
+    assert versions == {"py": expected_version, "rs": expected_version}
     diffs = [(label, a, b) for (label, a), (_, b) in zip(results["py"], results["rs"]) if a != b]
     assert not diffs, "\n".join(f"{label}\n  py={a}\n  rs={b}" for label, a, b in diffs[:5])
     assert dumps["py"] == dumps["rs"], first_diff(dumps["py"], dumps["rs"])
