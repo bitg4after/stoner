@@ -67,6 +67,7 @@ _EN = {
     "화면에 확인 창이 없음": "No dialog on screen",
     "세션 터미널을 모름": "Session terminal unknown",
     "키 입력 실패": "Key input failed",
+    "키 입력 결과를 모름 — 컴퓨터에서 확인": "Key input result unknown — check on the computer",
     "입력함 → {name}": "Typed into {name}",
     "입력 못 함 (쓰던 글이나 확인 창이 있음)": "Could not type (draft or dialog open)",
     "입력 못 함 (그 세션 화면을 못 찾음)": "Could not type (session screen not found)",

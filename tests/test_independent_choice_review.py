@@ -313,3 +313,19 @@ def test_button_post_result_write_failure_does_not_repeat_post(disp, monkeypatch
     remote.flush(conn, channel, 111.0, CHAT)
     assert len(channel.sent) == 2 and len(channel.buttons) == 1
     assert state(conn, token) == "posting"
+
+
+def test_every_remote_message_has_an_english_translation():
+    """Every literal passed to remote.t() needs an _EN entry, or English users see Korean."""
+    import ast
+    import re
+    from pathlib import Path
+
+    tree = ast.parse(Path(remote.__file__).read_text())
+    missing = sorted({
+        node.args[0].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "t" and node.args
+        and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        and re.search("[가-힣]", node.args[0].value) and node.args[0].value not in remote._EN
+    })
+    assert missing == []
