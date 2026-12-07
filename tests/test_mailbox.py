@@ -247,3 +247,17 @@ def test_cli_inbox_puts_channel_requests_first_and_folds_repeated_events(env, ca
     assert "11건" in folded and f"#{waits[0]}" not in folded and folded.endswith("…")
     cli.cmd_inbox(argparse.Namespace(session="s1", all=True, since=None))  # --all 은 그대로 전부
     assert sum(line.startswith("#") for line in capsys.readouterr().out.splitlines()) == 14
+
+
+def test_inbox_same_time_messages_keep_insert_order_like_v0_2_0(env):
+    """같은 시각 메시지는 넣은 순서 (v0.2.0 과 같음: 최근 시각 먼저, 동시각은 rowid 오름차순). top 용 created_at 인덱스가 있어도."""
+    conn = store.connect()
+    ids = [send(conn, to_type="session", to_value="s1", body=f"m{i}", now=ts)
+           for i, ts in enumerate([100.0, 100.0, 100.0, 50.0, 200.0])]
+    with conn:
+        mailbox.mark_delivered(conn, ids, "s1", "test", 300.0)
+    expect = [ids[4], ids[0], ids[1], ids[2], ids[3]]  # v0.2.0(fd52618) 으로 같은 DB 를 돌린 결과
+    assert [m.id for m, _, _ in mailbox.inbox(conn, "s1")] == expect
+    assert [m.id for m, _, _ in mailbox.inbox(conn, None)] == expect
+    assert [m.id for m, _, _ in mailbox.inbox(conn, "s1", limit=2)] == expect[:2]
+    assert [m.id for m, _, _ in mailbox.inbox(conn, None, limit=2)] == expect[:2]

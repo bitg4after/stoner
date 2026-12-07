@@ -116,9 +116,14 @@ class Memo:
 
 COLUMNS = ("id, body, author, work_unit_id, worktree_path, created_at, done_at, kind, source, until_at, changed_at, "
            "for_user")
-# 승인 메모 (종류 칸 approved, 종류 칸이 빈 옛 메모는 본문 머리표). top 이 메모 탭과 승인 탭을 가를 때 씀
-APPROVED_SQL = ("(COALESCE(kind, '') = 'approved' OR (COALESCE(kind, '') = '' AND (ltrim(body, ' ' || char(9, 10, 13)) LIKE '[APPROVED]%' "
-                "OR ltrim(body, ' ' || char(9, 10, 13)) LIKE '[승인]%')))")
+# 승인 메모 (종류 칸 approved, 종류 칸이 빈 옛 메모는 본문 머리표). top 이 승인 메모를 고를 때 씀.
+# Memo.kind 와 똑같이 판정: 앞 공백은 str.lstrip() 이 떼는 문자 전부(NBSP·전각 공백 포함), 머리표는 대소문자 구분
+# (LIKE 는 영문 대소문자를 무시해서 substr 비교)
+_LSTRIP_SQL = "ltrim(body, char({}))".format(", ".join(str(c) for c in range(0x3001) if chr(c).isspace()))
+APPROVED_SQL = ("(COALESCE(kind, '') = 'approved' OR (COALESCE(kind, '') = '' AND ("
+                + " OR ".join(f"substr({_LSTRIP_SQL}, 1, {len(tag)}) = '{tag}'"
+                              for tag, k in _BODY_TAGS.items() if k == "approved")
+                + ")))")
 # 사람이 직접 남긴 메모. author 가 비었다는 것만으로는 사람으로 안 봄 — 세션을 모르는 MCP·Rust MCP·옛 메모도 author 가 빔.
 # 근거는 **지금 본문**에 묶임 (human_ids): origin(top·terminal·channel) 을 붙인 때의 본문 해시(origin_hash)가 지금 본문과 같거나,
 # origin 이 없던 옛 채널 /memo 메모는 받은 원문(inbound.text)에 지금 본문이 그대로 있어야 함. 다른 경로(MCP·Rust MCP·세션)가

@@ -515,10 +515,11 @@ def inbox(conn, session_id: str | None, limit: int = 50,
         rows = conn.execute(
             f"SELECT {', '.join('m.' + c.strip() for c in READ_COLUMNS.split(','))}, d.delivered_at, d.acked_at "
             "FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? AND m.created_at > ? "
-            "ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?", (session_id, after, limit)).fetchall()
+            "ORDER BY m.created_at DESC, m.rowid LIMIT ?", (session_id, after, limit)).fetchall()
     else:
+        # 같은 시각은 넣은 순서 (v0.2.0 과 같음). 정렬 기준이 없으면 top 용 created_at 인덱스에 따라 순서가 바뀜 (Rust 와 같은 기준)
         rows = conn.execute(f"SELECT {READ_COLUMNS}, NULL, NULL FROM message WHERE created_at > ? "
-                            "ORDER BY created_at DESC, rowid DESC LIMIT ?", (after, limit)).fetchall()
+                            "ORDER BY created_at DESC, rowid LIMIT ?", (after, limit)).fetchall()
     return [(_row(r[:14]), r[14], r[15]) for r in rows]
 
 
