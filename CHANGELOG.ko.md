@@ -6,17 +6,21 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-07
+
 ### 변경
 
-- `stoner update`에서 Git checkout의 Homebrew 전환 확인 및 Homebrew 설치 업그레이드. hook·MCP·스킬과 기존 listen·sync·watchdog 등록 갱신. `--check`는 새 버전 확인만 수행.
+- 터미널에서 `stoner update`를 실행하면 Homebrew 설치는 `brew upgrade`로 업데이트할 수 있습니다. Git checkout은 화면에 표시된 확인 번호를 입력하면 Homebrew로 이전할 수 있습니다. 훅·MCP·스킬·기존 백그라운드 작업을 갱신하며, 등록에 실패하면 이전 설치 구성을 복구합니다. (#200)
 
 ### 추가
 
-- `stoner remote escalate --surface <uuid>` 로 dispatcher 가 cmux 탭의 Codex 위험 명령 확인창 하나를 사용자 승인 전용 대화로 올릴 수 있습니다. 답은 사용자의 `/run` 코드·버튼으로만 하고, 같은 확인창이 그 탭에 그대로 있을 때만 키를 넣습니다.
+- dispatcher는 `stoner remote escalate --surface <uuid>`로 cmux 탭에 열린 Codex 위험 명령 확인창을 사용자 승인 전용 대화로 보낼 수 있습니다. Stoner는 Codex 훅 기록과 확인창이 일치하는지 확인하고, 같은 창이 계속 열려 있을 때만 사용자의 코드 또는 버튼 응답을 반영합니다. (#201)
 
 ### 수정
 
-- Rust와 Python MCP 서버가 `initialize` 응답에 각 서버의 Stoner 버전을 표시합니다.
+- Python과 Rust MCP 서버가 클라이언트 연결 시 설치된 Stoner 버전을 표시합니다. (#197)
+- 텔레그램 선택지 답변을 원래 질문, 요청자, 메뉴, 턴에 연결합니다. 늦은 답변이 새 질문에 입력되는 문제를 고쳤으며, 대기 중인 compact 요청은 계속 추적합니다. 일반 프롬프트는 Rust 훅에서도 처리합니다. (#198)
+- 키 입력 여부를 확인할 수 없을 때 영어 설정에서도 안내를 영어로 표시합니다. (#199)
 
 ## [0.2.2] - 2026-12-07
 

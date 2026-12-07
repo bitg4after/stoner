@@ -6,17 +6,21 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-07
+
 ### Changed
 
-- `stoner update` offers to switch Git checkout installations to Homebrew and upgrades existing Homebrew installations. It refreshes hooks, MCP, skills and existing listen, sync and watchdog jobs. Use `--check` to check for a new version.
+- From a terminal, `stoner update` upgrades Homebrew installations through `brew upgrade` and can migrate a Git checkout to Homebrew after you type the displayed confirmation number. It refreshes hooks, MCP, skills, and existing background jobs. If registration fails, Stoner restores the previous setup. (#200)
 
 ### Added
 
-- `stoner remote escalate --surface <uuid>` lets the dispatcher send one risky Codex command prompt from a cmux tab to the user's approval conversation. Only the user's `/run` code or button answers it, and keys go in only while the same prompt is still on that tab.
+- Dispatchers can send a risky Codex confirmation prompt from cmux to the user's approval chat with `stoner remote escalate --surface <uuid>`. Stoner checks the prompt against the Codex hook record and applies the user's code or button response only while the same prompt is still open. (#201)
 
 ### Fixed
 
-- The Rust and Python MCP servers now report their Stoner version in the `initialize` response.
+- The Python and Rust MCP servers report the installed Stoner version when a client connects. (#197)
+- Telegram choice replies apply only to the original question, requester, menu, and turn. Delayed replies cannot answer a newer question, and pending compact requests stay registered. The Rust hook also handles ordinary prompts. (#198)
+- English users now see a translated notice when Stoner cannot confirm whether a key was delivered. (#199)
 
 ## [0.2.2] - 2026-12-07
 
