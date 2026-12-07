@@ -69,3 +69,19 @@ When Codex asks for a supported local shell command in this directory, the bot s
 On Codex CLI 0.172.0, start a Plan mode turn with `stoner codex-telegram --plan --telegram-user <your-numeric-user-id> 'Ask me to choose an option'`. Telegram supports one blocking question with two or three predefined choices. A free-text answer requires an interactive Codex session. An unsupported question, an expired card, or a delivery failure ends the dedicated turn without an answer. Review the prompt and start a new turn in interactive Codex.
 
 To read the Codex Telegram approval ledger, run `stoner approval`. Make the decision in the Telegram card for this turn.
+
+## Escalating a risky Codex prompt from a cmux tab
+
+The dispatcher keeps handling safe Codex prompts in worker tabs itself. When a command prompt is risky (it changes the real home or DB, deletes, pushes, publishes or installs) and the user is away from the computer, the dispatcher can hand that one prompt to the user:
+
+```bash
+stoner remote escalate --surface <cmux-surface-uuid> --reason "force push to main"
+```
+
+Stoner reads that tab's screen, takes the Codex `Would you like to run the following command?` prompt and records the command with a hash of the prompt text. The listener posts the command and a one-time `/run` code (and **Run** / **Deny** buttons when they are on) to the user's approval conversation, the same place as risky Claude prompts ([user-run v1](spec/user-run-v1.md)). The main chat only gets a masked notice. The agent's own `Reason:` line is not shown; the dispatcher's `--reason` is shown as a dispatcher note.
+
+- Only the user's code or button press answers. The dispatcher can escalate but cannot approve. The command refuses callers other than the dispatcher session; a record written to the DB some other way is not trusted either (see the next point).
+- Before posting and again right before typing a key, the listener re-reads the same tab. Keys go in only when the prompt text hash and the command match the escalated prompt and the session still runs in that tab. Otherwise the request is closed as stale and nothing is typed.
+- Allowing presses Enter only when the selection is on the one-time option (`Yes, proceed`). Denying presses Esc (`No, and tell Codex what to do differently`).
+- Codes are one-time, expire with the remote-answer TTL, and are accepted only from the approved user in the approval conversation. The same prompt is escalated once.
+- Commands with secret-like values or hidden characters, file edit prompts and other prompt kinds are refused. Answer those on the computer.

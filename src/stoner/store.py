@@ -756,6 +756,9 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("engine_receipt", "fallback_state", "TEXT"),
               # 이 확인 창과 함께 연 대기(session_wait.tool_use_id)의 키 (waittab.tool_key) — 그 창이 아직 열려 있는지 볼 때
               ("remote_ask", "wait_key", "TEXT"),
+              # dispatcher 가 올린 Codex 위험 확인창 (remote.escalate): 그 cmux 탭과 화면 확인창 본문 해시. 키는 같은 탭·같은 해시일 때만
+              ("remote_ask", "escalated_surface", "TEXT"), ("remote_ask", "screen_hash", "TEXT"),
+              ("remote_ask", "escalate_note", "TEXT"),
               # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
               ("memo", "origin", "TEXT"),
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐

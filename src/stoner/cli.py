@@ -1649,6 +1649,9 @@ def main() -> None:
     ra.add_argument("token")
     ra.add_argument("answer", help=t("보기 번호·이름 또는 사용자가 쓴 말 그대로"))
     ra.add_argument("--ref", required=True, metavar="MSG_ID", help=t("그 답이 담긴 사용자 채널 메시지 ID"))
+    re_p = rem_sub.add_parser("escalate", help=t("Codex 탭의 위험 확인창을 사용자 승인 전용 대화로 올림 (허용·거부는 사용자만)"))
+    re_p.add_argument("--surface", required=True, metavar="UUID", help=t("그 Codex 세션의 cmux 탭(surface) UUID"))
+    re_p.add_argument("--reason", help=t("사용자에게 보일 dispatcher 메모 (짧게)"))
     inbox_p = sub.add_parser("inbox", help=t("받은 메시지 목록"))
     inbox_p.add_argument("--session")
     inbox_p.add_argument("--all", action="store_true", help=t("모든 메시지"))
@@ -1873,7 +1876,10 @@ def main() -> None:
         cmd_send(args)
     elif args.command == "remote":
         from stoner import remote
-        remote.answer_main(args.token, args.answer, args.ref)
+        if args.remote_cmd == "escalate":
+            remote.escalate_main(args.surface, args.reason)
+        else:
+            remote.answer_main(args.token, args.answer, args.ref)
     elif args.command == "run":
         userrun.main(args)
     elif args.command == "listen":

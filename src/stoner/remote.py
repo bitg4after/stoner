@@ -131,6 +131,20 @@ _EN = {
         "The answer must match the single option number or label in the --ref message",
     "입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)":
         "An input-wait answer must be the user's own words (found in the --ref message)",
+    "dispatcher 판단": "dispatcher judgment",
+    "escalate 는 dispatcher 세션만 쓸 수 있음": "Only the dispatcher session can escalate",
+    "그 cmux 탭에서 도는 Codex 세션을 찾지 못함: {surface}": "No Codex session found running in cmux tab {surface}",
+    "그 탭 화면에서 Codex 명령 확인창을 찾지 못함 (명령 실행 확인창만 올릴 수 있음)":
+        "No Codex command approval prompt found on that tab (only command-run prompts can be escalated)",
+    "명령에 비밀값 모양·숨은 문자가 있어 원격 승인 대상 아님 — 컴퓨터에서 확인":
+        "The command contains a secret-like value or hidden characters, so it cannot be approved remotely — answer on the computer",
+    "이미 올림 (token {token})": "Already escalated (token {token})",
+    "올림 (token {token}) — listen 이 승인 전용 대화로 보냄 (사용자가 /run 코드·버튼으로 허용·거부)":
+        "Escalated (token {token}) — listen sends it to the approval conversation (the user allows or denies with "
+        "the /run code or buttons)",
+    "화면의 확인창이 올린 때와 다름": "The prompt on screen differs from the escalated one",
+    "확인창 선택이 '한 번 허용' 에 있지 않음 — 컴퓨터에서 확인":
+        "The prompt's selection is not on 'allow once' — answer on the computer",
 }
 t = i18n.translator(_EN)
 
@@ -1346,17 +1360,18 @@ def _renotify(conn, row: dict) -> bool:
     return _open_on_screen(conn, row)
 
 
-def _screen(term: adapters.Term) -> str:
+def _screen(term: adapters.Term, lines: int = 40) -> str:
     if term.kind == "herdr":
-        return run(["herdr", "pane", "read", term.id, "--source", "visible", "--lines", "40"], timeout=5) or ""
+        return run(["herdr", "pane", "read", term.id, "--source", "visible", "--lines", str(lines)], timeout=5) or ""
     if term.kind == "orca":
-        out = run(["orca", "terminal", "read", "--terminal", term.id, "--screen", "--limit", "40", "--json"], timeout=5)
+        out = run(["orca", "terminal", "read", "--terminal", term.id, "--screen", "--limit", str(lines), "--json"],
+                  timeout=5)
         try:
             return "\n".join(json.loads(out)["result"]["terminal"]["tail"]) if out else ""
         except (ValueError, KeyError, TypeError):
             return ""
     exe = adapters.cmux_cli()
-    return (run([exe, "read-screen", "--surface", term.id, "--lines", "40"], timeout=5,
+    return (run([exe, "read-screen", "--surface", term.id, "--lines", str(lines)], timeout=5,
                 env=adapters._cmux_env()) or "") if exe else ""
 
 
@@ -1710,6 +1725,8 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
     if not surface:
         return t("세션 터미널을 모름"), None
+    if row.get("screen_hash"):  # dispatcher 가 올린 Codex 확인창: 같은 탭·같은 본문 해시일 때만 키 (escalate)
+        return _answer_escalated(row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
         return t("이미 처리됐거나 만료됨"), None
     screen = _screen(surface)
@@ -1791,6 +1808,140 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
     conn.execute("UPDATE remote_ask SET state = 'done', answered_at = ?, answer = ? WHERE token = ?",
                  (now, text[:200], row["token"]))
     return t("입력함 → {name}", name=_name(conn, row["session_id"]))
+
+
+# ---------- Codex 위험 확인창 올리기 (stoner remote escalate) ----------
+# Codex 탭의 명령 확인창은 hook 결정으로 답할 수 없고 화면 키로만 답함. dispatcher 가 안전한 것은 직접 처리하고
+# 위험해서 사용자를 기다릴 것만 명시적으로 올리면, 그 탭 화면의 확인창 본문을 읽어 위험 확인(runask)과 같은 승인 전용 대화로 보냄.
+# 승인 근거는 사용자 /run 코드·버튼뿐 (코드는 listen 메모리에만). 기록(remote_ask 행)은 누구나 쓸 수 있는 DB 라 믿지 않음:
+# 올릴 때(runask.offer)와 키 넣기 직전(_answer_escalated) 모두 listen 이 그 탭 화면을 다시 읽어 본문 해시·명령이 기록과 같을 때만.
+
+CODEX_RUN_HEAD = "Would you like to run the following command?"
+CODEX_ONCE = ("Yes, proceed", "Yes, just this once")     # 한 번만 허용 (Enter 로 고름)
+ESCALATED = "dispatcher 판단"                            # 위험 패턴에 안 걸렸지만 dispatcher 가 위험하다고 올린 것
+ESCALATE_LINES = 80
+_CODEX_OPTION = re.compile(r"^(?:([›❯>])\s*)?([1-9])\.\s+(.+?)$")
+_BOX_EDGE = re.compile(r"^\s*[│┃]\s?|\s?[│┃]\s*$")
+
+
+def codex_dialog(screen: str) -> dict | None:
+    """화면의 (맨 아래) Codex 명령 확인창: {command, hash, selected, options}. 없거나 모양이 다르면 None.
+    hash 는 머리글부터 보기까지 본문(선택 표시 제외) — 다른 명령·다른 보기·다른 사유면 달라짐."""
+    lines = [_BOX_EDGE.sub("", x).rstrip() for x in screen.splitlines()]
+    heads = [i for i, x in enumerate(lines) if x.strip() == CODEX_RUN_HEAD]
+    if not heads:
+        return None
+    start = heads[-1]
+    first = next((i for i in range(start + 1, len(lines)) if _CODEX_OPTION.match(lines[i].strip())), None)
+    if first is None:
+        return None
+    end = first
+    while end < len(lines) and _CODEX_OPTION.match(lines[end].strip()):
+        end += 1
+    options = [_CODEX_OPTION.match(x.strip()) for x in lines[first:end]]
+    if [m[2] for m in options] != [str(i) for i in range(1, len(options) + 1)] or sum(bool(m[1]) for m in options) != 1:
+        return None
+    body = lines[start + 1:first]
+    at = next((i for i, x in enumerate(body) if x.lstrip().startswith("$ ")), None)
+    if at is None:
+        return None
+    indent = len(body[at]) - len(body[at].lstrip())
+    cmd = [body[at].lstrip()[2:]] + [x[indent:] if x[:indent].strip() == "" else x.lstrip() for x in body[at + 1:]]
+    while cmd and not cmd[-1].strip():
+        cmd.pop()
+    command = "\n".join(cmd).strip()
+    if not command:
+        return None
+    texts = [" ".join(m[3].split()) for m in options]
+    block = "\n".join([CODEX_RUN_HEAD, *(x.strip() for x in body), *(f"{m[2]}. {x}" for m, x in zip(options, texts))])
+    return {"command": command, "hash": hashlib.sha256(block.encode()).hexdigest(),
+            "selected": next(x for m, x in zip(options, texts) if m[1]), "options": texts}
+
+
+def _codex_on(conn, surface: str) -> str | None:
+    """그 cmux 탭에서 (프로세스 tty 기준으로) 도는 살아 있는 Codex 세션. 하나가 아니면 None."""
+    found = [sid for (sid,) in conn.execute(
+        "SELECT session_id FROM agent_session WHERE agent = 'codex' AND ended_at IS NULL AND continued_in IS NULL")
+        if _surface(conn, sid) == adapters.Term("cmux", surface)]
+    return found[0] if len(found) == 1 else None
+
+
+def escalated_dialog(conn, row: dict) -> dict | None:
+    """올린 확인창이 지금도 그 탭 화면에 그대로 있으면 그 확인창, 아니면 None (탭이 바뀜·본문 해시 다름·명령 다름)."""
+    surface = _surface(conn, row["session_id"])
+    if not row.get("escalated_surface") or surface != adapters.Term("cmux", row["escalated_surface"]):
+        return None
+    d = codex_dialog(_screen(surface, lines=ESCALATE_LINES))
+    if not d or d["hash"] != row.get("screen_hash") or d["command"] != row.get("command"):
+        return None
+    return d
+
+
+def _answer_escalated(row: dict, choice: str, surface: adapters.Term, close) -> tuple[str, str | None]:
+    if choice not in ("y", "n") or surface != adapters.Term("cmux", row.get("escalated_surface") or ""):
+        return close("stale", t("화면의 확인창이 올린 때와 다름"))
+    d = codex_dialog(_screen(surface, lines=ESCALATE_LINES))
+    if not d:
+        return close("stale", t("화면에 확인 창이 없음"))
+    if d["hash"] != row["screen_hash"] or d["command"] != row["command"]:
+        return close("stale", t("화면의 확인창이 올린 때와 다름"))
+    if choice == "y":
+        if not d["selected"].startswith(CODEX_ONCE):
+            return close("stale", t("확인창 선택이 '한 번 허용' 에 있지 않음 — 컴퓨터에서 확인"))
+        sent = _cmux("send-key", "--force", "--surface", surface.id, "enter")
+    else:
+        sent = escape(surface)  # Codex: Esc = 'No, and tell Codex what to do differently'
+    if not sent:
+        return t("키 입력 실패"), None
+    return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
+
+
+def escalate(conn, surface: str, note: str | None, now: float, caller: str | None) -> str:
+    """dispatcher 가 Codex 탭의 위험 확인창을 사용자 승인 대화로 올림. 결과 글 (못 올리면 ValueError).
+    올리기만 함: 허용·거부는 사용자가 승인 전용 대화의 /run 코드·버튼으로만 (runask)."""
+    from stoner import mailbox
+    if not caller or not mailbox.is_dispatcher(conn, caller):
+        raise ValueError(t("escalate 는 dispatcher 세션만 쓸 수 있음"))
+    sid = _codex_on(conn, surface)
+    if not sid:
+        raise ValueError(t("그 cmux 탭에서 도는 Codex 세션을 찾지 못함: {surface}", surface=surface))
+    d = codex_dialog(_screen(adapters.Term("cmux", surface), lines=ESCALATE_LINES))
+    if not d:
+        raise ValueError(t("그 탭 화면에서 Codex 명령 확인창을 찾지 못함 (명령 실행 확인창만 올릴 수 있음)"))
+    command = d["command"]
+    if runask.has_secret(command) or runask._hidden(command):
+        raise ValueError(t("명령에 비밀값 모양·숨은 문자가 있어 원격 승인 대상 아님 — 컴퓨터에서 확인"))
+    if len(command) > FULL_MAX:
+        raise ValueError(t("명령이 길어 전체를 못 보여 줌 — 컴퓨터에서 확인해 주세요"))
+    old = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND screen_hash = ? AND answered_at IS NULL "
+                       "AND state IN ('queued', 'sent', 'done') AND created_at > ?",
+                       (sid, d["hash"], now - ttl(conn))).fetchone()
+    if old:
+        return t("이미 올림 (token {token})", token=old[0])
+    found = dangers(command, command)
+    wait = conn.execute("SELECT tool_use_id FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
+                        "AND reason = 'permission' AND since <= ? ORDER BY since DESC LIMIT 1", (sid, now)).fetchone()
+    token = secrets.token_hex(8)
+    # forwarded_at: dispatcher 가 올린 것이라 dispatcher 에 다시 넘기지 않고 채널로 바로 (가린 알림 + 승인 대화)
+    conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at, "
+                 "forwarded_at, command, wait_key, escalated_surface, screen_hash, escalate_note) "
+                 "VALUES (?, ?, 'permission', 'Bash', ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                 (token, sid, _clip(command), found[0] if found else ESCALATED, now, now, command,
+                  wait[0] if wait else None, surface, d["hash"], _clip(note or "", 200) or None))
+    _ledger(conn, now, token)
+    return t("올림 (token {token}) — listen 이 승인 전용 대화로 보냄 (사용자가 /run 코드·버튼으로 허용·거부)", token=token)
+
+
+def escalate_main(surface: str, note: str | None) -> None:
+    from stoner import mailbox
+    conn = store.connect()
+    try:
+        with conn:
+            print(escalate(conn, surface, note, time.time(), mailbox.caller_session(conn)))
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
 
 
 # ---------- dispatcher 중계 ----------
