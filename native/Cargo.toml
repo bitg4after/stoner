@@ -1,6 +1,6 @@
 [package]
 name = "stoner-native"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "stoner hook·hook-wait·MCP 서버의 Rust 구현 (선택 설치, 없거나 처리 못 하는 요청은 Python 으로 동작)"
 publish = false
