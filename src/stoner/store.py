@@ -561,6 +561,14 @@ CREATE TABLE IF NOT EXISTS session_wait (
     cleared_at      REAL,
     restore_failures INTEGER NOT NULL DEFAULT 0
 );
+-- Codex PermissionRequest hook 이 받은 대기 중 명령 원문 (remote.escalate 가 화면 명령과 맞춰 봄). stoner query 로 못 읽음
+CREATE TABLE IF NOT EXISTS codex_pending_command (
+    session_id      TEXT NOT NULL,
+    tool_key        TEXT NOT NULL,      -- waittab.tool_key (tool_use_id)
+    command         TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (session_id, tool_key)
+);
 -- 작업 세션 탭을 마지막으로 둔 레인 (lanes.py): running | idle | done. 처음 자리 잡기·이름 표시를 한 번만 하려고 씀
 CREATE TABLE IF NOT EXISTS session_lane (
     session_id      TEXT PRIMARY KEY,

@@ -132,6 +132,11 @@ _EN = {
     "입력 대기 답은 사용자가 쓴 말 그대로 (--ref 메시지 안에 있어야 함)":
         "An input-wait answer must be the user's own words (found in the --ref message)",
     "dispatcher 판단": "dispatcher judgment",
+    "Codex hook 이 기록한 대기 명령과 화면 명령이 같지 않음 (화면에 명령 전체가 안 보이거나 기록 없음) — 컴퓨터에서 확인":
+        "The screen command does not match the pending command recorded by the Codex hook (not fully visible or "
+        "not recorded) — answer on the computer",
+    "명령 안에 확인창 머리글·보기 모양 줄이 있어 원격 승인 대상 아님 — 컴퓨터에서 확인":
+        "The command contains prompt header or option shaped lines, so it cannot be approved remotely — answer on the computer",
     "escalate 는 dispatcher 세션만 쓸 수 있음": "Only the dispatcher session can escalate",
     "그 cmux 탭에서 도는 Codex 세션을 찾지 못함: {surface}": "No Codex session found running in cmux tab {surface}",
     "그 탭 화면에서 Codex 명령 확인창을 찾지 못함 (명령 실행 확인창만 올릴 수 있음)":
@@ -676,6 +681,8 @@ def handle_hook(agent: str, payload: dict, now: float, sleep=time.sleep, clock=t
                 waittab.mark(conn, sid, "question" if question else "permission", now, move=move,
                              tool_use_id=waittab.tool_key(payload) if event == "PermissionRequest" else None,
                              dispatcher_key=wait_key)
+                if codex_request and not question:
+                    _record_codex_command(conn, sid, payload, now)
         if not enabled(conn) or not store.session_exists(conn, sid):
             return None
         if is_away and agent == "claude":
@@ -1726,7 +1733,7 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     if not surface:
         return t("세션 터미널을 모름"), None
     if row.get("screen_hash"):  # dispatcher 가 올린 Codex 확인창: 같은 탭·같은 본문 해시일 때만 키 (escalate)
-        return _answer_escalated(row, choice, surface, close)
+        return _answer_escalated(conn, row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
         return t("이미 처리됐거나 만료됨"), None
     screen = _screen(surface)
@@ -1868,6 +1875,47 @@ def codex_dialog(screen: str) -> dict | None:
             "selected": next(x for m, x in zip(options, texts) if m[1]), "options": texts}
 
 
+PENDING_KEEP = 86400.0
+
+
+def _record_codex_command(conn, sid: str, payload: dict, now: float) -> None:
+    """Codex PermissionRequest 의 Bash 명령 원문을 남김 (escalate 가 화면 명령과 맞춰 보고, 승인 글에는 이 원문을 보임)."""
+    from stoner import waittab
+    data, key = payload.get("tool_input"), waittab.tool_key(payload)
+    command = data.get("command") if isinstance(data, dict) else None
+    if payload.get("tool_name") != "Bash" or not isinstance(command, str) or not command.strip() or not key:
+        return
+    with conn:
+        conn.execute("DELETE FROM codex_pending_command WHERE created_at < ?", (now - PENDING_KEEP,))
+        conn.execute("INSERT OR REPLACE INTO codex_pending_command (session_id, tool_key, command, created_at) "
+                     "VALUES (?, ?, ?, ?)", (sid, str(key), command, now))
+
+
+def _same_command(recorded: str, shown: str) -> bool:
+    """hook 원문과 화면 명령이 같은지. 화면은 긴 줄을 접고 들여 쓰므로 공백만 무시함 (글자는 하나도 빠지면 안 됨)."""
+    return bool(shown.strip()) and "".join(recorded.split()) == "".join(shown.split())
+
+
+def _forged_lines(command: str) -> bool:
+    """확인창 머리글·명령 줄·보기·바닥글 모양 줄이 든 명령 (화면 파싱을 속일 수 있음 → 원격 승인 대상 아님)."""
+    for line in command.splitlines():
+        x = line.strip()
+        if x == CODEX_RUN_HEAD or x.startswith("$ ") or x.startswith(CODEX_FOOTER) or _CODEX_OPTION.match(x):
+            return True
+    return False
+
+
+def _hook_pending(conn, sid: str, shown: str, key: str | None = None) -> tuple[str, str] | None:
+    """그 세션의 열린 확인 대기 중 hook 이 기록한 (키, 원문) 가운데 화면 명령과 같은 것 (key 를 주면 그 키만).
+    열린 대기가 없거나 같은 것이 없으면 None → 거절 (fail-closed)."""
+    rows = conn.execute(
+        "SELECT c.tool_key, c.command FROM codex_pending_command c JOIN session_wait w USING (session_id) "
+        "WHERE c.session_id = ? AND w.cleared_at IS NULL AND w.reason = 'permission' AND c.created_at >= w.since "
+        "ORDER BY c.created_at DESC", (sid,)).fetchall()
+    found = [(k, c) for k, c in rows if (key is None or k == key) and _same_command(c, shown)]
+    return found[0] if found else None
+
+
 def _codex_on(conn, surface: str) -> str | None:
     """그 cmux 탭에서 (프로세스 tty 기준으로) 도는 살아 있는 Codex 세션. 하나가 아니면 None."""
     found = [sid for (sid,) in conn.execute(
@@ -1882,18 +1930,25 @@ def escalated_dialog(conn, row: dict) -> dict | None:
     if not row.get("escalated_surface") or surface != adapters.Term("cmux", row["escalated_surface"]):
         return None
     d = codex_dialog(_screen(surface, lines=ESCALATE_LINES))
-    if not d or d["hash"] != row.get("screen_hash") or d["command"] != row.get("command"):
+    if not d or d["hash"] != row.get("screen_hash") or not _matches_record(conn, row, d):
         return None
     return d
 
 
-def _answer_escalated(row: dict, choice: str, surface: adapters.Term, close) -> tuple[str, str | None]:
+def _matches_record(conn, row: dict, d: dict) -> bool:
+    """화면 명령이 행의 명령(hook 원문)과 같고, 그 hook 기록이 아직 열린 대기에 있음."""
+    command = row.get("command") or ""
+    return (_same_command(command, d["command"]) and not _forged_lines(command)
+            and _hook_pending(conn, row["session_id"], d["command"], row.get("wait_key")) == (row.get("wait_key"), command))
+
+
+def _answer_escalated(conn, row: dict, choice: str, surface: adapters.Term, close) -> tuple[str, str | None]:
     if choice not in ("y", "n") or surface != adapters.Term("cmux", row.get("escalated_surface") or ""):
         return close("stale", t("화면의 확인창이 올린 때와 다름"))
     d = codex_dialog(_screen(surface, lines=ESCALATE_LINES))
     if not d:
         return close("stale", t("화면에 확인 창이 없음"))
-    if d["hash"] != row["screen_hash"] or d["command"] != row["command"]:
+    if d["hash"] != row["screen_hash"] or not _matches_record(conn, row, d):
         return close("stale", t("화면의 확인창이 올린 때와 다름"))
     if choice == "y":
         if not d["selected"].startswith(CODEX_ONCE):
@@ -1918,7 +1973,15 @@ def escalate(conn, surface: str, note: str | None, now: float, caller: str | Non
     d = codex_dialog(_screen(adapters.Term("cmux", surface), lines=ESCALATE_LINES))
     if not d:
         raise ValueError(t("그 탭 화면에서 Codex 명령 확인창을 찾지 못함 (명령 실행 확인창만 올릴 수 있음)"))
-    command = d["command"]
+    # 화면 파싱만 믿지 않음 (명령이 화면보다 길면 진짜 머리글이 밀려나 명령 안 가짜 확인창이 보일 수 있음, PR #201 리뷰 2차):
+    # Codex hook 이 받은 대기 중 명령 원문과 화면 명령이 같을 때만. 승인 글·위험 분류·키 직전 확인 모두 hook 원문 기준
+    hit = _hook_pending(conn, sid, d["command"])
+    if not hit:
+        raise ValueError(t("Codex hook 이 기록한 대기 명령과 화면 명령이 같지 않음 (화면에 명령 전체가 안 보이거나 기록 없음) "
+                           "— 컴퓨터에서 확인"))
+    key, command = hit
+    if _forged_lines(command):
+        raise ValueError(t("명령 안에 확인창 머리글·보기 모양 줄이 있어 원격 승인 대상 아님 — 컴퓨터에서 확인"))
     if runask.has_secret(command) or runask._hidden(command):
         raise ValueError(t("명령에 비밀값 모양·숨은 문자가 있어 원격 승인 대상 아님 — 컴퓨터에서 확인"))
     if len(command) > FULL_MAX:
@@ -1929,15 +1992,13 @@ def escalate(conn, surface: str, note: str | None, now: float, caller: str | Non
     if old:
         return t("이미 올림 (token {token})", token=old[0])
     found = dangers(command, command)
-    wait = conn.execute("SELECT tool_use_id FROM session_wait WHERE session_id = ? AND cleared_at IS NULL "
-                        "AND reason = 'permission' AND since <= ? ORDER BY since DESC LIMIT 1", (sid, now)).fetchone()
     token = secrets.token_hex(8)
     # forwarded_at: dispatcher 가 올린 것이라 dispatcher 에 다시 넘기지 않고 채널로 바로 (가린 알림 + 승인 대화)
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at, "
                  "forwarded_at, command, wait_key, escalated_surface, screen_hash, escalate_note) "
                  "VALUES (?, ?, 'permission', 'Bash', ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, _clip(command), found[0] if found else ESCALATED, now, now, command,
-                  wait[0] if wait else None, surface, d["hash"], _clip(note or "", 200) or None))
+                  key, surface, d["hash"], _clip(note or "", 200) or None))
     _ledger(conn, now, token)
     return t("올림 (token {token}) — listen 이 승인 전용 대화로 보냄 (사용자가 /run 코드·버튼으로 허용·거부)", token=token)
 
