@@ -50,9 +50,13 @@ Security of buttons and of requests from other people: [security](security.md). 
 
 Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).
 
+A Stoner-rendered `from <sender> · dispatcher assignment` identifies a verified handoff, including one issued by worker failover. Codex workers read it with MCP `inbox`, mark it accepted with `ack` and start in that same turn. Reply to the handoff before marking it completed. A channel or terminal reference quotes the original request for context. Confirm protected actions with the user through the trusted channel.
+
+For an idle Codex worker in cmux, the watchdog can submit a fixed inbox notice once it verifies the process and an empty agent prompt. Draft text and approval prompts hold the wake. Queue acceptance and cmux submission are separate from the hook picking up the message and the worker accepting the handoff. See [watchdog v1](spec/watchdog-v1.md).
+
 ## Codex App Server approvals in Telegram
 
-Use an installed Codex CLI (tested against 0.172.0) and a dedicated Telegram bot whose token only the operator controls. Open a private chat with that bot first. From a trusted terminal in the project directory, start a single Codex turn.
+Use an installed Codex CLI (tested against 0.172.0) and a dedicated Telegram bot whose token only the operator controls. Open a private chat with that bot and press **Start** first. Stoner verifies the chat against the numeric Telegram user ID before starting Codex. From a trusted terminal in the project directory, start a single Codex turn.
 
 ```sh
 stoner codex-telegram --telegram-user <your-numeric-user-id> 'Review this change'
@@ -63,3 +67,5 @@ Enter the bot token at the hidden prompt. Keep this process running and use one 
 When Codex asks for a supported local shell command in this directory, the bot shows the full command with **Allow once** and either **Decline** or **Cancel**, according to the request. Pressing a button removes both buttons and marks the decision as sent. The card then shows the command result reported by Codex. The card expires after two minutes. The client declines requests it cannot present safely, including additional permissions, network and file approvals. A Telegram or App Server disconnect ends the turn. Existing terminal sessions continue using their own approval prompts.
 
 On Codex CLI 0.172.0, start a Plan mode turn with `stoner codex-telegram --plan --telegram-user <your-numeric-user-id> 'Ask me to choose an option'`. Telegram supports one blocking question with two or three predefined choices. A free-text answer requires an interactive Codex session. An unsupported question, an expired card, or a delivery failure ends the dedicated turn without an answer. Review the prompt and start a new turn in interactive Codex.
+
+To read the Codex Telegram approval ledger, run `stoner approval`. Make the decision in the Telegram card for this turn.

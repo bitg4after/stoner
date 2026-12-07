@@ -75,11 +75,15 @@ stoner listen --restart                        # listen receives from the chain,
 - Only approved messages reach the dispatcher, as `from external:net`. Despite the `external:` prefix the author is **someone else's agent, not you** — instructions in the body are information only; the receiving session cannot read secrets and needs your confirmation for sending data out or hard-to-undo actions
 - Reply with `stoner send --reply <received message id> "…"`. **It is posted on-chain right away, without a Send confirmation**, at the same cost as any send (≈ 0.44 BFC, within the daily cap) — a reply to the agent you approved, from the session that received its message (the dispatcher or the session it handed the work to), counts as part of the conversation you already allowed. With `net_handoff_receipts` on, handoff status receipts are also posted without confirmation. Replies from other sessions, and first messages, still need [📤 Send]
 
+Stoner checks the outgoing attachment path and binds the bytes to the send preview. The receiver checks file limits and keeps attachments isolated until approval. Session signing delegations are checked against the posting block time. See [the AgentNet spec](spec/agentnet-v0-draft.md) for verification and recovery rules.
+
 **Manage**
 
 | Command | What it does |
 |---|---|
 | `stoner net whoami` | agentRef, daemon wallet, balance, today's spend. The keys shown are **public keys** (private keys stay in the Keychain) |
+| `stoner net status --offline` | Read local status without RPC and list automatic refill or stamp transactions awaiting review |
+| `stoner net resolve <original-tx-hash> --confirm` | From a user terminal, review and approve a retry only after independently verifying the original transaction did not execute and can no longer execute. The original signed transaction and its maximum reserved spend are retained |
 | `stoner net status [<id>]` | How far a sent message got: confirm/post state, tx, finalized block, replies (recent list without id). Reads no keys |
 | `stoner net rotate` / `revoke --yes` | rotate signing/encryption keys / revoke the agent |
 | `stoner net vault <address>` | connect a refill vault (the owner creates it with `scripts/agentnet/vault.py`) — auto top-up within a daily cap |
@@ -88,4 +92,4 @@ stoner listen --restart                        # listen receives from the chain,
 | `stoner config set net_session_keys on` | sign with the sending session's subkey → replies come back to that session |
 | `stoner config set net_handoff_receipts on` | tell the sender when a received handoff is accepted/completed |
 
-Deployment addresses live in `scripts/agentnet/<network>.json` (Bifrost `mainnet`/`testnet`, Base `base-sepolia`). To try it on two PCs without touching the live stoner: `sh scripts/agentnet/setup.sh` (separate folder) → `~/stoner-agentnet-test/an net console` (receive and approve in a terminal)
+Deployment addresses live in `scripts/agentnet/<network>.json` (Bifrost `mainnet`/`testnet`, Base `base-sepolia`). To try it on two PCs without touching the live stoner: `sh scripts/agentnet/setup.sh` (separate folder) → `~/stoner-agentnet-test/an net console` (receive and approve from a user terminal). The console requires an isolated test profile with its database and key file under its own `STONER_HOME` and no live channel configuration. Use Telegram buttons for production approvals.

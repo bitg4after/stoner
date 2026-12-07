@@ -137,7 +137,7 @@ sequenceDiagram
 
 - 받는 세션은 hook 기록(`session_worktree`)으로 정함. 그래서 `ticket:ABC-1` 은 그 티켓에서 일한 세션에 닿음
 - 일하는 중인 세션은 대기자가 필요 없음: 다음 hook 이 메시지를 컨텍스트로 넣어 줌
-- herdr 안의 Codex 등은 대기자 대신 쉬는 pane 에 고정 문구 알림을 입력함. 아무도 가져가지 않으면 listen 안의 `watchdog` 이 두 번 깨워 보고 채널에 알림 ([watchdog v1](spec/watchdog-v1.md)).
+- 감시기는 cmux에서 쉬는 Codex 워커의 프로세스·터미널·빈 입력창을 확인한 뒤 고정 안내를 제출할 수 있음. Codex 큐와 herdr의 쉬는 pane도 고정 안내를 보내는 경로임. 감시기는 깨울 수 있는 경로를 다시 시도하고 수신이 멈추면 알림 ([watchdog v1](spec/watchdog-v1.md)).
 
 ### 4.2 Telegram·Slack 으로 온 요청
 

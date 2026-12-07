@@ -134,8 +134,13 @@ stoner update --source ~/stoner                                   # 이미 받�
 - 텔레그램: 봇 토큰을 키체인 항목 `stoner.telegram` 에 넣고 `stoner install-listen --channel telegram` ([채널](channels.ko.md)). 실행 승인 전용 대화(`run_chat`)는 나중에 따로 하는 단계이고, 기본 대화의 버튼으로는 등록 실행을 승인할 수 없습니다.
 - 꺼진 확장을 부르면 한 줄 안내를 출력하고 종료 코드 2 로 끝납니다. 예: `'report' 확장이 꺼져 있음 — 켜기: stoner feature enable report`. 꺼진 확장의 MCP 도구(`report`·`goal`·`search`)는 도구 목록에서 빠지고(Python·Rust 서버 모두), 불러도 같은 한 줄로 답합니다. `report` 가 꺼져 있어도 기존 report 예약 해제(`stoner install-schedule --report … --uninstall`)는 되고, 주간 report 권유는 나오지 않습니다.
 - `stoner feature` 로 확장 목록을 보고, `stoner feature enable <이름>` / `disable <이름>` 으로 켜고 끕니다. 꺼도 기록은 남습니다. `stoner setup --preset full` 이면 모두 다시 켜집니다.
-- 기존 설치: `--preset` 없이 `stoner setup` 을 돌리면 기능·예약은 바뀌지 않습니다. 설정이 있는 설치에서 프리셋을 고르면 setup 이 아무것도 쓰기 전에 설정 스냅샷(`data/backups/settings/settings-<시각>.json`, 본인만 읽기)을 남기고, 기존 예약·연동은 그대로 둡니다. 스냅샷에는 프리셋을 고를 때 setup 이 바꾸는 값만 담습니다(`setup_preset`·`setup_manifest`·`features`·`setup_progress`·`root`, 없던 키는 `null`). 다른 설정은 프리셋이 건드리지 않으므로 복사하지 않아 비밀값이 파일에 남지 않습니다.
+- 기존 설치에서 `--preset`을 생략하면 현재 기능 선택을 유지합니다. 사용자 설정이 이미 있는 설치에 변경이 필요한 프리셋을 실제 적용할 때는 설치 구조를 준비하고 DB를 연 뒤, 프리셋 관련 설정을 바꾸기 전에 본인만 읽을 수 있는 스냅샷을 저장합니다. `data/backups/settings/settings-<시각>.json`에 `setup_preset`, `setup_manifest`, `features`, `setup_progress`, `root`를 담고, 없던 키는 `null`로 기록합니다.
+- 프리셋 자체는 기존 예약을 유지합니다. setup의 예약 단계는 `--schedule`을 주면 `--preset minimal`에서도 주기 sync를 등록합니다. `--schedule` 없이 macOS에서 실제 setup을 실행할 때, 기존 sync 예약이 없고 프리셋을 생략했거나 `--preset full`을 선택했으면 등록 여부를 묻습니다.
 - setup 이 중간에 멈추면 다음 `stoner setup --preset …` 이 끝나지 않은 단계를 알리고 이어서 끝냅니다.
+
+### 엔진 전달 영수증 (선택)
+
+엔진 전달 영수증은 기본으로 꺼져 있습니다. 사용할 경로를 켜려면 사용자 터미널에서 `stoner config set engine_contract_codex_queue on`을 실행하고 화면에 나온 번호를 입력하세요. 다른 경로의 키는 `engine_contract_cmux_message`와 `engine_contract_herdr_prompt`입니다. 이미 `on`으로 저장됐지만 승인 대기 중이라면 `stoner config approve engine_contract_codex_queue`(또는 해당 키)를 실행하고 번호를 입력하세요. 되돌리려면 같은 키를 `off`로 바꿉니다. [엔진 어댑터 v1](spec/engine-adapter-v1.md)을 참고하세요.
 
 ## 설치 뒤 바꾸기
 
