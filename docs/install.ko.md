@@ -35,9 +35,9 @@ setup에서 에이전트 훅·MCP·스킬을 등록함. Codex 설정을 적용�
 
 Homebrew는 Rust를 빌드 의존성으로 설치하고, 설치·업그레이드 시 훅·대기자·MCP 서버·worktree 스캐너를 소스에서 빌드함. Rust 툴체인이 준비된 Apple Silicon 테스트 환경에서 Stoner 빌드는 약 30초 걸림. 첫 툴체인 다운로드와 기기 성능에 따라 시간이 더 걸릴 수 있음. Cargo 빌드가 실패한 구성 요소는 Python으로 동작함. agentnet Python extras가 필요하면 Git checkout 방식으로 설치.
 
-`stoner update`로 Homebrew 패키지 업그레이드 및 hook·MCP·스킬 등록 갱신. 기존 listen·sync·watchdog 작업의 인자와 환경을 유지하고, 실행 중이던 작업은 새 바이너리로 다시 시작. MCP를 다시 불러오려면 실행 중인 에이전트 세션 재시작.
+일반 터미널에서 `stoner update`를 실행하고 화면의 번호를 입력하면 Homebrew 패키지를 업그레이드하고 hook·MCP·스킬 등록을 갱신함. 예약 리포트와 미리알림을 포함한 기존 launchd 작업의 인자와 환경을 유지하며, 로드된 작업을 새 바이너리로 다시 시작함. 등록이 실패하면 이전 opt 링크와 등록을 복구한 뒤 영향을 받은 작업을 다시 시작함. MCP를 다시 불러오려면 실행 중인 에이전트 세션 재시작.
 
-Git checkout에서 `stoner update` 실행 시 Homebrew와 Stoner formula를 쓸 수 있으면 전환 제안. 터미널에서 동의하면 패키지 설치와 등록 갱신 후 `stoner doctor --compact` 결과 표시. 비대화형 실행에서는 전환 안내만 표시. Homebrew가 없거나 전환을 거절하면 checkout에서 Git 업데이트 진행.
+Git checkout에서 터미널로 `stoner update`를 실행하고 Stoner formula를 쓸 수 있으면 전환을 제안함. 전환에 동의하고 화면의 번호를 입력하면 패키지 설치와 등록 갱신 후 `stoner doctor --compact` 결과를 표시함. 비대화형 실행이거나, Homebrew를 쓸 수 없거나, 전환 제안을 거절하면 Git 업데이트 경로로 진행함.
 
 전환 중 등록 실패 시 이전 등록 복구 및 checkout 실행 파일 유지. 이전 데이터와 키체인 보존. `STONER_HOME`과 `STONER_DB`를 따로 썼다면 경로를 보관해 에이전트가 환경 변수 없이 실행돼도 같은 데이터 사용. 이 기능보다 오래된 Homebrew 패키지로는 사용자 지정 경로 전환 보류. 전환 뒤 옛 실행 파일이 먼저 검색되면 출력된 PATH 안내 적용.
 

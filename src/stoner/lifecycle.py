@@ -7,17 +7,20 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from stoner import codex_config, distribution, hooks_install, i18n, install, store
+from stoner import codex_config, distribution, guard_exception, hooks_install, i18n, install, store, userrun
 from stoner.proc import run
 
 _EN = {
-    "Homebrew 전환 가능: 터미널에서 stoner update 를 실행해 확인":
-        "Homebrew migration available: run stoner update in a terminal to confirm",
     "{formula} 로 옮길까?": "Switch to {formula}?",
+    "{command} 실행 및 hook·MCP·스킬·launchd 등록 갱신":
+        "Run {command} and refresh hook, MCP, skill and launchd registrations",
+    "Homebrew 변경 취소: 일반 터미널에서 화면의 번호를 입력해 승인":
+        "Homebrew change cancelled: approve by typing the displayed number in a regular terminal",
     "Homebrew 전환 완료": "Switched to Homebrew",
     "Homebrew 업데이트 완료": "Homebrew update complete",
     "Homebrew 업데이트 실패: {error}": "Homebrew update failed: {error}",
@@ -294,8 +297,10 @@ def _save_path(rollback: ExitStack, path: Path, *, follow_link: bool = True) -> 
 
         def restore_link():
             if not path.is_symlink() or path.readlink() != target:
-                path.unlink(missing_ok=True)
-                path.symlink_to(target)
+                with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                    replacement = Path(tmp) / path.name
+                    replacement.symlink_to(target)
+                    replacement.replace(path)
 
         rollback.callback(_restore, restore_link)
         return
@@ -341,11 +346,12 @@ def _brew_registrations(exe: Path, env: dict[str, str], rollback: ExitStack) -> 
             raise ValueError(f"{codex}: stoner MCP")
 
 
-def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack) -> None:
+def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, restart: ExitStack) -> None:
     if sys.platform != "darwin":
         return
     domain = f"gui/{os.getuid()}"
-    for label in (install.LABEL, install.LISTEN_LABEL, install.WATCHDOG_LABEL):
+    for label in (install.LABEL, install.LISTEN_LABEL, install.WATCHDOG_LABEL, install.REMINDERS_LABEL,
+                  install.report_label("daily"), install.report_label("weekly")):
         plist = install.LAUNCH_AGENTS / f"{label}.plist"
         if not plist.is_file():
             continue
@@ -353,11 +359,11 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack) -
         data = plistlib.loads(before)
         args = data["ProgramArguments"]
         service = f"{domain}/{label}"
-        loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
+        loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
         if loaded:
-            subprocess.run(["launchctl", "bootout", service], check=True)
-            rollback.callback(_restore, subprocess.run,
-                              ["launchctl", "bootstrap", domain, str(plist)], check=True)
+            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+            restart.callback(_restore, subprocess.run,
+                             ["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
         rollback.callback(_restore, plist.write_bytes, before)
         args[0] = str(exe)
         if "Program" in data:
@@ -370,27 +376,35 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack) -
             env.setdefault(key, value)
         plist.write_bytes(plistlib.dumps(data))
         if loaded:
-            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
-            rollback.callback(_restore, subprocess.run, ["launchctl", "bootout", service], check=True)
+            subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
+            rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], check=True)
 
 
 def _brew_update(brew: str, prefix: Path | None) -> int:
     migrating = prefix is None
-    formula = distribution.BREW_FORMULA
+    operation = "install" if migrating else "upgrade"
+    command = t("{command} 실행 및 hook·MCP·스킬·launchd 등록 갱신",
+                command=f"brew {operation} {distribution.BREW_FORMULA}")
+    if not guard_exception.confirm("stoner update", command):
+        print(t("Homebrew 변경 취소: 일반 터미널에서 화면의 번호를 입력해 승인"), file=sys.stderr)
+        return 1
     lock_dir = Path.home() / ".stoner"
     try:
         lock_dir.mkdir(mode=0o700, exist_ok=True)
-        with (lock_dir / "homebrew-update.lock").open("a") as lock, ExitStack() as rollback:
+        # On failure restore files and the opt link before bootstrapping any previous jobs.
+        with (lock_dir / "homebrew-update.lock").open("a") as lock, ExitStack() as restart, ExitStack() as rollback:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print(t("Homebrew 업데이트가 이미 진행 중"), file=sys.stderr)
                 return 1
-            # Keep old kegs available for restored registrations that use versioned paths.
-            subprocess.run([brew, "install" if migrating else "upgrade", formula], check=True,
+            if prefix is not None and prefix.is_symlink():
+                _save_path(rollback, prefix, follow_link=False)
+            # Keep the previous keg available for the restored opt link.
+            subprocess.run([brew, operation, distribution.BREW_FORMULA], check=True,
                            env={**os.environ, "HOMEBREW_NO_INSTALL_CLEANUP": "1"})
             if migrating:
-                value = subprocess.check_output([brew, "--prefix", formula], text=True).strip()
+                value = subprocess.check_output([brew, "--prefix", distribution.BREW_FORMULA], text=True).strip()
                 prefix = Path(value)
                 if not prefix.is_absolute():
                     raise ValueError(value)
@@ -416,11 +430,12 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
                     target.unlink()
             env = {**os.environ, **paths}
             _brew_registrations(exe, env, rollback)
-            _brew_launch_agents(exe, paths, rollback)
+            _brew_launch_agents(exe, paths, rollback, restart)
             link = link_path()
             if migrating and link.is_symlink() and link.resolve() == (venv_dir() / "bin/stoner").resolve():
                 link.unlink()
             rollback.pop_all()
+            restart.pop_all()
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
         print(t("Homebrew 업데이트 실패: {error}", error=exc), file=sys.stderr)
         return 1
@@ -447,10 +462,7 @@ def update() -> int:
     if _git("rev-parse", "--git-dir") is None:
         print(t("{src} 는 git checkout 이 아님 → 소스를 새로 받은 뒤 install.sh 실행", src=SRC))
         return 1
-    if brew and _brew_available(brew):
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            print(t("Homebrew 전환 가능: 터미널에서 stoner update 를 실행해 확인"))
-            return 0
+    if brew and userrun.at_terminal() and _brew_available(brew):
         if _ask(t("{formula} 로 옮길까?", formula=distribution.BREW_FORMULA)):
             return _brew_update(brew, None)
     branch = _git("rev-parse", "--abbrev-ref", "HEAD")

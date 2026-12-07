@@ -131,6 +131,10 @@ def install_schedule(interval_sec: int, dry_run: bool) -> None:
 
 
 
+def report_label(kind: str) -> str:
+    return f"dev.stoner.report.{kind}"
+
+
 def report_plist(kind: str, at: str, slack: bool, summarize: bool = False) -> tuple[Path, dict]:
     """daily 는 매일 at 시각, weekly 는 매주 월요일 at 시각에 직전 기간(어제·지난주) report 생성.
     파일은 항상 남기고(데이터 폴더 reports/), slack 이면 Slack 으로도 보냄."""
@@ -140,7 +144,7 @@ def report_plist(kind: str, at: str, slack: bool, summarize: bool = False) -> tu
             "--out", str(store.data_dir() / "reports" / f"{kind}-{{date}}.md")] + (["--slack"] if slack else []) \
         + (["--summarize"] if summarize else [])
     when = {"Hour": hour, "Minute": minute} | ({"Weekday": 1} if kind == "weekly" else {})
-    label = f"dev.stoner.report.{kind}"
+    label = report_label(kind)
     log = str(store.data_dir() / "report.log")
     data = {"Label": label, "ProgramArguments": args, "StartCalendarInterval": when,
             "EnvironmentVariables": base["EnvironmentVariables"], "StandardOutPath": log, "StandardErrorPath": log,

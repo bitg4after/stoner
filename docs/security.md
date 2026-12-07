@@ -79,7 +79,7 @@ The hook runs on every tool call, so a tampered source would run on every instal
 
 - For a Git checkout, `stoner update` fetches, lists the files that change executed code (hooks, install, `native/`, `scanner/`) and asks before merging (`--ff-only`)
 - For a Git checkout, `update_channel release` takes only `v*` tags signed by a key in the **currently installed** `scripts/allowed_signers`
-- Switching to Homebrew requires terminal confirmation. Homebrew installs and upgrades use the `bitg4after/tap/stoner` formula and Homebrew's package verification.
+- The built-in Homebrew migration and upgrade require the user to type a confirmation number from a regular terminal without agent session markers. The confirmation covers the package change and integration re-registration. Homebrew uses the `bitg4after/tap/stoner` formula and its own package verification.
 - No Python dependencies for the core; Rust builds with `cargo build --locked`
 
 ## Cleanup
