@@ -4,9 +4,11 @@ from threading import Barrier
 import pytest
 
 from stoner import hook, ingress, mailbox, remote, store
+from tests.test_remote import _all_sessions_from_channel as _all_sessions_from_channel  # autouse fixture
+from tests.test_remote import disp as disp, env as env  # pytest fixtures
 from tests.test_remote import (
-    ButtonChannel, CHAT, ch_ext, choice_token, disp, disp_cli, env, press,
-    state, user_says, _all_sessions_from_channel, command,
+    ButtonChannel, CHAT, ch_ext, choice_token, disp_cli, press,
+    state, user_says, command,
 )
 
 
@@ -167,6 +169,8 @@ def test_failed_button_post_keeps_question_recoverable(disp, monkeypatch):
 
 def test_expired_question_reissues_once_on_healthy_screen(env):
     conn, calls = env
+    with conn:  # Only the /pending reissue path. The automatic reminder would reissue at expiry.
+        store.set_setting(conn, "remote_remind_sec", "0")
     channel = ButtonChannel()
     token = choice_token(conn)
     remote.flush(conn, channel, 107.0, CHAT)

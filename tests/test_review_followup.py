@@ -2,8 +2,9 @@ import pytest
 
 from stoner import adapters, hook, ingress, mailbox, remote, store
 from tests.test_remote import _all_sessions_from_channel as _all_sessions_from_channel
+from tests.test_remote import disp as disp, env as env  # pytest fixtures
 from tests.test_remote import (
-    ButtonChannel, CHAT, ch_ext, choice_token, disp, disp_cli, env, notify, perm, press, state, user_says,
+    ButtonChannel, CHAT, ch_ext, choice_token, disp_cli, notify, perm, press, state, user_says,
 )
 
 
