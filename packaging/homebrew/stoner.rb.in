@@ -9,13 +9,44 @@ class Stoner < Formula
   license "Apache-2.0"
 
   depends_on "python@3.14"
+  depends_on "rust" => :build
   uses_from_macos "git"
+
+  allow_network_access! :build
 
   def install
     venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
     venv.pip_install_and_link(buildpath/"stoner-#{version}-py3-none-any.whl", build_isolation: false)
     pkgshare.install Dir["share/*"]
     (libexec/".stoner-homebrew").write("#{opt_prefix}\n")
+
+    ENV["STONER_SCHEMA_VERSION"] = Utils.safe_popen_read(
+      libexec/"bin/python", "-I", "-c", "from stoner.store import SCHEMA_VERSION; print(SCHEMA_VERSION)",
+    ).strip
+
+    unless install_rust("native", "stoner-hook", "stoner-wait", "stoner-mcp")
+      # Keep an existing MCP registration working if this keg has no Rust server.
+      fallback = libexec/"bin/stoner-mcp"
+      fallback.write <<~SH
+        #!/bin/sh
+        exec "#{opt_bin}/stoner" mcp "$@"
+      SH
+      fallback.chmod(0755)
+    end
+    install_rust("scanner", "stoner-scan")
+  end
+
+  def install_rust(crate, *binaries)
+    begin
+      system "cargo", "build", "--release", "--locked",
+             "--manifest-path", "#{crate}/Cargo.toml", "--target-dir", "target"
+    rescue BuildError
+      opoo "Could not build #{crate}; stoner will use its Python implementation."
+      return false
+    end
+
+    (libexec/"bin").install binaries.map { |binary| buildpath/"target/release"/binary }
+    true
   end
 
   def caveats

@@ -639,9 +639,9 @@ def _ask(question: str, default: bool = False) -> bool:
 
 def mcp_command() -> list[str]:
     """MCP 서버 실행 명령. Rust stoner-mcp 가 지금 소스로 빌드돼 있으면 그것(대기 메모리가 적음), 아니면 Python stoner mcp.
-    Rust 쪽은 ~/.stoner 실행 환경에서 돌 때만: 개발용 환경(uv run)의 바이너리가 실제 등록에 들어가지 않게."""
+    Rust 쪽은 Homebrew 또는 ~/.stoner 실행 환경에서 돌 때만: 개발용 환경의 바이너리는 등록하지 않음."""
     from stoner import lifecycle, scanner
-    if lifecycle.in_home_venv() and scanner.native_ready():
+    if (distribution.brew_prefix() or lifecycle.in_home_venv()) and scanner.native_ready():
         return [str(scanner.installed_path(scanner.NATIVE, "stoner-mcp"))]
     return [distribution.command(), "mcp"]
 

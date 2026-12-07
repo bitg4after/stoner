@@ -31,9 +31,13 @@ brew install bitg4after/tap/stoner
 stoner setup                             # optionally: --root ~/code
 ```
 
-Setup registers agent hooks, MCP and skills and asks before applying Codex integration changes. Run `stoner setup --dry-run` for a short preview or `stoner setup --dry-run --verbose` for the full diff and diagnostics. Setup's preview can initialize stoner's local database. The formula includes the Python scanner, hook and MCP implementations. Use the Git checkout install if you need the optional Rust binaries or agentnet Python extras.
+Setup registers agent hooks, MCP and skills and asks before applying Codex integration changes. Run `stoner setup --dry-run` for a short preview or `stoner setup --dry-run --verbose` for the full diff and diagnostics. Setup's preview can initialize stoner's local database.
+
+Homebrew uses Rust as a build dependency and compiles the hook, waiter, MCP server and worktree scanner from source during installation and upgrades. The Stoner build took about 30 seconds on the Apple Silicon test machine with the Rust toolchain already available. The first toolchain download and slower machines can add time. If a Cargo build fails, the affected component uses Python. Use the Git checkout install if you need the agentnet Python extras.
 
 Use `brew update` to refresh tap metadata, `brew outdated bitg4after/tap/stoner` to check, and `brew upgrade bitg4after/tap/stoner` to upgrade. Hooks, MCP, launchd jobs and skills registered by Homebrew's `stoner setup` use stable paths across upgrades. Restart running agent sessions to reload MCP. If you use a persistent listener, run `stoner listen --restart` after an upgrade.
+
+After upgrading from Stoner 0.2.1 or earlier, run `stoner setup` again to switch existing hook and MCP registrations to Rust.
 
 When switching from a Git checkout, put Homebrew's bin directory first on your PATH and run the Homebrew copy of `stoner setup` with the same work folder. Re-register any launchd jobs you previously set up so they use the Homebrew executable.
 

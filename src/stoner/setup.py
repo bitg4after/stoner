@@ -236,7 +236,8 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
     up_to_date, update_text = updates.summary(conn)  # 확인은 주기 sync·top·status 가 하루 한 번 (바로: update --check)
     conn.close()
     brewed = distribution.brew_prefix() is not None
-    scan_bin = None if brewed else scanner_binary()
+    scan_bin = scanner_binary()
+    brew_reinstall = f"brew reinstall {distribution.BREW_FORMULA}"
     agents = [a for a in ("claude", "codex") if _which(a)]
     sync_plist = install.PLIST if install.PLIST.exists() else None
     listen_plist = install.listen_plist_path()
@@ -264,13 +265,12 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
               t("없으면 Codex 알림·pane 이동·직접 입력 안 됨 (Claude 는 hook 으로 받음)")),
         Check(t("Orca CLI (orca)"), False, bool(_which("orca")), _which("orca") or "",
               t("Orca 를 쓸 때만 필요: 없으면 Orca 터미널에 버튼 답·이동·닫기·직접 입력 안 됨")),
-        *([] if brewed else [
-            Check(t("Rust 스캐너 (stoner-scan)"), False, bool(scan_bin), scan_bin or str(scanner.installed_path()),
-                  t("없거나 소스보다 오래됨 → worktree 스캔이 느림 (Python 방식으로 동작, stoner install-scanner)")),
-            Check(t("Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)"), False, scanner.native_ready(),
-                  str(scanner.bin_dir()),
-                  t("없거나 소스보다 오래됨 → hook·MCP 가 Python 으로 동작 (느리고 메모리를 더 씀, stoner install-scanner)"))
-        ]),
+        Check(t("Rust 스캐너 (stoner-scan)"), False, bool(scan_bin), scan_bin or str(scanner.installed_path()),
+              brew_reinstall if brewed else
+              t("없거나 소스보다 오래됨 → worktree 스캔이 느림 (Python 방식으로 동작, stoner install-scanner)")),
+        Check(t("Rust hook·MCP (stoner-hook·stoner-wait·stoner-mcp)"), False, scanner.native_ready(),
+              str(scanner.bin_dir()), brew_reinstall if brewed else
+              t("없거나 소스보다 오래됨 → hook·MCP 가 Python 으로 동작 (느리고 메모리를 더 씀, stoner install-scanner)")),
         Check(t("패키지 업데이트" if brewed else "최신 버전"), False, up_to_date, update_text, update_text),
         Check(t("주기 sync (launchd)"), False, sync_plist is not None, str(sync_plist or ""),
               t("없으면 stoner sync 를 직접 실행해야 PR·Jira 변경이 반영됨")),

@@ -22,10 +22,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from stoner import i18n
+from stoner import distribution, i18n
 
 _EN = {
-    "Homebrew 패키지에는 Python 실행 환경이 제공됨": "The Homebrew package uses the Python implementations",
+    "Homebrew 패키지가 Rust 바이너리를 관리함": "Homebrew manages the Rust binaries",
+    "Homebrew Rust 바이너리 일부 또는 전부 없음 → Python 으로 동작":
+        "Some or all Homebrew Rust binaries are missing; those components use Python",
     "Rust 스캐너": "Rust scanner", "Rust hook·MCP": "Rust hook·MCP",
     "{label} 소스 {path} 없음 → 건너뜀 (Python 으로 동작)": "{label} source {path} not found → skipped (Python is used)",
     "{label}: 이미 최신 ({path})": "{label}: up to date ({path})",
@@ -76,6 +78,8 @@ def crates() -> tuple[Crate, ...]:
 
 
 def bin_dir() -> Path:
+    if prefix := distribution.brew_prefix():
+        return prefix / "libexec/bin"
     return Path(sys.prefix) / "bin"
 
 
@@ -109,6 +113,9 @@ def fingerprint(crate: Crate | None = None) -> str | None:
 def current(crate: Crate | None = None) -> bool:
     """설치된 바이너리가 모두 있고 지금 소스로 빌드한 것인지."""
     crate = crate or SCANNER
+    if distribution.brew_prefix():
+        # Homebrew installs a matching wheel and binaries as one keg.
+        return all(os.access(installed_path(crate, b), os.X_OK) for b in crate.bins)
     stamp = stamp_path(crate)
     if not (all(os.access(installed_path(crate, b), os.X_OK) for b in crate.bins) and stamp.is_file()):
         return False
@@ -186,10 +193,11 @@ def install(ask_rust: bool, dry_run: bool = False) -> bool:
     """스캐너·hook·MCP 바이너리를 빌드해 stoner 설치 환경의 bin 에 넣음. 이미 최신이면 건너뜀.
     모두 설치(또는 최신 확인)되면 True. ask_rust: cargo 가 없을 때 터미널에서 rustup 설치를 물을지
     (update 처럼 묻지 않을 곳은 False). 빌드 못 한 hook·MCP 바이너리가 소스보다 오래됐으면 지움."""
-    from stoner import distribution
     if distribution.brew_prefix():
-        print(t("Homebrew 패키지에는 Python 실행 환경이 제공됨"))
-        return False
+        ready = all(current(crate) for crate in crates())
+        print(t("Homebrew 패키지가 Rust 바이너리를 관리함" if ready else
+                "Homebrew Rust 바이너리 일부 또는 전부 없음 → Python 으로 동작"))
+        return ready
     todo = []
     for crate in crates():
         if fingerprint(crate) is None:
@@ -224,6 +232,8 @@ def install(ask_rust: bool, dry_run: bool = False) -> bool:
 
 
 def uninstall(dry_run: bool) -> list[Path]:
+    if distribution.brew_prefix():
+        return []
     removed = [p for c in crates() for p in _files(c) if p.exists()]
     if not dry_run:
         for p in removed:
