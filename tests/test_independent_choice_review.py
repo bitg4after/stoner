@@ -282,6 +282,13 @@ def test_unconfirmed_key_delivery_cannot_be_retried(env, monkeypatch):
     press(conn, channel, f"ra:{token}:2", ch_ext(channel), 111.0)
     assert len(calls["keys"]) == 1 and state(conn, token) == "sending"
     assert "새 버튼 보냄" not in command(conn, 1, "/pending", 112.0)
+    expires = conn.execute("SELECT created_at FROM remote_ask WHERE token = ?", (token,)).fetchone()[0] + remote.ttl(conn)
+    remote.flush(conn, channel, expires - 1, CHAT)
+    assert state(conn, token) == "sending"
+    remote.flush(conn, channel, expires, CHAT)
+    assert state(conn, token) == "stale" and len(calls["keys"]) == 1
+    press(conn, channel, f"ra:{token}:2", ch_ext(channel), expires + 1)
+    assert len(calls["keys"]) == 1
 
 
 def test_button_post_result_write_failure_does_not_repeat_post(disp, monkeypatch):

@@ -1264,6 +1264,18 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
                 _edit(ch, {**row, "sent_text": ""}, t("⌛ 만료"), log)
         else:
             _edit(ch, row, t("⌛ 답이 없어 거부함") if timeout else t("자리 비움 해제 — 컴퓨터에서 확인"), log)
+    # A choice whose key delivery is unknown (press timed out) stays 'sending' so it is never typed twice.
+    # Close it once the button would have expired, so it does not stay open forever.
+    for row in _rows(conn, "state = 'sending' AND created_at <= ?", (now - limit,)):
+        if row.get("choice_author") and row["choice_author"].split(":", 1)[0] != ch.name:
+            continue
+        with conn:
+            changed = conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = ? AND state = 'sending'",
+                                   (row["token"],)).rowcount
+            if changed:
+                _ledger(conn, now, row["token"])
+        if changed:
+            _edit(ch, row, t("키 입력 결과를 모름 — 컴퓨터에서 확인"), log)
     for row in _rows(conn, "state IN ('sent', 'forwarded')"):
         if row.get("choice_author") and row["choice_author"].split(":", 1)[0] != ch.name:
             continue
