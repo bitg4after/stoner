@@ -359,9 +359,6 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
-    if agent == "claude" && event == "UserPromptSubmit" {
-        return Err(Fail::Delegate); // Python checks the managed launch prompt before recording its handoff.
-    }
     if agent == "codex" && event == "Stop" {
         return Err(Fail::Delegate); // Codex 깨우기 대기 기록 (hook.py, adapters.codex_queue)
     }
@@ -399,6 +396,23 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         && continued.is_none()
         && pid.is_some_and(|p| p > 1)
         && mailbox::is_dispatcher(&conn, session_id)?
+    {
+        return Err(Fail::Delegate);
+    }
+    // The first prompt of a session Stoner launched for a handoff: Python checks the managed launch prompt before
+    // recording that handoff as the turn origin (hook.py). Every other Claude prompt clears the origin here.
+    if agent == "claude"
+        && event == "UserPromptSubmit"
+        && conn
+            .query_row(
+                "SELECT 1 FROM spawned_work w JOIN agent_session s USING (session_id) \
+                 WHERE w.session_id = ? AND w.handoff_id IS NOT NULL \
+                 AND s.last_prompt_at IS NULL AND s.turn_ended_at IS NULL",
+                [session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
     {
         return Err(Fail::Delegate);
     }
@@ -511,7 +525,9 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             [session_id],
         )?;
     }
-    if agent == "claude" && (claude_reset || TURN_END_EVENTS.contains(&event)) {
+    if agent == "claude"
+        && (claude_reset || event == "UserPromptSubmit" || TURN_END_EVENTS.contains(&event))
+    {
         tx.execute(
             "UPDATE agent_session SET choice_turn_request = NULL, claude_stop_pending = ? WHERE session_id = ?",
             params![event == "Stop", session_id],

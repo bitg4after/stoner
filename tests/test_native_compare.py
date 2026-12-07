@@ -1095,3 +1095,31 @@ def test_claude_session_start_keeps_rewake_waiter_only_on_compact(request, tmp_p
         assert delivered == [("claude-rewake",)] and row == (None, 0)
     else:
         assert waiter.returncode == 0 and delivered == [] and row == (None, 0)
+
+
+@pytest.mark.parametrize("launch", [False, True], ids=["prompt", "launch-prompt"])
+def test_claude_prompt_turn_origin_same_as_python(native_dir, tmp_path, launch):
+    """Rust handles ordinary Claude prompts (clears the turn origin) and delegates only the first prompt of a
+    session Stoner launched for a handoff, which Python binds to that handoff."""
+    from stoner.ingress import WORK_PROMPT
+    prompt = next(iter(WORK_PROMPT.values())) if launch else "다음 작업"
+    rows = {}
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+
+        def fill(c):
+            w_base(c)
+            if launch:
+                c.execute("UPDATE agent_session SET last_prompt_at = NULL, turn_ended_at = NULL WHERE session_id = 'c1'")
+                c.execute("INSERT INTO spawned_work (session_id, spawned_at, handoff_id) VALUES ('c1', 1, 'h-launch')")
+            else:
+                c.execute("UPDATE agent_session SET choice_turn_request = 'h-old' WHERE session_id = 'c1'")
+        seed_db(tmp / "db.sqlite", fill)
+        payload = {"session_id": "c1", "hook_event_name": "UserPromptSubmit", "cwd": str(tmp), "prompt": prompt}
+        subprocess.run([*cmd, "claude"], input=json.dumps(payload), env=base_env(tmp), capture_output=True,
+                       text=True, timeout=30, check=True)
+        with sqlite3.connect(tmp / "db.sqlite") as c:
+            rows[impl] = c.execute("SELECT choice_turn_request, claude_stop_pending FROM agent_session "
+                                   "WHERE session_id = 'c1'").fetchone()
+    assert rows["py"] == rows["rs"] == (("h-launch", 0) if launch else (None, 0))
