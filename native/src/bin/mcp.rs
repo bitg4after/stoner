@@ -263,7 +263,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
     };
     let mut stmt = conn.prepare(
         "SELECT m.id, m.kind, m.sender, m.subject, m.body, m.state, m.refs, d.acked_at, m.tags \
-         FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? ORDER BY m.created_at DESC LIMIT ?",
+         FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
     )?;
     type Row = (
         String,

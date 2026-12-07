@@ -395,7 +395,7 @@ def pending_for(conn: sqlite3.Connection, session_id: str, now: float) -> list[M
         f"SELECT {READ_COLUMNS} FROM message m WHERE (expires_at IS NULL OR expires_at > ?) "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?) "
         f"AND {GUARD_DELIVERY_SQL.format(agent='?')} "
-        "ORDER BY created_at",
+        "ORDER BY created_at, m.rowid",  # 같은 시각은 넣은 순서 (인덱스에 따라 순서가 바뀌지 않게, Rust 와 같음)
         (now, session_id, agent),
     ).fetchall()
     return [m for m in map(_row, rows) if _matches(m, session_id, agent, worktrees, tickets)]
@@ -515,10 +515,10 @@ def inbox(conn, session_id: str | None, limit: int = 50,
         rows = conn.execute(
             f"SELECT {', '.join('m.' + c.strip() for c in READ_COLUMNS.split(','))}, d.delivered_at, d.acked_at "
             "FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? AND m.created_at > ? "
-            "ORDER BY m.created_at DESC LIMIT ?", (session_id, after, limit)).fetchall()
+            "ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?", (session_id, after, limit)).fetchall()
     else:
         rows = conn.execute(f"SELECT {READ_COLUMNS}, NULL, NULL FROM message WHERE created_at > ? "
-                            "ORDER BY created_at DESC LIMIT ?", (after, limit)).fetchall()
+                            "ORDER BY created_at DESC, rowid DESC LIMIT ?", (after, limit)).fetchall()
     return [(_row(r[:14]), r[14], r[15]) for r in rows]
 
 
