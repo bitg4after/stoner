@@ -343,13 +343,14 @@ def danger(text: str, command: str | None = None) -> str | None:
 
 def dangers(text: str, command: str | None = None) -> list[str]:
     """맞는 위험 분류 모두 (DANGER 순서)."""
-    acts = text
+    acts = secret_text = text
     if command is not None:
         from stoner import shellscan
-        ran = shellscan.executed(command, strict=True)
+        ran = shellscan.executed(command, strict=True, mentions=True)
         # 셸·인터프리터가 실행하는 글은 따옴표를 벗겨서도 봄 (bash -c 'rm …', echo 'rm …' | sh)
-        acts = "\n".join([ran.text, *(re.sub(r"['\"]", " ", x) for x in ran.exec_texts)])
-    return [name for name, pattern in DANGER if pattern.search(text if name == SECRET else acts)]
+        acts = "\n".join([ran.command_text, *(re.sub(r"['\"]", " ", x) for x in ran.exec_texts)])
+        secret_text = f"{text}\n{command}"
+    return [name for name, pattern in DANGER if pattern.search(secret_text if name == SECRET else acts)]
 
 
 def classify(tool: str, data: dict, cwd: str | None, work, display: str | None = None) -> str | None:

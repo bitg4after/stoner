@@ -705,10 +705,10 @@ def parse(command: str) -> Parsed:
     return Parsed(out, any(_dynamic_code(c) for c in out))
 
 
-def executed(command: str, strict: bool = False) -> Executed:
+def executed(command: str, strict: bool = False, *, mentions: bool = False) -> Executed:
     """strict: heredoc 본문은 cat·tee 로 쓰는 것만 글로 봄 (psql·mysql 처럼 표준 입력을 실행할 수 있는 명령의
-    본문은 남김). 원격 권한 알림의 위험 분류(remote.danger)용 — 놓치면 버튼이 달리므로 더 보수적으로."""
+    본문은 남김). mentions: 따옴표로 감싼 검색어는 공백이 없어도 판정 글자에서 뺌."""
     try:
-        return _sanitize(command, 0, strict)
+        return _sanitize(command, 0, strict, mentions=mentions)
     except (Unparsed, RecursionError):
         return Executed(command, [command], command)
