@@ -313,8 +313,10 @@ def handle(req: dict) -> dict | None:
     if rid is None:  # notification (notifications/initialized 등)
         return None
     if method == "initialize":
+        from stoner import install
+        version = install.code_identity()["version"] or "unknown"
         result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "stoner", "version": "0.0.1"},
+                  "serverInfo": {"name": "stoner", "version": version},
                   "instructions": t("mcp.instructions")}
     elif method == "tools/list":
         conn = store.connect()

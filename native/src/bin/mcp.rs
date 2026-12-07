@@ -653,7 +653,7 @@ impl Server {
         let result = match req.get("method").and_then(Value::as_str) {
             Some("initialize") => json!({
                 "protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "stoner", "version": "0.0.1"},
+                "serverInfo": {"name": "stoner", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": text::text("mcp.instructions", en, &[])}),
             Some("tools/list") => json!({"tools": text::visible_mcp_tools(&conn, en)?}),
             Some("ping") => json!({}),

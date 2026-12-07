@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The Rust and Python MCP servers now report their Stoner version in the `initialize` response.
+
 ## [0.2.2] - 2026-12-07
 
 ### Changed
