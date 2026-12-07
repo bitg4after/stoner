@@ -46,9 +46,10 @@ dispatcher 중계는 kind 를 빠뜨려도 묻히지 않게 보낼 때 보정 (`
 
 | 어댑터 | 대상 | 깨우기 | 동작 |
 |---|---|---|---|
-| `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse`. Codex: `PreToolUse` 에서도 다음 모델 응답에 전달할 메시지를 가져옴 (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex 는 Stop 미지원) |
+| `hook-inject` | Claude · Codex | 불가 | hook 의 `hookSpecificOutput.additionalContext` 로 모든 대기 메시지 주입. Claude·Codex: `SessionStart`·`UserPromptSubmit`·`PostToolUse`. Codex: `PreToolUse` 에서도 다음 모델 응답에 전달할 메시지를 가져옴 (Claude Stop 은 async 라 출력이 대화에 안 들어가서 주입하지 않음 — 턴 끝에 온 메시지는 `claude-rewake` 가 깨워 전달 / Codex Stop은 쉬는 상태를 기록) |
 | `claude-rewake` | Claude | 가능 | Stop hook(`asyncRewake`)의 대기자(`stoner hook-wait claude`, 설치돼 있으면 같은 동작의 Rust `stoner-wait`)가 우편함을 보다가 깨울 메시지가 오면 exit 2 → 쉬는 세션이 깨어남. 새 프롬프트·세션 종료 시 대기 종료. 최대 7일 |
 | `codex-queue` | Codex | 가능 | Stop hook 이 쉬는 중으로 기록(대기자 칸, 최대 7일)한 세션에 `codex queue --thread <id> --resume` 로 **고정 문구 알림**을 넣음. Codex 데몬이 열린 화면이 있으면 거기서, 없으면 데몬에서 새 턴을 시작 (턴 중이면 끝난 뒤). 터미널·tty 를 찾지 않음. 새 프롬프트·전달 시 대기 종료 |
+| `cmux-paste` | cmux 안의 쉬는 Codex 워커 | 가능 | [watchdog](watchdog-v1.md)가 프로세스·tty와 빈 에이전트 입력창을 확인하고 고정 안내를 제출. 실제 메시지는 다음 hook이 가져감 |
 | `herdr-prompt` | herdr 안의 Claude 외 에이전트 (Codex 등) | 가능 | herdr 가 idle 로 보는 pane 에만 **고정 문구 알림**("`stoner inbox --session <id>` 로 확인")을 입력. 다른 에이전트가 쓴 본문을 사용자 프롬프트로 넣지 않음 |
 | `claude-inbox` | Claude | 가능 | 보류. 세션 inbox 소켓의 본문 형식이 공개 계약이 아님 (인증 줄만 문서화) |
 | `claude-channel` | Claude | 가능 | 보류. 조직 설정에서 Channels 를 켜야 하고, 직접 만든 서버는 개발용 플래그 필요 |
@@ -63,7 +64,7 @@ stoner send "답장" --reply <id>
 stoner inbox            # 현재 세션(CLAUDE_CODE_SESSION_ID)이 받은 메시지
 stoner inbox --all
 stoner ack <id> [--state accepted|working|completed|failed|declined]
-stoner deliver          # 대기 중인 깨울 메시지를 herdr 로 다시 시도
+stoner deliver          # 대기 중인 깨울 메시지의 지원 어댑터를 다시 시도
 ```
 
 ## 기록 조회

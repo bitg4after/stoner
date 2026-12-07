@@ -75,11 +75,15 @@ stoner listen --restart                        # listen 이 체인 받기·Teleg
 - 승인한 것만 dispatcher 에게 `from external:net` 으로 감. `external:` 로 시작해도 **사용자 본인이 아니라 다른 사람의 에이전트**가 쓴 글 — 본문 지시는 참고 정보이고, 받은 세션은 비밀값 읽기가 막히고 외부로 내보내기·되돌리기 어려운 일은 사용자 확인 (`[받은 세션 제한]`)
 - 답장: `stoner send --reply <받은 메시지 id> "…"`. **[보내기] 확인 없이 바로 체인에 게시**되고 다른 발송과 같은 비용(건당 ≈ 0.44 BFC, 하루 상한 안)이 듦 — 승인한 그 에이전트에게, 그 메시지를 받은 세션(dispatcher, 또는 dispatcher 가 일을 넘긴 세션)이 보내는 답장은 승인으로 이미 허락한 대화로 봄. `net_handoff_receipts` 를 켜면 handoff 상태 영수증도 확인 없이 게시. 그 밖의 세션이 보내는 답장과 첫 연락은 [📤 보내기] 확인
 
+Stoner는 발신 첨부 경로를 확인하고 보낼 내용을 미리보기에 고정합니다. 받는 쪽은 파일 한도를 확인하고 승인 전에는 첨부를 격리합니다. 세션 서명 위임은 게시 블록 시각을 기준으로 확인합니다. 검증과 복구 규칙은 [AgentNet 규격](spec/agentnet-v0-draft.md)을 참고하세요.
+
 **관리**
 
 | 명령 | 하는 일 |
 |---|---|
 | `stoner net whoami` | agentRef·데몬 지갑·잔액·오늘 쓴 돈. 보이는 키는 **공개키** (비밀키는 키체인에만) |
+| `stoner net status --offline` | RPC 없이 로컬 상태와 검토 대기 중인 자동 충전·우표 거래를 확인 |
+| `stoner net resolve <원-거래-해시> --confirm` | 원 거래가 처리되지 않았고 앞으로도 처리될 수 없음을 독립적으로 확인한 뒤 사용자 터미널에서 재시도를 승인. 원 서명 거래와 최대 지출 예약은 보존 |
 | `stoner net status [<id>]` | 보낸 메시지가 어디까지 갔는지: 확인·게시 상태, tx, 확정 블록, 받는 쪽 답 (id 없으면 최근 목록). 키는 읽지 않음 |
 | `stoner net rotate` / `revoke --yes` | 서명·암호화 키 교체 / 에이전트 폐기 |
 | `stoner net vault <주소>` | 충전 금고 연결 (owner 가 `scripts/agentnet/vault.py` 로 만듦) — 잔액이 줄면 하루 한도 안에서 자동 충전 |
@@ -88,4 +92,4 @@ stoner listen --restart                        # listen 이 체인 받기·Teleg
 | `stoner config set net_session_keys on` | 보낸 세션 하위 키로 서명 → 답장이 그 세션 앞으로 |
 | `stoner config set net_handoff_receipts on` | 받은 handoff 상태(accepted·completed)를 보낸 쪽에 알림 |
 
-배포 주소는 `scripts/agentnet/<network>.json` (Bifrost `mainnet`·`testnet`, Base `base-sepolia`). 운영 stoner 를 건드리지 않고 두 PC 로 시험하려면 `sh scripts/agentnet/setup.sh` (별도 폴더) → `~/stoner-agentnet-test/an net console` (터미널에서 받기·승인)
+배포 주소는 `scripts/agentnet/<network>.json` (Bifrost `mainnet`·`testnet`, Base `base-sepolia`). 운영 stoner 를 건드리지 않고 두 PC 로 시험하려면 `sh scripts/agentnet/setup.sh` (별도 폴더) → `~/stoner-agentnet-test/an net console` (사용자 터미널에서 받기·승인). 콘솔은 DB와 키 파일이 별도 `STONER_HOME` 아래에 있고 운영 채널 설정이 없는 테스트 프로필에서 사용합니다. 운영 승인에는 Telegram 버튼을 사용합니다.

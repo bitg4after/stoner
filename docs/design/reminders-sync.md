@@ -145,14 +145,14 @@ EventKit 은 목록이 커지거나 변경 알림(`EKEventStoreChangedNotificati
 | `listen` 안에서 | ✕ — listen 이 멈추면 텔레그램 승인이 다 멈춤. 또 listen 은 채널을 안 쓰는 사용자에겐 안 떠 있음 |
 | **새 launchd `com.stoner.reminders`** | ○ — `install.schedule_plist` 와 같은 모양 (`StartInterval` 300, `RunAtLoad`, `Umask 0o077`, 같은 PATH 구성). 실패해도 다른 기능 영향 없음 |
 
-추가로 `stoner memo` / `memo --done` 직후 즉시 반영은 1단계에선 안 함 (지연 최대 5분). 필요하면 2단계에서 "더러움 표시 파일 touch → launchd `WatchPaths`" 로.
+Python에서 사용자 메모를 저장한 직후에는 비동기 동기화를 요청함. launchd 회차는 실패나 Rust MCP에서 바뀐 메모를 따라잡음.
 
-설치·해제: `stoner install reminders [--every 300] [--dry-run]` / `stoner uninstall reminders`. `stoner setup` 점검 목록에 "미리알림 연동 (launchd)" 한 줄 (켜져 있을 때만 의미, 꺼져 있으면 실패로 안 셈).
+설치·해제: `stoner install-reminders [--every 300] [--dry-run]` / `stoner install-reminders --uninstall`. `stoner setup` 점검 목록에 "미리알림 연동 (launchd)" 한 줄 (켜져 있을 때만 의미, 꺼져 있으면 실패로 안 셈).
 
 ### 3.4 최소 권한
 
 - 요구하는 권한은 **자동화 → Reminders** 하나. 전체 디스크 접근·손쉬운 사용·연락처 등 없음.
-- TCC 확인 창은 launchd 작업이 처음 Apple Event 를 보낼 때 그 실행 파일 기준으로 뜸. 터미널에서 허용한 권한은 launchd 실행에 안 옮겨갈 수 있음 → `stoner install reminders` 가 설치 직후 launchd 로 한 번 `kickstart` 하고 "확인 창이 떴으면 허용" 안내. 거부되면 osascript 가 `-1743` 을 내므로 그 코드를 잡아 health 이벤트 + `setup` 에 "시스템 설정 → 개인정보 보호 → 자동화" 경로 안내.
+- TCC 확인 창은 launchd 작업이 처음 Apple Event 를 보낼 때 그 실행 파일 기준으로 뜸. 터미널에서 허용한 권한은 launchd 실행에 안 옮겨갈 수 있음 → `stoner install-reminders` 가 설치 직후 launchd 로 한 번 `kickstart` 하고 "확인 창이 떴으면 허용" 안내. 거부되면 osascript 가 `-1743` 을 내므로 그 코드를 잡아 health 이벤트 + `setup` 에 "시스템 설정 → 개인정보 보호 → 자동화" 경로 안내.
   ⚠️ 이 귀속(어느 실행 파일로 권한이 잡히는지)은 uv 설치·homebrew 설치 각각 **구현 전 스파이크로 확인** 할 것.
 - 목록 밖은 건드리지 않음: 모든 쓰기는 `list "stoner"` 안의, `reminder_link` 에 있는 rid 에만. 목록이 없으면 만들고, 같은 이름이 둘 이상이면 아무것도 안 하고 오류.
 

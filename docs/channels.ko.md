@@ -54,9 +54,13 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).
 
+Stoner가 표시한 `dispatcher 작업 배정` 머리줄은 검증된 handoff를 뜻합니다. 워커 failover가 자동으로 넘긴 배정에도 표시됩니다. Codex 워커는 MCP `inbox`로 확인하고 `ack`로 수락한 턴에 바로 착수합니다. handoff에 회신한 뒤 완료로 표시합니다. 채널·터미널 원문 인용은 작업 맥락을 제공하며, 보호된 작업은 신뢰할 수 있는 채널에서 사용자에게 확인합니다.
+
+감시기는 cmux에서 쉬는 Codex 워커의 프로세스와 빈 에이전트 입력창을 확인한 뒤 고정 안내를 제출할 수 있습니다. 작성 중인 입력이나 권한 확인 창이 있으면 기다립니다. 큐 접수와 cmux 제출, hook의 메시지 수신, 워커의 handoff 수락은 각각 따로 확인합니다. 자세한 조건은 [watchdog v1](spec/watchdog-v1.md)을 참고하세요.
+
 ## Telegram에서 Codex App Server 승인
 
-설치된 Codex CLI(0.172.0에서 확인)와 운영자만 토큰을 아는 전용 Telegram 봇을 사용합니다. 먼저 그 봇의 개인 채팅을 열고, 프로젝트 디렉터리의 신뢰할 수 있는 터미널에서 Codex 턴을 하나 시작합니다.
+설치된 Codex CLI(0.172.0에서 확인)와 운영자만 토큰을 아는 전용 Telegram 봇을 사용합니다. 먼저 그 봇의 개인 채팅을 열고 **Start**를 누릅니다. 프로젝트 디렉터리의 신뢰할 수 있는 터미널에서 Codex 턴을 하나 시작합니다. Stoner는 Codex를 시작하기 전에 숫자 Telegram 사용자 ID로 대화를 확인합니다.
 
 ```sh
 stoner codex-telegram --telegram-user <본인의-숫자-user-id> '이 변경 검토해줘'
@@ -67,3 +71,5 @@ stoner codex-telegram --telegram-user <본인의-숫자-user-id> '이 변경 검
 같은 디렉터리에서 지원되는 로컬 셸 명령의 승인이 필요하면, 봇이 전체 명령과 **Allow once**(이번만 허용)와 요청에 따라 **Decline**(거절) 또는 **Cancel**(취소)을 표시합니다. 버튼을 누르면 두 버튼이 사라지고 결정 전달 상태가 표시됩니다. 이후 Codex가 보고한 실행 결과가 같은 카드에 표시됩니다. 카드는 2분 뒤 만료됩니다. 추가 권한, 네트워크, 파일 변경 등 안전하게 보여 줄 수 없는 승인 요청은 거절합니다. Telegram이나 App Server 연결이 끊기면 턴을 종료합니다. 이미 열려 있는 일반 터미널 세션은 기존 확인 창을 사용합니다.
 
 Codex CLI 0.172.0에서 `stoner codex-telegram --plan --telegram-user <본인의-숫자-user-id> '선택지를 물어봐'`로 Plan 모드 턴을 시작할 수 있습니다. Telegram에서는 응답을 기다리는 질문 한 개의 두세 가지 선택지에 답할 수 있습니다. 자유 입력은 대화형 Codex에서 사용합니다. 비밀 입력이나 여러 질문처럼 지원하지 않는 질문이 오거나 카드가 만료되거나 전달되지 않으면 답변 없이 해당 턴을 종료합니다. 프롬프트를 검토한 뒤 대화형 Codex에서 새 턴을 시작하세요.
+
+승인 기록은 `stoner approval inbox`로 읽을 수 있습니다. 이 턴의 결정은 Telegram 카드에서 내립니다.

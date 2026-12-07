@@ -137,7 +137,7 @@ sequenceDiagram
 
 - Receivers are resolved from what the hooks recorded (`session_worktree`), so `ticket:ABC-1` reaches whichever sessions worked on that ticket
 - A session that is busy does not need the waiter: the next hook injects the message as context
-- For Codex or other agents inside herdr, a fixed notice is typed into an idle pane instead of the waiter. If no one picks the message up, `watchdog` (inside listen) wakes the session twice, then tells the channel ([watchdog v1](spec/watchdog-v1.md)).
+- For idle Codex workers in cmux, the watchdog can submit a fixed notice after it verifies the process, terminal and empty prompt. Codex also has a queue route, and herdr can send a fixed notice to an idle pane. The watchdog retries eligible wakes and reports a failure when pickup stalls ([watchdog v1](spec/watchdog-v1.md)).
 
 ### 4.2 A request from Telegram or Slack
 

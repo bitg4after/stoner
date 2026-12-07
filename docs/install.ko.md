@@ -137,6 +137,10 @@ stoner update --source ~/stoner                                   # 이미 받�
 - 기존 설치: `--preset` 없이 `stoner setup` 을 돌리면 기능·예약은 바뀌지 않습니다. 설정이 있는 설치에서 프리셋을 고르면 setup 이 아무것도 쓰기 전에 설정 스냅샷(`data/backups/settings/settings-<시각>.json`, 본인만 읽기)을 남기고, 기존 예약·연동은 그대로 둡니다. 스냅샷에는 프리셋을 고를 때 setup 이 바꾸는 값만 담습니다(`setup_preset`·`setup_manifest`·`features`·`setup_progress`·`root`, 없던 키는 `null`). 다른 설정은 프리셋이 건드리지 않으므로 복사하지 않아 비밀값이 파일에 남지 않습니다.
 - setup 이 중간에 멈추면 다음 `stoner setup --preset …` 이 끝나지 않은 단계를 알리고 이어서 끝냅니다.
 
+### 엔진 전달 영수증 (선택)
+
+엔진 전달 영수증은 기본으로 꺼져 있습니다. 사용할 경로를 켜려면 사용자 터미널에서 `stoner config set engine_contract_codex_queue on`을 실행하고 화면에 나온 번호를 입력하세요. 다른 경로의 키는 `engine_contract_cmux_message`와 `engine_contract_herdr_prompt`입니다. 이미 `on`으로 저장됐지만 승인 대기 중이라면 `stoner config approve engine_contract_codex_queue`(또는 해당 키)를 실행하고 번호를 입력하세요. 되돌리려면 같은 키를 `off`로 바꿉니다. [엔진 어댑터 v1](spec/engine-adapter-v1.md)을 참고하세요.
+
 ## 설치 뒤 바꾸기
 
 - 작업 폴더: `stoner setup --root <폴더>`

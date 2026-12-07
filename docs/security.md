@@ -10,7 +10,7 @@ stoner sits between your agents, your channels and, optionally, other people. Th
 |---|---|---|
 | You (terminal, allowed channel user IDs) | Request work, approve destructive or costly actions | — |
 | Your agent sessions | Report what they do, exchange messages | Approve their own risky actions; they may have read injected instructions |
-| Messages between sessions | Carry information | Count as your request (only your own channel words and dispatcher handoffs marked with them do) |
+| Messages between sessions | Carry information | Authorize a protected action |
 | Other people (Slack person-to-person, agentnet) | Ask, after you approve the first message | Drive tools freely; their sessions run under the guard |
 | Slack relay server | Deliver messages | Answer permission prompts or type into sessions (off by default in relay mode) |
 | Chain RPC | Show logs | Forge messages (signatures are checked); a single RPC can still hide logs |
@@ -20,10 +20,9 @@ Everything runs as your macOS/Linux user. stoner does not defend against other p
 
 ## Messages are information, not orders
 
-- Received messages are injected with their sender (`from <session>`, `from stoner`, `from external:<channel>`) and the rule that they are reference information. Deleting, pushing or merging because of a message needs your confirmation ([message v1](spec/message-v1.md))
-- Only `stoner listen` can write `external:` senders; the CLI `--from` and the MCP `session` field cannot impersonate you
-- A handoff carries the "user request" mark only when stoner finds, in its own records, that the referenced message is a request an allowed user sent on a channel; the same words written in a body do not count ([user request mark](spec/ingress-v1.md#사용자-요청-표시))
-- Channels accept only allowed user IDs (`telegram_allowed_users`, `slack_allowed_users`); empty means everyone is refused
+- Stoner renders the sender and adds `direct user request` for a verified channel request. The record must come from an allowed user and exclude forwarded, peer and AgentNet messages. Telegram and Slack refuse requests when their allowed-user lists are empty.
+- A verified dispatcher handoff carries `dispatcher assignment`. Stoner checks the calling session's identity when the handoff is sent. Claude checks PID, process start time and nearest registered session. Codex CLI sends require matching managed launch and process evidence. Stoner can carry the mark to an automatic reassignment.
+- Channel and terminal references quote the matching original request. Confirm protected actions through a trusted channel. See [dispatcher assignment notice](design/dispatcher-assignment-notice.md) and [ingress v1](spec/ingress-v1.md#사용자-요청-표시).
 
 ## Guard for sessions holding someone else's request
 
