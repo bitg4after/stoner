@@ -584,8 +584,16 @@ def fake_homebrew(tmp_path, monkeypatch):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    prefix = tmp_path / "brew/opt/stoner"
-    keg = tmp_path / "brew/Cellar/stoner/0.2.2"
+    brew_root = tmp_path / "brew"
+    prefix = brew_root / "opt/stoner"
+    public = brew_root / "bin/stoner"
+    public_share = brew_root / "share/stoner"
+    linked = brew_root / "var/homebrew/linked/stoner"
+    public.parent.mkdir(parents=True)
+    public_share.parent.mkdir()
+    linked.parent.mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{public.parent}{os.pathsep}{os.environ['PATH']}")
+    keg = brew_root / "Cellar/stoner/0.2.2"
     next_keg = keg.with_name("0.2.3")
     (keg / "bin").mkdir(parents=True)
     prefix.parent.mkdir(parents=True)
@@ -614,20 +622,35 @@ def fake_homebrew(tmp_path, monkeypatch):
     tap = tmp_path / "tap"
     (tap / "Formula").mkdir(parents=True)
     (tap / "Formula/stoner.rb").touch()
-    script(fake_bin / "brew", f"""
+    script(public.parent / "brew", f"""
+set -e
 printf '%s\\n' "$*" >> {shlex.quote(str(calls))}
+link_keg() {{
+  ln -shf "$1" {shlex.quote(str(prefix))}
+  ln -shf "$1/bin/stoner" {shlex.quote(str(public))}
+  ln -shf "$1/share/stoner" {shlex.quote(str(public_share))}
+  ln -shf "$1" {shlex.quote(str(linked))}
+}}
 case "$1" in
   --repository) echo {shlex.quote(str(tap))} ;;
   upgrade)
     if [ -d {shlex.quote(str(next_keg))} ]; then
-      ln -shf {shlex.quote(str(next_keg))} {shlex.quote(str(prefix))}
+      link_keg {shlex.quote(str(next_keg))}
     fi ;;
-  install) exit "${{TEST_BREW_INSTALL_STATUS:-0}}" ;;
-  --prefix) echo {shlex.quote(str(prefix))} ;;
+  install)
+    link_keg {shlex.quote(str(keg))}
+    exit "${{TEST_BREW_INSTALL_STATUS:-0}}" ;;
+  --prefix)
+    if [ "$#" = 1 ]; then
+      echo {shlex.quote(str(brew_root))}
+    else
+      echo {shlex.quote(str(prefix))}
+    fi ;;
   outdated) echo 'stoner (0.2.2) < 0.2.3'; exit 1 ;;
   *) exit 3 ;;
 esac
 """)
+    script(fake_bin / "brew", "exit 99")
     script(fake_bin / "launchctl", f"""
 printf '%s\\n' "$*" >> {shlex.quote(str(calls))}
 if [ "$1" = print ] && [ "${{TEST_UNLOADED_LABEL:-}}" = "${{2##*/}}" ]; then
@@ -686,6 +709,10 @@ p.write_text(json.dumps(state))
     exe.write_text(f"""#!{sys.executable}
 import sys
 sys.prefix = {str(libexec)!r}
+if sys.argv[1:] == ["test-db-path"]:
+    from stoner import store
+    print(store.db_path())
+    raise SystemExit
 from stoner.entry import main
 main()
 """)
@@ -732,17 +759,27 @@ main()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
-@pytest.mark.parametrize("failure", [None, "install", "mcp", "launchd"])
+@pytest.mark.parametrize("failure", [None, "install", "incompatible", "mcp", "launchd"])
 def test_checkout_brew_migration(capfd, fake_homebrew, monkeypatch, failure):
     from stoner import store
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         monkeypatch.setattr(stream, "isatty", lambda: True)
     exe, link, calls, plists, configs, skills, distribution, _, launchctl_commands = fake_homebrew
+    opt = exe.parents[1]
+    public = opt.parents[1] / "bin/stoner"
+    marker = distribution.brew_paths_file()
     before = {path: path.read_bytes() for path in plists + configs}
     before_skills = [path.readlink() for path in skills]
     db, home = store.db_path(), store.stoner_home()
     if failure == "install":
+        opt.unlink()
         monkeypatch.setenv("TEST_BREW_INSTALL_STATUS", "9")
+    if failure == "incompatible":
+        python = opt / "libexec/bin/python"
+        python.write_text("#!/bin/sh\nexit 1\n")
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({"STONER_DB": str(db)}))
+    marker_before = marker.read_bytes() if marker.exists() else None
     if failure == "mcp":
         monkeypatch.setenv("TEST_CLAUDE_ADD_FAILURE", "1")
     if failure == "launchd":
@@ -758,7 +795,14 @@ def test_checkout_brew_migration(capfd, fake_homebrew, monkeypatch, failure):
         assert link.is_symlink()
         assert all(path.read_bytes() == content for path, content in before.items())
         assert [path.readlink() for path in skills] == before_skills
-        assert not distribution.brew_paths_file().exists()
+        if failure in ("install", "incompatible"):
+            assert not public.is_symlink()
+            assert opt.is_symlink() == (failure == "incompatible")
+            assert (marker.read_bytes() if marker.exists() else None) == marker_before
+        else:
+            assert shutil.which("stoner") == str(public)
+            env = {key: value for key, value in os.environ.items() if key not in ("STONER_HOME", "STONER_DB")}
+            assert subprocess.check_output(["stoner", "test-db-path"], text=True, env=env).strip() == str(db.resolve())
         if failure == "launchd":
             assert log.count(f"bootstrap gui/{os.getuid()} {plists[0]}") == 2
             assert log.count(f"bootstrap gui/{os.getuid()} {plists[1]}") == 2
@@ -854,6 +898,13 @@ def test_brew_upgrade_failure_restarts_previous_keg(fake_homebrew, monkeypatch):
     exe, link, calls, plists, configs, _, _, restarts, _ = fake_homebrew
     prefix = exe.parents[1]
     old_keg = prefix.resolve()
+    brew_root = prefix.parents[1]
+    public = brew_root / "bin/stoner"
+    linked = brew_root / "var/homebrew/linked/stoner"
+    public_share = brew_root / "share/stoner"
+    public.symlink_to(os.path.relpath(old_keg / "bin/stoner", public.parent))
+    linked.symlink_to(os.path.relpath(old_keg, linked.parent))
+    public_share.symlink_to(os.path.relpath(old_keg / "share/stoner", public_share.parent))
     new_keg = old_keg.with_name("0.2.3")
     shutil.copytree(old_keg, new_keg)
     for path in plists:
@@ -871,6 +922,10 @@ def test_brew_upgrade_failure_restarts_previous_keg(fake_homebrew, monkeypatch):
     assert dict(restarts)[plists[0]] == old_keg / "bin/stoner"
     assert dict(restarts)[plists[1]] == old_keg / "bin/stoner"
     assert prefix.resolve() == old_keg
+    assert shutil.which("stoner") == str(public)
+    assert public.resolve() == old_keg / "bin/stoner"
+    assert linked.resolve() == old_keg
+    assert public_share.resolve() == old_keg / "share/stoner"
     assert link.is_symlink()
     assert all(path.read_bytes() == content for path, content in before.items())
 
@@ -881,6 +936,8 @@ def test_brew_upgrade_and_read_only_check(capsys, fake_homebrew, monkeypatch):
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         monkeypatch.setattr(stream, "isatty", lambda: True)
     exe, link, calls, _, configs, *_ = fake_homebrew
+    # The failing PATH stub comes first, as it would in the formula smoke test.
+    monkeypatch.setenv("PATH", f"{exe.parents[4] / 'bin'}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
     monkeypatch.setattr(lifecycle, "_git", lambda *_: pytest.fail("Homebrew must not use Git"))
     assert updates.run_check(quiet=False) == 0

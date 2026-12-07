@@ -380,6 +380,43 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], check=True)
 
 
+def _save_brew_links(rollback: ExitStack, opt: Path) -> None:
+    root = opt.parents[1]
+    for path in (opt, *(root / entry / opt.name for entry in ("bin", "share", "var/homebrew/linked"))):
+        if path.is_symlink() or not path.exists():
+            _save_path(rollback, path, follow_link=False)
+
+
+def _brew_install(brew: str, env: dict[str, str], paths: dict[str, str]) -> Path:
+    root = Path(subprocess.check_output([brew, "--prefix"], text=True, env=env).strip())
+    if not root.is_absolute():
+        raise ValueError(root)
+    opt = root / "opt" / distribution.BREW_FORMULA.rsplit("/", 1)[1]
+    target = distribution.brew_paths_file()
+    with ExitStack() as rollback:
+        _save_brew_links(rollback, opt)
+        _save_path(rollback, target, follow_link=False)
+        if paths:
+            # The public CLI can become visible while brew is running.
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                pending = Path(tmp) / target.name
+                pending.touch(mode=0o600)
+                pending.write_text(json.dumps(paths) + "\n")
+                pending.replace(target)
+        else:
+            target.unlink(missing_ok=True)
+        subprocess.run([brew, "install", distribution.BREW_FORMULA], check=True, env=env)
+        if paths:
+            probe = subprocess.run([str(opt / "libexec/bin/python"), "-I", "-c",
+                                    "from stoner.distribution import brew_data_path"], capture_output=True)
+            if probe.returncode:
+                raise ValueError(t("설치된 Homebrew 버전은 사용자 지정 데이터 경로 전환을 지원하지 않음"))
+        # Once a compatible package is visible on PATH, keep its data paths even
+        # if refreshing integrations fails and those registrations roll back.
+        rollback.pop_all()
+    return opt
+
+
 def _brew_update(brew: str, prefix: Path | None) -> int:
     migrating = prefix is None
     operation = "install" if migrating else "upgrade"
@@ -391,43 +428,26 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
     lock_dir = Path.home() / ".stoner"
     try:
         lock_dir.mkdir(mode=0o700, exist_ok=True)
-        # On failure restore files and the opt link before bootstrapping any previous jobs.
+        # On failure restore files and Homebrew links before bootstrapping any previous jobs.
         with (lock_dir / "homebrew-update.lock").open("a") as lock, ExitStack() as restart, ExitStack() as rollback:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print(t("Homebrew 업데이트가 이미 진행 중"), file=sys.stderr)
                 return 1
-            if prefix is not None and prefix.is_symlink():
-                _save_path(rollback, prefix, follow_link=False)
-            # Keep the previous keg available for the restored opt link.
-            subprocess.run([brew, operation, distribution.BREW_FORMULA], check=True,
-                           env={**os.environ, "HOMEBREW_NO_INSTALL_CLEANUP": "1"})
-            if migrating:
-                value = subprocess.check_output([brew, "--prefix", distribution.BREW_FORMULA], text=True).strip()
-                prefix = Path(value)
-                if not prefix.is_absolute():
-                    raise ValueError(value)
-            exe = prefix / "bin/stoner"
             paths = {}
             if os.environ.get("STONER_HOME") or store.stoner_home() != lock_dir:
                 paths["STONER_HOME"] = str(store.stoner_home().resolve())
             if os.environ.get("STONER_DB"):
                 paths["STONER_DB"] = str(store.db_path().resolve())
-            if migrating:
-                target = distribution.brew_paths_file()
-                if paths:
-                    python = prefix / "libexec/bin/python"
-                    probe = subprocess.run([str(python), "-I", "-c",
-                                            "from stoner.distribution import brew_data_path"],
-                                           capture_output=True)
-                    if probe.returncode:
-                        raise ValueError(t("설치된 Homebrew 버전은 사용자 지정 데이터 경로 전환을 지원하지 않음"))
-                    _save_path(rollback, target)
-                    target.write_text(json.dumps(paths) + "\n")
-                elif target.exists():
-                    _save_path(rollback, target)
-                    target.unlink()
+            # Keep the previous keg available for the restored links.
+            brew_env = {**os.environ, "HOMEBREW_NO_INSTALL_CLEANUP": "1"}
+            if prefix is None:
+                prefix = _brew_install(brew, brew_env, paths)
+            else:
+                _save_brew_links(rollback, prefix)
+                subprocess.run([brew, "upgrade", distribution.BREW_FORMULA], check=True, env=brew_env)
+            exe = prefix / "bin/stoner"
             env = {**os.environ, **paths}
             _brew_registrations(exe, env, rollback)
             _brew_launch_agents(exe, paths, rollback, restart)
