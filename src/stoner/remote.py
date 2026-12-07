@@ -1818,6 +1818,8 @@ def _type_answer(conn, row: dict, text: str, now: float) -> str:
 
 CODEX_RUN_HEAD = "Would you like to run the following command?"
 CODEX_ONCE = ("Yes, proceed", "Yes, just this once")     # 한 번만 허용 (Enter 로 고름)
+CODEX_NO = ("No, and tell Codex what to do differently", "No, continue without running it")  # 마지막 보기 (거부)
+CODEX_FOOTER = "Press enter to confirm"
 ESCALATED = "dispatcher 판단"                            # 위험 패턴에 안 걸렸지만 dispatcher 가 위험하다고 올린 것
 ESCALATE_LINES = 80
 _CODEX_OPTION = re.compile(r"^(?:([›❯>])\s*)?([1-9])\.\s+(.+?)$")
@@ -1828,20 +1830,28 @@ def codex_dialog(screen: str) -> dict | None:
     """화면의 (맨 아래) Codex 명령 확인창: {command, hash, selected, options}. 없거나 모양이 다르면 None.
     hash 는 머리글부터 보기까지 본문(선택 표시 제외) — 다른 명령·다른 보기·다른 사유면 달라짐."""
     lines = [_BOX_EDGE.sub("", x).rstrip() for x in screen.splitlines()]
+    # 명령 본문(heredoc·문자열)에 머리글·보기 모양 줄을 넣어 보여 줄 명령·선택을 속일 수 있음 (PR #201 리뷰) →
+    # 머리글은 화면에 하나만, 보기는 맨 아래 연속 블록(뒤로는 빈 줄·바닥글만)만, 본문 안에 보기 모양 줄이 있으면 거절
     heads = [i for i, x in enumerate(lines) if x.strip() == CODEX_RUN_HEAD]
-    if not heads:
+    if len(heads) != 1:
         return None
-    start = heads[-1]
-    first = next((i for i in range(start + 1, len(lines)) if _CODEX_OPTION.match(lines[i].strip())), None)
-    if first is None:
+    start = heads[0]
+    end = len(lines)
+    while end > start and (not lines[end - 1].strip() or lines[end - 1].strip().startswith(CODEX_FOOTER)):
+        end -= 1
+    first = end
+    while first > start + 1 and _CODEX_OPTION.match(lines[first - 1].strip()):
+        first -= 1
+    if first == end:
         return None
-    end = first
-    while end < len(lines) and _CODEX_OPTION.match(lines[end].strip()):
-        end += 1
     options = [_CODEX_OPTION.match(x.strip()) for x in lines[first:end]]
     if [m[2] for m in options] != [str(i) for i in range(1, len(options) + 1)] or sum(bool(m[1]) for m in options) != 1:
         return None
+    if len(options) < 2 or not options[0][3].startswith(CODEX_ONCE) or not options[-1][3].startswith(CODEX_NO):
+        return None
     body = lines[start + 1:first]
+    if any(_CODEX_OPTION.match(x.strip()) for x in body):
+        return None
     at = next((i for i, x in enumerate(body) if x.lstrip().startswith("$ ")), None)
     if at is None:
         return None
