@@ -97,17 +97,17 @@ def _new_token(before, states=("recorded", "queued")):
     return changed[0] if changed else None
 
 
-def perm(conn, now, tool="Bash", data=None, agent="claude"):
+def perm(conn, now, tool="Bash", data=None, agent="claude", *, session_id="s1"):
     before = _queued_or_recorded()
-    remote.handle_hook(agent, {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": tool,
+    remote.handle_hook(agent, {"session_id": session_id, "hook_event_name": "PermissionRequest", "tool_name": tool,
                                "tool_input": data if data is not None else
                                {"command": "uv run pytest -q", "description": "테스트"}}, now)
     return _new_token(before)
 
 
-def notify(now, ntype="permission_prompt", **extra):
+def notify(now, ntype="permission_prompt", *, session_id="s1", **extra):
     before = _queued_or_recorded()
-    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "Notification",
+    remote.handle_hook("claude", {"session_id": session_id, "hook_event_name": "Notification",
                                   "notification_type": ntype, "message": "Claude needs your permission", **extra}, now)
     return _new_token(before, ("queued",))
 
@@ -1419,8 +1419,9 @@ def disp_cli(monkeypatch, *args):
     cli.main()
 
 
-def user_says(conn, n, text, now, forwarded_=False, author=OWNER):
-    m = Inbound("telegram", f"{CHAT}:u{n}", CHAT, author, "me", text, None, forwarded_, True)
+def user_says(conn, n, text, now, forwarded_=False, author=OWNER, *, chat=CHAT, reply_to=None):
+    m = Inbound("telegram", f"{chat}:u{n}", chat, author, "me", text, reply_to, forwarded_, True,
+                replied=bool(reply_to))
     return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1].message_id
 
 
@@ -1592,30 +1593,55 @@ def test_remote_answer_never_answers_permission(disp):
     assert calls["keys"] == [] and state(conn, token) == "forwarded"
 
 
-def choice_token(conn):
+def choice_token(conn, *, session_id="s1"):
     q = {"questions": [{"question": "어느 쪽으로 할까요?", "header": "방식", "multiSelect": False,
                         "options": [{"label": "React", "description": ""}, {"label": "Vue", "description": ""}]}]}
-    token = perm(conn, 100.0, tool="AskUserQuestion", data=q)
-    notify(106.0, ntype="elicitation_dialog")
+    token = perm(conn, 100.0, tool="AskUserQuestion", data=q, session_id=session_id)
+    notify(106.0, ntype="elicitation_dialog", session_id=session_id)
     return token
 
 
 def test_remote_answer_forwards_choice_only_with_later_user_message(disp, monkeypatch, capsys):
     conn, calls = disp
-    early = user_says(conn, 1, "2번", 105.0)              # 넘기기 전 메시지
+    ch = ButtonChannel()
+    original_chat = "56"
+    request = user_says(conn, 1, "프론트엔드 작업을 시작해줘", 95.0, chat=original_chat)
     token = choice_token(conn)
-    remote.flush(conn, ButtonChannel(), 107.0, CHAT)
+    remote.flush(conn, ch, 107.0, CHAT)
     assert "보기: 1. React · 2. Vue" in forwarded(conn)[0]
+    with monkeypatch.context() as m:
+        m.setattr(remote.time, "time", lambda: 108.0)
+        disp_cli(monkeypatch, "send", "프론트엔드 방식을 골라 주세요", "--reply", request, "--ask", token)
+    capsys.readouterr()
+    assert ingress.flush_outbound(conn, ch, 109.0, log=lambda *_: None) == 1
+    assert ch.buttons == [[[("1. React", f"ra:{token}:1")], [("2. Vue", f"ra:{token}:2")]]]
+    question = f"{original_chat}:902"
+    assert conn.execute("SELECT thread_ref, external_id FROM remote_ask WHERE token = ?", (token,)).fetchone() == (
+        original_chat, question)
+
     calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
-    fwd = user_says(conn, 2, "2번", 110.0, forwarded_=True)  # 전달된 글
+    press(conn, ch, f"ra:{token}:2", question, 109.5, author="222", chat=original_chat)
+    press(conn, ch, f"ra:{token}:2", f"{CHAT}:902", 109.6)
+    early = user_says(conn, 2, "2번", 105.0)
+    fwd = user_says(conn, 3, "2번", 110.0, forwarded_=True, chat=original_chat, reply_to=question)
     with conn:
         conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at, "
                      "expires_at) VALUES ('stn1', 'event', 's1', 'session', 'disp', '2', 'normal', 'open', 111, 99999)")
     for bad in (early, fwd, "stn1", "nope"):
         with pytest.raises(ValueError, match="--ref"):
             remote.answer_forwarded(conn, token, "2", bad, 112.0)
+
+    unrelated = user_says(conn, 4, "Vue 로", 112.1, chat=original_chat)
+    other_chat = user_says(conn, 5, "Vue 로", 112.2, reply_to=f"{CHAT}:902")
+    other_message = user_says(conn, 6, "Vue 로", 112.3, chat=original_chat, reply_to=f"{original_chat}:901")
+    for bad in (unrelated, other_chat, other_message):
+        with pytest.raises(ValueError, match="질문 글"):
+            remote.answer_forwarded(conn, token, "2", bad, 112.9)
     assert calls["keys"] == []
-    ok = user_says(conn, 3, "Vue 로", 113.0)
+    ambiguous = user_says(conn, 7, "React와 Vue 중 아직 고민 중", 112.95, chat=original_chat, reply_to=question)
+    with pytest.raises(ValueError, match="보기 답"):
+        remote.answer_forwarded(conn, token, "2", ambiguous, 112.99)
+    ok = user_says(conn, 8, "Vue", 113.0, chat=original_chat, reply_to=question)
     for wrong in ("1", "React"):                             # 사용자 말에 없는 보기는 못 고름
         with pytest.raises(ValueError, match="보기 답"):
             remote.answer_forwarded(conn, token, wrong, ok, 113.5)
@@ -1627,6 +1653,32 @@ def test_remote_answer_forwards_choice_only_with_later_user_message(disp, monkey
     assert calls["keys"] == [("send", "--force", "--surface", "SURF", "2")] and state(conn, token) == "done"
     with pytest.raises(ValueError, match="이미 처리"):        # 1회용
         remote.answer_forwarded(conn, token, "2", ok, 114.0)
+    press(conn, ch, f"ra:{token}:2", question, 115.0, chat=original_chat)
+    assert len(calls["keys"]) == 1
+
+
+def test_choice_stays_local_when_screen_shows_a_different_question(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = choice_token(conn)
+    remote.flush(conn, ch, 107.0, CHAT)
+    calls["screen"] = "문서 예제에는 어떤 걸 넣을까요?\n❯ 1. React\n  2. Vue"
+    press(conn, ch, f"ra:{token}:2", ch_ext(ch), 110.0)
+    assert calls["keys"] == [] and state(conn, token) == "stale"
+
+
+def test_choice_with_a_stale_snapshot_is_not_sent_twice(env):
+    conn, calls = env
+    ch = ButtonChannel()
+    token = choice_token(conn)
+    remote.flush(conn, ch, 107.0, CHAT)
+    calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
+    row, = remote._rows(conn, "token = ?", (token,))
+    press(conn, ch, f"ra:{token}:2", ch_ext(ch), 110.0)
+    with conn:
+        result, _ = remote._answer(conn, row, "2", 110.0)
+    assert result == "이미 처리됐거나 만료됨"
+    assert len(calls["keys"]) == 1
 
 
 def test_remote_answer_types_input_wait_only_with_users_words(disp, tmp_path):
@@ -1722,8 +1774,8 @@ def test_only_channel_sessions_notify_unless_away(monkeypatch):
 
 # ---------- 만료된 버튼: 창이 아직 열려 있으면 다시 받기 ----------
 
-def command(conn, n, text, now):
-    m = Inbound("telegram", f"{CHAT}:c{n}", CHAT, OWNER, "me", text, None, False, True)
+def command(conn, n, text, now, *, chat=CHAT, author=OWNER):
+    m = Inbound("telegram", f"{chat}:c{n}", chat, author, "me", text, None, False, True)
     return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1].reply
 
 
@@ -2038,3 +2090,75 @@ def test_orca_close_closes_the_tab_only_when_it_is_the_tabs_only_terminal(monkey
     assert calls[-1] == ["orca", "terminal", "close", "--terminal", "term_a", "--tab"]
     assert remote.close(remote.adapters.Term("orca", "term_b"))
     assert calls[-1] == ["orca", "terminal", "close", "--terminal", "term_b"]
+
+
+@pytest.mark.parametrize("origin", ["local", "rewake", "launch", "mixed_rewake", "new_prompt", "prompt_while_answering"])
+def test_choice_keeps_the_request_that_started_the_turn(disp, monkeypatch, origin):
+    from stoner import mailbox, tabs
+
+    conn, calls = disp
+    with conn:
+        store.set_setting(conn, "telegram_allowed_users", "111,222")
+    first = user_says(conn, 1, "original request", 80.0, chat="56")
+    later = user_says(conn, 2, "another request", 81.0, chat="57", author="222")
+
+    def handoff(ref, now):
+        with conn:
+            return mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="s1",
+                                body="work", now=now, reply_to=ref)
+
+    def event(name, now, **fields):
+        return hook.handle("claude", {"session_id": "s1", "hook_event_name": name, **fields}, now)
+
+    if origin == "local":
+        event("UserPromptSubmit", 86.0, prompt="local work")
+    else:
+        mid = handoff(first, 83.0)
+        if origin == "launch":
+            with conn:
+                tabs.record_work(conn, "s1", 83.0, handoff_id=mid)
+            event("SessionStart", 84.0)
+            event("UserPromptSubmit", 86.0, prompt=ingress.work_prompt())
+        else:
+            if origin == "mixed_rewake":
+                handoff(later, 84.0)
+            event("Stop", 85.0)
+            with monkeypatch.context() as wake:
+                wake.setattr(adapters.time, "time", lambda: 86.0)
+                assert adapters.wait_and_wake("s1", timeout_sec=120) == 2
+            if origin == "new_prompt":
+                event("UserPromptSubmit", 90.0, prompt="new local request")
+
+    if origin != "mixed_rewake":
+        unrelated = handoff(later, 93.0)
+        assert unrelated in event("PostToolUse", 94.0)
+
+    token = choice_token(conn)
+    channel = ButtonChannel()
+    remote.flush(conn, channel, 107.0, CHAT)
+    if origin in ("local", "mixed_rewake", "new_prompt"):
+        assert state(conn, token) == "skipped"
+        assert not forwarded(conn) and not channel.buttons and not calls["keys"]
+        return
+
+    with monkeypatch.context() as clock:
+        clock.setattr(remote.time, "time", lambda: 108.0)
+        disp_cli(monkeypatch, "send", "Choose", "--reply", first, "--ask", token)
+    assert ingress.flush_outbound(conn, channel, 109.0, log=lambda *_: None) == 1
+    assert channel.buttons
+    question = f"56:{channel._next}"
+    calls["screen"] = "어느 쪽으로 할까요?\n❯ 1. React\n  2. Vue"
+    press(conn, channel, f"ra:{token}:2", question, 110.0, author="222", chat="56")
+    assert not calls["keys"]
+    if origin == "prompt_while_answering":
+        def changed_turn(_term):
+            event("UserPromptSubmit", 110.5, prompt="new local request")
+            return calls["screen"]
+
+        monkeypatch.setattr(remote, "_screen", changed_turn)
+        with conn:
+            remote.answer_button(conn, "56", question, f"ra:{token}:2", 111.0, "telegram:111")
+    else:
+        press(conn, channel, f"ra:{token}:2", question, 111.0, chat="56")
+    expected = (0, "stale") if origin == "prompt_while_answering" else (1, "done")
+    assert (len(calls["keys"]), state(conn, token)) == expected

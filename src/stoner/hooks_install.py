@@ -57,7 +57,8 @@ NOTIFY_BY_AGENT = {"claude": NOTIFY_EVENTS, "codex": {"PermissionRequest": False
 # 자리 비움이면 PermissionRequest hook 이 채널 답을 기다리므로 넉넉히 (remote.AWAY_HOOK_TIMEOUT 과 같음)
 NOTIFY_TIMEOUT = {"PermissionRequest": 660, "Notification": 5, "StopFailure": 5}
 # 다른 사람의 요청을 받은 세션의 도구 제한 (guard.py). 결정(deny·ask)을 돌려줘야 하므로 async 로 두지 않음
-SYNC_EVENTS = {"PreToolUse"}
+# Turn boundaries must be recorded before Claude can open a question in the next turn.
+SYNC_EVENTS = {"PreToolUse", "SessionStart", "UserPromptSubmit", "Stop"}
 _CLAUDE_ROUTINE_PREFIX = f"export {shared.CLAUDE_ROUTINE_ENV}=1; "
 
 
@@ -120,7 +121,12 @@ def merge(config: dict, agent: str, events: list[str], use_async: bool) -> list[
         return make
 
     for event in events:
-        if _ensure(hooks.setdefault(event, []), "hook", agent, hook_entry(event)):
+        entries = hooks.setdefault(event, [])
+        updated = _ensure(entries, "hook", agent, hook_entry(event))
+        if agent == "claude" and event in SYNC_EVENTS:
+            for hook in _find(entries, "hook", agent):
+                updated = bool(hook.pop("async", False)) or updated
+        if updated:
             changed.append(event)
     # Claude 깨우기: Stop 때 asyncRewake 대기자. exit 2 면 쉬는 세션을 깨움
     if agent == "claude":

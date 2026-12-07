@@ -2,7 +2,7 @@
 //! Claude Stop hook(asyncRewake)으로 떠서 최대 7일 머무는 프로세스라 메모리를 적게 쓰는 게 목적.
 //! 종료 코드: 2 = 깨울 메시지를 stderr 에 출력함(세션을 깨움), 0 = 그 밖의 모든 경우.
 //! DB 없음·스키마 버전 다름·예상 밖 인자는 시작할 때 Python 으로 넘기고 그 종료 코드를 그대로 씀.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::process::{exit, Stdio};
@@ -78,16 +78,23 @@ fn poll_mail(
     deadline: f64,
     poll: f64,
 ) -> Result<i32, Delegate> {
+    let waiter = |conn: &Connection| {
+        conn.query_row(
+            "SELECT waiter_token, claude_stop_pending FROM agent_session WHERE session_id = ?",
+            [session_id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()
+    };
     while stoner_native::now() < deadline {
-        let current: Option<Option<String>> = conn
-            .query_row(
-                "SELECT waiter_token FROM agent_session WHERE session_id = ?",
-                [session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if current.flatten().as_deref() != Some(token) {
+        let (current, stopped) = waiter(conn)?.unwrap_or_default();
+        if current.as_deref() != Some(token) {
             return Ok(0);
+        }
+        // The parallel Stop hook has not necessarily committed the turn boundary yet.
+        if !stopped {
+            std::thread::sleep(Duration::from_secs_f64(poll));
+            continue;
         }
         let now = stoner_native::now();
         let pending: Vec<_> = mailbox::pending_for(conn, session_id, now)?
@@ -95,11 +102,30 @@ fn poll_mail(
             .filter(mailbox::wake_eligible)
             .collect();
         if !pending.is_empty() {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let (current, stopped) = waiter(&tx)?.unwrap_or_default();
+            if current.as_deref() != Some(token) {
+                return Ok(0);
+            }
+            if !stopped {
+                continue;
+            }
+            let pending: Vec<_> = mailbox::pending_for(&tx, session_id, now)?
+                .into_iter()
+                .filter(mailbox::wake_eligible)
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let request = match pending.as_slice() {
+                [message] if message.kind == "handoff" => Some(&message.id),
+                _ => None,
+            };
             mailbox::mark_delivered(&tx, &pending, session_id, "claude-rewake", now)?;
             tx.execute(
-                "UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL WHERE session_id = ?",
-                [session_id],
+                "UPDATE agent_session SET waiter_token = NULL, waiter_until = NULL, \
+                 choice_turn_request = ?, claude_stop_pending = 0 WHERE session_id = ?",
+                params![request, session_id],
             )?;
             // 전달 기록과 같은 트랜잭션에서 만듦 (만들다 실패해 Python 에 넘겨도 전달 안 된 채로 남게)
             let out = mailbox::render(&tx, &pending, text::is_en(Some(conn)))?;

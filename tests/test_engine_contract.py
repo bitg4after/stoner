@@ -569,6 +569,8 @@ def test_claude_shadow_notice_is_the_rewake_output(capsys):
         store.insert_session(conn, sid, "claude", None, [], "/tmp", None, now)
         mailbox.send(conn, kind="handoff", sender="user", to_type="session", to_value=sid,
                      body="scheduled weekly report", now=now)
+        # The rewake waits for the Stop hook to commit the turn boundary.
+        conn.execute("UPDATE agent_session SET claude_stop_pending = 1 WHERE session_id = ?", (sid,))
     before = conn.total_changes
     shadow = ec.shadow_wake(conn, sid, now, {})
     assert conn.total_changes == before

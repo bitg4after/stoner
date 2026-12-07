@@ -1615,7 +1615,7 @@ def test_to_new_spawns_working_session_with_message_addressed_to_it(conn, disp, 
     assert conn.execute("SELECT kind, sender, to_type, to_value, refs FROM message WHERE id = ?", (out[0],)).fetchone() == \
         ("handoff", "disp", "session", sid, '["#abcd"]')
     # 띄운 기록: 작업 세션으로만 (stoner close 가 닫을 수 있는 세션). 디스패처 기록(spawned_session)에는 안 들어감
-    assert conn.execute("SELECT 1 FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+    assert conn.execute("SELECT handoff_id FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == (out[0],)
     assert not conn.execute("SELECT 1 FROM spawned_session WHERE session_id = ?", (sid,)).fetchone()
     # new:<cwd> 는 작업 폴더 아래 폴더, 코드에 든 틀과 똑같은 값(승인됨)이면 그 도구의 작업 세션 틀
     with conn:
