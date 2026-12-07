@@ -68,4 +68,4 @@ When Codex asks for a supported local shell command in this directory, the bot s
 
 On Codex CLI 0.172.0, start a Plan mode turn with `stoner codex-telegram --plan --telegram-user <your-numeric-user-id> 'Ask me to choose an option'`. Telegram supports one blocking question with two or three predefined choices. A free-text answer requires an interactive Codex session. An unsupported question, an expired card, or a delivery failure ends the dedicated turn without an answer. Review the prompt and start a new turn in interactive Codex.
 
-For a read-only view of approval records, run `stoner approval inbox`. Make the decision in the Telegram card for this turn.
+To read the Codex Telegram approval ledger, run `stoner approval`. Make the decision in the Telegram card for this turn.

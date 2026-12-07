@@ -147,12 +147,12 @@ EventKit 은 목록이 커지거나 변경 알림(`EKEventStoreChangedNotificati
 
 Python에서 사용자 메모를 저장한 직후에는 비동기 동기화를 요청함. launchd 회차는 실패나 Rust MCP에서 바뀐 메모를 따라잡음.
 
-설치·해제: `stoner install-reminders [--every 300] [--dry-run]` / `stoner install-reminders --uninstall`. `stoner setup` 점검 목록에 "미리알림 연동 (launchd)" 한 줄 (켜져 있을 때만 의미, 꺼져 있으면 실패로 안 셈).
+설치·해제: `stoner install-reminders [--every 300] [--dry-run]` / `stoner install-reminders --uninstall`. launchd는 작업 등록 시 `RunAtLoad`에 따라 첫 실행을 요청합니다.
 
 ### 3.4 최소 권한
 
 - 요구하는 권한은 **자동화 → Reminders** 하나. 전체 디스크 접근·손쉬운 사용·연락처 등 없음.
-- TCC 확인 창은 launchd 작업이 처음 Apple Event 를 보낼 때 그 실행 파일 기준으로 뜸. 터미널에서 허용한 권한은 launchd 실행에 안 옮겨갈 수 있음 → `stoner install-reminders` 가 설치 직후 launchd 로 한 번 `kickstart` 하고 "확인 창이 떴으면 허용" 안내. 거부되면 osascript 가 `-1743` 을 내므로 그 코드를 잡아 health 이벤트 + `setup` 에 "시스템 설정 → 개인정보 보호 → 자동화" 경로 안내.
+- 설치가 성공하면 `stoner install-reminders`가 처음 뜨는 미리알림 제어 확인 창에서 허용하라고 안내합니다. 동기화 중 osascript가 권한 거부(`-1743`)를 반환하면 health 이벤트를 기록하고 표준 오류로 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 권한을 켜는 방법을 안내합니다.
   ⚠️ 이 귀속(어느 실행 파일로 권한이 잡히는지)은 uv 설치·homebrew 설치 각각 **구현 전 스파이크로 확인** 할 것.
 - 목록 밖은 건드리지 않음: 모든 쓰기는 `list "stoner"` 안의, `reminder_link` 에 있는 rid 에만. 목록이 없으면 만들고, 같은 이름이 둘 이상이면 아무것도 안 하고 오류.
 

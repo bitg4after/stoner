@@ -72,4 +72,4 @@ stoner codex-telegram --telegram-user <본인의-숫자-user-id> '이 변경 검
 
 Codex CLI 0.172.0에서 `stoner codex-telegram --plan --telegram-user <본인의-숫자-user-id> '선택지를 물어봐'`로 Plan 모드 턴을 시작할 수 있습니다. Telegram에서는 응답을 기다리는 질문 한 개의 두세 가지 선택지에 답할 수 있습니다. 자유 입력은 대화형 Codex에서 사용합니다. 비밀 입력이나 여러 질문처럼 지원하지 않는 질문이 오거나 카드가 만료되거나 전달되지 않으면 답변 없이 해당 턴을 종료합니다. 프롬프트를 검토한 뒤 대화형 Codex에서 새 턴을 시작하세요.
 
-승인 기록은 `stoner approval inbox`로 읽을 수 있습니다. 이 턴의 결정은 Telegram 카드에서 내립니다.
+Codex Telegram 승인 원장은 `stoner approval`로 확인합니다. 이 턴의 결정은 Telegram 카드에서 내립니다.
