@@ -52,6 +52,10 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 - 채널 글 끝 서명은 기울임체 `▸ 📮 <세션 ID 앞 8자> · #<메시지 ID>`
 - dispatcher 는 하나뿐. 멈추면 `stoner watchdog` 이 교체를 제안함
 
+일반 작업의 엔진과 모델은 `stoner config set worker_engine claude` 또는 `codex`, `stoner config set worker_model opus`처럼 지정합니다. 가벼운 작업용 `worker_light_engine`과 `worker_light_model`에는 각각 `claude`와 `sonnet`, 또는 `codex`와 `gpt-6-luna`를 지정할 수 있습니다. `stoner send --kind handoff --to new --light "…"` 또는 MCP `send`의 `"light": true`로 가벼운 작업 설정을 선택합니다.
+
+개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델 설정이 없는 엔진의 기본값은 Claude의 `opus`, Codex의 `gpt-6.2-sol`입니다. 설정은 `stoner config unset <키>`로 지웁니다. Stoner는 기동 전에 지원 목록으로 모델을 확인하며 실제 이용 가능 여부는 제공자와 계정에 따릅니다. 엔진 기본값과 설정에 없는 모델을 명시하려면 원본 채널 요청에 모델 이름이 있어야 합니다.
+
 정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).
 
 Stoner가 표시한 `dispatcher 작업 배정` 머리줄은 검증된 handoff를 뜻합니다. 워커 failover가 자동으로 넘긴 배정에도 표시됩니다. Codex 워커는 MCP `inbox`로 확인하고 `ack`로 수락한 턴에 바로 착수합니다. handoff에 회신한 뒤 완료로 표시합니다. 채널·터미널 원문 인용은 작업 맥락을 제공하며, 보호된 작업은 신뢰할 수 있는 채널에서 사용자에게 확인합니다.

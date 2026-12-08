@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from stoner import cli, hook, ingress, store, userrun
+from stoner import cli, hook, ingress, mcp_server, store, userrun
 from tests.test_userrun import DM, OTHER, OTHER_GROUP, OWNER, RUN_CHAT, FakeChannel, dm, group, quiet
 
 T0 = 1_800_000_000.0
@@ -342,6 +342,34 @@ def test_approved_out_of_root_launch_spawns_once_in_that_directory(env, launcher
                             (sid,)).fetchone()[0] == 1
     type_in(env, group(2, code), T0 + 40)
     assert len(launcher) == 1
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_out_of_root_approval_keeps_profile_selected_at_request_time(env, launcher, monkeypatch, surface):
+    with env.conn:
+        store.set_setting(env.conn, "worker_light_engine", "codex")
+        store.set_setting(env.conn, "worker_light_model", "gpt-6-luna")
+    if surface == "cli":
+        assert "작업 폴더" in send_fails(
+            monkeypatch, "밖에서 할 일", "--kind", "handoff", "--to", f"new:{env.outside}", "--light")
+    else:
+        result = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                    "params": {"name": "send", "arguments": {
+                                        "to": f"new:{env.outside}", "kind": "handoff", "body": "밖에서 할 일",
+                                        "session": "disp", "light": True}}})["result"]
+        assert result["isError"] and "작업 폴더" in result["content"][0]["text"]
+    assert only(env)["destination"] == "new:codex"
+    assert launcher == []
+
+    with env.conn:
+        store.set_setting(env.conn, "worker_light_engine", "claude")
+        store.set_setting(env.conn, "worker_light_model", "sonnet")
+    cycle(env, T0 + 1)
+    assert "엔진 codex" in card(env) and "gpt-6-luna" in card(env)
+    type_in(env, group(1, code_of(env)), T0 + 30)
+    (sid, cwd), = launcher
+    assert cwd == str(env.outside.resolve())
+    assert env.conn.execute("SELECT engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone() == ("codex",)
 
 
 def test_replaced_launch_directory_fails_closed(env, launcher, monkeypatch):

@@ -48,6 +48,10 @@ Security of buttons and of requests from other people: [security](security.md). 
 - Its channel messages are signed `▸ 📮 <first 8 chars of session ID> · #<message ID>` in italics
 - There is only one dispatcher; `stoner watchdog` offers to replace it if it gets stuck
 
+Set the regular profile with `stoner config set worker_engine claude` (or `codex`) and `stoner config set worker_model opus`. Set a lighter profile with `worker_light_engine` and `worker_light_model`, for example `claude` and `sonnet`, or `codex` and `gpt-6-luna`. Select it with `stoner send --kind handoff --to new --light "…"` or MCP `send` with `"light": true`.
+
+Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An unset light engine inherits the regular engine, and an unset light model inherits the regular model when the engines match. Otherwise, the built-in defaults are Claude with `opus` and Codex with `gpt-6.2-sol`. Clear a setting with `stoner config unset <key>`. Stoner checks models against its supported list before launch. Actual model access depends on the provider and account. A model outside the configured profiles and the engine default still requires the original channel request to name it.
+
 Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).
 
 A Stoner-rendered `from <sender> · dispatcher assignment` identifies a verified handoff, including one issued by worker failover. Codex workers read it with MCP `inbox`, mark it accepted with `ack` and start in that same turn. Reply to the handoff before marking it completed. A channel or terminal reference quotes the original request for context. Confirm protected actions with the user through the trusted channel.

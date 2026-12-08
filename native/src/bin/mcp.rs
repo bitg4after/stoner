@@ -115,7 +115,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         Some(_) => return bad_arg(),
     };
     let to = s_req(a, "to")?;
-    if a.contains_key("engine") || a.contains_key("model") {
+    if a.contains_key("engine") || a.contains_key("model") || a.contains_key("light") {
         return delegate("managed launch profile → Python");
     }
     let body = s_req(a, "body")?;

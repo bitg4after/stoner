@@ -138,7 +138,8 @@ stoner 가 cmux 를 부를 때(dispatcher 띄우기·알림·`stoner top` 의 g 
 
 - 관리 세션에는 엔진별 모델과 추론 강도를 실행 인수로 지정한다. Claude는 `opus` / `medium`, Codex는 `gpt-6.2-sol` / `medium`이 기본값이다.
 - 새 디스패처는 직전 엔진을 이어받으며 초기 엔진은 Claude다. 허용된 채널 사용자는 `/dispatcher new codex`로 엔진을 고르거나 `/dispatcher new claude <모델-ID>`처럼 모델을 지정할 수 있다.
-- 작업 세션의 기본 엔진은 Claude다. `stoner send --kind handoff --to new --engine codex "…"` 또는 MCP `send`의 `engine`으로 Codex를 선택한다. 기본값 외의 모델은 처리 중인 실제 사용자 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있고, 해당 요청을 `--ref '#<ID>'`로 인용했을 때 `--model <ID>` 또는 MCP `model`로 선택한다.
+- 새 작업 세션의 엔진·모델은 CLI `--engine`·`--model` 또는 MCP `engine`·`model`, 경량 설정(`--light` 또는 `light: true`일 때), 일반 설정, 내장 기본값 순으로 고른다. 설정 키는 `worker_engine`·`worker_model`, `worker_light_engine`·`worker_light_model`이다. 모델 설정은 짝이 되는 엔진에만 적용되며, 지원 목록에 없는 엔진·모델 조합은 기동 전에 거부한다.
+- 설정과 엔진 기본값에 없는 모델을 명시하려면 처리 중인 실제 사용자 요청 첫 줄에 `모델: <ID>` 또는 `model: <ID>`가 있어야 하며 해당 요청을 `--ref '#<ID>'` 또는 MCP `refs`로 인용한다. 폴더 밖 기동의 일회 승인 카드에는 요청 당시 선택한 엔진과 모델을 표시하고 승인 뒤 그 조합으로 기동한다.
 - 기동 보고는 역할, 엔진, 모델, 추론 강도를 표시한다. 작업 세션의 기동 보고는 `send` 결과로 호출자에게 반환한다. 채널 명령으로 디스패처를 기동하면 원래 채널 대화에 보고한다. Codex의 예약 ID는 세션 시작 hook이 실제 스레드 ID를 받으면 그 스레드로 연결된다.
 
 ## 작업 세션 띄우기 (`--to new`)

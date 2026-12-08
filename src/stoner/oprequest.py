@@ -42,6 +42,7 @@ _EN = {
     "폴더: `{path}`": "Folder: `{path}`",
     "크기 {size}바이트 · sha256 `{sha}`": "Size {size} bytes · sha256 `{sha}`",
     "넘길 일 sha256 `{sha}` · 엔진 {engine}": "Handoff sha256 `{sha}` · engine {engine}",
+    "작업 모델: {model}": "Worker model: {model}",
     "보낼 곳: {dest}": "Destination: {dest}",
     "요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}": "Requested by (self-reported, unverified): {who}",
     "함께 보낼 글 (에이전트가 씀): {body}": "Accompanying text (written by the agent): {body}",
@@ -320,7 +321,8 @@ def request_attachment(conn, requester: str, to_value: str, path: str, body: str
 
 
 def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, subject=None, ticket_key=None, refs=(),
-                   priority="normal", engine="claude", model=None, tags=(), sender_verified: bool = False) -> str | None:
+                   priority="normal", engine="claude", model=None, profile_in_card=False, tags=(),
+                   sender_verified: bool = False) -> str | None:
     """작업 폴더 밖이라 거부된 `--to new:<폴더>` → 요청 ID. 만들 수 없으면 None.
     sender_verified: 요청 시점의 보낸 쪽 확인 결과 (mailbox.sender_verified). payload 에 저장해 승인 뒤 띄울 때 그대로 넘김.
     승인 시점(listen)의 환경으로 다시 판정하지 않음: dispatcher 작업 배정 표시용이며 권한 근거가 아님."""
@@ -333,6 +335,8 @@ def request_launch(conn, requester: str, cwd: str, body: str, now: float, *, sub
     payload = {"v": 1, "dir": str(p), "identity": _identity(p), "body": body, "subject": subject,
                "ticket_key": ticket_key, "refs": list(refs), "priority": priority, "engine": engine, "model": model,
                "tags": list(tags), "sender_process_verified": bool(sender_verified)}
+    if profile_in_card:
+        payload["profile_in_card"] = True
     with conn:
         return _insert(conn, "launch", requester, str(p), f"new:{engine}", _launch_digest(payload), payload, now,
                        refs[0].lstrip("#") if refs else None)
@@ -529,6 +533,8 @@ def compose(conn, pin: Pin) -> str:
                 t("요청한 쪽 (스스로 적은 값, 확인 안 됨): {who}", who=who),
                 t("넘길 일 (앞 {shown}줄 / 전체 {n}줄):", shown=len(shown), n=len(lines)),
                 userrun._fence("\n".join(shown))]
+        if pin.payload.get("profile_in_card") is True:
+            head.insert(3, t("작업 모델: {model}", model=pin.payload["model"]))
     head += ["", t("승인하면 이 대상에만 한 번 실행. 아래 명령을 복사해 이 대화에 입력 (만료 {at}):", at=userrun._clock(pin.expires_at)),
              userrun.copyable(f"/run {pin.code}"), t("거절: `/run no {code}`", code=pin.code)]
     return "\n".join(head)
@@ -853,6 +859,7 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
                                         ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),
                                         priority=p.get("priority") or "normal", engine=p.get("engine") or "claude",
                                         model=p.get("model"), tags=tuple(p.get("tags") or ()), approved_dir=pin.subject,
+                                        approved_profile=p.get("profile_in_card") is True,
                                         # Earlier requests recorded only a matching environment claim.
                                         sender_verified=p.get("sender_process_verified") is True)
     except ValueError as e:
