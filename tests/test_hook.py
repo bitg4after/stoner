@@ -87,6 +87,11 @@ def test_created_prs_from_gh_and_mcp():
     mcp = {"hook_event_name": "PostToolUse", "tool_name": "mcp__github__create_pull_request",
            "tool_input": {"title": "x"}, "tool_response": [{"type": "text", "text": json.dumps({"html_url": url})}]}
     assert hook.created_prs(mcp) == [url]
+    mentioned = "https://github.com/example/app/pull/9999"
+    result = {"html_url": url, "body": f"Related: {mentioned}"}
+    assert hook.created_prs({**mcp, "tool_response": result}) == [url]
+    assert hook.created_prs({**mcp, "tool_response": [{"type": "text", "text": json.dumps(result)}]}) == [url]
+    assert hook.created_prs({**mcp, "tool_response": [{"type": "text", "text": f"Creation failed. See {mentioned}"}]}) == []
     view = {**gh, "tool_input": {"command": f"gh pr view {url}"}}  # 조회는 생성 아님
     assert hook.created_prs(view) == []
     write = {"hook_event_name": "PostToolUse", "tool_name": "Write",  # 파일 내용에 든 문자열은 생성 아님

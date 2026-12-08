@@ -323,6 +323,22 @@ def test_session_prs_fill_missing_and_follow_open(conn):
     assert calls == []  # 끝난 PR 은 다시 안 봄
 
 
+def test_session_prs_refreshes_old_open_pr_of_spawned_worker(conn):
+    from stoner import sync, tabs
+
+    now = time.time()
+    old = now - 30 * 86400
+    url = "https://github.com/o/r/pull/9"
+    with conn:
+        tabs.record_work(conn, "worker", old)
+        conn.execute("INSERT INTO session_pr VALUES ('worker', ?, ?)", (url, old))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES (?, 'r', 9, 'fix/y', 'main', 'OPEN', 'repo:r', ?, ?)", (url, old, old))
+        assert sync.session_prs(conn, now, fetch=lambda _: {
+            "number": 9, "title": "PR 9", "state": "MERGED", "baseRefName": "main", "headRefName": "fix/y",
+        }) == {"pr_merged": 1}
+
+
 def test_session_prs_fetches_before_writing(conn):
     """gh 조회(네트워크) 중에는 쓰기 트랜잭션이 없어야 함: sync 가 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면
     PR 수만큼 쓰기 잠금을 쥐어 listen·send 가 'database is locked' 로 실패함 (2026-12-06)."""

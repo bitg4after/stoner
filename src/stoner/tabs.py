@@ -139,7 +139,8 @@ def _background(term: adapters.Term) -> bool:
     return False
 
 
-def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None, *, preview=False) -> tuple[bool, str]:
+def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None, *,
+          preview=False, automatic=False) -> tuple[bool, str]:
     """그 세션의 터미널 탭을 닫음. (닫았는지, 결과 또는 닫지 않은 이유). idle_sec: 이만큼 hook 활동이 없어야 쉬는 것으로 봄
     (기본 watchdog_busy_sec)."""
     from stoner import agents, ingress, remote
@@ -156,6 +157,16 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     s = watchdog.load_session(conn, sid)
     if not pid or not s or s.continued_in:
         return False, t("프로세스 없음 (이미 끝난 세션)")
+    if automatic:
+        from stoner import sync
+        # CLOSED can reopen after the last sync. MERGED is terminal.
+        closed_urls = conn.execute(
+            "SELECT sp.url FROM session_pr sp JOIN pull_request p ON p.url = sp.url "
+            "WHERE sp.session_id = ? AND p.state = 'CLOSED'", (sid,),
+        ).fetchall()
+        for url, in closed_urls:
+            if (sync.gh_pr(url, timeout=5) or {}).get("state") not in ("CLOSED", "MERGED"):
+                return False, t("작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}", url=url)
     unread = [m for m, _ in watchdog.undelivered(conn, now).get(sid, [])]
     if kind == "work":
         left = [r[0] for r in conn.execute(
@@ -173,6 +184,10 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     term = idle_terminal(s, pid, now, idle_sec)
     if not term:
         return False, t("쉬는 중이 아니거나 화면을 확인 못 함 (작업 중·확인 창·최근 {sec}초 안 활동)", sec=int(idle_sec))
+    if automatic:
+        from stoner import tasks
+        if tasks.has_open_for_session(conn, sid):
+            return False, t("맡은 요청이 아직 열려 있음")
     if preview:
         return _background(term), sid
     if kind == "dispatcher" and role:
@@ -281,7 +296,7 @@ def stale_preview(conn, now: float) -> list[str]:
     wait = failover.setting(conn, "work_close_sec")
     live = agents.live_sessions()
     return [sid for sid, in conn.execute("SELECT session_id FROM spawned_work WHERE closed_at IS NULL ORDER BY spawned_at")
-            if ready(conn, sid, now, wait) is None and close(conn, sid, now, live, preview=True)[0]]
+            if ready(conn, sid, now, wait) is None and close(conn, sid, now, live, preview=True, automatic=True)[0]]
 
 
 def close_done(conn: sqlite3.Connection, now: float, wait: float, live=None) -> list[str]:
@@ -293,6 +308,6 @@ def close_done(conn: sqlite3.Connection, now: float, wait: float, live=None) -> 
         if ready(conn, sid, now, wait) is not None:
             continue
         live = agents.live_sessions() if live is None else live
-        if close(conn, sid, now, live)[0]:
+        if close(conn, sid, now, live, automatic=True)[0]:
             closed.append(sid)
     return closed

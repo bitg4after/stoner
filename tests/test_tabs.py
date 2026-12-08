@@ -241,7 +241,10 @@ PR_URL = "https://github.com/example/project/pull/56"
 
 
 @pytest.mark.parametrize("state, protected", [(None, True), ("OPEN", True), ("CLOSED", False), ("MERGED", False)])
-def test_pr_creator_is_protected_until_pr_is_closed(env, said, state, protected):
+def test_pr_creator_is_protected_until_pr_is_closed(env, said, monkeypatch, state, protected):
+    from stoner import sync
+
+    monkeypatch.setattr(sync, "gh_pr", lambda url, **_: {"state": state})
     conn = env["conn"]
     _, live = work(conn)
     with conn:
@@ -254,6 +257,38 @@ def test_pr_creator_is_protected_until_pr_is_closed(env, said, state, protected)
     assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == ([] if protected else [WORK])
     if protected:
         assert env["closed"] == []
+
+
+@pytest.mark.parametrize("current", [{"state": "OPEN"}, None])
+def test_cached_closed_pr_requires_confirmation_before_auto_close(env, said, monkeypatch, current):
+    from stoner import sync
+
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:
+        conn.execute("INSERT INTO session_pr VALUES (?, ?, ?)", (WORK, PR_URL, T0))
+        conn.execute("INSERT INTO pull_request (url, repo, number, head, base, state, work_unit_id, first_seen_at, updated_at) "
+                     "VALUES (?, 'project', 56, 'feature', 'main', 'CLOSED', 'u', ?, ?)", (PR_URL, T0, T0))
+    monkeypatch.setattr(sync, "gh_pr", lambda url, **_: current)
+
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    assert env["closed"] == []
+
+
+def test_auto_close_rechecks_assignment_after_reading_terminal(env, said, monkeypatch):
+    from stoner import tasks
+
+    conn = env["conn"]
+    _, live = work(conn)
+
+    def screen(term):
+        with conn:
+            tasks.add(conn, "New assignment", T0 + WAIT, state="working", owner=WORK)
+        return IDLE_SCREEN
+
+    monkeypatch.setattr(remote, "_screen", screen)
+    assert tabs.close_done(conn, T0 + WAIT, WAIT, live) == []
+    assert env["closed"] == []
 
 
 def test_unassigned_worker_can_close_after_reporting_an_open_pr(env, said):

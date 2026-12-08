@@ -579,7 +579,8 @@ def hook_events(root: Path) -> list[tuple[str, object]]:
                     "tool_input": {"cmd": ["git push", "gh pr create"]}, "tool_response": "https://github.com/o/r/pull/10"}),
         ("claude", {"session_id": "s2", "hook_event_name": "PostToolUse", "cwd": str(wt),
                     "tool_name": "mcp__github__create_pull_request", "tool_input": {"title": "x"},
-                    "tool_response": [{"type": "text", "text": json.dumps({"html_url": "https://github.com/o/r/pull/11"})}]}),
+                    "tool_response": [{"type": "text", "text": json.dumps({"html_url": "https://github.com/o/r/pull/11",
+                                                                           "body": "See https://github.com/o/r/pull/12"})}]}),
         ("claude", {"session_id": "s2", "hook_event_name": "CwdChanged", "cwd": str(wt), "old_cwd": str(wt), "new_cwd": str(wt2)}),
         ("claude", {"session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": str(wt2), "prompt": "hi"}),
         ("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": str(wt), "tool_input": {"a": [{"path": "rel"}]}}),
@@ -643,6 +644,8 @@ def test_hook_same_as_python(lang, native_dir, tmp_path, sleeper):
     assert py[1] == rs[1], first_diff(py[1], rs[1])
     assert py[2] == rs[2]
     assert py[3] == rs[3]  # 오류 사건도 같음 (잘못된 입력은 둘 다 Python 이 처리. 느림은 실행 환경마다 달라 뺌)
+    assert ["s2", "https://github.com/o/r/pull/11"] in rs[1]["pr"]
+    assert ["s2", "https://github.com/o/r/pull/12"] not in rs[1]["pr"]
     # 같은 출력이 '둘 다 표시 없음' 으로 맞은 게 아님: 확인된 dispatcher 배정에는 표시, 보낸 쪽 확인 실패에는 없음
     injected = "\n".join(step[3] for step in rs[0])
     mark = "dispatcher assignment" if lang == "en" else "dispatcher 작업 배정"

@@ -98,11 +98,6 @@ fn patch_files(s: &str) -> Vec<&str> {
         .collect()
 }
 
-fn pr_url() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    lazy(&RE, r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
-}
-
 fn pr_url_full() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     lazy(&RE, r"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$")
@@ -291,14 +286,9 @@ fn created_prs(payload: &Map<String, Value>, event: &str) -> R<Vec<String>> {
         Some(v) if py::truthy(v) => return Err(Fail::Delegate),
         _ => "",
     };
-    if tool_name.contains("create_pull_request") {
-        let dumped = py::dumps(response);
-        return Ok(pr_url()
-            .find_iter(&dumped)
-            .map(|m| m.as_str().to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect());
+    if tool_name.ends_with("create_pull_request") {
+        // Keep MCP result decoding in the Python hook for this uncommon tool call.
+        return Err(Fail::Delegate);
     }
     if !gh_pr_create(&command) {
         return Ok(vec![]);

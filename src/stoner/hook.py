@@ -126,6 +126,28 @@ def agent_version(agent: str, pid: int | None) -> str | None:
     return None
 
 
+def _mcp_created_pr(response) -> str | None:
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except ValueError:
+            return None
+    if isinstance(response, list):
+        urls = {url for block in response if isinstance(block, dict) and block.get("type") == "text"
+                if (url := _mcp_created_pr(block.get("text")))}
+        return next(iter(urls)) if len(urls) == 1 else None
+    if not isinstance(response, dict) or response.get("isError"):
+        return None
+    for key in ("html_url", "url"):
+        url = response.get(key)
+        if isinstance(url, str) and PR_URL_RE.fullmatch(url):
+            return url
+    for key in ("structuredContent", "content", "pull_request"):
+        if (url := _mcp_created_pr(response.get(key))):
+            return url
+    return None
+
+
 def created_prs(payload: dict) -> list[str]:
     """PR 을 만드는 도구 호출(gh pr create, GitHub MCP create_pull_request)의 결과에서 PR URL 추출."""
     if payload.get("hook_event_name") != "PostToolUse":
@@ -136,8 +158,9 @@ def created_prs(payload: dict) -> list[str]:
     command = tool_input.get("command") or tool_input.get("cmd") or "" if isinstance(tool_input, dict) else ""
     command = command if isinstance(command, str) else "\n".join(map(str, command))
     response = payload.get("tool_response") or ""
-    if "create_pull_request" in (payload.get("tool_name") or ""):
-        return sorted(set(PR_URL_RE.findall(json.dumps(response, ensure_ascii=False))))
+    if (payload.get("tool_name") or "").endswith("create_pull_request"):
+        url = _mcp_created_pr(response)
+        return [url] if url else []
     if not GH_PR_CREATE_RE.search(command):
         return []
     # gh pr create 는 만든 PR 주소 한 줄만 따로 찍음. 주소만 있는 줄 중 마지막 하나만 셈
