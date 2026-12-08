@@ -1336,7 +1336,8 @@ def shadow_wake(conn: sqlite3.Connection, session_id: str, now: float, herdr) ->
     pending = [m for m in mailbox.pending_for(conn, session_id, now) if mailbox.wake_eligible(m)]
     if not pending:
         return None
-    route = adapters.wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr)
+    route = adapters.wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr,
+                                in_herdr=store.session_in_herdr(conn, session_id))
     ids = [m.id for m in pending]
     env = Envelope(contract=CONTRACT, request_id=push_request_id(session_id, ids, prefix="shadow"), operation="wake",
                    session=session_id, ref={"messages": ids})

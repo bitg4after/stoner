@@ -715,8 +715,9 @@ def test_automatic_reassignment_notice_same_in_native_hook_mcp_and_cli(native_di
     {"TERM_PROGRAM": "iTerm.app"},
     {},
 ])
-def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleeper):
-    """resume 한 세션의 SessionStart 는 옛 터미널 기록(env_stack·cmux_surface)을 지금 값으로 덮어씀 (store.set_terminal_env)"""
+@pytest.mark.parametrize("event", ["SessionStart", "PostToolUse"])
+def test_hook_refreshes_terminal(term, event, native_dir, tmp_path, sleeper):
+    """Resume updates terminal metadata in native hooks, including a Herdr turn with no SessionStart."""
     out = {}
     for impl, cmd in (("py", [PY, "-m", "stoner.entry", "hook"]), ("rs", [str(native_dir / "stoner-hook")])):
         tmp = tmp_path / impl
@@ -725,17 +726,23 @@ def test_hook_session_start_refreshes_terminal(term, native_dir, tmp_path, sleep
 
         def fill(conn):
             conn.execute("INSERT INTO agent_session (session_id, agent, agent_version, env_stack, pid, started_at, "
-                         "last_seen_at, cmux_surface) VALUES ('s1', 'claude', '1.0', 'zsh', ?, 1, 1, 'old')", (sleeper,))
+                         "last_seen_at, cmux_surface) VALUES ('s1', 'codex', '1.0', 'cmux', ?, 1, 1, 'old')", (sleeper,))
         seed_db(tmp / "db.sqlite", fill)
-        data = json.dumps({"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(tmp / "wt")})
-        r = subprocess.run([*cmd, "claude"], input=data, capture_output=True, text=True,
+        data = json.dumps({"session_id": "s1", "hook_event_name": event, "cwd": str(tmp / "wt")})
+        r = subprocess.run([*cmd, "codex"], input=data, capture_output=True, text=True,
                            env=base_env(tmp, **term), timeout=30)
         assert r.returncode == 0, r.stderr
         conn = sqlite3.connect(tmp / "db.sqlite")
         out[impl] = conn.execute("SELECT env_stack, cmux_surface FROM agent_session WHERE session_id = 's1'").fetchone()
         conn.close()
     assert out["py"] == out["rs"]
-    assert out["py"][1] == term.get("CMUX_SURFACE_ID")
+    if term.get("HERDR_ENV") == "1":
+        assert out["py"][0].split(">")[-1] == "herdr"
+        assert out["py"][1] is None
+    elif event == "SessionStart":
+        assert out["py"][1] is None
+    else:
+        assert out["py"] == ("cmux", "old")
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])

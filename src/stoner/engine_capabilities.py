@@ -298,7 +298,8 @@ def _session(conn: sqlite3.Connection, sid: str, required: list[str], now: float
         return None
     agent, pid, waiter, until, prompted, ended = row
     # push 와 같은 판정 함수 (tty 기반 cmux 탐색 포함). 기록된 cmux_surface 칸은 보지 않음
-    transport = adapters.wake_transport(sid, agent, pid, waiter, until, prompted, now, herdr)
+    transport = adapters.wake_transport(sid, agent, pid, waiter, until, prompted, now, herdr,
+                                        in_herdr=store.session_in_herdr(conn, sid))
     # 모듈 속성으로 부름: 선언을 바꿔 끼우는 fixture 가 실제 라우팅과 같은 선언을 보게
     table = declaration(_engine(agent), transport)
     missing = [c for c in required if table["capabilities"][c]["status"] != "supported"]

@@ -188,7 +188,7 @@ def locate_surface(s: Session, *, surfaces=None) -> str | None:
 
 def codex_cmux_surface(conn, sid: str, pid: int | None, *, tty: str | None = None) -> str | None:
     """A unique terminal for a live Codex process that is not shared by open threads."""
-    if not pid or not store._alive(pid) or conn.execute(
+    if not pid or not store._alive(pid) or store.session_in_herdr(conn, sid) or conn.execute(
             "SELECT 1 FROM agent_session WHERE agent = 'codex' AND pid = ? AND session_id != ? "
             "AND ended_at IS NULL AND continued_in IS NULL", (pid, sid)).fetchone():
         return None
@@ -296,15 +296,16 @@ def wake(
                            code, at, source="watchdog", event_id=f"{s.session_id}@{now!r}" if now is not None else None)
         return tried
 
-    if s.agent == "codex":
+    in_herdr = store.session_in_herdr(conn, s.session_id)
+    if s.agent == "codex" and not in_herdr:
         # Codex sessions can share a daemon and have no unique terminal.
         cwd = conn.execute("SELECT start_cwd FROM agent_session WHERE session_id = ?", (s.session_id,)).fetchone()
         if attempt("codex-queue",
                    adapters.codex_queue(s.session_id, _notice(conn, s.session_id, ids), cwd[0] if cwd else None),
                    "codex queue"):
             return finish(None)
-    surface = s.surface
-    if alive:
+    surface = None if in_herdr else s.surface
+    if alive and not in_herdr:
         # 기록된 surface 는 물려받은 값일 수 있어 알림 대상으로 믿지 않음 → 프로세스 tty 로 찾은 탭에 보냄
         surface = (locate or locate_surface)(s)
         if surface and not s.surface:
@@ -312,7 +313,7 @@ def wake(
                 conn.execute("UPDATE agent_session SET cmux_surface = ? WHERE session_id = ?", (surface, s.session_id))
             s.surface = surface
             tried.append(t("cmux 탭 찾음"))
-    if not alive:
+    if not alive and not in_herdr:
         # cmux 가 쉬는 에이전트를 재워(hibernate) 프로세스가 없을 수 있음 → 그 탭에서 다시 살림
         if surface and adapters.cmux_locate(surface):
             attempt("cmux-unhibernate", cmux_unhibernate(surface), "cmux 잠든 탭 깨움")
@@ -324,10 +325,10 @@ def wake(
             pasted = surface and s.agent != "codex" and attempt("cmux-paste", cmux_paste(surface, notice), "터미널 입력")
             if not pasted and (s.agent != "codex" or not surface):
                 info = adapters.herdr_agents().get(s.session_id)
-                if info and info.get("agent_status") == "idle":
+                if info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
                     ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None
                     attempt("herdr-prompt", ok, "herdr 입력")
-                elif not info and not surface and (term := orca_term(s)):
+                elif not in_herdr and not info and not surface and (term := orca_term(s)):
                     attempt("orca-input", orca_type(term, notice), "Orca 입력")
     failed = {
         "codex-queue": "queue_failed", "cmux-unhibernate": "unhibernate_failed", "cmux-message": "cmux_message_failed",
@@ -587,8 +588,9 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         if alive and busy(s, now, busy_sec, None):
             continue
         live_pid = live.pids.get(sid) if s.agent in live.agents else None
-        surf = locate(s) if alive and (s.agent != "codex" or s.pid == live_pid) else None
-        scr = screen(surf) if surf else (orca_screen(o) if alive and (o := orca_term(s)) else None)
+        in_herdr = store.session_in_herdr(conn, sid)
+        surf = locate(s) if not in_herdr and alive and (s.agent != "codex" or s.pid == live_pid) else None
+        scr = screen(surf) if surf else (orca_screen(o) if not in_herdr and alive and (o := orca_term(s)) else None)
         if alive and busy(s, now, busy_sec, scr):
             continue
         if w is None:

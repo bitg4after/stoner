@@ -81,6 +81,23 @@ def test_herdr_push_only_when_idle(db, monkeypatch):
         assert adapters.push(conn, time.time(), {"x1": {"agent_status": "idle", "pane_id": "w1:p1"}}) == []
 
 
+def test_resting_codex_in_herdr_wakes_in_current_pane(db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(adapters, "run", lambda args, **kw: calls.append(args) or "ok")
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "old-surface")
+    now = time.time()
+    hook.handle("codex", {"session_id": "x1", "hook_event_name": "Stop", "cwd": str(db)}, now)
+    send(kind="handoff", sender="c1", to_type="session", to_value="x1")
+    conn = store.connect()
+    with conn:
+        store.set_terminal_env(conn, "x1", ["herdr"], None)
+        adapters.push(conn, now + 1, {})
+        adapters.push(conn, now + 2, {"x1": {"agent_status": "working", "pane_id": "w31:p1"}})
+        assert not calls
+        adapters.push(conn, now + 3, {"x1": {"agent_status": "done", "pane_id": "w31:p1"}})
+    assert [cmd[:4] for cmd in calls] == [["herdr", "agent", "prompt", "w31:p1"]]
+
+
 def test_resting_codex_gets_codex_queue(db, monkeypatch):
     """Codex Stop → 쉬는 중 기록. 메시지가 오면 pid·터미널을 안 보고 codex queue --resume 로 고정 문구만 넣음."""
     calls = []

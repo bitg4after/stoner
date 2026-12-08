@@ -110,13 +110,13 @@ def reopen(conn: sqlite3.Connection, sid: str) -> str:
     return f"codex resume {sid}" if row and row[0] == "codex" else f"claude --resume {sid}"
 
 
-def idle_terminal(s: watchdog.Session, pid: int, now: float, idle_sec: float) -> adapters.Term | None:
+def idle_terminal(s: watchdog.Session, pid: int, now: float, idle_sec: float, *, in_herdr=False) -> adapters.Term | None:
     """그 세션이 도는 터미널 — 분명히 쉬고 있을 때만 (아니면 None). pid 는 프로세스 목록으로 확인한 값이어야 함
     (기록된 pid 는 다른 프로세스가 물려받았을 수 있음). 화면을 못 읽으면 쉬는지 알 수 없으므로 None."""
     from stoner import remote
     if now - s.last_seen_at < idle_sec:
         return None
-    term = adapters.terminal_of(pid, s.session_id)
+    term = adapters.herdr_terminal(s.session_id) if in_herdr else adapters.terminal_of(pid, s.session_id)
     scr = remote._screen(term) if term else ""
     # 작업 중 표시는 대소문자를 가리지 않고 봄 (ingress.nudge 가 Codex 화면을 볼 때와 같음)
     if not scr.strip() or any(m in scr for m in remote.DIALOG_MARKS) or any(m in scr.lower() for m in watchdog.BUSY_MARKS):
@@ -181,7 +181,7 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
     elif unread and not role:
         return False, t("못 받은 메시지를 넘겨받을 dispatcher 없음")
     idle_sec = watchdog.setting(conn, "watchdog_busy_sec") if idle_sec is None else idle_sec
-    term = idle_terminal(s, pid, now, idle_sec)
+    term = idle_terminal(s, pid, now, idle_sec, in_herdr=store.session_in_herdr(conn, sid))
     if not term:
         return False, t("쉬는 중이 아니거나 화면을 확인 못 함 (작업 중·확인 창·최근 {sec}초 안 활동)", sec=int(idle_sec))
     if automatic:
