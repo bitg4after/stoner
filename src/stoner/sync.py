@@ -126,17 +126,18 @@ def sync(conn: sqlite3.Connection, snap: Snapshot) -> dict[str, int]:
     return counts
 
 
-SESSION_PR_DAYS = 14  # 이보다 오래전에 본 세션 PR 은 다시 조회하지 않음
+SESSION_PR_DAYS = 14  # 일반 세션 PR 조회 기간. 자동 종료를 막는 PR 은 계속 확인한다.
 
 
-def gh_pr(url: str) -> dict | None:
+def gh_pr(url: str, *, timeout: float = 30) -> dict | None:
     from stoner.proc import run
     out = run(["gh", "pr", "view", url, "--json", "number,title,state,baseRefName,headRefName,createdAt,mergedAt,updatedAt"],
-              timeout=30)
+              timeout=timeout)
     try:
-        return json.loads(out) if out else None
+        value = json.loads(out) if out else None
     except ValueError:
         return None
+    return value if isinstance(value, dict) else None
 
 
 def _ts(iso: str | None) -> float | None:
@@ -147,18 +148,21 @@ def _ts(iso: str | None) -> float | None:
 def session_prs(conn: sqlite3.Connection, now: float, fetch=gh_pr) -> dict[str, int]:
     """세션이 만들거나 본 PR(session_pr) 중 worktree 스캔에 안 잡힌 것을 pull_request 에 채움.
     기준 checkout·작업 폴더 밖에서 브랜치를 바꿔 만든 PR 은 worktree 의 브랜치로 찾을 수 없어서 report 에서 빠졌음.
-    처음 보는 것과, 이렇게 채운 것(작업 단위 repo:<이름>) 중 아직 열린 것만 다시 조회. worktree 스캔이 나중에
-    찾으면 그쪽 작업 단위로 덮어씀."""
+    처음 보는 것과, 이렇게 채운 것(작업 단위 repo:<이름>) 중 아직 열린 것을 다시 조회한다. 자동 종료를 막는
+    워커 PR은 기간이 지나도 확인하고, worktree 스캔에서 하루 안에 확인한 PR은 다시 조회하지 않는다."""
     rows = conn.execute(
-        "SELECT DISTINCT sp.url, p.state FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
-        "WHERE sp.created_at >= ? AND (p.url IS NULL OR (p.state = 'OPEN' AND p.work_unit_id LIKE 'repo:%'))",
-        (now - SESSION_PR_DAYS * 86400,)).fetchall()
+        "SELECT DISTINCT sp.url FROM session_pr sp LEFT JOIN pull_request p ON p.url = sp.url "
+        "WHERE (sp.created_at >= ? AND (p.url IS NULL OR (p.state = 'OPEN' AND p.work_unit_id LIKE 'repo:%'))) "
+        "OR ((p.url IS NULL OR (p.state = 'OPEN' AND (p.work_unit_id LIKE 'repo:%' OR p.updated_at < ?))) "
+        "AND EXISTS (SELECT 1 FROM spawned_work sw "
+        "WHERE sw.session_id = sp.session_id AND sw.closed_at IS NULL))",
+        (now - SESSION_PR_DAYS * 86400, now - 86400)).fetchall()
     branch_unit = {(repo, branch): uid for repo, branch, uid in conn.execute(
         "SELECT repo, branch, work_unit_id FROM worktree WHERE branch IS NOT NULL AND is_base = 0")}
     counts: dict[str, int] = {}
     # gh 조회(네트워크)를 먼저 다 하고 씀: 호출하는 쪽이 `with conn:` 으로 감싸므로 첫 INSERT 뒤에 조회하면 PR 수만큼
     # 쓰기 잠금을 쥔 채 기다려 다른 프로세스가 'database is locked' 로 실패함 (2026-12-06)
-    fetched = [(url, fetch(url)) for url, _ in rows]
+    fetched = [(url, fetch(url)) for url, in rows]
     if any(pr for _, pr in fetched) and not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")  # 아래 재확인과 쓰기를 한 잠금 안에서 (호출하는 쪽 `with conn:` 이 커밋)
     for url, pr in fetched:
