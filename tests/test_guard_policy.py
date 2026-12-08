@@ -127,6 +127,20 @@ def test_text_only_mentions_stay_quiet(sessions, command):
     assert _verdict("marked", command) is None
 
 
+@pytest.mark.parametrize("command", [
+    "grep -Fe 'stoner config set' README.md",
+    "cat >notes.md <<< 'stoner config set x y'",
+    "cat >notes.md <<'EOF'\nstoner config set x y\nEOF",
+])
+def test_setting_text_stays_distinct_from_execution(command):
+    gp = policy()
+    mixed = f"{command}\nstoner config set x y"
+    assert gp.legacy(command, "/repo", "marked") == gp.ALLOW
+    assert gp.evaluate(command, "/repo", "marked").verdict == gp.ALLOW
+    assert gp.legacy(mixed, "/repo", "marked") == guard.ASK
+    assert gp.evaluate(mixed, "/repo", "marked").verdict == guard.ASK
+
+
 @pytest.mark.parametrize("command, verdict", [
     ("ls && git push origin HEAD", guard.ASK),
     ("stoner status && git push", guard.ASK),

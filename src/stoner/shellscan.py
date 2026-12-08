@@ -523,8 +523,16 @@ def _pattern_args(s: Simple, any_word: bool = False) -> set[int]:
                 if v not in _SEARCH_LONG_FLAGS:
                     break  # 값을 받는 옵션일 수 있음 (--label 글 등) → 더 찾지 않음
             elif not ended and v.startswith("-") and len(v) > 1:
-                if not all(c in flags for c in v[1:]):
+                short_flags, by_regexp, attached = v[1:].partition("e")
+                if not all(c in flags for c in short_flags):
                     break
+                if by_regexp:
+                    if attached:
+                        found.add(i)
+                    elif k + 1 < len(rest):
+                        found.add(rest[k + 1][0])
+                        k += 1
+                    by_e = True
             else:
                 if not by_e:
                     found.add(i)
@@ -541,16 +549,24 @@ def _q(value: str) -> str:
     return value if value and _PLAIN.fullmatch(value) else shlex.quote(value)
 
 
-def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False, mentions: bool = False) -> str:
+def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = False, mentions: bool = False,
+            command_only: bool = False) -> str:
     """mentions: 따옴표로 감싼 검색어는 공백이 없어도 뺌 (grep -n '~/.ssh/id_rsa' notes 의 검색어는 경로가 아님, M4 판정 표)."""
     msg = set() if run_all else _message_args(s) | (_pattern_args(s, any_word=mentions) if patterns else set())
+    first = s.words[0] if s.words else None
+    file_input = (command_only and not run_all and isinstance(first, Word)
+                  and first.value in _HEREDOC_WRITERS and not first.vars)
     parts = []
     for i, w in enumerate(s.words):
         if isinstance(w, str):
             parts.append(w)
             continue
         target = i > 0 and isinstance(s.words[i - 1], str)  # > 파일 · < 파일
-        if not run_all and w.quoted and i in msg and not target:
+        here_text = file_input and i > 0 and s.words[i - 1] == "<<<"
+        if here_text:
+            parts[-1] += "''"
+            parts.extend(_q(v) for v in w.vars)
+        elif not run_all and w.quoted and i in msg and not target:
             # 글은 빼고 그 안의 변수 확장만 남김 (비밀값 변수 읽기는 그대로 판정)
             parts.append(" ".join(_q(v) for v in w.vars) or "''")
         elif target:  # 연산자에 붙여 씀 (>/dev/null·>&1 을 guard 가 원문처럼 알아보게)
@@ -603,7 +619,7 @@ def _sanitize(cmd: str, depth: int, strict: bool = False, mentions: bool = False
         for s, text in zip(g, texts):
             end = f" {s.sep} " if s.sep and s.sep != "\n" else "\n"
             g_out.append(text + end)
-            g_cmd.append(_render(s, run_all, strict, patterns=True, mentions=mentions) + end)
+            g_cmd.append(_render(s, run_all, strict, patterns=True, mentions=mentions, command_only=True) + end)
         out += g_out
         cmd_out += g_cmd
         if parts is not None:

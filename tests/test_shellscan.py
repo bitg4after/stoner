@@ -205,6 +205,28 @@ def test_search_pattern_with_space_still_counts_as_a_path_for_other_checks():
     assert "stoner config set" not in shellscan.executed(command).command_text
 
 
+@pytest.mark.parametrize("command", [
+    "grep -Fe 'stoner config set' README.md",
+    "rg -ne'stoner config set' docs",
+    "cat >notes.md <<< 'stoner config set x y'",
+    "tee notes.md <<< 'stoner config set x y'",
+])
+def test_setting_words_in_literal_search_or_file_input(command):
+    ran = shellscan.executed(command)
+    assert "stoner config set" in ran.text
+    assert "stoner config set" not in ran.command_text
+
+
+@pytest.mark.parametrize("command", [
+    "cat <<< 'stoner config set x y' | sh",
+    "cat <<< \"$(stoner config set x y)\"",
+    "sh <<< 'stoner config set x y'",
+    "rg --pre 'stoner config set x y' -ne pattern docs",
+])
+def test_execution_from_search_or_input_stays_visible(command):
+    assert "stoner config set" in shellscan.executed(command).command_text
+
+
 # --- 대입·배열·here-string·산술: 읽지 못해 전체를 판정하던 것 (주석·echo 글까지 걸림) ---
 
 def _text(command):
