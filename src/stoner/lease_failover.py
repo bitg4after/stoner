@@ -247,6 +247,18 @@ def _default_alive(conn, live, rows: dict[str, Row]):
             # Codex 는 대화들이 데몬 pid 하나를 같이 써서 pid 가 근거가 못 됨
             return None if r.agent != "codex" and r.pid and store._alive(r.pid) else False
         if r.ended_at is not None:
+            if r.agent == "claude" and r.pid and store._alive(r.pid):
+                from stoner import proc
+
+                # A Claude end record can precede a restart within the same process.
+                if proc.zombie(r.pid):
+                    return False
+                row = conn.execute("SELECT pid_start_id FROM agent_session WHERE session_id = ? AND pid = ?",
+                                   (sid, r.pid)).fetchone()
+                expected = row[0] if row else None
+                observed = proc.start_id(r.pid)
+                if not (expected and observed and expected != observed):
+                    return None
             return False
         if r.agent == "codex" or not r.pid:
             return None
