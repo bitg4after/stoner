@@ -53,6 +53,20 @@ def test_move_resumes_in_orca_and_closes_the_old_tab(env):
     assert calls["closed"] == [adapters.Term("cmux", "S-1")]
 
 
+def test_move_resumed_herdr_session_uses_current_pane(env, monkeypatch):
+    conn, calls = env
+    with conn:
+        store.set_terminal_env(conn, "aaaaaaaa-1111", ["herdr"], None)
+
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    assert not move.move(conn, "aaaaaaaa")[0]
+    assert not calls["kill"] and not calls["closed"]
+
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"aaaaaaaa-1111": {"pane_id": "w31:p1"}})
+    assert move.move(conn, "aaaaaaaa")[0]
+    assert calls["closed"] == [adapters.Term("herdr", "w31:p1")]
+
+
 def test_dry_run_changes_nothing(env):
     conn, calls = env
     ok, _, text = move.move(conn, "aaaaaaaa-1111", dry_run=True)

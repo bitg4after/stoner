@@ -87,7 +87,7 @@ def move(conn: sqlite3.Connection, ref: str, dry_run: bool = False, live=None) -
         return False, name, t("프로세스 없음 (이미 끝난 세션)")
     if any(m in args for m in NON_TERMINAL):
         return False, name, t("터미널 세션이 아님")
-    term = adapters.terminal_of(pid, sid)
+    term = adapters.herdr_terminal(sid) if store.session_in_herdr(conn, sid) else adapters.terminal_of(pid, sid)
     if not term or term.kind == "orca":
         return False, name, t("옮길 터미널 없음 (cmux·herdr 밖이거나 이미 Orca)")
     scr = remote._screen(term)

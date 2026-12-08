@@ -1115,6 +1115,20 @@ def test_dispatcher_templates_are_valid_shell(tool):
     assert "{cwd}" not in ingress.DISPATCHER_TEMPLATES[tool] or "'/a b/c'" in cmd  # terminal 은 {script} 가 cd 함
 
 
+def test_nudge_in_herdr_uses_the_current_pane(conn, monkeypatch):
+    from stoner import adapters, proc
+
+    with conn:
+        store.insert_session(conn, "disp", "codex", None, ["herdr"], "/tmp", 7, 1)
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: pytest.fail("must not target the old cmux"))
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {"disp": {"agent_status": "done", "pane_id": "w31:p1"}})
+    calls = []
+    monkeypatch.setattr(proc, "run", lambda cmd, **kwargs: calls.append(cmd) or "ok")
+
+    assert ingress.nudge(conn, "disp", 1) == "herdr"
+    assert [cmd[:4] for cmd in calls] == [["herdr", "agent", "prompt", "w31:p1"]]
+
+
 def test_nudge_targets_cmux_tab_of_dispatcher_process_not_recorded_surface(conn, monkeypatch):
     """dispatcher 에 다른 탭(herdr 를 띄운 탭) surface 가 기록돼 재촉이 엉뚱한 탭으로 감 → 프로세스 tty 로 찾음."""
     with conn:
