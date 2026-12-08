@@ -116,7 +116,11 @@ def test_check_and_summary_in_minimal_environment(tmp_path):
     bins.mkdir()
     for name, script in {
         "gh": "#!/bin/sh\nprintf '[]\\n'\n",
-        "claude": "#!/bin/sh\n/bin/cat >/dev/null\nprintf '진행 요약\\n'\n",
+        "claude": (
+            "#!/bin/sh\n"
+            'case "$*" in *--strict-mcp-config*--mcp-config*) ;; *) exit 3 ;; esac\n'
+            "/bin/cat >/dev/null\nprintf '진행 요약\\n'\n"
+        ),
     }.items():
         tool = bins / name
         tool.write_text(script)
