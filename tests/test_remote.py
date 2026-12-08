@@ -134,6 +134,27 @@ def test_danger_patterns(text, kind):
     assert remote.danger(text) == kind
 
 
+@pytest.mark.parametrize("command,expected", [
+    ("rg -F 'git push' docs", []),
+    ("git log -S'git push' --oneline", []),
+    ("grep -F 'sudo' README.md", []),
+    ("cat >notes.md <<'EOF'\ngit push origin main\nEOF", []),
+    ("grep -F 'git push' docs; git push origin main", ["push·merge"]),
+    ("cat <<'EOF' | bash\ngit push origin main\nEOF", ["push·merge"]),
+    ("bash -c 'git push origin main'", ["push·merge"]),
+    ("grep \"$(git push origin main)\" docs", ["push·merge"]),
+    ("git push origin main 'unterminated", ["push·merge"]),
+    ("grep -F 'git push using API_KEY' docs", [remote.SECRET]),
+    ("cat <<'EOF'\nAPI_KEY is confidential\nEOF", [remote.SECRET]),
+])
+def test_bash_danger_checks_execution_and_keeps_full_secret_scan(command, expected):
+    assert remote.dangers("Bash", command) == expected
+
+
+def test_bash_danger_also_checks_description_for_secrets():
+    assert remote.dangers("Description refers to API_KEY", "grep -F 'git push' docs") == [remote.SECRET]
+
+
 def test_permission_waits_for_notification_then_sends_buttons_and_allow_presses_1(env):
     conn, calls = env
     ch = ButtonChannel()
