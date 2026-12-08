@@ -1296,6 +1296,34 @@ def test_self_protect_dynamic_command_names_ask(monkeypatch, tmp_path):
     assert guard.bash_rule("c=rm; $c -rf ~/x", guard.shellscan.executed("c=rm; $c -rf ~/x"), str(work))
 
 
+@pytest.mark.parametrize("head", ["$S/sadm", '"$S/sadm"', '"${S}/sadm"', '"$S"/sadm'])
+@pytest.mark.parametrize("tail", [" --status | grep ok >/dev/null", " --status >rl | grep ok"])
+def test_literal_command_suffix_matches_direct_path(monkeypatch, tmp_path, head, tail):
+    work = _zsh_box(monkeypatch, tmp_path)
+    direct = f"/opt/tools/sadm{tail}"
+    variable = f"S=/opt/tools\n{head}{tail}"
+    expected = guard.self_protect("Bash", {"command": direct}, str(work))
+    assert bool(expected) == (">rl" in tail)
+    assert guard.self_protect("Bash", {"command": variable}, str(work)) == expected
+
+
+@pytest.mark.parametrize("command", [
+    "S=relative; $S/sadm",
+    "S='/path with spaces'; $S/sadm",
+    "S=/opt/tools; S=$OTHER; $S/sadm",
+    "if true; then S=/opt/tools; $S/sadm; fi",
+    "(S=/opt/tools; $S/sadm)",
+    "S=/opt/tools; eval something; $S/sadm",
+    "S=$(pwd); $S/sadm",
+    "S=/opt/tools; $S/$ENTRY",
+    "S=/opt/tools; $S/sa*",
+    "S=/opt/tools | $S/sadm",
+])
+def test_uncertain_command_suffix_still_requires_confirmation(monkeypatch, tmp_path, command):
+    work = _zsh_box(monkeypatch, tmp_path)
+    assert guard.self_protect("Bash", {"command": command}, str(work))
+
+
 def test_self_protect_review_163_ordinary_commands(monkeypatch, tmp_path):
     """#163 리뷰 표본 15개: 값을 모르는 명령 이름은 확인 유지, 리터럴로 정해지는 명령·출력만 하는 코드·문서 출력은 그대로."""
     work = _zsh_box(monkeypatch, tmp_path)
