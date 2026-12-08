@@ -1632,6 +1632,106 @@ def test_to_new_spawns_working_session_with_message_addressed_to_it(conn, disp, 
     assert len(spawned) == 3
 
 
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_worker_engine_setting_is_used_until_overridden_or_unset(conn, disp, monkeypatch, capsys, surface):
+    def config(*args):
+        monkeypatch.setattr(sys, "argv", ["stoner", "config", *args])
+        cli.main()
+        capsys.readouterr()
+
+    def launch(engine=None):
+        if surface == "cli":
+            options = ["--engine", engine] if engine else []
+            report = send_cli(monkeypatch, capsys, "조사", "--kind", "handoff", "--to", "new", *options)[1]
+        else:
+            args = {"to": "new", "kind": "handoff", "body": "조사", "session": "disp"}
+            if engine:
+                args["engine"] = engine
+            result = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "send", "arguments": args}})["result"]
+            assert not result["isError"]
+            report = result["content"][0]["text"]
+        sid = disp[1][-1][1]
+        recorded, = conn.execute("SELECT engine FROM spawned_work WHERE session_id = ?", (sid,)).fetchone()
+        assert report.endswith(ingress.LaunchProfile(recorded).report(sid, worker=True))
+        return recorded
+
+    assert launch() == "claude"
+    config("set", "worker_engine", "codex")
+    assert launch() == "codex"
+    assert launch("claude") == "claude"
+    config("set", "worker_engine", "claude")
+    assert launch("codex") == "codex"
+    assert launch() == "claude"
+    config("set", "worker_engine", "codex")
+    config("unset", "worker_engine")
+    assert launch() == "claude"
+
+
+def test_worker_engine_config_rejects_invalid_value(conn, monkeypatch):
+    with conn:
+        store.set_setting(conn, "worker_engine", "codex")
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", "worker_engine", "other"])
+    with pytest.raises(SystemExit, match=r"worker_engine: claude \| codex"):
+        cli.main()
+    assert store.get_setting(conn, "worker_engine", "") == "codex"
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_worker_model_precedence(conn, disp, monkeypatch, capsys, surface):
+    def configure(**settings):
+        for key, value in settings.items():
+            monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", key, value])
+            cli.main()
+            capsys.readouterr()
+
+    def launch(*, light=False, engine=None, model=None, error=None):
+        args = {"to": "new", "kind": "handoff", "body": "조사", "session": "disp"}
+        options = ["--light"] if light else []
+        if light:
+            args["light"] = True
+        for key, value in (("engine", engine), ("model", model)):
+            if value is not None:
+                args[key] = value
+                options.extend((f"--{key}", value))
+        previous = len(disp[1])
+        if surface == "cli":
+            argv = ("조사", "--kind", "handoff", "--to", "new", *options)
+            if error:
+                assert error in send_cli_fails(monkeypatch, capsys, *argv)
+            else:
+                return send_cli(monkeypatch, capsys, *argv)[1]
+        else:
+            result = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "send", "arguments": args}})["result"]
+            assert result["isError"] is bool(error)
+            if not error:
+                return result["content"][0]["text"]
+            assert error in result["content"][0]["text"]
+        assert len(disp[1]) == previous
+
+    configure(worker_model="sonnet")
+    assert "Claude / sonnet / medium" in launch()
+    assert "Claude / sonnet / medium" in launch(light=True)
+    configure(worker_light_model="haiku")
+    assert "Claude / haiku / medium" in launch(light=True)
+    assert "Claude / sonnet / medium" in launch(light=True, model="sonnet")
+    configure(worker_light_engine="codex", worker_light_model="gpt-6-luna")
+    assert "Codex / gpt-6-luna / medium" in launch(light=True)
+    assert "Claude / sonnet / medium" in launch(light=True, engine="claude")
+    assert "Codex / gpt-6.2-sol / medium" in launch(light=True, model="gpt-6.2-sol")
+    launch(light=True, model="gpt-unknown", error="gpt-unknown")
+    launch(light=True, model="sonnet", error="sonnet")
+    launch(model="fable", error="모델: <ID>")
+
+
+def test_worker_config_rejects_unknown_model_before_saving(conn, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", "worker_light_model", "made-up-model"])
+    with pytest.raises(SystemExit, match="made-up-model"):
+        cli.main()
+    assert store.get_setting(conn, "worker_light_model", "") == ""
+
+
 def test_to_new_refusals_leave_no_message(conn, disp, monkeypatch, capsys):
     root, spawned = disp
     start_session("other")

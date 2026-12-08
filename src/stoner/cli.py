@@ -17,6 +17,13 @@ from stoner import scope as scope_mod
 from stoner import sync as sync_mod
 
 _EN = {
+    "새 작업 세션 기본 엔진: claude(기본) | codex": "default engine for new working sessions: claude (default) | codex",
+    "새 작업 세션 기본 모델 (비우면 엔진 기본값)": "default worker model (otherwise the engine default)",
+    "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)":
+        "engine for --light workers: claude | codex (otherwise worker_engine)",
+    "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)":
+        "model for --light workers (otherwise defaults for the same engine)",
+    "--to new에 가벼운 작업 세션 설정 사용": "use the light working-session settings for --to new",
     "{key}={value} 는 승인이 필요 없음": "{key}={value} needs no approval",
     "승인 안 함 (에이전트 세션·스크립트가 아닌 터미널에서 화면의 숫자를 입력해야 함)":
         "not approved (type the number shown, in a terminal that is not an agent session or script)",
@@ -777,7 +784,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                     raise ValueError(remote.t("--ask 는 채널로 보내는 글에만"))
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
-                                                  priority=args.priority, engine=args.engine or "claude", model=args.model,
+                                                  priority=args.priority, engine=args.engine, model=args.model, light=args.light,
                                                   tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
                                                   reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
             except ValueError as e:
@@ -791,8 +798,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                     from stoner import oprequest
                     note = oprequest.refusal_note(oprequest.request_launch(
                         conn, sender, str(e.path), args.body, time.time(), subject=args.subject, ticket_key=args.ticket,
-                        refs=tuple(args.ref or ()), priority=args.priority, engine=args.engine or "claude",
-                        model=args.model, tags=tuple(args.tag or ()), sender_verified=verified))
+                        refs=tuple(args.ref or ()), priority=args.priority, engine=e.profile.engine, model=e.profile.model,
+                        profile_in_card=True, tags=tuple(args.tag or ()), sender_verified=verified))
                 raise failed(str(e) + note)
             print(msg_id)
             print(report)
@@ -804,6 +811,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             to_value = str(root) if root else to_value
     if args.engine or args.model:
         raise failed("--engine, --model require --to new")
+    if args.light:
+        raise failed("--light requires --to new")
     if args.explain:
         _explain_send(conn, args, sender, kind, to_type, to_value, failed)
         return
@@ -1070,6 +1079,10 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "slack_codex_approval_notices": "off 면 Slack의 Codex 승인 대기 상태 알림 끔 (기본 on)",
                "slack_relay_guard": "off 면 relay 로 온 명령을 받은 세션에 도구 제한 표시를 안 붙임 (기본 on)",
                "dispatcher_command": "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)",
+               "worker_engine": "새 작업 세션 기본 엔진: claude(기본) | codex",
+               "worker_model": "새 작업 세션 기본 모델 (비우면 엔진 기본값)",
+               "worker_light_engine": "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)",
+               "worker_light_model": "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
                "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
@@ -1257,6 +1270,17 @@ def cmd_config(args: argparse.Namespace) -> None:
         if args.action == "set":
             if args.key == "lang":
                 i18n.set_lang(conn, args.value)
+            elif args.key in ("worker_engine", "worker_light_engine"):
+                from stoner.ingress import DEFAULT_MODELS
+                if args.value not in DEFAULT_MODELS:
+                    raise SystemExit(f"{args.key}: {' | '.join(DEFAULT_MODELS)}")
+                store.set_setting(conn, args.key, args.value)
+            elif args.key in ("worker_model", "worker_light_model"):
+                from stoner.ingress import WORKER_MODELS
+                if not any(args.value in models for models in WORKER_MODELS.values()):
+                    allowed = ", ".join(model for models in WORKER_MODELS.values() for model in models)
+                    raise SystemExit(f"{args.key}: {args.value!r} (supported: {allowed})")
+                store.set_setting(conn, args.key, args.value)
             elif args.key == guard.FAST_READ:
                 value = (args.value or "").strip().lower()
                 if value not in guard.FAST_READ_MODES:
@@ -1627,8 +1651,9 @@ def main() -> None:
                       help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
                              "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
                              "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
-    send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new")
-    send.add_argument("--model", help="model selected in the original channel request for --to new")
+    send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
+    send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
+    send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
     send.add_argument("--priority", choices=["normal", "wake"], default="normal")
     send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))

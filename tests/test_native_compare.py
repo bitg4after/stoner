@@ -368,7 +368,8 @@ def test_mcp_same_as_python(name, native_dir, tmp_path, sleeper):
 
 
 @pytest.mark.parametrize("implementation", ["python", "native"])
-def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_path, implementation):
+@pytest.mark.parametrize("light", [False, True])
+def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_path, implementation, light):
     (tmp_path / "home").mkdir()
     launcher = tmp_path / "tmux"
     launcher.write_text("#!/bin/sh\nexit 0\n")
@@ -381,13 +382,19 @@ def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_
         store.insert_session(conn, "dispatcher", "claude", None, [], str(tmp_path), os.getpid(), now)
         ingress.assign(conn, "dispatcher", now)
         store.set_setting(conn, "dispatcher_command", "preset:tmux")
+        store.set_setting(conn, "worker_light_engine", "codex")
+        store.set_setting(conn, "worker_light_model", "gpt-6-luna")
         store.set_setting(conn, "telegram_allowed_users", "111")
         inbound = Inbound("telegram", "55:1", "55", "111", "me", "investigate", None, False, True)
         (_, routed), = ingress.ingest(conn, [inbound], "1", "telegram", now)
         refs.append(f"#{routed.message_id}")
 
     seed_db(db, fill)
-    args = dict(session="dispatcher", to="new", kind="handoff", body="investigate", refs=refs, engine="codex")
+    args = dict(session="dispatcher", to="new", kind="handoff", body="investigate", refs=refs)
+    if light:
+        args["light"] = True
+    else:
+        args["engine"] = "codex"
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": args}}
     env = base_env(tmp_path, PATH=f"{tmp_path}:/usr/bin:/bin", STONER_ROOT=str(tmp_path),
                    CLAUDE_CODE_SESSION_ID="dispatcher")
@@ -396,7 +403,8 @@ def test_mcp_worker_launch_returns_report_without_channel_reply(native_dir, tmp_
                             check=True)
     response = json.loads(result.stdout)["result"]
     assert not response["isError"], response
-    assert "Codex / gpt-6.2-sol / medium" in response["content"][0]["text"]
+    model = "gpt-6-luna" if light else "gpt-6.2-sol"
+    assert f"Codex / {model} / medium" in response["content"][0]["text"]
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT count(*) FROM spawned_work").fetchone() == (1,)
         assert conn.execute("SELECT body FROM message WHERE to_type = 'channel'").fetchall() == []

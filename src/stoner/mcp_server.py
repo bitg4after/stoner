@@ -172,6 +172,9 @@ def call(name: str, args: dict) -> str:
             required = [] if routine else engine_capabilities.normalize(args.get("require") or [])
             if required and to_type == "new":  # 아직 없는 세션은 판정할 수 없음 (CLI 와 같음)
                 raise ValueError(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
+            light = args.get("light", False)
+            if not isinstance(light, bool):
+                raise ValueError("light must be a boolean")
             if to_type == "new":
                 from stoner import ingress
                 if args.get("asks"):
@@ -179,7 +182,7 @@ def call(name: str, args: dict) -> str:
                 try:
                     msg_id, notice = ingress.handoff_new(conn, sender, to_value, args["body"], now, kind=kind,
                                                       subject=args.get("subject"), ticket_key=ticket,
-                                                      refs=args.get("refs", []), engine=args.get("engine", "claude"),
+                                                      refs=args.get("refs", []), engine=args.get("engine"), light=light,
                                                       model=args.get("model"), tags=args.get("tags") or [],
                                                       tag_new=args.get("tag_new"), sender_verified=verified,
                                                       reassign=reassign, lineage=lineage)
@@ -191,13 +194,15 @@ def call(name: str, args: dict) -> str:
                     from stoner import oprequest
                     rid = oprequest.request_launch(conn, sender, str(e.path), args["body"], now,
                                                    subject=args.get("subject"), ticket_key=ticket,
-                                                   refs=tuple(args.get("refs") or ()), engine=args.get("engine", "claude"),
-                                                   model=args.get("model"), tags=tuple(args.get("tags") or ()),
+                                                   refs=tuple(args.get("refs") or ()), engine=e.profile.engine, model=e.profile.model,
+                                                   profile_in_card=True, tags=tuple(args.get("tags") or ()),
                                                    sender_verified=verified)
                     raise ValueError(str(e) + oprequest.refusal_note(rid)) from None
                 return t("mcp.sent", id=msg_id) + "\n" + notice + _tag_new_notice(conn, args.get("tag_new"))
             if "engine" in args or "model" in args:
                 raise ValueError("engine and model require to=new")
+            if "light" in args:
+                raise ValueError("light requires to=new")
             r = mailbox.via_dispatcher(conn, sender, to_type, to_value or None, args["body"], args.get("reply_to"))
             herdr = adapters.herdr_agents() if required else None  # 외부 명령은 쓰기 잠금 밖에서 (CLI 와 같음)
             plan, warning = None, ""
