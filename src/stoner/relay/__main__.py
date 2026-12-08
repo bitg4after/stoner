@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         app = slack_mod.SlackWeb(os.environ.get("STONER_RELAY_APP_TOKEN"), pattern=slack_mod.APP_RE, label="app")
         threading.Thread(target=server.socket_mode_loop, args=(relay, app, stop), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
-    server.log(f"stoner relay: http://{host or '127.0.0.1'}:{port} (events: {args.events}, db: {where})")
+    server.log(f"stoner relay: http://{host or '127.0.0.1'}:{httpd.server_port} (events: {args.events}, db: {where})")
     if (host or "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"):
         server.log("주의: 평문 HTTP — 외부에서 붙으려면 앞단 TLS(https) 필수 (기기 토큰이 헤더로 오감)")
     try:
