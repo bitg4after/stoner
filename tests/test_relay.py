@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -26,6 +28,7 @@ from stoner.relay import db as relay_db
 from tests.slack_fake import APP, BOT, FakeSlack, action, dm, mention
 
 UA, UB, UC = "UALICE", "UBOB", "UCAROL"
+BOUND_URL = re.compile(r"stoner relay: (http://127\.0\.0\.1:[1-9]\d*) ")
 
 
 @pytest.fixture(autouse=True)
@@ -36,11 +39,9 @@ def _all_sessions_from_channel(monkeypatch):
 
 
 def free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def wait_for(fn, timeout=5.0):
@@ -56,23 +57,41 @@ def wait_for(fn, timeout=5.0):
 class Server:
     def __init__(self, fake: FakeSlack, tmp_path, events="socket", **env):
         self.fake = fake
-        port = free_port()
-        self.url = f"http://127.0.0.1:{port}"
-        cmd = shlex.split(os.environ.get("STONER_RELAY_CMD", f"{shlex.quote(sys.executable)} -m stoner.relay serve"))
+        custom_cmd = os.environ.get("STONER_RELAY_CMD")
+        # Alternate implementations may still require an explicit port and have different startup output.
+        port = free_port() if custom_cmd else 0
+        cmd = shlex.split(custom_cmd) if custom_cmd else [sys.executable, "-m", "stoner.relay", "serve"]
+        run_id = uuid.uuid4().hex
+        self.log = tmp_path / f"relay-{run_id}.log"
         full_env = {**os.environ, "STONER_SLACK_API": fake.url, "STONER_RELAY_BOT_TOKEN": BOT,
-                    "STONER_RELAY_APP_TOKEN": APP, **self._mysql_env(port), **{k: str(v) for k, v in env.items()}}
-        self.proc = subprocess.Popen(cmd + ["--bind", f"127.0.0.1:{port}", "--db", str(tmp_path / f"relay-{port}.sqlite"),
-                                            "--events", events],
-                                     env=full_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        wait_for(lambda: self._healthy(), 10)
-        if events == "socket":
-            wait_for(lambda: fake.sock.conns, 10)
+                    "STONER_RELAY_APP_TOKEN": APP, **self._mysql_env(run_id), **{k: str(v) for k, v in env.items()}}
+        try:
+            with self.log.open("w") as stderr:
+                self.proc = subprocess.Popen(
+                    cmd + ["--bind", f"127.0.0.1:{port}", "--db", str(tmp_path / f"relay-{run_id}.sqlite"), "--events", events],
+                    env=full_env, stdout=subprocess.DEVNULL, stderr=stderr,
+                )
+            self.url = f"http://127.0.0.1:{port}" if port else wait_for(self._bound_url, 10)
+            wait_for(self._healthy, 10)
+            if events == "socket":
+                wait_for(lambda: fake.sock.conns and not fake.sock.conns[-1].closed, 10)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _bound_url(self):
+        self._assert_running()
+        if match := BOUND_URL.search(self.log.read_text()):
+            return match[1]
+
+    def _assert_running(self):
+        if self.proc.poll() is not None:
+            raise AssertionError(self.log.read_text())
 
     def _healthy(self):
-        if self.proc.poll() is not None:
-            raise AssertionError(self.proc.stderr.read().decode())
+        self._assert_running()
         try:
-            return self.http("GET", "/healthz")[0] == 200
+            return self.http("GET", "/healthz", timeout=1)[0] == 200
         except OSError:
             return False
 
@@ -89,7 +108,7 @@ class Server:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
-    def _mysql_env(self, port) -> dict:
+    def _mysql_env(self, run_id) -> dict:
         self.mysql = os.environ.get("STONER_RELAY_TEST_MYSQL")
         if not self.mysql:
             return {}
@@ -97,7 +116,7 @@ class Server:
         user, _, password = cred.partition(":")
         host, _, mport = addr.partition(":")
         self.mysql_args = dict(host=host, port=int(mport or 3306), user=user, password=password, autocommit=True)
-        self.mysql_db = f"stoner_relay_test_{port}"
+        self.mysql_db = f"stoner_relay_test_{run_id}"
         self._mysql_admin(f"CREATE DATABASE {self.mysql_db}", f"USE {self.mysql_db}",
                           *relay_db.MYSQL_SCHEMA_FILE.read_text().split(";"))
         return {"STONER_RELAY_STORE": "mysql", "STONER_RELAY_MYSQL_HOST": host, "STONER_RELAY_MYSQL_PORT": str(mport or 3306),
@@ -115,11 +134,13 @@ class Server:
             conn.close()
 
     def stop(self):
-        self.proc.terminate()
-        try:
-            self.proc.wait(5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
+        if (proc := getattr(self, "proc", None)) is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         if self.mysql:
             self._mysql_admin(f"DROP DATABASE IF EXISTS {self.mysql_db}")
 
@@ -141,6 +162,10 @@ class Server:
         self.dm(user, "link", f"16000{len(self.fake.calls):05d}.000100")  # 테스트 메시지 ts(1700…)와 겹치지 않게
         post = wait_for(lambda: [p for p in self.fake.methods("chat.postMessage")[before:] if p["channel"] == f"D{user}"])
         return re.search(r"link slack ([A-Z0-9]{4}-[A-Z0-9]{4})", post[-1]["text"]).group(1)
+
+    def flush_slack_events(self):
+        # The relay handles Socket Mode events in order. This reply comes after preceding events were handled.
+        self.code_by_dm("UFLUSH")
 
     def link(self, user) -> str:
         status, r = self.http("POST", "/v1/link", body={"code": self.code_for(user), "device": "test"})
@@ -169,6 +194,20 @@ def test_health_and_device_token_required(server):
         status, body = server.http("GET", path, token="srt_" + "x" * 40)
         assert (status, body["error"]) == (401, "unauthorized")
     assert server.http("GET", "/nope")[1]["error"] == "not_found"
+
+
+def test_relay_cli_reports_ephemeral_bound_port(tmp_path):
+    log = tmp_path / "startup.log"
+    with log.open("w") as err, subprocess.Popen(
+        [sys.executable, "-m", "stoner.relay", "serve", "--bind", "127.0.0.1:0", "--db", str(tmp_path / "r.sqlite"),
+         "--events", "none"], env={**os.environ, "STONER_RELAY_BOT_TOKEN": BOT}, stderr=err,
+    ) as proc:
+        try:
+            bound = wait_for(lambda: BOUND_URL.search(log.read_text()))
+            with urllib.request.urlopen(bound[1] + "/healthz", timeout=5) as response:
+                assert json.load(response) == {"ok": True}
+        finally:
+            proc.terminate()
 
 
 def test_link_code_is_one_time(server):
@@ -208,6 +247,7 @@ def test_link_code_expires(fake, tmp_path):
     s = Server(fake, tmp_path, STONER_RELAY_CODE_TTL=1)
     try:
         code = s.code_for(UA)
+        # A successful probe would consume this one-use code before it expires.
         time.sleep(1.3)
         status, r = s.http("POST", "/v1/link", body={"code": code})
         assert (status, r["error"]) == (410, "code_expired")
@@ -229,6 +269,7 @@ def test_unlinked_user_gets_hint_and_nothing_is_queued(server):
     assert server.http("GET", "/v1/inbox", token=token, params={"cursor": 0, "timeout": 0})[1]["items"] == []
 
 
+@pytest.mark.parametrize("server", [{"STONER_RELAY_MAX_CONN": 1}], indirect=True)
 def test_inbox_long_poll_cursor_and_timeout(server):
     token = server.link(UA)
     server.dm(UA, "첫째", "1700000001.000100")
@@ -247,7 +288,7 @@ def test_inbox_long_poll_cursor_and_timeout(server):
                                                                     params={"cursor": cursor, "timeout": 20})))
     started = time.monotonic()
     t.start()
-    time.sleep(0.3)
+    wait_for(lambda: server.http("GET", "/healthz")[0] == 503)
     server.dm(UA, "둘째", "1700000002.000100")
     t.join(10)
     assert time.monotonic() - started < 5
@@ -262,7 +303,7 @@ def test_duplicate_slack_events_queue_once(server):
     token = server.link(UA)
     server.dm(UA, "한 번", "1700000001.000100")
     server.fake.sock.push_event(dm(UA, "한 번", "1700000001.000100"), "Ev-other")
-    time.sleep(0.5)
+    server.flush_slack_events()
     assert len(server.http("GET", "/v1/inbox", token=token, params={"cursor": 0})[1]["items"]) == 1
 
 
@@ -315,8 +356,7 @@ def test_new_device_alert_button_revokes_only_for_owner(server):
     value = json.loads(post["blocks"])[-1]["elements"][0]["value"]
     assert value == f"dv:{_devices(server, token)[0]['id']}"
     server.fake.sock.push_action(UB, f"D{UA}", "1700000900.000100", value, envelope_id="env-dv-b")
-    wait_for(lambda: "env-dv-b" in server.fake.sock.acks)
-    time.sleep(0.3)
+    server.flush_slack_events()
     assert server.http("GET", "/v1/me", token=token)[0] == 200  # 다른 사람이 누르면 무시
     server.fake.sock.push_action(UA, f"D{UA}", "1700000900.000100", value, envelope_id="env-dv-a")
     wait_for(lambda: server.http("GET", "/v1/me", token=token)[0] == 401)
@@ -329,6 +369,7 @@ def test_idle_device_token_expires(fake, tmp_path):
     try:
         token = s.link(UA)
         assert s.http("GET", "/v1/me", token=token)[0] == 200
+        # Probing the token while it is live resets the idle timer.
         time.sleep(1.3)
         assert s.http("GET", "/v1/me", token=token)[1]["error"] == "unauthorized"
     finally:
@@ -344,8 +385,7 @@ def test_rotate_issues_new_token_and_old_one_expires_after_grace(fake, tmp_path)
         assert status == 200 and new.startswith("srt_") and new != old
         assert s.http("GET", "/v1/me", token=new)[0] == 200
         assert s.http("GET", "/v1/me", token=old)[0] == 200  # 유예 중
-        time.sleep(1.3)
-        assert s.http("GET", "/v1/me", token=old)[0] == 401
+        wait_for(lambda: s.http("GET", "/v1/me", token=old)[0] == 401)
         assert s.http("GET", "/v1/me", token=new)[1]["devices"] == 1
     finally:
         s.stop()
@@ -383,8 +423,7 @@ def test_shared_channel_scope_is_the_mentioned_thread_and_own_posts(server):
     server.fake.sock.current.send_text(json.dumps({
         "type": "interactive", "envelope_id": "env-b", "accepts_response_payload": False,
         "payload": action(UB, "CGEN", ts, "dl:s1", action_ts="env-b", thread_ts="1700000001.000100")}))
-    wait_for(lambda: "env-b" in server.fake.sock.acks)
-    time.sleep(0.3)
+    server.flush_slack_events()
     assert not [i for i in _items(server, ta) + _items(server, tb) if i.get("callback_id")]
     server.fake.sock.current.send_text(json.dumps({
         "type": "interactive", "envelope_id": "env-a", "accepts_response_payload": False,
@@ -401,8 +440,7 @@ def test_items_expire_after_ttl(fake, tmp_path):
         token = s.link(UA)
         s.dm(UA, "곧 사라짐", "1700000001.000100")
         wait_for(lambda: s.http("GET", "/v1/inbox", token=token, params={"cursor": 0})[1]["items"])
-        time.sleep(1.3)
-        assert s.http("GET", "/v1/inbox", token=token, params={"cursor": 0})[1]["items"] == []
+        wait_for(lambda: s.http("GET", "/v1/inbox", token=token, params={"cursor": 0}) == (200, {"items": [], "cursor": "0"}))
     finally:
         s.stop()
 
@@ -465,7 +503,7 @@ def test_person_to_person_held_until_recipient_approves(server):
     # 보낸 사람(alice)·다른 사람(carol)이 눌러도 무시
     for who in (UA, UC):
         server.fake.sock.push_action(who, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id=f"env-{who}")
-    time.sleep(0.3)
+    server.flush_slack_events()
     assert server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"] == []
     server.fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id="env-b")
     item, = wait_for(lambda: server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"])
@@ -474,7 +512,7 @@ def test_person_to_person_held_until_recipient_approves(server):
     updates = wait_for(lambda: server.fake.methods("chat.update"))
     assert updates[-1]["text"].startswith("✅ 승인함")
     server.fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id="env-b2")  # 두 번 눌러도 한 번만
-    time.sleep(0.3)
+    server.flush_slack_events()
     assert len(server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"]) == 1
     assert server.http("GET", "/v1/inbox", token=ta, params={"cursor": 0})[1]["items"] == []
     # 받는 쪽은 그 알림 스레드에 회신할 수 있음
@@ -501,9 +539,11 @@ def test_person_to_person_decline_block_and_expiry_tell_sender(fake, tmp_path):
         assert s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "셋"})[1]["error"] == "not_allowed"
         s.http("POST", "/v1/peer", token=tb, body={"deny_remove": [UA]})
         s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "넷"})
-        time.sleep(1.2)
-        s.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})  # 받기 때 만료 처리
-        assert fake.methods("chat.update")[-1]["text"].startswith("⌛")
+        def expired_hold():
+            s.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})  # 받기 때 만료 처리
+            return any(update["text"].startswith("⌛") for update in fake.methods("chat.update"))
+
+        wait_for(expired_hold)
         assert "넷" in [m for m in fake.methods("chat.postMessage") if m["channel"] == f"D{UA}"][-1]["text"]
         assert s.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"] == []
     finally:
@@ -624,7 +664,7 @@ def test_peer_account_block_is_configurable(fake, tmp_path):
                                   "STONER_RELAY_PEER_BLOCK": "bots"}])
 def test_peer_policy_bad_config_stops_server(env, tmp_path):
     cmd = shlex.split(os.environ.get("STONER_RELAY_CMD", f"{shlex.quote(sys.executable)} -m stoner.relay serve"))
-    r = subprocess.run(cmd + ["--bind", f"127.0.0.1:{free_port()}", "--db", str(tmp_path / "r.sqlite"), "--events", "none"],
+    r = subprocess.run(cmd + ["--bind", "127.0.0.1:0", "--db", str(tmp_path / "r.sqlite"), "--events", "none"],
                        env={**os.environ, "STONER_RELAY_BOT_TOKEN": BOT, **env}, capture_output=True, timeout=20)
     assert r.returncode == 2 and b"STONER_RELAY_PEER" in r.stderr
 
@@ -651,8 +691,7 @@ def test_send_rate_limit_per_user_and_recovers_after_window(fake, tmp_path):
             assert s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "x"})[0] == 200
         status, headers, r = _raw(s, "POST", "/v1/send", ta, {"to": UB, "text": "x"})
         assert (status, r["error"]) == (429, "rate_limited") and 1 <= int(headers["Retry-After"]) <= 2
-        time.sleep(2.1)  # 창이 지나면 다시 됨
-        assert s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "x"})[0] == 200
+        wait_for(lambda: s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "x"})[0] == 200)
     finally:
         s.stop()
 
@@ -710,8 +749,7 @@ def test_stalled_connection_is_closed_and_connection_cap(fake, tmp_path):
         u = urllib.parse.urlsplit(s.url)
         stalled = socket.create_connection((u.hostname, u.port), timeout=10)
         stalled.sendall(b"GET /v1/me HTTP/1.1\r\nHost: x\r\n")  # 헤더 끝(빈 줄)을 안 보내고 멈춤
-        time.sleep(0.2)
-        assert _raw(s, "GET", "/healthz")[0] == 503  # 하나뿐인 자리를 멈춘 연결이 잡고 있음
+        wait_for(lambda: _raw(s, "GET", "/healthz")[0] == 503)  # 하나뿐인 자리를 멈춘 연결이 잡고 있음
         started = time.monotonic()
         assert stalled.recv(1024) == b""  # 타임아웃으로 서버가 닫음
         assert time.monotonic() - started < 5
@@ -721,22 +759,49 @@ def test_stalled_connection_is_closed_and_connection_cap(fake, tmp_path):
         s.stop()
 
 
-def test_third_concurrent_inbox_on_one_token_ends_the_oldest(server):
+def test_third_concurrent_inbox_on_one_token_ends_one_poll(server):
     token = server.link(UA)
-    results = {}
+    start = threading.Barrier(3)
 
-    def poll(i):
+    def poll():
+        start.wait(timeout=5)
         started = time.monotonic()
-        results[i] = (server.http("GET", "/v1/inbox", token=token, params={"cursor": 0, "timeout": 4})[1],
-                      time.monotonic() - started)
-    threads = [threading.Thread(target=poll, args=(i,)) for i in range(3)]
-    for t in threads:
-        t.start()
-        time.sleep(0.3)
-    for t in threads:
-        t.join(10)
-    assert results[0][0] == {"items": [], "cursor": "0"} and results[0][1] < 2
-    assert results[1][1] > 3 and results[2][1] > 3
+        assert server.http("GET", "/v1/inbox", token=token, params={"cursor": 0, "timeout": 4}) == (
+            200, {"items": [], "cursor": "0"},
+        )
+        return time.monotonic() - started
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        elapsed = sorted(pool.map(lambda _: poll(), range(3)))
+    assert elapsed[0] < 2 and elapsed[1] > 3
+
+
+def test_inbox_cancels_the_oldest_registered_poll(tmp_path, monkeypatch):
+    from stoner.relay import server as relay_server
+
+    relay = relay_server.Relay(relay_db.SQLiteDatabase(str(tmp_path / "r.sqlite")), None)
+    registered = {name: threading.Event() for name in ("first", "second", "third")}
+    wait = relay.cond.wait
+
+    def observe_wait(timeout):
+        registered[threading.current_thread().name].set()
+        return wait(timeout)
+
+    monkeypatch.setattr(relay.cond, "wait", observe_wait)
+
+    def poll(name):
+        threading.current_thread().name = name
+        return relay.inbox(UA, "0", 4, "device")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(poll, "first")
+        assert registered["first"].wait(2)
+        second = pool.submit(poll, "second")
+        assert registered["second"].wait(2)
+        third = pool.submit(poll, "third")
+        assert registered["third"].wait(2)
+        assert first.result(timeout=1) == {"items": [], "cursor": "0"}
+        assert not second.done() and not third.done()
 
 
 def test_local_rate_limited_peer_message_is_retried():
@@ -767,7 +832,7 @@ def test_local_rate_limited_peer_message_is_retried():
                                  {"STONER_RELAY_AUTH_BLOCK": "bots"}])
 def test_limit_bad_config_stops_server(env, tmp_path):
     cmd = shlex.split(os.environ.get("STONER_RELAY_CMD", f"{shlex.quote(sys.executable)} -m stoner.relay serve"))
-    r = subprocess.run(cmd + ["--bind", f"127.0.0.1:{free_port()}", "--db", str(tmp_path / "r.sqlite"), "--events", "none"],
+    r = subprocess.run(cmd + ["--bind", "127.0.0.1:0", "--db", str(tmp_path / "r.sqlite"), "--events", "none"],
                        env={**os.environ, "STONER_RELAY_BOT_TOKEN": BOT, **env}, capture_output=True, timeout=20)
     assert r.returncode == 2 and next(iter(env)).encode() in r.stderr
 
@@ -779,10 +844,8 @@ def test_deactivated_account_tokens_stop_after_cache_and_devices_are_revoked(fak
         s.dm(UA, "요청", "1700000001.000100")
         assert s.http("GET", "/v1/inbox", token=ta, params={"cursor": 0})[0] == 200
         fake.users[UA] = {"deleted": True}
-        time.sleep(1.2)
-        assert s.http("GET", "/v1/inbox", token=ta, params={"cursor": 0})[0] == 401
+        wait_for(lambda: s.http("GET", "/v1/inbox", token=ta, params={"cursor": 0})[0] == 401)
         fake.users[UA] = {}  # 다시 살아나도 폐기한 기기 토큰은 안 통함 (device 행 없음)
-        time.sleep(1.2)
         assert s.http("GET", "/v1/me", token=ta2)[0] == 401
         assert s.http("GET", "/v1/me", token=tb)[0] == 200
     finally:
@@ -802,8 +865,13 @@ def test_slack_outage_keeps_tokens_working(fake, tmp_path):
     try:
         ta = s.link(UA)
         fake.fail["users.info"] = "fatal_error"
-        time.sleep(1.2)
-        assert s.http("GET", "/v1/me", token=ta)[0] == 200
+        previous = len(fake.methods("users.info"))
+
+        def cached_token_survives_slack_retry():
+            assert s.http("GET", "/v1/me", token=ta)[0] == 200
+            return len(fake.methods("users.info")) > previous
+
+        wait_for(cached_token_survives_slack_retry)
         tb = s.link(UB)  # 캐시가 한 번도 없던 사람도
         assert s.http("GET", "/v1/me", token=tb)[0] == 200
     finally:
