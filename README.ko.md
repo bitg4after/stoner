@@ -139,6 +139,18 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 
 에이전트에게는 "지금 뭐 하고 있지", "메모해 둬", "주간 report 만들어 줘" 처럼 말하면 됨 (스킬·MCP 도구가 위 명령을 대신 씀).
 
+### 선택 대기 항목의 선택지
+
+결정이 필요한 회신은 질문으로 끝맺고, 보기 순서대로 선택지 첨부.
+
+```sh
+stoner send --reply HANDOFF_ID --choices '{"question":"어떻게 배포할까요?","options":[{"label":"시범 배포","recommended":true,"impact":"한 팀에 먼저 배포"},{"label":"전체 배포"}]}' '어떻게 배포할까요?'
+```
+
+MCP `send`와 `routine`(동작 `send`)도 같은 객체를 `choices`로 받음. 보기는 2~8개. 라벨은 필수이며, 영향과 권장 표시 1개는 선택. 입력 순서대로 번호를 매겨 할 일 상세의 ‘원 요청’과 ‘마지막 회신’ 위에 표시. `stoner status --board`에는 한 줄로 표시.
+
+Slack으로 전달할 때 원 요청 스레드에 같은 순서의 `choices`를 첨부해 회신. 기존 질문 버튼 사용 가능. 답변은 스레드나 작업 세션에 입력. 질문·라벨·영향이 로컬 웹 화면에 표시돼도 되는 경우에만 `choices`의 `show_on_web: true` 설정. 대기가 끝나면 선택지 숨김.
+
 ### 브라우저에서 실시간 현황 보기
 
 `stoner top --web`을 실행한 뒤 터미널에 표시된 로컬 주소를 브라우저에서 열기. 터미널 화면은 `stoner top` 또는 `stoner top --tui` 사용. 두 화면 모두 `-n` / `--interval`로 갱신 주기(초) 지정 가능. 기본값은 5초.

@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from stoner import agents, cli, memo, store, tasks, top, top_web
+from stoner import agents, cli, lanes, mailbox, memo, store, tasks, top, top_web, waittab
 
 
 @pytest.fixture
@@ -72,6 +72,33 @@ def seeded():
         yield conn, task_id
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("show_on_web", [False, True])
+def test_web_task_choices_are_opt_in_and_scrubbed(browser_api, seeded, show_on_web):
+    conn, task_id = seeded
+    now = time.time()
+    with conn:
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                               body="PRIVATE_ORIGINAL", now=now - 20)
+        conn.execute("UPDATE task SET handoff_id = ? WHERE id = ?", (handoff, task_id))
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                             reply_to=handoff, body="PRIVATE_REPLY?", now=now - 10,
+                             choices={"question": "Where next?", "show_on_web": show_on_web, "options": [
+                                 {"label": "Keep", "recommended": True, "impact": "token=test_token_to_redact"},
+                                 {"label": "Switch"},
+                             ]})
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=reply)
+    status, _, body = browser_api("/api/tasks")
+    assert status == 200, body
+    assert b"PRIVATE_" not in body and b"test_token_to_redact" not in body
+    row = next(row for row in json.loads(body)["rows"] if row["id"] == str(task_id))
+    facts = dict(row["facts"])
+    if show_on_web:
+        assert facts["Choices"].startswith("Where next?\n1. Keep (recommended)")
+        assert facts["Choices"].endswith("\n2. Switch")
+    else:
+        assert "Choices" not in facts and b"Where next?" not in body
 
 
 def test_routes_require_token_and_loopback_host(browser_api):

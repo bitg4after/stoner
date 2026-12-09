@@ -2,7 +2,7 @@
 import os
 from datetime import datetime
 
-from stoner import i18n, incident, memo, palettes, store, tasks, top
+from stoner import i18n, incident, memo, palettes, reply_choices, store, tasks, top
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
@@ -36,10 +36,13 @@ def _tasks(conn, now, _root):
         flag = tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)) if r.wait_reason else ""
         if r.quiet_since is not None:
             flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
+        facts = [(t("시각"), _when(task.created_at)), (t("태그"), tasks._tag_label(r))]
+        if r.choices:
+            facts.insert(0, (reply_choices.heading(), reply_choices.display(r.choices)))
         rows.append(_row(task.id, [status, f"#{task.id}", task.title, owner, _when(task.updated_at), flag],
                          tone=top.TASK_ROLE.get(r.shown_state, "muted"),
                          filters=(status, *[f"#{tag}" for tag in r.tags]),
-                         facts=[(t("시각"), _when(task.created_at)), (t("태그"), tasks._tag_label(r))],
+                         facts=facts,
                          links=[("sessions", task.owner, owner)]))
     return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막", "표시")], rows
 

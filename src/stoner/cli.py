@@ -79,6 +79,7 @@ _EN = {
     "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
     "보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})":
         "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
+    "답장에 선택지 첨부 (question·options)": "attach structured choices to a reply (question and options)",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
@@ -753,6 +754,14 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
+    if args.choices is not None and not args.reply:
+        raise failed("--choices requires --reply")
+    try:
+        choices = json.loads(args.choices) if args.choices is not None else None
+        if args.choices is not None and choices is None:
+            raise ValueError("choices must be an object")
+    except ValueError as e:
+        raise failed(str(e))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
@@ -837,7 +846,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
-                                  supersedes=args.supersedes, lineage=lineage)
+                                  supersedes=args.supersedes, lineage=lineage, choices=choices)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -980,6 +989,12 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             print(line)
         for line in _preview(m.body):
             print(f"    {line}")
+        if m.kind == "reply":
+            from stoner import reply_choices
+            if choices := reply_choices.for_message(conn, m.id):
+                print(f"    {reply_choices.heading()}")
+                for line in reply_choices.display(choices).splitlines():
+                    print(f"    {line}")
         if task_line := mailbox.assignment_line(conn, m):
             print(task_line)
         if folded:
@@ -1688,6 +1703,7 @@ def _main() -> None:
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
+    send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))
     send.add_argument("--priority", choices=["normal", "wake"], default="normal")
     send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))
     send.add_argument("--attach", action="append", default=[], metavar="PATH",

@@ -132,7 +132,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         Some(_) => return bad_arg(),
     };
     // 할 일표: dispatcher 가 넘긴 handoff(refs 없어도)·답장은 Python(tasks.on_send)이 기록
-    if kind == "handoff" || reply_to.is_some() {
+    if kind == "handoff" || reply_to.is_some() || a.contains_key("choices") {
         return delegate("할 일표 → tasks.on_send");
     }
     // asks: dispatcher 가 넘겨받은 질문에 버튼을 붙임 (remote.attach_asks). 검증·기록은 Python 이 함
@@ -318,6 +318,9 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         lines.push(format!("#{id} [{kind}/{state}] {mark} from {}{source}{user}", mailbox::display_sender(&sender)));
         lines.extend(mailbox::metadata_lines(None, subject.as_deref(), &mailbox::parse_refs(tags)?));
         lines.extend(py::splitlines(&body).into_iter().map(|line| format!("    {line}")));
+        if kind == "reply" {
+            lines.extend(mailbox::choice_lines(conn, &id, en)?);
+        }
         lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
     }
     let refs: Vec<mailbox::HandoffRef> = seen

@@ -1547,6 +1547,9 @@ def _task_detail(conn, ref: str, now: float, cols: int = 0) -> tuple[str, list]:
     origin = req[2] if req else next(iter(conn.execute(
         "SELECT body FROM message WHERE id IN (?, ?) ORDER BY created_at LIMIT 1", (task.source_id, task.handoff_id))), [None])[0]
     reply = row.reply
+    if row.choices:
+        from stoner import reply_choices
+        lines += ["", heading(reply_choices.heading())] + body(reply_choices.display(row.choices))
     lines += ["", heading(t("원 요청"))] + (body(origin) if origin else [t("  없음")])
     lines += ["", heading(t("마지막 회신"))] + (body(reply) if reply else [t("  없음")])
     lines += ["", t("원 메시지 #{source}  ·  handoff #{handoff}", source=task.source_id or "-", handoff=task.handoff_id or "-")]

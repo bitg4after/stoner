@@ -8,6 +8,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- Show numbered choices for the active reply on waiting tasks. Structured reply choices can appear in the terminal task details, status board, Slack replies and, with opt-in, the local web dashboard.
+
 - `stoner top --web` opens a read-only local dashboard with live refresh, search, filters, and details. `--tui` selects the default terminal view explicitly.
 
 ### Fixed

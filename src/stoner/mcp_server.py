@@ -52,7 +52,7 @@ def _tag_new_notice(conn, spec: str | None) -> str:
 
 
 ROUTINE_FIELDS = {
-    "send": {"body", "to", "reply_to", "kind", "subject", "ticket", "refs", "tags"},
+    "send": {"body", "to", "reply_to", "kind", "subject", "ticket", "refs", "tags", "choices"},
     "memo": {"body", "kind", "ticket", "for_user"},
     "memo_edit": {"id", "body", "kind"},
     "memo_done": {"id", "undo"},
@@ -154,7 +154,10 @@ def call(name: str, args: dict) -> str:
                                  evidence=args.get("evidence"))
         if name == "send":
             sender = _session(args) or "user"
-            kind, to = args.get("kind", "event"), args.get("to", "") if routine else args["to"]
+            kind = args.get("kind", "event")
+            to = args.get("to", "") if routine or args.get("reply_to") else args["to"]
+            if "choices" in args and (not args.get("reply_to") or args["choices"] is None):
+                raise ValueError("choices requires a reply and an object")
             to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
             ticket = args.get("ticket")
             reassign = bool(args.get("reassign")) and not routine  # handoff 만 의미 있음 (tasks.on_send)
@@ -223,7 +226,8 @@ def call(name: str, args: dict) -> str:
                 msg_id = mailbox.send(conn, kind=kind, sender=sender, to_type=r.to_type, to_value=r.to_value,
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
-                                      tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage)
+                                      tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
+                                      choices=args.get("choices"))
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
@@ -289,7 +293,7 @@ def call(name: str, args: dict) -> str:
                 if original:
                     lines.append(original)
                 lines.extend(mailbox.metadata_lines(None, m.subject, m.tags))
-                lines.extend(f"    {line}" for line in m.body.splitlines())
+                lines.extend(f"    {line}" for line in mailbox.body_with_choices(conn, m.id, m.body).splitlines())
                 if task_line := mailbox.assignment_line(conn, m):  # M1b: Rust stoner-mcp inbox 도 같은 줄
                     lines.append(task_line)
             lines.extend(mailbox.handoff_lines(conn, [m for m, *_ in items]))  # #244 (Rust stoner-mcp inbox 도 같은 줄)

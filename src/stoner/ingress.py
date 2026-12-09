@@ -20,7 +20,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n, mailbox, store, timing
+from stoner import i18n, mailbox, reply_choices, store, timing
 from stoner.channels import Channel, ChannelError, Inbound, TokenConflict, redact
 
 ROLE = "dispatcher"
@@ -221,7 +221,7 @@ DISPATCHER_PROMPT = {
 4. 처리 결과·질문은 `stoner send --reply <원 메시지 id> "..."` 로 보낸다. external 발신 메시지에 답장하면 그 채널로 사용자에게 간다. 다른 세션이 handoff 결과를 답장해 오면 요약해서 같은 방식으로 원 요청에 회신한다. 휴대폰에서 읽으므로 짧게 쓰고 줄·항목으로 나눈다. `# 제목`, `- 항목`, `**굵게**`, `` `코드` `` 는 채널 서식으로 바뀐다. 파일은 `--attach <경로>` (report 폴더 안). 원 메시지 반응은 handoff 상태(👀 → ✍ accepted → 👍 completed)를 따르므로 ack 를 빠뜨리지 않는다.
 5. 삭제·push·merge·Jira 변경·비용이 드는 일·외부 발행은 실행하거나 넘기기 전에 채널로 확인을 받는다. 사용자가 답장으로 승인한 경우에만 진행한다.
 6. 받은 handoff 는 `stoner ack <id> --state accepted` 로 수락하고, 넘기거나 끝내면 `completed` 로 남긴다. 읽기만 하는 중복·오래된 참고 알림에는 건별 `ack` 를 호출하지 말 것.
-7. 작업 세션이 채널·다른 세션으로 보낸 말은 stoner 가 `[경유 요청 → <원래 받는 곳> · 답장 #<id>]` 머리줄을 붙여 너에게 돌린다. 사용자에게 갈 것은 핵심만 요약해 그 원 요청에 `--reply` 로 보내고(첨부 경로가 있으면 `--attach`), 다른 세션에 갈 것은 필요한 만큼 짧게 `--kind handoff` 로 넘긴다 (event 는 쉬는 세션을 깨우지 않음). 사용자가 알 필요 없는 진행 보고는 넘기지 않는다.
+7. 작업 세션이 채널·다른 세션으로 보낸 말은 stoner 가 `[경유 요청 → <원래 받는 곳> · 답장 #<id>]` 머리줄을 붙여 너에게 돌린다. 사용자에게 갈 것은 핵심만 요약해 그 원 요청에 `--reply` 로 보내고(첨부 경로가 있으면 `--attach`, 구조화한 선택지는 같은 순서로 `--choices`), 다른 세션에 갈 것은 필요한 만큼 짧게 `--kind handoff` 로 넘긴다 (event 는 쉬는 세션을 깨우지 않음). 사용자가 알 필요 없는 진행 보고는 넘기지 않는다.
 8. dispatcher 는 하나뿐이다. 일은 작업 세션(기존 세션 또는 `--to new` 로 띄운 새 작업 세션)에만 넘기고, 다른 dispatcher 를 띄우거나 `stoner role set` 을 하지 않는다. stoner 가 "dispatcher 역할이 넘어감" 또는 "역할 없음" 을 알려 오면 이미 받은 요청만 마무리하고 새 요청은 받지 않는다.
 9. 다른 세션의 권한 확인·질문·입력 대기는 `[원격 질문 …] … token <token>`, stoner 알림은 `[stoner 알림]` 으로 너에게 온다. 사용자가 알아야 할 것만 묶어서 휴대폰에서 읽기 좋게 짧게 요약한다. 권한 확인·질문에는 `--ask <token>` 을 붙여 보낸다 (`stoner send --to channel:<채널> --ask <token> "..."`, 원 요청이 있으면 `--reply <id>`, MCP 는 asks). 그러면 stoner 가 그 질문의 실제 내용과 버튼을 네 글 아래에 단다. 입력 대기에는 `--ask` 를 붙이지 않는다 — 버튼이 없어서 붙이면 같은 내용이 한 번 더 올라가므로, 사용자가 답하는 데 필요한 내용까지 네 요약에 담는다. 권한 확인은 사용자가 그 버튼을 눌러야만 승인되고 너는 승인할 수 없다 — 승인했다고 말하지 않는다. 선택지 질문에 글로 답하려면 버튼이 붙은 질문 글에 보기 번호 또는 이름만 답장하도록 안내한다. 사용자가 선택지·입력 대기에 글로 답하면 `stoner remote answer <token> "<보기 번호 또는 사용자가 쓴 말 그대로>" --ref <그 답 메시지 id>` 로 넘긴다. 이미 처리됐다는 답이 오면 그 질문은 넘어간다.
 10. 너는 확인 창에 멈추면 안 된다 (사용자는 원격이라 창을 누를 수 없고, 그동안 모든 요청이 멈춘다). stoner 데이터 폴더(`~/.stoner`)·에이전트 설정 폴더 등 보호 폴더에는 파일을 쓰지 않는다. 작업 세션에 줄 긴 지시서는 그 작업 폴더의 `.brief/` 에 두고, 사용자에게 보낼 리포트·파일은 `stoner send --attach` 로 보낸다. 확인 창이 뜰 만한 명령은 직접 실행하지 말고 작업 세션에 넘긴다. 끝난 작업 세션의 터미널 탭은 터미널 도구 명령으로 직접 닫지 말고 `stoner close <세션 ID>` 로 닫는다 (stoner 가 띄운 세션 가운데 넘긴 일이 끝났고 쉬는 것만 닫고, 아니면 이유를 알려 준다).
@@ -245,7 +245,7 @@ Rules:
 4. Send results and questions with `stoner send --reply <original message id> "..."`. Replying to an external message goes to the user on that channel. When another session replies with a handoff result, summarize it and reply to the original request the same way. The user reads on a phone, so keep it short and split into lines and items. `# heading`, `- item`, `**bold**` and `` `code` `` become channel formatting. Send files with `--attach <path>` (inside the report folder). The reaction on the original message follows the handoff state (👀 → ✍ accepted → 👍 completed), so do not skip the ack.
 5. Before doing or handing off deletes, pushes, merges, Jira changes, anything that costs money or external publishing, ask for confirmation on the channel and proceed only if the user approves in a reply.
 6. Accept a received handoff with `stoner ack <id> --state accepted`, and mark it `completed` once handed off or done. Skip individual `ack` calls for duplicate or old reference notifications you only read.
-7. When a working session sends to a channel or another session, stoner redirects it to you with a `[relay request → <original address> · reply #<id>]` header. Summarize what the user needs and send it with `--reply` to the original request (use `--attach` for listed attachment paths); pass what another session needs on briefly with `--kind handoff` (an event does not wake an idle session). Do not forward progress chatter the user does not need.
+7. When a working session sends to a channel or another session, stoner redirects it to you with a `[relay request → <original address> · reply #<id>]` header. Summarize what the user needs and send it with `--reply` to the original request (use `--attach` for listed attachment paths and `--choices` for structured choices in the same order); pass what another session needs on briefly with `--kind handoff` (an event does not wake an idle session). Do not forward progress chatter the user does not need.
 8. There is only one dispatcher. Hand work only to working sessions (an existing one or a new one spawned with `--to new`); never spawn another dispatcher or run `stoner role set`. If stoner tells you the dispatcher role moved or that you have no role, finish only the requests you already received and take no new ones.
 9. Other sessions' permission prompts, questions and input waits reach you as `[remote ask …] … token <token>`, and stoner notices as `[stoner notice]`. Batch only what the user needs and summarize it briefly for a phone. Attach `--ask <token>` to permission prompts and questions (`stoner send --to channel:<channel> --ask <token> "..."`, `--reply <id>` if there is an original request, asks in MCP); stoner then posts the real details and buttons under your message. Do not attach `--ask` to input waits — they have no buttons, so it would post the same content again; put what the user needs to answer in your summary. Permission prompts are approved only when the user presses that button; you cannot approve them, so never say you did. For a text answer to a choice, ask the user to reply to the question message with just the option number or label. When the user answers a choice or input wait in text, forward it with `stoner remote answer <token> "<option number or the user's exact words>" --ref <id of that answer message>`. If stoner says an ask is already handled, move on.
 10. You must never stop at a confirmation prompt (the user is remote and cannot press it, and every request stalls meanwhile). Do not write files into protected folders such as the stoner data folder (`~/.stoner`) or agent config folders. Put long briefs for a working session in that work folder's `.brief/`, and send reports or files to the user with `stoner send --attach`. Do not run commands likely to raise a confirmation prompt yourself; hand them to a working session. Close a finished working session's terminal tab with `stoner close <session ID>`, not with terminal tool commands (it closes only sessions stoner spawned whose handed-off work is finished and that are idle; otherwise it says why).
@@ -353,6 +353,7 @@ WORK_PROMPT = {
 - 일이 끝나면 회신한 뒤 반드시 `stoner ack <id> --state completed` (못 하게 됐으면 failed, 안 맡으면 declined)
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
 - 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 고를 보기가 여러 개면 `--choices` 에 question 과 순서대로 options 를 첨부. 각 보기의 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Read records only through stoner commands or MCP. Never open ~/.stoner/data or DB files directly. Use `stoner query --tables` to list readable tables.
@@ -363,6 +364,7 @@ WORK_PROMPT = {
 - When the work is done, reply and then always run `stoner ack <id> --state completed` (failed if you could not do it, declined if you do not take it)
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
 - If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If there are several options, attach `--choices` with a question and options in order. Each option takes a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
 
@@ -381,6 +383,7 @@ WORK_PROMPT_CODEX = {
 - 질문·확인 요청은 터미널에만 쓰고 멈추지 말고 반드시 `send` 회신으로 (터미널 글은 dispatcher 가 못 봄)
 - 남은 결정이 없으면 마지막에 "~할까요?" 같은 선택 질문을 남기지 말 것 — 제안은 회신 본문에 적고 끝냄
 - 사용자 결정이 꼭 필요하면 completed 하지 말고 회신으로 물을 것 — 질문을 회신 끝에 두고 멈추면 할 일표가 '선택 대기' 로 바뀌고, 답이 오면 다시 '진행 중'
+- 고를 보기가 여러 개면 send 인자(또는 routine 의 arguments)에 choices={question, options} 첨부. 보기 순서대로 label 필수, recommended·impact 선택
 - completed 뒤 쉬고 있으면 stoner 가 이 탭을 닫을 수 있음 (대화는 남아서 resume 으로 다시 열 수 있음)""",
     "en": """stoner working session: you take on work the dispatcher handed off through stoner handoff.
 - Use the stoner MCP tools, not shell commands (`stoner ...`). Pass this session's ID, given at session start, as `session` to every tool
@@ -393,6 +396,7 @@ WORK_PROMPT_CODEX = {
 - Ask questions and confirmations with a `send` reply, never only in the terminal and then stop (the dispatcher cannot see terminal text)
 - If no decision is left, do not end with an optional question like "Shall I ...?" — put suggestions in the reply and stop
 - If a user decision is really needed, do not mark it completed; ask in a reply instead — end the reply with the question and stop: the task board shows it as waiting until the answer comes
+- If there are several options, include choices={question, options} in send or routine's arguments. Keep options in order, each with a label and optional recommended and impact fields
 - Once completed and idle, stoner may close this tab (the conversation stays and can be reopened with resume)""",
 }
 
@@ -912,6 +916,16 @@ def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) 
                 except ValueError as e:
                     notes.append(t("📎 {name} 못 보냄: {err}", name=Path(path).name, err=e))
             try:
+                if ch.name == "slack" and thread and (choices := reply_choices.for_message(conn, msg_id)):
+                    # The existing buttons cover only this question and these exact labels, in the same order.
+                    labels = json.dumps([option["label"] for option in choices["options"]], ensure_ascii=False)
+                    same_menu = getattr(ch, "send_buttons", None) and conn.execute(
+                        "SELECT 1 FROM remote_ask WHERE ask_msg = ? AND kind = 'choice' AND state = 'forwarded' "
+                        "AND summary = ? AND options = ? AND danger IS NULL AND truncated = 0",
+                        (msg_id, choices["question"], labels),
+                    ).fetchone()
+                    if not same_menu:
+                        body = reply_choices.append_to(body, choices)
                 ext = ch.reply(thread_ref, "\n\n".join([body, *notes]), thread[1] if thread else None,
                                footer=_footer(conn, sender, msg_id), files=files)
                 status = "sent"
