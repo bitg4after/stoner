@@ -808,10 +808,13 @@ def run(channel: str, dry_run: bool = False, log=_log) -> int:
             log(t("채널 열기 실패 ({channel}): {err} → 알림 없이 판정만", channel=channel, err=e))
             ch = None
         mark_run(conn, now)
+        from stoner import listen_stall, waittab
+        waittab._safe(lambda: listen_stall.check(conn, now, resumed_at(conn),
+                                                 lambda text: _notify(conn, ch, None, text, log)))
         auto_deny(conn, ch, now, log)
         check(conn, ch, now, log=log)
         close_old(conn, ch, now, log=log)
-        from stoner import lanes, waittab
+        from stoner import lanes
         waittab._safe(lambda: lanes.ask_replies(conn, now))  # 질문으로 끝난 handoff 회신 → 선택 대기 (레인 설정과 상관없이)
         waittab._safe(lambda: lanes.reconcile(conn, now))  # 작업 세션 탭을 상태 레인으로 (lanes.py). 실패해도 닫기는 계속
         close_done(conn, ch, now, log=log)

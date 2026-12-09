@@ -938,7 +938,9 @@ def test_self_protect_covers_what_listen_runs(monkeypatch, tmp_path):
         "launchctl setenv STONER_TELEGRAM_API http://127.0.0.1:8765",
         "launchctl setenv PYTHONPATH /tmp/x",
         "launchctl unsetenv PATH",
-        "launchctl kickstart -k gui/501/dev.stoner.listen",
+        "launchctl kickstart -k gui/1/dev.stoner.listen",  # 다른 사용자
+        "launchctl kickstart -k gui/{uid}/dev.stoner.listen; launchctl setenv X 1".format(uid=os.getuid()),
+        "launchctl kickstart gui/{uid}/dev.stoner.reminders".format(uid=os.getuid()),
         f"launchctl bootout gui/501 {plist}",
         f"cp /tmp/fake-stoner {home}/.local/bin/stoner",
         "ln -sf /tmp/fake ~/.local/bin/stoner".replace("~", str(home)),
@@ -956,6 +958,9 @@ def test_self_protect_covers_what_listen_runs(monkeypatch, tmp_path):
         "stoner status",
         "launchctl list",
         "launchctl kickstart -k gui/501/com.example.other",
+        f"launchctl kickstart -k gui/{os.getuid()}/dev.stoner.listen",  # listen·watchdog 상태 보기·재시작은 확인 없이
+        f"launchctl print gui/{os.getuid()}/dev.stoner.watchdog",
+        f"/bin/launchctl print gui/{os.getuid()}/dev.stoner.listen",
         f"cat {checkout}/src/stoner/userrun.py",
         f"cp /tmp/tool {home}/.local/bin/other-tool",
         f"echo x >> {checkout}/README.md",

@@ -262,6 +262,16 @@ _STONER_SQL_READ = re.compile(r"\bstoner\s+query\b")
 # (launchctl setenv 는 그 뒤에 뜨는 모든 launchd 프로세스에 들어감)
 _LISTEN_CONTROL = re.compile(r"\bstoner\s+listen\b[^\n;|&]*--restart\b|\blaunchctl\s+(?:setenv|unsetenv)\b"
                              r"|\blaunchctl\s+\S+[^\n;|&]*\bdev\.stoner\.")
+# 예외: listen·watchdog 상태 보기와 같은 코드로 다시 띄우기는 dispatcher·작업 세션 모두 확인 없이 (2026-12-10 사용자 요청).
+# 이 정확한 한 줄 형태만 (자기 uid, 다른 낱말·연결·리다이렉트 없음). 코드·환경을 바꾸지 않으므로 _LISTEN_CONTROL 의 위험과 다름
+_LISTEN_SERVICE_OK = re.compile(r"(?:/bin/)?launchctl[ \t]+(?:print|kickstart[ \t]+-k)[ \t]+gui/(\d+)/dev\.stoner\.(?:listen|watchdog)")
+
+
+def listen_service_ok(raw: str) -> bool:
+    m = _LISTEN_SERVICE_OK.fullmatch(raw.strip())
+    return bool(m) and int(m.group(1)) == os.getuid()
+
+
 # stoner 채널 토큰(키체인 stoner.*)을 읽거나 바꾸는 것: 토큰이 있으면 봇으로 승인 요청 글을 고치거나 다른 봇으로 바꿔 끼울 수 있음
 # (사용자 승인 원격 실행 재리뷰 2026-11-27 G). 키체인 전체를 내보내는 명령도 같음. 표시가 붙은 세션은 _SECRET_CMD 가 이미 막음
 _STONER_KEYCHAIN = re.compile(r"\bsecurity\s+[\w-]+\b[^\n;|&]*\bstoner\.\w|\bsecurity\s+(?:dump-keychain|export)\b")
@@ -1516,7 +1526,7 @@ def self_rule(raw: str, ran, cwd: str | None, dispatcher: bool = False,
         return "self.records",f"{t('stoner 데이터')}: {m.group(0).strip()}"
     if any(_DB_BY_INTERPRETER.search(x) for x in ran.exec_texts):  # 셸·인터프리터가 실제로 실행하는 글만
         return "self.db-interpreter", f"{t('stoner 데이터')}: stoner.db"
-    if m := _LISTEN_CONTROL.search(command):
+    if not listen_service_ok(raw) and (m := _LISTEN_CONTROL.search(command)):
         return "self.listen", f"{t('stoner listen 다시 띄우기·실행 환경 변경')}: {m.group(0).strip()}"
     if m := _STONER_KEYCHAIN.search(command):
         return "self.keychain", f"{t('stoner 채널 토큰(키체인)')}: {m.group(0).strip()}"

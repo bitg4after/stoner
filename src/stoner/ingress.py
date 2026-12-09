@@ -2162,6 +2162,9 @@ def run(channel: str, once: bool = False) -> None:
         raise KeyboardInterrupt
 
     acquire_lock()
+    if hasattr(signal, "SIGUSR1") and threading.current_thread() is threading.main_thread():
+        import faulthandler
+        faulthandler.register(signal.SIGUSR1, all_threads=True)  # 감시기가 멈춤을 보면 스택을 로그(stderr)에 남김
     old_sigterm = None
     try:
         if threading.current_thread() is threading.main_thread():
@@ -2221,7 +2224,9 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         worker.start()
         scopes.start()
         exceptions.start()
+        from stoner import listen_stall
         while True:
+            listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)
             _exit_if_manage_dead(worker.is_alive)
             if upgraded:
                 upgraded()
