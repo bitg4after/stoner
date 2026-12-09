@@ -4,7 +4,7 @@ import os
 import pytest
 
 from stoner import adapters, agents, hook, lanes, mailbox, remote, store, tabs, tasks, waittab
-from tests.test_waittab import FakeCmux, FakeHerdr
+from tests.test_waittab import FakeCmux, FakeHerdr, _viewing
 
 SID = "a" * 8 + "-0000-0000-0000-000000000001"
 NOW = 1_800_000_000.0
@@ -205,6 +205,34 @@ def test_reconcile_skips_tab_user_is_viewing_and_user_workspaces(conn, monkeypat
     fake2 = FakeCmux({"M": ("내 작업", [{"id": "S1"}, {"id": "S0"}])})
     use_cmux(monkeypatch, fake2)
     assert reconcile(conn, NOW) == [] and where(fake2) == "내 작업"
+
+
+def test_reconcile_rechecks_selection_before_moving_unselected_tab(conn, monkeypatch):
+    fake = FakeCmux({
+        "W": ("stoner-idle", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
+        "RUN": ("stoner-running", [{"id": "R"}]),
+        "WAIT": ("stoner-wait", [{"id": "X"}]),
+    })
+    for workspace in fake.ws.values():
+        workspace["pinned"] = True
+    use_cmux(monkeypatch, fake)
+    _viewing(fake, "W", "A")
+    turn(conn, NOW - 60, None)
+    read_tree = fake.tree
+
+    def tree():
+        snapshot = read_tree()
+        if fake.tree_reads == 1:
+            _viewing(fake, "W", "S1")
+        return snapshot
+
+    monkeypatch.setattr(fake, "tree", tree)
+    assert reconcile(conn, NOW) == []
+    assert where(fake) == "stoner-idle"
+    _viewing(fake, "W", "A")
+    assert reconcile(conn, NOW + 1) == [(SID, lanes.RUNNING)]
+    assert where(fake) == "stoner-running"
+    assert fake.selected == "W" and fake.ws["W"]["surfaces"][0]["selected_in_pane"]
 
 
 def test_reconcile_places_new_spawned_work_once(conn, monkeypatch):

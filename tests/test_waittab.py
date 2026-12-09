@@ -46,6 +46,8 @@ class FakeCmux:
         if cmd[0] == "tree":
             self.tree_reads += 1
             return self.tree()
+        if cmd[0] == "capabilities":
+            return json.dumps({"methods": []})
         self.calls.append(cmd)
         opt = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd) - 1) if cmd[i].startswith("--")}
         if cmd[0] == "move-surface":
@@ -137,6 +139,72 @@ def test_cmux_existing_wait_workspace_is_reused(conn, monkeypatch):
     assert titles(fake, "WAIT") == ["X", "S1"]
     waittab.clear(conn, SID)
     assert titles(fake, "W") == ["S0", "S1"] and "WAIT" in fake.ws  # 다른 탭이 남은 대기 workspace 는 그대로
+
+
+@pytest.mark.parametrize("select_during_check", [False, True])
+def test_cmux_moves_unselected_tab_without_interrupting_current_tab(conn, monkeypatch, select_during_check):
+    fake = FakeCmux({
+        "W": ("current work", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
+        "WAIT": ("stoner-wait", [{"id": "X"}]),
+    })
+    use_cmux(monkeypatch, fake)
+    _viewing(fake, "W", "A")
+    read_tree = fake.tree
+
+    def tree():
+        snapshot = read_tree()
+        if select_during_check and fake.tree_reads == 1:
+            _viewing(fake, "W", "S1")
+        return snapshot
+
+    monkeypatch.setattr(fake, "tree", tree)
+    assert waittab.mark(conn, SID, "question", NOW)
+    assert fake.selected == "W"
+    if select_during_check:
+        assert titles(fake, "W") == ["A", "S1", "C"]
+        assert fake.ws["W"]["surfaces"][1]["selected_in_pane"]
+    else:
+        assert titles(fake, "W") == ["A", "C"]
+        assert titles(fake, "WAIT") == ["X", "S1"]
+        assert fake.ws["W"]["surfaces"][0]["selected_in_pane"]
+
+
+@pytest.mark.parametrize("selected_at_rpc", [False, True])
+def test_cmux_guarded_move_uses_rpc_without_fallback(conn, monkeypatch, selected_at_rpc):
+    fake = FakeCmux({
+        "W": ("current work", [{"id": "A"}, {"id": "S1"}, {"id": "C"}]),
+        "WAIT": ("stoner-wait", [{"id": "X", "selected_in_pane": True}]),
+    })
+    use_cmux(monkeypatch, fake)
+    _viewing(fake, "W", "A")
+
+    def run(args, timeout=None, env=None):
+        call = cmux_command(args)
+        if call[0] == "capabilities":
+            return json.dumps({"methods": ["surface.move_background"]})
+        if call[0] == "rpc":
+            assert call[1] == "surface.move_background"
+            assert json.loads(call[2]) == {"surface_id": "S1", "source_workspace_id": "W", "workspace_id": "WAIT"}
+            fake.calls.append(call)
+            if selected_at_rpc:
+                _viewing(fake, "W", "S1")
+                return None
+            fake.ws["WAIT"]["surfaces"].append(fake._take("S1"))
+            return json.dumps({"surface_id": "S1", "workspace_id": "WAIT"})
+        return fake.run(args, timeout, env)
+
+    monkeypatch.setattr(waittab, "run", run)
+    assert waittab.mark(conn, SID, "question", NOW)
+    assert [call[0] for call in fake.calls] == ["rpc"]
+    assert fake.selected == "W"
+    if selected_at_rpc:
+        assert titles(fake, "W") == ["A", "S1", "C"]
+        assert fake.ws["W"]["surfaces"][1]["selected_in_pane"]
+    else:
+        assert titles(fake, "W") == ["A", "C"]
+        assert titles(fake, "WAIT") == ["X", "S1"]
+        assert fake.ws["W"]["surfaces"][0]["selected_in_pane"]
+        assert fake.ws["WAIT"]["surfaces"][0]["selected_in_pane"]
 
 
 def test_cmux_custom_wait_workspace_is_created_and_pinned_by_the_fake(conn, monkeypatch):
