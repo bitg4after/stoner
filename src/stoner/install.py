@@ -208,27 +208,28 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
 
 BOOTSTRAP_RETRIES = 5
 BOOTSTRAP_RETRY_SEC = 1.0
+BOOTSTRAP_EIO = 5  # "Bootstrap failed: 5: Input/output error": 앞 bootout 정리가 덜 끝났거나 이미 올라와 있음
 
 
-def _loaded(domain: str, label: str) -> bool:
-    return subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True).returncode == 0
+def agent_loaded(domain: str, label: str, launchctl: str = "launchctl") -> bool:
+    return subprocess.run([launchctl, "print", f"{domain}/{label}"], capture_output=True).returncode == 0
 
 
-def bootstrap_agent(domain: str, label: str, plist: Path) -> subprocess.CompletedProcess:
-    """launchctl bootstrap, 바로 앞 bootout 의 정리가 덜 끝나 나는 실패(5: Input/output error)는 잠깐 뒤 다시 함.
-    끝까지 실패해도 서비스가 이미 올라와 있으면 성공으로 봄 (2026-12-09: install-listen 이 '등록 실패' 를 냈지만
-    listen 은 떠 있었음 → 사용자가 실패로 알고 다시 손댐)."""
+def bootstrap_agent(domain: str, label: str, plist: Path, launchctl: str = "launchctl") -> subprocess.CompletedProcess:
+    """launchctl bootstrap. 실패 5(EIO)는 잠깐 뒤 다시 하고, 그새 서비스가 올라와 있으면 성공으로 봄
+    (2026-12-09: install-listen 이 '등록 실패' 를 냈지만 listen 은 떠 있었고, stoner update 는 같은 실패로 중단돼
+    listen 이 내려간 채 끝났음). 다른 실패 코드는 그대로 돌려줌."""
     import time
-    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    cmd = [launchctl, "bootstrap", domain, str(plist)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     for _ in range(BOOTSTRAP_RETRIES):
-        if r.returncode == 0:
+        if r.returncode != BOOTSTRAP_EIO:
             return r
         time.sleep(BOOTSTRAP_RETRY_SEC)
-        if _loaded(domain, label):
+        if agent_loaded(domain, label, launchctl):
             return subprocess.CompletedProcess(r.args, 0, r.stdout, "")
-        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True)
     return r
-
 
 def listen_plist_path() -> Path:
     return LAUNCH_AGENTS / f"{LISTEN_LABEL}.plist"

@@ -865,32 +865,53 @@ def test_checkout_uses_git_when_migration_is_not_started(fake_homebrew, monkeypa
 @pytest.mark.parametrize(("installed", "marker", "tty"), [
     (True, None, False),
     (True, "CODEX_THREAD_ID", True),
-    (True, None, True),
     (False, "STONER_LAUNCH_ID", True),
-    (False, None, True),
+    (False, "CLAUDECODE", True),
 ])
-def test_brew_changes_require_terminal_number(fake_homebrew, monkeypatch, installed, marker, tty):
+def test_brew_changes_refused_outside_a_person_terminal(fake_homebrew, monkeypatch, installed, marker, tty):
+    """에이전트 세션·터미널 아닌 곳의 update 는 숫자를 묻지 않고 바로 거부 (보호 수준은 그대로)."""
     exe, link, calls, plists, configs, *_ = fake_homebrew
     if installed:
         monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
     if marker:
         monkeypatch.setenv(marker, "agent")
     monkeypatch.setattr(sys.stdin, "isatty", lambda: tty)
-    prompts = []
-
-    def answer(prompt):
-        prompts.append(prompt)
-        return "0042" if marker or not tty else "0041"
-
-    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked for a number"))
     before = {path: path.read_bytes() for path in plists + configs}
 
     assert lifecycle.update() == 1
-    assert len(prompts) == int(tty and marker is None)
     if calls.exists():
         assert all(line.startswith("--repository ") for line in calls.read_text().splitlines())
     assert link.is_symlink()
     assert all(path.read_bytes() == content for path, content in before.items())
+
+
+def test_person_at_terminal_updates_without_number(fake_homebrew, monkeypatch):
+    """사람이 자기 터미널에서 친 update 는 그 자체가 승인: 숫자 확인 없이 진행 (2026-12-09 사용자 요청)."""
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked for a number"))
+    assert lifecycle.update() == 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_update_retries_bootstrap_eio_and_keeps_listen_up(fake_homebrew, monkeypatch):
+    """2026-12-09: update 중 listen 재등록이 'Bootstrap failed: 5' 로 실패 → 복구도 실패 → listen 이 내려간 채 끝났음.
+    EIO 는 잠깐 뒤 다시 해서 넘어가야 함."""
+    from stoner import install
+    exe, link, calls, plists, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
+    real_run = lifecycle.subprocess.run
+    failed = []
+
+    def flaky(argv, *args, **kwargs):  # 각 plist 의 첫 bootstrap 은 EIO, print 는 '아직 안 올라옴'
+        if argv[0] == "/bin/launchctl" and argv[1] == "bootstrap" and argv[3] not in failed:
+            failed.append(argv[3])
+            return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", flaky)
+    assert lifecycle.update() == 0
+    assert failed  # 실제로 EIO 를 겪고도 성공
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
@@ -944,6 +965,7 @@ def test_brew_upgrade_and_read_only_check(capsys, fake_homebrew, monkeypatch):
     assert capsys.readouterr().out.strip() == "stoner (0.2.2) < 0.2.3"
     assert calls.read_text().splitlines() == ["outdated bitg4after/tap/stoner"]
     assert lifecycle.update() == 0
-    assert calls.read_text().splitlines()[1] == "upgrade bitg4after/tap/stoner"
+    brew_calls = [line for line in calls.read_text().splitlines() if not line.startswith("print ")]  # listen 확인
+    assert brew_calls[1] == "upgrade bitg4after/tap/stoner"
     assert all(str(exe) in path.read_text() for path in configs)
     assert link.is_symlink()
