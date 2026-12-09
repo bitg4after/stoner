@@ -6,12 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-09
+
 ### Added
 
 - Show numbered choices for the active reply on waiting tasks. Structured reply choices can appear in the terminal task details, status board, Slack replies and, with opt-in, the local web dashboard.
 
 - `stoner top` opens a local web dashboard with live refresh, filters, related links, and responsive detail views. Use `--tui` for the terminal view or opt in to editing with `--write`.
 - In write mode, edit task status and tags, create tags, edit titled memos, send session messages, change display settings, and publish weekly HTML reports with saved history.
+
+- Add optional dispatcher periodic checks and summary reports. (#210)
+- Configure distinct default engines for regular and lightweight workers. (#212)
 
 ### Changed
 
@@ -20,6 +25,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.
+- Keep the selected cmux tab when moving sessions and handle wake, movement, and resumed session locations in Herdr. (#208, #214)
+- Recheck Claude process exit before failover and verify assignment and PR status before closing worker tabs. (#204, #211)
+- Classify literal command arguments consistently in guard checks and remote approvals. (#206, #207, #209)
 
 ## [0.2.3] - 2026-12-07
 
