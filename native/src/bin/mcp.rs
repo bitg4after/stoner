@@ -459,8 +459,10 @@ fn unit_for(conn: &Connection, cwd: &str) -> R<(Option<String>, Option<String>)>
     })
 }
 
-/// memo.line. more: 본문에 줄이 더 있으면 "(+N줄)" 을 붙임 (나머지 줄을 같이 보여 주는 목록은 false)
-fn memo_line(m: &Memo, now: f64, root: &str, en: bool, more: bool) -> String {
+// Match the title preview length in Python's memo.py.
+const MEMO_TITLE_PREVIEW_LIMIT: usize = 80;
+
+fn memo_line(m: &Memo, now: f64, root: &str, en: bool) -> String {
     let unit = match m.unit.as_deref().filter(|u| !u.is_empty()) {
         None => "-".to_string(),
         Some(u) => {
@@ -477,7 +479,16 @@ fn memo_line(m: &Memo, now: f64, root: &str, en: bool, more: bool) -> String {
     };
     let lines = py::splitlines(&m.body);
     let first = lines.first().copied().unwrap_or("");
-    let note = if more && lines.len() > 1 {
+    let title = if first.chars().count() > MEMO_TITLE_PREVIEW_LIMIT {
+        first
+            .chars()
+            .take(MEMO_TITLE_PREVIEW_LIMIT - 1)
+            .collect::<String>()
+            + "…"
+    } else {
+        first.to_string()
+    };
+    let note = if lines.len() > 1 {
         let n = (lines.len() - 1).to_string();
         format!("  ({})", text::text("mcp.memo_more_lines", en, &[("n", &n)]))
     } else {
@@ -489,14 +500,24 @@ fn memo_line(m: &Memo, now: f64, root: &str, en: bool, more: bool) -> String {
         m.id,
         text::ago(Some(m.created_at), now, en),
         unit,
-        first,
+        title,
         note
     )
+}
+
+// Let Python validate explicit titles and produce the hint for long untitled input.
+fn needs_memo_formatting(a: &Args, body: &str) -> bool {
+    let body = py::strip(body);
+    a.get("title").is_some_and(|value| !value.is_null())
+        || (body.chars().count() > MEMO_TITLE_PREVIEW_LIMIT && py::splitlines(body).len() == 1)
 }
 
 impl Server {
     fn memo_add(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         let body = s_req(a, "body")?;
+        if needs_memo_formatting(a, body) {
+            return delegate("메모 제목 처리");
+        }
         if kind_args(a) || tagged(body) {
             return delegate("종류가 있는 메모");
         }
@@ -512,12 +533,15 @@ impl Server {
         let id = tx.last_insert_rowid();
         tx.commit()?;
         let m = memo_get(conn, id)?.ok_or(Delegate("방금 남긴 메모가 없음".into()))?;
-        Ok(text::text("mcp.memo_saved", en, &[]) + "\n" + &memo_line(&m, now, &self.root, en, true))
+        Ok(text::text("mcp.memo_saved", en, &[]) + "\n" + &memo_line(&m, now, &self.root, en))
     }
 
     fn memo_edit(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         let id = int_id(a)?;
         let body = s_req(a, "body")?;
+        if needs_memo_formatting(a, body) {
+            return delegate("메모 제목 처리");
+        }
         if kind_args(a) || tagged(body) {
             return delegate("종류가 있는 메모");
         }
@@ -534,7 +558,7 @@ impl Server {
         )?;
         tx.commit()?;
         let m = memo_get(conn, id)?.ok_or(Delegate("메모 없음".into()))?;
-        Ok(text::text("mcp.memo_updated", en, &[]) + "\n" + &memo_line(&m, now, &self.root, en, true))
+        Ok(text::text("mcp.memo_updated", en, &[]) + "\n" + &memo_line(&m, now, &self.root, en))
     }
 
     fn memo_done(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
@@ -552,11 +576,14 @@ impl Server {
         )?;
         tx.commit()?;
         let m = memo_get(conn, id)?.ok_or(Delegate("메모 없음".into()))?;
-        Ok(memo_line(&m, now, &self.root, en, true))
+        Ok(memo_line(&m, now, &self.root, en))
     }
 
     /// memo.find + 줄 모양
     fn memos(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
+        if a.get("id").is_some_and(|value| !value.is_null()) {
+            return delegate("메모 전체 보기");
+        }
         let include_done = a.get("include_done").is_some_and(py::truthy);
         if kind_args(a) {
             return delegate("종류별 메모");
@@ -595,14 +622,7 @@ impl Server {
         }
         let out: Vec<String> = rows
             .iter()
-            .map(|m| {
-                let rest: String = py::splitlines(&m.body)
-                    .iter()
-                    .skip(1)
-                    .map(|x| format!("\n      {x}"))
-                    .collect();
-                memo_line(m, now, &self.root, en, false) + &rest
-            })
+            .map(|m| memo_line(m, now, &self.root, en))
             .collect();
         Ok(if out.is_empty() {
             text::text("mcp.memo_none", en, &[])

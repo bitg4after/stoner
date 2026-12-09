@@ -1153,7 +1153,7 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
     items = [] if state == "approved" else [Item(t("＋ 새 메모  — Enter 또는 n"), "memo_new", "")]
     for m in rows:
         status, role = _memo_status(m, now)
-        text = _memo_title(m)
+        text = memo.summary(m.body)
         if m.kind == "approved":
             text += f"  ({_grant_note(m, now)})"
         items.append(cell_item([
@@ -1169,7 +1169,7 @@ def memo_section(conn, now: float, root: str, limit: int, state: str, query: str
     if query:
         title += f" · /{query}"
     return Section(title, items, tab=t("메모 {n}", n=len(rows)), priority_columns=True,
-                   headers=[t("상태·종류"), t("내용"), t("작업"), t("ID"), t("시각"), t("남긴 곳")],
+                   headers=[t("상태·종류"), memo.t("제목"), t("작업"), t("ID"), t("시각"), t("남긴 곳")],
                    meta={"memos": True})
 
 
@@ -1191,7 +1191,7 @@ def grant_events(conn, now: float, limit: int) -> list[tuple[float, str, str, in
     """이벤트 흐름에 섞을 허락(승인 메모) 사건: (시각, 표시, 색, 메모 ID). 생김 · 끝남(끝냈으면) 또는 만료(기한 지났으면)."""
     out = []
     for m in memo.find(conn, include_done=True, limit=limit, where_sql=memo.APPROVED_SQL):
-        title = _memo_title(m).replace("\n", " ")
+        title = memo.summary(m.body).replace("\n", " ")
         out.append((m.created_at, f"✓ {t('허락')} {title}  ({_grant_note(m, now)})", "ok", m.id))
         if m.done_at is not None:
             out.append((m.done_at, f"■ {t('끝남')} {title}", "muted", m.id))
@@ -1213,15 +1213,9 @@ def _memo_unit(m, root: str) -> str:
     return (m.unit or "-").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
 
 
-def _memo_title(m) -> str:
-    """목록에 보이는 메모 제목: 본문 첫 줄, 줄이 더 있으면 뒤에 '(+N줄)' (Enter 로 열면 전체)."""
-    first = m.body.splitlines()[0] if m.body else ""
-    return f"{first}  ({more})" if (more := memo.more_lines(m)) else first
-
-
 def memo_lines(memos, now: float) -> list:
     """상세 화면의 메모 줄. Enter 로 메모 상세, x 로 끝냄."""
-    return [Item(f"  {'✓' if m.done_at else '·'} #{m.id} {report.ago(m.created_at, now)}  {_memo_title(m)}",
+    return [Item(f"  {'✓' if m.done_at else '·'} #{m.id} {report.ago(m.created_at, now)}  {memo.summary(m.body)}",
                  "memo", str(m.id)) for m in memos]
 
 
@@ -1504,7 +1498,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
             lines.append(Item(t("남긴 세션   {sid}  (Enter 로 열기)", sid=m.author), "open_session", m.author))
         else:
             lines.append(t("남긴 곳     직접 (top 또는 터미널)"))
-        lines += ["", heading(t("내용"))] + memo.body_lines(m, cols=cols)
+        lines += ["", heading(memo.t("제목")), *memo.body_lines(m, cols=cols, stop=1)]
+        if body := memo.body_lines(m, cols=cols, skip=1):
+            lines += ["", heading(memo.t("본문")), *body]
         return t("메모 #{ref}", ref=ref), lines
     return "?", []
 

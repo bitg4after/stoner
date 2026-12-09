@@ -189,7 +189,9 @@ def test_memo_roundtrip(db, monkeypatch):
     assert saved.startswith("메모 남김") and "[DP-1] 배포 후 lag 다시 확인" in saved
     call("memo", body="ADR 링크 고치기", ticket="DP-7")
     listed = call("memos")
-    assert "배포 후 lag" in listed and "대시보드 기준" in listed and "[DP-7]" in listed
+    assert "배포 후 lag 다시 확인  (+1줄)" in listed and "[DP-7]" in listed
+    assert "대시보드 기준" not in listed
+    assert "대시보드 기준" in call("memos", id=1)
     assert "ADR" not in call("memos", ticket="DP-1") and "ADR" in call("memos", query="ADR")
     memo_id = int(saved.split("#")[1].split()[0])
     assert "메모 고침" in call("memo_edit", id=memo_id, body="배포 후 lag·에러율 확인\n대시보드 기준")
