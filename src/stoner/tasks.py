@@ -613,7 +613,8 @@ def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):
 def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True) -> Row:
     task, done_by = _effective_task(conn, record)
     reply = _reply(conn, task) if include_reply else None
-    task.note = _one_line(reply, NOTE_MAX) or None
+    if include_reply:
+        task.note = _one_line(reply, NOTE_MAX) or None
     session = conn.execute(
         "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent, "
         "w.reply_id, w.tool_use_id, s.last_prompt_at FROM agent_session s "
@@ -644,12 +645,12 @@ def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bo
     return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices)
 
 
-def detail(conn: sqlite3.Connection, task_id: int, now: float) -> Row | None:
+def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
     from stoner import tags as tag_mod
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
     if not record:
         return None
-    row = _view_row(conn, record, now, stale_sec(conn))
+    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply)
     row.tags = tag_mod.by_task(conn).get(task_id, [])
     return row
 

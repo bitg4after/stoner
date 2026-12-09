@@ -508,6 +508,17 @@ def add_task(conn, task_id: int, names, now: float, source: str | None) -> None:
         [(task_id, n, source, now) for n in names])
 
 
+def remove_task(conn, task_id: int, names, now: float) -> None:
+    conn.executemany("UPDATE task_tag SET removed_at = ? WHERE task_id = ? AND tag = ?",
+                     [(now, task_id, name) for name in names])
+
+
+def task_tags(conn, task_id: int) -> list[str]:
+    return [name for (name,) in conn.execute(
+        "SELECT tag FROM task_tag WHERE task_id = ? AND removed_at IS NULL ORDER BY tag", (task_id,),
+    )]
+
+
 def task_id_for(conn, ref: str) -> int:
     from stoner import tasks
     task = tasks.get(conn, ref)
@@ -524,8 +535,7 @@ def tag_task(conn, ref: str, tags, now: float, source: str | None, remove: bool 
         require_defined(conn, names)
     with conn:
         if remove:
-            conn.executemany("UPDATE task_tag SET removed_at = ? WHERE task_id = ? AND tag = ?",
-                             [(now, task_id, n) for n in names])
+            remove_task(conn, task_id, names, now)
         else:
             add_task(conn, task_id, names, now, source)
     return task_id, names

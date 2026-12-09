@@ -1,0 +1,132 @@
+"""Explicit dashboard writes against an existing Stoner database."""
+import re
+import sqlite3
+import time
+from contextlib import closing
+
+from stoner import i18n, incident, mailbox, memo, palettes, store, tags, tasks
+
+MEMO_LIMIT = 4000
+MEMO_TITLE_LIMIT = 240
+DISPLAY_SETTINGS = {"lang": ("ko", i18n.LANGS), "report_palette": ("sage", ("random", *palettes.NAMES))}
+
+
+class Rejected(Exception):
+    def __init__(self, status: int, code: str):
+        self.status = status
+        self.code = code
+
+
+def memo_editable(body: str | None, length: int) -> bool:
+    return bool(body and length <= MEMO_LIMIT and body == incident.scrub_credentials(body))
+
+
+def memo_parts(body: str | None) -> tuple[str, str]:
+    title, _, description = (body or "").strip().partition("\n")
+    return title.strip(), description.lstrip("\r\n")
+
+
+def _task(conn, ref: int, payload: dict, now: float) -> int:
+    if payload.keys() != {"version", "tags"} or not isinstance(payload["tags"], list):
+        raise ValueError
+    desired = payload["tags"]
+    if len(desired) > 100 or not all(isinstance(name, str) and len(name) <= 80 for name in desired):
+        raise ValueError
+    if tasks.get(conn, ref) is None:
+        raise Rejected(404, "missingRow")
+    current = tags.task_tags(conn, ref)
+    if payload["version"] != current:
+        raise Rejected(409, "conflict")
+    selected = set(tags.clean_all(desired))
+    added = sorted(selected - set(current))
+    removed = sorted(set(current) - selected)
+    tags.require_defined(conn, added)
+    tags.add_task(conn, ref, added, now, "web")
+    tags.remove_task(conn, ref, removed, now)
+    return ref
+
+
+def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
+    title, description = payload.get("title"), payload.get("body")
+    if not isinstance(title, str) or not isinstance(description, str):
+        raise ValueError
+    title = title.strip()
+    if not title or len(title) > MEMO_TITLE_LIMIT or len(title.splitlines()) != 1:
+        raise ValueError
+    # Existing readers already use the memo's first line as its title.
+    body = title + ("\n\n" + description.strip() if description.strip() else "")
+    if len(body) > MEMO_LIMIT:
+        raise ValueError
+    if ref is None:
+        if payload.keys() != {"title", "body"}:
+            raise ValueError
+        return memo.add(conn, body, now, kind="note", notify=False)
+    if payload.keys() != {"title", "body", "version"}:
+        raise ValueError
+    current = memo.get(conn, ref)
+    if current is None:
+        raise Rejected(404, "missingRow")
+    if current.kind == "approved" or not memo_editable(current.body, len(current.body)) or conn.execute(
+        "SELECT 1 FROM inbound WHERE memo_id = ? LIMIT 1", (ref,),
+    ).fetchone():
+        raise Rejected(403, "protected")
+    if payload["version"] != max(current.created_at, current.changed_at or 0):
+        raise Rejected(409, "conflict")
+    return memo.edit(conn, ref, body, now=now, notify=False).id
+
+
+def _message(conn, payload: dict, now: float) -> str:
+    if payload.keys() != {"to", "subject", "body"}:
+        raise ValueError
+    recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
+    if not all(isinstance(value, str) for value in (recipient, subject, body)):
+        raise ValueError
+    if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or len(recipient) > 128:
+        raise ValueError
+    if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (recipient,)).fetchone():
+        raise Rejected(404, "missingRow")
+    return mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=recipient,
+                        subject=subject.strip() or None, body=body.strip(), now=now)
+
+
+def _setting(conn, payload: dict) -> str:
+    if payload.keys() != {"key", "value", "version"}:
+        raise ValueError
+    key, value = payload["key"], payload["value"]
+    if not isinstance(key, str) or key not in DISPLAY_SETTINGS:
+        raise ValueError
+    default, choices = DISPLAY_SETTINGS[key]
+    if value not in choices:
+        raise ValueError
+    if payload["version"] != store.get_setting(conn, key, default):
+        raise Rejected(409, "conflict")
+    store.set_setting(conn, key, value)
+    return "language" if key == "lang" else "palette"
+
+
+def save(path: str, payload: object) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18}))?", path)
+    if not match:
+        raise Rejected(404, "missingRow")
+    view, row_id = match.groups()
+    if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id):
+        raise Rejected(404, "missingRow")
+    ref = int(row_id) if row_id else None
+    db = store.db_path().absolute()
+    store.refuse_real_db_in_tests(db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+            raise Rejected(503, "schema")
+        now = time.time()
+        if view == "tasks":
+            saved = _task(conn, ref, payload, now)
+        elif view == "memos":
+            saved = _memo(conn, ref, payload, now)
+        elif view == "messages":
+            saved = _message(conn, payload, now)
+        else:
+            saved = _setting(conn, payload)
+    return {"id": str(saved)}

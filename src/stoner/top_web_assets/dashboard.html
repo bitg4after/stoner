@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="@LANG@" data-interval="@INTERVAL@">
+<html lang="@LANG@" data-interval="@INTERVAL@" data-writable="@WRITE@">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,7 +9,10 @@
 </head>
 <body>
   <header class="shell">
-    <div class="brand">stoner <span>top</span></div>
+    <div class="brand">
+      <button id="stone" type="button" aria-label="돌멩이 터뜨리기">@STONE@</button>
+      <span class="wordmark">stoner <span>top</span></span>
+    </div>
     <p id="status" role="status">연결 중…</p>
     <time id="updated"></time>
   </header>
@@ -18,13 +21,17 @@
     <main>
       <header class="section-head">
         <h1 id="heading">할 일</h1>
-        <div class="controls">
+        <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
+          <select id="audience" aria-label="대상" hidden></select>
           <select id="filter" aria-label="필터" hidden></select>
+          <button id="new-item" type="button" hidden></button>
         </div>
       </header>
-      <div class="results">
+      <div id="task-states" role="group" aria-label="할 일 상태" hidden></div>
+      <div id="results" class="results">
         <section id="list" aria-labelledby="heading">
+          <p id="count" hidden></p>
           <div class="table-wrap">
             <table>
               <thead id="headers"></thead>
@@ -38,11 +45,25 @@
             <h2 id="detail-title"></h2>
             <button id="close" type="button" aria-label="상세 닫기">×</button>
           </header>
+          <nav id="references" aria-label="관련 링크" hidden></nav>
+          <button id="edit-item" type="button" hidden></button>
           <dl id="facts"></dl>
           <div id="links"></div>
         </aside>
       </div>
+      <section id="report" aria-labelledby="heading" hidden></section>
     </main>
   </div>
+  <dialog id="editor" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <h2 id="edit-title"></h2>
+      <div id="edit-fields"></div>
+      <p id="edit-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-edit" type="button">취소</button>
+        <button id="save-edit" type="submit">저장</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

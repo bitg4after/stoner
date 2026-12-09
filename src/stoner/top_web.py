@@ -1,15 +1,17 @@
-"""Loopback server for the read-only stoner top dashboard."""
+"""Loopback server for the stoner top dashboard."""
+import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from stoner import agents, i18n, palettes, store, top_web_data
+from stoner import agents, digest, i18n, palettes, store, top_web_data, top_web_write
 
 t = i18n.translator({
     "웹 열기: {url}": "Open dashboard: {url}",
@@ -33,15 +35,19 @@ class Unavailable(Exception):
     pass
 
 
-def _authorizer(action, table, column, _db, _source):
-    if action == sqlite3.SQLITE_READ and (table, column) in {("inbound", "text"), ("message", "body")}:
-        return sqlite3.SQLITE_DENY
+def _authorizer(action, table, column, _db, source):
+    if action == sqlite3.SQLITE_READ:
+        if (table, column) == ("inbound", "text"):
+            return sqlite3.SQLITE_DENY
+        if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
+            return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
 
 
 class Dashboard:
-    def __init__(self, root: str | None, interval: int):
+    def __init__(self, root: str | None, interval: int, writable: bool = False):
         self.root = root
+        self.writable = writable
         self.refresh_after = max(15, interval)
         self.conn = None
         self.identity = None
@@ -65,6 +71,7 @@ class Dashboard:
         if identity != self.identity:
             self.close()
             self.conn = store.connect_readonly(timeout=0.2)
+            top_web_data.install_prompt_link_projection(self.conn)
             self.conn.execute("PRAGMA query_only=ON")
             self.conn.set_authorizer(_authorizer)
             self.identity = identity
@@ -86,7 +93,7 @@ class Dashboard:
             conn.execute("BEGIN")
             try:
                 root = self.root or os.environ.get("STONER_ROOT") or store.get_setting(conn, "root", "") or str(store.default_root())
-                views = top_web_data.views(conn, view, time.time(), str(Path(root).expanduser()), processes)
+                views = top_web_data.views(conn, view, time.time(), str(Path(root).expanduser()), processes, writable=self.writable)
             finally:
                 conn.rollback()
             self.revision += 1
@@ -98,12 +105,25 @@ class Dashboard:
         return None if data["revision"] == since else data
 
 
-def _assets(interval: int, lang: str):
+    def linked(self, view: str, ref: str):
+        conn = self._connection()
+        conn.execute("BEGIN")
+        try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+                raise Unavailable("schema")
+            return top_web_data.linked_row(conn, view, ref, time.time(), self.writable)
+        finally:
+            conn.rollback()
+
+
+def _assets(interval: int, lang: str, writable: bool):
     css = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
     for name, _, dark, colors in palettes.PALETTES:
         variables = ";".join(f"--{key}:{color}" for key, color in zip(palettes.KEYS, colors.split()))
         css += f'\nhtml[data-palette="{palettes.slug(name)}"]{{{variables};color-scheme:{"dark" if dark else "light"}}}'
     html = (ASSETS / "dashboard.html").read_text(encoding="utf-8")
+    logo = digest.LOGO.replace('aria-label="stoner" role="img"', 'aria-hidden="true"')
+    html = html.replace("@STONE@", logo).replace("@WRITE@", str(writable).lower())
     return {
         "/": ("text/html; charset=utf-8", html.replace("@INTERVAL@", str(interval)).replace("@LANG@", lang).encode()),
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
@@ -139,12 +159,78 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status, data):
         self._send(status, "application/json; charset=utf-8", json.dumps(data, ensure_ascii=False).encode())
 
+    def _has_token(self):
+        tokens = self.headers.get_all("X-Stoner-Token") or []
+        return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
+
+    def do_POST(self):
+        server = self.server
+        if (self.headers.get_all("Host") != [server.host]
+                or self.headers.get_all("Origin") != [server.origin]
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+            self._json(403, {"error": "origin"})
+            return
+        if not self._has_token():
+            self._json(401, {"error": "auth"})
+            return
+        if not server.dashboard.writable:
+            self._json(405, {"error": "readonly"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json(415, {"error": "invalid"})
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or self.headers.get("Transfer-Encoding"):
+            self._json(400, {"error": "invalid"})
+            return
+        if len(lengths[0]) > 5 or int(lengths[0]) > 32768:
+            self._json(413, {"error": "invalid"})
+            return
+        request_id = self.headers.get("X-Stoner-Request")
+        if request_id and not re.fullmatch(r"[a-f0-9-]{36}", request_id):
+            self._json(400, {"error": "invalid"})
+            return
+        try:
+            body = self.rfile.read(int(lengths[0]))
+            fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
+            previous = server.saved_writes.get(request_id)
+            if previous is not None:
+                saved_fingerprint, result = previous
+                if fingerprint != saved_fingerprint:
+                    self._json(409, {"error": "conflict"})
+                else:
+                    self._json(200, result)
+                return
+            result = top_web_write.save(self.path, json.loads(body))
+        except (ValueError, OverflowError, RecursionError):
+            self._json(400, {"error": "invalid"})
+        except top_web_write.Rejected as exc:
+            self._json(exc.status, {"error": exc.code})
+        except sqlite3.Error as exc:
+            cause = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if cause in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM):
+                self._json(403, {"error": "writeDenied"})
+            elif cause in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                self._json(503, {"error": "writeBusy"})
+            else:
+                self._json(503, {"error": "saveFailed"})
+        except PermissionError:
+            self._json(403, {"error": "writeDenied"})
+        except OSError:
+            self._json(503, {"error": "saveFailed"})
+        else:
+            if request_id:
+                server.saved_writes[request_id] = (fingerprint, result)
+                if len(server.saved_writes) > 100:
+                    server.saved_writes.pop(next(iter(server.saved_writes)))
+            server.dashboard.cache.clear()
+            self._json(200, result)
+
     def do_GET(self):
         server = self.server
         origins = self.headers.get_all("Origin")
         if (self.headers.get_all("Host") != [server.host]
-                or (origins is not None and origins != [server.origin])
-                or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+                or (origins is not None and origins != [server.origin])):
             self._send(403)
             return
         try:
@@ -155,16 +241,46 @@ class Handler(BaseHTTPRequestHandler):
         if url.netloc or url.scheme or url.fragment:
             self._send(400)
             return
+        # A link from another site may open the public shell. The API still requires a same-origin request and a token.
+        if self.headers.get("Sec-Fetch-Site") == "cross-site" and not (
+            url.path == "/" and self.headers.get("Sec-Fetch-Mode") == "navigate"
+        ):
+            self._send(403)
+            return
         if url.path in server.assets:
             self._send(200, *server.assets[url.path])
             return
         view = url.path.removeprefix("/api/")
-        if not url.path.startswith("/api/") or view not in top_web_data.VIEWS:
+        linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
+        if not linked and url.path != "/api/recipients" and (not url.path.startswith("/api/") or view not in top_web_data.VIEWS):
             self._send(404)
             return
-        tokens = self.headers.get_all("X-Stoner-Token") or []
-        if len(tokens) != 1 or not tokens[0].isascii() or not secrets.compare_digest(tokens[0], server.token):
+        if not self._has_token():
             self._send(401)
+            return
+        if url.path == "/api/recipients":
+            if not server.dashboard.writable:
+                self._send(405)
+                return
+            try:
+                rows = top_web_data.recipients(server.dashboard._connection(), agents.live_sessions())
+            except (Unavailable, sqlite3.Error, OSError):
+                self._json(503, {"error": "unavailable"})
+            else:
+                self._json(200, {"rows": rows})
+            return
+        if linked:
+            try:
+                row = server.dashboard.linked(linked[1], unquote(linked[2]))
+            except Unavailable as exc:
+                self._json(503, {"error": str(exc)})
+            except (sqlite3.Error, OSError):
+                self._json(503, {"error": "unavailable"})
+            else:
+                if row is None:
+                    self._send(404)
+                else:
+                    self._json(200, row)
             return
         try:
             since = parse_qs(url.query, max_num_fields=1).get("since", [""])[0]
@@ -185,10 +301,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(HTTPServer):
-    def __init__(self, root: str | None, interval: int, lang: str = "ko"):
-        self.assets = _assets(interval, lang)
-        self.dashboard = Dashboard(root, interval)
+    def __init__(self, root: str | None, interval: int, lang: str = "ko", *, writable: bool = False):
+        self.assets = _assets(interval, lang, writable)
+        self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
+        self.saved_writes = {}
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -203,9 +320,9 @@ class Server(HTTPServer):
         self.dashboard.close()
 
 
-def run(root: str | None, interval: int) -> None:
+def run(root: str | None, interval: int, *, writable: bool = False) -> None:
     try:
-        with Server(root, interval, i18n.lang()) as server:
+        with Server(root, interval, i18n.lang(), writable=writable) as server:
             print(t("웹 열기: {url}", url=f"{server.origin}/#{server.token}"), flush=True)
             print(t("종료: Ctrl-C"), flush=True)
             server.serve_forever()
