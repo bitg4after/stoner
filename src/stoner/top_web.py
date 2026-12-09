@@ -177,7 +177,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if not server.dashboard.writable:
+        weekly_publish = self.path == "/api/report/weekly/publish"
+        if not weekly_publish and not server.dashboard.writable:
             self._json(405, {"error": "readonly"})
             return
         if self.headers.get_content_type() != "application/json":
@@ -206,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, result)
                 return
             payload = json.loads(body)
-            if self.path == "/api/report/weekly/publish":
+            if weekly_publish:
                 result = server.weekly_report.start(payload)
             else:
                 result = top_web_write.save(self.path, payload)
