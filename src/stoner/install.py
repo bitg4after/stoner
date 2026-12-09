@@ -206,6 +206,30 @@ def listen_plist(channel: str) -> tuple[Path, dict]:
     return listen_plist_path(), data
 
 
+BOOTSTRAP_RETRIES = 5
+BOOTSTRAP_RETRY_SEC = 1.0
+
+
+def _loaded(domain: str, label: str) -> bool:
+    return subprocess.run(["launchctl", "print", f"{domain}/{label}"], capture_output=True).returncode == 0
+
+
+def bootstrap_agent(domain: str, label: str, plist: Path) -> subprocess.CompletedProcess:
+    """launchctl bootstrap, 바로 앞 bootout 의 정리가 덜 끝나 나는 실패(5: Input/output error)는 잠깐 뒤 다시 함.
+    끝까지 실패해도 서비스가 이미 올라와 있으면 성공으로 봄 (2026-12-09: install-listen 이 '등록 실패' 를 냈지만
+    listen 은 떠 있었음 → 사용자가 실패로 알고 다시 손댐)."""
+    import time
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    for _ in range(BOOTSTRAP_RETRIES):
+        if r.returncode == 0:
+            return r
+        time.sleep(BOOTSTRAP_RETRY_SEC)
+        if _loaded(domain, label):
+            return subprocess.CompletedProcess(r.args, 0, r.stdout, "")
+        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    return r
+
+
 def listen_plist_path() -> Path:
     return LAUNCH_AGENTS / f"{LISTEN_LABEL}.plist"
 
@@ -383,7 +407,7 @@ def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = Tr
     _private_log(data["StandardOutPath"])
     subprocess.run(["launchctl", "bootout", f"{domain}/{LISTEN_LABEL}"], capture_output=True)  # 재설치 대비
     plist.write_bytes(plistlib.dumps(data))
-    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    r = bootstrap_agent(domain, LISTEN_LABEL, plist)
     print(t("설치: {plist} (stoner listen {channel} 상시 실행)", plist=plist, channel=channel) if r.returncode == 0
           else t("등록 실패: {err}", err=r.stderr.strip()))
 
@@ -437,7 +461,7 @@ def install_watchdog(channel: str, dry_run: bool, uninstall: bool) -> None:
     _private_log(data["StandardOutPath"])
     subprocess.run(["launchctl", "bootout", f"{domain}/{WATCHDOG_LABEL}"], capture_output=True)  # 재설치 대비
     plist.write_bytes(plistlib.dumps(data))
-    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    r = bootstrap_agent(domain, WATCHDOG_LABEL, plist)
     print(t("설치: {plist} ({n}초마다 디스패처 감시, 채널 {channel})", plist=plist, n=WATCHDOG_INTERVAL, channel=channel)
           if r.returncode == 0 else t("등록 실패: {err}", err=r.stderr.strip()))
 

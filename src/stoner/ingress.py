@@ -114,6 +114,8 @@ _EN = {
     "DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}": "database locked → storing the {n} received item(s) again in {sec}s: {err}",
     "회신 기록 실패(DB 잠김): {ext} {err}": "could not record the reply (database locked): {ext} {err}",
     "관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)": "manage thread stopped → listen exits (launchd restarts it)",
+    "설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)":
+        "installed code changed ({old} → {new}) → listen exits (launchd restarts it on the new code)",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
     "받음: {channel} {ext} → {status} {ref}": "received: {channel} {ext} → {status} {ref}",
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
@@ -2016,6 +2018,41 @@ def _exit_if_manage_dead(alive) -> None:
         raise SystemExit(1)
 
 
+UPGRADE_CHECK_SEC = 60  # 설치본이 바뀌었는지 보는 간격
+
+
+def _launcher() -> str | None:
+    """이 listen 을 띄운 명령(sys.argv[0])이 지금 가리키는 실제 파일. brew upgrade 는 opt 링크를 새 Cellar 로 바꿔서
+    같은 명령이 다른 파일을 가리키게 됨. 링크가 잠깐 없으면(업그레이드 중) None."""
+    try:
+        return str(Path(sys.argv[0]).resolve(strict=True))
+    except (OSError, RuntimeError, IndexError):
+        return None
+
+
+def _upgrade_watch():
+    """launchd(KeepAlive)로 도는 listen 이면 설치본이 바뀐 걸 알아채는 함수를 돌려줌, 아니면 None.
+    손으로 띄운 listen 은 끝나면 다시 뜨지 않으므로 건드리지 않음."""
+    from stoner import install
+    if os.environ.get("XPC_SERVICE_NAME") != install.LISTEN_LABEL:
+        return None
+    start = _launcher()
+    if start is None:
+        return None
+    checked = [time.monotonic()]
+
+    def check() -> None:
+        clock = time.monotonic()
+        if clock - checked[0] < UPGRADE_CHECK_SEC:
+            return
+        checked[0] = clock
+        now = _launcher()
+        if now and now != start:
+            _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
+            raise SystemExit(0)
+    return check
+
+
 def _retry_locked(fn, what: str, limit: float = LOCKED_RETRY_SEC, log=None):
     """잠김(database is locked)이면 기다렸다 다시 함. 다른 프로세스가 쓰기를 오래 쥐어도 listen 이 죽지 않게 (2026-12-06).
     limit 은 새 시도를 시작하는 예산 — 마지막 시도가 그 연결의 busy_timeout 만큼 더 걸릴 수 있음 (LOCKED_RETRY_SEC 참고)."""
@@ -2179,12 +2216,15 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     backoff = 1
     heartbeat_at = None
+    upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
     try:
         worker.start()
         scopes.start()
         exceptions.start()
         while True:
             _exit_if_manage_dead(worker.is_alive)
+            if upgraded:
+                upgraded()
             try:
                 if step(conn, ch, POLL_TIMEOUT, alive=worker.is_alive):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
