@@ -192,3 +192,17 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .suggestion-list strong, .suggestion-list small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .suggestion-list small, .suggestions-empty { color: var(--muted); }
 .suggestions-empty { margin: 0; padding: .45rem .65rem; font-size: .83rem; }
+
+#weekly-open, .weekly-options button {
+  border: 1px solid var(--accent); border-radius: .35rem;
+  background: var(--surface); padding: .42rem .7rem; font-weight: 650;
+}
+#weekly-dialog { width: min(43rem, calc(100% - 2rem)); }
+.weekly-options { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .85rem; margin: .9rem 0; }
+.weekly-options label { display: inline-flex; align-items: center; gap: .4rem; }
+.weekly-options input { min-height: unset; accent-color: var(--accent); }
+#weekly-text {
+  padding: .75rem; max-height: min(24rem, 48vh); overflow: auto; white-space: pre-wrap;
+  border: 1px solid var(--line); border-radius: .35rem; background: var(--sunken);
+}
+#weekly-warning, #weekly-confirmation { color: var(--muted); font-weight: 650; }

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from stoner import agents, digest, i18n, palettes, store, top_web_data, top_web_write
+from stoner import agents, digest, i18n, palettes, store, top_web_data, top_web_report, top_web_write
 
 t = i18n.translator({
     "웹 열기: {url}": "Open dashboard: {url}",
@@ -201,7 +201,14 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(200, result)
                 return
-            result = top_web_write.save(self.path, json.loads(body))
+            payload = json.loads(body)
+            publish = re.fullmatch(r"/api/report/weekly/([A-Za-z0-9_-]{24})/publish", self.path)
+            if self.path == "/api/report/weekly/preview":
+                result = server.weekly_report.preview(payload)
+            elif publish:
+                result = server.weekly_report.publish(publish[1], payload)
+            else:
+                result = top_web_write.save(self.path, payload)
         except (ValueError, OverflowError, RecursionError):
             self._json(400, {"error": "invalid"})
         except top_web_write.Rejected as exc:
@@ -252,11 +259,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         view = url.path.removeprefix("/api/")
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
-        if not linked and url.path != "/api/recipients" and (not url.path.startswith("/api/") or view not in top_web_data.VIEWS):
+        weekly = re.fullmatch(r"/api/report/weekly/([A-Za-z0-9_-]{24})", url.path)
+        if not (linked or weekly or url.path == "/api/recipients"
+                or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
+            return
+        if weekly:
+            if not server.dashboard.writable:
+                self._send(405)
+                return
+            try:
+                self._json(200, server.weekly_report.status(weekly[1]))
+            except top_web_write.Rejected as exc:
+                self._json(exc.status, {"error": exc.code})
             return
         if url.path == "/api/recipients":
             if not server.dashboard.writable:
@@ -306,6 +324,7 @@ class Server(HTTPServer):
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
         self.saved_writes = {}
+        self.weekly_report = top_web_report.WeeklyReport()
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"

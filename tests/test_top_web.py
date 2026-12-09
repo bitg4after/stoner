@@ -493,3 +493,98 @@ def test_readonly_database_error_is_specific_in_write_mode(browser_api, monkeypa
     code, _, body = browser_api("/api/messages", method="POST", same_origin=True, payload={"body": "test"})
     assert code == 403
     assert json.loads(body) == {"error": "writeDenied"}
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_weekly_report_requires_confirmation_and_sends_the_preview_once(browser_api, seeded, monkeypatch):
+    from stoner import digest
+
+    sent = []
+    monkeypatch.setenv("STONER_SLACK_WEBHOOK", "https://example.invalid/slack")
+    monkeypatch.setattr(digest, "post_slack", lambda _conn, _data, text: sent.append(text))
+
+    def post(path, payload, **kwargs):
+        status, _, body = browser_api(path, method="POST", payload=payload, **kwargs)
+        return status, json.loads(body)
+
+    def wait_for(path, pending):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, _, body = browser_api(path)
+            assert status == 200, body
+            result = json.loads(body)
+            if result["state"] != pending:
+                return result
+            time.sleep(0.02)
+        pytest.fail(f"Report still {pending}")
+
+    preview_path = "/api/report/weekly/preview"
+    assert post(preview_path, {"summarize": False}, same_origin=True, token=False)[0] == 401
+    assert post(preview_path, {"summarize": False}, same_origin=True, Host="example.invalid")[0] == 403
+    assert post(preview_path, {"summarize": False}, Origin="https://example.invalid")[0] == 403
+    assert post(preview_path, {"summarize": False})[0] == 403
+    status, draft = post(preview_path, {"summarize": False}, same_origin=True)
+    assert status == 200, draft
+    path = "/api/report/weekly/" + draft["id"]
+    ready = wait_for(path, "generating")
+    assert ready["state"] == "ready", ready
+    assert ready["text"]
+    assert all(value not in ready["text"] for value in (
+        "PRIVATE_APPROVAL", "PRIVATE_CHANNEL_MEMO", "PRIVATE_MESSAGE", "PRIVATE_INBOUND", "PRIVATE_REPLY",
+    ))
+    assert "abc_credential_that_must_be_masked" not in ready["text"]
+    assert not sent
+    for payload in ({}, {"confirm": False}, {"confirm": 1}):
+        assert post(path + "/publish", payload, same_origin=True)[0] == 400
+    assert post(path + "/publish", {"confirm": True}, same_origin=True, token=False)[0] == 401
+    assert post(path + "/publish", {"confirm": True}, same_origin=True, Host="example.invalid")[0] == 403
+    assert not sent
+    for _ in range(2):
+        assert post(path + "/publish", {"confirm": True}, same_origin=True)[0] == 200
+    assert wait_for(path, "sending")["state"] == "published"
+    assert sent == [ready["text"]]
+
+    def fail(_conn, _data, _text):
+        raise SystemExit("PRIVATE_WEBHOOK")
+
+    monkeypatch.setattr(digest, "post_slack", fail)
+    status, draft = post(preview_path, {"summarize": False}, same_origin=True)
+    assert status == 200, draft
+    path = "/api/report/weekly/" + draft["id"]
+    assert wait_for(path, "generating")["state"] == "ready"
+    assert post(path + "/publish", {"confirm": True}, same_origin=True)[0] == 200
+    failed = wait_for(path, "sending")
+    assert failed["state"] == "failed"
+    assert failed["error"] == "reportSlackFailed"
+
+
+def test_weekly_report_preview_is_readonly_without_opt_in(browser_api, seeded):
+    status, _, _ = browser_api("/api/report/weekly/preview", method="POST",
+                               payload={"summarize": False}, same_origin=True)
+    assert status == 405
+
+
+def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
+    from stoner import top_web_report, worklog
+
+    conn, _ = seeded
+    monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    store.init_approvals(conn)
+    with conn:
+        store.set_setting(conn, "summarizer", "fake-summary")
+    with pytest.raises(top_web_report.Rejected) as exc:
+        top_web_report._build(True)
+    assert exc.value.code == "reportSummaryUnapproved"
+
+    with conn:
+        store.approve_setting(conn, "summarizer")
+    called = []
+
+    def summarize(data, command):
+        called.append((data["kind"], command))
+        return False
+
+    monkeypatch.setattr(worklog, "summarize", summarize)
+    text, warning = top_web_report._build(True)
+    assert (text, warning) == (top_web_report._build(False)[0], "reportSummaryFailed")
+    assert called == [("weekly", "fake-summary")]

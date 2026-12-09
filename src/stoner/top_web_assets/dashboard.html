@@ -21,6 +21,7 @@
     <main>
       <header class="section-head">
         <h1 id="heading">할 일</h1>
+        <button id="weekly-open" type="button" hidden></button>
         <div id="controls" class="controls">
           <input type="search" id="search" aria-label="검색" placeholder="검색">
           <select id="audience" aria-label="대상" hidden></select>
@@ -64,6 +65,21 @@
         <button id="save-edit" type="submit">저장</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="weekly-dialog" aria-labelledby="weekly-title">
+    <h2 id="weekly-title"></h2>
+    <div class="weekly-options">
+      <label><input id="weekly-summary" type="checkbox"><span id="weekly-summary-label"></span></label>
+      <button id="weekly-generate" type="button"></button>
+    </div>
+    <p id="weekly-status" role="status" hidden></p>
+    <p id="weekly-warning" hidden></p>
+    <pre id="weekly-text" tabindex="0" hidden></pre>
+    <p id="weekly-confirmation" hidden></p>
+    <div class="dialog-actions">
+      <button id="weekly-close" type="button"></button>
+      <button id="weekly-publish" type="button" hidden></button>
+    </div>
   </dialog>
 </body>
 </html>

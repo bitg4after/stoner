@@ -29,7 +29,17 @@ const labels = {
     writeBusy: "DB를 다른 작업에서 사용 중. 잠시 후 다시 시도해 주세요.",
     saveFailed: "저장하지 못함. 입력 내용은 그대로 유지됨.",
     readonly: "읽기 전용 화면임. 쓰기 모드에서 다시 시도해 주세요.",
-    origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요."
+    origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
+    weeklyOpen: "주간 리포트 발행", weeklySummary: "요약 포함", weeklyGenerate: "미리보기 만들기", weeklyPublish: "Slack 발행",
+    weeklyConfirm: "발행 확인", weeklyConfirmText: "위 내용을 설정된 Slack 채널에 보낼까요?",
+    weeklyGenerating: "주간 리포트 생성 중…", weeklyReady: "발행할 내용을 확인해 주세요.",
+    weeklySending: "Slack 발행 중…", weeklyPublished: "Slack에 발행됨.",
+    reportSummaryFailed: "요약 생성에 실패해 요약 없이 미리보기를 만들었음.",
+    reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
+    reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportNoWebhook: "설정된 Slack 웹훅이 없음.",
+    reportSlackFailed: "Slack 발행에 실패함.", reportGenerateFailed: "주간 리포트 생성에 실패함.",
+    reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음.",
+    reportMissing: "미리보기를 찾을 수 없음. 다시 만들어 주세요.", reportNotReady: "미리보기를 먼저 만들어 주세요."
   },
   en: {
     views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
@@ -59,7 +69,17 @@ const labels = {
     writeBusy: "The database is busy. Try again in a moment.",
     saveFailed: "Could not save. Your input is still here.",
     readonly: "This dashboard is read-only. Reopen it in write mode.",
-    origin: "Reopen the dashboard at its current server address and try again."
+    origin: "Reopen the dashboard at its current server address and try again.",
+    weeklyOpen: "Publish weekly report", weeklySummary: "Include summary", weeklyGenerate: "Generate preview", weeklyPublish: "Publish to Slack",
+    weeklyConfirm: "Confirm publish", weeklyConfirmText: "Send the text above to the configured Slack channel?",
+    weeklyGenerating: "Generating weekly report…", weeklyReady: "Review the text before publishing.",
+    weeklySending: "Publishing to Slack…", weeklyPublished: "Published to Slack.",
+    reportSummaryFailed: "Summary generation failed. The preview is available without a summary.",
+    reportSummaryUnapproved: "Approve the summary command in the terminal first.",
+    reportNoSummaryCommand: "No summary command is configured.", reportNoWebhook: "No Slack webhook is configured.",
+    reportSlackFailed: "Could not publish to Slack.", reportGenerateFailed: "Could not generate the weekly report.",
+    reportBusy: "A report is already in progress.", reportDisabled: "Reports are disabled.",
+    reportMissing: "The preview is unavailable. Generate a new preview.", reportNotReady: "Generate the preview first."
   }
 };
 const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
@@ -68,7 +88,9 @@ const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references", "new-item", "edit-item", "editor",
-  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit"].map(id => [id, element(id)]));
+  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-open", "weekly-dialog", "weekly-title",
+  "weekly-summary", "weekly-summary-label", "weekly-generate", "weekly-status", "weekly-warning", "weekly-text",
+  "weekly-confirmation", "weekly-close", "weekly-publish"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -369,6 +391,8 @@ function render() {
   ui["new-item"].hidden = !writable || !["memos", "messages"].includes(active);
   ui["new-item"].textContent = active === "memos" ? words().newMemo : words().compose;
   const isReport = active === "report";
+  ui["weekly-open"].hidden = !writable || !isReport;
+  ui["weekly-open"].textContent = words().weeklyOpen;
   ui.results.hidden = isReport;
   ui.controls.hidden = isReport || active === "settings";
   ui.report.hidden = !isReport;
@@ -805,6 +829,100 @@ ui["edit-form"].addEventListener("submit", async event => {
   }
 });
 
+let weeklyDraft;
+let weeklyTimer;
+let confirmingWeekly = false;
+let changingWeekly = false;
+
+function showWeekly() {
+  const draft = weeklyDraft;
+  const states = {generating: "weeklyGenerating", ready: "weeklyReady",
+    sending: "weeklySending", published: "weeklyPublished"};
+  const pending = changingWeekly || ["generating", "sending"].includes(draft?.state);
+  const status = draft?.error || states[draft?.state];
+  ui["weekly-title"].textContent = words().weeklyOpen;
+  ui["weekly-summary-label"].textContent = words().weeklySummary;
+  ui["weekly-generate"].textContent = words().weeklyGenerate;
+  ui["weekly-generate"].disabled = pending;
+  ui["weekly-summary"].disabled = pending;
+  ui["weekly-status"].textContent = status ? words()[status] || words().unavailable : "";
+  ui["weekly-status"].hidden = !status;
+  ui["weekly-warning"].textContent = draft?.warning ? words()[draft.warning] : "";
+  ui["weekly-warning"].hidden = !draft?.warning;
+  ui["weekly-text"].textContent = draft?.text || "";
+  ui["weekly-text"].hidden = !draft?.text;
+  ui["weekly-confirmation"].textContent = words().weeklyConfirmText;
+  ui["weekly-confirmation"].hidden = !confirmingWeekly;
+  ui["weekly-publish"].textContent = confirmingWeekly ? words().weeklyConfirm : words().weeklyPublish;
+  ui["weekly-publish"].hidden = draft?.state !== "ready";
+  ui["weekly-publish"].disabled = pending;
+  ui["weekly-close"].textContent = words().close;
+}
+
+function pollWeeklySoon() {
+  clearTimeout(weeklyTimer);
+  if (ui["weekly-dialog"].open && ["generating", "sending"].includes(weeklyDraft?.state)) {
+    weeklyTimer = setTimeout(refreshWeekly, 850);
+  }
+}
+
+async function refreshWeekly() {
+  const previous = weeklyDraft;
+  if (!previous?.id || changingWeekly) return;
+  try {
+    const response = await fetch(`/api/report/weekly/${previous.id}`, {headers: {"X-Stoner-Token": token}, cache: "no-store"});
+    const result = await response.json();
+    if (previous !== weeklyDraft) return;
+    weeklyDraft = response.ok ? result : {...weeklyDraft, state: "failed", error: result.error || "unavailable"};
+  } catch {
+    if (previous !== weeklyDraft) return;
+    weeklyDraft = {...weeklyDraft, state: "failed", error: "offline"};
+  }
+  showWeekly();
+  pollWeeklySoon();
+}
+
+async function changeWeekly(path, payload, state) {
+  if (changingWeekly) return;
+  changingWeekly = true;
+  const existing = weeklyDraft;
+  weeklyDraft = {...existing, state, error: null};
+  showWeekly();
+  try {
+    const {ok, result} = await postWrite(path, payload, crypto.randomUUID());
+    weeklyDraft = ok ? result : {...existing, state: "failed", error: result.error || "unavailable"};
+  } catch {
+    weeklyDraft = {...existing, state: "failed", error: "offline"};
+  } finally {
+    changingWeekly = false;
+    showWeekly();
+    pollWeeklySoon();
+  }
+}
+
+ui["weekly-open"].addEventListener("click", () => {
+  confirmingWeekly = false;
+  showWeekly();
+  ui["weekly-dialog"].showModal();
+  if (weeklyDraft?.id) refreshWeekly();
+});
+ui["weekly-close"].addEventListener("click", () => ui["weekly-dialog"].close());
+ui["weekly-dialog"].addEventListener("close", () => clearTimeout(weeklyTimer));
+ui["weekly-generate"].addEventListener("click", () => {
+  confirmingWeekly = false;
+  changeWeekly("/api/report/weekly/preview", {summarize: ui["weekly-summary"].checked}, "generating");
+});
+ui["weekly-publish"].addEventListener("click", () => {
+  if (weeklyDraft?.state !== "ready") return;
+  if (!confirmingWeekly) {
+    confirmingWeekly = true;
+    showWeekly();
+    return;
+  }
+  confirmingWeekly = false;
+  changeWeekly(`/api/report/weekly/${weeklyDraft.id}/publish`, {confirm: true}, "sending");
+});
+
 function closeDetail() {
   const id = states[active].selected;
   chooseRow(null);
@@ -812,7 +930,8 @@ function closeDetail() {
 }
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !ui.editor.open && !ui.detail.hidden && event.target !== ui.search) closeDetail();
+  if (event.key === "Escape" && !ui.editor.open && !ui["weekly-dialog"].open
+      && !ui.detail.hidden && event.target !== ui.search) closeDetail();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopPolling();
