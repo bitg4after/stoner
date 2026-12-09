@@ -2177,12 +2177,15 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     from stoner import guard_exception
     guard_exception.restart()  # M4: 이전 listen 의 일회 예외는 없음
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
+    from stoner import workapprove  # 작업 단위 승인: 범위는 이 listen 메모리에만 (serve 가 시작할 때 비움)
+    works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
     backoff = 1
     heartbeat_at = None
     try:
         worker.start()
         scopes.start()
         exceptions.start()
+        works.start()
         while True:
             _exit_if_manage_dead(worker.is_alive)
             try:
