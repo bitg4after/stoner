@@ -331,6 +331,11 @@ def herdr_panes(session_id: str) -> list[str]:
     return list(dict.fromkeys(p for p in panes if p))
 
 
+def herdr_terminal(session_id: str) -> Term | None:
+    panes = herdr_panes(session_id)
+    return Term("herdr", panes[0]) if len(panes) == 1 else None
+
+
 def terminal_of(pid: int | None, session_id: str, pick=None) -> Term | None:
     """세션이 도는 터미널. 프로세스 tty 로 cmux 탭 → herdr pane (herdr 안 세션은 tty 가 herdr pane 것이라
     cmux 탭과 안 맞음) → Orca 터미널 순. herdr 를 Orca 보다 먼저 보는 건 Orca 안에서 띄운 herdr 의 세션이
@@ -544,13 +549,18 @@ class Route(NamedTuple):
 
 
 def wake_route(session_id: str, agent: str, pid, waiter, until, prompted, now: float, herdr,
-               *, queue: bool = True) -> Route:
+               *, queue: bool = True, in_herdr: bool = False) -> Route:
     """push 가 이 세션을 깨울 방식. push 와 explain(M8) 이 같이 부름 — 판정은 여기 한 곳.
-    순서: Claude rewake → 쉬는 Codex(codex queue) → 턴 중 Codex(턴 끝 codex queue) → pid 생존 → tty 기반 cmux → herdr.
+    Claude uses rewake. A recorded Herdr session uses its current pane from the live agent list.
+    Other sessions use the queue or the existing PID and terminal discovery.
     queue=False: codex queue 가 실패해 다음 방식으로 넘어갈 때. herdr: 목록 dict 또는 필요할 때만 부를 함수.
     기록된 cmux_surface 칸은 믿지 않음 (cmux_surface_of 참고)."""
     if agent == "claude":
         return Route("claude-rewake", True)
+    if in_herdr:
+        panes = herdr() if callable(herdr) else herdr
+        available = bool((panes.get(session_id) or {}).get("pane_id"))
+        return Route("herdr-prompt" if available else None, available)
     if (queue and codex_waiting(agent, waiter, until, now)) or codex_busy(agent, waiter, until, prompted, now):
         # 쉬는 Codex: pid 는 대화들이 같이 쓰는 데몬이라 살아 있는지·어느 터미널인지 안 봄
         return Route("codex-queue", True)
@@ -564,9 +574,9 @@ def wake_route(session_id: str, agent: str, pid, waiter, until, prompted, now: f
 
 
 def wake_transport(session_id: str, agent: str, pid, waiter, until, prompted, now: float,
-                   herdr: dict[str, dict]) -> str | None:
+                   herdr: dict[str, dict], *, in_herdr: bool = False) -> str | None:
     """wake_route 의 방식 이름만 (전송 없음)."""
-    return wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr).transport
+    return wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr, in_herdr=in_herdr).transport
 
 
 def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
@@ -643,7 +653,8 @@ def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = N
 def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, holder,
                  agents_of) -> list[tuple[str, str]]:
     """push 의 세션별 경로 실행 (codex queue → cmux → herdr)."""
-    from stoner import engine_contract, health
+    from stoner import engine_contract, health, watchdog
+
     targets = []
     results = []
     for sid, agent, pid, waiter, until, cwd, prompted in rows:
@@ -655,12 +666,16 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
         if not pending:
             continue
         agents_of[sid] = agent
-        route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list)
-        if route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now):
-            from stoner import watchdog
+        in_herdr = store.session_in_herdr(conn, sid)
+        route = wake_route(sid, agent, pid, waiter, until, prompted, now, herdr_list, in_herdr=in_herdr)
+        idle_queue = route.transport == "codex-queue" and not codex_busy(agent, waiter, until, prompted, now)
+        if in_herdr or idle_queue:
             if watchdog.codex_cmux_write_pending(conn, sid, (m.id for m in pending)):
                 results.append((sid, t("전달 확인 대기 → 다음 차례에 맞춰 봄")))
                 continue
+        if in_herdr and not watchdog.terminal_on(conn):
+            continue
+        if idle_queue:
             # Queue acceptance does not start a turn in every interactive Codex tab.
             # Leave direct mail pending so the listener's watchdog can wake that tab.
             if ("codex-queue" not in contract
@@ -733,7 +748,7 @@ def _push_routes(conn, rows, now, herdr_list, contract, through, next_route, hol
         if not info:
             results.append((sid, t("herdr 밖 세션 → 대기")))
             continue
-        if info.get("agent_status") != "idle":
+        if info.get("agent_status") not in ("idle", "done"):
             results.append((sid, t("{status} 상태 → 대기", status=info.get("agent_status"))))
             continue
         via = "legacy"

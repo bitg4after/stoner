@@ -157,6 +157,17 @@ def test_herdr_answered_tab_goes_to_lane_workspace(conn, monkeypatch):
 
 # ---------- 감시기 회차 ----------
 
+def test_resumed_herdr_worker_is_not_owned_by_old_cmux_tty(conn, monkeypatch):
+    surface = {"id": "old-surface", "tty": "ttys001"}
+    tree = [{"panes": [{"surfaces": [surface]}]}]
+    monkeypatch.setattr(lanes, "run", lambda *args, **kwargs: "7 ttys001")
+    assert lanes.surface_sessions(conn, tree, {SID: 7}) == {"old-surface": SID}
+
+    with conn:
+        store.set_terminal_env(conn, SID, ["cmux", "herdr"], None)
+    assert lanes.surface_sessions(conn, tree, {SID: 7}) == {}
+
+
 def test_reconcile_renames_legacy_pins_and_moves(conn, monkeypatch):
     fake = FakeCmux({"W": ("stoner-work", [{"id": "S0"}, {"id": "S1", "title": "레인 작업"}])})
     use_cmux(monkeypatch, fake)

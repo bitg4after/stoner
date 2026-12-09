@@ -64,6 +64,20 @@ def test_finished_idle_work_session_tab_is_closed(env):
     assert ok and env["closed"] == ["surf-7"] and f"claude --resume {WORK}" in text
 
 
+def test_close_resumed_worker_targets_herdr_and_requires_pane(env, monkeypatch):
+    conn = env["conn"]
+    _, live = work(conn)
+    with conn:
+        store.set_terminal_env(conn, WORK, ["herdr"], None)
+
+    assert not tabs.close(conn, WORK, T0 + 5 * MIN, live)[0]
+    assert env["closed"] == []
+
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {WORK: {"pane_id": "w31:p1"}})
+    assert tabs.close(conn, WORK, T0 + 5 * MIN, live)[0]
+    assert env["closed"] == ["w31:p1"]
+
+
 def test_codex_work_session_is_closed_under_its_real_session_id(env, monkeypatch):
     """Codex 는 SessionStart 때 예약 ID 를 실제 세션 ID 로 바꿈 → 띄운 기록도 따라가야 닫을 수 있음. 다시 열기는 codex resume."""
     conn = env["conn"]

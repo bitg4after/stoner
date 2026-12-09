@@ -453,11 +453,17 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if event == "SessionStart" {
-        // store.set_terminal_env: resume 한 세션은 다른 터미널(cmux → Orca 등)에서 열렸을 수 있음 → 지금 값으로 덮어씀
+    let in_herdr = std::env::var("HERDR_ENV").is_ok_and(|v| v == "1");
+    let cmux_surface = if in_herdr {
+        None
+    } else {
+        db::env_nonempty("CMUX_SURFACE_ID")
+    };
+    if event == "SessionStart" || (in_herdr && event != "SessionEnd" && !continued) {
         tx.execute(
-            "UPDATE agent_session SET env_stack = ?, cmux_surface = ? WHERE session_id = ?",
-            params![env_stack(), db::env_nonempty("CMUX_SURFACE_ID"), session_id],
+            "UPDATE agent_session SET env_stack = ?1, cmux_surface = ?2 WHERE session_id = ?3 \
+             AND (env_stack IS NOT ?1 OR cmux_surface IS NOT ?2)",
+            params![env_stack(), cmux_surface, session_id],
         )?;
     }
     tx.execute(
@@ -476,7 +482,7 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             TURN_END_EVENTS.contains(&event),
             now,
             std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").ok(),
-            db::env_nonempty("CMUX_SURFACE_ID"),
+            cmux_surface,
             session_id
         ],
     )?;

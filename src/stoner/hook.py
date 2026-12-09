@@ -295,6 +295,8 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         worked = {r for r in (worktree_root(p) for p in work_paths(payload)) if r} & roots
     with timing.measure("db_open"):
         conn = store.connect()
+    in_herdr = os.environ.get("HERDR_ENV") == "1"
+    cmux_surface = None if in_herdr else os.environ.get("CMUX_SURFACE_ID") or None
     legacy_lineage = None
     if agent == "claude" and event in ("UserPromptSubmit", "Stop"):
         # Probe the OS ancestry before the hook takes its usual write lock.
@@ -320,11 +322,10 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         elif state[2] and event == "UserPromptSubmit":
             # 백그라운드로 옮겨 새 ID 로 이어진 뒤 옛 ID 로는 프롬프트가 안 옴 → 오면 옛 ID 를 다시 열어 쓰는 것
             store.reopen_continued(conn, session_id, agent_pid(agent))
-        if state is not None and event == "SessionStart":
-            # resume 한 세션은 다른 터미널(cmux → Orca 등)에서 열렸을 수 있음 → 옛 터미널 기록을 지금 값으로 바꿈
+        if state is not None and (event == "SessionStart" or (in_herdr and event != "SessionEnd" and not state[2])):
+            # Codex can run a turn hook after resuming even when SessionStart was missed.
             from stoner import agents
-            store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)),
-                                   os.environ.get("CMUX_SURFACE_ID") or None)
+            store.set_terminal_env(conn, session_id, agents.env_stack(dict(os.environ)), cmux_surface)
         claude_reset = agent == "claude" and event == "SessionStart" and payload.get("source") in CLAUDE_RESET_SOURCES
         if agent == "claude" and (event in TURN_END_EVENTS or event == "UserPromptSubmit" or claude_reset):
             request = None
@@ -346,7 +347,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
                                 turn_end=event in TURN_END_EVENTS,
                                 socket_path=os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
                                 # top 의 cmux 이동에 씀 (알림은 adapters.cmux_surface_of)
-                                cmux_surface=os.environ.get("CMUX_SURFACE_ID") or None)
+                                cmux_surface=cmux_surface)
             store.touch_worktrees(conn, session_id, roots, now, worked)
         if legacy_lineage:
             _record_legacy_dispatcher_start(conn, session_id, *legacy_lineage)

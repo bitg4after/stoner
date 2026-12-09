@@ -172,6 +172,30 @@ def test_resumed_session_takes_the_new_terminal(tmp_path, monkeypatch):
     assert conn.execute("SELECT env_stack, cmux_surface FROM agent_session").fetchone() == ("orca", None)
 
 
+def test_codex_resumed_in_herdr_refreshes_location_without_session_start(tmp_path, monkeypatch):
+    from stoner import agents, mcp_server
+
+    monkeypatch.setattr(hook, "agent_pid", lambda agent: None)
+    monkeypatch.delenv("HERDR_ENV", raising=False)
+    monkeypatch.delenv("GHOSTTY_SURFACE_ID", raising=False)
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.setenv("CMUX_WORKSPACE_ID", "old-workspace")
+    monkeypatch.setenv("CMUX_SURFACE_ID", "old-surface")
+    payload = {"session_id": "thread", "cwd": str(tmp_path)}
+    hook.handle("codex", {**payload, "hook_event_name": "SessionStart"}, 100.0)
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"thread": 7}, {"codex"}))
+
+    monkeypatch.delenv("CMUX_WORKSPACE_ID")
+    monkeypatch.delenv("CMUX_SURFACE_ID")
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_PANE_ID", "w31:p1")
+    hook.handle("codex", {**payload, "hook_event_name": "Stop"}, 200.0)
+
+    with store.connect() as conn:
+        assert conn.execute("SELECT env_stack, cmux_surface FROM agent_session").fetchone() == ("herdr", None)
+        assert "(herdr)" in mcp_server._who(conn, 201.0)
+
+
 def test_unknown_pid_is_retried_only_on_prompts(tmp_path, monkeypatch):
     """에이전트 프로세스를 못 찾은 세션도 도구 호출마다 ps 로 다시 찾지 않음 (hook 이 가장 자주 도는 경로)."""
     monkeypatch.setenv("STONER_DB", str(tmp_path / "db.sqlite"))

@@ -370,6 +370,7 @@ def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, s
     by_pid = defaultdict(set)
     for sid, pid in ids.items():
         by_pid[pid].add(sid)
+    in_herdr = {sid for sid in ids if store.session_in_herdr(conn, sid)}
     out = run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in by_pid)], timeout=5) if by_pid else ""
     by_tty = defaultdict(set)
     for line in (out or "").splitlines():
@@ -380,11 +381,13 @@ def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, s
     tty_owners = set().union(*owners.values())
     bare = {s["id"] for s in surfaces if s.get("id") and not s.get("tty")}
     for sid, pid in ids.items():
+        if sid in in_herdr:
+            continue
         row = conn.execute("SELECT cmux_surface FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
         surface = row[0] if row else None
         if surface in bare and sid not in tty_owners and adapters._process_env(pid).get("CMUX_SURFACE_ID") == surface:
             owners.setdefault(surface, set()).update(by_pid[pid])
-    return {surface: next(iter(sids)) for surface, sids in owners.items() if len(sids) == 1}
+    return {surface: next(iter(sids)) for surface, sids in owners.items() if len(sids) == 1 and not sids & in_herdr}
 
 
 def _busy(surface: str):
@@ -522,8 +525,9 @@ def _other(conn, sid: str, pid: int, now: float, moved: list) -> None:
     """cmux 밖 세션: herdr 는 workspace 로 옮기고, Orca·tty 는 옮길 수 없어 이름 앞 표시만 (▶ 진행 중 · ✓/✗ 완료)."""
     if waittab.waiting(conn, sid):
         return  # 이름 표시는 waittab 이 맡음
-    term = adapters.terminal_of(pid, sid)
-    if term and term.kind == "cmux":
+    in_herdr = store.session_in_herdr(conn, sid)
+    term = adapters.herdr_terminal(sid) if in_herdr else adapters.terminal_of(pid, sid)
+    if (term and term.kind == "cmux") or (in_herdr and term is None):
         return
     last = _last(conn, sid)
     state = lane_for(conn, sid, now, current=last if last in (RUNNING, IDLE, DONE) else None)

@@ -1516,7 +1516,10 @@ def nudge(conn, sid: str, count: int) -> str:
     from stoner.proc import run
     notice = adapters.herdr_notice(sid, count)
     row = conn.execute("SELECT pid, agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
-    surface = adapters.cmux_surface_of(row[0] if row else None)
+    in_herdr = store.session_in_herdr(conn, sid)
+    if in_herdr and not watchdog.terminal_on(conn):
+        return "none"
+    surface = None if in_herdr else adapters.cmux_surface_of(row[0] if row else None)
     if surface:
         # Codex reads cmux agent messages at the next turn. With terminal waking
         # enabled, the same fixed notice can start a turn in an idle session.
@@ -1527,7 +1530,7 @@ def nudge(conn, sid: str, count: int) -> str:
                     return "cmux-input"
         if adapters.cmux_message(surface, notice):
             return "cmux"
-    if row and row[1] == "claude" and watchdog.terminal_on(conn):
+    if not in_herdr and row and row[1] == "claude" and watchdog.terminal_on(conn):
         # 백그라운드 세션은 cmux 탭이 없고 cmux hook 도 못 닿음 → 그 화면을 보여 주는 탭에 입력하면 세션으로 들어감
         for pid in _viewer_pids(conn, sid):
             viewer = adapters.cmux_surface_of(pid)
@@ -1536,7 +1539,7 @@ def nudge(conn, sid: str, count: int) -> str:
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
     info = adapters.herdr_agents().get(sid)
-    if info and info.get("agent_status") == "idle":
+    if info and info.get("pane_id") and info.get("agent_status") in ("idle", "done"):
         ok = run(["herdr", "agent", "prompt", info["pane_id"], notice], timeout=10) is not None
         return "herdr" if ok else "herdr-failed"
     return "none"

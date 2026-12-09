@@ -1130,8 +1130,14 @@ def reopen_continued(conn, session_id: str, pid: int | None) -> None:
 
 def set_terminal_env(conn, session_id: str, env_stack: list[str], cmux_surface: str | None) -> None:
     """세션이 도는 터미널 기록(env_stack·cmux_surface)을 지금 값으로. cmux 밖이면 cmux_surface 를 비움."""
-    conn.execute("UPDATE agent_session SET env_stack = ?, cmux_surface = ? WHERE session_id = ?",
+    conn.execute("UPDATE agent_session SET env_stack = ?1, cmux_surface = ?2 WHERE session_id = ?3 "
+                 "AND (env_stack IS NOT ?1 OR cmux_surface IS NOT ?2)",
                  (">".join(env_stack), cmux_surface, session_id))
+
+
+def session_in_herdr(conn, session_id: str) -> bool:
+    row = conn.execute("SELECT env_stack FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+    return bool(row and (row[0] or "").split(">")[-1] == "herdr")
 
 
 def _session_process_start(pid: int | None) -> str | None:
