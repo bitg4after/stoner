@@ -78,7 +78,8 @@ class Dashboard:
             self.version = version
         cached = self.cache.get(view)
         if cached is None or time.monotonic() >= cached[0]:
-            if conn.execute("PRAGMA user_version").fetchone()[0] < store.SCHEMA_VERSION:
+            # Schema versions are hashes, so an older schema can have a larger number.
+            if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
                 raise Unavailable("schema")
             # Process discovery can use ps/lsof. Don't hold a WAL snapshot while it runs.
             processes = agents.live_sessions() if view in ("sessions", "work") else None

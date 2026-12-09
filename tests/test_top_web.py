@@ -179,15 +179,17 @@ def test_reevaluates_without_a_sqlite_commit(seeded, monkeypatch):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
 
 
-def test_missing_and_old_db_stay_untouched(browser_api):
+@pytest.mark.parametrize("schema_offset", [-1, 1])
+def test_missing_and_old_db_stay_untouched(browser_api, schema_offset):
     path = store.db_path()
     assert json.loads(browser_api("/api/tasks")[2]) == {"error": "missing"}
     assert not path.exists()
     conn = store.connect()
     try:
-        conn.execute(f"PRAGMA user_version={store.SCHEMA_VERSION - 1}")
+        old_schema = store.SCHEMA_VERSION + schema_offset
+        conn.execute(f"PRAGMA user_version={old_schema}")
         assert json.loads(browser_api("/api/tasks")[2]) == {"error": "schema"}
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION - 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == old_schema
     finally:
         conn.close()
 
