@@ -11,9 +11,16 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from stoner import adapters, agents, classify, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, updates
 
 _EN = {
+    "Stoner 설정": "Stoner configuration",
+    "설정 › Stoner 설정": "Settings › Stoner configuration",
+    "←→ 값 고르기": "←→ choose value",
+    "폴더 입력 (콜론으로 구분)": "Enter folders (colon-separated)",
+    "저장할 수 없는 값": "Invalid setting value",
+    "설정이 바뀜. 다시 열어 주세요": "Setting changed. Reopen it and try again",
+    "{key} 저장": "Saved {key}",
     "새 버전 받음 → 입력이 없으면 다시 실행": "new version installed → restarting when idle",
     # 목록·요약
     "(티켓없음)": "(no ticket)", "없음": "none", "참고만": "looked only",
@@ -540,6 +547,14 @@ TIER_ORDER = (classify.ACTIVE, classify.ASK, classify.AUTO, classify.PROTECT)
 def settings_section(conn, page: str | None = None) -> Section:
     """설정 탭. page="prod" 면 운영 브랜치 설정 하위 화면 (레포별)."""
     headers = [t("항목"), t("값"), t("설명")]
+    if page == "config":
+        items = [cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:")]
+        for key, (_, _, description) in top_config.SETTINGS.items():
+            raw, value = top_config.current(conn, key)
+            note = top_config.approval_note(conn, key, value, raw)
+            items.append(cell_item([(key, "accent"), (top_config.t("가려진 값") if value is None else value or "—", "badge"),
+                                    (note or top_config.t(description), "muted")], "setting", f"config:{key}"))
+        return Section(t("설정 › Stoner 설정"), items, tab=t("설정"), headers=headers)
     rules, fixed = prod.rules(conn), prod.confirmed(conn)
     repos = sorted(prod.repo_paths(conn))
     if page == "prod":
@@ -578,6 +593,7 @@ def settings_section(conn, page: str | None = None) -> Section:
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
                             (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],
                            "setting", "page:peer" if relay else "page:"))
+    items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""), (t("Enter 열기"), "muted")], "setting", "page:config"))
     return Section(t("설정"), items, tab=t("설정"), headers=headers)
 
 
@@ -1865,6 +1881,7 @@ class App:
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
         self.visible: dict[int, int] = {}  # 구역별로 마지막에 그린 줄 수 (PgUp/PgDn 이동 폭)
         self.editing: str | None = None  # 편집 중인 설정 키 (lang·style·palette·prod:<레포>)
+        self.config_original: str | None = None
         self.typing: str | None = None  # 운영 브랜치 이름 입력 중인 글자
         self.settings_page: str | None = None  # 설정 탭의 하위 화면 (prod = 운영 브랜치 설정)
         self.task_filter: str | None = None  # 할 일 탭에서 f 로 고른 상태 (None = 전체)
@@ -2032,6 +2049,15 @@ class App:
                 conn.close()
             self.reload()
             return
+        if item and item.kind == "setting" and item.ref.startswith("config:"):
+            key = item.ref.split(":", 1)[1]
+            conn = store.connect()
+            try:
+                self.config_original, value = top_config.current(conn, key)
+            finally:
+                conn.close()
+            self.editing, self.typing = item.ref, value if value is not None else top_config.SETTINGS[key][0]
+            return
         if item and item.kind == "setting" and item.ref.startswith("peer_list:"):
             self.editing = item.ref  # 목록은 바로 글자 입력 (지금 목록을 채워 둠)
             conn = store.connect()
@@ -2048,6 +2074,48 @@ class App:
             self.message = t("열 수 없는 항목")
             return
         self.open_detail(item.kind, item.ref)
+
+    def save_config(self, key: str, value: str) -> bool:
+        if not top_config.valid(key, value):
+            self.message = t("저장할 수 없는 값")
+            return False
+        conn = store.connect()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                raw, _ = top_config.current(conn, key)
+                if raw != self.config_original:
+                    self.message = t("설정이 바뀜. 다시 열어 주세요")
+                    return True
+                numbered = top_config.needs_number(key, value)
+                if raw != value:
+                    top_config.stage(conn, key, value)
+                if numbered and not store.command_approved_view(conn, key, value) and guard_exception.person_at_terminal():
+                    curses.def_prog_mode()
+                    curses.endwin()
+                    try:
+                        guard_exception.approve_at_terminal(conn, key, value)
+                    finally:
+                        curses.reset_prog_mode()
+                        self.repaint = True
+                self.message = top_config.approval_note(conn, key, value, value) or t("{key} 저장", key=key)
+        finally:
+            conn.close()
+        return True
+
+    def config_key(self, key: int, text: str | None) -> None:
+        setting = self.editing.split(":", 1)[1]
+        choices = top_config.SETTINGS[setting][1]
+        if key == 27 or (key in (10, 13, curses.KEY_ENTER) and self.save_config(setting, self.typing)):
+            self.typing = self.editing = self.config_original = None
+            self.reload()
+        elif choices and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            index = choices.index(self.typing)
+            self.typing = choices[(index + (1 if key == curses.KEY_RIGHT else -1)) % len(choices)]
+        elif not choices and key in (curses.KEY_BACKSPACE, 127, 8):
+            self.typing = self.typing[:-1]
+        elif not choices and text and text.isprintable() and len(self.typing) < top_config.TEXT_LIMIT:
+            self.typing += text
 
     def open_settings_page(self, page: str | None) -> None:
         """설정 하위 화면 열기·닫기. 닫으면 커서는 들어갔던 줄로."""
@@ -2323,8 +2391,15 @@ class App:
         step = max(1, self.visible.get(self.active, rows // 2) - 1)
         self.cursor[self.active] = max(0, min(n - 1, cur + direction * step))
 
-    def handle(self, key: int, rows: int) -> bool:
+    def handle(self, key: int, rows: int, *, text: str | None = None) -> bool:
         """False 면 종료."""
+        if self.typing is not None and self.editing.startswith("config:"):
+            if text is None and 32 <= key <= 0x10FFFF and not curses.KEY_MIN <= key <= curses.KEY_MAX:
+                text = chr(key)
+            if text and text.isprintable():
+                key = -1
+            self.config_key(key, text)
+            return True
         if self.typing is not None:  # 운영 브랜치 이름·사람 간 메시지 목록 직접 입력
             if key in (10, 13, curses.KEY_ENTER) and self.editing and self.editing.startswith("peer_list:"):
                 which = self.editing.split(":", 1)[1]
@@ -2651,6 +2726,9 @@ class App:
         if self.on_tabs:
             return [t("↑↓ 탭 선택"), t("PgUp/PgDn 처음/끝 탭"), t("→/Enter 목록으로"), t("r 갱신"), t("s sync"), t("q 종료")]
         item = self.selected()
+        if self.typing is not None and self.editing.startswith("config:"):
+            choices = top_config.SETTINGS[self.editing.split(":", 1)[1]][1]
+            return [t("←→ 값 고르기") if choices else t("폴더 입력 (콜론으로 구분)"), t("Enter 저장"), t("Esc 취소")]
         if self.typing is not None:
             what = t("이름·ID 입력 (쉼표로)") if (self.editing or "").startswith("peer_list:") else t("브랜치 이름 입력")
             return [what, t("Enter 저장"), t("Esc 취소")]
@@ -3043,7 +3121,7 @@ class App:
                                                     stderr=subprocess.DEVNULL)
                 elif key == ord("r") and self.typing is None:
                     self.reload()
-                elif not self.handle(key, stdscr.getmaxyx()[0]):
+                elif not self.handle(key, stdscr.getmaxyx()[0], text=raw if isinstance(raw, str) else None):
                     return
                 redraw = True
             if time.time() - self.last >= self.interval:

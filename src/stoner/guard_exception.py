@@ -169,6 +169,12 @@ def forget(conn, key: str) -> None:
                  (f"{key}_approved", f"{key}_approval_id", f"{key}_approval_pending", f"{key}_approved_at"))
 
 
+def stage_numbered_setting(conn, key: str, value: str) -> None:
+    """Store a value and invalidate any previous or in-progress numeric approval."""
+    store.set_setting(conn, key, value)
+    forget(conn, key)
+
+
 def approve_at_terminal(conn, key: str, value: str) -> bool:
     """터미널 숫자 확인으로 지금 값(value)을 승인. 숫자를 기다리는 동안 DB 쓰기 잠금을 잡지 않음 (사람이 자리를 비워도
     listen·다른 세션이 막히지 않게): 지금까지의 변경(새 값·이전 승인 무효화)과 대기 표지를 먼저 커밋하고, 입력 뒤 짧은

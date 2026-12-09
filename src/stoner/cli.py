@@ -179,9 +179,11 @@ _EN = {
     "웹에서 변경과 메시지 전송 허용": "Enable edits and message sending in the web dashboard",
     "브라우저에서 읽기 전용으로 보기 (기본)": "Use the read-only web dashboard (default)",
     "터미널 화면으로 보기": "Use the terminal dashboard",
+    "실행 중인 웹 화면 종료": "Stop running web dashboards",
+    "--web-stop 은 --write·--once·--keys 와 함께 쓸 수 없음": "--web-stop cannot be used with --write, --once or --keys",
     "--web 은 --once·--keys 와 함께 쓸 수 없음": "--web cannot be used with --once or --keys",
     "--web 갱신 주기는 양수여야 함": "--web requires a positive interval",
-    "현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)": "Web and terminal dashboards (read-only, auto-refresh)",
+    "현황 웹·터미널 화면 (주기 갱신)": "Web and terminal dashboards (auto-refresh)",
     "갱신 주기 초 (기본 5)": "refresh interval in seconds (default 5)",
     "한 화면만 출력하고 종료": "print one screen and exit",
     "터미널이 보내는 키 확인 (단축키가 안 먹을 때)": "show the keys your terminal sends (when shortcuts do not work)",
@@ -1358,20 +1360,17 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{nudge.DAY}: {' | '.join(nudge.DAYS)}")
             elif args.key == nudge.AT and not nudge.parse_at(args.value):
                 raise SystemExit(f"{nudge.AT}: HH:MM")
+            elif args.key in NUMBER_APPROVED:
+                store.init_approvals(conn)
+                exception_mod.stage_numbered_setting(conn, args.key, args.value)
+                if args.value == NUMBER_APPROVED[args.key] and not exception_mod.approve_at_terminal(conn, args.key, args.value):
+                    print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
+                          + _why_suffix())
             else:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in NUMBER_APPROVED:
-                    # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
-                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
-                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
-                    exception_mod.forget(conn, args.key)
-                    if args.value == NUMBER_APPROVED[args.key]:
-                        if not exception_mod.approve_at_terminal(conn, args.key, args.value):
-                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
-                                  + _why_suffix())
-                elif args.key in userrun.APPROVED:
+                if args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
                     # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal, #152 와 같은 방식)
@@ -1471,7 +1470,7 @@ def top_web_requested() -> bool:
         return False
     # Match argparse's unambiguous abbreviations here before building the localized parser.
     flags = [arg for arg in sys.argv[2:] if arg.startswith("--") and len(arg) > 2]
-    return any("--web".startswith(arg) for arg in flags) or not any(
+    return any(option.startswith(arg) for arg in flags for option in ("--web", "--web-stop")) or not any(
         option.startswith(arg) for arg in flags for option in ("--tui", "--once", "--keys")
     )
 
@@ -1550,9 +1549,10 @@ def _main() -> None:
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
-    top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)"))
+    top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (주기 갱신)"))
     display = top_p.add_mutually_exclusive_group()
     display.add_argument("--web", action="store_true", help=t("브라우저에서 읽기 전용으로 보기 (기본)"))
+    display.add_argument("--web-stop", action="store_true", help=t("실행 중인 웹 화면 종료"))
     display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
     top_p.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용"))
     top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
@@ -1878,6 +1878,13 @@ def _main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    if args.command == "top" and args.web_stop:
+        from stoner import top_web
+
+        if args.write or args.once or args.keys:
+            top_p.error(t("--web-stop 은 --write·--once·--keys 와 함께 쓸 수 없음"))
+        top_web.stop()
+        return
     if args.command == "top" and args.write and (args.tui or args.once or args.keys):
         top_p.error(t("--write 는 웹 화면에서만 사용 가능"))
     if args.command == "top" and (args.web or not (args.tui or args.once or args.keys)):
