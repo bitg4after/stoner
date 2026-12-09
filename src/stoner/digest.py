@@ -15,6 +15,7 @@ from pathlib import Path
 from stoner import i18n, report, store
 
 _EN = {
+    "관련 링크": "Related links",
     "상태별": "by status", "티켓별": "by ticket", "점검": "checks", "완료한 일": "Done", "진행 중인 일": "In progress",
     "시작해야 할 일": "to start", "손댄 티켓의 남은 일": "left on tickets in progress",
     "새로 시작할 티켓 (Jira 할 일)": "new tickets to start (Jira to do)", "완료": "done", "진행 중": "in progress",
@@ -959,7 +960,7 @@ def _health_html(data: dict) -> str:
             f'<pre>{html.escape(health.render_text(data["health"]))}</pre></details>')
 
 
-def render_work_html(data: dict) -> str:
+def render_work_html(data: dict, *, external_fonts: bool = True) -> str:
     """머리(요약·숫자) → 요일 고르기 → 확인 필요 알림 → [작업 | 세션]. 작업은 목표·태그별 목록으로 표시."""
     e = html.escape
     items = [w for g in data["groups"] for w in g["items"]]
@@ -1004,19 +1005,28 @@ def render_work_html(data: dict) -> str:
              (n_sessions, t("세션"))]
     lead = ('<ul class="lead">' + "".join(f"<li>{e(x)}</li>" for x in _summary_lines(data)) + "</ul>") \
         if data.get("summary") else ""
+    references = "".join(f'<li><a href="{e(url)}" target="_blank" rel="noopener noreferrer">{e(label)}</a></li>'
+                         for label, url in (data.get("references") or []))
+    if references:
+        references = f'<details open><summary>{e(t("관련 링크"))}</summary><ul>{references}</ul></details>'
     heading = t("이번 주 한 일") if data["kind"] == "weekly" else t("오늘 한 일")
     gen = time.strftime("%Y-%m-%d %H:%M", time.localtime(data["generated_at"]))
+    fonts = (
+        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?'
+        'family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">'
+    ) if external_fonts else ""
     return f"""<!doctype html>
 <html lang="{i18n.lang()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(_title(data))}</title>
 <link rel="icon" type="image/svg+xml" href="{FAVICON}">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+{fonts}
 <style>{WORK_CSS}</style>{f"<style>{(data.get('palette') or {}).get('css')}</style>" if (data.get("palette") or {}).get("css") else ""}</head><body><main>
 <header><div class="brand">{STONE}<span class="word">stoner</span><span class="sep"></span>
 <span class="period-label">{e(data["label"])}</span></div>
 <h1>{e(heading)}</h1>{lead}
 <div class="stats">{"".join(f'<div><b>{v}</b>{e(k)}</div>' for v, k in stats)}</div></header>
 {day_strip}
+{references}
 {_checks(data, items)}
 <div>{views}</div>
 {"".join(blocks)}

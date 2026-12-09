@@ -156,7 +156,7 @@ Run `stoner top` (or `stoner top --web`) and open the local URL printed in the t
 
 The web view provides read-only tasks, sessions, work, events, messages, memos and display settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
 
-Use `stoner top --write` to add or remove task tags, write titled memos, send messages to sessions, and change the display language or report palette. In the Report tab, preview the weekly Slack report with an optional summary and confirm publication after reviewing the text.
+Use `stoner top --write` to change task status, create or edit task tags, write titled memos, send messages to sessions, and change the display language or report palette. Publish the weekly HTML report from the Report tab with an optional summary. You can keep using the dashboard while it generates. Open published reports from the weekly history.
 
 The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local and press Ctrl-C in the terminal to stop the server.
 

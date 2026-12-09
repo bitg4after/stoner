@@ -127,6 +127,7 @@ def _assets(interval: int, lang: str, writable: bool):
     return {
         "/": ("text/html; charset=utf-8", html.replace("@INTERVAL@", str(interval)).replace("@LANG@", lang).encode()),
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
+        "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
     }
 
@@ -136,14 +137,17 @@ class Handler(BaseHTTPRequestHandler):
         # No access logs containing request headers or URLs.
         pass
 
-    def _send(self, status, content_type=None, body=b""):
+    def _send(self, status, content_type=None, body=b"", *, viewer=False):
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
-                         "base-uri 'none'; form-action 'none'")
+        sources = "script-src 'self'; style-src 'self'; "
+        if viewer:
+            sources = (f"script-src 'self' 'sha256-{top_web_report.SCRIPT_HASH}'; style-src 'unsafe-inline'; "
+                       "frame-src 'self'; img-src data:; ")
+        self.send_header("Content-Security-Policy", "default-src 'none'; " + sources +
+                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         if content_type:
             self.send_header("Content-Type", content_type)
         if status != 204:
@@ -202,17 +206,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, result)
                 return
             payload = json.loads(body)
-            publish = re.fullmatch(r"/api/report/weekly/([A-Za-z0-9_-]{24})/publish", self.path)
-            if self.path == "/api/report/weekly/preview":
-                result = server.weekly_report.preview(payload)
-            elif publish:
-                result = server.weekly_report.publish(publish[1], payload)
+            if self.path == "/api/report/weekly/publish":
+                result = server.weekly_report.start(payload)
             else:
                 result = top_web_write.save(self.path, payload)
         except (ValueError, OverflowError, RecursionError):
             self._json(400, {"error": "invalid"})
         except top_web_write.Rejected as exc:
-            self._json(exc.status, {"error": exc.code})
+            self._json(exc.status, {"error": exc.code, **({"detail": exc.detail} if exc.detail else {})})
         except sqlite3.Error as exc:
             cause = getattr(exc, "sqlite_errorcode", 0) & 0xff
             if cause in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM):
@@ -257,24 +258,35 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in server.assets:
             self._send(200, *server.assets[url.path])
             return
+        if re.fullmatch(rf"/reports/({top_web_report.REPORT_ID})", url.path):
+            self._send(200, "text/html; charset=utf-8", b'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stoner report</title><script src="/weekly-viewer.js" defer></script></head>
+<body style="margin:0"><p id="report-status" role="status"></p>
+<iframe title="stoner report" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+        style="width:100%;height:100dvh;border:0" hidden></iframe></body></html>''', viewer=True)
+            return
         view = url.path.removeprefix("/api/")
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
-        weekly = re.fullmatch(r"/api/report/weekly/([A-Za-z0-9_-]{24})", url.path)
-        if not (linked or weekly or url.path == "/api/recipients"
+        weekly = url.path == "/api/report/weekly"
+        document = re.fullmatch(rf"/api/report/weekly/({top_web_report.REPORT_ID})\.html", url.path)
+        if not (linked or weekly or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
             return
-        if weekly:
-            if not server.dashboard.writable:
-                self._send(405)
-                return
+        if weekly or document:
             try:
-                self._json(200, server.weekly_report.status(weekly[1]))
-            except top_web_write.Rejected as exc:
-                self._json(exc.status, {"error": exc.code})
+                if weekly:
+                    self._json(200, {"job": server.weekly_report.status(), "reports": server.weekly_report.history()})
+                else:
+                    self._send(200, "text/plain; charset=utf-8", server.weekly_report.document(document[1]))
+            except FileNotFoundError:
+                self._json(404, {"error": "reportMissing"})
+            except OSError:
+                self._json(503, {"error": "unavailable"})
             return
         if url.path == "/api/recipients":
             if not server.dashboard.writable:
@@ -324,7 +336,7 @@ class Server(HTTPServer):
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
         self.saved_writes = {}
-        self.weekly_report = top_web_report.WeeklyReport()
+        self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"

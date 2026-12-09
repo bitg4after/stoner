@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -421,13 +422,45 @@ def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
             "VALUES(?,'/r',7,'feature/web','main','OPEN','WEB-1',?,?)", (url, now, now),
         )
         conn.execute("INSERT INTO session_pr VALUES('web-sid',?,?)", (url, now))
-    for view, other, key in (("sessions", "work", "WEB-1"), ("work", "sessions", "web-sid")):
+    for view in ("sessions", "work"):
         status, _, raw = browser_api(f"/api/{view}")
         assert status == 200, raw
         row = json.loads(raw)["rows"][0]
         assert ["WEB-1", "https://team.atlassian.net/browse/WEB-1"] in row["references"]
         assert ["PR #7", url] in row["references"]
-        assert row["links"][0][:2] == [other, key]
+        if view == "sessions":
+            assert row["links"] == []
+        else:
+            assert row["links"][0][:2] == ["sessions", "web-sid"]
+    with conn:
+        store.set_setting(conn, "jira_url", "")
+    status, _, raw = browser_api("/api/sessions")
+    assert status == 200, raw
+    assert json.loads(raw)["rows"][0]["links"] == [["work", "WEB-1", "WEB-1"]]
+
+
+def test_session_detail_separates_title_tags_and_worktrees(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    home_worktree = str(Path.home() / "projects/web-feature")
+    with conn:
+        store.set_setting(conn, "lang", "ko")
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher','web-sid',?)", (now,))
+        conn.execute("INSERT INTO worktree(path,repo,work_unit_id,tier,last_active_at,first_seen_at,last_seen_at) "
+                     "VALUES(?,'web','WEB-1','active',?,?,?)", (home_worktree, now, now, now))
+        conn.execute("INSERT INTO session_worktree(session_id,worktree_path,first_seen_at,last_seen_at) "
+                     "VALUES('web-sid',?,?,?)", (home_worktree, now, now))
+        conn.execute("UPDATE worktree SET repo = 'web' WHERE path = '/r/web'")
+        tags.add(conn, "WEB-1", ["release-check", "pr-42", "web"], now)
+    code, _, raw = browser_api("/api/linked/sessions/web-sid")
+    assert code == 200, raw
+    row = json.loads(raw)
+    assert row["cells"][2] == "Web task" and row["cells"][6] == ""
+    assert row["session"] == {
+        "role": "dispatcher",
+        "tags": [["pr-42", True], ["release-check", False], ["web", True]],
+        "worktrees": {"worked": [["web", "/r/web"]], "looked": [["web", "~/projects/web-feature"]]},
+    }
 
 
 def test_event_links_to_historical_task_session_and_work(browser_api, seeded):
@@ -496,70 +529,69 @@ def test_readonly_database_error_is_specific_in_write_mode(browser_api, monkeypa
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
-def test_weekly_report_requires_confirmation_and_sends_the_preview_once(browser_api, seeded, monkeypatch):
-    from stoner import digest
+def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api, seeded, monkeypatch):
+    from stoner import top_web_report
 
-    sent = []
-    monkeypatch.setenv("STONER_SLACK_WEBHOOK", "https://example.invalid/slack")
-    monkeypatch.setattr(digest, "post_slack", lambda _conn, _data, text: sent.append(text))
+    conn, _ = seeded
+    with conn:
+        store.set_setting(conn, "jira_url", "https://jira.example.com/browse")
+    started, release = threading.Event(), threading.Event()
+    build = top_web_report._build
 
-    def post(path, payload, **kwargs):
-        status, _, body = browser_api(path, method="POST", payload=payload, **kwargs)
+    def blocked_build(summarize):
+        started.set()
+        assert release.wait(3)
+        return build(summarize)
+
+    monkeypatch.setattr(top_web_report, "_build", blocked_build)
+    path = "/api/report/weekly"
+
+    def post(**kwargs):
+        status, _, body = browser_api(path + "/publish", method="POST", payload={"summarize": False}, **kwargs)
         return status, json.loads(body)
 
-    def wait_for(path, pending):
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            status, _, body = browser_api(path)
-            assert status == 200, body
-            result = json.loads(body)
-            if result["state"] != pending:
-                return result
-            time.sleep(0.02)
-        pytest.fail(f"Report still {pending}")
+    assert post(same_origin=True, token=False)[0] == 401
+    assert post(same_origin=True, Host="example.invalid")[0] == 403
+    assert post(Origin="https://example.invalid")[0] == 403
+    try:
+        assert post(same_origin=True) == (200, {"state": "generating"})
+        assert started.wait(1)
+        assert post(same_origin=True) == (409, {"error": "reportBusy"})
+        assert browser_api("/api/tasks")[0] == 200
+        assert json.loads(browser_api(path)[2]) == {"job": {"state": "generating"}, "reports": []}
+    finally:
+        release.set()
 
-    preview_path = "/api/report/weekly/preview"
-    assert post(preview_path, {"summarize": False}, same_origin=True, token=False)[0] == 401
-    assert post(preview_path, {"summarize": False}, same_origin=True, Host="example.invalid")[0] == 403
-    assert post(preview_path, {"summarize": False}, Origin="https://example.invalid")[0] == 403
-    assert post(preview_path, {"summarize": False})[0] == 403
-    status, draft = post(preview_path, {"summarize": False}, same_origin=True)
-    assert status == 200, draft
-    path = "/api/report/weekly/" + draft["id"]
-    ready = wait_for(path, "generating")
-    assert ready["state"] == "ready", ready
-    assert ready["text"]
-    assert all(value not in ready["text"] for value in (
-        "PRIVATE_APPROVAL", "PRIVATE_CHANNEL_MEMO", "PRIVATE_MESSAGE", "PRIVATE_INBOUND", "PRIVATE_REPLY",
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        summary = json.loads(browser_api(path)[2])
+        if summary["job"]["state"] != "generating":
+            break
+        time.sleep(0.02)
+    assert summary["job"]["state"] == "published", summary
+    report = summary["reports"][0]
+    report_id = report["id"]
+    assert report_id == summary["job"]["id"]
+    reopened = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
+    assert reopened.status() is None and reopened.history() == [report]
+    doc = path + f"/{report_id}.html"
+    assert browser_api(doc, token=False)[0] == 401
+    assert browser_api(doc, Host="example.invalid")[0] == 403
+    code, headers, body = browser_api(doc)
+    assert code == 200 and headers["Content-Type"].startswith("text/plain")
+    assert body == reopened.document(report_id)
+    assert b"<!doctype html>" in body and b"fonts.googleapis.com" not in body
+    assert b"https://jira.example.com/browse/WEB-1" in body
+    assert all(value not in body for value in (
+        b"PRIVATE_APPROVAL", b"PRIVATE_CHANNEL_MEMO", b"PRIVATE_MESSAGE", b"PRIVATE_INBOUND", b"PRIVATE_REPLY",
+        b"abc_credential_that_must_be_masked",
     ))
-    assert "abc_credential_that_must_be_masked" not in ready["text"]
-    assert not sent
-    for payload in ({}, {"confirm": False}, {"confirm": 1}):
-        assert post(path + "/publish", payload, same_origin=True)[0] == 400
-    assert post(path + "/publish", {"confirm": True}, same_origin=True, token=False)[0] == 401
-    assert post(path + "/publish", {"confirm": True}, same_origin=True, Host="example.invalid")[0] == 403
-    assert not sent
-    for _ in range(2):
-        assert post(path + "/publish", {"confirm": True}, same_origin=True)[0] == 200
-    assert wait_for(path, "sending")["state"] == "published"
-    assert sent == [ready["text"]]
-
-    def fail(_conn, _data, _text):
-        raise SystemExit("PRIVATE_WEBHOOK")
-
-    monkeypatch.setattr(digest, "post_slack", fail)
-    status, draft = post(preview_path, {"summarize": False}, same_origin=True)
-    assert status == 200, draft
-    path = "/api/report/weekly/" + draft["id"]
-    assert wait_for(path, "generating")["state"] == "ready"
-    assert post(path + "/publish", {"confirm": True}, same_origin=True)[0] == 200
-    failed = wait_for(path, "sending")
-    assert failed["state"] == "failed"
-    assert failed["error"] == "reportSlackFailed"
+    code, headers, _ = browser_api(f"/reports/{report_id}", token=False)
+    assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
 
 
-def test_weekly_report_preview_is_readonly_without_opt_in(browser_api, seeded):
-    status, _, _ = browser_api("/api/report/weekly/preview", method="POST",
+def test_weekly_report_publish_requires_write_mode(browser_api, seeded):
+    status, _, _ = browser_api("/api/report/weekly/publish", method="POST",
                                payload={"summarize": False}, same_origin=True)
     assert status == 405
 
@@ -585,6 +617,84 @@ def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
         return False
 
     monkeypatch.setattr(worklog, "summarize", summarize)
-    text, warning = top_web_report._build(True)
-    assert (text, warning) == (top_web_report._build(False)[0], "reportSummaryFailed")
+    _period, document, warning = top_web_report._build(True)
+    assert "<!doctype html>" in document and warning == "reportSummaryFailed"
     assert called == [("weekly", "fake-summary")]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_task_state_edit_records_waiting_details_and_completion(browser_api, seeded):
+    conn, task_id = seeded
+    path = f"/api/tasks/{task_id}/state"
+
+    def load():
+        status, _, raw = browser_api("/api/tasks")
+        assert status == 200
+        return json.loads(raw)["rows"][0]
+
+    def post(payload, **kwargs):
+        status, _, raw = browser_api(path, method="POST", payload=payload, **kwargs)
+        return status, json.loads(raw)
+
+    original = load()
+    assert original["stateEdit"]["state"] == "working" and "waitingNote" not in original
+    assert "PRIVATE_NEXT" not in json.dumps(original)
+    version = original["stateEdit"]["version"]
+    waiting = {"version": version, "state": "waiting-session", "waitingNote": "Waiting for the release session"}
+    assert post(waiting, same_origin=True, token=False)[0] == 401
+    assert post(waiting, Origin="https://example.invalid")[0] == 403
+    assert post({**waiting, "state": "idle"}, same_origin=True)[0] == 400
+    assert post({**waiting, "state": "done"}, same_origin=True)[0] == 400
+    assert post({"version": version, "state": "waiting-session"}, same_origin=True)[0] == 200
+    assert load()["waitingNote"] == "PRIVATE_NEXT"
+    assert post(waiting, same_origin=True) == (409, {"error": "conflict"})
+    waiting["version"] = load()["stateEdit"]["version"]
+    assert post(waiting, same_origin=True)[0] == 200
+
+    shown = load()
+    assert shown["state"] == "waiting-session"
+    assert "release session" not in shown["cells"][0]
+    assert ["Waiting details", "Waiting for the release session"] in shown["facts"]
+    assert shown["waitingNote"] == "Waiting for the release session"
+
+    assert post({"version": shown["stateEdit"]["version"], "state": "done"}, same_origin=True)[0] == 200
+    task = tasks.get(conn, task_id)
+    assert task.state == "done" and task.done_at is not None
+    assert task.next_step == "Waiting for the release session"
+    assert "waitingNote" not in load()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_new_task_tags_are_defined_with_their_attachment(browser_api, seeded):
+    conn, task_id = seeded
+    path = f"/api/tasks/{task_id}"
+    name = "dashboard-controls"
+    new = {"name": "#Dashboard-Controls", "description": "Browser dashboard controls"}
+
+    def post(payload):
+        status, _, raw = browser_api(path, method="POST", payload=payload, same_origin=True)
+        return status, json.loads(raw)
+
+    attempt = {"version": [], "tags": [name], "newTags": [new]}
+    assert post({**attempt, "tags": [name, "undefined-extra"]})[0] == 400
+    assert name not in tags.definitions(conn) and tags.task_tags(conn, task_id) == []
+    assert post({**attempt, "tags": []})[0] == 400
+    assert post({**attempt, "newTags": [{**new, "description": "  "}]})[0] == 400
+    assert post(attempt) == (200, {"id": str(task_id)})
+    assert tags.definitions(conn)[name] == new["description"]
+    assert tags.task_tags(conn, task_id) == [name]
+    assert post(attempt) == (409, {"error": "conflict"})
+
+    # Another editor can attach the tag after definition without overwriting its description.
+    assert post({"version": [name], "tags": []})[0] == 200
+    assert post({**attempt, "newTags": [{**new, "description": "Do not overwrite"}]})[0] == 200
+    assert tags.definitions(conn)[name] == new["description"]
+
+    with conn:
+        tags.define(conn, "old-dashboard-theme", "Retired", time.time())
+        tags.retire(conn, "old-dashboard-theme", time.time())
+    rejected = {"version": [name], "tags": [name, "old-dashboard-theme"],
+                "newTags": [{"name": "old-dashboard-theme", "description": "Do not revive"}]}
+    code, error = post(rejected)
+    assert code == 400 and error["error"] == "tagDefinition"
+    assert "old-dashboard-theme" in tags.definitions(conn, retired=True)

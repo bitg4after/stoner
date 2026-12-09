@@ -21,6 +21,11 @@ const labels = {
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
     editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
+    newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
+    tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
+    editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
+    waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
+    noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
     recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
     invalid: "입력값을 확인해 주세요.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
@@ -31,16 +36,17 @@ const labels = {
     readonly: "읽기 전용 화면임. 쓰기 모드에서 다시 시도해 주세요.",
     origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
     moreWorktrees: n => `+${n}곳`,
-    weeklyOpen: "주간 리포트 발행", weeklySummary: "요약 포함", weeklyGenerate: "미리보기 만들기", weeklyPublish: "Slack 발행",
-    weeklyConfirm: "발행 확인", weeklyConfirmText: "위 내용을 설정된 Slack 채널에 보낼까요?",
-    weeklyGenerating: "주간 리포트 생성 중…", weeklyReady: "발행할 내용을 확인해 주세요.",
-    weeklySending: "Slack 발행 중…", weeklyPublished: "Slack에 발행됨.",
-    reportSummaryFailed: "요약 생성에 실패해 요약 없이 미리보기를 만들었음.",
+    sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
+    workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
+    moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
+    weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
+    weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
+    weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
+    reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
-    reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportNoWebhook: "설정된 Slack 웹훅이 없음.",
-    reportSlackFailed: "Slack 발행에 실패함.", reportGenerateFailed: "주간 리포트 생성에 실패함.",
-    reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음.",
-    reportMissing: "미리보기를 찾을 수 없음. 다시 만들어 주세요.", reportNotReady: "미리보기를 먼저 만들어 주세요."
+    reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportSaveFailed: "HTML 리포트 저장에 실패함.",
+    reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
   },
   en: {
     views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
@@ -62,6 +68,11 @@ const labels = {
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
     editTags: "Edit tags", addTag: "Search tags to add", removeTag: name => `Remove #${name}`, noTags: "No tags attached",
+    newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
+    tagDefinition: "Check the new tag name and description.",
+    editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
+    waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
+    noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
     recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
     invalid: "Check the entered values.", conflict: "This item changed elsewhere. Close and reopen the editor.",
@@ -72,27 +83,32 @@ const labels = {
     readonly: "This dashboard is read-only. Reopen it in write mode.",
     origin: "Reopen the dashboard at its current server address and try again.",
     moreWorktrees: n => `+${n} more`,
-    weeklyOpen: "Publish weekly report", weeklySummary: "Include summary", weeklyGenerate: "Generate preview", weeklyPublish: "Publish to Slack",
-    weeklyConfirm: "Confirm publish", weeklyConfirmText: "Send the text above to the configured Slack channel?",
-    weeklyGenerating: "Generating weekly report…", weeklyReady: "Review the text before publishing.",
-    weeklySending: "Publishing to Slack…", weeklyPublished: "Published to Slack.",
-    reportSummaryFailed: "Summary generation failed. The preview is available without a summary.",
+    sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
+    workedTrees: "Worked in", otherRepo: "Unclassified repository",
+    moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
+    weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
+    weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
+    weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
+    reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
-    reportNoSummaryCommand: "No summary command is configured.", reportNoWebhook: "No Slack webhook is configured.",
-    reportSlackFailed: "Could not publish to Slack.", reportGenerateFailed: "Could not generate the weekly report.",
-    reportBusy: "A report is already in progress.", reportDisabled: "Reports are disabled.",
-    reportMissing: "The preview is unavailable. Generate a new preview.", reportNotReady: "Generate the preview first."
+    reportNoSummaryCommand: "No summary command is configured.", reportSaveFailed: "Could not save the HTML report.",
+    reportGenerateFailed: "Could not generate the weekly report.", reportBusy: "A report is already in progress.",
+    reportDisabled: "Reports are disabled."
   }
 };
 const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
 const primaryTaskStates = ["", "working", "waiting-user", "idle"];
+const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
+const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
 const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos: 1, settings: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
-  "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references", "new-item", "edit-item", "editor",
-  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-open", "weekly-dialog", "weekly-title",
-  "weekly-summary", "weekly-summary-label", "weekly-generate", "weekly-status", "weekly-warning", "weekly-text",
-  "weekly-confirmation", "weekly-close", "weekly-publish"].map(id => [id, element(id)]));
+  "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
+  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "editor",
+  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
+  "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
+  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -177,13 +193,20 @@ function chosen(state) {
   return state.data?.rows?.find(row => row.id === state.selected) || (state.linked?.id === state.selected ? state.linked : undefined);
 }
 
+function taskState(row) {
+  return taskStateGroups[row.state] || row.state;
+}
+
 function visibleRows(state) {
   const query = state.search.trim().toLocaleLowerCase(language);
   return (state.data?.rows || []).filter(row =>
-    (!state.status || row.state === state.status) &&
+    (!state.status || taskState(row) === state.status) &&
     (!state.audience || row.audience === state.audience) &&
     (!state.filter || row.filters.includes(state.filter)) &&
-    (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value)].some(
+    (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value),
+      ...(row.session ? [row.session.role, ...row.session.tags.map(([name]) => "#" + name),
+        ...row.session.worktrees.worked.flat(), ...row.session.worktrees.looked.flat()] : []),
+      active === "tasks" ? words().stateLabels[taskState(row)] || "" : ""].some(
       text => text.toLocaleLowerCase(language).includes(query)
     ))
   );
@@ -283,7 +306,15 @@ function renderRows(state, preserveSelect = true) {
         td.className = "setting-name";
       }
       if (index === 0) td.dataset.tone = row.tone;
-      if (active === "settings" && index === 1 && writable && row.edit) {
+      if (active === "tasks" && index === 0) {
+        const status = taskState(row);
+        td.textContent = words().stateLabels[status] || text;
+        if (status !== row.state) {
+          const note = node("small", text);
+          note.className = "task-status-note";
+          td.append(note);
+        }
+      } else if (active === "settings" && index === 1 && writable && row.edit) {
         td.append(settingControl(row));
       } else if (active !== "settings" && index === keyColumn[active]) {
         const button = node("button", text || row.id);
@@ -292,10 +323,19 @@ function renderRows(state, preserveSelect = true) {
         button.setAttribute("aria-expanded", String(row.id === state.selected));
         button.setAttribute("aria-controls", "detail");
         button.addEventListener("click", () => {
+          if (state.selected === row.id) {
+            closeDetail();
+            return;
+          }
           chooseRow(row.id);
           ui.close.focus();
         });
         td.append(button);
+        if (active === "tasks" && row.state === "waiting-session") {
+          const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
+          note.className = "task-waiting-note";
+          td.append(note);
+        }
         if (active === "sessions" && row.worktree) {
           const meta = node("div");
           meta.className = "row-worktree";
@@ -323,6 +363,74 @@ function focusRow(id) {
   (row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
 }
 
+function sessionDetails(row) {
+  const session = row.session;
+  const tags = ui["session-tags"];
+  const worktrees = ui["session-worktrees"];
+  const same = session && tags.dataset.sessionId === row.id;
+  const open = new Set(same ? [...ui.detail.querySelectorAll("details[open]")].map(section => section.id) : []);
+  const focused = same && document.activeElement.closest("summary")?.parentElement.id;
+  tags.dataset.sessionId = session ? row.id : "";
+  tags.replaceChildren();
+  worktrees.replaceChildren();
+  tags.hidden = !session?.tags.length;
+  worktrees.hidden = !session || !(session.worktrees.worked.length || session.worktrees.looked.length);
+  if (!session) return;
+
+  const fold = (id, label, content) => {
+    const details = node("details");
+    details.id = id;
+    details.open = open.has(id);
+    details.append(node("summary", label), content);
+    return details;
+  };
+  const chips = entries => {
+    const list = node("ul");
+    list.className = "session-tag-list";
+    for (const [name, automatic] of entries) {
+      const chip = node("li", "#" + name);
+      if (automatic) chip.className = "automatic-tag";
+      list.append(chip);
+    }
+    return list;
+  };
+  const pinned = session.tags.filter(([, automatic]) => !automatic).slice(0, 5);
+  const rest = session.tags.filter(entry => !pinned.includes(entry));
+  if (session.tags.length) {
+    tags.append(node("span", words().sessionTags), chips(pinned));
+    if (rest.length) {
+      const more = fold("session-more-tags", `+${rest.length}`, chips(rest));
+      more.firstChild.setAttribute("aria-label", `${words().sessionTags} +${rest.length}`);
+      tags.append(more);
+    }
+  }
+
+  const groups = entries => {
+    const folders = new Map();
+    for (const [repo, path] of entries) {
+      if (!folders.has(repo)) folders.set(repo, []);
+      folders.get(repo).push(path);
+    }
+    const list = node("div");
+    list.className = "session-tree-groups";
+    for (const [repo, paths] of folders) {
+      const group = node("div");
+      const items = node("ul");
+      paths.forEach(path => items.append(node("li", path)));
+      group.append(node("h4", repo || words().otherRepo), items);
+      list.append(group);
+    }
+    return list;
+  };
+  const {worked, looked} = session.worktrees;
+  if (worked.length) {
+    worktrees.append(node("h3", words().workedTrees), groups(worked.slice(0, 3)));
+    if (worked.length > 3) worktrees.append(fold("session-more-worked", words().moreWorkedTrees(worked.length - 3), groups(worked.slice(3))));
+  }
+  if (looked.length) worktrees.append(fold("session-looked", words().lookedTrees(looked.length), groups(looked)));
+  if (focused) element(focused)?.firstChild.focus({preventScroll: true});
+}
+
 function renderDetail() {
   const row = chosen(states[active]);
   ui.detail.hidden = !row;
@@ -347,13 +455,26 @@ function renderDetail() {
   const relatedView = ["sessions", "work", "events"].includes(active);
   ui.references.replaceChildren(...externalLinks, ...(relatedView ? internalLinks : []));
   ui.references.hidden = !ui.references.children.length;
+  ui["edit-task-state"].hidden = !writable || active !== "tasks" || !row.stateEdit;
+  ui["edit-task-state"].textContent = words().editTaskState;
   ui["edit-item"].hidden = !writable || !(row.edit || active === "sessions");
   ui["edit-item"].textContent = active === "sessions" ? words().compose : active === "tasks" ? words().editTags : words().edit;
   if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
   const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
     .filter(([label, value], i) => label && value && i !== keyColumn[active]);
+  ui.facts.classList.toggle("session-facts", Boolean(row.session));
+  if (row.session?.role) {
+    fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
+  }
   ui.facts.replaceChildren(...[...fields, ...row.facts].filter(([, value]) => value)
-    .flatMap(([label, value]) => [node("dt", label), node("dd", value)]));
+    .flatMap(([label, value]) => {
+      const pair = [node("dt", label), node("dd", value)];
+      if (!row.session) return pair;
+      const field = node("div");
+      field.append(...pair);
+      return field;
+    }));
+  sessionDetails(row);
   ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
@@ -366,12 +487,10 @@ function renderTaskStates(state) {
   const focused = document.activeElement?.dataset.taskState;
   const counts = new Map([["", state.data?.rows.length || 0]]);
   for (const row of state.data?.rows || []) {
-    counts.set(row.state, (counts.get(row.state) || 0) + 1);
+    const status = taskState(row);
+    counts.set(status, (counts.get(status) || 0) + 1);
   }
-  const options = Object.keys(words().stateLabels).filter(key =>
-    primaryTaskStates.includes(key) || counts.has(key) || key === state.status
-  );
-  const buttons = options.map(key => {
+  const buttons = primaryTaskStates.map(key => {
     const button = node("button", words().stateLabels[key]);
     button.type = "button";
     button.dataset.taskState = key;
@@ -382,7 +501,7 @@ function renderTaskStates(state) {
     button.addEventListener("click", () => {
       state.status = key;
       const selected = chosen(state);
-      if (key && selected && selected.state !== key) {
+      if (key && selected && taskState(selected) !== key) {
         state.selected = null;
         renderDetail();
       }
@@ -438,8 +557,7 @@ function render() {
   ui["new-item"].hidden = !writable || !["memos", "messages"].includes(active);
   ui["new-item"].textContent = active === "memos" ? words().newMemo : words().compose;
   const isReport = active === "report";
-  ui["weekly-open"].hidden = !writable || !isReport;
-  ui["weekly-open"].textContent = words().weeklyOpen;
+  renderWeekly();
   ui.results.dataset.view = active;
   ui.results.hidden = isReport;
   ui.controls.hidden = isReport || active === "settings";
@@ -560,6 +678,7 @@ function openView(view, id) {
   }
   ui.search.value = state.search;
   render();
+  if (active === "report") refreshWeekly();
   if (id != null) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
   if (!state.data && !authFailed) status("loading");
   poll();
@@ -616,8 +735,8 @@ function editSelect(choices) {
   return select;
 }
 
-function editError(code) {
-  ui["edit-error"].textContent = words()[code] || words().saveFailed;
+function editError(code, detail) {
+  ui["edit-error"].textContent = detail || words()[code] || words().saveFailed;
   ui["edit-error"].hidden = false;
 }
 
@@ -729,17 +848,53 @@ function editTags(context) {
   ui["edit-fields"].append(current);
   const selected = new Set(context.data.version);
   context.tags = selected;
+  const newTags = context.newTags = new Map();
+  const add = node("button", "+");
+  add.type = "button";
+  add.className = "create-tag";
   const picker = suggestions(input, {
     id: "tag-list", heading: words().availableTags, empty: words().noTagMatch, recentLimit: 4,
     searchText: name => "#" + name, render: name => [node("strong", "#" + name)],
+    onInput: updateAddButton,
     onSelect: name => {
       selected.add(name);
       input.value = "";
       renderTags();
     }
   });
+  const label = input.parentElement;
+  const field = node("div");
+  field.className = "tag-search";
+  label.before(field);
+  field.append(label, add);
+
+  function updateAddButton() {
+    const name = input.value.trim().replace(/^#+/, "").toLowerCase();
+    const options = states.tasks.data?.tagOptions || [];
+    add.hidden = !name || [...name].length > 64 || /[\s,]/u.test(name) || selected.has(name) || options.includes(name);
+    if (!add.hidden) {
+      add.setAttribute("aria-label", words().newTag(name));
+      add.title = words().newTag(name);
+    }
+    return name;
+  }
+
+  add.addEventListener("click", () => {
+    const name = updateAddButton();
+    if (add.hidden) return;
+    const description = editField("tag_description", words().newTagDescription(name), node("input"));
+    description.required = true;
+    description.maxLength = 240;
+    newTags.set(name, description);
+    selected.add(name);
+    input.value = "";
+    picker.close();
+    renderTags();
+    description.focus();
+  });
 
   function renderTags() {
+    updateAddButton();
     picker.setOptions((states.tasks.data?.tagOptions || []).filter(name => !selected.has(name)));
     current.replaceChildren(...[...selected].sort().map(name => {
       const button = node("button", "#" + name + " ×");
@@ -747,6 +902,8 @@ function editTags(context) {
       button.setAttribute("aria-label", words().removeTag(name));
       button.addEventListener("click", () => {
         selected.delete(name);
+        newTags.get(name)?.parentElement.remove();
+        newTags.delete(name);
         renderTags();
         input.focus();
       });
@@ -787,20 +944,30 @@ function recipientPicker(context) {
   };
 }
 
-async function openEditor(view, row) {
+async function openEditor(view, row, editingState = false) {
   if (!writable || ui.editor.open) return;
   const send = view === "messages";
-  const data = row?.edit;
-  const context = {view, id: send ? null : row?.id, data, requestId: crypto.randomUUID()};
+  const data = editingState ? row.stateEdit : row?.edit;
+  const context = {view, id: send ? null : row?.id, data, editingState, requestId: crypto.randomUUID()};
   editContext = context;
   ui["edit-fields"].replaceChildren();
   ui["edit-error"].hidden = true;
-  ui["edit-title"].textContent = send ? words().compose : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
+  ui["edit-title"].textContent = editingState ? words().editTaskState : send ? words().compose
+    : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
   ui["save-edit"].textContent = send ? words().send : words().save;
   ui["cancel-edit"].textContent = words().cancel;
   ui["save-edit"].disabled = send;
   let setRecipients;
-  if (view === "tasks") {
+  if (editingState) {
+    const select = editField("state", words().taskState,
+      editSelect(editableTaskStates.map(state => [state, words().stateLabels[state]])), data.state);
+    const note = editField("waitingNote", words().waitingDetails, node("input"), data.waitingNote || "");
+    note.maxLength = 80;
+    note.placeholder = words().waitingNoteHint;
+    const showNote = () => { note.parentElement.hidden = note.disabled = select.value !== "waiting-session"; };
+    select.addEventListener("change", showNote);
+    showNote();
+  } else if (view === "tasks") {
     editTags(context);
   } else if (view === "memos") {
     const title = editField("title", words().subject, node("input"), data?.title);
@@ -815,7 +982,7 @@ async function openEditor(view, row) {
     body.required = true;
   }
   ui.editor.showModal();
-  if (send || view === "tasks") ui["edit-fields"].querySelector("input").focus();
+  if (send || view === "tasks") ui["edit-fields"].querySelector(editingState ? "select" : "input").focus();
   if (!send) return;
   try {
     const response = await fetch("/api/recipients", {headers: {"X-Stoner-Token": token}, cache: "no-store"});
@@ -835,18 +1002,32 @@ ui["edit-item"].addEventListener("click", () => {
   const row = chosen(states[active]);
   if (row) openEditor(active === "sessions" ? "messages" : active, row);
 });
+ui["edit-task-state"].addEventListener("click", () => {
+  const row = chosen(states.tasks);
+  if (active === "tasks" && row?.stateEdit) openEditor("tasks", row, true);
+});
 ui["cancel-edit"].addEventListener("click", () => ui.editor.close());
 ui.editor.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
 ui["edit-form"].addEventListener("submit", async event => {
   event.preventDefault();
   if (!editContext || saving || ui["save-edit"].disabled) return;
-  const {view, id, data} = editContext;
+  const {view, id, data, editingState} = editContext;
   const values = Object.fromEntries(new FormData(ui["edit-form"]));
   let payload = values;
-  if (view === "tasks") {
+  if (editingState) {
+    payload = {version: data.version, state: values.state};
+    if (values.waitingNote !== undefined && values.waitingNote !== (data.waitingNote || "")) {
+      payload.waitingNote = values.waitingNote;
+    }
+    if (payload.state === data.state && !("waitingNote" in payload)) return ui.editor.close();
+  } else if (view === "tasks") {
     const selected = [...editContext.tags].sort();
     if (JSON.stringify(selected) === JSON.stringify([...data.version].sort())) return ui.editor.close();
     payload = {version: data.version, tags: selected};
+    if (editContext.newTags.size) {
+      payload.newTags = [...editContext.newTags].map(([name, input]) => ({name, description: input.value.trim()}));
+      if (payload.newTags.some(tag => !tag.description)) return editError("tagDefinition");
+    }
   } else if (view === "memos" && id) {
     if (values.title === data.title && values.body === data.body) return ui.editor.close();
     payload = {title: values.title, body: values.body, version: data.version};
@@ -859,13 +1040,14 @@ ui["edit-form"].addEventListener("submit", async event => {
   ui["cancel-edit"].disabled = true;
   ui["edit-error"].hidden = true;
   try {
-    const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}`;
+    const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
-    if (!ok) return editError(result.error);
+    if (!ok) return editError(result.error, result.detail);
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (active === view) {
       states[active].selected = view === "messages" ? null : result.id;
+      if (editingState && states.tasks.status && taskState(payload) !== states.tasks.status) states.tasks.status = "";
       stopPolling();
       poll();
     }
@@ -878,98 +1060,112 @@ ui["edit-form"].addEventListener("submit", async event => {
   }
 });
 
-let weeklyDraft;
+let weeklyJob;
+let weeklyReports = [];
 let weeklyTimer;
-let confirmingWeekly = false;
-let changingWeekly = false;
+let weeklyRequest;
+let startingWeekly = false;
+let dismissedWeekly = false;
 
-function showWeekly() {
-  const draft = weeklyDraft;
-  const states = {generating: "weeklyGenerating", ready: "weeklyReady",
-    sending: "weeklySending", published: "weeklyPublished"};
-  const pending = changingWeekly || ["generating", "sending"].includes(draft?.state);
-  const status = draft?.error || states[draft?.state];
-  ui["weekly-title"].textContent = words().weeklyOpen;
+function renderWeekly() {
+  const reportTab = active === "report";
+  const generating = startingWeekly || weeklyJob?.state === "generating";
+  const hasResult = weeklyJob?.state === "published";
+  ui["weekly-controls"].hidden = !reportTab || !writable;
+  ui["weekly-title"].textContent = words().weeklyTitle;
   ui["weekly-summary-label"].textContent = words().weeklySummary;
-  ui["weekly-generate"].textContent = words().weeklyGenerate;
-  ui["weekly-generate"].disabled = pending;
-  ui["weekly-summary"].disabled = pending;
-  ui["weekly-status"].textContent = status ? words()[status] || words().unavailable : "";
-  ui["weekly-status"].hidden = !status;
-  ui["weekly-warning"].textContent = draft?.warning ? words()[draft.warning] : "";
-  ui["weekly-warning"].hidden = !draft?.warning;
-  ui["weekly-text"].textContent = draft?.text || "";
-  ui["weekly-text"].hidden = !draft?.text;
-  ui["weekly-confirmation"].textContent = words().weeklyConfirmText;
-  ui["weekly-confirmation"].hidden = !confirmingWeekly;
-  ui["weekly-publish"].textContent = confirmingWeekly ? words().weeklyConfirm : words().weeklyPublish;
-  ui["weekly-publish"].hidden = draft?.state !== "ready";
-  ui["weekly-publish"].disabled = pending;
-  ui["weekly-close"].textContent = words().close;
+  ui["weekly-summary"].disabled = generating;
+  ui["weekly-publish"].textContent = words().weeklyPublish;
+  ui["weekly-publish"].disabled = generating;
+  ui["weekly-progress"].hidden = !generating && (!weeklyJob || dismissedWeekly);
+  ui["weekly-spinner"].hidden = !generating;
+  const status = generating ? words().weeklyGenerating : hasResult
+    ? words()[weeklyJob.warning || "weeklyPublished"] : words()[weeklyJob?.error] || words().reportGenerateFailed;
+  if (ui["weekly-status"].textContent !== status) ui["weekly-status"].textContent = status;
+  ui["weekly-dismiss"].textContent = words().weeklyClose;
+  ui["weekly-dismiss"].hidden = generating;
+  ui["weekly-result"].hidden = !hasResult;
+  if (hasResult) {
+    ui["weekly-result"].href = `/reports/${weeklyJob.id}`;
+    ui["weekly-result"].textContent = words().weeklyOpen;
+  }
+  ui["weekly-history"].hidden = !reportTab;
+  ui["weekly-history-title"].textContent = words().weeklyHistory;
+  ui["weekly-empty"].hidden = weeklyReports.length > 0;
+  ui["weekly-empty"].textContent = words().weeklyEmpty;
+  if (!reportTab) return;
+  const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
+  const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
+  const entries = weeklyReports.map(({id, week, publishedAt}) => {
+    const start = new Date(`${week}T00:00:00`);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const row = node("li");
+    const link = node("a", date.formatRange(start, end));
+    link.href = `/reports/${id}`;
+    const published = new Date(publishedAt * 1000);
+    const time = node("time", timestamp.format(published));
+    time.dateTime = published.toISOString();
+    row.append(link, time);
+    return row;
+  });
+  const focused = ui["weekly-entries"].contains(document.activeElement) ? document.activeElement.href : null;
+  ui["weekly-entries"].replaceChildren(...entries);
+  if (focused) entries.find(row => row.firstChild.href === focused)?.firstChild.focus({preventScroll: true});
 }
 
 function pollWeeklySoon() {
   clearTimeout(weeklyTimer);
-  if (ui["weekly-dialog"].open && ["generating", "sending"].includes(weeklyDraft?.state)) {
-    weeklyTimer = setTimeout(refreshWeekly, 850);
+  if (!document.hidden && (active === "report" || weeklyJob?.state === "generating")) {
+    weeklyTimer = setTimeout(refreshWeekly, weeklyJob?.state === "generating" ? 1000 : 5000);
   }
 }
 
 async function refreshWeekly() {
-  const previous = weeklyDraft;
-  if (!previous?.id || changingWeekly) return;
+  if (startingWeekly || weeklyRequest || !token || document.hidden) return;
+  const request = new AbortController();
+  weeklyRequest = request;
   try {
-    const response = await fetch(`/api/report/weekly/${previous.id}`, {headers: {"X-Stoner-Token": token}, cache: "no-store"});
-    const result = await response.json();
-    if (previous !== weeklyDraft) return;
-    weeklyDraft = response.ok ? result : {...weeklyDraft, state: "failed", error: result.error || "unavailable"};
+    const response = await fetch("/api/report/weekly", {
+      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+    });
+    if (!response.ok || request.signal.aborted) return;
+    const {job, reports} = await response.json();
+    if (request.signal.aborted) return;
+    if (job?.id !== weeklyJob?.id || job?.state !== weeklyJob?.state) dismissedWeekly = false;
+    weeklyJob = job;
+    weeklyReports = reports;
+    renderWeekly();
   } catch {
-    if (previous !== weeklyDraft) return;
-    weeklyDraft = {...weeklyDraft, state: "failed", error: "offline"};
-  }
-  showWeekly();
-  pollWeeklySoon();
-}
-
-async function changeWeekly(path, payload, state) {
-  if (changingWeekly) return;
-  changingWeekly = true;
-  const existing = weeklyDraft;
-  weeklyDraft = {...existing, state, error: null};
-  showWeekly();
-  try {
-    const {ok, result} = await postWrite(path, payload, crypto.randomUUID());
-    weeklyDraft = ok ? result : {...existing, state: "failed", error: result.error || "unavailable"};
-  } catch {
-    weeklyDraft = {...existing, state: "failed", error: "offline"};
+    // Keep the last known status; the scheduled refresh can reconnect.
   } finally {
-    changingWeekly = false;
-    showWeekly();
+    if (weeklyRequest === request) weeklyRequest = null;
     pollWeeklySoon();
   }
 }
 
-ui["weekly-open"].addEventListener("click", () => {
-  confirmingWeekly = false;
-  showWeekly();
-  ui["weekly-dialog"].showModal();
-  if (weeklyDraft?.id) refreshWeekly();
-});
-ui["weekly-close"].addEventListener("click", () => ui["weekly-dialog"].close());
-ui["weekly-dialog"].addEventListener("close", () => clearTimeout(weeklyTimer));
-ui["weekly-generate"].addEventListener("click", () => {
-  confirmingWeekly = false;
-  changeWeekly("/api/report/weekly/preview", {summarize: ui["weekly-summary"].checked}, "generating");
-});
-ui["weekly-publish"].addEventListener("click", () => {
-  if (weeklyDraft?.state !== "ready") return;
-  if (!confirmingWeekly) {
-    confirmingWeekly = true;
-    showWeekly();
-    return;
+ui["weekly-publish"].addEventListener("click", async () => {
+  startingWeekly = true;
+  dismissedWeekly = false;
+  weeklyRequest?.abort();
+  weeklyRequest = null;
+  renderWeekly();
+  const requestId = crypto.randomUUID();
+  try {
+    const {ok, result} = await postWrite("/api/report/weekly/publish", {summarize: ui["weekly-summary"].checked}, requestId);
+    weeklyJob = ok || result.error === "reportBusy" ? {state: "generating"} : {state: "failed", error: result.error};
+  } catch {
+    weeklyJob = {state: "failed", error: "offline"};
+  } finally {
+    startingWeekly = false;
+    renderWeekly();
+    refreshWeekly();
+    pollWeeklySoon();
   }
-  confirmingWeekly = false;
-  changeWeekly(`/api/report/weekly/${weeklyDraft.id}/publish`, {confirm: true}, "sending");
+});
+ui["weekly-dismiss"].addEventListener("click", () => {
+  dismissedWeekly = true;
+  renderWeekly();
 });
 
 function closeDetail() {
@@ -979,14 +1175,21 @@ function closeDetail() {
 }
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !ui.editor.open && !ui["weekly-dialog"].open
+  if (event.key === "Escape" && !ui.editor.open
       && !ui.detail.hidden && event.target !== ui.search) closeDetail();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopPolling();
-  else poll();
+  if (document.hidden) {
+    stopPolling();
+    clearTimeout(weeklyTimer);
+  } else {
+    poll();
+    refreshWeekly();
+  }
 });
 render();
 status("loading");
 if (authFailed) status("auth", true);
 else poll();
+
+if (!authFailed) refreshWeekly();

@@ -3,14 +3,16 @@ import json
 import os
 import re
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, store, tags, tasks, top, top_web_write
+from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
+    "대기 설명": "Waiting details", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
     "무작위": "Random", "오늘": "Today", "이번 주": "This week", "활동 세션": "Active sessions", "메시지": "Messages",
     "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
@@ -200,8 +202,14 @@ def _task_row(conn, r, now, jira_base, writable):
                tone=top.TASK_ROLE.get(r.shown_state, "muted"), filters=[f"#{tag}" for tag in r.tags],
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base))
+    if r.shown_state == "waiting-session":
+        row["waitingNote"] = _text(task.next_step)
+        row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
     if writable:
         row["edit"] = {"version": r.tags}
+        row["stateEdit"] = {"version": task.updated_at, "state": task.state}
+        if task.state == "waiting-session":
+            row["stateEdit"]["waitingNote"] = _text(task.next_step)
     return row
 
 
@@ -219,35 +227,66 @@ def _related_urls(urls, keys, jira_base):
     return [[t(label), href] for label, href in links]
 
 
+def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
+    title, role = conn.execute(
+        "SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
+        "FROM agent_session s WHERE session_id = ?", (sid,),
+    ).fetchone()
+    cells[2] = title or sid[:8]
+    cells[6] = ""
+    names, related = set(), {}
+    paths = {"worked": [], "looked": []}
+    home = str(Path.home()) + "/"
+    for path, repo, uid, key, is_base, worked in conn.execute(
+        "SELECT sw.worktree_path, w.repo, w.work_unit_id, u.ticket_key, w.is_base, sw.worked_at "
+        "FROM session_worktree sw LEFT JOIN worktree w ON w.path = sw.worktree_path "
+        "LEFT JOIN work_unit u ON u.id = w.work_unit_id WHERE sw.session_id = ? "
+        "ORDER BY sw.worked_at IS NULL, COALESCE(sw.worked_at, sw.last_seen_at) DESC, sw.worktree_path", (sid,),
+    ):
+        short = "~/" + path.removeprefix(home) if path.startswith(home) else path
+        paths["worked" if worked is not None else "looked"].append([_text(repo), _text(short)])
+        if worked is not None and uid:
+            related[uid] = key
+            if not is_base:
+                names.update(unit_tags.get(uid, ()))
+    prs = [url for (url,) in conn.execute(
+        "SELECT url FROM session_pr WHERE session_id = ? ORDER BY created_at DESC LIMIT 8", (sid,),
+    )]
+    references = _related_urls(prs, list(dict.fromkeys(related.values()))[:8], jira_base)
+    linked_keys = {label for label, _ in references}
+    links = []
+    for uid, key in related.items():
+        label = key or uid
+        if label not in linked_keys and (visible_work is None or uid in visible_work):
+            linked_keys.add(label)
+            links.append(("work", uid, label))
+    row = _row(sid, cells, filters=(cells[1],), links=links)
+    row["references"] = references
+    row["session"] = {
+        "role": _text(role),
+        "tags": [[_text(name), tags.is_auto(conn, name)] for name in sorted(names)],
+        "worktrees": paths,
+    }
+    if paths["worked"]:
+        representative = paths["worked"][0][1].rstrip("/").rsplit("/", 1)[-1]
+        row["worktree"] = {"name": representative, "more": len(paths["worked"]) - 1}
+    return row, related
+
+
 def _session_and_work(conn, now, root, processes):
-    sessions, work, live, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
+    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
     session_items = {item.ref: item for item in sessions.items if item.ref}
     work_items = [item for item in work.items if item.ref]
     visible_work = {item.ref for item in work_items}
     jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
     session_rows = []
     sessions_by_unit = {}
+    unit_tags = tags.read_by_unit(conn)
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
-        session = live[sid]
-        paths = sorted(set(session["paths"]))
-        cells[2] = session["display_title"]
-        cells[6] = "\n".join(paths)
-        if session["looked"]:
-            cells[6] += ("\n" if paths else "") + top.t("(참고 {n}곳)", n=session["looked"])
-        related = [uid for (uid,) in conn.execute(
-            "SELECT DISTINCT work_unit_id FROM session_worktree JOIN worktree ON path = worktree_path "
-            "WHERE session_id = ? AND worked_at IS NOT NULL ORDER BY work_unit_id", (sid,),
-        ) if uid in units]
+        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work)
         for uid in related:
-            sessions_by_unit.setdefault(uid, []).append((sid, cells[2]))
-        prs = [url for (url,) in conn.execute(
-            "SELECT url FROM session_pr WHERE session_id = ? ORDER BY created_at DESC LIMIT 8", (sid,),
-        )]
-        row = _row(sid, cells, filters=(cells[1],), links=[("work", uid, uid) for uid in related if uid in visible_work])
-        row["references"] = _related_urls(prs, [units[uid]["ticket_key"] for uid in related][:8], jira_base)
-        if paths:
-            row["worktree"] = {"name": _text(paths[0].rstrip("/").rsplit("/", 1)[-1]), "more": len(paths) - 1}
+            sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
     work_rows = []
     for item in work_items:
@@ -345,13 +384,8 @@ def linked_row(conn, view, ref, now, writable):
             ).fetchone()
             if row:
                 title, agent, version, env, seen = row
-                works = list(conn.execute("SELECT DISTINCT w.work_unit_id, u.ticket_key FROM session_worktree sw "
-                                          "JOIN worktree w ON w.path = sw.worktree_path LEFT JOIN work_unit u ON u.id = w.work_unit_id "
-                                          "WHERE sw.session_id = ? AND sw.worked_at IS NOT NULL LIMIT 12", (ref,)))
-                prs = [url for (url,) in conn.execute("SELECT url FROM session_pr WHERE session_id = ? LIMIT 8", (ref,))]
-                data = _row(ref, [ref[:8], agent, title, version, env, _when(seen), ""],
-                            links=[("work", uid, key or uid) for uid, key in works])
-                data["references"] = _related_urls(prs, [key for _, key in works], jira)
+                cells = [ref[:8], agent, title, version, env, report.ago(seen, now), ""]
+                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn))
                 return data
         if view == "work":
             row = conn.execute("SELECT ticket_key,title,jira_status,updated_at FROM work_unit WHERE id = ?", (ref,)).fetchone()

@@ -12,9 +12,10 @@ DISPLAY_SETTINGS = {"lang": ("ko", i18n.LANGS), "report_palette": ("sage", ("ran
 
 
 class Rejected(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, detail: str | None = None):
         self.status = status
         self.code = code
+        self.detail = detail
 
 
 def memo_editable(body: str | None, length: int) -> bool:
@@ -27,7 +28,7 @@ def memo_parts(body: str | None) -> tuple[str, str]:
 
 
 def _task(conn, ref: int, payload: dict, now: float) -> int:
-    if payload.keys() != {"version", "tags"} or not isinstance(payload["tags"], list):
+    if not {"version", "tags"} <= payload.keys() <= {"version", "tags", "newTags"} or not isinstance(payload["tags"], list):
         raise ValueError
     desired = payload["tags"]
     if len(desired) > 100 or not all(isinstance(name, str) and len(name) <= 80 for name in desired):
@@ -40,9 +41,57 @@ def _task(conn, ref: int, payload: dict, now: float) -> int:
     selected = set(tags.clean_all(desired))
     added = sorted(selected - set(current))
     removed = sorted(set(current) - selected)
+    new_tags = payload.get("newTags", [])
+    if not isinstance(new_tags, list) or len(new_tags) > len(added):
+        raise ValueError
+    if new_tags:
+        tags.seed(conn)
+        existing = tags.definitions(conn)
+        inactive = tags.definitions(conn, retired=True).keys() | tags.aliases(conn).keys()
+        seen = set()
+        for entry in new_tags:
+            if not isinstance(entry, dict) or entry.keys() != {"name", "description"}:
+                raise ValueError
+            name, description = entry["name"], entry["description"]
+            if not isinstance(name, str) or not isinstance(description, str) or not 0 < len(description.strip()) <= 240:
+                raise ValueError
+            name = tags.clean(name)
+            if name in seen or name not in added:
+                raise ValueError
+            seen.add(name)
+            if name in existing:
+                continue  # It was defined after the editor opened. Keep the existing description.
+            try:
+                if name in inactive:
+                    tags.require_defined(conn, [name])
+                else:
+                    tags.define(conn, name, description, now)
+            except ValueError as exc:
+                raise Rejected(400, "tagDefinition", incident.scrub_credentials(str(exc))) from None
     tags.require_defined(conn, added)
     tags.add_task(conn, ref, added, now, "web")
     tags.remove_task(conn, ref, removed, now)
+    return ref
+
+
+def _task_state(conn, ref: int, payload: dict, now: float) -> int:
+    if payload.keys() - {"version", "state", "waitingNote"} or not {"version", "state"} <= payload.keys():
+        raise ValueError
+    state = payload["state"]
+    if state not in tasks.STATES:
+        raise ValueError
+    note = payload.get("waitingNote")
+    if "waitingNote" in payload and (
+        state != "waiting-session" or not isinstance(note, str) or len(note) > tasks.NOTE_MAX
+        or len(note.splitlines()) > 1
+    ):
+        raise ValueError
+    current = tasks.detail(conn, ref, now, include_reply=False)
+    if current is None:
+        raise Rejected(404, "missingRow")
+    if current.task.updated_at != payload["version"]:
+        raise Rejected(409, "conflict")
+    tasks.update(conn, ref, now, state=state, next_step=note)
     return ref
 
 
@@ -107,11 +156,11 @@ def _setting(conn, payload: dict) -> str:
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
-    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18}))?", path)
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state)?)?", path)
     if not match:
         raise Rejected(404, "missingRow")
-    view, row_id = match.groups()
-    if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id):
+    view, row_id, state_route = match.groups()
+    if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id) or (state_route and view != "tasks"):
         raise Rejected(404, "missingRow")
     ref = int(row_id) if row_id else None
     db = store.db_path().absolute()
@@ -122,7 +171,7 @@ def save(path: str, payload: object) -> dict:
             raise Rejected(503, "schema")
         now = time.time()
         if view == "tasks":
-            saved = _task(conn, ref, payload, now)
+            saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif view == "memos":
             saved = _memo(conn, ref, payload, now)
         elif view == "messages":
