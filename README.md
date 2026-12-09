@@ -138,6 +138,14 @@ In `stoner top`, Messages shows delivery status and uses the first nonempty body
 
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
 
+### Live dashboard in the browser
+
+Run `stoner top --web` and open the local URL printed in the terminal. Use `stoner top` or `stoner top --tui` for the terminal view. In either view, `-n` / `--interval` sets the refresh interval in seconds (default 5).
+
+The web view provides read-only tasks, sessions, work, events, messages, memos and display settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
+
+The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local and press Ctrl-C in the terminal to stop the server.
+
 ## Documentation
 
 | Topic | Read |

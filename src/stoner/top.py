@@ -655,16 +655,12 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                          "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
 
 
-def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
-          settings_page: str | None = None, task_filter: str | None = None,
-          task_tag: str | None = None, event_filter: str | None = "all",
-          memo_filter: str = "open", memo_query: str = "", msg_audience: str = "all",
-          memo_audience: str = "all") -> list[Section]:
-    """목록 화면 구역들. curses 와 --once 출력이 공유."""
-    limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
+def session_work_sections(conn, now: float, root: str, session_limit: int, work_limit: int, *,
+                          read_only: bool = False, processes=None):
+    """Session and work lists shared by the terminal and browser."""
     root = root.rstrip("/") + "/"
     from stoner import agents
-    procs = agents.live_sessions()
+    procs = agents.live_sessions() if processes is None else processes
     units, wts, prs, sessions = report._load(conn, procs)
     categories = dict(conn.execute("SELECT id, jira_category FROM work_unit"))
     live = _live_sessions(sessions)
@@ -673,11 +669,11 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         live.setdefault(sid, {**s, "paths": [], "looked": 0})
     names = dict(conn.execute("SELECT session_id, title FROM agent_session WHERE ended_at IS NULL"))
     roles = dict(conn.execute("SELECT session_id, role FROM session_role"))
-    unit_tags = tags.by_unit(conn)
+    unit_tags = tags.read_by_unit(conn) if read_only else tags.by_unit(conn)
     path_unit = {w["path"]: u for u, ws in wts.items() for w in ws if not w["is_base"]}
 
     session_items = []
-    for sid, s in sorted(live.items(), key=lambda kv: -kv[1]["seen"])[:limits["세션"]]:
+    for sid, s in sorted(live.items(), key=lambda kv: -kv[1]["seen"])[:session_limit]:
         touched = ", ".join(sorted({p.removeprefix(root) for p in s["paths"]})) or "-"
         if s["looked"]:
             touched += "  " + t("(참고 {n}곳)", n=s["looked"])
@@ -704,7 +700,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
     active = [u for u in units if wts[u] and not all(w["is_base"] for w in wts[u])
               and (touched_live(u) or last_of(u) >= now - 7 * 86400)]
     work_items = []
-    for u in sorted(active, key=lambda u: (report.is_closed(units[u]), not has_live(u), -last_of(u)))[:limits["작업"]]:
+    for u in sorted(active, key=lambda u: (report.is_closed(units[u]), not has_live(u), -last_of(u)))[:work_limit]:
         unit = units[u]
         tiers = defaultdict(int)
         for w in wts[u]:
@@ -720,6 +716,24 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
             (title + (f"  {tags.label(unit_tags[u])}" if unit_tags.get(u) else ""), ""),
             (" ".join(prs[u][-4:]) or "-", "muted"),
         ], "unit", u, bold=live_mark))
+
+    none = [Item(t("없음"))]
+    session_section = Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
+                              headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
+                              meta={"sessions": True})
+    work_section = Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
+                           headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True})
+    return session_section, work_section, live, active, units, wts
+
+
+def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
+          settings_page: str | None = None, task_filter: str | None = None,
+          task_tag: str | None = None, event_filter: str | None = "all",
+          memo_filter: str = "open", memo_query: str = "", msg_audience: str = "all",
+          memo_audience: str = "all") -> list[Section]:
+    """목록 화면 구역들. curses 와 --once 출력이 공유."""
+    limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
+    session_section, work_section, live, active, units, wts = session_work_sections(conn, now, root, limits["세션"], limits["작업"])
 
     events, messages, memos = feed_sections(conn, now, root, limits, event_filter, memo_filter, memo_query,
                                             msg_audience, memo_audience)
@@ -752,7 +766,6 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
     grants, grants_expired = live_grants(conn, now)
     summary.cells.insert(-1, (t("허락 {n} · 만료 {m}", n=grants, m=grants_expired), "warn" if grants_expired else ""))
     summary.text = "  ".join(c for c, _ in summary.cells if c)
-    none = [Item(t("없음"))]
     return [
         Section("stoner", [summary], selectable=False, meta={
             "sessions": len(live), "agents": dict(agents), "work": len(active), "auto": tiers_all[classify.AUTO],
@@ -760,11 +773,8 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
             "tasks": board.meta["open"], "waiting": board.meta["waiting"], "grants": grants,
             "grants_expired": grants_expired}),
         board,
-        Section(t("살아 있는 세션 {n}", n=len(live)), session_items or none, tab=t("세션 {n}", n=len(live)),
-                headers=[t("ID"), t("에이전트"), t("제목"), t("버전"), t("환경"), t("마지막"), t("worktree")],
-                meta={"sessions": True}),
-        Section(t("작업 (● 활성 세션) {n}", n=len(active)), work_items or none, tab=t("작업 {n}", n=len(active)),
-                headers=["", t("티켓"), t("상태"), t("마지막"), "wt", t("정리"), t("제목"), "PR"], meta={"work": True}),
+        session_section,
+        work_section,
         events,
         messages,
         memos,
@@ -969,6 +979,20 @@ def message_direction(sender: str, to_type: str, body: str, forwarded) -> tuple[
     return "", "→"
 
 
+def message_status(now: float, expires, delivered: int, acked: int, sent) -> tuple[str, str]:
+    if sent == "sent":
+        return t("발송"), "ok"
+    if sent == "failed":
+        return t("실패"), "warn"
+    if acked:
+        return t("확인 {n}/{total}", n=acked, total=delivered), "ok"
+    if delivered:
+        return t("전달 {n}", n=delivered), "accent"
+    if expires is not None and expires <= now:
+        return t("만료"), "muted"
+    return t("대기"), "warn"
+
+
 def message_items(conn, now: float, limit: int, audience: str = "all") -> list[Item]:
     rows = conn.execute(
         "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.body, m.expires_at, "
@@ -981,18 +1005,7 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
     names = party_names(conn)
     for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked, forwarded, sent in rows:
         glyph, direction = message_direction(sender, to_type, body, forwarded)
-        if sent == "sent":
-            status, role = t("발송"), "ok"
-        elif sent == "failed":
-            status, role = t("실패"), "warn"
-        elif acked:
-            status, role = t("확인 {n}/{total}", n=acked, total=delivered), "ok"
-        elif delivered:
-            status, role = t("전달 {n}", n=delivered), "accent"
-        elif expires is not None and expires <= now:
-            status, role = t("만료"), "muted"
-        else:
-            status, role = t("대기"), "warn"
+        status, role = message_status(now, expires, delivered, acked, sent)
         items.append(cell_item([
             (f"{status} {glyph}" if glyph else status, role), (message_title(subject, body), ""),
             # 누가 → 누구에게 를 방향보다 앞에 (좁으면 뒤 열부터 빠짐)

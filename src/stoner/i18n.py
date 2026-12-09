@@ -10,15 +10,29 @@ DB 에 한국어로 이미 저장된 문구(정리 판정 사유·이벤트 요�
 """
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from stoner import store
 
 LANGS = ("ko", "en")
 _cache: dict[str, str] = {}  # DB 경로 → 언어 (프로세스마다 한 번만 읽음)
+_language: ContextVar[str | None] = ContextVar("language", default=None)
 _patterns: list[tuple[re.Pattern, str]] = []
 
 
+@contextmanager
+def using_language(value: str):
+    token = _language.set(value)
+    try:
+        yield
+    finally:
+        _language.reset(token)
+
+
 def lang() -> str:
+    if (value := _language.get()) is not None:
+        return value
     env = os.environ.get("STONER_LANG")
     if env in LANGS:
         return env

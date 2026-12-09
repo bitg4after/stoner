@@ -172,6 +172,10 @@ _EN = {
     "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)":
         "on: away mode, permission prompts are decided by your channel answer (Telegram /away on|off)",
     "MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API": "MCP server (stdio) — agent API shared by Claude and Codex",
+    "브라우저에서 읽기 전용으로 보기": "Open the read-only web dashboard",
+    "터미널 화면으로 보기 (기본)": "Use the terminal dashboard (default)",
+    "--web 은 --once·--keys 와 함께 쓸 수 없음": "--web cannot be used with --once or --keys",
+    "--web 갱신 주기는 양수여야 함": "--web requires a positive interval",
     "현황 TUI (DB 만 읽음, 주기 갱신)": "status TUI (reads the DB only, refreshes periodically)",
     "갱신 주기 초 (기본 5)": "refresh interval in seconds (default 5)",
     "한 화면만 출력하고 종료": "print one screen and exit",
@@ -1430,7 +1434,22 @@ def cmd_close(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def top_web_requested() -> bool:
+    # argparse also recognizes its unambiguous abbreviations.
+    return sys.argv[1:2] == ["top"] and any(arg in ("--web", "--we", "--w") for arg in sys.argv[2:])
+
+
 def main() -> None:
+    if top_web_requested():
+        from stoner import top_web
+
+        with i18n.using_language(top_web.startup_language()):
+            _main()
+        return
+    _main()
+
+
+def _main() -> None:
     parser = _Parser(prog="stoner")
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help=t("worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)"))
@@ -1495,6 +1514,9 @@ def main() -> None:
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
     top_p = sub.add_parser("top", help=t("현황 TUI (DB 만 읽음, 주기 갱신)"))
+    display = top_p.add_mutually_exclusive_group()
+    display.add_argument("--web", action="store_true", help=t("브라우저에서 읽기 전용으로 보기"))
+    display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기 (기본)"))
     top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
     top_p.add_argument("--once", action="store_true", help=t("한 화면만 출력하고 종료"))
     top_p.add_argument("--cols", type=int, default=160, help=t("--once 출력 폭"))
@@ -1816,6 +1838,15 @@ def main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    if args.command == "top" and args.web:
+        from stoner import top_web
+
+        if args.once or args.keys:
+            top_p.error(t("--web 은 --once·--keys 와 함께 쓸 수 없음"))
+        if args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        top_web.run(args.root, args.interval)
+        return
     from stoner import features
     if gate := features.gate_command(args.command, report=getattr(args, "report", None),
                                      uninstall=bool(getattr(args, "uninstall", False))):

@@ -234,6 +234,10 @@ def settle(conn) -> None:
 
 def by_unit(conn) -> dict[str, list[str]]:
     settle(conn)
+    return read_by_unit(conn)
+
+
+def read_by_unit(conn) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     # 티켓 작업이 된 worktree 의 옛 untracked 작업은 settle 이 태그를 옮겼으니 뺌 (목록에 두 번 나오지 않게)
     for unit, name in conn.execute(

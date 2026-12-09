@@ -577,9 +577,9 @@ def has_open_for_session(conn: sqlite3.Connection, sid: str) -> bool:
     return any(_effective_task(conn, record)[0].state in OPEN_STATES for record in rows)
 
 
-def _view_row(conn, record, now: float, quiet_after: float) -> Row:
+def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True) -> Row:
     task, done_by = _effective_task(conn, record)
-    reply = _reply(conn, task)
+    reply = _reply(conn, task) if include_reply else None
     task.note = _one_line(reply, NOTE_MAX) or None
     session = conn.execute(
         "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent FROM agent_session s "
@@ -617,7 +617,8 @@ def detail(conn: sqlite3.Connection, task_id: int, now: float) -> Row | None:
     return row
 
 
-def board(conn: sqlite3.Connection, now: float, tag: str | None = None) -> tuple[list[Row], list[Row]]:
+def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
+          include_reply: bool = True) -> tuple[list[Row], list[Row]]:
     """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만."""
     from stoner import tags as tag_mod
     name = tag_mod.clean(tag) if tag else None
@@ -630,7 +631,7 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None) -> tuple
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
     for record in rows:
-        row = _view_row(conn, record, now, quiet_after)
+        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply)
         row.tags = task_tags.get(row.task.id, [])
         if name and name not in row.tags:
             continue

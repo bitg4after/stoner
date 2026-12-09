@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner top --web` opens a read-only local dashboard with live refresh, search, filters, and details. `--tui` selects the default terminal view explicitly.
+
 ### Fixed
 
 - Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.

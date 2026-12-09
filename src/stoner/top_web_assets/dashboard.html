@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="@LANG@" data-interval="@INTERVAL@">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>stoner top</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="shell">
+    <div class="brand">stoner <span>top</span></div>
+    <p id="status" role="status">연결 중…</p>
+    <time id="updated"></time>
+  </header>
+  <div class="layout">
+    <nav id="views" aria-label="현황 화면"></nav>
+    <main>
+      <header class="section-head">
+        <h1 id="heading">할 일</h1>
+        <div class="controls">
+          <input type="search" id="search" aria-label="검색" placeholder="검색">
+          <select id="filter" aria-label="필터" hidden></select>
+        </div>
+      </header>
+      <div class="results">
+        <section id="list" aria-labelledby="heading">
+          <div class="table-wrap">
+            <table>
+              <thead id="headers"></thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <p id="empty" hidden>항목 없음</p>
+        </section>
+        <aside id="detail" aria-labelledby="detail-title" hidden>
+          <header>
+            <h2 id="detail-title"></h2>
+            <button id="close" type="button" aria-label="상세 닫기">×</button>
+          </header>
+          <dl id="facts"></dl>
+          <div id="links"></div>
+        </aside>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

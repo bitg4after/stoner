@@ -1013,6 +1013,12 @@ def _import_approvals(conn: sqlite3.Connection) -> None:
     conn.execute("RELEASE approval_import")
 
 
+def connect_readonly(*, timeout: float) -> sqlite3.Connection:
+    path = db_path().absolute()
+    refuse_real_db_in_tests(path)
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
+
+
 def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connection:
     """own_schema: stoner update·setup 이 지금 코드를 기준으로 스키마를 다시 맞출 때 (더 새 코드 기록이 있어도).
     그때와 스키마가 바뀔 때 데이터 폴더 권한도 좁힘 (hook 이 자주 열어서 매번은 안 함).
