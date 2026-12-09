@@ -1,6 +1,6 @@
 [package]
 name = "stoner-scan"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "stoner git_scan.scan 의 libgit2 구현 (선택 설치, 없으면 Python 경로로 동작)"
 publish = false
