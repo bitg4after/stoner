@@ -467,6 +467,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
     wait_ws = waittab.wait_workspace(conn)
     budget = int(_num(conn, "lane_move_max"))
     selected_moved = False
+    guarded_move = None
     for ws in tree:
         title = ws.get("title")
         for s in waittab._surfaces(ws):
@@ -494,6 +495,7 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                 viewing = bool(ws.get("selected") and s.get("selected_in_pane"))
                 if viewing or budget <= 0 or (ws.get("selected") and selected_moved) or target not in ws_id:
                     continue  # 보고 있는 탭은 그대로, 보고 있는 workspace 에서는 한 회차에 하나만
+                source_selected = ws.get("selected")
                 if recovering:
                     if not _recover_cmux_tab(conn, exe, sid, ws, s, ws_id[target], state, now, ids):
                         continue
@@ -505,11 +507,21 @@ def _cmux(conn, now: float, ids: dict[str, int], moved: list, done: set) -> None
                             (sid, s["id"], waittab.RESTORE_TRIES),
                         )
                 else:
-                    if ingress.is_active_dispatcher(conn, sid):
+                    if guarded_move is None:
+                        guarded_move = waittab.supports_cmux_background_move(exe)
+                    fresh = waittab.locate(waittab._tree(exe), s["id"])
+                    if not fresh or not waittab.same_background_surface(ws, s, fresh):
                         continue
-                    _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
+                    source_selected = fresh[0].get("selected")
+                    if ingress.is_active_dispatcher(conn, sid) or (source_selected and selected_moved):
+                        continue
+                    if guarded_move:
+                        if not waittab.cmux_background_move(exe, s["id"], ws["id"], ws_id[target]):
+                            continue
+                    else:
+                        _cmux_run(exe, "move-surface", "--surface", s["id"], "--workspace", ws_id[target], "--focus", "false")
                 budget -= 1
-                selected_moved |= bool(ws.get("selected"))
+                selected_moved |= bool(source_selected)
                 moved.append((sid, state))
                 waittab._log(f"lane {sid[:8]} surface={s['id']} {title} -> {target} ({state})")
             name = s.get("title") or ""

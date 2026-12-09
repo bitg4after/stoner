@@ -362,6 +362,21 @@ def same_background_surface(ws: dict, surface: dict, found: tuple[dict, dict]) -
             and tab.get("tty") == surface.get("tty") and not (here.get("selected") and tab.get("selected_in_pane")))
 
 
+def supports_cmux_background_move(exe: str) -> bool:
+    out = _cmux(exe, "capabilities")
+    try:
+        data = json.loads(out) if out else {}
+    except ValueError:
+        return False
+    methods = data.get("methods") if isinstance(data, dict) else None
+    return isinstance(methods, list) and "surface.move_background" in methods
+
+
+def cmux_background_move(exe: str, surface: str, source: str, target: str) -> bool:
+    params = {"surface_id": surface, "source_workspace_id": source, "workspace_id": target}
+    return _cmux(exe, "rpc", "surface.move_background", json.dumps(params)) is not None
+
+
 def _cmux_move(conn, session_id: str, surface: str) -> None:
     exe = adapters.cmux_cli()
     workspaces = _tree(exe) if exe else []
@@ -396,16 +411,27 @@ def _cmux_move(conn, session_id: str, surface: str) -> None:
         _record(conn, session_id, None, None)
         return
     if lanes.enabled(conn) and not any(w.get("title") == name for w in workspaces):
-        workspaces = lanes.ensure(conn, exe, workspaces)  # 대기 workspace 를 미리 만들어 고정 (비어도 남게)
-        if ingress.is_active_dispatcher(conn, session_id):
-            _record(conn, session_id, None, None)
-            return
+        prepared = lanes.ensure(conn, exe, workspaces)
+        ws = next((w for w in prepared if w["id"] == ws["id"]), ws)
+    guarded_move = supports_cmux_background_move(exe)
+    workspaces = _tree(exe)
+    fresh = locate(workspaces, surface)
+    if (not fresh or not same_background_surface(ws, s, fresh)
+            or fresh[0].get("title") == name or len(_surfaces(fresh[0])) <= 1):
+        _record(conn, session_id, "none", None)
+        return
+    if ingress.is_active_dispatcher(conn, session_id):
+        _record(conn, session_id, None, None)
+        return
+    ws, s = fresh
     index = s.get("index_in_pane", s.get("index"))
     if not _record(conn, session_id, "cmux-move", surface, origin=ws.get("id"), index=index, old_title=ws.get("title")):
         return
     _log(f"move {session_id[:8]} surface={surface} ({s.get('title') or ''}) from={ws.get('id')} ({ws.get('title') or ''})")
     target = next((w for w in workspaces if w.get("title") == name), None)
-    if target:
+    if target and guarded_move:
+        cmux_background_move(exe, surface, ws["id"], target["id"])
+    elif target:
         _cmux(exe, "move-surface", "--surface", surface, "--workspace", target["id"], "--focus", "false")
     else:
         _cmux(exe, "move-tab-to-new-workspace", "--surface", surface, "--title", name, "--focus", "false")
