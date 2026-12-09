@@ -4,12 +4,12 @@ push·merge·release 가 명령마다 승인 전용 대화의 `/run` 코드를 �
 사람이 승인 전용 대화에서 범위를 한 번 승인하면 그 범위 안의 명령은 guard(PreToolUse)가 허용해 확인 창(=/run 코드)이 뜨지 않음.
 
 작업 단위 승인 (범위)
-- 만드는 길은 하나: 승인 전용 대화에 사용자가 직접 `/run allow <저장소> <종류,…> <기간> [세션]` 입력 (userrun.channel_command 의
+- 만드는 길은 하나: 승인 전용 대화에 사용자가 직접 `/run allow <owner/저장소> <종류,…> <기간> [세션]` 입력 (userrun.channel_command 의
   검증: 채널 허용 사용자 → 원격 실행 켜짐·승인된 설정 → 승인 전용 대화 → 직접 입력 → 승인 사용자). CLI·MCP·소켓·DB 로는 못 만듦.
-  `stoner-merge 2h` 처럼 저장소-종류를 붙여 써도 됨.
+  `acme/stoner-merge 2h` 처럼 저장소-종류를 붙여 써도 됨.
 - 범위는 listen 메모리에만 (scope.py·guard_exception.py 와 같은 이유: 작업 세션이 DB 에 쓸 수 있음, store.approvals_trusted).
   DB 의 approval 원장(source_kind 'work')은 표시·감사용 거울. listen 이 다시 뜨면 모두 사라짐.
-- 묶는 것: 저장소(이름 또는 owner/이름 또는 host/owner/이름 — 명령이 실제로 향하는 remote URL·gh 대상에서 계산),
+- 묶는 것: 저장소(owner/이름 또는 host/owner/이름 — 이름만은 받지 않음, 같은 이름의 다른 owner 저장소에 맞지 않게. 명령이 실제로 향하는 remote URL·gh 대상에서 계산),
   종류(push·merge·release·tag), 기한(최대 MAX_HOURS), 세션(주면 그 세션과 이어진 세션만, 안 주면 보호 중이 아닌 모든 세션).
 - hook ↔ listen: guard_exception 과 같은 방식 (listen 이 뜰 때마다 새 키를 데이터 폴더에 0600, 답에 nonce·요청을 묶은 HMAC).
 - 거두기: `/run allow clear [ID]`, `/run off` (원격 실행 끄기).
@@ -28,7 +28,6 @@ push·merge·release 가 명령마다 승인 전용 대화의 `/run` 코드를 �
 - 돈(거래소 주문·출금)·서버 쓰기(ssh·bfc-ctl)·키·토큰 읽기·stoner DB 직접 쓰기는 대상 명령이 아니라 그대로 확인
 - 보호 중인 세션(다른 사람의 요청을 받은 세션)
 
-남은 한계: 저장소 이름만 준 범위(`stoner`)는 owner 가 다른 같은 이름 저장소에도 맞음 (owner/이름 으로 주면 정확히).
 같은 계정 프로세스가 키 파일을 읽어 답을 위조하는 것은 guard_exception 과 같은 전제로 막지 못함."""
 import dataclasses
 import hashlib
@@ -58,11 +57,11 @@ _EN = {
     "guard.stoner_query_read: on(기본) | off(작업 세션도 stoner query·log --file 을 확인 없이, 터미널 승인 필요)":
         "guard.stoner_query_read: on (default) | off (working sessions may also run stoner query/log --file without a "
         "prompt; needs terminal approval)",
-    "사용법: /run allow <저장소> <종류,…> <기간> [세션] · /run allow list · /run allow clear [ID]\n"
-    "종류: push · merge · release · tag · all · 기간: 30m · 2h (최대 {max}시간)\n예: /run allow stoner merge,push 2h":
-        "Usage: /run allow <repo> <kinds,…> <duration> [session] · /run allow list · /run allow clear [ID]\n"
+    "사용법: /run allow <owner/저장소> <종류,…> <기간> [세션] · /run allow list · /run allow clear [ID]\n"
+    "종류: push · merge · release · tag · all · 기간: 30m · 2h (최대 {max}시간)\n예: /run allow acme/stoner merge,push 2h":
+        "Usage: /run allow <owner/repo> <kinds,…> <duration> [session] · /run allow list · /run allow clear [ID]\n"
         "kinds: push · merge · release · tag · all · duration: 30m · 2h (at most {max} hours)\n"
-        "e.g. /run allow stoner merge,push 2h",
+        "e.g. /run allow acme/stoner merge,push 2h",
     "✅ 작업 승인 #{id}: {what}\n이 범위 안의 명령은 /run 코드 없이 실행됨 · 거두기: /run allow clear {id}":
         "✅ Work approval #{id}: {what}\nCommands within this scope run without a /run code · revoke: /run allow clear {id}",
     "{repo} · {kinds} · {who} · {at} 까지": "{repo} · {kinds} · {who} · until {at}",
@@ -396,7 +395,7 @@ def action_of(command, cwd) -> Action | None:
 @dataclasses.dataclass
 class Approval:
     id: str
-    repo: str            # 사용자가 적은 저장소 (소문자): name · owner/name · host/owner/name
+    repo: str            # 사용자가 적은 저장소 (소문자): owner/name · host/owner/name
     kinds: frozenset
     until: float
     by: str
@@ -416,7 +415,7 @@ def clear() -> None:
 def repo_matches(spec: str, repo: str) -> bool:
     parts = repo.split("/")
     want = spec.lower().strip("/").split("/")
-    return parts[-len(want):] == want if 1 <= len(want) <= 3 else False
+    return parts[-len(want):] == want if 2 <= len(want) <= 3 else False  # 이름만은 owner 가 달라도 맞으므로 받지 않음
 
 
 def _duration(text: str) -> float | None:
@@ -428,7 +427,9 @@ def _duration(text: str) -> float | None:
 
 
 def parse(args: list[str]) -> tuple[str, frozenset, float, str | None] | None:
-    """`<저장소> <종류,…> <기간> [세션]` 또는 `<저장소>-<종류> <기간> [세션]` → (저장소, 종류, 초, 세션)."""
+    """`<owner/저장소> <종류,…> <기간> [세션]` 또는 `<owner/저장소>-<종류> <기간> [세션]` → (저장소, 종류, 초, 세션).
+
+    저장소는 owner/이름 또는 host/owner/이름 (이름만 주면 같은 이름의 다른 owner 저장소에도 맞으므로 거절)."""
     if len(args) in (2, 3) and "-" in args[0] and args[0].rsplit("-", 1)[1] in (*KINDS, "all"):
         repo, kind = args[0].rsplit("-", 1)
         args = [repo, kind, *args[1:]]
@@ -440,7 +441,7 @@ def parse(args: list[str]) -> tuple[str, frozenset, float, str | None] | None:
     kinds = frozenset(KINDS) if "all" in names else frozenset(names)
     seconds = _duration(dur)
     parts = repo.strip("/").split("/")
-    if (not kinds or not kinds <= set(KINDS) or seconds is None or not 1 <= len(parts) <= 3
+    if (not kinds or not kinds <= set(KINDS) or seconds is None or not 2 <= len(parts) <= 3
             or not all(_NAME.fullmatch(p) for p in parts)):
         return None
     if session is not None and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", session):
@@ -521,8 +522,8 @@ def channel_command(conn, args: list[str], by: str, now: float) -> str:
 
 
 def usage() -> str:
-    return t("사용법: /run allow <저장소> <종류,…> <기간> [세션] · /run allow list · /run allow clear [ID]\n"
-             "종류: push · merge · release · tag · all · 기간: 30m · 2h (최대 {max}시간)\n예: /run allow stoner merge,push 2h",
+    return t("사용법: /run allow <owner/저장소> <종류,…> <기간> [세션] · /run allow list · /run allow clear [ID]\n"
+             "종류: push · merge · release · tag · all · 기간: 30m · 2h (최대 {max}시간)\n예: /run allow acme/stoner merge,push 2h",
              max=MAX_HOURS)
 
 

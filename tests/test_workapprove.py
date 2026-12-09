@@ -8,7 +8,6 @@
 import json
 import subprocess
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -80,7 +79,7 @@ def decision(out) -> str | None:
     return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
 
 
-def allow(env, repo="stoner", kinds=("merge",), seconds=3600, session=None) -> str:
+def allow(env, repo="acme/stoner", kinds=("merge",), seconds=3600, session=None) -> str:
     return workapprove.issue(env.conn, repo, frozenset(kinds), seconds, "telegram:1", env.clock["now"], session)
 
 
@@ -132,6 +131,8 @@ def test_out_of_scope_kind_and_repo(env):
 
 
 def test_owner_qualified_repo(env):
+    allow(env, repo="stoner")  # 이름만 준 범위는 (parse 가 거절하지만 혹시 들어와도) 맞지 않음
+    assert guard.check(bash(env.root, MERGE)) is None
     allow(env, repo="evil/stoner")
     assert guard.check(bash(env.root, MERGE)) is None
     allow(env, repo="acme/stoner")
@@ -282,23 +283,24 @@ def test_push_running_program_refused(env):
 # ---------------------------------------------------------------- 승인 대화 명령
 
 @pytest.mark.parametrize("args,kinds,seconds", [
-    ("stoner-merge 2h", {"merge"}, 7200), ("stoner merge,push 30m", {"merge", "push"}, 1800),
-    ("acme/stoner all 1h", set(workapprove.KINDS), 3600),
+    ("acme/stoner-merge 2h", {"merge"}, 7200), ("acme/stoner merge,push 30m", {"merge", "push"}, 1800),
+    ("acme/stoner all 1h", set(workapprove.KINDS), 3600), ("github.com/acme/stoner push 1h", {"push"}, 3600),
 ])
 def test_parse(args, kinds, seconds):
     repo, got, secs, session = workapprove.parse(args.split())
     assert set(got) == kinds and secs == seconds and session is None
 
 
-@pytest.mark.parametrize("args", ["stoner merge", "stoner nuke 1h", "stoner merge 99h", "a/b/c/d merge 1h",
-                                  "stoner merge 1h not-a-session!"])
+@pytest.mark.parametrize("args", ["acme/stoner merge", "acme/stoner nuke 1h", "acme/stoner merge 99h",
+                                  "a/b/c/d merge 1h", "acme/stoner merge 1h not-a-session!",
+                                  "stoner merge 1h", "stoner-merge 2h"])
 def test_parse_rejects(args):
     assert workapprove.parse(args.split()) is None
 
 
 def test_channel_command_issue_list_clear(env):
-    out = workapprove.channel_command(env.conn, "stoner-merge 2h".split(), "telegram:1", env.clock["now"])
-    assert "#" in out and "acme" not in out
+    out = workapprove.channel_command(env.conn, "acme/stoner-merge 2h".split(), "telegram:1", env.clock["now"])
+    assert "#" in out and "acme/stoner" in out
     assert decision(guard.check(bash(env.root, MERGE))) == "allow"
     assert "stoner" in workapprove.channel_command(env.conn, ["list"], "telegram:1", env.clock["now"])
     workapprove.channel_command(env.conn, ["clear"], "telegram:1", env.clock["now"])
@@ -320,11 +322,11 @@ def test_run_allow_only_through_verified_approval_chat(env, monkeypatch):
         m = Inbound(**{**base, **kw})
         monkeypatch.setattr(userrun, "_conversation", lambda _m: chat)
         return m
-    hit = userrun.channel_command(env.conn, msg("/run allow stoner merge 1h", author="2"), env.clock["now"])
+    hit = userrun.channel_command(env.conn, msg("/run allow acme/stoner merge 1h", author="2"), env.clock["now"])
     assert hit is not None and not workapprove.lines(env.clock["now"])  # 승인 사용자가 아님
-    hit = userrun.channel_command(env.conn, msg("/run allow stoner merge 1h", forwarded=True), env.clock["now"])
+    hit = userrun.channel_command(env.conn, msg("/run allow acme/stoner merge 1h", forwarded=True), env.clock["now"])
     assert not workapprove.lines(env.clock["now"])  # 전달된 글
-    hit = userrun.channel_command(env.conn, msg("/run allow stoner merge 1h"), env.clock["now"])
+    hit = userrun.channel_command(env.conn, msg("/run allow acme/stoner merge 1h"), env.clock["now"])
     assert workapprove.lines(env.clock["now"]) and "#" in hit.reply
 
 
