@@ -678,10 +678,10 @@ def session_work_sections(conn, now: float, root: str, session_limit: int, work_
         if s["looked"]:
             touched += "  " + t("(참고 {n}곳)", n=s["looked"])
         mine = tags.label(sorted({n for p in s["paths"] for n in unit_tags.get(path_unit.get(p), [])}))
+        s["display_title"] = (f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-") + (f" {mine}" if mine else "")
         session_items.append(cell_item([
             (sid[:8], "id"), (s["agent"], f"agent:{s['agent']}"),
-            (fit((f"[{roles[sid]}] " if sid in roles else "") + (names.get(sid) or "-") + (f" {mine}" if mine else ""), 36),
-             ""),
+            (fit(s["display_title"], 36), ""),
             (s["version"] or "?", "muted"),
             (s["env"] or "-", "muted"), (report.ago(s["seen"], now), "time"), (touched, ""),
         ], "session", sid))

@@ -220,7 +220,7 @@ def _related_urls(urls, keys, jira_base):
 
 
 def _session_and_work(conn, now, root, processes):
-    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
+    sessions, work, live, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
     session_items = {item.ref: item for item in sessions.items if item.ref}
     work_items = [item for item in work.items if item.ref]
     visible_work = {item.ref for item in work_items}
@@ -229,6 +229,12 @@ def _session_and_work(conn, now, root, processes):
     sessions_by_unit = {}
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
+        session = live[sid]
+        paths = sorted(set(session["paths"]))
+        cells[2] = session["display_title"]
+        cells[6] = "\n".join(paths)
+        if session["looked"]:
+            cells[6] += ("\n" if paths else "") + top.t("(참고 {n}곳)", n=session["looked"])
         related = [uid for (uid,) in conn.execute(
             "SELECT DISTINCT work_unit_id FROM session_worktree JOIN worktree ON path = worktree_path "
             "WHERE session_id = ? AND worked_at IS NOT NULL ORDER BY work_unit_id", (sid,),
@@ -240,6 +246,8 @@ def _session_and_work(conn, now, root, processes):
         )]
         row = _row(sid, cells, filters=(cells[1],), links=[("work", uid, uid) for uid in related if uid in visible_work])
         row["references"] = _related_urls(prs, [units[uid]["ticket_key"] for uid in related][:8], jira_base)
+        if paths:
+            row["worktree"] = {"name": _text(paths[0].rstrip("/").rsplit("/", 1)[-1]), "more": len(paths) - 1}
         session_rows.append(row)
     work_rows = []
     for item in work_items:

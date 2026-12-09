@@ -30,6 +30,7 @@ const labels = {
     saveFailed: "저장하지 못함. 입력 내용은 그대로 유지됨.",
     readonly: "읽기 전용 화면임. 쓰기 모드에서 다시 시도해 주세요.",
     origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
+    moreWorktrees: n => `+${n}곳`,
     weeklyOpen: "주간 리포트 발행", weeklySummary: "요약 포함", weeklyGenerate: "미리보기 만들기", weeklyPublish: "Slack 발행",
     weeklyConfirm: "발행 확인", weeklyConfirmText: "위 내용을 설정된 Slack 채널에 보낼까요?",
     weeklyGenerating: "주간 리포트 생성 중…", weeklyReady: "발행할 내용을 확인해 주세요.",
@@ -70,6 +71,7 @@ const labels = {
     saveFailed: "Could not save. Your input is still here.",
     readonly: "This dashboard is read-only. Reopen it in write mode.",
     origin: "Reopen the dashboard at its current server address and try again.",
+    moreWorktrees: n => `+${n} more`,
     weeklyOpen: "Publish weekly report", weeklySummary: "Include summary", weeklyGenerate: "Generate preview", weeklyPublish: "Publish to Slack",
     weeklyConfirm: "Confirm publish", weeklyConfirmText: "Send the text above to the configured Slack channel?",
     weeklyGenerating: "Generating weekly report…", weeklyReady: "Review the text before publishing.",
@@ -132,6 +134,32 @@ let inFlight;
 let authFailed = !token;
 const words = () => labels[language];
 const settingFeedback = new Map();
+const compact = matchMedia("(max-width: 1000px)");
+
+function placeDetail() {
+  const selected = compact.matches && !ui.detail.hidden
+    ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
+    : null;
+  const current = ui.detail.closest(".inline-detail");
+  if (current && selected && current === selected.nextElementSibling) return;
+  const focused = ui.detail.contains(document.activeElement) ? document.activeElement : null;
+  if (current) {
+    ui.results.append(ui.detail);
+    current.remove();
+  }
+  if (selected) {
+    const row = node("tr");
+    row.className = "inline-detail";
+    const cell = node("td");
+    cell.colSpan = [...selected.cells].filter(td => getComputedStyle(td).display !== "none").length;
+    cell.append(ui.detail);
+    row.append(cell);
+    selected.after(row);
+  }
+  focused?.focus({preventScroll: true});
+}
+
+compact.addEventListener("change", placeDetail);
 
 function node(tag, value) {
   const el = document.createElement(tag);
@@ -163,7 +191,11 @@ function visibleRows(state) {
 
 function chooseRow(id) {
   states[active].selected = id;
-  for (const row of ui.rows.children) row.dataset.selected = row.dataset.id === id;
+  for (const row of ui.rows.children) {
+    if (!row.dataset.id) continue;
+    row.dataset.selected = row.dataset.id === id;
+    row.querySelector(".row-title")?.setAttribute("aria-expanded", row.dataset.selected);
+  }
   renderDetail();
 }
 
@@ -237,6 +269,8 @@ function renderRows(state, preserveSelect = true) {
       && settingFeedback.get(focused)?.code !== "saving") {
     return;
   }
+  const detailFocused = ui.detail.contains(control);
+  if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
   ui.rows.replaceChildren(...rows.map(row => {
     const tr = node("tr");
     tr.dataset.id = row.id;
@@ -254,11 +288,21 @@ function renderRows(state, preserveSelect = true) {
       } else if (active !== "settings" && index === keyColumn[active]) {
         const button = node("button", text || row.id);
         button.type = "button";
+        button.className = "row-title";
+        button.setAttribute("aria-expanded", String(row.id === state.selected));
+        button.setAttribute("aria-controls", "detail");
         button.addEventListener("click", () => {
           chooseRow(row.id);
           ui.close.focus();
         });
         td.append(button);
+        if (active === "sessions" && row.worktree) {
+          const meta = node("div");
+          meta.className = "row-worktree";
+          meta.append(node("span", row.worktree.name));
+          if (row.worktree.more) meta.append(node("small", words().moreWorktrees(row.worktree.more)));
+          td.append(meta);
+        }
       } else {
         td.textContent = text;
       }
@@ -269,7 +313,9 @@ function renderRows(state, preserveSelect = true) {
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
-  if (focused) focusRow(focused);
+  placeDetail();
+  if (detailFocused) control.focus({preventScroll: true});
+  else if (focused) focusRow(focused);
 }
 
 function focusRow(id) {
@@ -280,6 +326,7 @@ function focusRow(id) {
 function renderDetail() {
   const row = chosen(states[active]);
   ui.detail.hidden = !row;
+  placeDetail();
   if (!row) return;
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
@@ -393,11 +440,13 @@ function render() {
   const isReport = active === "report";
   ui["weekly-open"].hidden = !writable || !isReport;
   ui["weekly-open"].textContent = words().weeklyOpen;
+  ui.results.dataset.view = active;
   ui.results.hidden = isReport;
   ui.controls.hidden = isReport || active === "settings";
   ui.report.hidden = !isReport;
   if (isReport) {
     ui.detail.hidden = true;
+    placeDetail();
     renderReport(state.data?.periods || []);
     return;
   }
