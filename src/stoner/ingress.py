@@ -24,6 +24,8 @@ from stoner import i18n, mailbox, store, timing
 from stoner.channels import Channel, ChannelError, Inbound, TokenConflict, redact
 
 ROLE = "dispatcher"
+POLL_HEARTBEAT = "stoner-poll-ok"
+POLL_HEARTBEAT_SEC = 300
 POLL_TIMEOUT = 25            # long poll 한 번의 최대 대기 (초)
 MANAGE_INTERVAL = 3          # 관리 흐름 주기 (초)
 HOOK_REVIEW = "dispatcher-hook-review"
@@ -2162,6 +2164,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     guard_exception.restart()  # M4: 이전 listen 의 일회 예외는 없음
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     backoff = 1
+    heartbeat_at = None
     try:
         worker.start()
         scopes.start()
@@ -2171,6 +2174,10 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
             try:
                 if step(conn, ch, POLL_TIMEOUT, alive=worker.is_alive):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
+                clock = time.monotonic()
+                if heartbeat_at is None or backoff > 1 or clock - heartbeat_at >= POLL_HEARTBEAT_SEC:
+                    _log(f"{POLL_HEARTBEAT} {channel}")
+                    heartbeat_at = clock
                 backoff = 1
             except ChannelError as e:
                 _log(t("받기 실패: {err}", err=e))

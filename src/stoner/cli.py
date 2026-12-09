@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -1572,6 +1573,16 @@ def main() -> None:
     cdx = cd.add_mutually_exclusive_group()
     cdx.add_argument("--revoke", metavar="ID", help=t("이 기기 연결을 끊음"))
     cdx.add_argument("--revoke-others", action="store_true", help=t("이 기기만 남기고 모두 끊음"))
+    check_p = sub.add_parser("check", help="Read-only periodic checks, with optional notification or HTML summary")
+    check_p.add_argument("--repo", action="append", default=[], help="GitHub OWNER/REPO (repeatable; default bitg4after/stoner)")
+    check_p.add_argument("--bfc-export", type=Path, help="local BFC SQLite export directory")
+    check_mode = check_p.add_mutually_exclusive_group()
+    check_mode.add_argument("--notify", action="store_true", help="wake the dispatcher once for new findings")
+    check_mode.add_argument("--summary", action="store_true", help="write an HTML summary to the report directory")
+    check_p.add_argument("--claude", default="claude", help="Claude executable for --summary")
+    check_p.add_argument("--model", default="sonnet", help="Claude model for --summary")
+    check_p.add_argument("--telegram", action="store_true", help="attach the HTML summary to Telegram")
+    check_p.add_argument("--print-launch-agent", action="store_true", help="print the macOS schedule plist to stdout")
     sched = sub.add_parser("install-schedule", help=t("launchd 로 주기 sync 등록 (PR·Jira 이벤트 감지)"))
     sched.add_argument("--interval", type=int, default=600, help=t("초 (기본 600)"))
     sched.add_argument("--dry-run", action="store_true")
@@ -1866,6 +1877,16 @@ def main() -> None:
     elif args.command == "query":
         from stoner import query
         raise SystemExit(query.main(args.sql, args.tables, args.limit, args.json, args.raw))
+    elif args.command == "check":
+        from stoner import periodic_check
+        if args.telegram and not args.summary:
+            parser.error("--telegram requires --summary")
+        if args.print_launch_agent and not (args.notify or args.summary):
+            parser.error("--print-launch-agent requires --notify or --summary")
+        try:
+            periodic_check.main(args)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"check: {type(exc).__name__} · 점검 후속 작업 실패") from None
     elif args.command == "install-schedule":
         if args.report:
             install.install_report_schedule(args.report, args.at, args.slack, args.dry_run, args.uninstall,
