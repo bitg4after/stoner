@@ -136,18 +136,24 @@ def _identity() -> list[str]:
     return out
 
 
-def scrub(text: str, secrets: tuple[str, ...] = ()) -> str:
-    """사건·제보에 넣기 전에 가림: 토큰·URL 속 키(channels.redact + GitHub·Anthropic·OpenAI·AWS 키·JWT·Bearer·key=value),
-    알려진 비밀값(정확히 일치), 경로(따옴표 안·file:·공백 든 홈 경로·상대 경로 포함, stoner 안은 상대 경로, 밖은 파일 이름만),
-    이메일, 대화·사용자·그룹 ID, 지갑·긴 hex, 티켓 키, 세션 UUID, OS 사용자명·호스트명."""
+def scrub_credentials(text: str, secrets: tuple[str, ...] = ()) -> str:
     from stoner.channels import redact
-    if not text:
-        return text
+
     for s in sorted((s for s in secrets if s and len(s) >= 6), key=len, reverse=True):
         text = text.replace(s, "[가림]")
     text = redact(text)
     for rx, rep in _TOKENS:
         text = rx.sub(rep, text)
+    return text
+
+
+def scrub(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """사건·제보에 넣기 전에 가림: 토큰·URL 속 키(channels.redact + GitHub·Anthropic·OpenAI·AWS 키·JWT·Bearer·key=value),
+    알려진 비밀값(정확히 일치), 경로(따옴표 안·file:·공백 든 홈 경로·상대 경로 포함, stoner 안은 상대 경로, 밖은 파일 이름만),
+    이메일, 대화·사용자·그룹 ID, 지갑·긴 hex, 티켓 키, 세션 UUID, OS 사용자명·호스트명."""
+    if not text:
+        return text
+    text = scrub_credentials(text, secrets)
     text = _EMAIL.sub("<email>", text)
     text = _QUOTED_PATH.sub(lambda m: m.group(1) + _short(m.group(2)) + m.group(1), text)
     text = _FILE_URL.sub(lambda m: "file:" + _short(m.group(1)), text)

@@ -81,6 +81,7 @@ _EN = {
     "--explain 은 --to new 를 지원하지 않음": "--explain does not support --to new",
     "보내면: {verdict} (capability_routing={mode}, 명시 대상 {explicit})":
         "on send: {verdict} (capability_routing={mode}, explicit targets {explicit})",
+    "답장에 선택지 첨부 (question·options)": "attach structured choices to a reply (question and options)",
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
@@ -174,7 +175,13 @@ _EN = {
     "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)":
         "on: away mode, permission prompts are decided by your channel answer (Telegram /away on|off)",
     "MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API": "MCP server (stdio) — agent API shared by Claude and Codex",
-    "현황 TUI (DB 만 읽음, 주기 갱신)": "status TUI (reads the DB only, refreshes periodically)",
+    "--write 는 웹 화면에서만 사용 가능": "--write is only available in web mode",
+    "웹에서 변경과 메시지 전송 허용": "Enable edits and message sending in the web dashboard",
+    "브라우저에서 읽기 전용으로 보기 (기본)": "Use the read-only web dashboard (default)",
+    "터미널 화면으로 보기": "Use the terminal dashboard",
+    "--web 은 --once·--keys 와 함께 쓸 수 없음": "--web cannot be used with --once or --keys",
+    "--web 갱신 주기는 양수여야 함": "--web requires a positive interval",
+    "현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)": "Web and terminal dashboards (read-only, auto-refresh)",
     "갱신 주기 초 (기본 5)": "refresh interval in seconds (default 5)",
     "한 화면만 출력하고 종료": "print one screen and exit",
     "터미널이 보내는 키 확인 (단축키가 안 먹을 때)": "show the keys your terminal sends (when shortcuts do not work)",
@@ -751,6 +758,14 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
+    if args.choices is not None and not args.reply:
+        raise failed("--choices requires --reply")
+    try:
+        choices = json.loads(args.choices) if args.choices is not None else None
+        if args.choices is not None and choices is None:
+            raise ValueError("choices must be an object")
+    except ValueError as e:
+        raise failed(str(e))
     if args.json and not args.explain:
         raise failed(t("--json 은 --explain 과 함께만"))
     if args.reassign and (args.kind != "handoff" or args.reply):
@@ -835,7 +850,7 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
-                                  supersedes=args.supersedes, lineage=lineage)
+                                  supersedes=args.supersedes, lineage=lineage, choices=choices)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -978,6 +993,12 @@ def cmd_inbox(args: argparse.Namespace) -> None:
             print(line)
         for line in _preview(m.body):
             print(f"    {line}")
+        if m.kind == "reply":
+            from stoner import reply_choices
+            if choices := reply_choices.for_message(conn, m.id):
+                print(f"    {reply_choices.heading()}")
+                for line in reply_choices.display(choices).splitlines():
+                    print(f"    {line}")
         if task_line := mailbox.assignment_line(conn, m):
             print(task_line)
         if folded:
@@ -1445,7 +1466,27 @@ def cmd_close(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def top_web_requested() -> bool:
+    if sys.argv[1:2] != ["top"]:
+        return False
+    # Match argparse's unambiguous abbreviations here before building the localized parser.
+    flags = [arg for arg in sys.argv[2:] if arg.startswith("--") and len(arg) > 2]
+    return any("--web".startswith(arg) for arg in flags) or not any(
+        option.startswith(arg) for arg in flags for option in ("--tui", "--once", "--keys")
+    )
+
+
 def main() -> None:
+    if top_web_requested():
+        from stoner import top_web
+
+        with i18n.using_language(top_web.startup_language()):
+            _main()
+        return
+    _main()
+
+
+def _main() -> None:
     parser = _Parser(prog="stoner")
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help=t("worktree·PR·Jira·에이전트 현황 조회 (읽기 전용)"))
@@ -1509,7 +1550,11 @@ def main() -> None:
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
-    top_p = sub.add_parser("top", help=t("현황 TUI (DB 만 읽음, 주기 갱신)"))
+    top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)"))
+    display = top_p.add_mutually_exclusive_group()
+    display.add_argument("--web", action="store_true", help=t("브라우저에서 읽기 전용으로 보기 (기본)"))
+    display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
+    top_p.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용"))
     top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
     top_p.add_argument("--once", action="store_true", help=t("한 화면만 출력하고 종료"))
     top_p.add_argument("--cols", type=int, default=160, help=t("--once 출력 폭"))
@@ -1681,6 +1726,7 @@ def main() -> None:
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
+    send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))
     send.add_argument("--priority", choices=["normal", "wake"], default="normal")
     send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))
     send.add_argument("--attach", action="append", default=[], metavar="PATH",
@@ -1832,6 +1878,17 @@ def main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    if args.command == "top" and args.write and (args.tui or args.once or args.keys):
+        top_p.error(t("--write 는 웹 화면에서만 사용 가능"))
+    if args.command == "top" and (args.web or not (args.tui or args.once or args.keys)):
+        from stoner import top_web
+
+        if args.once or args.keys:
+            top_p.error(t("--web 은 --once·--keys 와 함께 쓸 수 없음"))
+        if args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        top_web.run(args.root, args.interval, writable=args.write)
+        return
     from stoner import features
     if gate := features.gate_command(args.command, report=getattr(args, "report", None),
                                      uninstall=bool(getattr(args, "uninstall", False))):

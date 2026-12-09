@@ -12,7 +12,7 @@ import urllib.error
 
 import pytest
 
-from stoner import adapters, cli, guard, hook, ingress, mailbox, mcp_server, store
+from stoner import adapters, cli, guard, hook, ingress, mailbox, mcp_server, remote, store
 from stoner.channels import ChannelError, Inbound
 from stoner.channels.telegram import bot as telegram
 
@@ -1823,6 +1823,37 @@ def relay_setup(conn):
         ingress.assign(conn, "disp", 20.0)
         store.set_setting(conn, "slack_allowed_users", "U0, U1")
     return SlackChannel()
+
+
+@pytest.mark.parametrize("menu", [None, ["Keep", "Switch"], ["One", "Two"]])
+def test_cli_reply_choices_follow_the_slack_request_thread(conn, relay_setup, monkeypatch, capsys, menu):
+    ch = relay_setup
+    (_, inbound), = ingest(conn, ch, slack_msg(1, "결정이 필요한 일"))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "disp")
+    choices = {"question": "Which route?", "options": [
+        {"label": "Keep", "recommended": True, "impact": "No rollout"}, {"label": "Switch"},
+    ]}
+    monkeypatch.setattr(sys, "argv", ["stoner", "send", "어느 쪽으로 할까요?", "--reply", inbound.message_id,
+                                      "--choices", json.dumps(choices)])
+    cli.main()
+    reply_id = capsys.readouterr().out.split()[0]
+    assert conn.execute("SELECT body FROM message WHERE id = ?", (reply_id,)).fetchone()[0] == "어느 쪽으로 할까요?"
+    if menu:
+        ch.send_buttons = lambda *_: None
+        monkeypatch.setattr(remote, "post_asks", lambda *_: None)
+        with conn:
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at, ask_msg) "
+                         "VALUES ('menu', 'disp', 'choice', 'Which route?', ?, 'forwarded', ?, ?)",
+                         (json.dumps(menu), time.time(), reply_id))
+    ch.sent.clear()
+    assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 1
+    (thread, text, target), = ch.sent
+    assert (thread, target) == ("D1", "D1:1")
+    if menu == ["Keep", "Switch"]:
+        assert text == "어느 쪽으로 할까요?"
+    else:
+        assert text.endswith("선택지\nWhich route?\n1. Keep (권장) — No rollout\n2. Switch")
+    assert ingress.flush_outbound(conn, ch, time.time(), log=lambda *_: None) == 0
 
 
 def handoff(conn, sender, ref, body="dispatcher 요약", to="w1") -> str:

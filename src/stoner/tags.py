@@ -234,6 +234,10 @@ def settle(conn) -> None:
 
 def by_unit(conn) -> dict[str, list[str]]:
     settle(conn)
+    return read_by_unit(conn)
+
+
+def read_by_unit(conn) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     # 티켓 작업이 된 worktree 의 옛 untracked 작업은 settle 이 태그를 옮겼으니 뺌 (목록에 두 번 나오지 않게)
     for unit, name in conn.execute(
@@ -504,6 +508,17 @@ def add_task(conn, task_id: int, names, now: float, source: str | None) -> None:
         [(task_id, n, source, now) for n in names])
 
 
+def remove_task(conn, task_id: int, names, now: float) -> None:
+    conn.executemany("UPDATE task_tag SET removed_at = ? WHERE task_id = ? AND tag = ?",
+                     [(now, task_id, name) for name in names])
+
+
+def task_tags(conn, task_id: int) -> list[str]:
+    return [name for (name,) in conn.execute(
+        "SELECT tag FROM task_tag WHERE task_id = ? AND removed_at IS NULL ORDER BY tag", (task_id,),
+    )]
+
+
 def task_id_for(conn, ref: str) -> int:
     from stoner import tasks
     task = tasks.get(conn, ref)
@@ -520,8 +535,7 @@ def tag_task(conn, ref: str, tags, now: float, source: str | None, remove: bool 
         require_defined(conn, names)
     with conn:
         if remove:
-            conn.executemany("UPDATE task_tag SET removed_at = ? WHERE task_id = ? AND tag = ?",
-                             [(now, task_id, n) for n in names])
+            remove_task(conn, task_id, names, now)
         else:
             add_task(conn, task_id, names, now, source)
     return task_id, names

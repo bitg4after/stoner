@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="@LANG@" data-interval="@INTERVAL@" data-writable="@WRITE@">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>stoner top</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="shell">
+    <div class="brand">
+      <button id="stone" type="button" aria-label="돌멩이 터뜨리기">@STONE@</button>
+      <span class="wordmark">stoner <span>top</span></span>
+    </div>
+    <p id="status" role="status">연결 중…</p>
+    <time id="updated"></time>
+  </header>
+  <div id="weekly-progress" hidden>
+    <span id="weekly-spinner" aria-hidden="true" hidden></span>
+    <p id="weekly-status" role="status"></p>
+    <a id="weekly-result" hidden></a>
+    <button id="weekly-dismiss" type="button" hidden></button>
+  </div>
+  <div class="layout">
+    <nav id="views" aria-label="현황 화면"></nav>
+    <main>
+      <header class="section-head">
+        <h1 id="heading">할 일</h1>
+        <div id="controls" class="controls">
+          <input type="search" id="search" aria-label="검색" placeholder="검색">
+          <select id="audience" aria-label="대상" hidden></select>
+          <select id="filter" aria-label="필터" hidden></select>
+          <button id="new-item" type="button" hidden></button>
+        </div>
+      </header>
+      <div id="task-states" role="group" aria-label="할 일 상태" hidden></div>
+      <div id="results" class="results">
+        <section id="list" aria-labelledby="heading">
+          <p id="count" hidden></p>
+          <div class="table-wrap">
+            <table>
+              <thead id="headers"></thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <p id="empty" hidden>항목 없음</p>
+        </section>
+        <aside id="detail" aria-labelledby="detail-title" hidden>
+          <header>
+            <h2 id="detail-title"></h2>
+            <button id="close" type="button" aria-label="상세 닫기">×</button>
+          </header>
+          <div id="session-tags" hidden></div>
+          <nav id="references" aria-label="관련 링크" hidden></nav>
+          <button id="edit-task-state" type="button" hidden></button>
+          <button id="task-quick-done" type="button" hidden></button>
+          <span id="task-quick-status" role="status" hidden></span>
+          <button id="edit-item" type="button" hidden></button>
+          <dl id="facts"></dl>
+          <div id="session-worktrees" hidden></div>
+          <div id="links"></div>
+        </aside>
+      </div>
+      <section id="weekly-controls" aria-labelledby="weekly-title" hidden>
+        <h2 id="weekly-title"></h2>
+        <div class="weekly-options">
+          <label><input id="weekly-summary" type="checkbox"><span id="weekly-summary-label"></span></label>
+          <button id="weekly-publish" type="button"></button>
+        </div>
+      </section>
+      <section id="report" aria-labelledby="heading" hidden></section>
+      <section id="weekly-history" aria-labelledby="weekly-history-title" hidden>
+        <h2 id="weekly-history-title"></h2>
+        <p id="weekly-empty"></p>
+        <ul id="weekly-entries"></ul>
+      </section>
+    </main>
+  </div>
+  <dialog id="editor" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <h2 id="edit-title"></h2>
+      <div id="edit-fields"></div>
+      <p id="edit-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="cancel-edit" type="button">취소</button>
+        <button id="save-edit" type="submit">저장</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

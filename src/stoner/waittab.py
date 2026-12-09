@@ -99,15 +99,15 @@ PENDING_SQL = "cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2"
 
 
 def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, move: bool = True,
-         tool_use_id: str | None = None, dispatcher_key: str | None = None) -> bool:
+         tool_use_id: str | None = None, dispatcher_key: str | None = None, reply_id: str | None = None) -> bool:
     """기다림 기록, move 면 탭 옮기기도. 기록만은 동기 PermissionRequest hook(창이 뜨기 전)에서,
     탭 옮기기는 async Notification hook 에서 (터미널 조회·이동이 권한 창을 늦추지 않게).
     방금 푼 기록에 늦게 온 Notification 이면 아무것도 안 함 (False)."""
     with conn:
         # 병렬 훅이 같은 대기를 열 때도 첫 기록만 쓰도록 INSERT 부터 실행.
-        conn.execute("INSERT INTO session_wait (session_id, since, reason, tool_use_id, dispatcher_wait_key) "
-                     "VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO NOTHING",
-                     (session_id, now, reason, tool_use_id, dispatcher_key))
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, tool_use_id, dispatcher_wait_key, reply_id) "
+                     "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO NOTHING",
+                     (session_id, now, reason, tool_use_id, dispatcher_key, reply_id))
         since, cleared_at, failures, waited_tool, prior_key, dispatcher_since = conn.execute(
             "SELECT since, cleared_at, restore_failures, tool_use_id, dispatcher_wait_key, dispatcher_wait_since "
             "FROM session_wait WHERE session_id = ?", (session_id,)).fetchone()
@@ -119,15 +119,15 @@ def mark(conn: sqlite3.Connection, session_id: str, reason: str, now: float, *, 
                 dispatcher_since = since if dispatcher_since is None else dispatcher_since
             else:
                 dispatcher_since = None
-            conn.execute("UPDATE session_wait SET since = ?, reason = ?, tool_use_id = ?, cleared_at = NULL, "
+            conn.execute("UPDATE session_wait SET since = ?, reason = ?, tool_use_id = ?, reply_id = ?, cleared_at = NULL, "
                          "dispatcher_wait_key = ?, dispatcher_wait_since = ?, restore_failures = 0"
                          + ("" if failures else ", mode = NULL, target = NULL, origin = NULL, "
                             "origin_index = NULL, old_title = NULL") + " WHERE session_id = ?",
-                         (now, reason, tool_use_id, dispatcher_key, dispatcher_since, session_id))
+                         (now, reason, tool_use_id, reply_id, dispatcher_key, dispatcher_since, session_id))
         elif tool_use_id and tool_use_id != waited_tool:
             # 열린 대기에 새 확인 창(PermissionRequest, 다른 도구 키)이 옴: 앞 창의 대기가 정리 hook 누락으로 남은 것 →
             # 새 창이 대기를 이어받음 (since·탭 옮긴 기록은 그대로). Notification 은 tool_use_id 가 없어 여기에 안 옴
-            conn.execute("UPDATE session_wait SET tool_use_id = ? WHERE session_id = ? AND cleared_at IS NULL",
+            conn.execute("UPDATE session_wait SET tool_use_id = ?, reply_id = NULL WHERE session_id = ? AND cleared_at IS NULL",
                          (tool_use_id, session_id))
         claimed = move and enabled(conn) and conn.execute(
             "UPDATE session_wait SET mode = 'pending' WHERE session_id = ? AND mode IS NULL AND cleared_at IS NULL",

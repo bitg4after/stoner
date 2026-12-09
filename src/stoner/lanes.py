@@ -300,17 +300,17 @@ def ask_replies(conn, now: float) -> list[str]:
     선택 대기(ask-reply)로 기록. 할 일표 '선택 대기'·탭 옮기기(wait_tab)는 다른 대기와 같고, 답이 들어가 새 턴이 시작되면 풀림.
     레인 설정(lane_tabs·lane_ask_text)과 상관없이 늘 함. 같은 턴에 한 번만, dispatcher 는 뺌. 기록한 세션 ID 목록."""
     role = ingress.get_role(conn)
-    latest: dict[str, tuple[str, float]] = {}
-    for sender, recipient, body, at in conn.execute(
-            "SELECT r.sender, h.to_value, r.body, r.created_at FROM message r JOIN message h ON h.id = r.reply_to "
+    latest: dict[str, tuple[str, float, str]] = {}
+    for sender, recipient, body, at, reply_id in conn.execute(
+            "SELECT r.sender, h.to_value, r.body, r.created_at, r.id FROM message r JOIN message h ON h.id = r.reply_to "
             "WHERE r.kind = 'reply' AND h.kind = 'handoff' AND h.to_type = 'session' "
-            f"AND h.state IN ({','.join('?' * len(OPEN_STATES))}) AND r.created_at > ? ORDER BY r.created_at",
+            f"AND h.state IN ({','.join('?' * len(OPEN_STATES))}) AND r.created_at > ? ORDER BY r.created_at, r.rowid",
             (*OPEN_STATES, now - REPLY_WINDOW)):
         sid = store.resolve_session(conn, sender)
         if sid == store.resolve_session(conn, recipient):
-            latest[sid] = (body, at)
+            latest[sid] = (body, at, reply_id)
     marked = []
-    for sid, (body, at) in latest.items():
+    for sid, (body, at, reply_id) in latest.items():
         if role and sid == role.session_id:
             continue
         start, end, _ = _turn(conn, sid)
@@ -322,7 +322,7 @@ def ask_replies(conn, now: float) -> list[str]:
         if conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND (cleared_at IS NULL OR since >= ?)",
                         (sid, end)).fetchone():
             continue
-        if ASKS(body) and waittab.mark(conn, sid, REPLY_REASON, now):
+        if ASKS(body) and waittab.mark(conn, sid, REPLY_REASON, now, reply_id=reply_id):
             marked.append(sid)
     return marked
 

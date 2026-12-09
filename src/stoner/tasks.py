@@ -18,7 +18,7 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass, field
 
-from stoner import i18n, lanes, store
+from stoner import i18n, lanes, reply_choices, store
 
 _EN = {
     "진행 중": "running", "리뷰": "review", "선택 대기": "waiting", "유휴": "idle", "다른 세션 대기": "waiting for session",
@@ -495,6 +495,7 @@ class Row:
     reply: str | None
     done_by: float | None = None
     tags: list[str] = field(default_factory=list)  # 할 일 태그 (task_tag)
+    choices: dict | None = None
 
     @property
     def latest_completion(self) -> float | None:
@@ -577,16 +578,50 @@ def has_open_for_session(conn: sqlite3.Connection, sid: str) -> bool:
     return any(_effective_task(conn, record)[0].state in OPEN_STATES for record in rows)
 
 
-def _view_row(conn, record, now: float, quiet_after: float) -> Row:
+def _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, *, web):
+    from_reply = reason == lanes.REPLY_REASON and reply_id
+    from_tool = reason == "question" and tool_id and not web
+    if not task.handoff_id or not (from_reply or from_tool):
+        return None
+    assigned_at = conn.execute("SELECT max(assigned_at) FROM assignment WHERE task_id = ?", (task.id,)).fetchone()[0]
+    since = max(assigned_at or 0, prompt_at or 0)
+    if from_reply:
+        row = conn.execute(
+            "SELECT id, sender, reply_choices FROM message WHERE kind = 'reply' AND reply_to = ? "
+            "AND created_at >= ? AND sender IN (?, (SELECT sender FROM message WHERE id = ?)) "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task.handoff_id, since, task.owner, reply_id),
+        ).fetchone()
+        if row and row[0] == reply_id and store.resolve_session(conn, row[1]) == task.owner:
+            choices = reply_choices.load(row[2])
+            if choices and (not web or choices["show_on_web"]):
+                return choices
+    else:
+        from stoner import remote
+        rows = remote._rows(conn, "session_id = ? AND wait_key = ? AND kind = 'choice' "
+                            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task.owner, tool_id))
+        if rows:
+            ask = rows[0]
+            if (ask["choice_request"] == task.handoff_id and ask["options"] and not ask["truncated"]
+                    and (ask["origin_at"] or ask["created_at"]) >= since
+                    and not ask["danger"] and ask["state"] in ("recorded", "queued", "forwarded", "posting", "sent")
+                    and not remote._moved_on(conn, ask)):
+                return {"question": ask["summary"],
+                        "options": [{"label": label} for label in json.loads(ask["options"])]}
+    return None
+
+
+def _view_row(conn, record, now: float, quiet_after: float, *, include_reply: bool = True) -> Row:
     task, done_by = _effective_task(conn, record)
-    reply = _reply(conn, task)
-    task.note = _one_line(reply, NOTE_MAX) or None
+    reply = _reply(conn, task) if include_reply else None
+    if include_reply:
+        task.note = _one_line(reply, NOTE_MAX) or None
     session = conn.execute(
-        "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent FROM agent_session s "
+        "SELECT w.reason, w.since, s.last_seen_at, s.ended_at, s.title, s.pid, s.agent, "
+        "w.reply_id, w.tool_use_id, s.last_prompt_at FROM agent_session s "
         "LEFT JOIN session_wait w ON w.session_id = s.session_id AND w.cleared_at IS NULL "
         "WHERE s.session_id = ?", (task.owner,),
     ).fetchone()
-    reason, since, seen, ended, otitle, pid, agent = session or (None,) * 7
+    reason, since, seen, ended, otitle, pid, agent, reply_id, tool_id, prompt_at = session or (None,) * 10
     if task.state in DONE_STATES:
         return Row(task, task.state, None, None, None, False, otitle, reply, done_by)
     # Codex 대화들은 app-server 데몬 pid 하나를 같이 씀 → pid 로는 못 봄. sync 가 열린 rollout 파일로 남긴 종료 기록만
@@ -604,20 +639,24 @@ def _view_row(conn, record, now: float, quiet_after: float) -> Row:
     last = max(task.updated_at, seen or 0)
     # 권한·질문 창이 떠 있는 동안만 빼고 조용 판정 (손으로 waiting-user 로 둔 줄도 오래 그대로면 표시)
     quiet = last if not reason and not ended and now - last >= quiet_after else None
-    return Row(task, shown, reason, since, quiet, ended, otitle, reply)
+    choices = None
+    if shown == "waiting-user" and record[len(COLUMNS)] in lanes.OPEN_STATES:
+        choices = _waiting_choices(conn, task, reason, reply_id, tool_id, prompt_at, web=not include_reply)
+    return Row(task, shown, reason, since, quiet, ended, otitle, reply, choices=choices)
 
 
-def detail(conn: sqlite3.Connection, task_id: int, now: float) -> Row | None:
+def detail(conn: sqlite3.Connection, task_id: int, now: float, *, include_reply: bool = True) -> Row | None:
     from stoner import tags as tag_mod
     record = conn.execute(_VIEW_SQL + "WHERE t.id = ?", (task_id,)).fetchone()
     if not record:
         return None
-    row = _view_row(conn, record, now, stale_sec(conn))
+    row = _view_row(conn, record, now, stale_sec(conn), include_reply=include_reply)
     row.tags = tag_mod.by_task(conn).get(task_id, [])
     return row
 
 
-def board(conn: sqlite3.Connection, now: float, tag: str | None = None) -> tuple[list[Row], list[Row]]:
+def board(conn: sqlite3.Connection, now: float, tag: str | None = None, *,
+          include_reply: bool = True) -> tuple[list[Row], list[Row]]:
     """Return open and recently finished requests. tag: 이 태그가 붙은 할 일만."""
     from stoner import tags as tag_mod
     name = tag_mod.clean(tag) if tag else None
@@ -630,7 +669,7 @@ def board(conn: sqlite3.Connection, now: float, tag: str | None = None) -> tuple
     quiet_after = stale_sec(conn)
     open_rows, done_rows = [], []
     for record in rows:
-        row = _view_row(conn, record, now, quiet_after)
+        row = _view_row(conn, record, now, quiet_after, include_reply=include_reply)
         row.tags = task_tags.get(row.task.id, [])
         if name and name not in row.tags:
             continue
@@ -671,6 +710,9 @@ def _line(row: Row, now: float) -> str:
         parts.append(report.ago(task.updated_at, now))
     if row.quiet_since is not None:
         parts.append(t("⚠ {when} 조용", when=_dur(now - row.quiet_since)))
+    if row.choices:
+        labels = " / ".join(reply_choices.option_lines(row.choices, compact=True))
+        parts.append(f"{reply_choices.heading()} {labels}")
     if task.next_step:
         parts.append(t("다음: {text}", text=task.next_step))
     elif task.note:

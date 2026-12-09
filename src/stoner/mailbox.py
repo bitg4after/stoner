@@ -204,7 +204,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
          reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
-         supersedes=()) -> str:
+         supersedes=(), choices=None) -> str:
     """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
     닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
     reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
@@ -219,6 +219,11 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
     받은 세션이 작업한 작업에는 tags.settle 이 붙임. tag_new: '이름=설명' 새 태그를 만들어 같이 붙임 (dispatcher·터미널만,
     tags.new_notice 로 알림)."""
+    if choices is not None:
+        from stoner import reply_choices
+        if kind != "reply" or not reply_to:
+            raise ValueError("choices requires a reply")
+        choices = reply_choices.validate(choices)
     if kind not in KINDS or to_type not in TO_TYPES:
         raise ValueError(f"kind={kind} to_type={to_type}")
     if to_type != "broadcast" and not to_value:
@@ -270,9 +275,10 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now, refs, reply_to):
         raise ValueError(t("보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)"))
     conn.execute(
-        f"INSERT INTO message ({COLUMNS}, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT INTO message ({COLUMNS}, expires_at, reply_choices) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (msg_id, kind, sender, to_type, to_value, ticket_key, subject, body[:body_limit], json.dumps(list(refs)),
-         reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl),
+         reply_to, priority, "submitted" if kind == "handoff" else "open", now, now + ttl,
+         json.dumps(choices, ensure_ascii=False) if choices is not None else None),
     )
     conn.executemany("INSERT INTO message_attachment (message_id, path) VALUES (?, ?)", [(msg_id, f) for f in files])
     if sender_verified is False:  # 메시지와 같은 트랜잭션: 다른 프로세스가 표시 붙은 채로 먼저 전달하지 않게
@@ -811,6 +817,12 @@ def handoff_lines(conn: sqlite3.Connection | None, messages) -> list[str]:
     return lines
 
 
+def body_with_choices(conn, message_id, body):
+    from stoner import reply_choices
+    choices = reply_choices.for_message(conn, message_id)
+    return reply_choices.append_to(body, choices) if choices else body
+
+
 def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> str:
     """에이전트 컨텍스트에 넣을 텍스트. 지시가 아니라 출처가 붙은 참고 정보임을 명시.
     conn 이 있으면 확인된 dispatcher 의 배정 표시(assignment_mark)와 dispatcher 가 넘긴 사용자 채널 요청 표시·원문 줄(user_mark)을 붙임.
@@ -825,7 +837,8 @@ def render(messages: list[Message], conn: sqlite3.Connection | None = None) -> s
         if original:
             lines.append(original)
         lines.extend(metadata_lines(m.ticket_key, m.subject, m.tags))
-        lines.extend(f"    {line}" for line in m.body.splitlines())
+        body = body_with_choices(conn, m.id, m.body) if conn is not None and m.kind == "reply" else m.body
+        lines.extend(f"    {line}" for line in body.splitlines())
         if m.refs:
             lines.append(f"    refs: {display_line(', '.join(m.refs))}")
         if conn is not None and (task_line := assignment_line(conn, m)):  # 메시지 묶음 끝 (원문 줄·본문 순서 유지)

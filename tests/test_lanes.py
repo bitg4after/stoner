@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from stoner import adapters, agents, hook, lanes, mailbox, remote, store, tabs, tasks, waittab
+from stoner import adapters, agents, hook, lanes, mailbox, remote, store, tabs, tasks, top, waittab
 from tests.test_waittab import FakeCmux, FakeHerdr, _viewing
 
 SID = "a" * 8 + "-0000-0000-0000-000000000001"
@@ -525,6 +525,80 @@ def test_ask_reply_shows_task_waiting_until_answer(conn, monkeypatch):
     assert tasks.detail(conn, tid, NOW + 51).shown_state == "working" and where(fake) == "stoner-idle"
     turn(conn, NOW + 50, NOW + 60)
     assert lanes.ask_replies(conn, NOW + 200) == []      # 새 턴엔 질문 회신이 없음
+
+
+@pytest.mark.parametrize("invalidate", ["new_reply", "reassign"])
+def test_reply_choices_are_bound_to_one_task_and_active_reply(conn, invalidate):
+    original = handoff(conn, "accepted")
+    other = handoff(conn, "accepted")
+    with conn:
+        first = tasks.add(conn, "First task", NOW - 500, owner=SID, handoff_id=original)
+        second = tasks.add(conn, "Second task", NOW - 500, owner=SID, handoff_id=other)
+        mailbox.send(conn, kind="reply", sender=SID, to_type="session", to_value="disp",
+                     body="Which route?", now=NOW - 20, reply_to=original,
+                     choices={"question": "Which route?", "options": [
+                         {"label": "Keep", "recommended": True, "impact": "No rollout"},
+                         {"label": "Switch"},
+                     ]})
+    turn(conn, NOW - 100, NOW - 10)
+    assert lanes.ask_replies(conn, NOW + 25) == [SID]
+    assert tasks.detail(conn, first, NOW + 25).choices["options"][0]["label"] == "Keep"
+    assert tasks.detail(conn, second, NOW + 25).choices is None
+    assert "1) Keep (권장) / 2) Switch" in tasks.render(conn, NOW + 25)
+    _, lines = top._task_detail(conn, str(first), NOW + 25)
+    lines = "\n".join(line.text if isinstance(line, top.Item) else line for line in lines)
+    assert lines.index("선택지") < lines.index("원 요청") < lines.index("마지막 회신")
+    assert "1. Keep (권장) — No rollout" in lines
+    with conn:
+        if invalidate == "new_reply":
+            mailbox.send(conn, kind="reply", sender=SID, to_type="session", to_value="disp",
+                         body="Resolved", now=NOW + 26, reply_to=original)
+        else:
+            tasks.update(conn, first, NOW + 26, owner="disp")
+            tasks.update(conn, first, NOW + 26.5, owner=SID)
+    assert tasks.detail(conn, first, NOW + 27).choices is None
+    assert waittab.clear(conn, SID, NOW + 28, event="UserPromptSubmit")
+    assert tasks.detail(conn, first, NOW + 29).choices is None
+
+
+def test_live_tool_choices_match_active_handoff_and_tool_key(conn, monkeypatch):
+    original = handoff(conn, "accepted")
+    other = handoff(conn, "accepted")
+    monkeypatch.setattr(remote, "_choice_origin", lambda *_: ("slack", "thread", "author"))
+    payload = {"tool_name": "AskUserQuestion", "tool_use_id": "tool-1", "tool_input": {
+        "questions": [{"question": "Which route?", "options": [{"label": "Keep"}, {"label": "Switch"}]}],
+    }}
+    tool_key = waittab.tool_key(payload)
+    with conn:
+        first = tasks.add(conn, "First task", NOW - 500, owner=SID, handoff_id=original)
+        second = tasks.add(conn, "Second task", NOW - 500, owner=SID, handoff_id=other)
+        mailbox.mark_delivered(conn, [original], SID, "hook-inject", NOW - 20)
+        conn.execute("UPDATE agent_session SET choice_turn_request = ? WHERE session_id = ?", (original, SID))
+    assert waittab.mark(conn, SID, "question", NOW - 5, move=False, tool_use_id=tool_key)
+    with conn:
+        token = remote.record_permission(conn, SID, payload, NOW - 5)
+    assert [opt["label"] for opt in tasks.detail(conn, first, NOW).choices["options"]] == ["Keep", "Switch"]
+    assert tasks.detail(conn, second, NOW).choices is None
+    assert tasks.board(conn, NOW, include_reply=False)[0][0].choices is None
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = ?", (token,))
+    assert tasks.detail(conn, first, NOW).choices is None
+
+
+def test_reply_choice_schema_upgrades_existing_messages_and_waits(conn):
+    mid = handoff(conn, "accepted")
+    assert waittab.mark(conn, SID, lanes.REPLY_REASON, NOW, move=False)
+    with conn:
+        conn.execute("ALTER TABLE message DROP COLUMN reply_choices")
+        conn.execute("ALTER TABLE session_wait DROP COLUMN reply_id")
+        conn.execute("PRAGMA user_version = 0")
+    db = store.connect(own_schema=True)
+    try:
+        assert db.execute("SELECT body, reply_choices FROM message WHERE id = ?", (mid,)).fetchone() == ("일", None)
+        assert db.execute("SELECT reason, reply_id FROM session_wait WHERE session_id = ?", (SID,)).fetchone() == (
+            lanes.REPLY_REASON, None)
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize("case", ["statement", "done-handoff", "open-turn", "dispatcher", "later-statement"])

@@ -1,0 +1,534 @@
+"""Read-only projections for the browser. TUI details may contain private records."""
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_web_write
+
+t = i18n.translator({
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
+    "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
+    "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
+    "대기 설명": "Waiting details", "대기 대상 미기록": "Waiting session not recorded",
+    "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
+    "무작위": "Random", "오늘": "Today", "이번 주": "This week", "활동 세션": "Active sessions", "메시지": "Messages",
+    "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
+    "시스템 알림": "System notification", "사용자 메시지": "User message", "세션 메시지": "Session message",
+    "Slack 메시지": "Slack message", "Google 문서": "Google document",
+    "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
+})
+
+
+def _when(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _text(value: str | None) -> str:
+    return incident.scrub_credentials(value or "")[:4000]
+
+
+def _row(ref, cells, *, tone="", filters=(), facts=(), links=()):
+    return {"id": _text(str(ref)), "cells": [_text(v) for v in cells], "tone": tone,
+            "filters": [_text(v) for v in filters], "facts": [[k, _text(v)] for k, v in facts],
+            "links": [[tab, _text(str(target)), _text(label)] for tab, target, label in links if target]}
+
+
+_GITHUB_LINK = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(pull|issues)/([1-9]\d*)/?")
+_JIRA_LINK = re.compile(r"(https://[A-Za-z0-9.-]+(?::[0-9]+)?/(?:[A-Za-z0-9._-]+/)*)browse/([A-Z][A-Z0-9_]*-[0-9]+)/?")
+_TICKET_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+_SLACK_MESSAGE = re.compile(r"/archives/([CDG][A-Z0-9]+)/p([0-9]{10,20})/?")
+_DOC_LINK = re.compile(r"https://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[A-Za-z0-9_-]+"
+                       r"(?:/edit|/view|/preview)?/?")
+
+
+def _links_in(text):
+    return [url.rstrip(".,;!?") for url in re.findall(r"https://[^\s<>()\[\]`\"'|]+", text or "")]
+
+
+def _resource_link(url, jira_base):
+    if not isinstance(url, str):
+        return None
+    if match := _GITHUB_LINK.fullmatch(url):
+        prefix = "PR" if match[1] == "pull" else "Issue"
+        return f"{prefix} #{match[2]}", url.rstrip("/")
+    if match := _JIRA_LINK.fullmatch(url):
+        if match[1] + "browse" == jira_base or urlsplit(match[1]).hostname.endswith(".atlassian.net"):
+            return match[2], url.rstrip("/")
+    try:
+        parts = urlsplit(url)
+        document = parts._replace(query="", fragment="").geturl()
+        if _DOC_LINK.fullmatch(document):
+            return "Google 문서", document.rstrip("/")
+        if parts.scheme == "https" and re.fullmatch(r"[a-z0-9-]+\.slack\.com", parts.netloc):
+            if match := _SLACK_MESSAGE.fullmatch(parts.path):
+                params = parse_qs(parts.query, max_num_fields=12)
+                thread = params.get("thread_ts", [""])[0]
+                query = urlencode({"thread_ts": thread, "cid": match[1]}) if re.fullmatch(r"[0-9]{10}\.[0-9]{6}", thread) else ""
+                return "Slack 메시지", parts._replace(path=parts.path.rstrip("/"), query=query, fragment="").geturl()
+    except ValueError:
+        return None
+    return None
+
+
+PROMPT_LINKS_VIEW = "_top_web_prompt_links"
+
+
+def install_prompt_link_projection(conn):
+    """Project approved request text to resource URLs before returning it to the list code."""
+    def project(text):
+        links = [link[1] for url in _links_in(text) if (link := _resource_link(url, ""))]
+        return json.dumps(links[:20])
+
+    conn.create_function("top_web_resource_urls", 1, project, deterministic=True)
+    conn.execute(f"""
+        CREATE TEMP VIEW {PROMPT_LINKS_VIEW} AS
+            SELECT 'message' AS kind, m.id, top_web_resource_urls(m.body) AS urls
+            FROM message m WHERE m.kind = 'handoff' OR EXISTS (
+                SELECT 1 FROM inbound i WHERE i.message_id = m.id AND m.sender = 'external:' || i.channel
+                AND i.forwarded = 0 AND i.peer = 0 AND i.status = 'routed'
+            )
+            UNION ALL
+            SELECT 'terminal', id, top_web_resource_urls(text) FROM terminal_prompt
+    """)
+
+
+def _task_references(conn, task, tags, jira_base):
+    links = {}
+
+    def add(url):
+        if link := _resource_link(url, jira_base):
+            label, safe_url = link
+            links[safe_url] = t(label)
+
+    keys = {tag.upper() for tag in tags if _TICKET_KEY.fullmatch(tag.upper())}
+    keys.update(re.findall(r"\b[A-Z][A-Z0-9_]*-[0-9]+\b", task.title))
+    # Only resource URLs are copied from the already stored task fields.
+    for value in (task.title, task.next_step, task.note):
+        for url in _links_in(value):
+            add(url)
+    records = conn.execute(
+        "SELECT ticket_key, refs, id, sender FROM message WHERE id IN (?, ?) "
+        "OR (reply_to IN (?, ?) AND sender = ? AND kind = 'reply') ORDER BY created_at DESC LIMIT 20",
+        (task.source_id, task.handoff_id, task.source_id, task.handoff_id, task.owner),
+    )
+    for (urls,) in conn.execute(
+        f"SELECT urls FROM temp.{PROMPT_LINKS_VIEW} WHERE kind='message' AND id IN (?, ?)",
+        (task.source_id, task.handoff_id),
+    ):
+        for url in json.loads(urls):
+            add(url)
+    for key, refs, message_id, sender in records:
+        if key:
+            keys.add(key)
+        try:
+            refs = json.loads(refs) if refs else []
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(refs, list):
+            continue
+        for url in refs[:20]:
+            add(url)
+        if message_id == task.handoff_id and mailbox.is_dispatcher(conn, sender):
+            dispatcher = store.resolve_session(conn, sender)
+            for ref in refs[:20]:
+                if not isinstance(ref, str) or not ref.startswith("#"):
+                    continue
+                prompt = conn.execute("SELECT session_id FROM terminal_prompt WHERE id = ?", (ref[1:],)).fetchone()
+                if prompt and store.resolve_session(conn, prompt[0]) == dispatcher:
+                    (urls,) = conn.execute(
+                        f"SELECT urls FROM temp.{PROMPT_LINKS_VIEW} WHERE kind='terminal' AND id=?",
+                        (ref[1:],),
+                    ).fetchone()
+                    for url in json.loads(urls):
+                        add(url)
+
+    units = set(keys)
+    for uid, key in conn.execute(
+        "SELECT w.work_unit_id, u.ticket_key FROM spawned_work s JOIN worktree w ON w.path = s.cwd "
+        "JOIN work_unit u ON u.id = w.work_unit_id WHERE s.handoff_id = ?", (task.handoff_id,),
+    ):
+        units.add(uid)
+        if key:
+            keys.add(key)
+    for key in sorted(keys):
+        if jira_base and _TICKET_KEY.fullmatch(key):
+            add(f"{jira_base}/{key}")
+    if units:
+        marks = ", ".join("?" for _ in units)
+        for (url,) in conn.execute(
+            f"SELECT p.url FROM pull_request p LEFT JOIN work_unit u ON u.id = p.work_unit_id "
+            f"WHERE p.work_unit_id IN ({marks}) OR u.ticket_key IN ({marks}) "
+            "ORDER BY p.updated_at DESC LIMIT 8", (*units, *units),
+        ):
+            add(url)
+    if task.owner:
+        # Include hook-recorded PRs only while this was the session's sole active task.
+        for (url,) in conn.execute(
+            "SELECT sp.url FROM session_pr sp WHERE sp.session_id = ? AND sp.created_at >= ? "
+            "AND (? IS NULL OR sp.created_at <= ?) AND NOT EXISTS ("
+            "SELECT 1 FROM task other WHERE other.owner = sp.session_id AND other.id <> ? "
+            "AND other.created_at <= sp.created_at AND (other.done_at IS NULL OR other.done_at >= sp.created_at)) "
+            "ORDER BY sp.created_at DESC LIMIT 8",
+            (task.owner, task.created_at, task.done_at, task.done_at, task.id),
+        ):
+            add(url)
+    pr_urls = [url for url in links if (match := _GITHUB_LINK.fullmatch(url)) and match[1] == "pull"]
+    if jira_base and pr_urls:
+        marks = ", ".join("?" for _ in pr_urls)
+        for (key,) in conn.execute(
+            "SELECT DISTINCT COALESCE(u.ticket_key, p.work_unit_id) FROM pull_request p "
+            f"LEFT JOIN work_unit u ON u.id = p.work_unit_id WHERE p.url IN ({marks}) ORDER BY 1",
+            pr_urls,
+        ):
+            if _TICKET_KEY.fullmatch(key):
+                add(f"{jira_base}/{key}")
+    return [[label, url] for url, label in links.items()][:12]
+
+
+def _task_row(conn, r, now, jira_base, writable):
+    task = r.task
+    status = tasks.t(tasks.LABELS[r.shown_state])
+    owner = r.owner_title or (task.owner or "")[:8]
+    flag = tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)) if r.wait_reason else ""
+    if r.quiet_since is not None:
+        flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
+    facts = [(t("시각"), _when(task.created_at)), (t("태그"), tasks._tag_label(r))]
+    if r.choices:
+        facts.insert(0, (reply_choices.heading(), reply_choices.display(r.choices)))
+    row = _row(task.id, [status, f"#{task.id}", task.title, owner, _when(task.updated_at), flag],
+               tone=top.TASK_ROLE.get(r.shown_state, "muted"), filters=[f"#{tag}" for tag in r.tags],
+               facts=facts, links=[("sessions", task.owner, owner)])
+    row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base))
+    if r.shown_state == "waiting-session":
+        row["waitingNote"] = _text(task.next_step)
+        row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
+    if writable:
+        row["edit"] = {"version": r.tags}
+        row["stateEdit"] = {"version": task.updated_at, "state": task.state}
+        if task.state == "waiting-session":
+            row["stateEdit"]["waitingNote"] = _text(task.next_step)
+    return row
+
+
+def _tasks(conn, now, _root, *, writable=False):
+    opened, recent = tasks.board(conn, now, include_reply=False)
+    jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
+    return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막", "표시")], [
+        _task_row(conn, row, now, jira_base, writable) for row in (opened + recent)[:100]
+    ]
+
+
+def _related_urls(urls, keys, jira_base):
+    candidates = [f"{jira_base}/{key}" for key in keys if key and jira_base and _TICKET_KEY.fullmatch(key)]
+    links = dict.fromkeys(link for url in (*candidates, *urls) if (link := _resource_link(url, jira_base)))
+    return [[t(label), href] for label, href in links]
+
+
+def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
+    title, role = conn.execute(
+        "SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
+        "FROM agent_session s WHERE session_id = ?", (sid,),
+    ).fetchone()
+    cells[2] = title or sid[:8]
+    cells[6] = ""
+    names, related = set(), {}
+    paths = {"worked": [], "looked": []}
+    home = str(Path.home()) + "/"
+    for path, repo, uid, key, is_base, worked in conn.execute(
+        "SELECT sw.worktree_path, w.repo, w.work_unit_id, u.ticket_key, w.is_base, sw.worked_at "
+        "FROM session_worktree sw LEFT JOIN worktree w ON w.path = sw.worktree_path "
+        "LEFT JOIN work_unit u ON u.id = w.work_unit_id WHERE sw.session_id = ? "
+        "ORDER BY sw.worked_at IS NULL, COALESCE(sw.worked_at, sw.last_seen_at) DESC, sw.worktree_path", (sid,),
+    ):
+        short = "~/" + path.removeprefix(home) if path.startswith(home) else path
+        paths["worked" if worked is not None else "looked"].append([_text(repo), _text(short)])
+        if worked is not None and uid:
+            related[uid] = key
+            if not is_base:
+                names.update(unit_tags.get(uid, ()))
+    prs = [url for (url,) in conn.execute(
+        "SELECT url FROM session_pr WHERE session_id = ? ORDER BY created_at DESC LIMIT 8", (sid,),
+    )]
+    references = _related_urls(prs, list(dict.fromkeys(related.values()))[:8], jira_base)
+    linked_keys = {label for label, _ in references}
+    links = []
+    for uid, key in related.items():
+        label = key or uid
+        if label not in linked_keys and (visible_work is None or uid in visible_work):
+            linked_keys.add(label)
+            links.append(("work", uid, label))
+    row = _row(sid, cells, filters=(cells[1],), links=links)
+    row["references"] = references
+    row["session"] = {
+        "role": _text(role),
+        "tags": [[_text(name), tags.is_auto(conn, name)] for name in sorted(names)],
+        "worktrees": paths,
+    }
+    if paths["worked"]:
+        representative = paths["worked"][0][1].rstrip("/").rsplit("/", 1)[-1]
+        row["worktree"] = {"name": representative, "more": len(paths["worked"]) - 1}
+    return row, related
+
+
+def _session_and_work(conn, now, root, processes):
+    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
+    session_items = {item.ref: item for item in sessions.items if item.ref}
+    work_items = [item for item in work.items if item.ref]
+    visible_work = {item.ref for item in work_items}
+    jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
+    session_rows = []
+    sessions_by_unit = {}
+    unit_tags = tags.read_by_unit(conn)
+    for sid, item in session_items.items():
+        cells = [value for value, _ in item.cells]
+        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work)
+        for uid in related:
+            sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
+        session_rows.append(row)
+    work_rows = []
+    for item in work_items:
+        uid = item.ref
+        cells = [value for value, _ in item.cells]
+        paths = [w["path"].removeprefix(root.rstrip("/") + "/") for w in worktrees[uid]]
+        prs = [url for (url,) in conn.execute(
+            "SELECT url FROM pull_request WHERE work_unit_id = ? ORDER BY updated_at DESC LIMIT 8", (uid,),
+        )]
+        row = _row(uid, cells, tone="ok" if item.bold else "", filters=(cells[2],), facts=[("worktree", "\n".join(paths[:20]))],
+                   links=[("sessions", sid, title) for sid, title in sessions_by_unit.get(uid, [])])
+        row["references"] = _related_urls(prs, [units[uid]["ticket_key"]], jira_base)
+        work_rows.append(row)
+    return sessions.headers, session_rows, work.headers, work_rows
+
+
+def _events(conn, _now, root):
+    rows = []
+    cases = " ".join(f"WHEN {top.event_audience_sql(a)} THEN '{a}'" for a in ("user", "agent", "change"))
+    keys = ", ".join(top.lineage._json_key(key) for key in ("id", "task_id", "session_id", "message_id", "work_unit_id", "url"))
+    for eid, ts, uid, kind, source, summary, audience, rid, tid, sid, mid, related_work, pr_url in conn.execute(
+        "SELECT id, ts, work_unit_id, kind, source, "
+        f"CASE WHEN kind IN {top._in(top.WORK_CHANGE_EVENTS)} AND source IN ('sync','clean','gc') THEN summary END, "
+        f"CASE {cases} ELSE 'system' END, {keys} FROM event_log "
+        "WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' ORDER BY ts DESC, id DESC LIMIT 50"
+    ):
+        label, tone = top.EVENT_CLASS_LABELS[audience]
+        uid = uid or (related_work if isinstance(related_work, str) else None)
+        work = (uid or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
+        links = [("work", uid, work)] if uid else []
+        if isinstance(rid, str) and kind == "operation_request":
+            request = conn.execute("SELECT requester, source_message FROM operation_request WHERE id = ?", (rid,)).fetchone()
+            if request:
+                sid, mid = sid or request[0], mid or request[1]
+        elif isinstance(rid, str) and kind == "user_run":
+            request = conn.execute("SELECT requester FROM user_run WHERE id = ?", (rid,)).fetchone()
+            if request:
+                sid = sid or request[0]
+        task_id = str(tid) if isinstance(tid, (int, str)) and re.fullmatch(r"[1-9][0-9]{0,18}", str(tid)) else None
+        message_id = mid if isinstance(mid, str) else None
+        session_ids = [sid] if isinstance(sid, str) else []
+        if kind in top.WORK_CHANGE_EVENTS and isinstance(pr_url, str) and _GITHUB_LINK.fullmatch(pr_url):
+            for creator, created in conn.execute(
+                "SELECT session_id,created_at FROM session_pr WHERE url = ? LIMIT 3", (pr_url,),
+            ):
+                session_ids.append(creator)
+                if not task_id and not message_id:
+                    candidate = conn.execute(
+                        "SELECT id FROM task WHERE owner = ? AND created_at <= ? AND (done_at IS NULL OR done_at >= ?) LIMIT 2",
+                        (creator, created, created),
+                    ).fetchall()
+                    if len(candidate) == 1:
+                        task_id = candidate[0][0]
+        if task_id or message_id:
+            tasks_ = conn.execute(
+                "SELECT id,title,owner FROM task WHERE id = ? OR handoff_id = ? OR source_id = ? ORDER BY id LIMIT 3",
+                (task_id, message_id, message_id),
+            )
+            for task_id, title, owner in tasks_:
+                links.append(("tasks", task_id, f"#{task_id} {title}"))
+                if owner:
+                    session_ids.append(owner)
+        for session_id in dict.fromkeys(store.resolve_session(conn, value) for value in session_ids):
+            session = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
+            if session:
+                links.append(("sessions", session_id, session[0] or session_id[:8]))
+        rows.append(_row(eid, [top.t(label), i18n.tr(summary) or kind, work, _when(ts)], tone=tone, filters=(top.t(label),),
+                         facts=[(t("출처"), source), (t("종류"), kind)], links=links))
+    return [t("종류"), t("내용"), t("작업"), t("시각")], rows
+
+
+def recipients(conn, live):
+    active_ids = store.live_ids(conn, live)
+    return [
+        {"id": sid, "title": _text(title) or sid[:8], "agent": _text(agent), "role": _text(role)}
+        for sid, title, agent, pid, ended, role in conn.execute(
+            "SELECT s.session_id, s.title, s.agent, s.pid, s.ended_at, "
+            "(SELECT r.role FROM session_role r WHERE r.session_id = s.session_id ORDER BY r.role LIMIT 1) "
+            "FROM agent_session s WHERE s.ended_at IS NULL AND s.continued_in IS NULL ORDER BY s.last_seen_at DESC"
+        )
+        if store.is_live(live, active_ids, agent, sid, ended, pid)
+    ]
+
+
+def linked_row(conn, view, ref, now, writable):
+    """Show a referenced record even when it is outside the current active list."""
+    jira = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
+    with i18n.using_language(language(conn)):
+        if view == "tasks" and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
+            row = tasks.detail(conn, int(ref), now, include_reply=False)
+            return _task_row(conn, row, now, jira, writable) if row else None
+        if view == "sessions":
+            row = conn.execute(
+                "SELECT title,agent,agent_version,env_stack,last_seen_at FROM agent_session WHERE session_id = ?", (ref,),
+            ).fetchone()
+            if row:
+                title, agent, version, env, seen = row
+                cells = [ref[:8], agent, title, version, env, report.ago(seen, now), ""]
+                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn))
+                return data
+        if view == "work":
+            row = conn.execute("SELECT ticket_key,title,jira_status,updated_at FROM work_unit WHERE id = ?", (ref,)).fetchone()
+            if row:
+                key, title, status, updated = row
+                prs = [url for (url,) in conn.execute("SELECT url FROM pull_request WHERE work_unit_id = ? ORDER BY updated_at DESC LIMIT 8",
+                                                     (ref,))]
+                sessions = conn.execute(
+                    "SELECT DISTINCT s.session_id,s.title FROM session_worktree sw JOIN agent_session s USING (session_id) "
+                    "JOIN worktree w ON w.path = sw.worktree_path WHERE w.work_unit_id = ? AND sw.worked_at IS NOT NULL LIMIT 12", (ref,),
+                )
+                data = _row(ref, ["", key, status, _when(updated), "", "", title or key or ref, ""],
+                            links=[("sessions", sid, label or sid[:8]) for sid, label in sessions])
+                data["references"] = _related_urls(prs, [key], jira)
+                return data
+    return None
+
+
+def _messages(conn, now, _root):
+    names = top.party_names(conn)
+    rows = []
+    for mid, ts, kind, sender, to_type, target, subject, expires, delivered, acked, sent, topic, key in conn.execute(
+        "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.expires_at, "
+        "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id), "
+        "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id AND d.acked_at IS NOT NULL), "
+        "(SELECT o.status FROM outbound o WHERE o.message_id = m.id), parent.subject, "
+        "COALESCE(m.ticket_key, parent.ticket_key) FROM message m LEFT JOIN message parent ON parent.id = m.reply_to "
+        "ORDER BY m.created_at DESC, m.id DESC LIMIT 50"
+    ):
+        status, tone = top.message_status(now, expires, delivered, acked, sent)
+        audience = top.message_audience(sender, to_type)
+        route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
+        label = {"handoff": "작업 배정", "reply": "회신"}.get(kind)
+        if not label:
+            label = "시스템 알림" if sender == "stoner" else "사용자 메시지" if audience == "user" else "세션 메시지"
+        title = (subject or "").strip() or " · ".join(filter(None, (t(label), (topic or "").strip() or key)))
+        row = _row(mid, [status, title, route, kind, _when(ts)], tone=tone, filters=(status,),
+                   facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}")],
+                   links=[("sessions", target, top.party(target, names, to_type))] if to_type == "session" else [])
+        rows.append({**row, "audience": audience})
+    return [top.t("전달"), top.t("제목"), top.t("보낸 쪽 → 받는 쪽"), t("종류"), t("시각")], rows
+
+
+def _memos(conn, now, root, *, writable=False):
+    rows = []
+    user = top.memo_audience_sql("user")
+    # Stored channel and approval bodies can preserve private source text.
+    hidden = f"({memo.APPROVED_SQL} OR EXISTS (SELECT 1 FROM inbound i WHERE i.memo_id = memo.id))"
+    for mid, body, created, done, uid, approved, until, audience, length, changed in conn.execute(
+        f"SELECT id, CASE WHEN NOT {hidden} THEN substr(body, 1, 4000) END, created_at, done_at, work_unit_id, "
+        f"{memo.APPROVED_SQL}, until_at, CASE WHEN {user} THEN 'user' ELSE 'agent' END, length(body), changed_at "
+        "FROM memo ORDER BY created_at DESC, id DESC LIMIT 50"
+    ):
+        status = t("완료") if done is not None else top.t("만료") if until is not None and until <= now else t("열림")
+        title, description = top_web_write.memo_parts(body)
+        work = (uid or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/")
+        facts = [(t("내용"), description)] if description else []
+        if until is not None:
+            facts.append((top.t("만료"), _when(until)))
+        row = _row(mid, [status, title[:240] or t("승인" if approved else "채널 메모"), work, _when(created)],
+                   filters=(status, top.t(top.AUDIENCE_LABELS[audience])),
+                   facts=facts, links=[("work", uid, work)])
+        if writable and top_web_write.memo_editable(body, length):
+            row["edit"] = {"version": max(created, changed or 0), "title": title, "body": description}
+        rows.append(row)
+    return [t("상태"), t("제목"), t("작업"), t("시각")], rows
+
+
+def _report(conn, now):
+    """Mirror report's calendar windows and count only displayable activity."""
+    periods = []
+    day = datetime.fromtimestamp(now).date()
+    for kind, title in (("daily", "오늘"), ("weekly", "이번 주")):
+        start, end, dates = digest.period(kind, day, False)
+        events = dict(conn.execute(
+            "SELECT kind, COUNT(*) FROM event_log WHERE source != 'backfill' AND ts >= ? AND ts < ? "
+            "AND kind IN ('pr_opened', 'pr_merged', 'jira_status_changed') GROUP BY kind", (start, end)
+        ))
+        sessions = conn.execute(
+            "SELECT COUNT(DISTINCT sw.session_id) FROM session_worktree sw "
+            "JOIN agent_session s USING (session_id) LEFT JOIN worktree w ON w.path = sw.worktree_path "
+            "WHERE sw.worked_at >= ? AND sw.worked_at < ? AND COALESCE(w.is_base, 0) = 0", (start, end)
+        ).fetchone()[0]
+        messages = conn.execute(
+            "SELECT COUNT(*) FROM message WHERE created_at >= ? AND created_at < ?", (start, end)
+        ).fetchone()[0]
+        periods.append({"title": t(title), "dates": dates, "metrics": [
+            [t("활동 세션"), sessions], [t("메시지"), messages],
+            [t("PR 열림"), events.get("pr_opened", 0)], [t("PR 머지"), events.get("pr_merged", 0)],
+            [t("Jira 상태 변경"), events.get("jira_status_changed", 0)],
+        ]})
+    return periods
+
+
+def _settings(conn, lang, palette, writable):
+    rows = [
+        _row("language", [t("표시 언어"), {"ko": "한국어", "en": "English"}[lang]]),
+        _row("palette", [t("리포트 색상"), palette]),
+    ]
+    if writable:
+        for row, key, choices in zip(rows, ("lang", "report_palette"), (
+            [("ko", "한국어"), ("en", "English")],
+            [("sage", "Sage"), ("random", t("무작위")), *[(palettes.slug(name), name) for name, *_ in palettes.PALETTES]],
+        )):
+            default, _ = top_web_write.DISPLAY_SETTINGS[key]
+            saved = store.get_setting(conn, key, default)
+            row["edit"] = {"key": key, "version": saved, "options": choices}
+    return [t("이름"), t("값")], rows
+
+
+LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos}
+VIEWS = LISTS.keys() | {"sessions", "work", "settings", "report"}
+
+
+def language(conn) -> str:
+    env = os.environ.get("STONER_LANG")
+    if env in i18n.LANGS:
+        return env
+    value = store.get_setting(conn, "lang", "ko")
+    return value if value in i18n.LANGS else "ko"
+
+
+def palette_for(conn) -> tuple[str, str]:
+    slug = palettes.slug(store.get_setting(conn, "report_palette", "sage") or "sage")
+    return next(((slug, name) for name, *_ in palettes.PALETTES if palettes.slug(name) == slug), ("sage", "Sage"))
+
+
+def views(conn, view, now, root, processes, *, writable=False):
+    lang = language(conn)
+    palette, palette_name = palette_for(conn)
+    results = {}
+    with i18n.using_language(lang):
+        if view == "report":
+            return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
+        if view in ("sessions", "work"):
+            session_columns, sessions, work_columns, work = _session_and_work(conn, now, root, processes)
+            results = {"sessions": (session_columns, sessions), "work": (work_columns, work)}
+        elif view == "settings":
+            results[view] = _settings(conn, lang, palette_name, writable)
+        elif view in ("tasks", "memos"):
+            results[view] = LISTS[view](conn, now, root, writable=writable)
+        else:
+            results[view] = LISTS[view](conn, now, root)
+    return {key: {"lang": lang, "palette": palette, "columns": columns, "rows": rows,
+                  **({"tagOptions": list(tags.definitions(conn))} if key == "tasks" and writable else {})}
+            for key, (columns, rows) in results.items()}

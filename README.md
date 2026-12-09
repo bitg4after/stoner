@@ -138,6 +138,28 @@ In `stoner top`, Messages shows delivery status and uses the first nonempty body
 
 You can also just ask an agent things like "what am I working on", "make a note of this" or "make the weekly report"; the skill and MCP tools run the commands above.
 
+### Choices on waiting tasks
+
+When handing a decision back to the dispatcher, end the reply with a question and attach the options in order.
+
+```sh
+stoner send --reply HANDOFF_ID --choices '{"question":"Which rollout?","options":[{"label":"Pilot","recommended":true,"impact":"One team first"},{"label":"Full rollout"}]}' 'Which rollout should we use?'
+```
+
+MCP `send` and `routine` (operation `send`) take the same object as `choices`. Include 2–8 options. A label is required, and an impact and one recommendation are optional. Stoner numbers the options in order. Task details show them above the original request and last reply, and `stoner status --board` lists them inline.
+
+When relaying to Slack, reply in the original request thread and pass the same `choices` in the same order. Existing question buttons still work. Answer in the thread or in the task's session. Set `show_on_web: true` in the choices object only if its question, labels, and impact text are suitable for the local web dashboard. Stoner clears the displayed choices when the wait ends.
+
+### Live dashboard in the browser
+
+Run `stoner top` (or `stoner top --web`) and open the local URL printed in the terminal. Use `stoner top --tui` for the terminal view. In either view, `-n` / `--interval` sets the refresh interval in seconds (default 5).
+
+The web view provides read-only tasks, sessions, work, events, messages, memos and display settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
+
+Use `stoner top --write` to change task status, create or edit task tags, write titled memos, send messages to sessions, and change the display language or report palette. Publish the weekly HTML report from the Report tab with an optional summary. You can keep using the dashboard while it generates. Open published reports from the weekly history.
+
+The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local and press Ctrl-C in the terminal to stop the server.
+
 ## Documentation
 
 | Topic | Read |

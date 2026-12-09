@@ -294,9 +294,9 @@ def _tasks(conn, start: float, end: float, now: float) -> list[dict]:
     return out
 
 
-def _unit_tags(conn) -> dict[str, list[str]]:
+def _unit_tags(conn, *, read_only=False) -> dict[str, list[str]]:
     """작업 단위 → 태그 (손으로 붙인 것·handoff 로 온 것을 먼저, 자동 branch 태그는 뒤, 같으면 붙인 순)."""
-    listed = tags.by_unit(conn)
+    listed = tags.read_by_unit(conn) if read_only else tags.by_unit(conn)
     meta = {(u, n): (src == "branch", at or 0) for u, n, src, at in conn.execute(
         "SELECT work_unit_id, tag, source, created_at FROM work_tag WHERE removed_at IS NULL")}
     return {u: sorted(names, key=lambda n: meta.get((u, n), (True, 0))) for u, names in listed.items()}
@@ -397,7 +397,7 @@ def _groups(conn, work: dict, unit_tags: dict, now: float, start: float, end: fl
                                                   g["name"] if g["kind"] == "goal" else "", -len(g["items"])))
 
 
-def build(conn, kind: str, start: float, end: float, label: str, now: float, empty_goals: bool = True) -> dict:
+def build(conn, kind: str, start: float, end: float, label: str, now: float, empty_goals: bool = True, *, read_only=False) -> dict:
     units = {r[0]: dict(zip(("id", "ticket", "title", "status", "category", "epic", "epic_title", "description",
                              "comments", "closed_at"), r))
              for r in conn.execute("SELECT id, ticket_key, title, jira_status, jira_category, parent_key, parent_title, "
@@ -537,8 +537,9 @@ def build(conn, kind: str, start: float, end: float, label: str, now: float, emp
             talks.append({"id": sid, "agent": agent, "title": title})
 
     sessions = _sessions(conn, start, end, work, units, pr_info)
-    tags.seed(conn)
-    unit_tags = _unit_tags(conn)
+    if not read_only:
+        tags.seed(conn)
+    unit_tags = _unit_tags(conn, read_only=read_only)
     aliases = _fold_dev_pairs(work, unit_tags)
     for session in sessions:
         unique = {}
@@ -774,11 +775,12 @@ def summarize(data: dict, command: str, timeout: int = 300) -> bool:
     return True
 
 
-def summarizer(conn) -> str:
+def summarizer(conn, *, read_only=False) -> str:
     """요약 명령. DB 설정값은 승인한 값일 때만 (환경변수 STONER_SUMMARIZER 는 사용자가 직접 준 것이라 그대로)."""
     if os.environ.get("STONER_SUMMARIZER"):
         return os.environ["STONER_SUMMARIZER"]
     value = store.get_setting(conn, "summarizer", "")
-    if value and not store.command_approved(conn, "summarizer", value):
+    approved = store.command_approved_view if read_only else store.command_approved
+    if value and not approved(conn, "summarizer", value):
         raise SystemExit(t("summarizer 가 승인한 값과 다름 → 실행 안 함. 확인: 터미널에서 stoner config approve summarizer"))
     return value

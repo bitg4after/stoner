@@ -1,0 +1,1256 @@
+"use strict";
+
+const labels = {
+  ko: {
+    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "리포트"],
+    navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
+    taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
+    stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "응답 대기", idle: "IDLE", review: "리뷰",
+      "waiting-session": "세션 대기", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
+    audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
+    delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
+    count: (visible, total) => `${visible} / ${total}개 표시`,
+    loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
+    auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
+    offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
+    missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
+    schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
+    unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송",
+    cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
+    saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
+    selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
+    editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
+    newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
+    tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
+    editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
+    taskDetailTags: "태그", taskDone: "완료 처리",
+    waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
+    noWaitingNote: "대기 대상 미기록",
+    availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
+    recommendedSessions: "추천 세션", recentActivity: "최근 활동 순", searchResults: "검색 결과",
+    invalid: "입력값을 확인해 주세요.", conflict: "다른 곳에서 수정된 항목. 닫은 뒤 다시 열어 주세요.",
+    missingRow: "해당 항목을 찾을 수 없음.", protected: "보호된 항목은 웹에서 편집할 수 없음.",
+    writeDenied: "서버에 DB 쓰기 권한이 없어 저장하지 못함.",
+    writeBusy: "DB를 다른 작업에서 사용 중. 잠시 후 다시 시도해 주세요.",
+    saveFailed: "저장하지 못함. 입력 내용은 그대로 유지됨.",
+    readonly: "읽기 전용 화면임. 쓰기 모드에서 다시 시도해 주세요.",
+    origin: "현재 서버 주소에서 화면을 다시 열고 시도해 주세요.",
+    moreWorktrees: n => `+${n}곳`,
+    sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
+    workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
+    moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
+    weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
+    weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
+    weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
+    reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
+    reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
+    reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportSaveFailed: "HTML 리포트 저장에 실패함.",
+    reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
+  },
+  en: {
+    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
+    navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
+    taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
+    stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Waiting for reply", idle: "IDLE", review: "Review",
+      "waiting-session": "Waiting for session", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
+    audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
+    delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
+    count: (visible, total) => `Showing ${visible} of ${total}`,
+    loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
+    auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
+    offline: "Cannot reach the local server. If it was restarted, open the new URL.",
+    missing: "Stoner database missing. Waiting for it to appear.",
+    schema: "This dashboard and the database schema are incompatible.",
+    unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message",
+    cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
+    saving: "Saving…", stored: "Saved", sent: "Message queued",
+    selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
+    editTags: "Edit tags", addTag: "Search tags to add", removeTag: name => `Remove #${name}`, noTags: "No tags attached",
+    newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
+    tagDefinition: "Check the new tag name and description.",
+    editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
+    taskDetailTags: "Tags", taskDone: "Mark as done",
+    waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
+    noWaitingNote: "Waiting session not recorded",
+    availableTags: "Available tags", noTagMatch: "No matching tags",
+    recommendedSessions: "Suggested sessions", recentActivity: "By recent activity", searchResults: "Search results",
+    invalid: "Check the entered values.", conflict: "This item changed elsewhere. Close and reopen the editor.",
+    missingRow: "This item is unavailable.", protected: "This item is protected from web edits.",
+    writeDenied: "The server does not have permission to write to the database.",
+    writeBusy: "The database is busy. Try again in a moment.",
+    saveFailed: "Could not save. Your input is still here.",
+    readonly: "This dashboard is read-only. Reopen it in write mode.",
+    origin: "Reopen the dashboard at its current server address and try again.",
+    moreWorktrees: n => `+${n} more`,
+    sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
+    workedTrees: "Worked in", otherRepo: "Unclassified repository",
+    moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
+    weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
+    weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
+    weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
+    reportSummaryFailed: "The summary failed. The report was published without it.",
+    reportSummaryUnapproved: "Approve the summary command in the terminal first.",
+    reportNoSummaryCommand: "No summary command is configured.", reportSaveFailed: "Could not save the HTML report.",
+    reportGenerateFailed: "Could not generate the weekly report.", reportBusy: "A report is already in progress.",
+    reportDisabled: "Reports are disabled."
+  }
+};
+const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
+const primaryTaskStates = ["", "working", "waiting-user", "idle", "done"];
+const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
+const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
+const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos: 1, settings: 0};
+const element = id => document.getElementById(id);
+const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
+  "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
+  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
+  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
+  "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
+  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
+const interval = Number(document.documentElement.dataset.interval);
+const writable = document.documentElement.dataset.writable === "true";
+const tokenKey = "stoner-top-token";
+const fragment = location.hash.slice(1);
+
+function savedToken() {
+  for (const storage of ["localStorage", "sessionStorage"]) {
+    try {
+      const value = window[storage].getItem(tokenKey);
+      if (value) return value;
+    } catch {
+      // Some browsers disable one or both stores.
+    }
+  }
+  return null;
+}
+
+const token = fragment || savedToken();
+let tokenSaved = false;
+
+function rememberToken() {
+  if (tokenSaved) return;
+  for (const storage of ["localStorage", "sessionStorage"]) {
+    try {
+      window[storage].setItem(tokenKey, token);
+      tokenSaved = true;
+      if (fragment) history.replaceState(null, "", "/");
+      return;
+    } catch {
+      // If both stores are unavailable, leave the URL intact for reload.
+    }
+  }
+}
+const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
+let active = "tasks";
+let language = document.documentElement.lang;
+let timer;
+let inFlight;
+let authFailed = !token;
+const words = () => labels[language];
+const settingFeedback = new Map();
+let quickTaskDone;
+const compact = matchMedia("(max-width: 1000px)");
+
+function placeDetail() {
+  const selected = compact.matches && !ui.detail.hidden
+    ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
+    : null;
+  const current = ui.detail.closest(".inline-detail");
+  if (current && selected && current === selected.nextElementSibling) return;
+  const focused = ui.detail.contains(document.activeElement) ? document.activeElement : null;
+  if (current) {
+    ui.results.append(ui.detail);
+    current.remove();
+  }
+  if (selected) {
+    const row = node("tr");
+    row.className = "inline-detail";
+    const cell = node("td");
+    cell.colSpan = [...selected.cells].filter(td => getComputedStyle(td).display !== "none").length;
+    cell.append(ui.detail);
+    row.append(cell);
+    selected.after(row);
+  }
+  focused?.focus({preventScroll: true});
+}
+
+compact.addEventListener("change", placeDetail);
+
+function node(tag, value) {
+  const el = document.createElement(tag);
+  if (value != null) el.textContent = value;
+  return el;
+}
+
+function status(key, error = false) {
+  const text = words()[key];
+  if (ui.status.textContent !== text) ui.status.textContent = text;
+  ui.status.dataset.error = error;
+}
+
+function chosen(state) {
+  return state.data?.rows?.find(row => row.id === state.selected) || (state.linked?.id === state.selected ? state.linked : undefined);
+}
+
+function taskState(row) {
+  return taskStateGroups[row.state] || row.state;
+}
+
+function visibleRows(state) {
+  const query = state.search.trim().toLocaleLowerCase(language);
+  return (state.data?.rows || []).filter(row =>
+    (!state.status || taskState(row) === state.status) &&
+    (!state.audience || row.audience === state.audience) &&
+    (!state.filter || row.filters.includes(state.filter)) &&
+    (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value),
+      ...(row.session ? [row.session.role, ...row.session.tags.map(([name]) => "#" + name),
+        ...row.session.worktrees.worked.flat(), ...row.session.worktrees.looked.flat()] : []),
+      active === "tasks" ? words().stateLabels[taskState(row)] || "" : ""].some(
+      text => text.toLocaleLowerCase(language).includes(query)
+    ))
+  );
+}
+
+function chooseRow(id) {
+  states[active].selected = id;
+  for (const row of ui.rows.children) {
+    if (!row.dataset.id) continue;
+    row.dataset.selected = row.dataset.id === id;
+    row.querySelector(".row-title")?.setAttribute("aria-expanded", row.dataset.selected);
+  }
+  renderDetail();
+}
+
+async function postWrite(path, payload, requestId) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"X-Stoner-Token": token, "X-Stoner-Request": requestId, "Content-Type": "application/json"},
+    body: JSON.stringify(payload)
+  });
+  return {ok: response.ok, result: await response.json()};
+}
+
+function settingControl(row) {
+  const control = node("div");
+  control.className = "setting-control";
+  const select = editSelect(row.edit.options);
+  select.className = "setting-select";
+  select.dataset.version = row.edit.version;
+  select.dataset.lang = language;
+  select.setAttribute("aria-label", row.cells[0]);
+  select.value = row.edit.version;
+  if (select.selectedIndex < 0) {
+    select.value = row.edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
+  }
+  const savedValue = select.value;
+  const notice = node("span");
+  notice.className = "setting-feedback";
+  notice.setAttribute("role", "status");
+  function showFeedback() {
+    const progress = settingFeedback.get(row.id);
+    select.disabled = progress?.code === "saving";
+    if (select.disabled) select.value = progress.value;
+    notice.textContent = progress ? words()[progress.code] || words().saveFailed : "";
+    notice.dataset.error = String(Boolean(progress?.error));
+  }
+  select.addEventListener("change", async () => {
+    if (select.disabled || select.value === savedValue) return;
+    const value = select.value;
+    settingFeedback.set(row.id, {code: "saving", value});
+    showFeedback();
+    try {
+      const {ok, result} = await postWrite("/api/settings", {
+        key: row.edit.key, version: row.edit.version, value
+      }, crypto.randomUUID());
+      if (ok) {
+        const current = states.settings.data?.rows.find(item => item.id === row.id);
+        if (current?.edit.version === row.edit.version) current.edit.version = value;
+        if (active === "settings") stopPolling();
+      }
+      settingFeedback.set(row.id, ok ? {code: "stored"} : {code: result.error, error: true});
+    } catch {
+      settingFeedback.set(row.id, {code: "offline", error: true});
+    }
+    if (active === "settings") {
+      showFeedback();
+      renderRows(states.settings, false);
+      poll();
+    }
+  });
+  showFeedback();
+  control.append(select, notice);
+  return control;
+}
+
+function renderRows(state, preserveSelect = true) {
+  const control = document.activeElement;
+  const focused = control.closest("tr")?.dataset.id;
+  const rows = visibleRows(state);
+  if (preserveSelect && active === "settings" && control.matches(".setting-select") && control.dataset.lang === language
+      && rows.find(row => row.id === focused)?.edit?.version === control.dataset.version
+      && settingFeedback.get(focused)?.code !== "saving") {
+    return;
+  }
+  const detailFocused = ui.detail.contains(control);
+  if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
+  ui.rows.replaceChildren(...rows.map(row => {
+    const tr = node("tr");
+    tr.dataset.id = row.id;
+    tr.dataset.selected = row.id === state.selected;
+    row.cells.forEach((text, index) => {
+      const settingName = active === "settings" && index === 0;
+      const td = node(settingName ? "th" : "td");
+      if (settingName) {
+        td.scope = "row";
+        td.className = "setting-name";
+      }
+      if (index === 0) td.dataset.tone = row.tone;
+      if (active === "tasks" && index === 0) {
+        const status = taskState(row);
+        td.textContent = words().stateLabels[status] || text;
+        if (status !== row.state) {
+          const note = node("small", text);
+          note.className = "task-status-note";
+          td.append(note);
+        }
+      } else if (active === "settings" && index === 1 && writable && row.edit) {
+        td.append(settingControl(row));
+      } else if (active !== "settings" && index === keyColumn[active]) {
+        const button = node("button", text || row.id);
+        button.type = "button";
+        button.className = "row-title";
+        button.setAttribute("aria-expanded", String(row.id === state.selected));
+        button.setAttribute("aria-controls", "detail");
+        button.addEventListener("click", () => {
+          if (state.selected === row.id) {
+            closeDetail();
+            return;
+          }
+          chooseRow(row.id);
+          ui.close.focus();
+        });
+        td.append(button);
+        if (active === "tasks" && row.state === "waiting-session") {
+          const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
+          note.className = "task-waiting-note";
+          td.append(note);
+        }
+        if (active === "sessions" && row.worktree) {
+          const meta = node("div");
+          meta.className = "row-worktree";
+          meta.append(node("span", row.worktree.name));
+          if (row.worktree.more) meta.append(node("small", words().moreWorktrees(row.worktree.more)));
+          td.append(meta);
+        }
+      } else {
+        td.textContent = text;
+      }
+      tr.append(td);
+    });
+    return tr;
+  }));
+  ui.empty.hidden = !state.data || rows.length > 0;
+  ui.count.hidden = !state.data || rows.length === state.data.rows.length;
+  if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
+  placeDetail();
+  if (detailFocused) control.focus({preventScroll: true});
+  else if (focused) focusRow(focused);
+}
+
+function focusRow(id) {
+  const row = [...ui.rows.children].find(el => el.dataset.id === id);
+  (row?.querySelector("button, select") || ui.search).focus({preventScroll: true});
+}
+
+function sessionDetails(row) {
+  const session = row.session;
+  const tags = ui["session-tags"];
+  const worktrees = ui["session-worktrees"];
+  const same = session && tags.dataset.sessionId === row.id;
+  const open = new Set(same ? [...ui.detail.querySelectorAll("details[open]")].map(section => section.id) : []);
+  const focused = same && document.activeElement.closest("summary")?.parentElement.id;
+  tags.dataset.sessionId = session ? row.id : "";
+  tags.replaceChildren();
+  worktrees.replaceChildren();
+  tags.hidden = !session?.tags.length;
+  worktrees.hidden = !session || !(session.worktrees.worked.length || session.worktrees.looked.length);
+  if (!session) return;
+
+  const fold = (id, label, content) => {
+    const details = node("details");
+    details.id = id;
+    details.open = open.has(id);
+    details.append(node("summary", label), content);
+    return details;
+  };
+  const chips = entries => {
+    const list = node("ul");
+    list.className = "session-tag-list";
+    for (const [name, automatic] of entries) {
+      const chip = node("li", "#" + name);
+      if (automatic) chip.className = "automatic-tag";
+      list.append(chip);
+    }
+    return list;
+  };
+  const pinned = session.tags.filter(([, automatic]) => !automatic).slice(0, 5);
+  const rest = session.tags.filter(entry => !pinned.includes(entry));
+  if (session.tags.length) {
+    tags.append(node("span", words().sessionTags), chips(pinned));
+    if (rest.length) {
+      const more = fold("session-more-tags", `+${rest.length}`, chips(rest));
+      more.firstChild.setAttribute("aria-label", `${words().sessionTags} +${rest.length}`);
+      tags.append(more);
+    }
+  }
+
+  const groups = entries => {
+    const folders = new Map();
+    for (const [repo, path] of entries) {
+      if (!folders.has(repo)) folders.set(repo, []);
+      folders.get(repo).push(path);
+    }
+    const list = node("div");
+    list.className = "session-tree-groups";
+    for (const [repo, paths] of folders) {
+      const group = node("div");
+      const items = node("ul");
+      paths.forEach(path => items.append(node("li", path)));
+      group.append(node("h4", repo || words().otherRepo), items);
+      list.append(group);
+    }
+    return list;
+  };
+  const {worked, looked} = session.worktrees;
+  if (worked.length) {
+    worktrees.append(node("h3", words().workedTrees), groups(worked.slice(0, 3)));
+    if (worked.length > 3) worktrees.append(fold("session-more-worked", words().moreWorkedTrees(worked.length - 3), groups(worked.slice(3))));
+  }
+  if (looked.length) worktrees.append(fold("session-looked", words().lookedTrees(looked.length), groups(looked)));
+  if (focused) element(focused)?.firstChild.focus({preventScroll: true});
+}
+
+function renderDetail() {
+  const row = chosen(states[active]);
+  ui.detail.hidden = !row;
+  placeDetail();
+  if (!row) return;
+  const focusedLink = [...ui.links.children].indexOf(document.activeElement);
+  const focusedReference = [...ui.references.children].indexOf(document.activeElement);
+  ui["detail-title"].textContent = row.cells[keyColumn[active]] || row.id;
+  const externalLinks = (row.references || []).map(([label, href]) => {
+    const link = node("a", label + " ↗");
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    return link;
+  });
+  const internalLinks = row.links.map(([view, id, label]) => {
+    const button = node("button", "↗ " + label);
+    button.type = "button";
+    button.addEventListener("click", () => openView(view, id));
+    return button;
+  });
+  const relatedView = ["sessions", "work", "events"].includes(active);
+  ui.references.replaceChildren(...externalLinks, ...(relatedView ? internalLinks : []));
+  ui.references.hidden = !ui.references.children.length;
+  const task = active === "tasks";
+  const editState = ui["edit-task-state"];
+  const quick = ui["task-quick-done"];
+  const quickStatus = ui["task-quick-status"];
+  const editItem = ui["edit-item"];
+  const focusedAction = [editState, quick, editItem].includes(document.activeElement) ? document.activeElement : null;
+  const progress = task && quickTaskDone?.id === row.id ? quickTaskDone : null;
+  editState.hidden = !writable || !task || !row.stateEdit;
+  editState.disabled = Boolean(progress?.pending);
+  editState.textContent = "✎";
+  editState.title = words().editTaskState;
+  editState.setAttribute("aria-label", editState.title);
+  quick.hidden = editState.hidden || ["done", "failed", "declined"].includes(row.state);
+  quick.disabled = Boolean(quickTaskDone?.pending);
+  quick.textContent = "✓ " + words().stateLabels.done;
+  quick.setAttribute("aria-label", words().taskDone);
+  quickStatus.hidden = !progress;
+  quickStatus.textContent = progress ? words()[progress.error || "saving"] || words().saveFailed : "";
+  ui["edit-item"].hidden = !writable || !(row.edit || active === "sessions");
+  editItem.textContent = task ? "✎" : active === "sessions" ? words().compose : words().edit;
+  editItem.title = task ? words().editTags : editItem.textContent;
+  editItem.setAttribute("aria-label", editItem.title);
+  editItem.classList.toggle("task-edit-icon", task);
+  if (!task) ui.facts.before(editItem);
+  if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
+  const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
+    .filter(([label, value], i) => label && value && i !== keyColumn[active]);
+  ui.facts.classList.toggle("session-facts", Boolean(row.session));
+  if (row.session?.role) {
+    fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
+  }
+  const tagLabel = words().taskDetailTags;
+  const facts = task ? row.facts.filter(([label]) => label !== tagLabel) : row.facts;
+  if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);
+  ui.facts.replaceChildren(...[...fields, ...facts].filter(([, value]) => value)
+    .flatMap(([label, value]) => {
+      const dd = node("dd", value);
+      if (task && (label === states.tasks.data.columns[0] || label === tagLabel)) {
+        dd.className = "task-detail-value";
+        if (label === tagLabel) dd.append(editItem);
+        else dd.append(editState, quick, quickStatus);
+      }
+      const pair = [node("dt", label), dd];
+      if (!row.session) return pair;
+      const field = node("div");
+      field.append(...pair);
+      return field;
+    }));
+  if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
+  sessionDetails(row);
+  ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
+  if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
+}
+
+function renderTaskStates(state) {
+  const group = ui["task-states"];
+  group.hidden = active !== "tasks";
+  if (group.hidden) return;
+  group.setAttribute("aria-label", words().taskStates);
+  const focused = document.activeElement?.dataset.taskState;
+  const counts = new Map([["", state.data?.rows.length || 0]]);
+  for (const row of state.data?.rows || []) {
+    const status = taskState(row);
+    counts.set(status, (counts.get(status) || 0) + 1);
+  }
+  const buttons = primaryTaskStates.map(key => {
+    const button = node("button", words().stateLabels[key]);
+    button.type = "button";
+    button.dataset.taskState = key;
+    button.setAttribute("aria-pressed", String(key === state.status));
+    if (state.data) {
+      button.append(node("span", (counts.get(key) || 0).toLocaleString(language)));
+    }
+    button.addEventListener("click", () => {
+      state.status = key;
+      const selected = chosen(state);
+      if (key && selected && taskState(selected) !== key) {
+        state.selected = null;
+        renderDetail();
+      }
+      for (const option of buttons) {
+        option.setAttribute("aria-pressed", String(option === button));
+      }
+      renderRows(state);
+    });
+    return button;
+  });
+  group.replaceChildren(...buttons);
+  if (focused != null) buttons.find(button => button.dataset.taskState === focused)?.focus({preventScroll: true});
+}
+
+function renderReport(periods) {
+  ui.report.replaceChildren(...periods.map(({title, dates, metrics}) => {
+    const period = node("section");
+    const date = node("p", dates);
+    date.className = "period-dates";
+    const list = node("dl");
+    for (const [label, value] of metrics) {
+      const metric = node("div");
+      metric.append(node("dt", label), node("dd", value.toLocaleString(language)));
+      list.append(metric);
+    }
+    period.append(node("h2", title), date, list);
+    return period;
+  }));
+}
+
+function render() {
+  const state = states[active];
+  document.documentElement.lang = language;
+  ui.heading.textContent = words().views[views.indexOf(active)];
+  ui.views.setAttribute("aria-label", words().navigation);
+  ui.search.placeholder = words().search;
+  ui.search.setAttribute("aria-label", words().search);
+  const isMessageView = active === "messages";
+  const isTaskView = active === "tasks";
+  ui.filter.setAttribute("aria-label", isMessageView ? words().delivery : isTaskView ? words().taskTag : words().filter);
+  renderTaskStates(state);
+  ui.audience.setAttribute("aria-label", words().audience);
+  ui.stone.setAttribute("aria-label", words().stone);
+  ui.references.setAttribute("aria-label", words().references);
+  ui.close.setAttribute("aria-label", words().close);
+  ui.empty.textContent = words().empty;
+  [...ui.views.children].forEach((button, index) => {
+    button.textContent = words().views[index];
+    button.setAttribute("aria-current", String(views[index] === active));
+    if (views[index] === "report") button.classList.add("report-nav");
+  });
+
+  ui["new-item"].hidden = !writable || !["memos", "messages"].includes(active);
+  ui["new-item"].textContent = active === "memos" ? words().newMemo : words().compose;
+  const isReport = active === "report";
+  renderWeekly();
+  ui.results.dataset.view = active;
+  ui.results.hidden = isReport;
+  ui.controls.hidden = isReport || active === "settings";
+  ui.report.hidden = !isReport;
+  if (isReport) {
+    ui.detail.hidden = true;
+    placeDetail();
+    renderReport(state.data?.periods || []);
+    return;
+  }
+
+  const audienceOptions = [["", words().everyone], ["user", words().user], ["agent", words().agent]];
+  ui.audience.replaceChildren(...audienceOptions.map(([value, label]) => {
+    const option = node("option", label);
+    option.value = value;
+    return option;
+  }));
+  ui.audience.value = state.audience;
+  ui.audience.hidden = !isMessageView || !state.data;
+  const all = node("option", isMessageView ? words().everyStatus : isTaskView ? words().allTags : words().all);
+  all.value = "";
+  const options = [...new Set(state.data?.rows.flatMap(row => row.filters).filter(Boolean) || [])];
+  if (state.filter && !options.includes(state.filter)) options.push(state.filter);
+  ui.filter.replaceChildren(all, ...options.map(label => node("option", label)));
+  ui.filter.value = state.filter;
+  ui.filter.hidden = options.length === 0;
+  const headers = node("tr");
+  for (const label of state.data?.columns || []) {
+    const th = node("th", label);
+    th.scope = "col";
+    headers.append(th);
+  }
+  ui.headers.replaceChildren(headers);
+  renderRows(state);
+  renderDetail();
+}
+
+async function poll() {
+  if (document.hidden || authFailed || inFlight) return;
+  const view = active;
+  const state = states[view];
+  const request = new AbortController();
+  inFlight = request;
+  let reachedServer = false;
+  try {
+    const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
+      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+    });
+    reachedServer = true;
+    if (request.signal.aborted) return;
+    if (response.status === 401) {
+      authFailed = true;
+      status("auth", true);
+      return;
+    }
+    if (!response.ok) {
+      const {error} = await response.json().catch(() => ({}));
+      if (!request.signal.aborted) {
+        status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
+      }
+      return;
+    }
+    if (response.status !== 204) {
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      state.data = data;
+      language = data.lang;
+      document.documentElement.dataset.palette = data.palette;
+      render();
+    }
+    if (state.selected && !chosen(state) && state.linkedRef !== state.selected && ["tasks", "sessions", "work"].includes(view)) {
+      const selected = state.selected;
+      const linked = await fetch(`/api/linked/${view}/${encodeURIComponent(selected)}`, {
+        headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+      });
+      if (request.signal.aborted) return;
+      if (linked.ok) {
+        const row = await linked.json();
+        if (request.signal.aborted) return;
+        if (state.selected === selected) {
+          state.linked = row;
+          renderDetail();
+        }
+      } else if (linked.status === 404) {
+        state.linkedRef = selected;
+      }
+    }
+    rememberToken();
+    status(state.selected && !chosen(state) ? "outside" : "live");
+    const checked = new Date();
+    ui.updated.dateTime = checked.toISOString();
+    ui.updated.textContent = checked.toLocaleTimeString(language);
+  } catch {
+    if (!request.signal.aborted) status(!reachedServer ? "offline" : state.data ? "unavailable" : "noData", true);
+  } finally {
+    if (inFlight === request) {
+      inFlight = null;
+      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, 2 ** 31 - 1));
+    }
+  }
+}
+
+function stopPolling() {
+  clearTimeout(timer);
+  inFlight?.abort();
+  inFlight = null;
+}
+
+function openView(view, id) {
+  if (!states[view]) return;
+  stopPolling();
+  active = view;
+  const state = states[view];
+  if (id != null) {
+    state.selected = id;
+    state.linked = null;
+    state.linkedRef = null;
+  }
+  ui.search.value = state.search;
+  render();
+  if (active === "report") refreshWeekly();
+  if (id != null) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
+  if (!state.data && !authFailed) status("loading");
+  poll();
+}
+
+views.forEach(view => {
+  const button = node("button");
+  button.type = "button";
+  button.addEventListener("click", () => openView(view));
+  ui.views.append(button);
+});
+ui.search.addEventListener("input", () => {
+  states[active].search = ui.search.value;
+  renderRows(states[active]);
+});
+ui.audience.addEventListener("change", () => {
+  states[active].audience = ui.audience.value;
+  renderRows(states[active]);
+});
+let burst;
+let burstTimer;
+ui.stone.addEventListener("click", () => {
+  clearTimeout(burstTimer);
+  burst?.remove();
+  burst = node("span", "✦");
+  burst.className = "stone-burst";
+  burst.setAttribute("aria-hidden", "true");
+  ui.stone.append(burst);
+  burstTimer = setTimeout(() => burst.remove(), 580);
+});
+ui.filter.addEventListener("change", () => {
+  states[active].filter = ui.filter.value;
+  renderRows(states[active]);
+});
+let editContext;
+let saving = false;
+
+function editField(name, label, control, value = "") {
+  const field = node("label", label);
+  control.name = name;
+  control.value = value;
+  field.append(control);
+  ui["edit-fields"].append(field);
+  return control;
+}
+
+function editSelect(choices) {
+  const select = node("select");
+  for (const [value, label] of choices) {
+    const option = node("option", label);
+    option.value = value;
+    select.append(option);
+  }
+  return select;
+}
+
+function editError(code, detail) {
+  ui["edit-error"].textContent = detail || words()[code] || words().saveFailed;
+  ui["edit-error"].hidden = false;
+}
+
+function suggestions(input, {id, heading, hint, empty, recentLimit, searchText, render, onSelect, onInput}) {
+  const panel = node("div");
+  panel.className = "suggestions";
+  panel.hidden = true;
+  const header = node("p");
+  header.className = "suggestions-heading";
+  const list = node("div");
+  list.id = id;
+  list.className = "suggestion-list";
+  list.setAttribute("role", "listbox");
+  const emptyMessage = node("p", empty);
+  emptyMessage.className = "suggestions-empty";
+  panel.append(header, list, emptyMessage);
+  input.closest("label").after(panel);
+  input.type = "search";
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-controls", id);
+  input.setAttribute("aria-expanded", "false");
+  let options = null, visible = [], cursor = -1;
+
+  function close() {
+    panel.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+
+  function select(option) {
+    close();
+    onSelect(option);
+  }
+
+  function show() {
+    if (!options) return;
+    const terms = input.value.trim().toLocaleLowerCase(language).split(/\s+/).filter(Boolean);
+    const searching = terms.length > 0;
+    visible = options.filter(option => {
+      const text = searchText(option).toLocaleLowerCase(language);
+      return terms.every(term => text.includes(term));
+    }).slice(0, searching ? 8 : recentLimit);
+    cursor = -1;
+    header.replaceChildren(node("strong", searching ? words().searchResults : heading));
+    if (!searching && hint) header.append(node("span", hint));
+    list.replaceChildren(...visible.map((option, index) => {
+      const item = node("button");
+      item.type = "button";
+      item.tabIndex = -1;
+      item.id = `${id}-${index}`;
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", "false");
+      item.append(...render(option));
+      item.addEventListener("mousedown", event => event.preventDefault());
+      item.addEventListener("click", () => select(option));
+      return item;
+    }));
+    emptyMessage.hidden = visible.length > 0;
+    panel.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    input.removeAttribute("aria-activedescendant");
+  }
+
+  input.addEventListener("focus", show);
+  input.addEventListener("click", show);
+  input.addEventListener("blur", event => {
+    if (!panel.contains(event.relatedTarget)) close();
+  });
+  input.addEventListener("input", () => {
+    onInput?.();
+    show();
+  });
+  input.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !panel.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (event.key === "Enter" && !panel.hidden) {
+      event.preventDefault();
+      if (visible.length && (cursor >= 0 || input.value.trim())) select(visible[Math.max(cursor, 0)]);
+    } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      if (panel.hidden) show();
+      if (!visible.length) return;
+      cursor = event.key === "ArrowDown" ? (cursor + 1) % visible.length : (cursor <= 0 ? visible.length - 1 : cursor - 1);
+      [...list.children].forEach((option, index) => option.setAttribute("aria-selected", String(index === cursor)));
+      const activeOption = list.children[cursor];
+      input.setAttribute("aria-activedescendant", activeOption.id);
+      activeOption.scrollIntoView({block: "nearest"});
+    }
+  });
+  return {
+    setOptions(items) {
+      const initial = options === null;
+      options = items;
+      if (document.activeElement === input && (initial || !panel.hidden)) show();
+    },
+    close
+  };
+}
+
+function editTags(context) {
+  const current = node("div");
+  current.className = "edit-tags";
+  const input = editField("tag_query", words().taskTag, node("input"));
+  input.placeholder = words().addTag;
+  ui["edit-fields"].append(current);
+  const selected = new Set(context.data.version);
+  context.tags = selected;
+  const newTags = context.newTags = new Map();
+  const add = node("button", "+");
+  add.type = "button";
+  add.className = "create-tag";
+  const picker = suggestions(input, {
+    id: "tag-list", heading: words().availableTags, empty: words().noTagMatch, recentLimit: 4,
+    searchText: name => "#" + name, render: name => [node("strong", "#" + name)],
+    onInput: updateAddButton,
+    onSelect: name => {
+      selected.add(name);
+      input.value = "";
+      renderTags();
+    }
+  });
+  const label = input.parentElement;
+  const field = node("div");
+  field.className = "tag-search";
+  label.before(field);
+  field.append(label, add);
+
+  function updateAddButton() {
+    const name = input.value.trim().replace(/^#+/, "").toLowerCase();
+    const options = states.tasks.data?.tagOptions || [];
+    add.hidden = !name || [...name].length > 64 || /[\s,]/u.test(name) || selected.has(name) || options.includes(name);
+    if (!add.hidden) {
+      add.setAttribute("aria-label", words().newTag(name));
+      add.title = words().newTag(name);
+    }
+    return name;
+  }
+
+  add.addEventListener("click", () => {
+    const name = updateAddButton();
+    if (add.hidden) return;
+    const description = editField("tag_description", words().newTagDescription(name), node("input"));
+    description.required = true;
+    description.maxLength = 240;
+    newTags.set(name, description);
+    selected.add(name);
+    input.value = "";
+    picker.close();
+    renderTags();
+    description.focus();
+  });
+
+  function renderTags() {
+    updateAddButton();
+    picker.setOptions((states.tasks.data?.tagOptions || []).filter(name => !selected.has(name)));
+    current.replaceChildren(...[...selected].sort().map(name => {
+      const button = node("button", "#" + name + " ×");
+      button.type = "button";
+      button.setAttribute("aria-label", words().removeTag(name));
+      button.addEventListener("click", () => {
+        selected.delete(name);
+        newTags.get(name)?.parentElement.remove();
+        newTags.delete(name);
+        renderTags();
+        input.focus();
+      });
+      return button;
+    }));
+    if (!selected.size) current.append(node("span", words().noTags));
+  }
+  renderTags();
+}
+
+function recipientPicker(context) {
+  const input = editField("recipient_query", words().recipient, node("input"));
+  input.placeholder = words().selectSession;
+  const apply = row => {
+    context.recipient = row.id;
+    input.value = row.title;
+    ui["save-edit"].disabled = false;
+  };
+  const picker = suggestions(input, {
+    id: "recipient-list", heading: words().recommendedSessions, hint: words().recentActivity,
+    empty: words().noSessionMatch, recentLimit: 4,
+    searchText: row => [row.id, row.title, row.agent, row.role].join(" "),
+    render: row => [
+      node("strong", row.title),
+      node("small", [row.agent, row.role, row.id.slice(0, 8)].filter(Boolean).join(" · "))
+    ],
+    onInput: () => {
+      context.recipient = null;
+      ui["save-edit"].disabled = true;
+    },
+    onSelect: apply
+  });
+  return (rows, recipient) => {
+    const match = rows.find(row => row.id === recipient);
+    if (match) apply(match);
+    picker.setOptions(rows);
+    if (match) picker.close();
+  };
+}
+
+async function openEditor(view, row, editingState = false) {
+  if (!writable || ui.editor.open) return;
+  const send = view === "messages";
+  const data = editingState ? row.stateEdit : row?.edit;
+  const context = {view, id: send ? null : row?.id, data, editingState, requestId: crypto.randomUUID()};
+  editContext = context;
+  ui["edit-fields"].replaceChildren();
+  ui["edit-error"].hidden = true;
+  ui["edit-title"].textContent = editingState ? words().editTaskState : send ? words().compose
+    : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
+  ui["save-edit"].textContent = send ? words().send : words().save;
+  ui["cancel-edit"].textContent = words().cancel;
+  ui["save-edit"].disabled = send;
+  let setRecipients;
+  if (editingState) {
+    const select = editField("state", words().taskState,
+      editSelect(editableTaskStates.map(state => [state, words().stateLabels[state]])), data.state);
+    const note = editField("waitingNote", words().waitingDetails, node("input"), data.waitingNote || "");
+    note.maxLength = 80;
+    note.placeholder = words().waitingNoteHint;
+    const showNote = () => { note.parentElement.hidden = note.disabled = select.value !== "waiting-session"; };
+    select.addEventListener("change", showNote);
+    showNote();
+  } else if (view === "tasks") {
+    editTags(context);
+  } else if (view === "memos") {
+    const title = editField("title", words().subject, node("input"), data?.title);
+    title.maxLength = 240;
+    title.required = true;
+    editField("body", words().body, node("textarea"), data?.body).maxLength = 4000;
+  } else if (send) {
+    setRecipients = recipientPicker(context);
+    editField("subject", words().subject, node("input")).maxLength = 160;
+    const body = editField("body", words().body, node("textarea"));
+    body.maxLength = 4000;
+    body.required = true;
+  }
+  ui.editor.showModal();
+  if (send || view === "tasks") ui["edit-fields"].querySelector(editingState ? "select" : "input").focus();
+  if (!send) return;
+  try {
+    const response = await fetch("/api/recipients", {headers: {"X-Stoner-Token": token}, cache: "no-store"});
+    if (editContext !== context || !ui.editor.open) return;
+    if (!response.ok) return editError(response.status === 401 ? "auth" : "unavailable");
+    const {rows} = await response.json();
+    if (editContext !== context || !ui.editor.open) return;
+    setRecipients(rows, row?.id);
+    if (!rows.length) editError("noSessions");
+  } catch {
+    if (editContext === context && ui.editor.open) editError("offline");
+  }
+}
+
+ui["new-item"].addEventListener("click", () => openEditor(active));
+ui["edit-item"].addEventListener("click", () => {
+  const row = chosen(states[active]);
+  if (row) openEditor(active === "sessions" ? "messages" : active, row);
+});
+ui["edit-task-state"].addEventListener("click", () => {
+  const row = chosen(states.tasks);
+  if (active === "tasks" && row?.stateEdit) openEditor("tasks", row, true);
+});
+ui["task-quick-done"].addEventListener("click", async () => {
+  const state = states.tasks;
+  const row = chosen(state);
+  if (active !== "tasks" || !row?.stateEdit || ui["task-quick-done"].hidden || quickTaskDone?.pending) return;
+  const focused = document.activeElement === ui["task-quick-done"];
+  const progress = quickTaskDone = {id: row.id, pending: true};
+  renderDetail();
+  if (focused) ui.close.focus({preventScroll: true});
+  try {
+    const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/state`,
+      {version: row.stateEdit.version, state: "done"}, crypto.randomUUID());
+    if (!ok) {
+      progress.error = result.error;
+      return;
+    }
+    quickTaskDone = null;
+    if (active === "tasks") {
+      if (state.selected === row.id && state.status && state.status !== "done") state.status = "done";
+      stopPolling();
+      poll();
+    }
+  } catch {
+    progress.error = "offline";
+  } finally {
+    progress.pending = false;
+    if (active === "tasks" && quickTaskDone === progress) renderDetail();
+  }
+});
+ui["cancel-edit"].addEventListener("click", () => ui.editor.close());
+ui.editor.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
+ui["edit-form"].addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!editContext || saving || ui["save-edit"].disabled) return;
+  const {view, id, data, editingState} = editContext;
+  const values = Object.fromEntries(new FormData(ui["edit-form"]));
+  let payload = values;
+  if (editingState) {
+    payload = {version: data.version, state: values.state};
+    if (values.waitingNote !== undefined && values.waitingNote !== (data.waitingNote || "")) {
+      payload.waitingNote = values.waitingNote;
+    }
+    if (payload.state === data.state && !("waitingNote" in payload)) return ui.editor.close();
+  } else if (view === "tasks") {
+    const selected = [...editContext.tags].sort();
+    if (JSON.stringify(selected) === JSON.stringify([...data.version].sort())) return ui.editor.close();
+    payload = {version: data.version, tags: selected};
+    if (editContext.newTags.size) {
+      payload.newTags = [...editContext.newTags].map(([name, input]) => ({name, description: input.value.trim()}));
+      if (payload.newTags.some(tag => !tag.description)) return editError("tagDefinition");
+    }
+  } else if (view === "memos" && id) {
+    if (values.title === data.title && values.body === data.body) return ui.editor.close();
+    payload = {title: values.title, body: values.body, version: data.version};
+  } else if (view === "messages") {
+    if (!editContext.recipient) return editError("invalid");
+    payload = {to: editContext.recipient, subject: values.subject, body: values.body};
+  }
+  saving = true;
+  ui["save-edit"].disabled = true;
+  ui["cancel-edit"].disabled = true;
+  ui["edit-error"].hidden = true;
+  try {
+    const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
+    const {ok, result} = await postWrite(path, payload, editContext.requestId);
+    if (!ok) return editError(result.error, result.detail);
+    ui.editor.close();
+    status(view === "messages" ? "sent" : "stored");
+    if (active === view) {
+      states[active].selected = view === "messages" ? null : result.id;
+      if (editingState && states.tasks.status && taskState(payload) !== states.tasks.status) states.tasks.status = "";
+      stopPolling();
+      poll();
+    }
+  } catch {
+    editError("offline");
+  } finally {
+    saving = false;
+    ui["save-edit"].disabled = false;
+    ui["cancel-edit"].disabled = false;
+  }
+});
+
+let weeklyJob;
+let weeklyReports = [];
+let weeklyTimer;
+let weeklyRequest;
+let startingWeekly = false;
+let dismissedWeekly = false;
+
+function renderWeekly() {
+  const reportTab = active === "report";
+  const generating = startingWeekly || weeklyJob?.state === "generating";
+  const hasResult = weeklyJob?.state === "published";
+  ui["weekly-controls"].hidden = !reportTab || !writable;
+  ui["weekly-title"].textContent = words().weeklyTitle;
+  ui["weekly-summary-label"].textContent = words().weeklySummary;
+  ui["weekly-summary"].disabled = generating;
+  ui["weekly-publish"].textContent = words().weeklyPublish;
+  ui["weekly-publish"].disabled = generating;
+  ui["weekly-progress"].hidden = !generating && (!weeklyJob || dismissedWeekly);
+  ui["weekly-spinner"].hidden = !generating;
+  const status = generating ? words().weeklyGenerating : hasResult
+    ? words()[weeklyJob.warning || "weeklyPublished"] : words()[weeklyJob?.error] || words().reportGenerateFailed;
+  if (ui["weekly-status"].textContent !== status) ui["weekly-status"].textContent = status;
+  ui["weekly-dismiss"].textContent = words().weeklyClose;
+  ui["weekly-dismiss"].hidden = generating;
+  ui["weekly-result"].hidden = !hasResult;
+  if (hasResult) {
+    ui["weekly-result"].href = `/reports/${weeklyJob.id}`;
+    ui["weekly-result"].textContent = words().weeklyOpen;
+  }
+  ui["weekly-history"].hidden = !reportTab;
+  ui["weekly-history-title"].textContent = words().weeklyHistory;
+  ui["weekly-empty"].hidden = weeklyReports.length > 0;
+  ui["weekly-empty"].textContent = words().weeklyEmpty;
+  if (!reportTab) return;
+  const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
+  const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
+  const entries = weeklyReports.map(({id, week, publishedAt}) => {
+    const start = new Date(`${week}T00:00:00`);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const row = node("li");
+    const link = node("a", date.formatRange(start, end));
+    link.href = `/reports/${id}`;
+    const published = new Date(publishedAt * 1000);
+    const time = node("time", timestamp.format(published));
+    time.dateTime = published.toISOString();
+    row.append(link, time);
+    return row;
+  });
+  const focused = ui["weekly-entries"].contains(document.activeElement) ? document.activeElement.href : null;
+  ui["weekly-entries"].replaceChildren(...entries);
+  if (focused) entries.find(row => row.firstChild.href === focused)?.firstChild.focus({preventScroll: true});
+}
+
+function pollWeeklySoon() {
+  clearTimeout(weeklyTimer);
+  if (!document.hidden && (active === "report" || weeklyJob?.state === "generating")) {
+    weeklyTimer = setTimeout(refreshWeekly, weeklyJob?.state === "generating" ? 1000 : 5000);
+  }
+}
+
+async function refreshWeekly() {
+  if (startingWeekly || weeklyRequest || !token || document.hidden) return;
+  const request = new AbortController();
+  weeklyRequest = request;
+  try {
+    const response = await fetch("/api/report/weekly", {
+      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+    });
+    if (!response.ok || request.signal.aborted) return;
+    const {job, reports} = await response.json();
+    if (request.signal.aborted) return;
+    if (job?.id !== weeklyJob?.id || job?.state !== weeklyJob?.state) dismissedWeekly = false;
+    weeklyJob = job;
+    weeklyReports = reports;
+    renderWeekly();
+  } catch {
+    // Keep the last known status; the scheduled refresh can reconnect.
+  } finally {
+    if (weeklyRequest === request) weeklyRequest = null;
+    pollWeeklySoon();
+  }
+}
+
+ui["weekly-publish"].addEventListener("click", async () => {
+  startingWeekly = true;
+  dismissedWeekly = false;
+  weeklyRequest?.abort();
+  weeklyRequest = null;
+  renderWeekly();
+  const requestId = crypto.randomUUID();
+  try {
+    const {ok, result} = await postWrite("/api/report/weekly/publish", {summarize: ui["weekly-summary"].checked}, requestId);
+    weeklyJob = ok || result.error === "reportBusy" ? {state: "generating"} : {state: "failed", error: result.error};
+  } catch {
+    weeklyJob = {state: "failed", error: "offline"};
+  } finally {
+    startingWeekly = false;
+    renderWeekly();
+    refreshWeekly();
+    pollWeeklySoon();
+  }
+});
+ui["weekly-dismiss"].addEventListener("click", () => {
+  dismissedWeekly = true;
+  renderWeekly();
+});
+
+function closeDetail() {
+  const id = states[active].selected;
+  chooseRow(null);
+  focusRow(id);
+}
+ui.close.addEventListener("click", closeDetail);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !ui.editor.open
+      && !ui.detail.hidden && event.target !== ui.search) closeDetail();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPolling();
+    clearTimeout(weeklyTimer);
+  } else {
+    poll();
+    refreshWeekly();
+  }
+});
+render();
+status("loading");
+if (authFailed) status("auth", true);
+else poll();
+
+if (!authFailed) refreshWeekly();
