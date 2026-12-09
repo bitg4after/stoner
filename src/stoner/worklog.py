@@ -226,7 +226,7 @@ def _sessions(conn, start: float, end: float, work: dict, units: dict, pr_info: 
         handoffs = conn.execute(
             "SELECT COUNT(*) FROM message m JOIN delivery d ON d.message_id = m.id WHERE d.session_id = ? "
             "AND m.kind = 'handoff' AND m.created_at >= ? AND m.created_at < ?", (sid, *span)).fetchone()[0]
-        memos = [r[0].splitlines()[0] for r in conn.execute(
+        memos = [memo.summary(r[0]) for r in conn.execute(
             "SELECT body FROM memo WHERE author = ? AND created_at >= ? AND created_at < ? ORDER BY created_at", (sid, *span))]
         if any(not u.startswith("repo:") for u in uids):  # 티켓 작업이 있으면 기준 checkout 에서 시작한 것은 빼고 봄
             uids = [u for u in uids if not u.startswith("repo:")]

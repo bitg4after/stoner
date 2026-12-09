@@ -73,6 +73,8 @@ _EN = {
     "prod·main 등 브랜치 이름 / title (PR 제목에 PROD) / - (운영 없음)": "branch name like prod·main / title (PROD in PR title) / - (no production)",
     "레포별 운영 기준을 추정했음. Enter 를 누르면 확인·수정 화면을 엶 (↑↓ 레포 · ←→ 값) ": "guessed the production rule per repo. Press Enter to review (↑↓ repo · ←→ value) ",
     "하위 명령처럼 보이는 낱말도 메모로 저장": "save literal memo text, including a subcommand word",
+    "--title 은 메모를 남기거나 고칠 때만 사용": "--title is for creating or editing a memo",
+    "메모 제목 한 줄 (생략하면 내용의 첫 줄)": "one-line memo title (defaults to the first line of the text)",
     "메모 내용이 비어 있음": "memo text is empty",
     "--text 와 위치 인자 중 하나로 메모 내용 지정": "supply memo text either positionally or with --text",
     "전송 실패: {reason}": "send failed: {reason}",
@@ -995,6 +997,10 @@ def cmd_memo(args: argparse.Namespace) -> None:
         until = memo.parse_until(args.until, now) if args.until else None
     except ValueError:
         raise SystemExit(t("--until 형식: 2026-11-22 또는 24h·3d"))
+    title = getattr(args, "title", None)
+    if title is not None and (any(value is not None for value in (args.done, args.undo, args.show, args.stale, args.search))
+                              or args.by_kind or args.all):
+        raise SystemExit(t("--title 은 메모를 남기거나 고칠 때만 사용"))
     if args.done is not None or args.undo is not None:
         try:
             m = memo.done(conn, args.done if args.done is not None else args.undo, now, undo=args.undo is not None,
@@ -1007,29 +1013,38 @@ def cmd_memo(args: argparse.Namespace) -> None:
     if literal is not None and args.text:
         raise SystemExit(t("--text 와 위치 인자 중 하나로 메모 내용 지정"))
     text = literal.strip() if literal is not None else " ".join(args.text).strip()
-    if literal is not None and not text:
+    if literal is not None and not text and title is None:
         raise SystemExit(t("메모 내용이 비어 있음"))
+    hint = memo.long_line_hint(text, title)
+    try:
+        content = memo.with_title(text, title)
+    except ValueError as e:
+        raise SystemExit(str(e))
     # 사람이 터미널에서 직접 친 것만 origin=terminal (세션 없음 + 에이전트 표지 없는 TTY, guard_exception 과 같은 판정)
     human = "terminal" if _current_session(args.session) is None and exception_mod.person_at_terminal() else None
     if args.edit is not None:
         try:
-            m = memo.edit(conn, args.edit, text, kind=args.kind, source=args.source, until=until, now=now, origin=human)
+            m = memo.edit(conn, args.edit, content, kind=args.kind, source=args.source, until=until, now=now, origin=human)
         except (KeyError, ValueError) as e:
             raise SystemExit(e.args[0])
         print(memo.line(m, now, store.work_root()))
+        if hint:
+            print(hint, file=sys.stderr)
         return
-    if literal is None and text and memo.command_word(text):
+    if title is None and literal is None and text and memo.command_word(text):
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
-    if text:
+    if content:
         try:
-            mid = memo.add(conn, text, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
+            mid = memo.add(conn, content, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
                            kind=args.kind, source=args.source, until=until, origin=human,
                            for_user=getattr(args, "for_user", False))
         except ValueError as e:
             raise SystemExit(e.args[0])
         print(memo.line(memo.get(conn, mid), now, store.work_root()))
+        if hint:
+            print(hint, file=sys.stderr)
         return
     # 터미널에서 볼 때만 화면 폭에 맞게 접음 (파이프·에이전트는 줄을 그대로 받음)
     cols = shutil.get_terminal_size().columns if sys.stdout.isatty() else 0
@@ -1750,6 +1765,7 @@ def main() -> None:
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
     mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
     mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
+    mp.add_argument("--title", help=t("메모 제목 한 줄 (생략하면 내용의 첫 줄)"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
     mp.add_argument("--ticket", help=t("남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만"))
     mp.add_argument("--done", type=int, metavar="ID", help=t("메모 끝냄"))

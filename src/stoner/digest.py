@@ -12,7 +12,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from stoner import i18n, report, store
+from stoner import i18n, memo, report, store
 
 _EN = {
     "상태별": "by status", "티켓별": "by ticket", "점검": "checks", "완료한 일": "Done", "진행 중인 일": "In progress",
@@ -356,7 +356,7 @@ def render_work_markdown(data: dict) -> str:
         out += [f"## {t('그 밖의 완료 요청 {n}건', n=len(requests))}", "",
                 *[f"- #{k['id']} {k['title']}" for k in requests], ""]
     out += [f"## {t('해야 할 일')}", "", f"### {t('열린 메모')} {len(b['memos'])}"]
-    out += [f"- #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + m["body"].splitlines()[0]
+    out += [f"- #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + memo.summary(m["body"])
             for m in b["memos"]] or [f"- {t('없음')}"]
     out += ["", f"### {t('진행 중인 티켓의 다음 할 일')} {len(b['next'])}"]
     out += [f"- {_name(w)}: " + "; ".join(w["todo"]) for w in b["next"]] or [f"- {t('없음')}"]
@@ -392,7 +392,7 @@ def render_work_slack(data: dict) -> str:
     if requests := data["completed_requests"]:
         out += ["", t("그 밖의 완료 요청 {n}건", n=len(requests))]
     out += ["", f"*{t('해야 할 일')}*", f"_{t('열린 메모')} {len(b['memos'])}_"]
-    out += [f"• #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + m["body"].splitlines()[0]
+    out += [f"• #{m['id']} " + (f"`{_unit_key(m['unit'])}` " if m["unit"] else "") + memo.summary(m["body"])
             for m in b["memos"]] or [f"• {t('없음')}"]
     out.append(f"_{t('진행 중인 티켓의 다음 할 일')} {len(b['next'])}_")
     out += [f"• {_name(w)}: " + "; ".join(w["todo"]) for w in b["next"]] or [f"• {t('없음')}"]
@@ -589,6 +589,8 @@ details.commits ul { margin:4px 0 0; padding-left:18px; color:var(--muted); font
 .plain { display:grid; grid-template-columns:78px minmax(0, 1fr); column-gap:12px; padding:10px 16px; font-size:14px; }
 .plain small { grid-column:2; color:var(--faint); font-size:12px; }
 .plain small.todo { color:var(--fg); font-size:13px; }
+.memo-detail summary { cursor:pointer; }
+.memo-detail p { white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0 0; }
 .subgroup, .fold { display:grid; gap:6px; }
 .group h3 { margin:4px 0 0; font-size:13.5px; font-weight:600; color:var(--muted); display:flex; align-items:baseline; gap:6px; }
 .group h3 .n { font:500 12px var(--mono); color:var(--faint); }
@@ -858,11 +860,22 @@ def _todo_html(b: dict) -> str:
                     f'<ul class="list">{rows or none}</ul></details>')
         return f'<div class="subgroup">{head}<ul class="list">{rows or none}</ul></div>'
 
-    memos = "".join(
-        f'<li class="plain"><span class="key">#{m["id"]}</span><span>{e(m["body"].splitlines()[0])}'
-        + (f' <span class="chip tk">{e(_unit_key(m["unit"]))}</span>' if m["unit"] else "") + "</span>"
-        + (f'<small>{e(" / ".join(m["body"].splitlines()[1:3]))}</small>' if len(m["body"].splitlines()) > 1 else "")
-        + "</li>" for m in b["memos"])
+    memos = []
+    for m in b["memos"]:
+        raw = m["body"]
+        lines = raw.splitlines()
+        title = memo.title_preview(raw)
+        preview = e(memo.summary(raw))
+        if m["unit"]:
+            preview += f' <span class="chip tk">{e(_unit_key(m["unit"]))}</span>'
+        if len(lines) > 1 or (lines and lines[0] != title):
+            full_title = f"<p><strong>{e(lines[0])}</strong></p>" if title != lines[0] else ""
+            body_text = "\n".join(lines[1:])
+            body = f"<p>{e(body_text)}</p>" if body_text else ""
+            preview = f'<details class="memo-detail"><summary>{preview}</summary>{full_title}{body}</details>'
+        else:
+            preview = f"<span>{preview}</span>"
+        memos.append(f'<li class="plain"><span class="key">#{m["id"]}</span>{preview}</li>')
     nexts = "".join(
         f'<li class="plain"><span class="key">{e(w["ticket"] or "")}</span><span>{e(w["title"] or "")}</span>'
         f'<small class="todo">{e(" · ".join(w["todo"]))}</small></li>' for w in b["next"])
@@ -870,7 +883,7 @@ def _todo_html(b: dict) -> str:
         f'<li class="plain"><span class="key">{e(x["ticket"])}</span><span>{e(x["title"] or "")}</span>'
         + (f'<small>{e(x["epic_title"])}</small>' if x.get("epic_title") else "") + "</li>" for x in b["todo_tickets"])
     return (f'<section class="group next"><h2>{e(t("해야 할 일"))} <span class="n">{len(b["memos"]) + len(b["next"])}</span></h2>'
-            + sub(t("열린 메모"), len(b["memos"]), memos)
+            + sub(t("열린 메모"), len(b["memos"]), "".join(memos))
             + sub(t("진행 중인 티켓의 다음 할 일"), len(b["next"]), nexts)
             + sub(t("Jira 백로그"), len(b["todo_tickets"]), backlog, folded=True) + "</section>")
 

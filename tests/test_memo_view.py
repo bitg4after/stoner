@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from stoner import cli, mcp_server, memo, store, top
+from stoner import cli, digest, mcp_server, memo, store, top
 
 NOW = 1_800_000_000.0
 BODY = "PR #41 리뷰 — merge 비권장\n고칠 것: (1) 허용 목록에서 빼기 (2) 읽기 하위 명령만 남기기\n\n사소: 백틱 3개"
@@ -16,13 +16,14 @@ def conn():
     c.close()
 
 
-def test_line_marks_more_lines_only_where_the_body_is_not_shown(conn):
+def test_lists_show_the_title_and_body_line_count(conn):
     multi, single = memo.get(conn, memo.add(conn, BODY, NOW)), memo.get(conn, memo.add(conn, "한 줄", NOW))
     assert memo.line(multi, NOW).endswith("PR #41 리뷰 — merge 비권장  (+3줄)")
-    assert "+" not in memo.line(single, NOW) and "+3줄" not in memo.line(multi, NOW, more=False)
-    listed = memo.listing([multi, single], NOW)                 # 목록은 나머지 줄을 들여써서 다 보여 줌 → 표시 없음
-    assert "+3줄" not in listed and "\n        사소: 백틱 3개" in listed and "\n\n" not in listed.replace("\n        \n", "")
-    assert "+3줄" not in memo.by_kind(conn, NOW) and "          사소: 백틱 3개" in memo.by_kind(conn, NOW)
+    assert "+" not in memo.line(single, NOW)
+    for listed in (memo.listing([multi, single], NOW), memo.by_kind(conn, NOW)):
+        assert "PR #41 리뷰 — merge 비권장  (+3줄)" in listed
+        assert "사소" not in listed
+
 
 
 def test_wrap_folds_by_display_width_and_keeps_indent():
@@ -39,7 +40,9 @@ def test_full_shows_whole_body_with_line_breaks(conn):
     out = memo.full(m, NOW)
     head, blank, *body = out.split("\n")
     assert head == "#1 · 열림 · 남김 2분 전 · 종류 pending · 작업 DP-1 · 남긴 세션 sess-123" and blank == ""
-    assert body == BODY.split("\n")
+    title, first, gap, label, *rest = body
+    assert (title, gap, label) == ("제목", "", "본문")
+    assert [first, *rest] == BODY.split("\n")
     assert max(map(memo._text_width, memo.full(m, NOW, cols=30).split("\n")[2:])) <= 30
     memo.done(conn, m.id, NOW)
     assert "끝남" in memo.full(memo.get(conn, m.id), NOW + 60)
@@ -49,20 +52,21 @@ def test_cli_show_and_list(conn, monkeypatch, capsys):
     mid = memo.add(conn, BODY, NOW)
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--show", str(mid)])
     cli.main()
-    assert capsys.readouterr().out.endswith(BODY + "\n")
+    assert capsys.readouterr().out.endswith("제목\n" + BODY.replace("\n", "\n\n본문\n", 1) + "\n")
     monkeypatch.setattr(sys, "argv", ["stoner", "memo"])       # 파이프(터미널 아님): 접지 않고 줄 그대로
     cli.main()
     out = capsys.readouterr().out
-    assert "PR #41 리뷰 — merge 비권장\n        고칠 것: (1) 허용 목록에서 빼기 (2) 읽기 하위 명령만 남기기\n" in out
+    assert "PR #41 리뷰 — merge 비권장  (+3줄)" in out and "고칠 것" not in out
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--show", "999"])
     with pytest.raises(SystemExit, match="메모 #999 없음"):
         cli.main()
 
 
-def test_mcp_confirmation_marks_more_lines_and_list_shows_them(conn):
+def test_mcp_confirmation_and_list_show_body_count_with_full_text_available_by_id(conn):
     assert mcp_server.call("memo", {"body": BODY}).endswith("(+3줄)")
     listed = mcp_server.call("memos", {})
-    assert "+3줄" not in listed and "\n      사소: 백틱 3개" in listed
+    assert "+3줄" in listed and "사소" not in listed
+    assert "사소: 백틱 3개" in mcp_server.call("memos", {"id": 1})
     assert mcp_server.call("memo_done", {"id": 1}).endswith("(+3줄)")
 
 
@@ -75,6 +79,40 @@ def test_top_marks_more_lines_and_wraps_detail_body(conn):
     _, plain = top.detail(conn, "memo", str(mid), NOW, "/r")
     assert long_line.strip() in [x.strip() for x in plain if isinstance(x, str)]   # 폭을 모르면 줄 그대로
     _, lines = top.detail(conn, "memo", str(mid), NOW, "/r", cols=40)
-    body = lines[next(i for i, x in enumerate(lines) if isinstance(x, top.Item) and "내용" in x.text) + 1:]
+    body = lines[next(i for i, x in enumerate(lines) if isinstance(x, top.Item) and x.text == "본문") + 1:]
     assert len(body) > 3 and all(top.width(x) <= 40 for x in body) and body[-1] == "끝"
-    assert "".join(body[1:-1]).replace(" ", "") == long_line.replace(" ", "")
+    assert "".join(body[:-1]).replace(" ", "") == long_line.replace(" ", "")
+
+
+def test_cli_title_on_create_and_edit(conn, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--title", "릴리스 확인", "list"])
+    cli.main()
+    assert memo.get(conn, 1).body == "릴리스 확인\nlist"
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--edit", "1", "--title", "배포 점검", "첫 줄\n둘째 줄"])
+    cli.main()
+    assert memo.get(conn, 1).body == "배포 점검\n첫 줄\n둘째 줄"
+    legacy = "긴" * 81
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", legacy])
+    cli.main()
+    assert "짧은 제목" in capsys.readouterr().err
+    assert memo.get(conn, 2).body == legacy
+
+
+def test_mcp_title_and_long_untitled_memo(conn):
+    assert "점검  (+1줄)" in mcp_server.call("memo", {"title": "점검", "body": "대시보드"})
+    with pytest.raises(ValueError, match="한 줄"):
+        mcp_server.call("memo_edit", {"id": 1, "title": "줄 하나\n줄 둘", "body": "x"})
+    assert memo.get(conn, 1).body == "점검\n대시보드"
+    legacy = "긴" * 81
+    result = mcp_server.call("memo_edit", {"id": 1, "body": legacy})
+    assert "…" in result and "짧은 제목" in result
+    assert mcp_server.call("memos", {"id": 1}).endswith(legacy)
+
+
+def test_report_expands_to_show_the_full_memo_body():
+    rendered = digest._todo_html({
+        "memos": [{"id": 1, "unit": None, "body": "점검\n첫 줄\n두 번째 줄\n<세 번째 줄>"}],
+        "next": [], "todo_tickets": [],
+    })
+    assert '<summary>점검  (+3줄)</summary>' in rendered
+    assert "<p>첫 줄\n두 번째 줄\n&lt;세 번째 줄&gt;</p>" in rendered

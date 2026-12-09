@@ -12,7 +12,7 @@
     "en": "live agent sessions and the worktrees each one touched. For finding a handoff target"
   },
   "mcp.routine": {"ko": "일상 작업: 기록된 내부 세션/dispatcher 에게 메시지·회신, 일반 메모 쓰기, 태그 조회·붙이기·떼기, 목표 조회·근거 체크.", "en": "Routine Stoner work: internal session or dispatcher messages and replies, ordinary memo changes, tag lookups and assignment, and goal lookups and evidence checks."},
-  "mcp.routine_arguments": {"ko": "기존 도구의 인자(session 제외). send 는 body 와 to(session:<id>·role:dispatcher) 또는 reply_to, memo 는 body·kind(note/pending/done)·ticket, memo_edit 는 id·body·kind, memo_done 은 id·undo. tag 는 action(list/show/add/remove)·name·tags·ticket·task, goal 은 action(list/show/check)·name·key_result·evidence.", "en": "Arguments of the named tool, excluding session. Send uses body plus to (session:<id> or role:dispatcher) or reply_to. Memo uses body, kind (note/pending/done), ticket. Memo_edit uses id, body, kind. Memo_done uses id, undo. Tag uses action (list/show/add/remove), name, tags, ticket, task. Goal uses action (list/show/check), name, key_result, evidence."},
+  "mcp.routine_arguments": {"ko": "기존 도구의 인자(session 제외). send 는 body 와 to(session:<id>·role:dispatcher) 또는 reply_to, memo 는 title·body·kind(note/pending/done)·ticket, memo_edit 는 id·title·body·kind, memo_done 은 id·undo. tag 는 action(list/show/add/remove)·name·tags·ticket·task, goal 은 action(list/show/check)·name·key_result·evidence.", "en": "Arguments of the named tool, excluding session. Send uses body plus to (session:<id> or role:dispatcher) or reply_to. Memo uses title, body, kind (note/pending/done), ticket. Memo_edit uses id, title, body, kind. Memo_done uses id, undo. Tag uses action (list/show/add/remove), name, tags, ticket, task. Goal uses action (list/show/check), name, key_result, evidence."},
   "mcp.routine_restricted": {"ko": "이 동작은 일상 작업 도구 범위 밖입니다. 권한과 범위를 확인하고 전용 도구를 사용하세요.", "en": "This operation is outside the routine tool's scope. Check authorization and use the dedicated tool."},
   "mcp.tag": {
     "ko": "작업·할 일 태그. action list(기본): 태그별 작업·할 일·설명. add·remove: tags 를 task(할 일 번호) 또는 ticket(없으면 지금 worktree 의 작업)에 붙이기·떼기 (붙일 땐 정의된 태그만). define: name·description 으로 새 태그 (edit 면 설명 고침, dispatcher·터미널만). show: name 하나 자세히. rename·merge: name → to (합친 옛 이름은 별칭). retire: name 그만 씀",
@@ -75,8 +75,8 @@
     "en": "leave a memo (something to do or remember later). Use when the user says 'note this' or 'remember this'. Without ticket it attaches to the current worktree's ticket"
   },
   "mcp.memos": {
-    "ko": "남긴 메모 찾기. 사용자가 '메모 뭐 있어'·'전에 뭐 해야 한다고 했지' 라고 물으면 사용",
-    "en": "find memos. Use when the user asks what memos exist or what they said to do earlier"
+    "ko": "메모 목록에서 제목 찾기. id 를 주면 한 건 전체 보기. 사용자가 '메모 뭐 있어'·'전에 뭐 해야 한다고 했지' 라고 물으면 사용",
+    "en": "find memo titles or read one full memo by id. Use when the user asks what memos exist or what they said to do earlier"
   },
   "mcp.memos_query": {
     "ko": "내용으로 찾기",
@@ -115,8 +115,8 @@
     "en": "only conversations changed in the last N days"
   },
   "mcp.memo_edit": {
-    "ko": "메모 내용 고침 (body 로 통째로 바꿈. 먼저 memos 로 지금 내용을 확인할 것)",
-    "en": "edit a memo (body replaces the whole text; check the current text with memos first)"
+    "ko": "메모의 제목과 본문을 통째로 바꿈. 먼저 memos 에 id 를 주고 지금 내용을 확인할 것",
+    "en": "replace a memo title and body. Read the current text with memos and its id first"
   },
   "mcp.memo_done": {
     "ko": "메모 끝냄 표시 (undo 면 되돌림)",
@@ -193,6 +193,18 @@
   "mcp.memo_saved": {
     "ko": "메모 남김",
     "en": "memo saved"
+  },
+  "mcp.memo_title": {
+    "ko": "메모 제목 한 줄. 생략하면 body 의 첫 줄을 제목으로 사용",
+    "en": "one-line title. If omitted, the first line of body is the title"
+  },
+  "mcp.memos_id": {
+    "ko": "이 ID 의 메모 한 건에서 제목과 본문 전체 보기",
+    "en": "show the full title and body of one memo by ID"
+  },
+  "mcp.memo_long_line": {
+    "ko": "긴 한 줄 메모를 저장함. 다음에는 짧은 제목을 따로 적고 자세한 내용은 본문에 남길 것.",
+    "en": "Saved a long single-line memo. Use a short title and put the details in the body."
   },
   "mcp.memo_more_lines": {
     "ko": "+{n}줄",

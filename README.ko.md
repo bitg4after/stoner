@@ -127,7 +127,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
 | Dispatcher 주기 점검 | `stoner check` · [알림과 하루 두 번 요약 설정](docs/guide/periodic-check.ko.md) |
 | 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지) |
-| 메모 남기기·보기 | `stoner memo "배포 후 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
+| 메모 남기기·보기 | `stoner memo --title "배포 후 점검" "대시보드에서 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체. 제목 생략 시 입력의 첫 줄 사용. `--edit <ID>`에도 `--title` 사용 가능) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
 | 지난 대화 세션 찾기 | `stoner search 로그인 리팩터링` (세션 제목 + 사용자가 쓴 말 + 에이전트 답변, 다시 여는 명령까지) |
 | 다른 세션에 메시지·작업 넘기기 | `stoner send "리뷰 부탁" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
 | 주간 handoff·승인·실행·깨우기 지표 보기 | `stoner health` / `stoner health --prev --format json` |

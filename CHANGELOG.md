@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Create and edit memos with a one-line title and body using CLI `--title` or MCP `title`. Memo lists show the title and body line count. Existing memos use their first line as the title, with the full text available in the detail view.
+
 ### Fixed
 
 - Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.

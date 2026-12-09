@@ -22,6 +22,8 @@ from stoner import i18n
 
 t = i18n.translator({
     "메모 #{id} 없음": "memo #{id} not found", "빈 메모": "empty memo",
+    "메모 제목은 비어 있지 않은 한 줄이어야 함": "memo title must be one non-empty line",
+    "제목": "Title", "본문": "Body",
     "종류는 {kinds} 중 하나": "kind must be one of {kinds}",
     "approved 메모는 --source 로 사용자가 채널로 보낸 메시지 ID 를 붙여야 함": (
         "an approved memo needs --source with the ID of a message the user sent on a channel"),
@@ -61,6 +63,7 @@ t = i18n.translator({
         "close finished ones with stoner memo --done ID)",
 })
 
+TITLE_PREVIEW_LIMIT = 80
 KINDS = ("approved", "pending", "done", "note")
 TAGS = {"approved": "[APPROVED]", "pending": "[PENDING]", "done": "[DONE]", "note": "[NOTE]"}
 # 본문 첫머리 머리표 → 종류 (종류 칸이 빈 옛 메모용). 한글 머리표는 PR #36 이전 dispatcher 메모
@@ -408,32 +411,60 @@ def wrap(text: str, cols: int, hang: str | None = None) -> list[str]:
     return out
 
 
-def body_lines(m: Memo, indent: str = "", cols: int = 0, skip: int = 0) -> list[str]:
-    """본문을 줄바꿈 그대로 (skip: 앞에서 뺄 줄 수 — 제목 줄을 따로 보여 줄 때 1). cols 가 있으면 그 폭에 맞게 접고,
-    접혀 이어지는 줄은 2칸 더 들여써서 원래 줄의 시작과 구분."""
-    out = []
-    for raw in m.body.splitlines()[skip:]:
-        lead = raw[:len(raw) - len(raw.lstrip())]
-        out += wrap(indent + raw, cols, indent + lead + "  ") if cols else [indent + raw]
-    return out
+def with_title(body: str, title: str | None) -> str:
+    """Store the title and body together so existing memos need no migration."""
+    if title is None:
+        return body
+    if not isinstance(title, str) or title.splitlines() != [title] or not title.strip():
+        raise ValueError(t("메모 제목은 비어 있지 않은 한 줄이어야 함"))
+    return f"{title.strip()}\n{body}" if body else title.strip()
 
 
-def more_lines(m: Memo) -> str:
-    """첫 줄만 보여 주는 곳에 붙이는 표시: 본문에 줄이 더 있으면 '+N줄', 없으면 빈 글자."""
+def long_line_hint(body: str, title: str | None) -> str:
     from stoner import shared
-    extra = len(m.body.splitlines()) - 1
+    if title is not None:
+        return ""
+    lines = body.strip().splitlines()
+    if len(lines) == 1 and len(lines[0]) > TITLE_PREVIEW_LIMIT:
+        return shared.text("mcp.memo_long_line")
+    return ""
+
+
+def title_preview(body: str) -> str:
+    first = next(iter(body.splitlines()), "")
+    return first[:TITLE_PREVIEW_LIMIT - 1] + "…" if len(first) > TITLE_PREVIEW_LIMIT else first
+
+
+def more_lines(body: str) -> str:
+    """Return a count of the lines after the title."""
+    from stoner import shared
+    extra = len(body.splitlines()) - 1
     return shared.text("mcp.memo_more_lines", n=extra) if extra > 0 else ""
 
 
-def line(m: Memo, now: float, root: str = "", more: bool = True) -> str:
-    """목록 한 줄 (본문 첫 줄만). more: 본문에 줄이 더 있으면 '+N줄' 을 붙임 — 아래에 나머지 줄을 같이 보여 주는 곳은 False."""
+def summary(body: str) -> str:
+    title = title_preview(body)
+    return f"{title}  ({more})" if (more := more_lines(body)) else title
+
+
+def body_lines(m: Memo, cols: int = 0, skip: int = 0, stop: int | None = None) -> list[str]:
+    """지정 범위의 줄을 그대로 표시. cols 가 있으면 접힌 줄을 2칸 더 들여씀."""
+    out = []
+    for raw in m.body.splitlines()[skip:stop]:
+        lead = raw[:len(raw) - len(raw.lstrip())]
+        out += wrap(raw, cols, lead + "  ") if cols else [raw]
+    return out
+
+
+def line(m: Memo, now: float, root: str = "") -> str:
+    """목록 한 줄에 제목 미리 보기와 본문 줄 수 표시."""
     from stoner import report
     unit = (m.unit or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/") if m.unit else "-"
     mark = "✓" if m.done_at else "·"
-    first = m.body.splitlines()[0] if m.body else ""
+    first = title_preview(m.body)
     if m.stored_kind and not first.startswith(TAGS[m.kind]):
         first = f"{TAGS[m.kind]} {first}"
-    notes = [more_lines(m)] if more and more_lines(m) else []
+    notes = [more] if (more := more_lines(m.body)) else []
     if m.for_user:
         notes.append(t("사용자용"))
     if m.kind == "approved":
@@ -448,7 +479,7 @@ def line(m: Memo, now: float, root: str = "", more: bool = True) -> str:
 
 
 def full(m: Memo, now: float, root: str = "", cols: int = 0) -> str:
-    """메모 한 건 전체: 머리줄(ID·상태·종류·작업·남긴 세션·근거·기한) + 빈 줄 + 본문을 줄바꿈 그대로.
+    """메모 한 건의 상태·종류·작업 등과 제목·본문 표시.
     cols 가 있으면(터미널) 긴 줄을 그 폭에 맞게 접음."""
     from stoner import report
     unit = (m.unit or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/") if m.unit else "-"
@@ -463,20 +494,19 @@ def full(m: Memo, now: float, root: str = "", cols: int = 0) -> str:
     if m.until is not None:
         head.append(t("⌛ 만료 — 다시 물을 것") if m.expired(now)
                     else t("~{date} 까지", date=time.strftime("%m-%d %H:%M", time.localtime(m.until))))
-    return "\n".join([" · ".join(head), "", *body_lines(m, cols=cols)])
+    lines = body_lines(m, cols=cols, stop=1)
+    rest = body_lines(m, cols=cols, skip=1)
+    content = [t("제목"), *lines]
+    if rest:
+        content += ["", t("본문"), *rest]
+    return "\n".join([" · ".join(head), "", *content])
 
 
-def listing(rows: list[Memo], now: float, root: str = "", cols: int = 0, indent: str = "        ") -> str:
-    """메모 목록: 한 건마다 머리줄 + 나머지 본문 줄(들여씀). cols 가 있으면(터미널) 긴 줄을 그 폭에 맞게 접고,
-    여러 줄 메모 앞뒤에 빈 줄을 넣어 메모끼리 구분."""
-    out, prev_multi = [], False
+def listing(rows: list[Memo], now: float, root: str = "", cols: int = 0) -> str:
+    out = []
     for m in rows:
-        rest = body_lines(m, indent, cols, skip=1)
-        if cols and out and (rest or prev_multi):
-            out.append("")
-        head = line(m, now, root, more=False)
-        out += (wrap(head, cols, indent) if cols else [head]) + rest
-        prev_multi = bool(rest)
+        head = line(m, now, root)
+        out.extend(wrap(head, cols, "        ") if cols else [head])
     return "\n".join(out)
 
 
@@ -491,9 +521,8 @@ def by_kind(conn, now: float, root: str = "", ticket: str | None = None, cols: i
         if not group:
             continue
         out.append(f"{TAGS[kind]} {t(TITLES[kind])} ({len(group)})")
-        for m in group:
-            head = "  " + line(m, now, root, more=False)
-            out += (wrap(head, cols, "          ") if cols else [head]) + body_lines(m, "          ", cols, skip=1)
+        found = listing(group, now, root, cols - 2 if cols > 2 else 0)
+        out.extend("  " + row for row in found.splitlines())
         out.append("")
     return "\n".join(out).rstrip() or t("열린 메모 없음")
 

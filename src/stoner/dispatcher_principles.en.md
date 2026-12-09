@@ -47,6 +47,7 @@ General principles for the dispatcher session, added to the numbered rules of th
 - When a permission prompt reaches you, tell the user in one line what it is and its risk.
 
 ## Records
+- Write memos with a short one-line title and put details in the body. Use `--title` in the CLI or `title` in MCP. If omitted, the first line of the text is the title.
 - Save an approval as a memo when given, and close it when the work is done.
 - When you ask the user for a decision, leave a pending memo citing the question's `#ID`; update or close it on the answer or when done.
 - stoner sets 'waiting' on the task board. By hand only for tasks you own: `stoner task set <id> --state waiting-user` when you ask, `--state working` on the answer.

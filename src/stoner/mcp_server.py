@@ -53,8 +53,8 @@ def _tag_new_notice(conn, spec: str | None) -> str:
 
 ROUTINE_FIELDS = {
     "send": {"body", "to", "reply_to", "kind", "subject", "ticket", "refs", "tags"},
-    "memo": {"body", "kind", "ticket", "for_user"},
-    "memo_edit": {"id", "body", "kind"},
+    "memo": {"body", "title", "kind", "ticket", "for_user"},
+    "memo_edit": {"id", "body", "title", "kind"},
     "memo_done": {"id", "undo"},
     "tag": {"action", "tags", "ticket", "task", "name"},
     "goal": {"action", "name", "key_result", "evidence"},
@@ -256,21 +256,31 @@ def call(name: str, args: dict) -> str:
                     raise ValueError(t("mcp.routine_restricted"))
             until = memo.parse_until(args["until"], now) if args.get("until") else None
             fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
-            if name == "memo":
-                mid = memo.add(conn, args["body"], now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
-                               for_user=args.get("for_user") is True, **fields)
-                return t("mcp.memo_saved") + "\n" + memo.line(memo.get(conn, mid), now, ROOT)
-            if name == "memo_edit":
-                return t("mcp.memo_updated") + "\n" + memo.line(
-                    memo.edit(conn, int(args["id"]), args["body"], now=now, **fields), now, ROOT)
+            if name in ("memo", "memo_edit"):
+                body, title = args["body"], args.get("title")
+                content = memo.with_title(body, title)
+                if name == "memo":
+                    mid = memo.add(conn, content, now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
+                                   for_user=args.get("for_user") is True, **fields)
+                    saved = memo.get(conn, mid)
+                    result = t("mcp.memo_saved")
+                else:
+                    saved = memo.edit(conn, int(args["id"]), content, now=now, **fields)
+                    result = t("mcp.memo_updated")
+                hint = memo.long_line_hint(body, title)
+                return "\n".join(part for part in (result, memo.line(saved, now, ROOT), hint) if part)
             if name == "memo_done":
                 return memo.line(memo.done(conn, int(args["id"]), now, undo=bool(args.get("undo")),
                                            source=fields["source"], until=until), now, ROOT)
+            if args.get("id") is not None:
+                mid = int(args["id"])
+                found = memo.get(conn, mid)
+                return memo.full(found, now, ROOT) if found else memo.t("메모 #{id} 없음", id=mid)
             if args.get("by_kind"):
                 return memo.by_kind(conn, now, ROOT, ticket=args.get("ticket"))
             rows = memo.find(conn, include_done=bool(args.get("include_done")), unit=args.get("ticket"),
                              query=args.get("query"), kind=args.get("kind") or None)
-            return memo.listing(rows, now, ROOT, indent="      ") or t("mcp.memo_none")
+            return memo.listing(rows, now, ROOT) or t("mcp.memo_none")
         if name == "search":
             from stoner import search
             hits = search.find(args["query"], days=args.get("days"), agent=args.get("agent"), limit=args.get("limit") or 20)
