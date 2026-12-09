@@ -59,7 +59,7 @@ def test_builtin_principles_are_general(monkeypatch, lang):
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", body)
     for word in ("cmux", "Telegram", "텔레그램", "Slack", "①", "②", "[승인]"):
         assert word not in body, word
-    assert body.count("\n## ") == 7 and len(body) < 5400
+    assert body.count("\n## ") == 8 and len(body) < 6600
     monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
     other = ingress.default_principles()
     assert other != body and other.count("\n- ") == body.count("\n- ")
@@ -250,3 +250,18 @@ def test_builtin_principles_cover_channel_reply_and_stop_requests(monkeypatch, l
     body = ingress.default_principles()
     for rule in rules:
         assert rule in body, rule
+
+
+@pytest.mark.parametrize(("lang", "section", "repo_rule", "rule5"), [
+    ("ko", "## 판단과 개입", "'PR까지 자율'", "작업 브랜치 push·PR 생성은 그 범위 안에서 다시 묻지 않는다"),
+    ("en", "## Judgment and initiative", "'autonomous up to PR'", "need no new confirmation within that scope"),
+])
+def test_principles_reduce_needless_approvals(conn, monkeypatch, lang, section, repo_rule, rule5):
+    """명확한 일은 묻지 않고, 저장소 단위 'PR까지 자율' 승인은 번호 규칙 5번과 원칙 양쪽에서 같은 범위로 인정 (merge 는 제외)."""
+    monkeypatch.setenv("STONER_LANG", lang)
+    body = ingress.default_principles()
+    assert section in body and repo_rule in body
+    setv(conn, ingress.DISPATCHER_PRINCIPLES, "off")
+    _, prompt, _ = ingress.dispatcher_start(conn)
+    rule = next(line for line in prompt.splitlines() if line.startswith("5. "))
+    assert rule5 in rule and "[APPROVED]" in rule and ("merge" in rule)
