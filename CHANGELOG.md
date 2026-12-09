@@ -6,6 +6,13 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Show numbered choices for the active reply on waiting tasks. Structured reply choices can appear in the terminal task details, status board, Slack replies and, with opt-in, the local web dashboard.
+
+- `stoner top` opens a local web dashboard with live refresh, filters, related links, and responsive detail views. Use `--tui` for the terminal view or opt in to editing with `--write`.
+- In write mode, edit task status and tags, create tags, edit titled memos, send session messages, change display settings, and publish weekly HTML reports with saved history.
+
 ### Changed
 
 - Create and edit memos with a one-line title and body using CLI `--title` or MCP `title`. Memo lists show the title and body line count. Existing memos use their first line as the title, with the full text available in the detail view.

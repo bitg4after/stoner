@@ -12,7 +12,7 @@
     "en": "live agent sessions and the worktrees each one touched. For finding a handoff target"
   },
   "mcp.routine": {"ko": "일상 작업: 기록된 내부 세션/dispatcher 에게 메시지·회신, 일반 메모 쓰기, 태그 조회·붙이기·떼기, 목표 조회·근거 체크.", "en": "Routine Stoner work: internal session or dispatcher messages and replies, ordinary memo changes, tag lookups and assignment, and goal lookups and evidence checks."},
-  "mcp.routine_arguments": {"ko": "기존 도구의 인자(session 제외). send 는 body 와 to(session:<id>·role:dispatcher) 또는 reply_to, memo 는 title·body·kind(note/pending/done)·ticket, memo_edit 는 id·title·body·kind, memo_done 은 id·undo. tag 는 action(list/show/add/remove)·name·tags·ticket·task, goal 은 action(list/show/check)·name·key_result·evidence.", "en": "Arguments of the named tool, excluding session. Send uses body plus to (session:<id> or role:dispatcher) or reply_to. Memo uses title, body, kind (note/pending/done), ticket. Memo_edit uses id, title, body, kind. Memo_done uses id, undo. Tag uses action (list/show/add/remove), name, tags, ticket, task. Goal uses action (list/show/check), name, key_result, evidence."},
+  "mcp.routine_arguments": {"ko": "기존 도구의 인자(session 제외). send 는 body 와 to(session:<id>·role:dispatcher) 또는 reply_to·choices(선택), memo 는 title·body·kind(note/pending/done)·ticket, memo_edit 는 id·title·body·kind, memo_done 은 id·undo. tag 는 action(list/show/add/remove)·name·tags·ticket·task, goal 은 action(list/show/check)·name·key_result·evidence.", "en": "Arguments of the named tool, excluding session. Send uses body plus to (session:<id> or role:dispatcher) or reply_to with optional choices. Memo uses title, body, kind (note/pending/done), ticket. Memo_edit uses id, title, body, kind. Memo_done uses id, undo. Tag uses action (list/show/add/remove), name, tags, ticket, task. Goal uses action (list/show/check), name, key_result, evidence."},
   "mcp.routine_restricted": {"ko": "이 동작은 일상 작업 도구 범위 밖입니다. 권한과 범위를 확인하고 전용 도구를 사용하세요.", "en": "This operation is outside the routine tool's scope. Check authorization and use the dedicated tool."},
   "mcp.tag": {
     "ko": "작업·할 일 태그. action list(기본): 태그별 작업·할 일·설명. add·remove: tags 를 task(할 일 번호) 또는 ticket(없으면 지금 worktree 의 작업)에 붙이기·떼기 (붙일 땐 정의된 태그만). define: name·description 으로 새 태그 (edit 면 설명 고침, dispatcher·터미널만). show: name 하나 자세히. rename·merge: name → to (합친 옛 이름은 별칭). retire: name 그만 씀",
@@ -50,6 +50,12 @@
     "ko": "답장할 메시지 ID (to 대신 원 발신자에게 감)",
     "en": "ID of the message to reply to (goes to the original sender instead of `to`)"
   },
+  "mcp.send_choices": {
+    "ko": "답장에 붙이는 질문과 순서가 있는 보기. show_on_web 은 웹에서 보여도 되는 내용일 때만 켬",
+    "en": "Question and ordered options for a reply. Set show_on_web only for text suitable for the local web dashboard"
+  },
+  "mailbox.choices_heading": {"ko": "선택지", "en": "Choices"},
+  "mailbox.choices_recommended": {"ko": "권장", "en": "recommended"},
   "mcp.send_asks": {
     "ko": "dispatcher 용: 넘겨받은 질문 token. 채널로 보내는 글 아래에 그 질문의 실제 내용·버튼을 붙임",
     "en": "for the dispatcher: tokens of forwarded asks. Posts their real details and buttons under this channel message"

@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS message (
     state           TEXT NOT NULL,
     created_at      REAL NOT NULL,
     expires_at      REAL,
-    state_ack_at    REAL
+    state_ack_at    REAL,
+    reply_choices   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at) WHERE kind = 'reply';
 -- top 메시지 목록(최근 순)·계보 근거·경유 창(created_at 범위)·계보 답장 가지(reply_to, 종류 무관)
@@ -559,7 +560,8 @@ CREATE TABLE IF NOT EXISTS session_wait (
     old_title       TEXT,
     tool_use_id     TEXT,
     cleared_at      REAL,
-    restore_failures INTEGER NOT NULL DEFAULT 0
+    restore_failures INTEGER NOT NULL DEFAULT 0,
+    reply_id        TEXT
 );
 -- Codex PermissionRequest hook 이 받은 대기 중 명령 원문 (remote.escalate 가 화면 명령과 맞춰 봄). stoner query 로 못 읽음
 CREATE TABLE IF NOT EXISTS codex_pending_command (
@@ -744,7 +746,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
               ("spawned_session", "closed_at", "REAL"), ("spawned_work", "closed_at", "REAL"),
               ("user_run", "tell_output", "INTEGER NOT NULL DEFAULT 1"), ("remote_ask", "command", "TEXT"),
-              ("message", "tags", "TEXT"),
+              ("message", "tags", "TEXT"), ("message", "reply_choices", "TEXT"), ("session_wait", "reply_id", "TEXT"),
               ("session_wait", "tool_use_id", "TEXT"), ("session_wait", "cleared_at", "REAL"),
               ("session_wait", "restore_failures", "INTEGER NOT NULL DEFAULT 0"), ("remote_ask", "grant_kind", "TEXT"),
               ("message", "state_ack_at", "REAL"), ("task", "manual_state_at", "REAL"), ("task", "title_origin", "TEXT"),
@@ -1011,6 +1013,12 @@ def _import_approvals(conn: sqlite3.Connection) -> None:
     except Exception:  # noqa: BLE001 — shadow data must never block connect
         conn.execute("ROLLBACK TO approval_import")
     conn.execute("RELEASE approval_import")
+
+
+def connect_readonly(*, timeout: float) -> sqlite3.Connection:
+    path = db_path().absolute()
+    refuse_real_db_in_tests(path)
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=timeout)
 
 
 def connect(own_schema: bool = False, *, timeout: float = 3) -> sqlite3.Connection:

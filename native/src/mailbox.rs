@@ -6,6 +6,41 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+pub fn choice_lines(conn: &Connection, id: &str, en: bool) -> rusqlite::Result<Vec<String>> {
+    let raw = conn
+        .query_row("SELECT reply_choices FROM message WHERE id = ?", params![id], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten();
+    let value = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let Some((question, options)) = value
+        .as_ref()
+        .and_then(|v| v["question"].as_str().zip(v["options"].as_array()))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut lines = vec![
+        "    ".to_string(),
+        format!("    {}", text::text("mailbox.choices_heading", en, &[])),
+        format!("    {question}"),
+    ];
+    for (i, option) in options.iter().enumerate() {
+        let Some(label) = option["label"].as_str() else {
+            return Ok(Vec::new());
+        };
+        let mut line = format!("    {}. {label}", i + 1);
+        if option["recommended"].as_bool() == Some(true) {
+            line += &format!(" ({})", text::text("mailbox.choices_recommended", en, &[]));
+        }
+        if let Some(impact) = option["impact"].as_str() {
+            line += &format!(" — {impact}");
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 pub struct Message {
     pub id: String,
     pub kind: String,
@@ -507,6 +542,9 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
                 .into_iter()
                 .map(|l| format!("    {l}")),
         );
+        if m.kind == "reply" {
+            lines.extend(choice_lines(conn, &m.id, en)?);
+        }
         if !m.refs.is_empty() {
             lines.push(format!("    refs: {}", display_line(&m.refs.join(", "))));
         }

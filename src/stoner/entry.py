@@ -16,6 +16,8 @@ def main() -> None:
     try:
         cli.main()
     except Exception:  # 처리 못 한 예외는 사건으로 남기고 그대로 올림 (KeyboardInterrupt·SystemExit 는 Exception 아님)
+        if cli.top_web_requested():
+            raise
         from stoner import incident
         incident.record_exc(f"cli:{sys.argv[1] if len(sys.argv) > 1 else ''}")
         raise

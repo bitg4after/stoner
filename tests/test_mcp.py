@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from stoner import hook, mcp_server, store
+from stoner import hook, mailbox, mcp_server, store
 
 
 @pytest.fixture
@@ -92,6 +92,45 @@ def test_routine_internal_send_and_reply(db):
     with store.connect() as conn:
         assert conn.execute("SELECT to_type, to_value, body FROM message WHERE reply_to = ?", (message_id,)).fetchone() == (
             "session", "c1", "internal reply")
+
+
+@pytest.mark.parametrize("tool", ["send", "routine"])
+def test_mcp_reply_choices_and_invalid_input(db, tool):
+    request = call("send", to="session:c1", body="original", session="c2").split("#")[1].split()[0]
+    options = [{"label": "Use existing"}, {"label": "Replace", "impact": "Rebuild"}]
+    choices = {"question": "Which approach?", "options": options}
+    args = {"reply_to": request, "body": "Choose an approach?", "choices": choices}
+    if tool == "routine":
+        result = routine("send", **args)
+    else:
+        result = mcp_server.handle({"id": 1, "method": "tools/call", "params": {
+            "name": "send", "arguments": {**args, "session": "c1"},
+        }})["result"]
+    assert not result["isError"]
+    msg_id = result["content"][0]["text"].split("#")[1].split()[0]
+    with store.connect() as conn:
+        mailbox.mark_delivered(conn, [msg_id], "c2", "hook-inject", 20.0)
+    assert "1. Use existing\n    2. Replace — Rebuild" in call("inbox", session="c2")
+    bad = routine("send", **{**args, "choices": {**choices, "options": [{"label": "Same"}, {"label": "same"}]}})
+    assert bad["isError"] and "distinct labels" in bad["content"][0]["text"]
+    with store.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM message WHERE reply_to = ?", (request,)).fetchone() == (1,)
+
+
+def test_native_inbox_renders_reply_choices(db, native_dir, monkeypatch):
+    request = call("send", to="session:c1", body="original", session="c2").split("#")[1].split()[0]
+    choices = {"question": "Which approach?", "options": [
+        {"label": "Keep", "recommended": True}, {"label": "Change", "impact": "New setup"},
+    ]}
+    sent = call("send", reply_to=request, body="Choose an approach?", choices=choices, session="c1")
+    msg_id = sent.split("#")[1].split()[0]
+    with store.connect() as conn:
+        mailbox.mark_delivered(conn, [msg_id], "c2", "hook-inject", 20.0)
+    monkeypatch.setenv("STONER_PYTHON", "/missing-python")
+    request = {"id": 1, "method": "tools/call", "params": {"name": "inbox", "arguments": {"session": "c2"}}}
+    proc = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(request) + "\n",
+                          capture_output=True, text=True, check=True)
+    assert json.loads(proc.stdout)["result"]["content"][0]["text"] == call("inbox", session="c2")
 
 
 @pytest.mark.parametrize("to", ["channel:telegram", "user:someone", "net:external", "new", "broadcast"])
