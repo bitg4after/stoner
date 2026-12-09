@@ -24,6 +24,7 @@ const labels = {
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
     tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
     editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
+    taskDetailTags: "태그", taskDone: "완료 처리",
     waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
@@ -71,6 +72,7 @@ const labels = {
     newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
     tagDefinition: "Check the new tag name and description.",
     editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
+    taskDetailTags: "Tags", taskDone: "Mark as done",
     waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
@@ -98,14 +100,14 @@ const labels = {
   }
 };
 const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
-const primaryTaskStates = ["", "working", "waiting-user", "idle"];
+const primaryTaskStates = ["", "working", "waiting-user", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
 const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos: 1, settings: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
-  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "editor",
+  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
   "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
@@ -150,6 +152,7 @@ let inFlight;
 let authFailed = !token;
 const words = () => labels[language];
 const settingFeedback = new Map();
+let quickTaskDone;
 const compact = matchMedia("(max-width: 1000px)");
 
 function placeDetail() {
@@ -455,10 +458,30 @@ function renderDetail() {
   const relatedView = ["sessions", "work", "events"].includes(active);
   ui.references.replaceChildren(...externalLinks, ...(relatedView ? internalLinks : []));
   ui.references.hidden = !ui.references.children.length;
-  ui["edit-task-state"].hidden = !writable || active !== "tasks" || !row.stateEdit;
-  ui["edit-task-state"].textContent = words().editTaskState;
+  const task = active === "tasks";
+  const editState = ui["edit-task-state"];
+  const quick = ui["task-quick-done"];
+  const quickStatus = ui["task-quick-status"];
+  const editItem = ui["edit-item"];
+  const focusedAction = [editState, quick, editItem].includes(document.activeElement) ? document.activeElement : null;
+  const progress = task && quickTaskDone?.id === row.id ? quickTaskDone : null;
+  editState.hidden = !writable || !task || !row.stateEdit;
+  editState.disabled = Boolean(progress?.pending);
+  editState.textContent = "✎";
+  editState.title = words().editTaskState;
+  editState.setAttribute("aria-label", editState.title);
+  quick.hidden = editState.hidden || ["done", "failed", "declined"].includes(row.state);
+  quick.disabled = Boolean(quickTaskDone?.pending);
+  quick.textContent = "✓ " + words().stateLabels.done;
+  quick.setAttribute("aria-label", words().taskDone);
+  quickStatus.hidden = !progress;
+  quickStatus.textContent = progress ? words()[progress.error || "saving"] || words().saveFailed : "";
   ui["edit-item"].hidden = !writable || !(row.edit || active === "sessions");
-  ui["edit-item"].textContent = active === "sessions" ? words().compose : active === "tasks" ? words().editTags : words().edit;
+  editItem.textContent = task ? "✎" : active === "sessions" ? words().compose : words().edit;
+  editItem.title = task ? words().editTags : editItem.textContent;
+  editItem.setAttribute("aria-label", editItem.title);
+  editItem.classList.toggle("task-edit-icon", task);
+  if (!task) ui.facts.before(editItem);
   if (focusedReference >= 0) (ui.references.children[focusedReference] || ui.close).focus({preventScroll: true});
   const fields = states[active].data.columns.map((label, i) => [label, row.cells[i]])
     .filter(([label, value], i) => label && value && i !== keyColumn[active]);
@@ -466,14 +489,24 @@ function renderDetail() {
   if (row.session?.role) {
     fields.push([words().sessionRole, row.session.role === "dispatcher" ? words().dispatcherRole : row.session.role]);
   }
-  ui.facts.replaceChildren(...[...fields, ...row.facts].filter(([, value]) => value)
+  const tagLabel = words().taskDetailTags;
+  const facts = task ? row.facts.filter(([label]) => label !== tagLabel) : row.facts;
+  if (task) fields.splice(1, 0, [tagLabel, row.facts.find(([label]) => label === tagLabel)?.[1] || words().noTags]);
+  ui.facts.replaceChildren(...[...fields, ...facts].filter(([, value]) => value)
     .flatMap(([label, value]) => {
-      const pair = [node("dt", label), node("dd", value)];
+      const dd = node("dd", value);
+      if (task && (label === states.tasks.data.columns[0] || label === tagLabel)) {
+        dd.className = "task-detail-value";
+        if (label === tagLabel) dd.append(editItem);
+        else dd.append(editState, quick, quickStatus);
+      }
+      const pair = [node("dt", label), dd];
       if (!row.session) return pair;
       const field = node("div");
       field.append(...pair);
       return field;
     }));
+  if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
   ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
@@ -1005,6 +1038,34 @@ ui["edit-item"].addEventListener("click", () => {
 ui["edit-task-state"].addEventListener("click", () => {
   const row = chosen(states.tasks);
   if (active === "tasks" && row?.stateEdit) openEditor("tasks", row, true);
+});
+ui["task-quick-done"].addEventListener("click", async () => {
+  const state = states.tasks;
+  const row = chosen(state);
+  if (active !== "tasks" || !row?.stateEdit || ui["task-quick-done"].hidden || quickTaskDone?.pending) return;
+  const focused = document.activeElement === ui["task-quick-done"];
+  const progress = quickTaskDone = {id: row.id, pending: true};
+  renderDetail();
+  if (focused) ui.close.focus({preventScroll: true});
+  try {
+    const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/state`,
+      {version: row.stateEdit.version, state: "done"}, crypto.randomUUID());
+    if (!ok) {
+      progress.error = result.error;
+      return;
+    }
+    quickTaskDone = null;
+    if (active === "tasks") {
+      if (state.selected === row.id && state.status && state.status !== "done") state.status = "done";
+      stopPolling();
+      poll();
+    }
+  } catch {
+    progress.error = "offline";
+  } finally {
+    progress.pending = false;
+    if (active === "tasks" && quickTaskDone === progress) renderDetail();
+  }
 });
 ui["cancel-edit"].addEventListener("click", () => ui.editor.close());
 ui.editor.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
