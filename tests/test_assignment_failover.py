@@ -990,6 +990,33 @@ def test_partial_process_list_with_a_live_pid_keeps_the_owner(conn):
     assert launched == [] and len(epochs(conn, tid)) == 1
 
 
+@pytest.mark.parametrize("process", ["same", "dead", "reused", "zombie"])
+def test_claude_end_with_no_registry_requires_process_exit(conn, monkeypatch, process):
+    from stoner import proc
+
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock = Clock(conn)
+    clock.run(60)
+    pid = 44009
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = ?, pid_start_id = 'registered', "
+                     "ended_at = ?, last_seen_at = ? WHERE session_id = ?",
+                     (pid, clock.wall, clock.wall, WORK))
+    monkeypatch.setattr(store, "_alive", lambda candidate: candidate == pid and process != "dead")
+    monkeypatch.setattr(proc, "zombie", lambda candidate: candidate == pid and process == "zombie")
+    monkeypatch.setattr(proc, "start_id", lambda candidate: "reused" if process == "reused" else "registered")
+    fake = FakeAdapter()
+    lease_failover.check(conn, clock.wall, live=Snapshot(agents=()), wake=lambda sid: True,
+                         launch=fake.launch)
+    if process == "same":
+        assert not fake.launched
+        assert tasks.get(conn, tid).owner == WORK
+    else:
+        assert len(fake.launched) == 1
+        assert tasks.get(conn, tid).owner == fake.launched[0]
+
+
 def test_codex_cmux_notice_read_next_turn_is_not_a_reached_wake(conn, monkeypatch):
     from stoner import ingress
     tid, _ = assigned(conn)
