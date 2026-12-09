@@ -528,7 +528,7 @@ def test_readonly_database_error_is_specific_in_write_mode(browser_api, monkeypa
     assert json.loads(body) == {"error": "writeDenied"}
 
 
-@pytest.mark.parametrize("browser_api", [True], indirect=True)
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True, ids=["default", "write"])
 def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api, seeded, monkeypatch):
     from stoner import top_web_report
 
@@ -590,10 +590,12 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
 
 
-def test_weekly_report_publish_requires_write_mode(browser_api, seeded):
-    status, _, _ = browser_api("/api/report/weekly/publish", method="POST",
-                               payload={"summarize": False}, same_origin=True)
-    assert status == 405
+def test_default_web_with_report_publishing_still_rejects_database_writes(browser_api, seeded):
+    _, task_id = seeded
+    for path in (f"/api/tasks/{task_id}/state", f"/api/tasks/{task_id}", "/api/memos", "/api/messages", "/api/settings"):
+        status, _, raw = browser_api(path, method="POST", payload={}, same_origin=True)
+        assert status == 405
+        assert json.loads(raw) == {"error": "readonly"}
 
 
 def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):

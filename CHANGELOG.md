@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- Make local weekly HTML report publishing available in the default web dashboard. Task, memo, message, and settings changes still require `--write`.
+
 ## [0.2.4] - 2026-12-09
 
 ### Added

@@ -1132,7 +1132,7 @@ function renderWeekly() {
   const reportTab = active === "report";
   const generating = startingWeekly || weeklyJob?.state === "generating";
   const hasResult = weeklyJob?.state === "published";
-  ui["weekly-controls"].hidden = !reportTab || !writable;
+  ui["weekly-controls"].hidden = !reportTab;
   ui["weekly-title"].textContent = words().weeklyTitle;
   ui["weekly-summary-label"].textContent = words().weeklySummary;
   ui["weekly-summary"].disabled = generating;
