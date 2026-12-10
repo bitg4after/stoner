@@ -106,6 +106,9 @@ def test_web_task_choices_are_opt_in_and_scrubbed(browser_api, seeded, show_on_w
         assert facts["Choices"].endswith("\n2. Switch")
     else:
         assert "Choices" not in facts and b"Where next?" not in body
+    # The list shows why the row waits right under the title; the question only when it may be shown.
+    assert row["reason"] and row["quiet"] is False
+    assert ("Where next?" in row["reason"]) is bool(show_on_web)
 
 
 def test_routes_require_token_and_loopback_host(browser_api):
@@ -149,6 +152,8 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     assert task["state"] == tasks.detail(conn, task_id, time.time()).shown_state
     assert task["cells"][0] == tasks.t(tasks.LABELS[task["state"]])
     assert task["cells"][0] not in task["filters"]
+    assert len(task["cells"]) == len(views["tasks"]["columns"]) == 5
+    assert "Last activity" in dict(task["facts"])
     assert views["work"]["rows"][0]["cells"][0] == terminal[3].items[0].cells[0][0] == "●"
     assert views["events"]["rows"][0]["links"][0][:2] == ["work", "WEB-1"]
     message = views["messages"]["rows"][0]
