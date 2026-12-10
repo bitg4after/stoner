@@ -6,13 +6,13 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_web_write
+from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
-    "대기 설명": "Waiting details", "대기 대상 미기록": "Waiting session not recorded",
+    "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
     "무작위": "Random", "오늘": "Today", "이번 주": "This week", "활동 세션": "Active sessions", "메시지": "Messages",
     "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
@@ -192,16 +192,23 @@ def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
     owner = r.owner_title or (task.owner or "")[:8]
-    flag = tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)) if r.wait_reason else ""
+    # One line under the title that says why this row needs a look.
+    reasons = []
+    if r.wait_reason:
+        reasons.append(tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(r.wait_reason, r.wait_reason)),
+                               when=tasks._dur(now - (r.wait_since or now))))
+    if r.choices:
+        reasons.append(r.choices.get("question") or reply_choices.heading())
     if r.quiet_since is not None:
-        flag = tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since))
-    facts = [(t("시각"), _when(task.created_at)), (t("태그"), tasks._tag_label(r))]
+        reasons.append(tasks.t("⚠ {when} 조용", when=tasks._dur(now - r.quiet_since)))
+    facts = [(t("시각"), _when(task.created_at)), (t("마지막 활동"), _when(task.updated_at)), (t("태그"), tasks._tag_label(r))]
     if r.choices:
         facts.insert(0, (reply_choices.heading(), reply_choices.display(r.choices)))
-    row = _row(task.id, [status, f"#{task.id}", task.title, owner, _when(task.updated_at), flag],
+    row = _row(task.id, [status, f"#{task.id}", task.title, owner, report.ago(task.updated_at, now)],
                tone=top.TASK_ROLE.get(r.shown_state, "muted"), filters=[f"#{tag}" for tag in r.tags],
                facts=facts, links=[("sessions", task.owner, owner)])
-    row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base))
+    row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
+               reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
     if r.shown_state == "waiting-session":
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
@@ -216,7 +223,7 @@ def _task_row(conn, r, now, jira_base, writable):
 def _tasks(conn, now, _root, *, writable=False):
     opened, recent = tasks.board(conn, now, include_reply=False)
     jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
-    return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막", "표시")], [
+    return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막")], [
         _task_row(conn, row, now, jira_base, writable) for row in (opened + recent)[:100]
     ]
 
@@ -493,6 +500,16 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
+    for key, (_, choices, description) in top_config.SETTINGS.items():
+        raw, value = top_config.current(conn, key)
+        note = top_config.approval_note(conn, key, value, raw)
+        shown = top_config.t("가려진 값") if value is None else value or "—"
+        row = _row(key, [key, f"{shown} · {note}" if note else shown])
+        if writable:
+            row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
+                           "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
+                           "description": top_config.t(description), "note": note}
+        rows.append(row)
     return [t("이름"), t("값")], rows
 
 

@@ -169,9 +169,9 @@ _EN = {
     "이 대화 = {ref}\n승인 전용 대화로 쓰려면 터미널에서: stoner config set run_chat {ref}":
         "this conversation = {ref}\nto use it for run approvals, in a terminal: stoner config set run_chat {ref}",
     "사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
-    "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run off (기능 끄기)":
+    "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)":
         "usage: /run <code> (run, or allow a risky prompt) · /run no <code> (deny a risky prompt) · /run (open requests) · "
-        "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run off (turn it off)",
+        "/run cancel <ID> · /run stop (stop the run) · /run revoke <scope ID> · /run allow (work approval) · /run off (turn it off)",
     "사용법: /run revoke <범위 ID>": "usage: /run revoke <scope ID>",
     "🔒 범위 #{id} 거둠": "🔒 revoked scope #{id}",
     "#{id} 살아 있는 범위 아님": "#{id} is not a live scope",
@@ -1302,6 +1302,9 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
             return Hit(t("사용법: /run revoke <범위 ID>"))
         done = scope.revoke(ids[0].lstrip("#"), now, conn)
         return Hit(t("🔒 범위 #{id} 거둠", id=ids[0].lstrip("#")) if done else t("#{id} 살아 있는 범위 아님", id=ids[0].lstrip("#")))
+    if word == "allow":  # 작업 단위 승인 (workapprove.py): 이 검증(승인 대화·직접 입력·승인 사용자)을 지난 입력만
+        from stoner import workapprove
+        return Hit(workapprove.channel_command(conn, arg.split()[1:], f"{m.channel}:{m.author_id}", now))
     if word in ("no", "deny"):  # 위험 권한 확인 거부 (runask.py)
         rest = " ".join(arg.split()[1:])
         if not _CODE_RE.fullmatch(rest):
@@ -1314,7 +1317,7 @@ def channel_command(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit | N
 
 def _usage() -> str:
     return t("사용법: /run <코드> (실행·위험 확인 허용) · /run no <코드> (위험 확인 거부) · /run (열린 요청) · "
-             "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run off (기능 끄기)")
+             "/run cancel <ID> · /run stop (실행 중단) · /run revoke <범위 ID> · /run allow (작업 단위 승인) · /run off (기능 끄기)")
 
 
 def _tap(why: str, m: Inbound) -> Hit:
@@ -1475,6 +1478,8 @@ def _turn_off(conn: sqlite3.Connection, m: Inbound, now: float) -> Hit:
     n += oprequest.revoke_all(conn, t("사용자가 채널에서 끔 (/run off)"), now)
     from stoner import scope
     n += scope.revoke_all(now, conn)  # M3 범위도 함께 거둠
+    from stoner import workapprove
+    n += workapprove.revoke(conn, None, now)  # 작업 단위 승인도
     _log(f"run 끔: {m.channel} user {m.author_id} ({m.external_id})")
     return Hit(t("🔒 원격 실행 끔. 열린 요청 {n}건 취소. 다시 켜기는 터미널에서만: stoner config set run_enabled on", n=n))
 

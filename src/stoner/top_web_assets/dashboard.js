@@ -5,7 +5,7 @@ const labels = {
     views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "리포트"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
-    stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "응답 대기", idle: "IDLE", review: "리뷰",
+    stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "IDLE", review: "리뷰",
       "waiting-session": "세션 대기", "owner-ended": "세션 종료", done: "완료", failed: "실패", declined: "거절"},
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
@@ -24,7 +24,7 @@ const labels = {
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
     tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
     editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
-    taskDetailTags: "태그", taskDone: "완료 처리",
+    taskDetailTags: "태그", taskDone: "완료 처리", lastActivity: "마지막 활동",
     waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
@@ -53,7 +53,7 @@ const labels = {
     views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
-    stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Waiting for reply", idle: "IDLE", review: "Review",
+    stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "IDLE", review: "Review",
       "waiting-session": "Waiting for session", "owner-ended": "Session ended", done: "Done", failed: "Failed", declined: "Declined"},
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
@@ -72,7 +72,7 @@ const labels = {
     newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
     tagDefinition: "Check the new tag name and description.",
     editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
-    taskDetailTags: "Tags", taskDone: "Mark as done",
+    taskDetailTags: "Tags", taskDone: "Mark as done", lastActivity: "Last activity",
     waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
@@ -100,7 +100,7 @@ const labels = {
   }
 };
 const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
-const primaryTaskStates = ["", "working", "waiting-user", "idle", "done"];
+const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
 const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos: 1, settings: 0};
@@ -200,10 +200,14 @@ function taskState(row) {
   return taskStateGroups[row.state] || row.state;
 }
 
+function taskMatches(row, key) {
+  return !key || (key === "quiet" ? row.quiet : taskState(row) === key);
+}
+
 function visibleRows(state) {
   const query = state.search.trim().toLocaleLowerCase(language);
   return (state.data?.rows || []).filter(row =>
-    (!state.status || taskState(row) === state.status) &&
+    (active !== "tasks" || taskMatches(row, state.status)) &&
     (!state.audience || row.audience === state.audience) &&
     (!state.filter || row.filters.includes(state.filter)) &&
     (!query || [...row.cells, ...row.filters, ...row.facts.map(([, value]) => value),
@@ -235,40 +239,55 @@ async function postWrite(path, payload, requestId) {
 }
 
 function settingControl(row) {
-  const control = node("div");
+  const {edit} = row;
+  const isText = !edit.options.length;
+  const control = node(isText ? "form" : "div");
   control.className = "setting-control";
-  const select = editSelect(row.edit.options);
-  select.className = "setting-select";
-  select.dataset.version = row.edit.version;
-  select.dataset.lang = language;
-  select.setAttribute("aria-label", row.cells[0]);
-  select.value = row.edit.version;
-  if (select.selectedIndex < 0) {
-    select.value = row.edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
+  const input = isText ? node("input") : editSelect(edit.options);
+  input.className = isText ? "setting-input" : "setting-select";
+  input.dataset.version = edit.version;
+  input.dataset.lang = language;
+  input.dataset.note = edit.note ?? "";
+  input.setAttribute("aria-label", edit.description ? row.cells[0] + " · " + edit.description : row.cells[0]);
+  input.value = edit.value ?? edit.version;
+  if (!isText && input.selectedIndex < 0) {
+    input.value = edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
   }
-  const savedValue = select.value;
+  const savedValue = input.value;
   const notice = node("span");
   notice.className = "setting-feedback";
   notice.setAttribute("role", "status");
+  const save = isText ? node("button", words().save) : null;
+  if (save) {
+    input.type = "text";
+    input.maxLength = edit.limit;
+    input.autocomplete = "off";
+    save.type = "submit";
+  }
   function showFeedback() {
     const progress = settingFeedback.get(row.id);
-    select.disabled = progress?.code === "saving";
-    if (select.disabled) select.value = progress.value;
+    input.disabled = progress?.code === "saving";
+    if (save) save.disabled = input.disabled;
+    if (input.disabled) input.value = progress.value;
     notice.textContent = progress ? words()[progress.code] || words().saveFailed : "";
     notice.dataset.error = String(Boolean(progress?.error));
   }
-  select.addEventListener("change", async () => {
-    if (select.disabled || select.value === savedValue) return;
-    const value = select.value;
+  async function submit(event) {
+    event.preventDefault();
+    if (input.disabled || input.value === savedValue) return;
+    const value = input.value;
     settingFeedback.set(row.id, {code: "saving", value});
     showFeedback();
     try {
       const {ok, result} = await postWrite("/api/settings", {
-        key: row.edit.key, version: row.edit.version, value
+        key: edit.key, version: edit.version, value
       }, crypto.randomUUID());
       if (ok) {
         const current = states.settings.data?.rows.find(item => item.id === row.id);
-        if (current?.edit.version === row.edit.version) current.edit.version = value;
+        if (current?.edit.version === edit.version) {
+          current.edit.version = result.version ?? value;
+          if (result.version) current.edit.value = value;
+        }
         if (active === "settings") stopPolling();
       }
       settingFeedback.set(row.id, ok ? {code: "stored"} : {code: result.error, error: true});
@@ -276,13 +295,17 @@ function settingControl(row) {
       settingFeedback.set(row.id, {code: "offline", error: true});
     }
     if (active === "settings") {
-      showFeedback();
       renderRows(states.settings, false);
       poll();
     }
-  });
+  }
+  if (save) control.addEventListener("submit", submit);
+  else input.addEventListener("change", submit);
   showFeedback();
-  control.append(select, notice);
+  control.append(input);
+  if (save) control.append(save);
+  control.append(notice);
+  if (edit.note) control.append(node("small", edit.note));
   return control;
 }
 
@@ -290,8 +313,10 @@ function renderRows(state, preserveSelect = true) {
   const control = document.activeElement;
   const focused = control.closest("tr")?.dataset.id;
   const rows = visibleRows(state);
-  if (preserveSelect && active === "settings" && control.matches(".setting-select") && control.dataset.lang === language
-      && rows.find(row => row.id === focused)?.edit?.version === control.dataset.version
+  const editor = control.closest(".setting-control")?.querySelector(".setting-select, .setting-input");
+  const focusedEdit = rows.find(row => row.id === focused)?.edit;
+  if (preserveSelect && active === "settings" && editor?.dataset.lang === language
+      && focusedEdit?.version === editor.dataset.version && (focusedEdit.note ?? "") === editor.dataset.note
       && settingFeedback.get(focused)?.code !== "saving") {
     return;
   }
@@ -338,6 +363,11 @@ function renderRows(state, preserveSelect = true) {
           const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
           note.className = "task-waiting-note";
           td.append(note);
+        } else if (active === "tasks" && row.reason) {
+          const note = node("div", row.reason);
+          note.className = "task-reason";
+          note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
+          td.append(note);
         }
         if (active === "sessions" && row.worktree) {
           const meta = node("div");
@@ -346,6 +376,11 @@ function renderRows(state, preserveSelect = true) {
           if (row.worktree.more) meta.append(node("small", words().moreWorktrees(row.worktree.more)));
           td.append(meta);
         }
+      } else if (active === "tasks" && index >= 3) {
+        const cell = node("span", text);
+        cell.className = "task-cell-line";
+        cell.title = index === 4 ? row.facts.find(([label]) => label === words().lastActivity)?.[1] || text : text;
+        td.append(cell);
       } else {
         td.textContent = text;
       }
@@ -518,15 +553,12 @@ function renderTaskStates(state) {
   if (group.hidden) return;
   group.setAttribute("aria-label", words().taskStates);
   const focused = document.activeElement?.dataset.taskState;
-  const counts = new Map([["", state.data?.rows.length || 0]]);
-  for (const row of state.data?.rows || []) {
-    const status = taskState(row);
-    counts.set(status, (counts.get(status) || 0) + 1);
-  }
+  const counts = new Map(primaryTaskStates.map(key => [key, (state.data?.rows || []).filter(row => taskMatches(row, key)).length]));
   const buttons = primaryTaskStates.map(key => {
     const button = node("button", words().stateLabels[key]);
     button.type = "button";
     button.dataset.taskState = key;
+    button.dataset.attention = String(["waiting-user", "quiet"].includes(key) && counts.get(key) > 0);
     button.setAttribute("aria-pressed", String(key === state.status));
     if (state.data) {
       button.append(node("span", (counts.get(key) || 0).toLocaleString(language)));
@@ -534,7 +566,7 @@ function renderTaskStates(state) {
     button.addEventListener("click", () => {
       state.status = key;
       const selected = chosen(state);
-      if (key && selected && taskState(selected) !== key) {
+      if (key && selected && !taskMatches(selected, key)) {
         state.selected = null;
         renderDetail();
       }

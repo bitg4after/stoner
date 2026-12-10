@@ -28,6 +28,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- With the table guard enabled, read-only `stoner query` commands in ordinary workers now follow the configured fast-read mode.
 - Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.
 - Keep the selected cmux tab when moving sessions and handle wake, movement, and resumed session locations in Herdr. (#208, #214)
 - Recheck Claude process exit before failover and verify assignment and PR status before closing worker tabs. (#204, #211)

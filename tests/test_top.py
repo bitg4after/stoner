@@ -1977,3 +1977,58 @@ def test_task_reply_and_next_hang_under_their_task(db):
     last_title = app.sections[1].items[-1].cells[2][0]
     assert any(last_title in small.line(y) for y in range(14))  # 두 줄짜리 항목이어도 고른 줄이 보임
     assert top.tasks.t("다음: {text}", text="설계안 회신") in top.render_text(top.frame(conn, now, "/r"))
+
+
+def test_stoner_config_settings_edit_and_cancel(db):
+    conn, _ = db
+    with conn:
+        store.set_setting(conn, "attach_dirs", "/first")
+        store.set_setting(conn, "slack_webhook", "PRIVATE_WEBHOOK")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "page:config")
+    app.handle(10, 40)
+
+    assert "PRIVATE_WEBHOOK" not in str(app.sections[app.active].items)
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:attach_dirs")
+    app.handle(10, 40)
+    for char in ":/한국":
+        app.handle(ord(char), 40)
+    app.handle(27, 40)
+    assert store.get_setting(conn, "attach_dirs", "") == "/first"
+    app.handle(10, 40)
+    for char in ":/한국":
+        app.handle(ord(char), 40)
+    app.handle(10, 40)
+    assert store.get_setting(conn, "attach_dirs", "") == "/first:/한국"
+
+
+@pytest.mark.parametrize("typed,agent,approved", [
+    ("1234", False, True), ("0000", False, False), ("1234", True, False),
+])
+def test_stoner_config_setting_uses_terminal_number(db, monkeypatch, typed, agent, approved):
+    from stoner import guard, guard_exception, userrun
+
+    conn, _ = db
+    monkeypatch.setattr(userrun, "at_terminal", lambda: True)
+    monkeypatch.setattr(guard_exception, "agent_markers", lambda: ["CODEX_THREAD_ID"] if agent else [])
+    monkeypatch.setattr(guard_exception.secrets, "randbelow", lambda _: 1234)
+    monkeypatch.setattr("builtins.input", lambda prompt: typed if "1234" in prompt else "")
+    for name in ("def_prog_mode", "endwin", "reset_prog_mode"):
+        monkeypatch.setattr(curses, name, lambda: None)
+
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("config")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:guard_evaluator")
+    app.handle(10, 40)
+    app.handle(curses.KEY_RIGHT, 40)
+    assert store.get_setting(conn, "guard_evaluator", "legacy") == "legacy"
+    app.handle(10, 40)
+    assert store.get_setting(conn, "guard_evaluator", "") == "table"
+    assert guard.evaluator(conn) == ("table" if approved else "legacy")
