@@ -52,9 +52,28 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 - 채널 글 끝 서명은 기울임체 `▸ 📮 <세션 ID 앞 8자> · #<메시지 ID>`
 - dispatcher 는 하나뿐. 멈추면 `stoner watchdog` 이 교체를 제안함
 
-일반 작업의 엔진과 모델은 `stoner config set worker_engine claude` 또는 `codex`, `stoner config set worker_model opus`처럼 지정합니다. 가벼운 작업용 `worker_light_engine`과 `worker_light_model`에는 각각 `claude`와 `sonnet`, 또는 `codex`와 `gpt-6-luna`를 지정할 수 있습니다. `stoner send --kind handoff --to new --light "…"` 또는 MCP `send`의 `"light": true`로 가벼운 작업 설정을 선택합니다.
+일반 작업의 엔진과 모델은 `stoner config set worker_engine claude` 또는 `codex`, `stoner config set worker_model opus`처럼 지정합니다. 가벼운 작업용 `worker_light_engine`과 `worker_light_model`에는 각각 `claude`와 `sonnet`, 또는 `codex`와 `gpt-6-luna`를 지정할 수 있습니다. `stoner send --kind handoff --to new --light "…"` 또는 MCP `send`의 `"light": true`로 가벼운 작업 설정을 선택합니다. 작업 폴더별로 권한 확인을 생략하려면 `worker_permission_bypass_dirs` 를 씁니다 ([보안 방식](security.ko.md#권한-확인-생략-작업-폴더)).
+
+믿을 수 있는 폴더의 작업 세션에서 권한 확인을 생략하려면 `stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'`처럼 지정합니다 (JSON 목록이나 쉼표로 여럿, 기본은 빈 목록이라 지금과 같음). `--to new`나 작업 failover 가 이 폴더 안(하위 포함, 심볼릭 링크·`..`는 실제 경로로 풀어 비교)에서 띄우는 세션은 Claude 는 `--permission-mode bypassPermissions`, Codex 는 `--ask-for-approval never --sandbox workspace-write`로 시작합니다. 목록 밖 세션과 dispatcher 는 지금과 같습니다. 값은 터미널 숫자 승인 뒤에만 쓰이고, 값을 바꾸면 승인이 지워집니다. `stoner top` 설정 화면에서도 바꿀 수 있습니다. 위험과 범위: [보안](security.ko.md#권한-확인을-생략한-작업-세션).
 
 개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델 설정이 없는 엔진의 기본값은 Claude의 `opus`, Codex의 `gpt-6.2-sol`입니다. 설정은 `stoner config unset <키>`로 지웁니다. Stoner는 기동 전에 지원 목록으로 모델을 확인하며 실제 이용 가능 여부는 제공자와 계정에 따릅니다. 엔진 기본값과 설정에 없는 모델을 명시하려면 원본 채널 요청에 모델 이름이 있어야 합니다.
+
+### 폴더별 권한 확인 생략 (`worker_permission_bypass_dirs`)
+
+`stoner send --to new` 로 띄우는 작업 세션은 작업 폴더가 이 목록 안(하위 폴더 포함)이면 권한 확인 없이 시작합니다. 기본은 빈 목록이라 모든 세션이 지금처럼 확인합니다.
+
+```
+stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # 쉼표로 나눠도 됨
+```
+
+- 목록 안: Claude 는 `--permission-mode bypassPermissions`, Codex 는 `--ask-for-approval never --sandbox workspace-write` 로 띄웁니다. Codex sandbox 는 그대로라 작업 폴더·`writable_roots` 밖 쓰기는 막히고, 막힌 명령은 확인 대신 실패합니다.
+- 목록 밖(다른 저장소·서버 작업 등)과 dispatcher 는 지금과 같습니다. failover 로 다시 띄우는 세션도 같은 폴더 기준을 따릅니다.
+- 폴더는 심볼릭 링크와 `..` 를 풀어 실제 경로로 비교합니다. `~/stoner-wt2` 는 `~/stoner-wt` 안이 아닙니다. 상대 경로, `/`, 홈 폴더 전체는 받지 않습니다.
+- 값은 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되고(`stoner config approve worker_permission_bypass_dirs`), 승인 전이나 값이 바뀐 뒤에는 쓰지 않습니다. 작업 세션이 값을 넓혀 스스로 권한 생략을 얻을 수 없게 하기 위함입니다. `stoner top` 설정 화면과 웹 대시보드 설정에서도 고칠 수 있으며 승인은 같은 터미널 절차입니다.
+
+stoner guard hook 은 권한 생략 세션에서도 그대로 돕니다. 평소 확인 창을 띄우던 stoner 데이터·설정 보호 판정은 확인 대신 거부로 바뀌고(누를 사람이 없으므로), 평소 Claude Code 확인 창이 막던 비밀값 읽기(`~/.aws`, `.env`, 토큰 출력 등)는 guard 가 거부합니다. 다른 사람의 요청을 받은 세션의 제한도 그대로입니다.
+
+위험과 범위: 목록 안 폴더에서는 파일 수정, 셸 명령, 작업 브랜치 push, PR 생성 같은 일반 작업이 확인 없이 진행됩니다. 그 저장소를 "PR 까지 자율" 로 맡겨도 되는 폴더만 넣으세요. merge·main push·릴리스 같은 금지 범위는 작업 지시와 리뷰 절차로 지켜야 하며 이 설정이 막아 주지 않습니다. Claude Code 설정의 `permissions.deny` 규칙은 권한 생략 모드에서도 적용되므로 꼭 막을 명령은 거기에 두세요. Claude Code 가 권한 생략 모드를 처음 쓸 때 경고 확인을 물을 수 있으니 컴퓨터에서 한 번 수락해 두세요.
 
 정확한 안내문은 `src/stoner/ingress.py` 의 `dispatcher_prompt()` (요지: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)). 사용자 원칙 파일로 덧붙일 수 있음 (위의 dispatcher 홈 폴더와 원칙).
 

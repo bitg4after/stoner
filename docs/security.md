@@ -43,6 +43,45 @@ Approving a request means "this may start", not "this session may do anything": 
 - **Self-protection for every session**, marked or not: touching the stoner data folder or DB, writing to the install folder, and `stoner config set`/`role set`/`channel`/`guard --off` ask first. So do a command name taken from a variable or substitution (`$c -rf x`), and interpreter code (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`) that touches files or processes but builds its paths at run time; literal strings in such code are checked like shell commands (criterion: [M4 design](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - Limits: decisions are made on the command text that actually runs (`shellscan.py`), so commands hidden behind variables, globs or encodings are not caught (`| sh`, `eval`, `base64 -d` and interpreter one-liners ask). A script written now and run later, paths inside Bash commands outside the worktree, and other MCP tools that read files are not judged. There is no network or file sandbox yet
 
+## Worker folders that skip permission prompts
+
+A worker started with `stoner send --to new` skips permission prompts when its working folder is inside (or below) a folder in `worker_permission_bypass_dirs`. The default is an empty list: every session prompts as before.
+
+```
+stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # or commas: ~/stoner,~/stoner-wt
+```
+
+- Inside the list: Claude gets `--permission-mode bypassPermissions`, Codex gets `--ask-for-approval never --sandbox workspace-write`. Folders outside the list and the dispatcher are unchanged
+- The value is used only after you type the on-screen number in a terminal with no agent marker (`stoner config approve worker_permission_bypass_dirs`; the `stoner top` settings screen works the same way). Changing the value drops the earlier approval, so a worker cannot widen the list to grant itself bypass
+- Entries must be absolute or `~` paths; `/` and the whole home folder are refused. Both the working folder and the entries are resolved (symlinks, `..`) before comparing, and `~/stoner-wt2` does not match `~/stoner-wt`
+- Workers relaunched by assignment failover follow the same rule
+
+**Claude workers**: the stoner guard hook keeps running in bypass mode (Claude Code runs `PreToolUse` hooks in every permission mode and honors a hook `deny`). With no prompt to show, decisions the guard would turn into a prompt — stoner data/settings protection, a failed or timed-out decision — become **deny**. Reading secrets (`~/.ssh`, `~/.aws`, `.env*`, …), which Claude Code's own prompt normally stops, is denied by the guard too. For denied work, reply to the dispatcher to get your confirmation, or hand it to a worker outside the list.
+
+**Codex workers**: Codex has no stoner guard hook. Only the Codex sandbox (`workspace-write`: no writes outside the workspace, restricted network) stands in the way, and no prompt appears — commands beyond the sandbox fail instead of asking.
+
+**Risk and scope**: workers inside the list edit and delete files, `git push` and `gh pr create` without asking. List only repositories you are comfortable leaving "autonomous up to a PR"; do not list folders with production servers, code that moves money, or secrets. Rules like "no merge, no push to main" are kept by the brief and by the repository's branch protection. Sessions holding someone else's request (marked) keep their limits.
+
+## Workers that skip permission prompts
+
+`worker_permission_bypass_dirs` (empty by default) lets working sessions started in listed folders skip Claude Code / Codex permission prompts ([channels](channels.md#dispatcher-role)). Only list folders where the agent may already act up to a PR without asking, such as the stoner repo and its worktrees.
+
+- Scope: only working sessions that `--to new` or worker failover starts with a working folder inside the list. The dispatcher and sessions outside the list are unchanged. Folder matching resolves symlinks and `..` on both sides; `/` and the whole home folder are refused
+- Who can turn it on: a non-empty value is used only after the numbered approval at a terminal without an agent marker (same path as M4). Changing the value clears the approval, so a session cannot widen the list for itself
+- Codex keeps `--sandbox workspace-write`: writes outside the workspace and network stay sandboxed; only the approval prompts are gone
+- Claude still runs the stoner `PreToolUse` hook in bypass mode. Because nobody sees a prompt there, any guard "ask" (stoner data and settings, marked-session rules, a guard that fails or times out) becomes a **deny** with a note to ask the dispatcher, and reading secrets (`~/.ssh`, `~/.aws`, `.env*`, …) is denied even in unmarked sessions
+- Risks: inside listed folders, anything the guard does not flag runs without a prompt — file deletion, `git push`, `gh pr create`, network calls, package installs. Hidden instructions in PR bodies or documents get no human checkpoint. Codex has no stoner hook, so for Codex the sandbox is the only limit. Keep the list narrow and keep merge/release rules in the dispatcher's principles
+
+## Worker folders that skip permission prompts
+
+Workers started with `stoner send --to new` or by assignment failover inside a folder listed in `worker_permission_bypass_dirs` (subfolders included; default empty = off) start without permission prompts. Example: `stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'`.
+
+- Claude gets `--permission-mode bypassPermissions`; Codex gets `--ask-for-approval never --sandbox workspace-write` (the Codex sandbox stays: writes outside the workspace and network stay restricted). The dispatcher and folders outside the list (other repos, server work) are unchanged
+- Folders are compared as real paths on both sides (symlinks and `..` resolved). Relative paths, `/` and the whole home folder are rejected
+- A value (including one set from the settings screen) takes effect only after number approval in a terminal without an agent marker, and changing it clears the previous approval — so a session cannot widen the list to grant itself skipped prompts
+- The stoner guard hook still runs in this mode. Verdicts that would ask are turned into **denials** instead of prompts (stoner data/settings protection, failed or timed-out verdicts), so nothing passes automatically. Secret reads that Claude Code's own prompt normally stops (`~/.aws/credentials`, `.env`, ...) are denied by guard
+- Risk: inside the list, Claude Code's own prompts (file deletion, `git push`, `gh pr create`, network, ...) do not appear. List only repos you would hand over "up to a PR". Bans such as merge, pushing main or releasing must be kept by the brief and review, not by prompts. In Codex, work outside the sandbox fails without asking
+
 ## Remote answers (permission buttons)
 
 When a session waits at a permission prompt or a question, stoner can post it to your channel ([remote-answer v1](spec/remote-answer-v1.md)). A button press types into the session only after all of these pass:

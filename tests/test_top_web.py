@@ -165,7 +165,8 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     assert [p["title"] for p in json.loads(raw)["periods"]] == ["Today", "This week"]
     assert any("Visible memo" in r["cells"][1] for r in views["memos"]["rows"])
     settings = views["settings"]["rows"]
-    assert {row["id"] for row in settings} == {"language", "palette", "fast_read", "guard_evaluator", "guard_exceptions", "attach_dirs"}
+    assert {row["id"] for row in settings} == {"language", "palette", "fast_read", "guard_evaluator", "guard_exceptions", "attach_dirs",
+                                                 "worker_permission_bypass_dirs"}
     assert all("edit" not in row for row in settings)
 
 
