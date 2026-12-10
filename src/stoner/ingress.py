@@ -1991,6 +1991,7 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
     """받은 배치를 적재. 잠기면 같은 배치를 메모리에 쥔 채 기다렸다 다시 적재함 (잠김이 풀릴 때까지).
     다시 받기로 되살릴 수 없음: Slack 소켓은 꺼낸 이벤트를 다시 주지 않고, Telegram 은 다시 주더라도 앞 회차에 커밋된
     말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김.
+    기다리는 동안에도 listen.beat 를 찍음 (재시도 간격 ≤ INGEST_RETRY_MAX_DELAY 라 listen_stall.STALL_SEC 안에 들어옴).
     기다리는 동안 관리 스레드가 죽으면(alive() 가 False) 배치를 버리고 listen 을 끝냄 (_exit_if_manage_dead): 커서를 아직
     저장 안 했으니 Telegram 은 다음 실행이 다시 받음. Slack 소켓 배치·커밋된 말의 회신은 잃음 (PR Known gaps)."""
     done: list[tuple[Inbound, Routed]] = []
@@ -2003,8 +2004,10 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
                 raise
             if conn.in_transaction:
                 conn.rollback()
-            if alive is not None:
+            if alive is not None:  # listen 받기 루프에서만 (once 실행이 멈춘 listen 의 beat 를 대신 찍지 않게)
                 _exit_if_manage_dead(alive)
+                from stoner import listen_stall
+                listen_stall.beat()  # 잠김 대기도 살아 있는 것: 안 찍으면 감시기가 쥔 배치째 kickstart -k 로 죽임
             log(t("DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}", sec=delay, n=len(items), err=e))
             time.sleep(delay)
             delay = min(delay * 2, INGEST_RETRY_MAX_DELAY)
