@@ -154,9 +154,9 @@ When relaying to Slack, reply in the original request thread and pass the same `
 
 Run `stoner top` (or `stoner top --web`) and open the local URL printed in the terminal. Use `stoner top --tui` for the terminal view. In either view, `-n` / `--interval` sets the refresh interval in seconds (default 5).
 
-The web view provides read-only tasks, sessions, work, events, messages, memos and display settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
+The web view shows tasks, sessions, work, events, messages, memos and display settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
 
-Use `stoner top --write` to change task status, create or edit task tags, write titled memos, send messages to sessions, and change the display language or report palette.
+The default web mode lets you change task status, create or edit task tags, write titled memos, send messages to sessions, and change the display language or report palette. Use `stoner top --read-only` to disable those actions.
 
 Publish a local weekly HTML report from the Report tab in either web mode. Include a summary if needed, keep using the dashboard while the report generates, and open earlier reports from the weekly history.
 

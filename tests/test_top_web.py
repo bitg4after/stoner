@@ -346,9 +346,13 @@ def test_cli_web_never_opens_writer(monkeypatch):
     cli.main()
     monkeypatch.setattr(sys, "argv", ["stoner", "top", "--write"])
     cli.main()
-    assert calls == [(None, 9, False), (None, 5, False), (None, 5, True)] and not store.db_path().exists()
-    for invalid in ("--tui", "--once", "--keys", "-n0"):
-        monkeypatch.setattr(sys, "argv", ["stoner", "top", "--web", invalid])
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--read-only"])
+    cli.main()
+    assert calls == [(None, 9, True), (None, 5, True), (None, 5, True), (None, 5, False)]
+    assert not store.db_path().exists()
+    for invalid in (("--web", "--tui"), ("--web", "--once"), ("--web", "--keys"), ("--web", "-n0"),
+                    ("--write", "--read-only"), ("--read-only", "--tui"), ("--write", "--tui")):
+        monkeypatch.setattr(sys, "argv", ["stoner", "top", *invalid])
         with pytest.raises(SystemExit) as error:
             cli.main()
         assert error.value.code == 2
