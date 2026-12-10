@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_web_write
+from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
@@ -500,6 +500,16 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
+    for key, (_, choices, description) in top_config.SETTINGS.items():
+        raw, value = top_config.current(conn, key)
+        note = top_config.approval_note(conn, key, value, raw)
+        shown = top_config.t("가려진 값") if value is None else value or "—"
+        row = _row(key, [key, f"{shown} · {note}" if note else shown])
+        if writable:
+            row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
+                           "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
+                           "description": top_config.t(description), "note": note}
+        rows.append(row)
     return [t("이름"), t("값")], rows
 
 

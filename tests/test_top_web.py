@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -163,7 +164,9 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     assert status == 200 and b"PRIVATE_" not in raw
     assert [p["title"] for p in json.loads(raw)["periods"]] == ["Today", "This week"]
     assert any("Visible memo" in r["cells"][1] for r in views["memos"]["rows"])
-    assert len(views["settings"]["rows"]) == 2
+    settings = views["settings"]["rows"]
+    assert {row["id"] for row in settings} == {"language", "palette", "fast_read", "guard_evaluator", "guard_exceptions", "attach_dirs"}
+    assert all("edit" not in row for row in settings)
 
 
 def test_task_related_links_use_structured_references(browser_api, seeded):
@@ -247,8 +250,9 @@ def test_task_prompt_links_hide_text_and_reject_unrelated_prompts(browser_api, s
         dashboard.close()
 
 
-def test_report_counts_day_and_week_on_readonly_db():
+def test_report_counts_day_and_week_on_readonly_db(monkeypatch):
     now = datetime(2026, 12, 9, 12).timestamp()
+    monkeypatch.setattr(top_web.time, "time", lambda: now)
     conn = store.connect()
     try:
         with conn:
@@ -347,6 +351,11 @@ def test_cli_web_never_opens_writer(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["stoner", "top", "--write"])
     cli.main()
     assert calls == [(None, 9, False), (None, 5, False), (None, 5, True)] and not store.db_path().exists()
+    stop_calls = []
+    monkeypatch.setattr(top_web, "stop", lambda: stop_calls.append(True))
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--web-stop"])
+    cli.main()
+    assert stop_calls == [True]
     for invalid in ("--tui", "--once", "--keys", "-n0"):
         monkeypatch.setattr(sys, "argv", ["stoner", "top", "--web", invalid])
         with pytest.raises(SystemExit) as error:
@@ -705,3 +714,121 @@ def test_new_task_tags_are_defined_with_their_attachment(browser_api, seeded):
     code, error = post(rejected)
     assert code == 400 and error["error"] == "tagDefinition"
     assert "old-dashboard-theme" in tags.definitions(conn, retired=True)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_stoner_config_settings(browser_api, seeded):
+    from stoner import guard, guard_exception
+
+    conn, _ = seeded
+    with conn:
+        store.set_setting(conn, "slack_webhook", "PRIVATE_WEBHOOK")
+        store.set_setting(conn, "dispatcher_command", "PRIVATE_COMMAND")
+        store.set_setting(conn, "guard_evaluator", "table")
+        store.approve_setting(conn, "guard_evaluator")
+        store.set_setting(conn, "guard_evaluator_approval_pending", "PRIVATE_PENDING")
+        store.set_setting(conn, "guard_exceptions", "PRIVATE_INVALID_OPTION")
+
+    def rows():
+        status, _, raw = browser_api("/api/settings")
+        assert status == 200 and b"PRIVATE_" not in raw
+        return {row["id"]: row for row in json.loads(raw)["rows"]}
+
+    def post(key, value, version, **extra):
+        status, _, _ = browser_api("/api/settings", method="POST", same_origin=True,
+                                   payload={"key": key, "value": value, "version": version, **extra})
+        return status
+
+    initial = rows()
+    for key, value in (("attach_dirs", "/first:/한국"), ("fast_read", "quiet"), ("guard_evaluator", "legacy")):
+        edit = initial[key]["edit"]
+        assert post(key, value, edit["version"]) == 200
+        assert post(key, value, edit["version"]) == 409
+        assert store.get_setting(conn, key, "") == value
+
+    assert store.get_setting(conn, "guard_evaluator_approval_pending", "") == ""
+    version = rows()["guard_evaluator"]["edit"]["version"]
+    assert post("guard_evaluator", "table", version, number="1234") == 400
+    assert post("guard_evaluator", "bogus", version) == 400
+    assert post("guard_evaluator", "table", version) == 200
+    assert guard.evaluator(conn) == "legacy"
+    assert "stoner config approve guard_evaluator" in rows()["guard_evaluator"]["cells"][1]
+    assert not store.command_approved_view(conn, "guard_evaluator", guard_exception.ENABLING["guard_evaluator"])
+    attach_version = rows()["attach_dirs"]["edit"]["version"]
+    assert post("attach_dirs", "/first\n/second", attach_version) == 400
+    assert post("attach_dirs", "token=abc_credential_that_must_be_masked", attach_version) == 400
+    assert post("slack_webhook", "replace", version) == 400
+    assert post("guard_evaluator_approved", "replace", version) == 400
+    exceptions = rows()["guard_exceptions"]
+    assert post("guard_exceptions", "on", exceptions["edit"]["version"]) == 200
+    assert not guard_exception.enabled(conn)
+    with conn:
+        store.approve_setting(conn, "guard_evaluator")
+    assert "stoner config approve guard_evaluator" not in rows()["guard_evaluator"]["cells"][1]
+    assert "stoner config approve guard_exceptions" in rows()["guard_exceptions"]["cells"][1]
+
+
+def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlsplit
+
+    opened = []
+
+    def open_browser(url):
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(top_web, "open_browser", open_browser)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            launches = [pool.submit(top_web.run, None, 5) for _ in range(2)]
+            for launch in launches:
+                launch.result(timeout=10)
+        assert len(opened) == 2 and opened[0] == opened[1]
+        parsed = urlsplit(opened[0])
+        assert parsed.hostname == "127.0.0.1" and parsed.fragment
+        assert opened[0] in capsys.readouterr().out
+
+        top_web.run("/other", 9)
+        assert opened[-1] == opened[0]
+        assert "stoner top --web-stop" in capsys.readouterr().out
+
+        top_web.run(None, 5, writable=True)
+        writer = urlsplit(opened[-1])
+        assert writer.port != parsed.port
+        assert not store.db_path().exists()
+        for address, writable in ((parsed, False), (writer, True)):
+            with closing(http.client.HTTPConnection(address.netloc, timeout=3)) as conn:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                assert response.status == 200
+                assert (b'data-writable="true"' in response.read()) == writable
+                conn.request("POST", "/api/dashboard-instance", headers={
+                    "Origin": f"http://{address.netloc}", "X-Stoner-Token": "wrong",
+                })
+                response = conn.getresponse()
+                assert response.status == 401
+                response.read()
+
+        # Simulate the child stopping without the launcher clearing its saved address.
+        with closing(http.client.HTTPConnection(parsed.netloc, timeout=3)) as conn:
+            conn.request("POST", "/api/dashboard-instance", headers={
+                "Origin": f"http://{parsed.netloc}", "X-Stoner-Token": parsed.fragment,
+            })
+            response = conn.getresponse()
+            assert response.status == 204
+            response.read()
+        top_web.run(None, 5)
+        restarted = urlsplit(opened[-1])
+        assert restarted.fragment != parsed.fragment
+        assert all(file.stat().st_mode & 0o777 == 0o600 for file in (store.data_dir() / "top-web").iterdir())
+
+        top_web.stop()
+        for address in (restarted, writer):
+            with closing(http.client.HTTPConnection(address.netloc, timeout=3)) as conn:
+                with pytest.raises(ConnectionRefusedError):
+                    conn.request("GET", "/")
+        top_web.run(None, 5)
+        assert opened[-1] != opened[0]
+    finally:
+        top_web.stop()
