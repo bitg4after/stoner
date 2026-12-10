@@ -1,5 +1,6 @@
 """Loopback server for the stoner top dashboard."""
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -15,11 +16,19 @@ from stoner import agents, digest, i18n, palettes, store, top_web_data, top_web_
 
 t = i18n.translator({
     "웹 열기: {url}": "Open dashboard: {url}",
-    "종료: Ctrl-C": "Stop: Ctrl-C",
+    "종료: stoner top --web-stop": "Stop with stoner top --web-stop",
+    "웹 대시보드 종료": "Dashboard stopped",
+    "실행 중인 웹 대시보드 없음": "No dashboard is running",
+    "웹 대시보드에 연결할 수 없음": "Could not reach the dashboard",
+    "실행 중인 대시보드의 옵션을 사용합니다. 옵션을 바꾸려면 종료 후 다시 여세요": (
+        "Using the running dashboard's options. To change options, stop it and reopen it"
+    ),
+    "브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요": "Could not open a browser. Open the URL above",
     "웹 서버를 열 수 없음": "Could not start the dashboard server",
 })
 ASSETS = Path(__file__).with_name("top_web_assets")
 LOOPBACK = "127.0.0.1"
+INSTANCE = "/api/dashboard-instance"
 
 
 def startup_language() -> str:
@@ -167,6 +176,23 @@ class Handler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all("X-Stoner-Token") or []
         return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
 
+    def _instance(self, *, stop=False):
+        server = self.server
+        if not server.managed:
+            self._send(404)
+            return
+        if not self._has_token():
+            self._send(401)
+            return
+        if stop:
+            server.stopping = True
+            # Close the listening socket before acknowledging stop; the accepted request stays open.
+            server.socket.close()
+        self.send_response(204)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Stoner-Instance", "1")
+        self.end_headers()
+
     def do_POST(self):
         server = self.server
         if (self.headers.get_all("Host") != [server.host]
@@ -176,6 +202,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._has_token():
             self._json(401, {"error": "auth"})
+            return
+        if self.path == INSTANCE:
+            self._instance(stop=True)
             return
         weekly_publish = self.path == "/api/report/weekly/publish"
         if not weekly_publish and not server.dashboard.writable:
@@ -255,6 +284,9 @@ class Handler(BaseHTTPRequestHandler):
             url.path == "/" and self.headers.get("Sec-Fetch-Mode") == "navigate"
         ):
             self._send(403)
+            return
+        if url.path == INSTANCE:
+            self._instance()
             return
         if url.path in server.assets:
             self._send(200, *server.assets[url.path])
@@ -337,6 +369,7 @@ class Server(HTTPServer):
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
         self.saved_writes = {}
+        self.managed = self.stopping = False
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
@@ -352,13 +385,35 @@ class Server(HTTPServer):
         self.dashboard.close()
 
 
-def run(root: str | None, interval: int, *, writable: bool = False) -> None:
+def open_browser(url: str) -> bool:
+    import webbrowser
+
     try:
-        with Server(root, interval, i18n.lang(), writable=writable) as server:
-            print(t("웹 열기: {url}", url=f"{server.origin}/#{server.token}"), flush=True)
-            print(t("종료: Ctrl-C"), flush=True)
-            server.serve_forever()
-    except KeyboardInterrupt:
-        return
-    except OSError:
+        return webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        return False
+
+
+def run(root: str | None, interval: int, *, writable: bool = False) -> None:
+    from stoner import top_web_daemon
+
+    try:
+        url, options_changed = top_web_daemon.start(root, interval, writable)
+    except (OSError, http.client.HTTPException):
         raise SystemExit(t("웹 서버를 열 수 없음")) from None
+    print(t("웹 열기: {url}", url=url), flush=True)
+    print(t("종료: stoner top --web-stop"), flush=True)
+    if options_changed:
+        print(t("실행 중인 대시보드의 옵션을 사용합니다. 옵션을 바꾸려면 종료 후 다시 여세요"), flush=True)
+    if not open_browser(url):
+        print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
+
+
+def stop() -> None:
+    from stoner import top_web_daemon
+
+    try:
+        stopped = top_web_daemon.stop()
+    except (OSError, http.client.HTTPException):
+        raise SystemExit(t("웹 대시보드에 연결할 수 없음")) from None
+    print(t("웹 대시보드 종료") if stopped else t("실행 중인 웹 대시보드 없음"))

@@ -26,9 +26,9 @@
 
 ## 로컬 확인
 
-워크트리에서 운영 DB 를 읽기 전용으로 띄운다 (`--write` 쓰지 않음). 포트는 비어 있는 포트를 자동으로 고른다.
+워크트리에서 운영 DB 를 읽기 전용으로 띄운다 (`--read-only`). 포트는 비어 있는 포트를 자동으로 고른다.
 
 ```sh
 cd ~/stoner-wt/web-ui
-uv run --frozen stoner top --web   # 출력된 http://127.0.0.1:<port>/#<token> 을 브라우저로 연다
+uv run --frozen stoner top --web --read-only   # 출력된 http://127.0.0.1:<port>/#<token> 을 브라우저로 연다
 ```

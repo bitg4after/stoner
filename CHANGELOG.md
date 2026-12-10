@@ -12,7 +12,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- Make local weekly HTML report publishing available in the default web dashboard. Task, memo, message, and settings changes still require `--write`.
+- Make local weekly HTML report publishing available in the read-only web dashboard too. Task, memo, message, and settings changes still require write mode.
 
 ## [0.2.4] - 2026-12-09
 

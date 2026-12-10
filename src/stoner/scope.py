@@ -23,7 +23,8 @@
   --force, +refspec, refspec 여럿, 와일드카드,
   --all·--mirror·--tags·--delete, URL 로 적은 remote, 이어 붙인 명령, git 전역 옵션(-c·-C), 환경 변수 접두사,
   --receive-pack·--exec, 그리고 push 가 다른 프로그램을 실행하게 하는 설정(remote.<이름>.receivepack·vcs,
-  core.sshCommand, '!' 나 경로로 된 credential helper, '<transport>::' URL, pre-push·reference-transaction 훅).
+  core.sshCommand, '!' 나 경로로 된 credential helper(gh auth setup-git 모양만 예외), '<transport>::' URL,
+  pre-push·reference-transaction 훅(파일·hook.<이름>.command 설정)).
   pushurl·pushInsteadOf 는 실제 push URL 로 따라가므로 범위의 URL 과 달라져 일치하지 않음.
 
 남은 한계 (구현 PR 본문에도 적음)
@@ -400,13 +401,21 @@ def _config(cwd: str) -> list[tuple[str, str]] | None:
     return pairs
 
 
+# `gh auth setup-git` 이 쓰는 credential helper 모양 그대로만 (경로는 패키지 관리자 자리). gh 는 merge·release 판정이
+# 이미 그 실행 파일을 믿으므로 이 helper 를 받아도 믿는 프로그램이 늘지 않음. 인자가 다르거나 다른 경로면 그대로 거절.
+_GH_HELPER = re.compile(r"!\s*(?:gh|/opt/homebrew/bin/gh|/usr/local/bin/gh|/usr/bin/gh)\s+auth\s+git-credential\s*")
+
+
 def _runs_program(config: list[tuple[str, str]], remote: str) -> bool:
     """push 가 설정 때문에 다른 프로그램을 실행하는지 (그 프로그램은 같은 계정이 바꿀 수 있음)."""
     prefix = f"remote.{remote.lower()}."
     for key, value in config:
         if key in (prefix + "receivepack", prefix + "vcs", "core.sshcommand"):
             return True
-        if key.startswith("credential.") and key.endswith("helper") and value.strip().startswith(("!", "/", "~", ".")):
+        if key.startswith("hook.") and key.endswith(".command"):
+            return True  # 설정으로 등록한 훅 (git 2.46+) — pre-push 등이 파일 없이도 돎
+        if (key.startswith("credential.") and key.endswith("helper") and value.strip().startswith(("!", "/", "~", "."))
+                and not _GH_HELPER.fullmatch(value.strip())):
             return True
     return False
 
@@ -417,6 +426,23 @@ def _hooks(cwd: str) -> bool:
         return True
     hooks = Path(cwd, out.strip())
     return any((hooks / name).exists() for name in ("pre-push", "reference-transaction"))
+
+
+def unsafe_git_env() -> bool:
+    """훅 프로세스에 GIT_DIR·GIT_SSH_COMMAND·GIT_CONFIG_* 등이 있으면 그 값이 명령의 git 에도 갔을 수 있음: 판정이 본
+    것과 실제 push 가 다를 수 있어서 확정하지 않음 (판정 쪽 git 은 _git_env 로 지움). 편집기·페이저·작성자 정보만 둠
+    (Claude Code 는 GIT_EDITOR 를 늘 넣음)."""
+    return any(k.startswith("GIT_") and k not in _HARMLESS_GIT_ENV and not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+               for k in os.environ)
+
+
+def push_url(cwd: str, remote: str) -> str | None:
+    """git 이 이 remote 로 실제 push 할 URL 하나. pushurl 이 여럿(모두에 push)·'<transport>::'·'-' 로 시작하면 None."""
+    out = _git(cwd, "remote", "get-url", "--push", "--all", remote)
+    urls = [u.strip() for u in (out or "").splitlines() if u.strip()]
+    if len(urls) != 1 or "::" in urls[0] or urls[0].startswith("-"):
+        return None
+    return urls[0]
 
 
 def _identity(cwd: str) -> str | None:
@@ -479,11 +505,7 @@ def request_of(session: str, cwd: str, command: str, *, conn=None) -> Request | 
     """실제 명령·저장소에서 이 사용의 대상. 확정할 수 없으면 None (그 push 는 평소 확인)."""
     if not isinstance(command, str) or not isinstance(session, str) or not session or not isinstance(cwd, str):
         return None
-    if any(k.startswith("GIT_") and k not in _HARMLESS_GIT_ENV and not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
-           for k in os.environ):
-        # 훅 프로세스에 GIT_DIR·GIT_SSH_COMMAND·GIT_CONFIG_* 등이 있으면 그 값이 명령의 git 에도 갔을 수 있음: 판정이 본
-        # 것과 실제 push 가 다를 수 있어서 확정하지 않음 (판정 쪽 git 은 _git_env 로 지움). 편집기·페이저·작성자 정보만 둠
-        # (Claude Code 는 GIT_EDITOR 를 늘 넣음)
+    if unsafe_git_env():
         return None
     parsed = _parse(command.strip())
     if parsed is None:
@@ -492,9 +514,8 @@ def request_of(session: str, cwd: str, command: str, *, conn=None) -> Request | 
     config = _config(cwd)
     if config is None or _runs_program(config, remote) or _hooks(cwd):
         return None
-    urls = _git(cwd, "remote", "get-url", "--push", "--all", remote)
-    urls = [u for u in (urls or "").splitlines() if u.strip()]
-    if len(urls) != 1 or "::" in urls[0] or urls[0].startswith("-"):
+    url = push_url(cwd, remote)
+    if url is None:
         return None
     new = _git(cwd, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{src}^{{commit}}")
     repo = _identity(cwd)
@@ -511,7 +532,7 @@ def request_of(session: str, cwd: str, command: str, *, conn=None) -> Request | 
     finally:
         if own and conn is not None:
             conn.close()
-    target = Target(session=session, repo=repo, remote=remote, url=urls[0].strip(), ref=ref, operation=OPERATIONS[0],
+    target = Target(session=session, repo=repo, remote=remote, url=url, ref=ref, operation=OPERATIONS[0],
                     epoch=epoch)
     return Request(target=target, old=old, new=new.strip())
 

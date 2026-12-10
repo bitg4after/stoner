@@ -98,6 +98,7 @@ th { background: var(--sunken); color: var(--muted); font-size: .8rem; white-spa
 th.setting-name { background: transparent; color: var(--fg); font-size: inherit; vertical-align: middle; }
 .setting-control { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .65rem; }
 .setting-select { width: min(100%, 15rem); max-width: none; cursor: pointer; }
+.setting-input { width: min(100%, 28rem); max-width: none; }
 .setting-select:disabled { cursor: wait; }
 .setting-feedback { color: var(--muted); font-size: .82rem; }
 .setting-feedback[data-error="true"] { color: var(--fg); font-weight: 650; }

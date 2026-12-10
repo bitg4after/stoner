@@ -4,7 +4,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from stoner import i18n, incident, mailbox, memo, palettes, store, tags, tasks
+from stoner import i18n, incident, mailbox, memo, palettes, store, tags, tasks, top_config
 
 MEMO_LIMIT = 4000
 MEMO_TITLE_LIMIT = 240
@@ -138,11 +138,22 @@ def _message(conn, payload: dict, now: float) -> str:
                         subject=subject.strip() or None, body=body.strip(), now=now)
 
 
-def _setting(conn, payload: dict) -> str:
+def _setting(conn, payload: dict) -> dict:
     if payload.keys() != {"key", "value", "version"}:
         raise ValueError
     key, value = payload["key"], payload["value"]
-    if not isinstance(key, str) or key not in DISPLAY_SETTINGS:
+    if not isinstance(key, str) or not isinstance(value, str):
+        raise ValueError
+    if key in top_config.SETTINGS:
+        if not top_config.valid(key, value):
+            raise ValueError
+        raw, _ = top_config.current(conn, key)
+        if payload["version"] != top_config.version(raw):
+            raise Rejected(409, "conflict")
+        if value != raw:
+            top_config.stage(conn, key, value)
+        return {"id": key, "version": top_config.version(value)}
+    if key not in DISPLAY_SETTINGS:
         raise ValueError
     default, choices = DISPLAY_SETTINGS[key]
     if value not in choices:
@@ -150,7 +161,7 @@ def _setting(conn, payload: dict) -> str:
     if payload["version"] != store.get_setting(conn, key, default):
         raise Rejected(409, "conflict")
     store.set_setting(conn, key, value)
-    return "language" if key == "lang" else "palette"
+    return {"id": "language" if key == "lang" else "palette"}
 
 
 def save(path: str, payload: object) -> dict:
@@ -177,5 +188,5 @@ def save(path: str, payload: object) -> dict:
         elif view == "messages":
             saved = _message(conn, payload, now)
         else:
-            saved = _setting(conn, payload)
+            return _setting(conn, payload)
     return {"id": str(saved)}
