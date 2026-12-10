@@ -3,6 +3,7 @@
 이상 신호 (하나라도 있으면 '디스패처 이상'):
   (a) 확인 창: 디스패처 세션의 권한 확인·선택 창이 dialog_sec 넘게 열려 있음
       (hook 기록 remote_ask 이후 hook 활동이 없음, 또는 cmux 화면에 확인 창 문구)
+      확인 창 멈춤은 dialog_replace_sec 넘게 그대로면 버튼 없이 바로 교체 (자동 거부가 먼저 돌고, 그것도 안 되면 교체)
   (b) 프로세스: 사용자 채널 요청이 밀렸는데 디스패처 역할이 없거나 그 세션 프로세스가 없음
   (c) 무응답: 사용자 채널(external) 요청이 alert_sec 넘게 확인(ack)·상태 변경·답장 없음
 이상을 처음 보면 채널로 바로 알림(이유 포함), 같은 사건은 realert_sec 마다 다시 알림.
@@ -40,6 +41,9 @@ _EN = {
         "replace the dispatcher without asking when still abnormal this long after the alert "
         "(seconds, default 0 = only when the alert's button is pressed)",
     "교체한 뒤 다음 교체까지 최소 간격 (초)": "minimum seconds between replacements",
+    "디스패처 확인 창이 이만큼 열려 있으면 버튼 없이 새 디스패처로 교체 (초, 0 이면 끔)":
+        "replace the dispatcher without asking when its prompt stays open this long (seconds, 0 = off)",
+    "확인 창이 {min}분 뒤에도 그대로면 새 디스패처로 교체": "will replace the dispatcher if the prompt is still open in {min} min",
     "같은 이상을 다시 알리는 간격 (초)": "seconds between repeated alerts about the same problem",
     "디스패처 권한 확인 창이 이만큼 열려 있으면 자동 거부 (초, 0 이면 끔)":
         "auto-deny a dispatcher permission prompt open this long (seconds, 0 = off)",
@@ -151,6 +155,7 @@ SETTINGS = {
     "failover_alert_sec": (300.0, "사용자 채널 요청이 이만큼 처리 표시(ack·상태·답장) 없으면 디스패처 이상 (초)"),
     "failover_dialog_sec": (300.0, "디스패처 확인 창이 이만큼 열려 있으면 이상 (초)"),
     "failover_grace_sec": (0.0, "이상 알림 뒤 이만큼 그대로면 묻지 않고 새 디스패처로 교체 (초, 기본 0 = 알림의 버튼을 눌러야만 교체)"),
+    "failover_dialog_replace_sec": (600.0, "디스패처 확인 창이 이만큼 열려 있으면 버튼 없이 새 디스패처로 교체 (초, 0 이면 끔)"),
     "failover_cooldown_sec": (1800.0, "교체한 뒤 다음 교체까지 최소 간격 (초)"),
     "failover_realert_sec": (3600.0, "같은 이상을 다시 알리는 간격 (초)"),
     "failover_deny_sec": (600.0, "디스패처 권한 확인 창이 이만큼 열려 있으면 자동 거부 (초, 0 이면 끔)"),
@@ -175,6 +180,9 @@ RETRY_SEC = 300.0
 # 창이 아직 열려 있을 수 있는 기록. expired 는 버튼만 만료된 것 (listen 이 먼저 만료시켜도 창은 그대로 → 자동 거부·감시 대상)
 OPEN_ASK = ("recorded", "queued", "forwarded", "sent", "expired")
 DIALOG_MARKS = ("Do you want to", "Would you like to")  # Claude 확인 창 문구 (cmux 화면)
+# 위험 작업 확인 창은 채널에 버튼 없이 알리고 바로 state 'done' 이 됨 (remote.post) — 답이 없으면 창은 아직 열려 있음
+OPEN_ASK_SQL = (f"(state IN ({','.join(repr(s) for s in OPEN_ASK)}) "
+                "OR (state = 'done' AND danger IS NOT NULL AND answered_at IS NULL))")
 
 
 def setting(conn: sqlite3.Connection, key: str) -> float:
@@ -225,6 +233,7 @@ class Diagnosis:
     spawned_at: float | None = None
     warning: str | None = None  # 새 디스패처를 띄울 때 경고 (원칙 파일 없음 등, replace 가 채움)
     idle: bool = False          # 이유가 '응답 없음' (살아 있고 확인 창도 아닌데 처리 표시 없음)
+    dialog_since: float | None = None  # 이유가 확인 창이면 그 창이 열린 시각
     last_seen_at: float = 0.0
     launch_report: str | None = None
 
@@ -256,8 +265,8 @@ def open_dialog(conn: sqlite3.Connection, s: watchdog.Session, now: float) -> tu
     (허용하면 도구가 돌아 PostToolUse 가, 거부하면 다음 동작이 기록됨). 기록이 없으면 cmux 화면 문구로."""
     row = conn.execute(
         f"SELECT COALESCE(origin_at, created_at), tool_name, kind FROM remote_ask WHERE session_id = ? AND kind != 'question' "
-        f"AND state IN ({','.join('?' * len(OPEN_ASK))}) AND created_at > ? ORDER BY created_at DESC LIMIT 1",
-        (s.session_id, *OPEN_ASK, now - watchdog.WINDOW)).fetchone()
+        f"AND {OPEN_ASK_SQL} AND created_at > ? ORDER BY created_at DESC LIMIT 1",
+        (s.session_id, now - watchdog.WINDOW)).fetchone()
     if row and s.last_seen_at <= row[0]:
         return row[0], row[1] or t("확인 창")
     surface = watchdog.locate_surface(s)
@@ -298,9 +307,10 @@ def diagnose(conn: sqlite3.Connection, now: float, live=None) -> Diagnosis | Non
     alive = bool(s) and ingress.is_alive(conn, sid, live)
     pending = pending_external(conn, sid, now, deliverable_only=True)
     late = [c for _, c in pending if now - c >= setting(conn, "failover_alert_sec")]
-    reasons, idle = [], False
+    reasons, idle, dialog_since = [], False, None
     if s and alive and (d := open_dialog(conn, s, now)) and now - d[0] >= setting(conn, "failover_dialog_sec"):
         reasons.append(t("확인 창 대기 {ago}째 ({what})", ago=watchdog._ago(now - d[0]), what=d[1]))
+        dialog_since = d[0]
     if late:
         if not role:
             reasons.append(t("디스패처 세션 없음"))
@@ -311,7 +321,7 @@ def diagnose(conn: sqlite3.Connection, now: float, live=None) -> Diagnosis | Non
             idle = True
     name = s.name if s else (sid[:8] if sid else "-")
     return Diagnosis(sid, name, alive, reasons, [m for m, _ in pending], role.spawned_at if role else None,
-                     idle=idle, last_seen_at=s.last_seen_at if s else 0.0)
+                     idle=idle, last_seen_at=s.last_seen_at if s else 0.0, dialog_since=dialog_since)
 
 
 def rewake(conn: sqlite3.Connection, d: Diagnosis) -> list[str]:
@@ -431,9 +441,9 @@ def auto_deny(conn: sqlite3.Connection, ch, now: float, log=None) -> bool:
     role = ingress.get_role(conn)
     if deny_sec <= 0 or not role:
         return False
-    rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND state IN ({','.join('?' * len(OPEN_ASK))}) "
+    rows = remote._rows(conn, f"session_id = ? AND kind = 'permission' AND {OPEN_ASK_SQL} "
                               "AND mode IS NOT ? AND created_at <= ? AND created_at > ? ORDER BY created_at DESC",
-                        (role.session_id, *OPEN_ASK, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
+                        (role.session_id, remote.CODEX_WORKER, now - deny_sec, now - watchdog.WINDOW))
     for row in rows[:1]:  # 열려 있을 수 있는 창은 마지막 것 하나
         if not remote._deny_on_screen(conn, row):
             return False
@@ -732,14 +742,20 @@ def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: s
             woken = rewake(conn, d)  # 사건 첫 회차에 한 번: 못 본 요청이면 다시 깨워 보고 유예 동안 기다림
     _, since, alerts, alerted_at, told, pinged = row
     grace = setting(conn, "failover_grace_sec")
+    held = store.get_setting(conn, HOLD_KEY, "") == _incident(ref, since)
     # 자동 교체: grace_sec 를 켰고 사용자가 이 사건에 [그대로 기다림] 을 누르지 않았을 때만. 기본은 버튼을 눌러야 교체
-    auto = grace > 0 and store.get_setting(conn, HOLD_KEY, "") != _incident(ref, since)
+    # 확인 창 멈춤은 dialog_replace_sec 가 지나면 grace_sec 와 상관없이 교체 (그 창을 답할 사람이 없으면 모든 요청이 밀림)
+    dialog_wait = setting(conn, "failover_dialog_replace_sec")
+    dialog_auto = bool(d.dialog_since is not None and dialog_wait > 0 and not held)
+    dialog_left = dialog_wait - (now - max(d.dialog_since or now, resumed_at(conn)))
+    auto = (grace > 0 or dialog_auto) and not held
     cannot = unusable(conn)
     why = cannot or (blocker(conn, d, now, pinged) if auto else None)
     reasons = "; ".join(d.reasons)
     failed = False
     waited = now - max(since, resumed_at(conn))  # 맥이 자던 시간은 유예로 세지 않음
-    if auto and waited >= grace and why is None:
+    due = (grace > 0 and waited >= grace) or (dialog_auto and dialog_left <= 0)
+    if auto and due and why is None:
         old = d.name
         try:
             new = replace(conn, d, now, root or store.work_root())
@@ -759,6 +775,8 @@ def check(conn: sqlite3.Connection, ch, now: float, live=None, log=_log, root: s
         nxt = t("교체 못 함: {why}", why=cannot)
     elif why:
         nxt = t("자동 교체 안 함: {why}", why=why)
+    elif dialog_auto and (grace <= 0 or dialog_left <= grace - waited):
+        nxt = t("확인 창이 {min}분 뒤에도 그대로면 새 디스패처로 교체", min=max(1, int(dialog_left // 60)))
     elif auto:
         nxt = t("{min}분 뒤에도 그대로면 새 디스패처로 교체", min=max(1, int((grace - waited) // 60)))
     else:
