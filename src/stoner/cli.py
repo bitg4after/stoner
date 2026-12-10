@@ -15,6 +15,7 @@ from stoner import engine_capabilities, engine_contract
 from stoner import guard_exception as exception_mod
 from stoner import lease_failover
 from stoner import scope as scope_mod
+from stoner import workapprove
 from stoner import sync as sync_mod
 
 _EN = {
@@ -1155,6 +1156,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in workapprove.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
                **userrun.SETTINGS}
@@ -1165,10 +1167,12 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 # + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
 # + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
-                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING)
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
-NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
+# + 작업 단위 승인의 분류별 끄기 (guard.<분류>=off 는 승인된 값일 때만, on 은 그대로)
+NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING,
+                   **workapprove.ENABLING}
 
 
 def _approved(conn, key: str, value: str) -> bool:
@@ -1202,6 +1206,8 @@ def _effective(conn, key: str) -> str | None:
     if key == lease_failover.SETTING:
         raw = get(conn, key, "")
         return "on" if raw.strip().lower() == "on" and _approved(conn, key, raw) else "off"
+    if key in workapprove.ENABLING:
+        return workapprove.effective(conn, key, _approved)
     if key in engine_contract.ENABLING:
         value = get(conn, key, "off").strip()
         return "on" if value == "on" and _approved(conn, key, value) else "off"
@@ -1339,6 +1345,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
             elif args.key in engine_contract.SETTINGS and args.value not in engine_contract.TARGET_VALUES:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
+            elif args.key in workapprove.SETTINGS and args.value not in ("on", "off"):
+                raise SystemExit(f"{args.key}: on | off")
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")
@@ -1413,6 +1421,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else scope_mod.t if key in scope_mod.SETTINGS \
             else lease_failover.t if key in lease_failover.SETTINGS \
             else exception_mod.t if key in exception_mod.SETTINGS \
+            else workapprove.t if key in workapprove.SETTINGS \
             else engine_capabilities.t if key in engine_capabilities.SETTINGS \
             else engine_contract.t if key in engine_contract.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")

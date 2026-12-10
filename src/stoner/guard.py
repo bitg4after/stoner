@@ -1712,6 +1712,14 @@ def check(payload: dict) -> str | None:
             from stoner import guard_exception
             excepting = guard_exception.enabled(conn)
         safe_mcp: frozenset[str] = frozenset()
+        # 작업 단위 승인·분류별 끄기 (workapprove.py): 보호 중인 세션은 받지 않음. 후보 명령일 때만 모듈을 읽음
+        work_sessions, query_off = None, False
+        if not marked and tool == "Bash" and isinstance(cwd, str) and isinstance(tool_input, dict):
+            from stoner import workapprove
+            if workapprove.candidate(tool_input.get("command")):
+                work_sessions = [session_id, *[s for s in (sid, *store.session_chain(conn, session_id)) if s != session_id]]
+            query_off = not dispatcher and _STONER_SQL_READ.search(str(tool_input.get("command"))) is not None \
+                and workapprove.category_off(conn, workapprove.QUERY_READ)
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
             grants = _grants(conn, sid, session_id, cwd)
@@ -1783,7 +1791,7 @@ def check(payload: dict) -> str | None:
         else:
             reason = t("차단 (다른 사람의 요청을 받은 세션): {what}", what=what) if decision == DENY \
                 else t("사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}", what=what)
-    elif what := (table_self if table else self_protect(tool, tool_input, cwd_s, dispatcher, principles)):
+    elif what := (table_self if table else self_protect(tool, tool_input, cwd_s, dispatcher or query_off, principles)):
         decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
         data = what.startswith(t("stoner 데이터"))
     elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
@@ -1794,6 +1802,8 @@ def check(payload: dict) -> str | None:
         if not grant.audit(session_id, hit[0], hit[1], tool, tool_input):
             return None  # 기록을 못 남기면 자동 허용하지 않음 (평소 확인 창)
         return grant.decision(*hit)
+    elif work_sessions and (work_hit := _work_decide(work_sessions, command, cwd_s)):
+        return work_hit  # 사람이 승인한 작업 범위 안이거나 그 분류를 터미널 승인으로 끈 자기 저장소 명령
     elif scope_req is not None:  # M3 범위 반복 승인: on 이고 listen 이 이 동작에 한 번을 예약했을 때만 허용
         from stoner import scope
         return scope.decide(scope_req, scope_mode)
@@ -1810,6 +1820,17 @@ def check(payload: dict) -> str | None:
         _observe_prompt(payload, session_id)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def _work_decide(sessions: list, command, cwd) -> str | None:
+    from stoner import workapprove
+    conn = store.connect()
+    try:
+        return workapprove.decide(conn, sessions, command, cwd)
+    except Exception:  # noqa: BLE001 — 판정을 못 하면 평소 확인
+        return None
+    finally:
+        conn.close()
 
 
 def _grant_hit(grants: list[dict], tool: str, tool_input: dict, cwd, work):

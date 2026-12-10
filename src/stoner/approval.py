@@ -46,7 +46,8 @@ LEGACY, LEDGER = "legacy", "ledger"
 MODES = (LEGACY, LEDGER)
 # M3 범위 반복 승인 (scope.py): listen 메모리가 원본, 이 표는 거울. 원본 표가 없어 KINDS(전환 gate·approval source)에 넣지 않음
 SCOPE = "scope"
-_PRODUCED = (CODEX, SCOPE)  # 원본 표가 없고 생산자가 이벤트로 쓰는 출처
+WORK = "work"  # 작업 단위 승인 (workapprove.py): 범위와 같이 listen 메모리가 원본, 이 표는 거울
+_PRODUCED = (CODEX, SCOPE, WORK)  # 원본 표가 없고 생산자가 이벤트로 쓰는 출처
 REQUESTED, PRESENTED, APPROVED, DECLINED = "requested", "presented", "approved", "declined"
 EXPIRED, REVOKED, UNKNOWN = "expired", "revoked", "execution-unknown"
 STATES = (REQUESTED, PRESENTED, APPROVED, DECLINED, EXPIRED, REVOKED, UNKNOWN)
@@ -448,7 +449,7 @@ def mismatches(conn: sqlite3.Connection, now: float | None = None) -> list[dict]
     # codex items (M2b) and scope items (M3) have no legacy source to compare with
     ledger = {(k, s): (state, created) for k, s, state, created in
               conn.execute("SELECT source_kind, source_id, state, created_at FROM approval "
-                           "WHERE source_kind NOT IN (?, ?)", _PRODUCED)}
+                           "WHERE source_kind NOT IN (?, ?, ?)", _PRODUCED)}
     found = []
     for key in sorted(source.keys() | ledger.keys()):
         have, (want, created) = source.get(key), ledger.get(key, (None, None))

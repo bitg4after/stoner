@@ -1409,7 +1409,8 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if seen.contains("stoner") || homes.iter().any(|p| seen.contains(&*p.to_string_lossy())) {
         return Err(Fail::Delegate);
     }
-    // M3 범위 반복 승인: push 후보는 세션 표시·허용 행과 상관없이 늘 Python(guard → scope)이 판정. 여기서는 허용하지 않음
+    // M3 범위 반복 승인·작업 단위 승인: push·tag·merge·release 후보는 세션 표시·허용 행과 상관없이 늘 Python(guard → scope·
+    // workapprove)이 판정. 여기서는 허용하지 않음
     if push_candidate(payload) {
         return Err(Fail::Delegate);
     }
@@ -1492,7 +1493,10 @@ fn push_candidate(payload: &Map<String, Value>) -> bool {
     else {
         return false;
     };
-    word_end(cmd, "git", 0).is_some_and(|end| word_end(cmd, "push", end).is_some())
+    // 작업 단위 승인 (workapprove.candidate 와 같은 넓이): git … push|tag · gh … merge|release
+    word_end(cmd, "git", 0).is_some_and(|end| word_end(cmd, "push", end).is_some() || word_end(cmd, "tag", end).is_some())
+        || word_end(cmd, "gh", 0)
+            .is_some_and(|end| word_end(cmd, "merge", end).is_some() || word_end(cmd, "release", end).is_some())
 }
 
 /// s[from..] 에서 낱말 w 가 처음 나오는 곳의 끝 (앞뒤가 영숫자·밑줄이 아닐 때만)
