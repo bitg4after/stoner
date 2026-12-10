@@ -1742,6 +1742,7 @@ def check(payload: dict) -> str | None:
     cwd_s = cwd if isinstance(cwd, str) else None
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     table_self = None  # 표 판정이 stoner 자기 보호로 걸렸을 때의 이유
+    table_blocks_fast_read = False
     if table:
         from stoner import guard_policy
         provenance = "dispatcher" if dispatcher else "marked" if marked else "unmarked"
@@ -1753,12 +1754,18 @@ def check(payload: dict) -> str | None:
                 return None  # 사람이 승인한 일회 예외: guard 가 막지 않을 뿐, Claude Code 자체 권한 확인은 그대로
         verdict = (d.verdict, d.reason) if d.family == "marked" else None
         table_self = d.reason if d.family == "self" else None
+        # A record read may take the existing read-only path. Keep the table decision
+        # as the fallback when parsing, path checks or the fast-read setting reject it.
+        table_blocks_fast_read = table_self is not None and (
+            d.incomplete or any(c.family != "none" and c.rule_id != "self.records@unmarked"
+                                for c in d.components)
+        )
     else:
         verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())
-    if not verdict and not table_self and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
+    if not verdict and not table_blocks_fast_read and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
             not self_protect(tool, tool_input, cwd_s, dispatcher=True) and \
             (rule := readonly.command((tool_input or {}).get("command"), cwd_s)):
         if fast_read == "quiet":
