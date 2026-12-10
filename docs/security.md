@@ -62,26 +62,6 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 **Risk and scope**: workers inside the list edit and delete files, `git push` and `gh pr create` without asking. List only repositories you are comfortable leaving "autonomous up to a PR"; do not list folders with production servers, code that moves money, or secrets. Rules like "no merge, no push to main" are kept by the brief and by the repository's branch protection. Sessions holding someone else's request (marked) keep their limits.
 
-## Workers that skip permission prompts
-
-`worker_permission_bypass_dirs` (empty by default) lets working sessions started in listed folders skip Claude Code / Codex permission prompts ([channels](channels.md#dispatcher-role)). Only list folders where the agent may already act up to a PR without asking, such as the stoner repo and its worktrees.
-
-- Scope: only working sessions that `--to new` or worker failover starts with a working folder inside the list. The dispatcher and sessions outside the list are unchanged. Folder matching resolves symlinks and `..` on both sides; `/` and the whole home folder are refused
-- Who can turn it on: a non-empty value is used only after the numbered approval at a terminal without an agent marker (same path as M4). Changing the value clears the approval, so a session cannot widen the list for itself
-- Codex keeps `--sandbox workspace-write`: writes outside the workspace and network stay sandboxed; only the approval prompts are gone
-- Claude still runs the stoner `PreToolUse` hook in bypass mode. Because nobody sees a prompt there, any guard "ask" (stoner data and settings, marked-session rules, a guard that fails or times out) becomes a **deny** with a note to ask the dispatcher, and reading secrets (`~/.ssh`, `~/.aws`, `.env*`, …) is denied even in unmarked sessions
-- Risks: inside listed folders, anything the guard does not flag runs without a prompt — file deletion, `git push`, `gh pr create`, network calls, package installs. Hidden instructions in PR bodies or documents get no human checkpoint. Codex has no stoner hook, so for Codex the sandbox is the only limit. Keep the list narrow and keep merge/release rules in the dispatcher's principles
-
-## Worker folders that skip permission prompts
-
-Workers started with `stoner send --to new` or by assignment failover inside a folder listed in `worker_permission_bypass_dirs` (subfolders included; default empty = off) start without permission prompts. Example: `stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'`.
-
-- Claude gets `--permission-mode bypassPermissions`; Codex gets `--ask-for-approval never --sandbox workspace-write` (the Codex sandbox stays: writes outside the workspace and network stay restricted). The dispatcher and folders outside the list (other repos, server work) are unchanged
-- Folders are compared as real paths on both sides (symlinks and `..` resolved). Relative paths, `/` and the whole home folder are rejected
-- A value (including one set from the settings screen) takes effect only after number approval in a terminal without an agent marker, and changing it clears the previous approval — so a session cannot widen the list to grant itself skipped prompts
-- The stoner guard hook still runs in this mode. Verdicts that would ask are turned into **denials** instead of prompts (stoner data/settings protection, failed or timed-out verdicts), so nothing passes automatically. Secret reads that Claude Code's own prompt normally stops (`~/.aws/credentials`, `.env`, ...) are denied by guard
-- Risk: inside the list, Claude Code's own prompts (file deletion, `git push`, `gh pr create`, network, ...) do not appear. List only repos you would hand over "up to a PR". Bans such as merge, pushing main or releasing must be kept by the brief and review, not by prompts. In Codex, work outside the sandbox fails without asking
-
 ## Remote answers (permission buttons)
 
 When a session waits at a permission prompt or a question, stoner can post it to your channel ([remote-answer v1](spec/remote-answer-v1.md)). A button press types into the session only after all of these pass:

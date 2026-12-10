@@ -54,8 +54,6 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 일반 작업의 엔진과 모델은 `stoner config set worker_engine claude` 또는 `codex`, `stoner config set worker_model opus`처럼 지정합니다. 가벼운 작업용 `worker_light_engine`과 `worker_light_model`에는 각각 `claude`와 `sonnet`, 또는 `codex`와 `gpt-6-luna`를 지정할 수 있습니다. `stoner send --kind handoff --to new --light "…"` 또는 MCP `send`의 `"light": true`로 가벼운 작업 설정을 선택합니다. 작업 폴더별로 권한 확인을 생략하려면 `worker_permission_bypass_dirs` 를 씁니다 ([보안 방식](security.ko.md#권한-확인-생략-작업-폴더)).
 
-믿을 수 있는 폴더의 작업 세션에서 권한 확인을 생략하려면 `stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'`처럼 지정합니다 (JSON 목록이나 쉼표로 여럿, 기본은 빈 목록이라 지금과 같음). `--to new`나 작업 failover 가 이 폴더 안(하위 포함, 심볼릭 링크·`..`는 실제 경로로 풀어 비교)에서 띄우는 세션은 Claude 는 `--permission-mode bypassPermissions`, Codex 는 `--ask-for-approval never --sandbox workspace-write`로 시작합니다. 목록 밖 세션과 dispatcher 는 지금과 같습니다. 값은 터미널 숫자 승인 뒤에만 쓰이고, 값을 바꾸면 승인이 지워집니다. `stoner top` 설정 화면에서도 바꿀 수 있습니다. 위험과 범위: [보안](security.ko.md#권한-확인을-생략한-작업-세션).
-
 개별 handoff에서 CLI `--engine`과 `--model` 또는 MCP `engine`과 `model`을 명시하면 우선 적용합니다. 경량 엔진이 비어 있으면 일반 엔진을, 경량 모델이 비어 있고 엔진이 같으면 일반 모델을 사용합니다. 모델 설정이 없는 엔진의 기본값은 Claude의 `opus`, Codex의 `gpt-6.2-sol`입니다. 설정은 `stoner config unset <키>`로 지웁니다. Stoner는 기동 전에 지원 목록으로 모델을 확인하며 실제 이용 가능 여부는 제공자와 계정에 따릅니다. 엔진 기본값과 설정에 없는 모델을 명시하려면 원본 채널 요청에 모델 이름이 있어야 합니다.
 
 ### 폴더별 권한 확인 생략 (`worker_permission_bypass_dirs`)

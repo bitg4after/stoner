@@ -219,3 +219,20 @@ def test_cli_config_set_validates_and_waits_for_terminal_approval(conn, tmp_path
     cli.cmd_config(argparse.Namespace(action="set", key=KEY, value=f"{tmp_path}, {tmp_path}/b"))
     assert json.loads(store.get_setting(conn, KEY, "")) == [str(tmp_path), f"{tmp_path}/b"]
     assert not ingress.worker_bypass(conn, tmp_path)
+
+
+def test_top_settings_row_shows_folders_and_survives_bad_value(conn, tmp_path):  # noqa: F811
+    from stoner import top
+
+    def row():
+        items = top.settings_section(conn).items
+        return next(" ".join(c[0] for c in i.cells) for i in items if i.cells and i.cells[0][0] == top.t("작업 세션 권한 생략 폴더"))
+    assert top.t("없음") in row()
+    with conn:
+        store.set_setting(conn, KEY, json.dumps([str(tmp_path)]))
+    assert str(tmp_path) in row() and top.t(" (승인 안 됨 → 쓰지 않음)") in row()
+    allow(conn, tmp_path)
+    assert top.t(" (승인 안 됨 → 쓰지 않음)") not in row()
+    with conn:  # 형식이 틀린 값도 화면이 깨지지 않고 '쓰지 않음' 으로 보임
+        store.set_setting(conn, KEY, "relative/dir")
+    assert "relative/dir" in row() and top.t(" (형식 오류 → 쓰지 않음)") in row()

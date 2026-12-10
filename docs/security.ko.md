@@ -62,26 +62,6 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 **위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. merge·main push 금지 같은 규칙은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
 
-## 권한 확인을 생략한 작업 세션
-
-`worker_permission_bypass_dirs` (기본 빈 목록)에 적은 폴더에서 띄운 작업 세션은 Claude Code·Codex 권한 확인 창 없이 일함 ([채널](channels.ko.md#dispatcher-역할)). 묻지 않고 PR 까지 해도 되는 폴더(stoner 저장소·그 worktree 등)만 적을 것.
-
-- 범위: `--to new`·작업 failover 가 띄우는 작업 세션 중 작업 폴더가 목록 안인 것만. dispatcher·목록 밖 세션은 그대로. 폴더 비교는 양쪽의 심볼릭 링크·`..`를 풀어서 하고, `/`·홈 폴더 전체는 지정 불가
-- 켜는 사람: 빈 값이 아니면 에이전트 표지 없는 터미널에서 숫자 승인을 거친 뒤에만 씀 (M4 와 같은 길). 값을 바꾸면 승인이 지워져서 세션이 스스로 목록을 넓히지 못함
-- Codex 는 `--sandbox workspace-write` 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인 창만 없음
-- Claude 는 bypass 모드에서도 stoner `PreToolUse` hook 이 돎. 확인 창을 볼 사람이 없으니 guard 의 "확인"(stoner 데이터·설정, 표시가 붙은 세션 규칙, 판정 오류·시간 초과)은 **거부**로 바뀌고 dispatcher 에 물으라는 안내가 붙음. 비밀값 읽기(`~/.ssh`·`~/.aws`·`.env*` 등)는 표시 없는 세션에서도 차단
-- 위험: 목록 안에서는 guard 가 잡지 않는 일 — 파일 삭제, `git push`, `gh pr create`, 네트워크 호출, 패키지 설치 — 이 확인 없이 실행됨. PR 본문·문서에 숨은 지시를 사람이 중간에 막을 기회가 없음. Codex 에는 stoner hook 이 없어서 sandbox 가 유일한 제한. 목록은 좁게, merge·릴리스 금지는 dispatcher 원칙에 둘 것
-
-## 권한 확인 생략 작업 폴더
-
-`worker_permission_bypass_dirs` (기본 빈 목록 = 끔) 에 적은 폴더(하위 포함) 안에서 `stoner send --to new` 나 배정 failover 로 띄우는 작업 세션은 권한 확인 창 없이 시작함. 예: `stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'`.
-
-- Claude 는 `--permission-mode bypassPermissions`, Codex 는 `--ask-for-approval never --sandbox workspace-write` (Codex sandbox 는 그대로: 작업 폴더 밖 쓰기·네트워크 제한 유지). dispatcher 와 목록 밖 폴더(다른 저장소·서버 작업 등)는 지금과 같음
-- 폴더 비교는 양쪽 모두 심볼릭 링크·`..` 를 푼 실제 경로로 함. 상대 경로, `/`, 홈 폴더 전체는 받지 않음
-- 값을 쓰면(설정 화면 포함) 에이전트 표지 없는 터미널에서 숫자 승인을 해야 효력이 생기고, 값이 바뀌면 이전 승인은 지워짐 — 세션이 목록을 넓혀 스스로 권한 생략을 얻지 못하게
-- stoner guard hook 은 이 모드에서도 돎. 확인(ask)이 나올 판정은 확인 창 대신 **거부**로 바뀌어(stoner 데이터·설정 보호, 판정 실패·시간 초과 포함) 자동 통과되지 않음. 평소 Claude Code 확인 창이 막던 비밀값 읽기(`~/.aws/credentials`, `.env` 등)도 guard 가 거부함
-- 위험: 목록 안에서는 Claude Code 자체 확인 창(파일 삭제, `git push`, `gh pr create`, 네트워크 등)이 뜨지 않음. 그래서 목록은 'PR 까지 자율' 로 맡겨도 되는 저장소만 넣을 것. merge·main push·릴리스 같은 금지는 확인 창이 아니라 지시서·리뷰로 지켜야 함. Codex 는 sandbox 밖 작업이 확인 없이 실패함
-
 ## 원격 답변 (권한 확인 버튼)
 
 세션이 권한 확인 창·질문에서 기다리면 stoner 가 채널로 보낼 수 있음 ([remote-answer v1](spec/remote-answer-v1.md)). 버튼을 눌러도 아래를 모두 통과해야 세션에 입력함:
