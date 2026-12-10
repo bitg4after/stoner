@@ -416,7 +416,7 @@ def test_web_write_routes_and_stale_edits(browser_api, seeded):
 
 
 def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
-    conn, _ = seeded
+    conn, task_id = seeded
     monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
     url = "https://github.com/example/web/pull/7"
     now = time.time()
@@ -434,14 +434,16 @@ def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
         assert ["WEB-1", "https://team.atlassian.net/browse/WEB-1"] in row["references"]
         assert ["PR #7", url] in row["references"]
         if view == "sessions":
-            assert row["links"] == []
+            # The session's open task leads; the work unit is already in the references.
+            assert row["links"] == [["tasks", str(task_id), f"#{task_id} Visible task"]]
+            assert row["cells"][3] == f"#{task_id} Visible task"
         else:
             assert row["links"][0][:2] == ["sessions", "web-sid"]
     with conn:
         store.set_setting(conn, "jira_url", "")
     status, _, raw = browser_api("/api/sessions")
     assert status == 200, raw
-    assert json.loads(raw)["rows"][0]["links"] == [["work", "WEB-1", "WEB-1"]]
+    assert json.loads(raw)["rows"][0]["links"][1:] == [["work", "WEB-1", "WEB-1"]]
 
 
 def test_session_detail_separates_title_tags_and_worktrees(browser_api, seeded):
@@ -705,3 +707,16 @@ def test_new_task_tags_are_defined_with_their_attachment(browser_api, seeded):
     code, error = post(rejected)
     assert code == 400 and error["error"] == "tagDefinition"
     assert "old-dashboard-theme" in tags.definitions(conn, retired=True)
+
+
+def test_session_row_says_what_it_does_now(browser_api, seeded, monkeypatch):
+    conn, task_id = seeded
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    waittab.mark(conn, "web-sid", "permission", time.time() - 600, move=False)
+    data = json.loads(browser_api("/api/sessions")[2])
+    assert data["columns"][3:5] == ["Assigned task", "Now"]
+    row = data["rows"][0]
+    assert row["cells"][3] == f"#{task_id} Visible task"
+    assert row["cells"][4].startswith("permission wait") and row["tone"] == "warn"
+    assert "Needs you" in row["filters"]
+    assert {"Version", "Env"} <= set(dict(row["facts"]))
