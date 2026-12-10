@@ -6,13 +6,26 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-10
+
+### Added
+
+- Work-scoped approvals: in the approval chat, `/run allow <repo> <kinds> <duration> [session]` lets push, merge, release or tag commands in that scope run without a per-command `/run` code until it expires (at most 24h). Revoke with `/run allow clear [ID]` or `/run off`, list with `/run allow list`. Guard checks can also be switched off per category. (#220)
+- A Stoner configuration settings page in the TUI and the web Settings tab for `fast_read`, `guard_evaluator`, `guard_exceptions` and `attach_dirs`. Settings that need approval still require the terminal challenge. (#221)
+- The web tasks view leads with what needs you: a **Needs you** chip, a **⚠ Quiet** filter, and the reason each task waits under its title. (#224)
+
 ### Changed
 
-- `stoner top` opens the web dashboard in write mode by default. Use `--read-only` to disable edits and message sending.
+- `stoner top` opens the web dashboard in write mode by default. Use `--read-only` to disable edits and message sending. (#225)
+- `stoner top` starts the web dashboard in the background, prints its URL and opens the browser. Running it again reuses the dashboard; `stoner top --web-stop` stops it. (#221)
+- Dispatcher principles: proceed when the decision is clear, ask only about missing information or high-impact choices with a recommendation, and step in actively when the user is blocked. (#223)
+- `stoner update` no longer asks for a typed confirmation number in your own terminal. (#222)
 
 ### Fixed
 
-- Make local weekly HTML report publishing available in the read-only web dashboard too. Task, memo, message, and settings changes still require write mode.
+- Make local weekly HTML report publishing available in the read-only web dashboard too. Task, memo, message, and settings changes still require write mode. (#218)
+- With the table guard enabled, read-only `stoner query` commands in ordinary workers now follow the configured fast-read mode. (#219)
+- listen restarts automatically after `brew upgrade`, retries `launchctl bootstrap` on EIO, and the watchdog restarts a hung listen. (#222)
 
 ## [0.2.4] - 2026-12-09
 
@@ -32,7 +45,6 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- With the table guard enabled, read-only `stoner query` commands in ordinary workers now follow the configured fast-read mode.
 - Starting a worker for a channel request returns the launch report to the dispatcher and leaves the channel reply to the dispatcher.
 - Keep the selected cmux tab when moving sessions and handle wake, movement, and resumed session locations in Herdr. (#208, #214)
 - Recheck Claude process exit before failover and verify assignment and PR status before closing worker tabs. (#204, #211)
