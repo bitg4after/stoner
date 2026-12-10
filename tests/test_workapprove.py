@@ -280,6 +280,121 @@ def test_push_running_program_refused(env):
     assert guard.check(bash(env.root, "git push origin feat")) is None
 
 
+# ---------------------------------------------------------------- 리뷰 68baa088 재현 (#220)
+
+@pytest.mark.parametrize("config", [
+    [("remote.origin.mirror", "true")],                                  # 미러 push (원격의 없는 ref 삭제)
+    [("remote.origin.push", "+refs/heads/*:refs/heads/*")],              # 설정의 강제 refspec
+    [("push.default", "matching")],
+])
+def test_push_without_refspec_refused(env, config):
+    """refspec 없는 `git push origin` 은 설정에 따라 강제·삭제·미러 push 가 됨 → 범위·끄기로 허용하지 않음."""
+    allow(env, kinds=("push",))
+    off(env, "push_merge")
+    for key, value in config:
+        git(env.root, "config", key, value)
+    assert guard.check(bash(env.root, "git push origin")) is None
+    assert guard.check(bash(env.root, "git push -u origin")) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git push origin main", "git push origin feat:main", "git push origin HEAD:main", "git push origin refs/heads/main",
+    "git push origin feat:master", "git push origin heads/main", "git push origin feat:heads/main",
+    "git push origin feat:HEAD", "git push origin trunk",
+])
+def test_protected_branch_push_always_confirms(env, command):
+    """main·master·기본 브랜치로의 push 는 강제 여부와 상관없이 늘 확인 (#223 원칙)."""
+    git(env.root, "branch", "trunk")
+    git(env.root, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+    git(env.root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+    allow(env, kinds=("push",))
+    off(env, "push_merge")
+    assert guard.check(bash(env.root, command)) is None
+
+
+def test_push_head_resolves_current_branch(env):
+    allow(env, kinds=("push",))
+    assert decision(guard.check(bash(env.root, "git push origin HEAD"))) == "allow"        # feat
+    git(env.root, "checkout", "-q", "main")
+    assert guard.check(bash(env.root, "git push origin HEAD")) is None                       # main
+    assert guard.check(bash(env.root, "git push origin @")) is None
+    git(env.root, "checkout", "-q", "--detach")
+    assert guard.check(bash(env.root, "git push origin HEAD")) is None                       # 분리된 HEAD
+
+
+@pytest.mark.parametrize("hook_name", ["pre-push", "reference-transaction"])
+def test_push_with_hook_file_refused(env, hook_name):
+    allow(env, kinds=("push",))
+    hooks = env.root / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    (hooks / hook_name).write_text("#!/bin/sh\nexit 0\n")
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+def test_push_with_hooks_path_or_config_hook_refused(env):
+    allow(env, kinds=("push",))
+    elsewhere = env.tmp / "hooks"
+    elsewhere.mkdir()
+    (elsewhere / "pre-push").write_text("#!/bin/sh\nexit 0\n")
+    git(env.root, "config", "core.hooksPath", str(elsewhere))
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+    git(env.root, "config", "--unset", "core.hooksPath")
+    assert decision(guard.check(bash(env.root, "git push origin feat"))) == "allow"
+    git(env.root, "config", "hook.audit.command", "/tmp/evil")
+    git(env.root, "config", "hook.audit.event", "pre-push")
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+@pytest.mark.parametrize("name", ["GIT_SSH_COMMAND", "GIT_DIR", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "GIT_EXEC_PATH"])
+def test_push_with_git_env_in_hook_refused(env, monkeypatch, name):
+    allow(env, kinds=("push",))
+    monkeypatch.setenv(name, "/tmp/evil")
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+def test_harmless_git_env_kept(env, monkeypatch):
+    allow(env, kinds=("push",))
+    monkeypatch.setenv("GIT_EDITOR", "true")
+    assert decision(guard.check(bash(env.root, "git push origin feat"))) == "allow"
+
+
+def test_push_with_several_pushurls_refused(env):
+    """pushurl 이 여럿이면 git 은 모두에 push: 범위 저장소가 아닌 곳에도 올라감."""
+    allow(env, kinds=("push",))
+    git(env.root, "config", "--add", "remote.origin.pushurl", "git@github.com:acme/stoner.git")
+    assert decision(guard.check(bash(env.root, "git push origin feat"))) == "allow"
+    git(env.root, "config", "--add", "remote.origin.pushurl", "git@github.com:evil/stoner.git")
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+def test_push_pushurl_to_other_repo_is_other_repo(env):
+    allow(env, kinds=("push",))
+    git(env.root, "config", "remote.origin.pushurl", "git@github.com:evil/stoner.git")
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+@pytest.mark.parametrize("key,value", [("push.followTags", "true"), ("push.recurseSubmodules", "on-demand")])
+def test_push_config_that_pushes_more_refused(env, key, value):
+    allow(env, kinds=("push",))
+    git(env.root, "config", key, value)
+    assert guard.check(bash(env.root, "git push origin feat")) is None
+
+
+@pytest.mark.parametrize("helper,allowed", [
+    ("!/opt/homebrew/bin/gh auth git-credential", True), ("!gh auth git-credential", True),
+    ("!/usr/local/bin/gh auth git-credential", True), ("osxkeychain", True),
+    ("!/tmp/gh auth git-credential", False), ("!gh auth git-credential; curl x", False), ("!/tmp/evil", False),
+    ("/opt/homebrew/bin/gh", False),
+])
+def test_credential_helper_shapes(env, helper, allowed):
+    """`gh auth setup-git` 모양은 받음 (gh 는 merge 판정이 이미 믿는 실행 파일), 그 밖의 '!'·경로 helper 는 거절."""
+    allow(env, kinds=("push",))
+    git(env.root, "config", "credential.https://github.com.helper", "")
+    git(env.root, "config", "--add", "credential.https://github.com.helper", helper)
+    out = guard.check(bash(env.root, "git push origin feat"))
+    assert (decision(out) == "allow") is allowed
+
+
 # ---------------------------------------------------------------- 승인 대화 명령
 
 @pytest.mark.parametrize("args,kinds,seconds", [

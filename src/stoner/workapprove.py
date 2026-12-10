@@ -21,10 +21,12 @@ push·merge·release 가 명령마다 승인 전용 대화의 `/run` 코드를 �
 
 어느 경우에도 허용하지 않는 것 (범위·끄기와 상관없이 지금처럼 확인)
 - 삭제: push --delete·:ref·--prune·--mirror, tag -d, gh pr merge --delete-branch, branch -D·rm 등은 대상 명령이 아님
-- 강제: --force·-f·+refspec, main·master·기본 브랜치로의 force-with-lease. --no-verify. gh pr merge --admin
+- 강제: --force·-f·+refspec. --no-verify. gh pr merge --admin
+- main·master·기본 브랜치로의 push (강제 여부와 상관없이), remote·refspec 을 적지 않은 push (설정에 따라 미러·강제가 됨)
 - 비밀값 모양·권한·원격 실행·종료 등 다른 위험 분류(remote.dangers)가 같이 걸린 명령
 - 이어 붙인 명령·치환·리다이렉트 (`cd <폴더> &&` 하나만 앞에 허용), 환경 변수 접두사, git 전역 옵션, push 가 다른 프로그램을
-  실행하게 하는 설정(scope._runs_program)
+  실행하게 하는 설정(scope._runs_program)·pre-push·reference-transaction 훅·훅 환경의 GIT_* 변수·pushurl 여럿
+  (scope.request_of 와 같은 검사), push.followTags·push.recurseSubmodules
 - 돈(거래소 주문·출금)·서버 쓰기(ssh·bfc-ctl)·키·토큰 읽기·stoner DB 직접 쓰기는 대상 명령이 아니라 그대로 확인
 - 보호 중인 세션(다른 사람의 요청을 받은 세션)
 
@@ -228,6 +230,8 @@ def _default_branch(cwd: str, remote: str) -> str | None:
 
 def _push(words: list[str], cwd: str) -> Action | None:
     from stoner import scope
+    if scope.unsafe_git_env():
+        return None  # 훅 환경의 GIT_DIR·GIT_SSH_COMMAND 등이 명령의 git 에도 갔을 수 있음 (scope.request_of 와 같은 검사)
     lease, positional, i = False, [], 0
     while i < len(words):
         w = words[i]
@@ -243,39 +247,53 @@ def _push(words: list[str], cwd: str) -> Action | None:
         else:
             positional.append(w)
         i += 1
-    if not positional:
-        return None  # 대상 remote 를 적지 않은 push 는 브랜치 설정을 따라가서 확정하지 않음
-    remote, refspecs = positional[0], positional[1:]
-    repo = _remote_slug(cwd, remote)
-    config = scope._config(cwd)
-    if repo is None or config is None or scope._runs_program(config, remote):
+    if len(positional) < 2:
+        # remote·refspec 을 적지 않은 push 는 브랜치·remote 설정(push.default·remote.<이름>.push·mirror)을 따라가
+        # 강제·삭제·미러 push 가 될 수 있어서 확정하지 않음
         return None
-    if lease and not refspecs:
+    remote, refspecs = positional[0], positional[1:]
+    config = scope._config(cwd)
+    if config is None or scope._runs_program(config, remote) or scope._hooks(cwd):
+        return None
+    for key, value in config:
+        if key == "push.followtags" and value.strip().lower() not in ("false", "no", "off", "0"):
+            return None  # 브랜치 push 에 태그가 따라 올라감
+        if key == "push.recursesubmodules" and value.strip().lower() not in ("check", "no", "false", "off", "0"):
+            return None  # 다른 저장소(서브모듈)도 push 함
+    url = scope.push_url(cwd, remote) if _NAME.fullmatch(remote) and not remote.startswith("-") else None
+    repo = slug(url) if url else None
+    if repo is None:
         return None
     kinds, protected = set(), {*_PROTECTED, _default_branch(cwd, remote) or "main"}
     for spec in refspecs:
         if spec.startswith(("+", ":")) or "*" in spec or spec.count(":") > 1:
             return None
-        src, _, dst = spec.partition(":")
+        src, colon, dst = spec.partition(":")
+        if not colon and src in ("HEAD", "@"):
+            dst = _git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD") or ""
+            if not dst:
+                return None  # 분리된 HEAD
         dst = dst or src
         if dst.startswith("refs/tags/"):
             kinds.add("tag")
             continue
         if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
             return None
+        if dst in ("HEAD", "@") or dst.split("/", 1)[0] in ("heads", "tags", "remotes", "notes"):
+            return None  # 'heads/main' 등은 git 이 refs/heads/main 으로 풀어 아래 보호 브랜치 검사를 비켜 감
         name = dst.removeprefix("refs/heads/")
         if not dst.startswith("refs/heads/") and _git(cwd, "show-ref", "--verify", "--quiet", f"refs/tags/{name}") is not None \
                 and _git(cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{name}") is None:
             kinds.add("tag")
             continue
-        if lease and name in protected:
-            return None  # main·기본 브랜치 force push 는 늘 확인
+        if name in protected:
+            return None  # main·master·기본 브랜치로의 push 는 강제 여부와 상관없이 늘 확인
         kinds.add("push")
     if lease and "tag" in kinds:
         return None
-    if len(kinds) > 1:
+    if len(kinds) != 1:
         return None
-    return Action(kinds.pop() if kinds else "push", repo, True)
+    return Action(kinds.pop(), repo, True)
 
 
 def _tag(words: list[str], cwd: str) -> Action | None:
