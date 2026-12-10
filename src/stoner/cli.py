@@ -176,12 +176,14 @@ _EN = {
     "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)":
         "on: away mode, permission prompts are decided by your channel answer (Telegram /away on|off)",
     "MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API": "MCP server (stdio) — agent API shared by Claude and Codex",
-    "--write 는 웹 화면에서만 사용 가능": "--write is only available in web mode",
-    "웹에서 변경과 메시지 전송 허용": "Enable edits and message sending in the web dashboard",
-    "브라우저에서 읽기 전용으로 보기 (기본)": "Use the read-only web dashboard (default)",
+    "{flag} 는 웹 화면에서만 사용 가능": "{flag} is only available in web mode",
+    "웹에서 변경과 메시지 전송 허용 (기본)": "Enable edits and message sending in the web dashboard (default)",
+    "웹에서 변경과 메시지 전송을 막음": "Disable edits and message sending in the web dashboard",
+    "브라우저에서 보기 (기본)": "Use the web dashboard (default)",
     "터미널 화면으로 보기": "Use the terminal dashboard",
     "실행 중인 웹 화면 종료": "Stop running web dashboards",
-    "--web-stop 은 --write·--once·--keys 와 함께 쓸 수 없음": "--web-stop cannot be used with --write, --once or --keys",
+    "--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음":
+        "--web-stop cannot be used with --write, --read-only, --once or --keys",
     "--web 은 --once·--keys 와 함께 쓸 수 없음": "--web cannot be used with --once or --keys",
     "--web 갱신 주기는 양수여야 함": "--web requires a positive interval",
     "현황 웹·터미널 화면 (주기 갱신)": "Web and terminal dashboards (auto-refresh)",
@@ -1560,10 +1562,12 @@ def _main() -> None:
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
     top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (주기 갱신)"))
     display = top_p.add_mutually_exclusive_group()
-    display.add_argument("--web", action="store_true", help=t("브라우저에서 읽기 전용으로 보기 (기본)"))
+    display.add_argument("--web", action="store_true", help=t("브라우저에서 보기 (기본)"))
     display.add_argument("--web-stop", action="store_true", help=t("실행 중인 웹 화면 종료"))
     display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
-    top_p.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용"))
+    access = top_p.add_mutually_exclusive_group()
+    access.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용 (기본)"))
+    access.add_argument("--read-only", action="store_true", help=t("웹에서 변경과 메시지 전송을 막음"))
     top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
     top_p.add_argument("--once", action="store_true", help=t("한 화면만 출력하고 종료"))
     top_p.add_argument("--cols", type=int, default=160, help=t("--once 출력 폭"))
@@ -1890,12 +1894,12 @@ def _main() -> None:
     if args.command == "top" and args.web_stop:
         from stoner import top_web
 
-        if args.write or args.once or args.keys:
-            top_p.error(t("--web-stop 은 --write·--once·--keys 와 함께 쓸 수 없음"))
+        if args.write or args.read_only or args.once or args.keys:
+            top_p.error(t("--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음"))
         top_web.stop()
         return
-    if args.command == "top" and args.write and (args.tui or args.once or args.keys):
-        top_p.error(t("--write 는 웹 화면에서만 사용 가능"))
+    if args.command == "top" and (args.write or args.read_only) and (args.tui or args.once or args.keys):
+        top_p.error(t("{flag} 는 웹 화면에서만 사용 가능", flag="--write" if args.write else "--read-only"))
     if args.command == "top" and (args.web or not (args.tui or args.once or args.keys)):
         from stoner import top_web
 
@@ -1903,7 +1907,7 @@ def _main() -> None:
             top_p.error(t("--web 은 --once·--keys 와 함께 쓸 수 없음"))
         if args.interval <= 0:
             top_p.error(t("--web 갱신 주기는 양수여야 함"))
-        top_web.run(args.root, args.interval, writable=args.write)
+        top_web.run(args.root, args.interval, writable=not args.read_only)
         return
     from stoner import features
     if gate := features.gate_command(args.command, report=getattr(args, "report", None),

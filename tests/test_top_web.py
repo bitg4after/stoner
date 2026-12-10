@@ -350,14 +350,19 @@ def test_cli_web_never_opens_writer(monkeypatch):
     cli.main()
     monkeypatch.setattr(sys, "argv", ["stoner", "top", "--write"])
     cli.main()
-    assert calls == [(None, 9, False), (None, 5, False), (None, 5, True)] and not store.db_path().exists()
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--read-only"])
+    cli.main()
+    assert calls == [(None, 9, True), (None, 5, True), (None, 5, True), (None, 5, False)]
+    assert not store.db_path().exists()
     stop_calls = []
     monkeypatch.setattr(top_web, "stop", lambda: stop_calls.append(True))
     monkeypatch.setattr(sys, "argv", ["stoner", "top", "--web-stop"])
     cli.main()
     assert stop_calls == [True]
-    for invalid in ("--tui", "--once", "--keys", "-n0"):
-        monkeypatch.setattr(sys, "argv", ["stoner", "top", "--web", invalid])
+    for invalid in (("--web", "--tui"), ("--web", "--once"), ("--web", "--keys"), ("--web", "-n0"),
+                    ("--write", "--read-only"), ("--read-only", "--tui"), ("--write", "--tui"),
+                    ("--web-stop", "--write"), ("--web-stop", "--read-only")):
+        monkeypatch.setattr(sys, "argv", ["stoner", "top", *invalid])
         with pytest.raises(SystemExit) as error:
             cli.main()
         assert error.value.code == 2
