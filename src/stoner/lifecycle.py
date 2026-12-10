@@ -19,8 +19,10 @@ _EN = {
     "{formula} 로 옮길까?": "Switch to {formula}?",
     "{command} 실행 및 hook·MCP·스킬·launchd 등록 갱신":
         "Run {command} and refresh hook, MCP, skill and launchd registrations",
-    "Homebrew 변경 취소: 일반 터미널에서 화면의 번호를 입력해 승인":
-        "Homebrew change cancelled: approve by typing the displayed number in a regular terminal",
+    "Homebrew 변경 취소: stoner update 는 사용자 터미널에서 직접 실행 ({reason})":
+        "Homebrew change cancelled: run stoner update yourself in a regular terminal ({reason})",
+    "listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록":
+        "Could not start listen again: {error} — re-register with `stoner install-listen`",
     "Homebrew 전환 완료": "Switched to Homebrew",
     "Homebrew 업데이트 완료": "Homebrew update complete",
     "Homebrew 업데이트 실패: {error}": "Homebrew update failed: {error}",
@@ -284,6 +286,29 @@ def _brew_available(brew: str) -> bool:
         return False
 
 
+def _bootstrap(domain: str, label: str, plist: Path) -> None:
+    """launchd 재등록 (install.bootstrap_agent 의 재시도·이미 올라옴 처리). 끝내 실패하면 CalledProcessError."""
+    r = install.bootstrap_agent(domain, label, plist, launchctl="/bin/launchctl")
+    if r.returncode:
+        raise subprocess.CalledProcessError(r.returncode, r.args, r.stdout, r.stderr)
+
+
+def _ensure_listen() -> None:
+    """update 가 성공하든 실패하든 끝에 listen 이 반드시 떠 있게: listen 이 설치돼 있는데(plist) 지금 안 올라와 있으면
+    올림 (EIO 재시도·이미 올라옴은 성공). update 전에 내려가 있던 경우도 포함 — 설치된 listen 은 늘 떠 있어야 함."""
+    if sys.platform != "darwin":
+        return
+    domain = f"gui/{os.getuid()}"
+    plist = install.LAUNCH_AGENTS / f"{install.LISTEN_LABEL}.plist"
+    if not plist.is_file() or install.agent_loaded(domain, install.LISTEN_LABEL, "/bin/launchctl"):
+        return
+    try:
+        _bootstrap(domain, install.LISTEN_LABEL, plist)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(t("listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록", error=exc),
+              file=sys.stderr)
+
+
 def _restore(action, *args, **kwargs) -> None:
     try:
         action(*args, **kwargs)
@@ -362,8 +387,7 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
         loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
         if loaded:
             subprocess.run(["/bin/launchctl", "bootout", service], check=True)
-            restart.callback(_restore, subprocess.run,
-                             ["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
+            restart.callback(_restore, _bootstrap, domain, label, plist)
         rollback.callback(_restore, plist.write_bytes, before)
         args[0] = str(exe)
         if "Program" in data:
@@ -376,7 +400,7 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             env.setdefault(key, value)
         plist.write_bytes(plistlib.dumps(data))
         if loaded:
-            subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
+            _bootstrap(domain, label, plist)
             rollback.callback(_restore, subprocess.run, ["/bin/launchctl", "bootout", service], check=True)
 
 
@@ -422,9 +446,20 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
     operation = "install" if migrating else "upgrade"
     command = t("{command} 실행 및 hook·MCP·스킬·launchd 등록 갱신",
                 command=f"brew {operation} {distribution.BREW_FORMULA}")
-    if not guard_exception.confirm("stoner update", command):
-        print(t("Homebrew 변경 취소: 일반 터미널에서 화면의 번호를 입력해 승인"), file=sys.stderr)
+    # 사람이 자기 터미널에서 직접 친 update 는 그 자체가 승인 → 숫자를 다시 묻지 않음 (2026-12-09 사용자 요청).
+    # 에이전트 세션(표지 환경 변수)·터미널 아닌 곳에서는 지금처럼 거부.
+    if not guard_exception.person_at_terminal():
+        print(t("Homebrew 변경 취소: stoner update 는 사용자 터미널에서 직접 실행 ({reason})",
+                reason=guard_exception.blocker() or "-"), file=sys.stderr)
         return 1
+    print(command)
+    try:
+        return _brew_update_locked(brew, prefix, migrating)
+    finally:
+        _ensure_listen()
+
+
+def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
     lock_dir = Path.home() / ".stoner"
     try:
         lock_dir.mkdir(mode=0o700, exist_ok=True)

@@ -114,6 +114,8 @@ _EN = {
     "DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}": "database locked → storing the {n} received item(s) again in {sec}s: {err}",
     "회신 기록 실패(DB 잠김): {ext} {err}": "could not record the reply (database locked): {ext} {err}",
     "관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)": "manage thread stopped → listen exits (launchd restarts it)",
+    "설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)":
+        "installed code changed ({old} → {new}) → listen exits (launchd restarts it on the new code)",
     "거부: {channel} user {uid} ({name}) {kind}": "rejected: {channel} user {uid} ({name}) {kind}",
     "받음: {channel} {ext} → {status} {ref}": "received: {channel} {ext} → {status} {ref}",
     "보냄: #{id} → {channel}": "sent: #{id} → {channel}",
@@ -1989,6 +1991,7 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
     """받은 배치를 적재. 잠기면 같은 배치를 메모리에 쥔 채 기다렸다 다시 적재함 (잠김이 풀릴 때까지).
     다시 받기로 되살릴 수 없음: Slack 소켓은 꺼낸 이벤트를 다시 주지 않고, Telegram 은 다시 주더라도 앞 회차에 커밋된
     말은 이미 받은 것으로 건너뛰어 그 회신이 사라짐. 그래서 커밋된 말의 결과(done)도 다음 시도에 넘김.
+    기다리는 동안에도 listen.beat 를 찍음 (재시도 간격 ≤ INGEST_RETRY_MAX_DELAY 라 listen_stall.STALL_SEC 안에 들어옴).
     기다리는 동안 관리 스레드가 죽으면(alive() 가 False) 배치를 버리고 listen 을 끝냄 (_exit_if_manage_dead): 커서를 아직
     저장 안 했으니 Telegram 은 다음 실행이 다시 받음. Slack 소켓 배치·커밋된 말의 회신은 잃음 (PR Known gaps)."""
     done: list[tuple[Inbound, Routed]] = []
@@ -2001,8 +2004,10 @@ def _ingest_held(conn: sqlite3.Connection, items: list[Inbound], cursor: str | N
                 raise
             if conn.in_transaction:
                 conn.rollback()
-            if alive is not None:
+            if alive is not None:  # listen 받기 루프에서만 (once 실행이 멈춘 listen 의 beat 를 대신 찍지 않게)
                 _exit_if_manage_dead(alive)
+                from stoner import listen_stall
+                listen_stall.beat()  # 잠김 대기도 살아 있는 것: 안 찍으면 감시기가 쥔 배치째 kickstart -k 로 죽임
             log(t("DB 잠김 → {sec}초 뒤 받은 {n}건 다시 적재: {err}", sec=delay, n=len(items), err=e))
             time.sleep(delay)
             delay = min(delay * 2, INGEST_RETRY_MAX_DELAY)
@@ -2014,6 +2019,41 @@ def _exit_if_manage_dead(alive) -> None:
     if not alive():
         _log(t("관리 스레드가 멈춤 → listen 종료 (launchd 가 다시 띄움)"))
         raise SystemExit(1)
+
+
+UPGRADE_CHECK_SEC = 60  # 설치본이 바뀌었는지 보는 간격
+
+
+def _launcher() -> str | None:
+    """이 listen 을 띄운 명령(sys.argv[0])이 지금 가리키는 실제 파일. brew upgrade 는 opt 링크를 새 Cellar 로 바꿔서
+    같은 명령이 다른 파일을 가리키게 됨. 링크가 잠깐 없으면(업그레이드 중) None."""
+    try:
+        return str(Path(sys.argv[0]).resolve(strict=True))
+    except (OSError, RuntimeError, IndexError):
+        return None
+
+
+def _upgrade_watch():
+    """launchd(KeepAlive)로 도는 listen 이면 설치본이 바뀐 걸 알아채는 함수를 돌려줌, 아니면 None.
+    손으로 띄운 listen 은 끝나면 다시 뜨지 않으므로 건드리지 않음."""
+    from stoner import install
+    if os.environ.get("XPC_SERVICE_NAME") != install.LISTEN_LABEL:
+        return None
+    start = _launcher()
+    if start is None:
+        return None
+    checked = [time.monotonic()]
+
+    def check() -> None:
+        clock = time.monotonic()
+        if clock - checked[0] < UPGRADE_CHECK_SEC:
+            return
+        checked[0] = clock
+        now = _launcher()
+        if now and now != start:
+            _log(t("설치본이 바뀜 ({old} → {new}) → listen 종료 (launchd 가 새 코드로 다시 띄움)", old=start, new=now))
+            raise SystemExit(0)
+    return check
 
 
 def _retry_locked(fn, what: str, limit: float = LOCKED_RETRY_SEC, log=None):
@@ -2125,6 +2165,9 @@ def run(channel: str, once: bool = False) -> None:
         raise KeyboardInterrupt
 
     acquire_lock()
+    if hasattr(signal, "SIGUSR1") and threading.current_thread() is threading.main_thread():
+        import faulthandler
+        faulthandler.register(signal.SIGUSR1, all_threads=True)  # 감시기가 멈춤을 보면 스택을 로그(stderr)에 남김
     old_sigterm = None
     try:
         if threading.current_thread() is threading.main_thread():
@@ -2181,13 +2224,18 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
     backoff = 1
     heartbeat_at = None
+    upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
     try:
         worker.start()
         scopes.start()
         exceptions.start()
         works.start()
+        from stoner import listen_stall
         while True:
+            listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)
             _exit_if_manage_dead(worker.is_alive)
+            if upgraded:
+                upgraded()
             try:
                 if step(conn, ch, POLL_TIMEOUT, alive=worker.is_alive):
                     wake.set()  # 새 메시지 → 바로 dispatcher 확인
