@@ -21,6 +21,8 @@ _EN = {
         "Run {command} and refresh hook, MCP, skill and launchd registrations",
     "Homebrew 변경 취소: stoner update 는 사용자 터미널에서 직접 실행 ({reason})":
         "Homebrew change cancelled: run stoner update yourself in a regular terminal ({reason})",
+    "listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록":
+        "Could not start listen again: {error} — re-register with `stoner install-listen`",
     "Homebrew 전환 완료": "Switched to Homebrew",
     "Homebrew 업데이트 완료": "Homebrew update complete",
     "Homebrew 업데이트 실패: {error}": "Homebrew update failed: {error}",
@@ -291,14 +293,20 @@ def _bootstrap(domain: str, label: str, plist: Path) -> None:
         raise subprocess.CalledProcessError(r.returncode, r.args, r.stdout, r.stderr)
 
 
-def _ensure_listen(was_loaded: bool) -> None:
-    """update 가 성공하든 실패하든 listen 이 내려간 채 끝나지 않게: 전에 떠 있었는데 지금 없으면 한 번 더 올림."""
-    if not was_loaded or sys.platform != "darwin":
+def _ensure_listen() -> None:
+    """update 가 성공하든 실패하든 끝에 listen 이 반드시 떠 있게: listen 이 설치돼 있는데(plist) 지금 안 올라와 있으면
+    올림 (EIO 재시도·이미 올라옴은 성공). update 전에 내려가 있던 경우도 포함 — 설치된 listen 은 늘 떠 있어야 함."""
+    if sys.platform != "darwin":
         return
     domain = f"gui/{os.getuid()}"
     plist = install.LAUNCH_AGENTS / f"{install.LISTEN_LABEL}.plist"
-    if plist.is_file() and not install.agent_loaded(domain, install.LISTEN_LABEL, "/bin/launchctl"):
-        _restore(_bootstrap, domain, install.LISTEN_LABEL, plist)
+    if not plist.is_file() or install.agent_loaded(domain, install.LISTEN_LABEL, "/bin/launchctl"):
+        return
+    try:
+        _bootstrap(domain, install.LISTEN_LABEL, plist)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(t("listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록", error=exc),
+              file=sys.stderr)
 
 
 def _restore(action, *args, **kwargs) -> None:
@@ -445,12 +453,10 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
                 reason=guard_exception.blocker() or "-"), file=sys.stderr)
         return 1
     print(command)
-    was_loaded = sys.platform == "darwin" and install.agent_loaded(f"gui/{os.getuid()}", install.LISTEN_LABEL,
-                                                                   "/bin/launchctl")
     try:
         return _brew_update_locked(brew, prefix, migrating)
     finally:
-        _ensure_listen(was_loaded)
+        _ensure_listen()
 
 
 def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:

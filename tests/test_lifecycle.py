@@ -915,6 +915,41 @@ def test_brew_update_retries_bootstrap_eio_and_keeps_listen_up(fake_homebrew, mo
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_update_leaves_listen_up_even_if_it_was_down(fake_homebrew, monkeypatch):
+    """update 끝에 listen 은 반드시 떠 있어야 함: update 전에 내려가 있던(print 실패) listen 도 끝에서 올림."""
+    from stoner import install
+    exe, link, calls, plists, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
+    monkeypatch.setenv("TEST_UNLOADED_LABEL", install.LISTEN_LABEL)
+
+    assert lifecycle.update() == 0
+    assert f"bootstrap gui/{os.getuid()} {plists[1]}" in calls.read_text().splitlines()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_update_reports_when_listen_cannot_come_back(fake_homebrew, monkeypatch, capfd):
+    """끝내 못 올리면 조용히 넘어가지 않고 다시 등록하는 명령을 알려 줌 (update 결과 코드는 그대로)."""
+    from stoner import install
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # capfd 가 바꾼 스트림도 터미널로
+        monkeypatch.setattr(stream, "isatty", lambda: True)
+    exe, link, calls, plists, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRY_SEC", 0)
+    monkeypatch.setenv("TEST_UNLOADED_LABEL", install.LISTEN_LABEL)
+    real_run = lifecycle.subprocess.run
+
+    def eio_for_listen(argv, *args, **kwargs):
+        if argv[0] == "/bin/launchctl" and argv[1] == "bootstrap" and argv[3] == str(plists[1]):
+            return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", eio_for_listen)
+    assert lifecycle.update() == 0
+    assert "stoner install-listen" in capfd.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
 def test_brew_upgrade_failure_restarts_previous_keg(fake_homebrew, monkeypatch):
     exe, link, calls, plists, configs, _, _, restarts, _ = fake_homebrew
     prefix = exe.parents[1]
