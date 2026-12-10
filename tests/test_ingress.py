@@ -2416,6 +2416,66 @@ def test_locked_mid_batch_keeps_every_reply(conn, monkeypatch):
     assert ingress.get_cursor(conn, "telegram") == "2"
 
 
+def test_locked_ingest_wait_keeps_listen_beat_alive(conn, monkeypatch):
+    """적재 잠김 재시도로 배치를 쥐고 기다리는 동안에도 listen.beat 가 매 시도 갱신됨 (리뷰 #222): 안 그러면 3분 넘는 잠김에
+    감시기(listen_stall.check)가 kickstart -k 로 listen 을 죽여 쥔 배치·회신을 잃음. 모의 시계로 4분 잠김을 재현."""
+    import sqlite3
+    from stoner import listen_stall
+    clock = [1_000_000.0]
+    monkeypatch.setattr(ingress.time, "time", lambda: clock[0])
+    fails, stale = [], []
+
+    def sleep(sec):  # 기다리는 매 순간: 마지막 beat 이 감시기 기준(STALL_SEC) 안이어야 함
+        if clock[0] - listen_stall.beat_path().stat().st_mtime >= listen_stall.STALL_SEC:
+            stale.append(clock[0])
+        clock[0] += sec + ingress.LISTEN_DB_TIMEOUT  # 다음 시도도 잠금 대기를 다 씀 (가장 나쁜 경우)
+
+    def beat():
+        listen_stall.beat_path().touch()
+        os.utime(listen_stall.beat_path(), (clock[0], clock[0]))
+
+    real_route = ingress.route
+
+    def route(c, m, now):
+        if clock[0] < 1_000_000.0 + 240:  # 4분 동안 잠김
+            fails.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real_route(c, m, now)
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", sleep)
+    monkeypatch.setattr(listen_stall, "beat", beat)
+    beat()
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 잠김 뒤 메모"))
+    done = ingress.step(conn, ch, 0, log=lambda *_: None, alive=lambda: True)
+    assert len(fails) > 3 and not stale
+    assert [m.external_id for m, _ in done] == ["55:1"] and ch.sent  # 쥔 배치를 잃지 않고 회신까지
+    assert ingress.INGEST_RETRY_MAX_DELAY + ingress.LISTEN_DB_TIMEOUT < listen_stall.STALL_SEC
+
+
+def test_locked_ingest_once_does_not_beat_for_listen(conn, monkeypatch):
+    """listen --once(alive 없음)의 잠김 대기는 상주 listen 의 beat 를 대신 찍지 않음 (멈춘 listen 을 가리지 않게)."""
+    import sqlite3
+    from stoner import listen_stall
+    beats, fails = [], []
+    real_route = ingress.route
+
+    def route(c, m, now):
+        if not fails:
+            fails.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real_route(c, m, now)
+
+    monkeypatch.setattr(ingress, "route", route)
+    monkeypatch.setattr(ingress.time, "sleep", lambda s: None)
+    monkeypatch.setattr(listen_stall, "beat", lambda: beats.append(1))
+    ch = FakeChannel()
+    ch.queue.append(msg(1, "/memo 메모"))
+    ingress.step(conn, ch, 0, log=lambda *_: None)
+    assert fails and not beats
+
+
 def test_reply_record_locked_does_not_drop_later_replies(conn, monkeypatch):
     """회신 단계에서 한 말의 기록 쓰기가 잠기면 그 말만 기록을 건너뛰고 나머지 말의 회신은 보냄."""
     import sqlite3
