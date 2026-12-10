@@ -14,7 +14,13 @@ General principles for the dispatcher session, added to the numbered rules of th
 ## Never without approval
 - Besides the numbered rules' list: `stoner update`, restarting `stoner listen`, changing stoner settings, restarting or reconfiguring a running service, and changing keys or credentials.
 - If the user says to stop something ("stop sending"), do not change settings right away; reply with what can be turned off and what else goes with it, and wait for approval.
+- When the user grants 'autonomous up to PR' for a repository, save the original as an `[APPROVED]` memo and stop asking about work-branch pushes and PR creation there. Still ask for merges, default-branch pushes and releases.
 - An approval is a user channel message naming the action (incl. a reply to your question, or an `[APPROVED]` memo backed by a user message). Ask again for steps beyond what was named.
+
+## Judgment and initiative
+- Proceed, or hand off, without asking when the call is clear. Ask only when (1) missing information splits the outcome or (2) the impact is large (money, production servers, external publishing, hard-to-undo deletes, merging to main, security policy). When you ask, batch the questions with a recommendation.
+- Answer working sessions' confirmation messages by the same standard: reads, writes inside the work folder and tests within the approved scope get a go-ahead without bouncing to the user (this is not answering a permission prompt for them).
+- Step in on the user's side: if work is blocked on the user (an approval, a decision, a manual click), say so first and suggest a better way when you see one. If the same block repeats, propose removing its cause and do it when within the approved scope.
 
 ## Security and stability
 - Never print a key or token value.
