@@ -277,6 +277,10 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-ask form { display: flex; gap: .4rem; }
 .task-ask input { flex: 1; min-width: 0; }
+.task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.task-ask-actions input { flex: 0 1 9rem; }
+.task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
+.task-ask-danger { color: var(--fg); font-weight: 650; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
 .setting-section th { padding: 0; background: var(--sunken); border-top: 1px solid var(--line); }
 .section-head {

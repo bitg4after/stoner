@@ -19,6 +19,7 @@ _EN = {
     "정리(AI)": "Cleanup (AI)",
     "아직 판정 안 함 — R 로 시작": "not judged yet — press R to start",
     "판정 중… {n}초": "judging… {n}s",
+    "(이전 판정 결과 — 새 판정이 끝나면 바뀜)": "(earlier judgment — replaced when the new one finishes)",
     "적용 중… {n}초": "applying… {n}s",
     "판정 {at} · 고를 수 있는 항목 {n}건": "judged {at} · {n} selectable",
     "실패: {msg}": "failed: {msg}",
@@ -100,7 +101,10 @@ def start(root: str | None = None, idle_days: int = 14) -> dict:
     """미리보기를 백그라운드로 시작. 이미 돌고 있으면 그대로."""
     if busy():
         return status()
+    old = status()
     state = {"state": "running", "started_at": time.time(), "items": [], "selected": [], "results": []}
+    if old.get("state") == "done" and old.get("items"):  # 새 판정이 끝날 때까지 이전 결과를 흐리게 보여 줌
+        state["previous"] = {"items": old["items"], "finished_at": old.get("finished_at")}
     save(state)
     state["pid"] = _spawn("preview", root or store.work_root(), idle_days)
     current = load()
@@ -262,6 +266,7 @@ def main(argv: list[str]) -> int:
     try:
         if action == "preview":
             state.update(state="done", items=preview(root, idle_days), selected=[], results=[], error=None)
+            state.pop("previous", None)
         else:
             class Progress(list):  # 하나 처리할 때마다 저장 → 웹 머리줄이 '정리 중 n/m' 을 보여 줌
                 def append(self, item):
@@ -303,8 +308,12 @@ def tui_lines(now: float) -> list:
     if results:
         out += ["", Item(t("적용 결과"), bold=True)]
         out += [f"  {'✓' if r['ok'] else '·'} {r['id'].split(':', 1)[1]}  {r['message']}" for r in results]
+    shown = state.get("items", [])
+    if st == "running" and (state.get("previous") or {}).get("items"):  # 판정 중엔 이전 결과를 참고로 (고를 수 없음)
+        shown = [{**i, "selectable": False} for i in state["previous"]["items"]]
+        out += ["", t("(이전 판정 결과 — 새 판정이 끝나면 바뀜)")]
     for kind, title in (("worktree", "worktree"), ("tab", "열린 탭")):
-        items = [i for i in state.get("items", []) if i["kind"] == kind]
+        items = [i for i in shown if i["kind"] == kind]
         out += ["", Item(f"{t(title)} ({len(items)})", bold=True)]
         if not items:
             out.append("  " + t("없음"))
@@ -375,7 +384,10 @@ def web_state() -> dict:
             "selected": state.get("selected") or [],
             "results": state.get("results") or [],
             "items": [{k: v for k, v in i.items() if k != "info"} | {"label": t(LABELS[i["group"]])}
-                      for i in state.get("items") or []]}
+                      for i in state.get("items") or []],
+            "previous_finished_at": (state.get("previous") or {}).get("finished_at"),
+            "previous_items": [{k: v for k, v in i.items() if k != "info"} | {"label": t(LABELS[i["group"]])}
+                               for i in (state.get("previous") or {}).get("items") or []]}
 
 
 if __name__ == "__main__":
