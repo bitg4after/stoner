@@ -380,16 +380,39 @@ def reply_target(conn: sqlite3.Connection, message_id: str,
     if store.session_exists(conn, orig[0]):
         if sender and _same_session(conn, orig[0], sender):
             to_type, to_value = orig[3], orig[4]
-            if to_type == "session" and _same_session(conn, to_value, sender):
+            if addressed_to_self(conn, sender, to_type, to_value):
                 raise ValueError(t(SELF_REPLY, id=message_id))
             return to_type, to_value, orig[1]
         return "session", orig[0], orig[1]
     return None
 
 
+def _canonical(conn: sqlite3.Connection, ref: str) -> str:
+    """세션 ID 앞부분(8자 이상)은 전체 ID 로, 합쳐진(이어진) 옛 세션 ID 는 지금 세션으로."""
+    try:
+        ref = store.expand_session(conn, ref)
+    except ValueError:  # 여러 세션과 맞는 앞부분: 그대로 비교 (어느 세션과도 같다고 보지 않음)
+        pass
+    return store.resolve_session(conn, ref)
+
+
 def _same_session(conn: sqlite3.Connection, a: str | None, b: str | None) -> bool:
-    """합쳐진(이어진) 옛 세션 ID 도 같은 세션으로 봄."""
-    return bool(a and b) and store.resolve_session(conn, a) == store.resolve_session(conn, b)
+    return bool(a and b) and _canonical(conn, a) == _canonical(conn, b)
+
+
+def addressed_session(conn: sqlite3.Connection, to_type: str, to_value: str | None) -> str | None:
+    """받는 곳이 세션 하나로 정해지면 그 세션: session 주소, 또는 지금 담당 세션이 있는 role 주소. 아니면 None."""
+    if to_type == "session":
+        return to_value
+    if to_type == "role" and to_value:
+        row = conn.execute("SELECT session_id FROM session_role WHERE role = ?", (to_value,)).fetchone()
+        return row[0] if row else None
+    return None
+
+
+def addressed_to_self(conn: sqlite3.Connection, sender: str | None, to_type: str, to_value: str | None) -> bool:
+    """이 받는 곳이 보낸 세션 자신인지 (#233). 앞부분 ID·이어진 세션·role 담당까지 풀어서 비교."""
+    return _same_session(conn, addressed_session(conn, to_type, to_value), sender)
 
 
 def _matches(msg: Message, session_id: str, agent: str, worktrees: set[str], tickets: set[str]) -> bool:

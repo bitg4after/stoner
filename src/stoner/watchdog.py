@@ -675,21 +675,25 @@ def _self_addressed(conn, now: float) -> list[Alert]:
     (undelivered 도 뺌, #233). 메시지마다 한 번: 보낸 세션과 dispatcher 에 알림. dispatcher 가 없거나 보낸 쪽이
     dispatcher 면 채널 알림으로."""
     from stoner import ingress
+    # 받는 곳이 자기 자신인지는 Python 에서 판정: 앞부분 ID·이어진 세션·role 담당 세션까지 풀어야 해서 SQL 동등 비교로는 못 잡음
     rows = conn.execute(
-        "SELECT m.id, m.kind, m.sender FROM message m WHERE m.to_type = 'session' AND m.sender = m.to_value "
+        "SELECT m.id, m.kind, m.sender, m.to_type, m.to_value FROM message m WHERE m.to_type IN ('session', 'role') "
         "AND (m.expires_at IS NULL OR m.expires_at > ?1) AND m.created_at > ?2 "
         "AND (m.priority = 'wake' OR m.kind IN ('handoff', 'reply')) "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id) "
         "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.kind = ?3 AND w.ref = m.id) ORDER BY m.created_at",
         (now, now - WINDOW, SELF_KIND)).fetchall()
+    rows = [(mid, kind, sender) for mid, kind, sender, to_type, to_value in rows
+            if store.session_exists(conn, sender) and mailbox.addressed_to_self(conn, sender, to_type, to_value)]
     if not rows:
         return []
     role = ingress.get_role(conn)
+    disp = store.resolve_session(conn, role.session_id) if role else None  # 이어진 dispatcher 에 한 번만
     alerts = []
     for mid, kind, sender in rows:
         s = load_session(conn, sender)
         text = t(SELF_NOTICE, id=mid, kind=kind, name=s.name if s else sender[:8])
-        to_dispatcher = role and store.resolve_session(conn, sender) != role.session_id
+        to_dispatcher = disp and not mailbox._same_session(conn, sender, disp)
         with conn:
             conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
                          (SELF_KIND, mid, now, now))
@@ -697,7 +701,7 @@ def _self_addressed(conn, now: float) -> list[Alert]:
                 mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sender, body=text,
                              now=now, reply_to=mid)
             if to_dispatcher:
-                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=role.session_id,
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp,
                              body=text, now=now, reply_to=mid)
         if not to_dispatcher:
             alerts.append(Alert(text, mid))
