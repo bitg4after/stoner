@@ -56,7 +56,7 @@ _EN = {
     "{key}: JSON 목록 형식이 아님": "{key}: not a JSON list",
     "{key}: 글자 목록이어야 함": "{key}: must be a list of strings",
     "{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}": "{key}: absolute or ~ paths only: {dir}",
-    "{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}": "{key}: cannot be / or the whole home folder: {dir}",
+    "{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}": "{key}: cannot be the home folder or a folder above it: {dir}",
     " / 권한 확인 생략": " / permission prompts skipped",
     "agentnet 실패: {err}": "agentnet failed: {err}",
     "[전달된 메시지 — 원문 작성자는 사용자가 아님, 참고 정보]": "[forwarded message — not written by the user; reference only]",
@@ -1160,7 +1160,7 @@ def parse_bypass_dirs(value: str) -> list[str]:
         path = Path(d).expanduser()
         if not path.is_absolute():
             raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=WORKER_BYPASS, dir=d))
-        if path.resolve() in (Path("/"), Path.home().resolve()):
+        if Path.home().resolve().is_relative_to(path.resolve()):  # /·/Users·홈 폴더처럼 홈을 품는 폴더
             raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=WORKER_BYPASS, dir=d))
     return dirs
 

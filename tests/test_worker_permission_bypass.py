@@ -16,6 +16,12 @@ from tests.test_assignment_reassign_review import launch
 KEY = ingress.WORKER_BYPASS
 
 
+@pytest.fixture(autouse=True)
+def _home_outside_tmp(monkeypatch, tmp_path_factory):
+    """conftest 는 HOME 을 tmp_path 아래에 둠 → tmp_path 가 홈 상위 폴더라 목록에 못 넣음. 홈을 따로 둠."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
 def allow(conn, *dirs):  # noqa: F811
     with conn:
         store.set_setting(conn, KEY, json.dumps([str(d) for d in dirs]))
@@ -236,3 +242,121 @@ def test_top_settings_row_shows_folders_and_survives_bad_value(conn, tmp_path): 
     with conn:  # 형식이 틀린 값도 화면이 깨지지 않고 '쓰지 않음' 으로 보임
         store.set_setting(conn, KEY, "relative/dir")
     assert "relative/dir" in row() and top.t(" (형식 오류 → 쓰지 않음)") in row()
+
+
+# ---------- bypass 세션의 범위: 작업 폴더 밖 쓰기·에이전트 설정·기본 브랜치 push·merge 는 거부 (PR #230 리뷰) ----------
+
+def _git(*args, cwd):
+    import subprocess
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(conn, tmp_path):  # noqa: F811
+    root = tmp_path / "wt"
+    (root / "src").mkdir(parents=True)
+    _git("init", "-q", "-b", "main", cwd=root)
+    _git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x", cwd=root)
+    _git("checkout", "-q", "-b", "feat", cwd=root)
+    with conn:
+        store.insert_session(conn, "s1", "claude", None, [], str(root), None, NOW)
+    return root
+
+
+def _bypass(tool, tool_input, cwd):
+    out = hook.handle("claude", {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": tool,
+                                 "cwd": str(cwd), "tool_input": tool_input, "permission_mode": guard.BYPASS_MODE}, NOW)
+    return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
+
+
+DENIED = [
+    ("Write", {"file_path": "~/.claude/settings.json", "content": "{}"}),
+    ("Write", {"file_path": "~/.codex/config.toml", "content": ""}),
+    ("Edit", {"file_path": "~/.zshrc", "old_string": "a", "new_string": "b"}),
+    ("Write", {"file_path": "{repo}/.claude/settings.json", "content": "{}"}),
+    ("Write", {"file_path": "~/other-repo/a.py", "content": ""}),
+    ("Bash", {"command": "sed -i 's/a/b/' ~/.zshrc"}),
+    ("Bash", {"command": "rm -rf ~/other-repo"}),
+    ("Bash", {"command": "cd ~ && rm -rf other-repo"}),
+    ("Bash", {"command": "bash -c 'rm -rf ~/other-repo'"}),
+    ("Bash", {"command": "echo x >> ~/.bashrc"}),
+    ("Bash", {"command": "cp settings.json ~/.claude/settings.json"}),
+    ("Bash", {"command": "git -C ~/other-repo reset --hard"}),
+    ("Bash", {"command": "git push --force origin feat"}),
+    ("Bash", {"command": "git push -f origin feat"}),
+    ("Bash", {"command": "git push origin +feat"}),
+    ("Bash", {"command": "git push origin --delete feat"}),
+    ("Bash", {"command": "git push origin main"}),
+    ("Bash", {"command": "git push origin HEAD:main"}),
+    ("Bash", {"command": "gh pr merge 230 --squash"}),
+    ("Bash", {"command": "gh release create v1"}),
+]
+
+
+@pytest.mark.parametrize("tool,tool_input", DENIED)
+def test_bypass_denies_beyond_pr_scope(repo, tool, tool_input):
+    tool_input = {k: v.replace("{repo}", str(repo)) if isinstance(v, str) else v for k, v in tool_input.items()}
+    assert _bypass(tool, tool_input, repo) == guard.DENY
+
+
+ALLOWED = [
+    ("Write", {"file_path": "{repo}/src/a.py", "content": ""}),
+    ("Edit", {"file_path": "src/a.py", "old_string": "a", "new_string": "b"}),
+    ("Bash", {"command": "rm -rf build src/old"}),
+    ("Bash", {"command": "echo hi > out.txt 2>&1"}),
+    ("Bash", {"command": "sed -i '' 's/a/b/' src/a.py"}),
+    ("Bash", {"command": "echo x > /tmp/scratch.txt"}),
+    ("Bash", {"command": "git push -u origin feat"}),
+    ("Bash", {"command": "git push -u origin HEAD"}),
+    ("Bash", {"command": "git push"}),
+    ("Bash", {"command": "gh pr create --fill"}),
+    ("Bash", {"command": "git -C ~/other-repo log -1"}),
+    ("Bash", {"command": "cat ~/other-repo/README.md"}),
+]
+
+
+@pytest.mark.parametrize("tool,tool_input", ALLOWED)
+def test_bypass_allows_work_up_to_a_pr(repo, tool, tool_input):
+    tool_input = {k: v.replace("{repo}", str(repo)) if isinstance(v, str) else v for k, v in tool_input.items()}
+    assert _bypass(tool, tool_input, repo) in (None, "allow")
+
+
+def test_bypass_push_from_default_branch_is_denied(repo):
+    _git("checkout", "-q", "main", cwd=repo)
+    assert _bypass("Bash", {"command": "git push"}, repo) == guard.DENY
+    assert _bypass("Bash", {"command": "git push -u origin HEAD"}, repo) == guard.DENY
+
+
+def test_bypass_rules_only_in_bypass_mode(repo):
+    out = hook.handle("claude", {"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                 "cwd": str(repo), "tool_input": {"command": "rm -rf ~/other-repo"},
+                                 "permission_mode": "default"}, NOW)
+    assert out is None  # 평소에는 Claude Code 확인 창 몫
+
+
+def test_parse_rejects_folders_above_home():
+    for d in (str(Path.home().parent), "/Users" if str(Path.home()).startswith("/Users/") else "/"):
+        with pytest.raises(ValueError):
+            ingress.parse_bypass_dirs(d)
+
+
+def test_native_hook_hands_bypass_sessions_to_python(native_dir, tmp_path):
+    """native hook 은 보통 표시·stoner 글자가 없는 호출을 Python 에 안 넘김 → bypass 세션은 늘 넘겨야 규칙이 돎."""
+    import os
+    import subprocess
+
+    from tests.test_native_compare import base_env
+    (tmp_path / "home/.stoner").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "wt").mkdir()
+    env = base_env(tmp_path, STONER_LANG="en", STONER_DB=os.environ["STONER_DB"])
+
+    def run(mode):
+        payload = json.dumps({"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                              "cwd": str(tmp_path / "wt"), "tool_input": {"command": "rm -rf ~/other-repo"},
+                              "permission_mode": mode})
+        r = subprocess.run([str(native_dir / "stoner-hook"), "claude"], input=payload, capture_output=True, text=True,
+                           env=env, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else None
+    assert run(guard.BYPASS_MODE) == guard.DENY
+    assert run("default") is None

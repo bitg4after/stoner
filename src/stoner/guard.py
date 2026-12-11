@@ -1672,13 +1672,9 @@ def bypass_mode(payload) -> bool:
     return isinstance(payload, dict) and payload.get("permission_mode") == BYPASS_MODE
 
 
-def _bypass_secret(tool: str, tool_input, cwd: str | None) -> str | None:
-    """권한 생략 세션의 비밀값 읽기 (표시가 붙은 세션과 같은 판정 중 비밀값만). 평소에는 Claude Code 확인 창이 막던 것이라
-    확인 창이 없는 세션에서는 guard 가 거부함. 외부 발행·push 는 맡기지 않음 (폴더 목록이 'PR 까지 자율' 범위)."""
-    verdict = decide(tool, tool_input if isinstance(tool_input, dict) else {}, cwd)
-    if verdict and verdict[0] == DENY and verdict[1].startswith(t("비밀값 읽기")):
-        return verdict[1]
-    return None
+def _bypass_reason(tool, tool_input, cwd, session_id, work_dirs) -> str | None:
+    from stoner import guard_bypass  # 권한 생략 세션에서만 읽음
+    return guard_bypass.reason(tool, tool_input, cwd, session_id, work_dirs)
 
 
 def _ask_json(what: str, payload=None) -> str:
@@ -1774,6 +1770,11 @@ def check(payload: dict) -> str | None:
                 scope_mode = scope.mode(conn)
                 if scope_mode != "off":
                     scope_req = scope.request_of(sid, cwd, raw_command, conn=conn)
+        bypass_work = None
+        if not marked and not dispatcher and bypass_mode(payload):
+            bypass_work = [Path(r[0]) for r in conn.execute(
+                "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
+            bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -1810,7 +1811,9 @@ def check(payload: dict) -> str | None:
         )
     else:
         verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
-    if not marked and not dispatcher and bypass_mode(payload) and (secret := _bypass_secret(tool, tool_input, cwd_s)):
+    # 권한 생략 세션: 확인 창이 막던 것 중 'PR 까지 자율' 을 넘는 것은 거부 (guard_bypass: 비밀값·작업 폴더 밖 쓰기·
+    # 에이전트 설정·기본 브랜치 push·merge)
+    if bypass_work is not None and (secret := _bypass_reason(tool, tool_input, cwd_s, session_id, bypass_work)):
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
                                                   "permissionDecisionReason": t("차단 (권한 확인 생략 세션): {what}",
                                                                                 what=secret)}}, ensure_ascii=False)

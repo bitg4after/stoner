@@ -53,14 +53,14 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 - 목록 안: Claude `--permission-mode bypassPermissions`, Codex `--ask-for-approval never --sandbox workspace-write`. 목록 밖·dispatcher 는 그대로
 - 값은 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 쓰임 (`stoner config approve worker_permission_bypass_dirs`, `stoner top` 설정 화면도 같음). 값이 바뀌면 이전 승인은 지워짐 — 작업 세션이 목록을 넓혀 스스로 권한 생략을 얻지 못하게
-- 경로는 절대 경로나 `~` 만, `/`·홈 폴더 전체는 거부. 작업 폴더와 목록 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교함 (`~/stoner-wt2` 는 `~/stoner-wt` 에 안 걸림)
+- 경로는 절대 경로나 `~` 만, 홈 폴더와 그 상위 폴더(`/`·`/Users` 등)는 거부. 작업 폴더와 목록 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교함 (`~/stoner-wt2` 는 `~/stoner-wt` 에 안 걸림)
 - 실패 대배정(failover)으로 다시 띄우는 세션도 같은 규칙
 
-**Claude 세션**: stoner guard hook 은 bypass 모드에서도 그대로 돔 (Claude Code 는 `PreToolUse` hook 을 모든 권한 모드에서 실행하고 hook 의 `deny` 를 따름). 확인 창이 없으므로 guard 가 확인(ask)으로 낼 판정 — stoner 데이터·설정 보호, 판정 실패·시간 초과 — 은 **거부**로 바뀜. 평소 Claude Code 확인 창이 막던 비밀값 읽기(`~/.ssh`, `~/.aws`, `.env*` 등)도 guard 가 거부함. 거부된 일은 dispatcher 에 회신해 사용자 확인을 받거나 목록 밖 세션에 넘김.
+**Claude 세션**: stoner guard hook 은 bypass 모드에서도 그대로 돔 (Claude Code 는 `PreToolUse` hook 을 모든 권한 모드에서 실행하고 hook 의 `deny` 를 따름). 확인 창이 없으므로 guard 가 확인(ask)으로 낼 판정 — stoner 데이터·설정 보호, 판정 실패·시간 초과 — 은 **거부**로 바뀜. 평소 Claude Code 확인 창이 막던 것 중 아래도 guard 가 거부함 (`guard_bypass.py`, native hook 은 bypass 호출을 모두 여기로 넘김): 비밀값 읽기(`~/.ssh`, `~/.aws`, `.env*` 등), 작업 폴더(세션 worktree·cwd, 임시 폴더는 허용) 밖 쓰기·삭제 — 파일 도구·리다이렉트·`rm`·`mv`/`cp` 대상·`sed -i`·`tee`·`git -C <밖>`, 에이전트 지시·설정(`~/.claude`·`~/.codex`·셸 rc·`.git/hooks`·`CLAUDE.md` 등)과 stoner 설치 폴더 쓰기(작업 폴더 안이어도), `gh pr merge`·`gh release`·저장소 삭제·이름 바꾸기, `main`·`master`·`origin/HEAD` push, 강제 push(`--force`·`-f`·`+ref`·`--force-with-lease`)·원격 브랜치 삭제. 작업 브랜치 push 와 `gh pr create` 는 그대로 됨. 거부된 일은 dispatcher 에 회신해 사용자 확인을 받거나 목록 밖 세션에 넘김.
 
 **Codex 세션**: Codex 에는 stoner guard hook 이 없음. 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
 
-**위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. merge·main push 금지 같은 규칙은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
+**위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
 
 ## 원격 답변 (권한 확인 버튼)
 
