@@ -4,6 +4,8 @@
   1. 작업 폴더 밖 쓰기·삭제: 파일 도구(Write·Edit…)의 경로, Bash 리다이렉트·rm·mv·cp·sed -i·tee 등의 대상, git -C <밖>
   2. 에이전트 지시·설정(~/.claude·~/.codex·셸 rc·.git/hooks 등)·stoner 설치 폴더 쓰기 — 작업 폴더 안이어도
   3. gh pr merge·릴리스·저장소 삭제, 기본 브랜치(main·master·origin/HEAD) push, 강제 push·원격 브랜치 삭제
+  4. gh api 원격 쓰기 (GET 이 아닌 메서드, 필드·--input 이 있어 기본 POST 가 되는 호출, graphql mutation)
+  5. git config --global/--system 쓰기, curl·wget·tar·unzip 이 작업 폴더 밖에 파일을 쓰는 호출
 비밀값 읽기는 guard.decide 판정을 그대로 씀. 작업 폴더 = 세션 worktree 기록 + 세션 cwd. 임시 폴더·/dev 는 허용.
 """
 import os
@@ -21,6 +23,8 @@ t = i18n.translator({
     "강제 push·원격 브랜치 삭제": "force push or remote branch deletion",
     "merge·릴리스·저장소 변경": "merge, release or repository change",
     "명령을 해석하지 못해 쓰기 대상을 확인 못 함": "could not parse the command to check what it writes",
+    "gh api 원격 쓰기": "remote write through gh api",
+    "전역 git 설정 쓰기": "write to global git config",
 })
 
 PROTECTED_BRANCHES = frozenset({"main", "master"})
@@ -102,6 +106,103 @@ def _git_split(args: list[str]) -> tuple[list[str], str | None, list[str]]:
     return dirs, None, []
 
 
+_GIT_CONFIG_READ = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool",
+                              "-l", "--list", "--show-origin", "--show-scope", "--name-only"})
+
+
+def _opts(args: list[str], value_short: str, value_long: frozenset[str]) -> tuple[list[tuple[str, str]], set[str]]:
+    """옵션 → ([(옵션, 값)], 값 없는 옵션들). -o X·-oX·-sSLo X·--output X·--output=X 를 모두 읽음."""
+    pairs, flags, i = [], set(), 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if name in value_long:
+                if not eq:
+                    i += 1
+                    value = args[i] if i < len(args) else ""
+                pairs.append((name, value))
+            else:
+                flags.add(name)
+        elif a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:]):
+                if ch in value_short:
+                    value = a[2 + j:]
+                    if not value:
+                        i += 1
+                        value = args[i] if i < len(args) else ""
+                    pairs.append(("-" + ch, value))
+                    break
+                flags.add("-" + ch)
+        i += 1
+    return pairs, flags
+
+
+def _values(pairs: list[tuple[str, str]], *names: str) -> list[str]:
+    return [v for k, v in pairs if k in names and v and v != "-"]
+
+
+def _download_targets(name: str, args: list[str]) -> list[str]:
+    """curl·wget·tar·unzip 가 쓰는 파일·폴더 (이름이 정해지지 않으면 현재 폴더 '.')."""
+    if name == "curl":
+        pairs, flags = _opts(args, "AbcCdDeEFHKmoPQrtTuUwxXyYz", frozenset({
+            "--output", "--output-dir", "--dump-header", "--cookie-jar", "--trace", "--trace-ascii", "--stderr"}))
+        targets = _values(pairs, "-o", "--output", "-D", "--dump-header", "-c", "--cookie-jar",
+                          "--trace", "--trace-ascii", "--stderr")
+        if flags & {"-O", "--remote-name", "--remote-name-all"}:
+            targets += _values(pairs, "--output-dir") or ["."]
+        return targets
+    if name == "wget":
+        pairs, _ = _opts(args, "aABDeiIlOoPQRtTUwXY", frozenset({
+            "--output-document", "--directory-prefix", "--output-file", "--append-output"}))
+        targets = _values(pairs, "-o", "--output-file", "-a", "--append-output")
+        documents = _values(pairs, "-O", "--output-document")
+        if not documents and not any(k in ("-O", "--output-document") for k, _ in pairs):  # -O - 는 화면으로
+            documents = _values(pairs, "-P", "--directory-prefix") or ["."]
+        return targets + documents
+    if name in ("tar", "gtar", "bsdtar"):
+        if args and not args[0].startswith("-"):  # 옛 형식 'xzf a.tgz' → -x -z -f a.tgz
+            rest, expanded = list(args[1:]), []
+            for ch in args[0]:
+                expanded.append("-" + ch)
+                if ch in "fCbT" and rest:
+                    expanded.append(rest.pop(0))
+            args = expanded + rest
+        pairs, flags = _opts(args, "bCfFgIKLNTVX", frozenset({"--directory", "--file"}))
+        if flags & {"-x", "--extract", "--get"}:
+            if flags & {"-O", "--to-stdout"}:
+                return []
+            return _values(pairs, "-C", "--directory") or ["."]
+        if flags & {"-c", "-r", "-u", "--create", "--append", "--update"}:
+            return _values(pairs, "-f", "--file")
+        return []
+    if name == "unzip":
+        pairs, flags = _opts(args, "dPx", frozenset())
+        if flags & {"-l", "-t", "-p", "-v", "-Z", "-z"}:  # 목록·검사·화면 출력
+            return []
+        return _values(pairs, "-d") or ["."]
+    return []
+
+
+def _gh_api_reason(args: list[str], pos: list[str]) -> str | None:
+    """gh api 원격 쓰기 거부 이유. GET(명시하거나 필드 없는 기본값)과 mutation 없는 graphql 조회만 허용."""
+    pairs, _ = _opts(args, "XfFHqtp", frozenset({"--method", "--field", "--raw-field", "--input", "--header", "--jq",
+                                                 "--template", "--preview", "--hostname", "--cache"}))
+    endpoint = pos[1] if len(pos) > 1 else ""
+    fields = [v for k, v in pairs if k in ("-f", "-F", "--field", "--raw-field")]
+    has_input = any(k == "--input" for k, _ in pairs)
+    label = f"{t('gh api 원격 쓰기')}: gh api {endpoint}"
+    if endpoint.strip("/") == "graphql":  # graphql 은 늘 POST. 조회만 허용 (파일로 넘긴 질의는 확인 못 함)
+        if has_input or any(re.search(r"\bmutation\b", v, re.I) or v.partition("=")[2].startswith("@") for v in fields):
+            return label
+        return None
+    methods = [v.upper() for k, v in pairs if k in ("-X", "--method")]
+    method = methods[-1] if methods else ("POST" if fields or has_input else "GET")
+    return None if method in ("GET", "HEAD") else label
+
+
 def _git(cwd: str | None, *rest: str) -> str:
     try:
         out = subprocess.run(["git", *(["-C", cwd] if cwd else []), *rest], capture_output=True, text=True, timeout=2)
@@ -176,17 +277,21 @@ def _command_reason(argv: list[str], redirects: list, cwd: str | None, work_dirs
             return r, cwd
         if sub == "push":
             return _push_reason(rest, git_cwd), cwd
+        if sub == "config" and {"--global", "--system"} & set(rest) and not _GIT_CONFIG_READ & set(rest):
+            return f"{t('전역 git 설정 쓰기')}: git config {' '.join(rest)[:60]}", cwd  # core.hooksPath 주입 등
+        if sub == "config" and (files := _values(_opts(rest, "f", frozenset({"--file"}))[0], "-f", "--file")) \
+                and not _GIT_CONFIG_READ & set(rest):
+            return check(files, git_cwd), cwd
         return None, cwd
+    if name in ("curl", "wget", "tar", "gtar", "bsdtar", "unzip") and (targets := _download_targets(name, args)):
+        return check(targets), cwd
     if name == "gh":
         pos = _positional(args, frozenset({"-R", "--repo", "-X", "--method", "-H", "--header", "-f", "-F", "--field",
                                            "--raw-field", "--jq", "-q", "--template", "-t", "-b", "--body"}))
         if tuple(pos[:2]) in _GH_BLOCK:
             return f"{t('merge·릴리스·저장소 변경')}: gh {' '.join(pos[:2])}", cwd
         if pos[:1] == ["api"]:
-            method = next((args[k + 1].upper() for k, a in enumerate(args[:-1]) if a in ("-X", "--method")), "")
-            if any(re.search(r"/(?:pulls/\d+/)?merge(?:s)?\b", p) for p in pos[1:]) or \
-                    (method == "DELETE" and any(re.search(r"\brepos/[^/]+/[^/]+/?$|/git/refs/", p) for p in pos[1:])):
-                return f"{t('merge·릴리스·저장소 변경')}: gh api {' '.join(pos[1:2])}", cwd
+            return _gh_api_reason(args, pos), cwd
     return None, cwd
 
 

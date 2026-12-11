@@ -17,9 +17,14 @@ KEY = ingress.WORKER_BYPASS
 
 
 @pytest.fixture(autouse=True)
-def _home_outside_tmp(monkeypatch, tmp_path_factory):
-    """conftest 는 HOME 을 tmp_path 아래에 둠 → tmp_path 가 홈 상위 폴더라 목록에 못 넣음. 홈을 따로 둠."""
+def _home_outside_tmp(monkeypatch, tmp_path_factory, tmp_path):
+    """conftest 는 HOME 을 tmp_path 아래에 둠 → tmp_path 가 홈 상위 폴더라 목록에 못 넣음. 홈을 따로 둠.
+    실제 원장·설치 폴더를 건드리지 않게 HOME·STONER_HOME·STONER_DB·TMPDIR 를 모두 임시로."""
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.setenv("STONER_HOME", str(tmp_path_factory.mktemp("stoner-home")))
+    monkeypatch.setenv("STONER_DB", str(tmp_path / "isolated.sqlite"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path_factory.mktemp("tmpdir")))
+    assert str(store.db_path()).startswith(str(tmp_path))
 
 
 def allow(conn, *dirs):  # noqa: F811
@@ -290,6 +295,31 @@ DENIED = [
     ("Bash", {"command": "git push origin HEAD:main"}),
     ("Bash", {"command": "gh pr merge 230 --squash"}),
     ("Bash", {"command": "gh release create v1"}),
+    # gh api 원격 쓰기 (재리뷰 High)
+    ("Bash", {"command": "gh api -X PATCH repos/o/r/git/refs/heads/main -F force=true"}),
+    ("Bash", {"command": "gh api -XPATCH repos/o/r/git/refs/heads/main -F force=true"}),
+    ("Bash", {"command": "gh api --method=PUT repos/o/r/contents/a.txt -f message=x"}),
+    ("Bash", {"command": "gh api -X PUT repos/o/r/contents/a.txt"}),
+    ("Bash", {"command": "gh api -X DELETE repos/o/r"}),
+    ("Bash", {"command": "gh api repos/o/r/issues -f title=x"}),
+    ("Bash", {"command": "gh api repos/o/r/contents/a.txt --input body.json"}),
+    ("Bash", {"command": "gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'"}),
+    ("Bash", {"command": "gh api graphql -F query=@q.graphql"}),
+    # 작업 폴더 밖 쓰기 (재리뷰 Medium)
+    ("Bash", {"command": "git config --global core.hooksPath /tmp/hooks"}),
+    ("Bash", {"command": "git config --system core.hooksPath /tmp/hooks"}),
+    ("Bash", {"command": "git config --file ~/.gitconfig core.hooksPath x"}),
+    ("Bash", {"command": "curl -o ~/other-repo/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "curl -sSLo ~/other-repo/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "curl --output=~/other-repo/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "cd ~ && curl -O https://example.com/a.sh"}),
+    ("Bash", {"command": "wget -O ~/other-repo/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "wget -P ~/other-repo https://example.com/a.sh"}),
+    ("Bash", {"command": "tar -xzf a.tgz -C ~/other-repo"}),
+    ("Bash", {"command": "tar xzf a.tgz --directory=~/other-repo"}),
+    ("Bash", {"command": "tar -czf ~/other-repo/a.tgz src"}),
+    ("Bash", {"command": "unzip a.zip -d ~/other-repo"}),
+    ("Bash", {"command": "cd ~ && unzip a.zip"}),
 ]
 
 
@@ -312,6 +342,22 @@ ALLOWED = [
     ("Bash", {"command": "gh pr create --fill"}),
     ("Bash", {"command": "git -C ~/other-repo log -1"}),
     ("Bash", {"command": "cat ~/other-repo/README.md"}),
+    ("Bash", {"command": "gh api repos/o/r/pulls/230"}),
+    ("Bash", {"command": "gh api -X GET search/issues -f q=repo:o/r"}),
+    ("Bash", {"command": "gh api --method GET repos/o/r/pulls/230/comments --paginate"}),
+    ("Bash", {"command": "gh api graphql -f query='query{viewer{login}}'"}),
+    ("Bash", {"command": "git config --global --get user.email"}),
+    ("Bash", {"command": "git config user.email a@b"}),
+    ("Bash", {"command": "curl -sSL https://example.com/a.json"}),
+    ("Bash", {"command": "curl -o build/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "curl -o /tmp/a.sh https://example.com/a.sh"}),
+    ("Bash", {"command": "wget -O - https://example.com/a.sh"}),
+    ("Bash", {"command": "wget https://example.com/a.sh"}),
+    ("Bash", {"command": "tar -xzf a.tgz -C build"}),
+    ("Bash", {"command": "tar -tzf ~/other-repo/a.tgz"}),
+    ("Bash", {"command": "tar -czf build/a.tgz -C ~/other-repo ."}),
+    ("Bash", {"command": "unzip a.zip -d build"}),
+    ("Bash", {"command": "unzip -l ~/other-repo/a.zip"}),
 ]
 
 
