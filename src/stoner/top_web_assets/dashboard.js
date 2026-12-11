@@ -557,7 +557,9 @@ async function renderMermaid(view) {
   let index = 0;
   for (const block of view.querySelectorAll("pre[data-mermaid]")) {
     try {
-      const {svg} = await mermaid.render(`mermaid-${Date.now()}-${index++}`, block.textContent);
+      // SVG 글자는 <b>·<i> 같은 꾸밈 태그를 글자 그대로 보여 줌 → 그리기 전에 뺌 (<br> 줄바꿈은 mermaid 가 처리)
+      const source = block.textContent.replace(/<\/?(b|i|u|em|strong|small|code)\s*>/gi, "");
+      const {svg} = await mermaid.render(`mermaid-${Date.now()}-${index++}`, source);
       const figure = node("figure");
       figure.className = "mermaid-diagram";
       figure.innerHTML = svg;
