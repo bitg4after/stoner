@@ -298,8 +298,11 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .task-ask-actions input { flex: 0 1 9rem; }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
-.task-ask-danger { color: var(--fg); font-weight: 650; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
+.tab-screen { display: flex; flex-direction: column; gap: .4rem; }
+.tab-screen > button { align-self: flex-start; }
+.tab-screen pre { margin: 0; max-height: 24rem; overflow: auto; padding: .5rem; background: var(--sunken); font-size: .78rem; line-height: 1.25; white-space: pre; }
+.tab-screen pre:empty { display: none; }
 .setting-section th { padding: 0; background: var(--sunken); border-top: 1px solid var(--line); }
 .section-head {
   display: flex; align-items: center; gap: .6rem; width: 100%; padding: .7rem .8rem; border: 0; background: none;

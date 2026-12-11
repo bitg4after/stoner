@@ -19,9 +19,10 @@ const labels = {
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
     outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림", reply: "회신 기다림"},
-    askNotes: {tab: "탭 확인창 대기 — 웹으로 보내지 않은 창이라 컴퓨터(그 탭)에서 답해야 함", codex: "Codex 확인창 — 웹·채널로 답할 수 없음, Codex 탭에서 답해 주세요", reply: "사용자 답 대기 — 메시지로 답해 주세요"},
-    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
-    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
+    askNotes: {tab: "탭 확인창 대기 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", codex: "Codex 확인창 — 아래 '탭 화면 보기' 로 그 탭 화면을 보고 답하세요", reply: "사용자 답 대기 — 메시지로 답해 주세요"},
+    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부",
+    askReply: "답", showScreen: "🖥 탭 화면 보기", refreshScreen: "↻ 새로 읽기", screenText: "글 입력 후 Enter",
+    screenChanged: "화면이 바뀜 — 새 화면을 확인하고 다시 누르세요", noTerminal: "세션 터미널을 모름", keyFailed: "키 입력 실패", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -76,9 +77,10 @@ const labels = {
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
     outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer", reply: "Waiting for a reply"},
-    askNotes: {tab: "Prompt waiting in its tab — it was not sent here, answer at the computer", codex: "Codex prompt — cannot be answered from the web or a channel, answer in the Codex tab", reply: "Waiting for your reply — answer with a message"},
-    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
-    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
+    askNotes: {tab: "Prompt waiting in its tab — open 'Show tab screen' below to see it and answer", codex: "Codex prompt — open 'Show tab screen' below to see it and answer", reply: "Waiting for your reply — answer with a message"},
+    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny",
+    askReply: "Answer", showScreen: "🖥 Show tab screen", refreshScreen: "↻ Read again", screenText: "type, then Enter",
+    screenChanged: "The screen changed — check the new screen and press again", noTerminal: "The session's terminal is unknown", keyFailed: "Key input failed", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -1276,12 +1278,12 @@ function askPanel(row) {
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
-  async function send(answer, confirm) {
+  async function send(answer) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
     try {
       const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
-        {token: ask.token, answer, ...(confirm ? {confirm} : {})},
+        {token: ask.token, answer},
         crypto.randomUUID());
       status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
       if (ok && active === "tasks") {
@@ -1321,12 +1323,7 @@ function askPanel(row) {
   } else if (!writable || !ask.token) {
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
-    // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
-    if (ask.danger) {
-      const warn = node("p", words().askDanger(ask.danger));
-      warn.className = "task-ask-danger";
-      box.append(warn);
-    }
+    // 권한: 허용·거부. 웹은 이 컴퓨터 앞 사용자가 직접 누르는 화면이라 위험 작업도 다시 묻지 않음 (명령 원문은 보임, 비밀값은 가림)
     const actions = node("div");
     actions.className = "task-ask-actions";
     const allow = node("button", "✓ " + words().allow);
@@ -1334,17 +1331,7 @@ function askPanel(row) {
     allow.type = deny.type = "button";
     allow.className = "task-ask-allow";
     deny.addEventListener("click", () => send("n"));
-    if (ask.danger) {
-      const typed = node("input");
-      typed.placeholder = words().typeAllow;
-      typed.setAttribute("aria-label", words().typeAllow);
-      allow.disabled = true;
-      typed.addEventListener("input", () => { allow.disabled = !["허용", "allow"].includes(typed.value.trim()); });
-      allow.addEventListener("click", () => send("y", typed.value.trim()));
-      actions.append(typed);
-    } else {
-      allow.addEventListener("click", () => send("y"));
-    }
+    allow.addEventListener("click", () => send("y"));
     actions.append(allow, deny);
     box.append(actions);
   } else if (ask.kind === "choice") {
@@ -1368,8 +1355,93 @@ function askPanel(row) {
     });
     box.append(form);
   }
+  if (writable && ask.screen) box.append(screenPanel(ask));
   box.append(status);
   askPanels.set(key, box);
+  return box;
+}
+
+// 탭 화면 그대로: 보여 준 화면의 해시를 같이 보내고, 서버가 키를 넣기 직전 다시 읽은 화면과 해시가 같을 때만 넣음
+const SCREEN_OPTION = /^\s*[│┃|]?\s*(?:[❯›>]\s*)?([1-9])\.\s+(.+?)\s*[│┃|]?\s*$/;
+
+function screenPanel(ask) {
+  const box = node("div");
+  box.className = "tab-screen";
+  const open = node("button", words().showScreen);
+  open.type = "button";
+  const pre = node("pre");
+  const keys = node("div");
+  keys.className = "task-ask-actions";
+  const status = node("span");
+  status.setAttribute("role", "status");
+  let hash = "";
+  const controls = () => box.querySelectorAll("button, input");
+  function show(view) {
+    hash = view.hash;
+    pre.textContent = view.screen;
+    keys.replaceChildren();
+    const options = new Map();
+    view.screen.split("\n").forEach(line => {
+      const found = SCREEN_OPTION.exec(line);
+      if (found) options.set(found[1], found[2]);
+    });
+    options.forEach((label, digit) => keys.append(keyButton(`${digit}. ${label}`, digit)));
+    [["Esc", "esc"], ["Enter", "enter"], ["↑", "up"], ["↓", "down"], ["Tab", "tab"]]
+      .forEach(([label, value]) => keys.append(keyButton(label, value)));
+    const form = node("form");
+    const input = node("input");
+    input.maxLength = 2000;
+    input.placeholder = words().screenText;
+    input.setAttribute("aria-label", words().screenText);
+    const go = node("button", words().send);
+    go.type = "submit";
+    form.append(input, go);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (input.value) press("text", input.value);
+    });
+    keys.append(form);
+  }
+  function keyButton(label, value) {
+    const button = node("button", label);
+    button.type = "button";
+    button.addEventListener("click", () => press(value));
+    return button;
+  }
+  async function load() {
+    controls().forEach(el => { el.disabled = true; });
+    status.textContent = "";
+    try {
+      const response = await fetch(ask.screen, {headers: {"X-Stoner-Token": token}, cache: "no-store"});
+      const view = await response.json();
+      if (!response.ok || view.error) status.textContent = words()[view.error] || words().saveFailed;
+      else {
+        show(view);
+        open.textContent = words().refreshScreen;
+      }
+    } catch {
+      status.textContent = words().offline;
+    }
+    controls().forEach(el => { el.disabled = false; });
+  }
+  async function press(key, text) {
+    controls().forEach(el => { el.disabled = true; });
+    status.textContent = words().saving;
+    try {
+      const {ok, result} = await postWrite(ask.keys, {hash, key, ...(text === undefined ? {} : {text})}, crypto.randomUUID());
+      if (!ok) status.textContent = words()[result.error] || words().saveFailed;
+      else {
+        status.textContent = result.sent ? result.result : words()[result.error] || result.result;
+        if (result.screen !== undefined) show(result);  // 화면이 바뀌었으면 새 화면을 보여 주고 다시 누르게
+        else if (result.sent) setTimeout(load, 700);   // 보낸 뒤 화면이 어떻게 바뀌었는지 다시 읽음
+      }
+    } catch {
+      status.textContent = words().offline;
+    }
+    controls().forEach(el => { el.disabled = false; });
+  }
+  open.addEventListener("click", load);
+  box.append(open, pre, keys, status);
   return box;
 }
 

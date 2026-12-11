@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from stoner import agents, digest, i18n, palettes, store, top_clean, top_web_data, top_web_report, top_web_write
+from stoner import agents, digest, i18n, palettes, store, tabscreen, top_clean, top_web_data, top_web_report, top_web_write
 
 t = i18n.translator({
     "웹 열기: {url}": "Open dashboard: {url}",
@@ -273,6 +273,28 @@ class Handler(BaseHTTPRequestHandler):
             server.dashboard.cache.clear()
             self._json(200, result)
 
+    def _tab_screen(self, sid: str) -> None:
+        """그 세션 탭 화면 그대로 (tabscreen.view). 키를 넣을 수 있는 쓰기 모드에서만."""
+        server = self.server
+        if not self._has_token():
+            self._send(401)
+            return
+        if not server.dashboard.writable:
+            self._send(405)
+            return
+        try:
+            # 화면 읽기는 터미널 조회 표(세션 pid 등)를 봄 → 화면용 연결(읽기 표 제한)이 아니라 따로 읽기 전용 연결
+            with closing(store.connect_readonly(timeout=0.2)) as conn:
+                if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
+                                (sid,)).fetchone() is None:
+                    self._send(404)
+                    return
+                result = tabscreen.view(conn, sid)
+        except (sqlite3.Error, OSError):
+            self._json(503, {"error": "unavailable"})
+        else:
+            self._json(200, result)
+
     def do_GET(self):
         server = self.server
         origins = self.headers.get_all("Origin")
@@ -309,6 +331,10 @@ class Handler(BaseHTTPRequestHandler):
         style="width:100%;height:100dvh;border:0" hidden></iframe></body></html>''', viewer=True)
             return
         view = url.path.removeprefix("/api/")
+        screen = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/screen", url.path)
+        if screen:
+            self._tab_screen(screen[1])
+            return
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
         weekly = url.path == "/api/report/weekly"
         clean = url.path == "/api/clean"

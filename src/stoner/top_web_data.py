@@ -297,7 +297,7 @@ def _task_row(conn, r, now, jira_base, writable):
         ask = {"kind": "reply", "tool": "", "summary": "", "note": "reply",
                "options": [_text(option["label"]) for option in choices.get("options", [])]}
     if ask:
-        _attach_ask(row, ask, writable)
+        _attach_ask(row, ask, writable, task.owner)
     if writable:
         row["edit"] = {"version": r.tags}
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
@@ -314,7 +314,12 @@ def _task_row(conn, r, now, jira_base, writable):
 ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기"}
 
 
-def _attach_ask(row, ask, writable):
+def _attach_ask(row, ask, writable, sid=None):
+    """sid: 그 확인창을 띄운 세션. 쓰기 모드면 탭 화면을 그대로 보고 키를 넣는 길을 붙임 (tabscreen — 기록이 없거나
+    여러 개인 창, Codex·MCP·여러 보기 질문도 화면으로 답함)."""
+    if writable and sid and ask["kind"] != "reply":
+        ask["screen"] = f"/api/sessions/{sid}/screen"
+        ask["keys"] = f"/api/sessions/{sid}/keys"
     row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지 (내용이 없으면 어디서 답하는지)
     said = ask["summary"][:100]
     note = ask.get("note")
@@ -351,7 +356,7 @@ def _taskless_waits(conn, now, writable):
         ask = _open_ask(conn, sid, now)
         if ask:
             ask["path"] = f"/api/sessions/{sid}/answer"
-            _attach_ask(row, ask, writable)
+            _attach_ask(row, ask, writable, sid)
         found.append(row)
     return found
 

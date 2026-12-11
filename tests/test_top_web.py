@@ -891,13 +891,13 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
         return status, json.loads(raw)
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
     assert answer("perm1", "maybe")[0] == 400
     assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
-    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야
+    # 위험 확인: 웹엔 명령 원문(비밀값 가림). 웹은 이 컴퓨터 앞 사용자가 누르는 화면이라 다시 묻지 않고 바로 허용
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'perm1'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
@@ -905,18 +905,18 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
                      "'cat ~/.ssh/id_rsa token=abc_credential_that_must_be_masked', 'sent', ?)", (now - 30,))
     ask = task_row()["ask"]
     assert ask["danger"] == "secret_read" and ask["summary"].startswith("cat ~/.ssh/id_rsa")
-    assert answer("risk1", "y") == (400, {"error": "confirmDanger"}) and len(picked) == 1
-    assert answer("risk1", "y", confirm="허용")[0] == 200 and picked[-1] == ("risk1", "y")
-    assert answer("risk1", "n")[0] == 200  # 거부는 확인 없이
+    assert answer("risk1", "y")[0] == 200 and picked[-1] == ("risk1", "y")
+    assert answer("risk1", "n", confirm="허용")[0] == 200  # 예전 화면이 보내던 confirm 은 받기만 함
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'risk1'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
                      "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
     ask = task_row()["ask"]
-    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1"}
+    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1",
+                   "screen": "/api/sessions/web-sid/screen", "keys": "/api/sessions/web-sid/keys"}
     assert "어느 쪽?" in task_row()["reason"]
     picked.clear()
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
     assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
     assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
 
@@ -1201,7 +1201,7 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     assert row["ask"]["token"] == "rec1" and row["ask"]["summary"].startswith("git push") and "note" not in row["ask"]
     assert "git push" in row["reason"]
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
                                  payload={"token": "rec1", "answer": "y"})
     assert status == 200 and picked == [("rec1", "y")]
@@ -1220,14 +1220,16 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at) "
                      "VALUES ('rec2', 'tab-sid', 'choice', 'AskUserQuestion', '어느 쪽?', '[\"A\", \"B\"]', 'recorded', ?)", (now - 5,))
     ask = task_row()["ask"]
-    assert ask == {"kind": "choice", "tool": "AskUserQuestion", "summary": "어느 쪽?", "options": ["A", "B"], "note": "tab"}
+    assert ask == {"kind": "choice", "tool": "AskUserQuestion", "summary": "어느 쪽?", "options": ["A", "B"], "note": "tab",
+                   "screen": "/api/sessions/tab-sid/screen", "keys": "/api/sessions/tab-sid/keys"}
 
     # 기록이 없으면 (원격 해소 꺼짐 등) 무엇인지 몰라도 어디서 답하는지
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'rec2'")
         conn.execute("UPDATE session_wait SET reason = 'permission' WHERE session_id = 'tab-sid'")
     row = task_row()
-    assert row["ask"] == {"kind": "permission", "tool": "", "summary": "", "options": [], "note": "tab"}
+    assert row["ask"] == {"kind": "permission", "tool": "", "summary": "", "options": [], "note": "tab",
+                          "screen": "/api/sessions/tab-sid/screen", "keys": "/api/sessions/tab-sid/keys"}
     assert "Answer in the tab" in row["reason"]
 
 
@@ -1298,7 +1300,7 @@ def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seed
     assert any(row["id"] == "lone-sid" and row["cells"][4].startswith("No task") for row in sessions)
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api("/api/sessions/lone-sid/answer", method="POST", same_origin=True,
                                  payload={"token": "lone1", "answer": "y"})
     if "token" not in lone["ask"]:  # 보기 전용 화면: 답할 token 을 주지 않고 쓰기도 막음
@@ -1345,7 +1347,7 @@ def test_web_tab_prompt_token_only_when_the_screen_check_can_tell_it_apart(brows
     assert ask()["token"] == "bash2" and "note" not in ask()
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append(row["token"]) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append(row["token"]) or "✅ 허용함", None))
 
     def answer(token):
         status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
@@ -1356,3 +1358,92 @@ def test_web_tab_prompt_token_only_when_the_screen_check_can_tell_it_apart(brows
         assert answer(token) == (409, {"error": "conflict"})
     assert picked == []
     assert answer("bash2")[0] == 200 and picked == ["bash2"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browser_api, seeded, monkeypatch):
+    """기록 없는 창도 웹에서: 탭 화면을 그대로(비밀값 가림) 보여 주고, 키는 넣기 직전 화면 해시가 같을 때만."""
+    from stoner import adapters, remote, tabscreen
+
+    conn, _ = seeded
+    term = adapters.Term("cmux", "surface:9")
+    screen = ["Do you want to proceed?\n❯ 1. Yes\n  2. No   \n  token=abc_credential_that_must_be_masked\n"]
+    sent = []
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: term if sid == "web-sid" else None)
+    monkeypatch.setattr(remote, "_screen", lambda t, lines=40: screen[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *args: sent.append(args) or True)
+
+    status, _, raw = browser_api("/api/sessions/web-sid/screen")
+    view = json.loads(raw)
+    assert status == 200 and "1. Yes" in view["screen"] and view["terminal"] == "cmux"
+    assert b"abc_credential_that_must_be_masked" not in raw
+    assert view["hash"] == tabscreen.fingerprint(screen[0]) == tabscreen.fingerprint(screen[0].replace("No   ", "No"))
+    assert browser_api("/api/sessions/nobody/screen")[0] == 404
+
+    def press(**payload):
+        status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload=payload)
+        return status, json.loads(raw)
+
+    # 넣기 직전 화면이 바뀌었으면 넣지 않고 새 화면을 돌려줌
+    old = view["hash"]
+    screen[0] = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No\n"
+    status, result = press(hash=old, key="1")
+    assert status == 200 and result["sent"] is False and result["error"] == "screenChanged" and sent == []
+    assert result["hash"] == tabscreen.fingerprint(screen[0]) and "don't ask again" in result["screen"]
+    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force, 글은 넣고 Enter
+    assert press(hash=result["hash"], key="1")[1]["sent"] is True
+    assert press(hash=result["hash"], key="esc")[1]["sent"] is True
+    assert press(hash=result["hash"], key="text", text="다른 방법으로")[1]["sent"] is True
+    assert sent == [("send", "--force", "--surface", "surface:9", "1"),
+                    ("send-key", "--force", "--surface", "surface:9", "escape"),
+                    ("send", "--force", "--surface", "surface:9", "다른 방법으로"),
+                    ("send-key", "--force", "--surface", "surface:9", "enter")]
+    # 모르는 키·모양이 틀린 해시는 거절
+    assert press(hash=result["hash"], key="ctrl+c")[0] == 400
+    assert press(hash="xyz", key="1")[0] == 400
+    assert press(hash=result["hash"], key="1", text="x")[0] == 400
+    # 기록·알림: 그 세션에 결과 event
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = 'web_screen_key'").fetchone()[0] == 3
+    notices = conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'web-sid' "
+                           "AND kind = 'event'").fetchall()
+    assert len(notices) == 3 and "web tab screen" in notices[0][0]
+
+
+@pytest.mark.parametrize("browser_api", [False], indirect=True)
+def test_web_tab_screen_needs_write_mode(browser_api, seeded):
+    assert browser_api("/api/sessions/web-sid/screen")[0] == 405
+
+
+def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
+    """remote._answer 가 창을 닫는 결과(허용·만료·화면에 없음 등)마다 그 세션과 dispatcher 에 event."""
+    from stoner import adapters, remote
+
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        for sid in ("worker", "disp"):
+            conn.execute("INSERT INTO agent_session(session_id, agent, pid, started_at, last_seen_at, title) "
+                         "VALUES (?, 'claude', ?, ?, ?, ?)", (sid, os.getpid(), now, now, sid))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('a1', 'worker', 'permission', 'Bash', 'make test', 'sent', ?)", (now,))
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
+    monkeypatch.setattr(remote, "_moved_on", lambda conn, row: False)
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "Do you want to proceed?\n make test\n❯ 1. Yes")
+    monkeypatch.setattr(remote, "press", lambda term, kind, choice: True)
+    with conn:
+        row = remote._rows(conn, "token = 'a1'")[0]
+        assert remote._answer(conn, row, "y", now, source="web")[0] == remote.t("✅ 허용함")
+    got = conn.execute("SELECT to_value, body FROM message WHERE sender = 'stoner' AND kind = 'event' "
+                       "ORDER BY to_value").fetchall()
+    assert [to for to, _ in got] == ["disp", "worker"]
+    assert all("make test" in body and "→" in body for _, body in got)
+    # dispatcher 가 답한 것은 dispatcher 에게 되돌려 알리지 않음
+    with conn:
+        conn.execute("DELETE FROM message")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('a2', 'worker', 'permission', 'Bash', 'make lint', 'sent', ?)", (now - 10_000,))
+        row = remote._rows(conn, "token = 'a2'")[0]
+        remote._answer(conn, row, "n", now, source="dispatcher")  # 만료로 닫혀도 결과를 알림
+    assert [r[0] for r in conn.execute("SELECT to_value FROM message WHERE sender = 'stoner'")] == ["worker"]
+    conn.close()

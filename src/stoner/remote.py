@@ -1709,8 +1709,9 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
     return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
 
-def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
-    """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함)."""
+def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -> tuple[str, str | None]:
+    """확인한 버튼·dispatcher 가 넘긴 보기 답을 화면에 넣음 (만료·다음으로 넘어감·화면 확인 포함).
+    source: 누가 답했는지 (channel·web·dispatcher). 창을 닫는 결과마다 그 세션·dispatcher 에 알림 (answered.announce)."""
     token = row["token"]
 
     def close(state: str, text: str) -> tuple[str, str]:
@@ -1719,6 +1720,9 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
                             (state, now, choice, token, expected)).rowcount:
             return t("이미 처리됐거나 만료됨"), None
         _ledger(conn, now, token)
+        from stoner import answered
+        answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
+                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
         return text, f"{row.get('sent_text') or ''}\n\n{text}".strip()
 
     if _away_deferred(row):  # 이미 보낸 예전 버튼: hook 은 기다리지 않음 → 만료 전후 모두 답을 남기지 않음
@@ -1748,7 +1752,7 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
     # 화면으로 못 고르면 첫 후보로 아래 화면 확인을 거쳐 이유(창 없음·명령 다름)를 알림
     surface = _surface(conn, row["session_id"], row) or _surface(conn, row["session_id"])
     if not surface:
-        return t("세션 터미널을 모름"), None
+        return _unanswered(conn, row, choice, source, t("세션 터미널을 모름"), now), None
     if row.get("screen_hash"):  # dispatcher 가 올린 Codex 확인창: 같은 탭·같은 본문 해시일 때만 키 (escalate)
         return _answer_escalated(conn, row, choice, surface, close)
     if row["kind"] == "choice" and not (choice.isdigit() and 1 <= int(choice) <= len(options)):
@@ -1777,10 +1781,27 @@ def _answer(conn, row: dict, choice: str, now: float) -> tuple[str, str | None]:
         if durable_choice and delivered is False:
             with conn:
                 conn.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ? AND state = 'sending'", (token,))
-        return t("키 입력 실패"), None
+        return _unanswered(conn, row, choice, source, t("키 입력 실패"), now), None
     if row["kind"] == "permission":
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
     return close("done", t("✅ 보냄: {label}", label=options[int(choice) - 1]))
+
+
+def _unanswered(conn, row: dict, choice: str, source: str, text: str, now: float) -> str:
+    """창을 닫지 못한 답(터미널 모름·키 입력 실패)도 결과를 알림. 알림 쓰기는 짧은 트랜잭션으로."""
+    from stoner import answered
+    with conn:
+        answered.announce(conn, row["session_id"], source, _answer_label(row, choice), text, now,
+                          what=" ".join(filter(None, (row.get("tool_name"), row.get("command") or row.get("summary")))))
+    return text
+
+
+def _answer_label(row: dict, choice: str) -> str:
+    """알림에 쓸 답 이름: 권한은 허용·거부, 보기는 그 보기 글."""
+    if row["kind"] == "permission":
+        return t("허용") if choice == "y" else t("거부")
+    options = json.loads(row["options"]) if row.get("options") else []
+    return options[int(choice) - 1] if choice.isdigit() and 1 <= int(choice) <= len(options) else choice
 
 
 def question_for(conn, thread_ref: str, reply_to_ext: str | None):
@@ -2114,7 +2135,7 @@ def answer_forwarded(conn, token: str, answer: str, ref: str, now: float) -> str
     selected = [(number, label) for number, label in labels if said and said in (number, f"{number}번", label)]
     if len(selected) != 1 or choice not in selected[0]:
         raise ValueError(t("보기 답은 --ref 메시지에 적힌 하나의 보기 번호 또는 이름과 같아야 함"))
-    return _answer(conn, row, selected[0][0], now)[0]
+    return _answer(conn, row, selected[0][0], now, source="dispatcher")[0]
 
 
 def answer_main(token: str, answer: str, ref: str) -> None:
