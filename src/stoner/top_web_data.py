@@ -23,6 +23,8 @@ t = i18n.translator({
     "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
+    "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
+    "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
 })
 
@@ -193,21 +195,59 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
-def _open_ask(conn, session_id):
+def _ask_fields(kind, tool, summary, options, danger, command):
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+           "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
+    if danger:
+        ask["danger"] = _text(danger)
+    return ask
+
+
+def _open_ask(conn, session_id, now=None):
     """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있으면 token 을 붙임.
     권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
-    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인."""
+    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인.
+    채널로 안 보낸 확인창(_tab_ask)도 무엇을 기다리는지와 웹에서 못 답하는 이유(note)를 보임."""
     found = conn.execute(
         "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
         "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
     ).fetchone()
     if not found:
-        return None
-    token, kind, tool, summary, options, danger, command = found
-    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
-           "options": [_text(str(option)) for option in (json.loads(options) if options else [])], "token": token}
-    if danger:
-        ask["danger"] = _text(danger)
+        return _tab_ask(conn, session_id, datetime.now().timestamp() if now is None else now)
+    return {**_ask_fields(*found[1:]), "token": found[0]}
+
+
+def _tab_ask(conn, session_id, now):
+    """채널로 보내지 않은 확인창 (열린 권한·보기 대기). Claude 확인창은 PermissionRequest 때 remote_ask 에 recorded 로
+    남고 Notification 이 채널 세션일 때만 queued→sent 로 넘어감 → 컴퓨터에서 연 탭의 창은 recorded 에 머묾.
+    권한은 웹에서도 같은 _answer(화면에 같은 창이 보일 때만 키 입력) 로 답할 수 있어 token 을 붙임.
+    보기 고르기는 _answer 가 보낸(sent) 질문만 받아서 내용만 보이고 탭에서 답하게 함 (note=tab).
+    Codex 확인창은 remote_ask 에 내용이 남지 않고 화면 키로만 답함 (note=codex)."""
+    from stoner import remote
+    wait = conn.execute(
+        "SELECT w.reason, w.since, w.tool_use_id, s.agent FROM session_wait w "
+        "LEFT JOIN agent_session s ON s.session_id = w.session_id WHERE w.session_id = ? AND w.cleared_at IS NULL",
+        (session_id,),
+    ).fetchone()
+    if not wait or wait[0] not in ("permission", "question"):
+        return None  # 턴 끝 질문(ask-text·ask-reply)은 할 일 회신 보기·메시지로 답함
+    reason, since, tool_key, agent = wait
+    blank = {"kind": "permission" if reason == "permission" else "choice", "tool": "", "summary": "", "options": []}
+    if agent == "codex":
+        return {**blank, "tool": "Codex", "note": "codex"}
+    rows = remote._rows(
+        conn, "session_id = ? AND state = 'recorded' AND mode IS NULL AND kind IN ('permission', 'choice') "
+        "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
+    # 보기 질문의 _moved_on 은 채널 원문까지 읽음 (웹 연결은 못 읽게 막혀 있음) → 이 대기 뒤 기록인지만 봄
+    if not rows or rows[0]["kind"] == "permission" and remote._moved_on(conn, rows[0]):
+        return {**blank, "note": "tab"}
+    row = rows[0]
+    ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+    if row["kind"] == "permission" and now - row["created_at"] <= remote.ttl(conn):
+        ask["token"] = row["token"]
+    else:
+        ask["note"] = "tab"
     return ask
 
 
@@ -235,11 +275,14 @@ def _task_row(conn, r, now, jira_base, writable):
     if r.shown_state == "waiting-session":
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
-    if task.owner and (ask := _open_ask(conn, task.owner)):
-        row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지
-        row["reason"] = _text(" · ".join(filter(None, (row["reason"], ask["summary"][:100]))))
-        if not writable:
-            ask.pop("token", None)
+    ask = _open_ask(conn, task.owner, now) if task.owner else None
+    if not ask and r.shown_state == "waiting-user":
+        # 확인창이 아니라 회신 질문·손으로 둔 대기: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
+        choices = r.choices or {}
+        ask = {"kind": "reply", "tool": "", "summary": "", "note": "reply",
+               "options": [_text(option["label"]) for option in choices.get("options", [])]}
+    if ask:
+        _attach_ask(row, ask, writable)
     if writable:
         row["edit"] = {"version": r.tags}
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
@@ -253,12 +296,57 @@ def _task_row(conn, r, now, jira_base, writable):
     return row
 
 
+ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기"}
+
+
+def _attach_ask(row, ask, writable):
+    row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지 (내용이 없으면 어디서 답하는지)
+    said = ask["summary"][:100]
+    note = ask.get("note")
+    # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
+    if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
+        said = t(ASK_NOTES[note])
+    row["reason"] = _text(" · ".join(filter(None, (row["reason"], said))))
+    if not writable:
+        ask.pop("token", None)
+
+
+def _taskless_waits(conn, now, writable):
+    """열린 할 일이 없는 살아 있는 세션의 확인창 (권한·보기 대기). 할 일 목록에서 빠지면 어디에도 '내 답 필요' 로
+    안 보여서 따로 줄을 만듦. 웹 답은 /api/sessions/<id>/answer (ask.path)."""
+    found = []
+    for sid, title, since, reason, agent, pid in conn.execute(
+        "SELECT s.session_id, s.title, w.since, w.reason, s.agent, s.pid FROM session_wait w "
+        "JOIN agent_session s ON s.session_id = w.session_id WHERE w.cleared_at IS NULL "
+        "AND w.reason IN ('permission', 'question') AND s.ended_at IS NULL AND s.continued_in IS NULL "
+        "ORDER BY w.since DESC LIMIT 30",
+    ):
+        if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
+            continue
+        if tasks.has_open_for_session(conn, sid):
+            continue
+        name = title or sid[:8]
+        status = tasks.t(tasks.LABELS["waiting-user"])
+        wait = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
+                       when=tasks._dur(now - (since or now)))
+        row = _row(f"session:{sid}", [status, "", name, name, report.ago(since or now, now)], tone="warn",
+                   facts=[(t("시각"), _when(since or now))], links=[("sessions", sid, name)])
+        row.update(state="waiting-user", references=[], quiet=False,
+                   reason=_text(" · ".join((t("할 일 없음"), wait, t("필요 없으면 탭 닫기")))))
+        ask = _open_ask(conn, sid, now)
+        if ask:
+            ask["path"] = f"/api/sessions/{sid}/answer"
+            _attach_ask(row, ask, writable)
+        found.append(row)
+    return found
+
+
 def _tasks(conn, now, _root, *, writable=False):
     opened, recent = tasks.board(conn, now, include_reply=False)
     jira_base = (os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")).rstrip("/")
-    return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막")], [
-        _task_row(conn, row, now, jira_base, writable) for row in (opened + recent)[:100]
-    ]
+    return [top.t(s) for s in ("상태", "번호", "제목", "맡은 세션", "마지막")], (
+        _taskless_waits(conn, now, writable) + [_task_row(conn, row, now, jira_base, writable) for row in (opened + recent)[:100]]
+    )
 
 
 def _related_urls(urls, keys, jira_base):
@@ -288,6 +376,8 @@ def _session_now(conn, sid, now):
         reason, since = wait
         detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
                          when=tasks._dur(now - (since or now)))
+        if not open_tasks and reason in ("permission", "question"):  # 할 일 목록에 안 보이는 확인창
+            detail = f"{t('할 일 없음')} · {detail}"
         return detail, "warn", open_tasks
     lane = lanes.view_state(conn, sid, now)
     label, tone = {lanes.RUNNING: ("진행 중", "ok"), lanes.IDLE: ("유휴", ""), lanes.DONE: ("턴 끝남", "")}.get(lane, ("", ""))

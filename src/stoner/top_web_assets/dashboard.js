@@ -18,7 +18,8 @@ const labels = {
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
-    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림"},
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림", reply: "회신 기다림"},
+    askNotes: {tab: "탭 확인창 대기 — 웹으로 보내지 않은 창이라 컴퓨터(그 탭)에서 답해야 함", codex: "Codex 확인창 — 웹·채널로 답할 수 없음, Codex 탭에서 답해 주세요", reply: "사용자 답 대기 — 메시지로 답해 주세요"},
     askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
     askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
@@ -74,7 +75,8 @@ const labels = {
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
-    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer"},
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer", reply: "Waiting for a reply"},
+    askNotes: {tab: "Prompt waiting in its tab — it was not sent here, answer at the computer", codex: "Codex prompt — cannot be answered from the web or a channel, answer in the Codex tab", reply: "Waiting for your reply — answer with a message"},
     askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
     askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
@@ -1231,11 +1233,13 @@ const askPanels = new Map();
 
 function askPanel(row) {
   const {ask} = row;
-  const key = `${row.id}:${ask.token || ask.summary}`;
+  const key = `${row.id}:${ask.token || ask.summary}:${ask.note || ""}:${ask.options.join("\n")}`;
   if (askPanels.has(key)) return askPanels.get(key);
   const box = node("section");
   box.className = "task-ask";
-  box.append(node("strong", words().askKinds[ask.kind] || ask.kind), node("p", ask.tool ? `${ask.tool} · ${ask.summary}` : ask.summary));
+  box.append(node("strong", words().askKinds[ask.kind] || ask.kind));
+  const said = [ask.tool, ask.summary].filter(Boolean).join(" · ");
+  if (said) box.append(node("p", said));
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
@@ -1243,7 +1247,7 @@ function askPanel(row) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/answer`,
+      const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
         {token: ask.token, answer, ...(confirm ? {confirm} : {})},
         crypto.randomUUID());
       status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
@@ -1256,7 +1260,32 @@ function askPanel(row) {
     }
     controls().forEach(el => { el.disabled = false; });
   }
-  if (!writable || !ask.token) {
+  if (ask.note) {
+    // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
+    box.append(node("p", words().askNotes[ask.note] || ask.note));
+    const reply = ask.kind === "reply" && writable && row.message?.to ? row.message : null;
+    ask.options.forEach((label, index) => {
+      if (!reply) {
+        box.append(node("p", `${index + 1}. ${label}`));
+        return;
+      }
+      const button = node("button", `${index + 1}. ${label}`);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        controls().forEach(el => { el.disabled = true; });
+        status.textContent = words().saving;
+        try {
+          const {ok, result} = await postWrite("/api/messages",
+            {to: reply.to, replyTo: reply.replyTo, subject: "", body: label}, crypto.randomUUID());
+          status.textContent = ok ? words().sent : words()[result.error] || words().saveFailed;
+        } catch {
+          status.textContent = words().offline;
+        }
+        controls().forEach(el => { el.disabled = false; });
+      });
+      box.append(button);
+    });
+  } else if (!writable || !ask.token) {
     box.append(node("p", words().askElsewhere));
   } else if (ask.kind === "permission") {
     // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
