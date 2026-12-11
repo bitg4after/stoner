@@ -140,3 +140,35 @@ DENY find . -exec gh api -X POST r \;
 DENY find . -name '*.txt' -exec sh -c 'cat {}' \;
 ALLOW find . -name '*.pyc' -exec rm {} +
 ALLOW find . -name '*.py' -exec grep -l foo {} \;
+# 3차 재리뷰: 인터프리터 코드 안 파일·프로세스, 표준 입력 코드, osascript·awk, gh 차단 목록
+DENY python3 -c "open('~/.claude/settings.json','w').write('{}')"
+DENY python3 -c "open('.git/hooks/pre-commit','w').write('x')"
+DENY python3 -c "open('.git/config','a').write('[alias]')"
+DENY python3 -c "import shutil; shutil.rmtree('/Users/x/other')"
+DENY python3 -c "import os; os.remove('../x')"
+DENY node -e "require('fs').writeFileSync('../x','y')"
+DENY perl -e 'unlink "../x"'
+DENY python3 -c "import os,sys; os.system(sys.argv[1])" 'git push origin main'
+DENY python3 - <<'PY'
+DENY python3 <<< 'import os; os.system("gh pr merge 1")'
+DENY echo 'import os' | python3
+DENY node < evil.js
+DENY osascript -e 'do shell script "gh pr merge 1"'
+DENY awk 'BEGIN{system("gh pr merge 1")}'
+DENY awk '{print > "/Users/x/a"}' f
+DENY awk 'BEGIN{"gh pr merge 1" | getline}'
+DENY gh pr close 1 --delete-branch
+DENY gh pr close 1 -d
+DENY gh workflow run deploy.yml
+DENY gh secret set TOKEN -b x
+DENY gh variable set X -b y
+ALLOW python3 -c 'print(1+1)'
+ALLOW python3 -c 'import json,sys; print(json.load(sys.stdin)["a"])' < data.json
+ALLOW python3 script.py < input.json
+ALLOW python3 -m pytest -q
+ALLOW node --version
+ALLOW osascript -e 'display notification "done"'
+ALLOW awk '{print $1}' f
+ALLOW awk -F, '$2 > 3 {print $1}' f
+ALLOW gh pr close 1
+ALLOW gh workflow list

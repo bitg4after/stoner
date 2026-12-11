@@ -36,6 +36,8 @@ t = i18n.translator({
     "git 설정 파일 바꾸기": "redirect the git config file",
     "gh 별칭·확장·설정": "gh alias, extension or config",
     "인터프리터 코드를 판정 못 함": "could not judge interpreter code",
+    "인터프리터 코드가 파일·프로세스를 다룸": "interpreter code touches files or processes",
+    "표준 입력·heredoc 으로 받는 인터프리터 코드": "interpreter code from stdin or a heredoc",
 })
 
 PROTECTED_BRANCHES = frozenset({"main", "master"})
@@ -74,7 +76,8 @@ _GH_VALUE_OPTS = frozenset({
     "--preview", "-B", "--base", "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-r", "--reviewer",
     "--json", "-L", "--limit", "--state", "-A", "--author", "-S", "--search"})
 _WRITE_HINT = re.compile(guard._SHELL_WRITE.pattern + r"|\bgit\b|\bgh\b|\bdd\b|\bfind\b")
-_GH_BLOCK = (("pr", "merge"), ("release", "create"), ("release", "delete"), ("release", "edit"), ("release", "upload"),
+_GH_BLOCK = (("workflow", "run"), ("workflow", "enable"), ("workflow", "disable"), ("secret", "set"),
+             ("secret", "delete"), ("secret", "remove"), ("variable", "set"), ("variable", "delete"), ("pr", "merge"), ("release", "create"), ("release", "delete"), ("release", "edit"), ("release", "upload"),
              ("repo", "delete"), ("repo", "archive"), ("repo", "rename"), ("repo", "edit"))
 
 
@@ -445,6 +448,57 @@ def _git_config_reason(rest: list[str], lit: list[bool], quo: list[bool], assign
     return None
 
 
+# 코드를 표준 입력으로도 받는 인터프리터 (guard._CODE_OPTS 밖: osascript·lua …은 -e 만 봄)
+_STDIN_CODE = re.compile(r"(?:python|pypy)[\d.]*|node|nodejs|bun|deno|ruby|perl|php|osascript|lua|luajit|Rscript|tclsh"
+                         r"|swift|expect|irb|jshell")
+_AWK = re.compile(r"[gnm]?awk")
+# awk 프로그램이 명령을 실행하거나 파일에 씀: system()·"cmd" | getline·print > "f"·print | "cmd"
+_AWK_EXEC = re.compile(r"\bsystem\s*\(|\|\s*getline|\b(?:print|printf)\b[^;}]*?(?:\||>)")
+_VERSION_FLAGS = frozenset({"-V", "--version", "-v", "-h", "--help", "-VV"})
+
+
+def _interpreter_reason(c, name: str, args: list[str]) -> str | None:
+    """표준 입력·heredoc·here-string 으로 받는 인터프리터 코드(python3 - <<EOF·echo … | node), osascript 의
+    do shell script, 명령을 실행·쓰는 awk 프로그램 (#230 3차 재리뷰). -c·-e 한 줄 코드는 _bash_reason 이 봄."""
+    if _AWK.fullmatch(name):
+        pairs, _ = _opts(args, "fvF", frozenset({"--file", "--assign", "--field-separator"}))
+        program = next((a for a in _positional(args, frozenset({"-f", "-v", "-F", "--file", "--assign",
+                                                               "--field-separator"}))), "")
+        if not any(k in ("-f", "--file") for k, _ in pairs) and _AWK_EXEC.search(program):
+            return f"{t('인터프리터 코드가 파일·프로세스를 다룸')}: {name} {program[:60]}"
+        return None
+    if not _STDIN_CODE.fullmatch(name):
+        return None
+    if name == "osascript":
+        codes = [v for k, v in _opts(args, "el", frozenset())[0] if k == "-e"]
+        if any(re.search(r"do\s+shell\s+script|run\s+script", code, re.I) for code in codes):
+            return f"{t('인터프리터 코드가 파일·프로세스를 다룸')}: osascript do shell script"
+        if codes:
+            return None
+    # 스크립트·한 줄 코드가 없으면 코드가 표준 입력(heredoc·here-string·파이프)에서 옴. 있으면 표준 입력은 데이터
+    if set(args) and set(args) <= _VERSION_FLAGS:
+        return None
+    base = re.sub(r"[\d.]+$", "", name)
+    code_short, value_short, _, code_long = guard._CODE_OPTS.get(base, ("e", "", "", ()))
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "-":
+            break  # 표준 입력에서 코드
+        if a in code_long or a.startswith("--") and a.partition("=")[0] in code_long:
+            return None  # -e·--eval 한 줄 코드는 _bash_reason 이 판정
+        if a.startswith("-") and len(a) > 1:
+            letters = a[1:] if not a.startswith("--") else ""
+            if any(ch in code_short for ch in letters) or (base in ("python", "pypy") and "m" in letters):
+                return None  # 한 줄 코드(-c)·모듈 실행(-m)
+            if letters and letters[-1] in value_short and len(letters) == 1:
+                k += 1
+            k += 1
+            continue
+        return None  # 스크립트 파일 (써 두고 실행하는 것은 원리상 못 봄 — docs/security 한계)
+    return f"{t('표준 입력·heredoc 으로 받는 인터프리터 코드')}: {name}"
+
+
 def _command_reason(c, cwd: str | None, work_dirs, session_id, depth: int = 0) -> tuple[str | None, str | None]:
     """단순 명령 하나(shellscan.Command)의 (거부 이유, 바뀐 cwd)."""
     unknown = t("명령을 해석하지 못해 쓰기 대상을 확인 못 함")
@@ -487,6 +541,8 @@ def _command_reason(c, cwd: str | None, work_dirs, session_id, depth: int = 0) -
     # xargs gh api …: 인자가 표준 입력에서 옴. 셸·인터프리터면 표준 입력 글이 코드에 들어감 (xargs -I{} sh -c '… {}')
     if stdin_args and (name in _INSPECTED or shellscan._EXEC.fullmatch(name)):
         return f"{unknown}: xargs {name}", cwd
+    if r := _interpreter_reason(c, name, args):
+        return r, cwd
     if name in ("cd", "pushd"):
         dest = _positional(args)
         return None, str(guard._norm(dest[0], cwd)) if dest else str(guard._home())
@@ -561,7 +617,8 @@ def _command_reason(c, cwd: str | None, work_dirs, session_id, depth: int = 0) -
                 and pos[1] not in ("list", "ls", "search", "browse") \
                 or pos[:2] == ["config", "set"]:
             return f"{t('gh 별칭·확장·설정')}: gh {' '.join(pos[:2])}", cwd
-        if tuple(pos[:2]) in _GH_BLOCK:
+        if tuple(pos[:2]) in _GH_BLOCK or pos[:2] == ["pr", "close"] and (
+                "--delete-branch" in args or any(re.fullmatch(r"-[a-zA-Z]*d[a-zA-Z]*", a) for a in args)):
             return f"{t('merge·릴리스·저장소 변경')}: gh {' '.join(pos[:2])}", cwd
         if pos[:1] == ["api"]:
             return _gh_api_reason(args, pos), cwd
@@ -585,8 +642,10 @@ def _bash_reason(command: str, cwd: str | None, work_dirs, session_id, depth: in
     if codes is None:
         return f"{t('명령을 해석하지 못해 쓰기 대상을 확인 못 함')}: {command.strip()[:80]}"
     for word, lang in codes:
-        if why := guard._code_undecidable(word, lang):
-            return f"{t('인터프리터 코드를 판정 못 함')}: {why}"
+        # 권한 생략 세션: 파일·프로세스를 다루는 코드는 경로가 글자 그대로여도 거부 (#230 3차 재리뷰 — 코드 안 쓰기 대상·
+        # sys.argv 로 받은 명령은 판정 못 함). print·계산·json 처럼 다루지 않는 코드만 통과
+        if word.vars or "$()" in word.value or guard._CODE_ACCESS.search(guard._blank_strings(word.value)):
+            return f"{t('인터프리터 코드가 파일·프로세스를 다룸')}: {lang}"
     literals = list(dict.fromkeys(x for word, _ in codes for x in guard._code_strings(word.value)))
     if (nested or literals) and depth >= guard.MAX_SHELL_DEPTH:
         return f"{t('명령을 해석하지 못해 쓰기 대상을 확인 못 함')}: {command.strip()[:80]}"
