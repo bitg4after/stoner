@@ -77,6 +77,10 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 
 handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`stoner ack`)·그 세션의 답(`reply_to`)·상태 변경이 없으면 메시지마다 한 번 알린다. 0 이면 끔.
 
+## 자기 자신에게 간 메시지 (#233)
+
+보낸 세션 자신의 주소로 간 깨울 메시지(`handoff`·`reply`·`priority=wake`)는 자기 메시지라 전달하지 않으므로 위 '대상'에서 빠지고 배달 0건으로 남는다. 이런 메시지는 메시지마다 한 번(`kind=self-addressed`) 보낸 세션과 dispatcher 에 알린다. dispatcher 가 없거나 보낸 쪽이 dispatcher 면 채널로 알린다. (`send --reply` 는 자기 메시지에 답하면 원 메시지의 받는 곳으로 보내고, 그 받는 곳도 자기 자신이면 거절하므로 새로 생기지는 않음 — 다른 경로·옛 버전으로 생긴 것을 잡는 안전망)
+
 ## 설정
 
 | 키 | 기본 | 뜻 |
@@ -91,7 +95,7 @@ handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`
 
 ```sql
 CREATE TABLE watchdog (
-    kind TEXT NOT NULL,   -- wake: ref=세션 / stall: ref=메시지
+    kind TEXT NOT NULL,   -- wake: ref=세션 / stall·self-addressed: ref=메시지
     ref TEXT NOT NULL,
     since REAL NOT NULL,  -- 가장 오래된 메시지 시각 (stall: 전달 시각)
     attempts INTEGER NOT NULL DEFAULT 0,
