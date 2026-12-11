@@ -1,4 +1,4 @@
-"""Generate and archive weekly HTML reports without blocking the dashboard."""
+"""Generate and archive weekly reports and work receipts as HTML without blocking the dashboard."""
 import base64
 import hashlib
 import os
@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import Future
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from stoner import digest, features, i18n, incident, memo, palettes, store, top_web_data, worklog
@@ -20,6 +20,10 @@ SCRIPT_HASH = base64.b64encode(hashlib.sha256(digest.WORK_JS.encode()).digest())
 DOCUMENT_CSP = (f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}'; style-src 'unsafe-inline'; "
                 "img-src data:; base-uri 'none'; form-action 'none'")
 REPORT_ID = r"weekly-[0-9]{4}-[0-9]{2}-[0-9]{2}-[A-Za-z0-9_-]{16}"
+RECEIPT_ID = r"receipt-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}-[0-9]{2}-[0-9]{2}-[A-Za-z0-9_-]{16}"
+# The receipt is a fixed template without scripts.
+RECEIPT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+RECEIPT_MAX_DAYS = 366
 
 
 def _redact(value):
@@ -32,20 +36,27 @@ def _redact(value):
     return value
 
 
+def _open_report(conn, summarize):
+    """Check that reports can run and pick the summary command: (language, command)."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+        raise Rejected(503, "schema")
+    if not features.is_enabled(conn, "report"):
+        raise Rejected(403, "reportDisabled")
+    language = top_web_data.language(conn)
+    with i18n.using_language(language):
+        try:
+            command = worklog.summarizer(conn, read_only=True) if summarize else None
+        except SystemExit:
+            raise Rejected(400, "reportSummaryUnapproved") from None
+    if summarize and not command:
+        raise Rejected(400, "reportNoSummaryCommand")
+    return language, command
+
+
 def _build(summarize):
     with closing(store.connect_readonly(timeout=0.4)) as conn:
-        if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
-            raise Rejected(503, "schema")
-        if not features.is_enabled(conn, "report"):
-            raise Rejected(403, "reportDisabled")
-        language = top_web_data.language(conn)
+        language, command = _open_report(conn, summarize)
         with i18n.using_language(language):
-            try:
-                command = worklog.summarizer(conn, read_only=True) if summarize else None
-            except SystemExit:
-                raise Rejected(400, "reportSummaryUnapproved") from None
-            if summarize and not command:
-                raise Rejected(400, "reportNoSummaryCommand")
             now = time.time()
             start, end, label = digest.period("weekly", date.fromtimestamp(now), False)
             data = worklog.build(conn, "weekly", start, end, label, now, read_only=True)
@@ -75,14 +86,60 @@ def _build(summarize):
         return label, document, warning
 
 
-class WeeklyReport:
+def receipt_options(payload):
+    """Check a receipt request: (first day or None, last day or None, summarize, short prompts).
+    No dates means the last 30 days; otherwise both days, at most RECEIPT_MAX_DAYS apart."""
+    if (not isinstance(payload, dict) or not {"summarize", "shortPrompts"} <= payload.keys() <= {
+            "summarize", "shortPrompts", "from", "to"}
+            or type(payload["summarize"]) is not bool or type(payload["shortPrompts"]) is not bool):
+        raise ValueError
+    days = [payload.get("from"), payload.get("to")]
+    if days == [None, None]:
+        return None, None, payload["summarize"], payload["shortPrompts"]
+    if not all(isinstance(day, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) for day in days):
+        raise ValueError
+    first, last = (date.fromisoformat(day) for day in days)
+    if first > last or last - first >= timedelta(days=RECEIPT_MAX_DAYS):
+        raise Rejected(400, "receiptPeriod")
+    return first, last, payload["summarize"], payload["shortPrompts"]
+
+
+def _build_receipt(first, last, summarize, short_prompts):
+    from stoner import receipt
+    with closing(store.connect_readonly(timeout=0.4)) as conn:
+        language, command = _open_report(conn, summarize)
+    with i18n.using_language(language):
+        first, last = receipt.period(first, last, None, date.today())
+        data, summarized = receipt.collect(first, last, command, short_prompts=short_prompts)
+        document = receipt.render_html(_redact(data)).replace(
+            "<head>", f'<head><meta http-equiv="Content-Security-Policy" content="{RECEIPT_CSP}">'
+            '<meta name="referrer" content="no-referrer">', 1,
+        )
+        return f"{first.isoformat()}-{last.isoformat()}", document, "reportSummaryFailed" if summarized is False else None
+
+
+class _Reports:
+    """One background job at a time; finished HTML files stay in directory as history."""
+    kind = ""
+    pattern = ""
+    sort_field = ""
+
     def __init__(self, directory: Path):
         self.directory = directory
         self.future = None
 
-    def _publish(self, summarize):
-        period, document, warning = _build(summarize)
-        report_id = f"weekly-{period[:10]}-{secrets.token_urlsafe(12)}"
+    def _options(self, payload):
+        raise NotImplementedError
+
+    def _build(self, *options):
+        raise NotImplementedError
+
+    def _entry(self, path):
+        raise NotImplementedError
+
+    def _publish(self, options):
+        period, document, warning = self._build(*options)
+        report_id = f"{self.kind}-{period}-{secrets.token_urlsafe(12)}"
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # A report becomes visible in history only after the entire file is saved.
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory, delete=False) as file:
@@ -96,15 +153,14 @@ class WeeklyReport:
         return {"state": "published", "id": report_id, "warning": warning}
 
     def start(self, payload):
-        if not isinstance(payload, dict) or payload.keys() != {"summarize"} or type(payload["summarize"]) is not bool:
-            raise ValueError
+        options = self._options(payload)
         if self.future is not None and not self.future.done():
             raise Rejected(409, "reportBusy")
         self.future = future = Future()
 
         def run():
             try:
-                future.set_result(self._publish(payload["summarize"]))
+                future.set_result(self._publish(options))
             except Exception as exc:
                 future.set_exception(exc)
 
@@ -127,18 +183,51 @@ class WeeklyReport:
 
     def history(self):
         reports = []
-        for path in self.directory.glob("weekly-*.html"):
-            if not re.fullmatch(REPORT_ID, path.stem) or path.is_symlink():
+        for path in self.directory.glob(f"{self.kind}-*.html"):
+            if not re.fullmatch(self.pattern, path.stem) or path.is_symlink():
                 continue
             try:
                 if path.is_file():
-                    reports.append({"id": path.stem, "week": path.stem[7:17], "publishedAt": path.stat().st_mtime})
+                    reports.append(self._entry(path))
             except FileNotFoundError:
                 continue
-        return sorted(reports, key=lambda report: (report["week"], report["publishedAt"]), reverse=True)
+        return sorted(reports, key=lambda report: (report[self.sort_field], report["publishedAt"]), reverse=True)
 
     def document(self, report_id):
         path = self.directory / f"{report_id}.html"
         if path.is_symlink():
             raise FileNotFoundError
         return path.read_bytes()
+
+
+class WeeklyReport(_Reports):
+    kind = "weekly"
+    pattern = REPORT_ID
+    sort_field = "week"
+
+    def _options(self, payload):
+        if not isinstance(payload, dict) or payload.keys() != {"summarize"} or type(payload["summarize"]) is not bool:
+            raise ValueError
+        return (payload["summarize"],)
+
+    def _build(self, summarize):
+        period, document, warning = _build(summarize)
+        return period[:10], document, warning
+
+    def _entry(self, path):
+        return {"id": path.stem, "week": path.stem[7:17], "publishedAt": path.stat().st_mtime}
+
+
+class ReceiptReport(_Reports):
+    kind = "receipt"
+    pattern = RECEIPT_ID
+    sort_field = "end"
+
+    def _options(self, payload):
+        return receipt_options(payload)
+
+    def _build(self, first, last, summarize, short_prompts):
+        return _build_receipt(first, last, summarize, short_prompts)
+
+    def _entry(self, path):
+        return {"id": path.stem, "start": path.stem[8:18], "end": path.stem[19:29], "publishedAt": path.stat().st_mtime}

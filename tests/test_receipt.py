@@ -80,6 +80,45 @@ def test_shareable_short_prompts_filter_secrets_and_addresses():
     assert not any(receipt.shareable(x) for x in bad)
 
 
+@pytest.mark.parametrize("text", [
+    "hunter2!", "Qwer!234", "pw abc123", "token=abc12", "sk_live_x", "김민수한테 보내", "John 한테 줘", "비번 알려줘",
+    "my password", "a1b2", "key: v",
+])
+def test_shareable_drops_secret_and_name_shapes(text):
+    # 리뷰 ①: 5번 이상 써도 짧은 비밀값·사람 이름 꼴은 영수증에 찍히면 안 됨
+    assert not receipt.shareable(text)
+    rows = [p(text, at(3, 10, 0, i * 3)) for i in range(9)]
+    assert receipt.short_top(rows) == []
+
+
+def test_short_prompts_and_user_are_off_by_default():
+    rows = [p("응", at(3, 11, i)) for i in range(6)]
+    d = receipt.build(rows, date(2026, 11, 1), date(2026, 11, 30))
+    assert d["short_top"] == [] and d["user"] is None
+    page = receipt.render_html(d)
+    assert ">응<" not in page and "손님" not in page and "Customer" not in page
+    shown = receipt.build(rows, date(2026, 11, 1), date(2026, 11, 30), short_prompts=True, show_user=True)
+    assert shown["short_top"] == [{"text": "응", "count": 6}] and shown["user"]
+    assert ">응<" in receipt.render_html(shown)
+
+
+def test_summarize_masks_credentials_before_the_summarizer(monkeypatch):
+    rows = [p("배포해 줘 token=ghp_abcdefghijklmnopqrstuvwxyz0123456789 그리고 확인", at(3, 10))]
+    d = receipt.build(rows, date(2026, 11, 1), date(2026, 11, 10))
+    seen = {}
+
+    def ask(prompt, command, timeout):
+        seen["prompt"] = prompt
+        return None
+
+    from stoner import worklog
+    monkeypatch.setattr(worklog, "_ask", ask)
+    receipt.summarize(d, rows, {"_pr_titles": ["dp: Bearer abcdefghijklmnopqrstuvwxyz012345"]}, "fake")
+    assert "배포해 줘" in seen["prompt"]
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in seen["prompt"]
+    assert "abcdefghijklmnopqrstuvwxyz012345" not in seen["prompt"]
+
+
 def test_short_top_needs_five_uses_and_keeps_top_five():
     rows = []
     for i, (text, n) in enumerate([("응", 9), ("푸시해", 7), ("ㅇㅇ", 6), ("커밋해", 5), ("머지해", 5), ("확인", 5),
@@ -137,6 +176,8 @@ def test_period_defaults():
     assert receipt.period(None, date(2026, 12, 4), 7, today) == (date(2026, 11, 28), date(2026, 12, 4))
     with pytest.raises(SystemExit):
         receipt.period(date(2026, 12, 5), date(2026, 12, 4), None, today)
+    with pytest.raises(SystemExit):  # --from·--to·--days 셋 다
+        receipt.period(date(2026, 12, 1), date(2026, 12, 4), 7, today)
 
 
 # ---- 대화 기록·DB 읽기 ----
@@ -220,7 +261,7 @@ def test_summarize_sends_prompts_but_output_has_only_the_interpretation(monkeypa
 
 def test_html_is_self_contained_and_hides_prompt_text():
     rows = [p("아주 사적인 긴 프롬프트 내용", at(3, 10, i)) for i in range(3)] + [p("응", at(3, 11, i)) for i in range(5)]
-    page = receipt.render_html(receipt.build(rows, date(2026, 11, 1), date(2026, 11, 30)))
+    page = receipt.render_html(receipt.build(rows, date(2026, 11, 1), date(2026, 11, 30), short_prompts=True))
     assert page.startswith("<!doctype html>") and "<script" not in page
     assert "http://" not in page and "https://" not in page and "@import" not in page
     assert "아주 사적인" not in page and ">응<" in page
@@ -245,8 +286,9 @@ def test_cli_receipt_json_and_html(home, capsys, monkeypatch):
 def test_cli_receipt_open_saves_to_report_folder(home, monkeypatch):
     opened = []
     monkeypatch.setattr(receipt.subprocess, "run", lambda cmd, **kw: opened.append(cmd))
-    receipt.run(None, date(2026, 11, 10), 10, "text", None, open_=True)
+    _data, saved = receipt.run(None, date(2026, 11, 10), 10, "text", None, open_=True)
     path = store.data_dir() / "reports" / "receipt-2026-11-01-2026-11-10.html"
+    assert saved == path
     assert path.read_text().startswith("<!doctype html>") and opened[-1][-1] == str(path)
 
 

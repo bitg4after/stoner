@@ -8,13 +8,17 @@
 - PR·티켓은 stoner DB(pull_request·work_unit·event_log). 최신 PR 상태가 필요하면 먼저 stoner sync
 - 해석(집중한 일·어려웠던 일·배운 것·한 줄 평)은 --summarize 일 때만 설정한 summarizer 가 고정 JSON 으로 채움.
   프롬프트 원문은 summarizer 입력으로만 쓰고 결과·화면에는 인용하지 않음
-- 화면에 나오는 원문은 '자주 쓴 짧은 프롬프트' 상위 5개뿐이고, 그것도 URL·토큰·긴 숫자 같은 것은 거름
+- 화면에 나오는 원문은 '자주 쓴 짧은 프롬프트' 상위 5개뿐이고 기본은 꺼짐 (--short-prompts 로 켬). 켜도 비밀값 가림
+  (userrun.redact_output)에 걸리는 글·주소·경로·토큰·영문과 숫자가 섞인 낱말·기호 낀 낱말·비밀번호 같은 낱말·사람 이름 꼴은 뺌
+- --summarize 때 summarizer 에 넘기는 프롬프트·제목은 reminders.mask 로 자격 증명 모양을 가린 뒤 넘김
+- OS 사용자명은 기본으로 찍지 않음 (--show-user 로 켬)
 - 결과는 로컬 파일(~/.stoner/data/reports)·stdout 으로만 냄. 외부 전송 없음
 - HTML 은 외부 폰트·스크립트 없이 한 파일. 고정 템플릿이라 에이전트가 다시 꾸미지 않음"""
 import getpass
 import glob
 import html
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -23,6 +27,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -50,11 +55,14 @@ _EN = {
     "감사합니다": "thank you", "수고했어요": "well done",
     "로컬 대화 기록·stoner DB 기준 집계. 프롬프트 원문은 담지 않음":
         "counted from local transcripts and the stoner DB. No prompt text is included",
+    "로컬 대화 기록·stoner DB 기준 집계. 자주 쓴 짧은 프롬프트 말고는 원문을 담지 않음":
+        "counted from local transcripts and the stoner DB. No prompt text beyond the frequent short prompts",
     "주문·반품·적립 내역은 summarizer 가 프롬프트를 읽고 요약한 것": "orders, returns and points were summarised by the summarizer",
     "이 기간 프롬프트 없음": "no prompts in this period",
     "압축된 Codex 기록 {n}개는 못 읽음 (zstd 명령이 없음)": "could not read {n} compressed Codex logs (no zstd command)",
-    "summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)":
-        "no summarizer → stoner config set summarizer '<command>' (e.g. claude -p)",
+    "요약할 AI 명령을 못 찾음 (claude·codex 없음) → stoner config set summarizer '<명령>'":
+        "no AI command found for the summary (no claude or codex) → stoner config set summarizer '<command>'",
+    "--from·--to·--days 는 둘까지만 줄 수 있음": "give at most two of --from, --to and --days",
     "요약 실패 → 요약 없이 냄": "summary failed → receipt without it", "저장: {path}": "saved: {path}",
     "기간이 거꾸로임: {a} > {b}": "period is reversed: {a} > {b}",
     "영수증은 html·json·md 만 냄": "the receipt supports html, json and md only",
@@ -80,6 +88,13 @@ AUTO_PREFIXES = (
 _UNSAFE = re.compile(
     r"https?://|www\.|://|[\w.-]+@[\w-]+\.|/|\\|sk-|ghp_|gho_|ghs_|github_pat_|xox[a-z]?-|eyJ|AKIA|"
     r"[A-Za-z0-9_\-]{16,}|\d{4,}", re.I)
+# 짧은 프롬프트에서 빼는 것: 비밀번호·토큰을 가리키는 낱말, 기호 낀 낱말, 사람 이름 꼴 (한국 성씨 + 이름 + 한테·에게·님·씨,
+# 대문자로 시작하는 영문 낱말). 넓게 걸러서 일반 지시가 빠지기도 하지만 켜는 옵션이라 그쪽이 안전함
+_SECRET_WORD = re.compile(r"\b(?:pw|pwd|pass\w*|token\w*|secret\w*|key\w*|auth\w*|otp|pin|login)\b|비번|비밀번호|암호|토큰|인증", re.I)
+_SYMBOL = re.compile(r"[_=:;$#%^&*|<>{}\[\]`~+@]")
+_SURNAMES = "김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진나지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉경사부"
+_KO_NAME = re.compile(rf"[{_SURNAMES}][가-힣]{{1,2}}(?:한테|에게|께|님|씨|이랑|이가|이한테|이네)")
+_EN_NAME = re.compile(r"\b[A-Z][a-z]{2,}\b")
 _CORRECTION = re.compile(r"^\s*(아니(?!면)|no\b|nope\b)", re.I)
 _WHY = re.compile(r"왜|\bwhy\b", re.I)
 _HANGUL = re.compile(r"[가-힣]")
@@ -149,7 +164,9 @@ def clean(prompts) -> list[Prompt]:
 
 
 def period(start: date | None, end: date | None, days: int | None, today: date) -> tuple[date, date]:
-    """(첫날, 마지막 날) 둘 다 포함. 기본은 오늘까지 최근 30일."""
+    """(첫날, 마지막 날) 둘 다 포함. 기본은 오늘까지 최근 30일. 셋을 다 주면 어긋날 수 있어 막음."""
+    if start and end and days:
+        raise SystemExit(t("--from·--to·--days 는 둘까지만 줄 수 있음"))
     end = end or (start + timedelta(days=days - 1) if start and days else today)
     start = start or end - timedelta(days=(days or DEFAULT_DAYS) - 1)
     if start > end:
@@ -250,7 +267,9 @@ def load_work(conn: sqlite3.Connection, start: date, end: date) -> dict:
     tickets = set()
     for repo, created, merged_at, title, ticket in conn.execute(
             "SELECT p.repo, COALESCE(p.created_at, p.first_seen_at), p.merged_at, p.title, w.ticket_key "
-            "FROM pull_request p LEFT JOIN work_unit w ON w.id = p.work_unit_id"):
+            "FROM pull_request p LEFT JOIN work_unit w ON w.id = p.work_unit_id "
+            "WHERE (COALESCE(p.created_at, p.first_seen_at) >= ? AND COALESCE(p.created_at, p.first_seen_at) < ?) "
+            "OR (p.merged_at >= ? AND p.merged_at < ?)", (a, b, a, b)):
         hit = False
         if a <= created < b:
             opened[repo] += 1
@@ -320,9 +339,20 @@ def max_concurrent(prompts: list[Prompt], bucket: int = CONCURRENT_BUCKET) -> tu
     return len(cells[k]), k * bucket
 
 
+def _mixed(word: str) -> bool:
+    return any(c.isascii() and c.isalpha() for c in word) and any(c.isdigit() for c in word)
+
+
 def shareable(text: str) -> bool:
-    """화면에 그대로 찍어도 되는 짧은 글인지 (주소·경로·토큰·긴 숫자·여러 줄 아님)."""
-    return bool(text) and len(text) <= SHORT and "\n" not in text and not _UNSAFE.search(text)
+    """화면에 그대로 찍어도 되는 짧은 글인지. 모양으로만 거르므로 넓게 뺌: 주소·경로·토큰·긴 숫자·여러 줄,
+    비밀값 가림에 걸리는 글, 영문과 숫자가 섞인 낱말(hunter2!), 기호 낀 낱말(token=x, sk_live_x), 비밀번호 같은 낱말(pw),
+    사람 이름 꼴(김민수한테, John)."""
+    from stoner import reminders
+    if not text or len(text) > SHORT or "\n" in text or _UNSAFE.search(text):
+        return False
+    if reminders.mask(text) != text or any(_mixed(w) for w in text.split()):
+        return False
+    return not (_SYMBOL.search(text) or _SECRET_WORD.search(text) or _KO_NAME.search(text) or _EN_NAME.search(text))
 
 
 def short_top(prompts: list[Prompt], limit: int = TOP_SHORT, minimum: int = MIN_SHORT) -> list[tuple[str, int]]:
@@ -332,8 +362,10 @@ def short_top(prompts: list[Prompt], limit: int = TOP_SHORT, minimum: int = MIN_
             if n >= minimum and shareable(k)][:limit]
 
 
-def build(prompts: list[Prompt], start: date, end: date, work: dict | None = None, now: float | None = None) -> dict:
-    """영수증 숫자. prompts 는 clean() 을 거친 것. 원문은 short_top 에 든 것 외에는 담지 않음."""
+def build(prompts: list[Prompt], start: date, end: date, work: dict | None = None, now: float | None = None,
+          short_prompts: bool = False, show_user: bool = False) -> dict:
+    """영수증 숫자. prompts 는 clean() 을 거친 것. 원문은 short_prompts 일 때 short_top 에 든 것 외에는 담지 않음.
+    show_user: OS 사용자명을 찍음 (공유용이라 기본은 뺌)."""
     work = work or {}
     local = [(p, datetime.fromtimestamp(p.ts)) for p in prompts]
     ndays = (end - start).days + 1
@@ -361,7 +393,7 @@ def build(prompts: list[Prompt], start: date, end: date, work: dict | None = Non
     return {
         "start": start.isoformat(), "end": end.isoformat(),
         "issued": datetime.fromtimestamp(now or time.time()).strftime("%Y-%m-%d"),
-        "user": getpass.getuser(),
+        "user": getpass.getuser() if show_user else None,
         "prompts": total, "by_agent": {"claude": by_agent.get("claude", 0), "codex": by_agent.get("codex", 0)},
         "sessions": len(by_session), "sessions_recorded": work.get("sessions_recorded"),
         "days": ndays, "worked_days": worked, "per_worked_day": round(total / worked) if worked else 0,
@@ -379,7 +411,7 @@ def build(prompts: list[Prompt], start: date, end: date, work: dict | None = Non
         "korean_share": pct(sum(1 for p in prompts if _HANGUL.search(p.text))),
         "per_session": round(total / len(by_session), 1) if by_session else 0,
         "longest_session": max(by_session.values(), default=0),
-        "short_top": [{"text": k, "count": n} for k, n in short_top(prompts)],
+        "short_top": [{"text": k, "count": n} for k, n in short_top(prompts)] if short_prompts else [],
         "corrections": {"count": corrections, "share": pct(corrections)},
         "why": sum(1 for p in prompts if _WHY.search(p.text)),
         "prs_opened": work.get("prs_opened") or {}, "prs_merged": work.get("prs_merged") or {},
@@ -412,8 +444,9 @@ ONE_LIMIT = 300  # 프롬프트 하나에서 넘기는 글자 수
 
 
 def _sample(prompts: list[Prompt], budget: int = TEXT_BUDGET) -> list[str]:
-    """너무 짧은 글은 빼고, 넘치면 기간 전체에서 고르게 뽑음."""
-    lines = [f"{datetime.fromtimestamp(p.ts):%m-%d %H:%M} {re.sub(r'\s+', ' ', p.text.strip())[:ONE_LIMIT]}"
+    """너무 짧은 글은 빼고, 자격 증명 모양을 가리고, 넘치면 기간 전체에서 고르게 뽑음."""
+    from stoner import reminders
+    lines = [f"{datetime.fromtimestamp(p.ts):%m-%d %H:%M} {reminders.mask(re.sub(r'\s+', ' ', p.text.strip()))[:ONE_LIMIT]}"
              for p in prompts if len(p.text.strip()) > 6]
     size = sum(len(x) + 1 for x in lines)
     if size <= budget:
@@ -444,9 +477,9 @@ def interpret(result: dict | None) -> dict | None:
 
 
 def summarize(data: dict, prompts: list[Prompt], work: dict, command: str, timeout: int = 600) -> bool:
-    from stoner import worklog
-    payload = {"prompts": _sample(prompts), "pull_requests": work.get("_pr_titles", [])[:200],
-               "tickets": work.get("_ticket_titles", [])[:100]}
+    from stoner import reminders, worklog
+    payload = {"prompts": _sample(prompts), "pull_requests": [reminders.mask(x) for x in work.get("_pr_titles", [])[:200]],
+               "tickets": [reminders.mask(x) for x in work.get("_ticket_titles", [])[:100]]}
     prompt = PROMPT.format(start=data["start"], end=data["end"], style=STYLE.get(i18n.lang(), STYLE["en"]),
                            data=json.dumps(payload, ensure_ascii=False, indent=0))
     found = interpret(worklog._ask(prompt, command, timeout))
@@ -590,8 +623,9 @@ def render_html(data: dict) -> str:
     names = DAYS.get(lang, DAYS["en"])
     s = data.get("summary") or {}
     b = []
+    customer = f'<div class="sub">{e(t("손님 {user}", user=data["user"]))}</div>' if data.get("user") else ""
     b.append(f'<div class="ctr"><div class="sub">STONER · CLAUDE CODE + CODEX</div><h1>{e(t("작업 영수증"))}</h1>'
-             f'<div class="sub">{e(t("손님 {user}", user=data["user"]))}</div></div><hr class="hr">')
+             f'{customer}</div><hr class="hr">')
     b.append(_row(t("기록 기간"), f"{data['start']} – {data['end']}") + _row(t("발행"), data["issued"]) + '<hr class="hr">')
     b.append(_row(t("보낸 프롬프트"), t("{n}개", n=_n(data["prompts"])), "row big"))
     b.append(_row("Claude", t("{n}개", n=_n(data["by_agent"]["claude"])), "row ind"))
@@ -674,7 +708,8 @@ def render_html(data: dict) -> str:
         b.append(f'<p class="ctr" style="margin:4px 0">{e(s["oneliner"])}</p>')
     b.append(_barcode(int(data["end"].replace("-", ""))))
     b.append(f'<p class="ctr sub" style="margin:4px 0 0">{data["start"]} – {data["end"]} · {e(t("감사합니다"))}</p>')
-    note = t("로컬 대화 기록·stoner DB 기준 집계. 프롬프트 원문은 담지 않음")
+    note = t("로컬 대화 기록·stoner DB 기준 집계. 프롬프트 원문은 담지 않음") if not data["short_top"] else t(
+        "로컬 대화 기록·stoner DB 기준 집계. 자주 쓴 짧은 프롬프트 말고는 원문을 담지 않음")
     if s:
         note += ". " + t("주문·반품·적립 내역은 summarizer 가 프롬프트를 읽고 요약한 것")
     b.append(f'<p class="note ctr">{e(note)}</p>')
@@ -691,8 +726,46 @@ def render_json(data: dict) -> str:
 RENDER = {"html": render_html, "json": render_json, "md": render_markdown}
 
 
+def _connect() -> sqlite3.Connection | None:
+    """stoner DB 를 읽기 전용으로 (없으면 None: PR·티켓 없이 프롬프트만 셈)."""
+    return store.connect_readonly(timeout=3) if store.db_path().exists() else None
+
+
+def summary_command() -> str:
+    """요약 명령. 설정이 없으면 worklog.summarizer 가 기본 AI 명령(dispatcher 엔진)을 고름. 그것도 없으면 멈춤."""
+    from stoner import worklog
+    conn = _connect()
+    if conn is None:
+        from stoner import ingress
+        command = os.environ.get("STONER_SUMMARIZER") or next(
+            (v for k, v in ingress.AI_COMMANDS.items() if shutil.which(k)), "")
+    else:
+        with closing(conn):
+            command = worklog.summarizer(conn, read_only=True)
+    if not command:
+        raise SystemExit(t("요약할 AI 명령을 못 찾음 (claude·codex 없음) → stoner config set summarizer '<명령>'"))
+    return command
+
+
+def collect(first: date, last: date, command: str | None = None, short_prompts: bool = False,
+            show_user: bool = False) -> tuple[dict, bool | None]:
+    """영수증 데이터와 요약 결과 (요약 안 함: None, 성공: True, 실패: False)."""
+    conn = _connect()
+    if conn is None:
+        work = {}
+    else:
+        with closing(conn):
+            work = load_work(conn, first, last)
+    prompts = load_prompts(first, last)
+    data = build(prompts, first, last, work, short_prompts=short_prompts, show_user=show_user)
+    summarized = summarize(data, prompts, work, command) if command and prompts else None
+    return data, summarized
+
+
 def run(start: date | None, end: date | None, days: int | None, fmt: str, out: str | None, summarize_: bool = False,
-        open_: bool = False, today: date | None = None) -> dict:
+        open_: bool = False, today: date | None = None, short_prompts: bool = False,
+        show_user: bool = False) -> tuple[dict, Path | None]:
+    """영수증을 만들어 out 에 저장하거나 stdout 으로 냄. (데이터, 저장한 경로) 를 돌려줌."""
     if open_:
         fmt = "html"
         out = out or str(store.data_dir() / "reports" / "receipt-{start}-{end}.html")
@@ -701,30 +774,19 @@ def run(start: date | None, end: date | None, days: int | None, fmt: str, out: s
     if fmt not in RENDER:
         raise SystemExit(t("영수증은 html·json·md 만 냄"))
     first, last = period(start, end, days, today or date.today())
-    command = None
-    conn = store.connect()
-    try:
-        if summarize_:
-            from stoner import worklog
-            command = worklog.summarizer(conn)
-            if not command:
-                raise SystemExit(t("summarizer 없음 → stoner config set summarizer '<명령>' (예: claude -p)"))
-        work = load_work(conn, first, last)
-    finally:
-        conn.close()
-    prompts = load_prompts(first, last)
-    data = build(prompts, first, last, work)
-    if command and prompts and not summarize(data, prompts, work, command):
+    command = summary_command() if summarize_ else None
+    data, summarized = collect(first, last, command, short_prompts, show_user)
+    if summarized is False:
         print(t("요약 실패 → 요약 없이 냄"), file=sys.stderr)
     text = RENDER[fmt](data)
-    if out:
-        path = Path(out.format(start=first.isoformat(), end=last.isoformat(), date=last.isoformat(),
-                               kind="receipt")).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        print(t("저장: {path}", path=path))
-        if open_:
-            subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(path)], capture_output=True)
-    else:
+    if not out:
         print(text, end="")
-    return data
+        return data, None
+    path = Path(out.format(start=first.isoformat(), end=last.isoformat(), date=last.isoformat(),
+                           kind="receipt")).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(t("저장: {path}", path=path))
+    if open_:
+        subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", str(path)], capture_output=True)
+    return data, path

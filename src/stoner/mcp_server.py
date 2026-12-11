@@ -249,10 +249,11 @@ def call(name: str, args: dict) -> str:
                 from stoner import receipt
                 day = lambda k: date.fromisoformat(args[k]) if args.get(k) else None  # noqa: E731
                 out = str(store.data_dir() / "reports" / "receipt-{start}-{end}.html")
-                with contextlib.redirect_stdout(io.StringIO()) as printed:
-                    data = receipt.run(day("from"), day("to"), args.get("days"), "html", out,
-                                       bool(args.get("summarize")), bool(args.get("open")))
-                path = next((line.split(": ", 1)[1] for line in printed.getvalue().splitlines() if ": /" in line), "")
+                with contextlib.redirect_stdout(io.StringIO()):  # stdout 은 MCP 통신선이라 막음
+                    data, path = receipt.run(day("from"), day("to"), args.get("days"), "html", out,
+                                             bool(args.get("summarize")), bool(args.get("open")),
+                                             short_prompts=bool(args.get("short_prompts")),
+                                             show_user=bool(args.get("show_user")))
                 return t("mcp.report_html", path=path) + "\n\n" + receipt.render_markdown(data)
             out = str(store.data_dir() / "reports" / f"{kind}-{{date}}.html")
             with contextlib.redirect_stdout(io.StringIO()) as printed:  # stdout 은 MCP 통신선이라 막음

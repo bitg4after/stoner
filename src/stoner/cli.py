@@ -320,6 +320,10 @@ _EN = {
     "receipt: 기간 일수 (--to 대신)": "receipt: number of days (instead of --to)",
     "receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)": "receipt takes no --slack, --date or --prev (use --from, --to, --days)",
     "--from·--to·--days 는 receipt 에서만 씀": "--from, --to and --days are for receipt only",
+    "receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)":
+        "receipt: show frequent short prompts (off by default; secret- and name-like text is filtered, but this prints prompt text)",
+    "receipt: OS 사용자명 표시 (기본 꺼짐)": "receipt: show the OS username (off by default)",
+    "--short-prompts·--show-user 는 receipt 에서만 씀": "--short-prompts and --show-user are for receipt only",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
     "소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)":
@@ -1711,6 +1715,9 @@ def _main() -> None:
     rep.add_argument("--from", dest="from_", help=t("receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)"))
     rep.add_argument("--to", help=t("receipt: 마지막 날 YYYY-MM-DD (기본 오늘)"))
     rep.add_argument("--days", type=int, help=t("receipt: 기간 일수 (--to 대신)"))
+    rep.add_argument("--short-prompts", action="store_true",
+                     help=t("receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)"))
+    rep.add_argument("--show-user", action="store_true", help=t("receipt: OS 사용자명 표시 (기본 꺼짐)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
@@ -2037,12 +2044,14 @@ def _main() -> None:
             raise SystemExit(t("receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)"))
         receipt.run(date.fromisoformat(args.from_) if args.from_ else None,
                     date.fromisoformat(args.to) if args.to else None, args.days, args.format, args.out,
-                    args.summarize, args.open_)
+                    args.summarize, args.open_, short_prompts=args.short_prompts, show_user=args.show_user)
     elif args.command == "report":
         from datetime import date
         from stoner import digest
         if args.from_ or args.to or args.days:
             raise SystemExit(t("--from·--to·--days 는 receipt 에서만 씀"))
+        if args.short_prompts or args.show_user:
+            raise SystemExit(t("--short-prompts·--show-user 는 receipt 에서만 씀"))
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
     elif args.command == "approval":

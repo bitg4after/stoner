@@ -29,6 +29,9 @@ t = i18n.translator({
 ASSETS = Path(__file__).with_name("top_web_assets")
 LOOPBACK = "127.0.0.1"
 CLEAN_POSTS = ("/api/clean/start", "/api/clean/apply")
+# 리포트 경로 → 서버의 발행 작업 (주간 리포트·작업 영수증)
+REPORT_PUBLISH = {"/api/report/weekly/publish": "weekly_report", "/api/report/receipt/publish": "receipt_report"}
+REPORT_LISTS = {"/api/report/weekly": "weekly_report", "/api/report/receipt": "receipt_report"}
 INSTANCE = "/api/dashboard-instance"
 
 
@@ -213,8 +216,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == INSTANCE:
             self._instance(stop=True)
             return
-        weekly_publish = self.path == "/api/report/weekly/publish"
-        if not weekly_publish and not server.dashboard.writable:
+        # 리포트 발행은 DB 에 쓰지 않아 읽기 전용 대시보드에서도 받음
+        report_publish = REPORT_PUBLISH.get(self.path)
+        if not report_publish and not server.dashboard.writable:
             self._json(405, {"error": "readonly"})
             return
         if self.headers.get_content_type() != "application/json":
@@ -243,8 +247,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, result)
                 return
             payload = json.loads(body)
-            if weekly_publish:
-                result = server.weekly_report.start(payload)
+            if report_publish:
+                result = getattr(server, report_publish).start(payload)
             elif self.path in CLEAN_POSTS:  # 정리(AI): 미리보기 시작·고른 것 적용 (쓰기 모드만)
                 result = top_clean.web(self.path, payload, server.dashboard.root)
             else:
@@ -300,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in server.assets:
             self._send(200, *server.assets[url.path])
             return
-        if re.fullmatch(rf"/reports/({top_web_report.REPORT_ID})", url.path):
+        if re.fullmatch(rf"/reports/({top_web_report.REPORT_ID}|{top_web_report.RECEIPT_ID})", url.path):
             self._send(200, "text/html; charset=utf-8", b'''<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>stoner report</title><script src="/weekly-viewer.js" defer></script></head>
@@ -310,10 +314,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         view = url.path.removeprefix("/api/")
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
-        weekly = url.path == "/api/report/weekly"
+        reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
-        document = re.fullmatch(rf"/api/report/weekly/({top_web_report.REPORT_ID})\.html", url.path)
-        if not (linked or weekly or clean or document or url.path == "/api/recipients"
+        document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
+                    or re.fullmatch(rf"/api/report/(receipt)/({top_web_report.RECEIPT_ID})\.html", url.path))
+        if not (linked or reports or clean or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
@@ -323,12 +328,14 @@ class Handler(BaseHTTPRequestHandler):
         if clean:
             self._json(200, top_clean.web_state())
             return
-        if weekly or document:
+        if reports or document:
             try:
-                if weekly:
-                    self._json(200, {"job": server.weekly_report.status(), "reports": server.weekly_report.history()})
+                if reports:
+                    jobs = getattr(server, reports)
+                    self._json(200, {"job": jobs.status(), "reports": jobs.history()})
                 else:
-                    self._send(200, "text/plain; charset=utf-8", server.weekly_report.document(document[1]))
+                    jobs = getattr(server, f"{document[1]}_report")
+                    self._send(200, "text/plain; charset=utf-8", jobs.document(document[2]))
             except FileNotFoundError:
                 self._json(404, {"error": "reportMissing"})
             except OSError:
@@ -384,6 +391,7 @@ class Server(HTTPServer):
         self.saved_writes = {}
         self.managed = self.stopping = False
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
+        self.receipt_report = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"

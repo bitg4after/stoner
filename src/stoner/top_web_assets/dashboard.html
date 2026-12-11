@@ -71,18 +71,43 @@
           <div id="links"></div>
         </aside>
       </div>
-      <section id="weekly-controls" aria-labelledby="weekly-title" hidden>
-        <h2 id="weekly-title"></h2>
-        <div class="weekly-options">
-          <label><input id="weekly-summary" type="checkbox"><span id="weekly-summary-label"></span></label>
-          <button id="weekly-publish" type="button"></button>
-        </div>
-      </section>
+      <div class="report-cards">
+        <section id="weekly-controls" aria-labelledby="weekly-title" hidden>
+          <h2 id="weekly-title"></h2>
+          <div class="weekly-options">
+            <label><input id="weekly-summary" type="checkbox"><span id="weekly-summary-label"></span></label>
+            <button id="weekly-publish" type="button"></button>
+          </div>
+        </section>
+        <section id="receipt-controls" aria-labelledby="receipt-title" hidden>
+          <h2 id="receipt-title"></h2>
+          <fieldset class="weekly-options">
+            <legend id="receipt-period-label"></legend>
+            <label><input id="receipt-recent" type="radio" name="receipt-period" checked><span id="receipt-recent-label"></span></label>
+            <label><input id="receipt-custom" type="radio" name="receipt-period"><span id="receipt-custom-label"></span></label>
+            <span id="receipt-dates" hidden>
+              <input id="receipt-from" type="date"> – <input id="receipt-to" type="date">
+            </span>
+          </fieldset>
+          <div class="weekly-options">
+            <label><input id="receipt-summary" type="checkbox"><span id="receipt-summary-label"></span></label>
+            <label><input id="receipt-short" type="checkbox"><span id="receipt-short-label"></span></label>
+            <button id="receipt-publish" type="button"></button>
+          </div>
+          <p id="receipt-status" role="status" hidden></p>
+          <a id="receipt-result" hidden></a>
+        </section>
+      </div>
       <section id="report" aria-labelledby="heading" hidden></section>
       <section id="weekly-history" aria-labelledby="weekly-history-title" hidden>
         <h2 id="weekly-history-title"></h2>
         <p id="weekly-empty"></p>
         <ul id="weekly-entries"></ul>
+      </section>
+      <section id="receipt-history" aria-labelledby="receipt-history-title" hidden>
+        <h2 id="receipt-history-title"></h2>
+        <p id="receipt-empty"></p>
+        <ul id="receipt-entries"></ul>
       </section>
     </main>
   </div>

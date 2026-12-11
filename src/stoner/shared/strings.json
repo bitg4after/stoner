@@ -92,6 +92,14 @@
     "ko": "사용자 브라우저로 열기",
     "en": "open in the user's browser"
   },
+  "mcp.report_short_prompts": {
+    "ko": "receipt 에 자주 쓴 짧은 프롬프트 원문 표시 (기본 꺼짐. 비밀값·이름 꼴은 거름). 사용자가 원할 때만",
+    "en": "show frequent short prompt text on the receipt (off by default; secret- and name-like text is filtered). Only when the user asks"
+  },
+  "mcp.report_show_user": {
+    "ko": "receipt 에 OS 사용자명 표시 (기본 꺼짐)",
+    "en": "show the OS username on the receipt (off by default)"
+  },
   "mcp.memo": {
     "ko": "메모 남기기 (나중에 할 일·기억할 것). 사용자가 '메모해 둬'·'기억해 둬' 라고 하면 사용. ticket 을 안 주면 지금 worktree 의 티켓에 붙음",
     "en": "leave a memo (something to do or remember later). Use when the user says 'note this' or 'remember this'. Without ticket it attaches to the current worktree's ticket"
