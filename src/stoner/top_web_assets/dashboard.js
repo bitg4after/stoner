@@ -10,13 +10,14 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
+    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`,
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
-    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송",
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -62,13 +63,14 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
+    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`,
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
-    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message",
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -330,7 +332,7 @@ function renderRows(state, preserveSelect = true) {
   }
   const detailFocused = ui.detail.contains(control);
   if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
-  ui.rows.replaceChildren(...rows.map(row => {
+  const built = rows.map(row => {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
@@ -395,13 +397,51 @@ function renderRows(state, preserveSelect = true) {
       tr.append(td);
     });
     return tr;
-  }));
+  });
+  ui.rows.replaceChildren(...(active === "settings" ? settingSections(state, rows, built) : built));
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
   placeDetail();
   if (detailFocused) control.focus({preventScroll: true});
   else if (focused) focusRow(focused);
+}
+
+// 설정: 핵심 설정(section 없음)은 위에 늘 보이고, 나머지는 주제 머리줄을 눌러 펼침. 검색 중이면 모두 펼침
+const openSections = new Set();
+
+function settingSections(state, rows, built) {
+  const searching = Boolean(state.search.trim());
+  const out = [];
+  let current = null;
+  rows.forEach((row, index) => {
+    const section = row.section || "";
+    const open = searching || openSections.has(section);
+    if (section && section !== current) {
+      current = section;
+      const members = rows.filter(item => item.section === section);
+      const tr = node("tr");
+      tr.className = "setting-section";
+      const th = node("th");
+      th.colSpan = row.cells.length;
+      th.scope = "rowgroup";
+      const button = node("button", `${open ? "▾" : "▸"} ${section}`);
+      button.type = "button";
+      button.setAttribute("aria-expanded", String(open));
+      button.append(node("small", words().sectionCount(members.length, members.filter(item => item.edit).length)));
+      button.addEventListener("click", () => {
+        if (openSections.has(section)) openSections.delete(section);
+        else openSections.add(section);
+        renderRows(state, false);
+        [...ui.rows.querySelectorAll(".setting-section button")].find(el => el.textContent.includes(section))?.focus();
+      });
+      th.append(button);
+      tr.append(th);
+      out.push(tr);
+    }
+    if (!section || open) out.push(built[index]);
+  });
+  return out;
 }
 
 function focusRow(id) {
@@ -551,7 +591,8 @@ function renderDetail() {
     }));
   if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
-  ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
+  const message = task && writable && row.message ? taskMessageButton(row.message) : null;
+  ui.links.replaceChildren(...(relatedView ? [] : internalLinks), ...(message ? [message] : []));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
@@ -1017,11 +1058,20 @@ function recipientPicker(context) {
   };
 }
 
-async function openEditor(view, row, editingState = false) {
+function taskMessageButton({to, replyTo, reason}) {
+  const button = node("button", "✉ " + words().compose + (reason ? " · " + words()[reason] : ""));
+  button.type = "button";
+  button.className = "task-message";
+  button.disabled = !to;
+  if (to) button.addEventListener("click", () => openEditor("messages", {id: to}, false, replyTo));
+  return button;
+}
+
+async function openEditor(view, row, editingState = false, replyTo = null) {
   if (!writable || ui.editor.open) return;
   const send = view === "messages";
   const data = editingState ? row.stateEdit : row?.edit;
-  const context = {view, id: send ? null : row?.id, data, editingState, requestId: crypto.randomUUID()};
+  const context = {view, id: send ? null : row?.id, data, editingState, replyTo, requestId: crypto.randomUUID()};
   editContext = context;
   ui["edit-fields"].replaceChildren();
   ui["edit-error"].hidden = true;
@@ -1158,6 +1208,7 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "messages") {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
+    if (editContext.replyTo) payload.replyTo = editContext.replyTo;
   }
   saving = true;
   ui["save-edit"].disabled = true;

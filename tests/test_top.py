@@ -936,6 +936,34 @@ def test_settings_edit_peer_policy(db, monkeypatch):
     assert item.ref == "page:peer" and item.cells[1][0] == "whitelist 0명만"
 
 
+def test_task_message_key_replies_to_owner(db, monkeypatch):
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(top.adapters, "push", lambda *a: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="sess-1",
+                           body="일", now=now - 300, subject="일")
+        a = top.tasks.add(conn, "맡긴 일", now - 300, owner="sess-1", handoff_id=hid)
+        b = top.tasks.add(conn, "주인 없는 일", now - 200)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 1
+    items = app.sections[1].items
+    app.cursor[1] = next(i for i, it in enumerate(items) if it.kind == "task" and it.ref == str(b))
+    app.handle(ord("m"), 40)
+    assert app.compose is None and "맡은 세션 없음" in app.message
+    app.cursor[1] = next(i for i, it in enumerate(items) if it.kind == "task" and it.ref == str(a))
+    app.handle(ord("m"), 40)
+    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner", "reply_to": hid}
+    app.compose["text"] = "어디까지 됨?"
+    app.send_compose()
+    assert conn.execute("SELECT reply_to, to_value FROM message WHERE body = '어디까지 됨?'").fetchone() == (hid, "sess-1")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 'sess-1'", (now,))
+    app.handle(ord("m"), 40)
+    assert app.compose is None and "끝남" in app.message
+
+
 def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
     conn, _ = db
     now = time.time()

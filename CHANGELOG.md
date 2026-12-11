@@ -22,10 +22,15 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - The web weekly publication history shows one row per week with its latest report; earlier publications of the same week are under **Details**.
 - `stoner changelog [version]` and `stoner changelog --since <version>` print the bundled CHANGELOG in the display language (the Homebrew package now ships it; the Docs tab lists it too). After an upgrade, the first `stoner status`, `doctor`, `who` or `report` in a terminal shows what changed since the previous version, once.
 - Update notices: `stoner top` marks an available update with 🎁, and when a dispatcher is configured the periodic sync tells it once a day so it can pass the news on. Homebrew installs now check the latest release tag too (once a day), so they get the same notice.
+- Message a task's owner from the Tasks tab: **m** in the TUI (row or detail) and a **Send message** button next to the session link on the web. It goes to the owning session as a reply to the task's handoff; when no session owns the task or it ended, the action is off and says why.
 
 ### Changed
 
-- The Stoner configuration page (TUI and web) lists every `stoner config` key by topic with a description. Plain values such as report nudges, tab lanes and watchdog timings can be edited there; shell commands, approval keys, permission-widening keys and secrets stay read-only with the terminal command to use. The first Settings screen now says what each item means. The web Settings tab adds "Edit as JSON" to save several editable keys at once; nothing is saved if any entry is invalid.
+- The Stoner configuration page (TUI and web) lists every `stoner config` key by topic with a description. Plain values such as report nudges, tab lanes and watchdog timings can be edited there; shell commands, approval keys, permission-widening keys and secrets stay read-only with the terminal command to use. The first Settings screen now says what each item means. The web Settings tab adds "Edit as JSON" to save several editable keys at once; nothing is saved if any entry is invalid. On the web, the core settings (display language, report palette, `root`) stay on top and every other topic is a collapsed section to open; a read-only key says why it cannot be changed here (🔒) and how to change it. `root` can be edited (an existing absolute folder).
+
+### Fixed
+
+- A dispatcher stuck at its own risky-action prompt is now detected as a prompt, not as "not responding". The watchdog alerts after `failover_dialog_sec`, auto-denies after `failover_deny_sec`, and if the prompt is still open after the new `failover_dialog_replace_sec` (default 10 min, 0 = off) it replaces the dispatcher without waiting for a button. Before, such a prompt was taken for closed as soon as its notice was posted, so the dispatcher sat for over an hour. The dispatcher's own prompt notices, in the channel and in the approval chat, now say that the dispatcher is stuck and channel requests are waiting.
 
 ## [0.2.5] - 2026-12-10
 
