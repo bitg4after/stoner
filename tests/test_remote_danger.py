@@ -130,3 +130,12 @@ def test_record_permission_uses_executed_text_and_keeps_away_rules():
         assert _record(conn, 'stoner send --to x "rm 해도 되나요"', mode="away") == remote.DANGER_UNSAFE
         assert _record(conn, "ls " + "a" * (remote.SUMMARY_MAX + 10), mode="away") == remote.DANGER_LONG
         assert _record(conn, "git status", mode="away") is None
+
+
+@pytest.mark.parametrize("opt", [" --a", " -C", " -c", " -C x", " --a=b"])
+def test_git_option_prefix_has_no_backtracking_blowup(opt):
+    # hook 경로라 옵션이 많은 명령에서 정규식이 멈추면 권한 알림이 막힘 (옵션 하나를 두 갈래로 읽으면 2^n)
+    import time
+    start = time.monotonic()
+    judge("git" + opt * 30 + " status")
+    assert time.monotonic() - start < 1.0

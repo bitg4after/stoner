@@ -186,7 +186,7 @@ DANGER = [
                        r"\bdrop\s+(table|database|schema)\b|\bdelete\s+from\b|\btruncate\b|-delete\b|\bmkfs|\bdd\s+if=",
                        re.I)),
     # 하위 명령은 낱말 전체만 (merge-base·merge-tree 같은 읽기 명령 제외), git -C <경로>·-c k=v 같은 앞 옵션도 건너뜀
-    ("push·merge", re.compile(r"git(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*\s+"
+    ("push·merge", re.compile(r"git(?:\s+(?:-[Cc]\s+\S+|-{1,2}(?![Cc]\s)\w[\w-]*(?:=\S+)?))*\s+"
                               r"(?:(?:push|merge|rebase|reset|restore)(?![\w-])|checkout\s+--)|"
                               r"gh\s+(pr|repo|release)\s+(merge|delete|close|create)|gh\s+api\b", re.I)),
     ("강제", re.compile(r"--force\b|--force-with-lease|--no-verify|--hard\b", re.I)),
