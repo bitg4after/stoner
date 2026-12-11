@@ -561,11 +561,14 @@ def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = Fal
     file_input = (command_only and not run_all and isinstance(first, Word)
                   and first.value in _HEREDOC_WRITERS and not first.vars)
     parts = []
+    leading = True  # 명령 이름 앞 자리 (do·then·sudo 같은 앞말·변수 대입만 지나옴)
     for i, w in enumerate(s.words):
         if isinstance(w, str):
             parts.append(w)
             continue
         target = i > 0 and isinstance(s.words[i - 1], str)  # > 파일 · < 파일
+        assign = leading and not target and is_assign(w)
+        leading = leading and (target or assign or (w.value in _PREFIX and not w.quoted))
         here_text = file_input and i > 0 and s.words[i - 1] == "<<<"
         if here_text:
             parts[-1] += "''"
@@ -575,6 +578,10 @@ def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = Fal
             parts.append(" ".join(_q(v) for v in w.vars) or "''")
         elif target:  # 연산자에 붙여 씀 (>/dev/null·>&1 을 guard 가 원문처럼 알아보게)
             parts[-1] += _q(w.value)
+        elif assign:
+            # `이름=` 은 따옴표 밖에: 통째로 감싸면('out=$()') 다시 읽을 때 대입이 아니라 이름이 `out=$()` 인 명령이 됨
+            name, _, value = w.value.partition("=")
+            parts.append(f"{name}={_q(value) if value else ''}")
         else:
             parts.append(_q(w.value))
     if run_all or (strict and s.heredocs and _head(s)[0] not in _HEREDOC_WRITERS):
