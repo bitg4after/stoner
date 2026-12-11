@@ -525,6 +525,51 @@ function renderSectionToggle() {
 // 문서: 서버가 바꾼 HTML (글은 모두 escape, 링크는 문서 안·머리글·http(s) 만). 문서 안 링크는 그 문서로, 머리글 링크는 그 자리로
 const docViews = new Map();
 
+// mermaid: 함께 들어 있는 /vendor/mermaid.min.js 를 mermaid 블록이 있는 문서를 처음 열 때만 불러옴 (CDN 안 씀).
+// securityLevel strict, 그리지 못한 블록은 코드 그대로
+let mermaidReady;
+
+function loadMermaid() {
+  mermaidReady ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "/vendor/mermaid.min.js";
+    script.onload = () => {
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      // HTML 글상자(foreignObject)는 잰 크기와 그린 글꼴이 달라 글자가 잘림 → SVG 글자로 그리고 대시보드 글꼴로 맞춤
+      const fontFamily = getComputedStyle(document.body).fontFamily;
+      window.mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "neutral",
+        fontFamily, themeVariables: {fontFamily}, htmlLabels: false, flowchart: {htmlLabels: false}});
+      resolve(window.mermaid);
+    };
+    script.onerror = reject;
+    document.head.append(script);
+  });
+  return mermaidReady;
+}
+
+async function renderMermaid(view) {
+  let mermaid;
+  try {
+    mermaid = await loadMermaid();
+  } catch {
+    return;
+  }
+  let index = 0;
+  for (const block of view.querySelectorAll("pre[data-mermaid]")) {
+    try {
+      // SVG 글자는 <b>·<i> 같은 꾸밈 태그를 글자 그대로 보여 줌 → 그리기 전에 뺌 (<br> 줄바꿈은 mermaid 가 처리)
+      const source = block.textContent.replace(/<\/?(b|i|u|em|strong|small|code)\s*>/gi, "");
+      const {svg} = await mermaid.render(`mermaid-${Date.now()}-${index++}`, source);
+      const figure = node("figure");
+      figure.className = "mermaid-diagram";
+      figure.innerHTML = svg;
+      block.replaceWith(figure);
+    } catch {
+      block.dataset.mermaidFailed = "";  // 코드 블록 그대로 둠
+    }
+  }
+}
+
 function docView(row) {
   const key = `${language}:${row.id}:${row.html.length}`;
   if (docViews.has(key)) return docViews.get(key);
@@ -552,6 +597,7 @@ function docView(row) {
       scroll();
     }
   });
+  if (view.querySelector("pre[data-mermaid]")) renderMermaid(view);
   docViews.set(key, view);
   return view;
 }
