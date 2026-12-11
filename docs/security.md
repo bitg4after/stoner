@@ -53,6 +53,8 @@ When a session waits at a permission prompt or a question, stoner can post it to
 
 Risky commands — delete, push/merge, force, privilege/system, secrets, remote execution, kill — get **no buttons** and their details are hidden. Long commands are posted in full before the buttons, so you never approve text you could not see. With a live dispatcher, the dispatcher may summarize a prompt, but only your button press approves; the dispatcher itself is denied (not asked) at prompts so it never stalls, and a prompt left open is pressed Esc on after confirming it on screen.
 
+The web dashboard (`stoner top`, write mode) can also allow or deny permissions from **Needs you**, through the same path. The web is guarded by loopback, Host and Origin checks and a token, but the token file is readable by agents running as the same user — so an agent could approve its own prompt; this is an accepted trade-off (user decision). For risky commands the web, being this computer's screen, shows the command (secrets masked) and needs you to type "allow". Web permission answers are logged as `web_approval` events. If this causes trouble, a native OS confirmation step will be added. To turn web actions off, use `stoner top --read-only`.
+
 In Slack relay mode, permission buttons and typed replies are off by default (`slack_relay_remote`), because a compromised relay could forge them, and your own relayed messages get the guard mark too (`slack_relay_guard`).
 
 ## Approved memos
@@ -85,4 +87,4 @@ The hook runs on every tool call, so a tampered source would run on every instal
 
 ## Cleanup
 
-`stoner clean` is a dry run until `--apply`. It removes only worktrees with no local changes and no unshipped commits, uses `git worktree remove` without `--force`, keeps branches, re-checks with git just before deleting, and skips worktrees that have open approved or pending memos. `--ai` adds opinions; deleting still needs you.
+`stoner clean` is a dry run until `--apply`. It removes only worktrees with no local changes and no unshipped commits, uses `git worktree remove` without `--force`, keeps branches, re-checks with git just before deleting, and skips worktrees that have open approved or pending memos. `--ai` adds opinions; deleting still needs you. The open agent tabs `--ai --apply` closes are only those the AI marked safe to close; tabs that are working, at a permission prompt or question, the dispatcher, this tab, or running another program are kept without asking the AI, and the screen is re-read right before closing. Screen text is masked for secrets before it goes to the summarizer.
