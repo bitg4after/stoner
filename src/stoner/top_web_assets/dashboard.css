@@ -155,6 +155,19 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   list-style: none; margin: .15rem 0 0; padding-inline-start: .65rem; border-inline-start: 1px solid var(--line);
   font: .8rem/1.5 ui-monospace, monospace; overflow-wrap: anywhere;
 }
+#thread { margin-top: .75rem; border-top: 1px solid var(--line); padding-top: .6rem; }
+#thread h3 { margin: 0 0 .35rem; font-size: .9rem; }
+#thread-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: .1rem; }
+#thread-steps li {
+  display: grid; grid-template-columns: 6.2rem minmax(0, 1fr); column-gap: .5rem; align-items: baseline;
+  padding: .3rem .4rem .3rem calc(.4rem + var(--depth, 0) * .9rem); border-radius: .3rem; font-size: .82rem;
+  border-inline-start: 2px solid transparent;
+}
+#thread-steps li[data-current="true"] { background: var(--sunken); border-inline-start-color: var(--accent); }
+#thread-steps time { grid-row: span 2; color: var(--muted); font: .76rem ui-monospace, monospace; }
+.thread-head { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-subject { overflow-wrap: anywhere; }
+#thread-steps button { padding: 0; border: 0; background: none; text-align: start; font-weight: 600; text-decoration: underline; text-decoration-color: var(--line); }
 #links, #references { display: flex; flex-wrap: wrap; gap: .4rem; }
 #references { margin-top: .75rem; }
 #references a, #references button {
@@ -197,8 +210,10 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 [data-view="work"] td[data-tone="warn"] ~ td:nth-child(5) { color: var(--wait); font-weight: 650; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(1) { width: 6.4rem; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(3) { width: 8.5rem; }
-[data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 6rem; }
-:is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :last-child { width: 9rem; }
+[data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 7.5rem; }
+[data-view="messages"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
+.results[data-view="messages"]:has(> aside:not([hidden])) tr:not(.inline-detail) > :nth-child(1) { display: none; }
+:is([data-view="events"], [data-view="memos"]) tr:not(.inline-detail) > :last-child { width: 9rem; }
 @media (max-width: 70rem) {
   .results:has(> aside:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
   aside { grid-row: 1; }
@@ -217,7 +232,7 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   [data-view="tasks"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4)),
   [data-view="work"] tr:not(.inline-detail) > :is(:nth-child(4), :nth-child(6), :nth-child(7)),
   :is([data-view="events"], [data-view="memos"]) tr:not(.inline-detail) > :nth-child(3),
-  [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { display: none; }
+  [data-view="messages"] tr:not(.inline-detail) > :is(:nth-child(1), :nth-child(3)) { display: none; }
   .results:has(.inline-detail) { grid-template-columns: minmax(0, 1fr); }
   [data-view="tasks"] tr:not(.inline-detail) > :nth-child(1) { width: 6.2rem; }
   [data-view="tasks"] tr:not(.inline-detail) > :nth-child(5) { width: 5.4rem; }

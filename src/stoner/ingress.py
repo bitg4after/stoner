@@ -1190,6 +1190,31 @@ def dispatcher_launch_profile(conn, sid: str | None) -> LaunchProfile:
     return DEFAULT_LAUNCH
 
 
+AI_COMMANDS = {
+    "claude": 'claude -p --model sonnet --tools "" --strict-mcp-config',
+    "codex": "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check",
+}
+
+
+def default_ai_command(conn: sqlite3.Connection) -> str:
+    """Use the assigned dispatcher's engine, or an installed CLI if the engine is unknown."""
+    role = get_role(conn)
+    if role:
+        engine = dispatcher_launch_profile(conn, role.session_id).engine
+    else:
+        # A legacy launcher may name the executable directly. Presets only select a terminal.
+        launcher = store.get_setting(conn, "dispatcher_command", "")
+        argv = []
+        if launcher and not launcher.startswith("preset:") and store.command_approved_view(conn, "dispatcher_command", launcher):
+            try:
+                argv = shlex.split(launcher)
+            except ValueError:
+                pass
+        engine = Path(argv[0]).name if argv else ""
+    candidates = (engine,) if engine in AI_COMMANDS else AI_COMMANDS
+    return next((AI_COMMANDS[name] for name in candidates if shutil.which(name)), "")
+
+
 def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
                      now: float, profile: LaunchProfile, pending) -> str:
     if profile.engine == "codex":

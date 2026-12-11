@@ -311,7 +311,7 @@ _EN = {
         "register automatic report instead of sync (daily every day, weekly every Monday, previous period)",
     "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
-    "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
+    "report 에 AI 요약 문단 추가": "add an AI summary paragraph to the report",
     "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
@@ -331,14 +331,14 @@ _EN = {
     "HTML 로 저장하고 브라우저로 엶 (저장 위치 기본 ~/.stoner/data/reports)":
         "save as HTML and open in the browser (default folder ~/.stoner/data/reports)",
     "work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화": "work: what was done and is in progress (default) · status: state and changes",
-    "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
-        "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
+    "AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)":
+        "add an AI summary paragraph (summarizer defaults to the dispatcher engine)",
     "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
     "바뀐 점 (CHANGELOG). 인자 없이 지금 버전": "What changed (CHANGELOG). Without arguments, the installed version",
     "이 버전의 바뀐 점 (예: 0.2.5, Unreleased)": "Changes in this version (e.g. 0.2.5, Unreleased)",
     "이 버전 다음부터 지금까지": "Everything after this version",
-    "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)":
-        "AI diagnosis command for top's tools (checks and logs on stdin → stdout, default claude -p --model sonnet · e.g. codex exec -m gpt-6-luna)",
+    "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)":
+        "AI diagnosis command for top's tools (checks and logs on stdin → stdout, defaults to the dispatcher engine)",
     "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
     "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)":
         "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
@@ -1122,7 +1122,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
-CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
+CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
                "lang": "표시 언어 ko|en",
                "reminders_list": "미리알림에 보낼 목록 이름 (기본 stoner)",
                "reminders_title": "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)",
@@ -1684,7 +1684,7 @@ def _main() -> None:
                        help=t("sync 대신 report 자동 생성 등록 (daily 매일, weekly 매주 월요일, 직전 기간)"))
     sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
     sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
-    sched.add_argument("--summarize", action="store_true", help=t("report 에 요약 문단 추가 (summarizer 설정 필요)"))
+    sched.add_argument("--summarize", action="store_true", help=t("report 에 AI 요약 문단 추가"))
     rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
     rep.add_argument("kind", choices=["daily", "weekly"])
     rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
@@ -1697,7 +1697,7 @@ def _main() -> None:
     rep.add_argument("--view", choices=["work", "status"], default="work",
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
-                     help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+                     help=t("AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
