@@ -171,6 +171,8 @@ _EN = {
     "닫기 후보 미리보기 ({n}개)": "Preview of eligible tabs ({n})",
     "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
+    "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)":
+        "channel remote approval session length (hours, default 8, max 24, 0 = off; risky actions get buttons meanwhile)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
         "remote approvals while away: safe (default: reads, edits inside the worktree, read-only commands) | legacy (only risky patterns are refused)",
     "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)":
@@ -1160,6 +1162,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
+               "remote_approval_hours": "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)",
                "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
                "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",

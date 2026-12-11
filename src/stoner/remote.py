@@ -103,6 +103,8 @@ _EN = {
         "⚠️ Risky action ({kind}) — details hidden, no buttons. No way to answer remotely (computer only) — "
         "tell the user exactly that",
     "명령이 길어 버튼 없음 (컴퓨터에서 확인)": "Too long, so no buttons (answer on the computer)",
+    "⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)":
+        "⚠️ Risky pattern ({kind}) — answered with buttons during the remote approval session (/revoke ends it)",
     "📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐": "📄 {name} full request ({n} chars) — continued in the replies below",
     "전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것":
         "The full request is in the message just above (and its replies) — read it before pressing",
@@ -847,6 +849,8 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         if not is_away and runask.offered(token):
             lines.append(runask.t("→ 내용·승인 코드는 승인 전용 대화로 보냄 (거기서 /run 코드로 허용·거부)"))
         return "\n".join(lines), []
+    if row.get("waived"):
+        lines.append(t("⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)", kind=t(row["waived"])))
     if full_shown:
         lines += ["", t("전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것")]
     elif not threaded:
@@ -877,6 +881,9 @@ def detail(row: dict) -> str:
     if row["danger"]:
         return ""
     body = row["summary"]
+    if row.get("waived"):  # 원격 승인 세션으로 보이는 위험 작업: 비밀값 모양은 그래도 가림
+        from stoner import incident
+        body = incident.scrub_credentials(body or "")
     return _fence(body) if row["kind"] == "permission" and body else body
 
 
@@ -1013,8 +1020,19 @@ def _choice_owner(row: dict, thread_ref: str, author: str | None) -> bool:
     return bool(owner and owner == author and row["thread_ref"] == thread_ref)
 
 
+def _waived(row: dict, channel: str | None, now: float) -> dict:
+    """원격 승인 세션(approval_session.py) 중인 채널이면 위험 권한 확인도 일반 버튼으로: danger 를 비우고 무슨 위험인지는
+    waived 에 남김 (화면 표시용, DB 는 그대로). 자리 비움(hook 결정)·Codex 알림 행은 그대로."""
+    from stoner import approval_session
+    if row.get("danger") and row["kind"] == "permission" and not row.get("mode") \
+            and approval_session.active(channel, now) is not None:
+        return {**row, "danger": None, "waived": row["danger"]}
+    return row
+
+
 def post(conn, ch, row: dict, thread_ref: str, now: float, log=lambda *_: None) -> None:
     """한 질문을 버튼과 함께 채널로 보내고 보낸 글을 기록 (버튼 확인은 이 글 기준)."""
+    row = _waived(row, ch.name, now)
     if row.get("mode") == CODEX_WORKER:
         return  # advisory notices never use the button or dispatcher attachment path
     if _away_deferred(row):  # 모든 게시 길(queued·dispatcher 가 --ask 로 붙인 것)의 공통 관문: 답할 수 없는 버튼을 만들지 않음
@@ -1247,6 +1265,7 @@ def flush(conn, ch, now: float, thread_ref: str | None, log=lambda *_: None, *, 
         target_thread = thread_ref or (row["thread_ref"] if row["choice_author"] else None)
         if not target_thread:
             continue
+        row = _waived(row, ch.name, now)  # 원격 승인 세션 중: 위험 작업도 일반 확인처럼 (dispatcher 중계·버튼)
         if row["danger"] and not row.get("mode"):  # 위험 작업: 쓸 수 있으면 승인 전용 대화에 전체 내용·코드 (runask.py)
             runask.offer(conn, ch, row, now, log)
         # 터미널을 모르면 원격으로 답할 수 없음 → 알리지 않음 (자리 비움은 hook 이 답함, 위험 작업은 경고라 알림)

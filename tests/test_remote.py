@@ -2192,3 +2192,66 @@ def test_choice_keeps_the_request_that_started_the_turn(disp, monkeypatch, origi
         press(conn, channel, f"ra:{token}:2", question, 111.0, chat="56")
     expected = (0, "stale") if origin == "prompt_while_answering" else (1, "done")
     assert (len(calls["keys"]), state(conn, token)) == expected
+
+
+def test_remote_approval_session_gives_risky_prompts_plain_buttons(env):
+    """사용자가 1:1 대화로 말을 보내면 원격 승인 세션(기본 8시간): 그동안 위험 작업도 내용(비밀값 가림)·[허용][거부] 버튼.
+    /approval 로 남은 시간, /revoke 로 끝내면 다시 가림. 근거는 listen 메모리라 DB 로는 못 만듦."""
+    from stoner import approval_session
+
+    conn, calls = env
+    with conn:
+        store.set_setting(conn, approval_session.SETTING, "8")
+    ch = ButtonChannel()
+    m = Inbound("telegram", "55:1", CHAT, OWNER, "me", "PR 올려줘", None, False, True)
+    done = ingress.ingest(conn, [m], "1", "telegram", 50.0)
+    ingress._reply_direct(ch, done, log=lambda *_: None, conn=conn)
+    assert any("원격 승인 세션 시작" in text for text in ch.sent)
+    assert approval_session.active("telegram", 60.0) == 50.0 + 8 * 3600
+    # 다음 말은 새로 시작하지 않음 (말할 때마다 늘리지 않음)
+    m2 = Inbound("telegram", "55:2", CHAT, OWNER, "me", "하나 더", None, False, True)
+    assert ingress.ingest(conn, [m2], "2", "telegram", 70.0)[0][1].notice is None
+
+    ch = ButtonChannel()
+    calls["screen"] = dialog("git push origin feat --force token=abc_credential_that_must_be_masked")
+    token = perm(conn, 100.0, data={"command": "git push origin feat --force token=abc_credential_that_must_be_masked"})
+    notify(106.0)
+    remote.flush(conn, ch, 107.0, CHAT)
+    assert ch.buttons and ch.buttons[0][0][0][1] == f"ra:{token}:y"
+    assert "origin feat" in ch.sent[0] and "abc_credential_that_must_be_masked" not in ch.sent[0]
+    assert "위험 패턴" in ch.sent[0] and state(conn, token) == "sent"
+    assert conn.execute("SELECT danger FROM remote_ask WHERE token = ?", (token,)).fetchone()[0]  # DB 는 그대로
+    ext = conn.execute("SELECT external_id FROM remote_ask WHERE token = ?", (token,)).fetchone()[0]
+    press(conn, ch, f"ra:{token}:y", ext, 108.0)
+    assert state(conn, token) == "done" and ("--force", "--surface", "SURF", "1") in [k[1:] for k in calls["keys"]]
+
+    # /approval·/revoke 는 세션을 새로 시작하지 않음. 끝낸 뒤 위험 작업은 다시 가림
+    def say(n, text, now):
+        m = Inbound("telegram", f"55:{n}", CHAT, OWNER, "me", text, None, False, True)
+        return ingress.ingest(conn, [m], str(n), "telegram", now)[0][1]
+
+    assert "남음" in say(3, "/approval", 120.0).reply
+    revoked = say(4, "/revoke", 130.0)
+    assert "끝냄" in revoked.reply and revoked.notice is None and approval_session.active("telegram", 131.0) is None
+    ch = ButtonChannel()
+    calls["screen"] = dialog("git push origin main")
+    token2 = perm(conn, 200.0, data={"command": "git push origin main"})
+    notify(206.0)
+    remote.flush(conn, ch, 207.0, CHAT)
+    assert ch.buttons == [] and "origin main" not in ch.sent[0] and state(conn, token2) != "sent"
+
+
+def test_remote_approval_session_expires_and_is_off_at_zero(env):
+    from stoner import approval_session
+
+    conn, _ = env
+    assert approval_session.touch(conn, "telegram", OWNER, 0.0) is None  # 기본(테스트)은 꺼짐 = 0시간
+    with conn:
+        store.set_setting(conn, approval_session.SETTING, "1")
+    assert "1시간" in approval_session.touch(conn, "telegram", OWNER, 0.0)
+    assert approval_session.active("telegram", 3599.0) == 3600.0
+    assert approval_session.active("telegram", 3600.0) is None
+    assert "없음" in approval_session.status(conn, "telegram", 3601.0)
+    with conn:
+        store.set_setting(conn, approval_session.SETTING, "999")
+    assert approval_session.hours(conn) == approval_session.MAX_HOURS

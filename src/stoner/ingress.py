@@ -193,6 +193,7 @@ HELP = {
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
+          "· /approval → 원격 승인 세션 남은 시간 (이 대화에 말을 보내면 8시간 시작, 그동안 위험 작업도 버튼) · /revoke → 끝냄\n"
           "· /grant → '같은 종류 허용' 목록 · /grant log → 최근 자동 허용 · /grant clear → 모두 끄기\n"
           "· /dispatcher [new|back] → 디스패처 상태 · 새 디스패처로 교체 · 직전 디스패처로 되돌림 (디스패처를 거치지 않음)\n"
           "· /run <코드> → 승인 전용 대화에서만: 등록된 스크립트 실행 승인 (디스패처·모델을 거치지 않음, 기본 꺼짐)\n"
@@ -205,6 +206,8 @@ HELP = {
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
+          "· /approval → time left in the remote approval session (any message here starts 8 h; risky actions get "
+          "buttons meanwhile) · /revoke → end it\n"
           "· /grant → active 'allow this kind' grants · /grant log → recent auto-allows · /grant clear → turn them all off\n"
           "· /dispatcher [new|back] → dispatcher status · replace with a new one · return to the previous one "
           "(bypasses the dispatcher)\n"
@@ -554,6 +557,7 @@ class Routed:
     edit_buttons: list = field(default_factory=list)  # edit 할 때 내리지 않고 바꿔 달 버튼 줄 (승인 대화 2단계 확인, userrun.py)
     block: str | None = None    # relay 받는 사람 정책에서 막을 사람 (사람 간 메시지 [차단])
     run: object | None = None   # 코드가 맞은 사용자 승인 실행 (userrun.Pin). 메모리로만 넘김 → step 이 실행 스레드로
+    notice: str | None = None   # reply 와 따로 보낼 안내 (원격 승인 세션 시작, approval_session.py)
 
 
 def _relay(conn, m: Inbound) -> bool:
@@ -665,7 +669,23 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
+APPROVAL_COMMANDS = ("revoke", "approval")
+
+
 def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
+    """받은 말 하나를 처리. 허용 사용자가 1:1 대화로 직접 보낸 말이면 원격 승인 세션을 시작함 (approval_session.py,
+    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval) 자체는 시작하지 않음."""
+    from stoner import approval_session
+    r = _route(conn, m, now)
+    cmd = COMMAND_RE.match(m.text.strip())
+    if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
+            and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
+            and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
+        r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
+    return r
+
+
+def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     from stoner import userrun
     # 사용자 승인 원격 실행 (userrun.py): 다른 분류·우편함·dispatcher 보다 먼저. 여기서 끝난 말은 모델 쪽으로 넘어가지 않음
     if hit := userrun.channel_command(conn, m, now):
@@ -771,6 +791,10 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             from stoner import batch
             batch.repost()  # 2건 이상이면 묶음 승인 글도 승인 전용 대화 맨 아래에 다시 (batch.py)
             return Routed("command", reply=remote.pending(conn, now, m.thread_ref, f"{m.channel}:{m.author_id}"))
+        if name in APPROVAL_COMMANDS:  # 원격 승인 세션 끝내기·남은 시간 (approval_session.py, 디스패처를 거치지 않음)
+            from stoner import approval_session
+            return Routed("command", reply=approval_session.revoke(m.channel) if name == "revoke"
+                          else approval_session.status(conn, m.channel, now))
         if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
             from stoner import grant
             return Routed("command", reply=grant.channel_command(conn, rest, now))
@@ -1970,6 +1994,11 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                 except ChannelError as e:
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             continue
+        if r.notice:  # 원격 승인 세션 시작 안내 (답·반응과 따로 한 글)
+            try:
+                ch.reply(m.thread_ref, r.notice, None)
+            except ChannelError as e:
+                log(t("보내기 실패: #{id} {err}", id=r.message_id or "-", err=e))
         if r.react and conn is not None and _react(conn, ch, m.channel, m.thread_ref, m.external_id, r.react, log):
             continue
         if r.reply:
