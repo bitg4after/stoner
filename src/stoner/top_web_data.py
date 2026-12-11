@@ -237,14 +237,18 @@ def _tab_ask(conn, session_id, now):
         return {**blank, "tool": "Codex", "note": "codex"}
     rows = remote._rows(
         conn, "session_id = ? AND state = 'recorded' AND mode IS NULL AND kind IN ('permission', 'choice') "
-        "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        "AND (created_at >= ? OR wait_key = ?) ORDER BY created_at DESC, rowid DESC LIMIT 2",
         (session_id, (since or 0) - remote.STALE_SLACK, tool_key))
     # 보기 질문의 _moved_on 은 채널 원문까지 읽음 (웹 연결은 못 읽게 막혀 있음) → 이 대기 뒤 기록인지만 봄
     if not rows or rows[0]["kind"] == "permission" and remote._moved_on(conn, rows[0]):
         return {**blank, "note": "tab"}
     row = rows[0]
     ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
-    if row["kind"] == "permission" and now - row["created_at"] <= remote.ttl(conn):
+    # 화면 확인(remote._shows)이 그 창을 가려낼 수 있을 때만 웹 답: 같은 대기에 기록된 창이 하나이고 Bash 명령·파일 이름이
+    # 있는 도구. 그 밖의 도구(MCP·WebFetch 등)는 확인 창 문구만 보므로 다른 창에 y 가 들어갈 수 있음 → 탭에서
+    screenable = row["tool_name"] in ("Bash", *remote.SAFE_EDIT_TOOLS, "Read") and (row["summary"] or "").strip()
+    if (row["kind"] == "permission" and len(rows) == 1 and screenable
+            and now - row["created_at"] <= remote.ttl(conn)):
         ask["token"] = row["token"]
     else:
         ask["note"] = "tab"

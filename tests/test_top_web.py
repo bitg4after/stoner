@@ -1204,3 +1204,46 @@ def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seed
     status, _, _ = browser_api("/api/sessions/gone-sid/answer", method="POST", same_origin=True,
                                payload={"token": "lone1", "answer": "y"})
     assert status == 404
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_tab_prompt_token_only_when_the_screen_check_can_tell_it_apart(browser_api, seeded, monkeypatch):
+    """화면 확인(remote._shows)이 창을 가려낼 수 없으면 웹 답 token 을 주지 않음: 같은 대기에 기록된 창이 여럿이거나,
+    Bash 명령·파일 이름이 없는 도구(MCP·WebFetch 등). 이미 처리된 창에 보낸 답은 409."""
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "tab-sid", now)
+        task_id = tasks.add(conn, "Tab task", now, owner="tab-sid")
+        _open_wait(conn, "tab-sid", now - 30)
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('mcp1', 'tab-sid', 'permission', 'mcp__slack__send', 'post to #general', 'recorded', ?)", (now - 20,))
+
+    def ask():
+        return next(row for row in _rows(browser_api) if row["id"] == str(task_id))["ask"]
+
+    assert ask()["note"] == "tab" and "token" not in ask() and ask()["summary"] == "post to #general"
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'mcp1'")
+        for token, at in (("bash1", now - 20), ("bash2", now - 10)):
+            conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                         "VALUES (?, 'tab-sid', 'permission', 'Bash', 'ls', 'recorded', ?)", (token, at))
+    assert ask()["note"] == "tab" and "token" not in ask()  # 같은 대기에 창 기록이 둘
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'stale' WHERE token = 'bash1'")
+    assert ask()["token"] == "bash2" and "note" not in ask()
+
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append(row["token"]) or "✅ 허용함", None))
+
+    def answer(token):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                     payload={"token": token, "answer": "y"})
+        return status, json.loads(raw)
+
+    for token in ("bash1", "mcp1"):  # stale·done 창: 키를 다시 넣지 않음
+        assert answer(token) == (409, {"error": "conflict"})
+    assert picked == []
+    assert answer("bash2")[0] == 200 and picked == ["bash2"]
