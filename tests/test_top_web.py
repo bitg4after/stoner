@@ -1054,6 +1054,40 @@ def test_session_row_says_what_it_does_now(browser_api, seeded, monkeypatch):
     assert {"Version", "Env"} <= set(dict(row["facts"]))
 
 
+def test_web_dashboards_are_kept_apart_per_code_checkout(monkeypatch):
+    from stoner import top_web_daemon
+    from urllib.parse import urlsplit
+
+    monkeypatch.setattr(top_web, "open_browser", lambda url: True)
+    try:
+        installed, _ = top_web_daemon.start(None, 5, False)
+        assert top_web_daemon.start(None, 5, False)[0] == installed
+        monkeypatch.setattr(top_web_daemon, "_checkout_key", lambda: "0123456789abcdef")
+        branch, _ = top_web_daemon.start(None, 5, False)
+        assert urlsplit(branch).port != urlsplit(installed).port
+        # A record from before checkout keys existed is still found and stopped.
+        legacy = store.data_dir() / "top-web" / f"{top_web_daemon._db_key()}-read"
+        legacy.write_text("")
+        legacy.chmod(0o600)
+        assert top_web_daemon.stop()
+        # Starting after an upgrade stops the dashboard that the older code left running.
+        old, _ = top_web_daemon.start(None, 5, False)
+        current = store.data_dir() / "top-web" / top_web_daemon._name(False)
+        current.rename(legacy)
+        new, _ = top_web_daemon.start(None, 5, False)
+        assert new != old and legacy.read_bytes() == b""
+        with closing(http.client.HTTPConnection(urlsplit(old).netloc, timeout=3)) as conn:
+            with pytest.raises(ConnectionRefusedError):
+                conn.request("GET", "/")
+        assert top_web_daemon.stop()
+        for url in (installed, branch):
+            with closing(http.client.HTTPConnection(urlsplit(url).netloc, timeout=3)) as conn:
+                with pytest.raises(ConnectionRefusedError):
+                    conn.request("GET", "/")
+    finally:
+        top_web_daemon.stop()
+
+
 def test_message_flow_follows_refs_below_the_root_and_keeps_the_message_itself(browser_api, seeded):
     conn, _ = seeded
     now = time.time()

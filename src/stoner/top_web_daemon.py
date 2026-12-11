@@ -18,11 +18,22 @@ START_TIMEOUT = 5
 RECORD_LIMIT = 16 * 1024
 
 
+def _db_key() -> str:
+    return hashlib.sha256(os.fsencode(store.db_path().resolve())).hexdigest()
+
+
+def _checkout_key() -> str:
+    """Code location: a branch worktree and the installed copy each get their own dashboard for the same DB."""
+    return hashlib.sha256(os.fsencode(Path(top_web.__file__).resolve().parent)).hexdigest()[:16]
+
+
+def _name(writable: bool) -> str:
+    return f"{_db_key()}-{_checkout_key()}-{'write' if writable else 'read'}"
+
+
 @contextmanager
-def _state(writable: bool, *, create: bool):
-    db = store.db_path().resolve()
+def _state(name: str, *, create: bool):
     folder = store.data_dir() / "top-web"
-    name = hashlib.sha256(os.fsencode(db)).hexdigest() + ("-write" if writable else "-read")
     if create:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -67,7 +78,8 @@ def _request(state: dict, method: str) -> bool:
 def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     root = root or os.environ.get("STONER_ROOT")
     root = str(Path(root).expanduser().resolve()) if root else None
-    with _state(writable, create=True) as fd:
+    _stop_legacy(writable)
+    with _state(_name(writable), create=True) as fd:
         state = _read(fd)
         if state is None or not _request(state, "GET"):
             os.ftruncate(fd, 0)
@@ -95,10 +107,25 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     return f"http://{top_web.LOOPBACK}:{state['port']}/#{state['token']}", options_changed
 
 
+def _stop_legacy(writable: bool) -> None:
+    """A dashboard started before checkout keys runs older code: stop it instead of serving next to it."""
+    name = f"{_db_key()}-{'write' if writable else 'read'}"
+    with _state(name, create=False) as fd:
+        if fd is not None:
+            if (state := _read(fd)) is not None:
+                _request(state, "POST")
+            os.ftruncate(fd, 0)
+
+
 def stop() -> bool:
+    """Stop every dashboard for this DB, whichever checkout started it (older records have no checkout part)."""
     stopped = False
-    for writable in (False, True):
-        with _state(writable, create=False) as fd:
+    folder = store.data_dir() / "top-web"
+    names = sorted(path.name for path in folder.glob(f"{_db_key()}-*")) if folder.is_dir() else []
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f]{64}(-[0-9a-f]{16})?-(read|write)", name):
+            continue
+        with _state(name, create=False) as fd:
             if fd is None:
                 continue
             state = _read(fd)

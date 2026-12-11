@@ -152,7 +152,7 @@ When relaying to Slack, reply in the original request thread and pass the same `
 
 ### Live dashboard in the browser
 
-Run `stoner top` (or `stoner top --web`) to start the dashboard in the background, print its local URL, and open your default browser. Running it again reuses the dashboard for the same database and access mode. Use `stoner top --tui` for the terminal view. Set the refresh interval when starting either view with `-n` / `--interval` (default 5 seconds).
+Run `stoner top` (or `stoner top --web`) to start the dashboard in the background, print its local URL, and open your default browser. Running it again reuses the dashboard for the same database, access mode and stoner checkout (a source worktree gets its own dashboard); `stoner top --web-stop` stops all of them for the database. Use `stoner top --tui` for the terminal view. Set the refresh interval when starting either view with `-n` / `--interval` (default 5 seconds).
 
 The web view shows tasks, sessions, work, events, messages, memos and settings. Search and filters apply to the current list. Select a row title to see details and related items. The browser checks for database changes only while visible and periodically reevaluates time-dependent states. Messages show delivery information and titles. Channel originals, approval memo bodies and configuration secrets stay out of the dashboard.
 
