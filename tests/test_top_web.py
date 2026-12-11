@@ -613,6 +613,10 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     ))
     code, headers, _ = browser_api(f"/reports/{report_id}", token=False)
     assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    # 리포트의 'stoner' 글자 → 뷰어가 대시보드로. 리포트 문서에는 웹 주소·토큰이 없음
+    assert b"postMessage('stoner:home', '*')" in body and b"127.0.0.1" not in body and b"stoner-top-token" not in body
+    _, _, viewer = browser_api("/weekly-viewer.js")
+    assert b'event.source === frame.contentWindow && event.data === "stoner:home"' in viewer
 
 
 def test_default_web_with_report_publishing_still_rejects_database_writes(browser_api, seeded):
@@ -788,6 +792,21 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][3]
     assert post("remote_away_policy", "legacy", version) == 400
     assert post("dispatcher_command", "sh -c x", version) == 400
+
+
+def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatch):
+    from stoner import distribution
+
+    long_section = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
+    (tmp_path / "README.md").write_text(f"# stoner\nintro\n## Install\n{long_section}\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    monkeypatch.setenv("STONER_LANG", "en")
+    status, _, raw = browser_api("/api/docs")
+    assert status == 200 and b"abc_credential_that_must_be_masked" not in raw
+    rows = json.loads(raw)["rows"]
+    assert [row["cells"][1] for row in rows] == ["(intro)", "Install (1/3)", "Install (2/3)", "Install (3/3)", "Use <b>"]
+    assert all(len(row["facts"][0][1]) <= 4000 for row in rows)
+    assert "".join(row["facts"][0][1] for row in rows[1:4]) == long_section
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

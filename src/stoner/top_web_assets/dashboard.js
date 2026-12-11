@@ -2,7 +2,7 @@
 
 const labels = {
   ko: {
-    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "리포트"],
+    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
     stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "IDLE", review: "리뷰",
@@ -46,6 +46,7 @@ const labels = {
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
     weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
     weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyDetails: "상세보기", weeklyOlder: "이전 발행 {n}건", weeklyEarlier: "이전 발행",
     weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
@@ -53,7 +54,7 @@ const labels = {
     reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
   },
   en: {
-    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
+    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
     stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "IDLE", review: "Review",
@@ -97,6 +98,7 @@ const labels = {
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
     weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
     weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyDetails: "Details", weeklyOlder: "{n} earlier", weeklyEarlier: "Earlier publication",
     weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
     reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
@@ -105,11 +107,11 @@ const labels = {
     reportDisabled: "Reports are disabled."
   }
 };
-const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
+const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "docs", "report"];
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 1};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
@@ -1187,6 +1189,7 @@ ui["edit-form"].addEventListener("submit", async event => {
 
 let weeklyJob;
 let weeklyReports = [];
+const openWeeks = new Set();
 let weeklyTimer;
 let weeklyRequest;
 let startingWeekly = false;
@@ -1221,22 +1224,41 @@ function renderWeekly() {
   if (!reportTab) return;
   const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
   const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
-  const entries = weeklyReports.map(({id, week, publishedAt}) => {
-    const start = new Date(`${week}T00:00:00`);
-    const end = new Date(start);
-    end.setDate(start.getDate() + 6);
-    const row = node("li");
-    const link = node("a", date.formatRange(start, end));
+  const publication = ({id, publishedAt}, label) => {
+    const link = node("a", label);
     link.href = `/reports/${id}`;
     const published = new Date(publishedAt * 1000);
     const time = node("time", timestamp.format(published));
     time.dateTime = published.toISOString();
-    row.append(link, time);
+    return [link, time];
+  };
+  // 같은 주를 다시 발행하면 최신 것만 보이고, 이전 발행은 '상세보기' 안에 (history 는 주·발행 시각 내림차순)
+  const weeks = new Map();
+  for (const report of weeklyReports) weeks.set(report.week, [...weeks.get(report.week) || [], report]);
+  const entries = [...weeks].map(([week, [latest, ...older]]) => {
+    const start = new Date(`${week}T00:00:00`);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const row = node("li");
+    row.append(...publication(latest, date.formatRange(start, end)));
+    if (older.length) {
+      const more = node("details");
+      more.open = openWeeks.has(week);
+      more.addEventListener("toggle", () => more.open ? openWeeks.add(week) : openWeeks.delete(week));
+      const list = node("ul");
+      list.append(...older.map(report => {
+        const item = node("li");
+        item.append(...publication(report, words().weeklyEarlier));
+        return item;
+      }));
+      more.append(node("summary", `${words().weeklyDetails} · ${words().weeklyOlder.replace("{n}", older.length)}`), list);
+      row.append(more);
+    }
     return row;
   });
   const focused = ui["weekly-entries"].contains(document.activeElement) ? document.activeElement.href : null;
   ui["weekly-entries"].replaceChildren(...entries);
-  if (focused) entries.find(row => row.firstChild.href === focused)?.firstChild.focus({preventScroll: true});
+  if (focused) [...ui["weekly-entries"].querySelectorAll("a")].find(link => link.href === focused)?.focus({preventScroll: true});
 }
 
 function pollWeeklySoon() {

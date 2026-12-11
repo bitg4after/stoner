@@ -17,6 +17,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - TUI Settings › Tools: restart `stoner listen`, run `stoner doctor`, and an AI diagnosis that sends the doctor result and the tails of the listen and watchdog logs (credentials masked) to `doctor_command` (default `claude -p --model sonnet`, e.g. `codex exec -m gpt-6-luna`). A configured `doctor_command` must be approved in a terminal like other command keys. Its setting sits under the new **Doctor** topic.
+- A **Docs** tab in the TUI and the web dashboard shows the README and the guides under `docs/` in the display language (English when no Korean copy exists). The web view lists each `##` section as a row, so search reaches section text.
+- In a report opened from the web dashboard, clicking the **stoner** wordmark at the top left goes back to the dashboard. The dashboard's address and token stay in the viewer, never in the report file (report files are attached to channels); a report opened as a file only shows a hint to run `stoner top --web`.
+- The web weekly publication history shows one row per week with its latest report; earlier publications of the same week are under **Details**.
 
 ### Changed
 
