@@ -856,21 +856,39 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
         return next(row for row in json.loads(raw)["rows"] if row["id"] == str(task_id))
 
     ask = task_row()["ask"]
-    assert ask["kind"] == "permission" and "token" not in ask and ask["summary"].startswith("rm -rf build")
+    assert ask["kind"] == "permission" and ask["token"] == "perm1" and ask["summary"].startswith("rm -rf build")
 
-    def answer(token, value):
+    def answer(token, value, **extra):
         status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
-                                     payload={"token": token, "answer": value})
+                                     payload={"token": token, "answer": value, **extra})
         return status, json.loads(raw)
 
-    assert answer("perm1", "y") == (403, {"error": "permissionAtTerminal"})  # 권한은 웹에서 답하지 않음
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
+    assert answer("perm1", "maybe")[0] == 400
+    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
+    logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
+    assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
+    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야
     with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'perm1'")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
+                     "VALUES ('risk1', 'web-sid', 'permission', 'Bash', '가림', 'secret_read', "
+                     "'cat ~/.ssh/id_rsa token=abc_credential_that_must_be_masked', 'sent', ?)", (now - 30,))
+    ask = task_row()["ask"]
+    assert ask["danger"] == "secret_read" and ask["summary"].startswith("cat ~/.ssh/id_rsa")
+    assert answer("risk1", "y") == (400, {"error": "confirmDanger"}) and len(picked) == 1
+    assert answer("risk1", "y", confirm="허용")[0] == 200 and picked[-1] == ("risk1", "y")
+    assert answer("risk1", "n")[0] == 200  # 거부는 확인 없이
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'risk1'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
                      "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
     ask = task_row()["ask"]
     assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1"}
     assert "어느 쪽?" in task_row()["reason"]
-    picked = []
+    picked.clear()
     monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
     assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
     assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]

@@ -97,10 +97,11 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 
 
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
-    """내 답 필요: 할 일을 맡은 세션이 기다리는 보기·글 질문에 답함 (채널 답과 같은 remote 경로·검사).
-    권한 허용·거부는 받지 않음 (채널 버튼·컴퓨터에서만)."""
+    """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
+    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김."""
     from stoner import remote
-    if payload.keys() != {"token", "answer"} or not all(isinstance(payload[key], str) for key in payload):
+    if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
+            or not all(isinstance(payload[key], str) for key in payload):
         raise ValueError
     answer = payload["answer"].strip()
     if not answer or len(answer) > 2000:
@@ -110,7 +111,20 @@ def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     if task is None or not rows or rows[0]["session_id"] != task.owner:
         raise Rejected(404, "missingRow")
     row = rows[0]
-    if row["kind"] == "permission" or row["danger"]:
+    if row["kind"] == "permission":
+        if answer not in ("y", "n"):
+            raise ValueError
+        if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
+            raise Rejected(400, "confirmDanger")
+        result = remote._answer(conn, row, answer, now)[0]
+        what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
+        conn.execute(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
+            (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
+             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
+                         "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
+        return {"id": str(ref), "result": incident.scrub_credentials(result)}
+    if row["danger"]:
         raise Rejected(403, "permissionAtTerminal")
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
