@@ -20,6 +20,27 @@
 @media (prefers-reduced-motion: reduce) { #clean-chip .clean-spin { animation: none; } }
 #clean-dialog { width: min(60rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
 #clean-dialog h3 { margin: 1rem 0 .4rem; font-size: 1rem; }
+.clean-head { display: flex; align-items: center; gap: .8rem; }
+.clean-head p { flex: 1; margin: 0; }
+#clean-rerun { padding: .35rem .7rem; border: 1px solid var(--accent); border-radius: .35rem; background: var(--sunken); font-weight: 650; }
+.clean-only { display: inline-flex; gap: .35rem; margin: .5rem 0; color: var(--muted); font-size: .85rem; }
+/* 접는 목록: 설정·문서 섹션 머리줄과 같은 결 (돌아가는 화살표 + 개수 배지) */
+.clean-fold { margin: .5rem 0; border: 1px solid var(--line); border-radius: .35rem; }
+.clean-fold > summary {
+  display: flex; align-items: center; gap: .6rem; padding: .55rem .75rem; background: var(--sunken);
+  font-weight: 650; cursor: pointer; list-style: none;
+}
+.clean-fold > summary::-webkit-details-marker { display: none; }
+.clean-fold > summary::before {
+  content: ""; width: .45rem; height: .45rem; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted);
+  transform: rotate(-45deg); transition: transform .18s ease;
+}
+.clean-fold[open] > summary::before { transform: rotate(45deg); }
+.clean-count { margin-inline-start: auto; padding: .05rem .5rem; border-radius: 999px; background: var(--bg); color: var(--muted); font-size: .78rem; font-weight: 500; }
+.clean-group { margin: .4rem .6rem .6rem 1.4rem; }
+.clean-group > summary { background: none; font-weight: 600; }
+.clean-fold ul { padding: 0 .75rem .4rem !important; }
+@media (prefers-reduced-motion: reduce) { .clean-fold > summary::before { transition: none; } }
 #clean-dialog ul { list-style: none; margin: 0; padding: 0; }
 #clean-dialog li { padding: .3rem 0; border-bottom: 1px solid var(--line); }
 #clean-dialog label { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; }

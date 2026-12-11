@@ -95,11 +95,14 @@
   </dialog>
   <dialog id="clean-dialog" aria-labelledby="clean-title">
     <h2 id="clean-title">정리(AI)</h2>
-    <p id="clean-status" role="status"></p>
+    <div class="clean-head">
+      <p id="clean-status" role="status"></p>
+      <button id="clean-rerun" type="button">다시 판정</button>
+    </div>
+    <label class="clean-only"><input id="clean-only" type="checkbox" checked> <span id="clean-only-label">고를 수 있는 것만</span></label>
     <div id="clean-items"></div>
     <div id="clean-results"></div>
     <div class="dialog-actions">
-      <button id="clean-rerun" type="button">다시 판정</button>
       <button id="clean-all" type="button">추천 전부</button>
       <button id="clean-apply" type="button">고른 것 적용</button>
       <button id="clean-close" type="button">닫기</button>

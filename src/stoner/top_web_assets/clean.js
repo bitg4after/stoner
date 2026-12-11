@@ -9,8 +9,9 @@
   const ui = {
     open: $("clean-open"), dialog: $("clean-dialog"), status: $("clean-status"), items: $("clean-items"),
     results: $("clean-results"), rerun: $("clean-rerun"), all: $("clean-all"), apply: $("clean-apply"),
-    close: $("clean-close"), chip: $("clean-chip")
+    close: $("clean-close"), chip: $("clean-chip"), only: $("clean-only")
   };
+  const STALE_SEC = 30 * 60;  // 이보다 오래된 판정은 '이전 판정 결과' 로 보임
   if (!ui.open || document.documentElement.dataset.writable !== "true") return;
   const seenKey = "stoner-top-clean-seen";
   const seen = () => { try { return sessionStorage.getItem(seenKey); } catch { return null; } };
@@ -19,6 +20,8 @@
   ui.rerun.textContent = L("다시 판정", "Re-judge");
   ui.all.textContent = L("추천 전부", "All suggested");
   ui.close.textContent = L("닫기", "Close");
+  $("clean-only-label").textContent = L("고를 수 있는 것만", "Selectable only");
+  ui.only.addEventListener("change", () => render());
   let state = {};
   let picked = new Set();
   let confirming = false;
@@ -40,8 +43,15 @@
     if (state.state === "running") return L(`판정 중… ${secs(state.started_at)}초`, `Judging… ${secs(state.started_at)}s`);
     if (state.state === "applying") return L("적용 중…", "Applying…");
     if (state.state === "failed") return L(`실패: ${state.error || "?"}`, `Failed: ${state.error || "?"}`);
-    const at = new Date((state.finished_at || 0) * 1000).toLocaleString();
-    return L(`판정 ${at} · 고를 수 있는 항목 ${selectable().length}건`, `Judged ${at} · ${selectable().length} selectable`);
+    // 요약 한 줄: 고를 수 있음 · 남김 · 직접 확인. 오래된 판정이면 '이전 판정 결과' 로 보이고 다시 판정 유도
+    const at = new Date((state.finished_at || 0) * 1000);
+    const old = Date.now() / 1000 - (state.finished_at || 0) > STALE_SEC;
+    const count = (groups) => (state.items || []).filter((i) => groups.includes(i.group)).length;
+    const when = at.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    const head = old ? L(`이전 판정 결과 · ${at.toLocaleString()} — 다시 판정 권장`, `Earlier judgment · ${at.toLocaleString()} — re-judge suggested`)
+      : L(`판정 ${when}`, `Judged ${when}`);
+    return `${head} · ` + L(`고를 수 있음 ${selectable().length} · 남김 ${count(["keep", "protected"])} · 직접 확인 ${count(["check", "none"])}`,
+      `selectable ${selectable().length} · keep ${count(["keep", "protected"])} · check yourself ${count(["check", "none"])}`);
   }
 
   // 머리줄 오른쪽: 판정 중이면 돌아가는 표시와 초, 끝났고 아직 안 봤으면 후보 수
@@ -70,16 +80,48 @@
     ui.open.disabled = busy();
   }
 
+  // 목록은 접어 둔 섹션(worktree·열린 탭) 안에 판정별 묶음. '남김·보호' 묶음은 접힘. 열린 상태는 다시 그려도 유지
+  const openGroups = new Set();
+  const groupOrder = ["auto", "delete", "close", "check", "none", "keep", "protected"];
+
+  function foldable(key, title, count, startOpen = false) {
+    const details = el("details", undefined, "clean-fold");
+    details.open = openGroups.has(key) || (startOpen && !openGroups.has(`!${key}`));
+    details.addEventListener("toggle", () => {
+      openGroups.delete(details.open ? `!${key}` : key);
+      openGroups.add(details.open ? key : `!${key}`);
+    });
+    const summary = el("summary");
+    summary.append(el("span", title), el("span", String(count), "clean-count"));
+    details.append(summary);
+    return details;
+  }
+
   function render() {
     renderChip();
     ui.status.textContent = statusText();
     ui.items.replaceChildren();
+    const onlyPick = ui.only.checked;
     for (const [kind, title] of [["worktree", "worktree"], ["tab", L("열린 탭", "Open tabs")]]) {
-      const items = (state.items || []).filter((i) => i.kind === kind);
-      const section = el("section");
-      section.append(el("h3", `${title} (${items.length})`));
-      const list = el("ul");
-      for (const item of items) {
+      const all = (state.items || []).filter((i) => i.kind === kind);
+      const shown = all.filter((i) => !onlyPick || i.selectable);
+      const section = foldable(kind, title, onlyPick ? `${shown.length} / ${all.length}` : all.length);
+      for (const group of groupOrder) {
+        const items = shown.filter((i) => i.group === group);
+        if (!items.length) continue;
+        const sub = foldable(`${kind}:${group}`, items[0].label, items.length, !["keep", "protected"].includes(group));
+        sub.classList.add("clean-group");
+        sub.append(itemList(items));
+        section.append(sub);
+      }
+      ui.items.append(section);
+    }
+    renderResults();
+  }
+
+  function itemList(items) {
+    const list = el("ul");
+    for (const item of items) {
         const li = el("li", undefined, item.selectable ? "clean-pick" : "clean-info");
         const label = el("label");
         const box = el("input");
@@ -96,10 +138,11 @@
         li.append(label);
         if (item.resume) li.append(el("code", item.resume, "clean-resume"));
         list.append(li);
-      }
-      section.append(list);
-      ui.items.append(section);
     }
+    return list;
+  }
+
+  function renderResults() {
     ui.results.replaceChildren();
     if ((state.results || []).length) {
       ui.results.append(el("h3", L("적용 결과", "Apply results")));
