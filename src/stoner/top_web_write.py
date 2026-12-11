@@ -125,17 +125,22 @@ def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
 
 
 def _message(conn, payload: dict, now: float) -> str:
-    if payload.keys() != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
-    if not all(isinstance(value, str) for value in (recipient, subject, body)):
+    reply_to = payload.get("replyTo")
+    if not all(isinstance(value, str) for value in (recipient, subject, body)) or not isinstance(reply_to, str | None):
         raise ValueError
     if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or len(recipient) > 128:
         raise ValueError
     if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (recipient,)).fetchone():
         raise Rejected(404, "missingRow")
+    # 할 일에서 보낸 답장: 그 할 일의 handoff 이고 지금 맡은 세션에게 보낼 때만 이어 붙임
+    if reply_to is not None and not conn.execute(
+            "SELECT 1 FROM task WHERE handoff_id = ? AND owner = ?", (reply_to, recipient)).fetchone():
+        raise Rejected(404, "missingRow")
     return mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=recipient,
-                        subject=subject.strip() or None, body=body.strip(), now=now)
+                        subject=subject.strip() or None, body=body.strip(), now=now, reply_to=reply_to)
 
 
 def _settings_json(conn, payload: dict) -> dict:

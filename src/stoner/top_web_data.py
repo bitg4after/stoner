@@ -221,6 +221,11 @@ def _task_row(conn, r, now, jira_base, writable):
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
         if task.state == "waiting-session":
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
+        # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
+        alive = task.owner and conn.execute(
+            "SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (task.owner,)).fetchone()
+        row["message"] = ({"to": task.owner, "replyTo": task.handoff_id} if alive
+                          else {"reason": "ownerEnded" if task.owner else "noOwner"})
     return row
 
 

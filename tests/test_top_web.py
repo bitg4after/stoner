@@ -810,6 +810,32 @@ def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
+    conn, task_id = seeded
+    with conn:
+        conn.execute("UPDATE task SET handoff_id = 'h-1' WHERE id = ?", (task_id,))
+        other = tasks.add(conn, "Ownerless", time.time())
+
+    def task_rows():
+        return {row["id"]: row for row in json.loads(browser_api("/api/tasks")[2])["rows"]}
+
+    rows = task_rows()
+    assert rows[str(task_id)]["message"] == {"to": "web-sid", "replyTo": "h-1"}
+    assert rows[str(other)]["message"] == {"reason": "noOwner"}
+
+    def post(**payload):
+        return browser_api("/api/messages", method="POST", same_origin=True,
+                           payload={"to": "web-sid", "subject": "", "body": "hi", **payload})[0]
+
+    assert post(replyTo="h-other") == 404 and post(replyTo=3) == 400
+    assert post(replyTo="h-1") == 200
+    assert conn.execute("SELECT reply_to FROM message WHERE body = 'hi' AND sender = 'user'").fetchone() == ("h-1",)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id = 'web-sid'")
+    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded"}
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_settings_json_saves_all_or_nothing(browser_api, seeded):
     conn, _ = seeded
 

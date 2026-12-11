@@ -16,7 +16,7 @@ const labels = {
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
-    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송",
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -68,7 +68,7 @@ const labels = {
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
-    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message",
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -551,7 +551,8 @@ function renderDetail() {
     }));
   if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
-  ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
+  const message = task && writable && row.message ? taskMessageButton(row.message) : null;
+  ui.links.replaceChildren(...(relatedView ? [] : internalLinks), ...(message ? [message] : []));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
@@ -1017,11 +1018,20 @@ function recipientPicker(context) {
   };
 }
 
-async function openEditor(view, row, editingState = false) {
+function taskMessageButton({to, replyTo, reason}) {
+  const button = node("button", "✉ " + words().compose + (reason ? " · " + words()[reason] : ""));
+  button.type = "button";
+  button.className = "task-message";
+  button.disabled = !to;
+  if (to) button.addEventListener("click", () => openEditor("messages", {id: to}, false, replyTo));
+  return button;
+}
+
+async function openEditor(view, row, editingState = false, replyTo = null) {
   if (!writable || ui.editor.open) return;
   const send = view === "messages";
   const data = editingState ? row.stateEdit : row?.edit;
-  const context = {view, id: send ? null : row?.id, data, editingState, requestId: crypto.randomUUID()};
+  const context = {view, id: send ? null : row?.id, data, editingState, replyTo, requestId: crypto.randomUUID()};
   editContext = context;
   ui["edit-fields"].replaceChildren();
   ui["edit-error"].hidden = true;
@@ -1158,6 +1168,7 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "messages") {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
+    if (editContext.replyTo) payload.replyTo = editContext.replyTo;
   }
   saving = true;
   ui["save-edit"].disabled = true;
