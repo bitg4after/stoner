@@ -535,7 +535,10 @@ function loadMermaid() {
     script.src = "/vendor/mermaid.min.js";
     script.onload = () => {
       const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-      window.mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "neutral"});
+      // HTML 글상자(foreignObject)는 잰 크기와 그린 글꼴이 달라 글자가 잘림 → SVG 글자로 그리고 대시보드 글꼴로 맞춤
+      const fontFamily = getComputedStyle(document.body).fontFamily;
+      window.mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "neutral",
+        fontFamily, themeVariables: {fontFamily}, htmlLabels: false, flowchart: {htmlLabels: false}});
       resolve(window.mermaid);
     };
     script.onerror = reject;
