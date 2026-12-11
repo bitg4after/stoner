@@ -430,7 +430,7 @@ def test_web_write_routes_and_stale_edits(browser_api, seeded):
 
 
 def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
-    conn, _ = seeded
+    conn, task_id = seeded
     monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
     url = "https://github.com/example/web/pull/7"
     now = time.time()
@@ -448,14 +448,16 @@ def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
         assert ["WEB-1", "https://team.atlassian.net/browse/WEB-1"] in row["references"]
         assert ["PR #7", url] in row["references"]
         if view == "sessions":
-            assert row["links"] == []
+            # The session's open task leads; the work unit is already in the references.
+            assert row["links"] == [["tasks", str(task_id), f"#{task_id} Visible task"]]
+            assert row["cells"][3] == f"#{task_id} Visible task"
         else:
             assert row["links"][0][:2] == ["sessions", "web-sid"]
     with conn:
         store.set_setting(conn, "jira_url", "")
     status, _, raw = browser_api("/api/sessions")
     assert status == 200, raw
-    assert json.loads(raw)["rows"][0]["links"] == [["work", "WEB-1", "WEB-1"]]
+    assert json.loads(raw)["rows"][0]["links"][1:] == [["work", "WEB-1", "WEB-1"]]
 
 
 def test_session_detail_separates_title_tags_and_worktrees(browser_api, seeded):
@@ -837,3 +839,40 @@ def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
         assert opened[-1] != opened[0]
     finally:
         top_web.stop()
+
+
+def test_session_row_says_what_it_does_now(browser_api, seeded, monkeypatch):
+    conn, task_id = seeded
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    waittab.mark(conn, "web-sid", "permission", time.time() - 600, move=False)
+    data = json.loads(browser_api("/api/sessions")[2])
+    assert data["columns"][3:5] == ["Assigned task", "Now"]
+    row = data["rows"][0]
+    assert row["cells"][3] == f"#{task_id} Visible task"
+    assert row["cells"][4].startswith("permission wait") and row["tone"] == "warn"
+    assert "Needs you" in row["filters"]
+    assert {"Version", "Env"} <= set(dict(row["facts"]))
+
+
+def test_work_row_leads_with_title_cleanup_and_pr_numbers(browser_api, seeded, monkeypatch):
+    from stoner import classify
+
+    conn, _ = seeded
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({}, set()))
+    now = time.time()
+    with conn:
+        for path, tier in (("/r/web-old", classify.AUTO), ("/r/web-odd", classify.ASK)):
+            conn.execute("INSERT INTO worktree(path,repo,work_unit_id,tier,last_active_at,first_seen_at,last_seen_at) "
+                         "VALUES(?,'/r','WEB-1',?,?,?,?)", (path, tier, now, now, now))
+        conn.execute("INSERT INTO pull_request(url,repo,number,head,base,state,work_unit_id,first_seen_at,updated_at) "
+                     "VALUES('https://github.com/example/web/pull/7','/r',7,'feature/web','main','OPEN','WEB-1',?,?)", (now, now))
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 'web-sid'", (now,))  # not live → cleanup tone
+    data = json.loads(browser_api("/api/work")[2])
+    assert data["columns"][1:] == ["Ticket", "Title", "Status", "Cleanup", "PR", "Last"]
+    row = next(r for r in data["rows"] if r["id"] == "WEB-1")
+    assert row["cells"][1:3] == ["WEB-1", "Web"]
+    assert row["cells"][4] == "can clean 1 · check 1" and row["tone"] == "warn"
+    assert row["cells"][5] == "#7"
+    assert {"can clean", "check"} <= set(row["filters"])
+    worktrees = dict(row["facts"])["Worktrees"].splitlines()
+    assert any(line.startswith("web-old · ") for line in worktrees)

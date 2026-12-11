@@ -66,6 +66,11 @@ def judge(rows, command: str, now: float | None = None, timeout: int = 600) -> d
     conn.close()
     prompt = PROMPT.format(style=STYLE.get(i18n.lang(), STYLE["en"]),
                            data=json.dumps(data, ensure_ascii=False, indent=1))
+    return ask(prompt, set(data), DECISIONS, command, timeout)
+
+
+def ask(prompt: str, keys: set[str], decisions: tuple[str, ...], command: str, timeout: int) -> dict[str, dict]:
+    """summarizer 에 prompt 를 주고 {key: {"decision", "reason"}} JSON 을 받음. keys·decisions 밖의 값은 버림. 실패하면 빈 dict."""
     try:
         env = {**os.environ, "STONER_NO_RECORD": "1"}  # 판단용 에이전트 실행은 세션으로 기록하지 않음
         args, shell = command_args(command, command)
@@ -78,7 +83,7 @@ def judge(rows, command: str, now: float | None = None, timeout: int = 600) -> d
     except ValueError:
         return {}
     out = {}
-    for path, v in result.items() if isinstance(result, dict) else []:
-        if path in data and isinstance(v, dict) and v.get("decision") in DECISIONS:
-            out[path] = {"decision": v["decision"], "reason": str(v.get("reason") or "")}
+    for key, v in result.items() if isinstance(result, dict) else []:
+        if key in keys and isinstance(v, dict) and v.get("decision") in decisions:
+            out[key] = {"decision": v["decision"], "reason": str(v.get("reason") or "")}
     return out

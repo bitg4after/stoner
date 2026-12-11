@@ -84,4 +84,4 @@ hook 은 도구 호출마다 돌아서, 소스가 오염되면 설치된 모든 
 
 ## 정리
 
-`stoner clean` 은 `--apply` 전까지 미리보기. 로컬 변경도 반영 안 된 커밋도 없는 worktree 만, `--force` 없는 `git worktree remove` 로 지우고, 브랜치는 남기고, 지우기 직전에 git 으로 다시 확인하고, 열린 승인·대기 메모가 붙은 worktree 는 건너뜀. `--ai` 는 의견만 붙이고 지우는 건 사람이 정함.
+`stoner clean` 은 `--apply` 전까지 미리보기. 로컬 변경도 반영 안 된 커밋도 없는 worktree 만, `--force` 없는 `git worktree remove` 로 지우고, 브랜치는 남기고, 지우기 직전에 git 으로 다시 확인하고, 열린 승인·대기 메모가 붙은 worktree 는 건너뜀. `--ai` 는 의견만 붙이고 지우는 건 사람이 정함. `--ai --apply` 가 닫는 열린 에이전트 탭은 AI 가 '닫아도 됨' 이라 한 것뿐이고, 작업 중·권한 확인·질문 대기·dispatcher·지금 이 탭·다른 프로그램이 도는 탭은 AI 에 묻지 않고 남기며, 닫기 직전 화면을 다시 봄. 화면 글은 비밀값을 가린 뒤 summarizer 에 넘김.

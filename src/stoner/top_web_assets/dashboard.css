@@ -178,16 +178,23 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .row-worktree span { overflow: hidden; text-overflow: ellipsis; }
 .row-worktree small { flex: none; font-size: inherit; }
 [data-view="sessions"] tr:not(.inline-detail) > :nth-child(1) { width: 8.4ch; font-family: ui-monospace, monospace; box-sizing: content-box; white-space: nowrap; }
-[data-view="sessions"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4), :nth-child(5)) { width: 5.2rem; }
+[data-view="sessions"] tr:not(.inline-detail) > :nth-child(2) { width: 5.2rem; }
+[data-view="sessions"] tr:not(.inline-detail) > :nth-child(4) { width: 30%; }
+[data-view="sessions"] tr:not(.inline-detail) > :nth-child(5) { width: 11rem; }
 [data-view="sessions"] tr:not(.inline-detail) > :nth-child(6) { width: 6.25rem; }
+[data-view="sessions"] td[data-tone="warn"] ~ td:nth-child(5) { color: var(--wait); font-weight: 650; }
+.results[data-view="sessions"]:has(> aside:not([hidden])) tr:not(.inline-detail) > :nth-child(4) { display: none; }
 [data-view="sessions"] tr:not(.inline-detail) > :nth-child(7) { display: none; }
 [data-view="tasks"] tr:not(.inline-detail) > :nth-child(1) { width: 8.6rem; }
 [data-view="tasks"] tr:not(.inline-detail) > :nth-child(2) { width: 4rem; }
 [data-view="tasks"] tr:not(.inline-detail) > :nth-child(4) { width: 11rem; }
 [data-view="tasks"] tr:not(.inline-detail) > :nth-child(5) { width: 6.5rem; }
 [data-view="work"] tr:not(.inline-detail) > :nth-child(1) { width: 2rem; }
-[data-view="work"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(3), :nth-child(4), :nth-child(6), :nth-child(8)) { width: 6.3rem; }
-[data-view="work"] tr:not(.inline-detail) > :nth-child(5) { width: 3.4rem; }
+[data-view="work"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4)) { width: 7rem; }
+[data-view="work"] tr:not(.inline-detail) > :nth-child(5) { width: 9.5rem; }
+[data-view="work"] tr:not(.inline-detail) > :nth-child(6) { width: 6.5rem; }
+[data-view="work"] tr:not(.inline-detail) > :nth-child(7) { width: 6.25rem; }
+[data-view="work"] td[data-tone="warn"] ~ td:nth-child(5) { color: var(--wait); font-weight: 650; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(1) { width: 6.4rem; }
 :is([data-view="events"], [data-view="memos"], [data-view="messages"]) tr:not(.inline-detail) > :nth-child(3) { width: 8.5rem; }
 [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 6rem; }
@@ -206,9 +213,9 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   main { padding: .85rem 1rem; }
   .section-head { margin-bottom: .7rem; }
   th, td { padding: .5rem .65rem; }
-  [data-view="sessions"] tr:not(.inline-detail) > :is(:nth-child(4), :nth-child(5)),
+  [data-view="sessions"] tr:not(.inline-detail) > :is(:nth-child(1), :nth-child(2), :nth-child(4)),
   [data-view="tasks"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4)),
-  [data-view="work"] tr:not(.inline-detail) > :is(:nth-child(5), :nth-child(6), :nth-child(8)),
+  [data-view="work"] tr:not(.inline-detail) > :is(:nth-child(4), :nth-child(6), :nth-child(7)),
   :is([data-view="events"], [data-view="memos"]) tr:not(.inline-detail) > :nth-child(3),
   [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { display: none; }
   .results:has(.inline-detail) { grid-template-columns: minmax(0, 1fr); }

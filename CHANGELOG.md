@@ -6,8 +6,14 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Cleanup (AI) in `stoner top`: the web **Cleanup (AI)** button (write mode) and `C` in the TUI run the `stoner clean --ai` preview in the background with progress. The judgment list (worktrees and open tabs, with reasons) lets you pick only items `--apply` would handle, and applies just those after a confirm step, re-checking the protection rules against a fresh snapshot and screen right before each one.
+- `stoner clean --ai` now judges every open agent tab (cmux, herdr, Orca), not just tabs of removed worktrees. It passes the session state, tasks, handoffs, PRs, ticket, last turn end and the last screen lines (secrets masked) to the summarizer, which marks each tab safe to close, keep, or check yourself. It previews by default; with `--apply` it closes only 'safe to close' tabs, re-reading the screen and records right before closing and skipping any tab that started work in between. Tabs that are working, at a permission prompt or question, the dispatcher, this tab, or running another program are kept without asking the AI, and tabs with no agent session (your own shells and TUIs) are never candidates. The output shows the `--resume` command to reopen each closed session. (#236)
+
 ### Fixed
 
+- A dispatcher stuck at its own risky-action prompt is now detected as a prompt, not as "not responding". The watchdog alerts after `failover_dialog_sec`, auto-denies after `failover_deny_sec`, and if the prompt is still open after the new `failover_dialog_replace_sec` (default 10 min, 0 = off) it replaces the dispatcher without waiting for a button. Before, such a prompt was taken for closed as soon as its notice was posted, so the dispatcher sat for over an hour. The dispatcher's own prompt notices, in the channel and in the approval chat, now say that the dispatcher is stuck and channel requests are waiting.
 - Claude's `fast_read` no longer sends read-only commands that capture output into a variable to a permission prompt. `out=$(git merge-tree …)`, `URL=$(grep … web.log)` and `P=$(lsof -t -i :8080)` are allowed when the command inside the substitution is itself read-only. The captured value may only be used inside double quotes as an `echo`, `printf` or `test` argument, and only variables assigned earlier in the same command may be read. A substitution in the command-name position, an assignment to a name that changes shell behavior (`PATH`, `IFS`, names already in the environment), and anything touching Stoner data still ask. `git merge-tree` and `lsof` with a fixed option set are now read-only.
 - With `guard_evaluator=table`, an assignment from a command substitution (`out=$(…)`, also after `do`, `then` or `sudo`) is no longer reported as "command name comes from a variable or substitution". The rewritten text quoted the whole word (`'out=$()'`), so it was read back as a command named `out=$()`.
 

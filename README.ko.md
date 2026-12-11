@@ -126,7 +126,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | PR·Jira 상태 최신으로 맞추기 | `stoner sync` (주기 sync 를 켜 두면 10분마다 자동) |
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
 | Dispatcher 주기 점검 | `stoner check` · [알림과 하루 두 번 요약 설정](docs/guide/periodic-check.ko.md) |
-| 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지) |
+| 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지, 열린 에이전트 탭도 판정해 '닫아도 됨'만 닫음) |
 | 메모 남기기·보기 | `stoner memo --title "배포 후 점검" "대시보드에서 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체. 제목 생략 시 입력의 첫 줄 사용. `--edit <ID>`에도 `--title` 사용 가능) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
 | 지난 대화 세션 찾기 | `stoner search 로그인 리팩터링` (세션 제목 + 사용자가 쓴 말 + 에이전트 답변, 다시 여는 명령까지) |
 | 다른 세션에 메시지·작업 넘기기 | `stoner send "리뷰 부탁" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
@@ -160,6 +160,8 @@ Slack으로 전달할 때 원 요청 스레드에 같은 순서의 `choices`를 
 기본 웹 모드에서 할 일 상태 변경·태그 등록 및 편집, 제목이 있는 메모 작성·편집, 세션으로 메시지 전송, 설정 변경 가능. 웹의 설정 탭과 TUI의 설정 → Stoner 설정에서 `fast_read`, `guard_evaluator`, `guard_exceptions`, `attach_dirs`를 확인할 수 있음. 승인이 필요한 값을 TUI에서 저장하면 터미널에 표시된 숫자를 입력. 웹에서 저장한 경우 화면에 표시된 `stoner config approve` 명령을 터미널에서 실행해 승인. 변경과 메시지 전송을 막으려면 `stoner top --read-only` 사용.
 
 쓰기 모드와 읽기 전용 모드 모두 리포트 탭에서 주간 HTML 리포트를 로컬에 발행 가능. 요약 포함 여부를 선택할 수 있으며, 생성 중 다른 탭 사용 및 발행 이력에서 HTML 다시 열기 가능.
+
+정리(AI): 웹 머리줄의 **정리(AI)** 버튼(쓰기 모드)이나 TUI 의 `C` 로 `stoner clean --ai` 미리보기를 백그라운드로 돌림 (summarizer 필요). 판정이 끝나면 worktree·열린 탭마다 확정/AI: 지워도 됨/닫아도 됨/남김/직접 확인/보호와 이유를 보여 주고, 고를 수 있는 건 `--apply` 가 지우거나 닫는 항목뿐. 고른 것만 확인 단계(웹: 두 번 누름, TUI: `a` 뒤 `y`)를 거쳐 적용하고, 적용 직전에 새 스냅샷·화면으로 같은 보호 규칙을 다시 확인함. TUI 키: `R` 다시 판정, `x` 선택, `X` 추천 전부, `a` 적용.
 
 서버는 `127.0.0.1`에 연결을 열며 로컬 주소에 접근 토큰 포함. 주소는 내 컴퓨터에서만 사용. `stoner top --web-stop`으로 현재 DB의 대시보드 종료.
 
