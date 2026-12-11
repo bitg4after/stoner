@@ -45,7 +45,7 @@ ADDRESS_TYPES = ("session", "ticket", "worktree", "agent", "role")
 RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 # 바뀌면 listen 이 채널로 알리는 설정 (*_allowed_users 포함). 같은 사용자 권한의 세션이 DB 를 직접 고쳐 신뢰 판정·실행 명령을
 # 바꿀 수 있어서, 막지는 못해도 사용자가 알게 함 (보안 #14)
-WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "slack_webhook", "slack_relay_url",
+WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
 WATCHED_SETTINGS += ("bug_repo",)  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
@@ -1188,6 +1188,31 @@ def dispatcher_launch_profile(conn, sid: str | None) -> LaunchProfile:
     ).fetchone():
         return LaunchProfile("codex")
     return DEFAULT_LAUNCH
+
+
+AI_COMMANDS = {
+    "claude": 'claude -p --model sonnet --tools "" --strict-mcp-config',
+    "codex": "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check",
+}
+
+
+def default_ai_command(conn: sqlite3.Connection) -> str:
+    """Use the assigned dispatcher's engine, or an installed CLI if the engine is unknown."""
+    role = get_role(conn)
+    if role:
+        engine = dispatcher_launch_profile(conn, role.session_id).engine
+    else:
+        # A legacy launcher may name the executable directly. Presets only select a terminal.
+        launcher = store.get_setting(conn, "dispatcher_command", "")
+        argv = []
+        if launcher and not launcher.startswith("preset:") and store.command_approved_view(conn, "dispatcher_command", launcher):
+            try:
+                argv = shlex.split(launcher)
+            except ValueError:
+                pass
+        engine = Path(argv[0]).name if argv else ""
+    candidates = (engine,) if engine in AI_COMMANDS else AI_COMMANDS
+    return next((AI_COMMANDS[name] for name in candidates if shutil.which(name)), "")
 
 
 def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,

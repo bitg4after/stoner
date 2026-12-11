@@ -1306,3 +1306,48 @@ def test_doctor_compact_cli_preserves_required_exit_status(monkeypatch, capsys, 
     assert ("required example" in output) is not ok
     assert "optional example" not in output
     assert "[optional]" not in output
+
+
+@pytest.mark.parametrize(("agent", "launcher", "installed", "custom", "expected"), [
+    ("claude", "preset:cmux", {"claude", "codex"}, False, 'claude -p --model sonnet --tools "" --strict-mcp-config'),
+    ("codex", "preset:tmux", {"claude", "codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
+    (None, "/usr/local/bin/codex", {"claude", "codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
+    (None, "", {"claude", "codex"}, False, 'claude -p --model sonnet --tools "" --strict-mcp-config'),
+    (None, "", {"codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
+    ("codex", "preset:tmux", {"claude"}, False, ""),
+    ("claude", "preset:cmux", {"codex"}, False, ""),
+    (None, "", set(), False, ""),
+    ("codex", "preset:tmux", set(), True, ""),
+])
+def test_ai_commands_follow_dispatcher(monkeypatch, agent, launcher, installed, custom, expected):
+    from stoner import ingress, setup, store, top_tools, worklog
+
+    real_which = setup.shutil.which
+    monkeypatch.setattr(setup.shutil, "which", lambda name: f"/bin/{name}" if name in installed else
+                        None if name in {"claude", "codex"} else real_which(name))
+    conn = store.connect()
+    with conn:
+        if agent:
+            store.insert_session(conn, "dispatcher-test", agent, "", [], "", None, 1)
+            ingress.assign(conn, "dispatcher-test", 1)
+        if launcher:
+            store.set_setting(conn, "dispatcher_command", launcher)
+            if not launcher.startswith("preset:"):
+                store.approve_setting(conn, "dispatcher_command")
+        if custom:
+            for key, command in (("summarizer", "my-summary --json"), ("doctor_command", "my-doctor --brief")):
+                store.set_setting(conn, key, command)
+                store.approve_setting(conn, key)
+
+    summarizer = "my-summary --json" if custom else expected
+    doctor = "my-doctor --brief" if custom else expected
+    assert worklog.summarizer(conn) == worklog.summarizer(conn, read_only=True) == summarizer
+    assert top_tools.command(conn) == doctor
+
+    rows = {row.name: row for row in setup.checks()}
+    for label, command in (("summarizer (report 요약 문단)", summarizer), ("doctor_command (AI 진단)", doctor)):
+        assert rows[label].ok == bool(command)
+        assert rows[label].detail == ("사용자 지정 명령" if custom else command)
+    if not custom:
+        assert store.get_setting(conn, "summarizer", "") == store.get_setting(conn, "doctor_command", "") == ""
+    conn.close()

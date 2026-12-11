@@ -10,12 +10,44 @@ import time
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_tools, updates
 
 _EN = {
     "Stoner 설정": "Stoner configuration",
+    "도구": "Tools", "설정 › 도구": "Settings › Tools", "listen 다시 시작·doctor 점검·AI 진단": "Restart listen · doctor · AI diagnosis",
+    "실행 중…": "Running…", "결과 있음": "Result ready",
+    "기본: {command}": "Default: {command}", "설정한 명령 (승인됨)": "Configured command (approved)",
+    "설정한 명령 · 승인 필요: stoner config approve {key}": "Configured command · needs approval: stoner config approve {key}",
+    "listen 다시 시작": "Restart listen",
+    "Enter: 채널 수신(stoner listen)을 끄고 바로 다시 띄움 (launchd)":
+        "Enter: stop channel listening (stoner listen) and start it again (launchd)",
+    "doctor 점검": "Doctor check", "Enter: stoner doctor 실행 (설치·연동 점검)": "Enter: run stoner doctor (install and integration checks)",
+    "AI 진단": "AI diagnosis",
+    "Enter: doctor 결과·listen·watchdog 로그를 AI 에게 보내 원인과 고칠 방법을 받음":
+        "Enter: send doctor results and listen/watchdog logs to an AI for causes and fixes",
+    "doctor 결과 보기": "View doctor result", "AI 진단 결과 보기": "View AI diagnosis",
+    "AI 진단 명령 바꾸기": "Change the AI diagnosis command",
+    "AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요":
+        "Install the dispatcher engine's CLI or set doctor_command to use AI diagnosis",
+    "Stoner 설정 › doctor 진단 (doctor_command)": "Stoner configuration › Doctor (doctor_command)",
+    "doctor 결과": "Doctor result", "AI 진단 결과": "AI diagnosis", "결과 없음": "No result",
+    "doctor 점검 시작 · 끝나면 결과 줄이 생김": "Doctor started · a result row appears when done",
+    "AI 진단 시작 · 끝나면 결과 줄이 생김": "AI diagnosis started · a result row appears when done",
+    "이미 실행 중": "Already running",
+    "m 메시지": "m message", "할 일 줄에서 m": "Press m on a task row",
+    "맡은 세션 없음 → 보낼 곳 없음": "No owning session → nowhere to send",
+    "맡은 세션이 끝남 → 보낼 수 없음": "The owning session ended → cannot send",
+    "문서": "Docs", "파일": "File", "길이": "Length", "{n}줄": "{n} lines", "문서 없음": "No docs",
     "설정 › Stoner 설정": "Settings › Stoner configuration",
+    "설정 › Stoner 설정 › {name}": "Settings › Stoner configuration › {name}",
+    "‹ Stoner 설정으로": "‹ Stoner configuration", "{n}개 · 고칠 수 있음 {m}": "{n} · {m} editable",
+    "top·report·알림 글의 언어": "language of top, reports and notices",
+    "목록 모양 (배지·패널·표)": "list look (badge, panel, table)",
+    "터미널 화면 색 (report 색은 Stoner 설정 › 리포트)": "terminal colors (report colors: Stoner configuration › Report)",
+    "stoner config 전체를 주제별로 (리포트·작업 세션·탭 정리·dispatcher 등)":
+        "every stoner config key by topic (report, work sessions, tab lanes, dispatcher, …)",
     "←→ 값 고르기": "←→ choose value",
     "폴더 입력 (콜론으로 구분)": "Enter folders (colon-separated)",
     "저장할 수 없는 값": "Invalid setting value",
@@ -549,12 +581,28 @@ def settings_section(conn, page: str | None = None) -> Section:
     headers = [t("항목"), t("값"), t("설명")]
     if page == "config":
         items = [cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:")]
-        for key, (_, _, description) in top_config.SETTINGS.items():
-            raw, value = top_config.current(conn, key)
-            note = top_config.approval_note(conn, key, value, raw)
-            items.append(cell_item([(key, "accent"), (top_config.t("가려진 값") if value is None else value or "—", "badge"),
-                                    (note or top_config.t(description), "muted")], "setting", f"config:{key}"))
+        for gid, name, keys in top_config.groups():
+            editable = sum(1 for key in keys if key in top_config.SETTINGS)
+            items.append(cell_item([(name, "accent"), (t("{n}개 · 고칠 수 있음 {m}", n=len(keys), m=editable), "badge"),
+                                    (", ".join(keys[:4]) + (" …" if len(keys) > 4 else ""), "muted")],
+                                   "setting", f"page:config:{gid}"))
         return Section(t("설정 › Stoner 설정"), items, tab=t("설정"), headers=headers)
+    if page and page.startswith("config:"):
+        gid = page.split(":", 1)[1]
+        name, keys = next(((n, k) for g, n, k in top_config.groups() if g == gid), ("?", []))
+        items = [cell_item([(t("‹ Stoner 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")],
+                           "setting", "page:config")]
+        for key in keys:
+            value, editable = top_config.shown(conn, key)
+            if editable:
+                raw, current = top_config.current(conn, key)
+                note = top_config.approval_note(conn, key, current, raw)
+                ref = f"config:{key}"
+            else:
+                note, ref = top_config.read_only_note(key), f"config_ro:{key}"
+            items.append(cell_item([("   " + key, "accent" if editable else "muted"), (value, "badge"),
+                                    (top_config.describe(key) + (f" · {note}" if note else ""), "muted")], "setting", ref))
+        return Section(t("설정 › Stoner 설정 › {name}", name=name), items, tab=t("설정"), headers=headers)
     rules, fixed = prod.rules(conn), prod.confirmed(conn)
     repos = sorted(prod.repo_paths(conn))
     if page == "prod":
@@ -571,17 +619,22 @@ def settings_section(conn, page: str | None = None) -> Section:
         return Section(t("설정 › 운영 브랜치"), items, tab=t("설정"), headers=headers)
     if page == "peer":
         return _peer_settings(conn, headers)
+    if page == "tools":
+        return _tools_settings(conn, headers)
     lang = i18n.lang()
     style = store.get_setting(conn, "tui_style", "badge")
     palette = store.get_setting(conn, "palette", "terminal")
     palette = palette if palette in PALETTES else "terminal"
     items = [
         cell_item([(t("언어"), "accent"), (t(LANG_LABELS[lang]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "lang"),
+                   (t("top·report·알림 글의 언어") + " · " + t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")],
+                  "setting", "lang"),
         cell_item([(t("TUI 스타일"), "accent"), (t(STYLE_LABELS[style]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "style"),
+                   (t("목록 모양 (배지·패널·표)") + " · " +t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")],
+                  "setting", "style"),
         cell_item([(t("색상 팔레트"), "accent"), (t(PALETTES[palette]["label"]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p"), "muted")], "setting", "palette"),
+                   (t("터미널 화면 색 (report 색은 Stoner 설정 › 리포트)") + " · "
+                    + t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p"), "muted")], "setting", "palette"),
     ]
     # 레포별 운영 기준 (clean·top·report 가 같이 씀). 하위 화면에서 레포마다 고침
     guessed = sum(1 for repo in repos if repo not in fixed)
@@ -593,8 +646,48 @@ def settings_section(conn, page: str | None = None) -> Section:
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
                             (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],
                            "setting", "page:peer" if relay else "page:"))
-    items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""), (t("Enter 열기"), "muted")], "setting", "page:config"))
+    items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""),
+                            (t("stoner config 전체를 주제별로 (리포트·작업 세션·탭 정리·dispatcher 등)") + " · " + t("Enter 열기"),
+                             "muted")], "setting", "page:config"))
+    items.append(cell_item([(t("도구"), "accent"), ("", ""),
+                            (t("listen 다시 시작·doctor 점검·AI 진단") + " · " + t("Enter 열기"), "muted")],
+                           "setting", "page:tools"))
     return Section(t("설정"), items, tab=t("설정"), headers=headers)
+
+
+def _tools_settings(conn, headers) -> Section:
+    """설정 › 도구. doctor·AI 진단은 뒤에서 돌고, 끝나면 결과 줄이 생김 (Enter 로 보기)."""
+    def state(name):
+        return t("실행 중…") if name in top_tools.RUNNING else t("결과 있음") if name in top_tools.RESULTS else t("실행")
+
+    setting = store.get_setting(conn, top_tools.COMMAND, "")
+    try:
+        resolved = top_tools.command(conn, read_only=True)
+    except PermissionError:
+        command = t("설정한 명령 · 승인 필요: stoner config approve {key}", key=top_tools.COMMAND)
+    else:
+        if not resolved:
+            command = t("AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요")
+        elif setting.strip():
+            command = t("설정한 명령 (승인됨)")
+        else:
+            command = t("기본: {command}", command=resolved)
+    items = [
+        cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:"),
+        cell_item([(t("listen 다시 시작"), "accent"), (t("실행"), "badge"),
+                   (t("Enter: 채널 수신(stoner listen)을 끄고 바로 다시 띄움 (launchd)"), "muted")], "setting", "tool:listen"),
+        cell_item([(t("doctor 점검"), "accent"), (state("doctor"), "badge"),
+                   (t("Enter: stoner doctor 실행 (설치·연동 점검)"), "muted")], "setting", "tool:doctor"),
+        cell_item([(t("AI 진단"), "accent"), (state("ai"), "badge"),
+                   (t("Enter: doctor 결과·listen·watchdog 로그를 AI 에게 보내 원인과 고칠 방법을 받음") + " · " + command,
+                    "muted")], "setting", "tool:ai"),
+    ]
+    for name, label in (("doctor", t("doctor 결과 보기")), ("ai", t("AI 진단 결과 보기"))):
+        if name in top_tools.RESULTS:
+            items.append(cell_item([(label, "accent"), ("", ""), (t("Enter 열기"), "muted")], "tool", name))
+    items.append(cell_item([(t("AI 진단 명령 바꾸기"), "accent"), ("", ""),
+                            (t("Stoner 설정 › doctor 진단 (doctor_command)"), "muted")], "setting", "page:config:doctor"))
+    return Section(t("설정 › 도구"), items, tab=t("설정"), headers=headers)
 
 
 def _peer_settings(conn, headers) -> Section:
@@ -774,7 +867,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
          "warn" if tiers_all[classify.ASK] else ""),
         (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
-    ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
+    ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
     summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
@@ -795,7 +888,21 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         messages,
         memos,
         settings_section(conn, settings_page),
+        docs_section(),
     ]
+
+
+def docs_section() -> Section:
+    """문서 탭: README·docs 를 지금 언어로 주제별로. Enter 로 본문."""
+    items = []
+    for _, topic, docs in top_docs.topics():
+        items.append(cell_item([(f"▾ {topic}", "brand"), ("", ""), ("", "")]))  # 주제 머리줄 (고를 수 없음)
+        items += [cell_item([("   " + title, "accent"), (str(Path(base).parent / found.name), "muted"),
+                             (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
+                  for base, title, found in docs]
+    if not items:
+        items = [cell_item([(t("문서 없음"), "muted"), ("", ""), ("", "")])]
+    return Section(t("문서"), items, tab=t("문서"), headers=[t("문서"), t("파일"), t("길이")])
 
 
 WORK_CHANGE_EVENTS = ("jira_status_changed", "pr_opened", "pr_merged", "pr_closed", "pr_state_changed",
@@ -1367,6 +1474,13 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
     if kind == "clean":  # C: 정리(AI) — stoner clean --ai 미리보기·고른 것 적용 (top_clean)
         from stoner import top_clean
         return top_clean.t("정리(AI)"), top_clean.tui_lines(now)
+    if kind == "tool":
+        title = t("doctor 결과") if ref == "doctor" else t("AI 진단 결과")
+        return title, [line for raw in (top_tools.RESULTS.get(ref) or t("결과 없음")).splitlines()
+                       for line in memo.wrap(raw, cols)]
+    if kind == "doc":
+        title = dict((base, name) for base, name, _ in top_docs.available()).get(ref, ref)
+        return title, [line for raw in (top_docs.read(ref) or t("문서 없음")).splitlines() for line in memo.wrap(raw, cols)]
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
     if kind in ("session", "open_session"):
@@ -2052,6 +2166,13 @@ class App:
                 conn.close()
             self.reload()
             return
+        if item and item.kind == "setting" and item.ref.startswith("tool:"):
+            self.run_tool(item.ref.split(":", 1)[1])
+            return
+        if item and item.kind == "setting" and item.ref.startswith("config_ro:"):
+            key = item.ref.split(":", 1)[1]
+            self.message = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
+            return
         if item and item.kind == "setting" and item.ref.startswith("config:"):
             key = item.ref.split(":", 1)[1]
             conn = store.connect()
@@ -2077,6 +2198,29 @@ class App:
             self.message = t("열 수 없는 항목")
             return
         self.open_detail(item.kind, item.ref)
+
+    def run_tool(self, name: str) -> None:
+        if name == "listen":
+            _, text = top_tools.restart_listen()
+            self.message = text.splitlines()[-1] if text else ""
+        elif name == "doctor":
+            started = top_tools.start("doctor", top_tools.doctor_report)
+            self.message = t("doctor 점검 시작 · 끝나면 결과 줄이 생김") if started else t("이미 실행 중")
+        else:
+            conn = store.connect()
+            try:
+                command = top_tools.command(conn)
+            except PermissionError as exc:
+                self.message = str(exc)
+                return
+            finally:
+                conn.close()
+            if not command:
+                self.message = t("AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요")
+                return
+            started = top_tools.start("ai", lambda: top_tools.diagnose(command, top_tools.doctor_report()))
+            self.message = t("AI 진단 시작 · 끝나면 결과 줄이 생김") if started else t("이미 실행 중")
+        self.reload()
 
     def save_config(self, key: str, value: str) -> bool:
         if not top_config.valid(key, value):
@@ -2127,8 +2271,8 @@ class App:
             self._peer_call()
         self.reload()
         items = self.sections[self.active].items
-        self.cursor[self.active] = 1 if page else next(
-            (i for i, it in enumerate(items) if it.ref == f"page:{previous}"), 0)
+        self.cursor[self.active] = next((i for i, it in enumerate(items) if it.ref == f"page:{previous}"),
+                                        1 if page else 0)
 
     def _peer_call(self, fn=None) -> None:
         """relay 의 받는 사람 정책 읽기(fn 없음)·고치기. 실패는 아래 줄 알림으로."""
@@ -2291,7 +2435,8 @@ class App:
             try:
                 with conn:
                     mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=c["sid"],
-                                       body=text, now=time.time(), subject=text[:40], priority="wake")
+                                       body=text, now=time.time(), subject=text[:40], priority="wake",
+                                       reply_to=c.get("reply_to"))
                     adapters.push(conn, time.time())  # Codex 등은 herdr 알림, Claude 는 대기 hook 이 깨움
             finally:
                 conn.close()
@@ -2344,6 +2489,27 @@ class App:
     def cheer(self) -> None:
         if not any(word in self.message for word in ("실패", "불가", "없음", "failed", "cannot", "nothing")):
             self.happy_until = time.time() + 2.5
+
+    def message_task(self) -> None:
+        """할 일 → 맡은 세션에 메시지 (원 handoff 에 이어서). 맡은 세션이 없거나 끝났으면 이유만."""
+        item = self.selected()
+        kind, ref = self.detail[2:] if self.detail else (item.kind, item.ref) if item else (None, None)
+        if kind != "task":
+            self.message = t("할 일 줄에서 m")
+            return
+        conn = store.connect()
+        try:
+            task = tasks.get(conn, int(ref))
+            session = conn.execute("SELECT ended_at FROM agent_session WHERE session_id = ?",
+                                   (task.owner,)).fetchone() if task and task.owner else None
+        finally:
+            conn.close()
+        if not task or not task.owner:
+            self.message = t("맡은 세션 없음 → 보낼 곳 없음")
+        elif not session or session[0] is not None:
+            self.message = t("맡은 세션이 끝남 → 보낼 수 없음")
+        else:
+            self.compose = {"sid": task.owner, "text": "", "mode": "stoner", "reply_to": task.handoff_id}
 
     def go(self) -> None:
         kind, ref = self.target()
@@ -2471,6 +2637,10 @@ class App:
                 self.toggle_memo(self.detail[3] if self.detail[2] == "memo" else line.ref)
             elif key == ord("e") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
+            elif key == ord("m") and self.detail[2] == "task":
+                self.message_task()
+            elif key == ord("m") and line and line.kind in ("session", "open_session"):  # 작업 상세의 세션 줄
+                self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event"):
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
@@ -2533,7 +2703,8 @@ class App:
                 self.on_tabs = False
         elif key in (curses.KEY_LEFT, ord("h"), 27) and self.settings_page \
                 and self.sections[self.active].tab == t("설정"):
-            self.open_settings_page(None)  # 하위 화면에서는 ←·Esc 가 설정으로
+            # 하위 화면에서는 ←·Esc 가 한 단계 위로 (주제 → Stoner 설정 → 설정)
+            self.open_settings_page("config" if self.settings_page.startswith("config:") else None)
         elif key in (curses.KEY_LEFT, ord("h")):
             self.on_tabs = True
         elif key in (curses.KEY_DOWN, ord("j")):
@@ -2582,6 +2753,8 @@ class App:
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0
             self.reload()
+        elif key == ord("m") and self.sections[self.active].meta.get("board"):
+            self.message_task()
         elif key == ord("t") and self.sections[self.active].meta.get("board"):
             conn = store.connect()
             try:
@@ -2723,7 +2896,7 @@ class App:
         if self.detail:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
-                     "session": [t("Enter/g 세션 이동"), t("c ID 복사")],
+                     "session": [t("Enter/g 세션 이동"), t("m 메시지"), t("c ID 복사")],
                      "open_unit": [t("→/Enter 작업 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
@@ -2763,7 +2936,7 @@ class App:
             extra = [t("→/Enter 상세"), t("t 계보"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [*aud, t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
-            return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
+            return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("m 메시지"), t("c ID 복사"), t("f 거르기"),
                     t("t 태그"), t("r 갱신"), t("q 종료")]
         if item and item.kind == "setting":
             back = t("← 설정으로") if self.settings_page else t("← 탭으로")
@@ -2831,7 +3004,7 @@ class App:
         if self.detail:
             if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
                 self.detail_w = w
-                if self.detail[2] in {"memo", "message", "event"}:
+                if self.detail[2] in {"memo", "message", "event", "doc", "tool"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:

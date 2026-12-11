@@ -27,7 +27,7 @@ def test_add_for_user_is_stored_and_shown(conn):
 
 def test_cli_for_user(conn, monkeypatch, capsys):
     from stoner import cli
-    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--for-user", "--session", "sess-1", "회의 전 자료 정리"])
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--for-user", "--session", "sess-1", "--title", "자료", "회의 전 자료 정리"])
     cli.main()
     assert "사용자용" in capsys.readouterr().out
     m = memo.find(conn)[0]
@@ -36,11 +36,11 @@ def test_cli_for_user(conn, monkeypatch, capsys):
 
 def test_mcp_for_user_and_routine(conn):
     from stoner import mcp_server
-    got = mcp_server.call("memo", {"body": "사용자가 말한 마감 정리", "for_user": True, "session": "sess-1"})
+    got = mcp_server.call("memo", {"title": "마감", "body": "사용자가 말한 마감 정리", "for_user": True, "session": "sess-1"})
     assert "사용자용" in got
     assert memo.find(conn)[0].for_user
     assert "for_user" in mcp_server.ROUTINE_FIELDS["memo"]
-    mcp_server.call("memo", {"body": "그냥 기록", "for_user": False})
+    mcp_server.call("memo", {"title": "그냥 기록", "body": "", "for_user": False})
     assert not next(m for m in memo.find(conn) if m.body == "그냥 기록").for_user
 
 

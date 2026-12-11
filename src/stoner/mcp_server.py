@@ -164,7 +164,8 @@ def call(name: str, args: dict) -> str:
             lineage = mailbox._ancestors(os.getpid()) if reassign else None
             verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
-                target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
+                # 원 발신자가 external:<채널> 이면 그 채널로, 자기 자신이면 원 메시지의 받는 곳으로 (#233)
+                target = mailbox.reply_target(conn, args["reply_to"], sender)
                 if not target:
                     raise ValueError(t("mcp.reply_denied", id=args["reply_to"]))
                 kind, (to_type, to_value, orig_ticket) = "reply", target
@@ -271,6 +272,8 @@ def call(name: str, args: dict) -> str:
             fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
             if name in ("memo", "memo_edit"):
                 body, title = args["body"], args.get("title")
+                if name == "memo" and not (isinstance(title, str) and title.strip()):  # 새 메모는 제목 필수
+                    raise ValueError(t("mcp.memo_title_required"))
                 content = memo.with_title(body, title)
                 if name == "memo":
                     mid = memo.add(conn, content, now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
@@ -376,14 +379,81 @@ def handle(req: dict) -> dict | None:
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
 
+STARTED = time.time()
+_stale_cache: list = [0.0, None]  # (확인 시각, 안내) — 30초에 한 번만 파일을 봄
+
+
+def _installed_instead(module, started: float, brew_prefix=None) -> str | None:
+    """#234: 이 프로세스가 불러온 stoner 코드(module)가 지금 설치본과 다르면 설치된 버전 ('?' = 모름). 같으면 None.
+    - Homebrew: opt 링크(brew_prefix)가 가리키는 버전 폴더가 module 이 든 버전 폴더와 다름 (업그레이드 뒤 옛 Cellar 로 도는 중)
+    - 공통: module 폴더가 없어짐, 또는 그 안 코드가 시작 뒤 바뀜 (같은 경로에 새 버전이 깔림)"""
+    from pathlib import Path
+
+    from stoner import install, stale
+    module = Path(module)
+    if brew_prefix is not None:
+        current = (Path(brew_prefix) / "libexec").resolve()
+        if not str(module.resolve()).startswith(str(current) + os.sep):
+            return current.parent.name if current.exists() else "?"
+    if not module.is_dir():
+        return "?"
+    if stale.code_mtime(module) > started + 1:
+        return install._version_of(module) or "?"
+    return None
+
+
+def stale_notice(now: float | None = None) -> str | None:
+    """오래 떠 있는 이 Python MCP 서버가 옛 코드면 도구 결과 끝에 붙일 안내. 한 번짜리(Rust 가 넘긴 요청)는 해당 없음."""
+    from pathlib import Path
+
+    import stoner
+    from stoner import distribution
+    now = time.time() if now is None else now
+    if now - _stale_cache[0] < 30:
+        return _stale_cache[1]
+    notice = None
+    try:
+        module = Path(stoner.__file__).parent
+        if (installed := _installed_instead(module, STARTED, distribution.brew_prefix())) is not None:
+            notice = t("mcp.stale_server", version=stoner_version(), installed=installed)
+    except Exception:  # noqa: BLE001 — 안내용이라 실패해도 도구 결과는 그대로
+        notice = None
+    _stale_cache[:] = [now, notice]
+    return notice
+
+
+_VERSION_AT_START: list = []
+
+
+def stoner_version() -> str:
+    """시작할 때 불러온 코드의 버전 (뒤에 파일이 바뀌어도 그대로)"""
+    if not _VERSION_AT_START:
+        from stoner import install
+        _VERSION_AT_START.append(install.code_identity()["version"] or "?")
+    return _VERSION_AT_START[0]
+
+
+def _with_notice(resp: dict, notice: str) -> dict:
+    if isinstance(content := (resp.get("result") or {}).get("content"), list):
+        content.append({"type": "text", "text": notice})
+    elif isinstance(err := resp.get("error"), dict) and isinstance(err.get("message"), str):
+        err["message"] += "\n\n" + notice
+    return resp
+
+
 def main() -> None:
+    stoner_version()  # 시작 때 버전을 잡아 둠
     for line in sys.stdin:
         if not line.strip():
             continue
         try:
-            resp = handle(json.loads(line))
+            req = json.loads(line)
+            resp = handle(req)
         except json.JSONDecodeError:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+            req, resp = None, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        if resp is not None and isinstance(req, dict) and req.get("method") == "tools/call" \
+                and (notice := stale_notice()):
+            resp = _with_notice(resp, notice)
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()

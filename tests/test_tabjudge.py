@@ -142,10 +142,15 @@ def test_clean_ai_runs_tab_judge_only_with_summarizer(tmp_path, monkeypatch):
     monkeypatch.setattr(tabjudge, "run", lambda apply, command: calls.append((apply, command)))
     args = Namespace(root=str(tmp_path), idle_days=14, apply=True, interactive=False, ai=True)
     monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
-    cli.cmd_gc(args)
+    from stoner import ingress
+    with monkeypatch.context() as missing_cli:
+        missing_cli.setattr(ingress.shutil, "which", lambda name: None)
+        cli.cmd_gc(args)
     assert calls == []
+
+    cli.cmd_gc(args)
     monkeypatch.setenv("STONER_SUMMARIZER", "claude -p")
     cli.cmd_gc(args)
     args.ai = False
     cli.cmd_gc(args)
-    assert calls == [(True, "claude -p")]
+    assert calls == [(True, 'claude -p --model sonnet --tools "" --strict-mcp-config'), (True, "claude -p")]

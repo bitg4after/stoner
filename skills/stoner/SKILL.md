@@ -83,6 +83,7 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 - 메모는 짧은 제목 한 줄과 자세한 본문으로 작성. 제목을 따로 넘기지 않으면 입력의 첫 줄이 제목. 목록에는 제목과 나머지 줄 수 표시.
 - MCP: `memo`(title, body, ticket) · `memos`(ticket, query, include_done) · `memos`(id) 한 건 전체 · `memo_edit`(id, title, body — 제목·본문을 통째로 바꾸므로 먼저 `memos`(id)로 확인) · `memo_done`(id, undo)
 - stoner 자체가 오류를 내거나 느리면: MCP `bug_draft`(description, incident) — 가린 초안 요약과 [이슈 올리기] 버튼이 사용자 채널로 감. 이슈는 사용자만 올림 (직접 `gh issue create` 하지 말 것)
+- 새 메모는 제목 필수: MCP `memo`(title, body) · CLI `--title`. 제목 없이 남기면 거절됨. 제목에 티켓 키를 다시 붙이지 말 것 (작업이 이미 [APP-1] 로 표시됨)
 - CLI: `stoner memo --title "제목" "본문" [--ticket APP-1]` · `stoner memo` (열린 메모) · `stoner memo --show ID` (한 건 전체, 줄바꿈 그대로) · `stoner memo --search 키워드` · `stoner memo --edit ID --title "새 제목" "새 본문"` · `stoner memo --done ID` · `--all` 끝낸 것까지
 - ticket 을 안 주면 지금 위치한 worktree 의 티켓에 붙고, 남긴 세션도 기록됨 (Codex 는 `--session`/`session` 으로 세션 ID 를 넘김)
 - 사용자용 표시: 사용자가 "메모해 둬" 라고 했거나, 대화를 보고 **사용자가 나중에 볼 수 있게** 남기는 메모(사용자가 내린 결정·약속한 일·사용자가 챙겨야 할 것)는 MCP `memo`(…, for_user=true) / CLI `stoner memo --for-user "내용"` 로 남김. top 의 위 '사용자' 탭에 나옴. 에이전트 자신의 작업 기록·대기 메모에는 붙이지 말 것 (에이전트 탭)

@@ -29,6 +29,12 @@ _EN = {
     "allow · 끄려면 stoner config set fast_read off": "allow · disable with stoner config set fast_read off",
     "{mode} · 켜려면 stoner config set fast_read allow": "{mode} · enable with stoner config set fast_read allow",
     "패키지 업데이트": "package updates",
+    "떠 있는 MCP 서버 버전": "running MCP server version", "MCP 서버 버전": "MCP server version",
+    "옛 코드 {n}개: {who}": "{n} on old code: {who}", "모두 설치본과 같음": "all match the installed version",
+    "세션 {sid}": "session {sid}",
+    "업그레이드 전 코드로 도는 MCP 서버 → 새 도구가 안 보이거나 import 오류. 그 세션에서 /mcp 로 stoner 를 다시 연결하거나 세션을 다시 시작":
+        "MCP servers still on pre-upgrade code → new tools missing or import errors. Reconnect stoner with /mcp in "
+        "that session or restart it",
     "필수": "required", "선택": "optional", "있음": "ok", "없음": "missing",
     "Python 3.11 이상": "Python 3.11+", "stoner 명령 (PATH)": "stoner command (PATH)",
     "에이전트 (Claude Code 또는 Codex)": "agent (Claude Code or Codex)",
@@ -63,8 +69,10 @@ _EN = {
     "없으면 top 에서 티켓을 브라우저로 못 엶": "without it top cannot open tickets in the browser",
     "없으면 report --slack 못 씀": "without it report --slack is unavailable",
     "summarizer (report 요약 문단)": "summarizer (report summary paragraph)",
-    "없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')":
-        "without it report --summarize is unavailable (e.g. stoner config set summarizer 'claude -p')",
+    "doctor_command (AI 진단)": "doctor_command (AI diagnosis)",
+    "사용자 지정 명령": "custom command",
+    "dispatcher 엔진의 CLI 를 설치하거나 stoner config set {key} '<명령>' 으로 설정":
+        "install the dispatcher engine's CLI or configure it with stoner config set {key} '<command>'",
     "필수 항목 {n}개 없음 → 위 항목부터 설치 필요": "{n} required items missing → install them first",
     "필수 항목 모두 있음": "all required items present",
     "작업 폴더 {root} 없음": "work folder {root} not found",
@@ -213,12 +221,34 @@ def _integrations() -> _Integrations:
     return _Integrations(_hooks_installed(), _mcp_installed(), [p for p in install.SKILL_TARGETS if install.skill_linked(p)])
 
 
+def _stale_mcp(conn) -> list[str]:
+    from stoner import stale
+    try:
+        return stale.mcp_servers(conn)
+    except Exception:  # noqa: BLE001 — ps 를 못 읽어도 doctor 는 계속
+        return []
+
+
 def checks(*, root: str | None = None, integrations: _Integrations | None = None) -> list[Check]:
+    from stoner import ingress, top_tools, worklog
+
     conn = store.connect(own_schema=True)  # setup 은 지금 코드 기준으로 스키마를 맞춤 (더 새 코드 기록이 있어도)
     try:
         jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
         webhook = os.environ.get("STONER_SLACK_WEBHOOK") or store.get_setting(conn, "slack_webhook", "")
-        summarizer = os.environ.get("STONER_SUMMARIZER") or store.get_setting(conn, "summarizer", "")
+        ai_checks = []
+        for key, label, resolver in (
+            ("summarizer", "summarizer (report 요약 문단)", worklog.summarizer),
+            ("doctor_command", "doctor_command (AI 진단)", top_tools.command),
+        ):
+            try:
+                command = resolver(conn, read_only=True)
+            except (SystemExit, PermissionError) as exc:
+                ai_checks.append(Check(t(label), False, False, missing_effect=str(exc)))
+            else:
+                detail = t("사용자 지정 명령") if command and command not in ingress.AI_COMMANDS.values() else command
+                ai_checks.append(Check(t(label), False, bool(command), detail,
+                                       t("dispatcher 엔진의 CLI 를 설치하거나 stoner config set {key} '<명령>' 으로 설정", key=key)))
         dispatcher = store.get_setting(conn, "dispatcher_command", "")
         principles = store.get_setting(conn, "dispatcher_principles", "").strip()
         from stoner import watchdog
@@ -234,6 +264,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
     from stoner.git_scan import scanner_binary  # git_scan 은 무거워서 점검할 때만
     conn = store.connect()
     up_to_date, update_text = updates.summary(conn)  # 확인은 주기 sync·top·status 가 하루 한 번 (바로: update --check)
+    stale_mcp = _stale_mcp(conn)  # #234: 업그레이드 전 코드로 떠 있는 MCP 서버 (세션 이름은 DB 에서)
     conn.close()
     brewed = distribution.brew_prefix() is not None
     scan_bin = scanner_binary()
@@ -257,6 +288,12 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         Check(t("hook 등록"), True, bool(hooks) and set(agents) <= set(hooks), ", ".join(hooks),
               t("없으면 세션 기록이 안 남음")),
         Check(t("MCP 서버 등록"), False, bool(mcp), ", ".join(mcp), t("없으면 에이전트가 메시지 도구를 못 씀 (CLI 는 됨)")),
+        Check(t("떠 있는 MCP 서버 버전"), False, not stale_mcp,
+              t("옛 코드 {n}개: {who}", n=len(stale_mcp), who=", ".join(stale_mcp[:8]) + (" …" if len(stale_mcp) > 8 else ""))
+              if stale_mcp else t("모두 설치본과 같음"),
+              t("업그레이드 전 코드로 도는 MCP 서버 → 새 도구가 안 보이거나 import 오류. 그 세션에서 /mcp 로 stoner 를 다시 연결하거나 "
+                "세션을 다시 시작"),
+              compact_label=t("MCP 서버 버전")),
         Check(t("스킬 연결"), False, bool(skills), ", ".join(skills), t("없으면 에이전트가 stoner 사용법을 모름")),
         Check(t("gh (GitHub CLI)"), False, bool(_which("gh")), _which("gh") or "",
               t("없으면 PR 상태·머지 감지·자동정리 판정 안 함")),
@@ -277,8 +314,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         Check(t("Jira 주소 (설정 jira_url)"), False, bool(jira_url), jira_url, t("없으면 top 에서 티켓을 브라우저로 못 엶")),
         Check(t("Slack webhook (report 발행)"), False, bool(webhook), t("있음") if webhook else "",
               t("없으면 report --slack 못 씀")),
-        Check(t("summarizer (report 요약 문단)"), False, bool(summarizer), summarizer,
-              t("없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')")),
+        *ai_checks,
         Check(t("Slack 채널 (stoner listen --channel slack)"), False, slack_ok, slack_detail,
               f"{slack_detail} {slack_missing}".strip()),
         Check(t("dispatcher 자동 기동 (설정 dispatcher_command)"), False, bool(dispatcher), dispatcher,

@@ -58,6 +58,8 @@ def test_gc_lookup_warnings_keep_pr_only_cleanup(tmp_path, monkeypatch, capsys, 
 def test_gc_ai_without_summarizer_shows_normal_dry_run(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("STONER_LANG", "en")
     monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name in {"claude", "codex"} else real_which(name))
     confirmed = Row(git_scan.Worktree("repo", tmp_path / "confirmed", "fix/confirmed", "abc"),
                     [], None, None, Verdict(AUTO, ["PR 머지됨"]))
     review = Row(git_scan.Worktree("repo", tmp_path / "review", "fix/review", "def"),
