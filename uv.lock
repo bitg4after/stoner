@@ -990,7 +990,7 @@ wheels = [
 
 [[package]]
 name = "stoner"
-version = "0.2.6"
+version = "0.2.7"
 source = { editable = "." }
 
 [package.optional-dependencies]

@@ -6,17 +6,27 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-12
+
+### Added
+
+- The web Messages view shows the request → assignment → reply flow: a **Stage** column (handoff state and reply count), ↳ on replies, and a flow timeline in the detail from the root message down. Times are relative in the list. (#231)
+- The web Events view says what each event was in one line (request #id and state, web approval allowed/denied, or kind label and id) and adds a Related column (linked task or session) with relative times; the exact time, source and raw kind are in the detail. Free text still stays out. (#269)
+
 ### Fixed
 
-- Remote permission notices no longer flag read-only git commands such as `git merge-base` and `git merge-tree` as "push·merge". Git subcommands now match as whole words. Merges and pushes behind global options, such as `git -C <path> merge`, are now caught.
+- Remote permission notices no longer flag read-only git commands such as `git merge-base` and `git merge-tree` as "push·merge". Git subcommands now match as whole words. Merges and pushes behind global options, such as `git -C <path> merge`, are now caught. (#268)
 - After a Homebrew upgrade, an MCP server that was already running no longer keeps loading the previous version's Python code (#234). The Rust `stoner-mcp` hands requests to the Python of the current install (the unversioned `opt` path the formula records), not the one next to the old Cellar folder, so new tools such as `bug_draft` no longer fail with `cannot import name …`. When the running server (Rust or Python) is older than the installed one, each tool result ends with a note to reconnect stoner with `/mcp` or restart the session. `stoner doctor` gains a "running MCP server version" check that lists sessions whose MCP server is on pre-upgrade code, and Homebrew processes are no longer all reported as an "old install".
-- Claude's `fast_read` no longer sends read-only commands that capture output into a variable to a permission prompt. `out=$(git merge-tree …)`, `URL=$(grep … web.log)` and `P=$(lsof -t -i :8080)` are allowed when the command inside the substitution is itself read-only. The captured value may only be used inside double quotes as an `echo`, `printf` or `test` argument, and only variables assigned earlier in the same command may be read. A substitution in the command-name position, an assignment to a name that changes shell behavior (`PATH`, `IFS`, names already in the environment), and anything touching Stoner data still ask. `git merge-tree` and `lsof` with a fixed option set are now read-only.
+- Claude's `fast_read` no longer sends read-only commands that capture output into a variable to a permission prompt. `out=$(git merge-tree …)`, `URL=$(grep … web.log)` and `P=$(lsof -t -i :8080)` are allowed when the command inside the substitution is itself read-only. The captured value may only be used inside double quotes as an `echo`, `printf` or `test` argument, and only variables assigned earlier in the same command may be read. A substitution in the command-name position, an assignment to a name that changes shell behavior (`PATH`, `IFS`, names already in the environment), and anything touching Stoner data still ask. `git merge-tree` and `lsof` with a fixed option set are now read-only. (#229)
 - `stoner send --reply` (and the MCP `reply_to`) on a message you sent yourself now goes to that message's recipient, like replying to a sent mail. It used to go back to you and reach no one, with no error. When the original was also addressed to you, the send is refused with a message asking for `--to`. The watchdog now tells the sender and the dispatcher (or the channel, when there is no dispatcher) once about a handoff, reply or wake message addressed to its own sender, which it used to skip. (#233)
-- With `guard_evaluator=table`, an assignment from a command substitution (`out=$(…)`, also after `do`, `then` or `sudo`) is no longer reported as "command name comes from a variable or substitution". The rewritten text quoted the whole word (`'out=$()'`), so it was read back as a command named `out=$()`.
+- With `guard_evaluator=table`, an assignment from a command substitution (`out=$(…)`, also after `do`, `then` or `sudo`) is no longer reported as "command name comes from a variable or substitution". The rewritten text quoted the whole word (`'out=$()'`), so it was read back as a command named `out=$()`. (#229)
+- **Needs you** on the web now shows what a session waits for even when the prompt was never sent to a channel: tab permission prompts can be allowed or denied, Codex prompts say to answer in the Codex tab, reply waits say so (with reply choices as buttons), and a session with an open prompt but no task gets its own row. (#265)
+- A web answer to a tab prompt is offered only when the screen check can tell the prompt apart (a single recorded window for Bash or a file tool); otherwise the content is shown with a note to answer in the tab. Answers to a window that is no longer open are refused. (#266)
+- Background web dashboards are kept apart per stoner checkout, so a dashboard started from a branch worktree serves that branch's code. `stoner top --web-stop` still stops them all, and a dashboard left by older code is stopped instead of running alongside. (#232)
 
 ### Changed
 
-- Report summaries, AI cleanup, and AI diagnosis now default to the dispatcher's CLI: Claude Sonnet or Codex Luna. The built-in Claude command disables built-in tools and ignores configured MCP servers. Without a known dispatcher engine, Stoner looks for Claude first and then Codex. Setup and doctor show the available commands or how to configure them. Explicit commands still take precedence.
+- Report summaries, AI cleanup, and AI diagnosis now default to the dispatcher's CLI: Claude Sonnet or Codex Luna. The built-in Claude command disables built-in tools and ignores configured MCP servers. Without a known dispatcher engine, Stoner looks for Claude first and then Codex. Setup and doctor show the available commands or how to configure them. Explicit commands still take precedence. (#264)
 
 ## [0.2.6] - 2026-12-11
 
