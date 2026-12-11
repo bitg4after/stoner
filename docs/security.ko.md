@@ -60,6 +60,12 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 **한계 (Claude 세션)**: 명령 글자로 판정하므로 스크립트 파일을 써 두고 실행하거나(`python x.py`·`bash x.sh`) 인터프리터 코드가 실행 중에 만든 명령, 이미 있는 저장소 설정·별칭이 실행하는 명령은 원리상 못 막음. 이 모드는 '실수로 넘지 않게' 하는 장치이지 악의적인 작업 세션을 가두는 격리가 아님 — 목록에는 PR 까지 자율로 맡길 저장소만 넣을 것.
 
+알려진 우회 (4차 리뷰, 막지 않음 — 사용자가 직접 관리하는 환경 전제):
+- 표준 입력을 파일 이름으로 넘기는 인터프리터: `python3 /dev/stdin <<X`·`/dev/fd/0`, `node`·`perl`·`ruby /dev/stdin`, `awk -f /dev/stdin`·`awk -f -`, `python3 -m code`·`pdb`·`-i` (표준 입력을 코드로 실행)
+- 러너 경유: `uv run python - <<X`·`… | uv run python3`·`poetry run`·`npx`·`deno run -`·`bun run -` (명령 첫 이름만 판정)
+- 한 줄 코드의 우회 표현: `__builtins__.__dict__['open'](…)`·`posix.replace(…)` 처럼 판정 목록에 없는 이름
+- `osascript -l JavaScript` 의 `doShellScript`·Terminal `do script`, `gawk --source=…`, GNU `sed` 의 `e` 명령
+
 **Codex 세션**: Codex 에는 stoner guard hook 이 없음. 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
 
 **위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.

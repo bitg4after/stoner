@@ -60,6 +60,12 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 **Limits (Claude workers)**: decisions are made on the command text, so running a script file written earlier (`python x.py`, `bash x.sh`), commands built at run time inside interpreter code, and commands run by settings or aliases that already exist in the repository cannot be stopped in principle. This mode keeps a worker from overstepping by mistake; it is not a sandbox for a hostile worker — list only repositories you would leave autonomous up to a PR.
 
+Known bypasses (fourth review, not blocked — this assumes the user controls the environment directly):
+- Interpreters given stdin as a file name: `python3 /dev/stdin <<X`, `/dev/fd/0`, `node`/`perl`/`ruby /dev/stdin`, `awk -f /dev/stdin`, `awk -f -`, and `python3 -m code`, `pdb` or `-i` (run stdin as code)
+- Through a runner: `uv run python - <<X`, `… | uv run python3`, `poetry run`, `npx`, `deno run -`, `bun run -` (only the first command name is judged)
+- Inline code spelled around the name list: `__builtins__.__dict__['open'](…)`, `posix.replace(…)`
+- `osascript -l JavaScript` `doShellScript` and Terminal `do script`, `gawk --source=…`, GNU `sed`'s `e` command
+
 **Codex workers**: Codex has no stoner guard hook. Only the Codex sandbox (`workspace-write`: no writes outside the workspace, restricted network) stands in the way, and no prompt appears — commands beyond the sandbox fail instead of asking.
 
 **Risk and scope**: workers inside the list edit and delete files, `git push` and `gh pr create` without asking. List only repositories you are comfortable leaving "autonomous up to a PR"; do not list folders with production servers, code that moves money, or secrets. For Claude workers the guard denies merge, release and pushes to the default branch; for Codex workers keep them with the brief and the repository's branch protection. Sessions holding someone else's request (marked) keep their limits.
