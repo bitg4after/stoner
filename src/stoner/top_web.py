@@ -141,6 +141,8 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
         "/clean.css": ("text/css; charset=utf-8", (ASSETS / "clean.css").read_bytes()),
+        # 문서 탭의 mermaid 다이어그램 (vendor/mermaid.VERSION: 버전·출처·무결성). mermaid 블록이 있는 문서에서만 불러옴
+        "/vendor/mermaid.min.js": ("application/javascript; charset=utf-8", (ASSETS / "vendor/mermaid.min.js").read_bytes()),
     }
 
 
@@ -154,7 +156,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        sources = "script-src 'self'; style-src 'self'; "
+        # mermaid 가 그린 SVG 는 안에 <style> 을 넣어서 인라인 스타일만 허용 (img·font·connect 는 그대로 막혀
+        # 스타일로 밖에 내보낼 길은 없음). 스크립트는 여전히 'self' 만
+        sources = "script-src 'self'; style-src 'self' 'unsafe-inline'; "
         if viewer:
             sources = (f"script-src 'self' 'sha256-{top_web_report.SCRIPT_HASH}'; style-src 'unsafe-inline'; "
                        "frame-src 'self'; img-src data:; ")
