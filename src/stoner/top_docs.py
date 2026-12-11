@@ -146,12 +146,15 @@ def render(text: str, base: str) -> str:
         line = lines[i]
         if line.lstrip().startswith("```"):
             flush()
+            lang = line.strip()[3:].strip().lower()
             code = []
             i += 1
             while i < len(lines) and not lines[i].lstrip().startswith("```"):
                 code.append(lines[i])
                 i += 1
-            out.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
+            # mermaid 는 웹이 그림으로 바꿈 (실패하면 이 코드 블록 그대로)
+            mark = ' data-mermaid=""' if lang == "mermaid" else ""
+            out.append(f"<pre{mark}><code>{html.escape(chr(10).join(code))}</code></pre>")
         elif match := re.match(r"(#{1,6})\s+(.*)", line):
             flush()
             level, title = len(match.group(1)), match.group(2).strip()
