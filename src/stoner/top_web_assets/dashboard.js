@@ -46,6 +46,7 @@ const labels = {
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
     weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
     weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyDetails: "상세보기", weeklyOlder: "이전 발행 {n}건", weeklyEarlier: "이전 발행",
     weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
@@ -97,6 +98,7 @@ const labels = {
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
     weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
     weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyDetails: "Details", weeklyOlder: "{n} earlier", weeklyEarlier: "Earlier publication",
     weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
     reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
@@ -1187,6 +1189,7 @@ ui["edit-form"].addEventListener("submit", async event => {
 
 let weeklyJob;
 let weeklyReports = [];
+const openWeeks = new Set();
 let weeklyTimer;
 let weeklyRequest;
 let startingWeekly = false;
@@ -1221,22 +1224,41 @@ function renderWeekly() {
   if (!reportTab) return;
   const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
   const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
-  const entries = weeklyReports.map(({id, week, publishedAt}) => {
-    const start = new Date(`${week}T00:00:00`);
-    const end = new Date(start);
-    end.setDate(start.getDate() + 6);
-    const row = node("li");
-    const link = node("a", date.formatRange(start, end));
+  const publication = ({id, publishedAt}, label) => {
+    const link = node("a", label);
     link.href = `/reports/${id}`;
     const published = new Date(publishedAt * 1000);
     const time = node("time", timestamp.format(published));
     time.dateTime = published.toISOString();
-    row.append(link, time);
+    return [link, time];
+  };
+  // 같은 주를 다시 발행하면 최신 것만 보이고, 이전 발행은 '상세보기' 안에 (history 는 주·발행 시각 내림차순)
+  const weeks = new Map();
+  for (const report of weeklyReports) weeks.set(report.week, [...weeks.get(report.week) || [], report]);
+  const entries = [...weeks].map(([week, [latest, ...older]]) => {
+    const start = new Date(`${week}T00:00:00`);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const row = node("li");
+    row.append(...publication(latest, date.formatRange(start, end)));
+    if (older.length) {
+      const more = node("details");
+      more.open = openWeeks.has(week);
+      more.addEventListener("toggle", () => more.open ? openWeeks.add(week) : openWeeks.delete(week));
+      const list = node("ul");
+      list.append(...older.map(report => {
+        const item = node("li");
+        item.append(...publication(report, words().weeklyEarlier));
+        return item;
+      }));
+      more.append(node("summary", `${words().weeklyDetails} · ${words().weeklyOlder.replace("{n}", older.length)}`), list);
+      row.append(more);
+    }
     return row;
   });
   const focused = ui["weekly-entries"].contains(document.activeElement) ? document.activeElement.href : null;
   ui["weekly-entries"].replaceChildren(...entries);
-  if (focused) entries.find(row => row.firstChild.href === focused)?.firstChild.focus({preventScroll: true});
+  if (focused) [...ui["weekly-entries"].querySelectorAll("a")].find(link => link.href === focused)?.focus({preventScroll: true});
 }
 
 function pollWeeklySoon() {

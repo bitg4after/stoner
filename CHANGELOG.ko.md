@@ -18,6 +18,8 @@
 
 - TUI 설정 › 도구: `stoner listen` 다시 시작, `stoner doctor` 실행, AI 진단 추가. AI 진단은 doctor 결과와 listen·watchdog 로그 끝부분(비밀값 가림)을 `doctor_command`(기본 `claude -p --model sonnet`, 예: `codex exec -m gpt-6-luna`)에 보냄. `doctor_command` 를 따로 정하면 다른 명령 키처럼 터미널 승인 필요. 이 설정은 새 **doctor 진단** 주제에 있음.
 - TUI와 웹에 **문서** 탭 추가: README와 `docs/` 안내서를 표시 언어로 보여 줌 (한국어 판이 없으면 영어 판). 웹은 `##` 구역마다 한 줄이라 검색이 구역 본문까지 닿음.
+- 웹 대시보드에서 연 리포트의 왼쪽 위 **stoner** 글자를 누르면 대시보드로 돌아감. 대시보드 주소·토큰은 뷰어에만 있고 리포트 파일에는 넣지 않음 (리포트 파일은 채널 첨부로 나감). 파일로 연 리포트는 `stoner top --web` 안내만 표시.
+- 웹 주간 발행 이력이 주마다 한 줄에 최신 리포트만 보여 주고, 같은 주의 이전 발행은 **상세보기** 안에 둠.
 
 ### 변경
 

@@ -613,6 +613,10 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     ))
     code, headers, _ = browser_api(f"/reports/{report_id}", token=False)
     assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    # 리포트의 'stoner' 글자 → 뷰어가 대시보드로. 리포트 문서에는 웹 주소·토큰이 없음
+    assert b"postMessage('stoner:home', '*')" in body and b"127.0.0.1" not in body and b"stoner-top-token" not in body
+    _, _, viewer = browser_api("/weekly-viewer.js")
+    assert b'event.source === frame.contentWindow && event.data === "stoner:home"' in viewer
 
 
 def test_default_web_with_report_publishing_still_rejects_database_writes(browser_api, seeded):
