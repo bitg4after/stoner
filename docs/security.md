@@ -85,4 +85,4 @@ The hook runs on every tool call, so a tampered source would run on every instal
 
 ## Cleanup
 
-`stoner clean` is a dry run until `--apply`. It removes only worktrees with no local changes and no unshipped commits, uses `git worktree remove` without `--force`, keeps branches, re-checks with git just before deleting, and skips worktrees that have open approved or pending memos. `--ai` adds opinions; deleting still needs you.
+`stoner clean` is a dry run until `--apply`. It removes only worktrees with no local changes and no unshipped commits, uses `git worktree remove` without `--force`, keeps branches, re-checks with git just before deleting, and skips worktrees that have open approved or pending memos. `--ai` adds opinions; deleting still needs you. The open agent tabs `--ai --apply` closes are only those the AI marked safe to close; tabs that are working, at a permission prompt or question, the dispatcher, this tab, or running another program are kept without asking the AI, and the screen is re-read right before closing. Screen text is masked for secrets before it goes to the summarizer.

@@ -112,8 +112,10 @@ _EN = {
     "자동정리 대상 삭제 (git worktree remove, --force 없음)": "remove auto-clean targets (git worktree remove, no --force)",
     "확인필요 대상을 하나씩 물어보고 삭제": "ask about needs-review targets one by one and remove",
     "판단 필요 대상을 묶음별로 물어보고 삭제": "ask about items that need judgment by group and remove",
-    "판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음":
-        "attach AI opinions to items needing judgment; items the AI says to remove and that lose nothing join the cleanup",
+    "판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음. "
+    "열린 에이전트 탭(cmux·herdr·Orca)도 판정해 --apply 면 '닫아도 됨'만 닫음":
+        "attach AI opinions to items needing judgment; items the AI says to remove and that lose nothing join the cleanup. "
+        "Also judges open agent tabs (cmux, herdr, Orca); with --apply only 'safe to close' tabs are closed",
     "{key} 저장. 터미널이 아니라 실행 전에 확인 필요 → stoner config approve {key}":
         "saved {key}. Not a terminal, so it must be reviewed before it runs → stoner config approve {key}",
     "{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}":
@@ -602,6 +604,7 @@ def cmd_gc(args: argparse.Namespace) -> None:
         print(t("PR 조회 실패: {repos} → 해당 레포의 PR 기반 자동정리 판정 생략",
                 repos=", ".join(sorted(snap.pr_failed))))
     opinions = None
+    command = None
     if args.ai:
         from stoner import gcjudge, worklog
         conn = store.connect()
@@ -617,6 +620,9 @@ def cmd_gc(args: argparse.Namespace) -> None:
             print(t("summarizer 없음 → AI 판단 생략. 설정: stoner config set summarizer '<명령>' (예: claude -p)"))
         print()
     gc.run(snap, args.apply, args.interactive, root, opinions, take_likely=opinions is not None)
+    if command:  # worktree 와 상관없이 열린 에이전트 탭 전부 판정 (--apply 면 '닫아도 됨'만 닫음)
+        from stoner import tabjudge
+        tabjudge.run(args.apply, command)
     conn = store.connect()
     with conn:
         sync_mod.sync(conn, snapshot.gather(root, args.idle_days) if (args.apply or args.interactive) else snap)
@@ -1513,7 +1519,8 @@ def _main() -> None:
     gc_p.add_argument("--apply", action="store_true", help=t("자동정리 대상 삭제 (git worktree remove, --force 없음)"))
     gc_p.add_argument("--interactive", action="store_true", help=t("판단 필요 대상을 묶음별로 물어보고 삭제"))
     gc_p.add_argument("--ai", action="store_true",
-                      help=t("판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음"))
+                      help=t("판단 필요 항목에 AI 의견 붙이기. AI 가 지워도 된다고 했고 잃을 것도 없는 항목은 정리 대상에 넣음. "
+                             "열린 에이전트 탭(cmux·herdr·Orca)도 판정해 --apply 면 '닫아도 됨'만 닫음"))
     gc_p.add_argument("--root")
     gc_p.add_argument("--idle-days", type=int, default=14)
     status_p = sub.add_parser("status", help=t("작업 현황 (DB 만 읽음, 즉시 응답)"))

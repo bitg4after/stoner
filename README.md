@@ -125,7 +125,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Keep it open on screen | `stoner top` — tasks (request board, opens first), sessions, work, events, messages, memos and settings tabs |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
-| Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions) |
+| Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions and also closes open agent tabs it judges safe to close) |
 | Leave or list memos | `stoner memo --title "Post-deploy checks" "Check lag in the dashboard"` / `stoner memo` / `stoner memo --show <ID>` (full title and body. The first line serves as the title when omitted. `--edit <ID>` also accepts `--title`) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
 | Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
 | Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |

@@ -336,3 +336,20 @@ def test_orca_terminal_found_by_handle_tty_and_closed_with_remote_close(fake, mo
     monkeypatch.setattr(remote, "close", lambda term: closed.append(term) or True)
     assert worktree_tabs.close(found["term_a"]) == (True, "")
     assert closed == [adapters.Term("orca", "term_a")]
+
+
+def test_find_all_lists_every_agent_tab_without_live_skip(fake, cmux):
+    """clean --ai: worktree 와 상관없이 에이전트 세션이 도는 탭 전부. 살아 있는 세션도 넣고(닫을지는 tabjudge), 세션 없는 탭은 뺌."""
+    add_session("s-live", 11, {WT: 5}, ended=False)
+    add_session("s-nowt", 21, {}, ended=False)  # worktree 기록 없이 시작 폴더에서만 일한 세션
+    fake.panes = [herdr_pane("p-live", sid="s-live"), herdr_pane("p-shell", cwd="/r/prod"),
+                  herdr_pane("p-work", sid="s-live", status="working")]
+    fake.fg = {"p-live": ["claude"]}
+    fake.surfaces = [{"id": "S1", "tty": "ttys001"}, {"id": "S2", "tty": "ttys002"}]
+    fake.tty_procs = {"ttys001": [(20, 20, "Ss", "-zsh"), (21, 21, "S+", "claude")], "ttys002": [(30, 30, "Ss+", "-zsh")]}
+    fake.cwds = {20: "/elsewhere", 21: "/elsewhere", 30: "/elsewhere"}
+    found = by_id(worktree_tabs.find_all())
+    assert set(found) == {"p-live", "p-work", "S1"}
+    assert found["p-live"].skip is None and found["p-live"].session == "s-live"
+    assert found["p-work"].skip == "에이전트 작업 중"
+    assert found["S1"].skip is None and found["S1"].session == "s-nowt"
