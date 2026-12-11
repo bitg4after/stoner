@@ -93,8 +93,8 @@ def test_navigation(db, monkeypatch):
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
-    for _ in range(5):
-        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환, 이벤트·승인은 옆 흐름 창)
+    for _ in range(6):
+        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 문서 → 할 일 → 세션 (순환, 이벤트·승인은 옆 흐름 창)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -126,10 +126,10 @@ def test_left_tabs_focus(db):
     app.handle(curses.KEY_DOWN, 40)
     app.handle(curses.KEY_DOWN, 40)
     assert app.active == 3                  # 할 일 → 세션 → 작업
-    for _ in range(6):
+    for _ in range(7):
         app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 6                  # 마지막 탭(설정)에서 멈춤
-    for _ in range(3):
+    assert app.active == 7                  # 마지막 탭(문서)에서 멈춤
+    for _ in range(4):
         app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_RIGHT, 40)        # → 목록으로 (작업)
     assert not app.on_tabs and app.active == 3
@@ -582,11 +582,11 @@ def test_page_keys_on_left_tabs(db):
     app.reload()
     app.handle(curses.KEY_LEFT, 40)                     # 왼쪽 탭에 커서
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.on_tabs and app.active == 6              # PgDn → 마지막 탭
+    assert app.on_tabs and app.active == 7              # PgDn → 마지막 탭
     app.handle(curses.KEY_PPAGE, 40)
     assert app.on_tabs and app.active == 1              # PgUp → 첫 탭
     app.handle(curses.KEY_END, 40)
-    assert app.active == 6
+    assert app.active == 7
     app.handle(21, 40)                                  # Ctrl+U 도 같음
     assert app.active == 1 and app.on_tabs
 
@@ -1539,7 +1539,7 @@ def test_approvals_flow_with_events_not_as_a_tab(db):
     app = top.App("/r", 5)
     app.reload()
     assert not any(s.meta.get("approvals") for s in app.sections)
-    assert app.sections[-1].title == top.t("설정") and len(app.sections) == 7
+    assert app.sections[-2].title == top.t("설정") and app.sections[-1].title == top.t("문서") and len(app.sections) == 8
 
     def stream():
         return [" ".join(c for c, _ in it.cells) for it in app.stream.items if it.cells]
@@ -2063,6 +2063,86 @@ def test_stoner_config_read_only_and_number_keys(db):
     with conn:
         top.top_config.stage(conn, "report_nudge_day", "fri")
     assert store.get_setting(conn, nudge.NEXT_AT, "") == ""  # 권유 시각을 다시 셈
+
+
+def test_tools_page_runs_doctor_and_ai(db, monkeypatch):
+    from stoner import setup, top_tools
+
+    conn, _ = db
+    monkeypatch.setattr(top_tools, "RESULTS", {})
+    monkeypatch.setattr(setup, "doctor", lambda: print("✗ token=abc_credential_that_must_be_masked"))
+    ran = []
+
+    def fake_diagnose(command, report):
+        ran.append((command, report))
+        return "AI 답"
+    monkeypatch.setattr(top_tools, "diagnose", fake_diagnose)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("tools")
+
+    def press(ref):
+        items = app.sections[app.active].items
+        app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == ref)
+        app.handle(10, 40)
+
+    for name in ("doctor", "ai"):
+        press(f"tool:{name}")
+        for _ in range(200):
+            if name not in top_tools.RUNNING:
+                break
+            time.sleep(0.01)
+    assert "abc_credential_that_must_be_masked" not in top_tools.RESULTS["doctor"]
+    assert ran[0][0] == top_tools.DEFAULT and top_tools.RESULTS["ai"] == "AI 답"
+    app.reload()
+    press("ai")  # 결과 줄 → 상세
+    assert app.detail[1] == ["AI 답"]
+
+    app.detail = None
+    store.init_approvals(conn)  # 실제 DB 처럼 처음 승인 이전은 끝난 상태로
+    with conn:
+        store.set_setting(conn, top_tools.COMMAND, "codex exec -m gpt-6-luna")
+    app.reload()
+    press("tool:ai")
+    assert "stoner config approve doctor_command" in app.message and len(ran) == 1
+    with conn:
+        store.approve_setting(conn, top_tools.COMMAND)
+    assert top_tools.command(conn) == "codex exec -m gpt-6-luna"
+
+
+def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
+    from stoner import distribution, top_docs
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "README.md").write_text("# stoner\nintro\n## Install\n```\n## not a heading\n```\n")
+    (tmp_path / "README.ko.md").write_text("# stoner\n소개\n## 설치\n한국어\n")
+    (tmp_path / "docs/tour.md").write_text("tour only in English\n")
+    (tmp_path / "secret.md").write_text("no")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "문서")
+    assert [item.ref for item in app.sections[app.active].items] == ["README", "docs/tour"]
+    app.handle(10, 40)
+    assert app.detail[2] == "doc" and "한국어" in app.detail[1]
+    assert top_docs.read("secret") is None and top_docs.read("../secret") is None
+    monkeypatch.setenv("STONER_LANG", "en")
+    assert top_docs.path("docs/tour").name == "tour.md"
+    assert top_docs.sections(top_docs.read("README")) == [
+        ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
+
+
+def test_diagnose_sends_scrubbed_logs_on_stdin(tmp_path, monkeypatch):
+    from stoner import ingress, top_tools
+
+    log = tmp_path / "listen.log"
+    log.write_text("old\n" * 100 + "token=abc_credential_that_must_be_masked\n")
+    monkeypatch.setattr(ingress, "listen_log_path", lambda: log)
+    answer = top_tools.diagnose("cat", "doctor 결과")
+    assert "doctor 결과" in answer and "listen.log" in answer and "abc_credential_that_must_be_masked" not in answer
+    assert answer.count("old") == top_tools.LOG_LINES - 1
+    assert "종료 코드 3" in top_tools.diagnose("sh -c 'exit 3'", "")
 
 
 def top_config_valid(key, value):

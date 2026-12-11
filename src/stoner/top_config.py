@@ -69,8 +69,9 @@ GROUPS = (
     ("guard", "권한 판정", (guard.FAST_READ, guard.EVALUATOR, guard_exception.SETTING, "scope_matching",
                          "guard.push_merge", "guard.release", "guard.stoner_query_read", "capability_routing",
                          "capability_routing_explicit", "approval_gate_window_days")),
-    ("diagnose", "진단·업데이트", ("incident_slow_hook_ms", "incident_slow_mcp_ms", "incident_slow_listen_ms",
-                              "bug_repo", "bug_mask_words", "update_channel", "root")),
+    ("doctor", "doctor 진단", ("doctor_command", "incident_slow_hook_ms", "incident_slow_mcp_ms",
+                              "incident_slow_listen_ms")),
+    ("diagnose", "업데이트·버그 제보", ("bug_repo", "bug_mask_words", "update_channel", "root")),
 )
 OTHER = ("other", "기타")
 HIDDEN = ("lang",)  # 설정 탭 첫 화면에서 바꿈
@@ -87,7 +88,7 @@ t = i18n.translator({
     "가려진 값": "Hidden value",
     "리포트": "Report", "작업 세션": "Work sessions", "탭 정리": "Tab lanes", "dispatcher·감시": "Dispatcher & watchdog",
     "채널·알림": "Channels & notices", "원격 응답·실행": "Remote answers & runs", "권한 판정": "Permission checks",
-    "진단·업데이트": "Diagnostics & updates", "기타": "Other",
+    "doctor 진단": "Doctor", "업데이트·버그 제보": "Updates & bug reports", "기타": "Other",
     "읽기만 · 터미널에서: {command}": "Read-only · in a terminal: {command}",
 })
 
