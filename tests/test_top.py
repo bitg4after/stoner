@@ -2125,12 +2125,18 @@ def test_tools_page_runs_doctor_and_ai(db, monkeypatch):
                 break
             time.sleep(0.01)
     assert "abc_credential_that_must_be_masked" not in top_tools.RESULTS["doctor"]
-    assert ran[0][0] == top_tools.DEFAULT and top_tools.RESULTS["ai"] == "AI 답"
+    assert ran[0][0] == "claude -p --model sonnet" and top_tools.RESULTS["ai"] == "AI 답"
     app.reload()
     press("ai")  # 결과 줄 → 상세
     assert app.detail[1] == ["AI 답"]
 
     app.detail = None
+    with monkeypatch.context() as missing_cli:
+        from stoner import ingress
+        missing_cli.setattr(ingress.shutil, "which", lambda name: None)
+        press("tool:ai")
+    assert "CLI 를 설치" in app.message and len(ran) == 1
+
     store.init_approvals(conn)  # 실제 DB 처럼 처음 승인 이전은 끝난 상태로
     with conn:
         store.set_setting(conn, top_tools.COMMAND, "codex exec -m gpt-6-luna")

@@ -11,6 +11,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Claude's `fast_read` no longer sends read-only commands that capture output into a variable to a permission prompt. `out=$(git merge-tree …)`, `URL=$(grep … web.log)` and `P=$(lsof -t -i :8080)` are allowed when the command inside the substitution is itself read-only. The captured value may only be used inside double quotes as an `echo`, `printf` or `test` argument, and only variables assigned earlier in the same command may be read. A substitution in the command-name position, an assignment to a name that changes shell behavior (`PATH`, `IFS`, names already in the environment), and anything touching Stoner data still ask. `git merge-tree` and `lsof` with a fixed option set are now read-only.
 - With `guard_evaluator=table`, an assignment from a command substitution (`out=$(…)`, also after `do`, `then` or `sudo`) is no longer reported as "command name comes from a variable or substitution". The rewritten text quoted the whole word (`'out=$()'`), so it was read back as a command named `out=$()`.
 
+### Changed
+
+- Report summaries, AI cleanup, and AI diagnosis now default to the dispatcher's CLI: Claude Sonnet or Codex Luna. Without a known dispatcher engine, Stoner looks for Claude first and then Codex. Setup and doctor show the available commands or how to configure them. Explicit commands still take precedence.
+
 ## [0.2.6] - 2026-12-11
 
 ### Added

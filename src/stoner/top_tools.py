@@ -10,7 +10,6 @@ from stoner import i18n, incident, ingress, install, setup, store
 from stoner.proc import command_args
 
 COMMAND = "doctor_command"
-DEFAULT = "claude -p --model sonnet"  # codex 로: codex exec -m gpt-6-luna
 LOG_LINES = 80
 TIMEOUT = 300
 _EN = {
@@ -68,12 +67,13 @@ def doctor_report() -> str:
     return incident.scrub_credentials(_captured(setup.doctor)[1])
 
 
-def command(conn) -> str:
+def command(conn, *, read_only=False) -> str:
     """AI 진단 명령. 설정값은 승인한 값일 때만 씀 (설정이 없으면 기본값). 다르면 PermissionError."""
     value = store.get_setting(conn, COMMAND, "")
-    if not value:
-        return DEFAULT
-    if not store.command_approved(conn, COMMAND, value):
+    if not value.strip():
+        return ingress.default_ai_command(conn)
+    approved = store.command_approved_view if read_only else store.command_approved
+    if not approved(conn, COMMAND, value):
         raise PermissionError(t("doctor_command 가 승인한 값과 다름 → 실행 안 함. "
                                 "확인: 터미널에서 stoner config approve doctor_command"))
     return value

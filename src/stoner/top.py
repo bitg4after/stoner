@@ -29,6 +29,8 @@ _EN = {
         "Enter: send doctor results and listen/watchdog logs to an AI for causes and fixes",
     "doctor 결과 보기": "View doctor result", "AI 진단 결과 보기": "View AI diagnosis",
     "AI 진단 명령 바꾸기": "Change the AI diagnosis command",
+    "AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요":
+        "Install the dispatcher engine's CLI or set doctor_command to use AI diagnosis",
     "Stoner 설정 › doctor 진단 (doctor_command)": "Stoner configuration › Doctor (doctor_command)",
     "doctor 결과": "Doctor result", "AI 진단 결과": "AI diagnosis", "결과 없음": "No result",
     "doctor 점검 시작 · 끝나면 결과 줄이 생김": "Doctor started · a result row appears when done",
@@ -659,9 +661,17 @@ def _tools_settings(conn, headers) -> Section:
         return t("실행 중…") if name in top_tools.RUNNING else t("결과 있음") if name in top_tools.RESULTS else t("실행")
 
     setting = store.get_setting(conn, top_tools.COMMAND, "")
-    command = (t("기본: {command}", command=top_tools.DEFAULT) if not setting
-               else t("설정한 명령 (승인됨)") if store.command_approved_view(conn, top_tools.COMMAND, setting)
-               else t("설정한 명령 · 승인 필요: stoner config approve {key}", key=top_tools.COMMAND))
+    try:
+        resolved = top_tools.command(conn, read_only=True)
+    except PermissionError:
+        command = t("설정한 명령 · 승인 필요: stoner config approve {key}", key=top_tools.COMMAND)
+    else:
+        if not resolved:
+            command = t("AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요")
+        elif setting.strip():
+            command = t("설정한 명령 (승인됨)")
+        else:
+            command = t("기본: {command}", command=resolved)
     items = [
         cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:"),
         cell_item([(t("listen 다시 시작"), "accent"), (t("실행"), "badge"),
@@ -2205,6 +2215,9 @@ class App:
                 return
             finally:
                 conn.close()
+            if not command:
+                self.message = t("AI 진단을 쓰려면 dispatcher 엔진의 CLI 를 설치하거나 doctor_command 를 설정하세요")
+                return
             started = top_tools.start("ai", lambda: top_tools.diagnose(command, top_tools.doctor_report()))
             self.message = t("AI 진단 시작 · 끝나면 결과 줄이 생김") if started else t("이미 실행 중")
         self.reload()
