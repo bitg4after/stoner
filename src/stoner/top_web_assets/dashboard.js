@@ -766,6 +766,9 @@ function render() {
   const state = states[active];
   document.documentElement.lang = language;
   renderSectionToggle();
+  // 정리(AI) 는 작업·세션 화면의 도구 (정리 대상이 worktree·열린 탭이라서)
+  const clean = element("clean-open");
+  if (clean) clean.hidden = !writable || !["work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = words().search;

@@ -1,6 +1,7 @@
 "use strict";
 // 정리(AI): stoner clean --ai 미리보기(백그라운드) → 판정 목록 → 고른 것만 적용 (확인 단계 필수).
-// 쓰기 모드에서만 버튼이 보임. token·postWrite 는 dashboard.js 것을 씀.
+// 버튼(작업·세션 화면 도구, 보이기는 dashboard.js)은 판정을 뒤에서 시작만 하고 화면을 막지 않음.
+// 진행은 머리줄 오른쪽 작은 표시(clean-chip), 끝나면 '정리 후보 n건' → 눌러서 결과 창. token·postWrite 는 dashboard.js 것.
 (() => {
   const en = document.documentElement.lang === "en";
   const L = (ko, eng) => (en ? eng : ko);
@@ -8,10 +9,12 @@
   const ui = {
     open: $("clean-open"), dialog: $("clean-dialog"), status: $("clean-status"), items: $("clean-items"),
     results: $("clean-results"), rerun: $("clean-rerun"), all: $("clean-all"), apply: $("clean-apply"),
-    close: $("clean-close")
+    close: $("clean-close"), chip: $("clean-chip")
   };
   if (!ui.open || document.documentElement.dataset.writable !== "true") return;
-  ui.open.hidden = false;
+  const seenKey = "stoner-top-clean-seen";
+  const seen = () => { try { return sessionStorage.getItem(seenKey); } catch { return null; } };
+  const markSeen = () => { try { sessionStorage.setItem(seenKey, String(state.finished_at || "")); } catch { /* disabled */ } };
   ui.open.textContent = $("clean-title").textContent = L("정리(AI)", "Cleanup (AI)");
   ui.rerun.textContent = L("다시 판정", "Re-judge");
   ui.all.textContent = L("추천 전부", "All suggested");
@@ -41,7 +44,25 @@
     return L(`판정 ${at} · 고를 수 있는 항목 ${selectable().length}건`, `Judged ${at} · ${selectable().length} selectable`);
   }
 
+  // 머리줄 오른쪽: 판정 중이면 돌아가는 표시와 초, 끝났고 아직 안 봤으면 후보 수
+  function renderChip() {
+    const secs = Math.max(0, Math.round(Date.now() / 1000 - (state.started_at || 0)));
+    const unseen = state.state && !busy() && String(state.finished_at || "") !== seen();
+    ui.chip.hidden = !(busy() || unseen) || ui.dialog.open;
+    ui.chip.dataset.state = busy() ? "running" : state.state === "failed" ? "failed" : "done";
+    const text = state.state === "running" ? L(`정리(AI) 판정 중 ${secs}초`, `Cleanup (AI) judging ${secs}s`)
+      : state.state === "applying" ? L("정리 적용 중…", "Applying cleanup…")
+      : state.state === "failed" ? L("정리(AI) 실패 · 보기", "Cleanup (AI) failed · view")
+      : L(`🧹 정리 후보 ${selectable().length}건 · 보기`, `🧹 ${selectable().length} to clean up · view`);
+    const spin = document.createElement("span");
+    spin.className = "clean-spin";
+    spin.setAttribute("aria-hidden", "true");
+    ui.chip.replaceChildren(...(busy() ? [spin] : []), document.createTextNode(text));
+    ui.open.disabled = busy();
+  }
+
   function render() {
+    renderChip();
     ui.status.textContent = statusText();
     ui.items.replaceChildren();
     for (const [kind, title] of [["worktree", "worktree"], ["tab", L("열린 탭", "Open tabs")]]) {
@@ -98,7 +119,7 @@
     picked = new Set([...picked].filter((id) => allowed.has(id)));
     render();
     clearTimeout(timer);
-    if (busy() && ui.dialog.open) timer = setTimeout(load, 2000);
+    if (busy()) timer = setTimeout(load, busy() && !ui.dialog.open ? 1000 : 2000);
   }
 
   async function post(path, payload) {
@@ -111,16 +132,28 @@
     await load();
   }
 
-  ui.open.addEventListener("click", async () => {
+  function openDialog() {
+    markSeen();
     ui.dialog.showModal();
+    render();
+  }
+
+  ui.open.addEventListener("click", async () => {
     await load();
-    if (!state.state) await post("/api/clean/start", {});
+    if (busy()) return;
+    if (state.state === "done" && String(state.finished_at || "") !== seen()) {
+      openDialog();  // 아직 안 본 결과가 있으면 그것부터
+      return;
+    }
+    await post("/api/clean/start", {});  // 뒤에서 판정 시작, 진행은 머리줄 표시로
   });
+  ui.chip.addEventListener("click", openDialog);
   ui.close.addEventListener("click", () => {
     confirming = false;
-    clearTimeout(timer);
     ui.dialog.close();
+    render();
   });
+  load();  // 다시 열었을 때도 진행 중·안 본 결과를 보여 줌
   ui.rerun.addEventListener("click", () => {
     picked.clear();
     confirming = false;
