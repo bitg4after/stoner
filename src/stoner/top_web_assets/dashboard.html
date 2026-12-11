@@ -15,9 +15,9 @@
       <button id="stone" type="button" aria-label="돌멩이 터뜨리기">@STONE@</button>
       <span class="wordmark">stoner <span>top</span></span>
     </div>
+    <button id="clean-chip" type="button" hidden></button>
     <p id="status" role="status">연결 중…</p>
     <time id="updated"></time>
-    <button id="clean-open" type="button" hidden>정리(AI)</button>
   </header>
   <div id="weekly-progress" hidden>
     <span id="weekly-spinner" aria-hidden="true" hidden></span>
@@ -34,6 +34,8 @@
           <input type="search" id="search" aria-label="검색" placeholder="검색">
           <select id="audience" aria-label="대상" hidden></select>
           <select id="filter" aria-label="필터" hidden></select>
+          <button id="toggle-sections" type="button" hidden></button>
+          <button id="clean-open" type="button" hidden>정리(AI)</button>
           <button id="new-item" type="button" hidden></button>
         </div>
       </header>

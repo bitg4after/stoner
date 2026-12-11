@@ -137,7 +137,8 @@ def test_cli_origin_only_for_person_at_terminal(monkeypatch, person, session, wa
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.setattr(guard_exception, "person_at_terminal", lambda: person)
     cli.cmd_memo(argparse.Namespace(until=None, done=None, undo=None, literal=None, text=["메모"], edit=None,
-                                    session=session, ticket=None, kind=None, source=None))
+                                    session=session, ticket=None, kind=None, source=None, title="제목",
+                                    show=None, stale=None, search=None, by_kind=False, all=False))
     assert store.connect().execute("SELECT origin FROM memo").fetchone()[0] == want
 
 

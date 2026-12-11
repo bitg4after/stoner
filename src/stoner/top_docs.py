@@ -146,12 +146,15 @@ def render(text: str, base: str) -> str:
         line = lines[i]
         if line.lstrip().startswith("```"):
             flush()
+            lang = line.strip()[3:].strip().lower()
             code = []
             i += 1
             while i < len(lines) and not lines[i].lstrip().startswith("```"):
                 code.append(lines[i])
                 i += 1
-            out.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
+            # mermaid 는 웹이 그림으로 바꿈 (실패하면 이 코드 블록 그대로)
+            mark = ' data-mermaid=""' if lang == "mermaid" else ""
+            out.append(f"<pre{mark}><code>{html.escape(chr(10).join(code))}</code></pre>")
         elif match := re.match(r"(#{1,6})\s+(.*)", line):
             flush()
             level, title = len(match.group(1)), match.group(2).strip()
@@ -183,8 +186,8 @@ def render(text: str, base: str) -> str:
         elif re.fullmatch(r"\s*(-{3,}|\*{3,})\s*", line):
             flush()
             out.append("<hr>")
-        elif not line.strip():
-            flush()
+        elif not line.strip() or re.fullmatch(r"\s*<[^>]*>.*</?[a-zA-Z][^>]*>\s*|\s*<[^>]*>\s*", line):
+            flush()  # 빈 줄, 그리고 HTML 만 있는 줄(README 의 로고 <p><img …></p> 등)은 그리지 않음
         elif items and line.startswith((" ", "\t")):  # 목록 항목이 이어지는 줄
             items[-1] += " " + line.strip()
         else:

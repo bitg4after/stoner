@@ -1,5 +1,23 @@
-/* 정리(AI) 창 (clean.js) */
-#clean-open { margin-inline-start: auto; }
+/* 정리(AI) (clean.js): 작업·세션 화면 도구 버튼 + 머리줄 오른쪽 진행 표시 + 결과 창 */
+#clean-open {
+  padding: .42rem .75rem; border: 1px solid var(--accent); border-radius: .35rem;
+  background: var(--sunken); color: var(--fg); font-weight: 650; cursor: pointer;
+}
+#clean-open:disabled { opacity: .6; cursor: default; }
+#clean-chip {
+  display: inline-flex; align-items: center; gap: .4rem; margin-inline-start: auto;
+  padding: .2rem .65rem; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--sunken); color: var(--muted); font-size: .82rem; cursor: pointer;
+}
+#clean-chip[data-state="done"] { border-color: var(--accent); color: var(--fg); font-weight: 650; }
+#clean-chip[data-state="failed"] { color: var(--fg); }
+#clean-chip:not([hidden]) + #status { margin-inline-start: 0; }
+#clean-chip .clean-spin {
+  width: .7rem; height: .7rem; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
+  animation: clean-spin .85s linear infinite;
+}
+@keyframes clean-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #clean-chip .clean-spin { animation: none; } }
 #clean-dialog { width: min(60rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
 #clean-dialog h3 { margin: 1rem 0 .4rem; font-size: 1rem; }
 #clean-dialog ul { list-style: none; margin: 0; padding: 0; }

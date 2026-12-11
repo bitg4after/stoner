@@ -46,8 +46,8 @@ _EN = {
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)":
         "recent period the approval-ledger switch gate counts the missing-event rate over (days, default 7)",
-    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
-        "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
+    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록":
+        "leave or list memos. 'stoner memo --title <title> <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
     "남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만":
         "when leaving: attach to this ticket (default: the current worktree's) / when listing: only this ticket",
@@ -1073,6 +1073,8 @@ def cmd_memo(args: argparse.Namespace) -> None:
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
+    if content and title is None:  # 새 메모는 제목 필수 (고치기·예전 메모는 그대로)
+        raise SystemExit(memo.t("새 메모는 제목 필수 → stoner memo --title \"한 줄 제목\" \"내용\""))
     if content:
         try:
             mid = memo.add(conn, content, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
@@ -1843,7 +1845,7 @@ def _main() -> None:
     un.add_argument("--dry-run", action="store_true")
     imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
-    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
     mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
     mp.add_argument("--title", help=t("메모 제목 한 줄 (생략하면 내용의 첫 줄)"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
