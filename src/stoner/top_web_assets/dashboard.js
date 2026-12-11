@@ -10,14 +10,15 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
-    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`,
+    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`, docCount: total => ` 문서 ${total}개`,
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
-    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림"},
+    askElsewhere: "권한 허용·거부는 채널 버튼이나 컴퓨터에서 (웹에서는 보기만)", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -63,14 +64,15 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
-    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`,
+    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`, docCount: total => ` ${total} documents`,
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
-    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", noOwner: "no owning session", ownerEnded: "owning session ended",
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer"},
+    askElsewhere: "Allow or deny permissions with the channel buttons or at the computer (view only here)", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -113,7 +115,7 @@ const views = ["tasks", "sessions", "work", "events", "messages", "memos", "sett
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 1};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
@@ -398,7 +400,7 @@ function renderRows(state, preserveSelect = true) {
     });
     return tr;
   });
-  ui.rows.replaceChildren(...(active === "settings" ? settingSections(state, rows, built) : built));
+  ui.rows.replaceChildren(...(["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built));
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
@@ -428,7 +430,8 @@ function settingSections(state, rows, built) {
       const button = node("button", `${open ? "▾" : "▸"} ${section}`);
       button.type = "button";
       button.setAttribute("aria-expanded", String(open));
-      button.append(node("small", words().sectionCount(members.length, members.filter(item => item.edit).length)));
+      button.append(node("small", active === "docs" ? words().docCount(members.length)
+        : words().sectionCount(members.length, members.filter(item => item.edit).length)));
       button.addEventListener("click", () => {
         if (openSections.has(section)) openSections.delete(section);
         else openSections.add(section);
@@ -442,6 +445,39 @@ function settingSections(state, rows, built) {
     if (!section || open) out.push(built[index]);
   });
   return out;
+}
+
+// 문서: 서버가 바꾼 HTML (글은 모두 escape, 링크는 문서 안·머리글·http(s) 만). 문서 안 링크는 그 문서로, 머리글 링크는 그 자리로
+const docViews = new Map();
+
+function docView(row) {
+  const key = `${language}:${row.id}:${row.html.length}`;
+  if (docViews.has(key)) return docViews.get(key);
+  const view = node("article");
+  view.className = "doc-view";
+  view.innerHTML = row.html;
+  view.addEventListener("click", event => {
+    const link = event.target.closest("a[data-doc], a[data-anchor]");
+    if (!link) return;
+    event.preventDefault();
+    const scroll = () => link.dataset.anchor && document.getElementById(link.dataset.anchor)?.scrollIntoView({block: "start"});
+    const target = link.dataset.doc;
+    if (target && target !== row.id && states.docs.data?.rows.some(item => item.id === target)) {
+      const section = states.docs.data.rows.find(item => item.id === target).section;
+      if (section) openSections.add(section);
+      states.docs.selected = target;
+      renderRows(states.docs, false);
+      renderDetail();
+      requestAnimationFrame(() => {
+        const anchor = link.dataset.anchor && document.getElementById(link.dataset.anchor);
+        (anchor || ui.detail).scrollIntoView({block: "start"});
+      });
+    } else {
+      scroll();
+    }
+  });
+  docViews.set(key, view);
+  return view;
 }
 
 function focusRow(id) {
@@ -593,7 +629,10 @@ function renderDetail() {
   if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
   const message = task && writable && row.message ? taskMessageButton(row.message) : null;
-  ui.links.replaceChildren(...(relatedView ? [] : internalLinks), ...(message ? [message] : []));
+  const ask = task && row.ask ? askPanel(row) : null;
+  const doc = active === "docs" && row.html != null ? docView(row) : null;
+  ui.links.replaceChildren(...(ask ? [ask] : []), ...(relatedView ? [] : internalLinks), ...(message ? [message] : []),
+    ...(doc ? [doc] : []));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
@@ -1057,6 +1096,63 @@ function recipientPicker(context) {
     picker.setOptions(rows);
     if (match) picker.close();
   };
+}
+
+// 내 답 필요: 맡은 세션이 기다리는 확인을 보여 주고, 보기·글 질문은 여기서 답함 (권한은 채널 버튼·컴퓨터에서)
+const askPanels = new Map();
+
+function askPanel(row) {
+  const {ask} = row;
+  const key = `${row.id}:${ask.token || ask.summary}`;
+  if (askPanels.has(key)) return askPanels.get(key);
+  const box = node("section");
+  box.className = "task-ask";
+  box.append(node("strong", words().askKinds[ask.kind] || ask.kind), node("p", ask.tool ? `${ask.tool} · ${ask.summary}` : ask.summary));
+  const status = node("span");
+  status.setAttribute("role", "status");
+  const controls = () => box.querySelectorAll("button, input");
+  async function send(answer) {
+    controls().forEach(el => { el.disabled = true; });
+    status.textContent = words().saving;
+    try {
+      const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/answer`, {token: ask.token, answer},
+        crypto.randomUUID());
+      status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
+      if (ok && active === "tasks") {
+        stopPolling();
+        poll();
+      }
+    } catch {
+      status.textContent = words().offline;
+    }
+    controls().forEach(el => { el.disabled = false; });
+  }
+  if (!writable || !ask.token) {
+    box.append(node("p", words().askElsewhere));
+  } else if (ask.kind === "choice") {
+    ask.options.forEach((label, index) => {
+      const button = node("button", `${index + 1}. ${label}`);
+      button.type = "button";
+      button.addEventListener("click", () => send(String(index + 1)));
+      box.append(button);
+    });
+  } else {
+    const form = node("form");
+    const input = node("input");
+    input.maxLength = 2000;
+    input.setAttribute("aria-label", words().askReply);
+    const button = node("button", words().send);
+    button.type = "submit";
+    form.append(input, button);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (input.value.trim()) send(input.value);
+    });
+    box.append(form);
+  }
+  box.append(status);
+  askPanels.set(key, box);
+  return box;
 }
 
 function taskMessageButton({to, replyTo, reason}) {

@@ -2154,7 +2154,10 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, section in enumerate(app.sections) if section.title == "문서")
-    assert [item.ref for item in app.sections[app.active].items] == ["README", "docs/tour"]
+    items = app.sections[app.active].items
+    assert [item.ref for item in items if item.kind] == ["README", "docs/tour"]
+    assert items[0].kind is None and "시작하기" in items[0].text  # 주제 머리줄
+    app.cursor[app.active] = 1
     app.handle(10, 40)
     assert app.detail[2] == "doc" and "한국어" in app.detail[1]
     assert top_docs.read("secret") is None and top_docs.read("../secret") is None

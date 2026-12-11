@@ -1,4 +1,5 @@
 """Explicit dashboard writes against an existing Stoner database."""
+import json
 import re
 import sqlite3
 import time
@@ -93,6 +94,32 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
         raise Rejected(409, "conflict")
     tasks.update(conn, ref, now, state=state, next_step=note)
     return ref
+
+
+def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
+    """내 답 필요: 할 일을 맡은 세션이 기다리는 보기·글 질문에 답함 (채널 답과 같은 remote 경로·검사).
+    권한 허용·거부는 받지 않음 (채널 버튼·컴퓨터에서만)."""
+    from stoner import remote
+    if payload.keys() != {"token", "answer"} or not all(isinstance(payload[key], str) for key in payload):
+        raise ValueError
+    answer = payload["answer"].strip()
+    if not answer or len(answer) > 2000:
+        raise ValueError
+    task = tasks.get(conn, ref)
+    rows = remote._rows(conn, "token = ?", (payload["token"],))
+    if task is None or not rows or rows[0]["session_id"] != task.owner:
+        raise Rejected(404, "missingRow")
+    row = rows[0]
+    if row["kind"] == "permission" or row["danger"]:
+        raise Rejected(403, "permissionAtTerminal")
+    if row["kind"] == "choice":
+        options = json.loads(row["options"]) if row["options"] else []
+        if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
+            raise ValueError
+        result = remote._answer(conn, row, answer, now)[0]
+    else:
+        result = remote._type_answer(conn, row, answer, now)
+    return {"id": str(ref), "result": incident.scrub_credentials(result)}
 
 
 def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
@@ -193,7 +220,7 @@ def _setting(conn, payload: dict) -> dict:
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
-    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state)?)?", path)
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups()
@@ -207,6 +234,8 @@ def save(path: str, payload: object) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if view == "tasks" and state_route == "/answer":
+            return _task_answer(conn, ref, payload, now)
         if view == "tasks":
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif view == "memos":
