@@ -138,7 +138,28 @@ def _message(conn, payload: dict, now: float) -> str:
                         subject=subject.strip() or None, body=body.strip(), now=now)
 
 
+def _settings_json(conn, payload: dict) -> dict:
+    """JSON 편집: 하나라도 틀리면 아무것도 저장 안 함. Rejected.detail 에 문제 키."""
+    values, versions = payload["values"], payload["versions"]
+    if not isinstance(values, dict) or not isinstance(versions, dict) or values.keys() != versions.keys() or len(values) > 200:
+        raise ValueError
+    for key, value in values.items():
+        if key not in top_config.SETTINGS or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
+            raise Rejected(400, "readOnlySetting", key[:80])
+        if not isinstance(value, str) or not top_config.valid(key, value):
+            raise Rejected(400, "invalidSetting", key)
+        raw, _ = top_config.current(conn, key)
+        if versions[key] != top_config.version(raw):
+            raise Rejected(409, "conflict", key)
+    for key, value in values.items():
+        if value != top_config.current(conn, key)[0]:
+            top_config.stage(conn, key, value)
+    return {"id": "settings", "saved": sorted(values)}
+
+
 def _setting(conn, payload: dict) -> dict:
+    if payload.keys() == {"values", "versions"}:
+        return _settings_json(conn, payload)
     if payload.keys() != {"key", "value", "version"}:
         raise ValueError
     key, value = payload["key"], payload["value"]

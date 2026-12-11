@@ -790,6 +790,36 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("dispatcher_command", "sh -c x", version) == 400
 
 
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_settings_json_saves_all_or_nothing(browser_api, seeded):
+    conn, _ = seeded
+
+    def edits():
+        status, _, raw = browser_api("/api/settings")
+        assert status == 200
+        return {row["id"]: row["edit"] for row in json.loads(raw)["rows"] if "value" in row.get("edit", {})}
+
+    def post(values, versions):
+        status, _, raw = browser_api("/api/settings", method="POST", same_origin=True,
+                                     payload={"values": values, "versions": versions})
+        return status, json.loads(raw)
+
+    current = edits()
+    assert "lane_move_max" in current and "dispatcher_command" not in current and "lang" not in current
+    versions = {key: current[key]["version"] for key in ("lane_move_max", "wait_workspace")}
+    # 한 키라도 틀리면 다른 키도 저장 안 함
+    assert post({"lane_move_max": "many", "wait_workspace": "w"}, versions) == (
+        400, {"error": "invalidSetting", "detail": "lane_move_max"})
+    assert post({"dispatcher_command": "sh"}, {"dispatcher_command": ""})[1]["error"] == "readOnlySetting"
+    assert post({"lane_move_max": "3"}, {"lane_move_max": "stale"}) == (409, {"error": "conflict", "detail": "lane_move_max"})
+    assert post({"lane_move_max": 3}, {"lane_move_max": versions["lane_move_max"]})[0] == 400
+    assert post({"lane_move_max": "3"}, {})[0] == 400
+    assert store.get_setting(conn, "wait_workspace", "") == ""
+    assert post({"lane_move_max": "3", "wait_workspace": "w"}, versions) == (
+        200, {"id": "settings", "saved": ["lane_move_max", "wait_workspace"]})
+    assert (store.get_setting(conn, "lane_move_max", ""), store.get_setting(conn, "wait_workspace", "")) == ("3", "w")
+
+
 def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlsplit

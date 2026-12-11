@@ -23,6 +23,9 @@ const labels = {
     editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
     tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
+    editJson: "JSON 편집", jsonHint: "화면에서 고칠 수 있는 키만. 하나라도 틀리면 아무것도 저장 안 함.",
+    invalidJson: "JSON 객체({\"키\": \"값\"})로 입력해 주세요. 값은 모두 문자열.",
+    readOnlySetting: "여기서 고칠 수 없는 키 (터미널에서 바꿔야 함)", invalidSetting: "값이 맞지 않는 키",
     editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
     taskDetailTags: "태그", taskDone: "완료 처리", lastActivity: "마지막 활동",
     waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
@@ -71,6 +74,9 @@ const labels = {
     editTags: "Edit tags", addTag: "Search tags to add", removeTag: name => `Remove #${name}`, noTags: "No tags attached",
     newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
     tagDefinition: "Check the new tag name and description.",
+    editJson: "Edit as JSON", jsonHint: "Only keys editable here. If any entry is wrong, nothing is saved.",
+    invalidJson: "Enter a JSON object ({\"key\": \"value\"}). Every value must be a string.",
+    readOnlySetting: "Key not editable here (change it in a terminal)", invalidSetting: "Key with an invalid value",
     editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
     taskDetailTags: "Tags", taskDone: "Mark as done", lastActivity: "Last activity",
     waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
@@ -619,13 +625,13 @@ function render() {
     if (views[index] === "report") button.classList.add("report-nav");
   });
 
-  ui["new-item"].hidden = !writable || !["memos", "messages"].includes(active);
-  ui["new-item"].textContent = active === "memos" ? words().newMemo : words().compose;
+  ui["new-item"].hidden = !writable || !["memos", "messages", "settings"].includes(active);
+  ui["new-item"].textContent = active === "memos" ? words().newMemo : active === "settings" ? words().editJson : words().compose;
   const isReport = active === "report";
   renderWeekly();
   ui.results.dataset.view = active;
   ui.results.hidden = isReport;
-  ui.controls.hidden = isReport || active === "settings";
+  ui.controls.hidden = isReport;
   ui.report.hidden = !isReport;
   if (isReport) {
     ui.detail.hidden = true;
@@ -1018,7 +1024,7 @@ async function openEditor(view, row, editingState = false) {
   ui["edit-fields"].replaceChildren();
   ui["edit-error"].hidden = true;
   ui["edit-title"].textContent = editingState ? words().editTaskState : send ? words().compose
-    : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
+    : view === "settings" ? words().editJson : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
   ui["save-edit"].textContent = send ? words().send : words().save;
   ui["cancel-edit"].textContent = words().cancel;
   ui["save-edit"].disabled = send;
@@ -1039,6 +1045,14 @@ async function openEditor(view, row, editingState = false) {
     title.maxLength = 240;
     title.required = true;
     editField("body", words().body, node("textarea"), data?.body).maxLength = 4000;
+  } else if (view === "settings") {
+    const editable = (states.settings.data?.rows || []).filter(item => item.edit?.value !== undefined);
+    context.values = Object.fromEntries(editable.map(item => [item.edit.key, item.edit.value]));
+    context.versions = Object.fromEntries(editable.map(item => [item.edit.key, item.edit.version]));
+    ui["edit-fields"].append(node("p", words().jsonHint));
+    const json = editField("json", "JSON", node("textarea"), JSON.stringify(context.values, null, 2));
+    json.spellcheck = false;
+    json.className = "json-input";
   } else if (send) {
     setRecipients = recipientPicker(context);
     editField("subject", words().subject, node("input")).maxLength = 160;
@@ -1124,6 +1138,21 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "memos" && id) {
     if (values.title === data.title && values.body === data.body) return ui.editor.close();
     payload = {title: values.title, body: values.body, version: data.version};
+  } else if (view === "settings") {
+    let parsed;
+    try {
+      parsed = JSON.parse(values.json);
+    } catch {
+      return editError("invalidJson");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || Object.values(parsed).some(value => typeof value !== "string")) return editError("invalidJson");
+    const changed = Object.keys(parsed).filter(key => parsed[key] !== editContext.values[key]);
+    if (!changed.length) return ui.editor.close();
+    payload = {
+      values: Object.fromEntries(changed.map(key => [key, parsed[key]])),
+      versions: Object.fromEntries(changed.map(key => [key, editContext.versions[key] ?? ""]))
+    };
   } else if (view === "messages") {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
@@ -1135,7 +1164,10 @@ ui["edit-form"].addEventListener("submit", async event => {
   try {
     const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
-    if (!ok) return editError(result.error, result.detail);
+    if (!ok) {
+      return editError(result.error, view === "settings" && result.detail
+        ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
+    }
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (active === view) {
