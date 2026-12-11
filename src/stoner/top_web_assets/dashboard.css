@@ -253,6 +253,14 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
   min-height: 8rem; resize: vertical; padding: .5rem .65rem; font: inherit; color: inherit;
   background: var(--surface); border: 1px solid var(--line); border-radius: .35rem;
 }
+.task-ask {
+  display: grid; gap: .4rem; margin: 0 0 .6rem; padding: .6rem .7rem;
+  border: 1px solid var(--line); border-inline-start: 3px solid var(--accent); border-radius: .35rem;
+}
+.task-ask p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-ask form { display: flex; gap: .4rem; }
+.task-ask input { flex: 1; min-width: 0; }
+.task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
 .setting-section th { padding: 0; background: var(--sunken); }
 .setting-section button {
   width: 100%; padding: .55rem .7rem; border: 0; background: none; color: inherit; font: inherit; font-weight: 650;

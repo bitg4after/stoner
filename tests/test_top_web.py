@@ -817,6 +817,43 @@ def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, monkeypatch):
+    from stoner import remote
+
+    conn, task_id = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at) "
+                     "VALUES ('perm1', 'web-sid', 'permission', 'Bash', 'rm -rf build token=abc_credential_that_must_be_masked', "
+                     "NULL, 'sent', ?)", (now - 60,))
+
+    def task_row():
+        status, _, raw = browser_api("/api/tasks")
+        assert b"abc_credential_that_must_be_masked" not in raw
+        return next(row for row in json.loads(raw)["rows"] if row["id"] == str(task_id))
+
+    ask = task_row()["ask"]
+    assert ask["kind"] == "permission" and "token" not in ask and ask["summary"].startswith("rm -rf build")
+
+    def answer(token, value):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                     payload={"token": token, "answer": value})
+        return status, json.loads(raw)
+
+    assert answer("perm1", "y") == (403, {"error": "permissionAtTerminal"})  # 권한은 웹에서 답하지 않음
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
+                     "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
+    ask = task_row()["ask"]
+    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1"}
+    assert "어느 쪽?" in task_row()["reason"]
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
+    assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
+    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
     conn, task_id = seeded
     with conn:
