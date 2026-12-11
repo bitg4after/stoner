@@ -158,10 +158,10 @@ def recheck(conn, tab: wtabs.Tab, info: dict) -> str | None:
     return None
 
 
-def run(apply: bool, command: str) -> None:
-    now = time.time()
+def collect(conn, command: str, now: float | None = None):
+    """열린 탭 전부 → (탭, 보호 [(탭, 사유)], 키 → 세션 정보, 키 → 근거, 키 → AI 의견). stoner top 정리 화면도 씀."""
+    now = now or time.time()
     found = wtabs.find_all()
-    conn = store.connect()
     protected, infos, entries = [], {}, {}
     for tab in found:
         text = screen(tab) if not tab.skip else ""
@@ -172,7 +172,21 @@ def run(apply: bool, command: str) -> None:
             continue
         infos[key(tab)] = info
         entries[key(tab)] = evidence(conn, tab, info, text, now)
-    opinions = judge(entries, command)
+    return found, protected, infos, entries, judge(entries, command)
+
+
+def close_checked(conn, tab: wtabs.Tab, info: dict) -> tuple[bool, str]:
+    """닫기 직전 재확인 뒤 닫음 → (닫았는지, 사유·실패 문구)."""
+    reason = recheck(conn, tab, info)
+    if reason:
+        return False, t("건너뜀: {msg}", msg=reason)
+    ok, msg = wtabs.close(tab)
+    return ok, t("닫음") if ok else t("실패: {msg}", msg=msg)
+
+
+def run(apply: bool, command: str) -> None:
+    conn = store.connect()
+    found, protected, infos, entries, opinions = collect(conn, command)
     mode = t("→ '닫아도 됨'만 닫기") if apply else t("(dry-run, --apply 로 '닫아도 됨'만 닫음)")
     print("\n" + t("[열린 탭 · AI 판정] {n}건 {mode}", n=len(found), mode=mode))
     if entries and not opinions:
@@ -195,11 +209,10 @@ def run(apply: bool, command: str) -> None:
                 continue
             info, sid = infos[key(tab)], store.resolve_session(conn, tab.session)
             if apply:
-                reason = recheck(conn, tab, info)
-                ok, msg = (False, reason) if reason else wtabs.close(tab)
+                ok, msg = close_checked(conn, tab, info)
                 done += ok
                 kept += not ok
-                print("      → " + (t("닫음") if ok else t("건너뜀: {msg}", msg=msg) if reason else t("실패: {msg}", msg=msg)))
+                print("      → " + msg)
             print("      " + t("다시 열기: {cmd}", cmd=resume(info, sid)))
     if protected:
         print(f"\n  ▸ {t('보호 (안 닫음)')} " + t("({n}건)", n=len(protected)))

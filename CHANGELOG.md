@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- Cleanup (AI) in `stoner top`: the web **Cleanup (AI)** button (write mode) and `C` in the TUI run the `stoner clean --ai` preview in the background with progress. The judgment list (worktrees and open tabs, with reasons) lets you pick only items `--apply` would handle, and applies just those after a confirm step, re-checking the protection rules against a fresh snapshot and screen right before each one.
 - `stoner clean --ai` now judges every open agent tab (cmux, herdr, Orca), not just tabs of removed worktrees. It passes the session state, tasks, handoffs, PRs, ticket, last turn end and the last screen lines (secrets masked) to the summarizer, which marks each tab safe to close, keep, or check yourself. It previews by default; with `--apply` it closes only 'safe to close' tabs, re-reading the screen and records right before closing and skipping any tab that started work in between. Tabs that are working, at a permission prompt or question, the dispatcher, this tab, or running another program are kept without asking the AI, and tabs with no agent session (your own shells and TUIs) are never candidates. The output shows the `--resume` command to reopen each closed session. (#236)
 
 ### Fixed
