@@ -23,6 +23,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner changelog [version]` and `stoner changelog --since <version>` print the bundled CHANGELOG in the display language (the Homebrew package now ships it; the Docs tab lists it too). After an upgrade, the first `stoner status`, `doctor`, `who` or `report` in a terminal shows what changed since the previous version, once.
 - Update notices: `stoner top` marks an available update with 🎁, and when a dispatcher is configured the periodic sync tells it once a day so it can pass the news on. Homebrew installs now check the latest release tag too (once a day), so they get the same notice.
 - Message a task's owner from the Tasks tab: **m** in the TUI (row or detail) and a **Send message** button next to the session link on the web. It goes to the owning session as a reply to the task's handoff; when no session owns the task or it ended, the action is off and says why.
+- The Work view does the same: each session link in a work item's detail has a **Send message** button next to it (web), and **m** on a session line in the TUI work detail opens the message box.
 
 ### Changed
 

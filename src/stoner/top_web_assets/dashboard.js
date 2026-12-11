@@ -532,11 +532,12 @@ function renderDetail() {
     link.rel = "noopener noreferrer";
     return link;
   });
-  const internalLinks = row.links.map(([view, id, label]) => {
+  const internalLinks = row.links.flatMap(([view, id, label]) => {
     const button = node("button", "↗ " + label);
     button.type = "button";
     button.addEventListener("click", () => openView(view, id));
-    return button;
+    // 작업: 세션 이동 옆에 메시지 (할 일 탭과 같은 보내기 창)
+    return active === "work" && view === "sessions" && writable ? [button, taskMessageButton({to: id})] : [button];
   });
   const relatedView = ["sessions", "work", "events"].includes(active);
   ui.references.replaceChildren(...externalLinks, ...(relatedView ? internalLinks : []));

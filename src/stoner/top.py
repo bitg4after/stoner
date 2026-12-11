@@ -2623,6 +2623,8 @@ class App:
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
             elif key == ord("m") and self.detail[2] == "task":
                 self.message_task()
+            elif key == ord("m") and line and line.kind in ("session", "open_session"):  # 작업 상세의 세션 줄
+                self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event"):
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
@@ -2878,7 +2880,7 @@ class App:
         if self.detail:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
-                     "session": [t("Enter/g 세션 이동"), t("c ID 복사")],
+                     "session": [t("Enter/g 세션 이동"), t("m 메시지"), t("c ID 복사")],
                      "open_unit": [t("→/Enter 작업 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
