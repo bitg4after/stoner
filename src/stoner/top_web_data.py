@@ -6,11 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import digest, i18n, incident, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
+from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
 
 t = i18n.translator({
-    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
+    "top·report·알림 글의 언어": "Language of top, reports and notices", "report HTML 의 색": "Colors of the HTML report",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
@@ -18,6 +19,10 @@ t = i18n.translator({
     "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
     "시스템 알림": "System notification", "사용자 메시지": "User message", "세션 메시지": "Session message",
     "Slack 메시지": "Slack message", "Google 문서": "Google document",
+    "맡은 일": "Assigned task", "지금": "Now", "버전": "Version", "환경": "Env", "외 {n}건": "+{n} more",
+    "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
+    "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
+    "작업 경로": "Worktrees", "티켓": "Ticket",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
 })
 
@@ -188,6 +193,24 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
+def _open_ask(conn, session_id):
+    """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있으면 token 을 붙임.
+    권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
+    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인."""
+    found = conn.execute(
+        "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
+        "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    if not found:
+        return None
+    token, kind, tool, summary, options, danger, command = found
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+           "options": [_text(str(option)) for option in (json.loads(options) if options else [])], "token": token}
+    if danger:
+        ask["danger"] = _text(danger)
+    return ask
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -212,11 +235,21 @@ def _task_row(conn, r, now, jira_base, writable):
     if r.shown_state == "waiting-session":
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
+    if task.owner and (ask := _open_ask(conn, task.owner)):
+        row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지
+        row["reason"] = _text(" · ".join(filter(None, (row["reason"], ask["summary"][:100]))))
+        if not writable:
+            ask.pop("token", None)
     if writable:
         row["edit"] = {"version": r.tags}
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
         if task.state == "waiting-session":
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
+        # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
+        alive = task.owner and conn.execute(
+            "SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (task.owner,)).fetchone()
+        row["message"] = ({"to": task.owner, "replyTo": task.handoff_id} if alive
+                          else {"reason": "ownerEnded" if task.owner else "noOwner"})
     return row
 
 
@@ -234,13 +267,45 @@ def _related_urls(urls, keys, jira_base):
     return [[t(label), href] for label, href in links]
 
 
-def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
+SESSION_COLUMNS = ("ID", "에이전트", "제목", "맡은 일", "지금", "마지막", "worktree")
+
+
+def _session_columns():
+    return [top.t(name) if name in ("ID", "에이전트", "제목", "마지막", "worktree") else t(name) for name in SESSION_COLUMNS]
+
+
+def _session_now(conn, sid, now):
+    """What the session is doing right now: (label, tone, open tasks). A pending wait means the user must act."""
+    wait = conn.execute(
+        "SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL ORDER BY since DESC LIMIT 1", (sid,),
+    ).fetchone()
+    marks = ", ".join("?" for _ in tasks.OPEN_STATES)
+    open_tasks = conn.execute(
+        f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC LIMIT 6",
+        (sid, *tasks.OPEN_STATES),
+    ).fetchall()
+    if wait:
+        reason, since = wait
+        detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
+                         when=tasks._dur(now - (since or now)))
+        return detail, "warn", open_tasks
+    lane = lanes.view_state(conn, sid, now)
+    label, tone = {lanes.RUNNING: ("진행 중", "ok"), lanes.IDLE: ("유휴", ""), lanes.DONE: ("턴 끝남", "")}.get(lane, ("", ""))
+    return t(label) if label else "", tone, open_tasks
+
+
+def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=None):
+    """cells arrive in the terminal order (ID, agent, title, version, env, last, worktree)."""
     title, role = conn.execute(
         "SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
         "FROM agent_session s WHERE session_id = ?", (sid,),
     ).fetchone()
-    cells[2] = title or sid[:8]
-    cells[6] = ""
+    version, env = cells[3], cells[4]
+    state, tone, open_tasks = _session_now(conn, sid, now if now is not None else datetime.now().timestamp())
+    assigned = f"#{open_tasks[0][0]} {open_tasks[0][1]}" if open_tasks else ""
+    if len(open_tasks) > 1:
+        assigned += " · " + t("외 {n}건", n=len(open_tasks) - 1)
+    cells = [cells[0], cells[1], title or sid[:8], assigned, state, cells[5], ""]
     names, related = set(), {}
     paths = {"worked": [], "looked": []}
     home = str(Path.home()) + "/"
@@ -267,7 +332,10 @@ def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
         if label not in linked_keys and (visible_work is None or uid in visible_work):
             linked_keys.add(label)
             links.append(("work", uid, label))
-    row = _row(sid, cells, filters=(cells[1],), links=links)
+    links = [("tasks", task_id, f"#{task_id} {task_title}") for task_id, task_title in open_tasks] + links
+    status = t("내 답 필요") if tone == "warn" else state
+    row = _row(sid, cells, tone=tone, filters=tuple(filter(None, (cells[1], status))), links=links,
+               facts=[(t("버전"), version), (t("환경"), env)])
     row["references"] = references
     row["session"] = {
         "role": _text(role),
@@ -291,7 +359,7 @@ def _session_and_work(conn, now, root, processes):
     unit_tags = tags.read_by_unit(conn)
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
-        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work)
+        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now)
         for uid in related:
             sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
@@ -299,15 +367,59 @@ def _session_and_work(conn, now, root, processes):
     for item in work_items:
         uid = item.ref
         cells = [value for value, _ in item.cells]
-        paths = [w["path"].removeprefix(root.rstrip("/") + "/") for w in worktrees[uid]]
         prs = [url for (url,) in conn.execute(
             "SELECT url FROM pull_request WHERE work_unit_id = ? ORDER BY updated_at DESC LIMIT 8", (uid,),
         )]
-        row = _row(uid, cells, tone="ok" if item.bold else "", filters=(cells[2],), facts=[("worktree", "\n".join(paths[:20]))],
+        cleanup, cleanup_tone = _cleanup([w["tier"] for w in worktrees[uid]])
+        row = _row(uid, _work_cells(conn, cells, prs, cleanup), tone="ok" if item.bold else cleanup_tone,
+                   filters=tuple(filter(None, (cells[2] if cells[2] != "-" else "", *(re.sub(r" \d+$", "", part)
+                                                                                    for part in cleanup.split(" · ") if part)))),
+                   facts=_work_facts(worktrees[uid], root),
                    links=[("sessions", sid, title) for sid, title in sessions_by_unit.get(uid, [])])
         row["references"] = _related_urls(prs, [units[uid]["ticket_key"]], jira_base)
         work_rows.append(row)
-    return sessions.headers, session_rows, work.headers, work_rows
+    return _session_columns(), session_rows, _work_columns(), work_rows
+
+
+WORK_COLUMNS = ("", "티켓", "제목", "상태", "정리", "PR", "마지막")
+
+
+def _work_columns():
+    return [top.t(name) if name in ("티켓", "상태", "제목", "마지막") else t(name) for name in WORK_COLUMNS]
+
+
+def _cleanup(tiers):
+    """What cleaning would do: worktrees gc removes on its own, ones that need a look, protected ones."""
+    counts = {tier: tiers.count(tier) for tier in (classify.AUTO, classify.ASK, classify.PROTECT)}
+    parts = [t(label, n=counts[tier]) for tier, label in (
+        (classify.AUTO, "정리 가능 {n}"), (classify.ASK, "확인 필요 {n}"), (classify.PROTECT, "보호 {n}")) if counts[tier]]
+    tone = "warn" if counts[classify.ASK] else "accent" if counts[classify.AUTO] else ""
+    return " · ".join(parts), tone
+
+
+PR_MARKS = {"MERGED": "✓", "CLOSED": "✗"}
+
+
+def _pr_labels(conn, urls):
+    """'#38 #36✓': open PRs plain, merged ✓, closed ✗ (same marks as the terminal)."""
+    labels = []
+    for url in urls[:4]:
+        if link := _resource_link(url, ""):
+            state = conn.execute("SELECT state FROM pull_request WHERE url = ?", (url,)).fetchone()
+            labels.append(link[0].removeprefix("PR ") + PR_MARKS.get(state[0] if state else "", ""))
+    return " ".join(labels)
+
+
+def _work_cells(conn, cells, prs, cleanup):
+    """Terminal order (live, ticket, jira, last, wt, tier, title, PRs) → what the work view decides on first."""
+    live, ticket, status, last, _wt, _tier, title, _prs = cells
+    return [live, ticket, title, status if status != "-" else "", cleanup, _pr_labels(conn, prs), last]
+
+
+def _work_facts(trees, root):
+    prefix = root.rstrip("/") + "/"
+    lines = [f"{w['path'].removeprefix(prefix)} · {classify.tier_label(w['tier'])}" for w in trees[:20]]
+    return [(t("작업 경로"), "\n".join(lines))]
 
 
 def _events(conn, _now, root):
@@ -392,7 +504,7 @@ def linked_row(conn, view, ref, now, writable):
             if row:
                 title, agent, version, env, seen = row
                 cells = [ref[:8], agent, title, version, env, report.ago(seen, now), ""]
-                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn))
+                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn), now=now)
                 return data
         if view == "work":
             row = conn.execute("SELECT ticket_key,title,jira_status,updated_at FROM work_unit WHERE id = ?", (ref,)).fetchone()
@@ -404,7 +516,7 @@ def linked_row(conn, view, ref, now, writable):
                     "SELECT DISTINCT s.session_id,s.title FROM session_worktree sw JOIN agent_session s USING (session_id) "
                     "JOIN worktree w ON w.path = sw.worktree_path WHERE w.work_unit_id = ? AND sw.worked_at IS NOT NULL LIMIT 12", (ref,),
                 )
-                data = _row(ref, ["", key, status, _when(updated), "", "", title or key or ref, ""],
+                data = _row(ref, ["", key, title or key or ref, status or "", "", _pr_labels(conn, prs), _when(updated)],
                             links=[("sessions", sid, label or sid[:8]) for sid, label in sessions])
                 data["references"] = _related_urls(prs, [key], jira)
                 return data
@@ -500,20 +612,48 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
-    for key, (_, choices, description) in top_config.SETTINGS.items():
+    rows[0]["cells"].append(t("top·report·알림 글의 언어"))
+    rows[1]["cells"].append(t("report HTML 의 색"))
+
+    def config_row(key, section):
+        shown, editable = top_config.shown(conn, key)
+        description = top_config.describe(key)
+        if not editable:  # 못 바꾸는 이유와 바꾸는 방법을 그 자리에 (화면은 lock 을 작은 보조 글로)
+            lock = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
+            return _row(key, [key, shown, f"{description} · {lock}"]) | {
+                "section": section, "lock": _text(lock), "changed": bool(store.get_setting(conn, key, ""))}
+        default, choices, _ = top_config.SETTINGS[key]
         raw, value = top_config.current(conn, key)
         note = top_config.approval_note(conn, key, value, raw)
-        shown = top_config.t("가려진 값") if value is None else value or "—"
-        row = _row(key, [key, f"{shown} · {note}" if note else shown])
+        row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {
+            "section": section, "changed": raw != default}
         if writable:
             row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
                            "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
-                           "description": top_config.t(description), "note": note}
-        rows.append(row)
-    return [t("이름"), t("값")], rows
+                           "description": description, "note": note}
+        return row
+
+    rows += [config_row(key, "") for key in top_config.CORE]
+    for _, group, keys in top_config.groups():
+        rows += [config_row(key, group) for key in keys if key not in top_config.CORE and key != "report_palette"]
+    return [t("이름"), t("값"), t("설명")], rows
 
 
-LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos}
+def _docs(conn, now, root):
+    """문서: 주제(섹션)별 문서 한 줄씩. 상세는 서버에서 바꾼 HTML (top_docs.render, 모든 글 escape).
+    목차(## 머리글)를 facts 에 넣어 검색이 머리글까지 닿게."""
+    rows = []
+    for _, topic, docs in top_docs.topics():
+        for base, title, found in docs:
+            text = incident.scrub_credentials(found.read_text(errors="replace"))
+            row = _row(base, [title, str(Path(base).parent / found.name)], filters=(topic,),
+                       facts=[(t("목차"), " · ".join(heading for heading, _ in top_docs.sections(text)))])
+            row.update(section=topic, html=top_docs.render(text, base))
+            rows.append(row)
+    return [t("문서"), t("파일")], rows
+
+
+LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}
 VIEWS = LISTS.keys() | {"sessions", "work", "settings", "report"}
 
 

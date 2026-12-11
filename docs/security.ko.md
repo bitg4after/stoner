@@ -72,6 +72,8 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 
 위험한 명령 — 삭제, push·merge, 강제, 권한·시스템, 비밀값, 원격 실행, 종료 — 은 **버튼을 달지 않고** 내용도 가림. 긴 명령은 버튼보다 먼저 전체를 보내서 보지 못한 글을 승인하지 않게 함. dispatcher 가 살아 있으면 확인 창을 dispatcher 가 요약해 전할 수 있지만 승인은 사용자의 버튼 누름으로만 됨. dispatcher 자신은 멈추지 않게 확인 창 대신 거부되고, 열린 채 오래 남은 창은 화면을 확인한 뒤 Esc 로 닫음.
 
+웹 대시보드(`stoner top`, 쓰기 모드)의 **내 답 필요** 에서도 같은 경로로 권한을 허용·거부할 수 있음. 웹은 loopback·Host·Origin 검사와 토큰으로 지키지만, 토큰 파일은 같은 사용자로 도는 에이전트도 읽을 수 있음 — 그래서 에이전트가 자기 확인 창을 스스로 허용할 여지가 있다는 점을 알고 쓰는 선택(사용자 결정). 위험한 명령은 웹이 이 컴퓨터 화면이라 원문(비밀값 가림)을 보여 주고 '허용' 을 입력해야 허용됨. 웹에서 한 권한 답은 이벤트(`web_approval`)로 남음. 문제가 생기면 OS 확인 창을 한 번 더 거치게 바꿀 예정. 웹을 쓰지 않으려면 `stoner top --read-only`.
+
 Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`).
 
 ## 승인 메모
@@ -103,4 +105,4 @@ hook 은 도구 호출마다 돌아서, 소스가 오염되면 설치된 모든 
 
 ## 정리
 
-`stoner clean` 은 `--apply` 전까지 미리보기. 로컬 변경도 반영 안 된 커밋도 없는 worktree 만, `--force` 없는 `git worktree remove` 로 지우고, 브랜치는 남기고, 지우기 직전에 git 으로 다시 확인하고, 열린 승인·대기 메모가 붙은 worktree 는 건너뜀. `--ai` 는 의견만 붙이고 지우는 건 사람이 정함.
+`stoner clean` 은 `--apply` 전까지 미리보기. 로컬 변경도 반영 안 된 커밋도 없는 worktree 만, `--force` 없는 `git worktree remove` 로 지우고, 브랜치는 남기고, 지우기 직전에 git 으로 다시 확인하고, 열린 승인·대기 메모가 붙은 worktree 는 건너뜀. `--ai` 는 의견만 붙이고 지우는 건 사람이 정함. `--ai --apply` 가 닫는 열린 에이전트 탭은 AI 가 '닫아도 됨' 이라 한 것뿐이고, 작업 중·권한 확인·질문 대기·dispatcher·지금 이 탭·다른 프로그램이 도는 탭은 AI 에 묻지 않고 남기며, 닫기 직전 화면을 다시 봄. 화면 글은 비밀값을 가린 뒤 summarizer 에 넘김.

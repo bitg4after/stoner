@@ -1589,6 +1589,15 @@ def test_dispatcher_own_permission_goes_straight_to_channel(disp):
                        106.0)
     remote.flush(conn, ch, 107.0, CHAT)
     assert state(conn, token) == "sent" and ch.buttons and forwarded(conn) == []
+    assert "디스패처 확인 창 멈춤" in ch.sent[-1]  # 받을 세션이 없는 창이라 사용자에게 멈춤을 바로 알림
+
+
+def test_worker_permission_is_not_labelled_as_dispatcher_stuck(disp):
+    conn, _ = disp
+    token = perm(conn, 100.0)
+    row = conn.execute("SELECT * FROM remote_ask WHERE token = ?", (token,)).fetchone()
+    text, _ = remote.compose(conn, dict(zip([d[0] for d in conn.execute("SELECT * FROM remote_ask").description], row)))
+    assert "디스패처 확인 창 멈춤" not in text
 
 
 def test_dispatcher_dies_after_forwarding_falls_back(disp):

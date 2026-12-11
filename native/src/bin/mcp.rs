@@ -518,6 +518,9 @@ fn needs_memo_formatting(a: &Args, body: &str) -> bool {
 impl Server {
     fn memo_add(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         let body = s_req(a, "body")?;
+        if !a.get("title").is_some_and(|value| value.as_str().is_some_and(|title| !title.trim().is_empty())) {
+            return delegate("제목 없는 새 메모"); // Python 이 '제목 필수' 로 거절
+        }
         if needs_memo_formatting(a, body) {
             return delegate("메모 제목 처리");
         }

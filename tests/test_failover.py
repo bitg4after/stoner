@@ -301,6 +301,85 @@ def test_prompt_seen_on_terminal_screen(env):
     assert run(env, T0 + 6 * MIN) == "alert" and "터미널 화면" in ch.sent[0]
 
 
+def risky_ask(conn, sid, now, answered_at=None):
+    """위험 작업 확인 창: 채널에는 버튼 없이 알리고 바로 state 'done' (remote.post). 답이 없으면 창은 열려 있음."""
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, state, created_at, "
+                     "answered_at) VALUES (?, ?, 'permission', 'Bash', 'gh api repos/x', 'push', 'done', ?, ?)",
+                     (f"risky{now}", sid, now, answered_at))
+
+
+def test_risky_prompt_posted_without_buttons_is_still_open(env):
+    """12-10: 디스패처의 gh api 확인 창이 위험 작업이라 'done' 이 돼 확인 창으로 안 잡히고 '응답 없음' 으로 1시간 뒤에야 교체됨."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + MIN)
+    assert run(env, T0 + 6 * MIN) == "alert" and "확인 창 대기" in ch.sent[0] and "Bash" in ch.sent[0]
+
+
+def test_answered_risky_prompt_is_closed(env):
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0 + MIN, answered_at=T0 + 2 * MIN)
+    assert run(env, T0 + 20 * MIN) == "ok" and ch.sent == []
+
+
+def test_stuck_prompt_replaces_without_a_button(env):
+    """기본(grace 0)이어도 확인 창 멈춤은 dialog_replace_sec(10분) 뒤 교체 — 버튼을 기다리다 모든 요청이 밀리지 않게."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    mid = request(conn, T0 + MIN)
+    risky_ask(conn, "disp", T0 + MIN)
+    assert run(env, T0 + 6 * MIN) == "alert" and "확인 창이 5분 뒤에도 그대로면 새 디스패처로 교체" in ch.sent[0]
+    assert run(env, T0 + 10 * MIN) == "wait" and env["spawned"] == []
+    assert run(env, T0 + 11 * MIN) == "replaced" and role_sid(conn) != "disp"
+    assert "확인 창 대기" in ch.sent[-1] and f"#{mid}" in ch.sent[-1]
+
+
+def test_stuck_prompt_replacement_can_be_turned_off(env):
+    conn = env["conn"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0)
+    with conn:
+        store.set_setting(conn, "failover_dialog_replace_sec", "0")
+    assert run(env, T0 + 5 * MIN) == "alert" and "자동 교체 안 함" in env["ch"].sent[0]
+    assert run(env, T0 + 120 * MIN) == "alert" and env["spawned"] == [] and role_sid(conn) == "disp"
+
+
+def test_stuck_prompt_after_auto_deny_is_not_replaced(env, monkeypatch):
+    """자동 거부가 먼저 돌아 창이 닫히면 교체하지 않음. 거부가 안 되면(화면에서 못 찾음) 교체."""
+    from stoner import remote
+    conn = env["conn"]
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: True)
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0)
+    assert failover.auto_deny(conn, env["ch"], T0 + 10 * MIN, log=lambda *_: None)
+    assert run(env, T0 + 10 * MIN) == "ok" and env["spawned"] == []
+
+
+def test_prompt_seen_only_on_screen_is_never_replaced_without_button(env):
+    """화면 문구로만 잡은 창의 '열린 시각' 은 마지막 활동 시각 → 오래 쉬다 처음 보이면 첫 회차에 바로 교체될 수 있었음.
+    문구 오탐일 수도 있으므로 알리기만 하고 버튼 없는 교체는 하지 않음."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    env["screen"]["text"] = "Bash(rm x)\nDo you want to proceed?\n❯ 1. Yes"
+    assert run(env, T0 + 120 * MIN) == "alert" and "터미널 화면" in ch.sent[0]
+    assert "자동 교체 안 함" in ch.sent[0] and env["spawned"] == []
+    assert run(env, T0 + 300 * MIN) in ("wait", "alert") and env["spawned"] == [] and role_sid(conn) == "disp"
+
+
+def test_screen_not_yet_refreshed_after_auto_deny_does_not_replace(env, monkeypatch):
+    """자동 거부(Esc) 직후 화면이 아직 확인 창 문구를 보여도 같은 회차에 교체하지 않음."""
+    from stoner import remote
+    conn = env["conn"]
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: True)
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0)
+    env["screen"]["text"] = "Bash(gh api repos/x)\nDo you want to proceed?\n❯ 1. Yes"
+    assert failover.auto_deny(conn, env["ch"], T0 + 11 * MIN, log=lambda *_: None)
+    assert run(env, T0 + 11 * MIN) == "alert" and env["spawned"] == [] and role_sid(conn) == "disp"
+
+
 # ---------- 교체 안전장치 ----------
 
 def test_cooldown_blocks_second_replacement(env, auto):
@@ -505,6 +584,15 @@ def test_wait_button_keeps_the_dispatcher(benv):
     assert benv["spawned"] == [] and role_sid(conn) == "disp"
     assert run(benv, T0 + 30 * MIN) == "wait"
     assert run(benv, T0 + 66 * MIN) == "alert" and len(ch.posts) == 2  # 계속 이상이면 다시 알림 (버튼도 다시)
+
+
+def test_wait_button_keeps_a_dispatcher_stuck_at_a_prompt(benv):
+    conn, ch = benv["conn"], benv["ch"]
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0)
+    assert run(benv, T0 + 5 * MIN) == "alert"
+    press(conn, ch.posts[0], "기다림", T0 + 6 * MIN)
+    assert run(benv, T0 + 30 * MIN) == "wait" and benv["spawned"] == [] and role_sid(conn) == "disp"
 
 
 def test_wait_button_cancels_auto_replacement_for_that_incident(benv, auto):
@@ -986,6 +1074,16 @@ def test_reissued_prompt_keeps_original_open_time(env):
                      "VALUES ('new', 'disp', 'permission', 'Write', 'x', 'sent', ?, ?)", (T0 + 12 * MIN, T0))
     s = watchdog.load_session(conn, "disp")
     assert failover.open_dialog(conn, s, T0 + 13 * MIN)[0] == T0
+
+
+def test_risky_prompt_is_auto_denied(env, monkeypatch):
+    from stoner import remote
+    pressed = []
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: pressed.append(row["token"]) or True)
+    dispatcher(env["conn"])
+    risky_ask(env["conn"], "disp", T0)
+    assert failover.auto_deny(env["conn"], env["ch"], T0 + 10 * MIN, log=lambda *_: None) and len(pressed) == 1
+    assert env["conn"].execute("SELECT answer FROM remote_ask").fetchone() == ("n",)
 
 
 def test_auto_deny_skips_when_prompt_not_on_screen(env, monkeypatch):

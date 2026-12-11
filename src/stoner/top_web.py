@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from stoner import agents, digest, i18n, palettes, store, top_web_data, top_web_report, top_web_write
+from stoner import agents, digest, i18n, palettes, store, top_clean, top_web_data, top_web_report, top_web_write
 
 t = i18n.translator({
     "웹 열기: {url}": "Open dashboard: {url}",
@@ -28,6 +28,7 @@ t = i18n.translator({
 })
 ASSETS = Path(__file__).with_name("top_web_assets")
 LOOPBACK = "127.0.0.1"
+CLEAN_POSTS = ("/api/clean/start", "/api/clean/apply")
 INSTANCE = "/api/dashboard-instance"
 
 
@@ -138,6 +139,10 @@ def _assets(interval: int, lang: str, writable: bool):
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
         "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
+        "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
+        "/clean.css": ("text/css; charset=utf-8", (ASSETS / "clean.css").read_bytes()),
+        # 문서 탭의 mermaid 다이어그램 (vendor/mermaid.VERSION: 버전·출처·무결성). mermaid 블록이 있는 문서에서만 불러옴
+        "/vendor/mermaid.min.js": ("application/javascript; charset=utf-8", (ASSETS / "vendor/mermaid.min.js").read_bytes()),
     }
 
 
@@ -151,7 +156,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        sources = "script-src 'self'; style-src 'self'; "
+        # mermaid 가 그린 SVG 는 안에 <style> 을 넣어서 인라인 스타일만 허용 (img·font·connect 는 그대로 막혀
+        # 스타일로 밖에 내보낼 길은 없음). 스크립트는 여전히 'self' 만
+        sources = "script-src 'self'; style-src 'self' 'unsafe-inline'; "
         if viewer:
             sources = (f"script-src 'self' 'sha256-{top_web_report.SCRIPT_HASH}'; style-src 'unsafe-inline'; "
                        "frame-src 'self'; img-src data:; ")
@@ -238,6 +245,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if weekly_publish:
                 result = server.weekly_report.start(payload)
+            elif self.path in CLEAN_POSTS:  # 정리(AI): 미리보기 시작·고른 것 적용 (쓰기 모드만)
+                result = top_clean.web(self.path, payload, server.dashboard.root)
             else:
                 result = top_web_write.save(self.path, payload)
         except (ValueError, OverflowError, RecursionError):
@@ -302,13 +311,17 @@ class Handler(BaseHTTPRequestHandler):
         view = url.path.removeprefix("/api/")
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
         weekly = url.path == "/api/report/weekly"
+        clean = url.path == "/api/clean"
         document = re.fullmatch(rf"/api/report/weekly/({top_web_report.REPORT_ID})\.html", url.path)
-        if not (linked or weekly or document or url.path == "/api/recipients"
+        if not (linked or weekly or clean or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
+            return
+        if clean:
+            self._json(200, top_clean.web_state())
             return
         if weekly or document:
             try:

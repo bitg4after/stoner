@@ -262,6 +262,8 @@ def call(name: str, args: dict) -> str:
             fields = {"kind": args.get("kind") or None, "source": args.get("source") or None, "until": until}
             if name in ("memo", "memo_edit"):
                 body, title = args["body"], args.get("title")
+                if name == "memo" and not (isinstance(title, str) and title.strip()):  # 새 메모는 제목 필수
+                    raise ValueError(t("mcp.memo_title_required"))
                 content = memo.with_title(body, title)
                 if name == "memo":
                     mid = memo.add(conn, content, now, author=_session(args), ticket=args.get("ticket"), cwd=os.getcwd(),
