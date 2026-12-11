@@ -239,3 +239,94 @@ def test_memo_roundtrip(db, monkeypatch):
     assert "배포 후 lag" not in call("memos") and "배포 후 lag" in call("memos", include_done=True)
     row = conn.execute("SELECT author, worktree_path FROM memo WHERE id = ?", (memo_id,)).fetchone()
     assert row == ("c1", str(db))
+
+
+def _fake_python(path, text):
+    path.write_text("#!/bin/sh\ncat >/dev/null\n"
+                    f"echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}],"
+                    "\"isError\":false}}'\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("launched_from", ["opt", "cellar"])
+def test_native_mcp_after_brew_upgrade_uses_new_python_and_warns(tmp_path, native_dir, launched_from):
+    """#234: 업그레이드(opt 링크가 새 Cellar 를 가리킴) 뒤에도 떠 있던 stoner-mcp 는 옛 Cellar 의 python 대신 지금 설치의
+    python 으로 넘기고, 도구 결과에 옛 버전 안내를 붙임. 등록 명령이 opt 경로든 Cellar 경로든."""
+    import shutil
+    import time
+    cellar = tmp_path / "Cellar/stoner"
+    for version in ("0.2.3", "0.2.5"):
+        bin_dir = cellar / version / "libexec/bin"
+        bin_dir.mkdir(parents=True)
+        shutil.copy2(native_dir / "stoner-mcp", bin_dir / "stoner-mcp")
+        _fake_python(bin_dir / "python", "OLD" if version == "0.2.3" else "NEW")
+        (bin_dir.parent / ".stoner-homebrew").write_text(f"{tmp_path}/opt/stoner\n")  # formula 가 적는 opt 경로
+    (tmp_path / "opt").mkdir()
+    opt = tmp_path / "opt/stoner"
+    opt.symlink_to(cellar / "0.2.3")
+    env = {k: v for k, v in os.environ.items() if k != "STONER_PYTHON"}
+    env["STONER_LANG"] = "ko"
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "who", "arguments": {}}}) + "\n"
+    exe = opt / "libexec/bin/stoner-mcp" if launched_from == "opt" else cellar / "0.2.3/libexec/bin/stoner-mcp"
+    proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, env=env)
+    try:
+        proc.stdin.write(request)
+        proc.stdin.flush()
+        first = json.loads(proc.stdout.readline())["result"]["content"]
+        assert [c["text"] for c in first] == ["OLD"]  # 업그레이드 전: 안내 없음
+        time.sleep(1.1)
+        opt.unlink()
+        opt.symlink_to(cellar / "0.2.5")  # brew upgrade
+        proc.stdin.write(request)
+        proc.stdin.flush()
+        second = json.loads(proc.stdout.readline())["result"]["content"]
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    assert second[0]["text"] == "NEW"
+    assert "옛 버전" in second[1]["text"] and "0.2.5" in second[1]["text"] and "/mcp" in second[1]["text"]
+
+
+def test_python_server_detects_code_from_other_install(tmp_path, monkeypatch):
+    """#234: 오래 떠 있는 Python MCP 서버 — 옛 Cellar 코드·시작 뒤 바뀐 코드·지워진 코드면 설치 버전을 돌려줌."""
+    import time
+    cellar = tmp_path / "Cellar/stoner"
+    old = cellar / "0.2.3/libexec/lib/stoner"
+    new = cellar / "0.2.5/libexec/lib/stoner"
+    for module in (old, new):
+        module.mkdir(parents=True)
+        (module / "x.py").write_text("")
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt/stoner").symlink_to(cellar / "0.2.5")
+    later = time.time() + 60
+    assert mcp_server._installed_instead(new, later, tmp_path / "opt/stoner") is None
+    assert mcp_server._installed_instead(old, later, tmp_path / "opt/stoner") == "0.2.5"
+    assert mcp_server._installed_instead(old, later) is None  # brew 아님: 그 자리 코드가 그대로면 최신
+    assert mcp_server._installed_instead(old, time.time() - 60) is not None  # 시작 뒤 바뀜
+    assert mcp_server._installed_instead(tmp_path / "gone", later) == "?"
+
+
+def test_python_server_appends_notice_only_to_tool_calls(monkeypatch, capsys):
+    import io
+    monkeypatch.setattr(mcp_server, "stale_notice", lambda now=None: "STALE")
+    lines = [{"jsonrpc": "2.0", "id": 1, "method": "ping"},
+             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "nope", "arguments": {}}},
+             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "memos", "arguments": {}}}]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("".join(json.dumps(x) + "\n" for x in lines)))
+    mcp_server.main()
+    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert out[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert out[1]["error"]["message"].endswith("\n\nSTALE")
+    assert out[2]["result"]["content"][-1] == {"type": "text", "text": "STALE"}
+
+
+def test_stale_notice_text(monkeypatch):
+    monkeypatch.setattr(mcp_server, "_installed_instead", lambda *a: "0.2.5")
+    mcp_server._stale_cache[:] = [0.0, None]
+    try:
+        notice = mcp_server.stale_notice()
+    finally:
+        mcp_server._stale_cache[:] = [0.0, None]
+    assert "0.2.5" in notice and "/mcp" in notice

@@ -128,3 +128,42 @@ def test_top_resume_state_round_trip(app, monkeypatch):
     monkeypatch.setenv(top.App.RESUME_ENV, "{broken")
     c = top.App("/tmp", 5)
     assert c.active == 1  # 깨진 값은 무시
+
+
+def test_brew_paths_are_current_install_but_old_cellar_is_not(tmp_path, monkeypatch):
+    """#234: Homebrew 설치의 opt 경로·지금 버전 폴더는 지금 설치, 업그레이드 전 Cellar 버전 폴더는 옛 설치."""
+    from stoner import distribution
+    cellar = tmp_path / "Cellar/stoner"
+    (cellar / "0.2.5/libexec/bin").mkdir(parents=True)
+    (cellar / "0.2.3/libexec/bin").mkdir(parents=True)
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt/stoner").symlink_to(cellar / "0.2.5")
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: tmp_path / "opt/stoner")
+    ps = (f"100 1 Thu Nov 12 02:00:00 2026 {tmp_path}/opt/stoner/libexec/bin/stoner-mcp\n"
+          f"101 1 Thu Nov 12 02:00:00 2026 {cellar}/0.2.5/libexec/bin/stoner-mcp\n"
+          f"102 1 Thu Nov 12 02:00:00 2026 {cellar}/0.2.3/libexec/bin/stoner-mcp\n")
+    assert {p.pid: p.old_install for p in stale.scan(ps)} == {100: False, 101: False, 102: True}
+
+
+def test_mcp_servers_lists_only_stale_mcp(monkeypatch):
+    monkeypatch.setattr(stale, "scan", lambda ps_out=None: [
+        stale.Proc(1, 10, 0, "mcp", "x", False), stale.Proc(2, 20, 0, "wait", "y", False),
+        stale.Proc(3, 30, 0, "mcp", "z", False)])
+    monkeypatch.setattr(stale, "stale", lambda ps, py_mtime=None: [p for p in ps if p.pid != 3])
+    conn = store.connect()
+    with conn:
+        conn.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at, pid) "
+                     "VALUES ('abcdef12-0000', 'claude', 0, 0, 10)")
+    assert stale.mcp_servers(conn) == ["세션 abcdef12"]
+    assert stale.mcp_servers() == ["pid 1"]
+
+
+def test_doctor_reports_stale_mcp_servers(monkeypatch):
+    from stoner import setup
+    name = "떠 있는 MCP 서버 버전"
+    monkeypatch.setattr(stale, "mcp_servers", lambda conn=None: ["세션 abcdef12", "pid 7"])
+    row = {c.name: c for c in setup.checks()}[name]
+    assert not row.ok and not row.required
+    assert row.detail == "옛 코드 2개: 세션 abcdef12, pid 7" and "/mcp" in row.missing_effect
+    monkeypatch.setattr(stale, "mcp_servers", lambda conn=None: [])
+    assert {c.name: c for c in setup.checks()}[name].ok
