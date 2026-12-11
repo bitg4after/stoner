@@ -19,7 +19,8 @@ const labels = {
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
     outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림"},
-    askElsewhere: "권한 허용·거부는 채널 버튼이나 컴퓨터에서 (웹에서는 보기만)", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
+    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
@@ -74,7 +75,8 @@ const labels = {
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
     outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer"},
-    askElsewhere: "Allow or deny permissions with the channel buttons or at the computer (view only here)", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
+    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
@@ -1237,11 +1239,12 @@ function askPanel(row) {
   const status = node("span");
   status.setAttribute("role", "status");
   const controls = () => box.querySelectorAll("button, input");
-  async function send(answer) {
+  async function send(answer, confirm) {
     controls().forEach(el => { el.disabled = true; });
     status.textContent = words().saving;
     try {
-      const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/answer`, {token: ask.token, answer},
+      const {ok, result} = await postWrite(`/api/tasks/${encodeURIComponent(row.id)}/answer`,
+        {token: ask.token, answer, ...(confirm ? {confirm} : {})},
         crypto.randomUUID());
       status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
       if (ok && active === "tasks") {
@@ -1255,6 +1258,33 @@ function askPanel(row) {
   }
   if (!writable || !ask.token) {
     box.append(node("p", words().askElsewhere));
+  } else if (ask.kind === "permission") {
+    // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
+    if (ask.danger) {
+      const warn = node("p", words().askDanger(ask.danger));
+      warn.className = "task-ask-danger";
+      box.append(warn);
+    }
+    const actions = node("div");
+    actions.className = "task-ask-actions";
+    const allow = node("button", "✓ " + words().allow);
+    const deny = node("button", "✕ " + words().deny);
+    allow.type = deny.type = "button";
+    allow.className = "task-ask-allow";
+    deny.addEventListener("click", () => send("n"));
+    if (ask.danger) {
+      const typed = node("input");
+      typed.placeholder = words().typeAllow;
+      typed.setAttribute("aria-label", words().typeAllow);
+      allow.disabled = true;
+      typed.addEventListener("input", () => { allow.disabled = !["허용", "allow"].includes(typed.value.trim()); });
+      allow.addEventListener("click", () => send("y", typed.value.trim()));
+      actions.append(typed);
+    } else {
+      allow.addEventListener("click", () => send("y"));
+    }
+    actions.append(allow, deny);
+    box.append(actions);
   } else if (ask.kind === "choice") {
     ask.options.forEach((label, index) => {
       const button = node("button", `${index + 1}. ${label}`);

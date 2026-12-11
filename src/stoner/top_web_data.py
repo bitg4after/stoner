@@ -13,7 +13,6 @@ t = i18n.translator({
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "top·report·알림 글의 언어": "Language of top, reports and notices", "report HTML 의 색": "Colors of the HTML report",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
-    "위험 확인 — 내용 가림": "Risky action — content hidden",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
     "무작위": "Random", "오늘": "Today", "이번 주": "This week", "활동 세션": "Active sessions", "메시지": "Messages",
@@ -195,19 +194,20 @@ def _task_references(conn, task, tags, jira_base):
 
 
 def _open_ask(conn, session_id):
-    """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있는 것(보기·글)만 token 을 붙임.
-    권한 허용·거부는 웹에서 하지 않음 (채널 버튼·컴퓨터에서)."""
+    """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있으면 token 을 붙임.
+    권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
+    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인."""
     found = conn.execute(
-        "SELECT token, kind, tool_name, summary, options, danger FROM remote_ask "
+        "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
         "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
     ).fetchone()
     if not found:
         return None
-    token, kind, tool, summary, options, danger = found
-    ask = {"kind": kind, "tool": _text(tool), "summary": t("위험 확인 — 내용 가림") if danger else _text(summary),
-           "options": [_text(str(option)) for option in (json.loads(options) if options else [])]}
-    if kind in ("choice", "question") and not danger:
-        ask["token"] = token
+    token, kind, tool, summary, options, danger, command = found
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+           "options": [_text(str(option)) for option in (json.loads(options) if options else [])], "token": token}
+    if danger:
+        ask["danger"] = _text(danger)
     return ask
 
 
