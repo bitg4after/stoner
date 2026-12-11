@@ -33,9 +33,11 @@
 
 ## 로컬 확인
 
-워크트리에서 운영 DB 를 읽기 전용으로 띄운다 (`--read-only`). 포트는 비어 있는 포트를 자동으로 고른다.
+브랜치마다 worktree 를 따로 만들어 띄운다. 배경 대시보드는 DB·접근 모드·**코드 위치**별로 하나라서, 설치본이나 다른 브랜치 화면과 섞이지 않는다.
 
 ```sh
-cd ~/stoner-wt/web-ui
-uv run --frozen stoner top --web --read-only   # 출력된 http://127.0.0.1:<port>/#<token> 을 브라우저로 연다
+git -C ~/stoner fetch origin
+git -C ~/stoner worktree add ~/stoner-wt/web-ui-pr-<주제> origin/<브랜치>
+cd ~/stoner-wt/web-ui-pr-<주제> && uv run --frozen stoner top --read-only   # 운영 DB 읽기 전용, 빈 포트 자동
+uv run --frozen stoner top --web-stop                                        # 다 보면 종료 (그 DB 의 대시보드 전부)
 ```
