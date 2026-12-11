@@ -3,7 +3,7 @@
 명령 문자열 전체를 글자로 매칭하면 stoner send 본문·커밋 메시지·heredoc 으로 파일에 쓰는 글 안의
 도구 이름·경로까지 걸려서, 사람이 없는 세션(dispatcher)이 권한 확인 창에 멈춤 (오탐).
 여기서는 셸 문법을 가볍게 나눠서 아래만 빼고 나머지는 그대로 둠:
-- 메시지 명령(stoner send·memo·search·report·remote·query, echo·printf, git commit·tag -m, gh --title·--body)의 따옴표 인자
+- 메시지 명령(stoner send·memo·bug·search·report·remote·query, echo·printf, git commit·tag -m, gh --title·--body)의 따옴표 인자
   (리다이렉트 대상은 메시지가 아니라 파일이므로 남김)
 - 셸·인터프리터가 아닌 명령에 붙은 heredoc 본문 (cat > 파일 <<EOF 등)
 그 밖의 명령의 따옴표 인자는 공백이 있어도 남김 (`cat "my dir/.env"` 처럼 따옴표 속 경로를 놓치지 않게).
@@ -34,6 +34,7 @@ def is_assign(w) -> bool:
 _MSG_OPTS = {"-m", "--message", "--body", "-b", "--title", "-t", "--subject", "--notes", "-n"}
 _SHORT_MSG = re.compile(r"-[A-Za-z]*[mbt]")
 _STONER_TEXT = {"send", "memo", "search", "report", "remote", "query"}  # query: SQL 글 (stoner 가 authorizer 로 따로 판정)
+_BUG_FLAGS = frozenset({"--dry-run", "--not-security", "--list", "-v", "--verbose", "-h", "--help"})
 _GIT_TEXT = {"commit", "tag", "notes", "stash"}
 _REDIR = re.compile(r"(?:\d+|&)?(?:<<<|<<-|<<|>>|>&|<&|>\||<>|<|>)")
 _VAR = re.compile(r"\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9@*#?$!-])")
@@ -67,11 +68,47 @@ class Executed:
     command_text: str = ""  # text 에서 검색 명령의 공백 낀 검색어도 뺀 것 (stoner config set 같은 명령 판정용)
 
 
-def _close(cmd: str, i: int, opener: str = "(", closer: str = ")") -> int:
-    """cmd[i] 가 여는 괄호 바로 뒤일 때 짝이 맞는 닫는 괄호의 위치."""
+_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([A-Za-z_]\w*)'|\"([A-Za-z_]\w*)\"|\\?([A-Za-z_]\w*))(?=[\s;&|<>)]|\Z)")
+
+
+def _skip_heredocs(cmd: str, i: int, delims: list[tuple[str, bool]]) -> int:
+    """cmd[i] 가 heredoc 본문의 첫 글자일 때 마지막 끝 표시 줄 다음 위치. 끝 표시 줄이 없으면 건너뛰지 않음."""
+    start, n = i, len(cmd)
+    for delim, strip in delims:
+        while True:
+            if i >= n:
+                return start
+            j = cmd.find("\n", i)
+            end = n if j < 0 else j
+            line = cmd[i:end]
+            i = min(end + 1, n)
+            if (line.lstrip("\t") if strip else line) == delim:
+                break
+    return i
+
+
+def _close(cmd: str, i: int, opener: str = "(", closer: str = ")", arith: bool = False) -> int:
+    """cmd[i] 가 여는 괄호 바로 뒤일 때 짝이 맞는 닫는 괄호의 위치. 안의 heredoc 본문은 글이라 그 속 따옴표·괄호는
+    짝에 넣지 않음 (`"$(cat <<'EOF' … isn't … EOF)"`). arith: 산술 식이라 << 가 시프트 연산."""
     depth, n = 1, len(cmd)
+    delims: list[tuple[str, bool]] = []
     while i < n:
         c = cmd[i]
+        if c == "\n" and delims:
+            i = _skip_heredocs(cmd, i + 1, delims)
+            delims = []
+            continue
+        if not arith and cmd.startswith("$((", i):
+            i = _close(cmd, i + 2, arith=True) + 1
+            continue
+        if not arith and cmd.startswith("<<", i):
+            if cmd.startswith("<<<", i):
+                i += 3
+                continue
+            if m := _HEREDOC_OP.match(cmd, i):
+                delims.append((m.group(2) or m.group(3) or m.group(4), m.group(1) == "-"))
+                i = m.end()
+                continue
         if c == "\\":
             i += 2
             continue
@@ -131,7 +168,7 @@ def _subs_in(text: str) -> list[str]:
     out, i = [], 0
     while i < len(text):
         if text.startswith("$((", i):  # 산술 확장
-            j = _close(text, i + 3)
+            j = _close(text, i + 3, arith=True)
             out.extend(_subs_in(text[i + 3:j]))
             i = j + 1
         elif text.startswith("$(", i):
@@ -151,7 +188,7 @@ def _subs_in(text: str) -> list[str]:
 
 def _arith(cmd: str, i: int, w: "Word", subs: list[str]) -> int:
     """cmd[i:] 가 $(( 로 시작: 산술 확장 끝 다음 위치. 값 자리라 변수로 남기고, 안의 명령 치환은 subs 로."""
-    j = _close(cmd, i + 3)  # 안쪽 ( 의 짝
+    j = _close(cmd, i + 3, arith=True)  # 안쪽 ( 의 짝
     if not cmd.startswith(")", j + 1):
         raise Unparsed("$((")
     inner = cmd[i + 3:j]
@@ -205,7 +242,7 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             i = n if j < 0 else j
             continue
         if cmd.startswith("((", i) and word is None:  # 산술 명령 (( … )): 안의 << 는 시프트 연산 (heredoc 아님)
-            j = _close(cmd, i + 1)
+            j = _close(cmd, i + 1, arith=True)
             subs.extend(_subs_in(cmd[i + 2:j]))
             cur().value += "(())"
             i = j + 1
@@ -386,15 +423,15 @@ def _is_exec(s: Simple) -> bool:
     return name in _TO_VAR or name == "." or (name == "printf" and any(w.value.startswith("-v") for w in args))
 
 
-def _option_texts(args: list[tuple[int, Word]], positional: bool) -> set[int]:
-    """메시지 글인 인자 위치: _MSG_OPTS 의 값 (+ positional 이면 옵션 값이 아닌 인자)."""
+def _option_texts(args: list[tuple[int, Word]], positional: bool, flags: frozenset = frozenset()) -> set[int]:
+    """메시지 글인 인자 위치: _MSG_OPTS 의 값 (+ positional 이면 옵션 값이 아닌 인자). flags: 값을 받지 않는 옵션."""
     out, skip_next = set(), False
     for k, (idx, w) in enumerate(args):
         if skip_next:
             skip_next = False
             continue
         if w.value.startswith("-") and len(w.value) > 1:  # 따옴표로 감싸도 옵션 ("--from=x" 를 argparse 가 읽음)
-            if "=" in w.value:
+            if "=" in w.value or w.value in flags:
                 continue
             nxt = args[k + 1][1] if k + 1 < len(args) else None
             if nxt is None or (nxt.value.startswith("-") and not nxt.quoted):
@@ -430,8 +467,11 @@ def _message_args(s: Simple) -> set[int]:
                   if not is_assign(w) and w.value not in _PREFIX), None)
     if start is None:
         return set()
-    if (k := _stoner_at(words, start)) is not None and k + 1 < len(words) and words[k + 1][1].value in _STONER_TEXT:
-        return _option_texts(words[k + 2:], positional=True)
+    if (k := _stoner_at(words, start)) is not None and k + 1 < len(words):
+        if words[k + 1][1].value == "bug":  # 설명 글. 이슈를 올리는지는 남은 옵션으로 따로 판정 (guard.bug_file_reason)
+            return _option_texts(words[k + 2:], positional=True, flags=_BUG_FLAGS)
+        if words[k + 1][1].value in _STONER_TEXT:
+            return _option_texts(words[k + 2:], positional=True)
     name, args = _name(words[start][1]), words[start + 1:]
     if name in ("echo", "printf"):
         return {i for i, _ in args}
