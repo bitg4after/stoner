@@ -28,6 +28,15 @@ t = i18n.translator({
     "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
+    "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
+    "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
+    "가드 예외 사용": "Guard exception used", "웹 권한 답": "Web permission answer", "메모 완료": "Memo done",
+    "메모 완료 해제": "Memo reopened", "Jira 상태 바뀜": "Jira status changed", "PR 새로 열림": "PR opened", "PR 머지됨": "PR merged", "PR 닫힘": "PR closed",
+    "PR 상태 바뀜": "PR state changed", "worktree 정리": "Worktree cleaned",
+    "웹에서 권한 허용": "Permission allowed on the web", "웹에서 권한 거부": "Permission denied on the web",
+    "요청됨": "requested", "승인 요청 보냄": "approval asked", "승인됨": "approved", "실행 중": "running",
+    "끝남": "finished", "성공": "succeeded", "오류": "error", "취소": "canceled", "거부": "denied", "만료": "expired",
+    "끊김": "lost", "사용됨": "used",
 })
 
 
@@ -518,13 +527,50 @@ def _work_facts(trees, root):
     return [(t("작업 경로"), "\n".join(lines))]
 
 
-def _events(conn, _now, root):
+# Event summaries can quote commands or channel text, so the browser only gets summaries that stoner wrote itself
+# from structured values (sync·clean·gc·reminders). Everything else is told from the kind and a few payload fields.
+_SAFE_SUMMARY_SOURCES = ("sync", "clean", "gc", "reminders")
+# "operation #<id> <state>" / "run #<id> <state>: <path>": only the id and the state word are kept.
+_REQUEST_SUMMARY = re.compile(r"(?:operation|run) #([\w-]{1,40}) ([a-z_]{1,20})\b")
+_REQUEST_STATES = {
+    "requested": "요청됨", "announced": "승인 요청 보냄", "approved": "승인됨", "running": "실행 중", "done": "끝남",
+    "succeeded": "성공", "failed": "실패", "error": "오류", "canceled": "취소", "cancelled": "취소", "rejected": "거부",
+    "denied": "거부", "expired": "만료", "lost": "끊김", "consumed": "사용됨",
+}
+_EVENT_KINDS = {
+    "operation_request": "작업 요청", "user_run": "실행 요청", "approval_batch": "묶음 승인", "guard_exception": "가드 예외 사용",
+    "web_approval": "웹 권한 답", "memo_done": "메모 완료", "memo_reopen": "메모 완료 해제",
+    "jira_status_changed": "Jira 상태 바뀜", "pr_opened": "PR 새로 열림", "pr_merged": "PR 머지됨", "pr_closed": "PR 닫힘",
+    "pr_state_changed": "PR 상태 바뀜", "worktree_removed": "worktree 정리", "worktree_gc": "worktree 정리",
+}
+
+
+def _event_text(kind, summary, request, ref, answer, memo_id):
+    """One line of what happened, without free text the browser may not see."""
+    if summary:
+        return i18n.tr(summary)
+    label = t(_EVENT_KINDS[kind]) if kind in _EVENT_KINDS else kind.replace("_", " ")
+    found = _REQUEST_SUMMARY.match(request or "")
+    if found:
+        state = found[2]
+        return f"{label} #{found[1]} · {t(_REQUEST_STATES[state]) if state in _REQUEST_STATES else state}"
+    if kind == "web_approval" and answer in ("y", "n"):
+        return t("웹에서 권한 허용") if answer == "y" else t("웹에서 권한 거부")
+    ref = memo_id if kind in ("memo_done", "memo_reopen") else ref
+    if isinstance(ref, (int, str)) and re.fullmatch(r"[\w-]{1,40}", str(ref)):
+        return f"{label} #{ref}"
+    return label
+
+
+def _events(conn, now, root):
     rows = []
     cases = " ".join(f"WHEN {top.event_audience_sql(a)} THEN '{a}'" for a in ("user", "agent", "change"))
-    keys = ", ".join(top.lineage._json_key(key) for key in ("id", "task_id", "session_id", "message_id", "work_unit_id", "url"))
-    for eid, ts, uid, kind, source, summary, audience, rid, tid, sid, mid, related_work, pr_url in conn.execute(
+    keys = ", ".join(top.lineage._json_key(key) for key in ("id", "task_id", "session_id", "message_id", "work_unit_id", "url",
+                                                             "answer", "memo"))
+    for eid, ts, uid, kind, source, summary, request_line, audience, rid, tid, sid, mid, related_work, pr_url, answer, memo_id in conn.execute(
         "SELECT id, ts, work_unit_id, kind, source, "
-        f"CASE WHEN kind IN {top._in(top.WORK_CHANGE_EVENTS)} AND source IN ('sync','clean','gc') THEN summary END, "
+        f"CASE WHEN source IN {top._in(_SAFE_SUMMARY_SOURCES)} THEN summary END, "
+        f"CASE WHEN kind IN {top._in(top.REQUEST_EVENTS)} THEN substr(summary, 1, 80) END, "
         f"CASE {cases} ELSE 'system' END, {keys} FROM event_log "
         "WHERE source != 'backfill' AND kind NOT LIKE 'health.v1.%' ORDER BY ts DESC, id DESC LIMIT 50"
     ):
@@ -568,9 +614,11 @@ def _events(conn, _now, root):
             session = conn.execute("SELECT title FROM agent_session WHERE session_id = ?", (session_id,)).fetchone()
             if session:
                 links.append(("sessions", session_id, session[0] or session_id[:8]))
-        rows.append(_row(eid, [top.t(label), i18n.tr(summary) or kind, work, _when(ts)], tone=tone, filters=(top.t(label),),
-                         facts=[(t("출처"), source), (t("종류"), kind)], links=links))
-    return [t("종류"), t("내용"), t("작업"), t("시각")], rows
+        related = next((link[2] for view in ("tasks", "sessions") for link in links if link[0] == view), "")
+        text = _event_text(kind, summary, request_line, rid, answer, memo_id)
+        rows.append(_row(eid, [top.t(label), text, work, related, report.ago(ts, now)], tone=tone, filters=(top.t(label),),
+                         facts=[(t("정확한 시각"), _when(ts)), (t("출처"), source), (t("원래 종류"), kind)], links=links))
+    return [t("분류"), t("무엇이 바뀌었나"), t("작업"), t("관련"), t("시각")], rows
 
 
 def recipients(conn, live):
