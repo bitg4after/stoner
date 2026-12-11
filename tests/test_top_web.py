@@ -165,7 +165,11 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     assert [p["title"] for p in json.loads(raw)["periods"]] == ["Today", "This week"]
     assert any("Visible memo" in r["cells"][1] for r in views["memos"]["rows"])
     settings = views["settings"]["rows"]
-    assert {row["id"] for row in settings} == {"language", "palette", "fast_read", "guard_evaluator", "guard_exceptions", "attach_dirs"}
+    from stoner import cli, top_config
+    ids = [row["id"] for row in settings]
+    assert ids[:2] == ["language", "palette"] and len(ids) == len(set(ids))
+    assert set(ids[2:]) == set(cli.CONFIG_KEYS) - {*top_config.HIDDEN, "report_palette"}
+    assert all(len(row["cells"]) == len(views["settings"]["columns"]) == 4 for row in settings)
     assert all("edit" not in row for row in settings)
 
 
@@ -773,6 +777,17 @@ def test_web_stoner_config_settings(browser_api, seeded):
         store.approve_setting(conn, "guard_evaluator")
     assert "stoner config approve guard_evaluator" not in rows()["guard_evaluator"]["cells"][1]
     assert "stoner config approve guard_exceptions" in rows()["guard_exceptions"]["cells"][1]
+
+    # 주제별로 넓힌 설정: 숫자 키는 숫자만, 읽기만 하는 키는 편집 칸 없이 터미널 안내
+    current = rows()
+    lane = current["lane_move_max"]["edit"]
+    assert post("lane_move_max", "many", lane["version"]) == 400
+    assert post("lane_move_max", "12", lane["version"]) == 200
+    assert store.get_setting(conn, "lane_move_max", "") == "12"
+    assert "edit" not in current["dispatcher_command"] and "edit" not in current["remote_away_policy"]
+    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][3]
+    assert post("remote_away_policy", "legacy", version) == 400
+    assert post("dispatcher_command", "sh -c x", version) == 400
 
 
 def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):

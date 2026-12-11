@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
 
 t = i18n.translator({
-    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
@@ -583,17 +583,27 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
-    for key, (_, choices, description) in top_config.SETTINGS.items():
-        raw, value = top_config.current(conn, key)
-        note = top_config.approval_note(conn, key, value, raw)
-        shown = top_config.t("가려진 값") if value is None else value or "—"
-        row = _row(key, [key, f"{shown} · {note}" if note else shown])
-        if writable:
-            row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
-                           "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
-                           "description": top_config.t(description), "note": note}
-        rows.append(row)
-    return [t("이름"), t("값")], rows
+    for row in rows:
+        row["cells"] += ["", ""]
+    for _, group, keys in top_config.groups():
+        for key in keys:
+            if key == "report_palette":
+                continue  # 위 '리포트 색상' 줄과 같은 값
+            shown, editable = top_config.shown(conn, key)
+            description = top_config.describe(key)
+            if not editable:
+                rows.append(_row(key, [key, shown, group, f"{description} · {top_config.read_only_note(key)}"]))
+                continue
+            _, choices, _ = top_config.SETTINGS[key]
+            raw, value = top_config.current(conn, key)
+            note = top_config.approval_note(conn, key, value, raw)
+            row = _row(key, [key, f"{shown} · {note}" if note else shown, group, description])
+            if writable:
+                row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
+                               "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
+                               "description": description, "note": note}
+            rows.append(row)
+    return [t("이름"), t("값"), t("주제"), t("설명")], rows
 
 
 LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos}

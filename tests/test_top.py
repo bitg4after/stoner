@@ -1992,6 +1992,13 @@ def test_stoner_config_settings_edit_and_cancel(db):
     app.handle(10, 40)
 
     assert "PRIVATE_WEBHOOK" not in str(app.sections[app.active].items)
+    app.open_settings_page("config:report")
+    assert "PRIVATE_WEBHOOK" not in str(app.sections[app.active].items)
+    assert any(item.ref == "config_ro:slack_webhook" for item in app.sections[app.active].items)
+    app.open_settings_page("config")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "page:config:channel")
+    app.handle(10, 40)
     items = app.sections[app.active].items
     app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:attach_dirs")
     app.handle(10, 40)
@@ -2004,6 +2011,62 @@ def test_stoner_config_settings_edit_and_cancel(db):
         app.handle(ord(char), 40)
     app.handle(10, 40)
     assert store.get_setting(conn, "attach_dirs", "") == "/first:/한국"
+
+
+def test_stoner_config_groups_cover_every_key():
+    from stoner import cli, store as store_mod, top_config
+
+    placed = [key for _, _, keys in top_config.groups() for key in keys]
+    assert sorted(placed) == sorted(k for k in cli.CONFIG_KEYS if k not in top_config.HIDDEN)
+    assert len(placed) == len(set(placed))
+    # 셸로 실행하는 설정은 화면에서 고치지 못함 (터미널 승인 경로만)
+    assert not set(store_mod.APPROVED_COMMANDS) & top_config.SETTINGS.keys()
+    assert all(top_config.describe(key) for key in placed)
+
+
+def test_stoner_config_read_only_and_number_keys(db):
+    from stoner import nudge
+
+    conn, _ = db
+    with conn:
+        store.set_setting(conn, "dispatcher_command", "claude --x")
+        store.set_setting(conn, nudge.NEXT_AT, "123")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("config:dispatcher")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config_ro:dispatcher_command")
+    app.handle(10, 40)
+    assert app.editing is None and "stoner config set dispatcher_command" in app.message
+
+    app.open_settings_page("config:tabs")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:lane_move_max")
+    app.handle(10, 40)
+    app.handle(curses.KEY_BACKSPACE, 40)
+    for char in "x":
+        app.handle(ord(char), 40)
+    app.handle(10, 40)
+    assert store.get_setting(conn, "lane_move_max", "") == "" and app.editing  # 숫자가 아니면 저장 안 함
+    app.handle(curses.KEY_BACKSPACE, 40)
+    for char in "12":
+        app.handle(ord(char), 40)
+    app.handle(10, 40)
+    assert store.get_setting(conn, "lane_move_max", "") == "12"
+
+    app.handle(curses.KEY_LEFT, 40)  # 주제 → Stoner 설정 (들어갔던 주제 줄로)
+    assert app.settings_page == "config"
+    assert app.selected().ref == "page:config:tabs"
+
+    assert top_config_valid("report_nudge_at", "09:30") and not top_config_valid("report_nudge_at", "25:00")
+    with conn:
+        top.top_config.stage(conn, "report_nudge_day", "fri")
+    assert store.get_setting(conn, nudge.NEXT_AT, "") == ""  # 권유 시각을 다시 셈
+
+
+def top_config_valid(key, value):
+    return top.top_config.valid(key, value)
 
 
 @pytest.mark.parametrize("typed,agent,approved", [
@@ -2023,7 +2086,7 @@ def test_stoner_config_setting_uses_terminal_number(db, monkeypatch, typed, agen
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
-    app.open_settings_page("config")
+    app.open_settings_page("config:guard")
     items = app.sections[app.active].items
     app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:guard_evaluator")
     app.handle(10, 40)

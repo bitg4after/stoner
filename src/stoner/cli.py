@@ -1418,20 +1418,25 @@ def cmd_config(args: argparse.Namespace) -> None:
             value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
         elif note := _approval_note(conn, key, value):
             value = f"{value} {note}"
-        tr =watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
-            else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
-            else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
-            else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
-            else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
-            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
-            else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
-            else scope_mod.t if key in scope_mod.SETTINGS \
-            else lease_failover.t if key in lease_failover.SETTINGS \
-            else exception_mod.t if key in exception_mod.SETTINGS \
-            else workapprove.t if key in workapprove.SETTINGS \
-            else engine_capabilities.t if key in engine_capabilities.SETTINGS \
-            else engine_contract.t if key in engine_contract.SETTINGS else t
-        print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
+        print(f"{key:<18} {value or '-':<50} {config_help(key)}")
+
+
+def config_help(key: str) -> str:
+    """config 키 설명 (지금 언어). 설명은 키를 정의한 모듈의 번역표로."""
+    tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
+        else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
+        else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
+        else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
+        else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
+        else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
+        else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
+        else scope_mod.t if key in scope_mod.SETTINGS \
+        else lease_failover.t if key in lease_failover.SETTINGS \
+        else exception_mod.t if key in exception_mod.SETTINGS \
+        else workapprove.t if key in workapprove.SETTINGS \
+        else engine_capabilities.t if key in engine_capabilities.SETTINGS \
+        else engine_contract.t if key in engine_contract.SETTINGS else t
+    return tr(CONFIG_KEYS[key])
 
 
 class _Parser(argparse.ArgumentParser):

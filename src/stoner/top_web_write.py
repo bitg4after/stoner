@@ -144,7 +144,7 @@ def _setting(conn, payload: dict) -> dict:
     key, value = payload["key"], payload["value"]
     if not isinstance(key, str) or not isinstance(value, str):
         raise ValueError
-    if key in top_config.SETTINGS:
+    if key in top_config.SETTINGS and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
         if not top_config.valid(key, value):
             raise ValueError
         raw, _ = top_config.current(conn, key)

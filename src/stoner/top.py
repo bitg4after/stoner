@@ -16,6 +16,13 @@ from stoner import adapters, agents, classify, guard_exception, i18n, lineage, m
 _EN = {
     "Stoner 설정": "Stoner configuration",
     "설정 › Stoner 설정": "Settings › Stoner configuration",
+    "설정 › Stoner 설정 › {name}": "Settings › Stoner configuration › {name}",
+    "‹ Stoner 설정으로": "‹ Stoner configuration", "{n}개 · 고칠 수 있음 {m}": "{n} · {m} editable",
+    "top·report·알림 글의 언어": "language of top, reports and notices",
+    "목록 모양 (배지·패널·표)": "list look (badge, panel, table)",
+    "터미널 화면 색 (report 색은 Stoner 설정 › 리포트)": "terminal colors (report colors: Stoner configuration › Report)",
+    "stoner config 전체를 주제별로 (리포트·작업 세션·탭 정리·dispatcher 등)":
+        "every stoner config key by topic (report, work sessions, tab lanes, dispatcher, …)",
     "←→ 값 고르기": "←→ choose value",
     "폴더 입력 (콜론으로 구분)": "Enter folders (colon-separated)",
     "저장할 수 없는 값": "Invalid setting value",
@@ -549,12 +556,28 @@ def settings_section(conn, page: str | None = None) -> Section:
     headers = [t("항목"), t("값"), t("설명")]
     if page == "config":
         items = [cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:")]
-        for key, (_, _, description) in top_config.SETTINGS.items():
-            raw, value = top_config.current(conn, key)
-            note = top_config.approval_note(conn, key, value, raw)
-            items.append(cell_item([(key, "accent"), (top_config.t("가려진 값") if value is None else value or "—", "badge"),
-                                    (note or top_config.t(description), "muted")], "setting", f"config:{key}"))
+        for gid, name, keys in top_config.groups():
+            editable = sum(1 for key in keys if key in top_config.SETTINGS)
+            items.append(cell_item([(name, "accent"), (t("{n}개 · 고칠 수 있음 {m}", n=len(keys), m=editable), "badge"),
+                                    (", ".join(keys[:4]) + (" …" if len(keys) > 4 else ""), "muted")],
+                                   "setting", f"page:config:{gid}"))
         return Section(t("설정 › Stoner 설정"), items, tab=t("설정"), headers=headers)
+    if page and page.startswith("config:"):
+        gid = page.split(":", 1)[1]
+        name, keys = next(((n, k) for g, n, k in top_config.groups() if g == gid), ("?", []))
+        items = [cell_item([(t("‹ Stoner 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")],
+                           "setting", "page:config")]
+        for key in keys:
+            value, editable = top_config.shown(conn, key)
+            if editable:
+                raw, current = top_config.current(conn, key)
+                note = top_config.approval_note(conn, key, current, raw)
+                ref = f"config:{key}"
+            else:
+                note, ref = top_config.read_only_note(key), f"config_ro:{key}"
+            items.append(cell_item([(key, "accent" if editable else "muted"), (value, "badge"),
+                                    (top_config.describe(key) + (f" · {note}" if note else ""), "muted")], "setting", ref))
+        return Section(t("설정 › Stoner 설정 › {name}", name=name), items, tab=t("설정"), headers=headers)
     rules, fixed = prod.rules(conn), prod.confirmed(conn)
     repos = sorted(prod.repo_paths(conn))
     if page == "prod":
@@ -577,11 +600,14 @@ def settings_section(conn, page: str | None = None) -> Section:
     palette = palette if palette in PALETTES else "terminal"
     items = [
         cell_item([(t("언어"), "accent"), (t(LANG_LABELS[lang]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "lang"),
+                   (t("top·report·알림 글의 언어") + " · " + t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")],
+                  "setting", "lang"),
         cell_item([(t("TUI 스타일"), "accent"), (t(STYLE_LABELS[style]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")], "setting", "style"),
+                   (t("목록 모양 (배지·패널·표)") + " · " +t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝"), "muted")],
+                  "setting", "style"),
         cell_item([(t("색상 팔레트"), "accent"), (t(PALETTES[palette]["label"]), "badge"),
-                   (t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p"), "muted")], "setting", "palette"),
+                   (t("터미널 화면 색 (report 색은 Stoner 설정 › 리포트)") + " · "
+                    + t("Enter 로 편집 → ←→ 로 바꾸기 · Esc 로 끝 · 어디서든 p"), "muted")], "setting", "palette"),
     ]
     # 레포별 운영 기준 (clean·top·report 가 같이 씀). 하위 화면에서 레포마다 고침
     guessed = sum(1 for repo in repos if repo not in fixed)
@@ -593,7 +619,9 @@ def settings_section(conn, page: str | None = None) -> Section:
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),
                             (t("Enter 로 열기 · 다른 사람이 stoner 로 보내는 메시지를 누구에게 받을지"), "muted")],
                            "setting", "page:peer" if relay else "page:"))
-    items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""), (t("Enter 열기"), "muted")], "setting", "page:config"))
+    items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""),
+                            (t("stoner config 전체를 주제별로 (리포트·작업 세션·탭 정리·dispatcher 등)") + " · " + t("Enter 열기"),
+                             "muted")], "setting", "page:config"))
     return Section(t("설정"), items, tab=t("설정"), headers=headers)
 
 
@@ -2052,6 +2080,9 @@ class App:
                 conn.close()
             self.reload()
             return
+        if item and item.kind == "setting" and item.ref.startswith("config_ro:"):
+            self.message = top_config.read_only_note(item.ref.split(":", 1)[1])
+            return
         if item and item.kind == "setting" and item.ref.startswith("config:"):
             key = item.ref.split(":", 1)[1]
             conn = store.connect()
@@ -2127,8 +2158,8 @@ class App:
             self._peer_call()
         self.reload()
         items = self.sections[self.active].items
-        self.cursor[self.active] = 1 if page else next(
-            (i for i, it in enumerate(items) if it.ref == f"page:{previous}"), 0)
+        self.cursor[self.active] = next((i for i, it in enumerate(items) if it.ref == f"page:{previous}"),
+                                        1 if page else 0)
 
     def _peer_call(self, fn=None) -> None:
         """relay 의 받는 사람 정책 읽기(fn 없음)·고치기. 실패는 아래 줄 알림으로."""
@@ -2533,7 +2564,8 @@ class App:
                 self.on_tabs = False
         elif key in (curses.KEY_LEFT, ord("h"), 27) and self.settings_page \
                 and self.sections[self.active].tab == t("설정"):
-            self.open_settings_page(None)  # 하위 화면에서는 ←·Esc 가 설정으로
+            # 하위 화면에서는 ←·Esc 가 한 단계 위로 (주제 → Stoner 설정 → 설정)
+            self.open_settings_page("config" if self.settings_page.startswith("config:") else None)
         elif key in (curses.KEY_LEFT, ord("h")):
             self.on_tabs = True
         elif key in (curses.KEY_DOWN, ord("j")):
