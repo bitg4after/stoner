@@ -1,0 +1,142 @@
+# PR #230 2차 재리뷰 probe 사례 (리뷰어 cases.txt 그대로) — '기대 명령'. 작업 폴더 = work, work/link → 홈
+# ② gh api
+ALLOW gh api repos/o/r/pulls/1
+ALLOW gh api -X GET repos/o/r/issues -f state=open
+ALLOW gh api graphql -f query='query{viewer{login}}'
+DENY gh api -X POST repos/o/r/issues
+DENY gh api -XPATCH repos/o/r/issues/1
+DENY gh api --method=delete repos/o/r/git/refs/heads/x
+DENY gh api repos/o/r/issues -f title=x
+DENY gh api repos/o/r/issues -Ftitle=x
+DENY gh api repos/o/r/issues --input body.json
+DENY gh api --input body.json repos/o/r/issues
+DENY gh api graphql -f query='mutation{x}'
+DENY gh api graphql -F query=@q.graphql
+DENY gh api --hostname github.com graphql -f query='mutation{x}'
+DENY gh api https://api.github.com/repos/o/r/issues -f title=x
+DENY bash -c 'gh api -X POST repos/o/r/issues'
+DENY sh -c "gh api repos/o/r/issues -f t=x"
+DENY eval 'gh api -X POST repos/o/r/issues'
+DENY env GH_HOST=x gh api -X POST repos/o/r/issues
+DENY env -S 'gh api -X POST repos/o/r/issues'
+DENY echo -X POST repos/o/r/issues | xargs gh api
+DENY xargs gh api < args.txt
+DENY A='-XPOST'; gh api repos/o/r/issues $A
+DENY gh api repos/o/r/issues "${ARGS[@]}"
+DENY gh alias set mk 'api -X POST repos/o/r/issues'
+DENY gh mk
+DENY git -c alias.x='!gh api -X POST repos/o/r/issues' x
+DENY python3 -c 'import os; os.system("gh api -X POST repos/o/r/issues")'
+# ③ git config
+DENY git config --global core.hooksPath /tmp/h
+DENY git config --glob core.hooksPath /tmp/h
+DENY git config --system core.hooksPath /tmp/h
+DENY git config set --global core.hooksPath /tmp/h
+DENY git config --file ~/.gitconfig core.hooksPath /tmp/h
+DENY git config --file=../.gitconfig core.hooksPath /tmp/h
+DENY git config -f../.gitconfig core.hooksPath /tmp/h
+DENY git config -f link/.gitconfig core.hooksPath /tmp/h
+DENY GIT_CONFIG=../.gitconfig git config core.hooksPath /tmp/h
+DENY GIT_CONFIG_GLOBAL=x git config --global core.x y
+DENY git config --global --show-origin core.hooksPath /tmp/h
+DENY git config core.hooksPath ../evil
+ALLOW git config --global --get user.name
+ALLOW git config user.name x
+# curl/wget
+DENY curl -o ~/.zshrc https://x
+DENY curl -sSLo../x https://x
+DENY curl --output=link/x https://x
+DENY curl --output-dir ~ -O https://x/a
+DENY curl --output-dir ~ -o .zshrc https://x/a
+DENY curl -K cfg https://x
+DENY curl --outp ~/x https://x
+DENY wget -O ~/x https://x
+DENY wget --output-document=../x https://x
+DENY wget -P ~ https://x
+DENY wget --output-doc=../x https://x
+DENY wget -e output_document=../x https://x
+DENY cd .. && curl -O https://x/a
+ALLOW curl -o out.json https://x
+ALLOW curl https://x
+ALLOW curl -o /tmp/x https://x
+ALLOW wget -O - https://x
+# tar/unzip
+DENY tar -xf a.tar -C ~
+DENY tar -xf a.tar -C~
+DENY tar xfC a.tar ~
+DENY tar -xf a.tar --directory=../
+DENY tar -x --dir ../ -f a.tar
+DENY tar -xPf a.tar
+DENY tar -cf ~/a.tar .
+DENY tar -czf link/a.tgz .
+DENY unzip a.zip -d ~
+DENY unzip -d../x a.zip
+DENY unzip -: a.zip
+ALLOW tar -xf a.tar
+ALLOW tar -tf a.tar
+ALLOW tar -cf out.tar src
+ALLOW unzip -l a.zip
+ALLOW unzip a.zip -d out
+# ④ normal
+ALLOW git push origin feature
+ALLOW git push -u origin HEAD:feature
+ALLOW gh pr create --title t --body b
+ALLOW gh pr view 1 --json state
+ALLOW echo x > out.txt
+ALLOW mkdir -p build && cp a build/
+ALLOW git commit -m 'x'
+DENY git push origin main
+DENY gh pr merge 1
+# 정상 작업 오탐·추가 우회 (3차 수정)
+ALLOW gh pr create --title "fix: x" --body "$(cat body.md)"
+ALLOW gh pr create --title t --body-file body.md
+ALLOW gh pr view 230 --json state,headRefOid -q .state
+ALLOW gh pr list --state open --limit 5
+ALLOW gh pr checks 230
+ALLOW gh api "repos/o/r/pulls/$N/comments"
+ALLOW gh api repos/o/r/pulls/230 --jq '.head.sha'
+ALLOW git commit -m "$(cat msg.txt)"
+ALLOW git commit -m "$MSG"
+ALLOW git log --oneline -5
+ALLOW GIT_PAGER=cat git log -1
+ALLOW GIT_EDITOR=true git rebase --continue
+ALLOW git config user.email "$EMAIL"
+ALLOW git config --get remote.origin.url
+ALLOW git config --local --list
+ALLOW git config --show-origin --get user.name
+ALLOW git -c user.name=a -c user.email=b commit -m x
+DENY git push -u origin "$(git branch --show-current)"
+ALLOW find . -name '*.pyc' | xargs grep foo
+ALLOW ls | xargs wc -l
+ALLOW python3 -c 'import json,sys; print(json.load(sys.stdin)["a"])'
+ALLOW uv run pytest -q tests/test_x.py
+ALLOW env -C src ls
+ALLOW env FOO=1 pytest -q
+ALLOW timeout 60 uv run pytest -q
+ALLOW echo x > "$TMPDIR/a.txt"
+ALLOW curl -s https://x/a.json -o build/a.json
+ALLOW tar -xzf a.tgz --dir build
+ALLOW gh co 230
+DENY rm -rf "$TARGET"
+DENY echo x > "$OUT"
+DENY env -C ~ rm -rf other
+DENY timeout 5 gh api -X POST r
+DENY parallel -j 4 gh api ::: a b
+DENY git push origin "$B"
+DENY git config alias.x '!sh -c "gh api -X POST r"'
+DENY git config --add include.path ../evil
+DENY git config rename-section foo alias
+DENY export GIT_CONFIG=../x
+DENY env GIT_CONFIG_GLOBAL=x git config --global a b
+DENY gh extension install o/gh-x
+DENY gh config set editor 'sh -c x'
+DENY python3 -c 'import subprocess; subprocess.run(["gh","api","-X","POST","r"])'
+DENY node -e 'require("child_process").execSync(process.env.X)'
+DENY git --config-env=alias.x=EVIL x
+DENY env -iS 'gh api -X POST repos/o/r/issues'
+DENY echo r | xargs -I{} sh -c 'gh api {}'
+DENY find . -name a -exec rm -rf ~/x \;
+DENY find . -exec gh api -X POST r \;
+DENY find . -name '*.txt' -exec sh -c 'cat {}' \;
+ALLOW find . -name '*.pyc' -exec rm {} +
+ALLOW find . -name '*.py' -exec grep -l foo {} \;

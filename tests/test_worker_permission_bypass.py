@@ -406,3 +406,27 @@ def test_native_hook_hands_bypass_sessions_to_python(native_dir, tmp_path):
         return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] if r.stdout.strip() else None
     assert run(guard.BYPASS_MODE) == guard.DENY
     assert run("default") is None
+
+
+# ---------- 2차 재리뷰 probe 사례 (xargs·env -S·변수 인자·gh/git 별칭·git config 접두어·tar/wget/curl/unzip) ----------
+
+_PROBE_CASES = [line.split(" ", 1) for line in
+                (Path(__file__).parent / "data" / "bypass_probe_cases.txt").read_text().splitlines()
+                if line.strip() and not line.startswith("#")]
+
+
+@pytest.fixture
+def probe_work(tmp_path):
+    """리뷰어 probe 와 같은 모양: HOME/work 가 작업 폴더(.git 있음), work/link → 홈."""
+    from stoner import guard as g
+    work = g._home() / "work"
+    (work / ".git").mkdir(parents=True)
+    (work / "link").symlink_to(g._home())
+    return work
+
+
+@pytest.mark.parametrize("expected,command", _PROBE_CASES)
+def test_bypass_probe_cases(probe_work, expected, command):
+    from stoner import guard_bypass
+    got = guard_bypass._bash_reason(command, str(probe_work), [probe_work.resolve()], "s1")
+    assert ("DENY" if got else "ALLOW") == expected, got
