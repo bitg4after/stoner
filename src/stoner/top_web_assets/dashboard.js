@@ -24,7 +24,7 @@ const labels = {
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
     tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
     editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
-    taskDetailTags: "태그", taskDone: "완료 처리", lastActivity: "마지막 활동",
+    taskDetailTags: "태그", taskDone: "완료 처리", flow: "흐름 (요청 → 배정 → 회신)", thisMessage: "지금 보는 메시지", lastActivity: "마지막 활동",
     waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
@@ -72,7 +72,7 @@ const labels = {
     newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
     tagDefinition: "Check the new tag name and description.",
     editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
-    taskDetailTags: "Tags", taskDone: "Mark as done", lastActivity: "Last activity",
+    taskDetailTags: "Tags", taskDone: "Mark as done", flow: "Flow (request → assignment → reply)", thisMessage: "This message", lastActivity: "Last activity",
     waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
@@ -107,7 +107,7 @@ const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
-  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
+  "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
   "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
@@ -369,6 +369,7 @@ function renderRows(state, preserveSelect = true) {
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
           td.append(note);
         }
+        if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
         if (active === "sessions" && row.worktree) {
           const meta = node("div");
           meta.className = "row-worktree";
@@ -469,6 +470,37 @@ function sessionDetails(row) {
   if (focused) element(focused)?.firstChild.focus({preventScroll: true});
 }
 
+function threadDetails(row) {
+  const steps = active === "messages" ? row.thread || [] : [];
+  ui.thread.hidden = !steps.length;
+  ui["thread-title"].textContent = words().flow;
+  const focused = ui.thread.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  const listed = new Set((states.messages.data?.rows || []).map(item => item.id));
+  ui["thread-steps"].replaceChildren(...steps.map(([id, depth, when, label, route, subject]) => {
+    const item = node("li");
+    item.style.setProperty("--depth", Math.min(depth, 4));
+    const current = id === row.id;
+    item.dataset.current = String(current);
+    const head = node("span", `${label} · ${route}`);
+    head.className = "thread-head";
+    const time = node("time", when.slice(5, 16));
+    time.title = when;
+    const text = subject || (current ? words().thisMessage : "");
+    let title = node("span", text);
+    if (!current && listed.has(id)) {
+      title = node("button", text || `#${id}`);
+      title.type = "button";
+      title.dataset.id = id;
+      title.addEventListener("click", () => chooseRow(id));
+    }
+    title.classList.add("thread-subject");
+    if (current) item.setAttribute("aria-current", "true");
+    item.append(time, head, title);
+    return item;
+  }));
+  if (focused) ui["thread-steps"].querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+}
+
 function renderDetail() {
   const row = chosen(states[active]);
   ui.detail.hidden = !row;
@@ -543,6 +575,7 @@ function renderDetail() {
     }));
   if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
+  threadDetails(row);
   ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }

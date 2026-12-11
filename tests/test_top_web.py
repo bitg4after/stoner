@@ -837,3 +837,28 @@ def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
         assert opened[-1] != opened[0]
     finally:
         top_web.stop()
+
+
+def test_message_rows_carry_the_request_assignment_reply_flow(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        request = mailbox.send(conn, kind="event", sender="external:telegram", to_type="role", to_value="dispatcher",
+                               body="PRIVATE_REQUEST", now=now - 30, subject="Fix the API", external_ok=True)
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                               body="PRIVATE_HANDOFF", now=now - 20, subject="API fix", refs=[f"#{request}"])
+        conn.execute("UPDATE message SET state = 'accepted' WHERE id = ?", (handoff,))
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                             reply_to=handoff, body="PRIVATE_REPLY", now=now - 10, subject="Draft ready")
+    status, _, raw = browser_api("/api/messages")
+    assert status == 200 and b"PRIVATE_" not in raw
+    data = json.loads(raw)
+    assert data["columns"][3] == "Stage"
+    rows = {row["id"]: row for row in data["rows"]}
+    assert rows[handoff]["cells"][3] == "Accepted · replies 1"
+    assert rows[reply]["reply"] is True and rows[handoff]["reply"] is False
+    # Every message in the flow shows the same ordered thread, rooted at the channel request.
+    for mid in (request, handoff, reply):
+        steps = rows[mid]["thread"]
+        assert [step[:2] for step in steps] == [[request, 0], [handoff, 1], [reply, 2]]
+    assert steps[1][3] == "Assignment · Accepted" and steps[2][5] == "Draft ready"
