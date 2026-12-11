@@ -24,7 +24,7 @@ from stoner import shellscan, store
 # 옵션·인자를 따지지 않아도 읽기만 하는 명령 (쓰는 옵션이 없음). 펼친 파일 이름이 옵션으로 읽혀도 해가 없음
 _PLAIN = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "echo", "stat", "du", "df",
           "readlink", "realpath", "basename", "dirname", "nl", "cut", "tr", "column", "cmp", "strings", "md5",
-          "whoami", "id", "uname", "which", "true", "test", "[", "sleep", "comm", "rev", "fold", "expand", "od", "hexdump"}
+          "whoami", "id", "uname", "which", "true", "sleep", "comm", "rev", "fold", "expand", "od", "hexdump"}
 # ps·pgrep 은 넣지 않음: 다른 프로세스의 인자·환경변수(토큰)를 보여 줌
 # lsof: 프로세스 번호·연 파일·포트만 (인자·환경 안 보임). 옵션 글자는 고정 — -D(장치 캐시 파일 쓰기)·-r(끝없이 반복) 등 거부
 _LSOF_OPT = re.compile(r"-[tnPalVwUR]*(?:i\S*|s\S*|[pcdug])?")
@@ -58,7 +58,10 @@ _SHELL_VARS = {"PATH", "IFS", "CDPATH", "HOME", "ENV", "BASH_ENV", "PS4", "PROMP
                "BASHOPTS", "FPATH", "ZDOTDIR", "NULLCMD", "READNULLCMD", "PWD", "OLDPWD", "TMPDIR", "SHELL", "HISTFILE",
                "path", "cdpath", "fpath", "manpath", "module_path", "mailpath", "psvar", "argv"}
 _ENV_PREFIX = ("LD_", "DYLD_", "GIT_", "BASH_", "ZSH", "PYTHON", "NODE_", "PERL", "RUBY")
-_VALUE_ONLY = {"echo", "printf", "test", "["}  # 인자를 출력·비교만 함 (경로·옵션으로 쓰지 않음) → 치환·변수 값을 받아도 됨
+_VALUE_ONLY = {"echo", "printf", "test", "["}
+# test·[ 에서 값을 모르는 낱말 바로 앞에 와도 되는 연산자. 값이 -v 가 되면(test "$x" 'a[$(…)]') bash 가 배열 첨자를 계산하며
+# 안의 명령 치환을 실행함 → 연산자 자리에 값을 모르는 낱말이 오면 안 됨
+_TEST_VALUE_OPS = {"-n", "-z", "=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"}  # 인자를 출력·비교만 함 (경로·옵션으로 쓰지 않음) → 치환·변수 값을 받아도 됨
 _SENSITIVE_HOME = (".config", "Library", ".claude", ".codex", ".gemini", ".gitconfig",
                    ".zsh_history", ".bash_history", ".python_history", ".node_repl_history", ".lesshst", ".viminfo")
 
@@ -385,6 +388,8 @@ def _check(name: str, args: list[str], cwd: Path) -> bool:
         return True
     if name == "lsof":
         return all(_LSOF_OPT.fullmatch(a) for a in args if a.startswith(("-", "+")))
+    if name in ("test", "["):  # -v·-R 이름: bash 가 배열 첨자(a[$(…)])를 계산하며 치환을 실행
+        return not any(a in ("-v", "-R") for a in args)
     if name == "date":
         return not any(a.startswith("-s") or a.startswith("--set") for a in args)
     if name == "printf":
@@ -486,8 +491,8 @@ def command(text: str, cwd: str | None, depth: int = 0) -> str | None:
                     return None
                 k += 2
                 continue
-            if _DIR_TILDE.search(w.value):
-                return None
+            if _DIR_TILDE.search(w.value) or "(())" in w.value:
+                return None  # 산술 $((x))·((…)): bash 는 변수 값을 다시 산술로 계산 (x='a[$(id)]' 의 치환을 실행)
             args.append(w)
             k += 1
         if not args:
@@ -507,7 +512,10 @@ def command(text: str, cwd: str | None, depth: int = 0) -> str | None:
         if any(dynamic[1:]):
             # 값을 모르는 낱말은 출력·비교만 하는 명령의 큰따옴표 안 인자로만 (printf 는 서식 자리 빼고: -v 가 될 수 있음)
             if head.value not in _VALUE_ONLY or any(a.bare or a.glob for a, d in zip(args, dynamic) if d) \
-                    or (head.value == "printf" and dynamic[1]):
+                    or (head.value == "printf" and dynamic[1]) \
+                    or (head.value in ("test", "[") and any(
+                        d and (args[i - 1].value not in _TEST_VALUE_OPS or dynamic[i - 1] or args[i - 1].quoted)
+                        for i, d in enumerate(dynamic) if i > 0)):
                 return None
             args = [a for a, d in zip(args, dynamic) if not d]
         if head.glob or (not head.quoted and shellscan._ASSIGN.match(head.value)):

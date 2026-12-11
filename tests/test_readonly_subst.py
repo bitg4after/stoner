@@ -39,6 +39,11 @@ REJECTED = [
     # 셸·뒤 명령의 동작을 바꾸는 대입·환경 앞붙이기·내보내기
     "PATH=/tmp; ls", "IFS=/; ls", "path=(/tmp); ls", "CDPATH=/; cd x", "GIT_DIR=/tmp/x; git status",
     "LD_PRELOAD=x; ls", "x=$(ls) cat a", "export x=$(ls)", "local x=$(ls)",
+    # bash 가 값을 다시 계산하며 배열 첨자 안 치환을 실행하는 자리 (리뷰 #229)
+    "x='a[$(touch pwn)]'; echo \"$((x))\"", "x='a[$(touch pwn)]'; echo $((x))", "echo $((1+2))",
+    "x='a[$(touch pwn)]'; test -v \"$x\"", "test -v 'a[$(touch pwn)]'", "[ -v 'a[$(touch pwn)]' ]",
+    "test -R x", "x=-v; test \"$x\" 'a[$(touch pwn)]'", 'x=$(ls); test "$x"', 'x=$(ls); test "$x" = y',
+    "y='a[$(touch pwn)]'; z=$(echo \"$((y))\")",
     # lsof·merge-tree 의 다른 옵션
     "lsof -D x", "lsof -r 1", "lsof +D /", "git merge-tree --output=x a b",
 ]
