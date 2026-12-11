@@ -34,6 +34,9 @@ _EN = {
     "doctor 점검 시작 · 끝나면 결과 줄이 생김": "Doctor started · a result row appears when done",
     "AI 진단 시작 · 끝나면 결과 줄이 생김": "AI diagnosis started · a result row appears when done",
     "이미 실행 중": "Already running",
+    "m 메시지": "m message", "할 일 줄에서 m": "Press m on a task row",
+    "맡은 세션 없음 → 보낼 곳 없음": "No owning session → nowhere to send",
+    "맡은 세션이 끝남 → 보낼 수 없음": "The owning session ended → cannot send",
     "문서": "Docs", "파일": "File", "길이": "Length", "{n}줄": "{n} lines", "문서 없음": "No docs",
     "설정 › Stoner 설정": "Settings › Stoner configuration",
     "설정 › Stoner 설정 › {name}": "Settings › Stoner configuration › {name}",
@@ -595,7 +598,7 @@ def settings_section(conn, page: str | None = None) -> Section:
                 ref = f"config:{key}"
             else:
                 note, ref = top_config.read_only_note(key), f"config_ro:{key}"
-            items.append(cell_item([(key, "accent" if editable else "muted"), (value, "badge"),
+            items.append(cell_item([("   " + key, "accent" if editable else "muted"), (value, "badge"),
                                     (top_config.describe(key) + (f" · {note}" if note else ""), "muted")], "setting", ref))
         return Section(t("설정 › Stoner 설정 › {name}", name=name), items, tab=t("설정"), headers=headers)
     rules, fixed = prod.rules(conn), prod.confirmed(conn)
@@ -854,7 +857,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
          "warn" if tiers_all[classify.ASK] else ""),
         (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
-    ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
+    ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
     summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),
@@ -880,10 +883,13 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
 
 
 def docs_section() -> Section:
-    """문서 탭: README·docs 를 지금 언어로. Enter 로 본문."""
-    items = [cell_item([(title, "accent"), (str(Path(base).parent / found.name), "muted"),
-                        (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
-             for base, title, found in top_docs.available()]
+    """문서 탭: README·docs 를 지금 언어로 주제별로. Enter 로 본문."""
+    items = []
+    for _, topic, docs in top_docs.topics():
+        items.append(cell_item([(f"▾ {topic}", "brand"), ("", ""), ("", "")]))  # 주제 머리줄 (고를 수 없음)
+        items += [cell_item([("   " + title, "accent"), (str(Path(base).parent / found.name), "muted"),
+                             (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
+                  for base, title, found in docs]
     if not items:
         items = [cell_item([(t("문서 없음"), "muted"), ("", ""), ("", "")])]
     return Section(t("문서"), items, tab=t("문서"), headers=[t("문서"), t("파일"), t("길이")])
@@ -2154,7 +2160,8 @@ class App:
             self.run_tool(item.ref.split(":", 1)[1])
             return
         if item and item.kind == "setting" and item.ref.startswith("config_ro:"):
-            self.message = top_config.read_only_note(item.ref.split(":", 1)[1])
+            key = item.ref.split(":", 1)[1]
+            self.message = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
             return
         if item and item.kind == "setting" and item.ref.startswith("config:"):
             key = item.ref.split(":", 1)[1]
@@ -2415,7 +2422,8 @@ class App:
             try:
                 with conn:
                     mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=c["sid"],
-                                       body=text, now=time.time(), subject=text[:40], priority="wake")
+                                       body=text, now=time.time(), subject=text[:40], priority="wake",
+                                       reply_to=c.get("reply_to"))
                     adapters.push(conn, time.time())  # Codex 등은 herdr 알림, Claude 는 대기 hook 이 깨움
             finally:
                 conn.close()
@@ -2468,6 +2476,27 @@ class App:
     def cheer(self) -> None:
         if not any(word in self.message for word in ("실패", "불가", "없음", "failed", "cannot", "nothing")):
             self.happy_until = time.time() + 2.5
+
+    def message_task(self) -> None:
+        """할 일 → 맡은 세션에 메시지 (원 handoff 에 이어서). 맡은 세션이 없거나 끝났으면 이유만."""
+        item = self.selected()
+        kind, ref = self.detail[2:] if self.detail else (item.kind, item.ref) if item else (None, None)
+        if kind != "task":
+            self.message = t("할 일 줄에서 m")
+            return
+        conn = store.connect()
+        try:
+            task = tasks.get(conn, int(ref))
+            session = conn.execute("SELECT ended_at FROM agent_session WHERE session_id = ?",
+                                   (task.owner,)).fetchone() if task and task.owner else None
+        finally:
+            conn.close()
+        if not task or not task.owner:
+            self.message = t("맡은 세션 없음 → 보낼 곳 없음")
+        elif not session or session[0] is not None:
+            self.message = t("맡은 세션이 끝남 → 보낼 수 없음")
+        else:
+            self.compose = {"sid": task.owner, "text": "", "mode": "stoner", "reply_to": task.handoff_id}
 
     def go(self) -> None:
         kind, ref = self.target()
@@ -2595,6 +2624,10 @@ class App:
                 self.toggle_memo(self.detail[3] if self.detail[2] == "memo" else line.ref)
             elif key == ord("e") and (self.detail[2] == "memo" or (line and line.kind == "memo")):
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
+            elif key == ord("m") and self.detail[2] == "task":
+                self.message_task()
+            elif key == ord("m") and line and line.kind in ("session", "open_session"):  # 작업 상세의 세션 줄
+                self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event"):
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
@@ -2707,6 +2740,8 @@ class App:
             self.task_filter = TASK_FILTERS[(TASK_FILTERS.index(self.task_filter) + 1) % len(TASK_FILTERS)]
             self.cursor[self.active] = 0
             self.reload()
+        elif key == ord("m") and self.sections[self.active].meta.get("board"):
+            self.message_task()
         elif key == ord("t") and self.sections[self.active].meta.get("board"):
             conn = store.connect()
             try:
@@ -2848,7 +2883,7 @@ class App:
         if self.detail:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
-                     "session": [t("Enter/g 세션 이동"), t("c ID 복사")],
+                     "session": [t("Enter/g 세션 이동"), t("m 메시지"), t("c ID 복사")],
                      "open_unit": [t("→/Enter 작업 상세")],
                      "open_session": [t("→/Enter 상세"), t("g pane 이동"), t("c ID 복사")],
                      "compose": [t("Enter 보내기")], "fold": [t("Enter/→ 펼치기·접기")],
@@ -2888,7 +2923,7 @@ class App:
             extra = [t("→/Enter 상세"), t("t 계보"), t("e 고치기"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [*aud, t("/ 검색"), t("f 상태"), t("n 새 메모"), *extra, t("↑↓ 선택"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("board"):
-            return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("c ID 복사"), t("f 거르기"),
+            return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ 선택"), t("→/Enter 상세"), t("g 세션 이동"), t("m 메시지"), t("c ID 복사"), t("f 거르기"),
                     t("t 태그"), t("r 갱신"), t("q 종료")]
         if item and item.kind == "setting":
             back = t("← 설정으로") if self.settings_page else t("← 탭으로")

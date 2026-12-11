@@ -9,8 +9,9 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
 
 t = i18n.translator({
-    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "구역": "Section",
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
+    "top·report·알림 글의 언어": "Language of top, reports and notices", "report HTML 의 색": "Colors of the HTML report",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
@@ -192,6 +193,24 @@ def _task_references(conn, task, tags, jira_base):
     return [[label, url] for url, label in links.items()][:12]
 
 
+def _open_ask(conn, session_id):
+    """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있으면 token 을 붙임.
+    권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
+    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인."""
+    found = conn.execute(
+        "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
+        "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    if not found:
+        return None
+    token, kind, tool, summary, options, danger, command = found
+    ask = {"kind": kind, "tool": _text(tool), "summary": _text(command or summary) if danger else _text(summary),
+           "options": [_text(str(option)) for option in (json.loads(options) if options else [])], "token": token}
+    if danger:
+        ask["danger"] = _text(danger)
+    return ask
+
+
 def _task_row(conn, r, now, jira_base, writable):
     task = r.task
     status = tasks.t(tasks.LABELS[r.shown_state])
@@ -216,11 +235,21 @@ def _task_row(conn, r, now, jira_base, writable):
     if r.shown_state == "waiting-session":
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
+    if task.owner and (ask := _open_ask(conn, task.owner)):
+        row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지
+        row["reason"] = _text(" · ".join(filter(None, (row["reason"], ask["summary"][:100]))))
+        if not writable:
+            ask.pop("token", None)
     if writable:
         row["edit"] = {"version": r.tags}
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
         if task.state == "waiting-session":
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
+        # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
+        alive = task.owner and conn.execute(
+            "SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (task.owner,)).fetchone()
+        row["message"] = ({"to": task.owner, "replyTo": task.handoff_id} if alive
+                          else {"reason": "ownerEnded" if task.owner else "noOwner"})
     return row
 
 
@@ -583,45 +612,45 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
-    for row in rows:
-        row["cells"] += ["", ""]
+    rows[0]["cells"].append(t("top·report·알림 글의 언어"))
+    rows[1]["cells"].append(t("report HTML 의 색"))
+
+    def config_row(key, section):
+        shown, editable = top_config.shown(conn, key)
+        description = top_config.describe(key)
+        if not editable:  # 못 바꾸는 이유와 바꾸는 방법을 그 자리에 (화면은 lock 을 작은 보조 글로)
+            lock = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
+            return _row(key, [key, shown, f"{description} · {lock}"]) | {
+                "section": section, "lock": _text(lock), "changed": bool(store.get_setting(conn, key, ""))}
+        default, choices, _ = top_config.SETTINGS[key]
+        raw, value = top_config.current(conn, key)
+        note = top_config.approval_note(conn, key, value, raw)
+        row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {
+            "section": section, "changed": raw != default}
+        if writable:
+            row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
+                           "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
+                           "description": description, "note": note}
+        return row
+
+    rows += [config_row(key, "") for key in top_config.CORE]
     for _, group, keys in top_config.groups():
-        for key in keys:
-            if key == "report_palette":
-                continue  # 위 '리포트 색상' 줄과 같은 값
-            shown, editable = top_config.shown(conn, key)
-            description = top_config.describe(key)
-            if not editable:
-                rows.append(_row(key, [key, shown, group, f"{description} · {top_config.read_only_note(key)}"]))
-                continue
-            _, choices, _ = top_config.SETTINGS[key]
-            raw, value = top_config.current(conn, key)
-            note = top_config.approval_note(conn, key, value, raw)
-            row = _row(key, [key, f"{shown} · {note}" if note else shown, group, description])
-            if writable:
-                row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
-                               "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
-                               "description": description, "note": note}
-            rows.append(row)
-    return [t("이름"), t("값"), t("주제"), t("설명")], rows
+        rows += [config_row(key, group) for key in keys if key not in top_config.CORE and key != "report_palette"]
+    return [t("이름"), t("값"), t("설명")], rows
 
 
 def _docs(conn, now, root):
-    """문서: README·docs 를 '## ' 구역마다 한 줄로 (검색이 구역 본문까지 닿게). 긴 구역은 4000자 안으로 나눔."""
+    """문서: 주제(섹션)별 문서 한 줄씩. 상세는 서버에서 바꾼 HTML (top_docs.render, 모든 글 escape).
+    목차(## 머리글)를 facts 에 넣어 검색이 머리글까지 닿게."""
     rows = []
-    for base, title, _ in top_docs.available():
-        for heading, body in top_docs.sections(top_docs.read(base) or ""):
-            chunks, current = [], ""
-            for line in body.splitlines(keepends=True):
-                if current and len(current) + len(line) > 3900:
-                    chunks.append(current)
-                    current = ""
-                current += line[:3900]
-            chunks.append(current)
-            for part, chunk in enumerate(chunks, 1):
-                label = heading if len(chunks) == 1 else f"{heading} ({part}/{len(chunks)})"
-                rows.append(_row(f"{base}#{len(rows)}", [title, label], filters=(title,), facts=[(t("내용"), chunk)]))
-    return [t("문서"), t("구역")], rows
+    for _, topic, docs in top_docs.topics():
+        for base, title, found in docs:
+            text = incident.scrub_credentials(found.read_text(errors="replace"))
+            row = _row(base, [title, str(Path(base).parent / found.name)], filters=(topic,),
+                       facts=[(t("목차"), " · ".join(heading for heading, _ in top_docs.sections(text)))])
+            row.update(section=topic, html=top_docs.render(text, base))
+            rows.append(row)
+    return [t("문서"), t("파일")], rows
 
 
 LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}

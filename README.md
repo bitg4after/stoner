@@ -17,7 +17,7 @@ brew install bitg4after/tap/stoner
 stoner setup
 ```
 
-Already installed from a Git checkout? Run `stoner update` in a terminal to switch to Homebrew. Use the same command for subsequent upgrades.
+Already installed from a Git checkout? Run `stoner update` in a terminal to switch to Homebrew. Use the same command for subsequent upgrades. After an upgrade, the first `stoner status`, `doctor`, `who` or `report` in a terminal shows what changed since the previous version, once. Run `stoner changelog [version]` or `stoner changelog --since <version>` any time.
 
 Linux, or installing from a Git checkout: [Other install paths](#other-install-paths).
 
@@ -126,7 +126,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
 | Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions and also closes open agent tabs it judges safe to close) |
-| Leave or list memos | `stoner memo --title "Post-deploy checks" "Check lag in the dashboard"` / `stoner memo` / `stoner memo --show <ID>` (full title and body. The first line serves as the title when omitted. `--edit <ID>` also accepts `--title`) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
+| Leave or list memos | `stoner memo --title "Post-deploy checks" "Check lag in the dashboard"` / `stoner memo` / `stoner memo --show <ID>` (full title and body. A new memo needs `--title`; `--edit <ID>` also accepts it, and without it the first line is the title) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
 | Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
 | Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
 | Review weekly handoff, approval, run and wake metrics | `stoner health` / `stoner health --prev --format json` |

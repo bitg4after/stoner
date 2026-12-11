@@ -169,15 +169,22 @@ def test_empty_literal_memo_is_rejected(conn, monkeypatch, text):
 
 
 def test_explicit_text_saves_command_word(conn, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--text", "LIST"])
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--title", "t", "--text", "LIST"])
     cli.main()
-    assert [m.body for m in memo.find(conn)] == ["LIST"]
+    assert [m.body for m in memo.find(conn)] == ["t\nLIST"]
 
 
 def test_sentence_with_command_word_is_saved(conn, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "list", "정리하기"])
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--title", "t", "list", "정리하기"])
     cli.main()
-    assert [m.body for m in memo.find(conn)] == ["list 정리하기"]
+    assert [m.body for m in memo.find(conn)] == ["t\nlist 정리하기"]
+
+
+def test_new_memo_needs_title(conn, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "배포 후 확인"])
+    with pytest.raises(SystemExit, match="새 메모는 제목 필수"):
+        cli.main()
+    assert memo.find(conn, include_done=True) == []
 
 
 # ---------- 만료 질문 → dispatcher event ----------

@@ -46,8 +46,8 @@ _EN = {
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)":
         "recent period the approval-ledger switch gate counts the missing-event rate over (days, default 7)",
-    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
-        "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
+    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록":
+        "leave or list memos. 'stoner memo --title <title> <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
     "남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만":
         "when leaving: attach to this ticket (default: the current worktree's) / when listing: only this ticket",
@@ -334,6 +334,9 @@ _EN = {
     "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
         "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
     "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
+    "바뀐 점 (CHANGELOG). 인자 없이 지금 버전": "What changed (CHANGELOG). Without arguments, the installed version",
+    "이 버전의 바뀐 점 (예: 0.2.5, Unreleased)": "Changes in this version (e.g. 0.2.5, Unreleased)",
+    "이 버전 다음부터 지금까지": "Everything after this version",
     "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)":
         "AI diagnosis command for top's tools (checks and logs on stdin → stdout, default claude -p --model sonnet · e.g. codex exec -m gpt-6-luna)",
     "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
@@ -555,6 +558,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     _push(conn)
     from stoner import updates
     updates.check(conn, time.time())  # 하루 한 번만 실제로 원격을 받아 봄 (주기 sync 가 알림 갱신을 맡음)
+    updates.notify_dispatcher(conn, time.time())  # 업데이트가 있으면 하루 한 번 dispatcher 에게
     from stoner import search
     try:  # 대화 검색 색인을 미리 맞춰 둠 (첫 검색이 대화 기록 원본을 다 읽지 않게). 캐시라 실패해도 sync 는 끝냄
         search.refresh()
@@ -1069,6 +1073,8 @@ def cmd_memo(args: argparse.Namespace) -> None:
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
+    if content and title is None:  # 새 메모는 제목 필수 (고치기·예전 메모는 그대로)
+        raise SystemExit(memo.t("새 메모는 제목 필수 → stoner memo --title \"한 줄 제목\" \"내용\""))
     if content:
         try:
             mid = memo.add(conn, content, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
@@ -1805,6 +1811,9 @@ def _main() -> None:
     feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
     feat_p.add_argument("action", nargs="?", choices=["list", "enable", "disable"], default="list")
     feat_p.add_argument("name", nargs="?")
+    changelog_p = sub.add_parser("changelog", help=t("바뀐 점 (CHANGELOG). 인자 없이 지금 버전"))
+    changelog_p.add_argument("version", nargs="?", help=t("이 버전의 바뀐 점 (예: 0.2.5, Unreleased)"))
+    changelog_p.add_argument("--since", metavar="VERSION", help=t("이 버전 다음부터 지금까지"))
     doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
     doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
@@ -1836,7 +1845,7 @@ def _main() -> None:
     un.add_argument("--dry-run", action="store_true")
     imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
-    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
     mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
     mp.add_argument("--title", help=t("메모 제목 한 줄 (생략하면 내용의 첫 줄)"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
@@ -1930,6 +1939,14 @@ def _main() -> None:
         raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
+    if args.command in ("status", "doctor", "who", "report") and sys.stdout.isatty():
+        from stoner import changelog  # 업그레이드 뒤 사람이 터미널에서 처음 부른 명령에서 한 번 (hook·launchd 는 tty 아님)
+        conn = store.connect()
+        try:
+            if note := changelog.whats_new(conn):
+                print(note + "\n", file=sys.stderr)
+        finally:
+            conn.close()
     if args.command == "codex-telegram":
         from stoner import codex_telegram
         codex_telegram.main(args)
@@ -2166,6 +2183,11 @@ def _main() -> None:
     elif args.command in ("uninstall", "remove"):
         from stoner import lifecycle
         raise SystemExit(lifecycle.uninstall(args.yes, args.keep_data, args.dry_run))
+    elif args.command == "changelog":
+        from stoner import changelog
+        ok, text = changelog.show(args.version, args.since)
+        print(text, file=sys.stdout if ok else sys.stderr)
+        raise SystemExit(0 if ok else 1)
     elif args.command == "doctor":
         from stoner import setup
         raise SystemExit(1 if setup.doctor(compact=args.compact) else 0)

@@ -1,4 +1,5 @@
 """Explicit dashboard writes against an existing Stoner database."""
+import json
 import re
 import sqlite3
 import time
@@ -95,6 +96,46 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     return ref
 
 
+def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
+    """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
+    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김."""
+    from stoner import remote
+    if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
+            or not all(isinstance(payload[key], str) for key in payload):
+        raise ValueError
+    answer = payload["answer"].strip()
+    if not answer or len(answer) > 2000:
+        raise ValueError
+    task = tasks.get(conn, ref)
+    rows = remote._rows(conn, "token = ?", (payload["token"],))
+    if task is None or not rows or rows[0]["session_id"] != task.owner:
+        raise Rejected(404, "missingRow")
+    row = rows[0]
+    if row["kind"] == "permission":
+        if answer not in ("y", "n"):
+            raise ValueError
+        if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
+            raise Rejected(400, "confirmDanger")
+        result = remote._answer(conn, row, answer, now)[0]
+        what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
+        conn.execute(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
+            (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
+             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
+                         "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
+        return {"id": str(ref), "result": incident.scrub_credentials(result)}
+    if row["danger"]:
+        raise Rejected(403, "permissionAtTerminal")
+    if row["kind"] == "choice":
+        options = json.loads(row["options"]) if row["options"] else []
+        if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
+            raise ValueError
+        result = remote._answer(conn, row, answer, now)[0]
+    else:
+        result = remote._type_answer(conn, row, answer, now)
+    return {"id": str(ref), "result": incident.scrub_credentials(result)}
+
+
 def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
     title, description = payload.get("title"), payload.get("body")
     if not isinstance(title, str) or not isinstance(description, str):
@@ -125,17 +166,22 @@ def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
 
 
 def _message(conn, payload: dict, now: float) -> str:
-    if payload.keys() != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
-    if not all(isinstance(value, str) for value in (recipient, subject, body)):
+    reply_to = payload.get("replyTo")
+    if not all(isinstance(value, str) for value in (recipient, subject, body)) or not isinstance(reply_to, str | None):
         raise ValueError
     if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or len(recipient) > 128:
         raise ValueError
     if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (recipient,)).fetchone():
         raise Rejected(404, "missingRow")
+    # 할 일에서 보낸 답장: 그 할 일의 handoff 이고 지금 맡은 세션에게 보낼 때만 이어 붙임
+    if reply_to is not None and not conn.execute(
+            "SELECT 1 FROM task WHERE handoff_id = ? AND owner = ?", (reply_to, recipient)).fetchone():
+        raise Rejected(404, "missingRow")
     return mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=recipient,
-                        subject=subject.strip() or None, body=body.strip(), now=now)
+                        subject=subject.strip() or None, body=body.strip(), now=now, reply_to=reply_to)
 
 
 def _settings_json(conn, payload: dict) -> dict:
@@ -188,7 +234,7 @@ def _setting(conn, payload: dict) -> dict:
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
-    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state)?)?", path)
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups()
@@ -202,6 +248,8 @@ def save(path: str, payload: object) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if view == "tasks" and state_route == "/answer":
+            return _task_answer(conn, ref, payload, now)
         if view == "tasks":
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif view == "memos":

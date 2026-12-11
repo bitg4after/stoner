@@ -23,10 +23,14 @@ _EN = {
     "소스가 git checkout 이 아님": "the source is not a git checkout",
     "브랜치에 upstream 이 없음": "the branch has no upstream",
     "원격을 받지 못함 (네트워크·인증 확인)": "could not fetch the remote (check network and auth)",
+    "stoner 업데이트 있음": "stoner update available",
+    "사용자에게 한 번 전할 것. 바뀐 점: stoner changelog --since {cur}":
+        "Tell the user once. What changed: stoner changelog --since {cur}",
 }
 t = i18n.translator(_EN)
 
 CHECK_EVERY = 24 * 3600
+NOTIFIED = "update_notified_at"  # dispatcher 에게 업데이트를 마지막으로 알린 시각
 KEYS = ("update_checked_at", "update_behind", "update_version", "update_branch", "update_error")
 
 
@@ -55,14 +59,37 @@ def current_version() -> str | None:
     return _version(path.read_text()) if path.exists() else None
 
 
+def _key(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
+def _latest_release() -> str | None:
+    """Homebrew 설치: 공개 저장소의 가장 새 릴리스 태그(vX.Y.Z) 버전. 못 받으면 None (tap 갱신 없이 새 버전을 알려고)."""
+    from stoner import lifecycle
+    out = run(["git", "ls-remote", "--tags", "--refs", lifecycle.STANDALONE_URL, lifecycle.RELEASE_TAGS], timeout=30)
+    if out is None:
+        return None
+    versions = [m.group(1) for line in out.splitlines() if (m := re.search(r"refs/tags/v(\d+(?:\.\d+)*)$", line))]
+    return max(versions, key=_key, default="")
+
+
 def check(conn: sqlite3.Connection, now: float, force: bool = False) -> dict:
     """마지막 확인이 하루 안이면 저장된 결과만 돌려줌. force 면 바로 확인. 실패해도 예외 없이 이유만 남김."""
-    if distribution.brew_prefix():
-        return {"checked_at": now, "behind": 0, "version": current_version(), "branch": None, "error": None}
     saved = state(conn)
     if os.environ.get("STONER_NO_UPDATE_CHECK") or (not force and now - saved["checked_at"] < CHECK_EVERY):
         return saved
     result = {"checked_at": now, "behind": 0, "version": None, "branch": None, "error": None}
+    if distribution.brew_prefix():
+        latest, current = _latest_release(), current_version()
+        if latest is None:
+            result["error"] = "원격을 받지 못함 (네트워크·인증 확인)"
+        elif latest and current and _key(latest) > _key(current):
+            result["behind"], result["version"] = 1, latest
+        with conn:
+            for key in KEYS:
+                value = result[key.removeprefix("update_")]
+                store.set_setting(conn, key, "" if value is None else str(value))
+        return result
     is_git = _git("rev-parse", "--git-dir") is not None
     upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") if is_git else None
     if not is_git:
@@ -110,8 +137,6 @@ def mark_updated(conn: sqlite3.Connection, now: float) -> None:
 
 def notice(conn: sqlite3.Connection) -> str | None:
     """업데이트가 있으면 한 줄 알림 (top·status 용). 없거나 확인 못 했으면 None."""
-    if distribution.brew_prefix():
-        return None
     s = state(conn)
     if not s["behind"]:
         return None
@@ -119,6 +144,22 @@ def notice(conn: sqlite3.Connection) -> str | None:
     if s["version"] and cur and s["version"] != cur:
         return t("업데이트 있음 {cur} → {new} · stoner update", cur=cur, new=s["version"])
     return t("업데이트 있음 (변경 {n}개) · stoner update", n=s["behind"])
+
+
+def notify_dispatcher(conn: sqlite3.Connection, now: float) -> bool:
+    """업데이트가 있으면 하루 한 번 dispatcher 에게 알려 사용자에게 전하게 함. dispatcher 를 쓰지 않으면 보내지 않음."""
+    text = notice(conn)
+    last = float(store.get_setting(conn, NOTIFIED, "") or 0)
+    if not text or not store.get_setting(conn, "dispatcher_command", "") or now - last < CHECK_EVERY:
+        return False
+    from stoner import mailbox
+    with conn:
+        store.set_setting(conn, NOTIFIED, str(now))
+    mailbox.send(conn, kind="event", sender="stoner", to_type="role", to_value="dispatcher",
+                 subject=t("stoner 업데이트 있음"), now=now,
+                 body="🎁 " + text + "\n" + t("사용자에게 한 번 전할 것. 바뀐 점: stoner changelog --since {cur}",
+                                              cur=current_version() or "?"))
+    return True
 
 
 def summary(conn: sqlite3.Connection) -> tuple[bool, str]:
@@ -134,7 +175,7 @@ def summary(conn: sqlite3.Connection) -> tuple[bool, str]:
 
 def check_in_background(conn: sqlite3.Connection, now: float) -> None:
     """마지막 확인이 하루를 넘었으면 따로 떠서 확인 (top·status 가 기다리지 않게). 주기 sync 가 없는 사람용."""
-    if distribution.brew_prefix() or now - state(conn)["checked_at"] < CHECK_EVERY or os.environ.get("STONER_NO_UPDATE_CHECK"):
+    if now - state(conn)["checked_at"] < CHECK_EVERY or os.environ.get("STONER_NO_UPDATE_CHECK"):
         return
     with conn:  # 동시에 여러 번 뜨지 않게 먼저 시각을 남김
         store.set_setting(conn, "update_checked_at", str(now - CHECK_EVERY + 3600))
@@ -144,7 +185,7 @@ def check_in_background(conn: sqlite3.Connection, now: float) -> None:
 
 
 def run_check(quiet: bool) -> int:
-    if prefix := distribution.brew_prefix():
+    if (prefix := distribution.brew_prefix()) and not quiet:  # 뒤에서 도는 확인(--quiet)은 아래 check 로 결과를 남김
         try:
             brew = distribution.brew_command(prefix)
             if brew is None:

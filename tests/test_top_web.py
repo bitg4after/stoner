@@ -169,7 +169,10 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     ids = [row["id"] for row in settings]
     assert ids[:2] == ["language", "palette"] and len(ids) == len(set(ids))
     assert set(ids[2:]) == set(cli.CONFIG_KEYS) - {*top_config.HIDDEN, "report_palette"}
-    assert all(len(row["cells"]) == len(views["settings"]["columns"]) == 4 for row in settings)
+    assert all(len(row["cells"]) == len(views["settings"]["columns"]) == 3 for row in settings)
+    # 핵심 설정(표시 언어·리포트 색상·root)은 위에 섹션 없이, 나머지는 주제 섹션으로
+    assert [row["id"] for row in settings if not row.get("section")] == ["language", "palette", *top_config.CORE]
+    assert all(row.get("section") for row in settings[2 + len(top_config.CORE):])
     assert all("edit" not in row for row in settings)
 
 
@@ -789,24 +792,132 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("lane_move_max", "12", lane["version"]) == 200
     assert store.get_setting(conn, "lane_move_max", "") == "12"
     assert "edit" not in current["dispatcher_command"] and "edit" not in current["remote_away_policy"]
-    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][3]
+    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][2]
+    assert "🔒 A shell command" in current["dispatcher_command"]["cells"][2]  # 못 바꾸는 이유를 그 자리에
+    root = current["root"]["edit"]
+    assert post("root", "relative/path", root["version"]) == 400 and post("root", "/no/such/dir", root["version"]) == 400
+    assert post("root", "/tmp", root["version"]) == 200 and store.get_setting(conn, "root", "") == "/tmp"
     assert post("remote_away_policy", "legacy", version) == 400
     assert post("dispatcher_command", "sh -c x", version) == 400
 
 
-def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatch):
+def test_web_docs_view_groups_and_renders(browser_api, seeded, tmp_path, monkeypatch):
     from stoner import distribution
 
-    long_section = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
-    (tmp_path / "README.md").write_text(f"# stoner\nintro\n## Install\n{long_section}\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n")
+    (tmp_path / "docs/spec").mkdir(parents=True)
+    (tmp_path / "README.md").write_text(
+        "# stoner\nintro <script>x</script>\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n\n"
+        "| a | b |\n|---|---|\n| `x` | [spec](docs/spec/relay-v1.md#auth) |\n\n```\n<i>code</i>\n```\n"
+        "- [bad](javascript:alert(1))\n- [web](https://example.com/x?a=1&b=2)\n")
+    (tmp_path / "docs/spec/relay-v1.md").write_text("# relay v1\n## Auth\n[back](../../README.md#use-b)\n")
     monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
     monkeypatch.setenv("STONER_LANG", "en")
     status, _, raw = browser_api("/api/docs")
     assert status == 200 and b"abc_credential_that_must_be_masked" not in raw
-    rows = json.loads(raw)["rows"]
-    assert [row["cells"][1] for row in rows] == ["(intro)", "Install (1/3)", "Install (2/3)", "Install (3/3)", "Use <b>"]
-    assert all(len(row["facts"][0][1]) <= 4000 for row in rows)
-    assert "".join(row["facts"][0][1] for row in rows[1:4]) == long_section
+    rows = {row["id"]: row for row in json.loads(raw)["rows"]}
+    assert [(row["section"], row["cells"][0]) for row in rows.values()] == [
+        ("Getting started", "README"), ("Specs", "relay v1")]
+    page = rows["README"]["html"]
+    assert "<script>" not in page and "&lt;script&gt;" in page and "&lt;i&gt;code&lt;/i&gt;" in page
+    assert '<td><a href="#" data-doc="docs/spec/relay-v1" data-anchor="auth">spec</a></td>' in page
+    assert 'href="javascript' not in page and "<li>bad" in page  # http(s)·문서 링크가 아니면 글자만
+    assert 'href="https://example.com/x?a=1&amp;b=2" target="_blank"' in page and '<h2 id="use-b">' in page
+    assert 'data-doc="README" data-anchor="use-b"' in rows["docs/spec/relay-v1"]["html"]
+    assert rows["README"]["facts"] == [["Contents", "(intro) · Use <b>"]]
+
+
+def test_mermaid_blocks_are_marked_and_the_bundle_is_served(browser_api):
+    from stoner import top_docs
+
+    page = top_docs.render("```mermaid\nflowchart LR\n  a --> b<script>\n```\n```python\nx\n```", "README")
+    assert '<pre data-mermaid=""><code>flowchart LR\n  a --&gt; b&lt;script&gt;</code></pre>' in page
+    assert "<pre><code>x</code></pre>" in page
+    status, headers, body = browser_api("/vendor/mermaid.min.js", token=False)
+    assert status == 200 and headers["Content-Type"].startswith("application/javascript") and len(body) > 1_000_000
+    assert "script-src 'self';" in headers["Content-Security-Policy"]
+    version = (Path(top_web.__file__).parent / "top_web_assets/vendor/mermaid.VERSION").read_text()
+    assert "sha512-" in version and "MIT" in version
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, monkeypatch):
+    from stoner import remote
+
+    conn, task_id = seeded
+    now = time.time()
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at) "
+                     "VALUES ('perm1', 'web-sid', 'permission', 'Bash', 'rm -rf build token=abc_credential_that_must_be_masked', "
+                     "NULL, 'sent', ?)", (now - 60,))
+
+    def task_row():
+        status, _, raw = browser_api("/api/tasks")
+        assert b"abc_credential_that_must_be_masked" not in raw
+        return next(row for row in json.loads(raw)["rows"] if row["id"] == str(task_id))
+
+    ask = task_row()["ask"]
+    assert ask["kind"] == "permission" and ask["token"] == "perm1" and ask["summary"].startswith("rm -rf build")
+
+    def answer(token, value, **extra):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                     payload={"token": token, "answer": value, **extra})
+        return status, json.loads(raw)
+
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
+    assert answer("perm1", "maybe")[0] == 400
+    assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
+    logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
+    assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
+    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'perm1'")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
+                     "VALUES ('risk1', 'web-sid', 'permission', 'Bash', '가림', 'secret_read', "
+                     "'cat ~/.ssh/id_rsa token=abc_credential_that_must_be_masked', 'sent', ?)", (now - 30,))
+    ask = task_row()["ask"]
+    assert ask["danger"] == "secret_read" and ask["summary"].startswith("cat ~/.ssh/id_rsa")
+    assert answer("risk1", "y") == (400, {"error": "confirmDanger"}) and len(picked) == 1
+    assert answer("risk1", "y", confirm="허용")[0] == 200 and picked[-1] == ("risk1", "y")
+    assert answer("risk1", "n")[0] == 200  # 거부는 확인 없이
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'risk1'")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
+                     "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
+    ask = task_row()["ask"]
+    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1"}
+    assert "어느 쪽?" in task_row()["reason"]
+    picked.clear()
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
+    assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
+    assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
+    conn, task_id = seeded
+    with conn:
+        conn.execute("UPDATE task SET handoff_id = 'h-1' WHERE id = ?", (task_id,))
+        other = tasks.add(conn, "Ownerless", time.time())
+
+    def task_rows():
+        return {row["id"]: row for row in json.loads(browser_api("/api/tasks")[2])["rows"]}
+
+    rows = task_rows()
+    assert rows[str(task_id)]["message"] == {"to": "web-sid", "replyTo": "h-1"}
+    assert rows[str(other)]["message"] == {"reason": "noOwner"}
+
+    def post(**payload):
+        return browser_api("/api/messages", method="POST", same_origin=True,
+                           payload={"to": "web-sid", "subject": "", "body": "hi", **payload})[0]
+
+    assert post(replyTo="h-other") == 404 and post(replyTo=3) == 400
+    assert post(replyTo="h-1") == 200
+    assert conn.execute("SELECT reply_to FROM message WHERE body = 'hi' AND sender = 'user'").fetchone() == ("h-1",)
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = 1 WHERE session_id = 'web-sid'")
+    assert task_rows()[str(task_id)]["message"] == {"reason": "ownerEnded"}
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

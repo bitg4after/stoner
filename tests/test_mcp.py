@@ -171,7 +171,7 @@ def test_routine_reuses_tag_assignment_and_goal_check(db):
 
 
 def test_routine_memo_only_changes_ordinary_memos(db):
-    saved = routine("memo", body="ordinary memo", kind="pending")
+    saved = routine("memo", title="ordinary memo", body="", kind="pending")
     assert not saved["isError"]
     memo_id = int(saved["content"][0]["text"].split("#")[1].split()[0])
     assert not routine("memo_edit", id=memo_id, body="updated")["isError"]
@@ -179,7 +179,7 @@ def test_routine_memo_only_changes_ordinary_memos(db):
     assert not routine("memo_done", id=memo_id, undo=True)["isError"]
     with store.connect() as conn:
         conn.execute("UPDATE memo SET kind = 'approved' WHERE id = ?", (memo_id,))
-    assert routine("memo", body="approval attempt", kind="approved")["isError"]
+    assert routine("memo", title="approval attempt", body="", kind="approved")["isError"]
     assert routine("memo_edit", id=memo_id, body="blocked", kind="note")["isError"]
     assert routine("memo_done", id=memo_id)["isError"]
     with store.connect() as conn:
@@ -224,9 +224,9 @@ def test_memo_roundtrip(db, monkeypatch):
         conn.execute("INSERT INTO worktree (path, repo, branch, work_unit_id, first_seen_at, last_seen_at) "
                      "VALUES (?, 'r', 'feature/DP-1', 'DP-1', 0, 0)", (str(db),))
     monkeypatch.chdir(db)
-    saved = call("memo", body="배포 후 lag 다시 확인\n대시보드 기준", session="c1")
+    saved = call("memo", title="배포 후 lag 다시 확인", body="대시보드 기준", session="c1")
     assert saved.startswith("메모 남김") and "[DP-1] 배포 후 lag 다시 확인" in saved
-    call("memo", body="ADR 링크 고치기", ticket="DP-7")
+    call("memo", title="ADR 링크 고치기", body="", ticket="DP-7")
     listed = call("memos")
     assert "배포 후 lag 다시 확인  (+1줄)" in listed and "[DP-7]" in listed
     assert "대시보드 기준" not in listed
