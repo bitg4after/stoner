@@ -294,13 +294,8 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
   font-size: .78rem; font-weight: 500;
 }
 .section-badges .changed { color: var(--accent); }
-/* 펼친 하위 행: 머리줄보다 들여쓰고 왼쪽에 얇은 가이드선, 배경을 살짝 구분 */
-tr.in-section > :first-child {
-  padding-inline-start: 2.8rem;
-  background-image: linear-gradient(color-mix(in srgb, var(--accent) 45%, transparent),
-                                    color-mix(in srgb, var(--accent) 45%, transparent));
-  background-size: 2px 100%; background-position: 1.3rem 0; background-repeat: no-repeat;
-}
+/* 펼친 하위 행: 머리줄보다 들여쓰고 배경을 살짝 구분 */
+tr.in-section > :first-child { padding-inline-start: 2.8rem; }
 tr.in-section > * { background-color: color-mix(in srgb, var(--sunken) 35%, transparent); }
 .section-appear { animation: section-appear .2s ease both; }
 @keyframes section-appear { from { opacity: 0; transform: translateY(-.25rem); } }
