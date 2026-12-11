@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import digest, i18n, incident, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
+from stoner import digest, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value",
@@ -20,6 +20,8 @@ t = i18n.translator({
     "Slack 메시지": "Slack message", "Google 문서": "Google document",
     "단계": "Stage", "보낸 시각": "Sent at", "흐름": "Flow", "배정됨": "Assigned", "수락": "Accepted", "진행": "Working",
     "거절": "Declined", "실패": "Failed", "회신 {n}": "replies {n}",
+    "맡은 일": "Assigned task", "지금": "Now", "버전": "Version", "환경": "Env", "외 {n}건": "+{n} more",
+    "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
 })
 
@@ -236,13 +238,45 @@ def _related_urls(urls, keys, jira_base):
     return [[t(label), href] for label, href in links]
 
 
-def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
+SESSION_COLUMNS = ("ID", "에이전트", "제목", "맡은 일", "지금", "마지막", "worktree")
+
+
+def _session_columns():
+    return [top.t(name) if name in ("ID", "에이전트", "제목", "마지막", "worktree") else t(name) for name in SESSION_COLUMNS]
+
+
+def _session_now(conn, sid, now):
+    """What the session is doing right now: (label, tone, open tasks). A pending wait means the user must act."""
+    wait = conn.execute(
+        "SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL ORDER BY since DESC LIMIT 1", (sid,),
+    ).fetchone()
+    marks = ", ".join("?" for _ in tasks.OPEN_STATES)
+    open_tasks = conn.execute(
+        f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC LIMIT 6",
+        (sid, *tasks.OPEN_STATES),
+    ).fetchall()
+    if wait:
+        reason, since = wait
+        detail = tasks.t("{reason} 대기 {when}", reason=tasks.t(tasks.WAIT_LABEL.get(reason, reason)),
+                         when=tasks._dur(now - (since or now)))
+        return detail, "warn", open_tasks
+    lane = lanes.view_state(conn, sid, now)
+    label, tone = {lanes.RUNNING: ("진행 중", "ok"), lanes.IDLE: ("유휴", ""), lanes.DONE: ("턴 끝남", "")}.get(lane, ("", ""))
+    return t(label) if label else "", tone, open_tasks
+
+
+def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=None):
+    """cells arrive in the terminal order (ID, agent, title, version, env, last, worktree)."""
     title, role = conn.execute(
         "SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
         "FROM agent_session s WHERE session_id = ?", (sid,),
     ).fetchone()
-    cells[2] = title or sid[:8]
-    cells[6] = ""
+    version, env = cells[3], cells[4]
+    state, tone, open_tasks = _session_now(conn, sid, now if now is not None else datetime.now().timestamp())
+    assigned = f"#{open_tasks[0][0]} {open_tasks[0][1]}" if open_tasks else ""
+    if len(open_tasks) > 1:
+        assigned += " · " + t("외 {n}건", n=len(open_tasks) - 1)
+    cells = [cells[0], cells[1], title or sid[:8], assigned, state, cells[5], ""]
     names, related = set(), {}
     paths = {"worked": [], "looked": []}
     home = str(Path.home()) + "/"
@@ -269,7 +303,10 @@ def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None):
         if label not in linked_keys and (visible_work is None or uid in visible_work):
             linked_keys.add(label)
             links.append(("work", uid, label))
-    row = _row(sid, cells, filters=(cells[1],), links=links)
+    links = [("tasks", task_id, f"#{task_id} {task_title}") for task_id, task_title in open_tasks] + links
+    status = t("내 답 필요") if tone == "warn" else state
+    row = _row(sid, cells, tone=tone, filters=tuple(filter(None, (cells[1], status))), links=links,
+               facts=[(t("버전"), version), (t("환경"), env)])
     row["references"] = references
     row["session"] = {
         "role": _text(role),
@@ -293,7 +330,7 @@ def _session_and_work(conn, now, root, processes):
     unit_tags = tags.read_by_unit(conn)
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
-        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work)
+        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now)
         for uid in related:
             sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
@@ -309,7 +346,7 @@ def _session_and_work(conn, now, root, processes):
                    links=[("sessions", sid, title) for sid, title in sessions_by_unit.get(uid, [])])
         row["references"] = _related_urls(prs, [units[uid]["ticket_key"]], jira_base)
         work_rows.append(row)
-    return sessions.headers, session_rows, work.headers, work_rows
+    return _session_columns(), session_rows, work.headers, work_rows
 
 
 def _events(conn, _now, root):
@@ -394,7 +431,7 @@ def linked_row(conn, view, ref, now, writable):
             if row:
                 title, agent, version, env, seen = row
                 cells = [ref[:8], agent, title, version, env, report.ago(seen, now), ""]
-                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn))
+                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn), now=now)
                 return data
         if view == "work":
             row = conn.execute("SELECT ticket_key,title,jira_status,updated_at FROM work_unit WHERE id = ?", (ref,)).fetchone()
@@ -424,46 +461,67 @@ def _message_label(kind, sender, audience):
     return label or ("시스템 알림" if sender == "stoner" else "사용자 메시지" if audience == "user" else "세션 메시지")
 
 
-def _thread_root(conn, mid):
-    """Walk reply_to and '#id' refs upward (never message bodies: the web connection cannot read them)."""
-    seen, current = {mid}, mid
+def _thread_path(conn, mid):
+    """mid and its ancestors up to the root, following reply_to and '#id' refs (never bodies: the web connection
+    cannot read them). Returns [mid, parent, ..., root]."""
+    path = [mid]
     for _ in range(lineage.MAX_DEPTH):
-        row = conn.execute("SELECT reply_to, refs FROM message WHERE id = ?", (current,)).fetchone()
+        row = conn.execute("SELECT reply_to, refs FROM message WHERE id = ?", (path[-1],)).fetchone()
         if not row:
             break
-        up = None
-        for candidate in (row[0], *lineage._ids(row[1])):
-            if candidate and candidate not in seen and conn.execute("SELECT 1 FROM message WHERE id = ?", (candidate,)).fetchone():
-                up = candidate
-                break
+        up = next((candidate for candidate in (row[0], *lineage._ids(row[1])) if candidate and candidate not in path
+                   and conn.execute("SELECT 1 FROM message WHERE id = ?", (candidate,)).fetchone()), None)
         if not up:
             break
-        seen.add(up)
-        current = up
-    return current
+        path.append(up)
+    return path
 
 
 def _thread(conn, root):
-    """Request → assignment → replies under one root, oldest first, with depth. Refs are followed from the root only."""
+    """Request → assignment → replies under one root, breadth first with depth. Follows reply_to and '#id' refs at
+    every level; refs only within the lineage window after the root (one scan per thread)."""
     base = conn.execute("SELECT created_at FROM message WHERE id = ?", (root,)).fetchone()
     if not base:
         return []
+    referrers = {}
+    for cid, raw, reply_to in conn.execute(
+        "SELECT id, refs, reply_to FROM message WHERE created_at BETWEEN ? AND ? AND instr(refs, '\"#') > 0 "
+        "ORDER BY created_at, id", (base[0], base[0] + lineage.WINDOW),
+    ):
+        for ref in dict.fromkeys(lineage._ids(raw)):
+            if ref != reply_to:
+                referrers.setdefault(ref, []).append(cid)
     order, seen, queue = [(root, 0)], {root}, [(root, 0)]
     while queue and len(order) < THREAD_MAX:
         mid, depth = queue.pop(0)
-        children = conn.execute(
-            "SELECT id FROM message WHERE reply_to = ? AND id != ? ORDER BY created_at, id", (mid, mid),
-        ).fetchall()
-        if mid == root:
-            children += conn.execute(
-                "SELECT id FROM message WHERE created_at BETWEEN ? AND ? AND instr(refs, ?) > 0 AND id != ? "
-                "ORDER BY created_at, id", (base[0], base[0] + lineage.WINDOW, f'"#{root}"', root),
-            ).fetchall()
-        for (cid,) in children:
+        replies = [cid for (cid,) in conn.execute(
+            "SELECT id FROM message WHERE reply_to = ? AND id != ? ORDER BY created_at, id", (mid, mid))]
+        for cid in replies + referrers.get(mid, []):
             if cid not in seen and len(order) < THREAD_MAX:
                 seen.add(cid)
                 order.append((cid, depth + 1))
                 queue.append((cid, depth + 1))
+    return order
+
+
+def _with_path(order, path):
+    """Make sure the message itself (and the ancestors leading to it) is in its flow, even past the size or time limit."""
+    ids = [mid for mid, _ in order]
+    if path[0] in ids:
+        return order
+    order = list(order)
+    for ancestor in path[1:]:
+        if ancestor in ids:
+            at, depth = ids.index(ancestor), order[ids.index(ancestor)][1]
+            break
+    else:
+        at, depth = 0, 0
+    missing = path[:path.index(ancestor)] if ancestor in ids else path[:-1]
+    insert = [(mid, depth + i + 1) for i, mid in enumerate(reversed(missing))]
+    return order[:at + 1] + insert + order[at + 1:]
+
+
+def _thread_rows(conn, order):
     marks = ", ".join("?" for _ in order)
     info = {row[0]: row for row in conn.execute(f"SELECT {_MESSAGE_FIELDS} FROM message WHERE id IN ({marks})",
                                                 [mid for mid, _ in order])}
@@ -490,10 +548,10 @@ def _messages(conn, now, _root):
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
         label = _message_label(kind, sender, audience)
         title = (subject or "").strip() or " · ".join(filter(None, (t(label), (topic or "").strip() or key)))
-        root = _thread_root(conn, mid)
-        if root not in threads:
-            threads[root] = _thread(conn, root)
-        thread = threads[root]
+        path = _thread_path(conn, mid)
+        if path[-1] not in threads:
+            threads[path[-1]] = _thread(conn, path[-1])
+        thread = _thread_rows(conn, _with_path(threads[path[-1]], path))
         (replies,) = conn.execute("SELECT COUNT(*) FROM message WHERE reply_to = ? AND kind = 'reply'", (mid,)).fetchone()
         stage = " · ".join(filter(None, (_stage(kind, state) or t(label), t("회신 {n}", n=replies) if replies else "")))
         row = _row(mid, [status, title, route, stage, report.ago(ts, now)], tone=tone, filters=(status,),

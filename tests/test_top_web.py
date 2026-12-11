@@ -430,7 +430,7 @@ def test_web_write_routes_and_stale_edits(browser_api, seeded):
 
 
 def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
-    conn, _ = seeded
+    conn, task_id = seeded
     monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
     url = "https://github.com/example/web/pull/7"
     now = time.time()
@@ -448,14 +448,16 @@ def test_session_and_work_control_navigation(browser_api, seeded, monkeypatch):
         assert ["WEB-1", "https://team.atlassian.net/browse/WEB-1"] in row["references"]
         assert ["PR #7", url] in row["references"]
         if view == "sessions":
-            assert row["links"] == []
+            # The session's open task leads; the work unit is already in the references.
+            assert row["links"] == [["tasks", str(task_id), f"#{task_id} Visible task"]]
+            assert row["cells"][3] == f"#{task_id} Visible task"
         else:
             assert row["links"][0][:2] == ["sessions", "web-sid"]
     with conn:
         store.set_setting(conn, "jira_url", "")
     status, _, raw = browser_api("/api/sessions")
     assert status == 200, raw
-    assert json.loads(raw)["rows"][0]["links"] == [["work", "WEB-1", "WEB-1"]]
+    assert json.loads(raw)["rows"][0]["links"][1:] == [["work", "WEB-1", "WEB-1"]]
 
 
 def test_session_detail_separates_title_tags_and_worktrees(browser_api, seeded):
@@ -862,3 +864,39 @@ def test_message_rows_carry_the_request_assignment_reply_flow(browser_api, seede
         steps = rows[mid]["thread"]
         assert [step[:2] for step in steps] == [[request, 0], [handoff, 1], [reply, 2]]
     assert steps[1][3] == "Assignment · Accepted" and steps[2][5] == "Draft ready"
+
+
+def test_session_row_says_what_it_does_now(browser_api, seeded, monkeypatch):
+    conn, task_id = seeded
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    waittab.mark(conn, "web-sid", "permission", time.time() - 600, move=False)
+    data = json.loads(browser_api("/api/sessions")[2])
+    assert data["columns"][3:5] == ["Assigned task", "Now"]
+    row = data["rows"][0]
+    assert row["cells"][3] == f"#{task_id} Visible task"
+    assert row["cells"][4].startswith("permission wait") and row["tone"] == "warn"
+    assert "Needs you" in row["filters"]
+    assert {"Version", "Env"} <= set(dict(row["facts"]))
+
+
+def test_message_flow_follows_refs_below_the_root_and_keeps_the_message_itself(browser_api, seeded):
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        root = mailbox.send(conn, kind="event", sender="external:telegram", to_type="role", to_value="dispatcher",
+                            body="PRIVATE_ROOT", now=now - 40, subject="Request", external_ok=True)
+        first = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                             body="PRIVATE_H1", now=now - 30, subject="First", refs=[f"#{root}"])
+        second = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                              body="PRIVATE_H2", now=now - 20, subject="Second", refs=[f"#{first}"])
+        # A root older than the lineage window: refs from it are not scanned, but the message keeps its place.
+        old = mailbox.send(conn, kind="event", sender="external:telegram", to_type="role", to_value="dispatcher",
+                           body="PRIVATE_OLD", now=now - 30 * 86400, subject="Old request", external_ok=True)
+        late = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                            body="PRIVATE_LATE", now=now - 10, subject="Late", refs=[f"#{old}"])
+    status, _, raw = browser_api("/api/messages")
+    assert status == 200 and b"PRIVATE_" not in raw
+    rows = {row["id"]: row for row in json.loads(raw)["rows"]}
+    for mid in (root, first, second):
+        assert [step[:2] for step in rows[mid]["thread"]] == [[root, 0], [first, 1], [second, 2]]
+    assert [step[:2] for step in rows[late]["thread"]] == [[old, 0], [late, 1]]
