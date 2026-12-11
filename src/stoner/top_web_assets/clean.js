@@ -40,7 +40,10 @@
   function statusText() {
     const secs = (at) => Math.max(0, Math.round(Date.now() / 1000 - (at || 0)));
     if (!state.state) return L("아직 판정 안 함 — '다시 판정' 으로 시작", "Not judged yet — press Re-judge");
-    if (state.state === "running") return L(`판정 중… ${secs(state.started_at)}초`, `Judging… ${secs(state.started_at)}s`);
+    if (state.state === "running") {
+      const earlier = (state.previous_items || []).length ? L(" · 아래는 이전 판정 결과", " · earlier results below") : "";
+      return L(`판정 중… ${secs(state.started_at)}초`, `Judging… ${secs(state.started_at)}s`) + earlier;
+    }
     if (state.state === "applying") return L("적용 중…", "Applying…");
     if (state.state === "failed") return L(`실패: ${state.error || "?"}`, `Failed: ${state.error || "?"}`);
     // 요약 한 줄: 고를 수 있음 · 남김 · 직접 확인. 오래된 판정이면 '이전 판정 결과' 로 보이고 다시 판정 유도
@@ -102,8 +105,13 @@
     ui.status.textContent = statusText();
     ui.items.replaceChildren();
     const onlyPick = ui.only.checked;
+    // 다시 판정 중엔 이전 결과를 흐리게 둠 (고를 수 없음), 끝나면 새 결과로 바꾸고 잠깐 강조
+    const stale = state.state === "running" && !(state.items || []).length && (state.previous_items || []).length > 0;
+    const source = stale ? state.previous_items : state.items || [];  // 판정 중엔 체크 상자가 꺼져 있어 고를 수 없음
+    ui.items.classList.toggle("clean-stale", stale);
+    ui.items.classList.toggle("clean-fresh", Date.now() < freshUntil);
     for (const [kind, title] of [["worktree", "worktree"], ["tab", L("열린 탭", "Open tabs")]]) {
-      const all = (state.items || []).filter((i) => i.kind === kind);
+      const all = source.filter((i) => i.kind === kind);
       const shown = all.filter((i) => !onlyPick || i.selectable);
       const section = foldable(kind, title, onlyPick ? `${shown.length} / ${all.length}` : all.length);
       for (const group of groupOrder) {
@@ -151,6 +159,10 @@
       ui.results.append(list);
     }
     ui.rerun.disabled = busy();
+    const spinner = el("span", undefined, "clean-spin");
+    spinner.setAttribute("aria-hidden", "true");
+    ui.rerun.replaceChildren(...(state.state === "running" ? [spinner, document.createTextNode(L("판정 중…", "Judging…"))]
+      : [document.createTextNode(L("다시 판정", "Re-judge"))]));
     ui.all.disabled = busy() || !selectable().length;
     ui.apply.disabled = busy() || !picked.size;
     ui.apply.textContent = confirming
@@ -159,7 +171,10 @@
     ui.apply.classList.toggle("clean-danger", confirming);
   }
 
+  let freshUntil = 0;
+
   async function load() {
+    const before = state.state;
     try {
       const response = await fetch("/api/clean", {headers: {"X-Stoner-Token": token}, cache: "no-store"});
       if (!response.ok) throw new Error(String(response.status));
@@ -167,6 +182,7 @@
     } catch (error) {
       state = {state: "failed", error: error.message};
     }
+    if (before === "running" && state.state === "done") freshUntil = Date.now() + 1600;
     const allowed = new Set(selectable());
     picked = new Set([...picked].filter((id) => allowed.has(id)));
     render();

@@ -12,12 +12,19 @@
 #clean-chip[data-state="done"] { border-color: var(--accent); color: var(--fg); font-weight: 650; }
 #clean-chip[data-state="failed"] { color: var(--fg); }
 #clean-chip:not([hidden]) + #status { margin-inline-start: 0; }
-#clean-chip .clean-spin {
+#clean-rerun { display: inline-flex; align-items: center; gap: .4rem; }
+#clean-rerun:disabled { opacity: .75; cursor: default; }
+/* 다시 판정 중: 이전 결과는 흐리게, 끝나면 새 결과를 잠깐 강조 */
+#clean-items.clean-stale { opacity: .45; pointer-events: none; transition: opacity .2s ease; }
+#clean-items.clean-fresh .clean-fold { animation: clean-fresh 1.6s ease; }
+@keyframes clean-fresh { from { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 45%, transparent); } }
+@media (prefers-reduced-motion: reduce) { #clean-items.clean-fresh .clean-fold { animation: none; } }
+#clean-chip .clean-spin, #clean-rerun .clean-spin {
   width: .7rem; height: .7rem; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
   animation: clean-spin .85s linear infinite;
 }
 @keyframes clean-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { #clean-chip .clean-spin { animation: none; } }
+@media (prefers-reduced-motion: reduce) { #clean-chip .clean-spin, #clean-rerun .clean-spin { animation: none; } }
 #clean-dialog { width: min(60rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
 #clean-dialog h3 { margin: 1rem 0 .4rem; font-size: 1rem; }
 .clean-head { display: flex; align-items: center; gap: .8rem; }
