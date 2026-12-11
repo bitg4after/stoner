@@ -45,15 +45,24 @@
   }
 
   // 머리줄 오른쪽: 판정 중이면 돌아가는 표시와 초, 끝났고 아직 안 봤으면 후보 수
+  let noteUntil = 0;  // 창을 닫을 때 '뒤에서 계속' 안내를 잠깐 붙임
+
   function renderChip() {
     const secs = Math.max(0, Math.round(Date.now() / 1000 - (state.started_at || 0)));
     const unseen = state.state && !busy() && String(state.finished_at || "") !== seen();
     ui.chip.hidden = !(busy() || unseen) || ui.dialog.open;
     ui.chip.dataset.state = busy() ? "running" : state.state === "failed" ? "failed" : "done";
-    const text = state.state === "running" ? L(`정리(AI) 판정 중 ${secs}초`, `Cleanup (AI) judging ${secs}s`)
-      : state.state === "applying" ? L("정리 적용 중…", "Applying cleanup…")
+    const results = state.results || [];
+    const applied = state.applied_at && (state.finished_at || 0) >= state.applied_at;
+    const done = results.filter((r) => r.ok).length;
+    let text = state.state === "running" ? L(`🧹 정리(AI) 판정 중 · ${secs}초`, `🧹 Cleanup (AI) judging · ${secs}s`)
+      : state.state === "applying"
+        ? L(`🧹 정리 중 ${results.length}/${(state.selected || []).length}`, `🧹 Cleaning up ${results.length}/${(state.selected || []).length}`)
       : state.state === "failed" ? L("정리(AI) 실패 · 보기", "Cleanup (AI) failed · view")
+      : applied ? L(`🧹 정리 완료 ${done}건 (건너뜀 ${results.length - done}) · 보기`,
+                    `🧹 Cleaned up ${done} (skipped ${results.length - done}) · view`)
       : L(`🧹 정리 후보 ${selectable().length}건 · 보기`, `🧹 ${selectable().length} to clean up · view`);
+    if (busy() && Date.now() < noteUntil) text += L(" · 뒤에서 계속 진행", " · continues in the background");
     const spin = document.createElement("span");
     spin.className = "clean-spin";
     spin.setAttribute("aria-hidden", "true");
@@ -148,10 +157,16 @@
     await post("/api/clean/start", {});  // 뒤에서 판정 시작, 진행은 머리줄 표시로
   });
   ui.chip.addEventListener("click", openDialog);
-  ui.close.addEventListener("click", () => {
+  function closeDialog() {
     confirming = false;
+    if (busy()) noteUntil = Date.now() + 4000;  // 창을 닫아도 머리줄 표시로 계속 보임
     ui.dialog.close();
     render();
+  }
+  ui.close.addEventListener("click", closeDialog);
+  ui.dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeDialog();
   });
   load();  // 다시 열었을 때도 진행 중·안 본 결과를 보여 줌
   ui.rerun.addEventListener("click", () => {
@@ -173,7 +188,9 @@
       return;
     }
     confirming = false;
-    post("/api/clean/apply", {ids: [...picked], confirm: true});
+    const ids = [...picked];
     picked.clear();
+    ui.dialog.close();  // 적용은 뒤에서: 창은 닫고 머리줄이 '정리 중 n/m' 으로
+    post("/api/clean/apply", {ids, confirm: true});
   });
 })();

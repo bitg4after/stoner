@@ -159,6 +159,23 @@ def test_web_routes_need_write_mode_token_and_confirm(judged, monkeypatch):
             thread.join(timeout=3)
 
 
+def test_apply_saves_progress_per_item_for_the_web_chip(monkeypatch):
+    seen = []
+
+    def fake_apply(root, ids, items, idle_days=14, results=None):
+        for item in ids:
+            results.append({"id": item, "ok": item != "wt:/r/b", "message": "x"})
+            seen.append(len(top_clean.load()["results"]))
+        return results
+
+    monkeypatch.setattr(top_clean, "apply_selected", fake_apply)
+    top_clean.save({"state": "applying", "pid": 123, "applied_at": 5, "selected": ["wt:/r/a", "wt:/r/b"], "items": []})
+    top_clean.main(["apply", "/r", "14"])
+    state = top_clean.load()
+    assert seen == [1, 2] and state["state"] == "done" and len(state["results"]) == 2
+    assert top_clean.web_state()["applied_at"] == 5
+
+
 def test_dead_worker_shows_as_failed():
     top_clean.save({"state": "running", "pid": 999999, "started_at": 0})
     assert top_clean.status()["state"] == "failed" and not top_clean.busy()

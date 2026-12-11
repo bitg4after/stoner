@@ -195,13 +195,16 @@ def preview(root: str, idle_days: int = 14) -> list[dict]:
         conn.close()
 
 
-def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int = 14) -> list[dict]:
-    """고른 항목만 처리 → [{"id", "ok", "message"}]. 같은 규칙을 새 스냅샷으로 다시 확인."""
+def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int = 14,
+                   results: list | None = None) -> list[dict]:
+    """고른 항목만 처리 → [{"id", "ok", "message"}]. 같은 규칙을 새 스냅샷으로 다시 확인.
+    results 를 주면 거기에 하나씩 넣음 (진행 표시용으로 넣을 때마다 저장하는 목록)."""
     from stoner import gc, snapshot, tabjudge, worktree_tabs
     from stoner import sync as sync_mod
     by_id = {i["id"]: i for i in items}
     picked = [by_id[i] for i in ids if i in by_id and by_id[i].get("selectable")]
-    results, removed = [], []
+    results = results if results is not None else []
+    removed = []
     wts = [i for i in picked if i["kind"] == "worktree"]
     root_p = Path(root)
     if wts:
@@ -260,8 +263,13 @@ def main(argv: list[str]) -> int:
         if action == "preview":
             state.update(state="done", items=preview(root, idle_days), selected=[], results=[], error=None)
         else:
-            state.update(state="done", results=apply_selected(root, state.get("selected") or [], state.get("items") or [],
-                                                           idle_days), selected=[])
+            class Progress(list):  # 하나 처리할 때마다 저장 → 웹 머리줄이 '정리 중 n/m' 을 보여 줌
+                def append(self, item):
+                    super().append(item)
+                    save({**load(), "results": list(self)})  # 파일의 pid 등은 그대로 두고 결과만
+
+            state.update(state="done", results=list(apply_selected(root, state.get("selected") or [], state.get("items") or [],
+                                                                   idle_days, Progress())), selected=[])
     except Exception as exc:  # 화면에 사유를 남기고 끝냄
         state.update(state="failed", error=str(exc) or type(exc).__name__)
     state["finished_at"] = time.time()
@@ -363,7 +371,8 @@ def web_state() -> dict:
     """GET /api/clean: 상태 + 항목 (세션 정보는 빼고 보냄)."""
     state = status()
     return {"state": state.get("state"), "error": state.get("error"), "started_at": state.get("started_at"),
-            "finished_at": state.get("finished_at"), "selected": state.get("selected") or [],
+            "finished_at": state.get("finished_at"), "applied_at": state.get("applied_at"),
+            "selected": state.get("selected") or [],
             "results": state.get("results") or [],
             "items": [{k: v for k, v in i.items() if k != "info"} | {"label": t(LABELS[i["group"]])}
                       for i in state.get("items") or []]}
