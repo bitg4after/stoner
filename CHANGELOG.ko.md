@@ -17,6 +17,7 @@
 ### 추가
 
 - TUI 설정 › 도구: `stoner listen` 다시 시작, `stoner doctor` 실행, AI 진단 추가. AI 진단은 doctor 결과와 listen·watchdog 로그 끝부분(비밀값 가림)을 `doctor_command`(기본 `claude -p --model sonnet`, 예: `codex exec -m gpt-6-luna`)에 보냄. `doctor_command` 를 따로 정하면 다른 명령 키처럼 터미널 승인 필요. 이 설정은 새 **doctor 진단** 주제에 있음.
+- TUI와 웹에 **문서** 탭 추가: README와 `docs/` 안내서를 표시 언어로 보여 줌 (한국어 판이 없으면 영어 판). 웹은 `##` 구역마다 한 줄이라 검색이 구역 본문까지 닿음.
 
 ### 변경
 

@@ -2,7 +2,7 @@
 
 const labels = {
   ko: {
-    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "리포트"],
+    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
     stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "IDLE", review: "리뷰",
@@ -53,7 +53,7 @@ const labels = {
     reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
   },
   en: {
-    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
+    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
     stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "IDLE", review: "Review",
@@ -105,11 +105,11 @@ const labels = {
     reportDisabled: "Reports are disabled."
   }
 };
-const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
+const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "docs", "report"];
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 1};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",

@@ -6,10 +6,10 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_web_write
+from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
 
 t = i18n.translator({
-    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description",
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "구역": "Section",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
@@ -606,7 +606,25 @@ def _settings(conn, lang, palette, writable):
     return [t("이름"), t("값"), t("주제"), t("설명")], rows
 
 
-LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos}
+def _docs(conn, now, root):
+    """문서: README·docs 를 '## ' 구역마다 한 줄로 (검색이 구역 본문까지 닿게). 긴 구역은 4000자 안으로 나눔."""
+    rows = []
+    for base, title, _ in top_docs.available():
+        for heading, body in top_docs.sections(top_docs.read(base) or ""):
+            chunks, current = [], ""
+            for line in body.splitlines(keepends=True):
+                if current and len(current) + len(line) > 3900:
+                    chunks.append(current)
+                    current = ""
+                current += line[:3900]
+            chunks.append(current)
+            for part, chunk in enumerate(chunks, 1):
+                label = heading if len(chunks) == 1 else f"{heading} ({part}/{len(chunks)})"
+                rows.append(_row(f"{base}#{len(rows)}", [title, label], filters=(title,), facts=[(t("내용"), chunk)]))
+    return [t("문서"), t("구역")], rows
+
+
+LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}
 VIEWS = LISTS.keys() | {"sessions", "work", "settings", "report"}
 
 

@@ -10,8 +10,9 @@ import time
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_tools, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_tools, updates
 
 _EN = {
     "Stoner 설정": "Stoner configuration",
@@ -33,6 +34,7 @@ _EN = {
     "doctor 점검 시작 · 끝나면 결과 줄이 생김": "Doctor started · a result row appears when done",
     "AI 진단 시작 · 끝나면 결과 줄이 생김": "AI diagnosis started · a result row appears when done",
     "이미 실행 중": "Already running",
+    "문서": "Docs", "파일": "File", "길이": "Length", "{n}줄": "{n} lines", "문서 없음": "No docs",
     "설정 › Stoner 설정": "Settings › Stoner configuration",
     "설정 › Stoner 설정 › {name}": "Settings › Stoner configuration › {name}",
     "‹ Stoner 설정으로": "‹ Stoner configuration", "{n}개 · 고칠 수 있음 {m}": "{n} · {m} editable",
@@ -873,7 +875,18 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
         messages,
         memos,
         settings_section(conn, settings_page),
+        docs_section(),
     ]
+
+
+def docs_section() -> Section:
+    """문서 탭: README·docs 를 지금 언어로. Enter 로 본문."""
+    items = [cell_item([(title, "accent"), (str(Path(base).parent / found.name), "muted"),
+                        (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
+             for base, title, found in top_docs.available()]
+    if not items:
+        items = [cell_item([(t("문서 없음"), "muted"), ("", ""), ("", "")])]
+    return Section(t("문서"), items, tab=t("문서"), headers=[t("문서"), t("파일"), t("길이")])
 
 
 WORK_CHANGE_EVENTS = ("jira_status_changed", "pr_opened", "pr_merged", "pr_closed", "pr_state_changed",
@@ -1447,7 +1460,11 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
         return top_clean.t("정리(AI)"), top_clean.tui_lines(now)
     if kind == "tool":
         title = t("doctor 결과") if ref == "doctor" else t("AI 진단 결과")
-        return title, (top_tools.RESULTS.get(ref) or t("결과 없음")).splitlines()
+        return title, [line for raw in (top_tools.RESULTS.get(ref) or t("결과 없음")).splitlines()
+                       for line in memo.wrap(raw, cols)]
+    if kind == "doc":
+        title = dict((base, name) for base, name, _ in top_docs.available()).get(ref, ref)
+        return title, [line for raw in (top_docs.read(ref) or t("문서 없음")).splitlines() for line in memo.wrap(raw, cols)]
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
     if kind in ("session", "open_session"):
@@ -2939,7 +2956,7 @@ class App:
         if self.detail:
             if w != self.detail_w:  # 폭이 정해지거나 바뀌면 메모 본문을 그 폭으로 다시 접음
                 self.detail_w = w
-                if self.detail[2] in {"memo", "message", "event"}:
+                if self.detail[2] in {"memo", "message", "event", "doc", "tool"}:
                     self.rewrap_detail()
             self.draw_detail(stdscr, y0, x0, h, w)
         else:

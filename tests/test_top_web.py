@@ -790,6 +790,21 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("dispatcher_command", "sh -c x", version) == 400
 
 
+def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatch):
+    from stoner import distribution
+
+    long_section = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
+    (tmp_path / "README.md").write_text(f"# stoner\nintro\n## Install\n{long_section}\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    monkeypatch.setenv("STONER_LANG", "en")
+    status, _, raw = browser_api("/api/docs")
+    assert status == 200 and b"abc_credential_that_must_be_masked" not in raw
+    rows = json.loads(raw)["rows"]
+    assert [row["cells"][1] for row in rows] == ["(intro)", "Install (1/3)", "Install (2/3)", "Install (3/3)", "Use <b>"]
+    assert all(len(row["facts"][0][1]) <= 4000 for row in rows)
+    assert "".join(row["facts"][0][1] for row in rows[1:4]) == long_section
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_settings_json_saves_all_or_nothing(browser_api, seeded):
     conn, _ = seeded

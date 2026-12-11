@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Added
 
 - TUI Settings › Tools: restart `stoner listen`, run `stoner doctor`, and an AI diagnosis that sends the doctor result and the tails of the listen and watchdog logs (credentials masked) to `doctor_command` (default `claude -p --model sonnet`, e.g. `codex exec -m gpt-6-luna`). A configured `doctor_command` must be approved in a terminal like other command keys. Its setting sits under the new **Doctor** topic.
+- A **Docs** tab in the TUI and the web dashboard shows the README and the guides under `docs/` in the display language (English when no Korean copy exists). The web view lists each `##` section as a row, so search reaches section text.
 
 ### Changed
 
