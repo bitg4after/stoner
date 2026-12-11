@@ -465,6 +465,9 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
     assert lines[sess_at].ref == "sess-1"                # 세션 줄 아래에 그 세션이 만진 worktree
     assert lines[sess_at + 1].kind == "worktree" and "ㄴ worktree" in lines[sess_at + 1].text
     app.dcursor = sess_at
+    app.handle(ord("m"), 40)                            # m → 이 세션에 메시지 입력창
+    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner"}
+    app.compose = None
     app.handle(curses.KEY_RIGHT, 40)                    # → 세션 상세
     assert app.detail[2] == "session" and app.detail[3] == "sess-1" and len(app.history) == 1
     app.handle(curses.KEY_LEFT, 40)                     # ← 작업 상세로 돌아옴 (커서 위치 유지)
@@ -2151,7 +2154,10 @@ def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, section in enumerate(app.sections) if section.title == "문서")
-    assert [item.ref for item in app.sections[app.active].items] == ["README", "docs/tour"]
+    items = app.sections[app.active].items
+    assert [item.ref for item in items if item.kind] == ["README", "docs/tour"]
+    assert items[0].kind is None and "시작하기" in items[0].text  # 주제 머리줄
+    app.cursor[app.active] = 1
     app.handle(10, 40)
     assert app.detail[2] == "doc" and "한국어" in app.detail[1]
     assert top_docs.read("secret") is None and top_docs.read("../secret") is None
