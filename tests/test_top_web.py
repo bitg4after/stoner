@@ -169,7 +169,10 @@ def test_view_payloads_and_terminal_parity(browser_api, seeded, monkeypatch):
     ids = [row["id"] for row in settings]
     assert ids[:2] == ["language", "palette"] and len(ids) == len(set(ids))
     assert set(ids[2:]) == set(cli.CONFIG_KEYS) - {*top_config.HIDDEN, "report_palette"}
-    assert all(len(row["cells"]) == len(views["settings"]["columns"]) == 4 for row in settings)
+    assert all(len(row["cells"]) == len(views["settings"]["columns"]) == 3 for row in settings)
+    # 핵심 설정(표시 언어·리포트 색상·root)은 위에 섹션 없이, 나머지는 주제 섹션으로
+    assert [row["id"] for row in settings if not row.get("section")] == ["language", "palette", *top_config.CORE]
+    assert all(row.get("section") for row in settings[2 + len(top_config.CORE):])
     assert all("edit" not in row for row in settings)
 
 
@@ -789,7 +792,11 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("lane_move_max", "12", lane["version"]) == 200
     assert store.get_setting(conn, "lane_move_max", "") == "12"
     assert "edit" not in current["dispatcher_command"] and "edit" not in current["remote_away_policy"]
-    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][3]
+    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][2]
+    assert "🔒 A shell command" in current["dispatcher_command"]["cells"][2]  # 못 바꾸는 이유를 그 자리에
+    root = current["root"]["edit"]
+    assert post("root", "relative/path", root["version"]) == 400 and post("root", "/no/such/dir", root["version"]) == 400
+    assert post("root", "/tmp", root["version"]) == 200 and store.get_setting(conn, "root", "") == "/tmp"
     assert post("remote_away_policy", "legacy", version) == 400
     assert post("dispatcher_command", "sh -c x", version) == 400
 

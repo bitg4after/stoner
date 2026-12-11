@@ -253,6 +253,12 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
   min-height: 8rem; resize: vertical; padding: .5rem .65rem; font: inherit; color: inherit;
   background: var(--surface); border: 1px solid var(--line); border-radius: .35rem;
 }
+.setting-section th { padding: 0; background: var(--sunken); }
+.setting-section button {
+  width: 100%; padding: .55rem .7rem; border: 0; background: none; color: inherit; font: inherit; font-weight: 650;
+  text-align: start; cursor: pointer;
+}
+.setting-section small { color: var(--muted); font-weight: 400; }
 #edit-fields textarea.json-input { min-height: 24rem; font-family: ui-monospace, monospace; font-size: .85rem; }
 #edit-error { color: var(--fg); font-weight: 650; }
 .tag-search { display: flex; align-items: end; gap: .4rem; }

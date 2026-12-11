@@ -10,6 +10,7 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
+    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`,
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
@@ -62,6 +63,7 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
+    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`,
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
@@ -330,7 +332,7 @@ function renderRows(state, preserveSelect = true) {
   }
   const detailFocused = ui.detail.contains(control);
   if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
-  ui.rows.replaceChildren(...rows.map(row => {
+  const built = rows.map(row => {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
@@ -395,13 +397,51 @@ function renderRows(state, preserveSelect = true) {
       tr.append(td);
     });
     return tr;
-  }));
+  });
+  ui.rows.replaceChildren(...(active === "settings" ? settingSections(state, rows, built) : built));
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
   placeDetail();
   if (detailFocused) control.focus({preventScroll: true});
   else if (focused) focusRow(focused);
+}
+
+// 설정: 핵심 설정(section 없음)은 위에 늘 보이고, 나머지는 주제 머리줄을 눌러 펼침. 검색 중이면 모두 펼침
+const openSections = new Set();
+
+function settingSections(state, rows, built) {
+  const searching = Boolean(state.search.trim());
+  const out = [];
+  let current = null;
+  rows.forEach((row, index) => {
+    const section = row.section || "";
+    const open = searching || openSections.has(section);
+    if (section && section !== current) {
+      current = section;
+      const members = rows.filter(item => item.section === section);
+      const tr = node("tr");
+      tr.className = "setting-section";
+      const th = node("th");
+      th.colSpan = row.cells.length;
+      th.scope = "rowgroup";
+      const button = node("button", `${open ? "▾" : "▸"} ${section}`);
+      button.type = "button";
+      button.setAttribute("aria-expanded", String(open));
+      button.append(node("small", words().sectionCount(members.length, members.filter(item => item.edit).length)));
+      button.addEventListener("click", () => {
+        if (openSections.has(section)) openSections.delete(section);
+        else openSections.add(section);
+        renderRows(state, false);
+        [...ui.rows.querySelectorAll(".setting-section button")].find(el => el.textContent.includes(section))?.focus();
+      });
+      th.append(button);
+      tr.append(th);
+      out.push(tr);
+    }
+    if (!section || open) out.push(built[index]);
+  });
+  return out;
 }
 
 function focusRow(id) {

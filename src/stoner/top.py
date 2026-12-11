@@ -2157,7 +2157,8 @@ class App:
             self.run_tool(item.ref.split(":", 1)[1])
             return
         if item and item.kind == "setting" and item.ref.startswith("config_ro:"):
-            self.message = top_config.read_only_note(item.ref.split(":", 1)[1])
+            key = item.ref.split(":", 1)[1]
+            self.message = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
             return
         if item and item.kind == "setting" and item.ref.startswith("config:"):
             key = item.ref.split(":", 1)[1]
