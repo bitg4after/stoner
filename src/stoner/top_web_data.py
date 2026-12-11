@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
 
 t = i18n.translator({
-    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "구역": "Section",
+    "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
     "top·report·알림 글의 언어": "Language of top, reports and notices", "report HTML 의 색": "Colors of the HTML report",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
@@ -638,21 +638,17 @@ def _settings(conn, lang, palette, writable):
 
 
 def _docs(conn, now, root):
-    """문서: README·docs 를 '## ' 구역마다 한 줄로 (검색이 구역 본문까지 닿게). 긴 구역은 4000자 안으로 나눔."""
+    """문서: 주제(섹션)별 문서 한 줄씩. 상세는 서버에서 바꾼 HTML (top_docs.render, 모든 글 escape).
+    목차(## 머리글)를 facts 에 넣어 검색이 머리글까지 닿게."""
     rows = []
-    for base, title, _ in top_docs.available():
-        for heading, body in top_docs.sections(top_docs.read(base) or ""):
-            chunks, current = [], ""
-            for line in body.splitlines(keepends=True):
-                if current and len(current) + len(line) > 3900:
-                    chunks.append(current)
-                    current = ""
-                current += line[:3900]
-            chunks.append(current)
-            for part, chunk in enumerate(chunks, 1):
-                label = heading if len(chunks) == 1 else f"{heading} ({part}/{len(chunks)})"
-                rows.append(_row(f"{base}#{len(rows)}", [title, label], filters=(title,), facts=[(t("내용"), chunk)]))
-    return [t("문서"), t("구역")], rows
+    for _, topic, docs in top_docs.topics():
+        for base, title, found in docs:
+            text = incident.scrub_credentials(found.read_text(errors="replace"))
+            row = _row(base, [title, str(Path(base).parent / found.name)], filters=(topic,),
+                       facts=[(t("목차"), " · ".join(heading for heading, _ in top_docs.sections(text)))])
+            row.update(section=topic, html=top_docs.render(text, base))
+            rows.append(row)
+    return [t("문서"), t("파일")], rows
 
 
 LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}

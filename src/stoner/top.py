@@ -883,10 +883,13 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
 
 
 def docs_section() -> Section:
-    """문서 탭: README·docs 를 지금 언어로. Enter 로 본문."""
-    items = [cell_item([(title, "accent"), (str(Path(base).parent / found.name), "muted"),
-                        (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
-             for base, title, found in top_docs.available()]
+    """문서 탭: README·docs 를 지금 언어로 주제별로. Enter 로 본문."""
+    items = []
+    for _, topic, docs in top_docs.topics():
+        items.append(cell_item([(f"▾ {topic}", "brand"), ("", ""), ("", "")]))  # 주제 머리줄 (고를 수 없음)
+        items += [cell_item([("  " + title, "accent"), (str(Path(base).parent / found.name), "muted"),
+                             (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
+                  for base, title, found in docs]
     if not items:
         items = [cell_item([(t("문서 없음"), "muted"), ("", ""), ("", "")])]
     return Section(t("문서"), items, tab=t("문서"), headers=[t("문서"), t("파일"), t("길이")])

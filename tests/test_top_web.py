@@ -801,19 +801,29 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("dispatcher_command", "sh -c x", version) == 400
 
 
-def test_web_docs_view_splits_sections(browser_api, seeded, tmp_path, monkeypatch):
+def test_web_docs_view_groups_and_renders(browser_api, seeded, tmp_path, monkeypatch):
     from stoner import distribution
 
-    long_section = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
-    (tmp_path / "README.md").write_text(f"# stoner\nintro\n## Install\n{long_section}\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n")
+    (tmp_path / "docs/spec").mkdir(parents=True)
+    (tmp_path / "README.md").write_text(
+        "# stoner\nintro <script>x</script>\n## Use <b>\ntoken=abc_credential_that_must_be_masked\n\n"
+        "| a | b |\n|---|---|\n| `x` | [spec](docs/spec/relay-v1.md#auth) |\n\n```\n<i>code</i>\n```\n"
+        "- [bad](javascript:alert(1))\n- [web](https://example.com/x?a=1&b=2)\n")
+    (tmp_path / "docs/spec/relay-v1.md").write_text("# relay v1\n## Auth\n[back](../../README.md#use-b)\n")
     monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
     monkeypatch.setenv("STONER_LANG", "en")
     status, _, raw = browser_api("/api/docs")
     assert status == 200 and b"abc_credential_that_must_be_masked" not in raw
-    rows = json.loads(raw)["rows"]
-    assert [row["cells"][1] for row in rows] == ["(intro)", "Install (1/3)", "Install (2/3)", "Install (3/3)", "Use <b>"]
-    assert all(len(row["facts"][0][1]) <= 4000 for row in rows)
-    assert "".join(row["facts"][0][1] for row in rows[1:4]) == long_section
+    rows = {row["id"]: row for row in json.loads(raw)["rows"]}
+    assert [(row["section"], row["cells"][0]) for row in rows.values()] == [
+        ("Getting started", "README"), ("Specs", "relay v1")]
+    page = rows["README"]["html"]
+    assert "<script>" not in page and "&lt;script&gt;" in page and "&lt;i&gt;code&lt;/i&gt;" in page
+    assert '<td><a href="#" data-doc="docs/spec/relay-v1" data-anchor="auth">spec</a></td>' in page
+    assert 'href="javascript' not in page and "<li>bad" in page  # http(s)·문서 링크가 아니면 글자만
+    assert 'href="https://example.com/x?a=1&amp;b=2" target="_blank"' in page and '<h2 id="use-b">' in page
+    assert 'data-doc="README" data-anchor="use-b"' in rows["docs/spec/relay-v1"]["html"]
+    assert rows["README"]["facts"] == [["Contents", "(intro) · Use <b>"]]
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
