@@ -13,6 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- The guard no longer mistakes text for a command in two cases: a heredoc inside `$(…)` whose body has an apostrophe or an unpaired quote or parenthesis (`git commit -m "$(cat <<'EOF' … isn't … EOF)"`), and the description of `stoner bug`. Commands that really run, including ones after the heredoc or in an unquoted heredoc's `$(…)`, are still checked. (#237)
 - A dispatcher stuck at its own risky-action prompt is now detected as a prompt, not as "not responding". The watchdog alerts after `failover_dialog_sec`, auto-denies after `failover_deny_sec`, and if the prompt is still open after the new `failover_dialog_replace_sec` (default 10 min, 0 = off) it replaces the dispatcher without waiting for a button. Before, such a prompt was taken for closed as soon as its notice was posted, so the dispatcher sat for over an hour. The dispatcher's own prompt notices, in the channel and in the approval chat, now say that the dispatcher is stuck and channel requests are waiting.
 
 ## [0.2.5] - 2026-12-10
