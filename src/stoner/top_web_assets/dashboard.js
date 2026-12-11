@@ -376,10 +376,10 @@ function renderRows(state, preserveSelect = true) {
           if (row.worktree.more) meta.append(node("small", words().moreWorktrees(row.worktree.more)));
           td.append(meta);
         }
-      } else if (active === "tasks" && index >= 3) {
+      } else if ((active === "tasks" && index >= 3) || (active === "sessions" && index >= 3 && index <= 5)) {
         const cell = node("span", text);
         cell.className = "task-cell-line";
-        cell.title = index === 4 ? row.facts.find(([label]) => label === words().lastActivity)?.[1] || text : text;
+        cell.title = active === "tasks" && index === 4 ? row.facts.find(([label]) => label === words().lastActivity)?.[1] || text : text;
         td.append(cell);
       } else {
         td.textContent = text;
