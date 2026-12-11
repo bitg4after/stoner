@@ -1,5 +1,6 @@
 """Stoner config values exposed by the terminal and web dashboards."""
 import hashlib
+import os
 import re
 
 from stoner import guard, guard_exception, i18n, incident, nudge, palettes, store
@@ -28,7 +29,10 @@ SETTINGS = {
     "lane_idle_workspace": ("stoner-idle", (), None),
     "lane_ask_text": ("on", ON_OFF, None),
     "dispatcher_journal": ("on", ON_OFF, None),
+    "root": ("", (), None),
 }
+# 설정 화면 맨 위에 바로 보이는 핵심 설정 (나머지는 주제별로 접어 둠). 표시 언어·리포트 색상은 웹이 따로 둠
+CORE = ("root",)
 # 숫자만 받는 설정 (기본값). 초·분·밀리초 등 단위는 설명에
 NUMBERS = {
     "lane_idle_after_sec": "30", "lane_running_after_sec": "10", "lane_stuck_sec": "600", "lane_move_max": "8",
@@ -90,6 +94,12 @@ t = i18n.translator({
     "채널·알림": "Channels & notices", "원격 응답·실행": "Remote answers & runs", "권한 판정": "Permission checks",
     "doctor 진단": "Doctor", "업데이트·버그 제보": "Updates & bug reports", "기타": "Other",
     "읽기만 · 터미널에서: {command}": "Read-only · in a terminal: {command}",
+    "셸 명령이라 바꾼 뒤 터미널 승인(stoner config approve)이 있어야 실행됨":
+        "A shell command: after a change it runs only once approved in a terminal (stoner config approve)",
+    "비밀값이라 화면에 보이지 않고 화면에서 바꾸지 않음": "A secret: not shown or changed here",
+    "켜면 터미널에서 승인(숫자 확인)이 필요한 설정": "Turning it on needs approval in a terminal (number check)",
+    "권한·연결·실행 범위를 바꾸는 설정이라 에이전트가 못 바꾸게 터미널에서만":
+        "Changes permissions, connections or what may run, so only a terminal can change it (agents cannot)",
 })
 
 
@@ -101,6 +111,8 @@ def valid(key: str, value: str) -> bool:
         return bool(_NUMBER.fullmatch(value))
     if key == nudge.AT:
         return nudge.parse_at(value) is not None
+    if key == "root":  # 작업 폴더: 있는 폴더의 절대 경로만
+        return value.startswith("/") and os.path.isdir(value) and value.isprintable()
     return (len(value) <= TEXT_LIMIT and (not value or value.isprintable())
             and incident.scrub_credentials(value) == value)
 
@@ -110,6 +122,8 @@ def current(conn, key: str) -> tuple[str, str | None]:
     raw = store.get_setting(conn, key, default)
     if key == guard.FAST_READ:
         return raw, guard.fast_read_mode(conn)
+    if key == "root" and not raw:  # 정하지 않았으면 지금 쓰는 작업 폴더
+        return raw, store.work_root()
     value = raw.strip() if key in guard_exception.APPROVED else raw
     return raw, value if valid(key, value) else None
 
@@ -177,3 +191,15 @@ def shown(conn, key: str) -> tuple[str, bool]:
 
 def read_only_note(key: str) -> str:
     return t("읽기만 · 터미널에서: {command}", command=f"stoner config set {key} …")
+
+
+def read_only_reason(key: str) -> str:
+    """화면에서 못 바꾸는 이유 (한 줄)."""
+    from stoner import cli
+    if key in store.APPROVED_COMMANDS:
+        return t("셸 명령이라 바꾼 뒤 터미널 승인(stoner config approve)이 있어야 실행됨")
+    if key in SECRETS:
+        return t("비밀값이라 화면에 보이지 않고 화면에서 바꾸지 않음")
+    if key in cli.APPROVED_KEYS or key in cli.NUMBER_APPROVED:
+        return t("켜면 터미널에서 승인(숫자 확인)이 필요한 설정")
+    return t("권한·연결·실행 범위를 바꾸는 설정이라 에이전트가 못 바꾸게 터미널에서만")

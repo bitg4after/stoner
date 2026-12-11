@@ -11,6 +11,7 @@ from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palet
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "구역": "Section",
     "표시 언어": "Display language", "리포트 색상": "Report palette", "맡은 세션": "Owner",
+    "top·report·알림 글의 언어": "Language of top, reports and notices", "report HTML 의 색": "Colors of the HTML report",
     "태그": "Tags", "열림": "Open", "완료": "Done", "승인": "Approval", "제목 없음": "Untitled",
     "대기 설명": "Waiting details", "마지막 활동": "Last activity", "대기 대상 미기록": "Waiting session not recorded",
     "출처": "Source", "상태": "Status", "작업": "Work", "전달 상태": "Delivery status",
@@ -588,27 +589,29 @@ def _settings(conn, lang, palette, writable):
             default, _ = top_web_write.DISPLAY_SETTINGS[key]
             saved = store.get_setting(conn, key, default)
             row["edit"] = {"key": key, "version": saved, "options": choices}
-    for row in rows:
-        row["cells"] += ["", ""]
+    rows[0]["cells"].append(t("top·report·알림 글의 언어"))
+    rows[1]["cells"].append(t("report HTML 의 색"))
+
+    def config_row(key, section):
+        shown, editable = top_config.shown(conn, key)
+        description = top_config.describe(key)
+        if not editable:  # 못 바꾸는 이유와 바꾸는 방법을 그 자리에
+            return _row(key, [key, shown, f"{description} · 🔒 {top_config.read_only_reason(key)} · "
+                                          f"{top_config.read_only_note(key)}"]) | {"section": section}
+        _, choices, _ = top_config.SETTINGS[key]
+        raw, value = top_config.current(conn, key)
+        note = top_config.approval_note(conn, key, value, raw)
+        row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {"section": section}
+        if writable:
+            row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
+                           "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
+                           "description": description, "note": note}
+        return row
+
+    rows += [config_row(key, "") for key in top_config.CORE]
     for _, group, keys in top_config.groups():
-        for key in keys:
-            if key == "report_palette":
-                continue  # 위 '리포트 색상' 줄과 같은 값
-            shown, editable = top_config.shown(conn, key)
-            description = top_config.describe(key)
-            if not editable:
-                rows.append(_row(key, [key, shown, group, f"{description} · {top_config.read_only_note(key)}"]))
-                continue
-            _, choices, _ = top_config.SETTINGS[key]
-            raw, value = top_config.current(conn, key)
-            note = top_config.approval_note(conn, key, value, raw)
-            row = _row(key, [key, f"{shown} · {note}" if note else shown, group, description])
-            if writable:
-                row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
-                               "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,
-                               "description": description, "note": note}
-            rows.append(row)
-    return [t("이름"), t("값"), t("주제"), t("설명")], rows
+        rows += [config_row(key, group) for key in keys if key not in top_config.CORE and key != "report_palette"]
+    return [t("이름"), t("값"), t("설명")], rows
 
 
 def _docs(conn, now, root):

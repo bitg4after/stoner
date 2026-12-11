@@ -26,7 +26,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- The Stoner configuration page (TUI and web) lists every `stoner config` key by topic with a description. Plain values such as report nudges, tab lanes and watchdog timings can be edited there; shell commands, approval keys, permission-widening keys and secrets stay read-only with the terminal command to use. The first Settings screen now says what each item means. The web Settings tab adds "Edit as JSON" to save several editable keys at once; nothing is saved if any entry is invalid.
+- The Stoner configuration page (TUI and web) lists every `stoner config` key by topic with a description. Plain values such as report nudges, tab lanes and watchdog timings can be edited there; shell commands, approval keys, permission-widening keys and secrets stay read-only with the terminal command to use. The first Settings screen now says what each item means. The web Settings tab adds "Edit as JSON" to save several editable keys at once; nothing is saved if any entry is invalid. On the web, the core settings (display language, report palette, `root`) stay on top and every other topic is a collapsed section to open; a read-only key says why it cannot be changed here (🔒) and how to change it. `root` can be edited (an existing absolute folder).
 
 ### Fixed
 
