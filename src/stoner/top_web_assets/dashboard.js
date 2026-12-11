@@ -103,7 +103,7 @@ const views = ["tasks", "sessions", "work", "events", "messages", "memos", "sett
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 6, events: 1, messages: 1, memos: 1, settings: 0};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
