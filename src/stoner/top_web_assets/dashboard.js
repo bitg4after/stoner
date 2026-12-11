@@ -10,7 +10,7 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
-    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`,
+    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`, docCount: total => ` 문서 ${total}개`,
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
@@ -64,7 +64,7 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
-    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`,
+    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`, docCount: total => ` ${total} documents`,
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
@@ -115,7 +115,7 @@ const views = ["tasks", "sessions", "work", "events", "messages", "memos", "sett
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 1};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
@@ -400,7 +400,7 @@ function renderRows(state, preserveSelect = true) {
     });
     return tr;
   });
-  ui.rows.replaceChildren(...(active === "settings" ? settingSections(state, rows, built) : built));
+  ui.rows.replaceChildren(...(["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built));
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
@@ -430,7 +430,8 @@ function settingSections(state, rows, built) {
       const button = node("button", `${open ? "▾" : "▸"} ${section}`);
       button.type = "button";
       button.setAttribute("aria-expanded", String(open));
-      button.append(node("small", words().sectionCount(members.length, members.filter(item => item.edit).length)));
+      button.append(node("small", active === "docs" ? words().docCount(members.length)
+        : words().sectionCount(members.length, members.filter(item => item.edit).length)));
       button.addEventListener("click", () => {
         if (openSections.has(section)) openSections.delete(section);
         else openSections.add(section);
@@ -444,6 +445,39 @@ function settingSections(state, rows, built) {
     if (!section || open) out.push(built[index]);
   });
   return out;
+}
+
+// 문서: 서버가 바꾼 HTML (글은 모두 escape, 링크는 문서 안·머리글·http(s) 만). 문서 안 링크는 그 문서로, 머리글 링크는 그 자리로
+const docViews = new Map();
+
+function docView(row) {
+  const key = `${language}:${row.id}:${row.html.length}`;
+  if (docViews.has(key)) return docViews.get(key);
+  const view = node("article");
+  view.className = "doc-view";
+  view.innerHTML = row.html;
+  view.addEventListener("click", event => {
+    const link = event.target.closest("a[data-doc], a[data-anchor]");
+    if (!link) return;
+    event.preventDefault();
+    const scroll = () => link.dataset.anchor && document.getElementById(link.dataset.anchor)?.scrollIntoView({block: "start"});
+    const target = link.dataset.doc;
+    if (target && target !== row.id && states.docs.data?.rows.some(item => item.id === target)) {
+      const section = states.docs.data.rows.find(item => item.id === target).section;
+      if (section) openSections.add(section);
+      states.docs.selected = target;
+      renderRows(states.docs, false);
+      renderDetail();
+      requestAnimationFrame(() => {
+        const anchor = link.dataset.anchor && document.getElementById(link.dataset.anchor);
+        (anchor || ui.detail).scrollIntoView({block: "start"});
+      });
+    } else {
+      scroll();
+    }
+  });
+  docViews.set(key, view);
+  return view;
 }
 
 function focusRow(id) {
@@ -596,7 +630,9 @@ function renderDetail() {
   sessionDetails(row);
   const message = task && writable && row.message ? taskMessageButton(row.message) : null;
   const ask = task && row.ask ? askPanel(row) : null;
-  ui.links.replaceChildren(...(ask ? [ask] : []), ...(relatedView ? [] : internalLinks), ...(message ? [message] : []));
+  const doc = active === "docs" && row.html != null ? docView(row) : null;
+  ui.links.replaceChildren(...(ask ? [ask] : []), ...(relatedView ? [] : internalLinks), ...(message ? [message] : []),
+    ...(doc ? [doc] : []));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
