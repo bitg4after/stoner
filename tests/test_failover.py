@@ -357,6 +357,29 @@ def test_stuck_prompt_after_auto_deny_is_not_replaced(env, monkeypatch):
     assert run(env, T0 + 10 * MIN) == "ok" and env["spawned"] == []
 
 
+def test_prompt_seen_only_on_screen_is_never_replaced_without_button(env):
+    """화면 문구로만 잡은 창의 '열린 시각' 은 마지막 활동 시각 → 오래 쉬다 처음 보이면 첫 회차에 바로 교체될 수 있었음.
+    문구 오탐일 수도 있으므로 알리기만 하고 버튼 없는 교체는 하지 않음."""
+    conn, ch = env["conn"], env["ch"]
+    dispatcher(conn)
+    env["screen"]["text"] = "Bash(rm x)\nDo you want to proceed?\n❯ 1. Yes"
+    assert run(env, T0 + 120 * MIN) == "alert" and "터미널 화면" in ch.sent[0]
+    assert "자동 교체 안 함" in ch.sent[0] and env["spawned"] == []
+    assert run(env, T0 + 300 * MIN) in ("wait", "alert") and env["spawned"] == [] and role_sid(conn) == "disp"
+
+
+def test_screen_not_yet_refreshed_after_auto_deny_does_not_replace(env, monkeypatch):
+    """자동 거부(Esc) 직후 화면이 아직 확인 창 문구를 보여도 같은 회차에 교체하지 않음."""
+    from stoner import remote
+    conn = env["conn"]
+    monkeypatch.setattr(remote, "_deny_on_screen", lambda c, row: True)
+    dispatcher(conn)
+    risky_ask(conn, "disp", T0)
+    env["screen"]["text"] = "Bash(gh api repos/x)\nDo you want to proceed?\n❯ 1. Yes"
+    assert failover.auto_deny(conn, env["ch"], T0 + 11 * MIN, log=lambda *_: None)
+    assert run(env, T0 + 11 * MIN) == "alert" and env["spawned"] == [] and role_sid(conn) == "disp"
+
+
 # ---------- 교체 안전장치 ----------
 
 def test_cooldown_blocks_second_replacement(env, auto):

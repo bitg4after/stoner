@@ -3,7 +3,8 @@
 이상 신호 (하나라도 있으면 '디스패처 이상'):
   (a) 확인 창: 디스패처 세션의 권한 확인·선택 창이 dialog_sec 넘게 열려 있음
       (hook 기록 remote_ask 이후 hook 활동이 없음, 또는 cmux 화면에 확인 창 문구)
-      확인 창 멈춤은 dialog_replace_sec 넘게 그대로면 버튼 없이 바로 교체 (자동 거부가 먼저 돌고, 그것도 안 되면 교체)
+      확인 창 멈춤은 dialog_replace_sec 넘게 그대로면 버튼 없이 바로 교체 (자동 거부가 먼저 돌고, 그것도 안 되면 교체).
+      버튼 없는 교체는 hook 기록으로 확인한 창만 — 화면 문구로만 잡은 창은 알리기만 함
   (b) 프로세스: 사용자 채널 요청이 밀렸는데 디스패처 역할이 없거나 그 세션 프로세스가 없음
   (c) 무응답: 사용자 채널(external) 요청이 alert_sec 넘게 확인(ack)·상태 변경·답장 없음
 이상을 처음 보면 채널로 바로 알림(이유 포함), 같은 사건은 realert_sec 마다 다시 알림.
@@ -233,7 +234,7 @@ class Diagnosis:
     spawned_at: float | None = None
     warning: str | None = None  # 새 디스패처를 띄울 때 경고 (원칙 파일 없음 등, replace 가 채움)
     idle: bool = False          # 이유가 '응답 없음' (살아 있고 확인 창도 아닌데 처리 표시 없음)
-    dialog_since: float | None = None  # 이유가 확인 창이면 그 창이 열린 시각
+    dialog_since: float | None = None  # 이유가 hook 기록(remote_ask)으로 확인한 확인 창이면 그 창이 열린 시각 (화면 문구만이면 None)
     last_seen_at: float = 0.0
     launch_report: str | None = None
 
@@ -260,19 +261,21 @@ def pending_external(conn: sqlite3.Connection, sid: str | None, now: float, *,
         "ORDER BY m.created_at", (now, now - watchdog.WINDOW, ingress.ROLE, sid or "")).fetchall()
 
 
-def open_dialog(conn: sqlite3.Connection, s: watchdog.Session, now: float) -> tuple[float, str] | None:
-    """(열린 시각, 무엇) 또는 None. hook 기록: 마지막 확인 창 기록 뒤 hook 활동이 없으면 아직 열려 있음
-    (허용하면 도구가 돌아 PostToolUse 가, 거부하면 다음 동작이 기록됨). 기록이 없으면 cmux 화면 문구로."""
+def open_dialog(conn: sqlite3.Connection, s: watchdog.Session, now: float) -> tuple[float, str, bool] | None:
+    """(열린 시각, 무엇, 기록으로 확인했는지) 또는 None. hook 기록: 마지막 확인 창 기록 뒤 hook 활동이 없으면 아직 열려 있음
+    (허용하면 도구가 돌아 PostToolUse 가, 거부하면 다음 동작이 기록됨). 기록이 없으면 cmux 화면 문구로.
+    화면 경로의 '열린 시각' 은 마지막 활동 시각일 뿐 창이 뜬 시각이 아님 (오래 쉬다 처음 보인 창·문구 오탐·Esc 직후
+    갱신 전 화면일 수 있음) → 버튼 없는 교체(dialog_replace_sec)의 근거로 쓰지 않음 (세 번째 값 False)."""
     row = conn.execute(
         f"SELECT COALESCE(origin_at, created_at), tool_name, kind FROM remote_ask WHERE session_id = ? AND kind != 'question' "
         f"AND {OPEN_ASK_SQL} AND created_at > ? ORDER BY created_at DESC LIMIT 1",
         (s.session_id, now - watchdog.WINDOW)).fetchone()
     if row and s.last_seen_at <= row[0]:
-        return row[0], row[1] or t("확인 창")
+        return row[0], row[1] or t("확인 창"), True
     surface = watchdog.locate_surface(s)
     scr = watchdog.screen(surface) if surface else None
     if scr and any(m in scr for m in DIALOG_MARKS):
-        return s.last_seen_at, t("터미널 화면")
+        return s.last_seen_at, t("터미널 화면"), False
     return None
 
 
@@ -310,7 +313,7 @@ def diagnose(conn: sqlite3.Connection, now: float, live=None) -> Diagnosis | Non
     reasons, idle, dialog_since = [], False, None
     if s and alive and (d := open_dialog(conn, s, now)) and now - d[0] >= setting(conn, "failover_dialog_sec"):
         reasons.append(t("확인 창 대기 {ago}째 ({what})", ago=watchdog._ago(now - d[0]), what=d[1]))
-        dialog_since = d[0]
+        dialog_since = d[0] if d[2] else None  # 버튼 없는 교체는 기록으로 확인한 창만 (open_dialog)
     if late:
         if not role:
             reasons.append(t("디스패처 세션 없음"))
