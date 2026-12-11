@@ -213,7 +213,9 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 [data-view="messages"] tr:not(.inline-detail) > :nth-child(4) { width: 7.5rem; }
 [data-view="messages"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 .results[data-view="messages"]:has(> aside:not([hidden])) tr:not(.inline-detail) > :nth-child(1) { display: none; }
-:is([data-view="events"], [data-view="memos"]) tr:not(.inline-detail) > :last-child { width: 9rem; }
+[data-view="memos"] tr:not(.inline-detail) > :last-child { width: 9rem; }
+[data-view="events"] tr:not(.inline-detail) > :nth-child(4) { width: 11rem; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-view="events"] tr:not(.inline-detail) > :last-child { width: 6rem; white-space: nowrap; }
 @media (max-width: 70rem) {
   .results:has(> aside:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
   aside { grid-row: 1; }
@@ -231,7 +233,8 @@ dd { margin: .15rem 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   [data-view="sessions"] tr:not(.inline-detail) > :is(:nth-child(1), :nth-child(2), :nth-child(4)),
   [data-view="tasks"] tr:not(.inline-detail) > :is(:nth-child(2), :nth-child(4)),
   [data-view="work"] tr:not(.inline-detail) > :is(:nth-child(4), :nth-child(6), :nth-child(7)),
-  :is([data-view="events"], [data-view="memos"]) tr:not(.inline-detail) > :nth-child(3),
+  [data-view="memos"] tr:not(.inline-detail) > :nth-child(3),
+  [data-view="events"] tr:not(.inline-detail) > :is(:nth-child(3), :nth-child(4)),
   [data-view="messages"] tr:not(.inline-detail) > :is(:nth-child(1), :nth-child(3)) { display: none; }
   .results:has(.inline-detail) { grid-template-columns: minmax(0, 1fr); }
   [data-view="tasks"] tr:not(.inline-detail) > :nth-child(1) { width: 6.2rem; }

@@ -204,7 +204,8 @@ _EN = {
         "adds only the missing ones, also when stoner is already registered",
     "묻지 않고 승인 설정을 건너뜀": "skip the approval setting without asking",
     "메시지 보내기 (stoner message v1)": "send a message (stoner message v1)",
-    "해당 메시지를 보낸 세션에 답장": "reply to the session that sent this message",
+    "해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)":
+        "reply to the session that sent this message (for your own message, to its recipient)",
     "기본: 현재 세션 ID, 없으면 user": "default: current session ID, else user",
     "받은 메시지 목록": "list received messages",
     "모든 메시지": "all messages",
@@ -801,7 +802,10 @@ def cmd_send(args: argparse.Namespace) -> None:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
         if not orig:
             raise failed(t("메시지 {id} 없음", id=args.reply))
-        target = mailbox.reply_target(conn, args.reply)
+        try:
+            target = mailbox.reply_target(conn, args.reply, sender)
+        except ValueError as e:  # 자기 메시지인데 받는 곳도 자기 자신 (#233)
+            raise failed(str(e))
         if not target:
             raise failed(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
         kind, (to_type, to_value, orig_ticket) = "reply", target
@@ -1758,7 +1762,7 @@ def _main() -> None:
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
-    send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
+    send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)"))  # external:<채널> 이면 그 채널로
     send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))
     send.add_argument("--priority", choices=["normal", "wake"], default="normal")
     send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))

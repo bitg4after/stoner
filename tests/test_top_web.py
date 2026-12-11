@@ -515,6 +515,33 @@ def test_event_links_to_historical_task_session_and_work(browser_api, seeded):
         assert json.loads(raw)["id"] == ref
 
 
+def test_event_rows_say_what_changed_without_free_text(browser_api, seeded):
+    conn, task_id = seeded
+    now = time.time()
+    rows = [
+        (now - 50, "operation_request", "operation #op1 approved PRIVATE_WHY", {"id": "op1"}, "listen"),
+        (now - 40, "user_run", "run #r9 failed: /PRIVATE/path.sh", {"id": "r9", "task_id": task_id}, "listen"),
+        (now - 30, "web_approval", "웹에서 권한 허용: Bash PRIVATE_COMMAND", {"answer": "y"}, "web"),
+        (now - 20, "pr_merged", "PR #12 → main OPEN → MERGED", {"url": "https://github.com/o/r/pull/12"}, "sync"),
+        (now - 10, "custom_kind", "PRIVATE_NOTE", {}, "listen"),
+    ]
+    with conn:
+        for ts, kind, summary, payload, source in rows:
+            conn.execute("INSERT INTO event_log(ts,kind,summary,payload,source) VALUES(?,?,?,?,?)",
+                         (ts, kind, summary, json.dumps(payload), source))
+    status, _, raw = browser_api("/api/events")
+    assert status == 200 and b"PRIVATE" not in raw
+    data = json.loads(raw)
+    assert data["columns"] == ["Class", "What changed", "Work", "Related", "Time"]
+    assert [row["cells"][1] for row in data["rows"][1:6]] == [
+        "custom kind", "PR #12 → main OPEN → MERGED", "Permission allowed on the web", "Run request #r9 · Failed",
+        "Operation request #op1 · approved",
+    ]
+    run = data["rows"][4]
+    assert run["cells"][3] == f"#{task_id} Visible task" and run["cells"][4] == "just now"
+    assert {"Exact time", "Source", "Raw kind"} <= set(dict(run["facts"]))
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_recipient_picker_gets_full_live_session_title(browser_api, seeded, monkeypatch):
     conn, _ = seeded

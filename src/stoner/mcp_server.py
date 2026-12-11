@@ -164,7 +164,8 @@ def call(name: str, args: dict) -> str:
             lineage = mailbox._ancestors(os.getpid()) if reassign else None
             verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
-                target = mailbox.reply_target(conn, args["reply_to"])  # 원 발신자가 external:<채널> 이면 그 채널로
+                # 원 발신자가 external:<채널> 이면 그 채널로, 자기 자신이면 원 메시지의 받는 곳으로 (#233)
+                target = mailbox.reply_target(conn, args["reply_to"], sender)
                 if not target:
                     raise ValueError(t("mcp.reply_denied", id=args["reply_to"]))
                 kind, (to_type, to_value, orig_ticket) = "reply", target

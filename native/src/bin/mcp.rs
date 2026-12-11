@@ -847,7 +847,8 @@ fn respond(server: &Server, line: &str) -> Option<String> {
     let is_call = serde_json::from_str::<Value>(line)
         .ok()
         .is_some_and(|r| r.get("method").and_then(Value::as_str) == Some("tools/call"));
-    match server.stale_notice().filter(|_| is_call) {
+    // 도구 호출일 때만 판정 (그 밖의 요청마다 파일·DB 를 보지 않게)
+    match is_call.then(|| server.stale_notice()).flatten() {
         Some(notice) => Some(with_notice(&resp, &notice)),
         None => Some(resp),
     }
