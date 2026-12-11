@@ -188,7 +188,7 @@ _EN = {
     "g 티켓 열기": "g open ticket", "c URL 복사": "c copy URL", "Enter 보내기": "Enter send",
     "↑↓ 탭 선택": "↑↓ pick tab", "→/Enter 목록으로": "→/Enter to list", "r 갱신": "r refresh", "s sync": "s sync",
     "← 탭으로": "← tabs", "↑↓ PgUp/PgDn 선택": "↑↓ PgUp/PgDn select", "→/Enter 상세": "→/Enter details",
-    "g 이동/열기": "g focus/open", "c 복사": "c copy", "→/Enter 바꾸기": "→/Enter change",
+    "g 이동/열기": "g focus/open", "c 복사": "c copy", "C 정리(AI)": "C cleanup (AI)", "→/Enter 바꾸기": "→/Enter change",
     "Shift+Enter 줄바꿈": "Shift+Enter newline", "⌥⌫ 단어": "⌥⌫ word",
     "⌘⌫ 줄 삭제": "⌘⌫ line", "Tab 방식 전환(stoner 메시지 ↔ 직접 입력)": "Tab switch (stoner message ↔ direct input)",
     "Esc 취소": "Esc cancel", "에이전트 작업 현황": "agent work status", "세션": "sessions",
@@ -1364,6 +1364,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
     orca: 세션 ID → Orca 터미널 handle 표시용.
     cols: 본문 칸 폭 — 있으면 메모 본문의 긴 줄을 그 폭에 맞게 접음 (없으면 줄 그대로)."""
     root = root.rstrip("/") + "/"
+    if kind == "clean":  # C: 정리(AI) — stoner clean --ai 미리보기·고른 것 적용 (top_clean)
+        from stoner import top_clean
+        return top_clean.t("정리(AI)"), top_clean.tui_lines(now)
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
     if kind in ("session", "open_session"):
@@ -2440,6 +2443,10 @@ class App:
                 return True
             last = max(0, len(self.detail[1]) - 1)
             line = self.detail_line()
+            if self.detail[2] == "clean":
+                from stoner import top_clean
+                if top_clean.tui_key(self, key, line):
+                    return True
             if key in (curses.KEY_DOWN, ord("j")):
                 self.dcursor = min(last, self.dcursor + 1)
             elif key in (curses.KEY_UP, ord("k")):
@@ -2551,6 +2558,12 @@ class App:
             self.go()
         elif key == ord("c"):
             self.copy_target()
+        elif key == ord("C"):  # 정리(AI): 처음이면 미리보기를 백그라운드로 시작
+            from stoner import top_clean
+            self.clean_confirm = False
+            if not top_clean.status():
+                top_clean.start(self.root)
+            self.open_detail("clean", "")
         elif key == ord("x") and self.selected() and self.selected().kind == "memo":
             self.toggle_memo(self.selected().ref)
         elif key == ord("e") and self.selected() and self.selected().kind == "memo":
@@ -2757,7 +2770,7 @@ class App:
             action = t("Enter 열기") if item.ref.startswith("page:") or item.ref == "prod_redetect" else t("Enter 편집")
             return [back, t("↑↓ 이동"), action, t("q 종료")]
         return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ PgUp/PgDn 선택"), t("Home/End 처음/끝"), t("→/Enter 상세"), t("g 이동/열기"),
-                t("c 복사"), t("p 팔레트"), t("r 갱신"), t("s sync"), t("q 종료")]
+                t("c 복사"), t("p 팔레트"), t("C 정리(AI)"), t("r 갱신"), t("s sync"), t("q 종료")]
 
     def face(self) -> str:
         return mascot(time.time(), bool(self.syncing and self.syncing.poll() is None), self.pending, self.happy_until)

@@ -1,0 +1,15 @@
+/* 정리(AI) 창 (clean.js) */
+#clean-open { margin-inline-start: auto; }
+#clean-dialog { width: min(60rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); }
+#clean-dialog h3 { margin: 1rem 0 .4rem; font-size: 1rem; }
+#clean-dialog ul { list-style: none; margin: 0; padding: 0; }
+#clean-dialog li { padding: .3rem 0; border-bottom: 1px solid var(--line); }
+#clean-dialog label { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; }
+#clean-status { color: var(--muted); }
+.clean-info { color: var(--muted); }
+.clean-label { font-weight: 600; min-width: 8rem; }
+.clean-title { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.clean-where, .clean-resume { font-family: ui-monospace, monospace; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
+.clean-reason { flex-basis: 100%; padding-inline-start: 1.6rem; color: var(--muted); }
+.clean-resume { display: block; padding-inline-start: 1.6rem; }
+.clean-danger { outline: 2px solid var(--accent); }

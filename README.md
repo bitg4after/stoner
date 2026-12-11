@@ -125,7 +125,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | Keep it open on screen | `stoner top` — tasks (request board, opens first), sessions, work, events, messages, memos and settings tabs |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
-| Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions) |
+| Clean up finished worktrees | `stoner clean` (preview) → `stoner clean --apply` (`--ai` adds AI opinions and also closes open agent tabs it judges safe to close) |
 | Leave or list memos | `stoner memo --title "Post-deploy checks" "Check lag in the dashboard"` / `stoner memo` / `stoner memo --show <ID>` (full title and body. The first line serves as the title when omitted. `--edit <ID>` also accepts `--title`) (`--kind pending\|done\|approved`, `--by-kind` to group; approved needs `--source <user channel message ID, under 24h old> --until <at most 14 days>`; open approved/pending memos keep `stoner clean` from auto-removing that worktree) |
 | Find a past conversation | `stoner search login refactor` (session titles + what you typed + agent replies, with the command to reopen it) |
 | Message or hand work to another session | `stoner send "please review" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
@@ -159,6 +159,8 @@ The web view shows tasks, sessions, work, events, messages, memos and settings. 
 The default web mode lets you change task status, create or edit task tags, write titled memos, send messages to sessions, and change settings. The web Settings tab and the TUI's Settings → Stoner configuration show `fast_read`, `guard_evaluator`, `guard_exceptions`, and `attach_dirs`. In the TUI, enter the terminal's numeric challenge to apply a setting that requires approval. After saving that setting on the web, use the displayed `stoner config approve` command in a terminal to complete approval. Use `stoner top --read-only` to disable those actions.
 
 Publish a local weekly HTML report from the Report tab in either web mode. Include a summary if needed, keep using the dashboard while the report generates, and open earlier reports from the weekly history.
+
+Cleanup (AI): the **Cleanup (AI)** button in the web header (write mode) or `C` in the TUI runs the `stoner clean --ai` preview in the background (needs a summarizer). When it finishes, each worktree and open tab shows confirmed / AI: safe to remove / safe to close / keep / check yourself / protected with the reason, and only items `--apply` would remove or close can be selected. The selected items are applied after a confirm step (web: press twice, TUI: `a` then `y`), and the same protection rules are re-checked against a fresh snapshot and screen right before each one. TUI keys: `R` re-judge, `x` select, `X` all suggested, `a` apply.
 
 The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local. Run `stoner top --web-stop` to stop the dashboards for the current database.
 
