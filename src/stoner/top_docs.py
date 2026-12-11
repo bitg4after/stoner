@@ -13,9 +13,10 @@ DOCS = (
     ("docs/architecture", "구조"),
     ("docs/agentnet", "AgentNet"),
     ("docs/agentnet-architecture", "AgentNet 구조"),
+    ("CHANGELOG", "변경 기록"),
 )
 t = i18n.translator({"둘러보기": "Tour", "설치": "Install", "채널": "Channels", "보안": "Security", "구조": "Architecture",
-                     "AgentNet 구조": "AgentNet architecture", "(머리말)": "(intro)"})
+                     "AgentNet 구조": "AgentNet architecture", "변경 기록": "Changelog", "(머리말)": "(intro)"})
 
 
 def path(base: str) -> Path | None:

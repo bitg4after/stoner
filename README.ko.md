@@ -17,7 +17,7 @@ brew install bitg4after/tap/stoner
 stoner setup
 ```
 
-이미 Git checkout으로 설치한 경우, 터미널에서 `stoner update`로 Homebrew 전환. Homebrew로 설치한 뒤에도 같은 명령으로 업그레이드.
+이미 Git checkout으로 설치한 경우, 터미널에서 `stoner update`로 Homebrew 전환. Homebrew로 설치한 뒤에도 같은 명령으로 업그레이드. 업그레이드 뒤 터미널에서 처음 `stoner status`·`doctor`·`who`·`report`를 실행하면 이전 버전 다음부터 바뀐 점을 한 번 보여 줌. 언제든 `stoner changelog [버전]`·`stoner changelog --since <버전>`으로 확인.
 
 Linux나 Git checkout 설치: [다른 설치 방법](#다른-설치-방법).
 
