@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, i18n, incident, lanes, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
+from stoner import classify, digest, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -19,6 +19,8 @@ t = i18n.translator({
     "제목": "Title", "채널 메모": "Channel memo", "작업 배정": "Assignment", "회신": "Reply",
     "시스템 알림": "System notification", "사용자 메시지": "User message", "세션 메시지": "Session message",
     "Slack 메시지": "Slack message", "Google 문서": "Google document",
+    "단계": "Stage", "보낸 시각": "Sent at", "흐름": "Flow", "배정됨": "Assigned", "수락": "Accepted", "진행": "Working",
+    "거절": "Declined", "실패": "Failed", "회신 {n}": "replies {n}",
     "맡은 일": "Assigned task", "지금": "Now", "버전": "Version", "환경": "Env", "외 {n}건": "+{n} more",
     "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
@@ -617,11 +619,93 @@ def linked_row(conn, view, ref, now, writable):
     return None
 
 
+HANDOFF_STAGES = {"submitted": "배정됨", "accepted": "수락", "working": "진행", "completed": "완료",
+                  "failed": "실패", "declined": "거절"}
+THREAD_MAX = 30
+_MESSAGE_FIELDS = "id, kind, state, sender, to_type, to_value, subject, created_at"
+
+
+def _message_label(kind, sender, audience):
+    label = {"handoff": "작업 배정", "reply": "회신"}.get(kind)
+    return label or ("시스템 알림" if sender == "stoner" else "사용자 메시지" if audience == "user" else "세션 메시지")
+
+
+def _thread_path(conn, mid):
+    """mid and its ancestors up to the root, following reply_to and '#id' refs (never bodies: the web connection
+    cannot read them). Returns [mid, parent, ..., root]."""
+    path = [mid]
+    for _ in range(lineage.MAX_DEPTH):
+        row = conn.execute("SELECT reply_to, refs FROM message WHERE id = ?", (path[-1],)).fetchone()
+        if not row:
+            break
+        up = next((candidate for candidate in (row[0], *lineage._ids(row[1])) if candidate and candidate not in path
+                   and conn.execute("SELECT 1 FROM message WHERE id = ?", (candidate,)).fetchone()), None)
+        if not up:
+            break
+        path.append(up)
+    return path
+
+
+def _thread(conn, root):
+    """Request → assignment → replies under one root, breadth first with depth. Follows reply_to and '#id' refs at
+    every level; refs only within the lineage window after the root (one scan per thread)."""
+    base = conn.execute("SELECT created_at FROM message WHERE id = ?", (root,)).fetchone()
+    if not base:
+        return []
+    referrers = {}
+    for cid, raw, reply_to in conn.execute(
+        "SELECT id, refs, reply_to FROM message WHERE created_at BETWEEN ? AND ? AND instr(refs, '\"#') > 0 "
+        "ORDER BY created_at, id", (base[0], base[0] + lineage.WINDOW),
+    ):
+        for ref in dict.fromkeys(lineage._ids(raw)):
+            if ref != reply_to:
+                referrers.setdefault(ref, []).append(cid)
+    order, seen, queue = [(root, 0)], {root}, [(root, 0)]
+    while queue and len(order) < THREAD_MAX:
+        mid, depth = queue.pop(0)
+        replies = [cid for (cid,) in conn.execute(
+            "SELECT id FROM message WHERE reply_to = ? AND id != ? ORDER BY created_at, id", (mid, mid))]
+        for cid in replies + referrers.get(mid, []):
+            if cid not in seen and len(order) < THREAD_MAX:
+                seen.add(cid)
+                order.append((cid, depth + 1))
+                queue.append((cid, depth + 1))
+    return order
+
+
+def _with_path(order, path):
+    """Make sure the message itself (and the ancestors leading to it) is in its flow, even past the size or time limit."""
+    ids = [mid for mid, _ in order]
+    if path[0] in ids:
+        return order
+    order = list(order)
+    for ancestor in path[1:]:
+        if ancestor in ids:
+            at, depth = ids.index(ancestor), order[ids.index(ancestor)][1]
+            break
+    else:
+        at, depth = 0, 0
+    missing = path[:path.index(ancestor)] if ancestor in ids else path[:-1]
+    insert = [(mid, depth + i + 1) for i, mid in enumerate(reversed(missing))]
+    return order[:at + 1] + insert + order[at + 1:]
+
+
+def _thread_rows(conn, order):
+    marks = ", ".join("?" for _ in order)
+    info = {row[0]: row for row in conn.execute(f"SELECT {_MESSAGE_FIELDS} FROM message WHERE id IN ({marks})",
+                                                [mid for mid, _ in order])}
+    return [(info[mid], depth) for mid, depth in order if mid in info]
+
+
+def _stage(kind, state):
+    return t(HANDOFF_STAGES.get(state, state)) if kind == "handoff" else ""
+
+
 def _messages(conn, now, _root):
     names = top.party_names(conn)
-    rows = []
-    for mid, ts, kind, sender, to_type, target, subject, expires, delivered, acked, sent, topic, key in conn.execute(
-        "SELECT m.id, m.created_at, m.kind, m.sender, m.to_type, m.to_value, m.subject, m.expires_at, "
+    rows, threads = [], {}
+    for mid, ts, kind, state, sender, to_type, target, subject, expires, delivered, acked, sent, topic, key in conn.execute(
+        "SELECT m.id, m.created_at, m.kind, m.state, m.sender, m.to_type, m.to_value, m.subject, m.expires_at, "
         "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id), "
         "(SELECT COUNT(*) FROM delivery d WHERE d.message_id = m.id AND d.acked_at IS NOT NULL), "
         "(SELECT o.status FROM outbound o WHERE o.message_id = m.id), parent.subject, "
@@ -631,15 +715,28 @@ def _messages(conn, now, _root):
         status, tone = top.message_status(now, expires, delivered, acked, sent)
         audience = top.message_audience(sender, to_type)
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
-        label = {"handoff": "작업 배정", "reply": "회신"}.get(kind)
-        if not label:
-            label = "시스템 알림" if sender == "stoner" else "사용자 메시지" if audience == "user" else "세션 메시지"
+        label = _message_label(kind, sender, audience)
         title = (subject or "").strip() or " · ".join(filter(None, (t(label), (topic or "").strip() or key)))
-        row = _row(mid, [status, title, route, kind, _when(ts)], tone=tone, filters=(status,),
-                   facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}")],
+        path = _thread_path(conn, mid)
+        if path[-1] not in threads:
+            threads[path[-1]] = _thread(conn, path[-1])
+        thread = _thread_rows(conn, _with_path(threads[path[-1]], path))
+        (replies,) = conn.execute("SELECT COUNT(*) FROM message WHERE reply_to = ? AND kind = 'reply'", (mid,)).fetchone()
+        stage = " · ".join(filter(None, (_stage(kind, state) or t(label), t("회신 {n}", n=replies) if replies else "")))
+        row = _row(mid, [status, title, route, stage, report.ago(ts, now)], tone=tone, filters=(status,),
+                   facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}"), (t("보낸 시각"), _when(ts))],
                    links=[("sessions", target, top.party(target, names, to_type))] if to_type == "session" else [])
+        row["reply"] = kind == "reply"
+        if len(thread) > 1:
+            row["thread"] = [
+                [_text(cid), depth, _when(cts),
+                 _text(" · ".join(filter(None, (t(_message_label(ckind, csender, top.message_audience(csender, ctype))),
+                                                 _stage(ckind, cstate))))),
+                 _text(f"{top.party(csender, names)} → {top.party(ctarget, names, ctype)}"), _text((csubject or "").strip())]
+                for (cid, ckind, cstate, csender, ctype, ctarget, csubject, cts), depth in thread
+            ]
         rows.append({**row, "audience": audience})
-    return [top.t("전달"), top.t("제목"), top.t("보낸 쪽 → 받는 쪽"), t("종류"), t("시각")], rows
+    return [top.t("전달"), top.t("제목"), top.t("보낸 쪽 → 받는 쪽"), t("단계"), t("시각")], rows
 
 
 def _memos(conn, now, root, *, writable=False):
