@@ -618,13 +618,15 @@ def _settings(conn, lang, palette, writable):
     def config_row(key, section):
         shown, editable = top_config.shown(conn, key)
         description = top_config.describe(key)
-        if not editable:  # 못 바꾸는 이유와 바꾸는 방법을 그 자리에
-            return _row(key, [key, shown, f"{description} · 🔒 {top_config.read_only_reason(key)} · "
-                                          f"{top_config.read_only_note(key)}"]) | {"section": section}
-        _, choices, _ = top_config.SETTINGS[key]
+        if not editable:  # 못 바꾸는 이유와 바꾸는 방법을 그 자리에 (화면은 lock 을 작은 보조 글로)
+            lock = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
+            return _row(key, [key, shown, f"{description} · {lock}"]) | {
+                "section": section, "lock": _text(lock), "changed": bool(store.get_setting(conn, key, ""))}
+        default, choices, _ = top_config.SETTINGS[key]
         raw, value = top_config.current(conn, key)
         note = top_config.approval_note(conn, key, value, raw)
-        row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {"section": section}
+        row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {
+            "section": section, "changed": raw != default}
         if writable:
             row["edit"] = {"key": key, "version": top_config.version(raw), "value": value or "",
                            "options": [(option, option) for option in choices], "limit": top_config.TEXT_LIMIT,

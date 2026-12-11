@@ -10,7 +10,8 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
-    sectionCount: (total, editable) => ` ${total}개 · 여기서 고칠 수 있음 ${editable}`, docCount: total => ` 문서 ${total}개`,
+    docCount: total => `문서 ${total}개`, itemCount: total => `${total}개`, changedCount: n => `바꾼 값 ${n}`,
+    expandAll: "모두 펼치기", collapseAll: "모두 접기",
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
@@ -64,7 +65,8 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
-    sectionCount: (total, editable) => ` ${total} · ${editable} editable here`, docCount: total => ` ${total} documents`,
+    docCount: total => `${total} documents`, itemCount: total => `${total}`, changedCount: n => `${n} changed`,
+    expandAll: "Expand all", collapseAll: "Collapse all",
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
@@ -122,7 +124,7 @@ const ui = Object.fromEntries(["views", "status", "updated", "heading", "control
   "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
-  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
+  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "toggle-sections"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -233,6 +235,7 @@ function visibleRows(state) {
 
 function chooseRow(id) {
   states[active].selected = id;
+  if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
   for (const row of ui.rows.children) {
     if (!row.dataset.id) continue;
     row.dataset.selected = row.dataset.id === id;
@@ -354,6 +357,10 @@ function renderRows(state, preserveSelect = true) {
           note.className = "task-status-note";
           td.append(note);
         }
+      } else if (active === "settings" && index === 2 && row.lock) {  // 설명 + 🔒 이유는 작은 보조 글
+        const lock = node("small", row.lock);
+        lock.className = "setting-lock";
+        td.append(node("span", text.split(" · 🔒 ")[0]), lock);
       } else if (active === "settings" && index === 1 && writable && row.edit) {
         td.append(settingControl(row));
       } else if (active !== "settings" && index === keyColumn[active]) {
@@ -401,6 +408,7 @@ function renderRows(state, preserveSelect = true) {
     return tr;
   });
   ui.rows.replaceChildren(...(["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built));
+  renderSectionToggle();
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
@@ -410,7 +418,33 @@ function renderRows(state, preserveSelect = true) {
 }
 
 // 설정: 핵심 설정(section 없음)은 위에 늘 보이고, 나머지는 주제 머리줄을 눌러 펼침. 검색 중이면 모두 펼침
-const openSections = new Set();
+// 열린 섹션은 기억함 (다시 열어도 그대로). 저장소를 못 쓰면 이 탭에서만
+const sectionsKey = "stoner-top-open-sections";
+const openSections = new Set((() => {
+  try {
+    return JSON.parse(localStorage.getItem(sectionsKey) || "[]");
+  } catch {
+    return [];
+  }
+})());
+let openedSection = null;  // 방금 연 섹션: 그 행들만 나타나는 효과
+
+function saveSections() {
+  try {
+    localStorage.setItem(sectionsKey, JSON.stringify([...openSections]));
+  } catch {
+    // Storage may be disabled.
+  }
+}
+
+function toggleSection(state, section, open) {
+  if (open) openSections.add(section);
+  else openSections.delete(section);
+  openedSection = open ? section : null;
+  saveSections();
+  renderRows(state, false);
+  ui.rows.querySelector(`.section-head[data-section="${CSS.escape(section)}"]`)?.focus({preventScroll: true});
+}
 
 function settingSections(state, rows, built) {
   const searching = Boolean(state.search.trim());
@@ -427,24 +461,64 @@ function settingSections(state, rows, built) {
       const th = node("th");
       th.colSpan = row.cells.length;
       th.scope = "rowgroup";
-      const button = node("button", `${open ? "▾" : "▸"} ${section}`);
+      // 머리줄 전체가 버튼: 돌아가는 화살표 + 제목 + 개수 배지 (설정은 바뀐 값 수도)
+      const button = node("button");
       button.type = "button";
+      button.className = "section-head";
+      button.dataset.section = section;
       button.setAttribute("aria-expanded", String(open));
-      button.append(node("small", active === "docs" ? words().docCount(members.length)
-        : words().sectionCount(members.length, members.filter(item => item.edit).length)));
-      button.addEventListener("click", () => {
-        if (openSections.has(section)) openSections.delete(section);
-        else openSections.add(section);
-        renderRows(state, false);
-        [...ui.rows.querySelectorAll(".setting-section button")].find(el => el.textContent.includes(section))?.focus();
+      const chevron = node("span");
+      chevron.className = "chevron";
+      chevron.setAttribute("aria-hidden", "true");
+      const badges = node("span");
+      badges.className = "section-badges";
+      badges.append(node("span", active === "docs" ? words().docCount(members.length) : words().itemCount(members.length)));
+      const changed = members.filter(item => item.changed).length;
+      if (active === "settings" && changed) {
+        const badge = node("span", words().changedCount(changed));
+        badge.className = "changed";
+        badges.append(badge);
+      }
+      button.append(chevron, node("span", section), badges);
+      button.addEventListener("click", () => toggleSection(state, section, !open));
+      button.addEventListener("keydown", event => {  // ↑↓ 로 섹션 머리줄 사이 이동
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        const heads = [...ui.rows.querySelectorAll(".section-head")];
+        const next = heads[heads.indexOf(button) + (event.key === "ArrowDown" ? 1 : -1)];
+        if (next) {
+          event.preventDefault();
+          next.focus();
+        }
       });
       th.append(button);
       tr.append(th);
       out.push(tr);
     }
-    if (!section || open) out.push(built[index]);
+    if (!section || open) {
+      if (section && section === openedSection) built[index].classList.add("section-appear");
+      out.push(built[index]);
+    }
   });
+  openedSection = null;
   return out;
+}
+
+ui["toggle-sections"].addEventListener("click", () => {
+  const state = states[active];
+  const sections = [...new Set((state.data?.rows || []).map(row => row.section).filter(Boolean))];
+  const openAll = !sections.every(section => openSections.has(section));
+  sections.forEach(section => openAll ? openSections.add(section) : openSections.delete(section));
+  saveSections();
+  renderRows(state, false);
+  renderSectionToggle();
+});
+
+function renderSectionToggle() {
+  const toggle = ui["toggle-sections"];
+  const state = states[active];
+  const sections = [...new Set((state.data?.rows || []).map(row => row.section).filter(Boolean))];
+  toggle.hidden = !["settings", "docs"].includes(active) || !sections.length;
+  toggle.textContent = sections.every(section => openSections.has(section)) ? words().collapseAll : words().expandAll;
 }
 
 // 문서: 서버가 바꾼 HTML (글은 모두 escape, 링크는 문서 안·머리글·http(s) 만). 문서 안 링크는 그 문서로, 머리글 링크는 그 자리로
@@ -470,7 +544,8 @@ function docView(row) {
       renderDetail();
       requestAnimationFrame(() => {
         const anchor = link.dataset.anchor && document.getElementById(link.dataset.anchor);
-        (anchor || ui.detail).scrollIntoView({block: "start"});
+        if (anchor) anchor.scrollIntoView({block: "start"});
+        else ui.detail.scrollTop = 0;
       });
     } else {
       scroll();
@@ -689,6 +764,7 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
+  renderSectionToggle();
   ui.heading.textContent = words().views[views.indexOf(active)];
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = words().search;
