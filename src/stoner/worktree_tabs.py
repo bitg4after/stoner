@@ -34,6 +34,7 @@ class Tab(NamedTuple):
     title: str
     worktree: Path
     skip: str | None     # 닫지 않는 사유. None 이면 닫음
+    session: str | None = None  # 탭에서 도는 에이전트 세션 (알 때만)
 
 
 def _is_shell(name: str) -> bool:
@@ -47,7 +48,7 @@ def _under_any(cwd: str | None, paths: list[Path]) -> Path | None:
     return next((w for w in paths if classify.is_under(p, w)), None)
 
 
-def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], dict[str, int], set[str], set[str]]:
+def _sessions(paths: list[Path] | None) -> tuple[dict[str, Path], dict[int, str], dict[str, int], set[str], set[str]]:
     """(세션 → 마지막으로 작업한 worktree 가 paths 안이면 그 worktree, pid → 세션, 기록된 cmux surface → pid,
     답을 기다리는 세션, 끝나지 않은 세션).
     끝나지 않은 세션(SessionEnd 기록 없음)은 쉬고 있어도(dispatcher 등) 그 탭을 닫지 않음 — 상위 폴더에서 떠서
@@ -77,10 +78,14 @@ def _sessions(paths: list[Path]) -> tuple[dict[str, Path], dict[int, str], dict[
                 break
             seen.add(cur)
             cur = nxt.get(cur)
+    if paths is None:  # find_all: 세션 전부 (worktree 기록이 없으면 시작 폴더)
+        rows = [(sid, path or cwd, pid, surface) for sid, path, pid, surface, cwd in conn.execute(
+            "SELECT s.session_id, (SELECT w.worktree_path FROM session_worktree w WHERE w.session_id = s.session_id "
+            "ORDER BY w.worked_at DESC LIMIT 1), s.pid, s.cmux_surface, s.start_cwd FROM agent_session s")]
     conn.close()
     by_session, by_pid, by_surface = {}, {}, {}
     for sid, path, pid, surface in rows:
-        hit = _under_any(path, paths)
+        hit = Path(path or "/") if paths is None else _under_any(path, paths)
         if hit:
             by_session[sid] = hit
             if pid:
@@ -112,7 +117,7 @@ def _herdr_tabs(paths: list[Path], sessions: dict[str, Path], asking: set[str], 
         if not wt:
             continue
         title = p.get("terminal_title_stripped") or p.get("terminal_title") or ""
-        tabs.append(Tab("herdr", p["pane_id"], title, wt, _herdr_skip(p, sid, me, sessions, asking, live)))
+        tabs.append(Tab("herdr", p["pane_id"], title, wt, _herdr_skip(p, sid, me, sessions, asking, live), sid))
     return tabs
 
 
@@ -215,7 +220,7 @@ def _cmux_tabs(paths: list[Path], by_pid: dict[int, str], by_surface: dict[str, 
                     if not wt:
                         continue
                     tabs.append(Tab("cmux", s["id"], s.get("title") or "", wt,
-                                    _cmux_skip(s["id"], tty, procs, sid, me_tty, me_surface, asking, by_pid, live, exe)))
+                                    _cmux_skip(s["id"], tty, procs, sid, me_tty, me_surface, asking, by_pid, live, exe), sid))
     return tabs
 
 
@@ -294,7 +299,7 @@ def _orca_tabs(paths: list[Path], by_pid: dict[int, str], sessions: dict[str, Pa
                 skip = t("에이전트 작업 중")
             elif any(line.startswith("❯ ") and line[2:].strip() for line in screen.splitlines()):
                 skip = t("입력창에 보내지 않은 글")
-        tabs.append(Tab("orca", handle, x.get("title") or "", wt, skip))
+        tabs.append(Tab("orca", handle, x.get("title") or "", wt, skip, sid))
     return tabs
 
 
@@ -307,6 +312,14 @@ def find(paths: list[Path]) -> list[Tab]:
     sessions, by_pid, by_surface, asking, live = _sessions(paths)
     return (_herdr_tabs(paths, sessions, asking, live) + _cmux_tabs(paths, by_pid, by_surface, sessions, asking, live)
             + _orca_tabs(paths, by_pid, sessions, asking, live))
+
+
+def find_all() -> list[Tab]:
+    """에이전트 세션이 도는 열린 탭 전부 (stoner clean --ai). 세션이 없는 탭(사람용 셸·TUI)은 넣지 않음.
+    살아 있는 세션도 skip 하지 않음 — 닫을지는 tabjudge 가 보호 규칙·AI 판정으로 정함."""
+    sessions, by_pid, by_surface, asking, _ = _sessions(None)
+    return (_herdr_tabs([], sessions, asking, set()) + _cmux_tabs([], by_pid, by_surface, sessions, asking, set())
+            + _orca_tabs([], by_pid, sessions, asking, set()))
 
 
 def _cmux_close_args(exe: str, surface: str) -> list[str]:

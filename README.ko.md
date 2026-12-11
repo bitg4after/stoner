@@ -17,7 +17,7 @@ brew install bitg4after/tap/stoner
 stoner setup
 ```
 
-이미 Git checkout으로 설치한 경우, 터미널에서 `stoner update`로 Homebrew 전환. Homebrew로 설치한 뒤에도 같은 명령으로 업그레이드.
+이미 Git checkout으로 설치한 경우, 터미널에서 `stoner update`로 Homebrew 전환. Homebrew로 설치한 뒤에도 같은 명령으로 업그레이드. 업그레이드 뒤 터미널에서 처음 `stoner status`·`doctor`·`who`·`report`를 실행하면 이전 버전 다음부터 바뀐 점을 한 번 보여 줌. 언제든 `stoner changelog [버전]`·`stoner changelog --since <버전>`으로 확인.
 
 Linux나 Git checkout 설치: [다른 설치 방법](#다른-설치-방법).
 
@@ -126,8 +126,8 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | PR·Jira 상태 최신으로 맞추기 | `stoner sync` (주기 sync 를 켜 두면 10분마다 자동) |
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
 | Dispatcher 주기 점검 | `stoner check` · [알림과 하루 두 번 요약 설정](docs/guide/periodic-check.ko.md) |
-| 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지) |
-| 메모 남기기·보기 | `stoner memo --title "배포 후 점검" "대시보드에서 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체. 제목 생략 시 입력의 첫 줄 사용. `--edit <ID>`에도 `--title` 사용 가능) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
+| 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지, 열린 에이전트 탭도 판정해 '닫아도 됨'만 닫음) |
+| 메모 남기기·보기 | `stoner memo --title "배포 후 점검" "대시보드에서 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체. 새 메모는 `--title` 필수. `--edit <ID>`에도 `--title` 사용 가능, 생략하면 첫 줄이 제목) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
 | 지난 대화 세션 찾기 | `stoner search 로그인 리팩터링` (세션 제목 + 사용자가 쓴 말 + 에이전트 답변, 다시 여는 명령까지) |
 | 다른 세션에 메시지·작업 넘기기 | `stoner send "리뷰 부탁" --to ticket:ABC-123 [--kind handoff]` / `stoner inbox` |
 | 주간 handoff·승인·실행·깨우기 지표 보기 | `stoner health` / `stoner health --prev --format json` |
@@ -157,9 +157,11 @@ Slack으로 전달할 때 원 요청 스레드에 같은 순서의 `choices`를 
 
 웹에서 할 일·세션·작업·이벤트·메시지·메모·설정을 조회 가능. 검색과 필터는 현재 목록에 적용되며, 행의 제목을 선택하면 상세와 연결 항목을 확인할 수 있음. 브라우저에 탭이 보일 때만 DB 변경을 확인하고, 시간에 따라 바뀌는 상태는 주기적으로 다시 계산. 메시지는 제목과 전달 상태를 표시하며, 채널 원문·승인 메모 본문·설정 비밀값은 화면에서 제외.
 
-기본 웹 모드에서 할 일 상태 변경·태그 등록 및 편집, 제목이 있는 메모 작성·편집, 세션으로 메시지 전송, 설정 변경 가능. 웹의 설정 탭과 TUI의 설정 → Stoner 설정에서 `fast_read`, `guard_evaluator`, `guard_exceptions`, `attach_dirs`를 확인할 수 있음. 승인이 필요한 값을 TUI에서 저장하면 터미널에 표시된 숫자를 입력. 웹에서 저장한 경우 화면에 표시된 `stoner config approve` 명령을 터미널에서 실행해 승인. 변경과 메시지 전송을 막으려면 `stoner top --read-only` 사용.
+기본 웹 모드에서 할 일 상태 변경·태그 등록 및 편집, 제목이 있는 메모 작성·편집, 세션으로 메시지 전송, 설정 변경 가능. 웹의 설정 탭과 TUI의 설정 → Stoner 설정에서 `stoner config` 키 전체를 주제별(리포트·작업 세션·탭 정리·dispatcher·채널·원격 응답·권한 판정·진단)로 설명과 함께 볼 수 있음. 셸 명령·승인이 필요한 키·권한을 넓히는 키·비밀값은 화면에서 읽기만 되고, 바꾸려면 터미널에서 `stoner config set` 사용. 웹 설정 탭의 "JSON 편집"으로 고칠 수 있는 키를 한 번에 바꿀 수 있고, 하나라도 틀리면 아무것도 저장 안 함. 승인이 필요한 값을 TUI에서 저장하면 터미널에 표시된 숫자를 입력. 웹에서 저장한 경우 화면에 표시된 `stoner config approve` 명령을 터미널에서 실행해 승인. 변경과 메시지 전송을 막으려면 `stoner top --read-only` 사용. TUI의 설정 → 도구에서 `stoner listen` 다시 시작, `stoner doctor` 실행, AI 진단 가능. AI 진단은 doctor 결과와 listen·watchdog 로그 끝부분(비밀값 가림)을 `doctor_command`(기본 `claude -p --model sonnet`, 예: `codex exec -m gpt-6-luna`)에 보내고 답을 보여 줌. `doctor_command`를 정하면 터미널에서 `stoner config approve doctor_command`로 승인 필요. 문서 탭(TUI·웹)에서 이 README와 `docs/` 안내서를 표시 언어로 볼 수 있음.
 
 쓰기 모드와 읽기 전용 모드 모두 리포트 탭에서 주간 HTML 리포트를 로컬에 발행 가능. 요약 포함 여부를 선택할 수 있으며, 생성 중 다른 탭 사용 및 발행 이력에서 HTML 다시 열기 가능.
+
+정리(AI): 웹 머리줄의 **정리(AI)** 버튼(쓰기 모드)이나 TUI 의 `C` 로 `stoner clean --ai` 미리보기를 백그라운드로 돌림 (summarizer 필요). 판정이 끝나면 worktree·열린 탭마다 확정/AI: 지워도 됨/닫아도 됨/남김/직접 확인/보호와 이유를 보여 주고, 고를 수 있는 건 `--apply` 가 지우거나 닫는 항목뿐. 고른 것만 확인 단계(웹: 두 번 누름, TUI: `a` 뒤 `y`)를 거쳐 적용하고, 적용 직전에 새 스냅샷·화면으로 같은 보호 규칙을 다시 확인함. TUI 키: `R` 다시 판정, `x` 선택, `X` 추천 전부, `a` 적용.
 
 서버는 `127.0.0.1`에 연결을 열며 로컬 주소에 접근 토큰 포함. 주소는 내 컴퓨터에서만 사용. `stoner top --web-stop`으로 현재 DB의 대시보드 종료.
 

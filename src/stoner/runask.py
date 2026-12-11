@@ -236,6 +236,8 @@ def offer(conn, ch, row: dict, now: float, log=lambda *_: None) -> bool:
     head = [t("🔐 위험 권한 확인 · {name}", name=remote._name(conn, row["session_id"])),
             remote.t("도구: {tool}", tool=row["tool_name"]), t("위험 분류: {kind}", kind=remote.t(row["danger"])),
             *runsummary.lines(summary)]
+    if stuck := remote.dispatcher_stuck(conn, row["session_id"]):
+        head.insert(1, stuck)
     if row.get("screen_hash"):
         head.append(t("Codex 확인창 (dispatcher 가 올림) · 허용은 그 탭에서 '한 번 허용' 만"))
         if row.get("escalate_note"):

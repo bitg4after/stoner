@@ -24,6 +24,8 @@ _EN = {
     "❓ {name} 질문": "❓ {name} asks",
     "💬 {name} 입력 대기": "💬 {name} is waiting for input",
     "도구: {tool}": "Tool: {tool}",
+    "🛑 디스패처 확인 창 멈춤 — 답할 때까지 채널 요청이 처리되지 않음":
+        "🛑 The dispatcher is stuck at this prompt — channel requests wait until it is answered",
     "⚠️ 위험 작업({kind}) — 원격으로는 답할 수 없음 (내용 가림·버튼 없음). 컴퓨터에서 직접 확인해 주세요":
         "⚠️ Risky action ({kind}) — cannot be answered remotely (details hidden, no buttons). Please answer on the computer",
     "⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음":
@@ -758,6 +760,15 @@ def _name(conn, sid: str) -> str:
     return f"{row[0]} ({sid[:8]})" if row and row[0] else sid[:8]
 
 
+def dispatcher_stuck(conn, sid: str) -> str | None:
+    """그 세션이 지금 디스패처면 '디스패처가 확인 창에 멈춤' 한 줄 (디스패처 자신의 확인 창은 받을 세션이 없어 사용자가 알아야 함)."""
+    from stoner import ingress
+    role = ingress.get_role(conn)
+    if role and role.session_id == sid:
+        return t("🛑 디스패처 확인 창 멈춤 — 답할 때까지 채널 요청이 처리되지 않음")
+    return None
+
+
 def _surface(conn, sid: str, ask: dict | None = None) -> adapters.Term | None:
     """ask(remote_ask 행)를 주면 herdr pane 후보가 여럿일 때 그 질문·확인 창이 화면에 보이는 pane 으로 고름."""
     # 키를 넣을 터미널이라 기록된 cmux_surface(물려받은 값일 수 있음) 대신 프로세스 tty·herdr·Orca 로 찾음
@@ -821,6 +832,8 @@ def compose(conn, row: dict, threaded: bool = False, full_shown: bool = False) -
         return "\n".join([head, "", row["summary"], "", t("이 메시지에 답장하면 그 세션 입력창에 넣고 보냄")]), []
     head = t("🔐 {name} 권한 확인", name=name) if row["kind"] == "permission" else t("❓ {name} 질문", name=name)
     lines = [head]
+    if stuck := dispatcher_stuck(conn, row["session_id"]):
+        lines.append(stuck)
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
     is_away = bool(row.get("mode"))
