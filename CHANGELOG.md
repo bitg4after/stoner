@@ -13,7 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Changed
 
-- Report summaries, AI cleanup, and AI diagnosis now default to the dispatcher's CLI: Claude Sonnet or Codex Luna. Without a known dispatcher engine, Stoner looks for Claude first and then Codex. Setup and doctor show the available commands or how to configure them. Explicit commands still take precedence.
+- Report summaries, AI cleanup, and AI diagnosis now default to the dispatcher's CLI: Claude Sonnet or Codex Luna. The built-in Claude command disables built-in tools and ignores configured MCP servers. Without a known dispatcher engine, Stoner looks for Claude first and then Codex. Setup and doctor show the available commands or how to configure them. Explicit commands still take precedence.
 
 ## [0.2.6] - 2026-12-11
 

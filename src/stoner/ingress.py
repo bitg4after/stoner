@@ -1191,7 +1191,7 @@ def dispatcher_launch_profile(conn, sid: str | None) -> LaunchProfile:
 
 
 AI_COMMANDS = {
-    "claude": "claude -p --model sonnet",
+    "claude": 'claude -p --model sonnet --tools "" --strict-mcp-config',
     "codex": "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check",
 }
 

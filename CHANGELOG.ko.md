@@ -13,7 +13,7 @@
 
 ### 변경
 
-- 리포트 요약·AI 정리·AI 진단은 dispatcher 엔진에 따라 Claude Sonnet 또는 Codex Luna를 기본으로 사용함. dispatcher 엔진을 알 수 없으면 설치된 CLI를 Claude, Codex 순으로 찾음. setup·doctor에서 사용 가능한 명령이나 설정 방법을 표시함. 직접 지정한 명령이 우선함.
+- 리포트 요약·AI 정리·AI 진단은 dispatcher 엔진에 따라 Claude Sonnet 또는 Codex Luna를 기본으로 사용함. Claude 기본 명령은 내장 도구를 끄고 설정된 MCP 서버를 불러오지 않음. dispatcher 엔진을 알 수 없으면 설치된 CLI를 Claude, Codex 순으로 찾음. setup·doctor에서 사용 가능한 명령이나 설정 방법을 표시함. 직접 지정한 명령이 우선함.
 
 ## [0.2.6] - 2026-12-11
 

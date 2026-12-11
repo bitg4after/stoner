@@ -2125,7 +2125,7 @@ def test_tools_page_runs_doctor_and_ai(db, monkeypatch):
                 break
             time.sleep(0.01)
     assert "abc_credential_that_must_be_masked" not in top_tools.RESULTS["doctor"]
-    assert ran[0][0] == "claude -p --model sonnet" and top_tools.RESULTS["ai"] == "AI 답"
+    assert ran[0][0] == 'claude -p --model sonnet --tools "" --strict-mcp-config' and top_tools.RESULTS["ai"] == "AI 답"
     app.reload()
     press("ai")  # 결과 줄 → 상세
     assert app.detail[1] == ["AI 답"]

@@ -153,4 +153,4 @@ def test_clean_ai_runs_tab_judge_only_with_summarizer(tmp_path, monkeypatch):
     cli.cmd_gc(args)
     args.ai = False
     cli.cmd_gc(args)
-    assert calls == [(True, "claude -p --model sonnet"), (True, "claude -p")]
+    assert calls == [(True, 'claude -p --model sonnet --tools "" --strict-mcp-config'), (True, "claude -p")]

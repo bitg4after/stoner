@@ -1309,10 +1309,10 @@ def test_doctor_compact_cli_preserves_required_exit_status(monkeypatch, capsys, 
 
 
 @pytest.mark.parametrize(("agent", "launcher", "installed", "custom", "expected"), [
-    ("claude", "preset:cmux", {"claude", "codex"}, False, "claude -p --model sonnet"),
+    ("claude", "preset:cmux", {"claude", "codex"}, False, 'claude -p --model sonnet --tools "" --strict-mcp-config'),
     ("codex", "preset:tmux", {"claude", "codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
     (None, "/usr/local/bin/codex", {"claude", "codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
-    (None, "", {"claude", "codex"}, False, "claude -p --model sonnet"),
+    (None, "", {"claude", "codex"}, False, 'claude -p --model sonnet --tools "" --strict-mcp-config'),
     (None, "", {"codex"}, False, "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check"),
     ("codex", "preset:tmux", {"claude"}, False, ""),
     ("claude", "preset:cmux", {"codex"}, False, ""),
