@@ -41,7 +41,7 @@ REJECTED = [
     # 체인·치환·heredoc·변수
     "ls; rm -rf x", "ls && touch x", "ls | sh", "ls | xargs cat", "echo $(id)", "echo `id`", "cat <(id)",
     "cat <<EOF\nhi\nEOF", "python3 - <<'EOF'\nprint(1)\nEOF", "cat <<< hi", "ls &", "(ls)", "{ ls; }",
-    "echo $HOME", 'cat "$HOME/x"', "x=1; ls", "for f in a b; do cat $f; done",
+    "echo $HOME", 'cat "$HOME/x"', "PATH=/tmp; ls", "for f in a b; do cat $f; done",
     # 변수 지정·env 앞붙이기·다른 실행기
     "FOO=1 ls", "GIT_EXTERNAL_DIFF=x git diff", "env ls", "env -i ls", "exec ls", "command ls", "nohup ls",
     "sudo ls", "uv run stoner query 'SELECT 1'", "python3 -c 'print(1)'", "bash -c ls", "./ls", "/tmp/ls",

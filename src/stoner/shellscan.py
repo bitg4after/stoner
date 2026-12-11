@@ -51,6 +51,7 @@ class Word:
     vars: list = field(default_factory=list)  # 작은따옴표 밖의 $NAME·${...}
     glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
     assign: bool = False  # 따옴표 밖 NAME= 로 시작 (값은 따옴표여도 대입: LOG="$HOME/x" · A=(…))
+    bare: bool = False  # 큰따옴표 밖의 $NAME·$(…)·백틱 (bash 는 값을 낱말로 나누고 glob 으로 펼침, readonly.py)
 
 
 @dataclass
@@ -278,18 +279,21 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             j = _close(cmd, i + 2)
             subs.append(cmd[i + 2:j])
             cur().value += "$()"
+            word.bare = True
             i = j + 1
             continue
         if c == "`":
             j = _tick_end(cmd, i + 1)
             subs.append(cmd[i + 1:j])
             cur().value += "$()"
+            word.bare = True
             i = j + 1
             continue
         if c == "$" and (m := _VAR.match(cmd, i)):
             w = cur()
             w.vars.append(m.group())
             w.value += m.group()
+            w.bare = True
             i = m.end()
             continue
         w = cur()

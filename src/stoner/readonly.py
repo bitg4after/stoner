@@ -2,8 +2,13 @@
 
 허용 목록 방식: 아래에 적힌 명령·옵션 모양만 '읽기 전용' 으로 보고, 조금이라도 모르는 것이 섞이면 None (평소 흐름 —
 stoner 보호·Claude Code 권한 판정이 그대로 봄). 틀리면 확인 없이 실행되므로 빠뜨려서 못 허용하는 쪽으로 기움.
-- 문법: shellscan.lex 로 따옴표를 알고 나눔. 명령 치환·프로세스 치환·heredoc·변수·변수 지정·서브셸·백그라운드(&)·
-  /dev/null 과 fd 복사 밖의 리다이렉트가 하나라도 있으면 None. && || ; | 줄바꿈으로 이은 조각은 하나씩 모두 맞아야 함.
+- 문법: shellscan.lex 로 따옴표를 알고 나눔. 프로세스 치환·heredoc·서브셸·백그라운드(&)·/dev/null 과 fd 복사 밖의
+  리다이렉트가 하나라도 있으면 None. && || ; | 줄바꿈으로 이은 조각은 하나씩 모두 맞아야 함.
+- 명령 치환 $(…)·백틱: 안쪽 명령도 같은 규칙으로 읽기 전용일 때만. 치환·변수 값은 ① 대입만 하는 조각(out=$(git …))의 값
+  ② echo·printf·test 의 큰따옴표 안 인자("$out")로만 씀. 명령 이름 자리·다른 명령의 인자·리다이렉트 대상(경로·옵션이 될
+  수 있음)·큰따옴표 밖(bash 가 나누고 glob 으로 펼침)이면 None. 변수는 같은 명령 앞에서 대입한 이름만 읽음 ($HOME·
+  $GITHUB_TOKEN 처럼 밖에서 온 값은 None — 비밀값 출력). 대입은 셸·프로그램 동작을 바꾸는 이름(PATH·IFS·이미 환경에 있는
+  이름 등, _assign_ok)이면 None. 명령 앞에 붙인 대입(FOO=1 ls)은 그 명령의 환경이라 None.
 - 명령별 함정: find -exec·-delete, sed -i·w·e, awk system·getline·출력, sort -o, rg --pre, sqlite3 점 명령·ATTACH·파일 함수,
   git 저장소 설정이 실행하는 것(core.fsmonitor·pager·외부 diff·textconv·filter·include).
 - 경로: 비밀값·stoner 데이터(DB·로그·설정, guard._secret_label)·~/.config·~/Library·에이전트 설정 폴더는 안 봄.
@@ -21,6 +26,8 @@ _PLAIN = {"ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "e
           "readlink", "realpath", "basename", "dirname", "nl", "cut", "tr", "column", "cmp", "strings", "md5",
           "whoami", "id", "uname", "which", "true", "test", "[", "sleep", "comm", "rev", "fold", "expand", "od", "hexdump"}
 # ps·pgrep 은 넣지 않음: 다른 프로세스의 인자·환경변수(토큰)를 보여 줌
+# lsof: 프로세스 번호·연 파일·포트만 (인자·환경 안 보임). 옵션 글자는 고정 — -D(장치 캐시 파일 쓰기)·-r(끝없이 반복) 등 거부
+_LSOF_OPT = re.compile(r"-[tnPalVwUR]*(?:i\S*|s\S*|[pcdug])?")
 _SUMS = {"shasum", "sha256sum", "md5sum"}  # -c·--check 는 목록 파일 속 경로를 읽음 (경로 판정 밖) → 거부
 _JQ_BAD = re.compile(r"\benv\b|\$ENV|\$__loc__|\$__prog|input_filename|\bimport\b|\binclude\b|get_search_list")
 _LISTERS = {"ls", "stat", "du", "pwd", "cd"}  # 이름·크기만 봄 → stoner 데이터 폴더도 됨
@@ -28,7 +35,8 @@ _OPT_RISK = {"rg", "sort", "find", "tree", "git", "sed", "awk", "jq", "diff", "u
              "stoner"}  # 펼친 파일 이름이 옵션으로 읽히면 위험할 수 있음 → 셸 펼침 금지
 _SEPS = {"", "&&", "||", ";", "|", "\n"}
 _GIT_SAFE = {"status", "log", "show", "diff", "rev-parse", "ls-files", "blame", "describe", "shortlog", "cat-file",
-             "branch", "remote", "worktree", "reflog", "stash"}
+             "branch", "remote", "worktree", "reflog", "stash", "merge-tree"}
+# merge-tree: 충돌 미리보기. 결과 트리·blob 객체만 쓰고 ref·작업 폴더·index 는 안 바꿈 (merge 드라이버 설정은 _GIT_EXEC_CONF)
 _GIT_BAD_OPT = re.compile(r"^--(?:output|ext-diff|textconv|exec|upload-pack|open-files-in-pager|paginate)|^-p$|^-O")
 # 저장소 설정 중 읽기 명령이 실행하게 만드는 것. 이런 줄이 있는 저장소의 git 은 허용 안 함
 _GIT_EXEC_CONF = re.compile(r"fsmonitor|pager|external|textconv|command|filter|include|\bdriver\b|askpass|"
@@ -45,6 +53,12 @@ _SED_ADDR = r"(?:\d+|\$|/[^/\n]*/)(?:,(?:\d+|\$|/[^/\n]*/|\+\d+))?!?"
 _SED_CMD = re.compile(rf"\s*(?:{_SED_ADDR})?\s*(?:[pdqn=]|s/[^/\n]*/[^/\n]*/[gpiI0-9]*)?\s*")
 # @: gawk 간접 호출(@f())·@include·@load. 옵션: -f/--file·-i/--include·-E/--exec·-l/--load 는 프로그램·확장을 파일에서 읽음
 _AWK_BAD = re.compile(r"system|getline|[|>]|close|fflush|ENVIRON|@|^-[fiEl]|^--(?:f|in|ex|lo)")
+# 대입만 해도 셸·뒤 명령의 동작이 바뀌는 이름 (zsh 는 소문자 path·cdpath… 가 PATH·CDPATH 와 묶임)
+_SHELL_VARS = {"PATH", "IFS", "CDPATH", "HOME", "ENV", "BASH_ENV", "PS4", "PROMPT_COMMAND", "GLOBIGNORE", "SHELLOPTS",
+               "BASHOPTS", "FPATH", "ZDOTDIR", "NULLCMD", "READNULLCMD", "PWD", "OLDPWD", "TMPDIR", "SHELL", "HISTFILE",
+               "path", "cdpath", "fpath", "manpath", "module_path", "mailpath", "psvar", "argv"}
+_ENV_PREFIX = ("LD_", "DYLD_", "GIT_", "BASH_", "ZSH", "PYTHON", "NODE_", "PERL", "RUBY")
+_VALUE_ONLY = {"echo", "printf", "test", "["}  # 인자를 출력·비교만 함 (경로·옵션으로 쓰지 않음) → 치환·변수 값을 받아도 됨
 _SENSITIVE_HOME = (".config", "Library", ".claude", ".codex", ".gemini", ".gitconfig",
                    ".zsh_history", ".bash_history", ".python_history", ".node_repl_history", ".lesshst", ".viminfo")
 
@@ -369,6 +383,8 @@ def _awk(args: list[str]) -> bool:
 def _check(name: str, args: list[str], cwd: Path) -> bool:
     if name in _PLAIN:
         return True
+    if name == "lsof":
+        return all(_LSOF_OPT.fullmatch(a) for a in args if a.startswith(("-", "+")))
     if name == "date":
         return not any(a.startswith("-s") or a.startswith("--set") for a in args)
     if name == "printf":
@@ -405,6 +421,21 @@ def _check(name: str, args: list[str], cwd: Path) -> bool:
     return name == "cd"
 
 
+_OWN_VAR = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})")
+
+
+def _own_vars(w, assigned: set) -> bool:
+    """낱말의 변수가 모두 같은 명령 앞에서 대입한 이름인지 (${x:-…}·${!x} 같은 확장은 안 됨)."""
+    return all((m := _OWN_VAR.fullmatch(v)) and (m.group(1) or m.group(2)) in assigned for v in w.vars)
+
+
+def _assign_ok(w) -> bool:
+    """대입만 하는 낱말(out=$(…))의 이름이 셸 동작을 바꾸지 않는지. 이미 환경에 있는 이름은 바꾸면 뒤 명령에 넘어감."""
+    name = w.value.split("=", 1)[0].rstrip("+")
+    return not (name in _SHELL_VARS or name.upper() in _SHELL_VARS or name in os.environ
+                or name.upper().startswith(_ENV_PREFIX))
+
+
 def _stoner_bin(word: str) -> bool:
     try:
         return Path(word).expanduser().resolve() == (store.stoner_home() / "venv" / "bin" / "stoner").resolve()
@@ -412,18 +443,22 @@ def _stoner_bin(word: str) -> bool:
         return False
 
 
-def command(text: str, cwd: str | None) -> str | None:
-    """읽기만 하는 명령이면 이유(맨 앞 명령 이름들), 아니면 None."""
+def command(text: str, cwd: str | None, depth: int = 0) -> str | None:
+    """읽기만 하는 명령이면 이유(맨 앞 명령 이름들), 아니면 None. depth: 명령 치환 안쪽을 읽는 깊이."""
     from stoner import guard
-    if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+    if not isinstance(text, str) or not text.strip() or len(text) > 4000 or depth > shellscan.MAX_DEPTH:
         return None
     try:
         simples, subs = shellscan.lex(text)
     except (shellscan.Unparsed, ValueError, IndexError):
         return None
-    if subs or guard._SECRET_CMD.search(text):
+    if guard._SECRET_CMD.search(text):
         return None
+    if any(f"<({sub})" in text or f">({sub})" in text for sub in subs):
+        return None  # 프로세스 치환: 파일 이름 자리에 들어가 경로 판정을 못 함
     here = Path(cwd) if cwd else Path.cwd()
+    dirs = [here]  # 치환 안쪽 명령이 돌 수 있는 폴더 (앞의 cd 뒤)
+    assigned: set[str] = set()  # 앞에서 대입한 이름 (값을 쓸 수 있는 변수)
     names = []
     moved, prev_sep = False, ""
     for idx, s in enumerate(simples):
@@ -438,7 +473,8 @@ def command(text: str, cwd: str | None) -> str | None:
             if isinstance(w, str):  # 리다이렉트: 뒤 낱말이 대상
                 core = w.lstrip("0123456789&")
                 target = words[k + 1] if k + 1 < len(words) and isinstance(words[k + 1], shellscan.Word) else None
-                if target is None or target.vars or target.glob or _DIR_TILDE.search(target.value):
+                if target is None or target.vars or "$()" in target.value or target.glob \
+                        or _DIR_TILDE.search(target.value):
                     return None
                 if core in (">", ">>", ">|") and target.value == "/dev/null":
                     pass
@@ -450,13 +486,30 @@ def command(text: str, cwd: str | None) -> str | None:
                     return None
                 k += 2
                 continue
-            if w.vars or "$()" in w.value or _DIR_TILDE.search(w.value):
+            if _DIR_TILDE.search(w.value):
                 return None
             args.append(w)
             k += 1
         if not args:
             return None
+        if not all(_own_vars(a, assigned) for a in args):
+            return None
+        dynamic = [bool(a.vars) or "$()" in a.value for a in args]
+        if all(shellscan.is_assign(a) for a in args):  # 대입만 (out=$(git merge-tree …)): 값은 치환 판정으로
+            if not all(_assign_ok(a) for a in args):
+                return None
+            assigned.update(a.value.split("=", 1)[0].rstrip("+") for a in args)
+            prev_sep = s.sep
+            continue
         head = args[0]
+        if dynamic[0]:
+            return None  # 명령 이름 자리가 변수·치환
+        if any(dynamic[1:]):
+            # 값을 모르는 낱말은 출력·비교만 하는 명령의 큰따옴표 안 인자로만 (printf 는 서식 자리 빼고: -v 가 될 수 있음)
+            if head.value not in _VALUE_ONLY or any(a.bare or a.glob for a, d in zip(args, dynamic) if d) \
+                    or (head.value == "printf" and dynamic[1]):
+                return None
+            args = [a for a, d in zip(args, dynamic) if not d]
         if head.glob or (not head.quoted and shellscan._ASSIGN.match(head.value)):
             return None
         name = head.value
@@ -480,6 +533,7 @@ def command(text: str, cwd: str | None) -> str | None:
             if not _path_ok(target, here, True):
                 return None
             here = guard._norm(target, str(here))
+            dirs.append(here)
             names.append("cd")
             moved, prev_sep = True, s.sep
             continue
@@ -506,4 +560,10 @@ def command(text: str, cwd: str | None) -> str | None:
                 return None
         if name not in names:
             names.append(name)
+    for sub in subs:  # 명령 치환 안쪽도 읽기 전용이어야 함 (앞의 cd 뒤 어느 폴더에서 돌아도)
+        for d in dirs:
+            inner = command(sub, str(d), depth + 1)
+            if inner is None:
+                return None
+            names += [n for n in inner.split(" · ") if n not in names]
     return " · ".join(names) or None
