@@ -160,6 +160,8 @@ The default web mode lets you change task status, create or edit task tags, writ
 
 Publish a local weekly HTML report from the Report tab in either web mode. Include a summary if needed, keep using the dashboard while the report generates, and open earlier reports from the weekly history.
 
+Cleanup (AI): the **Cleanup (AI)** button in the web header (write mode) or `C` in the TUI runs the `stoner clean --ai` preview in the background (needs a summarizer). When it finishes, each worktree and open tab shows confirmed / AI: safe to remove / safe to close / keep / check yourself / protected with the reason, and only items `--apply` would remove or close can be selected. The selected items are applied after a confirm step (web: press twice, TUI: `a` then `y`), and the same protection rules are re-checked against a fresh snapshot and screen right before each one. TUI keys: `R` re-judge, `x` select, `X` all suggested, `a` apply.
+
 The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local. Run `stoner top --web-stop` to stop the dashboards for the current database.
 
 ## Documentation
