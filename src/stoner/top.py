@@ -854,7 +854,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
          "warn" if tiers_all[classify.ASK] else ""),
         (t("미전달 메시지 {n}", n=pending), "warn" if pending else ""),
         (t("마지막 sync {ago}", ago=report.ago(last_sync, now)), "muted"),
-    ] + ([("↑ " + update, "warn")] if (update := updates.notice(conn)) else []))
+    ] + ([("🎁 " + update, "warn")] if (update := updates.notice(conn)) else []))
     board = task_section(conn, now, task_filter, task_tag)
     summary.cells.insert(1, (t("할 일 진행 {open} · 선택 대기 {wait} · 유휴 {idle}", open=board.meta["open"],
                                wait=board.meta["waiting"], idle=board.meta.get("idle", 0)),

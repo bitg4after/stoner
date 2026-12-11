@@ -17,7 +17,7 @@ brew install bitg4after/tap/stoner
 stoner setup
 ```
 
-Already installed from a Git checkout? Run `stoner update` in a terminal to switch to Homebrew. Use the same command for subsequent upgrades.
+Already installed from a Git checkout? Run `stoner update` in a terminal to switch to Homebrew. Use the same command for subsequent upgrades. After an upgrade, the first `stoner status`, `doctor`, `who` or `report` in a terminal shows what changed since the previous version, once. Run `stoner changelog [version]` or `stoner changelog --since <version>` any time.
 
 Linux, or installing from a Git checkout: [Other install paths](#other-install-paths).
 

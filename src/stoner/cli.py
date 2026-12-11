@@ -334,6 +334,9 @@ _EN = {
     "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
         "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
     "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
+    "바뀐 점 (CHANGELOG). 인자 없이 지금 버전": "What changed (CHANGELOG). Without arguments, the installed version",
+    "이 버전의 바뀐 점 (예: 0.2.5, Unreleased)": "Changes in this version (e.g. 0.2.5, Unreleased)",
+    "이 버전 다음부터 지금까지": "Everything after this version",
     "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)":
         "AI diagnosis command for top's tools (checks and logs on stdin → stdout, default claude -p --model sonnet · e.g. codex exec -m gpt-6-luna)",
     "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
@@ -555,6 +558,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     _push(conn)
     from stoner import updates
     updates.check(conn, time.time())  # 하루 한 번만 실제로 원격을 받아 봄 (주기 sync 가 알림 갱신을 맡음)
+    updates.notify_dispatcher(conn, time.time())  # 업데이트가 있으면 하루 한 번 dispatcher 에게
     from stoner import search
     try:  # 대화 검색 색인을 미리 맞춰 둠 (첫 검색이 대화 기록 원본을 다 읽지 않게). 캐시라 실패해도 sync 는 끝냄
         search.refresh()
@@ -1805,6 +1809,9 @@ def _main() -> None:
     feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
     feat_p.add_argument("action", nargs="?", choices=["list", "enable", "disable"], default="list")
     feat_p.add_argument("name", nargs="?")
+    changelog_p = sub.add_parser("changelog", help=t("바뀐 점 (CHANGELOG). 인자 없이 지금 버전"))
+    changelog_p.add_argument("version", nargs="?", help=t("이 버전의 바뀐 점 (예: 0.2.5, Unreleased)"))
+    changelog_p.add_argument("--since", metavar="VERSION", help=t("이 버전 다음부터 지금까지"))
     doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
     doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
@@ -1930,6 +1937,14 @@ def _main() -> None:
         raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
+    if args.command in ("status", "doctor", "who", "report") and sys.stdout.isatty():
+        from stoner import changelog  # 업그레이드 뒤 사람이 터미널에서 처음 부른 명령에서 한 번 (hook·launchd 는 tty 아님)
+        conn = store.connect()
+        try:
+            if note := changelog.whats_new(conn):
+                print(note + "\n", file=sys.stderr)
+        finally:
+            conn.close()
     if args.command == "codex-telegram":
         from stoner import codex_telegram
         codex_telegram.main(args)
@@ -2166,6 +2181,11 @@ def _main() -> None:
     elif args.command in ("uninstall", "remove"):
         from stoner import lifecycle
         raise SystemExit(lifecycle.uninstall(args.yes, args.keep_data, args.dry_run))
+    elif args.command == "changelog":
+        from stoner import changelog
+        ok, text = changelog.show(args.version, args.since)
+        print(text, file=sys.stdout if ok else sys.stderr)
+        raise SystemExit(0 if ok else 1)
     elif args.command == "doctor":
         from stoner import setup
         raise SystemExit(1 if setup.doctor(compact=args.compact) else 0)

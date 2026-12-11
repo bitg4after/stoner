@@ -20,6 +20,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - A **Docs** tab in the TUI and the web dashboard shows the README and the guides under `docs/` in the display language (English when no Korean copy exists). The web view lists each `##` section as a row, so search reaches section text.
 - In a report opened from the web dashboard, clicking the **stoner** wordmark at the top left goes back to the dashboard. The dashboard's address and token stay in the viewer, never in the report file (report files are attached to channels); a report opened as a file only shows a hint to run `stoner top --web`.
 - The web weekly publication history shows one row per week with its latest report; earlier publications of the same week are under **Details**.
+- `stoner changelog [version]` and `stoner changelog --since <version>` print the bundled CHANGELOG in the display language (the Homebrew package now ships it; the Docs tab lists it too). After an upgrade, the first `stoner status`, `doctor`, `who` or `report` in a terminal shows what changed since the previous version, once.
+- Update notices: `stoner top` marks an available update with 🎁, and when a dispatcher is configured the periodic sync tells it once a day so it can pass the news on. Homebrew installs now check the latest release tag too (once a day), so they get the same notice.
 
 ### Changed
 
