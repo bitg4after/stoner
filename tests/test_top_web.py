@@ -826,6 +826,19 @@ def test_web_docs_view_groups_and_renders(browser_api, seeded, tmp_path, monkeyp
     assert rows["README"]["facts"] == [["Contents", "(intro) · Use <b>"]]
 
 
+def test_mermaid_blocks_are_marked_and_the_bundle_is_served(browser_api):
+    from stoner import top_docs
+
+    page = top_docs.render("```mermaid\nflowchart LR\n  a --> b<script>\n```\n```python\nx\n```", "README")
+    assert '<pre data-mermaid=""><code>flowchart LR\n  a --&gt; b&lt;script&gt;</code></pre>' in page
+    assert "<pre><code>x</code></pre>" in page
+    status, headers, body = browser_api("/vendor/mermaid.min.js", token=False)
+    assert status == 200 and headers["Content-Type"].startswith("application/javascript") and len(body) > 1_000_000
+    assert "script-src 'self';" in headers["Content-Security-Policy"]
+    version = (Path(top_web.__file__).parent / "top_web_assets/vendor/mermaid.VERSION").read_text()
+    assert "sha512-" in version and "MIT" in version
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, monkeypatch):
     from stoner import remote

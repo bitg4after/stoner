@@ -598,7 +598,7 @@ def settings_section(conn, page: str | None = None) -> Section:
                 ref = f"config:{key}"
             else:
                 note, ref = top_config.read_only_note(key), f"config_ro:{key}"
-            items.append(cell_item([(key, "accent" if editable else "muted"), (value, "badge"),
+            items.append(cell_item([("   " + key, "accent" if editable else "muted"), (value, "badge"),
                                     (top_config.describe(key) + (f" · {note}" if note else ""), "muted")], "setting", ref))
         return Section(t("설정 › Stoner 설정 › {name}", name=name), items, tab=t("설정"), headers=headers)
     rules, fixed = prod.rules(conn), prod.confirmed(conn)
@@ -887,7 +887,7 @@ def docs_section() -> Section:
     items = []
     for _, topic, docs in top_docs.topics():
         items.append(cell_item([(f"▾ {topic}", "brand"), ("", ""), ("", "")]))  # 주제 머리줄 (고를 수 없음)
-        items += [cell_item([("  " + title, "accent"), (str(Path(base).parent / found.name), "muted"),
+        items += [cell_item([("   " + title, "accent"), (str(Path(base).parent / found.name), "muted"),
                              (t("{n}줄", n=len(found.read_text(errors="replace").splitlines())), "badge")], "doc", base)
                   for base, title, found in docs]
     if not items:
