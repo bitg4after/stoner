@@ -239,40 +239,55 @@ async function postWrite(path, payload, requestId) {
 }
 
 function settingControl(row) {
-  const control = node("div");
+  const {edit} = row;
+  const isText = !edit.options.length;
+  const control = node(isText ? "form" : "div");
   control.className = "setting-control";
-  const select = editSelect(row.edit.options);
-  select.className = "setting-select";
-  select.dataset.version = row.edit.version;
-  select.dataset.lang = language;
-  select.setAttribute("aria-label", row.cells[0]);
-  select.value = row.edit.version;
-  if (select.selectedIndex < 0) {
-    select.value = row.edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
+  const input = isText ? node("input") : editSelect(edit.options);
+  input.className = isText ? "setting-input" : "setting-select";
+  input.dataset.version = edit.version;
+  input.dataset.lang = language;
+  input.dataset.note = edit.note ?? "";
+  input.setAttribute("aria-label", edit.description ? row.cells[0] + " · " + edit.description : row.cells[0]);
+  input.value = edit.value ?? edit.version;
+  if (!isText && input.selectedIndex < 0) {
+    input.value = edit.options.find(([, label]) => label === row.cells[1])?.[0] || "";
   }
-  const savedValue = select.value;
+  const savedValue = input.value;
   const notice = node("span");
   notice.className = "setting-feedback";
   notice.setAttribute("role", "status");
+  const save = isText ? node("button", words().save) : null;
+  if (save) {
+    input.type = "text";
+    input.maxLength = edit.limit;
+    input.autocomplete = "off";
+    save.type = "submit";
+  }
   function showFeedback() {
     const progress = settingFeedback.get(row.id);
-    select.disabled = progress?.code === "saving";
-    if (select.disabled) select.value = progress.value;
+    input.disabled = progress?.code === "saving";
+    if (save) save.disabled = input.disabled;
+    if (input.disabled) input.value = progress.value;
     notice.textContent = progress ? words()[progress.code] || words().saveFailed : "";
     notice.dataset.error = String(Boolean(progress?.error));
   }
-  select.addEventListener("change", async () => {
-    if (select.disabled || select.value === savedValue) return;
-    const value = select.value;
+  async function submit(event) {
+    event.preventDefault();
+    if (input.disabled || input.value === savedValue) return;
+    const value = input.value;
     settingFeedback.set(row.id, {code: "saving", value});
     showFeedback();
     try {
       const {ok, result} = await postWrite("/api/settings", {
-        key: row.edit.key, version: row.edit.version, value
+        key: edit.key, version: edit.version, value
       }, crypto.randomUUID());
       if (ok) {
         const current = states.settings.data?.rows.find(item => item.id === row.id);
-        if (current?.edit.version === row.edit.version) current.edit.version = value;
+        if (current?.edit.version === edit.version) {
+          current.edit.version = result.version ?? value;
+          if (result.version) current.edit.value = value;
+        }
         if (active === "settings") stopPolling();
       }
       settingFeedback.set(row.id, ok ? {code: "stored"} : {code: result.error, error: true});
@@ -280,13 +295,17 @@ function settingControl(row) {
       settingFeedback.set(row.id, {code: "offline", error: true});
     }
     if (active === "settings") {
-      showFeedback();
       renderRows(states.settings, false);
       poll();
     }
-  });
+  }
+  if (save) control.addEventListener("submit", submit);
+  else input.addEventListener("change", submit);
   showFeedback();
-  control.append(select, notice);
+  control.append(input);
+  if (save) control.append(save);
+  control.append(notice);
+  if (edit.note) control.append(node("small", edit.note));
   return control;
 }
 
@@ -294,8 +313,10 @@ function renderRows(state, preserveSelect = true) {
   const control = document.activeElement;
   const focused = control.closest("tr")?.dataset.id;
   const rows = visibleRows(state);
-  if (preserveSelect && active === "settings" && control.matches(".setting-select") && control.dataset.lang === language
-      && rows.find(row => row.id === focused)?.edit?.version === control.dataset.version
+  const editor = control.closest(".setting-control")?.querySelector(".setting-select, .setting-input");
+  const focusedEdit = rows.find(row => row.id === focused)?.edit;
+  if (preserveSelect && active === "settings" && editor?.dataset.lang === language
+      && focusedEdit?.version === editor.dataset.version && (focusedEdit.note ?? "") === editor.dataset.note
       && settingFeedback.get(focused)?.code !== "saving") {
     return;
   }

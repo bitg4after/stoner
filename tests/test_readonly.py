@@ -197,3 +197,40 @@ def test_column_named_token_is_not_a_secret(text):
                                   "cat access_token.txt", "export SLACK_BOT_TOKEN=x"])
 def test_token_values_are_still_secret(text):
     assert remote.danger(text) == "비밀값"
+
+
+@pytest.mark.parametrize("command", [
+    "stoner query --help 2>&1 | head",
+    "stoner query --tables",
+    "stoner query 'SELECT 1'",
+    "stoner query --raw 'SELECT 1'",
+])
+@pytest.mark.parametrize("mode,expected", [("allow", "allow"), ("quiet", None), ("off", "ask")])
+def test_table_evaluator_respects_worker_fast_read(home, command, mode, expected):
+    with store.connect() as conn:
+        _session(conn, "worker", time.time())
+        store.set_setting(conn, guard.EVALUATOR, "table")
+        store.approve_setting(conn, guard.EVALUATOR)
+        store.set_setting(conn, guard.FAST_READ, mode)
+
+    out = _out("worker", command, str(home / "proj"))
+    if mode == "off" and command == "stoner query --tables":
+        assert out is None  # schema lookup is public even with fast reads off
+    else:
+        assert (out and out["permissionDecision"]) == expected
+
+
+@pytest.mark.parametrize(("session", "command", "expected"), [
+    ("marked", "stoner query --raw 'SELECT 1'", guard.DENY),
+    ("worker", "stoner query 'SELECT 1' > report", guard.ASK),
+    ("worker", "stoner query --help && stoner config set lang en", guard.ASK),
+])
+def test_table_query_retains_other_protections(home, session, command, expected):
+    with store.connect() as conn:
+        _session(conn, session, time.time())
+        store.set_setting(conn, guard.EVALUATOR, "table")
+        store.approve_setting(conn, guard.EVALUATOR)
+        if session == "marked":
+            conn.execute("INSERT INTO session_guard VALUES (?, 'peer', ?)", (session, time.time()))
+
+    assert _out(session, command, str(home / "proj"))["permissionDecision"] == expected

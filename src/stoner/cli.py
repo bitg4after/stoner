@@ -15,6 +15,7 @@ from stoner import engine_capabilities, engine_contract
 from stoner import guard_exception as exception_mod
 from stoner import lease_failover
 from stoner import scope as scope_mod
+from stoner import workapprove
 from stoner import sync as sync_mod
 
 _EN = {
@@ -175,13 +176,17 @@ _EN = {
     "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)":
         "on: away mode, permission prompts are decided by your channel answer (Telegram /away on|off)",
     "MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API": "MCP server (stdio) — agent API shared by Claude and Codex",
-    "--write 는 웹 화면에서만 사용 가능": "--write is only available in web mode",
-    "웹에서 변경과 메시지 전송 허용": "Enable edits and message sending in the web dashboard",
-    "브라우저에서 읽기 전용으로 보기 (기본)": "Use the read-only web dashboard (default)",
+    "{flag} 는 웹 화면에서만 사용 가능": "{flag} is only available in web mode",
+    "웹에서 변경과 메시지 전송 허용 (기본)": "Enable edits and message sending in the web dashboard (default)",
+    "웹에서 변경과 메시지 전송을 막음": "Disable edits and message sending in the web dashboard",
+    "브라우저에서 보기 (기본)": "Use the web dashboard (default)",
     "터미널 화면으로 보기": "Use the terminal dashboard",
+    "실행 중인 웹 화면 종료": "Stop running web dashboards",
+    "--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음":
+        "--web-stop cannot be used with --write, --read-only, --once or --keys",
     "--web 은 --once·--keys 와 함께 쓸 수 없음": "--web cannot be used with --once or --keys",
     "--web 갱신 주기는 양수여야 함": "--web requires a positive interval",
-    "현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)": "Web and terminal dashboards (read-only, auto-refresh)",
+    "현황 웹·터미널 화면 (주기 갱신)": "Web and terminal dashboards (auto-refresh)",
     "갱신 주기 초 (기본 5)": "refresh interval in seconds (default 5)",
     "한 화면만 출력하고 종료": "print one screen and exit",
     "터미널이 보내는 키 확인 (단축키가 안 먹을 때)": "show the keys your terminal sends (when shortcuts do not work)",
@@ -1155,6 +1160,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                **{k: help_ for k, (_, help_) in journal.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in scope_mod.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in exception_mod.SETTINGS.items()},
+               **{k: help_ for k, (_, help_) in workapprove.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_capabilities.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in engine_contract.SETTINGS.items()},
                **userrun.SETTINGS}
@@ -1165,10 +1171,12 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 # + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
 # + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
-                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING)
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
-NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING}
+# + 작업 단위 승인의 분류별 끄기 (guard.<분류>=off 는 승인된 값일 때만, on 은 그대로)
+NUMBER_APPROVED = {**exception_mod.ENABLING, **engine_capabilities.ENABLING, **engine_contract.ENABLING,
+                   **workapprove.ENABLING}
 
 
 def _approved(conn, key: str, value: str) -> bool:
@@ -1202,6 +1210,8 @@ def _effective(conn, key: str) -> str | None:
     if key == lease_failover.SETTING:
         raw = get(conn, key, "")
         return "on" if raw.strip().lower() == "on" and _approved(conn, key, raw) else "off"
+    if key in workapprove.ENABLING:
+        return workapprove.effective(conn, key, _approved)
     if key in engine_contract.ENABLING:
         value = get(conn, key, "off").strip()
         return "on" if value == "on" and _approved(conn, key, value) else "off"
@@ -1339,6 +1349,8 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_capabilities.EXPLICIT_MODES)}")
             elif args.key in engine_contract.SETTINGS and args.value not in engine_contract.TARGET_VALUES:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
+            elif args.key in workapprove.SETTINGS and args.value not in ("on", "off"):
+                raise SystemExit(f"{args.key}: on | off")
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")
@@ -1358,20 +1370,17 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{nudge.DAY}: {' | '.join(nudge.DAYS)}")
             elif args.key == nudge.AT and not nudge.parse_at(args.value):
                 raise SystemExit(f"{nudge.AT}: HH:MM")
+            elif args.key in NUMBER_APPROVED:
+                store.init_approvals(conn)
+                exception_mod.stage_numbered_setting(conn, args.key, args.value)
+                if args.value == NUMBER_APPROVED[args.key] and not exception_mod.approve_at_terminal(conn, args.key, args.value):
+                    print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
+                          + _why_suffix())
             else:
                 if args.key in APPROVED_KEYS:
                     store.init_approvals(conn)
                 store.set_setting(conn, args.key, args.value)
-                if args.key in NUMBER_APPROVED:
-                    # 값이 바뀌면 이전 승인은 늘 지움 (껐다가 같은 값으로 되돌려도 승인된 것처럼 되지 않게). 켜는 값만 승인 필요:
-                    # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 칠 때만 (TTY 만으로는 승인하지 않음).
-                    # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal)
-                    exception_mod.forget(conn, args.key)
-                    if args.value == NUMBER_APPROVED[args.key]:
-                        if not exception_mod.approve_at_terminal(conn, args.key, args.value):
-                            print(t("{key} 저장. 승인 안 됨 → 사람이 터미널에서 stoner config approve {key}", key=args.key)
-                                  + _why_suffix())
-                elif args.key in userrun.APPROVED:
+                if args.key in userrun.APPROVED:
                     # 승인 기록은 터미널에서 값을 확인한 때만 남기고, 아니면 지움: 예전 승인 기록이 남아 있으면 세션이
                     # 값을 껐다가(off) 같은 값(on)으로 되돌리는 것만으로 다시 승인된 것처럼 됨.
                     # 새 값·이전 승인 무효화는 숫자를 묻기 전에 커밋됨 (approve_at_terminal, #152 와 같은 방식)
@@ -1413,6 +1422,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             else scope_mod.t if key in scope_mod.SETTINGS \
             else lease_failover.t if key in lease_failover.SETTINGS \
             else exception_mod.t if key in exception_mod.SETTINGS \
+            else workapprove.t if key in workapprove.SETTINGS \
             else engine_capabilities.t if key in engine_capabilities.SETTINGS \
             else engine_contract.t if key in engine_contract.SETTINGS else t
         print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
@@ -1471,7 +1481,7 @@ def top_web_requested() -> bool:
         return False
     # Match argparse's unambiguous abbreviations here before building the localized parser.
     flags = [arg for arg in sys.argv[2:] if arg.startswith("--") and len(arg) > 2]
-    return any("--web".startswith(arg) for arg in flags) or not any(
+    return any(option.startswith(arg) for arg in flags for option in ("--web", "--web-stop")) or not any(
         option.startswith(arg) for arg in flags for option in ("--tui", "--once", "--keys")
     )
 
@@ -1550,11 +1560,14 @@ def _main() -> None:
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
-    top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (DB 만 읽음, 주기 갱신)"))
+    top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (주기 갱신)"))
     display = top_p.add_mutually_exclusive_group()
-    display.add_argument("--web", action="store_true", help=t("브라우저에서 읽기 전용으로 보기 (기본)"))
+    display.add_argument("--web", action="store_true", help=t("브라우저에서 보기 (기본)"))
+    display.add_argument("--web-stop", action="store_true", help=t("실행 중인 웹 화면 종료"))
     display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
-    top_p.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용"))
+    access = top_p.add_mutually_exclusive_group()
+    access.add_argument("--write", action="store_true", help=t("웹에서 변경과 메시지 전송 허용 (기본)"))
+    access.add_argument("--read-only", action="store_true", help=t("웹에서 변경과 메시지 전송을 막음"))
     top_p.add_argument("-n", "--interval", type=int, default=5, help=t("갱신 주기 초 (기본 5)"))
     top_p.add_argument("--once", action="store_true", help=t("한 화면만 출력하고 종료"))
     top_p.add_argument("--cols", type=int, default=160, help=t("--once 출력 폭"))
@@ -1878,8 +1891,15 @@ def _main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
-    if args.command == "top" and args.write and (args.tui or args.once or args.keys):
-        top_p.error(t("--write 는 웹 화면에서만 사용 가능"))
+    if args.command == "top" and args.web_stop:
+        from stoner import top_web
+
+        if args.write or args.read_only or args.once or args.keys:
+            top_p.error(t("--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음"))
+        top_web.stop()
+        return
+    if args.command == "top" and (args.write or args.read_only) and (args.tui or args.once or args.keys):
+        top_p.error(t("{flag} 는 웹 화면에서만 사용 가능", flag="--write" if args.write else "--read-only"))
     if args.command == "top" and (args.web or not (args.tui or args.once or args.keys)):
         from stoner import top_web
 
@@ -1887,7 +1907,7 @@ def _main() -> None:
             top_p.error(t("--web 은 --once·--keys 와 함께 쓸 수 없음"))
         if args.interval <= 0:
             top_p.error(t("--web 갱신 주기는 양수여야 함"))
-        top_web.run(args.root, args.interval, writable=args.write)
+        top_web.run(args.root, args.interval, writable=not args.read_only)
         return
     from stoner import features
     if gate := features.gate_command(args.command, report=getattr(args, "report", None),
