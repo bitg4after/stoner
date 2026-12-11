@@ -54,6 +54,44 @@ def test_executed_actions_are_dangerous(command, kind):
     assert judge(command) == kind, command
 
 
+
+# ---------- git 읽기 명령은 push·merge 가 아님 (merge-base 의 merge 글자로 가리지 않음) ----------
+
+@pytest.mark.parametrize("command", [
+    "git merge-base origin/main HEAD",
+    "git merge-tree --write-tree origin/main HEAD",
+    "git fetch -q /Users/me/stoner-wt/x branch:wt140; MB=$(git merge-base origin/main wt140); "
+    "git log --oneline $MB..wt140; git cherry -v origin/main wt140; git show --stat wt140",
+    "git log --merges --oneline -5",
+    "git cherry -v origin/main HEAD",
+    "git show --stat HEAD",
+    "git fetch -q ../other-wt feature:tmp",
+    "git config --get merge.ff",
+    "git -C /repo merge-base main HEAD",
+])
+def test_git_read_commands_are_not_push_merge(command):
+    assert judge(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "git merge origin/main",
+    "git merge --no-ff feature",
+    "git merge --abort",
+    "git -C /repo merge feature",
+    "git -c core.editor=true rebase origin/main",
+    "git --no-pager push origin HEAD",
+    "git push",
+    "git reset HEAD~1",
+    "git restore --staged a.py",
+    "git checkout -- a.py",
+    "MB=$(git merge-base a b); git merge $MB",
+    "gh pr merge 211 --squash",
+    "gh api repos/o/r/pulls/1/merge -X PUT",
+])
+def test_git_writes_stay_push_merge(command):
+    assert judge(command) == "push·merge", command
+
+
 # ---------- 비밀값 가림은 약해지지 않음 ----------
 
 @pytest.mark.parametrize("command", [
