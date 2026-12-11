@@ -63,8 +63,10 @@ _EN = {
     "없으면 top 에서 티켓을 브라우저로 못 엶": "without it top cannot open tickets in the browser",
     "없으면 report --slack 못 씀": "without it report --slack is unavailable",
     "summarizer (report 요약 문단)": "summarizer (report summary paragraph)",
-    "없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')":
-        "without it report --summarize is unavailable (e.g. stoner config set summarizer 'claude -p')",
+    "doctor_command (AI 진단)": "doctor_command (AI diagnosis)",
+    "사용자 지정 명령": "custom command",
+    "dispatcher 엔진의 CLI 를 설치하거나 stoner config set {key} '<명령>' 으로 설정":
+        "install the dispatcher engine's CLI or configure it with stoner config set {key} '<command>'",
     "필수 항목 {n}개 없음 → 위 항목부터 설치 필요": "{n} required items missing → install them first",
     "필수 항목 모두 있음": "all required items present",
     "작업 폴더 {root} 없음": "work folder {root} not found",
@@ -214,11 +216,25 @@ def _integrations() -> _Integrations:
 
 
 def checks(*, root: str | None = None, integrations: _Integrations | None = None) -> list[Check]:
+    from stoner import ingress, top_tools, worklog
+
     conn = store.connect(own_schema=True)  # setup 은 지금 코드 기준으로 스키마를 맞춤 (더 새 코드 기록이 있어도)
     try:
         jira_url = os.environ.get("STONER_JIRA_URL") or store.get_setting(conn, "jira_url", "")
         webhook = os.environ.get("STONER_SLACK_WEBHOOK") or store.get_setting(conn, "slack_webhook", "")
-        summarizer = os.environ.get("STONER_SUMMARIZER") or store.get_setting(conn, "summarizer", "")
+        ai_checks = []
+        for key, label, resolver in (
+            ("summarizer", "summarizer (report 요약 문단)", worklog.summarizer),
+            ("doctor_command", "doctor_command (AI 진단)", top_tools.command),
+        ):
+            try:
+                command = resolver(conn, read_only=True)
+            except (SystemExit, PermissionError) as exc:
+                ai_checks.append(Check(t(label), False, False, missing_effect=str(exc)))
+            else:
+                detail = t("사용자 지정 명령") if command and command not in ingress.AI_COMMANDS.values() else command
+                ai_checks.append(Check(t(label), False, bool(command), detail,
+                                       t("dispatcher 엔진의 CLI 를 설치하거나 stoner config set {key} '<명령>' 으로 설정", key=key)))
         dispatcher = store.get_setting(conn, "dispatcher_command", "")
         principles = store.get_setting(conn, "dispatcher_principles", "").strip()
         from stoner import watchdog
@@ -277,8 +293,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         Check(t("Jira 주소 (설정 jira_url)"), False, bool(jira_url), jira_url, t("없으면 top 에서 티켓을 브라우저로 못 엶")),
         Check(t("Slack webhook (report 발행)"), False, bool(webhook), t("있음") if webhook else "",
               t("없으면 report --slack 못 씀")),
-        Check(t("summarizer (report 요약 문단)"), False, bool(summarizer), summarizer,
-              t("없으면 report --summarize 못 씀 (예: stoner config set summarizer 'claude -p')")),
+        *ai_checks,
         Check(t("Slack 채널 (stoner listen --channel slack)"), False, slack_ok, slack_detail,
               f"{slack_detail} {slack_missing}".strip()),
         Check(t("dispatcher 자동 기동 (설정 dispatcher_command)"), False, bool(dispatcher), dispatcher,
