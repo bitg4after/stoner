@@ -8,6 +8,7 @@
 
 ### 수정
 
+- Homebrew 업그레이드 뒤 이미 떠 있던 MCP 서버가 더는 옛 버전 Python 코드를 불러오지 않습니다 (#234). Rust `stoner-mcp` 는 옛 Cellar 폴더 옆 Python 대신 지금 설치(formula 가 적어 둔 버전 없는 `opt` 경로)의 Python 으로 요청을 넘겨, `bug_draft` 같은 새 도구가 `cannot import name …` 으로 실패하지 않습니다. 떠 있는 서버(Rust·Python)가 설치본보다 옛 버전이면 도구 결과 끝에 `/mcp` 로 stoner 를 다시 연결하거나 세션을 다시 시작하라는 안내가 붙습니다. `stoner doctor` 에 "떠 있는 MCP 서버 버전" 점검을 더해 업그레이드 전 코드로 도는 MCP 서버의 세션을 보여 주고, Homebrew 프로세스를 모두 "옛 설치"로 잘못 보던 판정도 고쳤습니다.
 - Claude 의 `fast_read` 가 출력을 변수에 담는 읽기 명령을 더는 확인 창으로 보내지 않습니다. `out=$(git merge-tree …)`·`URL=$(grep … web.log)`·`P=$(lsof -t -i :8080)` 처럼 치환 안쪽 명령도 읽기 전용이면 허용합니다. 담은 값은 `echo`·`printf`·`test` 의 큰따옴표 안 인자로만 쓸 수 있고, 같은 명령 앞에서 대입한 변수만 읽을 수 있습니다. 명령 이름 자리의 치환, 셸 동작을 바꾸는 이름(`PATH`·`IFS`·이미 환경에 있는 이름)에 대한 대입, Stoner 데이터를 건드리는 명령은 계속 확인합니다. `git merge-tree` 와 정해진 옵션의 `lsof` 를 읽기 전용으로 추가했습니다.
 - `guard_evaluator=table` 에서 명령 치환을 대입하는 낱말(`out=$(…)`, `do`·`then`·`sudo` 뒤 포함)을 더는 "변수·치환으로 정한 명령" 으로 묻지 않습니다. 다시 쓴 글이 낱말 전체를 따옴표로 감싸(`'out=$()'`) 이름이 `out=$()` 인 명령으로 다시 읽혔습니다.
 

@@ -188,6 +188,10 @@
     "ko": "오류: {e}",
     "en": "error: {e}"
   },
+  "mcp.stale_server": {
+    "ko": "⚠ 이 세션의 stoner MCP 서버는 옛 버전({version})으로 떠 있음 (설치된 버전: {installed}). 새 도구·수정이 안 보이거나 import 오류가 나면 /mcp 에서 stoner 를 다시 연결하거나 세션을 다시 시작하세요.",
+    "en": "⚠ This session's stoner MCP server is still running an old version ({version}; installed: {installed}). If new tools or fixes are missing or you see an import error, reconnect stoner with /mcp or restart the session."
+  },
   "mcp.unsupported": {
     "ko": "지원 안 함: {method}",
     "en": "unsupported: {method}"

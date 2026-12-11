@@ -29,6 +29,12 @@ _EN = {
     "allow · 끄려면 stoner config set fast_read off": "allow · disable with stoner config set fast_read off",
     "{mode} · 켜려면 stoner config set fast_read allow": "{mode} · enable with stoner config set fast_read allow",
     "패키지 업데이트": "package updates",
+    "떠 있는 MCP 서버 버전": "running MCP server version", "MCP 서버 버전": "MCP server version",
+    "옛 코드 {n}개: {who}": "{n} on old code: {who}", "모두 설치본과 같음": "all match the installed version",
+    "세션 {sid}": "session {sid}",
+    "업그레이드 전 코드로 도는 MCP 서버 → 새 도구가 안 보이거나 import 오류. 그 세션에서 /mcp 로 stoner 를 다시 연결하거나 세션을 다시 시작":
+        "MCP servers still on pre-upgrade code → new tools missing or import errors. Reconnect stoner with /mcp in "
+        "that session or restart it",
     "필수": "required", "선택": "optional", "있음": "ok", "없음": "missing",
     "Python 3.11 이상": "Python 3.11+", "stoner 명령 (PATH)": "stoner command (PATH)",
     "에이전트 (Claude Code 또는 Codex)": "agent (Claude Code or Codex)",
@@ -215,6 +221,14 @@ def _integrations() -> _Integrations:
     return _Integrations(_hooks_installed(), _mcp_installed(), [p for p in install.SKILL_TARGETS if install.skill_linked(p)])
 
 
+def _stale_mcp(conn) -> list[str]:
+    from stoner import stale
+    try:
+        return stale.mcp_servers(conn)
+    except Exception:  # noqa: BLE001 — ps 를 못 읽어도 doctor 는 계속
+        return []
+
+
 def checks(*, root: str | None = None, integrations: _Integrations | None = None) -> list[Check]:
     from stoner import ingress, top_tools, worklog
 
@@ -250,6 +264,7 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
     from stoner.git_scan import scanner_binary  # git_scan 은 무거워서 점검할 때만
     conn = store.connect()
     up_to_date, update_text = updates.summary(conn)  # 확인은 주기 sync·top·status 가 하루 한 번 (바로: update --check)
+    stale_mcp = _stale_mcp(conn)  # #234: 업그레이드 전 코드로 떠 있는 MCP 서버 (세션 이름은 DB 에서)
     conn.close()
     brewed = distribution.brew_prefix() is not None
     scan_bin = scanner_binary()
@@ -273,6 +288,12 @@ def checks(*, root: str | None = None, integrations: _Integrations | None = None
         Check(t("hook 등록"), True, bool(hooks) and set(agents) <= set(hooks), ", ".join(hooks),
               t("없으면 세션 기록이 안 남음")),
         Check(t("MCP 서버 등록"), False, bool(mcp), ", ".join(mcp), t("없으면 에이전트가 메시지 도구를 못 씀 (CLI 는 됨)")),
+        Check(t("떠 있는 MCP 서버 버전"), False, not stale_mcp,
+              t("옛 코드 {n}개: {who}", n=len(stale_mcp), who=", ".join(stale_mcp[:8]) + (" …" if len(stale_mcp) > 8 else ""))
+              if stale_mcp else t("모두 설치본과 같음"),
+              t("업그레이드 전 코드로 도는 MCP 서버 → 새 도구가 안 보이거나 import 오류. 그 세션에서 /mcp 로 stoner 를 다시 연결하거나 "
+                "세션을 다시 시작"),
+              compact_label=t("MCP 서버 버전")),
         Check(t("스킬 연결"), False, bool(skills), ", ".join(skills), t("없으면 에이전트가 stoner 사용법을 모름")),
         Check(t("gh (GitHub CLI)"), False, bool(_which("gh")), _which("gh") or "",
               t("없으면 PR 상태·머지 감지·자동정리 판정 안 함")),

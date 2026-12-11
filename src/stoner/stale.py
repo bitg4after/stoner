@@ -60,11 +60,19 @@ def _kind(argv: list[str]) -> tuple[str, str] | None:
     return None
 
 
-def _old_install(exe: str, home: Path) -> bool:
-    """실행 파일이 지금 설치(~/.stoner) 밖의 절대 경로면 옛 설치. venv python 은 심볼릭 링크라 resolve 하지 않음."""
+def _under(path: str, folder: Path | str) -> bool:
+    return os.path.abspath(path).startswith(os.path.abspath(folder) + os.sep)
+
+
+def _old_install(exe: str, home: Path, brew: Path | None = None) -> bool:
+    """실행 파일이 지금 설치(~/.stoner) 밖의 절대 경로면 옛 설치. venv python 은 심볼릭 링크라 resolve 하지 않음.
+    brew: Homebrew 설치의 버전 없는 opt 경로 (…/opt/stoner). 그 아래나 그것이 가리키는 지금 버전 폴더(Cellar/stoner/<버전>)는
+    지금 설치, 다른 버전 폴더(업그레이드 전 Cellar)는 옛 설치 (#234)."""
     if not os.path.isabs(exe) or exe == str(Path.home() / ".local/bin/stoner"):
         return False
-    return not os.path.abspath(exe).startswith(os.path.abspath(home) + os.sep)
+    if brew is not None and (_under(exe, brew) or _under(exe, brew.resolve())):
+        return False
+    return not _under(exe, home)
 
 
 def scan(ps_out: str | None = None) -> list[Proc]:
@@ -73,8 +81,10 @@ def scan(ps_out: str | None = None) -> list[Proc]:
     if ps_out is None:
         ps_out = proc.run(["ps", "-axo", "pid=,ppid=,lstart=,command="],
                           env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, check=False) or ""
+    from stoner import distribution
     me = {os.getpid(), os.getppid()}
     home = store.stoner_home()
+    brew = distribution.brew_prefix()
     found = []
     for line in ps_out.splitlines():
         parts = line.split(None, 7)
@@ -89,7 +99,7 @@ def scan(ps_out: str | None = None) -> list[Proc]:
         if pid in me or start is None or not (k := _kind(argv)):
             continue
         kind, exe = k
-        found.append(Proc(pid, ppid, start, kind, parts[7], _old_install(exe, home)))
+        found.append(Proc(pid, ppid, start, kind, parts[7], _old_install(exe, home, brew)))
     return found
 
 
@@ -141,6 +151,17 @@ def report(conn=None) -> list[str]:
         tag = f" [{t('옛 설치')}]" if p.old_install else ""
         lines.append(f"  {p.kind:<6} pid {p.pid}{tag}  {who}  → {t(ADVICE[p.kind])}".rstrip())
     return lines
+
+
+def mcp_servers(conn=None) -> list[str]:
+    """doctor: 옛 코드로 떠 있는 MCP 서버 (#234). 세션을 알면 '세션 <앞 8자리>', 모르면 'pid <n>'."""
+    procs = [p for p in stale(scan()) if p.kind == "mcp"]
+    if conn is not None:
+        try:
+            attach_sessions(conn, procs)
+        except Exception:  # noqa: BLE001 — 표시용
+            pass
+    return [t("세션 {sid}", sid=p.session[:8]) if p.session else f"pid {p.pid}" for p in procs]
 
 
 def status_line() -> str | None:
