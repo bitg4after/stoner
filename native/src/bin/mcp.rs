@@ -114,7 +114,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if sender == "stoner" || sender.starts_with("external:") {
         return delegate("reserved sender");
     }
-    let mut kind = match a.get("kind") {
+    let kind = match a.get("kind") {
         None => "event",
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return bad_arg(),
@@ -195,34 +195,13 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
             }
         }
     }
-    let (mut to_type, mut to_value) = match to {
+    let (to_type, to_value) = match to {
         "broadcast" => ("broadcast", None),
         _ => match to.split_once(':') {
             Some((head, tail)) => (head, Some(tail.to_string())),
             None => (to, Some(String::new())),
         },
     };
-    if let Some(rt) = reply_to.filter(|s| !s.is_empty()) {
-        let orig: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT sender, ticket_key FROM message WHERE id = ?",
-                [rt],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((orig_sender, orig_ticket)) = orig else {
-            return delegate("답장 대상 없음");
-        };
-        if !db::session_exists(conn, &orig_sender)? {
-            return delegate("답장 대상 발신자가 세션이 아님");
-        }
-        kind = "reply";
-        to_type = "session";
-        to_value = Some(orig_sender);
-        if ticket.as_deref().is_none_or(str::is_empty) {
-            ticket = orig_ticket;
-        }
-    }
     // mailbox.send: 검증 실패(ValueError)는 Python 문구로
     let mut to_value = to_value.filter(|v| !v.is_empty());
     if !KINDS.contains(&kind)
