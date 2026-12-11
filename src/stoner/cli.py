@@ -312,7 +312,13 @@ _EN = {
     "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
     "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
-    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증":
+        "daily/weekly report (reads the DB only; run sync first for fresh state) · receipt: work receipt",
+    "receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)": "receipt: first day YYYY-MM-DD (default 30 days back from the last day)",
+    "receipt: 마지막 날 YYYY-MM-DD (기본 오늘)": "receipt: last day YYYY-MM-DD (default today)",
+    "receipt: 기간 일수 (--to 대신)": "receipt: number of days (instead of --to)",
+    "receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)": "receipt takes no --slack, --date or --prev (use --from, --to, --days)",
+    "--from·--to·--days 는 receipt 에서만 씀": "--from, --to and --days are for receipt only",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
     "소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)":
@@ -1672,8 +1678,8 @@ def _main() -> None:
     sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
     sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
     sched.add_argument("--summarize", action="store_true", help=t("report 에 요약 문단 추가 (summarizer 설정 필요)"))
-    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
-    rep.add_argument("kind", choices=["daily", "weekly"])
+    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증"))
+    rep.add_argument("kind", choices=["daily", "weekly", "receipt"])
     rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     rep.add_argument("--prev", action="store_true", help=t("직전 기간 (어제·지난주)"))
     rep.add_argument("--format", choices=["text", "md", "html", "json", "slack"], default="text")
@@ -1685,6 +1691,9 @@ def _main() -> None:
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
                      help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+    rep.add_argument("--from", dest="from_", help=t("receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)"))
+    rep.add_argument("--to", help=t("receipt: 마지막 날 YYYY-MM-DD (기본 오늘)"))
+    rep.add_argument("--days", type=int, help=t("receipt: 기간 일수 (--to 대신)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
@@ -1993,9 +2002,19 @@ def _main() -> None:
                                             args.summarize)
         else:
             install.uninstall_schedule() if args.uninstall else install.install_schedule(args.interval, args.dry_run)
+    elif args.command == "report" and args.kind == "receipt":
+        from datetime import date
+        from stoner import receipt
+        if args.slack or args.date or args.prev:
+            raise SystemExit(t("receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)"))
+        receipt.run(date.fromisoformat(args.from_) if args.from_ else None,
+                    date.fromisoformat(args.to) if args.to else None, args.days, args.format, args.out,
+                    args.summarize, args.open_)
     elif args.command == "report":
         from datetime import date
         from stoner import digest
+        if args.from_ or args.to or args.days:
+            raise SystemExit(t("--from·--to·--days 는 receipt 에서만 씀"))
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
     elif args.command == "approval":

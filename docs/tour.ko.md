@@ -48,6 +48,8 @@
 요일 막대로 그날만 보기 / 세션 화면 / 해야 할 일 (열린 메모 · 다음 할 일 · Jira 백로그)
 ![report 요일](images/report-day.png)
 ![report 세션](images/report-sessions.png)
+
+더 길게 돌아보려면 `stoner report receipt --open`: 최근 30일을 영수증 모양으로 — 프롬프트·세션, 일한 날, 잔디밭, 시간대·요일 막대, PR·티켓, `--summarize` 면 집중한 일·어려웠던 일·배운 것.
 ![report 해야 할 일](images/report-todo.png)
 
 색 팔레트는 만들 때마다 무작위 (기본 Sage 40%) — 예: Tokyo Night, White · Coral

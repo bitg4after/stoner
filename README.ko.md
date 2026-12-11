@@ -126,6 +126,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | PR·Jira 상태 최신으로 맞추기 | `stoner sync` (주기 sync 를 켜 두면 10분마다 자동) |
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
 | Dispatcher 주기 점검 | `stoner check` · [알림과 하루 두 번 요약 설정](docs/guide/periodic-check.ko.md) |
+| 한 달 동안 에이전트와 한 일 돌아보기 | `stoner report receipt` — 최근 30일(`--from`·`--to`·`--days`)을 감열지 영수증 모양으로: 보낸 프롬프트(Claude·Codex), 세션, 일한 날, 가장 많이 쓴 날·1시간, 잔디밭, 시간대·요일 막대, 저장소별 연 PR·머지한 PR, 티켓. `--summarize` 면 집중한 일·어려웠던 일·배운 것 추가. 프롬프트 원문은 자주 쓴 짧은 프롬프트 5개 외엔 찍지 않음 |
 | 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지, 열린 에이전트 탭도 판정해 '닫아도 됨'만 닫음) |
 | 메모 남기기·보기 | `stoner memo --title "배포 후 점검" "대시보드에서 lag 확인"` / `stoner memo` / `stoner memo --show <ID>` (한 건 전체. 제목 생략 시 입력의 첫 줄 사용. `--edit <ID>`에도 `--title` 사용 가능) (`--kind pending\|done\|approved`, `--by-kind` 로 종류별 보기. approved 는 `--source <24시간 안의 사용자 채널 메시지 ID> --until <최대 14일>` 필수. 열린 approved·pending 메모가 붙은 worktree 는 `stoner clean` 이 자동정리하지 않음) |
 | 지난 대화 세션 찾기 | `stoner search 로그인 리팩터링` (세션 제목 + 사용자가 쓴 말 + 에이전트 답변, 다시 여는 명령까지) |
