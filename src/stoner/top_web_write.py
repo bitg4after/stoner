@@ -99,6 +99,18 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
     권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김."""
+    task = tasks.get(conn, ref)
+    return _answer_ask(conn, task.owner if task else None, ref, payload, now)
+
+
+def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
+    """열린 할 일이 없는 세션의 확인창에 답함 (top_web_data._taskless_waits). 검사는 할 일 답과 같음."""
+    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
+        raise Rejected(404, "missingRow")
+    return _answer_ask(conn, sid, f"session:{sid}", payload, now)
+
+
+def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: float) -> dict:
     from stoner import remote
     if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
             or not all(isinstance(payload[key], str) for key in payload):
@@ -106,9 +118,8 @@ def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     answer = payload["answer"].strip()
     if not answer or len(answer) > 2000:
         raise ValueError
-    task = tasks.get(conn, ref)
     rows = remote._rows(conn, "token = ?", (payload["token"],))
-    if task is None or not rows or rows[0]["session_id"] != task.owner:
+    if owner is None or not rows or rows[0]["session_id"] != owner:
         raise Rejected(404, "missingRow")
     row = rows[0]
     if row["kind"] == "permission":
@@ -234,10 +245,11 @@ def _setting(conn, payload: dict) -> dict:
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
+    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/answer", path)
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
-    if not match:
+    if not match and not session:
         raise Rejected(404, "missingRow")
-    view, row_id, state_route = match.groups()
+    view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id) or (state_route and view != "tasks"):
         raise Rejected(404, "missingRow")
     ref = int(row_id) if row_id else None
@@ -248,6 +260,8 @@ def save(path: str, payload: object) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if session:
+            return _session_answer(conn, session.group(1), payload, now)
         if view == "tasks" and state_route == "/answer":
             return _task_answer(conn, ref, payload, now)
         if view == "tasks":

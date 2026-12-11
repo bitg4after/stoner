@@ -1051,3 +1051,156 @@ def test_work_row_leads_with_title_cleanup_and_pr_numbers(browser_api, seeded, m
     assert {"can clean", "check"} <= set(row["filters"])
     worktrees = dict(row["facts"])["Worktrees"].splitlines()
     assert any(line.startswith("web-old · ") for line in worktrees)
+
+
+def _claude_session(conn, sid, now, title="Tab task"):
+    conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES(?,'claude',?,?,?,?)",
+                 (sid, os.getpid(), now - 120, now - 120, title))
+
+
+def _open_wait(conn, sid, since, reason="permission", tool_use_id=None):
+    conn.execute("INSERT INTO session_wait(session_id,since,reason,tool_use_id) VALUES(?,?,?,?)", (sid, since, reason, tool_use_id))
+
+
+def _rows(browser_api, view="tasks"):
+    status, _, raw = browser_api(f"/api/{view}")
+    assert status == 200, raw
+    assert b"abc_credential_that_must_be_masked" not in raw
+    return json.loads(raw)["rows"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded, monkeypatch):
+    """컴퓨터에서 연 Claude 탭의 확인창은 remote_ask 에 recorded 로만 남음 → 웹에도 내용과 허용·거부가 보여야 함."""
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "tab-sid", now)
+        task_id = tasks.add(conn, "Tab task", now, owner="tab-sid")
+        _open_wait(conn, "tab-sid", now - 30, tool_use_id="tool-1")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, wait_key) "
+                     "VALUES ('rec1', 'tab-sid', 'permission', 'Bash', 'git push token=abc_credential_that_must_be_masked', "
+                     "'recorded', ?, 'tool-1')", (now - 30,))
+
+    def task_row():
+        return next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+
+    row = task_row()
+    assert row["state"] == "waiting-user"
+    assert row["ask"]["token"] == "rec1" and row["ask"]["summary"].startswith("git push") and "note" not in row["ask"]
+    assert "git push" in row["reason"]
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                 payload={"token": "rec1", "answer": "y"})
+    assert status == 200 and picked == [("rec1", "y")]
+
+    # 만료된 기록은 내용만 보이고 탭에서 답하게
+    with conn:
+        conn.execute("UPDATE remote_ask SET created_at = ? WHERE token = 'rec1'", (now - remote.ttl(conn) - 60,))
+        conn.execute("UPDATE session_wait SET since = ? WHERE session_id = 'tab-sid'", (now - remote.ttl(conn) - 60,))
+    ask = task_row()["ask"]
+    assert ask["note"] == "tab" and "token" not in ask and ask["summary"].startswith("git push")
+
+    # 보기 질문은 보낸(sent) 것만 웹 답이 되므로 보기를 글로 보이고 탭에서
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'rec1'")
+        conn.execute("UPDATE session_wait SET reason = 'question', since = ?, tool_use_id = NULL WHERE session_id = 'tab-sid'", (now - 10,))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at) "
+                     "VALUES ('rec2', 'tab-sid', 'choice', 'AskUserQuestion', '어느 쪽?', '[\"A\", \"B\"]', 'recorded', ?)", (now - 5,))
+    ask = task_row()["ask"]
+    assert ask == {"kind": "choice", "tool": "AskUserQuestion", "summary": "어느 쪽?", "options": ["A", "B"], "note": "tab"}
+
+    # 기록이 없으면 (원격 해소 꺼짐 등) 무엇인지 몰라도 어디서 답하는지
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'rec2'")
+        conn.execute("UPDATE session_wait SET reason = 'permission' WHERE session_id = 'tab-sid'")
+    row = task_row()
+    assert row["ask"] == {"kind": "permission", "tool": "", "summary": "", "options": [], "note": "tab"}
+    assert "Answer in the tab" in row["reason"]
+
+
+def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seeded):
+    conn, task_id = seeded
+    now = time.time()
+    with conn:
+        _open_wait(conn, "web-sid", now - 60)  # 'web-sid' 는 Codex 세션
+    row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    assert row["ask"] == {"kind": "permission", "tool": "Codex", "summary": "", "options": [], "note": "codex"}
+    assert "Answer in the Codex tab" in row["reason"]
+
+    # 확인창 없이 손으로 둔 사용자 답 대기
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = 'web-sid'", (now,))
+        tasks.update(conn, task_id, now, state="waiting-user")
+    row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    assert row["ask"] == {"kind": "reply", "tool": "", "summary": "", "options": [], "note": "reply"}
+    assert "Waiting for your reply" in row["reason"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_needs_you_reply_choices_become_buttons(browser_api, seeded):
+    conn, task_id = seeded
+    now = time.time()
+    with conn:
+        handoff = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid",
+                               body="work", now=now - 100)
+        conn.execute("UPDATE task SET handoff_id = ? WHERE id = ?", (handoff, task_id))
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp", body="어느 쪽?",
+                             now=now - 50, reply_to=handoff,
+                             choices={"question": "어느 쪽?", "options": [{"label": "A"}, {"label": "B"}],
+                                      "show_on_web": True})
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now - 40, move=False, reply_id=reply)
+    row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    assert row["ask"] == {"kind": "reply", "tool": "", "summary": "", "options": ["A", "B"], "note": "reply"}
+    assert row["message"] == {"to": "web-sid", "replyTo": handoff}  # 보기 버튼은 이 회신 경로로 보냄
+    assert row["reason"].count("어느 쪽?") == 1
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True)
+def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seeded, monkeypatch):
+    """할 일이 declined 등으로 닫힌 세션의 확인창도 '내 답 필요' 와 세션 탭에 '할 일 없음' 으로 보임."""
+    from stoner import remote
+
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "lone-sid", now, title="PR review tab")
+        declined = tasks.add(conn, "Old review", now - 500, owner="lone-sid")
+        tasks.update(conn, declined, now - 400, state="declined")
+        _open_wait(conn, "lone-sid", now - 90, tool_use_id="tool-9")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, wait_key) "
+                     "VALUES ('lone1', 'lone-sid', 'permission', 'Bash', 'gh pr view 230', 'recorded', ?, 'tool-9')", (now - 90,))
+        # 끝난 세션의 남은 대기는 안 보임
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,ended_at,title) "
+                     "VALUES('gone-sid','claude',?,?,?,?,'Gone')", (os.getpid(), now - 300, now - 300, now - 200))
+        _open_wait(conn, "gone-sid", now - 250)
+    rows = _rows(browser_api)
+    lone = next(row for row in rows if row["id"] == "session:lone-sid")
+    assert not any(row["id"] == "session:gone-sid" for row in rows)
+    assert not any(row["id"] == "session:web-sid" for row in rows)  # 열린 할 일이 있으면 그 할 일 줄로
+    assert lone["state"] == "waiting-user" and lone["tone"] == "warn"
+    assert lone["reason"].startswith("No task") and "Close the tab if not needed" in lone["reason"]
+    assert lone["ask"]["path"] == "/api/sessions/lone-sid/answer" and lone["ask"]["summary"] == "gh pr view 230"
+    assert lone["links"][0][:2] == ["sessions", "lone-sid"]
+    sessions = _rows(browser_api, "sessions")
+    assert any(row["id"] == "lone-sid" and row["cells"][4].startswith("No task") for row in sessions)
+
+    picked = []
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    status, _, raw = browser_api("/api/sessions/lone-sid/answer", method="POST", same_origin=True,
+                                 payload={"token": "lone1", "answer": "y"})
+    if "token" not in lone["ask"]:  # 보기 전용 화면: 답할 token 을 주지 않고 쓰기도 막음
+        assert status == 405 and picked == []
+        return
+    assert status == 200, raw
+    assert json.loads(raw) == {"id": "session:lone-sid", "result": "✅ 허용함"} and picked == [("lone1", "y")]
+    # 다른 세션의 token 이나 끝난 세션은 거절
+    status, _, _ = browser_api("/api/sessions/web-sid/answer", method="POST", same_origin=True,
+                               payload={"token": "lone1", "answer": "y"})
+    assert status == 404
+    status, _, _ = browser_api("/api/sessions/gone-sid/answer", method="POST", same_origin=True,
+                               payload={"token": "lone1", "answer": "y"})
+    assert status == 404
