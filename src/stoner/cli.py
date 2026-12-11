@@ -558,6 +558,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     _push(conn)
     from stoner import updates
     updates.check(conn, time.time())  # 하루 한 번만 실제로 원격을 받아 봄 (주기 sync 가 알림 갱신을 맡음)
+    updates.notify_dispatcher(conn, time.time())  # 업데이트가 있으면 하루 한 번 dispatcher 에게
     from stoner import search
     try:  # 대화 검색 색인을 미리 맞춰 둠 (첫 검색이 대화 기록 원본을 다 읽지 않게). 캐시라 실패해도 sync 는 끝냄
         search.refresh()
