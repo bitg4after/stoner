@@ -22,6 +22,9 @@ DEFAULT_TTL = 3 * 86400
 BODY_LIMIT = 4000
 ATTACH_MAX = 50 * 1024 * 1024  # Telegram Bot API sendDocument 상한
 
+# 자기 메시지에 답장하는데 그 메시지의 받는 곳도 자기 자신 (#233): 배달 0건이 되므로 보내지 않고 거절
+SELF_REPLY = "#{id} 는 자기가 보낸 메시지이고 받는 곳도 자기 자신 — 답장이 아무에게도 가지 않음. --to 로 받을 곳(예: role:dispatcher)을 정해 보낼 것"
+
 _EN = {"to_value 필요": "to_value required",
        "경고: dispatcher 세션({session})의 프로세스 시작 시각 기록이 없어 기존 PID 확인을 사용함":
            "Warning: dispatcher session {session} has no recorded process start time. Using the legacy PID check.",
@@ -58,7 +61,9 @@ _EN = {"to_value 필요": "to_value required",
        "off 면 작업 세션이 채널·다른 세션으로 바로 보냄 (기본 on: dispatcher 경유)":
            "off lets working sessions send straight to channels and other sessions (default on: via the dispatcher)",
        "이 글자 수를 넘는 본문은 보내되 발신 세션에 줄이라고 경고 (기본 600, 0 이면 끔)":
-           "bodies longer than this are sent, but the sender is told to shorten them (default 600, 0 = off)"}
+           "bodies longer than this are sent, but the sender is told to shorten them (default 600, 0 = off)",
+       SELF_REPLY: "#{id} is your own message and was addressed to you as well — a reply would reach no one. "
+                   "Choose the recipient with --to (e.g. role:dispatcher)"}
 t = i18n.translator(_EN)
 REASSIGN_OUTSIDE_ROOT = ("--reassign 은 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. "
                          "작업 폴더 안에서 띄우거나 --reassign 없이 보낼 것")
@@ -353,11 +358,15 @@ def _unguardable(conn, to_type: str, to_value: str | None) -> bool:
     return False
 
 
-def reply_target(conn: sqlite3.Connection, message_id: str) -> tuple[str, str, str | None] | None:
+def reply_target(conn: sqlite3.Connection, message_id: str,
+                 sender: str | None = None) -> tuple[str, str | None, str | None] | None:
     """답장 주소 (to_type, to_value, 원 메시지 티켓). 원 발신자가 세션이면 그 세션, external:<채널> 이면 그 채널.
     stoner 가 보낸 handoff(M1c 재배정, assignment.reassign)면 dispatcher 역할로.
+    원 발신자가 답장하는 세션(sender) 자신이면 원 메시지의 받는 곳으로 (메일의 '보낸 편지에 답장'과 같음, #233).
+    그 받는 곳도 자기 자신이면 ValueError (배달 0건이 되므로).
     원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 알림 등) None."""
-    orig = conn.execute("SELECT sender, ticket_key, kind FROM message WHERE id = ?", (message_id,)).fetchone()
+    orig = conn.execute("SELECT sender, ticket_key, kind, to_type, to_value FROM message WHERE id = ?",
+                        (message_id,)).fetchone()
     if not orig:
         return None
     if orig[0] == "stoner" and orig[2] == "handoff":
@@ -369,8 +378,18 @@ def reply_target(conn: sqlite3.Connection, message_id: str) -> tuple[str, str, s
     if orig[0].startswith(EXTERNAL_PREFIX):
         return "channel", orig[0].removeprefix(EXTERNAL_PREFIX), orig[1]
     if store.session_exists(conn, orig[0]):
+        if sender and _same_session(conn, orig[0], sender):
+            to_type, to_value = orig[3], orig[4]
+            if to_type == "session" and _same_session(conn, to_value, sender):
+                raise ValueError(t(SELF_REPLY, id=message_id))
+            return to_type, to_value, orig[1]
         return "session", orig[0], orig[1]
     return None
+
+
+def _same_session(conn: sqlite3.Connection, a: str | None, b: str | None) -> bool:
+    """합쳐진(이어진) 옛 세션 ID 도 같은 세션으로 봄."""
+    return bool(a and b) and store.resolve_session(conn, a) == store.resolve_session(conn, b)
 
 
 def _matches(msg: Message, session_id: str, agent: str, worktrees: set[str], tickets: set[str]) -> bool:

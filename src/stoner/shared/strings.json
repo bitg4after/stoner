@@ -47,8 +47,8 @@
     "en": "send a message (stoner message v1). A handoff wakes the receiving session"
   },
   "mcp.send_reply_to": {
-    "ko": "답장할 메시지 ID (to 대신 원 발신자에게 감)",
-    "en": "ID of the message to reply to (goes to the original sender instead of `to`)"
+    "ko": "답장할 메시지 ID (to 대신 원 발신자에게 감. 자기가 보낸 메시지면 그 메시지의 받는 곳으로)",
+    "en": "ID of the message to reply to (goes to the original sender instead of `to`; for your own message, to its recipient)"
   },
   "mcp.send_choices": {
     "ko": "답장에 붙이는 질문과 순서가 있는 보기. show_on_web 은 웹에서 보여도 되는 내용일 때만 켬",

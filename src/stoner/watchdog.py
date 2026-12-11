@@ -16,6 +16,9 @@ from functools import cache
 from stoner import adapters, health, i18n, mailbox, store
 from stoner.proc import TRUSTED_PS, run, start_id
 
+SELF_KIND = "self-addressed"  # watchdog 기록 종류: 보낸 세션 자신에게 간 메시지마다 한 번 (#233)
+SELF_NOTICE = "⚠️ #{id} ({kind}) 가 보낸 세션 {name} 자신에게 가서 아무에게도 배달되지 않음 — --to 로 받을 곳(예: role:dispatcher)을 정해 다시 보낼 것"
+
 _EN = {
     "❓ 사용자에게 한 질문이 답 없이 만료됨 — 다시 물을지 정하세요 (끝난 일이면 stoner memo --done ID)": (
         "❓ questions to the user expired unanswered — decide whether to ask again (if the work is done: stoner memo --done ID)"),
@@ -64,6 +67,8 @@ _EN = {
     "⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음": "⏳ {name} got #{id} {min} min ago with no ack or reply",
     "watchdog: {sid} 깨우기 {n}회차 → {tried}": "watchdog: {sid} wake attempt {n} → {tried}",
     "watchdog: {sid} Codex cmux → {tried}": "watchdog: {sid} Codex cmux → {tried}",
+    SELF_NOTICE: "⚠️ #{id} ({kind}) went to its own sender {name} and reaches no one. "
+                 "Resend it with --to naming the recipient (e.g. role:dispatcher)",
     "{h}시간": "{h}h", "{m}분": "{m}m", "{s}초": "{s}s",
 }
 t = i18n.translator(_EN)
@@ -661,6 +666,41 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
         alerts.append(Alert(text, msgs[0][0]))
     if stall_sec > 0:
         alerts.extend(_stalled(conn, now, stall_sec, busy_sec, exclude, locate))
+    alerts.extend(_self_addressed(conn, now))
+    return alerts
+
+
+def _self_addressed(conn, now: float) -> list[Alert]:
+    """보낸 세션 자신에게 간 깨울 메시지(handoff·reply·wake). 자기 메시지는 전달하지 않으므로 배달 0건으로 조용히 남음
+    (undelivered 도 뺌, #233). 메시지마다 한 번: 보낸 세션과 dispatcher 에 알림. dispatcher 가 없거나 보낸 쪽이
+    dispatcher 면 채널 알림으로."""
+    from stoner import ingress
+    rows = conn.execute(
+        "SELECT m.id, m.kind, m.sender FROM message m WHERE m.to_type = 'session' AND m.sender = m.to_value "
+        "AND (m.expires_at IS NULL OR m.expires_at > ?1) AND m.created_at > ?2 "
+        "AND (m.priority = 'wake' OR m.kind IN ('handoff', 'reply')) "
+        "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id) "
+        "AND NOT EXISTS (SELECT 1 FROM watchdog w WHERE w.kind = ?3 AND w.ref = m.id) ORDER BY m.created_at",
+        (now, now - WINDOW, SELF_KIND)).fetchall()
+    if not rows:
+        return []
+    role = ingress.get_role(conn)
+    alerts = []
+    for mid, kind, sender in rows:
+        s = load_session(conn, sender)
+        text = t(SELF_NOTICE, id=mid, kind=kind, name=s.name if s else sender[:8])
+        to_dispatcher = role and store.resolve_session(conn, sender) != role.session_id
+        with conn:
+            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) VALUES (?, ?, ?, 0, ?)",
+                         (SELF_KIND, mid, now, now))
+            if s:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sender, body=text,
+                             now=now, reply_to=mid)
+            if to_dispatcher:
+                mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=role.session_id,
+                             body=text, now=now, reply_to=mid)
+        if not to_dispatcher:
+            alerts.append(Alert(text, mid))
     return alerts
 
 
