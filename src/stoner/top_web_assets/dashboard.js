@@ -495,6 +495,7 @@ function settingSections(state, rows, built) {
       out.push(tr);
     }
     if (!section || open) {
+      if (section) built[index].classList.add("in-section");  // 머리줄 아래로 들여쓴 하위 행
       if (section && section === openedSection) built[index].classList.add("section-appear");
       out.push(built[index]);
     }
