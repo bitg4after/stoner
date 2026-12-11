@@ -334,6 +334,8 @@ _EN = {
     "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
         "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
     "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
+    "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)":
+        "AI diagnosis command for top's tools (checks and logs on stdin → stdout, default claude -p --model sonnet · e.g. codex exec -m gpt-6-luna)",
     "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
     "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)":
         "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
@@ -1114,7 +1116,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
-CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
+CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본 claude -p --model sonnet · 예: codex exec -m gpt-6-luna)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
                "lang": "표시 언어 ko|en",
                "reminders_list": "미리알림에 보낼 목록 이름 (기본 stoner)",
                "reminders_title": "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)",

@@ -14,6 +14,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - A dispatcher stuck at its own risky-action prompt is now detected as a prompt, not as "not responding". The watchdog alerts after `failover_dialog_sec`, auto-denies after `failover_deny_sec`, and if the prompt is still open after the new `failover_dialog_replace_sec` (default 10 min, 0 = off) it replaces the dispatcher without waiting for a button. Before, such a prompt was taken for closed as soon as its notice was posted, so the dispatcher sat for over an hour. The dispatcher's own prompt notices, in the channel and in the approval chat, now say that the dispatcher is stuck and channel requests are waiting.
+### Added
+
+- TUI Settings › Tools: restart `stoner listen`, run `stoner doctor`, and an AI diagnosis that sends the doctor result and the tails of the listen and watchdog logs (credentials masked) to `doctor_command` (default `claude -p --model sonnet`, e.g. `codex exec -m gpt-6-luna`). A configured `doctor_command` must be approved in a terminal like other command keys. Its setting sits under the new **Doctor** topic.
+
 ### Changed
 
 - The Stoner configuration page (TUI and web) lists every `stoner config` key by topic with a description. Plain values such as report nudges, tab lanes and watchdog timings can be edited there; shell commands, approval keys, permission-widening keys and secrets stay read-only with the terminal command to use. The first Settings screen now says what each item means. The web Settings tab adds "Edit as JSON" to save several editable keys at once; nothing is saved if any entry is invalid.

@@ -11,10 +11,28 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_tools, updates
 
 _EN = {
     "Stoner 설정": "Stoner configuration",
+    "도구": "Tools", "설정 › 도구": "Settings › Tools", "listen 다시 시작·doctor 점검·AI 진단": "Restart listen · doctor · AI diagnosis",
+    "실행 중…": "Running…", "결과 있음": "Result ready",
+    "기본: {command}": "Default: {command}", "설정한 명령 (승인됨)": "Configured command (approved)",
+    "설정한 명령 · 승인 필요: stoner config approve {key}": "Configured command · needs approval: stoner config approve {key}",
+    "listen 다시 시작": "Restart listen",
+    "Enter: 채널 수신(stoner listen)을 끄고 바로 다시 띄움 (launchd)":
+        "Enter: stop channel listening (stoner listen) and start it again (launchd)",
+    "doctor 점검": "Doctor check", "Enter: stoner doctor 실행 (설치·연동 점검)": "Enter: run stoner doctor (install and integration checks)",
+    "AI 진단": "AI diagnosis",
+    "Enter: doctor 결과·listen·watchdog 로그를 AI 에게 보내 원인과 고칠 방법을 받음":
+        "Enter: send doctor results and listen/watchdog logs to an AI for causes and fixes",
+    "doctor 결과 보기": "View doctor result", "AI 진단 결과 보기": "View AI diagnosis",
+    "AI 진단 명령 바꾸기": "Change the AI diagnosis command",
+    "Stoner 설정 › doctor 진단 (doctor_command)": "Stoner configuration › Doctor (doctor_command)",
+    "doctor 결과": "Doctor result", "AI 진단 결과": "AI diagnosis", "결과 없음": "No result",
+    "doctor 점검 시작 · 끝나면 결과 줄이 생김": "Doctor started · a result row appears when done",
+    "AI 진단 시작 · 끝나면 결과 줄이 생김": "AI diagnosis started · a result row appears when done",
+    "이미 실행 중": "Already running",
     "설정 › Stoner 설정": "Settings › Stoner configuration",
     "설정 › Stoner 설정 › {name}": "Settings › Stoner configuration › {name}",
     "‹ Stoner 설정으로": "‹ Stoner configuration", "{n}개 · 고칠 수 있음 {m}": "{n} · {m} editable",
@@ -594,6 +612,8 @@ def settings_section(conn, page: str | None = None) -> Section:
         return Section(t("설정 › 운영 브랜치"), items, tab=t("설정"), headers=headers)
     if page == "peer":
         return _peer_settings(conn, headers)
+    if page == "tools":
+        return _tools_settings(conn, headers)
     lang = i18n.lang()
     style = store.get_setting(conn, "tui_style", "badge")
     palette = store.get_setting(conn, "palette", "terminal")
@@ -622,7 +642,37 @@ def settings_section(conn, page: str | None = None) -> Section:
     items.append(cell_item([(t("Stoner 설정"), "accent"), ("", ""),
                             (t("stoner config 전체를 주제별로 (리포트·작업 세션·탭 정리·dispatcher 등)") + " · " + t("Enter 열기"),
                              "muted")], "setting", "page:config"))
+    items.append(cell_item([(t("도구"), "accent"), ("", ""),
+                            (t("listen 다시 시작·doctor 점검·AI 진단") + " · " + t("Enter 열기"), "muted")],
+                           "setting", "page:tools"))
     return Section(t("설정"), items, tab=t("설정"), headers=headers)
+
+
+def _tools_settings(conn, headers) -> Section:
+    """설정 › 도구. doctor·AI 진단은 뒤에서 돌고, 끝나면 결과 줄이 생김 (Enter 로 보기)."""
+    def state(name):
+        return t("실행 중…") if name in top_tools.RUNNING else t("결과 있음") if name in top_tools.RESULTS else t("실행")
+
+    setting = store.get_setting(conn, top_tools.COMMAND, "")
+    command = (t("기본: {command}", command=top_tools.DEFAULT) if not setting
+               else t("설정한 명령 (승인됨)") if store.command_approved_view(conn, top_tools.COMMAND, setting)
+               else t("설정한 명령 · 승인 필요: stoner config approve {key}", key=top_tools.COMMAND))
+    items = [
+        cell_item([(t("‹ 설정으로"), "accent"), ("", ""), (t("Enter·← 로 돌아가기"), "muted")], "setting", "page:"),
+        cell_item([(t("listen 다시 시작"), "accent"), (t("실행"), "badge"),
+                   (t("Enter: 채널 수신(stoner listen)을 끄고 바로 다시 띄움 (launchd)"), "muted")], "setting", "tool:listen"),
+        cell_item([(t("doctor 점검"), "accent"), (state("doctor"), "badge"),
+                   (t("Enter: stoner doctor 실행 (설치·연동 점검)"), "muted")], "setting", "tool:doctor"),
+        cell_item([(t("AI 진단"), "accent"), (state("ai"), "badge"),
+                   (t("Enter: doctor 결과·listen·watchdog 로그를 AI 에게 보내 원인과 고칠 방법을 받음") + " · " + command,
+                    "muted")], "setting", "tool:ai"),
+    ]
+    for name, label in (("doctor", t("doctor 결과 보기")), ("ai", t("AI 진단 결과 보기"))):
+        if name in top_tools.RESULTS:
+            items.append(cell_item([(label, "accent"), ("", ""), (t("Enter 열기"), "muted")], "tool", name))
+    items.append(cell_item([(t("AI 진단 명령 바꾸기"), "accent"), ("", ""),
+                            (t("Stoner 설정 › doctor 진단 (doctor_command)"), "muted")], "setting", "page:config:doctor"))
+    return Section(t("설정 › 도구"), items, tab=t("설정"), headers=headers)
 
 
 def _peer_settings(conn, headers) -> Section:
@@ -1395,6 +1445,9 @@ def detail(conn, kind: str, ref: str, now: float, root: str, herdr: dict | None 
     if kind == "clean":  # C: 정리(AI) — stoner clean --ai 미리보기·고른 것 적용 (top_clean)
         from stoner import top_clean
         return top_clean.t("정리(AI)"), top_clean.tui_lines(now)
+    if kind == "tool":
+        title = t("doctor 결과") if ref == "doctor" else t("AI 진단 결과")
+        return title, (top_tools.RESULTS.get(ref) or t("결과 없음")).splitlines()
     if kind == "unit":
         return _unit_detail(conn, ref, now, root, expanded)
     if kind in ("session", "open_session"):
@@ -2080,6 +2133,9 @@ class App:
                 conn.close()
             self.reload()
             return
+        if item and item.kind == "setting" and item.ref.startswith("tool:"):
+            self.run_tool(item.ref.split(":", 1)[1])
+            return
         if item and item.kind == "setting" and item.ref.startswith("config_ro:"):
             self.message = top_config.read_only_note(item.ref.split(":", 1)[1])
             return
@@ -2108,6 +2164,26 @@ class App:
             self.message = t("열 수 없는 항목")
             return
         self.open_detail(item.kind, item.ref)
+
+    def run_tool(self, name: str) -> None:
+        if name == "listen":
+            _, text = top_tools.restart_listen()
+            self.message = text.splitlines()[-1] if text else ""
+        elif name == "doctor":
+            started = top_tools.start("doctor", top_tools.doctor_report)
+            self.message = t("doctor 점검 시작 · 끝나면 결과 줄이 생김") if started else t("이미 실행 중")
+        else:
+            conn = store.connect()
+            try:
+                command = top_tools.command(conn)
+            except PermissionError as exc:
+                self.message = str(exc)
+                return
+            finally:
+                conn.close()
+            started = top_tools.start("ai", lambda: top_tools.diagnose(command, top_tools.doctor_report()))
+            self.message = t("AI 진단 시작 · 끝나면 결과 줄이 생김") if started else t("이미 실행 중")
+        self.reload()
 
     def save_config(self, key: str, value: str) -> bool:
         if not top_config.valid(key, value):

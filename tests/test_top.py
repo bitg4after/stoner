@@ -2065,6 +2065,64 @@ def test_stoner_config_read_only_and_number_keys(db):
     assert store.get_setting(conn, nudge.NEXT_AT, "") == ""  # 권유 시각을 다시 셈
 
 
+def test_tools_page_runs_doctor_and_ai(db, monkeypatch):
+    from stoner import setup, top_tools
+
+    conn, _ = db
+    monkeypatch.setattr(top_tools, "RESULTS", {})
+    monkeypatch.setattr(setup, "doctor", lambda: print("✗ token=abc_credential_that_must_be_masked"))
+    ran = []
+
+    def fake_diagnose(command, report):
+        ran.append((command, report))
+        return "AI 답"
+    monkeypatch.setattr(top_tools, "diagnose", fake_diagnose)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("tools")
+
+    def press(ref):
+        items = app.sections[app.active].items
+        app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == ref)
+        app.handle(10, 40)
+
+    for name in ("doctor", "ai"):
+        press(f"tool:{name}")
+        for _ in range(200):
+            if name not in top_tools.RUNNING:
+                break
+            time.sleep(0.01)
+    assert "abc_credential_that_must_be_masked" not in top_tools.RESULTS["doctor"]
+    assert ran[0][0] == top_tools.DEFAULT and top_tools.RESULTS["ai"] == "AI 답"
+    app.reload()
+    press("ai")  # 결과 줄 → 상세
+    assert app.detail[1] == ["AI 답"]
+
+    app.detail = None
+    store.init_approvals(conn)  # 실제 DB 처럼 처음 승인 이전은 끝난 상태로
+    with conn:
+        store.set_setting(conn, top_tools.COMMAND, "codex exec -m gpt-6-luna")
+    app.reload()
+    press("tool:ai")
+    assert "stoner config approve doctor_command" in app.message and len(ran) == 1
+    with conn:
+        store.approve_setting(conn, top_tools.COMMAND)
+    assert top_tools.command(conn) == "codex exec -m gpt-6-luna"
+
+
+def test_diagnose_sends_scrubbed_logs_on_stdin(tmp_path, monkeypatch):
+    from stoner import ingress, top_tools
+
+    log = tmp_path / "listen.log"
+    log.write_text("old\n" * 100 + "token=abc_credential_that_must_be_masked\n")
+    monkeypatch.setattr(ingress, "listen_log_path", lambda: log)
+    answer = top_tools.diagnose("cat", "doctor 결과")
+    assert "doctor 결과" in answer and "listen.log" in answer and "abc_credential_that_must_be_masked" not in answer
+    assert answer.count("old") == top_tools.LOG_LINES - 1
+    assert "종료 코드 3" in top_tools.diagnose("sh -c 'exit 3'", "")
+
+
 def top_config_valid(key, value):
     return top.top_config.valid(key, value)
 
