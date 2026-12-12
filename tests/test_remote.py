@@ -2192,3 +2192,79 @@ def test_choice_keeps_the_request_that_started_the_turn(disp, monkeypatch, origi
         press(conn, channel, f"ra:{token}:2", question, 111.0, chat="56")
     expected = (0, "stale") if origin == "prompt_while_answering" else (1, "done")
     assert (len(calls["keys"]), state(conn, token)) == expected
+
+
+# ---------- stoner guard(PreToolUse ask)가 띄운 확인 창 ----------
+
+GUARD_ASK = "grep -rn 'launchctl setenv' docs"  # legacy 판정이 stoner 설정 보호로 확인을 냄
+
+
+def guard_ask(session_id="s1", command=GUARD_ASK, tool_use_id="toolu_g1"):
+    from stoner import guard
+    out = guard.check({"session_id": session_id, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                       "tool_input": {"command": command}, "cwd": "/tmp", "tool_use_id": tool_use_id})
+    return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
+
+
+def rows(conn, sid="s1"):
+    return conn.execute("SELECT token, state, mode, summary FROM remote_ask WHERE session_id = ? ORDER BY created_at",
+                        (sid,)).fetchall()
+
+
+def test_guard_ask_goes_out_like_a_permission_prompt(env):
+    """guard 가 PreToolUse 에서 ask 를 낸 창에 PermissionRequest 가 오지 않아도 기록돼, Notification 이 채널로 올림."""
+    conn, calls = env
+    ch = ButtonChannel()
+    assert guard_ask() == "ask"
+    (token, st, mode, summary), = rows(conn)
+    assert st == "recorded" and mode is None and GUARD_ASK in summary
+    assert notify(106.0) == token
+    calls["screen"] = dialog(GUARD_ASK)
+    remote.flush(conn, ch, 107.0, CHAT)
+    assert "권한 확인" in ch.sent[0] and GUARD_ASK in ch.sent[0]
+
+
+def test_guard_ask_and_permission_request_share_one_row(env):
+    """PermissionRequest 도 같은 창으로 오면 새 행을 만들지 않음 (tool_use_id 는 PermissionRequest 에 없어 도구·입력으로 맞춤)."""
+    conn, _ = env
+    assert guard_ask() == "ask"
+    first = rows(conn)
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": GUARD_ASK}, "cwd": "/tmp"}, 101.0)
+    assert rows(conn) == first
+    assert notify(106.0) == first[0][0]
+
+
+def test_guard_ask_row_gives_way_to_the_away_record(env):
+    conn, _ = env
+    with conn:
+        store.set_setting(conn, remote.AWAY, "on")
+    assert guard_ask() == "ask"
+    remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                                  "tool_input": {"command": GUARD_ASK}, "cwd": "/tmp"}, 101.0)
+    assert sorted((st, mode or "") for _, st, mode, _ in rows(conn)) == [("queued", "away-key"), ("skipped", "")]
+
+
+def test_guard_ask_records_nothing_for_codex_or_when_off(env):
+    conn, _ = env
+    hook.handle("codex", {"session_id": "c1", "hook_event_name": "SessionStart", "cwd": "/tmp"}, 10.0)
+    assert guard_ask("c1") == "ask" and rows(conn, "c1") == []
+    with conn:
+        store.set_setting(conn, remote.ENABLED, "off")
+    assert guard_ask() == "ask" and rows(conn) == []
+
+
+def test_failover_handoff_counts_as_channel_work(monkeypatch):
+    """dispatcher 가 넘긴 일을 failover 가 다른 세션에 다시 넘기면(발신자 stoner) 그 세션도 채널 작업."""
+    monkeypatch.setattr(remote, "from_channel", FROM_CHANNEL)
+    conn = store.connect()
+    now = 1000.0
+    with conn:
+        for sid in ("next", "noted"):
+            store.insert_session(conn, sid, "claude", None, [], "/repo", None, now)
+        for mid, kind, to in (("f1", "handoff", "next"), ("f2", "event", "noted")):
+            conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, priority, state, created_at) "
+                         "VALUES (?, ?, 'stoner', 'session', ?, 'x', 'normal', 'open', ?)", (mid, kind, to, now))
+            conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
+                         "VALUES (?, ?, 'hook-inject', 'delivered', ?)", (mid, to, now))
+    assert remote.from_channel(conn, "next") and not remote.from_channel(conn, "noted")

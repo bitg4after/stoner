@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- Confirmation prompts raised by the stoner guard ("Needs your confirmation …") now reach Telegram, the web view and the dispatcher like any other permission prompt, instead of leaving worker sessions stuck until failover. Work handed on by failover also counts as channel work for these notices.
 - A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#233)
 
 ## [0.2.7] - 2026-12-12

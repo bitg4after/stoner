@@ -435,7 +435,19 @@ def _clip(text: str, n: int = SUMMARY_MAX) -> str:
 
 def record_permission(conn, sid: str, payload: dict, now: float, mode: str | None = None) -> str | None:
     """PermissionRequest: 확인 창에 뜰 내용을 기록. 평소(state=recorded)는 Notification 이 오면 보낼 차례가 되고,
-    자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued)."""
+    자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued).
+    같은 확인 창을 guard(PreToolUse ask, record_guard_ask)가 먼저 기록했으면 평소는 그 행을 그대로 쓰고,
+    자리 비움은 이 행으로 대신함 (Notification 이 같은 창을 두 번 올리지 않게)."""
+    from stoner import waittab
+    key = waittab.tool_key(payload)
+    if key:
+        prev = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND wait_key = ? AND kind = 'permission' "
+                            "AND state = 'recorded' AND mode IS NULL AND created_at > ? ORDER BY created_at DESC LIMIT 1",
+                            (sid, key, now - ttl(conn))).fetchone()
+        if prev and not mode:
+            return prev[0]
+        if prev:
+            conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (prev[0],))
     tool = str(payload.get("tool_name") or "")
     data = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     kind, options, summary = "permission", None, summarize(tool, data)
@@ -469,7 +481,6 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
             dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
             if not safe(conn, real_tool, data, dirs + ([cwd] if cwd else [])):
                 kind_danger = DANGER_UNSAFE
-    from stoner import waittab
     token = secrets.token_hex(8)
     request = owner = chat = None
     if kind == "choice" and not mode:
@@ -491,6 +502,27 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                   request, owner, chat))
     _ledger(conn, now, token)
     return token
+
+
+def record_guard_ask(payload: dict, now: float) -> str | None:
+    """stoner guard(PreToolUse)가 ask 를 낸 Claude 확인 창을 기록. PreToolUse 가 띄운 창에는 PermissionRequest hook 이
+    오지 않을 수 있어서(문서에 없음, 실측으로 remote_ask 가 비어 작업 세션이 failover 까지 멈춤) 여기서 recorded 로 남김 →
+    Notification(permission_prompt)이 평소처럼 채널·dispatcher 로 올림. PermissionRequest 도 오면 같은 행을 씀.
+    키는 PermissionRequest 와 같게 도구 이름·입력(input_key) 으로 (PermissionRequest 입력에는 tool_use_id 가 없음)."""
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    conn = store.connect()
+    try:
+        if not enabled(conn) or not store.session_exists(conn, sid):
+            return None
+        agent = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+        if not agent or agent[0] != "claude":  # Codex 는 확인 창을 화면으로만 다룸 (_queue_worker_notice)
+            return None
+        with conn:
+            return record_permission(conn, sid, {k: v for k, v in payload.items() if k != "tool_use_id"}, now)
+    finally:
+        conn.close()
 
 
 def last_assistant_text(path: str | None) -> str:
@@ -526,7 +558,7 @@ def looks_like_question(text: str) -> bool:
 
 
 def from_channel(conn, sid: str) -> bool:
-    """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
+    """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일(failover 로 stoner 가 다시 넘긴 일 포함)을 받은 세션.
     컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
     from stoner import ingress
     ids = (sid, store.resolve_session(conn, sid))
@@ -539,7 +571,8 @@ def from_channel(conn, sid: str) -> bool:
         return True
     return conn.execute(
         "SELECT 1 FROM delivery d JOIN message m ON m.id = d.message_id WHERE d.session_id IN (?, ?) "
-        f"AND (m.sender LIKE 'external:%' OR m.sender IN ({','.join('?' * len(dispatchers))})) LIMIT 1",
+        f"AND (m.sender LIKE 'external:%' OR (m.sender = 'stoner' AND m.kind = 'handoff') "
+        f"OR m.sender IN ({','.join('?' * len(dispatchers))})) LIMIT 1",
         (*ids, *dispatchers)).fetchone() is not None
 
 
