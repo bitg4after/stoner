@@ -503,6 +503,8 @@ def _new_file(folder: Path, name: str) -> tuple[int, Path]:
     st = os.lstat(folder)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise OSError(f"not a private folder: {folder}")
+    if stat.S_IMODE(st.st_mode) != 0o700:  # mkdir 의 mode 는 umask 를 따름 (좁은 umask 면 0600 → 안에 못 만듦)
+        os.chmod(folder, 0o700)
     path = folder / f"{secrets.token_hex(4)}-{name}"
     return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), path
 

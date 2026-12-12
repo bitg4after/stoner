@@ -43,7 +43,7 @@ import threading
 import time
 from pathlib import Path
 
-from stoner import guard, i18n, shellscan, store
+from stoner import guard, i18n, private_socket, shellscan, store
 
 _EN = {
     "guard_exceptions: off(기본) | on(표 판정기의 확인 한 번을 승인 전용 대화의 버튼으로 풀 수 있음, 터미널 승인 필요)":
@@ -623,12 +623,7 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
         key = _write_key()
         path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)
-        try:
-            srv.bind(str(path))
-        finally:
-            os.umask(old)
-        os.chmod(path, 0o600)
+        private_socket.bind(srv, path)
         srv.listen(16)
         srv.settimeout(1.0)
     except OSError as e:
