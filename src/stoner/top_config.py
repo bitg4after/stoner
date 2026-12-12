@@ -70,7 +70,7 @@ GROUPS = (
     ("channel", "채널·알림", ("telegram_allowed_users", "slack_allowed_users", "slack_mode", "slack_relay_url",
                           "slack_relay_remote", "slack_codex_approval_notices", "slack_relay_guard", "attach_dirs",
                           "incident_notify", "reminders_list", "reminders_title")),
-    ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_away",
+    ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_approval_hours", "remote_hook_wait_sec", "remote_away",
                               "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher",
                               "run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_batch_window_sec",
                               "run_ttl_sec", "run_timeout_sec", "run_buttons", "run_ai_explain", "run_explain_command")),
@@ -109,8 +109,29 @@ t = i18n.translator({
 })
 
 
+# 일반 설정(승인·비밀값이 아닌 config 키)도 화면에서 고침: 쓰기 모드 웹은 터미널을 잡은 사용자와 같음 (#027bc299).
+# 따로 값 검사가 있는 키(엔진·모델 고르기·업데이트 채널)는 터미널에서만. 승인이 필요한 키·비밀값·셸 명령은 그대로 읽기만
+_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "update_channel")
+
+
+def _plain(key: str) -> bool:
+    from stoner import cli
+    return key in cli.CONFIG_KEYS and key not in SECRETS and key not in HIDDEN and key not in _TERMINAL_ONLY \
+        and key not in cli.APPROVED_KEYS and key not in cli.NUMBER_APPROVED
+
+
+def editable(key: str) -> bool:
+    """화면에서 고칠 수 있는 설정인지 (SETTINGS 이거나 일반 설정)."""
+    return key in SETTINGS or _plain(key)
+
+
+def spec(key: str) -> tuple:
+    """(기본값, 고를 값, 설명). 일반 설정은 빈 기본값·글자 입력·config 설명."""
+    return SETTINGS.get(key) or ("", (), None)
+
+
 def valid(key: str, value: str) -> bool:
-    choices = SETTINGS[key][1]
+    choices = spec(key)[1]
     if choices:
         return value in choices
     if key == WORKER_BYPASS:
@@ -130,7 +151,7 @@ def valid(key: str, value: str) -> bool:
 
 
 def current(conn, key: str) -> tuple[str, str | None]:
-    default, _, _ = SETTINGS[key]
+    default, _, _ = spec(key)
     raw = store.get_setting(conn, key, default)
     if key == guard.FAST_READ:
         return raw, guard.fast_read_mode(conn)
@@ -194,7 +215,7 @@ def groups() -> list[tuple[str, str, list[str]]]:
 
 def shown(conn, key: str) -> tuple[str, bool]:
     """(화면에 보일 값, 고칠 수 있는지). 읽기만 하는 값도 비밀값 모양이면 가림."""
-    if key in SETTINGS:
+    if editable(key):
         raw, value = current(conn, key)
         return (t("가려진 값") if value is None else value or "—"), True
     raw = store.get_setting(conn, key, "")

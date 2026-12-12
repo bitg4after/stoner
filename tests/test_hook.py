@@ -53,8 +53,8 @@ def test_hook_never_fails_on_bad_input(tmp_path):
 def test_merge_keeps_existing_and_is_idempotent():
     config = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}
     assert merge(config, "claude", ["Stop", "PostToolUse"], True) == [
-        "Stop", "PostToolUse", "Stop(hook-wait)", "PermissionRequest(hook-notify)", "Notification(hook-notify)",
-        "StopFailure(hook-notify)"]
+        "Stop", "PostToolUse", "PreToolUse(hook-decide)", "Stop(hook-wait)", "PermissionRequest(hook-notify)",
+        "Notification(hook-notify)", "StopFailure(hook-notify)"]
     assert merge(config, "claude", ["Stop", "PostToolUse"], True) == []
     assert config["hooks"]["Stop"][0]["hooks"][0]["command"] == "echo hi"
     assert len(config["hooks"]["Stop"]) == 3
@@ -261,14 +261,15 @@ def test_merge_upgrades_old_python_commands_and_remove_knows_both(tmp_path, monk
                               {"hooks": [{"type": "command", "command": "say done"}]}]}}
     assert not hooks_install.installed(old, "claude", ["PostToolUse"])  # 권한 확인 hook 이 새로 생김 → setup·update 가 추가
     assert merge(old, "claude", ["PostToolUse"], True) == [
-        "PostToolUse", "Stop(hook-wait)", "PermissionRequest(hook-notify)", "Notification(hook-notify)",
-        "StopFailure(hook-notify)"]
+        "PostToolUse", "PreToolUse(hook-decide)", "Stop(hook-wait)", "PermissionRequest(hook-notify)",
+        "Notification(hook-notify)", "StopFailure(hook-notify)"]
     assert hooks_install.installed(old, "claude", ["PostToolUse"])
     hook = old["hooks"]["PostToolUse"][0]["hooks"][0]
     assert hook["command"].startswith("[ -x ") and hook["timeout"] == 9 and len(old["hooks"]["PostToolUse"]) == 1
     assert old["hooks"]["Stop"][0]["hooks"][0]["timeout"] == hooks_install.WAIT_TIMEOUT == 7 * 86400
     assert merge(old, "claude", ["PostToolUse"], True) == []
-    assert set(hooks_install.remove(old, "claude")) == {"PostToolUse", "Stop", "PermissionRequest", "Notification", "StopFailure"}
+    assert set(hooks_install.remove(old, "claude")) == {"PostToolUse", "Stop", "PermissionRequest", "Notification", "StopFailure",
+                                                       "PreToolUse"}
     assert old == {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}
 
 

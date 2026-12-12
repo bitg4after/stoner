@@ -201,8 +201,9 @@ def test_reply_to_requester_skips_confirmation_but_others_do_not():
 def test_pre_tool_use_hook_is_installed_synchronously():
     config = {}
     hooks_install.merge(config, "claude", hooks_install.TARGETS["claude"][1], True)
-    pre, = config["hooks"]["PreToolUse"]
+    pre, decide = config["hooks"]["PreToolUse"]  # guard(모든 도구) + 원격 답 기다리기(hookdecide, 작업 세션만)
     assert pre["matcher"] == "*" and "async" not in pre["hooks"][0]
+    assert decide["matcher"] == hooks_install.DECIDE_MATCHER and "async" not in decide["hooks"][0]
     assert config["hooks"]["PostToolUse"][0]["hooks"][0]["async"] is True
 
 

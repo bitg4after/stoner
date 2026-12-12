@@ -198,6 +198,7 @@ HELP = {
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
+          "· /approval → 원격 승인 세션 남은 시간 (이 대화에 말을 보내면 8시간 시작, 그동안 위험 작업도 버튼) · /revoke → 끝냄\n"
           "· /grant → '같은 종류 허용' 목록 · /grant log → 최근 자동 허용 · /grant clear → 모두 끄기\n"
           "· /dispatcher [new|back] → 디스패처 상태 · 새 디스패처로 교체 · 직전 디스패처로 되돌림 (디스패처를 거치지 않음)\n"
           "· /run <코드> → 승인 전용 대화에서만: 등록된 스크립트 실행 승인 (디스패처·모델을 거치지 않음, 기본 꺼짐)\n"
@@ -210,6 +211,8 @@ HELP = {
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
+          "· /approval → time left in the remote approval session (any message here starts 8 h; risky actions get "
+          "buttons meanwhile) · /revoke → end it\n"
           "· /grant → active 'allow this kind' grants · /grant log → recent auto-allows · /grant clear → turn them all off\n"
           "· /dispatcher [new|back] → dispatcher status · replace with a new one · return to the previous one "
           "(bypasses the dispatcher)\n"
@@ -559,6 +562,7 @@ class Routed:
     edit_buttons: list = field(default_factory=list)  # edit 할 때 내리지 않고 바꿔 달 버튼 줄 (승인 대화 2단계 확인, userrun.py)
     block: str | None = None    # relay 받는 사람 정책에서 막을 사람 (사람 간 메시지 [차단])
     run: object | None = None   # 코드가 맞은 사용자 승인 실행 (userrun.Pin). 메모리로만 넘김 → step 이 실행 스레드로
+    notice: str | None = None   # reply 와 따로 보낼 안내 (원격 승인 세션 시작, approval_session.py)
 
 
 def _relay(conn, m: Inbound) -> bool:
@@ -670,7 +674,23 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
+APPROVAL_COMMANDS = ("revoke", "approval")
+
+
 def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
+    """받은 말 하나를 처리. 허용 사용자가 1:1 대화로 직접 보낸 말이면 원격 승인 세션을 시작함 (approval_session.py,
+    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval) 자체는 시작하지 않음."""
+    from stoner import approval_session
+    r = _route(conn, m, now)
+    cmd = COMMAND_RE.match(m.text.strip())
+    if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
+            and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
+            and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
+        r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
+    return r
+
+
+def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     from stoner import userrun
     # 사용자 승인 원격 실행 (userrun.py): 다른 분류·우편함·dispatcher 보다 먼저. 여기서 끝난 말은 모델 쪽으로 넘어가지 않음
     if hit := userrun.channel_command(conn, m, now):
@@ -776,6 +796,10 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             from stoner import batch
             batch.repost()  # 2건 이상이면 묶음 승인 글도 승인 전용 대화 맨 아래에 다시 (batch.py)
             return Routed("command", reply=remote.pending(conn, now, m.thread_ref, f"{m.channel}:{m.author_id}"))
+        if name in APPROVAL_COMMANDS:  # 원격 승인 세션 끝내기·남은 시간 (approval_session.py, 디스패처를 거치지 않음)
+            from stoner import approval_session
+            return Routed("command", reply=approval_session.revoke(m.channel) if name == "revoke"
+                          else approval_session.status(conn, m.channel, now))
         if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
             from stoner import grant
             return Routed("command", reply=grant.channel_command(conn, rest, now))
@@ -1202,10 +1226,14 @@ class LaunchProfile:
             raise ValueError(t("모델 ID 형식이 잘못됨"))
         object.__setattr__(self, "model", model)
 
-    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False) -> list[str]:
+    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
+             worker: bool = False) -> list[str]:
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
         args = [binary, "--model", self.model]
         if self.engine == "claude":
+            if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
+                from stoner import hookdecide
+                args = ["env", f"{hookdecide.ENV}=1", *args]
             args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
@@ -1294,14 +1322,14 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
 
 
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH) -> Path:
+                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, worker: bool = False) -> Path:
     """Keep terminal input short by running the agent from a self-removing script."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     path = launcher_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(name)} '
            ">/dev/null 2>&1\n") if name and cmux_tab else ""
-    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True))
+    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True, worker=worker))
     path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
     return path
@@ -1312,13 +1340,14 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
     """Quote template bindings and use one launch profile for inline and script-based launchers."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     title = name or "stoner-work"
-    agent = shlex.join(profile.argv(session_id, prompt, name))
+    worker = template in WORK_TEMPLATES.values()
+    agent = shlex.join(profile.argv(session_id, prompt, name, worker=worker))
     inline = None
     if template == DISPATCHER_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} {prompt}"
     elif template == WORK_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} --name {name} {prompt}"
-        agent = shlex.join(profile.argv(session_id, prompt, title))
+        agent = shlex.join(profile.argv(session_id, prompt, title, worker=True))
     if inline:
         template = template.replace(inline, "{agent_argv}")
     values = {"{session_id}": session_id, "{prompt}": prompt, "{cwd}": cwd, "{claude}": agent,
@@ -1348,7 +1377,7 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
             workspace = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
-                                profile=profile)
+                                profile=profile, worker=template in WORK_TEMPLATES.values())
     from stoner.proc import command_args
     command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
@@ -2036,6 +2065,11 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                 except ChannelError as e:
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             continue
+        if r.notice:  # 원격 승인 세션 시작 안내 (답·반응과 따로 한 글)
+            try:
+                ch.reply(m.thread_ref, r.notice, None)
+            except ChannelError as e:
+                log(t("보내기 실패: #{id} {err}", id=r.message_id or "-", err=e))
         if r.react and conn is not None and _react(conn, ch, m.channel, m.thread_ref, m.external_id, r.react, log):
             continue
         if r.reply:
@@ -2313,6 +2347,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     from stoner import workapprove  # 작업 단위 승인: 범위는 이 listen 메모리에만 (serve 가 시작할 때 비움)
     works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
+    from stoner import hookdecide  # PreToolUse 원격 답: 답은 이 listen 메모리에만
+    decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
@@ -2321,6 +2357,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         scopes.start()
         exceptions.start()
         works.start()
+        decides.start()
         from stoner import listen_stall
         while True:
             listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)
