@@ -45,7 +45,7 @@ import threading
 import time
 from pathlib import Path
 
-from stoner import i18n, store
+from stoner import i18n, private_socket, store
 
 _EN = {
     "작업 승인 #{id} 안의 {kind} ({repo}) (stoner)": "{kind} within work approval #{id} ({repo}) (stoner)",
@@ -731,12 +731,7 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
         key = _write_key()
         path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)
-        try:
-            srv.bind(str(path))
-        finally:
-            os.umask(old)
-        os.chmod(path, 0o600)
+        private_socket.bind(srv, path)
         srv.listen(16)
         srv.settimeout(1.0)
     except OSError as e:
