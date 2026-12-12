@@ -1145,6 +1145,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "worker_model": "새 작업 세션 기본 모델 (비우면 엔진 기본값)",
                "worker_light_engine": "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)",
                "worker_light_model": "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)",
+               "worker_permission_bypass_dirs": "이 폴더(하위 포함)에서 띄우는 작업 세션은 권한 확인 생략: Claude bypassPermissions, "
+                                                "Codex --ask-for-approval never (sandbox 유지). JSON 목록이나 쉼표로 여럿, 기본 빈 목록. 터미널 승인 필요",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
                "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
@@ -1191,8 +1193,10 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 # + M8 능력 강제 (capability_routing·capability_routing_explicit=enforce 는 승인된 값일 때만, 아니면 warn)
 # + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
 # + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
+WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (cli 는 ingress 를 늦게 읽음)
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
-                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING)
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING,
+                 WORKER_BYPASS)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
 # + 작업 단위 승인의 분류별 끄기 (guard.<분류>=off 는 승인된 값일 때만, on 은 그대로)
@@ -1309,6 +1313,14 @@ def _approve(conn, key: str) -> None:
             raise SystemExit(_not_approved())
         print(t("{key} 승인", key=key))
         return
+    if key == WORKER_BYPASS:  # 권한 생략 폴더: 같은 터미널 숫자 승인 (빈 값은 승인이 필요 없음)
+        value = store.get_setting(conn, key, "")
+        if not value.strip():
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value="-"))
+        if not exception_mod.approve_at_terminal(conn, key, value):
+            raise SystemExit(_not_approved())
+        print(t("{key} 승인", key=key))
+        return
     if key == lease_failover.SETTING:  # M1c-2 배정 failover: M4 와 같은 터미널 승인 (에이전트 표지 없음·숫자·값 세대 대조)
         value = store.get_setting(conn, key, "")
         if value != "on":
@@ -1372,6 +1384,20 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
             elif args.key in workapprove.SETTINGS and args.value not in ("on", "off"):
                 raise SystemExit(f"{args.key}: on | off")
+            elif args.key == WORKER_BYPASS:
+                from stoner import ingress
+                # 값이 바뀌면 이전 승인은 늘 지움. 빈 목록이 아니면 터미널 숫자 승인 뒤에만 씀 (ingress.bypass_dirs) —
+                # 작업 세션이 이 값을 넓혀 스스로 권한 생략을 얻지 못하게
+                try:
+                    dirs = ingress.parse_bypass_dirs(args.value)
+                except ValueError as e:
+                    raise SystemExit(str(e)) from e
+                value = json.dumps(dirs, ensure_ascii=False) if dirs else ""
+                store.set_setting(conn, args.key, value)
+                exception_mod.forget(conn, args.key)
+                if value and not exception_mod.approve_at_terminal(conn, args.key, value):
+                    print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key)
+                          + _why_suffix())
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")

@@ -27,6 +27,12 @@ from pathlib import Path
 from stoner import i18n, readonly, shared, shellscan, store
 
 _EN = {
+    "차단 (권한 확인 생략 세션): {what}": "Blocked (worker with permission prompts skipped): {what}",
+    "권한 확인 생략 모드로 띄운 작업 세션이라 확인 창 대신 거부함. 필요하면 dispatcher 에 회신해 "
+    "사용자 확인을 받거나, 권한 생략 폴더(worker_permission_bypass_dirs) 밖에서 띄운 세션에 넘길 것.":
+        "Denied instead of prompting: this worker was started with permission prompts skipped. If needed, reply to "
+        "the dispatcher to get the user's confirmation, or hand the work to a session started outside "
+        "worker_permission_bypass_dirs.",
     "일회 예외: stoner exception request '<이 명령>' → 승인 전용 대화에서 사용자가 승인하면 10분 안에 한 번 이 확인을 건너뜀":
         "One-time exception: stoner exception request '<this command>' → once the user approves it in the approval "
         "conversation, this check is skipped once within 10 minutes",
@@ -1655,16 +1661,36 @@ def _overtime(signum, frame):
     raise _Overtime
 
 
-def _ask_json(what: str) -> str:
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": ASK,
-                                              "permissionDecisionReason":
-                                                  t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)}},
+# 권한 생략(bypassPermissions)으로 띄운 작업 세션 (ingress.worker_bypass). Claude Code 문서는 이 모드에서 hook 의
+# "ask" 가 창을 띄우는지 밝히지 않음 → 보호 판정이 자동 통과되지 않게 확인 대신 거부로 냄 ("deny" 는 모든 모드에서 막힘)
+BYPASS_MODE = "bypassPermissions"
+BYPASS_DENY = ("권한 확인 생략 모드로 띄운 작업 세션이라 확인 창 대신 거부함. 필요하면 dispatcher 에 회신해 "
+               "사용자 확인을 받거나, 권한 생략 폴더(worker_permission_bypass_dirs) 밖에서 띄운 세션에 넘길 것.")
+
+
+def bypass_mode(payload) -> bool:
+    return isinstance(payload, dict) and payload.get("permission_mode") == BYPASS_MODE
+
+
+def _bypass_reason(tool, tool_input, cwd, session_id, work_dirs) -> str | None:
+    from stoner import guard_bypass  # 권한 생략 세션에서만 읽음
+    return guard_bypass.reason(tool, tool_input, cwd, session_id, work_dirs)
+
+
+def _ask_json(what: str, payload=None) -> str:
+    reason = t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
+    decision = ASK
+    if bypass_mode(payload):
+        decision, reason = DENY, reason + "\n" + t(BYPASS_DENY)
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                              "permissionDecisionReason": reason}},
                       ensure_ascii=False)
 
 
-def failed_ask() -> str:
-    """판정이 오류로 끝났을 때의 확인(ask) — 무응답은 통과라서 판정 실패를 무응답으로 내면 안 됨 (#157 재리뷰)."""
-    return _ask_json(t("판정 중 오류로 끝내지 못함"))
+def failed_ask(payload=None) -> str:
+    """판정이 오류로 끝났을 때의 확인(ask) — 무응답은 통과라서 판정 실패를 무응답으로 내면 안 됨 (#157 재리뷰).
+    권한 생략 세션이면 거부 (bypass_mode)."""
+    return _ask_json(t("판정 중 오류로 끝내지 못함"), payload)
 
 
 def check_in_time(payload: dict) -> str | None:
@@ -1688,7 +1714,7 @@ def check_in_time(payload: dict) -> str | None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
-        return _ask_json(t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS))
+        return _ask_json(t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS), payload)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
@@ -1744,6 +1770,11 @@ def check(payload: dict) -> str | None:
                 scope_mode = scope.mode(conn)
                 if scope_mode != "off":
                     scope_req = scope.request_of(sid, cwd, raw_command, conn=conn)
+        bypass_work = None
+        if not marked and not dispatcher and bypass_mode(payload):
+            bypass_work = [Path(r[0]) for r in conn.execute(
+                "SELECT worktree_path FROM session_worktree WHERE session_id IN (?, ?)", (sid, session_id))]
+            bypass_work += [Path(cwd)] if isinstance(cwd, str) and cwd else []
         if marked:
             safe_mcp = frozenset(n.strip() for n in store.get_setting(conn, SAFE_MCP, "").split(",") if n.strip())
             relay_only = peers_of(conn, sid) == {RELAY}  # 본인 요청이지만 relay 를 거쳐 온 것 (문구만 다름)
@@ -1780,6 +1811,12 @@ def check(payload: dict) -> str | None:
         )
     else:
         verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
+    # 권한 생략 세션: 확인 창이 막던 것 중 'PR 까지 자율' 을 넘는 것은 거부 (guard_bypass: 비밀값·작업 폴더 밖 쓰기·
+    # 에이전트 설정·기본 브랜치 push·merge)
+    if bypass_work is not None and (secret := _bypass_reason(tool, tool_input, cwd_s, session_id, bypass_work)):
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": DENY,
+                                                  "permissionDecisionReason": t("차단 (권한 확인 생략 세션): {what}",
+                                                                                what=secret)}}, ensure_ascii=False)
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())
@@ -1822,6 +1859,8 @@ def check(payload: dict) -> str | None:
     if decision == ASK and dispatcher:
         # dispatcher 는 사람이 원격이라 확인 창을 누를 수 없음 → 멈추지 않게 거부하고 다른 길을 알려 줌
         decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
+    elif decision == ASK and bypass_mode(payload):
+        decision, reason = DENY, reason + "\n" + t(BYPASS_DENY)
     if data:  # stoner 기록은 명령으로 읽으면 확인 없이 됨 → 다음부터 그 길로
         reason += "\n" + t(READ_HINT)
     if excepting and decision == ASK and not marked:  # 일회 예외가 켜졌을 때만 (요청은 보호 중인 세션이 없을 때만 됨)

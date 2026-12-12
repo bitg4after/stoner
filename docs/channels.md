@@ -48,9 +48,26 @@ Security of buttons and of requests from other people: [security](security.md). 
 - Its channel messages are signed `▸ 📮 <first 8 chars of session ID> · #<message ID>` in italics
 - There is only one dispatcher; `stoner watchdog` offers to replace it if it gets stuck
 
-Set the regular profile with `stoner config set worker_engine claude` (or `codex`) and `stoner config set worker_model opus`. Set a lighter profile with `worker_light_engine` and `worker_light_model`, for example `claude` and `sonnet`, or `codex` and `gpt-6-luna`. Select it with `stoner send --kind handoff --to new --light "…"` or MCP `send` with `"light": true`.
+Set the regular profile with `stoner config set worker_engine claude` (or `codex`) and `stoner config set worker_model opus`. Set a lighter profile with `worker_light_engine` and `worker_light_model`, for example `claude` and `sonnet`, or `codex` and `gpt-6-luna`. Select it with `stoner send --kind handoff --to new --light "…"` or MCP `send` with `"light": true`. To skip permission prompts for workers in chosen folders, use `worker_permission_bypass_dirs` ([security model](security.md#worker-folders-that-skip-permission-prompts)).
 
 Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An unset light engine inherits the regular engine, and an unset light model inherits the regular model when the engines match. Otherwise, the built-in defaults are Claude with `opus` and Codex with `gpt-6.2-sol`. Clear a setting with `stoner config unset <key>`. Stoner checks models against its supported list before launch. Actual model access depends on the provider and account. A model outside the configured profiles and the engine default still requires the original channel request to name it.
+
+### Skipping permission prompts per folder (`worker_permission_bypass_dirs`)
+
+A worker started with `stoner send --to new` skips permission prompts when its work folder is inside one of these folders (subfolders included). The default is an empty list, so every session prompts as before.
+
+```
+stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # commas also work
+```
+
+- Inside the list: Claude starts with `--permission-mode bypassPermissions`; Codex starts with `--ask-for-approval never --sandbox workspace-write`. The Codex sandbox stays on, so writes outside the work folder and `writable_roots` are still blocked, and a blocked command fails instead of asking.
+- Outside the list (other repositories, server work, …) and the dispatcher are unchanged. Workers relaunched by failover follow the same folder rule.
+- Folders are compared as real paths, with symlinks and `..` resolved. `~/stoner-wt2` is not inside `~/stoner-wt`. Relative paths, the home folder and any folder above it (`/`, `/Users`) are rejected.
+- The value only takes effect after approval at a terminal without an agent marker, by typing the number shown (`stoner config approve worker_permission_bypass_dirs`). It is ignored before approval and after any change, so a worker cannot widen it to skip its own prompts. It is also editable from the `stoner top` settings view and the web dashboard; approval uses the same terminal step.
+
+The stoner guard hook keeps running in these workers. Stoner data and settings checks that would prompt are denied instead (nobody is there to answer), and the guard also denies what Claude Code's own prompt used to stop beyond "up to a PR": secret reads, writes or deletes outside the work folder, writes to agent settings (`~/.claude`, `~/.codex`, shell rc), merge/release, and pushes to the default branch or force pushes ([security](security.md#worker-folders-that-skip-permission-prompts)). Restrictions on sessions working on someone else's request are unchanged.
+
+Risk and scope: inside a listed folder, ordinary work such as editing files, running shell commands, pushing a work branch and opening a PR goes ahead without prompts. List only folders whose repository you are happy to leave "autonomous up to a PR". For Claude workers the guard blocks merge, release and pushes to the default branch; for Codex workers they must be held by the instructions, review and branch protection. Claude Code `permissions.deny` rules still apply in bypass mode, so put commands that must never run there. Claude Code may ask you to accept a warning the first time bypass mode is used; accept it once at the computer.
 
 Its exact instructions are `dispatcher_prompt()` in `src/stoner/ingress.py` (summary: [ingress v1](spec/ingress-v1.md#dispatcher-안내문-요지)); your own principles file can add to them (dispatcher home folder and principles, above).
 

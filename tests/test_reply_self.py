@@ -167,3 +167,64 @@ def test_watchdog_check_includes_self_addressed(conn, monkeypatch):
     mid = self_reply(conn)
     alerts = watchdog.check(conn, NOW, live=agents.LiveSessions({}, set()))
     assert mid in [a.message_id for a in alerts]
+
+
+# ---------- 리뷰 후속: role 주소·앞부분 ID·이어진 dispatcher·native ----------
+
+def test_reply_to_own_message_sent_to_own_role_is_refused(conn):
+    """role:dispatcher 담당이 없을 때 보내 role 로 남은 메시지: 지금 그 담당이 자기 자신이면 자기에게 간 것."""
+    mid = sent(conn, kind="event", sender=DISP, to_type="role", to_value=ingress.ROLE, body="note")
+    assert conn.execute("SELECT to_type FROM message WHERE id = ?", (mid,)).fetchone() == ("role",)
+    assert mailbox.reply_target(conn, mid, DISP)[:2] == ("role", ingress.ROLE)  # 담당이 없으면 role 로 그대로
+    make_dispatcher(conn)
+    with pytest.raises(ValueError, match="reply would reach no one"):
+        mailbox.reply_target(conn, mid, DISP)
+    with pytest.raises(ValueError, match="reply would reach no one"):  # 앞부분 ID 로 불러도 같은 세션
+        mailbox.reply_target(conn, mid, DISP[:8])
+
+
+def raw_message(conn, sender, to_type, to_value, kind="reply") -> str:
+    """mailbox.send 를 거치지 않은 기록 (옛 버전·다른 경로): 앞부분 ID·role 주소가 그대로 남음."""
+    mid = f"raw{conn.execute('SELECT COUNT(*) FROM message').fetchone()[0]:05d}"
+    with conn:
+        conn.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, refs, priority, state, created_at, "
+                     "expires_at) VALUES (?, ?, ?, ?, ?, 'q', '[]', 'normal', 'open', ?, ?)",
+                     (mid, kind, sender, to_type, to_value, NOW - 100, NOW + 86400))
+    return mid
+
+
+def test_watchdog_catches_prefix_and_role_self_addresses(conn):
+    make_dispatcher(conn)
+    by_prefix = raw_message(conn, WORK, "session", WORK[:8])
+    by_role = raw_message(conn, DISP, "role", ingress.ROLE)
+    other = raw_message(conn, WORK, "session", OTHER[:8])
+    alerts = watchdog._self_addressed(conn, NOW)
+    assert [a.message_id for a in alerts] == [by_role]  # dispatcher 자신 → 채널
+    assert [m.reply_to for m in notices_to(conn, DISP)] == [by_prefix, by_role]  # dispatcher 몫 + 보낸 세션 몫
+    assert other not in [m.reply_to for m in notices_to(conn, WORK)]
+
+
+def test_watchdog_notifies_continued_dispatcher_once(conn):
+    """role 에 옛 dispatcher ID 가 남아 있고 지금은 이어진 세션: 보낸 쪽이 그 이어진 세션이면 dispatcher 알림 아님."""
+    new_disp = "n" * 8 + "-0000-0000-0000-000000000009"
+    with conn:
+        store.insert_session(conn, new_disp, "claude", "1", "", "/tmp", None, NOW - 500)
+        conn.execute("UPDATE agent_session SET continued_in = ? WHERE session_id = ?", (new_disp, DISP))
+    make_dispatcher(conn, DISP)
+    mid = raw_message(conn, new_disp, "session", new_disp)
+    alerts = watchdog._self_addressed(conn, NOW)
+    assert [a.message_id for a in alerts] == [mid]
+    assert len(notices_to(conn, new_disp)) == 1  # 보낸 세션 알림 한 건 (dispatcher 몫으로 또 가지 않음)
+
+    mid2 = raw_message(conn, WORK, "session", WORK)
+    assert watchdog._self_addressed(conn, NOW + 1) == []
+    assert [m.reply_to for m in notices_to(conn, new_disp)][-1] == mid2  # 이어진 dispatcher 로 감
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE reply_to = ? AND to_value = ?", (mid2, DISP)).fetchone()[0] == 0
+
+
+def test_native_mcp_reply_to_own_message_goes_to_its_recipient(conn, native_dir, tmp_path):
+    from tests.test_assignment_fencing_cli import native_mcp
+    mid = sent(conn, kind="event", sender=WORK, to_type="session", to_value=OTHER, body="plan")
+    native_mcp(native_dir, tmp_path, ("send", {"reply_to": mid, "body": "question", "session": WORK}))
+    assert conn.execute("SELECT kind, to_type, to_value FROM message WHERE reply_to = ? AND sender = ?",
+                        (mid, WORK)).fetchone() == ("reply", "session", OTHER)

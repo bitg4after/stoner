@@ -669,6 +669,7 @@ class Command:
     sep: str = ""
     quoted: list = field(default_factory=list)
     redirect_quoted: list = field(default_factory=list)
+    assigns: list = field(default_factory=list)  # 명령 앞의 변수 대입 낱말 (GIT_CONFIG=x git …)
 
 
 @dataclass
@@ -681,7 +682,7 @@ _DYNAMIC_EXEC = {"eval", "source", "."}
 
 
 def _command(s: Simple) -> Command:
-    argv, literal, redirs, quoted, rquoted = [], [], [], [], []
+    argv, literal, redirs, quoted, rquoted, assigns = [], [], [], [], [], []
     words = s.words
     leading = True
     for i, w in enumerate(words):
@@ -694,6 +695,7 @@ def _command(s: Simple) -> Command:
         if i > 0 and isinstance(words[i - 1], str) and words[i - 1] not in ("<<", "<<-"):
             continue  # 리다이렉트 대상 (heredoc 구분자는 lex 가 낱말로 넣지 않음)
         if leading and is_assign(w):
+            assigns.append(w.value)
             continue
         leading = False
         argv.append(w.value)
@@ -702,7 +704,7 @@ def _command(s: Simple) -> Command:
     name = _head(s)[0]
     run = name is not None and (_EXEC.fullmatch(name) is not None)
     return Command(argv, literal, redirs, "\n".join(s.heredocs) if run and s.heredocs else None, s.sep,
-                   quoted, rquoted)
+                   quoted, rquoted, assigns)
 
 
 def _dynamic_code(c: Command) -> bool:
