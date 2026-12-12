@@ -1401,6 +1401,11 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     {
         return Err(Fail::Delegate);
     }
+    // 권한 생략(bypassPermissions) 세션은 확인 창이 없어서 도구 호출마다 Python(guard_bypass)이 판정:
+    // 작업 폴더 밖 쓰기·에이전트 설정·기본 브랜치 push·merge 거부 (worker_permission_bypass_dirs)
+    if payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions") {
+        return Err(Fail::Delegate);
+    }
     let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
         seen.push_str(cwd);

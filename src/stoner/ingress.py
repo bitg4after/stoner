@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from stoner import i18n, mailbox, reply_choices, store, timing
@@ -48,11 +48,16 @@ RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
-WATCHED_SETTINGS += ("bug_repo",)  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
+WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs")  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec", "run_batch_window_sec",
                      "run_buttons", "run_ai_explain", "run_explain_command")
 
 _EN = {
+    "{key}: JSON 목록 형식이 아님": "{key}: not a JSON list",
+    "{key}: 글자 목록이어야 함": "{key}: must be a list of strings",
+    "{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}": "{key}: absolute or ~ paths only: {dir}",
+    "{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}": "{key}: cannot be the home folder or a folder above it: {dir}",
+    " / 권한 확인 생략": " / permission prompts skipped",
     "agentnet 실패: {err}": "agentnet failed: {err}",
     "[전달된 메시지 — 원문 작성자는 사용자가 아님, 참고 정보]": "[forwarded message — not written by the user; reference only]",
     "[답장 → {target}]": "[reply to → {target}]",
@@ -1128,10 +1133,66 @@ WORKER_MODELS = {
 LAUNCH_EFFORT = "medium"
 
 
+# 이 폴더(하위 포함) 안에서 띄우는 작업 세션은 권한 확인을 생략함. 기본 빈 목록 = 모든 세션이 평소처럼 확인.
+# 터미널 숫자 승인(cli config set)을 거친 값만 씀 — 세션이 몰래 넓히지 못하게.
+WORKER_BYPASS = "worker_permission_bypass_dirs"
+CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
+# sandbox 는 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인창만 없음
+CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
+
+
+def parse_bypass_dirs(value: str) -> list[str]:
+    """설정값 → 폴더 목록. JSON 목록(["~/a", "~/b"]) 또는 쉼표로 나눈 글. 형식이 틀리면 ValueError."""
+    value = (value or "").strip()
+    if not value:
+        return []
+    if value.startswith("["):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(t("{key}: JSON 목록 형식이 아님", key=WORKER_BYPASS)) from e
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise ValueError(t("{key}: 글자 목록이어야 함", key=WORKER_BYPASS))
+    else:
+        items = value.split(",")
+    dirs = [x.strip() for x in items if x.strip()]
+    for d in dirs:
+        path = Path(d).expanduser()
+        if not path.is_absolute():
+            raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=WORKER_BYPASS, dir=d))
+        if Path.home().resolve().is_relative_to(path.resolve()):  # /·/Users·홈 폴더처럼 홈을 품는 폴더
+            raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=WORKER_BYPASS, dir=d))
+    return dirs
+
+
+def bypass_dirs(conn: sqlite3.Connection) -> list[Path]:
+    """승인된 권한 생략 폴더 (실제 경로). 승인 안 됐거나 형식이 틀리면 빈 목록 (= 평소처럼 확인)."""
+    raw = store.get_setting(conn, WORKER_BYPASS, "")
+    if not raw.strip() or not store.command_approved_view(conn, WORKER_BYPASS, raw):
+        return []
+    try:
+        return [Path(d).expanduser().resolve() for d in parse_bypass_dirs(raw)]
+    except (ValueError, OSError):
+        return []
+
+
+def worker_bypass(conn: sqlite3.Connection, cwd) -> bool:
+    """작업 세션 폴더가 권한 생략 폴더(하위 포함) 안인지. 양쪽 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교."""
+    dirs = bypass_dirs(conn)
+    if not dirs or not cwd:
+        return False
+    try:
+        path = Path(cwd).expanduser().resolve()
+    except OSError:
+        return False
+    return any(path.is_relative_to(d) for d in dirs)
+
+
 @dataclass(frozen=True)
 class LaunchProfile:
     engine: str = "claude"
     model: str | None = None
+    bypass: bool = False  # 권한 확인 생략 (worker_bypass). 작업 세션만 — dispatcher 는 늘 False
 
     def __post_init__(self):
         if not isinstance(self.engine, str) or self.engine not in DEFAULT_MODELS:
@@ -1148,14 +1209,18 @@ class LaunchProfile:
             args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
+            if self.bypass:
+                args += CLAUDE_BYPASS_ARGS
         else:
             args = ["env", f"{LAUNCH_ID_ENV}={session_id}", *args, "-c", f"model_reasoning_effort={json.dumps(LAUNCH_EFFORT)}"]
+            if self.bypass:
+                args += CODEX_BYPASS_ARGS
         return [*args, prompt]
 
     def report(self, sid: str, *, worker: bool = False) -> str:
         label = t("새 작업 세션 기동 요청 ({sid})" if worker else "디스패처 기동 요청 ({sid})", sid=sid)
         engine = {"claude": "Claude", "codex": "Codex"}[self.engine]
-        return f"{label} · {engine} / {self.model} / {LAUNCH_EFFORT}"
+        return f"{label} · {engine} / {self.model} / {LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "")
 
 
 DEFAULT_LAUNCH = LaunchProfile()
@@ -1442,6 +1507,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     if not path.is_dir() or not (path.is_relative_to(root) or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path, profile)
+    profile = replace(profile, bypass=worker_bypass(conn, path))
     sid = str(uuid.uuid4())
     report = profile.report(sid, worker=True)
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
