@@ -866,7 +866,7 @@ def _settings(conn, lang, palette, writable):
             lock = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
             return _row(key, [key, shown, f"{description} · {lock}"]) | {
                 "section": section, "lock": _text(lock), "changed": bool(store.get_setting(conn, key, ""))}
-        default, choices, _ = top_config.SETTINGS[key]
+        default, choices, _ = top_config.spec(key)
         raw, value = top_config.current(conn, key)
         note = top_config.approval_note(conn, key, value, raw)
         row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {

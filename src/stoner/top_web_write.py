@@ -202,7 +202,7 @@ def _settings_json(conn, payload: dict) -> dict:
     if not isinstance(values, dict) or not isinstance(versions, dict) or values.keys() != versions.keys() or len(values) > 200:
         raise ValueError
     for key, value in values.items():
-        if key not in top_config.SETTINGS or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
+        if not top_config.editable(key) or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
             raise Rejected(400, "readOnlySetting", key[:80])
         if not isinstance(value, str) or not top_config.valid(key, value):
             raise Rejected(400, "invalidSetting", key)
@@ -223,7 +223,7 @@ def _setting(conn, payload: dict) -> dict:
     key, value = payload["key"], payload["value"]
     if not isinstance(key, str) or not isinstance(value, str):
         raise ValueError
-    if key in top_config.SETTINGS and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
+    if top_config.editable(key) and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
         if not top_config.valid(key, value):
             raise ValueError
         raw, _ = top_config.current(conn, key)

@@ -818,14 +818,17 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("lane_move_max", "many", lane["version"]) == 400
     assert post("lane_move_max", "12", lane["version"]) == 200
     assert store.get_setting(conn, "lane_move_max", "") == "12"
-    assert "edit" not in current["dispatcher_command"] and "edit" not in current["remote_away_policy"]
-    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][2]
+    # 셸 명령·승인 키·비밀값은 읽기만. 일반 설정은 쓰기 모드 웹에서 고침 (웹 = 터미널을 잡은 사용자, #027bc299)
+    assert "edit" not in current["dispatcher_command"] and "edit" not in current["worker_engine"]
     assert "🔒 A shell command" in current["dispatcher_command"]["cells"][2]  # 못 바꾸는 이유를 그 자리에
+    away = current["remote_away_policy"]["edit"]
     root = current["root"]["edit"]
     assert post("root", "relative/path", root["version"]) == 400 and post("root", "/no/such/dir", root["version"]) == 400
     assert post("root", "/tmp", root["version"]) == 200 and store.get_setting(conn, "root", "") == "/tmp"
-    assert post("remote_away_policy", "legacy", version) == 400
+    assert post("remote_away_policy", "legacy", away["version"]) == 200
+    assert store.get_setting(conn, "remote_away_policy", "") == "legacy"
     assert post("dispatcher_command", "sh -c x", version) == 400
+    assert post("slack_webhook", "https://hooks.example/x", version) == 400
 
 
 def test_web_docs_view_groups_and_renders(browser_api, seeded, tmp_path, monkeypatch):
