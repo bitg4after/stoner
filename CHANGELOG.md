@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- When listen starts it now resets to 0700 any stoner data folder left at 0600 while the process umask was stuck at 0o177 (#273), such as a run folder that broke `stoner run`.
 - A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#233)
 
 ## [0.2.7] - 2026-12-12
