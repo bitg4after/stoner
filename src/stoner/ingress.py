@@ -112,6 +112,7 @@ _EN = {
     "{role} 내려놓음": "{role} released",
     "안내문을 #{id} 로 {sid} 에 보냄": "sent the instructions to {sid} as #{id}",
     "listen 시작: {channel}": "listen started: {channel}",
+    "0600 으로 남은 폴더 {n}개를 0700 으로 고침": "repaired {n} folder(s) left at 0600 to 0700",
     "받기 실패: {err}": "receive failed: {err}",
     "DB 잠김 → {sec}초 뒤 다시: {what}": "database locked → retrying {what} in {sec}s",
     "DB 잠김 → {sec}초 뒤 다시 받음: {err}": "database locked → receiving again in {sec}s: {err}",
@@ -2302,6 +2303,12 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         sync_reactions(conn, ch, now)
         return
     _log(t("listen 시작: {channel}", channel=channel))
+    from stoner import dirperm
+    try:  # umask 0o177 이 굳어 있던 동안 0600 으로 만든 데이터 폴더를 0700 으로 (#273)
+        if fixed := dirperm.repair_data_dirs():
+            _log(t("0600 으로 남은 폴더 {n}개를 0700 으로 고침", n=len(fixed)))
+    except Exception as e:  # noqa: BLE001 — 정리는 listen 시작을 막지 않음
+        _log(f"dirperm: {e}")
     awake = keep_awake()
     stop, wake = threading.Event(), threading.Event()
     worker = threading.Thread(target=_manage_loop, args=(channel, stop, wake), daemon=True)
