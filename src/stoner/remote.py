@@ -436,14 +436,15 @@ def _clip(text: str, n: int = SUMMARY_MAX) -> str:
 def record_permission(conn, sid: str, payload: dict, now: float, mode: str | None = None) -> str | None:
     """PermissionRequest: 확인 창에 뜰 내용을 기록. 평소(state=recorded)는 Notification 이 오면 보낼 차례가 되고,
     자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued).
-    같은 확인 창을 guard(PreToolUse ask, record_guard_ask)가 먼저 기록했으면 평소는 그 행을 그대로 쓰고,
-    자리 비움은 이 행으로 대신함 (Notification 이 같은 창을 두 번 올리지 않게)."""
+    같은 확인 창을 guard(PreToolUse ask, record_guard_ask)가 방금(GUARD_MERGE_SEC 안) 기록했으면 평소는 그 행을 그대로 쓰고,
+    자리 비움은 이 행으로 대신함 (Notification 이 같은 창을 두 번 올리지 않게). 더 오래된 같은 명령의 recorded 행은
+    컴퓨터에서 이미 답한 지난 창이라 합치지 않음 (옛 created_at 이면 _moved_on 이 새 창을 바로 stale 로 만듦)."""
     from stoner import waittab
     key = waittab.tool_key(payload)
     if key:
         prev = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND wait_key = ? AND kind = 'permission' "
-                            "AND state = 'recorded' AND mode IS NULL AND created_at > ? ORDER BY created_at DESC LIMIT 1",
-                            (sid, key, now - ttl(conn))).fetchone()
+                            "AND state = 'recorded' AND mode IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+                            (sid, key, now - GUARD_MERGE_SEC)).fetchone()
         if prev and not mode:
             return prev[0]
         if prev:
@@ -504,6 +505,9 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
     return token
 
 
+GUARD_MERGE_SEC = 3.0  # guard(PreToolUse) 기록 → 같은 창의 PermissionRequest 는 바로 이어 옴 (둘 다 창이 뜨기 전 동기 hook)
+
+
 def record_guard_ask(payload: dict, now: float) -> str | None:
     """stoner guard(PreToolUse)가 ask 를 낸 Claude 확인 창을 기록. PreToolUse 가 띄운 창에는 PermissionRequest hook 이
     오지 않을 수 있어서(문서에 없음, 실측으로 remote_ask 가 비어 작업 세션이 failover 까지 멈춤) 여기서 recorded 로 남김 →
@@ -519,8 +523,12 @@ def record_guard_ask(payload: dict, now: float) -> str | None:
         agent = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
         if not agent or agent[0] != "claude":  # Codex 는 확인 창을 화면으로만 다룸 (_queue_worker_notice)
             return None
+        from stoner import waittab
+        shown = {k: v for k, v in payload.items() if k != "tool_use_id"}
+        # 대기를 이 창의 도구 키로 엶: 안 열면 창이 떠 있는 동안 끝난 병렬 도구의 PostToolUse 가 대기를 닫아 창이 stale
+        waittab.mark(conn, sid, "permission", now, move=False, tool_use_id=waittab.input_key(shown))
         with conn:
-            return record_permission(conn, sid, {k: v for k, v in payload.items() if k != "tool_use_id"}, now)
+            return record_permission(conn, sid, shown, now)
     finally:
         conn.close()
 
@@ -558,7 +566,8 @@ def looks_like_question(text: str) -> bool:
 
 
 def from_channel(conn, sid: str) -> bool:
-    """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일(failover 로 stoner 가 다시 넘긴 일 포함)을 받은 세션.
+    """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
+    발신자 stoner 의 handoff(assignment: failover 재배정·수동 --reassign)도 원래 dispatcher·채널 일을 다시 넘긴 것이라 포함.
     컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
     from stoner import ingress
     ids = (sid, store.resolve_session(conn, sid))

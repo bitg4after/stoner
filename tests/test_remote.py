@@ -2268,3 +2268,38 @@ def test_failover_handoff_counts_as_channel_work(monkeypatch):
             conn.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
                          "VALUES (?, ?, 'hook-inject', 'delivered', ?)", (mid, to, now))
     assert remote.from_channel(conn, "next") and not remote.from_channel(conn, "noted")
+
+
+def _post(now, command, tool_use_id):
+    hook.handle("claude", {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                           "tool_input": {"command": command}, "tool_use_id": tool_use_id, "cwd": "/tmp",
+                           "tool_response": {}}, now)
+
+
+def test_same_command_asked_again_after_a_local_answer_is_sent(env):
+    """같은 명령이 다시 확인을 물을 때 컴퓨터에서 답한 지난 recorded 행과 합치지 않음 (옛 시각이면 바로 stale 이 됨)."""
+    conn, calls = env
+    cmd = "uv run pytest -q"
+    request = {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+               "tool_input": {"command": cmd}, "cwd": "/tmp"}
+    remote.handle_hook("claude", request, 100.0)  # 6초 안에 컴퓨터에서 답함 (Notification 없음)
+    _post(103.0, cmd, "toolu_x")
+    remote.handle_hook("claude", request, 200.0)  # 자리를 비운 사이 같은 명령이 다시 물음
+    token = notify(206.0)
+    ch = ButtonChannel()
+    calls["screen"] = dialog(cmd)
+    remote.flush(conn, ch, 207.0, CHAT)
+    assert ch.buttons and state(conn, token) == "sent" and len(rows(conn)) == 2
+
+
+def test_guard_prompt_survives_a_parallel_tool_finishing(env):
+    """guard 창이 떠 있는 동안 병렬 도구가 끝나도(PostToolUse) 대기가 닫히지 않아 창이 채널로 감."""
+    conn, calls = env
+    assert guard_ask() == "ask"
+    (t0,) = conn.execute("SELECT created_at FROM remote_ask WHERE session_id = 's1'").fetchone()
+    _post(t0 + 3, "ls", "toolu_other")
+    token = notify(t0 + 6)
+    ch = ButtonChannel()
+    calls["screen"] = dialog(GUARD_ASK)
+    remote.flush(conn, ch, t0 + 7, CHAT)
+    assert GUARD_ASK in ch.sent[0] and ch.buttons and state(conn, token) == "sent"
