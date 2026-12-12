@@ -61,8 +61,24 @@
     "en": "for the dispatcher: tokens of forwarded asks. Posts their real details and buttons under this channel message"
   },
   "mcp.report": {
-    "ko": "daily·weekly 작업 report 를 stoner 템플릿 HTML 로 만들고 파일 경로·Markdown 을 돌려줌. 결과 HTML 을 그대로 보여 주거나 게시할 것 (다시 꾸미거나 새로 쓰지 말 것). summarize 는 30초 안팎 걸림",
-    "en": "build the daily/weekly work report as stoner's template HTML and return its path and Markdown. Show or publish that HTML as is (do not restyle or rewrite it). summarize takes about 30s"
+    "ko": "daily·weekly 작업 report·receipt 작업 영수증을 stoner 템플릿 HTML 로 만들고 파일 경로·Markdown 을 돌려줌. 결과 HTML 을 그대로 보여 주거나 게시할 것 (다시 꾸미거나 새로 쓰지 말 것). summarize 는 30초 안팎 걸림",
+    "en": "build the daily/weekly work report or the work receipt as stoner's template HTML and return its path and Markdown. Show or publish that HTML as is (do not restyle or rewrite it). summarize takes about 30s"
+  },
+  "mcp.report_kind": {
+    "ko": "daily·weekly 작업 report, receipt 는 기간의 프롬프트·세션·PR 을 센 작업 영수증",
+    "en": "daily/weekly work report; receipt counts the period's prompts, sessions and PRs as a work receipt"
+  },
+  "mcp.report_from": {
+    "ko": "receipt 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)",
+    "en": "receipt first day YYYY-MM-DD (default 30 days back from the last day)"
+  },
+  "mcp.report_to": {
+    "ko": "receipt 마지막 날 YYYY-MM-DD (기본 오늘)",
+    "en": "receipt last day YYYY-MM-DD (default today)"
+  },
+  "mcp.report_days": {
+    "ko": "receipt 기간 일수 (to 대신)",
+    "en": "receipt number of days (instead of to)"
   },
   "mcp.report_prev": {
     "ko": "직전 기간 (어제·지난주)",
@@ -75,6 +91,14 @@
   "mcp.report_open": {
     "ko": "사용자 브라우저로 열기",
     "en": "open in the user's browser"
+  },
+  "mcp.report_short_prompts": {
+    "ko": "receipt 에 자주 쓴 짧은 프롬프트 원문 표시 (기본 꺼짐. 비밀값·이름 꼴은 거름). 사용자가 원할 때만",
+    "en": "show frequent short prompt text on the receipt (off by default; secret- and name-like text is filtered). Only when the user asks"
+  },
+  "mcp.report_show_user": {
+    "ko": "receipt 에 OS 사용자명 표시 (기본 꺼짐)",
+    "en": "show the OS username on the receipt (off by default)"
   },
   "mcp.memo": {
     "ko": "메모 남기기 (나중에 할 일·기억할 것). 사용자가 '메모해 둬'·'기억해 둬' 라고 하면 사용. ticket 을 안 주면 지금 worktree 의 티켓에 붙음",

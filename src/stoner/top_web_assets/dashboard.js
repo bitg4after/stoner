@@ -56,7 +56,14 @@ const labels = {
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
     reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportSaveFailed: "HTML 리포트 저장에 실패함.",
-    reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
+    reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음.",
+    receiptTitle: "작업 영수증", receiptPeriod: "기간", receiptRecent: "최근 30일", receiptCustom: "직접 입력",
+    receiptFrom: "첫날", receiptTo: "마지막 날", receiptSummary: "요약 포함",
+    receiptShort: "자주 쓴 짧은 프롬프트 표시 (원문이 찍힘)", receiptPublish: "영수증 발행",
+    receiptGenerating: "작업 영수증 생성 중. 대화 기록을 읽느라 시간이 걸릴 수 있음.", receiptPublished: "작업 영수증 발행 완료.",
+    receiptOpen: "영수증 HTML 열기", receiptHistory: "영수증 발행 이력", receiptEmpty: "발행된 영수증 없음.",
+    receiptPeriodInvalid: "첫날과 마지막 날을 모두 고르세요.", receiptPeriodError: "기간이 거꾸로이거나 1년보다 김.",
+    receiptFailed: "작业 영수증 생성에 실패함."
   },
   en: {
     views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
@@ -114,7 +121,14 @@ const labels = {
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
     reportNoSummaryCommand: "No summary command is configured.", reportSaveFailed: "Could not save the HTML report.",
     reportGenerateFailed: "Could not generate the weekly report.", reportBusy: "A report is already in progress.",
-    reportDisabled: "Reports are disabled."
+    reportDisabled: "Reports are disabled.",
+    receiptTitle: "Work receipt", receiptPeriod: "Period", receiptRecent: "Last 30 days", receiptCustom: "Custom",
+    receiptFrom: "First day", receiptTo: "Last day", receiptSummary: "Include summary",
+    receiptShort: "Show frequent short prompts (prints prompt text)", receiptPublish: "Issue receipt",
+    receiptGenerating: "Generating the work receipt. Reading transcripts can take a while.", receiptPublished: "Work receipt issued.",
+    receiptOpen: "Open receipt HTML", receiptHistory: "Receipt history", receiptEmpty: "No issued receipts.",
+    receiptPeriodInvalid: "Choose both the first and the last day.", receiptPeriodError: "The period is reversed or longer than a year.",
+    receiptFailed: "Could not generate the work receipt."
   }
 };
 const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "docs", "report"];
@@ -128,7 +142,10 @@ const ui = Object.fromEntries(["views", "status", "updated", "heading", "control
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
-  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "toggle-sections"].map(id => [id, element(id)]));
+  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "receipt-controls", "receipt-title", "receipt-period-label", "receipt-recent", "receipt-recent-label",
+  "receipt-custom", "receipt-custom-label", "receipt-dates", "receipt-from", "receipt-to", "receipt-summary", "receipt-summary-label",
+  "receipt-short", "receipt-short-label", "receipt-publish", "receipt-status", "receipt-result", "receipt-history",
+  "receipt-history-title", "receipt-empty", "receipt-entries", "toggle-sections"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -875,6 +892,7 @@ function render() {
   ui["new-item"].textContent = active === "memos" ? words().newMemo : active === "settings" ? words().editJson : words().compose;
   const isReport = active === "report";
   renderWeekly();
+  renderReceipt();
   ui.results.dataset.view = active;
   ui.results.hidden = isReport;
   ui.controls.hidden = isReport;
@@ -995,7 +1013,10 @@ function openView(view, id) {
   }
   ui.search.value = state.search;
   render();
-  if (active === "report") refreshWeekly();
+  if (active === "report") {
+    refreshWeekly();
+    refreshReceipt();
+  }
   if (id != null) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
   if (!state.data && !authFailed) status("loading");
   poll();
@@ -1681,6 +1702,154 @@ ui["weekly-dismiss"].addEventListener("click", () => {
   renderWeekly();
 });
 
+// 작업 영수증: 주간 리포트와 같은 방식 (백그라운드 발행 → 이력). 상태는 카드 안에 보임
+let receiptJob;
+let receiptReports = [];
+const openReceipts = new Set();
+let receiptTimer;
+let receiptRequest;
+let startingReceipt = false;
+let receiptNotice = "";
+
+function renderReceipt() {
+  const reportTab = active === "report";
+  const generating = startingReceipt || receiptJob?.state === "generating";
+  const hasResult = receiptJob?.state === "published";
+  const custom = ui["receipt-custom"].checked;
+  ui["receipt-controls"].hidden = !reportTab;
+  ui["receipt-title"].textContent = words().receiptTitle;
+  ui["receipt-period-label"].textContent = words().receiptPeriod;
+  ui["receipt-recent-label"].textContent = words().receiptRecent;
+  ui["receipt-custom-label"].textContent = words().receiptCustom;
+  ui["receipt-dates"].hidden = !custom;
+  ui["receipt-from"].setAttribute("aria-label", words().receiptFrom);
+  ui["receipt-to"].setAttribute("aria-label", words().receiptTo);
+  ui["receipt-summary-label"].textContent = words().receiptSummary;
+  ui["receipt-short-label"].textContent = words().receiptShort;
+  for (const id of ["receipt-recent", "receipt-custom", "receipt-from", "receipt-to", "receipt-summary", "receipt-short", "receipt-publish"]) {
+    ui[id].disabled = generating;
+  }
+  ui["receipt-publish"].textContent = words().receiptPublish;
+  const status = receiptNotice ? words()[receiptNotice] : generating ? words().receiptGenerating : hasResult
+    ? words()[receiptJob.warning || "receiptPublished"]
+    : receiptJob ? words()[receiptJob.error] || words().receiptFailed : "";
+  ui["receipt-status"].hidden = !status;
+  if (ui["receipt-status"].textContent !== status) ui["receipt-status"].textContent = status;
+  ui["receipt-result"].hidden = !hasResult || Boolean(receiptNotice);
+  if (hasResult) {
+    ui["receipt-result"].href = `/reports/${receiptJob.id}`;
+    ui["receipt-result"].textContent = words().receiptOpen;
+  }
+  ui["receipt-history"].hidden = !reportTab;
+  ui["receipt-history-title"].textContent = words().receiptHistory;
+  ui["receipt-empty"].hidden = receiptReports.length > 0;
+  ui["receipt-empty"].textContent = words().receiptEmpty;
+  if (!reportTab) return;
+  const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
+  const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
+  const publication = ({id, publishedAt}, label) => {
+    const link = node("a", label);
+    link.href = `/reports/${id}`;
+    const published = new Date(publishedAt * 1000);
+    const time = node("time", timestamp.format(published));
+    time.dateTime = published.toISOString();
+    return [link, time];
+  };
+  // 같은 기간을 다시 발행하면 최신 것만 보이고, 이전 발행은 '상세보기' 안에 (history 는 마지막 날·발행 시각 내림차순)
+  const periods = new Map();
+  for (const report of receiptReports) {
+    const key = `${report.start}/${report.end}`;
+    periods.set(key, [...periods.get(key) || [], report]);
+  }
+  const entries = [...periods].map(([key, [latest, ...older]]) => {
+    const row = node("li");
+    row.append(...publication(latest, date.formatRange(new Date(`${latest.start}T00:00:00`), new Date(`${latest.end}T00:00:00`))));
+    if (older.length) {
+      const more = node("details");
+      more.open = openReceipts.has(key);
+      more.addEventListener("toggle", () => more.open ? openReceipts.add(key) : openReceipts.delete(key));
+      const list = node("ul");
+      list.append(...older.map(report => {
+        const item = node("li");
+        item.append(...publication(report, words().weeklyEarlier));
+        return item;
+      }));
+      more.append(node("summary", `${words().weeklyDetails} · ${words().weeklyOlder.replace("{n}", older.length)}`), list);
+      row.append(more);
+    }
+    return row;
+  });
+  const focused = ui["receipt-entries"].contains(document.activeElement) ? document.activeElement.href : null;
+  ui["receipt-entries"].replaceChildren(...entries);
+  if (focused) [...ui["receipt-entries"].querySelectorAll("a")].find(link => link.href === focused)?.focus({preventScroll: true});
+}
+
+function pollReceiptSoon() {
+  clearTimeout(receiptTimer);
+  if (!document.hidden && (active === "report" || receiptJob?.state === "generating")) {
+    receiptTimer = setTimeout(refreshReceipt, receiptJob?.state === "generating" ? 1000 : 5000);
+  }
+}
+
+async function refreshReceipt() {
+  if (startingReceipt || receiptRequest || !token || document.hidden) return;
+  const request = new AbortController();
+  receiptRequest = request;
+  try {
+    const response = await fetch("/api/report/receipt", {
+      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+    });
+    if (!response.ok || request.signal.aborted) return;
+    const {job, reports} = await response.json();
+    if (request.signal.aborted) return;
+    receiptJob = job;
+    receiptReports = reports;
+    renderReceipt();
+  } catch {
+    // Keep the last known status; the scheduled refresh can reconnect.
+  } finally {
+    if (receiptRequest === request) receiptRequest = null;
+    pollReceiptSoon();
+  }
+}
+
+for (const id of ["receipt-recent", "receipt-custom"]) {
+  ui[id].addEventListener("change", () => {
+    receiptNotice = "";
+    renderReceipt();
+  });
+}
+ui["receipt-publish"].addEventListener("click", async () => {
+  const payload = {summarize: ui["receipt-summary"].checked, shortPrompts: ui["receipt-short"].checked};
+  receiptNotice = "";
+  if (ui["receipt-custom"].checked) {
+    const [from, to] = [ui["receipt-from"].value, ui["receipt-to"].value];
+    if (!from || !to) {
+      receiptNotice = "receiptPeriodInvalid";
+      renderReceipt();
+      return;
+    }
+    Object.assign(payload, {from, to});
+  }
+  startingReceipt = true;
+  receiptRequest?.abort();
+  receiptRequest = null;
+  renderReceipt();
+  const requestId = crypto.randomUUID();
+  try {
+    const {ok, result} = await postWrite("/api/report/receipt/publish", payload, requestId);
+    if (!ok && result.error === "receiptPeriod") receiptNotice = "receiptPeriodError";
+    else receiptJob = ok || result.error === "reportBusy" ? {state: "generating"} : {state: "failed", error: result.error};
+  } catch {
+    receiptJob = {state: "failed", error: "offline"};
+  } finally {
+    startingReceipt = false;
+    renderReceipt();
+    refreshReceipt();
+    pollReceiptSoon();
+  }
+});
+
 function closeDetail() {
   const id = states[active].selected;
   chooseRow(null);
@@ -1695,9 +1864,11 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
     clearTimeout(weeklyTimer);
+    clearTimeout(receiptTimer);
   } else {
     poll();
     refreshWeekly();
+    refreshReceipt();
   }
 });
 render();
@@ -1705,4 +1876,7 @@ status("loading");
 if (authFailed) status("auth", true);
 else poll();
 
-if (!authFailed) refreshWeekly();
+if (!authFailed) {
+  refreshWeekly();
+  refreshReceipt();
+}

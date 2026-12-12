@@ -17,7 +17,8 @@ async function loadReport() {
   const auth = token();
   if (!auth) throw new Error();
   const id = location.pathname.split("/").at(-1);
-  const response = await fetch(`/api/report/weekly/${id}.html`, {headers: {"X-Stoner-Token": auth}});
+  const kind = id.startsWith("receipt-") ? "receipt" : "weekly";
+  const response = await fetch(`/api/report/${kind}/${id}.html`, {headers: {"X-Stoner-Token": auth}});
   if (!response.ok) throw new Error();
   frame.srcdoc = await response.text();
   frame.hidden = false;
