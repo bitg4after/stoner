@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from stoner import agents, digest, i18n, palettes, store, tabscreen, top_clean, top_web_data, top_web_report, top_web_write
 
 t = i18n.translator({
+    "쓰기 모드 웹은 에이전트 세션에서 열 수 없음 ({names}) — 직접 연 터미널에서 실행하거나 --read-only":
+        "The write-mode web can't be opened from an agent session ({names}) — run it in your own terminal, or use --read-only",
     "웹 열기: {url}": "Open dashboard: {url}",
     "종료: stoner top --web-stop": "Stop with stoner top --web-stop",
     "웹 대시보드 종료": "Dashboard stopped",
@@ -434,8 +436,13 @@ def open_browser(url: str) -> bool:
 
 
 def run(root: str | None, interval: int, *, writable: bool = False) -> None:
-    from stoner import top_web_daemon
+    from stoner import guard_exception, top_web_daemon
 
+    # 쓰기 모드 주소(토큰)는 확인창 키 입력·위험 작업 허용까지 하므로 '이 컴퓨터 앞 사용자' 만 받음: 에이전트 세션 셸에서
+    # 열면 그 에이전트가 자기 확인창에 웹으로 답할 수 있음 → 보기 전용만 (표지 변수 이름만 알림, 값은 안 봄)
+    if writable and (markers := guard_exception.agent_markers()):
+        raise SystemExit(t("쓰기 모드 웹은 에이전트 세션에서 열 수 없음 ({names}) — 직접 연 터미널에서 실행하거나 --read-only",
+                           names=", ".join(markers)))
     try:
         url, options_changed = top_web_daemon.start(root, interval, writable)
     except (OSError, http.client.HTTPException):

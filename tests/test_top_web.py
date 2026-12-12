@@ -977,9 +977,17 @@ def test_web_settings_json_saves_all_or_nothing(browser_api, seeded):
     assert (store.get_setting(conn, "lane_move_max", ""), store.get_setting(conn, "wait_workspace", "")) == ("3", "w")
 
 
+def _no_agent_markers(monkeypatch):
+    from stoner import guard_exception
+    for name in guard_exception.agent_markers():
+        monkeypatch.delenv(name)
+
+
 def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlsplit
+
+    _no_agent_markers(monkeypatch)
 
     opened = []
 
@@ -1447,3 +1455,20 @@ def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
         remote._answer(conn, row, "n", now, source="dispatcher")  # 만료로 닫혀도 결과를 알림
     assert [r[0] for r in conn.execute("SELECT to_value FROM message WHERE sender = 'stoner'")] == ["worker"]
     conn.close()
+
+
+def test_write_mode_web_refuses_agent_sessions(monkeypatch):
+    """쓰기 모드 웹 주소(토큰)는 확인창에 답할 수 있으니 에이전트 세션 셸에서는 내주지 않음 (보기 전용은 됨)."""
+    started = []
+    monkeypatch.setattr(top_web, "open_browser", lambda url: True)
+    from stoner import top_web_daemon
+    monkeypatch.setattr(top_web_daemon, "start", lambda root, interval, writable: started.append(writable) or ("u", False))
+    _no_agent_markers(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    with pytest.raises(SystemExit, match="CLAUDECODE"):
+        top_web.run(None, 5, writable=True)
+    assert started == []
+    top_web.run(None, 5, writable=False)
+    monkeypatch.delenv("CLAUDECODE")
+    top_web.run(None, 5, writable=True)
+    assert started == [False, True]
