@@ -171,6 +171,12 @@ _EN = {
     "닫기 후보 미리보기 ({n}개)": "Preview of eligible tabs ({n})",
     "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
+    "stoner 가 띄운 Claude 작업 세션의 권한 확인을 hook 이 채널·웹 답을 기다려 직접 허용·거부하는 시간(초). "
+    "지나면 평소 확인 창. 0 이면 끔 (기본 90)":
+        "seconds the hook waits for a channel/web answer to allow or deny a permission prompt itself in Claude working "
+        "sessions stoner started; after that the usual prompt shows. 0 turns it off (default 90)",
+    "Claude PreToolUse hook: stoner 작업 세션의 권한 확인을 채널·웹 답으로 허용·거부":
+        "Claude PreToolUse hook: allow or deny permission prompts of stoner working sessions from channel/web answers",
     "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)":
         "channel remote approval session length (hours, default 8, max 24, 0 = off; risky actions get buttons meanwhile)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
@@ -1165,6 +1171,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
                "remote_approval_hours": "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)",
+               "remote_hook_wait_sec": "stoner 가 띄운 Claude 작업 세션의 권한 확인을 hook 이 채널·웹 답을 기다려 직접 허용·거부하는 시간(초). "
+                                       "지나면 평소 확인 창. 0 이면 끔 (기본 90)",
                "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
                "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
@@ -1609,6 +1617,8 @@ def _main() -> None:
     query_p.add_argument("--raw", action="store_true", help=t("시각 열을 숫자(unix 초) 그대로"))
     wait_p = sub.add_parser("hook-wait", help=t("Claude Stop hook(asyncRewake) 대기자: 깨울 메시지가 오면 세션을 깨움"))
     wait_p.add_argument("agent", choices=agents.AGENT_TYPES)
+    decide_p = sub.add_parser("hook-decide", help=t("Claude PreToolUse hook: stoner 작업 세션의 권한 확인을 채널·웹 답으로 허용·거부"))
+    decide_p.add_argument("agent", choices=["claude"])
     notify_p = sub.add_parser("hook-notify", help=t("Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록"))
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
@@ -1993,6 +2003,9 @@ def _main() -> None:
         cmd_task(args)
     elif args.command == "hook-wait":
         adapters.hook_wait_main(args.agent, adapters.default_timeout())
+    elif args.command == "hook-decide":
+        from stoner import hookdecide
+        hookdecide.main(args.agent)
     elif args.command == "hook-notify":
         from stoner import remote
         remote.hook_main(args.agent)

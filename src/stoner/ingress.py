@@ -1226,10 +1226,14 @@ class LaunchProfile:
             raise ValueError(t("모델 ID 형식이 잘못됨"))
         object.__setattr__(self, "model", model)
 
-    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False) -> list[str]:
+    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
+             worker: bool = False) -> list[str]:
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
         args = [binary, "--model", self.model]
         if self.engine == "claude":
+            if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
+                from stoner import hookdecide
+                args = ["env", f"{hookdecide.ENV}=1", *args]
             args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
@@ -1318,14 +1322,14 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
 
 
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH) -> Path:
+                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, worker: bool = False) -> Path:
     """Keep terminal input short by running the agent from a self-removing script."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     path = launcher_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(name)} '
            ">/dev/null 2>&1\n") if name and cmux_tab else ""
-    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True))
+    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True, worker=worker))
     path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
     return path
@@ -1336,13 +1340,14 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
     """Quote template bindings and use one launch profile for inline and script-based launchers."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     title = name or "stoner-work"
-    agent = shlex.join(profile.argv(session_id, prompt, name))
+    worker = template in WORK_TEMPLATES.values()
+    agent = shlex.join(profile.argv(session_id, prompt, name, worker=worker))
     inline = None
     if template == DISPATCHER_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} {prompt}"
     elif template == WORK_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} --name {name} {prompt}"
-        agent = shlex.join(profile.argv(session_id, prompt, title))
+        agent = shlex.join(profile.argv(session_id, prompt, title, worker=True))
     if inline:
         template = template.replace(inline, "{agent_argv}")
     values = {"{session_id}": session_id, "{prompt}": prompt, "{cwd}": cwd, "{claude}": agent,
@@ -1372,7 +1377,7 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
             workspace = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
-                                profile=profile)
+                                profile=profile, worker=template in WORK_TEMPLATES.values())
     from stoner.proc import command_args
     command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
@@ -2342,6 +2347,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     from stoner import workapprove  # 작업 단위 승인: 범위는 이 listen 메모리에만 (serve 가 시작할 때 비움)
     works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
+    from stoner import hookdecide  # PreToolUse 원격 답: 답은 이 listen 메모리에만
+    decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
@@ -2350,6 +2357,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         scopes.start()
         exceptions.start()
         works.start()
+        decides.start()
         from stoner import listen_stall
         while True:
             listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)

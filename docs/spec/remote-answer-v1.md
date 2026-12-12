@@ -215,6 +215,17 @@ Telegram `/away on` 이면 6초를 기다리지 않고 권한 확인이 뜨는 �
 - hook 기다림 상한: 설치 timeout 660초 - 30초 여유, 그리고 `remote_answer_ttl_sec` 중 짧은 쪽
 - 출력: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"|"deny", "message": …, "updatedInput": …}}}`. 질문 하나·하나 고르기(AskUserQuestion)는 allow + `updatedInput.answers`
 
+## PreToolUse 직접 답 (`hookdecide.py`)
+
+Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse 의 `permissionDecision` 은 따른다 (위 표). 그래서 stoner 가 띄운 Claude 작업 세션은 **확인창이 뜨기 전에** PreToolUse hook 이 답을 기다려 직접 허용·거부한다 (사용자 결정 2026-12-12, 방향 1).
+
+- 대상: `STONER_HOOK_DECIDE=1` 로 띄운 Claude 작업 세션 (`ingress.LaunchProfile.argv(worker=True)`)이고 `spawned_work` 에 열린 기록이 있는 세션. dispatcher·사용자 세션·Codex 는 그대로. 설치: `PreToolUse` 에 matcher `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch|mcp__.*`, timeout 660초, 명령 앞에 `[ "$STONER_HOOK_DECIDE" = 1 ] || exit 0;` (표지 없는 세션은 Python 을 띄우지 않음). guard 의 PreToolUse hook(5초 감시 시계)은 그대로 따로 돎
+- 확인창 예측(`would_prompt`): 권한 모드 `default`·`acceptEdits` 만. 관리·사용자·프로젝트(cwd 에서 git 루트까지) 설정의 `permissions` 를 읽어 deny·ask 규칙에 맞으면 기다리지 않음(ask 는 hook allow 로 못 넘김), allow 규칙·Claude 읽기 전용 명령(일부 목록)에 맞으면 안 물을 것으로 봄. Bash 는 `&& || ; |` 로 나눠 모든 조각이 허용이어야 안 물음, 치환·리다이렉트·환경 변수 접두사는 물음. 편집은 `acceptEdits` 면 cwd 안은 안 물음. 그 밖의 도구·모르는 모양은 기다리지 않음. 세션 중 '다시 묻지 않음' 으로 늘어난 규칙(설정 파일에 안 남은 것)은 모름 → 그때는 한 번 원격으로 더 물음. auto 모드는 분류기 판단이라 예측하지 않음 (기존 키 입력)
+- guard 가 판정을 내는 호출·보호 중인 세션은 기다리지 않음: 같은 이벤트의 hook 결정은 deny > ask > allow 로 합쳐져 guard 의 ask 를 여기 allow 로 못 넘김
+- 기다림: `remote_ask` 를 `mode=hook`·`queued` 로 기록 (자리 비움 허용 목록은 적용 안 함) → listen 이 채널에 [허용][거부] (탭이 없어도 버튼, 글에 "N초 안에 답이 없으면 탭 확인 창으로"), 웹 '내 답 필요' 에도 바로 보임. `remote_hook_wait_sec`(기본 90, 최대 600, 0 이면 끔) 동안 1초마다 묻고 답이 오면 `allow`·`deny`, 시간 초과면 `timeout` 으로 닫고 결정 없이 끝남 → 평소 확인창과 기존 키 입력 길. 기다리는 동안 할 일표에 '권한 확인' 대기로 보이고(탭은 옮기지 않음) 끝나면 풂
+- 위험 작업: 원격 승인 세션 중이면 버튼, 아니면 경고만 (웹에서는 답할 수 있음)
+- 답의 근거: **listen 메모리만**. 채널 버튼·웹·dispatcher 답은 `remote._answer` 가 listen 소켓(`hook-decide.sock`)에 `put` (listen 키로 HMAC) → listen 은 처음 받은 답만 둠 → hook 은 `get` 응답이 nonce·token·답에 묶인 지금 listen 키의 HMAC 일 때만 믿음. 키(`hook-decide.key`, 0600)는 listen 이 뜰 때마다 새로 만들고 끝나면 지움. listen 이 없으면 기다리지 않고, 넘기지 못한 답은 "listen 에 답을 넘기지 못함" 으로 알림. DB 의 `remote_ask.answer`·`state` 는 기록·표시용이고 hook 은 그것으로 허용하지 않음 (기다림을 멈추는 데만 씀). 같은 계정 프로세스가 키 파일을 읽어 답을 꾸미는 것은 `workapprove`·`guard_exception` 과 같은 전제로 막지 못함
+
 ## 원격 승인 세션 (`approval_session.py`)
 
 허용 사용자가 채널 1:1 대화로 말을 보내면(버튼 누름·전달된 글·다른 사람 말·relay 모드는 아님) `remote_approval_hours`(기본 8, 최대 24, 0 이면 끔) 동안 그 채널의 **위험 권한 확인도 일반 확인처럼** 보낸다: 내용(비밀값 모양 가림)과 [허용][거부] 버튼, dispatcher 중계도 같음. 승인 전용 대화의 `/run` 코드로 보내지 않는다. 버튼 답은 다른 확인과 같은 키 입력 경로.
@@ -255,6 +266,7 @@ Legacy remote approval callbacks require both the posted message ID and the call
 |---|---|---|
 | `remote_answer` | on | off 면 기록·전송 안 함 |
 | `remote_answer_ttl_sec` | 600 | 버튼 유효 시간 (자리 비움에서는 답을 기다리는 시간) |
+| `remote_hook_wait_sec` | 90 | stoner 가 띄운 Claude 작업 세션에서 PreToolUse hook 이 답을 기다리는 시간 (초, 최대 600, 0 이면 끔) |
 | `remote_away` | 꺼짐 | 자리 비움. Telegram `/away on|off` 로 바꿈 |
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |

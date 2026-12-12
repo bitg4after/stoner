@@ -221,7 +221,8 @@ def _open_ask(conn, session_id, now=None):
     채널로 안 보낸 확인창(_tab_ask)도 무엇을 기다리는지와 웹에서 못 답하는 이유(note)를 보임."""
     found = conn.execute(
         "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
-        "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
+        "WHERE session_id = ? AND (state IN ('sent', 'forwarded') OR (state = 'queued' AND mode = 'hook')) "
+        "ORDER BY created_at DESC LIMIT 1", (session_id,),
     ).fetchone()
     if not found:
         return _tab_ask(conn, session_id, datetime.now().timestamp() if now is None else now)
