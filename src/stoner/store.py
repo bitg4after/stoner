@@ -661,6 +661,13 @@ CREATE TABLE IF NOT EXISTS held_reply (
     held_at         REAL NOT NULL,
     PRIMARY KEY (reply_to, task_id, epoch, session_id, body_hash)
 );
+-- dispatcher 가 `send --follow-up <할 일>` 로 맡은 세션에 붙인 후속 지시 (tasks.attach_follow_up). 새 할 일·배정·lease 없음.
+-- 할 일의 후속 지시 이력이자, 받는 세션 화면의 '할 일 #N 의 후속 지시' 줄과 oprequest._taken 이 대상 할 일을 찾는 근거
+CREATE TABLE IF NOT EXISTS task_followup (
+    message_id      TEXT PRIMARY KEY,
+    task_id         INTEGER NOT NULL,
+    created_at      REAL NOT NULL
+);
 -- M1c 활성 시간 시계 (assignment.tick). 행 하나: stoner listen 이 깨어 있던 누적 초와 마지막 표본 시각.
 -- 표본 사이가 failover_sleep_gap_sec 이하일 때만 더함 (맥 절전·listen 정지·시계 되돌림은 안 셈). lease 는 이 값 기준
 CREATE TABLE IF NOT EXISTS active_clock (

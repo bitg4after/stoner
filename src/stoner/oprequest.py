@@ -441,14 +441,19 @@ def _ref_ids(refs) -> list[str]:
     return list(dict.fromkeys(r.strip().lstrip("#") for r in refs or () if isinstance(r, str) and r.strip("# ")))
 
 
-def _taken(conn, refs, now: float) -> tuple[str, int, str] | None:
-    """(ref, task, session) when the work these refs point at is already held live by a session: a task started from
-    that channel message (source_id), or one linked to a handoff that cites the same ref — or, for a handoff that
-    became a follow-up note (tasks._dispatcher_task), the task its recipient holds. Checked right before a one-time
-    approved launch runs (12-12: the card was approved a minute after the requester had handed the same work to
-    another session, and both ran)."""
+def _taken(conn, requester: str, since: float, subject: str | None, refs, now: float) -> tuple[str, int, str] | None:
+    """(ref, task, session) when the requester has itself handed this same work to a session that still holds it
+    live: a handoff the requester sent after the request was made (created_at >= since), citing one of the request's
+    refs, whose task (task.handoff_id, assignment.handoff_id, or the task it joined as a follow-up: task_followup) is
+    open and held live. Checked right before a one-time approved launch runs (12-12: the card was approved a minute
+    after the requester had handed the same work to another session, and both ran).
+    Only the requester's own later handoffs count (PR #281 review): one user message can carry two jobs, and an older
+    or someone else's handoff citing the same message is not this launch. When both the request and the handoff have a
+    subject and they differ, it is other work."""
     from stoner import assignment, tasks
     marks = ",".join("?" * len(tasks.OPEN_STATES))
+    me = store.resolve_session(conn, requester)
+    want = " ".join((subject or "").split()).casefold()
 
     def live(tid: int) -> str | None:
         if not conn.execute(f"SELECT 1 FROM task WHERE id = ? AND state IN ({marks})",
@@ -457,23 +462,24 @@ def _taken(conn, refs, now: float) -> tuple[str, int, str] | None:
         return assignment.held_live_by_other(conn, tid, None, now)
 
     for ref in _ref_ids(refs):
-        for (tid,) in conn.execute("SELECT id FROM task WHERE source_id = ?", (ref,)).fetchall():
-            if sid := live(tid):
-                return ref, tid, sid
         like = "%" + ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        rows = conn.execute("SELECT id, to_type, to_value, refs FROM message WHERE kind = 'handoff' "
-                            "AND refs LIKE ? ESCAPE '\\' ORDER BY created_at DESC", (like,)).fetchall()
-        for mid, to_type, to_value, cited in rows:
+        rows = conn.execute("SELECT id, sender, subject, refs FROM message WHERE kind = 'handoff' AND created_at >= ? "
+                            "AND refs LIKE ? ESCAPE '\\' ORDER BY created_at DESC", (since, like)).fetchall()
+        for mid, sender, their_subject, cited in rows:
+            if sender != requester and store.resolve_session(conn, sender) != me:
+                continue
             try:
                 if ref not in _ref_ids(json.loads(cited or "[]")):
                     continue
             except (ValueError, TypeError):
                 continue
+            theirs = " ".join((their_subject or "").split()).casefold()
+            if want and theirs and want != theirs:
+                continue
             linked = [r[0] for r in conn.execute("SELECT id FROM task WHERE handoff_id = ? UNION "
                                                  "SELECT task_id FROM assignment WHERE handoff_id = ?", (mid, mid))]
-            if not linked and to_type == "session":
-                held = tasks._held_task(conn, to_value)
-                linked = [held] if held is not None else []
+            if (joined := tasks.follow_up_of(conn, mid)) is not None:
+                linked.append(joined)
             for tid in linked:
                 if sid := live(tid):
                     return ref, tid, sid
@@ -863,7 +869,7 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         log(f"operation #{pin.id} → revoked: {why}")
         say(t("⚠️ #{id} 실행 안 함: {why}", id=pin.id, why=why))
 
-    row = conn.execute("SELECT state, result_ref FROM operation_request WHERE id = ?", (pin.id,)).fetchone()
+    row = conn.execute("SELECT state, result_ref, created_at FROM operation_request WHERE id = ?", (pin.id,)).fetchone()
     if not row or row[0] != "approved" or row[1] is not None:  # 승인 뒤 실행 전에 요청한 쪽이 취소함 (cancel)
         log(f"operation #{pin.id}: not run, request is {row[0] if row else 'gone'}")
         return say(t("⚠️ #{id} 실행 안 함: {why}", id=pin.id, why=t("요청 닫힘")))
@@ -932,7 +938,7 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
     if why := _verify_launch(pin.subject, pin.identity):
         return refuse(why)
     p = pin.payload
-    if taken := _taken(conn, p.get("refs"), now):
+    if taken := _taken(conn, pin.requester, row[2], p.get("subject"), p.get("refs"), now):
         return refuse(t("같은 일({ref})을 이미 할 일 #{task} 로 세션 {sid} 가 맡고 있음 (중복 기동 안 함)",
                         ref="#" + taken[0], task=taken[1], sid=taken[2][:8]))
     try:

@@ -93,6 +93,16 @@ _EN = {
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
+    "--follow-up 은 --kind handoff 에만": "--follow-up works only with --kind handoff",
+    "--follow-up 은 이미 할 일을 맡은 session:<id> 에만 (--to new 와 같이 못 씀)":
+        "--follow-up works only with a session:<id> that already holds the task (not with --to new)",
+    "받는 세션이 이미 맡은 할 일 번호: 이 handoff 를 새 할 일이 아니라 그 할 일의 후속 지시(멈춤·안내·추가 지시)로 붙임 — 새 할 일 "
+    "줄·배정·lease 없음, 받는 화면에 '할 일 #N 의 후속 지시'. handoff 만, 지금 dispatcher 세션에서 session:<id> 하나에만. 없으면 "
+    "dispatcher handoff 는 새 할 일":
+        "task number the receiving session already holds: attach this handoff to that task as a follow-up (stop, a "
+        "pointer, more detail) instead of a new task. No task row, assignment or lease of its own; the receiver sees "
+        "'follow-up for task #N'. Handoff only, from the current dispatcher session, to one session:<id>. Without it "
+        "a dispatcher handoff is a new task",
     "--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 "
     "--supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것":
         "--supersedes cannot be combined with a launch outside the work root (one-time approval card); no card was made. "
@@ -813,9 +823,13 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--reassign 은 --kind handoff 에만"))
     if args.supersedes and (args.kind != "handoff" or args.reply):
         raise failed(t("--supersedes 는 --kind handoff 에만"))
+    if args.follow_up is not None and (args.kind != "handoff" or args.reply):
+        raise failed(t("--follow-up 은 --kind handoff 에만"))
+    if args.follow_up is not None and args.to.partition(":")[0] == "new":
+        raise failed(t("--follow-up 은 이미 할 일을 맡은 session:<id> 에만 (--to new 와 같이 못 씀)"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
-    changes_owner = args.reassign or args.supersedes
+    changes_owner = args.reassign or args.supersedes or args.follow_up is not None
     lineage = mailbox._ancestors(os.getpid()) if changes_owner else None
     verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not changes_owner)
     if not verified and args.kind in mailbox.ASSIGNMENT_KINDS and not args.reply:
@@ -894,7 +908,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
-                                  supersedes=args.supersedes, lineage=lineage, choices=choices)
+                                  supersedes=args.supersedes, lineage=lineage, choices=choices,
+                                  follow_up=args.follow_up)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -1813,6 +1828,10 @@ def _main() -> None:
                       help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
                              "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
                              "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
+    send.add_argument("--follow-up", type=int, metavar="TASK",
+                      help=t("받는 세션이 이미 맡은 할 일 번호: 이 handoff 를 새 할 일이 아니라 그 할 일의 후속 지시(멈춤·안내·추가 "
+                             "지시)로 붙임 — 새 할 일 줄·배정·lease 없음, 받는 화면에 '할 일 #N 의 후속 지시'. handoff 만, 지금 "
+                             "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))

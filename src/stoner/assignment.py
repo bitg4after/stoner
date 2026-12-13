@@ -465,13 +465,18 @@ def fence_reply(conn: sqlite3.Connection, reply_to: str, sender: str, body: str,
 # ---------- M1b: what workers and the dispatcher see ----------
 
 def delivery_line(conn: sqlite3.Connection, message_id: str) -> str | None:
-    """Metadata line of a task handoff in inboxes and hook delivery: '    task #<id> · epoch <n>'.
-    Rust (native/src/mailbox.rs assignment_line) prints the same line."""
+    """Metadata line of a task handoff in inboxes and hook delivery: '    task #<id> · epoch <n>', or for a follow-up
+    handoff (send --follow-up) '    할 일 #<id> 의 후속 지시' so the holder reads it as more on the task it has, not a
+    new job. Rust (native/src/mailbox.rs assignment_line) prints the same lines."""
     try:
         row = conn.execute("SELECT task_id, epoch FROM assignment WHERE handoff_id = ?", (message_id,)).fetchone()
+        if row:
+            return f"    task #{row[0]} · epoch {row[1]}"
+        row = conn.execute("SELECT task_id FROM task_followup WHERE message_id = ?", (message_id,)).fetchone()
     except sqlite3.OperationalError:  # ledger not upgraded yet
         return None
-    return f"    task #{row[0]} · epoch {row[1]}" if row else None
+    from stoner import shared
+    return "    " + shared.text("mailbox.follow_up_line", id=row[0]) if row else None
 
 
 def held(conn: sqlite3.Connection) -> list[dict]:
