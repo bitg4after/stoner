@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -1242,13 +1243,14 @@ def test_orca_template_opens_tab_in_workspace_holding_cwd(tmp_path):
     (["stoner-dispatcher", "stoner-running", "stoner-running"],
      "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
     (["stoner-dispatcher", "stoner-work"], "new-workspace|--name|stoner-running|--cwd|/w|--focus|false|--command|{script}|"),
+    ([None, "stoner-running"], "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
 ])
 def test_cmux_work_template_adds_tab_to_existing_stoner_work(tmp_path, titles, want):
     """가짜 cmux 로: 진행 중 workspace(stoner-running)가 있으면 첫 것에 탭 추가, 없으면 새 workspace."""
     import subprocess
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", "title": t} for i, t in enumerate(titles)]}]}
+    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", **({"title": t} if t else {})} for i, t in enumerate(titles)]}]}
     (tmp_path / "tree.json").write_text(json.dumps(tree))
     (fake_bin / "cmux").write_text(
         '#!/bin/sh\ncase "$*" in "--json tree --all") cat "$TREE";; *) printf "%s|" "$@" >> "$OUT"; echo >> "$OUT";; esac\n')
@@ -1287,8 +1289,56 @@ def test_spawn_passes_fixed_cmux_socket_to_command(tmp_path, monkeypatch):
     monkeypatch.setattr(ingress.subprocess, "Popen", lambda args, **kw: calls.append((args, kw["env"])))
     ingress.spawn(ingress.DISPATCHER_TEMPLATES["cmux"], "abc", str(tmp_path))
     (args, env), = calls
-    assert args[-1] == str(ingress.launcher_path("abc"))
+    assert isinstance(args, str) and shlex.quote(str(ingress.launcher_path("abc"))) in args
     assert env["CMUX_SOCKET_PATH"] == str(sock_path)
+
+
+@pytest.mark.parametrize("workspaces, want", [
+    # 이름이 같은 workspace 가 여럿이면 고정(pinned)된 것 → 있는 dispatcher workspace 에 탭 추가
+    ([("stoner-running", True), ("stoner-dispatcher", False), ("stoner-dispatcher", True)],
+     "new-surface|--workspace|ID2|--working-directory|/w|--command|{script}|--focus|false|"),
+    ([("stoner-dispatcher", False)], "new-surface|--workspace|ID0|--working-directory|/w|--command|{script}|--focus|false|"),
+    # 제목 없는 workspace 가 섞여 있어도 재사용 (KeyError 로 새로 만들지 않음)
+    ([(None, False), ("stoner-dispatcher", True)],
+     "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
+    # 없을 때만 그 이름으로 새로 만듦
+    ([("stoner-running", True), ("stoner-dispatcher-old", False)],
+     "new-workspace|--name|stoner-dispatcher|--cwd|/w|--focus|false|--command|{script}|"),
+])
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_cmux_dispatcher_reuses_existing_dispatcher_workspace(tmp_path, monkeypatch, workspaces, want, engine):
+    """가짜 cmux 로: dispatcher 를 새로 띄워도 기존 stoner-dispatcher workspace 안에 탭으로 뜸."""
+    import subprocess
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", "pinned": pin, **({"title": t} if t else {})}
+                                        for i, (t, pin) in enumerate(workspaces)]}]}
+    (tmp_path / "tree.json").write_text(json.dumps(tree))
+    (fake_bin / "cmux").write_text(
+        '#!/bin/sh\ncase "$*" in "--json tree --all") cat "$TREE";; *) printf "%s|" "$@" >> "$OUT"; echo >> "$OUT";; esac\n')
+    (fake_bin / "cmux").chmod(0o755)
+    out = tmp_path / "calls"
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    monkeypatch.setenv("OUT", str(out))
+    monkeypatch.setenv("TREE", str(tmp_path / "tree.json"))
+    popen = subprocess.Popen
+    ran = []
+
+    def run_now(args, **kw):
+        ran.append(args)
+        with popen(args, shell=kw["shell"], env=kw["env"]) as proc:
+            proc.wait()
+
+    monkeypatch.setattr(ingress.subprocess, "Popen", run_now)
+    profile = ingress.LaunchProfile(engine)
+    ingress.spawn(ingress.DISPATCHER_TEMPLATES["cmux"], "abc", "/w", "안내", profile=profile)
+    script = ingress.launcher_path("abc")
+    assert out.read_text().splitlines() == [want.replace("{script}", str(script))]
+    assert len(ran) == 1 and len(ran[0].encode()) < 1024
+    # Codex 는 훅 검토 화면을 찾을 수 있게 탭에 실행마다 고유 이름을 붙임
+    assert ("rename-tab" in script.read_text()) == (engine == "codex")
+    if engine == "codex":
+        assert shlex.quote("stoner-dispatcher-abc") in script.read_text()
 
 
 
@@ -2149,10 +2199,13 @@ def test_codex_dispatcher_waits_for_hook_review(conn, monkeypatch, tmp_path, aft
     def cmux(args, **kwargs):
         assert args[0] == "cmux"
         if "tree" in args:
-            name = launched[0][launched[0].index("--name") + 1]
+            launch = re.search(r"dispatcher/([^/ ']+)\.sh", launched[0])[1]
+            for s in surfaces:
+                s["title"] = f"stoner-dispatcher-{launch}"
             return json.dumps({"windows": [{"workspaces": [
                 {"title": "unrelated", "panes": [{"surfaces": [{"id": "wrong-surface", "type": "terminal"}]}]},
-                {"title": name, "panes": [{"surfaces": surfaces}]},
+                {"title": "stoner-dispatcher", "panes": [{"surfaces": [
+                    {"id": "old-dispatcher", "type": "terminal", "title": "stoner-dispatcher-previous"}, *surfaces]}]},
             ]}]})
         assert args == ["cmux", "read-screen", "--surface", "dispatcher-surface"]
         reads.append(args[-1])
@@ -2169,7 +2222,7 @@ def test_codex_dispatcher_waits_for_hook_review(conn, monkeypatch, tmp_path, aft
     log = lambda *_: None
     ingress.manage(conn, ch, 200, state, log=log)
     launch_id = ingress.get_role(conn).session_id
-    assert launched[0][launched[0].index("--name") + 1] == f"stoner-dispatcher-{launch_id}"
+    assert "new-surface" in launched[0] and f"dispatcher/{launch_id}.sh" in launched[0]
 
     for now in [201, 321, 3700, 3900]:
         ingress.manage(conn, ch, now, state, log=log)
@@ -2222,6 +2275,7 @@ printf '%s\\0' "$STONER_LAUNCH_ID" "$@"
 """)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    monkeypatch.delenv("CMUX_SURFACE_ID", raising=False)  # 실제 cmux 탭 이름을 바꾸지 않게
     popen = subprocess.Popen
     with monkeypatch.context() as m:
         m.setattr(subprocess, "Popen", lambda args, **kwargs: calls.append(args))
@@ -2229,8 +2283,8 @@ printf '%s\\0' "$STONER_LAUNCH_ID" "$@"
                       profile=ingress.LaunchProfile("codex"))
     (args,) = calls
     script = ingress.launcher_path(launch)
-    assert args[-2:] == ["--command", str(script)]
-    assert len(args[-1].encode()) < 1024
+    assert shlex.quote(str(script)) in args
+    assert len(args.encode()) < 1024
     with popen([str(script)], stdout=subprocess.PIPE) as proc:
         output, _ = proc.communicate()
         assert proc.returncode == 0

@@ -1295,13 +1295,15 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
 
 
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH) -> Path:
-    """Keep terminal input short by running the agent from a self-removing script."""
+                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, tab_title: str | None = None) -> Path:
+    """Keep terminal input short by running the agent from a self-removing script.
+    tab_title: cmux 탭 이름 (없으면 cmux_tab 일 때 name)."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     path = launcher_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(name)} '
-           ">/dev/null 2>&1\n") if name and cmux_tab else ""
+    title = tab_title or (name if cmux_tab else None)
+    tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(title)} '
+           ">/dev/null 2>&1\n") if title else ""
     agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True))
     path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
@@ -1342,14 +1344,17 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
     rendered_template = template
+    tab_title = None
     if template == DISPATCHER_TEMPLATES["cmux"]:
-        rendered_template = template.replace("{claude}", "{script}")
+        # 띄울 때마다 같은 이름의 workspace 를 새로 만들지 않고, 있는 stoner-dispatcher workspace 에 탭을 더함.
+        rendered_template = DISPATCHER_CMUX_REUSE
+        workspace = DISPATCHER_WORKSPACE
         if profile.engine == "codex":
-            rendered_template = rendered_template.replace("--name stoner-dispatcher", "--name {workspace}")
-            workspace = _codex_dispatcher_workspace(session_id)
+            # 훅 검토 화면을 찾을 수 있게 이 실행의 탭에 고유 이름을 붙임 (_codex_hook_review_visible)
+            tab_title = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
-                                profile=profile)
+                                profile=profile, tab_title=tab_title)
     from stoner.proc import command_args
     command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
@@ -1371,6 +1376,7 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
 
 
 def _codex_dispatcher_workspace(launch_id: str) -> str:
+    """Codex dispatcher 실행 하나의 cmux 탭 이름 (예전에는 workspace 이름)."""
     return f"stoner-dispatcher-{launch_id}"
 
 
@@ -1390,9 +1396,11 @@ def _codex_hook_review_visible(launch_id: str) -> bool:
     if not isinstance(data, dict):
         return False
     name = _codex_dispatcher_workspace(launch_id)
+    # 탭 이름으로 찾음 (레인 표시가 앞뒤에 붙어도 됨). 예전 실행은 workspace 이름이 name 이라 그것도 받음.
     surfaces = [s["id"] for window in data.get("windows") or [] for ws in window.get("workspaces") or []
-                if ws.get("title") == name for pane in ws.get("panes") or [] for s in pane.get("surfaces") or []
-                if s.get("id") and s.get("type") == "terminal"]
+                for pane in ws.get("panes") or [] for s in pane.get("surfaces") or []
+                if s.get("id") and s.get("type") == "terminal"
+                and (ws.get("title") == name or name in (s.get("title") or ""))]
     if len(surfaces) != 1:
         return False
     # The visible viewport excludes stale prompts in scrollback.
@@ -1445,7 +1453,19 @@ WORK_TEMPLATES = {k: v.replace("-s stoner-dispatcher", "-s stoner-work-{session_
 # new-surface 는 제목 옵션이 없어서 탭 이름은 {script} 가 자기 탭(CMUX_SURFACE_ID)을 rename-tab 으로 바꿈 (write_launcher)
 WORK_TEMPLATES["cmux"] = (
     "ws=$(cmux --json tree --all | python3 -c 'import json,sys; print(next((w[\"id\"] for win in json.load(sys.stdin)"
-    "[\"windows\"] for w in win[\"workspaces\"] if w[\"title\"] == sys.argv[1]), \"\"))' {workspace}); "
+    ".get(\"windows\") or [] for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]), \"\"))' {workspace}); "
+    "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
+    "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
+
+
+# dispatcher_command 가 cmux 기본 틀이면 실제로는 이것으로 띄움: 이름이 stoner-dispatcher 인 workspace 가 있으면
+# (여럿이면 고정(pinned)된 것 먼저) 그 안에 탭을 더하고, 없을 때만 그 이름으로 새로 만듦.
+# 사용자 설정값(dispatcher_command)은 그대로 두고 승인 비교도 바뀌지 않게 DISPATCHER_TEMPLATES 는 손대지 않음.
+DISPATCHER_WORKSPACE = "stoner-dispatcher"
+DISPATCHER_CMUX_REUSE = (
+    "ws=$(cmux --json tree --all | python3 -c 'import json,sys; m=[w for win in json.load(sys.stdin).get(\"windows\") or [] "
+    "for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]]; "
+    "print(([w[\"id\"] for w in m if w.get(\"pinned\")] + [w[\"id\"] for w in m] + [\"\"])[0])' {workspace}); "
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
@@ -1721,7 +1741,7 @@ def check_dispatcher_hook_review(conn: sqlite3.Connection, role: Role, now: floa
     if first:
         notify(conn, ch, message_id,
                t("⚠️ Codex 훅 검토 대기 중 (Hooks need review). cmux의 {workspace}에서 훅을 직접 검토해 주세요.",
-                 workspace=_codex_dispatcher_workspace(sid)), log)
+                 workspace=f"{DISPATCHER_WORKSPACE} / {_codex_dispatcher_workspace(sid)}"), log)
     return True
 
 
