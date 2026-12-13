@@ -11,12 +11,19 @@
 - 레인 탭(stoner-running · stoner-wait · stoner-idle) 이름이 `<상태> <할 일 한 줄> · <세션8>` 이 됩니다. 할 일 한 줄은 handoff 에서 `[dispatcher / …]` 머리줄과 `문제:` 같은 칸 이름을 뺀 것이고, 기다리는 탭은 무엇을 기다리는지(`🔐 push 승인`, `❓ 답 대기`), 그 밖은 `▶`/`⏸`/`✓`/`✗`/`↪`(넘겨짐)를 앞에 붙입니다. 같은 일을 재배정받은 세션도 세션 ID 로 구별됩니다.
 - 맡은 할 일이 다른 세션으로 넘어간(재배정·대체) 세션은 넘겨짐으로 보고 `↪` 를 붙여 유휴로 옮깁니다. 넘겨졌거나 일이 끝난 세션의 질문 글·회신 질문은 선택 대기로 보지 않고 stoner-wait 에서 꺼냅니다.
 
+## [0.2.8] - 2026-12-13
+
+### 추가
+
+- 새 설정 `worker_permission_bypass_dirs` (기본은 비어 있어 바뀌는 것 없음). `stoner send --to new` 나 failover 로 다시 띄운 워커의 폴더가 목록 안이면 권한 확인 없이 시작합니다: Claude 는 `--permission-mode bypassPermissions`, Codex 는 `--ask-for-approval never --sandbox workspace-write` (샌드박스는 유지). 값은 터미널 번호 승인 뒤에만 쓰이고, 값을 바꾸면 승인이 풀립니다. 절대 경로나 `~` 경로만 받고 `/`·`$HOME` 은 거절합니다. stoner guard 는 계속 돌아, 확인을 물었을 판정(stoner 데이터·설정 보호, 판정 실패·시간 초과)은 거부하고 비밀값 읽기도 거부합니다. `stoner config` 와 `stoner top` 설정 화면에 보입니다. (#230)
+
 ### 수정
 
-- listen 이 뜬 뒤 `stoner run` 사본 생성이 `[Errno 13]` 로 모두 실패할 수 있던 문제를 고쳤습니다. listen 의 소켓 스레드들이 동시에 프로세스 umask 를 바꾸다 0o177 로 굳어 run 폴더가 0600 으로 만들어졌습니다. 이제 umask 를 건드리지 않고 소켓을 열고, 이미 0600 이 된 run 폴더도 고칩니다.
-- stoner guard 가 띄운 확인창("사용자 확인 필요 …")도 일반 권한 확인처럼 텔레그램·웹·dispatcher 로 갑니다. 그동안은 알림이 없어 작업 세션이 failover 될 때까지 멈췄습니다. failover 로 다시 넘겨받은 일도 채널 작업으로 봅니다.
-- listen 이 뜰 때 프로세스 umask 가 0o177 로 굳어 있던 동안(#273) 0600 으로 만들어진 stoner 데이터 폴더(`stoner run` 을 막던 run 폴더 등)를 0700 으로 되돌립니다.
-- 지금 자기가 맡은 `role:` 주소나 줄인 자기 세션 ID 로 보낸 메시지도 자기 자신에게 간 것으로 보고, 그 메시지에 대한 답장은 거절하고 watchdog 도 알립니다. 새 세션으로 이어진 dispatcher 에는 watchdog 알림이 이어진 세션으로 한 번만 갑니다. (#233)
+- listen 이 뜬 뒤 `stoner run` 사본 생성이 `[Errno 13]` 로 모두 실패할 수 있던 문제를 고쳤습니다. listen 의 소켓 스레드들이 동시에 프로세스 umask 를 바꾸다 0o177 로 굳어 run 폴더가 0600 으로 만들어졌습니다. 이제 umask 를 건드리지 않고 소켓을 열고, 이미 0600 이 된 run 폴더도 고칩니다. (#273)
+- stoner guard 가 띄운 확인창("사용자 확인 필요 …")도 일반 권한 확인처럼 텔레그램·웹·dispatcher 로 갑니다. 그동안은 알림이 없어 작업 세션이 failover 될 때까지 멈췄습니다. failover 로 다시 넘겨받은 일도 채널 작업으로 봅니다. (#274)
+- listen 이 뜰 때 프로세스 umask 가 0o177 로 굳어 있던 동안(#273) 0600 으로 만들어진 stoner 데이터 폴더(`stoner run` 을 막던 run 폴더 등)를 0700 으로 되돌립니다. (#275)
+- 기본 cmux 명령으로 새 dispatcher 를 띄우면 이미 있는 `stoner-dispatcher` workspace(고정된 것 먼저) 안에 탭으로 열고, 없을 때만 workspace 를 만듭니다. 전에는 기동·failover 때마다 같은 이름의 workspace 가 하나씩 늘었습니다. Codex dispatcher 탭 이름은 `stoner-dispatcher-<id>` 입니다. (#277)
+- 지금 자기가 맡은 `role:` 주소나 줄인 자기 세션 ID 로 보낸 메시지도 자기 자신에게 간 것으로 보고, 그 메시지에 대한 답장은 거절하고 watchdog 도 알립니다. 새 세션으로 이어진 dispatcher 에는 watchdog 알림이 이어진 세션으로 한 번만 갑니다. (#272)
 
 ## [0.2.7] - 2026-12-12
 

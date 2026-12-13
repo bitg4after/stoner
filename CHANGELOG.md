@@ -11,12 +11,19 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Lane tabs (stoner-running · stoner-wait · stoner-idle) are now named `<state> <one-line task> · <session8>`: the task line comes from the handoff with the `[dispatcher / …]` header and `문제:`-style labels removed, and the state shows what a waiting tab needs (`🔐 push 승인`, `❓ 답 대기`) or `▶`/`⏸`/`✓`/`✗`/`↪` (handed over). Reassigned sessions with the same task are told apart by the session ID.
 - A session whose task moved to another session (reassigned or superseded) counts as handed over: it goes to idle marked `↪`. Question-ending text or replies from a handed-over or finished session no longer count as waiting, and such tabs leave stoner-wait.
 
+## [0.2.8] - 2026-12-13
+
+### Added
+
+- New setting `worker_permission_bypass_dirs` (empty by default, so nothing changes). Workers started by `stoner send --to new` or a failover relaunch whose folder is inside a listed folder start without permission prompts: Claude with `--permission-mode bypassPermissions`, Codex with `--ask-for-approval never --sandbox workspace-write` (the sandbox stays). The value takes effect only after terminal number approval, and changing it drops the approval. Absolute or `~` paths only; `/` and `$HOME` are refused. The stoner guard still runs: what would ask (stoner data and settings protection, failed or timed-out judgement) is denied, and secret reads are denied. Shown in `stoner config` and the `stoner top` settings screen. (#230)
+
 ### Fixed
 
-- After listen started, every `stoner run` copy could fail with `[Errno 13]`: listen's socket threads changed the process umask at the same time and left it at 0o177, so new run folders were created 0600. Sockets are now bound without touching the umask, and a run folder left 0600 is repaired.
-- Confirmation prompts raised by the stoner guard ("Needs your confirmation …") now reach Telegram, the web view and the dispatcher like any other permission prompt, instead of leaving worker sessions stuck until failover. Work handed on by failover also counts as channel work for these notices.
-- When listen starts it now resets to 0700 any stoner data folder left at 0600 while the process umask was stuck at 0o177 (#273), such as a run folder that broke `stoner run`.
-- A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#233)
+- After listen started, every `stoner run` copy could fail with `[Errno 13]`: listen's socket threads changed the process umask at the same time and left it at 0o177, so new run folders were created 0600. Sockets are now bound without touching the umask, and a run folder left 0600 is repaired. (#273)
+- Confirmation prompts raised by the stoner guard ("Needs your confirmation …") now reach Telegram, the web view and the dispatcher like any other permission prompt, instead of leaving worker sessions stuck until failover. Work handed on by failover also counts as channel work for these notices. (#274)
+- When listen starts it now resets to 0700 any stoner data folder left at 0600 while the process umask was stuck at 0o177 (#273), such as a run folder that broke `stoner run`. (#275)
+- A new dispatcher started with the default cmux command now opens as a tab in the existing `stoner-dispatcher` workspace (the pinned one first) and creates the workspace only when there is none, instead of adding another workspace with the same name on every start or failover. A Codex dispatcher's tab is named `stoner-dispatcher-<id>`. (#277)
+- A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#272)
 
 ## [0.2.7] - 2026-12-12
 
