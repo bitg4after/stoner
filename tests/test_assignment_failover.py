@@ -964,8 +964,8 @@ def test_activity_arriving_during_the_round_keeps_the_epoch(conn, monkeypatch):
     clock.run(RESUME + 10)        # the answer window has passed
     original = lease_failover._rows
 
-    def rows_then_hook(c):
-        out = original(c)
+    def rows_then_hook(c, *args):
+        out = original(c, *args)
         other = store.connect()
         with other:  # a hook on another connection, right after the round read its rows
             other.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (clock.wall, WORK))
@@ -1688,7 +1688,7 @@ def test_reassignment_cap_spans_epochs(conn):
     fake.check(conn, clock.wall)
     assert len(fake.launched) == lease_failover.MAX_REASSIGNS
     assert len(epochs(conn, tid)) == lease_failover.MAX_REASSIGNS + 1
-    notes = [b for b in events_to(conn, DISP) if f"reassigned automatically {lease_failover.MAX_REASSIGNS} times" in b]
+    notes = [b for b in events_to(conn, DISP) if f"reassigned automatically {lease_failover.MAX_REASSIGNS} times; no further launch (tell the user)" in b]
     assert len(notes) == 1
 
 
@@ -1707,3 +1707,39 @@ def test_nudge_does_not_type_into_a_claude_permission_prompt(conn, monkeypatch):
     assert ingress.nudge(conn, WORK, 1) == "none" and pasted == []
     monkeypatch.setattr(watchdog, "screen", lambda surface: "> \n")
     assert ingress.nudge(conn, WORK, 1) == "cmux-input" and pasted == ["VIEW"]
+
+
+def test_old_remote_ask_outside_the_window_is_not_a_wait(conn):
+    """A prompt closed with Esc can leave its record open; only records inside watchdog.WINDOW count (as open_dialog)."""
+    from stoner import watchdog
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    touch(conn, WORK, clock.wall - watchdog.WINDOW - 10)
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES ('old', ?, 'permission', 'git push', 'expired', ?)", (WORK, clock.wall - watchdog.WINDOW - 5))
+    clock.run(LEASE + 60)
+    assert fake.check(conn, clock.wall) == [(tid, 1, "resume-tried")]
+    assert fake.woken == [WORK]
+
+
+def test_live_session_that_never_takes_the_wake_is_flagged_not_relaunched(conn):
+    """Alive, no recorded wait, the wake never delivered (a stuck Claude): after resume_sec × UNREACHED_ROUNDS of
+    active time the dispatcher gets one 'needs a look' notice; nothing is launched."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.reach = False
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME * lease_failover.UNREACHED_ROUNDS - 60)
+    fake.check(conn, clock.wall)
+    assert not [b for b in events_to(conn, DISP) if "never reached" in b]
+    clock.run(120)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME * 5)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+    notes = [b for b in events_to(conn, DISP) if "never reached" in b and f"#{tid}" in b]
+    assert len(notes) == 1

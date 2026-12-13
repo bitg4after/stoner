@@ -82,12 +82,14 @@ _EN = {
     "lease 만료 · 이 일에 응답 없음 (세션은 다른 일로 움직임)":
         "lease expired, no answer about this task (the session is busy with other work)",
     "기동 실패": "launch failed",
+    "lease 만료 · 깨우기가 닿지 않음 (대기 기록 없음, 탭 확인 필요)":
+        "lease expired, the wake never reached the session (no recorded wait; check its tab)",
     "⏸ 사용자 대기 중이라 lease 가 끝나도 재배정하지 않음 (사용자에게 알릴 것):":
         "⏸ waiting for the user, so not reassigned although the lease ran out (tell the user):",
     "권한 확인 창": "permission prompt", "질문": "question", "확인 창": "prompt",
     "{what} 대기 ({at} 부터)": "waiting on a {what} (since {at})",
-    "자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자 확인 필요)":
-        "reassigned automatically {n} times; no further launch (needs the user)",
+    "자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)":
+        "reassigned automatically {n} times; no further launch (tell the user)",
     "기동 확인": "worker registered",
     "이전 배정의 엔진을 확인할 수 없음": "could not identify the previous assignment's engine",
     "{engine} 실행 파일을 찾을 수 없음": "{engine} executable was not found",
@@ -132,7 +134,8 @@ SETTINGS = {
     RESUME_SETTING: (RESUME_DEFAULT, "lease 가 끝난 세션에 깨우기가 닿은 뒤 응답을 기다리는 listener 활성 초. 지나면 확정 실패"),
 }
 # watchdog 기록 (ref '할 일:epoch'). 둘 다 그 배정이 끝나면 이 모듈이 지움 (watchdog.prune 은 건드리지 않음)
-RESUME_KIND = "lease-resume"        # since=깨운 시각, attempt_at=닿은 때의 활성 시계(안 닿았으면 NULL), tried=깨우는 알림 ID
+RESUME_KIND = "lease-resume"        # since=깨운 시각, attempt_at=닿은 때의 활성 시계(안 닿았으면 NULL), tried=깨우는 알림 ID,
+                                    # alerted_at=깨운 때의 활성 시계 (안 닿은 채 오래가면 확인 필요 알림, UNREACHED_ROUNDS)
 CANDIDATE_KIND = "lease-candidate"  # dispatcher 에 후보로 알린 것
 LEGACY_KIND = "lease-legacy"        # 켜기(승인) 전에 이미 주인이 끝난 배정: 재배정·후보 아님, 할 일표에 '정리 필요' (#265)
 ALIVE_KIND = "lease-alive"          # 켜진 뒤 이 배정의 세션이 살아 있는 것을 처음 본 시각 (since). 켜기 뒤의 생존 근거
@@ -142,6 +145,7 @@ RETRY_SEC = 300.0      # 띄우기 실패 뒤 다시 재배정하기까지
 MAX_ATTEMPTS = 3       # 같은 배정에서 시도할 수 있는 기동 횟수
 MAX_LAUNCHES = 1       # 한 회차에 띄우는 새 세션 수
 STALE_SEC = 2 * 86400  # 배정·마지막 활동이 이보다 오래면 손대지 않음 (할 일표에는 그대로 보임)
+UNREACHED_ROUNDS = 3   # 깨우기가 안 닿은 채 resume_sec × 이만큼 (활성 시간) 지나면 재배정 대신 '확인 필요' 알림
 MAX_REASSIGNS = 2      # 할 일 하나를 자동으로 새 세션에 넘기는 횟수 (epoch 을 넘어 셈: launch_intent launched). 넘으면 알림만
 REACHED = ("cmux-input", "herdr")  # ingress.nudge 가 바로 턴을 일으킨 전달 방식. cmux 메시지는 닿음이 아님 (_default_wake)
 
@@ -169,7 +173,7 @@ class Row:
     ended_at: float | None
     last_seen: float | None
     intent: tuple | None        # (id, state, created_at, updated_at)
-    resume: tuple | None        # (since, attempt_at, tried)
+    resume: tuple | None        # (since, attempt_at, tried, 깨운 때의 활성 시계)
     notice_keys: list[str]
     legacy: bool = False
     alive_seen: float | None = None  # ALIVE_KIND since
@@ -196,7 +200,7 @@ _ROWS_SQL = (
     "s.ended_at, s.last_seen_at, s.continued_in, li.id, li.state, li.created_at, li.updated_at, "
     "wr.since, wr.attempt_at, wr.tried, wc.tried, wl.ref, wa.since, m.state_ack_at, "
     "att.attempts, att.launch_id, att.retry_at, "
-    "(SELECT COUNT(*) FROM launch_intent x WHERE x.task_id = a.task_id AND x.state = 'launched') "
+    "(SELECT COUNT(*) FROM launch_intent x WHERE x.task_id = a.task_id AND x.state = 'launched'), wr.alerted_at "
     "FROM assignment a JOIN task t ON t.id = a.task_id "
     "LEFT JOIN message m ON m.id = COALESCE(a.handoff_id, t.handoff_id) "
     "LEFT JOIN agent_session s ON s.session_id = a.session_id "
@@ -209,13 +213,16 @@ _ROWS_SQL = (
     "WHERE a.ended_at IS NULL ORDER BY a.task_id")
 
 
-def _waits(conn) -> tuple[dict, dict]:
-    """사용자 대기 근거를 한 번에: ({세션: (since, reason)} 열린 session_wait, {세션: 마지막 열린 확인 창 시각} remote_ask)."""
-    from stoner import failover
+def _waits(conn, now: float) -> tuple[dict, dict]:
+    """사용자 대기 근거를 한 번에: ({세션: (since, reason)} 열린 session_wait, {세션: 마지막 열린 확인 창 시각} remote_ask).
+    remote_ask 는 failover.open_dialog 처럼 watchdog.WINDOW 안에 기록된 것만: Esc 로 닫혀 기록이 안 바뀐 옛 창이
+    영원히 '대기' 로 남아 재배정을 막지 않게."""
+    from stoner import failover, watchdog
     waits = {sid: (since, reason) for sid, since, reason in conn.execute(
         "SELECT session_id, since, reason FROM session_wait WHERE cleared_at IS NULL")}
     asks = dict(conn.execute(f"SELECT session_id, MAX(COALESCE(origin_at, created_at)) FROM remote_ask "
-                             f"WHERE {failover.OPEN_ASK_SQL} GROUP BY session_id"))
+                             f"WHERE {failover.OPEN_ASK_SQL} AND created_at > ? GROUP BY session_id",
+                             (now - watchdog.WINDOW,)))
     return waits, asks
 
 
@@ -232,9 +239,9 @@ def _wait_of(sid: str, seen: float | None, waits: dict, asks: dict) -> tuple | N
     return None
 
 
-def _rows(conn) -> list[Row]:
+def _rows(conn, now: float | None = None) -> list[Row]:
     out = []
-    waits, asks = _waits(conn)
+    waits, asks = _waits(conn, time.time() if now is None else now)
     for r in conn.execute(_ROWS_SQL, (RESUME_KIND, CANDIDATE_KIND, LEGACY_KIND, ALIVE_KIND)):
         sid, agent, pid, ended, seen = r[2], r[6], r[7], r[8], r[9]
         if r[10]:  # 다른 세션으로 이어진 옛 ID (드묾): 이어받은 세션 기준
@@ -243,7 +250,7 @@ def _rows(conn) -> list[Row]:
                              (sid,)).fetchone()
             agent, pid, ended, seen = s if s else (None, None, None, None)
         out.append(Row(r[0], r[1], sid, r[3], r[4], r[5], agent, pid, ended, seen,
-                       r[11:15] if r[11] else None, r[15:18] if r[15] is not None else None, json.loads(r[18] or "[]"),
+                       r[11:15] if r[11] else None, (*r[15:18], r[26]) if r[15] is not None else None, json.loads(r[18] or "[]"),
                        r[19] is not None, r[20], r[21], r[22:25] if r[22] is not None else None,
                        _wait_of(sid, seen, waits, asks), r[25] or 0))
     return out
@@ -676,10 +683,11 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
                 "dispatcher 에 알릴 것.", id=row.task_id, epoch=row.epoch), now)
         reached = wake(row.sid)
         with conn:
-            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, attempt_at, tried) "
-                         "VALUES (?, ?, ?, 1, ?, ?)", (RESUME_KIND, row.ref, now, clock if reached else None, event))
+            conn.execute("INSERT OR REPLACE INTO watchdog (kind, ref, since, attempts, attempt_at, tried, alerted_at) "
+                         "VALUES (?, ?, ?, 1, ?, ?, ?)", (RESUME_KIND, row.ref, now, clock if reached else None, event,
+                                                          clock))
         return "resume-tried", None
-    since, reached_at, event = row.resume
+    since, reached_at, event, woke_at = row.resume
     answered = (_task_answer(conn, row, since) if holdings > 1
                 else (row.last_seen or 0) > since or _task_answer(conn, row, since))
     if answered:
@@ -697,6 +705,9 @@ def _resume(conn, row: Row, clock: float, now: float, holdings: int, wake, log) 
         if how and _turn_started(row.agent, how[0]):
             with conn:
                 conn.execute("UPDATE watchdog SET attempt_at = ? WHERE kind = ? AND ref = ?", (clock, RESUME_KIND, row.ref))
+        elif woke_at is not None and clock - woke_at >= _resume_sec(conn) * UNREACHED_ROUNDS:
+            # 살아 있는데 확인 창 기록도 없이 알림을 안 가져감 (멈춘 Claude 등): 확정 실패는 아니므로 새로 띄우지 않고 알림만
+            return None, "ambiguous:" + t("lease 만료 · 깨우기가 닿지 않음 (대기 기록 없음, 탭 확인 필요)")
         return None, None
     if clock - reached_at < _resume_sec(conn):
         return None, None
@@ -717,7 +728,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
     fresh: list[Row] = []    # 켜기 뒤 흔적이 있는 배정 (전에 legacy 였으면 표시를 지움)
     clock, lease = assignment.active_clock(conn), assignment.lease_sec(conn)
     disp = _dispatcher(conn)
-    rows = _rows(conn)
+    rows = _rows(conn, now)
     holdings: dict[str, int] = {}
     for r in rows:
         holdings[r.sid] = holdings.get(r.sid, 0) + 1
@@ -806,7 +817,7 @@ def check(conn: sqlite3.Connection, now: float, *, live=None, alive=None, wake=N
             unsure.append((row, t("새 세션 기동 {attempts}회 실패 · 수동 재배정 필요", attempts=MAX_ATTEMPTS)))
             continue
         if row.reassigns >= MAX_REASSIGNS:  # 같은 일이 epoch 마다 새로 띄워지는 연쇄를 끊음 (attempts 는 epoch 마다 0)
-            unsure.append((row, t("자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자 확인 필요)", n=row.reassigns)))
+            unsure.append((row, t("자동 재배정 {n}회 도달 · 더 띄우지 않음 (사용자에게 알릴 것)", n=row.reassigns)))
             continue
         if row.launch and now < row.launch[2]:
             continue
