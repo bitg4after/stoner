@@ -14,7 +14,7 @@ import secrets
 import sys
 import time
 
-from stoner import adapters, i18n, runask, store
+from stoner import adapters, dangerbrief, i18n, runask, store
 from stoner.channels import split_text
 from stoner.proc import run
 
@@ -495,12 +495,12 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
                  "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key, "
-                 "choice_request, choice_author, thread_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "choice_request, choice_author, thread_ref, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload),
-                  request, owner, chat))
+                  request, owner, chat, cwd))
     _ledger(conn, now, token)
     return token
 
@@ -1202,7 +1202,7 @@ KIND_NAMES = {"permission": "권한 확인", "choice": "질문", "question": "�
 
 
 def forward_text(conn, row: dict, channel: str) -> str:
-    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 같이 내용을 가림."""
+    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 달리 비밀값을 가린 전문·요약을 붙임 (dangerbrief, 설정으로 끔)."""
     kind = KIND_NAMES.get(row["kind"], row["kind"])
     lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
                token=row["token"])]
@@ -1215,6 +1215,9 @@ def forward_text(conn, row: dict, channel: str) -> str:
         else:
             lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
                            kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+        if row["kind"] == "permission" and dangerbrief.enabled(conn):  # dispatcher 전용: 가린 전문·요약 (채널 글은 그대로 가림)
+            kinds = [t(k) for k in dangers(f"{row['tool_name'] or ''}\n{row['summary']}", row.get("command"))]
+            lines += dangerbrief.lines(row, kinds or ([t(row["danger"])] if row["danger"] != "?" else []), row.get("cwd"))
     else:
         lines += ["", row["summary"]]
         if row["options"]:

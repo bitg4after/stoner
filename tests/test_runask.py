@@ -94,9 +94,10 @@ def env(tmp_path, monkeypatch):
     return conn, calls, Channel()
 
 
-def risky(conn, now=100.0, command=RISKY, mode_on=False):
+def risky(conn, now=100.0, command=RISKY, mode_on=False, cwd=None):
     remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "PermissionRequest", "tool_name": "Bash",
-                                  "tool_input": {"command": command, "description": "배포"}}, now)
+                                  "tool_input": {"command": command, "description": "배포"},
+                                  **({"cwd": cwd} if cwd else {})}, now)
     remote.handle_hook("claude", {"session_id": "s1", "hook_event_name": "Notification",
                                   "notification_type": "permission_prompt", "message": "needs permission"}, now + 6)
     return conn.execute("SELECT token FROM remote_ask ORDER BY created_at DESC LIMIT 1").fetchone()[0]
@@ -271,7 +272,68 @@ def test_dispatcher_gets_note_without_code(env):
     row = remote._rows(conn, "token = ?", (token,))[0]
     assert runask.offer(conn, ch, row, 107.0)
     text = remote.forward_text(conn, row, "telegram")
-    assert code_of(ch) not in text and "승인 전용 대화로 보냄" in text and "origin main" not in text
+    assert code_of(ch) not in text and "승인 전용 대화로 보냄" in text
+    assert "git push origin main --force" in text and "force: 예" in text  # dispatcher 에는 가린 전문·요약 (dangerbrief)
+
+
+SECRETS = [
+    ("git push https://bot:hunter2pass@github.com/o/r.git main", "hunter2pass"),
+    ("curl -H 'x-api-key: sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx' https://api.example.com && git push origin x", "sk-ant-api03-AbCdEf"),
+    ("curl -H 'Authorization: Bearer abcdef0123456789abcdef' https://h && git push origin x", "abcdef0123456789abcdef"),
+]
+
+
+@pytest.mark.parametrize("command,secret", SECRETS)
+def test_dispatcher_detail_masks_secrets(env, command, secret):
+    conn, calls, ch = env
+    token = risky(conn, command=command)
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    text = remote.forward_text(conn, row, "telegram")
+    assert secret not in text and "전문 (비밀값 가림)" in text and "git push" in text
+    channel_text, buttons = remote.compose(conn, row)
+    assert secret not in channel_text and "git push" not in channel_text and buttons == []
+
+
+def test_dispatcher_detail_structured_summary(env):
+    conn, calls, ch = env
+    token = risky(conn, command="cd /repo/wt && git push --force-with-lease origin feat/x:feat/x")
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    text = remote.forward_text(conn, row, "telegram")
+    assert "원격 origin" in text and "브랜치 feat/x:feat/x" in text and "force: 예" in text
+    assert "작업 폴더: /repo/wt" in text and "push·merge" in text and "강제" in text
+
+
+def test_dispatcher_detail_gh_merge_and_plain_push(env):
+    conn, calls, ch = env
+    token = risky(conn, command="gh pr merge 211 --squash -R me/stoner")
+    text = remote.forward_text(conn, remote._rows(conn, "token = ?", (token,))[0], "telegram")
+    assert "gh pr merge · PR 211 · 저장소 me/stoner" in text and "force: 아니오" in text
+    token = risky(conn, now=200.0, command="git push origin feat/y", cwd="/tmp")
+    text = remote.forward_text(conn, remote._rows(conn, "token = ?", (token,))[0], "telegram")
+    assert "force: 아니오" in text and "작업 폴더: /tmp" in text  # cd 없으면 세션 cwd
+
+
+def test_dispatcher_detail_omits_unmaskable_line(env):
+    from stoner import dangerbrief
+    shown = dangerbrief.masked_lines("echo ok\ngit push origin main\u200b")
+    assert shown[0] == "echo ok" and "생략" in shown[1]
+
+
+def test_dispatcher_detail_can_be_turned_off(env):
+    conn, calls, ch = env
+    with conn:
+        store.set_setting(conn, "remote_dispatcher_danger_detail", "off")
+    token = risky(conn)
+    text = remote.forward_text(conn, remote._rows(conn, "token = ?", (token,))[0], "telegram")
+    assert "origin main" not in text and "내용 가림" in text
+
+
+def test_channel_post_never_carries_full_text(env):
+    conn, calls, ch = env
+    token = risky(conn, command=SECRETS[0][0])
+    flush(conn, ch)
+    general = "\n".join(str(x) for x in ch.to(DM))
+    assert token and "hunter2pass" not in general and "github.com/o/r.git" not in general
 
 
 def test_run_list_shows_open_risky_prompt_without_code(env):
