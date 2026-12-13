@@ -720,19 +720,44 @@ def test_work_title_skips_dispatcher_header_and_labels():
     ("cd ~/stoner && git push -u origin feat/x", "Bash", "push 승인"),
     ("gh pr create --title x", "Bash", "PR 생성 승인"),
     ("gh pr merge 211 --squash", "Bash", "merge 승인"),
-    ("uv run pytest -q", "Bash", "uv run 승인"),
+    ("uv run pytest -q", "Bash", "uv 승인"),
+    ("FOO=1 /usr/bin/make test", "Bash", "make 승인"),
     (None, "Edit", "파일 수정 승인"),
     (None, "mcp__x__y", "mcp__x__y 승인"),
-    (None, None, "권한 승인"),
+    (None, None, "명령 승인"),
 ])
 def test_permission_label(command, tool, want):
     assert lanes.permission_label(command, tool) == want
+
+
+@pytest.mark.parametrize("command", [
+    "psql postgres://admin:hunter2@db.example.com/app",
+    "echo sk-ant-api03-" + "x" * 40,
+    "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789' https://api.example.com",
+])
+def test_permission_label_hides_secret_commands(command):
+    label = lanes.permission_label(command, "Bash")
+    assert label == "명령 승인"
+    assert not any(part in label for part in ("hunter2", "sk-ant", "Bearer", "psql", "echo", "curl"))
+
+
+def test_permission_label_shows_only_danger_class():
+    label = lanes.permission_label("chmod -R 777 /etc", "Bash", danger="권한 변경")
+    assert label == "위험 작업 승인(권한 변경)" and "chmod" not in label and "/etc" not in label
 
 
 def test_strip_mark_round_trips_tab_title():
     for title in ("✓ 일 · aaaaaaaa", "🔐 push 승인 · 일 · aaaaaaaa", "❓ 답 대기 · 일 · aaaaaaaa", "⏳ 일", "일"):
         assert lanes.strip_mark(title) == "일"
     assert lanes.strip_mark("a · b") == "a · b"  # 세션 8자리가 아니면 그대로
+    assert lanes.strip_mark("⏳ ▶ 일 · aaaaaaaa") == "일"  # 표시가 두 겹이어도
+
+
+def test_tab_title_without_task_does_not_repeat_session_id(conn):
+    with conn:
+        conn.execute("UPDATE agent_session SET title = NULL WHERE session_id = ?", (SID,))
+    assert lanes.tab_title(conn, SID, lanes.RUNNING, "▶ aaaaaaaa") == "▶ aaaaaaaa"
+    assert lanes.tab_title(conn, SID, lanes.RUNNING, "⏳ ▶ aaaaaaaa · aaaaaaaa") == "▶ aaaaaaaa"
 
 
 def assign(conn, task_id: int, epoch: int, sid: str, hid: str | None, ended: float | None, reason: str | None = None):

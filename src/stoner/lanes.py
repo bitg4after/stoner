@@ -264,41 +264,57 @@ TOOL_LABELS = {"Edit": "파일 수정 승인", "Write": "파일 쓰기 승인", 
 
 
 def strip_mark(title: str) -> str:
-    """앞 상태 표시와 tab_title 이 붙인 ' · 세션8' 을 뗌. 권한 대기 이름('🔐 push 승인 · ')도 같이."""
-    for mark in MARKS:
-        if title.startswith(mark):
-            title = title[len(mark):]
-            if mark in (PERMISSION_MARK, QUESTION_MARK) and TITLE_SEP in title:
-                title = title.split(TITLE_SEP, 1)[1]  # '무엇 승인 · '·'답 대기 · '
-            break
+    """앞 상태 표시(여러 겹이어도)와 tab_title 이 붙인 ' · 세션8' 을 뗌. 권한 대기 이름('🔐 push 승인 · ')도 같이."""
+    stripped = True
+    while stripped:
+        stripped = False
+        for mark in MARKS:
+            if title.startswith(mark):
+                title = title[len(mark):]
+                if mark in (PERMISSION_MARK, QUESTION_MARK) and TITLE_SEP in title:
+                    title = title.split(TITLE_SEP, 1)[1]  # '무엇 승인 · '·'답 대기 · '
+                stripped = True
+                break
     head, sep, tail = title.rpartition(TITLE_SEP)
     if sep and re.fullmatch(r"[0-9a-f]{8}", tail):
         title = head
     return title
 
 
-def permission_label(command: str | None, tool: str | None) -> str:
-    """권한 대기 탭 이름 앞에 보일 '무엇 승인'."""
+def permission_label(command: str | None, tool: str | None, danger: str | None = None) -> str:
+    """권한 대기 탭 이름 앞에 보일 '무엇 승인'. 탭 이름은 화면·녹화에 남으므로 명령 원문은 안 씀:
+    위험 분류가 있으면 분류 이름까지만, 정해 둔 이름(push·PR 생성…)이 아니면 첫 낱말(실행 파일 이름)만,
+    비밀값이 섞인 명령은 그것도 빼고 일반 이름."""
+    if danger:
+        return f"위험 작업 승인({danger})"[:30]
     text = command or ""
     for pattern, label in PERMISSION_LABELS:
         if pattern.search(text):
             return label
     if tool in TOOL_LABELS:
         return TOOL_LABELS[tool]
-    if text.strip() and tool in (None, "Bash", "exec_command", "shell"):
-        words = [w for w in text.split() if "=" not in w][:2]
-        if words:
-            return " ".join(w.rsplit("/", 1)[-1] for w in words)[:20] + " 승인"
-    return f"{tool} 승인" if tool else "권한 승인"
+    shell = tool in (None, "Bash", "exec_command", "shell")
+    if text.strip() and shell and not _secret(text):
+        word = next((w for w in text.split() if "=" not in w), "")
+        name = word.rsplit("/", 1)[-1]
+        if re.fullmatch(r"[\w.+-]{1,20}", name):
+            return f"{name} 승인"
+    return "명령 승인" if shell else f"{tool} 승인"
+
+
+def _secret(command: str) -> bool:
+    from stoner import runask
+    from stoner.channels import redact
+    return runask.has_secret(command) or redact(command) != command
 
 
 def _wait_label(conn, sid: str) -> str:
     row = conn.execute("SELECT reason, since FROM session_wait WHERE session_id = ? AND cleared_at IS NULL", (sid,)).fetchone()
     reason, since = (row[0], row[1]) if row else (None, 0.0)
     if reason == "permission":
-        ask = conn.execute("SELECT command, tool_name FROM remote_ask WHERE session_id = ? AND kind = 'permission' "
+        ask = conn.execute("SELECT command, tool_name, danger FROM remote_ask WHERE session_id = ? AND kind = 'permission' "
                            "AND created_at >= ? ORDER BY created_at DESC LIMIT 1", (sid, since - 5)).fetchone()
-        return PERMISSION_MARK + permission_label(*(ask or (None, None)))
+        return PERMISSION_MARK + permission_label(*(ask or (None, None, None)))
     return QUESTION_MARK + ("답 대기" if reason in ASK_REASONS else "질문 대기")
 
 
@@ -327,6 +343,8 @@ def tab_title(conn, sid: str, state: str, current: str = "") -> str:
     else:
         mark = IDLE_MARK
     base = summary(conn, sid) or strip_mark(current)
+    if base == sid[:8]:
+        base = ""  # 할 일을 모르는 탭의 이름이 세션 8자리뿐이면 두 번 쓰지 않음
     return f"{mark}{base}{TITLE_SEP}{sid[:8]}" if base else f"{mark}{sid[:8]}"
 
 
