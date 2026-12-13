@@ -1452,7 +1452,7 @@ WORK_TEMPLATES = {k: v.replace("-s stoner-dispatcher", "-s stoner-work-{session_
 # new-surface 는 제목 옵션이 없어서 탭 이름은 {script} 가 자기 탭(CMUX_SURFACE_ID)을 rename-tab 으로 바꿈 (write_launcher)
 WORK_TEMPLATES["cmux"] = (
     "ws=$(cmux --json tree --all | python3 -c 'import json,sys; print(next((w[\"id\"] for win in json.load(sys.stdin)"
-    "[\"windows\"] for w in win[\"workspaces\"] if w[\"title\"] == sys.argv[1]), \"\"))' {workspace}); "
+    ".get(\"windows\") or [] for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]), \"\"))' {workspace}); "
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
@@ -1462,8 +1462,8 @@ WORK_TEMPLATES["cmux"] = (
 # 사용자 설정값(dispatcher_command)은 그대로 두고 승인 비교도 바뀌지 않게 DISPATCHER_TEMPLATES 는 손대지 않음.
 DISPATCHER_WORKSPACE = "stoner-dispatcher"
 DISPATCHER_CMUX_REUSE = (
-    "ws=$(cmux --json tree --all | python3 -c 'import json,sys; m=[w for win in json.load(sys.stdin)[\"windows\"] "
-    "for w in win[\"workspaces\"] if w[\"title\"] == sys.argv[1]]; "
+    "ws=$(cmux --json tree --all | python3 -c 'import json,sys; m=[w for win in json.load(sys.stdin).get(\"windows\") or [] "
+    "for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]]; "
     "print(([w[\"id\"] for w in m if w.get(\"pinned\")] + [w[\"id\"] for w in m] + [\"\"])[0])' {workspace}); "
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")

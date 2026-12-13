@@ -1243,13 +1243,14 @@ def test_orca_template_opens_tab_in_workspace_holding_cwd(tmp_path):
     (["stoner-dispatcher", "stoner-running", "stoner-running"],
      "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
     (["stoner-dispatcher", "stoner-work"], "new-workspace|--name|stoner-running|--cwd|/w|--focus|false|--command|{script}|"),
+    ([None, "stoner-running"], "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
 ])
 def test_cmux_work_template_adds_tab_to_existing_stoner_work(tmp_path, titles, want):
     """가짜 cmux 로: 진행 중 workspace(stoner-running)가 있으면 첫 것에 탭 추가, 없으면 새 workspace."""
     import subprocess
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", "title": t} for i, t in enumerate(titles)]}]}
+    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", **({"title": t} if t else {})} for i, t in enumerate(titles)]}]}
     (tmp_path / "tree.json").write_text(json.dumps(tree))
     (fake_bin / "cmux").write_text(
         '#!/bin/sh\ncase "$*" in "--json tree --all") cat "$TREE";; *) printf "%s|" "$@" >> "$OUT"; echo >> "$OUT";; esac\n')
@@ -1297,6 +1298,9 @@ def test_spawn_passes_fixed_cmux_socket_to_command(tmp_path, monkeypatch):
     ([("stoner-running", True), ("stoner-dispatcher", False), ("stoner-dispatcher", True)],
      "new-surface|--workspace|ID2|--working-directory|/w|--command|{script}|--focus|false|"),
     ([("stoner-dispatcher", False)], "new-surface|--workspace|ID0|--working-directory|/w|--command|{script}|--focus|false|"),
+    # 제목 없는 workspace 가 섞여 있어도 재사용 (KeyError 로 새로 만들지 않음)
+    ([(None, False), ("stoner-dispatcher", True)],
+     "new-surface|--workspace|ID1|--working-directory|/w|--command|{script}|--focus|false|"),
     # 없을 때만 그 이름으로 새로 만듦
     ([("stoner-running", True), ("stoner-dispatcher-old", False)],
      "new-workspace|--name|stoner-dispatcher|--cwd|/w|--focus|false|--command|{script}|"),
@@ -1307,7 +1311,7 @@ def test_cmux_dispatcher_reuses_existing_dispatcher_workspace(tmp_path, monkeypa
     import subprocess
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", "title": t, "pinned": pin}
+    tree = {"windows": [{"workspaces": [{"id": f"ID{i}", "pinned": pin, **({"title": t} if t else {})}
                                         for i, (t, pin) in enumerate(workspaces)]}]}
     (tmp_path / "tree.json").write_text(json.dumps(tree))
     (fake_bin / "cmux").write_text(
