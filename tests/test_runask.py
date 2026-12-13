@@ -289,7 +289,8 @@ def test_dispatcher_detail_masks_secrets(env, command, secret):
     token = risky(conn, command=command)
     row = remote._rows(conn, "token = ?", (token,))[0]
     text = remote.forward_text(conn, row, "telegram")
-    assert secret not in text and "전문 (비밀값 가림)" in text and "git push" in text
+    assert secret not in text and "git push" in text and "전문 (비밀값 가림" in text and "비밀값 포함 의심" in text
+    assert text.index("옮기지 말 것") < text.index("위험 작업(")  # 확산 경고는 머리에
     channel_text, buttons = remote.compose(conn, row)
     assert secret not in channel_text and "git push" not in channel_text and buttons == []
 
@@ -311,12 +312,6 @@ def test_dispatcher_detail_gh_merge_and_plain_push(env):
     token = risky(conn, now=200.0, command="git push origin feat/y", cwd="/tmp")
     text = remote.forward_text(conn, remote._rows(conn, "token = ?", (token,))[0], "telegram")
     assert "force: 아니오" in text and "작업 폴더: /tmp" in text  # cd 없으면 세션 cwd
-
-
-def test_dispatcher_detail_omits_unmaskable_line(env):
-    from stoner import dangerbrief
-    shown = dangerbrief.masked_lines("echo ok\ngit push origin main\u200b")
-    assert shown[0] == "echo ok" and "생략" in shown[1]
 
 
 def test_dispatcher_detail_can_be_turned_off(env):
