@@ -37,6 +37,7 @@ _EN = {
         "[stoner] task #{id} was superseded by another handoff ({note}, new handoff #{msg}). Stop working on it — "
         "starting or completing the old handoff is no longer recorded.",
     "대체됨 → handoff {msg}": "superseded by handoff {msg}",
+    "후속 지시 #{msg}: {text}": "follow-up #{msg}: {text}",
     "--supersedes 는 handoff 에만": "--supersedes works only with a handoff",
     "--supersedes 는 지금 dispatcher 세션에서만 (호출이 그 세션에서 왔는지 확인됨)":
         "--supersedes works only from the current dispatcher session (verified to come from that session)",    "--supersedes: 할 일 #{id} 없음": "--supersedes: no task #{id}",
@@ -341,18 +342,52 @@ def _channel_request(conn, message_id: str) -> tuple[str, str, str] | None:
     return (row[0], row[1], row[2] or "") if row else None
 
 
+def _held_task(conn, session: str | None) -> int | None:
+    """The open task `session` already holds through an active assignment (the newest, when it holds several)."""
+    if not session:
+        return None
+    me = store.resolve_session(conn, session)
+    marks = ",".join("?" * len(OPEN_STATES))
+    try:
+        rows = conn.execute("SELECT a.task_id, a.session_id FROM assignment a JOIN task t ON t.id = a.task_id "
+                            f"WHERE a.ended_at IS NULL AND t.state IN ({marks}) "
+                            "ORDER BY a.assigned_at DESC, a.task_id DESC", OPEN_STATES).fetchall()
+    except sqlite3.OperationalError:  # ledger not upgraded yet
+        return None
+    return next((tid for tid, sid in rows if sid == me or store.resolve_session(conn, sid) == me), None)
+
+
+def _dispatcher_task(conn, msg_id: str, to_value: str | None, subject: str | None, body: str, now: float,
+                     supersedes) -> None:
+    """A dispatcher handoff to a session that has no channel request behind it (no refs, or only a terminal ref).
+    When the recipient already holds an open task, the handoff is a follow-up instruction for that task (stop, a
+    pointer, more detail) and is attached to it as a note: it gets no task row, no assignment and no lease of its
+    own, so it is never reassigned to a new session (12-12: a 'stop' handoff to a stuck session became task #845 and
+    launched a new session to deliver it), and the held task's PostToolUse renewal keeps working (holdings == 1).
+    A handoff that supersedes the held task (--supersedes) is the new job and gets its own row as before."""
+    held = _held_task(conn, to_value)
+    if held is not None and held not in supersedes:
+        note = _one_line(t("후속 지시 #{msg}: {text}", msg=msg_id, text=subject or body), NOTE_MAX)
+        conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE id = ?", (note, now, held))
+        return
+    add(conn, subject or body, now, owner=to_value, handoff_id=msg_id, title_origin="subject" if subject else "auto")
+
+
 def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to_type: str, to_value: str | None,
-            refs, reply_to: str | None, subject: str | None, body: str, now: float, reassign: bool = False) -> None:
+            refs, reply_to: str | None, subject: str | None, body: str, now: float, reassign: bool = False,
+            supersedes=()) -> None:
     """reassign: a handoff citing a channel request whose task another session still holds live takes that task
-    over only with it; otherwise the handoff is a separate job and gets its own task row (no source_id)."""
+    over only with it; otherwise the handoff is a separate job and gets its own task row (no source_id).
+    supersedes: task ids this handoff supersedes (mailbox.send, already checked) — a dispatcher handoff to a session
+    that holds one of them is a new job, not a follow-up (_dispatcher_task)."""
+    supersedes = {int(i) for i in supersedes}
     if kind == "handoff" and refs:
         from stoner import mailbox
         req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
         if not req:
             if to_type == "session" and mailbox.verified_terminal_request(conn, kind, sender, list(refs)):
-                # dispatcher 터미널 입력을 근거로 단 handoff: refs 없이 넘긴 것과 같이 새 줄
-                add(conn, subject or body, now, owner=to_value, handoff_id=msg_id,
-                    title_origin="subject" if subject else "auto")
+                # dispatcher 터미널 입력을 근거로 단 handoff: refs 없이 넘긴 것과 같음 (새 줄, 이미 맡은 일이 있으면 후속 지시)
+                _dispatcher_task(conn, msg_id, to_value, subject, body, now, supersedes)
             return
         channel, source_id, text = req
         owner = to_value if to_type == "session" else None
@@ -381,7 +416,7 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
                 title_origin=title_origin)
     elif kind == "handoff" and to_type == "session" and _is_dispatcher(conn, sender):
         # 터미널 등 채널 밖에서 받은 요청: dispatcher 가 넘긴 handoff 만 (다른 세션은 사용자 요청을 만들 수 없게)
-        add(conn, subject or body, now, owner=to_value, handoff_id=msg_id, title_origin="subject" if subject else "auto")
+        _dispatcher_task(conn, msg_id, to_value, subject, body, now, supersedes)
     elif kind == "reply" and reply_to:
         note = _one_line(body, NOTE_MAX)
         me = store.resolve_session(conn, sender)

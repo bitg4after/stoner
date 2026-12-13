@@ -111,6 +111,7 @@ SETTINGS = {LEASE_SETTING: (LEASE_DEFAULT, "할 일 배정 lease 길이 (stoner 
 GAP_SETTING = "failover_sleep_gap_sec"  # failover.SETTINGS: the same sleep classification
 GAP_DEFAULT = 180.0
 INTENT_STATES = ("pending", "launched", "failed")
+WAITING_STATE = "waiting-user"  # tasks.OPEN_STATES: the assignment's lease is paused while the task is in it (sync)
 
 
 class Stale(ValueError):
@@ -325,14 +326,38 @@ def sync(conn: sqlite3.Connection, task_id: int, now: float, *, handoff_id: str 
         return
     if last is None and not handoff_id:
         return
+    waiting = row[1] == WAITING_STATE
     if active and store.resolve_session(conn, active[1]) == owner and handoff_id in (None, active[2]):
+        _hold_for_user(conn, task_id, active[0], waiting, now)
         return
     if active:
         _end(conn, task_id, now, reason)
     bound = handoff_id and conn.execute("SELECT 1 FROM assignment WHERE handoff_id = ?", (handoff_id,)).fetchone()
-    conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, lease_until_active_tick) "
-                 "VALUES (?, ?, ?, ?, ?, ?)",
-                 (task_id, (last[0] if last else 0) + 1, owner, None if bound else handoff_id, now, _new_lease(conn)))
+    lease = _new_lease(conn)
+    paused = waiting and lease is not None
+    conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, lease_until_active_tick, "
+                 "lease_paused_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (task_id, (last[0] if last else 0) + 1, owner, None if bound else handoff_id, now,
+                  None if paused else lease, now if paused else None))
+
+
+def _hold_for_user(conn, task_id: int, epoch: int, waiting: bool, now: float) -> None:
+    """waiting-user stops the assignment clock: the lease is set aside (NULL: never expires, so lease_failover neither
+    wakes nor reassigns the session, and a PostToolUse renews nothing) and lease_paused_at marks it. Leaving
+    waiting-user for another open state gives the same epoch a fresh lease — the user answered, the session goes on.
+    A row that had no lease when paused (leases off, M1a backfill) is left alone both ways. An expired lease is paused
+    too: the dispatcher sets waiting-user exactly when a session sits on a question."""
+    row = conn.execute("SELECT lease_until_active_tick, lease_paused_at FROM assignment WHERE task_id = ? AND epoch = ?",
+                       (task_id, epoch)).fetchone()
+    if not row:
+        return
+    until, paused_at = row
+    if waiting and paused_at is None and until is not None:
+        conn.execute("UPDATE assignment SET lease_until_active_tick = NULL, lease_paused_at = ? "
+                     "WHERE task_id = ? AND epoch = ?", (now, task_id, epoch))
+    elif not waiting and paused_at is not None:
+        conn.execute("UPDATE assignment SET lease_until_active_tick = ?, lease_paused_at = NULL "
+                     "WHERE task_id = ? AND epoch = ?", (_new_lease(conn), task_id, epoch))
 
 
 # ---------- M1b: fencing ----------

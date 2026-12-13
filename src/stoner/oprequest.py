@@ -33,8 +33,10 @@ from stoner import i18n, store
 from stoner.channels import ChannelError
 
 _EN = {
-    "일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)":
-        "one-time approval request #{id} (runs once if the user approves it in the approval conversation within 10 minutes)",
+    "일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행 · "
+    "다른 길로 맡겼으면 거두기: stoner request cancel {id})":
+        "one-time approval request #{id} (runs once if the user approves it in the approval conversation within 10 "
+        "minutes · if you hand the work off another way, withdraw it: stoner request cancel {id})",
     "📎 일회 승인 요청 #{id} — 허용 폴더 밖 첨부를 한 번 보냄": "📎 One-time approval #{id} — send one attachment from outside the allowed folders",
     "🚀 일회 승인 요청 #{id} — 작업 폴더 밖에서 새 작업 세션을 한 번 띄움":
         "🚀 One-time approval #{id} — launch one worker session outside the work folder",
@@ -143,6 +145,12 @@ _EN = {
     "버튼이 바뀜 — 봇 토큰 유출 의심, 요청 취소": "buttons were changed — possible bot token leak, request canceled",
     "거부: {why}": "Refused: {why}",
     "🛡 #{id} 일회 예외 만듦: `{rule}` (10분 안에 한 번)": "🛡 #{id} created a one-time exception: `{rule}` (once within 10 minutes)",
+    "같은 일({ref})을 이미 할 일 #{task} 로 세션 {sid} 가 맡고 있음 (중복 기동 안 함)":
+        "the same work ({ref}) is already held as task #{task} by session {sid} (not launching a duplicate)",
+    "요청한 쪽이 취소": "canceled by the requester",
+    "#{id} 는 이미 처리됨 ({state}) — 취소할 수 없음": "#{id} was already handled ({state}) — cannot cancel",
+    "#{id} 는 요청한 세션만 취소할 수 있음": "only the session that made #{id} can cancel it",
+    "일회 승인 요청 #{id} 없음": "no one-time approval request #{id}",
 }
 t = i18n.translator(_EN)
 
@@ -407,8 +415,74 @@ def request_exception(conn, requester: str, cwd: str, command: str, now: float) 
                        guard_exception.digest(payload), payload, now, None)
 
 
+def cancel(conn, rid: str, caller: str, now: float) -> None:
+    """The requester withdraws its own request (`stoner request cancel <id>`): an open card, or one approved but not
+    run yet. listen then retires the card (flush: a pin whose row is no longer open) and does not run an approved
+    one (_execute reads the row first). ValueError when it is not the caller's or already handled."""
+    rid = rid.strip().lstrip("#")
+    row = conn.execute("SELECT requester, state, result_ref FROM operation_request WHERE id = ?", (rid,)).fetchone()
+    if not row:
+        raise ValueError(t("일회 승인 요청 #{id} 없음", id=rid))
+    if store.resolve_session(conn, row[0]) != store.resolve_session(conn, caller):
+        raise ValueError(t("#{id} 는 요청한 세션만 취소할 수 있음", id=rid))
+    states = OPEN + ("approved",)
+    marks = ",".join("?" * len(states))
+    why = t("요청한 쪽이 취소")
+    with conn:
+        n = conn.execute(f"UPDATE operation_request SET state = 'revoked', error = ? WHERE id = ? AND state IN ({marks}) "
+                         "AND result_ref IS NULL", (why, rid, *states)).rowcount
+        if n == 1:
+            _event(conn, now, rid, "revoked", source="cli", why=why)
+    if n != 1:
+        raise ValueError(t("#{id} 는 이미 처리됨 ({state}) — 취소할 수 없음", id=rid, state=row[1]))
+
+
+def _ref_ids(refs) -> list[str]:
+    return list(dict.fromkeys(r.strip().lstrip("#") for r in refs or () if isinstance(r, str) and r.strip("# ")))
+
+
+def _taken(conn, refs, now: float) -> tuple[str, int, str] | None:
+    """(ref, task, session) when the work these refs point at is already held live by a session: a task started from
+    that channel message (source_id), or one linked to a handoff that cites the same ref — or, for a handoff that
+    became a follow-up note (tasks._dispatcher_task), the task its recipient holds. Checked right before a one-time
+    approved launch runs (12-12: the card was approved a minute after the requester had handed the same work to
+    another session, and both ran)."""
+    from stoner import assignment, tasks
+    marks = ",".join("?" * len(tasks.OPEN_STATES))
+
+    def live(tid: int) -> str | None:
+        if not conn.execute(f"SELECT 1 FROM task WHERE id = ? AND state IN ({marks})",
+                            (tid, *tasks.OPEN_STATES)).fetchone():
+            return None
+        return assignment.held_live_by_other(conn, tid, None, now)
+
+    for ref in _ref_ids(refs):
+        for (tid,) in conn.execute("SELECT id FROM task WHERE source_id = ?", (ref,)).fetchall():
+            if sid := live(tid):
+                return ref, tid, sid
+        like = "%" + ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rows = conn.execute("SELECT id, to_type, to_value, refs FROM message WHERE kind = 'handoff' "
+                            "AND refs LIKE ? ESCAPE '\\' ORDER BY created_at DESC", (like,)).fetchall()
+        for mid, to_type, to_value, cited in rows:
+            try:
+                if ref not in _ref_ids(json.loads(cited or "[]")):
+                    continue
+            except (ValueError, TypeError):
+                continue
+            linked = [r[0] for r in conn.execute("SELECT id FROM task WHERE handoff_id = ? UNION "
+                                                 "SELECT task_id FROM assignment WHERE handoff_id = ?", (mid, mid))]
+            if not linked and to_type == "session":
+                held = tasks._held_task(conn, to_value)
+                linked = [held] if held is not None else []
+            for tid in linked:
+                if sid := live(tid):
+                    return ref, tid, sid
+    return None
+
+
 def refusal_note(rid: str | None) -> str:
-    return " · " + t("일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행)", id=rid) if rid else ""
+    return " · " + t("일회 승인 요청 #{id} (승인 전용 대화에서 사용자가 10분 안에 승인하면 한 번만 실행 · "
+                     "다른 길로 맡겼으면 거두기: stoner request cancel {id})", id=rid) if rid else ""
 
 
 # ---------- 기록 ----------
@@ -789,6 +863,10 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
         log(f"operation #{pin.id} → revoked: {why}")
         say(t("⚠️ #{id} 실행 안 함: {why}", id=pin.id, why=why))
 
+    row = conn.execute("SELECT state, result_ref FROM operation_request WHERE id = ?", (pin.id,)).fetchone()
+    if not row or row[0] != "approved" or row[1] is not None:  # 승인 뒤 실행 전에 요청한 쪽이 취소함 (cancel)
+        log(f"operation #{pin.id}: not run, request is {row[0] if row else 'gone'}")
+        return say(t("⚠️ #{id} 실행 안 함: {why}", id=pin.id, why=t("요청 닫힘")))
     cfg, off = userrun.load(conn, ch.name)
     if cfg is None:
         return refuse(t("원격 실행이 꺼짐 ({why})", why=off))
@@ -854,6 +932,9 @@ def _execute(conn, ch, pin: Pin, who: str, now: float, log) -> None:
     if why := _verify_launch(pin.subject, pin.identity):
         return refuse(why)
     p = pin.payload
+    if taken := _taken(conn, p.get("refs"), now):
+        return refuse(t("같은 일({ref})을 이미 할 일 #{task} 로 세션 {sid} 가 맡고 있음 (중복 기동 안 함)",
+                        ref="#" + taken[0], task=taken[1], sid=taken[2][:8]))
     try:
         msg_id, _ = ingress.handoff_new(conn, pin.requester, pin.subject, p.get("body") or "", now, subject=p.get("subject"),
                                         ticket_key=p.get("ticket_key"), refs=tuple(p.get("refs") or ()),

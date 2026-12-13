@@ -300,7 +300,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
             tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
     # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
-                  reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+                  reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign, supersedes=superseded)
     if kind == "handoff" and to_type == "session" and sender_verified is True and is_dispatcher(conn, sender):
         # Bind the verification only to the assignment created by this send, for the actual recipient.
         conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "

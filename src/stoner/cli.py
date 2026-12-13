@@ -39,6 +39,13 @@ _EN = {
     "지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청":
         "ask to skip the guard check for this command in the current folder once within 10 minutes",
     "확인이 뜬 명령 그대로": "the exact command that was checked",
+    "내가 만든 일회 승인 요청 관리": "manage one-time approval requests you made",
+    "일회 승인 요청을 거둠 (카드가 열려 있거나 승인 뒤 실행 전일 때, 요청한 세션만)":
+        "withdraw a one-time approval request (while its card is open or approved but not run yet; requester only)",
+    "요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')": "request ID (the 'one-time approval request #<ID>' in the refusal)",
+    "요청한 세션 ID (기본: 지금 세션)": "requesting session ID (default: this session)",
+    "일회 승인 요청 #{id} 취소함 (listen 이 카드를 무효로 고치고 실행하지 않음)":
+        "one-time approval request #{id} canceled (listen voids its card and does not run it)",
     "일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀":
         "one-time exception request #{id}: if the user approves it in the approval conversation within 10 minutes, "
         "the guard check for this command is skipped once",
@@ -762,6 +769,22 @@ def cmd_exception(args: argparse.Namespace) -> None:
     finally:
         conn.close()
     print(t("일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀", id=rid))
+
+
+def cmd_request(args: argparse.Namespace) -> None:
+    """일회 승인 요청을 요청한 세션이 거둠 (카드가 열려 있거나 승인됐지만 아직 실행 전일 때)."""
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    from stoner import oprequest
+    conn = store.connect()
+    try:
+        oprequest.cancel(conn, args.request_id, session, time.time())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
+    print(t("일회 승인 요청 #{id} 취소함 (listen 이 카드를 무효로 고치고 실행하지 않음)", id=args.request_id.lstrip("#")))
 
 
 def _tag_new_notice(conn, spec: str | None) -> None:
@@ -1749,6 +1772,11 @@ def _main() -> None:
     exr = exc_sub.add_parser("request", help=t("지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청"))
     exr.add_argument("guarded_command", help=t("확인이 뜬 명령 그대로"))
     exr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
+    rq = sub.add_parser("request", help=t("내가 만든 일회 승인 요청 관리"))
+    rq_sub = rq.add_subparsers(dest="request_action", required=True)
+    rqc = rq_sub.add_parser("cancel", help=t("일회 승인 요청을 거둠 (카드가 열려 있거나 승인 뒤 실행 전일 때, 요청한 세션만)"))
+    rqc.add_argument("request_id", help=t("요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')"))
+    rqc.add_argument("--session", help=t("요청한 세션 ID (기본: 지금 세션)"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -2064,6 +2092,8 @@ def _main() -> None:
         cmd_scope(args)
     elif args.command == "exception":
         cmd_exception(args)
+    elif args.command == "request":
+        cmd_request(args)
     elif args.command == "health":
         from datetime import date
         from stoner import health

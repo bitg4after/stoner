@@ -602,6 +602,7 @@ CREATE TABLE IF NOT EXISTS assignment (
     ended_at        REAL,
     reason          TEXT,
     verified_dispatcher_handoff_id TEXT,
+    lease_paused_at REAL,
     PRIMARY KEY (task_id, epoch)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_handoff ON assignment(handoff_id) WHERE handoff_id IS NOT NULL;
@@ -776,6 +777,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("inbound", "peer", "INTEGER NOT NULL DEFAULT 0"),
               # Do not backfill from the pre-review dispatcher_handoff_id, which did not verify the original task link.
               ("assignment", "verified_dispatcher_handoff_id", "TEXT"),
+              # 할 일이 waiting-user 인 동안 lease 를 멈춘 시각 (assignment.sync). 멈춘 동안 lease_until_active_tick 은 NULL
+              ("assignment", "lease_paused_at", "REAL"),
               # 1: 에이전트가 대화를 보고 사용자를 위해 남긴 메모 (top 의 사용자 메모)
               ("memo", "for_user", "INTEGER NOT NULL DEFAULT 0"),
               # 텔레그램 보기 답을 그 Claude 턴을 연 handoff 에만 묶음 (remote._choice_origin)
