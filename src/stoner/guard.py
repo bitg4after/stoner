@@ -1867,6 +1867,7 @@ def check(payload: dict) -> str | None:
         reason += "\n" + t(EXCEPTION_HINT)
     if decision == ASK:
         _observe_prompt(payload, session_id)
+        _record_remote_ask(payload)
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": reason}}, ensure_ascii=False)
 
@@ -1923,6 +1924,16 @@ def _observe_prompt(payload: dict, session_id: str) -> None:
         pass
     finally:
         conn.close()
+
+
+def _record_remote_ask(payload: dict) -> None:
+    """guard 가 띄운 확인 창도 일반 권한 확인처럼 채널·dispatcher 로 가게 remote_ask 에 기록 (remote.record_guard_ask).
+    실패해도 판정에는 영향 없음."""
+    try:
+        from stoner import remote
+        remote.record_guard_ask(payload, time.time())
+    except Exception:  # noqa: BLE001 — 알림 기록은 판정을 막지 않음
+        pass
 
 
 def _audit(session_id: str, rule: str, command) -> None:
