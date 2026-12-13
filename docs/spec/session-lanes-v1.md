@@ -15,7 +15,7 @@
 |---|---|---|---|
 | 선택 대기 | `wait` | 권한·질문 창(`session_wait` 열림) 또는 턴이 질문으로 끝난 글(`reason=ask-text`)·handoff 회신(`reason=ask-reply`) | `stoner-wait` |
 | 진행 중 | `running` | 턴 진행 중: `last_prompt_at > turn_ended_at` | `stoner-running` |
-| 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `) |
+| 완료 | `done` | 턴 끝 + 넘겨받은 handoff 가 모두 completed·failed·declined, 또는 맡은 일이 다른 세션으로 넘어감 (넘겨짐) | `stoner-idle`, 탭 이름 앞 `✓ ` (completed 가 없으면 `✗ `, 넘겨짐은 `↪ `) |
 | 유휴 | `idle` | 그 밖. handoff 없이 직접 연 세션은 완료를 몰라서 늘 유휴 | `stoner-idle` |
 
 - 겹치면 위가 이김. 권한 창은 턴 안에서 뜨므로 선택 대기가 진행 중보다 위
@@ -36,6 +36,20 @@
 - 레인이 관리하는 Claude 세션만 (Codex 는 대화 기록 형식이 달라 안 봄), 같은 턴에 한 번만 (그 턴 끝 뒤에 기록된 대기가 있으면 안 찍음)
 - 대화 기록을 못 읽으면 안 물은 것으로 봄. 풀림은 다른 대기와 같음 (`UserPromptSubmit` 등)
 - 할 일표 표시: `질문 글 대기`. 끄기: `lane_ask_text off`
+
+### 탭 이름
+
+레인이 관리하는 탭(레인 workspace·`stoner-wait` 안)은 감시기 회차마다 `lanes.tab_title` 로 이름을 맞춤:
+`<상태 표시> <할 일 한 줄> · <세션 8자리>`. 같은 일을 재배정받은 세션이 여럿이어도 세션 8자리로 구별됨.
+
+- 할 일 한 줄: 넘겨받은 handoff (열린 것 먼저, 그다음 최근)의 제목, 없으면 본문에서 지시 머리줄(`[dispatcher / 사용자 터미널 #… "…"]`)과 `문제:`·`할 일:` 같은 칸 이름을 뺀 첫 줄 (`ingress.work_title`, 40자). handoff 가 없으면 띄울 때 제목·세션 제목
+- 상태 표시: `🔐 <무엇> 승인 · ` (권한 대기 — `git push` → `push 승인`, `gh pr create` → `PR 생성 승인`, merge·`gh api`·`rm`, 그 밖 Bash 는 앞 두 낱말, 도구는 이름) · `❓ 질문 대기 · ` · `❓ 답 대기 · ` (질문 글·회신 질문) · `▶ ` 작업 중 · `⏸ ` 쉼 · `✓ ` 끝남 · `✗ ` 실패 · `↪ ` 넘겨짐
+- 권한 대기의 '무엇'은 그 대기 뒤에 기록된 `remote_ask` (kind=permission) 의 명령·도구 이름
+
+### 넘겨졌거나 끝난 세션의 질문은 대기 아님
+
+맡은 일이 끝났거나(`completed`·`failed`) 넘겨진(`handed`) 세션의 질문 글(`ask-text`)·회신 질문(`ask-reply`)은 사용자가 답할 일이 아니라 선택 대기로 보지 않음:
+`judge` 가 대기로 판단하지 않고, `ask_text`·`ask_replies` 가 새로 기록하지 않으며, 이미 열린 기록은 감시기 회차(`lanes.release_stale_ask`)가 풀어 탭을 상태 레인(`stoner-idle`, `↪ `/`✓ `)으로 되돌림. 권한·질문 창(`permission`·`question`)은 화면을 막고 있어 그대로 대기.
 
 ### 질문으로 끝난 handoff 회신 (`ask-reply`)
 
@@ -93,17 +107,17 @@
 - `stoner lanes --json`: 관리하는 세션마다 `signals`·`state` — 다른 판단기를 만들거나 기본 판단과 견줄 때 씀
 - 이번에 안 한 것: 설정으로 판단기를 고르는 로더 (예: `lane_judge = cmd:<프로그램>` 에 Signals JSON 을 stdin 으로 주고 상태 한 줄을 받음, 시간 넘김·오류면 기본 판단). 붙일 때 이 계약을 그대로 씀
 
-`Signals` v1 (`SIGNALS_VERSION`, 필드를 바꾸면 올림):
+`Signals` v2 (`SIGNALS_VERSION`, 필드·값을 바꾸면 올림. v2: `handoff` 에 `handed`):
 
 | 필드 | 뜻 |
 |---|---|
-| `v` | 신호 버전 (1) |
+| `v` | 신호 버전 (2) |
 | `now` | 판단 시각 (epoch 초, 이하 시각 모두 같음) |
 | `wait_reason` | 열린 대기의 이유 `permission`·`question`·`ask-text`·`ask-reply`, 없으면 null |
 | `turn_started_at` | 마지막 프롬프트 (띄운 작업 세션은 기록 전이면 세션 시작), 없으면 null |
 | `turn_ended_at` | 마지막 Stop·SessionEnd, 없으면 null |
 | `last_seen_at` | 마지막 hook |
-| `handoff` | 넘겨받은 handoff: `open` · `completed`(모두 끝, 하나라도 completed) · `failed`(모두 실패·거절) · null(없음) |
+| `handoff` | 넘겨받은 handoff: `open` · `completed`(모두 끝, 하나라도 completed) · `failed`(모두 실패·거절) · `handed`(맡은 할 일의 뒤 배정이 다른 세션이거나 대체됐고 지금 맡은 배정·상관없는 열린 handoff 가 없음, v2) · null(없음) |
 | `current` | 지금 레인 `running`·`idle`·`done`, 처음이거나 모르면 null (타이머 안 씀) |
 | `screen_busy` | 턴이 열린 채 `stuck_sec` 넘게 조용할 때만 본 화면의 작업 중 표시, 그 밖 null |
 | `idle_after_sec` · `running_after_sec` · `stuck_sec` | 설정값 |

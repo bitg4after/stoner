@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Lane tabs (stoner-running · stoner-wait · stoner-idle) are now named `<state> <one-line task> · <session8>`: the task line comes from the handoff with the `[dispatcher / …]` header and `문제:`-style labels removed, and the state shows what a waiting tab needs (`🔐 push 승인`, `❓ 답 대기`) or `▶`/`⏸`/`✓`/`✗`/`↪` (handed over). Reassigned sessions with the same task are told apart by the session ID.
+- A session whose task moved to another session (reassigned or superseded) counts as handed over: it goes to idle marked `↪`. Question-ending text or replies from a handed-over or finished session no longer count as waiting, and such tabs leave stoner-wait.
+
 ### Fixed
 
 - After listen started, every `stoner run` copy could fail with `[Errno 13]`: listen's socket threads changed the process umask at the same time and left it at 0o177, so new run folders were created 0600. Sockets are now bound without touching the umask, and a run folder left 0600 is repaired.
