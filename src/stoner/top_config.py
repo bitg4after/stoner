@@ -42,6 +42,7 @@ NUMBERS = {
     "lane_idle_after_sec": "30", "lane_running_after_sec": "10", "lane_stuck_sec": "600", "lane_move_max": "8",
     "task_stale_min": "30", "message_warn_chars": "600", "work_close_sec": "1800",
     "watchdog_wake_sec": "5", "watchdog_alert_sec": "10", "watchdog_stall_sec": "1800", "watchdog_busy_sec": "60",
+    "watchdog_app_wake_sec": "300",
     "failover_alert_sec": "300", "failover_dialog_sec": "300", "failover_grace_sec": "0",
     "failover_cooldown_sec": "1800", "failover_realert_sec": "3600", "failover_deny_sec": "600",
     "failover_ping_sec": "30", "failover_sleep_gap_sec": "180", "failover_close_sec": "600",
@@ -61,7 +62,7 @@ GROUPS = (
                        "lane_ask_text", "lane_move_max")),
     ("dispatcher", "dispatcher·감시", ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "dispatcher_journal",
                                       "route_via_dispatcher", "watchdog_wake_sec", "watchdog_alert_sec",
-                                      "watchdog_stall_sec", "watchdog_busy_sec", "failover_alert_sec",
+                                      "watchdog_stall_sec", "watchdog_busy_sec", "watchdog_app_wake_sec", "failover_alert_sec",
                                       "failover_dialog_sec", "failover_grace_sec", "failover_cooldown_sec",
                                       "failover_realert_sec", "failover_deny_sec", "failover_ping_sec",
                                       "failover_sleep_gap_sec", "failover_close_sec", "assignment_lease_sec",
@@ -70,8 +71,9 @@ GROUPS = (
     ("channel", "채널·알림", ("telegram_allowed_users", "slack_allowed_users", "slack_mode", "slack_relay_url",
                           "slack_relay_remote", "slack_codex_approval_notices", "slack_relay_guard", "attach_dirs",
                           "incident_notify", "reminders_list", "reminders_title")),
-    ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_away",
+    ("remote", "원격 응답·실행", ("remote_answer", "remote_remind_sec", "remote_answer_ttl_sec", "remote_approval_hours", "remote_hook_wait_sec", "remote_away",
                               "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "remote_via_dispatcher",
+                              "remote_dispatcher_danger_detail",
                               "run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_batch_window_sec",
                               "run_ttl_sec", "run_timeout_sec", "run_buttons", "run_ai_explain", "run_explain_command")),
     ("guard", "권한 판정", (guard.FAST_READ, guard.EVALUATOR, guard_exception.SETTING, "scope_matching",
@@ -109,8 +111,29 @@ t = i18n.translator({
 })
 
 
+# 일반 설정(승인·비밀값이 아닌 config 키)도 화면에서 고침: 쓰기 모드 웹은 터미널을 잡은 사용자와 같음 (#027bc299).
+# 따로 값 검사가 있는 키(엔진·모델 고르기·업데이트 채널)는 터미널에서만. 승인이 필요한 키·비밀값·셸 명령은 그대로 읽기만
+_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "update_channel")
+
+
+def _plain(key: str) -> bool:
+    from stoner import cli
+    return key in cli.CONFIG_KEYS and key not in SECRETS and key not in HIDDEN and key not in _TERMINAL_ONLY \
+        and key not in cli.APPROVED_KEYS and key not in cli.NUMBER_APPROVED
+
+
+def editable(key: str) -> bool:
+    """화면에서 고칠 수 있는 설정인지 (SETTINGS 이거나 일반 설정)."""
+    return key in SETTINGS or _plain(key)
+
+
+def spec(key: str) -> tuple:
+    """(기본값, 고를 값, 설명). 일반 설정은 빈 기본값·글자 입력·config 설명."""
+    return SETTINGS.get(key) or ("", (), None)
+
+
 def valid(key: str, value: str) -> bool:
-    choices = SETTINGS[key][1]
+    choices = spec(key)[1]
     if choices:
         return value in choices
     if key == WORKER_BYPASS:
@@ -130,7 +153,7 @@ def valid(key: str, value: str) -> bool:
 
 
 def current(conn, key: str) -> tuple[str, str | None]:
-    default, _, _ = SETTINGS[key]
+    default, _, _ = spec(key)
     raw = store.get_setting(conn, key, default)
     if key == guard.FAST_READ:
         return raw, guard.fast_read_mode(conn)
@@ -194,7 +217,7 @@ def groups() -> list[tuple[str, str, list[str]]]:
 
 def shown(conn, key: str) -> tuple[str, bool]:
     """(화면에 보일 값, 고칠 수 있는지). 읽기만 하는 값도 비밀값 모양이면 가림."""
-    if key in SETTINGS:
+    if editable(key):
         raw, value = current(conn, key)
         return (t("가려진 값") if value is None else value or "—"), True
     raw = store.get_setting(conn, key, "")

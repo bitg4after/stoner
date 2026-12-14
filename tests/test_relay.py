@@ -511,6 +511,8 @@ def test_person_to_person_held_until_recipient_approves(server):
         UA, True, True, "<!channel> 리뷰 부탁 <@UCAROL>", f"D{UB}")
     updates = wait_for(lambda: server.fake.methods("chat.update"))
     assert updates[-1]["text"].startswith("✅ 승인함")
+    told = [m for m in server.fake.methods("chat.postMessage") if m["channel"] == f"D{UA}"]  # 보낸 사람에게 결과 (#286)
+    assert told[-1]["text"].startswith("📬 bob 이 승인함") and "리뷰 부탁" in told[-1]["text"]
     server.fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id="env-b2")  # 두 번 눌러도 한 번만
     server.flush_slack_events()
     assert len(server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"]) == 1
@@ -530,8 +532,9 @@ def test_person_to_person_decline_block_and_expiry_tell_sender(fake, tmp_path):
         _, hold = _hold_buttons(fake)
         fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:r", envelope_id="env-r")
         notice = wait_for(lambda: [m for m in fake.methods("chat.postMessage")
-                                   if m["channel"] == f"D{UA}" and "전달되지 않음" in m["text"]])[-1]
-        assert "하나" in notice["text"]
+                                   if m["channel"] == f"D{UA}" and "넘기지 않음" in m["text"]])[-1]
+        assert "하나" in notice["text"] and "Slack DM 에 올라가 있었음" in notice["text"]
+        assert "전달되지 않음" not in notice["text"]
         s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "둘"})
         _, hold = _hold_buttons(fake)
         fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:b", envelope_id="env-b")
@@ -1329,3 +1332,58 @@ def test_local_devices_cli_and_token_rotation(server, local, capsys):
     slack_cli.devices(None, True)
     assert "1" in capsys.readouterr().out
     assert server.http("GET", "/v1/me", token=other)[0] == 401
+
+
+def test_local_peer_preview_shows_status_once_with_name(server, local):
+    """#258: [보내기] 를 누르면 미리보기 글만 '보내는 중 → 이름 (ID)' 로 바뀌고(같은 글을 따로 또 보내지 않음),
+    relay 로 보낸 뒤에는 '받는 사람 승인 대기' 로 바뀜. log --msg 에도 그 뜻이 보임."""
+    from stoner import trail
+    conn, ch, _ = local
+    server.fake.names.update({UA: "alice", UB: "bob"})
+    server.link(UB)
+    server.dm(UA, "안녕", "1700000001.000100")
+    wait_for(lambda: ingress.step(conn, ch, 1, log=lambda *_: None))
+    with conn:
+        msg_id = mailbox.send(conn, kind="event", sender="sess-1", to_type="user", to_value=UB, body="리뷰 부탁",
+                              now=time.time())
+    ingress.flush_peer(conn, ch, time.time(), log=lambda *_: None)
+    ext, thread, name = conn.execute("SELECT external_id, thread_ref, resolved_name FROM outbound WHERE message_id = ?",
+                                     (msg_id,)).fetchone()
+    assert thread and name == "bob"
+    assert "[보내기]" in trail.message(conn, msg_id, time.time())
+    ephemeral = len(server.fake.methods("chat.postEphemeral"))
+    (_, r), = _press(server, conn, ch, UA, ext, f"po:{msg_id}", "env-po")
+    assert r.callback is None and r.edit == f"📤 보내는 중 → bob ({UB})"
+    assert len(server.fake.methods("chat.postEphemeral")) == ephemeral
+    assert ingress.flush_peer(conn, ch, time.time(), log=lambda *_: None) == 1
+    assert server.fake.methods("chat.update")[-1]["text"].startswith(f"📨 bob ({UB}) 에게 보냄")
+    assert "받는 사람이 [승인]" in trail.message(conn, msg_id, time.time())
+
+
+def test_local_peer_preview_expires_without_send(server, local):
+    conn, ch, _ = local
+    server.fake.names.update({UA: "alice", UB: "bob"})
+    server.link(UB)
+    server.dm(UA, "안녕", "1700000001.000100")
+    wait_for(lambda: ingress.step(conn, ch, 1, log=lambda *_: None))
+    now = time.time()
+    with conn:
+        msg_id = mailbox.send(conn, kind="event", sender="sess-1", to_type="user", to_value="bob", body="x", now=now)
+    ingress.flush_peer(conn, ch, now, log=lambda *_: None)
+    expires = conn.execute("SELECT expires_at FROM message WHERE id = ?", (msg_id,)).fetchone()[0]
+    assert expires
+    ingress.flush_peer(conn, ch, expires + 1, log=lambda *_: None)
+    assert conn.execute("SELECT status FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()[0] == "expired"
+    assert server.fake.methods("chat.update")[-1]["text"].startswith("⌛ [보내기] 를 누르지 않아 bob")
+
+
+def test_local_peer_unknown_name_explains_how_to_fix(server, local):
+    conn, ch, _ = local
+    server.dm(UA, "안녕", "1700000001.000100")
+    wait_for(lambda: ingress.step(conn, ch, 1, log=lambda *_: None))
+    with conn:
+        msg_id = mailbox.send(conn, kind="event", sender="sess-1", to_type="user", to_value="derek", body="x",
+                              now=time.time())
+    ingress.flush_peer(conn, ch, time.time(), log=lambda *_: None)
+    status, error = conn.execute("SELECT status, error FROM outbound WHERE message_id = ?", (msg_id,)).fetchone()
+    assert status == "unconfirmed" and "/stoner-link" in error and "user_unknown" in error

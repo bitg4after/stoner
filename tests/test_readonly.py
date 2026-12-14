@@ -165,9 +165,8 @@ def test_check_allows_stoner_reads_and_records_them(home):
     assert "[stoner · head]" in log and "work" in log
     # 표시가 붙은 세션은 자동 허용 없음 (기존 차단)
     assert _out("marked", "stoner query 'SELECT 1'", cwd)["permissionDecision"] == guard.DENY
-    # 직접 열기는 예전처럼 확인 + stoner 명령 안내
-    out = _out("work", f"sqlite3 -readonly {store.db_path()} 'SELECT 1'", cwd)
-    assert out["permissionDecision"] == guard.ASK and "stoner query" in out["permissionDecisionReason"]
+    # 직접 열기는 자동 허용하지 않음 (자기 보호 확인창은 0.2.9 에서 뺌 → Claude Code 평소 판정)
+    assert _out("work", f"sqlite3 -readonly {store.db_path()} 'SELECT 1'", cwd) is None
     # stoner 와 무관한 명령은 Rust hook 처럼 판정하지 않음
     assert _out("work", "ls -la", "/repo") is None
 
@@ -182,7 +181,7 @@ def test_fast_read_setting(home):
     assert not (store.db_path().parent / "auto-allow.log").exists()
     with conn:
         store.set_setting(conn, guard.FAST_READ, "off")
-    assert _out("work", "stoner query 'SELECT 1'", cwd)["permissionDecision"] == guard.ASK  # 예전 동작
+    assert _out("work", "stoner query 'SELECT 1'", cwd) is None  # 자동 허용 없음 (자기 보호 확인창은 0.2.9 에서 뺌)
 
 
 # ---------- 원격 질문의 비밀값 가림 (오분류) ----------
@@ -205,7 +204,7 @@ def test_token_values_are_still_secret(text):
     "stoner query 'SELECT 1'",
     "stoner query --raw 'SELECT 1'",
 ])
-@pytest.mark.parametrize("mode,expected", [("allow", "allow"), ("quiet", None), ("off", "ask")])
+@pytest.mark.parametrize("mode,expected", [("allow", "allow"), ("quiet", None), ("off", None)])
 def test_table_evaluator_respects_worker_fast_read(home, command, mode, expected):
     with store.connect() as conn:
         _session(conn, "worker", time.time())
@@ -222,10 +221,11 @@ def test_table_evaluator_respects_worker_fast_read(home, command, mode, expected
 
 @pytest.mark.parametrize(("session", "command", "expected"), [
     ("marked", "stoner query --raw 'SELECT 1'", guard.DENY),
-    ("worker", "stoner query 'SELECT 1' > report", guard.ASK),
-    ("worker", "stoner query --help && stoner config set lang en", guard.ASK),
+    ("worker", "stoner query 'SELECT 1' > report", None),
+    ("worker", "stoner query --help && stoner config set lang en", None),
 ])
 def test_table_query_retains_other_protections(home, session, command, expected):
+    """표시가 붙은 세션은 그대로 차단. 작업 세션은 자동 허용하지 않을 뿐 확인도 안 띄움 (자기 보호 확인창은 0.2.9 에서 뺌)."""
     with store.connect() as conn:
         _session(conn, session, time.time())
         store.set_setting(conn, guard.EVALUATOR, "table")
@@ -233,4 +233,5 @@ def test_table_query_retains_other_protections(home, session, command, expected)
         if session == "marked":
             conn.execute("INSERT INTO session_guard VALUES (?, 'peer', ?)", (session, time.time()))
 
-    assert _out(session, command, str(home / "proj"))["permissionDecision"] == expected
+    out = _out(session, command, str(home / "proj"))
+    assert (out and out["permissionDecision"]) == expected

@@ -50,12 +50,12 @@ def _out(sid, command, cwd):
 
 @pytest.mark.parametrize("cmd", ["stoner config set summarizer -- -h", "stoner guard --off all -- -h"])
 def test_auto_allow_never_skips_setting_protection(home, monkeypatch, cmd):
-    """readonly 판정에 구멍이 있어도 stoner 설정 보호(self_protect)가 먼저 봄."""
+    """readonly 판정에 구멍이 있어도 stoner 설정 보호(self_protect)에 걸리면 자동 허용하지 않음 (확인창도 없음, 0.2.9)."""
     monkeypatch.setattr(readonly, "command", lambda text, cwd: "stoner")  # 구멍이 있다고 가정
     conn = store.connect()
     with conn:
         store.insert_session(conn, "work", "claude", None, [], "/repo", None, time.time())
-    assert _out("work", cmd, str(home / "proj"))["permissionDecision"] == guard.ASK
+    assert _out("work", cmd, str(home / "proj")) is None
 
 
 # H2. brace 펼침

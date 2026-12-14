@@ -35,6 +35,7 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 1. 가장 오래된 메시지가 `watchdog_wake_sec`(기본 5초) 지남 → 깨우기 1회
 2. 다시 `watchdog_wake_sec` 지남 → 깨우기 2회
 3. 다시 `watchdog_alert_sec`(기본 10초) 지남 → 알림 (세션마다 한 번)
+   - 살아 있는 Claude 세션이고 dispatcher 가 있으면(받는 세션이 dispatcher 자신이 아니면) 알리기 전에 dispatcher 에게 "앱 세션 메시지로 깨워 달라" event(`priority=wake`, 세션 ID 포함)를 한 번 보내고 `watchdog_app_wake_sec`(기본 300초) 더 기다림. 그래도 안 가져가면 알림, '시도' 에 `dispatcher 에 앱 깨우기 요청` 이 붙음 (#285: stoner 는 세션이 Claude 데스크톱 앱 안에 있는지 모르지만 dispatcher 는 앱 기능으로 깨울 수 있음)
 4. 그 세션이 메시지를 가져가면 기록을 지우고, 알렸던 경우 "✅ 가져감" 알림
 
 깨어남 신호는 전달 기록이 생기는 것(대기자·hook 주입) 또는 hook 활동(→ 바쁨으로 판정)이다. 둘 다 1~3초 안에 남는다.
@@ -89,6 +90,7 @@ handoff 가 전달됐는데 `watchdog_stall_sec`(기본 1800초) 넘게 확인(`
 | `watchdog_alert_sec` | 10 | 두 번 깨운 뒤 알리기까지 |
 | `watchdog_stall_sec` | 1800 | 받고 미착수 알림 (0 = 끔) |
 | `watchdog_busy_sec` | 60 | 최근 hook 활동을 바쁨으로 볼 범위 |
+| `watchdog_app_wake_sec` | 300 | 살아 있는 Claude 세션: dispatcher 에게 앱으로 깨워 달라고 한 뒤 알리기까지 (0 = 부탁 없이 바로 알림) |
 | `wake_terminal` | 켜짐 | 입력창에 고정 문구 입력. 설정이 없거나 비었으면 켜짐, `off` 로 직접 끈 값은 유지 |
 
 ## 저장

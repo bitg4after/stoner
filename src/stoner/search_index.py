@@ -8,7 +8,7 @@
 - Claude: type=user 의 글(tool_result 제외) · type=assistant 의 text 블록. isMeta·isCompactSummary·isSidechain 줄 제외
 - Codex: response_item message 의 user·assistant 글. 하위 에이전트 세션(guardian 검토 등)은 통째로 뺌
 - '<' 로 시작하는 사용자 글(slash 명령·system-reminder·environment_context)과 AGENTS.md 지침 주입은 뺌
-- stoner 가 summarizer 로 부른 세션(report 요약·clean --ai)도 통째로 뺌. 작업 기록 전체가 사용자 글로 들어 있어서
+- stoner 가 summarizer 로 부른 세션(report 요약·receipt 해석·clean --ai)도 통째로 뺌. 작업 기록 전체가 사용자 글로 들어 있어서
   흔한 낱말이면 거의 다 맞음 (실제 기록 492개 중 약 185개). 첫 사용자 글이 stoner 프롬프트로 시작하는지로 판정
 
 분기 세션(이전 대화를 복사해 시작한 세션)은 처음 색인할 때 원래 세션에 이미 있는 앞부분 글을 inherited 로 표시함.
@@ -31,7 +31,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from stoner import gcjudge, store, titles, worklog
+from stoner import gcjudge, receipt, store, titles, worklog
 
 VERSION = 3  # 아래 SCHEMA 나 담는 글의 규칙이 바뀌면 올림 → 색인을 버리고 다시 만듦
 FINGERPRINT = 4096
@@ -48,7 +48,7 @@ CREATE TABLE utterance (
 );
 CREATE INDEX utterance_user_ts ON utterance (ts) WHERE role = 'user';
 """
-OWN_PROMPTS = tuple(p.split("{", 1)[0] for p in (worklog.PROMPT, gcjudge.PROMPT))  # 바뀌는 값 앞까지
+OWN_PROMPTS = tuple(p.split("{", 1)[0] for p in (worklog.PROMPT, gcjudge.PROMPT, receipt.PROMPT))  # 바뀌는 값 앞까지
 
 
 def path() -> Path:

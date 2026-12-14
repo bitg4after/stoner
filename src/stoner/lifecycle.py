@@ -227,7 +227,7 @@ def _rewrite_plists(old: Path, new: Path) -> None:
         plist.write_bytes(plistlib.dumps(swap(data)))
         domain = f"gui/{os.getuid()}"
         subprocess.run(["launchctl", "bootout", f"{domain}/{plist.stem}"], capture_output=True)
-        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True)
+        install.bootstrap_agent(domain, plist.stem, plist)  # bootout 직후라 EIO(5) 가 날 수 있음 (#216)
 
 
 def ensure_layout(dry_run: bool) -> None:

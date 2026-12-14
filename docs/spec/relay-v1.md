@@ -170,6 +170,9 @@ A 의 stoner: stoner send "리뷰 부탁" --to user:bob     (ingress v1 주소 �
   → A 의 stoner listen 이 GET /v1/resolve 로 받는 사람을 확정 (outbound.resolved_user = Slack ID)
   → A 의 Slack DM 에 미리보기 "받는 사람: bob (UBOB, bob@…)" + [📤 보내기] [취소]  (outbound.status = confirm)
   → A 가 [보내기] 를 누른 뒤에만 POST /v1/send, to = 확정한 Slack ID  (approved → sent)
+     미리보기 글은 그때마다 고침: "📤 보내는 중 → bob (UBOB)" → "📨 bob (UBOB) 에게 보냄 — 받는 사람이 [승인] 을 눌러야 …"
+     (마지막 시도까지 실패면 "❌ 못 보냄", [보내기] 없이 메시지가 만료되면 "⌛ … 안 보냄 (만료)", outbound.status = expired)
+     outbound.thread_ref·resolved_name 에 미리보기 대화·확정한 이름을 둠. 누른 사람에게만 보이는 같은 글은 따로 안 보냄
   → relay: bob 의 받는 사람 정책 AND 서버 정책 (아니면 403 not_allowed)
   → bob 의 Slack DM 으로 "📨 alice (UALICE, alice@…) 이 stoner 로 보냄 + 본문" 알림 (이메일은 스코프가 있을 때만)
   → relay 가 보류 (hold 표). 알림 스레드에 [✅ 승인] [✖ 거절] [⛔ 차단] (버튼 값 pq:<보류 ID>:a|r|b). 대기열에는 아직 안 넣음
@@ -179,7 +182,10 @@ bob 이 relay 버튼을 누름 (relay 가 직접 판정, 누른 사람 = 받는 
        "[전달된 메시지 — 사용자가 승인함. 원문 작성자는 다른 사람(alice, UALICE), 사용자 본인 아님 …]"
   → [거절]: 버림 / [차단]: 버리고 alice 를 bob 의 blacklist 에 넣고 whitelist 에서 뺌 (어느 모드든 막힘)
   → 답 없이 보관 기간(STONER_RELAY_ITEM_TTL, 기본 24시간)이 지나면 자동 거절
-  → 거절·차단·만료는 alice DM 에 "전달되지 않음" 만 알림 (셋을 구분하지 않아 차단 여부를 드러내지 않음)
+  → [승인] 은 alice DM 에 "📬 bob 이 승인함 → 그 사람 dispatcher 로 전달됨" (#286)
+  → 거절·차단·만료는 alice DM 에 "bob 이 자기 dispatcher 로 넘기지 않음 (거절 또는 24시간 안에 승인 없음), 본문은 그 사람
+    Slack DM 에 올라가 있었음" 만 알림 (셋을 구분하지 않아 차단 여부를 드러내지 않음. 본문은 보낼 때 이미 bob DM 에 보이므로
+    '전달되지 않음' 이라고 하지 않음). 만료 처리는 누구든 /v1/inbox 를 받을 때 돎
   /memo 등 명령·권한 버튼·입력 대기 답장으로는 쓰이지 않음
 ```
 

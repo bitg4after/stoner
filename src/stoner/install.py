@@ -62,6 +62,9 @@ _EN = {
     "codex: {path} 에서 stoner MCP 설정 제거": "codex: stoner MCP settings removed from {path}",
     "스킬 링크 제거: {target}": "skill link removed: {target}",
     "stoner listen 다시 시작함 (launchd)": "restarted stoner listen (launchd)",
+    "stoner listen 이 내려가 있어 다시 등록함 (launchd)": "stoner listen was not loaded → registered it again (launchd)",
+    "stoner listen 다시 등록 실패: {err} — stoner install-listen 으로 다시 등록":
+        "could not register stoner listen again: {err} — run stoner install-listen",
     "stoner listen 다시 시작 실패: {err}": "failed to restart stoner listen: {err}",
     "stoner listen 상시 실행이 등록돼 있지 않음 → stoner install-listen 또는 stoner channel setup":
         "stoner listen is not registered to run always → stoner install-listen or stoner channel setup",
@@ -414,11 +417,19 @@ def install_listen(channel: str, dry_run: bool, uninstall: bool, show: bool = Tr
 
 
 def restart_listen() -> bool:
-    """launchd 로 도는 stoner listen 을 끄고 바로 다시 띄움 (새 코드 적용). 등록돼 있지 않으면 False."""
+    """launchd 로 도는 stoner listen 을 끄고 바로 다시 띄움 (새 코드 적용). plist 가 없으면 False.
+    plist 는 있는데 launchd 에 안 올라와 있으면 다시 등록함."""
     if not listen_plist_path().exists():
         print(t("stoner listen 상시 실행이 등록돼 있지 않음 → stoner install-listen 또는 stoner channel setup"))
         return False
-    r = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LISTEN_LABEL}"],
+    domain = f"gui/{os.getuid()}"
+    if not agent_loaded(domain, LISTEN_LABEL):
+        # plist 는 있는데 launchd 에서 내려가 있음 (bootout 뒤·update 중단, #216) → kickstart 는 'Could not find service'
+        r = bootstrap_agent(domain, LISTEN_LABEL, listen_plist_path())
+        print(t("stoner listen 이 내려가 있어 다시 등록함 (launchd)") if r.returncode == 0
+              else t("stoner listen 다시 등록 실패: {err} — stoner install-listen 으로 다시 등록", err=r.stderr.strip()))
+        return r.returncode == 0
+    r = subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{LISTEN_LABEL}"],
                        capture_output=True, text=True)
     print(t("stoner listen 다시 시작함 (launchd)") if r.returncode == 0
           else t("stoner listen 다시 시작 실패: {err}", err=r.stderr.strip()))

@@ -187,14 +187,15 @@ def test_reconcile_renames_legacy_pins_and_moves(conn, monkeypatch):
     assert reconcile(conn, NOW + 20) == []
     assert reconcile(conn, NOW + 41) == [(SID, lanes.DONE)]
     s1 = next(s for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
-    assert where(fake) == "stoner-idle" and s1["title"] == "✓ 레인 작업"
-    # 다시 지시 → 10초 넘게 이어지면 진행 중, ✓ 뗌
+    # 탭 이름 = 상태 표시 + 넘겨받은 일 한 줄 + 세션 8자리
+    assert where(fake) == "stoner-idle" and s1["title"] == "✓ 일 · aaaaaaaa"
+    # 다시 지시 → 10초 넘게 이어지면 진행 중, ✓ 대신 ▶
     with conn:
         conn.execute("UPDATE agent_session SET last_prompt_at = ?, last_seen_at = ? WHERE session_id = ?",
                      (NOW + 100, NOW + 100, SID))
     assert reconcile(conn, NOW + 105) == []
     assert reconcile(conn, NOW + 111) == [(SID, lanes.RUNNING)]
-    assert where(fake) == "stoner-running" and s1["title"] == "레인 작업"
+    assert where(fake) == "stoner-running" and s1["title"] == "▶ 일 · aaaaaaaa"
 
 
 def test_reconcile_skips_tab_user_is_viewing_and_user_workspaces(conn, monkeypatch):
@@ -699,7 +700,7 @@ def test_reconcile_moves_any_wait_tab_to_state_lane(conn, monkeypatch, orphan, c
     assert reconcile(conn, now) == [(SID, lane)]
     assert where(orphan) == label and where(orphan, "S0") == "stoner-wait"
     title = next(s["title"] for w in orphan.ws.values() for s in w["surfaces"] if s["id"] == "S1")
-    assert title == ("✓ 작업" if lane == lanes.DONE else "작업")
+    assert title == {"done": "✓ 일", "open-handoff": "⏸ 일", "direct": "⏸ 레인 작업", "running": "▶ 일"}[case] + " · aaaaaaaa"
     assert lanes._last(conn, SID) == lane
     assert reconcile(conn, now + 1) == []
 
@@ -748,3 +749,135 @@ def test_closed_with_question_skips(conn, monkeypatch, tmp_path, case):
             conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (SID,))
     turn(conn, NOW - 100, NOW - 10)
     assert lanes.closed_with_question(conn, NOW + 25) == []
+
+
+# ---------- 탭 이름: 할 일 한 줄 · 무엇을 기다리는지 · 넘겨짐 ----------
+
+def test_work_title_skips_dispatcher_header_and_labels():
+    from stoner import ingress
+    body = '[dispatcher / 사용자 터미널 #86baf078 "274랑 묶어서"]\n문제: 탭 제목이 안 보임\n할 일: 고치기'
+    assert ingress.work_title(None, body) == "탭 제목이 안 보임"
+    assert ingress.work_title(None, '[dispatcher / 채널 #1] 리뷰 반영') == "리뷰 반영"
+    assert ingress.work_title("PR #211 탭 제목", body) == "PR #211 탭 제목"
+    assert ingress.work_title(None, "[dispatcher / 터미널 #1]") is None
+
+
+@pytest.mark.parametrize("command, tool, want", [
+    ("cd ~/stoner && git push -u origin feat/x", "Bash", "push 승인"),
+    ("gh pr create --title x", "Bash", "PR 생성 승인"),
+    ("gh pr merge 211 --squash", "Bash", "merge 승인"),
+    ("uv run pytest -q", "Bash", "uv 승인"),
+    ("FOO=1 /usr/bin/make test", "Bash", "make 승인"),
+    (None, "Edit", "파일 수정 승인"),
+    (None, "mcp__x__y", "mcp__x__y 승인"),
+    (None, None, "명령 승인"),
+])
+def test_permission_label(command, tool, want):
+    assert lanes.permission_label(command, tool) == want
+
+
+@pytest.mark.parametrize("command", [
+    "psql postgres://admin:hunter2@db.example.com/app",
+    "echo sk-ant-api03-" + "x" * 40,
+    "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789' https://api.example.com",
+])
+def test_permission_label_hides_secret_commands(command):
+    label = lanes.permission_label(command, "Bash")
+    assert label == "명령 승인"
+    assert not any(part in label for part in ("hunter2", "sk-ant", "Bearer", "psql", "echo", "curl"))
+
+
+def test_permission_label_shows_only_danger_class():
+    label = lanes.permission_label("chmod -R 777 /etc", "Bash", danger="권한 변경")
+    assert label == "위험 작업 승인(권한 변경)" and "chmod" not in label and "/etc" not in label
+
+
+def test_strip_mark_round_trips_tab_title():
+    for title in ("✓ 일 · aaaaaaaa", "🔐 push 승인 · 일 · aaaaaaaa", "❓ 답 대기 · 일 · aaaaaaaa", "⏳ 일", "일"):
+        assert lanes.strip_mark(title) == "일"
+    assert lanes.strip_mark("a · b") == "a · b"  # 세션 8자리가 아니면 그대로
+    assert lanes.strip_mark("⏳ ▶ 일 · aaaaaaaa") == "일"  # 표시가 두 겹이어도
+
+
+def test_tab_title_without_task_does_not_repeat_session_id(conn):
+    with conn:
+        conn.execute("UPDATE agent_session SET title = NULL WHERE session_id = ?", (SID,))
+    assert lanes.tab_title(conn, SID, lanes.RUNNING, "▶ aaaaaaaa") == "▶ aaaaaaaa"
+    assert lanes.tab_title(conn, SID, lanes.RUNNING, "⏳ ▶ aaaaaaaa · aaaaaaaa") == "▶ aaaaaaaa"
+
+
+def assign(conn, task_id: int, epoch: int, sid: str, hid: str | None, ended: float | None, reason: str | None = None):
+    with conn:
+        conn.execute("INSERT INTO assignment (task_id, epoch, session_id, handoff_id, assigned_at, ended_at, reason) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, epoch, sid, hid, NOW - 900, ended, reason))
+
+
+OTHER = "b" * 8 + "-0000-0000-0000-000000000002"
+
+
+@pytest.mark.parametrize("case, want", [
+    ("moved", True),             # 같은 할 일의 다음 배정이 다른 세션
+    ("superseded", True),        # 다른 handoff 로 대체됨
+    ("still-mine", False),       # 지금 맡은 배정이 있음
+    ("other-open", False),       # 넘어간 일과 상관없는 열린 handoff 가 남음
+    ("no-assignment", False),
+])
+def test_handed_over(conn, case, want):
+    hid = handoff(conn, "accepted")
+    if case == "moved":
+        assign(conn, 1, 1, SID, hid, NOW - 100, "reassigned")
+        assign(conn, 1, 2, OTHER, None, None)
+    elif case == "superseded":
+        assign(conn, 1, 1, SID, hid, NOW - 100, "superseded")
+    elif case == "still-mine":
+        assign(conn, 1, 1, SID, hid, None)
+    elif case == "other-open":
+        assign(conn, 1, 1, SID, hid, NOW - 100, "reassigned")
+        assign(conn, 1, 2, OTHER, None, None)
+        handoff(conn, "working")
+    assert lanes.handed_over(conn, SID) is want
+    turn(conn, NOW - 100, NOW - 50)
+    assert lanes.lane_for(conn, SID, NOW) == (lanes.DONE if want else lanes.IDLE)
+    assert lanes.tab_title(conn, SID, lanes.lane_for(conn, SID, NOW)).startswith("↪ " if want else "⏸ ")
+
+
+@pytest.mark.parametrize("kw, want", [
+    ({"wait_reason": "ask-text", "handoff": "completed"}, lanes.DONE),   # 일 끝난 뒤 질문 글은 대기 아님
+    ({"wait_reason": "ask-reply", "handoff": "handed"}, lanes.DONE),     # 넘겨진 뒤 회신 질문도
+    ({"wait_reason": "ask-reply", "handoff": "open"}, lanes.WAIT),
+    ({"wait_reason": "permission", "handoff": "handed"}, lanes.WAIT),    # 권한 창은 화면을 막고 있어 대기
+])
+def test_judge_ask_wait_needs_open_work(kw, want):
+    assert lanes.judge(sig(**kw)) == want
+
+
+def test_reconcile_releases_ask_wait_of_handed_over_session(conn, monkeypatch):
+    fake = FakeCmux({"W": ("stoner-idle", [{"id": "S0"}, {"id": "S1"}])})
+    use_cmux(monkeypatch, fake)
+    hid = ask_reply(conn, "이대로 갈까요?", NOW - 20)
+    turn(conn, NOW - 100, NOW - 10)
+    assert lanes.ask_replies(conn, NOW + 100) == [SID] and waittab.waiting(conn, SID)
+    assign(conn, 1, 1, SID, hid, NOW + 101, "reassigned")
+    assign(conn, 1, 2, OTHER, None, None)
+    reconcile(conn, NOW + 110)
+    assert not waittab.waiting(conn, SID)
+    assert where(fake) == "stoner-idle"
+    title = next(s["title"] for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
+    assert title == "↪ 일 · aaaaaaaa"
+    assert lanes.ask_replies(conn, NOW + 200) == []  # 넘겨진 세션은 다시 기록하지 않음
+
+
+def test_wait_tab_title_says_what_it_waits_for(conn, monkeypatch):
+    fake = FakeCmux({"WAIT": ("stoner-wait", [{"id": "S0"}, {"id": "S1", "title": "[dispatcher / 사용자 터미널 #1 \"…"}])})
+    use_cmux(monkeypatch, fake)
+    with conn:
+        tabs.record_work(conn, SID, NOW - 1000, '[dispatcher / 사용자 터미널 #1 "…')
+        mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value=SID, now=NOW - 900,
+                     body='[dispatcher / 사용자 터미널 #1 "탭 좀"]\n문제: 탭 제목 개선')
+        conn.execute("INSERT INTO session_wait (session_id, since, reason, mode, target) "
+                      "VALUES (?, ?, 'permission', 'cmux-move', 'S1')", (SID, NOW - 10))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, command) "
+                     "VALUES ('t1', ?, 'permission', 'Bash', 'push', 'recorded', ?, 'git push -u origin x')", (SID, NOW - 9))
+    reconcile(conn, NOW)
+    s1 = next(s for w in fake.ws.values() for s in w["surfaces"] if s["id"] == "S1")
+    assert where(fake) == "stoner-wait" and s1["title"] == "🔐 push 승인 · 탭 제목 개선 · aaaaaaaa"
