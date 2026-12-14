@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `stoner top --web`: typing an answer under "Needs your answer" no longer loses focus every refresh (about 5 seconds). The panel stays in place while the rest of the detail is redrawn, so the caret and Korean input composition are kept. On narrow screens the row holding the detail is no longer pulled out either.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added
