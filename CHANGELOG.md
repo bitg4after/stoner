@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- When a live Claude session leaves messages unread after the watchdog's own wake attempts, stoner now first asks the dispatcher (a `wake` event with the session ID) to wake it with a Claude desktop app session message, and alerts the user only if it still has not picked them up after `watchdog_app_wake_sec` (default 300 s, `0` alerts right away as before). The alert's "Tried" line notes the request, and its options mention asking the dispatcher to wake it via the app. (#285)
+
 ### Fixed
 
 - `stoner listen --restart` no longer fails with `Could not find service` when the listen plist exists but the job is not loaded in launchd (after a `launchctl bootout` or an interrupted `stoner update`): it registers the job again. Moving the data folder now reloads launchd jobs with the same EIO retry as `stoner update`. (#216)
