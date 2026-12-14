@@ -300,6 +300,10 @@ dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .task-ask-allow { border: 1px solid var(--accent); background: var(--sunken); font-weight: 650; }
 .task-ask-danger { color: var(--fg); font-weight: 650; }
 .task-ask [role="status"] { color: var(--muted); font-size: .85rem; }
+.tab-screen { display: flex; flex-direction: column; gap: .4rem; }
+.tab-screen > button { align-self: flex-start; }
+.tab-screen pre { margin: 0; max-height: 24rem; overflow: auto; padding: .5rem; background: var(--sunken); font-size: .78rem; line-height: 1.25; white-space: pre; }
+.tab-screen pre:empty { display: none; }
 .setting-section th { padding: 0; background: var(--sunken); border-top: 1px solid var(--line); }
 .section-head {
   display: flex; align-items: center; gap: .6rem; width: 100%; padding: .7rem .8rem; border: 0; background: none;
@@ -373,13 +377,93 @@ tr.in-section > * { background-color: color-mix(in srgb, var(--sunken) 35%, tran
 .suggestion-list small, .suggestions-empty { color: var(--muted); }
 .suggestions-empty { margin: 0; padding: .45rem .65rem; font-size: .83rem; }
 
-#weekly-controls, #weekly-history {
+/* 리포트 화면: 위에 현황(#report), 아래 두 칸은 발행 카드와 그 발행 이력을 한 칸에 묶음 */
+.report-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 0 .75rem; }
+#weekly-controls, #weekly-history, #receipt-controls, #receipt-history {
   margin-block: .75rem; padding: .8rem 1rem; background: var(--surface);
   border: 1px solid var(--line); border-radius: .45rem;
 }
 .weekly-options { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin-top: .55rem; }
 .weekly-options label { display: inline-flex; align-items: center; gap: .4rem; }
 .weekly-options input { min-height: unset; accent-color: var(--accent); }
+fieldset.weekly-options { border: 0; padding: 0; margin-inline: 0; }
+fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: var(--muted); }
+#receipt-dates input[type="date"] { padding: .2rem .35rem; }
+/* 현황과 발행 구역을 나누는 구역 이름: 작은 대문자 글자 + 아래 줄 */
+.report-group {
+  margin: 1.6rem 0 .2rem; padding-bottom: .35rem; border-bottom: 2px solid var(--accent);
+  color: var(--accent); font-size: .9rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase;
+}
+.report-group:first-of-type { margin-top: .4rem; }
+/* 두 칸(발행 카드 + 그 이력)을 subgrid 로 맞춰 주간 리포트·작업 영수증 카드 높이를 같게 */
+.report-cards > div { display: grid; grid-row: span 2; grid-template-rows: subgrid; align-content: start; }
+/* 발행 카드 공통 틀: 제목 → 기간 → 옵션 → (진행 글) → 맨 아래 버튼 줄. 두 카드 높이가 같아서 버튼이 같은 높이에 옴 */
+#weekly-controls.publish-card, #receipt-controls.publish-card {
+  position: relative; display: flex; flex-direction: column; padding-bottom: 1.3rem;
+}
+.publish-card > h2::before { letter-spacing: 0; }
+#weekly-title::before { content: "📄 "; }
+#receipt-title::before { content: "🧾 "; }
+.publish-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin-top: auto; padding-top: .8rem; }
+.publish-actions button {
+  min-width: 7.5rem; padding: .4rem .8rem; border: 1px solid var(--fg); border-radius: .35rem;
+  background: var(--fg); color: var(--surface); font-weight: 600;
+}
+.publish-actions button:disabled { opacity: .6; cursor: progress; }
+.publish-status { margin: .55rem 0 0; color: var(--muted); }
+.publish-result:not([hidden]) { color: var(--accent); text-decoration: none; padding: .3rem .65rem; }
+#weekly-card-result:not([hidden])::before { content: "📄 "; }
+#receipt-result:not([hidden])::before { content: "🧾 "; }
+
+/* 작업 영수증: 감열지 — 점선 테두리·톱니 아래 끝·고정폭 제목. 발행 중엔 종이가 나오는 점선, 결과는 점선 쪽지 */
+#receipt-controls.publish-card {
+  border-style: dashed; border-color: var(--muted); border-bottom: 0; border-radius: .45rem .45rem 0 0;
+}
+#receipt-controls::after {
+  content: ""; position: absolute; inset: auto -1px -.5rem; height: .5rem; filter: drop-shadow(0 1px 0 var(--line));
+  background: linear-gradient(135deg, var(--surface) 33%, transparent 33%) 0 0 / .7rem .7rem repeat-x,
+              linear-gradient(225deg, var(--surface) 33%, transparent 33%) 0 0 / .7rem .7rem repeat-x;
+}
+#receipt-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; }
+#receipt-result:not([hidden]) { border: 1px dashed var(--muted); background: var(--sunken); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+#receipt-controls[data-state="printing"] .publish-status {
+  padding-bottom: .35rem;
+  background: repeating-linear-gradient(90deg, var(--muted) 0 .35rem, transparent .35rem .6rem) 0 100% / 100% 1px no-repeat;
+}
+
+/* 주간 리포트: 인쇄한 문서 — 겹친 종이 그림자·접힌 오른쪽 위 모서리. 발행 중엔 인쇄 헤드가 오가는 줄,
+   결과는 프린터에서 나온 한 장 */
+#weekly-controls.publish-card {
+  border-color: var(--line); border-radius: .2rem;
+  box-shadow: 3px 3px 0 -1px var(--surface), 3px 3px 0 0 var(--line), 6px 6px 0 -1px var(--surface), 6px 6px 0 0 var(--line);
+}
+#weekly-controls::after {
+  content: ""; position: absolute; top: -1px; right: -1px; width: 1.1rem; height: 1.1rem;
+  background: linear-gradient(225deg, var(--bg) 50%, var(--sunken) 50%); border-bottom-left-radius: .15rem;
+  box-shadow: -1px 1px 0 var(--line);
+}
+#weekly-title { font-family: Georgia, "Times New Roman", serif; letter-spacing: .02em; }
+#weekly-period { margin: .35rem 0 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+#weekly-period:empty { display: none; }
+#weekly-day { padding: .2rem .35rem; }
+#weekly-card-result:not([hidden]) {
+  border: 1px solid var(--line); background: var(--surface); box-shadow: 0 2px 4px color-mix(in srgb, var(--fg) 15%, transparent);
+}
+#weekly-controls[data-state="printing"] .publish-status {
+  padding-bottom: .4rem;
+  background: linear-gradient(var(--accent), var(--accent)) 0 100% / 25% 2px no-repeat,
+              linear-gradient(var(--line), var(--line)) 0 100% / 100% 2px no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #receipt-controls[data-state="printing"] .publish-status { animation: receipt-feed .8s linear infinite; }
+  @keyframes receipt-feed { to { background-position: .6rem 100%; } }
+  #receipt-controls[data-state="issued"] #receipt-result { animation: receipt-out .45s ease-out; }
+  @keyframes receipt-out { from { opacity: 0; transform: translateY(-.4rem); } }
+  #weekly-controls[data-state="printing"] .publish-status { animation: print-head 1.1s ease-in-out infinite alternate; }
+  @keyframes print-head { from { background-position: 0 100%, 0 100%; } to { background-position: 100% 100%, 0 100%; } }
+  #weekly-controls[data-state="issued"] #weekly-card-result { animation: print-out .6s ease-out; transform-origin: top; }
+  @keyframes print-out { from { clip-path: inset(0 0 100% 0); transform: translateY(-.3rem); } to { clip-path: inset(0); } }
+}
 .weekly-options button, #weekly-dismiss {
   padding: .35rem .65rem; border: 1px solid var(--accent); border-radius: .35rem; background: var(--surface);
 }
@@ -395,14 +479,14 @@ tr.in-section > * { background-color: color-mix(in srgb, var(--sunken) 35%, tran
   #weekly-spinner { animation: weekly-spin .85s linear infinite; }
   @keyframes weekly-spin { to { transform: rotate(1turn); } }
 }
-#weekly-result, #weekly-entries a { color: var(--accent); }
-#weekly-entries { list-style: none; margin: .4rem 0 0; padding: 0; }
-#weekly-entries li {
+#weekly-result, #weekly-entries a, #receipt-result, #receipt-entries a { color: var(--accent); }
+#weekly-entries, #receipt-entries { list-style: none; margin: .4rem 0 0; padding: 0; }
+#weekly-entries li, #receipt-entries li {
   display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .8rem;
   padding: .45rem 0; border-top: 1px solid var(--line);
 }
-#weekly-entries time, #weekly-empty { color: var(--muted); font-size: .85rem; }
-#weekly-entries details { flex-basis: 100%; font-size: .85rem; }
-#weekly-entries summary { color: var(--muted); cursor: pointer; }
-#weekly-entries details ul { list-style: none; margin: .2rem 0 0 1rem; padding: 0; }
-#weekly-entries details li { padding: .25rem 0; border-top: 1px dashed var(--line); }
+#weekly-entries time, #weekly-empty, #receipt-entries time, #receipt-empty { color: var(--muted); font-size: .85rem; }
+#weekly-entries details, #receipt-entries details { flex-basis: 100%; font-size: .85rem; }
+#weekly-entries summary, #receipt-entries summary { color: var(--muted); cursor: pointer; }
+#weekly-entries details ul, #receipt-entries details ul { list-style: none; margin: .2rem 0 0 1rem; padding: 0; }
+#weekly-entries details li, #receipt-entries details li { padding: .25rem 0; border-top: 1px dashed var(--line); }

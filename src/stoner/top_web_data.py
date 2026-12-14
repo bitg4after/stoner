@@ -26,7 +26,8 @@ t = i18n.translator({
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
-    "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task", "필요 없으면 탭 닫기": "Close the tab if not needed",
+    "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
+    "내 액션 필요": "Needs your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
@@ -219,13 +220,28 @@ def _open_ask(conn, session_id, now=None):
     권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
     위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인.
     채널로 안 보낸 확인창(_tab_ask)도 무엇을 기다리는지와 웹에서 못 답하는 이유(note)를 보임."""
-    found = conn.execute(
-        "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
-        "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
-    ).fetchone()
-    if not found:
-        return _tab_ask(conn, session_id, datetime.now().timestamp() if now is None else now)
-    return {**_ask_fields(*found[1:]), "token": found[0]}
+    from stoner import remote
+    now = datetime.now().timestamp() if now is None else now
+    # 위험 권한은 채널에 버튼 없이 알리기만 하고 바로 done(답 없음)이 됨 (remote.post) → 창이 열려 있는 동안 여기서 답함
+    rows = remote._rows(
+        conn, "session_id = ? AND (state IN ('sent', 'forwarded') OR (state = 'queued' AND mode = 'hook') "
+        "OR (state = 'done' AND danger IS NOT NULL "
+        "AND answered_at IS NULL AND mode IS NULL AND kind = 'permission')) ORDER BY created_at DESC LIMIT 1",
+        (session_id,))
+    if rows and rows[0]["state"] == "done" and (now - rows[0]["created_at"] > remote.ttl(conn)
+                                                or remote._moved_on(conn, rows[0])):
+        rows = []
+    if not rows:
+        return _tab_ask(conn, session_id, now)
+    row = rows[0]
+    ask = {**_ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"]),
+           "token": row["token"]}
+    if row.get("origin_at") and row["origin_at"] < row["created_at"]:
+        # 버튼 시간이 지나 새 token 으로 다시 연 창 (remote.reissue): 채널·dispatcher 가 옛 token 으로 찾아도 같은 창임을 보임
+        ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
+            "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
+            "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (session_id, row["origin_at"]))]}
+    return ask
 
 
 def _tab_ask(conn, session_id, now):
@@ -291,13 +307,18 @@ def _task_row(conn, r, now, jira_base, writable):
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
     ask = _open_ask(conn, task.owner, now) if task.owner else None
-    if not ask and r.shown_state == "waiting-user":
-        # 확인창이 아니라 회신 질문·손으로 둔 대기: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
+    if not ask and r.shown_state == "waiting-user" and not r.wait_reason and not (r.choices or {}).get("options"):
+        # 세션 대기·질문 없이 손으로 둔 대기 (task set --state waiting-user): 답할 질문이 없어 '해야 할 일'(next)을 보임
+        row["cells"][0] = t("내 액션 필요")
+        ask = {"kind": "action", "tool": "", "summary": _text(task.next_step), "options": [],
+               "note": "action" if task.next_step else "actionMissing"}
+    elif not ask and r.shown_state == "waiting-user":
+        # 확인창이 아니라 회신 질문: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
         choices = r.choices or {}
         ask = {"kind": "reply", "tool": "", "summary": "", "note": "reply",
                "options": [_text(option["label"]) for option in choices.get("options", [])]}
     if ask:
-        _attach_ask(row, ask, writable)
+        _attach_ask(row, ask, writable, task.owner)
     if writable:
         row["edit"] = {"version": r.tags}
         row["stateEdit"] = {"version": task.updated_at, "state": task.state}
@@ -311,10 +332,16 @@ def _task_row(conn, r, now, jira_base, writable):
     return row
 
 
-ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기"}
+ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기",
+             "actionMissing": "해야 할 일 미기록"}
 
 
-def _attach_ask(row, ask, writable):
+def _attach_ask(row, ask, writable, sid=None):
+    """sid: 그 확인창을 띄운 세션. 쓰기 모드면 탭 화면을 그대로 보고 키를 넣는 길을 붙임 (tabscreen — 기록이 없거나
+    여러 개인 창, Codex·MCP·여러 보기 질문도 화면으로 답함)."""
+    if writable and sid and ask["kind"] != "reply":
+        ask["screen"] = f"/api/sessions/{sid}/screen"
+        ask["keys"] = f"/api/sessions/{sid}/keys"
     row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지 (내용이 없으면 어디서 답하는지)
     said = ask["summary"][:100]
     note = ask.get("note")
@@ -351,7 +378,7 @@ def _taskless_waits(conn, now, writable):
         ask = _open_ask(conn, sid, now)
         if ask:
             ask["path"] = f"/api/sessions/{sid}/answer"
-            _attach_ask(row, ask, writable)
+            _attach_ask(row, ask, writable, sid)
         found.append(row)
     return found
 
@@ -861,7 +888,7 @@ def _settings(conn, lang, palette, writable):
             lock = f"🔒 {top_config.read_only_reason(key)} · {top_config.read_only_note(key)}"
             return _row(key, [key, shown, f"{description} · {lock}"]) | {
                 "section": section, "lock": _text(lock), "changed": bool(store.get_setting(conn, key, ""))}
-        default, choices, _ = top_config.SETTINGS[key]
+        default, choices, _ = top_config.spec(key)
         raw, value = top_config.current(conn, key)
         note = top_config.approval_note(conn, key, value, raw)
         row = _row(key, [key, f"{shown} · {note}" if note else shown, description]) | {

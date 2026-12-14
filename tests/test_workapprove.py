@@ -239,7 +239,7 @@ def test_query_read_off(env):
     with env.conn:  # fast_read=allow(기본)면 읽기 전용 빠른 길이 이미 허용 → 그 길을 끈 경우의 확인을 봄
         store.set_setting(env.conn, guard.FAST_READ, "off")
     before = guard.check(bash(env.root, cmd))
-    assert decision(before) == "ask"  # 지금: 작업 세션의 stoner query 는 확인
+    assert before is None  # 작업 세션의 stoner query: 자동 허용 없음 (자기 보호 확인창은 0.2.9 에서 뺌)
     off(env, "stoner_query_read", approved=False)
     assert guard.check(bash(env.root, cmd)) == before
     off(env, "stoner_query_read")
