@@ -52,7 +52,7 @@ const labels = {
     weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
     weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
     weeklyDetails: "상세보기", weeklyOlder: "이전 발행 {n}건", weeklyEarlier: "이전 발행",
-    weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
+    weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기", weeklyThisWeek: "이번 주", reportNow: "현황", reportPublishGroup: "발행",
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
     reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportSaveFailed: "HTML 리포트 저장에 실패함.",
@@ -116,7 +116,7 @@ const labels = {
     weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
     weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
     weeklyDetails: "Details", weeklyOlder: "{n} earlier", weeklyEarlier: "Earlier publication",
-    weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
+    weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification", weeklyThisWeek: "This week", reportNow: "Now", reportPublishGroup: "Publish",
     reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
     reportNoSummaryCommand: "No summary command is configured.", reportSaveFailed: "Could not save the HTML report.",
@@ -142,7 +142,8 @@ const ui = Object.fromEntries(["views", "status", "updated", "heading", "control
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
-  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "receipt-controls", "receipt-title", "receipt-period-label", "receipt-recent", "receipt-recent-label",
+  "weekly-result", "weekly-period-label", "weekly-period", "weekly-card-status", "weekly-card-result",
+  "report-now-label", "report-publish-label", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "receipt-controls", "receipt-title", "receipt-period-label", "receipt-recent", "receipt-recent-label",
   "receipt-custom", "receipt-custom-label", "receipt-dates", "receipt-from", "receipt-to", "receipt-summary", "receipt-summary-label",
   "receipt-short", "receipt-short-label", "receipt-publish", "receipt-status", "receipt-result", "receipt-history",
   "receipt-history-title", "receipt-empty", "receipt-entries", "toggle-sections"].map(id => [id, element(id)]));
@@ -1582,6 +1583,15 @@ let weeklyRequest;
 let startingWeekly = false;
 let dismissedWeekly = false;
 
+// 주간 리포트가 다루는 주: 이번 주 월요일 ~ 일요일 (digest.period 와 같은 로컬 날짜)
+function thisWeek() {
+  const today = new Date();
+  const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (today.getDay() + 6) % 7);
+  const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+  const day = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return `${day(monday)} ~ ${day(sunday)}`;
+}
+
 function renderWeekly() {
   const reportTab = active === "report";
   const generating = startingWeekly || weeklyJob?.state === "generating";
@@ -1592,11 +1602,26 @@ function renderWeekly() {
   ui["weekly-summary"].disabled = generating;
   ui["weekly-publish"].textContent = words().weeklyPublish;
   ui["weekly-publish"].disabled = generating;
-  ui["weekly-progress"].hidden = !generating && (!weeklyJob || dismissedWeekly);
+  // 리포트 탭에선 영수증 카드처럼 카드 안에 진행·결과를 보이고, 다른 탭에서만 위쪽 알림 줄로 보임
+  ui["weekly-progress"].hidden = reportTab || !generating && (!weeklyJob || dismissedWeekly);
   ui["weekly-spinner"].hidden = !generating;
   const status = generating ? words().weeklyGenerating : hasResult
     ? words()[weeklyJob.warning || "weeklyPublished"] : words()[weeklyJob?.error] || words().reportGenerateFailed;
   if (ui["weekly-status"].textContent !== status) ui["weekly-status"].textContent = status;
+  ui["report-now-label"].hidden = ui["report-publish-label"].hidden = !reportTab;
+  ui["report-now-label"].textContent = words().reportNow;
+  ui["report-publish-label"].textContent = words().reportPublishGroup;
+  ui["weekly-period-label"].textContent = words().receiptPeriod;
+  ui["weekly-period"].textContent = `${words().weeklyThisWeek} · ${thisWeek()}`;
+  ui["weekly-controls"].dataset.state = generating ? "printing" : hasResult ? "issued" : "";
+  const cardStatus = generating || weeklyJob ? status : "";
+  ui["weekly-card-status"].hidden = !cardStatus;
+  if (ui["weekly-card-status"].textContent !== cardStatus) ui["weekly-card-status"].textContent = cardStatus;
+  ui["weekly-card-result"].hidden = !hasResult;
+  if (hasResult) {
+    ui["weekly-card-result"].href = `/reports/${weeklyJob.id}`;
+    ui["weekly-card-result"].textContent = words().weeklyOpen;
+  }
   ui["weekly-dismiss"].textContent = words().weeklyClose;
   ui["weekly-dismiss"].hidden = generating;
   ui["weekly-result"].hidden = !hasResult;
