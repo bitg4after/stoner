@@ -12,7 +12,8 @@ from a live session needs an explicit dispatcher intent (see .brief/stoner-m1c-r
 """
 from stoner import mailbox, tasks
 from tests.test_assignment_fencing_cli import (  # noqa: F401
-    DISP, NOW, OTHER, WORK, active, board, channel_request, conn, replies_from, run, trust_dispatcher,
+    DISP, NOW, OTHER, WORK, active, board, channel_request, conn, mcp, native_mcp, replies_from, run,
+    trust_dispatcher,
 )
 
 
@@ -107,3 +108,55 @@ def test_same_worker_rehandoff_keeps_one_task(conn, monkeypatch, capsys):  # noq
     again = cite(conn, src, WORK, "release script, part 2", NOW - 300)
     assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
     assert task_of(conn, again).owner == WORK
+
+
+def follow_up_via_cli(conn, monkeypatch, capsys):  # noqa: F811
+    """PR #281 review ②: `send --follow-up <task>` attaches; the receiving inbox says it is a follow-up of task #N."""
+    from stoner import shared
+    src = channel_request(conn)
+    first = cite(conn, src, WORK, "release script", NOW - 500)
+    tid = task_of(conn, first).id
+    trust_dispatcher(conn)
+    code, out = run(monkeypatch, capsys, DISP, "send", "--to", f"session:{WORK}", "--kind", "handoff",
+                    "--follow-up", str(tid), "stop and wait for the user")
+    assert code == 0, out
+    hid = out.split()[0]
+    assert task_of(conn, hid) is None and conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
+    assert conn.execute("SELECT task_id FROM task_followup WHERE message_id = ?", (hid,)).fetchone() == (tid,)
+    with conn:
+        mailbox.mark_delivered(conn, [hid], WORK, "test", NOW - 400)
+    line = shared.text("mailbox.follow_up_line", id=tid)
+    code, out = run(monkeypatch, capsys, WORK, "inbox")
+    assert code == 0 and line in out and "epoch" not in out.split(hid)[1], out
+    assert line in mcp("inbox", session=WORK)
+    return hid, line
+
+
+def test_cli_follow_up_joins_the_held_task_and_the_holder_sees_it(conn, monkeypatch, capsys):  # noqa: F811
+    follow_up_via_cli(conn, monkeypatch, capsys)
+
+
+def test_native_mcp_inbox_shows_the_follow_up_line(conn, monkeypatch, capsys, native_dir, tmp_path):  # noqa: F811
+    hid, line = follow_up_via_cli(conn, monkeypatch, capsys)
+    [out] = native_mcp(native_dir, tmp_path, ("inbox", {"session": WORK}))
+    assert hid in out and line in out, out
+
+
+def test_mcp_follow_up_joins_the_held_task(conn, monkeypatch, capsys):  # noqa: F811
+    from stoner import mcp_server
+    src = channel_request(conn)
+    first = cite(conn, src, WORK, "release script", NOW - 500)
+    tid = task_of(conn, first).id
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", DISP)
+    trust_dispatcher(conn)
+    mcp_server.call("send", {"to": f"session:{WORK}", "kind": "handoff", "body": "stop", "follow_up": tid,
+                             "session": DISP})
+    assert conn.execute("SELECT COUNT(*) FROM task_followup WHERE task_id = ?", (tid,)).fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM task").fetchone()[0] == 1
+
+
+def test_follow_up_is_refused_with_to_new_or_outside_a_handoff(conn, monkeypatch, capsys):  # noqa: F811
+    code, out = run(monkeypatch, capsys, DISP, "send", "--to", f"session:{OTHER}", "--follow-up", "1", "fyi")
+    assert code != 0 and "--follow-up" in out, out
+    code, out = run(monkeypatch, capsys, DISP, "send", "--to", "new", "--kind", "handoff", "--follow-up", "1", "x")
+    assert code != 0 and "--follow-up" in out, out
