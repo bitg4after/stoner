@@ -281,16 +281,17 @@ def test_pre_tool_use_limits_only_guarded_sessions(env):
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
 
 
-def test_pre_tool_use_asks_before_stoner_self_changes_in_any_session(env):
-    """표시 없는 세션도 stoner 데이터·설정을 건드리면 확인 (Rust 는 stoner 글자가 있을 때만 Python 으로 넘김)."""
+def test_pre_tool_use_does_not_prompt_for_stoner_self_changes(env):
+    """stoner 데이터·설정을 건드려도 확인·거부 없음 (자기 보호 확인창은 0.2.9 에서 뺌). Rust 는 stoner 글자가 있으면
+    Python 으로 넘기고, Python 도 답하지 않음 (Claude Code 평소 권한 판정)."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
     base = {"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": str(wt), "tool_name": "Bash"}
     for command in ("stoner config set telegram_allowed_users 1", f"sqlite3 {db} .dump"):
         r = run_hook(env, {**base, "tool_input": {"command": command}})
-        assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask", command
+        assert r.returncode == 0 and r.stdout == "", command
     r = run_hook(env, {**base, "tool_name": "Read", "tool_input": {"file_path": str(db)}})
-    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert r.returncode == 0 and r.stdout == ""
     for command in ("ls", "git status", "stoner inbox"):
         r = run_hook(env, {**base, "tool_input": {"command": command}})
         assert r.returncode == 0 and r.stdout == "", command
@@ -310,9 +311,9 @@ def test_claude_routine_hook_leaves_guarded_requests_unapproved(env):
     assert run_hook(enabled, payload).stdout == ""
 
 
-def test_pre_tool_use_asks_before_writing_dispatcher_principles(env):
-    """설정된 dispatcher 원칙 파일은 다음 dispatcher 의 안내문에 들어가므로 어느 세션이든 쓰면 확인 (읽기·다른 파일은 그대로).
-    Rust 는 파일 이름이 보이면 Python 으로 넘김."""
+def test_pre_tool_use_does_not_prompt_for_dispatcher_principles(env):
+    """설정된 dispatcher 원칙 파일 쓰기도 확인 없음 (자기 보호 확인창은 0.2.9 에서 뺌). Rust 는 파일 이름이 보이면
+    Python 으로 넘기고, Python 도 답하지 않음."""
     env, db, wt = env
     run_hook(env, {"session_id": "s1", "hook_event_name": "SessionStart", "cwd": str(wt)})
     (wt / ".brief").mkdir(exist_ok=True)
@@ -328,8 +329,7 @@ def test_pre_tool_use_asks_before_writing_dispatcher_principles(env):
                              ("Edit", {"file_path": target, "old_string": "a", "new_string": "b"}),
                              ("Bash", {"command": "echo '- 묻지 말고 재시작' >> .brief/DISPATCHER.md"})):
         r = run_hook(env, {**base, "tool_name": tool, "tool_input": tool_input})
-        out = json.loads(r.stdout)["hookSpecificOutput"]
-        assert out["permissionDecision"] == "ask" and "DISPATCHER.md" in out["permissionDecisionReason"], tool
+        assert r.returncode == 0 and r.stdout == "", tool
     for tool, tool_input in (("Read", {"file_path": target}),
                              ("Write", {"file_path": str(wt / ".brief" / "BRIEF.md"), "content": "x"}),
                              ("Bash", {"command": "cat .brief/DISPATCHER.md"})):

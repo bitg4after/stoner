@@ -1109,7 +1109,7 @@ const INLINE_CODE: &str = r"(?:^|[\s;&|(`/])(?:(?:python|pypy)[0-9.]*[^\n;&|]*?\
 const MAX_COMMAND_WORDS: usize = 10_000;
 const MAX_COMMAND_BYTES: usize = 200_000;
 
-/// guard._too_large 와 같음 → Rust 는 Python 에 넘기고 Python 이 분석 없이 바로 확인(ask)
+/// guard._too_large 와 같음 → Rust 는 Python 에 넘기고 Python 이 분석 없이 판정
 fn too_large(command: &str) -> bool {
     if command.len() <= MAX_COMMAND_BYTES && command.split_whitespace().nth(MAX_COMMAND_WORDS).is_none() {
         return false; // heredoc 을 빼면 더 작아지기만 함
@@ -1118,11 +1118,9 @@ fn too_large(command: &str) -> bool {
     text.len() > MAX_COMMAND_BYTES || text.split_whitespace().nth(MAX_COMMAND_WORDS).is_some()
 }
 
-/// hook 전체 감시 시계: Claude Code hook timeout(5초)이 지나면 도구 호출이 그냥 실행되므로 그 전에 확인(ask)
+/// hook 전체 감시 시계: Claude Code hook timeout(5초) 전에 무응답으로 끝냄 (도구 호출이 hook 을 기다리며 늦어지지 않게)
 const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(4300);
 /// Rust 가 경로를 직접 푸는 데 쓰는 상한: 넘으면 Python 에 넘겨 남은 시간 안에 판정
-/// 마감 확인을 쓰는 데 기다리는 시간: 호출자가 출력을 안 읽어 막혀도 HOOK_DEADLINE + 이만큼에 끝남 (5초 안)
-const ANSWER_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 const OWN_WORK_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
 static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
 
@@ -1666,7 +1664,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
             "Python 을 못 찾음 (stoner setup 다시 실행, 또는 STONER_PYTHON 지정) → 기록 못 함",
         );
         if agent != "codex" && payload.is_some_and(is_pre_tool_use) {
-            answer(Some(handoff_failed_ask().to_string().as_bytes())); // 판정을 못 받으면 통과시키지 않음
+            answer(None); // 판정을 못 받으면 무응답 (= Claude Code 평소 권한 판정)
         }
         return;
     };
@@ -1676,7 +1674,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Stdio::inherit()
     });
     // PreToolUse 판정(codex 는 메일만)은 hook timeout 전에 끝나야 함: 자식 출력을 받아 두고, 입력 쓰기·출력 읽기·대기가
-    // 어디서 멈추든 감시 시계(start_watchdog)가 마감에 확인을 내고 자식 프로세스 그룹을 정리함
+    // 어디서 멈추든 감시 시계(start_watchdog)가 마감에 자식 프로세스 그룹을 정리하고 무응답으로 끝냄
     let watched = agent != "codex" && payload.is_some_and(is_pre_tool_use);
     if !watched {
         match cmd.spawn() {
@@ -1698,7 +1696,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Ok(child) => child,
         Err(e) => {
             log_error(agent, &format!("Python 실행 실패: {e}"));
-            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+            answer(None);
             return;
         }
     };
@@ -1718,7 +1716,7 @@ fn to_python(args: &[&str], payload: Option<&[u8]>) {
         Ok(relay) => answer(relay),
         Err(why) => {
             log_error(agent, why);
-            answer(Some(handoff_failed_ask().to_string().as_bytes()));
+            answer(None);
         }
     }
 }
@@ -1761,7 +1759,7 @@ fn claim_answer() -> bool {
 /// 감시 시계가 마감에 이르렀음 (응답권을 잡기 전에 켬): 그 뒤로 프로세스 종료는 감시 시계가 맡음 (#158 리뷰)
 static DEADLINE_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 감시 시계가 마감에 이르렀으면 이 스레드는 끝내지 않고 기다림 — 감시 시계가 확인을 쓰고 _exit 함
+/// 감시 시계가 마감에 이르렀으면 이 스레드는 끝내지 않고 기다림 — 감시 시계가 _exit 함
 fn yield_to_watchdog() {
     if DEADLINE_FIRED.load(std::sync::atomic::Ordering::SeqCst) {
         loop {
@@ -1772,7 +1770,7 @@ fn yield_to_watchdog() {
 
 fn answer(out: Option<&[u8]>) {
     if !claim_answer() {
-        // 응답권은 main 이 한 번만 찾으므로, 잃었다면 감시 시계가 잡은 것: 그 확인이 나가고 끝날 때까지 기다림
+        // 응답권은 main 이 한 번만 찾으므로, 잃었다면 감시 시계가 잡은 것: 감시 시계가 끝낼 때까지 기다림
         loop {
             std::thread::park();
         }
@@ -1789,7 +1787,8 @@ fn answer(out: Option<&[u8]>) {
 
 /// hook 전체 감시 시계: 마감 기점은 hook 프로세스 시작(main 첫 줄)이고, 입력 읽기부터 판정·위임·출력까지 덮음.
 /// HOOK_DEADLINE 에 감시 안 할 호출(PreToolUse 아님)로 밝혀졌으면 그냥 끝나고, 아니면(입력을 아직 다 못 읽은 경우 포함)
-/// ① 위임한 자식 그룹부터 끝내고 ② 아직 답이 없으면 확인을 내고 ③ 정리 없이 바로 끝냄 (stdout 잠금·flush 를 안 기다림)
+/// ① 응답권을 잡고 ② 위임한 자식 그룹을 끝내고 ③ 아무것도 쓰지 않고 바로 끝냄 (무응답 = Claude Code 평소 권한 판정).
+/// stoner 가드 확인창(마감 확인)은 0.2.9 에서 뺌
 fn start_watchdog() {
     std::thread::spawn(|| {
         use std::sync::atomic::Ordering::SeqCst;
@@ -1802,30 +1801,13 @@ fn start_watchdog() {
         // 응답권을 먼저 잡고 나서 그룹을 끝냄: 그룹 종료로 풀려난 위임 경로가 다른 답(무응답·위임 실패)을 먼저 내지 못하게
         // (#157 3차 리뷰). 이미 다른 경로가 답했으면 그 답을 둠
         DEADLINE_FIRED.store(true, SeqCst);
-        let mine = claim_answer();
+        let _ = claim_answer(); // 마감에는 아무것도 쓰지 않음 (무응답 = Claude Code 평소 권한 판정)
         let group = CHILD_GROUP.load(SeqCst);
         if group > 0 {
             // SAFETY: 음수 pid 는 그 프로세스 그룹 전체에 신호 — 위임할 때 만든 자식 전용 그룹
             unsafe {
                 libc::kill(-group, libc::SIGKILL);
             }
-        }
-        if mine {
-            // 출력이 처음부터 막혀 있을 수도 있으니 쓰기는 따로 하고 잠깐만 기다림 (끝나든 말든 그다음 종료)
-            let (done, wait) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                if let Some(ms) = db::env_nonempty("STONER_TEST_DEADLINE_WRITE_DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
-                    // 시험용 지연 주입: 다른 스레드가 먼저 프로세스를 끝낼 수 있는지 봄 (ANSWER_WRITE_WAIT 안으로 제한)
-                    std::thread::sleep(std::time::Duration::from_millis(ms.min(150)));
-                }
-                let out = format!("{}\n", overtime_ask());
-                // SAFETY: fd 1 에 직접 씀 — 다른 스레드가 쥔 std stdout 잠금을 거치지 않음
-                unsafe {
-                    libc::write(1, out.as_ptr().cast(), out.len());
-                }
-                let _ = done.send(());
-            });
-            let _ = wait.recv_timeout(ANSWER_WRITE_WAIT);
         }
         // SAFETY: 종료 처리(stdout flush 등)를 건너뛰고 바로 끝냄 — 막힌 쓰기를 기다리지 않게
         unsafe { libc::_exit(0) }
@@ -1837,44 +1819,6 @@ fn is_pre_tool_use(payload: &[u8]) -> bool {
         .ok()
         .and_then(|v| v.get("hook_event_name").and_then(Value::as_str).map(|e| e == "PreToolUse"))
         .unwrap_or(false)
-}
-
-/// guard.check_in_time 이 마감을 넘겼을 때와 같은 확인(ask) 출력
-fn overtime_ask() -> Value {
-    let secs = HOOK_DEADLINE.as_secs_f64();
-    ask_json(&if text::is_en(None) {
-        format!("check did not finish within {secs} seconds")
-    } else {
-        format!("판정이 {secs}초 안에 끝나지 않음")
-    })
-}
-
-/// 위임한 Python 판정을 받지 못함 (실행 실패·출력 없이 비정상 종료) → 통과시키지 않고 확인
-fn handoff_failed_ask() -> Value {
-    ask_json(if text::is_en(None) {
-        "the check could not finish (Python handoff failed)"
-    } else {
-        "판정을 끝내지 못함 (Python 위임 실패)"
-    })
-}
-
-/// guard.failed_ask 와 같음: 판정이 오류로 끝남 → 무응답(=통과) 대신 확인
-fn check_failed_ask() -> Value {
-    ask_json(if text::is_en(None) { "the check stopped on an error" } else { "판정 중 오류로 끝내지 못함" })
-}
-
-fn ask_json(what: &str) -> Value {
-    let en = text::is_en(None);
-    let reason = if en {
-        format!("Needs your confirmation (protecting stoner data and settings): {what}")
-    } else {
-        format!("사용자 확인 필요 (stoner 데이터·설정 보호): {what}")
-    };
-    json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "ask",
-        "permissionDecisionReason": reason,
-    }})
 }
 
 fn main() {
@@ -1908,15 +1852,15 @@ fn main() {
         Ok(Err(Fail::Delegate)) | Err(_) => to_python(&["hook", agent], Some(&raw)),
         Ok(Err(Fail::Log(msg))) => {
             log_error(agent, &msg);
-            // PreToolUse 판정 실패(DB 잠금 등)는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
-            answer(watched.then(|| check_failed_ask().to_string()).as_deref().map(str::as_bytes));
+            // PreToolUse 판정 실패(DB 잠금 등)도 무응답 (stoner 가드 확인창은 0.2.9 에서 뺌)
+            answer(None);
         }
     }
     if own {
         // 답을 먼저 내고 잼. Python 으로 넘긴 경우는 Python hook 이 따로 잼
         check_slow(&raw, ms);
     }
-    yield_to_watchdog(); // 마감에 이르렀으면 종료는 감시 시계가 (그 확인이 나가기 전에 끝내지 않게)
+    yield_to_watchdog(); // 마감에 이르렀으면 종료는 감시 시계가
     exit(0);
 }
 

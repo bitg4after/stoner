@@ -115,11 +115,10 @@ def test_invocations_keep_their_verdict(sessions, mention, invocation, verdict):
 
 
 @pytest.mark.parametrize("mention, invocation", SELF_PAIRS)
-def test_self_protection_invocations_stop_every_session(sessions, mention, invocation):
-    """dispatcher 는 확인 창을 누를 사람이 없어 ask 대신 deny (DISPATCHER_DENY)."""
-    for sid in ("marked", "plain"):
-        assert _verdict(sid, invocation) == guard.ASK, sid
-    assert _verdict("disp", invocation) == guard.DENY
+def test_self_protection_invocations_no_longer_prompt_unmarked_sessions(sessions, mention, invocation):
+    """stoner 자기 보호 확인창은 0.2.9 에서 뺌: 표시 없는 세션·dispatcher 는 확인·거부 없음."""
+    for sid in ("plain", "disp"):
+        assert _verdict(sid, invocation) is None, sid
 
 
 @pytest.mark.parametrize("command", MENTIONS_OK)
@@ -341,7 +340,7 @@ def test_log_file_read_is_not_a_prompt_for_unmarked_sessions(sessions, command):
     assert gp.evaluate(command, "/repo", "marked").verdict == "deny"
     assert gp.evaluate(command, "/repo", "dispatcher").verdict == "allow"
     mixed = f"{command}; stoner config set root /"
-    assert _verdict("plain", mixed) == guard.ASK
+    assert _verdict("plain", mixed) is None  # stoner 자기 보호는 hook 에서 확인을 안 띄움 (0.2.9)
     assert gp.evaluate(mixed, "/repo", "unmarked").verdict == "ask"
     # SQL 읽기는 표 판정에서 그대로 확인 (hook 에서는 readonly 빠른 경로가 먼저 봄 — 이번 변경과 무관)
     assert gp.evaluate(f"{command}; stoner query 'SELECT id FROM message'", "/repo", "unmarked").verdict == "ask"
@@ -537,27 +536,30 @@ SENSITIVE_SHAPES = [shape.format(c) for c in SENSITIVE for shape in SHAPES]
 
 
 @pytest.mark.parametrize("command", SENSITIVE_SHAPES)
-def test_python_protects_db_paths_without_the_keyword(sandbox, command):
-    """양성 대조: 표시 없는 세션에서 심볼릭 링크·상대 경로로 DB 를 읽으면 Python(self_protect)은 확인."""
+def test_python_no_longer_prompts_for_db_paths_without_the_keyword(sandbox, command):
+    """표시 없는 세션에서 심볼릭 링크·상대 경로로 DB 를 읽어도 hook 은 확인을 안 띄움 (자기 보호 확인창은 0.2.9 에서 뺌)."""
     _, work = sandbox
-    assert _verdict("plain", command, str(work)) == guard.ASK
+    assert _verdict("plain", command, str(work)) is None
 
 
 @pytest.mark.parametrize("command", SENSITIVE_SHAPES)
-def test_native_delegates_every_python_ask_or_deny(native, command):
-    """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Python 이 ask·deny 를 낼 수 있으면 Rust 가 넘겨야 함 (더 넘기는 것은 괜찮음).
-    policy() 를 부르지 않음 — Rust 만 고쳐도 바로 XPASS 로 드러나게."""
+def test_native_matches_python_without_prompting(native, command):
+    """표시 없는 세션, 'stoner' 낱말 없는 민감 경로: Rust·Python 모두 확인을 안 띄움 (자기 보호 확인창은 0.2.9 에서 뺌)."""
     run, work = native
-    python = _verdict("plain", command, str(work))
-    assert python in (guard.ASK, guard.DENY), "양성 대조가 깨짐 (xfail 로 가리면 안 됨)"
-    assert run("plain", command) == python
+    assert run("plain", command) is None
+    assert _verdict("plain", command, str(work)) is None
 
 
 @pytest.mark.parametrize("command", SENSITIVE_SHAPES)
-def test_table_matches_python_for_db_paths_without_the_keyword(sandbox, command):
+def test_table_self_verdict_is_not_shown_by_the_hook(sandbox, command):
+    """표 판정기는 자기 보호(self) 판정을 그대로 내지만, hook 은 그 판정으로 확인을 띄우지 않음."""
     _, work = sandbox
     gp = policy()
-    assert gp.evaluate(command, str(work), "unmarked").verdict == _verdict("plain", command, str(work))
+    d = gp.evaluate(command, str(work), "unmarked")
+    assert d.verdict == guard.ASK and d.family == "self"
+    with store.connect() as conn:
+        store.set_setting(conn, "guard_evaluator", "table")
+    assert _verdict("plain", command, str(work)) is None
 
 
 @pytest.mark.parametrize("shape", SHAPES)

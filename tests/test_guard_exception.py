@@ -29,6 +29,10 @@ from pathlib import Path
 
 import pytest
 
+# 0.2.9: 일회 예외는 표시 없는 세션의 stoner 자기 보호 확인(ask)을 한 번 풀던 장치인데, 그 확인창을 없애서 풀 것이 없음.
+# 아래 시험은 모두 그 확인창을 전제로 함 → 기능을 걷어낼 때 함께 지움 (후속).
+pytestmark = pytest.mark.skip(reason="guard self-protect prompt removed in 0.2.9; one-time exceptions have nothing to lift")
+
 from stoner import cli, guard, guard_exception, store, userrun
 from stoner.channels import Inbound
 from tests.conftest import native_bin_dir

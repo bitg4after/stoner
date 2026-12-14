@@ -1,6 +1,7 @@
 """Rust hook(native/src/bin/hook.rs pre_tool_use)이 데이터 폴더를 가리키는 도구 호출을 Python guard 로 넘기는지.
 
-표시 없는 세션에서도 Python guard.self_protect 는 stoner 데이터 폴더·DB 를 읽는 호출에 확인(ask)을 냄. Rust hook 은 도구
+0.2.9 부터 stoner 자기 보호(guard.self_protect)는 확인창을 띄우지 않아, 그런 호출도 Python·Rust 모두 무응답이어야 함.
+판정이 늦거나 위임이 실패해도 확인 대신 무응답 (예전 설명: 표시 없는 세션에서도 Python 은 확인(ask)을 냈음). Rust hook 은 도구
 입력 글자에 'stoner'·데이터 폴더 경로가 없으면 Python 을 부르지 않고 끝내서, 심볼릭 링크·상대 경로로 DB 를 가리키면
 확인 없이 지나갔음 (#136 리뷰). 여기서는 같은 입력을 Python hook 과 Rust hook 에 보내 출력이 같은지 비교함.
 테스트 경로에 'stoner' 낱말이 들어가지 않게 데이터 폴더를 <tmp>/h/app 에 둠 (들어가면 글자만으로 넘겨져 비교가 공허함)."""
@@ -162,11 +163,11 @@ def data_payloads(work: Path) -> list[dict]:
 
 
 @pytest.mark.parametrize("i", range(len(DATA_BASH) + 3))
-def test_db_read_by_link_or_relative_path_asks_in_both(i, native_dir, box):
+def test_db_read_by_link_or_relative_path_is_quiet_in_both(i, native_dir, box):
     tmp, work, env = box
     payload = data_payloads(work)[i]
     py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
-    assert decision(py) == "ask", payload  # 양성 대조: Python 은 확인을 냄
+    assert decision(py) is None, payload  # 자기 보호 확인창은 0.2.9 에서 뺌
     rs = run_hook([str(native_dir / "stoner-hook")], env, payload)
     assert rs == py, payload["tool_input"]
 
@@ -202,9 +203,9 @@ def _timed(cmd: list[str], env: dict, payload: dict) -> tuple[str | None, float]
     return decision(out), time.monotonic() - started
 
 
-def test_huge_or_slow_commands_ask_before_hook_timeout(native_dir, box):
+def test_huge_or_slow_commands_end_quietly_before_hook_timeout(native_dir, box):
     """#156 재리뷰: 경로 판정(realpath)에는 3초 마감이 안 걸려, 40단 경로 낱말 ×5000 을 셸 문자열에 넣으면 16초, 바깥
-    12,000개도 6.4초 → hook timeout(5초)에 걸리면 Claude Code 가 그대로 실행. 두 hook 모두 5초 안에 확인으로 끝나야 함."""
+    12,000개도 6.4초. 두 hook 모두 5초 안에 끝나야 함 (0.2.9 부터 확인 대신 무응답)."""
     tmp, work, env = box
     deep = "./" + "/".join(["a"] * 40)
     (work / deep).mkdir(parents=True)
@@ -214,19 +215,19 @@ def test_huge_or_slow_commands_ask_before_hook_timeout(native_dir, box):
         payload = bash(command, work)
         py, py_s = _timed([PY, "-m", "stoner.entry", "hook"], env, payload)
         rs, rs_s = _timed([str(native_dir / "stoner-hook")], env, payload)
-        assert (py, rs) == ("ask", "ask"), command[:60]
+        assert (py, rs) == (None, None), command[:60]
         assert py_s < 5 and rs_s < 5, (command[:60], py_s, rs_s)
 
 
-def test_native_hook_asks_when_python_hangs(native_dir, box):
-    """Rust hook 이 넘긴 판정을 Python 이 제때 못 끝내면(멈춤·느림) 기다리다 hook timeout 으로 통과되지 않고 확인."""
+def test_native_hook_ends_quietly_when_python_hangs(native_dir, box):
+    """Rust hook 이 넘긴 판정을 Python 이 제때 못 끝내면(멈춤·느림) hook timeout 전에 무응답으로 끝냄."""
     tmp, work, env = box
     slow = tmp / "slowpy"
     slow.write_text("#!/bin/sh\nexec sleep 20\n")
     slow.chmod(0o755)
     payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)  # Rust 는 셸 문자열을 Python 에 넘김
     rs, rs_s = _timed([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
-    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert rs is None and rs_s < 5, (rs, rs_s)
 
 
 def _gone(pid: int, wait: float = 2.0) -> bool:
@@ -244,7 +245,7 @@ def _gone(pid: int, wait: float = 2.0) -> bool:
 
 def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     """#157 리뷰: 마감은 자식 대기만이 아니라 입력 쓰기·출력 수집까지 덮고, 끝낼 때 위임 작업이 띄운 하위 프로세스(손자)까지
-    정리. 위임 실패(Python 없음·출력 없이 비정상 종료)도 확인으로 끝냄."""
+    정리. 위임 실패(Python 없음·출력 없이 비정상 종료)도 무응답으로 끝냄."""
     tmp, work, env = box
     hook = [str(native_dir / "stoner-hook")]
     pidfile = tmp / "grandchild.pid"
@@ -252,21 +253,21 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     forks.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pidfile}\nexec sleep 20\n")
     forks.chmod(0o755)
     rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(forks)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
-    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert rs is None and rs_s < 5, (rs, rs_s)
     assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
-    # 자식이 stdin 을 읽지 않으면 큰 입력 쓰기가 막힘 (파이프 버퍼보다 큼) — 그래도 마감 안에 확인
+    # 자식이 stdin 을 읽지 않으면 큰 입력 쓰기가 막힘 (파이프 버퍼보다 큼) — 그래도 마감 안에 끝남
     deaf = tmp / "deafpy"
     deaf.write_text("#!/bin/sh\nexec sleep 20\n")
     deaf.chmod(0o755)
     big = bash("cat " + "x" * 300_000 + " ../h/app/data/db.sqlite", work)
     rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(deaf)}, big)
-    assert rs == "ask" and rs_s < 5, (rs, rs_s)
-    # 출력 파이프를 손자가 쥔 채 자식만 끝나도 마감 안에 확인
+    assert rs is None and rs_s < 5, (rs, rs_s)
+    # 출력 파이프를 손자가 쥔 채 자식만 끝나도 마감 안에 끝남
     leaky = tmp / "leakypy"
     leaky.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > {pidfile}\nexit 0\n")
     leaky.chmod(0o755)
     rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(leaky)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
-    assert rs == "ask" and rs_s < 5, (rs, rs_s)
+    assert rs is None and rs_s < 5, (rs, rs_s)
     assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
     # 위임 실패: Python 없음, 출력 없이 비정상 종료
     broken = tmp / "brokenpy"
@@ -274,11 +275,11 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     broken.chmod(0o755)
     for py in ["/nonexistent/python", str(broken)]:
         rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
-        assert rs == "ask" and rs_s < 5, (py, rs, rs_s)
+        assert rs is None and rs_s < 5, (py, rs, rs_s)
 
 
 def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native_dir, box):
-    """#157 재리뷰: 마감 기점은 hook 시작 — 입력을 늦게 닫아도 확인을 내고 끝냄. 결과를 쓰는 stdout 이 막혀도(호출자가 안
+    """#157 재리뷰: 마감 기점은 hook 시작 — 입력을 늦게 닫아도 무응답으로 끝냄. 결과를 쓰는 stdout 이 막혀도(호출자가 안
     읽음) 마감에 자식 그룹을 정리하고 끝냄 (응답 잠금을 기다리지 않음)."""
     import time
     tmp, work, env = box
@@ -291,7 +292,7 @@ def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native
         out, _ = p.communicate(timeout=8)
     finally:
         p.kill()
-    assert time.monotonic() - started < 5 and decision(out.decode()) == "ask", out[:200]
+    assert time.monotonic() - started < 5 and decision(out.decode()) is None, out[:200]
     pidfile = tmp / "grandchild.pid"
     blob = tmp / "big.json"
     blob.write_text(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
@@ -314,20 +315,20 @@ def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native
 
 
 def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
-    """#157 재리뷰: 위임한 Python 의 출력은 검증해서 전달 — 판정 JSON 이 아니거나 비정상 종료면 확인. 정상 무응답은 그대로."""
+    """#157 재리뷰: 위임한 Python 의 출력은 검증해서 전달 — 판정 JSON 이 아니거나 비정상 종료면 무응답 (0.2.9 전에는 확인)."""
     tmp, work, env = box
     hook = [str(native_dir / "stoner-hook")]
     allow = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                "permissionDecisionReason": "ok"}})
     deny = allow.replace('"allow"', '"deny"')
-    cases = [("echo garbage", 0, "ask"), (f"echo '{allow}'", 3, "ask"), (f"echo '{deny}'", 3, "deny"),
-             (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, "ask"), (":", 0, None)]
+    cases = [("echo garbage", 0, None), (f"echo '{allow}'", 3, None), (f"echo '{deny}'", 3, "deny"),
+             (f"echo '{allow}'", 0, "allow"), ("echo '[1]'", 0, None), (":", 0, None)]
     # #157 3차 리뷰: 내용이 있으면 PreToolUse 판정(이벤트 이름·결정 값)이 있어야 전달 — 비정상 종료의 deny 도 같음
     no_decision = json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse"}})
     other_event = allow.replace('"PreToolUse"', '"PostToolUse"')
-    cases += [(f"echo '{no_decision}'", 0, "ask"), ("echo '{\"x\": 1}'", 0, "ask"), (f"echo '{other_event}'", 0, "ask"),
-              (f"echo '{other_event.replace(chr(34) + 'allow', chr(34) + 'deny')}'", 3, "ask"),
-              ("echo '{\"hookSpecificOutput\": 1}'", 0, "ask")]
+    cases += [(f"echo '{no_decision}'", 0, None), ("echo '{\"x\": 1}'", 0, None), (f"echo '{other_event}'", 0, None),
+              (f"echo '{other_event.replace(chr(34) + 'allow', chr(34) + 'deny')}'", 3, None),
+              ("echo '{\"hookSpecificOutput\": 1}'", 0, None)]
     for i, (body, code, want) in enumerate(cases):
         fake = tmp / f"fakepy{i}"
         fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
@@ -350,9 +351,8 @@ def test_native_hook_deadline_owns_the_answer(native_dir, box):
     for _ in range(3):
         r = subprocess.run(hook, input=payload, capture_output=True, text=True, timeout=30,
                            env={**env, "STONER_PYTHON": str(slow), "STONER_LANG": "en"})
-        reason = json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
-        assert "did not finish within" in reason, reason
-    # 출력 파이프를 미리 가득 채워 둠 → 감시 시계의 확인 쓰기도 막힘
+        assert r.stdout == "", r.stdout  # 마감에는 아무것도 쓰지 않음 (0.2.9 전에는 확인)
+    # 출력 파이프를 미리 가득 채워 둠
     rd, wr = os.pipe()
     os.set_blocking(wr, False)
     try:
@@ -383,14 +383,13 @@ def test_native_hook_deadline_owns_the_answer(native_dir, box):
 
 
 def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
-    """#158 리뷰: 감시 시계가 응답권을 잡으면 프로세스 종료도 감시 시계가 맡음 — 그룹 종료로 풀려난 일반 경로가 먼저
-    exit 해서 마감 확인이 안 나가면 안 됨. 마감 확인 쓰기를 늦춰(지연 주입) 그 사이 일반 경로가 끝나려 해도 확인이 한 번 나감."""
+    """#158 리뷰: 감시 시계가 응답권을 잡으면 프로세스 종료도 감시 시계가 맡음 — 그룹 종료로 풀려난 일반 경로가 다른 답을
+    내지 않음. 0.2.9 부터 마감에는 아무것도 쓰지 않으므로 출력은 비어 있어야 함."""
     tmp, work, env = box
     slow = tmp / "slowpy"
     slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
     slow.chmod(0o755)
     payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)
     for _ in range(3):
-        out = run_hook([str(native_dir / "stoner-hook")],
-                       {**env, "STONER_PYTHON": str(slow), "STONER_TEST_DEADLINE_WRITE_DELAY_MS": "120"}, payload)
-        assert out.count('"permissionDecision":') == 1 and decision(out) == "ask", out
+        out = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
+        assert out == "", out
