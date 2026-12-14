@@ -1240,13 +1240,23 @@ def test_web_needs_you_explains_codex_prompts_and_plain_waits(browser_api, seede
     assert row["ask"] == {"kind": "permission", "tool": "Codex", "summary": "", "options": [], "note": "codex"}
     assert "Answer in the Codex tab" in row["reason"]
 
-    # 확인창 없이 손으로 둔 사용자 답 대기
+    # 확인창·질문 없이 손으로 둔 사용자 대기: 답할 질문이 없어 '해야 할 일'(next)을 보이고 상태 칸도 '내 액션 필요'
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = 'web-sid'", (now,))
         tasks.update(conn, task_id, now, state="waiting-user")
     row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
-    assert row["ask"] == {"kind": "reply", "tool": "", "summary": "", "options": [], "note": "reply"}
-    assert "Waiting for your reply" in row["reason"]
+    assert row["ask"] == {"kind": "action", "tool": "", "summary": "PRIVATE_NEXT", "options": [], "note": "action"}
+    assert row["state"] == "waiting-user" and row["cells"][0] == "Needs your action" and "PRIVATE_NEXT" in row["reason"]
+    with conn:
+        conn.execute("UPDATE task SET next_step = NULL WHERE id = ?", (task_id,))
+    row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    assert row["ask"]["note"] == "actionMissing" and "Action not recorded" in row["reason"]
+    # 턴 끝 질문으로 세션이 기다리면 그대로 회신 대기
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at = NULL, reason = ?, since = ? WHERE session_id = 'web-sid'",
+                     (lanes.REPLY_REASON, now - 30))
+    row = next(row for row in _rows(browser_api) if row["id"] == str(task_id))
+    assert row["ask"]["kind"] == "reply" and row["cells"][0] != "Needs your action"
 
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)

@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- In the `stoner top` web view, a task left waiting for you without a question (`stoner task set --state waiting-user`) now shows "Needs your action" in its status column and its next step as the action to take, instead of "Waiting for a reply" with nothing to answer. With no next step recorded, it suggests asking the session what it needs.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added
