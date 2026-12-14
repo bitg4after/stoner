@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 고침
+
+- 경로 앞부분만 변수·치환인 개발 도구(`"$VENV/bin/pytest"`, `"${VIRTUAL_ENV}/bin/python" -m pytest`, `PYTHONPATH=src "$(git rev-parse --show-toplevel)/.venv/bin/python" -m pytest`)를 guard 가 더는 묻지 않습니다. 실행 파일 이름(`python*`·`pytest`·`ruff`·`mypy`·`pip`·`coverage`)은 글자로 정해져 있어 그 이름으로 펼쳐 같은 규칙으로 판정합니다(`python -m stoner config set …`·인라인 코드는 그대로 물음). 큰따옴표 밖 변수는 값이 낱말로 나뉠 수 있어 그대로 묻고, 이 명령에서 바꾸지 않은 `$HOME` 만 예외입니다. stoner 스킬에 파일은 셸 heredoc 대신 Edit·Write 도구로 쓰라는 안내를 넣었습니다. (#237)
+
 ## [0.2.8] - 2026-12-13
 
 ### 추가

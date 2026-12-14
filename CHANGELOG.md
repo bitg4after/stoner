@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The guard no longer asks for a dev tool whose path only starts with a variable or substitution, such as `"$VENV/bin/pytest"`, `"${VIRTUAL_ENV}/bin/python" -m pytest` or `PYTHONPATH=src "$(git rev-parse --show-toplevel)/.venv/bin/python" -m pytest`. The tool name (`python*`, `pytest`, `ruff`, `mypy`, `pip`, `coverage`) is fixed in the text, so stoner expands it and judges the result by the same rules (`python -m stoner config set …` and inline code still ask). An unquoted variable still asks, since its value could split into other words; `$HOME` is the exception when the command does not change it. The stoner skill now tells sessions to write files with Edit/Write instead of shell heredocs. (#237)
+
 ## [0.2.8] - 2026-12-13
 
 ### Added

@@ -1106,6 +1106,23 @@ _PATH_HEAD = re.compile(
 )
 
 
+# 경로 앞부분만 변수·치환인 개발 도구 (#237): `"$VENV/bin/pytest"`·`"$(git rev-parse --show-toplevel)/.venv/bin/python"`.
+# 실행 파일 이름은 글자로 정해져 있으므로 그 이름으로 펼쳐 같은 규칙으로 다시 판정 (`python -m stoner …`·`python -c` 는 그대로 걸림).
+# 큰따옴표 밖(bare)이면 값이 낱말로 나뉘어 다른 명령이 될 수 있어 봐주지 않음 — 예외는 이 명령에서 대입하지 않은 $HOME.
+_TOOL_HEAD = re.compile(r"(?:\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)|\$\(\))(?:/[A-Za-z0-9_.-]+)*/bin/"
+                        r"(?P<tool>python[\d.]*|pytest|py\.test|ruff|mypy|pip3?|coverage)")
+_HOME_ASSIGN = re.compile(r"(?:^|[^\w])(?:export[ \t]+|typeset[ \t]+|declare[ \t]+)?HOME\+?=|\bread\b[^\n;|&]*\bHOME\b")
+
+
+def _tool_head(command: str, head) -> str | None:
+    """head 가 경로 앞부분만 변수·치환인 개발 도구면 펼친 이름 (`/venv/bin/pytest`), 아니면 None."""
+    if not (m := _TOOL_HEAD.fullmatch(head.value)) or len(head.vars) + head.value.count("$()") != 1:
+        return None
+    if head.bare and not (head.vars in (["$HOME"], ["${HOME}"]) and not _HOME_ASSIGN.search(command)):
+        return None
+    return "/venv/bin/" + m["tool"]
+
+
 def _literal_path_head(command: str) -> str | None:
     """첫 최상위 대입 S=/절대/경로 바로 뒤의 고정 접미사만 펼침. 나머지 셸 문법은 원문 그대로 판정."""
     if not (m := _PATH_HEAD.match(command)):
@@ -1133,6 +1150,14 @@ def _literal_value(simples: list, i: int, name: str) -> str | None:
     return None
 
 
+def _requote(w) -> str:
+    """펼친 명령에 다시 넣을 낱말. 변수가 든 낱말은 큰따옴표로 (대입은 `NAME="값"` 으로 둬야 대입으로 남음)."""
+    if w.vars:
+        key, eq, value = w.value.partition("=")
+        return f'{key}="{value}"' if shellscan.is_assign(w) and eq else f'"{w.value}"'
+    return w.value if _PLAIN_ARG.fullmatch(w.value) else shlex.quote(w.value)
+
+
 def _dynamic_heads(command: str, nested: bool) -> tuple[str | None, list[str]]:
     """(값을 모르는 명령 이름, 펼친 명령들). 명령 이름 자리가 변수·명령 치환(`"$cmd"`·`$(echo rm) -rf x`·`ls | $c`)이면
     무엇을 실행할지 모름 → 첫 낱말. 다만 바로 앞에서 글자 그대로 대입한 변수 하나(`PY=python3; "$PY" -m pytest`)는 값으로
@@ -1156,12 +1181,17 @@ def _dynamic_heads(command: str, nested: bool) -> tuple[str | None, list[str]]:
             head = words[0]
             m = _VAR_HEAD.fullmatch(head.value)
             value = _literal_value(simples, i, m.group(1) or m.group(2)) if m and len(head.vars) == 1 else None
+            before, after = [], words[1:]
+            if value is None:
+                # 앞의 환경 대입(`PYTHONPATH=src "$VENV/bin/pytest"`)은 건너뛰고 명령 이름 자리를 봄. sudo·env 같은 앞말은 안 봄
+                k = next((j for j, w in enumerate(words) if not shellscan.is_assign(w)), len(words))
+                if k < len(words) and (value := _tool_head(command, words[k])):
+                    before, after = words[:k], words[k + 1:]
             if value is None:
                 return next((w.value for w in words if not shellscan.is_assign(w) and w.value not in shellscan._PREFIX),
                             "$"), resolved
-            rest = [f'"{w.value}"' if w.vars else w.value if _PLAIN_ARG.fullmatch(w.value) else shlex.quote(w.value)
-                    for w in s.words[1:] if isinstance(w, shellscan.Word)]
-            resolved.append(" ".join([value, *rest]))
+            quote = [_requote(w) for w in before + after]
+            resolved.append(" ".join([*quote[:len(before)], value, *quote[len(before):]]))
         pending += [(sub, False) for sub in subs]
     return None, resolved
 
