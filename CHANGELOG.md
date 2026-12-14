@@ -8,11 +8,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
-- Slack relay person-to-person messages (`stoner send --to user:…`) now show where they stand (#258). Pressing [Send] only rewrites the preview (no second "Sending" message just for you), using the recipient's name and Slack ID instead of the raw address. The preview then changes to "sent — reaches their dispatcher only after they press [Approve]", or to "could not send" after the last failed try, or to "not sent" when the message expires before [Send] is pressed (status `expired` instead of staying `confirm`). `stoner log --msg` explains each status, and an unknown name says to check `/stoner-link` or use the Slack ID.
-
-### Fixed
-
 - Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
+- Slack relay person-to-person messages (`stoner send --to user:…`) now show where they stand (#258). Pressing [Send] only rewrites the preview (no second "Sending" message just for you), using the recipient's name and Slack ID instead of the raw address. The preview then changes to "sent — reaches their dispatcher only after they press [Approve]", or to "could not send" after the last failed try, or to "not sent" when the message expires before [Send] is pressed (status `expired` instead of staying `confirm`). `stoner log --msg` explains each status, and an unknown name says to check `/stoner-link` or use the Slack ID.
 
 ## [0.2.8] - 2026-12-13
 
