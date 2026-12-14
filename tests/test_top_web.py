@@ -130,6 +130,10 @@ def test_routes_require_token_and_loopback_host(browser_api):
     assert "Access-Control-Allow-Origin" not in headers
     assert b"tokyonight" in get("/dashboard.css", token=False)[2]
     assert b'id="stone"' in html and b'<svg' in html and b'@STONE@' not in html
+    from stoner import digest
+    # 돌 파비콘: 기본 색으로 시작하고 JS 가 팔레트 색으로 다시 칠함 (data: SVG 라 img-src data: 필요)
+    assert f'id="favicon" rel="icon" type="image/svg+xml" href="{digest.FAVICON}"'.encode() in html
+    assert "img-src data:" in headers["Content-Security-Policy"]
     assert get("/api/report", token=False)[0] == 401
 
 
