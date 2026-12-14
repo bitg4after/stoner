@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- `stoner top --web` shows the stoner stone as its tab icon, painted in the current palette's accent color; changing the palette repaints it. Report HTML uses the report palette's color (Sage by default).
+
 ## [0.2.8] - 2026-12-13
 
 ### Added

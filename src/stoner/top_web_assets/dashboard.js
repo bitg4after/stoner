@@ -942,7 +942,10 @@ async function poll() {
       if (request.signal.aborted) return;
       state.data = data;
       language = data.lang;
-      document.documentElement.dataset.palette = data.palette;
+      if (document.documentElement.dataset.palette !== data.palette) {
+        document.documentElement.dataset.palette = data.palette;
+        paintFavicon();
+      }
       render();
     }
     if (state.selected && !chosen(state) && state.linkedRef !== state.selected && ["tasks", "sessions", "work"].includes(view)) {
@@ -975,6 +978,17 @@ async function poll() {
       if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, 2 ** 31 - 1));
     }
   }
+}
+
+// 탭 파비콘: 머리의 돌 SVG 를 지금 팔레트 색으로 칠해 data: URL 로 (탭 아이콘은 CSS 변수를 못 읽음)
+function paintFavicon() {
+  const svg = ui.stone.querySelector("svg");
+  if (!svg) return;
+  const style = getComputedStyle(document.documentElement);
+  const markup = svg.outerHTML.replace(' aria-hidden="true"', ' xmlns="http://www.w3.org/2000/svg"')
+    .replaceAll("var(--accent)", style.getPropertyValue("--accent").trim())
+    .replaceAll("var(--surface)", style.getPropertyValue("--surface").trim());
+  element("favicon").href = "data:image/svg+xml," + encodeURIComponent(markup);
 }
 
 function stopPolling() {

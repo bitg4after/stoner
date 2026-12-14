@@ -133,7 +133,7 @@ def _assets(interval: int, lang: str, writable: bool):
         css += f'\nhtml[data-palette="{palettes.slug(name)}"]{{{variables};color-scheme:{"dark" if dark else "light"}}}'
     html = (ASSETS / "dashboard.html").read_text(encoding="utf-8")
     logo = digest.LOGO.replace('aria-label="stoner" role="img"', 'aria-hidden="true"')
-    html = html.replace("@STONE@", logo).replace("@WRITE@", str(writable).lower())
+    html = html.replace("@STONE@", logo).replace("@WRITE@", str(writable).lower()).replace("@FAVICON@", digest.FAVICON)
     return {
         "/": ("text/html; charset=utf-8", html.replace("@INTERVAL@", str(interval)).replace("@LANG@", lang).encode()),
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
@@ -158,7 +158,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         # mermaid 가 그린 SVG 는 안에 <style> 을 넣어서 인라인 스타일만 허용 (img·font·connect 는 그대로 막혀
         # 스타일로 밖에 내보낼 길은 없음). 스크립트는 여전히 'self' 만
-        sources = "script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        # img-src data: 는 팔레트 색 돌 파비콘 (data: SVG) 용
+        sources = "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; "
         if viewer:
             sources = (f"script-src 'self' 'sha256-{top_web_report.SCRIPT_HASH}'; style-src 'unsafe-inline'; "
                        "frame-src 'self'; img-src data:; ")
