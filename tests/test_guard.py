@@ -298,7 +298,7 @@ def test_reports_folder_open_but_rest_of_stoner_data_guarded(monkeypatch, tmp_pa
     verdict = guard.decide("Read", {"file_path": str(guard._home() / ".aws/credentials")}, "/tmp", "s1", None)
     assert verdict and "비밀값" in verdict[1]
 
-def test_unguarded_session_asks_before_touching_stoner_data(monkeypatch, tmp_path):
+def test_unguarded_session_is_not_prompted_for_stoner_data(monkeypatch, tmp_path):
     monkeypatch.setenv("STONER_HOME", str(tmp_path / ".stoner"))
     monkeypatch.setenv("STONER_DB", str(tmp_path / ".stoner/data/stoner.db"))
     conn = store.connect()
@@ -315,7 +315,7 @@ def test_unguarded_session_asks_before_touching_stoner_data(monkeypatch, tmp_pat
         ("Bash", {"command": "stoner channel link slack ABCD-EFGH"}),
         ("Bash", {"command": "stoner guard --off all"}),
     ]:
-        assert _check("s1", tool, tool_input) == guard.ASK, (tool, tool_input)
+        assert _check("s1", tool, tool_input) is None, (tool, tool_input)  # 자기 보호 확인창은 0.2.9 에서 뺌
     for tool, tool_input in [
         ("Bash", {"command": "ls"}), ("Bash", {"command": "git status"}), ("Bash", {"command": "stoner inbox"}),
         ("Bash", {"command": "stoner send --to user:U1 x"}), ("Read", {"file_path": "/repo/packages/stoner/src/stoner/store.py"}),
@@ -834,10 +834,10 @@ def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path
         conn.execute("INSERT INTO session_guard VALUES ('marked', 'UBOB', ?)", (now,))
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
     for command in DATA_READS:
-        # uv run 은 작업 폴더의 (고쳤을 수 있는) 코드를 실행 → 확인 없이 허용하지 않음. dispatcher 는 예전처럼 그대로 둠
+        # uv run 은 작업 폴더의 (고쳤을 수 있는) 코드를 실행 → 자동 허용하지 않음 (Claude Code 평소 판정)
         dev = command.startswith("uv run")
         assert _check("disp", "Bash", {"command": command}) == (None if dev else "allow"), command
-        assert _check("work", "Bash", {"command": command}) == (guard.ASK if dev else "allow"), command
+        assert _check("work", "Bash", {"command": command}) == (None if dev else "allow"), command
         assert _check("marked", "Bash", {"command": command}) == guard.DENY, command
         assert "stoner 데이터 읽기·쓰기" in _reason("marked", "Bash", {"command": command})
     for command in RECORD_LOOKUPS:
@@ -854,13 +854,13 @@ def test_data_reading_commands_are_for_the_dispatcher_only(monkeypatch, tmp_path
         conn.execute("UPDATE session_role SET session_id = 'marked-disp'")
         conn.execute("INSERT INTO session_guard VALUES ('marked-disp', 'UBOB', ?)", (now,))
     assert [_check("marked-disp", "Bash", {"command": c}) for c in commands] == expected
-    # stoner 자기 보호는 그대로 (dispatcher 는 확인 대신 거부)
-    assert _check("marked-disp", "Bash", {"command": "stoner query 'SELECT 1' && stoner config set root /"}) == guard.DENY
+    # stoner 자기 보호 확인창은 0.2.9 에서 뺌: dispatcher 도 확인·거부 없음 (자동 허용도 아님)
+    assert _check("marked-disp", "Bash", {"command": "stoner query 'SELECT 1' && stoner config set root /"}) is None
 
 
-def test_dispatcher_still_cannot_open_stoner_files_and_is_pointed_to_the_commands(monkeypatch, tmp_path):
-    """guard 는 풀지 않음: dispatcher 가 DB·로그·설정 파일을 직접 여는 것은 그대로 거부하고, 대신 쓸 명령을 알려 줌.
-    sqlite3 CLI 는 -readonly 여도 readfile()·.shell 로 다른 파일을 읽거나 명령을 실행해서 읽기 전용 예외를 두지 않음."""
+def test_dispatcher_opening_stoner_files_is_no_longer_denied(monkeypatch, tmp_path):
+    """stoner 자기 보호 확인창·거부는 0.2.9 에서 뺌: dispatcher 가 DB·로그·설정 파일을 직접 열어도 hook 은 답하지 않음
+    (Claude Code 평소 권한 판정). 자동 허용도 하지 않음."""
     monkeypatch.setenv("STONER_HOME", str(tmp_path / ".stoner"))
     monkeypatch.setenv("STONER_DB", str(tmp_path / ".stoner/data/stoner.db"))
     conn = store.connect()
@@ -870,27 +870,16 @@ def test_dispatcher_still_cannot_open_stoner_files_and_is_pointed_to_the_command
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', ?)", (now,))
     db, data = store.db_path(), store.data_dir()
     direct = [("Bash", {"command": f'sqlite3 -readonly {db} "SELECT * FROM message"'}),
-              ("Bash", {"command": f"sqlite3 -readonly {db} \"SELECT readfile('/etc/hosts')\""}),
               ("Bash", {"command": f"tail -n 50 {data}/listen.log"}),
-              ("Bash", {"command": f"grep 실패 {data}/listen.log | tail -5"}),
-              ("Read", {"file_path": f"{data}/listen.log"}),
               ("Read", {"file_path": str(db)}),
               ("Grep", {"pattern": "tx", "path": str(data)}),
-              ("Bash", {"command": f"echo x >> {data}/listen.log"}),
-              ("Write", {"file_path": f"{data}/listen.log", "content": "x"})]
+              ("Write", {"file_path": f"{data}/listen.log", "content": "x"}),
+              ("Bash", {"command": "stoner config set root /"})]
     for marked in (False, True):
         for tool, tool_input in direct:
-            assert _check("disp", tool, tool_input) == guard.DENY, (marked, tool, tool_input)
-            reason = _reason("disp", tool, tool_input)
-            assert "MCP" in reason and "stoner query --tables" in reason
-            assert "stoner log --msg" in reason and "stoner query" in reason and "stoner net status" in reason, reason
+            assert _check("disp", tool, tool_input) is None, (marked, tool, tool_input)
         with conn:
             conn.execute("INSERT OR IGNORE INTO session_guard VALUES ('disp', 'UBOB', ?)", (now,))
-    # 데이터가 아닌 거부(설정 변경)에는 조회 안내를 붙이지 않음
-    assert "stoner query" not in _reason("disp", "Bash", {"command": "stoner config set root /"}).split("stoner search")[-1]
-    monkeypatch.setenv("STONER_LANG", "en")
-    reason = _reason("disp", "Read", {"file_path": str(db)})
-    assert "stoner query" in reason and not any("가" <= ch <= "힣" for ch in reason)
 
 
 def test_decide_and_self_protect_take_the_dispatcher_flag():
@@ -1207,9 +1196,9 @@ def test_self_protect_ignores_stoner_words_in_comments_and_written_text(monkeypa
         assert guard.self_protect("Bash", {"command": command}, "/private/tmp"), command
 
 
-def test_check_in_time_asks_when_the_check_runs_long(monkeypatch):
-    """#156 재리뷰: 판정 전체 감시 시계 — 어디서 느려지든(realpath·shlex…) WATCHDOG_SECONDS 를 넘으면 확인.
-    hook timeout(5초)에 걸리면 Claude Code 가 막지 않고 실행하므로."""
+def test_check_in_time_gives_no_answer_when_the_check_runs_long(monkeypatch):
+    """판정 전체 감시 시계 — 어디서 느려지든(realpath·shlex…) WATCHDOG_SECONDS 를 넘으면 무응답으로 끝냄
+    (hook timeout 전에. 예전에는 확인을 띄웠으나 stoner 가드 확인창은 0.2.9 에서 뺌)."""
     import signal
     assert guard.WATCHDOG_SECONDS < 4
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
@@ -1218,7 +1207,7 @@ def test_check_in_time_asks_when_the_check_runs_long(monkeypatch):
     started = time.monotonic()
     out = guard.check_in_time(payload)
     assert time.monotonic() - started < 2
-    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert out is None
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)  # 시계는 끄고 나옴
     monkeypatch.setattr(guard, "check", lambda p: None)
     assert guard.check_in_time(payload) is None
@@ -1227,7 +1216,7 @@ def test_check_in_time_asks_when_the_check_runs_long(monkeypatch):
 
 def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
     """#157 리뷰: 감시 시계는 이미 걸린 타이머(남은 시간·반복 주기)를 되살리고, 마감 신호는 `except Exception` 에 흡수되지
-    않음 (grant 조회 등의 예외 처리 안에서 걸려도 확인)."""
+    않음 (grant 조회 등의 예외 처리 안에서 걸려도 마감에 끝남)."""
     import signal
     assert not issubclass(guard._Overtime, Exception)
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}}
@@ -1254,7 +1243,7 @@ def test_check_in_time_keeps_callers_timer_and_cannot_be_swallowed(monkeypatch):
     started = time.monotonic()
     out = guard.check_in_time(payload)
     assert time.monotonic() - started < 2
-    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert out is None
     assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 

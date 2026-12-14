@@ -87,5 +87,5 @@ def test_hook_allows_substitution_reads_in_a_stoner_worktree(home):  # noqa: F81
 
     assert out("out=$(git merge-tree --write-tree origin/main HEAD)") == "allow"
     assert out("P=$(lsof -t -i :8080)") == "allow"
-    assert out(f"x=$(cat {store.db_path()})") == guard.ASK  # stoner DB 는 계속 확인 (데이터 보호)
+    assert out(f"x=$(cat {store.db_path()})") is None  # stoner DB 는 자동 허용 안 함 (확인창은 0.2.9 에서 뺌)
     assert out("c=$(echo ls); $c") != "allow"

@@ -2260,11 +2260,13 @@ def test_remote_approval_session_expires_and_is_off_at_zero(env):
 
 # ---------- stoner guard(PreToolUse ask)가 띄운 확인 창 ----------
 
-GUARD_ASK = "grep -rn 'launchctl setenv' docs"  # legacy 판정이 stoner 설정 보호로 확인을 냄
+GUARD_ASK = "scp notes.txt host:notes.txt"  # 다른 사람의 요청을 받은 세션(표시)에서 guard 가 확인을 냄 (자기 보호 확인창은 0.2.9 에서 뺌)
 
 
 def guard_ask(session_id="s1", command=GUARD_ASK, tool_use_id="toolu_g1"):
     from stoner import guard
+    with store.connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO session_guard VALUES (?, 'UBOB', 1.0)", (session_id,))
     out = guard.check({"session_id": session_id, "hook_event_name": "PreToolUse", "tool_name": "Bash",
                        "tool_input": {"command": command}, "cwd": "/tmp", "tool_use_id": tool_use_id})
     return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
