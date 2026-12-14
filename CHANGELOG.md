@@ -17,12 +17,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- `stoner top --web`: typing an answer under "Needs your answer" no longer loses focus every refresh (about 5 seconds). The panel stays in place while the rest of the detail is redrawn, so the caret and Korean input composition are kept. On narrow screens the row holding the detail is no longer pulled out either.
 - Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
 - The guard no longer mistakes text for a command in two cases: a heredoc inside `$(…)` whose body has an apostrophe or an unpaired quote or parenthesis (`git commit -m "$(cat <<'EOF' … isn't … EOF)"`), and the description of `stoner bug`. Commands that really run, including ones after the heredoc or in an unquoted heredoc's `$(…)`, are still checked. (#237)
-
-### Fixed
-
-- `stoner top --web`: typing an answer under "Needs your answer" no longer loses focus every refresh (about 5 seconds). The panel stays in place while the rest of the detail is redrawn, so the caret and Korean input composition are kept. On narrow screens the row holding the detail is no longer pulled out either.
 
 ## [0.2.8] - 2026-12-13
 
