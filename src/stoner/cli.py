@@ -39,6 +39,13 @@ _EN = {
     "지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청":
         "ask to skip the guard check for this command in the current folder once within 10 minutes",
     "확인이 뜬 명령 그대로": "the exact command that was checked",
+    "내가 만든 일회 승인 요청 관리": "manage one-time approval requests you made",
+    "일회 승인 요청을 거둠 (카드가 열려 있거나 승인 뒤 실행 전일 때, 요청한 세션만)":
+        "withdraw a one-time approval request (while its card is open or approved but not run yet; requester only)",
+    "요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')": "request ID (the 'one-time approval request #<ID>' in the refusal)",
+    "요청한 세션 ID (기본: 지금 세션)": "requesting session ID (default: this session)",
+    "일회 승인 요청 #{id} 취소함 (listen 이 카드를 무효로 고치고 실행하지 않음)":
+        "one-time approval request #{id} canceled (listen voids its card and does not run it)",
     "일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀":
         "one-time exception request #{id}: if the user approves it in the approval conversation within 10 minutes, "
         "the guard check for this command is skipped once",
@@ -86,6 +93,16 @@ _EN = {
     "--json 은 --explain 과 함께만": "--json works only with --explain",
     "--reassign 은 --kind handoff 에만": "--reassign works only with --kind handoff",
     "--supersedes 는 --kind handoff 에만": "--supersedes works only with --kind handoff",
+    "--follow-up 은 --kind handoff 에만": "--follow-up works only with --kind handoff",
+    "--follow-up 은 이미 할 일을 맡은 session:<id> 에만 (--to new 와 같이 못 씀)":
+        "--follow-up works only with a session:<id> that already holds the task (not with --to new)",
+    "받는 세션이 이미 맡은 할 일 번호: 이 handoff 를 새 할 일이 아니라 그 할 일의 후속 지시(멈춤·안내·추가 지시)로 붙임 — 새 할 일 "
+    "줄·배정·lease 없음, 받는 화면에 '할 일 #N 의 후속 지시'. handoff 만, 지금 dispatcher 세션에서 session:<id> 하나에만. 없으면 "
+    "dispatcher handoff 는 새 할 일":
+        "task number the receiving session already holds: attach this handoff to that task as a follow-up (stop, a "
+        "pointer, more detail) instead of a new task. No task row, assignment or lease of its own; the receiver sees "
+        "'follow-up for task #N'. Handoff only, from the current dispatcher session, to one session:<id>. Without it "
+        "a dispatcher handoff is a new task",
     "--supersedes 는 작업 폴더 밖 기동(일회 승인 카드)과 함께 쓸 수 없음 — 승인 카드를 만들지 않음. 작업 폴더 안에서 띄우거나 "
     "--supersedes 없이 보낸 뒤 옛 할 일을 따로 닫을 것":
         "--supersedes cannot be combined with a launch outside the work root (one-time approval card); no card was made. "
@@ -313,7 +330,17 @@ _EN = {
     "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
     "report 에 AI 요약 문단 추가": "add an AI summary paragraph to the report",
-    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증":
+        "daily/weekly report (reads the DB only; run sync first for fresh state) · receipt: work receipt",
+    "receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)": "receipt: first day YYYY-MM-DD (default 30 days back from the last day)",
+    "receipt: 마지막 날 YYYY-MM-DD (기본 오늘)": "receipt: last day YYYY-MM-DD (default today)",
+    "receipt: 기간 일수 (--to 대신)": "receipt: number of days (instead of --to)",
+    "receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)": "receipt takes no --slack, --date or --prev (use --from, --to, --days)",
+    "--from·--to·--days 는 receipt 에서만 씀": "--from, --to and --days are for receipt only",
+    "receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)":
+        "receipt: show frequent short prompts (off by default; secret- and name-like text is filtered, but this prints prompt text)",
+    "receipt: OS 사용자명 표시 (기본 꺼짐)": "receipt: show the OS username (off by default)",
+    "--short-prompts·--show-user 는 receipt 에서만 씀": "--short-prompts and --show-user are for receipt only",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
     "소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)":
@@ -764,6 +791,22 @@ def cmd_exception(args: argparse.Namespace) -> None:
     print(t("일회 예외 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 이 명령의 guard 확인을 한 번 건너뜀", id=rid))
 
 
+def cmd_request(args: argparse.Namespace) -> None:
+    """일회 승인 요청을 요청한 세션이 거둠 (카드가 열려 있거나 승인됐지만 아직 실행 전일 때)."""
+    session = _current_session(args.session)
+    if not session:
+        raise SystemExit(t("세션을 알 수 없음 → --session"))
+    from stoner import oprequest
+    conn = store.connect()
+    try:
+        oprequest.cancel(conn, args.request_id, session, time.time())
+    except ValueError as e:
+        raise SystemExit(str(e))
+    finally:
+        conn.close()
+    print(t("일회 승인 요청 #{id} 취소함 (listen 이 카드를 무효로 고치고 실행하지 않음)", id=args.request_id.lstrip("#")))
+
+
 def _tag_new_notice(conn, spec: str | None) -> None:
     if spec:  # 새로 만든 태그 한 줄 알림 (dispatcher 가 사용자 응답에 붙임)
         from stoner import tags
@@ -790,9 +833,13 @@ def cmd_send(args: argparse.Namespace) -> None:
         raise failed(t("--reassign 은 --kind handoff 에만"))
     if args.supersedes and (args.kind != "handoff" or args.reply):
         raise failed(t("--supersedes 는 --kind handoff 에만"))
+    if args.follow_up is not None and (args.kind != "handoff" or args.reply):
+        raise failed(t("--follow-up 은 --kind handoff 에만"))
+    if args.follow_up is not None and args.to.partition(":")[0] == "new":
+        raise failed(t("--follow-up 은 이미 할 일을 맡은 session:<id> 에만 (--to new 와 같이 못 씀)"))
     conn = store.connect()
     sender = args.sender or _current_session(None) or "user"
-    changes_owner = args.reassign or args.supersedes
+    changes_owner = args.reassign or args.supersedes or args.follow_up is not None
     lineage = mailbox._ancestors(os.getpid()) if changes_owner else None
     verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not changes_owner)
     if not verified and args.kind in mailbox.ASSIGNMENT_KINDS and not args.reply:
@@ -871,7 +918,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                                   now=time.time(), subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                   reply_to=args.reply, priority=args.priority, attach=r.attach, tags=args.tag,
                                   tag_new=args.tag_new, sender_verified=verified, reassign=args.reassign,
-                                  supersedes=args.supersedes, lineage=lineage, choices=choices)
+                                  supersedes=args.supersedes, lineage=lineage, choices=choices,
+                                  follow_up=args.follow_up)
             from stoner import remote
             attached = remote.attach_asks(conn, msg_id, args.ask, r.to_type)
             if plan:
@@ -1167,6 +1215,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
                "remote_safe_mcp": "보호 중인 세션에서 외부로 내보내기 확인 없이 쓸 MCP 도구 (쉼표로, 이름 전체 일치)",
                "remote_via_dispatcher": "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)",
+               "remote_dispatcher_danger_detail": "위험 작업 권한 확인을 dispatcher 에 넘길 때 비밀값을 가린 전문·요약(종류·대상·force·작업 폴더)을 붙임 (기본 on, 채널 글은 늘 가림)",
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
@@ -1715,8 +1764,8 @@ def _main() -> None:
     sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
     sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
     sched.add_argument("--summarize", action="store_true", help=t("report 에 AI 요약 문단 추가"))
-    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
-    rep.add_argument("kind", choices=["daily", "weekly"])
+    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증"))
+    rep.add_argument("kind", choices=["daily", "weekly", "receipt"])
     rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     rep.add_argument("--prev", action="store_true", help=t("직전 기간 (어제·지난주)"))
     rep.add_argument("--format", choices=["text", "md", "html", "json", "slack"], default="text")
@@ -1728,6 +1777,12 @@ def _main() -> None:
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
                      help=t("AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)"))
+    rep.add_argument("--from", dest="from_", help=t("receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)"))
+    rep.add_argument("--to", help=t("receipt: 마지막 날 YYYY-MM-DD (기본 오늘)"))
+    rep.add_argument("--days", type=int, help=t("receipt: 기간 일수 (--to 대신)"))
+    rep.add_argument("--short-prompts", action="store_true",
+                     help=t("receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)"))
+    rep.add_argument("--show-user", action="store_true", help=t("receipt: OS 사용자명 표시 (기본 꺼짐)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
@@ -1749,6 +1804,11 @@ def _main() -> None:
     exr = exc_sub.add_parser("request", help=t("지금 폴더에서 이 명령의 guard 확인을 10분 안에 한 번 건너뛰게 해 달라고 요청"))
     exr.add_argument("guarded_command", help=t("확인이 뜬 명령 그대로"))
     exr.add_argument("--session", help=t("요청하는 세션 ID (기본: 지금 세션)"))
+    rq = sub.add_parser("request", help=t("내가 만든 일회 승인 요청 관리"))
+    rq_sub = rq.add_subparsers(dest="request_action", required=True)
+    rqc = rq_sub.add_parser("cancel", help=t("일회 승인 요청을 거둠 (카드가 열려 있거나 승인 뒤 실행 전일 때, 요청한 세션만)"))
+    rqc.add_argument("request_id", help=t("요청 ID (거부 문구 끝의 '일회 승인 요청 #<ID>')"))
+    rqc.add_argument("--session", help=t("요청한 세션 ID (기본: 지금 세션)"))
     hl = sub.add_parser("health", help=t("handoff·승인·실행·깨우기 건강 지표 (지역 달력 한 주, DB 만 읽음)"))
     hl.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     hl.add_argument("--prev", action="store_true", help=t("지난주"))
@@ -1785,6 +1845,10 @@ def _main() -> None:
                       help=t("이 handoff 가 대체하는 옛 할 일 번호 (handoff 만, 지금 dispatcher 세션에서만, 여러 번). 옛 할 일은 "
                              "'대체됨'(declined)으로 닫히고 배정이 끝나 assignment_failover 가 다시 띄우지 않음. 같은 사용자 "
                              "원문을 다른 세션에 넘겨 이어 맡길 때는 --reassign"))
+    send.add_argument("--follow-up", type=int, metavar="TASK",
+                      help=t("받는 세션이 이미 맡은 할 일 번호: 이 handoff 를 새 할 일이 아니라 그 할 일의 후속 지시(멈춤·안내·추가 "
+                             "지시)로 붙임 — 새 할 일 줄·배정·lease 없음, 받는 화면에 '할 일 #N 의 후속 지시'. handoff 만, 지금 "
+                             "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
@@ -2047,9 +2111,21 @@ def _main() -> None:
                                             args.summarize)
         else:
             install.uninstall_schedule() if args.uninstall else install.install_schedule(args.interval, args.dry_run)
+    elif args.command == "report" and args.kind == "receipt":
+        from datetime import date
+        from stoner import receipt
+        if args.slack or args.date or args.prev:
+            raise SystemExit(t("receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)"))
+        receipt.run(date.fromisoformat(args.from_) if args.from_ else None,
+                    date.fromisoformat(args.to) if args.to else None, args.days, args.format, args.out,
+                    args.summarize, args.open_, short_prompts=args.short_prompts, show_user=args.show_user)
     elif args.command == "report":
         from datetime import date
         from stoner import digest
+        if args.from_ or args.to or args.days:
+            raise SystemExit(t("--from·--to·--days 는 receipt 에서만 씀"))
+        if args.short_prompts or args.show_user:
+            raise SystemExit(t("--short-prompts·--show-user 는 receipt 에서만 씀"))
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
     elif args.command == "approval":
@@ -2064,6 +2140,8 @@ def _main() -> None:
         cmd_scope(args)
     elif args.command == "exception":
         cmd_exception(args)
+    elif args.command == "request":
+        cmd_request(args)
     elif args.command == "health":
         from datetime import date
         from stoner import health

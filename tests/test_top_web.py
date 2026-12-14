@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -597,10 +597,10 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     started, release = threading.Event(), threading.Event()
     build = top_web_report._build
 
-    def blocked_build(summarize):
+    def blocked_build(summarize, day=None):
         started.set()
         assert release.wait(3)
-        return build(summarize)
+        return build(summarize, day)
 
     monkeypatch.setattr(top_web_report, "_build", blocked_build)
     path = "/api/report/weekly"
@@ -653,12 +653,125 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     assert b'event.source === frame.contentWindow && event.data === "stoner:home"' in viewer
 
 
+def _write_transcript(home: Path, rows):
+    path = home / ".claude/projects/-w/receipt.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({
+        "sessionId": "rc", "type": "user", "cwd": "/w", "message": {"content": text},
+        "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }, ensure_ascii=False, separators=(",", ":")) + "\n" for text, ts in rows))
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True, ids=["default", "write"])
+def test_receipt_card_publishes_in_background_and_keeps_history(browser_api, seeded):
+    from stoner import top_web_report
+
+    now = time.time()
+    _write_transcript(Path(os.environ["HOME"]), [("응", now - 3600 - i * 7) for i in range(6)]
+                      + [("PRIVATE_PROMPT_TEXT 길게 쓴 지시", now - 7200), ("hunter2!", now - 7300)]
+                      + [("hunter2!", now - 7400 - i * 7) for i in range(6)])
+    path = "/api/report/receipt"
+
+    def post(payload, **kwargs):
+        status, _, body = browser_api(path + "/publish", method="POST", payload=payload, **kwargs)
+        return status, json.loads(body)
+
+    def wait():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            summary = json.loads(browser_api(path)[2])
+            if summary["job"]["state"] != "generating":
+                return summary
+            time.sleep(0.02)
+        raise AssertionError(summary)
+
+    recent = {"summarize": False, "shortPrompts": False}
+    assert post(recent, same_origin=True, token=False)[0] == 401
+    assert post(recent, Origin="https://example.invalid")[0] == 403
+    assert post(recent, same_origin=True, Host="example.invalid")[0] == 403
+    for bad in ({"summarize": False}, {**recent, "extra": 1}, {**recent, "summarize": "yes"},
+                {**recent, "from": "2026-11-01"}, {**recent, "from": "11/01/2026", "to": "2026-11-02"}):
+        assert post(bad, same_origin=True) == (400, {"error": "invalid"}), bad
+    assert post({**recent, "from": "2026-11-05", "to": "2026-11-01"}, same_origin=True) == (400, {"error": "receiptPeriod"})
+    assert post({**recent, "from": "2025-01-01", "to": "2026-11-01"}, same_origin=True) == (400, {"error": "receiptPeriod"})
+    assert json.loads(browser_api(path)[2]) == {"job": None, "reports": []}
+
+    assert post(recent, same_origin=True) == (200, {"state": "generating"})
+    summary = wait()
+    assert summary["job"]["state"] == "published", summary
+    first = summary["reports"][0]
+    assert first["id"] == summary["job"]["id"] and first["end"] == datetime.now().date().isoformat()
+    doc = path + f"/{first['id']}.html"
+    assert browser_api(doc, token=False)[0] == 401
+    code, headers, body = browser_api(doc)
+    assert code == 200 and headers["Content-Type"].startswith("text/plain")
+    assert b"<!doctype html>" in body and b"<script" not in body and b"Content-Security-Policy" in body
+    # 기본은 프롬프트 원문·OS 사용자명 없음
+    assert b"PRIVATE_PROMPT_TEXT" not in body and b">\xec\x9d\x91<" not in body and b"hunter2" not in body
+    assert "손님".encode() not in body and b"Customer" not in body
+
+    assert post({"summarize": False, "shortPrompts": True}, same_origin=True)[0] == 200
+    summary = wait()
+    shown = browser_api(path + f"/{summary['job']['id']}.html")[2]
+    assert ">응<".encode() in shown and b"hunter2" not in shown and b"PRIVATE_PROMPT_TEXT" not in shown
+    assert len(summary["reports"]) == 2
+
+    custom = {**recent, "from": "2026-11-01", "to": "2026-11-10"}
+    assert post(custom, same_origin=True)[0] == 200
+    summary = wait()
+    assert summary["job"]["state"] == "published"
+    assert {"start": "2026-11-01", "end": "2026-11-10"}.items() <= summary["reports"][-1].items()
+    reopened = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
+    assert reopened.status() is None and reopened.history() == summary["reports"]
+    code, headers, _ = browser_api(f"/reports/{first['id']}", token=False)
+    assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    _, _, viewer = browser_api("/weekly-viewer.js")
+    assert b'id.startsWith("receipt-")' in viewer
+    # 주간 리포트 이력과 섞이지 않음
+    assert json.loads(browser_api("/api/report/weekly")[2])["reports"] == []
+
+
+def test_receipt_card_summary_needs_an_approved_command(seeded, monkeypatch):
+    from stoner import top_web_report
+
+    conn, _ = seeded
+    monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    store.init_approvals(conn)
+    with conn:
+        store.set_setting(conn, "summarizer", "fake-summary")
+    with pytest.raises(top_web_report.Rejected) as exc:
+        top_web_report._build_receipt(None, None, True, False)
+    assert exc.value.code == "reportSummaryUnapproved"
+
+
 def test_default_web_with_report_publishing_still_rejects_database_writes(browser_api, seeded):
     _, task_id = seeded
     for path in (f"/api/tasks/{task_id}/state", f"/api/tasks/{task_id}", "/api/memos", "/api/messages", "/api/settings"):
         status, _, raw = browser_api(path, method="POST", payload={}, same_origin=True)
         assert status == 405
         assert json.loads(raw) == {"error": "readonly"}
+
+
+def test_weekly_report_picks_the_week_of_a_chosen_day(seeded, tmp_path):
+    from datetime import date, timedelta
+
+    from stoner import top_web_report
+
+    reports = top_web_report.WeeklyReport(tmp_path)
+    today = date.today()
+    last = today - timedelta(days=7)
+    assert reports._options({"summarize": False}) == (False, None)
+    assert reports._options({"summarize": False, "week": last.isoformat()}) == (False, last)
+    for far in (today + timedelta(days=1), today - timedelta(days=400)):
+        with pytest.raises(top_web_report.Rejected) as exc:
+            reports._options({"summarize": False, "week": far.isoformat()})
+        assert exc.value.code == "weeklyPeriod"
+    for bad in ({"summarize": False, "week": "2026/12/01"}, {"summarize": False, "week": 1},
+                {"summarize": False, "extra": 1}):
+        with pytest.raises(ValueError):
+            reports._options(bad)
+    week, document, _ = reports._build(False, last)
+    assert week == (last - timedelta(days=last.weekday())).isoformat() and "<!doctype html>" in document
 
 
 def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
