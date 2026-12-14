@@ -14,6 +14,7 @@
 
 - listen plist 는 있는데 launchd 에 안 올라와 있을 때(`launchctl bootout` 뒤, 중간에 멈춘 `stoner update` 뒤) `stoner listen --restart` 가 `Could not find service` 로 실패하지 않고 다시 등록합니다. 데이터 폴더를 옮길 때 launchd 작업을 다시 올리는 단계도 `stoner update` 와 같은 EIO 재시도를 씁니다. (#216)
 - Slack relay 사람 간 메시지(`stoner send --to user:…`)의 상태가 보입니다 (#258). [보내기] 를 누르면 미리보기 글만 바뀌고(나에게만 보이는 '보내는 중' 글을 따로 안 보냄), raw 주소 대신 받는 사람 이름·Slack ID 로 표시합니다. 그 뒤 미리보기는 '보냄 — 받는 사람이 [승인] 해야 그 사람 dispatcher 로 감', 마지막 시도까지 실패하면 '못 보냄', [보내기] 없이 메시지가 만료되면 '안 보냄 (만료)' 로 바뀌고 상태가 `confirm` 대신 `expired` 가 됩니다. `stoner log --msg` 가 상태마다 뜻을 적고, 이름으로 못 찾으면 `/stoner-link` 연결 확인이나 Slack ID 로 보내라고 안내합니다.
+- Slack relay: 사람 간 메시지가 거절·차단되거나 24시간 안에 승인되지 않았을 때 보낸 사람 알림이 더는 '전달되지 않음' 이라고 하지 않습니다. 본문은 보낼 때 이미 받는 사람 Slack DM 에 올라가므로, '그 사람이 자기 dispatcher 로 넘기지 않음, 본문은 그 사람 DM 에 있었음' 으로 알립니다. 받는 사람이 승인하면 보낸 사람에게 '승인함 → 그 사람 dispatcher 로 전달됨' 을 알립니다. relay 서버를 다시 배포해야 적용됩니다. (#286)
 
 ## [0.2.9] - 2026-12-15
 

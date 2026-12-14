@@ -718,6 +718,7 @@ class Relay:
             m = Inbound(channel="slack", **item)
             self.enqueue(rid, m, m.home_ref or channel)
             done = f"✅ 승인함 → 내 dispatcher 로 전달 ({name})"
+            self._tell_sender(sender, rid, item.get("text") or "", approved=True)
         else:
             if choice == "b":
                 self.peer(rid, {"deny_add": [sender], "allow_remove": [sender]})
@@ -729,12 +730,20 @@ class Relay:
             except ChannelError as e:
                 log(f"slack update failed: {e}")
 
-    def _tell_sender(self, sender: str, rid: str, text: str) -> None:
-        """거절·차단·만료를 구분하지 않고 '전달되지 않음' 만 알림 (차단 여부를 드러내지 않음)."""
+    def _tell_sender(self, sender: str, rid: str, text: str, approved: bool = False) -> None:
+        """받는 사람이 [승인] 하면 '그 사람 dispatcher 로 전달', 아니면 거절·차단·만료를 구분하지 않고 '넘기지 않음' 만 알림
+        (차단 여부를 드러내지 않음). 본문은 보낼 때 이미 받는 사람 Slack DM 에 올라가므로 '전달되지 않음' 이라고 하지 않음
+        (#286: 상대는 메시지를 읽었는데 3일 뒤 '전달되지 않음' 경고가 와 잘못 알림)."""
         first = " ".join(text.split())[:80]
+        name = self.slack.user_name(rid)
+        if approved:
+            head = f"📬 {name} 이 승인함 → 그 사람 dispatcher 로 전달됨"
+        else:
+            head = (f"📭 {name} 이 이 메시지를 자기 dispatcher 로 넘기지 않음 "
+                    f"(거절 또는 {int(self.item_ttl // 3600)}시간 안에 승인 없음). "
+                    f"본문은 그 사람 Slack DM 에 올라가 있었음 — 읽었는지는 알 수 없음")
         try:
-            self.slack.post(self._dm(sender), f"📭 {self.slack.user_name(rid)} 에게 보낸 메시지가 전달되지 않음 "
-                                              f"(거절 또는 {int(self.item_ttl // 3600)}시간 무응답)\n> {first}", None)
+            self.slack.post(self._dm(sender), f"{head}\n> {first}", None)
         except (ChannelError, RelayError) as e:
             log(f"sender notice failed: {e}")
 
