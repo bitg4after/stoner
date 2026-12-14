@@ -126,3 +126,82 @@ def test_plain_push_is_no_and_gh_api_delete_target():
 def test_branch_names_and_paths_stay_readable():
     assert db.scrub("cd /Users/me/stoner-wt-danger-redacted && git push origin feat/danger-ask-dispatcher") == \
         "cd /Users/me/stoner-wt-danger-redacted && git push origin feat/danger-ask-dispatcher"
+
+
+# 재리뷰(d4fcf92f) probe: 짧은 비번 인자·주석·heredoc·MCP 입력 — 가리고 탐지해야 함
+SHORT = ("Tr0ub4dor", "correcthorse", "hunter2xyz")
+RECHECK = {
+    "mysql_p_space": "mysql -uroot -p Tr0ub4dor -e 'drop database x'",
+    "sqlcmd_P": "sqlcmd -S h -U sa -P Tr0ub4dor -Q 'DROP DATABASE x'",
+    "zip_P": "zip -P Tr0ub4dor a.zip f && rm -rf f",
+    "unzip_P": "unzip -P correcthorse a.zip && rm a.zip",
+    "openssl_k": "openssl enc -k Tr0ub4dor -in a",
+    "redis_a": "redis-cli -a Tr0ub4dor FLUSHALL",
+    "smb_U": "smbclient //h/s -U admin%Tr0ub4dor -c 'del x'",
+    "sudo_S": "echo Tr0ub4dor | sudo -S rm -rf /x",
+    "rsync_pwfile": "echo Tr0ub4dor > /tmp/p && rsync --password-file=/tmp/p --delete a/ h::m",
+    "ldap_w": "ldapdelete -x -D cn=admin -w Tr0ub4dor cn=x",
+    "comment": "rm -rf /x # password is Tr0ub4dor",
+    "comment_ko": "rm -rf /x # 비번 Tr0ub4dor",
+    "comment_short": "git push origin main -f # pw: correcthorse",
+    "heredoc_pw": "cat <<EOF | kubectl apply -f -\nstringData:\n  pw: Tr0ub4dor\nEOF",
+    "ini_pass": "printf '[c]\\npass = hunter2xyz\\n' > ~/.my.cnf",
+    "stdin_herestring": "docker login -u me --password-stdin <<< hunter2xyz",
+    "keyring": "keyring set svc user <<< Tr0ub4dor; rm -rf /x",
+    "gh_secret_b": "gh secret set API -b correcthorse",
+    "gh_secret_body": "gh secret set API --body correcthorse",
+    "security_w": "security add-generic-password -a me -s svc -w correcthorse",
+    "printf_v": "printf -v PW '%s' correcthorse; mysql -p\"$PW\"",
+}
+MCP_RECHECK = {
+    "pw": '{"pw": "hunter2xyz"}',
+    "creds": '{"user": "u", "creds": "hunter2xyz"}',
+    "text_ko": '{"text": "내 비번은 hunter2xyz 야"}',
+    "text_ko2": '{"text": "비밀번호: Tr0ub4dor"}',
+    "text_en": '{"text": "my password is Tr0ub4dor"}',
+    "args": '{"args": ["--password", "hunter2xyz"]}',
+    "name_value": '{"value": "Tr0ub4dor", "name": "DB_PASSWORD"}',
+    "name_value2": '{"name": "DB_PASSWORD", "value": "Tr0ub4dor"}',
+}
+
+
+@pytest.mark.parametrize("name", sorted(RECHECK))
+def test_recheck_bash_secrets_masked_and_flagged(name):
+    out = "\n".join(db.lines({"command": RECHECK[name], "tool_name": "Bash"}, ["push·merge"], None))
+    assert [s for s in SHORT if s in out] == [] and "⚠ 비밀값 포함 의심" in out
+
+
+@pytest.mark.parametrize("name", sorted(MCP_RECHECK))
+def test_recheck_mcp_secrets_masked_and_flagged(name):
+    out = "\n".join(db.lines({"command": None, "tool_name": "mcp__x__post", "summary": MCP_RECHECK[name]}, ["외부"], None))
+    assert [s for s in SHORT if s in out] == [] and "⚠ 비밀값 포함 의심" in out
+
+
+def test_value_options_do_not_hide_ordinary_commands():
+    assert db.scrub("git checkout -b feat/x && git commit -a -m wip") == "git checkout -b feat/x && git commit -a -m wip"
+    assert db.scrub("curl https://x/y#frag") == "curl https://x/y#frag"
+
+
+@pytest.mark.parametrize("command", [
+    "/bin/bash -c 'git push origin main'", "/bin/zsh -c 'git push origin main'", "/bin/sh -c 'git push origin :main'",
+    "cat x | sh", "source x.sh", ". ./x.sh", "python3 -c 'import os'", "git x", "bash x.sh",
+    "gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc", "alias gp='git push'; gp",
+])
+def test_recheck_opaque_forms_are_unknown(command):
+    assert db.facts(command)["force"] is None
+
+
+@pytest.mark.parametrize("command", [
+    "timeout 60 git push --force origin main", "gh api -X PATCH repos/o/r/git/refs/heads/main -F force=true",
+])
+def test_recheck_force_yes(command):
+    assert db.facts(command)["force"] is True
+
+
+@pytest.mark.parametrize("ch", ["​", " ", "　", "͏", "ㅤ", "⠀", "️", "\U000e0100",
+                                "឴", " ", "\U000f0000", "͸"])
+def test_hidden_chars_escaped_in_target_and_cwd(ch):
+    out = db.lines({"command": f"cd /x{ch}y && git push origin ma{ch}in", "tool_name": "Bash"}, ["push·merge"], f"/s{ch}")
+    assert not any(ch in line for line in out) and "숨은 문자" in "\n".join(out)
+    session = db.lines({"command": "git push origin main", "tool_name": "Bash"}, ["push·merge"], f"/s{ch}t")
+    assert not any(ch in line for line in session)

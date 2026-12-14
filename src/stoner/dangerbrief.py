@@ -42,7 +42,7 @@ _EN = {
     "위험 분류 비밀값": "secret risk class", "도구 입력의 키 이름": "key names in tool input",
     "변수 할당값": "variable assignment", "비밀값 이름 다음 낱말": "word after a secret name",
     "인증 헤더": "auth header", "알려진 토큰 모양": "known token shape", "주소 속 계정": "credentials in URL",
-    "개인 키": "private key", "비밀번호를 인자로 받는 명령": "command taking a password argument", "긴 토큰": "long token", "알려진 비밀값 모양": "known secret shape",
+    "개인 키": "private key", "비밀값 파일": "secret file", "숫자·글자가 섞인 낱말": "word mixing digits and letters", "비밀번호를 인자로 받는 명령": "command taking a password argument", "긴 토큰": "long token", "알려진 비밀값 모양": "known secret shape",
     "가린 뒤에도 비밀값 모양이 남음": "secret-like text remains after masking",
     "… (뒤 {n}자 생략)": "… ({n} more chars omitted)",
 }
@@ -56,8 +56,24 @@ HIDE = "[가림]"
 # ---------- 가림 ----------
 _CONT = re.compile(r"\\\r?\n[ \t]*")
 _VALUE = r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|)]+)"
-_SECRET_WORD = (r"(?:secret|passw\w*|pass|pwd|token|auth\w*|api[_-]?key|access[_-]?key|private[_-]?key|credential\w*|"
-                r"cookie|session|key)")
+_SECRET_WORD = (r"(?:secret|passw\w*|pass|pwd|pw|token|auth\w*|api[_-]?key|access[_-]?key|private[_-]?key|credential\w*|"
+                r"creds?|cookie|session|key|비번|비밀번호|암호)")
+# 비밀값 이름과 값 사이: 빈칸·= · : · JSON 목록의 ", " · 'is'·'은/는' 같은 이음말
+_SEP = r"[\"']?(?:\s*[=:]\s*|\s*,\s*|\s+)[\"']?(?:(?:is|was|=|은|는|이|가)\s+)?"
+# 값을 다음 낱말로 받는 비밀번호 옵션 (명령별). 붙여 쓴 꼴(-pXXX)은 attached 에 든 옵션만
+_PW_OPTS = [
+    (r"mysql\w*|mariadb\w*|mysqldump", ("-p",), ("-p",)),
+    (r"sqlcmd|bcp|osql", ("-P",), ("-P",)),
+    (r"zip|unzip|zipcloak", ("-P", "--password"), ()),
+    (r"7z|7za|7zz", (), ("-p",)),
+    (r"openssl", ("-k", "-pass", "-passin", "-passout"), ()),
+    (r"redis-cli|keydb-cli", ("-a", "--pass"), ()),
+    (r"ldap\w+", ("-w",), ()),
+    (r"security", ("-w", "-p"), ()),
+    (r"sshpass", ("-p",), ("-p",)),
+    (r"gh\s+secret\s+set|gh\s+variable\s+set", ("-b", "--body"), ()),
+    (r"wget|curl", ("--password", "--proxy-password"), ()),
+]
 _SCRUB = [
     # 헤더: Authorization·Cookie·X-…-Key/Token 등은 줄 끝(또는 따옴표)까지
     (re.compile(r"(?i)((?:authorization|proxy-authorization|cookie|set-cookie|x-[\w-]*(?:key|token|secret|auth)[\w-]*)"
@@ -66,15 +82,31 @@ _SCRUB = [
     (re.compile(r"(?<![\w.:/-])([A-Za-z_]\w*=)" + _VALUE), r"\1" + HIDE),
     # JSON·설정 꼴: "client_secret": "…"
     (re.compile(r"(?i)(\"[\w.-]*" + _SECRET_WORD + r"[\w.-]*\"\s*:\s*)(\"[^\"\n]*\"|[^\s,}]+)"), r"\1" + HIDE),
-    # 비밀값 이름 뒤 낱말: password hunter2 · --token 값 · aws_secret_access_key 값 · :_authToken 값 · -pass pass:…
-    (re.compile(r"(?i)((?<![\w])-{0,2}[\w.:/-]*" + _SECRET_WORD + r"[\w.-]*(?:\s+|\s*[=:]\s*))(?!-)" + _VALUE),
+    # {"name": "DB_PASSWORD", "value": "…"} (이름과 값이 따로 있는 꼴, 순서 무관)
+    (re.compile(r"(?i)(\"name\"\s*:\s*\"[^\"\n]*" + _SECRET_WORD + r"[^\"\n]*\"\s*,\s*\"value\"\s*:\s*)(\"[^\"\n]*\"|[^\s,}]+)"),
      r"\1" + HIDE),
+    (re.compile(r"(?i)(\"value\"\s*:\s*)(\"[^\"\n]*\"|[^\s,}]+)(?=\s*,\s*\"name\"\s*:\s*\"[^\"\n]*" + _SECRET_WORD + ")"),
+     r"\1" + HIDE),
+    # 비밀값 이름 뒤 낱말: password hunter2 · --token 값 · pw: 값 · 비번 값 · "--password", "값" · password is 값
+    (re.compile(r"(?i)((?<![\w])-{0,2}[\w.:/-]*" + _SECRET_WORD + r"[\w.-]*" + _SEP + r")(?!-)" + _VALUE),
+     r"\1" + HIDE),
+    # smbclient -U 사용자%비밀번호 · curl -u 사용자:비밀번호
+    (re.compile(r"((?<!\S)(?:-U|--user(?:name)?|-u)[ \t=]+[^\s%:'\"]+[%:])" + _VALUE), r"\1" + HIDE),
     # htpasswd -b 파일 사용자 비밀번호
     (re.compile(r"(\bhtpasswd\s+(?:-\w+\s+)*?-\w*b\w*\s+(?:-\w+\s+)*\S+\s+\S+\s+)" + _VALUE), r"\1" + HIDE),
     # base64 꼴
     (re.compile(r"(?<![\w/+])[A-Za-z0-9+/]{8,}={1,2}(?![\w=])"), HIDE),
 ]
-_ECHO_STDIN = re.compile(r"(\b(?:echo|printf)\s+)" + _VALUE + r"(?=[^\n]*--password-stdin)")
+# 표준 입력·파일로 비밀번호를 넘기는 꼴: echo 값 | … --password-stdin · echo 값 | sudo -S · echo 값 > f && rsync --password-file
+_PW_SINK = r"(?:--password-(?:stdin|file)|\bsudo\s+(?:-\S+\s+)*-\w*S\b|\bchpasswd\b|\bpasswd\b|--stdin)"
+_ECHO_STDIN = re.compile(r"(\b(?:echo|printf)\s+(?:-\w+\s+)*)" + _VALUE + r"(?=[^\n]*" + _PW_SINK + ")")
+# <<< 값 (비밀번호를 받는 명령에서만: 셸에 넘기는 <<< 'git push -f' 는 남겨 판단에 씀)
+_HERESTRING = re.compile(r"(<<<\s*)" + _VALUE)
+_HERESTRING_CMD = re.compile(r"(?i)" + _PW_SINK + r"|\bkeyring\b|\bsecret\b|\bpassw|\btoken\b|\bvault\b|\bsecurity\b")
+# printf -v 이름 형식 값… → 형식 뒤 값 전부
+_PRINTF_V = re.compile(r"(\bprintf\s+-v\s+\S+\s+" + _VALUE + r")((?:[ \t]+[^\s;&|]+)+)")
+# 셸 주석: 줄 첫머리나 빈칸 뒤 # 부터 줄 끝까지 (주소의 #조각은 남김)
+_COMMENT = re.compile(r"(?:(?<=\s)|^)#[^\n]*", re.M)
 _LONG = re.compile(r"(?<![\w+/=.-])[A-Za-z0-9_+=.-]{16,}(?![\w+/=.-])")
 _PREFIXES = re.compile(r"(?i)\b(?:sk[-_]|ghp_|ghs_|gho_|ghu_|ghr_|github_pat_|xox[a-z]-|xapp-|npm_|GOCSPX-|AKIA|ASIA|eyJ)"
                        r"[A-Za-z0-9_-]{4,}")
@@ -87,11 +119,30 @@ def _long_secret(word: str) -> bool:
     return bool((re.search(r"\d", word) and letters) or any(len(x) >= 16 for x in letters))
 
 
+def _pw_opts(text: str) -> str:
+    """명령별 비밀번호 옵션 다음 낱말(또는 붙여 쓴 값)을 가림: mysql -p 값 · sqlcmd -P 값 · redis-cli -a 값 …"""
+    for cmd, spaced, attached in _PW_OPTS:
+        for m in list(re.finditer(r"(?:^|(?<=[\s;&|(/]))(?:" + cmd + r")(?=\s)([^\n;&|]*)", text)):
+            seg = m.group(1)
+            if spaced:
+                opt = "|".join(re.escape(o) for o in spaced)
+                seg = re.sub(r"((?<!\S)(?:" + opt + r")(?:[ \t]+|=))(?!-)" + _VALUE, r"\1" + HIDE, seg)
+            if attached:
+                opt = "|".join(re.escape(o) for o in attached)
+                seg = re.sub(r"((?<!\S)(?:" + opt + r"))(?![ \t=]|" + re.escape(HIDE) + r")" + _VALUE, r"\1" + HIDE, seg)
+            text = text[:m.start(1)] + seg + text[m.end(1):]
+    return text
+
+
 def scrub(text: str) -> str:
     """명령 전체(이어쓰기 합친 뒤)에서 비밀값을 넓게 가림."""
     from stoner import runask
     text = runask.mask(_CONT.sub(" ", text))
+    text = _COMMENT.sub("# " + HIDE, text)
     text = _ECHO_STDIN.sub(r"\1" + HIDE, text)
+    text = _PRINTF_V.sub(lambda m: m.group(1) + " " + HIDE, text)
+    text = "\n".join(_HERESTRING.sub(r"\1" + HIDE, ln) if _HERESTRING_CMD.search(ln) else ln for ln in text.split("\n"))
+    text = _pw_opts(text)
     for pattern, shown in _SCRUB:
         text = pattern.sub(shown, text)
     text = _PREFIXES.sub(HIDE, text)
@@ -110,6 +161,17 @@ def looks_secret(text: str) -> bool:
     return any(re.search(r"\d", w) and re.search(r"[A-Za-z]", w) for w in re.findall(r"[A-Za-z0-9_+=-]{20,}", text))
 
 
+def visible(text: str) -> str:
+    """숨은 문자(제어·폭 없는·빈칸 변형 등)를 \\u{…} 꼴로 드러냄: 대상·폴더 줄에 보이는 것과 실제가 달라지지 않게."""
+    from stoner import userrun
+    out, rest = [], text
+    while (bad := userrun.hidden_char(rest)) is not None:
+        i, c = bad
+        out += [rest[:i], f"\\u{{{ord(c):04x}}}"]
+        rest = rest[i + 1:]
+    return "".join(out) + rest
+
+
 def warning() -> str:
     """forward_text 머리에 넣는 확산 경고 (dispatcher 턴 끝 글은 텔레그램으로 그대로 감)."""
     return t("⛔ 아래 전문·대상·폴더를 채널 글·--ask 본문·턴 요약에 옮기지 말 것 — 사용자에게는 종류와 위험만 한 줄로")
@@ -125,8 +187,27 @@ _GH_OPTS_WITH_ARG = {"-R", "--repo"}
 _FORCE = re.compile(r"^(?:--force(?:-with-lease(?:=\S*)?|-if-includes)?|--hard|--no-verify|-[a-zA-Z]*f[a-zA-Z]*)$")
 _DESTRUCTIVE = {"--mirror": "--mirror", "--delete": "--delete", "-d": "--delete", "--prune": "--prune"}
 # 셸·xargs·eval 로 넘기거나, 변수·치환·별칭이 있으면 무엇이 실행될지 글자로 알 수 없음
-_OPAQUE = re.compile(r"(?:^|[\s;&|(])(?:ba|z|da|k)?sh\s+(?:-\w*\s+)*-\w*c\b|\b(?:xargs|eval|parallel)\b|\$|`|"
-                     r"git\s+(?:-\S+\s+\S+\s+)*-c\s+alias\.")
+_SHELL = r"(?:(?:ba|z|da|k|c|tc|mk)?sh|fish|pwsh|powershell|busybox)"
+_OPAQUE = re.compile(
+    # 셸 실행 (전체 경로·env 경유 포함): sh -c · /bin/bash x.sh · bash <<< … · … | sh
+    r"(?:^|[\s;&|(/])" + _SHELL + r"(?=\s|$)|"
+    # 파일을 읽어 실행: source x.sh · . x.sh
+    r"(?:^|[;&|(\n])\s*(?:source|\.)\s+\S|"
+    # 다른 언어로 실행: python3 -c · perl -e · node -e …
+    r"\b(?:python[\d.]*|perl|ruby|node|deno|bun|php|osascript|lua)\s+(?:-\S+\s+)*-\w*[ceE]\b|"
+    # 별칭·함수 정의, 남이 대신 실행: alias · f() { … } · xargs · eval · find -exec
+    r"\balias\s+\S|\bfunction\s+\w|\w\s*\(\s*\)\s*\{|\b(?:xargs|eval|parallel)\b|-exec(?:dir)?\b|"
+    r"\$|`|git\s+(?:-\S+\s+\S+\s+)*-c\s+alias\.", re.M)
+# 명령 앞에 붙어 뒤 명령을 그대로 실행하는 것 (timeout 60 git push -f → git push -f 로 봄)
+_WRAPPERS = {"timeout", "gtimeout", "nohup", "nice", "ionice", "time", "command", "exec", "stdbuf", "caffeinate", "env",
+             "sudo", "doas", "watch", "chronic", "unbuffer", "torsocks"}
+# 알려진 git 명령 (그 밖은 별칭일 수 있어 '모름')
+_GIT_SUBS = set("""add am annotate apply archive bisect blame branch bundle cat-file checkout cherry cherry-pick clean clone
+commit config count-objects describe diff diff-files diff-index diff-tree difftool fetch filter-branch format-patch fsck gc
+grep help init log ls-files ls-remote ls-tree merge merge-base mergetool mv notes pull push range-diff rebase reflog remote
+repack replace reset restore rev-list rev-parse revert rm shortlog show show-branch show-ref sparse-checkout stash status
+submodule switch symbolic-ref tag update-index update-ref var verify-commit verify-tag version whatchanged worktree
+write-tree hash-object for-each-ref maintenance lfs credential prune""".split())
 _RAW_FORCE = re.compile(r"--force|--mirror|--delete|--prune|--hard|--no-verify|(?:^|\s)-[a-zA-Z]*[fd]\b|\s\+\S|\s:\S")
 
 
@@ -157,9 +238,13 @@ def facts(command: str | None) -> dict:
         return {"targets": [], "force": None, "why": "", "cwd": None, "unknown": True}
     targets: list[str] = []
     reasons: list[str] = []
+    unknown: list[str] = []  # 규칙이 모르는 꼴 (git 별칭 등)
     cwd = None
     for words in runsummary._segments(runsummary._executed(_CONT.sub(" ", command))):
         words = [w for w in words if w != "sudo"]
+        if words and words[0].rsplit("/", 1)[-1] in _WRAPPERS:
+            inner = next((i for i, w in enumerate(words[1:6], 1) if w.rsplit("/", 1)[-1] in ("git", "gh")), None)
+            words = words[inner:] if inner else words
         if not words:
             continue
         base = words[0].rsplit("/", 1)[-1]
@@ -177,6 +262,9 @@ def facts(command: str | None) -> dict:
             if not rest:
                 continue
             sub, args = rest[0], rest[1:]
+            if sub not in _GIT_SUBS:
+                unknown.append(t("git {sub}", sub=sub))
+                continue
             flags = [a for a in args if a.startswith("-")]
             pos = [a for a in args if not a.startswith("-")]
             reasons += [f for f in flags if _FORCE.match(f)]
@@ -206,6 +294,10 @@ def facts(command: str | None) -> dict:
                 targets.append(t("gh api {method} {path}", method=method, path=path or t("(모름)")))
                 if method == "DELETE":
                     reasons.append("DELETE")
+                elif any(re.fullmatch(r"(?i)force=(?:true|1)", a) for a in args):
+                    reasons.append("gh api force")
+                elif method != "GET" and "/git/refs" in (path or ""):  # ref 를 고치는 API: 덮어쓰기인지 글자로 모름
+                    unknown.append(f"gh api {method} refs")
                 continue
             if not args:
                 continue
@@ -235,8 +327,8 @@ def facts(command: str | None) -> dict:
     raw = _RAW_FORCE.search(command)
     if reasons:
         force, why = True, ", ".join(dict.fromkeys(reasons))
-    elif opaque:
-        force, why = None, opaque.group(0).strip()
+    elif opaque or unknown:
+        force, why = None, opaque.group(0).strip(" \t\n;&|(/") if opaque else ", ".join(unknown)
     elif raw and re.search(r"\b(?:git|gh)\b", command):  # 글자에는 있는데 규칙이 못 찾음 (괄호·주석·처음 보는 꼴) → 아니오라고 하지 않음
         force, why = None, raw.group(0).strip()
     else:
@@ -253,7 +345,9 @@ _DETECT = [
     ("개인 키", re.compile(r"PRIVATE KEY")),
     ("base64", re.compile(r"[A-Za-z0-9+/]{8,}={1,2}(?![\w=])")),
     ("--password-stdin", re.compile(r"--password-stdin")),
-    ("비밀번호를 인자로 받는 명령", re.compile(r"\b(?:htpasswd\s+(?:-\w+\s+)*-\w*b|sshpass|mysql\s[^\n]*-p\S)")),
+    ("비밀번호를 인자로 받는 명령", re.compile(r"\b(?:htpasswd\s+(?:-\w+\s+)*-\w*b|sshpass|mysql\s[^\n]*-p\S)|" + _PW_SINK)),
+    ("비밀값 파일", re.compile(r"(?i)(?:^|[/\s])\.(?:npmrc|netrc|pgpass|my\.cnf|pypirc|env(?:\.\w+)?|git-credentials)\b|"
+                          r"\bid_(?:rsa|ed25519|ecdsa)\b|credentials\.json")),
 ]
 
 
@@ -265,6 +359,10 @@ def suspects(text: str, kinds: list[str], tool: str | None) -> list[str]:
     if tool and tool != "Bash" and re.search(r"(?i)\"[\w.-]*" + _SECRET_WORD + r"[\w.-]*\"\s*:", text):
         why.append(t("도구 입력의 키 이름"))
     why += [t(name) for name, pattern in _DETECT if pattern.search(text)]
+    if _pw_opts(text) != text:
+        why.append(t("비밀번호를 인자로 받는 명령"))
+    if any(re.search(r"\d", w) and re.search(r"[A-Za-z]", w) for w in re.findall(r"(?<![\w-])[A-Za-z0-9]{8,}(?![\w-])", text)):
+        why.append(t("숫자·글자가 섞인 낱말"))
     if any(len(w) >= 16 and _long_secret(w) for w in re.split(r"[\s/:@'\"=,;&|()<>]+", text)):
         why.append(t("긴 토큰"))
     if runask.has_secret(text):
@@ -285,18 +383,18 @@ def lines(row: dict, kinds: list[str], cwd: str | None) -> list[str]:
     head = ["", t("🔎 dispatcher 전용 — 판단·추천용 (승인은 사용자만)"), t("종류: {kinds}", kinds=shown_kinds)]
     out = []
     if info["targets"]:
-        out.append(t("대상: {targets}", targets=" / ".join(scrub(x) for x in info["targets"])))
+        out.append(t("대상: {targets}", targets=" / ".join(visible(scrub(x)) for x in info["targets"])))
     if info["force"] is True:
-        force = t("예 ({why})", why=scrub(info["why"]))
+        force = t("예 ({why})", why=visible(scrub(info["why"])))
     elif info["force"] is False:
         force = t("아니오")
     elif info["unknown"]:
         force = t("확인 불가 (명령 전체를 기록하지 못함)") if is_bash else t("모름")
     else:
-        force = t("모름 (규칙이 분석 못 하는 꼴: {why})", why=scrub(info["why"]))
+        force = t("모름 (규칙이 분석 못 하는 꼴: {why})", why=visible(scrub(info["why"])))
     out.append(t("force: {force}", force=force))
     if where := info["cwd"] or cwd:
-        out.append(t("작업 폴더: {cwd}", cwd=scrub(where)))
+        out.append(t("작업 폴더: {cwd}", cwd=visible(scrub(where))))
     body = None
     if is_bash and command is None:
         out.append(t("전문 없음 — 명령이 길어 기록하지 못함"))
