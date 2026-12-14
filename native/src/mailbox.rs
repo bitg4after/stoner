@@ -455,7 +455,13 @@ pub fn metadata_lines(ticket: Option<&str>, subject: Option<&str>, tags: &[Strin
 }
 
 /// mailbox.assignment_line (assignment.delivery_line): 할 일 handoff 의 `    task #<id> · epoch <n>` (M1b)
-pub fn assignment_line(conn: &Connection, kind: &str, id: &str) -> rusqlite::Result<Option<String>> {
+/// send --follow-up 으로 맡은 할 일에 붙은 handoff 는 `    할 일 #<id> 의 후속 지시` (task_followup)
+pub fn assignment_line(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    en: bool,
+) -> rusqlite::Result<Option<String>> {
     if kind != "handoff" {
         return Ok(None);
     }
@@ -466,7 +472,23 @@ pub fn assignment_line(conn: &Connection, kind: &str, id: &str) -> rusqlite::Res
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.map(|(task, epoch)| format!("    task #{task} · epoch {epoch}")))
+    if let Some((task, epoch)) = row {
+        return Ok(Some(format!("    task #{task} · epoch {epoch}")));
+    }
+    let task: Option<i64> = conn
+        .query_row(
+            "SELECT task_id FROM task_followup WHERE message_id = ?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(task.map(|task| {
+        let id = task.to_string();
+        format!(
+            "    {}",
+            crate::text::text("mailbox.follow_up_line", en, &[("id", &id)])
+        )
+    }))
 }
 
 /// 안내 판정에 쓰는 메시지 필드 (id, kind, sender, state)
@@ -548,7 +570,7 @@ pub fn render(conn: &Connection, messages: &[Message], en: bool) -> rusqlite::Re
         if !m.refs.is_empty() {
             lines.push(format!("    refs: {}", display_line(&m.refs.join(", "))));
         }
-        lines.extend(assignment_line(conn, &m.kind, &m.id)?);
+        lines.extend(assignment_line(conn, &m.kind, &m.id, en)?);
     }
     let refs: Vec<HandoffRef> = messages
         .iter()
