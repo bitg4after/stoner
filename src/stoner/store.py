@@ -748,7 +748,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("pull_request", "body", "TEXT"), ("pull_request", "reviews", "TEXT"), ("pull_request", "files", "TEXT"),
               ("pull_request", "details_at", "REAL"), ("agent_session", "cmux_surface", "TEXT"),
               ("inbound", "reaction", "TEXT"), ("agent_session", "waiter_until", "REAL"), ("remote_ask", "mode", "TEXT"),
-              ("remote_ask", "truncated", "INTEGER NOT NULL DEFAULT 0"), ("outbound", "resolved_user", "TEXT"),
+              ("remote_ask", "truncated", "INTEGER NOT NULL DEFAULT 0"), ("outbound", "resolved_user", "TEXT"), ("outbound", "resolved_name", "TEXT"),
               ("remote_ask", "forwarded_at", "REAL"), ("remote_ask", "forward_msg", "TEXT"), ("remote_ask", "ask_msg", "TEXT"),
               ("remote_ask", "origin_at", "REAL"), ("memo", "kind", "TEXT"), ("memo", "source", "TEXT"),
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),

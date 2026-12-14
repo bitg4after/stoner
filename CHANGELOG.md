@@ -13,6 +13,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - `stoner listen --restart` no longer fails with `Could not find service` when the listen plist exists but the job is not loaded in launchd (after a `launchctl bootout` or an interrupted `stoner update`): it registers the job again. Moving the data folder now reloads launchd jobs with the same EIO retry as `stoner update`. (#216)
+- Slack relay person-to-person messages (`stoner send --to user:…`) now show where they stand (#258). Pressing [Send] only rewrites the preview (no second "Sending" message just for you), using the recipient's name and Slack ID instead of the raw address. The preview then changes to "sent — reaches their dispatcher only after they press [Approve]", or to "could not send" after the last failed try, or to "not sent" when the message expires before [Send] is pressed (status `expired` instead of staying `confirm`). `stoner log --msg` explains each status, and an unknown name says to check `/stoner-link` or use the Slack ID.
 
 ## [0.2.9] - 2026-12-15
 
