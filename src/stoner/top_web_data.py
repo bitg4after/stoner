@@ -26,7 +26,8 @@ t = i18n.translator({
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
     "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
-    "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task", "필요 없으면 탭 닫기": "Close the tab if not needed",
+    "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
+    "내 액션 필요": "Needs your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
     "분류": "Class", "무엇이 바뀌었나": "What changed", "관련": "Related", "원래 종류": "Raw kind", "정확한 시각": "Exact time",
     "작업 요청": "Operation request", "실행 요청": "Run request", "묶음 승인": "Batch approval",
@@ -306,8 +307,13 @@ def _task_row(conn, r, now, jira_base, writable):
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
     ask = _open_ask(conn, task.owner, now) if task.owner else None
-    if not ask and r.shown_state == "waiting-user":
-        # 확인창이 아니라 회신 질문·손으로 둔 대기: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
+    if not ask and r.shown_state == "waiting-user" and not r.wait_reason and not (r.choices or {}).get("options"):
+        # 세션 대기·질문 없이 손으로 둔 대기 (task set --state waiting-user): 답할 질문이 없어 '해야 할 일'(next)을 보임
+        row["cells"][0] = t("내 액션 필요")
+        ask = {"kind": "action", "tool": "", "summary": _text(task.next_step), "options": [],
+               "note": "action" if task.next_step else "actionMissing"}
+    elif not ask and r.shown_state == "waiting-user":
+        # 확인창이 아니라 회신 질문: 회신 보기가 있으면 버튼(그 보기로 맡은 세션에 회신), 없으면 '사용자 답 대기'
         choices = r.choices or {}
         ask = {"kind": "reply", "tool": "", "summary": "", "note": "reply",
                "options": [_text(option["label"]) for option in choices.get("options", [])]}
@@ -326,7 +332,8 @@ def _task_row(conn, r, now, jira_base, writable):
     return row
 
 
-ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기"}
+ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해야 함", "reply": "사용자 답 대기",
+             "actionMissing": "해야 할 일 미기록"}
 
 
 def _attach_ask(row, ask, writable, sid=None):
