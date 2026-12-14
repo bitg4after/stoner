@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The `stoner top` web view's Needs you list now shows the command of a risky permission prompt (secrets and the like) and lets you answer it by typing 'allow'. Risky prompts are recorded as finished as soon as the channel gets their button-less notice, so the web view only showed "answer in the tab" with no content. They show only while the prompt is still open and within the button time.
+- A permission prompt reopened under a new token after its button expired now shows "reopened" in the web view, with when it first appeared and the earlier tokens, so a channel or dispatcher holding the old token can tell it is the same prompt.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added

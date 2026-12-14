@@ -219,13 +219,27 @@ def _open_ask(conn, session_id, now=None):
     권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
     위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인.
     채널로 안 보낸 확인창(_tab_ask)도 무엇을 기다리는지와 웹에서 못 답하는 이유(note)를 보임."""
-    found = conn.execute(
-        "SELECT token, kind, tool_name, summary, options, danger, command FROM remote_ask "
-        "WHERE session_id = ? AND state IN ('sent', 'forwarded') ORDER BY created_at DESC LIMIT 1", (session_id,),
-    ).fetchone()
-    if not found:
-        return _tab_ask(conn, session_id, datetime.now().timestamp() if now is None else now)
-    return {**_ask_fields(*found[1:]), "token": found[0]}
+    from stoner import remote
+    now = datetime.now().timestamp() if now is None else now
+    # 위험 권한은 채널에 버튼 없이 알리기만 하고 바로 done(답 없음)이 됨 (remote.post) → 창이 열려 있는 동안 여기서 답함
+    rows = remote._rows(
+        conn, "session_id = ? AND (state IN ('sent', 'forwarded') OR (state = 'done' AND danger IS NOT NULL "
+        "AND answered_at IS NULL AND mode IS NULL AND kind = 'permission')) ORDER BY created_at DESC LIMIT 1",
+        (session_id,))
+    if rows and rows[0]["state"] == "done" and (now - rows[0]["created_at"] > remote.ttl(conn)
+                                                or remote._moved_on(conn, rows[0])):
+        rows = []
+    if not rows:
+        return _tab_ask(conn, session_id, now)
+    row = rows[0]
+    ask = {**_ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"]),
+           "token": row["token"]}
+    if row.get("origin_at") and row["origin_at"] < row["created_at"]:
+        # 버튼 시간이 지나 새 token 으로 다시 연 창 (remote.reissue): 채널·dispatcher 가 옛 token 으로 찾아도 같은 창임을 보임
+        ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
+            "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
+            "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (session_id, row["origin_at"]))]}
+    return ask
 
 
 def _tab_ask(conn, session_id, now):
