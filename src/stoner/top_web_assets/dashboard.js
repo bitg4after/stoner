@@ -63,7 +63,7 @@ const labels = {
     receiptGenerating: "작업 영수증 생성 중. 대화 기록을 읽느라 시간이 걸릴 수 있음.", receiptPublished: "작업 영수증 발행 완료.",
     receiptOpen: "영수증 HTML 열기", receiptHistory: "영수증 발행 이력", receiptEmpty: "발행된 영수증 없음.",
     receiptPeriodInvalid: "첫날과 마지막 날을 모두 고르세요.", receiptPeriodError: "기간이 거꾸로이거나 1년보다 김.",
-    receiptFailed: "작业 영수증 생성에 실패함."
+    receiptFailed: "작업 영수증 생성에 실패함."
   },
   en: {
     views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
@@ -1717,6 +1717,7 @@ function renderReceipt() {
   const hasResult = receiptJob?.state === "published";
   const custom = ui["receipt-custom"].checked;
   ui["receipt-controls"].hidden = !reportTab;
+  ui["receipt-controls"].dataset.state = generating ? "printing" : hasResult && !receiptNotice ? "issued" : "";
   ui["receipt-title"].textContent = words().receiptTitle;
   ui["receipt-period-label"].textContent = words().receiptPeriod;
   ui["receipt-recent-label"].textContent = words().receiptRecent;

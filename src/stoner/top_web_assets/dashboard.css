@@ -385,6 +385,38 @@ fieldset.weekly-options { border: 0; padding: 0; margin-inline: 0; }
 fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: var(--muted); }
 #receipt-dates input[type="date"] { padding: .2rem .35rem; }
 #receipt-status { margin: .55rem 0 0; color: var(--muted); }
+/* 작업 영수증 카드: 감열지처럼 점선 테두리·톱니 아래 끝. 발행 중엔 종이가 나오는 줄, 발행되면 영수증 쪽지 링크 */
+#receipt-controls {
+  position: relative; padding-bottom: 1.3rem; border-style: dashed; border-color: var(--muted); border-bottom: 0;
+  border-radius: .45rem .45rem 0 0;
+}
+#receipt-controls::after {
+  content: ""; position: absolute; inset: auto -1px -.5rem; height: .5rem; filter: drop-shadow(0 1px 0 var(--line));
+  background: linear-gradient(135deg, var(--surface) 33%, transparent 33%) 0 0 / .7rem .7rem repeat-x,
+              linear-gradient(225deg, var(--surface) 33%, transparent 33%) 0 0 / .7rem .7rem repeat-x;
+}
+#receipt-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; }
+#receipt-title::before { content: "🧾 "; letter-spacing: 0; }
+#receipt-controls .weekly-options button#receipt-publish {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .06em;
+  background: var(--fg); border-color: var(--fg); color: var(--surface);
+}
+#receipt-publish:disabled { opacity: .6; cursor: progress; }
+#receipt-controls[data-state="printing"] #receipt-status {
+  padding-bottom: .35rem;
+  background: repeating-linear-gradient(90deg, var(--muted) 0 .35rem, transparent .35rem .6rem) 0 100% / 100% 1px no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #receipt-controls[data-state="printing"] #receipt-status { animation: receipt-feed .8s linear infinite; }
+  @keyframes receipt-feed { to { background-position: .6rem 100%; } }
+  #receipt-controls[data-state="issued"] #receipt-result { animation: receipt-out .45s ease-out; }
+  @keyframes receipt-out { from { opacity: 0; transform: translateY(-.4rem); } }
+}
+#receipt-result:not([hidden]) {
+  display: inline-block; margin-top: .55rem; padding: .35rem .7rem; border: 1px dashed var(--muted);
+  background: var(--sunken); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-decoration: none;
+}
+#receipt-result:not([hidden])::before { content: "🧾 "; }
 .weekly-options button, #weekly-dismiss {
   padding: .35rem .65rem; border: 1px solid var(--accent); border-radius: .35rem; background: var(--surface);
 }
