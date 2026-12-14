@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
+- Slack relay: when a person-to-person message is declined, blocked or left unapproved for 24 hours, the sender's notice no longer says "not delivered". The text was already posted in the recipient's Slack DM, so it now says the recipient did not pass it to their dispatcher and that the text was in their DM. When the recipient approves, the sender now gets an "approved → passed to their dispatcher" notice. Takes effect once the relay server is redeployed. (#286)
 
 ## [0.2.8] - 2026-12-13
 

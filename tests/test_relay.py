@@ -511,6 +511,8 @@ def test_person_to_person_held_until_recipient_approves(server):
         UA, True, True, "<!channel> 리뷰 부탁 <@UCAROL>", f"D{UB}")
     updates = wait_for(lambda: server.fake.methods("chat.update"))
     assert updates[-1]["text"].startswith("✅ 승인함")
+    told = [m for m in server.fake.methods("chat.postMessage") if m["channel"] == f"D{UA}"]  # 보낸 사람에게 결과 (#286)
+    assert told[-1]["text"].startswith("📬 bob 이 승인함") and "리뷰 부탁" in told[-1]["text"]
     server.fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:a", envelope_id="env-b2")  # 두 번 눌러도 한 번만
     server.flush_slack_events()
     assert len(server.http("GET", "/v1/inbox", token=tb, params={"cursor": 0})[1]["items"]) == 1
@@ -530,8 +532,9 @@ def test_person_to_person_decline_block_and_expiry_tell_sender(fake, tmp_path):
         _, hold = _hold_buttons(fake)
         fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:r", envelope_id="env-r")
         notice = wait_for(lambda: [m for m in fake.methods("chat.postMessage")
-                                   if m["channel"] == f"D{UA}" and "전달되지 않음" in m["text"]])[-1]
-        assert "하나" in notice["text"]
+                                   if m["channel"] == f"D{UA}" and "넘기지 않음" in m["text"]])[-1]
+        assert "하나" in notice["text"] and "Slack DM 에 올라가 있었음" in notice["text"]
+        assert "전달되지 않음" not in notice["text"]
         s.http("POST", "/v1/send", token=ta, body={"to": UB, "text": "둘"})
         _, hold = _hold_buttons(fake)
         fake.sock.push_action(UB, f"D{UB}", "1.0", f"pq:{hold}:b", envelope_id="env-b")
