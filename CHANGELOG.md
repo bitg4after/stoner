@@ -10,6 +10,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - When a live Claude session leaves messages unread after the watchdog's own wake attempts, stoner now first asks the dispatcher (a `wake` event with the session ID) to wake it with a Claude desktop app session message, and alerts the user only if it still has not picked them up after `watchdog_app_wake_sec` (default 300 s, `0` alerts right away as before). The alert's "Tried" line notes the request, and its options mention asking the dispatcher to wake it via the app. (#285)
 
+### Fixed
+
+- Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
+
 ## [0.2.8] - 2026-12-13
 
 ### Added
