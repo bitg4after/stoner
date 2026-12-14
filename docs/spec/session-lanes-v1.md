@@ -44,6 +44,11 @@
 - 풀림은 다른 대기와 같음: 답이 들어가 새 턴이 시작되면(`UserPromptSubmit`) 풀리고 할 일표는 다시 진행 중. 탭 옮기기는 `wait_tab` 을 따름
 - 할 일표 표시: `회신 질문 대기`
 
+### 닫은 턴이 질문으로 끝남 (#236 ⑤)
+
+- 감시기 회차가 `lanes.closed_with_question` 로: 세션이 handoff 를 `completed`·`failed` 로 닫은 턴(ACK 시각이 그 턴 안)이 끝나고 `lane_idle_after_sec` 동안 새 턴이 없는데, 대화 기록의 마지막 assistant 글이 질문으로 끝나면 그 handoff 를 보낸 세션(보통 dispatcher)에 `event` 로 알림: 세션 이름·handoff id·상태와 글 끝부분(400자, 비밀값 모양 가림). 회신에는 '완료' 만 적고 결정 요청은 터미널에만 남긴 경우를 잡음
+- 닫은 세션은 대기로 보지 않으므로(`ask-text` 는 끝난 세션을 안 봄) 대기 표시·탭 옮기기는 하지 않고 알리기만. Claude 작업 세션만(대화 기록을 읽음), dispatcher 는 뺌, 그 턴에 한 번만(`watchdog` kind `closed-question`, since = 턴 끝). 레인 설정과 상관없이 늘 함
+
 ## 옮기기
 
 | 언제 | 누가 | 무엇 |

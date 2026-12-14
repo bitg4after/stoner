@@ -702,3 +702,49 @@ def test_reconcile_moves_any_wait_tab_to_state_lane(conn, monkeypatch, orphan, c
     assert title == ("✓ 작업" if lane == lanes.DONE else "작업")
     assert lanes._last(conn, SID) == lane
     assert reconcile(conn, now + 1) == []
+
+
+def closed(conn, state="completed", at=NOW - 20):
+    """dispatcher(disp) 가 SID 에 넘긴 handoff 를 SID 가 state 로 닫음."""
+    with conn:
+        store.insert_session(conn, "disp", "claude", "1", "", "/tmp", os.getpid(), NOW - 1000)
+    hid = handoff(conn, state)
+    with conn:
+        conn.execute("UPDATE message SET state_ack_at = ? WHERE id = ?", (at, hid))
+    return hid
+
+
+def test_closed_with_question_tells_the_sender_once(conn, monkeypatch, tmp_path):
+    """#236 ⑤: '완료' 로 닫았는데 터미널 마지막 글이 질문이면 handoff 를 보낸 세션에 그 끝부분을 알림 (턴마다 한 번)."""
+    from stoner import account
+    text = {"v": "PR 올림. 그런데 force-push 해도 될까요?"}
+    monkeypatch.setattr(account, "transcript_of", lambda sid: str(tmp_path / "t.jsonl"))
+    monkeypatch.setattr(remote, "last_assistant_text", lambda path: text["v"])
+    hid = closed(conn)
+    turn(conn, NOW - 100, NOW - 10)
+    assert lanes.closed_with_question(conn, NOW) == []          # 턴 끝난 지 얼마 안 됨
+    assert lanes.closed_with_question(conn, NOW + 25) == [SID]
+    (body, reply_to), = conn.execute("SELECT body, reply_to FROM message WHERE sender = 'stoner' AND to_value = 'disp'")
+    assert reply_to == hid and "force-push 해도 될까요?" in body and "completed" in body and "레인 작업" in body
+    assert lanes.closed_with_question(conn, NOW + 60) == []     # 같은 턴은 한 번만
+    turn(conn, NOW + 100, NOW + 110)                            # 새 턴이 질문으로 끝나도 닫은 턴이 아님
+    assert lanes.closed_with_question(conn, NOW + 200) == []
+
+
+@pytest.mark.parametrize("case", ["no-question", "open-handoff", "closed-later-turn", "codex"])
+def test_closed_with_question_skips(conn, monkeypatch, tmp_path, case):
+    from stoner import account
+    monkeypatch.setattr(account, "transcript_of", lambda sid: str(tmp_path / "t.jsonl"))
+    monkeypatch.setattr(remote, "last_assistant_text",
+                        lambda path: "끝냈음." if case == "no-question" else "이대로 둘까요?")
+    if case == "open-handoff":
+        with conn:
+            store.insert_session(conn, "disp", "claude", "1", "", "/tmp", os.getpid(), NOW - 1000)
+        handoff(conn, "accepted")
+    else:
+        closed(conn, at=NOW + 5 if case == "closed-later-turn" else NOW - 20)
+    if case == "codex":
+        with conn:
+            conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = ?", (SID,))
+    turn(conn, NOW - 100, NOW - 10)
+    assert lanes.closed_with_question(conn, NOW + 25) == []

@@ -282,7 +282,7 @@ def test_turning_leases_off_unlocks_already_issued_ones(conn, monkeypatch, capsy
     clock = Listener(conn)
     tid, hid = accepted(conn, monkeypatch, capsys)
     clock.run(LEASE)
-    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "accepted")
     assert code != 0 and "expired" in out, out  # leases are really on before the switch
     lease(conn, 0)
     code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "PR opened")
@@ -323,7 +323,7 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     clock = Listener(conn)
     tid, hid = accepted(conn, monkeypatch, capsys)
     clock.run(LEASE)  # lease_until == active clock: expired, and nobody has reassigned yet
-    for argv in (("ack", hid, "--state", "completed"), ("ack", hid, "--state", "accepted"),
+    for argv in (("ack", hid, "--state", "accepted"),
                  ("task", "set", str(tid), "--next", "retry"), ("task", "heartbeat", str(tid), "--epoch", "1")):
         code, out = run(monkeypatch, capsys, WORK, *argv)
         assert code != 0 and "expired" in out and "epoch 1" in out, (argv, out)
@@ -334,9 +334,11 @@ def test_exact_expiry_makes_the_old_session_read_only(conn, monkeypatch, capsys)
     # The only active assignment of the session, but expired: a tool call must not bring it back (decision 6).
     post_tool_use(WORK)
     assert lease_until(conn, tid, 1) == LEASE
+    # #236: finishing is the exception — nobody took the task over, so the owner may still close it
     code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
-    assert code != 0 and "expired" in out, out
-    assert tasks.get(conn, tid).state == "working"
+    assert code == 0, out
+    assert tasks.get(conn, tid).state == "done"
+    assert lease_until(conn, tid, 1) == LEASE  # closing renews nothing
 
 
 def test_expired_assignment_shows_on_the_board_until_handed_off_again(conn, monkeypatch, capsys):
@@ -347,7 +349,7 @@ def test_expired_assignment_shows_on_the_board_until_handed_off_again(conn, monk
     tid, hid = accepted(conn, monkeypatch, capsys)
     assert board(monkeypatch, capsys)["expired_assignments"] == []
     clock.run(LEASE)
-    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "accepted")
     assert code != 0 and "role:dispatcher" in out and "reassigns the task" not in out, out
     expired = board(monkeypatch, capsys)["expired_assignments"]
     assert [(e["task_id"], e["epoch"], e["session_id"], e["lease_until_active_tick"], e["active_clock"])
@@ -370,8 +372,6 @@ def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys
     for _ in range(2):  # a retried late reply keeps one held copy
         code, out = run(monkeypatch, capsys, WORK, "send", "--reply", hid, "build finished: PR #12")
         assert code != 0 and "epoch 1" in out, out
-    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
-    assert code != 0 and "expired" in out, out
     assert replies_from(conn, WORK) == []
     held = board(monkeypatch, capsys)["held_replies"]
     assert [(h["task_id"], h["epoch"], h["reply_to"], h["session_id"], h["body"]) for h in held] == [
@@ -379,6 +379,10 @@ def test_long_job_completion_after_expiry_is_held_once(conn, monkeypatch, capsys
     task = tasks.get(conn, tid)
     assert (task.state, task.note) == ("working", None)
     assert lease_until(conn, tid, 1) == LEASE  # a held reply renews nothing
+    # #236: the completion ACK itself lands (nobody took the task over); the held reply stays for review
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "completed")
+    assert code == 0, out
+    assert tasks.get(conn, tid).state == "done"
 
 
 def test_expired_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
@@ -389,7 +393,7 @@ def test_expired_reply_via_python_mcp_is_held_once(conn, monkeypatch, capsys):
     for _ in range(2):
         out = mcp("send", to=f"session:{DISP}", reply_to=hid, body="late result", session=WORK)
         assert "epoch 1" in out, out
-    out = mcp("ack", id=hid, session=WORK, state="completed")
+    out = mcp("ack", id=hid, session=WORK, state="accepted")
     assert "expired" in out, out
     assert replies_from(conn, WORK) == []
     held = board(monkeypatch, capsys)["held_replies"]
@@ -423,7 +427,7 @@ def test_heartbeat_renews_only_the_named_assignment(conn, monkeypatch, capsys):
     assert lease_until(conn, first, 1) == LEASE - 100 + LEASE
     assert lease_until(conn, second, 1) == LEASE
     clock.run(100)
-    code, out = run(monkeypatch, capsys, WORK, "ack", hid2, "--state", "completed")
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid2, "--state", "accepted")
     assert code != 0 and "expired" in out, out
     assert tasks.get(conn, first).state == "working"
     assert run(monkeypatch, capsys, WORK, "task", "set", str(first), "--next", "still going")[0] == 0
@@ -650,3 +654,29 @@ def test_launch_intent_is_bound_once_per_task_epoch(conn, monkeypatch, capsys):
         assignment.intend_launch(conn, tid, 1, NOW)
     assert [(i["task_id"], i["epoch"], i["state"]) for i in board(monkeypatch, capsys)["launch_intents"]] == [
         (tid, epoch, "pending")]
+
+
+def test_finishing_ack_after_expiry_still_refused_once_reassigned(conn, monkeypatch, capsys):
+    """#236 exception is only for the newest epoch: once the task was handed to another session, the old
+    owner's completed/failed ACK stays refused (Stale) and the new owner's assignment is untouched."""
+    lease(conn)
+    clock = Listener(conn)
+    tid, hid = accepted(conn, monkeypatch, capsys)
+    clock.run(LEASE)
+    src = json.loads(conn.execute("SELECT refs FROM message WHERE id = ?", (hid,)).fetchone()[0])[0].removeprefix("#")
+    handoff(conn, src, to=OTHER, now=NOW - 300)
+    for state in ("completed", "failed"):
+        code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", state)
+        assert code != 0, out
+    assert tasks.get(conn, tid).state != "done"
+    assert [(e, s) for e, s, _ in active(conn, tid)][-1][1] == OTHER
+
+
+def test_failed_ack_after_expiry_lands(conn, monkeypatch, capsys):
+    lease(conn)
+    clock = Listener(conn)
+    tid, hid = accepted(conn, monkeypatch, capsys)
+    clock.run(LEASE + 60)
+    code, out = run(monkeypatch, capsys, WORK, "ack", hid, "--state", "failed")
+    assert code == 0, out
+    assert tasks.get(conn, tid).state == "failed"

@@ -9,6 +9,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Fixed
 
 - Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
+- A worker whose assignment lease ran out can still close its task with a `completed` or `failed` ACK, as long as the task was not handed to another session. Before, the ACK was refused as expired and the task stayed open on the board. Other writes from an expired session (accepted ACK, `task set`, heartbeat, task-linked replies) are still refused or held, and a reassigned task still refuses the old owner. (#236)
+- When a worker closes a handoff as completed or failed but its last terminal message ends with a question, stoner now tells the session that sent the handoff (usually the dispatcher), with the end of that message. Decisions asked only in the terminal while the reply said "done" no longer go unseen. (#236)
 
 ## [0.2.8] - 2026-12-13
 
