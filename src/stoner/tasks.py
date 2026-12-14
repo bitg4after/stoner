@@ -37,6 +37,17 @@ _EN = {
         "[stoner] task #{id} was superseded by another handoff ({note}, new handoff #{msg}). Stop working on it — "
         "starting or completing the old handoff is no longer recorded.",
     "대체됨 → handoff {msg}": "superseded by handoff {msg}",
+    "후속 지시 #{msg}: {text}": "follow-up #{msg}: {text}",
+    "--follow-up 은 handoff 에만": "--follow-up works only with a handoff",
+    "--follow-up 은 --supersedes·--reassign 과 같이 못 씀": "--follow-up cannot be combined with --supersedes or --reassign",
+    "--follow-up 은 지금 dispatcher 세션에서만 (호출이 그 세션에서 왔는지 확인됨)":
+        "--follow-up works only from the current dispatcher session (verified to come from that session)",
+    "--follow-up 은 session:<id> 하나에만 (그 세션이 맡은 할 일에 붙임)":
+        "--follow-up works only with one session:<id> (it attaches to a task that session holds)",
+    "--follow-up: 할 일 #{id} 없음": "--follow-up: no task #{id}",
+    "--follow-up: 할 일 #{id} 는 이미 끝남 ({state})": "--follow-up: task #{id} is already finished ({state})",
+    "--follow-up: 할 일 #{id} 는 받는 세션이 맡고 있지 않음 (맡은 세션: {owner})":
+        "--follow-up: task #{id} is not held by the receiving session (held by: {owner})",
     "--supersedes 는 handoff 에만": "--supersedes works only with a handoff",
     "--supersedes 는 지금 dispatcher 세션에서만 (호출이 그 세션에서 왔는지 확인됨)":
         "--supersedes works only from the current dispatcher session (verified to come from that session)",    "--supersedes: 할 일 #{id} 없음": "--supersedes: no task #{id}",
@@ -341,10 +352,72 @@ def _channel_request(conn, message_id: str) -> tuple[str, str, str] | None:
     return (row[0], row[1], row[2] or "") if row else None
 
 
+def check_follow_up(conn, kind: str, sender: str, to_type: str, to_value: str | None, task_id,
+                    lineage: dict[int, str | None] | None, *, combined: bool = False) -> int | None:
+    """send --follow-up <task> (MCP follow_up): the gate, before the message is written. A dispatcher handoff that is
+    a follow-up instruction (stop, a pointer, more detail) for a task the receiving session already holds. Only from
+    the current dispatcher in its own process tree (same check as --supersedes), only to the one session that holds
+    the open task through its active assignment. Without --follow-up a dispatcher handoff is a new task as before
+    (PR #281 review: guessing 'follow-up' from the recipient being busy hid real new work from the board and failover).
+    combined: --supersedes or --reassign was also given. Returns the task id; ValueError writes nothing."""
+    from stoner import assignment, ingress, mailbox
+    if task_id is None:
+        return None
+    tid = int(str(task_id).lstrip("#"))
+    if kind != "handoff":
+        raise ValueError(t("--follow-up 은 handoff 에만"))
+    if combined:
+        raise ValueError(t("--follow-up 은 --supersedes·--reassign 과 같이 못 씀"))
+    if to_type != "session" or not to_value:
+        raise ValueError(t("--follow-up 은 session:<id> 하나에만 (그 세션이 맡은 할 일에 붙임)"))
+    assignment.begin(conn)
+    if not (ingress.is_active_dispatcher(conn, sender)
+            and mailbox.runs_under_session(conn, sender, lineage, allow_legacy=True)):
+        raise ValueError(t("--follow-up 은 지금 dispatcher 세션에서만 (호출이 그 세션에서 왔는지 확인됨)"))
+    row = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+    if not row:
+        raise ValueError(t("--follow-up: 할 일 #{id} 없음", id=tid))
+    if row[0] not in OPEN_STATES:
+        raise ValueError(t("--follow-up: 할 일 #{id} 는 이미 끝남 ({state})", id=tid, state=row[0]))
+    held = conn.execute("SELECT session_id FROM assignment WHERE task_id = ? AND ended_at IS NULL", (tid,)).fetchone()
+    me = store.resolve_session(conn, to_value)
+    if not held or store.resolve_session(conn, held[0]) != me:
+        raise ValueError(t("--follow-up: 할 일 #{id} 는 받는 세션이 맡고 있지 않음 (맡은 세션: {owner})",
+                           id=tid, owner=held[0][:8] if held else "-"))
+    return tid
+
+
+def attach_follow_up(conn, task_id: int, msg_id: str, subject: str | None, body: str, now: float) -> None:
+    """A checked follow-up handoff (check_follow_up) joins its task: no task row, no assignment, no lease of its own,
+    so failover never launches a session for it (12-12: a 'stop' handoff became task #845 and launched a new session)
+    and the holder's PostToolUse renewal keeps working (holdings == 1). task_followup keeps every follow-up (history,
+    and what oprequest._taken reads); the note gets the newest in front of the earlier ones (not overwritten)."""
+    conn.execute("INSERT OR IGNORE INTO task_followup (message_id, task_id, created_at) VALUES (?, ?, ?)",
+                 (msg_id, task_id, now))
+    prev = conn.execute("SELECT note FROM task WHERE id = ?", (task_id,)).fetchone()
+    new = _one_line(t("후속 지시 #{msg}: {text}", msg=msg_id, text=subject or body), NOTE_MAX)
+    note = _one_line(f"{new} · {prev[0]}", NOTE_MAX) if prev and prev[0] else new
+    conn.execute("UPDATE task SET note = ?, updated_at = ? WHERE id = ?", (note, now, task_id))
+
+
+def follow_up_of(conn, message_id: str) -> int | None:
+    """The task a follow-up handoff joined (attach_follow_up), or None."""
+    try:
+        row = conn.execute("SELECT task_id FROM task_followup WHERE message_id = ?", (message_id,)).fetchone()
+    except sqlite3.OperationalError:  # ledger not upgraded yet
+        return None
+    return row[0] if row else None
+
+
 def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to_type: str, to_value: str | None,
-            refs, reply_to: str | None, subject: str | None, body: str, now: float, reassign: bool = False) -> None:
+            refs, reply_to: str | None, subject: str | None, body: str, now: float, reassign: bool = False,
+            follow_up: int | None = None) -> None:
     """reassign: a handoff citing a channel request whose task another session still holds live takes that task
-    over only with it; otherwise the handoff is a separate job and gets its own task row (no source_id)."""
+    over only with it; otherwise the handoff is a separate job and gets its own task row (no source_id).
+    follow_up: the task a checked --follow-up handoff joins (check_follow_up): no task row of its own."""
+    if follow_up is not None and kind == "handoff":
+        attach_follow_up(conn, follow_up, msg_id, subject, body, now)
+        return
     if kind == "handoff" and refs:
         from stoner import mailbox
         req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
