@@ -209,7 +209,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
          ticket_key=None, refs=(), reply_to=None, priority="normal", ttl=DEFAULT_TTL, external_ok=False,
          attach=(), tags=(), tag_new=None, body_limit=BODY_LIMIT, sender_verified: bool | None = None,
          reassign: bool = False, new_session: bool = False, lineage: dict[int, str | None] | None = None,
-         supersedes=(), choices=None) -> str:
+         supersedes=(), choices=None, follow_up: int | None = None) -> str:
     """supersedes: handoff 만, 지금 dispatcher 세션 프로세스에서 부를 때만. 이 handoff 가 대체하는 열린 할 일 번호들 — 같은 트랜잭션에서 declined 로
     닫고 배정을 'superseded' 로 끝냄 (lease failover 가 옛 일에 세션을 또 띄우지 않게, #265). tasks.check_supersedes.
     reassign: handoff 만. 같은 채널 원문을 다른 세션이 살아서 맡고 있어도 그 할 일을 넘겨받음 (없으면 따로 한 줄, tasks.on_send).
@@ -223,7 +223,9 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     attach: 채널로 보낼 파일 경로 (channel 주소만, 허용 폴더 안, 50MB 이하).
     tags: handoff 만, 정의된 태그만 (tags.require_defined). ticket_key 가 있으면 그 작업에 바로, 이 handoff 의 할 일 줄에도,
     받은 세션이 작업한 작업에는 tags.settle 이 붙임. tag_new: '이름=설명' 새 태그를 만들어 같이 붙임 (dispatcher·터미널만,
-    tags.new_notice 로 알림)."""
+    tags.new_notice 로 알림).
+    follow_up: handoff 만, 지금 dispatcher 가 받는 세션이 맡은 열린 할 일 번호를 줄 때 (send --follow-up). 새 할 일·배정·lease
+    없이 그 할 일의 후속 지시로 붙음 (tasks.check_follow_up·attach_follow_up). 주지 않으면 dispatcher handoff 는 새 할 일."""
     if choices is not None:
         from stoner import reply_choices
         if kind != "reply" or not reply_to:
@@ -240,7 +242,7 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
     if attach and to_type not in ("channel", "net"):  # net: agentnet 이 여러 tx 로 나눠 게시 (크기 상한 net_attach_max_kb)
         raise ValueError(t("첨부는 channel 주소로 보낼 때만"))
     files = list(dict.fromkeys(str(check_attachment(conn, a)) for a in attach))
-    if (reassign or supersedes) and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
+    if (reassign or supersedes or follow_up is not None) and lineage is None:  # 첫 쓰기(새 태그) 전에: 계보 조회 동안 쓰기 잠금을 잡지 않게
         lineage = _ancestors(os.getpid())
     names = tag_mod.clean_all(tags)
     if names and kind != "handoff":
@@ -275,6 +277,9 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         # 앞부분(8자)으로 보내도 전체 ID 로 저장 (pending_for 는 전체 ID 로만 맞춤). 합쳐진 옛 세션 ID 면 지금 세션으로
         to_value = store.resolve_session(conn, store.expand_session(conn, to_value))
         kind, priority = _dispatcher_wake(conn, kind, sender, to_value, refs, priority)
+    # 받는 세션 주소를 정한 뒤, 메시지를 기록하기 전: 거절이면 아무것도 안 씀
+    follow_up = tasks.check_follow_up(conn, kind, sender, to_type, to_value, follow_up, lineage,
+                                      combined=bool(reassign or superseded))
     if to_type == "ticket" and not ticket_key:
         ticket_key = to_value
     if _unguardable(conn, to_type, to_value) and _guarded_send(conn, sender, now, refs, reply_to):
@@ -300,7 +305,8 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
             tag_mod.add_auto(conn, unit, names, now, f"msg:{msg_id}")
     # 사용자 채널 요청을 넘긴 handoff·그 답장 → 할 일표 (Rust stoner-mcp 는 이 경우 Python 에 넘김)
     tasks.on_send(conn, msg_id, kind=kind, sender=sender, to_type=to_type, to_value=to_value, refs=refs,
-                  reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign)
+                  reply_to=reply_to, subject=subject, body=body, now=now, reassign=reassign,
+                  follow_up=follow_up)
     if kind == "handoff" and to_type == "session" and sender_verified is True and is_dispatcher(conn, sender):
         # Bind the verification only to the assignment created by this send, for the actual recipient.
         conn.execute("UPDATE assignment SET verified_dispatcher_handoff_id = ? "
