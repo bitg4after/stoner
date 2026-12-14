@@ -1005,3 +1005,40 @@ def test_brew_upgrade_and_read_only_check(capsys, fake_homebrew, monkeypatch):
     assert brew_calls[1] == "upgrade bitg4after/tap/stoner"
     assert all(str(exe) in path.read_text() for path in configs)
     assert link.is_symlink()
+
+
+def test_listen_restart_bootstraps_when_unloaded(monkeypatch, capsys):
+    """#216: plist 는 있는데 launchd 에서 내려가 있으면 kickstart('Could not find service') 대신 다시 등록."""
+    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
+    install.listen_plist_path().write_text("x")
+    calls = []
+
+    def fake_run(args, **kw):
+        calls.append(args)
+        rc = 113 if args[1] == "print" else 0  # print 실패 = 안 올라와 있음
+        return subprocess.CompletedProcess(args, rc, "", "")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert install.restart_listen() is True
+    assert [c[1] for c in calls] == ["print", "bootstrap"]
+    assert calls[1][3] == str(install.listen_plist_path())
+    assert "다시 등록함" in capsys.readouterr().out
+
+
+def test_listen_restart_kickstarts_when_loaded(monkeypatch):
+    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
+    install.listen_plist_path().write_text("x")
+    calls = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda args, **kw: calls.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    assert install.restart_listen() is True
+    assert [c[1] for c in calls] == ["print", "kickstart"]
+
+
+def test_listen_restart_reports_bootstrap_failure(monkeypatch, capsys):
+    install.listen_plist_path().parent.mkdir(parents=True, exist_ok=True)
+    install.listen_plist_path().write_text("x")
+    monkeypatch.setattr(install, "BOOTSTRAP_RETRIES", 0)
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
+        args, 113 if args[1] == "print" else 5, "", "Bootstrap failed: 5: Input/output error"))
+    assert install.restart_listen() is False
+    assert "install-listen" in capsys.readouterr().out
