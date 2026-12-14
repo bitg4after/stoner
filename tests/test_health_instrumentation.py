@@ -55,11 +55,13 @@ def test_guard_records_only_prompts_it_shows_without_command_text():
     conn = store.connect()
     with conn:
         store.insert_session(conn, "s1", "claude", None, [], "/repo", None, time.time())
-    secret = "stoner config set telegram_allowed_users 4242"
-    assert _check("s1", "Bash", {"command": secret}, "tu-ask") == guard.ASK
+    # stoner 자기 보호는 확인창을 안 띄움 (0.2.9) → 기록도 없음
+    assert _check("s1", "Bash", {"command": "stoner config set telegram_allowed_users 4242"}, "tu-self") is None
     assert _check("s1", "Bash", {"command": "ls"}, "tu-allow") in (None, "allow")
-    with conn:  # 표시가 붙은 세션의 비밀값 읽기는 확인창 없이 거부
+    with conn:  # 표시가 붙은 세션: push 는 확인, 비밀값 읽기는 확인창 없이 거부
         conn.execute("INSERT INTO session_guard VALUES ('s1', 'UBOB', 1.0)")
+    secret = "git push origin telegram-4242"
+    assert _check("s1", "Bash", {"command": secret}, "tu-ask") == guard.ASK
     secret_file = str(guard._home() / ".aws/credentials")
     assert _check("s1", "Read", {"file_path": secret_file}, "tu-deny") == guard.DENY
     raw = conn.execute("SELECT summary || payload FROM event_log WHERE kind = ?", (health.GUARD_PROMPT,)).fetchall()

@@ -77,6 +77,9 @@ _EN = {
         "Away mode off — answer permission prompts on the computer (you are notified here after 6 s). Turn on: /away on",
     "사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)": "person-to-person messages are not supported on this channel (Slack relay mode only)",
     "보내기 전 확인을 받을 대화 없음": "no conversation to ask for confirmation before sending",
+    "받는 사람 '{to}' 을 relay 에서 못 찾음 — 상대가 Slack 에서 /stoner-link 로 연결했는지 확인하거나 Slack ID(U…)로 보낼 것 ({err})":
+        "recipient '{to}' not found on the relay — check that they linked with /stoner-link in Slack, or send to their "
+        "Slack ID (U…) ({err})",
     "텍스트만 받음": "only text is supported",
     "⚠️ 설정 변경: {key} ({old} → {new})": "⚠️ setting changed: {key} ({old} → {new})",
     "(없음)": "(none)",
@@ -199,6 +202,7 @@ HELP = {
           "· /to <주소> 내용 → 그 주소로 바로 넘김 (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → 자리 비움: 권한 확인을 여기서 받아 답함 (Claude·Codex, 답 없으면 거부)\n"
           "· /pending → 열린 확인 창 목록, 버튼이 만료됐으면 새 버튼 (디스패처를 거치지 않음)\n"
+          "· /approval → 원격 승인 세션 남은 시간 (이 대화에 말을 보내면 8시간 시작, 그동안 위험 작업도 버튼) · /revoke → 끝냄\n"
           "· /grant → '같은 종류 허용' 목록 · /grant log → 최근 자동 허용 · /grant clear → 모두 끄기\n"
           "· /dispatcher [new|back] → 디스패처 상태 · 새 디스패처로 교체 · 직전 디스패처로 되돌림 (디스패처를 거치지 않음)\n"
           "· /run <코드> → 승인 전용 대화에서만: 등록된 스크립트 실행 승인 (디스패처·모델을 거치지 않음, 기본 꺼짐)\n"
@@ -211,6 +215,8 @@ HELP = {
           "· /to <address> text → hand off to that address (session:ID · ticket:KEY · agent:codex …)\n"
           "· /away on|off → away mode: answer permission prompts here (Claude and Codex, denied if unanswered)\n"
           "· /pending → open permission prompts, with new buttons if the old ones expired (bypasses the dispatcher)\n"
+          "· /approval → time left in the remote approval session (any message here starts 8 h; risky actions get "
+          "buttons meanwhile) · /revoke → end it\n"
           "· /grant → active 'allow this kind' grants · /grant log → recent auto-allows · /grant clear → turn them all off\n"
           "· /dispatcher [new|back] → dispatcher status · replace with a new one · return to the previous one "
           "(bypasses the dispatcher)\n"
@@ -417,13 +423,25 @@ def work_prompt(title: str | None = None, engine: str = "claude") -> str:
 
 
 WORK_TITLE_MAX = 40
+# 본문 맨 앞 지시 머리줄 ('[dispatcher / 사용자 터미널 #… "원문…"]') 과 '문제:'·'할 일:' 같은 칸 이름은 제목에서 뺌
+WORK_TITLE_LABEL = re.compile(r"^(문제|할 일|요청|작업|목표|배경|problem|task|request|goal)\s*:\s*", re.IGNORECASE)
+
+
+def _title_line(text: str) -> str:
+    line = " ".join(text.split())
+    if line.startswith("["):
+        if line.endswith("]"):
+            return ""  # 줄 전체가 머리줄
+        if "] " in line:
+            line = line[line.index("] ") + 2:].strip()  # 머리줄 뒤에 이어 쓴 내용
+    return WORK_TITLE_LABEL.sub("", line).strip()
 
 
 def work_title(subject: str | None, body: str) -> str | None:
-    """새 작업 세션의 이름 (claude --name·탭 제목): 넘긴 일의 제목, 없으면 본문 첫 줄. 길면 자름.
-    안내문(WORK_PROMPT)이 모든 작업 세션에 같아서 자동 제목이 다 'stoner handoff 작업 세션' 처럼 나오는 것을 막음."""
-    for text in (subject or "", *body.splitlines()):
-        title = " ".join(text.split())
+    """새 작업 세션의 이름 (claude --name·탭 제목): 넘긴 일의 제목, 없으면 본문에서 머리줄([dispatcher / …])을 뺀 첫 줄.
+    길면 자름. 안내문(WORK_PROMPT)이 모든 작업 세션에 같아서 자동 제목이 다 'stoner handoff 작업 세션' 처럼 나오는 것을 막음."""
+    for text in (subject or "", *(body or "").splitlines()):
+        title = _title_line(text)
         if title:
             return title if len(title) <= WORK_TITLE_MAX else title[:WORK_TITLE_MAX - 1].rstrip() + "…"
     return None
@@ -560,6 +578,7 @@ class Routed:
     edit_buttons: list = field(default_factory=list)  # edit 할 때 내리지 않고 바꿔 달 버튼 줄 (승인 대화 2단계 확인, userrun.py)
     block: str | None = None    # relay 받는 사람 정책에서 막을 사람 (사람 간 메시지 [차단])
     run: object | None = None   # 코드가 맞은 사용자 승인 실행 (userrun.Pin). 메모리로만 넘김 → step 이 실행 스레드로
+    notice: str | None = None   # reply 와 따로 보낼 안내 (원격 승인 세션 시작, approval_session.py)
 
 
 def _relay(conn, m: Inbound) -> bool:
@@ -671,7 +690,23 @@ def _send(conn, m: Inbound, to_type: str, to_value: str, body: str, now: float) 
     return msg_id
 
 
+APPROVAL_COMMANDS = ("revoke", "approval")
+
+
 def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
+    """받은 말 하나를 처리. 허용 사용자가 1:1 대화로 직접 보낸 말이면 원격 승인 세션을 시작함 (approval_session.py,
+    이미 있으면 그대로). 세션을 끝내거나 보는 명령(/revoke·/approval) 자체는 시작하지 않음."""
+    from stoner import approval_session
+    r = _route(conn, m, now)
+    cmd = COMMAND_RE.match(m.text.strip())
+    if (r.status in ("routed", "memo", "command") and not m.callback_id and not m.peer and not m.forwarded
+            and m.text.strip() and not (cmd and cmd.group(1).lower() in APPROVAL_COMMANDS)
+            and is_dm(m.channel, m.home_ref or m.thread_ref) and not _relay(conn, m)):
+        r.notice = approval_session.touch(conn, m.channel, m.author_id, now)
+    return r
+
+
+def _route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
     from stoner import userrun
     # 사용자 승인 원격 실행 (userrun.py): 다른 분류·우편함·dispatcher 보다 먼저. 여기서 끝난 말은 모델 쪽으로 넘어가지 않음
     if hit := userrun.channel_command(conn, m, now):
@@ -777,6 +812,10 @@ def route(conn: sqlite3.Connection, m: Inbound, now: float) -> Routed:
             from stoner import batch
             batch.repost()  # 2건 이상이면 묶음 승인 글도 승인 전용 대화 맨 아래에 다시 (batch.py)
             return Routed("command", reply=remote.pending(conn, now, m.thread_ref, f"{m.channel}:{m.author_id}"))
+        if name in APPROVAL_COMMANDS:  # 원격 승인 세션 끝내기·남은 시간 (approval_session.py, 디스패처를 거치지 않음)
+            from stoner import approval_session
+            return Routed("command", reply=approval_session.revoke(m.channel) if name == "revoke"
+                          else approval_session.status(conn, m.channel, now))
         if name == "grant":  # '같은 종류 허용' 목록·끄기 (디스패처를 거치지 않음, grant.py)
             from stoner import grant
             return Routed("command", reply=grant.channel_command(conn, rest, now))
@@ -981,8 +1020,27 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
     from stoner import guard, peer
+    edit = getattr(ch, "edit_message", None)
+
+    def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
+        if edit and thread_ref and preview:
+            try:
+                edit(thread_ref, preview, text)
+            except ChannelError as e:
+                log(t("보내기 실패: #{id} {err}", id="-", err=e))
+
+    # [보내기] 를 안 누른 채 만료된 미리보기: 안 보냈다고 적어 둠 (전에는 confirm 으로 남아 보낸 것처럼 보였음)
+    for msg_id, to, uid, name, thread_ref, preview in conn.execute(
+            "SELECT m.id, m.to_value, o.resolved_user, o.resolved_name, o.thread_ref, o.external_id FROM message m "
+            "JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' AND o.status = ? "
+            "AND m.expires_at IS NOT NULL AND m.expires_at <= ?", (peer.CONFIRM, now)).fetchall():
+        with conn:
+            conn.execute("UPDATE outbound SET status = 'expired', updated_at = ? WHERE message_id = ?", (now, msg_id))
+        edit_preview(thread_ref, preview, peer.t("⌛ [보내기] 를 누르지 않아 {to} 에게 안 보냄 (만료)",
+                                                 to=peer.recipient_label(to, uid, name)))
     rows = conn.execute(
-        "SELECT m.id, m.sender, m.body, m.to_value, o.status, COALESCE(o.attempts, 0), o.resolved_user FROM message m "
+        "SELECT m.id, m.sender, m.body, m.to_value, o.status, COALESCE(o.attempts, 0), o.resolved_user, "
+        "o.resolved_name, o.thread_ref, o.external_id FROM message m "
         "LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' "
         "AND (m.expires_at IS NULL OR m.expires_at > ?) "
         "AND (o.message_id IS NULL OR o.status = ? OR (o.status IN ('failed', 'unconfirmed') AND o.attempts < ?)) "
@@ -992,9 +1050,11 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     send_buttons = getattr(ch, "send_buttons", None)
     sent = 0
     resolve = getattr(ch, "resolve_peer", None)
-    for msg_id, sender, body, to, prev, attempts, resolved in rows:
+    for msg_id, sender, body, to, prev, attempts, resolved, name, thread_ref, preview in rows:
         footer = _footer(conn, sender, msg_id)
         status, ext, err = "failed", None, None
+        if prev not in (peer.APPROVED, "failed"):  # 미리보기 글은 [보내기] 뒤(재시도 포함)에만 고침
+            thread_ref = preview = None
         if not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
         elif prev in (None, "unconfirmed") and to not in guard.peers_of(conn, sender) - {guard.RELAY}:  # 확인 전 → 미리보기
@@ -1007,6 +1067,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
                     # 미리보기 때 확정한 Slack ID 로 보냄 → [보내기] 전에 누가 같은 이름으로 바꿔도 대상이 안 바뀜
                     target = _resolve_peer(resolve, to)
                     resolved = target.get("user_id") if target else None
+                    name = target.get("name") if target else None
                     text, buttons = peer.confirm_notice(to, _sender_label(conn, sender), body, msg_id, target)
                     ext = send_buttons(thread_ref, text, buttons)
                     status = peer.CONFIRM
@@ -1014,22 +1075,34 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
                     err = str(e)
                     if getattr(e, "code", None) in ("user_unknown", "email_unsupported"):
                         attempts = OUTBOUND_MAX_ATTEMPTS - 1
+                    if getattr(e, "code", None) == "user_unknown":  # #258: 이름으로 못 찾음 (relay 에 연결한 사람만 찾음)
+                        err = t("받는 사람 '{to}' 을 relay 에서 못 찾음 — 상대가 Slack 에서 /stoner-link 로 연결했는지 "
+                                "확인하거나 Slack ID(U…)로 보낼 것 ({err})", to=to, err=err)
         else:
+            label = peer.recipient_label(to, resolved, name)
             try:
                 ext = send_peer(resolved or to, body, footer)
                 status = "sent"
+                edit_preview(thread_ref, preview, peer.t(peer.SENT_NOTICE, to=label))
             except ChannelError as e:
                 err = str(e)
                 # 받는 사람이 없거나 허용하지 않음 → 다시 해도 같음
                 if getattr(e, "status", None) in (400, 403, 404):
                     attempts = OUTBOUND_MAX_ATTEMPTS - 1
+                if attempts + 1 >= OUTBOUND_MAX_ATTEMPTS:  # 마지막 시도: '보내는 중' 으로 남기지 않음
+                    edit_preview(thread_ref, preview, peer.t("❌ {to} 에게 못 보냄: {err}", to=label, err=err))
+                else:
+                    ext = preview  # 다시 할 때 미리보기 글을 계속 고칠 수 있게
+        keep_thread = thread_ref or (default_thread(conn, ch.name) if status == peer.CONFIRM else None)
         with conn:
             conn.execute(
                 "INSERT INTO outbound (message_id, channel, thread_ref, external_id, status, attempts, error, updated_at, "
-                "resolved_user) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET "
+                "resolved_user, resolved_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET "
+                "thread_ref = excluded.thread_ref, "
                 "external_id = excluded.external_id, status = excluded.status, attempts = excluded.attempts, "
-                "error = excluded.error, updated_at = excluded.updated_at, resolved_user = excluded.resolved_user",
-                (msg_id, ch.name, ext, status, attempts + 1, err, now, resolved))
+                "error = excluded.error, updated_at = excluded.updated_at, resolved_user = excluded.resolved_user, "
+                "resolved_name = excluded.resolved_name",
+                (msg_id, ch.name, keep_thread, ext, status, attempts + 1, err, now, resolved, name))
         if status == "sent":
             sent += 1
             log(t("보냄: #{id} → {channel}", id=msg_id, channel=f"{ch.name} user:{to}"))
@@ -1203,10 +1276,14 @@ class LaunchProfile:
             raise ValueError(t("모델 ID 형식이 잘못됨"))
         object.__setattr__(self, "model", model)
 
-    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False) -> list[str]:
+    def argv(self, session_id: str, prompt: str, name: str | None, absolute: bool = False,
+             worker: bool = False) -> list[str]:
         binary = (shutil.which(self.engine) if absolute else None) or self.engine
         args = [binary, "--model", self.model]
         if self.engine == "claude":
+            if worker:  # PreToolUse 원격 답 기다리기(hookdecide)는 stoner 가 띄운 Claude 작업 세션에서만 켜짐
+                from stoner import hookdecide
+                args = ["env", f"{hookdecide.ENV}=1", *args]
             args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
@@ -1295,7 +1372,8 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
 
 
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, tab_title: str | None = None) -> Path:
+                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, worker: bool = False,
+                   tab_title: str | None = None) -> Path:
     """Keep terminal input short by running the agent from a self-removing script.
     tab_title: cmux 탭 이름 (없으면 cmux_tab 일 때 name)."""
     prompt = dispatcher_prompt() if prompt is None else prompt
@@ -1304,7 +1382,7 @@ def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: s
     title = tab_title or (name if cmux_tab else None)
     tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(title)} '
            ">/dev/null 2>&1\n") if title else ""
-    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True))
+    agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True, worker=worker))
     path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
     return path
@@ -1315,13 +1393,14 @@ def spawn_command(template: str, session_id: str, cwd: str, prompt: str | None =
     """Quote template bindings and use one launch profile for inline and script-based launchers."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     title = name or "stoner-work"
-    agent = shlex.join(profile.argv(session_id, prompt, name))
+    worker = template in WORK_TEMPLATES.values()
+    agent = shlex.join(profile.argv(session_id, prompt, name, worker=worker))
     inline = None
     if template == DISPATCHER_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} {prompt}"
     elif template == WORK_TEMPLATES["tmux"]:
         inline = "claude --session-id {session_id} --name {name} {prompt}"
-        agent = shlex.join(profile.argv(session_id, prompt, title))
+        agent = shlex.join(profile.argv(session_id, prompt, title, worker=True))
     if inline:
         template = template.replace(inline, "{agent_argv}")
     values = {"{session_id}": session_id, "{prompt}": prompt, "{cwd}": cwd, "{claude}": agent,
@@ -1354,7 +1433,7 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
             tab_title = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
-                                profile=profile, tab_title=tab_title)
+                                profile=profile, worker=template in WORK_TEMPLATES.values(), tab_title=tab_title)
     from stoner.proc import command_args
     command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
@@ -2060,6 +2139,11 @@ def _reply_each(ch: Channel, done: list[tuple[Inbound, Routed]], log=_log,
                 except ChannelError as e:
                     log(t("보내기 실패: #{id} {err}", id="-", err=e))
             continue
+        if r.notice:  # 원격 승인 세션 시작 안내 (답·반응과 따로 한 글)
+            try:
+                ch.reply(m.thread_ref, r.notice, None)
+            except ChannelError as e:
+                log(t("보내기 실패: #{id} {err}", id=r.message_id or "-", err=e))
         if r.react and conn is not None and _react(conn, ch, m.channel, m.thread_ref, m.external_id, r.react, log):
             continue
         if r.reply:
@@ -2343,6 +2427,8 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
     exceptions = threading.Thread(target=guard_exception.serve, args=(stop, _log), daemon=True)  # 훅 → 일회 예외 소진
     from stoner import workapprove  # 작업 단위 승인: 범위는 이 listen 메모리에만 (serve 가 시작할 때 비움)
     works = threading.Thread(target=workapprove.serve, args=(stop, _log), daemon=True)  # 훅 → 범위 확인
+    from stoner import hookdecide  # PreToolUse 원격 답: 답은 이 listen 메모리에만
+    decides = threading.Thread(target=hookdecide.serve, args=(stop, _log), daemon=True)  # 훅 ↔ 채널·웹 답
     backoff = 1
     heartbeat_at = None
     upgraded = _upgrade_watch()  # brew upgrade 뒤 옛 코드로 계속 돌지 않게 (받은 말은 커서와 함께 적재된 뒤라 잃지 않음)
@@ -2351,6 +2437,7 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         scopes.start()
         exceptions.start()
         works.start()
+        decides.start()
         from stoner import listen_stall
         while True:
             listen_stall.beat()  # 감시기가 받기 루프 멈춤을 알아챔 (listen_stall.check)

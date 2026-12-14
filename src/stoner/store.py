@@ -748,7 +748,7 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               ("pull_request", "body", "TEXT"), ("pull_request", "reviews", "TEXT"), ("pull_request", "files", "TEXT"),
               ("pull_request", "details_at", "REAL"), ("agent_session", "cmux_surface", "TEXT"),
               ("inbound", "reaction", "TEXT"), ("agent_session", "waiter_until", "REAL"), ("remote_ask", "mode", "TEXT"),
-              ("remote_ask", "truncated", "INTEGER NOT NULL DEFAULT 0"), ("outbound", "resolved_user", "TEXT"),
+              ("remote_ask", "truncated", "INTEGER NOT NULL DEFAULT 0"), ("outbound", "resolved_user", "TEXT"), ("outbound", "resolved_name", "TEXT"),
               ("remote_ask", "forwarded_at", "REAL"), ("remote_ask", "forward_msg", "TEXT"), ("remote_ask", "ask_msg", "TEXT"),
               ("remote_ask", "origin_at", "REAL"), ("memo", "kind", "TEXT"), ("memo", "source", "TEXT"),
               ("memo", "until_at", "REAL"), ("memo", "changed_at", "REAL"), ("remote_ask", "full_summary", "TEXT"),
@@ -777,6 +777,8 @@ MIGRATIONS = [("agent_session", "messaging_socket", "TEXT"), ("worktree", "is_ba
               # dispatcher 가 올린 Codex 위험 확인창 (remote.escalate): 그 cmux 탭과 화면 확인창 본문 해시. 키는 같은 탭·같은 해시일 때만
               ("remote_ask", "escalated_surface", "TEXT"), ("remote_ask", "screen_hash", "TEXT"),
               ("remote_ask", "escalate_note", "TEXT"),
+              # 확인 창을 연 세션의 작업 폴더 (dangerbrief: dispatcher 에 보이는 위험 작업 요약)
+              ("remote_ask", "cwd", "TEXT"),
               # 사람이 직접 남긴 메모의 경로 (memo.HUMAN_ORIGINS: top·terminal·channel). 비면 근거 없음 → 미리알림에 안 보냄
               ("memo", "origin", "TEXT"),
               # origin 을 붙인 때의 본문 해시 (memo.body_hash). 다른 경로가 본문을 바꾸면 달라져 사람 근거가 사라짐

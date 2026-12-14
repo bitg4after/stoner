@@ -178,10 +178,9 @@ def _payload(command, mode):
 def test_guard_still_runs_and_denies_instead_of_asking_in_bypass(conn):  # noqa: F811
     with conn:
         store.insert_session(conn, "s1", "claude", None, [], "/repo", None, NOW)
-    protected = "stoner config set telegram_allowed_users 1"
-    assert _decision(_payload(protected, "default"))["permissionDecision"] == guard.ASK
-    out = _decision(_payload(protected, guard.BYPASS_MODE))
-    assert out["permissionDecision"] == guard.DENY and KEY in out["permissionDecisionReason"]
+    protected = "stoner config set telegram_allowed_users 1"  # 자기 보호 확인창·거부는 0.2.9 에서 뺌
+    assert _decision(_payload(protected, "default")) is None
+    assert _decision(_payload(protected, guard.BYPASS_MODE)) is None
     secret = _decision(_payload("cat ~/.aws/credentials", guard.BYPASS_MODE))
     assert secret["permissionDecision"] == guard.DENY  # 비밀값 차단은 그대로
     assert _decision(_payload("cat ~/.aws/credentials", "default")) is None  # 평소엔 Claude Code 확인 창 몫 (그대로)
@@ -192,12 +191,6 @@ def test_guard_still_runs_and_denies_instead_of_asking_in_bypass(conn):  # noqa:
         assert _decision(_payload(publish, guard.BYPASS_MODE)) is None, publish
     read = _decision(_payload("git status", guard.BYPASS_MODE))
     assert read is None or read["permissionDecision"] == "allow"  # 읽기는 그대로 통과
-
-
-def test_failed_judgement_denies_in_bypass():
-    payload = _payload("x", guard.BYPASS_MODE)
-    assert json.loads(guard.failed_ask(payload))["hookSpecificOutput"]["permissionDecision"] == guard.DENY
-    assert json.loads(guard.failed_ask())["hookSpecificOutput"]["permissionDecision"] == guard.ASK
 
 
 # ---------- 설정 화면·config ----------

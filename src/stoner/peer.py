@@ -16,6 +16,8 @@ APPROVED_HEADER = (
     "이 요청을 받은 세션은 비밀값 읽기가 막히고 외부로 내보내기·되돌리기 어려운 일은 사용자 확인을 받음]"
 )
 
+SENT_NOTICE = "📨 {to} 에게 보냄 — 받는 사람이 [승인] 을 눌러야 그 사람 dispatcher 로 감 (24시간 안에 답이 없으면 자동 거절)"
+
 _EN = {
     "📨 {name} 의 요청 — 승인 전에는 어느 에이전트 세션에도 전달하지 않음":
         "📨 Request from {name} — not passed to any agent session until you approve",
@@ -42,6 +44,10 @@ _EN = {
     "취소": "Cancel",
     "📤 보내는 중 → {to}": "📤 Sending → {to}",
     "취소함 — {to} 에게 안 보냄": "Canceled — not sent to {to}",
+    SENT_NOTICE: "📨 Sent to {to} — it reaches their dispatcher only after they press [Approve] "
+                 "(declined automatically after 24 hours without an answer)",
+    "❌ {to} 에게 못 보냄: {err}": "❌ Could not send to {to}: {err}",
+    "⌛ [보내기] 를 누르지 않아 {to} 에게 안 보냄 (만료)": "⌛ Not sent to {to}: [Send] was not pressed before it expired",
 }
 t = i18n.translator(_EN)
 
@@ -71,6 +77,13 @@ def confirm_notice(to: str, sender: str, body: str, msg_id: str, target: dict | 
             [[(t("📤 보내기"), f"{SEND}:{msg_id}"), (t("취소"), f"{CANCEL}:{msg_id}")]])
 
 
+def recipient_label(to: str, user_id: str | None, name: str | None) -> str:
+    """받는 사람 표시: 미리보기 때 relay 가 확정한 이름 (Slack ID), 모르면 적은 주소 그대로 (#258: raw ID 만 보였음)."""
+    if name and user_id and name != user_id:
+        return f"{name} ({user_id})"
+    return name or user_id or to
+
+
 def legacy_approved_body(name: str, uid: str, text: str, body: str) -> bool:
     """Reconstruct either stored locale, including the mailbox length limit."""
     for template in (APPROVED_HEADER, _EN[APPROVED_HEADER]):
@@ -95,14 +108,17 @@ def answer_button(conn, channel: str, data: str, now: float, dispatcher: str
     누른 사람이 허용 사용자 본인인지는 ingress.route 가 먼저 판정함."""
     kind, _, ref = data.partition(":")
     if kind in (SEND, CANCEL):
-        row = conn.execute("SELECT m.to_value FROM message m JOIN outbound o ON o.message_id = m.id "
+        row = conn.execute("SELECT m.to_value, o.resolved_user, o.resolved_name FROM message m "
+                           "JOIN outbound o ON o.message_id = m.id "
                            "WHERE m.id = ? AND m.to_type = 'user' AND o.status = ?", (ref, CONFIRM)).fetchone()
         if not row:
             return t("이미 처리됨"), None, None
-        state, text = (APPROVED, t("📤 보내는 중 → {to}", to=row[0])) if kind == SEND \
-            else ("canceled", t("취소함 — {to} 에게 안 보냄", to=row[0]))
+        to = recipient_label(*row)
+        state, text = (APPROVED, t("📤 보내는 중 → {to}", to=to)) if kind == SEND \
+            else ("canceled", t("취소함 — {to} 에게 안 보냄", to=to))
         conn.execute("UPDATE outbound SET status = ?, updated_at = ? WHERE message_id = ?", (state, now, ref))
-        return text, text, None
+        # 버튼 글을 이 문구로 바꾸므로 누른 사람에게만 보이는 같은 글은 따로 보내지 않음 (#258: 같은 글이 두 번 보였음)
+        return None, text, None
     row = conn.execute("SELECT author_id, author_name, text FROM inbound "
                        "WHERE channel = ? AND external_id = ? AND status = ?", (channel, ref, HELD)).fetchone()
     if not row:

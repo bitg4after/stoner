@@ -34,6 +34,13 @@ _EN = {
     "가져간 세션 없음": "no session has picked it up",
     "맡은 세션 없음 — 정해지면 그 세션 주소로 바뀜": "no session holds the role — becomes that session's address once assigned",
     "발송": "send", "대기 — stoner listen 이 아직 처리 전": "queued — stoner listen has not handled it yet",
+    "내 Slack DM 의 [보내기] 를 눌러야 나감 (아직 안 누름)": "goes out only after you press [Send] in your Slack DM (not pressed yet)",
+    "[보내기] 누름 — 다음 listen 회차에 보냄": "[Send] pressed — sent on the next listen round",
+    "relay 로 보냄 — 받는 사람이 [승인] 해야 그 사람 dispatcher 로 감 (24시간 안에 안 하면 relay 가 자동 거절하고 Slack 으로 알림)":
+        "handed to the relay — reaches the recipient's dispatcher only after they press [Approve] (declined automatically "
+        "after 24 hours, with a Slack notice)",
+    "[취소] 누름 — 안 보냄": "[Cancel] pressed — not sent",
+    "[보내기] 를 안 누른 채 만료 — 안 보냄": "expired before [Send] was pressed — not sent",
     "시도 {n}회": "{n} attempt(s)", "자세히: stoner net status {id}": "details: stoner net status {id}",
     "감시": "watchdog",
     "깨우기 {n}회 (마지막 {when})": "{n} wake attempt(s) (last {when})", "한 일: {tried}": "tried: {tried}",
@@ -124,6 +131,15 @@ def _watch_lines(conn, refs: list[str]) -> list[str]:
     return out
 
 
+_PEER_STATUS = {
+    "confirm": "내 Slack DM 의 [보내기] 를 눌러야 나감 (아직 안 누름)",
+    "approved": "[보내기] 누름 — 다음 listen 회차에 보냄",
+    "sent": "relay 로 보냄 — 받는 사람이 [승인] 해야 그 사람 dispatcher 로 감 (24시간 안에 안 하면 relay 가 자동 거절하고 Slack 으로 알림)",
+    "canceled": "[취소] 누름 — 안 보냄",
+    "expired": "[보내기] 를 안 누른 채 만료 — 안 보냄",
+}
+
+
 def _outbound_line(conn, m: mailbox.Message) -> str:
     row = conn.execute("SELECT channel, status, attempts, error, updated_at, external_id FROM outbound "
                        "WHERE message_id = ?", (m.id,)).fetchone()
@@ -135,6 +151,8 @@ def _outbound_line(conn, m: mailbox.Message) -> str:
         parts.append(t("시도 {n}회", n=attempts))
     if error:
         parts.append(redact(error))
+    if m.to_type == "user" and (note := _PEER_STATUS.get(status)):  # 사람 간 메시지: 상태 뜻 (#258)
+        parts.append(t(note))
     if m.to_type == "net":
         if status == "sent" and ext:
             parts.append(f"tx {ext}")
