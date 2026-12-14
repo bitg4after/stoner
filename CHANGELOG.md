@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `stoner listen --restart` no longer fails with `Could not find service` when the listen plist exists but the job is not loaded in launchd (after a `launchctl bootout` or an interrupted `stoner update`): it registers the job again. Moving the data folder now reloads launchd jobs with the same EIO retry as `stoner update`. (#216)
+
 ## [0.2.9] - 2026-12-15
 
 ### Added

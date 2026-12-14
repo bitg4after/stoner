@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 수정
+
+- listen plist 는 있는데 launchd 에 안 올라와 있을 때(`launchctl bootout` 뒤, 중간에 멈춘 `stoner update` 뒤) `stoner listen --restart` 가 `Could not find service` 로 실패하지 않고 다시 등록합니다. 데이터 폴더를 옮길 때 launchd 작업을 다시 올리는 단계도 `stoner update` 와 같은 EIO 재시도를 씁니다. (#216)
+
 ## [0.2.9] - 2026-12-15
 
 ### 추가
