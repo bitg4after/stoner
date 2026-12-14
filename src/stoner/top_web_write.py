@@ -98,8 +98,8 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
-    권한은 y(허용)·n(거부). 웹은 이 컴퓨터 앞 사용자가 직접 누르는 화면이라(터미널을 잡은 것과 같음) 위험 확인도
-    다시 묻지 않음 (confirm 은 예전 화면 호환으로 받기만 하고 보지 않음). 권한 답은 event_log 에 남김."""
+    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김.
+    (쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 위험 확인을 웹 한 번으로 넘기지 않음)"""
     task = tasks.get(conn, ref)
     return _answer_ask(conn, task.owner if task else None, ref, payload, now)
 
@@ -125,11 +125,14 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     row = rows[0]
     # 아직 열린 창만: remote._answer 는 받은 state 를 그대로 조건으로 닫아서, 이미 처리된(done 등) 창에도 키를 다시 넣음.
     # 다른 호출(runask 의 queued·done 등)은 각자 state 를 거른 뒤 부르므로 _answer 가 아니라 웹 길에서 거름
-    if row["state"] not in ("sent", "forwarded", "recorded") and not (row["state"] == "queued" and row.get("mode") == "hook"):
+    if row["state"] not in ("sent", "forwarded", "recorded") \
+            and not (row["state"] in ("queued", "posting") and row.get("mode") == "hook"):
         raise Rejected(409, "conflict")
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
+        if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
+            raise Rejected(400, "confirmDanger")
         result = remote._answer(conn, row, answer, now, source="web")[0]
         what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
         conn.execute(
@@ -138,6 +141,8 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
              json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
                          "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
         return {"id": str(ref), "result": incident.scrub_credentials(result)}
+    if row["danger"]:
+        raise Rejected(403, "permissionAtTerminal")
     if row["kind"] == "choice":
         options = json.loads(row["options"]) if row["options"] else []
         if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
@@ -245,13 +250,14 @@ def _setting(conn, payload: dict) -> dict:
 
 def _screen_keys(sid: str, payload: dict) -> dict:
     """웹 탭 화면에서 누른 키 (tabscreen). 화면 읽기·키 입력(외부 명령, 몇 초)은 DB 쓰기 잠금 밖에서 하고,
-    기록(event_log)·알림만 짧은 트랜잭션으로 남김."""
-    from stoner import answered, tabscreen
-    if not {"hash", "key"} <= payload.keys() <= {"hash", "key", "text"} \
-            or not all(isinstance(payload[key], str) for key in payload):
+    기록(event_log)·알림만 짧은 트랜잭션으로 남김.
+    쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
+    dispatcher·보호 중인 세션 탭에는 넣지 않음."""
+    from stoner import answered, guard, tabscreen
+    if set(payload) != {"hash", "key"} or not all(isinstance(payload[key], str) for key in payload):
         raise ValueError
-    key, text = payload["key"], payload.get("text")
-    if not re.fullmatch(r"[0-9a-f]{64}", payload["hash"]) or not tabscreen.valid_key(key, text):
+    key = payload["key"]
+    if not re.fullmatch(r"[0-9a-f]{64}", payload["hash"]) or not tabscreen.valid_key(key):
         raise ValueError
     db = store.db_path().absolute()
     store.refuse_real_db_in_tests(db)
@@ -260,11 +266,14 @@ def _screen_keys(sid: str, payload: dict) -> dict:
             raise Rejected(503, "schema")
         if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
             raise Rejected(404, "missingRow")
-        result = tabscreen.press(conn, sid, payload["hash"], key, text)
+        ids = (sid, store.resolve_session(conn, sid))
+        if guard.is_dispatcher(conn, *ids) or any(guard.guarded(conn, i) for i in ids):
+            raise Rejected(403, "protectedSession")
+        result = tabscreen.press(conn, sid, payload["hash"], key)
         if not result["sent"]:
             return result
         now = time.time()
-        label = "text" if key == "text" else key
+        label = key
         with conn:
             conn.execute(
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "

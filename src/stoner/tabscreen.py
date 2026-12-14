@@ -19,14 +19,12 @@ _EN = {
 t = i18n.translator(_EN)
 
 LINES = 40
-TEXT_MAX = 2000
-# 웹에서 누를 수 있는 키 → (cmux send-key, herdr send-keys, Orca 로 보낼 바이트). 글자 키(숫자·y·n)는 그대로 보냄
+# 웹에서 누를 수 있는 키 → (cmux send-key, herdr send-keys, Orca 로 보낼 바이트). 글자 키(숫자·y·n)는 그대로 보냄.
+# 확인창 답에 필요한 키만 (자유 글·Esc·Tab 없음): 쓰기 웹 토큰을 같은 계정 작업 세션이 읽어 키를 넣을 수 있어 범위를 좁힘
 KEYS = {
-    "esc": ("escape", "esc", "\x1b"),
     "enter": ("enter", "enter", "\r"),
     "up": ("up", "up", "\x1b[A"),
     "down": ("down", "down", "\x1b[B"),
-    "tab": ("tab", "tab", "\t"),
 }
 CHARS = re.compile(r"[1-9yn]")
 
@@ -51,13 +49,11 @@ def view(conn, sid: str) -> dict:
     return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
 
 
-def valid_key(key: str, text: str | None) -> bool:
-    if key == "text":
-        return isinstance(text, str) and 0 < len(text) <= TEXT_MAX and "\x1b" not in text
-    return text is None and (key in KEYS or bool(CHARS.fullmatch(key)))
+def valid_key(key: str) -> bool:
+    return key in KEYS or bool(CHARS.fullmatch(key))
 
 
-def _deliver(term: adapters.Term, key: str, text: str | None) -> bool:
+def _deliver(term: adapters.Term, key: str) -> bool:
     from stoner import remote
     if key in KEYS:
         cmux_key, herdr_key, raw = KEYS[key]
@@ -66,19 +62,14 @@ def _deliver(term: adapters.Term, key: str, text: str | None) -> bool:
         if term.kind == "orca":
             return remote._orca(term, raw)
         return remote._cmux("send-key", "--force", "--surface", term.id, cmux_key)
-    body = text if key == "text" else key
     if term.kind == "herdr":
-        sent = remote._herdr("pane", "send-text", term.id, body)
-    elif term.kind == "orca":
-        return remote._orca(term, body, enter=key == "text")
-    else:
-        sent = remote._cmux("send", "--force", "--surface", term.id, body)
-    if sent and key == "text":  # 글은 넣고 Enter 로 보냄
-        return _deliver(term, "enter", None)
-    return sent
+        return remote._herdr("pane", "send-text", term.id, key)
+    if term.kind == "orca":
+        return remote._orca(term, key, enter=False)
+    return remote._cmux("send", "--force", "--surface", term.id, key)
 
 
-def press(conn, sid: str, expected: str, key: str, text: str | None = None) -> dict:
+def press(conn, sid: str, expected: str, key: str) -> dict:
     """화면 해시가 expected 와 같을 때만 키를 넣음. 결과: {'result': 글, 'sent': bool, ...새 화면(view)}.
     다르면 sent=False·error=screenChanged 와 새 화면."""
     term, screen = _capture(conn, sid)
@@ -87,6 +78,6 @@ def press(conn, sid: str, expected: str, key: str, text: str | None = None) -> d
     if fingerprint(screen) != expected:
         return {"sent": False, "error": "screenChanged", "result": t("화면이 바뀜 — 새 화면을 확인하고 다시 누르세요"),
                 "screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
-    if not _deliver(term, key, text):
+    if not _deliver(term, key):
         return {"sent": False, "error": "keyFailed", "result": t("키 입력 실패")}
-    return {"sent": True, "result": t("보냄: {key}", key="text" if key == "text" else key)}
+    return {"sent": True, "result": t("보냄: {key}", key=key)}

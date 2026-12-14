@@ -12,6 +12,11 @@
   순으로 합쳐져서 guard 의 ask 를 여기 allow 로 못 넘김. 보호 중인 세션도 기다리지 않음.
 - 기다림: 질문을 remote_ask(mode=hook, queued)로 기록 → listen 이 채널에 버튼으로, 웹 '할 일'에도 보임. 최대 SETTING 초
   (기본 90) 동안 답을 기다려 allow·deny 를 돌려줌. 시간이 지나면 결정 없이 끝나 평소 확인 창 (그 뒤는 지금과 같은 키 입력 길).
+- 결정 없이 끝나면(시간 초과·행이 닫힘·Esc 등으로 hook 이 끊김) 행을 timeout 으로 닫아 늦은 버튼이 '만료' 로 답함.
+  SIGKILL 처럼 정리할 틈이 없을 때는 listen 이 마지막 get 시각(LIVE 초 안)으로 hook 이 아직 기다리는지 보고, 아니면 put 을
+  'gone' 으로 거절 → 버튼은 '만료' (거짓 '✅ 허용함' 없음).
+- 위험 작업(remote.classify)은 원격 승인 세션(approval_session, listen 메모리)이 켜져 있을 때만 기다림. 꺼져 있으면 채널에
+  버튼이 붙지 않으므로(/run 코드 길) 기다리지 않고 평소 확인 창 → PermissionRequest 기록·runask 길.
 
 답의 근거: DB 행이 아니라 listen 메모리 (store.approvals_trusted 와 같은 이유: 작업 세션이 DB 에 쓸 수 있음).
 - 채널 버튼·웹·dispatcher 답은 remote._answer → put() 이 listen 소켓으로 보냄. listen 은 처음 받은 답만 둠.
@@ -57,6 +62,8 @@ KEY = "hook-decide.key"
 MODE = "hook"                # remote_ask.mode
 _TIMEOUT = 2.0
 _KEEP = 3600.0
+LIVE = 5.0                   # 이 시간 안에 get 이 없었으면 hook 이 더 기다리지 않는 것으로 봄 (POLL·소켓 지연 여유)
+WAITING = ("queued", "posting", "forwarded", "sent")   # 아직 답을 기다리는 행 (posting: listen 이 채널에 올리는 중)
 WAIT_MODES = ("default", "acceptEdits")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # Claude 가 묻지 않고 실행하는 읽기 전용 명령 (일부). 목록 밖이면 물을 것으로 봄 — 틀리면 원격으로 한 번 더 물을 뿐
@@ -154,6 +161,13 @@ def _segments(command: str) -> list[str] | None:
     return [p for p in parts if p]
 
 
+def _loose_segments(command: str) -> list[str]:
+    """deny·ask 검사용: 치환(`$( )`·백틱·`<( )`)·괄호·리다이렉트 경계까지 나눈 조각 전부."""
+    loose = re.sub(r"\$\(|<\(|>\(|[`()]|>>?|<", "\n", command)
+    parts = [p.strip() for p in _SPLIT.split(loose)]
+    return [p for p in parts if p]
+
+
 def _read_only(segment: str) -> bool:
     try:
         words = shlex.split(segment)
@@ -183,11 +197,12 @@ def would_prompt(payload: dict, found: dict[str, list[str]] | None = None) -> bo
         command = str(data.get("command", "")).strip()
         if not command:
             return False
+        # deny·ask 는 치환·리다이렉트 안쪽 조각까지 먼저 봄: 맞으면 기다리지 않음 (hook allow 로 deny 규칙을 넘기지 않게)
+        if any(any(matches(r, tool, data, p) for r in found["deny"] + found["ask"]) for p in _loose_segments(command)):
+            return False
         parts = _segments(command)
         if parts is None:
             return True
-        if any(any(matches(r, tool, data, p) for r in found["deny"] + found["ask"]) for p in parts):
-            return False
         return not all(_read_only(p) or any(matches(r, tool, data, p) for r in found["allow"]) for p in parts)
     if tool in EDIT_TOOLS:
         if mode != "acceptEdits":
@@ -205,6 +220,7 @@ def would_prompt(payload: dict, found: dict[str, list[str]] | None = None) -> bo
 
 _lock = threading.Lock()
 _answers: dict[str, tuple[str, float]] = {}
+_polled: dict[str, float] = {}   # token → hook 이 마지막으로 get 한 시각
 
 
 def socket_path() -> Path:
@@ -253,16 +269,25 @@ def answer(msg, key: bytes, now: float) -> dict:
     with _lock:
         for old in [k for k, (_, at) in _answers.items() if now - at > _KEEP]:
             del _answers[old]
+        for old in [k for k, at in _polled.items() if now - at > _KEEP]:
+            del _polled[old]
         if op == "put":
             got = msg.get("answer")
             if not _valid(token, got) or not isinstance(msg.get("mac"), str) \
                     or not hmac.compare_digest(_mac(key, _body("put", nonce, token, got)).encode(), msg["mac"].encode()):
                 return {"ok": False}
+            if token not in _answers and now - _polled.get(token, -LIVE - 1) > LIVE:
+                return {"ok": False, "gone": True}  # hook 이 더 기다리지 않음 (끊김·시간 초과) → 답을 두지 않음
             first = _answers.setdefault(token, (got, now))[0]
             return {"ok": first == got}
         if op == "get":
+            _polled[token] = now
             got = _answers.get(token, ("", 0.0))[0]
             return {"ok": True, "answer": got, "mac": _mac(key, _body("get", nonce, token, got))}
+        if op == "waive":  # 원격 승인 세션이 켜져 있는지 (위험 작업도 버튼이 붙는지)
+            from stoner import approval_session
+            on = "1" if approval_session.any_active(now) else "0"
+            return {"ok": True, "answer": on, "mac": _mac(key, _body("waive", nonce, token, on))}
     return {"ok": False}
 
 
@@ -280,18 +305,20 @@ def _call(msg: dict) -> dict:
     return json.loads(buf.decode())
 
 
-def put(token: str, choice: str) -> bool:
-    """채널·웹·dispatcher 답을 listen 에 넘김. listen 이 받았으면 True."""
+def put(token: str, choice: str) -> str:
+    """채널·웹·dispatcher 답을 listen 에 넘김. 'ok' (listen 이 받음) · 'gone' (hook 이 더 기다리지 않음) · 'fail'."""
     key = _read_key()
     if key is None or not _valid(token, choice):
-        return False
+        return "fail"
     nonce = secrets.token_hex(16)
     try:
         reply = _call({"op": "put", "token": token, "answer": choice, "nonce": nonce,
                        "mac": _mac(key, _body("put", nonce, token, choice))})
     except (OSError, ValueError):
-        return False
-    return isinstance(reply, dict) and reply.get("ok") is True
+        return "fail"
+    if not isinstance(reply, dict):
+        return "fail"
+    return "ok" if reply.get("ok") is True else "gone" if reply.get("gone") is True else "fail"
 
 
 def get(token: str) -> str | None:
@@ -310,6 +337,22 @@ def get(token: str) -> str | None:
     if not hmac.compare_digest(_mac(key, _body("get", nonce, token, got)).encode(), reply["mac"].encode()):
         return None
     return got if got in ("y", "n") else None
+
+
+def waivable() -> bool:
+    """listen 에 원격 승인 세션이 켜져 있는지 물음 (서명 확인). 모르면 False → 위험 작업은 기다리지 않음."""
+    key = _read_key()
+    if key is None:
+        return False
+    nonce, token = secrets.token_hex(16), secrets.token_hex(8)
+    try:
+        reply = _call({"op": "waive", "token": token, "nonce": nonce})
+    except (OSError, ValueError):
+        return False
+    if not isinstance(reply, dict) or reply.get("answer") not in ("0", "1") or not isinstance(reply.get("mac"), str):
+        return False
+    return hmac.compare_digest(_mac(key, _body("waive", nonce, token, reply["answer"])).encode(),
+                               reply["mac"].encode()) and reply["answer"] == "1"
 
 
 _HANDLERS = threading.BoundedSemaphore(16)
@@ -349,6 +392,7 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
     """listen 안 스레드. 뜰 때마다 새 키·빈 답, 끝나면 키·소켓을 지움."""
     with _lock:
         _answers.clear()
+        _polled.clear()
     path = socket_path()
     try:
         key = _write_key()
@@ -418,40 +462,69 @@ def handle(agent: str, payload: dict, now: float, sleep=time.sleep, clock=time.t
             return None
         if guard.check(payload) is not None:  # guard 가 판정하는 호출(ask·deny·allow)은 guard hook 에 맡김
             return None
+        if _danger(conn, sid, payload) and not waivable():
+            return None  # 위험 작업은 원격 승인 세션 중에만 버튼이 붙음. 아니면 평소 확인 창 → /run 코드 길 (runask)
         with conn:
             token = remote.record_permission(conn, sid, payload, now, mode=MODE)
         waittab.mark(conn, sid, "permission", now, move=False, tool_use_id=waittab.tool_key(payload))
         deadline = now + secs
         result = None
-        while True:
-            got = get(token)
-            if got == "y":
-                result = decision("allow", t("사용자가 원격으로 허용함 (stoner)"))
-                break
-            if got == "n":
-                result = decision("deny", t("사용자가 원격으로 거부함 (stoner)"))
-                break
-            row = conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()
-            if not row or row[0] not in ("queued", "forwarded", "sent", "done"):
-                break  # 만료·실패·건너뜀: 결정 없이 평소 확인 창
-            if clock() >= deadline:
-                with conn:
-                    if conn.execute("UPDATE remote_ask SET state = 'timeout' WHERE token = ? "
-                                    "AND state IN ('queued', 'forwarded', 'sent')", (token,)).rowcount:
-                        remote._ledger(conn, clock(), token)
-                break
-            sleep(POLL)
-        waittab.clear(conn, sid, clock(), event="PostToolUse", tool_use_id=payload.get("tool_use_id"),
-                      input_key=waittab.input_key(payload))
+        try:
+            while True:
+                got = get(token)
+                if got == "y":
+                    result = decision("allow", t("사용자가 원격으로 허용함 (stoner)"))
+                    break
+                if got == "n":
+                    result = decision("deny", t("사용자가 원격으로 거부함 (stoner)"))
+                    break
+                row = conn.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone()
+                if not row or row[0] not in (*WAITING, "done"):
+                    break  # 만료·실패·건너뜀: 결정 없이 평소 확인 창
+                if clock() >= deadline:
+                    break
+                sleep(POLL)
+        finally:
+            if result is None:  # 결정 없이 끝남 (시간 초과·중단 포함): 늦은 버튼이 거짓 '허용함' 대신 '만료' 로 답하게
+                _close(conn, token, clock())
+            waittab.clear(conn, sid, clock(), event="PostToolUse", tool_use_id=payload.get("tool_use_id"),
+                          input_key=waittab.input_key(payload))
         return result
     finally:
         conn.close()
+
+
+def _danger(conn, sid: str, payload: dict) -> str | None:
+    """record_permission 과 같은 위험 판정 (기록 전에 미리)."""
+    from stoner import confine, remote
+    tool = str(payload.get("tool_name") or "")
+    data = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd") else None
+    return remote.classify(tool, data, cwd, confine.roots(conn, sid, cwd), display=tool)
+
+
+def _close(conn, token: str, now: float) -> None:
+    from stoner import remote
+    try:
+        with conn:
+            if conn.execute(f"UPDATE remote_ask SET state = 'timeout' WHERE token = ? "
+                            f"AND state IN ({', '.join('?' * len(WAITING))})", (token, *WAITING)).rowcount:
+                remote._ledger(conn, now, token)
+    except Exception:  # noqa: BLE001 — 정리 실패는 listen 의 LIVE 검사로 막음 (put → gone)
+        pass
+
+
+def _interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main(agent: str) -> None:
     """출력은 allow·deny JSON 뿐. 그 밖(오류 포함)에는 출력 없이 끝남 → 결정 없음 (guard hook·평소 확인 창이 그대로)."""
     if os.environ.get("STONER_NO_RECORD") or os.environ.get(ENV) != "1":
         sys.exit(0)
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # Esc·세션 종료로 끊겨도 finally 가 행을 닫게
+        signal.signal(sig, _interrupted)
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         if isinstance(payload, dict) and (output := handle(agent, payload, time.time())):

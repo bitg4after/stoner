@@ -83,6 +83,13 @@ def active(channel: str | None, now: float | None = None) -> float | None:
     return current[1] if current else None
 
 
+def any_active(now: float | None = None) -> bool:
+    """어느 채널이든 세션이 켜져 있는지 (hookdecide: 위험 작업을 기다릴지)."""
+    now = time.time() if now is None else now
+    with _lock:
+        return any(until > now for _, until, _ in _sessions.values())
+
+
 def revoke(channel: str) -> str:
     with _lock:
         had = _sessions.pop(channel, None)

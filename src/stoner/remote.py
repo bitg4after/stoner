@@ -20,6 +20,8 @@ from stoner.proc import run
 
 _EN = {
     "listen 에 답을 넘기지 못함 — 탭 확인 창에서 답해 주세요": "Could not hand the answer to listen — answer in the tab's prompt",
+    "⌛ 만료 — 작업 세션이 더 기다리지 않음. 탭 확인 창에서 답해 주세요":
+        "⌛ Expired — the working session stopped waiting. Answer in the tab's prompt",
     "작업 세션이 답을 기다리는 중 — {sec}초 안에 답이 없으면 탭 확인 창으로 넘어감":
         "The working session is waiting for this answer — after {sec} seconds without one it moves to the tab's prompt",
     "새 확인 버튼을 보냄": "A fresh confirmation button follows",
@@ -183,8 +185,8 @@ FORWARD_WAIT = 120.0                # dispatcher 가 넘긴 질문을 이만큼 
 # 판정이 틀렸고 창이 실제로 열려 있으면(reissue 가 _moved_on·화면을 다시 봄) 답이 안 들어간 채로 남지 않게 다시 물음
 REISSUABLE = ("recorded", "forwarded", "sent", "expired", "stale")
 PENDING_WINDOW = 86400.0            # /pending 이 보는 기간
-CODEX_WORKER = "codex-worker"
-HOOK = "hook"                       # PreToolUse hook 이 답을 기다리는 요청 (hookdecide.MODE)       # status only, including legacy rows created with this mode
+CODEX_WORKER = "codex-worker"       # status only, including legacy rows created with this mode
+HOOK = "hook"                       # PreToolUse hook 이 답을 기다리는 요청 (hookdecide.MODE)
 
 # 위험 패턴 → 이름. 하나라도 맞으면 버튼 없음·내용 가림
 DANGER = [
@@ -1720,6 +1722,8 @@ def answer_button(conn, thread_ref: str, button_ext: str | None, data: str, now:
             return t("다른 대화의 버튼"), None
     if row["state"] == "expired" and row["kind"] != "question":
         return t("⌛ 만료 — /pending 을 보내면 창이 아직 열려 있을 때 새 버튼을 받음"), None
+    if row["state"] == "timeout" and row.get("mode") == HOOK:
+        return t("⌛ 만료 — 작업 세션이 더 기다리지 않음. 탭 확인 창에서 답해 주세요"), None
     if row["state"] != "sent" or row["kind"] == "question":
         return t("이미 처리됐거나 만료됨"), None
     if choice != "g":
@@ -1772,7 +1776,10 @@ def _answer(conn, row: dict, choice: str, now: float, source: str = "channel") -
         if row["kind"] != "permission" or choice not in ("y", "n"):
             return t("이미 처리됐거나 만료됨"), None
         from stoner import hookdecide
-        if not hookdecide.put(token, choice):
+        handed = hookdecide.put(token, choice)
+        if handed == "gone":  # hook 이 끊겼거나 시간이 지나 더 기다리지 않음 → 답이 어디에도 안 들어감
+            return close("timeout", t("⌛ 만료 — 작업 세션이 더 기다리지 않음. 탭 확인 창에서 답해 주세요"))
+        if handed != "ok":
             return _unanswered(conn, row, choice, source, t("listen 에 답을 넘기지 못함 — 탭 확인 창에서 답해 주세요"), now), None
         return close("done", t("✅ 허용함") if choice == "y" else t("🚫 거부함"))
     if row.get("mode") == "away":  # hook 이 기다리는 중 → 답만 남기면 hook 이 결정을 돌려줌 (키 입력 없음)

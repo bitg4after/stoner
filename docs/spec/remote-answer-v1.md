@@ -222,8 +222,8 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 - 대상: `STONER_HOOK_DECIDE=1` 로 띄운 Claude 작업 세션 (`ingress.LaunchProfile.argv(worker=True)`)이고 `spawned_work` 에 열린 기록이 있는 세션. dispatcher·사용자 세션·Codex 는 그대로. 설치: `PreToolUse` 에 matcher `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch|mcp__.*`, timeout 660초, 명령 앞에 `[ "$STONER_HOOK_DECIDE" = 1 ] || exit 0;` (표지 없는 세션은 Python 을 띄우지 않음). guard 의 PreToolUse hook(5초 감시 시계)은 그대로 따로 돎
 - 확인창 예측(`would_prompt`): 권한 모드 `default`·`acceptEdits` 만. 관리·사용자·프로젝트(cwd 에서 git 루트까지) 설정의 `permissions` 를 읽어 deny·ask 규칙에 맞으면 기다리지 않음(ask 는 hook allow 로 못 넘김), allow 규칙·Claude 읽기 전용 명령(일부 목록)에 맞으면 안 물을 것으로 봄. Bash 는 `&& || ; |` 로 나눠 모든 조각이 허용이어야 안 물음, 치환·리다이렉트·환경 변수 접두사는 물음. 편집은 `acceptEdits` 면 cwd 안은 안 물음. 그 밖의 도구·모르는 모양은 기다리지 않음. 세션 중 '다시 묻지 않음' 으로 늘어난 규칙(설정 파일에 안 남은 것)은 모름 → 그때는 한 번 원격으로 더 물음. auto 모드는 분류기 판단이라 예측하지 않음 (기존 키 입력)
 - guard 가 판정을 내는 호출·보호 중인 세션은 기다리지 않음: 같은 이벤트의 hook 결정은 deny > ask > allow 로 합쳐져 guard 의 ask 를 여기 allow 로 못 넘김
-- 기다림: `remote_ask` 를 `mode=hook`·`queued` 로 기록 (자리 비움 허용 목록은 적용 안 함) → listen 이 채널에 [허용][거부] (탭이 없어도 버튼, 글에 "N초 안에 답이 없으면 탭 확인 창으로"), 웹 '내 답 필요' 에도 바로 보임. `remote_hook_wait_sec`(기본 90, 최대 600, 0 이면 끔) 동안 1초마다 묻고 답이 오면 `allow`·`deny`, 시간 초과면 `timeout` 으로 닫고 결정 없이 끝남 → 평소 확인창과 기존 키 입력 길. 기다리는 동안 할 일표에 '권한 확인' 대기로 보이고(탭은 옮기지 않음) 끝나면 풂
-- 위험 작업: 원격 승인 세션 중이면 버튼, 아니면 경고만 (웹에서는 답할 수 있음)
+- 기다림: `remote_ask` 를 `mode=hook`·`queued` 로 기록 (자리 비움 허용 목록은 적용 안 함) → listen 이 채널에 [허용][거부] (탭이 없어도 버튼, 글에 "N초 안에 답이 없으면 탭 확인 창으로"), 웹 '내 답 필요' 에도 바로 보임. `remote_hook_wait_sec`(기본 90, 최대 600, 0 이면 끔) 동안 1초마다 묻고 답이 오면 `allow`·`deny`, 결정 없이 끝나면(시간 초과·행이 닫힘·SIGTERM/SIGHUP/SIGINT 로 끊김) 행을 `timeout` 으로 닫음 → 평소 확인창과 기존 키 입력 길. 대기 상태는 `queued`·`posting`(listen 이 채널에 올리는 중)·`forwarded`·`sent`. SIGKILL 처럼 정리할 틈이 없으면 listen 이 그 토큰의 마지막 `get` 시각을 보고 5초 넘게 없었으면 `put` 을 `gone` 으로 거절 → 버튼은 `timeout` '⌛ 만료' 로 닫힘 (거짓 '✅ 허용함' 없음). 기다리는 동안 할 일표에 '권한 확인' 대기로 보이고(탭은 옮기지 않음) 끝나면 풂
+- 위험 작업(`remote.classify`): 원격 승인 세션 중일 때만 기다림 (listen 소켓 `waive` 로 서명된 답을 받아 확인). 아니면 기록하지 않고 바로 결정 없음 → 평소 확인창·PermissionRequest 기록·승인 전용 대화 `/run` 코드 길
 - 답의 근거: **listen 메모리만**. 채널 버튼·웹·dispatcher 답은 `remote._answer` 가 listen 소켓(`hook-decide.sock`)에 `put` (listen 키로 HMAC) → listen 은 처음 받은 답만 둠 → hook 은 `get` 응답이 nonce·token·답에 묶인 지금 listen 키의 HMAC 일 때만 믿음. 키(`hook-decide.key`, 0600)는 listen 이 뜰 때마다 새로 만들고 끝나면 지움. listen 이 없으면 기다리지 않고, 넘기지 못한 답은 "listen 에 답을 넘기지 못함" 으로 알림. DB 의 `remote_ask.answer`·`state` 는 기록·표시용이고 hook 은 그것으로 허용하지 않음 (기다림을 멈추는 데만 씀). 같은 계정 프로세스가 키 파일을 읽어 답을 꾸미는 것은 `workapprove`·`guard_exception` 과 같은 전제로 막지 못함
 
 ## 원격 승인 세션 (`approval_session.py`)
@@ -239,12 +239,12 @@ Claude 대화형은 PermissionRequest 결정을 따르지 않지만 PreToolUse �
 
 ## 웹 탭 화면 (`tabscreen.py`)
 
-웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key[, text]}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`esc`·`enter`·`up`·`down`·`tab`·`text`(글 + Enter).
+웹 '내 답 필요' 의 각 확인에 **탭 화면 보기**: `GET /api/sessions/<id>/screen` 이 그 세션 터미널(cmux·herdr·Orca) 화면 40줄을 그대로(비밀값 모양만 가림) 돌려주고, `POST /api/sessions/<id>/keys` `{hash, key}` 로 키를 넣는다. 키: `1`–`9`·`y`·`n`·`enter`·`up`·`down` 만 (자유 글·Esc·Tab 없음 — 쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 확인창 답 범위로 좁힘). dispatcher·보호 중인 세션 탭은 403 `protectedSession`.
 
 - 넣기 직전 화면을 다시 읽어 **보여 준 화면과 해시가 정확히 같을 때만** 넣음 (sha256, 줄 끝 공백·끝 빈 줄만 무시). 다르면 넣지 않고 새 화면·해시를 돌려줌 → 비슷한 창 오입력·'창 없음' 거짓 실패 대신 사용자가 지금 화면을 보고 다시 누름
-- remote_ask 기록이 없거나 여러 개인 창(Codex·MCP·여러 보기 질문 등)도 답할 수 있음. 위험 작업이라고 다시 묻지 않음 (웹은 이 컴퓨터 앞 사용자 = 터미널을 잡은 것과 같음)
+- remote_ask 기록이 없거나 여러 개인 창(Codex·MCP·여러 보기 질문 등)도 답할 수 있음
 - 쓰기 모드에서만 (보기 전용 모드는 405). 화면 읽기·키 입력은 DB 쓰기 잠금 밖에서, 기록(`event_log` `web_screen_key`)·알림만 짧은 트랜잭션
-- 웹 권한 답(`/answer`)도 위험 작업에 '허용' 재입력을 받지 않음 (예전 화면이 보내던 `confirm` 은 받기만 함)
+- 웹 권한 답(`/answer`)은 위험 작업 허용에 `confirm`('허용'·`allow`) 재입력이 필요하고, 위험 작업의 보기·글 답은 403 `permissionAtTerminal` (main 과 같음)
 
 ## 답 결과 알림 (`answered.py`)
 

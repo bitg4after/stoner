@@ -63,6 +63,15 @@ def test_edits_follow_accept_edits(tmp_path):
     assert not hookdecide.would_prompt(edit, {**NO_RULES, "allow": ["Edit"]})
 
 
+def test_deny_inside_substitution_is_not_bypassed():
+    """치환·리다이렉트가 있어도 안쪽 조각이 deny·ask 규칙에 맞으면 기다리지 않음 (hook allow 로 deny 를 넘기지 않게)."""
+    rules = {"allow": [], "deny": ["Bash(rm:*)"], "ask": ["Bash(git push:*)"]}
+    assert not hookdecide.would_prompt(bash("echo $(rm -rf x)"), rules)
+    assert not hookdecide.would_prompt(bash("ls `git push origin x`"), rules)
+    assert not hookdecide.would_prompt(bash("cat a > b && rm -rf c"), rules)
+    assert hookdecide.would_prompt(bash("echo $(whoami)"), rules)
+
+
 def test_rules_read_from_project_settings(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".claude").mkdir()
@@ -77,15 +86,16 @@ def test_rules_read_from_project_settings(tmp_path):
 
 @pytest.fixture
 def listen(monkeypatch):
-    """소켓 대신 같은 프로세스에서 listen 쪽 answer 를 부름 (키·서명 검증은 그대로)."""
+    """소켓 대신 같은 프로세스에서 listen 쪽 answer 를 부름 (키·서명 검증은 그대로). state["now"] 가 listen 시각."""
     hookdecide._answers.clear()
+    hookdecide._polled.clear()
     key = hookdecide._write_key()
-    state = {"tamper": False, "down": False}
+    state = {"tamper": False, "down": False, "now": 1000.0}
 
     def call(msg):
         if state["down"]:
             raise OSError("no listen")
-        out = hookdecide.answer(json.loads(json.dumps(msg)), key, 1000.0)
+        out = hookdecide.answer(json.loads(json.dumps(msg)), key, state["now"])
         if state["tamper"] and out.get("mac"):
             out["mac"] = "0" * 64
         return out
@@ -93,17 +103,29 @@ def listen(monkeypatch):
     monkeypatch.setattr(hookdecide, "available", lambda: not state["down"])
     yield state
     hookdecide._answers.clear()
+    hookdecide._polled.clear()
 
 
 def test_put_get_signed_first_answer_wins(listen):
     token = "0123456789abcdef"
     assert hookdecide.get(token) is None
-    assert hookdecide.put(token, "y")
-    assert not hookdecide.put(token, "n")  # 처음 받은 답만
+    assert hookdecide.put(token, "y") == "ok"
+    assert hookdecide.put(token, "n") == "fail"  # 처음 받은 답만
     assert hookdecide.get(token) == "y"
     listen["tamper"] = True
     assert hookdecide.get(token) is None   # 지금 listen 의 키로 서명되지 않은 답은 믿지 않음
-    assert not hookdecide.put("not-a-token", "y") and not hookdecide.put(token, "maybe")
+    assert hookdecide.put("not-a-token", "y") == "fail" and hookdecide.put(token, "maybe") == "fail"
+
+
+def test_put_refused_when_hook_stopped_polling(listen):
+    """hook 이 get 을 LIVE 초 넘게 안 했으면(끊김·SIGKILL·시간 초과) 답을 두지 않고 'gone'."""
+    token = "0123456789abcdef"
+    assert hookdecide.put(token, "y") == "gone"          # hook 이 한 번도 묻지 않은 토큰
+    assert hookdecide.get(token) is None
+    listen["now"] += hookdecide.LIVE + 1
+    assert hookdecide.put(token, "y") == "gone"
+    assert hookdecide.get(token) is None                  # 다시 물으면 살아 있음
+    assert hookdecide.put(token, "y") == "ok" and hookdecide.get(token) == "y"
 
 
 def test_put_needs_key_mac(listen):
@@ -153,6 +175,91 @@ def test_hook_returns_remote_answer(worker, choice, behavior, tmp_path):
     assert worker.execute("SELECT state, answer, mode FROM remote_ask").fetchone() == ("done", choice, "hook")
 
 
+def test_hook_keeps_waiting_while_posting(worker, tmp_path):
+    """listen 이 채널에 올리는 중(posting)이어도 계속 기다림 → 그 버튼 답이 hook 결정이 됨."""
+    now, clock = _clock()
+    seen = []
+
+    def sleep(_):
+        row = remote._rows(worker, "session_id = ? AND mode = 'hook'", (SID,))[0]
+        seen.append(row["state"])
+        if len(seen) == 1:
+            with worker:
+                worker.execute("UPDATE remote_ask SET state = 'posting', sent_at = ? WHERE token = ?",
+                               (now["t"], row["token"]))
+        elif len(seen) == 3:
+            with worker:
+                worker.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ?", (row["token"],))
+            row["state"] = "sent"
+            with worker:
+                remote._answer(worker, row, "y", now["t"], source="channel")
+        now["t"] += 1
+    out = hookdecide.handle("claude", bash("make build", cwd=str(tmp_path)), now["t"], sleep=sleep, clock=clock)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert seen[:3] == ["queued", "posting", "posting"]
+    assert worker.execute("SELECT state FROM remote_ask").fetchone() == ("done",)
+
+
+@pytest.mark.parametrize("state", ["queued", "posting", "sent"])
+def test_hook_interrupted_closes_row_so_late_button_expires(worker, listen, tmp_path, state):
+    """Esc·세션 종료로 hook 이 끊기면(SIGTERM → SystemExit) 행을 timeout 으로 닫음 → 늦은 버튼은 '만료', 거짓 허용 없음."""
+    now, clock = _clock()
+
+    def sleep(_):
+        with worker:
+            worker.execute("UPDATE remote_ask SET state = ?, sent_at = ?, thread_ref = 't', external_id = 'e'",
+                           (state, now["t"]))
+        raise SystemExit(143)
+    with pytest.raises(SystemExit):
+        hookdecide.handle("claude", bash("make build", cwd=str(tmp_path)), now["t"], sleep=sleep, clock=clock)
+    row = remote._rows(worker, "session_id = ? AND mode = 'hook'", (SID,))[0]
+    assert row["state"] == "timeout"
+    toast, _ = remote.answer_button(worker, "t", "e", f"ra:{row['token']}:y", now["t"] + 2)
+    assert "만료" in toast or "Expired" in toast
+    assert hookdecide.get(row["token"]) is None
+    assert worker.execute("SELECT state, answer FROM remote_ask").fetchone() == ("timeout", None)
+
+
+def test_answer_after_hook_killed_says_expired(worker, listen, tmp_path):
+    """정리할 틈 없이 끊긴 hook (SIGKILL): 행은 sent 로 남아도 listen 이 put 을 'gone' 으로 거절 → '만료' 로 닫음."""
+    with worker:
+        token = remote.record_permission(worker, SID, bash("make build", cwd=str(tmp_path)), 1000.0, mode="hook")
+        worker.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ?", (token,))
+    assert hookdecide.get(token) is None  # hook 이 한 번 물은 뒤 죽음
+    listen["now"] += hookdecide.LIVE + 1
+    row = remote._rows(worker, "token = ?", (token,))[0]
+    with worker:
+        text, _ = remote._answer(worker, row, "y", 1010.0, source="channel")
+    assert "만료" in text or "Expired" in text
+    assert worker.execute("SELECT state FROM remote_ask WHERE token = ?", (token,)).fetchone() == ("timeout",)
+    assert hookdecide.get(token) is None
+
+
+def test_danger_waits_only_during_approval_session(worker, listen, tmp_path, monkeypatch):
+    """위험 작업은 원격 승인 세션이 없으면 기다리지 않음 (기록도 안 함 → 평소 확인 창·/run 코드 길)."""
+    from stoner import approval_session
+    approval_session.reset()
+    monkeypatch.setattr(remote, "classify", lambda *a, **k: "secret_read")
+    now, clock = _clock()
+    boom = lambda _: pytest.fail("must not wait")  # noqa: E731
+    assert hookdecide.handle("claude", bash("make deploy", cwd=str(tmp_path)), now["t"],
+                             sleep=boom, clock=clock) is None
+    assert worker.execute("SELECT COUNT(*) FROM remote_ask").fetchone() == (0,)
+    # 원격 승인 세션 중(listen 메모리)이면 기다려 버튼 답을 돌려줌
+    with worker:
+        store.set_setting(worker, approval_session.SETTING, "8")
+    approval_session.touch(worker, "telegram", "42", listen["now"])
+    try:
+        assert hookdecide.waivable()
+        out = hookdecide.handle("claude", bash("make deploy", cwd=str(tmp_path)), now["t"],
+                                sleep=_answer_on_sleep(worker, "n", now), clock=clock)
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        listen["tamper"] = True
+        assert not hookdecide.waivable()  # 서명이 틀린 답은 믿지 않음
+    finally:
+        approval_session.reset()
+
+
 def test_hook_times_out_to_normal_prompt(worker, tmp_path):
     now, clock = _clock()
 
@@ -186,6 +293,7 @@ def test_answer_fails_visibly_when_listen_lost(worker, listen, tmp_path):
     with worker:
         token = remote.record_permission(worker, SID, bash("make build", cwd=str(tmp_path)), now["t"], mode="hook")
         worker.execute("UPDATE remote_ask SET state = 'sent' WHERE token = ?", (token,))
+    hookdecide.get(token)
     listen["down"] = True
     row = remote._rows(worker, "token = ?", (token,))[0]
     text, _ = remote._answer(worker, row, "y", now["t"], source="web")
@@ -216,6 +324,7 @@ def test_channel_buttons_go_straight_and_answer_reaches_listen(worker, tmp_path,
         store.set_setting(worker, "telegram_allowed_users", "42")
         store.set_setting(worker, "telegram_chat", "42")
         token = remote.record_permission(worker, SID, bash("make build", cwd=str(tmp_path)), 1000.0, mode="hook")
+    assert hookdecide.get(token) is None  # hook 이 기다리는 중
     ch = Buttons()
     ingress.remote_flush(worker, ch, 1001.0, log=lambda *_: None)
     (text, buttons), = ch.posts

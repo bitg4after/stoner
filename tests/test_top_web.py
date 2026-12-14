@@ -900,7 +900,7 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
-    # 위험 확인: 웹엔 명령 원문(비밀값 가림). 웹은 이 컴퓨터 앞 사용자가 누르는 화면이라 다시 묻지 않고 바로 허용
+    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야 (쓰기 웹 토큰은 작업 세션도 읽을 수 있음)
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'perm1'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
@@ -908,10 +908,18 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
                      "'cat ~/.ssh/id_rsa token=abc_credential_that_must_be_masked', 'sent', ?)", (now - 30,))
     ask = task_row()["ask"]
     assert ask["danger"] == "secret_read" and ask["summary"].startswith("cat ~/.ssh/id_rsa")
-    assert answer("risk1", "y")[0] == 200 and picked[-1] == ("risk1", "y")
-    assert answer("risk1", "n", confirm="허용")[0] == 200  # 예전 화면이 보내던 confirm 은 받기만 함
+    assert answer("risk1", "y") == (400, {"error": "confirmDanger"}) and len(picked) == 1
+    assert answer("risk1", "y", confirm="아무거나") == (400, {"error": "confirmDanger"}) and len(picked) == 1
+    assert answer("risk1", "y", confirm="허용")[0] == 200 and picked[-1] == ("risk1", "y")
+    assert answer("risk1", "n")[0] == 200  # 거부는 확인 없이
+    # 위험 작업의 보기 답은 웹에서 받지 않음
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'risk1'")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, danger, state, created_at) "
+                     "VALUES ('riskc', 'web-sid', 'choice', '어느 쪽?', '[\"A\"]', 'secret_read', 'sent', ?)", (now - 20,))
+    assert answer("riskc", "1") == (403, {"error": "permissionAtTerminal"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'riskc'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
                      "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
     ask = task_row()["ask"]
@@ -1401,23 +1409,34 @@ def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browse
     status, result = press(hash=old, key="1")
     assert status == 200 and result["sent"] is False and result["error"] == "screenChanged" and sent == []
     assert result["hash"] == tabscreen.fingerprint(screen[0]) and "don't ask again" in result["screen"]
-    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force, 글은 넣고 Enter
+    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force
     assert press(hash=result["hash"], key="1")[1]["sent"] is True
-    assert press(hash=result["hash"], key="esc")[1]["sent"] is True
-    assert press(hash=result["hash"], key="text", text="다른 방법으로")[1]["sent"] is True
+    assert press(hash=result["hash"], key="down")[1]["sent"] is True
+    assert press(hash=result["hash"], key="enter")[1]["sent"] is True
     assert sent == [("send", "--force", "--surface", "surface:9", "1"),
-                    ("send-key", "--force", "--surface", "surface:9", "escape"),
-                    ("send", "--force", "--surface", "surface:9", "다른 방법으로"),
+                    ("send-key", "--force", "--surface", "surface:9", "down"),
                     ("send-key", "--force", "--surface", "surface:9", "enter")]
-    # 모르는 키·모양이 틀린 해시는 거절
-    assert press(hash=result["hash"], key="ctrl+c")[0] == 400
+    # 확인창 답 키만: 자유 글·Esc·Tab·모르는 키·모양이 틀린 해시는 거절
+    for bad in ({"key": "text", "text": "rm -rf ~"}, {"key": "esc"}, {"key": "tab"}, {"key": "ctrl+c"},
+                {"key": "1", "text": "x"}, {"key": "yes"}, {"key": "0"}):
+        assert press(hash=result["hash"], **bad)[0] == 400, bad
     assert press(hash="xyz", key="1")[0] == 400
-    assert press(hash=result["hash"], key="1", text="x")[0] == 400
+    assert len(sent) == 3
     # 기록·알림: 그 세션에 결과 event
     assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = 'web_screen_key'").fetchone()[0] == 3
     notices = conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'web-sid' "
                            "AND kind = 'event'").fetchall()
     assert len(notices) == 3 and "web tab screen" in notices[0][0]
+    # dispatcher·보호 중인 세션 탭에는 넣지 않음
+    with conn:
+        conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('web-sid', 'someone', ?)", (time.time(),))
+    assert press(hash=result["hash"], key="1") == (403, {"error": "protectedSession"})
+    with conn:
+        conn.execute("DELETE FROM session_guard")
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'web-sid', ?)",
+                     (time.time(),))
+    assert press(hash=result["hash"], key="1") == (403, {"error": "protectedSession"})
+    assert len(sent) == 3
 
 
 @pytest.mark.parametrize("browser_api", [False], indirect=True)
