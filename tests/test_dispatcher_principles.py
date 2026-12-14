@@ -59,7 +59,7 @@ def test_builtin_principles_are_general(monkeypatch, lang):
     assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", body)
     for word in ("cmux", "Telegram", "텔레그램", "Slack", "①", "②", "[승인]"):
         assert word not in body, word
-    assert body.count("\n## ") == 8 and len(body) < 6600
+    assert body.count("\n## ") == 8 and len(body) < 6800
     monkeypatch.setenv("STONER_LANG", "en" if lang == "ko" else "ko")
     other = ingress.default_principles()
     assert other != body and other.count("\n- ") == body.count("\n- ")

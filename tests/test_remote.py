@@ -1765,7 +1765,8 @@ def test_claude_away_forwarded_risky_and_timeout_press_escape(away_on, monkeypat
     away_hook(conn, 1000.0, agent="claude", data={"command": "git push origin main"})
     remote.flush(conn, ch, 1001.0, CHAT)
     assert len(calls["keys"]) == 2 and calls["keys"][-1][-1] == "escape"
-    assert "origin main" not in forwarded(conn)[-1] and "위험 작업" in forwarded(conn)[-1]
+    assert "위험 작업" in forwarded(conn)[-1] and "dispatcher 전용" in forwarded(conn)[-1]  # dispatcher 에는 가린 전문
+    assert all("origin main" not in m for m in ch.sent)  # 채널에는 원문 안 감
 
 
 def test_only_channel_sessions_notify_unless_away(monkeypatch):

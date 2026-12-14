@@ -964,8 +964,8 @@ def test_activity_arriving_during_the_round_keeps_the_epoch(conn, monkeypatch):
     clock.run(RESUME + 10)        # the answer window has passed
     original = lease_failover._rows
 
-    def rows_then_hook(c):
-        out = original(c)
+    def rows_then_hook(c, *args):
+        out = original(c, *args)
         other = store.connect()
         with other:  # a hook on another connection, right after the round read its rows
             other.execute("UPDATE agent_session SET last_seen_at = ? WHERE session_id = ?", (clock.wall, WORK))
@@ -1576,3 +1576,170 @@ def test_approval_change_during_the_round_moves_nothing(conn, change):
     with unittest.mock.patch.object(lease_failover, "_unchanged", flip):
         fake.check(conn, clock.wall + 1)
     assert fake.launched == [] and [e[:3] for e in epochs(conn, tid)] == [(1, WORK, False)]
+
+
+# ---------------------------------------------------------------- 12-12 failover chain: waiting for the user
+
+def open_wait(conn, sid, since, reason="permission"):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO session_wait (session_id, since, reason) VALUES (?, ?, ?)",
+                     (sid, since, reason))
+
+
+def wait_notices(conn):
+    return [b for b in events_to(conn, DISP) if "waiting for the user" in b]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_open_permission_prompt_is_not_a_failure_and_is_told_once(conn, on):
+    """A session sitting on a permission prompt makes no tool calls, so its lease always runs out. That is the user's
+    turn, not a dead session: no wake, no relaunch, no off-mode candidate — one notice per wait."""
+    tid, _ = assigned(conn)
+    if on:
+        enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    open_wait(conn, WORK, clock.wall)
+    clock.run(LEASE + 60)
+    assert fake.check(conn, clock.wall) == [(tid, 1, "user-wait")]
+    clock.run(RESUME * 10)
+    fake.check(conn, clock.wall)
+    assert fake.woken == [] and fake.launched == [] and len(epochs(conn, tid)) == 1
+    assert len(wait_notices(conn)) == 1 and f"#{tid}" in wait_notices(conn)[0]
+    assert "permission prompt" in wait_notices(conn)[0]
+    assert not any("candidates" in b for b in events_to(conn, DISP))
+
+
+def test_resume_starts_over_after_the_wait_clears(conn):
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)  # woken before the prompt opened
+    assert fake.woken == [WORK]
+    open_wait(conn, WORK, clock.wall)
+    clock.run(RESUME * 4)  # the answer window does not run while the user is asked
+    fake.check(conn, clock.wall)
+    assert fake.launched == []
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at = ? WHERE session_id = ?", (clock.wall, WORK))
+    fake.check(conn, clock.wall)
+    assert fake.woken == [WORK, WORK] and fake.launched == []  # a fresh resume, not an instant failure
+
+
+def test_open_remote_ask_without_session_wait_counts_until_later_activity(conn):
+    """guard ask recorded only in remote_ask (no session_wait): open while no hook activity followed it."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    touch(conn, WORK, clock.wall)
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES ('tok', ?, 'permission', 'git push', 'sent', ?)", (WORK, clock.wall))
+    clock.run(LEASE + 60)
+    assert fake.check(conn, clock.wall) == [(tid, 1, "user-wait")]
+    assert fake.woken == []
+    touch(conn, WORK, clock.wall + 1)  # answered in the tab: the tool ran afterwards
+    fake.check(conn, clock.wall + 2)
+    assert fake.woken == [WORK]
+
+
+def test_claude_cmux_message_is_not_a_reached_wake(conn, monkeypatch):
+    """12-12: the cmux message to a Claude tab with an open prompt 'succeeded', yet nothing took it; 10 minutes later
+    the task was relaunched as 'no answer to a wake'. Only a delivery starts the answer window."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    monkeypatch.setattr(ingress, "nudge", lambda c, sid, count: "cmux")
+    clock, launched = Clock(conn), []
+    clock.run(LEASE + 60)
+
+    def round_():
+        lease_failover.check(conn, clock.wall, alive=lambda sid: True,
+                             launch=lambda c, sid, cwd, title: launched.append(sid))
+    round_()
+    clock.run(RESUME * 3)
+    round_()
+    assert launched == [] and len(epochs(conn, tid)) == 1
+    (event,) = conn.execute("SELECT id FROM message WHERE kind = 'event' AND to_value = ? AND sender = 'stoner'",
+                            (WORK,)).fetchone()
+    with conn:  # the inbox-wait hook took it: now the window runs
+        conn.execute("INSERT INTO delivery (message_id, session_id, delivered_at, adapter, status) "
+                     "VALUES (?, ?, ?, 'hook', 'delivered')", (event, WORK, clock.wall))
+    round_()
+    clock.run(RESUME + 10)
+    round_()
+    assert len(launched) == 1
+
+
+def test_reassignment_cap_spans_epochs(conn):
+    """attempts reset with each epoch; the cap counts automatic launches of the task across epochs."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    seen_alive_when_turned_on(conn, fake, clock.wall)
+    for _ in range(lease_failover.MAX_REASSIGNS):
+        fake.alive_set.discard(tasks.get(conn, tid).owner)
+        before = len(fake.launched)
+        fake.check(conn, clock.wall)
+        assert len(fake.launched) == before + 1
+        clock.run(60)
+    fake.alive_set.discard(tasks.get(conn, tid).owner)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME)
+    fake.check(conn, clock.wall)
+    assert len(fake.launched) == lease_failover.MAX_REASSIGNS
+    assert len(epochs(conn, tid)) == lease_failover.MAX_REASSIGNS + 1
+    notes = [b for b in events_to(conn, DISP) if f"reassigned automatically {lease_failover.MAX_REASSIGNS} times; no further launch (tell the user)" in b]
+    assert len(notes) == 1
+
+
+def test_nudge_does_not_type_into_a_claude_permission_prompt(conn, monkeypatch):
+    from stoner import adapters, remote, watchdog
+    with conn:
+        conn.execute("UPDATE agent_session SET pid = 4242 WHERE session_id = ?", (WORK,))
+    pasted = []
+    monkeypatch.setattr(store, "session_in_herdr", lambda c, sid: False)
+    monkeypatch.setattr(watchdog, "terminal_on", lambda c: True)
+    monkeypatch.setattr(adapters, "cmux_surface_of", lambda pid: "VIEW" if pid == 77 else None)
+    monkeypatch.setattr(ingress, "_viewer_pids", lambda c, sid: [77])
+    monkeypatch.setattr(adapters, "herdr_agents", lambda: {})
+    monkeypatch.setattr(watchdog, "cmux_paste", lambda surface, text: pasted.append(surface) or True)
+    monkeypatch.setattr(watchdog, "screen", lambda surface: f"Bash(git push)\n {remote.DIALOG_MARKS[0]} proceed?\n")
+    assert ingress.nudge(conn, WORK, 1) == "none" and pasted == []
+    monkeypatch.setattr(watchdog, "screen", lambda surface: "> \n")
+    assert ingress.nudge(conn, WORK, 1) == "cmux-input" and pasted == ["VIEW"]
+
+
+def test_old_remote_ask_outside_the_window_is_not_a_wait(conn):
+    """A prompt closed with Esc can leave its record open; only records inside watchdog.WINDOW count (as open_dialog)."""
+    from stoner import watchdog
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    touch(conn, WORK, clock.wall - watchdog.WINDOW - 10)
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, state, created_at) "
+                     "VALUES ('old', ?, 'permission', 'git push', 'expired', ?)", (WORK, clock.wall - watchdog.WINDOW - 5))
+    clock.run(LEASE + 60)
+    assert fake.check(conn, clock.wall) == [(tid, 1, "resume-tried")]
+    assert fake.woken == [WORK]
+
+
+def test_live_session_that_never_takes_the_wake_is_flagged_not_relaunched(conn):
+    """Alive, no recorded wait, the wake never delivered (a stuck Claude): after resume_sec × UNREACHED_ROUNDS of
+    active time the dispatcher gets one 'needs a look' notice; nothing is launched."""
+    tid, _ = assigned(conn)
+    enable(conn)
+    clock, fake = Clock(conn), FakeAdapter()
+    fake.reach = False
+    clock.run(LEASE + 60)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME * lease_failover.UNREACHED_ROUNDS - 60)
+    fake.check(conn, clock.wall)
+    assert not [b for b in events_to(conn, DISP) if "never reached" in b]
+    clock.run(120)
+    fake.check(conn, clock.wall)
+    clock.run(RESUME * 5)
+    fake.check(conn, clock.wall)
+    assert fake.launched == [] and len(epochs(conn, tid)) == 1
+    notes = [b for b in events_to(conn, DISP) if "never reached" in b and f"#{tid}" in b]
+    assert len(notes) == 1

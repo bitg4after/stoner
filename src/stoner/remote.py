@@ -14,7 +14,7 @@ import secrets
 import sys
 import time
 
-from stoner import adapters, i18n, runask, store
+from stoner import adapters, dangerbrief, i18n, runask, store
 from stoner.channels import split_text
 from stoner.proc import run
 
@@ -43,9 +43,9 @@ _EN = {
     "⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함":
         "⚠️ {name}: risky action ({kind}) — answer with the /run code in the approval conversation",
     "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
-    "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것":
+    "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게는 이 안내 문장만 알릴 것":
         "⚠️ Risky action ({kind}) — details hidden, no buttons. The details and an approval code went to the user's "
-        "approval conversation (the user allows or denies there with the /run code) — tell the user exactly that",
+        "approval conversation (the user allows or denies there with the /run code) — tell the user only this notice",
     "⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만":
         "⚠️ {name}: risky action ({kind}) — cannot be answered remotely. Computer only",
     "⏳ {name}: 곧 버튼 보냄 — {what}": "⏳ {name}: buttons on the way — {what}",
@@ -99,9 +99,9 @@ _EN = {
     "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
     "[원격 질문 · {kind}] {name} · token {token}": "[remote ask · {kind}] {name} · token {token}",
     "보기: {options}": "Options: {options}",
-    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것":
+    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게는 이 안내 문장만 알릴 것":
         "⚠️ Risky action ({kind}) — details hidden, no buttons. No way to answer remotely (computer only) — "
-        "tell the user exactly that",
+        "tell the user only this notice",
     "명령이 길어 버튼 없음 (컴퓨터에서 확인)": "Too long, so no buttons (answer on the computer)",
     "📄 {name} 요청 전체 ({n}자) — 아래 답글에 이어짐": "📄 {name} full request ({n} chars) — continued in the replies below",
     "전체 내용은 바로 위 글(과 그 답글)에 있음 — 확인하고 누를 것":
@@ -495,12 +495,12 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
                  "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key, "
-                 "choice_request, choice_author, thread_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "choice_request, choice_author, thread_ref, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload),
-                  request, owner, chat))
+                  request, owner, chat, cwd))
     _ledger(conn, now, token)
     return token
 
@@ -1202,19 +1202,25 @@ KIND_NAMES = {"permission": "권한 확인", "choice": "질문", "question": "�
 
 
 def forward_text(conn, row: dict, channel: str) -> str:
-    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 같이 내용을 가림."""
+    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 달리 비밀값을 가린 전문·요약을 붙임 (dangerbrief, 설정으로 끔)."""
     kind = KIND_NAMES.get(row["kind"], row["kind"])
     lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
                token=row["token"])]
+    brief = bool(row["danger"]) and row["kind"] == "permission" and dangerbrief.enabled(conn)
+    if brief:  # 머리에: 아래 전문·대상·폴더가 채널·턴 요약(텔레그램으로 감)으로 퍼지지 않게
+        lines.append(dangerbrief.warning())
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
     if row["danger"]:
         if runask.offered(row["token"]):  # 코드는 넣지 않음 (승인 전용 대화에만)
             lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
-                           "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것", kind=t(row["danger"])))
+                           "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게는 이 안내 문장만 알릴 것", kind=t(row["danger"])))
         else:
-            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
+            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게는 이 안내 문장만 알릴 것",
                            kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+        if brief:  # dispatcher 전용: 가린 전문·요약 (채널 글은 그대로 가림)
+            kinds = dangers(f"{row['tool_name'] or ''}\n{row['summary']}", row.get("command"))
+            lines += dangerbrief.lines(row, kinds or ([row["danger"]] if row["danger"] != "?" else []), row.get("cwd"))
     else:
         lines += ["", row["summary"]]
         if row["options"]:

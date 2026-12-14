@@ -417,13 +417,25 @@ def work_prompt(title: str | None = None, engine: str = "claude") -> str:
 
 
 WORK_TITLE_MAX = 40
+# 본문 맨 앞 지시 머리줄 ('[dispatcher / 사용자 터미널 #… "원문…"]') 과 '문제:'·'할 일:' 같은 칸 이름은 제목에서 뺌
+WORK_TITLE_LABEL = re.compile(r"^(문제|할 일|요청|작업|목표|배경|problem|task|request|goal)\s*:\s*", re.IGNORECASE)
+
+
+def _title_line(text: str) -> str:
+    line = " ".join(text.split())
+    if line.startswith("["):
+        if line.endswith("]"):
+            return ""  # 줄 전체가 머리줄
+        if "] " in line:
+            line = line[line.index("] ") + 2:].strip()  # 머리줄 뒤에 이어 쓴 내용
+    return WORK_TITLE_LABEL.sub("", line).strip()
 
 
 def work_title(subject: str | None, body: str) -> str | None:
-    """새 작업 세션의 이름 (claude --name·탭 제목): 넘긴 일의 제목, 없으면 본문 첫 줄. 길면 자름.
-    안내문(WORK_PROMPT)이 모든 작업 세션에 같아서 자동 제목이 다 'stoner handoff 작업 세션' 처럼 나오는 것을 막음."""
-    for text in (subject or "", *body.splitlines()):
-        title = " ".join(text.split())
+    """새 작업 세션의 이름 (claude --name·탭 제목): 넘긴 일의 제목, 없으면 본문에서 머리줄([dispatcher / …])을 뺀 첫 줄.
+    길면 자름. 안내문(WORK_PROMPT)이 모든 작업 세션에 같아서 자동 제목이 다 'stoner handoff 작업 세션' 처럼 나오는 것을 막음."""
+    for text in (subject or "", *(body or "").splitlines()):
+        title = _title_line(text)
         if title:
             return title if len(title) <= WORK_TITLE_MAX else title[:WORK_TITLE_MAX - 1].rstrip() + "…"
     return None
@@ -1641,8 +1653,9 @@ def _viewer_pids(conn, sid: str) -> list[int]:
 
 def nudge(conn, sid: str, count: int) -> str:
     """살아 있지만 안 가져가는 dispatcher 에 고정 문구 알림 (프로세스 tty 로 cmux surface 를 찾으면 cmux, 아니면 herdr idle pane).
-    cmux 는 쉬는 Claude 도 깨움 (cmux 가 Claude 에 거는 inbox-wait hook)."""
-    from stoner import adapters, watchdog
+    cmux 는 쉬는 Claude 도 깨움 (cmux 가 Claude 에 거는 inbox-wait hook). 확인 창이 떠 있으면 못 깨우므로 "cmux" 는 보내기
+    성공일 뿐 닿음이 아님 (lease_failover._default_wake 는 delivery 로 셈)."""
+    from stoner import adapters, remote, watchdog
     from stoner.proc import run
     notice = adapters.herdr_notice(sid, count)
     row = conn.execute("SELECT pid, agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
@@ -1665,7 +1678,9 @@ def nudge(conn, sid: str, count: int) -> str:
         for pid in _viewer_pids(conn, sid):
             viewer = adapters.cmux_surface_of(pid)
             screen = watchdog.screen(viewer) if viewer else None
+            # 확인 창이 떠 있는 화면에 입력하면 턴이 아니라 창의 보기로 들어감 → 닿음(cmux-input)이 아님
             if screen and not any(mark in screen.lower() for mark in watchdog.BUSY_MARKS) \
+                    and not any(mark in screen for mark in remote.DIALOG_MARKS) \
                     and watchdog.cmux_paste(viewer, notice):
                 return "cmux-input"
     info = adapters.herdr_agents().get(sid)

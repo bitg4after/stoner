@@ -48,6 +48,8 @@ Expand a ticket row for what was done, done · in progress · to do, PRs, sessio
 One day via the day strip / sessions view / to do (open memos · next steps · Jira backlog)
 ![report day](images/report-day.png)
 ![report sessions](images/report-sessions.png)
+
+For a longer look back, `stoner report receipt --open` prints the last 30 days as a till receipt: prompts and sessions, days worked, an activity grid, hour and weekday bars, PRs and tickets, and (with `--summarize`) what you focused on, what pushed back and what you learned.
 ![report to do](images/report-todo.png)
 
 A random color palette each time (Sage 40% of the time) — e.g. Tokyo Night, White · Coral
