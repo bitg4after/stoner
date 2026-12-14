@@ -77,6 +77,9 @@ _EN = {
         "Away mode off — answer permission prompts on the computer (you are notified here after 6 s). Turn on: /away on",
     "사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)": "person-to-person messages are not supported on this channel (Slack relay mode only)",
     "보내기 전 확인을 받을 대화 없음": "no conversation to ask for confirmation before sending",
+    "받는 사람 '{to}' 을 relay 에서 못 찾음 — 상대가 Slack 에서 /stoner-link 로 연결했는지 확인하거나 Slack ID(U…)로 보낼 것 ({err})":
+        "recipient '{to}' not found on the relay — check that they linked with /stoner-link in Slack, or send to their "
+        "Slack ID (U…) ({err})",
     "텍스트만 받음": "only text is supported",
     "⚠️ 설정 변경: {key} ({old} → {new})": "⚠️ setting changed: {key} ({old} → {new})",
     "(없음)": "(none)",
@@ -981,8 +984,27 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     예외: 사용자가 승인한 요청을 받은 세션(guard)이 그 요청을 보낸 사람에게 하는 답장은 확인 없이 보냄.
     없는 채널이거나 확인받을 대화가 없으면 다시 해도 같으므로 바로 포기로 남김."""
     from stoner import guard, peer
+    edit = getattr(ch, "edit_message", None)
+
+    def edit_preview(thread_ref, preview, text):  # 내 DM 의 미리보기 글을 지금 상태로 (#258)
+        if edit and thread_ref and preview:
+            try:
+                edit(thread_ref, preview, text)
+            except ChannelError as e:
+                log(t("보내기 실패: #{id} {err}", id="-", err=e))
+
+    # [보내기] 를 안 누른 채 만료된 미리보기: 안 보냈다고 적어 둠 (전에는 confirm 으로 남아 보낸 것처럼 보였음)
+    for msg_id, to, uid, name, thread_ref, preview in conn.execute(
+            "SELECT m.id, m.to_value, o.resolved_user, o.resolved_name, o.thread_ref, o.external_id FROM message m "
+            "JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' AND o.status = ? "
+            "AND m.expires_at IS NOT NULL AND m.expires_at <= ?", (peer.CONFIRM, now)).fetchall():
+        with conn:
+            conn.execute("UPDATE outbound SET status = 'expired', updated_at = ? WHERE message_id = ?", (now, msg_id))
+        edit_preview(thread_ref, preview, peer.t("⌛ [보내기] 를 누르지 않아 {to} 에게 안 보냄 (만료)",
+                                                 to=peer.recipient_label(to, uid, name)))
     rows = conn.execute(
-        "SELECT m.id, m.sender, m.body, m.to_value, o.status, COALESCE(o.attempts, 0), o.resolved_user FROM message m "
+        "SELECT m.id, m.sender, m.body, m.to_value, o.status, COALESCE(o.attempts, 0), o.resolved_user, "
+        "o.resolved_name, o.thread_ref, o.external_id FROM message m "
         "LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' "
         "AND (m.expires_at IS NULL OR m.expires_at > ?) "
         "AND (o.message_id IS NULL OR o.status = ? OR (o.status IN ('failed', 'unconfirmed') AND o.attempts < ?)) "
@@ -992,9 +1014,11 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
     send_buttons = getattr(ch, "send_buttons", None)
     sent = 0
     resolve = getattr(ch, "resolve_peer", None)
-    for msg_id, sender, body, to, prev, attempts, resolved in rows:
+    for msg_id, sender, body, to, prev, attempts, resolved, name, thread_ref, preview in rows:
         footer = _footer(conn, sender, msg_id)
         status, ext, err = "failed", None, None
+        if prev not in (peer.APPROVED, "failed"):  # 미리보기 글은 [보내기] 뒤(재시도 포함)에만 고침
+            thread_ref = preview = None
         if not send_peer:
             err, attempts = t("사람 간 메시지는 이 채널에서 못 보냄 (Slack relay 모드만)"), OUTBOUND_MAX_ATTEMPTS - 1
         elif prev in (None, "unconfirmed") and to not in guard.peers_of(conn, sender) - {guard.RELAY}:  # 확인 전 → 미리보기
@@ -1007,6 +1031,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
                     # 미리보기 때 확정한 Slack ID 로 보냄 → [보내기] 전에 누가 같은 이름으로 바꿔도 대상이 안 바뀜
                     target = _resolve_peer(resolve, to)
                     resolved = target.get("user_id") if target else None
+                    name = target.get("name") if target else None
                     text, buttons = peer.confirm_notice(to, _sender_label(conn, sender), body, msg_id, target)
                     ext = send_buttons(thread_ref, text, buttons)
                     status = peer.CONFIRM
@@ -1014,22 +1039,34 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
                     err = str(e)
                     if getattr(e, "code", None) in ("user_unknown", "email_unsupported"):
                         attempts = OUTBOUND_MAX_ATTEMPTS - 1
+                    if getattr(e, "code", None) == "user_unknown":  # #258: 이름으로 못 찾음 (relay 에 연결한 사람만 찾음)
+                        err = t("받는 사람 '{to}' 을 relay 에서 못 찾음 — 상대가 Slack 에서 /stoner-link 로 연결했는지 "
+                                "확인하거나 Slack ID(U…)로 보낼 것 ({err})", to=to, err=err)
         else:
+            label = peer.recipient_label(to, resolved, name)
             try:
                 ext = send_peer(resolved or to, body, footer)
                 status = "sent"
+                edit_preview(thread_ref, preview, peer.t(peer.SENT_NOTICE, to=label))
             except ChannelError as e:
                 err = str(e)
                 # 받는 사람이 없거나 허용하지 않음 → 다시 해도 같음
                 if getattr(e, "status", None) in (400, 403, 404):
                     attempts = OUTBOUND_MAX_ATTEMPTS - 1
+                if attempts + 1 >= OUTBOUND_MAX_ATTEMPTS:  # 마지막 시도: '보내는 중' 으로 남기지 않음
+                    edit_preview(thread_ref, preview, peer.t("❌ {to} 에게 못 보냄: {err}", to=label, err=err))
+                else:
+                    ext = preview  # 다시 할 때 미리보기 글을 계속 고칠 수 있게
+        keep_thread = thread_ref or (default_thread(conn, ch.name) if status == peer.CONFIRM else None)
         with conn:
             conn.execute(
                 "INSERT INTO outbound (message_id, channel, thread_ref, external_id, status, attempts, error, updated_at, "
-                "resolved_user) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET "
+                "resolved_user, resolved_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET "
+                "thread_ref = excluded.thread_ref, "
                 "external_id = excluded.external_id, status = excluded.status, attempts = excluded.attempts, "
-                "error = excluded.error, updated_at = excluded.updated_at, resolved_user = excluded.resolved_user",
-                (msg_id, ch.name, ext, status, attempts + 1, err, now, resolved))
+                "error = excluded.error, updated_at = excluded.updated_at, resolved_user = excluded.resolved_user, "
+                "resolved_name = excluded.resolved_name",
+                (msg_id, ch.name, keep_thread, ext, status, attempts + 1, err, now, resolved, name))
         if status == "sent":
             sent += 1
             log(t("보냄: #{id} → {channel}", id=msg_id, channel=f"{ch.name} user:{to}"))
