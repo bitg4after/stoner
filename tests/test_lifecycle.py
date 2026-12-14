@@ -78,7 +78,8 @@ def test_hook_remove_undoes_merge_and_keeps_others():
     hooks_install.merge(config, "claude", ["SessionStart", "PostToolUse", "Stop"], True)
     assert config != other
     removed = hooks_install.remove(config, "claude")
-    assert set(removed) == {"SessionStart", "PostToolUse", "Stop", "PermissionRequest", "Notification", "StopFailure"}
+    assert set(removed) == {"SessionStart", "PostToolUse", "Stop", "PermissionRequest", "Notification", "StopFailure",
+                            "PreToolUse"}
     assert config == other
 
 

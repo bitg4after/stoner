@@ -136,3 +136,15 @@ def _no_detached_reminders(monkeypatch):
     calls = []
     monkeypatch.setattr(reminders, "_spawn", lambda argv: calls.append(list(argv)))
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _no_remote_approval_session(monkeypatch):
+    """원격 승인 세션(approval_session.py)은 listen 메모리라 테스트 사이에 남지 않게 비우고, 기본은 꺼 둠: 다른 테스트가
+    채널 말을 보낼 때마다 세션 시작 안내 글이 끼거나 위험 작업 버튼이 바뀌지 않게. 이 동작을 보는 테스트는
+    remote_approval_hours 를 직접 정함."""
+    from stoner import approval_session
+    approval_session.reset()
+    monkeypatch.setattr(approval_session, "DEFAULT_HOURS", 0.0)
+    yield
+    approval_session.reset()

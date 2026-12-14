@@ -3,11 +3,9 @@
 사용자가 승인한 peer 요청이 세션에 전달되면 그 세션에 표시(session_guard)가 붙고, 그 세션이 보낸 메시지와
 그 메시지를 받은 세션으로 따라감 (store.SCHEMA 의 guard_* trigger). 표시가 붙은 세션의 도구 호출은 Claude PreToolUse hook 에서:
 비밀값 읽기는 막고(deny), 외부로 내보내기·되돌리기 어려운 일·에이전트 지시·자동 실행 파일 쓰기는 사용자 확인(ask)을 받음.
-표시와 상관없이 모든 세션에는 stoner 자기 보호(self_protect)만 적용: stoner DB·설정, 설치된 코드·실행 파일·launchd 등록을
-건드리거나 listen 을 다시 띄우고 그 환경변수를 바꾸거나 키체인의 채널 토큰(stoner.*)을 다루면 사용자 확인(ask).
-dispatcher 세션은 사람이 원격이라 확인 창을 누를 수 없으므로 ask 대신 deny 와 다른 방법 안내를 돌려줌.
-stoner 데이터 폴더(DB·로그)는 dispatcher 도 직접 못 엶. 대신 기록을 읽는 stoner 명령(stoner query·stoner log --file:
-허용한 표만·비밀값 가림)은 dispatcher 만 확인 없이 쓰고, 다른 세션은 표시가 붙었으면 차단·아니면 확인.
+stoner 자기 보호(self_protect: stoner DB·설정, 설치된 코드·실행 파일·launchd 등록, listen 재시작·환경변수, 키체인의
+채널 토큰)는 0.2.9 부터 확인창(ask)·거부(deny)를 띄우지 않음. 그 판정은 자동 허용(읽기 전용 빠른 허용·같은 종류 허용)에서
+빼는 데만 쓰고, 걸린 호출은 Claude Code 평소 권한 판정에 맡김. 판정이 늦거나 오류로 끝나도 확인 대신 무응답.
 Bash 는 실제로 실행되는 글자만 판정 (shellscan.py: 메시지 명령의 본문·heredoc 글은 빼고 그 안의 $(…)·변수는 남김).
 명령에 적힌 글자로 판정하므로 변수·인코딩으로 감춘 명령까지 잡지는 못함. 사용자 확인·승인 단계를 대신하지 않고 더하는 장치임.
 표시가 없는 세션의 읽기만 하는 Bash 명령(readonly.py: stoner query·log·status 와 ls·grep·git log 등)은 확인 창 없이 허용
@@ -33,9 +31,6 @@ _EN = {
         "Denied instead of prompting: this worker was started with permission prompts skipped. If needed, reply to "
         "the dispatcher to get the user's confirmation, or hand the work to a session started outside "
         "worker_permission_bypass_dirs.",
-    "일회 예외: stoner exception request '<이 명령>' → 승인 전용 대화에서 사용자가 승인하면 10분 안에 한 번 이 확인을 건너뜀":
-        "One-time exception: stoner exception request '<this command>' → once the user approves it in the approval "
-        "conversation, this check is skipped once within 10 minutes",
     "일상 stoner MCP 도구": "Routine Stoner MCP tool",
     "차단 (다른 사람의 요청을 받은 세션): {what}": "Blocked (this session received another person's request): {what}",
     "비밀값 읽기": "reading secrets",
@@ -53,12 +48,8 @@ _EN = {
     "dispatcher 원칙 파일 쓰기": "writing the dispatcher principles file",
     "stoner 설정 변경": "changing stoner settings",
     "GitHub 이슈 올리기": "filing a GitHub issue",
-    "사용자 확인 필요 (stoner 데이터·설정 보호): {what}": "Needs your confirmation (protecting stoner data and settings): {what}",
-    "stoner 데이터": "stoner data",
     "낱말이 너무 많아 경로를 다 확인 못 함": "too many words to check every path",
     "명령이 너무 길어 확인 못 함": "command too long to check",
-    "판정 중 오류로 끝내지 못함": "the check stopped on an error",
-    "판정이 {s}초 안에 끝나지 않음": "check did not finish within {s} seconds",
     "glob 옵션을 바꾼 명령": "command changes glob options",
     "셸 문자열을 해석 못 함": "cannot read a shell command string",
     "셸 문자열이 너무 깊거나 많음": "shell command strings nested too deep or too many",
@@ -81,14 +72,6 @@ _EN = {
         "Needs your confirmation (guarded because this session got its request via the Slack relay): {what}",
     "풀기: stoner guard --off <세션 ID|all>": "lift: stoner guard --off <session id|all>",
     "보호 해제: {n}개 세션": "guard lifted: {n} session(s)",
-    "dispatcher 세션이라 확인 창 대신 거부함 (사용자가 원격이라 창을 누를 수 없음). 다른 방법: "
-    "조회는 stoner inbox --all · stoner status · stoner who · stoner search, "
-    "설정·데이터 변경이나 확인이 필요한 일은 채널로 사용자 확인을 받은 뒤 작업 세션에 넘길 것 "
-    "(stoner send --kind handoff --to new). 지시서는 작업 폴더 .brief/ 에.":
-        "Denied instead of a confirmation prompt because this is the dispatcher (the user is remote and cannot answer it). "
-        "Instead: query with stoner inbox --all · stoner status · stoner who · stoner search; for setting or data "
-        "changes or anything needing confirmation, get the user's OK on the channel and hand it to a working session "
-        "(stoner send --kind handoff --to new). Put briefs in the work folder's .brief/.",
     "stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
     "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
     "stoner query \"SELECT …\" (읽기 전용, 읽을 수 있는 표는 stoner query --tables)":
@@ -1618,15 +1601,6 @@ def self_protect(tool: str, tool_input: dict, cwd: str | None, dispatcher: bool 
     return None
 
 
-DISPATCHER_DENY = ("dispatcher 세션이라 확인 창 대신 거부함 (사용자가 원격이라 창을 누를 수 없음). 다른 방법: "
-                   "조회는 stoner inbox --all · stoner status · stoner who · stoner search, "
-                   "설정·데이터 변경이나 확인이 필요한 일은 채널로 사용자 확인을 받은 뒤 작업 세션에 넘길 것 "
-                   "(stoner send --kind handoff --to new). 지시서는 작업 폴더 .brief/ 에.")
-
-
-# 표 판정기 + 일회 예외가 켜졌을 때 확인 이유에 붙이는 안내 (guard_exception)
-EXCEPTION_HINT = "일회 예외: stoner exception request '<이 명령>' → 승인 전용 대화에서 사용자가 승인하면 10분 안에 한 번 이 확인을 건너뜀"
-
 # dispatcher 가 stoner 데이터(DB·로그)를 직접 열려다 거부되면 붙이는 안내
 READ_HINT = ("stoner 기록은 명령이나 MCP로 조회: stoner log --msg <id> (배달·깨우기·답장) · "
              "stoner log --delivery · stoner log --file listen · stoner net status <id> (agentnet tx·확인 블록) · "
@@ -1677,26 +1651,10 @@ def _bypass_reason(tool, tool_input, cwd, session_id, work_dirs) -> str | None:
     return guard_bypass.reason(tool, tool_input, cwd, session_id, work_dirs)
 
 
-def _ask_json(what: str, payload=None) -> str:
-    reason = t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
-    decision = ASK
-    if bypass_mode(payload):
-        decision, reason = DENY, reason + "\n" + t(BYPASS_DENY)
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
-                                              "permissionDecisionReason": reason}},
-                      ensure_ascii=False)
-
-
-def failed_ask(payload=None) -> str:
-    """판정이 오류로 끝났을 때의 확인(ask) — 무응답은 통과라서 판정 실패를 무응답으로 내면 안 됨 (#157 재리뷰).
-    권한 생략 세션이면 거부 (bypass_mode)."""
-    return _ask_json(t("판정 중 오류로 끝내지 못함"), payload)
-
-
 def check_in_time(payload: dict) -> str | None:
-    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 확인(ask). 판정이 hook timeout(5초)을 넘기면
-    Claude Code 는 막지 않고 그대로 실행하므로, `**` 예산·마감이 안 걸리는 곳(realpath·shlex…)에서 느려져도 그 전에
-    확인을 냄 (#156 재리뷰).
+    """check 를 감시 시계(WATCHDOG_SECONDS) 안에서: 넘으면 판정을 멈추고 무응답(= Claude Code 평소 권한 판정)으로 끝냄.
+    hook timeout(5초)에 걸려 도구 호출이 늦어지지 않게 함. 예전에는 여기서 확인(ask, 'stoner 데이터·설정 보호')을 띄웠으나
+    stoner 자기 보호 확인창은 0.2.9 에서 뺌.
 
     SIGALRM 이라 주 스레드에서만 시계를 걺: hook 프로세스(stoner hook)는 늘 주 스레드에서 부름. 다른 스레드나 setitimer 가
     없는 곳에서는 시계 없이 check 를 그대로 부르며, 그때 보장은 `**` 판정 마감(MAX_GUARD_SECONDS)과 Rust hook 의 감시
@@ -1714,7 +1672,7 @@ def check_in_time(payload: dict) -> str | None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)  # 판정이 끝난 직후 울려도 아래 except 가 받음
     except _Overtime:
-        return _ask_json(t("판정이 {s}초 안에 끝나지 않음", s=WATCHDOG_SECONDS), payload)
+        return None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
@@ -1723,7 +1681,8 @@ def check_in_time(payload: dict) -> str | None:
 
 
 def check(payload: dict) -> str | None:
-    """PreToolUse hook. 표시가 붙은 세션이면 판정, 모든 세션에 stoner 자기 보호(self_protect). Claude hook 출력 JSON 또는 None.
+    """PreToolUse hook. 표시가 붙은 세션이면 판정, 그 밖에는 자동 허용(읽기 전용·같은 종류 허용·작업 승인·범위 승인)만.
+    stoner 자기 보호(self_protect)는 확인창을 띄우지 않고 자동 허용에서 빼는 데만 씀. Claude hook 출력 JSON 또는 None.
     표시가 붙은 세션이 stoner 를 부르면 guard_pending 에 기록 (발신자를 무엇으로 넣든 표시가 따라가게)."""
     session_id = payload.get("session_id")
     if not session_id:
@@ -1749,13 +1708,11 @@ def check(payload: dict) -> str | None:
             excepting = guard_exception.enabled(conn)
         safe_mcp: frozenset[str] = frozenset()
         # 작업 단위 승인·분류별 끄기 (workapprove.py): 보호 중인 세션은 받지 않음. 후보 명령일 때만 모듈을 읽음
-        work_sessions, query_off = None, False
+        work_sessions = None
         if not marked and tool == "Bash" and isinstance(cwd, str) and isinstance(tool_input, dict):
             from stoner import workapprove
             if workapprove.candidate(tool_input.get("command")):
                 work_sessions = [session_id, *[s for s in (sid, *store.session_chain(conn, session_id)) if s != session_id]]
-            query_off = not dispatcher and _STONER_SQL_READ.search(str(tool_input.get("command"))) is not None \
-                and workapprove.category_off(conn, workapprove.QUERY_READ)
         grants, work = [], []
         if not marked and not dispatcher:  # '같은 종류 허용' (grant.py): 보호 중인 세션·dispatcher 는 받지 않음
             grants = _grants(conn, sid, session_id, cwd)
@@ -1790,8 +1747,6 @@ def check(payload: dict) -> str | None:
         conn.close()
     cwd_s = cwd if isinstance(cwd, str) else None
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    table_self = None  # 표 판정이 stoner 자기 보호로 걸렸을 때의 이유
-    table_blocks_fast_read = False
     if table:
         from stoner import guard_policy
         provenance = "dispatcher" if dispatcher else "marked" if marked else "unmarked"
@@ -1801,14 +1756,7 @@ def check(payload: dict) -> str | None:
             from stoner import guard_exception
             if guard_exception.lift(session_id, cwd_s, command):
                 return None  # 사람이 승인한 일회 예외: guard 가 막지 않을 뿐, Claude Code 자체 권한 확인은 그대로
-        verdict = (d.verdict, d.reason) if d.family == "marked" else None
-        table_self = d.reason if d.family == "self" else None
-        # A record read may take the existing read-only path. Keep the table decision
-        # as the fallback when parsing, path checks or the fast-read setting reject it.
-        table_blocks_fast_read = table_self is not None and (
-            d.incomplete or any(c.family != "none" and c.rule_id != "self.records@unmarked"
-                                for c in d.components)
-        )
+        verdict = (d.verdict, d.reason) if d.family == "marked" else None  # 자기 보호(self) 판정은 확인을 안 띄움
     else:
         verdict = decide(tool, tool_input, cwd, session_id, work_dirs, safe_mcp, dispatcher) if marked else None
     # 권한 생략 세션: 확인 창이 막던 것 중 'PR 까지 자율' 을 넘는 것은 거부 (guard_bypass: 비밀값·작업 폴더 밖 쓰기·
@@ -1820,7 +1768,7 @@ def check(payload: dict) -> str | None:
     # 자동 허용은 stoner 설정·데이터 보호(self_protect) 를 통과한 것만: readonly 판정에 구멍이 있어도 설정 변경은 확인.
     # dispatcher=True 로 부르는 것은 기록을 읽는 stoner 명령(stoner query·log --file)만 그 판정에서 빼기 위함
     public = isinstance(command, str) and _PUBLIC_LOOKUP.fullmatch(command.strip())
-    if not verdict and not table_blocks_fast_read and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
+    if not verdict and (not marked or public) and fast_read in ("allow", "quiet") and tool == "Bash" and _mentions_stoner(tool_input, cwd) and \
             not self_protect(tool, tool_input, cwd_s, dispatcher=True) and \
             (rule := readonly.command((tool_input or {}).get("command"), cwd_s)):
         if fast_read == "quiet":
@@ -1838,9 +1786,6 @@ def check(payload: dict) -> str | None:
         else:
             reason = t("차단 (다른 사람의 요청을 받은 세션): {what}", what=what) if decision == DENY \
                 else t("사용자 확인 필요 (다른 사람의 요청을 받은 세션): {what}", what=what)
-    elif what := (table_self if table else self_protect(tool, tool_input, cwd_s, dispatcher or query_off, principles)):
-        decision, reason = ASK, t("사용자 확인 필요 (stoner 데이터·설정 보호): {what}", what=what)
-        data = what.startswith(t("stoner 데이터"))
     elif (not marked and fast_read == "allow" and os.environ.get(shared.CLAUDE_ROUTINE_ENV) == "1"
           and tool in _ROUTINE_MCP_TOOLS):
         decision, reason, data = "allow", t("일상 stoner MCP 도구"), False
@@ -1856,15 +1801,10 @@ def check(payload: dict) -> str | None:
         return scope.decide(scope_req, scope_mode)
     else:
         return None
-    if decision == ASK and dispatcher:
-        # dispatcher 는 사람이 원격이라 확인 창을 누를 수 없음 → 멈추지 않게 거부하고 다른 길을 알려 줌
-        decision, reason = DENY, reason + "\n" + t(DISPATCHER_DENY)
-    elif decision == ASK and bypass_mode(payload):
+    if decision == ASK and bypass_mode(payload):
         decision, reason = DENY, reason + "\n" + t(BYPASS_DENY)
     if data:  # stoner 기록은 명령으로 읽으면 확인 없이 됨 → 다음부터 그 길로
         reason += "\n" + t(READ_HINT)
-    if excepting and decision == ASK and not marked:  # 일회 예외가 켜졌을 때만 (요청은 보호 중인 세션이 없을 때만 됨)
-        reason += "\n" + t(EXCEPTION_HINT)
     if decision == ASK:
         _observe_prompt(payload, session_id)
         _record_remote_ask(payload)

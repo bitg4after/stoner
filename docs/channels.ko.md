@@ -69,7 +69,7 @@ stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   
 - 폴더는 심볼릭 링크와 `..` 를 풀어 실제 경로로 비교합니다. `~/stoner-wt2` 는 `~/stoner-wt` 안이 아닙니다. 상대 경로와 홈 폴더·그 상위 폴더(`/`, `/Users` 등)는 받지 않습니다.
 - 값은 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되고(`stoner config approve worker_permission_bypass_dirs`), 승인 전이나 값이 바뀐 뒤에는 쓰지 않습니다. 작업 세션이 값을 넓혀 스스로 권한 생략을 얻을 수 없게 하기 위함입니다. `stoner top` 설정 화면과 웹 대시보드 설정에서도 고칠 수 있으며 승인은 같은 터미널 절차입니다.
 
-stoner guard hook 은 권한 생략 세션에서도 그대로 돕니다. 평소 확인 창을 띄우던 stoner 데이터·설정 보호 판정은 확인 대신 거부로 바뀌고(누를 사람이 없으므로), 평소 Claude Code 확인 창이 막던 것 중 "PR 까지" 를 넘는 것 — 비밀값 읽기, 작업 폴더 밖 쓰기·삭제, 에이전트 설정(`~/.claude`·`~/.codex`·셸 rc) 쓰기, merge·릴리스, 기본 브랜치 push·강제 push — 은 guard 가 거부합니다 ([보안 방식](security.ko.md#권한-확인-생략-작업-폴더)). 다른 사람의 요청을 받은 세션의 제한도 그대로입니다.
+stoner guard hook 은 권한 생략 세션에서도 그대로 돕니다. stoner 데이터·설정 보호 확인창은 0.2.9 에서 빠졌고, 평소 Claude Code 확인 창이 막던 것 중 "PR 까지" 를 넘는 것 — 비밀값 읽기, 작업 폴더 밖 쓰기·삭제, 에이전트 설정(`~/.claude`·`~/.codex`·셸 rc) 쓰기, merge·릴리스, 기본 브랜치 push·강제 push — 은 guard 가 거부합니다 ([보안 방식](security.ko.md#권한-확인-생략-작업-폴더)). 다른 사람의 요청을 받은 세션의 제한도 그대로입니다.
 
 위험과 범위: 목록 안 폴더에서는 파일 수정, 셸 명령, 작업 브랜치 push, PR 생성 같은 일반 작업이 확인 없이 진행됩니다. 그 저장소를 "PR 까지 자율" 로 맡겨도 되는 폴더만 넣으세요. merge·main push·릴리스는 Claude 세션에서는 guard 가 막고, Codex 세션에서는 작업 지시·리뷰·branch protection 으로 지켜야 합니다. Claude Code 설정의 `permissions.deny` 규칙은 권한 생략 모드에서도 적용되므로 꼭 막을 명령은 거기에 두세요. Claude Code 가 권한 생략 모드를 처음 쓸 때 경고 확인을 물을 수 있으니 컴퓨터에서 한 번 수락해 두세요.
 
