@@ -292,10 +292,9 @@ def test_trace_kept_once_per_day_per_fingerprint(monkeypatch):
     assert lines()[-1].get("trace")
 
 
-@pytest.mark.parametrize("agent,event,asks", [("claude", "PreToolUse", True), ("claude", "PostToolUse", False),
-                                              ("codex", "PreToolUse", False)])
-def test_hook_main_asks_when_pre_tool_use_check_fails(monkeypatch, capsys, agent, event, asks):
-    """#157 재리뷰: PreToolUse 판정 중 예외는 무응답(=통과)이 아니라 확인(ask). 다른 이벤트·codex(메일만)는 지금처럼 무응답."""
+@pytest.mark.parametrize("agent,event", [("claude", "PreToolUse"), ("claude", "PostToolUse"), ("codex", "PreToolUse")])
+def test_hook_main_gives_no_answer_when_the_check_fails(monkeypatch, capsys, agent, event):
+    """판정 중 예외는 무응답 (= Claude Code 평소 권한 판정). stoner 가드 확인창은 0.2.9 에서 뺌."""
     import io
     from stoner import hook
     monkeypatch.setattr(hook, "handle", lambda *a: (_ for _ in ()).throw(RuntimeError("db locked")))
@@ -303,8 +302,4 @@ def test_hook_main_asks_when_pre_tool_use_check_fails(monkeypatch, capsys, agent
     with pytest.raises(SystemExit) as e:
         hook.main(agent)
     assert e.value.code == 0
-    out = capsys.readouterr().out
-    if asks:
-        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
-    else:
-        assert out == ""
+    assert capsys.readouterr().out == ""

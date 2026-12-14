@@ -188,6 +188,14 @@ _EN = {
     "닫기 후보 미리보기 ({n}개)": "Preview of eligible tabs ({n})",
     "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)": "open prompt reminder delay (seconds, default 600, 0 disables)",
     "권한 확인 버튼 유효 시간 (초, 기본 600)": "how long permission buttons stay valid (seconds, default 600)",
+    "stoner 가 띄운 Claude 작업 세션의 권한 확인을 hook 이 채널·웹 답을 기다려 직접 허용·거부하는 시간(초). "
+    "지나면 평소 확인 창. 0 이면 끔 (기본 90)":
+        "seconds the hook waits for a channel/web answer to allow or deny a permission prompt itself in Claude working "
+        "sessions stoner started; after that the usual prompt shows. 0 turns it off (default 90)",
+    "Claude PreToolUse hook: stoner 작업 세션의 권한 확인을 채널·웹 답으로 허용·거부":
+        "Claude PreToolUse hook: allow or deny permission prompts of stoner working sessions from channel/web answers",
+    "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)":
+        "channel remote approval session length (hours, default 8, max 24, 0 = off; risky actions get buttons meanwhile)",
     "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)":
         "remote approvals while away: safe (default: reads, edits inside the worktree, read-only commands) | legacy (only risky patterns are refused)",
     "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)":
@@ -330,7 +338,17 @@ _EN = {
     "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
     "report 에 AI 요약 문단 추가": "add an AI summary paragraph to the report",
-    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
+    "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증":
+        "daily/weekly report (reads the DB only; run sync first for fresh state) · receipt: work receipt",
+    "receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)": "receipt: first day YYYY-MM-DD (default 30 days back from the last day)",
+    "receipt: 마지막 날 YYYY-MM-DD (기본 오늘)": "receipt: last day YYYY-MM-DD (default today)",
+    "receipt: 기간 일수 (--to 대신)": "receipt: number of days (instead of --to)",
+    "receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)": "receipt takes no --slack, --date or --prev (use --from, --to, --days)",
+    "--from·--to·--days 는 receipt 에서만 씀": "--from, --to and --days are for receipt only",
+    "receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)":
+        "receipt: show frequent short prompts (off by default; secret- and name-like text is filtered, but this prints prompt text)",
+    "receipt: OS 사용자명 표시 (기본 꺼짐)": "receipt: show the OS username (off by default)",
+    "--short-prompts·--show-user 는 receipt 에서만 씀": "--short-prompts and --show-user are for receipt only",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
     "소스별로 고른 표시(legacy·ledger)의 열린 승인과 전환 전 비교 (DB 만 읽음)":
@@ -1200,11 +1218,15 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_answer": "off 면 권한 확인·입력 대기를 채널로 안 보냄 (기본 on)",
                "remote_remind_sec": "열린 확인창 재알림 간격 (초, 기본 600, 0이면 끔)",
                "remote_answer_ttl_sec": "권한 확인 버튼 유효 시간 (초, 기본 600)",
+               "remote_approval_hours": "채널 원격 승인 세션 길이 (시간, 기본 8, 최대 24, 0이면 끔 — 그동안 위험 작업도 버튼)",
+               "remote_hook_wait_sec": "stoner 가 띄운 Claude 작업 세션의 권한 확인을 hook 이 채널·웹 답을 기다려 직접 허용·거부하는 시간(초). "
+                                       "지나면 평소 확인 창. 0 이면 끔 (기본 90)",
                "remote_away": "on 이면 자리 비움: 권한 확인을 채널 답으로 결정 (Telegram /away on|off)",
                "remote_away_policy": "자리 비움 중 원격 허용 범위 safe(기본: 읽기·worktree 안 편집·읽기 전용 명령만)|legacy(위험 패턴만 거름)",
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
                "remote_safe_mcp": "보호 중인 세션에서 외부로 내보내기 확인 없이 쓸 MCP 도구 (쉼표로, 이름 전체 일치)",
                "remote_via_dispatcher": "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)",
+               "remote_dispatcher_danger_detail": "위험 작업 권한 확인을 dispatcher 에 넘길 때 비밀값을 가린 전문·요약(종류·대상·force·작업 폴더)을 붙임 (기본 on, 채널 글은 늘 가림)",
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
@@ -1644,6 +1666,8 @@ def _main() -> None:
     query_p.add_argument("--raw", action="store_true", help=t("시각 열을 숫자(unix 초) 그대로"))
     wait_p = sub.add_parser("hook-wait", help=t("Claude Stop hook(asyncRewake) 대기자: 깨울 메시지가 오면 세션을 깨움"))
     wait_p.add_argument("agent", choices=agents.AGENT_TYPES)
+    decide_p = sub.add_parser("hook-decide", help=t("Claude PreToolUse hook: stoner 작업 세션의 권한 확인을 채널·웹 답으로 허용·거부"))
+    decide_p.add_argument("agent", choices=["claude"])
     notify_p = sub.add_parser("hook-notify", help=t("Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록"))
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
     sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
@@ -1753,8 +1777,8 @@ def _main() -> None:
     sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
     sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
     sched.add_argument("--summarize", action="store_true", help=t("report 에 AI 요약 문단 추가"))
-    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
-    rep.add_argument("kind", choices=["daily", "weekly"])
+    rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저) · receipt 작업 영수증"))
+    rep.add_argument("kind", choices=["daily", "weekly", "receipt"])
     rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
     rep.add_argument("--prev", action="store_true", help=t("직전 기간 (어제·지난주)"))
     rep.add_argument("--format", choices=["text", "md", "html", "json", "slack"], default="text")
@@ -1766,6 +1790,12 @@ def _main() -> None:
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
                      help=t("AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)"))
+    rep.add_argument("--from", dest="from_", help=t("receipt: 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)"))
+    rep.add_argument("--to", help=t("receipt: 마지막 날 YYYY-MM-DD (기본 오늘)"))
+    rep.add_argument("--days", type=int, help=t("receipt: 기간 일수 (--to 대신)"))
+    rep.add_argument("--short-prompts", action="store_true",
+                     help=t("receipt: 자주 쓴 짧은 프롬프트 표시 (기본 꺼짐, 비밀값·이름 꼴은 걸러도 원문이 찍힘)"))
+    rep.add_argument("--show-user", action="store_true", help=t("receipt: OS 사용자명 표시 (기본 꺼짐)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
@@ -2037,6 +2067,9 @@ def _main() -> None:
         cmd_task(args)
     elif args.command == "hook-wait":
         adapters.hook_wait_main(args.agent, adapters.default_timeout())
+    elif args.command == "hook-decide":
+        from stoner import hookdecide
+        hookdecide.main(args.agent)
     elif args.command == "hook-notify":
         from stoner import remote
         remote.hook_main(args.agent)
@@ -2094,9 +2127,21 @@ def _main() -> None:
                                             args.summarize)
         else:
             install.uninstall_schedule() if args.uninstall else install.install_schedule(args.interval, args.dry_run)
+    elif args.command == "report" and args.kind == "receipt":
+        from datetime import date
+        from stoner import receipt
+        if args.slack or args.date or args.prev:
+            raise SystemExit(t("receipt 는 --slack·--date·--prev 를 받지 않음 (--from·--to·--days)"))
+        receipt.run(date.fromisoformat(args.from_) if args.from_ else None,
+                    date.fromisoformat(args.to) if args.to else None, args.days, args.format, args.out,
+                    args.summarize, args.open_, short_prompts=args.short_prompts, show_user=args.show_user)
     elif args.command == "report":
         from datetime import date
         from stoner import digest
+        if args.from_ or args.to or args.days:
+            raise SystemExit(t("--from·--to·--days 는 receipt 에서만 씀"))
+        if args.short_prompts or args.show_user:
+            raise SystemExit(t("--short-prompts·--show-user 는 receipt 에서만 씀"))
         digest.run(args.kind, date.fromisoformat(args.date) if args.date else date.today(), args.prev, args.format,
                    args.out, args.slack, args.view, args.summarize, args.open_)
     elif args.command == "approval":

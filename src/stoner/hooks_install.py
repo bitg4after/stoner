@@ -60,6 +60,12 @@ NOTIFY_TIMEOUT = {"PermissionRequest": 660, "Notification": 5, "StopFailure": 5}
 # Turn boundaries must be recorded before Claude can open a question in the next turn.
 SYNC_EVENTS = {"PreToolUse", "SessionStart", "UserPromptSubmit", "Stop"}
 _CLAUDE_ROUTINE_PREFIX = f"export {shared.CLAUDE_ROUTINE_ENV}=1; "
+# PreToolUse 원격 답 기다리기 (hookdecide.py): stoner 가 띄운 Claude 작업 세션(환경 변수 표지)만 Python 을 띄움.
+# 확인 창이 뜰 수 있는 도구만. 기다리므로 timeout 은 길게 (guard 의 PreToolUse hook 은 그대로 5초)
+DECIDE_ENV = "STONER_HOOK_DECIDE"  # hookdecide.ENV
+DECIDE_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch|mcp__.*"
+DECIDE_TIMEOUT = 660  # hookdecide.HOOK_TIMEOUT
+_DECIDE_PREFIX = f'[ "${DECIDE_ENV}" = 1 ] || exit 0; '
 
 
 def rust_path(sub: str) -> Path:
@@ -128,6 +134,20 @@ def merge(config: dict, agent: str, events: list[str], use_async: bool) -> list[
                 updated = bool(hook.pop("async", False)) or updated
         if updated:
             changed.append(event)
+    if agent == "claude":
+        pre = hooks.setdefault("PreToolUse", [])
+        want = _DECIDE_PREFIX + _command(agent, "hook-decide")
+        changed_decide = False
+        if not _find(pre, "hook-decide", agent):
+            pre.append({"matcher": DECIDE_MATCHER,
+                        "hooks": [{"type": "command", "command": want, "timeout": DECIDE_TIMEOUT}]})
+            changed_decide = True
+        for h in _find(pre, "hook-decide", agent):
+            if h.get("command") != want or h.get("timeout") != DECIDE_TIMEOUT:
+                h["command"], h["timeout"] = want, DECIDE_TIMEOUT
+                changed_decide = True
+        if changed_decide:
+            changed.append("PreToolUse(hook-decide)")
     # Claude 깨우기: Stop 때 asyncRewake 대기자. exit 2 면 쉬는 세션을 깨움
     if agent == "claude":
         stop = hooks.setdefault("Stop", [])
@@ -162,13 +182,15 @@ def present(config: dict, agent: str) -> list[str]:
     found = [event for event, entries in hooks.items() if _find(entries, "hook", agent)]
     if agent == "claude" and _find(hooks.get("Stop", []), "hook-wait", agent):
         found.append("Stop(hook-wait)")
+    if agent == "claude" and _find(hooks.get("PreToolUse", []), "hook-decide", agent):
+        found.append("PreToolUse(hook-decide)")
     found += [f"{e}(hook-notify)" for e in NOTIFY_BY_AGENT.get(agent, {}) if _find(hooks.get(e, []), "hook-notify", agent)]
     return found
 
 
 def installed(config: dict, agent: str, events: list[str]) -> bool:
     """모든 이벤트에 stoner hook 이 있는지 (예전 Python 전용 명령도 동작하므로 설치된 것으로 봄)."""
-    want = set(events) | ({"Stop(hook-wait)"} if agent == "claude" else set()) \
+    want = set(events) | ({"Stop(hook-wait)", "PreToolUse(hook-decide)"} if agent == "claude" else set()) \
         | {f"{e}(hook-notify)" for e in NOTIFY_BY_AGENT.get(agent, {})}
     return want <= set(present(config, agent))
 
@@ -208,7 +230,8 @@ def install(dry_run: bool, *, confirm_codex: bool = False, default_claude_routin
 
 
 def _ours(hook: dict, agent: str) -> bool:
-    return _is(hook, "hook", agent) or _is(hook, "hook-wait", agent) or _is(hook, "hook-notify", agent)
+    return _is(hook, "hook", agent) or _is(hook, "hook-wait", agent) or _is(hook, "hook-notify", agent) \
+        or _is(hook, "hook-decide", agent)
 
 
 def remove(config: dict, agent: str) -> list[str]:

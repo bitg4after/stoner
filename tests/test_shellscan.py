@@ -79,15 +79,13 @@ def _check(sid, command):
     return json.loads(out)["hookSpecificOutput"] if out else None
 
 
-def test_dispatcher_gets_deny_with_alternatives():
+def test_direct_db_open_gets_no_prompt_or_deny():
+    """stoner 자기 보호 확인창·dispatcher 거부는 0.2.9 에서 뺌: DB 직접 열기도 hook 은 답하지 않음."""
     conn = store.connect()
     with conn:
         conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'disp', 1)")
-    out = _check("disp", f"sqlite3 {DB} .tables")
-    assert out["permissionDecision"] == guard.DENY
-    assert "stoner inbox --all" in out["permissionDecisionReason"] and ".brief/" in out["permissionDecisionReason"]
-    other = _check("worker", f"sqlite3 {DB} .tables")
-    assert other["permissionDecision"] == guard.ASK
+    assert _check("disp", f"sqlite3 {DB} .tables") is None
+    assert _check("worker", f"sqlite3 {DB} .tables") is None
     assert _check("disp", f'stoner send --to x "sqlite3 {DB}"') is None
 
 

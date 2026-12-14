@@ -17,6 +17,9 @@ from stoner import adapters, health, i18n, mailbox, store
 from stoner.proc import TRUSTED_PS, run, start_id
 
 SELF_KIND = "self-addressed"  # watchdog 기록 종류: 보낸 세션 자신에게 간 메시지마다 한 번 (#233)
+APP_WAKE_ASK = ("⏰ {name} 가 메시지 {n}건 ({ids}) 을 {ago}째 안 가져감 — 쉬는 중이고 깨울 대기자 없음, stoner 의 깨우기 수단은 "
+                "안 통함.\nClaude 데스크톱 앱에서 열린 세션이면 앱의 세션 메시지로 그 세션에 짧은 입력(예: 'stoner inbox 확인')을 "
+                "보내 깨워 주세요. 세션 ID: {sid}\n{wait} 안에 안 가져가면 사용자에게 알림.")
 SELF_NOTICE = "⚠️ #{id} ({kind}) 가 보낸 세션 {name} 자신에게 가서 아무에게도 배달되지 않음 — --to 로 받을 곳(예: role:dispatcher)을 정해 다시 보낼 것"
 
 _EN = {
@@ -64,6 +67,12 @@ _EN = {
     "할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})":
         "Options: hand it to another session · reopen it (claude --resume {sid})",
     "✅ {name} 가 메시지를 가져감": "✅ {name} picked up its messages",
+    APP_WAKE_ASK: "⏰ {name} has not picked up {n} message(s) ({ids}) for {ago}. It is idle with no waiter, and stoner's "
+                  "own wake routes did not work.\nIf it is open in the Claude desktop app, wake it with the app's "
+                  "session message: send that session a short input (e.g. 'check stoner inbox'). Session ID: {sid}\n"
+                  "If it still has not picked them up in {wait}, the user is alerted.",
+    "dispatcher 에 앱 깨우기 요청": "asked the dispatcher to wake it via the app",
+    " · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기": " · ask the dispatcher to wake it via a Claude app session message",
     "⏳ {name} 가 #{id} 를 받고 {min}분째 확인·답 없음": "⏳ {name} got #{id} {min} min ago with no ack or reply",
     "watchdog: {sid} 깨우기 {n}회차 → {tried}": "watchdog: {sid} wake attempt {n} → {tried}",
     "watchdog: {sid} Codex cmux → {tried}": "watchdog: {sid} Codex cmux → {tried}",
@@ -79,6 +88,8 @@ SETTINGS = {
     "watchdog_alert_sec": (10.0, "두 번 깨워도 안 가져가면 알리기까지 더 기다리는 초"),
     "watchdog_stall_sec": (1800.0, "handoff 를 받고 확인 없이 이만큼 지나면 알림 (초, 0 이면 끔)"),
     "watchdog_busy_sec": (60.0, "최근 hook 활동이 이 안이면 바쁜 세션으로 보고 판정 안 함 (초)"),
+    "watchdog_app_wake_sec": (300.0, "살아 있는 Claude 세션이 안 가져가면 사용자에게 알리기 전에 dispatcher 에게 앱으로 깨워 "
+                                     "달라고 하고 기다리는 초 (0 이면 바로 알림)"),
 }
 WAKE_TERMINAL = "wake_terminal"
 WAKE_TERMINAL_HELP = "기본 on: 쉬는 세션 입력창에 고정 알림 문구를 넣고 보냄 (입력 중·확인 창이면 안 넣음). off 면 끔"
@@ -86,6 +97,7 @@ WAKES = 2                   # 알리기 전 깨우기 횟수
 WINDOW = 86400              # 이보다 오래된 메시지는 안 봄 (listen 을 오래 껐다 켰을 때 옛 메시지로 알림이 쏟아지지 않게)
 SCREEN_LINES = 15
 CODEX_CMUX_WRITE = "codex-cmux-write"
+APP_WAKE = "app-wake"       # dispatcher 에게 앱 세션 메시지로 깨워 달라고 한 기록 (#285). since = 부탁한 시각
 BUSY_MARKS = ("esc to interrupt",)  # Claude·Codex 가 작업 중일 때 화면에 보이는 문구
 
 
@@ -496,6 +508,30 @@ def _tell_senders(conn, msg_ids: list[str], target: str, text: str, now: float, 
                      reply_to=msg_ids[0])
 
 
+def _dispatcher(conn) -> str | None:
+    from stoner import ingress
+    role = ingress.get_role(conn)
+    return store.resolve_session(conn, role.session_id) if role else None
+
+
+def _ask_app_wake(conn, s: Session, msgs, now: float, wait_sec: float, disp: str) -> bool:
+    """알리기 전에 dispatcher 에게 앱 세션 메시지로 깨워 달라고 함 (#285: stoner 는 세션이 Claude 데스크톱 앱 안에 있는지
+    모르지만 dispatcher 는 앱 기능으로 깨울 수 있었음). 이번 대기에서 한 번만. True 면 아직 기다리는 중 → 알리지 않음.
+    wait_sec 가 0 이면 False (지금처럼 바로 알림)."""
+    if wait_sec <= 0:
+        return False
+    if prior := _watch(conn, APP_WAKE, s.session_id):
+        return now - prior[0] < wait_sec
+    text = t(APP_WAKE_ASK, name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]),
+             ago=_ago(now - msgs[0][1]), sid=s.session_id, wait=_ago(wait_sec))
+    with conn:
+        conn.execute("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0) "
+                     "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since", (APP_WAKE, s.session_id, now))
+        mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=disp, body=text, now=now,
+                     priority="wake", reply_to=msgs[0][0])
+    return True
+
+
 def _alert_messages_behind_cmux_write(conn, s: Session, msgs, reserved_ids: set[str], last_reported: float | None,
                                      now: float, grace: float) -> Alert | None:
     waiting = [(mid, created) for mid, created in msgs if mid not in reserved_ids
@@ -524,20 +560,20 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             by_session[s.session_id] = locate_surface(s, surfaces=surfaces)
         return by_session[s.session_id]
 
-    wake_sec, alert_sec, stall_sec, busy_sec = (setting(conn, k) for k in SETTINGS)
+    wake_sec, alert_sec, stall_sec, busy_sec, app_wake_sec = (setting(conn, k) for k in SETTINGS)
     from stoner import remote
     remote.notify_dispatcher_of_waits(conn, now, wake_sec + alert_sec, WINDOW)
     alerts: list[Alert] = []
     pending = undelivered(conn, now, exclude)
     for sid, since, alerted_at in conn.execute(
-            "SELECT ref, MIN(since), MAX(alerted_at) FROM watchdog WHERE kind IN ('wake', 'approval-wait', ?) GROUP BY ref",
-            (CODEX_CMUX_WRITE,),
+            "SELECT ref, MIN(since), MAX(alerted_at) FROM watchdog WHERE kind IN ('wake', 'approval-wait', ?, ?) GROUP BY ref",
+            (CODEX_CMUX_WRITE, APP_WAKE),
     ).fetchall():
         if sid in pending or sid in exclude:
             continue
         with conn:
-            conn.execute("DELETE FROM watchdog WHERE kind IN ('wake', 'approval-wait', ?) AND ref = ?",
-                         (CODEX_CMUX_WRITE, sid))
+            conn.execute("DELETE FROM watchdog WHERE kind IN ('wake', 'approval-wait', ?, ?) AND ref = ?",
+                         (CODEX_CMUX_WRITE, APP_WAKE, sid))
         took = conn.execute("SELECT 1 FROM delivery WHERE session_id = ? AND delivered_at >= ?", (sid, since)).fetchone()
         if alerted_at and took and (s := load_session(conn, sid)):  # 만료로 빠진 것은 회복이 아님
             alerts.append(Alert(t("✅ {name} 가 메시지를 가져감", name=s.name), None))
@@ -589,6 +625,7 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             with conn:
                 conn.execute("UPDATE watchdog SET attempts = 0, attempt_at = NULL, alerted_at = NULL, tried = NULL "
                              "WHERE kind = 'wake' AND ref = ?", (sid,))
+                conn.execute("DELETE FROM watchdog WHERE kind = ? AND ref = ?", (APP_WAKE, sid))
             w = (w[0], 0, None, None, None)
         if alive and busy(s, now, busy_sec, None):
             continue
@@ -651,12 +688,21 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
                 continue
         if attempts < WAKES or (alive and now - attempt_at < alert_sec):
             continue
+        # 데스크톱 앱 세션이면 dispatcher 가 앱 기능으로 깨울 수 있음 (#285). 받는 세션이 dispatcher 자신이면 해당 없음
+        app_wake = alive and s.agent == "claude" and (disp := _dispatcher(conn)) is not None \
+            and not mailbox._same_session(conn, sid, disp)
+        if app_wake and _ask_app_wake(conn, s, msgs, now, app_wake_sec, disp):
+            continue
+        if app_wake and _watch(conn, APP_WAKE, sid):
+            tried = ", ".join(x for x in (tried, t("dispatcher 에 앱 깨우기 요청")) if x)
         if not alive:
             hint = t("할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume {sid})", sid=sid)
         elif terminal_on(conn):
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기")
         else:
             hint = t("할 수 있는 것: 그 탭에서 아무 입력 · 다른 세션에 넘기기 · stoner config set wake_terminal on (꺼 둔 자동 입력 다시 켜기)")
+        if app_wake:
+            hint += t(" · dispatcher 에게 Claude 앱 세션 메시지로 깨워 달라고 하기")
         text = t("⚠️ 세션 무응답: {name}\n메시지 {n}건 ({ids}) {ago}째 안 가져감\n이유: {reason}\n시도: {tried}\n{hint}",
                  name=s.name, n=len(msgs), ids=" ".join(f"#{m}" for m, _ in msgs[:5]), ago=_ago(now - oldest),
                  reason=reason(s, alive, now), tried=tried or t("깨울 수단 없음"), hint=hint)

@@ -741,15 +741,26 @@ LOGO = ('<svg viewBox="0 0 68 60" aria-label="stoner" role="img">'
         '</svg>')
 
 
-def _favicon() -> str:
-    """로고를 파비콘으로. 브라우저 탭에서는 CSS 변수를 못 써서 색을 직접 넣음."""
+def favicon(accent: str = "#2f6b57", surface: str = "#ffffff") -> str:
+    """로고를 파비콘으로. 브라우저 탭에서는 CSS 변수를 못 써서 색을 직접 넣음 (팔레트마다 돌 색이 바뀜)."""
     from urllib.parse import quote
     svg = (LOGO.replace(' aria-label="stoner" role="img"', ' xmlns="http://www.w3.org/2000/svg"')
-           .replace("var(--accent)", "#2f6b57").replace("var(--surface)", "#ffffff"))
+           .replace("var(--accent)", accent).replace("var(--surface)", surface))
     return "data:image/svg+xml," + quote(svg)
 
 
-FAVICON = _favicon()
+FAVICON = favicon()
+
+
+def _report_favicon(data: dict) -> str:
+    """리포트 팔레트의 강조색 돌. 팔레트가 없거나 Sage 면 기본 색."""
+    from stoner import palettes
+    name = (data.get("palette") or {}).get("name")
+    colors = next((c.split() for n, _, _, c in palettes.PALETTES if n == name), None)
+    if not colors:
+        return FAVICON
+    keys = dict(zip(palettes.KEYS, colors))
+    return favicon(keys["accent"], keys["surface"])
 
 # 머리의 돌멩이 (이스터에그): 누를수록 기분이 바뀜. 표정 부품은 CSS 로 켜고 끔 (파비콘은 LOGO 그대로)
 STONE = ('<button type="button" class="stone" data-mood="0" aria-label="stoner">'
@@ -1049,7 +1060,7 @@ def render_work_html(data: dict, *, external_fonts: bool = True) -> str:
     return f"""<!doctype html>
 <html lang="{i18n.lang()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(_title(data))}</title>
-<link rel="icon" type="image/svg+xml" href="{FAVICON}">
+<link rel="icon" type="image/svg+xml" href="{_report_favicon(data)}">
 {fonts}
 <style>{WORK_CSS}</style>{f"<style>{(data.get('palette') or {}).get('css')}</style>" if (data.get("palette") or {}).get("css") else ""}</head><body><main>
 <header><div class="brand">{STONE}<span class="word">stoner</span><span class="sep"></span>

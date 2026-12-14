@@ -644,3 +644,67 @@ def test_new_message_after_alert_starts_over(conn, calls):
     assert len(calls["cmux"]) == 4
     (alert,) = check(conn, 415.0)
     assert "메시지 2건" in alert.text
+
+
+def check_nd(conn, now):
+    """dispatcher(disp) 자신의 미전달 메시지는 판정에서 뺌 (테스트의 disp 는 메시지를 안 가져감)."""
+    return watchdog.check(conn, now, exclude=frozenset({"disp"}))
+
+
+def test_live_claude_session_asks_dispatcher_to_wake_via_app_before_alert(conn, calls):
+    """#285: 살아 있는 Claude 세션이 안 가져가면 사용자에게 알리기 전에 dispatcher 에게 앱 세션 메시지로 깨워 달라고 함."""
+    session(conn, "disp")
+    with conn:
+        ingress.assign(conn, "disp", 50.0)
+    session(conn, "s1", title="Airflow PR")
+    mid = send(conn, "s1", 100.0)
+    for now in (105.0, 110.0):
+        check_nd(conn, now)
+    assert check_nd(conn, 120.0) == []                       # 알리지 않고 dispatcher 에게 부탁
+    (ask,) = conn.execute("SELECT kind, priority, body, reply_to FROM message WHERE sender = 'stoner' "
+                          "AND to_value = 'disp'").fetchall()
+    assert ask[:2] == ("event", "wake") and ask[3] == mid
+    assert "앱의 세션 메시지" in ask[2] and "세션 ID: s1" in ask[2] and f"#{mid}" in ask[2]
+    assert check_nd(conn, 200.0) == []                       # 기다리는 중, 다시 부탁하지 않음
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE sender = 'stoner' AND to_value = 'disp'").fetchone()[0] == 1
+    (alert,) = check_nd(conn, 420.0)                         # 300초 지나도 안 가져감 → 사용자에게
+    assert "dispatcher 에 앱 깨우기 요청" in alert.text and "Claude 앱 세션 메시지로 깨워 달라고" in alert.text
+    assert check_nd(conn, 500.0) == []
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "s1", "hook-inject", 510.0)
+    (back,) = check_nd(conn, 511.0)
+    assert "✅" in back.text and conn.execute("SELECT COUNT(*) FROM watchdog WHERE ref = 's1'").fetchone()[0] == 0
+
+
+def test_app_wake_taken_before_alert_never_alerts(conn, calls):
+    session(conn, "disp")
+    with conn:
+        ingress.assign(conn, "disp", 50.0)
+    session(conn, "s1")
+    mid = send(conn, "s1", 100.0)
+    for now in (105.0, 110.0, 120.0):
+        assert check_nd(conn, now) == []
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "s1", "hook-inject", 150.0)
+    assert check_nd(conn, 151.0) == [] and check_nd(conn, 500.0) == []
+    assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE ref = 's1'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("case", ["no-dispatcher", "to-dispatcher", "off", "ended"])
+def test_app_wake_skipped_cases_alert_as_before(conn, calls, case):
+    session(conn, "disp")
+    if case != "no-dispatcher":
+        with conn:
+            ingress.assign(conn, "disp", 50.0)
+    if case == "off":
+        with conn:
+            store.set_setting(conn, "watchdog_app_wake_sec", "0")
+    target = "disp" if case == "to-dispatcher" else "s1"
+    if target == "s1":
+        session(conn, "s1", alive=case != "ended")
+    send(conn, target, 100.0, sender="other" if target == "disp" else "disp")
+    alerts = []
+    for now in (105.0, 110.0, 120.0):
+        alerts += watchdog.check(conn, now, exclude=frozenset({"other"}))
+    assert len(alerts) == 1 and "dispatcher 에 앱 깨우기 요청" not in alerts[0].text
+    assert conn.execute("SELECT COUNT(*) FROM watchdog WHERE kind = 'app-wake'").fetchone()[0] == 0
