@@ -53,12 +53,13 @@ def _open_report(conn, summarize):
     return language, command
 
 
-def _build(summarize):
+def _build(summarize, day=None):
+    """day 가 든 주(월~일)의 리포트. None 이면 이번 주."""
     with closing(store.connect_readonly(timeout=0.4)) as conn:
         language, command = _open_report(conn, summarize)
         with i18n.using_language(language):
             now = time.time()
-            start, end, label = digest.period("weekly", date.fromtimestamp(now), False)
+            start, end, label = digest.period("weekly", day or date.fromtimestamp(now), False)
             data = worklog.build(conn, "weekly", start, end, label, now, read_only=True)
             vis_memos = f"NOT {memo.APPROVED_SQL} AND NOT EXISTS (SELECT 1 FROM inbound WHERE memo_id = memo.id)"
             visible_memos = {mid for (mid,) in conn.execute(f"SELECT id FROM memo WHERE {vis_memos}")}
@@ -206,12 +207,22 @@ class WeeklyReport(_Reports):
     sort_field = "week"
 
     def _options(self, payload):
-        if not isinstance(payload, dict) or payload.keys() != {"summarize"} or type(payload["summarize"]) is not bool:
+        """summarize 와, 고른 주에 든 아무 날 week (YYYY-MM-DD, 없으면 이번 주). 앞날·1년보다 먼 주는 거절."""
+        if (not isinstance(payload, dict) or not {"summarize"} <= payload.keys() <= {"summarize", "week"}
+                or type(payload["summarize"]) is not bool):
             raise ValueError
-        return (payload["summarize"],)
+        week = payload.get("week")
+        if week is None:
+            return payload["summarize"], None
+        if not isinstance(week, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", week):
+            raise ValueError
+        day, today = date.fromisoformat(week), date.today()
+        if day > today or today - day >= timedelta(days=RECEIPT_MAX_DAYS):
+            raise Rejected(400, "weeklyPeriod")
+        return payload["summarize"], day
 
-    def _build(self, summarize):
-        period, document, warning = _build(summarize)
+    def _build(self, summarize, day):
+        period, document, warning = _build(summarize, day)
         return period[:10], document, warning
 
     def _entry(self, path):

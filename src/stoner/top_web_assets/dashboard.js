@@ -48,11 +48,13 @@ const labels = {
     sessionRole: "역할", dispatcherRole: "디스패처", sessionTags: "태그",
     workedTrees: "작업한 경로", otherRepo: "저장소 미분류",
     moreWorkedTrees: n => `작업한 곳 ${n}개 더 보기`, lookedTrees: n => `참고한 곳 ${n}개`,
-    weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
-    weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
-    weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "리포트 발행",
+    weeklyGenerating: "주간 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
+    weeklyPublished: "주간 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
     weeklyDetails: "상세보기", weeklyOlder: "이전 발행 {n}건", weeklyEarlier: "이전 발행",
-    weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기", weeklyThisWeek: "이번 주", reportNow: "현황", reportPublishGroup: "발행",
+    weeklyOpen: "리포트 열기 (HTML)", weeklyClose: "알림 닫기", weeklyThisWeek: "이번 주", reportNow: "현황", reportPublishGroup: "발행",
+    weeklyLastWeek: "지난 주", weeklyPick: "주 고르기", weeklyPickInvalid: "고를 주에 든 날짜를 고르세요.",
+    weeklyPeriod: "앞날이나 1년보다 먼 주는 고를 수 없음.",
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
     reportNoSummaryCommand: "설정된 요약 명령이 없음.", reportSaveFailed: "HTML 리포트 저장에 실패함.",
@@ -61,7 +63,7 @@ const labels = {
     receiptFrom: "첫날", receiptTo: "마지막 날", receiptSummary: "요약 포함",
     receiptShort: "자주 쓴 짧은 프롬프트 표시 (원문이 찍힘)", receiptPublish: "영수증 발행",
     receiptGenerating: "작업 영수증 생성 중. 대화 기록을 읽느라 시간이 걸릴 수 있음.", receiptPublished: "작업 영수증 발행 완료.",
-    receiptOpen: "영수증 HTML 열기", receiptHistory: "영수증 발행 이력", receiptEmpty: "발행된 영수증 없음.",
+    receiptOpen: "영수증 열기 (HTML)", receiptHistory: "영수증 발행 이력", receiptEmpty: "발행된 영수증 없음.",
     receiptPeriodInvalid: "첫날과 마지막 날을 모두 고르세요.", receiptPeriodError: "기간이 거꾸로이거나 1년보다 김.",
     receiptFailed: "작업 영수증 생성에 실패함."
   },
@@ -112,11 +114,13 @@ const labels = {
     sessionRole: "Role", dispatcherRole: "Dispatcher", sessionTags: "Tags",
     workedTrees: "Worked in", otherRepo: "Unclassified repository",
     moreWorkedTrees: n => `Show ${n} more worktrees`, lookedTrees: n => `Viewed ${n} worktrees`,
-    weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
-    weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
-    weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish report",
+    weeklyGenerating: "Generating the weekly report. You can keep working in other tabs.",
+    weeklyPublished: "Weekly report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
     weeklyDetails: "Details", weeklyOlder: "{n} earlier", weeklyEarlier: "Earlier publication",
-    weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification", weeklyThisWeek: "This week", reportNow: "Now", reportPublishGroup: "Publish",
+    weeklyOpen: "Open report (HTML)", weeklyClose: "Dismiss notification", weeklyThisWeek: "This week", reportNow: "Now", reportPublishGroup: "Publish",
+    weeklyLastWeek: "Last week", weeklyPick: "Pick a week", weeklyPickInvalid: "Choose a day in the week you want.",
+    weeklyPeriod: "Future weeks and weeks more than a year ago cannot be chosen.",
     reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
     reportNoSummaryCommand: "No summary command is configured.", reportSaveFailed: "Could not save the HTML report.",
@@ -126,7 +130,7 @@ const labels = {
     receiptFrom: "First day", receiptTo: "Last day", receiptSummary: "Include summary",
     receiptShort: "Show frequent short prompts (prints prompt text)", receiptPublish: "Issue receipt",
     receiptGenerating: "Generating the work receipt. Reading transcripts can take a while.", receiptPublished: "Work receipt issued.",
-    receiptOpen: "Open receipt HTML", receiptHistory: "Receipt history", receiptEmpty: "No issued receipts.",
+    receiptOpen: "Open receipt (HTML)", receiptHistory: "Receipt history", receiptEmpty: "No issued receipts.",
     receiptPeriodInvalid: "Choose both the first and the last day.", receiptPeriodError: "The period is reversed or longer than a year.",
     receiptFailed: "Could not generate the work receipt."
   }
@@ -142,7 +146,8 @@ const ui = Object.fromEntries(["views", "status", "updated", "heading", "control
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
-  "weekly-result", "weekly-period-label", "weekly-period", "weekly-card-status", "weekly-card-result",
+  "weekly-result", "weekly-period-label", "weekly-period", "weekly-this", "weekly-this-label", "weekly-last",
+  "weekly-last-label", "weekly-pick", "weekly-pick-label", "weekly-day", "weekly-card-status", "weekly-card-result",
   "report-now-label", "report-publish-label", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "receipt-controls", "receipt-title", "receipt-period-label", "receipt-recent", "receipt-recent-label",
   "receipt-custom", "receipt-custom-label", "receipt-dates", "receipt-from", "receipt-to", "receipt-summary", "receipt-summary-label",
   "receipt-short", "receipt-short-label", "receipt-publish", "receipt-status", "receipt-result", "receipt-history",
@@ -1583,13 +1588,23 @@ let weeklyRequest;
 let startingWeekly = false;
 let dismissedWeekly = false;
 
-// 주간 리포트가 다루는 주: 이번 주 월요일 ~ 일요일 (digest.period 와 같은 로컬 날짜)
-function thisWeek() {
-  const today = new Date();
-  const monday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (today.getDay() + 6) % 7);
+// 주간 리포트가 다루는 주: 그 날이 든 주 월요일 ~ 일요일 (digest.period 와 같은 로컬 날짜)
+const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+function weekOf(day) {
+  const monday = new Date(day.getFullYear(), day.getMonth(), day.getDate() - (day.getDay() + 6) % 7);
   const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
-  const day = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  return `${day(monday)} ~ ${day(sunday)}`;
+  return `${isoDay(monday)} ~ ${isoDay(sunday)}`;
+}
+
+// 고른 기간에 든 날 (YYYY-MM-DD). 이번 주는 null (서버 기본), 주 고르기에서 날짜가 없으면 ""
+function weeklyDay() {
+  if (ui["weekly-this"].checked) return null;
+  if (ui["weekly-last"].checked) {
+    const today = new Date();
+    return isoDay(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7));
+  }
+  return ui["weekly-day"].value;
 }
 
 function renderWeekly() {
@@ -1612,7 +1627,15 @@ function renderWeekly() {
   ui["report-now-label"].textContent = words().reportNow;
   ui["report-publish-label"].textContent = words().reportPublishGroup;
   ui["weekly-period-label"].textContent = words().receiptPeriod;
-  ui["weekly-period"].textContent = `${words().weeklyThisWeek} · ${thisWeek()}`;
+  ui["weekly-this-label"].textContent = words().weeklyThisWeek;
+  ui["weekly-last-label"].textContent = words().weeklyLastWeek;
+  ui["weekly-pick-label"].textContent = words().weeklyPick;
+  ui["weekly-day"].hidden = !ui["weekly-pick"].checked;
+  ui["weekly-day"].max = isoDay(new Date());
+  ui["weekly-day"].setAttribute("aria-label", words().weeklyPick);
+  for (const id of ["weekly-this", "weekly-last", "weekly-pick", "weekly-day"]) ui[id].disabled = generating;
+  const chosen = weeklyDay();
+  ui["weekly-period"].textContent = chosen === "" ? "" : weekOf(chosen ? new Date(`${chosen}T00:00:00`) : new Date());
   ui["weekly-controls"].dataset.state = generating ? "printing" : hasResult ? "issued" : "";
   const cardStatus = generating || weeklyJob ? status : "";
   ui["weekly-card-status"].hidden = !cardStatus;
@@ -1703,7 +1726,18 @@ async function refreshWeekly() {
   }
 }
 
+for (const id of ["weekly-this", "weekly-last", "weekly-pick", "weekly-day"]) {
+  ui[id].addEventListener("change", () => renderWeekly());
+}
 ui["weekly-publish"].addEventListener("click", async () => {
+  const payload = {summarize: ui["weekly-summary"].checked};
+  const day = weeklyDay();
+  if (day === "") {
+    weeklyJob = {state: "failed", error: "weeklyPickInvalid"};
+    renderWeekly();
+    return;
+  }
+  if (day) payload.week = day;
   startingWeekly = true;
   dismissedWeekly = false;
   weeklyRequest?.abort();
@@ -1711,7 +1745,7 @@ ui["weekly-publish"].addEventListener("click", async () => {
   renderWeekly();
   const requestId = crypto.randomUUID();
   try {
-    const {ok, result} = await postWrite("/api/report/weekly/publish", {summarize: ui["weekly-summary"].checked}, requestId);
+    const {ok, result} = await postWrite("/api/report/weekly/publish", payload, requestId);
     weeklyJob = ok || result.error === "reportBusy" ? {state: "generating"} : {state: "failed", error: result.error};
   } catch {
     weeklyJob = {state: "failed", error: "offline"};

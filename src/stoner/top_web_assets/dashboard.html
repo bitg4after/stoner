@@ -80,8 +80,12 @@
             <h2 id="weekly-title"></h2>
             <fieldset class="weekly-options">
               <legend id="weekly-period-label"></legend>
-              <span id="weekly-period"></span>
+              <label><input id="weekly-this" type="radio" name="weekly-period" checked><span id="weekly-this-label"></span></label>
+              <label><input id="weekly-last" type="radio" name="weekly-period"><span id="weekly-last-label"></span></label>
+              <label><input id="weekly-pick" type="radio" name="weekly-period"><span id="weekly-pick-label"></span></label>
+              <input id="weekly-day" type="date" hidden>
             </fieldset>
+            <p id="weekly-period" class="publish-period"></p>
             <div class="weekly-options">
               <label><input id="weekly-summary" type="checkbox"><span id="weekly-summary-label"></span></label>
             </div>

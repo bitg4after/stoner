@@ -439,7 +439,9 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
   box-shadow: -1px 1px 0 var(--line);
 }
 #weekly-title { font-family: Georgia, "Times New Roman", serif; letter-spacing: .02em; }
-#weekly-period { font-variant-numeric: tabular-nums; }
+#weekly-period { margin: .35rem 0 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+#weekly-period:empty { display: none; }
+#weekly-day { padding: .2rem .35rem; }
 #weekly-card-result:not([hidden]) {
   border: 1px solid var(--line); background: var(--surface); box-shadow: 0 2px 4px color-mix(in srgb, var(--fg) 15%, transparent);
 }

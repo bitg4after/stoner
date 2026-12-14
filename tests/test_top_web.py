@@ -593,10 +593,10 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     started, release = threading.Event(), threading.Event()
     build = top_web_report._build
 
-    def blocked_build(summarize):
+    def blocked_build(summarize, day=None):
         started.set()
         assert release.wait(3)
-        return build(summarize)
+        return build(summarize, day)
 
     monkeypatch.setattr(top_web_report, "_build", blocked_build)
     path = "/api/report/weekly"
@@ -746,6 +746,28 @@ def test_default_web_with_report_publishing_still_rejects_database_writes(browse
         status, _, raw = browser_api(path, method="POST", payload={}, same_origin=True)
         assert status == 405
         assert json.loads(raw) == {"error": "readonly"}
+
+
+def test_weekly_report_picks_the_week_of_a_chosen_day(seeded, tmp_path):
+    from datetime import date, timedelta
+
+    from stoner import top_web_report
+
+    reports = top_web_report.WeeklyReport(tmp_path)
+    today = date.today()
+    last = today - timedelta(days=7)
+    assert reports._options({"summarize": False}) == (False, None)
+    assert reports._options({"summarize": False, "week": last.isoformat()}) == (False, last)
+    for far in (today + timedelta(days=1), today - timedelta(days=400)):
+        with pytest.raises(top_web_report.Rejected) as exc:
+            reports._options({"summarize": False, "week": far.isoformat()})
+        assert exc.value.code == "weeklyPeriod"
+    for bad in ({"summarize": False, "week": "2026/12/01"}, {"summarize": False, "week": 1},
+                {"summarize": False, "extra": 1}):
+        with pytest.raises(ValueError):
+            reports._options(bad)
+    week, document, _ = reports._build(False, last)
+    assert week == (last - timedelta(days=last.weekday())).isoformat() and "<!doctype html>" in document
 
 
 def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
