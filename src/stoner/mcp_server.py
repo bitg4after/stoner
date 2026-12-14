@@ -161,7 +161,13 @@ def call(name: str, args: dict) -> str:
             to_type, _, to_value = (to.partition(":") if to != "broadcast" else ("broadcast", "", None))
             ticket = args.get("ticket")
             reassign = bool(args.get("reassign")) and not routine  # handoff 만 의미 있음 (tasks.on_send)
-            lineage = mailbox._ancestors(os.getpid()) if reassign else None
+            follow_up = args.get("follow_up")
+            if follow_up is not None and (routine or isinstance(follow_up, bool) or not isinstance(follow_up, int)):
+                raise ValueError("follow_up must be a task number (not in a routine)")
+            if follow_up is not None and (kind != "handoff" or args.get("reply_to") or to_type == "new"):
+                from stoner import tasks as task_mod
+                raise ValueError(task_mod.t("--follow-up 은 handoff 에만"))
+            lineage = mailbox._ancestors(os.getpid()) if reassign or follow_up is not None else None
             verified = mailbox.sender_verified(conn, sender, lineage, warn_legacy=not reassign)
             if args.get("reply_to"):
                 # 원 발신자가 external:<채널> 이면 그 채널로, 자기 자신이면 원 메시지의 받는 곳으로 (#233)
@@ -228,7 +234,7 @@ def call(name: str, args: dict) -> str:
                                       body=r.body, now=now, subject=args.get("subject"), ticket_key=ticket,
                                       refs=args.get("refs", []), reply_to=args.get("reply_to"), tags=args.get("tags") or [],
                                       tag_new=args.get("tag_new"), sender_verified=verified, reassign=reassign, lineage=lineage,
-                                      choices=args.get("choices"))
+                                      choices=args.get("choices"), follow_up=follow_up)
                 remote.attach_asks(conn, msg_id, args.get("asks") or [], r.to_type)
                 if plan:
                     plan = judge()  # 저장 직후 실제 수신자로 다시 판정 (판정 뒤 들어온 세션도 이 메시지를 받으므로)
@@ -245,6 +251,16 @@ def call(name: str, args: dict) -> str:
             from datetime import date
             from stoner import digest
             kind = args["kind"]
+            if kind == "receipt":
+                from stoner import receipt
+                day = lambda k: date.fromisoformat(args[k]) if args.get(k) else None  # noqa: E731
+                out = str(store.data_dir() / "reports" / "receipt-{start}-{end}.html")
+                with contextlib.redirect_stdout(io.StringIO()):  # stdout 은 MCP 통신선이라 막음
+                    data, path = receipt.run(day("from"), day("to"), args.get("days"), "html", out,
+                                             bool(args.get("summarize")), bool(args.get("open")),
+                                             short_prompts=bool(args.get("short_prompts")),
+                                             show_user=bool(args.get("show_user")))
+                return t("mcp.report_html", path=path) + "\n\n" + receipt.render_markdown(data)
             out = str(store.data_dir() / "reports" / f"{kind}-{{date}}.html")
             with contextlib.redirect_stdout(io.StringIO()) as printed:  # stdout 은 MCP 통신선이라 막음
                 data = digest.run(kind, date.today(), bool(args.get("prev")), "html", out, False,

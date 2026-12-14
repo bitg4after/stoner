@@ -38,6 +38,10 @@
     "ko": "받을 세션에 필요한 능력 (CLI send --require 와 같음, wake·resume·ask 줄임 가능). capability_routing 설정에 따라 경고(기본: 보내고 결과에 경고 줄·dispatcher 알림)·거절(메시지를 만들지 않음). to=new 와는 같이 못 씀",
     "en": "capabilities the receiving session needs (same as CLI send --require; wake, resume, ask short names work). Depending on capability_routing it warns (default: sends, adds a warning line and tells the dispatcher) or refuses (no message is created). Not with to=new"
   },
+  "mcp.send_follow_up": {
+    "ko": "handoff 만. 받는 세션이 이미 맡은 할 일 번호를 주면 새 할 일이 아니라 그 할 일의 후속 지시(멈춤·안내·추가 지시)로 붙음 — 새 할 일 줄·배정·lease 없음, 받는 화면에 '할 일 #N 의 후속 지시'. 현재 dispatcher 세션에서, to 가 그 할 일을 맡은 session:<id> 하나일 때만. 주지 않으면 dispatcher handoff 는 새 할 일",
+    "en": "handoff only. The number of a task the receiving session already holds: the handoff joins that task as a follow-up (stop, a pointer, more detail) instead of becoming a new task. No task row, assignment or lease of its own; the receiver sees 'follow-up for task #N'. Only from the current dispatcher session, with to = the one session:<id> holding the task. Without it a dispatcher handoff is a new task"
+  },
   "mcp.send_reassign": {
     "ko": "handoff 만. refs 의 사용자 원문 할 일을 다른 세션이 아직 살아서 맡고 있어도 받는 세션이 넘겨받음 (앞 세션의 답장·완료는 보류·거부). 주지 않으면 같은 원문을 단 다른 일은 따로 한 줄. 현재 dispatcher 세션에서, to 가 session:<id> 하나일 때만 (작업 폴더 밖 new 와는 같이 못 씀)",
     "en": "handoff only. Take over the request row of the user message in refs even though another session still holds it live (that session's replies and completion are then held or refused). Without it, other work citing the same message gets a row of its own. Only from the current dispatcher session, with to = one session:<id> (not with new outside the work root)"
@@ -61,8 +65,24 @@
     "en": "for the dispatcher: tokens of forwarded asks. Posts their real details and buttons under this channel message"
   },
   "mcp.report": {
-    "ko": "daily·weekly 작업 report 를 stoner 템플릿 HTML 로 만들고 파일 경로·Markdown 을 돌려줌. 결과 HTML 을 그대로 보여 주거나 게시할 것 (다시 꾸미거나 새로 쓰지 말 것). summarize 는 30초 안팎 걸림",
-    "en": "build the daily/weekly work report as stoner's template HTML and return its path and Markdown. Show or publish that HTML as is (do not restyle or rewrite it). summarize takes about 30s"
+    "ko": "daily·weekly 작업 report·receipt 작업 영수증을 stoner 템플릿 HTML 로 만들고 파일 경로·Markdown 을 돌려줌. 결과 HTML 을 그대로 보여 주거나 게시할 것 (다시 꾸미거나 새로 쓰지 말 것). summarize 는 30초 안팎 걸림",
+    "en": "build the daily/weekly work report or the work receipt as stoner's template HTML and return its path and Markdown. Show or publish that HTML as is (do not restyle or rewrite it). summarize takes about 30s"
+  },
+  "mcp.report_kind": {
+    "ko": "daily·weekly 작업 report, receipt 는 기간의 프롬프트·세션·PR 을 센 작업 영수증",
+    "en": "daily/weekly work report; receipt counts the period's prompts, sessions and PRs as a work receipt"
+  },
+  "mcp.report_from": {
+    "ko": "receipt 첫날 YYYY-MM-DD (기본 마지막 날부터 30일 전)",
+    "en": "receipt first day YYYY-MM-DD (default 30 days back from the last day)"
+  },
+  "mcp.report_to": {
+    "ko": "receipt 마지막 날 YYYY-MM-DD (기본 오늘)",
+    "en": "receipt last day YYYY-MM-DD (default today)"
+  },
+  "mcp.report_days": {
+    "ko": "receipt 기간 일수 (to 대신)",
+    "en": "receipt number of days (instead of to)"
   },
   "mcp.report_prev": {
     "ko": "직전 기간 (어제·지난주)",
@@ -75,6 +95,14 @@
   "mcp.report_open": {
     "ko": "사용자 브라우저로 열기",
     "en": "open in the user's browser"
+  },
+  "mcp.report_short_prompts": {
+    "ko": "receipt 에 자주 쓴 짧은 프롬프트 원문 표시 (기본 꺼짐. 비밀값·이름 꼴은 거름). 사용자가 원할 때만",
+    "en": "show frequent short prompt text on the receipt (off by default; secret- and name-like text is filtered). Only when the user asks"
+  },
+  "mcp.report_show_user": {
+    "ko": "receipt 에 OS 사용자명 표시 (기본 꺼짐)",
+    "en": "show the OS username on the receipt (off by default)"
   },
   "mcp.memo": {
     "ko": "메모 남기기 (나중에 할 일·기억할 것). 사용자가 '메모해 둬'·'기억해 둬' 라고 하면 사용. ticket 을 안 주면 지금 worktree 의 티켓에 붙음",
@@ -243,6 +271,10 @@
   "mailbox.reserved_sender": {
     "ko": "발신자 stoner 는 내부 메시지에만 쓸 수 있음",
     "en": "the sender stoner is reserved for internal messages"
+  },
+  "mailbox.follow_up_line": {
+    "ko": "할 일 #{id} 의 후속 지시",
+    "en": "follow-up for task #{id}"
   },
   "mailbox.direct_user_request": {
     "ko": "사용자 직접 요청",

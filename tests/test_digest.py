@@ -98,3 +98,10 @@ def test_report_palette_random_or_fixed(conn):
     with conn:
         st.set_setting(conn, "report_palette", "sage")
     assert palettes.pick(conn) == ("Sage", "")  # 기본 색은 덧붙이는 CSS 없음
+
+
+def test_report_favicon_takes_palette_accent():
+    from urllib.parse import unquote
+    assert digest._report_favicon({}) == digest._report_favicon({"palette": {"name": "Sage", "css": ""}}) == digest.FAVICON
+    icon = unquote(digest._report_favicon({"palette": {"name": "Tokyo Night", "css": "x"}}))
+    assert 'fill="#7aa2f7"' in icon and 'fill="#20222f"' in icon and "var(--" not in icon  # accent 돌, surface 얼굴
