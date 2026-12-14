@@ -205,3 +205,34 @@ def test_hidden_chars_escaped_in_target_and_cwd(ch):
     assert not any(ch in line for line in out) and "숨은 문자" in "\n".join(out)
     session = db.lines({"command": "git push origin main", "tool_name": "Bash"}, ["push·merge"], f"/s{ch}t")
     assert not any(ch in line for line in session)
+
+
+# 재리뷰 3차(0cf4b685) probe: printf 여러 인자·registry login·gh --with-token·vault login·붙여 쓴 -u·값 속 이어쓰기·\"·expect
+R3 = {
+    "printf_multi_sudoS": "printf '%s\\n' Tr0ub4dor | sudo -S rm -rf /x",
+    "printf_passwd_stdin": "printf '%s' hunter2xyz | passwd --stdin root && rm -rf /x",
+    "docker_login_p": "docker login -u u -p Tr0ub4dor reg && docker system prune -af",
+    "helm_registry_login": "helm registry login r -u u --password Tr0ub4dor && helm uninstall x",
+    "gh_with_token": "echo Tr0ub4dor | gh auth login --with-token && gh repo delete o/r --yes",
+    "vault_login_pos": "vault login hunter2xyz && vault kv delete secret/x",
+    "curl_u_attached": "curl -uadmin:Tr0ub4dor -X DELETE https://x",
+    "cont_inside_secret": "mysql --password=Tr0u\\\nb4dor -e 'drop database x'",
+    "escaped_quote": "mysql --password=\"ab\\\"Tr0ub4dor\" -e 'drop database x'",
+    "expect_send": "expect -c 'spawn ssh h; expect \"assword:\"; send \"Tr0ub4dor\\r\"; interact' && rm -rf /x",
+}
+
+
+@pytest.mark.parametrize("name", sorted(R3))
+def test_r3_secrets_masked_and_flagged(name):
+    out = "\n".join(db.lines({"command": R3[name], "tool_name": "Bash"}, ["push·merge"], None))
+    assert [s for s in (*SHORT, "b4dor") if s in out] == [] and "⚠ 비밀값 포함 의심" in out
+
+
+def test_docker_run_port_and_masked_names_stay_readable():
+    assert db.scrub("docker run -p 8080:80 img") == "docker run -p 8080:80 img"
+    assert db.scrub("mysql --password=abc123x -e x") == "mysql --password=[가림] -e x"
+
+
+@pytest.mark.parametrize("command", ["make deploy", "npm run release"])
+def test_build_tools_force_unknown(command):
+    assert db.facts(command)["force"] is None

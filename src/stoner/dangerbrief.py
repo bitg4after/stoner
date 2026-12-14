@@ -54,8 +54,8 @@ TEXT_MAX = 4000
 HIDE = "[가림]"
 
 # ---------- 가림 ----------
-_CONT = re.compile(r"\\\r?\n[ \t]*")
-_VALUE = r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|)]+)"
+_CONT = re.compile(r"\\\r?\n")  # 셸처럼 \⏎ 를 빈 글자로 합침 (값 한가운데 이어쓰기도 한 낱말로)
+_VALUE = r"(\[[^\]\n]*가림\]|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*'|[^\s;&|)]+)"
 _SECRET_WORD = (r"(?:secret|passw\w*|pass|pwd|pw|token|auth\w*|api[_-]?key|access[_-]?key|private[_-]?key|credential\w*|"
                 r"creds?|cookie|session|key|비번|비밀번호|암호)")
 # 비밀값 이름과 값 사이: 빈칸·= · : · JSON 목록의 ", " · 'is'·'은/는' 같은 이음말
@@ -73,6 +73,8 @@ _PW_OPTS = [
     (r"sshpass", ("-p",), ("-p",)),
     (r"gh\s+secret\s+set|gh\s+variable\s+set", ("-b", "--body"), ()),
     (r"wget|curl", ("--password", "--proxy-password"), ()),
+    (r"(?:docker|podman|nerdctl|buildah|skopeo|oras)\s+login|helm\s+registry\s+login|helm\s+repo\s+add",
+     ("-p", "--password"), ()),
 ]
 _SCRUB = [
     # 헤더: Authorization·Cookie·X-…-Key/Token 등은 줄 끝(또는 따옴표)까지
@@ -91,15 +93,23 @@ _SCRUB = [
     (re.compile(r"(?i)((?<![\w])-{0,2}[\w.:/-]*" + _SECRET_WORD + r"[\w.-]*" + _SEP + r")(?!-)" + _VALUE),
      r"\1" + HIDE),
     # smbclient -U 사용자%비밀번호 · curl -u 사용자:비밀번호
-    (re.compile(r"((?<!\S)(?:-U|--user(?:name)?|-u)[ \t=]+[^\s%:'\"]+[%:])" + _VALUE), r"\1" + HIDE),
+    (re.compile(r"((?<!\S)(?:(?:-U|-u)[ \t=]*|--user(?:name)?[ \t=]+)[^\s%:'\"]+[%:])" + _VALUE), r"\1" + HIDE),
+    # vault login 토큰 (위치 인자)
+    (re.compile(r"(\bvault\s+login\s+(?:-\S+\s+)*)(?!-)" + _VALUE), r"\1" + HIDE),
     # htpasswd -b 파일 사용자 비밀번호
     (re.compile(r"(\bhtpasswd\s+(?:-\w+\s+)*?-\w*b\w*\s+(?:-\w+\s+)*\S+\s+\S+\s+)" + _VALUE), r"\1" + HIDE),
-    # base64 꼴
-    (re.compile(r"(?<![\w/+])[A-Za-z0-9+/]{8,}={1,2}(?![\w=])"), HIDE),
+    # base64 꼴 (소문자와 대문자·숫자가 섞인 것만: password= 같은 이름은 남김)
+    (re.compile(r"(?<![\w/+])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[A-Z0-9+/])[A-Za-z0-9+/]{8,}={1,2}(?![\w=])"), HIDE),
 ]
 # 표준 입력·파일로 비밀번호를 넘기는 꼴: echo 값 | … --password-stdin · echo 값 | sudo -S · echo 값 > f && rsync --password-file
-_PW_SINK = r"(?:--password-(?:stdin|file)|\bsudo\s+(?:-\S+\s+)*-\w*S\b|\bchpasswd\b|\bpasswd\b|--stdin)"
-_ECHO_STDIN = re.compile(r"(\b(?:echo|printf)\s+(?:-\w+\s+)*)" + _VALUE + r"(?=[^\n]*" + _PW_SINK + ")")
+_PW_SINK = r"(?:--password-(?:stdin|file)|--with-token|\bsudo\s+(?:-\S+\s+)*-\w*S\b|\bchpasswd\b|\bpasswd\b|--stdin)"
+_ESCAPED_SECRET = re.compile(r"(?i)((?<![\w])-{0,2}[\w.:/-]*" + _SECRET_WORD + r"[\w.-]*\s*[=:\s]\s*)"
+                             r"(\"(?:[^\"\\\n]|\\.)*\\\"(?:[^\"\\\n]|\\.)*\")")
+# echo·printf 의 인자 전부 (printf '%s\n' 값1 값2 …), 리다이렉트 앞까지
+_ECHO_STDIN = re.compile(r"(\b(?:echo|printf)\s+(?:-\w+\s+)*)" + _VALUE + r"(?:[ \t]+(?![<>]|\d>)" + _VALUE + r")*"
+                         r"(?=[^\n]*" + _PW_SINK + ")")
+# expect 스크립트의 send "값"
+_EXPECT_SEND = re.compile(r"(\bsend\s+(?:-\S+\s+)*)" + _VALUE)
 # <<< 값 (비밀번호를 받는 명령에서만: 셸에 넘기는 <<< 'git push -f' 는 남겨 판단에 씀)
 _HERESTRING = re.compile(r"(<<<\s*)" + _VALUE)
 _HERESTRING_CMD = re.compile(r"(?i)" + _PW_SINK + r"|\bkeyring\b|\bsecret\b|\bpassw|\btoken\b|\bvault\b|\bsecurity\b")
@@ -137,9 +147,14 @@ def _pw_opts(text: str) -> str:
 def scrub(text: str) -> str:
     """명령 전체(이어쓰기 합친 뒤)에서 비밀값을 넓게 가림."""
     from stoner import runask
-    text = runask.mask(_CONT.sub(" ", text))
+    text = _CONT.sub("", text)
+    # \" 가 든 큰따옴표 값은 runask.mask 가 \" 에서 끊으므로 먼저 통째로 가림
+    text = _ESCAPED_SECRET.sub(r"\1" + HIDE, text)
+    text = runask.mask(text)
     text = _COMMENT.sub("# " + HIDE, text)
     text = _ECHO_STDIN.sub(r"\1" + HIDE, text)
+    if re.search(r"\b(?:expect|spawn)\b", text):
+        text = _EXPECT_SEND.sub(r"\1" + HIDE, text)
     text = _PRINTF_V.sub(lambda m: m.group(1) + " " + HIDE, text)
     text = "\n".join(_HERESTRING.sub(r"\1" + HIDE, ln) if _HERESTRING_CMD.search(ln) else ln for ln in text.split("\n"))
     text = _pw_opts(text)
@@ -196,6 +211,8 @@ _OPAQUE = re.compile(
     # 다른 언어로 실행: python3 -c · perl -e · node -e …
     r"\b(?:python[\d.]*|perl|ruby|node|deno|bun|php|osascript|lua)\s+(?:-\S+\s+)*-\w*[ceE]\b|"
     # 별칭·함수 정의, 남이 대신 실행: alias · f() { … } · xargs · eval · find -exec
+    # 빌드 도구가 대신 실행: make deploy · npm run x …
+    r"(?:^|[\s;&|(])(?:make|gmake|just|rake|task|invoke|(?:npm|pnpm|yarn|bun)\s+run)\s+\w|"
     r"\balias\s+\S|\bfunction\s+\w|\w\s*\(\s*\)\s*\{|\b(?:xargs|eval|parallel)\b|-exec(?:dir)?\b|"
     r"\$|`|git\s+(?:-\S+\s+\S+\s+)*-c\s+alias\.", re.M)
 # 명령 앞에 붙어 뒤 명령을 그대로 실행하는 것 (timeout 60 git push -f → git push -f 로 봄)
@@ -240,7 +257,7 @@ def facts(command: str | None) -> dict:
     reasons: list[str] = []
     unknown: list[str] = []  # 규칙이 모르는 꼴 (git 별칭 등)
     cwd = None
-    for words in runsummary._segments(runsummary._executed(_CONT.sub(" ", command))):
+    for words in runsummary._segments(runsummary._executed(_CONT.sub("", command))):
         words = [w for w in words if w != "sudo"]
         if words and words[0].rsplit("/", 1)[-1] in _WRAPPERS:
             inner = next((i for i, w in enumerate(words[1:6], 1) if w.rsplit("/", 1)[-1] in ("git", "gh")), None)
@@ -354,7 +371,7 @@ _DETECT = [
 def suspects(text: str, kinds: list[str], tool: str | None) -> list[str]:
     """비밀값이 들었을 수 있는 이유 (넓게 탐지: 가림과 달리 놓치지 않는 쪽). 없으면 빈 목록."""
     from stoner import runask
-    text = _CONT.sub(" ", text)
+    text = _CONT.sub("", text)
     why = [t("위험 분류 비밀값")] if SECRET in kinds else []
     if tool and tool != "Bash" and re.search(r"(?i)\"[\w.-]*" + _SECRET_WORD + r"[\w.-]*\"\s*:", text):
         why.append(t("도구 입력의 키 이름"))

@@ -517,7 +517,8 @@ def _new_file(folder: Path, name: str) -> tuple[int, Path]:
 def hidden_char(text: str, allow: str = "") -> tuple[int, str] | None:
     """보이지 않거나 화면 표시를 바꾸는 첫 문자 (위치, 문자): 제어 문자(ESC·CR·백스페이스 등), 방향 바꿈·폭 없는 문자,
     줄·문단 구분 문자, 미할당·사용자 영역 문자, 빈칸처럼 보이는 채움·이체 선택자·띄어쓰기 변형. 없으면 None.
-    allow: 봐줄 문자 (내용의 줄바꿈·탭)."""
+    allow: 봐줄 문자 (내용의 줄바꿈·탭). 이 파이썬의 유니코드 표에 없는 새 글자(최신 이모지 등)는 Cn 이라 걸리고,
+    NBSP(U+00A0) 같은 띄어쓰기 변형도 걸림 — 붙여 넣은 명령에 섞이면 원격 허용·전문 표시가 거부됨 (의도된 동작)."""
     for m in _ODD.finditer(text):
         c = m.group(0)
         if c not in allow and (unicodedata.category(c) in _HIDDEN or _BLANKISH.match(c)):
