@@ -32,7 +32,8 @@ M1c active-time leases (setting `assignment_lease_sec`, default LEASE_DEFAULT; 0
   the setting is 0). A sleep, a stopped listener or a wall clock that went backwards adds nothing.
 - A new assignment row gets `lease_until_active_tick = active clock + lease`. It is expired once the clock
   reaches it. An expired session is read-only: ACK, `task set` and heartbeat raise `Expired`, a task-linked
-  reply is held. Nothing revives an expired lease. With leases off, nothing expires (rollback switch), and
+  reply is held. Exception (#236): a completed·failed ACK of the newest epoch's owner still lands — nobody took the
+  task over, so closing it fences no one. Nothing revives an expired lease. With leases off, nothing expires (rollback switch), and
   rows without a lease (backfilled, issued while off) never expire.
 - Renewal: an explicit `heartbeat(task, epoch)`, an accepted ACK or reply of the current session, and a
   PostToolUse of a session with exactly one active assignment (`renew_on_tool_use`, also native hook.rs).
@@ -362,14 +363,17 @@ def _hold_for_user(conn, task_id: int, epoch: int, waiting: bool, now: float) ->
 
 # ---------- M1b: fencing ----------
 
-def _check_current(conn, task_id: int, me: str) -> None:
+def _check_current(conn, task_id: int, me: str, finishing: bool = False) -> None:
     """Raise Stale unless `me` is the session of the task's newest epoch (active, or the one that finished it),
-    and Expired when that epoch is still active but its lease ran out (M1c)."""
+    and Expired when that epoch is still active but its lease ran out (M1c).
+    finishing: a terminal ACK (completed·failed). An expired lease does not refuse it while that epoch is still the
+    newest — nobody took the task over, so the owner closing it fences no one (#236: completions after expiry were
+    lost and the task stayed open). A reassigned task still raises Stale."""
     from stoner import store
     last = latest(conn, task_id)
     if last and store.resolve_session(conn, last[1]) != me:
         raise Stale(task_id, last[0], last[1], me)
-    if last and last[3] is None and _expired(conn, task_id, last[0]):
+    if last and last[3] is None and not finishing and _expired(conn, task_id, last[0]):
         raise Expired(task_id, last[0], last[1], me)
 
 
@@ -383,9 +387,13 @@ def _handoff_tasks(conn, message_id: str) -> tuple[list[int], bool]:
     return ([row[0]], True) if row else ([], False)
 
 
-def fence_ack(conn: sqlite3.Connection, message_id: str, session_id: str) -> None:
+FINISHING_STATES = ("completed", "failed")
+
+
+def fence_ack(conn: sqlite3.Connection, message_id: str, session_id: str, state: str | None = None) -> None:
     """A state ACK of a handoff by its recipient. Legacy rule: a handoff with no assignment rows may
-    stand for its task only when it is the only task linked to it."""
+    stand for its task only when it is the only task linked to it. A finishing state passes an expired lease
+    of the newest epoch (_check_current)."""
     from stoner import store
     me = store.resolve_session(conn, session_id)
     ids, superseded = _handoff_tasks(conn, message_id)
@@ -396,8 +404,8 @@ def fence_ack(conn: sqlite3.Connection, message_id: str, session_id: str) -> Non
     last = latest(conn, ids[0])
     if last and superseded:
         raise Stale(ids[0], last[0], last[1], me)
-    _check_current(conn, ids[0], me)
-    _renew(conn, ids[0])  # M1c: an accepted state ACK of the current session renews its lease
+    _check_current(conn, ids[0], me, finishing=state in FINISHING_STATES)
+    _renew(conn, ids[0])  # M1c: an accepted state ACK of the current session renews its lease (an expired one stays)
 
 
 def fence_task_write(conn: sqlite3.Connection, task_id: int, caller: str) -> None:

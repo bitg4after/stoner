@@ -542,7 +542,7 @@ def ack(conn, message_id, session_id, now, state=None) -> None:
     recipient = conn.execute("SELECT to_value FROM message WHERE id = ? AND kind = 'handoff' AND to_type = 'session'",
                              (message_id,)).fetchone()
     if recipient and store.resolve_session(conn, recipient[0]) == store.resolve_session(conn, session_id):
-        assignment.fence_ack(conn, message_id, session_id)
+        assignment.fence_ack(conn, message_id, session_id, state)
     conn.execute("UPDATE delivery SET acked_at = ? WHERE message_id = ? AND session_id = ?", (now, message_id, session_id))
     # A tracked handoff's state must come from its recipient so the board can recover missed task updates.
     tracked = conn.execute(

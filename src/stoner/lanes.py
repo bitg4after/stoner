@@ -35,6 +35,8 @@ from dataclasses import asdict, dataclass
 from stoner import adapters, i18n, ingress, store, waittab
 from stoner.proc import run
 
+CLOSED_QUESTION = ("⚠️ {name} 가 #{id} 를 {state} 로 닫았는데 터미널 마지막 글이 질문으로 끝남 — 회신에 없는 질문이면 "
+                   "답을 기다리는 중일 수 있음:\n{text}")
 _EN = {
     "선택 대기": "waiting", "진행 중": "running", "유휴": "idle", "완료": "done",
     "off 면 작업 세션 탭을 상태별 workspace 로 옮기지 않음 (기본 on)":
@@ -53,6 +55,8 @@ _EN = {
         "off: do not treat a turn that ends with a question as waiting (default on)",
     "한 회차에 옮기는 탭 최대 수 (기본 8)": "most tabs moved per round (default 8)",
 }
+_EN[CLOSED_QUESTION] = ("⚠️ {name} closed #{id} as {state}, but its last terminal message ends with a question — "
+                        "if the reply does not carry it, the session may be waiting for an answer:\n{text}")
 t = i18n.translator(_EN)
 
 WAIT, RUNNING, IDLE, DONE = "wait", "running", "idle", "done"
@@ -462,6 +466,51 @@ def ask_replies(conn, now: float) -> list[str]:
         if ASKS(body) and waittab.mark(conn, sid, REPLY_REASON, now, reply_id=reply_id):
             marked.append(sid)
     return marked
+
+
+CLOSED_KIND = "closed-question"  # watchdog 표: ref = 세션, since = 알린 턴의 끝 (턴마다 한 번)
+CLOSED_EXCERPT = 400
+
+
+def closed_with_question(conn, now: float) -> list[str]:
+    """handoff 를 completed·failed 로 닫은 턴이 질문 글로 끝나면 그 handoff 를 보낸 세션(dispatcher)에 끝부분을 알림 (#236 ⑤:
+    결정 요청을 터미널에만 쓰고 회신은 '완료' 만 보내 dispatcher 가 3일간 몰랐음). 닫은 세션은 대기 레인에 안 남으므로
+    (ask_text 는 끝난 세션을 안 봄) 여기서 따로 봄. 레인 설정과 상관없이, Claude 작업 세션만, 그 턴에 한 번만. 알린 세션 ID 목록."""
+    from stoner import account, channels, mailbox, remote
+    role = ingress.get_role(conn)
+    latest: dict[str, tuple[str, str, str, float]] = {}
+    for hid, sender, recipient, state, at in conn.execute(
+            "SELECT id, sender, to_value, state, state_ack_at FROM message WHERE kind = 'handoff' AND to_type = 'session' "
+            "AND state IN ('completed', 'failed') AND state_ack_at > ? ORDER BY state_ack_at, rowid",
+            (now - REPLY_WINDOW,)):
+        latest[store.resolve_session(conn, recipient)] = (hid, sender, state, at)
+    told = []
+    for sid, (hid, sender, state, at) in latest.items():
+        if (role and sid == role.session_id) or not store.session_exists(conn, sender):
+            continue
+        start, end, _ = _turn(conn, sid)
+        if not end or (start and (start > end or at < start)) or at > end or now - end < _num(conn, "lane_idle_after_sec"):
+            continue  # 닫은 그 턴이 끝나고 조금 지난 뒤에만 (그 사이 이어 쓰는 글이 있음)
+        row = conn.execute("SELECT agent, title FROM agent_session WHERE session_id = ? AND ended_at IS NULL "
+                           "AND continued_in IS NULL", (sid,)).fetchone()
+        if not row or row[0] != "claude":
+            continue
+        prior = conn.execute("SELECT since FROM watchdog WHERE kind = ? AND ref = ?", (CLOSED_KIND, sid)).fetchone()
+        if prior and prior[0] >= end:
+            continue
+        with conn:
+            conn.execute("INSERT INTO watchdog (kind, ref, since, attempts) VALUES (?, ?, ?, 0) "
+                         "ON CONFLICT(kind, ref) DO UPDATE SET since = excluded.since", (CLOSED_KIND, sid, end))
+        text = remote.last_assistant_text(account.transcript_of(sid))
+        if not text or not ASKS(text):
+            continue
+        excerpt = channels.redact(text.strip())[-CLOSED_EXCERPT:]
+        name = f"{row[1]} ({sid[:8]})" if row[1] else sid[:8]
+        with conn:
+            mailbox.send(conn, kind="event", sender="stoner", to_type="session", to_value=sender, now=now,
+                         body=t(CLOSED_QUESTION, name=name, id=hid, state=state, text=excerpt), reply_to=hid)
+        told.append(sid)
+    return told
 
 
 # ---------- cmux ----------
