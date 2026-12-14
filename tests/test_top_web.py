@@ -1085,7 +1085,7 @@ def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, 
     assert ask["token"] == token and ask["danger"] == row["danger"] and ask["summary"].startswith("cat ~/.ssh/id_rsa")
     picked = []
 
-    def fake_answer(conn, row, choice, now):
+    def fake_answer(conn, row, choice, now, **_):
         picked.append(choice)
         conn.execute("UPDATE remote_ask SET answered_at = ?, answer = ? WHERE token = ?", (now, choice, row["token"]))
         return "✅ 허용함", None
