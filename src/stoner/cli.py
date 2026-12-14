@@ -1215,6 +1215,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "remote_safe_commands": "자리 비움 중 원격 허용할 읽기 전용 명령 추가 (쉼표로, 예: make lint)",
                "remote_safe_mcp": "보호 중인 세션에서 외부로 내보내기 확인 없이 쓸 MCP 도구 (쉼표로, 이름 전체 일치)",
                "remote_via_dispatcher": "off 면 권한 확인·질문·알림을 dispatcher 를 거치지 않고 채널로 바로 보냄 (기본 on)",
+               "remote_dispatcher_danger_detail": "위험 작업 권한 확인을 dispatcher 에 넘길 때 비밀값을 가린 전문·요약(종류·대상·force·작업 폴더)을 붙임 (기본 on, 채널 글은 늘 가림)",
                **{k: help_ for k, (_, help_) in account.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in failover.SETTINGS.items()},
                **{k: help_ for k, (_, help_) in memo.SETTINGS.items()},
