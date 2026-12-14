@@ -5,14 +5,18 @@ import re
 
 from stoner import guard, guard_exception, i18n, incident, nudge, palettes, store
 
+WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (ingress 는 늦게 읽음)
+
 ON_OFF = ("on", "off")
 # 화면에서 고칠 수 있는 설정: (기본값, 고를 값 — 비면 글자 입력, 설명 — None 이면 config 설명).
 # 셸 명령·승인 키·권한을 넓히는 키·비밀값은 넣지 않음 (화면에선 읽기만, 터미널의 stoner config set 으로)
+# 예외: WORKER_BYPASS 는 화면에서 바꾸면 이전 승인을 지우고(stage) 터미널 숫자 승인 전까지 쓰지 않음
 SETTINGS = {
     guard.FAST_READ: ("allow", guard.FAST_READ_MODES, "읽기 전용 명령 판정"),
     guard.EVALUATOR: ("legacy", ("legacy", "table"), "Bash 권한 판정기"),
     guard_exception.SETTING: ("off", ("off", "on"), "표 판정기의 일회 예외"),
     "attach_dirs": ("", (), "채널 첨부 허용 폴더 (콜론으로 구분)"),
+    WORKER_BYPASS: ("", (), "권한 확인 생략 작업 폴더 (JSON 목록이나 쉼표, 터미널 승인 필요)"),
     "report_palette": ("random", ("random", *palettes.NAMES), None),
     nudge.ENABLED: ("on", ON_OFF, None),
     nudge.DAY: ("mon", nudge.DAYS, None),
@@ -51,7 +55,7 @@ _NUMBER = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,3})?")
 GROUPS = (
     ("report", "리포트", ("report_palette", nudge.ENABLED, nudge.DAY, nudge.AT, "summarizer", "jira_url", "slack_webhook")),
     ("worker", "작업 세션", ("worker_engine", "worker_model", "worker_light_engine", "worker_light_model",
-                          "task_stale_min", "work_close_sec", "message_warn_chars", "wake_terminal")),
+                          "task_stale_min", "work_close_sec", "message_warn_chars", "wake_terminal", WORKER_BYPASS)),
     ("tabs", "탭 정리", ("wait_tab", "wait_workspace", "wait_tab_after", "lane_tabs", "lane_running_workspace",
                        "lane_idle_workspace", "lane_idle_after_sec", "lane_running_after_sec", "lane_stuck_sec",
                        "lane_ask_text", "lane_move_max")),
@@ -87,6 +91,8 @@ t = i18n.translator({
     "Bash 권한 판정기": "Bash permission evaluator",
     "표 판정기의 일회 예외": "One-time exceptions for the table evaluator",
     "채널 첨부 허용 폴더 (콜론으로 구분)": "Directories allowed for channel attachments (colon-separated)",
+    "권한 확인 생략 작업 폴더 (JSON 목록이나 쉼표, 터미널 승인 필요)":
+        "Worker folders that skip permission prompts (JSON list or commas; needs terminal approval)",
     "터미널에서 실행: {command}": "Run in a terminal: {command}",
     "guard_evaluator=table 승인 필요": "Requires approval of guard_evaluator=table",
     "가려진 값": "Hidden value",
@@ -107,6 +113,12 @@ def valid(key: str, value: str) -> bool:
     choices = SETTINGS[key][1]
     if choices:
         return value in choices
+    if key == WORKER_BYPASS:
+        from stoner import ingress
+        try:
+            ingress.parse_bypass_dirs(value)
+        except (ValueError, OSError):
+            return False
     if key in NUMBERS:
         return bool(_NUMBER.fullmatch(value))
     if key == nudge.AT:
@@ -124,7 +136,7 @@ def current(conn, key: str) -> tuple[str, str | None]:
         return raw, guard.fast_read_mode(conn)
     if key == "root" and not raw:  # 정하지 않았으면 지금 쓰는 작업 폴더
         return raw, store.work_root()
-    value = raw.strip() if key in guard_exception.APPROVED else raw
+    value = raw.strip() if key in guard_exception.APPROVED or key == WORKER_BYPASS else raw
     return raw, value if valid(key, value) else None
 
 
@@ -133,6 +145,8 @@ def version(raw: str) -> str:
 
 
 def needs_number(key: str, value: str | None) -> bool:
+    if key == WORKER_BYPASS:  # 빈 목록(= 끔)만 승인 없이 됨
+        return bool(value and value.strip())
     return value is not None and guard_exception.ENABLING.get(key) == value
 
 
@@ -149,7 +163,7 @@ def approval_note(conn, key: str, value: str | None, raw: str) -> str:
 
 
 def stage(conn, key: str, value: str) -> None:
-    if key in guard_exception.APPROVED:
+    if key in guard_exception.APPROVED or key == WORKER_BYPASS:  # 값이 바뀌면 이전 승인을 지움
         guard_exception.stage_numbered_setting(conn, key, value)
     else:
         store.set_setting(conn, key, value)

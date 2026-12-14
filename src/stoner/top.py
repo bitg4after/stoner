@@ -15,6 +15,11 @@ from pathlib import Path
 from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_tools, updates
 
 _EN = {
+    "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
+    " (승인 안 됨 → 쓰지 않음)": " (not approved → unused)",
+    " (형식 오류 → 쓰지 않음)": " (invalid value → unused)",
+    "바꾸기: stoner config set {key} '[\"~/폴더\"]' (터미널 승인) · 이 폴더에서 띄운 작업 세션은 확인창 없이 실행":
+        "change: stoner config set {key} '[\"~/folder\"]' (terminal approval) · workers started there run without prompts",
     "Stoner 설정": "Stoner configuration",
     "도구": "Tools", "설정 › 도구": "Settings › Tools", "listen 다시 시작·doctor 점검·AI 진단": "Restart listen · doctor · AI diagnosis",
     "실행 중…": "Running…", "결과 있음": "Result ready",
@@ -641,6 +646,18 @@ def settings_section(conn, page: str | None = None) -> Section:
     items.append(cell_item([(t("운영 브랜치 설정"), "accent"),
                             (t("레포 {n}개", n=len(repos)) + (t(" · 추정 {n}", n=guessed) if guessed else ""), "badge"),
                             (t("Enter 로 열기 · 운영 PR(최종 반영)으로 볼 기준"), "muted")], "setting", "page:prod"))
+    from stoner import ingress  # 권한 생략 폴더: 여기서는 보기만 (바꾸기는 터미널 숫자 승인이 필요한 stoner config set)
+    raw = store.get_setting(conn, ingress.WORKER_BYPASS, "")
+    try:
+        shown, note = ", ".join(ingress.parse_bypass_dirs(raw)), t(" (승인 안 됨 → 쓰지 않음)")
+    except ValueError:  # 형식이 틀린 값은 ingress.bypass_dirs 가 빈 목록으로 다룸
+        shown, note = raw.strip(), t(" (형식 오류 → 쓰지 않음)")
+    approved = bool(shown) and note != t(" (형식 오류 → 쓰지 않음)") \
+        and store.command_approved_view(conn, ingress.WORKER_BYPASS, raw)
+    items.append(cell_item([(t("작업 세션 권한 생략 폴더"), "accent"),
+                            ((shown + ("" if approved else note)) if shown else t("없음"), "badge"),
+                            (t("바꾸기: stoner config set {key} '[\"~/폴더\"]' (터미널 승인) · 이 폴더에서 띄운 작업 세션은 확인창 없이 실행",
+                               key=ingress.WORKER_BYPASS), "muted")], "setting", "page:"))
     relay = store.get_setting(conn, "slack_mode", "") == "relay"
     items.append(cell_item([(t("사람 간 메시지"), "accent"),
                             (peer.label(peer.cached(conn)) if relay else peer.t("relay 모드에서만"), "badge"),

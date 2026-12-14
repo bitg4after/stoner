@@ -7,6 +7,7 @@ Claude 세션이 권한 확인 창이나 질문에서 멈추면 Telegram 으로 
 
 ```
 Claude ──PermissionRequest hook──▶ remote_ask (recorded: 무슨 도구·명령인지)
+       ──PreToolUse(guard ask)──▶ remote_ask (recorded, 같은 창이면 PermissionRequest 와 한 행)
        ──Notification hook───────▶ queued   (확인 창이 6초 넘게 그대로 / 입력 대기)
 stoner listen ──flush──▶ (dispatcher 가 살아 있으면) dispatcher 에 넘김     (forwarded, 아래 "dispatcher 중계")
 stoner listen ──flush──▶ Telegram 메시지 + [허용][거부] 또는 보기 버튼        (sent)
@@ -16,6 +17,8 @@ Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·�
 
 - hook 은 Python 전용 `stoner hook-notify claude` (`entry.py` 가 CLI 를 거치지 않고 바로 실행). 출력 없이 끝나므로 결정을 내리지 않음 → 컴퓨터 화면에는 평소처럼 확인 창이 뜨고, 컴퓨터에서 답하면 그것으로 끝
 - `PermissionRequest` 는 동기(timeout 5초), `Notification` 은 async
+- stoner guard 가 PreToolUse 에서 `ask` 를 낸 창(`사용자 확인 필요 …`)에는 PermissionRequest 가 오지 않을 수 있어 guard 가 직접 recorded 로 기록함 (`remote.record_guard_ask`, Claude 세션만). 키는 도구 이름·입력(`waittab.input_key`)이라 PermissionRequest 가 와도 같은 행을 쓰고, 자리 비움 기록이 오면 guard 행은 skipped
+- 채널 작업 판정(`from_channel`)은 failover 가 다시 넘긴 일(발신자 `stoner` 의 handoff)도 포함
 - Claude 는 확인 창이 약 6초 응답 없을 때 `permission_prompt` 알림을 냄 → 컴퓨터 앞에서 바로 답하면 Telegram 으로 안 감
 
 ## 종류

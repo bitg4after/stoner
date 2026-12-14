@@ -431,7 +431,7 @@ def main(agent: str) -> None:
         if not answered and agent != "codex" and isinstance(payload, dict) \
                 and payload.get("hook_event_name") == "PreToolUse":
             from stoner import guard
-            print(guard.failed_ask(), flush=True)  # 판정 실패는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
+            print(guard.failed_ask(payload), flush=True)  # 판정 실패는 무응답(=통과)이 아니라 확인 (#157 재리뷰)
         import traceback
         from stoner import incident
         from stoner.channels import redact

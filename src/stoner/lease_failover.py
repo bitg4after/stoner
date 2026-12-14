@@ -49,6 +49,7 @@ ALIVE_KIND)이 모두 그 시각 전이면 재배정도 후보 알림도 하지 
 
 범위 밖(후속): S9 승인 카드를 거치는 작업 폴더 밖 `--to new` 에 reassign 을 실어 나르기.
 """
+import dataclasses
 import json
 import shutil
 import sqlite3
@@ -351,6 +352,7 @@ def _launch_worker(conn, sid, cwd, title, task_id, template, profile) -> None:
         "머리줄에 `{mark}` 표시가 붙은 handoff 를 수락하면 이번 턴에 바로 작업을 이어 가세요. "
         "표시가 없으면 참고 정보로 다루고, handoff 가 아직 없으면 전달될 때까지 기다리세요.",
         id=task_id, mark=shared.text("mailbox.dispatcher_assignment"))
+    profile = dataclasses.replace(profile, bypass=ingress.worker_bypass(conn, cwd))  # 재배정도 새 세션과 같은 폴더 기준
     ingress.spawn(template, sid, cwd, prompt, name=title, workspace=lanes.spawn_workspace(conn), profile=profile)
 
 
