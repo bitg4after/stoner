@@ -132,6 +132,8 @@ _EN = {
     "번호 선택 (Enter = {tool}, n = 건너뜀, 나중에 stoner config set dispatcher_command 로 바꿈): ":
         "Pick a number (Enter = {tool}, n = skip, change later with stoner config set dispatcher_command): ",
     "dispatcher_command 저장: preset:{tool}": "saved dispatcher_command: preset:{tool}",
+    "  (실제 실행은 기존 stoner-dispatcher workspace 가 있으면 그 안에 탭을 더함)":
+        "  (at launch it adds a tab to the existing stoner-dispatcher workspace when there is one)",
     "dispatcher 를 띄울 터미널 도구를 못 찾음 → 직접 설정: stoner config set dispatcher_command '<명령>' (docs/spec/ingress-v1.md)":
         "no terminal tool found to start the dispatcher → set it yourself: stoner config set dispatcher_command '<command>' (docs/spec/ingress-v1.md)",
     "{channel} 채널 메시지 받기 상시 실행: stoner install-listen --channel {channel}":
@@ -531,6 +533,8 @@ def setup_ingress(dry_run: bool, interactive: bool) -> list[str]:
                         store.set_setting(conn, "dispatcher_command", f"preset:{tool}")
                     print(t("dispatcher_command 저장: preset:{tool}", tool=tool))
                     print(f"  {ingress.DISPATCHER_TEMPLATES[tool]}")
+                    if tool == "cmux":
+                        print(t("  (실제 실행은 기존 stoner-dispatcher workspace 가 있으면 그 안에 탭을 더함)"))
         channels = linked_channels(conn)
     finally:
         conn.close()

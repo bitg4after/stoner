@@ -305,7 +305,7 @@ fn inbox(conn: &Connection, a: &Args, en: bool) -> R<String> {
         if kind == "reply" {
             lines.extend(mailbox::choice_lines(conn, &id, en)?);
         }
-        lines.extend(mailbox::assignment_line(conn, &kind, &id)?);
+        lines.extend(mailbox::assignment_line(conn, &kind, &id, en)?);
     }
     let refs: Vec<mailbox::HandoffRef> = seen
         .iter()

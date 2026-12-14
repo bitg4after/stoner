@@ -14,7 +14,7 @@ import secrets
 import sys
 import time
 
-from stoner import adapters, i18n, runask, store
+from stoner import adapters, dangerbrief, i18n, runask, store
 from stoner.channels import split_text
 from stoner.proc import run
 
@@ -48,9 +48,9 @@ _EN = {
     "⚠️ {name}: 위험 작업({kind}) — 승인 전용 대화의 /run 코드로 답함":
         "⚠️ {name}: risky action ({kind}) — answer with the /run code in the approval conversation",
     "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
-    "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것":
+    "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게는 이 안내 문장만 알릴 것":
         "⚠️ Risky action ({kind}) — details hidden, no buttons. The details and an approval code went to the user's "
-        "approval conversation (the user allows or denies there with the /run code) — tell the user exactly that",
+        "approval conversation (the user allows or denies there with the /run code) — tell the user only this notice",
     "⚠️ {name}: 위험 작업({kind}) — 원격으로 답할 수 없음. 컴퓨터에서만":
         "⚠️ {name}: risky action ({kind}) — cannot be answered remotely. Computer only",
     "⏳ {name}: 곧 버튼 보냄 — {what}": "⏳ {name}: buttons on the way — {what}",
@@ -104,9 +104,9 @@ _EN = {
     "권한 확인": "permission", "질문": "question", "입력 대기": "input wait",
     "[원격 질문 · {kind}] {name} · token {token}": "[remote ask · {kind}] {name} · token {token}",
     "보기: {options}": "Options: {options}",
-    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것":
+    "⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게는 이 안내 문장만 알릴 것":
         "⚠️ Risky action ({kind}) — details hidden, no buttons. No way to answer remotely (computer only) — "
-        "tell the user exactly that",
+        "tell the user only this notice",
     "명령이 길어 버튼 없음 (컴퓨터에서 확인)": "Too long, so no buttons (answer on the computer)",
     "⚠️ 위험 패턴({kind}) — 원격 승인 세션 중이라 버튼으로 답함 (/revoke 로 끝냄)":
         "⚠️ Risky pattern ({kind}) — answered with buttons during the remote approval session (/revoke ends it)",
@@ -443,7 +443,20 @@ def _clip(text: str, n: int = SUMMARY_MAX) -> str:
 
 def record_permission(conn, sid: str, payload: dict, now: float, mode: str | None = None) -> str | None:
     """PermissionRequest: 확인 창에 뜰 내용을 기록. 평소(state=recorded)는 Notification 이 오면 보낼 차례가 되고,
-    자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued)."""
+    자리 비움(mode=away: hook 이 결정, away-key: 키 입력)은 바로 보낼 차례(queued).
+    같은 확인 창을 guard(PreToolUse ask, record_guard_ask)가 방금(GUARD_MERGE_SEC 안) 기록했으면 평소는 그 행을 그대로 쓰고,
+    자리 비움은 이 행으로 대신함 (Notification 이 같은 창을 두 번 올리지 않게). 더 오래된 같은 명령의 recorded 행은
+    컴퓨터에서 이미 답한 지난 창이라 합치지 않음 (옛 created_at 이면 _moved_on 이 새 창을 바로 stale 로 만듦)."""
+    from stoner import waittab
+    key = waittab.tool_key(payload)
+    if key:
+        prev = conn.execute("SELECT token FROM remote_ask WHERE session_id = ? AND wait_key = ? AND kind = 'permission' "
+                            "AND state = 'recorded' AND mode IS NULL AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+                            (sid, key, now - GUARD_MERGE_SEC)).fetchone()
+        if prev and not mode:
+            return prev[0]
+        if prev:
+            conn.execute("UPDATE remote_ask SET state = 'skipped' WHERE token = ?", (prev[0],))
     tool = str(payload.get("tool_name") or "")
     data = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     kind, options, summary = "permission", None, summarize(tool, data)
@@ -477,7 +490,6 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
             dirs = [r[0] for r in conn.execute("SELECT worktree_path FROM session_worktree WHERE session_id = ?", (sid,))]
             if not safe(conn, real_tool, data, dirs + ([cwd] if cwd else [])):
                 kind_danger = DANGER_UNSAFE
-    from stoner import waittab
     token = secrets.token_hex(8)
     request = owner = chat = None
     if kind == "choice" and not mode:
@@ -491,14 +503,42 @@ def record_permission(conn, sid: str, payload: dict, now: float, mode: str | Non
                 owner = f"{channel}:{user}"
     conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, danger, state, "
                  "created_at, mode, truncated, full_summary, command, grant_kind, grant_root, wait_key, "
-                 "choice_request, choice_author, thread_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 "choice_request, choice_author, thread_ref, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (token, sid, kind, tool, _clip(summary), json.dumps(options, ensure_ascii=False) if options else None,
                   kind_danger, "queued" if mode else "recorded", now, mode, int(truncated), full,
                   command if command is not None and len(command) <= FULL_MAX else None,
                   None if kind_danger else grant_kind, None if kind_danger else grant_root, waittab.tool_key(payload),
-                  request, owner, chat))
+                  request, owner, chat, cwd))
     _ledger(conn, now, token)
     return token
+
+
+GUARD_MERGE_SEC = 3.0  # guard(PreToolUse) 기록 → 같은 창의 PermissionRequest 는 바로 이어 옴 (둘 다 창이 뜨기 전 동기 hook)
+
+
+def record_guard_ask(payload: dict, now: float) -> str | None:
+    """stoner guard(PreToolUse)가 ask 를 낸 Claude 확인 창을 기록. PreToolUse 가 띄운 창에는 PermissionRequest hook 이
+    오지 않을 수 있어서(문서에 없음, 실측으로 remote_ask 가 비어 작업 세션이 failover 까지 멈춤) 여기서 recorded 로 남김 →
+    Notification(permission_prompt)이 평소처럼 채널·dispatcher 로 올림. PermissionRequest 도 오면 같은 행을 씀.
+    키는 PermissionRequest 와 같게 도구 이름·입력(input_key) 으로 (PermissionRequest 입력에는 tool_use_id 가 없음)."""
+    sid = payload.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    conn = store.connect()
+    try:
+        if not enabled(conn) or not store.session_exists(conn, sid):
+            return None
+        agent = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
+        if not agent or agent[0] != "claude":  # Codex 는 확인 창을 화면으로만 다룸 (_queue_worker_notice)
+            return None
+        from stoner import waittab
+        shown = {k: v for k, v in payload.items() if k != "tool_use_id"}
+        # 대기를 이 창의 도구 키로 엶: 안 열면 창이 떠 있는 동안 끝난 병렬 도구의 PostToolUse 가 대기를 닫아 창이 stale
+        waittab.mark(conn, sid, "permission", now, move=False, tool_use_id=waittab.input_key(shown))
+        with conn:
+            return record_permission(conn, sid, shown, now)
+    finally:
+        conn.close()
 
 
 def last_assistant_text(path: str | None) -> str:
@@ -535,6 +575,7 @@ def looks_like_question(text: str) -> bool:
 
 def from_channel(conn, sid: str) -> bool:
     """채널(Slack·Telegram)에서 시작한 작업의 세션: dispatcher(지금·예전), 채널 메시지나 dispatcher 가 넘긴 일을 받은 세션.
+    발신자 stoner 의 handoff(assignment: failover 재배정·수동 --reassign)도 원래 dispatcher·채널 일을 다시 넘긴 것이라 포함.
     컴퓨터 앞에서 직접 대화하는 세션의 확인 창까지 채널로 보내면 시끄러워서 거름 (자리 비움 중이면 전부 보냄)."""
     from stoner import ingress
     ids = (sid, store.resolve_session(conn, sid))
@@ -547,7 +588,8 @@ def from_channel(conn, sid: str) -> bool:
         return True
     return conn.execute(
         "SELECT 1 FROM delivery d JOIN message m ON m.id = d.message_id WHERE d.session_id IN (?, ?) "
-        f"AND (m.sender LIKE 'external:%' OR m.sender IN ({','.join('?' * len(dispatchers))})) LIMIT 1",
+        f"AND (m.sender LIKE 'external:%' OR (m.sender = 'stoner' AND m.kind = 'handoff') "
+        f"OR m.sender IN ({','.join('?' * len(dispatchers))})) LIMIT 1",
         (*ids, *dispatchers)).fetchone() is not None
 
 
@@ -1189,19 +1231,25 @@ KIND_NAMES = {"permission": "권한 확인", "choice": "질문", "question": "�
 
 
 def forward_text(conn, row: dict, channel: str) -> str:
-    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 같이 내용을 가림."""
+    """dispatcher 에 넘길 질문. 위험 작업은 채널 글과 달리 비밀값을 가린 전문·요약을 붙임 (dangerbrief, 설정으로 끔)."""
     kind = KIND_NAMES.get(row["kind"], row["kind"])
     lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
                token=row["token"])]
+    brief = bool(row["danger"]) and row["kind"] == "permission" and dangerbrief.enabled(conn)
+    if brief:  # 머리에: 아래 전문·대상·폴더가 채널·턴 요약(텔레그램으로 감)으로 퍼지지 않게
+        lines.append(dangerbrief.warning())
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
     if row["danger"]:
         if runask.offered(row["token"]):  # 코드는 넣지 않음 (승인 전용 대화에만)
             lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 내용과 승인 코드는 사용자 승인 전용 대화로 보냄 "
-                           "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게 그대로 알릴 것", kind=t(row["danger"])))
+                           "(사용자가 거기서 /run 코드로 허용·거부) — 사용자에게는 이 안내 문장만 알릴 것", kind=t(row["danger"])))
         else:
-            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게 그대로 알릴 것",
+            lines.append(t("⚠️ 위험 작업({kind}) — 내용 가림·버튼 없음. 원격으로 답할 방법 없음 (컴퓨터에서만) — 사용자에게는 이 안내 문장만 알릴 것",
                            kind=t(row["danger"]) if row["danger"] != "?" else row["summary"][:200]))
+        if brief:  # dispatcher 전용: 가린 전문·요약 (채널 글은 그대로 가림)
+            kinds = dangers(f"{row['tool_name'] or ''}\n{row['summary']}", row.get("command"))
+            lines += dangerbrief.lines(row, kinds or ([row["danger"]] if row["danger"] != "?" else []), row.get("cwd"))
     else:
         lines += ["", row["summary"]]
         if row["options"]:

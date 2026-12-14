@@ -7,6 +7,7 @@ Claude 세션이 권한 확인 창이나 질문에서 멈추면 Telegram 으로 
 
 ```
 Claude ──PermissionRequest hook──▶ remote_ask (recorded: 무슨 도구·명령인지)
+       ──PreToolUse(guard ask)──▶ remote_ask (recorded, 같은 창이면 PermissionRequest 와 한 행)
        ──Notification hook───────▶ queued   (확인 창이 6초 넘게 그대로 / 입력 대기)
 stoner listen ──flush──▶ (dispatcher 가 살아 있으면) dispatcher 에 넘김     (forwarded, 아래 "dispatcher 중계")
 stoner listen ──flush──▶ Telegram 메시지 + [허용][거부] 또는 보기 버튼        (sent)
@@ -16,6 +17,8 @@ Telegram 답장 ──▶ listen 확인 ──▶ 세션 입력창에 입력·�
 
 - hook 은 Python 전용 `stoner hook-notify claude` (`entry.py` 가 CLI 를 거치지 않고 바로 실행). 출력 없이 끝나므로 결정을 내리지 않음 → 컴퓨터 화면에는 평소처럼 확인 창이 뜨고, 컴퓨터에서 답하면 그것으로 끝
 - `PermissionRequest` 는 동기(timeout 5초), `Notification` 은 async
+- stoner guard 가 PreToolUse 에서 `ask` 를 낸 창(`사용자 확인 필요 …`)에는 PermissionRequest 가 오지 않을 수 있어 guard 가 직접 recorded 로 기록함 (`remote.record_guard_ask`, Claude 세션만). 키는 도구 이름·입력(`waittab.input_key`)이라 PermissionRequest 가 와도 같은 행을 쓰고, 자리 비움 기록이 오면 guard 행은 skipped
+- 채널 작업 판정(`from_channel`)은 failover 가 다시 넘긴 일(발신자 `stoner` 의 handoff)도 포함
 - Claude 는 확인 창이 약 6초 응답 없을 때 `permission_prompt` 알림을 냄 → 컴퓨터 앞에서 바로 답하면 Telegram 으로 안 감
 
 ## 종류
@@ -179,7 +182,7 @@ dispatcher ── stoner send --to channel:<채널> "요약" ──▶ 요약 �
 ```
 
 - 넘기는 조건: 설정 `remote_via_dispatcher` on(기본) + `session_role` 의 dispatcher 가 살아 있음 + 계정이 막히지 않음 (`account.blocked`). 아니면 지금처럼 채널로 바로
-- 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 위험 작업은 채널 글과 같이 내용을 가리고 위험 이름만, 잘린 명령은 "버튼 없음" 표시
+- 넘긴 메시지: token·세션 이름·종류·도구·내용·보기. 잘린 명령은 "버튼 없음" 표시. 위험 작업은 채널 글에서는 지금처럼 내용을 가리지만, dispatcher 에 넘기는 글에는 판단·추천용으로 비밀값을 가린 전문과 구조화 요약(종류·대상 원격/브랜치/PR/저장소·force 여부·작업 폴더)을 붙임 (`dangerbrief.py`, 끄기 `remote_dispatcher_danger_detail off`). 전문은 Bash 명령(긴 명령은 기록이 없어 "전문 없음")이나 다른 도구의 입력 요약이고, 이어쓰기를 합친 전체에 `runask.mask` + 넓은 가림(변수 할당값 전부·비밀값 이름 뒤 낱말·긴 값·base64·Cookie 류 헤더 등)을 한 best-effort 가림. 탐지(`suspects`)는 가림보다 넓게 해서 걸리면 "⚠ 비밀값 포함 의심 (이유)" 와 "사용자에게 노출 사실과 대응(키 교체·env 파일로 옮기기)을 알릴 것, 값은 옮기지 말 것" 을 붙임: 워커가 확인창에 비밀값을 올렸다면 이미 노출된 것이라 숨기기보다 알아채고 대응하게 함. force 는 예·아니오·모름: 셸 -c·변수·치환·별칭·xargs 처럼 규칙이 분석 못 하는 꼴과 긴 명령은 모름(확인 불가), --mirror·--delete·:브랜치·--prune·gh api DELETE 는 예. 넘긴 글 머리에 "전문·대상·폴더를 채널 글·--ask 본문·턴 요약에 옮기지 말 것" 경고를 넣고 dispatcher 원칙에도 같은 줄이 있음. 승인 경로는 바뀌지 않음: 위험 작업은 여전히 버튼이 없고 사용자가 승인 전용 대화의 /run 코드나 컴퓨터에서만 답함
 - 되돌림: dispatcher 가 `FORWARD_WAIT`(120초) 안에 안 가져가거나(전달 기록 없음) 넘긴 뒤 dispatcher 가 사라지면 채널로 바로 보냄 (붙이기 전만). 넘긴 메시지는 만료시켜서 늦게 전달되지 않게 함
 - `--ask` (MCP `send` 는 `asks`): channel 주소 글에만, `forwarded` 상태 token 만 (이미 처리된 것은 거절, 이미 보냈거나 만료된 것은 창이 아직 열려 있으면 [다시 발급](#만료된-버튼-다시-받기)). 여러 개면 token 마다 버튼 글 하나. 버튼 글은 dispatcher 요약이 아니라 기록에서 만들므로 dispatcher 가 내용을 바꿔 써도 사용자는 실제 명령을 보고 누름. 입력 대기도 붙이면 "답장하면 입력" 글이 올라가서 그 글에 단 답장은 바로 세션으로 가지만, 버튼이 없어 dispatcher 요약과 같은 내용이 두 번 보이므로 dispatcher 안내(프롬프트·넘김 메시지)는 입력 대기에 붙이지 말라고 함 → 요약 글만 보내고 사용자 글 답은 `stoner remote answer` 로 넘김
 - `stoner remote answer` 는 선택지 질문과 입력 대기에서 쓴다. `--ref` 는 질문을 넘긴 뒤 허용 목록 사용자가 채널로 직접 보낸 메시지여야 한다. 입력 대기에는 그 메시지에 적힌 말을 그대로 넘긴다.
@@ -271,6 +274,7 @@ Legacy remote approval callbacks require both the posted message ID and the call
 | `remote_away_policy` | `safe` | 자리 비움 중 원격 허용 범위. `safe`: 위 허용 목록만 · `legacy`: 위험 패턴만 거름 |
 | `remote_safe_commands` | | `safe` 가 허용할 읽기 전용 명령 추가 (쉼표로, 앞 낱말 일치. 예: `make lint,npm test`) |
 | `remote_via_dispatcher` | on | off 면 dispatcher 를 거치지 않고 채널로 바로 (권한 확인·질문·급하지 않은 알림) |
+| `remote_dispatcher_danger_detail` | on | 위험 작업을 dispatcher 에 넘길 때 비밀값을 가린 전문·구조화 요약을 붙임. off 면 예전처럼 위험 이름만 |
 | `remote_grant` | on | off 면 '같은 종류 허용' 버튼을 달지 않고 남은 허용도 쓰지 않음 (지금은 승인 저장소 신뢰가 꺼져 있어 on 이어도 꺼짐) |
 | `remote_grant_min` | 30 | '같은 종류 허용' 시간 (분, 1~30) |
 

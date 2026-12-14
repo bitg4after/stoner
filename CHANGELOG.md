@@ -5,10 +5,34 @@
 Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+### Added
+
+- `stoner report receipt`: a work receipt for a period (default the last 30 days; `--from`, `--to`, `--days`; giving all three is refused), shaped like an 80 mm thermal till receipt. The numbers are counted from your local Claude Code and Codex transcripts and the stoner DB (opened read-only) without an LLM: prompts sent per agent, sessions prompted, days worked, busiest day and hour, most sessions at once (10-minute window), latest night, an activity grid in quartile levels, hour and weekday bars, median prompt length, share of short prompts, prompts starting with "no", PRs opened and merged per repository, and tickets. Your five most-used short prompts (used 5+ times) are off by default and shown only with `--short-prompts`; even then text caught by secret masking, URLs, paths, tokens, words mixing letters and digits (`hunter2!`), words with symbols (`token=abc12`, `sk_live_x`), password-like words (`pw`) and name-like text are left out. The OS username is printed only with `--show-user`. `--summarize` asks the summarizer (the configured one, or the default AI command) for a fixed JSON of focus areas, setbacks, lessons and a one-liner; prompts and titles are credential-masked before they are sent, and prompt text is never printed. Output is HTML (self-contained, no external fonts or scripts), JSON or Markdown, saved locally only. Compressed older Codex logs (`.jsonl.zst`) are read with Python's zstd module or the `zstd` command, and prompts copied in bulk by tool migrations are left out. Also available as `kind: receipt` in the MCP `report` tool (`short_prompts`, `show_user`), and as a **Work receipt** card next to the weekly report on the web Report tab: last 30 days or a custom period (up to a year), summary and short-prompt options, an **Issue receipt** button that runs in the background, and a publication history like the weekly one. (#255, by @soojinyie)
+- The weekly report on the web Report tab now has a period too: this week, last week, or pick a week (the Monday-to-Sunday week of the chosen day; future weeks and weeks more than a year ago are refused). The Report tab is split into "Now" (today, this week) on top and "Publish" below (the weekly report and work receipt cards with their histories). Both cards share one layout (period, options, publish button at the bottom); the weekly report looks like a printed document and the work receipt like thermal paper, each with its own publishing effect. Buttons read "Publish report" and "Issue receipt", results "Open report (HTML)" and "Open receipt (HTML)". (#255)
+
+### Changed
+
+- Lane tabs (stoner-running · stoner-wait · stoner-idle) are now named `<state> <one-line task> · <session8>`: the task line comes from the handoff with the `[dispatcher / …]` header and `문제:`-style labels removed, and the state shows what a waiting tab needs (`🔐 push 승인`, `❓ 답 대기`) or `▶`/`⏸`/`✓`/`✗`/`↪` (handed over). Reassigned sessions with the same task are told apart by the session ID.
+- A session whose task moved to another session (reassigned or superseded) counts as handed over: it goes to idle marked `↪`. Question-ending text or replies from a handed-over or finished session no longer count as waiting, and such tabs leave stoner-wait.
 
 ### Fixed
 
-- A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#233)
+- Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
+- The guard no longer mistakes text for a command in two cases: a heredoc inside `$(…)` whose body has an apostrophe or an unpaired quote or parenthesis (`git commit -m "$(cat <<'EOF' … isn't … EOF)"`), and the description of `stoner bug`. Commands that really run, including ones after the heredoc or in an unquoted heredoc's `$(…)`, are still checked. (#237)
+
+## [0.2.8] - 2026-12-13
+
+### Added
+
+- New setting `worker_permission_bypass_dirs` (empty by default, so nothing changes). Workers started by `stoner send --to new` or a failover relaunch whose folder is inside a listed folder start without permission prompts: Claude with `--permission-mode bypassPermissions`, Codex with `--ask-for-approval never --sandbox workspace-write` (the sandbox stays). The value takes effect only after terminal number approval, and changing it drops the approval. Absolute or `~` paths only; `/` and `$HOME` are refused. The stoner guard still runs: what would ask (stoner data and settings protection, failed or timed-out judgement) is denied, and secret reads are denied. Shown in `stoner config` and the `stoner top` settings screen. (#230)
+
+### Fixed
+
+- After listen started, every `stoner run` copy could fail with `[Errno 13]`: listen's socket threads changed the process umask at the same time and left it at 0o177, so new run folders were created 0600. Sockets are now bound without touching the umask, and a run folder left 0600 is repaired. (#273)
+- Confirmation prompts raised by the stoner guard ("Needs your confirmation …") now reach Telegram, the web view and the dispatcher like any other permission prompt, instead of leaving worker sessions stuck until failover. Work handed on by failover also counts as channel work for these notices. (#274)
+- When listen starts it now resets to 0700 any stoner data folder left at 0600 while the process umask was stuck at 0o177 (#273), such as a run folder that broke `stoner run`. (#275)
+- A new dispatcher started with the default cmux command now opens as a tab in the existing `stoner-dispatcher` workspace (the pinned one first) and creates the workspace only when there is none, instead of adding another workspace with the same name on every start or failover. A Codex dispatcher's tab is named `stoner-dispatcher-<id>`. (#277)
+- A reply to your own message is also refused, and the watchdog also warns, when the message went to a `role:` address you now hold or to a shortened session ID of yours; a dispatcher that continued in a new session gets the watchdog notice once, in that session. (#272)
 
 ### Changed
 
