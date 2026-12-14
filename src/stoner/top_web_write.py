@@ -125,8 +125,11 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     row = rows[0]
     # 아직 열린 창만: remote._answer 는 받은 state 를 그대로 조건으로 닫아서, 이미 처리된(done 등) 창에도 키를 다시 넣음.
     # 다른 호출(runask 의 queued·done 등)은 각자 state 를 거른 뒤 부르므로 _answer 가 아니라 웹 길에서 거름
-    if row["state"] not in ("sent", "forwarded", "recorded") \
-            and not (row["state"] in ("queued", "posting") and row.get("mode") == "hook"):
+    # 위험 권한은 채널에 알린 뒤 답 없이 done 으로 남음 (remote.post) → 답이 없는 동안만 웹에서 받음
+    open_danger = row["state"] == "done" and row["danger"] and row["answered_at"] is None \
+        and not row.get("mode") and row["kind"] == "permission"
+    hook_wait = row["state"] in ("queued", "posting") and row.get("mode") == "hook"  # PreToolUse hook 이 답을 기다림 (#276)
+    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
         raise Rejected(409, "conflict")
     if row["kind"] == "permission":
         if answer not in ("y", "n"):

@@ -1049,6 +1049,77 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
 
 
+class _NoticeChannel:
+    """remote.post 가 쓰는 만큼만: 버튼 글·글 보내기."""
+    name = "telegram"
+
+    def reply(self, thread_ref, text, reply_to):
+        return "m-reply"
+
+    def send_buttons(self, thread_ref, text, buttons):
+        return "m-buttons"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_answers_risky_permission_after_channel_notice(browser_api, seeded, monkeypatch):
+    """실제 흐름: hook 기록 → 채널에 버튼 없이 알림 → done(답 없음). 그 창이 열려 있는 동안 웹에 명령과 '허용' 입력 확인."""
+    from stoner import remote
+
+    conn, task_id = seeded
+    now = time.time()
+    payload = {"tool_name": "Bash", "tool_input": {"command": "cat ~/.ssh/id_rsa token=abc_credential_that_must_be_masked"}}
+    with conn:
+        token = remote.record_permission(conn, "web-sid", payload, now)
+        conn.execute("UPDATE remote_ask SET state = 'queued' WHERE token = ?", (token,))
+    remote.post(conn, _NoticeChannel(), remote._rows(conn, "token = ?", (token,))[0], "chat", now)
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    assert row["danger"] and row["state"] == "done" and row["answered_at"] is None
+
+    def task_ask():
+        status, _, raw = browser_api("/api/tasks")
+        assert b"abc_credential_that_must_be_masked" not in raw
+        return next(r for r in json.loads(raw)["rows"] if r["id"] == str(task_id)).get("ask")
+
+    def answer(value, **extra):
+        status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
+                                     payload={"token": token, "answer": value, **extra})
+        return status, json.loads(raw)
+
+    ask = task_ask()
+    assert ask["token"] == token and ask["danger"] == row["danger"] and ask["summary"].startswith("cat ~/.ssh/id_rsa")
+    picked = []
+
+    def fake_answer(conn, row, choice, now, **_):
+        picked.append(choice)
+        conn.execute("UPDATE remote_ask SET answered_at = ?, answer = ? WHERE token = ?", (now, choice, row["token"]))
+        return "✅ 허용함", None
+
+    monkeypatch.setattr(remote, "_answer", fake_answer)
+    assert answer("y") == (400, {"error": "confirmDanger"}) and picked == []
+    assert answer("y", confirm="허용")[0] == 200 and picked == ["y"]
+    # 답한 뒤엔 다시 받지 않고 화면에서도 빠짐
+    assert answer("n")[0] == 409 and (task_ask() or {}).get("token") != token
+    # 버튼 시간이 지난 위험 알림은 보이지 않음
+    with conn:
+        conn.execute("UPDATE remote_ask SET answered_at = NULL, created_at = ? WHERE token = ?",
+                     (now - remote.ttl(conn) - 1, token))
+    assert (task_ask() or {}).get("token") != token
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_ask_names_the_tokens_it_replaced(browser_api, seeded):
+    conn, task_id = seeded
+    first = time.time() - 700
+    with conn:
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('old1', 'web-sid', 'permission', 'Bash', 'ls', 'reissued', ?)", (first,))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at, origin_at) "
+                     "VALUES ('new1', 'web-sid', 'permission', 'Bash', 'ls', 'sent', ?, ?)", (first + 600, first))
+    rows = json.loads(browser_api("/api/tasks")[2])["rows"]
+    ask = next(r for r in rows if r["id"] == str(task_id))["ask"]
+    assert ask["token"] == "new1" and ask["reissued"] == {"since": first, "tokens": ["old1"]}
+
+
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_web_task_message_goes_to_owner_as_reply(browser_api, seeded):
     conn, task_id = seeded
