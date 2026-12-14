@@ -336,7 +336,10 @@ REDACTED = "/run ••••••"
 BUTTON = "rb"                       # 승인 대화 버튼 데이터 'rb:<r|a>:<요청 ID·token>:<1회용 nonce>:<y|Y|n>' (64바이트 안)
 BUTTONS_KEY = "run_buttons"            # 받은 글 기록(inbound.text)에 코드 대신 남기는 글
 _ODD = re.compile(r"[^\x20-\x7e]")  # 아스키 글자 밖 (보이지 않는 문자 검사 후보)
-_HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cs")  # 제어·서식(방향 바꿈·폭 없는 문자)·줄 구분·사용자 영역 문자
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn")  # 제어·서식(방향 바꿈·폭 없는 문자)·줄 구분·사용자 영역·미할당 문자
+# 범주로는 글자·결합 문자지만 화면에 안 보이거나 빈칸처럼 보이는 것 (채움 문자·이체 선택자·점자 빈칸·띄어쓰기 변형)
+_BLANKISH = re.compile("[\u00a0\u034f\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f\u2000-\u200a\u202f\u205f"
+                       "\u2800\u3000\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
 # 출력 끝부분에서 가리는 흔한 비밀값 모양 (전부는 못 가림 → 규격: 출력은 가려지지 않는다고 볼 것)
 SECRET = "[비밀값 가림]"
 _SECRETS = [
@@ -513,10 +516,12 @@ def _new_file(folder: Path, name: str) -> tuple[int, Path]:
 
 def hidden_char(text: str, allow: str = "") -> tuple[int, str] | None:
     """보이지 않거나 화면 표시를 바꾸는 첫 문자 (위치, 문자): 제어 문자(ESC·CR·백스페이스 등), 방향 바꿈·폭 없는 문자,
-    줄·문단 구분 문자. 없으면 None. allow: 봐줄 문자 (내용의 줄바꿈·탭)."""
+    줄·문단 구분 문자, 미할당·사용자 영역 문자, 빈칸처럼 보이는 채움·이체 선택자·띄어쓰기 변형. 없으면 None.
+    allow: 봐줄 문자 (내용의 줄바꿈·탭). 이 파이썬의 유니코드 표에 없는 새 글자(최신 이모지 등)는 Cn 이라 걸리고,
+    NBSP(U+00A0) 같은 띄어쓰기 변형도 걸림 — 붙여 넣은 명령에 섞이면 원격 허용·전문 표시가 거부됨 (의도된 동작)."""
     for m in _ODD.finditer(text):
         c = m.group(0)
-        if c not in allow and unicodedata.category(c) in _HIDDEN:
+        if c not in allow and (unicodedata.category(c) in _HIDDEN or _BLANKISH.match(c)):
             return m.start(), c
     return None
 

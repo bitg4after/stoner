@@ -98,7 +98,8 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
 
 def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
     """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
-    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김."""
+    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김.
+    (쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있어 위험 확인을 웹 한 번으로 넘기지 않음)"""
     task = tasks.get(conn, ref)
     return _answer_ask(conn, task.owner if task else None, ref, payload, now)
 
@@ -127,14 +128,15 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     # 위험 권한은 채널에 알린 뒤 답 없이 done 으로 남음 (remote.post) → 답이 없는 동안만 웹에서 받음
     open_danger = row["state"] == "done" and row["danger"] and row["answered_at"] is None \
         and not row.get("mode") and row["kind"] == "permission"
-    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger:
+    hook_wait = row["state"] in ("queued", "posting") and row.get("mode") == "hook"  # PreToolUse hook 이 답을 기다림 (#276)
+    if row["state"] not in ("sent", "forwarded", "recorded") and not open_danger and not hook_wait:
         raise Rejected(409, "conflict")
     if row["kind"] == "permission":
         if answer not in ("y", "n"):
             raise ValueError
         if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
             raise Rejected(400, "confirmDanger")
-        result = remote._answer(conn, row, answer, now)[0]
+        result = remote._answer(conn, row, answer, now, source="web")[0]
         what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
         conn.execute(
             "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
@@ -148,7 +150,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
         options = json.loads(row["options"]) if row["options"] else []
         if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
             raise ValueError
-        result = remote._answer(conn, row, answer, now)[0]
+        result = remote._answer(conn, row, answer, now, source="web")[0]
     else:
         result = remote._type_answer(conn, row, answer, now)
     return {"id": str(ref), "result": incident.scrub_credentials(result)}
@@ -208,7 +210,7 @@ def _settings_json(conn, payload: dict) -> dict:
     if not isinstance(values, dict) or not isinstance(versions, dict) or values.keys() != versions.keys() or len(values) > 200:
         raise ValueError
     for key, value in values.items():
-        if key not in top_config.SETTINGS or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
+        if not top_config.editable(key) or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
             raise Rejected(400, "readOnlySetting", key[:80])
         if not isinstance(value, str) or not top_config.valid(key, value):
             raise Rejected(400, "invalidSetting", key)
@@ -229,7 +231,7 @@ def _setting(conn, payload: dict) -> dict:
     key, value = payload["key"], payload["value"]
     if not isinstance(key, str) or not isinstance(value, str):
         raise ValueError
-    if key in top_config.SETTINGS and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
+    if top_config.editable(key) and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
         if not top_config.valid(key, value):
             raise ValueError
         raw, _ = top_config.current(conn, key)
@@ -249,9 +251,47 @@ def _setting(conn, payload: dict) -> dict:
     return {"id": "language" if key == "lang" else "palette"}
 
 
+def _screen_keys(sid: str, payload: dict) -> dict:
+    """웹 탭 화면에서 누른 키 (tabscreen). 화면 읽기·키 입력(외부 명령, 몇 초)은 DB 쓰기 잠금 밖에서 하고,
+    기록(event_log)·알림만 짧은 트랜잭션으로 남김.
+    쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
+    dispatcher·보호 중인 세션 탭에는 넣지 않음."""
+    from stoner import answered, guard, tabscreen
+    if set(payload) != {"hash", "key"} or not all(isinstance(payload[key], str) for key in payload):
+        raise ValueError
+    key = payload["key"]
+    if not re.fullmatch(r"[0-9a-f]{64}", payload["hash"]) or not tabscreen.valid_key(key):
+        raise ValueError
+    db = store.db_path().absolute()
+    store.refuse_real_db_in_tests(db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn:
+        if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+            raise Rejected(503, "schema")
+        if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
+            raise Rejected(404, "missingRow")
+        ids = (sid, store.resolve_session(conn, sid))
+        if guard.is_dispatcher(conn, *ids) or any(guard.guarded(conn, i) for i in ids):
+            raise Rejected(403, "protectedSession")
+        result = tabscreen.press(conn, sid, payload["hash"], key)
+        if not result["sent"]:
+            return result
+        now = time.time()
+        label = key
+        with conn:
+            conn.execute(
+                "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
+                "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
+                (now, f"웹 탭 화면에서 키: {label}", json.dumps({"session": sid, "key": label}, ensure_ascii=False)))
+            answered.announce(conn, sid, "screen", label, result["result"], now)
+    return result
+
+
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
+    keys = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/keys", path)
+    if keys:
+        return _screen_keys(keys.group(1), payload)
     session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/answer", path)
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match and not session:

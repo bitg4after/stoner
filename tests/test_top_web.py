@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -593,10 +593,10 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     started, release = threading.Event(), threading.Event()
     build = top_web_report._build
 
-    def blocked_build(summarize):
+    def blocked_build(summarize, day=None):
         started.set()
         assert release.wait(3)
-        return build(summarize)
+        return build(summarize, day)
 
     monkeypatch.setattr(top_web_report, "_build", blocked_build)
     path = "/api/report/weekly"
@@ -649,12 +649,125 @@ def test_weekly_html_publishes_in_background_and_survives_a_restart(browser_api,
     assert b'event.source === frame.contentWindow && event.data === "stoner:home"' in viewer
 
 
+def _write_transcript(home: Path, rows):
+    path = home / ".claude/projects/-w/receipt.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({
+        "sessionId": "rc", "type": "user", "cwd": "/w", "message": {"content": text},
+        "timestamp": datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }, ensure_ascii=False, separators=(",", ":")) + "\n" for text, ts in rows))
+
+
+@pytest.mark.parametrize("browser_api", [False, True], indirect=True, ids=["default", "write"])
+def test_receipt_card_publishes_in_background_and_keeps_history(browser_api, seeded):
+    from stoner import top_web_report
+
+    now = time.time()
+    _write_transcript(Path(os.environ["HOME"]), [("응", now - 3600 - i * 7) for i in range(6)]
+                      + [("PRIVATE_PROMPT_TEXT 길게 쓴 지시", now - 7200), ("hunter2!", now - 7300)]
+                      + [("hunter2!", now - 7400 - i * 7) for i in range(6)])
+    path = "/api/report/receipt"
+
+    def post(payload, **kwargs):
+        status, _, body = browser_api(path + "/publish", method="POST", payload=payload, **kwargs)
+        return status, json.loads(body)
+
+    def wait():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            summary = json.loads(browser_api(path)[2])
+            if summary["job"]["state"] != "generating":
+                return summary
+            time.sleep(0.02)
+        raise AssertionError(summary)
+
+    recent = {"summarize": False, "shortPrompts": False}
+    assert post(recent, same_origin=True, token=False)[0] == 401
+    assert post(recent, Origin="https://example.invalid")[0] == 403
+    assert post(recent, same_origin=True, Host="example.invalid")[0] == 403
+    for bad in ({"summarize": False}, {**recent, "extra": 1}, {**recent, "summarize": "yes"},
+                {**recent, "from": "2026-11-01"}, {**recent, "from": "11/01/2026", "to": "2026-11-02"}):
+        assert post(bad, same_origin=True) == (400, {"error": "invalid"}), bad
+    assert post({**recent, "from": "2026-11-05", "to": "2026-11-01"}, same_origin=True) == (400, {"error": "receiptPeriod"})
+    assert post({**recent, "from": "2025-01-01", "to": "2026-11-01"}, same_origin=True) == (400, {"error": "receiptPeriod"})
+    assert json.loads(browser_api(path)[2]) == {"job": None, "reports": []}
+
+    assert post(recent, same_origin=True) == (200, {"state": "generating"})
+    summary = wait()
+    assert summary["job"]["state"] == "published", summary
+    first = summary["reports"][0]
+    assert first["id"] == summary["job"]["id"] and first["end"] == datetime.now().date().isoformat()
+    doc = path + f"/{first['id']}.html"
+    assert browser_api(doc, token=False)[0] == 401
+    code, headers, body = browser_api(doc)
+    assert code == 200 and headers["Content-Type"].startswith("text/plain")
+    assert b"<!doctype html>" in body and b"<script" not in body and b"Content-Security-Policy" in body
+    # 기본은 프롬프트 원문·OS 사용자명 없음
+    assert b"PRIVATE_PROMPT_TEXT" not in body and b">\xec\x9d\x91<" not in body and b"hunter2" not in body
+    assert "손님".encode() not in body and b"Customer" not in body
+
+    assert post({"summarize": False, "shortPrompts": True}, same_origin=True)[0] == 200
+    summary = wait()
+    shown = browser_api(path + f"/{summary['job']['id']}.html")[2]
+    assert ">응<".encode() in shown and b"hunter2" not in shown and b"PRIVATE_PROMPT_TEXT" not in shown
+    assert len(summary["reports"]) == 2
+
+    custom = {**recent, "from": "2026-11-01", "to": "2026-11-10"}
+    assert post(custom, same_origin=True)[0] == 200
+    summary = wait()
+    assert summary["job"]["state"] == "published"
+    assert {"start": "2026-11-01", "end": "2026-11-10"}.items() <= summary["reports"][-1].items()
+    reopened = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
+    assert reopened.status() is None and reopened.history() == summary["reports"]
+    code, headers, _ = browser_api(f"/reports/{first['id']}", token=False)
+    assert code == 200 and "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    _, _, viewer = browser_api("/weekly-viewer.js")
+    assert b'id.startsWith("receipt-")' in viewer
+    # 주간 리포트 이력과 섞이지 않음
+    assert json.loads(browser_api("/api/report/weekly")[2])["reports"] == []
+
+
+def test_receipt_card_summary_needs_an_approved_command(seeded, monkeypatch):
+    from stoner import top_web_report
+
+    conn, _ = seeded
+    monkeypatch.delenv("STONER_SUMMARIZER", raising=False)
+    store.init_approvals(conn)
+    with conn:
+        store.set_setting(conn, "summarizer", "fake-summary")
+    with pytest.raises(top_web_report.Rejected) as exc:
+        top_web_report._build_receipt(None, None, True, False)
+    assert exc.value.code == "reportSummaryUnapproved"
+
+
 def test_default_web_with_report_publishing_still_rejects_database_writes(browser_api, seeded):
     _, task_id = seeded
     for path in (f"/api/tasks/{task_id}/state", f"/api/tasks/{task_id}", "/api/memos", "/api/messages", "/api/settings"):
         status, _, raw = browser_api(path, method="POST", payload={}, same_origin=True)
         assert status == 405
         assert json.loads(raw) == {"error": "readonly"}
+
+
+def test_weekly_report_picks_the_week_of_a_chosen_day(seeded, tmp_path):
+    from datetime import date, timedelta
+
+    from stoner import top_web_report
+
+    reports = top_web_report.WeeklyReport(tmp_path)
+    today = date.today()
+    last = today - timedelta(days=7)
+    assert reports._options({"summarize": False}) == (False, None)
+    assert reports._options({"summarize": False, "week": last.isoformat()}) == (False, last)
+    for far in (today + timedelta(days=1), today - timedelta(days=400)):
+        with pytest.raises(top_web_report.Rejected) as exc:
+            reports._options({"summarize": False, "week": far.isoformat()})
+        assert exc.value.code == "weeklyPeriod"
+    for bad in ({"summarize": False, "week": "2026/12/01"}, {"summarize": False, "week": 1},
+                {"summarize": False, "extra": 1}):
+        with pytest.raises(ValueError):
+            reports._options(bad)
+    week, document, _ = reports._build(False, last)
+    assert week == (last - timedelta(days=last.weekday())).isoformat() and "<!doctype html>" in document
 
 
 def test_weekly_report_summary_uses_an_approved_command(seeded, monkeypatch):
@@ -818,14 +931,17 @@ def test_web_stoner_config_settings(browser_api, seeded):
     assert post("lane_move_max", "many", lane["version"]) == 400
     assert post("lane_move_max", "12", lane["version"]) == 200
     assert store.get_setting(conn, "lane_move_max", "") == "12"
-    assert "edit" not in current["dispatcher_command"] and "edit" not in current["remote_away_policy"]
-    assert "stoner config set remote_away_policy" in current["remote_away_policy"]["cells"][2]
+    # 셸 명령·승인 키·비밀값은 읽기만. 일반 설정은 쓰기 모드 웹에서 고침 (웹 = 터미널을 잡은 사용자, #027bc299)
+    assert "edit" not in current["dispatcher_command"] and "edit" not in current["worker_engine"]
     assert "🔒 A shell command" in current["dispatcher_command"]["cells"][2]  # 못 바꾸는 이유를 그 자리에
+    away = current["remote_away_policy"]["edit"]
     root = current["root"]["edit"]
     assert post("root", "relative/path", root["version"]) == 400 and post("root", "/no/such/dir", root["version"]) == 400
     assert post("root", "/tmp", root["version"]) == 200 and store.get_setting(conn, "root", "") == "/tmp"
-    assert post("remote_away_policy", "legacy", version) == 400
+    assert post("remote_away_policy", "legacy", away["version"]) == 200
+    assert store.get_setting(conn, "remote_away_policy", "") == "legacy"
     assert post("dispatcher_command", "sh -c x", version) == 400
+    assert post("slack_webhook", "https://hooks.example/x", version) == 400
 
 
 def test_web_docs_view_groups_and_renders(browser_api, seeded, tmp_path, monkeypatch):
@@ -891,13 +1007,13 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
         return status, json.loads(raw)
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     # 권한: 웹에서 y·n. 답은 event_log 에 남음 (비밀값 가림)
     assert answer("perm1", "maybe")[0] == 400
     assert answer("perm1", "y") == (200, {"id": str(task_id), "result": "✅ 허용함"}) and picked == [("perm1", "y")]
     logged = conn.execute("SELECT summary, source FROM event_log WHERE kind = 'web_approval'").fetchone()
     assert logged[1] == "web" and "허용" in logged[0] and "abc_credential_that_must_be_masked" not in logged[0]
-    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야
+    # 위험 확인: 웹엔 명령 원문(비밀값 가림), 허용은 '허용' 입력이 있어야 (쓰기 웹 토큰은 작업 세션도 읽을 수 있음)
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'perm1'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, danger, command, state, created_at) "
@@ -906,17 +1022,25 @@ def test_web_needs_you_shows_the_ask_and_answers_choices(browser_api, seeded, mo
     ask = task_row()["ask"]
     assert ask["danger"] == "secret_read" and ask["summary"].startswith("cat ~/.ssh/id_rsa")
     assert answer("risk1", "y") == (400, {"error": "confirmDanger"}) and len(picked) == 1
+    assert answer("risk1", "y", confirm="아무거나") == (400, {"error": "confirmDanger"}) and len(picked) == 1
     assert answer("risk1", "y", confirm="허용")[0] == 200 and picked[-1] == ("risk1", "y")
     assert answer("risk1", "n")[0] == 200  # 거부는 확인 없이
+    # 위험 작업의 보기 답은 웹에서 받지 않음
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'risk1'")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, danger, state, created_at) "
+                     "VALUES ('riskc', 'web-sid', 'choice', '어느 쪽?', '[\"A\"]', 'secret_read', 'sent', ?)", (now - 20,))
+    assert answer("riskc", "1") == (403, {"error": "permissionAtTerminal"})
+    with conn:
+        conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'riskc'")
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, summary, options, state, created_at) "
                      "VALUES ('choice1', 'web-sid', 'choice', '어느 쪽?', '[\"A\", \"B\"]', 'sent', ?)", (now,))
     ask = task_row()["ask"]
-    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1"}
+    assert ask == {"kind": "choice", "tool": "", "summary": "어느 쪽?", "options": ["A", "B"], "token": "choice1",
+                   "screen": "/api/sessions/web-sid/screen", "keys": "/api/sessions/web-sid/keys"}
     assert "어느 쪽?" in task_row()["reason"]
     picked.clear()
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 보냄: B", None))
     assert answer("choice1", "3")[0] == 400 and answer("other", "1")[0] == 404
     assert answer("choice1", "2") == (200, {"id": str(task_id), "result": "✅ 보냄: B"}) and picked == [("choice1", "2")]
 
@@ -1048,9 +1172,17 @@ def test_web_settings_json_saves_all_or_nothing(browser_api, seeded):
     assert (store.get_setting(conn, "lane_move_max", ""), store.get_setting(conn, "wait_workspace", "")) == ("3", "w")
 
 
+def _no_agent_markers(monkeypatch):
+    from stoner import guard_exception
+    for name in guard_exception.agent_markers():
+        monkeypatch.delenv(name)
+
+
 def test_web_background_launch_reuse_and_stop(monkeypatch, capsys):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlsplit
+
+    _no_agent_markers(monkeypatch)
 
     opened = []
 
@@ -1272,7 +1404,7 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
     assert row["ask"]["token"] == "rec1" and row["ask"]["summary"].startswith("git push") and "note" not in row["ask"]
     assert "git push" in row["reason"]
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
                                  payload={"token": "rec1", "answer": "y"})
     assert status == 200 and picked == [("rec1", "y")]
@@ -1291,14 +1423,16 @@ def test_web_needs_you_shows_tab_prompts_that_were_not_sent(browser_api, seeded,
         conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, options, state, created_at) "
                      "VALUES ('rec2', 'tab-sid', 'choice', 'AskUserQuestion', '어느 쪽?', '[\"A\", \"B\"]', 'recorded', ?)", (now - 5,))
     ask = task_row()["ask"]
-    assert ask == {"kind": "choice", "tool": "AskUserQuestion", "summary": "어느 쪽?", "options": ["A", "B"], "note": "tab"}
+    assert ask == {"kind": "choice", "tool": "AskUserQuestion", "summary": "어느 쪽?", "options": ["A", "B"], "note": "tab",
+                   "screen": "/api/sessions/tab-sid/screen", "keys": "/api/sessions/tab-sid/keys"}
 
     # 기록이 없으면 (원격 해소 꺼짐 등) 무엇인지 몰라도 어디서 답하는지
     with conn:
         conn.execute("UPDATE remote_ask SET state = 'done' WHERE token = 'rec2'")
         conn.execute("UPDATE session_wait SET reason = 'permission' WHERE session_id = 'tab-sid'")
     row = task_row()
-    assert row["ask"] == {"kind": "permission", "tool": "", "summary": "", "options": [], "note": "tab"}
+    assert row["ask"] == {"kind": "permission", "tool": "", "summary": "", "options": [], "note": "tab",
+                          "screen": "/api/sessions/tab-sid/screen", "keys": "/api/sessions/tab-sid/keys"}
     assert "Answer in the tab" in row["reason"]
 
 
@@ -1369,7 +1503,7 @@ def test_web_needs_you_lists_prompts_of_sessions_without_tasks(browser_api, seed
     assert any(row["id"] == "lone-sid" and row["cells"][4].startswith("No task") for row in sessions)
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append((row["token"], choice)) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append((row["token"], choice)) or "✅ 허용함", None))
     status, _, raw = browser_api("/api/sessions/lone-sid/answer", method="POST", same_origin=True,
                                  payload={"token": "lone1", "answer": "y"})
     if "token" not in lone["ask"]:  # 보기 전용 화면: 답할 token 을 주지 않고 쓰기도 막음
@@ -1416,7 +1550,7 @@ def test_web_tab_prompt_token_only_when_the_screen_check_can_tell_it_apart(brows
     assert ask()["token"] == "bash2" and "note" not in ask()
 
     picked = []
-    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now: (picked.append(row["token"]) or "✅ 허용함", None))
+    monkeypatch.setattr(remote, "_answer", lambda conn, row, choice, now, **_: (picked.append(row["token"]) or "✅ 허용함", None))
 
     def answer(token):
         status, _, raw = browser_api(f"/api/tasks/{task_id}/answer", method="POST", same_origin=True,
@@ -1427,3 +1561,120 @@ def test_web_tab_prompt_token_only_when_the_screen_check_can_tell_it_apart(brows
         assert answer(token) == (409, {"error": "conflict"})
     assert picked == []
     assert answer("bash2")[0] == 200 and picked == ["bash2"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browser_api, seeded, monkeypatch):
+    """기록 없는 창도 웹에서: 탭 화면을 그대로(비밀값 가림) 보여 주고, 키는 넣기 직전 화면 해시가 같을 때만."""
+    from stoner import adapters, remote, tabscreen
+
+    conn, _ = seeded
+    term = adapters.Term("cmux", "surface:9")
+    screen = ["Do you want to proceed?\n❯ 1. Yes\n  2. No   \n  token=abc_credential_that_must_be_masked\n"]
+    sent = []
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: term if sid == "web-sid" else None)
+    monkeypatch.setattr(remote, "_screen", lambda t, lines=40: screen[0])
+    monkeypatch.setattr(remote, "_cmux", lambda *args: sent.append(args) or True)
+
+    status, _, raw = browser_api("/api/sessions/web-sid/screen")
+    view = json.loads(raw)
+    assert status == 200 and "1. Yes" in view["screen"] and view["terminal"] == "cmux"
+    assert b"abc_credential_that_must_be_masked" not in raw
+    assert view["hash"] == tabscreen.fingerprint(screen[0]) == tabscreen.fingerprint(screen[0].replace("No   ", "No"))
+    assert browser_api("/api/sessions/nobody/screen")[0] == 404
+
+    def press(**payload):
+        status, _, raw = browser_api("/api/sessions/web-sid/keys", method="POST", same_origin=True, payload=payload)
+        return status, json.loads(raw)
+
+    # 넣기 직전 화면이 바뀌었으면 넣지 않고 새 화면을 돌려줌
+    old = view["hash"]
+    screen[0] = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No\n"
+    status, result = press(hash=old, key="1")
+    assert status == 200 and result["sent"] is False and result["error"] == "screenChanged" and sent == []
+    assert result["hash"] == tabscreen.fingerprint(screen[0]) and "don't ask again" in result["screen"]
+    # 같은 화면이면 넣음: 글자 키는 send --force, 특수 키는 send-key --force
+    assert press(hash=result["hash"], key="1")[1]["sent"] is True
+    assert press(hash=result["hash"], key="down")[1]["sent"] is True
+    assert press(hash=result["hash"], key="enter")[1]["sent"] is True
+    assert sent == [("send", "--force", "--surface", "surface:9", "1"),
+                    ("send-key", "--force", "--surface", "surface:9", "down"),
+                    ("send-key", "--force", "--surface", "surface:9", "enter")]
+    # 확인창 답 키만: 자유 글·Esc·Tab·모르는 키·모양이 틀린 해시는 거절
+    for bad in ({"key": "text", "text": "rm -rf ~"}, {"key": "esc"}, {"key": "tab"}, {"key": "ctrl+c"},
+                {"key": "1", "text": "x"}, {"key": "yes"}, {"key": "0"}):
+        assert press(hash=result["hash"], **bad)[0] == 400, bad
+    assert press(hash="xyz", key="1")[0] == 400
+    assert len(sent) == 3
+    # 기록·알림: 그 세션에 결과 event
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = 'web_screen_key'").fetchone()[0] == 3
+    notices = conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'web-sid' "
+                           "AND kind = 'event'").fetchall()
+    assert len(notices) == 3 and "web tab screen" in notices[0][0]
+    # dispatcher·보호 중인 세션 탭에는 넣지 않음
+    with conn:
+        conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('web-sid', 'someone', ?)", (time.time(),))
+    assert press(hash=result["hash"], key="1") == (403, {"error": "protectedSession"})
+    with conn:
+        conn.execute("DELETE FROM session_guard")
+        conn.execute("INSERT INTO session_role (role, session_id, assigned_at) VALUES ('dispatcher', 'web-sid', ?)",
+                     (time.time(),))
+    assert press(hash=result["hash"], key="1") == (403, {"error": "protectedSession"})
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("browser_api", [False], indirect=True)
+def test_web_tab_screen_needs_write_mode(browser_api, seeded):
+    assert browser_api("/api/sessions/web-sid/screen")[0] == 405
+
+
+def test_answer_result_is_announced_to_the_session_and_dispatcher(monkeypatch):
+    """remote._answer 가 창을 닫는 결과(허용·만료·화면에 없음 등)마다 그 세션과 dispatcher 에 event."""
+    from stoner import adapters, remote
+
+    conn = store.connect()
+    now = time.time()
+    with conn:
+        for sid in ("worker", "disp"):
+            conn.execute("INSERT INTO agent_session(session_id, agent, pid, started_at, last_seen_at, title) "
+                         "VALUES (?, 'claude', ?, ?, ?, ?)", (sid, os.getpid(), now, now, sid))
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('a1', 'worker', 'permission', 'Bash', 'make test', 'sent', ?)", (now,))
+    monkeypatch.setattr(remote, "live_dispatcher", lambda conn, live=None: "disp")
+    monkeypatch.setattr(remote, "_moved_on", lambda conn, row: False)
+    monkeypatch.setattr(remote, "_surface", lambda conn, sid, ask=None: adapters.Term("cmux", "s:1"))
+    monkeypatch.setattr(remote, "_screen", lambda term, lines=40: "Do you want to proceed?\n make test\n❯ 1. Yes")
+    monkeypatch.setattr(remote, "press", lambda term, kind, choice: True)
+    with conn:
+        row = remote._rows(conn, "token = 'a1'")[0]
+        assert remote._answer(conn, row, "y", now, source="web")[0] == remote.t("✅ 허용함")
+    got = conn.execute("SELECT to_value, body FROM message WHERE sender = 'stoner' AND kind = 'event' "
+                       "ORDER BY to_value").fetchall()
+    assert [to for to, _ in got] == ["disp", "worker"]
+    assert all("make test" in body and "→" in body for _, body in got)
+    # dispatcher 가 답한 것은 dispatcher 에게 되돌려 알리지 않음
+    with conn:
+        conn.execute("DELETE FROM message")
+        conn.execute("INSERT INTO remote_ask (token, session_id, kind, tool_name, summary, state, created_at) "
+                     "VALUES ('a2', 'worker', 'permission', 'Bash', 'make lint', 'sent', ?)", (now - 10_000,))
+        row = remote._rows(conn, "token = 'a2'")[0]
+        remote._answer(conn, row, "n", now, source="dispatcher")  # 만료로 닫혀도 결과를 알림
+    assert [r[0] for r in conn.execute("SELECT to_value FROM message WHERE sender = 'stoner'")] == ["worker"]
+    conn.close()
+
+
+def test_write_mode_web_refuses_agent_sessions(monkeypatch):
+    """쓰기 모드 웹 주소(토큰)는 확인창에 답할 수 있으니 에이전트 세션 셸에서는 내주지 않음 (보기 전용은 됨)."""
+    started = []
+    monkeypatch.setattr(top_web, "open_browser", lambda url: True)
+    from stoner import top_web_daemon
+    monkeypatch.setattr(top_web_daemon, "start", lambda root, interval, writable: started.append(writable) or ("u", False))
+    _no_agent_markers(monkeypatch)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    with pytest.raises(SystemExit, match="CLAUDECODE"):
+        top_web.run(None, 5, writable=True)
+    assert started == []
+    top_web.run(None, 5, writable=False)
+    monkeypatch.delenv("CLAUDECODE")
+    top_web.run(None, 5, writable=True)
+    assert started == [False, True]

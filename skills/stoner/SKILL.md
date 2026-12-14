@@ -34,7 +34,7 @@ stoner 는 티켓·worktree·에이전트 세션·PR 상태를 로컬 SQLite 에
 두 관점이 있음. 기본은 "어떤 일을 했고 하고 있는가"(work), 상태·변화는 `--view status`.
 
 **report 는 stoner 가 만든 결과를 그대로 씀.** 직접 문서를 새로 쓰거나 HTML 을 다시 꾸미지 말 것 (에이전트마다 모양이 달라짐).
-MCP 가 있으면 `report` 도구(kind·prev·summarize·open)를, 없으면 아래 CLI 를 씀. 보여 줄 때는 만들어진 HTML 파일을 열거나(`--open`) 그 파일을 그대로 게시함.
+MCP 가 있으면 `report` 도구(kind·prev·summarize·open, receipt 는 from·to·days)를, 없으면 아래 CLI 를 씀. 보여 줄 때는 만들어진 HTML 파일을 열거나(`--open`) 그 파일을 그대로 게시함.
 HTML 색은 만들 때마다 팔레트 하나를 무작위로 고름 (맨 아래에 이름 표시, 고정은 `stoner config set report_palette <이름>`).
 Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보낸다면 `stoner report weekly --summarize --format slack` 결과를 그대로 보냄 (짧은 고정 판: 요약 · 완료 · 진행 중 · 해야 할 일).
 
@@ -47,6 +47,7 @@ Slack 으로 보낼 때는 `--slack`(webhook) 을 쓰거나, Slack 도구로 보
 | 파일로 | `--format md|html|json --out <경로>` (`{date}`·`{kind}` 치환) |
 | 브라우저로 보기 | `--open` (HTML 로 저장 후 기본 브라우저로 엶. 어느 에이전트에서든 같은 방식) |
 | Slack 으로 | `--slack` (webhook 은 `stoner config set slack_webhook <URL>`, 사용자가 직접 설정) |
+| 작업 영수증 (한 달 돌아보기) | `stoner report receipt [--from YYYY-MM-DD] [--to YYYY-MM-DD | --days N] [--summarize] [--open]` — 기본 최근 30일. 프롬프트·세션·일한 날·잔디밭·시간대·요일·PR·티켓 숫자는 결정적으로 셈, `--summarize` 면 집중한 일·어려웠던 일·배운 것. 프롬프트 원문은 짧은 프롬프트 5개 외엔 안 나옴. MCP 는 `report` 도구 kind `receipt` (from·to·days) |
 | 자동 생성 | `stoner install-schedule --report daily|weekly --at 09:00 [--summarize] [--slack]` — 사용자가 요청한 경우에만, 사용자가 직접 실행하도록 안내 |
 
 - report 는 DB 와 로컬 git 만 읽으므로 최신 PR·Jira 상태가 필요하면 먼저 `stoner sync`
