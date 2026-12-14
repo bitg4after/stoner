@@ -26,7 +26,7 @@ def test_start_run_and_end_stay_inside_practice(home, capsys, tmp_path, monkeypa
     capsys.readouterr()
     assert practice.main(["clean", "--apply"]) == 0  # 끝난 일(ACME-106)만 실제로 정리됨
     assert not (base / "code" / "shop-api-ACME-106").exists() and (base / "code" / "shop-api-ACME-101").exists()
-    assert practice.main(["memo", "연습 메모"]) == 0
+    assert practice.main(["memo", "--title", "연습 메모"]) == 0
     assert not real_db.exists() or "연습 메모" not in real_db.read_bytes().decode(errors="ignore")
     assert practice.main(["end"]) == 0 and not base.exists()
 

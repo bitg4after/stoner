@@ -709,6 +709,24 @@ document.querySelectorAll('.views button').forEach(x => x.addEventListener('clic
 document.querySelectorAll('.days button').forEach(x => x.addEventListener('click', () => {
   period = period === x.dataset.period ? 'all' : x.dataset.period; show();
 }));
+// 'stoner' 글자: stoner top 웹에서 연 리포트면 누를 때 대시보드로. 웹 주소·토큰은 바깥 창(뷰어)만 알고
+// 리포트에는 넣지 않음 (파일 리포트는 채널 첨부로 밖에 나감). 파일로 연 리포트는 여는 방법만 알려 줌
+(() => {
+  const word = document.querySelector('.brand .word');
+  if (!word) return;
+  const ko = document.documentElement.lang === 'ko';
+  if (window.parent === window) {
+    word.title = ko ? 'stoner top --web 으로 대시보드 열기' : 'Open the dashboard with stoner top --web';
+    return;
+  }
+  const home = () => window.parent.postMessage('stoner:home', '*');
+  word.title = ko ? 'stoner top 으로' : 'Back to stoner top';
+  word.setAttribute('role', 'link');
+  word.tabIndex = 0;
+  word.style.cursor = 'pointer';
+  word.addEventListener('click', home);
+  word.addEventListener('keydown', ev => { if (ev.key === 'Enter') home(); });
+})();
 """
 
 DAYS_KO = "월화수목금토일"

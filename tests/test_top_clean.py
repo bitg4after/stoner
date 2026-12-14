@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -157,6 +158,36 @@ def test_web_routes_need_write_mode_token_and_confirm(judged, monkeypatch):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+
+def test_apply_saves_progress_per_item_for_the_web_chip(monkeypatch):
+    seen = []
+
+    def fake_apply(root, ids, items, idle_days=14, results=None):
+        for item in ids:
+            results.append({"id": item, "ok": item != "wt:/r/b", "message": "x"})
+            seen.append(len(top_clean.load()["results"]))
+        return results
+
+    monkeypatch.setattr(top_clean, "apply_selected", fake_apply)
+    top_clean.save({"state": "applying", "pid": 123, "applied_at": 5, "selected": ["wt:/r/a", "wt:/r/b"], "items": []})
+    top_clean.main(["apply", "/r", "14"])
+    state = top_clean.load()
+    assert seen == [1, 2] and state["state"] == "done" and len(state["results"]) == 2
+    assert top_clean.web_state()["applied_at"] == 5
+
+
+def test_rejudge_keeps_previous_results_until_done(judged, monkeypatch):
+    monkeypatch.setattr(top_clean, "_spawn", lambda *a: 123)
+    monkeypatch.setattr(top_clean, "_alive", lambda pid: True)
+    top_clean.save({"state": "done", "finished_at": 7, "items": top_clean.preview("/r"), "selected": []})
+    top_clean.start("/r")
+    web = top_clean.web_state()
+    assert web["state"] == "running" and web["items"] == [] and web["previous_finished_at"] == 7
+    assert web["previous_items"] and all("info" not in i for i in web["previous_items"])
+    assert any("이전 판정 결과" in str(line) for line in top_clean.tui_lines(time.time()))
+    top_clean.main(["preview", "/r", "14"])
+    assert "previous" not in top_clean.load() and top_clean.web_state()["previous_items"] == []
 
 
 def test_dead_worker_shows_as_failed():

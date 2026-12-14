@@ -583,3 +583,38 @@ def test_literal_command_suffix_matches_direct_policy(provenance, name, args):
     expanded = gp.evaluate(variable, "/repo", provenance)
     expected = gp.evaluate(direct, "/repo", provenance)
     assert (expanded.rule_id, expanded.verdict) == (expected.rule_id, expected.verdict)
+
+
+# ---------------------------------------------------------------- 대입 치환 (out=$(…)) 오탐
+
+ASSIGN_SUBST_ALLOWED = [
+    "out=$(git merge-tree --write-tree origin/main HEAD)", "URL=$(grep -o 'http[^ ]*' web.log)",
+    "P=$(lsof -t -i :8080)", "SHA=$(git rev-parse HEAD)", "for f in a b; do F=$(basename $f); done",
+    "if true; then V=$(ls); fi", 'A=1 B="$(ls)" C=(x y); echo "$B"',
+]
+ASSIGN_SUBST_ASK = ["c=$(echo rm); $c -rf x", '"$c" -rf x', "sudo $c x", "$(echo rm) -rf x", "x=1 $c y",
+                    "x=$(stoner config set a b)"]
+
+
+@pytest.mark.parametrize("command", ASSIGN_SUBST_ALLOWED)
+def test_assignment_from_substitution_is_not_a_dynamic_command(tmp_path, command):
+    """표 판정은 다시 쓴 글(_render)을 다시 읽음: 대입을 통째로 감싸면('out=$()') 이름이 out=$() 인 명령으로 읽혔음."""
+    d = policy().evaluate(command, str(tmp_path), "unmarked", "s", None)
+    assert d.verdict == "allow", (command, d.reason)
+
+
+@pytest.mark.parametrize("command", ASSIGN_SUBST_ASK)
+def test_substitution_in_command_position_still_asks(tmp_path, command):
+    d = policy().evaluate(command, str(tmp_path), "unmarked", "s", None)
+    assert d.verdict == guard.ASK, (command, d.reason)
+
+
+def test_assignment_from_substitution_reading_stoner_data_still_asks(tmp_path):
+    for command in (f"x=$(cat {store.db_path()})", f"x=$(sqlite3 {store.db_path()} .dump)"):
+        d = policy().evaluate(command, str(tmp_path), "unmarked", "s", None)
+        assert d.verdict == guard.ASK and "stoner" in d.reason, (command, d.reason)
+
+
+def test_render_keeps_assignment_name_outside_quotes():
+    text = shellscan.executed("do F=$(basename $f) G='a b' cmd 'H=$(x)'").text
+    assert "F='$()'" in text and "G='a b'" in text and "'H=$(x)'" in text  # 명령 뒤 낱말은 인자 그대로

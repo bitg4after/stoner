@@ -62,8 +62,14 @@ def test_cli_show_and_list(conn, monkeypatch, capsys):
         cli.main()
 
 
+def test_ticket_key_at_title_start_is_shown_once(conn):
+    mid = memo.add(conn, "[DP-1374] 배포 확인\n본문", NOW, ticket="DP-1374")
+    line = memo.line(memo.get(conn, mid), NOW)
+    assert "[DP-1374] 배포 확인" in line and line.count("DP-1374") == 1
+
+
 def test_mcp_confirmation_and_list_show_body_count_with_full_text_available_by_id(conn):
-    assert mcp_server.call("memo", {"body": BODY}).endswith("(+3줄)")
+    assert mcp_server.call("memo", dict(zip(("title", "body"), BODY.split("\n", 1)))).endswith("(+3줄)")
     listed = mcp_server.call("memos", {})
     assert "+3줄" in listed and "사소" not in listed
     assert "사소: 백틱 3개" in mcp_server.call("memos", {"id": 1})
@@ -91,11 +97,11 @@ def test_cli_title_on_create_and_edit(conn, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--edit", "1", "--title", "배포 점검", "첫 줄\n둘째 줄"])
     cli.main()
     assert memo.get(conn, 1).body == "배포 점검\n첫 줄\n둘째 줄"
-    legacy = "긴" * 81
+    legacy = "긴" * 81  # 제목 없는 새 메모는 거절 (예전처럼 긴 한 줄로 남지 않음)
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", legacy])
-    cli.main()
-    assert "짧은 제목" in capsys.readouterr().err
-    assert memo.get(conn, 2).body == legacy
+    with pytest.raises(SystemExit, match="제목 필수"):
+        cli.main()
+    assert memo.get(conn, 2) is None
 
 
 def test_mcp_title_and_long_untitled_memo(conn):

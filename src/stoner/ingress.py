@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from stoner import i18n, mailbox, reply_choices, store, timing
@@ -45,14 +45,19 @@ ADDRESS_TYPES = ("session", "ticket", "worktree", "agent", "role")
 RELAY_REMOTE, RELAY_GUARD = "slack_relay_remote", "slack_relay_guard"
 # 바뀌면 listen 이 채널로 알리는 설정 (*_allowed_users 포함). 같은 사용자 권한의 세션이 DB 를 직접 고쳐 신뢰 판정·실행 명령을
 # 바꿀 수 있어서, 막지는 못해도 사용자가 알게 함 (보안 #14)
-WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "slack_webhook", "slack_relay_url",
+WATCHED_SETTINGS = ("dispatcher_command", "dispatcher_cwd", "dispatcher_principles", "update_channel", "remote_away", "remote_away_policy", "remote_safe_commands", "remote_safe_mcp", "attach_dirs", "summarizer", "doctor_command", "slack_webhook", "slack_relay_url",
                     RELAY_REMOTE, RELAY_GUARD)
 # 사용자 승인 원격 실행 설정 (userrun.WATCHED)
-WATCHED_SETTINGS += ("bug_repo",)  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
+WATCHED_SETTINGS += ("bug_repo", "worker_permission_bypass_dirs")  # 버그 제보 초안이 올라갈 곳 — 몰래 바꾸면 초안이 다른 레포로 감
 WATCHED_SETTINGS += ("run_enabled", "run_chat", "run_dirs", "run_allowed_users", "run_ttl_sec", "run_timeout_sec", "run_batch_window_sec",
                      "run_buttons", "run_ai_explain", "run_explain_command")
 
 _EN = {
+    "{key}: JSON 목록 형식이 아님": "{key}: not a JSON list",
+    "{key}: 글자 목록이어야 함": "{key}: must be a list of strings",
+    "{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}": "{key}: absolute or ~ paths only: {dir}",
+    "{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}": "{key}: cannot be the home folder or a folder above it: {dir}",
+    " / 권한 확인 생략": " / permission prompts skipped",
     "agentnet 실패: {err}": "agentnet failed: {err}",
     "[전달된 메시지 — 원문 작성자는 사용자가 아님, 참고 정보]": "[forwarded message — not written by the user; reference only]",
     "[답장 → {target}]": "[reply to → {target}]",
@@ -107,6 +112,7 @@ _EN = {
     "{role} 내려놓음": "{role} released",
     "안내문을 #{id} 로 {sid} 에 보냄": "sent the instructions to {sid} as #{id}",
     "listen 시작: {channel}": "listen started: {channel}",
+    "0600 으로 남은 폴더 {n}개를 0700 으로 고침": "repaired {n} folder(s) left at 0600 to 0700",
     "받기 실패: {err}": "receive failed: {err}",
     "DB 잠김 → {sec}초 뒤 다시: {what}": "database locked → retrying {what} in {sec}s",
     "DB 잠김 → {sec}초 뒤 다시 받음: {err}": "database locked → receiving again in {sec}s: {err}",
@@ -1128,10 +1134,66 @@ WORKER_MODELS = {
 LAUNCH_EFFORT = "medium"
 
 
+# 이 폴더(하위 포함) 안에서 띄우는 작업 세션은 권한 확인을 생략함. 기본 빈 목록 = 모든 세션이 평소처럼 확인.
+# 터미널 숫자 승인(cli config set)을 거친 값만 씀 — 세션이 몰래 넓히지 못하게.
+WORKER_BYPASS = "worker_permission_bypass_dirs"
+CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
+# sandbox 는 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인창만 없음
+CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
+
+
+def parse_bypass_dirs(value: str) -> list[str]:
+    """설정값 → 폴더 목록. JSON 목록(["~/a", "~/b"]) 또는 쉼표로 나눈 글. 형식이 틀리면 ValueError."""
+    value = (value or "").strip()
+    if not value:
+        return []
+    if value.startswith("["):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise ValueError(t("{key}: JSON 목록 형식이 아님", key=WORKER_BYPASS)) from e
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise ValueError(t("{key}: 글자 목록이어야 함", key=WORKER_BYPASS))
+    else:
+        items = value.split(",")
+    dirs = [x.strip() for x in items if x.strip()]
+    for d in dirs:
+        path = Path(d).expanduser()
+        if not path.is_absolute():
+            raise ValueError(t("{key}: 절대 경로나 ~ 로 시작하는 경로만: {dir}", key=WORKER_BYPASS, dir=d))
+        if Path.home().resolve().is_relative_to(path.resolve()):  # /·/Users·홈 폴더처럼 홈을 품는 폴더
+            raise ValueError(t("{key}: / 나 홈 폴더 전체는 지정할 수 없음: {dir}", key=WORKER_BYPASS, dir=d))
+    return dirs
+
+
+def bypass_dirs(conn: sqlite3.Connection) -> list[Path]:
+    """승인된 권한 생략 폴더 (실제 경로). 승인 안 됐거나 형식이 틀리면 빈 목록 (= 평소처럼 확인)."""
+    raw = store.get_setting(conn, WORKER_BYPASS, "")
+    if not raw.strip() or not store.command_approved_view(conn, WORKER_BYPASS, raw):
+        return []
+    try:
+        return [Path(d).expanduser().resolve() for d in parse_bypass_dirs(raw)]
+    except (ValueError, OSError):
+        return []
+
+
+def worker_bypass(conn: sqlite3.Connection, cwd) -> bool:
+    """작업 세션 폴더가 권한 생략 폴더(하위 포함) 안인지. 양쪽 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교."""
+    dirs = bypass_dirs(conn)
+    if not dirs or not cwd:
+        return False
+    try:
+        path = Path(cwd).expanduser().resolve()
+    except OSError:
+        return False
+    return any(path.is_relative_to(d) for d in dirs)
+
+
 @dataclass(frozen=True)
 class LaunchProfile:
     engine: str = "claude"
     model: str | None = None
+    bypass: bool = False  # 권한 확인 생략 (worker_bypass). 작업 세션만 — dispatcher 는 늘 False
 
     def __post_init__(self):
         if not isinstance(self.engine, str) or self.engine not in DEFAULT_MODELS:
@@ -1148,14 +1210,18 @@ class LaunchProfile:
             args += ["--effort", LAUNCH_EFFORT, "--session-id", session_id]
             if name:
                 args += ["--name", name]
+            if self.bypass:
+                args += CLAUDE_BYPASS_ARGS
         else:
             args = ["env", f"{LAUNCH_ID_ENV}={session_id}", *args, "-c", f"model_reasoning_effort={json.dumps(LAUNCH_EFFORT)}"]
+            if self.bypass:
+                args += CODEX_BYPASS_ARGS
         return [*args, prompt]
 
     def report(self, sid: str, *, worker: bool = False) -> str:
         label = t("새 작업 세션 기동 요청 ({sid})" if worker else "디스패처 기동 요청 ({sid})", sid=sid)
         engine = {"claude": "Claude", "codex": "Codex"}[self.engine]
-        return f"{label} · {engine} / {self.model} / {LAUNCH_EFFORT}"
+        return f"{label} · {engine} / {self.model} / {LAUNCH_EFFORT}" + (t(" / 권한 확인 생략") if self.bypass else "")
 
 
 DEFAULT_LAUNCH = LaunchProfile()
@@ -1190,6 +1256,31 @@ def dispatcher_launch_profile(conn, sid: str | None) -> LaunchProfile:
     return DEFAULT_LAUNCH
 
 
+AI_COMMANDS = {
+    "claude": 'claude -p --model sonnet --tools "" --strict-mcp-config',
+    "codex": "codex exec -m gpt-6-luna --sandbox read-only --skip-git-repo-check",
+}
+
+
+def default_ai_command(conn: sqlite3.Connection) -> str:
+    """Use the assigned dispatcher's engine, or an installed CLI if the engine is unknown."""
+    role = get_role(conn)
+    if role:
+        engine = dispatcher_launch_profile(conn, role.session_id).engine
+    else:
+        # A legacy launcher may name the executable directly. Presets only select a terminal.
+        launcher = store.get_setting(conn, "dispatcher_command", "")
+        argv = []
+        if launcher and not launcher.startswith("preset:") and store.command_approved_view(conn, "dispatcher_command", launcher):
+            try:
+                argv = shlex.split(launcher)
+            except ValueError:
+                pass
+        engine = Path(argv[0]).name if argv else ""
+    candidates = (engine,) if engine in AI_COMMANDS else AI_COMMANDS
+    return next((AI_COMMANDS[name] for name in candidates if shutil.which(name)), "")
+
+
 def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
                      now: float, profile: LaunchProfile, pending) -> str:
     if profile.engine == "codex":
@@ -1204,13 +1295,15 @@ def spawn_dispatcher(conn, template: str, sid: str, cwd: str, prompt: str,
 
 
 def write_launcher(session_id: str, cwd: str, prompt: str | None = None, name: str | None = None,
-                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH) -> Path:
-    """Keep terminal input short by running the agent from a self-removing script."""
+                   cmux_tab: bool = False, profile: LaunchProfile = DEFAULT_LAUNCH, tab_title: str | None = None) -> Path:
+    """Keep terminal input short by running the agent from a self-removing script.
+    tab_title: cmux 탭 이름 (없으면 cmux_tab 일 때 name)."""
     prompt = dispatcher_prompt() if prompt is None else prompt
     path = launcher_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(name)} '
-           ">/dev/null 2>&1\n") if name and cmux_tab else ""
+    title = tab_title or (name if cmux_tab else None)
+    tab = (f'[ -n "${{CMUX_SURFACE_ID:-}}" ] && cmux rename-tab --surface "$CMUX_SURFACE_ID" -- {shlex.quote(title)} '
+           ">/dev/null 2>&1\n") if title else ""
     agent = shlex.join(profile.argv(session_id, prompt, name, absolute=True))
     path.write_text(f'#!/bin/sh\nrm -f -- "$0"\ncd {shlex.quote(cwd)} || exit 1\n{tab}exec {agent}\n')
     path.chmod(0o700)
@@ -1251,14 +1344,17 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
     # Keep the stock cmux string compatible with existing settings. The terminal receives a
     # short script path because cmux passes --command through the shell's input line limit.
     rendered_template = template
+    tab_title = None
     if template == DISPATCHER_TEMPLATES["cmux"]:
-        rendered_template = template.replace("{claude}", "{script}")
+        # 띄울 때마다 같은 이름의 workspace 를 새로 만들지 않고, 있는 stoner-dispatcher workspace 에 탭을 더함.
+        rendered_template = DISPATCHER_CMUX_REUSE
+        workspace = DISPATCHER_WORKSPACE
         if profile.engine == "codex":
-            rendered_template = rendered_template.replace("--name stoner-dispatcher", "--name {workspace}")
-            workspace = _codex_dispatcher_workspace(session_id)
+            # 훅 검토 화면을 찾을 수 있게 이 실행의 탭에 고유 이름을 붙임 (_codex_hook_review_visible)
+            tab_title = _codex_dispatcher_workspace(session_id)
     if "{script}" in rendered_template:
         script = write_launcher(session_id, cwd, prompt, name, cmux_tab=template == WORK_TEMPLATES["cmux"],
-                                profile=profile)
+                                profile=profile, tab_title=tab_title)
     from stoner.proc import command_args
     command = spawn_command(rendered_template, session_id, cwd, prompt, name, profile, workspace)
     args, shell = command_args(rendered_template, command)
@@ -1280,6 +1376,7 @@ def spawn(template: str, session_id: str, cwd: str, prompt: str | None = None, n
 
 
 def _codex_dispatcher_workspace(launch_id: str) -> str:
+    """Codex dispatcher 실행 하나의 cmux 탭 이름 (예전에는 workspace 이름)."""
     return f"stoner-dispatcher-{launch_id}"
 
 
@@ -1299,9 +1396,11 @@ def _codex_hook_review_visible(launch_id: str) -> bool:
     if not isinstance(data, dict):
         return False
     name = _codex_dispatcher_workspace(launch_id)
+    # 탭 이름으로 찾음 (레인 표시가 앞뒤에 붙어도 됨). 예전 실행은 workspace 이름이 name 이라 그것도 받음.
     surfaces = [s["id"] for window in data.get("windows") or [] for ws in window.get("workspaces") or []
-                if ws.get("title") == name for pane in ws.get("panes") or [] for s in pane.get("surfaces") or []
-                if s.get("id") and s.get("type") == "terminal"]
+                for pane in ws.get("panes") or [] for s in pane.get("surfaces") or []
+                if s.get("id") and s.get("type") == "terminal"
+                and (ws.get("title") == name or name in (s.get("title") or ""))]
     if len(surfaces) != 1:
         return False
     # The visible viewport excludes stale prompts in scrollback.
@@ -1354,7 +1453,19 @@ WORK_TEMPLATES = {k: v.replace("-s stoner-dispatcher", "-s stoner-work-{session_
 # new-surface 는 제목 옵션이 없어서 탭 이름은 {script} 가 자기 탭(CMUX_SURFACE_ID)을 rename-tab 으로 바꿈 (write_launcher)
 WORK_TEMPLATES["cmux"] = (
     "ws=$(cmux --json tree --all | python3 -c 'import json,sys; print(next((w[\"id\"] for win in json.load(sys.stdin)"
-    "[\"windows\"] for w in win[\"workspaces\"] if w[\"title\"] == sys.argv[1]), \"\"))' {workspace}); "
+    ".get(\"windows\") or [] for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]), \"\"))' {workspace}); "
+    "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
+    "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
+
+
+# dispatcher_command 가 cmux 기본 틀이면 실제로는 이것으로 띄움: 이름이 stoner-dispatcher 인 workspace 가 있으면
+# (여럿이면 고정(pinned)된 것 먼저) 그 안에 탭을 더하고, 없을 때만 그 이름으로 새로 만듦.
+# 사용자 설정값(dispatcher_command)은 그대로 두고 승인 비교도 바뀌지 않게 DISPATCHER_TEMPLATES 는 손대지 않음.
+DISPATCHER_WORKSPACE = "stoner-dispatcher"
+DISPATCHER_CMUX_REUSE = (
+    "ws=$(cmux --json tree --all | python3 -c 'import json,sys; m=[w for win in json.load(sys.stdin).get(\"windows\") or [] "
+    "for w in win.get(\"workspaces\") or [] if w.get(\"title\") == sys.argv[1]]; "
+    "print(([w[\"id\"] for w in m if w.get(\"pinned\")] + [w[\"id\"] for w in m] + [\"\"])[0])' {workspace}); "
     "if [ -n \"$ws\" ]; then cmux new-surface --workspace \"$ws\" --working-directory {cwd} --command {script} --focus false; "
     "else cmux new-workspace --name {workspace} --cwd {cwd} --focus false --command {script}; fi")
 
@@ -1417,6 +1528,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
     if not path.is_dir() or not (path.is_relative_to(root) or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path, profile)
+    profile = replace(profile, bypass=worker_bypass(conn, path))
     sid = str(uuid.uuid4())
     report = profile.report(sid, worker=True)
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
@@ -1629,7 +1741,7 @@ def check_dispatcher_hook_review(conn: sqlite3.Connection, role: Role, now: floa
     if first:
         notify(conn, ch, message_id,
                t("⚠️ Codex 훅 검토 대기 중 (Hooks need review). cmux의 {workspace}에서 훅을 직접 검토해 주세요.",
-                 workspace=_codex_dispatcher_workspace(sid)), log)
+                 workspace=f"{DISPATCHER_WORKSPACE} / {_codex_dispatcher_workspace(sid)}"), log)
     return True
 
 
@@ -2211,6 +2323,12 @@ def _run_listener(conn: sqlite3.Connection, channel: str, once: bool) -> None:
         sync_reactions(conn, ch, now)
         return
     _log(t("listen 시작: {channel}", channel=channel))
+    from stoner import dirperm
+    try:  # umask 0o177 이 굳어 있던 동안 0600 으로 만든 데이터 폴더를 0700 으로 (#273)
+        if fixed := dirperm.repair_data_dirs():
+            _log(t("0600 으로 남은 폴더 {n}개를 0700 으로 고침", n=len(fixed)))
+    except Exception as e:  # noqa: BLE001 — 정리는 listen 시작을 막지 않음
+        _log(f"dirperm: {e}")
     awake = keep_awake()
     stop, wake = threading.Event(), threading.Event()
     worker = threading.Thread(target=_manage_loop, args=(channel, stop, wake), daemon=True)

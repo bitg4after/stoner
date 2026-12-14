@@ -1289,7 +1289,7 @@ def test_local_recipient_policy_settings(server, local):
     rows = {it.ref: it.cells[1][0] for it in top.settings_section(conn, "peer").items}
     assert rows["peer_mode"].startswith("whitelist") and rows["peer_list:deny"] == "carol"
     refs = [it.ref for it in top.settings_section(conn).items]
-    assert "page:peer" in refs and refs[-1] == "page:config"
+    assert "page:peer" in refs and refs[-2:] == ["page:config", "page:tools"]
 
 
 def test_relay_sqlite_db_is_private(tmp_path):

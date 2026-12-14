@@ -19,6 +19,7 @@ _EN = {
     "정리(AI)": "Cleanup (AI)",
     "아직 판정 안 함 — R 로 시작": "not judged yet — press R to start",
     "판정 중… {n}초": "judging… {n}s",
+    "(이전 판정 결과 — 새 판정이 끝나면 바뀜)": "(earlier judgment — replaced when the new one finishes)",
     "적용 중… {n}초": "applying… {n}s",
     "판정 {at} · 고를 수 있는 항목 {n}건": "judged {at} · {n} selectable",
     "실패: {msg}": "failed: {msg}",
@@ -100,7 +101,10 @@ def start(root: str | None = None, idle_days: int = 14) -> dict:
     """미리보기를 백그라운드로 시작. 이미 돌고 있으면 그대로."""
     if busy():
         return status()
+    old = status()
     state = {"state": "running", "started_at": time.time(), "items": [], "selected": [], "results": []}
+    if old.get("state") == "done" and old.get("items"):  # 새 판정이 끝날 때까지 이전 결과를 흐리게 보여 줌
+        state["previous"] = {"items": old["items"], "finished_at": old.get("finished_at")}
     save(state)
     state["pid"] = _spawn("preview", root or store.work_root(), idle_days)
     current = load()
@@ -195,13 +199,16 @@ def preview(root: str, idle_days: int = 14) -> list[dict]:
         conn.close()
 
 
-def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int = 14) -> list[dict]:
-    """고른 항목만 처리 → [{"id", "ok", "message"}]. 같은 규칙을 새 스냅샷으로 다시 확인."""
+def apply_selected(root: str, ids: list[str], items: list[dict], idle_days: int = 14,
+                   results: list | None = None) -> list[dict]:
+    """고른 항목만 처리 → [{"id", "ok", "message"}]. 같은 규칙을 새 스냅샷으로 다시 확인.
+    results 를 주면 거기에 하나씩 넣음 (진행 표시용으로 넣을 때마다 저장하는 목록)."""
     from stoner import gc, snapshot, tabjudge, worktree_tabs
     from stoner import sync as sync_mod
     by_id = {i["id"]: i for i in items}
     picked = [by_id[i] for i in ids if i in by_id and by_id[i].get("selectable")]
-    results, removed = [], []
+    results = results if results is not None else []
+    removed = []
     wts = [i for i in picked if i["kind"] == "worktree"]
     root_p = Path(root)
     if wts:
@@ -259,9 +266,15 @@ def main(argv: list[str]) -> int:
     try:
         if action == "preview":
             state.update(state="done", items=preview(root, idle_days), selected=[], results=[], error=None)
+            state.pop("previous", None)
         else:
-            state.update(state="done", results=apply_selected(root, state.get("selected") or [], state.get("items") or [],
-                                                           idle_days), selected=[])
+            class Progress(list):  # 하나 처리할 때마다 저장 → 웹 머리줄이 '정리 중 n/m' 을 보여 줌
+                def append(self, item):
+                    super().append(item)
+                    save({**load(), "results": list(self)})  # 파일의 pid 등은 그대로 두고 결과만
+
+            state.update(state="done", results=list(apply_selected(root, state.get("selected") or [], state.get("items") or [],
+                                                                   idle_days, Progress())), selected=[])
     except Exception as exc:  # 화면에 사유를 남기고 끝냄
         state.update(state="failed", error=str(exc) or type(exc).__name__)
     state["finished_at"] = time.time()
@@ -295,8 +308,12 @@ def tui_lines(now: float) -> list:
     if results:
         out += ["", Item(t("적용 결과"), bold=True)]
         out += [f"  {'✓' if r['ok'] else '·'} {r['id'].split(':', 1)[1]}  {r['message']}" for r in results]
+    shown = state.get("items", [])
+    if st == "running" and (state.get("previous") or {}).get("items"):  # 판정 중엔 이전 결과를 참고로 (고를 수 없음)
+        shown = [{**i, "selectable": False} for i in state["previous"]["items"]]
+        out += ["", t("(이전 판정 결과 — 새 판정이 끝나면 바뀜)")]
     for kind, title in (("worktree", "worktree"), ("tab", "열린 탭")):
-        items = [i for i in state.get("items", []) if i["kind"] == kind]
+        items = [i for i in shown if i["kind"] == kind]
         out += ["", Item(f"{t(title)} ({len(items)})", bold=True)]
         if not items:
             out.append("  " + t("없음"))
@@ -363,10 +380,14 @@ def web_state() -> dict:
     """GET /api/clean: 상태 + 항목 (세션 정보는 빼고 보냄)."""
     state = status()
     return {"state": state.get("state"), "error": state.get("error"), "started_at": state.get("started_at"),
-            "finished_at": state.get("finished_at"), "selected": state.get("selected") or [],
+            "finished_at": state.get("finished_at"), "applied_at": state.get("applied_at"),
+            "selected": state.get("selected") or [],
             "results": state.get("results") or [],
             "items": [{k: v for k, v in i.items() if k != "info"} | {"label": t(LABELS[i["group"]])}
-                      for i in state.get("items") or []]}
+                      for i in state.get("items") or []],
+            "previous_finished_at": (state.get("previous") or {}).get("finished_at"),
+            "previous_items": [{k: v for k, v in i.items() if k != "info"} | {"label": t(LABELS[i["group"]])}
+                               for i in (state.get("previous") or {}).get("items") or []]}
 
 
 if __name__ == "__main__":

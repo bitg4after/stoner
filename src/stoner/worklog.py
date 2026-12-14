@@ -6,7 +6,7 @@
 - 세션: 기간 안에 파일을 고친 세션의 제목, 코드 변경 없이 대화만 한 세션의 제목(조사·검토)
 - 기준 checkout(레포 원래 폴더)·작업 폴더 밖 레포: 그 레포 작업(repo:<이름>)으로 묶음. 커밋·PR 이 없어도
   기간 안에 바뀐 파일이 있으면 작업으로 표시
-요약 문장은 설정한 summarizer 명령(아무 에이전트 CLI)이 있을 때만 붙임."""
+요약 문장은 summarizer 명령을 사용해 요청할 때 붙임."""
 import json
 import os
 import re
@@ -780,7 +780,10 @@ def summarizer(conn, *, read_only=False) -> str:
     if os.environ.get("STONER_SUMMARIZER"):
         return os.environ["STONER_SUMMARIZER"]
     value = store.get_setting(conn, "summarizer", "")
+    if not value.strip():
+        from stoner import ingress
+        return ingress.default_ai_command(conn)
     approved = store.command_approved_view if read_only else store.command_approved
-    if value and not approved(conn, "summarizer", value):
+    if not approved(conn, "summarizer", value):
         raise SystemExit(t("summarizer 가 승인한 값과 다름 → 실행 안 함. 확인: 터미널에서 stoner config approve summarizer"))
     return value

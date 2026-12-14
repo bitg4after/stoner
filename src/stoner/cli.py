@@ -46,8 +46,8 @@ _EN = {
         "Claude read-only decisions: allow (default), quiet (defer to Claude), off",
     "승인 원장 전환 gate 의 누락률을 셀 최근 기간 (일, 기본 7)":
         "recent period the approval-ledger switch gate counts the missing-event rate over (days, default 7)",
-    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록":
-        "leave or list memos. 'stoner memo <text>' to leave one; no arguments lists open memos",
+    "메모 없음": "no memos", "메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록":
+        "leave or list memos. 'stoner memo --title <title> <text>' to leave one; no arguments lists open memos",
     "남길 내용 (없으면 목록)": "text to leave (lists memos when empty)",
     "남길 때: 이 티켓에 붙임 (없으면 지금 worktree 의 티켓) / 볼 때: 이 티켓 메모만":
         "when leaving: attach to this ticket (default: the current worktree's) / when listing: only this ticket",
@@ -204,7 +204,8 @@ _EN = {
         "adds only the missing ones, also when stoner is already registered",
     "묻지 않고 승인 설정을 건너뜀": "skip the approval setting without asking",
     "메시지 보내기 (stoner message v1)": "send a message (stoner message v1)",
-    "해당 메시지를 보낸 세션에 답장": "reply to the session that sent this message",
+    "해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)":
+        "reply to the session that sent this message (for your own message, to its recipient)",
     "기본: 현재 세션 ID, 없으면 user": "default: current session ID, else user",
     "받은 메시지 목록": "list received messages",
     "모든 메시지": "all messages",
@@ -311,7 +312,7 @@ _EN = {
         "register automatic report instead of sync (daily every day, weekly every Monday, previous period)",
     "report 생성 시각 HH:MM (기본 09:00)": "report time HH:MM (default 09:00)",
     "report 를 Slack 으로도 보냄": "also send the report to Slack",
-    "report 에 요약 문단 추가 (summarizer 설정 필요)": "add a summary paragraph to the report (needs summarizer)",
+    "report 에 AI 요약 문단 추가": "add an AI summary paragraph to the report",
     "daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)": "daily/weekly report (reads the DB only; run sync first for fresh state)",
     "승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)":
         "approval read model (runs and remote asks) and its differences from the source (reads the DB only, fixes nothing)",
@@ -331,9 +332,14 @@ _EN = {
     "HTML 로 저장하고 브라우저로 엶 (저장 위치 기본 ~/.stoner/data/reports)":
         "save as HTML and open in the browser (default folder ~/.stoner/data/reports)",
     "work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화": "work: what was done and is in progress (default) · status: state and changes",
-    "설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')":
-        "add a summary paragraph using the configured summarizer (stoner config set summarizer 'claude -p')",
+    "AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)":
+        "add an AI summary paragraph (summarizer defaults to the dispatcher engine)",
     "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)": "command that writes the report summary (prompt on stdin → stdout, e.g. claude -p)",
+    "바뀐 점 (CHANGELOG). 인자 없이 지금 버전": "What changed (CHANGELOG). Without arguments, the installed version",
+    "이 버전의 바뀐 점 (예: 0.2.5, Unreleased)": "Changes in this version (e.g. 0.2.5, Unreleased)",
+    "이 버전 다음부터 지금까지": "Everything after this version",
+    "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)":
+        "AI diagnosis command for top's tools (checks and logs on stdin → stdout, defaults to the dispatcher engine)",
     "stoner listen 이 받을 Telegram user_id (쉼표로 여럿)": "Telegram user_ids stoner listen accepts (comma separated)",
     "dispatcher 가 없을 때 stoner listen 이 띄울 명령 ({session_id} {prompt} {cwd} {claude} 치환)":
         "command stoner listen runs when there is no dispatcher ({session_id} {prompt} {cwd} {claude} substituted)",
@@ -553,6 +559,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
     _push(conn)
     from stoner import updates
     updates.check(conn, time.time())  # 하루 한 번만 실제로 원격을 받아 봄 (주기 sync 가 알림 갱신을 맡음)
+    updates.notify_dispatcher(conn, time.time())  # 업데이트가 있으면 하루 한 번 dispatcher 에게
     from stoner import search
     try:  # 대화 검색 색인을 미리 맞춰 둠 (첫 검색이 대화 기록 원본을 다 읽지 않게). 캐시라 실패해도 sync 는 끝냄
         search.refresh()
@@ -795,7 +802,10 @@ def cmd_send(args: argparse.Namespace) -> None:
         orig = conn.execute("SELECT sender FROM message WHERE id = ?", (args.reply,)).fetchone()
         if not orig:
             raise failed(t("메시지 {id} 없음", id=args.reply))
-        target = mailbox.reply_target(conn, args.reply)
+        try:
+            target = mailbox.reply_target(conn, args.reply, sender)
+        except ValueError as e:  # 자기 메시지인데 받는 곳도 자기 자신 (#233)
+            raise failed(str(e))
         if not target:
             raise failed(t("보낸 쪽({sender})이 세션이 아니라 답장 불가", sender=orig[0]))
         kind, (to_type, to_value, orig_ticket) = "reply", target
@@ -1067,6 +1077,8 @@ def cmd_memo(args: argparse.Namespace) -> None:
         raise SystemExit(memo.t("'{word}' 는 메모로 남기지 않음 — 하위 명령이 아님. 목록: stoner memo (--by-kind·--stale·--all), "
                                 "한 건: --show ID, 닫기: --done ID, 고치기: --edit ID. 이 낱말을 저장하려면 stoner memo --text {word}",
                                 word=text))
+    if content and title is None:  # 새 메모는 제목 필수 (고치기·예전 메모는 그대로)
+        raise SystemExit(memo.t("새 메모는 제목 필수 → stoner memo --title \"한 줄 제목\" \"내용\""))
     if content:
         try:
             mid = memo.add(conn, content, now, author=_current_session(args.session), ticket=args.ticket, cwd=os.getcwd(),
@@ -1114,7 +1126,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
     print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
-CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
+CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
                "lang": "표시 언어 ko|en",
                "reminders_list": "미리알림에 보낼 목록 이름 (기본 stoner)",
                "reminders_title": "미리알림 제목: body(기본, 본문 첫 줄·비밀값 가림) | id(stoner 메모 #ID 만)",
@@ -1131,6 +1143,8 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "worker_model": "새 작업 세션 기본 모델 (비우면 엔진 기본값)",
                "worker_light_engine": "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)",
                "worker_light_model": "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)",
+               "worker_permission_bypass_dirs": "이 폴더(하위 포함)에서 띄우는 작업 세션은 권한 확인 생략: Claude bypassPermissions, "
+                                                "Codex --ask-for-approval never (sandbox 유지). JSON 목록이나 쉼표로 여럿, 기본 빈 목록. 터미널 승인 필요",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
                "dispatcher_principles": "새 dispatcher 가 시작하면 먼저 읽을 내 원칙 파일 (상대 경로는 dispatcher_cwd 기준. 비우면 stoner 기본 원칙, off 면 끔)",
                "attach_dirs": "send --attach 로 채널에 보낼 수 있는 폴더 (report 폴더 외 추가, 콜론으로 여럿)",
@@ -1176,8 +1190,10 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
 # + M8 능력 강제 (capability_routing·capability_routing_explicit=enforce 는 승인된 값일 때만, 아니면 warn)
 # + M1c-2 배정 failover 켜기 (assignment_failover=on 은 승인된 값일 때만 새 세션을 띄움, off 는 그대로)
 # + L4 전달 방식별 계약 경로 켜기 (engine_contract_*=on 은 승인된 값일 때만, off 는 기존 push 그대로)
+WORKER_BYPASS = "worker_permission_bypass_dirs"  # ingress.WORKER_BYPASS (cli 는 ingress 를 늦게 읽음)
 APPROVED_KEYS = (*store.APPROVED_COMMANDS, *userrun.APPROVED, scope_mod.SETTING, guard.EVALUATOR, exception_mod.SETTING,
-                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING)
+                 *engine_capabilities.ENABLING, lease_failover.SETTING, *engine_contract.ENABLING, *workapprove.ENABLING,
+                 WORKER_BYPASS)
 # 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 승인되는 설정 → 승인이 필요한 켜는 값 (M4 와 같은 경로)
 # assignment_failover 는 같은 절차(approve_at_terminal)를 자기 분기에서 씀 (값 검증·off 처리가 달라서)
 # + 작업 단위 승인의 분류별 끄기 (guard.<분류>=off 는 승인된 값일 때만, on 은 그대로)
@@ -1294,6 +1310,14 @@ def _approve(conn, key: str) -> None:
             raise SystemExit(_not_approved())
         print(t("{key} 승인", key=key))
         return
+    if key == WORKER_BYPASS:  # 권한 생략 폴더: 같은 터미널 숫자 승인 (빈 값은 승인이 필요 없음)
+        value = store.get_setting(conn, key, "")
+        if not value.strip():
+            raise SystemExit(t("{key}={value} 는 승인이 필요 없음", key=key, value="-"))
+        if not exception_mod.approve_at_terminal(conn, key, value):
+            raise SystemExit(_not_approved())
+        print(t("{key} 승인", key=key))
+        return
     if key == lease_failover.SETTING:  # M1c-2 배정 failover: M4 와 같은 터미널 승인 (에이전트 표지 없음·숫자·값 세대 대조)
         value = store.get_setting(conn, key, "")
         if value != "on":
@@ -1357,6 +1381,20 @@ def cmd_config(args: argparse.Namespace) -> None:
                 raise SystemExit(f"{args.key}: {' | '.join(engine_contract.TARGET_VALUES)}")
             elif args.key in workapprove.SETTINGS and args.value not in ("on", "off"):
                 raise SystemExit(f"{args.key}: on | off")
+            elif args.key == WORKER_BYPASS:
+                from stoner import ingress
+                # 값이 바뀌면 이전 승인은 늘 지움. 빈 목록이 아니면 터미널 숫자 승인 뒤에만 씀 (ingress.bypass_dirs) —
+                # 작업 세션이 이 값을 넓혀 스스로 권한 생략을 얻지 못하게
+                try:
+                    dirs = ingress.parse_bypass_dirs(args.value)
+                except ValueError as e:
+                    raise SystemExit(str(e)) from e
+                value = json.dumps(dirs, ensure_ascii=False) if dirs else ""
+                store.set_setting(conn, args.key, value)
+                exception_mod.forget(conn, args.key)
+                if value and not exception_mod.approve_at_terminal(conn, args.key, value):
+                    print(t("{key} 저장. 승인 안 됨 → 터미널에서 stoner config approve {key}", key=args.key)
+                          + _why_suffix())
             elif args.key == lease_failover.SETTING:
                 if args.value not in ("off", "on"):
                     raise SystemExit(f"{lease_failover.SETTING}: off | on")
@@ -1418,20 +1456,25 @@ def cmd_config(args: argparse.Namespace) -> None:
             value = value[:30] + "…"  # webhook 주소는 비밀값이라 앞부분만
         elif note := _approval_note(conn, key, value):
             value = f"{value} {note}"
-        tr =watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
-            else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
-            else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
-            else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
-            else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
-            else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
-            else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
-            else scope_mod.t if key in scope_mod.SETTINGS \
-            else lease_failover.t if key in lease_failover.SETTINGS \
-            else exception_mod.t if key in exception_mod.SETTINGS \
-            else workapprove.t if key in workapprove.SETTINGS \
-            else engine_capabilities.t if key in engine_capabilities.SETTINGS \
-            else engine_contract.t if key in engine_contract.SETTINGS else t
-        print(f"{key:<18} {value or '-':<50} {tr(CONFIG_KEYS[key])}")
+        print(f"{key:<18} {value or '-':<50} {config_help(key)}")
+
+
+def config_help(key: str) -> str:
+    """config 키 설명 (지금 언어). 설명은 키를 정의한 모듈의 번역표로."""
+    tr = watchdog.t if key in watchdog.SETTINGS or key == watchdog.WAKE_TERMINAL \
+        else mailbox.t if key in mailbox.SETTINGS else account.t if key in account.SETTINGS \
+        else failover.t if key in failover.SETTINGS else memo.t if key in memo.SETTINGS \
+        else tasks.t if key in tasks.SETTINGS else waittab.t if key in waittab.SETTINGS \
+        else lanes.t if key in lanes.SETTINGS else nudge.t if key in nudge.SETTINGS \
+        else net_inbox.t if key in net_inbox.SETTINGS else userrun.t if key in userrun.SETTINGS \
+        else incident.t if key in incident.SETTINGS else journal.t if key in journal.SETTINGS \
+        else scope_mod.t if key in scope_mod.SETTINGS \
+        else lease_failover.t if key in lease_failover.SETTINGS \
+        else exception_mod.t if key in exception_mod.SETTINGS \
+        else workapprove.t if key in workapprove.SETTINGS \
+        else engine_capabilities.t if key in engine_capabilities.SETTINGS \
+        else engine_contract.t if key in engine_contract.SETTINGS else t
+    return tr(CONFIG_KEYS[key])
 
 
 class _Parser(argparse.ArgumentParser):
@@ -1671,7 +1714,7 @@ def _main() -> None:
                        help=t("sync 대신 report 자동 생성 등록 (daily 매일, weekly 매주 월요일, 직전 기간)"))
     sched.add_argument("--at", default="09:00", help=t("report 생성 시각 HH:MM (기본 09:00)"))
     sched.add_argument("--slack", action="store_true", help=t("report 를 Slack 으로도 보냄"))
-    sched.add_argument("--summarize", action="store_true", help=t("report 에 요약 문단 추가 (summarizer 설정 필요)"))
+    sched.add_argument("--summarize", action="store_true", help=t("report 에 AI 요약 문단 추가"))
     rep = sub.add_parser("report", help=t("daily·weekly report (DB 만 읽음, 최신 상태는 sync 먼저)"))
     rep.add_argument("kind", choices=["daily", "weekly"])
     rep.add_argument("--date", help=t("기준 날짜 YYYY-MM-DD (기본 오늘)"))
@@ -1684,7 +1727,7 @@ def _main() -> None:
     rep.add_argument("--view", choices=["work", "status"], default="work",
                      help=t("work: 어떤 일을 했고 하고 있는가 (기본) · status: 상태·변화"))
     rep.add_argument("--summarize", action="store_true",
-                     help=t("설정한 summarizer 명령으로 요약 문단 추가 (stoner config set summarizer 'claude -p')"))
+                     help=t("AI 요약 문단 추가 (summarizer 기본값은 dispatcher 엔진에 따름)"))
     ap = sub.add_parser("approval", help=t("승인 읽기 모델(run·원격 확인)과 원본과의 차이 (DB 만 읽음, 고치지 않음)"))
     ap.add_argument("--json", action="store_true")
     ap_sub = ap.add_subparsers(dest="approval_cmd")
@@ -1745,7 +1788,7 @@ def _main() -> None:
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
-    send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장"))  # external:<채널> 이면 그 채널로
+    send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)"))  # external:<채널> 이면 그 채널로
     send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))
     send.add_argument("--priority", choices=["normal", "wake"], default="normal")
     send.add_argument("--from", dest="sender", help=t("기본: 현재 세션 ID, 없으면 user"))
@@ -1798,6 +1841,9 @@ def _main() -> None:
     feat_p = sub.add_parser("feature", help=t("확장 켜기·끄기 (report·goals·clean·search·agentnet·practice). 인자 없이 목록"))
     feat_p.add_argument("action", nargs="?", choices=["list", "enable", "disable"], default="list")
     feat_p.add_argument("name", nargs="?")
+    changelog_p = sub.add_parser("changelog", help=t("바뀐 점 (CHANGELOG). 인자 없이 지금 버전"))
+    changelog_p.add_argument("version", nargs="?", help=t("이 버전의 바뀐 점 (예: 0.2.5, Unreleased)"))
+    changelog_p.add_argument("--since", metavar="VERSION", help=t("이 버전 다음부터 지금까지"))
     doctor_p = sub.add_parser("doctor", help=t("설치 상태 점검 (필수·선택 항목)"))
     doctor_p.add_argument("--compact", action="store_true", help=t("연동 상태와 확인할 항목만 표시"))
     bug_p = sub.add_parser("bug", help=t("버그 제보 (초안 미리보기 → 확인하면 GitHub 이슈) · 최근 사건 보기"))
@@ -1829,7 +1875,7 @@ def _main() -> None:
     un.add_argument("--dry-run", action="store_true")
     imp = sub.add_parser("import", help=t("에이전트 대화 기록에서 지난 세션·worktree·PR 기록 가져오기 (여러 번 실행해도 됨)"))
     imp.add_argument("--days", type=int, default=14, help=t("가져올 지난 기록 기간 (기본 14일)"))
-    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
+    mp = sub.add_parser("memo", help=t("메모 남기기·보기. 'stoner memo --title 제목 내용' 으로 남기고, 인자 없이 열린 메모 목록"))
     mp.add_argument("--text", dest="literal", metavar="TEXT", help=t("하위 명령처럼 보이는 낱말도 메모로 저장"))
     mp.add_argument("--title", help=t("메모 제목 한 줄 (생략하면 내용의 첫 줄)"))
     mp.add_argument("text", nargs="*", help=t("남길 내용 (없으면 목록)"))
@@ -1923,6 +1969,14 @@ def _main() -> None:
         raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
+    if args.command in ("status", "doctor", "who", "report") and sys.stdout.isatty():
+        from stoner import changelog  # 업그레이드 뒤 사람이 터미널에서 처음 부른 명령에서 한 번 (hook·launchd 는 tty 아님)
+        conn = store.connect()
+        try:
+            if note := changelog.whats_new(conn):
+                print(note + "\n", file=sys.stderr)
+        finally:
+            conn.close()
     if args.command == "codex-telegram":
         from stoner import codex_telegram
         codex_telegram.main(args)
@@ -2159,6 +2213,11 @@ def _main() -> None:
     elif args.command in ("uninstall", "remove"):
         from stoner import lifecycle
         raise SystemExit(lifecycle.uninstall(args.yes, args.keep_data, args.dry_run))
+    elif args.command == "changelog":
+        from stoner import changelog
+        ok, text = changelog.show(args.version, args.since)
+        print(text, file=sys.stdout if ok else sys.stderr)
+        raise SystemExit(0 if ok else 1)
     elif args.command == "doctor":
         from stoner import setup
         raise SystemExit(1 if setup.doctor(compact=args.compact) else 0)

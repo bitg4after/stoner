@@ -93,8 +93,8 @@ def test_navigation(db, monkeypatch):
     assert app.detail and app.detail[2] == "unit"
     app.handle(27, 40)                      # Esc → 목록
     assert app.detail is None
-    for _ in range(5):
-        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 할 일 → 세션 (순환, 이벤트·승인은 옆 흐름 창)
+    for _ in range(6):
+        app.handle(ord("]"), 40)            # 작업 → 메시지 → 메모 → 설정 → 문서 → 할 일 → 세션 (순환, 이벤트·승인은 옆 흐름 창)
     assert app.selected().kind == "session"
     calls = []
     monkeypatch.setattr(top.adapters, "herdr_agents", lambda: {"sess-1": {"pane_id": "w1:p1"}})
@@ -126,10 +126,10 @@ def test_left_tabs_focus(db):
     app.handle(curses.KEY_DOWN, 40)
     app.handle(curses.KEY_DOWN, 40)
     assert app.active == 3                  # 할 일 → 세션 → 작업
-    for _ in range(6):
+    for _ in range(7):
         app.handle(curses.KEY_DOWN, 40)
-    assert app.active == 6                  # 마지막 탭(설정)에서 멈춤
-    for _ in range(3):
+    assert app.active == 7                  # 마지막 탭(문서)에서 멈춤
+    for _ in range(4):
         app.handle(curses.KEY_UP, 40)
     app.handle(curses.KEY_RIGHT, 40)        # → 목록으로 (작업)
     assert not app.on_tabs and app.active == 3
@@ -465,6 +465,9 @@ def test_unit_detail_lists_worktrees_per_session_and_back(db, monkeypatch):
     assert lines[sess_at].ref == "sess-1"                # 세션 줄 아래에 그 세션이 만진 worktree
     assert lines[sess_at + 1].kind == "worktree" and "ㄴ worktree" in lines[sess_at + 1].text
     app.dcursor = sess_at
+    app.handle(ord("m"), 40)                            # m → 이 세션에 메시지 입력창
+    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner"}
+    app.compose = None
     app.handle(curses.KEY_RIGHT, 40)                    # → 세션 상세
     assert app.detail[2] == "session" and app.detail[3] == "sess-1" and len(app.history) == 1
     app.handle(curses.KEY_LEFT, 40)                     # ← 작업 상세로 돌아옴 (커서 위치 유지)
@@ -582,11 +585,11 @@ def test_page_keys_on_left_tabs(db):
     app.reload()
     app.handle(curses.KEY_LEFT, 40)                     # 왼쪽 탭에 커서
     app.handle(curses.KEY_NPAGE, 40)
-    assert app.on_tabs and app.active == 6              # PgDn → 마지막 탭
+    assert app.on_tabs and app.active == 7              # PgDn → 마지막 탭
     app.handle(curses.KEY_PPAGE, 40)
     assert app.on_tabs and app.active == 1              # PgUp → 첫 탭
     app.handle(curses.KEY_END, 40)
-    assert app.active == 6
+    assert app.active == 7
     app.handle(21, 40)                                  # Ctrl+U 도 같음
     assert app.active == 1 and app.on_tabs
 
@@ -934,6 +937,34 @@ def test_settings_edit_peer_policy(db, monkeypatch):
     app.handle(curses.KEY_LEFT, 40)           # ← → 설정으로, 커서는 들어갔던 줄
     item = app.sections[tab].items[app.cursor[tab]]
     assert item.ref == "page:peer" and item.cells[1][0] == "whitelist 0명만"
+
+
+def test_task_message_key_replies_to_owner(db, monkeypatch):
+    conn, _ = db
+    now = time.time()
+    monkeypatch.setattr(top.adapters, "push", lambda *a: None)
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="sess-1",
+                           body="일", now=now - 300, subject="일")
+        a = top.tasks.add(conn, "맡긴 일", now - 300, owner="sess-1", handoff_id=hid)
+        b = top.tasks.add(conn, "주인 없는 일", now - 200)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = 1
+    items = app.sections[1].items
+    app.cursor[1] = next(i for i, it in enumerate(items) if it.kind == "task" and it.ref == str(b))
+    app.handle(ord("m"), 40)
+    assert app.compose is None and "맡은 세션 없음" in app.message
+    app.cursor[1] = next(i for i, it in enumerate(items) if it.kind == "task" and it.ref == str(a))
+    app.handle(ord("m"), 40)
+    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner", "reply_to": hid}
+    app.compose["text"] = "어디까지 됨?"
+    app.send_compose()
+    assert conn.execute("SELECT reply_to, to_value FROM message WHERE body = '어디까지 됨?'").fetchone() == (hid, "sess-1")
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at = ? WHERE session_id = 'sess-1'", (now,))
+    app.handle(ord("m"), 40)
+    assert app.compose is None and "끝남" in app.message
 
 
 def test_task_board_tab_filter_focus_and_detail(db, monkeypatch):
@@ -1539,7 +1570,7 @@ def test_approvals_flow_with_events_not_as_a_tab(db):
     app = top.App("/r", 5)
     app.reload()
     assert not any(s.meta.get("approvals") for s in app.sections)
-    assert app.sections[-1].title == top.t("설정") and len(app.sections) == 7
+    assert app.sections[-2].title == top.t("설정") and app.sections[-1].title == top.t("문서") and len(app.sections) == 8
 
     def stream():
         return [" ".join(c for c, _ in it.cells) for it in app.stream.items if it.cells]
@@ -1992,6 +2023,13 @@ def test_stoner_config_settings_edit_and_cancel(db):
     app.handle(10, 40)
 
     assert "PRIVATE_WEBHOOK" not in str(app.sections[app.active].items)
+    app.open_settings_page("config:report")
+    assert "PRIVATE_WEBHOOK" not in str(app.sections[app.active].items)
+    assert any(item.ref == "config_ro:slack_webhook" for item in app.sections[app.active].items)
+    app.open_settings_page("config")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "page:config:channel")
+    app.handle(10, 40)
     items = app.sections[app.active].items
     app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:attach_dirs")
     app.handle(10, 40)
@@ -2004,6 +2042,151 @@ def test_stoner_config_settings_edit_and_cancel(db):
         app.handle(ord(char), 40)
     app.handle(10, 40)
     assert store.get_setting(conn, "attach_dirs", "") == "/first:/한국"
+
+
+def test_stoner_config_groups_cover_every_key():
+    from stoner import cli, store as store_mod, top_config
+
+    placed = [key for _, _, keys in top_config.groups() for key in keys]
+    assert sorted(placed) == sorted(k for k in cli.CONFIG_KEYS if k not in top_config.HIDDEN)
+    assert len(placed) == len(set(placed))
+    # 셸로 실행하는 설정은 화면에서 고치지 못함 (터미널 승인 경로만)
+    assert not set(store_mod.APPROVED_COMMANDS) & top_config.SETTINGS.keys()
+    assert all(top_config.describe(key) for key in placed)
+
+
+def test_stoner_config_read_only_and_number_keys(db):
+    from stoner import nudge
+
+    conn, _ = db
+    with conn:
+        store.set_setting(conn, "dispatcher_command", "claude --x")
+        store.set_setting(conn, nudge.NEXT_AT, "123")
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("config:dispatcher")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config_ro:dispatcher_command")
+    app.handle(10, 40)
+    assert app.editing is None and "stoner config set dispatcher_command" in app.message
+
+    app.open_settings_page("config:tabs")
+    items = app.sections[app.active].items
+    app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:lane_move_max")
+    app.handle(10, 40)
+    app.handle(curses.KEY_BACKSPACE, 40)
+    for char in "x":
+        app.handle(ord(char), 40)
+    app.handle(10, 40)
+    assert store.get_setting(conn, "lane_move_max", "") == "" and app.editing  # 숫자가 아니면 저장 안 함
+    app.handle(curses.KEY_BACKSPACE, 40)
+    for char in "12":
+        app.handle(ord(char), 40)
+    app.handle(10, 40)
+    assert store.get_setting(conn, "lane_move_max", "") == "12"
+
+    app.handle(curses.KEY_LEFT, 40)  # 주제 → Stoner 설정 (들어갔던 주제 줄로)
+    assert app.settings_page == "config"
+    assert app.selected().ref == "page:config:tabs"
+
+    assert top_config_valid("report_nudge_at", "09:30") and not top_config_valid("report_nudge_at", "25:00")
+    with conn:
+        top.top_config.stage(conn, "report_nudge_day", "fri")
+    assert store.get_setting(conn, nudge.NEXT_AT, "") == ""  # 권유 시각을 다시 셈
+
+
+def test_tools_page_runs_doctor_and_ai(db, monkeypatch):
+    from stoner import setup, top_tools
+
+    conn, _ = db
+    monkeypatch.setattr(top_tools, "RESULTS", {})
+    monkeypatch.setattr(setup, "doctor", lambda: print("✗ token=abc_credential_that_must_be_masked"))
+    ran = []
+
+    def fake_diagnose(command, report):
+        ran.append((command, report))
+        return "AI 답"
+    monkeypatch.setattr(top_tools, "diagnose", fake_diagnose)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
+    app.open_settings_page("tools")
+
+    def press(ref):
+        items = app.sections[app.active].items
+        app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == ref)
+        app.handle(10, 40)
+
+    for name in ("doctor", "ai"):
+        press(f"tool:{name}")
+        for _ in range(200):
+            if name not in top_tools.RUNNING:
+                break
+            time.sleep(0.01)
+    assert "abc_credential_that_must_be_masked" not in top_tools.RESULTS["doctor"]
+    assert ran[0][0] == 'claude -p --model sonnet --tools "" --strict-mcp-config' and top_tools.RESULTS["ai"] == "AI 답"
+    app.reload()
+    press("ai")  # 결과 줄 → 상세
+    assert app.detail[1] == ["AI 답"]
+
+    app.detail = None
+    with monkeypatch.context() as missing_cli:
+        from stoner import ingress
+        missing_cli.setattr(ingress.shutil, "which", lambda name: None)
+        press("tool:ai")
+    assert "CLI 를 설치" in app.message and len(ran) == 1
+
+    store.init_approvals(conn)  # 실제 DB 처럼 처음 승인 이전은 끝난 상태로
+    with conn:
+        store.set_setting(conn, top_tools.COMMAND, "codex exec -m gpt-6-luna")
+    app.reload()
+    press("tool:ai")
+    assert "stoner config approve doctor_command" in app.message and len(ran) == 1
+    with conn:
+        store.approve_setting(conn, top_tools.COMMAND)
+    assert top_tools.command(conn) == "codex exec -m gpt-6-luna"
+
+
+def test_docs_tab_follows_language(db, tmp_path, monkeypatch):
+    from stoner import distribution, top_docs
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "README.md").write_text("# stoner\nintro\n## Install\n```\n## not a heading\n```\n")
+    (tmp_path / "README.ko.md").write_text("# stoner\n소개\n## 설치\n한국어\n")
+    (tmp_path / "docs/tour.md").write_text("tour only in English\n")
+    (tmp_path / "secret.md").write_text("no")
+    monkeypatch.setattr(distribution, "source_tree", lambda: tmp_path)
+    app = top.App("/r", 5)
+    app.reload()
+    app.active = next(i for i, section in enumerate(app.sections) if section.title == "문서")
+    items = app.sections[app.active].items
+    assert [item.ref for item in items if item.kind] == ["README", "docs/tour"]
+    assert items[0].kind is None and "시작하기" in items[0].text  # 주제 머리줄
+    app.cursor[app.active] = 1
+    app.handle(10, 40)
+    assert app.detail[2] == "doc" and "한국어" in app.detail[1]
+    assert top_docs.read("secret") is None and top_docs.read("../secret") is None
+    monkeypatch.setenv("STONER_LANG", "en")
+    assert top_docs.path("docs/tour").name == "tour.md"
+    assert top_docs.sections(top_docs.read("README")) == [
+        ("(intro)", "# stoner\nintro"), ("Install", "```\n## not a heading\n```")]
+
+
+def test_diagnose_sends_scrubbed_logs_on_stdin(tmp_path, monkeypatch):
+    from stoner import ingress, top_tools
+
+    log = tmp_path / "listen.log"
+    log.write_text("old\n" * 100 + "token=abc_credential_that_must_be_masked\n")
+    monkeypatch.setattr(ingress, "listen_log_path", lambda: log)
+    answer = top_tools.diagnose("cat", "doctor 결과")
+    assert "doctor 결과" in answer and "listen.log" in answer and "abc_credential_that_must_be_masked" not in answer
+    assert answer.count("old") == top_tools.LOG_LINES - 1
+    assert "종료 코드 3" in top_tools.diagnose("sh -c 'exit 3'", "")
+
+
+def top_config_valid(key, value):
+    return top.top_config.valid(key, value)
 
 
 @pytest.mark.parametrize("typed,agent,approved", [
@@ -2023,7 +2206,7 @@ def test_stoner_config_setting_uses_terminal_number(db, monkeypatch, typed, agen
     app = top.App("/r", 5)
     app.reload()
     app.active = next(i for i, section in enumerate(app.sections) if section.title == "설정")
-    app.open_settings_page("config")
+    app.open_settings_page("config:guard")
     items = app.sections[app.active].items
     app.cursor[app.active] = next(i for i, item in enumerate(items) if item.ref == "config:guard_evaluator")
     app.handle(10, 40)

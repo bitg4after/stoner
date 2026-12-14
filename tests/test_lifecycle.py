@@ -506,8 +506,9 @@ def test_homebrew_update_setup_and_commands(tmp_path, monkeypatch, capsys):
     assert rejected.value.code == 1
     assert "brew upgrade bitg4after/tap/stoner" in capsys.readouterr().out
     with store.connect() as conn:
-        store.set_setting(conn, "update_behind", "2")
-        assert updates.notice(conn) is None
+        store.set_setting(conn, "update_behind", "1")  # Homebrew 도 릴리스 태그로 확인해 알림 (stoner update 가 brew 로 받음)
+        store.set_setting(conn, "update_version", "99.0.0")
+        assert updates.notice(conn).endswith("→ 99.0.0 · stoner update")
 
 
 def test_homebrew_native_binaries_use_stable_paths(tmp_path, monkeypatch):

@@ -48,7 +48,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import i18n
+from stoner import i18n, private_socket
 
 _EN = {
     "{op} `{ref}` → {remote} ({url}) · 남은 {left}/{uses}회 · {at} 까지":
@@ -681,12 +681,7 @@ def serve(stop: threading.Event, log=lambda *_: None) -> None:
     try:
         path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)
-        try:
-            srv.bind(str(path))
-        finally:
-            os.umask(old)
-        os.chmod(path, 0o600)
+        private_socket.bind(srv, path)
         srv.listen(16)
         srv.settimeout(1.0)
     except OSError as e:

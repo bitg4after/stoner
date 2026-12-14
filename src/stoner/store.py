@@ -1422,7 +1422,7 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 
 # 셸 명령으로 실행하는 설정. 사람이 확인한 값의 sha256 을 <키>_approved 에 두고, 실행 직전에 지금 값과 맞는지 봄 (보안 #24).
 # 같은 사용자 권한이면 해시도 고칠 수 있어서 완전히 막지는 못하고, 설정값만 바꾸는 주입을 막음
-APPROVED_COMMANDS = ("dispatcher_command", "summarizer", "run_ai_explain", "run_explain_command")
+APPROVED_COMMANDS = ("dispatcher_command", "summarizer", "run_ai_explain", "run_explain_command", "doctor_command")
 APPROVAL_INIT = "command_approval_init"
 
 

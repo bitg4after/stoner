@@ -163,3 +163,37 @@ def test_main_channel_follows_branch_and_shows_executed_code_changes(src, monkey
     assert "! native/src/x.rs" in capsys.readouterr().out
     monkeypatch.setattr(lifecycle.sys.stdin, "isatty", lambda: False)  # 터미널이 아니면 보여 주고 받음
     assert lifecycle.fetch_update(conn) == (before, None) and (lifecycle.SRC / "native/src/x.rs").exists()
+
+
+def test_homebrew_checks_release_tags_and_dispatcher_hears_once_a_day(tmp_path, monkeypatch):
+    from stoner import distribution, top
+
+    monkeypatch.delenv("STONER_NO_UPDATE_CHECK", raising=False)
+    origin = tmp_path / "origin.git"
+    git("init", "-q", "--bare", str(origin), cwd=tmp_path)
+    work = tmp_path / "work"
+    git("clone", "-q", str(origin), str(work), cwd=tmp_path)
+    push_tags = lambda *tags: [git("tag", tag, cwd=work) for tag in tags] and git("push", "-q", "--tags", "origin", cwd=work)  # noqa: E731
+    (work / "x").write_text("x")
+    git("add", ".", cwd=work)
+    git("commit", "-qm", "x", cwd=work)
+    push_tags("v0.2.5", "v0.2.10", "v0.3.0-rc1", "other")
+    monkeypatch.setattr(lifecycle, "STANDALONE_URL", str(origin))
+    monkeypatch.setattr(distribution, "brew_prefix", lambda: tmp_path)
+    monkeypatch.setattr(updates, "current_version", lambda: "0.2.9")
+    conn = store.connect()
+    assert updates.check(conn, 1000.0, force=True)["version"] == "0.2.10"
+    assert updates.notice(conn) == "업데이트 있음 0.2.9 → 0.2.10 · stoner update"
+    assert "🎁 업데이트 있음" in top.frame(conn, 1000.0, "/r")[0].items[0].text
+
+    now = 10.0 ** 6
+    assert not updates.notify_dispatcher(conn, now)  # dispatcher 를 안 쓰면 보내지 않음
+    with conn:
+        store.set_setting(conn, "dispatcher_command", "claude")
+    assert updates.notify_dispatcher(conn, now) and not updates.notify_dispatcher(conn, now + 3600)
+    assert updates.notify_dispatcher(conn, now + updates.CHECK_EVERY)
+    bodies = [row[0] for row in conn.execute("SELECT body FROM message WHERE to_value = 'dispatcher'")]
+    assert len(bodies) == 2 and bodies[0].startswith("🎁 업데이트 있음 0.2.9 → 0.2.10")
+
+    monkeypatch.setattr(updates, "current_version", lambda: "0.2.10")
+    assert updates.check(conn, 1000.0, force=True)["behind"] == 0 and updates.notice(conn) is None

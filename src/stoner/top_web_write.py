@@ -1,4 +1,5 @@
 """Explicit dashboard writes against an existing Stoner database."""
+import json
 import re
 import sqlite3
 import time
@@ -95,6 +96,61 @@ def _task_state(conn, ref: int, payload: dict, now: float) -> int:
     return ref
 
 
+def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
+    """내 답 필요: 할 일을 맡은 세션이 기다리는 확인에 답함 (채널 버튼·답과 같은 remote 경로·검사).
+    권한은 y(허용)·n(거부). 위험 확인을 허용하려면 confirm 에 '허용' 을 한 번 더 받음. 권한 답은 event_log 에 남김."""
+    task = tasks.get(conn, ref)
+    return _answer_ask(conn, task.owner if task else None, ref, payload, now)
+
+
+def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
+    """열린 할 일이 없는 세션의 확인창에 답함 (top_web_data._taskless_waits). 검사는 할 일 답과 같음."""
+    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
+        raise Rejected(404, "missingRow")
+    return _answer_ask(conn, sid, f"session:{sid}", payload, now)
+
+
+def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: float) -> dict:
+    from stoner import remote
+    if not {"token", "answer"} <= payload.keys() <= {"token", "answer", "confirm"} \
+            or not all(isinstance(payload[key], str) for key in payload):
+        raise ValueError
+    answer = payload["answer"].strip()
+    if not answer or len(answer) > 2000:
+        raise ValueError
+    rows = remote._rows(conn, "token = ?", (payload["token"],))
+    if owner is None or not rows or rows[0]["session_id"] != owner:
+        raise Rejected(404, "missingRow")
+    row = rows[0]
+    # 아직 열린 창만: remote._answer 는 받은 state 를 그대로 조건으로 닫아서, 이미 처리된(done 등) 창에도 키를 다시 넣음.
+    # 다른 호출(runask 의 queued·done 등)은 각자 state 를 거른 뒤 부르므로 _answer 가 아니라 웹 길에서 거름
+    if row["state"] not in ("sent", "forwarded", "recorded"):
+        raise Rejected(409, "conflict")
+    if row["kind"] == "permission":
+        if answer not in ("y", "n"):
+            raise ValueError
+        if row["danger"] and answer == "y" and payload.get("confirm", "").strip() not in ("허용", "allow"):
+            raise Rejected(400, "confirmDanger")
+        result = remote._answer(conn, row, answer, now)[0]
+        what = incident.scrub_credentials(row.get("command") or row["summary"] or "")[:200]
+        conn.execute(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) VALUES (?, NULL, 'web_approval', ?, ?, 'web')",
+            (now, f"웹에서 권한 {'허용' if answer == 'y' else '거부'}: {row['tool_name'] or ''} {what}".strip(),
+             json.dumps({"token": row["token"], "session": row["session_id"], "task": ref, "answer": answer,
+                         "danger": row["danger"], "result": incident.scrub_credentials(result)}, ensure_ascii=False)))
+        return {"id": str(ref), "result": incident.scrub_credentials(result)}
+    if row["danger"]:
+        raise Rejected(403, "permissionAtTerminal")
+    if row["kind"] == "choice":
+        options = json.loads(row["options"]) if row["options"] else []
+        if not (answer.isdigit() and 1 <= int(answer) <= len(options)):
+            raise ValueError
+        result = remote._answer(conn, row, answer, now)[0]
+    else:
+        result = remote._type_answer(conn, row, answer, now)
+    return {"id": str(ref), "result": incident.scrub_credentials(result)}
+
+
 def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
     title, description = payload.get("title"), payload.get("body")
     if not isinstance(title, str) or not isinstance(description, str):
@@ -125,26 +181,52 @@ def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
 
 
 def _message(conn, payload: dict, now: float) -> str:
-    if payload.keys() != {"to", "subject", "body"}:
+    if payload.keys() - {"replyTo"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
-    if not all(isinstance(value, str) for value in (recipient, subject, body)):
+    reply_to = payload.get("replyTo")
+    if not all(isinstance(value, str) for value in (recipient, subject, body)) or not isinstance(reply_to, str | None):
         raise ValueError
     if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or len(recipient) > 128:
         raise ValueError
     if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (recipient,)).fetchone():
         raise Rejected(404, "missingRow")
+    # 할 일에서 보낸 답장: 그 할 일의 handoff 이고 지금 맡은 세션에게 보낼 때만 이어 붙임
+    if reply_to is not None and not conn.execute(
+            "SELECT 1 FROM task WHERE handoff_id = ? AND owner = ?", (reply_to, recipient)).fetchone():
+        raise Rejected(404, "missingRow")
     return mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=recipient,
-                        subject=subject.strip() or None, body=body.strip(), now=now)
+                        subject=subject.strip() or None, body=body.strip(), now=now, reply_to=reply_to)
+
+
+def _settings_json(conn, payload: dict) -> dict:
+    """JSON 편집: 하나라도 틀리면 아무것도 저장 안 함. Rejected.detail 에 문제 키."""
+    values, versions = payload["values"], payload["versions"]
+    if not isinstance(values, dict) or not isinstance(versions, dict) or values.keys() != versions.keys() or len(values) > 200:
+        raise ValueError
+    for key, value in values.items():
+        if key not in top_config.SETTINGS or key in DISPLAY_SETTINGS or not top_config.shown(conn, key)[1]:
+            raise Rejected(400, "readOnlySetting", key[:80])
+        if not isinstance(value, str) or not top_config.valid(key, value):
+            raise Rejected(400, "invalidSetting", key)
+        raw, _ = top_config.current(conn, key)
+        if versions[key] != top_config.version(raw):
+            raise Rejected(409, "conflict", key)
+    for key, value in values.items():
+        if value != top_config.current(conn, key)[0]:
+            top_config.stage(conn, key, value)
+    return {"id": "settings", "saved": sorted(values)}
 
 
 def _setting(conn, payload: dict) -> dict:
+    if payload.keys() == {"values", "versions"}:
+        return _settings_json(conn, payload)
     if payload.keys() != {"key", "value", "version"}:
         raise ValueError
     key, value = payload["key"], payload["value"]
     if not isinstance(key, str) or not isinstance(value, str):
         raise ValueError
-    if key in top_config.SETTINGS:
+    if key in top_config.SETTINGS and key not in DISPLAY_SETTINGS:  # report_palette 는 위 '리포트 색상' 줄의 버전으로
         if not top_config.valid(key, value):
             raise ValueError
         raw, _ = top_config.current(conn, key)
@@ -167,10 +249,11 @@ def _setting(conn, payload: dict) -> dict:
 def save(path: str, payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
-    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state)?)?", path)
-    if not match:
+    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/answer", path)
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
+    if not match and not session:
         raise Rejected(404, "missingRow")
-    view, row_id, state_route = match.groups()
+    view, row_id, state_route = match.groups() if match else ("sessions", None, None)
     if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id) or (state_route and view != "tasks"):
         raise Rejected(404, "missingRow")
     ref = int(row_id) if row_id else None
@@ -181,6 +264,10 @@ def save(path: str, payload: object) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if session:
+            return _session_answer(conn, session.group(1), payload, now)
+        if view == "tasks" and state_route == "/answer":
+            return _task_answer(conn, ref, payload, now)
         if view == "tasks":
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif view == "memos":

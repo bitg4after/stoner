@@ -43,6 +43,33 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 - **모든 세션의 자기 보호** (표시와 상관없이): stoner 데이터 폴더·DB 건드리기, 설치 폴더 쓰기, `stoner config set`·`role set`·`channel`·`guard --off` 는 확인. 명령 이름이 변수·치환인 명령(`$c -rf x`)과, 파일·프로세스를 다루면서 경로를 실행 중에 만들어 쓰는 인터프리터 코드(`python -c`·`node -e`·`ruby -e`·`perl -e`·`php -r`)도 확인. 그런 코드 안의 문자열은 셸 명령처럼 다시 판정 (기준: [M4 설계](design/m4.md#follow-up-dynamic-command-names-and-interpreter-code-policy-m42))
 - 한계: 실제로 실행되는 명령 글자로 판정(`shellscan.py`)하므로 변수·글롭·인코딩으로 감춘 명령은 못 잡음 (`| sh`·`eval`·`base64 -d`·인터프리터 한 줄 실행은 확인). 스크립트를 써 두고 나중에 실행하는 2단계, Bash 명령 안의 worktree 밖 경로, 파일을 읽는 다른 MCP 도구는 판정하지 않음. 네트워크·파일 격리(샌드박스)는 아직 없음
 
+## 권한 확인 생략 작업 폴더
+
+`stoner send --to new` 로 띄우는 작업 세션은 작업 폴더가 `worker_permission_bypass_dirs` 안(하위 포함)이면 권한 확인 없이 시작함. 기본은 빈 목록 = 모든 세션이 지금처럼 확인.
+
+```
+stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # 또는 쉼표: ~/stoner,~/stoner-wt
+```
+
+- 목록 안: Claude `--permission-mode bypassPermissions`, Codex `--ask-for-approval never --sandbox workspace-write`. 목록 밖·dispatcher 는 그대로
+- 값은 에이전트 표지 없는 터미널에서 화면의 숫자를 따라 쳐야 쓰임 (`stoner config approve worker_permission_bypass_dirs`, `stoner top` 설정 화면도 같음). 값이 바뀌면 이전 승인은 지워짐 — 작업 세션이 목록을 넓혀 스스로 권한 생략을 얻지 못하게
+- 경로는 절대 경로나 `~` 만, 홈 폴더와 그 상위 폴더(`/`·`/Users` 등)는 거부. 작업 폴더와 목록 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교함 (`~/stoner-wt2` 는 `~/stoner-wt` 에 안 걸림)
+- 실패 대배정(failover)으로 다시 띄우는 세션도 같은 규칙
+
+**Claude 세션**: stoner guard hook 은 bypass 모드에서도 그대로 돔 (Claude Code 는 `PreToolUse` hook 을 모든 권한 모드에서 실행하고 hook 의 `deny` 를 따름). 확인 창이 없으므로 guard 가 확인(ask)으로 낼 판정 — stoner 데이터·설정 보호, 판정 실패·시간 초과 — 은 **거부**로 바뀜. 평소 Claude Code 확인 창이 막던 것 중 아래도 guard 가 거부함 (`guard_bypass.py`, native hook 은 bypass 호출을 모두 여기로 넘김): 비밀값 읽기(`~/.ssh`, `~/.aws`, `.env*` 등), 작업 폴더(세션 worktree·cwd, 임시 폴더는 허용) 밖 쓰기·삭제 — 파일 도구·리다이렉트·`rm`·`mv`/`cp` 대상·`sed -i`·`tee`·`git -C <밖>`, 에이전트 지시·설정(`~/.claude`·`~/.codex`·셸 rc·`.git/hooks`·`CLAUDE.md` 등)과 stoner 설치 폴더 쓰기(작업 폴더 안이어도), `gh pr merge`·`gh release`·저장소 삭제·이름 바꾸기, `main`·`master`·`origin/HEAD` push, 강제 push(`--force`·`-f`·`+ref`·`--force-with-lease`)·원격 브랜치 삭제. `gh api` 원격 쓰기(GET 아닌 메서드·필드·`--input`·graphql mutation), `git config --global`/`--system`·`GIT_CONFIG*` 로 설정 파일 바꾸기, 실행 계열 git 설정(`alias.*`·`core.hooksPath`·`core.fsmonitor`·`core.sshCommand`·`include.*`·`filter.*` 등 — worktree 에서는 로컬 설정도 공유 `.git/config` 라 범위와 상관없이, `git -c` 로 넘겨도), `gh alias set`·`gh extension install` 등과 모르는 gh 명령(별칭·확장 호출), `curl`·`wget`·`tar`·`unzip` 이 작업 폴더 밖에 쓰는 호출(긴 옵션 줄임 `--outp`·`--dir`, `curl -K`·`wget -e`·`tar -P`·`unzip -:` 포함). 해석하지 못하는 모양은 거부함(모르면 거부): `xargs`·`parallel` 로 인자를 받는 판정 대상 명령, `env -S`, 판정에 쓰는 인자 자리의 변수·치환(`gh api … $A`·`"${ARR[@]}"`·`git push origin "$B"`), 변수로 정한 쓰기 대상(`$HOME`·`$TMPDIR`·`$PWD` 만 펼침). 인터프리터 한 줄 실행(`python -c`·`node -e` 등)은 파일·프로세스를 다루는 코드(`open`·`os.remove`·`shutil`·`fs`·`os.system`…)면 경로가 글자 그대로여도 거부하고, 표준 입력·heredoc 으로 넘기는 인터프리터 코드(`python3 - <<EOF`·`… | node`), `osascript -e 'do shell script …'`, 명령을 실행하거나 파일에 쓰는 awk 프로그램(`system()`·`print > f`)도 거부함. `gh pr close --delete-branch`·`gh workflow run`·`gh secret`/`variable set` 도 거부. 작업 브랜치 push(`git push -u origin HEAD`)와 `gh pr create` 는 그대로 됨. 거부된 일은 dispatcher 에 회신해 사용자 확인을 받거나 목록 밖 세션에 넘김.
+
+**한계 (Claude 세션)**: 명령 글자로 판정하므로 스크립트 파일을 써 두고 실행하거나(`python x.py`·`bash x.sh`) 인터프리터 코드가 실행 중에 만든 명령, 이미 있는 저장소 설정·별칭이 실행하는 명령은 원리상 못 막음. 이 모드는 '실수로 넘지 않게' 하는 장치이지 악의적인 작업 세션을 가두는 격리가 아님 — 목록에는 PR 까지 자율로 맡길 저장소만 넣을 것.
+
+알려진 우회 (4차 리뷰, 막지 않음 — 사용자가 직접 관리하는 환경 전제):
+- 표준 입력을 파일 이름으로 넘기는 인터프리터: `python3 /dev/stdin <<X`·`/dev/fd/0`, `node`·`perl`·`ruby /dev/stdin`, `awk -f /dev/stdin`·`awk -f -`, `python3 -m code`·`pdb`·`-i` (표준 입력을 코드로 실행)
+- 러너 경유: `uv run python - <<X`·`… | uv run python3`·`poetry run`·`npx`·`deno run -`·`bun run -` (명령 첫 이름만 판정)
+- 한 줄 코드의 우회 표현: `__builtins__.__dict__['open'](…)`·`posix.replace(…)` 처럼 판정 목록에 없는 이름
+- `osascript -l JavaScript` 의 `doShellScript`·Terminal `do script`, `gawk --source=…`, GNU `sed` 의 `e` 명령
+
+**Codex 세션**: Codex 에는 stoner guard hook 이 없음. 막아 주는 것은 Codex sandbox(`workspace-write`: 작업 폴더 밖 쓰기·네트워크 제한)뿐이고 확인 창은 뜨지 않음 — sandbox 를 넘는 명령은 확인 대신 실패함.
+
+**위험과 범위**: 목록 안 세션은 파일 수정·삭제·`git push`·`gh pr create` 등을 묻지 않고 실행함. 그래서 목록에는 "PR 까지 자율" 로 맡겨도 되는 저장소만 넣고, 운영 서버·돈이 걸린 코드·비밀값이 있는 폴더는 넣지 말 것. Claude 세션은 merge·릴리스·기본 브랜치 push 를 guard 가 거부하고, Codex 세션은 지시서와 저장소 보호 규칙(branch protection)으로 지킴. 남의 요청을 받은(표시가 붙은) 세션의 제한은 그대로 적용됨.
+
 ## 원격 답변 (권한 확인 버튼)
 
 세션이 권한 확인 창·질문에서 기다리면 stoner 가 채널로 보낼 수 있음 ([remote-answer v1](spec/remote-answer-v1.md)). 버튼을 눌러도 아래를 모두 통과해야 세션에 입력함:
@@ -52,6 +79,8 @@ stoner 는 내 에이전트, 내 채널, 그리고 (선택으로) 다른 사람 
 - 세션 터미널(cmux 탭·herdr pane)을 앎. 모르면 버튼 없이 "컴퓨터에서"
 
 위험한 명령 — 삭제, push·merge, 강제, 권한·시스템, 비밀값, 원격 실행, 종료 — 은 **버튼을 달지 않고** 내용도 가림. 긴 명령은 버튼보다 먼저 전체를 보내서 보지 못한 글을 승인하지 않게 함. dispatcher 가 살아 있으면 확인 창을 dispatcher 가 요약해 전할 수 있지만 승인은 사용자의 버튼 누름으로만 됨. dispatcher 자신은 멈추지 않게 확인 창 대신 거부되고, 열린 채 오래 남은 창은 화면을 확인한 뒤 Esc 로 닫음.
+
+웹 대시보드(`stoner top`, 쓰기 모드)의 **내 답 필요** 에서도 같은 경로로 권한을 허용·거부할 수 있음. 웹은 loopback·Host·Origin 검사와 토큰으로 지키지만, 토큰 파일은 같은 사용자로 도는 에이전트도 읽을 수 있음 — 그래서 에이전트가 자기 확인 창을 스스로 허용할 여지가 있다는 점을 알고 쓰는 선택(사용자 결정). 위험한 명령은 웹이 이 컴퓨터 화면이라 원문(비밀값 가림)을 보여 주고 '허용' 을 입력해야 허용됨. 웹에서 한 권한 답은 이벤트(`web_approval`)로 남음. 문제가 생기면 OS 확인 창을 한 번 더 거치게 바꿀 예정. 웹을 쓰지 않으려면 `stoner top --read-only`.
 
 Slack relay 모드에서는 권한 버튼·답장 입력이 기본 꺼짐(`slack_relay_remote`) — 장악된 relay 가 위조할 수 있어서. 그리고 relay 로 온 사용자 본인 메시지에도 guard 표시가 붙음(`slack_relay_guard`).
 

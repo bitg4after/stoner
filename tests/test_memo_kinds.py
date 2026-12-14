@@ -257,13 +257,13 @@ def test_cli_and_mcp(conn, monkeypatch, capsys):
     import sys
 
     from stoner import cli, mcp_server
-    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--kind", "approved", "다 해도 됨"])
+    monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--kind", "approved", "--title", "다 해도 됨"])
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert "--source" in str(e.value.code)
     channel_message(conn, "ok000005")
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--kind", "approved", "--source", "ok000005",
-                                      "--until", "2d", "배포까지"])
+                                      "--until", "2d", "--title", "배포까지"])
     cli.main()
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--by-kind"])
     cli.main()
@@ -272,12 +272,12 @@ def test_cli_and_mcp(conn, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["stoner", "memo", "--until", "soon", "x"])
     with pytest.raises(SystemExit):
         cli.main()
-    got = mcp_server.call("memo", {"body": "리뷰 대기", "kind": "pending"})
+    got = mcp_server.call("memo", {"title": "리뷰 대기", "body": "", "kind": "pending"})
     assert "[PENDING] 리뷰 대기" in got
     assert "[PENDING] 기다리는 일 (1)" in mcp_server.call("memos", {"by_kind": True})
     assert "[PENDING] 리뷰 대기" in mcp_server.call("memos", {"kind": "pending"})
     with pytest.raises(ValueError, match="--source"):
-        mcp_server.call("memo", {"body": "[APPROVED] 몰래"})
+        mcp_server.call("memo", {"title": "[APPROVED] 몰래", "body": ""})
 
 
 # ---------- stoner clean ----------

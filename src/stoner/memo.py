@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from stoner import i18n
 
 t = i18n.translator({
+    "새 메모는 제목 필수 → stoner memo --title \"한 줄 제목\" \"내용\"":
+        "A new memo needs a title → stoner memo --title \"one-line title\" \"body\"",
     "메모 #{id} 없음": "memo #{id} not found", "빈 메모": "empty memo",
     "메모 제목은 비어 있지 않은 한 줄이어야 함": "memo title must be one non-empty line",
     "제목": "Title", "본문": "Body",
@@ -462,6 +464,8 @@ def line(m: Memo, now: float, root: str = "") -> str:
     unit = (m.unit or "").removeprefix("untracked:").removeprefix(root.rstrip("/") + "/") if m.unit else "-"
     mark = "✓" if m.done_at else "·"
     first = title_preview(m.body)
+    if m.unit and first.startswith(f"[{unit}]"):  # 제목 앞 티켓 키가 붙은 작업과 같으면 한 번만 ([DP-1] [DP-1] …)
+        first = first[len(unit) + 2:].lstrip()
     if m.stored_kind and not first.startswith(TAGS[m.kind]):
         first = f"{TAGS[m.kind]} {first}"
     notes = [more] if (more := more_lines(m.body)) else []

@@ -52,6 +52,7 @@ class Word:
     vars: list = field(default_factory=list)  # 작은따옴표 밖의 $NAME·${...}
     glob: bool = False  # 따옴표·역슬래시 밖의 * ? [ { (셸이 파일 이름으로 펼침, readonly.py)
     assign: bool = False  # 따옴표 밖 NAME= 로 시작 (값은 따옴표여도 대입: LOG="$HOME/x" · A=(…))
+    bare: bool = False  # 큰따옴표 밖의 $NAME·$(…)·백틱 (bash 는 값을 낱말로 나누고 glob 으로 펼침, readonly.py)
 
 
 @dataclass
@@ -315,18 +316,21 @@ def lex(cmd: str) -> tuple[list[Simple], list[str]]:
             j = _close(cmd, i + 2)
             subs.append(cmd[i + 2:j])
             cur().value += "$()"
+            word.bare = True
             i = j + 1
             continue
         if c == "`":
             j = _tick_end(cmd, i + 1)
             subs.append(cmd[i + 1:j])
             cur().value += "$()"
+            word.bare = True
             i = j + 1
             continue
         if c == "$" and (m := _VAR.match(cmd, i)):
             w = cur()
             w.vars.append(m.group())
             w.value += m.group()
+            w.bare = True
             i = m.end()
             continue
         w = cur()
@@ -597,11 +601,14 @@ def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = Fal
     file_input = (command_only and not run_all and isinstance(first, Word)
                   and first.value in _HEREDOC_WRITERS and not first.vars)
     parts = []
+    leading = True  # 명령 이름 앞 자리 (do·then·sudo 같은 앞말·변수 대입만 지나옴)
     for i, w in enumerate(s.words):
         if isinstance(w, str):
             parts.append(w)
             continue
         target = i > 0 and isinstance(s.words[i - 1], str)  # > 파일 · < 파일
+        assign = leading and not target and is_assign(w)
+        leading = leading and (target or assign or (w.value in _PREFIX and not w.quoted))
         here_text = file_input and i > 0 and s.words[i - 1] == "<<<"
         if here_text:
             parts[-1] += "''"
@@ -611,6 +618,10 @@ def _render(s: Simple, run_all: bool, strict: bool = False, patterns: bool = Fal
             parts.append(" ".join(_q(v) for v in w.vars) or "''")
         elif target:  # 연산자에 붙여 씀 (>/dev/null·>&1 을 guard 가 원문처럼 알아보게)
             parts[-1] += _q(w.value)
+        elif assign:
+            # `이름=` 은 따옴표 밖에: 통째로 감싸면('out=$()') 다시 읽을 때 대입이 아니라 이름이 `out=$()` 인 명령이 됨
+            name, _, value = w.value.partition("=")
+            parts.append(f"{name}={_q(value) if value else ''}")
         else:
             parts.append(_q(w.value))
     if run_all or (strict and s.heredocs and _head(s)[0] not in _HEREDOC_WRITERS):
@@ -698,6 +709,7 @@ class Command:
     sep: str = ""
     quoted: list = field(default_factory=list)
     redirect_quoted: list = field(default_factory=list)
+    assigns: list = field(default_factory=list)  # 명령 앞의 변수 대입 낱말 (GIT_CONFIG=x git …)
 
 
 @dataclass
@@ -710,7 +722,7 @@ _DYNAMIC_EXEC = {"eval", "source", "."}
 
 
 def _command(s: Simple) -> Command:
-    argv, literal, redirs, quoted, rquoted = [], [], [], [], []
+    argv, literal, redirs, quoted, rquoted, assigns = [], [], [], [], [], []
     words = s.words
     leading = True
     for i, w in enumerate(words):
@@ -723,6 +735,7 @@ def _command(s: Simple) -> Command:
         if i > 0 and isinstance(words[i - 1], str) and words[i - 1] not in ("<<", "<<-"):
             continue  # 리다이렉트 대상 (heredoc 구분자는 lex 가 낱말로 넣지 않음)
         if leading and is_assign(w):
+            assigns.append(w.value)
             continue
         leading = False
         argv.append(w.value)
@@ -731,7 +744,7 @@ def _command(s: Simple) -> Command:
     name = _head(s)[0]
     run = name is not None and (_EXEC.fullmatch(name) is not None)
     return Command(argv, literal, redirs, "\n".join(s.heredocs) if run and s.heredocs else None, s.sep,
-                   quoted, rquoted)
+                   quoted, rquoted, assigns)
 
 
 def _dynamic_code(c: Command) -> bool:

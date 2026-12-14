@@ -11,7 +11,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, SystemTime};
 use stoner_native::py;
 use stoner_native::{db, delegate, mailbox, python, text, Delegate};
 
@@ -37,6 +39,9 @@ type R<T> = Result<T, Delegate>;
 struct Server {
     /// mcp_server.ROOT 처럼 시작할 때 한 번 정함
     root: String,
+    /// #234: 실행 파일 (띄운 경로, 그 경로의 실제 파일)·시작 시각. 업그레이드로 바뀌었는지 비교
+    exe: Option<(PathBuf, PathBuf)>,
+    started: SystemTime,
 }
 
 fn bad_arg<T>() -> R<T> {
@@ -109,7 +114,7 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
     if sender == "stoner" || sender.starts_with("external:") {
         return delegate("reserved sender");
     }
-    let mut kind = match a.get("kind") {
+    let kind = match a.get("kind") {
         None => "event",
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return bad_arg(),
@@ -190,34 +195,13 @@ fn send(conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
             }
         }
     }
-    let (mut to_type, mut to_value) = match to {
+    let (to_type, to_value) = match to {
         "broadcast" => ("broadcast", None),
         _ => match to.split_once(':') {
             Some((head, tail)) => (head, Some(tail.to_string())),
             None => (to, Some(String::new())),
         },
     };
-    if let Some(rt) = reply_to.filter(|s| !s.is_empty()) {
-        let orig: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT sender, ticket_key FROM message WHERE id = ?",
-                [rt],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((orig_sender, orig_ticket)) = orig else {
-            return delegate("답장 대상 없음");
-        };
-        if !db::session_exists(conn, &orig_sender)? {
-            return delegate("답장 대상 발신자가 세션이 아님");
-        }
-        kind = "reply";
-        to_type = "session";
-        to_value = Some(orig_sender);
-        if ticket.as_deref().is_none_or(str::is_empty) {
-            ticket = orig_ticket;
-        }
-    }
     // mailbox.send: 검증 실패(ValueError)는 Python 문구로
     let mut to_value = to_value.filter(|v| !v.is_empty());
     if !KINDS.contains(&kind)
@@ -518,6 +502,9 @@ fn needs_memo_formatting(a: &Args, body: &str) -> bool {
 impl Server {
     fn memo_add(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
         let body = s_req(a, "body")?;
+        if !a.get("title").is_some_and(|value| value.as_str().is_some_and(|title| !title.trim().is_empty())) {
+            return delegate("제목 없는 새 메모"); // Python 이 '제목 필수' 로 거절
+        }
         if needs_memo_formatting(a, body) {
             return delegate("메모 제목 처리");
         }
@@ -777,7 +764,76 @@ fn to_python(line: &str, id: Option<&Value>) -> Option<String> {
     }
 }
 
+/// #234: 지금 설치된 stoner-mcp(installed: opt 링크를 따른 경로)가 이 프로세스가 시작할 때의 파일(started_as: 실제 경로)과
+/// 다르면 (Homebrew 업그레이드, 같은 자리에 다시 빌드, 지워짐) 설치된 버전 ('?' = 모름). 같으면 None
+fn installed_instead(installed: &Path, started_as: &Path, started: SystemTime) -> Option<String> {
+    let Ok(now) = std::fs::canonicalize(installed) else {
+        return Some("?".into()); // 지워짐 (옛 Cellar 정리 등)
+    };
+    let rebuilt = std::fs::metadata(&now)
+        .and_then(|m| m.modified())
+        .is_ok_and(|m| m > started + Duration::from_secs(1));
+    if now == started_as && !rebuilt {
+        return None;
+    }
+    Some(cellar_version(&now).unwrap_or_else(|| "?".into()))
+}
+
+/// …/Cellar/stoner/<버전>/… 의 버전
+fn cellar_version(path: &Path) -> Option<String> {
+    let parts: Vec<_> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts
+        .windows(3)
+        .find(|w| w[0] == "Cellar" && w[1] == "stoner")
+        .map(|w| w[2].to_string())
+}
+
+impl Server {
+    fn stale_notice(&self) -> Option<String> {
+        let (exe, started_as) = self.exe.as_ref()?;
+        let installed = installed_instead(&python::current_install(exe), started_as, self.started)?;
+        let en = text::is_en(db::open().ok().as_ref());
+        let version = env!("CARGO_PKG_VERSION");
+        Some(text::text(
+            "mcp.stale_server",
+            en,
+            &[("version", version), ("installed", &installed)],
+        ))
+    }
+}
+
+/// 도구 결과에 안내 한 줄을 붙임 (오류 응답이면 오류 문구 뒤에)
+fn with_notice(resp: &str, notice: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(resp) else {
+        return resp.to_string();
+    };
+    if let Some(Value::Array(content)) = v.pointer_mut("/result/content") {
+        content.push(json!({"type": "text", "text": notice}));
+    } else if let Some(Value::String(msg)) = v.pointer_mut("/error/message") {
+        msg.push_str("\n\n");
+        msg.push_str(notice);
+    } else {
+        return resp.to_string();
+    }
+    py::dumps(&v)
+}
+
 fn respond(server: &Server, line: &str) -> Option<String> {
+    let resp = respond_plain(server, line)?;
+    let is_call = serde_json::from_str::<Value>(line)
+        .ok()
+        .is_some_and(|r| r.get("method").and_then(Value::as_str) == Some("tools/call"));
+    // 도구 호출일 때만 판정 (그 밖의 요청마다 파일·DB 를 보지 않게)
+    match is_call.then(|| server.stale_notice()).flatten() {
+        Some(notice) => Some(with_notice(&resp, &notice)),
+        None => Some(resp),
+    }
+}
+
+fn respond_plain(server: &Server, line: &str) -> Option<String> {
     // 해석 실패도 Python 에 넘김: Python json 은 짝 없는 서로게이트(\ud800) 같은 입력도 받아들임
     let Ok(req) = serde_json::from_str::<Value>(line) else {
         return to_python(line, None);
@@ -797,6 +853,11 @@ fn respond(server: &Server, line: &str) -> Option<String> {
 fn main() {
     let server = Server {
         root: db::work_root(),
+        exe: std::env::current_exe()
+            .ok()
+            .and_then(|e| Some((std::fs::canonicalize(&e).ok()?, e)))
+            .map(|(real, e)| (e, real)),
+        started: SystemTime::now(),
     };
     let mut reader = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -819,5 +880,53 @@ fn main() {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_upgraded_or_rebuilt_binary() {
+        let root = std::env::temp_dir().join(format!("stoner-mcp-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("Cellar/stoner/0.2.3/libexec/bin/stoner-mcp");
+        let new = root.join("Cellar/stoner/0.2.5/libexec/bin/stoner-mcp");
+        for p in [&old, &new] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let old = std::fs::canonicalize(&old).unwrap();
+        let new = std::fs::canonicalize(&new).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(installed_instead(&old, &old, later), None);
+        assert_eq!(
+            installed_instead(&new, &old, later).as_deref(),
+            Some("0.2.5")
+        );
+        // 같은 자리에 다시 빌드 (시작 뒤 수정)
+        let before = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(
+            installed_instead(&old, &old, before).as_deref(),
+            Some("0.2.3")
+        );
+        // 지워짐
+        assert_eq!(
+            installed_instead(&root.join("gone/stoner-mcp"), &old, later).as_deref(),
+            Some("?")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notice_goes_after_result_or_error() {
+        let ok = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a"}],"isError":true}}"#;
+        let v: Value = serde_json::from_str(&with_notice(ok, "N")).unwrap();
+        assert_eq!(v["result"]["content"][1]["text"], "N");
+        let err = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"m"}}"#;
+        let v: Value = serde_json::from_str(&with_notice(err, "N")).unwrap();
+        assert_eq!(v["error"]["message"], "m\n\nN");
+        assert_eq!(with_notice("not json", "N"), "not json");
     }
 }

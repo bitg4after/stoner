@@ -2,7 +2,7 @@
 
 const labels = {
   ko: {
-    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "리포트"],
+    views: ["할 일", "세션", "작업", "이벤트", "메시지", "메모", "설정", "문서", "리포트"],
     navigation: "현황 화면", search: "현재 목록 검색", filter: "필터", all: "전체",
     taskStates: "할 일 상태", taskTag: "태그", allTags: "모든 태그",
     stateLabels: {"": "ALL", working: "진행 중", "waiting-user": "내 답 필요", quiet: "⚠ 조용", idle: "IDLE", review: "리뷰",
@@ -10,21 +10,29 @@ const labels = {
     audience: "메시지 대상", everyone: "모든 대상", user: "사용자", agent: "에이전트",
     delivery: "전달 상태", everyStatus: "모든 상태", stone: "돌멩이 터뜨리기", references: "관련 링크",
     count: (visible, total) => `${visible} / ${total}개 표시`,
+    docCount: total => `문서 ${total}개`, itemCount: total => `${total}개`, changedCount: n => `바꾼 값 ${n}`,
+    expandAll: "모두 펼치기", collapseAll: "모두 접기",
     loading: "연결 중…", live: "갱신 중", empty: "항목 없음", close: "상세 닫기",
     auth: "이 로컬 주소에 저장된 접속 토큰이 없음. 터미널에 나온 전체 주소를 한 번 열어 주세요.",
     offline: "로컬 서버에 연결할 수 없음. 서버를 다시 띄웠다면 새 주소를 열어 주세요.",
     missing: "Stoner DB 없음. DB가 생기면 자동으로 다시 조회.",
     schema: "현재 Stoner와 DB 스키마가 맞지 않음.",
     unavailable: "갱신 실패. 이전 화면 표시 중.", noData: "조회 실패. 다시 연결 중.",
-    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송",
+    outside: "현재 목록에 해당 항목이 없음.", edit: "편집", newMemo: "메모 작성", compose: "메시지 전송", askKinds: {permission: "권한 확인 기다림", choice: "보기 선택 기다림", question: "글 답 기다림", reply: "회신 기다림"},
+    askNotes: {tab: "탭 확인창 대기 — 웹으로 보내지 않은 창이라 컴퓨터(그 탭)에서 답해야 함", codex: "Codex 확인창 — 웹·채널로 답할 수 없음, Codex 탭에서 답해 주세요", reply: "사용자 답 대기 — 메시지로 답해 주세요"},
+    askElsewhere: "이 화면은 보기 전용 (stoner top --read-only)", allow: "허용", deny: "거부", typeAllow: "'허용' 입력",
+    askDanger: kind => `⚠ 위험 확인 (${kind}) — 명령을 확인하고 '허용' 을 입력해야 허용됨`, confirmDanger: "'허용' 을 입력해야 함", askReply: "답", permissionAtTerminal: "권한은 채널 버튼이나 컴퓨터에서만 답함", noOwner: "맡은 세션 없음", ownerEnded: "맡은 세션 끝남",
     cancel: "취소", save: "저장", send: "보내기", nextStep: "다음 단계", subject: "제목", body: "내용", recipient: "받는 세션",
     saving: "저장 중…", stored: "저장됨", sent: "메시지를 전송 대기열에 넣음",
     selectSession: "세션 이름, 에이전트 또는 ID 검색", noSessions: "보낼 수 있는 세션이 없음.", noSessionMatch: "일치하는 세션 없음",
     editTags: "태그 편집", addTag: "붙일 태그 검색", removeTag: name => `#${name} 제거`, noTags: "붙은 태그 없음",
     newTag: name => `#${name} 등록하고 추가`, newTagDescription: name => `#${name} 설명`,
     tagDefinition: "새 태그 이름과 설명을 확인해 주세요.",
+    editJson: "JSON 편집", jsonHint: "화면에서 고칠 수 있는 키만. 하나라도 틀리면 아무것도 저장 안 함.",
+    invalidJson: "JSON 객체({\"키\": \"값\"})로 입력해 주세요. 값은 모두 문자열.",
+    readOnlySetting: "여기서 고칠 수 없는 키 (터미널에서 바꿔야 함)", invalidSetting: "값이 맞지 않는 키",
     editTaskState: "상태 변경", taskState: "상태", waitingDetails: "대기 대상 또는 이유",
-    taskDetailTags: "태그", taskDone: "완료 처리", lastActivity: "마지막 활동",
+    taskDetailTags: "태그", taskDone: "완료 처리", flow: "흐름 (요청 → 배정 → 회신)", thisMessage: "지금 보는 메시지", lastActivity: "마지막 활동",
     waitingNoteHint: "예: Dispatcher 세션의 검토 결과 대기", waitingNote: text => `대기 설명: ${text}`,
     noWaitingNote: "대기 대상 미기록",
     availableTags: "추가할 수 있는 태그", noTagMatch: "일치하는 태그 없음",
@@ -43,6 +51,7 @@ const labels = {
     weeklyTitle: "주간 리포트", weeklySummary: "요약 포함", weeklyPublish: "HTML 발행",
     weeklyGenerating: "주간 HTML 리포트 생성 중. 다른 탭에서 계속 작업할 수 있음.",
     weeklyPublished: "주간 HTML 리포트 발행 완료.", weeklyHistory: "주간 발행 이력", weeklyEmpty: "발행된 리포트 없음.",
+    weeklyDetails: "상세보기", weeklyOlder: "이전 발행 {n}건", weeklyEarlier: "이전 발행",
     weeklyOpen: "HTML 리포트 열기", weeklyClose: "알림 닫기",
     reportSummaryFailed: "요약 생성에 실패해 요약 없이 발행함.",
     reportSummaryUnapproved: "터미널에서 요약 명령을 먼저 승인해 주세요.",
@@ -50,7 +59,7 @@ const labels = {
     reportGenerateFailed: "주간 리포트 생성에 실패함.", reportBusy: "이미 리포트를 처리 중임.", reportDisabled: "리포트 기능이 꺼져 있음."
   },
   en: {
-    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Report"],
+    views: ["Tasks", "Sessions", "Work", "Events", "Messages", "Memos", "Settings", "Docs", "Report"],
     navigation: "Dashboard views", search: "Search this list", filter: "Filter", all: "All",
     taskStates: "Task status", taskTag: "Tag", allTags: "All tags",
     stateLabels: {"": "ALL", working: "In progress", "waiting-user": "Needs you", quiet: "⚠ Quiet", idle: "IDLE", review: "Review",
@@ -58,21 +67,29 @@ const labels = {
     audience: "Message audience", everyone: "All audiences", user: "People", agent: "Agents",
     delivery: "Delivery status", everyStatus: "All statuses", stone: "Burst the stone", references: "Related links",
     count: (visible, total) => `Showing ${visible} of ${total}`,
+    docCount: total => `${total} documents`, itemCount: total => `${total}`, changedCount: n => `${n} changed`,
+    expandAll: "Expand all", collapseAll: "Collapse all",
     loading: "Connecting…", live: "Live", empty: "No items", close: "Close details",
     auth: "No valid token is saved for this local address. Open the full URL printed in the terminal once.",
     offline: "Cannot reach the local server. If it was restarted, open the new URL.",
     missing: "Stoner database missing. Waiting for it to appear.",
     schema: "This dashboard and the database schema are incompatible.",
     unavailable: "Refresh failed. Showing the last result.", noData: "Could not load data. Reconnecting.",
-    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message",
+    outside: "This item is outside the current list.", edit: "Edit", newMemo: "New memo", compose: "Send message", askKinds: {permission: "Waiting for a permission", choice: "Waiting for a choice", question: "Waiting for a written answer", reply: "Waiting for a reply"},
+    askNotes: {tab: "Prompt waiting in its tab — it was not sent here, answer at the computer", codex: "Codex prompt — cannot be answered from the web or a channel, answer in the Codex tab", reply: "Waiting for your reply — answer with a message"},
+    askElsewhere: "This view is read-only (stoner top --read-only)", allow: "Allow", deny: "Deny", typeAllow: "type 'allow'",
+    askDanger: kind => `⚠ Risky action (${kind}) — check the command and type 'allow' to allow`, confirmDanger: "Type 'allow' first", askReply: "Answer", permissionAtTerminal: "Permissions are answered only with channel buttons or at the computer", noOwner: "no owning session", ownerEnded: "owning session ended",
     cancel: "Cancel", save: "Save", send: "Send", nextStep: "Next step", subject: "Subject", body: "Body", recipient: "Recipient session",
     saving: "Saving…", stored: "Saved", sent: "Message queued",
     selectSession: "Search session name, agent or ID", noSessions: "No sessions available.", noSessionMatch: "No matching sessions",
     editTags: "Edit tags", addTag: "Search tags to add", removeTag: name => `Remove #${name}`, noTags: "No tags attached",
     newTag: name => `Create and add #${name}`, newTagDescription: name => `Description for #${name}`,
     tagDefinition: "Check the new tag name and description.",
+    editJson: "Edit as JSON", jsonHint: "Only keys editable here. If any entry is wrong, nothing is saved.",
+    invalidJson: "Enter a JSON object ({\"key\": \"value\"}). Every value must be a string.",
+    readOnlySetting: "Key not editable here (change it in a terminal)", invalidSetting: "Key with an invalid value",
     editTaskState: "Change status", taskState: "Status", waitingDetails: "Waiting session or reason",
-    taskDetailTags: "Tags", taskDone: "Mark as done", lastActivity: "Last activity",
+    taskDetailTags: "Tags", taskDone: "Mark as done", flow: "Flow (request → assignment → reply)", thisMessage: "This message", lastActivity: "Last activity",
     waitingNoteHint: "For example, waiting for the Dispatcher session’s review", waitingNote: text => `Waiting details: ${text}`,
     noWaitingNote: "Waiting session not recorded",
     availableTags: "Available tags", noTagMatch: "No matching tags",
@@ -91,6 +108,7 @@ const labels = {
     weeklyTitle: "Weekly report", weeklySummary: "Include summary", weeklyPublish: "Publish HTML",
     weeklyGenerating: "Generating the weekly HTML report. You can keep working in other tabs.",
     weeklyPublished: "Weekly HTML report published.", weeklyHistory: "Weekly publication history", weeklyEmpty: "No published reports.",
+    weeklyDetails: "Details", weeklyOlder: "{n} earlier", weeklyEarlier: "Earlier publication",
     weeklyOpen: "Open HTML report", weeklyClose: "Dismiss notification",
     reportSummaryFailed: "The summary failed. The report was published without it.",
     reportSummaryUnapproved: "Approve the summary command in the terminal first.",
@@ -99,18 +117,18 @@ const labels = {
     reportDisabled: "Reports are disabled."
   }
 };
-const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "report"];
+const views = ["tasks", "sessions", "work", "events", "messages", "memos", "settings", "docs", "report"];
 const primaryTaskStates = ["", "waiting-user", "quiet", "working", "idle", "done"];
 const taskStateGroups = {review: "working", "waiting-session": "waiting-user", "owner-ended": "idle"};
 const editableTaskStates = ["working", "waiting-user", "review", "waiting-session", "done", "failed", "declined"];
-const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0};
+const keyColumn = {tasks: 2, sessions: 2, work: 2, events: 1, messages: 1, memos: 1, settings: 0, docs: 0};
 const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
-  "session-tags", "session-worktrees", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
+  "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
   "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
-  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries"].map(id => [id, element(id)]));
+  "weekly-result", "weekly-history", "weekly-history-title", "weekly-empty", "weekly-entries", "toggle-sections"].map(id => [id, element(id)]));
 const interval = Number(document.documentElement.dataset.interval);
 const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
@@ -221,6 +239,7 @@ function visibleRows(state) {
 
 function chooseRow(id) {
   states[active].selected = id;
+  if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
   for (const row of ui.rows.children) {
     if (!row.dataset.id) continue;
     row.dataset.selected = row.dataset.id === id;
@@ -322,7 +341,7 @@ function renderRows(state, preserveSelect = true) {
   }
   const detailFocused = ui.detail.contains(control);
   if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
-  ui.rows.replaceChildren(...rows.map(row => {
+  const built = rows.map(row => {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
@@ -342,6 +361,10 @@ function renderRows(state, preserveSelect = true) {
           note.className = "task-status-note";
           td.append(note);
         }
+      } else if (active === "settings" && index === 2 && row.lock) {  // 설명 + 🔒 이유는 작은 보조 글
+        const lock = node("small", row.lock);
+        lock.className = "setting-lock";
+        td.append(node("span", text.split(" · 🔒 ")[0]), lock);
       } else if (active === "settings" && index === 1 && writable && row.edit) {
         td.append(settingControl(row));
       } else if (active !== "settings" && index === keyColumn[active]) {
@@ -369,6 +392,7 @@ function renderRows(state, preserveSelect = true) {
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");
           td.append(note);
         }
+        if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
         if (active === "sessions" && row.worktree) {
           const meta = node("div");
           meta.className = "row-worktree";
@@ -387,13 +411,200 @@ function renderRows(state, preserveSelect = true) {
       tr.append(td);
     });
     return tr;
-  }));
+  });
+  ui.rows.replaceChildren(...(["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built));
+  renderSectionToggle();
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
   if (!ui.count.hidden) ui.count.textContent = words().count(rows.length, state.data.rows.length);
   placeDetail();
   if (detailFocused) control.focus({preventScroll: true});
   else if (focused) focusRow(focused);
+}
+
+// 설정: 핵심 설정(section 없음)은 위에 늘 보이고, 나머지는 주제 머리줄을 눌러 펼침. 검색 중이면 모두 펼침
+// 열린 섹션은 기억함 (다시 열어도 그대로). 저장소를 못 쓰면 이 탭에서만
+const sectionsKey = "stoner-top-open-sections";
+const openSections = new Set((() => {
+  try {
+    return JSON.parse(localStorage.getItem(sectionsKey) || "[]");
+  } catch {
+    return [];
+  }
+})());
+let openedSection = null;  // 방금 연 섹션: 그 행들만 나타나는 효과
+
+function saveSections() {
+  try {
+    localStorage.setItem(sectionsKey, JSON.stringify([...openSections]));
+  } catch {
+    // Storage may be disabled.
+  }
+}
+
+function toggleSection(state, section, open) {
+  if (open) openSections.add(section);
+  else openSections.delete(section);
+  openedSection = open ? section : null;
+  saveSections();
+  renderRows(state, false);
+  ui.rows.querySelector(`.section-head[data-section="${CSS.escape(section)}"]`)?.focus({preventScroll: true});
+}
+
+function settingSections(state, rows, built) {
+  const searching = Boolean(state.search.trim());
+  const out = [];
+  let current = null;
+  rows.forEach((row, index) => {
+    const section = row.section || "";
+    const open = searching || openSections.has(section);
+    if (section && section !== current) {
+      current = section;
+      const members = rows.filter(item => item.section === section);
+      const tr = node("tr");
+      tr.className = "setting-section";
+      const th = node("th");
+      th.colSpan = row.cells.length;
+      th.scope = "rowgroup";
+      // 머리줄 전체가 버튼: 돌아가는 화살표 + 제목 + 개수 배지 (설정은 바뀐 값 수도)
+      const button = node("button");
+      button.type = "button";
+      button.className = "section-head";
+      button.dataset.section = section;
+      button.setAttribute("aria-expanded", String(open));
+      const chevron = node("span");
+      chevron.className = "chevron";
+      chevron.setAttribute("aria-hidden", "true");
+      const badges = node("span");
+      badges.className = "section-badges";
+      badges.append(node("span", active === "docs" ? words().docCount(members.length) : words().itemCount(members.length)));
+      const changed = members.filter(item => item.changed).length;
+      if (active === "settings" && changed) {
+        const badge = node("span", words().changedCount(changed));
+        badge.className = "changed";
+        badges.append(badge);
+      }
+      button.append(chevron, node("span", section), badges);
+      button.addEventListener("click", () => toggleSection(state, section, !open));
+      button.addEventListener("keydown", event => {  // ↑↓ 로 섹션 머리줄 사이 이동
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        const heads = [...ui.rows.querySelectorAll(".section-head")];
+        const next = heads[heads.indexOf(button) + (event.key === "ArrowDown" ? 1 : -1)];
+        if (next) {
+          event.preventDefault();
+          next.focus();
+        }
+      });
+      th.append(button);
+      tr.append(th);
+      out.push(tr);
+    }
+    if (!section || open) {
+      if (section) built[index].classList.add("in-section");  // 머리줄 아래로 들여쓴 하위 행
+      if (section && section === openedSection) built[index].classList.add("section-appear");
+      out.push(built[index]);
+    }
+  });
+  openedSection = null;
+  return out;
+}
+
+ui["toggle-sections"].addEventListener("click", () => {
+  const state = states[active];
+  const sections = [...new Set((state.data?.rows || []).map(row => row.section).filter(Boolean))];
+  const openAll = !sections.every(section => openSections.has(section));
+  sections.forEach(section => openAll ? openSections.add(section) : openSections.delete(section));
+  saveSections();
+  renderRows(state, false);
+  renderSectionToggle();
+});
+
+function renderSectionToggle() {
+  const toggle = ui["toggle-sections"];
+  const state = states[active];
+  const sections = [...new Set((state.data?.rows || []).map(row => row.section).filter(Boolean))];
+  toggle.hidden = !["settings", "docs"].includes(active) || !sections.length;
+  toggle.textContent = sections.every(section => openSections.has(section)) ? words().collapseAll : words().expandAll;
+}
+
+// 문서: 서버가 바꾼 HTML (글은 모두 escape, 링크는 문서 안·머리글·http(s) 만). 문서 안 링크는 그 문서로, 머리글 링크는 그 자리로
+const docViews = new Map();
+
+// mermaid: 함께 들어 있는 /vendor/mermaid.min.js 를 mermaid 블록이 있는 문서를 처음 열 때만 불러옴 (CDN 안 씀).
+// securityLevel strict, 그리지 못한 블록은 코드 그대로
+let mermaidReady;
+
+function loadMermaid() {
+  mermaidReady ??= new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "/vendor/mermaid.min.js";
+    script.onload = () => {
+      const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+      // HTML 글상자(foreignObject)는 잰 크기와 그린 글꼴이 달라 글자가 잘림 → SVG 글자로 그리고 대시보드 글꼴로 맞춤
+      const fontFamily = getComputedStyle(document.body).fontFamily;
+      window.mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "neutral",
+        fontFamily, themeVariables: {fontFamily}, htmlLabels: false, flowchart: {htmlLabels: false}});
+      resolve(window.mermaid);
+    };
+    script.onerror = reject;
+    document.head.append(script);
+  });
+  return mermaidReady;
+}
+
+async function renderMermaid(view) {
+  let mermaid;
+  try {
+    mermaid = await loadMermaid();
+  } catch {
+    return;
+  }
+  let index = 0;
+  for (const block of view.querySelectorAll("pre[data-mermaid]")) {
+    try {
+      // SVG 글자는 <b>·<i> 같은 꾸밈 태그를 글자 그대로 보여 줌 → 그리기 전에 뺌 (<br> 줄바꿈은 mermaid 가 처리)
+      const source = block.textContent.replace(/<\/?(b|i|u|em|strong|small|code)\s*>/gi, "");
+      const {svg} = await mermaid.render(`mermaid-${Date.now()}-${index++}`, source);
+      const figure = node("figure");
+      figure.className = "mermaid-diagram";
+      figure.innerHTML = svg;
+      block.replaceWith(figure);
+    } catch {
+      block.dataset.mermaidFailed = "";  // 코드 블록 그대로 둠
+    }
+  }
+}
+
+function docView(row) {
+  const key = `${language}:${row.id}:${row.html.length}`;
+  if (docViews.has(key)) return docViews.get(key);
+  const view = node("article");
+  view.className = "doc-view";
+  view.innerHTML = row.html;
+  view.addEventListener("click", event => {
+    const link = event.target.closest("a[data-doc], a[data-anchor]");
+    if (!link) return;
+    event.preventDefault();
+    const scroll = () => link.dataset.anchor && document.getElementById(link.dataset.anchor)?.scrollIntoView({block: "start"});
+    const target = link.dataset.doc;
+    if (target && target !== row.id && states.docs.data?.rows.some(item => item.id === target)) {
+      const section = states.docs.data.rows.find(item => item.id === target).section;
+      if (section) openSections.add(section);
+      states.docs.selected = target;
+      renderRows(states.docs, false);
+      renderDetail();
+      requestAnimationFrame(() => {
+        const anchor = link.dataset.anchor && document.getElementById(link.dataset.anchor);
+        if (anchor) anchor.scrollIntoView({block: "start"});
+        else ui.detail.scrollTop = 0;
+      });
+    } else {
+      scroll();
+    }
+  });
+  if (view.querySelector("pre[data-mermaid]")) renderMermaid(view);
+  docViews.set(key, view);
+  return view;
 }
 
 function focusRow(id) {
@@ -469,6 +680,37 @@ function sessionDetails(row) {
   if (focused) element(focused)?.firstChild.focus({preventScroll: true});
 }
 
+function threadDetails(row) {
+  const steps = active === "messages" ? row.thread || [] : [];
+  ui.thread.hidden = !steps.length;
+  ui["thread-title"].textContent = words().flow;
+  const focused = ui.thread.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  const listed = new Set((states.messages.data?.rows || []).map(item => item.id));
+  ui["thread-steps"].replaceChildren(...steps.map(([id, depth, when, label, route, subject]) => {
+    const item = node("li");
+    item.style.setProperty("--depth", Math.min(depth, 4));
+    const current = id === row.id;
+    item.dataset.current = String(current);
+    const head = node("span", `${label} · ${route}`);
+    head.className = "thread-head";
+    const time = node("time", when.slice(5, 16));
+    time.title = when;
+    const text = subject || (current ? words().thisMessage : "");
+    let title = node("span", text);
+    if (!current && listed.has(id)) {
+      title = node("button", text || `#${id}`);
+      title.type = "button";
+      title.dataset.id = id;
+      title.addEventListener("click", () => chooseRow(id));
+    }
+    title.classList.add("thread-subject");
+    if (current) item.setAttribute("aria-current", "true");
+    item.append(time, head, title);
+    return item;
+  }));
+  if (focused) ui["thread-steps"].querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+}
+
 function renderDetail() {
   const row = chosen(states[active]);
   ui.detail.hidden = !row;
@@ -484,11 +726,12 @@ function renderDetail() {
     link.rel = "noopener noreferrer";
     return link;
   });
-  const internalLinks = row.links.map(([view, id, label]) => {
+  const internalLinks = row.links.flatMap(([view, id, label]) => {
     const button = node("button", "↗ " + label);
     button.type = "button";
     button.addEventListener("click", () => openView(view, id));
-    return button;
+    // 작업: 세션 이동 옆에 메시지 (할 일 탭과 같은 보내기 창)
+    return active === "work" && view === "sessions" && writable ? [button, taskMessageButton({to: id})] : [button];
   });
   const relatedView = ["sessions", "work", "events"].includes(active);
   ui.references.replaceChildren(...externalLinks, ...(relatedView ? internalLinks : []));
@@ -543,7 +786,12 @@ function renderDetail() {
     }));
   if (focusedAction && !focusedAction.hidden && !focusedAction.disabled) focusedAction.focus({preventScroll: true});
   sessionDetails(row);
-  ui.links.replaceChildren(...(relatedView ? [] : internalLinks));
+  threadDetails(row);
+  const message = task && writable && row.message ? taskMessageButton(row.message) : null;
+  const ask = task && row.ask ? askPanel(row) : null;
+  const doc = active === "docs" && row.html != null ? docView(row) : null;
+  ui.links.replaceChildren(...(ask ? [ask] : []), ...(relatedView ? [] : internalLinks), ...(message ? [message] : []),
+    ...(doc ? [doc] : []));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
@@ -600,6 +848,10 @@ function renderReport(periods) {
 function render() {
   const state = states[active];
   document.documentElement.lang = language;
+  renderSectionToggle();
+  // 정리(AI) 는 할 일·작업·세션 화면의 도구 (버튼 하나·백그라운드 작업 하나를 같이 씀)
+  const clean = element("clean-open");
+  if (clean) clean.hidden = !writable || !["tasks", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
   ui.views.setAttribute("aria-label", words().navigation);
   ui.search.placeholder = words().search;
@@ -619,13 +871,13 @@ function render() {
     if (views[index] === "report") button.classList.add("report-nav");
   });
 
-  ui["new-item"].hidden = !writable || !["memos", "messages"].includes(active);
-  ui["new-item"].textContent = active === "memos" ? words().newMemo : words().compose;
+  ui["new-item"].hidden = !writable || !["memos", "messages", "settings"].includes(active);
+  ui["new-item"].textContent = active === "memos" ? words().newMemo : active === "settings" ? words().editJson : words().compose;
   const isReport = active === "report";
   renderWeekly();
   ui.results.dataset.view = active;
   ui.results.hidden = isReport;
-  ui.controls.hidden = isReport || active === "settings";
+  ui.controls.hidden = isReport;
   ui.report.hidden = !isReport;
   if (isReport) {
     ui.detail.hidden = true;
@@ -1009,16 +1261,137 @@ function recipientPicker(context) {
   };
 }
 
-async function openEditor(view, row, editingState = false) {
+// 내 답 필요: 맡은 세션이 기다리는 확인을 보여 주고, 보기·글 질문은 여기서 답함 (권한은 채널 버튼·컴퓨터에서)
+const askPanels = new Map();
+
+function askPanel(row) {
+  const {ask} = row;
+  const key = `${row.id}:${ask.token || ask.summary}:${ask.note || ""}:${ask.options.join("\n")}`;
+  if (askPanels.has(key)) return askPanels.get(key);
+  const box = node("section");
+  box.className = "task-ask";
+  box.append(node("strong", words().askKinds[ask.kind] || ask.kind));
+  const said = [ask.tool, ask.summary].filter(Boolean).join(" · ");
+  if (said) box.append(node("p", said));
+  const status = node("span");
+  status.setAttribute("role", "status");
+  const controls = () => box.querySelectorAll("button, input");
+  async function send(answer, confirm) {
+    controls().forEach(el => { el.disabled = true; });
+    status.textContent = words().saving;
+    try {
+      const {ok, result} = await postWrite(ask.path || `/api/tasks/${encodeURIComponent(row.id)}/answer`,
+        {token: ask.token, answer, ...(confirm ? {confirm} : {})},
+        crypto.randomUUID());
+      status.textContent = ok ? result.result : words()[result.error] || words().saveFailed;
+      if (ok && active === "tasks") {
+        stopPolling();
+        poll();
+      }
+    } catch {
+      status.textContent = words().offline;
+    }
+    controls().forEach(el => { el.disabled = false; });
+  }
+  if (ask.note) {
+    // 웹에서 못 답하는 확인: 이유를 보이고, 보기는 글로만. 회신 보기는 맡은 세션에 그 보기로 회신 (메시지)
+    box.append(node("p", words().askNotes[ask.note] || ask.note));
+    const reply = ask.kind === "reply" && writable && row.message?.to ? row.message : null;
+    ask.options.forEach((label, index) => {
+      if (!reply) {
+        box.append(node("p", `${index + 1}. ${label}`));
+        return;
+      }
+      const button = node("button", `${index + 1}. ${label}`);
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        controls().forEach(el => { el.disabled = true; });
+        status.textContent = words().saving;
+        try {
+          const {ok, result} = await postWrite("/api/messages",
+            {to: reply.to, replyTo: reply.replyTo, subject: "", body: label}, crypto.randomUUID());
+          status.textContent = ok ? words().sent : words()[result.error] || words().saveFailed;
+        } catch {
+          status.textContent = words().offline;
+        }
+        controls().forEach(el => { el.disabled = false; });
+      });
+      box.append(button);
+    });
+  } else if (!writable || !ask.token) {
+    box.append(node("p", words().askElsewhere));
+  } else if (ask.kind === "permission") {
+    // 권한: 허용·거부. 위험 확인은 명령 원문을 보여 주고 '허용' 을 입력해야 허용
+    if (ask.danger) {
+      const warn = node("p", words().askDanger(ask.danger));
+      warn.className = "task-ask-danger";
+      box.append(warn);
+    }
+    const actions = node("div");
+    actions.className = "task-ask-actions";
+    const allow = node("button", "✓ " + words().allow);
+    const deny = node("button", "✕ " + words().deny);
+    allow.type = deny.type = "button";
+    allow.className = "task-ask-allow";
+    deny.addEventListener("click", () => send("n"));
+    if (ask.danger) {
+      const typed = node("input");
+      typed.placeholder = words().typeAllow;
+      typed.setAttribute("aria-label", words().typeAllow);
+      allow.disabled = true;
+      typed.addEventListener("input", () => { allow.disabled = !["허용", "allow"].includes(typed.value.trim()); });
+      allow.addEventListener("click", () => send("y", typed.value.trim()));
+      actions.append(typed);
+    } else {
+      allow.addEventListener("click", () => send("y"));
+    }
+    actions.append(allow, deny);
+    box.append(actions);
+  } else if (ask.kind === "choice") {
+    ask.options.forEach((label, index) => {
+      const button = node("button", `${index + 1}. ${label}`);
+      button.type = "button";
+      button.addEventListener("click", () => send(String(index + 1)));
+      box.append(button);
+    });
+  } else {
+    const form = node("form");
+    const input = node("input");
+    input.maxLength = 2000;
+    input.setAttribute("aria-label", words().askReply);
+    const button = node("button", words().send);
+    button.type = "submit";
+    form.append(input, button);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (input.value.trim()) send(input.value);
+    });
+    box.append(form);
+  }
+  box.append(status);
+  askPanels.set(key, box);
+  return box;
+}
+
+function taskMessageButton({to, replyTo, reason}) {
+  const button = node("button", "✉ " + words().compose + (reason ? " · " + words()[reason] : ""));
+  button.type = "button";
+  button.className = "task-message";
+  button.disabled = !to;
+  if (to) button.addEventListener("click", () => openEditor("messages", {id: to}, false, replyTo));
+  return button;
+}
+
+async function openEditor(view, row, editingState = false, replyTo = null) {
   if (!writable || ui.editor.open) return;
   const send = view === "messages";
   const data = editingState ? row.stateEdit : row?.edit;
-  const context = {view, id: send ? null : row?.id, data, editingState, requestId: crypto.randomUUID()};
+  const context = {view, id: send ? null : row?.id, data, editingState, replyTo, requestId: crypto.randomUUID()};
   editContext = context;
   ui["edit-fields"].replaceChildren();
   ui["edit-error"].hidden = true;
   ui["edit-title"].textContent = editingState ? words().editTaskState : send ? words().compose
-    : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
+    : view === "settings" ? words().editJson : view === "tasks" ? words().editTags : !row ? words().newMemo : words().edit;
   ui["save-edit"].textContent = send ? words().send : words().save;
   ui["cancel-edit"].textContent = words().cancel;
   ui["save-edit"].disabled = send;
@@ -1039,6 +1412,14 @@ async function openEditor(view, row, editingState = false) {
     title.maxLength = 240;
     title.required = true;
     editField("body", words().body, node("textarea"), data?.body).maxLength = 4000;
+  } else if (view === "settings") {
+    const editable = (states.settings.data?.rows || []).filter(item => item.edit?.value !== undefined);
+    context.values = Object.fromEntries(editable.map(item => [item.edit.key, item.edit.value]));
+    context.versions = Object.fromEntries(editable.map(item => [item.edit.key, item.edit.version]));
+    ui["edit-fields"].append(node("p", words().jsonHint));
+    const json = editField("json", "JSON", node("textarea"), JSON.stringify(context.values, null, 2));
+    json.spellcheck = false;
+    json.className = "json-input";
   } else if (send) {
     setRecipients = recipientPicker(context);
     editField("subject", words().subject, node("input")).maxLength = 160;
@@ -1124,9 +1505,25 @@ ui["edit-form"].addEventListener("submit", async event => {
   } else if (view === "memos" && id) {
     if (values.title === data.title && values.body === data.body) return ui.editor.close();
     payload = {title: values.title, body: values.body, version: data.version};
+  } else if (view === "settings") {
+    let parsed;
+    try {
+      parsed = JSON.parse(values.json);
+    } catch {
+      return editError("invalidJson");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+        || Object.values(parsed).some(value => typeof value !== "string")) return editError("invalidJson");
+    const changed = Object.keys(parsed).filter(key => parsed[key] !== editContext.values[key]);
+    if (!changed.length) return ui.editor.close();
+    payload = {
+      values: Object.fromEntries(changed.map(key => [key, parsed[key]])),
+      versions: Object.fromEntries(changed.map(key => [key, editContext.versions[key] ?? ""]))
+    };
   } else if (view === "messages") {
     if (!editContext.recipient) return editError("invalid");
     payload = {to: editContext.recipient, subject: values.subject, body: values.body};
+    if (editContext.replyTo) payload.replyTo = editContext.replyTo;
   }
   saving = true;
   ui["save-edit"].disabled = true;
@@ -1135,7 +1532,10 @@ ui["edit-form"].addEventListener("submit", async event => {
   try {
     const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
-    if (!ok) return editError(result.error, result.detail);
+    if (!ok) {
+      return editError(result.error, view === "settings" && result.detail
+        ? `${words()[result.error] || words().saveFailed} · ${result.detail}` : result.detail);
+    }
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
     if (active === view) {
@@ -1155,6 +1555,7 @@ ui["edit-form"].addEventListener("submit", async event => {
 
 let weeklyJob;
 let weeklyReports = [];
+const openWeeks = new Set();
 let weeklyTimer;
 let weeklyRequest;
 let startingWeekly = false;
@@ -1189,22 +1590,41 @@ function renderWeekly() {
   if (!reportTab) return;
   const date = new Intl.DateTimeFormat(language, {dateStyle: "medium"});
   const timestamp = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
-  const entries = weeklyReports.map(({id, week, publishedAt}) => {
-    const start = new Date(`${week}T00:00:00`);
-    const end = new Date(start);
-    end.setDate(start.getDate() + 6);
-    const row = node("li");
-    const link = node("a", date.formatRange(start, end));
+  const publication = ({id, publishedAt}, label) => {
+    const link = node("a", label);
     link.href = `/reports/${id}`;
     const published = new Date(publishedAt * 1000);
     const time = node("time", timestamp.format(published));
     time.dateTime = published.toISOString();
-    row.append(link, time);
+    return [link, time];
+  };
+  // 같은 주를 다시 발행하면 최신 것만 보이고, 이전 발행은 '상세보기' 안에 (history 는 주·발행 시각 내림차순)
+  const weeks = new Map();
+  for (const report of weeklyReports) weeks.set(report.week, [...weeks.get(report.week) || [], report]);
+  const entries = [...weeks].map(([week, [latest, ...older]]) => {
+    const start = new Date(`${week}T00:00:00`);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    const row = node("li");
+    row.append(...publication(latest, date.formatRange(start, end)));
+    if (older.length) {
+      const more = node("details");
+      more.open = openWeeks.has(week);
+      more.addEventListener("toggle", () => more.open ? openWeeks.add(week) : openWeeks.delete(week));
+      const list = node("ul");
+      list.append(...older.map(report => {
+        const item = node("li");
+        item.append(...publication(report, words().weeklyEarlier));
+        return item;
+      }));
+      more.append(node("summary", `${words().weeklyDetails} · ${words().weeklyOlder.replace("{n}", older.length)}`), list);
+      row.append(more);
+    }
     return row;
   });
   const focused = ui["weekly-entries"].contains(document.activeElement) ? document.activeElement.href : null;
   ui["weekly-entries"].replaceChildren(...entries);
-  if (focused) entries.find(row => row.firstChild.href === focused)?.firstChild.focus({preventScroll: true});
+  if (focused) [...ui["weekly-entries"].querySelectorAll("a")].find(link => link.href === focused)?.focus({preventScroll: true});
 }
 
 function pollWeeklySoon() {
