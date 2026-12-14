@@ -367,7 +367,10 @@ function renderRows(state, preserveSelect = true) {
     return;
   }
   const detailFocused = ui.detail.contains(control);
-  if (ui.detail.closest(".inline-detail")) ui.results.append(ui.detail);
+  // 좁은 화면: 상세가 든 행은 떼지 않고 둘레 행만 바꿈. 떼었다 붙이면 상세 안 입력 중 포커스·한글 조합이 풀림
+  const inline = ui.detail.closest(".inline-detail");
+  const keepInline = inline && compact.matches && rows.some(row => row.id === state.selected) ? inline : null;
+  if (inline && !keepInline) ui.results.append(ui.detail);
   const built = rows.map(row => {
     const tr = node("tr");
     tr.dataset.id = row.id;
@@ -439,7 +442,16 @@ function renderRows(state, preserveSelect = true) {
     });
     return tr;
   });
-  ui.rows.replaceChildren(...(["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built));
+  const items = ["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built;
+  const at = keepInline ? items.findIndex(tr => tr.dataset.id === state.selected) : -1;
+  if (at >= 0) {
+    [...ui.rows.children].forEach(child => { if (child !== keepInline) child.remove(); });
+    keepInline.before(...items.slice(0, at + 1));
+    keepInline.after(...items.slice(at + 1));
+  } else {
+    if (keepInline) ui.results.append(ui.detail);
+    ui.rows.replaceChildren(...items);
+  }
   renderSectionToggle();
   ui.empty.hidden = !state.data || rows.length > 0;
   ui.count.hidden = !state.data || rows.length === state.data.rows.length;
@@ -817,8 +829,10 @@ function renderDetail() {
   const message = task && writable && row.message ? taskMessageButton(row.message) : null;
   const ask = task && row.ask ? askPanel(row) : null;
   const doc = active === "docs" && row.html != null ? docView(row) : null;
-  ui.links.replaceChildren(...(ask ? [ask] : []), ...(relatedView ? [] : internalLinks), ...(message ? [message] : []),
-    ...(doc ? [doc] : []));
+  // 내 답 필요 패널은 같은 노드를 다시 쓰므로 떼지 않음: 떼었다 붙이면 답 입력 중 포커스·한글 조합이 풀림
+  const kept = ask && ui.links.firstElementChild === ask ? ask : null;
+  [...ui.links.children].forEach(child => { if (child !== kept) child.remove(); });
+  ui.links.append(...[ask, ...(relatedView ? [] : internalLinks), message, doc].filter(item => item && item !== kept));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
 
