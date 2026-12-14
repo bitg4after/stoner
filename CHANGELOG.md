@@ -6,6 +6,11 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Changed
+
+- Lane tabs (stoner-running · stoner-wait · stoner-idle) are now named `<state> <one-line task> · <session8>`: the task line comes from the handoff with the `[dispatcher / …]` header and `문제:`-style labels removed, and the state shows what a waiting tab needs (`🔐 push 승인`, `❓ 답 대기`) or `▶`/`⏸`/`✓`/`✗`/`↪` (handed over). Reassigned sessions with the same task are told apart by the session ID.
+- A session whose task moved to another session (reassigned or superseded) counts as handed over: it goes to idle marked `↪`. Question-ending text or replies from a handed-over or finished session no longer count as waiting, and such tabs leave stoner-wait.
+
 ### Fixed
 
 - Assignment failover no longer treats a worker waiting for the user as a dead session (the 12-12 relaunch chain). When the lease runs out while the session has an open permission prompt or question (an open wait, or a recorded prompt with no hook activity after it), it is neither woken nor relaunched; the dispatcher is told once per wait. A cmux message sent to a Claude tab no longer counts as reaching it — the answer window starts only once the session actually takes the wake notice — and stoner no longer types the wake notice into a tab showing a permission prompt. Each task is relaunched automatically at most twice across epochs; after that the dispatcher gets a "needs a look" notice instead, as it does for a live session that never takes the wake notice.
