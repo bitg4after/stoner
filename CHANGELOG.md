@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-15
+
 ### Changed
 
 - When a live Claude session leaves messages unread after the watchdog's own wake attempts, stoner now first asks the dispatcher (a `wake` event with the session ID) to wake it with a Claude desktop app session message, and alerts the user only if it still has not picked them up after `watchdog_app_wake_sec` (default 300 s, `0` alerts right away as before). The alert's "Tried" line notes the request, and its options mention asking the dispatcher to wake it via the app. (#285)
