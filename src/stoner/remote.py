@@ -1236,7 +1236,7 @@ def forward_text(conn, row: dict, channel: str) -> str:
     lines = [t("[원격 질문 · {kind}] {name} · token {token}", kind=t(kind), name=_name(conn, row["session_id"]),
                token=row["token"])]
     brief = bool(row["danger"]) and row["kind"] == "permission" and dangerbrief.enabled(conn)
-    if brief:  # 머리에: 아래 전문·대상·폴더가 채널·턴 요약(텔레그램으로 감)으로 퍼지지 않게
+    if brief or (row.get("waived") and dangerbrief.enabled(conn)):  # 머리에 (원격 승인 세션으로 푼 위험 작업도): 아래 전문·대상·폴더가 채널·턴 요약(텔레그램으로 감)으로 퍼지지 않게
         lines.append(dangerbrief.warning())
     if row["kind"] == "permission" and row["tool_name"]:
         lines.append(t("도구: {tool}", tool=row["tool_name"]))
@@ -1251,7 +1251,11 @@ def forward_text(conn, row: dict, channel: str) -> str:
             kinds = dangers(f"{row['tool_name'] or ''}\n{row['summary']}", row.get("command"))
             lines += dangerbrief.lines(row, kinds or ([row["danger"]] if row["danger"] != "?" else []), row.get("cwd"))
     else:
-        lines += ["", row["summary"]]
+        body = row["summary"]
+        if row.get("waived"):  # 원격 승인 세션으로 푼 위험 작업: 채널 글(detail)처럼 비밀값 모양은 가림
+            from stoner import incident
+            body = incident.scrub_credentials(body or "")
+        lines += ["", body]
         if row["options"]:
             lines.append(t("보기: {options}", options=" · ".join(
                 f"{i}. {label}" for i, label in enumerate(json.loads(row["options"]), 1))))

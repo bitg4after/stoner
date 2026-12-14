@@ -2367,3 +2367,16 @@ def test_guard_prompt_survives_a_parallel_tool_finishing(env):
     calls["screen"] = dialog(GUARD_ASK)
     remote.flush(conn, ch, t0 + 7, CHAT)
     assert GUARD_ASK in ch.sent[0] and ch.buttons and state(conn, token) == "sent"
+
+
+def test_waived_risky_prompt_forwarded_to_dispatcher_masks_secrets(env):
+    """원격 승인 세션으로 푼 위험 작업도 dispatcher 전달 글에서 비밀값을 가리고 퍼뜨리지 말라는 경고를 붙임 (#276 × #282)."""
+    from stoner import dangerbrief
+    conn, _ = env
+    token = perm(conn, 100.0, data={"command": "git push origin feat --force token=abc_credential_that_must_be_masked"})
+    row = remote._rows(conn, "token = ?", (token,))[0]
+    assert row["danger"]
+    waived = {**row, "danger": None, "waived": row["danger"]}
+    text = remote.forward_text(conn, waived, "telegram")
+    assert "origin feat" in text and "abc_credential_that_must_be_masked" not in text
+    assert (dangerbrief.warning() in text) == dangerbrief.enabled(conn)
