@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
+
 ## [0.2.10] - 2026-12-15
 
 ### Changed
