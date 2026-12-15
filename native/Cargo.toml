@@ -22,6 +22,10 @@ name = "stoner-mcp"
 path = "src/bin/mcp.rs"
 
 [[bin]]
+name = "stoner-procs"
+path = "src/bin/procs.rs"
+
+[[bin]]
 name = "stoner-cli"
 path = "src/bin/cli.rs"
 

@@ -67,6 +67,39 @@ The refined offline listener waited for a simulated 25-second long poll and ran 
 
 The binaries are stripped arm64 release builds with bundled SQLite where linked. Python package footprint is not comparable to a single executable, since it also uses an installed interpreter and standard library.
 
+## Claude hooks and listener process checks
+
+`scripts/bench_claude_hook.py` measures Claude hook events with the same driver: fresh processes, three warm-up calls dropped, 60 measured calls, and a temporary root without the word `stoner` (otherwise the native guard would send every call to Python). Numbers are Python → Rust entry point.
+
+| Claude path | p50 ms | p95 ms | CPU p50 ms | RSS MiB | Rust dispatch probe |
+| --- | ---: | ---: | ---: | ---: | --- |
+| PreToolUse Bash | 57.91 → 3.47 | 59.38 → 3.65 | 55.12 → 2.48 | 23.48 → 4.16 | Native |
+| PreToolUse Read, permission bypass | 53.80 → 4.11 | 55.30 → 4.53 | 50.92 → 3.08 | 23.00 → 5.58 | Native |
+| PreToolUse Edit, permission bypass | 53.52 → 4.33 | 55.92 → 4.67 | 50.66 → 3.29 | 22.96 → 5.90 | Native |
+| PreToolUse MCP tool, permission bypass | 52.23 → 3.47 | 53.95 → 3.67 | 49.52 → 2.50 | 22.87 → 4.16 | Native |
+| PreToolUse Bash, permission bypass | 57.59 → 60.39 | 59.91 → 63.41 | 54.78 → 57.58 | 23.52 → 23.62 | Python fallback |
+| PostToolUse | 47.05 → 3.85 | 48.94 → 4.00 | 43.29 → 2.79 | 22.34 → 4.14 | Native |
+| Stop | 42.10 → 3.74 | 44.58 → 3.94 | 38.36 → 2.68 | 21.75 → 4.09 | Native |
+| UserPromptSubmit | 61.26 → 4.04 | 63.50 → 4.70 | 57.47 → 2.93 | 24.47 → 4.16 | Native |
+
+Claude Stop and UserPromptSubmit from a registered session with a live PID were already native. The 58–61 ms rows in the side-by-side table above are Codex Stop and the Codex prompt with an unknown PID. Before this change, workers started with permission bypass sent every PreToolUse to Python `guard_bypass`. The Rust hook now handles non-Bash tools when `guard_bypass` would certainly let the call pass. It still hands Python the following:
+- Bash
+- secret-looking paths: protected home folders matched by prefix, plus the secret-name pattern without its `.env.example` exception
+- agent instruction and settings files
+- writes outside the session's own worktree rows, cwd or temp folders
+
+`tests/test_native_bypass_guard.py` checks that both hooks give the same output. These Claude hook calls still use the Python fallback: dispatcher prompts, sessions with a pending `session_wait`, sessions marked relay or guarded, Bash under permission bypass, and any call whose input or cwd contains `stoner`. The last case covers every tool call made from a Stoner checkout.
+
+The 12-second offline listener spent about 155 ms of its CPU on startup imports. In steady state it used about 1.6 ms per second, because that fixture runs no agents. On a real machine, every 3-second management round calls `agents.live_sessions()`, which used to start `ps -o pid=,lstart= -p <pid…>` for Claude and `ps -axo` plus `lsof` for Codex. macOS `ps -p` cost grows with the number of PIDs. The watchdog lane pass also starts `ps -o pid=,tty= -p <pid…>`. `scripts/bench_live_sessions.py` times these on the host's real processes (64 live Claude sessions, 10 open Codex rollouts, 15 rounds) and never opens a Stoner database:
+
+| Check, per call | Before | Wall p50 ms | CPU ms (own + children) | After |
+| --- | --- | ---: | ---: | --- |
+| Claude session start times | `ps -p` (64 PIDs) | 193.11 → 2.59 | 192.59 → 2.60 | in-process `sysctl(KERN_PROC_PID)`, `proc._darwin_probe` |
+| Codex open rollout files | `ps -axo` + `lsof` | 85.50 → 4.44 | 79.62 → 3.94 | `stoner-procs codex-files` (libproc) |
+| Lane terminal owners | `ps -o tty -p` (64 PIDs) | 233.38 → 2.57 | 232.96 → 2.17 | `stoner-procs ttys` (libproc) |
+
+Each management round now spends about 6.5 ms instead of about 272 ms, which drops its share of one core at the 3-second interval from about 9% to about 0.2%. The new `stoner-procs` binary prints a version line that Python checks. If the binary is missing or stale, its output is malformed, or the host is not macOS, Python falls back to `ps` and `lsof`. The sysctl path also falls back to `ps` when it cannot read its own PID. Results were checked against `ps` and `lsof` on the host (64 of 64 TTYs and 10 of 10 rollout files identical) and in `tests/test_native_procs.py`.
+
 ## Experimental entry point
 
 The build produces an opt-in `native/target/release/stoner-cli` binary. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment. It accepts the same arguments as `stoner`. Native dispatch covers stateless ack, single-session and all-session inbox, and the second-stage CLI cases below. Unsupported options, absent or mismatched databases, and databases that still need health initialization use the Python entry point.

@@ -29,7 +29,7 @@ manifest = sys.argv[sys.argv.index("--manifest-path") + 1]
 open({str(calls)!r}, "a").write(" ".join(sys.argv[1:]) + " schema=" + os.environ.get("STONER_SCHEMA_VERSION", "-") + "\\n")
 if os.environ.get("FAIL_BUILD") and os.environ["FAIL_BUILD"] in manifest:
     sys.stderr.write("error: boom\\n"); sys.exit(101)
-for name in ("stoner-scan", "stoner-hook", "stoner-wait", "stoner-mcp"):
+for name in ("stoner-scan", "stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs"):
     out = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "release" / name
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("#!/bin/sh\\necho '[]'\\n"); out.chmod(0o755)
@@ -55,7 +55,7 @@ def test_install_builds_copies_and_stamps(env, tmp_path, capsys):
     assert re.search(r"설치 \(\d+초\): ", capsys.readouterr().out)  # 빌드에 걸린 시간
     exe = scanner.installed_path()
     assert exe == tmp_path / "venv/bin/stoner-scan"
-    for name in ("stoner-hook", "stoner-wait", "stoner-mcp"):
+    for name in ("stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs"):
         assert os.access(tmp_path / "venv/bin" / name, os.X_OK)
     assert not any((s / "target").exists() for s in srcs.values())  # 빌드 결과를 소스 폴더에 남기지 않음
     assert os.access(exe, os.X_OK) and scanner.current() and scanner.native_ready()
@@ -127,6 +127,6 @@ def test_dry_run_writes_nothing(env):
 def test_uninstall_removes_binaries_and_stamps(env):
     scanner.install(ask_rust=False)
     assert scanner.uninstall(dry_run=True) and scanner.installed_path().exists()
-    assert len(scanner.uninstall(dry_run=False)) == 6  # 바이너리 4개 + 지문 2개
+    assert len(scanner.uninstall(dry_run=False)) == 7  # 바이너리 5개 + 지문 2개
     assert not scanner.installed_path().exists() and not scanner.stamp_path().exists()
     assert not scanner.native_ready()

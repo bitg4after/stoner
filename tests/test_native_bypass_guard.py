@@ -44,7 +44,7 @@ def _payload(tool, make, work, home):
             "tool_input": make(work, home), "permission_mode": "bypassPermissions"}
 
 
-def _box(box):
+def _box(box):  # noqa: F811
     tmp, work, env = box
     home = tmp / "home"
     (home / ".ssh").mkdir()
@@ -53,7 +53,7 @@ def _box(box):
 
 
 @pytest.mark.parametrize("i", range(len(NATIVE)), ids=[f"{t}-{i}" for i, (t, _) in enumerate(NATIVE)])
-def test_bypass_non_bash_tool_stays_in_rust(i, native_dir, box):
+def test_bypass_non_bash_tool_stays_in_rust(i, native_dir, box):  # noqa: F811
     tmp, work, home, env = _box(box)
     payload = _payload(*NATIVE[i], work, home)
     assert run_hook([PY, "-m", "stoner.entry", "hook"], env, payload) == ""
@@ -63,7 +63,7 @@ def test_bypass_non_bash_tool_stays_in_rust(i, native_dir, box):
 
 
 @pytest.mark.parametrize("i", range(len(DELEGATED)), ids=[f"{t}-{i}" for i, (t, _) in enumerate(DELEGATED)])
-def test_bypass_risky_tool_matches_python(i, native_dir, box):
+def test_bypass_risky_tool_matches_python(i, native_dir, box):  # noqa: F811
     tmp, work, home, env = _box(box)
     payload = _payload(*DELEGATED[i], work, home)
     py = run_hook([PY, "-m", "stoner.entry", "hook"], env, payload)
@@ -72,7 +72,7 @@ def test_bypass_risky_tool_matches_python(i, native_dir, box):
     assert rs == "" and (tmp / "h/app/data/hook-errors.log").exists(), "Rust 가 혼자 끝냄"
 
 
-def test_python_denies_the_risky_writes(native_dir, box):
+def test_python_denies_the_risky_writes(native_dir, box):  # noqa: F811
     """위 목록이 공허하지 않게: 거부해야 할 쓰기·비밀값 읽기를 Python 이 실제로 거부함."""
     tmp, work, home, env = _box(box)
     for tool, make in DELEGATED:
