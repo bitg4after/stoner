@@ -940,14 +940,22 @@ def _footer(conn, sender: str, msg_id: str) -> str:
     return f"▸ {label} · #{msg_id}"
 
 
+# 보낼 채널 주소 메시지. 첫 조건은 idx_message_addr 를 쓰게 하는 식 (to_type·to_value 조건과 같은 뜻)
+OUTBOUND_DUE_SQL = (
+    "SELECT m.id, m.sender, m.body, m.reply_to, COALESCE(o.attempts, 0) FROM message m "
+    "LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type || ':' || m.to_value = ? "
+    "AND m.to_type = 'channel' AND m.to_value = ? AND (m.expires_at IS NULL OR m.expires_at > ?) "
+    "AND (o.message_id IS NULL OR (o.status = 'failed' AND o.attempts < ?)) ORDER BY m.created_at")
+# [보내기] 를 안 누른 채 만료된 user 주소 미리보기. ORDER BY 는 idx_message_user 전(outbound 순)과 같은 순서로 고정
+PEER_EXPIRED_SQL = (
+    "SELECT m.id, m.to_value, o.resolved_user, o.resolved_name, o.thread_ref, o.external_id FROM message m "
+    "JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' AND o.status = ? "
+    "AND m.expires_at IS NOT NULL AND m.expires_at <= ? ORDER BY o.rowid")
+
+
 def flush_outbound(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> int:
     """channel:<채널> 주소 메시지를 채널로 보냄. 실패는 OUTBOUND_MAX_ATTEMPTS 번까지 다음 회차에 다시."""
-    rows = conn.execute(
-        "SELECT m.id, m.sender, m.body, m.reply_to, COALESCE(o.attempts, 0) FROM message m "
-        "LEFT JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'channel' AND m.to_value = ? "
-        "AND (m.expires_at IS NULL OR m.expires_at > ?) "
-        "AND (o.message_id IS NULL OR (o.status = 'failed' AND o.attempts < ?)) ORDER BY m.created_at",
-        (ch.name, now, OUTBOUND_MAX_ATTEMPTS)).fetchall()
+    rows = conn.execute(OUTBOUND_DUE_SQL, (f"channel:{ch.name}", ch.name, now, OUTBOUND_MAX_ATTEMPTS)).fetchall()
     sent = 0
     for msg_id, sender, body, reply_to, attempts in rows:
         thread = thread_for(conn, ch.name, reply_to)
@@ -1030,10 +1038,7 @@ def flush_peer(conn: sqlite3.Connection, ch: Channel, now: float, log=_log) -> i
                 log(t("보내기 실패: #{id} {err}", id="-", err=e))
 
     # [보내기] 를 안 누른 채 만료된 미리보기: 안 보냈다고 적어 둠 (전에는 confirm 으로 남아 보낸 것처럼 보였음)
-    for msg_id, to, uid, name, thread_ref, preview in conn.execute(
-            "SELECT m.id, m.to_value, o.resolved_user, o.resolved_name, o.thread_ref, o.external_id FROM message m "
-            "JOIN outbound o ON o.message_id = m.id WHERE m.to_type = 'user' AND o.status = ? "
-            "AND m.expires_at IS NOT NULL AND m.expires_at <= ?", (peer.CONFIRM, now)).fetchall():
+    for msg_id, to, uid, name, thread_ref, preview in conn.execute(PEER_EXPIRED_SQL, (peer.CONFIRM, now)).fetchall():
         with conn:
             conn.execute("UPDATE outbound SET status = 'expired', updated_at = ? WHERE message_id = ?", (now, msg_id))
         edit_preview(thread_ref, preview, peer.t("⌛ [보내기] 를 누르지 않아 {to} 에게 안 보냄 (만료)",
@@ -1673,8 +1678,10 @@ def installed_launchers(which=shutil.which, platform: str = sys.platform, exists
 
 
 def _waiting(conn, now: float, role: str = ROLE) -> list[tuple[str, float]]:
-    return conn.execute("SELECT id, created_at FROM message WHERE to_type = 'role' AND to_value = ? "
-                        "AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at", (role, now)).fetchall()
+    # 첫 조건: idx_message_addr 를 쓰게 하는 식 (뒤의 to_type·to_value 조건과 같은 뜻). 관리 회차마다 부름
+    return conn.execute("SELECT id, created_at FROM message WHERE to_type || ':' || to_value = ? "
+                        "AND to_type = 'role' AND to_value = ? AND (expires_at IS NULL OR expires_at > ?) "
+                        "ORDER BY created_at", (f"role:{role}", role, now)).fetchall()
 
 
 def _undelivered(conn, sid: str, now: float) -> list[tuple[str, float]]:
@@ -1682,7 +1689,8 @@ def _undelivered(conn, sid: str, now: float) -> list[tuple[str, float]]:
     (세션 합치기 뒤 발신·수신이 같은 세션이 된 옛 메시지 등)."""
     agent = "COALESCE((SELECT agent FROM agent_session WHERE session_id = ?1), 'claude')"
     return conn.execute(
-        "SELECT id, created_at FROM message m WHERE to_type = 'session' AND to_value = ?1 AND sender != ?1 "
+        "SELECT id, created_at FROM message m WHERE to_type || ':' || to_value = 'session:' || ?1 "  # 인덱스용 식
+        "AND to_type = 'session' AND to_value = ?1 AND sender != ?1 "
         "AND (expires_at IS NULL OR expires_at > ?2) AND (priority = 'wake' OR kind IN ('handoff', 'reply')) "
         f"AND {mailbox.GUARD_DELIVERY_SQL.format(agent=agent)} "
         "AND NOT EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.session_id = ?1) "

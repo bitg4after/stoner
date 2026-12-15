@@ -147,6 +147,36 @@ The 12-second offline listener spent about 155 ms of its CPU on startup imports.
 
 Each management round now spends about 6.5 ms instead of about 272 ms, which drops its share of one core at the 3-second interval from about 9% to about 0.2%. The new `stoner-procs` binary prints a version line that Python checks. If the binary is missing or stale, its output is malformed, or the host is not macOS, Python falls back to `ps` and `lsof`. The sysctl path also falls back to `ps` when it cannot read its own PID. Results were checked against `ps` and `lsof` on the host (64 of 64 TTYs and 10 of 10 rollout files identical) and in `tests/test_native_procs.py`.
 
+### Listener loop: receive, route and manage
+
+`scripts/bench_listen_loop.py` times the listener's own Python work in a fresh temporary HOME/STONER_HOME/STONER_DB, with real processes and the built `stoner-procs`. With `--scale`, it fills the database to the size of a long-running install (10.6k messages, 1.1k sessions, 2.6k channel sends, 600 spawned workers, with the state mix reported by `stoner query`). Results are p50 over 30 rounds:
+
+| Step | Empty DB ms | Install-size DB, before ms | Install-size DB, after ms |
+| --- | ---: | ---: | ---: |
+| Receive and route one message (`step`: ingest, write, reply) | 0.14 | 0.15 | 0.17 |
+| Receive with nothing new (between long polls) | 0.02 | 0.02 | 0.02 |
+| `manage` (dispatcher check, waiting role messages, undelivered wakes) | 4.34 | 11.80 | 6.18 |
+| `flush_outbound` (channel-addressed messages) | 0.01 | 3.75 | 1.67 |
+| `flush_peer` (user-addressed messages) | 0.01 | 2.47 | 0.07 |
+| `watch` and the other eight stages | 0.9 | 1.88 | 1.83 |
+| **Management round, every 3 s** | **5.2** | **19.97** | **9.75** |
+
+Routing costs about 0.15 ms per received message, and the rest of the receive loop is waiting on the channel's long poll. A Rust port of receive and routing would save a fraction of a millisecond per message. To do that, it would have to reproduce about 2.5k lines of `ingress.py`, both channel adapters, and the four request servers that hooks call inside the listener process (scope, guard exception, work approval, hook decision). This pass therefore leaves the loop in Python.
+
+About 4.3 ms of `manage` is the call to `stoner-procs`, which is already Rust; most of that is the child process's wall time. The remaining cost grew with the database. Four queries scanned the whole message table on every round: waiting role messages, a session's undelivered wakes, channel sends and user sends. Two indexes now cover them:
+
+- `idx_message_addr ON message(to_type || ':' || to_value, created_at)`. It is an expression index, so SQLite uses it only for queries that spell out that exact expression. Three listener queries add the expression next to their existing `to_type = … AND to_value = …` terms, which mean the same thing.
+- `idx_message_user ON message(created_at) WHERE to_type = 'user'`.
+
+A plain `(to_type, to_value, created_at)` index was tried first. Queries change plan only when SQLite chooses an index for them, and with the plain index 110 query shapes across the codebase, Rust included, would have switched plans. Some of those return rows with the same `created_at` in a different order, for example `ORDER BY created_at DESC` and queries without `ORDER BY`. The replay test caught this through the watchdog's alert order.
+
+The full test suite was run with every SQL statement on `message` recorded, 9,099 statements in all. Each was explained against install-size copies with and without the two indexes. Only two statements change plan, both `to_type = 'user'`. The `flush_peer` query returns the same order (`created_at`, then rowid). The expired-preview query pins its previous outbound order with `ORDER BY o.rowid`. Rust code never spells out the expression and has no `to_type = 'user'` query, so the Rust binaries' plans do not change. The schema version changes, so installed Rust binaries pick it up through the existing build-time schema gate. Existing databases get both indexes on first connect, in about 60 ms on an install-size copy.
+
+Equivalence checks:
+
+- `tests/test_listen_replay.py` replays a fixed listener scenario: received messages, memos, rejected senders, duplicates, session, role and channel messages at tied timestamps, a reply to a channel message, a dispatcher dying, the watchdog and its alerts. It compares the replies the channel received, the log, and the message, delivery, outbound, inbound, memo and role rows against `tests/golden/listen_replay.json`. That file was generated from the code before this change, and the new code matches it exactly.
+- The same file runs the old and new query text side by side on 4,000 messages with heavily tied timestamps (3 seeds, 5 clock values, 30 sessions). It requires identical rows in identical order. A deliberately reordered query fails all three seeds.
+
 ## Experimental entry point
 
 The build produces an opt-in `native/target/release/stoner-cli` binary. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment. It accepts the same arguments as `stoner`. Native dispatch currently covers `ack ID --session SESSION` without a state change, `inbox --session SESSION`, and `inbox --all`. It also accepts session IDs from the same Claude environment variable as Python. Flags outside those forms, absent or mismatched databases, and databases that still need health initialization use the Python entry point.
@@ -166,4 +196,4 @@ The next implementation should preserve Python as the oracle for each port and k
 
 The sum is **13–27 engineer-weeks for one engineer**, a rough planning range based on the contracts above. It excludes a live rollout and support. The CLI currently registers 61 top-level parsers and the Python package contains 134 modules, so the two-command prototype gives no reliable per-command rate for the entire port.
 
-Continue with the bounded CLI paths. Keep the listener behind the existing Python implementation until a replay test covers backlog, retry and duplicate delivery. The measured idle listener spends little CPU in the short offline window, so idle RSS alone does not justify moving routing and wakeup ahead of the CLI hot paths.
+Continue with the bounded CLI paths. The listener now has a replay test (`tests/test_listen_replay.py`). The measurements above show its remaining cost is in SQL and the process check, not in Python routing, so the listener loop stays in Python. The measured idle listener spends little CPU in the short offline window, so idle RSS alone does not justify moving routing and wakeup ahead of the CLI hot paths.

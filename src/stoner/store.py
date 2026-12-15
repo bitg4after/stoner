@@ -66,6 +66,11 @@ CREATE INDEX IF NOT EXISTS idx_message_reply_at ON message(reply_to, created_at)
 -- top 메시지 목록(최근 순)·계보 근거·경유 창(created_at 범위)·계보 답장 가지(reply_to, 종류 무관)
 CREATE INDEX IF NOT EXISTS idx_message_created ON message(created_at);
 CREATE INDEX IF NOT EXISTS idx_message_reply_to ON message(reply_to) WHERE reply_to IS NOT NULL;
+-- 주소별 목록: listen 관리 회차가 3초마다 부르는 역할 대기·세션 미전달·채널 발송 (없으면 매번 message 전체를 훑음).
+-- 식 인덱스라 이 식(to_type || ':' || to_value)을 그대로 쓴 질의만 씀: 다른 질의의 계획·같은 시각 행 순서는 그대로
+CREATE INDEX IF NOT EXISTS idx_message_addr ON message(to_type || ':' || to_value, created_at);
+-- user 주소 발송(flush_peer). to_type = 'user' 질의만 씀
+CREATE INDEX IF NOT EXISTS idx_message_user ON message(created_at) WHERE to_type = 'user';
 CREATE TABLE IF NOT EXISTS delivery (
     message_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
