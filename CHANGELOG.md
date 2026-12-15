@@ -17,6 +17,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Selecting a Codex prompt loads a masked view of the associated terminal. Reviewing the same permission prompt defers its dispatcher reminder once for 45 seconds. Arrow navigation stays in the audit log without waking a session.
 - Web and TUI replies share target checks and wake only the intended session. Web retries reuse a receipt. The sessions view removes the 30-row limit and reuses process scans.
 
+### Fixed
+
+- `stoner update` starts a stopped, registered Homebrew listener before running `doctor --compact`. Git checkout upgrades also show the diagnostic summary.
+
 ## [0.2.10] - 2026-12-15
 
 ### Changed
