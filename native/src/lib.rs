@@ -5,6 +5,8 @@
 //! 문구·MCP 도구 정의는 src/stoner/shared/*.json 을 빌드 때 넣어서 Python 과 같은 정본을 씀 (text.rs).
 pub mod db;
 pub mod mailbox;
+pub mod memo;
+pub mod cli_fast;
 pub mod py;
 pub mod python;
 pub mod text;
