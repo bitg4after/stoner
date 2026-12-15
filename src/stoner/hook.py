@@ -390,13 +390,7 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
             with timing.measure("mailbox"):
                 if _may_have_mail(conn, session_id, now) and (mail := _deliver_mail(conn, session_id, now)):
                     context.append(mail)
-    # 사용자가 답함 → 옮긴 탭 되돌림 (Rust stoner-hook 은 기록이 있으면 여기로 넘김). 기록이 있을 때만 waittab 을 불러옴 (hot path)
-    if event in WAIT_CLEAR_EVENTS and conn.execute(
-            f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({WAIT_PENDING_SQL})", (session_id,)).fetchone():
-        with timing.measure("waittab_clear"):
-            from stoner import waittab
-            waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"),
-                          input_key=waittab.input_key(payload))
+    _clear_wait_after_record(conn, session_id, event, payload, now)
     if agent == "codex" and event == "Stop":
         from stoner import adapters
         adapters.codex_turn_end(conn, session_id, payload, now)
@@ -408,6 +402,28 @@ def handle(agent: str, payload: dict, now: float) -> str | None:
         return None
     return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n\n".join(context)}},
                       ensure_ascii=False)
+
+
+def _clear_wait_after_record(conn, session_id: str, event: str, payload: dict, now: float) -> None:
+    # 사용자가 답함 → 옮긴 탭 되돌림 (Rust stoner-hook 은 기록이 있으면 여기로 넘김). 기록이 있을 때만 waittab 을 불러옴 (hot path)
+    if event in WAIT_CLEAR_EVENTS and conn.execute(
+            f"SELECT 1 FROM session_wait WHERE session_id = ? AND ({WAIT_PENDING_SQL})", (session_id,)).fetchone():
+        with timing.measure("waittab_clear"):
+            from stoner import waittab
+            waittab.clear(conn, session_id, now, event=event, tool_use_id=payload.get("tool_use_id"),
+                          input_key=waittab.input_key(payload))
+
+
+def codex_stop_after_record() -> None:
+    """Internal entry point for the side effects of a Stop already committed by Rust."""
+    from contextlib import closing
+    from stoner import adapters
+
+    payload, now = json.load(sys.stdin)
+    session_id = payload["session_id"]
+    with closing(store.connect()) as conn:
+        _clear_wait_after_record(conn, session_id, "Stop", payload, now)
+        adapters.codex_turn_end(conn, session_id, payload, now)
 
 
 def main(agent: str) -> None:

@@ -1183,3 +1183,91 @@ def test_claude_prompt_turn_origin_same_as_python(native_dir, tmp_path, launch):
             rows[impl] = c.execute("SELECT choice_turn_request, claude_stop_pending FROM agent_session "
                                    "WHERE session_id = 'c1'").fetchone()
     assert rows["py"] == rows["rs"] == (("h-launch", 0) if launch else (None, 0))
+
+
+@pytest.mark.parametrize("scenario", ["quiet", "pending_wake", "working", "question"])
+def test_codex_stop_native_without_side_effects_or_delegated_once(native_dir, tmp_path, scenario):
+    expected_now = time.time()
+    before = expected_now - 10
+    db = tmp_path / "db.sqlite"
+
+    def fill(conn):
+        store.insert_session(conn, "native-stop", "codex", None, [], str(tmp_path), None, before)
+        conn.execute("UPDATE agent_session SET last_prompt_at=? WHERE session_id='native-stop'", (before,))
+        if scenario == "pending_wake":
+            mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="native-stop",
+                         body="wake fixture", now=before, priority="wake")
+        if scenario in ("working", "question"):
+            mid = mailbox.send(conn, kind="handoff", sender="dispatcher", to_type="session", to_value="native-stop",
+                               body="handoff fixture", now=before)
+            conn.execute("UPDATE message SET state='working' WHERE id=?", (mid,))
+            conn.execute("INSERT INTO delivery (message_id,session_id,adapter,status,delivered_at)"
+                         " VALUES (?,'native-stop','hook-inject','delivered',?)", (mid, before))
+        conn.executescript("""
+            CREATE TABLE stop_updates (seen REAL);
+            CREATE TRIGGER count_stop AFTER UPDATE OF turn_ended_at ON agent_session
+            WHEN NEW.session_id = 'native-stop'
+            BEGIN INSERT INTO stop_updates VALUES (NEW.turn_ended_at); END;
+        """)
+
+    seed_db(db, fill)
+    fallback = tmp_path / "fallback"
+    marker = tmp_path / "fallback.log"
+    fallback.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{marker}"\nexec "{PY}" "$@"\n')
+    fallback.chmod(0o700)
+    env = base_env(tmp_path, STONER_PYTHON=str(fallback))
+    payload = {"session_id": "native-stop", "cwd": str(tmp_path), "hook_event_name": "Stop",
+               "last_assistant_message": "확인할까요? )" if scenario == "question" else "Finished"}
+    result = subprocess.run([str(native_dir / "stoner-hook"), "codex"], env=env,
+                            input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert marker.exists() == (scenario in ("pending_wake", "question"))
+    if marker.exists():
+        assert "codex_stop_after_record" in marker.read_text()
+    with sqlite3.connect(db) as conn:
+        token, expiry, ended = conn.execute("SELECT waiter_token,waiter_until,turn_ended_at "
+                                          "FROM agent_session WHERE session_id='native-stop'").fetchone()
+        assert (token, expiry) == ("codex-queue", ended + 7 * 86400)
+        assert ended >= expected_now
+        assert conn.execute("SELECT seen FROM stop_updates").fetchall() == [(ended,)]
+        if scenario == "question":
+            assert conn.execute(
+                "SELECT count(*) FROM message WHERE kind='reply' AND body LIKE '%확인할까요?%'"
+            ).fetchone() == (1,)
+
+def test_mcp_native_board_routine_memo_and_state_ack_without_python(native_dir, tmp_path):
+    db = tmp_path / "db.sqlite"
+    t = time.time()
+
+    def fill(conn):
+        store.insert_session(conn, "native-mcp", "claude", None, [], str(tmp_path), None, t)
+        conn.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at)"
+                     " VALUES ('feed0001','handoff','fixture','session','native-mcp','job','submitted',?)", (t,))
+        conn.execute("INSERT INTO task (id,title,owner,state,handoff_id,created_at,updated_at)"
+                     " VALUES (42,'tracked','native-mcp','working','feed0001',?,?)", (t,t))
+        conn.execute("INSERT INTO assignment (task_id,epoch,session_id,handoff_id,assigned_at)"
+                     " VALUES (42,1,'native-mcp','feed0001',?)", (t,))
+    seed_db(db, fill)
+
+    cases = [
+        ("routine", {"operation": "memo", "session": "native-mcp",
+                     "arguments": {"title": "native title", "body": "body"}}),
+        ("ack", {"id": "feed0001", "session": "native-mcp", "state": "completed"}),
+    ]
+    env = base_env(tmp_path, STONER_PYTHON="/no-python-for-this-test")
+    for name, args in cases:
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        response = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(rpc) + "\n",
+                                  capture_output=True, text=True, check=True, env=env, timeout=5)
+        assert not json.loads(response.stdout)["result"]["isError"], response.stdout
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT body,author FROM memo").fetchone() == ("native title\nbody", "native-mcp")
+        assert conn.execute("SELECT state FROM task WHERE id=42").fetchone() == ("done",)
+        conn.execute("DELETE FROM assignment")
+        conn.execute("DELETE FROM task")
+    board = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "status", "arguments": {"board": True}}}
+    response = subprocess.run([str(native_dir / "stoner-mcp")], input=json.dumps(board) + "\n",
+                              capture_output=True, text=True, check=True, env=env, timeout=5)
+    assert json.loads(response.stdout)["result"] == {"content": [{"type": "text", "text": "요청 할 일 없음"}],
+                                                     "isError": False}

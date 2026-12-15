@@ -349,9 +349,7 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
     if agent == "codex" && event == "SessionStart" && db::env_nonempty("STONER_LAUNCH_ID").is_some() {
         return Err(Fail::Delegate); // Python binds the reserved launch ID before delivering messages.
     }
-    if agent == "codex" && event == "Stop" {
-        return Err(Fail::Delegate); // Codex 깨우기 대기 기록 (hook.py, adapters.codex_queue)
-    }
+    let codex_stop = agent == "codex" && event == "Stop";
     let home = PPath::parse(&py::home());
     let cwd = payload_cwd(payload)?;
     let roots: BTreeSet<PPath> = candidate_paths(payload, &cwd)?
@@ -529,6 +527,13 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
             params![event == "Stop", session_id],
         )?;
     }
+    if codex_stop {
+        // adapters.codex_wait, hooks_install.WAIT_TIMEOUT
+        tx.execute(
+            "UPDATE agent_session SET waiter_token='codex-queue',waiter_until=? WHERE session_id=?",
+            params![now + 7.0 * 86400.0, session_id],
+        )?;
+    }
     let mut context: Vec<String> = vec![];
     if agent == "codex" && event == "SessionStart" {
         context.push(text::text(
@@ -551,10 +556,72 @@ fn handle(agent: &str, payload: &Map<String, Value>, now: f64) -> R<Option<Strin
         }
     }
     tx.commit()?;
+    if codex_stop && stop_needs_followup(&conn, session_id, payload, now).unwrap_or(true) {
+        // The turn boundary is already committed. Retry only post-commit delivery work in Python.
+        if let Err(error) = run_stop_followup(payload, now) {
+            log_error(agent, &error);
+        }
+    }
+
     if context.is_empty() {
         return Ok(None);
     }
     Ok(Some(hook_context(event, &context.join("\n\n"))))
+}
+
+fn stop_needs_followup(
+    conn: &rusqlite::Connection,
+    session: &str,
+    payload: &Map<String, Value>,
+    now: f64,
+) -> Result<bool, Delegate> {
+    let may_ask = match payload.get("last_assistant_message") {
+        Some(Value::String(message)) => {
+            // adapters.forward_question uses tabs.QUESTION_END.
+            let last = message.trim_end_matches(|c: char| py::isspace(c) || "*_.)!".contains(c));
+            last.ends_with('?') || last.ends_with('？') || last.ends_with("까요")
+        }
+        Some(other) => py::truthy(other),
+        None => false,
+    };
+    let pending = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_wait WHERE session_id=?1
+            AND (cleared_at IS NULL OR restore_failures BETWEEN 1 AND 2))
+         OR EXISTS(SELECT 1 FROM message WHERE kind='handoff' AND to_type='session' AND to_value=?1
+            AND sender NOT LIKE 'external:%' AND (expires_at IS NULL OR expires_at>?2)
+            AND (state='accepted' OR (?3 AND state IN ('submitted','working'))))",
+        params![session, now, may_ask],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(pending
+        || (mailbox::may_have_mail(conn, session, now)?
+            && mailbox::pending_for(conn, session, now)?
+                .iter()
+                .any(mailbox::wake_eligible)))
+}
+
+fn run_stop_followup(payload: &Map<String, Value>, now: f64) -> Result<(), String> {
+    let Some(mut cmd) = python::command(&[
+        "-c",
+        "from stoner.hook import codex_stop_after_record; codex_stop_after_record()",
+    ]) else {
+        return Err("Python unavailable for Codex Stop follow-up".into());
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let wrote = child
+        .stdin
+        .take()
+        .map(|input| serde_json::to_writer(input, &(payload, now)));
+    let outcome = child.wait().map_err(|e| e.to_string())?;
+    if matches!(wrote, Some(Ok(()))) && outcome.success() {
+        Ok(())
+    } else {
+        Err(format!("Codex Stop follow-up failed: {outcome}"))
+    }
 }
 
 /// assignment.lease_sec: 비었거나 숫자가 아니면 기본값, 음수는 0 (failover.setting 과 같은 해석)
