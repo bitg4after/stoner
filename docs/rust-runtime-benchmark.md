@@ -37,7 +37,7 @@ The offline listener consumed 216 ms CPU over 12.42 seconds and peaked at 45.77 
 
 Separate `-X importtime` runs put cumulative `stoner.cli` imports at 72–89 ms for ack/send/status. With cProfile attached, the ack run spent 119 ms in the CLI module import, 13 ms in the CLI main function including parser setup, and about 1 ms in `store.connect`. CLI startup dominates this fixture. Profile real row counts and writer contention before changing SQLite indexes.
 
-## Side-by-side comparison
+## First-stage comparison
 
 Each case ran 60 times on the same host and driver. The second run seeds a known live PID for one Codex prompt case and measures the PID-unknown case separately. It uses the existing Rust hook from the same source and the new CLI executable. Numbers in each pair are Python → Rust entry point.
 
@@ -54,7 +54,7 @@ Each case ran 60 times on the same host and driver. The second run seeds a known
 | inbox for one session | 106.29 → 5.21 | 130.84 → 7.55 | 102.21 → 3.82 | 33.91 → 4.06 | Native |
 | memo creation | 102.87 → 117.77 | 111.51 → 158.46 | 99.28 → 111.57 | 32.71 → 34.53 | Python fallback |
 
-Native stateless ack and inbox were **32.6×** and **20.4×** faster at the median. The existing Rust hook was 8.4× faster for PreToolUse, 13.7× faster for PostToolUse and 17.6× faster for a prompt from a registered session with a live PID. Codex Stop still delegates queue and turn-end work. The separately probed Python fallback rows show end-to-end latency through the wrapper and give no evidence of a native implementation.
+Native stateless ack and inbox were **32.6×** and **20.4×** faster at the median. The existing Rust hook was 8.4× faster for PreToolUse, 13.7× faster for PostToolUse and 17.6× faster for a prompt from a registered session with a live PID. This build delegated Codex Stop and the Python fallback rows measure end-to-end wrapper latency.
 
 The refined offline listener waited for a simulated 25-second long poll and ran the management loop for a 12.14-second measurement window, including startup and shutdown. It used 138.93 ms CPU (about 1.14% of one core) and peaked at 40.47 MiB RSS. There is no Rust listener measurement. The matching inbox query with its creation-time filter took 0.036 ms p50 and 0.040 ms p95. SQLite used the message creation index and delivery primary key, with a temporary sort for ties on creation time.
 
@@ -69,11 +69,57 @@ The binaries are stripped arm64 release builds with bundled SQLite where linked.
 
 ## Experimental entry point
 
-The build produces an opt-in `native/target/release/stoner-cli` binary. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment. It accepts the same arguments as `stoner`. Native dispatch currently covers `ack ID --session SESSION` without a state change, `inbox --session SESSION`, and `inbox --all`. It also accepts session IDs from the same Claude environment variable as Python. Flags outside those forms, absent or mismatched databases, and databases that still need health initialization use the Python entry point.
+The build produces an opt-in `native/target/release/stoner-cli` binary. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment. It accepts the same arguments as `stoner`. Native dispatch covers stateless ack, single-session and all-session inbox, and the second-stage CLI cases below. Unsupported options, absent or mismatched databases, and databases that still need health initialization use the Python entry point.
 
-The prototype reuses Rust mailbox rendering and acknowledgement code already used by the MCP server. It uses the existing schema version gate and does not register the experimental binary with the installer.
+The prototype shares mailbox, memo and acknowledgement code with the MCP server. The schema version gate applies to both. The experimental CLI is opt-in at build time and has no installer registration.
 
-## Migration cost and decision
+## Second-stage comparison
+
+The focused benchmarks use separate seeded databases for each implementation, with 60 measured calls per case. CLI and Stop measurements include subprocess startup. The prior MCP server is the Rust binary from `14efd46`. Both MCP versions stay resident for the full test and the prior server delegates these operations to Python per request.
+
+```sh
+python scripts/bench_runtime.py --cli-only --rounds 60 --native-dir native/target/release
+python scripts/bench_runtime.py --stop-only --rounds 60 --native-dir native/target/release
+python scripts/bench_runtime.py --mcp-against /path/to/prior/release --rounds 60 --native-dir native/target/release
+python scripts/bench_runtime.py --listener-replay
+```
+
+| Path | p50 ms, Python → Rust | p95 ms | CPU p50 ms | Peak RSS p50 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| CLI send to session | 112.26 → 3.50 | 119.05 → 4.23 | 109.19 → 2.63 | 34.39 → 3.91 |
+| CLI simple board | 105.97 → 3.27 | 116.81 → 3.45 | 102.75 → 2.46 | 33.57 → 3.94 |
+| CLI ordinary memo | 105.22 → 3.37 | 110.69 → 3.68 | 102.16 → 2.55 | 33.23 → 3.89 |
+| CLI stateful ack, no task | 106.87 → 3.40 | 150.30 → 3.63 | 103.19 → 2.57 | 33.63 → 3.94 |
+| CLI event via dispatcher | 113.18 → 3.57 | 123.16 → 3.88 | 110.04 → 2.69 | 34.72 → 3.91 |
+| CLI stateful ack, current assignment | 102.21 → 3.48 | 108.43 → 3.74 | 99.34 → 2.64 | 32.69 → 3.97 |
+| Codex Stop, quiet | 55.69 → 3.66 | 60.31 → 4.46 | 52.91 → 2.81 | 26.21 → 4.09 |
+| Codex Stop, active handoff | 55.54 → 3.60 | 60.01 → 4.09 | 52.65 → 2.75 | 26.23 → 4.08 |
+| Codex Stop, terminal question (Python follow-up) | 55.64 → 56.24 | 59.61 → 59.67 | 52.91 → 53.15 | 26.28 → 25.47 |
+
+Peak RSS for one-shot commands is a per-invocation figure. The concurrency, process lifetime, and fraction of calls that take each path determine aggregate memory usage. The workload did not measure production path frequencies or peak memory across the installed process tree.
+
+| Resident MCP tool | p50 ms, prior → current | p95 ms, prior → current |
+| --- | ---: | ---: |
+| Simple board | 73.874 → 0.731 | 81.395 → 1.107 |
+| Ordinary routine memo | 66.630 → 0.857 | 71.633 → 1.062 |
+| Stateful ack | 70.452 → 0.794 | 76.082 → 0.927 |
+
+The current MCP run used an invalid Python path to verify that these calls stay in the server. CLI and hook dispatch probes separately check whether the wrapper starts a Python process. The Stop fixture requests a terminal question on an already delivered handoff. Its warm-up iterations consume the first forwarding opportunity, so that row measures the cost of invoking Python to check routing and deduplication. A separate parity test exercises first forwarding and pending wake delivery.
+
+### Listener and remaining routes
+
+The offline backlog replay processes 300 Telegram-style `/memo` messages in 88.2 ms using the real Python receive, cursor, database and reply paths with a fake transport. The next 300 events take 55.4 ms under cProfile, including 3.7 ms in direct SQLite execute calls (6.7%). This replay excludes network delays and transport retries. The 12.14-second long-poll fixture above measures startup, idle CPU and peak RSS. There is no native listener benchmark.
+
+| Route | Decision and basis |
+| --- | --- |
+| Ordinary CLI messaging, memo creation and state ACK | Use Rust for the measured cases. Each avoids a Python startup. ACK renews the lease for the current assignment in the same transaction as the task update. Cases requiring refusal, owner verification or channel-task side effects delegate to the existing implementation. |
+| Dispatcher relay | Use Rust for an ordinary CLI event that records a message to the local dispatcher. External delivery and the guarded/verified sender routes use the existing policy and transport implementation. |
+| Status | Use Rust for a simple board without live assignment, wait or approval classification. The full status report and boards with those features use Python. |
+| Codex Stop | Record the normal turn end and waiter in Rust. Queue delivery, question forwarding and the idle-acceptance notice continue through the existing handlers when the persisted state calls for them. |
+| Listener, direct external replies and reminder synchronization | Keep Python. The listener is resident and idle CPU is low in the fixture. External transport retry, cursor recovery, approval handling and OS Reminders need their own runtime and parity measurements before replacing the handlers. The ordinary memo path already avoids starting Python when there are no reminder effects. |
+| SQLite access | Reuse the native mailbox and hook SQL for the measured routes. The raw query and active replay suggest a small ceiling for speeding up only SQLite execution in these fixtures. |
+
+## Initial migration estimates
 
 The next implementation should preserve Python as the oracle for each port and keep schema creation and migration under a single owner until cross-version coexistence is verified. Verify output, exit status and SQLite changes before replacing any installed entry point.
 
@@ -86,4 +132,4 @@ The next implementation should preserve Python as the oracle for each port and k
 
 The sum is **13–27 engineer-weeks for one engineer**, a rough planning range based on the contracts above. It excludes a live rollout and support. The CLI currently registers 61 top-level parsers and the Python package contains 134 modules, so the two-command prototype gives no reliable per-command rate for the entire port.
 
-Continue with the bounded CLI paths. Keep the listener behind the existing Python implementation until a replay test covers backlog, retry and duplicate delivery. The measured idle listener spends little CPU in the short offline window, so idle RSS alone does not justify moving routing and wakeup ahead of the CLI hot paths.
+These estimates predate the second-stage implementation. The remaining listener estimate includes transport retry and duplicate delivery parity, which the backlog fixture does not cover.

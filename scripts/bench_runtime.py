@@ -185,13 +185,217 @@ def db_probe(env, rounds):
     }
 
 
+def cli_comparison(args, root):
+    seed = """
+from stoner import store
+import time
+with store.connect() as db:
+    now = time.time()
+    db.execute("UPDATE agent_session SET pid=NULL")
+    db.execute("INSERT INTO task (title,state,created_at,updated_at,next_step) "
+               "VALUES ('benchmark board','working',?,?,'check fixture')", (now, now))
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at) "
+               "VALUES ('feed0124','handoff','fixture','session','bench-session','fixture','submitted',?)", (now,))
+    db.execute("INSERT INTO delivery (message_id,session_id,adapter,status,delivered_at) "
+               "VALUES ('feed0124','bench-session','hook-inject','delivered',?)", (now,))
+"""
+    commands = {
+        "send": ["send", "fixture", "--to", "session:bench-send"],
+        "status_board": ["status", "--board"],
+        "memo": ["memo", "--title", "fixture", "benchmark"],
+        "stateful_ack": ["ack", "feed0124", "--session", SESSION, "--state", "completed"],
+    }
+    follow_up = """
+from stoner import store
+import time
+with store.connect() as db:
+    now = time.time()
+    db.execute("INSERT INTO task (id,title,state,owner,handoff_id,created_at,updated_at) "
+               "VALUES (42,'assigned benchmark','working','bench-session','feed0125',?,?)", (now, now))
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at) "
+               "VALUES ('feed0125','handoff','fixture','session','bench-session','fixture','submitted',?)", (now,))
+    db.execute("INSERT INTO assignment (task_id,epoch,session_id,handoff_id,assigned_at,lease_until_active_tick) "
+               "VALUES (42,1,'bench-session','feed0125',?,300)", (now,))
+    db.execute("INSERT INTO agent_session (session_id,agent,started_at,last_seen_at) "
+               "VALUES ('bench-dispatcher','claude',?,?)", (now, now))
+    db.execute("INSERT INTO session_role (role,session_id,assigned_at) VALUES ('dispatcher','bench-dispatcher',?)", (now,))
+"""
+    follow_up_commands = {
+        "dispatcher_relay": ["send", "fixture", "--to", "session:bench-send", "--from", SESSION],
+        "tracked_ack": ["ack", "feed0125", "--session", SESSION, "--state", "working"],
+    }
+    results = {"python": {}, "rust": {}}
+    for implementation in ("python", "rust") if args.native_dir else ("python",):
+        env = fixture(root / implementation)
+        prefix = PYTHON if implementation == "python" else [str(args.native_dir.resolve() / "stoner-cli")]
+        for sql_fixture, cases in ((seed, commands), (follow_up, follow_up_commands)):
+            subprocess.run([sys.executable, "-c", sql_fixture], env=env, cwd=env["HOME"], check=True)
+            for name, argv in cases.items():
+                command = prefix + argv
+                result = measure(command, env, args.rounds)
+                if implementation == "rust":
+                    result["dispatch_probe"] = execution_path(command, env)
+                results[implementation][name] = result
+    return results
+
+
+def stop_comparison(args, root):
+    # Repeat on a delivered handoff, with and without a terminal question.
+    seed = """
+from stoner import store
+import time
+with store.connect() as db:
+    t=time.time()
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at) "
+               "VALUES ('feed0900','handoff','bench-sender','session','bench-hook','fixture','working',?)", (t,))
+    db.execute("INSERT INTO delivery (message_id,session_id,adapter,status,delivered_at) "
+               "VALUES ('feed0900','bench-hook','hook-inject','delivered',?)", (t,))
+"""
+    results = {"python": {}, "rust": {}}
+    cases = {"quiet": "Finished", "active_handoff": "Finished", "terminal_question": "Should I continue?"}
+    for implementation in ("python", "rust") if args.native_dir else ("python",):
+        env = fixture(root / implementation)
+        command = (PYTHON + ["hook", "codex"] if implementation == "python"
+                   else [str(args.native_dir.resolve() / "stoner-hook"), "codex"])
+        for name, message in cases.items():
+            if name == "active_handoff":
+                subprocess.run([sys.executable, "-c", seed], env=env, cwd=env["HOME"], check=True)
+            payload = {"session_id": "bench-hook", "hook_event_name": "Stop", "cwd": env["HOME"],
+                       "last_assistant_message": message}
+            result = measure(command, env, args.rounds, payload)
+            if implementation == "rust":
+                result["dispatch_probe"] = execution_path(command, env, payload)
+            results[implementation][name] = result
+    return results
+
+
+def listener_replay(env):
+    # Exercise the real listener receive/commit/reply path through an entirely fake transport.
+    code = r"""
+import cProfile
+import json
+import pstats
+import time
+from stoner import ingress, store
+from stoner.channels import Inbound
+
+class Replay:
+    name = 'telegram'
+
+    def __init__(self):
+        self.received = self.replied = 0
+
+    def receive(self, cursor, timeout):
+        start = self.received
+        self.received += 20
+        return [Inbound('telegram', str(i), 'fixture-chat', '42', 'Fixture',
+                        f'/memo fixture {i}', None, False, True)
+                for i in range(start, self.received)], str(self.received)
+
+    def reply(self, thread, body, reply_to, *args, **kwargs):
+        self.replied += 1
+        return str(1000 + self.replied)
+
+channel = Replay()
+with store.connect() as db:
+    store.set_setting(db, 'telegram_allowed_users', '42')
+    def replay():
+        for _ in range(15):
+            ingress.step(db, channel, 0)
+    started = time.perf_counter()
+    replay()
+    elapsed = time.perf_counter() - started
+    count = db.execute('SELECT count(*) FROM memo').fetchone()[0]
+    if count != 300 or channel.replied < 300:
+        raise RuntimeError(f'unexpected replay totals: {count} memos, {channel.replied} replies')
+    profile = cProfile.Profile()
+    profile.runcall(replay)
+stats = pstats.Stats(profile)
+print(json.dumps({
+    'events': count, 'seconds': round(elapsed, 4),
+    'profile_s': round(stats.total_tt, 4),
+    'sqlite_execute_s': round(sum(v[2] for k,v in stats.stats.items()
+                                  if k[2] in ("<method 'execute' of 'sqlite3.Connection' objects>",
+                                              "<method 'executemany' of 'sqlite3.Connection' objects>")), 4),
+}))
+"""
+    out = subprocess.check_output([sys.executable, "-c", code], env=env, cwd=env["HOME"], text=True)
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def mcp_comparison(args, root):
+    import select
+
+    seed = """
+from stoner import store
+import time
+with store.connect() as db:
+    now = time.time()
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at) "
+               "VALUES ('feed0321','handoff','fixture','session','bench-session','fixture','submitted',?)", (now,))
+"""
+    cases = {
+        "mcp_board": ("status", {"board": True}),
+        "mcp_routine_memo": ("routine", {"operation": "memo", "session": SESSION,
+                                       "arguments": {"title": "fixture", "body": "benchmark"}}),
+        "mcp_state_ack": ("ack", {"id": "feed0321", "session": SESSION, "state": "working"}),
+    }
+    output = {}
+    for label, directory in (("prior_mcp", args.mcp_against), ("rust_mcp", args.native_dir)):
+        env = fixture(root / label)
+        subprocess.run([sys.executable, "-c", seed], env=env, cwd=env["HOME"], check=True)
+        if label == "rust_mcp":
+            env["STONER_PYTHON"] = "/no-python-for-native-mcp-benchmark"
+        binary = directory.resolve() / "stoner-mcp"
+        with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=env, cwd=env["HOME"], text=True) as process:
+            try:
+                results = {}
+                for name, (tool, arguments) in cases.items():
+                    samples = []
+                    for index in range(args.rounds + 3):
+                        request = {"jsonrpc": "2.0", "id": index + 1, "method": "tools/call",
+                                   "params": {"name": tool, "arguments": arguments}}
+                        started = time.perf_counter()
+                        process.stdin.write(json.dumps(request) + "\n")
+                        process.stdin.flush()
+                        if not select.select([process.stdout], [], [], 8)[0]:
+                            raise RuntimeError(f"{label} {tool}: timed out")
+                        reply = json.loads(process.stdout.readline())
+                        elapsed = (time.perf_counter() - started) * 1000
+                        if reply.get("id") != request["id"] or reply.get("result", {}).get("isError", True):
+                            raise RuntimeError(f"{label} {tool}: {reply}")
+                        if index >= 3:
+                            samples.append(elapsed)
+                    results[name] = {
+                        "p50_ms": round(statistics.median(samples), 3),
+                        "p95_ms": round(sorted(samples)[math.ceil(.95 * len(samples)) - 1], 3),
+                    }
+                output[label] = results
+            finally:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=8)
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=50)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cli-only", action="store_true", help="measure the second-stage CLI paths")
+    mode.add_argument("--stop-only", action="store_true", help="measure recorded-session Codex Stop paths")
+    mode.add_argument("--listener-replay", action="store_true", help="profile Python receive/commit/reply with a fake channel")
+    mode.add_argument("--mcp-against", type=Path, help="compare persistent MCP against an older native binary directory")
     parser.add_argument("--listen-seconds", type=int, default=12)
     parser.add_argument("--native-dir", type=Path)
     parser.add_argument("--profile-dir", type=Path)
     args = parser.parse_args()
+    if args.mcp_against and not args.native_dir:
+        parser.error("--mcp-against requires --native-dir")
     if args.rounds < 1 or args.listen_seconds < 1:
         parser.error("rounds and listen-seconds must be positive")
     results = {
@@ -203,6 +407,19 @@ def main():
     }
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="stoner-bench-") as temp:
         root = Path(temp)
+        if args.mcp_against:
+            results.update(mcp_comparison(args, root))
+            print(json.dumps(results, indent=2))
+            return
+        if args.listener_replay:
+            results["listener_replay"] = listener_replay(fixture(root / "replay"))
+            print(json.dumps(results, indent=2))
+            return
+        if args.cli_only or args.stop_only:
+            compare = cli_comparison if args.cli_only else stop_comparison
+            results.update(compare(args, root))
+            print(json.dumps(results, indent=2))
+            return
         bin_dir = args.native_dir.resolve() if args.native_dir else None
         for implementation in ("python", "rust") if bin_dir else ("python",):
             env = fixture(root / implementation)
