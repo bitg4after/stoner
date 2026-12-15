@@ -4,7 +4,7 @@ import subprocess
 
 from stoner import timing
 
-_TIMED_TOOLS = {"ps", "lsof", "cmux", "herdr", "orca"}
+_TIMED_TOOLS = {"ps", "lsof", "cmux", "herdr", "orca", "stoner-procs"}
 
 # 프로세스 계보(부모 pid)는 권한 근거라서 호출자의 PATH·환경을 따르지 않음: Linux 는 /proc, 그 밖에는 시스템 ps 절대 경로
 TRUSTED_PS = "/bin/ps"

@@ -24,7 +24,7 @@ class Stoner < Formula
       libexec/"bin/python", "-I", "-c", "from stoner.store import SCHEMA_VERSION; print(SCHEMA_VERSION)",
     ).strip
 
-    unless install_rust("native", "stoner-hook", "stoner-wait", "stoner-mcp")
+    unless install_rust("native", "stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs")
       # Keep an existing MCP registration working if this keg has no Rust server.
       fallback = libexec/"bin/stoner-mcp"
       fallback.write <<~SH
