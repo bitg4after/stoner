@@ -153,6 +153,58 @@ def test_new_worker_outside_listed_folder_is_unchanged(conn, monkeypatch, tmp_pa
     assert not kwargs.get("profile", ingress.DEFAULT_LAUNCH).bypass
 
 
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+def test_explicit_cli_bypass_applies_only_to_flagged_launch(conn, monkeypatch, tmp_path, engine):  # noqa: F811
+    import sys
+
+    from stoner import cli, mailbox
+    from tests.test_assignment_lease_cli import DISP
+
+    allow(conn, tmp_path)
+    launch(conn, monkeypatch, tmp_path, engine)
+    seen = _spawned(monkeypatch)
+    monkeypatch.setattr(mailbox, "sender_verified", lambda *a, **kw: True)
+    monkeypatch.setattr(cli, "_push", lambda conn: None)
+    monkeypatch.setattr(sys, "argv", ["stoner", "config", "set", "worker_permission_mode", "explicit"])
+    cli.main()
+
+    base = ["stoner", "send", "--from", DISP, "--kind", "handoff", "--to", f"new:{tmp_path}",
+            "--engine", engine, "another task"]
+    monkeypatch.setattr(sys, "argv", base)
+    cli.main()
+    monkeypatch.setattr(sys, "argv", [*base, "--bypass"])
+    cli.main()
+
+    assert [kw.get("profile", ingress.DEFAULT_LAUNCH).bypass for _, kw in seen] == [False, True]
+    profile = seen[-1][1]["profile"]
+    argv = profile.argv("sid", "go", None)
+    expected = ingress.CLAUDE_BYPASS_ARGS if engine == "claude" else ingress.CODEX_BYPASS_ARGS
+    assert tuple(argv[-len(expected)-1:-1]) == expected
+
+
+@pytest.mark.parametrize("reason", ["folder", "outside-root", "unverified", "guarded"])
+def test_explicit_bypass_refuses_without_authority(conn, monkeypatch, tmp_path, reason):  # noqa: F811
+    from tests.test_assignment_lease_cli import DISP
+
+    root = tmp_path / "work"
+    root.mkdir()
+    launch(conn, monkeypatch, root, "claude")
+    seen = _spawned(monkeypatch)
+    path = tmp_path if reason == "outside-root" else root
+    if reason != "folder":
+        allow(conn, tmp_path)
+    if reason == "guarded":
+        conn.execute("INSERT INTO guard_pending (at) VALUES (?)", (NOW,))
+        conn.commit()
+
+    before = conn.execute("SELECT COUNT(*) FROM message").fetchone()
+    with pytest.raises(ValueError, match="--bypass"):
+        ingress.handoff_new(conn, DISP, str(path), "another task", NOW + 1,
+                            bypass=True, sender_verified=reason != "unverified")
+    assert not seen
+    assert conn.execute("SELECT COUNT(*) FROM message").fetchone() == before
+
+
 def test_failover_relaunch_uses_the_same_folder_rule(conn, monkeypatch, tmp_path):  # noqa: F811
     from stoner import lease_failover
     seen = _spawned(monkeypatch)

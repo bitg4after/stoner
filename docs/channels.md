@@ -54,7 +54,7 @@ Explicit `--engine` and `--model` (MCP `engine` and `model`) take precedence. An
 
 ### Skipping permission prompts per folder (`worker_permission_bypass_dirs`)
 
-A worker started with `stoner send --to new` skips permission prompts when its work folder is inside one of these folders (subfolders included). The default is an empty list, so every session prompts as before.
+A worker started with `stoner send --to new` skips permission prompts when its work folder is inside one of these folders (subfolders included). The default is an empty list, so every session prompts as before. Set `stoner config set worker_permission_mode explicit` to require `--bypass` for each launch. A verified dispatcher can then run `stoner send --kind handoff --to new:<cwd> --bypass "…"` in an approved folder. This option is restricted to unprotected requests within the configured work root. Set the mode back to `auto` to apply the approved folder list automatically.
 
 ```
 stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # commas also work

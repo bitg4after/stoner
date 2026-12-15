@@ -19,6 +19,10 @@ from stoner import workapprove
 from stoner import sync as sync_mod
 
 _EN = {
+    "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)":
+        "worker permission mode: auto (default, automatic in approved directories) | explicit (requires --bypass)",
+    "승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)":
+        "skip permission prompts for this worker in an approved directory (--to new)",
     "새 작업 세션 기본 엔진: claude(기본) | codex": "default engine for new working sessions: claude (default) | codex",
     "새 작업 세션 기본 모델 (비우면 엔진 기본값)": "default worker model (otherwise the engine default)",
     "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)":
@@ -831,6 +835,8 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
+    if args.bypass and (args.reply or args.to.partition(":")[0] != "new"):
+        raise failed("--bypass requires --to new")
     if args.choices is not None and not args.reply:
         raise failed("--choices requires --reply")
     try:
@@ -883,8 +889,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine, model=args.model, light=args.light,
-                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
-                                                  reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
+                                                  bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
+                                                  sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
@@ -1204,6 +1210,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "worker_model": "새 작업 세션 기본 모델 (비우면 엔진 기본값)",
                "worker_light_engine": "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)",
                "worker_light_model": "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)",
+               "worker_permission_mode": "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)",
                "worker_permission_bypass_dirs": "이 폴더(하위 포함)에서 띄우는 작업 세션은 권한 확인 생략: Claude bypassPermissions, "
                                                 "Codex --ask-for-approval never (sandbox 유지). JSON 목록이나 쉼표로 여럿, 기본 빈 목록. 터미널 승인 필요",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
@@ -1412,6 +1419,11 @@ def cmd_config(args: argparse.Namespace) -> None:
         if args.action == "set":
             if args.key == "lang":
                 i18n.set_lang(conn, args.value)
+            elif args.key == "worker_permission_mode":
+                from stoner.ingress import WORKER_PERMISSION_MODES
+                if args.value not in WORKER_PERMISSION_MODES:
+                    raise SystemExit(f"{args.key}: {' | '.join(WORKER_PERMISSION_MODES)}")
+                store.set_setting(conn, args.key, args.value)
             elif args.key in ("worker_engine", "worker_light_engine"):
                 from stoner.ingress import DEFAULT_MODELS
                 if args.value not in DEFAULT_MODELS:
@@ -1872,6 +1884,8 @@ def _main() -> None:
                              "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
+    send.add_argument("--bypass", action="store_true",
+                      help=t("승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)"))
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)"))  # external:<채널> 이면 그 채널로
     send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))

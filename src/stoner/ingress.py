@@ -181,6 +181,10 @@ _EN = {
     "새 작업 세션 기동 요청 ({sid})": "working session launch requested ({sid})",
     "작업": "Task",
     "디스패처 기동 요청 ({sid})": "dispatcher launch requested ({sid})",
+    "--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음":
+        "--bypass requires a verified dispatcher launching inside the work root",
+    "--bypass 는 승인된 권한 생략 폴더의 보호 표시 없는 요청에만 쓸 수 있음":
+        "--bypass requires an approved bypass directory and an unguarded request",
     "지원하는 엔진: claude, codex": "supported engines: claude, codex",
     "{engine}에서 지원하는 작업 모델이 아님: {model} (가능: {models})":
         "{model} is not a supported worker model for {engine} (supported: {models})",
@@ -1210,6 +1214,8 @@ LAUNCH_EFFORT = "medium"
 # 이 폴더(하위 포함) 안에서 띄우는 작업 세션은 권한 확인을 생략함. 기본 빈 목록 = 모든 세션이 평소처럼 확인.
 # 터미널 숫자 승인(cli config set)을 거친 값만 씀 — 세션이 몰래 넓히지 못하게.
 WORKER_BYPASS = "worker_permission_bypass_dirs"
+WORKER_PERMISSION_MODE = "worker_permission_mode"
+WORKER_PERMISSION_MODES = ("auto", "explicit")
 CLAUDE_BYPASS_ARGS = ("--permission-mode", "bypassPermissions")
 # sandbox 는 유지: 작업 폴더 밖 쓰기·네트워크 제한은 그대로이고 확인창만 없음
 CODEX_BYPASS_ARGS = ("--ask-for-approval", "never", "--sandbox", "workspace-write")
@@ -1250,8 +1256,10 @@ def bypass_dirs(conn: sqlite3.Connection) -> list[Path]:
         return []
 
 
-def worker_bypass(conn: sqlite3.Connection, cwd) -> bool:
-    """작업 세션 폴더가 권한 생략 폴더(하위 포함) 안인지. 양쪽 모두 심볼릭 링크·`..` 를 풀어 실제 경로로 비교."""
+def worker_bypass(conn: sqlite3.Connection, cwd, *, requested: bool = False) -> bool:
+    """Use approved directories automatically or only for an explicit launch, according to the setting."""
+    if not requested and store.get_setting(conn, WORKER_PERMISSION_MODE, "auto") != "auto":
+        return False
     dirs = bypass_dirs(conn)
     if not dirs or not cwd:
         return False
@@ -1575,7 +1583,7 @@ class OutsideRoot(ValueError):
 
 def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now: float, kind: str = "handoff",
                 subject=None, ticket_key=None, refs=(), priority="normal", *, engine=None,
-                model=None, light=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
+                model=None, light=False, bypass=False, tags=(), tag_new=None, approved_dir: str | None = None, approved_profile=False,
                 sender_verified: bool | None = None, reassign: bool = False, supersedes=(),
                 lineage: dict[int, str | None] | None = None) -> tuple[str, str]:
     """`send --to new[:<cwd>]`: dispatcher 가 새 작업 세션을 띄워 일을 넘김. (메시지 ID, 기동 보고). 안 되면 ValueError.
@@ -1605,16 +1613,22 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
         selection = request[2].strip().splitlines()[0].strip() if active and request[2].strip() else ""
         if selection not in (f"모델: {profile.model}", f"model: {profile.model}"):
             raise ValueError(t("다른 모델은 원본 채널 요청 첫 줄에 '모델: <ID>' 또는 'model: <ID>'가 있어야 함"))
+    if bypass and (not sender_verified or not path.is_dir() or not path.is_relative_to(root)):
+        raise ValueError(t("--bypass 는 확인된 dispatcher 가 작업 폴더 안에서 띄울 때만 쓸 수 있음"))
     if not path.is_dir() or not (path.is_relative_to(root) or str(path) == approved_dir):
         raise OutsideRoot(t("작업 폴더({root}) 아래의 있는 폴더만: {cwd}", root=root, cwd=path), path, profile)
-    profile = replace(profile, bypass=worker_bypass(conn, path))
     sid = str(uuid.uuid4())
-    report = profile.report(sid, worker=True)
     # 두 소유권 옵션의 프로세스 계보는 첫 쓰기(Codex 예약) 전에 읽음 (mailbox.check_reassign)
     if lineage is None and (reassign or supersedes):
         lineage = mailbox._ancestors(os.getpid())
     try:
         with conn:
+            if bypass and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            skip_prompts = worker_bypass(conn, path, requested=bypass)
+            if bypass and (not skip_prompts or mailbox._guarded_send(conn, sender, now, refs)):
+                raise ValueError(t("--bypass 는 승인된 권한 생략 폴더의 보호 표시 없는 요청에만 쓸 수 있음"))
+            profile = replace(profile, bypass=skip_prompts)
             if engine == "codex":
                 store.reserve_codex_launch(conn, sid, str(path), now)
                 if mailbox._guarded_send(conn, sender, now):
@@ -1636,7 +1650,7 @@ def handoff_new(conn: sqlite3.Connection, sender: str, cwd: str, body: str, now:
                              engine=engine, cwd=str(path), handoff_id=msg_id)
     except OSError as e:
         raise ValueError(t("새 작업 세션 띄우기 실패: {err}", err=e)) from e
-    return msg_id, report
+    return msg_id, profile.report(sid, worker=True)
 
 
 def detect_launcher(env=None, which=shutil.which, platform: str = sys.platform) -> str | None:
