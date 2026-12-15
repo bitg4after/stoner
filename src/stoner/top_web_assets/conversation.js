@@ -325,7 +325,8 @@ const conversation = (() => {
     if (!row.managed) Object.assign(payload, {binding: row.binding, subject:""});
     if (draft.quote) payload.quote = draft.quote.id;
     const signature = JSON.stringify(payload);
-    if (signature !== draft.signature) {
+    const retry = signature === draft.signature;
+    if (!retry) {
       draft.request = crypto.randomUUID();
       draft.signature = signature;
     }
@@ -355,6 +356,12 @@ const conversation = (() => {
         field.value = draft.body;
         update();
         if (form.contains(document.activeElement)) field.focus({preventScroll:true});
+        // A lost response may have left a receipt placeholder in the history. A cached retry
+        // has no new dashboard revision, so replace it with the original text from this tab.
+        if (retry && !draft.error && !row.managed) {
+          current.historyKey = null;
+          refresh();
+        }
         stopPolling();
         poll();
       }
