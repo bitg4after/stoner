@@ -152,6 +152,44 @@ def question_preview(params, thread, turn):
     return question_id, "\n".join(lines), tuple(labels)
 
 
+def checked_thread(result, cwd):
+    """Both clients require a sandbox, user review, and the exact requested folder."""
+    thread, sandbox = result.get("thread"), result.get("sandbox")
+    tid = thread.get("id") if isinstance(thread, dict) else None
+    if (not isinstance(tid, str) or not tid or result.get("cwd") != cwd
+            or not isinstance(sandbox, dict) or sandbox.get("type") not in ("workspaceWrite", "readOnly")
+            or not result.get("approvalPolicy") or result["approvalPolicy"] == "never"
+            or result.get("approvalsReviewer") != "user"):
+        raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
+    return tid
+
+
+def command_preview(request, thread, turn, cwd):
+    params = request.get("params")
+    if request.get("method") != APPROVAL or not isinstance(params, dict):
+        return None
+    if not turn or (params.get("threadId"), params.get("turnId")) != (thread, turn):
+        return None
+    if params.get("kind") != "command" or not isinstance(params.get("itemId"), str) or not params["itemId"]:
+        return None
+    if params.get("environmentId") != "local" or params.get("cwd") != cwd:
+        return None
+    if any(params.get(key) is not None for key in (
+        "approvalId", "networkApprovalContext", "additionalPermissions", "proposedNetworkPolicyAmendments",
+    )):
+        return None
+    command = params.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > bot.CHUNK:
+        return None
+    data = {"command": command}
+    if (runask.has_secret(command) or redact(cwd) != cwd
+            or remote.classify("Bash", data, cwd, ()) or guard.self_protect("Bash", data, cwd)):
+        return None
+    # JSON quoting preserves spaces and exposes newlines, bidi controls, and invisible characters.
+    text = f"Codex command approval (expires in {TTL // 60} min)\nDirectory: {json.dumps(cwd)}\nCommand: {json.dumps(command)}"
+    return text if len(text) <= bot.CHUNK else None
+
+
 class Approvals:
     """Route authenticated callbacks on one private App Server connection."""
 
@@ -300,29 +338,7 @@ class Approvals:
         self.note("Telegram question card sent. Check the dedicated bot chat.")
 
     def _preview(self, request, thread, turn):
-        params = request.get("params")
-        if request.get("method") != APPROVAL or not isinstance(params, dict):
-            return None
-        if not turn or (params.get("threadId"), params.get("turnId")) != (thread, turn):
-            return None
-        if params.get("kind") != "command" or not isinstance(params.get("itemId"), str) or not params["itemId"]:
-            return None
-        if params.get("environmentId") != "local" or params.get("cwd") != self.cwd:
-            return None
-        if any(params.get(key) is not None for key in (
-            "approvalId", "networkApprovalContext", "additionalPermissions", "proposedNetworkPolicyAmendments",
-        )):
-            return None
-        command = params.get("command")
-        if not isinstance(command, str) or not command.strip() or len(command) > bot.CHUNK:
-            return None
-        data = {"command": command}
-        if (runask.has_secret(command) or redact(self.cwd) != self.cwd
-                or remote.classify("Bash", data, self.cwd, ()) or guard.self_protect("Bash", data, self.cwd)):
-            return None
-        # JSON quoting preserves spaces and exposes newlines, bidi controls, and invisible characters.
-        text = f"Codex command approval (expires in {TTL // 60} min)\nDirectory: {json.dumps(self.cwd)}\nCommand: {json.dumps(command)}"
-        return text if len(text) <= bot.CHUNK else None
+        return command_preview(request, thread, turn, self.cwd)
 
     def _decline(self, request):
         params = request.get("params")
@@ -496,12 +512,7 @@ def _run_turn(approvals, prompt, read, output, *, plan):
                 stage = "thread"
                 stage_deadline = approvals.clock() + 30
             elif stage == "thread":
-                thread = result.get("thread", {}).get("id")
-                if (not isinstance(thread, str) or not thread or result.get("cwd") != approvals.cwd
-                        or result.get("sandbox", {}).get("type") not in ("workspaceWrite", "readOnly")
-                        or result.get("approvalPolicy") == "never" or not result.get("approvalPolicy")
-                        or result.get("approvalsReviewer") != "user"):
-                    raise ApprovalError("App Server requires a sandboxed thread with user approvals.")
+                thread = checked_thread(result, approvals.cwd)
                 params = {"threadId": thread, "input": [{"type": "text", "text": prompt}]}
                 if plan:
                     model = result.get("model")
