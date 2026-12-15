@@ -40,12 +40,19 @@ with store.connect() as db:
 LISTENER = """
 import time
 from stoner import channels, ingress
+from stoner.channels import keychain
 class OfflineChannel:
     name = 'telegram'
+    ready = False
     def receive(self, cursor, timeout):
-        time.sleep(min(timeout, 0.25))
+        if not self.ready:
+            print('bench-listener-ready', flush=True)
+            self.ready = True
+        time.sleep(timeout)
         return [], cursor
 channels.get = lambda *_: OfflineChannel()
+keychain.get = lambda *_: None
+keychain.exists = lambda *_: False
 ingress.keep_awake = lambda: None
 ingress.run('telegram')
 """
@@ -60,6 +67,7 @@ def fixture(root):
         "STONER_ROOT": str(root),
         "STONER_LANG": "en",
         "STONER_NO_UPDATE_CHECK": "1",
+        "STONER_NO_REPORT_NUDGE": "1",
         "STONER_PYTHON": sys.executable,
         "PYTHONPATH": str(ROOT / "src"),
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -135,7 +143,7 @@ def listener(env, seconds):
             stdout=output, stderr=output,
         ) as process:
             deadline = started + 5
-            while b"stoner-poll-ok" not in os.pread(output.fileno(), 65536, 0):
+            while b"bench-listener-ready" not in os.pread(output.fileno(), 65536, 0):
                 if process.poll() is not None or time.monotonic() >= deadline:
                     process.kill()
                     raise RuntimeError(os.pread(output.fileno(), 65536, 0).decode(errors="replace"))
@@ -193,7 +201,7 @@ def main():
         "python": {},
         "rust": {},
     }
-    with tempfile.TemporaryDirectory(prefix="stoner-bench-") as temp:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="stoner-bench-") as temp:
         root = Path(temp)
         bin_dir = args.native_dir.resolve() if args.native_dir else None
         for implementation in ("python", "rust") if bin_dir else ("python",):
