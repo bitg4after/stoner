@@ -1,6 +1,7 @@
 """Compare the experimental Rust CLI with the Python CLI and inspect its DB changes."""
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -57,7 +58,7 @@ def cli_pair(native_dir, tmp_path):
             os.environ["STONER_DB"] = old
         environments.append(env)
 
-    def compare(args, *, native=True, language=""):
+    def compare(args, *, native=True, language="", normalize=lambda value: value):
         runs = []
         for command, env in zip((python, [str(binary)]), environments, strict=True):
             child_env = {**env, "STONER_LANG": language}
@@ -66,8 +67,8 @@ def cli_pair(native_dir, tmp_path):
             runs.append(subprocess.run([*command, *args], env=child_env, cwd=env["HOME"], capture_output=True,
                                        timeout=10))
         expected, actual = runs
-        assert (actual.returncode, actual.stdout, actual.stderr) == (
-            expected.returncode, expected.stdout, expected.stderr,
+        assert (actual.returncode, normalize(actual.stdout), actual.stderr) == (
+            expected.returncode, normalize(expected.stdout), expected.stderr,
         )
         return expected.stdout.decode()
 
@@ -110,3 +111,132 @@ def test_cli_delegates_schema_migration(cli_pair):
     for db in databases:
         with sqlite3.connect(db) as conn:
             assert conn.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
+
+
+def test_native_regular_memo_creation_and_listing(cli_pair):
+    compare, databases = cli_pair
+    written = compare(["memo", "--title", "새 메모", "fixture body"], language="en")
+    assert "새 메모" in written
+    listing = compare(["memo"], language="en")
+    assert "새 메모" in listing
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute(
+                "SELECT body, author, kind, origin, for_user FROM memo"
+            ).fetchall() == [("새 메모\nfixture body", None, None, None, 0)]
+
+
+def test_native_untracked_handoff_state_ack(cli_pair):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            conn.execute("UPDATE message SET state='submitted' WHERE id='a0000005'")
+    compare(["ack", "a0000005", "--session", "test", "--state", "accepted"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT state,state_ack_at > 9 FROM message WHERE id='a0000005'").fetchone() == ("accepted", 1)
+            assert conn.execute(
+                "SELECT count(*) FROM event_log WHERE kind='health.v1.first_acceptance' "
+                "AND json_extract(payload,'$.id')='a0000005'"
+            ).fetchone() == (1,)
+    compare(["ack", "a0000005", "--session", "test", "--state", "completed"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT state FROM message WHERE id='a0000005'").fetchone() == ("completed",)
+
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+def test_native_empty_status_board(cli_pair, language):
+    compare, _ = cli_pair
+    compare(["status", "--board"], language=language)
+
+
+def test_native_direct_event_send(cli_pair):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            conn.execute("INSERT INTO agent_session (session_id,agent,started_at,last_seen_at)"
+                         " VALUES ('test','claude',10,10)")
+    start = time.time()
+    output = compare(["send", "fixture 새 글", "--to", "session:test"],
+                     normalize=lambda value: re.sub(rb"^[0-9a-f]{8}\n$", b"ID\n", value))
+    assert re.fullmatch(r"[0-9a-f]{8}\n", output)
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            row = conn.execute("SELECT m.kind,m.sender,m.to_type,m.to_value,m.body,m.refs,m.priority,m.state,"
+                               " m.expires_at-m.created_at,m.created_at FROM message m"
+                               " JOIN message_unverified_sender u ON u.message_id=m.id"
+                               " WHERE m.body='fixture 새 글'").fetchone()
+            assert row[:9] == ("event", "user", "session", "test", "fixture 새 글", "[]", "normal", "open", 259200)
+            assert row[9] >= start
+
+
+def test_native_manual_status_board(cli_pair):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            now = time.time()
+            conn.execute("INSERT INTO task (title,state,created_at,updated_at,next_step)"
+                         " VALUES ('수동 할 일','working',?,?,'다음')", (now, now))
+            conn.execute("INSERT INTO task (title,state,created_at,updated_at,done_at)"
+                         " VALUES ('끝난 할 일','done',?,?,?)", (now - 30, now, now))
+            conn.execute("INSERT INTO assignment (task_id,epoch,session_id,assigned_at,ended_at)"
+                         " VALUES (last_insert_rowid(),1,'previous-owner',?,?)", (now - 30, now))
+    output = compare(["status", "--board"], language="ko")
+    assert "수동 할 일" in output and "끝난 할 일" in output
+
+
+@pytest.mark.parametrize("address", ["session:recipient", "channel:telegram", "channel:sender"])
+def test_native_dispatcher_relay_event(cli_pair, address):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            for sid in ("sender", "recipient", "dispatcher"):
+                conn.execute(
+                    "INSERT INTO agent_session (session_id,agent,started_at,last_seen_at)"
+                    " VALUES (?,'claude',10,10)", (sid,),
+                )
+            conn.execute("INSERT INTO session_role (role,session_id,assigned_at) VALUES ('dispatcher','dispatcher',10)")
+    compare(["send", "fixture relay", "--to", address, "--from", "sender"], language="en",
+            normalize=lambda value: re.sub(rb"^[0-9a-f]{8}\n$", b"ID\n", value))
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute(
+                "SELECT sender,to_type,to_value,body,priority FROM message WHERE body LIKE '%fixture relay'"
+            ).fetchone() == ("sender", "session", "dispatcher", f"[relay request → {address}]\nfixture relay", "wake")
+
+
+def test_native_current_assignment_renewal_and_completion(cli_pair):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            conn.execute("UPDATE message SET state='submitted' WHERE id='a0000005'")
+            conn.execute("INSERT INTO task (id,title,owner,state,handoff_id,created_at,updated_at)"
+                         " VALUES (42,'fixture','test','working','a0000005',1,1)")
+            conn.execute("INSERT INTO assignment (task_id,epoch,session_id,handoff_id,assigned_at,lease_until_active_tick)"
+                         " VALUES (42,1,'test','a0000005',1,30)")
+            conn.execute("INSERT INTO active_clock (id,active,sampled_at) VALUES (1,10,1)")
+    compare(["ack", "a0000005", "--session", "test", "--state", "accepted"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT lease_until_active_tick FROM assignment WHERE task_id=42").fetchone() == (7210.0,)
+            conn.execute("UPDATE active_clock SET active=7300")
+    compare(["ack", "a0000005", "--session", "test", "--state", "working"], native=False)
+    compare(["ack", "a0000005", "--session", "test", "--state", "completed"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT state,done_at=updated_at FROM task WHERE id=42").fetchone() == ("done", 1)
+            assert conn.execute("SELECT reason, ended_at IS NOT NULL,lease_until_active_tick"
+                                " FROM assignment WHERE task_id=42").fetchone() == ("done", 1, 7210.0)
+
+
+def test_native_ordinary_memo_with_reminders_enabled(cli_pair):
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            store.set_setting(conn, "reminders_enabled", "1")
+    compare(["memo", "--title", "ordinary", "not human-attested"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT origin,origin_hash FROM memo").fetchall() == [(None, None)]
+        assert not (database.parent / "stoner/data/reminders.dirty").exists()

@@ -5,11 +5,32 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
-use stoner_native::{db, delegate, mailbox, now, py, python, text, Delegate};
+use stoner_native::{cli_fast, db, delegate, mailbox, now, py, python, text, Delegate};
 
 enum Command<'a> {
-    Ack { id: &'a str, session: String },
-    Inbox { session: Option<String> },
+    Ack {
+        id: &'a str,
+        session: String,
+    },
+    Inbox {
+        session: Option<String>,
+    },
+    StatefulAck {
+        id: &'a str,
+        session: &'a str,
+        state: &'a str,
+    },
+    MemoList,
+    MemoAdd {
+        title: &'a str,
+        body: &'a str,
+    },
+    StatusBoard,
+    Send {
+        body: &'a str,
+        to: &'a str,
+        from: &'a str,
+    },
 }
 
 fn session_from_env() -> Option<String> {
@@ -33,6 +54,42 @@ fn parse<'a>(args: &'a [&str]) -> Option<Command<'a>> {
         ["ack", id] if positional(id) => Some(Command::Ack {
             id,
             session: session_from_env()?,
+        }),
+        ["ack", id, "--session", session, "--state", state]
+        | ["ack", id, "--state", state, "--session", session]
+            if positional(id)
+                && positional(session)
+                && matches!(
+                    state,
+                    "accepted" | "working" | "completed" | "failed" | "declined"
+                ) =>
+        {
+            Some(Command::StatefulAck { id, session, state })
+        }
+        ["memo"] => Some(Command::MemoList),
+        ["memo", "--title", title, body] if positional(title) && positional(body) => {
+            Some(Command::MemoAdd { title, body })
+        }
+        ["status", "--board"] => Some(Command::StatusBoard),
+        ["send", body, "--to", to, "--from", sender]
+        | ["send", body, "--from", sender, "--to", to]
+            if !body.starts_with('-') && positional(sender) =>
+        {
+            Some(Command::Send {
+                body,
+                to,
+                from: sender,
+            })
+        }
+        ["send", body, "--to", to] if !body.starts_with('-') => Some(Command::Send {
+            body,
+            to,
+            from: "user",
+        }),
+        ["send", body] if !body.starts_with('-') => Some(Command::Send {
+            body,
+            to: "broadcast",
+            from: "user",
         }),
         ["inbox", "--session", session] if positional(session) => Some(Command::Inbox {
             session: Some(session.to_string()),
@@ -302,6 +359,15 @@ fn run(command: Command<'_>) -> Result<String, Delegate> {
             Ok(output)
         }
         Command::Inbox { session } => inbox(&conn, session.as_deref(), en),
+        Command::StatefulAck { id, session, state } => {
+            cli_fast::ack(&conn, id, session, state, now(), en)
+        }
+        Command::MemoList => cli_fast::memos(&conn, now(), en),
+        Command::MemoAdd { title, body } => {
+            cli_fast::memo_add(&conn, title, body, session_from_env(), now(), en)
+        }
+        Command::StatusBoard => cli_fast::status_board(&conn, now(), en),
+        Command::Send { body, to, from } => cli_fast::send(&conn, body, to, from, now(), en),
     }
 }
 
