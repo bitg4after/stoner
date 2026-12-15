@@ -336,14 +336,7 @@ fn ack(conn: &Connection, a: &Args, now: f64, en: bool, states: &[String]) -> R<
     if state.is_some() {
         return delegate("할 일표 → tasks.on_ack");
     }
-    let tx = conn.unchecked_transaction()?;
-    // mailbox.STATELESS_ACK_SQL: 끝난 handoff 의 확인 시각(완료 시각·옛 기록의 완료 상한)은 다시 읽어도 안 옮김
-    tx.execute(
-        "UPDATE delivery SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND (acked_at IS NULL OR NOT EXISTS \
-         (SELECT 1 FROM message WHERE id = ?2 AND kind = 'handoff' AND state IN ('completed', 'failed', 'declined')))",
-        params![now, id, sid],
-    )?;
-    tx.commit()?;
+    mailbox::ack_stateless(conn, id, &sid, now)?;
     Ok(text::text("mcp.acked", en, &[("id", id)]))
 }
 

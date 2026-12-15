@@ -21,6 +21,10 @@ path = "src/bin/wait.rs"
 name = "stoner-mcp"
 path = "src/bin/mcp.rs"
 
+[[bin]]
+name = "stoner-cli"
+path = "src/bin/cli.rs"
+
 [dependencies]
 libc = "0.2"
 # 정규식 문법은 Python re 와 같은 뜻으로 쓰는 것만 (\w·\d·\b 는 유니코드 기준이라 unicode-perl 필요)

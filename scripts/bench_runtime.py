@@ -8,8 +8,8 @@ import os
 from contextlib import closing
 from pathlib import Path
 import platform
-import statistics
 import shlex
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -20,13 +20,15 @@ PYTHON = [sys.executable, "-m", "stoner.entry"]
 SESSION = "bench-session"
 MESSAGE = "feed0123"
 SEED = """
+import os
 import time
 from stoner import store
 with store.connect() as db:
     now = time.time()
-    for sid in ('bench-session', 'bench-send'):
+    for sid in ('bench-session', 'bench-send', 'bench-hook'):
         db.execute("INSERT INTO agent_session (session_id, agent, started_at, last_seen_at) "
                    "VALUES (?, 'codex', ?, ?)", (sid, now, now))
+    db.execute("UPDATE agent_session SET pid=? WHERE session_id='bench-hook'", (os.getppid(),))
     for index in range(50):
         mid = 'feed0123' if index == 0 else f'{index:08x}'
         db.execute("INSERT INTO message (id, kind, sender, to_type, to_value, body, state, created_at) "
@@ -155,7 +157,7 @@ def db_probe(env, rounds):
     import sqlite3
 
     sql = ("SELECT m.id, m.body, d.acked_at FROM delivery d JOIN message m ON m.id=d.message_id "
-           "WHERE d.session_id=? ORDER BY m.created_at DESC, m.rowid LIMIT 50")
+           "WHERE d.session_id=? AND m.created_at>0 ORDER BY m.created_at DESC, m.rowid LIMIT 50")
     with closing(sqlite3.connect(env["STONER_DB"])) as db:
         plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + sql, (SESSION,))]
         samples = []
@@ -196,13 +198,13 @@ def main():
         bin_dir = args.native_dir.resolve() if args.native_dir else None
         for implementation in ("python", "rust") if bin_dir else ("python",):
             env = fixture(root / implementation)
-            results[implementation]["launch_floor"] = measure(
-                [sys.executable, "-c", "pass"] if implementation == "python" else ["/usr/bin/true"],
-                env, args.rounds)
-            for name in ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"):
+            if implementation == "python":
+                results[implementation]["launch_floor"] = measure([sys.executable, "-c", "pass"], env, args.rounds)
+            for name in ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "UserPromptSubmit (PID unknown)"):
                 command = (PYTHON + ["hook", "codex"] if implementation == "python"
                            else [str(bin_dir / "stoner-hook"), "codex"])
-                payload = {"session_id": "bench-hook", "hook_event_name": name, "cwd": env["HOME"],
+                session = "bench-prompt-unregistered" if name.endswith("(PID unknown)") else "bench-hook"
+                payload = {"session_id": session, "hook_event_name": name.split()[0], "cwd": env["HOME"],
                            "tool_name": "Bash", "tool_input": {"command": "pwd"}, "prompt": "fixture"}
                 result = measure(command, env, args.rounds, payload)
                 if implementation == "rust":
@@ -225,6 +227,12 @@ def main():
                     directory.mkdir(parents=True, exist_ok=True)
                     for name in ("ack", "send", "status"):
                         profile(commands[name], env, directory / f"{name}.prof")
+            elif (native_cli := bin_dir / "stoner-cli").is_file():
+                for name, arguments in commands.items():
+                    command = [str(native_cli), *arguments]
+                    result = measure(command, env, args.rounds)
+                    result["dispatch_probe"] = execution_path(command, env)
+                    results[implementation][name] = result
         if bin_dir:
             results["native_binary_bytes"] = {
                 path.name: path.stat().st_size for path in sorted(bin_dir.glob("stoner-*")) if path.is_file()
