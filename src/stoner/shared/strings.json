@@ -188,6 +188,14 @@
     "ko": "보냄 #{id}",
     "en": "sent #{id}"
   },
+  "cli.inbox_all": {
+    "ko": "전체",
+    "en": "all"
+  },
+  "cli.inbox_folded": {
+    "ko": "같은 알림 {n}건 더: {ids}",
+    "en": "{n} more of the same notice: {ids}"
+  },
   "mcp.session_required": {
     "ko": "session 필요",
     "en": "session required"

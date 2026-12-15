@@ -164,6 +164,16 @@ pub fn pending_for(
 }
 
 /// hook._may_have_mail: 받을 수도 있는 메시지가 있는지 SQL 로 넉넉하게 봄 (정확한 판정은 pending_for)
+/// mailbox.STATELESS_ACK_SQL: repeated reads must preserve a terminal handoff's acknowledgement time.
+pub fn ack_stateless(conn: &Connection, id: &str, session: &str, now: f64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE delivery SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND (acked_at IS NULL OR NOT EXISTS \
+         (SELECT 1 FROM message WHERE id = ?2 AND kind = 'handoff' AND state IN ('completed', 'failed', 'declined')))",
+        params![now, id, session],
+    )?;
+    Ok(())
+}
+
 pub fn may_have_mail(conn: &Connection, session_id: &str, now: f64) -> rusqlite::Result<bool> {
     Ok(conn
         .query_row(
