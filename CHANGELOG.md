@@ -6,6 +6,17 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Reply directly from tasks, sessions and messages in Top. Track drafts and receipts, or press `m` to write in the TUI. `stoner top --responses` opens pending questions and permissions. Add `--once` for a text summary.
+- The recipient of a Top message can reply locally with `--reply` or MCP `reply_to`. Top shows the answer in the same conversation without forwarding it to a dispatcher or external channel.
+- `stoner top --codex` opens a temporary Codex conversation with steering, one queued request, question replies and bounded repeat approval for selected read-only checks.
+
+### Changed
+
+- Selecting a Codex prompt loads a masked view of the associated terminal. Reviewing the same permission prompt defers its dispatcher reminder once for 45 seconds. Arrow navigation stays in the audit log without waking a session.
+- Web and TUI replies share target checks and wake only the intended session. Web retries reuse a receipt. The sessions view removes the 30-row limit and reuses process scans.
+
 ## [0.2.10] - 2026-12-15
 
 ### Changed
