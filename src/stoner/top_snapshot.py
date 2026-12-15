@@ -7,7 +7,7 @@ import unicodedata
 from contextlib import closing
 from pathlib import Path
 
-from stoner import store, top, updates
+from stoner import agents, store, top, updates
 
 
 def collect(root: str) -> list[top.Section]:
@@ -17,7 +17,28 @@ def collect(root: str) -> list[top.Section]:
     return top.once_frame(root)
 
 
+def core(root: str, cols: int) -> str:
+    """Python reference for the four read-only sections used in the native benchmark."""
+    root = str(Path(root or store.work_root()).expanduser())
+    with closing(store.connect_readonly(timeout=3)) as conn:
+        now = time.time()
+        # Both experimental routes resolve the fixture through its recorded PIDs.
+        # Full top also discovers Claude and Codex sessions, which this comparison excludes.
+        processes = agents.LiveSessions({}, set())
+        sessions, work, *_ = top.session_work_sections(
+            conn, now, root, 12, 15, read_only=True, processes=processes,
+        )
+        sections = [top.task_section(conn, now), sessions, work,
+                    top.event_section(conn, root.rstrip("/") + "/", 10, "all")]
+    return top.render_text(sections, cols)
+
+
+
 def main() -> None:
+    if sys.argv[1] == "--core":
+        _, _, cols, root = sys.argv
+        print(core(root, int(cols)))
+        return
     wide = set()
 
     def record(text: str) -> str:

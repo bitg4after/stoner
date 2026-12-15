@@ -1,5 +1,8 @@
 //! Text renderer for the experimental one-shot dashboard. Python supplies the existing dashboard frame.
 use crate::{delegate, python, Delegate};
+
+mod core;
+mod wide;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -7,15 +10,20 @@ use std::fmt::Write;
 pub struct Once<'a> {
     root: &'a str,
     cols: usize,
+    native_core: bool,
 }
 
 impl<'a> Once<'a> {
     pub fn parse(mut args: &[&'a str]) -> Option<Self> {
-        let (mut once, mut root, mut cols) = (false, None, None);
+        let (mut once, mut root, mut cols, mut native_core) = (false, None, None, false);
         while let Some((flag, rest)) = args.split_first() {
             args = match (*flag, rest) {
                 ("--once", _) if !once => {
                     once = true;
+                    rest
+                }
+                ("--native-core", _) if !native_core => {
+                    native_core = true;
                     rest
                 }
                 ("--root", [value, tail @ ..]) if root.is_none() && !value.starts_with('-') => {
@@ -36,10 +44,14 @@ impl<'a> Once<'a> {
         once.then_some(Self {
             root: root.unwrap_or(""),
             cols: cols.unwrap_or(160),
+            native_core,
         })
     }
 
     pub fn run(&self) -> Result<String, Delegate> {
+        if self.native_core {
+            return core::run(self.root, self.cols);
+        }
         let Some(mut command) = python::command(&["-m", "stoner.top_snapshot", self.root]) else {
             return delegate("Python frame provider unavailable");
         };
@@ -78,25 +90,31 @@ struct Item {
 impl Frame {
     fn render(&self, cols: usize) -> String {
         let wide: HashSet<char> = self.wide.chars().collect();
-        let width = |ch: char| if wide.contains(&ch) { 2 } else { 1 };
+        render(
+            &self.sections,
+            cols,
+            |ch| if wide.contains(&ch) { 2 } else { 1 },
+        )
+    }
+}
 
-        let mut out = String::new();
-        for section in &self.sections {
-            let heading_width = section.title.chars().map(width).sum::<usize>();
-            let fill = cols.saturating_sub(heading_width + 4);
-            let _ = writeln!(out, "── {} {}", section.title, "─".repeat(fill));
-            for item in &section.items {
-                write_line(&mut out, "", &item.text, cols, width);
-                if let Some(sub) = &item.sub {
-                    write_line(&mut out, "    └ ", sub, cols, width);
-                }
+fn render(sections: &[Section], cols: usize, width: impl Fn(char) -> usize + Copy) -> String {
+    let mut out = String::new();
+    for section in sections {
+        let heading_width = section.title.chars().map(width).sum::<usize>();
+        let fill = cols.saturating_sub(heading_width + 4);
+        let _ = writeln!(out, "── {} {}", section.title, "─".repeat(fill));
+        for item in &section.items {
+            write_line(&mut out, "", &item.text, cols, width);
+            if let Some(sub) = &item.sub {
+                write_line(&mut out, "    └ ", sub, cols, width);
             }
         }
-        if out.is_empty() {
-            out.push('\n'); // print(render_text([]))
-        }
-        out
     }
+    if out.is_empty() {
+        out.push('\n'); // print(render_text([]))
+    }
+    out
 }
 
 fn write_line(

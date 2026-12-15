@@ -107,3 +107,22 @@ macOS arm64, Python 3.12.6, 60 fresh processes per path, 90 columns. The tempora
 | Python frame and Rust render | 94.80 | 98.94 | 91.84 | 33.38 |
 
 The experimental command returns a screen 18.67 ms sooner at p50 than the normal CLI. Calling the same Python frame and renderer directly is another 5.75 ms faster than the experiment. Under cProfile the normal CLI spent about 119 ms importing `stoner.cli` and 1 ms rendering text. These measurements put most of the startup cost before terminal rendering. For a fully native dashboard comparison, the next useful milestone is a Rust data projection for tasks, sessions, worktrees and the event feed, before porting the interactive terminal or web surfaces.
+
+## Native core dashboard comparison
+
+`stoner-cli top --once --native-core` opens the initialized Stoner SQLite database read-only, classifies and renders four sections in Rust, and exits. It displays the task board, live sessions by recorded PID, worktrees and recent events. It covers regular task states, ended and idle sessions, pending questions, linked replies and task completion recovered from a handoff ACK. This prototype excludes Claude/Codex live-session discovery, the other dashboard sections, the interactive TUI, and the web interface. It exits with an error for live Claude/Codex rows that would require their engine-specific identity checks. Display-width parity was tested with Python 3.12 and Unicode 15 data.
+
+```sh
+python scripts/bench_runtime.py --top-core --rounds 100 --native-dir native/target/release
+```
+
+The comparison uses the same initialized database, four sections, 90-column viewport, and recorded-PID liveness model in both programs. The fixture has 27 tasks, 8 sessions and worktrees, 8 pull requests, and 15 events. It includes running, waiting, idle, ended and completed cases. The script first compares the complete rendered output byte for byte. It points `STONER_PYTHON` at a nonexistent path for the Rust invocation and measures each path 100 times as a fresh process. The Python reference calls the existing section builders directly without the general CLI parser. Engine-specific process discovery is excluded from both paths, and these timings apply to the four sections measured.
+
+macOS arm64, Python 3.12.6, 100 invocations per implementation after three warm-ups.
+
+| Four core sections | Startup p50 ms | Startup p95 ms | CPU p50 ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Python direct projection and render | 82.87 | 86.02 | 79.89 | 30.63 |
+| Native Rust projection and render | 4.04 | 4.56 | 3.15 | 4.19 |
+
+Median startup was 20.5× faster with Rust for this matched scope. The earlier comparison kept Python in the Rust path for database reads and classification. This measurement includes those steps in Rust and excludes the Python process entirely.

@@ -49,6 +49,51 @@ with store.connect() as db:
     db.executemany("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, 'note', ?, 'bench')",
                    [(now - index, f'이벤트 {index}') for index in range(15)])
 """
+TOP_CORE_SEED = """
+import os
+import time
+from stoner import store, tasks
+
+with store.connect() as db:
+    now = time.time()
+    db.execute("DELETE FROM agent_session")
+    for index in range(8):
+        sid = f'gemini-fixture-{index}'
+        path = f'/fixture/worktree-{index}'
+        unit = f'DEMO-{index}'
+        db.execute(
+            "INSERT INTO agent_session (session_id,agent,pid,started_at,last_seen_at,last_prompt_at,turn_ended_at,ended_at)"
+            " VALUES (?,'gemini',?,?,?,?,?,?)",
+            (sid, os.getppid(), now-1000, now-index, now-45, now-42 if index % 2 else None,
+             now-350 if index == 7 else None),
+        )
+        db.execute("INSERT INTO work_unit (id,ticket_key,title,origin,created_at,updated_at,jira_category)"
+                   " VALUES (?,?,?,'ticket',?,?,?)",
+                   (unit, unit, f'작업 Ａ {index}', now-1000, now-index, "done" if index == 6 else "progress"))
+        db.execute("INSERT INTO worktree (path,repo,work_unit_id,tier,last_active_at,first_seen_at,last_seen_at)"
+                   " VALUES (?,'bench',?,'진행중',?,?,?)", (path, unit, now-index, now-1000, now-index))
+        db.execute("INSERT INTO session_worktree (session_id,worktree_path,first_seen_at,last_seen_at,worked_at)"
+                   " VALUES (?,?,?,?,?)", (sid, path, now-1000, now-index, now-45 if index % 2 else None))
+        db.execute("INSERT INTO pull_request (url,repo,number,head,base,state,work_unit_id,first_seen_at,updated_at)"
+                   " VALUES (?,'bench',?,'fixture','main','OPEN',?,?,?)",
+                   (f'https://example.invalid/pull/{index}', index, unit, now-900, now-index))
+        if index == 2:
+            db.execute("INSERT INTO session_wait (session_id,since,reason) VALUES (?,?,'question')",
+                       (sid, now-35))
+        tasks.add(db, f'할 일 {index}', now-index, owner=sid, next_step='다음 단계 café')
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at,state_ack_at)"
+               " VALUES ('bc000003','handoff','dispatcher','session','gemini-fixture-0','fixture','completed',?,?)",
+               (now-700, now-395))
+    db.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at,reply_to)"
+               " VALUES ('bc000004','reply','gemini-fixture-0','session','dispatcher','완료 회신','open',?,'bc000003')",
+               (now-395,))
+    tasks.add(db, '완료 인계', now-700, owner='gemini-fixture-0', handoff_id='bc000003')
+    for index in range(18):
+        tasks.add(db, f'검토 {index}', now-345-index, state=("done" if index % 3 == 0 else "review"))
+    db.executemany("INSERT INTO event_log (ts,kind,summary,source) VALUES (?,?,?,?)",
+                   [(now-index, 'pr_opened' if index % 2 else 'note', f'이벤트 {index}',
+                     'listen' if index % 4 == 0 else 'sync') for index in range(15)])
+"""
 LISTENER = """
 import time
 from stoner import channels, ingress
@@ -218,14 +263,37 @@ def top_comparison(args, env):
     return results
 
 
+def top_core_comparison(args, env):
+    subprocess.run([sys.executable, "-c", TOP_CORE_SEED], env=env, cwd=env["HOME"], check=True)
+    baseline = [sys.executable, "-I", "-m", "stoner.top_snapshot", "--core", "90", "/fixture"]
+    native = [str(args.native_dir.resolve() / "stoner-cli"),
+              "top", "--once", "--native-core", "--cols", "90", "--root", "/fixture"]
+    rust_env = {**env, "STONER_PYTHON": "/no-python-for-native-top"}
+    expected = subprocess.check_output(baseline, env=env, cwd=env["HOME"])
+    actual = subprocess.check_output(native, env=rust_env, cwd=env["HOME"])
+    if expected != actual:
+        import difflib
+        difference = difflib.unified_diff(expected.decode().splitlines(), actual.decode().splitlines(),
+                                          fromfile="python", tofile="rust", lineterm="")
+        raise RuntimeError("native core output differs from Python:\n" + "\n".join(difference))
+    return {
+        "python_core": measure(baseline, env, args.rounds),
+        "rust_native_core": measure(native, rust_env, args.rounds),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=50)
     parser.add_argument("--listen-seconds", type=int, default=12)
     parser.add_argument("--native-dir", type=Path)
     parser.add_argument("--profile-dir", type=Path)
-    parser.add_argument("--top-only", action="store_true", help="compare one-shot dashboard output")
+    top_mode = parser.add_mutually_exclusive_group()
+    top_mode.add_argument("--top-only", action="store_true", help="compare one-shot dashboard output")
+    top_mode.add_argument("--top-core", action="store_true", help="compare the same four core panels end to end")
     args = parser.parse_args()
+    if args.top_core and not args.native_dir:
+        parser.error("--top-core requires --native-dir")
     if args.rounds < 1 or args.listen_seconds < 1:
         parser.error("rounds and listen-seconds must be positive")
     results = {
@@ -235,6 +303,10 @@ def main():
     }
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="stoner-bench-") as temp:
         root = Path(temp)
+        if args.top_core:
+            results["top_core"] = top_core_comparison(args, fixture(root / "top"))
+            print(json.dumps(results, indent=2))
+            return
         if args.top_only:
             results["top_once"] = top_comparison(args, fixture(root / "top"))
             print(json.dumps(results, indent=2))

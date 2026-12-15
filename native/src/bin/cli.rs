@@ -333,16 +333,28 @@ fn main() -> ExitCode {
         .iter()
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>();
+    let native_core = args.first().is_some_and(|arg| arg == "top")
+        && args.iter().skip(1).any(|arg| arg == "--native-core");
     if let Some(command) = utf8.as_deref().and_then(parse) {
-        if let Ok(output) = run(command) {
-            return match io::stdout().lock().write_all(output.as_bytes()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("stoner-cli: {error}");
-                    ExitCode::FAILURE
+        match run(command) {
+            Ok(output) => {
+                return match io::stdout().lock().write_all(output.as_bytes()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("stoner-cli: {error}");
+                        ExitCode::FAILURE
+                    }
                 }
-            };
+            }
+            Err(error) if native_core => {
+                eprintln!("stoner-cli top: {}", error.0);
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {}
         }
+    } else if native_core {
+        eprintln!("usage: stoner-cli top --once --native-core [--cols N] [--root PATH]");
+        return ExitCode::from(2);
     }
     fallback(&args)
 }
