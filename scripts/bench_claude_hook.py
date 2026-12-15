@@ -43,6 +43,8 @@ def cases(work: Path) -> dict[str, dict]:
         "PreToolUse git commit, bypass": payload("PreToolUse", tool_input={"command": "git add a.txt && git commit -m x"},
                                                  **bypass),
         "PreToolUse Read, path with stoner": payload("PreToolUse", "Read", {"file_path": "/src/stoner/a.py"}),
+        "PreToolUse `stoner send`": payload("PreToolUse", tool_input={"command": "stoner send --reply ab12 done"}),
+        "PreToolUse `stoner status` (fast read)": payload("PreToolUse", tool_input={"command": "stoner status"}),
         "PostToolUse": payload("PostToolUse"),
         "Stop": payload("Stop"),
         "UserPromptSubmit": payload("UserPromptSubmit"),

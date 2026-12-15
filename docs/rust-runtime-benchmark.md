@@ -73,16 +73,18 @@ The binaries are stripped arm64 release builds with bundled SQLite where linked.
 
 | Claude path | p50 ms | p95 ms | CPU p50 ms | RSS MiB | Rust dispatch probe |
 | --- | ---: | ---: | ---: | ---: | --- |
-| PreToolUse Bash | 56.37 → 3.47 | 59.18 → 3.64 | 53.51 → 2.50 | 23.52 → 4.03 | Native |
-| PreToolUse Read, permission bypass | 52.31 → 4.04 | 55.34 → 4.21 | 49.44 → 3.04 | 22.84 → 5.55 | Native |
-| PreToolUse Edit, permission bypass | 52.52 → 4.25 | 54.82 → 4.57 | 49.69 → 3.27 | 22.88 → 5.91 | Native |
-| PreToolUse MCP tool, permission bypass | 52.33 → 3.46 | 54.44 → 3.83 | 49.54 → 2.49 | 22.81 → 4.02 | Native |
-| PreToolUse Bash `pwd`, permission bypass | 59.44 → 4.72 | 63.04 → 4.87 | 56.90 → 3.72 | 23.52 → 6.56 | Native |
-| PreToolUse `git add … && git commit`, permission bypass | 60.08 → 4.75 | 63.26 → 5.06 | 57.48 → 3.73 | 23.56 → 6.59 | Native |
-| PreToolUse Read, path containing `stoner` | 50.95 → 3.61 | 59.91 → 4.55 | 47.86 → 2.55 | 22.02 → 4.03 | Native |
-| PostToolUse | 47.59 → 3.71 | 51.85 → 4.06 | 43.71 → 2.68 | 22.36 → 4.05 | Native |
-| Stop | 42.30 → 3.63 | 45.14 → 3.78 | 38.34 → 2.60 | 21.84 → 4.00 | Native |
-| UserPromptSubmit | 61.49 → 3.67 | 64.34 → 4.08 | 57.68 → 2.65 | 24.45 → 4.06 | Native |
+| PreToolUse Bash | 55.93 → 4.11 | 59.60 → 4.48 | 52.92 → 3.12 | 23.50 → 4.08 | Native |
+| PreToolUse Read, permission bypass | 52.13 → 4.17 | 57.14 → 4.94 | 49.20 → 3.16 | 22.84 → 5.45 | Native |
+| PreToolUse Edit, permission bypass | 52.65 → 4.25 | 57.07 → 4.48 | 49.57 → 3.26 | 22.84 → 5.76 | Native |
+| PreToolUse MCP tool, permission bypass | 52.61 → 3.46 | 56.77 → 3.77 | 49.54 → 2.48 | 22.89 → 3.97 | Native |
+| PreToolUse Bash `pwd`, permission bypass | 56.98 → 4.79 | 60.58 → 5.24 | 54.22 → 3.76 | 23.57 → 6.53 | Native |
+| PreToolUse `git add … && git commit`, permission bypass | 57.87 → 4.81 | 61.29 → 5.02 | 54.88 → 3.81 | 23.55 → 6.55 | Native |
+| PreToolUse Read, path containing `stoner` | 48.27 → 3.46 | 50.97 → 4.01 | 45.62 → 2.51 | 22.08 → 3.91 | Native |
+| PreToolUse `stoner send` | 58.61 → 3.56 | 62.65 → 4.07 | 55.80 → 2.55 | 23.48 → 3.95 | Native |
+| PreToolUse `stoner status` (possible fast read) | 63.25 → 62.89 | 65.94 → 65.55 | 60.70 → 59.85 | 23.90 → 23.86 | Python fallback |
+| PostToolUse | 47.98 → 3.58 | 50.60 → 3.80 | 44.08 → 2.60 | 22.30 → 3.98 | Native |
+| Stop | 41.82 → 3.61 | 45.08 → 3.79 | 38.05 → 2.60 | 21.78 → 3.94 | Native |
+| UserPromptSubmit | 61.14 → 3.62 | 63.98 → 3.98 | 57.26 → 2.67 | 24.50 → 4.06 | Native |
 
 Claude Stop and UserPromptSubmit from a registered session with a live PID were already native. The 58–61 ms rows in the side-by-side table above are Codex Stop and the Codex prompt with an unknown PID.
 
@@ -109,9 +111,27 @@ Python still judges these:
 
 A second change covers sessions without permission bypass. For a non-Bash tool there, `guard.check` only acts on guard marks and remote grants, because self-protection, fast read approval, the policy table and scope approvals are Bash-only. Such calls therefore no longer go to Python when their path or cwd contains `stoner` or a data folder.
 
-Bash in an unbypassed session still delegates on `stoner`. Python's fast-read path can return an `allow` for read-only commands that mention it, and that path has not been ported.
+Bash in a session without permission bypass used to delegate whenever the command or cwd contained `stoner`. In that situation the only answer `guard.check` can give is the fast-read `allow`, which skips the permission prompt. The Rust hook now ends the call itself when that allow is impossible: the command parses as a plain command line and at least one segment cannot be read-only. That covers these segments:
+- a command outside `readonly._check`'s allow list
+- a `stoner` subcommand that `readonly._stoner` rejects, such as `send`, `ack`, `inbox` or `memo` with text
+- a `git` subcommand outside `_GIT_SAFE`, or one with a leading option other than `-C` or `--no-pager`
+- a redirect to anything but `/dev/null`
 
-Two test files compare both hooks:
+It also ends calls when `fast_read` is off. Commands that might be allowed still go to Python, which writes the allow decision and its `auto-allow.log` audit line. `tests/test_native_fast_read.py` compares both hooks on explicit lists and on 200 two-segment combinations that include real allows.
+
+### Claude hook paths that still use Python, and why
+
+| Path | Reason it stays in Python |
+| --- | --- |
+| Bash that may get the fast-read `allow` (`stoner query/log/status/who/search`, read-only commands in a Stoner checkout, `git status/diff/log`) | An allow skips the permission prompt, so a mismatch weakens security. Matching Python requires `readonly.command` in full: path rules, per-command flag rules (`sed`, `awk`, `jq`, `sqlite3`, `find`, `sort`), and the git repository config, hook and nested-repository scan. It also requires `self_protect`, translated reason text, and the redacted audit log. |
+| Bypass-mode Bash with complex syntax: variables, substitutions, globs, heredocs, shells, interpreters, `sed`/`curl`/`tar`/`gh`, `find -exec`, `git push`/`config`/`-c` | `guard_bypass` uses the full shell lexer, nested-script and inline-code extraction, and Python `ast` checks on interpreter code |
+| Guard-marked sessions, remote grants, routine MCP calls, one-time exceptions and the policy-table evaluator | Rare, policy-heavy decisions that write `guard_pending` and audit rows |
+| Push candidates (`git push`/`tag`, `gh … merge`/`release`), before and after the tool | Scope and work approvals ask the running listener over its socket |
+| Claude SessionStart, the first prompt of spawned work, dispatcher prompts, sessions waiting on a user answer, relay-marked prompts, continued or dead sessions | Record the agent PID and start time, the terminal prompt log and tab moves (cmux/herdr). Some of these share code with #302 (Codex). |
+| PostToolUse of an MCP `create_pull_request` | Decodes MCP results (uncommon) |
+
+
+Two test files compare both hooks for permission bypass:
 - `tests/test_native_bypass_guard.py`
 - `tests/test_native_bypass_bash.py`, which includes golden cases with no differences: 900 write combinations (5 leading `cd` forms × 12 write forms × 15 targets) and 120 read/secret combinations
 

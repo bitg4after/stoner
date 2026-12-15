@@ -225,7 +225,7 @@ def test_native_hook_ends_quietly_when_python_hangs(native_dir, box):
     slow = tmp / "slowpy"
     slow.write_text("#!/bin/sh\nexec sleep 20\n")
     slow.chmod(0o755)
-    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)  # Rust 는 셸 문자열을 Python 에 넘김
+    payload = bash("cat ../h/app/data/db.sqlite", work)  # 데이터 폴더를 읽는 명령: Rust 는 읽기 빠른 허용 판정을 Python 에 넘김
     rs, rs_s = _timed([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
     assert rs is None and rs_s < 5, (rs, rs_s)
 
@@ -252,7 +252,7 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     forks = tmp / "forkpy"
     forks.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pidfile}\nexec sleep 20\n")
     forks.chmod(0o755)
-    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(forks)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(forks)}, bash("cat ../h/app/data/db.sqlite", work))
     assert rs is None and rs_s < 5, (rs, rs_s)
     assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
     # 자식이 stdin 을 읽지 않으면 큰 입력 쓰기가 막힘 (파이프 버퍼보다 큼) — 그래도 마감 안에 끝남
@@ -266,7 +266,7 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     leaky = tmp / "leakypy"
     leaky.write_text(f"#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > {pidfile}\nexit 0\n")
     leaky.chmod(0o755)
-    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(leaky)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(leaky)}, bash("cat ../h/app/data/db.sqlite", work))
     assert rs is None and rs_s < 5, (rs, rs_s)
     assert _gone(int(pidfile.read_text())), "손자 프로세스가 남음"
     # 위임 실패: Python 없음, 출력 없이 비정상 종료
@@ -274,7 +274,7 @@ def test_native_hook_watchdog_covers_io_and_children(native_dir, box):
     broken.write_text("#!/bin/sh\ncat >/dev/null\nexit 3\n")
     broken.chmod(0o755)
     for py in ["/nonexistent/python", str(broken)]:
-        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": py}, bash("cat ../h/app/data/db.sqlite", work))
         assert rs is None and rs_s < 5, (py, rs, rs_s)
 
 
@@ -286,7 +286,7 @@ def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native
     hook = [str(native_dir / "stoner-hook"), "claude"]
     p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     started = time.monotonic()
-    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.write(json.dumps(bash("cat ../h/app/data/db.sqlite", work)).encode())
     p.stdin.flush()  # 닫지 않음
     try:
         out, _ = p.communicate(timeout=8)
@@ -303,7 +303,7 @@ def test_native_hook_deadline_counts_from_start_and_never_waits_on_output(native
     p = subprocess.Popen(hook, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          env={**env, "STONER_PYTHON": str(chatty)})
     started = time.monotonic()
-    p.stdin.write(json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work)).encode())
+    p.stdin.write(json.dumps(bash("cat ../h/app/data/db.sqlite", work)).encode())
     p.stdin.close()  # stdout 은 읽지 않음 → 결과 쓰기가 파이프 버퍼에서 막힘
     try:
         p.wait(timeout=8)
@@ -333,7 +333,7 @@ def test_native_hook_relays_only_valid_python_decisions(native_dir, box):
         fake = tmp / f"fakepy{i}"
         fake.write_text(f"#!/bin/sh\ncat >/dev/null\n{body}\nexit {code}\n")
         fake.chmod(0o755)
-        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+        rs, rs_s = _timed(hook, {**env, "STONER_PYTHON": str(fake)}, bash("cat ../h/app/data/db.sqlite", work))
         assert rs == want and rs_s < 5, (body, code, rs)
 
 
@@ -347,7 +347,7 @@ def test_native_hook_deadline_owns_the_answer(native_dir, box):
     slow = tmp / "slowpy"
     slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
     slow.chmod(0o755)
-    payload = json.dumps(bash("bash -c 'cat ../h/app/data/db.sqlite'", work))
+    payload = json.dumps(bash("cat ../h/app/data/db.sqlite", work))
     for _ in range(3):
         r = subprocess.run(hook, input=payload, capture_output=True, text=True, timeout=30,
                            env={**env, "STONER_PYTHON": str(slow), "STONER_LANG": "en"})
@@ -389,7 +389,7 @@ def test_native_hook_waits_for_the_deadline_answer(native_dir, box):
     slow = tmp / "slowpy"
     slow.write_text("#!/bin/sh\ncat >/dev/null\nexec sleep 20\n")
     slow.chmod(0o755)
-    payload = bash("bash -c 'cat ../h/app/data/db.sqlite'", work)
+    payload = bash("cat ../h/app/data/db.sqlite", work)
     for _ in range(3):
         out = run_hook([str(native_dir / "stoner-hook")], {**env, "STONER_PYTHON": str(slow)}, payload)
         assert out == "", out
