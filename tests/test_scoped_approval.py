@@ -711,7 +711,7 @@ def test_native_prefilter_keeps_skipping_non_candidates(native):
     assert sqlite3.connect(native.db).execute("SELECT count(*) FROM remote_grant").fetchone() == (0,)
     for command in ("git status", "git log --oneline -3", "ls"):
         assert not delegated(native, command), command
-    assert delegated(native, "stoner inbox")  # the probe itself sees a delegation
+    assert delegated(native, "stoner status")  # the probe itself sees a delegation (a possible fast read)
 
 
 @pytest.mark.parametrize("command", [

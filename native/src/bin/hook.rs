@@ -1479,6 +1479,25 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     if !bypass && tool != Some("Bash") {
         return session_marks(session_id);
     }
+    // 권한 생략이 아닌 세션의 Bash: stoner 글자가 있어도 guard.check 가 낼 수 있는 답은 읽기 빠른 허용(fast_read)뿐.
+    // 그 허용이 확실히 안 되는 명령(readonly.command 가 None)이면 자기 보호 판정도 결과에 안 쓰이므로 여기서 끝냄
+    if !bypass {
+        if let Some(Value::String(command)) = payload.get("tool_input").and_then(|t| t.get("command")) {
+            if !push_candidate(payload) {
+                let conn = db::open()?;
+                let fast_read = db::get_setting(&conn, "fast_read")?.map(|v| v.trim().to_lowercase());
+                let fast_read_on = fast_read.as_deref().is_none_or(|v| v == "allow" || v == "quiet");
+                let table = db::get_setting(&conn, "guard_evaluator")?.is_some_and(|v| v.trim() == "table");
+                let excepting = db::get_setting(&conn, "guard_exceptions")?.is_some_and(|v| v.trim() == "on");
+                if !table && !excepting && (!fast_read_on || never_fast_read(command)) {
+                    if marked_or_granted(&conn, session_id)? {
+                        return Err(Fail::Delegate);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
     let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
         seen.push_str(cwd);
@@ -2071,6 +2090,87 @@ fn bash_bypass_allows(command: &str, payload_cwd: &str, resolved: &[String], ctx
         }
     }
     true
+}
+
+// readonly._check 가 True 일 수 있는 명령 이름 (_PLAIN 과 인자를 보는 명령·cd). 이 밖의 이름은 늘 False
+const FAST_READ_HEADS: [&str; 58] = [
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "pwd", "echo", "stat", "du", "df", "readlink",
+    "realpath", "basename", "dirname", "nl", "cut", "tr", "column", "cmp", "strings", "md5", "whoami", "id", "uname",
+    "which", "true", "sleep", "comm", "rev", "fold", "expand", "od", "hexdump", "lsof", "test", "[", "date", "printf",
+    "uniq", "find", "sort", "tree", "file", "shasum", "sha256sum", "md5sum", "rg", "jq", "diff", "sed", "awk", "git",
+    "sqlite3", "stoner", "cd",
+];
+const GIT_SAFE: [&str; 16] = [
+    "status", "log", "show", "diff", "rev-parse", "ls-files", "blame", "describe", "shortlog", "cat-file", "branch",
+    "remote", "worktree", "reflog", "stash", "merge-tree",
+];
+
+/// readonly._stoner
+fn stoner_read(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    if a.is_empty() || a.contains(&"--") {
+        return false;
+    }
+    if a == ["-h"] || a == ["--help"] || (a.len() == 2 && matches!(a[1], "-h" | "--help") && !a[0].starts_with('-')) {
+        return true;
+    }
+    if matches!(a[0], "query" | "log" | "status" | "who" | "search") {
+        return true;
+    }
+    let rest = &a[1..];
+    match a[0] {
+        "task" => matches!(rest, [] | ["list"] | ["--json"] | ["list", "--json"] | ["--json", "list"]),
+        "tag" | "goal" => rest.is_empty() || (rest.len() == 2 && rest[0] == "show" && !rest[1].starts_with('-')),
+        "memo" => {
+            let mut it = rest.iter();
+            while let Some(option) = it.next() {
+                if matches!(*option, "--all" | "--by-kind") {
+                    continue;
+                }
+                if !matches!(*option, "--search" | "--show" | "--ticket" | "--kind")
+                    || it.next().is_none_or(|v| v.starts_with('-'))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => a.len() >= 2 && a[0] == "net" && a[1] == "status",
+    }
+}
+
+/// readonly.git_sub 뒤 하위 명령이 _GIT_SAFE 인지 (아니면 readonly._git 은 False)
+fn git_maybe_read(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        if args[i] == "-C" && i + 1 < args.len() {
+            i += 2;
+        } else if args[i] == "--no-pager" || args[i] == "--no-optional-locks" {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    i < args.len() && GIT_SAFE.contains(&args[i].as_str())
+}
+
+/// readonly.command 가 None 인 것이 확실한가: 단순 명령 줄(simple_commands)로 읽히고, 어느 조각이든 읽기 전용이 될 수
+/// 없는 명령(허용 목록 밖 이름·쓰기 하위 명령·/dev/null 밖으로 쓰는 리다이렉트)이면 전체가 None
+fn never_fast_read(command: &str) -> bool {
+    let Some(commands) = simple_commands(command) else {
+        return false;
+    };
+    commands.iter().any(|c| {
+        let name = c.words[0].as_str();
+        let args = &c.words[1..];
+        if name.contains('/') {
+            return false; // 설치된 stoner 실행 파일 경로일 수 있음 (readonly._stoner_bin)
+        }
+        c.outs.iter().any(|t| t != "/dev/null")
+            || (!lazy_assign(name) && !FAST_READ_HEADS.contains(&name))
+            || (name == "stoner" && !stoner_read(args))
+            || (name == "git" && !git_maybe_read(args))
+    })
 }
 
 /// 명령 자리의 변수 대입 (`A=1 cmd`) — Python 은 GIT_CONFIG* 대입을 따로 봄
