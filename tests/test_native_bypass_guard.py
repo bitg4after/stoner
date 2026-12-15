@@ -35,7 +35,7 @@ DELEGATED = [
     ("Write", lambda w, h: {"file_path": str(h / "outside.txt"), "content": "x"}),
     ("Edit", lambda w, h: {"file_path": "../home/outside.txt", "old_string": "a", "new_string": "b"}),
     ("Write", lambda w, h: {"file_path": str(w / ".env.local"), "content": "x"}),
-    ("Bash", lambda w, h: {"command": "echo hi"}),
+    ("Bash", lambda w, h: {"command": "echo hi > ~/outside.txt"}),
 ]
 
 
