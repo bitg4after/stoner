@@ -956,7 +956,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
     if r.notice:
         print(r.notice, file=sys.stderr)
-    _push(conn)
+    if r.to_type != "top":
+        _push(conn)
 
 
 def _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr=None) -> dict:
