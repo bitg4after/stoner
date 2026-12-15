@@ -1399,9 +1399,11 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     {
         return Err(Fail::Delegate);
     }
-    // 권한 생략(bypassPermissions) 세션은 확인 창이 없어서 도구 호출마다 Python(guard_bypass)이 판정:
-    // 작업 폴더 밖 쓰기·에이전트 설정·기본 브랜치 push·merge 거부 (worker_permission_bypass_dirs)
-    if payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions") {
+    // 권한 생략(bypassPermissions) 세션은 확인 창이 없어서 guard_bypass 가 판정: 작업 폴더 밖 쓰기·에이전트 설정·
+    // 기본 브랜치 push·merge 거부 (worker_permission_bypass_dirs). Bash 는 늘 Python 이, 다른 도구는 아래
+    // bypass_allows 가 Python 도 통과시킬 것이 확실할 때만 여기서 끝냄 (나머지 판정은 평소 경로와 같음)
+    let bypass = payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions");
+    if bypass && payload.get("tool_name").and_then(Value::as_str).is_none_or(|t| t == "Bash") {
         return Err(Fail::Delegate);
     }
     let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
@@ -1478,10 +1480,156 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
             |_| Ok(()),
         )
         .optional()?;
-    match granted {
-        Some(()) => Err(Fail::Delegate),
-        None => Ok(None),
+    if granted.is_some() || (bypass && !bypass_allows(&conn, payload, session_id, &cwd, &resolved)?) {
+        return Err(Fail::Delegate);
     }
+    Ok(None)
+}
+
+const READ_TOOLS: [&str; 5] = ["Read", "Grep", "Glob", "NotebookRead", "LS"];
+// guard._HOME_SECRETS
+const HOME_SECRETS: [&str; 12] = [
+    ".aws",
+    ".ssh",
+    ".gnupg",
+    ".kube/config",
+    ".docker/config.json",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".config/gh",
+    ".claude/.credentials",
+    ".codex/auth.json",
+];
+// guard._INSTRUCTION_NAMES · _INSTRUCTION_DIRS
+const INSTRUCTION_NAMES: [&str; 18] = [
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".mcp.json",
+    ".envrc",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+    ".gitconfig",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+];
+const INSTRUCTION_DIRS: [&str; 6] = [
+    "/.claude/",
+    "/.codex/",
+    "/.gemini/",
+    "/.git/hooks/",
+    "/Library/LaunchAgents/",
+    "/.config/fish/",
+];
+
+fn under(path: &str, base: &str) -> bool {
+    path == base || path.strip_prefix(base).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// 있으면 링크를 푼 경로 (Python `d.resolve() if d.exists() else d`)
+fn resolve_existing(path: &str) -> String {
+    if std::path::Path::new(path).exists() {
+        realpath(path).unwrap_or_else(|| path.to_string())
+    } else {
+        path.to_string()
+    }
+}
+
+/// guard._secret_label 보다 넓게: 보호 폴더는 `/` 경계 없이 앞부분만, `.env.example` 같은 예외 이름도 비밀값으로 봄
+fn secret_like(path: &str, protected: &[String]) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    if protected.iter().any(|d| path.starts_with(d.as_str())) {
+        return true;
+    }
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_lowercase();
+    if name.chars().any(char::is_control) {
+        return true; // Python `$` 는 끝 줄바꿈 앞에서도 맞음
+    }
+    lazy(
+        &RE,
+        concat!(
+            r"^(?:\.env(?:\.[\w.-]+)?|(?:\w+[_.-])?credentials?(?:\.(?:json|ya?ml|toml|txt|csv|ini))?",
+            r"|(?:client_)?secrets?(?:\.(?:json|ya?ml|toml|txt|env|ini))?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?",
+            r"|.+\.(?:pem|key|p12|pfx|keystore|jks))$",
+        ),
+    )
+    .is_match(&name)
+}
+
+/// guard.instruction_path
+fn instruction_like(path: &str) -> bool {
+    static MISE: OnceLock<Regex> = OnceLock::new();
+    static MISE_DIR: OnceLock<Regex> = OnceLock::new();
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let parent_name = parent.rsplit('/').next().unwrap_or("");
+    INSTRUCTION_NAMES.contains(&name)
+        || INSTRUCTION_DIRS.iter().any(|d| path.contains(d))
+        || path.ends_with("/.git/config")
+        || lazy(&MISE, r"^\.?mise(?:\.[\w-]+)?\.toml$").is_match(name)
+        || ((parent_name == ".mise" || parent_name == "mise") && lazy(&MISE_DIR, r"^config(?:\.[\w-]+)?\.toml$").is_match(name))
+}
+
+/// 권한 생략 세션의 Bash 아닌 도구를 guard_bypass.reason 이 그냥 둘 것이 확실한가. 아니면(비밀값·에이전트 설정으로 보이는
+/// 경로, 작업 폴더·임시 폴더 밖 쓰기, 판정 못 하는 모양) false 로 Python 이 판정하고 거부 문구를 냄.
+/// stoner 글자·데이터 폴더·설치 경로(모두 stoner 글자가 들어감)는 부르기 전에 이미 넘김.
+/// 작업 폴더는 이 세션 ID 의 worktree 기록과 cwd 만 (Python 은 이어진 세션 기록도 봄 — 더 좁게 봐서 더 넘길 뿐)
+fn bypass_allows(
+    conn: &rusqlite::Connection,
+    payload: &Map<String, Value>,
+    session_id: &str,
+    cwd: &str,
+    resolved: &[String],
+) -> R<bool> {
+    let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let write = WRITE_TOOLS.contains(&tool);
+    if !write && !READ_TOOLS.contains(&tool) {
+        return Ok(true); // guard.decide 의 비밀값 판정과 쓰기 대상 판정은 파일 도구만 봄
+    }
+    if !matches!(payload.get("tool_input"), Some(Value::Object(_))) {
+        return Ok(false);
+    }
+    let home = py::home();
+    let mut protected: Vec<String> = HOME_SECRETS
+        .iter()
+        .map(|s| resolve_existing(&format!("{home}/{s}")))
+        .collect();
+    for p in [db::stoner_home(), db::data_dir()] {
+        protected.push(resolve_existing(&p.to_string_lossy()));
+    }
+    if resolved.iter().any(|p| secret_like(p, &protected)) {
+        return Ok(false);
+    }
+    if !write {
+        return Ok(true);
+    }
+    let home_real = resolve_existing(&home);
+    let mut temps: Vec<String> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev"]
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+    if let Some(tmp) = db::env_nonempty("TMPDIR") {
+        temps.push(tmp);
+    }
+    let temps: Vec<String> = temps.iter().map(|d| resolve_existing(d.trim_end_matches('/'))).collect();
+    let mut work: Vec<String> = vec![resolve_existing(cwd)];
+    let mut stmt = conn.prepare("SELECT worktree_path FROM session_worktree WHERE session_id = ?")?;
+    for row in stmt.query_map([session_id], |r| r.get::<_, String>(0))? {
+        work.push(resolve_existing(&row?));
+    }
+    Ok(resolved.iter().all(|p| {
+        !instruction_like(p)
+            && ((temps.iter().any(|d| under(p, d)) && !under(p, &home_real)) || work.iter().any(|d| under(p, d)))
+    }))
 }
 
 /// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)
