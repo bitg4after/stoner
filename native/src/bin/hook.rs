@@ -1403,8 +1403,14 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
     // 기본 브랜치 push·merge 거부 (worker_permission_bypass_dirs). Bash 는 늘 Python 이, 다른 도구는 아래
     // bypass_allows 가 Python 도 통과시킬 것이 확실할 때만 여기서 끝냄 (나머지 판정은 평소 경로와 같음)
     let bypass = payload.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions");
-    if bypass && payload.get("tool_name").and_then(Value::as_str).is_none_or(|t| t == "Bash") {
+    let tool = payload.get("tool_name").and_then(Value::as_str);
+    if bypass && tool.is_none() {
         return Err(Fail::Delegate);
+    }
+    // 권한 생략이 아닌 세션의 Bash 아닌 도구: guard.check 가 판정에 쓰는 것은 보호 표시·같은 종류 허용뿐 (자기 보호·읽기 빠른
+    // 허용·판정 표·범위 승인은 Bash 만, 일상 MCP 는 위에서 넘김) → stoner 글자·데이터 폴더 경로가 있어도 Python 을 부르지 않음
+    if !bypass && tool != Some("Bash") {
+        return session_marks(session_id);
     }
     let mut seen = payload.get("tool_input").map(Value::to_string).unwrap_or_default();
     if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
@@ -1459,6 +1465,23 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
             return Err(Fail::Delegate);
         }
     }
+    if marked_or_granted(&conn, session_id)?
+        || (bypass && !bypass_allows(&conn, payload, session_id, &cwd, &resolved)?)
+    {
+        return Err(Fail::Delegate);
+    }
+    Ok(None)
+}
+
+fn session_marks(session_id: &str) -> R<Option<String>> {
+    if marked_or_granted(&db::open()?, session_id)? {
+        return Err(Fail::Delegate);
+    }
+    Ok(None)
+}
+
+/// 보호 표시가 붙은 세션이거나 사용자가 채널 버튼으로 준 '같은 종류 허용'이 살아 있는 세션 → 판정은 Python(guard·grant.match)
+fn marked_or_granted(conn: &rusqlite::Connection, session_id: &str) -> R<bool> {
     let guarded = conn
         .query_row(
             &format!("{CHAIN} SELECT 1 FROM session_guard WHERE session_id IN (SELECT id FROM chain) LIMIT 1"),
@@ -1467,9 +1490,8 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
         )
         .optional()?;
     if guarded.is_some() {
-        return Err(Fail::Delegate);
+        return Ok(true);
     }
-    // 사용자가 채널 버튼으로 준 '같은 종류 허용'이 살아 있으면 그 판정(종류·위험 분류)은 Python(grant.match)이 함
     let granted = conn
         .query_row(
             &format!(
@@ -1480,10 +1502,7 @@ fn pre_tool_use(payload: &Map<String, Value>) -> R<Option<String>> {
             |_| Ok(()),
         )
         .optional()?;
-    if granted.is_some() || (bypass && !bypass_allows(&conn, payload, session_id, &cwd, &resolved)?) {
-        return Err(Fail::Delegate);
-    }
-    Ok(None)
+    Ok(granted.is_some())
 }
 
 const READ_TOOLS: [&str; 5] = ["Read", "Grep", "Glob", "NotebookRead", "LS"];
@@ -1591,6 +1610,13 @@ fn bypass_allows(
     resolved: &[String],
 ) -> R<bool> {
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    if tool == "Bash" {
+        let Some(Value::String(command)) = payload.get("tool_input").and_then(|t| t.get("command")) else {
+            return Ok(false);
+        };
+        let ctx = BypassCtx::new(conn, session_id, cwd)?;
+        return Ok(bash_bypass_allows(command, cwd, resolved, &ctx));
+    }
     let write = WRITE_TOOLS.contains(&tool);
     if !write && !READ_TOOLS.contains(&tool) {
         return Ok(true); // guard.decide 의 비밀값 판정과 쓰기 대상 판정은 파일 도구만 봄
@@ -1598,38 +1624,394 @@ fn bypass_allows(
     if !matches!(payload.get("tool_input"), Some(Value::Object(_))) {
         return Ok(false);
     }
-    let home = py::home();
-    let mut protected: Vec<String> = HOME_SECRETS
-        .iter()
-        .map(|s| resolve_existing(&format!("{home}/{s}")))
-        .collect();
-    for p in [db::stoner_home(), db::data_dir()] {
-        protected.push(resolve_existing(&p.to_string_lossy()));
-    }
-    if resolved.iter().any(|p| secret_like(p, &protected)) {
+    let ctx = BypassCtx::new(conn, session_id, cwd)?;
+    if resolved.iter().any(|p| secret_like(p, &ctx.protected)) {
         return Ok(false);
     }
     if !write {
         return Ok(true);
     }
-    let home_real = resolve_existing(&home);
-    let mut temps: Vec<String> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev"]
-        .iter()
-        .map(|d| d.to_string())
-        .collect();
-    if let Some(tmp) = db::env_nonempty("TMPDIR") {
-        temps.push(tmp);
+    Ok(resolved.iter().all(|p| ctx.writable(p)))
+}
+
+/// guard_bypass 판정에 쓰는 폴더들: 비밀값 보호 폴더, 임시 폴더, 작업 폴더(이 세션 ID 의 worktree 기록 + cwd)
+struct BypassCtx {
+    home: String,
+    home_real: String,
+    protected: Vec<String>,
+    temps: Vec<String>,
+    work: Vec<String>,
+}
+
+impl BypassCtx {
+    fn new(conn: &rusqlite::Connection, session_id: &str, cwd: &str) -> R<BypassCtx> {
+        let home = py::home();
+        let mut protected: Vec<String> =
+            HOME_SECRETS.iter().map(|s| resolve_existing(&format!("{home}/{s}"))).collect();
+        for p in [db::stoner_home(), db::data_dir()] {
+            protected.push(resolve_existing(&p.to_string_lossy()));
+        }
+        let mut temps: Vec<String> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev"]
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        if let Some(tmp) = db::env_nonempty("TMPDIR") {
+            temps.push(tmp);
+        }
+        let temps = temps.iter().map(|d| resolve_existing(d.trim_end_matches('/'))).collect();
+        let mut work: Vec<String> = vec![resolve_existing(cwd)];
+        let mut stmt = conn.prepare("SELECT worktree_path FROM session_worktree WHERE session_id = ?")?;
+        for row in stmt.query_map([session_id], |r| r.get::<_, String>(0))? {
+            work.push(resolve_existing(&row?));
+        }
+        Ok(BypassCtx { home_real: resolve_existing(&home), home, protected, temps, work })
     }
-    let temps: Vec<String> = temps.iter().map(|d| resolve_existing(d.trim_end_matches('/'))).collect();
-    let mut work: Vec<String> = vec![resolve_existing(cwd)];
-    let mut stmt = conn.prepare("SELECT worktree_path FROM session_worktree WHERE session_id = ?")?;
-    for row in stmt.query_map([session_id], |r| r.get::<_, String>(0))? {
-        work.push(resolve_existing(&row?));
+
+    /// guard_bypass._target_reason 이 그냥 둘 쓰기 대상인가 (링크를 푼 경로). 설치 경로는 모두 stoner 글자가 들어가 넓게 뺌
+    fn writable(&self, p: &str) -> bool {
+        !p.contains("stoner")
+            && !instruction_like(p)
+            && ((self.temps.iter().any(|d| under(p, d)) && !under(p, &self.home_real))
+                || self.work.iter().any(|d| under(p, d)))
     }
-    Ok(resolved.iter().all(|p| {
-        !instruction_like(p)
-            && ((temps.iter().any(|d| under(p, d)) && !under(p, &home_real)) || work.iter().any(|d| under(p, d)))
-    }))
+
+    /// guard._norm: `~` 를 펴고 cwd 에 붙여 링크를 푼 경로. 못 풀면 None
+    fn norm(&self, raw: &str, cwd: &str) -> Option<String> {
+        let w = py::expanduser(raw);
+        let abs = if w.starts_with('/') { w } else { format!("{cwd}/{w}") };
+        realpath(&abs)
+    }
+}
+
+/// shellscan._EXEC · guard_bypass._STDIN_CODE · _AWK: 셸·인터프리터 (코드를 받아 실행)
+fn exec_like(name: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    lazy(
+        &RE,
+        concat!(
+            r"^(?:(?:ba|da|tc|[ckz])?sh|fish|eval|source|ssh|su|watch|xargs|parallel|script|expect|python[\d.]*",
+            r"|pypy[\d.]*|node|nodejs|ruby|perl|php|deno|bun|osascript|swift|sqlite3|duckdb|[gnm]?awk|lua|luajit",
+            r"|tclsh|Rscript|irb|jshell)$",
+        ),
+    )
+    .is_match(name)
+}
+
+// guard_bypass 가 따로 판정하는 명령·래퍼·셸 문법 낱말: 여기서는 판정하지 않고 Python 에 넘김
+const BYPASS_PYTHON_ONLY: [&str; 62] = [
+    "sudo", "env", "command", "nohup", "nice", "time", "exec", "xargs", "parallel", "timeout", "gtimeout", "stdbuf",
+    "caffeinate", "unbuffer", "doas", "sed", "gsed", "perl", "dd", "curl", "wget", "tar", "gtar", "bsdtar", "unzip",
+    "gh", "export", "declare", "typeset", "readonly", "local", "printenv", "set", "unset", "security", "aws",
+    "kubectl", "op", "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "function", "select", "coproc", ".", "trap", "alias", "builtin", "enable", "let", "popd", "[[", "noglob",
+];
+// guard_bypass._ALL_ARGS · _GIT_READ
+const ALL_ARGS: [&str; 11] =
+    ["rm", "rmdir", "unlink", "shred", "touch", "truncate", "chmod", "chown", "chgrp", "mkdir", "tee"];
+const GIT_READ: [&str; 22] = [
+    "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-remote", "blame", "grep", "describe", "merge-base",
+    "merge-tree", "cat-file", "fetch", "shortlog", "reflog", "rev-list", "for-each-ref", "show-ref", "name-rev",
+    "symbolic-ref", "help",
+];
+
+/// 따옴표·연산자만 쓰는 단순 명령 줄의 낱말. 판정을 바꿀 수 있는 셸 문법(변수·치환·glob·괄호·heredoc·백슬래시·
+/// 따옴표 밖 줄바꿈 등)이 있으면 None (Python 이 판정)
+#[derive(Default)]
+struct Simple {
+    words: Vec<String>,
+    outs: Vec<String>, // > 쓰기 대상
+    ins: Vec<String>,  // < 읽기 대상
+}
+
+fn simple_commands(command: &str) -> Option<Vec<Simple>> {
+    if command.contains(['$', '`', '\\']) || command.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return None;
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let mut out: Vec<Simple> = vec![];
+    let mut cur = Simple::default();
+    let mut word = String::new();
+    let mut in_word = false; // 따옴표만 있는 빈 낱말도 낱말
+    let mut pending: Option<bool> = None; // 다음 낱말이 리다이렉션 대상 (true: 쓰기)
+    let mut i = 0;
+    fn end_word(word: &mut String, in_word: &mut bool, cur: &mut Simple, pending: &mut Option<bool>) {
+        if !*in_word {
+            return;
+        }
+        let w = std::mem::take(word);
+        match pending.take() {
+            Some(true) => cur.outs.push(w),
+            Some(false) => cur.ins.push(w),
+            None => cur.words.push(w),
+        }
+        *in_word = false;
+    }
+    let finish = |cur: &mut Simple, out: &mut Vec<Simple>| -> Option<()> {
+        if cur.words.is_empty() {
+            return None; // 빈 명령·리다이렉션만 있는 명령
+        }
+        out.push(std::mem::take(cur));
+        Some(())
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' => end_word(&mut word, &mut in_word, &mut cur, &mut pending),
+            '\'' | '"' => {
+                let close = chars[i + 1..].iter().position(|&x| x == c)? + i + 1;
+                word.extend(&chars[i + 1..close]);
+                in_word = true;
+                i = close;
+            }
+            '|' | ';' | '&' => {
+                end_word(&mut word, &mut in_word, &mut cur, &mut pending);
+                if pending.is_some() {
+                    return None;
+                }
+                let next = chars.get(i + 1).copied();
+                if c == '&' && next == Some('>') {
+                    pending = Some(true); // &> 파일
+                    i += 2;
+                    if chars.get(i) == Some(&'>') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (c == '|' && next == Some('&')) || (c == ';' && next == Some(';')) {
+                    return None;
+                }
+                finish(&mut cur, &mut out)?;
+                if (c == '|' || c == '&') && next == Some(c) {
+                    i += 1;
+                }
+            }
+            '>' | '<' => {
+                // 바로 앞이 숫자만인 낱말이면 fd 번호 (2>…)
+                if in_word && !word.is_empty() && word.chars().all(|d| d.is_ascii_digit()) && pending.is_none() {
+                    word.clear();
+                    in_word = false;
+                } else {
+                    end_word(&mut word, &mut in_word, &mut cur, &mut pending);
+                }
+                if pending.is_some() {
+                    return None;
+                }
+                let next = chars.get(i + 1).copied();
+                if c == '<' {
+                    if matches!(next, Some('<' | '(' | '&' | '>')) {
+                        return None;
+                    }
+                    pending = Some(false);
+                } else {
+                    match next {
+                        Some('>') => i += 1,
+                        Some('|') | Some('(') => return None,
+                        Some('&') => {
+                            // >&2 · 2>&1 · >&- : fd 복제, 대상 파일 없음
+                            let mut j = i + 2;
+                            while chars.get(j).is_some_and(|d| d.is_ascii_digit()) {
+                                j += 1;
+                            }
+                            if chars.get(j) == Some(&'-') {
+                                j += 1;
+                            }
+                            if j == i + 2 || chars.get(j).is_some_and(|d| !matches!(d, ' ' | '\t' | ';' | '|' | '&')) {
+                                return None;
+                            }
+                            i = j;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    pending = Some(true);
+                }
+            }
+            '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']' | '!' | '\n' => return None,
+            '#' if !in_word => return None,
+            '~' if !in_word && !matches!(chars.get(i + 1), None | Some('/' | ' ' | '\t' | ';' | '|' | '&')) => {
+                return None; // ~user
+            }
+            _ => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+        i += 1;
+    }
+    end_word(&mut word, &mut in_word, &mut cur, &mut pending);
+    if pending.is_some() {
+        return None;
+    }
+    if !cur.words.is_empty() || !cur.outs.is_empty() || !cur.ins.is_empty() {
+        finish(&mut cur, &mut out)?;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// guard_bypass._positional
+fn positional<'a>(args: &'a [String], value_opts: &[&str]) -> Vec<&'a String> {
+    let (mut out, mut skip, mut ended) = (vec![], false, false);
+    for a in args {
+        if skip {
+            skip = false;
+        } else if ended || !a.starts_with('-') || a == "-" {
+            out.push(a);
+        } else if a == "--" {
+            ended = true;
+        } else if value_opts.contains(&a.as_str()) {
+            skip = true;
+        }
+    }
+    out
+}
+
+/// guard._SECRET_CMD (비밀값을 내보내는 명령) — 규칙을 그대로
+fn secret_command(command: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    lazy(
+        &RE,
+        concat!(
+            r"\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export)\b",
+            r"|\bgh\s+auth\s+(?:token|status\b[^\n;|&]*(?:-t\b|--show-token))",
+            r"|\baws\s+(?:configure\s+(?:get|export-credentials)|secretsmanager\s+get-secret-value",
+            r"|ssm\s+get-parameters?\b[^\n;|&]*--with-decryption|sts\s+get-session-token)",
+            r"|\bkubectl\s+(?:get|describe)\s+secrets?\b|\bop\s+(?:read|item\s+get)\b",
+            r"|(?:^|[\n;&|(]\s*)(?:printenv|env|export\s+-p|set)\s*(?:$|[\n;&|)])",
+            r"|\$\{?\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)\w*",
+        ),
+    )
+    .is_match(command)
+}
+
+/// 권한 생략 세션의 Bash 를 guard_bypass.reason(·guard.decide 의 비밀값 판정)이 그냥 둘 것이 확실한가.
+/// 단순 명령 줄만 보고, guard_bypass 가 인자를 읽어 판정하는 명령 중 쓰기 대상만 보면 되는 것(rm·mkdir·touch·cp·mv·
+/// tee·리다이렉션·cd·git)은 같은 규칙으로 대상을 확인함. 그 밖에 따로 판정하는 명령·셸·인터프리터·래퍼는 넘김
+fn bash_bypass_allows(command: &str, payload_cwd: &str, resolved: &[String], ctx: &BypassCtx) -> bool {
+    if secret_command(command) || resolved.iter().any(|p| secret_like(p, &ctx.protected)) {
+        return false;
+    }
+    let Some(commands) = simple_commands(command) else {
+        return false;
+    };
+    // 모든 낱말(옵션 값 포함)을 비밀값 이름·보호 폴더로 봄 (Python 은 경로처럼 보이는 낱말만 — 더 넓게 넘김)
+    for c in &commands {
+        for w in c.words.iter().chain(&c.outs).chain(&c.ins) {
+            let value = if w.starts_with('-') { w.split_once('=').map_or(w.as_str(), |x| x.1) } else { w };
+            for cand in [w.as_str(), value] {
+                let abs = py::expanduser(cand);
+                let abs = if abs.starts_with('/') { abs } else { format!("{payload_cwd}/{abs}") };
+                if secret_like(&abs, &ctx.protected) {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut cwd = payload_cwd.to_string();
+    let target_ok = |raw: &str, cwd: &str| raw.is_empty() || ctx.norm(raw, cwd).is_some_and(|p| ctx.writable(&p));
+    for c in &commands {
+        if !c.outs.iter().all(|t| target_ok(t, &cwd)) {
+            return false;
+        }
+        let name = c.words[0].as_str();
+        let args = &c.words[1..];
+        if name.contains('/')
+            || name.is_empty()
+            || exec_like(name)
+            || BYPASS_PYTHON_ONLY.contains(&name)
+            || lazy_assign(name)
+        {
+            return false;
+        }
+        let targets: Vec<&String> = match name {
+            "cd" | "pushd" => {
+                let dest = positional(args, &[]);
+                cwd = match dest.first() {
+                    Some(d) => match ctx.norm(d, &cwd) {
+                        Some(p) => p,
+                        None => return false,
+                    },
+                    None => ctx.home.clone(),
+                };
+                vec![]
+            }
+            n if ALL_ARGS.contains(&n) => positional(args, &["-m", "--mode"]),
+            "mv" | "cp" | "ln" | "install" | "rsync" => {
+                // 대상 폴더 옵션 값과 위치 인자 모두 (Python 의 mv 는 위치 인자, cp 류는 대상만 봄 — 더 넓게 확인)
+                let mut t: Vec<&String> = args
+                    .windows(2)
+                    .filter(|w| w[0] == "-t" || w[0] == "--target-directory")
+                    .map(|w| &w[1])
+                    .collect();
+                if args.iter().any(|a| a.starts_with("--target-directory=") || (a.starts_with("-t") && a.len() > 2)) {
+                    return false;
+                }
+                let value_opts: &[&str] = if name == "mv" {
+                    &["-t", "--target-directory", "-S", "--suffix"]
+                } else {
+                    &["-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-e"]
+                };
+                t.extend(positional(args, value_opts));
+                t
+            }
+            "find" => {
+                if args.iter().any(|a| {
+                    matches!(a.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
+                }) {
+                    return false;
+                }
+                vec![]
+            }
+            "git" => {
+                let mut dirs: Vec<&String> = vec![];
+                let mut sub: Option<&str> = None;
+                let mut k = 0;
+                while k < args.len() {
+                    let a = args[k].as_str();
+                    if a == "-c" || a == "--config-env" || a.starts_with("--config-env=") {
+                        return false; // 실행 계열 설정 판정은 Python
+                    }
+                    if matches!(a, "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+                        if a == "-C" {
+                            match args.get(k + 1) {
+                                Some(d) => dirs.push(d),
+                                None => return false,
+                            }
+                        }
+                        k += 2;
+                    } else if a.starts_with('-') {
+                        k += 1;
+                    } else {
+                        sub = Some(a);
+                        break;
+                    }
+                }
+                if matches!(sub, Some("push" | "config")) {
+                    return false;
+                }
+                if sub.is_some_and(|s| GIT_READ.contains(&s)) {
+                    vec![]
+                } else {
+                    dirs
+                }
+            }
+            _ => vec![],
+        };
+        if !targets.iter().all(|t| target_ok(t, &cwd)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 명령 자리의 변수 대입 (`A=1 cmd`) — Python 은 GIT_CONFIG* 대입을 따로 봄
+fn lazy_assign(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 /// scope.candidate 와 같은 조건: Bash 명령에서 'git' 낱말 뒤 어딘가에 'push' 낱말 (넓게 넘기고 판정은 Python)

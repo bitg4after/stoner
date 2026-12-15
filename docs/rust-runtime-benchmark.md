@@ -73,22 +73,49 @@ The binaries are stripped arm64 release builds with bundled SQLite where linked.
 
 | Claude path | p50 ms | p95 ms | CPU p50 ms | RSS MiB | Rust dispatch probe |
 | --- | ---: | ---: | ---: | ---: | --- |
-| PreToolUse Bash | 57.91 → 3.47 | 59.38 → 3.65 | 55.12 → 2.48 | 23.48 → 4.16 | Native |
-| PreToolUse Read, permission bypass | 53.80 → 4.11 | 55.30 → 4.53 | 50.92 → 3.08 | 23.00 → 5.58 | Native |
-| PreToolUse Edit, permission bypass | 53.52 → 4.33 | 55.92 → 4.67 | 50.66 → 3.29 | 22.96 → 5.90 | Native |
-| PreToolUse MCP tool, permission bypass | 52.23 → 3.47 | 53.95 → 3.67 | 49.52 → 2.50 | 22.87 → 4.16 | Native |
-| PreToolUse Bash, permission bypass | 57.59 → 60.39 | 59.91 → 63.41 | 54.78 → 57.58 | 23.52 → 23.62 | Python fallback |
-| PostToolUse | 47.05 → 3.85 | 48.94 → 4.00 | 43.29 → 2.79 | 22.34 → 4.14 | Native |
-| Stop | 42.10 → 3.74 | 44.58 → 3.94 | 38.36 → 2.68 | 21.75 → 4.09 | Native |
-| UserPromptSubmit | 61.26 → 4.04 | 63.50 → 4.70 | 57.47 → 2.93 | 24.47 → 4.16 | Native |
+| PreToolUse Bash | 56.37 → 3.47 | 59.18 → 3.64 | 53.51 → 2.50 | 23.52 → 4.03 | Native |
+| PreToolUse Read, permission bypass | 52.31 → 4.04 | 55.34 → 4.21 | 49.44 → 3.04 | 22.84 → 5.55 | Native |
+| PreToolUse Edit, permission bypass | 52.52 → 4.25 | 54.82 → 4.57 | 49.69 → 3.27 | 22.88 → 5.91 | Native |
+| PreToolUse MCP tool, permission bypass | 52.33 → 3.46 | 54.44 → 3.83 | 49.54 → 2.49 | 22.81 → 4.02 | Native |
+| PreToolUse Bash `pwd`, permission bypass | 59.44 → 4.72 | 63.04 → 4.87 | 56.90 → 3.72 | 23.52 → 6.56 | Native |
+| PreToolUse `git add … && git commit`, permission bypass | 60.08 → 4.75 | 63.26 → 5.06 | 57.48 → 3.73 | 23.56 → 6.59 | Native |
+| PreToolUse Read, path containing `stoner` | 50.95 → 3.61 | 59.91 → 4.55 | 47.86 → 2.55 | 22.02 → 4.03 | Native |
+| PostToolUse | 47.59 → 3.71 | 51.85 → 4.06 | 43.71 → 2.68 | 22.36 → 4.05 | Native |
+| Stop | 42.30 → 3.63 | 45.14 → 3.78 | 38.34 → 2.60 | 21.84 → 4.00 | Native |
+| UserPromptSubmit | 61.49 → 3.67 | 64.34 → 4.08 | 57.68 → 2.65 | 24.45 → 4.06 | Native |
 
-Claude Stop and UserPromptSubmit from a registered session with a live PID were already native. The 58–61 ms rows in the side-by-side table above are Codex Stop and the Codex prompt with an unknown PID. Before this change, workers started with permission bypass sent every PreToolUse to Python `guard_bypass`. The Rust hook now handles non-Bash tools when `guard_bypass` would certainly let the call pass. It still hands Python the following:
-- Bash
-- secret-looking paths: protected home folders matched by prefix, plus the secret-name pattern without its `.env.example` exception
+Claude Stop and UserPromptSubmit from a registered session with a live PID were already native. The 58–61 ms rows in the side-by-side table above are Codex Stop and the Codex prompt with an unknown PID.
+
+Before this change, workers started with permission bypass sent every PreToolUse to Python `guard_bypass`. The Rust hook now ends the call itself only when `guard_bypass`, and the secret check in `guard.decide`, would certainly let it pass.
+
+For non-Bash tools, it still hands these to Python:
+- secret-looking paths: protected home folders matched by prefix, and the secret-name pattern without its `.env.example` exception
 - agent instruction and settings files
 - writes outside the session's own worktree rows, cwd or temp folders
 
-`tests/test_native_bypass_guard.py` checks that both hooks give the same output. These Claude hook calls still use the Python fallback: dispatcher prompts, sessions with a pending `session_wait`, sessions marked relay or guarded, Bash under permission bypass, and any call whose input or cwd contains `stoner`. The last case covers every tool call made from a Stoner checkout.
+For Bash, it reads only plain command lines: words, quotes, `|`, `||`, `&&`, `;`, `&`, `<` and `>`/`>>` redirections, and fd duplication. It checks every word against secret names and protected folders, and runs the secret-command pattern unchanged. It checks write targets with the same rules as `guard_bypass`:
+- arguments of `rm`, `mkdir`, `touch`, `tee`, `chmod` and the rest of `_ALL_ARGS`
+- `cp`, `mv`, `ln`, `install` and `rsync`
+- redirections
+- `git -C` with a non-read subcommand
+- `cd` and `pushd` change the folder that later targets are resolved against
+
+Python still judges these:
+- variables, substitutions, globs, brace and subshell syntax, backslashes, heredocs, and newlines outside quotes
+- shells and interpreters
+- wrappers such as `env`, `sudo` and `xargs`
+- commands that `guard_bypass` inspects in other ways: `sed`, `perl`, `dd`, `curl`, `wget`, `tar`, `unzip`, `gh`, `find -exec`/`-delete`, `git push`, `git config` and `git -c`
+- assignments and shell keywords
+
+A second change covers sessions without permission bypass. For a non-Bash tool there, `guard.check` only acts on guard marks and remote grants, because self-protection, fast read approval, the policy table and scope approvals are Bash-only. Such calls therefore no longer go to Python when their path or cwd contains `stoner` or a data folder.
+
+Bash in an unbypassed session still delegates on `stoner`. Python's fast-read path can return an `allow` for read-only commands that mention it, and that path has not been ported.
+
+Two test files compare both hooks:
+- `tests/test_native_bypass_guard.py`
+- `tests/test_native_bypass_bash.py`, which includes golden cases with no differences: 900 write combinations (5 leading `cd` forms × 12 write forms × 15 targets) and 120 read/secret combinations
+
+Python denies a share of these cases, so the comparison covers denials as well as allows.
 
 The 12-second offline listener spent about 155 ms of its CPU on startup imports. In steady state it used about 1.6 ms per second, because that fixture runs no agents. On a real machine, every 3-second management round calls `agents.live_sessions()`, which used to start `ps -o pid=,lstart= -p <pid…>` for Claude and `ps -axo` plus `lsof` for Codex. macOS `ps -p` cost grows with the number of PIDs. The watchdog lane pass also starts `ps -o pid=,tty= -p <pid…>`. `scripts/bench_live_sessions.py` times these on the host's real processes (64 live Claude sessions, 10 open Codex rollouts, 15 rounds) and never opens a Stoner database:
 
