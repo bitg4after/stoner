@@ -37,6 +37,18 @@ with store.connect() as db:
         db.execute("INSERT INTO delivery (message_id, session_id, adapter, status, delivered_at) "
                    "VALUES (?, 'bench-session', 'hook-inject', 'delivered', ?)", (mid, now))
 """
+TOP_SEED = """
+import time
+from stoner import store, tasks
+with store.connect() as db:
+    now = time.time()
+    for index in range(12):
+        tasks.add(db, f'검토 요청 {index} Wide Ａ 🧪', now - index, next_step='다음 단계 café')
+    db.executemany("INSERT INTO memo (body, created_at) VALUES (?,?)",
+                   [(f'메모 {index}', now - index) for index in range(10)])
+    db.executemany("INSERT INTO event_log (ts, kind, summary, source) VALUES (?, 'note', ?, 'bench')",
+                   [(now - index, f'이벤트 {index}') for index in range(15)])
+"""
 LISTENER = """
 import time
 from stoner import channels, ingress
@@ -185,12 +197,34 @@ def db_probe(env, rounds):
     }
 
 
+def top_comparison(args, env):
+    subprocess.run([sys.executable, "-c", TOP_SEED], env=env, cwd=env["HOME"], check=True)
+    command = ["top", "--once", "--cols", "90"]
+    direct = ("from stoner.top import render_text; from stoner.top_snapshot import collect; "
+              "print(render_text(collect(''), 90))")
+    results = {
+        "python": measure([sys.executable, "-I", "-m", "stoner.entry", *command], env, args.rounds),
+        "python_direct": measure([sys.executable, "-I", "-c", direct], env, args.rounds),
+    }
+    if args.native_dir:
+        results["python_frame_only"] = measure(
+            [sys.executable, "-I", "-m", "stoner.top_snapshot", ""], env, args.rounds)
+        results["rust_renderer_python_frame"] = measure(
+            [str(args.native_dir.resolve() / "stoner-cli"), *command], env, args.rounds)
+    if args.profile_dir:
+        directory = args.profile_dir.resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        profile(command, env, directory / "top-once.prof")
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=50)
     parser.add_argument("--listen-seconds", type=int, default=12)
     parser.add_argument("--native-dir", type=Path)
     parser.add_argument("--profile-dir", type=Path)
+    parser.add_argument("--top-only", action="store_true", help="compare one-shot dashboard output")
     args = parser.parse_args()
     if args.rounds < 1 or args.listen_seconds < 1:
         parser.error("rounds and listen-seconds must be positive")
@@ -198,12 +232,15 @@ def main():
         "python_version": platform.python_version(),
         "system": platform.platform(),
         "rounds": args.rounds,
-        "python": {},
-        "rust": {},
     }
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="stoner-bench-") as temp:
         root = Path(temp)
+        if args.top_only:
+            results["top_once"] = top_comparison(args, fixture(root / "top"))
+            print(json.dumps(results, indent=2))
+            return
         bin_dir = args.native_dir.resolve() if args.native_dir else None
+        results.update(python={}, rust={})
         for implementation in ("python", "rust") if bin_dir else ("python",):
             env = fixture(root / implementation)
             if implementation == "python":

@@ -5,11 +5,12 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
-use stoner_native::{db, delegate, mailbox, now, py, python, text, Delegate};
+use stoner_native::{db, delegate, mailbox, now, py, python, text, top, Delegate};
 
 enum Command<'a> {
     Ack { id: &'a str, session: String },
     Inbox { session: Option<String> },
+    Top(top::Once<'a>),
 }
 
 fn session_from_env() -> Option<String> {
@@ -41,6 +42,7 @@ fn parse<'a>(args: &'a [&str]) -> Option<Command<'a>> {
             session: Some(session_from_env()?),
         }),
         ["inbox", "--all"] => Some(Command::Inbox { session: None }),
+        ["top", ref rest @ ..] => top::Once::parse(rest).map(Command::Top),
         _ => None,
     }
 }
@@ -287,6 +289,13 @@ fn local_timestamp(seconds: f64) -> Result<String, Delegate> {
 }
 
 fn run(command: Command<'_>) -> Result<String, Delegate> {
+    match command {
+        Command::Top(options) => options.run(),
+        command => run_mailbox(command),
+    }
+}
+
+fn run_mailbox(command: Command<'_>) -> Result<String, Delegate> {
     if db::SCHEMA_VERSION.is_none() {
         return delegate("set STONER_SCHEMA_VERSION at build time");
     }
@@ -302,6 +311,7 @@ fn run(command: Command<'_>) -> Result<String, Delegate> {
             Ok(output)
         }
         Command::Inbox { session } => inbox(&conn, session.as_deref(), en),
+        Command::Top(_) => unreachable!(),
     }
 }
 

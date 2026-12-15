@@ -1,5 +1,6 @@
 """Compare the experimental Rust CLI with the Python CLI and inspect its DB changes."""
 import os
+import shlex
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -8,7 +9,7 @@ import time
 
 import pytest
 
-from stoner import store
+from stoner import store, tasks
 
 
 @pytest.fixture
@@ -52,17 +53,32 @@ def cli_pair(native_dir, tmp_path):
                         (id_, acked),
                     )
                 store.set_setting(conn, "lang", "en")
+                tasks.add(conn, "한글 작업 Ａ 🧪", time.time(), next_step="다음 단계 café")
+                conn.execute(
+                    "INSERT INTO memo (body, created_at) VALUES ('메모 첫 줄\n두 번째 줄', ?)",
+                    (time.time(),),
+                )
             conn.close()
         finally:
             os.environ["STONER_DB"] = old
         environments.append(env)
 
-    def compare(args, *, native=True, language=""):
+    projector = tmp_path / "only-project-frame"
+    projector.write_text(
+        '#!/bin/sh\n[ "$2" = -m ] && [ "$3" = stoner.top_snapshot ] || exit 93\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    projector.chmod(0o700)
+
+    def compare(args, *, native=True, language="", top_frame=False):
         runs = []
         for command, env in zip((python, [str(binary)]), environments, strict=True):
             child_env = {**env, "STONER_LANG": language}
-            if native and command[0] == str(binary):
-                child_env["STONER_PYTHON"] = "/no-python-for-this-test"
+            if command[0] == str(binary):
+                if top_frame:
+                    child_env["STONER_PYTHON"] = str(projector)
+                elif native:
+                    child_env["STONER_PYTHON"] = "/no-python-for-this-test"
             runs.append(subprocess.run([*command, *args], env=child_env, cwd=env["HOME"], capture_output=True,
                                        timeout=10))
         expected, actual = runs
@@ -110,3 +126,17 @@ def test_cli_delegates_schema_migration(cli_pair):
     for db in databases:
         with sqlite3.connect(db) as conn:
             assert conn.execute("PRAGMA user_version").fetchone() == (store.SCHEMA_VERSION,)
+
+@pytest.mark.parametrize("language", ["en", "ko"])
+@pytest.mark.parametrize("width", [48, 90, 160])
+def test_top_once_matches_python_through_frame_provider(cli_pair, language, width):
+    compare, _ = cli_pair
+    output = compare(["top", "--once", "--cols", str(width)], language=language, top_frame=True)
+    assert "한글 작업 Ａ 🧪" in output
+    assert "다음 단계 café" in output
+
+
+def test_top_once_preserves_cli_errors(cli_pair):
+    compare, _ = cli_pair
+    compare(["top", "--web", "--once"], native=False)
+    compare(["top", "--once", "--cols", "wide"], native=False)

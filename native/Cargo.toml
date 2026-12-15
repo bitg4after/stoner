@@ -31,7 +31,7 @@ libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 # bundled: 시스템 libsqlite3 유무와 무관하게 동작 (scanner 의 vendored libgit2 와 같은 이유)
 rusqlite = { version = "0.32", features = ["bundled"] }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 # preserve_order: Python json.dumps 와 같은 키 순서로 내보내려고
 serde_json = { version = "1", features = ["preserve_order"] }
 

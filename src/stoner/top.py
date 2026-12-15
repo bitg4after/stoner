@@ -9,6 +9,7 @@ import sys
 import time
 import unicodedata
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1982,12 +1983,13 @@ def render_text(sections: list[Section], cols: int = 160) -> str:
     return "\n".join(out)
 
 
+def once_frame(root: str) -> list[Section]:
+    with closing(store.connect()) as conn:
+        return frame(conn, time.time(), root, {"세션": 12, "작업": 15, "이벤트": 10, "메시지": 8})
+
+
 def once(root: str, cols: int) -> str:
-    conn = store.connect()
-    try:
-        return render_text(frame(conn, time.time(), root, {"세션": 12, "작업": 15, "이벤트": 10, "메시지": 8}), cols)
-    finally:
-        conn.close()
+    return render_text(once_frame(root), cols)
 
 
 class App:

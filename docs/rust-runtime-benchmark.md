@@ -87,3 +87,23 @@ The next implementation should preserve Python as the oracle for each port and k
 The sum is **13–27 engineer-weeks for one engineer**, a rough planning range based on the contracts above. It excludes a live rollout and support. The CLI currently registers 61 top-level parsers and the Python package contains 134 modules, so the two-command prototype gives no reliable per-command rate for the entire port.
 
 Continue with the bounded CLI paths. Keep the listener behind the existing Python implementation until a replay test covers backlog, retry and duplicate delivery. The measured idle listener spends little CPU in the short offline window, so idle RSS alone does not justify moving routing and wakeup ahead of the CLI hot paths.
+
+## One-shot dashboard renderer
+
+The opt-in `stoner-cli top --once` gets the existing dashboard frame from Python and renders it in Rust. Python still reads SQLite, classifies tasks and sessions, and supplies localized titles and rows. Rust draws the section dividers and continuation rows and clips lines to the requested terminal width. The frame identifies wide characters using the running Python Unicode database, so Rust uses the same width rules for Korean, fullwidth and combining characters. The default web dashboard and interactive `top --tui` still use Python.
+
+```sh
+python scripts/bench_runtime.py --top-only --rounds 60 --native-dir native/target/release \
+  --profile-dir /tmp/stoner-top-profiles
+```
+
+macOS arm64, Python 3.12.6, 60 fresh processes per path, 90 columns. The temporary fixture held 12 tasks, 10 memos, 15 events and 50 messages. All three visible dashboard paths used the same database and frame builder.
+
+| Path | p50 ms | p95 ms | CPU p50 ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Normal Python CLI | 113.47 | 119.07 | 110.59 | 37.86 |
+| Direct Python frame and render | 89.05 | 93.76 | 86.05 | 33.33 |
+| Python frame and JSON output only | 90.57 | 97.77 | 87.54 | 33.55 |
+| Python frame and Rust render | 94.80 | 98.94 | 91.84 | 33.38 |
+
+The experimental command returns a screen 18.67 ms sooner at p50 than the normal CLI. Calling the same Python frame and renderer directly is another 5.75 ms faster than the experiment. Under cProfile the normal CLI spent about 119 ms importing `stoner.cli` and 1 ms rendering text. These measurements put most of the startup cost before terminal rendering. For a fully native dashboard comparison, the next useful milestone is a Rust data projection for tasks, sessions, worktrees and the event feed, before porting the interactive terminal or web surfaces.
