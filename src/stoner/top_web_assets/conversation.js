@@ -1,0 +1,364 @@
+"use strict";
+
+// One editor for the selected task, session, response or quoted message. Drafts never leave this tab.
+const conversation = (() => {
+  const labels = {
+    ko: {
+      answer: "질문에 글로 답장", choiceOnly: "위 보기에서 답을 골라 주세요.", start: "새 요청", plan: "계획부터 검토", steer: "현재 작업에 보완", queue: "다음 턴에 예약", queued: "다음 턴 예약됨",
+      denied: "거부 전송", started: "시작됨", steered: "보완 전달", held: "보류", decided: "결정 전달", resolved: "요청 해소", declined: "거부", scoped: "범위 내 허용",
+      completed: "명령 완료", failed: "명령 실패", turnDone: "작업 완료", turnStopped: "작업 중단",
+      unverified: "발신 세션 미검증", replyStage: "응답", waiting: "Codex 응답 대기", historyLive: "임시 대화 · 서버를 종료하면 사라집니다.",
+      revoke: "허용 철회", cancel: "예약 취소", scope: (cmd, n, end) => `${cmd} · ${n}회 남음 · ${end}까지`,
+      turnChanged: "진행 중인 작업이 바뀌었습니다. 초안을 옮길지 확인하세요.", turnMove: "지금 작업으로 초안 옮기기",
+      disconnected: "Codex 연결 종료 · 전송할 수 없습니다.", queueHint: "지금 작업이 성공하면 다음 턴을 시작합니다.",
+      write: "바로 답장을 입력하세요", to: "받는 세션", message: "메시지", reply: "답장", send: "보내기",
+      note: "다음 활동 때 메모", leave: "메모 남기기", shortcuts: "Enter 전송 · Shift+Enter 줄바꿈 · Esc 목록",
+      noteHint: "세션을 깨우지 않고 다음 활동 때 전달합니다.", blocked: "메시지는 권한을 바꾸지 않습니다. 위 확인창에서 결정하세요.",
+      changed: "담당자나 질문이 바뀌었습니다. 이전 초안을 보관했습니다.", move: "새 대상에 초안 옮기기",
+      taskEnded: "종료된 할 일입니다. 새 요청은 세션에서 보낼 수 있습니다.", saved: "저장됨 · 수신 미확인",
+      history: "최근 대화 · 공개 제목, 이 탭에서 보낸 글과 Top에 온 회신", me: "나", quote: "인용 답장", unquote: "인용 해제",
+      pending: "전달 대기", delivered: "전달 기록 있음", acknowledged: "수신 확인", answered: "회신 도착",
+      expired: "전달 기한 만료", activity: "세션 소식", handoff: "작업 배정", other: "제목 없음",
+      choose: "전송 방식을 선택하세요", retry: "저장 여부 미확인 · 같은 내용으로 재시도할 수 있습니다.",
+      add: "기존 초안 아래에 보기 추가", more: n => `열린 요청 ${n}건 · 내 응답에서 모두 보기`,
+      preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
+    },
+    en: {
+      answer: "Type an answer", choiceOnly: "Choose an answer above.", start: "New request", plan: "Plan first", steer: "Steer current turn", queue: "Queue next turn", queued: "Queued for next turn",
+      denied: "Denial sent", started: "Started", steered: "Steer received", held: "Held", decided: "Decision sent", resolved: "Request resolved", declined: "Declined", scoped: "In scope",
+      completed: "Command completed", failed: "Command failed", turnDone: "Turn completed", turnStopped: "Turn stopped",
+      unverified: "Unverified sender", replyStage: "Response", waiting: "Waiting for Codex", historyLive: "Temporary conversation · cleared when the server exits",
+      revoke: "Revoke", cancel: "Cancel queued request", scope: (cmd, n, end) => `${cmd} · ${n} left until ${end}`,
+      turnChanged: "The active turn has changed. Review the draft before moving it.", turnMove: "Move draft to this turn",
+      disconnected: "Codex disconnected. Sending is disabled.", queueHint: "Starts another turn if the current turn succeeds.",
+      write: "Type a reply", to: "Recipient", message: "Message", reply: "Reply", send: "Send",
+      note: "Note for later", leave: "Leave note", shortcuts: "Enter send · Shift+Enter new line · Esc list",
+      noteHint: "Available at the session’s next activity without waking it.", blocked: "Messages cannot grant permission. Use the controls above.",
+      changed: "The assignment or question changed. Your draft is safe.", move: "Move draft to new target",
+      taskEnded: "This task has ended. Open the session for a new request.", saved: "Saved · awaiting receipt",
+      history: "Recent conversation · public subjects, messages sent here and local replies", me: "Me", quote: "Quote", unquote: "Clear quote",
+      pending: "Queued", delivered: "Delivery recorded", acknowledged: "Acknowledged", answered: "Reply received",
+      expired: "Expired", activity: "Session update", handoff: "Assignment", other: "No subject",
+      choose: "Delivery mode", retry: "Save not confirmed. Retry with the same content.",
+      add: "Append to existing draft", more: n => `${n} open requests · View all responses`,
+      preview: "Session screen", question: "Question", protected: "Read the full message in the original session."
+    }
+  };
+  const get = id => document.getElementById(id);
+  const box = get("conversation"), requests = get("reply-requests"), preview = get("reply-preview");
+  const form = get("reply-compose"), field = get("reply-body"), mode = get("reply-mode"), submit = get("reply-send");
+  const destination = get("reply-target"), quote = get("reply-quote"), history = get("reply-history");
+  const info = get("reply-status"), move = get("reply-move"), hint = get("reply-help");
+  const drafts = new Map(), originals = new Map();
+  const text = () => labels[language];
+  let current, loading, composing = false;
+  const canAnswer = row => row.managed && row.ask?.other && (row.pending === 1 || active === "responses");
+  const identity = row => JSON.stringify([row.message?.to, row.message?.replyTo, row.message?.quote, row.binding,
+    row.message?.turn, row.message?.generation, canAnswer(row) ? row.ask.token : null]);
+  const keyFor = row => row.managed ? `codex:${row.message.to}` : row.binding ? `task:${row.binding.task}` : row.message?.quote ? `quote:${row.message.quote}` :
+    active === "tasks" && row.stateEdit ? `task:${row.id}` : `session:${row.message?.to || row.id}`;
+  function fresh(row) {
+    const mode = canAnswer(row) ? "answer" : row.managed ? (row.message.turn ? "steer" : "start") : "send";
+    return {address: identity(row), body: "", mode, quote: null, feedback: ""};
+  }
+  function showQuote() {
+    const {row, draft} = current;
+    const label = (draft.mode === "answer" && draft.address === identity(row) && row.ask?.summary) || draft.quote?.label || (row.message?.quote && row.cells[1]) ||
+      (row.binding?.question && (row.question || row.ask?.summary || `${text().question} #${row.binding.question}`));
+    quote.hidden = !label;
+    quote.replaceChildren();
+    if (!label) return;
+    quote.append(node("span", "↩ " + label));
+    if (draft.quote) {
+      const clear = node("button", "×");
+      clear.type = "button";
+      clear.setAttribute("aria-label", text().unquote);
+      clear.onclick = () => {
+        draft.quote = null;
+        update();
+        field.focus();
+      };
+      quote.append(clear);
+    }
+  }
+  function update() {
+    const {draft, row} = current;
+    const stale = draft.address !== identity(row) || draft.rejected;
+    const live = row.managed;
+    const enabled = Boolean(row.message?.to) && !stale && !draft.sending && !live?.closed;
+    const blocked = live && (live.busy || (draft.mode === "steer" && row.pending) || (draft.mode === "queue" && live.queued));
+    const note = draft.mode === "note";
+    field.readOnly = !enabled;
+    mode.disabled = !enabled;
+    submit.disabled = !enabled || Boolean(blocked) || !field.value.trim();
+    submit.textContent = draft.sending ? words().saving : draft.mode === "queue" ? text().queue : note ? text().leave : text().send;
+    move.hidden = !stale || live?.closed || draft.sending || !row.message?.to || draft.address === identity(row);
+    hint.textContent = draft.mode === "queue" ? text().queueHint :
+      row.ask?.kind === "permission" ? text().blocked : live && row.pending && draft.mode !== "answer" ? text().choiceOnly :
+        note ? text().noteHint : text().shortcuts;
+    info.textContent = row.message?.reason ? (text()[row.message.reason] || words()[row.message.reason]) :
+      live?.closed ? text().disconnected : stale ? (live ? text().turnChanged : text().changed) :
+        live?.busy ? text().waiting : draft.feedback;
+    info.dataset.warn = String(Boolean(stale || draft.error));
+    showQuote();
+  }
+  function change() {
+    const {draft} = current;
+    draft.body = field.value;
+    draft.mode = mode.value;
+    draft.feedback = "";
+    if (mode.value && draft.address === identity(current.row)) draft.rejected = false;
+    draft.savedId = null;
+    draft.error = false;
+    update();
+  }
+  function suggest(label) {
+    if (!current || field.readOnly || form.hidden) return;
+    const value = field.value;
+    field.value = (value && value !== current.draft.suggestion ? value + "\n" : "") + label;
+    current.draft.suggestion = label;
+    change();
+    field.focus({preventScroll:true});
+    form.scrollIntoView({block:"nearest"});
+  }
+  function viewHistory(rows) {
+    const {row, draft} = current;
+    const root = row.message.replyTo;
+    const recent = rows.filter(m => !root || m.id === root || m.parent === root || m.root === root || originals.get(m.id)?.key === current.key);
+    const saved = recent.find(m => m.id === draft.savedId);
+    if (saved && !draft.error && !draft.sending) {
+      draft.feedback = `#${saved.id} · ${text()[saved.stage] || text().saved}`;
+      update();
+    }
+    const signature = JSON.stringify([language, recent]);
+    if (current.historyKey === signature) return;
+    const initial = !current.historyKey;
+    current.historyKey = signature;
+    const bottom = history.scrollHeight - history.scrollTop <= history.clientHeight + 12;
+    const children = recent.map(m => {
+      const item = node("article");
+      item.dataset.mine = String(m.mine);
+      const at = new Date(m.time * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
+      const head = node("div");
+      const author = m.mine ? text().me : m.kind === "handoff" ? text().handoff : current.name;
+      head.append(node("strong", author), node("time", at));
+      if (m.mine || row.managed) head.append(node("span", m.stage === "reply" ? text().replyStage : text()[m.stage] || ""));
+      if (m.unverified) head.append(node("span", text().unverified));
+      const label = originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
+      if (m.canQuote && !row.message.quote && (!row.binding || root)) {
+        const pick = node("button", "↩ " + text().reply);
+        pick.type = "button";
+        pick.title = text().quote;
+        pick.onclick = () => {
+          if (field.readOnly) return;
+          draft.quote = {id: m.id, label: label.slice(0, 150)};
+          update();
+          field.focus({preventScroll:true});
+          form.scrollIntoView({block:"nearest"});
+        };
+        head.append(pick);
+      }
+      item.append(head, node("p", label));
+      return item;
+    });
+    history.replaceChildren(...children);
+    history.hidden = !children.length;
+    if (bottom) history.scrollTop = history.scrollHeight;
+    if ((initial || bottom) && !composing && document.activeElement === field) revealInput();
+  }
+  async function refresh() {
+    if (!current || !current.row.message?.to || !writable || document.hidden) return;
+    if (current.row.managed) return viewHistory(current.row.managed.history);
+    const selected = current;
+    loading?.abort();
+    const request = new AbortController();
+    loading = request;
+    try {
+      const sid = selected.row.message.to;
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/conversation`, {
+        headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+      });
+      if (!response.ok) return;
+      const {rows} = await response.json();
+      if (request.signal.aborted || selected !== current) return;
+      viewHistory(rows);
+    } catch {
+      if (!request.signal.aborted && selected === current) history.title = words().unavailable;
+    }
+  }
+  function liveControls(live) {
+    const action = (label, payload) => {
+      const button = node("button", label);
+      button.type = "button";
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const {ok, result} = await postWrite("/api/codex", payload, crypto.randomUUID());
+          if (!ok && button.isConnected) info.textContent = words()[result.error] || words().saveFailed;
+        } catch {
+          if (button.isConnected) info.textContent = words().offline;
+        }
+        button.disabled = false;
+        stopPolling();
+        poll();
+      };
+      preview.append(button);
+    };
+    if (live.scope) {
+      const {command, left, until, id} = live.scope;
+      const end = new Date(until * 1000).toLocaleTimeString(language);
+      preview.append(node("span", text().scope(command, left, end)));
+      action(text().revoke, {revoke:id});
+    }
+    if (live.queued) action(text().cancel, {cancelQueued:live.queued});
+  }
+  function render(row) {
+    if (!row || (!row.ask && !row.message)) {
+      loading?.abort();
+      current = null;
+      box.hidden = true;
+      requests.replaceChildren();
+      preview.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    const key = keyFor(row);
+    const sid = row.message?.to;
+    const changed = current?.key !== key || identity(current.row) !== identity(row);
+    const name = row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
+    let draft = drafts.get(key);
+    if (!draft || (draft.address !== identity(row) && !draft.body && !draft.sending)) {
+      draft = fresh(row);
+      drafts.set(key, draft);
+    }
+    current = {key, row, draft, name, historyKey: changed ? null : current.historyKey};
+    const ask = row.ask && askPanel(row);
+    if ((ask || null) !== requests.firstElementChild) {
+      requests.replaceChildren();
+      if (ask) requests.append(ask);
+      if (row.pending > 1 && active !== "responses") {
+        const more = node("button", text().more(row.pending));
+        more.onclick = () => openView("responses");
+        requests.append(more);
+      }
+    }
+    const previewKey = JSON.stringify([language, row.ask?.screen, row.managed?.scope, row.managed?.queued]);
+    if (changed || preview.dataset.screen !== previewKey) {
+      preview.replaceChildren();
+      preview.dataset.screen = previewKey;
+      if (row.managed) liveControls(row.managed);
+      else if (writable && sid && !row.ask?.screen) preview.append(screenPanel({screen: `/api/sessions/${encodeURIComponent(sid)}/screen`}));
+    }
+    form.hidden = !writable || !sid && !draft.body;
+    if (changed) {
+      loading?.abort();
+      history.replaceChildren();
+      history.hidden = true;
+      field.value = draft.body;
+      composing = false;
+    }
+    destination.textContent = [name, sid?.slice(-8), row.binding && `#${row.binding.task}`].filter(Boolean).join(" · ");
+    destination.title = sid || "";
+    field.placeholder = text().write;
+    field.setAttribute("aria-label", text().write);
+    history.setAttribute("aria-label", row.managed ? text().historyLive : text().history);
+    mode.setAttribute("aria-label", text().choose);
+    const options = row.managed ? (row.message.turn ? ["steer", "queue"] : ["start"]).map(k => new Option(text()[k], k)) :
+      [new Option(row.message?.quote || row.message?.replyTo ? text().reply : text().message, "send")];
+    if (row.managed?.plan && !row.message.turn) options.push(new Option(text().plan, "plan"));
+    if (canAnswer(row)) options.splice(0, 1, new Option(text().answer, "answer"));
+    for (const option of options) {
+      option.disabled = Boolean(option.value === "queue" && row.managed?.queued);
+    }
+    if (row.canNote) options.push(new Option(text().note, "note"));
+    mode.replaceChildren(...options);
+    mode.value = draft.address === identity(row) ? draft.mode : options[0].value;
+    move.textContent = row.managed ? text().turnMove : text().move;
+    update();
+    refresh();
+  }
+  function revealInput() {
+    if (!current || form.hidden) return;
+    const decision = current.row.ask && !["reply", "action"].includes(current.row.ask.kind);
+    (decision ? requests : form).scrollIntoView({block:"nearest"});
+  }
+  function focus() {
+    if (!current || !writable) return false;
+    const target = requests.querySelector("form input") || (!move.hidden && move) || (!form.hidden && field);
+    if (!target) return false;
+    target.focus({preventScroll:true});
+    if (current.row.ask?.note === "codex") {
+      const screen = requests.querySelector(".tab-screen");
+      if (screen && !screen.querySelector("pre").textContent) screen.querySelector("button")?.click();
+    }
+    revealInput();
+    return true;
+  }
+  move.addEventListener("click", () => {
+    const {row, draft, key} = current;
+    if (draft.sending || !row.message?.to) return;
+    drafts.set(key, {...fresh(row), body: draft.body});
+    render(row);
+    focus();
+  });
+  field.addEventListener("input", change);
+  mode.addEventListener("change", change);
+  field.addEventListener("compositionstart", () => {composing = true;});
+  field.addEventListener("compositionend", () => {composing = false;});
+  field.addEventListener("keydown", event => {
+    if (composing || event.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat && !submit.disabled) form.requestSubmit();
+    }
+  });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!current || composing || submit.disabled || field.readOnly || form.hidden) return;
+    const {draft, row, key} = current;
+    if (draft.address !== identity(row) || draft.sending) return;
+    const payload = draft.mode === "answer" ? {token: row.ask.token, text: field.value.trim()} :
+      {...row.message, mode: draft.mode, body:field.value.trim()};
+    if (!row.managed) Object.assign(payload, {binding: row.binding, subject:""});
+    if (draft.quote) payload.quote = draft.quote.id;
+    const signature = JSON.stringify(payload);
+    if (signature !== draft.signature) {
+      draft.request = crypto.randomUUID();
+      draft.signature = signature;
+    }
+    draft.sending = true;
+    update();
+    try {
+      const {ok, result} = await postWrite(row.managed ? "/api/codex" : "/api/messages", payload, draft.request);
+      draft.error = !ok;
+      if (ok) {
+        if (!row.managed) originals.set(result.id, {body:payload.body, key});
+        if (originals.size > 100) originals.delete(originals.keys().next().value);
+        draft.body = "";
+        draft.quote = draft.request = draft.signature = draft.suggestion = null;
+        draft.savedId = result.id;
+        draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
+        if (row.managed && draft.mode === "queue") draft.mode = "steer";
+      } else {
+        draft.rejected = result.error === "targetChanged" || result.error === "missingRow";
+        draft.feedback = words()[result.error] || words().saveFailed;
+      }
+    } catch {
+      draft.error = true;
+      draft.feedback = text().retry;
+    } finally {
+      draft.sending = false;
+      if (current?.draft === draft) {
+        field.value = draft.body;
+        update();
+        if (form.contains(document.activeElement)) field.focus({preventScroll:true});
+        stopPolling();
+        poll();
+      }
+    }
+  });
+  return {render, focus, suggest};
+})();

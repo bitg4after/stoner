@@ -957,7 +957,8 @@ def test_task_message_key_replies_to_owner(db, monkeypatch):
     assert app.compose is None and "맡은 세션 없음" in app.message
     app.cursor[1] = next(i for i, it in enumerate(items) if it.kind == "task" and it.ref == str(a))
     app.handle(ord("m"), 40)
-    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner", "reply_to": hid}
+    assert app.compose == {"sid": "sess-1", "text": "", "mode": "stoner", "reply_to": hid,
+                           "binding": {"task": a, "epoch": 1}}
     app.compose["text"] = "어디까지 됨?"
     app.send_compose()
     assert conn.execute("SELECT reply_to, to_value FROM message WHERE body = '어디까지 됨?'").fetchone() == (hid, "sess-1")
@@ -2215,3 +2216,84 @@ def test_stoner_config_setting_uses_terminal_number(db, monkeypatch, typed, agen
     app.handle(10, 40)
     assert store.get_setting(conn, "guard_evaluator", "") == "table"
     assert guard.evaluator(conn) == ("table" if approved else "legacy")
+
+
+def test_session_m_restores_draft_and_stale_task_cannot_send(db, monkeypatch):
+    conn, _ = db
+    app = top.App("/r", 5)
+    with conn:
+        tid = top.tasks.add(conn, "답장 대상", time.time(), owner="sess-1")
+    app.reload()
+    app.active = 2
+    assert not app.kitty
+    app.handle(ord("m"), 40)
+    assert app.compose and app.compose["sid"] == "sess-1"
+    app.compose_key("한글 q")
+    app.compose_key("\x1b")
+    app.handle(10, 40)
+    app.handle(ord("m"), 40)
+    assert app.compose["text"] == "한글 q"
+    app.compose_key("\x1b")
+    app.handle(27, 40)
+    app.active = 1
+    app.cursor[1] = next(i for i, item in enumerate(app.sections[1].items) if item.ref == str(tid))
+    app.handle(ord("m"), 40)
+    app.compose_key("보내지 마")
+    with conn:
+        conn.execute("UPDATE task SET owner='changed' WHERE id=?", (tid,))
+    app.compose_key("\n")
+    assert app.compose["text"] == "한글 q보내지 마" and "변경" in app.message
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchall()
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: pytest.fail("must check assignment before direct input"))
+    app.compose_key("\t")
+    app.compose_key("\n")
+    assert app.compose and "변경" in app.message
+
+
+def test_compose_paste_does_not_send_or_select_direct_input(db):
+    conn, _ = db
+    app = top.App("/r", 5)
+    app.message_session("sess-1")
+    for ch in ["\x1b[200~", *"여러 줄\r\n본문\tq", "\x1b[201~"]:
+        app.compose_key(ch)
+    assert app.compose["text"] == "여러 줄\n본문 q"
+    assert app.compose["mode"] == "stoner"
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
+    app.compose_key("\n")
+    assert conn.execute("SELECT body FROM message WHERE sender='user'").fetchone() == ("여러 줄\n본문 q",)
+
+
+def test_session_and_only_task_share_draft_without_guessing_between_assignments(db):
+    conn, mid = db
+    now = time.time()
+    with conn:
+        tid = top.tasks.add(conn, "One", now, owner="sess-1", handoff_id=mid)
+    app = top.App("/r", 5)
+    app.message_session("sess-1")
+    assert app.compose["reply_to"] == mid and app.compose["binding"]["task"] == tid
+    app.compose_key("원래 초안")
+    app.compose_key("\x1b")
+    app.reload()
+    app.cursor[1] = next(i for i, item in enumerate(app.sections[1].items) if item.ref == str(tid))
+    app.message_task()
+    assert app.compose["text"] == "원래 초안"
+    app.compose_key("\x1b")
+    with conn:
+        top.tasks.add(conn, "Two", now, owner="sess-1")
+    app.message_session("sess-1")
+    assert "binding" not in app.compose and not app.compose["text"]
+
+
+def test_direct_input_refuses_a_permission_wait_even_for_an_open_chat(db, monkeypatch):
+    from stoner import waittab
+    conn, _ = db
+    app = top.App("/r", 5)
+    app.message_session("sess-1")
+    app.compose_key("y")
+    app.compose_key("\t")
+    with conn:
+        waittab.mark(conn, "sess-1", "permission", time.time(), move=False)
+    monkeypatch.setattr(top.adapters, "herdr_agents", lambda: pytest.fail("a message cannot answer a permission prompt"))
+    app.compose_key("\n")
+    assert app.compose["text"] == "y"
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchall()

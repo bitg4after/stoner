@@ -452,12 +452,15 @@ def herdr_prompt_outcome(pane: str, notice: str) -> str:
     return run_outcome(["herdr", "agent", "prompt", pane, notice], timeout=10)
 
 
-def deliver_later() -> None:
+def deliver_later(session: str | None = None) -> None:
     """`stoner deliver` 를 떼어 놓고 실행 (hook 을 기다리게 하지 않음). Codex 턴이 끝날 때(Stop) 쓰는 깨우기 대기자를
     hook 이 커밋한 뒤에 push 가 보게 하려고 따로 띄움. 실패는 무시 (watchdog·다음 send 가 다시 시도)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CODEX_", "CLAUDE_CODE_"))}
     try:
-        subprocess.Popen([sys.executable, "-m", "stoner.entry", "deliver"], stdin=subprocess.DEVNULL,
+        command = [sys.executable, "-m", "stoner.entry", "deliver"]
+        if session:
+            command.append(f"--session={session}")
+        subprocess.Popen(command, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     except OSError:
         pass
@@ -579,11 +582,13 @@ def wake_transport(session_id: str, agent: str, pid, waiter, until, prompted, no
     return wake_route(session_id, agent, pid, waiter, until, prompted, now, herdr, in_herdr=in_herdr).transport
 
 
-def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None) -> list[tuple[str, str]]:
+def push(conn: sqlite3.Connection, now: float, herdr: dict[str, dict] | None = None, *,
+         session: str | None = None) -> list[tuple[str, str]]:
     """Claude 가 아닌 살아 있는 세션에 깨울 메시지가 있으면 cmux(프로세스 tty 로 surface 를 찾으면) 또는 herdr 로 알림.
     (세션, 결과) 목록 반환. Claude 는 rewake 대기자와 hook-inject 가 처리하므로 제외. 방식 판정은 wake_route."""
     rows = conn.execute("SELECT session_id, agent, pid, waiter_token, waiter_until, start_cwd, last_prompt_at "
-                        "FROM agent_session WHERE ended_at IS NULL AND agent != 'claude'").fetchall()
+                        "FROM agent_session WHERE ended_at IS NULL AND agent != 'claude' "
+                        "AND (? IS NULL OR session_id=?)", (session, session)).fetchall()
     panes = herdr
 
     def herdr_list() -> dict[str, dict]:  # herdr agent list 는 필요할 때 한 번만

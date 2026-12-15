@@ -207,6 +207,10 @@ _EN = {
     "웹에서 변경과 메시지 전송 허용 (기본)": "Enable edits and message sending in the web dashboard (default)",
     "웹에서 변경과 메시지 전송을 막음": "Disable edits and message sending in the web dashboard",
     "브라우저에서 보기 (기본)": "Use the web dashboard (default)",
+    "내 응답 먼저 열기 (--once 로 대기 목록만 출력)": "Open Needs you first (--once prints pending items only)",
+    "--responses 는 --keys 또는 --once --write 와 함께 쓸 수 없음": "--responses does not support --keys or --once --write",
+    "새 임시 Codex 대화와 함께 웹 열기": "Open a foreground dashboard with a new temporary Codex thread",
+    "--codex 는 --read-only·--once·--keys 와 함께 쓸 수 없음": "--codex cannot be used with --read-only, --once or --keys",
     "터미널 화면으로 보기": "Use the terminal dashboard",
     "실행 중인 웹 화면 종료": "Stop running web dashboards",
     "--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음":
@@ -1003,16 +1007,16 @@ def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
                 verdict=e["verdict"], mode=e["mode"], explicit=e["explicit_mode"]))
 
 
-def _push(conn) -> None:
+def _push(conn, session=None) -> None:
     """Claude 외 세션(herdr)에 깨울 메시지 알림. Claude 는 rewake 대기자·hook-inject 가 처리."""
     with conn:
-        results = adapters.push(conn, time.time())
+        results = adapters.push(conn, time.time(), session=session) if session else adapters.push(conn, time.time())
     for sid, result in results:
         print(f"  {sid[:8]}: {result}")
 
 
 def cmd_deliver(args: argparse.Namespace) -> None:
-    _push(store.connect())
+    _push(store.connect(), args.session)
 
 
 def _duration(value: str) -> float:
@@ -1671,11 +1675,14 @@ def _main() -> None:
     decide_p.add_argument("agent", choices=["claude"])
     notify_p = sub.add_parser("hook-notify", help=t("Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록"))
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
-    sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
+    delivery = sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
+    delivery.add_argument("--session", metavar="ID")
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
     top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (주기 갱신)"))
     display = top_p.add_mutually_exclusive_group()
     display.add_argument("--web", action="store_true", help=t("브라우저에서 보기 (기본)"))
+    display.add_argument("--responses", action="store_true", help=t("내 응답 먼저 열기 (--once 로 대기 목록만 출력)"))
+    display.add_argument("--codex", action="store_true", help=t("새 임시 Codex 대화와 함께 웹 열기"))
     display.add_argument("--web-stop", action="store_true", help=t("실행 중인 웹 화면 종료"))
     display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
     access = top_p.add_mutually_exclusive_group()
@@ -2022,6 +2029,27 @@ def _main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    if args.command == "top" and args.responses:
+        from stoner import top_web
+
+        if args.keys or (args.once and args.write):
+            top_p.error(t("--responses 는 --keys 또는 --once --write 와 함께 쓸 수 없음"))
+        if args.once:
+            top_web.responses_once(args.root, args.cols)
+        elif args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        else:
+            top_web.run(args.root, args.interval, writable=not args.read_only, responses=True)
+        return
+    if args.command == "top" and args.codex:
+        from stoner import top_codex
+
+        if args.read_only or args.once or args.keys:
+            top_p.error(t("--codex 는 --read-only·--once·--keys 와 함께 쓸 수 없음"))
+        if args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        top_codex.run(args.root, args.interval)
+        return
     if args.command == "top" and args.web_stop:
         from stoner import top_web
 

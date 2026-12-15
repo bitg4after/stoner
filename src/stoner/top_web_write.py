@@ -1,11 +1,12 @@
 """Explicit dashboard writes against an existing Stoner database."""
+import hashlib
 import json
 import re
 import sqlite3
 import time
 from contextlib import closing
 
-from stoner import i18n, incident, mailbox, memo, palettes, store, tags, tasks, top_config
+from stoner import adapters, i18n, incident, mailbox, memo, palettes, store, tags, tasks, top_config, top_message
 
 MEMO_LIMIT = 4000
 MEMO_TITLE_LIMIT = 240
@@ -106,7 +107,7 @@ def _task_answer(conn, ref: int, payload: dict, now: float) -> dict:
 
 def _session_answer(conn, sid: str, payload: dict, now: float) -> dict:
     """열린 할 일이 없는 세션의 확인창에 답함 (top_web_data._taskless_waits). 검사는 할 일 답과 같음."""
-    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
+    if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL", (sid,)).fetchone() is None:
         raise Rejected(404, "missingRow")
     return _answer_ask(conn, sid, f"session:{sid}", payload, now)
 
@@ -185,23 +186,41 @@ def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
     return memo.edit(conn, ref, body, now=now, notify=False).id
 
 
-def _message(conn, payload: dict, now: float) -> str:
-    if payload.keys() - {"replyTo"} != {"to", "subject", "body"}:
+def _message(conn, payload: dict, now: float, request_id=None):
+    if payload.keys() - {"replyTo", "binding", "quote", "mode"} != {"to", "subject", "body"}:
         raise ValueError
     recipient, subject, body = (payload[key] for key in ("to", "subject", "body"))
-    reply_to = payload.get("replyTo")
+    reply_to, bound, quote = payload.get("replyTo"), payload.get("binding"), payload.get("quote")
     if not all(isinstance(value, str) for value in (recipient, subject, body)) or not isinstance(reply_to, str | None):
         raise ValueError
-    if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or len(recipient) > 128:
+    if not body.strip() or len(body) > mailbox.BODY_LIMIT or len(subject) > 160 or not 0 < len(recipient) <= 128:
         raise ValueError
-    if not conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (recipient,)).fetchone():
-        raise Rejected(404, "missingRow")
-    # 할 일에서 보낸 답장: 그 할 일의 handoff 이고 지금 맡은 세션에게 보낼 때만 이어 붙임
-    if reply_to is not None and not conn.execute(
-            "SELECT 1 FROM task WHERE handoff_id = ? AND owner = ?", (reply_to, recipient)).fetchone():
-        raise Rejected(404, "missingRow")
-    return mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=recipient,
-                        subject=subject.strip() or None, body=body.strip(), now=now, reply_to=reply_to)
+    if payload.get("mode", "send") not in ("send", "note") or quote is not None and (not isinstance(quote, str) or not quote):
+        raise ValueError
+    if bound is not None and (not isinstance(bound, dict) or bound.keys() - {"question"} != {"task", "epoch"}
+                              or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
+                              or bound["epoch"] is not None and type(bound["epoch"]) is not int):
+        raise ValueError
+    # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
+    # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
+    if request_id:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        saved = conn.execute("SELECT payload FROM event_log WHERE ts>=? AND kind='top_message' AND source='web' "
+                             "AND summary=? ORDER BY ts DESC LIMIT 1", (now - 86400, request_id)).fetchone()
+        if saved:
+            previous = json.loads(saved[0])
+            if previous["digest"] != digest:
+                raise Rejected(409, "conflict")
+            return previous["id"], False
+    try:
+        mid, wake = top_message.send(conn, recipient, body, now, subject=subject.strip() or None,
+                                     reply_to=reply_to, bound=bound, quote=quote, note=payload.get("mode") == "note",
+                                     receipt=(request_id, digest) if request_id else None)
+    except top_message.StaleTarget:
+        if bound is not None:
+            raise Rejected(409, "targetChanged") from None
+        raise Rejected(404, "missingRow") from None
+    return mid, wake
 
 
 def _settings_json(conn, payload: dict) -> dict:
@@ -257,7 +276,9 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     쓰기 웹 토큰은 같은 계정 작업 세션도 읽을 수 있음 → 확인창 답에 필요한 키(y·n·숫자·방향키·Enter)만, 자유 글 없음.
     dispatcher·보호 중인 세션 탭에는 넣지 않음."""
     from stoner import answered, guard, tabscreen
-    if set(payload) != {"hash", "key"} or not all(isinstance(payload[key], str) for key in payload):
+    if payload.keys() - {"waitSince"} != {"hash", "key"} or not all(isinstance(payload[k], str) for k in ("hash", "key")):
+        raise ValueError
+    if "waitSince" in payload and type(payload["waitSince"]) not in (float, int):
         raise ValueError
     key = payload["key"]
     if not re.fullmatch(r"[0-9a-f]{64}", payload["hash"]) or not tabscreen.valid_key(key):
@@ -267,11 +288,16 @@ def _screen_keys(sid: str, payload: dict) -> dict:
     with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=0.4)) as conn:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
-        if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (sid,)).fetchone() is None:
+        if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL", (sid,)).fetchone() is None:
             raise Rejected(404, "missingRow")
         ids = (sid, store.resolve_session(conn, sid))
         if guard.is_dispatcher(conn, *ids) or any(guard.guarded(conn, i) for i in ids):
             raise Rejected(403, "protectedSession")
+        if "waitSince" in payload and not conn.execute(
+            "SELECT 1 FROM session_wait WHERE session_id=? AND cleared_at IS NULL "
+            "AND reason IN ('permission','question') AND since=?", (sid, payload["waitSince"]),
+        ).fetchone():
+            raise Rejected(409, "targetChanged")
         result = tabscreen.press(conn, sid, payload["hash"], key)
         if not result["sent"]:
             return result
@@ -282,17 +308,18 @@ def _screen_keys(sid: str, payload: dict) -> dict:
                 "INSERT INTO event_log (ts, work_unit_id, kind, summary, payload, source) "
                 "VALUES (?, NULL, 'web_screen_key', ?, ?, 'web')",
                 (now, f"웹 탭 화면에서 키: {label}", json.dumps({"session": sid, "key": label}, ensure_ascii=False)))
-            answered.announce(conn, sid, "screen", label, result["result"], now)
+            if key not in ("up", "down"):  # Keep an audit row for navigation without waking anyone.
+                answered.announce(conn, sid, "screen", label, result["result"], now)
     return result
 
 
-def save(path: str, payload: object) -> dict:
+def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if not isinstance(payload, dict):
         raise ValueError
     keys = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/keys", path)
     if keys:
         return _screen_keys(keys.group(1), payload)
-    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/answer", path)
+    session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review)", path)
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match and not session:
         raise Rejected(404, "missingRow")
@@ -307,6 +334,13 @@ def save(path: str, payload: object) -> dict:
         if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
             raise Rejected(503, "schema")
         now = time.time()
+        if session and session[2] == "review":
+            from stoner import remote
+            if set(payload) != {"since"} or type(payload["since"]) not in (float, int):
+                raise ValueError
+            if not remote.review_wait(conn, session[1], payload["since"], now):
+                raise Rejected(409, "conflict")
+            return {"seconds": remote.REVIEW_GRACE}
         if session:
             return _session_answer(conn, session.group(1), payload, now)
         if view == "tasks" and state_route == "/answer":
@@ -316,7 +350,9 @@ def save(path: str, payload: object) -> dict:
         elif view == "memos":
             saved = _memo(conn, ref, payload, now)
         elif view == "messages":
-            saved = _message(conn, payload, now)
+            saved, wake = _message(conn, payload, now, request_id)
         else:
             return _setting(conn, payload)
+    if view == "messages" and wake:
+        adapters.deliver_later(payload["to"])
     return {"id": str(saved)}

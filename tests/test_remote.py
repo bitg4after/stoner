@@ -2382,3 +2382,23 @@ def test_waived_risky_prompt_forwarded_to_dispatcher_masks_secrets(env):
     text = remote.forward_text(conn, waived, "telegram")
     assert "origin feat" in text and "abc_credential_that_must_be_masked" not in text
     assert (dangerbrief.warning() in text) == dangerbrief.enabled(conn)
+
+
+def test_recent_top_review_defers_codex_notice_once_but_never_decides(codex_worker):
+    conn, _ = codex_worker
+    _with_dispatcher(conn)
+    _codex_request(100.0, tool_use_id="first")
+    with conn:
+        assert not remote.review_wait(conn, "s1", 99.0, 110.0)
+        assert remote.review_wait(conn, "s1", 100.0, 112.0)
+        assert not remote.review_wait(conn, "s1", 100.0, 120.0)
+    ch = ButtonChannel()
+    ingress.watch(conn, ch, 125.0)
+    assert not _wait_notices(conn)
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='s1'").fetchone() == (None,)
+    ingress.watch(conn, ch, 112.0 + remote.REVIEW_GRACE + 1)
+    assert len(_wait_notices(conn)) == 1
+    hook.handle("codex", {"session_id":"s1", "hook_event_name":"PostToolUse"}, 180.0)
+    _codex_request(190.0, command="pwd")
+    ingress.watch(conn, ch, 206.0)
+    assert len(_wait_notices(conn)) == 2
