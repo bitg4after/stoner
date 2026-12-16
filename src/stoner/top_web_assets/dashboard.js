@@ -171,10 +171,10 @@ const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
 const fragment = location.hash.slice(1);
 
-function savedToken() {
+function savedToken(key) {
   for (const storage of ["localStorage", "sessionStorage"]) {
     try {
-      const value = window[storage].getItem(tokenKey);
+      const value = window[storage].getItem(key);
       if (value) return value;
     } catch {
       // Some browsers disable one or both stores.
@@ -183,13 +183,29 @@ function savedToken() {
   return null;
 }
 
-const token = fragment || savedToken();
+const [opened, credential] = fragment.split(".");
+const token = opened || savedToken(tokenKey);
+const operatorKey = "stoner-top-operator";
+const operator = credential || (savedToken(tokenKey) === token && savedToken(operatorKey));
+const personal = Boolean(writable && operator);
+function apiHeaders(privateView = false) {
+  return {"X-Stoner-Token": token, ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
+}
+if (personal) {
+  document.documentElement.dataset.personal = "true";
+  views.splice(0, 2, "dispatcher", "sessions", "tasks");
+  labels.ko.views.splice(0, 2, "디스패처", "세션", "할 일");
+  labels.en.views.splice(0, 2, "Dispatcher", "Sessions", "Tasks");
+  ui.stone.closest(".brand").after(ui.views);
+}
 let tokenSaved = false;
 
 function rememberToken() {
   if (tokenSaved) return;
   for (const storage of ["localStorage", "sessionStorage"]) {
     try {
+      if (personal) window[storage].setItem(operatorKey, operator);
+      else window[storage].removeItem(operatorKey);
       window[storage].setItem(tokenKey, token);
       tokenSaved = true;
       if (fragment) history.replaceState(null, "", "/");
@@ -200,7 +216,8 @@ function rememberToken() {
   }
 }
 const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
-let active = new URLSearchParams(location.search).get("view") === "responses" ? "responses" : "tasks";
+const initialView = new URLSearchParams(location.search).get("view");
+let active = views.includes(initialView) ? initialView : views[0];
 let responseCount = 0;
 let language = document.documentElement.lang;
 let timer;
@@ -208,11 +225,11 @@ let inFlight;
 let authFailed = !token;
 const words = () => labels[language];
 const settingFeedback = new Map();
-let quickTaskDone;
+let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 
 function placeDetail() {
-  const selected = compact.matches && !ui.detail.hidden
+  const selected = compact.matches && !document.body.classList.contains("worker-open") && !ui.detail.hidden
     ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
     : null;
   const current = ui.detail.closest(".inline-detail");
@@ -277,6 +294,10 @@ function visibleRows(state) {
 }
 
 function chooseRow(id) {
+  if (personal && id && active === "sessions" && states.sessions.data?.rows.find(r => r.id === id)?.session?.role === "dispatcher") {
+    openView("dispatcher");
+    return;
+  }
   states[active].selected = id;
   if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
   for (const row of ui.rows.children) {
@@ -290,7 +311,7 @@ function chooseRow(id) {
 async function postWrite(path, payload, requestId) {
   const response = await fetch(path, {
     method: "POST",
-    headers: {"X-Stoner-Token": token, "X-Stoner-Request": requestId, "Content-Type": "application/json"},
+    headers: {...apiHeaders(path === "/api/dispatcher" || path === "/api/dispatcher/memo"), "X-Stoner-Request": requestId, "Content-Type": "application/json"},
     body: JSON.stringify(payload)
   });
   return {ok: response.ok, result: await response.json()};
@@ -367,6 +388,45 @@ function settingControl(row) {
   return control;
 }
 
+// Keep closed sessions available for review without displacing active work.
+const taskSections = new Set();
+function groupTaskRows(state, rows, built) {
+  const groups = {"owner-ended": [], done: []};
+  const items = [];
+  for (const [i, row] of rows.entries()) {
+    const group = groups[row.state];
+    if (group && !row.ask) group.push(built[i]);
+    else items.push(built[i]);
+  }
+  for (const [key, entries] of Object.entries(groups)) {
+    if (!entries.length) continue;
+    if (entries.some(tr => tr.dataset.id === state.selected)) taskSections.add(key);
+    const expanded = taskSections.has(key);
+    const title = key === "done" ? words().stateLabels.done :
+      language === "ko" ? "세션 종료 · 확인 필요" : "Ended sessions · review";
+    const section = node("tr");
+    section.className = "task-section";
+    const cell = node("td");
+    cell.colSpan = state.data.columns.length;
+    const toggle = node("button", (expanded ? "▾ " : "▸ ") + title + "  " + entries.length);
+    toggle.dataset.section = key;
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.onclick = () => {
+      if (expanded) {
+        taskSections.delete(key);
+        if (entries.some(tr => tr.dataset.id === state.selected)) chooseRow(null);
+      } else taskSections.add(key);
+      renderRows(state);
+      ui.rows.querySelector('[data-section="' + key + '"]')?.focus({preventScroll:true});
+    };
+    cell.append(toggle);
+    section.append(cell);
+    items.push(section);
+    if (expanded) items.push(...entries);
+  }
+  return items;
+}
+
 function renderRows(state, preserveSelect = true) {
   const control = document.activeElement;
   const focused = control.closest("tr")?.dataset.id;
@@ -387,6 +447,7 @@ function renderRows(state, preserveSelect = true) {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
+    if (personal && active === "sessions" && row.session?.role === "dispatcher") tr.classList.add("dispatcher-link");
     row.cells.forEach((text, index) => {
       const settingName = active === "settings" && index === 0;
       const td = node(settingName ? "th" : "td");
@@ -421,10 +482,16 @@ function renderRows(state, preserveSelect = true) {
             return;
           }
           chooseRow(row.id);
+          if (active === "dispatcher") return;
           ui.detail.scrollTop = 0;
           if (!conversation.focus()) ui.close.focus();
         });
         td.append(button);
+        if (personal && active === "sessions" && row.cells[3]) {
+          const summary = node("span", row.cells[3]);
+          summary.className = "session-subtitle";
+          td.append(summary);
+        }
         if (active === "tasks" && row.state === "waiting-session") {
           const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
           note.className = "task-waiting-note";
@@ -436,6 +503,13 @@ function renderRows(state, preserveSelect = true) {
           td.append(note);
         }
         if (active === "messages" && row.reply) button.textContent = "↳ " + button.textContent;
+        if (personal && active === "messages" && row.dispatchQuestion) {
+          const viewQA = node("button", language === "ko" ? "문답 보기" : "View Q&A");
+          viewQA.className = "message-qa";
+          viewQA.type = "button";
+          viewQA.onclick = () => dispatchHistory.open({id:row.dispatchAnswer || row.dispatchQuestion});
+          td.append(viewQA);
+        }
         if (active === "sessions" && row.worktree) {
           const meta = node("div");
           meta.className = "row-worktree";
@@ -463,7 +537,9 @@ function renderRows(state, preserveSelect = true) {
     }
     return tr;
   });
-  const items = ["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built;
+  const grouped = personal && active === "tasks" && !state.filter && !state.status && !state.search.trim();
+  const items = grouped ? groupTaskRows(state, rows, built) :
+    ["settings", "docs"].includes(active) ? settingSections(state, rows, built) : built;
   const at = keepInline ? items.findIndex(tr => tr.dataset.id === state.selected) : -1;
   if (at >= 0) {
     [...ui.rows.children].forEach(child => { if (child !== keepInline) child.remove(); });
@@ -773,10 +849,29 @@ function threadDetails(row) {
 
 function renderDetail() {
   const row = chosen(states[active]);
+  if (personal && active === "sessions" && row?.session?.role === "dispatcher") {
+    states.sessions.selected = null;
+    return openView("dispatcher");
+  }
   ui.detail.hidden = !row;
+  const worker = Boolean(personal && row && (active === "sessions" ||
+    (["tasks","responses"].includes(active) && (row.ask || row.message?.to))));
+  document.body.classList.toggle("worker-open", worker);
+  const more = element("session-info");
+  more.hidden = !worker;
+  if (!worker || more.dataset.session !== active + row.id) {
+    more.dataset.session = worker ? active + row.id : "";
+    more.setAttribute("aria-expanded","false");
+  }
+  more.textContent = language === "ko" ? "정보" : "Info";
   placeDetail();
-  conversation.render(row);
+  conversation.render(personal && row?.dispatchQuestion ? null : row);
+  dispatcher.bind(row);
   if (!row) return;
+  if (focusConversation === row.id && ["sessions","tasks","responses"].includes(active)) {
+    focusConversation = null;
+    if (!matchMedia("(pointer: coarse)").matches && !row.ask) conversation.focus();
+  }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
   ui["detail-title"].textContent = row.cells[keyColumn[active]] || row.id;
@@ -849,6 +944,12 @@ function renderDetail() {
   sessionDetails(row);
   threadDetails(row);
   const doc = active === "docs" && row.html != null ? docView(row) : null;
+  if (personal && row.dispatchQuestion) {
+    const origin = node("button", language === "ko" ? "디스패처 문답 보기" : "Open dispatcher Q&A");
+    origin.id = "dispatch-origin";
+    origin.onclick = () => dispatchHistory.open({id:row.dispatchAnswer || row.dispatchQuestion});
+    internalLinks.unshift(origin);
+  }
   ui.links.replaceChildren(...[...(relatedView ? [] : internalLinks), doc].filter(Boolean));
   if (focusedLink >= 0) (ui.links.children[focusedLink] || ui.close).focus({preventScroll: true});
 }
@@ -861,7 +962,9 @@ function renderTaskStates(state) {
   const focused = document.activeElement?.dataset.taskState;
   const counts = new Map(primaryTaskStates.map(key => [key, (state.data?.rows || []).filter(row => taskMatches(row, key)).length]));
   const buttons = primaryTaskStates.map(key => {
-    const button = node("button", words().stateLabels[key]);
+    const title = personal && !key && language === "ko" ? "전체" :
+      personal && key === "idle" && language === "ko" ? "유휴" : words().stateLabels[key];
+    const button = node("button", title);
     button.type = "button";
     button.dataset.taskState = key;
     button.dataset.attention = String(["waiting-user", "quiet"].includes(key) && counts.get(key) > 0);
@@ -912,7 +1015,7 @@ function render() {
   if (clean) clean.hidden = !writable || !["tasks", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
   ui.views.setAttribute("aria-label", words().navigation);
-  ui.search.placeholder = words().search;
+  ui.search.placeholder = personal && active === "sessions" ? (language === "ko" ? "세션 검색" : "Find a session") : words().search;
   ui.search.setAttribute("aria-label", words().search);
   const isMessageView = active === "messages";
   const isTaskView = active === "tasks";
@@ -932,20 +1035,30 @@ function render() {
     if (views[index] === "report") button.classList.add("report-nav");
   });
 
+  const archive = element("dispatcher-archive");
+  archive.hidden = !personal || !["messages", "memos"].includes(active);
+  archive.textContent = active === "memos" ? (language === "ko" ? "메모한 답변" : "Saved replies") :
+    (language === "ko" ? "디스패처 문답" : "Dispatcher Q&A");
+  archive.onclick = () => dispatchHistory.open({filter:active === "memos" ? "saved" : "all"});
   ui["new-item"].hidden = !writable || !["memos", "messages", "settings"].includes(active);
   ui["new-item"].textContent = active === "memos" ? words().newMemo : active === "settings" ? words().editJson : words().compose;
   const isReport = active === "report";
   renderWeekly();
   renderReceipt();
   ui.results.dataset.view = active;
-  ui.results.hidden = isReport;
-  ui.controls.hidden = isReport;
+  const desk = active === "dispatcher";
+  ui.results.hidden = isReport || desk;
+  ui.controls.hidden = isReport || desk;
   ui.report.hidden = !isReport;
-  if (isReport) {
+  ui.heading.parentElement.hidden = desk;
+  document.body.dataset.page = active;
+  dispatcher.render();
+  if (desk || isReport) {
+    document.body.classList.remove("worker-open");
     ui.detail.hidden = true;
     conversation.render();
     placeDetail();
-    renderReport(state.data?.periods || []);
+    if (isReport) renderReport(state.data?.periods || []);
     return;
   }
 
@@ -983,8 +1096,9 @@ async function poll() {
   inFlight = request;
   let reachedServer = false;
   try {
+    if (dispatcher.quick()) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+      headers: apiHeaders(view === "dispatcher"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     if (request.signal.aborted) return;
@@ -994,12 +1108,15 @@ async function poll() {
       return;
     }
     if (!response.ok) {
+      if (view === "dispatcher") dispatcher.offline();
       const {error} = await response.json().catch(() => ({}));
       if (!request.signal.aborted) {
         status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
       }
       return;
     }
+    if (view === "dispatcher") dispatcher.online();
+    if (response.status === 204 && personal && view === "sessions") conversation.refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
@@ -1012,10 +1129,10 @@ async function poll() {
       }
       render();
     }
-    if (state.selected && !chosen(state) && state.linkedRef !== state.selected && ["tasks", "sessions", "work"].includes(view)) {
+    if (state.selected && !chosen(state) && state.linkedRef !== state.selected && ["tasks", "sessions", "work", "memos"].includes(view)) {
       const selected = state.selected;
       const linked = await fetch(`/api/linked/${view}/${encodeURIComponent(selected)}`, {
-        headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+        headers: apiHeaders(view === "memos"), cache: "no-store", signal: request.signal
       });
       if (request.signal.aborted) return;
       if (linked.ok) {
@@ -1035,11 +1152,12 @@ async function poll() {
     ui.updated.dateTime = checked.toISOString();
     ui.updated.textContent = checked.toLocaleTimeString(language);
   } catch {
+    if (view === "dispatcher" && !request.signal.aborted) dispatcher.offline();
     if (!request.signal.aborted) status(!reachedServer ? "offline" : state.data ? "unavailable" : "noData", true);
   } finally {
     if (inFlight === request) {
       inFlight = null;
-      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, 2 ** 31 - 1));
+      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
     }
   }
 }
@@ -1064,6 +1182,7 @@ function stopPolling() {
 function openView(view, id) {
   if (!states[view]) return;
   stopPolling();
+  dispatcher.leave(view);
   active = view;
   const state = states[view];
   if (id != null) {
@@ -1072,12 +1191,13 @@ function openView(view, id) {
     state.linkedRef = null;
   }
   ui.search.value = state.search;
+  focusConversation = personal && ["sessions","tasks","responses"].includes(view) ? id : null;
   render();
   if (active === "report") {
     refreshWeekly();
     refreshReceipt();
   }
-  if (id != null) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
+  if (id != null && !(personal && ["sessions","tasks"].includes(view))) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
   if (!state.data && !authFailed) status("loading");
   poll();
 }
@@ -1085,6 +1205,7 @@ function openView(view, id) {
 views.forEach(view => {
   const button = node("button");
   button.type = "button";
+  button.dataset.view = view;
   button.addEventListener("click", () => openView(view));
   ui.views.append(button);
 });
@@ -1351,6 +1472,13 @@ function askPanel(row) {
   if (askPanels.has(key)) return askPanels.get(key);
   const box = node("section");
   box.className = "task-ask";
+  if (writable && ask.kind === "permission" && ask.note === "codex" && ask.screen) {
+    box.classList.add("codex-request");
+    box.append(approvalPanel(ask));
+    askPanels.clear();
+    askPanels.set(key, box);
+    return box;
+  }
   box.append(node("strong", words().askKinds[ask.kind] || ask.kind));
   const said = [ask.tool, ask.summary].filter(Boolean).join(" · ");
   if (said) {
@@ -1471,6 +1599,197 @@ const SCREEN_OPTION = /^\s*[│┃|]?\s*(?:[❯›>]\s*)?([1-9])\.\s+(.+?)\s*[�
 
 const reviewedScreens = new Map();
 
+// Show semantic choices only for a complete Codex run prompt identified by the server.
+// A tap still submits one existing numeric key, with the original hash and wait timestamp.
+function approvalPanel(ask) {
+  const tr = (ko, en) => language === "ko" ? ko : en;
+  const box = node("div"), bar = node("div"), summary = node("div"), keys = node("div");
+  const status = node("div"), raw = node("pre"), stamp = node("small"), manual = node("details");
+  const review = element("approval-review");
+  box.className = "tab-screen ask-compact";
+  status.setAttribute("role", "status");
+  raw.className = "terminal-output";
+  raw.dir = "ltr";
+  summary.className = "approval-summary";
+  keys.className = "task-ask-actions";
+  bar.className = "approval-head";
+  const title = node("strong", tr("권한 요청", "Permission request"));
+  const source = node("span", "Codex");
+  const originalLabel = tr("터미널 원문", "Original screen");
+  const button = (cls, text, onclick) => {
+    const b = node("button", text);
+    b.className = cls;
+    b.type = "button";
+    b.onclick = onclick;
+    return b;
+  };
+  const refresh = button("screen-refresh", words().showScreen, () => load());
+  const original = button("approval-original", originalLabel, () => toggleRaw(raw.hidden));
+  function toggleRaw(show) {
+    raw.hidden = !show;
+    original.setAttribute("aria-expanded", String(show));
+    original.textContent = show ? tr("원문 접기", "Hide original") : originalLabel;
+  }
+  bar.append(title, source, stamp, original, refresh);
+  manual.append(node("summary", tr("직접 키 선택", "Choose a key manually")));
+  box.append(bar, summary, raw, keys, manual, status);
+  original.hidden = manual.hidden = raw.hidden = true;
+  let view, busy = false;
+  function usable() {
+    return box.isConnected && !busy && view?.waitSince && view?.hash && ask.keys;
+  }
+  function invalidate() {
+    view = null;
+    keys.replaceChildren();
+    manual.open = false;
+    manual.hidden = true;
+    original.hidden = true;
+    summary.replaceChildren();
+    stamp.textContent = "";
+    raw.textContent = "";
+    toggleRaw(false);
+  }
+  function reviewScope() {
+    if (!usable() || !view.approval?.prefix || review.open) return;
+    const before = view;
+    const consent = element("approval-check");
+    const confirm = element("approval-confirm");
+    element("approval-title").textContent = tr("반복 허용 범위 확인", "Review repeat permission");
+    element("approval-warning").textContent = tr(
+      "이번 실행을 허용합니다. 이후 아래 내용으로 시작하는 명령은 Codex가 다시 묻지 않을 수 있습니다. 뒤에 다른 인자가 붙을 수도 있습니다.",
+      "This allows this run. Codex may skip future prompts for commands starting with the text below, including additional arguments.");
+    review.querySelector("pre").textContent = before.approval.prefix;
+    review.querySelector("label span").textContent = tr("이후 명령에도 적용되는 범위를 확인했습니다.", "I reviewed the scope for future commands.");
+    element("approval-cancel").textContent = words().cancel;
+    element("approval-cancel").onclick = () => review.close();
+    consent.checked = false;
+    confirm.textContent = tr("이 범위에 반복 허용", "Allow this prefix");
+    confirm.disabled = true;
+    consent.onchange = () => { confirm.disabled = !consent.checked; };
+    confirm.onclick = () => {
+      if (!review.open || !consent.checked || confirm.disabled) return;
+      confirm.disabled = true;
+      review.close();
+      if (view === before && usable()) press("2");
+    };
+    review.onclose = () => {
+      if (review.open) return;
+      confirm.disabled = true;
+      consent.checked = false;
+      consent.onchange = confirm.onclick = null;
+      review.querySelector("pre").textContent = "";
+    };
+    review.showModal();
+    review.scrollTop = 0;
+  }
+  function show(result) {
+    view = result;
+    refresh.textContent = words().refreshScreen;
+    raw.textContent = view.screen || "";
+    source.textContent = ["Codex", view.terminal].filter(Boolean).join(" · ");
+    if (!view.waitSince || !ask.keys || !view.screen?.trim()) {
+      toggleRaw(true);
+      status.textContent = tr("현재 권한 대기를 확인할 수 없습니다.", "No current permission prompt confirmed.");
+      return;
+    }
+    const minutes = Math.max(0, Math.floor((Date.now() / 1000 - view.waitSince) / 60));
+    stamp.textContent = minutes ? tr(minutes + "분 대기", "Waiting " + minutes + "m") : tr("방금 요청", "Just requested");
+    const details = view.approval;
+    if (!details) {
+      toggleRaw(true);
+      status.textContent = tr("선택지 전체를 확인하지 못했습니다. 터미널 원문을 확인하세요.",
+        "The full prompt could not be recognized. Review the original screen.");
+      // Retain the manual fallback without treating wrapped or partial text as a button label.
+      const choices = new Set();
+      for (const line of view.screen.split("\n")) {
+        const option = SCREEN_OPTION.exec(line);
+        if (option) choices.add(option[1]);
+      }
+      const controls = node("div");
+      controls.className = "task-ask-actions";
+      for (const k of [...choices, "y","n","up","down","enter"]) {
+        controls.append(button("manual-key", ({up:"↑",down:"↓",enter:"Enter"})[k] || k, () => press(k)));
+      }
+      manual.replaceChildren(manual.firstElementChild, controls);
+      manual.hidden = false;
+      return;
+    }
+    original.hidden = false;
+    const reason = node("p", details.reason || tr("다음 명령을 실행할까요?", "Run this command?"));
+    const heading = node("small", tr("실행할 명령", "Command to run"));
+    const command = node("pre", details.command);
+    command.dir = "ltr";
+    summary.append(reason, heading, command);
+    keys.append(button("approval-once", words().allowOnce, () => press("1")),
+      button("approval-deny", words().deny, () => press(details.deny)));
+    if (details.prefix) keys.append(button("approval-scope", words().reviewScope + " ›", reviewScope));
+    // On a small display sticky choices can sit over the tail. Make that overflow explicit.
+    requestAnimationFrame(() => {
+      if (!command.isConnected || command.getBoundingClientRect().bottom <= keys.getBoundingClientRect().top) return;
+      heading.append(button("approval-end", tr("명령 끝 보기 ↓", "End of command ↓"), () => {
+        const pane = box.closest("#reply-requests");
+        if (pane) pane.scrollTop += command.getBoundingClientRect().bottom - keys.getBoundingClientRect().top + 8;
+      }));
+    });
+  }
+  async function load() {
+    if (busy || !box.isConnected) return;
+    busy = refresh.disabled = true;
+    invalidate();
+    status.textContent = words().loading;
+    try {
+      const response = await fetch(ask.screen, {headers:apiHeaders(false), cache:"no-store"});
+      const result = await response.json();
+      if (!response.ok || result.error) {
+        status.textContent = words()[result.error] || words().saveFailed;
+        return;
+      }
+      status.textContent = "";
+      show(result);
+      if (view.waitSince && view.screen?.trim() && box.getClientRects().length && document.hasFocus() && !document.hidden) {
+        markReviewed(ask, view);
+      }
+    } catch {
+      status.textContent = words().offline;
+    } finally { busy = refresh.disabled = false; }
+  }
+  async function press(key) {
+    if (!usable()) return;
+    const {hash, waitSince} = view;
+    busy = refresh.disabled = true;
+    keys.replaceChildren();
+    manual.hidden = true;
+    status.textContent = words().saving;
+    try {
+      const {ok, result} = await postWrite(ask.keys, {hash, key, waitSince}, crypto.randomUUID());
+      if (ok && result.sent) {
+        status.textContent = tr("키 전달됨 · Codex의 처리 결과를 기다립니다.", "Key sent · waiting for Codex.");
+      } else {
+        invalidate();
+        status.textContent = (words()[result.error] || result.result || words().saveFailed) + " " +
+          tr("새로 읽은 후 다시 확인하세요.", "Read the prompt again.");
+      }
+    } catch {
+      invalidate();
+      status.textContent = tr("전달 여부 미확인 · 새로 읽어 확인하세요.", "Delivery unknown. Read the prompt again.");
+    } finally {
+      view = null;
+      busy = refresh.disabled = false;
+      if (box.isConnected) { stopPolling(); poll(); }
+    }
+  }
+  return box;
+}
+
+function markReviewed(ask, view) {
+  if (reviewedScreens.get(ask.screen) === view.waitSince) return;
+  reviewedScreens.set(ask.screen, view.waitSince);
+  if (reviewedScreens.size > 100) reviewedScreens.delete(reviewedScreens.keys().next().value);
+  postWrite(ask.screen.replace(/\/screen$/, "/review"), {since:view.waitSince}, crypto.randomUUID()).catch(() => {
+    if (reviewedScreens.get(ask.screen) === view.waitSince) reviewedScreens.delete(ask.screen);
+  });
+}
+
 function screenPanel(ask) {
   const box = node("div");
   box.className = "tab-screen";
@@ -1522,14 +1841,7 @@ function screenPanel(ask) {
         waitSince = view.waitSince;
         show(view);
         open.textContent = words().refreshScreen;
-        if (ask.kind === "permission" && view.waitSince && reviewedScreens.get(ask.screen) !== view.waitSince && ask.note === "codex" &&
-            !document.hidden && box.isConnected && document.hasFocus()) {
-          reviewedScreens.set(ask.screen, view.waitSince);
-          if (reviewedScreens.size > 100) reviewedScreens.delete(reviewedScreens.keys().next().value);
-          postWrite(ask.screen.replace(/\/screen$/, "/review"), {since: view.waitSince}, crypto.randomUUID()).catch(() => {
-            if (reviewedScreens.get(ask.screen) === view.waitSince) reviewedScreens.delete(ask.screen);
-          });
-        }
+
       }
     } catch {
       status.textContent = words().offline;
@@ -1599,7 +1911,24 @@ async function openEditor(view, row, editingState = false, replyTo = null) {
     const title = editField("title", words().subject, node("input"), data?.title);
     title.maxLength = 240;
     title.required = true;
-    editField("body", words().body, node("textarea"), data?.body).maxLength = 4000;
+    const body = editField("body", words().body, node("textarea"), data?.body);
+    body.maxLength = 4000;
+    if (data?.dispatch) {
+      ui["edit-title"].textContent = language === "ko" ? "문답을 메모로 저장" : "Save Q&A to memo";
+      const note = node("p", language === "ko" ? "저장한 내용은 일반 메모에 표시됩니다. 남길 내용만 골라 편집하세요." :
+        "This excerpt will appear in ordinary memos. Keep only what you want to share.");
+      ui["edit-fields"].prepend(note);
+      const total = node("small");
+      total.setAttribute("role", "status");
+      const check = () => {
+        const n = [...title.value.trim()].length + (body.value.trim() ? 2 + [...body.value.trim()].length : 0);
+        total.textContent = n + " / 4000" + (n > 4000 ? (language === "ko" ? " · 저장할 부분만 남겨 주세요." : " · Shorten the excerpt to save.") : "");
+        ui["save-edit"].disabled = n > 4000 || saving;
+      };
+      title.oninput = body.oninput = check;
+      ui["edit-fields"].append(total);
+      check();
+    }
   } else if (view === "settings") {
     const editable = (states.settings.data?.rows || []).filter(item => item.edit?.value !== undefined);
     context.values = Object.fromEntries(editable.map(item => [item.edit.key, item.edit.value]));
@@ -1690,6 +2019,8 @@ ui["edit-form"].addEventListener("submit", async event => {
       payload.newTags = [...editContext.newTags].map(([name, input]) => ({name, description: input.value.trim()}));
       if (payload.newTags.some(tag => !tag.description)) return editError("tagDefinition");
     }
+  } else if (view === "memos" && data?.dispatch) {
+    payload = {...data.dispatch, title: values.title, body: values.body};
   } else if (view === "memos" && id) {
     if (values.title === data.title && values.body === data.body) return ui.editor.close();
     payload = {title: values.title, body: values.body, version: data.version};
@@ -1718,7 +2049,8 @@ ui["edit-form"].addEventListener("submit", async event => {
   ui["cancel-edit"].disabled = true;
   ui["edit-error"].hidden = true;
   try {
-    const path = `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
+    const savingNote = view === "memos" && data?.dispatch;
+    const path = savingNote ? "/api/dispatcher/memo" : `/api/${view}${id ? "/" + encodeURIComponent(id) : ""}${editingState ? "/state" : ""}`;
     const {ok, result} = await postWrite(path, payload, editContext.requestId);
     if (!ok) {
       return editError(result.error, view === "settings" && result.detail
@@ -1726,7 +2058,11 @@ ui["edit-form"].addEventListener("submit", async event => {
     }
     ui.editor.close();
     status(view === "messages" ? "sent" : "stored");
-    if (active === view) {
+    if (savingNote) {
+      dispatchHistory.saved(data.dispatch, result.id);
+      stopPolling();
+      poll();
+    } else if (active === view) {
       states[active].selected = view === "messages" ? null : result.id;
       if (editingState && states.tasks.status && taskState(payload) !== states.tasks.status) states.tasks.status = "";
       stopPolling();
@@ -2077,9 +2413,16 @@ function closeDetail() {
   focusRow(id);
   if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
 }
+element("session-info").onclick = event => {
+  const b = event.currentTarget;
+  b.setAttribute("aria-expanded", String(b.getAttribute("aria-expanded") !== "true"));
+  ui.detail.scrollTop = 0;
+};
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.keyCode === 229) return;
+  if (element("desk-archive").open || element("approval-review").open) return;
+  if (personal && !ui.editor.open && dispatcher.key(event)) return;
   if (event.target.matches?.(".conversation-row .row-title") && !event.metaKey && !event.ctrlKey && !event.altKey) {
     if (event.key === "m") {
       event.preventDefault();

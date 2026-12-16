@@ -1302,3 +1302,39 @@ def test_mcp_native_board_routine_memo_and_state_ack_without_python(native_dir, 
                               capture_output=True, text=True, check=True, env=env, timeout=5)
     assert json.loads(response.stdout)["result"] == {"content": [{"type": "text", "text": "요청 할 일 없음"}],
                                                      "isError": False}
+
+
+@pytest.mark.parametrize("lang", ["ko", "en"])
+def test_top_dispatch_origin_matches_across_cli_and_mcp(native_dir, tmp_path, lang):
+    """Only the operator's receipt can mark a Top request. Native inbox is not allowed to fall back."""
+    from stoner import top_dispatch, top_message
+
+    ids = []
+
+    def fill(conn):
+        now = time.time()
+        store.insert_session(conn, "desk-example", "codex", None, [], str(tmp_path), os.getpid(), now)
+        ingress.assign(conn, "desk-example", now)
+        payload = {"target": top_dispatch.target(conn), "topic": None, "focus": None, "body": "Please check the UI"}
+        ids.append(top_dispatch.send(conn, payload, now, ("test-request", "digest"))[0])
+        ids.append(top_message.send(conn, "desk-example", "Just a message", now, subject="Top 사용자 직접 요청")[0])
+        mailbox.mark_delivered(conn, ids, "desk-example", "codex-queue", now)
+
+    (tmp_path / "home").mkdir()
+    seed_db(tmp_path / "db.sqlite", fill)
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "inbox", "arguments": {"session": "desk-example"}}}
+    outputs = []
+    env = base_env(tmp_path, STONER_LANG=lang, STONER_PYTHON="/missing-python")
+    for cmd in ([PY, "-m", "stoner.entry", "mcp"], [str(native_dir / "stoner-mcp")]):
+        raw = subprocess.run(
+            cmd, input=json.dumps(req) + "\n", cwd=tmp_path, env=env, timeout=12, check=True, text=True, capture_output=True
+        ).stdout
+        outputs.append(json.loads(raw)["result"]["content"][0]["text"])
+    assert outputs[0] == outputs[1]
+    for cmd in ([PY, "-m", "stoner.entry"], [str(native_dir / "stoner-cli")]):
+        raw = subprocess.run(
+            [*cmd, "inbox", "--session", "desk-example"], cwd=tmp_path, env=env, timeout=12, check=True, text=True, capture_output=True
+        ).stdout
+        outputs.append(raw)
+    for text in outputs:
+        assert f"--reply {ids[0]}" in text and f"--ref '#{ids[0]}'" in text and f"--reply {ids[1]}" not in text

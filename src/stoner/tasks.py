@@ -422,7 +422,13 @@ def on_send(conn: sqlite3.Connection, msg_id: str, *, kind: str, sender: str, to
         from stoner import mailbox
         req = mailbox.verified_channel_request(conn, kind, sender, list(refs))
         if not req:
-            if to_type == "session" and mailbox.verified_terminal_request(conn, kind, sender, list(refs)):
+            from stoner import top_message
+            if (to_type == "session" and mailbox.is_dispatcher(conn, sender)
+                    and not conn.execute("SELECT 1 FROM message_unverified_sender WHERE message_id=?", (msg_id,)).fetchone()
+                    and top_message.referenced_dispatch(conn, sender, refs)):
+                # One request can have several concurrent owners. Each handoff has its own task/lease.
+                add(conn, subject or body, now, owner=to_value, handoff_id=msg_id, title_origin="subject" if subject else "auto")
+            elif to_type == "session" and mailbox.verified_terminal_request(conn, kind, sender, list(refs)):
                 # dispatcher 터미널 입력을 근거로 단 handoff: refs 없이 넘긴 것과 같이 새 줄
                 add(conn, subject or body, now, owner=to_value, handoff_id=msg_id,
                     title_origin="subject" if subject else "auto")

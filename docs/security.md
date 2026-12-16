@@ -82,6 +82,10 @@ Risky commands — delete, push/merge, force, privilege/system, secrets, remote 
 
 The web dashboard (`stoner top`, write mode) can also allow or deny permissions from **Needs you**, through the same path. The web is guarded by loopback, Host and Origin checks and a token, but the token file is readable by agents running as the same user — so an agent could approve its own prompt; this is an accepted trade-off (user decision). For risky commands the web, being this computer's screen, shows the command (secrets masked) and needs you to type "allow". Web permission answers are logged as `web_approval` events. If this causes trouble, a native OS confirmation step will be added. To turn web actions off, use `stoner top --read-only`.
 
+Direct Top requests to the dispatcher and local worker transcripts need an additional browser key. The write server passes it to its first launcher through an anonymous pipe and omits it from the server control file. The browser stores the key for that origin. If the browser fails to open, the full URL is printed in the terminal. Keep the URL and browser profile private. This does not isolate processes running as the same OS user. Chat grants no permission to approve actions or send messages externally.
+
+Q&A search requires the same browser key. Search terms stay out of URLs and the write retry cache. Links in messages and memos identify a conversation. Anyone with access to ordinary memos can read the excerpt you choose to save, so remove sensitive details in the editor first. Saving a memo grants no permissions and does not verify a sender.
+
 In Slack relay mode, permission buttons and typed replies are off by default (`slack_relay_remote`), because a compromised relay could forge them, and your own relayed messages get the guard mark too (`slack_relay_guard`).
 
 ## Approved memos
