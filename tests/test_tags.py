@@ -121,6 +121,23 @@ def test_tags_only_with_handoff(conn):
         mailbox.send(conn, kind="event", sender="d", to_type="session", to_value="s1", body="x", now=1.0, tags=["exp"])
 
 
+def test_default_cli_status_translates_stored_events(conn, monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("STONER_LANG", "en")
+    with conn:
+        conn.execute(
+            "INSERT INTO event_log (ts, work_unit_id, kind, summary, source) VALUES (?, 'APP-1', 'worktree', ?, 'sync')",
+            (time.time(), "worktree 생성 sample"),
+        )
+    result = subprocess.run(
+        [sys.executable, "-m", "stoner.entry", "status"], capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "worktree created sample" in result.stdout
+
+
 def test_status_shows_and_filters_by_tag(conn):
     tags.add(conn, "APP-1", ["exp"])
     out = report.status(conn, time.time(), "/w")

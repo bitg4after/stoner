@@ -54,6 +54,8 @@ def _authorizer(action, table, column, _db, source):
     if action == sqlite3.SQLITE_READ:
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
+        if (table, column) == ("message", "body") and source == top_web_data.TOP_REPLIES_VIEW:
+            return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
@@ -67,13 +69,14 @@ class Dashboard:
         self.conn = None
         self.identity = None
         self.version = None
+        self.processes = None
         self.revision = 0
         self.cache = {}
 
     def close(self):
         if self.conn is not None:
             self.conn.close()
-        self.conn = self.identity = self.version = None
+        self.conn = self.identity = self.version = self.processes = None
         self.cache.clear()
 
     def _connection(self):
@@ -87,6 +90,8 @@ class Dashboard:
             self.close()
             self.conn = store.connect_readonly(timeout=0.2)
             top_web_data.install_prompt_link_projection(self.conn)
+            if self.writable:
+                top_web_data.install_reply_projection(self.conn)
             self.conn.execute("PRAGMA query_only=ON")
             self.conn.set_authorizer(_authorizer)
             self.identity = identity
@@ -104,7 +109,12 @@ class Dashboard:
             if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
                 raise Unavailable("schema")
             # Process discovery can use ps/lsof. Don't hold a WAL snapshot while it runs.
-            processes = agents.live_sessions() if view in ("sessions", "work") else None
+            processes = None
+            if view in ("sessions", "work"):
+                # Unrelated mail, events and receipts invalidate rows, not the process scan.
+                if self.processes is None or time.monotonic() >= self.processes[0]:
+                    self.processes = (time.monotonic() + self.refresh_after, agents.live_sessions())
+                processes = self.processes[1]
             conn.execute("BEGIN")
             try:
                 root = self.root or os.environ.get("STONER_ROOT") or store.get_setting(conn, "root", "") or str(store.default_root())
@@ -112,7 +122,7 @@ class Dashboard:
             finally:
                 conn.rollback()
             self.revision += 1
-            expires = time.monotonic() + self.refresh_after
+            expires = self.processes[0] if processes is not None else time.monotonic() + self.refresh_after
             for name, data in views.items():
                 self.cache[name] = expires, {**data, "revision": str(self.revision)}
             cached = self.cache[view]
@@ -143,6 +153,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/": ("text/html; charset=utf-8", html.replace("@INTERVAL@", str(interval)).replace("@LANG@", lang).encode()),
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
         "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
+        "/conversation.js": ("application/javascript; charset=utf-8", (ASSETS / "conversation.js").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
         "/clean.css": ("text/css; charset=utf-8", (ASSETS / "clean.css").read_bytes()),
@@ -252,10 +263,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if report_publish:
                 result = getattr(server, report_publish).start(payload)
+            elif self.path == "/api/codex" and server.codex:
+                result = server.codex.post(payload)
             elif self.path in CLEAN_POSTS:  # 정리(AI): 미리보기 시작·고른 것 적용 (쓰기 모드만)
                 result = top_clean.web(self.path, payload, server.dashboard.root)
             else:
-                result = top_web_write.save(self.path, payload)
+                result = top_web_write.save(self.path, payload, request_id=request_id)
         except (ValueError, OverflowError, RecursionError):
             self._json(400, {"error": "invalid"})
         except top_web_write.Rejected as exc:
@@ -292,11 +305,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 화면 읽기는 터미널 조회 표(세션 pid 등)를 봄 → 화면용 연결(읽기 표 제한)이 아니라 따로 읽기 전용 연결
             with closing(store.connect_readonly(timeout=0.2)) as conn:
-                if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL",
+                if conn.execute("SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL AND continued_in IS NULL",
                                 (sid,)).fetchone() is None:
                     self._send(404)
                     return
+                wait = conn.execute("SELECT w.since FROM session_wait w JOIN agent_session s USING(session_id) "
+                                    "WHERE w.session_id=? AND w.reason IN ('permission','question') AND w.cleared_at IS NULL "
+                                    "AND s.agent='codex' AND s.continued_in IS NULL", (sid,)).fetchone()
                 result = tabscreen.view(conn, sid)
+                if wait and result.get("screen", "").strip():
+                    result["waitSince"] = wait[0]
         except (sqlite3.Error, OSError):
             self._json(503, {"error": "unavailable"})
         else:
@@ -342,17 +360,30 @@ class Handler(BaseHTTPRequestHandler):
         if screen:
             self._tab_screen(screen[1])
             return
+        history = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/conversation", url.path)
         linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
         reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
         document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
                     or re.fullmatch(rf"/api/report/(receipt)/({top_web_report.RECEIPT_ID})\.html", url.path))
-        if not (linked or reports or clean or document or url.path == "/api/recipients"
+        if not (history or linked or reports or clean or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
+            return
+        if history:
+            if not server.dashboard.writable:
+                self._send(405)
+                return
+            try:
+                conn = server.dashboard._connection()
+                if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+                    raise Unavailable("schema")
+                self._json(200, top_web_data.conversation(conn, history[1], time.time()))
+            except (Unavailable, sqlite3.Error, OSError):
+                self._json(503, {"error": "unavailable"})
             return
         if clean:
             self._json(200, top_clean.web_state())
@@ -400,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400)
             return
         try:
-            snapshot = server.dashboard.get(view, since)
+            snapshot = server.snapshot(view, since)
         except Unavailable as e:
             self._json(503, {"error": str(e)})
         except (sqlite3.Error, OSError):
@@ -418,12 +449,25 @@ class Server(HTTPServer):
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
         self.saved_writes = {}
+        self.codex = None
         self.managed = self.stopping = False
         self.weekly_report = top_web_report.WeeklyReport(store.data_dir() / "reports" / "web-weekly")
         self.receipt_report = top_web_report.ReceiptReport(store.data_dir() / "reports" / "web-receipt")
         super().__init__((LOOPBACK, 0), Handler)
         self.host = f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
+
+    def snapshot(self, view, since):
+        owner = self.codex
+        if not (owner and self.dashboard.writable and view in ("tasks", "sessions", "responses")):
+            return self.dashboard.get(view, since)
+        data = self.dashboard.get(view, "")
+        revision = f"{data['revision']}.{owner.revision}"
+        if revision == since:
+            return None
+        rows = [row for row in data["rows"] if view != "sessions" or row["id"] != owner.thread]
+        return {**data, "revision": revision, "rows": owner.overlay(view, data["lang"]) + rows,
+                "responseCount": data.get("responseCount", 0) + len(owner.pending)}
 
     def get_request(self):
         sock, address = super().get_request()
@@ -444,7 +488,23 @@ def open_browser(url: str) -> bool:
         return False
 
 
-def run(root: str | None, interval: int, *, writable: bool = False) -> None:
+def responses_once(root: str | None, cols: int) -> None:
+    """Agent-safe status. Never open a dashboard, project a command, or pull a terminal screen."""
+    from stoner import top
+    try:
+        with closing(Dashboard(root, 5)) as dashboard:
+            data = dashboard.get("responses", "")
+    except (Unavailable, sqlite3.Error, OSError):
+        raise SystemExit(t("웹 대시보드에 연결할 수 없음")) from None
+    label = "Needs you" if data["lang"] == "en" else "내 응답"
+    print(top.fit(f"{label} · {len(data['rows'])}", cols))
+    for row in data["rows"]:
+        kind, title, name, age = row["cells"]
+        text = " · ".join(dict.fromkeys([kind, name, age, title]))
+        print(top.fit("".join(c if c.isprintable() else " " for c in text), cols))
+
+
+def run(root: str | None, interval: int, *, writable: bool = False, responses: bool = False) -> None:
     from stoner import guard_exception, top_web_daemon
 
     # 쓰기 모드 주소(토큰)는 확인창 키 입력·위험 작업 허용까지 하므로 '이 컴퓨터 앞 사용자' 만 받음: 에이전트 세션 셸에서
@@ -456,6 +516,8 @@ def run(root: str | None, interval: int, *, writable: bool = False) -> None:
         url, options_changed = top_web_daemon.start(root, interval, writable)
     except (OSError, http.client.HTTPException):
         raise SystemExit(t("웹 서버를 열 수 없음")) from None
+    if responses:
+        url = url.replace("/#", "/?view=responses#", 1)
     print(t("웹 열기: {url}", url=url), flush=True)
     print(t("종료: stoner top --web-stop"), flush=True)
     if options_changed:

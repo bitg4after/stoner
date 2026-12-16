@@ -176,7 +176,8 @@ def call(name: str, args: dict) -> str:
                     raise ValueError(t("mcp.reply_denied", id=args["reply_to"]))
                 kind, (to_type, to_value, orig_ticket) = "reply", target
                 ticket = ticket or orig_ticket
-            if routine and not ((to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
+            local_reply = to_type == "top" and to_value and to_value == args.get("reply_to")
+            if routine and not (local_reply or (to_type == "session" and to_value) or (to_type, to_value) == ("role", "dispatcher")):
                 raise ValueError(t("mcp.routine_restricted"))
             # M8 강제: CLI send --require 와 같은 판정·모드 (engine_capabilities.send_plan·refusal·warn_dispatcher)
             required = [] if routine else engine_capabilities.normalize(args.get("require") or [])
@@ -242,7 +243,7 @@ def call(name: str, args: dict) -> str:
                     if plan["enforcement"]["verdict"] == "warn":
                         warning = "\n" + engine_capabilities.warning_line(plan)
                         engine_capabilities.warn_dispatcher(conn, plan, sender)
-                pushed = adapters.push(conn, now)
+                pushed = [] if local_reply else adapters.push(conn, now)
             return (t("mcp.sent", id=msg_id) + "".join(f"\n  {s[:8]}: {res}" for s, res in pushed)
                     + (f"\n{r.notice}" if r.notice else "") + warning + _tag_new_notice(conn, args.get("tag_new")))
         if name == "report":

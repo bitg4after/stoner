@@ -40,6 +40,7 @@ def browser_api(request):
         finally:
             conn.close()
 
+    get.server = server
     try:
         yield get
     finally:
@@ -576,7 +577,7 @@ def test_message_reply_inherits_the_explicit_topic(browser_api, seeded):
 
 @pytest.mark.parametrize("browser_api", [True], indirect=True)
 def test_readonly_database_error_is_specific_in_write_mode(browser_api, monkeypatch):
-    def denied(_path, _payload):
+    def denied(_path, _payload, *, request_id=None):
         with sqlite3.connect(":memory:") as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("CREATE TABLE probe (id INTEGER)")
@@ -1624,7 +1625,8 @@ def test_web_tab_screen_shows_the_tab_and_types_only_into_the_same_screen(browse
     assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind = 'web_screen_key'").fetchone()[0] == 3
     notices = conn.execute("SELECT body FROM message WHERE sender = 'stoner' AND to_value = 'web-sid' "
                            "AND kind = 'event'").fetchall()
-    assert len(notices) == 3 and "web tab screen" in notices[0][0]
+    assert len(notices) == 2 and "web tab screen" in notices[0][0]
+    assert not any("down" in body for body, in notices)  # Navigation is logged but does not wake a session.
     # dispatcher·보호 중인 세션 탭에는 넣지 않음
     with conn:
         conn.execute("INSERT INTO session_guard (session_id, peer, since) VALUES ('web-sid', 'someone', ?)", (time.time(),))
@@ -1692,3 +1694,387 @@ def test_write_mode_web_refuses_agent_sessions(monkeypatch):
     monkeypatch.delenv("CLAUDECODE")
     top_web.run(None, 5, writable=True)
     assert started == [False, True]
+
+
+def _send_top(api, data, **headers):
+    status, _, raw = api("/api/messages", method="POST", same_origin=True,
+                         payload={"subject": "", "body": "확인해 줘", **data}, **headers)
+    return status, json.loads(raw)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_top_replies_wake_only_target_after_commit_and_retry_once(browser_api, seeded, monkeypatch):
+    from stoner import adapters
+
+    conn, task_id = seeded
+    calls = []
+
+    def after_commit(sid):
+        with closing(store.connect_readonly(timeout=0.5)) as reader:
+            calls.append((sid, reader.execute("SELECT priority FROM message WHERE sender='user'").fetchall()))
+
+    monkeypatch.setattr(adapters, "deliver_later", after_commit)
+    row = _rows(browser_api)[0]
+    assert row["binding"] == {"task": task_id, "epoch": None}
+    draft = {**row["message"], "binding": row["binding"]}
+    req = {"X-Stoner-Request": "12345678-1234-4321-8273-123456789abc"}
+    status, result = _send_top(browser_api, draft, **req)
+    assert status == 200 and calls == [("web-sid", [("wake",)])]
+    assert _send_top(browser_api, draft, **req) == (status, result)
+    assert _send_top(browser_api, {**draft, "body": "다른 답장"}, **req)[0] == 409
+    assert _send_top(browser_api, {**draft, "mode": "note"})[0] == 200
+    assert len(calls) == 1 and conn.execute("SELECT COUNT(*) FROM message WHERE sender='user' AND priority='normal'").fetchone()[0] == 1
+    assert _send_top(browser_api, {**draft, "mode": "allow"})[0] == 400
+    with conn:
+        conn.execute("UPDATE task SET owner=NULL WHERE id=?", (task_id,))
+    assert _send_top(browser_api, draft)[0] == 409
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_top_stale_epoch_question_or_session_keeps_mail_unsent(browser_api, seeded, monkeypatch):
+    from stoner import assignment
+
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="disp", to_type="session", to_value="web-sid", body="PRIVATE", now=now-30)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (hid, tid))
+        assignment.sync(conn, tid, now-20, handoff_id=hid)
+        question = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                                body="PRIVATE?", reply_to=hid, now=now-10)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=question)
+    row = _rows(browser_api)[0]
+    assert row["binding"] == {"task": tid, "epoch": 1, "question": question}
+    draft = {**row["message"], "binding": row["binding"]}
+    assert _send_top(browser_api, draft)[0] == 200
+    assert conn.execute("SELECT reply_to, refs FROM message WHERE sender='user'").fetchone() == (hid, json.dumps(["#"+question]))
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='web-sid'", (now,))
+    assert _send_top(browser_api, draft)[0] == 409
+    draft["binding"] = _rows(browser_api)[0]["binding"]
+    with conn:
+        conn.execute("UPDATE assignment SET epoch=2 WHERE task_id=?", (tid,))
+    assert _send_top(browser_api, draft)[0] == 409
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in='other' WHERE session_id='web-sid'")
+    assert _send_top(browser_api, {"to": "web-sid"})[0] == 404
+    assert conn.execute("SELECT COUNT(*) FROM message WHERE sender='user'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_top_quote_reply_only_to_an_internal_participant(browser_api, seeded):
+    conn, _ = seeded
+    with conn:
+        mid = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                           subject="Review", body="PRIVATE", now=time.time(), reply_to="first")
+        _claude_session(conn, "unrelated", time.time())
+    messages = {row["id"]: row for row in _rows(browser_api, "messages")}
+    assert "message" not in messages["msg"]  # original came from an external channel
+    assert messages[mid]["message"] == {"to": "web-sid", "quote": mid}
+    assert _send_top(browser_api, {"to": "unrelated", "quote": mid})[0] == 404
+    assert _send_top(browser_api, {"to": "web-sid", "quote": "msg"})[0] == 404
+    assert _send_top(browser_api, messages[mid]["message"])[0] == 200
+    assert conn.execute("SELECT to_type,to_value,reply_to FROM message WHERE sender='user'").fetchone() == ("session", "web-sid", mid)
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_response_list_and_session_share_unique_open_requests(browser_api, seeded, monkeypatch):
+    conn, tid = seeded
+    now = time.time()
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    with conn:
+        _open_wait(conn, "web-sid", now - 30)
+        other = tasks.add(conn, "Same screen", now, owner="web-sid")
+    session = _rows(browser_api, "sessions")[0]
+    writable = "message" in _rows(browser_api)[0]
+    assert session["ask"]["note"] == "codex"
+    if writable:
+        assert session["ask"]["screen"] == "/api/sessions/web-sid/screen"
+        assert session["message"] == {"to": "web-sid"} and "binding" not in session
+    else:
+        assert not {"message", "binding"} & session.keys() and "screen" not in session["ask"]
+    pending = _rows(browser_api, "responses")
+    assert len(pending) == 1 and pending[0]["ask"]["note"] == "codex"
+    assert {link[1] for link in pending[0]["links"] if link[0] == "tasks"} == {str(tid), str(other)}
+    with conn:
+        for token, state, ago in (("token-A", "sent", 40), ("token-B", "forwarded", 50),
+                                  ("token-C", "reissued", 100), ("token-D", "sent", 7500), ("token-E", "done", 20)):
+            conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at) "
+                         "VALUES(?,'web-sid','permission','Bash',?,?,?)", (token, "step " + token[-1], state, now - ago))
+    pending = _rows(browser_api, "responses")
+    assert {r["ask"]["summary"] for r in pending} == {"step A", "step B"}
+    assert len({r["id"] for r in pending}) == 2
+    if writable:
+        assert {r["ask"]["token"] for r in pending} == {"token-A", "token-B"}
+        assert all(r["ask"]["path"] == "/api/sessions/web-sid/answer" for r in pending)
+    else:
+        assert "token-" not in json.dumps(pending)
+        assert all("screen" not in r["ask"] and "keys" not in r["ask"] for r in pending)
+    with conn:
+        conn.execute("UPDATE remote_ask SET state='done'")
+        conn.execute("UPDATE session_wait SET cleared_at=?", (now,))
+    assert _rows(browser_api, "responses") == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_session_includes_old_wait_and_does_not_rescan_on_each_write(browser_api, seeded, monkeypatch):
+    conn, tid = seeded
+    now = time.time()
+    alive = {"web-sid": os.getpid(), **{f"newer-{i}": os.getpid() for i in range(34)}}
+    calls = []
+    monkeypatch.setattr(agents, "live_sessions", lambda: calls.append(1) or agents.LiveSessions(alive, {"codex"}))
+    with conn:
+        for i in range(34):
+            conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at,title) VALUES(?,'codex',?,?,?,?)",
+                         (f"newer-{i}", os.getpid(), now, now + i, f"Test {i}"))
+        _open_wait(conn, "web-sid", now - 400)
+    rows = _rows(browser_api, "sessions")
+    assert len(rows) == len(alive)
+    row = next(row for row in rows if row["id"] == "web-sid")
+    assert row["ask"]["note"] == "codex" and row["binding"] == {"task": tid, "epoch": None}
+    assert row["message"] == _rows(browser_api)[0]["message"]
+    with conn:
+        conn.execute("UPDATE task SET title='Changed title' WHERE id=?", (tid,))
+    assert any("Changed title" in row["cells"][3] for row in _rows(browser_api, "sessions"))
+    assert calls == [1]
+    with conn:
+        conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id='web-sid'", (now,))
+    linked = json.loads(browser_api("/api/linked/sessions/web-sid")[2])
+    assert "ask" not in linked and "to" not in linked.get("message", {})
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_top_receipt_survives_cache_eviction_and_shows_real_delivery(browser_api, seeded, _no_detached_deliver):
+    from stoner import top_web_write
+
+    conn, _ = seeded
+    draft = {"to": "web-sid", "subject": "", "body": "PRIVATE_LOCAL"}
+    rid = "bef563d7-6ce1-4c38-88ed-496721347aed"
+    status, saved = _send_top(browser_api, draft, **{"X-Stoner-Request": rid})
+    assert status == 200 and top_web_write.save("/api/messages", draft, request_id=rid) == saved
+    assert _no_detached_deliver == ["web-sid"]
+    assert len(conn.execute("SELECT 1 FROM message WHERE body='PRIVATE_LOCAL'").fetchall()) == 1
+    path = "/api/sessions/web-sid/conversation"
+    def latest():
+        status, _, raw = browser_api(path)
+        assert status == 200 and b"PRIVATE" not in raw
+        return json.loads(raw)["rows"][-1]
+    assert latest()["stage"] == "pending"
+    with conn:
+        mailbox.mark_delivered(conn, [saved["id"]], "web-sid", "codex-queue", time.time())
+    assert latest()["stage"] == "delivered"
+    with conn:
+        conn.execute("UPDATE delivery SET acked_at=? WHERE message_id=?", (time.time(), saved["id"]))
+    assert latest()["stage"] == "acknowledged"
+    assert browser_api(path, token=False)[0] == 401
+
+
+def test_readonly_web_has_no_conversation_route(browser_api, seeded):
+    assert browser_api("/api/sessions/web-sid/conversation")[0] == 405
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_review_shown_codex_wait_never_grants_or_resets_it(browser_api, seeded, monkeypatch):
+    from stoner import tabscreen
+    conn, _ = seeded
+    since = time.time() - 4
+    with conn:
+        _open_wait(conn, "web-sid", since)
+    monkeypatch.setattr(tabscreen, "view", lambda *args: {"screen": "confirm", "hash": "a"*64, "terminal": "cmux"})
+    path = "/api/sessions/web-sid"
+    writable = "message" in _rows(browser_api)[0]
+    def mark(ts):
+        return browser_api(path + "/review", method="POST", same_origin=True, payload={"since": ts})[0]
+    if not writable:
+        assert mark(since) == 405
+        return
+    result = json.loads(browser_api(path + "/screen")[2])
+    assert result["waitSince"] == since
+    assert mark(since - 1) == 409
+    assert mark(since) == 200
+    assert conn.execute("SELECT COUNT(*) FROM event_log WHERE kind='top_review'").fetchone() == (1,)
+    assert conn.execute("SELECT cleared_at FROM session_wait WHERE session_id='web-sid'").fetchone() == (None,)
+    assert conn.execute("SELECT COUNT(*) FROM remote_ask").fetchone() == (0,)
+
+
+def test_web_queued_delivery_does_not_wake_other_sessions(seeded, monkeypatch):
+    from stoner import adapters
+    conn, _ = seeded
+    with conn:
+        conn.execute("INSERT INTO agent_session(session_id,agent,pid,started_at,last_seen_at) VALUES('another','codex',?,1,1)", (os.getpid(),))
+    def routes(conn, rows, *args):
+        return [row[0] for row in rows]
+    monkeypatch.setattr(adapters, "_push_routes", routes)
+    assert adapters.push(conn, time.time(), session="web-sid") == ["web-sid"]
+    assert sorted(adapters.push(conn, time.time())) == ["another", "web-sid"]
+
+
+@pytest.mark.parametrize("browser_api", [True, False], indirect=True)
+def test_temporary_codex_projection_uses_only_writable_owned_connection(browser_api, seeded):
+    from stoner.top_codex import Thread
+    from uuid import uuid4
+    web = browser_api.server
+    frames = []
+    payload = {"to": "fixture", "turn": None, "generation": 0, "body": "test request", "mode": "start"}
+
+    def post(**kwargs):
+        return browser_api("/api/codex", method="POST", payload=payload, **kwargs)[0]
+
+    assert post(same_origin=True) in (404, 405)
+    web.codex = Thread("/r", frames.append)
+    web.codex.thread = "fixture"
+    snapshot = json.loads(browser_api("/api/tasks")[2])
+    assert post() == 403
+    assert post(same_origin=True, token=False) == 401
+    if not web.dashboard.writable:
+        assert post(same_origin=True) == 405
+        assert not any(r.get("managed") for r in snapshot["rows"])
+        return
+    assert snapshot["rows"][0]["message"] == web.codex.target()
+    assert browser_api("/api/tasks?since=" + snapshot["revision"])[0] == 204
+    request_id = {"X-Stoner-Request": str(uuid4())}
+    assert post(same_origin=True, **request_id) == post(same_origin=True, **request_id) == 200
+    assert post(same_origin=True) == 409
+    assert len(frames) == 1 and frames[0]["method"] == "turn/start"
+    updated = json.loads(browser_api("/api/tasks?since=" + snapshot["revision"])[2])
+    assert updated["rows"][0]["managed"]["busy"]
+    web.codex.read({"id":frames[0]["id"], "result":{"turn":{"id":"a"}}})
+    latest = json.loads(browser_api("/api/tasks?since=" + updated["revision"])[2])
+    assert latest["rows"][0]["message"]["turn"] == "a"
+    assert all(not r.get("managed") for r in web.dashboard.cache["tasks"][1]["rows"])
+
+
+def test_codex_dashboard_cli_is_explicit(monkeypatch):
+    from stoner import top_codex
+    calls = []
+    monkeypatch.setattr(top_codex, "run", lambda root, interval: calls.append((root, interval)))
+    for flag in ["--read-only", "--once", "--keys", "--web", "--web-stop", "--tui"]:
+        monkeypatch.setattr(sys, "argv", ["stoner", "top", "--codex", flag])
+        with pytest.raises(SystemExit) as err:
+            cli.main()
+        assert err.value.code == 2
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--codex", "--root", "/r", "-n", "1"])
+    cli.main()
+    assert calls == [("/r", 1)]
+
+
+def test_responses_once_in_agent_is_metadata_only(monkeypatch, seeded, capsys):
+    conn, _ = seeded
+    with conn:
+        conn.execute("UPDATE agent_session SET title='Live agent' WHERE session_id='web-sid'")
+        _open_wait(conn, "web-sid", time.time() - 12)
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,mode) "
+                     "VALUES('PRIVATE_TOKEN','web-sid','permission','Bash','PRIVATE_COMMAND','sent',?,'away')", (time.time(),))
+    monkeypatch.setenv("CODEX_THREAD_ID", "web-sid")
+    monkeypatch.setattr(top_web, "open_browser", lambda url: pytest.fail("browser opened"))
+    monkeypatch.setattr(store, "connect", lambda: pytest.fail("attempted write"))
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--responses", "--once", "--cols", "55"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "Live agent" in out and "PRIVATE" not in out and all(top.width(line) <= 55 for line in out.splitlines())
+    assert not conn.execute("SELECT 1 FROM event_log WHERE kind='top_review'").fetchall()
+
+
+def test_responses_web_reuses_dashboard_with_initial_view(monkeypatch):
+    from stoner import top_web_daemon
+    opened = []
+    monkeypatch.setattr(top_web_daemon, "start", lambda root, interval, writable: ("http://127.0.0.1:1234/#test", False))
+    monkeypatch.setattr(top_web, "open_browser", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(sys, "argv", ["stoner", "top", "--responses", "--read-only"])
+    cli.main()
+    assert opened == ["http://127.0.0.1:1234/?view=responses#test"]
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_stale_codex_wait_rejects_keys_even_on_an_identical_screen(browser_api, seeded, monkeypatch):
+    from stoner import tabscreen
+    conn, _ = seeded
+    now = time.time()
+    with conn:
+        _open_wait(conn, "web-sid", now)
+    monkeypatch.setattr(tabscreen, "press", lambda *a: pytest.fail("stale wait reached the terminal"))
+    path = "/api/sessions/web-sid/keys"
+    data = {"hash":"a"*64, "key":"y", "waitSince":now-1}
+    assert browser_api(path, method="POST", same_origin=True, payload=data)[0] == 409
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=? WHERE session_id='web-sid'", (now+1,))
+    assert browser_api(path, method="POST", same_origin=True, payload={**data,"waitSince":now})[0] == 409
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_local_top_round_trip_never_relays_and_keeps_other_bodies_private(browser_api, seeded, monkeypatch):
+    from stoner import adapters, mcp_server
+
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        _claude_session(conn, "disp", now)
+        conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES('dispatcher','disp',?)", (now,))
+        handoff = mailbox.send(conn, kind="handoff", to_type="session", to_value="web-sid", sender="stranger",
+                               body="PRIVATE_TASK", now=now - 1)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (handoff, tid))
+        ordinary = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value="web-sid",
+                                body="PRIVATE_EVENT", now=now)
+        mailbox.mark_delivered(conn, [ordinary], "web-sid", "hook-inject", now)
+    row = _rows(browser_api)[0]
+    draft = {**row["message"], "binding": row["binding"]}
+    status, result = _send_top(browser_api, {**draft, "body": "PRIVATE_DRAFT"})
+    mid = result["id"]
+    assert status == 200
+    assert not mailbox.reply_target(conn, ordinary, "web-sid")
+    assert not mailbox.reply_target(conn, mid, "web-sid")  # never delivered
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "web-sid", "hook-inject", now)
+    assert not mailbox.reply_target(conn, mid, "disp")
+    assert mailbox.reply_target(conn, mid, "web-sid") == ("top", mid, None)
+    monkeypatch.setattr(adapters, "push", lambda *_: pytest.fail("a local reply cannot wake another session"))
+    args = {"session": "web-sid", "operation": "send", "arguments": {
+        "reply_to": mid, "body": "정렬을 바꿨습니다.\ntoken=abc_credential_that_must_be_masked",
+    }}
+    mcp_server.call("routine", args)
+    reply, = conn.execute("SELECT id FROM message WHERE to_type='top' AND to_value=? AND reply_to=? AND sender='web-sid'",
+                          (mid, mid)).fetchone()
+    assert not conn.execute("SELECT 1 FROM outbound WHERE message_id=?", (reply,)).fetchone()
+    assert not mailbox.pending_for(conn, "disp", time.time())
+    path = "/api/sessions/web-sid/conversation"
+    status, _, raw = browser_api(path)
+    assert status == 200 and b"PRIVATE" not in raw and b"abc_credential" not in raw
+    rows = {r["id"]: r for r in json.loads(raw)["rows"]}
+    assert rows[mid]["stage"] == "answered"
+    assert rows[reply]["canQuote"] and rows[reply]["root"] == handoff
+    assert rows[reply]["text"].startswith("정렬을 바꿨습니다.") and rows[reply]["unverified"]
+    assert not any(r.get("text") for r in rows.values() if r["id"] != reply)
+    assert not any(r.get("text") for r in json.loads(browser_api("/api/sessions/disp/conversation")[2])["rows"])
+    assert "정렬을" not in json.dumps(_rows(browser_api, "messages"), ensure_ascii=False)
+    assert _send_top(browser_api, {**draft, "quote": reply})[0] == 200
+    assert _send_top(browser_api, {"to": "disp", "quote": reply})[0] == 404
+    with pytest.raises(ValueError):
+        mcp_server.call("routine", {**args, "session": "disp"})
+    for op in ("send", "routine"):
+        with pytest.raises(ValueError):
+            payload = {"to": f"top:{mid}", "body": "blocked"}
+            mcp_server.call(op, {**args, "arguments": payload} if op == "routine" else {**payload, "session": "web-sid"})
+    assert not conn.execute("SELECT 1 FROM message WHERE body='blocked'").fetchone()
+    with conn:
+        conn.execute("UPDATE agent_session SET continued_in='elsewhere' WHERE session_id='web-sid'")
+    assert not mailbox.reply_target(conn, mid, "web-sid")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_session_question_finds_the_task_beyond_recent_links(browser_api, seeded, monkeypatch):
+    conn, tid = seeded
+    now = time.time()
+    monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
+    with conn:
+        hid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="web-sid", body="original", now=now-40)
+        conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (hid, tid))
+        question = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="d",
+                                body="PRIVATE?", reply_to=hid, now=now-30)
+        for i in range(7):
+            tasks.add(conn, f"Newer {i}", now+i+5, owner="web-sid")
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=question)
+    for view in ("responses", "sessions"):
+        row = _rows(browser_api, view)[0]
+        assert row["binding"]["question"] == question and row["binding"]["task"] == tid
+        assert row["message"]["replyTo"] == hid

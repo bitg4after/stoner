@@ -10,6 +10,32 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
 
+## [0.2.12] - 2026-12-16
+
+### Changed
+
+- The Homebrew install now runs common `stoner` commands natively: `bin/stoner` links to the Rust `stoner-cli`. On an install-size database `ack` and `inbox` take about 5–11 ms instead of 125–145 ms. Ordinary `memo` and `send` and a simple `status --board` are native too when nothing in them needs Python (about 3.5 ms in the benchmark fixture). Workers' `stoner ack <id> --state …` without `--session` is native too. Every other command and option runs the same Python code as before through pip's console script, so output and exit status do not change. If the Rust build fails, `stoner` stays the Python script. Takes effect after `brew upgrade`.
+- `stoner status` no longer runs `ps` and tokenizes every process line to find stoner processes still on old code. The Rust `stoner-procs stoner` reads only the user's processes that mention stoner, cutting that line from about 280 ms to about 20 ms (full `status` p50 about 306 ms → 166 ms). Without the binary, the `ps` path now skips lines without `stoner` before tokenizing.
+
+## [0.2.11] - 2026-12-16
+
+### Added
+
+- Reply directly from tasks, sessions and messages in Top. Track drafts and receipts, or press `m` to write in the TUI. `stoner top --responses` opens pending questions and permissions. Add `--once` for a text summary.
+- The recipient of a Top message can reply locally with `--reply` or MCP `reply_to`. Top shows the answer in the same conversation without forwarding it to a dispatcher or external channel.
+- `stoner top --codex` opens a temporary Codex conversation with steering, one queued request, question replies and bounded repeat approval for selected read-only checks.
+- `stoner send --to new --bypass` skips permission prompts for one worker in an approved folder. Set `worker_permission_mode=explicit` to require the flag for every launch.
+
+### Changed
+
+- Selecting a Codex prompt loads a masked view of the associated terminal. Reviewing the same permission prompt defers its dispatcher reminder once for 45 seconds. Arrow navigation stays in the audit log without waking a session.
+- Web and TUI replies share target checks and wake only the intended session. Web retries reuse a receipt. The sessions view removes the 30-row limit and reuses process scans.
+- Stoner-launched Claude workers no longer start Python on every tool call for the permission-answer hook. The new Rust `stoner-decide` ends the calls that cannot get a decision (bypass or auto mode, tools it never waits on, no listener) in about 2 ms instead of about 110 ms, and hands the rest to `stoner hook-decide` with `exec`. Run `stoner setup` after updating to re-register the hook ([benchmark](docs/rust-runtime-benchmark.md#final-pass-every-entry-point-that-still-starts-python))
+
+### Fixed
+
+- `stoner update` starts a stopped, registered Homebrew listener before running `doctor --compact`. Git checkout upgrades also show the diagnostic summary.
+
 ## [0.2.10] - 2026-12-15
 
 ### Changed

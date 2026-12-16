@@ -36,6 +36,13 @@ handoff 상태: `submitted → accepted → working → completed | failed | dec
 - 같은 메시지는 세션마다 한 번만 전달 (`delivery` 테이블)
 - 수신자가 없으면 만료 전까지 대기 → 나중에 조건에 맞는 세션이 생기면 전달
 
+### Top으로 돌아오는 로컬 회신
+
+- 사람이 웹이나 TUI의 Top에서 보낸 글은 `sender=user`인 세션 대상 `event`다. 우편함에 보낸 글과 함께 `event_log`에 전송 기록을 쓴다. 이 기록에는 원문을 넣지 않는다. 다른 `user` 메시지에는 회신 주소를 만들지 않는다.
+- 수신 세션은 전달받은 글의 ID로 `stoner send --reply <id> "내용"` 또는 MCP `send`·`routine`의 `reply_to`를 사용한다. 양쪽에 이 기능이 있는 버전이 필요하다. 발송 당시 Top 기록, 원 수신 세션 ID, 전달 기록, 세션 종료와 만료 여부, 보호 표시를 검사한다. 연결된 작업은 기존 배정 검사를 거친다.
+- 회신은 내부 전용 `kind=reply`, `to_type=top`, `to_value=reply_to=<받은 글 ID>` 한 건이다. `--to top:…`으로 새 메시지를 만들 수 없다. 외부 발송, 다른 세션의 우편함, dispatcher 중계나 깨우기를 요청하지 않는다. 이 로컬 회신에는 별도 전달 ACK가 없다.
+- 쓰기 모드의 해당 대화만 Top에 보낸 회신 본문을 비밀값 필터에 통과시켜 표시한다. 일반 메시지와 채널 원문은 기존 제한을 유지한다. 세션 ID와 호출 프로세스 검증은 구별한다. 발신 프로세스가 확인되지 않은 글은 화면에 표시하며 권한이나 배정 근거로 쓰지 않는다.
+
 ## 어댑터
 
 깨울 메시지 = `priority: wake` 이거나 `kind` 가 `handoff`·`reply`. 일반 `event` 는 다음 활동 때 `hook-inject` 로 전달.

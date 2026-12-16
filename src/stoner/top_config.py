@@ -113,7 +113,7 @@ t = i18n.translator({
 
 # 일반 설정(승인·비밀값이 아닌 config 키)도 화면에서 고침: 쓰기 모드 웹은 터미널을 잡은 사용자와 같음 (#027bc299).
 # 따로 값 검사가 있는 키(엔진·모델 고르기·업데이트 채널)는 터미널에서만. 승인이 필요한 키·비밀값·셸 명령은 그대로 읽기만
-_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "update_channel")
+_TERMINAL_ONLY = ("worker_engine", "worker_light_engine", "worker_model", "worker_light_model", "worker_permission_mode", "update_channel")
 
 
 def _plain(key: str) -> bool:

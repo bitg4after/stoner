@@ -123,8 +123,16 @@ def _no_detached_deliver(monkeypatch):
     """Codex Stop hook 이 띄우는 `stoner deliver`(adapters.deliver_later)를 테스트에서는 실제로 띄우지 않고 기록만."""
     from stoner import adapters
     calls = []
-    monkeypatch.setattr(adapters, "deliver_later", lambda: calls.append(True), raising=False)
+    monkeypatch.setattr(adapters, "deliver_later", lambda session=None: calls.append(session or True), raising=False)
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _no_native_procs(monkeypatch):
+    """설치된 Rust stoner-procs 가 있어도 가짜 ps·lsof 출력을 쓰는 테스트가 실제 프로세스를 읽지 않게.
+    stoner-procs 경로는 tests/test_native_procs.py 가 직접 되살려 봄."""
+    from stoner import agents
+    monkeypatch.setattr(agents, "_native_procs", lambda *args: None)
 
 
 @pytest.fixture(autouse=True)

@@ -17,6 +17,7 @@ _EN = {
     "활성": "active",
     "종료": "ended",
     "세션": "session",
+    "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
     "기록 없음 → stoner sync 먼저 실행": "no records → run stoner sync first",
     "{ticket} 기록 없음": "no records for {ticket}",
     "[티켓 없는 작업] {n}건 → ticket-create 스킬로 티켓화 후 브랜치/worktree 이름에 키 반영":
@@ -148,6 +149,12 @@ def _render_unit(conn, unit, unit_wts, unit_prs, unit_sessions, now, root, event
 
 def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None = None,
            show_all: bool = False, recent_days: int = 7, untracked_only: bool = False, tag: str | None = None) -> str:
+    # Resolve the language once, including the Homebrew DB path lookup.
+    with i18n.using_language(i18n.lang()):
+        return _status(conn, now, root, ticket, show_all, recent_days, untracked_only, tag)
+
+
+def _status(conn, now, root, ticket, show_all, recent_days, untracked_only, tag) -> str:
     units, wts, prs, sessions = _load(conn)
     if not units:
         from stoner import updates
@@ -198,7 +205,7 @@ def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None =
     out.append("")
     if not tag:  # 목표 n/m + 목표 없는 태그의 최근 7일 작업량
         from stoner import goals
-        if lines := goals.block(conn, now):
+        if lines := goals.block(conn, now, unit_tags=unit_tags):
             out += lines + [""]
 
     def last_of(u):
@@ -248,6 +255,43 @@ def status(conn: sqlite3.Connection, now: float, root: str, ticket: str | None =
         out += ["", t("[메모] 열린 것 {n}개 → stoner memo 로 전체 보기", n=len(memo.find(conn, limit=1000)))]
         out += [f"  {memo.line(m, now, root)}" for m in memos]
     return "\n".join(out)
+
+
+def cli_status(*, root: str | None = None, ticket: str | None = None, untracked: bool = False,
+               json_output: bool = False, tag: str | None = None, board: bool = False, show_all: bool = False) -> None:
+    import sys
+    from pathlib import Path
+
+    from stoner import memo, tasks, updates
+
+    root = root or store.work_root()
+    conn = store.connect()
+    try:
+        if sys.stdout.isatty():
+            from stoner import changelog
+            if note := changelog.whats_new(conn):
+                print(note + "\n", file=sys.stderr)
+        now = time.time()
+        plain = not (ticket or untracked)
+        if json_output:
+            if not plain:
+                raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)"))
+            print(tasks.as_json(conn, now, tag))
+            return
+        if plain:
+            print(tasks.render(conn, now, tag))
+            if not tag and (waits := memo.waiting_section(conn, now)):
+                print("\n" + waits)
+            if board:
+                return
+            print()
+        print(status(conn, now, str(Path(root).expanduser()), ticket, show_all, untracked_only=untracked, tag=tag))
+        from stoner import stale
+        if line := stale.status_line():
+            print(f"\n⚠ {line}")
+        updates.check_in_background(conn, now)
+    finally:
+        conn.close()
 
 
 def log(conn: sqlite3.Connection, limit: int, ticket: str | None = None) -> str:

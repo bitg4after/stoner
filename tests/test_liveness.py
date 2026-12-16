@@ -45,6 +45,9 @@ def fake_commands(monkeypatch, ps_start="", ps_comm="", lsof=""):
         raise AssertionError(args)
     monkeypatch.setattr(agents, "run", run)
     monkeypatch.setattr(store, "_alive", lambda pid: pid in (100, 200, 300))
+    # ps·lsof 폴백 경로를 봄 (sysctl·Rust stoner-procs 경로는 tests/test_native_procs.py)
+    monkeypatch.setattr(agents, "_sysctl_starts", lambda pids: None)
+    monkeypatch.setattr(agents, "_native_codex_files", lambda sessions: None)
     return calls
 
 

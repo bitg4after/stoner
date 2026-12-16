@@ -10,6 +10,32 @@
 
 - `stoner top --web`: 세션 상세의 '권한 확인 기다림' 카드에서 탭 화면 미리보기와 위 안내 문구가 카드 오른쪽 밖으로 길게 넘치지 않고, 긴 줄은 카드 안에서 다음 줄로 감깁니다.
 
+## [0.2.12] - 2026-12-16
+
+### 변경
+
+- Homebrew 설치에서 자주 쓰는 `stoner` 명령이 native 로 돎: `bin/stoner` 가 Rust `stoner-cli` 를 가리킴. 설치 규모 DB 에서 `ack`·`inbox` 가 125~145ms → 약 5~11ms. 일반 `memo`·`send`·단순 `status --board` 도 Python 이 필요한 내용이 없으면 native (벤치 fixture 약 3.5ms). 워커가 `--session` 없이 쓰는 `stoner ack <id> --state …` 도 native. 나머지 명령·옵션은 pip 콘솔 스크립트로 전과 같은 Python 코드가 돌아 출력·종료 코드가 같음. Rust 빌드가 실패하면 `stoner` 는 Python 스크립트 그대로. `brew upgrade` 후 적용.
+- `stoner status` 가 옛 코드로 떠 있는 stoner 프로세스를 찾으려고 `ps` 를 띄우고 모든 줄을 나누던 것을 Rust `stoner-procs stoner` 로 바꿈. 자기 사용자 프로세스 중 stoner 가 든 것만 읽어 그 한 줄이 약 280ms → 20ms (status 전체 p50 약 306ms → 166ms). 바이너리가 없으면 `ps` 경로가 stoner 글자가 없는 줄을 나누기 전에 거름.
+
+## [0.2.11] - 2026-12-16
+
+### 추가
+
+- Top의 할 일·세션·메시지에서 바로 답장하고 초안과 수신 상태를 확인할 수 있습니다. TUI에서는 `m`으로 작성합니다. `stoner top --responses`는 답할 질문과 권한 요청으로 바로 열리며 `--once`를 붙이면 목록만 출력합니다.
+- Top이 보낸 글을 받은 세션에서 `--reply` 또는 MCP `reply_to`로 답하면 원래 대화에 회신이 표시됩니다. 이 회신은 외부 채널이나 dispatcher로 중계하지 않습니다.
+- `stoner top --codex`로 새 임시 Codex 대화 하나를 엽니다. 작업 중 보완·다음 턴 예약·질문 응답과 일부 조회의 횟수·시간 제한 승인을 지원합니다.
+- `stoner send --to new --bypass`로 승인된 폴더에서 워커 한 세션의 권한 확인을 생략할 수 있습니다. `worker_permission_mode=explicit`를 설정하면 기동할 때마다 플래그를 지정합니다.
+
+### 변경
+
+- 웹에서 기존 Codex 확인창을 선택하면 연결된 탭 화면을 가려서 보여 줍니다. 같은 대기를 보고 있는 동안 dispatcher 알림을 한 번만 45초 유예합니다. 방향키 이동 기록은 다른 세션을 깨우지 않습니다.
+- 웹과 TUI가 같은 전송 검사를 사용합니다. 대상 변경과 웹 재시도에 따른 중복 전송을 막고, 응답 대상만 깨웁니다. 세션 목록의 30개 제한을 없애고 프로세스 조회 결과를 재사용합니다.
+- stoner 가 띄운 Claude 작업 세션이 도구를 쓸 때마다 권한 답 hook 때문에 Python 을 띄우던 것을 줄임. 새 Rust `stoner-decide` 가 결정이 나올 수 없는 호출(bypass·auto 모드, 기다리지 않는 도구, listen 없음)을 약 110 ms → 2 ms 로 끝내고, 나머지는 `exec` 로 `stoner hook-decide` 에 넘김. 업데이트 뒤 `stoner setup` 으로 hook 을 다시 등록 ([측정](docs/rust-runtime-benchmark.md#final-pass-every-entry-point-that-still-starts-python))
+
+### 수정
+
+- `stoner update`가 등록돼 있지만 내려간 Homebrew 리스너를 `doctor --compact` 실행 전에 다시 띄웁니다. Git checkout 업데이트에서도 진단 요약을 표시합니다.
+
 ## [0.2.10] - 2026-12-15
 
 ### 변경

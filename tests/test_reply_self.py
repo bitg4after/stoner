@@ -228,3 +228,47 @@ def test_native_mcp_reply_to_own_message_goes_to_its_recipient(conn, native_dir,
     native_mcp(native_dir, tmp_path, ("send", {"reply_to": mid, "body": "question", "session": WORK}))
     assert conn.execute("SELECT kind, to_type, to_value FROM message WHERE reply_to = ? AND sender = ?",
                         (mid, WORK)).fetchone() == ("reply", "session", OTHER)
+
+
+def test_cli_reply_to_top_is_local_even_with_dispatcher(conn, monkeypatch, capsys):
+    from stoner import top_message
+
+    make_dispatcher(conn)
+    with conn:
+        mid, _ = top_message.send(conn, WORK, "Is this ready?", NOW)
+        mailbox.mark_delivered(conn, [mid], WORK, "hook-inject", NOW)
+    monkeypatch.setattr(cli, "_push", lambda *_: pytest.fail("no wake on a reply to Top"))
+    code, result = run(monkeypatch, capsys, WORK, "send", "--reply", mid, "Ready")
+    assert code == 0, result
+    assert last_from(conn, WORK) == ("reply", "top", mid, mid)
+    assert not mailbox.pending_for(conn, DISP, NOW)
+    assert not mailbox.pending_for(conn, WORK, NOW)
+    for sid, args in ((OTHER, ["--reply", mid]), (WORK, ["--to", "top:"+mid])):
+        code, _ = run(monkeypatch, capsys, sid, "send", *args, "wrong")
+        assert code and not conn.execute("SELECT 1 FROM message WHERE body='wrong'").fetchone()
+
+
+@pytest.mark.parametrize("case", ["wrong sender", "wrong delivery", "expired", "protected", "receipt mismatch", "ended"])
+def test_top_rechecks_delivery_and_guard_before_accepting_any_reply(conn, case):
+    from stoner import top_message
+
+    with conn:
+        mid, _ = top_message.send(conn, WORK, "Check status", NOW)
+        mailbox.mark_delivered(conn, [mid], WORK, "hook-inject", NOW)
+    assert mailbox.reply_target(conn, mid, WORK) == ("top", mid, None)
+    with conn:
+        if case == "wrong delivery":
+            conn.execute("UPDATE delivery SET session_id=?", (OTHER,))
+        elif case == "protected":
+            conn.execute("INSERT INTO message_guard (message_id,peer) VALUES (?,'test')", (mid,))
+        elif case == "receipt mismatch":
+            conn.execute("UPDATE event_log SET payload='{}' WHERE kind='top_message'")
+        elif case == "expired":
+            conn.execute("UPDATE message SET expires_at=? WHERE id=?", (NOW, mid))
+        elif case == "ended":
+            conn.execute("UPDATE agent_session SET ended_at=? WHERE session_id=?", (NOW, WORK))
+    with pytest.raises(ValueError):
+        with conn:
+            mailbox.send(conn, kind="reply", sender=OTHER if case == "wrong sender" else WORK, now=NOW,
+                         to_type="top", to_value=mid, reply_to=mid, body="blocked")
+    assert not conn.execute("SELECT 1 FROM message WHERE to_type='top'").fetchone()
