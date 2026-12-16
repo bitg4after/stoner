@@ -201,7 +201,7 @@ def test_stale_scan_bad_native_output_falls_back_to_ps(monkeypatch, tmp_path, ou
     _fake_procs(monkeypatch, tmp_path, output)
     ps = []
     monkeypatch.setattr(proc, "run", lambda args, **kw: ps.append(args) or
-                        f"  605     1 Thu Nov 12 01:47:40 2026 /x/python /x/.local/bin/stoner listen\n")
+                        "  605     1 Thu Nov 12 01:47:40 2026 /x/python /x/.local/bin/stoner listen\n")
     assert [p.kind for p in stale.scan()] == ["listen"]
     assert ps[0][:2] == ["ps", "-axo"]
 
