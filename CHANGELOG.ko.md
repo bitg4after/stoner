@@ -11,6 +11,7 @@
 - Top의 할 일·세션·메시지에서 바로 답장하고 초안과 수신 상태를 확인할 수 있습니다. TUI에서는 `m`으로 작성합니다. `stoner top --responses`는 답할 질문과 권한 요청으로 바로 열리며 `--once`를 붙이면 목록만 출력합니다.
 - Top이 보낸 글을 받은 세션에서 `--reply` 또는 MCP `reply_to`로 답하면 원래 대화에 회신이 표시됩니다. 이 회신은 외부 채널이나 dispatcher로 중계하지 않습니다.
 - `stoner top --codex`로 새 임시 Codex 대화 하나를 엽니다. 작업 중 보완·다음 턴 예약·질문 응답과 일부 조회의 횟수·시간 제한 승인을 지원합니다.
+- `stoner send --to new --bypass`로 승인된 폴더에서 워커 한 세션의 권한 확인을 생략할 수 있습니다. `worker_permission_mode=explicit`를 설정하면 기동할 때마다 플래그를 지정합니다.
 
 ### 변경
 

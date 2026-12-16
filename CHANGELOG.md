@@ -11,6 +11,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - Reply directly from tasks, sessions and messages in Top. Track drafts and receipts, or press `m` to write in the TUI. `stoner top --responses` opens pending questions and permissions. Add `--once` for a text summary.
 - The recipient of a Top message can reply locally with `--reply` or MCP `reply_to`. Top shows the answer in the same conversation without forwarding it to a dispatcher or external channel.
 - `stoner top --codex` opens a temporary Codex conversation with steering, one queued request, question replies and bounded repeat approval for selected read-only checks.
+- `stoner send --to new --bypass` skips permission prompts for one worker in an approved folder. Set `worker_permission_mode=explicit` to require the flag for every launch.
 
 ### Changed
 
