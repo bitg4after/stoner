@@ -116,9 +116,11 @@ def workload(conn, name: str, units: list[str], since: float | None = None, unti
             "done_tasks": len(done_tasks), "last": max(stamps, default=None)}
 
 
-def _units_by_tag(conn) -> dict[str, list[str]]:
+def _units_by_tag(conn, unit_tags: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    if unit_tags is None:
+        unit_tags = tags.by_unit(conn)
     out: dict[str, list[str]] = {}
-    for unit, names_ in tags.by_unit(conn).items():
+    for unit, names_ in unit_tags.items():
         for n in names_:
             out.setdefault(n, []).append(unit)
     return out
@@ -167,11 +169,12 @@ def _first_line(text: str | None) -> str:
     return next((x.strip() for x in (text or "").splitlines() if x.strip()), "")
 
 
-def block(conn, now: float, since: float | None = None, until: float | None = None) -> list[str]:
+def block(conn, now: float, since: float | None = None, until: float | None = None, *,
+          unit_tags: dict[str, list[str]] | None = None) -> list[str]:
     """status·report 의 목표 블록: 열린 목표마다 핵심 결과 n/m + 작업량(보조), 그 아래 목표 없는 정의된 태그의 작업량.
     since 가 없으면(status) 작업량은 누적, 태그 줄은 최근 7일 안에 활동한 것만. since 가 있으면(report) 그 기간 것만."""
     tags.seed(conn)
-    by_tag = _units_by_tag(conn)
+    by_tag = _units_by_tag(conn, unit_tags)
     out: list[str] = []
     for name in names(conn):
         goal = get(conn, name)
