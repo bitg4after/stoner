@@ -122,7 +122,7 @@ New here? `~/stoner/tutorial.sh` (before install) or `stoner tutorial` (after) o
 | To | Run |
 |---|---|
 | See what is in progress and where | `stoner status` (one ticket: `stoner status ABC-123`) |
-| Keep it open on screen | `stoner top` — tasks (request board, opens first), sessions, work, events, messages, memos and settings tabs |
+| Keep it open on screen | `stoner top` — Dispatcher (personal browser), Sessions, Tasks, Needs you, Work, Events, Messages, Memos, Settings and reports |
 | Refresh PR and Jira state | `stoner sync` (runs every 10 minutes with the periodic sync) |
 | See this week's or today's work | `stoner report weekly` / `daily` (`--summarize` for summary sentences, `--open` in the browser, `--slack` to Slack) |
 | My PRs and requested reviews | `stoner pr-digest --repo OWNER/REPO` (repeat `--repo` for more repositories). Uses authenticated `gh`, skips drafts and shows approved CLEAN PRs as ready. Schedule with `--slack` for daily delivery to the report webhook, including private titles and links. |
@@ -165,6 +165,12 @@ Publish a local weekly HTML report from the Report tab in either web mode. Inclu
 Cleanup (AI): the **Cleanup (AI)** button in the web header (write mode) or `C` in the TUI runs the `stoner clean --ai` preview in the background (needs a summarizer). When it finishes, each worktree and open tab shows confirmed / AI: safe to remove / safe to close / keep / check yourself / protected with the reason, and only items `--apply` would remove or close can be selected. The selected items are applied after a confirm step (web: press twice, TUI: `a` then `y`), and the same protection rules are re-checked against a fresh snapshot and screen right before each one. TUI keys: `R` re-judge, `x` select, `X` all suggested, `a` apply.
 
 The server listens on `127.0.0.1` and uses an access token in its local URL. Keep the URL local. Run `stoner top --web-stop` to stop the dashboards for the current database.
+
+#### Talk to the dispatcher and workers
+
+Run `stoner top` in your own terminal. The browser it opens starts in **Dispatcher**. Type a new request or pick **Continue** beside a reply. Work assigned to several workers stays together under the original request.
+
+Choose **Worker chat** to read and reply in **Sessions**. From **Sessions** or **Tasks**, press `⌘ J` / `Ctrl J` to ask the dispatcher about that work. Press `Esc` to return to your worker draft. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
 
 #### Reply from the selected row
 

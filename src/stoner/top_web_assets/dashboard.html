@@ -7,6 +7,8 @@
   <link id="favicon" rel="icon" type="image/svg+xml" href="@FAVICON@">
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/clean.css">
+  <link rel="stylesheet" href="/dispatcher.css">
+  <script src="/dispatcher.js" defer></script>
   <script src="/conversation.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
@@ -14,7 +16,7 @@
 <body>
   <header class="shell">
     <div class="brand">
-      <button id="stone" type="button" aria-label="돌멩이 터뜨리기">@STONE@</button>
+      <button id="stone" type="button" aria-label="돌멩이 터뜨리기"><svg aria-hidden="true" fill="none" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 36 36"><path fill="#8aadff" d="M4 12Q8 4 18 4q8 0 13 8 4 8-1 14-5 6-13 6Q6 32 3 23q-2-6 1-11Z"/><path fill="#5579d7" d="M3 15q3 10 15 10 10 0 15-8 0 14-15 15Q3 32 3 15Z"/><path d="M11 10q3-3 8-2" stroke="#d0e2ff" stroke-width="2.7"/><g fill="#1f2a4b"><ellipse cx="13" cy="17" rx="1.6" ry="2.2"/><ellipse cx="23" cy="17" rx="1.6" ry="2.2"/></g><path d="M16 20q2 2 4 0" stroke="#24335b" stroke-width="1.6"/></svg></button>
       <span class="wordmark">stoner <span>top</span></span>
     </div>
     <button id="clean-chip" type="button" hidden></button>
@@ -42,6 +44,40 @@
         </div>
       </header>
       <div id="task-states" role="group" aria-label="할 일 상태" hidden></div>
+      <section id="desk" aria-labelledby="desk-name" hidden>
+        <div id="desk-list">
+          <button type="button" id="desk-all"></button>
+          <div class="desk-label"><span id="desk-by-request"></span><button id="desk-hide">×</button></div>
+          <input id="desk-find" type="search" autocomplete="off" aria-controls="desk-topics">
+          <div id="desk-topics"></div>
+          <button type="button" id="desk-new"></button>
+        </div>
+        <div id="desk-room">
+          <header class="desk-head">
+            <button type="button" id="desk-menu" aria-controls="desk-list">☰</button>
+            <h2 id="desk-name"></h2>
+            <span id="desk-connection"></span>
+            <button type="button" id="desk-responses"></button>
+            <button type="button" id="desk-expand">⤢</button>
+            <button type="button" id="desk-close">×</button>
+          </header>
+          <div id="desk-context" hidden></div>
+          <div id="desk-feed" role="log" aria-live="polite" tabindex="0"></div>
+          <div id="desk-foot">
+            <button type="button" id="desk-latest" hidden></button>
+            <div id="desk-prompts"></div>
+            <form id="desk-form">
+              <textarea id="desk-input" rows="2" maxlength="4000" required></textarea>
+              <div class="desk-sendline">
+                <span id="desk-recipient"></span>
+                <button type="submit" id="desk-send"></button>
+              </div>
+            </form>
+            <div id="desk-notice" role="status"></div>
+            <button type="button" id="desk-move" hidden></button>
+          </div>
+        </div>
+      </section>
       <div id="results" class="results">
         <section id="list" aria-labelledby="heading">
           <p id="count" hidden></p>
@@ -56,12 +92,18 @@
         <aside id="detail" aria-labelledby="detail-title" hidden>
           <header>
             <h2 id="detail-title"></h2>
+            <button type="button" id="session-info" hidden aria-expanded="false"></button>
+            <button type="button" id="desk-quick" aria-keyshortcuts="Meta+j Control+j" hidden></button>
             <button id="close" type="button" aria-label="상세 닫기">×</button>
           </header>
           <section id="conversation" hidden>
             <div id="reply-requests"></div>
-            <div id="reply-preview"></div>
+            <div id="history-tools">
+              <div id="reply-filters" hidden></div>
+              <div id="reply-preview"></div>
+            </div>
             <div id="reply-history" role="log" aria-live="polite"></div>
+            <button type="button" id="reply-latest" hidden></button>
             <form id="reply-compose" hidden>
               <div class="reply-to">
                 <strong id="reply-target"></strong>

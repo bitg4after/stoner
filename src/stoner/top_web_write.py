@@ -201,6 +201,12 @@ def _message(conn, payload: dict, now: float, request_id=None):
                               or type(bound["task"]) is not int or not 0 < bound["task"] < 2**63
                               or bound["epoch"] is not None and type(bound["epoch"]) is not int):
         raise ValueError
+    return _enqueue(conn, payload, now, request_id, lambda receipt: top_message.send(
+        conn, recipient, body, now, subject=subject.strip() or None, reply_to=reply_to, bound=bound,
+        quote=quote, note=payload.get("mode") == "note", receipt=receipt), bound is not None)
+
+
+def _enqueue(conn, payload, now, request_id, send, pinned):
     # The HTTP server's short cache can be evicted or restarted. Keep the receipt with the message,
     # without copying its contents to the event stream. BEGIN IMMEDIATE serializes competing retries.
     if request_id:
@@ -213,11 +219,9 @@ def _message(conn, payload: dict, now: float, request_id=None):
                 raise Rejected(409, "conflict")
             return previous["id"], False
     try:
-        mid, wake = top_message.send(conn, recipient, body, now, subject=subject.strip() or None,
-                                     reply_to=reply_to, bound=bound, quote=quote, note=payload.get("mode") == "note",
-                                     receipt=(request_id, digest) if request_id else None)
+        mid, wake = send((request_id, digest) if request_id else None)
     except top_message.StaleTarget:
-        if bound is not None:
+        if pinned:
             raise Rejected(409, "targetChanged") from None
         raise Rejected(404, "missingRow") from None
     return mid, wake
@@ -320,11 +324,11 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if keys:
         return _screen_keys(keys.group(1), payload)
     session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review)", path)
-    match = re.fullmatch(r"/api/(tasks|memos|messages|settings)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
+    match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match and not session:
         raise Rejected(404, "missingRow")
     view, row_id, state_route = match.groups() if match else ("sessions", None, None)
-    if (view == "tasks" and row_id is None) or (view in ("messages", "settings") and row_id) or (state_route and view != "tasks"):
+    if (view == "tasks" and row_id is None) or (view in ("messages", "settings", "dispatcher") and row_id) or (state_route and view != "tasks"):
         raise Rejected(404, "missingRow")
     ref = int(row_id) if row_id else None
     db = store.db_path().absolute()
@@ -349,10 +353,18 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
         elif view == "memos":
             saved = _memo(conn, ref, payload, now)
+        elif view == "dispatcher":
+            from stoner import top_dispatch
+            saved, wake = _enqueue(conn, payload, now, request_id,
+                                   lambda receipt: top_dispatch.send(conn, payload, now, receipt), True)
         elif view == "messages":
             saved, wake = _message(conn, payload, now, request_id)
         else:
             return _setting(conn, payload)
+    if view == "dispatcher":
+        if wake:
+            adapters.deliver_later(payload["target"]["to"])
+        return {"id": saved, "topic": payload["topic"] or "d:" + saved}
     if view == "messages" and wake:
         adapters.deliver_later(payload["to"])
     return {"id": str(saved)}

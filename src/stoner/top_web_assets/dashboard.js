@@ -171,10 +171,10 @@ const writable = document.documentElement.dataset.writable === "true";
 const tokenKey = "stoner-top-token";
 const fragment = location.hash.slice(1);
 
-function savedToken() {
+function savedToken(key) {
   for (const storage of ["localStorage", "sessionStorage"]) {
     try {
-      const value = window[storage].getItem(tokenKey);
+      const value = window[storage].getItem(key);
       if (value) return value;
     } catch {
       // Some browsers disable one or both stores.
@@ -183,13 +183,29 @@ function savedToken() {
   return null;
 }
 
-const token = fragment || savedToken();
+const [opened, credential] = fragment.split(".");
+const token = opened || savedToken(tokenKey);
+const operatorKey = "stoner-top-operator";
+const operator = credential || (savedToken(tokenKey) === token && savedToken(operatorKey));
+const personal = Boolean(writable && operator);
+function apiHeaders(privateView = false) {
+  return {"X-Stoner-Token": token, ...(privateView && personal ? {"X-Stoner-Operator": operator} : {})};
+}
+if (personal) {
+  document.documentElement.dataset.personal = "true";
+  views.splice(0, 2, "dispatcher", "sessions", "tasks");
+  labels.ko.views.splice(0, 2, "디스패처", "세션", "할 일");
+  labels.en.views.splice(0, 2, "Dispatcher", "Sessions", "Tasks");
+  ui.stone.closest(".brand").after(ui.views);
+}
 let tokenSaved = false;
 
 function rememberToken() {
   if (tokenSaved) return;
   for (const storage of ["localStorage", "sessionStorage"]) {
     try {
+      if (personal) window[storage].setItem(operatorKey, operator);
+      else window[storage].removeItem(operatorKey);
       window[storage].setItem(tokenKey, token);
       tokenSaved = true;
       if (fragment) history.replaceState(null, "", "/");
@@ -200,7 +216,8 @@ function rememberToken() {
   }
 }
 const states = Object.fromEntries(views.map(view => [view, {search: "", filter: "", audience: "", status: "", selected: null, data: null}]));
-let active = new URLSearchParams(location.search).get("view") === "responses" ? "responses" : "tasks";
+const initialView = new URLSearchParams(location.search).get("view");
+let active = views.includes(initialView) ? initialView : views[0];
 let responseCount = 0;
 let language = document.documentElement.lang;
 let timer;
@@ -208,11 +225,11 @@ let inFlight;
 let authFailed = !token;
 const words = () => labels[language];
 const settingFeedback = new Map();
-let quickTaskDone;
+let quickTaskDone, focusConversation;
 const compact = matchMedia("(max-width: 1000px)");
 
 function placeDetail() {
-  const selected = compact.matches && !ui.detail.hidden
+  const selected = compact.matches && !(personal && active === "sessions") && !ui.detail.hidden
     ? [...ui.rows.children].find(row => row.dataset.id === states[active].selected)
     : null;
   const current = ui.detail.closest(".inline-detail");
@@ -277,6 +294,10 @@ function visibleRows(state) {
 }
 
 function chooseRow(id) {
+  if (personal && id && active === "sessions" && states.sessions.data?.rows.find(r => r.id === id)?.session?.role === "dispatcher") {
+    openView("dispatcher");
+    return;
+  }
   states[active].selected = id;
   if (active === "docs") ui.detail.scrollTop = 0;  // 문서를 바꾸면 본문 맨 위부터
   for (const row of ui.rows.children) {
@@ -290,7 +311,7 @@ function chooseRow(id) {
 async function postWrite(path, payload, requestId) {
   const response = await fetch(path, {
     method: "POST",
-    headers: {"X-Stoner-Token": token, "X-Stoner-Request": requestId, "Content-Type": "application/json"},
+    headers: {...apiHeaders(path === "/api/dispatcher"), "X-Stoner-Request": requestId, "Content-Type": "application/json"},
     body: JSON.stringify(payload)
   });
   return {ok: response.ok, result: await response.json()};
@@ -387,6 +408,7 @@ function renderRows(state, preserveSelect = true) {
     const tr = node("tr");
     tr.dataset.id = row.id;
     tr.dataset.selected = row.id === state.selected;
+    if (personal && active === "sessions" && row.session?.role === "dispatcher") tr.classList.add("dispatcher-link");
     row.cells.forEach((text, index) => {
       const settingName = active === "settings" && index === 0;
       const td = node(settingName ? "th" : "td");
@@ -421,10 +443,16 @@ function renderRows(state, preserveSelect = true) {
             return;
           }
           chooseRow(row.id);
+          if (active === "dispatcher") return;
           ui.detail.scrollTop = 0;
           if (!conversation.focus()) ui.close.focus();
         });
         td.append(button);
+        if (personal && active === "sessions" && row.cells[3]) {
+          const summary = node("span", row.cells[3]);
+          summary.className = "session-subtitle";
+          td.append(summary);
+        }
         if (active === "tasks" && row.state === "waiting-session") {
           const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
           note.className = "task-waiting-note";
@@ -773,10 +801,28 @@ function threadDetails(row) {
 
 function renderDetail() {
   const row = chosen(states[active]);
+  if (personal && active === "sessions" && row?.session?.role === "dispatcher") {
+    states.sessions.selected = null;
+    return openView("dispatcher");
+  }
   ui.detail.hidden = !row;
+  const worker = Boolean(personal && active === "sessions" && row);
+  document.body.classList.toggle("worker-open", worker);
+  const more = element("session-info");
+  more.hidden = !worker;
+  if (!worker || more.dataset.session !== row.id) {
+    more.dataset.session = worker ? row.id : "";
+    more.setAttribute("aria-expanded","false");
+  }
+  more.textContent = language === "ko" ? "정보" : "Info";
   placeDetail();
   conversation.render(row);
+  dispatcher.bind(row);
   if (!row) return;
+  if (focusConversation === row.id && ["sessions","tasks"].includes(active)) {
+    focusConversation = null;
+    if (!matchMedia("(pointer: coarse)").matches && !row.ask) conversation.focus();
+  }
   const focusedLink = [...ui.links.children].indexOf(document.activeElement);
   const focusedReference = [...ui.references.children].indexOf(document.activeElement);
   ui["detail-title"].textContent = row.cells[keyColumn[active]] || row.id;
@@ -912,7 +958,7 @@ function render() {
   if (clean) clean.hidden = !writable || !["tasks", "work", "sessions"].includes(active);
   ui.heading.textContent = words().views[views.indexOf(active)];
   ui.views.setAttribute("aria-label", words().navigation);
-  ui.search.placeholder = words().search;
+  ui.search.placeholder = personal && active === "sessions" ? (language === "ko" ? "세션 검색" : "Find a session") : words().search;
   ui.search.setAttribute("aria-label", words().search);
   const isMessageView = active === "messages";
   const isTaskView = active === "tasks";
@@ -938,14 +984,19 @@ function render() {
   renderWeekly();
   renderReceipt();
   ui.results.dataset.view = active;
-  ui.results.hidden = isReport;
-  ui.controls.hidden = isReport;
+  const desk = active === "dispatcher";
+  ui.results.hidden = isReport || desk;
+  ui.controls.hidden = isReport || desk;
   ui.report.hidden = !isReport;
-  if (isReport) {
+  ui.heading.parentElement.hidden = desk;
+  document.body.dataset.page = active;
+  dispatcher.render();
+  if (desk || isReport) {
+    document.body.classList.remove("worker-open");
     ui.detail.hidden = true;
     conversation.render();
     placeDetail();
-    renderReport(state.data?.periods || []);
+    if (isReport) renderReport(state.data?.periods || []);
     return;
   }
 
@@ -983,8 +1034,9 @@ async function poll() {
   inFlight = request;
   let reachedServer = false;
   try {
+    if (dispatcher.quick()) dispatcher.pull();
     const response = await fetch(`/api/${view}?since=${state.data?.revision || ""}`, {
-      headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+      headers: apiHeaders(view === "dispatcher"), cache: "no-store", signal: request.signal
     });
     reachedServer = true;
     if (request.signal.aborted) return;
@@ -994,12 +1046,15 @@ async function poll() {
       return;
     }
     if (!response.ok) {
+      if (view === "dispatcher") dispatcher.offline();
       const {error} = await response.json().catch(() => ({}));
       if (!request.signal.aborted) {
         status(["missing", "schema"].includes(error) ? error : state.data ? "unavailable" : "noData", true);
       }
       return;
     }
+    if (view === "dispatcher") dispatcher.online();
+    if (response.status === 204 && personal && view === "sessions") conversation.refresh();
     if (response.status !== 204) {
       const data = await response.json();
       if (request.signal.aborted) return;
@@ -1035,11 +1090,12 @@ async function poll() {
     ui.updated.dateTime = checked.toISOString();
     ui.updated.textContent = checked.toLocaleTimeString(language);
   } catch {
+    if (view === "dispatcher" && !request.signal.aborted) dispatcher.offline();
     if (!request.signal.aborted) status(!reachedServer ? "offline" : state.data ? "unavailable" : "noData", true);
   } finally {
     if (inFlight === request) {
       inFlight = null;
-      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, 2 ** 31 - 1));
+      if (!document.hidden && !authFailed) timer = setTimeout(poll, Math.min(interval * 1000, (dispatcher.catchingUp() || conversation.catchingUp()) ? 1500 : 2 ** 31 - 1));
     }
   }
 }
@@ -1064,6 +1120,7 @@ function stopPolling() {
 function openView(view, id) {
   if (!states[view]) return;
   stopPolling();
+  dispatcher.leave(view);
   active = view;
   const state = states[view];
   if (id != null) {
@@ -1072,12 +1129,13 @@ function openView(view, id) {
     state.linkedRef = null;
   }
   ui.search.value = state.search;
+  focusConversation = personal && ["sessions","tasks"].includes(view) ? id : null;
   render();
   if (active === "report") {
     refreshWeekly();
     refreshReceipt();
   }
-  if (id != null) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
+  if (id != null && !(personal && ["sessions","tasks"].includes(view))) (chosen(state) ? ui.close : ui.search).focus({preventScroll: true});
   if (!state.data && !authFailed) status("loading");
   poll();
 }
@@ -1085,6 +1143,7 @@ function openView(view, id) {
 views.forEach(view => {
   const button = node("button");
   button.type = "button";
+  button.dataset.view = view;
   button.addEventListener("click", () => openView(view));
   ui.views.append(button);
 });
@@ -2077,9 +2136,15 @@ function closeDetail() {
   focusRow(id);
   if (compact.matches) document.activeElement.scrollIntoView({block:"nearest"});
 }
+element("session-info").onclick = event => {
+  const b = event.currentTarget;
+  b.setAttribute("aria-expanded", String(b.getAttribute("aria-expanded") !== "true"));
+  ui.detail.scrollTop = 0;
+};
 ui.close.addEventListener("click", closeDetail);
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.keyCode === 229) return;
+  if (personal && !ui.editor.open && dispatcher.key(event)) return;
   if (event.target.matches?.(".conversation-row .row-title") && !event.metaKey && !event.ctrlKey && !event.altKey) {
     if (event.key === "m") {
       event.preventDefault();

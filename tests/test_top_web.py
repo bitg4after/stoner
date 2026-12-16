@@ -2078,3 +2078,377 @@ def test_session_question_finds_the_task_beyond_recent_links(browser_api, seeded
         row = _rows(browser_api, view)[0]
         assert row["binding"]["question"] == question and row["binding"]["task"] == tid
         assert row["message"]["replyTo"] == hid
+
+
+# The launch credential is separate from the saved dashboard control token.
+def _personal(api, path="/api/dispatcher", data=None, request=None):
+    headers = {"X-Stoner-Operator": api.server.operator}
+    if data is not None:
+        headers["X-Stoner-Request"] = request or "01234567-0000-0000-0000-000000000000"
+    status, _, raw = api(path, same_origin=True, method="POST" if data is not None else "GET", payload=data, **headers)
+    return status, json.loads(raw) if raw else {}
+
+
+def _dispatcher(conn, sid="desk"):
+    from stoner import ingress
+
+    now = time.time()
+    with conn:
+        _claude_session(conn, sid, now, title="Dispatcher")
+        ingress.assign(conn, sid, now)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_personal_roundtrip_and_two_related_workers(browser_api, seeded, _no_detached_deliver):
+    conn, tid = seeded
+    _dispatcher(conn)
+    assert browser_api("/api/dispatcher")[0] == 403
+    status, snapshot = _personal(browser_api)
+    assert status == 200 and snapshot["target"]["to"] == "desk"
+    assert "PRIVATE" not in json.dumps(snapshot)
+    draft = {"target": snapshot["target"], "topic": None, "focus": None, "body": "대화와 아이콘을 개선해 줘"}
+    assert browser_api("/api/dispatcher", method="POST", same_origin=True, payload=draft)[0] == 403
+    status, saved = _personal(browser_api, data=draft)
+    assert status == 200
+    mid = saved["id"]
+    assert saved == _personal(browser_api, data=draft)[1]
+    assert (
+        browser_api(
+            "/api/dispatcher",
+            method="POST",
+            same_origin=True,
+            payload=draft,
+            **{"X-Stoner-Request": "01234567-0000-0000-0000-000000000000"},
+        )[0]
+        == 403
+    )
+    assert _personal(browser_api, data={**draft, "body": "different"})[0] == 409
+    assert conn.execute("SELECT count(*) FROM message WHERE sender='user'").fetchone()[0] == 1
+    (msg,) = mailbox.pending_for(conn, "desk", time.time())
+    assert msg.id == mid and msg.priority == "wake"
+    assert "Top" in mailbox.head_marks(conn, msg)[0] and "--reply" in mailbox.render([msg], conn)
+    assert not mailbox.reply_target(conn, mid, "desk")
+    assert _personal(browser_api)[1]["messages"][-1]["stage"] == "pending"
+    now = time.time()
+    with conn:
+        _claude_session(conn, "other", now)
+        mailbox.mark_delivered(conn, [mid], "desk", "hook-inject", now)
+        assert mailbox.reply_target(conn, mid, "desk")[:2] == ("top", mid)
+        for sid in ("other", "web-sid"):
+            mailbox.send(
+                conn,
+                kind="handoff",
+                sender="desk",
+                to_type="session",
+                to_value=sid,
+                subject="UI " + sid,
+                body="PRIVATE_HANDOFF",
+                refs=["#" + mid],
+                sender_verified=True,
+                now=now,
+            )
+        mailbox.send(conn, kind="reply", sender="desk", to_type="top", to_value=mid, reply_to=mid, body="두 곳에 전달했어요.", now=now)
+    view = _personal(browser_api)[1]
+    assert [r["text"] for r in view["messages"]] == [draft["body"], "두 곳에 전달했어요."]
+    ordinary = json.loads(browser_api("/api/sessions/desk/conversation")[2])
+    assert "두 곳에 전달했어요." not in str(ordinary) and draft["body"] not in str(ordinary)
+    assert view["messages"][0]["stage"] == "answered"
+    assert "PRIVATE" not in json.dumps(view)
+    assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+    (topic,) = [r for r in view["topics"] if r["id"] == saved["topic"]]
+    assert {w["owner"] for w in topic["workers"]} == {"other", "web-sid"}
+    assert all(w["state"] == "submitted" for w in topic["workers"])
+    focus = topic["workers"][0]["focus"]
+    followup = {**draft, "topic": topic["id"], "focus": focus, "body": "이 작업 먼저"}
+    status, again = _personal(browser_api, data=followup, request="11111111-0000-0000-0000-000000000000")
+    assert status == 200 and again["topic"] == topic["id"]
+    latest = _personal(browser_api)[1]["messages"][-1]
+    assert latest["focus"] == focus and latest["text"] == followup["body"]
+    (follow,) = mailbox.pending_for(conn, "desk", time.time())
+    assert f"request #{mid}" in follow.subject and f"task #{focus['task']}" in follow.subject
+    assert len(_personal(browser_api)[1]["topics"]) == len(view["topics"])
+    assert not conn.execute("SELECT 1 FROM task WHERE owner='desk'").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_refuses_stale_owner_and_role_and_forged_requests(browser_api, seeded):
+    from stoner import ingress
+
+    conn, tid = seeded
+    assert _personal(browser_api)[1]["target"] is None
+    _dispatcher(conn)
+    view = _personal(browser_api)[1]
+    topic = view["topics"][0]
+    draft = {"target": view["target"], "topic": topic["id"], "focus": topic["workers"][0]["focus"], "body": "먼저 해줘"}
+    with conn:
+        conn.execute("UPDATE task SET owner=NULL WHERE id=?", (tid,))
+    assert _personal(browser_api, data=draft)[0] == 409
+    assert _personal(browser_api, data={**draft, "topic": "d:invented", "focus": None})[0] == 409
+    with conn:
+        ingress.assign(conn, "desk", time.time() + 2)
+    assert _personal(browser_api, data={**draft, "topic": None, "focus": None})[0] == 409
+    _dispatcher(conn, "successor")
+    assert _personal(browser_api, data=draft)[0] == 409
+    assert not conn.execute("SELECT 1 FROM message WHERE sender='user'").fetchone()
+    assert _send_top(browser_api, {"to": "successor", "body": "ordinary", "subject": "Top 사용자 직접 요청"})[0] == 200
+    event = mailbox.pending_for(conn, "successor", time.time())[0]
+    assert mailbox.head_marks(conn, event)[0] == ""
+    assert "ordinary" not in json.dumps(_personal(browser_api)[1])
+    assert _send_top(browser_api, {"to": "successor", "dispatch": True})[0] == 400
+
+
+def test_readonly_has_neither_dispatcher_nor_worker_timeline(browser_api, seeded):
+    for path in ("/api/dispatcher", "/api/sessions/web-sid/timeline"):
+        assert browser_api(path)[0] == 405
+        assert browser_api(path, token=False)[0] == 401
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_worker_timeline_is_bound_to_one_session_and_never_copied_into_dispatcher(browser_api, seeded):
+    conn, tid = seeded
+    _dispatcher(conn)
+    path = "/api/sessions/web-sid/timeline"
+    assert browser_api(path)[0] == 403
+    assert _personal(browser_api, "/api/sessions/desk/timeline")[0] == 403
+    assert _personal(browser_api, "/api/sessions/unknown/timeline")[0] == 404
+    folder = Path(os.environ["HOME"]) / ".codex/sessions/2026/12/17"
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / "rollout-date-web-sid.jsonl"
+
+    def write_transcript(sid):
+        rows = [{"type": "session_meta", "payload": {"id": sid}}]
+        for role, body in [
+            ("system", "PRIVATE_SYSTEM"),
+            ("user", "# AGENTS.md PRIVATE_RULES"),
+            ("user", "진행해 줘"),
+            ("assistant", "완료했습니다. token=abc_credential_that_must_be_masked"),
+        ]:
+            rows.append(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-17T00:00:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": body}],
+                    },
+                }
+            )
+        for extra in ({"channel": "analysis"}, {"channel": "internal"}, {"phase": "analysis"}, {"recipient": "functions.exec"}):
+            rows.append(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-12-17T00:00:00Z",
+                    "payload": {"type": "message", "role": "assistant", "content": "PRIVATE_INTERNAL", **extra},
+                }
+            )
+        rows.append({"type": "response_item", "payload": {"type": "function_call_output", "output": "PRIVATE_TOOL"}})
+        file.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
+
+    write_transcript("other-sid")
+    assert "완료했습니다" not in str(_personal(browser_api, path))
+    write_transcript("web-sid")
+    status, history = _personal(browser_api, path)
+    assert status == 200 and "PRIVATE" not in str(history) and "abc_credential" not in str(history)
+    assert [r["mine"] for r in history["rows"] if r.get("source") == "terminal"] == [True, False]
+    assert "진행해 줘" in str(history) and "완료했습니다" in str(history)
+    assert "진행해 줘" not in str(_personal(browser_api))
+    assert "완료했습니다" not in str(json.loads(browser_api("/api/sessions/web-sid/conversation")[2]))
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_handoff_does_not_retarget_queued_private_text(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    view = _personal(browser_api)[1]
+    draft = {"target": view["target"], "topic": None, "focus": None, "body": "not for another dispatcher"}
+    status, result = _personal(browser_api, data=draft)
+    assert status == 200
+    _dispatcher(conn, "next-desk")
+    assert not mailbox.pending_for(conn, "next-desk", time.time())
+    assert not mailbox.pending_for(conn, "desk", time.time())
+    refreshed = _personal(browser_api)[1]
+    assert refreshed["messages"][-1]["stage"] == "expired" and refreshed["messages"][-1]["id"] == result["id"]
+    assert refreshed["target"]["to"] == "next-desk"
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_worker_progress_is_summarized_not_copied(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    view = _personal(browser_api)[1]
+    draft = {"target": view["target"], "topic": None, "focus": None, "body": "two changes"}
+    _, result = _personal(browser_api, data=draft)
+    now = time.time()
+    with conn:
+        mailbox.mark_delivered(conn, [result["id"]], "desk", "hook-inject", now)
+        h = mailbox.send(
+            conn,
+            kind="handoff",
+            sender="desk",
+            to_type="session",
+            to_value="web-sid",
+            subject="Test",
+            body="ASSIGNMENT_TEXT",
+            refs=["#" + result["id"]],
+            sender_verified=True,
+            now=now,
+        )
+        mailbox.mark_delivered(conn, [h], "web-sid", "hook-inject", now)
+        mailbox.ack(conn, h, "web-sid", now, "accepted")
+        mailbox.send(
+            conn,
+            kind="reply",
+            sender="web-sid",
+            to_type="session",
+            to_value="desk",
+            reply_to=h,
+            body="WORKER_TEXT",
+            sender_verified=True,
+            now=now,
+        )
+    view = _personal(browser_api)[1]
+    group = next(group for group in view["topics"] if group["id"] == result["topic"])
+    assert group["workers"][0]["state"] == "accepted"
+    assert group["workers"][0]["replies"] == 1
+    assert "ASSIGNMENT_TEXT" not in str(view) and "WORKER_TEXT" not in str(view)
+    timeline = _personal(browser_api, "/api/sessions/web-sid/timeline")[1]
+    assert "ASSIGNMENT_TEXT" in str(timeline) and "WORKER_TEXT" in str(timeline)
+    assert "PRIVATE" not in str(timeline)
+    assert b"WORKER_TEXT" not in browser_api("/api/sessions/web-sid/conversation")[2]
+    with conn:
+        # The fake worker and the dispatcher must not share a process identity.
+        conn.execute("UPDATE agent_session SET pid=? WHERE session_id='web-sid'", (os.getppid(),))
+        followup = mailbox.send(
+            conn,
+            kind="handoff",
+            sender="desk",
+            to_type="session",
+            to_value="web-sid",
+            subject="Check again",
+            body="FOLLOW_UP",
+            sender_verified=True,
+            now=now,
+            follow_up=group["workers"][0]["task"],
+            lineage={os.getpid(): None},
+        )
+        mailbox.mark_delivered(conn, [followup], "web-sid", "hook-inject", now)
+        mailbox.send(
+            conn,
+            kind="reply",
+            sender="web-sid",
+            to_type="session",
+            to_value="desk",
+            reply_to=followup,
+            body="FOLLOW_UP_REPLY",
+            sender_verified=True,
+            now=now,
+        )
+    view = _personal(browser_api)[1]
+    (worker,) = next(g["workers"] for g in view["topics"] if g["id"] == result["topic"])
+    assert worker["replies"] == 2 and "FOLLOW_UP_REPLY" not in str(view)
+    assert "FOLLOW_UP_REPLY" in str(_personal(browser_api, "/api/sessions/web-sid/timeline")[1])
+    with conn:
+        conn.execute("INSERT INTO session_guard VALUES ('web-sid','other',?)", (now,))
+    assert _personal(browser_api, "/api/sessions/web-sid/timeline")[0] == 403
+
+
+def test_operator_access_not_in_control_file_or_plain_reopened_url(monkeypatch, seeded):
+    from urllib.parse import urlsplit
+    from stoner import top_web_daemon
+
+    _no_agent_markers(monkeypatch)
+    try:
+        launched, _ = top_web_daemon.start(None, 5, True)
+        control, operator = urlsplit(launched).fragment.split(".")
+        reopened, _ = top_web_daemon.start(None, 5, True)
+        assert urlsplit(reopened).fragment == control
+        assert operator not in (store.data_dir() / "top-web" / top_web_daemon._name(True)).read_text()
+        assert operator != control
+
+        def access(key):
+            with closing(http.client.HTTPConnection(urlsplit(reopened).netloc, timeout=3)) as client:
+                client.request("GET", "/api/dispatcher", headers={"X-Stoner-Token": control, "X-Stoner-Operator": key})
+                return client.getresponse().status
+
+        assert access(control) == 403
+        assert access(operator) == 200
+    finally:
+        top_web_daemon.stop()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_worker_claude_timeline_ignores_injected_or_unrelated_rows(browser_api, seeded):
+    conn, _ = seeded
+    with conn:
+        _claude_session(conn, "claude-one", time.time())
+    folder = Path(os.environ["HOME"]) / ".claude/projects/unit"
+    folder.mkdir(parents=True)
+    path = folder / "claude-one.jsonl"
+
+    def message(role, body, **extra):
+        return json.dumps(
+            {
+                "sessionId": "claude-one",
+                "timestamp": "2026-12-10T05:03:00Z",
+                "type": role,
+                "message": {"role": role, "content": body},
+                **extra,
+            }
+        )
+
+    path.write_text(
+        "\n".join(
+            [
+                message("user", "첫 번째 질문"),
+                message("user", "PRIVATE", sessionId="claude-two"),
+                message("assistant", "PRIVATE", isSidechain=True),
+                message("user", "<system-reminder>PRIVATE"),
+                message("assistant", [{"type": "thinking", "thinking": "PRIVATE"}, {"type": "text", "text": "실제 응답"}]),
+                message("assistant", [{"type": "tool_use", "name": "Read", "input": {"path": "PRIVATE"}}]),
+                message("user", [{"type": "tool_result", "content": "PRIVATE"}]),
+                "invalid tail",
+            ]
+        )
+    )
+    url = "/api/sessions/claude-one/timeline"
+    status, result = _personal(browser_api, url)
+    assert status == 200 and "PRIVATE" not in str(result)
+    assert [r["text"] for r in result["rows"]] == ["첫 번째 질문", "실제 응답", "Read"]
+    original = path.rename(folder / "source")
+    path.symlink_to(original)
+    assert _personal(browser_api, url)[1]["rows"] == []
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_long_thread_keeps_latest_twenty_replies(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    draft = {"target": _personal(browser_api)[1]["target"], "topic": None, "focus": None, "body": "상태 확인"}
+    _, result = _personal(browser_api, data=draft)
+    mid = result["id"]
+    now = time.time()
+    with conn:
+        mailbox.mark_delivered(conn, [mid], "desk", "hook-inject", now)
+        for n in range(22):
+            mailbox.send(conn, kind="reply", sender="desk", to_type="top", to_value=mid, reply_to=mid, body=f"답장 {n}", now=now + n)
+    view = _personal(browser_api)[1]
+    assert [row["text"] for row in view["messages"]] == ["상태 확인", *(f"답장 {n}" for n in range(2, 22))]
+
+
+def test_browser_can_queue_dashboard_assets_for_two_tabs():
+    """Two tabs can each open a pool of connections before the serial HTTP handler finishes the previous request."""
+    from contextlib import ExitStack
+
+    paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/conversation.js", "/clean.js"]
+    with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
+        clients = []
+        for path in paths * 2:
+            client = pending.enter_context(closing(http.client.HTTPConnection(server.host, timeout=2)))
+            client.request("GET", path)
+            clients.append(client)
+        server.timeout = 1
+        for client in clients:
+            server.handle_request()
+            response = client.getresponse()
+            assert response.status == 200 and response.read()
