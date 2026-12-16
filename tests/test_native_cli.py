@@ -102,6 +102,17 @@ def test_cli_delegates_stateful_ack_and_unknown_flags(cli_pair):
     compare(["inbox", "--session", "test", "--since", "1h"], native=False)
 
 
+def test_cli_delegates_send_bypass_to_python(cli_pair):
+    """`send --bypass` (#301) is Python-only: the native parser must fall back rather than drop the flag."""
+    compare, databases = cli_pair
+    out = compare(["send", "body", "--to", "session:test", "--bypass"], native=False)
+    assert out == ""
+    compare(["send", "body", "--to", "new", "--bypass"], native=False)
+    for db in databases:
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT count(*) FROM message WHERE body = 'body'").fetchone() == (0,)
+
+
 def test_cli_delegates_schema_migration(cli_pair):
     compare, databases = cli_pair
     for db in databases:
