@@ -9,6 +9,7 @@
 ### 변경
 
 - Homebrew 설치에서 자주 쓰는 `stoner` 명령이 native 로 돎: `bin/stoner` 가 Rust `stoner-cli` 를 가리킴. 설치 규모 DB 에서 `ack`·`inbox` 가 125~145ms → 약 5~11ms. 일반 `memo`·`send`·단순 `status --board` 도 Python 이 필요한 내용이 없으면 native (벤치 fixture 약 3.5ms). 워커가 `--session` 없이 쓰는 `stoner ack <id> --state …` 도 native. 나머지 명령·옵션은 pip 콘솔 스크립트로 전과 같은 Python 코드가 돌아 출력·종료 코드가 같음. Rust 빌드가 실패하면 `stoner` 는 Python 스크립트 그대로. `brew upgrade` 후 적용.
+- `stoner status` 가 옛 코드로 떠 있는 stoner 프로세스를 찾으려고 `ps` 를 띄우고 모든 줄을 나누던 것을 Rust `stoner-procs stoner` 로 바꿈. 자기 사용자 프로세스 중 stoner 가 든 것만 읽어 그 한 줄이 약 280ms → 20ms (status 전체 p50 약 306ms → 166ms). 바이너리가 없으면 `ps` 경로가 stoner 글자가 없는 줄을 나누기 전에 거름.
 
 ## [0.2.11] - 2026-12-16
 
