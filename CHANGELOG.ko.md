@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 추가
+
+- `stoner pr-digest --repo OWNER/REPO`로 내 PR과 받은 리뷰 요청을 한눈에 확인. `--slack`으로 전송 가능.
+
 ## [0.2.12] - 2026-12-16
 
 ### 변경

@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Run `stoner pr-digest --repo OWNER/REPO` to see your PRs and requested reviews. Add `--slack` to post the digest.
+
 ## [0.2.12] - 2026-12-16
 
 ### Changed
