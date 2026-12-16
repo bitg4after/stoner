@@ -24,7 +24,8 @@ class Stoner < Formula
       libexec/"bin/python", "-I", "-c", "from stoner.store import SCHEMA_VERSION; print(SCHEMA_VERSION)",
     ).strip
 
-    unless install_rust("native", "stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs", "stoner-decide")
+    unless install_rust("native", "stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs", "stoner-decide",
+                        "stoner-cli")
       # Keep an existing MCP registration working if this keg has no Rust server.
       fallback = libexec/"bin/stoner-mcp"
       fallback.write <<~SH
@@ -34,6 +35,13 @@ class Stoner < Formula
       fallback.chmod(0755)
     end
     install_rust("scanner", "stoner-scan")
+
+    # stoner-cli answers the commands it has ported (ack, inbox, memo, send, status --board) and runs the
+    # Python console script above with the same arguments for everything else.
+    if (libexec/"bin/stoner-cli").exist?
+      rm bin/"stoner"
+      bin.install_symlink libexec/"bin/stoner-cli" => "stoner"
+    end
   end
 
   def install_rust(crate, *binaries)
@@ -66,6 +74,10 @@ class Stoner < Formula
 
     assert_match "work folder:", shell_output("#{bin}/stoner setup --dry-run --no-import --root #{testpath}/work")
     assert_path_exists pkgshare/"skills/stoner/SKILL.md"
+    if (libexec/"bin/stoner-cli").exist?
+      assert_equal (libexec/"bin/stoner-cli").realpath, (bin/"stoner").realpath
+      assert_match "usage: stoner", shell_output("#{bin}/stoner --help")
+    end
     refute_path_exists testpath/".claude/skills/stoner"
     # The update check is covered by Python tests with an isolated Brew prefix.
     assert_match "practice environment ready", shell_output("#{bin}/stoner practice start")

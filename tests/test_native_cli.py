@@ -1,7 +1,9 @@
 """Compare the experimental Rust CLI with the Python CLI and inspect its DB changes."""
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -58,10 +60,12 @@ def cli_pair(native_dir, tmp_path):
             os.environ["STONER_DB"] = old
         environments.append(env)
 
-    def compare(args, *, native=True, language="", normalize=lambda value: value):
+    def compare(args, *, native=True, language="", normalize=lambda value: value, session=None):
         runs = []
         for command, env in zip((python, [str(binary)]), environments, strict=True):
             child_env = {**env, "STONER_LANG": language}
+            if session:
+                child_env["CLAUDE_CODE_SESSION_ID"] = session
             if native and command[0] == str(binary):
                 child_env["STONER_PYTHON"] = "/no-python-for-this-test"
             runs.append(subprocess.run([*command, *args], env=child_env, cwd=env["HOME"], capture_output=True,
@@ -151,6 +155,20 @@ def test_native_untracked_handoff_state_ack(cli_pair):
                 "AND json_extract(payload,'$.id')='a0000005'"
             ).fetchone() == (1,)
     compare(["ack", "a0000005", "--session", "test", "--state", "completed"])
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            assert conn.execute("SELECT state FROM message WHERE id='a0000005'").fetchone() == ("completed",)
+
+
+def test_native_state_ack_with_session_from_environment(cli_pair):
+    """Workers run `stoner ack <id> --state …` without --session; both read CLAUDE_CODE_SESSION_ID."""
+    compare, databases = cli_pair
+    for database in databases:
+        with sqlite3.connect(database) as conn:
+            conn.execute("UPDATE message SET state='submitted' WHERE id='a0000005'")
+    compare(["ack", "a0000005", "--state", "accepted"], session="test")
+    compare(["ack", "a0000005", "--state", "completed"], session="test")
+    compare(["ack", "a0000005", "--state", "completed"], native=False)  # no session: Python's error
     for database in databases:
         with sqlite3.connect(database) as conn:
             assert conn.execute("SELECT state FROM message WHERE id='a0000005'").fetchone() == ("completed",)
@@ -251,3 +269,62 @@ def test_native_ordinary_memo_with_reminders_enabled(cli_pair):
         with sqlite3.connect(database) as conn:
             assert conn.execute("SELECT origin,origin_hash FROM memo").fetchall() == [(None, None)]
         assert not (database.parent / "stoner/data/reminders.dirty").exists()
+
+
+@pytest.fixture
+def installed_layout(native_dir, tmp_path):
+    """The Homebrew layout: bin/stoner → libexec/bin/stoner-cli beside the venv python and pip's console script.
+    The console script here only reports how it was started."""
+    binary = native_dir / "stoner-cli"
+    if not binary.is_file():
+        pytest.skip("stoner-cli was not built")
+    libexec = tmp_path / "libexec/bin"
+    libexec.mkdir(parents=True)
+    shutil.copy2(binary, libexec / "stoner-cli")
+    (libexec / "python").symlink_to(sys.executable)
+    (libexec / "stoner").write_text("#!/usr/bin/false\nimport json, sys\nprint(json.dumps(sys.argv))\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "stoner").symlink_to(libexec / "stoner-cli")
+    # A python beside the link belongs to another environment and must not be used.
+    (bindir / "python").symlink_to("/usr/bin/false")
+    database = tmp_path / "db.sqlite"
+    old = os.environ["STONER_DB"]
+    os.environ["STONER_DB"] = str(database)
+    try:
+        with store.connect() as conn:
+            conn.execute("INSERT INTO message (id,kind,sender,to_type,to_value,body,state,created_at)"
+                         " VALUES ('b0000001','event','sender','session','test','hi','open',1700000000)")
+            conn.execute("INSERT INTO delivery (message_id,session_id,adapter,status,delivered_at)"
+                         " VALUES ('b0000001','test','hook-inject','delivered',1)")
+            store.set_setting(conn, "lang", "en")
+        conn.close()
+    finally:
+        os.environ["STONER_DB"] = old
+    env = {"HOME": str(tmp_path), "STONER_HOME": str(tmp_path / "stoner"), "STONER_DB": str(database),
+           "STONER_NO_UPDATE_CHECK": "1", "PATH": "/usr/bin:/bin", "TZ": "UTC"}
+
+    def run(*args):
+        return subprocess.run([str(bindir / "stoner"), *args], env=env, cwd=tmp_path, capture_output=True,
+                              text=True, timeout=10)
+
+    return run, Path(os.path.realpath(libexec)), database
+
+
+def test_installed_link_runs_console_script_for_unported_commands(installed_layout):
+    run, libexec, _ = installed_layout
+    result = run("listen", "--restart")
+    assert result.returncode == 0, result.stderr
+    # sys.argv[0] stays the executable console script (listener upgrade check, periodic check).
+    assert json.loads(result.stdout) == [str(libexec / "stoner"), "listen", "--restart"]
+    assert json.loads(run("ack", "b0000001", "--bogus").stdout)[1:] == ["ack", "b0000001", "--bogus"]
+
+
+def test_installed_link_answers_ported_commands_natively(installed_layout):
+    run, _, database = installed_layout
+    result = run("ack", "b0000001", "--session", "test")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert "b0000001" in result.stdout and not result.stdout.startswith("[")
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT acked_at IS NOT NULL FROM delivery").fetchone() == (1,)
+    assert "b0000001" in run("inbox", "--session", "test").stdout

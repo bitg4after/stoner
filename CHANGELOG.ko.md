@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 변경
+
+- Homebrew 설치에서 자주 쓰는 `stoner` 명령이 native 로 돎: `bin/stoner` 가 Rust `stoner-cli` 를 가리킴. 설치 규모 DB 에서 `ack`·`inbox` 가 125~145ms → 약 5~11ms. 일반 `memo`·`send`·단순 `status --board` 도 Python 이 필요한 내용이 없으면 native (벤치 fixture 약 3.5ms). 워커가 `--session` 없이 쓰는 `stoner ack <id> --state …` 도 native. 나머지 명령·옵션은 pip 콘솔 스크립트로 전과 같은 Python 코드가 돌아 출력·종료 코드가 같음. Rust 빌드가 실패하면 `stoner` 는 Python 스크립트 그대로. `brew upgrade` 후 적용.
+
 ## [0.2.11] - 2026-12-16
 
 ### 추가

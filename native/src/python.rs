@@ -9,7 +9,20 @@ pub fn interpreter() -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     let exe = std::env::current_exe().ok()?;
-    let sibling = current_install(&exe).parent()?.join("python");
+    // Homebrew links `bin/stoner` to `libexec/bin/stoner-cli`, and macOS reports the link path that was run.
+    // Look next to the resolved binary first, so a `python` beside the link (another environment) is never used.
+    if let Some(found) = std::fs::canonicalize(&exe)
+        .ok()
+        .filter(|path| *path != exe)
+        .and_then(|resolved| sibling_python(&resolved))
+    {
+        return Some(found);
+    }
+    sibling_python(&exe)
+}
+
+fn sibling_python(exe: &Path) -> Option<PathBuf> {
+    let sibling = current_install(exe).parent()?.join("python");
     if sibling.exists() {
         return Some(sibling);
     }
