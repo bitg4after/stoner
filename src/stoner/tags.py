@@ -202,19 +202,29 @@ def remove(conn, unit: str, tags, now: float | None = None) -> list[str]:
 
 def settle(conn) -> None:
     """handoff 태그 → 받은 세션이 그 뒤 작업한 작업 단위. 티켓 없던 작업의 태그 → 같은 worktree 의 지금 작업 단위."""
-    rows = conn.execute(
-        "SELECT m.id, m.tags, m.created_at, r.session_id FROM message m JOIN ("
-        "SELECT message_id, session_id FROM delivery UNION SELECT id, to_value FROM message WHERE to_type = 'session'"
-        ") r ON r.message_id = m.id WHERE m.kind = 'handoff' AND m.tags IS NOT NULL").fetchall()
-    # 할 일 줄에 나중에 붙인 태그(tag add --task)도 그 할 일 handoff 를 받은 세션이 만진 작업으로. 합친 옛 이름은 새 이름으로
+    # Materialize recipients only for handoffs with tags to propagate. A direct recipient
+    # can also have a delivery row, so keep the union distinct.
+    handoffs = conn.execute(
+        "WITH task_tags AS ("
+        "SELECT k.handoff_id, json_group_array(g.tag) AS tags FROM task_tag g JOIN task k ON k.id = g.task_id "
+        "WHERE g.removed_at IS NULL AND k.handoff_id IS NOT NULL GROUP BY k.handoff_id"
+        "), tagged AS ("
+        "SELECT m.id, m.tags, t.tags AS task_tags, m.created_at, m.to_type, m.to_value FROM message m "
+        "LEFT JOIN task_tags t ON t.handoff_id = m.id "
+        "WHERE m.kind = 'handoff' AND (m.tags IS NOT NULL OR t.tags IS NOT NULL)"
+        "), recipients AS ("
+        "SELECT h.id, d.session_id FROM tagged h JOIN delivery d ON d.message_id = h.id "
+        "UNION SELECT id, to_value FROM tagged WHERE to_type = 'session'"
+        ") "
+        "SELECT h.id, h.tags, h.task_tags, h.created_at, r.session_id FROM tagged h JOIN recipients r USING (id) "
+        "WHERE EXISTS (SELECT 1 FROM session_worktree sw WHERE sw.session_id = r.session_id "
+        "AND sw.worked_at >= h.created_at) ORDER BY h.id, r.session_id").fetchall()
     merged = aliases(conn)
-    task_rows = conn.execute(
-        "SELECT m.id, json_group_array(g.tag), m.created_at, r.session_id FROM task_tag g "
-        "JOIN task k ON k.id = g.task_id JOIN message m ON m.id = k.handoff_id AND m.kind = 'handoff' JOIN ("
-        "SELECT message_id, session_id FROM delivery UNION SELECT id, to_value FROM message WHERE to_type = 'session'"
-        ") r ON r.message_id = m.id WHERE g.removed_at IS NULL GROUP BY m.id, r.session_id").fetchall()
+    # Apply message tags first, then tags added to the task. INSERT OR IGNORE retains the first source.
+    rows = [(mid, raw, created, sid) for mid, raw, _, created, sid in handoffs if raw is not None]
+    rows += [(mid, raw, created, sid) for mid, _, raw, created, sid in handoffs if raw is not None]
     with conn:
-        for mid, raw, created, sid in rows + task_rows:
+        for mid, raw, created, sid in rows:
             for name in dict.fromkeys(merged.get(n, n) for n in json.loads(raw)):
                 conn.execute(
                     "INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at) "
@@ -224,7 +234,8 @@ def settle(conn) -> None:
                     "AND lower(w.work_unit_id) <> :tag "  # 티켓 키 태그를 그 티켓 작업에는 안 붙임
                     # 같은 세션이 다음 handoff 를 받은 뒤에 처음 손댄 worktree 는 그 다음 일 → 이 메시지 태그는 안 붙임
                     "AND sw.first_seen_at < COALESCE((SELECT MIN(n.created_at) FROM message n WHERE n.kind = 'handoff' "
-                    "AND n.to_type = 'session' AND n.to_value = sw.session_id AND n.created_at > :at), 1e18)",
+                    "AND n.to_type = 'session' AND n.to_type || ':' || n.to_value = 'session:' || :sid "
+                    "AND n.created_at > :at), 1e18)",
                     {"tag": name, "src": f"msg:{mid}", "at": created, "sid": sid})
         conn.execute(
             "INSERT OR IGNORE INTO work_tag (work_unit_id, tag, source, created_at, removed_at) "
@@ -242,7 +253,8 @@ def read_by_unit(conn) -> dict[str, list[str]]:
     # 티켓 작업이 된 worktree 의 옛 untracked 작업은 settle 이 태그를 옮겼으니 뺌 (목록에 두 번 나오지 않게)
     for unit, name in conn.execute(
             "SELECT g.work_unit_id, g.tag FROM work_tag g WHERE g.removed_at IS NULL AND NOT EXISTS ("
-            "SELECT 1 FROM worktree w WHERE 'untracked:' || w.path = g.work_unit_id AND w.work_unit_id <> g.work_unit_id) "
+            "SELECT 1 FROM worktree w WHERE substr(g.work_unit_id, 1, 10) = 'untracked:' "
+            "AND w.path = substr(g.work_unit_id, 11) AND w.work_unit_id <> g.work_unit_id) "
             "ORDER BY g.tag"):
         out.setdefault(unit, []).append(name)
     return out

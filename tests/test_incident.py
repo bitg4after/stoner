@@ -188,9 +188,9 @@ def test_mcp_tool_error_recorded(monkeypatch):
 
 
 def test_cli_uncaught_exception_recorded(monkeypatch):
-    from stoner import cli, entry
+    from stoner import entry, report
     monkeypatch.setattr("sys.argv", ["stoner", "status"])
-    monkeypatch.setattr(cli, "main", lambda: (_ for _ in ()).throw(KeyError("x")))
+    monkeypatch.setattr(report, "cli_status", lambda: (_ for _ in ()).throw(KeyError("x")))
     with pytest.raises(KeyError):
         entry.main()
     [rec] = lines()

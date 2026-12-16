@@ -407,6 +407,9 @@ def test_cli_status_board_and_task(conn):
     r = stoner("status", "--board")
     assert r.returncode == 0 and r.stdout.startswith("요청 할 일 1건"), r.stderr
     assert "작업 단위" not in r.stdout
+    r = stoner("status")
+    assert r.returncode == 0 and r.stdout.startswith("요청 할 일 1건"), r.stderr
+    assert "기록 없음" in r.stdout
     r = stoner("task", "set", str(tid), "--state", "waiting-session", "--next", "다른 세션 답 기다림")
     assert r.returncode == 0 and "waiting-session" in r.stdout, r.stderr
     r = stoner("status", "--json")

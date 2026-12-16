@@ -158,3 +158,16 @@ def test_cli_goal(conn, capsys, monkeypatch):
     assert "목표 #rds 만듦" in out and "바라는 상태: 운영 RDS 8.0" in out and "✓ 2. 운영 반영" in out
     with pytest.raises(SystemExit, match="근거 필요"):
         run("goal", "check", "rds", "1")
+
+
+def test_status_settles_work_tags_once(conn, monkeypatch):
+    settle = tags.settle
+    calls = []
+
+    def record_settlement(connection):
+        calls.append(connection)
+        settle(connection)
+
+    monkeypatch.setattr(tags, "settle", record_settlement)
+    report.status(conn, time.time(), "/w")
+    assert calls == [conn]
