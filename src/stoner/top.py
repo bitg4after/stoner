@@ -1081,11 +1081,16 @@ def audience_sql(audience: str) -> str:
     return {"user": _USER_SQL, "agent": f"NOT {_USER_SQL}"}.get(audience, "1")
 
 
+def session_name(title: str | None, role: str | None = None) -> str:
+    """Return the session's role or normalized title, without an ID fallback."""
+    return role or " ".join((title or "").split())
+
+
 def party_names(conn) -> dict[str, str]:
     """세션 ID → 사람이 읽는 이름: 역할(dispatcher 등) > 세션 제목. 계보·메시지 목록의 '누가 → 누구에게'."""
     names = {}
     try:
-        names.update((sid, fit(" ".join(title.split()), 16)) for sid, title in conn.execute(
+        names.update((sid, fit(session_name(title), 16)) for sid, title in conn.execute(
             "SELECT session_id, title FROM agent_session WHERE title IS NOT NULL AND title != ''"))
     except sqlite3.OperationalError:  # title 열이 없는 옛 DB
         pass

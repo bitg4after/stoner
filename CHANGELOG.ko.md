@@ -10,6 +10,8 @@
 
 - Homebrew 설치본에서 `stoner update` 를 하면 stoner launchd 작업마다 macOS "백그라운드 항목이 추가됨" 알림이 뜨던 문제 고침. plist 내용이 바뀌지 않는 작업은 그대로 둠(다시 쓰기·`bootout`·`bootstrap` 안 함). 상시 실행인 listen 만 `launchctl kickstart -k` 로 다시 띄워 새 코드로 돌게 함. 주기 작업은 바뀌지 않는 `opt` 경로를 통해 다음 회차에 새 코드로 돎.
 - `stoner top --web`: 세션 상세의 '권한 확인 기다림' 카드에서 탭 화면 미리보기와 위 안내 문구가 카드 오른쪽 밖으로 길게 넘치지 않고, 긴 줄은 카드 안에서 다음 줄로 감깁니다.
+- `stoner top --web`: '내 응답' 목록은 세션 역할, 세션 제목, 할 일 제목, 또는 질문의 첫 문장을 제목으로 보여 줍니다. 세션 ID 앞 8자리는 제목 아래에 작게 표시합니다.
+
 ### 추가
 
 - `stoner pr-digest --repo OWNER/REPO`로 내 PR과 받은 리뷰 요청을 한눈에 확인. `--slack`으로 전송 가능.

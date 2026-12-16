@@ -501,6 +501,7 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
 }
 [data-view="responses"] tr:not(.inline-detail) > :first-child { width: 5.5rem; color: var(--wait); font-weight: 650; }
 [data-view="responses"] tr:not(.inline-detail) > :last-child { width: 6rem; }
+.response-session-id { display: block; color: var(--muted); font: .78rem ui-monospace, monospace; }
 #conversation, #reply-requests {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; min-width: 0;
 }
