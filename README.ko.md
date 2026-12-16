@@ -125,6 +125,7 @@ git clone https://github.com/bitg4after/stoner.git ~/stoner   # main 브랜치 c
 | 계속 띄워 두고 보기 | `stoner top` — 할 일(요청 할 일표, 처음 열림)·세션·작업·이벤트·메시지·메모·설정 탭 |
 | PR·Jira 상태 최신으로 맞추기 | `stoner sync` (주기 sync 를 켜 두면 10분마다 자동) |
 | 이번 주·오늘 한 일 | `stoner report weekly` / `daily` (`--summarize` 요약 문장, `--open` 브라우저로, `--slack` Slack 으로) |
+| 내 PR과 받은 리뷰 요청 | `stoner pr-digest --repo OWNER/REPO` (여러 저장소는 `--repo` 반복). [분류 기준과 Slack 전송](docs/guide/periodic-check.ko.md#개인-pr-리뷰-알림) |
 | Dispatcher 주기 점검 | `stoner check` · [알림과 하루 두 번 요약 설정](docs/guide/periodic-check.ko.md) |
 | 한 달 동안 에이전트와 한 일 돌아보기 | `stoner report receipt` — 최근 30일(`--from`·`--to`·`--days`)을 감열지 영수증 모양으로: 보낸 프롬프트(Claude·Codex), 세션, 일한 날, 가장 많이 쓴 날·1시간, 잔디밭, 시간대·요일 막대, 저장소별 연 PR·머지한 PR, 티켓. `--summarize` 면 집중한 일·어려웠던 일·배운 것 추가. 프롬프트 원문은 찍지 않음(자주 쓴 짧은 프롬프트 5개는 `--short-prompts` 일 때만, 비밀값·이름 꼴은 뺌). 웹 리포트 탭의 **작업 영수증** 카드에서도 발행 |
 | 끝난 worktree 정리 | `stoner clean` (미리보기) → `stoner clean --apply` (`--ai` 면 AI 의견까지, 열린 에이전트 탭도 판정해 '닫아도 됨'만 닫음) |

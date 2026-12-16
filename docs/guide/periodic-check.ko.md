@@ -16,6 +16,16 @@
 
 `--summary`는 Claude Sonnet으로 진행·수익·대기 결정을 요약하고 Stoner의 `reports/` 폴더에 HTML을 저장합니다. `--telegram`을 함께 쓰면 설정된 Telegram 목적지에 파일을 첨부합니다. 발송 로그의 접수 ID와 채널 도착은 서로 다른 단계입니다.
 
+## 개인 PR 리뷰 알림
+
+로그인한 `gh` 계정 기준으로 열린 PR을 조회하며 Draft는 제외함. 내 PR 중 승인 완료 및 GitHub 상태가 CLEAN인 건은 바로 머지 가능, 충돌 없이 리뷰가 필요한 건은 리뷰 대기, 나머지는 확인 필요로 표시함. 받은 리뷰 요청은 내 댓글이나 리뷰 기록 유무로 구분함. 경과일은 한국 시간 기준.
+
+기본은 터미널 출력. 매일 알림을 받으려면 스케줄러에 아래 명령과 `--slack`을 함께 등록. 비공개 PR 제목과 링크도 포함되므로 기존 report 웹훅의 수신 채널 확인 필요.
+
+```sh
+stoner pr-digest --repo OWNER/REPO --repo OWNER/OTHER
+```
+
 ## macOS 등록 명령안
 
 아래 명령은 설치본에 `stoner check`가 있고 macOS의 시간대가 Asia/Seoul인 환경을 기준으로 합니다. launchd가 시스템 현지 시간으로 09:00과 22:00을 해석합니다. 실제 등록 전에 파일 생성 명령과 `plutil`로 내용을 검토합니다.
