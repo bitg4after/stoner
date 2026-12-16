@@ -128,6 +128,14 @@ def _no_detached_deliver(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_native_procs(monkeypatch):
+    """설치된 Rust stoner-procs 가 있어도 가짜 ps·lsof 출력을 쓰는 테스트가 실제 프로세스를 읽지 않게.
+    stoner-procs 경로는 tests/test_native_procs.py 가 직접 되살려 봄."""
+    from stoner import agents
+    monkeypatch.setattr(agents, "_native_procs", lambda *args: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_detached_reminders(monkeypatch):
     """메모를 바꿀 때 띄우는 미리알림 동기화 자식(reminders._spawn)을 테스트에서는 절대 띄우지 않고 인자만 기록.
     임시 HOME·DB 로는 macOS 미리알림 저장소가 격리되지 않음 — 자식이 뜨면 실제 미리알림 앱에 쓸 수 있음 (PR #174 리뷰 ⑨).

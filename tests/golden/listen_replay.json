@@ -1,0 +1,843 @@
+{
+ "steps": [
+  [
+   [
+    "55:1",
+    "routed",
+    "#1",
+    null
+   ],
+   [
+    "55:2",
+    "memo",
+    null,
+    1
+   ]
+  ],
+  [
+   [
+    "55:3",
+    "command",
+    null,
+    null
+   ],
+   [
+    "55:4",
+    "rejected",
+    null,
+    null
+   ],
+   [
+    "55:5",
+    "rejected",
+    null,
+    null
+   ]
+  ],
+  [],
+  [
+   [
+    "55:6",
+    "routed",
+    "#28",
+    null
+   ]
+  ],
+  [
+   [
+    "55:7",
+    "routed",
+    "#30",
+    null
+   ]
+  ]
+ ],
+ "sent": [
+  [
+   "reply",
+   "55",
+   "접수 ##1 → dispatcher",
+   "55:1",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "메모 #1 남김",
+   "55:2",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "· #1    방금       [ABC-12] 입금 한도",
+   "55:3",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 0 xxxxxxxx",
+   null,
+   "▸ 📮 d0000000 · ##5",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 2 xxxx",
+   null,
+   "▸ 📮 d0000000 · ##13",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 4 xxxxxxx",
+   null,
+   "▸ 📮 d0000000 · ##21",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   null,
+   "▸ 📮 d0000000 · ##9",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 3 xxxxxxxxxxxxxxxx",
+   null,
+   "▸ 📮 d0000000 · ##17",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "채널 5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   null,
+   "▸ 📮 d0000000 · ##25",
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "접수 ##28 → dispatcher",
+   "55:6",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##1 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   "55:1",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##4 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##12 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##20 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##8 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##16 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##24 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##27 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##28 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   "55:6",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##29 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   null,
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "접수 ##30 → dispatcher",
+   "55:7",
+   null,
+   []
+  ],
+  [
+   "reply",
+   "55",
+   "dispatcher 없음 (dispatcher_command 미설정) → ##30 는 대기 중. 세션에서 stoner role set dispatcher 로 맡기면 전달됨",
+   "55:7",
+   null,
+   []
+  ]
+ ],
+ "log": [
+  "받음: telegram 55:1 → routed ##1",
+  "받음: telegram 55:2 → memo memo #1",
+  "받음: telegram 55:3 → command ",
+  "거부: telegram user 999 (me) private",
+  "거부: telegram user 111 (me) group",
+  "watchdog: w0000000 깨우기 1회차 → -",
+  "watchdog: i0000000 깨우기 2회차 → -",
+  "⚠️ 세션 무응답: i0000000",
+  "보냄: ##5 → telegram",
+  "보냄: ##13 → telegram",
+  "보냄: ##21 → telegram",
+  "보냄: ##9 → telegram",
+  "보냄: ##17 → telegram",
+  "보냄: ##25 → telegram",
+  "받음: telegram 55:6 → routed ##28",
+  "watchdog: w0000000 깨우기 2회차 → -",
+  "받음: telegram 55:7 → routed ##30"
+ ],
+ "db": {
+  "message": [
+   [
+    "#1",
+    "handoff",
+    "external:telegram",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "배포 상태 확인해줘",
+    null,
+    "wake",
+    "submitted",
+    100.0,
+    259300.0
+   ],
+   [
+    "#2",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 0",
+    null,
+    "normal",
+    "submitted",
+    110.0,
+    259310.0
+   ],
+   [
+    "#3",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 0",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#4",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 0",
+    null,
+    "normal",
+    "submitted",
+    112.0,
+    259312.0
+   ],
+   [
+    "#5",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 0 xxxxxxxx",
+    null,
+    "normal",
+    "open",
+    113.0,
+    259313.0
+   ],
+   [
+    "#6",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 1",
+    null,
+    "normal",
+    "submitted",
+    110.0,
+    259310.0
+   ],
+   [
+    "#7",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 1",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#8",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 1",
+    null,
+    "normal",
+    "submitted",
+    113.0,
+    259313.0
+   ],
+   [
+    "#9",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    null,
+    "normal",
+    "open",
+    114.0,
+    259314.0
+   ],
+   [
+    "#10",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 2",
+    null,
+    "normal",
+    "submitted",
+    110.0,
+    259310.0
+   ],
+   [
+    "#11",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 2",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#12",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 2",
+    null,
+    "normal",
+    "submitted",
+    112.0,
+    259312.0
+   ],
+   [
+    "#13",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 2 xxxx",
+    null,
+    "normal",
+    "open",
+    113.0,
+    259313.0
+   ],
+   [
+    "#14",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 3",
+    null,
+    "normal",
+    "submitted",
+    111.0,
+    259311.0
+   ],
+   [
+    "#15",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 3",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#16",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 3",
+    null,
+    "normal",
+    "submitted",
+    113.0,
+    259313.0
+   ],
+   [
+    "#17",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 3 xxxxxxxxxxxxxxxx",
+    null,
+    "normal",
+    "open",
+    114.0,
+    259314.0
+   ],
+   [
+    "#18",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 4",
+    null,
+    "normal",
+    "submitted",
+    111.0,
+    259311.0
+   ],
+   [
+    "#19",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 4",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#20",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 4",
+    null,
+    "normal",
+    "submitted",
+    112.0,
+    259312.0
+   ],
+   [
+    "#21",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 4 xxxxxxx",
+    null,
+    "normal",
+    "open",
+    113.0,
+    259313.0
+   ],
+   [
+    "#22",
+    "handoff",
+    "d0000000-0000-4000-8000-000000000001",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "작업 5",
+    null,
+    "normal",
+    "submitted",
+    111.0,
+    259311.0
+   ],
+   [
+    "#23",
+    "event",
+    "w0000000-0000-4000-8000-000000000002",
+    "session",
+    "i0000000-0000-4000-8000-000000000003",
+    null,
+    "알림 5",
+    null,
+    "wake",
+    "open",
+    110.0,
+    259310.0
+   ],
+   [
+    "#24",
+    "handoff",
+    "user",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "역할 5",
+    null,
+    "normal",
+    "submitted",
+    113.0,
+    259313.0
+   ],
+   [
+    "#25",
+    "event",
+    "d0000000-0000-4000-8000-000000000001",
+    "channel",
+    "telegram",
+    null,
+    "채널 5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    null,
+    "normal",
+    "open",
+    114.0,
+    259314.0
+   ],
+   [
+    "#26",
+    "event",
+    "stoner",
+    "session",
+    "w0000000-0000-4000-8000-000000000002",
+    null,
+    "⚠️ 세션 무응답: i0000000\n메시지 6건 (##3 ##7 ##11 ##15 ##19) 10초째 안 가져감\n이유: 세션 종료됨 (프로세스 없음)\n시도: 깨울 수단 없음\n할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume i0000000-0000-4000-8000-000000000003)",
+    "#3",
+    "normal",
+    "open",
+    120.0,
+    259320.0
+   ],
+   [
+    "#27",
+    "event",
+    "stoner",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "[stoner 알림 · 관련 ##3] 사용자에게 필요한 것만 짧게 전할 것\n⚠️ 세션 무응답: i0000000\n메시지 6건 (##3 ##7 ##11 ##15 ##19) 10초째 안 가져감\n이유: 세션 종료됨 (프로세스 없음)\n시도: 깨울 수단 없음\n할 수 있는 것: 다른 세션에 넘기기 · 세션 다시 열기 (claude --resume i0000000-0000-4000-8000-000000000003)",
+    null,
+    "wake",
+    "open",
+    120.0,
+    259320.0
+   ],
+   [
+    "#28",
+    "handoff",
+    "external:telegram",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "확인했어",
+    "#25",
+    "wake",
+    "submitted",
+    130.0,
+    259330.0
+   ],
+   [
+    "#29",
+    "event",
+    "stoner",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "⏰ w0000000 가 메시지 6건 (##2 ##6 ##10 ##14 ##18) 을 1분째 안 가져감 — 쉬는 중이고 깨울 대기자 없음, stoner 의 깨우기 수단은 안 통함.\nClaude 데스크톱 앱에서 열린 세션이면 앱의 세션 메시지로 그 세션에 짧은 입력(예: 'stoner inbox 확인')을 보내 깨워 주세요. 세션 ID: w0000000-0000-4000-8000-000000000002\n5분 안에 안 가져가면 사용자에게 알림.",
+    "#2",
+    "wake",
+    "open",
+    200.0,
+    259400.0
+   ],
+   [
+    "#30",
+    "handoff",
+    "external:telegram",
+    "session",
+    "d0000000-0000-4000-8000-000000000001",
+    null,
+    "아직 처리 중?",
+    null,
+    "wake",
+    "submitted",
+    400.0,
+    259600.0
+   ]
+  ],
+  "delivery": [],
+  "outbound": [
+   [
+    "#5",
+    "telegram",
+    "55",
+    "55:904",
+    "sent",
+    1,
+    null,
+    120.0
+   ],
+   [
+    "#13",
+    "telegram",
+    "55",
+    "55:905",
+    "sent",
+    1,
+    null,
+    120.0
+   ],
+   [
+    "#21",
+    "telegram",
+    "55",
+    "55:906",
+    "sent",
+    1,
+    null,
+    120.0
+   ],
+   [
+    "#9",
+    "telegram",
+    "55",
+    "55:907",
+    "sent",
+    1,
+    null,
+    120.0
+   ],
+   [
+    "#17",
+    "telegram",
+    "55",
+    "55:908",
+    "sent",
+    1,
+    null,
+    120.0
+   ],
+   [
+    "#25",
+    "telegram",
+    "55",
+    "55:909",
+    "sent",
+    1,
+    null,
+    120.0
+   ]
+  ],
+  "inbound": [
+   [
+    "telegram",
+    "55:1",
+    "55",
+    "111",
+    null,
+    "routed",
+    "#1",
+    null,
+    100.0,
+    "배포 상태 확인해줘"
+   ],
+   [
+    "telegram",
+    "55:2",
+    "55",
+    "111",
+    null,
+    "memo",
+    null,
+    1,
+    100.0,
+    "/memo ABC-12 입금 한도"
+   ],
+   [
+    "telegram",
+    "55:3",
+    "55",
+    "111",
+    null,
+    "command",
+    null,
+    null,
+    101.0,
+    "/memos"
+   ],
+   [
+    "telegram",
+    "55:4",
+    "55",
+    "999",
+    null,
+    "rejected",
+    null,
+    null,
+    101.0,
+    "hi"
+   ],
+   [
+    "telegram",
+    "55:5",
+    "55",
+    "111",
+    null,
+    "rejected",
+    null,
+    null,
+    101.0,
+    "group"
+   ],
+   [
+    "telegram",
+    "55:6",
+    "55",
+    "111",
+    "55:909",
+    "routed",
+    "#28",
+    null,
+    130.0,
+    "확인했어"
+   ],
+   [
+    "telegram",
+    "55:7",
+    "55",
+    "111",
+    null,
+    "routed",
+    "#30",
+    null,
+    400.0,
+    "아직 처리 중?"
+   ]
+  ],
+  "memo": [
+   [
+    1,
+    "입금 한도",
+    null,
+    "ABC-12",
+    null,
+    null,
+    null
+   ]
+  ],
+  "session_role": [
+   [
+    "dispatcher",
+    "d0000000-0000-4000-8000-000000000001",
+    20.0
+   ]
+  ]
+ }
+}

@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, shared, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import engine_capabilities, engine_contract
 from stoner import guard_exception as exception_mod
@@ -278,11 +278,6 @@ _EN = {
     "범위 승인 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 범위가 생김 (scope_matching on 일 때만 허용)":
         "scoped approval request #{id}: the scope is created if the user approves it in the approval conversation "
         "within 10 minutes (pushes are allowed only with scope_matching on)",
-    "전체": "all",
-    "확인": "acked",
-    "미확인": "unread",
-    "같은 알림 {n}건 더: {ids}": "{n} more of the same notice: {ids}",
-    "#{id} 확인": "#{id} acked",
     "작업 폴더": "work folder", "Jira 티켓 주소 앞부분 (…/browse/)": "Jira ticket URL prefix (…/browse/)",
     "report 를 보낼 Slack webhook": "Slack webhook for reports", "표시 언어 ko|en": "display language ko|en",
     "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등":
@@ -1070,7 +1065,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
     rows = mailbox.inbox(conn, session, 500, time.time() - since) if since else mailbox.inbox(conn, session)
     rows = [(*r, []) for r in rows] if args.all else _inbox_order(rows)
     for m, delivered, acked, folded in rows:
-        status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
+        status = shared.text("cli.inbox_all" if args.all else "mcp.read" if acked else "mcp.unread")
         when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
         suffix, original = mailbox.head_marks(conn, m)
@@ -1090,7 +1085,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         if task_line := mailbox.assignment_line(conn, m):
             print(task_line)
         if folded:
-            print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
+            print("    " + shared.text("cli.inbox_folded", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
     # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 의 ack·착수 안내 (--all 은 남의 것도 섞여 생략)
     if not args.all:
@@ -1190,7 +1185,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
         from stoner import assignment
         assignment.record_refusal(conn, e, time.time())
         raise SystemExit(str(e))
-    print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
+    print(shared.text("mcp.acked", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
 CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
