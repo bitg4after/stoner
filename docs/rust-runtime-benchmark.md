@@ -243,3 +243,56 @@ The next implementation should preserve Python as the oracle for each port and k
 The sum is **13–27 engineer-weeks for one engineer**, a rough planning range based on the contracts above. It excludes a live rollout and support. The CLI currently registers 61 top-level parsers and the Python package contains 134 modules, so the two-command prototype gives no reliable per-command rate for the entire port.
 
 These estimates predate the second-stage implementation. The listener now has a replay test (`tests/test_listen_replay.py`) covering backlog and duplicate delivery; transport retry parity is still uncovered. The measurements above show the listener's remaining cost is in SQL and the process check, not in Python routing, so the listener loop stays in Python.
+
+## Final pass: every entry point that still starts Python
+
+This pass combines #302 (bounded CLI, MCP and Codex Stop) with #303 (Claude PreToolUse, listener process checks and query indexes), then lists every hook, CLI, MCP and periodic entry point that can still start Python.
+
+```sh
+python scripts/bench_runtime.py --remaining --rounds 40 --native-dir native/target/release
+```
+
+The fixture is one seeded temporary HOME/STONER_HOME/STONER_DB with no listener running. Timings include process startup. Frequencies are estimates from one week of the author's install, read through `stoner query`: 199 spawned workers (190 Claude), 252 agent sessions, 1,225 events, 431 handoffs, 280 inbound and 338 outbound channel messages. There is no per-hook invocation log, so tool-call rates are inferred from worker counts, at 50–200 tool calls per worker.
+
+| Path | When it runs (estimated per day) | p50 ms before → after | Decision |
+| --- | --- | ---: | --- |
+| `hook-decide`: bypass or auto mode, a tool it never waits on, or no listener key or socket | Every Bash/Edit/Write/WebFetch/MCP call in a Stoner-launched Claude worker: about 1,400–5,400 | 109.3 → 2.4 (CPU 106.3 → 1.4) | **Ported**: new `stoner-decide` |
+| `hook-decide`: default or acceptEdits mode with a listener running | The same calls, in workers outside `worker_permission_bypass_dirs` | 109.8 (exec to Python) | Keep. It reads Claude's settings rules, the DB and the remote approval. A call that reaches the wait loop will show a permission prompt anyway, so the person's answer dominates. Porting `would_prompt` (rule parsing, read-only segments) is the next candidate if default-mode workers become common. |
+| `hook-notify Notification` (async) | Idle prompts and permission dialogs: about 100–300 | 60.0 | Keep. It runs async, so it adds no turn latency. It moves tabs (cmux, herdr) and records waits through `waittab`. |
+| `hook-notify PermissionRequest` (sync) | Each permission dialog: about 35 (250 guard prompts a week) | 61.7 | Keep. It fires before a dialog that waits for a person. It writes `remote_ask` and uses the danger classifier. |
+| `hook-notify StopFailure` | Turns that end in an API error: a few | 60.1 | Keep. Rare. |
+| `hook` Claude SessionStart (delegated by `stoner-hook`) | Session start, resume, clear or compact: about 40–80 | 67.4 | Keep. Python records the agent PID with its start identity and claims lease-failover replacements. Low frequency. |
+| `hook` dispatcher UserPromptSubmit (delegated) | Each dispatcher turn: about 100–200 | 71.1 | Keep. `guard.record_prompt` stores the terminal prompt after `runask.mask` secret redaction, and `guard.on_prompt` clears relay marks. A redaction mismatch would leak secrets into other sessions' context. The cost is under 1% of a dispatcher turn. |
+| Codex Stop that ends with a question (Python follow-up) | Codex turns ending in a question: under 10 (44 Codex sessions a week) | 56.2 | Keep. Question forwarding and deduplication. The turn boundary is already recorded in Rust. |
+| `status` (full report) | Dispatcher reports and user requests: about 20–50 | 360.0 | Keep. On demand, not per turn. It assembles the task board, assignments, waits and approvals. `status --board` without those features is already Rust (3.3 ms). |
+| `who`, `lanes` | On demand: about 10–30 | 215.3, 198.0 | Keep. On demand. Both read live process and terminal state through the Python lane model, which already calls `stoner-procs`. |
+| `task`, `log`, `query` | On demand: about 20–60 | 109.8, 107.2, 107.2 | Keep. About 100 ms is Python startup. They are not per turn. |
+| MCP tools other than send, inbox, ack, memo, memos, memo_edit, memo_done and the simple board | On demand from agents | About 70 per call (one Python child per request, measured with `14efd46`) | Keep. They are on-demand reads and policy calls. The common messaging tools are already in the resident Rust server (under 1 ms). |
+| Listener management round | Every 3 s, resident | 9.75 (install-size DB, after #303) | Keep. 4.3 ms is the Rust `stoner-procs` child. Routing is about 0.15 ms per message (see "Listener loop" above). |
+| Watchdog round (launchd) | Every 60 s: 1,440 | Not timed. A round touches the channel and terminals, so the isolated fixture cannot run it without real credentials. | Keep. Once a minute is well below the per-turn bar. A round's work (cmux, herdr, channel alerts, dispatcher replacement) is Python policy. |
+| Reminders sync (launchd) | Every 5 min and on memo changes | Not timed (osascript) | Keep. Dominated by AppleScript. |
+
+Rows marked Keep miss the porting bar of roughly p50 above 10 ms on a path that runs every turn or every few seconds, or they put security parity at risk. Only `hook-decide` met the bar.
+
+### `stoner-decide`
+
+Claude workers that Stoner launches carry `STONER_HOOK_DECIDE=1`. That makes the PreToolUse `hook-decide` entry run for every Bash, Edit, Write, MultiEdit, NotebookEdit, WebFetch and MCP call. Until now that started Python each time, about 110 ms of wall and CPU time, and almost every call ended without a decision. `stoner-decide` checks the cases where `hookdecide.handle` must return no decision, using only the input and two file checks:
+
+- The event is not PreToolUse, the session is missing or empty, the agent is not Claude, or the payload is not an object.
+- `permission_mode` is set to something other than `default` or `acceptEdits`, matching Python's `payload.get("permission_mode") or "default"`.
+- The tool name is not one it waits on (`str(tool_name or "")` semantics).
+- `available()` is false: the listener's key is missing, not owned by the user, group- or world-readable, or shorter than 32 bytes, or the socket does not exist.
+
+In all of these cases it exits without output. In every other case, including malformed JSON, which Python records as an incident, it writes the input to an unlinked temporary file on stdin and `exec`s `python -m stoner.entry hook-decide`. Because it uses `exec`, the PID stays the same, and Claude's SIGTERM or SIGHUP on Esc still reaches `hookdecide`'s cleanup. `STONER_HOOK_DECIDE` other than `1` and `STONER_NO_RECORD` exit before reading input, as in Python.
+
+`hooks_install` points `hook-decide` at `stoner-decide` with the same `[ -x rust ] && exec rust || exec stoner …` fallback as the other hooks, so an install without the binary keeps working.
+
+Equivalence: `tests/test_native_decide.py` runs 23 payloads, with and without a listener key and socket (46 cases). For each case it compares stdout, exit status and every file left in the data directory (DB, incident and hook-error logs). There are no differences. It also checks which cases reach Python. Separate tests cover the marker and `STONER_NO_RECORD` exits, argument errors, and the `exec` (same PID).
+
+### Replaces #302 and #303
+
+This branch contains every commit of #302 (`perf/rust-runtime-932`, 073966c) and of #303 (`perf/rust-runtime-listen`, 155e584), rebased onto it. The only conflict was the closing paragraph of this document. It adds `stoner-decide`, this survey and a test fix (`test_shared_text` did not count `cli.*` text IDs, which failed on both earlier branches). Both earlier PRs can be closed in favour of this one.
+
+### Installed state at the time of measurement
+
+`stoner doctor` on the author's machine reported the Rust hook, MCP and scanner binaries as missing (`brew reinstall bitg4after/tap/stoner`), and Claude's PreToolUse hook as unregistered. All installed hooks therefore ran the Python fallback. That install was not changed in this pass. None of the gains above apply until the binaries are installed and `stoner setup` re-registers the hooks.

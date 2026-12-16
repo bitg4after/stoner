@@ -17,6 +17,7 @@
 
 - 웹에서 기존 Codex 확인창을 선택하면 연결된 탭 화면을 가려서 보여 줍니다. 같은 대기를 보고 있는 동안 dispatcher 알림을 한 번만 45초 유예합니다. 방향키 이동 기록은 다른 세션을 깨우지 않습니다.
 - 웹과 TUI가 같은 전송 검사를 사용합니다. 대상 변경과 웹 재시도에 따른 중복 전송을 막고, 응답 대상만 깨웁니다. 세션 목록의 30개 제한을 없애고 프로세스 조회 결과를 재사용합니다.
+- stoner 가 띄운 Claude 작업 세션이 도구를 쓸 때마다 권한 답 hook 때문에 Python 을 띄우던 것을 줄임. 새 Rust `stoner-decide` 가 결정이 나올 수 없는 호출(bypass·auto 모드, 기다리지 않는 도구, listen 없음)을 약 110 ms → 2 ms 로 끝내고, 나머지는 `exec` 로 `stoner hook-decide` 에 넘김. 업데이트 뒤 `stoner setup` 으로 hook 을 다시 등록 ([측정](docs/rust-runtime-benchmark.md#final-pass-every-entry-point-that-still-starts-python))
 
 ### 수정
 

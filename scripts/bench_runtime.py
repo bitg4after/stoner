@@ -382,6 +382,73 @@ with store.connect() as db:
     return output
 
 
+def remaining_survey(args, root):
+    """Time the hook, CLI and periodic entry points that still start Python, in one seeded fixture."""
+    seed = """
+from stoner import store
+import time
+with store.connect() as db:
+    now = time.time()
+    db.execute("INSERT INTO agent_session (session_id,agent,started_at,last_seen_at) "
+               "VALUES ('bench-claude','claude',?,?), ('bench-dispatcher','claude',?,?)", (now, now, now, now))
+    db.execute("INSERT INTO session_role (role,session_id,assigned_at) VALUES ('dispatcher','bench-dispatcher',?)", (now,))
+    db.execute("INSERT INTO spawned_work (session_id,spawned_at,title) VALUES ('bench-claude',?,'fixture')", (now,))
+    db.execute("INSERT INTO task (title,state,created_at,updated_at,next_step) "
+               "VALUES ('benchmark board','working',?,?,'check fixture')", (now, now))
+"""
+    env = fixture(root / "remaining")
+    subprocess.run([sys.executable, "-c", seed], env=env, cwd=env["HOME"], check=True)
+    decide_env = {**env, "STONER_HOOK_DECIDE": "1"}
+    home = env["HOME"]
+
+    def hook(event, session="bench-claude", **extra):
+        return {"session_id": session, "hook_event_name": event, "cwd": home, **extra}
+
+    bash = {"tool_name": "Bash", "tool_input": {"command": "git push origin HEAD"}}
+    hooks = {
+        "hook-decide, bypass mode": ("hook-decide", decide_env,
+                                     hook("PreToolUse", permission_mode="bypassPermissions", **bash)),
+        "hook-decide, auto mode": ("hook-decide", decide_env, hook("PreToolUse", permission_mode="auto", **bash)),
+        "hook-decide, default mode, no listener": ("hook-decide", decide_env,
+                                                   hook("PreToolUse", permission_mode="default", **bash)),
+        "hook-decide, read-only Bash": ("hook-decide", decide_env,
+                                        hook("PreToolUse", permission_mode="default",
+                                             tool_name="Bash", tool_input={"command": "git status"})),
+        "hook-notify Notification": ("hook-notify", env, hook("Notification", notification_type="idle_prompt",
+                                                              message="Claude is waiting for your input")),
+        "hook-notify PermissionRequest": ("hook-notify", env, hook("PermissionRequest", **bash)),
+        "hook-notify StopFailure": ("hook-notify", env, hook("StopFailure", error="rate_limit")),
+        "hook SessionStart (Claude, delegated)": ("hook", env, hook("SessionStart", source="startup")),
+        "hook UserPromptSubmit (dispatcher, delegated)": ("hook", env,
+                                                         hook("UserPromptSubmit", session="bench-dispatcher",
+                                                              prompt="status")),
+    }
+    results = {}
+    for name, (sub, case_env, payload) in hooks.items():
+        command = PYTHON + [sub, "claude"]
+        native = args.native_dir.resolve() / "stoner-hook" if args.native_dir else None
+        if sub == "hook-decide" and args.native_dir and (args.native_dir.resolve() / "stoner-decide").is_file():
+            rust = [str(args.native_dir.resolve() / "stoner-decide"), "claude"]
+            results[name] = {"python": measure(command, case_env, args.rounds, payload),
+                             "rust": measure(rust, case_env, args.rounds, payload)}
+            results[name]["rust"]["dispatch_probe"] = execution_path(rust, case_env, payload)
+            continue
+        if sub == "hook" and native:
+            command = [str(native), "claude"]
+        results[name] = {"python": measure(command, case_env, args.rounds, payload)}
+    commands = {
+        "status (full)": ["status"],
+        "who": ["who"],
+        "task": ["task"],
+        "lanes": ["lanes"],
+        "log": ["log", "-n", "20"],
+        "query": ["query", "SELECT count(*) FROM message"],
+    }
+    for name, argv in commands.items():
+        results[name] = {"python": measure(PYTHON + argv, env, args.rounds)}
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=50)
@@ -389,6 +456,7 @@ def main():
     mode.add_argument("--cli-only", action="store_true", help="measure the second-stage CLI paths")
     mode.add_argument("--stop-only", action="store_true", help="measure recorded-session Codex Stop paths")
     mode.add_argument("--listener-replay", action="store_true", help="profile Python receive/commit/reply with a fake channel")
+    mode.add_argument("--remaining", action="store_true", help="time the entry points that still start Python")
     mode.add_argument("--mcp-against", type=Path, help="compare persistent MCP against an older native binary directory")
     parser.add_argument("--listen-seconds", type=int, default=12)
     parser.add_argument("--native-dir", type=Path)
@@ -409,6 +477,10 @@ def main():
         root = Path(temp)
         if args.mcp_against:
             results.update(mcp_comparison(args, root))
+            print(json.dumps(results, indent=2))
+            return
+        if args.remaining:
+            results["remaining"] = remaining_survey(args, root)
             print(json.dumps(results, indent=2))
             return
         if args.listener_replay:

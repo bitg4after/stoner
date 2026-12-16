@@ -17,6 +17,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - Selecting a Codex prompt loads a masked view of the associated terminal. Reviewing the same permission prompt defers its dispatcher reminder once for 45 seconds. Arrow navigation stays in the audit log without waking a session.
 - Web and TUI replies share target checks and wake only the intended session. Web retries reuse a receipt. The sessions view removes the 30-row limit and reuses process scans.
+- Stoner-launched Claude workers no longer start Python on every tool call for the permission-answer hook. The new Rust `stoner-decide` ends the calls that cannot get a decision (bypass or auto mode, tools it never waits on, no listener) in about 2 ms instead of about 110 ms, and hands the rest to `stoner hook-decide` with `exec`. Run `stoner setup` after updating to re-register the hook ([benchmark](docs/rust-runtime-benchmark.md#final-pass-every-entry-point-that-still-starts-python))
 
 ### Fixed
 

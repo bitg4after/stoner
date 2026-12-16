@@ -47,7 +47,8 @@ TARGETS = {
 }
 
 
-RUST_BINS = {"hook": "stoner-hook", "hook-wait": "stoner-wait"}
+# hook-decide: stoner-decide 는 결정 없이 끝날 호출(bypass·auto 모드, 대상 밖 도구, listen 없음)만 직접 끝내고 나머지는 Python
+RUST_BINS = {"hook": "stoner-hook", "hook-wait": "stoner-wait", "hook-decide": "stoner-decide"}
 # Claude 권한 확인·입력 대기 → 채널 원격 해소 (remote.py, Python 전용). 이벤트 → async 여부.
 # PermissionRequest 는 결정을 내리지 않고 바로 끝나므로 동기여도 확인 창이 늦지 않음 (결과 출력 없음)
 # StopFailure: API 오류로 턴이 끝남(로그인 만료·사용 한도 등) → account.py. 이때는 Stop(깨우기 대기자)이 안 뜸

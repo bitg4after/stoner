@@ -18,6 +18,10 @@ name = "stoner-wait"
 path = "src/bin/wait.rs"
 
 [[bin]]
+name = "stoner-decide"
+path = "src/bin/decide.rs"
+
+[[bin]]
 name = "stoner-mcp"
 path = "src/bin/mcp.rs"
 

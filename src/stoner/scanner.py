@@ -68,7 +68,8 @@ class Crate:
 
 
 SCANNER = Crate("Rust 스캐너", ROOT / "scanner", ("stoner-scan",), "stoner-scan")
-NATIVE = Crate("Rust hook·MCP", ROOT / "native", ("stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs"),
+NATIVE = Crate("Rust hook·MCP", ROOT / "native", ("stoner-hook", "stoner-wait", "stoner-mcp", "stoner-procs",
+                                                     "stoner-decide"),
                "stoner-native",
                extra=(SHARED / "strings.json", SHARED / "mcp_tools.json"), schema_env=True, remove_stale=True)
 SRC = SCANNER.src

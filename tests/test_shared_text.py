@@ -12,7 +12,7 @@ NATIVE = SRC.parents[1] / "native" / "src"
 def test_every_text_id_used_exists():
     used = set()
     for path in [*SRC.glob("*.py"), *NATIVE.rglob("*.rs")]:
-        used |= set(re.findall(r'(?:shared\.text|\bt|text::text)\(\s*["\']((?:mcp|mailbox|ago|hook)\.[a-z_]+)["\']',
+        used |= set(re.findall(r'(?:shared\.text|\bt|text::text)\(\s*["\']((?:mcp|mailbox|ago|hook|cli)\.[a-z_]+)["\']',
                                path.read_text()))
     used |= set(re.findall(r'"text": "([a-z_.]+)"', (shared.DIR / "mcp_tools.json").read_text()))
     used |= {"ago.days", "ago.hours", "ago.minutes", "ago.now"}  # report.ago·text::ago 가 표로 부름
