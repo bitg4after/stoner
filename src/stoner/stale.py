@@ -75,31 +75,59 @@ def _old_install(exe: str, home: Path, brew: Path | None = None) -> bool:
     return not _under(exe, home)
 
 
-def scan(ps_out: str | None = None) -> list[Proc]:
-    """지금 떠 있는 stoner 프로세스 (자기 자신·부모는 뺌)."""
+def _native_rows() -> list[tuple[int, int, float, list[str]]] | None:
+    """Rust stoner-procs stoner: (pid, ppid, 시작 시각, 인자) — ps 를 띄우고 줄마다 shlex 하는 것(약 0.3초) 대신.
+    못 쓰면 None (ps 로 폴백)."""
     from stoner import agents
-    if ps_out is None:
-        ps_out = proc.run(["ps", "-axo", "pid=,ppid=,lstart=,command="],
-                          env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, check=False) or ""
+    found = agents._native_procs("stoner")
+    if found is None:
+        return None
+    rows = []
+    for pid, value in found:
+        ppid, start, args = (value.split("\t", 2) + ["", ""])[:3]
+        if not ppid.isdigit() or not start.isdigit() or not args:
+            return None
+        rows.append((pid, int(ppid), float(start), args.split("\x1f")))
+    return rows
+
+
+def _ps_rows(ps_out: str) -> list[tuple[int, int, float | None, list[str], str]]:
+    from stoner import agents
+    rows = []
+    for line in ps_out.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 8 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        if "stoner" not in parts[7]:  # _kind 는 stoner 이름이 든 인자만 봄 → shlex(줄마다 수백 µs) 전에 거름
+            continue
+        try:
+            argv = shlex.split(parts[7])
+        except ValueError:
+            argv = parts[7].split()
+        rows.append((int(parts[0]), int(parts[1]), agents._lstart(" ".join(parts[2:7])), argv, parts[7]))
+    return rows
+
+
+def scan(ps_out: str | None = None) -> list[Proc]:
+    """지금 떠 있는 stoner 프로세스 (자기 자신·부모는 뺌). macOS 는 Rust stoner-procs, 못 쓰면 ps."""
+    rows = None
+    if ps_out is None and (native := _native_rows()) is not None:
+        rows = [(pid, ppid, start, argv, " ".join(argv)) for pid, ppid, start, argv in native]
+    if rows is None:
+        if ps_out is None:
+            ps_out = proc.run(["ps", "-axo", "pid=,ppid=,lstart=,command="],
+                              env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, check=False) or ""
+        rows = _ps_rows(ps_out)
     from stoner import distribution
     me = {os.getpid(), os.getppid()}
     home = store.stoner_home()
     brew = distribution.brew_prefix()
     found = []
-    for line in ps_out.splitlines():
-        parts = line.split(None, 7)
-        if len(parts) < 8 or not parts[0].isdigit() or not parts[1].isdigit():
-            continue
-        pid, ppid = int(parts[0]), int(parts[1])
-        start = agents._lstart(" ".join(parts[2:7]))
-        try:
-            argv = shlex.split(parts[7])
-        except ValueError:
-            argv = parts[7].split()
+    for pid, ppid, start, argv, command in rows:
         if pid in me or start is None or not (k := _kind(argv)):
             continue
         kind, exe = k
-        found.append(Proc(pid, ppid, start, kind, parts[7], _old_install(exe, home, brew)))
+        found.append(Proc(pid, ppid, start, kind, command, _old_install(exe, home, brew)))
     return found
 
 
