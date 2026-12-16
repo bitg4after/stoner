@@ -25,7 +25,8 @@ v1 전에는 대기자가 시간이 다 돼 끝날 때 `waiter_token` 을 안 �
 | 상태 | 기준 | 처리 |
 |---|---|---|
 | 바쁨 | 대기자 표시 없음 + 최근 hook 활동(`watchdog_busy_sec`, 기본 60초) 또는 화면에 `esc to interrupt` | 판정 안 함. 다음 hook(도구 사용·턴 끝)에서 받음 |
-| Codex 승인 대기 | `PermissionRequest` 에서 기록한 `session_wait` 가 열려 있음 | 자동 입력을 건너뛰고, 오래된 미전달 메시지 또는 미착수 handoff 에 `/pending` 안내 표시 |
+| Codex 승인 대기 | `PermissionRequest` 에서 기록한 `session_wait` 가 열려 있고, 화면이 작업 중(`esc to interrupt`)이면서 확인 창 문구가 없는 경우가 아님 (화면을 못 읽으면 기록만 봄) | 자동 입력을 건너뛰고, 오래된 미전달 메시지 또는 미착수 handoff 에 `/pending` 안내 표시 |
+| Codex 작업 중 (확인 창 없음) | 위 `session_wait` 는 열려 있지만 화면이 작업 중이고 확인 창 문구가 없음. 승인한 긴 명령이 도는 동안 `PostToolUse` 전까지 기록이 남는 경우 | 자동 입력을 건너뛰고, `작업 중 — 다음 도구 호출 때 배달 (hook-inject)` 안내 표시 |
 | 대기자 있음 | `waiter_token` 있고 `waiter_until` 이 미래 | 보통 3초 안에 가져감. 5초 넘으면 아래 흐름 |
 | 대기자 없음 | 쉬는데 대기자 표시가 없거나 만료 | 아래 흐름 |
 | 종료 | 프로세스 없음 | cmux 탭을 알면 재워진 탭 살리기 한 번, 아니면 바로 알림 |

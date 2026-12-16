@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The watchdog no longer reports "waiting for Codex approval" while Codex runs a long command that was already approved. The `PermissionRequest` record stays open until that tool finishes, so when the screen shows `esc to interrupt` and no approval prompt, the alert now says Codex is working and the message is delivered at its next tool call (hook-inject).
+
 ### Changed
 
 - The Homebrew install now runs common `stoner` commands natively: `bin/stoner` links to the Rust `stoner-cli`. On an install-size database `ack` and `inbox` take about 5–11 ms instead of 125–145 ms. Ordinary `memo` and `send` and a simple `status --board` are native too when nothing in them needs Python (about 3.5 ms in the benchmark fixture). Workers' `stoner ack <id> --state …` without `--session` is native too. Every other command and option runs the same Python code as before through pip's console script, so output and exit status do not change. If the Rust build fails, `stoner` stays the Python script. Takes effect after `brew upgrade`.
