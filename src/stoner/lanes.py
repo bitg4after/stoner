@@ -557,12 +557,18 @@ def surface_sessions(conn, tree: list[dict], ids: dict[str, int]) -> dict[str, s
     for sid, pid in ids.items():
         by_pid[pid].add(sid)
     in_herdr = {sid for sid in ids if store.session_in_herdr(conn, sid)}
-    out = run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in by_pid)], timeout=5) if by_pid else ""
+    from stoner import agents
     by_tty = defaultdict(set)
-    for line in (out or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in by_pid and not parts[1].startswith("?"):
-            by_tty[parts[1]].update(by_pid[int(parts[0])])
+    if (native := agents.ttys(by_pid)) is not None:
+        for pid, tty in native.items():
+            if pid in by_pid and not tty.startswith("?"):
+                by_tty[tty].update(by_pid[pid])
+    else:
+        out = run(["ps", "-o", "pid=,tty=", "-p", ",".join(str(p) for p in by_pid)], timeout=5) if by_pid else ""
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) in by_pid and not parts[1].startswith("?"):
+                by_tty[parts[1]].update(by_pid[int(parts[0])])
     owners = {s["id"]: by_tty[s["tty"]] for s in surfaces if s.get("id") and s.get("tty") in by_tty}
     tty_owners = set().union(*owners.values())
     bare = {s["id"] for s in surfaces if s.get("id") and not s.get("tty")}

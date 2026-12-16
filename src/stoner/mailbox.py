@@ -41,6 +41,7 @@ _EN = {"to_value 필요": "to_value required",
        "--reassign 거부: 이 호출이 dispatcher 세션({sender})에서 왔는지 확인할 수 없음 — 기존 담당 유지":
            "--reassign refused: cannot confirm this call comes from the dispatcher session ({sender}); "
            "the current owner keeps the task",
+       "Top에서 전달받은 메시지에만 회신할 수 있습니다.": "Only the recipient of a delivered Top message can reply to it.",
        "태그는 handoff 에만": "tags only go with a handoff",
        "보호 중인 요청은 Claude 세션에만 넘길 수 있음 (받는 쪽에 도구 제한 hook 이 없음)":
            "a guarded request can only be handed to Claude sessions (the recipient has no tool-limit hook)",
@@ -106,6 +107,11 @@ def via_dispatcher(conn, sender: str, to_type: str, to_value: str | None, body: 
     """CLI·MCP send 용. 작업 세션이 채널·사람·다른 세션으로 보내면 role:dispatcher 로 바꾸고 원래 받는 곳을 머리줄에 남김.
     예외: dispatcher 가 없음(listen 을 안 쓰는 환경), 설정 off, 발신자가 세션이 아님(user·stoner 내부), dispatcher 본인, 받는 곳이 dispatcher·역할·자기 자신,
     사용자가 채널에서 이 세션에 바로 보낸 말에 대한 답장. 본문이 길면 경고만 붙임."""
+    if to_type == "top":
+        # Reply-only local destination. Never reroute a bad address to the dispatcher.
+        if not reply_to or reply_to != to_value:
+            raise ValueError(t("Top에서 전달받은 메시지에만 회신할 수 있습니다."))
+        return Routed(to_type, to_value, body, tuple(attach), None)
     if to_type == "session":
         to_value = session_target(conn, to_value or "")
     notes = []
@@ -231,7 +237,13 @@ def send(conn: sqlite3.Connection, *, kind, sender, to_type, to_value, body, now
         if kind != "reply" or not reply_to:
             raise ValueError("choices requires a reply")
         choices = reply_choices.validate(choices)
-    if kind not in KINDS or to_type not in TO_TYPES:
+    if to_type == "top":
+        from stoner import assignment, top_message
+        assignment.begin(conn)
+        if (kind != "reply" or not reply_to or reply_to != to_value or not top_message.can_reply(conn, reply_to, sender, now)
+                or _guarded_send(conn, sender, now, refs, reply_to)):
+            raise ValueError(t("Top에서 전달받은 메시지에만 회신할 수 있습니다."))
+    elif kind not in KINDS or to_type not in TO_TYPES:
         raise ValueError(f"kind={kind} to_type={to_type}")
     if to_type != "broadcast" and not to_value:
         raise ValueError(t("to_value 필요"))
@@ -370,11 +382,15 @@ def reply_target(conn: sqlite3.Connection, message_id: str,
     stoner 가 보낸 handoff(M1c 재배정, assignment.reassign)면 dispatcher 역할로.
     원 발신자가 답장하는 세션(sender) 자신이면 원 메시지의 받는 곳으로 (메일의 '보낸 편지에 답장'과 같음, #233).
     그 받는 곳도 자기 자신이면 ValueError (배달 0건이 되므로).
-    원 메시지가 없거나 발신자가 둘 다 아니면(user·stoner 알림 등) None."""
+    Top이 직접 보낸 글은 실제 수신 세션이 그 글에 회신할 때만 로컬 Top으로 보냄.
+    원 메시지가 없거나 발신자가 그 외(user·stoner 알림 등)라면 None."""
     orig = conn.execute("SELECT sender, ticket_key, kind, to_type, to_value FROM message WHERE id = ?",
                         (message_id,)).fetchone()
     if not orig:
         return None
+    if orig[0] == "user":
+        from stoner import top_message
+        return ("top", message_id, orig[1]) if top_message.can_reply(conn, message_id, sender) else None
     if orig[0] == "stoner" and orig[2] == "handoff":
         return "role", DISPATCHER_ROLE, orig[1]
     if orig[0] == EXTERNAL_PREFIX + "net":  # agentnet 으로 받아 승인한 메시지 → 보낸 에이전트

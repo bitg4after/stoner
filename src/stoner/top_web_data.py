@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from stoner import classify, digest, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_web_write
+from stoner import classify, digest, i18n, incident, lanes, lineage, mailbox, memo, palettes, reply_choices, report, store, tags, tasks, top, top_config, top_docs, top_message, top_web_write
 
 t = i18n.translator({
     "내용": "Content", "종류": "Kind", "시각": "Time", "이름": "Name", "값": "Value", "주제": "Topic", "설명": "Description", "문서": "Document", "파일": "File", "목차": "Contents",
@@ -22,10 +22,11 @@ t = i18n.translator({
     "단계": "Stage", "보낸 시각": "Sent at", "흐름": "Flow", "배정됨": "Assigned", "수락": "Accepted", "진행": "Working",
     "거절": "Declined", "실패": "Failed", "회신 {n}": "replies {n}",
     "맡은 일": "Assigned task", "지금": "Now", "버전": "Version", "환경": "Env", "외 {n}건": "+{n} more",
+    "권한": "Permission", "선택": "Choice", "질문": "Question", "답장": "Reply", "확인": "Action",
     "내 답 필요": "Needs you", "진행 중": "Working", "유휴": "Idle", "턴 끝남": "Turn ended",
     "정리": "Cleanup", "정리 가능 {n}": "can clean {n}", "확인 필요 {n}": "check {n}", "보호 {n}": "protected {n}",
     "작업 경로": "Worktrees", "티켓": "Ticket",
-    "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
+    "Codex 화면에서 확인": "Review the Codex screen", "탭에서 답해야 함": "Answer in the tab", "Codex 탭에서 답해야 함": "Answer in the Codex tab",
     "사용자 답 대기": "Waiting for your reply", "할 일 없음": "No task",
     "내 액션 필요": "Needs your action", "해야 할 일 미기록": "Action not recorded", "필요 없으면 탭 닫기": "Close the tab if not needed",
     "PR 열림": "PRs opened", "PR 머지": "PRs merged", "Jira 상태 변경": "Jira status changes",
@@ -93,6 +94,22 @@ def _resource_link(url, jira_base):
 
 
 PROMPT_LINKS_VIEW = "_top_web_prompt_links"
+TOP_REPLIES_VIEW = "_top_web_local_replies"
+
+
+def install_reply_projection(conn):
+    """Only replies explicitly addressed back to Top. Ordinary message bodies remain off limits."""
+    conn.create_function("top_web_reply_text", 1, _text, deterministic=True)
+    conn.execute(f"""
+        CREATE TEMP VIEW {TOP_REPLIES_VIEW} AS
+        SELECT r.id, top_web_reply_text(r.body) AS text, r.reply_to,
+               (SELECT reply_to FROM message WHERE id=r.reply_to) AS root,
+               EXISTS(SELECT 1 FROM message_unverified_sender u WHERE u.message_id=r.id) AS unverified
+          FROM message r
+         WHERE r.kind='reply' AND r.to_type='top' AND r.to_value=r.reply_to
+           AND EXISTS (SELECT 1 {top_message.RECEIVED} AND p.id=r.reply_to AND p.to_value=r.sender)
+           AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=r.id)
+    """)
 
 
 def install_prompt_link_projection(conn):
@@ -215,33 +232,44 @@ def _ask_fields(kind, tool, summary, options, danger, command):
     return ask
 
 
-def _open_ask(conn, session_id, now=None):
-    """그 세션이 기다리는 확인 (권한·보기·글 질문) 중 가장 최근 것. 웹에서 답할 수 있으면 token 을 붙임.
-    권한도 웹에서 허용·거부 (사용자 결정: 웹 토큰만으로, 문제가 생기면 OS 확인 창을 거치게 바꿀 예정).
-    위험 확인은 채널에선 내용을 가리지만 웹은 이 컴퓨터 화면이라 명령 원문(비밀값은 가림)을 보여 주고 한 번 더 확인.
-    채널로 안 보낸 확인창(_tab_ask)도 무엇을 기다리는지와 웹에서 못 답하는 이유(note)를 보임."""
+_PENDING = ("(state IN ('sent','forwarded') OR (state IN ('queued','posting') AND mode='hook') "
+            "OR (state='done' AND danger IS NOT NULL AND mode IS NULL AND kind='permission')) AND answered_at IS NULL")
+
+
+def _open_asks(conn, sid, now):
+    """One entry per request, never per task. A terminal wait is the fallback when no remote request is open."""
     from stoner import remote
-    now = datetime.now().timestamp() if now is None else now
-    # 위험 권한은 채널에 버튼 없이 알리기만 하고 바로 done(답 없음)이 됨 (remote.post) → 창이 열려 있는 동안 여기서 답함
-    rows = remote._rows(
-        conn, "session_id = ? AND (state IN ('sent', 'forwarded') OR (state = 'queued' AND mode = 'hook') "
-        "OR (state = 'done' AND danger IS NOT NULL "
-        "AND answered_at IS NULL AND mode IS NULL AND kind = 'permission')) ORDER BY created_at DESC LIMIT 1",
-        (session_id,))
-    if rows and rows[0]["state"] == "done" and (now - rows[0]["created_at"] > remote.ttl(conn)
-                                                or remote._moved_on(conn, rows[0])):
-        rows = []
-    if not rows:
-        return _tab_ask(conn, session_id, now)
-    row = rows[0]
-    ask = {**_ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"]),
-           "token": row["token"]}
-    if row.get("origin_at") and row["origin_at"] < row["created_at"]:
-        # 버튼 시간이 지나 새 token 으로 다시 연 창 (remote.reissue): 채널·dispatcher 가 옛 token 으로 찾아도 같은 창임을 보임
-        ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
-            "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
-            "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (session_id, row["origin_at"]))]}
-    return ask
+    limit = remote.ttl(conn)
+    rows = remote._rows(conn, f"session_id=? AND {_PENDING} AND created_at>=? ORDER BY created_at DESC,rowid DESC",
+                        (sid, now - max(limit, remote.QUESTION_TTL)))
+    found = []
+    for row in rows:
+        if now - row["created_at"] > (remote.QUESTION_TTL if row["kind"] == "question" else limit):
+            continue
+        if row["state"] == "done" and remote._moved_on(conn, row):
+            continue
+        ask = _ask_fields(row["kind"], row["tool_name"], row["summary"], row["options"], row["danger"], row["command"])
+        ask["token"] = row["token"]
+        if row.get("origin_at") and row["origin_at"] < row["created_at"]:
+            ask["reissued"] = {"since": row["origin_at"], "tokens": [old for (old,) in conn.execute(
+                "SELECT token FROM remote_ask WHERE session_id = ? AND state = 'reissued' "
+                "AND COALESCE(origin_at, created_at) = ? ORDER BY created_at", (sid, row["origin_at"]))]}
+        # A non-secret row identifier also works in read-only mode. Never put a decision token in an URL.
+        ref, = conn.execute("SELECT rowid FROM remote_ask WHERE token=?", (row["token"],)).fetchone()
+        found.append((f"request:{ref}", ask, row["created_at"]))
+    if not found and (ask := _tab_ask(conn, sid, now)):
+        since, = conn.execute("SELECT since FROM session_wait WHERE session_id=?", (sid,)).fetchone()
+        found.append((f"tab:{sid}:{since}", ask, since))
+    return found
+
+
+def _first_ask(conn, row, sid, now):
+    entries = _open_asks(conn, sid, now)
+    if entries:
+        row["pending"] = len(entries)
+        row["requestRef"] = entries[0][0]
+        return entries[0][1]
+    return None
 
 
 def _tab_ask(conn, session_id, now):
@@ -303,10 +331,12 @@ def _task_row(conn, r, now, jira_base, writable):
                facts=facts, links=[("sessions", task.owner, owner)])
     row.update(state=r.shown_state, references=_task_references(conn, task, r.tags, jira_base),
                reason=_text(" · ".join(reasons)), quiet=r.quiet_since is not None)
+    if r.choices:
+        _choice_hints(row, r.choices)
     if r.shown_state == "waiting-session":
         row["waitingNote"] = _text(task.next_step)
         row["facts"].append([t("대기 설명"), row["waitingNote"] or t("대기 대상 미기록")])
-    ask = _open_ask(conn, task.owner, now) if task.owner else None
+    ask = _first_ask(conn, row, task.owner, now) if task.owner and task.state in tasks.OPEN_STATES and not r.owner_ended else None
     if not ask and r.shown_state == "waiting-user" and not r.wait_reason and not (r.choices or {}).get("options"):
         # 세션 대기·질문 없이 손으로 둔 대기 (task set --state waiting-user): 답할 질문이 없어 '해야 할 일'(next)을 보임
         row["cells"][0] = t("내 액션 필요")
@@ -325,10 +355,14 @@ def _task_row(conn, r, now, jira_base, writable):
         if task.state == "waiting-session":
             row["stateEdit"]["waitingNote"] = _text(task.next_step)
         # 맡은 세션에 메시지 (원 handoff 에 이어서). 세션이 없거나 끝났으면 버튼을 끄고 이유를 보임
-        alive = task.owner and conn.execute(
-            "SELECT 1 FROM agent_session WHERE session_id = ? AND ended_at IS NULL", (task.owner,)).fetchone()
-        row["message"] = ({"to": task.owner, "replyTo": task.handoff_id} if alive
-                          else {"reason": "ownerEnded" if task.owner else "noOwner"})
+        if task.state in tasks.DONE_STATES:
+            row["message"] = {"reason": "taskEnded"}
+        elif task.owner and top_message.live(conn, task.owner):
+            row["message"] = {"to": task.owner, "replyTo": task.handoff_id}
+            row["binding"] = top_message.binding(conn, task)
+            row["canNote"] = not mailbox.is_dispatcher(conn, task.owner)
+        else:
+            row["message"] = {"reason": "ownerEnded" if task.owner else "noOwner"}
     return row
 
 
@@ -339,7 +373,7 @@ ASK_NOTES = {"tab": "탭에서 답해야 함", "codex": "Codex 탭에서 답해�
 def _attach_ask(row, ask, writable, sid=None):
     """sid: 그 확인창을 띄운 세션. 쓰기 모드면 탭 화면을 그대로 보고 키를 넣는 길을 붙임 (tabscreen — 기록이 없거나
     여러 개인 창, Codex·MCP·여러 보기 질문도 화면으로 답함)."""
-    if writable and sid and ask["kind"] != "reply":
+    if writable and sid and ask["kind"] not in ("action", "reply"):
         ask["screen"] = f"/api/sessions/{sid}/screen"
         ask["keys"] = f"/api/sessions/{sid}/keys"
     row["ask"] = ask  # 제목 아래 이유 줄에도 무엇을 확인해야 하는지 (내용이 없으면 어디서 답하는지)
@@ -347,10 +381,11 @@ def _attach_ask(row, ask, writable, sid=None):
     note = ask.get("note")
     # 회신 대기는 이유 줄에 이미 대기·질문이 있으면 그대로 (없을 때만 '사용자 답 대기')
     if not said and note in ASK_NOTES and (note != "reply" or not row["reason"]):
-        said = t(ASK_NOTES[note])
+        said = t("Codex 화면에서 확인") if writable and note == "codex" else t(ASK_NOTES[note])
     row["reason"] = _text(" · ".join(filter(None, (row["reason"], said))))
     if not writable:
         ask.pop("token", None)
+        ask.pop("reissued", None)
 
 
 def _taskless_waits(conn, now, writable):
@@ -361,7 +396,7 @@ def _taskless_waits(conn, now, writable):
         "SELECT s.session_id, s.title, w.since, w.reason, s.agent, s.pid FROM session_wait w "
         "JOIN agent_session s ON s.session_id = w.session_id WHERE w.cleared_at IS NULL "
         "AND w.reason IN ('permission', 'question') AND s.ended_at IS NULL AND s.continued_in IS NULL "
-        "ORDER BY w.since DESC LIMIT 30",
+        "ORDER BY w.since DESC",
     ):
         if agent != "codex" and pid and not store._alive(pid):  # tasks._view_row 과 같은 종료 판정
             continue
@@ -375,10 +410,12 @@ def _taskless_waits(conn, now, writable):
                    facts=[(t("시각"), _when(since or now))], links=[("sessions", sid, name)])
         row.update(state="waiting-user", references=[], quiet=False,
                    reason=_text(" · ".join((t("할 일 없음"), wait, t("필요 없으면 탭 닫기")))))
-        ask = _open_ask(conn, sid, now)
+        ask = _first_ask(conn, row, sid, now)
         if ask:
             ask["path"] = f"/api/sessions/{sid}/answer"
             _attach_ask(row, ask, writable, sid)
+        if writable:
+            _session_target(conn, row, sid, [])
         found.append(row)
     return found
 
@@ -411,7 +448,7 @@ def _session_now(conn, sid, now):
     ).fetchone()
     marks = ", ".join("?" for _ in tasks.OPEN_STATES)
     open_tasks = conn.execute(
-        f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC LIMIT 6",
+        f"SELECT id, title FROM task WHERE owner = ? AND state IN ({marks}) ORDER BY updated_at DESC, id DESC",
         (sid, *tasks.OPEN_STATES),
     ).fetchall()
     if wait:
@@ -426,14 +463,24 @@ def _session_now(conn, sid, now):
     return t(label) if label else "", tone, open_tasks
 
 
-def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=None):
+def _session_target(conn, row, sid, owned):
+    """Keep a task draft across tabs only when the session has one unambiguous open task."""
+    row["message"] = {"to": sid}
+    row["canNote"] = not mailbox.is_dispatcher(conn, sid)
+    if len(owned) == 1 and (task := tasks.get(conn, owned[0][0])) and task.owner == sid:
+        row["message"]["replyTo"] = task.handoff_id
+        row["binding"] = top_message.binding(conn, task)
+
+
+def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=None, *, writable=False):
     """cells arrive in the terminal order (ID, agent, title, version, env, last, worktree)."""
     title, role = conn.execute(
         "SELECT title, (SELECT role FROM session_role WHERE session_id = s.session_id ORDER BY role LIMIT 1) "
         "FROM agent_session s WHERE session_id = ?", (sid,),
     ).fetchone()
     version, env = cells[3], cells[4]
-    state, tone, open_tasks = _session_now(conn, sid, now if now is not None else datetime.now().timestamp())
+    now = now if now is not None else datetime.now().timestamp()
+    state, tone, open_tasks = _session_now(conn, sid, now)
     assigned = f"#{open_tasks[0][0]} {open_tasks[0][1]}" if open_tasks else ""
     if len(open_tasks) > 1:
         assigned += " · " + t("외 {n}건", n=len(open_tasks) - 1)
@@ -477,11 +524,126 @@ def _session_row(conn, sid, cells, jira_base, unit_tags, visible_work=None, now=
     if paths["worked"]:
         representative = paths["worked"][0][1].rstrip("/").rsplit("/", 1)[-1]
         row["worktree"] = {"name": representative, "more": len(paths["worked"]) - 1}
+    if top_message.live(conn, sid):
+        if writable:
+            _session_target(conn, row, sid, open_tasks)
+        row["reason"] = ""
+        ask = _first_ask(conn, row, sid, now)
+        if ask:
+            ask["path"] = f"/api/sessions/{sid}/answer"
+            _attach_ask(row, ask, writable, sid)
+            row["tone"] = "warn"
+            if t("내 답 필요") not in row["filters"]:
+                row["filters"].append(t("내 답 필요"))
+                row["cells"][4] = t("내 답 필요")
+        elif tone == "warn":
+            _attach_reply(conn, row, sid, open_tasks, now, writable)
+    elif writable:
+        row["message"] = {"reason": "ownerEnded"}
     return row, related
 
 
-def _session_and_work(conn, now, root, processes):
-    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, 30, 40, read_only=True, processes=processes)
+def _choice_hints(row, choices):
+    row["question"] = _text(choices.get("question"))
+    row["hints"] = [{"recommended": bool(option.get("recommended")), "impact": _text(option.get("impact"))}
+                    for option in choices.get("options", [])]
+
+
+def _attach_reply(conn, row, sid, owned, now, writable):
+    """A free-text question can be shown by reference. Only explicitly shared choices have public text."""
+    wait = conn.execute("SELECT reason,reply_id FROM session_wait WHERE session_id=? AND cleared_at IS NULL", (sid,)).fetchone()
+    if not wait or wait[0] not in lanes.ASK_REASONS:
+        return
+    choices = {}
+    if wait[1]:
+        # The question can belong to an older task. Resolve its actual handoff before looking up choices.
+        candidates = conn.execute(
+            "SELECT t.id FROM task t JOIN message m ON m.reply_to=t.handoff_id "
+            "WHERE t.owner=? AND m.sender=? AND m.id=? AND m.kind='reply'", (sid, sid, wait[1]),
+        )
+        ids = {tid for tid, in candidates}
+        owned = [entry for entry in owned if entry[0] in ids]
+    for task_id, _ in owned:
+        item = tasks.detail(conn, task_id, now, include_reply=False)
+        if item and (not wait[1] or top_message.binding(conn, item.task).get("question") == wait[1]):
+            if writable and wait[1]:
+                _session_target(conn, row, sid, [(task_id, item.task.title)])
+            choices = item.choices or {}
+            break
+    if choices:
+        _choice_hints(row, choices)
+        row["facts"].insert(0, [reply_choices.heading(), _text(reply_choices.display(choices))])
+    _attach_ask(row, {"kind": "reply", "tool": "", "summary": _text(choices.get("question")), "note": "reply",
+                      "options": [_text(option["label"]) for option in choices.get("options", [])]}, writable, sid)
+
+
+def _responses(conn, now, _root, *, writable=False):
+    """Join by session, then count actual requests before any list limits. No approval authority here."""
+    from stoner import remote
+    labels = {"permission": "권한", "choice": "선택", "question": "질문", "reply": "답장"}
+    rows = []
+    for sid, title, agent, pid, since, reason in conn.execute(
+        "SELECT s.session_id,s.title,s.agent,s.pid,w.since,w.reason FROM agent_session s "
+        "LEFT JOIN session_wait w ON s.session_id=w.session_id AND w.cleared_at IS NULL "
+        "WHERE s.ended_at IS NULL AND s.continued_in IS NULL AND (w.session_id IS NOT NULL OR "
+        f"s.session_id IN (SELECT session_id FROM remote_ask WHERE {_PENDING} AND created_at>=?))",
+        (now - max(remote.ttl(conn), remote.QUESTION_TTL),),
+    ):
+        if agent != "codex" and pid and not store._alive(pid):
+            continue
+        _, _, owned = _session_now(conn, sid, now)
+        requests = _open_asks(conn, sid, now)
+        if reason in lanes.ASK_REASONS:
+            requests.append((f"reply:{sid}:{since}", None, since))
+        for ref, ask, opened in requests:
+            name = title or sid[:8]
+            kind = t(labels.get(ask["kind"] if ask else "reply", "확인"))
+            task_title = owned[0][1] if len(owned) == 1 else name
+            links = [("sessions", sid, name), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
+            row = _row(ref, [kind, task_title, name, report.ago(opened or now, now)], tone="warn",
+                       filters=[kind, agent], links=links, facts=[(t("시각"), _when(opened or now))])
+            row.update(reason="", recipient=_text(name))
+            if writable:
+                _session_target(conn, row, sid, owned)
+            if ask:
+                ask["path"] = f"/api/sessions/{sid}/answer"
+                _attach_ask(row, ask, writable, sid)
+            else:
+                _attach_reply(conn, row, sid, owned, now, writable)
+            rows.append((opened or now, row))
+    return [t("종류"), t("제목"), t("맡은 세션"), t("시각")], [row for _, row in sorted(rows, key=lambda pair: pair[0])]
+
+
+def conversation(conn, sid, now):
+    """Public subjects, receipts, and screened text explicitly returned to this local dashboard."""
+    rows = []
+    for mid, sender, kind, subject, parent, ts, expires, delivered, acked, replied, text, root, unverified in conn.execute(
+        "SELECT m.id,m.sender,m.kind,m.subject,m.reply_to,m.created_at,m.expires_at,d.delivered_at,d.acked_at,"
+        f"EXISTS(SELECT 1 FROM temp.{TOP_REPLIES_VIEW} r WHERE r.reply_to=m.id),v.text,v.root,v.unverified "
+        "FROM message m LEFT JOIN delivery d ON d.message_id=m.id AND d.session_id=? "
+        f"LEFT JOIN temp.{TOP_REPLIES_VIEW} v ON v.id=m.id "
+        "WHERE (m.to_type='session' AND (m.sender=? OR (m.to_value=? AND (m.sender='user' OR m.kind='handoff')))) "
+        "OR (m.sender=? AND v.id IS NOT NULL) ORDER BY m.created_at DESC,m.rowid DESC LIMIT 30", (sid, sid, sid, sid),
+    ):
+        if sender == sid:
+            stage = "reply" if kind == "reply" else "activity"
+        elif replied:
+            stage = "answered"
+        elif acked is not None:
+            stage = "acknowledged"
+        elif delivered is not None:
+            stage = "delivered"
+        else:
+            stage = "expired" if expires is not None and expires <= now else "pending"
+        rows.append({"id": mid, "parent": parent, "stage": stage, "subject": _text(subject),
+                     "mine": sender == "user", "time": ts, "kind": kind, "canQuote": top_message.quote_target(conn, mid) == sid})
+        if text is not None:
+            rows[-1].update(text=text, root=root, unverified=bool(unverified))
+    return {"rows": rows[::-1]}
+
+
+def _session_and_work(conn, now, root, processes, *, writable=False):
+    sessions, work, _, _, units, worktrees = top.session_work_sections(conn, now, root, None, 40, read_only=True, processes=processes)
     session_items = {item.ref: item for item in sessions.items if item.ref}
     work_items = [item for item in work.items if item.ref]
     visible_work = {item.ref for item in work_items}
@@ -491,7 +653,7 @@ def _session_and_work(conn, now, root, processes):
     unit_tags = tags.read_by_unit(conn)
     for sid, item in session_items.items():
         cells = [value for value, _ in item.cells]
-        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now)
+        row, related = _session_row(conn, sid, cells, jira_base, unit_tags, visible_work, now, writable=writable)
         for uid in related:
             sessions_by_unit.setdefault(uid, []).append((sid, row["cells"][2]))
         session_rows.append(row)
@@ -675,7 +837,7 @@ def linked_row(conn, view, ref, now, writable):
             if row:
                 title, agent, version, env, seen = row
                 cells = [ref[:8], agent, title, version, env, report.ago(seen, now), ""]
-                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn), now=now)
+                data, _ = _session_row(conn, ref, cells, jira, tags.read_by_unit(conn), now=now, writable=writable)
                 return data
         if view == "work":
             row = conn.execute("SELECT ticket_key,title,jira_status,updated_at FROM work_unit WHERE id = ?", (ref,)).fetchone()
@@ -776,7 +938,7 @@ def _stage(kind, state):
     return t(HANDOFF_STAGES.get(state, state)) if kind == "handoff" else ""
 
 
-def _messages(conn, now, _root):
+def _messages(conn, now, _root, *, writable=False):
     names = top.party_names(conn)
     rows, threads = [], {}
     for mid, ts, kind, state, sender, to_type, target, subject, expires, delivered, acked, sent, topic, key in conn.execute(
@@ -787,7 +949,7 @@ def _messages(conn, now, _root):
         "COALESCE(m.ticket_key, parent.ticket_key) FROM message m LEFT JOIN message parent ON parent.id = m.reply_to "
         "ORDER BY m.created_at DESC, m.id DESC LIMIT 50"
     ):
-        status, tone = top.message_status(now, expires, delivered, acked, sent)
+        status, tone = (top.t("로컬 저장"), "ok") if to_type == "top" else top.message_status(now, expires, delivered, acked, sent)
         audience = top.message_audience(sender, to_type)
         route = f"{top.party(sender, names)} → {top.party(target, names, to_type)}"
         label = _message_label(kind, sender, audience)
@@ -802,6 +964,10 @@ def _messages(conn, now, _root):
                    facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}"), (t("보낸 시각"), _when(ts))],
                    links=[("sessions", target, top.party(target, names, to_type))] if to_type == "session" else [])
         row["reply"] = kind == "reply"
+        if writable and (sid := top_message.quote_target(conn, mid)):
+            row["message"] = {"to": sid, "quote": mid}
+            row["recipient"] = _text(top.party(sid, names, "session"))
+            row["canNote"] = not mailbox.is_dispatcher(conn, sid)
         if len(thread) > 1:
             row["thread"] = [
                 [_text(cid), depth, _when(cts),
@@ -919,7 +1085,7 @@ def _docs(conn, now, root):
     return [t("문서"), t("파일")], rows
 
 
-LISTS = {"tasks": _tasks, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}
+LISTS = {"tasks": _tasks, "responses": _responses, "events": _events, "messages": _messages, "memos": _memos, "docs": _docs}
 VIEWS = LISTS.keys() | {"sessions", "work", "settings", "report"}
 
 
@@ -944,14 +1110,17 @@ def views(conn, view, now, root, processes, *, writable=False):
         if view == "report":
             return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
         if view in ("sessions", "work"):
-            session_columns, sessions, work_columns, work = _session_and_work(conn, now, root, processes)
+            session_columns, sessions, work_columns, work = _session_and_work(conn, now, root, processes, writable=writable)
             results = {"sessions": (session_columns, sessions), "work": (work_columns, work)}
         elif view == "settings":
             results[view] = _settings(conn, lang, palette_name, writable)
-        elif view in ("tasks", "memos"):
+        elif view in ("tasks", "memos", "messages", "responses"):
             results[view] = LISTS[view](conn, now, root, writable=writable)
         else:
             results[view] = LISTS[view](conn, now, root)
-    return {key: {"lang": lang, "palette": palette, "columns": columns, "rows": rows,
+        if view in ("tasks", "sessions", "work"):
+            results["responses"] = _responses(conn, now, root, writable=writable)
+    badges = {"responseCount": len(results["responses"][1])} if "responses" in results else {}
+    return {key: {"lang": lang, "palette": palette, "columns": columns, "rows": rows, **badges,
                   **({"tagOptions": list(tags.definitions(conn))} if key == "tasks" and writable else {})}
             for key, (columns, rows) in results.items()}

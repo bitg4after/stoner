@@ -58,7 +58,7 @@ token 같은 낱말 때문에만 가려지던 확인은 그 세션 자신의 wor
 
 ### 폴더별 권한 확인 생략 (`worker_permission_bypass_dirs`)
 
-`stoner send --to new` 로 띄우는 작업 세션은 작업 폴더가 이 목록 안(하위 폴더 포함)이면 권한 확인 없이 시작합니다. 기본은 빈 목록이라 모든 세션이 지금처럼 확인합니다.
+`stoner send --to new` 로 띄우는 작업 세션은 작업 폴더가 이 목록 안(하위 폴더 포함)이면 권한 확인 없이 시작합니다. 기본은 빈 목록이라 모든 세션이 지금처럼 확인합니다. 기동할 때마다 지정하려면 `stoner config set worker_permission_mode explicit`를 사용합니다. 확인된 dispatcher는 승인된 폴더에서 `stoner send --kind handoff --to new:<cwd> --bypass "…"`로 그 워커의 권한 확인을 생략할 수 있습니다. 이 옵션은 작업 루트 내 보호 표시 없는 요청에 적용됩니다. 승인된 폴더에 자동으로 적용하려면 모드를 `auto`로 되돌립니다.
 
 ```
 stoner config set worker_permission_bypass_dirs '["~/stoner", "~/stoner-wt"]'   # 쉼표로 나눠도 됨

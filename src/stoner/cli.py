@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
+from stoner import account, adapters, agents, assignment, classify, external, failover, gc, git_scan, guard, hook, hooks_install, i18n, incident, install, journal, lanes, mailbox, memo, nudge, report, shared, snapshot, store, tasks, titles, trail, userrun, waittab, watchdog
 from stoner.agentnet import inbox as net_inbox
 from stoner import engine_capabilities, engine_contract
 from stoner import guard_exception as exception_mod
@@ -19,6 +19,10 @@ from stoner import workapprove
 from stoner import sync as sync_mod
 
 _EN = {
+    "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)":
+        "worker permission mode: auto (default, automatic in approved directories) | explicit (requires --bypass)",
+    "승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)":
+        "skip permission prompts for this worker in an approved directory (--to new)",
     "새 작업 세션 기본 엔진: claude(기본) | codex": "default engine for new working sessions: claude (default) | codex",
     "새 작업 세션 기본 모델 (비우면 엔진 기본값)": "default worker model (otherwise the engine default)",
     "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)":
@@ -207,6 +211,10 @@ _EN = {
     "웹에서 변경과 메시지 전송 허용 (기본)": "Enable edits and message sending in the web dashboard (default)",
     "웹에서 변경과 메시지 전송을 막음": "Disable edits and message sending in the web dashboard",
     "브라우저에서 보기 (기본)": "Use the web dashboard (default)",
+    "내 응답 먼저 열기 (--once 로 대기 목록만 출력)": "Open Needs you first (--once prints pending items only)",
+    "--responses 는 --keys 또는 --once --write 와 함께 쓸 수 없음": "--responses does not support --keys or --once --write",
+    "새 임시 Codex 대화와 함께 웹 열기": "Open a foreground dashboard with a new temporary Codex thread",
+    "--codex 는 --read-only·--once·--keys 와 함께 쓸 수 없음": "--codex cannot be used with --read-only, --once or --keys",
     "터미널 화면으로 보기": "Use the terminal dashboard",
     "실행 중인 웹 화면 종료": "Stop running web dashboards",
     "--web-stop 은 --write·--read-only·--once·--keys 와 함께 쓸 수 없음":
@@ -270,11 +278,6 @@ _EN = {
     "범위 승인 요청 #{id}: 승인 전용 대화에서 사용자가 10분 안에 승인하면 범위가 생김 (scope_matching on 일 때만 허용)":
         "scoped approval request #{id}: the scope is created if the user approves it in the approval conversation "
         "within 10 minutes (pushes are allowed only with scope_matching on)",
-    "전체": "all",
-    "확인": "acked",
-    "미확인": "unread",
-    "같은 알림 {n}건 더: {ids}": "{n} more of the same notice: {ids}",
-    "#{id} 확인": "#{id} acked",
     "작업 폴더": "work folder", "Jira 티켓 주소 앞부분 (…/browse/)": "Jira ticket URL prefix (…/browse/)",
     "report 를 보낼 Slack webhook": "Slack webhook for reports", "표시 언어 ko|en": "display language ko|en",
     "report HTML 색: random(기본, 만들 때마다 무작위) · sage · latte · tokyonight · whitegithub 등":
@@ -496,7 +499,6 @@ _EN = {
     "check: 근거 (PR URL·명령 결과·메모, 필수)": "check: evidence (PR URL, command output or note; required)",
     "사용자 요청 할 일표만 (휴대폰 답장용)": "only the user request board (short, for a phone reply)",
     "할 일표를 JSON 으로": "the request board as JSON",
-    "--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)": "--json prints only the request board (not with a ticket or --untracked)",
     "사용자 요청 할 일표: 인자 없이 보기, set 으로 상태·다음 할 일 고치기, add 로 직접 추가, heartbeat 로 내 배정 lease 갱신":
         "user request board: no args shows it, set changes state or next step, add creates one by hand, "
         "heartbeat renews my assignment's lease",
@@ -671,27 +673,8 @@ def cmd_gc(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    from stoner import memo, tasks, updates
-    conn, now = store.connect(), time.time()
-    plain = not (args.ticket or args.untracked)
-    if args.json:
-        if not plain:
-            raise SystemExit(t("--json 은 할 일표만 (티켓·--untracked 와 같이 못 씀)"))
-        print(tasks.as_json(conn, now, args.tag))
-        return
-    if plain:  # 사용자 요청 할 일표가 맨 위 (작업 단위 상세를 볼 때는 뺌). --tag 면 그 태그가 붙은 할 일만
-        print(tasks.render(conn, now, args.tag))
-        if not args.tag and (waits := memo.waiting_section(conn, now)):  # 결정 대기가 메모에만 남아 묻히지 않게
-            print("\n" + waits)
-        if args.board:
-            return
-        print()
-    print(report.status(conn, now, str(Path(args.root).expanduser()), args.ticket, args.all,
-                        untracked_only=args.untracked, tag=args.tag))
-    from stoner import stale
-    if line := stale.status_line():  # update 뒤에도 옛 코드로 떠 있는 프로세스
-        print(f"\n⚠ {line}")
-    updates.check_in_background(conn, now)  # 주기 sync 가 없으면 여기서 하루 한 번 확인
+    report.cli_status(root=args.root, ticket=args.ticket, untracked=args.untracked,
+                      json_output=args.json, tag=args.tag, board=args.board, show_all=args.all)
 
 
 def cmd_task(args: argparse.Namespace) -> None:
@@ -827,6 +810,8 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     if args.require and args.to.partition(":")[0] == "new" and not args.reply:  # new · new:<폴더> 둘 다
         raise failed(engine_capabilities.t(engine_capabilities.REQUIRE_WITH_NEW))
+    if args.bypass and (args.reply or args.to.partition(":")[0] != "new"):
+        raise failed("--bypass requires --to new")
     if args.choices is not None and not args.reply:
         raise failed("--choices requires --reply")
     try:
@@ -879,8 +864,8 @@ def cmd_send(args: argparse.Namespace) -> None:
                 msg_id, report = ingress.handoff_new(conn, sender, to_value, args.body, time.time(), kind=kind,
                                                   subject=args.subject, ticket_key=args.ticket, refs=args.ref,
                                                   priority=args.priority, engine=args.engine, model=args.model, light=args.light,
-                                                  tags=args.tag, tag_new=args.tag_new, sender_verified=verified,
-                                                  reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
+                                                  bypass=args.bypass, tags=args.tag, tag_new=args.tag_new,
+                                                  sender_verified=verified, reassign=args.reassign, supersedes=args.supersedes, lineage=lineage)
             except ValueError as e:
                 note = ""
                 if isinstance(e, ingress.OutsideRoot) and args.reassign:  # 승인 카드가 재배정 의도를 못 실어서 카드 전에 거절
@@ -956,7 +941,8 @@ def cmd_send(args: argparse.Namespace) -> None:
             print(remote.t("{old}: 버튼이 만료돼 새 token {new} 으로 다시 발급함", old=old, new=new), file=sys.stderr)
     if r.notice:
         print(r.notice, file=sys.stderr)
-    _push(conn)
+    if r.to_type != "top":
+        _push(conn)
 
 
 def _capability_plan(conn, args, sender, kind, to_type, to_value, r, herdr=None) -> dict:
@@ -1002,16 +988,16 @@ def _explain_send(conn, args, sender, kind, to_type, to_value, failed) -> None:
                 verdict=e["verdict"], mode=e["mode"], explicit=e["explicit_mode"]))
 
 
-def _push(conn) -> None:
+def _push(conn, session=None) -> None:
     """Claude 외 세션(herdr)에 깨울 메시지 알림. Claude 는 rewake 대기자·hook-inject 가 처리."""
     with conn:
-        results = adapters.push(conn, time.time())
+        results = adapters.push(conn, time.time(), session=session) if session else adapters.push(conn, time.time())
     for sid, result in results:
         print(f"  {sid[:8]}: {result}")
 
 
 def cmd_deliver(args: argparse.Namespace) -> None:
-    _push(store.connect())
+    _push(store.connect(), args.session)
 
 
 def _duration(value: str) -> float:
@@ -1059,7 +1045,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
     rows = mailbox.inbox(conn, session, 500, time.time() - since) if since else mailbox.inbox(conn, session)
     rows = [(*r, []) for r in rows] if args.all else _inbox_order(rows)
     for m, delivered, acked, folded in rows:
-        status = t("전체") if args.all else (t("확인") if acked else t("미확인"))
+        status = shared.text("cli.inbox_all" if args.all else "mcp.read" if acked else "mcp.unread")
         when = time.strftime("%m-%d %H:%M", time.localtime(m.created_at))
         to = m.to_type + (f":{m.to_value}" if m.to_value else "")
         suffix, original = mailbox.head_marks(conn, m)
@@ -1079,7 +1065,7 @@ def cmd_inbox(args: argparse.Namespace) -> None:
         if task_line := mailbox.assignment_line(conn, m):
             print(task_line)
         if folded:
-            print("    " + t("같은 알림 {n}건 더: {ids}", n=len(folded),
+            print("    " + shared.text("cli.inbox_folded", n=len(folded),
                               ids=" ".join(f"#{i}" for i in folded[:10]) + (" …" if len(folded) > 10 else "")))
     # #244: 깨우기 알림을 받은 Codex 가 읽는 곳. 열린 handoff 의 ack·착수 안내 (--all 은 남의 것도 섞여 생략)
     if not args.all:
@@ -1179,7 +1165,7 @@ def cmd_ack(args: argparse.Namespace) -> None:
         from stoner import assignment
         assignment.record_refusal(conn, e, time.time())
         raise SystemExit(str(e))
-    print(t("#{id} 확인", id=args.id) + (f" → {args.state}" if args.state else ""))
+    print(shared.text("mcp.acked", id=args.id) + (f" → {args.state}" if args.state else ""))
 
 
 CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬프트 → stdout, 예: claude -p)", "doctor_command": "top 도구의 AI 진단 명령 (stdin 점검 결과·로그 → stdout, 기본값은 dispatcher 엔진에 따름)","root": "작업 폴더", "jira_url": "Jira 티켓 주소 앞부분 (…/browse/)", "slack_webhook": "report 를 보낼 Slack webhook",
@@ -1199,6 +1185,7 @@ CONFIG_KEYS = {"summarizer": "report 요약 문단을 쓸 명령 (stdin 프롬�
                "worker_model": "새 작업 세션 기본 모델 (비우면 엔진 기본값)",
                "worker_light_engine": "--light 작업 세션 엔진: claude | codex (비우면 worker_engine)",
                "worker_light_model": "--light 작업 세션 모델 (비우면 같은 엔진의 기본 설정 사용)",
+               "worker_permission_mode": "권한 생략 모드: auto(기본, 승인된 폴더에서 자동) | explicit(--bypass 를 쓸 때만)",
                "worker_permission_bypass_dirs": "이 폴더(하위 포함)에서 띄우는 작업 세션은 권한 확인 생략: Claude bypassPermissions, "
                                                 "Codex --ask-for-approval never (sandbox 유지). JSON 목록이나 쉼표로 여럿, 기본 빈 목록. 터미널 승인 필요",
                "dispatcher_cwd": "새 dispatcher 를 띄울 고정 폴더 ({cwd}, 그 폴더의 CLAUDE.md·메모리가 읽힘. 비우면 작업 폴더)",
@@ -1407,6 +1394,11 @@ def cmd_config(args: argparse.Namespace) -> None:
         if args.action == "set":
             if args.key == "lang":
                 i18n.set_lang(conn, args.value)
+            elif args.key == "worker_permission_mode":
+                from stoner.ingress import WORKER_PERMISSION_MODES
+                if args.value not in WORKER_PERMISSION_MODES:
+                    raise SystemExit(f"{args.key}: {' | '.join(WORKER_PERMISSION_MODES)}")
+                store.set_setting(conn, args.key, args.value)
             elif args.key in ("worker_engine", "worker_light_engine"):
                 from stoner.ingress import DEFAULT_MODELS
                 if args.value not in DEFAULT_MODELS:
@@ -1602,6 +1594,10 @@ def main() -> None:
         with i18n.using_language(top_web.startup_language()):
             _main()
         return
+    if sys.argv[1:2] == ["status"]:
+        with i18n.using_language(i18n.lang()):
+            _main()
+        return
     _main()
 
 
@@ -1670,11 +1666,14 @@ def _main() -> None:
     decide_p.add_argument("agent", choices=["claude"])
     notify_p = sub.add_parser("hook-notify", help=t("Claude 권한 확인·입력 대기 hook: 채널로 원격 해소할 내용을 기록"))
     notify_p.add_argument("agent", choices=agents.AGENT_TYPES)
-    sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
+    delivery = sub.add_parser("deliver", help=t("대기 중인 깨울 메시지를 herdr 로 다시 전달 시도"))
+    delivery.add_argument("--session", metavar="ID")
     sub.add_parser("mcp", help=t("MCP 서버 (stdio) — Claude·Codex 공통 에이전트 API"))
     top_p = sub.add_parser("top", help=t("현황 웹·터미널 화면 (주기 갱신)"))
     display = top_p.add_mutually_exclusive_group()
     display.add_argument("--web", action="store_true", help=t("브라우저에서 보기 (기본)"))
+    display.add_argument("--responses", action="store_true", help=t("내 응답 먼저 열기 (--once 로 대기 목록만 출력)"))
+    display.add_argument("--codex", action="store_true", help=t("새 임시 Codex 대화와 함께 웹 열기"))
     display.add_argument("--web-stop", action="store_true", help=t("실행 중인 웹 화면 종료"))
     display.add_argument("--tui", action="store_true", help=t("터미널 화면으로 보기"))
     access = top_p.add_mutually_exclusive_group()
@@ -1864,6 +1863,8 @@ def _main() -> None:
                              "dispatcher 세션에서 session:<id> 하나에만. 없으면 dispatcher handoff 는 새 할 일"))
     send.add_argument("--engine", choices=["claude", "codex"], help="engine for --to new (overrides worker settings)")
     send.add_argument("--model", help="model for --to new (overrides settings; unconfigured alternate models require the original request)")
+    send.add_argument("--bypass", action="store_true",
+                      help=t("승인된 폴더에서 이 작업 세션의 권한 확인을 생략 (--to new)"))
     send.add_argument("--light", action="store_true", help=t("--to new에 가벼운 작업 세션 설정 사용"))
     send.add_argument("--reply", metavar="MSG_ID", help=t("해당 메시지를 보낸 세션에 답장 (자기가 보낸 메시지면 그 메시지의 받는 곳으로)"))  # external:<채널> 이면 그 채널로
     send.add_argument("--choices", metavar="JSON", help=t("답장에 선택지 첨부 (question·options)"))
@@ -2021,6 +2022,27 @@ def _main() -> None:
     config_p.add_argument("key", nargs="?", choices=list(CONFIG_KEYS))
     config_p.add_argument("value", nargs="?")
     args = parser.parse_args()
+    if args.command == "top" and args.responses:
+        from stoner import top_web
+
+        if args.keys or (args.once and args.write):
+            top_p.error(t("--responses 는 --keys 또는 --once --write 와 함께 쓸 수 없음"))
+        if args.once:
+            top_web.responses_once(args.root, args.cols)
+        elif args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        else:
+            top_web.run(args.root, args.interval, writable=not args.read_only, responses=True)
+        return
+    if args.command == "top" and args.codex:
+        from stoner import top_codex
+
+        if args.read_only or args.once or args.keys:
+            top_p.error(t("--codex 는 --read-only·--once·--keys 와 함께 쓸 수 없음"))
+        if args.interval <= 0:
+            top_p.error(t("--web 갱신 주기는 양수여야 함"))
+        top_codex.run(args.root, args.interval)
+        return
     if args.command == "top" and args.web_stop:
         from stoner import top_web
 
@@ -2046,7 +2068,7 @@ def _main() -> None:
         raise SystemExit(2)
     if hasattr(args, "root") and not args.root:
         args.root = store.work_root()
-    if args.command in ("status", "doctor", "who", "report") and sys.stdout.isatty():
+    if args.command in ("doctor", "who", "report") and sys.stdout.isatty():
         from stoner import changelog  # 업그레이드 뒤 사람이 터미널에서 처음 부른 명령에서 한 번 (hook·launchd 는 tty 아님)
         conn = store.connect()
         try:

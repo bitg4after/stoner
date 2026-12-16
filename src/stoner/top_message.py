@@ -1,0 +1,132 @@
+"""Top composes local mailbox events, never terminal keystrokes or permission answers."""
+
+import json
+
+from stoner import assignment, lanes, mailbox, tasks
+
+
+class StaleTarget(Exception):
+    """The recipient or the assignment changed while the operator was typing."""
+
+
+def binding(conn, task):
+    """Pin even a task without a handoff. A reply question belongs to just one handoff."""
+    latest = assignment.latest(conn, task.id)
+    bound = {"task": task.id, "epoch": latest[0] if latest else None}
+    if task.handoff_id:
+        question = conn.execute(
+            "SELECT w.reply_id FROM session_wait w JOIN message m ON m.id=w.reply_id "
+            "JOIN agent_session s ON s.session_id=w.session_id "
+            "WHERE w.session_id=? AND w.cleared_at IS NULL AND w.reason=? AND m.kind='reply' "
+            "AND m.reply_to=? AND m.sender=w.session_id AND m.created_at>=COALESCE(s.last_prompt_at,0) "
+            "AND m.id=(SELECT id FROM message WHERE reply_to=m.reply_to AND sender=m.sender AND kind='reply' "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+            (task.owner, lanes.REPLY_REASON, task.handoff_id),
+        ).fetchone()
+        if question:
+            bound["question"] = question[0]
+    return bound
+
+
+def live(conn, sid):
+    return conn.execute(
+        "SELECT agent FROM agent_session WHERE session_id=? AND ended_at IS NULL AND continued_in IS NULL", (sid,)
+    ).fetchone()
+
+
+# A reply to Top is local. Neither a forged user sender nor a bare top: address
+# can create the return path. Match the send receipt and the exact original delivery.
+RECEIVED = """
+    FROM message p JOIN delivery d ON d.message_id=p.id AND d.session_id=p.to_value
+    WHERE p.kind='event' AND p.sender='user' AND p.to_type='session' AND d.status='delivered'
+      AND EXISTS (SELECT 1 FROM event_log e WHERE e.kind='top_message' AND e.ts=p.created_at
+                  AND e.source IN ('web','top') AND json_valid(e.payload) AND json_extract(e.payload,'$.id')=p.id)
+      AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=p.id)
+"""
+
+
+def can_reply(conn, mid, sender, now=None):
+    return bool(sender and live(conn, sender) and conn.execute(
+        "SELECT 1 " + RECEIVED + " AND p.id=? AND p.to_value=? AND (? IS NULL OR p.expires_at IS NULL OR p.expires_at>?)",
+        (mid, sender, now, now),
+    ).fetchone())
+
+
+def quote_target(conn, mid):
+    """Messages can quote a local participant, never reply out to a channel or a group."""
+    row = conn.execute("SELECT sender,to_type,to_value,kind FROM message WHERE id=?", (mid,)).fetchone()
+    if not row:
+        return None
+    sender, kind, target, message_kind = row
+    if kind == "top" and message_kind == "reply":
+        return sender if can_reply(conn, target, sender) else None
+    if kind != "session" or sender.startswith("external:") or sender == "stoner":
+        return None
+    sid = target if sender == "user" or message_kind == "handoff" else sender
+    return sid if live(conn, sid) else None
+
+
+def check(conn, sid, reply_to=None, bound=None, quote=None):
+    agent = live(conn, sid)
+    if not agent:
+        raise StaleTarget
+    if quote is not None:
+        if quote_target(conn, quote) != sid or (reply_to is not None and bound is None):
+            raise StaleTarget
+        # A local reply links to the operator's message, which links to the assignment.
+        previous = conn.execute(
+            "SELECT CASE WHEN m.to_type='top' THEN COALESCE(p.reply_to,p.id) ELSE COALESCE(m.reply_to,m.id) END "
+            "FROM message m LEFT JOIN message p ON p.id=m.reply_to WHERE m.id=?", (quote,),
+        ).fetchone()[0]
+        if bound and (not reply_to or reply_to not in (quote, previous)):
+            raise StaleTarget
+        # Don't revive a task's old assignment from message history.
+        if conn.execute("SELECT 1 FROM assignment WHERE handoff_id=? AND ended_at IS NOT NULL", (previous,)).fetchone():
+            raise StaleTarget
+    if bound is not None:
+        task = tasks.get(conn, bound["task"])
+        if (
+            not task
+            or task.id != bound["task"]
+            or task.state not in tasks.OPEN_STATES
+            or task.owner != sid
+            or task.handoff_id != reply_to
+            or binding(conn, task) != bound
+        ):
+            raise StaleTarget
+    elif reply_to is not None:
+        # Compatibility with an already open task editor from an earlier dashboard.
+        row = conn.execute("SELECT state FROM task WHERE handoff_id=? AND owner=?", (reply_to, sid)).fetchone()
+        if not row or row[0] not in tasks.OPEN_STATES:
+            raise StaleTarget
+    return agent[0]
+
+
+def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None):
+    """Validate and enqueue in the same write transaction. Notify only after commit."""
+    assignment.begin(conn)
+    agent = check(conn, sid, reply_to, bound, quote)
+    if not body.strip() or len(body) > mailbox.BODY_LIMIT:
+        raise ValueError
+    if note and mailbox.is_dispatcher(conn, sid):  # the dispatcher always wakes on events
+        raise StaleTarget
+    question = (quote or bound.get("question")) if bound else None
+    mid = mailbox.send(
+        conn,
+        kind="event",
+        sender="user",
+        to_type="session",
+        to_value=sid,
+        subject=subject,
+        body=body.strip(),
+        now=now,
+        reply_to=reply_to or quote,
+        refs=["#" + question] if question and question != reply_to else [],
+        priority="normal" if note else "wake",
+    )
+    request, digest = receipt or (mid, None)
+    conn.execute(
+        "INSERT INTO event_log(ts,kind,summary,payload,source) VALUES (?,'top_message',?,?,?)",
+        (now, request, json.dumps({"id": mid, "digest": digest}), "web" if receipt else "top"),
+    )
+    return mid, not note and agent != "claude"

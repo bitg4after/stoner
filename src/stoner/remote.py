@@ -269,6 +269,24 @@ def _queue_worker_notice(conn, sid: str, now: float, wait_key: str | None) -> No
 
 WAIT_SUBJECT = "codex-approval-wait"
 WAIT_NOTICE_TTL = 6 * 3600
+REVIEW_GRACE = 45.0
+
+
+def review_wait(conn, sid, since, now):
+    """Defer one dispatcher reminder while the person has this exact Codex screen open.
+    This is not an answer. Never extend the grace period on refresh or on a different wait."""
+    if not conn.execute(
+        "SELECT 1 FROM session_wait w JOIN agent_session s USING(session_id) WHERE w.session_id=? "
+        "AND w.since=? AND w.reason='permission' AND w.cleared_at IS NULL AND s.agent='codex' "
+        "AND s.ended_at IS NULL AND s.continued_in IS NULL", (sid, since),
+    ).fetchone():
+        return False
+    if conn.execute("SELECT 1 FROM event_log WHERE ts>=? AND kind='top_review' AND source='web' "
+                    "AND summary=? AND json_valid(payload) AND json_extract(payload,'$.since')=?", (since, sid, since)).fetchone():
+        return False
+    conn.execute("INSERT INTO event_log(ts,kind,source,summary,payload) VALUES (?,'top_review','web',?,?)",
+                 (now, sid, json.dumps({"since": since})))
+    return True
 
 
 def _codex_wait_key(payload: dict) -> str:
@@ -290,9 +308,12 @@ def notify_dispatcher_of_waits(conn, now: float, delay: float, window: float) ->
         "JOIN spawned_work sw USING (session_id) WHERE s.agent = 'codex' AND s.ended_at IS NULL "
         "AND s.continued_in IS NULL AND sw.closed_at IS NULL AND w.reason = 'permission' AND w.cleared_at IS NULL "
         "AND w.since <= ?1 AND w.since > ?2 AND NOT EXISTS (SELECT 1 FROM message m WHERE m.sender = w.session_id "
-        "AND m.subject = ?3 AND m.created_at >= coalesce(w.dispatcher_wait_since, w.since))"
+        "AND m.subject = ?3 AND m.created_at >= coalesce(w.dispatcher_wait_since, w.since)) "
+        "AND NOT EXISTS (SELECT 1 FROM event_log e WHERE e.ts>?4 AND e.ts>=w.since "
+        "AND e.kind='top_review' AND e.source='web' AND e.summary=w.session_id "
+        "AND json_valid(e.payload) AND json_extract(e.payload,'$.since')=w.since)"
     )
-    params = (now - delay, now - window, WAIT_SUBJECT)
+    params = (now - delay, now - window, WAIT_SUBJECT, now - REVIEW_GRACE)
     if not conn.execute(candidates, params).fetchone():
         return
     # 잠금을 잡고 열린 대기와 이전 알림을 다시 확인. 여러 listen 회차와 대기를 푸는 훅 간 순서 경쟁 방지.

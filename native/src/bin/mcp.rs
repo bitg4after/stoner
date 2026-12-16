@@ -14,8 +14,11 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
+use stoner_native::memo::{
+    memo_get, memo_line, memo_row, tagged, MEMO_COLUMNS, MEMO_TITLE_PREVIEW_LIMIT,
+};
 use stoner_native::py;
-use stoner_native::{db, delegate, mailbox, python, text, Delegate};
+use stoner_native::{cli_fast, db, delegate, mailbox, python, text, Delegate};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const KINDS: [&str; 3] = ["event", "handoff", "reply"];
@@ -23,7 +26,9 @@ const KINDS: [&str; 3] = ["event", "handoff", "reply"];
 const TO_TYPES: [&str; 5] = ["session", "ticket", "worktree", "agent", "broadcast"];
 const TTL: f64 = 3.0 * 86400.0;
 const BODY_LIMIT: usize = 4000;
-const NATIVE_TOOLS: [&str; 7] = [
+const NATIVE_TOOLS: [&str; 9] = [
+    "status",
+    "routine",
     "send",
     "inbox",
     "ack",
@@ -333,163 +338,20 @@ fn ack(conn: &Connection, a: &Args, now: f64, en: bool, states: &[String]) -> R<
     if state.is_some_and(|s| !states.iter().any(|x| x == s)) {
         return delegate("도구 정의에 없는 state");
     }
-    if state.is_some() {
-        return delegate("할 일표 → tasks.on_ack");
+    if let Some(state) = state {
+        return Ok(cli_fast::ack(conn, id, &sid, state, now, en)?.trim_end_matches('\n').to_owned());
     }
-    let tx = conn.unchecked_transaction()?;
-    // mailbox.STATELESS_ACK_SQL: 끝난 handoff 의 확인 시각(완료 시각·옛 기록의 완료 상한)은 다시 읽어도 안 옮김
-    tx.execute(
-        "UPDATE delivery SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND (acked_at IS NULL OR NOT EXISTS \
-         (SELECT 1 FROM message WHERE id = ?2 AND kind = 'handoff' AND state IN ('completed', 'failed', 'declined')))",
-        params![now, id, sid],
-    )?;
-    tx.commit()?;
+    mailbox::ack_stateless(conn, id, &sid, now)?;
     Ok(text::text("mcp.acked", en, &[("id", id)]))
 }
 
 // ---------- memo ----------
-
-struct Memo {
-    id: i64,
-    body: String,
-    unit: Option<String>,
-    created_at: f64,
-    done_at: Option<f64>,
-    /// memo.Memo.special: 종류·근거·기한·사용자용 표시가 있거나 머리표로 시작 → 줄 모양·검사가 달라서 Python 에 넘김
-    special: bool,
-}
-
-const MEMO_COLUMNS: &str =
-    "id, body, work_unit_id, created_at, done_at, kind, source, until_at, for_user";
-
-/// memo._BODY_TAGS: 본문이 이걸로 시작하면 종류가 있는 메모 (approved 는 근거 확인이 필요) → Python
-const MEMO_TAGS: [&str; 8] = [
-    "[APPROVED]",
-    "[PENDING]",
-    "[DONE]",
-    "[NOTE]",
-    "[승인]",
-    "[대기]",
-    "[완료 기록]",
-    "[완료]",
-];
-
-fn tagged(body: &str) -> bool {
-    let head = body.trim_start();
-    MEMO_TAGS.iter().any(|t| head.starts_with(t))
-}
 
 /// 종류·근거·기한·사용자용·묶어 보기 인자가 있으면 Python (memo.add·edit 의 approved 근거 확인, memo.by_kind)
 fn kind_args(a: &Args) -> bool {
     ["kind", "source", "until", "for_user", "by_kind"]
         .iter()
         .any(|k| a.get(*k).is_some_and(|v| !v.is_null()))
-}
-
-fn memo_row(r: &rusqlite::Row) -> rusqlite::Result<Memo> {
-    let body: String = r.get(1)?;
-    let kind: Option<String> = r.get(5)?;
-    let source: Option<String> = r.get(6)?;
-    let until: Option<f64> = r.get(7)?;
-    let for_user: Option<i64> = r.get(8)?;
-    let special = kind.is_some_and(|k| !k.is_empty())
-        || source.is_some_and(|s| !s.is_empty())
-        || until.is_some()
-        || for_user.is_some_and(|f| f != 0)
-        || tagged(&body);
-    Ok(Memo {
-        id: r.get(0)?,
-        body,
-        unit: r.get(2)?,
-        created_at: r.get(3)?,
-        done_at: r.get(4)?,
-        special,
-    })
-}
-
-fn memo_get(conn: &Connection, id: i64) -> R<Option<Memo>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {MEMO_COLUMNS} FROM memo WHERE id = ?"),
-            [id],
-            memo_row,
-        )
-        .optional()?)
-}
-
-/// memo._unit_for: cwd 가 속한 가장 깊은 worktree 의 (작업 단위, 경로). 기준 checkout 은 작업 단위로 안 봄
-fn unit_for(conn: &Connection, cwd: &str) -> R<(Option<String>, Option<String>)> {
-    let mut stmt =
-        conn.prepare("SELECT path, work_unit_id, is_base FROM worktree WHERE removed_at IS NULL")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })?;
-    let mut best: Option<(String, String, i64)> = None;
-    for row in rows {
-        let (path, unit, is_base) = row?;
-        let inside = cwd == path || cwd.starts_with(&format!("{}/", path.trim_end_matches('/')));
-        if inside
-            && best
-                .as_ref()
-                .is_none_or(|b| path.chars().count() > b.0.chars().count())
-        {
-            best = Some((path, unit, is_base));
-        }
-    }
-    Ok(match best {
-        None => (None, None),
-        Some((path, unit, is_base)) => ((is_base == 0).then_some(unit), Some(path)),
-    })
-}
-
-// Match the title preview length in Python's memo.py.
-const MEMO_TITLE_PREVIEW_LIMIT: usize = 80;
-
-fn memo_line(m: &Memo, now: f64, root: &str, en: bool) -> String {
-    let unit = match m.unit.as_deref().filter(|u| !u.is_empty()) {
-        None => "-".to_string(),
-        Some(u) => {
-            let u = u.strip_prefix("untracked:").unwrap_or(u);
-            u.strip_prefix(&format!("{}/", root.trim_end_matches('/')))
-                .unwrap_or(u)
-                .to_string()
-        }
-    };
-    let mark = if m.done_at.is_some_and(|x| x != 0.0) {
-        "✓"
-    } else {
-        "·"
-    };
-    let lines = py::splitlines(&m.body);
-    let first = lines.first().copied().unwrap_or("");
-    let title = if first.chars().count() > MEMO_TITLE_PREVIEW_LIMIT {
-        first
-            .chars()
-            .take(MEMO_TITLE_PREVIEW_LIMIT - 1)
-            .collect::<String>()
-            + "…"
-    } else {
-        first.to_string()
-    };
-    let note = if lines.len() > 1 {
-        let n = (lines.len() - 1).to_string();
-        format!("  ({})", text::text("mcp.memo_more_lines", en, &[("n", &n)]))
-    } else {
-        String::new()
-    };
-    format!(
-        "{} #{:<4} {:<8} [{}] {}{}",
-        mark,
-        m.id,
-        text::ago(Some(m.created_at), now, en),
-        unit,
-        title,
-        note
-    )
 }
 
 // Let Python validate explicit titles and produce the hint for long untitled input.
@@ -501,29 +363,21 @@ fn needs_memo_formatting(a: &Args, body: &str) -> bool {
 
 impl Server {
     fn memo_add(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
+        if kind_args(a) {
+            return delegate("memo kind, grant or user-facing metadata");
+        }
         let body = s_req(a, "body")?;
-        if !a.get("title").is_some_and(|value| value.as_str().is_some_and(|title| !title.trim().is_empty())) {
-            return delegate("제목 없는 새 메모"); // Python 이 '제목 필수' 로 거절
+        let title = s_req(a, "title")?;
+        let original_body = py::strip(body);
+        // memo.with_title preserves embedded and leading body whitespace. Ordinary normalized bodies
+        // are the shared path; keep Python's exact title/body formatting for the rest.
+        if original_body != body {
+            return delegate("memo body whitespace");
         }
-        if needs_memo_formatting(a, body) {
-            return delegate("메모 제목 처리");
-        }
-        if kind_args(a) || tagged(body) {
-            return delegate("종류가 있는 메모");
-        }
-        let ticket = s_truthy(a, "ticket")?;
-        let author = session(a)?;
-        let cwd = std::env::current_dir().map_err(|e| Delegate(e.to_string()))?;
-        let (unit, path) = unit_for(conn, &cwd.to_string_lossy())?;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO memo (body, author, work_unit_id, worktree_path, created_at) VALUES (?, ?, ?, ?, ?)",
-            params![py::strip(body), author, ticket.map(String::from).or(unit), path, now],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        let m = memo_get(conn, id)?.ok_or(Delegate("방금 남긴 메모가 없음".into()))?;
-        Ok(text::text("mcp.memo_saved", en, &[]) + "\n" + &memo_line(&m, now, &self.root, en))
+        let saved = cli_fast::save_memo(conn, cli_fast::MemoInput {
+            title, body, author: session(a)?, ticket: s_truthy(a, "ticket")?, root: &self.root,
+        }, now, en)?;
+        Ok(text::text("mcp.memo_saved", en, &[]) + "\n" + saved.trim_end_matches('\n'))
     }
 
     fn memo_edit(&self, conn: &Connection, a: &Args, now: f64, en: bool) -> R<String> {
@@ -640,6 +494,25 @@ impl Server {
             }
         }
         match name {
+            "status" if a.get("board") == Some(&Value::Bool(true))
+                && s_truthy(a, "ticket")?.is_none() && s_truthy(a, "tag")?.is_none() =>
+            {
+                Ok(cli_fast::status_board(conn, now, en)?.trim_end_matches('\n').to_owned())
+            }
+            "routine" if s_opt(a, "operation")? == Some("memo") => {
+                let sid = session(a)?.filter(|sid| !sid.is_empty()).ok_or_else(|| Delegate("session required".into()))?;
+                if !db::session_exists(conn, &sid)? {
+                    return delegate("routine session must exist");
+                }
+                let Some(mut args) = a.get("arguments").and_then(Value::as_object).cloned() else {
+                    return delegate("routine arguments");
+                };
+                if args.keys().any(|key| !["body", "title", "kind", "ticket", "for_user"].contains(&key.as_str())) {
+                    return delegate("restricted routine memo arguments");
+                }
+                args.insert("session".into(), sid.into());
+                self.memo_add(conn, &args, now, en)
+            }
             "send" => send(conn, a, now, en),
             "inbox" => inbox(conn, a, en),
             "ack" => ack(conn, a, now, en, states),

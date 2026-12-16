@@ -49,8 +49,9 @@ _EN = {
     "받은 변경 {n}개": "{n} new commits",
     "의존성이 바뀜 → 다시 설치": "dependencies changed → reinstalling",
     "hook·MCP·스킬·스캐너 다시 확인": "re-checking hooks, MCP, skill and scanner",
-    "hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜":
-        "hooks and periodic sync use the new code right away. Restart agent sessions to reload the MCP server",
+    "hook·주기 sync 는 새 코드를 사용함. 실행 중인 Claude Code 에서는 /mcp → stoner → Reconnect, 등록 경로가 바뀌었거나 다른 에이전트면 세션을 다시 시작":
+        "Hooks and periodic sync use the new code. In a running Claude Code session, use /mcp → stoner → Reconnect. "
+        "Restart the session if the registered command changed or if you use another agent.",
     "- cmux 자동 승인 규칙 (~/.claude/settings.json permissions.allow 의 stoner 가 넣은 cmux 규칙)":
         "- cmux auto-approve rules (the cmux rules stoner added to permissions.allow in ~/.claude/settings.json)",
     "- hook (Claude ~/.claude/settings.json · Codex ~/.codex/hooks.json 의 stoner 항목만)":
@@ -300,10 +301,11 @@ def _ensure_listen() -> None:
         return
     domain = f"gui/{os.getuid()}"
     plist = install.LAUNCH_AGENTS / f"{install.LISTEN_LABEL}.plist"
-    if not plist.is_file() or install.agent_loaded(domain, install.LISTEN_LABEL, "/bin/launchctl"):
+    if not plist.is_file():
         return
     try:
-        _bootstrap(domain, install.LISTEN_LABEL, plist)
+        if not install.agent_loaded(domain, install.LISTEN_LABEL, "/bin/launchctl"):
+            _bootstrap(domain, install.LISTEN_LABEL, plist)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(t("listen 을 다시 올리지 못함: {error} — `stoner install-listen` 으로 다시 등록", error=exc),
               file=sys.stderr)
@@ -459,10 +461,7 @@ def _brew_update(brew: str, prefix: Path | None) -> int:
                 reason=guard_exception.blocker() or "-"), file=sys.stderr)
         return 1
     print(command)
-    try:
-        return _brew_update_locked(brew, prefix, migrating)
-    finally:
-        _ensure_listen()
+    return _brew_update_locked(brew, prefix, migrating)
 
 
 def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
@@ -476,6 +475,7 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
             except BlockingIOError:
                 print(t("Homebrew 업데이트가 이미 진행 중"), file=sys.stderr)
                 return 1
+            restart.callback(_ensure_listen)  # On failure, check after rollback and before releasing the lock.
             paths = {}
             if os.environ.get("STONER_HOME") or store.stoner_home() != lock_dir:
                 paths["STONER_HOME"] = str(store.stoner_home().resolve())
@@ -497,6 +497,7 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
                 link.unlink()
             rollback.pop_all()
             restart.pop_all()
+            _ensure_listen()
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
         print(t("Homebrew 업데이트 실패: {error}", error=exc), file=sys.stderr)
         return 1
@@ -505,7 +506,7 @@ def _brew_update_locked(brew: str, prefix: Path | None, migrating: bool) -> int:
     command = shutil.which("stoner")
     if not command or Path(command).resolve() != exe.resolve():
         print(t("PATH 에서 {exe} 를 먼저 사용", exe=exe))
-    print(t("hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜"))
+    print(t("hook·주기 sync 는 새 코드를 사용함. 실행 중인 Claude Code 에서는 /mcp → stoner → Reconnect, 등록 경로가 바뀌었거나 다른 에이전트면 세션을 다시 시작"))
     subprocess.run([str(exe), "doctor", "--compact"], stdin=subprocess.DEVNULL, env=env)
     return 0
 
@@ -572,10 +573,11 @@ def update() -> int:
         subprocess.run(_stoner() + sub)
     if install.listen_plist_path().exists():  # 떠 있는 listen 은 예전 코드를 계속 씀
         install.restart_listen()
-    print(t("hook·주기 sync 는 바로 새 코드로 돎. MCP 서버는 에이전트 세션을 다시 시작해야 바뀜"))
+    print(t("hook·주기 sync 는 새 코드를 사용함. 실행 중인 Claude Code 에서는 /mcp → stoner → Reconnect, 등록 경로가 바뀌었거나 다른 에이전트면 세션을 다시 시작"))
     # 이 프로세스는 옛 코드라 목록도 새 프로세스에서 (listen 은 방금 다시 띄워서 빠짐)
     subprocess.run([sys.executable, "-c", "from stoner import stale, store\n"
                     "for line in stale.report(store.connect()): print(line)"])
+    subprocess.run(_stoner() + ["doctor", "--compact"], stdin=subprocess.DEVNULL)
     return 0
 
 

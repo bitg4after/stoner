@@ -231,7 +231,8 @@ def test_update_restarts_registered_listen(tmp_path, monkeypatch):
     # 새 코드로 스키마를 맞추는 일이 hook·MCP 재확인보다 먼저, 옛 코드 프로세스 목록은 listen 재시작 뒤 마지막에
     py = [i for i, c in enumerate(calls) if c[0] == sys.executable]
     assert "own_schema=True" in calls[py[0]][2] and calls.index(["true", "install-scanner", "--no-rust-install"]) > py[0]
-    assert "stale.report" in calls[-1][2] and calls.index(kick[0]) < len(calls) - 1
+    assert "stale.report" in calls[-2][2] and calls.index(kick[0]) < len(calls) - 2
+    assert calls[-1] == ["true", "doctor", "--compact"]
 
 
 def test_listen_restart_needs_registration(capsys):
@@ -668,6 +669,9 @@ fi
     launchctl_commands = []
 
     def fake_run(argv, *args, **kwargs):
+        if argv == [str(exe), "doctor", "--compact"]:
+            with calls.open("a") as log:
+                log.write("doctor --compact\n")
         if argv[0] not in ("launchctl", "/bin/launchctl"):
             return real_run(argv, *args, **kwargs)
         launchctl_commands.append(argv[0])
@@ -942,7 +946,8 @@ def test_brew_update_leaves_listen_up_even_if_it_was_down(fake_homebrew, monkeyp
     monkeypatch.setenv("TEST_UNLOADED_LABEL", install.LISTEN_LABEL)
 
     assert lifecycle.update() == 0
-    assert f"bootstrap gui/{os.getuid()} {plists[1]}" in calls.read_text().splitlines()
+    log = calls.read_text().splitlines()
+    assert log.index(f"bootstrap gui/{os.getuid()} {plists[1]}") < log.index("doctor --compact")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")

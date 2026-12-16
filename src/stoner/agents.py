@@ -104,8 +104,27 @@ def _lstart(text: str) -> float | None:
         return None
 
 
+def _sysctl_starts(pids: list[int]) -> dict[int, float] | None:
+    """macOS: ps 없이 sysctl(KERN_PROC_PID) 로 읽은 pid → 시작 시각 (ps lstart 처럼 초 단위로 버림).
+    listen 관리 흐름이 3초마다 부름: 살아 있는 Claude 세션이 수십 개면 `ps -p <pid…>` 한 번이 CPU 를 0.2초 가까이 씀.
+    자기 pid 도 못 읽으면 sysctl 을 못 쓰는 것으로 보고 None (ps 로 폴백)."""
+    import sys
+    from stoner import proc
+    if sys.platform != "darwin":
+        return None
+    if not (own := proc._darwin_probe(os.getpid())) or not own[0]:
+        return None
+    starts = {}
+    for pid in pids:
+        if (found := proc._darwin_probe(pid)) and found[0]:
+            starts[pid] = float(found[0].partition(".")[0])
+    return starts
+
+
 def _start_times(pids: list[int]) -> dict[int, float] | None:
     """pid → 프로세스 시작 시각. ps 를 못 띄우면 None. 이미 끝난 pid 는 결과에 없음."""
+    if (starts := _sysctl_starts(pids)) is not None:
+        return starts
     out = run(["ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, pids))],
               env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, check=False)
     if out is None:
@@ -155,10 +174,55 @@ def _claude_live(skipped: list | None = None) -> dict[str, int] | None:
     return live
 
 
+PROCS_HEADER = "stoner-procs 1"
+
+
+def _native_procs(*args: str) -> list[tuple[int, str]] | None:
+    """Rust stoner-procs 의 `<pid>\t<값>` 줄 — ps·lsof 를 띄우지 않고 libproc 으로 읽음. macOS 이고 설치된 바이너리가
+    약속한 첫 줄을 낼 때만. 못 쓰면 None (부르는 쪽이 ps·lsof 로 폴백)."""
+    import sys
+    from stoner import scanner
+    if sys.platform != "darwin":
+        return None
+    exe = scanner.installed_path(scanner.NATIVE, "stoner-procs")
+    if not os.access(exe, os.X_OK):
+        return None
+    out = run([str(exe), *args], timeout=10)
+    head, _, rest = (out or "").partition("\n")
+    if head != PROCS_HEADER:
+        return None
+    found = []
+    for line in rest.splitlines():
+        pid, sep, value = line.partition("\t")
+        if not sep or not pid.isdigit():
+            return None
+        found.append((int(pid), value))
+    return found
+
+
+def _native_codex_files(sessions: str) -> list[tuple[int, str]] | None:
+    """(codex pid, 연 파일 경로) — ps·lsof(합쳐 CPU 70~80ms) 대신 stoner-procs."""
+    return _native_procs("codex-files", sessions)
+
+
+def ttys(pids) -> dict[int, str] | None:
+    """pid → 제어 터미널 이름(ps -o tty 와 같음, 없는 pid 는 빠짐) — stoner-procs 로. 못 쓰면 None.
+    `ps -p <pid…>` 는 pid 가 수십 개면 CPU 를 0.2초 가까이 씀."""
+    pids = [int(p) for p in pids]
+    if not pids:
+        return {}
+    found = _native_procs("ttys", ",".join(map(str, pids)))
+    return None if found is None else dict(found)
+
+
 def _codex_live() -> dict[str, int] | None:
     """실행 중인 codex 프로세스가 열어 둔 ~/.codex/sessions/**/rollout-*-<세션 ID>.jsonl.
     Codex 는 대화들이 app-server 데몬 pid 하나를 같이 써서 pid 만으로는 어느 대화가 열려 있는지 모름.
     ps·lsof 를 못 띄우면 None (폴백)."""
+    sessions = str(Path.home() / ".codex" / "sessions") + "/"
+    if (files := _native_codex_files(sessions.rstrip("/"))) is not None:
+        return {m.group(1): pid for pid, path in files
+                if path.startswith(sessions) and (m := ROLLOUT_RE.search(path))}
     out = run(["ps", "-axo", "pid=,comm="])
     if out is None:
         return None
@@ -169,7 +233,6 @@ def _codex_live() -> dict[str, int] | None:
     out = run(["lsof", "-p", ",".join(pids), "-Fpn"], timeout=10, check=False)
     if not out or not out.startswith("p"):
         return None
-    sessions = str(Path.home() / ".codex" / "sessions") + "/"
     live, pid = {}, 0
     for line in out.splitlines():
         if line.startswith("p"):
