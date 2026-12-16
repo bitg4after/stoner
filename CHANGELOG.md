@@ -6,6 +6,9 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
 ### Added
 
 - Run `stoner pr-digest --repo OWNER/REPO` to see your PRs and requested reviews. Add `--slack` to post the digest.
