@@ -1757,6 +1757,9 @@ def _main() -> None:
     cdx = cd.add_mutually_exclusive_group()
     cdx.add_argument("--revoke", metavar="ID", help=t("이 기기 연결을 끊음"))
     cdx.add_argument("--revoke-others", action="store_true", help=t("이 기기만 남기고 모두 끊음"))
+    prs = sub.add_parser("pr-digest", help="Show my open PRs and incoming review requests")
+    prs.add_argument("--repo", action="append", required=True, metavar="OWNER/REPO")
+    prs.add_argument("--slack", action="store_true", help=t("Slack webhook 으로 보냄"))
     check_p = sub.add_parser("check", help="Read-only periodic checks, with optional notification or HTML summary")
     check_p.add_argument("--repo", action="append", default=[], help="GitHub OWNER/REPO (repeatable; default bitg4after/stoner)")
     check_p.add_argument("--bfc-export", type=Path, help="local BFC SQLite export directory")
@@ -2133,6 +2136,9 @@ def _main() -> None:
     elif args.command == "query":
         from stoner import query
         raise SystemExit(query.main(args.sql, args.tables, args.limit, args.json, args.raw))
+    elif args.command == "pr-digest":
+        from stoner import pr_digest
+        pr_digest.run(args.repo, args.slack)
     elif args.command == "check":
         from stoner import periodic_check
         if args.telegram and not args.summary:
