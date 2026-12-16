@@ -7,6 +7,7 @@
   <link id="favicon" rel="icon" type="image/svg+xml" href="@FAVICON@">
   <link rel="stylesheet" href="/dashboard.css">
   <link rel="stylesheet" href="/clean.css">
+  <script src="/conversation.js" defer></script>
   <script src="/dashboard.js" defer></script>
   <script src="/clean.js" defer></script>
 </head>
@@ -57,6 +58,25 @@
             <h2 id="detail-title"></h2>
             <button id="close" type="button" aria-label="상세 닫기">×</button>
           </header>
+          <section id="conversation" hidden>
+            <div id="reply-requests"></div>
+            <div id="reply-preview"></div>
+            <div id="reply-history" role="log" aria-live="polite"></div>
+            <form id="reply-compose" hidden>
+              <div class="reply-to">
+                <strong id="reply-target"></strong>
+                <select id="reply-mode"></select>
+              </div>
+              <div id="reply-quote" hidden></div>
+              <textarea id="reply-body" rows="3" maxlength="4000" required></textarea>
+              <div class="reply-footer">
+                <span id="reply-help"></span>
+                <button id="reply-send" type="submit"></button>
+              </div>
+            </form>
+            <div id="reply-status" role="status"></div>
+            <button id="reply-move" type="button" hidden></button>
+          </section>
           <div id="session-tags" hidden></div>
           <nav id="references" aria-label="관련 링크" hidden></nav>
           <button id="edit-task-state" type="button" hidden></button>

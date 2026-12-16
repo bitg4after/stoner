@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_tools, updates
+from stoner import adapters, agents, classify, guard_exception, i18n, lineage, mailbox, memo, peer, prod, report, stale, store, tags, tasks, titles, top_config, top_docs, top_message, top_tools, updates
 
 _EN = {
     "작업 세션 권한 생략 폴더": "Worker folders without permission prompts",
@@ -208,7 +208,13 @@ _EN = {
     "티켓 없는 작업": "work has no ticket", "열기 {url}": "opened {url}", "열기 실패: {err}": "open failed: {err}",
     "복사됨 {text}": "copied {text}", "복사 실패: {err}": "copy failed: {err}",
     "열 수 없는 항목": "nothing to open", "보내기 취소": "send cancelled", "빈 메시지": "empty message",
-    "#{mid} 보냄 (참고 정보로 전달됨)": "#{mid} sent (delivered as reference info)",
+    "#{mid} 보냄 · 우편함 저장, 수신 미확인": "#{mid} queued · receipt pending",
+    "대상 변경 또는 종료 · 전송 안 함 · 초안 유지": "Target changed or ended · not sent · draft kept",
+    "저장 실패 · 초안 유지": "Could not save · draft kept",
+    "초안 보관": "Draft kept", "Esc 초안 보관": "Esc keep draft",
+    "확인 대기·보호 세션에는 직접 입력할 수 없음": "Cannot type into a waiting or protected session",
+    "이 메시지는 세션에 답장할 수 없음": "This message has no local session to reply to",
+    "m 답장": "m reply", "로컬 저장": "Saved locally",
     "herdr·Orca 밖 세션이라 직접 입력 불가 — Tab 으로 stoner 메시지로 바꿔서 보내기":
         "session is outside herdr and Orca, cannot type into it — press Tab to send as a stoner message",
     "Orca 입력 실패 (확인 창이 열려 있을 수 있음)": "Orca input failed (a prompt may be open)",
@@ -245,7 +251,7 @@ KO_KEYS = dict(zip("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋ
 COMPOSE_MODES = {"stoner": "stoner 메시지", "herdr": "직접 입력", "memo": "메모"}
 # 입력창에서 줄바꿈으로 받는 키 시퀀스. 터미널은 기본적으로 Shift+Enter 를 Enter 와 똑같이 보내서,
 # 입력창이 열려 있는 동안 kitty 키보드 프로토콜(CSI > 1 u)을 켜서 Shift+Enter 를 구분해 받음
-KITTY_ON, KITTY_OFF = b"\x1b[>1u", b"\x1b[<u"
+KITTY_ON, KITTY_OFF = b"\x1b[>1u\x1b[?2004h", b"\x1b[?2004l\x1b[<u"
 NEWLINE_SEQS = {"\x1b[13;2u",      # kitty: Shift+Enter
                 "\x1b[27;2;13~",   # xterm modifyOtherKeys: Shift+Enter
                 "\x1b\r", "\x1b\n"}  # Alt(Option)+Enter, 또는 Shift+Enter 를 ESC+Enter 로 보내게 설정한 터미널
@@ -781,7 +787,7 @@ def task_section(conn, now: float, state_filter: str | None = None, tag_filter: 
                          "idle": sum(r.shown_state == tasks.IDLE for r in open_rows)})
 
 
-def session_work_sections(conn, now: float, root: str, session_limit: int, work_limit: int, *,
+def session_work_sections(conn, now: float, root: str, session_limit: int | None, work_limit: int, *,
                           read_only: bool = False, processes=None):
     """Session and work lists shared by the terminal and browser."""
     root = root.rstrip("/") + "/"
@@ -858,7 +864,7 @@ def frame(conn, now: float, root: str, limits: dict[str, int] | None = None,
           memo_filter: str = "open", memo_query: str = "", msg_audience: str = "all",
           memo_audience: str = "all") -> list[Section]:
     """목록 화면 구역들. curses 와 --once 출력이 공유."""
-    limits = {"세션": 30, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
+    limits = {"세션": None, "작업": 40, "이벤트": 30, "메시지": 30, **(limits or {})}
     session_section, work_section, live, active, units, wts = session_work_sections(conn, now, root, limits["세션"], limits["작업"])
 
     events, messages, memos = feed_sections(conn, now, root, limits, event_filter, memo_filter, memo_query,
@@ -1056,7 +1062,7 @@ def message_title(subject: str | None, body: str) -> str:
 # 위 가로 탭. 메시지·이벤트·메모 옆 탭이 같은 대상자로 거름 (Tab·Shift-Tab)
 AUDIENCES = ("all", "user", "agent")
 AUDIENCE_LABELS = {"all": "전체", "user": "사용자", "agent": "에이전트"}
-USER_TO_TYPES = ("channel", "user", "net")
+USER_TO_TYPES = ("channel", "user", "net", "top")
 _USER_SQL = ("(m.sender LIKE 'external:%' OR m.sender = 'user' OR m.to_type IN ("
              + ", ".join(f"'{x}'" for x in USER_TO_TYPES) + "))")
 # mailbox.via_dispatcher 가 붙이는 경유 요청 머리줄 (보낼 때 언어로 써서 둘 다 봄). 표시만, 분류엔 안 씀
@@ -1091,6 +1097,8 @@ def party(value: str | None, names: dict[str, str], to_type: str | None = None, 
     """보낸 쪽(sender) 또는 받는 쪽(to_type·to_value) 이름. 사용자·채널은 '사용자 (채널)', 세션은 역할·제목, 모르면 앞 8자.
     short: 계보 줄용으로 짧게 — 채널 이름 없이 '사용자', 제목은 14칸, 모르는 세션은 앞 6자."""
     value = value or ""
+    if to_type == "top":
+        return t("사용자") + " (Top)"
     if value == mailbox.EXTERNAL_PREFIX + "net" or to_type == "net":
         return "net"
     if to_type in ("channel", "user") or value == "user" or value.startswith(mailbox.EXTERNAL_PREFIX):
@@ -1145,7 +1153,7 @@ def message_items(conn, now: float, limit: int, audience: str = "all") -> list[I
     names = party_names(conn)
     for mid, ts, kind, sender, to_type, to_value, subject, body, expires, delivered, acked, forwarded, sent in rows:
         glyph, direction = message_direction(sender, to_type, body, forwarded)
-        status, role = message_status(now, expires, delivered, acked, sent)
+        status, role = (t("로컬 저장"), "ok") if to_type == "top" else message_status(now, expires, delivered, acked, sent)
         items.append(cell_item([
             (f"{status} {glyph}" if glyph else status, role), (message_title(subject, body), ""),
             # 누가 → 누구에게 를 방향보다 앞에 (좁으면 뒤 열부터 빠짐)
@@ -2012,6 +2020,7 @@ class App:
         self.orca: dict = {}  # 세션 ID → Orca 터미널 handle (세션 상세를 열 때 조회)
         self.detail_w = 0  # 상세 화면 본문 칸 폭 (그릴 때 정해짐, 메모 본문 접기에 씀)
         self.compose: dict | None = None  # 보내기 입력창 {sid, text, mode}
+        self.drafts = {}  # process-local, keyed by destination and assignment, never persisted
         self.kitty = False  # 터미널에 kitty 키보드 프로토콜을 켜 둔 상태인지
         self.visible: dict[int, int] = {}  # 구역별로 마지막에 그린 줄 수 (PgUp/PgDn 이동 폭)
         self.editing: str | None = None  # 편집 중인 설정 키 (lang·style·palette·prod:<레포>)
@@ -2070,7 +2079,7 @@ class App:
         """코드가 바뀌었고 입력 중이 아니며 한동안 입력이 없음."""
         if stale.code_mtime() <= self.code_time + 1:
             return False
-        busy = (self.typing is not None or self.compose is not None or self.editing is not None
+        busy = (self.typing is not None or self.compose is not None or bool(self.drafts) or self.editing is not None
                 or (self.syncing is not None and self.syncing.poll() is None))
         idle = self.RESTART_IDLE_DETAIL if self.detail else self.RESTART_IDLE
         if busy or now - self.last_input < idle:
@@ -2399,6 +2408,22 @@ class App:
     def compose_key(self, raw: int | str) -> None:
         """입력창이 열려 있을 때의 키. 한글을 그대로 받아야 하므로 normalize_key 를 거치지 않음."""
         c = self.compose
+        # Bracketed paste: line breaks and tabs are text, never send or switch to terminal input.
+        if raw == "\x1b[200~":
+            c["paste"] = []
+            return
+        if "paste" in c:
+            if raw == "\x1b[201~":
+                pasted = "".join(c.pop("paste")).replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+                if c["mode"] == "memo_search":
+                    pasted = pasted.replace("\n", " ")
+                pos = c.get("pos", len(c["text"]))
+                c["text"] = c["text"][:pos] + pasted + c["text"][pos:]
+                if "pos" in c:
+                    c["pos"] += len(pasted)
+            elif isinstance(raw, str) and (raw.isprintable() or raw in ("\r", "\n", "\t")):
+                c["paste"].append(raw)
+            return
         if c["mode"] in {"memo", "memo_search"}:
             self.memo_key(raw)
             return
@@ -2409,7 +2434,9 @@ class App:
         elif raw in LINE_DELETE_SEQS:
             c["text"] = delete_line(c["text"])
         elif raw in CANCEL_SEQS:
-            self.compose, self.message = None, t("메모 취소") if c["mode"] == "memo" else t("보내기 취소")
+            if c["text"]:
+                self.drafts[self.draft_key(c)] = c["text"]
+            self.compose, self.message = None, t("초안 보관") if c["text"] else t("보내기 취소")
         elif isinstance(raw, str) and raw.startswith("\x1b"):
             pass  # 그 밖의 키 시퀀스는 무시
         elif raw in ("\n", "\r", curses.KEY_ENTER):
@@ -2447,18 +2474,36 @@ class App:
             finally:
                 conn.close()
             self.message = t("메모 #{id} 고침", id=mid) if c.get("edit") else t("메모 #{id} 남김", id=mid)
-        elif c["mode"] == "stoner":
+        else:
             conn = store.connect()
             try:
-                with conn:
-                    mid = mailbox.send(conn, kind="event", sender="user", to_type="session", to_value=c["sid"],
-                                       body=text, now=time.time(), subject=text[:40], priority="wake",
-                                       reply_to=c.get("reply_to"))
-                    adapters.push(conn, time.time())  # Codex 등은 herdr 알림, Claude 는 대기 hook 이 깨움
+                if c["mode"] == "stoner":
+                    with conn:
+                        mid, wake = top_message.send(conn, c["sid"], text, time.time(), subject=text[:40],
+                                                     reply_to=c.get("reply_to"), bound=c.get("binding"), quote=c.get("quote"))
+                else:
+                    from stoner import guard
+                    sid = c["sid"]
+                    top_message.check(conn, sid, c.get("reply_to"), c.get("binding"), c.get("quote"))
+                    if guard.is_dispatcher(conn, sid) or guard.guarded(conn, sid) or conn.execute(
+                        "SELECT 1 FROM session_wait WHERE session_id=? AND reason IN ('permission','question') "
+                        "AND cleared_at IS NULL", (sid,),
+                    ).fetchone():
+                        self.message = t("확인 대기·보호 세션에는 직접 입력할 수 없음")
+                        return
+            except top_message.StaleTarget:
+                self.message = t("대상 변경 또는 종료 · 전송 안 함 · 초안 유지")
+                return
+            except (sqlite3.Error, ValueError):
+                self.message = t("저장 실패 · 초안 유지")
+                return
             finally:
                 conn.close()
-            self.message = t("#{mid} 보냄 (참고 정보로 전달됨)", mid=mid)
-        else:
+            if c["mode"] == "stoner":
+                if wake:
+                    adapters.deliver_later(c["sid"])
+                self.message = t("#{mid} 보냄 · 우편함 저장, 수신 미확인", mid=mid)
+        if c["mode"] == "herdr":
             info = adapters.herdr_agents().get(c["sid"])
             handle = None if info else session_orca(c["sid"])
             if handle:  # 확인 창이 화면에 보이면 remote.type_in 이 안 보냄
@@ -2507,6 +2552,37 @@ class App:
         if not any(word in self.message for word in ("실패", "불가", "없음", "failed", "cannot", "nothing")):
             self.happy_until = time.time() + 2.5
 
+    @staticmethod
+    def draft_key(c):
+        bound = c.get("binding", {})
+        return (c["sid"], c.get("reply_to"), bound.get("task"), bound.get("epoch"), bound.get("question"), c.get("quote"))
+
+    def message_session(self, sid, **extra):
+        if not extra:
+            conn = store.connect()
+            try:
+                marks = ",".join("?" for _ in tasks.OPEN_STATES)
+                owned = conn.execute(f"SELECT id FROM task WHERE owner=? AND state IN ({marks}) LIMIT 2",
+                                     (sid, *tasks.OPEN_STATES)).fetchall()
+                if len(owned) == 1 and (task := tasks.get(conn, owned[0][0])) and task.owner == sid:
+                    extra = {"reply_to": task.handoff_id, "binding": top_message.binding(conn, task)}
+            finally:
+                conn.close()
+        c = {"sid": sid, "text": "", "mode": "stoner", **extra}
+        c["text"] = self.drafts.pop(self.draft_key(c), "")
+        self.compose = c
+
+    def reply_message(self, mid):
+        conn = store.connect()
+        try:
+            sid = top_message.quote_target(conn, mid)
+        finally:
+            conn.close()
+        if sid:
+            self.message_session(sid, quote=mid)
+        else:
+            self.message = t("이 메시지는 세션에 답장할 수 없음")
+
     def message_task(self) -> None:
         """할 일 → 맡은 세션에 메시지 (원 handoff 에 이어서). 맡은 세션이 없거나 끝났으면 이유만."""
         item = self.selected()
@@ -2517,16 +2593,18 @@ class App:
         conn = store.connect()
         try:
             task = tasks.get(conn, int(ref))
-            session = conn.execute("SELECT ended_at FROM agent_session WHERE session_id = ?",
-                                   (task.owner,)).fetchone() if task and task.owner else None
+            session = top_message.live(conn, task.owner) if task and task.owner else None
+            bound = top_message.binding(conn, task) if session else None
         finally:
             conn.close()
         if not task or not task.owner:
             self.message = t("맡은 세션 없음 → 보낼 곳 없음")
-        elif not session or session[0] is not None:
+        elif not session:
             self.message = t("맡은 세션이 끝남 → 보낼 수 없음")
+        elif task.state in tasks.DONE_STATES:
+            self.message = t("대상 변경 또는 종료 · 전송 안 함 · 초안 유지")
         else:
-            self.compose = {"sid": task.owner, "text": "", "mode": "stoner", "reply_to": task.handoff_id}
+            self.message_session(task.owner, reply_to=task.handoff_id, binding=bound)
 
     def go(self) -> None:
         kind, ref = self.target()
@@ -2656,8 +2734,12 @@ class App:
                 self.edit_memo(line.ref if line and line.kind == "memo" else self.detail[3])
             elif key == ord("m") and self.detail[2] == "task":
                 self.message_task()
+            elif key == ord("m") and self.detail[2] == "session":
+                self.message_session(self.detail[3])
+            elif key == ord("m") and self.detail[2] == "message":
+                self.reply_message(self.detail[3])
             elif key == ord("m") and line and line.kind in ("session", "open_session"):  # 작업 상세의 세션 줄
-                self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
+                self.message_session(line.ref)
             elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")) and line and line.kind in ("message", "event"):
                 self.open_detail(line.kind, line.ref, push=True)
             elif key == ord("t") and (target := self.lineage_target(line)):
@@ -2668,7 +2750,7 @@ class App:
                 if line and line.kind in ("pr", "session"):
                     self.go()
                 elif line and line.kind == "compose":
-                    self.compose = {"sid": line.ref, "text": "", "mode": "stoner"}
+                    self.message_session(line.ref)
             elif key == ord("g"):
                 self.go()
             elif key == ord("c"):
@@ -2772,6 +2854,10 @@ class App:
             self.reload()
         elif key == ord("m") and self.sections[self.active].meta.get("board"):
             self.message_task()
+        elif key == ord("m") and self.selected() and self.selected().kind == "session":
+            self.message_session(self.selected().ref)
+        elif key == ord("m") and self.selected() and self.selected().kind == "message":
+            self.reply_message(self.selected().ref)
         elif key == ord("t") and self.sections[self.active].meta.get("board"):
             conn = store.connect()
             try:
@@ -2909,7 +2995,7 @@ class App:
             return [t("Enter 저장"), t("Shift+Enter 줄바꿈"), t("←→↑↓ 이동"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"), t("Esc 취소")]
         if self.compose:
             return [t("Enter 보내기"), t("Shift+Enter 줄바꿈"), t("⌥⌫ 단어"), t("⌘⌫ 줄 삭제"),
-                    t("Tab 방식 전환(stoner 메시지 ↔ 직접 입력)"), t("Esc 취소")]
+                    t("Tab 방식 전환(stoner 메시지 ↔ 직접 입력)"), t("Esc 초안 보관")]
         if self.detail:
             line = self.detail_line()
             extra = {"pr": [t("Enter/g PR 열기"), t("c PR 링크 복사")],
@@ -2925,7 +3011,8 @@ class App:
                  "memo": [t("e 고치기"), t("x 끝냄·되돌림"), t("t 계보")], "message": [t("t 계보")],
                  "event": [t("t 계보")]}.get(
                     self.detail[2], [])
-            return [t("Esc 뒤로"), t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]
+            reply = [t("m 답장")] if self.detail[2] in ("task", "session", "message") else []
+            return [t("Esc 뒤로"), *reply, t("↑↓ 이동"), t("PgUp/PgDn 구역 이동"), t("Home/End 처음/끝"), *extra, t("q 종료")]
         if self.on_tabs:
             return [t("↑↓ 탭 선택"), t("PgUp/PgDn 처음/끝 탭"), t("→/Enter 목록으로"), t("r 갱신"), t("s sync"), t("q 종료")]
         item = self.selected()
@@ -2943,9 +3030,9 @@ class App:
             return [t("↑↓ 계보 줄"), t("Home/End 처음/끝"), t("PgUp/PgDn 한 화면"), t("→/Enter 메시지 상세"),
                     t("← 목록으로"), *aud, t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages") and self.preview_shown:
-            return [*aud, t("→ 계보 미리보기"), t("Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
+            return [t("m 답장"), *aud, t("→ 계보 미리보기"), t("Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("messages"):
-            return [*aud, t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
+            return [t("m 답장"), *aud, t("→/Enter 상세"), t("t 계보"), t("↑↓ 이동"), t("r 갱신"), t("q 종료")]
         if self.sections and self.sections[self.active].meta.get("memos") and self.memo_filter == "approved":
             extra = [t("→/Enter 상세"), t("t 계보"), t("x 끝냄·되돌림")] if item and item.kind == "memo" else []
             return [t("[ ] 탭"), t("/ 검색"), t("f 상태"), *extra, t("↑↓ 선택"), t("q 종료")]
@@ -2959,7 +3046,8 @@ class App:
             back = t("← 설정으로") if self.settings_page else t("← 탭으로")
             action = t("Enter 열기") if item.ref.startswith("page:") or item.ref == "prod_redetect" else t("Enter 편집")
             return [back, t("↑↓ 이동"), action, t("q 종료")]
-        return [t("← 탭으로"), t("[ ] 탭"), t("↑↓ PgUp/PgDn 선택"), t("Home/End 처음/끝"), t("→/Enter 상세"), t("g 이동/열기"),
+        reply = [t("m 메시지")] if item and item.kind == "session" else []
+        return [t("← 탭으로"), *reply, t("[ ] 탭"), t("↑↓ PgUp/PgDn 선택"), t("Home/End 처음/끝"), t("→/Enter 상세"), t("g 이동/열기"),
                 t("c 복사"), t("p 팔레트"), t("C 정리(AI)"), t("r 갱신"), t("s sync"), t("q 종료")]
 
     def face(self) -> str:
@@ -3232,12 +3320,15 @@ class App:
         c = self.compose
         target = (c["unit"] or t("작업 없음")).removeprefix("untracked:").removeprefix(self.root.rstrip("/") + "/") \
             if c["mode"] == "memo" else c["sid"][:8]
+        if c.get("binding"):
+            target += f" · #{c['binding']['task']}"
         prompt = f" [{t(COMPOSE_MODES[c['mode']])}] → {target}: "
-        room = cols - 2 - width(prompt)
+        if width(prompt) >= cols - 2:
+            prompt = "> "
+        room = max(0, cols - 2 - width(prompt))
         shown = c["text"].split("\n")[-6:]  # 최근 6줄까지
         for n, line in enumerate(shown):
-            while width(line) > room:  # 길면 뒷부분만 보여줌
-                line = line[1:]
+            line = fit(line[::-1], room)[::-1]
             shown[n] = line
             head = prompt if n == 0 else " " * width(prompt)
             put(stdscr, rows - 1 - len(shown) + n, 0, pad(head + line, cols - 1),
@@ -3316,6 +3407,8 @@ class App:
             if raw is not None and self.compose is not None:
                 self.message = ""
                 self.compose_key(self.read_escape(stdscr) if raw == "\x1b" else raw)
+                if self.compose and "paste" in self.compose:
+                    continue
                 redraw = True
             elif key != -1:
                 self.message = ""

@@ -1183,3 +1183,34 @@ def test_claude_prompt_turn_origin_same_as_python(native_dir, tmp_path, launch):
             rows[impl] = c.execute("SELECT choice_turn_request, claude_stop_pending FROM agent_session "
                                    "WHERE session_id = 'c1'").fetchone()
     assert rows["py"] == rows["rs"] == (("h-launch", 0) if launch else (None, 0))
+
+
+@pytest.mark.parametrize("tool", ["send", "routine"])
+def test_top_reply_stays_local_in_python_and_native_mcp(tmp_path, native_dir, tool):
+    from stoner import top_message
+
+    for impl, cmd in (("py", [PY, "-m", "stoner.entry", "mcp"]), ("rs", [str(native_dir / "stoner-mcp")])):
+        tmp = tmp_path / impl
+        (tmp / "home").mkdir(parents=True)
+        db = tmp / "db.sqlite"
+        ids = []
+
+        def fill(conn):
+            now = time.time()
+            store.insert_session(conn, "codex-example", "codex", None, [], str(tmp), os.getpid(), now)
+            mid, _ = top_message.send(conn, "codex-example", "What changed?", now)
+            mailbox.mark_delivered(conn, [mid], "codex-example", "hook-inject", now)
+            ids.append(mid)
+
+        seed_db(db, fill)
+        args = {"reply_to": ids[0], "body": "Local response"}
+        if tool == "routine":
+            args = {"operation": "send", "arguments": args}
+        request = {"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {**args, "session": "codex-example"}}}
+        proc = subprocess.run(cmd, input=json.dumps(request) + "\n", capture_output=True, text=True, check=True,
+                              cwd=tmp, env=base_env(tmp), timeout=30)
+        assert not json.loads(proc.stdout)["result"]["isError"]
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT kind,to_type,reply_to,body FROM message WHERE sender='codex-example'").fetchall() == [
+                ("reply", "top", ids[0], "Local response")]
+            assert not conn.execute("SELECT 1 FROM outbound").fetchone()
