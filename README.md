@@ -168,7 +168,9 @@ The server listens on `127.0.0.1` and uses an access token in its local URL. Kee
 
 #### Talk to the dispatcher and workers
 
-Run `stoner top` in your own terminal. The browser it opens starts in **Dispatcher**. Type a new request or pick **Continue** beside a reply. Work assigned to several workers stays together under the original request.
+Run `stoner top` in your own terminal. In the browser, open **Dispatcher → Overview** to see each worker's tasks, recent replies and unanswered questions. Use **By worker** to focus on one task or **By request** to see the workers handling the same request.
+
+Search **Q&A history** and choose **Follow up** to ask the dispatcher about the original question and task. **Save to memo** lets you edit an excerpt before it appears in ordinary memos. Open the memo to return to the conversation.
 
 Choose **Worker chat** to read and reply in **Sessions**. From **Sessions** or **Tasks**, press `⌘ J` / `Ctrl J` to ask the dispatcher about that work. Press `Esc` to return to your worker draft. [See which records appear](docs/web-ui.md#디스패처와-대화하기).
 

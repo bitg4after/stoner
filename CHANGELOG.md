@@ -12,6 +12,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 - `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
 ### Added
 
+- Top shows recent replies and unanswered questions by worker. Search the dispatcher's Q&A history, follow up on a task or save an edited excerpt to ordinary memos.
+- Tasks and Needs you keep the conversation and reply box together. Recognized Codex command prompts show one-time approval and denial controls, with a separate review of any permission covering future commands.
 - Run `stoner pr-digest --repo OWNER/REPO` to see your PRs and requested reviews. Add `--slack` to post the digest.
 
 ## [0.2.12] - 2026-12-16

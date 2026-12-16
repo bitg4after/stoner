@@ -261,6 +261,12 @@ const conversation = (() => {
     }
     if (live.queued) action(text().cancel, {cancelQueued:live.queued});
   }
+  function clearRequests() {
+    // An approval dialog belongs to the exact request still visible in this conversation.
+    const review = document.getElementById("approval-review");
+    if (review.open) review.close();
+    requests.replaceChildren();
+  }
   function render(row) {
     if (!row || (!row.ask && !row.message)) {
       filters.hidden = latest.hidden = true;
@@ -270,7 +276,7 @@ const conversation = (() => {
       history.replaceChildren();
       filters.replaceChildren();
       field.value = "";
-      requests.replaceChildren();
+      clearRequests();
       preview.replaceChildren();
       return;
     }
@@ -288,8 +294,17 @@ const conversation = (() => {
       rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
-      requests.replaceChildren();
-      if (ask) requests.append(ask);
+      clearRequests();
+      if (ask) {
+        requests.append(ask);
+        requests.scrollTop = 0;
+        // Only a selected row may read its permission screen, including a link from the dispatcher.
+        if (row.ask.note === "codex" && row.ask.kind === "permission" && !document.hidden &&
+            requests.getClientRects().length) {
+          const read = ask.querySelector(".screen-refresh");
+          if (read && !ask.querySelector("pre")?.textContent) read.click();
+        }
+      }
       if (row.pending > 1 && active !== "responses") {
         const more = node("button", text().more(row.pending));
         more.onclick = () => openView("responses");
@@ -342,7 +357,7 @@ const conversation = (() => {
     const target = requests.querySelector("form input") || (!move.hidden && move) || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
-    if (current.row.ask?.note === "codex") {
+    if (current.row.ask?.note === "codex" && current.row.ask.kind !== "permission") {
       const screen = requests.querySelector(".tab-screen");
       if (screen && !screen.querySelector("pre").textContent) screen.querySelector("button")?.click();
     }

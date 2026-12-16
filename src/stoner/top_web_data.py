@@ -869,6 +869,9 @@ def linked_row(conn, view, ref, now, writable):
         if view == "tasks" and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
             row = tasks.detail(conn, int(ref), now, include_reply=False)
             return _task_row(conn, row, now, jira, writable) if row else None
+        if view == "memos" and writable and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
+            rows = _memos(conn, now, "", writable=writable, ref=int(ref))[1]
+            return rows[0] if rows and rows[0].get("dispatchQuestion") else None
         if view == "sessions":
             row = conn.execute(
                 "SELECT title,agent,agent_version,env_stack,last_seen_at FROM agent_session WHERE session_id = ?", (ref,),
@@ -1003,6 +1006,15 @@ def _messages(conn, now, _root, *, writable=False):
                    facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}"), (t("보낸 시각"), _when(ts))],
                    links=[("sessions", target, top.party(target, names, to_type))] if to_type == "session" else [])
         row["reply"] = kind == "reply"
+        # Only a pointer. Private question and answer text still requires operator access.
+        if writable and (sender == "user" or to_type == "top"):
+            parent = target if to_type == "top" else mid
+            if top_message.dispatch_receipt(conn, parent) and (parent == mid or conn.execute(
+                f"SELECT 1 FROM temp.{TOP_REPLIES_VIEW} WHERE id=? AND reply_to=?", (mid, parent)
+            ).fetchone()):
+                row["dispatchQuestion"] = parent
+                if parent != mid:
+                    row["dispatchAnswer"] = mid
         if writable and (sid := top_message.quote_target(conn, mid)):
             row["message"] = {"to": sid, "quote": mid}
             row["recipient"] = _text(top.party(sid, names, "session"))
@@ -1019,15 +1031,18 @@ def _messages(conn, now, _root, *, writable=False):
     return [top.t("전달"), top.t("제목"), top.t("보낸 쪽 → 받는 쪽"), t("단계"), t("시각")], rows
 
 
-def _memos(conn, now, root, *, writable=False):
+def _memos(conn, now, root, *, writable=False, ref=None):
+    from stoner import top_dispatch
     rows = []
     user = top.memo_audience_sql("user")
     # Stored channel and approval bodies can preserve private source text.
     hidden = f"({memo.APPROVED_SQL} OR EXISTS (SELECT 1 FROM inbound i WHERE i.memo_id = memo.id))"
-    for mid, body, created, done, uid, approved, until, audience, length, changed in conn.execute(
+    where = " WHERE id=?" if ref is not None else ""
+    for mid, body, created, done, uid, approved, until, audience, length, changed, source in conn.execute(
         f"SELECT id, CASE WHEN NOT {hidden} THEN substr(body, 1, 4000) END, created_at, done_at, work_unit_id, "
         f"{memo.APPROVED_SQL}, until_at, CASE WHEN {user} THEN 'user' ELSE 'agent' END, length(body), changed_at "
-        "FROM memo ORDER BY created_at DESC, id DESC LIMIT 50"
+        f", CASE WHEN {top_dispatch.NOTE_WHERE} THEN source END FROM memo{where} ORDER BY created_at DESC, id DESC LIMIT 50",
+        (ref,) if ref is not None else (),
     ):
         status = t("완료") if done is not None else top.t("만료") if until is not None and until <= now else t("열림")
         title, description = top_web_write.memo_parts(body)
@@ -1038,6 +1053,9 @@ def _memos(conn, now, root, *, writable=False):
         row = _row(mid, [status, title[:240] or t("승인" if approved else "채널 메모"), work, _when(created)],
                    filters=(status, top.t(top.AUDIENCE_LABELS[audience])),
                    facts=facts, links=[("work", uid, work)])
+        if writable and source and (match := top_dispatch.NOTE_SOURCE.fullmatch(source)):
+            row["dispatchQuestion"] = match[1]
+            row["dispatchAnswer"] = match[2]
         if writable and top_web_write.memo_editable(body, length):
             row["edit"] = {"version": max(created, changed or 0), "title": title, "body": description}
         rows.append(row)

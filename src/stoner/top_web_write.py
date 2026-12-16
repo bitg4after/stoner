@@ -157,7 +157,7 @@ def _answer_ask(conn, owner: str | None, ref: int | str, payload: dict, now: flo
     return {"id": str(ref), "result": incident.scrub_credentials(result)}
 
 
-def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
+def _memo(conn, ref: int | None, payload: dict, now: float, *, source=None) -> int:
     title, description = payload.get("title"), payload.get("body")
     if not isinstance(title, str) or not isinstance(description, str):
         raise ValueError
@@ -171,7 +171,14 @@ def _memo(conn, ref: int | None, payload: dict, now: float) -> int:
     if ref is None:
         if payload.keys() != {"title", "body"}:
             raise ValueError
-        return memo.add(conn, body, now, kind="note", notify=False)
+        if source:
+            from stoner import top_dispatch
+            existing = conn.execute(f"SELECT id,body FROM memo WHERE {top_dispatch.NOTE_WHERE} AND source=?", (source,)).fetchone()
+            if existing:
+                if existing[1] != body:
+                    raise Rejected(409, "conflict")
+                return existing[0]
+        return memo.add(conn, body, now, kind="note", notify=False, source=source, for_user=bool(source))
     if payload.keys() != {"title", "body", "version"}:
         raise ValueError
     current = memo.get(conn, ref)
@@ -324,6 +331,9 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
     if keys:
         return _screen_keys(keys.group(1), payload)
     session = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/(answer|review)", path)
+    dispatch_note = path == "/api/dispatcher/memo"
+    if dispatch_note:
+        path = "/api/memos"
     match = re.fullmatch(r"/api/(tasks|memos|messages|settings|dispatcher)(?:/([1-9][0-9]{0,18})(/state|/answer)?)?", path)
     if not match and not session:
         raise Rejected(404, "missingRow")
@@ -351,6 +361,15 @@ def save(path: str, payload: object, *, request_id: str | None = None) -> dict:
             return _task_answer(conn, ref, payload, now)
         if view == "tasks":
             saved = _task_state(conn, ref, payload, now) if state_route else _task(conn, ref, payload, now)
+        elif dispatch_note:
+            from stoner import top_dispatch
+            if set(payload) != {"question", "answer", "title", "body"}:
+                raise ValueError
+            try:
+                source = top_dispatch.memo_source(conn, payload["question"], payload["answer"])
+            except top_message.StaleTarget:
+                raise Rejected(409, "targetChanged") from None
+            saved = _memo(conn, None, {"title": payload["title"], "body": payload["body"]}, now, source=source)
         elif view == "memos":
             saved = _memo(conn, ref, payload, now)
         elif view == "dispatcher":

@@ -2440,7 +2440,7 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
     """Two tabs can each open a pool of connections before the serial HTTP handler finishes the previous request."""
     from contextlib import ExitStack
 
-    paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/conversation.js", "/clean.js"]
+    paths = ["/", "/dashboard.css", "/dispatcher.css", "/dispatcher.js", "/dispatch-history.js", "/conversation.js", "/clean.js"]
     with top_web.Server("/test", 2, writable=True) as server, ExitStack() as pending:
         clients = []
         for path in paths * 2:
@@ -2452,3 +2452,259 @@ def test_browser_can_queue_dashboard_assets_for_two_tabs():
             server.handle_request()
             response = client.getresponse()
             assert response.status == 200 and response.read()
+
+
+def _desk_history(api, **filters):
+    # A read-only POST keeps search terms out of URLs. It never uses the write replay cache.
+    return _personal(api, "/api/dispatcher/history", filters)
+
+
+def _desk_question(conn, body, now, focus=None, topic=None):
+    from stoner import top_dispatch
+
+    mid, _ = top_dispatch.send(conn, {"target": top_dispatch.target(conn), "body": body, "focus": focus, "topic": topic},
+                               now, (body, "test"))
+    mailbox.mark_delivered(conn, [mid], "desk", "hook-inject", now)
+    return mid
+
+
+def _desk_answer(conn, mid, body, now, verified=True):
+    return mailbox.send(conn, kind="reply", sender="desk", to_type="top", to_value=mid, reply_to=mid,
+                        body=body, now=now, sender_verified=verified)
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_history_groups_interleaved_workers_and_binds_followup(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    now = time.time() - 60
+    with conn:
+        _claude_session(conn, "second", now)
+        root = _desk_question(conn, "Check both", now)
+        for sid in ("web-sid", "second"):
+            mailbox.send(conn, kind="handoff", sender="desk", to_type="session", to_value=sid, subject=sid,
+                         body="PRIVATE WORKER TEXT", refs=["#" + root], sender_verified=True, now=now + 1)
+    snapshot = _personal(browser_api)[1]
+    topic = "d:" + root
+    focus = {w["owner"]: w["focus"] for t in snapshot["topics"] if t["id"] == topic for w in t["workers"]}
+    a, b = focus["web-sid"], focus["second"]
+    with conn:
+        qa = _desk_question(conn, "When is A due?", now + 2, a, topic)
+        qb = _desk_question(conn, "How about B?", now + 3, b, topic)
+        _desk_answer(conn, qb, "B is testing", now + 4)
+        ra = _desk_answer(conn, qa, "A on Monday", now + 5)
+        qc = _desk_question(conn, "Check C", now + 6, a, topic)
+    status, view = _desk_history(browser_api)
+    assert status == 200 and "PRIVATE" not in str(view)
+    rows = {r["id"]: r for r in view["rows"]}
+    assert {r["id"] for r in _desk_history(browser_api, topic=topic)[1]["rows"]} == {root, qa, qb, qc}
+    assert _desk_history(browser_api, topic="d:other")[1]["rows"] == []
+    assert _desk_history(browser_api, topic="bad value")[0] == 400
+    assert rows[qa]["answers"][0]["id"] == ra and rows[qb]["answers"][0]["text"] == "B is testing"
+    assert rows[qa]["focus"] == a and rows[qc]["stage"] == "delivered"
+    assert [r["id"] for r in _desk_history(browser_api, task=a["task"], status="waiting")[1]["rows"]] == [qc]
+    assert [r["id"] for r in _desk_history(browser_api, owner="second")[1]["rows"]] == [qb]
+    with conn:
+        conn.execute("UPDATE agent_session SET title='Planner' WHERE session_id='second'")
+        conn.execute("UPDATE task SET title='Newest layout' WHERE id=?", (a["task"],))
+    assert _desk_history(browser_api, query="planner")[1]["rows"][0]["workerName"] == "Planner"
+    assert [r["id"] for r in _desk_history(browser_api, query="Newest")[1]["rows"]] == [qc, qa]
+    assert _desk_history(browser_api, id=qc)[1]["rows"][0]["taskTitle"] == "Newest layout"
+    assert [r["id"] for r in _desk_history(browser_api, query="MONDAY")[1]["rows"]] == [qa]
+    assert _desk_history(browser_api, id=ra)[1]["rows"][0]["id"] == qa
+    assert _desk_history(browser_api, query="PRIVATE")[1]["rows"] == []
+    msg = next(m for m in _personal(browser_api)[1]["messages"] if m["id"] == ra)
+    assert msg["parent"] == qa and msg["focus"] == a
+    request = {"target": snapshot["target"], "topic": topic, "focus": a, "quote": qa, "body": "How early?"}
+    for override in [{"focus": b}, {"focus": None}, {"quote": qb}, {"quote": "msg"}, {"quote": ra}]:
+        assert _personal(browser_api, data={**request, **override})[0] == 409
+    status, receipt = _personal(browser_api, data=request)
+    assert status == 200
+    sent = conn.execute("SELECT to_value,reply_to,subject FROM message WHERE id=?", (receipt["id"],)).fetchone()
+    assert sent[:2] == ("desk", qa) and qa in sent[2] and f"#{a['task']}" in sent[2]
+    assert _desk_history(browser_api, id=receipt["id"])[1]["rows"][0]["quote"] == qa
+    from stoner import ingress
+    with conn:
+        ingress.assign(conn, "desk", time.time() + 1)
+    renewed = _personal(browser_api)[1]["target"]
+    assert renewed["to"] == request["target"]["to"] and renewed != request["target"]
+    assert _personal(browser_api, data={**request, "target": renewed}, request="71111111-0000-0000-0000-000000000000")[0] == 409
+    assert conn.execute("SELECT count(*) FROM outbound").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_history_finds_old_receipts_and_early_answers_without_public_access(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    stamp = time.time() - 4000
+    with conn:
+        old = _desk_question(conn, "the first question", stamp)
+        first = _desk_answer(conn, old, "original-item token=abc_credential_that_must_be_masked", stamp + 1)
+        for n in range(24):
+            _desk_answer(conn, old, "next" + str(n), stamp + n + 2)
+        for n in range(125):
+            _desk_question(conn, f"newer {n}", stamp + n + 30)
+        backfilled = _desk_question(conn, "imported last, asked first", stamp - 10)
+    live = _personal(browser_api)[1]
+    assert not any(m["id"] == old for m in live["messages"])
+    assert live["awaitingCount"] == 126
+    assert browser_api("/api/dispatcher/history", method="POST", same_origin=True, payload={})[0] == 403
+    assert browser_api("/api/dispatcher/history", method="POST", token=False, same_origin=True, payload={})[0] == 401
+    status, found = _desk_history(browser_api, query="original-item")
+    assert status == 200 and len(found["rows"]) == 1
+    row = found["rows"][0]
+    assert row["id"] == old and row["hit"]["id"] == first and "abc_credential" not in str(found)
+    assert _desk_history(browser_api, query="abc_credential")[1]["rows"] == []
+    assert not browser_api.server.saved_writes
+    assert row["moreAnswers"] and row["answers"][-1]["text"] == "next23"
+    older = _desk_history(browser_api, id=old, beforeAnswer=row["answers"][0]["id"])[1]["rows"][0]
+    assert older["answers"][0]["id"] == first and not older["moreAnswers"]
+    before, ids = None, []
+    while True:
+        page = _desk_history(browser_api, **({"before": before} if before else {}))[1]
+        ids += [r["id"] for r in page["rows"]]
+        before = page["next"]
+        if not before or len(ids) > 130:
+            break
+    assert len(set(ids)) == len(ids) == 127 and ids[-2:] == [old, backfilled]
+    with conn:
+        late = _desk_answer(conn, old, "only now", time.time())
+    assert any(m["id"] == late for m in _personal(browser_api)[1]["messages"])
+    assert _desk_history(browser_api, id=first)[1]["rows"][0]["hit"]["id"] == first
+    path = "/api/dispatcher/memo"
+    data = {"question": old, "answer": first, "title": "First", "body": "Summary"}
+    assert _personal(browser_api, path, data)[0] == 200
+    assert _desk_history(browser_api, status="saved")[1]["rows"][0]["hit"]["id"] == first
+    assert _desk_history(browser_api, status="saved", query="next23")[1]["rows"] == []
+    for invalid in ({"bogus": True}, {"query": "x" * 201}, {"task": True}, {"beforeAnswer": first},
+                    {"before": -1}, {"status": "invalid"}):
+        assert _desk_history(browser_api, **invalid)[0] == 400
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_dispatcher_history_memo_is_explicit_normal_note_and_never_a_permission(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    now = time.time() - 30
+    with conn:
+        q = _desk_question(conn, "review this", now)
+        other = _desk_question(conn, "other", now + 1)
+        a = _desk_answer(conn, q, "review done", now + 2)
+        fake = _desk_answer(conn, q, "unverified", now + 3, verified=False)
+    path = "/api/dispatcher/memo"
+    data = {"question": q, "answer": a, "title": "Decision", "body": "Only share this excerpt."}
+    before = conn.execute("SELECT count(*) FROM memo").fetchone()
+    assert _desk_history(browser_api, status="saved")[1]["rows"] == []
+    assert browser_api(path, method="POST", same_origin=True, payload=data)[0] == 403
+    for change in ({"question": other}, {"answer": fake}, {"answer": "msg"}):
+        assert _personal(browser_api, path, {**data, **change})[0] == 409
+    assert _personal(browser_api, path, {**data, "kind": "approved"})[0] == 400
+    assert conn.execute("SELECT count(*) FROM memo").fetchone() == before
+    status, saved = _personal(browser_api, path, data)
+    assert status == 200
+    mid = int(saved["id"])
+    assert _personal(browser_api, path, data, request="55555555-0000-0000-0000-000000000000")[1] == saved
+    assert _personal(browser_api, path, {**data, "title": "conflicting"}, request="66666666-0000-0000-0000-000000000000")[0] == 409
+    note = memo.get(conn, mid)
+    assert note.kind == "note" and note.for_user and mid not in memo.human_ids(conn, [mid])
+    assert note.body == "Decision\n\nOnly share this excerpt."
+    assert _desk_history(browser_api, status="saved")[1]["rows"][0]["answers"][0]["memo"] == str(mid)
+    for key, item in (("messages", a), ("memos", str(mid))):
+        raw = browser_api("/api/" + key)[2]
+        row = next(r for r in json.loads(raw)["rows"] if r["id"] == item)
+        assert row["dispatchQuestion"] == q and "review this" not in raw.decode() and "review done" not in raw.decode()
+    with conn:
+        for n in range(52):
+            memo.add(conn, f"newer {n}", now=time.time() + n)
+    url = f"/api/linked/memos/{mid}"
+    assert browser_api(url)[0] == 403
+    assert _personal(browser_api, f"/api/linked/memos/{mid + 1}")[0] == 404
+    linked = _personal(browser_api, url)[1]
+    assert linked["edit"]["title"] == "Decision" and linked["dispatchAnswer"] == a
+    assert not conn.execute("SELECT 1 FROM outbound").fetchone()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_only_verified_replies_clear_dispatcher_waiting(browser_api, seeded):
+    conn, _ = seeded
+    _dispatcher(conn)
+    now = time.time() - 90
+    with conn:
+        q = _desk_question(conn, "Any news?", now)
+        _desk_answer(conn, q, "unverified", now + 1, verified=False)
+    assert _desk_history(browser_api, status="answered")[1]["rows"] == []
+    row = _desk_history(browser_api, status="waiting")[1]["rows"][0]
+    assert row["stage"] == "delivered" and row["answers"][0]["unverified"]
+    assert _personal(browser_api)[1]["messages"][0]["stage"] == "delivered"
+    assert _personal(browser_api)[1]["awaitingCount"] == 1
+    with conn:
+        _desk_answer(conn, q, "confirmed", now + 2)
+        for n in range(20):
+            _desk_answer(conn, q, str(n), now + 3 + n, verified=False)
+    assert _desk_history(browser_api, status="waiting")[1]["rows"] == []
+    assert _desk_history(browser_api, status="answered")[1]["rows"][0]["stage"] == "answered"
+    assert _personal(browser_api)[1]["awaitingCount"] == 0
+
+
+def test_readonly_dispatcher_history_and_memo_denied(browser_api, seeded):
+    assert browser_api("/api/linked/memos/1")[0] == 405
+    for path in ("/api/dispatcher/history", "/api/dispatcher/memo"):
+        assert browser_api(path, method="POST", same_origin=True, payload={})[0] == 405
+
+
+def _wrapped_prompt():
+    return ("Would you like to run the following command?\n\n  Reason: Use a local test server to\n"
+            "  check the reply view\n\n  $ env HOME=/tmp/web STONER_HOME=/tmp/isolated\n"
+            "  python -m pytest tests/test_top.py\n\n› 1. Yes, proceed (y)\n"
+            "  2. Yes, and don't ask again for commands that start with " + chr(96) + "env HOME=/tmp/web\n"
+            "     STONER_HOME=/tmp/isolated python -m\n     pytest tests/test_top.py" + chr(96) + " (p)\n"
+            "  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel")
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_web_codex_prompt_keeps_full_wrapped_prefix_only_for_current_permission(browser_api, seeded, monkeypatch):
+    from stoner import adapters, tabscreen
+
+    conn, _ = seeded
+    stamp = time.time()
+    with conn:
+        conn.execute("UPDATE agent_session SET agent='codex' WHERE session_id='web-sid'")
+        conn.execute("INSERT INTO session_wait(session_id,since,reason) VALUES('web-sid',?,'permission')", (stamp,))
+    term = adapters.Term("cmux", "sandbox")
+    screen = [_wrapped_prompt()]
+    monkeypatch.setattr(tabscreen, "_capture", lambda *_: (term, screen[0]))
+    monkeypatch.setattr(tabscreen, "_deliver", lambda *_: pytest.fail("reading cannot type"))
+    def get():
+        return json.loads(browser_api("/api/sessions/web-sid/screen")[2])
+    result = get()
+    assert result["waitSince"] == stamp
+    detail = result["approval"]
+    assert "local test server" in detail["reason"] and "reply view" in detail["reason"]
+    assert detail["command"].endswith("tests/test_top.py") and detail["prefix"].endswith("tests/test_top.py")
+    assert "STONER_HOME=/tmp/isolated" in detail["prefix"]
+    assert detail["deny"] == "3" and "approval" not in json.loads(browser_api("/api/tasks")[2])["rows"][0]["ask"]
+    screen[0] = _wrapped_prompt().replace("again for commands", "again for\n     commands")
+    assert get()["approval"]["prefix"] == detail["prefix"]
+    screen[0] = _wrapped_prompt().replace("› 1.", "  1.").replace("  2.", "› 2.")
+    assert get()["approval"]["deny"] == "3"  # numbers, never an Enter on the current selection
+    screen[0] = _wrapped_prompt().split("  2.")[0] + "  2. No, continue without running it (esc)\n\n  Press enter to confirm or esc to cancel"
+    assert get()["approval"]["deny"] == "2" and "prefix" not in get()["approval"]
+    for invalid in ("", "irrelevant\n1. Yes, proceed (y)", _wrapped_prompt().replace(" (p)", ""),
+                    _wrapped_prompt().replace("HOME=/tmp/web\n     STONER", "HOME=/tmp/web\n  4. a\n     STONER"),
+                    _wrapped_prompt().replace("$ env", "$ token=abc_credential_that_must_be_masked env"),
+                    _wrapped_prompt().replace("$ env", "$ harmless\n  2. spoof\n  env"),
+                    _wrapped_prompt().replace("1. Yes, proceed", "1. Yes, always"),
+                    _wrapped_prompt().replace("env HOME", "env \u202eHOME"),
+                    _wrapped_prompt().replace("$ env", "$ env\x1b[0m"),
+                    _wrapped_prompt().replace("env HOME", "env … HOME"),
+                    _wrapped_prompt().replace("again for commands", "again for\n     other commands"),
+                    _wrapped_prompt() + "\nUnrelated text", _wrapped_prompt() + "\n" + _wrapped_prompt()):
+        screen[0] = invalid
+        assert "approval" not in get() and "abc_credential" not in str(get())
+    screen[0] = _wrapped_prompt()
+    with conn:
+        conn.execute("UPDATE session_wait SET reason='question'")
+    assert "approval" not in get()
+    with conn:
+        conn.execute("UPDATE session_wait SET cleared_at=?", (stamp+1,))
+    assert "approval" not in get() and "waitSince" not in get()

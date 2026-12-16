@@ -154,6 +154,7 @@ def _assets(interval: int, lang: str, writable: bool):
         "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
         "/conversation.js": ("application/javascript; charset=utf-8", (ASSETS / "conversation.js").read_bytes()),
         "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
+        "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
         "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
@@ -240,7 +241,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path == "/api/dispatcher" and not self._operator():
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo") and not self._operator():
             return
         if self.path == INSTANCE:
             self._instance(stop=True)
@@ -266,6 +267,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self.rfile.read(int(lengths[0]))
+            if self.path == "/api/dispatcher/history":
+                # Read-only search. Do not log search words in a URL or store results in saved_writes.
+                from stoner import top_dispatch
+                conn = server.dashboard._connection()
+                if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+                    raise Unavailable("schema")
+                conn.execute("BEGIN")
+                try:
+                    result = top_dispatch.history(conn, time.time(), json.loads(body))
+                finally:
+                    conn.rollback()
+                self._json(200, result)
+                return
             fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
             if previous is not None:
@@ -284,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = top_clean.web(self.path, payload, server.dashboard.root)
             else:
                 result = top_web_write.save(self.path, payload, request_id=request_id)
+        except Unavailable as exc:
+            self._json(503, {"error": str(exc)})
         except (ValueError, OverflowError, RecursionError):
             self._json(400, {"error": "invalid"})
         except top_web_write.Rejected as exc:
@@ -324,12 +340,16 @@ class Handler(BaseHTTPRequestHandler):
                                 (sid,)).fetchone() is None:
                     self._send(404)
                     return
-                wait = conn.execute("SELECT w.since FROM session_wait w JOIN agent_session s USING(session_id) "
+                wait = conn.execute("SELECT w.since,w.reason FROM session_wait w JOIN agent_session s USING(session_id) "
                                     "WHERE w.session_id=? AND w.reason IN ('permission','question') AND w.cleared_at IS NULL "
                                     "AND s.agent='codex' AND s.continued_in IS NULL", (sid,)).fetchone()
                 result = tabscreen.view(conn, sid)
                 if wait and result.get("screen", "").strip():
                     result["waitSince"] = wait[0]
+                    # A redacted prompt cannot establish the complete scope. Keep the masked original.
+                    if wait[1] == "permission" and result.get("hash") == tabscreen.fingerprint(result["screen"]):
+                        if detail := tabscreen.codex_approval(result["screen"]):
+                            result["approval"] = detail
         except (sqlite3.Error, OSError):
             self._json(503, {"error": "unavailable"})
         else:
@@ -377,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         timeline = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/timeline", url.path)
         history = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/conversation", url.path)
-        linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
+        linked = re.fullmatch(r"/api/linked/(tasks|sessions|work|memos)/([^/]{1,1500})", url.path)
         reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
         document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
@@ -389,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._send(401)
             return
-        if (url.path == "/api/dispatcher" or timeline) and not self._operator():
+        if (url.path == "/api/dispatcher" or timeline or (linked and linked[1] == "memos")) and not self._operator():
             return
         if history or timeline:
             if not server.dashboard.writable:
