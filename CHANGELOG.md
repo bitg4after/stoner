@@ -9,6 +9,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 ### Changed
 
 - The Homebrew install now runs common `stoner` commands natively: `bin/stoner` links to the Rust `stoner-cli`. On an install-size database `ack` and `inbox` take about 5–11 ms instead of 125–145 ms. Ordinary `memo` and `send` and a simple `status --board` are native too when nothing in them needs Python (about 3.5 ms in the benchmark fixture). Workers' `stoner ack <id> --state …` without `--session` is native too. Every other command and option runs the same Python code as before through pip's console script, so output and exit status do not change. If the Rust build fails, `stoner` stays the Python script. Takes effect after `brew upgrade`.
+- `stoner status` no longer runs `ps` and tokenizes every process line to find stoner processes still on old code. The Rust `stoner-procs stoner` reads only the user's processes that mention stoner, cutting that line from about 280 ms to about 20 ms (full `status` p50 about 306 ms → 166 ms). Without the binary, the `ps` path now skips lines without `stoner` before tokenizing.
 
 ## [0.2.11] - 2026-12-16
 
