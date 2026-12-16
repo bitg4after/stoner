@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-16
+
 ### Added
 
 - Reply directly from tasks, sessions and messages in Top. Track drafts and receipts, or press `m` to write in the TUI. `stoner top --responses` opens pending questions and permissions. Add `--once` for a text summary.
