@@ -921,6 +921,22 @@ def test_brew_update_retries_bootstrap_eio_and_keeps_listen_up(fake_homebrew, mo
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
+def test_brew_update_keeps_unchanged_launch_agents(fake_homebrew, monkeypatch):
+    """plist 를 다시 쓰고 bootstrap 하면 macOS 가 항목마다 '백그라운드 항목이 추가됨' 알림을 띄움.
+    내용이 같으면 그대로 두고 상시 실행인 listen 만 kickstart 로 다시 띄움."""
+    exe, link, calls, plists, *_ = fake_homebrew
+    monkeypatch.setattr(sys, "prefix", str(exe.parents[1] / "libexec"))
+    assert lifecycle.update() == 0
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in plists}
+    calls.write_text("")
+
+    assert lifecycle.update() == 0
+    launchctl = [line for line in calls.read_text().splitlines() if line.split()[0] in ("bootout", "bootstrap", "kickstart")]
+    assert launchctl == [f"kickstart -k gui/{os.getuid()}/{plists[1].stem}"]
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in plists} == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises launchd re-registration")
 def test_brew_update_leaves_listen_up_even_if_it_was_down(fake_homebrew, monkeypatch):
     """update 끝에 listen 은 반드시 떠 있어야 함: update 전에 내려가 있던(print 실패) listen 도 끝에서 올림."""
     from stoner import install

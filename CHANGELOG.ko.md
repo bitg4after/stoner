@@ -8,6 +8,7 @@
 
 ### 수정
 
+- Homebrew 설치본에서 `stoner update` 를 하면 stoner launchd 작업마다 macOS "백그라운드 항목이 추가됨" 알림이 뜨던 문제 고침. plist 내용이 바뀌지 않는 작업은 그대로 둠(다시 쓰기·`bootout`·`bootstrap` 안 함). 상시 실행인 listen 만 `launchctl kickstart -k` 로 다시 띄워 새 코드로 돌게 함. 주기 작업은 바뀌지 않는 `opt` 경로를 통해 다음 회차에 새 코드로 돎.
 - `stoner top --web`: 세션 상세의 '권한 확인 기다림' 카드에서 탭 화면 미리보기와 위 안내 문구가 카드 오른쪽 밖으로 길게 넘치지 않고, 긴 줄은 카드 안에서 다음 줄로 감깁니다.
 ### 추가
 

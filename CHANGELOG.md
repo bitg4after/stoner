@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Fixed
 
+- `stoner update` on a Homebrew install no longer makes macOS show a "Background Items Added" notification for every stoner launchd job. A job whose plist would not change is left as it is (no rewrite, `bootout` or `bootstrap`); only the always-on listen job is restarted with `launchctl kickstart -k` so it runs the new code. Periodic jobs pick up the new code on their next run through the stable `opt` path.
 - `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
 ### Added
 
