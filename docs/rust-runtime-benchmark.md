@@ -177,11 +177,30 @@ Equivalence checks:
 - `tests/test_listen_replay.py` replays a fixed listener scenario: received messages, memos, rejected senders, duplicates, session, role and channel messages at tied timestamps, a reply to a channel message, a dispatcher dying, the watchdog and its alerts. It compares the replies the channel received, the log, and the message, delivery, outbound, inbound, memo and role rows against `tests/golden/listen_replay.json`. That file was generated from the code before this change, and the new code matches it exactly.
 - The same file runs the old and new query text side by side on 4,000 messages with heavily tied timestamps (3 seeds, 5 clock values, 30 sessions). It requires identical rows in identical order. A deliberately reordered query fails all three seeds.
 
-## Experimental entry point
+## Native command-line entry point
 
-The build produces an opt-in `native/target/release/stoner-cli` binary. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment. It accepts the same arguments as `stoner`. Native dispatch covers stateless ack, single-session and all-session inbox, and the second-stage CLI cases below. Unsupported options, absent or mismatched databases, and databases that still need health initialization use the Python entry point.
+The build produces `native/target/release/stoner-cli`. It accepts the same arguments as `stoner`. Native dispatch covers stateless ack, single-session and all-session inbox, and the second-stage CLI cases below. A stateful ack also stays native without `--session` when `CLAUDE_CODE_SESSION_ID` names the session, which is how workers close handoffs. Unsupported commands and options, absent or mismatched databases, databases that still need health initialization, and a terminal `status --board` (which prints the post-upgrade changelog note) use the Python entry point. In an isolated checkout or test, set `STONER_PYTHON` to the Python interpreter from the matching virtual environment.
 
-The prototype shares mailbox, memo and acknowledgement code with the MCP server. The schema version gate applies to both. The experimental CLI is opt-in at build time and has no installer registration.
+It shares mailbox, memo and acknowledgement code with the MCP server. The schema version gate applies to both.
+
+### Installed as `stoner`
+
+The Homebrew formula builds `stoner-cli` with the other native binaries and links `bin/stoner` to it. Commands it does not answer run pip's `stoner` console script beside the venv interpreter with the same arguments, the way that script's own shebang line runs it. `sys.argv[0]` therefore stays an executable `stoner` path, which the listener's upgrade check (`ingress._launcher`) and the periodic check rely on. Without that script it runs `python -I -m stoner.entry`. The interpreter is looked up next to the resolved binary first, since macOS reports the link path that was run, and a `python` beside `/opt/homebrew/bin/stoner` or `~/.local/bin/stoner` may belong to another environment. If the Rust build fails, `bin/stoner` stays the Python console script.
+
+`tests/test_native_cli.py` compares stdout, stderr and exit status with the Python CLI for every native case. It also checks the resulting SQLite rows and that native cases do not start Python (`STONER_PYTHON` points to a missing file). `installed_layout` builds the Homebrew layout with a link and a decoy `python` beside it. It checks that unported commands reach the console script with `sys.argv[0]` and arguments unchanged, and that ack and inbox stay native.
+
+On the author's install-size database (0.2.11, macOS arm64, p50 of 7 fresh processes, warm cache), measured before and after the link:
+
+| Command | 0.2.11 `stoner` (Python) | `stoner-cli` | Peak RSS MiB | Same output |
+| --- | ---: | ---: | ---: | --- |
+| `inbox` (session from environment) | 144.1 ms | 11.0 ms | 39 → 7 | yes |
+| `ack <id>` | 126.9 ms | 4.8 ms | 37 → 4 | yes |
+| `memo` (list) | 145.4 ms | 131.9 ms, delegated (special memos) | 37 → 37 | yes |
+| `status --board` | 149.9 ms | 140.8 ms, delegated (live assignments) | 41 → 41 | yes |
+| `status` | 1759.8 ms | 1773.8 ms, delegated | 47 → 46 | yes (only live process counts differ) |
+| `--help` | 126.2 ms | 118.4 ms, delegated | 37 → 37 | yes |
+
+Delegation adds no measurable time over the console script. On that database `memo` and `status --board` delegate because of special memos and live assignments, and `send` delegates in an agent session because the sender comes from the session environment. The fixture numbers below show their native cost. The full `status` report stays in Python (see "Final pass: every entry point that still starts Python").
 
 ## Second-stage comparison
 

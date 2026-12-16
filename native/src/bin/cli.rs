@@ -1,10 +1,13 @@
-//! Experimental command-line entry point. Python owns argument forms and commands that have not been ported.
+//! Command-line entry point. Homebrew installs it as `stoner`. Python owns argument forms and commands that have not
+//! been ported: those run the installed Python entry point with the same arguments.
 use rusqlite::{Connection, Row};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, ExitCode};
 use stoner_native::{cli_fast, db, delegate, mailbox, now, py, python, text, Delegate};
 
 enum Command<'a> {
@@ -17,7 +20,7 @@ enum Command<'a> {
     },
     StatefulAck {
         id: &'a str,
-        session: &'a str,
+        session: String,
         state: &'a str,
     },
     MemoList,
@@ -41,6 +44,13 @@ fn positional(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-')
 }
 
+fn handoff_state(state: &str) -> bool {
+    matches!(
+        state,
+        "accepted" | "working" | "completed" | "failed" | "declined"
+    )
+}
+
 fn parse<'a>(args: &'a [&str]) -> Option<Command<'a>> {
     match *args {
         ["ack", id, "--session", session] | ["ack", "--session", session, id]
@@ -57,14 +67,20 @@ fn parse<'a>(args: &'a [&str]) -> Option<Command<'a>> {
         }),
         ["ack", id, "--session", session, "--state", state]
         | ["ack", id, "--state", state, "--session", session]
-            if positional(id)
-                && positional(session)
-                && matches!(
-                    state,
-                    "accepted" | "working" | "completed" | "failed" | "declined"
-                ) =>
+            if positional(id) && positional(session) && handoff_state(state) =>
         {
-            Some(Command::StatefulAck { id, session, state })
+            Some(Command::StatefulAck {
+                id,
+                session: session.to_string(),
+                state,
+            })
+        }
+        ["ack", id, "--state", state] if positional(id) && handoff_state(state) => {
+            Some(Command::StatefulAck {
+                id,
+                session: session_from_env()?,
+                state,
+            })
         }
         ["memo"] => Some(Command::MemoList),
         ["memo", "--title", title, body] if positional(title) && positional(body) => {
@@ -360,23 +376,47 @@ fn run(command: Command<'_>) -> Result<String, Delegate> {
         }
         Command::Inbox { session } => inbox(&conn, session.as_deref(), en),
         Command::StatefulAck { id, session, state } => {
-            cli_fast::ack(&conn, id, session, state, now(), en)
+            cli_fast::ack(&conn, id, &session, state, now(), en)
         }
         Command::MemoList => cli_fast::memos(&conn, now(), en),
         Command::MemoAdd { title, body } => {
             cli_fast::memo_add(&conn, title, body, session_from_env(), now(), en)
         }
+        // Python prints the post-upgrade changelog note before a terminal status.
+        Command::StatusBoard if io::stdout().is_terminal() => delegate("terminal status"),
         Command::StatusBoard => cli_fast::status_board(&conn, now(), en),
         Command::Send { body, to, from } => cli_fast::send(&conn, body, to, from, now(), en),
     }
 }
 
+/// The console script that pip installed beside the interpreter. Running it keeps `sys.argv[0]` an executable
+/// `stoner` path, which the listener's upgrade check and the periodic check rely on.
+fn console_script(python: &Path) -> Option<PathBuf> {
+    let script = python.parent()?.join("stoner");
+    let mut head = [0u8; 2];
+    let mut file = File::open(&script).ok()?;
+    (file.read_exact(&mut head).is_ok() && &head == b"#!").then_some(script)
+}
+
 fn fallback(args: &[OsString]) -> ExitCode {
-    let Some(mut python) = python::command(&["-m", "stoner.entry"]) else {
+    let Some(interpreter) = python::interpreter() else {
         eprintln!(
             "stoner-cli: Python unavailable. Set STONER_PYTHON to the Stoner Python interpreter."
         );
         return ExitCode::FAILURE;
+    };
+    let mut python = match console_script(&interpreter) {
+        // Same as the script's own shebang line: no -I, so the environment matches a direct Python install.
+        Some(script) => {
+            let mut command = ProcessCommand::new(&interpreter);
+            command.arg(script);
+            command
+        }
+        None => {
+            let mut command = ProcessCommand::new(&interpreter);
+            command.args(["-I", "-m", "stoner.entry"]);
+            command
+        }
     };
     let error = python.args(args).exec();
     eprintln!("stoner-cli: {error}");
