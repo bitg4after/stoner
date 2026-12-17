@@ -3090,3 +3090,29 @@ def test_pair_codes_are_capped(browser_api):
 def test_pair_needs_writable_dashboard(browser_api):
     assert _post(browser_api, "/api/operator/claim", {"code": "x"})[0] == 405
     assert _post(browser_api, "/api/operator/pair", {})[0] == 405
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_finished_tabs_need_operator_and_confirm(browser_api, monkeypatch):
+    from stoner import tabs
+    closed = []
+    row = {"session": "s1", "name": "일", "ok": True, "manual": True, "reason": None}
+    monkeypatch.setattr(tabs, "done_tabs", lambda conn, now, live=None: [row])
+    monkeypatch.setattr(tabs, "close_finished", lambda conn, sid, now, live=None: (closed.append(sid) or (True, "닫음")))
+    assert browser_api("/api/tabs/done")[0] == 403  # token 만으로는 안 됨
+    status, data = _personal(browser_api, "/api/tabs/done")
+    assert status == 200 and data["tabs"] == [row]
+    status, _, _ = browser_api("/api/tabs/close", same_origin=True, method="POST", payload={"session": "s1", "confirm": True})
+    assert status == 403 and closed == []
+    for bad in ({"session": "s1"}, {"session": "s1", "all": True, "confirm": True}, {"confirm": True},
+                {"session": "../x", "confirm": True}):
+        assert _personal(browser_api, "/api/tabs/close", bad)[0] == 400
+    status, data = _personal(browser_api, "/api/tabs/close", {"all": True, "confirm": True})
+    assert status == 200 and closed == []  # 전부 닫기는 stoner 가 띄우지 않은 탭을 빼고
+    status, data = _personal(browser_api, "/api/tabs/close", {"session": "s1", "confirm": True},
+                             request="01234567-0000-0000-0000-000000000001")
+    assert status == 200 and closed == ["s1"] and data["results"] == [{"session": "s1", "ok": True, "text": "닫음"}]
+
+
+def test_finished_tabs_refused_on_readonly_dashboard(browser_api):
+    assert browser_api("/api/tabs/done", **{"X-Stoner-Operator": "x"})[0] == 405

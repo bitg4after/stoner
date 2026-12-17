@@ -85,6 +85,10 @@ REPLY_REASON = "ask-reply"
 ASK_REASONS = (ASK_REASON, REPLY_REASON)
 REPLY_WINDOW = 86400  # 이보다 오래된 회신은 안 봄 (그 턴 안의 회신만 보므로 넉넉히)
 QUESTION_END = re.compile(r"(\?|？|까요)[\s*_.)!]*$")  # tabs.QUESTION_END 와 같음
+# 마지막 문단이 사용자 승인을 기다리는 글 ('허용해 주면 진행', 'push 승인 필요' 등). 틀려도 기다리는 쪽(안 닫는 쪽)으로만 틀림
+APPROVAL_ASK = re.compile(r"(허용|승인)[^\n.]{0,12}?(주면|하면|되면|필요(?!\s*없)|기다|대기|후 (진행|구현|push|PR)|부탁)"
+                          r"|\b(once|if|when) you (approve|allow)|\bneeds? (your )?(approval|permission)"
+                          r"|\bwaiting for (your )?(approval|permission)", re.IGNORECASE)
 TIMEOUT = 3
 
 
@@ -162,8 +166,14 @@ def judge(s: Signals) -> str:
 
 
 def asks_question(text: str) -> bool:
-    """마지막 assistant 글이 사용자에게 묻는 글인지 (기본: ?·？·까요 로 끝남)."""
-    return bool(QUESTION_END.search(text.strip()))
+    """마지막 assistant 글이 사용자에게 묻는 글인지 (기본: ?·？·까요 로 끝나거나 마지막 문단이 승인 요청)."""
+    return bool(QUESTION_END.search(text.strip())) or asks_approval(text)
+
+
+def asks_approval(text: str) -> bool:
+    """마지막 문단(빈 줄 뒤)이 사용자 승인을 기다리는 글인지."""
+    last = re.split(r"\n\s*\n", text.strip())[-1]
+    return bool(APPROVAL_ASK.search(last))
 
 
 # 판단층 교체 자리: 같은 모양의 함수로 바꾸면 탭 옮기기·할 일표·stoner lanes 가 모두 그 판단을 씀

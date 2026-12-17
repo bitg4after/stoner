@@ -260,3 +260,115 @@
     post("/api/clean/apply", {ids, confirm: true});
   });
 })();
+
+// 끝난 탭: 완료 레인(✓·✗·↪) 탭마다 닫을 수 있는지·안 닫는 이유 (GET /api/tabs/done, 운영자만).
+// 닫을 수 있는 탭은 전부 닫기, stoner 가 띄우지 않은 탭은 하나씩만. 닫기는 두 번 눌러야 함 (첫 번은 확인 단계).
+(() => {
+  const en = document.documentElement.lang === "en";
+  const L = (ko, eng) => (en ? eng : ko);
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    open: $("finished-open"), dialog: $("finished-dialog"), status: $("finished-status"), items: $("finished-items"),
+    all: $("finished-all"), reload: $("finished-reload"), close: $("finished-close")
+  };
+  if (!ui.open || typeof personal === "undefined" || !personal) return;
+  ui.open.textContent = $("finished-title").textContent = L("끝난 탭", "Finished tabs");
+  ui.reload.textContent = L("다시 확인", "Check again");
+  ui.close.textContent = L("닫기", "Close");
+  let tabs = [];
+  let confirming = null;  // "all" 또는 세션 ID
+  let busy = false;
+  let note = "";
+  const headers = () => ({"X-Stoner-Token": token, "X-Stoner-Operator": operator});
+  const closable = () => tabs.filter((x) => x.ok && !x.manual);
+
+  function render() {
+    ui.items.replaceChildren(...tabs.map((x) => {
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.className = "finished-name";
+      name.textContent = x.name;
+      const id = document.createElement("span");
+      id.className = "finished-id";
+      id.textContent = x.session.slice(0, 8);
+      li.append(name, id);
+      if (x.ok && x.manual) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.disabled = busy;
+        button.textContent = confirming === x.session ? L("정말 닫기", "Really close") : L("닫기", "Close");
+        button.classList.toggle("clean-danger", confirming === x.session);
+        button.addEventListener("click", () => act(x.session));
+        li.append(button);
+      }
+      const why = document.createElement("span");
+      why.className = x.ok ? "finished-reason finished-ok" : "finished-reason";
+      why.textContent = x.ok
+        ? (x.manual ? L("닫을 수 있음 — stoner 가 띄우지 않은 세션이라 하나씩만 닫음", "Can close — not spawned by stoner, so only one at a time")
+          : L("닫을 수 있음", "Can close"))
+        : x.reason;
+      li.append(why);
+      return li;
+    }));
+    const n = closable().length;
+    ui.status.textContent = note || (busy ? L("확인 중…", "Checking…")
+      : tabs.length ? L(`끝난 탭 ${tabs.length}개 · 닫을 수 있음 ${n}개`, `${tabs.length} finished · ${n} can close`)
+        : L("끝난 탭 없음", "No finished tabs"));
+    ui.all.disabled = busy || !n;
+    ui.all.textContent = confirming === "all" ? L(`정말 ${n}개 닫기`, `Really close ${n}`)
+      : L("닫을 수 있는 탭 전부 닫기", "Close all that can close");
+    ui.all.classList.toggle("clean-danger", confirming === "all");
+    ui.reload.disabled = busy;
+  }
+
+  async function load() {
+    busy = true;
+    note = "";
+    render();
+    try {
+      const response = await fetch("/api/tabs/done", {headers: headers(), cache: "no-store"});
+      if (!response.ok) throw new Error(String(response.status));
+      tabs = (await response.json()).tabs || [];
+    } catch (error) {
+      note = L("목록을 못 불러옴: ", "Could not load: ") + error.message;
+    }
+    busy = false;
+    render();
+  }
+
+  async function act(target) {
+    if (confirming !== target) {
+      confirming = target;
+      render();
+      return;
+    }
+    confirming = null;
+    busy = true;
+    render();
+    const payload = target === "all" ? {all: true, confirm: true} : {session: target, confirm: true};
+    try {
+      const response = await fetch("/api/tabs/close", {
+        method: "POST", headers: {...headers(), "Content-Type": "application/json"}, body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      const data = await response.json();
+      tabs = data.tabs || [];
+      const done = data.results.filter((r) => r.ok).length;
+      const kept = data.results.filter((r) => !r.ok).map((r) => `${r.session.slice(0, 8)} ${r.text}`);
+      note = L(`${done}개 닫음`, `Closed ${done}`) + (kept.length ? " · " + L("안 닫음: ", "Kept: ") + kept.join(" · ") : "");
+    } catch (error) {
+      note = L("닫기 실패: ", "Close failed: ") + error.message;
+    }
+    busy = false;
+    render();
+  }
+
+  ui.open.addEventListener("click", () => {
+    confirming = null;
+    ui.dialog.showModal();
+    load();
+  });
+  ui.all.addEventListener("click", () => act("all"));
+  ui.reload.addEventListener("click", () => { confirming = null; load(); });
+  ui.close.addEventListener("click", () => ui.dialog.close());
+})();

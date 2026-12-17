@@ -41,6 +41,12 @@ _EN = {
     "커밋 안 한 변경 있음: {path}": "uncommitted changes: {path}",
     "맡은 요청이 아직 열려 있음": "an assigned request is still open",
     "작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}": "created PR is open or its status is unknown: {url}",
+    "지금 보고 있는 탭": "the tab is in view",
+    "끝난 탭이 아님": "not a finished tab",
+    "stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기":
+        "not a session stoner spawned — close it one at a time from 'Finished tabs' in top web",
+    "닫을 수 있음 ({n}개)": "can close ({n})",
+    "안 닫음 ({n}개)": "kept open ({n})",
 }
 t = i18n.translator(_EN)
 
@@ -140,12 +146,13 @@ def _background(term: adapters.Term) -> bool:
 
 
 def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: float | None = None, *,
-          preview=False, automatic=False) -> tuple[bool, str]:
+          preview=False, automatic=False, explicit=False) -> tuple[bool, str]:
     """그 세션의 터미널 탭을 닫음. (닫았는지, 결과 또는 닫지 않은 이유). idle_sec: 이만큼 hook 활동이 없어야 쉬는 것으로 봄
-    (기본 watchdog_busy_sec)."""
+    (기본 watchdog_busy_sec). explicit: 운영자가 top 웹에서 그 탭 하나를 골라 닫음 — stoner 가 띄우지 않은 세션도
+    작업 세션과 같은 조건으로 닫음 (닫은 기록은 띄운 기록 표에만 남으므로 이때는 안 남음)."""
     from stoner import agents, ingress, remote
     kind, closed = kind_of(conn, sid)
-    if not kind:
+    if not kind and not explicit:
         return False, t("stoner 가 띄운 세션이 아님 (사용자가 연 탭은 닫지 않음)")
     if closed:  # 그 뒤에 살아 있다면 사용자가 claude --resume 으로 다시 연 것 (같은 세션 ID) → 사용자 탭
         return False, t("stoner 가 이미 한 번 닫은 세션 (다시 연 탭은 닫지 않음)")
@@ -168,7 +175,7 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
             if (sync.gh_pr(url, timeout=5) or {}).get("state") not in ("CLOSED", "MERGED"):
                 return False, t("작성 PR 이 열려 있거나 상태를 확인하지 못함: {url}", url=url)
     unread = [m for m, _ in watchdog.undelivered(conn, now).get(sid, [])]
-    if kind == "work":
+    if kind in ("work", None):
         left = [r[0] for r in conn.execute(
             f"SELECT id FROM message WHERE to_type = 'session' AND to_value = ? AND kind = 'handoff' "
             f"AND state IN ({','.join('?' * len(OPEN_STATES))}) AND (expires_at IS NULL OR expires_at > ?) "
@@ -201,8 +208,9 @@ def close(conn: sqlite3.Connection, sid: str, now: float, live=None, idle_sec: f
             ingress.readdress(conn, role.session_id, now, old_sid=sid)
     if not (remote.close(term, workspaces=workspaces) if workspaces else remote.close(term)):
         return False, t("터미널 닫기 실패")
-    with conn:  # 한 번만 닫음: 닫은 기록은 띄운 기록과 같이 남음 (사용자가 다시 연 뒤에 또 닫지 않게)
-        conn.execute(f"UPDATE {TABLES[kind]} SET closed_at = ? WHERE session_id = ?", (now, sid))
+    if kind:
+        with conn:  # 한 번만 닫음: 닫은 기록은 띄운 기록과 같이 남음 (사용자가 다시 연 뒤에 또 닫지 않게)
+            conn.execute(f"UPDATE {TABLES[kind]} SET closed_at = ? WHERE session_id = ?", (now, sid))
     return True, t("닫음 (다시 열기: {cmd})", cmd=reopen(conn, sid))
 
 
@@ -231,15 +239,17 @@ def _done_at(conn: sqlite3.Connection, sid: str) -> float | None:
 
 
 def _asks(conn: sqlite3.Connection, sid: str) -> bool:
-    """마지막 assistant 글이 질문으로 끝나는지. Claude 대화 기록을 못 읽으면 물은 것으로 봄. Codex 는 기록 형식이 달라 안 봄."""
-    from stoner import account, remote
+    """마지막 assistant 글이 질문 또는 승인 요청으로 끝나는지. Claude 대화 기록을 못 읽으면 물은 것으로 봄.
+    Codex 는 기록 형식이 달라 안 봄."""
+    from stoner import account, lanes, remote
     row = conn.execute("SELECT agent FROM agent_session WHERE session_id = ?", (sid,)).fetchone()
     if row and row[0] == "codex":
         return False
     path = account.transcript_of(sid)
     if not path:
         return True
-    return bool(QUESTION_END.search(remote.last_assistant_text(path).strip()))
+    text = remote.last_assistant_text(path).strip()
+    return bool(QUESTION_END.search(text)) or lanes.asks_approval(text)
 
 
 def _git(path: str, *args: str) -> subprocess.CompletedProcess:
@@ -297,12 +307,52 @@ def ready(conn: sqlite3.Connection, sid: str, now: float, wait: float) -> str | 
     return None
 
 
-def stale_preview(conn, now: float) -> list[str]:
-    from stoner import agents, failover
+def done_tabs(conn, now: float, live=None) -> list[dict]:
+    """완료 레인(✓·✗·↪) 세션마다 닫기 판정 — 닫지는 않음 (stoner close --stale · top 웹 '끝난 탭').
+    {session, name, ok, reason, manual}: ok 는 자동 닫기와 같은 기준(ready·close)을 통과하고 지금 보고 있지 않음.
+    manual 은 stoner 가 띄우지 않은 세션 — 자동으로는 안 닫고 운영자가 하나씩 고를 때만 닫음. 지금 dispatcher 는 뺌."""
+    from stoner import agents, failover, ingress, lanes, remote
     wait = failover.setting(conn, "work_close_sec")
-    live = agents.live_sessions()
-    return [sid for sid, in conn.execute("SELECT session_id FROM spawned_work WHERE closed_at IS NULL ORDER BY spawned_at")
-            if ready(conn, sid, now, wait) is None and close(conn, sid, now, live, preview=True, automatic=True)[0]]
+    live = agents.live_sessions() if live is None else live
+    role = ingress.get_role(conn)
+    out = []
+    for sid, pid in store.live_ids(conn, live).items():
+        if not pid or (role and sid == role.session_id) or lanes.lane_for(conn, sid, now) != lanes.DONE:
+            continue
+        kind, _ = kind_of(conn, sid)
+        reason = ready(conn, sid, now, wait)
+        ok = False
+        if reason is None:
+            seen, text = close(conn, sid, now, live, preview=True, automatic=True, explicit=not kind)
+            ok, reason = (seen, None if seen else t("지금 보고 있는 탭")) if text == sid else (False, text)
+        out.append({"session": sid, "name": remote._name(conn, sid), "ok": ok, "reason": reason, "manual": not kind})
+    return sorted(out, key=lambda x: (not x["ok"], x["manual"], x["name"]))
+
+
+def stale_lines(conn, now: float) -> list[str]:
+    """stoner close --stale: 닫을 수 있는 세션 ID 와 안 닫는 완료 탭의 이유."""
+    tabs = done_tabs(conn, now)
+    ready_ids = [x["session"] for x in tabs if x["ok"] and not x["manual"]]
+    kept = [x for x in tabs if x["session"] not in ready_ids]
+    lines = [t("닫을 수 있음 ({n}개)", n=len(ready_ids)), *ready_ids]
+    if kept:
+        lines.append(t("안 닫음 ({n}개)", n=len(kept)))
+        for x in kept:
+            why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
+            lines.append(f"  {x['name']} ({x['session'][:8]}) — {why}")
+    return lines
+
+
+def close_finished(conn, sid: str, now: float, live=None) -> tuple[bool, str]:
+    """top 웹 '끝난 탭'에서 운영자가 고른 탭 하나를 닫음. 닫기 직전에 완료 레인·자동 닫기 기준을 다시 확인."""
+    from stoner import agents, failover, lanes
+    live = agents.live_sessions() if live is None else live
+    if lanes.lane_for(conn, sid, now) != lanes.DONE:
+        return False, t("끝난 탭이 아님")
+    reason = ready(conn, sid, now, failover.setting(conn, "work_close_sec"))
+    if reason:
+        return False, reason
+    return close(conn, sid, now, live, automatic=True, explicit=True)
 
 
 def close_done(conn: sqlite3.Connection, now: float, wait: float, live=None) -> list[str]:

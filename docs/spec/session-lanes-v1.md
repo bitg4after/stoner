@@ -32,7 +32,7 @@
 
 ### 질문으로 끝난 글 (`ask-text`)
 
-- 감시기 회차가, 턴이 끝나고 `lane_idle_after_sec` 동안 새 턴이 없고 마지막 assistant 글이 `?`·`？`·`까요` 로 끝나면 `waittab.mark(reason="ask-text")` — 탭은 waittab 이 `stoner-wait` 로 옮김
+- 감시기 회차가, 턴이 끝나고 `lane_idle_after_sec` 동안 새 턴이 없고 마지막 assistant 글이 `?`·`？`·`까요` 로 끝나거나 마지막 문단이 승인 요청('허용해 주면 진행'·'push 승인 필요'·'waiting for your approval' 등, `lanes.APPROVAL_ASK`)이면 `waittab.mark(reason="ask-text")` — 탭은 waittab 이 `stoner-wait` 로 옮김
 - 레인이 관리하는 Claude 세션만 (Codex 는 대화 기록 형식이 달라 안 봄), 같은 턴에 한 번만 (그 턴 끝 뒤에 기록된 대기가 있으면 안 찍음)
 - 대화 기록을 못 읽으면 안 물은 것으로 봄. 풀림은 다른 대기와 같음 (`UserPromptSubmit` 등)
 - 할 일표 표시: `질문 글 대기`. 끄기: `lane_ask_text off`
@@ -53,7 +53,7 @@
 
 ### 질문으로 끝난 handoff 회신 (`ask-reply`)
 
-- 감시기 회차(`failover.run`, `lanes.reconcile` 앞)가 `lanes.ask_replies` 로: 받은 handoff(아직 안 끝남)에 그 세션이 보낸 마지막 회신이 `?`·`？`·`까요` 로 끝나고, 그 회신이 마지막 턴 안에 있고, 턴이 끝난 뒤 `lane_idle_after_sec` 동안 새 턴이 없으면 `waittab.mark(reason="ask-reply")`
+- 감시기 회차(`failover.run`, `lanes.reconcile` 앞)가 `lanes.ask_replies` 로: 받은 handoff(아직 안 끝남)에 그 세션이 보낸 마지막 회신이 `?`·`？`·`까요` 로 끝나거나 마지막 문단이 승인 요청이고, 그 회신이 마지막 턴 안에 있고, 턴이 끝난 뒤 `lane_idle_after_sec` 동안 새 턴이 없으면 `waittab.mark(reason="ask-reply")`
 - 레인 설정(`lane_tabs`·`lane_ask_text`)과 상관없이 늘 함 (할 일표 상태 전환은 코어 기능). Claude·Codex 모두 (대화 기록이 아니라 stoner 메시지를 봄). dispatcher 는 뺌, 같은 턴에 한 번만
 - 보통 새 턴이 시작되면(`UserPromptSubmit`) 풀림. Top **내 응답**에서 워커의 원 질문에 답하면 중복 전송을 막기 위해 우편함 저장과 함께 대기를 닫음. 이미 옮긴 탭은 다음 hook에서 `wait_tab` 복원 절차를 따름
 - 할 일표 표시: `회신 질문 대기`
