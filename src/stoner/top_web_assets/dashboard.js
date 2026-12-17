@@ -158,7 +158,8 @@ const element = id => document.getElementById(id);
 const ui = Object.fromEntries(["views", "status", "updated", "heading", "controls", "search", "audience", "filter", "headers", "rows",
   "results", "count", "empty", "report", "stone", "task-states", "detail", "detail-title", "close", "facts", "links", "references",
   "session-tags", "session-worktrees", "thread", "thread-title", "thread-steps", "new-item", "edit-item", "edit-task-state", "task-quick-done", "task-quick-status", "editor",
-  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "weekly-controls", "weekly-title", "weekly-summary",
+  "edit-form", "edit-title", "edit-fields", "edit-error", "cancel-edit", "save-edit", "pr-panel", "pr-title", "pr-form", "pr-repos", "pr-load", "pr-status", "pr-results",
+  "weekly-controls", "weekly-title", "weekly-summary",
   "weekly-summary-label", "weekly-publish", "weekly-progress", "weekly-spinner", "weekly-status", "weekly-dismiss",
   "weekly-result", "weekly-period-label", "weekly-period", "weekly-this", "weekly-this-label", "weekly-last",
   "weekly-last-label", "weekly-pick", "weekly-pick-label", "weekly-day", "weekly-card-status", "weekly-card-result",
@@ -311,7 +312,7 @@ function chooseRow(id) {
 async function postWrite(path, payload, requestId) {
   const response = await fetch(path, {
     method: "POST",
-    headers: {...apiHeaders(path === "/api/dispatcher" || path === "/api/dispatcher/memo"), "X-Stoner-Request": requestId, "Content-Type": "application/json"},
+    headers: {...apiHeaders(path === "/api/pr-digest" || path === "/api/dispatcher" || path === "/api/dispatcher/memo"), "X-Stoner-Request": requestId, "Content-Type": "application/json"},
     body: JSON.stringify(payload)
   });
   return {ok: response.ok, result: await response.json()};
@@ -2113,6 +2114,10 @@ function renderWeekly() {
   const reportTab = active === "report";
   const generating = startingWeekly || weeklyJob?.state === "generating";
   const hasResult = weeklyJob?.state === "published";
+  ui["pr-panel"].hidden = !personal || !reportTab;
+  ui["pr-title"].textContent = language === "ko" ? "PR 리뷰 현황" : "PR review digest";
+  ui["pr-repos"].setAttribute("aria-label", language === "ko" ? "GitHub 저장소" : "GitHub repositories");
+  ui["pr-load"].textContent = language === "ko" ? "PR 조회" : "Load PRs";
   ui["weekly-controls"].hidden = !reportTab;
   ui["weekly-title"].textContent = words().weeklyTitle;
   ui["weekly-summary-label"].textContent = words().weeklySummary;
@@ -2461,4 +2466,63 @@ else poll();
 if (!authFailed) {
   refreshWeekly();
   refreshReceipt();
+}
+
+if (personal) {
+  const input = ui["pr-repos"];
+  const output = ui["pr-results"];
+  const notice = ui["pr-status"];
+  try { input.value = localStorage.getItem("stoner-pr-repos") || ""; } catch {}
+  ui["pr-form"].addEventListener("submit", async event => {
+    event.preventDefault();
+    const ko = language === "ko";
+    const repos = [...new Set(input.value.split(/[\s,]+/).filter(Boolean))];
+    const request = crypto.randomUUID();
+    input.disabled = ui["pr-load"].disabled = true;
+    notice.textContent = ko ? "GitHub 조회 중…" : "Loading GitHub PRs…";
+    output.replaceChildren();
+    try {
+      let poll = false;
+      while (true) {
+        const {ok, result} = await postWrite("/api/pr-digest", {repos, poll}, request);
+        if (result.error === "invalid") {
+          notice.textContent = ko ? "owner/repo 형식으로 1~10개 입력" : "Enter 1–10 owner/repo names";
+          return;
+        }
+        if (!ok || result.error) throw new Error();
+        if (result.pending) {
+          poll = true;
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          continue;
+        }
+        try { localStorage.setItem("stoner-pr-repos", repos.join(", ")); } catch {}
+        const labels = ko ? ["🟢 바로 머지 가능", "🟡 내 PR · 리뷰 대기", "🟠 내 PR · 확인 필요",
+          "🔵 내가 리뷰할 차례 · 처음 보는 것", "🔵 내가 리뷰할 차례 · 대화 중"]
+          : ["🟢 Ready to merge", "🟡 Awaiting review", "🟠 Needs attention",
+            "🔵 Requested reviews · New", "🔵 Requested reviews · In discussion"];
+        const count = result.groups.flat().length;
+        notice.textContent = (ko ? "총 " + count + "건" : count + " PRs") + " · " + new Date().toLocaleTimeString();
+        result.groups.forEach((rows, index) => {
+          if (!rows.length) return;
+          output.append(node("h3", labels[index] + " (" + rows.length + ")"));
+          for (const pr of rows) {
+            const link = node("a", pr.repo + "#" + pr.number + " " + pr.title);
+            link.href = "https://github.com/" + pr.repo + "/pull/" + pr.number;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            const updated = ko ? (pr.days ? pr.days + "일 전 갱신" : "오늘 갱신") : "updated " + pr.days + "d ago";
+            const parts = [pr.author, updated, "+" + pr.added + "/-" + pr.removed];
+            if (pr.last !== null) parts.push(ko ? "내 댓글 " + pr.last + "일 전" : "last response " + pr.last + "d ago");
+            link.append(node("small", parts.filter(Boolean).join(" · ")));
+            output.append(link);
+          }
+        });
+        break;
+      }
+    } catch {
+      notice.textContent = ko ? "조회 실패 · gh 인증과 저장소 접근 권한 확인 후 재시도" : "Could not load PRs. Check gh authentication and repo access, then retry.";
+    } finally {
+      input.disabled = ui["pr-load"].disabled = false;
+    }
+  });
 }

@@ -2760,3 +2760,34 @@ def test_web_codex_prompt_keeps_full_wrapped_prefix_only_for_current_permission(
     with conn:
         conn.execute("UPDATE session_wait SET cleared_at=?", (stamp+1,))
     assert "approval" not in get() and "waitSince" not in get()
+
+
+@pytest.mark.parametrize("browser_api", [True], indirect=True)
+def test_personal_pr_digest(browser_api, monkeypatch):
+    from stoner import pr_digest
+
+    path = "/api/pr-digest"
+    data = {"repos": ["org/repo"]}
+    assert browser_api(path, same_origin=True, method="POST", payload=data)[0] == 403
+    assert _personal(browser_api, path, {"repos": ["evil.example/org/repo"]})[0] == 400
+    ready = threading.Event()
+
+    def fetch(repos):
+        assert repos == data["repos"]
+        assert ready.wait(3)
+        row = dict(number=3, title="Title", author={"login": "dev"}, updatedAt="2026-01-01T00:00:00Z",
+                   additions=1, deletions=2, comments=["private"])
+        return [[], [], [], [], [("org/repo", row, row["updatedAt"])]]
+
+    monkeypatch.setattr(pr_digest, "fetch", fetch)
+    assert _personal(browser_api, path, data) == (200, {"pending": True})
+    assert _personal(browser_api, path, {**data, "poll": True}) == (200, {"pending": True})
+    ready.set()
+    for _ in range(100):
+        _, result = _personal(browser_api, path, {**data, "poll": True})
+        if not result.get("pending"):
+            break
+        time.sleep(.01)
+    row = result["groups"][4][0]
+    assert row["title"] == "Title" and row["last"] == row["days"]
+    assert "comments" not in row

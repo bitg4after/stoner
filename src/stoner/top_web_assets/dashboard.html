@@ -148,6 +148,15 @@
       </div>
       <p id="report-now-label" class="report-group" hidden></p>
       <section id="report" aria-labelledby="heading" hidden></section>
+      <section id="pr-panel" hidden aria-labelledby="pr-title">
+        <h2 id="pr-title"></h2>
+        <form id="pr-form">
+          <input id="pr-repos" required placeholder="owner/repo, owner/other" autocomplete="off">
+          <button id="pr-load" type="submit"></button>
+        </form>
+        <p id="pr-status" role="status"></p>
+        <div id="pr-results"></div>
+      </section>
       <p id="report-publish-label" class="report-group" hidden></p>
       <div class="report-cards">
         <div>

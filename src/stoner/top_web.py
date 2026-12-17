@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -241,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
-        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo") and not self._operator():
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo", "/api/pr-digest") and not self._operator():
             return
         if self.path == INSTANCE:
             self._instance(stop=True)
@@ -267,6 +268,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self.rfile.read(int(lengths[0]))
+            if self.path == "/api/pr-digest":
+                data = json.loads(body)
+                repos = data.get("repos") if isinstance(data, dict) else None
+                if not (request_id and isinstance(repos, list) and 1 <= len(repos) <= 10
+                        and all(isinstance(r, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+", r)
+                                for r in repos)):
+                    self._json(400, {"error": "invalid"})
+                    return
+                if request_id != server.pr_request:
+                    if server.pr_result.get("pending") or data.get("poll"):
+                        self._json(409, {"error": "conflict"})
+                        return
+                    server.pr_request = request_id
+                    server.pr_result = {"pending": True}
+                    threading.Thread(target=server.load_prs, args=(repos,), daemon=True).start()
+                self._json(200, server.pr_result)
+                return
             if self.path == "/api/dispatcher/history":
                 # Read-only search. Do not log search words in a URL or store results in saved_writes.
                 from stoner import top_dispatch
@@ -491,11 +509,32 @@ class Server(HTTPServer):
     # A browser requests several assets at once. Keep DB writes serialized while multiple tabs load.
     request_queue_size = 32
 
+    def load_prs(self, repos):
+        from stoner import pr_digest
+        from datetime import datetime
+        try:
+            groups = pr_digest.fetch(repos)
+            today = datetime.now(pr_digest.KST).date()
+
+            def age(stamp):
+                return (today - datetime.fromisoformat(stamp).astimezone(pr_digest.KST).date()).days
+
+            self.pr_result = {"groups": [[
+                {"repo": repo, "number": pr["number"], "title": pr["title"],
+                 "author": (pr.get("author") or {}).get("login", ""), "days": age(pr["updatedAt"]),
+                 "added": pr["additions"], "removed": pr["deletions"], "last": age(last) if last else None}
+                for repo, pr, last in sorted(rows, key=lambda item: item[1]["updatedAt"])
+            ] for rows in groups]}
+        except (Exception, SystemExit):
+            self.pr_result = {"error": "github"}
+
     def __init__(self, root: str | None, interval: int, lang: str = "ko", *, writable: bool = False):
         self.assets = _assets(interval, lang, writable)
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
         self.operator = secrets.token_urlsafe(32) if writable else None
+        self.pr_request = None
+        self.pr_result = {}
         self.saved_writes = {}
         self.codex = None
         self.managed = self.stopping = False
