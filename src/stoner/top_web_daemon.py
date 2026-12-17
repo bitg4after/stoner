@@ -79,6 +79,7 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
     root = root or os.environ.get("STONER_ROOT")
     root = str(Path(root).expanduser().resolve()) if root else None
     _stop_legacy(writable)
+    operator = ""
     with _state(_name(writable), create=True) as fd:
         state = _read(fd)
         if state is None or not _request(state, "GET"):
@@ -86,7 +87,7 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
             env = {**os.environ, "STONER_DB": str(store.db_path().resolve())}
             child = subprocess.Popen(
                 [sys.executable, "-m", "stoner.top_web_daemon", str(fd), str(interval), str(int(writable)), root or ""],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if writable else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True, pass_fds=(fd,), env=env,
             )
             deadline = time.monotonic() + START_TIMEOUT
@@ -98,13 +99,21 @@ def start(root: str | None, interval: int, writable: bool) -> tuple[str, bool]:
                     time.sleep(0.05)
                 else:
                     raise OSError("dashboard failed to start")
+                # Only the original launcher receives the extra key, over an anonymous
+                # pipe. Reopening uses the existing browser's server-scoped credential.
+                if writable:
+                    with child.stdout:
+                        key = child.stdout.read(43).decode("ascii")
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+                        raise OSError("dashboard operator key missing")
+                    operator = "." + key
             except (Exception, KeyboardInterrupt):
                 child.terminate()
                 child.wait(timeout=START_TIMEOUT)
                 os.ftruncate(fd, 0)
                 raise
     options_changed = state.get("root") != root or state.get("interval") != interval
-    return f"http://{top_web.LOOPBACK}:{state['port']}/#{state['token']}", options_changed
+    return f"http://{top_web.LOOPBACK}:{state['port']}/#{state['token']}{operator}", options_changed
 
 
 def _stop_legacy(writable: bool) -> None:
@@ -138,6 +147,8 @@ def stop() -> bool:
 def _serve(fd: int, root: str | None, interval: int, writable: bool) -> None:
     with top_web.Server(root, interval, top_web.startup_language(), writable=writable) as server:
         server.managed = True
+        if writable:
+            os.write(sys.stdout.fileno(), server.operator.encode("ascii"))
         try:
             state = {"port": server.server_port, "token": server.token, "root": root, "interval": interval}
             record = json.dumps(state).encode()

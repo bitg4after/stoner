@@ -49,6 +49,63 @@ def view(conn, sid: str) -> dict:
     return {"screen": incident.scrub_credentials(screen), "hash": fingerprint(screen), "terminal": term.kind}
 
 
+def codex_approval(screen: str) -> dict | None:
+    """Presentation only, for an active Codex command prompt. Never a grant or a remote answer.
+
+    Keep the terminal's line breaks in both the command and the prefix. The standard
+    parser intentionally rejects wrapped options for remote approval. Here only a
+    complete, known second option may wrap. The original screen fingerprint still
+    gates every key.
+    """
+    from stoner import remote
+
+    # Ambiguous display direction and terminal control sequences require the original view.
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", screen):
+        return None
+    lines = [remote._BOX_EDGE.sub("", s).rstrip() for s in screen.splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines or lines[-1].strip() != "Press enter to confirm or esc to cancel":
+        return None
+    heads = [i for i, line in enumerate(lines) if line.strip() == remote.CODEX_RUN_HEAD]
+    if len(heads) != 1:
+        return None
+    start = heads[0]
+    options = [(i, m[3]) for i, line in enumerate(lines) if i > start and (m := remote._CODEX_OPTION.match(line.strip()))]
+    if len(options) not in (2, 3):
+        return None
+    (first, once), (last, deny) = options[0], options[-1]
+    if once not in (name + " (y)" for name in remote.CODEX_ONCE) or deny not in (name + " (esc)" for name in remote.CODEX_NO):
+        return None
+    body = lines[start + 1:first]
+    markers = [i for i, line in enumerate(body) if line.lstrip().startswith("$ ")]
+    if len(markers) != 1 or any(line.strip().startswith(remote.CODEX_FOOTER) for line in body):
+        return None
+    reason = "\n".join(s.strip() for s in body[:markers[0]]).strip()
+    if reason and not reason.startswith("Reason:"):
+        return None
+    result = {"reason": reason.removeprefix("Reason:").strip(), "deny": str(len(options))}
+    if len(options) == 3:
+        second, label = options[1]
+        tails = lines[second + 1:last]
+        if second != first + 1 or any(not line.startswith(" ") or not line.strip() for line in tails):
+            return None
+        # Do not infer the missing half of a clipped option or collapse whitespace inside a quoted prefix.
+        choice = "\n".join([label, *tails])
+        lead, _, quoted = choice.partition("`")
+        if " ".join(lead.split()) != "Yes, and don't ask again for commands that start with":
+            return None
+        match = re.fullmatch(r"([^`]+)` \(p\)", quoted)
+        if not match or not match[1].strip() or "…" in match[1] or remote._forged_lines(match[1]):
+            return None
+        result["prefix"] = match[1]
+        lines[second:last] = [" ".join(s.strip() for s in lines[second:last])]
+    dialog = remote.codex_dialog("\n".join(lines))
+    if not dialog or "…" in dialog["command"] or remote._forged_lines(dialog["command"]):
+        return None
+    return {**result, "command": dialog["command"]}
+
+
 def valid_key(key: str) -> bool:
     return key in KEYS or bool(CHARS.fullmatch(key))
 

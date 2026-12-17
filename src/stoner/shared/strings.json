@@ -284,6 +284,10 @@
     "ko": "할 일 #{id} 의 후속 지시",
     "en": "follow-up for task #{id}"
   },
+  "mailbox.top_dispatch": {
+    "ko": "Top 사용자 직접 요청 (권한 승인 아님) · 이 대화에 --reply {id} 로 답할 것. 배정 시 --ref '#{id}', 같은 일의 추가 지시는 --follow-up <할 일 번호> 사용",
+    "en": "Direct Top user request (no permission grant) · reply here with --reply {id}. For assignments use --ref '#{id}', for related instructions use --follow-up <task number>"
+  },
   "mailbox.direct_user_request": {
     "ko": "사용자 직접 요청",
     "en": "direct user request"

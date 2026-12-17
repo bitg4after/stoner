@@ -318,6 +318,11 @@ pub fn source_mark(
     id: &str,
     en: bool,
 ) -> rusqlite::Result<Option<String>> {
+    if sender == "user" && kind == "event" {
+        let sql = include_str!("../../src/stoner/shared/top_dispatch.sql");
+        let recorded = conn.prepare_cached(sql)?.exists(params![id])?;
+        return Ok(recorded.then(|| text::text("mailbox.top_dispatch", en, &[("id", id)])));
+    }
     if sender.starts_with("external:") {
         let direct = kind == "handoff" && direct_user_request(conn, sender, id)?;
         return Ok(direct.then(|| text::text("mailbox.direct_user_request", en, &[])));

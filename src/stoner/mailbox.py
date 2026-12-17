@@ -754,7 +754,10 @@ def direct_user_request(conn: sqlite3.Connection, sender: str, message_id: str) 
 
 def head_marks(conn, m: Message) -> tuple[str, str | None]:
     """머리줄 끝의 출처 표시 · 채널/터미널 원문 표시와 원문 줄. 표시가 없으면 ("", None)."""
-    if m.sender.startswith(EXTERNAL_PREFIX):
+    if m.sender == "user" and m.kind == "event":
+        from stoner import top_message
+        source = shared.text("mailbox.top_dispatch", id=m.id) if top_message.dispatch_receipt(conn, m.id) else None
+    elif m.sender.startswith(EXTERNAL_PREFIX):
         source = shared.text("mailbox.direct_user_request") if m.kind == "handoff" and direct_user_request(conn, m.sender, m.id) else None
     else:
         source = assignment_mark(conn, m.kind, m.sender, m.id)
