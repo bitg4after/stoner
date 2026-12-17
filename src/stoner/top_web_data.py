@@ -589,6 +589,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
     if not wait or wait[0] not in lanes.ASK_REASONS:
         return
     choices = {}
+    task_title = ""
     if wait[1]:
         # The question can belong to an older task. Resolve its actual handoff before looking up choices.
         candidates = conn.execute(
@@ -602,6 +603,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         if item and (not wait[1] or top_message.binding(conn, item.task).get("question") == wait[1]):
             if writable and wait[1]:
                 _session_target(conn, row, sid, [(task_id, item.task.title)])
+            task_title = item.task.title
             choices = item.choices or {}
             break
     if choices:
@@ -609,6 +611,17 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         row["facts"].insert(0, [reply_choices.heading(), _text(reply_choices.display(choices))])
     _attach_ask(row, {"kind": "reply", "tool": "", "summary": _text(choices.get("question")), "note": "reply",
                       "options": [_text(option["label"]) for option in choices.get("options", [])]}, writable, sid)
+    return task_title
+
+
+def _question_heading(ask):
+    if ask["kind"] not in ("question", "choice", "reply"):
+        return ""
+    # Only summarize the question text already projected for the browser.
+    line = next((line.strip() for line in ask["summary"].splitlines() if line.strip()), "")
+    sentence = re.split(r"(?<=[.!?])\s+|(?<=[。！？])", line, maxsplit=1)[0]
+    heading = " ".join(sentence.split())
+    return top.fit(heading, 95).rstrip() + "…" if top.width(heading) > 96 else heading
 
 
 def _responses(conn, now, _root, *, writable=False):
@@ -616,8 +629,9 @@ def _responses(conn, now, _root, *, writable=False):
     from stoner import remote
     labels = {"permission": "권한", "choice": "선택", "question": "질문", "reply": "답장"}
     rows = []
-    for sid, title, agent, pid, since, reason in conn.execute(
-        "SELECT s.session_id,s.title,s.agent,s.pid,w.since,w.reason FROM agent_session s "
+    for sid, title, role, agent, pid, since, reason in conn.execute(
+        "SELECT s.session_id,s.title,(SELECT role FROM session_role WHERE session_id=s.session_id ORDER BY role LIMIT 1),"
+        "s.agent,s.pid,w.since,w.reason FROM agent_session s "
         "LEFT JOIN session_wait w ON s.session_id=w.session_id AND w.cleared_at IS NULL "
         "WHERE s.ended_at IS NULL AND s.continued_in IS NULL AND (w.session_id IS NOT NULL OR "
         f"s.session_id IN (SELECT session_id FROM remote_ask WHERE {_PENDING} AND created_at>=?))",
@@ -625,25 +639,33 @@ def _responses(conn, now, _root, *, writable=False):
     ):
         if agent != "codex" and pid and not store._alive(pid):
             continue
+        name = top.session_name(title, role)
         _, _, owned = _session_now(conn, sid, now)
         requests = _open_asks(conn, sid, now)
         if reason in lanes.ASK_REASONS:
             requests.append((f"reply:{sid}:{since}", None, since))
         for ref, ask, opened in requests:
-            name = title or sid[:8]
             kind = t(labels.get(ask["kind"] if ask else "reply", "확인"))
-            task_title = owned[0][1] if len(owned) == 1 else name
-            links = [("sessions", sid, name), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
-            row = _row(ref, [kind, task_title, name, report.ago(opened or now, now)], tone="warn",
+            task_title = owned[0][1] if len(owned) == 1 else ""
+            links = [("sessions", sid, name or agent), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
+            row = _row(ref, [kind, "", name, report.ago(opened or now, now)], tone="warn",
                        filters=[kind, agent], links=links, facts=[(t("시각"), _when(opened or now))])
-            row.update(reason="", recipient=_text(name))
+            row.update(reason="", recipient=_text(name or agent), sessionIdShort=_text(sid[:8]))
             if writable:
                 _session_target(conn, row, sid, owned)
             if ask:
                 ask["path"] = f"/api/sessions/{sid}/answer"
                 _attach_ask(row, ask, writable, sid)
             else:
-                _attach_reply(conn, row, sid, owned, now, writable)
+                task_title = _attach_reply(conn, row, sid, owned, now, writable) or task_title
+            heading = name or " ".join(task_title.split())
+            if not heading:
+                payload = row.get("ask", {})
+                if payload and (heading := _question_heading(payload)):
+                    row["titleFromQuestion"] = True
+                else:
+                    heading = t(ASK_NOTES[payload["note"]]) if payload.get("note") in ASK_NOTES else kind
+            row["cells"][1] = _text(heading)
             rows.append((opened or now, row))
     return [t("종류"), t("제목"), t("맡은 세션"), t("시각")], [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 

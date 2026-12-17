@@ -487,6 +487,11 @@ function renderRows(state, preserveSelect = true) {
           if (!conversation.focus()) ui.close.focus();
         });
         td.append(button);
+        if (active === "responses" && row.sessionIdShort) {
+          const sessionId = node("small", row.sessionIdShort);
+          sessionId.className = "response-session-id";
+          td.append(sessionId);
+        }
         if (personal && active === "sessions" && row.cells[3]) {
           const summary = node("span", row.cells[3]);
           summary.className = "session-subtitle";
@@ -496,7 +501,7 @@ function renderRows(state, preserveSelect = true) {
           const note = node("div", row.waitingNote ? words().waitingNote(row.waitingNote) : words().noWaitingNote);
           note.className = "task-waiting-note";
           td.append(note);
-        } else if (["tasks", "responses"].includes(active) && row.reason) {
+        } else if (row.reason && (active === "tasks" || (active === "responses" && row.reason !== text))) {
           const note = node("div", row.reason);
           note.className = "task-reason";
           note.dataset.urgent = String(Boolean(row.quiet) || row.state === "waiting-user");

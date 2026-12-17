@@ -548,7 +548,10 @@ def responses_once(root: str | None, cols: int) -> None:
     print(top.fit(f"{label} · {len(data['rows'])}", cols))
     for row in data["rows"]:
         kind, title, name, age = row["cells"]
-        text = " · ".join(dict.fromkeys([kind, name, age, title]))
+        fields = [kind, name or row["sessionIdShort"], age]
+        if not row.get("titleFromQuestion"):
+            fields.append(title)
+        text = " · ".join(dict.fromkeys(fields))
         print(top.fit("".join(c if c.isprintable() else " " for c in text), cols))
 
 

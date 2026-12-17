@@ -1778,6 +1778,52 @@ def test_top_quote_reply_only_to_an_internal_participant(browser_api, seeded):
     assert conn.execute("SELECT to_type,to_value,reply_to FROM message WHERE sender='user'").fetchone() == ("session", "web-sid", mid)
 
 
+@pytest.mark.parametrize(("session_title", "role", "task_title", "summary", "expected"), [
+    ("Session title", "dispatcher", "Assigned task", "Review the release?", "dispatcher"),
+    ("  Session   title  ", None, "Assigned task", "Review the release?", "Session title"),
+    (" ", None, "Assigned task", "Review the release?", "Assigned task"),
+    (None, None, None, "Review the release? More details.", "Review the release?"),
+    (None, None, None, "\n  배포를 확인할까요？세부 사항입니다.", "배포를 확인할까요？"),
+])
+def test_response_title_uses_readable_context(browser_api, seeded, monkeypatch, tmp_path,
+                                             session_title, role, task_title, summary, expected):
+    monkeypatch.setenv("STONER_HOME", str(tmp_path / "stoner-home"))
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE agent_session SET title=? WHERE session_id='web-sid'", (session_title,))
+        if role:
+            conn.execute("INSERT INTO session_role(role,session_id,assigned_at) VALUES(?,'web-sid',?)", (role, now))
+        if task_title:
+            conn.execute("UPDATE task SET title=? WHERE id=?", (task_title, tid))
+        else:
+            conn.execute("DELETE FROM task WHERE id=?", (tid,))
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('private-token','web-sid','question',?,'sent',?)", (summary, now))
+
+    row, = _rows(browser_api, "responses")
+    assert row["cells"][1] == expected
+    assert row["sessionIdShort"] == "web-sid"
+    assert row["cells"][2] == (role or ("Session title" if session_title and session_title.strip() else ""))
+    assert row["ask"]["summary"] == summary
+
+
+def test_response_title_keeps_private_reply_body_out_of_web(browser_api, seeded):
+    conn, tid = seeded
+    now = time.time()
+    with conn:
+        conn.execute("UPDATE agent_session SET title=NULL WHERE session_id='web-sid'")
+        conn.execute("DELETE FROM task WHERE id=?", (tid,))
+        reply = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="disp",
+                             body="PRIVATE_REPLY_BODY?", reply_to="original", now=now)
+    waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=reply)
+
+    row, = _rows(browser_api, "responses")
+    assert row["cells"][1] == "Waiting for your reply"
+    assert row["sessionIdShort"] == "web-sid"
+    assert "PRIVATE_REPLY_BODY" not in json.dumps(row)
+
+
 @pytest.mark.parametrize("browser_api", [True, False], indirect=True)
 def test_response_list_and_session_share_unique_open_requests(browser_api, seeded, monkeypatch):
     conn, tid = seeded
@@ -1964,6 +2010,9 @@ def test_responses_once_in_agent_is_metadata_only(monkeypatch, seeded, capsys):
     with conn:
         conn.execute("UPDATE agent_session SET title='Live agent' WHERE session_id='web-sid'")
         _open_wait(conn, "web-sid", time.time() - 12)
+        _claude_session(conn, "unnamed", time.time(), title=None)
+        conn.execute("INSERT INTO remote_ask(token,session_id,kind,summary,state,created_at) "
+                     "VALUES('QUESTION_TOKEN','unnamed','question','PRIVATE_QUESTION?','sent',?)", (time.time(),))
         conn.execute("INSERT INTO remote_ask(token,session_id,kind,tool_name,summary,state,created_at,mode) "
                      "VALUES('PRIVATE_TOKEN','web-sid','permission','Bash','PRIVATE_COMMAND','sent',?,'away')", (time.time(),))
     monkeypatch.setenv("CODEX_THREAD_ID", "web-sid")
@@ -2067,6 +2116,7 @@ def test_session_question_finds_the_task_beyond_recent_links(browser_api, seeded
     now = time.time()
     monkeypatch.setattr(agents, "live_sessions", lambda: agents.LiveSessions({"web-sid": os.getpid()}, {"codex"}))
     with conn:
+        conn.execute("UPDATE agent_session SET title=NULL WHERE session_id='web-sid'")
         hid = mailbox.send(conn, kind="handoff", sender="d", to_type="session", to_value="web-sid", body="original", now=now-40)
         conn.execute("UPDATE task SET handoff_id=? WHERE id=?", (hid, tid))
         question = mailbox.send(conn, kind="reply", sender="web-sid", to_type="session", to_value="d",
@@ -2076,6 +2126,8 @@ def test_session_question_finds_the_task_beyond_recent_links(browser_api, seeded
     waittab.mark(conn, "web-sid", lanes.REPLY_REASON, now, move=False, reply_id=question)
     for view in ("responses", "sessions"):
         row = _rows(browser_api, view)[0]
+        if view == "responses":
+            assert row["cells"][1] == "Visible task"
         assert row["binding"]["question"] == question and row["binding"]["task"] == tid
         assert row["message"]["replyTo"] == hid
 
