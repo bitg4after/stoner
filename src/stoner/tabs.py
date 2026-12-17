@@ -339,7 +339,7 @@ def stale_lines(conn, now: float) -> list[str]:
         lines.append(t("안 닫음 ({n}개)", n=len(kept)))
         for x in kept:
             why = t("stoner 가 띄우지 않은 세션 — top 웹 '끝난 탭'에서 하나씩 닫기") if x["ok"] else x["reason"]
-            lines.append(f"  {x['name']} ({x['session'][:8]}) — {why}")
+            lines.append(f"  {x['name']} — {why}")
     return lines
 
 

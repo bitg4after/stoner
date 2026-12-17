@@ -288,10 +288,7 @@
       const name = document.createElement("span");
       name.className = "finished-name";
       name.textContent = x.name;
-      const id = document.createElement("span");
-      id.className = "finished-id";
-      id.textContent = x.session.slice(0, 8);
-      li.append(name, id);
+      li.append(name);
       if (x.ok && x.manual) {
         const button = document.createElement("button");
         button.type = "button";

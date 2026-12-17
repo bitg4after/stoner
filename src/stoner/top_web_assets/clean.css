@@ -68,7 +68,6 @@
 #finished-items { list-style: none; margin: 0; padding: 0; }
 #finished-items li { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; padding: .4rem 0; border-bottom: 1px solid var(--line); }
 .finished-name { flex: 1 1 14rem; overflow-wrap: anywhere; }
-.finished-id { font-family: ui-monospace, monospace; font-size: .85em; color: var(--muted); }
 .finished-reason { flex-basis: 100%; color: var(--muted); overflow-wrap: anywhere; }
 .finished-ok { font-weight: 600; }
 #finished-status { color: var(--muted); }
