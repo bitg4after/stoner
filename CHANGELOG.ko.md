@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 수정
+
+- Codex 가 승인받은 긴 명령을 실행하는 동안 watchdog 이 'Codex 승인 대기' 로 잘못 알리던 문제 수정. `PermissionRequest` 기록은 그 도구가 끝날 때까지 열려 있어서, 이제 화면에 확인 창 문구 없이 `esc to interrupt` 가 보이면 `Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)` 로 알림.
+
 ## [0.2.13] - 2026-12-17
 
 ### 수정

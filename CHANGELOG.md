@@ -6,6 +6,10 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- The watchdog no longer reports "waiting for Codex approval" while Codex runs a long command that was already approved. The `PermissionRequest` record stays open until that tool finishes, so when the screen shows `esc to interrupt` and no approval prompt, the alert now says Codex is working and the message is delivered at its next tool call (hook-inject).
+
 ## [0.2.13] - 2026-12-17
 
 ### Fixed

@@ -42,6 +42,8 @@ _EN = {
     "쉬는 중, 알림을 안 읽음": "idle, notice not read",
     "Codex 승인 대기 — /pending 으로 확인": "waiting for Codex approval — see /pending",
     "Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음": "Codex is busy — it can pick up messages at the next hook",
+    "Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)":
+        "Codex is working (no approval prompt) — delivered at its next tool call (hook-inject)",
     "⏳ {name}: #{id} · {reason}": "⏳ {name}: #{id} · {reason}",
     "cmux 탭 찾음": "found cmux tab",
     "codex queue": "codex queue",
@@ -99,6 +101,7 @@ SCREEN_LINES = 15
 CODEX_CMUX_WRITE = "codex-cmux-write"
 APP_WAKE = "app-wake"       # dispatcher 에게 앱 세션 메시지로 깨워 달라고 한 기록 (#285). since = 부탁한 시각
 BUSY_MARKS = ("esc to interrupt",)  # Claude·Codex 가 작업 중일 때 화면에 보이는 문구
+CODEX_DIALOG_MARKS = ("Would you like", "Do you want", "Press enter to confirm")  # Codex 확인 창 문구 (remote.codex_dialog)
 
 
 def setting(conn: sqlite3.Connection, key: str) -> float:
@@ -280,6 +283,15 @@ def reason(s: Session, alive: bool, now: float) -> str:
 def codex_approval_wait(conn, sid: str) -> bool:
     return conn.execute("SELECT 1 FROM session_wait WHERE session_id = ? AND reason = 'permission' "
                         "AND cleared_at IS NULL", (sid,)).fetchone() is not None
+
+
+def codex_prompt_shown(conn, sid: str, scr: str | None) -> bool:
+    """Codex 확인 창이 떠 있다고 볼 근거가 있는지. 근거는 PermissionRequest hook 이 연 대기(session_wait)인데, 이 대기는
+    승인한 뒤에도 그 도구가 끝날 때(PostToolUse)까지 열려 있음 → 승인 뒤 긴 명령이 도는 동안 승인 대기로 오판함.
+    그래서 화면이 작업 중(esc to interrupt)이고 확인 창 문구가 없으면 승인 대기가 아님. 화면을 못 읽으면 hook 기록을 따름."""
+    if not codex_approval_wait(conn, sid):
+        return False
+    return not (scr and any(m in scr.lower() for m in BUSY_MARKS) and not any(m in scr for m in CODEX_DIALOG_MARKS))
 
 
 def _notice(conn: sqlite3.Connection, sid: str, ids) -> str:
@@ -603,14 +615,19 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             elif alert := _alert_messages_behind_cmux_write(conn, s, msgs, reserved_ids, reservation[3],
                                                            now, wake_sec + alert_sec):
                 alerts.append(alert)
-        approval = alive and s.agent == "codex" and codex_approval_wait(conn, sid)
-        if approval:
-            _record_deferred(conn, s, mids[0], [], "dialog", now)
+        live_pid = live.pids.get(sid) if s.agent in live.agents else None
+        in_herdr = store.session_in_herdr(conn, sid)
+        if alive and s.agent == "codex" and codex_approval_wait(conn, sid):
+            surf = locate(s) if not in_herdr and s.pid == live_pid else None
+            approval = codex_prompt_shown(conn, sid, screen(surf) if surf else None)
+            # 확인 창 없이 작업 중이면 깨울 수 없고(입력 불가) 다음 도구 호출 hook 이 메시지를 넣음 → 그 이유를 알림
+            _record_deferred(conn, s, mids[0], [], "dialog" if approval else "busy", now)
             prior = _watch(conn, "approval-wait", sid)
             if now - oldest >= wake_sec + alert_sec and (not prior or msgs[-1][1] > prior[3]):
                 text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=msgs[0][0],
-                         reason=t("Codex 승인 대기 — /pending 으로 확인"))
-                managed = _managed_worker(conn, sid)
+                         reason=t("Codex 승인 대기 — /pending 으로 확인") if approval
+                         else t("Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)"))
+                managed = approval and _managed_worker(conn, sid)
                 with conn:
                     conn.execute("INSERT INTO watchdog (kind, ref, since, attempts, alerted_at) "
                                  "VALUES ('approval-wait', ?, ?, 0, ?) "
@@ -629,8 +646,6 @@ def check(conn: sqlite3.Connection, now: float, live=None, exclude=frozenset(), 
             w = (w[0], 0, None, None, None)
         if alive and busy(s, now, busy_sec, None):
             continue
-        live_pid = live.pids.get(sid) if s.agent in live.agents else None
-        in_herdr = store.session_in_herdr(conn, sid)
         surf = locate(s) if not in_herdr and alive and (s.agent != "codex" or s.pid == live_pid) else None
         scr = screen(surf) if surf else (orca_screen(o) if not in_herdr and alive and (o := orca_term(s)) else None)
         if alive and busy(s, now, busy_sec, scr):
@@ -773,13 +788,14 @@ def _stalled(conn, now: float, stall_sec: float, busy_sec: float, exclude, locat
                  min=int((now - delivered) // 60))
         approval = False
         if s and s.agent == "codex" and s.ended_at is None and not s.continued_in:
-            approval = codex_approval_wait(conn, sid)
+            surf = locate(s)
+            scr = screen(surf) if surf else None
+            approval = codex_prompt_shown(conn, sid, scr)
             if approval:
                 status = t("Codex 승인 대기 — /pending 으로 확인")
             else:
-                surf = locate(s)
                 status = (t("Codex 작업 중 — 다음 훅에서 메시지를 받을 수 있음")
-                          if busy(s, now, busy_sec, screen(surf) if surf else None) else reason(s, True, now))
+                          if busy(s, now, busy_sec, scr) else reason(s, True, now))
             text = t("⏳ {name}: #{id} · {reason}", name=s.name, id=mid, reason=status)
         managed = approval and _managed_worker(conn, sid)
         with conn:
