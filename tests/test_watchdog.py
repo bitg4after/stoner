@@ -478,7 +478,7 @@ def test_codex_approval_wait_explains_watchdog_alert(conn, calls, delivered):
 
     session(conn, "s1", surface="SURF")
     calls["surface"] = "SURF"
-    calls["screen"] = "esc to interrupt"
+    calls["screen"] = "Would you like to run the following command?\n$ make deploy\n› 1. Yes, proceed\nPress enter to confirm"
     mid = send(conn, "s1", 100.0)
     with conn:
         conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
@@ -497,6 +497,30 @@ def test_codex_approval_wait_explains_watchdog_alert(conn, calls, delivered):
         assert watchdog.check(conn, 2003.0, live=live) == []
         assert len(calls["cmux"]) == 1
         assert not calls["paste"]
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_codex_running_approved_command_is_not_reported_as_approval_wait(conn, calls, delivered):
+    """승인한 긴 명령이 도는 동안 PermissionRequest 대기가 열려 있어도 확인 창이 없으면 '작업 중'으로 알림 (12-16 #13ea34dc)."""
+    from stoner import waittab
+
+    session(conn, "s1", surface="SURF")
+    calls["surface"] = "SURF"
+    calls["screen"] = "• Running make deploy-wait\n\n◦ Working (8m 02s • esc to interrupt)\n› "
+    mid = send(conn, "s1", 100.0)
+    with conn:
+        conn.execute("UPDATE agent_session SET agent = 'codex' WHERE session_id = 's1'")
+        if delivered:
+            mailbox.mark_delivered(conn, [mid], "s1", "hook-inject", 101.0)
+    waittab.mark(conn, "s1", "permission", 95.0, move=False)
+    live = agents.LiveSessions({"s1": os.getpid()}, {"codex"})
+    (alert,) = watchdog.check(conn, 2000.0, live=live)
+    assert alert.message_id == mid and "승인 대기" not in alert.text and "작업 중" in alert.text
+    assert not alert.managed_approval
+    if not delivered:
+        assert "hook-inject" in alert.text
+    assert calls["cmux"] == [] and calls["paste"] == []
+    assert watchdog.check(conn, 2001.0, live=live) == []
 
 
 def test_live_waiter_gets_a_grace_and_ended_session_is_alerted_at_once(conn):
