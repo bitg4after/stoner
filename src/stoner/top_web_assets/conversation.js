@@ -21,6 +21,8 @@ const conversation = (() => {
       expired: "전달 기한 만료", activity: "세션 소식", handoff: "작업 배정", other: "제목 없음",
       choose: "전송 방식을 선택하세요", retry: "저장 여부 미확인 · 같은 내용으로 재시도할 수 있습니다.",
       add: "기존 초안 아래에 보기 추가", more: n => `열린 요청 ${n}건 · 내 응답에서 모두 보기`,
+      all: "전체 대화", top: "Top", terminal: "터미널", mail: "Stoner", tool: "도구", recent: "최근 대화", latest: "새 메시지 ↓",
+      noHistory: "아직 이곳에 표시할 대화가 없습니다.", noLog: "표시할 터미널 대화가 없습니다.",
       preview: "세션 화면", question: "질문", protected: "이 대화의 내용은 원래 세션에서 확인하세요."
     },
     en: {
@@ -41,6 +43,8 @@ const conversation = (() => {
       expired: "Expired", activity: "Session update", handoff: "Assignment", other: "No subject",
       choose: "Delivery mode", retry: "Save not confirmed. Retry with the same content.",
       add: "Append to existing draft", more: n => `${n} open requests · View all responses`,
+      all: "All messages", top: "Top", terminal: "Terminal", mail: "Stoner", tool: "Tool", recent: "Recent conversation", latest: "New messages ↓",
+      noHistory: "No messages to show yet.", noLog: "No terminal conversation available.",
       preview: "Session screen", question: "Question", protected: "Read the full message in the original session."
     }
   };
@@ -121,31 +125,64 @@ const conversation = (() => {
     field.focus({preventScroll:true});
     form.scrollIntoView({block:"nearest"});
   }
-  function viewHistory(rows) {
+  const filters = get("reply-filters"), latest = get("reply-latest");
+  const worker = row => personal && active === "sessions" && !row?.managed && row?.session && row.session.role !== "dispatcher";
+  latest.onclick = () => {history.scrollTop = history.scrollHeight; latest.hidden = true;};
+  history.onscroll = () => {
+    if (history.scrollHeight - history.clientHeight - history.scrollTop < 24) latest.hidden = true;
+  };
+  function viewHistory(rows, timeline = false) {
     const {row, draft} = current;
-    const root = row.message.replyTo;
-    const recent = rows.filter(m => !root || m.id === root || m.parent === root || m.root === root || originals.get(m.id)?.key === current.key);
+    current.rows = rows;
+    const root = row.message?.replyTo;
+    const source = current.source || "all";
+    const recent = rows.filter(m => timeline ? (source === "all" || source === m.source) :
+      !root || m.id === root || m.parent === root || m.root === root || originals.get(m.id)?.key === current.key);
     const saved = recent.find(m => m.id === draft.savedId);
     if (saved && !draft.error && !draft.sending) {
+      if (["answered","expired"].includes(saved.stage)) draft.until = 0;
       draft.feedback = `#${saved.id} · ${text()[saved.stage] || text().saved}`;
       update();
     }
-    const signature = JSON.stringify([language, recent]);
+    const signature = JSON.stringify([language, current.name, timeline, source, recent]);
     if (current.historyKey === signature) return;
     const initial = !current.historyKey;
     current.historyKey = signature;
-    const bottom = history.scrollHeight - history.scrollTop <= history.clientHeight + 12;
+    const position = history.scrollTop;
+    const bottom = initial || history.scrollHeight - position <= history.clientHeight + 20;
+    filters.hidden = !timeline;
+    if (timeline) {
+      history.setAttribute("aria-label", text().recent);
+      filters.replaceChildren(...["all","top","terminal","mail"].map(id => {
+        const b = node("button", text()[id]);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(source === id));
+        b.onclick = () => {
+          current.source = id;
+          current.historyKey = null;
+          viewHistory(current.rows, true);
+        };
+        return b;
+      }));
+    }
     const children = recent.map(m => {
       const item = node("article");
       item.dataset.mine = String(m.mine);
+      if (m.source) item.dataset.source = m.source;
+      if (m.kind === "tool") {
+        item.className = "reply-tool";
+        item.append(node("span", text().tool + " · " + m.text));
+        return item;
+      }
       const at = new Date(m.time * 1000).toLocaleTimeString(language, {hour:"2-digit", minute:"2-digit"});
       const head = node("div");
       const author = m.mine ? text().me : m.kind === "handoff" ? text().handoff : current.name;
       head.append(node("strong", author), node("time", at));
+      if (m.source) head.append(node("span", text()[m.source]));
       if (m.mine || row.managed) head.append(node("span", m.stage === "reply" ? text().replyStage : text()[m.stage] || ""));
       if (m.unverified) head.append(node("span", text().unverified));
       const label = originals.get(m.id)?.body || m.text || m.subject || `${text()[m.stage] || text().other} #${m.id}`;
-      if (m.canQuote && !row.message.quote && (!row.binding || root)) {
+      if (row.message?.to && m.canQuote && !row.message.quote && (!row.binding || root)) {
         const pick = node("button", "↩ " + text().reply);
         pick.type = "button";
         pick.title = text().quote;
@@ -161,27 +198,39 @@ const conversation = (() => {
       item.append(head, node("p", label));
       return item;
     });
+    if (timeline && !children.length) children.push(node("small", source === "terminal" ? text().noLog : text().noHistory));
     history.replaceChildren(...children);
     history.hidden = !children.length;
-    if (bottom) history.scrollTop = history.scrollHeight;
+    history.scrollTop = bottom ? history.scrollHeight : position;
+    latest.hidden = !timeline || bottom;
     if ((initial || bottom) && !composing && document.activeElement === field) revealInput();
   }
   async function refresh() {
-    if (!current || !current.row.message?.to || !writable || document.hidden) return;
+    if (!current || !writable || document.hidden) return;
+    const timeline = worker(current.row);
+    if (!timeline && !current.row.message?.to) return;
     if (current.row.managed) return viewHistory(current.row.managed.history);
     const selected = current;
     loading?.abort();
     const request = new AbortController();
     loading = request;
     try {
-      const sid = selected.row.message.to;
-      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/conversation`, {
-        headers: {"X-Stoner-Token": token}, cache: "no-store", signal: request.signal
+      const sid = timeline ? selected.row.id : selected.row.message.to;
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/${timeline ? "timeline" : "conversation"}`, {
+        headers: apiHeaders(timeline), cache: "no-store", signal: request.signal
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        if (timeline && selected === current && !request.signal.aborted) {
+          current.historyKey = null;
+          history.hidden = false;
+          history.replaceChildren(node("small", response.status === 403 ? text().protected : words().unavailable));
+          latest.hidden = filters.hidden = true;
+        }
+        return;
+      }
       const {rows} = await response.json();
       if (request.signal.aborted || selected !== current) return;
-      viewHistory(rows);
+      viewHistory(rows, Boolean(timeline));
     } catch {
       if (!request.signal.aborted && selected === current) history.title = words().unavailable;
     }
@@ -212,30 +261,50 @@ const conversation = (() => {
     }
     if (live.queued) action(text().cancel, {cancelQueued:live.queued});
   }
+  function clearRequests() {
+    // An approval dialog belongs to the exact request still visible in this conversation.
+    const review = document.getElementById("approval-review");
+    if (review.open) review.close();
+    requests.replaceChildren();
+  }
   function render(row) {
     if (!row || (!row.ask && !row.message)) {
+      filters.hidden = latest.hidden = true;
       loading?.abort();
       current = null;
       box.hidden = true;
-      requests.replaceChildren();
+      history.replaceChildren();
+      filters.replaceChildren();
+      field.value = "";
+      clearRequests();
       preview.replaceChildren();
       return;
     }
     box.hidden = false;
     const key = keyFor(row);
     const sid = row.message?.to;
-    const changed = current?.key !== key || identity(current.row) !== identity(row);
+    const changed = current?.key !== key || identity(current.row) !== identity(row) || current.view !== active;
     const name = row.recipient || (active === "sessions" ? row.cells[2] : row.cells[3]) || sid || "";
     let draft = drafts.get(key);
     if (!draft || (draft.address !== identity(row) && !draft.body && !draft.sending)) {
       draft = fresh(row);
       drafts.set(key, draft);
     }
-    current = {key, row, draft, name, historyKey: changed ? null : current.historyKey};
+    current = {key, row, draft, name, view:active, source:changed ? "all" : current.source,
+      rows: changed ? [] : current.rows, historyKey: changed ? null : current.historyKey};
     const ask = row.ask && askPanel(row);
     if ((ask || null) !== requests.firstElementChild) {
-      requests.replaceChildren();
-      if (ask) requests.append(ask);
+      clearRequests();
+      if (ask) {
+        requests.append(ask);
+        requests.scrollTop = 0;
+        // Only a selected row may read its permission screen, including a link from the dispatcher.
+        if (row.ask.note === "codex" && row.ask.kind === "permission" && !document.hidden &&
+            requests.getClientRects().length) {
+          const read = ask.querySelector(".screen-refresh");
+          if (read && !ask.querySelector("pre")?.textContent) read.click();
+        }
+      }
       if (row.pending > 1 && active !== "responses") {
         const more = node("button", text().more(row.pending));
         more.onclick = () => openView("responses");
@@ -253,7 +322,8 @@ const conversation = (() => {
     if (changed) {
       loading?.abort();
       history.replaceChildren();
-      history.hidden = true;
+      filters.replaceChildren();
+      history.hidden = filters.hidden = latest.hidden = true;
       field.value = draft.body;
       composing = false;
     }
@@ -261,7 +331,7 @@ const conversation = (() => {
     destination.title = sid || "";
     field.placeholder = text().write;
     field.setAttribute("aria-label", text().write);
-    history.setAttribute("aria-label", row.managed ? text().historyLive : text().history);
+    history.setAttribute("aria-label", row.managed ? text().historyLive : worker(row) ? text().recent : text().history);
     mode.setAttribute("aria-label", text().choose);
     const options = row.managed ? (row.message.turn ? ["steer", "queue"] : ["start"]).map(k => new Option(text()[k], k)) :
       [new Option(row.message?.quote || row.message?.replyTo ? text().reply : text().message, "send")];
@@ -287,7 +357,7 @@ const conversation = (() => {
     const target = requests.querySelector("form input") || (!move.hidden && move) || (!form.hidden && field);
     if (!target) return false;
     target.focus({preventScroll:true});
-    if (current.row.ask?.note === "codex") {
+    if (current.row.ask?.note === "codex" && current.row.ask.kind !== "permission") {
       const screen = requests.querySelector(".tab-screen");
       if (screen && !screen.querySelector("pre").textContent) screen.querySelector("button")?.click();
     }
@@ -341,6 +411,7 @@ const conversation = (() => {
         draft.body = "";
         draft.quote = draft.request = draft.signature = draft.suggestion = null;
         draft.savedId = result.id;
+        if (personal && !row.managed && draft.mode !== "note") draft.until = Date.now() + 45000;
         draft.feedback = row.managed ? text()[draft.mode === "answer" ? "decided" : draft.mode === "queue" ? "queued" : "waiting"] : `#${result.id} · ${text().saved}`;
         if (row.managed && draft.mode === "queue") draft.mode = "steer";
       } else {
@@ -367,5 +438,6 @@ const conversation = (() => {
       }
     }
   });
-  return {render, focus, suggest};
+  const catchingUp = () => current?.draft.until > Date.now();
+  return {render, focus, suggest, refresh, catchingUp};
 })();

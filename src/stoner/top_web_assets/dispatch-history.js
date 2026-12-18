@@ -1,0 +1,229 @@
+"use strict";
+
+// The rolling chat is intentionally bounded. Look up older questions on demand,
+// only in an operator window, and never put search text in a URL or browser storage.
+const dispatchHistory = (() => {
+  const dialog = document.getElementById("desk-archive");
+  const el = key => document.getElementById("qa-" + key);
+  const list = el("list"), query = el("search"), scope = el("scope");
+  const tr = (ko, en) => language === "ko" ? ko : en;
+  const date = time => new Date(time * 1000).toLocaleString(language, {
+    month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"
+  });
+  let context, filter, selected, next, pending, delay, results;
+  function button(label, action, cls) {
+    const b = node("button", label);
+    b.type = "button";
+    if (cls) b.className = cls;
+    b.onclick = action;
+    return b;
+  }
+  function stop() {
+    clearTimeout(delay);
+    pending?.abort();
+    pending = null;
+  }
+  function chooseScope(value) {
+    context = value;
+    scope.hidden = !context;
+    scope.setAttribute("aria-label", tr("문답 검색 범위", "Scope of search"));
+    scope.replaceChildren();
+    if (context?.task) scope.add(new Option(tr("할 일 #", "Task #") + context.task, "task"));
+    if (context?.owner) scope.add(new Option(tr("워커 · ", "Worker · ") + (context.name || dispatcher.worker(context)?.name || context.owner), "owner"));
+    if (context?.topic) scope.add(new Option(tr("현재 요청 전체", "Whole request"), "topic"));
+    scope.add(new Option(tr("모든 문답", "All questions"), ""));
+  }
+  function open(options = {}) {
+    if (!personal || dialog.open) return;
+    selected = options.id || null;
+    filter = options.filter || "all";
+    query.value = options.query || "";
+    chooseScope(options.context);
+    el("title").textContent = tr("디스패처 문답 기록", "Dispatcher Q&A");
+    el("close").setAttribute("aria-label", words().close);
+    el("next").textContent = tr("이전 질문 더 보기", "Load earlier questions");
+    el("back").textContent = tr("문답 목록으로", "Back to questions");
+    query.placeholder = tr("질문, 답변, 워커 이름, 할 일 제목 또는 #번호 검색", "Search questions, answers, workers, tasks or #ID");
+    query.setAttribute("aria-label", query.placeholder);
+    el("filters").setAttribute("aria-label", tr("문답 필터", "Question filters"));
+    const tabs = {all:tr("전체", "All"), waiting:tr("답변 대기", "Awaiting reply"),
+      answered:tr("답변 도착", "Answered"), saved:tr("메모한 답변", "Saved")};
+    el("filters").replaceChildren(...Object.entries(tabs).map(([key, label]) => {
+      const tab = button(label, () => {filter = key; load();});
+      tab.dataset.filter = key;
+      return tab;
+    }));
+    dialog.showModal();
+    load();
+    (selected || matchMedia("(pointer: coarse)").matches ? el("close") : query).focus();
+  }
+  function note(q, a) {
+    const prefix = q.focus?.task ? "#" + q.focus.task + " · " : "";
+    const title = prefix + Array.from(q.text.split("\n")[0]).slice(0, 130).join("");
+    const body = tr("내 질문", "My question") + "\n" + q.text + "\n\n" +
+      tr("디스패처 답변", "Dispatcher reply") + "\n" + a.text;
+    openEditor("memos", {edit:{title, body, dispatch:{question:q.id, answer:a.id}}});
+  }
+  function openNote(id) {
+    if (dialog.open) dialog.close();
+    states.memos.search = states.memos.filter = "";
+    states.memos.linked = null;
+    openView("memos", id);
+  }
+  function noteButton(q, a) {
+    if (a.memo) return button(tr("메모 #", "Memo #") + a.memo, () => openNote(a.memo), "qa-saved");
+    return button(tr("메모로 저장", "Save to memo"), () => note(q, a), "qa-memo");
+  }
+  function answer(q, a) {
+    const row = node("section");
+    row.className = "qa-answer";
+    const head = node("div");
+    head.append(node("strong", words().dispatcherRole), node("time", date(a.time)));
+    if (a.unverified) head.append(node("span", tr("발신 세션 미검증", "Unverified sender")));
+    else head.append(noteButton(q, a));
+    row.append(head, node("p", a.text));
+    return row;
+  }
+  function card(q, expand = false) {
+    const item = node("article");
+    item.className = "qa-item";
+    item.dataset.question = q.id;
+    const head = node("div");
+    const w = dispatcher.worker(q.focus);
+    const who = q.workerName || w?.name || q.focus?.owner?.slice(-8);
+    const name = q.focus?.task ? ["#" + q.focus.task, who, q.taskTitle].filter(Boolean).join(" · ") :
+      who || tr("요청 전체", "Whole request");
+    const status = node("small", dispatcher.statusText(q.stage));
+    status.dataset.wait = String(q.stage !== "answered" && q.stage !== "expired");
+    head.append(node("strong", name), node("time", date(q.time)), status);
+    const question = node("p", q.text);
+    question.className = "qa-question";
+    item.append(head, question);
+    const answers = q.answers;
+    const current = q.hit || answers.at(-1);
+    if (expand && q.hit && !answers.some(a => a.id === q.hit.id)) {
+      item.append(answer(q, q.hit));
+    }
+    if (expand && q.moreAnswers) {
+      item.append(button(tr("이전 답변 더 보기", "Earlier replies"), () => load({earlier:q}), "qa-earlier"));
+    }
+    if (current && !expand) item.append(answer(q, current));
+    if (expand) for (const a of answers) {
+      const row = answer(q, a);
+      if (q.hit?.id === a.id) row.classList.add("qa-hit");
+      item.append(row);
+    }
+    const footer = node("footer");
+    if (selected) {
+      const related = q.focus?.task ? tr("이 할 일 문답", "Task Q&A") : tr("같은 요청 문답", "Related Q&A");
+      footer.append(button(related, () => {
+        chooseScope({...q.focus, topic:q.topic, name:q.workerName});
+        query.value = "";
+        filter = "all";
+        openOne(null);
+      }, "qa-related"));
+    }
+    if (q.quote) footer.append(button(tr("이전 질문", "Original question"), () => openOne(q.quote)));
+    if (answers.length > 1 || q.moreAnswers) {
+      footer.append(button(expand ? tr("답변 접기", "Collapse replies") :
+        tr("답변 펼치기 ", "Show replies ") + answers.length + (q.moreAnswers ? "+" : ""),
+        () => item.replaceWith(card(q, !expand)), "qa-expand"));
+    }
+    const follow = button(tr("이어서 묻기", "Follow up"), () => {
+      dialog.close();
+      dispatcher.follow(q);
+    }, "qa-follow");
+    footer.append(follow);
+    item.append(footer);
+    return item;
+  }
+  function openOne(id) {
+    selected = id;
+    load();
+  }
+  async function load({more = false, earlier = null} = {}) {
+    stop();
+    const controller = new AbortController();
+    pending = controller;
+    el("controls").hidden = Boolean(selected);
+    el("back").hidden = !selected;
+    el("next").hidden = true;
+    el("status").textContent = words().loading;
+    el("refresh").textContent = tr("새로 읽기", "Refresh");
+    el("refresh").classList.remove("qa-new");
+    list.setAttribute("aria-busy", "true");
+    for (const tab of el("filters").children) tab.setAttribute("aria-pressed", String(tab.dataset.filter === filter));
+    if (!more && !earlier) {
+      list.replaceChildren();
+      results = [];
+      next = null;
+      list.scrollTop = 0;
+    }
+    const params = earlier ? {id:earlier.id, beforeAnswer:earlier.answers[0].id} : selected ? {id:selected} :
+      {query:query.value.trim(), status:filter, ...(scope.value ? {[scope.value]:context[scope.value]} : {}), ...(more ? {before:next} : {})};
+    try {
+      const response = await fetch("/api/dispatcher/history", {
+        method:"POST", headers:{...apiHeaders(true), "Content-Type":"application/json"}, body:JSON.stringify(params),
+        signal:controller.signal, cache:"no-store"
+      });
+      if (!response.ok) throw new Error();
+      const page = await response.json();
+      if (pending !== controller) return;
+      if (earlier) {
+        const row = page.rows[0];
+        if (!row || !row.answers.length) return load();
+        earlier.answers.unshift(...row.answers);
+        earlier.moreAnswers = row.moreAnswers;
+        const item = list.querySelector('[data-question="' + CSS.escape(earlier.id) + '"]');
+        item?.replaceWith(card(earlier, true));
+      } else {
+        results.push(...page.rows);
+        list.append(...page.rows.map(q => card(q, selected === q.id)));
+        next = page.next;
+      }
+      el("status").textContent = results.length ? "" : tr("조건에 맞는 문답이 없습니다.", "No matching questions.");
+    } catch {
+      if (pending === controller) el("status").textContent = words().unavailable;
+    } finally {
+      if (pending === controller) {
+        pending = null;
+        list.setAttribute("aria-busy", "false");
+        el("next").hidden = !next;
+      }
+    }
+  }
+  function saved(ref, id) {
+    if (!dialog.open) return;
+    const q = results.find(item => item.id === ref.question);
+    if (!q) return;
+    for (const a of [...q.answers, q.hit]) if (a?.id === ref.answer) a.memo = id;
+    const item = list.querySelector('[data-question="' + CSS.escape(q.id) + '"]');
+    if (item) item.replaceWith(card(q, item.querySelectorAll(".qa-answer").length > 1));
+    el("status").textContent = tr("메모 #" + id + "에 저장했습니다.", "Saved to memo #" + id);
+  }
+  query.oninput = () => {
+    stop();
+    delay = setTimeout(load, 180);
+  };
+  scope.onchange = () => load();
+  el("back").onclick = () => openOne(null);
+  el("next").onclick = () => load({more:true});
+  function arrived(m) {
+    if (!dialog.open || selected && selected !== m.parent && !results?.some(q => q.id === m.parent)) return;
+    if (!selected && scope.value && (scope.value === "topic" ? m.topic : m.focus?.[scope.value]) !== context[scope.value]) return;
+    el("refresh").textContent = tr("새 답변 보기", "New reply");
+    el("refresh").classList.add("qa-new");
+  }
+  el("refresh").onclick = () => {
+    if (selected && results?.length) selected = results[0].id;
+    load();
+  };
+  el("close").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => {
+    stop();
+    list.replaceChildren();
+    results = [];
+    query.value = "";
+  });
+  return {open, noteButton, saved, arrived};
+})();

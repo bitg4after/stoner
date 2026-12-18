@@ -95,10 +95,12 @@ def _resource_link(url, jira_base):
 
 PROMPT_LINKS_VIEW = "_top_web_prompt_links"
 TOP_REPLIES_VIEW = "_top_web_local_replies"
+TOP_OPERATOR_VIEW = "_top_web_operator_messages"
+WORKER_VIEW = "_top_web_worker_messages"
 
 
 def install_reply_projection(conn):
-    """Only replies explicitly addressed back to Top. Ordinary message bodies remain off limits."""
+    """Keep each class of visible text behind a dedicated, redacted projection."""
     conn.create_function("top_web_reply_text", 1, _text, deterministic=True)
     conn.execute(f"""
         CREATE TEMP VIEW {TOP_REPLIES_VIEW} AS
@@ -109,6 +111,38 @@ def install_reply_projection(conn):
          WHERE r.kind='reply' AND r.to_type='top' AND r.to_value=r.reply_to
            AND EXISTS (SELECT 1 {top_message.RECEIVED} AND p.id=r.reply_to AND p.to_value=r.sender)
            AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=r.id)
+    """)
+
+    # User messages with a Top send receipt only. This narrower view is consumed
+    # exclusively by operator-authenticated routes, never by the general lists.
+    conn.execute(f"""
+        CREATE TEMP VIEW {TOP_OPERATOR_VIEW} AS
+        SELECT p.id, p.to_value AS sid, p.rowid AS seq, p.created_at AS time, p.expires_at AS expires,
+               top_web_reply_text(p.body) AS text, d.delivered_at AS delivered, d.acked_at AS acked,
+               json_extract(e.payload, '$.dispatch') AS context
+          FROM event_log e JOIN message p ON p.id=json_extract(e.payload,'$.id') AND p.created_at=e.ts
+          LEFT JOIN delivery d ON d.message_id=p.id AND d.session_id=p.to_value AND d.status='delivered'
+         WHERE e.kind='top_message' AND e.source IN ('web','top') AND json_valid(e.payload)
+           AND p.kind='event' AND p.sender='user' AND p.to_type='session'
+           AND COALESCE(json_extract(e.payload,'$.dispatch.to'), p.to_value)=p.to_value
+           AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=p.id)
+           AND NOT EXISTS (SELECT 1 FROM message_unverified_sender u WHERE u.message_id=p.id)
+    """)
+
+    # Only a verified assignment and its worker's replies to the same dispatcher.
+    # Public views, the general conversation route and dispatcher summaries never use these bodies.
+    conn.execute(f"""
+        CREATE TEMP VIEW {WORKER_VIEW} AS
+        SELECT m.id, h.to_value AS sid, top_web_reply_text(m.body) AS text
+          FROM message m JOIN message h ON h.id=CASE WHEN m.kind='reply' THEN m.reply_to ELSE m.id END
+         WHERE h.kind='handoff' AND h.to_type='session' AND m.to_type='session'
+           AND (m.kind='handoff' OR (m.kind='reply' AND m.sender=h.to_value AND m.to_value=h.sender
+                AND (m.reply_choices IS NULL OR (json_valid(m.reply_choices) AND json_extract(m.reply_choices,'$.show_on_web')=1))))
+           AND (EXISTS (SELECT 1 FROM assignment a WHERE a.handoff_id=h.id AND a.session_id=h.to_value
+                        AND a.verified_dispatcher_handoff_id IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM task_followup f WHERE f.message_id=h.id))
+           AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id IN (m.id,h.id))
+           AND NOT EXISTS (SELECT 1 FROM message_unverified_sender u WHERE u.message_id IN (m.id,h.id))
     """)
 
 
@@ -555,6 +589,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
     if not wait or wait[0] not in lanes.ASK_REASONS:
         return
     choices = {}
+    task_title = ""
     if wait[1]:
         # The question can belong to an older task. Resolve its actual handoff before looking up choices.
         candidates = conn.execute(
@@ -568,6 +603,7 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         if item and (not wait[1] or top_message.binding(conn, item.task).get("question") == wait[1]):
             if writable and wait[1]:
                 _session_target(conn, row, sid, [(task_id, item.task.title)])
+            task_title = item.task.title
             choices = item.choices or {}
             break
     if choices:
@@ -575,6 +611,17 @@ def _attach_reply(conn, row, sid, owned, now, writable):
         row["facts"].insert(0, [reply_choices.heading(), _text(reply_choices.display(choices))])
     _attach_ask(row, {"kind": "reply", "tool": "", "summary": _text(choices.get("question")), "note": "reply",
                       "options": [_text(option["label"]) for option in choices.get("options", [])]}, writable, sid)
+    return task_title
+
+
+def _question_heading(ask):
+    if ask["kind"] not in ("question", "choice", "reply"):
+        return ""
+    # Only summarize the question text already projected for the browser.
+    line = next((line.strip() for line in ask["summary"].splitlines() if line.strip()), "")
+    sentence = re.split(r"(?<=[.!?])\s+|(?<=[。！？])", line, maxsplit=1)[0]
+    heading = " ".join(sentence.split())
+    return top.fit(heading, 95).rstrip() + "…" if top.width(heading) > 96 else heading
 
 
 def _responses(conn, now, _root, *, writable=False):
@@ -582,8 +629,9 @@ def _responses(conn, now, _root, *, writable=False):
     from stoner import remote
     labels = {"permission": "권한", "choice": "선택", "question": "질문", "reply": "답장"}
     rows = []
-    for sid, title, agent, pid, since, reason in conn.execute(
-        "SELECT s.session_id,s.title,s.agent,s.pid,w.since,w.reason FROM agent_session s "
+    for sid, title, role, agent, pid, since, reason in conn.execute(
+        "SELECT s.session_id,s.title,(SELECT role FROM session_role WHERE session_id=s.session_id ORDER BY role LIMIT 1),"
+        "s.agent,s.pid,w.since,w.reason FROM agent_session s "
         "LEFT JOIN session_wait w ON s.session_id=w.session_id AND w.cleared_at IS NULL "
         "WHERE s.ended_at IS NULL AND s.continued_in IS NULL AND (w.session_id IS NOT NULL OR "
         f"s.session_id IN (SELECT session_id FROM remote_ask WHERE {_PENDING} AND created_at>=?))",
@@ -591,27 +639,45 @@ def _responses(conn, now, _root, *, writable=False):
     ):
         if agent != "codex" and pid and not store._alive(pid):
             continue
+        name = top.session_name(title, role)
         _, _, owned = _session_now(conn, sid, now)
         requests = _open_asks(conn, sid, now)
         if reason in lanes.ASK_REASONS:
             requests.append((f"reply:{sid}:{since}", None, since))
         for ref, ask, opened in requests:
-            name = title or sid[:8]
             kind = t(labels.get(ask["kind"] if ask else "reply", "확인"))
-            task_title = owned[0][1] if len(owned) == 1 else name
-            links = [("sessions", sid, name), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
-            row = _row(ref, [kind, task_title, name, report.ago(opened or now, now)], tone="warn",
+            task_title = owned[0][1] if len(owned) == 1 else ""
+            links = [("sessions", sid, name or agent), *(("tasks", tid, f"#{tid} {label}") for tid, label in owned)]
+            row = _row(ref, [kind, "", name, report.ago(opened or now, now)], tone="warn",
                        filters=[kind, agent], links=links, facts=[(t("시각"), _when(opened or now))])
-            row.update(reason="", recipient=_text(name))
+            row.update(reason="", recipient=_text(name or agent), sessionIdShort=_text(sid[:8]))
             if writable:
                 _session_target(conn, row, sid, owned)
             if ask:
                 ask["path"] = f"/api/sessions/{sid}/answer"
                 _attach_ask(row, ask, writable, sid)
             else:
-                _attach_reply(conn, row, sid, owned, now, writable)
+                task_title = _attach_reply(conn, row, sid, owned, now, writable) or task_title
+            heading = name or " ".join(task_title.split())
+            if not heading:
+                payload = row.get("ask", {})
+                if payload and (heading := _question_heading(payload)):
+                    row["titleFromQuestion"] = True
+                else:
+                    heading = t(ASK_NOTES[payload["note"]]) if payload.get("note") in ASK_NOTES else kind
+            row["cells"][1] = _text(heading)
             rows.append((opened or now, row))
     return [t("종류"), t("제목"), t("맡은 세션"), t("시각")], [row for _, row in sorted(rows, key=lambda pair: pair[0])]
+
+
+def receipt_stage(now, expires, delivered, acked, replied):
+    if replied:
+        return "answered"
+    if acked is not None:
+        return "acknowledged"
+    if delivered is not None:
+        return "delivered"
+    return "expired" if expires is not None and expires <= now else "pending"
 
 
 def conversation(conn, sid, now):
@@ -622,19 +688,14 @@ def conversation(conn, sid, now):
         f"EXISTS(SELECT 1 FROM temp.{TOP_REPLIES_VIEW} r WHERE r.reply_to=m.id),v.text,v.root,v.unverified "
         "FROM message m LEFT JOIN delivery d ON d.message_id=m.id AND d.session_id=? "
         f"LEFT JOIN temp.{TOP_REPLIES_VIEW} v ON v.id=m.id "
+        f"AND NOT EXISTS (SELECT 1 FROM temp.{TOP_OPERATOR_VIEW} o WHERE o.id=v.reply_to AND o.context IS NOT NULL) "
         "WHERE (m.to_type='session' AND (m.sender=? OR (m.to_value=? AND (m.sender='user' OR m.kind='handoff')))) "
         "OR (m.sender=? AND v.id IS NOT NULL) ORDER BY m.created_at DESC,m.rowid DESC LIMIT 30", (sid, sid, sid, sid),
     ):
         if sender == sid:
             stage = "reply" if kind == "reply" else "activity"
-        elif replied:
-            stage = "answered"
-        elif acked is not None:
-            stage = "acknowledged"
-        elif delivered is not None:
-            stage = "delivered"
         else:
-            stage = "expired" if expires is not None and expires <= now else "pending"
+            stage = receipt_stage(now, expires, delivered, acked, replied)
         rows.append({"id": mid, "parent": parent, "stage": stage, "subject": _text(subject),
                      "mine": sender == "user", "time": ts, "kind": kind, "canQuote": top_message.quote_target(conn, mid) == sid})
         if text is not None:
@@ -830,6 +891,9 @@ def linked_row(conn, view, ref, now, writable):
         if view == "tasks" and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
             row = tasks.detail(conn, int(ref), now, include_reply=False)
             return _task_row(conn, row, now, jira, writable) if row else None
+        if view == "memos" and writable and re.fullmatch(r"[1-9][0-9]{0,17}", ref):
+            rows = _memos(conn, now, "", writable=writable, ref=int(ref))[1]
+            return rows[0] if rows and rows[0].get("dispatchQuestion") else None
         if view == "sessions":
             row = conn.execute(
                 "SELECT title,agent,agent_version,env_stack,last_seen_at FROM agent_session WHERE session_id = ?", (ref,),
@@ -964,6 +1028,15 @@ def _messages(conn, now, _root, *, writable=False):
                    facts=[(t("전달 상태"), f"{status} · {acked}/{delivered}"), (t("보낸 시각"), _when(ts))],
                    links=[("sessions", target, top.party(target, names, to_type))] if to_type == "session" else [])
         row["reply"] = kind == "reply"
+        # Only a pointer. Private question and answer text still requires operator access.
+        if writable and (sender == "user" or to_type == "top"):
+            parent = target if to_type == "top" else mid
+            if top_message.dispatch_receipt(conn, parent) and (parent == mid or conn.execute(
+                f"SELECT 1 FROM temp.{TOP_REPLIES_VIEW} WHERE id=? AND reply_to=?", (mid, parent)
+            ).fetchone()):
+                row["dispatchQuestion"] = parent
+                if parent != mid:
+                    row["dispatchAnswer"] = mid
         if writable and (sid := top_message.quote_target(conn, mid)):
             row["message"] = {"to": sid, "quote": mid}
             row["recipient"] = _text(top.party(sid, names, "session"))
@@ -980,15 +1053,18 @@ def _messages(conn, now, _root, *, writable=False):
     return [top.t("전달"), top.t("제목"), top.t("보낸 쪽 → 받는 쪽"), t("단계"), t("시각")], rows
 
 
-def _memos(conn, now, root, *, writable=False):
+def _memos(conn, now, root, *, writable=False, ref=None):
+    from stoner import top_dispatch
     rows = []
     user = top.memo_audience_sql("user")
     # Stored channel and approval bodies can preserve private source text.
     hidden = f"({memo.APPROVED_SQL} OR EXISTS (SELECT 1 FROM inbound i WHERE i.memo_id = memo.id))"
-    for mid, body, created, done, uid, approved, until, audience, length, changed in conn.execute(
+    where = " WHERE id=?" if ref is not None else ""
+    for mid, body, created, done, uid, approved, until, audience, length, changed, source in conn.execute(
         f"SELECT id, CASE WHEN NOT {hidden} THEN substr(body, 1, 4000) END, created_at, done_at, work_unit_id, "
         f"{memo.APPROVED_SQL}, until_at, CASE WHEN {user} THEN 'user' ELSE 'agent' END, length(body), changed_at "
-        "FROM memo ORDER BY created_at DESC, id DESC LIMIT 50"
+        f", CASE WHEN {top_dispatch.NOTE_WHERE} THEN source END FROM memo{where} ORDER BY created_at DESC, id DESC LIMIT 50",
+        (ref,) if ref is not None else (),
     ):
         status = t("완료") if done is not None else top.t("만료") if until is not None and until <= now else t("열림")
         title, description = top_web_write.memo_parts(body)
@@ -999,6 +1075,9 @@ def _memos(conn, now, root, *, writable=False):
         row = _row(mid, [status, title[:240] or t("승인" if approved else "채널 메모"), work, _when(created)],
                    filters=(status, top.t(top.AUDIENCE_LABELS[audience])),
                    facts=facts, links=[("work", uid, work)])
+        if writable and source and (match := top_dispatch.NOTE_SOURCE.fullmatch(source)):
+            row["dispatchQuestion"] = match[1]
+            row["dispatchAnswer"] = match[2]
         if writable and top_web_write.memo_editable(body, length):
             row["edit"] = {"version": max(created, changed or 0), "title": title, "body": description}
         rows.append(row)
@@ -1107,6 +1186,10 @@ def views(conn, view, now, root, processes, *, writable=False):
     palette, palette_name = palette_for(conn)
     results = {}
     with i18n.using_language(lang):
+        if view == "dispatcher" and writable:
+            from stoner import top_dispatch
+            return {view: {"lang": lang, "palette": palette, **top_dispatch.snapshot(conn, now),
+                           "responseCount": len(_responses(conn, now, root, writable=True)[1])}}
         if view == "report":
             return {view: {"lang": lang, "palette": palette, "periods": _report(conn, now)}}
         if view in ("sessions", "work"):

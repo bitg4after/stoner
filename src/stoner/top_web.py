@@ -54,7 +54,7 @@ def _authorizer(action, table, column, _db, source):
     if action == sqlite3.SQLITE_READ:
         if (table, column) == ("inbound", "text"):
             return sqlite3.SQLITE_DENY
-        if (table, column) == ("message", "body") and source == top_web_data.TOP_REPLIES_VIEW:
+        if (table, column) == ("message", "body") and source in (top_web_data.TOP_REPLIES_VIEW, top_web_data.TOP_OPERATOR_VIEW, top_web_data.WORKER_VIEW):
             return sqlite3.SQLITE_OK
         if (table, column) in {("message", "body"), ("terminal_prompt", "text")} and source != top_web_data.PROMPT_LINKS_VIEW:
             return sqlite3.SQLITE_DENY
@@ -147,13 +147,15 @@ def _assets(interval: int, lang: str, writable: bool):
         variables = ";".join(f"--{key}:{color}" for key, color in zip(palettes.KEYS, colors.split()))
         css += f'\nhtml[data-palette="{palettes.slug(name)}"]{{{variables};color-scheme:{"dark" if dark else "light"}}}'
     html = (ASSETS / "dashboard.html").read_text(encoding="utf-8")
-    logo = digest.LOGO.replace('aria-label="stoner" role="img"', 'aria-hidden="true"')
-    html = html.replace("@STONE@", logo).replace("@WRITE@", str(writable).lower()).replace("@FAVICON@", digest.FAVICON)
+    html = html.replace("@WRITE@", str(writable).lower()).replace("@FAVICON@", digest.FAVICON)
     return {
         "/": ("text/html; charset=utf-8", html.replace("@INTERVAL@", str(interval)).replace("@LANG@", lang).encode()),
         "/dashboard.css": ("text/css; charset=utf-8", css.encode()),
         "/weekly-viewer.js": ("application/javascript; charset=utf-8", (ASSETS / "weekly-viewer.js").read_bytes()),
         "/conversation.js": ("application/javascript; charset=utf-8", (ASSETS / "conversation.js").read_bytes()),
+        "/dispatcher.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatcher.js").read_bytes()),
+        "/dispatch-history.js": ("application/javascript; charset=utf-8", (ASSETS / "dispatch-history.js").read_bytes()),
+        "/dispatcher.css": ("text/css; charset=utf-8", (ASSETS / "dispatcher.css").read_bytes()),
         "/dashboard.js": ("application/javascript; charset=utf-8", (ASSETS / "dashboard.js").read_bytes()),
         "/clean.js": ("application/javascript; charset=utf-8", (ASSETS / "clean.js").read_bytes()),
         "/clean.css": ("text/css; charset=utf-8", (ASSETS / "clean.css").read_bytes()),
@@ -200,6 +202,18 @@ class Handler(BaseHTTPRequestHandler):
         tokens = self.headers.get_all("X-Stoner-Token") or []
         return len(tokens) == 1 and tokens[0].isascii() and secrets.compare_digest(tokens[0], self.server.token)
 
+    def _operator(self):
+        # The token in the daemon's address file is not proof of an operator launch.
+        if not self.server.dashboard.writable:
+            self._json(405, {"error": "readonly"})
+            return False
+        keys = self.headers.get_all("X-Stoner-Operator") or []
+        if (not self.server.operator or len(keys) != 1 or not keys[0].isascii()
+                or not secrets.compare_digest(keys[0], self.server.operator)):
+            self._json(403, {"error": "operatorRequired"})
+            return False
+        return True
+
     def _instance(self, *, stop=False):
         server = self.server
         if not server.managed:
@@ -227,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._has_token():
             self._json(401, {"error": "auth"})
             return
+        if self.path in ("/api/dispatcher", "/api/dispatcher/history", "/api/dispatcher/memo") and not self._operator():
+            return
         if self.path == INSTANCE:
             self._instance(stop=True)
             return
@@ -251,6 +267,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self.rfile.read(int(lengths[0]))
+            if self.path == "/api/dispatcher/history":
+                # Read-only search. Do not log search words in a URL or store results in saved_writes.
+                from stoner import top_dispatch
+                conn = server.dashboard._connection()
+                if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
+                    raise Unavailable("schema")
+                conn.execute("BEGIN")
+                try:
+                    result = top_dispatch.history(conn, time.time(), json.loads(body))
+                finally:
+                    conn.rollback()
+                self._json(200, result)
+                return
             fingerprint = (self.path, hashlib.sha256(body).digest()) if request_id else None
             previous = server.saved_writes.get(request_id)
             if previous is not None:
@@ -269,6 +298,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = top_clean.web(self.path, payload, server.dashboard.root)
             else:
                 result = top_web_write.save(self.path, payload, request_id=request_id)
+        except Unavailable as exc:
+            self._json(503, {"error": str(exc)})
         except (ValueError, OverflowError, RecursionError):
             self._json(400, {"error": "invalid"})
         except top_web_write.Rejected as exc:
@@ -309,12 +340,16 @@ class Handler(BaseHTTPRequestHandler):
                                 (sid,)).fetchone() is None:
                     self._send(404)
                     return
-                wait = conn.execute("SELECT w.since FROM session_wait w JOIN agent_session s USING(session_id) "
+                wait = conn.execute("SELECT w.since,w.reason FROM session_wait w JOIN agent_session s USING(session_id) "
                                     "WHERE w.session_id=? AND w.reason IN ('permission','question') AND w.cleared_at IS NULL "
                                     "AND s.agent='codex' AND s.continued_in IS NULL", (sid,)).fetchone()
                 result = tabscreen.view(conn, sid)
                 if wait and result.get("screen", "").strip():
                     result["waitSince"] = wait[0]
+                    # A redacted prompt cannot establish the complete scope. Keep the masked original.
+                    if wait[1] == "permission" and result.get("hash") == tabscreen.fingerprint(result["screen"]):
+                        if detail := tabscreen.codex_approval(result["screen"]):
+                            result["approval"] = detail
         except (sqlite3.Error, OSError):
             self._json(503, {"error": "unavailable"})
         else:
@@ -360,20 +395,23 @@ class Handler(BaseHTTPRequestHandler):
         if screen:
             self._tab_screen(screen[1])
             return
+        timeline = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/timeline", url.path)
         history = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]{1,128})/conversation", url.path)
-        linked = re.fullmatch(r"/api/linked/(tasks|sessions|work)/([^/]{1,1500})", url.path)
+        linked = re.fullmatch(r"/api/linked/(tasks|sessions|work|memos)/([^/]{1,1500})", url.path)
         reports = REPORT_LISTS.get(url.path)
         clean = url.path == "/api/clean"
         document = (re.fullmatch(rf"/api/report/(weekly)/({top_web_report.REPORT_ID})\.html", url.path)
                     or re.fullmatch(rf"/api/report/(receipt)/({top_web_report.RECEIPT_ID})\.html", url.path))
-        if not (history or linked or reports or clean or document or url.path == "/api/recipients"
+        if not (history or timeline or url.path == "/api/dispatcher" or linked or reports or clean or document or url.path == "/api/recipients"
                 or (url.path.startswith("/api/") and view in top_web_data.VIEWS)):
             self._send(404)
             return
         if not self._has_token():
             self._send(401)
             return
-        if history:
+        if (url.path == "/api/dispatcher" or timeline or (linked and linked[1] == "memos")) and not self._operator():
+            return
+        if history or timeline:
             if not server.dashboard.writable:
                 self._send(405)
                 return
@@ -381,7 +419,13 @@ class Handler(BaseHTTPRequestHandler):
                 conn = server.dashboard._connection()
                 if conn.execute("PRAGMA user_version").fetchone()[0] != store.SCHEMA_VERSION:
                     raise Unavailable("schema")
-                self._json(200, top_web_data.conversation(conn, history[1], time.time()))
+                if timeline:
+                    from stoner import top_history
+                    self._json(200, top_history.timeline(conn, timeline[1], time.time()))
+                else:
+                    self._json(200, top_web_data.conversation(conn, history[1], time.time()))
+            except top_web_write.Rejected as exc:
+                self._json(exc.status, {"error": exc.code})
             except (Unavailable, sqlite3.Error, OSError):
                 self._json(503, {"error": "unavailable"})
             return
@@ -444,10 +488,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(HTTPServer):
+    # A browser requests several assets at once. Keep DB writes serialized while multiple tabs load.
+    request_queue_size = 32
+
     def __init__(self, root: str | None, interval: int, lang: str = "ko", *, writable: bool = False):
         self.assets = _assets(interval, lang, writable)
         self.dashboard = Dashboard(root, interval, writable)
         self.token = secrets.token_urlsafe(32)
+        self.operator = secrets.token_urlsafe(32) if writable else None
         self.saved_writes = {}
         self.codex = None
         self.managed = self.stopping = False
@@ -500,7 +548,10 @@ def responses_once(root: str | None, cols: int) -> None:
     print(top.fit(f"{label} · {len(data['rows'])}", cols))
     for row in data["rows"]:
         kind, title, name, age = row["cells"]
-        text = " · ".join(dict.fromkeys([kind, name, age, title]))
+        fields = [kind, name or row["sessionIdShort"], age]
+        if not row.get("titleFromQuestion"):
+            fields.append(title)
+        text = " · ".join(dict.fromkeys(fields))
         print(top.fit("".join(c if c.isprintable() else " " for c in text), cols))
 
 
@@ -518,11 +569,15 @@ def run(root: str | None, interval: int, *, writable: bool = False, responses: b
         raise SystemExit(t("웹 서버를 열 수 없음")) from None
     if responses:
         url = url.replace("/#", "/?view=responses#", 1)
-    print(t("웹 열기: {url}", url=url), flush=True)
+    # Keep the operator credential out of normal terminal transcripts.
+    public_url = url.rsplit(".", 1)[0] if "." in url.partition("#")[2] else url
+    print(t("웹 열기: {url}", url=public_url), flush=True)
     print(t("종료: stoner top --web-stop"), flush=True)
     if options_changed:
         print(t("실행 중인 대시보드의 옵션을 사용합니다. 옵션을 바꾸려면 종료 후 다시 여세요"), flush=True)
     if not open_browser(url):
+        if url != public_url:
+            print(t("웹 열기: {url}", url=url), flush=True)
         print(t("브라우저를 자동으로 열지 못했습니다. 위 주소를 열어 주세요"))
 
 

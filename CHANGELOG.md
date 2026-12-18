@@ -10,9 +10,26 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 - The watchdog no longer reports "waiting for Codex approval" while Codex runs a long command that was already approved. The `PermissionRequest` record stays open until that tool finishes, so when the screen shows `esc to interrupt` and no approval prompt, the alert now says Codex is working and the message is delivered at its next tool call (hook-inject).
 
+## [0.2.13] - 2026-12-17
+
+### Fixed
+
+- `stoner update` on a Homebrew install no longer makes macOS show a "Background Items Added" notification for every stoner launchd job. A job whose plist would not change is left as it is (no rewrite, `bootout` or `bootstrap`); only the always-on listen job is restarted with `launchctl kickstart -k` so it runs the new code. Periodic jobs pick up the new code on their next run through the stable `opt` path.
+- `stoner top --web`: in a session's waiting-for-permission card, the tab screen preview and the note above it no longer run past the card's right edge; long lines wrap inside the card.
+- `stoner top --web`: Needs you shows the session role, session title, task title, or a short question as the heading. The short session ID appears underneath.
+
+### Added
+
+- Top shows recent replies and unanswered questions by worker. Search the dispatcher's Q&A history, follow up on a task or save an edited excerpt to ordinary memos.
+- Tasks and Needs you keep the conversation and reply box together. Recognized Codex command prompts show one-time approval and denial controls, with a separate review of any permission covering future commands.
+- Run `stoner pr-digest --repo OWNER/REPO` to see your PRs and requested reviews. Add `--slack` to post the digest.
+
+## [0.2.12] - 2026-12-16
+
 ### Changed
 
 - The Homebrew install now runs common `stoner` commands natively: `bin/stoner` links to the Rust `stoner-cli`. On an install-size database `ack` and `inbox` take about 5–11 ms instead of 125–145 ms. Ordinary `memo` and `send` and a simple `status --board` are native too when nothing in them needs Python (about 3.5 ms in the benchmark fixture). Workers' `stoner ack <id> --state …` without `--session` is native too. Every other command and option runs the same Python code as before through pip's console script, so output and exit status do not change. If the Rust build fails, `stoner` stays the Python script. Takes effect after `brew upgrade`.
+- `stoner status` no longer runs `ps` and tokenizes every process line to find stoner processes still on old code. The Rust `stoner-procs stoner` reads only the user's processes that mention stoner, cutting that line from about 280 ms to about 20 ms (full `status` p50 about 306 ms → 166 ms). Without the binary, the `ps` path now skips lines without `stoner` before tokenizing.
 
 ## [0.2.11] - 2026-12-16
 

@@ -2,7 +2,9 @@
 
 import json
 
-from stoner import assignment, lanes, mailbox, tasks
+from stoner import assignment, lanes, mailbox, shared, tasks
+
+DISPATCH_SQL = (shared.DIR / "top_dispatch.sql").read_text(encoding="utf-8")
 
 
 class StaleTarget(Exception):
@@ -43,6 +45,34 @@ RECEIVED = """
                   AND e.source IN ('web','top') AND json_valid(e.payload) AND json_extract(e.payload,'$.id')=p.id)
       AND NOT EXISTS (SELECT 1 FROM message_guard g WHERE g.message_id=p.id)
 """
+
+
+def dispatch_receipt(conn, mid):
+    """Only the operator route records this metadata. Never infer provenance from message text."""
+    row = conn.execute(DISPATCH_SQL, (mid,)).fetchone()
+    return json.loads(row[0])["dispatch"] if row else None
+
+
+def referenced_dispatch(conn, sender, refs):
+    """Link a handoff to a delivered Top request without granting channel/approval authority."""
+    for ref in refs:
+        mid = ref.removeprefix("#")
+        receipt = dispatch_receipt(conn, mid)
+        if (receipt and receipt["to"] == sender
+                and conn.execute("SELECT 1 " + RECEIVED + " AND p.id=? AND p.to_value=?", (mid, sender)).fetchone()):
+            return receipt["topic"]
+    return None
+
+
+def expire_pending(conn, sid, now):
+    """A private request was addressed to the operator's on-screen dispatcher, not a future successor."""
+    for (mid,) in conn.execute(
+        "SELECT id FROM message m WHERE (to_type||':'||to_value)='session:'||? AND kind='event' AND sender='user' "
+        "AND (expires_at IS NULL OR expires_at>?) AND NOT EXISTS "
+        "(SELECT 1 FROM delivery d WHERE d.message_id=m.id AND d.session_id=m.to_value)", (sid, now)
+    ).fetchall():
+        if dispatch_receipt(conn, mid):
+            conn.execute("UPDATE message SET expires_at=? WHERE id=?", (now, mid))
 
 
 def can_reply(conn, mid, sender, now=None):
@@ -102,7 +132,7 @@ def check(conn, sid, reply_to=None, bound=None, quote=None):
     return agent[0]
 
 
-def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None):
+def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote=None, note=False, receipt=None, dispatch=None):
     """Validate and enqueue in the same write transaction. Notify only after commit."""
     assignment.begin(conn)
     agent = check(conn, sid, reply_to, bound, quote)
@@ -125,8 +155,11 @@ def send(conn, sid, body, now, *, subject=None, reply_to=None, bound=None, quote
         priority="normal" if note else "wake",
     )
     request, digest = receipt or (mid, None)
+    payload = {"id": mid, "digest": digest}
+    if dispatch is not None:
+        payload["dispatch"] = {**dispatch, "to": sid, "topic": dispatch["topic"] or "d:" + mid}
     conn.execute(
         "INSERT INTO event_log(ts,kind,summary,payload,source) VALUES (?,'top_message',?,?,?)",
-        (now, request, json.dumps({"id": mid, "digest": digest}), "web" if receipt else "top"),
+        (now, request, json.dumps(payload), "web" if receipt else "top"),
     )
     return mid, not note and agent != "claude"

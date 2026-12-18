@@ -10,9 +10,26 @@
 
 - Codex 가 승인받은 긴 명령을 실행하는 동안 watchdog 이 'Codex 승인 대기' 로 잘못 알리던 문제 수정. `PermissionRequest` 기록은 그 도구가 끝날 때까지 열려 있어서, 이제 화면에 확인 창 문구 없이 `esc to interrupt` 가 보이면 `Codex 작업 중 (확인 창 없음) — 다음 도구 호출 때 배달 (hook-inject)` 로 알림.
 
+## [0.2.13] - 2026-12-17
+
+### 수정
+
+- Homebrew 설치본에서 `stoner update` 를 하면 stoner launchd 작업마다 macOS "백그라운드 항목이 추가됨" 알림이 뜨던 문제 고침. plist 내용이 바뀌지 않는 작업은 그대로 둠(다시 쓰기·`bootout`·`bootstrap` 안 함). 상시 실행인 listen 만 `launchctl kickstart -k` 로 다시 띄워 새 코드로 돌게 함. 주기 작업은 바뀌지 않는 `opt` 경로를 통해 다음 회차에 새 코드로 돎.
+- `stoner top --web`: 세션 상세의 '권한 확인 기다림' 카드에서 탭 화면 미리보기와 위 안내 문구가 카드 오른쪽 밖으로 길게 넘치지 않고, 긴 줄은 카드 안에서 다음 줄로 감깁니다.
+- `stoner top --web`: '내 응답' 목록은 세션 역할, 세션 제목, 할 일 제목, 또는 질문의 첫 문장을 제목으로 보여 줍니다. 세션 ID 앞 8자리는 제목 아래에 작게 표시합니다.
+
+### 추가
+
+- Top의 **진행 현황**에서 워커별 최근 답변과 대기 중인 질문을 확인할 수 있습니다. **문답 기록**에서 이전 답변을 찾아 같은 할 일로 이어 묻거나 필요한 내용만 일반 메모에 저장할 수 있습니다.
+- 할 일과 내 응답에서 대화와 입력창을 함께 보여 줍니다. Codex 실행 확인창을 식별하면 한 번 허용과 거부를 표시하고, 이후 명령까지 허용하는 선택은 범위를 따로 확인합니다.
+- `stoner pr-digest --repo OWNER/REPO`로 내 PR과 받은 리뷰 요청을 한눈에 확인. `--slack`으로 전송 가능.
+
+## [0.2.12] - 2026-12-16
+
 ### 변경
 
 - Homebrew 설치에서 자주 쓰는 `stoner` 명령이 native 로 돎: `bin/stoner` 가 Rust `stoner-cli` 를 가리킴. 설치 규모 DB 에서 `ack`·`inbox` 가 125~145ms → 약 5~11ms. 일반 `memo`·`send`·단순 `status --board` 도 Python 이 필요한 내용이 없으면 native (벤치 fixture 약 3.5ms). 워커가 `--session` 없이 쓰는 `stoner ack <id> --state …` 도 native. 나머지 명령·옵션은 pip 콘솔 스크립트로 전과 같은 Python 코드가 돌아 출력·종료 코드가 같음. Rust 빌드가 실패하면 `stoner` 는 Python 스크립트 그대로. `brew upgrade` 후 적용.
+- `stoner status` 가 옛 코드로 떠 있는 stoner 프로세스를 찾으려고 `ps` 를 띄우고 모든 줄을 나누던 것을 Rust `stoner-procs stoner` 로 바꿈. 자기 사용자 프로세스 중 stoner 가 든 것만 읽어 그 한 줄이 약 280ms → 20ms (status 전체 p50 약 306ms → 166ms). 바이너리가 없으면 `ps` 경로가 stoner 글자가 없는 줄을 나누기 전에 거름.
 
 ## [0.2.11] - 2026-12-16
 

@@ -7,6 +7,9 @@
 //! 출력: 첫 줄 `stoner-procs 1`, 그다음 `<pid>\t<경로>` 줄. codex 프로세스가 없으면 첫 줄만.
 //! codex 프로세스 판정은 실행 파일 경로(proc_pidpath)나 프로세스 이름(proc_name) 중 하나의 이름이 `codex` 인 것
 //! (ps comm 의 마지막 이름과 같거나 더 넓게). 프로세스 목록을 못 읽으면 exit 1 → Python 이 ps·lsof 로 함.
+//! stoner-procs stoner — stale.scan 의 `ps -axo pid=,ppid=,lstart=,command=` + 줄마다 shlex 대신 (status 마다 약 0.3초).
+//! 자기 사용자 프로세스 중 인자 하나라도 `stoner` 를 담은 것만 `<pid>\t<ppid>\t<시작 시각 초>\t<인자를 \x1f 로 이은 것>`.
+//! 인자 안의 탭·줄바꿈은 공백으로 바꿈. 인자를 못 읽는 프로세스(ps 가 `(이름)` 으로 내는 것)·좀비는 뺌.
 //! macOS 전용 (다른 운영체제는 exit 2).
 
 #[cfg(target_os = "macos")]
@@ -54,8 +57,7 @@ mod darwin {
         n > 0 && &name[..n as usize] == b"codex"
     }
 
-    /// 제어 터미널 이름 (ps -o tty 와 같은 devname). 없거나(NODEV) 못 읽으면 None
-    pub fn tty(pid: c_int) -> Option<String> {
+    pub fn bsdinfo(pid: c_int) -> Option<libc::proc_bsdinfo> {
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         // SAFETY: info 는 proc_bsdinfo 크기, 돌려준 크기가 같을 때만 읽음
@@ -68,10 +70,69 @@ mod darwin {
                 size,
             )
         };
-        if n != size {
+        (n == size).then(|| unsafe { info.assume_init() })
+    }
+
+    /// KERN_PROCARGS2 로 읽은 인자 목록 (ps command 와 같은 출처). 남의 프로세스·끝난 프로세스는 None
+    pub fn argv(pid: c_int, buf: &mut Vec<u8>) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size = buf.len();
+        // SAFETY: buf 는 size 바이트, 커널이 쓴 크기를 size 로 돌려줌
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
             return None;
         }
-        let dev = unsafe { info.assume_init() }.e_tdev;
+        let data = &buf[..size];
+        let argc = i32::from_ne_bytes(data[..4].try_into().ok()?);
+        let mut rest = &data[4..];
+        // 실행 파일 경로와 그 뒤 NUL 채움을 건너뜀
+        let end = rest.iter().position(|&b| b == 0)?;
+        rest = &rest[end..];
+        let start = rest.iter().position(|&b| b != 0)?;
+        rest = &rest[start..];
+        let mut out = Vec::with_capacity(argc.max(0) as usize);
+        for _ in 0..argc {
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            out.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+            rest = rest.get(end + 1..).unwrap_or(&[]);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn argmax() -> usize {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut value: c_int = 0;
+        let mut size = std::mem::size_of::<c_int>();
+        // SAFETY: value 는 c_int 크기
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                &mut value as *mut c_int as *mut c_void,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && value > 0 {
+            value as usize
+        } else {
+            1 << 20
+        }
+    }
+
+    /// 제어 터미널 이름 (ps -o tty 와 같은 devname). 없거나(NODEV) 못 읽으면 None
+    pub fn tty(pid: c_int) -> Option<String> {
+        let dev = bsdinfo(pid)?.e_tdev;
         if dev == u32::MAX {
             return None;
         }
@@ -155,9 +216,14 @@ fn main() {
     use std::io::Write;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: stoner-procs codex-files <dir> | stoner-procs ttys <pid,...>");
+        eprintln!("usage: stoner-procs codex-files <dir> | stoner-procs ttys <pid,...> | stoner-procs stoner");
         std::process::exit(2);
     };
+    if let [cmd] = args.as_slice() {
+        if cmd == "stoner" {
+            return stoner_procs();
+        }
+    }
     let [cmd, arg] = args.as_slice() else { usage() };
     match cmd.as_str() {
         "codex-files" => codex_files(arg),
@@ -191,6 +257,44 @@ fn codex_files(dir: &str) {
                 out.push_str(&format!("{pid}\t{path}\n"));
             }
         }
+    }
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+#[cfg(target_os = "macos")]
+fn stoner_procs() {
+    use std::io::Write;
+    const SZOMB: u32 = 5;
+    let Some(pids) = darwin::all_pids() else {
+        std::process::exit(1);
+    };
+    // SAFETY: getuid·getpid 는 실패하지 않음
+    let (uid, me) = unsafe { (libc::getuid(), libc::getpid()) };
+    let mut buf = vec![0u8; darwin::argmax()];
+    let mut out = String::from("stoner-procs 1\n");
+    for pid in pids.into_iter().filter(|&p| p != me) {
+        let Some(info) = darwin::bsdinfo(pid) else {
+            continue;
+        };
+        if info.pbi_uid != uid || info.pbi_status == SZOMB {
+            continue;
+        }
+        let Some(argv) = darwin::argv(pid, &mut buf) else {
+            continue;
+        };
+        if !argv.iter().any(|a| a.contains("stoner")) {
+            continue;
+        }
+        let args: Vec<String> = argv
+            .iter()
+            .map(|a| a.replace(['\t', '\n', '\x1f'], " "))
+            .collect();
+        out.push_str(&format!(
+            "{pid}\t{}\t{}\t{}\n",
+            info.pbi_ppid,
+            info.pbi_start_tvsec,
+            args.join("\x1f")
+        ));
     }
     let _ = std::io::stdout().write_all(out.as_bytes());
 }

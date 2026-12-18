@@ -386,11 +386,6 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
         data = plistlib.loads(before)
         args = data["ProgramArguments"]
         service = f"{domain}/{label}"
-        loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
-        if loaded:
-            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
-            restart.callback(_restore, _bootstrap, domain, label, plist)
-        rollback.callback(_restore, plist.write_bytes, before)
         args[0] = str(exe)
         if "Program" in data:
             data["Program"] = str(exe)
@@ -400,6 +395,17 @@ def _brew_launch_agents(exe: Path, paths: dict[str, str], rollback: ExitStack, r
             env["PATH"] = os.pathsep.join(dict.fromkeys([str(exe.parent), *dirs]))
         for key, value in paths.items():
             env.setdefault(key, value)
+        loaded = subprocess.run(["/bin/launchctl", "print", service], capture_output=True).returncode == 0
+        if data == plistlib.loads(before):
+            # 다시 쓰고 bootstrap 하면 macOS 가 항목마다 '백그라운드 항목이 추가됨' 알림을 띄움.
+            # 실행 경로가 opt 링크라 내용이 같으면 주기 작업은 다음 회차에 새 코드로 돎. 상시 실행인 listen 만 다시 띄움
+            if loaded and label == install.LISTEN_LABEL:
+                subprocess.run(["/bin/launchctl", "kickstart", "-k", service], check=True)
+            continue
+        if loaded:
+            subprocess.run(["/bin/launchctl", "bootout", service], check=True)
+            restart.callback(_restore, _bootstrap, domain, label, plist)
+        rollback.callback(_restore, plist.write_bytes, before)
         plist.write_bytes(plistlib.dumps(data))
         if loaded:
             _bootstrap(domain, label, plist)
