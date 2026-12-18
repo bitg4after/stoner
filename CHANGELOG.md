@@ -6,6 +6,8 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.2.14] - 2026-12-18
+
 ### Added
 
 - View your personal PR review digest in the `stoner top` web Report tab.
