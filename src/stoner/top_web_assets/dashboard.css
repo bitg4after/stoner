@@ -572,6 +572,14 @@ fieldset.weekly-options legend { float: left; margin-inline-end: .2rem; color: v
   [data-view="responses"] tr:not(.inline-detail) > :last-child { width: 4.6rem; }
 }
 
+#pr-panel { margin-top: .8rem; padding: 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: .45rem; }
+#pr-form { display: flex; gap: .5rem; flex-wrap: wrap; margin: .6rem 0; }
+#pr-repos { flex: 1 1 16rem; min-width: 0; }
+#pr-results h3 { font-size: 1rem; margin: 1rem 0 .4rem; }
+#pr-results a { display: block; padding: .55rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; color: inherit; text-decoration: none; }
+#pr-results a:hover { text-decoration: underline; }
+#pr-results small { display: block; margin-top: .25rem; opacity: .8; }
+
 /* 다른 브라우저 연결 (운영자 모드) */
 #pair-browser {
   padding: .2rem .65rem; border: 1px solid var(--line); border-radius: 999px;

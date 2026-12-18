@@ -8,6 +8,7 @@ Versioning: [Semantic Versioning](https://semver.org/). Format: [Keep a Changelo
 
 ### Added
 
+- View your personal PR review digest in the `stoner top` web Report tab.
 - The Top web dashboard can run in operator mode (Dispatcher tab) in two browsers at once. **Connect browser** in the first browser makes a link that works once within 60 seconds; the browser that opens it gets its own operator key. Revoke connected browsers in the same dialog; stopping the dashboard revokes them all.
 
 ### Fixed
